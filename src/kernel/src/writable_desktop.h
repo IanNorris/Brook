@@ -14,6 +14,10 @@ struct WritableDesktopFailure {
     int status=0;
 };
 WritableDesktopFailure WritableDesktopValidateDirectProfile();
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+// The probe accepts files only on this retained read-only publication.
+WritableDesktopFailure WritableDesktopValidateCheckedProfile(uint64_t publication, uint8_t drive);
+#endif
 bool WritableDesktopPrepareDirect(WritableDesktopFailure* failure=nullptr);
 enum class WritableDesktopPublish { Ready, SharedProfileRejected, HomeBindFailed };
 WritableDesktopPublish WritableDesktopPublishDirect(WritableDesktopFailure* failure=nullptr);

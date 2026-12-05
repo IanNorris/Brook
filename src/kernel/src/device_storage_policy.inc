@@ -45,6 +45,7 @@ struct GenericCheckedData {
     PartUuid filesystemUuid{};
     uintptr_t owner = 0;
     uint64_t ownerIncarnation = 0;
+    uint64_t readOnlyPublication = 0;
     GenericDirtyMarker marker = GenericDirtyMarker::Reserved;
 };
 GenericCheckedData g_genericCheckedData{};
@@ -540,8 +541,12 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch)
 
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
 bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
-                                     uint64_t bytes, const uint8_t (&filesystemUuid)[16])
+                                     uint64_t bytes, const uint8_t (&filesystemUuid)[16],
+                                     uint64_t readOnlyPublication)
 {
+#if !defined(BROOK_HOST_TEST)
+    if (!readOnlyPublication) return false;
+#endif
     PartUuid uuid{};
     for (unsigned i = 0; i < sizeof(filesystemUuid); ++i) uuid.bytes[i] = filesystemUuid[i];
     const auto caller = WriteCaller();
@@ -555,7 +560,7 @@ bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
     bool admitted = !g_genericCheckedData.generation && !g_genericInflight &&
         g_genericMode == GenericMode::Normal && inventoryEpoch == g_genericPinnedBootEpoch &&
         inventoryEpoch == g_genericInventory && data == g_genericPinnedBootData &&
-        !g_genericDataMountReady && volume && volume == g_genericNormal.Data() &&
+        g_genericDataMountReady == bool(readOnlyPublication) && volume && volume == g_genericNormal.Data() &&
         volume->mode == VolumeMode::ReadOnly && binding->parent == g_genericPinnedBootParent &&
         volume->bytes.length == bytes;
     if (admitted) {
@@ -565,7 +570,8 @@ bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
         admitted = !g_privateBootWrite.parent && !g_writes.Closed() && !g_writes.Active() &&
                    g_blockLeases.Install(&lease, 1, true);
         if (admitted) g_genericCheckedData = {
-            binding->partition, g_genericGeneration, inventoryEpoch, uuid, caller, owner->incarnation};
+            binding->partition, g_genericGeneration, inventoryEpoch, uuid, caller, owner->incarnation,
+            readOnlyPublication};
         SpinLockRelease(&g_writeLock);
     }
     SpinLockRelease(&g_deviceLock);
@@ -586,7 +592,7 @@ bool BeginGenericDirtyMarker(Device* data, const uint8_t (&filesystemUuid)[16], 
     const auto* worker = reinterpret_cast<const Process*>(caller);
     bool admitted = caller && caller == grant.owner && uuid == grant.filesystemUuid &&
         worker->isKernelThread && worker->incarnation == grant.ownerIncarnation &&
-        grant.marker == expected && grant.generation == g_genericGeneration &&
+        !grant.readOnlyPublication && grant.marker == expected && grant.generation == g_genericGeneration &&
         grant.inventoryEpoch == g_genericInventory && g_genericMode == GenericMode::Normal &&
         data == g_genericPinnedBootData && !g_genericDataMountReady && volume &&
         volume == g_genericNormal.Data() && binding->parent == grant.partition.parent &&

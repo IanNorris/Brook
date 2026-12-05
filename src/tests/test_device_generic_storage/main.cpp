@@ -122,21 +122,21 @@ static void TestPinnedMount(const char* arm) {
     assert(!DeviceAdmitStorageMount(&data, readOnly));
     assert(!DeviceGenericBootCheckView(&data));
     assert(!DevicePinGenericBootReadOnly(&esp, epoch));
-    assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+    assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
     assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
     assert(!DeviceAdmitCheckedGenericBootMount(&data, true));
     assert(DevicePinGenericBootReadOnly(&data, epoch));
     assert(DeviceGenericBootCheckView(&data) && !DeviceGenericBootCheckView(&esp));
     assert(!DeviceAdmitStorageMount(&data, readOnly));
-    assert(!DeviceReserveCheckedGenericData(&esp, epoch, dataBytes, filesystemUuid));
-    assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes - 1, filesystemUuid));
-    assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, emptyUuid));
+    assert(!DeviceReserveCheckedGenericData(&esp, epoch, dataBytes, filesystemUuid, 0));
+    assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes - 1, filesystemUuid, 0));
+    assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, emptyUuid, 0));
     if (!strcmp(arm, "marker") || !strcmp(arm, "marker-short") ||
         !strcmp(arm, "marker-flush-fail") || !strcmp(arm, "marker-stale")) {
         markerFault = !strcmp(arm, "marker-short");
         flushFault = !strcmp(arm, "marker-flush-fail");
         const bool stale = !strcmp(arm, "marker-stale");
-        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
         assert(!DeviceGenericBootCheckView(&data));
         assert(DeviceWriteCheckedGenericDataDirty(&esp, filesystemUuid) == -30);
         assert(DeviceWriteCheckedGenericDataDirty(&data, emptyUuid) == -30);
@@ -163,14 +163,14 @@ static void TestPinnedMount(const char* arm) {
         assert(markerWrites == unsigned(!stale) && markerFlushes == unsigned(flushable) && !writes);
     } else if (!strcmp(arm, "reserve")) {
         assert(DeviceCloseWrites());
-        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
         assert(DeviceReopenWrites());
         const auto previousCaller = caller;
         caller = 0;
-        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
         caller = previousCaller;
-        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
-        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
+        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
         assert(!DeviceInstallBootWriteLeases(&competing, 1));
         const char byte = 0;
         assert(DeviceWriteLeased(&parent, &data, 228 * Sector, &byte, 1) == -30);
@@ -178,16 +178,25 @@ static void TestPinnedMount(const char* arm) {
         assert(DeviceWrite(&data, 0, &byte, 1) == -30 && !writes);
     } else if (!strcmp(arm, "reserve-conflict")) {
         assert(DeviceInstallBootWriteLeases(&competing, 1));
-        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
     } else if (!strcmp(arm, "reserve-stale")) {
         Device newcomer{AsOps(PhysicalOps), "new-before-claim", DeviceType::Block, nullptr};
         assert(DeviceRegister(&newcomer));
-        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
-        assert(!DeviceReserveCheckedGenericData(&data, DeviceGenericInventoryEpoch(), dataBytes, filesystemUuid));
+        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, 0));
+        assert(!DeviceReserveCheckedGenericData(&data, DeviceGenericInventoryEpoch(), dataBytes, filesystemUuid, 0));
         assert(DeviceUnregister(&newcomer));
+    } else if (!strcmp(arm, "reserve-mounted")) {
+        constexpr uint64_t publication = 7;
+        assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, publication));
+        assert(DeviceAdmitCheckedGenericBootMount(&data, true));
+        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, publication));
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        assert(DeviceAdmitCheckedGenericBootMount(&data, false));
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        assert(!markerWrites && !markerFlushes && !writes);
     }
     assert(DeviceAdmitCheckedGenericBootMount(&data, true));
-    assert(!DeviceReserveCheckedGenericData(&data, DeviceGenericInventoryEpoch(), dataBytes, filesystemUuid));
+    assert(!DeviceReserveCheckedGenericData(&data, DeviceGenericInventoryEpoch(), dataBytes, filesystemUuid, 0));
     assert(!DeviceGenericBootCheckView(&data));
     assert(DeviceAdmitStorageMount(&data, readOnly) && readOnly);
     assert(!DeviceUnregister(&data) && !DeviceUnregister(&parent));
@@ -196,7 +205,7 @@ static void TestPinnedMount(const char* arm) {
     assert(DeviceRegister(&newDrive));
     Device clone{AsOps(AliasOps), "unrelated-p2", DeviceType::Block, nullptr};
     assert(DeviceRegisterGptAlias(&clone, {&newDrive, 2, Id(2), {228 * Sector, 100 * Sector}}));
-    assert(!DeviceReserveCheckedGenericData(&clone, DeviceGenericInventoryEpoch(), dataBytes, filesystemUuid));
+    assert(!DeviceReserveCheckedGenericData(&clone, DeviceGenericInventoryEpoch(), dataBytes, filesystemUuid, 0));
     char byte = 0;
     assert(newDrive.ops->read(&newDrive, 228 * Sector, &byte, 1) == -13);
     assert(clone.ops->read(&clone, 0, &byte, 1) == -13);
@@ -218,7 +227,8 @@ int main(int argc, char** argv)
     brook::checker.isKernelThread = true;
     brook::checker.incarnation = 41;
     if (argc == 2 && (!strcmp(argv[1], "pin") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
-                      !strcmp(argv[1], "reserve-conflict") || !strcmp(argv[1], "reserve-stale"))) {
+                      !strcmp(argv[1], "reserve-conflict") || !strcmp(argv[1], "reserve-stale") ||
+                      !strcmp(argv[1], "reserve-mounted"))) {
         TestPinnedMount(argv[1]);
         std::puts("generic checked mount pin: ok");
         return 0;
@@ -282,7 +292,7 @@ int main(int argc, char** argv)
     assert(!DevicePublishGenericRecoveryStorage(recovery, inventory - 1));
     assert(DevicePublishGenericRecoveryStorage(recovery, inventory));
     const uint8_t filesystemUuid[16]{17};
-    assert(!DeviceReserveCheckedGenericData(&data, inventory, 100 * Sector, filesystemUuid));
+    assert(!DeviceReserveCheckedGenericData(&data, inventory, 100 * Sector, filesystemUuid, 0));
     assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
 
     assert(DeviceIsRegisteredGptAlias(&data));

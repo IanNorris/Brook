@@ -15,7 +15,7 @@
 namespace {
 std::string scenario,record;
 std::vector<uint8_t> disk;
-brook::Vnode config{},marker{},source{};
+brook::Vnode config{},marker{},source{},checkedProfile{};
 unsigned opens=0,roots=0,leases=0,writes=0,flushes=0,cleans=0,unmounts=0,syncs=0;
 bool registered=false,bound=false,mounted=false,homeBound=false,owner=false,target=false;
 int Read(brook::Device*,uint64_t offset,void* p,uint64_t bytes){assert(offset+bytes<=disk.size());std::memcpy(p,disk.data()+offset,bytes);return int(bytes);}
@@ -107,6 +107,36 @@ extern "C" int VfsStatPath(const char* path,VnodeStat* out){assert(mounted);*out
                     !std::strcmp(path,"/nix/profile/share/applications")))out->isDir=true;
     return 0;
 }
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+static const char* resolvedPath = nullptr;
+static bool followedPath = false;
+int VfsPathResolve(const VfsPath&,const VfsPath&,const char* path,VfsPath* out,bool follow,bool) {
+    assert(mounted);
+    resolvedPath = path;
+    followedPath = follow;
+    const bool outside = (Is("checked-escaped-home") && !std::strcmp(path,"/nix/home/brook")) ||
+                         (Is("checked-escaped-file") && !std::strcmp(path,"/nix/bin/nix"));
+    ++roots;
+    *out={reinterpret_cast<void*>(outside?3:2),reinterpret_cast<VfsObject*>(2)};
+    return 0;
+}
+int VfsPathStat(const VfsPath&,VnodeStat* out) {
+    return followedPath ? VfsStatPath(resolvedPath,out) : VfsLstatPath(resolvedPath,out);
+}
+int VfsPathReadlink(const VfsPath&,char*,uint32_t) { assert(false);return -22; }
+Vnode* VfsPathOpen(const VfsPath& path,int flags,int*) {
+    assert(flags==VFS_O_METADATA && !std::strcmp(resolvedPath,"/nix"));
+    ++opens;
+    checkedProfile.refCount=1;
+    checkedProfile.mountOwner=path.attachment;
+    return &checkedProfile;
+}
+bool VfsMountReadOnly(const Vnode* node) { assert(node==&checkedProfile);return !Is("checked-rw"); }
+bool VfsVnodeIsPublishedRoot(Vnode* node,uint64_t publication,uint8_t drive) {
+    assert(node==&checkedProfile);
+    return publication==7 && drive==1;
+}
+#endif
 int VfsReadlink(const char* path,char* target,uint64_t capacity){
     if(!Managed())return -22;
     const char* value=nullptr;
@@ -134,6 +164,19 @@ int main(int argc,char** argv){
     record="BRKSTORE1 16777216 cf16f1ae-68c5-5fac-89e9-382b8af5cd5c\n";
     if(Is("header"))disk[1080]=0;
     if(Is("unclean")||Is("system-unclean"))disk[1082]=0;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if(scenario.rfind("checked-",0)==0) {
+        assert(brook::WritableDesktopPrepareDirect() && target);
+        mounted=true;
+        const auto details=brook::WritableDesktopValidateCheckedProfile(Is("checked-stale")?8:7,1);
+        if(Is("checked-ready"))assert(!details.status);
+        else if(Is("checked-escaped-home"))ExpectFailure(details,"/nix/home/brook","lstat",-18);
+        else if(Is("checked-escaped-file"))ExpectFailure(details,"/nix/bin/nix","stat",-18);
+        else ExpectFailure(details,"/nix","checked-read-only-publication",-13);
+        assert(!roots && !opens && !writes && !homeBound);
+        return 0;
+    }
+#endif
     if(scenario.rfind("direct-",0)==0) {
         scenario.erase(0,7);
         brook::WritableDesktopFailure details{};

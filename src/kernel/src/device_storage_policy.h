@@ -32,7 +32,8 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch);
 // Only the checker worker may call this after the closed checker and fresh
 // header check. Reserves ownership without publishing a writer or a mount.
 bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
-                                     uint64_t bytes, const uint8_t (&filesystemUuid)[16]);
+                                     uint64_t bytes, const uint8_t (&filesystemUuid)[16],
+                                     uint64_t readOnlyPublication);
 // Pre-publication marker transaction, bound to the reserving checker worker.
 int DeviceWriteCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);
 int DeviceFlushCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);

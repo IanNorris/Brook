@@ -1203,13 +1203,14 @@ add_test(NAME test_device_generic_checked_mount COMMAND test_device_generic_stor
 add_test(NAME test_device_generic_checked_reservation COMMAND test_device_generic_storage reserve)
 add_test(NAME test_device_generic_checked_lease_conflict COMMAND test_device_generic_storage reserve-conflict)
 add_test(NAME test_device_generic_checked_stale_epoch COMMAND test_device_generic_storage reserve-stale)
+add_test(NAME test_device_generic_checked_ro_publication COMMAND test_device_generic_storage reserve-mounted)
 foreach(mode marker marker-short marker-flush-fail marker-stale)
     add_test(NAME test_device_generic_checked_${mode} COMMAND test_device_generic_storage ${mode})
     set_tests_properties(test_device_generic_checked_${mode} PROPERTIES TIMEOUT 15)
 endforeach()
 set_tests_properties(test_device_generic_storage test_device_generic_checked_mount
     test_device_generic_checked_reservation test_device_generic_checked_lease_conflict
-    test_device_generic_checked_stale_epoch PROPERTIES TIMEOUT 15)
+    test_device_generic_checked_stale_epoch test_device_generic_checked_ro_publication PROPERTIES TIMEOUT 15)
 add_host_test(test_block_write_leases)
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)
@@ -1219,6 +1220,7 @@ target_compile_options(test_writable_desktop_plan PRIVATE "-iquote${BROOK_ROOT}/
 add_executable(test_writable_desktop "${BROOK_ROOT}/src/tests/test_writable_desktop/main.cpp"
     "${BROOK_ROOT}/src/kernel/src/writable_desktop.cpp")
 target_compile_options(test_writable_desktop PRIVATE -Wall -Wextra -Werror -O2 -DBROOK_HOST_TEST
+    -DBROOK_GENERIC_WRITABLE_DATA_TEST=1
     "-iquote${BROOK_ROOT}/src/kernel/src")
 add_test(NAME test_writable_desktop COMMAND python3 "${BROOK_ROOT}/src/tests/test_writable_desktop/run.py" "$<TARGET_FILE:test_writable_desktop>")
 set_tests_properties(test_writable_desktop PROPERTIES TIMEOUT 90)

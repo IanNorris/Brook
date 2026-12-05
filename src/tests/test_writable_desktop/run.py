@@ -13,5 +13,6 @@ with tempfile.TemporaryDirectory(prefix='brook-writable-boot-') as temp:
         'direct-payload','direct-home','direct-ready','direct-target','direct-occupied',
         'direct-missing-index','direct-exec-mode','direct-legacy-profile-mode',
         'direct-managed-ready','direct-managed-current','direct-managed-alias','direct-managed-missing-generation',
+        'checked-ready','checked-stale','checked-rw','checked-escaped-home','checked-escaped-file',
         'system-ready','system-no-marker','system-absent','system-unclean'):
         subprocess.run([sys.argv[1],str(image),scenario],check=True,timeout=10)

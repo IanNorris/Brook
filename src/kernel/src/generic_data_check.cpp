@@ -143,7 +143,9 @@ bool CheckFilesystem(Device* data) {
     return true;
 }
 
-bool MountStore(Device* data) {
+constexpr uint8_t CheckedStoreDrive = 1;
+
+bool MountStore(Device* data, uint64_t& publication) {
     VnodeStat target{};
     int status = VfsLstatPath("/nix", &target);
     if (status == -2) {
@@ -154,10 +156,11 @@ bool MountStore(Device* data) {
 
     // The generic boot path reserves drive 0 for the capsule and leaves 1
     // free for this one persistent read-only mount.
-    constexpr uint8_t drive = 1;
+    constexpr uint8_t drive = CheckedStoreDrive;
     if (!Ext2DriveAvailable(drive) || !Ext2BindDevice(drive, data)) return false;
     if (!DeviceAdmitCheckedGenericBootMount(data, true)) return false;
-    if (!VfsMountConfigured("/nix", "ext2", drive, MountReadOnly | MountNoSuid | MountNoDev)) {
+    if (!VfsMountConfiguredWithPublication("/nix", "ext2", drive, MountReadOnly | MountNoSuid | MountNoDev,
+                                           &publication)) {
         DeviceAdmitCheckedGenericBootMount(data, false);
         VfsDrainMountCleanup();
         return false;
@@ -191,18 +194,31 @@ void Work(void*) {
         Refuse("data identity or geometry changed during the checker");
         return;
     }
+    uint64_t publication = 0;
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
-    if (reserveData && ShutdownLaunchAllowed()) {
-        uint8_t uuid[16]{};
-        for (unsigned i = 0; i < sizeof(uuid); ++i) uuid[i] = after[104 + i];
-        const bool reserved = DeviceReserveCheckedGenericData(pending, targetEpoch, targetBytes, uuid);
-        KLog("generic-storage: checked-data fixture ownership %s", reserved ? "reserved" : "refused");
-    }
+    WritableDesktopFailure destination{};
+    const bool prepareWritable = reserveData && ShutdownLaunchAllowed() && WritableDesktopPrepareDirect(&destination);
+    if (reserveData && destination.status)
+        KLog("generic-storage: checked-data home destination rejected (%s, %d)", destination.check, destination.status);
 #endif
-    if (!ShutdownLaunchAllowed() || !MountStore(pending)) {
+    if (!ShutdownLaunchAllowed() || !MountStore(pending, publication)) {
         Refuse("read-only mount or installed profile validation failed");
         return;
     }
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if (prepareWritable && ShutdownLaunchAllowed()) {
+        const auto profile = WritableDesktopValidateCheckedProfile(publication, CheckedStoreDrive);
+        if (profile.status)
+            KLog("generic-storage: scoped checked-data profile rejected (%s, %s, %d)",
+                 profile.path, profile.check, profile.status);
+        else {
+            uint8_t uuid[16]{};
+            for (unsigned i = 0; i < sizeof(uuid); ++i) uuid[i] = after[104 + i];
+            const bool reserved = DeviceReserveCheckedGenericData(pending, targetEpoch, targetBytes, uuid, publication);
+            KLog("generic-storage: checked-data fixture ownership %s", reserved ? "reserved" : "refused");
+        }
+    }
+#endif
     KLog("generic-storage: checked /nix ready read-only");
     BootLogoStatus(92, "Data checked read-only");
     GenericStartupAfterCheckedStore();
