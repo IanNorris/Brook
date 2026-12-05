@@ -185,6 +185,11 @@ void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride
                        uint32_t sw, uint32_t sh, int32_t mx, int32_t my);
 bool WmRestartPromptRect(uint32_t sw,uint32_t sh,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h);
 bool WmRestartPromptPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh);
+// The timed restart countdown is modal: it is centred on every output over a
+// scrim, takes every key press (Enter confirms the focused action, Esc is
+// "Not now", Tab and the arrows move focus) and every pointer press.
+bool WmRestartPromptModal();
+bool WmRestartPromptKey(const InputEvent& event);
 bool WmRestartPendingPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh);
 bool WmBootSummaryRect(uint32_t,uint32_t,int32_t*,int32_t*,uint32_t*,uint32_t*);
 static constexpr uint8_t WM_CHROME_TITLE_ALPHA = 255;

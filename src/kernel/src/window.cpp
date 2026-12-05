@@ -3290,25 +3290,72 @@ bool WmRestartPromptRect(uint32_t sw,uint32_t sh,int32_t* x,int32_t* y,uint32_t*
     return true;
 }
 
+// Keyboard focus on the modal prompt's actions: 0 the primary action
+// (Restart now / Keep testing), 1 the second (Not now / Go back). It resets
+// for each new prompt and follows the pointer over an action.
+namespace {
+uint32_t restartFocusToken;
+uint32_t restartFocus;
+uint64_t restartShownTick;
+uint32_t RestartFocusFor(const ShutdownRestartStatus& status) {
+    if (restartFocusToken!=status.token) {
+        restartFocusToken=status.token;restartFocus=0;restartShownTick=ApicTickCount();
+    }
+    return restartFocus;
+}
+// Someone typing when the prompt appears must not answer it with Enter.
+constexpr uint64_t RestartKeyGuardMs=750;
+// The action at index, exactly as a click on it.
+void RestartPromptAct(const ShutdownRestartStatus& status,int action) {
+    restartMenuOpen=false;
+    if (action==0) ShutdownRestartPromptChoose(status.token,true,status.trialChoice);
+    else if (action==1) ShutdownRestartPromptChoose(status.token,status.trialChoice);
+    else ShutdownRestartPromptChoose(status.token,false); // the close button
+    CompositorMarkDirty();CompositorWake();
+}
+}
+
+bool WmRestartPromptModal() {
+    return g_wmActive && ShutdownRestartPromptStatus().decision==RestartDecision::Prompting;
+}
+
+bool WmRestartPromptKey(const InputEvent& ev) {
+    if (ev.type!=InputEventType::KeyPress) return false; // releases reach their clients
+    const auto status=ShutdownRestartPromptStatus();
+    if (!g_wmActive || status.decision!=RestartDecision::Prompting) return false;
+    const uint32_t focus=RestartFocusFor(status);
+    switch (ev.scanCode) {
+    case 0x0F: // Tab (Shift+Tab goes back; with two actions both wrap alike)
+    case SC_EXT_LEFT:
+    case SC_EXT_RIGHT:
+        restartFocus=focus^1u;
+        CompositorMarkDirty();CompositorWake();
+        break;
+    case 0x1C: // Enter
+    case 0x39: // Space
+        if (ApicTickCount()-restartShownTick>=RestartKeyGuardMs) RestartPromptAct(status,int(focus));
+        break;
+    case 0x01: // Esc: "Not now", as the close button
+        RestartPromptAct(status,-1);
+        break;
+    default: break; // modal: other keys do not reach the desktop
+    }
+    return true;
+}
+
 bool WmRestartPromptPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh) {
     const auto status=ShutdownRestartPromptStatus();
     const auto rect=RestartPopupRect(sw,sh,status);
     if (!rect.contains(x,y)) {
         if (restartMenuOpen) {restartMenuOpen=false;CompositorMarkDirty();}
-        return false;
+        // The countdown is modal: a press beside it does nothing else.
+        return g_wmActive && status.decision==RestartDecision::Prompting;
     }
     const auto style=WmChromeStyle();
     if (status.decision==RestartDecision::Prompting) {
-        if (ChromeNoticeActionRect(style,rect,2,0).contains(x,y)) {
-            restartMenuOpen=false;
-            ShutdownRestartPromptChoose(status.token,true,status.trialChoice);
-        } else if (ChromeNoticeActionRect(style,rect,2,1).contains(x,y)) {
-            restartMenuOpen=false;
-            ShutdownRestartPromptChoose(status.token,status.trialChoice);
-        } else if (ChromeNoticeCloseRect(style,rect).contains(x,y)) {
-            restartMenuOpen=false;
-            ShutdownRestartPromptChoose(status.token,false);
-        }
+        if (ChromeNoticeActionRect(style,rect,2,0).contains(x,y)) RestartPromptAct(status,0);
+        else if (ChromeNoticeActionRect(style,rect,2,1).contains(x,y)) RestartPromptAct(status,1);
+        else if (ChromeNoticeCloseRect(style,rect).contains(x,y)) RestartPromptAct(status,-1);
     } else {
         if (ChromeNoticeActionRect(style,rect,1,0).contains(x,y)) ShutdownRestartPendingNow();
         restartMenuOpen=false;
@@ -3335,6 +3382,18 @@ static void WmCaptureRestartPrompt(uint32_t sw,uint32_t sh,int32_t mx,int32_t my
     model.kind=ChromeShellKind::Notification;
     model.rect=rect;
     model.mouseX=mx;model.mouseY=my;
+    if (prompt) {
+        // Keyboard focus shows as the action's hover state; the pointer over
+        // an action moves the focus there, so Enter and a click agree.
+        const auto style=WmChromeStyle();
+        uint32_t focus=RestartFocusFor(status);
+        for (uint32_t i=0;i<2;++i)
+            if (ChromeNoticeActionRect(style,rect,2,i).contains(mx,my)) restartFocus=focus=i;
+        if (!ChromeNoticeActionRect(style,rect,2,focus).contains(mx,my)) {
+            const auto action=ChromeNoticeActionRect(style,rect,2,focus);
+            model.mouseX=action.x+action.w/2;model.mouseY=action.y+action.h/2;
+        }
+    }
     auto& notice=model.tray.notice;
     strcpy(notice.app,"Brook");
     if (prompt && status.trialChoice) {
@@ -3388,6 +3447,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
         break;
     case WmShellSurfaceKind::AgentStatus: // Drawn by the kernel on the shared overlay.
     case WmShellSurfaceKind::SnipToast:
+    case WmShellSurfaceKind::RestartScrim:
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: WmCapturePerformanceHud(screenW, screenH, mx, my, model); break;
     case WmShellSurfaceKind::RestartPrompt: WmCaptureRestartPrompt(screenW,screenH,mx,my,model); break;
@@ -4274,6 +4334,15 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
     case WmShellSurfaceKind::NotificationHistory:
     case WmShellSurfaceKind::SnipToast:
     case WmShellSurfaceKind::Notification: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
+    case WmShellSurfaceKind::RestartScrim: {
+        // Flush with the output: square, no shadow, translucent pixels kept
+        // as drawn (never marked opaque). Blurred where the backend blurs.
+        auto s=ChromeShellSurfaceRecord(BROOK_DESKTOP_SURFACE_BOOT_SUMMARY,
+                                        {surface.x,surface.y,int(surface.w),int(surface.h)},false,key,255,{});
+        s.flags=0;
+        if (surface.material) {s.material=BROOK_DESKTOP_MATERIAL_GLASS;s.level=CompositorMaterialBlur();}
+        return s;
+    }
     }
     return ChromeShellSurfaceRecord(kind,{surface.x,surface.y,int(surface.w),int(surface.h)},surface.material,key,
                                     CompositorShellMaterialOpacity(),WmChromeSurfaceEffects());

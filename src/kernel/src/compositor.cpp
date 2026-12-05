@@ -66,6 +66,7 @@
 #include "display_power.h"
 #include "display_output.h"
 #include "shell_output_layout.h"
+#include "restart_modal_layout.h"
 #if (defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP)) || defined(BROOK_TEST_LIVE_CAPTURE)
 #include "intel_bdw_scanout_target.h"
 #endif
@@ -2414,6 +2415,27 @@ static bool ShellTaskbarBand(int32_t mx, int32_t my)
     return ShellTaskbarAt(layout, WmMetric(WM_TASKBAR_HEIGHT), ShellHiddenMask(layout), mx, my).output >= 0;
 }
 
+// The modal restart countdown's views: one per enabled output, of a common
+// size, centred (restart_modal_layout.h). Desktop coordinates.
+static uint32_t RestartModalViewsNow(const OutputLayout& layout, RestartModalView (&views)[OutputMax])
+{
+    return RestartModalViews(layout, {0, 0, g_deskWidth, g_deskHeight}, views, OutputMax);
+}
+// The modal view under the pointer, else the shell output's.
+static ShellView RestartModalPointerView(int32_t mx, int32_t my)
+{
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    RestartModalView views[OutputMax];
+    const uint32_t count = RestartModalViewsNow(layout, views);
+    if (!count) return ShellViewFor(0);
+    int at = RestartModalViewAt(views, count, layout, mx, my);
+    for (uint32_t i = 0; at < 0 && i < count; ++i)
+        if (views[i].output == WmShellOutput()) at = int(i);
+    const auto& v = views[at < 0 ? 0 : at];
+    return {v.output, v.x, v.y, v.w, v.h};
+}
+
 // One compositor-thread snapshot feeds the local layer and renderer capture.
 // surfaces[] are in their view's (output's) coordinates; slots and records
 // carry desktop coordinates.
@@ -2461,23 +2483,38 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     WmShellTrayGeometry tray{};
     WmGetShellTrayGeometry(owner.w, owner.h, ownerMx, ownerMy, tray);
     const ShellView primary=multi ? ShellViewOf(outputs,0) : owner;
+    // The restart countdown is modal and shown on every output (each in a
+    // view of the common size); the pending-restart menu is on the shell
+    // output, by its taskbar entry.
     WmShellSurface restart{WmShellSurfaceKind::RestartPrompt,0,0,0,0,true};
-    const bool restartVisible=WmRestartPromptRect(primary.w,primary.h,&restart.x,&restart.y,&restart.w,&restart.h);
+    const bool restartModal = WmRestartPromptModal();
+    RestartModalView restartViews[OutputMax];
+    const uint32_t restartViewCount = restartModal ? RestartModalViewsNow(outputs, restartViews) : 0;
+    const ShellView restartView = restartViewCount
+        ? ShellView{restartViews[0].output, restartViews[0].x, restartViews[0].y, restartViews[0].w, restartViews[0].h}
+        : owner;
+    const bool restartVisible=(!restartModal || restartViewCount) &&
+        WmRestartPromptRect(restartView.w,restartView.h,&restart.x,&restart.y,&restart.w,&restart.h);
+    const bool modal = restartModal && restartVisible;
     frame.agent = AgentStatusSnapshot();
     WmShellSurface agent{WmShellSurfaceKind::AgentStatus,0,0,0,0,true};
     const bool agentVisible = frame.agent.visible && !restartVisible &&
         WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h);
     frame.agentMouseX = int32_t(int64_t(mx) - primary.x);
     frame.agentMouseY = int32_t(int64_t(my) - primary.y);
-    const uint32_t count = WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup, tray.menu,
-                                          tray.notice, tray.windowMenu, restartVisible && owner.output==0);
+    // While the countdown is modal it and its scrim are the only shell
+    // surfaces: the scrim covers the taskbars, and the shared pixel layer
+    // needs disjoint rectangles.
+    const uint32_t count = modal ? 0 : WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup,
+                                                       tray.menu, tray.notice, tray.windowMenu, restartVisible);
     WmShellSurface notification{};
-    const bool notificationAvailable = !restartVisible && WmNotificationSurface(primary.w, primary.h, notification);
+    const bool notificationAvailable = !restartVisible && WmNotificationSurface(owner.w, owner.h, notification);
     uint32_t kindMask = 0;
     bool diskVisible = false;
     auto statsPanel = DesktopStatsPanel::None;
     auto append = [&](WmShellSurface surface, const ShellView& view, uint64_t key, uint8_t detached) {
         const bool lastSurface = surface.kind == WmShellSurfaceKind::RestartPrompt ||
+                                 surface.kind == WmShellSurfaceKind::RestartScrim ||
                                  surface.kind == WmShellSurfaceKind::AgentStatus;
         if (frame.count >= WM_SHELL_SURFACE_LIMIT ||
             ((restartVisible || agentVisible) && !lastSurface && frame.count+1==WM_SHELL_SURFACE_LIMIT)) return;
@@ -2535,7 +2572,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
             append(surface, owner, key, 0);
         }
     }
-    for (uint32_t i = 0; multi && i < outputs.count; ++i) {
+    for (uint32_t i = 0; multi && !modal && i < outputs.count; ++i) {
         if (i == owner.output || !outputs.enabled(i)) continue;
         const ShellView view = ShellViewOf(outputs, i);
         const int32_t localMx = int32_t(int64_t(mx) - view.x), localMy = int32_t(int64_t(my) - view.y);
@@ -2560,10 +2597,12 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
             append(toast, primary, toastKey, 0);
         }
     }
+    // System notifications (the pending-restart notice among them) are on
+    // the shell output, with the taskbar and its popups.
     if (notificationAvailable) {
         bool free = true;
         for (uint32_t i = 0; i < frame.count; ++i) {
-            if (frame.views[i].output != primary.output) continue;
+            if (frame.views[i].output != owner.output) continue;
             const auto& other = frame.surfaces[i];
             if (int64_t(notification.x) < int64_t(other.x) + other.w &&
                 int64_t(other.x) < int64_t(notification.x) + notification.w &&
@@ -2571,17 +2610,45 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
                 int64_t(other.y) < int64_t(notification.y) + notification.h) free = false;
         }
         if (free) {
-            const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
             const uint32_t prevCount = frame.count;
             kindMask |= 1u << uint32_t(notification.kind);
-            append(notification,primary,ShellServiceCapture(notification,primary.w,primary.h,now,x,y),0);
+            append(notification,owner,ShellServiceCapture(notification,owner.w,owner.h,now,ownerMx,ownerMy),0);
             WmNotificationVisible(frame.count != prevCount);
         }
     }
-    if (restartVisible) {
-        const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
+    if (modal) {
+        // One capture (hover from the view under the pointer) drawn in every
+        // output's view, each over its scrim bands. Glass blurs the scrim
+        // where the backend blurs; otherwise it only dims.
+        const ShellView hover = RestartModalPointerView(mx, my);
+        const int32_t x=int32_t(int64_t(mx)-hover.x),y=int32_t(int64_t(my)-hover.y);
+        const uint64_t key = ShellServiceCapture(restart,restartView.w,restartView.h,now,x,y);
+        const bool blur = CompositorGlassActive() && CompositorMaterialBlur() && CompositorBackendBlurActive();
+        const uint64_t scrimKey = 0x5343524d00000000ull | (blur ? 2u : 1u);
         kindMask |= 1u << uint32_t(restart.kind);
-        append(restart,primary,ShellServiceCapture(restart,primary.w,primary.h,now,x,y),0);
+        // Every prompt first: with more outputs than surface slots the
+        // scrim bands are what is dropped.
+        for (uint32_t i = 0; i < restartViewCount; ++i)
+            append(restart, {restartViews[i].output, restartViews[i].x, restartViews[i].y,
+                             restartViews[i].w, restartViews[i].h}, key, 0);
+        for (uint32_t i = 0; i < restartViewCount; ++i) {
+            const auto& v = restartViews[i];
+            const ShellView view{v.output, v.x, v.y, v.w, v.h};
+            const ShellView output = multi ? ShellViewOf(outputs, v.output) : ShellView{0, 0, 0, width, height};
+            OutputRect bands[4];
+            const uint32_t n = RestartScrimBands({output.x, output.y, output.w, output.h},
+                {int32_t(int64_t(view.x) + restart.x), int32_t(int64_t(view.y) + restart.y), restart.w, restart.h},
+                bands);
+            for (uint32_t b = 0; b < n; ++b) {
+                const WmShellSurface scrim{WmShellSurfaceKind::RestartScrim,
+                    int32_t(int64_t(bands[b].x) - output.x), int32_t(int64_t(bands[b].y) - output.y),
+                    bands[b].w, bands[b].h, blur};
+                append(scrim, output, scrimKey, 0);
+            }
+        }
+    } else if (restartVisible) {
+        kindMask |= 1u << uint32_t(restart.kind);
+        append(restart,owner,ShellServiceCapture(restart,owner.w,owner.h,now,ownerMx,ownerMy),0);
     }
     if (agentVisible) {
         const auto hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
@@ -2617,6 +2684,15 @@ static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t*
     }
     if (surface.kind == WmShellSurfaceKind::SnipToast) {
         SnipDrawToast(base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
+        return;
+    }
+    if (surface.kind == WmShellSurfaceKind::RestartScrim) {
+        // Black at 40% over the blurred backdrop, 55% where it only dims.
+        const uint32_t dim = surface.material ? 0x66000000u : 0x8c000000u;
+        for (uint32_t y = 0; y < surface.h && uint64_t(surface.y) + y < view.h; ++y) {
+            uint32_t* row = base + uint64_t(uint32_t(surface.y) + y) * stride + uint32_t(surface.x);
+            for (uint32_t x = 0; x < surface.w && uint64_t(surface.x) + x < view.w; ++x) row[x] = dim;
+        }
         return;
     }
     if (!(frame.fallbackMask >> i & 1u)) {
@@ -2667,7 +2743,9 @@ static DesktopOverlaySurfacePlan RasterShellLayer(uint32_t* pixels, uint32_t str
         DrawShellFrameSurface(frame, i, pixels, stride);
         const auto& record = frame.records[i];
         const ChromeAlphaRect rect{s.x, s.y, s.w, s.h};
-        if (record.material == BROOK_DESKTOP_MATERIAL_GLASS) {
+        if (own.kind == WmShellSurfaceKind::RestartScrim) {
+            // Translucent as drawn: neither material alpha nor opaque.
+        } else if (record.material == BROOK_DESKTOP_MATERIAL_GLASS) {
             ChromeFillAlpha(pixels, stride, width, height, rect, CompositorMaterialOpacity());
             const unsigned radius = record.radii[0];
             for (unsigned row = 0; row < radius; ++row) {
@@ -3710,6 +3788,8 @@ static void CompositorInputWM()
                 continue;
             }
             if (WmBuildFeatureKey(ev)) continue;
+            // The modal restart countdown takes every key press.
+            if (WmRestartPromptKey(ev)) continue;
             GlobalShortcutContext context{};
             context.launcherVisible=WmLauncherVisible();
             context.volumePopupVisible=WmTaskbarPopupDismissible();
@@ -3795,7 +3875,7 @@ static void CompositorInputWM()
             const bool launcher=WmLauncherVisible();
             const bool taskbarPanel = WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h);
             overlay=launcher || taskbarPanel || ShellTaskbarBand(mx,my) ||
-                    WmDockPointerOwned(dx,dy,dv.w,dv.h);
+                    WmDockPointerOwned(dx,dy,dv.w,dv.h) || WmRestartPromptModal();
             // Shell surfaces own the pointer: no window may acquire a lock
             // while it is over the taskbar, launcher or volume popup.
             if(overlay)WmPointerSetHover(-1);
@@ -3803,9 +3883,10 @@ static void CompositorInputWM()
                     WmTaskbarStatsContains(sx, sy, sv.w, sv.h);
             int32_t restartX, restartY;
             uint32_t restartW, restartH;
+            // Notifications are on the shell output (CaptureShellFrame).
             const bool notificationEvent = SystemNotificationsEnabled() &&
-                    !WmRestartPromptRect(dv.w,dv.h,&restartX,&restartY,&restartW,&restartH) &&
-                    WmNotificationPointer(dx,dy,dv.w,dv.h,kind==DesktopPointerEvent::Down,ev.scanCode,
+                    !WmRestartPromptRect(sv.w,sv.h,&restartX,&restartY,&restartW,&restartH) &&
+                    WmNotificationPointer(sx,sy,sv.w,sv.h,kind==DesktopPointerEvent::Down,ev.scanCode,
                                           kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
             const bool trayEvent = notificationEvent || ((!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
                     kind == DesktopPointerEvent::Down, ev.scanCode,
@@ -4282,8 +4363,11 @@ static void CompositorHandleMouseWM()
         DbgPrintf("WM: click at (%d,%d)\n", mx, my);
         // Transient flyouts consume their dismissing clicks. Pinned panels
         // handle only their own controls and let desktop clicks through.
+        // The countdown's press is in the modal view under the pointer; the
+        // pending-restart menu is on the shell output.
+        const ShellView rv = WmRestartPromptModal() ? RestartModalPointerView(mx, my) : sv;
         if (WmRestartPendingPress(sx, sy, sv.w, sv.h) ||
-            WmRestartPromptPress(dockX, dockY, dv.w, dv.h) ||
+            WmRestartPromptPress(int32_t(int64_t(mx) - rv.x), int32_t(int64_t(my) - rv.y), rv.w, rv.h) ||
             WmVolumeLeftPress(sx, sy, sv.w, sv.h) ||
             WmTrayFlyoutPress(sx, sy, sv.w, sv.h) ||
             WmPerformanceHudPress(sx, sy, sv.w, sv.h))

@@ -3,6 +3,7 @@
 #include "display_output.h"
 #include "desktop_pointer_motion.h"
 #include "shell_output_layout.h"
+#include "restart_modal_layout.h"
 
 #include <assert.h>
 #include <initializer_list>
@@ -283,6 +284,50 @@ void TestOuterEdges()
     assert(!OutputOuterEdgeBand(single, 0, true, 1919, 10, 0));
 }
 
+// The modal restart countdown (5 Dec): a view of the common size centred on
+// every enabled output, and the scrim as the output minus the prompt.
+void TestRestartModal()
+{
+    RestartModalView views[OutputMax];
+    const OutputLayout pair = LayoutOf({{0, 0, 3840, 2160}, {3840, 0, 3840, 2160}});
+    assert(RestartModalViews(pair, {}, views, OutputMax) == 2);
+    assert(views[0].output == 0 && views[0].x == 0 && views[0].y == 0 && views[0].w == 3840 && views[0].h == 2160);
+    assert(views[1].output == 1 && views[1].x == 3840 && views[1].y == 0);
+    assert(RestartModalViewAt(views, 2, pair, 5000, 10) == 1 && RestartModalViewAt(views, 2, pair, 10, 10) == 0);
+    assert(RestartModalViewAt(views, 2, pair, 8000, 10) == -1);
+    // Mixed sizes: the smallest width and height, centred in each output.
+    const OutputLayout mixed = LayoutOf({{0, 0, 3840, 2160}, {3840, 200, 1920, 1200}});
+    assert(RestartModalViews(mixed, {}, views, OutputMax) == 2);
+    assert(views[0].w == 1920 && views[0].h == 1200 && views[0].x == 960 && views[0].y == 480);
+    assert(views[1].x == 3840 && views[1].y == 200);
+    assert(RestartModalViewAt(views, 2, mixed, 100, 100) == 0); // outside the view, inside output 0
+    // A dark (disabled) output is skipped; no outputs: the fallback desktop.
+    OutputLayout dark = pair;
+    dark.outputs[0].enabled = false;
+    assert(RestartModalViews(dark, {}, views, OutputMax) == 1 && views[0].output == 1);
+    assert(RestartModalViews(OutputLayout{}, {0, 0, 1024, 768}, views, OutputMax) == 1 && views[0].w == 1024);
+    assert(RestartModalViews(OutputLayout{}, {}, views, OutputMax) == 0);
+    assert(RestartModalViews(pair, {}, views, 1) == 1);
+
+    // Scrim bands tile the output exactly, around the hole, disjointly.
+    OutputRect bands[4];
+    const OutputRect out{3840, 0, 3840, 2160}, hole{3840 + 1420, 800, 1000, 300};
+    const uint32_t n = RestartScrimBands(out, hole, bands);
+    assert(n == 4);
+    uint64_t area = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        area += uint64_t(bands[i].w) * bands[i].h;
+        assert(!OutputOverlapArea(bands[i], hole));
+        for (uint32_t j = i + 1; j < n; ++j) assert(!OutputOverlapArea(bands[i], bands[j]));
+        assert(OutputOverlapArea(bands[i], out) == uint64_t(bands[i].w) * bands[i].h);
+    }
+    assert(area == uint64_t(3840) * 2160 - uint64_t(1000) * 300);
+    // A hole flush with the top and left leaves two bands; none: the output.
+    assert(RestartScrimBands(out, {3840, 0, 100, 100}, bands) == 2);
+    assert(RestartScrimBands(out, {}, bands) == 1 && bands[0] == out);
+    assert(RestartScrimBands(out, {0, 0, 100, 100}, bands) == 1 && bands[0] == out);
+}
+
 int main()
 {
     TestRegistry();
@@ -292,6 +337,7 @@ int main()
     TestPointerClamp();
     TestShellLayout();
     TestOuterEdges();
+    TestRestartModal();
     puts("test_display_output: ok");
     return 0;
 }

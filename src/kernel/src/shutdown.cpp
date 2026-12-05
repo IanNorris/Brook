@@ -1136,11 +1136,16 @@ void ShutdownRestartPending(RestartReason reason) {
     if (restartPending!=RestartReason::BootUpdate) restartPending=reason;
     const auto pending = restartPending;
     SpinLockRelease(&lock);
-    if (pending == RestartReason::BootUpdate || pending == RestartReason::SoftwareUpdate) {
-        SystemNotice notice{0x52535441u, SystemNoticeSeverity::Warning,
+    // Every pending restart is announced through the system notifications
+    // (on the shell output), as well as the taskbar's restart entry.
+    if (pending != RestartReason::None) {
+        const SystemNotice update{0x52535441u, SystemNoticeSeverity::Warning,
             {0,2,"Brook","Restart needed","Restart to finish installing the update",{"Restart now","Later"}},
             [](uint32_t action){if (!action) ShutdownRestartPendingNow();}};
-        SystemNoticePublish(notice);
+        const SystemNotice agent{0x52535441u, SystemNoticeSeverity::Warning,
+            {0,2,"Brook","Restart needed","Restart to apply the changes an agent staged",{"Restart now","Later"}},
+            [](uint32_t action){if (!action) ShutdownRestartPendingNow();}};
+        SystemNoticePublish(pending == RestartReason::Agent ? agent : update);
     }
     CompositorMarkDirty();CompositorWake();
 }
