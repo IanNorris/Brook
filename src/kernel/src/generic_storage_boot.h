@@ -34,7 +34,8 @@ struct GenericSataInventory {
     install_boot::GptDiskCandidate disk{};
     install_boot::GptPartitionCandidate parts[install_boot::MaxResolvedPartitions]{};
     size_t count = 0;
-    alignas(16) uint8_t primary[TableBytes], backup[TableBytes];
+    alignas(16) uint8_t primary[TableBytes]{};
+    alignas(16) uint8_t backup[TableBytes]{};
 
     template <typename Read>
     bool Scan(uintptr_t parent, uint64_t sectors, uint32_t blockSize, Read read) {

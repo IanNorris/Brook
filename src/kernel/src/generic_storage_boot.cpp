@@ -8,6 +8,13 @@
 
 namespace brook {
 #if defined(BROOK_GENERIC_INSTALL)
+namespace {
+// Bounded boot-only scratch. Static initialization must not use the hosted
+// C++ guard or constructor runtime in the freestanding kernel.
+GenericSataInventory inventory{};
+install_boot::VolumeResolution normal{};
+install_boot::RecoveryVolumeAdmission repair{};
+}
 
 void GenericBootStorageInitialize(const BootInstallStorage& storage, bool recovery) {
     using namespace install_boot;
@@ -18,11 +25,7 @@ void GenericBootStorageInitialize(const BootInstallStorage& storage, bool recove
         return;
     }
 
-    // Bounded boot-only scratch and policy tables. This producer runs once
-    // before mounting any permanent filesystem, on the BSP.
-    static GenericSataInventory inventory;
-    static VolumeResolution normal;
-    static RecoveryVolumeAdmission repair;
+    // This producer runs once on the BSP before permanent mounts.
     const auto read = [parent, epoch](uint64_t offset, void* out, uint32_t bytes) {
         return DeviceGenericDiscoveryRead(parent, epoch, offset, out, bytes) == int(bytes);
     };
