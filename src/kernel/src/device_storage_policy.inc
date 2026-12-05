@@ -32,6 +32,9 @@ uintptr_t g_genericCookie = 0;
 uint64_t g_genericInventory = 0;
 uint64_t g_genericGeneration = 0;
 size_t g_genericInflight = 0;
+Device* g_genericPinnedBootData = nullptr;
+Device* g_genericPinnedBootParent = nullptr;
+bool g_genericDataMountReady = false;
 
 int GenericBlockRead(Device*, uint64_t, void*, uint64_t);
 int GenericBlockWrite(Device*, uint64_t, const void*, uint64_t);
@@ -52,7 +55,8 @@ const GenericBinding* BindingLocked(const Device* device)
 
 void RevokeGenericInventoryLocked()
 {
-    g_genericMode = GenericMode::Unresolved;
+    if (!g_genericPinnedBootParent)
+        g_genericMode = GenericMode::Unresolved;
     ++g_genericInventory;
 }
 
@@ -90,6 +94,8 @@ bool UnregisterGenericBinding(size_t index)
 {
     if (!g_genericStorage)
         return true;
+    if (g_devices[index] == g_genericPinnedBootData || g_devices[index] == g_genericPinnedBootParent)
+        return false;
     const auto& existing = g_genericBindings[index];
     if (existing.driver && (g_genericInflight || g_genericInventory == (~uint64_t{0})))
         return false;
@@ -403,7 +409,7 @@ uint32_t GenericBlockSize(Device* device)
 template <typename Resolution>
 bool PublishableLocked(const Resolution& resolution, uint64_t inventoryEpoch)
 {
-    if (!g_genericStorage || g_genericInflight || inventoryEpoch != g_genericInventory ||
+    if (!g_genericStorage || g_genericInflight || g_genericPinnedBootParent || inventoryEpoch != g_genericInventory ||
         resolution.Generation() <= g_genericGeneration || !resolution.PartitionCount())
         return false;
     for (size_t i = 0; i < resolution.PartitionCount(); ++i) {
@@ -495,6 +501,43 @@ bool DevicePublishGenericStorage(const VolumeResolution& resolution, uint64_t in
     return admitted;
 }
 
+bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(data);
+    const auto* volume = binding ? VolumeLocked(*binding) : nullptr;
+    bool guarded = g_genericMode == GenericMode::Normal && volume &&
+        volume == g_genericNormal.Data() && volume->mode == VolumeMode::ReadOnly &&
+        inventoryEpoch == g_genericInventory && !g_genericPinnedBootParent &&
+        !g_genericInflight;
+    for (size_t i = 0; i < g_genericNormal.PartitionCount() && guarded; ++i)
+        guarded = g_genericNormal.Partition(i)->mode != VolumeMode::Write;
+    if (guarded) {
+        g_genericPinnedBootData = data;
+        g_genericPinnedBootParent = binding->parent;
+    }
+    SpinLockRelease(&g_deviceLock);
+    return guarded;
+}
+
+bool DeviceGenericBootCheckView(Device* data)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool admitted = data && data == g_genericPinnedBootData && !g_genericDataMountReady;
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+bool DeviceAdmitCheckedGenericBootMount(Device* data, bool admitted)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool pinned = data && data == g_genericPinnedBootData;
+    if (pinned)
+        g_genericDataMountReady = admitted;
+    SpinLockRelease(&g_deviceLock);
+    return pinned;
+}
+
 bool DevicePublishGenericRecoveryStorage(const RecoveryVolumeAdmission& recovery, uint64_t inventoryEpoch)
 {
     SpinLockAcquire(&g_deviceLock);
@@ -537,7 +580,13 @@ bool DeviceAdmitStorageMount(Device* device, bool& readOnly)
         return true;
     if (TrustedVolatileBlock(device))
         return true;
-    return GenericVolumeReadOnly(device, readOnly);
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(device);
+    const auto* volume = binding ? VolumeLocked(*binding) : nullptr;
+    const bool checked = g_genericMode != GenericMode::Normal || !volume ||
+        volume != g_genericNormal.Data() || (device == g_genericPinnedBootData && g_genericDataMountReady);
+    SpinLockRelease(&g_deviceLock);
+    return checked && GenericVolumeReadOnly(device, readOnly);
 }
 
 int DeviceRecoveryWriteLeased(Device* partition, Device* extentOwner, uint64_t offset,

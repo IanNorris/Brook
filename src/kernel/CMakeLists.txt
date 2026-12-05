@@ -389,6 +389,7 @@ add_executable(kernel
     src/native_tsc_observe.cpp
     src/ahci_readonly.cpp
     src/generic_storage_boot.cpp
+    src/generic_data_check.cpp
     src/ahci_system_volume.cpp
     src/panic_snapshot.cpp
     src/ssd_install_qemu.cpp

@@ -234,8 +234,9 @@ bool WritableDesktopPrepareDirect(WritableDesktopFailure* failure) {
     if(failure)*failure=details;
     return !details.status;
 }
+WritableDesktopFailure WritableDesktopValidateDirectProfile() { return PayloadFailure(); }
 WritableDesktopPublish WritableDesktopPublishDirect(WritableDesktopFailure* failure) {
-    const auto details=PayloadFailure();
+    const auto details=WritableDesktopValidateDirectProfile();
     if(failure)*failure=details;
     if(details.status)return WritableDesktopPublish::SharedProfileRejected;
     VfsPath root{};int error=VfsPathRoot(&root);

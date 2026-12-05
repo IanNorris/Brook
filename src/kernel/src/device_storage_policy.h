@@ -26,6 +26,10 @@ uintptr_t DeviceGenericParentIdentity(Device*);
 bool DeviceIsOnlyGenericParent(Device*, uint64_t inventoryEpoch);
 uint64_t DeviceGenericInventoryEpoch();
 bool DevicePublishGenericStorage(const install_boot::VolumeResolution&, uint64_t inventoryEpoch);
+// Pins the exact read-only normal data partition and its parent until reboot.
+bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch);
+bool DeviceGenericBootCheckView(Device* data);
+bool DeviceAdmitCheckedGenericBootMount(Device* data, bool admitted);
 bool DevicePublishGenericRecoveryStorage(const install_boot::RecoveryVolumeAdmission&, uint64_t inventoryEpoch);
 
 // Kernel-only checked GPT and filesystem-identity discovery. No ordinary

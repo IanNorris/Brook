@@ -67,8 +67,76 @@ static uintptr_t caller = 123;
 Process* ProcessCurrent() { return reinterpret_cast<Process*>(caller); }
 }
 
-int main()
+static void TestPinnedMount() {
+    using namespace brook;
+    using namespace brook::install_boot;
+    assert(DeviceEnableGenericStorage());
+    assert(DeviceRegister(&parent));
+    const auto identity = DeviceGenericParentIdentity(&parent);
+    const auto epoch = DeviceGenericInventoryEpoch();
+    assert(DeviceRegisterGptAlias(&esp, {&parent, 1, Id(1), {128 * Sector, 100 * Sector}}));
+    assert(DeviceRegisterGptAlias(&data, {&parent, 2, Id(2), {228 * Sector, 100 * Sector}}));
+    const GptDiskCandidate disk{identity, 1024, 34, 990, Sector, VolumeTransport::Internal};
+    const GptPartitionCandidate parts[]{
+        {identity, 1, 128, 100, Id(1), EfiSystemType, VolumeFilesystem::Fat, "EFI"},
+        {identity, 2, 228, 100, Id(2), Id(10), VolumeFilesystem::Ext2, "DATA"},
+    };
+    BootInstallVolumes boot{};
+    boot.version = BootInstallVolumesVersion;
+    boot.size = sizeof(boot);
+    boot.flags = BootInstallVolumesEspAnchor;
+    boot.espStartLba = 128;
+    boot.espSectors = 100;
+    boot.espBlockSize = Sector;
+    boot.espPartitionNumber = 1;
+    boot.espPartUuid[0] = 1;
+    boot.dataPartUuid[0] = 2;
+    boot.dataMatch = BootInstallDataMatch::PartUuid;
+    VolumeResolution normal;
+    assert(normal.Resolve(boot, {}, Generation, identity, &disk, 1, parts, 2) == ResolveError::None);
+    normal.RestrictToReadOnly();
+    assert(DevicePublishGenericStorage(normal, epoch));
+    bool readOnly = false;
+    assert(!DeviceAdmitStorageMount(&data, readOnly));
+    assert(!DeviceGenericBootCheckView(&data));
+    assert(!DevicePinGenericBootReadOnly(&esp, epoch));
+    assert(!DeviceAdmitCheckedGenericBootMount(&data, true));
+    assert(DevicePinGenericBootReadOnly(&data, epoch));
+    assert(DeviceGenericBootCheckView(&data) && !DeviceGenericBootCheckView(&esp));
+    assert(!DeviceAdmitStorageMount(&data, readOnly));
+    assert(DeviceAdmitCheckedGenericBootMount(&data, true));
+    assert(!DeviceGenericBootCheckView(&data));
+    assert(DeviceAdmitStorageMount(&data, readOnly) && readOnly);
+    assert(!DeviceUnregister(&data) && !DeviceUnregister(&parent));
+
+    Device newDrive{AsOps(PhysicalOps), "unrelated", DeviceType::Block, nullptr};
+    assert(DeviceRegister(&newDrive));
+    Device clone{AsOps(AliasOps), "unrelated-p2", DeviceType::Block, nullptr};
+    assert(DeviceRegisterGptAlias(&clone, {&newDrive, 2, Id(2), {228 * Sector, 100 * Sector}}));
+    char byte = 0;
+    assert(newDrive.ops->read(&newDrive, 228 * Sector, &byte, 1) == -13);
+    assert(clone.ops->read(&clone, 0, &byte, 1) == -13);
+    assert(!DeviceAdmitStorageMount(&clone, readOnly));
+    assert(DeviceUnregister(&clone));
+    assert(data.ops->read(&data, 0, &byte, 1) == 1);
+    assert(data.ops->write(&data, 0, &byte, 1) == -30 && writes == 0);
+    assert(DeviceUnregister(&newDrive));
+    assert(DeviceAdmitStorageMount(&data, readOnly));
+    assert(normal.Resolve(boot, {}, Generation + 1, identity, &disk, 1, parts, 2) == ResolveError::None);
+    normal.RestrictToReadOnly();
+    assert(!DevicePublishGenericStorage(normal, DeviceGenericInventoryEpoch()));
+    assert(DeviceAdmitCheckedGenericBootMount(&data, false));
+    assert(!DeviceAdmitStorageMount(&data, readOnly));
+}
+
+int main(int argc, char** argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "pin")) {
+        TestPinnedMount();
+        std::puts("generic checked mount pin: ok");
+        return 0;
+    }
+    assert(argc == 1);
     using namespace brook;
     using namespace brook::install_boot;
 

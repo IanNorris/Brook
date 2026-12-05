@@ -4,6 +4,7 @@
 #include "device_storage_policy.h"
 #include "gpt.h"
 #include "klog.h"
+#include "generic_data_check.h"
 
 namespace brook {
 #if defined(BROOK_GENERIC_INSTALL)
@@ -43,19 +44,25 @@ void GenericBootStorageInitialize(const BootInstallStorage& storage, bool recove
     // Only exact checked GPT entries can gain an alias. Publishing takes
     // another epoch check after alias registration. Neither stage writes.
     const size_t admitted = recovery ? repair.PartitionCount() : normal.PartitionCount();
+    Device* data = nullptr;
     for (size_t i = 0; i < admitted; ++i) {
         const auto& volume = *(recovery ? repair.Partition(i) : normal.Partition(i));
         if (volume.mode == VolumeMode::None)
             continue;
-        if (!GptRegisterCheckedPartition(parent, volume.uuid.bytes, volume.alias.entry,
-                                         volume.bytes.start / 512, volume.bytes.length / 512)) {
+        auto* alias = GptRegisterCheckedPartition(parent, volume.uuid.bytes, volume.alias.entry,
+                                                   volume.bytes.start / 512, volume.bytes.length / 512);
+        if (!alias) {
             KLog("generic-storage: checked alias could not be registered");
             return;
         }
+        if (!recovery && &volume == normal.Data())
+            data = alias;
     }
     const bool published = recovery ? DevicePublishGenericRecoveryStorage(repair, epoch) :
                                       DevicePublishGenericStorage(normal, epoch);
     KLog("generic-storage: %s", published ? "read-only snapshot published" : "snapshot publication refused");
+    if (published && !recovery)
+        GenericDataCheckPrepare(data, epoch, normal.Data()->bytes.length);
 }
 #endif
 } // namespace brook

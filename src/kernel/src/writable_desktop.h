@@ -13,6 +13,7 @@ struct WritableDesktopFailure {
     const char* check=nullptr;
     int status=0;
 };
+WritableDesktopFailure WritableDesktopValidateDirectProfile();
 bool WritableDesktopPrepareDirect(WritableDesktopFailure* failure=nullptr);
 enum class WritableDesktopPublish { Ready, SharedProfileRejected, HomeBindFailed };
 WritableDesktopPublish WritableDesktopPublishDirect(WritableDesktopFailure* failure=nullptr);

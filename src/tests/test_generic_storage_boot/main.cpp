@@ -1,4 +1,5 @@
 #include "../../kernel/src/generic_storage_boot.h"
+#include "../../kernel/src/generic_data_check.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -68,6 +69,12 @@ void Setup() {
 }
 
 int main() {
+    assert(GenericDataCheckSucceeded(true, true, true, 1, 0));
+    assert(!GenericDataCheckSucceeded(false, true, true, 1, 0));
+    assert(!GenericDataCheckSucceeded(true, false, true, 1, 0));
+    assert(!GenericDataCheckSucceeded(true, true, false, 1, 0));
+    assert(!GenericDataCheckSucceeded(true, true, true, 2, 0));
+    assert(!GenericDataCheckSucceeded(true, true, true, 1, 4 << 8));
     Setup();
     BootInstallStorage storage{BootInstallStorageVersion, sizeof(BootInstallStorage),
         BootInstallStorageSata, 40, 40, {1}, 512, 1, 0, 0, 31, 2, 0, {}};

@@ -185,10 +185,35 @@ non-SATA disks need a complete multi-device inventory before publication.
 Normal access honors the checked config and caps every admitted volume at
 read-only. Recovery initially admits the exact read-only ESP. It must parse
 its access config and verify repair ownership before admitting other
-volumes or enabling any repair. Neither path mounts persistent storage.
+volumes or enabling any repair. Snapshot publication itself does not mount a filesystem.
 
 The role probes identify the expected FAT and ext2 families. They do not
-replace a filesystem consistency check. Persistent mounting still needs a
-checked filesystem lifecycle and a mount target owned by generic bootstrap.
-Driver write admission, checker dispatch, and safe invalidation of cached
-mounts remain separate dependencies.
+replace a filesystem consistency check. Driver write admission and safe
+invalidation of cached mounts remain separate dependencies for a writable
+installation.
+
+### Checked normal /nix
+
+Normal boot pins the selected read-only data alias and its SATA parent until
+reboot. Other disks may register, but cannot get access through that frozen
+snapshot or revoke the mounted store. The ext2 mount gate remains closed
+until the tracked checker has finished. Recovery still only admits its
+anchored read-only ESP at this stage.
+
+The worker starts after network and authenticated bridge setup have been
+queued. It checks the installer's classic ext2 format and runs the pinned
+static `/boot/E2FSCK.ELF -f -n` through the private process-owned data view.
+Only the registered child and its original thread group can read that view.
+Its open, write, mapping and flush rules permit no disk mutations. The
+checker can report a dirty volume, but only a reaped zero exit with all
+descriptors closed and a clean matching superblock allows mounting. Timeout,
+signal, I/O failure or a changed filesystem identity leaves the gate closed.
+Output appears in the kernel log while the checker is running.
+
+The worker creates the mount directory in the volatile capsule if needed,
+then mounts the selected partition at `/nix` with fixed read-only, nosuid and
+nodev restrictions. It validates the existing desktop profile layout and
+retires a rejected mount. The pilot starts no desktop services from it and
+does not bind the persistent home. The host fixtures verify admission and
+refusal. A disposable generic boot still needs to verify the packaged checker,
+normal mount and rejected-disk paths together.

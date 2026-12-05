@@ -1,0 +1,163 @@
+#include "generic_data_check.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "boot_logo.h"
+#include "device_storage_policy.h"
+#include "exec_image.h"
+#include "ext2_vfs.h"
+#include "klog.h"
+#include "large_ext2_geometry.h"
+#include "mount_namespace.h"
+#include "process.h"
+#include "scheduler.h"
+#include "shutdown.h"
+#include "usb_system_fsck.h"
+#include "usb_system_fsck_policy.h"
+#include "vfs.h"
+#include "writable_desktop.h"
+
+namespace brook {
+namespace {
+
+Device* pending = nullptr;
+uint64_t targetBytes = 0;
+
+void Refuse(const char* reason) {
+    KLog("generic-storage: /nix remains unavailable (%s)", reason);
+    BootLogoStatus(92, "Data check refused");
+}
+
+bool ReadHeader(Device* data, uint8_t (&header)[1024]) {
+    return data->ops->read(data, 1024, header, sizeof(header)) == int(sizeof(header));
+}
+
+bool CheckFilesystem(Device* data) {
+    ExecutableImage executable{};
+    const char* problem = nullptr;
+    if (ReadPinnedBootFsck(&executable, &problem)) {
+        Refuse(problem);
+        return false;
+    }
+    const char* argv[]{UsbSystemFsckPath, "-f", "-n", GenericDataFsckDevice, nullptr};
+    const char* env[]{"PATH=/boot", "LANG=C", nullptr};
+    FdEntry fds[3]{};
+    fds[0].type = FdType::DevNull;
+    fds[1].type = fds[2].type = FdType::DebugConsole;
+    auto* child = ProcessCreateExecutable(executable, 4, argv, 2, env, fds, 0, 0);
+    FreeExecutableImage(&executable);
+    if (!child) {
+        Refuse("cannot create the checker process");
+        return false;
+    }
+    auto* worker = ProcessCurrent();
+    child->parentPid = worker->tgid;
+    FdReleaseOwnedEntry(child->fds[3]);
+    child->fds[3] = {};
+    const uint16_t pid = child->pid;
+    const uint64_t incarnation = child->incarnation;
+    if (!UsbSystemFsckSessionBegin(data, child, BootFsckAccess::GenericReadOnly)) {
+        ProcessDiscardUnpublished(child);
+        Refuse("cannot open the pinned read-only checker view");
+        return false;
+    }
+    SchedulerAddProcess(child);
+    KLog("generic-storage: running pinned e2fsck -f -n before /nix mount");
+    constexpr unsigned waitMs = 100, limitMs = 15 * 60 * 1000;
+    ChildWaitSnapshot result{};
+    int waited = 0;
+    for (unsigned elapsed = 0; elapsed < limitMs && !waited && ShutdownLaunchAllowed(); elapsed += waitMs) {
+        waited = SchedulerWaitChild(worker, 1, pid, 4, &result);
+        if (!waited) SchedulerSleepMs(waitMs);
+    }
+    const bool closed = UsbSystemFsckSessionEnd();
+    if (waited != 1) {
+        if (auto* active = SchedulerFindProcessReference(pid)) {
+            if (active->incarnation == incarnation) SchedulerRequestFatalSignal(active, 9);
+            ProcessUnref(active);
+        }
+        Refuse(waited < 0 ? "checker wait failed" : "checker wait expired or shut down");
+        return false;
+    }
+    KLog("generic-storage: checker completion code=%d status=%d closed=%u",
+         result.code, result.status, unsigned(closed));
+    if (!GenericDataCheckSucceeded(true, result.incarnation == incarnation, closed, result.code, result.status)) {
+        Refuse("checker did not return a clean read-only result");
+        return false;
+    }
+    return true;
+}
+
+bool MountStore(Device* data) {
+    VnodeStat target{};
+    int status = VfsLstatPath("/nix", &target);
+    if (status == -2) {
+        status = VfsMkdir("/nix", 0755);
+        if (!status) status = VfsLstatPath("/nix", &target);
+    }
+    if (status || !target.isDir || target.isSymlink) return false;
+
+    // The generic boot path reserves drive 0 for the capsule and leaves 1
+    // free for this one persistent read-only mount.
+    constexpr uint8_t drive = 1;
+    if (!Ext2DriveAvailable(drive) || !Ext2BindDevice(drive, data)) return false;
+    if (!DeviceAdmitCheckedGenericBootMount(data, true)) return false;
+    if (!VfsMountConfigured("/nix", "ext2", drive, MountReadOnly | MountNoSuid | MountNoDev)) {
+        DeviceAdmitCheckedGenericBootMount(data, false);
+        VfsDrainMountCleanup();
+        return false;
+    }
+    const auto profile = WritableDesktopValidateDirectProfile();
+    if (profile.status) {
+        KLog("generic-storage: /nix profile rejected (%s, %s, %d)",
+             profile.path, profile.check, profile.status);
+        DeviceAdmitCheckedGenericBootMount(data, false);
+        if (!VfsUnmount("/nix"))
+            KLog("generic-storage: failed to retire the rejected read-only /nix mount");
+        return false;
+    }
+    return true;
+}
+
+void Work(void*) {
+    BootLogoStatus(92, "Checking data read-only");
+    uint8_t before[1024], after[1024];
+    LargeExt2Geometry geometry{};
+    if (!ReadHeader(pending, before) ||
+        LargeExt2ClassifyHeader(before, sizeof(before), targetBytes, before + 104, geometry) !=
+            LargeExt2HeaderState::Invalid) {
+        Refuse("incompatible classic ext2 header");
+        return;
+    }
+    if (!CheckFilesystem(pending)) return;
+    LargeExt2Geometry verified{};
+    if (!ReadHeader(pending, after) ||
+        LargeExt2ClassifyHeader(after, sizeof(after), targetBytes, before + 104, verified) !=
+            LargeExt2HeaderState::Clean ||
+        geometry.blocks != verified.blocks || geometry.groups != verified.groups) {
+        Refuse("data identity or geometry changed during the checker");
+        return;
+    }
+    if (!ShutdownLaunchAllowed() || !MountStore(pending)) {
+        Refuse("read-only mount or installed profile validation failed");
+        return;
+    }
+    KLog("generic-storage: checked /nix ready read-only");
+    BootLogoStatus(92, "Data checked read-only");
+}
+}
+
+void GenericDataCheckPrepare(Device* data, uint64_t inventoryEpoch, uint64_t bytes) {
+    if (data && bytes && DevicePinGenericBootReadOnly(data, inventoryEpoch)) {
+        pending = data;
+        targetBytes = bytes;
+    } else KLog("generic-storage: cannot pin normal data in the read-only snapshot");
+}
+
+void GenericDataCheckStart() {
+    if (!pending) return;
+    if (auto* worker = KernelThreadCreate("generic_data_check", Work, nullptr))
+        SchedulerAddProcess(worker);
+    else Refuse("cannot queue the checker worker");
+}
+
+} // namespace brook
+#endif

@@ -174,8 +174,12 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
     // USB-system boot repair: only the tracked e2fsck child, only while its
     // session is active, and only the admitted BROOK_SYSTEM extent.
     if(StrEq(path,"/dev/brook-usb-system") && !hasSyntheticName)return -13;
-    if(StrEq(syntheticPath,"/dev/brook-usb-system")) {
-        int error=0;Vnode* node=UsbSystemFsckOpenLinux(flags,&error);
+    const bool genericCheck = StrEq(syntheticPath, GenericDataFsckDevice);
+    if (StrEq(path, GenericDataFsckDevice) && !hasSyntheticName) return -13;
+    if(StrEq(syntheticPath,"/dev/brook-usb-system") || genericCheck) {
+        int error=0;
+        Vnode* node=UsbSystemFsckOpenLinux(flags,&error,
+            genericCheck ? BootFsckAccess::GenericReadOnly : BootFsckAccess::UsbRepair);
         if(!node)return error?error:-13;
         FdEntry entry{};entry.type=FdType::Vnode;entry.handle=node;
         entry.fdFlags=(flags&0x80000)?1:0;

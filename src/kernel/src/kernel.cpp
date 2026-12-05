@@ -61,6 +61,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #if defined(BROOK_GENERIC_INSTALL)
 #include "device_storage_policy.h"
 #include "generic_storage_boot.h"
+#include "generic_data_check.h"
 #endif
 #include "ahci_readonly.h"
 #include "ramdisk.h"
@@ -1081,9 +1082,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::SystemNotificationsConfigure();
     brook::BootStickConfigure();
     brook::UsbSystemConfigure();
-#if defined(BROOK_GENERIC_INSTALL)
-    const bool usbSystemRequested = false;
-#else
+#if !defined(BROOK_GENERIC_INSTALL)
     const bool usbSystemRequested=brook::UsbSystemRequested();
 #endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
@@ -1179,7 +1178,6 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KLog("BOOT stage: USB filesystem probing complete");
     brook::KLog("BOOT stage: application image mount begin");
 #if defined(BROOK_GENERIC_INSTALL)
-    const bool usbSystemReady = false;
     if (genericHasStorage)
         brook::GenericBootStorageInitialize(genericStorage, genericRecovery);
     else
@@ -1431,15 +1429,14 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
 #else
 #if defined(BROOK_GENERIC_INSTALL)
-        if (!genericRecovery) {
-#endif
+        if (!genericRecovery)
+            brook::GenericDataCheckStart();
+#else
         if(usbSystemRequested && !usbSystemReady) {
             // A repair thread runs e2fsck, then the boot script or console.
             if(!brook::UsbSystemRepairPending() || !brook::UsbSystemStartRepair())
                 brook::ShellExecString("set wm\nset vfb none\nkconsole\n");
         } else brook::ShellExecScript("/boot/INIT.RC");
-#if defined(BROOK_GENERIC_INSTALL)
-        }
 #endif
 #endif
 
