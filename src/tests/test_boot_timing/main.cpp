@@ -145,6 +145,8 @@ int main() {
                   __builtin_offsetof(BootProtocol, installPolicy) + sizeof(BootInstallPolicy));
     static_assert(__builtin_offsetof(BootProtocol, installStorage) ==
                   __builtin_offsetof(BootProtocol, installAccess) + sizeof(BootInstallAccess));
+    static_assert(__builtin_offsetof(BootProtocol, installRecoveryLog) ==
+                  __builtin_offsetof(BootProtocol, installStorage) + sizeof(BootInstallStorage));
     {
         BootProtocol fresh{};
         fresh.version = 5;
@@ -295,6 +297,25 @@ int main() {
         assert(!BootHasInstallStorage(&fresh));
         fresh.timing.flags = BootTimingRecovery | BootTimingInstallStorage;
         assert(BootHasInstallStorage(&fresh));
+        auto& recoveryLog = fresh.installRecoveryLog;
+        recoveryLog.version = BootInstallRecoveryLogVersion;
+        recoveryLog.size = sizeof(recoveryLog);
+        recoveryLog.operatorCount = 1;
+        recoveryLog.operatorKeys[0][0] = 1;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags |= BootTimingInstallRecoveryLog;
+        assert(BootHasInstallRecoveryLog(&fresh));
+        recoveryLog.operatorKeys[1][0] = 1;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        recoveryLog.operatorKeys[1][0] = 0;
+        --recoveryLog.size;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        ++recoveryLog.size;
+        assert(BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags &= ~BootTimingRecovery;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags = BootTimingRecovery | BootTimingInstallRecoveryLog;
+        assert(!BootHasInstallRecoveryLog(&fresh));
         fresh.timing.flags = BootTimingRecovery;
         assert(!BootHasInstallStorage(&fresh)); // unsupported boot transport
     }

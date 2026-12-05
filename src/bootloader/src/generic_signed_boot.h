@@ -13,6 +13,6 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
                            UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
                            BootInstallPolicy& policy, BootInstallAccess& access,
-                           BootInstallStorage& storage);
+                           BootInstallStorage& storage, BootInstallRecoveryLog& recoveryLog);
 
 } // namespace brook::bootloader

@@ -36,7 +36,7 @@ void VolumesConfig() {
     Config out{};
     Check(Basic, out, Status::Valid);
     assert(out.volumes.esp == EspOnDisk && out.volumes.dataMatch == DataMatch::PartUuid);
-    assert(out.volumes.dataUuid != out.volumes.esp);
+    assert(!(out.volumes.dataUuid == out.volumes.esp));
     Check("# Dell\r\n version = 1\r\n[slots]\r\nconfirmed=B\n\n[volumes]\nesp="s + Esp +
           "\ndata=label:Brook Desktop", out, Status::Valid);
     assert(out.volumes.esp == EspOnDisk && out.volumes.dataMatch == DataMatch::Label);
@@ -68,8 +68,6 @@ void AccessConfig() {
                      Error error = Error::None, uint16_t line = 0) {
         Check(Basic + "[access]\n" + text, out, expected, error, line);
     };
-    using enum VolumeMode;
-    using enum VolumeTransport;
     Config out{};
     auto expect = [&](const std::string& token, VolumeTransport transport, VolumeMode mode,
                       bool system = false, bool conflict = false) {
@@ -77,40 +75,40 @@ void AccessConfig() {
         assert(answer.mode == mode && answer.systemConflict == conflict);
     };
     Check(Basic, out, Status::Valid);
-    expect(a, Internal, Write);
-    expect(a, Removable, Write);
-    expect(a, Unknown, ReadOnly);
-    assert(DecideVolumeAccess(out.access, {}, Internal, true).mode == None);
+    expect(a, VolumeTransport::Internal, VolumeMode::Write);
+    expect(a, VolumeTransport::Removable, VolumeMode::Write);
+    expect(a, VolumeTransport::Unknown, VolumeMode::ReadOnly);
+    assert(DecideVolumeAccess(out.access, {}, VolumeTransport::Internal, true).mode == VolumeMode::None);
 
     check("write=\n", out);
     assert(out.access.hasWrite && out.access.write.count == 0);
-    expect(a, Internal, ReadOnly);
-    expect(a, Removable, Write);
+    expect(a, VolumeTransport::Internal, VolumeMode::ReadOnly);
+    expect(a, VolumeTransport::Removable, VolumeMode::Write);
 
     check("none=" + a + "\nreadonly=" + a + "  " + b + "\nwrite=" + a + " " + b +
           "\nwrite=" + c + "\nremovable=readonly\n", out);
     assert(out.access.write.count == 3);
-    expect(a, Internal, None);
-    expect(b, Internal, ReadOnly);
-    expect(c, Internal, Write);
-    expect(a, Removable, None);
-    expect(c, Removable, ReadOnly);
-    expect(c, Unknown, ReadOnly);
-    expect(a, Internal, None, true, true);
-    expect(b, Removable, None, true, true);
-    expect(c, Removable, Write, true);
-    expect(c, Unknown, ReadOnly, true);
-    assert(DecideVolumeAccess(out.access, out.volumes.esp, Removable, true).mode == Write);
-    assert(DecideVolumeAccess(out.access, out.volumes.dataUuid, Internal, true).mode == Write);
+    expect(a, VolumeTransport::Internal, VolumeMode::None);
+    expect(b, VolumeTransport::Internal, VolumeMode::ReadOnly);
+    expect(c, VolumeTransport::Internal, VolumeMode::Write);
+    expect(a, VolumeTransport::Removable, VolumeMode::None);
+    expect(c, VolumeTransport::Removable, VolumeMode::ReadOnly);
+    expect(c, VolumeTransport::Unknown, VolumeMode::ReadOnly);
+    expect(a, VolumeTransport::Internal, VolumeMode::None, true, true);
+    expect(b, VolumeTransport::Removable, VolumeMode::None, true, true);
+    expect(c, VolumeTransport::Removable, VolumeMode::Write, true);
+    expect(c, VolumeTransport::Unknown, VolumeMode::ReadOnly, true);
+    assert(DecideVolumeAccess(out.access, out.volumes.esp, VolumeTransport::Removable, true).mode == VolumeMode::Write);
+    assert(DecideVolumeAccess(out.access, out.volumes.dataUuid, VolumeTransport::Internal, true).mode == VolumeMode::Write);
 
     check("readonly=" + b + "\nwrite=" + c + "\nremovable=none\n", out);
-    expect(a, Internal, ReadOnly);
-    expect(b, Removable, None);
-    expect(c, Removable, None);
-    expect(c, Removable, Write, true);
+    expect(a, VolumeTransport::Internal, VolumeMode::ReadOnly);
+    expect(b, VolumeTransport::Removable, VolumeMode::None);
+    expect(c, VolumeTransport::Removable, VolumeMode::None);
+    expect(c, VolumeTransport::Removable, VolumeMode::Write, true);
     check("readonly=" + b + "\nremovable=write\n", out);
-    expect(a, Internal, Write);
-    expect(b, Removable, ReadOnly);
+    expect(a, VolumeTransport::Internal, VolumeMode::Write);
+    expect(b, VolumeTransport::Removable, VolumeMode::ReadOnly);
 
     check("readonly=partuuid=01234567-89AB-CDEF-0123-456789ABCDEF", out,
           Status::Malformed, Error::RestrictedSystemVolume, 8);
@@ -119,7 +117,7 @@ void AccessConfig() {
           Basic.substr(sizeof("version=1\n") - 1), out, Status::Malformed, Error::RestrictedSystemVolume, 3);
     Check(VolumesPrefix + "data=label:Brook Desktop\n[slots]\nconfirmed=A\n[access]\nnone=" + a,
           out, Status::Valid);
-    expect(a, Internal, None, true, true);
+    expect(a, VolumeTransport::Internal, VolumeMode::None, true, true);
 
     check("write=partuuid:11234567-89ab-cdef-0123-456789abcdef", out,
           Status::Malformed, Error::InvalidValue, 8);

@@ -114,6 +114,7 @@ constexpr uint32_t BootTimingInstallVolumes = 1u << 11; // installVolumes follow
 constexpr uint32_t BootTimingInstallPolicy = 1u << 12; // installPolicy follows installVolumes
 constexpr uint32_t BootTimingInstallAccess = 1u << 13; // installAccess follows installPolicy
 constexpr uint32_t BootTimingInstallStorage = 1u << 14; // installStorage follows installAccess
+constexpr uint32_t BootTimingInstallRecoveryLog = 1u << 15; // follows installStorage
 
 struct BootTiming
 {
@@ -214,6 +215,8 @@ struct BootProtocol
     BootInstallAccess installAccess;
     // Read only when timing.flags advertises BootTimingInstallStorage.
     BootInstallStorage installStorage;
+    // Read only when timing.flags advertises BootTimingInstallRecoveryLog.
+    BootInstallRecoveryLog installRecoveryLog;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -273,6 +276,13 @@ inline bool BootHasInstallStorage(const BootProtocol* p)
            BootInstallStorageValid(p->installStorage) &&
            ((p->timing.flags & BootTimingRecovery) ||
             (BootHasInstallVolumes(p) && BootInstallStorageEspMatches(p->installStorage, p->installVolumes)));
+}
+
+inline bool BootHasInstallRecoveryLog(const BootProtocol* p)
+{
+    return BootHasTiming(p) && (p->timing.flags & BootTimingInstallRecoveryLog) &&
+           (p->timing.flags & BootTimingRecovery) && BootHasInstallStorage(p) &&
+           BootInstallRecoveryLogValid(p->installRecoveryLog);
 }
 
 constexpr bool BootEfiRuntimeCodeContains(const MemoryDescriptor* map, uint32_t count, uint64_t address)

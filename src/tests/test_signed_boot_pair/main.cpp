@@ -321,7 +321,7 @@ void FirmwareSelection() {
     };
     auto config = [&](std::string value) { put(configFile, volumesText + "[slots]\n" + value); };
     auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false,
-                    bool expectConfig = false, bool expectStorage = true) {
+                    bool expectConfig = false, bool expectStorage = true, bool expectRecoveryLog = false) {
         reads.clear();
         console.clear();
         uint8_t* kernel = nullptr;
@@ -332,8 +332,10 @@ void FirmwareSelection() {
         brook::BootInstallPolicy policy{};
         brook::BootInstallAccess access{};
         brook::BootInstallStorage storage{};
+        brook::BootInstallRecoveryLog recoveryLog{};
         assert(LoadGenericSignedBoot(&imageHandle, &services, forceRecovery, kernel, kernelSize,
-                                     initrd, initrdSize, recovery, volumes, policy, access, storage) == success);
+                                     initrd, initrdSize, recovery, volumes, policy, access, storage,
+                                     recoveryLog) == success);
         if (success) {
             assert(recovery == expectRecovery && pages == 2);
             assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
@@ -341,6 +343,16 @@ void FirmwareSelection() {
             assert(brook::BootInstallPolicyValid(policy) == !expectRecovery);
             assert(brook::BootInstallAccessValid(access, volumes) == !expectRecovery);
             assert(brook::BootInstallStorageValid(storage) == expectStorage);
+            assert(brook::BootInstallRecoveryLogValid(recoveryLog) == expectRecoveryLog);
+            if (expectRecoveryLog) {
+                assert(expectRecovery && expectStorage && recoveryLog.operatorCount == 1);
+                constexpr uint8_t Operator[]{0x71,0x26,0x51,0xf4,0x50,0xba,0x05,0xb6,
+                    0x38,0x98,0xb9,0x9e,0xf5,0xf7,0xba,0x45,0x63,0x2e,0x8e,0x25,0x27,0xf7,
+                    0xf7,0x15,0xcd,0x67,0x1e,0xc4,0x02,0x4c,0xc5,0x1e};
+                assert(std::memcmp(recoveryLog.operatorKeys[0], Operator, sizeof(Operator)) == 0);
+            } else {
+                assert(recoveryLog.version == 0 && recoveryLog.operatorCount == 0);
+            }
             if (expectStorage) {
                 assert(storage.segment == segment && storage.bus == bus &&
                        storage.device == device && storage.function == function && storage.port == 3);
@@ -374,7 +386,7 @@ void FirmwareSelection() {
             FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(initrd), initrdSize);
         } else {
             assert(!kernel && !initrd);
-            assert(storage.version == 0);
+            assert(storage.version == 0 && recoveryLog.version == 0);
         }
         assert(pages == 0);
     };
@@ -394,6 +406,9 @@ void FirmwareSelection() {
     assert(reads[1].limit == PairManifestBytes && reads[2].limit == f.kernel.size() &&
            reads[3].limit == f.initrd.size());
     assert(console.find(u"Trial skipped") != std::u16string::npos);
+    boot(true, true, true, false, true, true);
+    assert(saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG") &&
+           !saw(std::u16string(b) + u"PAIR.SIG"));
 
     config("confirmed=B\nprevious=A\n[operators]\n");
     files[std::u16string(b) + u"PAIR.SIG"].back() ^= 1;
@@ -406,12 +421,15 @@ void FirmwareSelection() {
     assert(saw(std::u16string(b) + u"INITRD.IMG") && saw(std::u16string(a) + u"INITRD.IMG"));
 
     boot(true, true, true);
-    assert(!saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG"));
+    assert(saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG"));
 
     config("confirmed=B\n");
     install(b, PairRole::Recovery);
     boot(false, true, true);
     assert(!saw(std::u16string(b) + u"KERNEL.ELF"));
+    config("confirmed=B\n[operators]\n"
+           "key=712651f450ba05b63898b99ef5f7ba45632e8e2527f7f715cd671ec4024cc51e\n");
+    boot(false, true, true, false, true, true); // signed normal role refused
 
     config("confirmed=other\n");
     boot(false, true, true);

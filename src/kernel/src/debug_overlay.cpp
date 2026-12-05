@@ -159,11 +159,13 @@ uint32_t DebugOverlayReadFrom(uint32_t* cursor, char* out, uint32_t maxLines, ui
     return count;
 }
 
-int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
-                          uint32_t* total,uint32_t* skipped)
+static int ReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                     uint32_t* total,uint32_t* skipped,bool nonblocking)
 {
     if(!cursor || !out || !total || !skipped || !maxLines || lineLen<2)return -22;
-    SpinLockAcquire(&g_ringLock);
+    if(nonblocking) {
+        if(!SpinLockTryAcquire(&g_ringLock))return -16;
+    } else SpinLockAcquire(&g_ringLock);
     *total=g_totalLines;*skipped=0;
     if(*cursor>*total){SpinLockRelease(&g_ringLock);return -22;}
     const auto oldest=*total>RING_LINES-1?*total-(RING_LINES-1):0;
@@ -175,6 +177,18 @@ int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t 
     }
     *cursor+=count;
     SpinLockRelease(&g_ringLock);return count;
+}
+
+int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                          uint32_t* total,uint32_t* skipped)
+{
+    return ReadRange(cursor,out,maxLines,lineLen,total,skipped,false);
+}
+
+int DebugOverlayTryReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                             uint32_t* total,uint32_t* skipped)
+{
+    return ReadRange(cursor,out,maxLines,lineLen,total,skipped,true);
 }
 
 int DebugOverlayTryPanicSnapshot(char* out,uint32_t capacity)
@@ -204,6 +218,14 @@ int DebugOverlayTestPanicSnapshotBusy(char* out,uint32_t capacity)
 {
     SpinLockAcquire(&g_ringLock);
     const int result=DebugOverlayTryPanicSnapshot(out,capacity);
+    SpinLockRelease(&g_ringLock);
+    return result;
+}
+int DebugOverlayTestReadRangeBusy(uint32_t* cursor,char* out,uint32_t lineLen)
+{
+    uint32_t total=0,skipped=0;
+    SpinLockAcquire(&g_ringLock);
+    const int result=DebugOverlayTryReadRange(cursor,out,1,lineLen,&total,&skipped);
     SpinLockRelease(&g_ringLock);
     return result;
 }

@@ -198,18 +198,22 @@ bool AnchorVolumes(const BootInstallStorage& storage, const Volumes& config,
     return true;
 }
 
-BootInstallPolicy NormalizePolicy(const Config& config) {
+template<typename Policy>
+void CopyOperators(const Config& config, Policy& policy) {
     static_assert(MaxOperators == BootInstallMaxOperators);
+    policy.operatorCount = config.operatorCount;
+    for (unsigned i = 0; i < policy.operatorCount; ++i)
+        for (unsigned j = 0; j < sizeof(policy.operatorKeys[i]); ++j)
+            policy.operatorKeys[i][j] = config.operators[i].bytes[j];
+}
+
+BootInstallPolicy NormalizePolicy(const Config& config) {
     BootInstallPolicy policy{};
     policy.version = BootInstallPolicyVersion;
     policy.size = sizeof(policy);
     policy.scheduler = config.scheduler == Scheduler::Rr
         ? BootInstallScheduler::Rr : BootInstallScheduler::Eevdf;
-    policy.operatorCount = config.operatorCount;
-    for (unsigned i = 0; i < policy.operatorCount; ++i) {
-        for (unsigned j = 0; j < sizeof(policy.operatorKeys[i]); ++j)
-            policy.operatorKeys[i][j] = config.operators[i].bytes[j];
-    }
+    CopyOperators(config, policy);
     return policy;
 }
 
@@ -262,18 +266,19 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
                            UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
                            BootInstallPolicy& policy, BootInstallAccess& access,
-                           BootInstallStorage& storage) {
+                           BootInstallStorage& storage, BootInstallRecoveryLog& recoveryLog) {
     volumes = {};
     policy = {};
     access = {};
     storage = {};
+    recoveryLog = {};
     BootInstallStorage observed{};
     const bool haveStorage = ReadActualEsp(image, services, observed);
     if (!haveStorage)
         ConsolePrintLine(u"Loaded-image disk is not an unambiguous direct SATA GPT partition; selecting signed recovery without a storage anchor.");
     Config config{};
     BootInstallVolumes layout{};
-    const bool anchored = !requestRecovery && haveStorage && ReadInstallConfig(image, services, config) &&
+    const bool anchored = haveStorage && ReadInstallConfig(image, services, config) &&
                           AnchorVolumes(observed, config.volumes, layout);
     const BootInstallAccess stagedAccess{
         BootInstallAccessVersion, sizeof(BootInstallAccess), 0, config.access, {}
@@ -281,7 +286,7 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
     const bool haveLayout = anchored && BootInstallAccessValid(stagedAccess, layout);
     if (anchored && !haveLayout)
         ConsolePrintLine(u"Access handoff failed validation; selecting signed recovery.");
-    const Slots slots = haveLayout ? config.slots : Slots{};
+    const Slots slots = haveLayout && !requestRecovery ? config.slots : Slots{};
     if (slots.trial != Slot::None)
         ConsolePrintLine(u"Trial skipped until boot attempts can be recorded.");
     const auto order = ChooseBootOrder(slots, false);
@@ -294,6 +299,10 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
                 volumes = layout;
                 policy = NormalizePolicy(config);
                 access = stagedAccess;
+            } else if (haveLayout && config.operatorCount) {
+                recoveryLog.version = BootInstallRecoveryLogVersion;
+                recoveryLog.size = sizeof(recoveryLog);
+                CopyOperators(config, recoveryLog);
             }
             return true;
         }

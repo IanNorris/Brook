@@ -1,6 +1,7 @@
 #include "debug_bridge_v3.h"
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_protocol/boot_install_policy.h"
+#include "debug_hardware.h"
 #else
 #include "debug_bridge_v3_keys.h"
 #endif
@@ -40,6 +41,7 @@ struct Operator {
 };
 #if defined(BROOK_GENERIC_INSTALL)
 unsigned OperatorCount = 0;
+bool recoveryLogOnly = false;
 #else
 constexpr unsigned OperatorCount = (sizeof(BrookBridgeV3OperatorKeys) - 1) / 65;
 static_assert(OperatorCount <= 2 && (sizeof(BrookBridgeV3OperatorKeys) - 1) % 65 == 0);
@@ -254,26 +256,54 @@ bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientB
                            client, server, proof);
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+void ReplyRecoveryLog(Session& session, const RecoveryLogRequest& request,
+                      const char* token, const char* epoch)
+{
+    auto marker = [&](const char* name) {
+        session.Append(name, static_cast<uint32_t>(strlen(name)));
+        session.Append(token, request.tokenBytes);
+        session.Append("\n", 1);
+    };
+    marker("BRIDGE_BEGIN ");
+    if (request.op == RecoveryLogOp::Caps) {
+        constexpr char prefix[] =
+            "{\"hardware_api\":1,\"logs_api\":1,\"boot_guard\":true,\"auth_version\":3,\"auth_suite\":1,"
+            "\"auth_ready\":true,\"recovery_only\":true,\"boot_id\":\"";
+        session.Append(prefix, sizeof(prefix) - 1);
+        session.Append(epoch, 32);
+        session.Append("\"}\n", 3);
+    } else {
+        if (!DebugChannelSetReplyWriter(WriteEncryptedReply, &session, true)) return;
+        DebugHardwareLogsReply(request.cursor, request.limit, true);
+        DebugChannelClearReplyWriter();
+    }
+    marker("BRIDGE_END ");
+    if (session.Flush()) session.Send(BrookBridgeV3End, 0, session.replyDeadline);
+}
+#endif
+
 }
 
 #if defined(BROOK_GENERIC_INSTALL)
-void DebugBridgeV3Initialize(const BootInstallPolicy* policy)
+static void InitializeGeneric(const uint8_t (*keys)[32], unsigned count, bool recovery)
 {
     authAvailable = false;
+    recoveryLogOnly = recovery;
     OperatorCount = 0;
     memset(operators, 0, sizeof(operators));
     memset(bootId, 0, sizeof(bootId));
     policySha[0] = '\0';
-    if (!policy || !BootInstallPolicyValid(*policy) || !policy->operatorCount) return;
-    for (unsigned i = 0; i < policy->operatorCount; ++i)
-        if (!crypto_eddsa_public_key_is_valid(policy->operatorKeys[i])) return;
+    if (!count) return;
+    for (unsigned i = 0; i < count; ++i)
+        if (!crypto_eddsa_public_key_is_valid(keys[i])) return;
 
     static_assert(sizeof(operators) / sizeof(operators[0]) == BootInstallMaxOperators);
-    OperatorCount = policy->operatorCount;
+    OperatorCount = count;
     char canonicalKeys[BootInstallMaxOperators * 65]{};
     for (unsigned i = 0; i < OperatorCount; ++i) {
         auto& entry = operators[i];
-        memcpy(entry.key, policy->operatorKeys[i], sizeof(entry.key));
+        memcpy(entry.key, keys[i], sizeof(entry.key));
         BrookBridgeV3OperatorId(entry.id, entry.key);
         EncodeHex(canonicalKeys + i * 65, entry.key, sizeof(entry.key));
         canonicalKeys[i * 65 + 64] = '\n';
@@ -298,6 +328,20 @@ void DebugBridgeV3Initialize()
         authAvailable = DebugEpochInitialize(epoch) && DebugEpochMatches(epoch) && OperatorCount;
     }
 }
+
+#if defined(BROOK_GENERIC_INSTALL)
+void DebugBridgeV3Initialize(const BootInstallPolicy* policy)
+{
+    const bool valid = policy && BootInstallPolicyValid(*policy);
+    InitializeGeneric(valid ? policy->operatorKeys : nullptr, valid ? policy->operatorCount : 0, false);
+}
+
+void DebugBridgeV3InitializeRecovery(const BootInstallRecoveryLog* policy)
+{
+    const bool valid = policy && BootInstallRecoveryLogValid(*policy);
+    InitializeGeneric(valid ? policy->operatorKeys : nullptr, valid ? policy->operatorCount : 0, true);
+}
+#endif
 
 void DebugBridgeV3LogBoot()
 {
@@ -358,6 +402,15 @@ void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t h
     if (!session.Read(BrookBridgeV3Data, command, sizeof(command), length, requestDeadline) ||
         !DebugBridgeV3CommandAllowed(command, length, request.operation) ||
         !session.Read(BrookBridgeV3End, nullptr, 0, endLength, requestDeadline)) return;
+#if defined(BROOK_GENERIC_INSTALL)
+    if (recoveryLogOnly) {
+        char epoch[33];
+        EncodeHex(epoch, bootId, sizeof(bootId));
+        const auto logRequest = DebugBridgeV3RecoveryLogRequest(command, length, request.operation, epoch);
+        if (logRequest.op != RecoveryLogOp::Deny) ReplyRecoveryLog(session, logRequest, command + 1, epoch);
+        return;
+    }
+#endif
     command[--length] = '\0';
 
     if (!DebugChannelSetReplyWriter(WriteEncryptedReply, &session, true)) return;

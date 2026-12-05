@@ -6,7 +6,9 @@ namespace brook {
 
 #if defined(BROOK_GENERIC_INSTALL)
 struct BootInstallPolicy;
+struct BootInstallRecoveryLog;
 void DebugBridgeV3Initialize(const BootInstallPolicy* policy);
+void DebugBridgeV3InitializeRecovery(const BootInstallRecoveryLog* policy);
 #else
 void DebugBridgeV3Initialize();
 #endif
