@@ -67,6 +67,19 @@ int main(void)
     desktop_snow_retire(&snow,snow.revision,1);
     assert(!prepare(&snow,&plan,prefs,now+=500000000ull,&ledge,1,0,1));
     assert(plan.batch_count==1 && plan.batches[0].kind==SNOW_CAP);
+    assert(desktop_snow_throttle(&snow,3840,2160));
+    assert(!snow.footprint.count && snow.paused && snow.owed.count);
+    desktop_snow_retire(&snow,snow.revision,1);
+    assert(!desktop_snow_throttle(&snow,3840,2160));
+    (void)prepare(&snow,&plan,prefs,now+=50000000ull,&ledge,1,0,1);
+
+    struct DesktopSnowLedgeInput snapped=ledge;
+    snapped.surface.y=0;
+    (void)prepare(&snow,&plan,prefs,now+=50000000ull,&snapped,1,0,-1);
+    assert(snow.ledge_count==1 && !snow.particles);
+    (void)prepare(&snow,&plan,prefs,now+=250000000ull,&snapped,1,0,-1);
+    assert(!snow.ledge_count && !snow.particles);
+    (void)prepare(&snow,&plan,prefs,now+=50000000ull,&ledge,1,0,1);
 
     known_event=BROOK_DESKTOP_SNOW_MINIMIZED;
     (void)prepare(&snow,&plan,prefs,now+=50000000ull,NULL,0,0,-1);

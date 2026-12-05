@@ -263,6 +263,9 @@ static inline struct GlassSnowLedge desktop_snow_geometry(const struct DesktopSn
         room=fmax(room,surface->y-r.y0);
     }
     if (!scale) return geometry;
+    /* Retain measured head room even when the top snap disqualifies the
+     * ledge, so the former cap can fade until its tracked strip is clean. */
+    geometry.room=room;geometry.scale=scale;
     const unsigned radius=surface->radii[0]>surface->radii[1]?surface->radii[0]:surface->radii[1];
     (void)glass_snow_ledge_geometry(&geometry,surface->kind,surface->x,surface->y,surface->width,room,radius,scale);
     return geometry;
@@ -373,6 +376,17 @@ static inline void desktop_snow_cap_plan(struct DesktopSnow *s,struct SnowPassFr
     ++s->ledge_count;
 }
 
+/* Intel throttle immediately removes the effect. Preserve one strip/air
+ * repair in the normal damage debt until an ordinary present completes. */
+static inline uint64_t desktop_snow_throttle(struct DesktopSnow *s,unsigned width,unsigned height)
+{
+    desktop_snow_added(s,&s->footprint,width,height);
+    s->footprint.count=0;
+    s->flakes=s->ledge_count=s->particles=0;
+    s->paused=1;
+    return s->owed.count && !s->submitted?s->revision:0;
+}
+
 /* Output and visibility are already validated by the renderer. The returned
  * debt is carried through the app-cadence deferral and actual presentation. */
 static inline uint64_t desktop_snow_prepare(struct DesktopSnow *s,struct SnowPassFrame *frame,
@@ -450,7 +464,12 @@ static inline uint64_t desktop_snow_prepare(struct DesktopSnow *s,struct SnowPas
         if (!l) continue;
         const struct BrookDesktopSurface *surface=&ledges[i].surface;
         struct GlassSnowLedge g=desktop_snow_geometry(&ledges[i],s->heads,BROOK_OUTPUTS_MAX);
-        if (!g.samples || l->seen) continue;
+        if (!g.samples || l->seen) {
+            if (!g.samples && g.scale && g.room<8*g.scale && l->visible && !l->lifecycle) {
+                l->fading=s->clock;l->lifecycle=BROOK_DESKTOP_SNOW_MAXIMIZED;
+            }
+            continue;
+        }
         if (l->lifecycle) {
             desktop_snow_damage(&changes,glass_snow_strip(&l->geometry),width,height);
             *l=(struct DesktopSnowLedge){0};

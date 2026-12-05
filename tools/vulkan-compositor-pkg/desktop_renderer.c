@@ -2199,9 +2199,12 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 const long n=brook_wm_get_outputs(&header,outputs,BROOK_OUTPUTS_MAX);
                 desktop_snow_set_outputs(g_snow,outputs,n>0 && n<=BROOK_OUTPUTS_MAX?(unsigned)n:0,width,height);
             }
-            snowFrame=desktop_snow_prepare(g_snow,g_snowPlan,&g_weather,&g_snowStyle,snowLedges,ledges,snowCovers,coverLayers,
-                covers,width,height,belowShell,rainNow,fullscreen || g_snowThrottled,ctx->snowTier==1,g_weatherFile.prefill,snow_lifecycle);
-            snowPlan=g_snowPlan;
+            if (g_snowThrottled && !fullscreen) snowFrame=desktop_snow_throttle(g_snow,width,height);
+            else {
+                snowFrame=desktop_snow_prepare(g_snow,g_snowPlan,&g_weather,&g_snowStyle,snowLedges,ledges,snowCovers,coverLayers,
+                    covers,width,height,belowShell,rainNow,fullscreen,ctx->snowTier==1,g_weatherFile.prefill,snow_lifecycle);
+                snowPlan=g_snowPlan;
+            }
             const uint64_t ended=frame_thread_cpu_ns();
             if (ended>=started && ended!=UINT64_MAX)g_snow->cpu_ns+=ended-started;
             if (!fullscreen && !g_snowThrottled)track->snowFootprint=g_snow->footprint;
