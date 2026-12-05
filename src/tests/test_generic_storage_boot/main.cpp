@@ -1,5 +1,6 @@
 #include "../../kernel/src/generic_storage_boot.h"
 #include "../../kernel/src/generic_data_check.h"
+#include "../../kernel/src/generic_fsck_stall_test.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -97,7 +98,22 @@ void CheckGenericDataPreflight() {
     assert(!GenericDataCheckPreflight(sb, bytes, geometry));
 }
 
+static void CheckStallFixtureOptions() {
+    assert(GenericFsckStallSeconds(nullptr, 0) == 0);
+    assert(GenericFsckStallSeconds("1", 1) == 1);
+    assert(GenericFsckStallSeconds("30", sizeof("30")) == 30);
+    assert(GenericFsckStallSeconds("120", sizeof("120")) == 120);
+    assert(GenericFsckStallSeconds("121", 3) == 0);
+    assert(GenericFsckStallSeconds("0", 1) == 0);
+    assert(GenericFsckStallSeconds("003", 3) == 0);
+    assert(GenericFsckStallSeconds("-10", 3) == 0);
+    assert(GenericFsckStallSeconds("30\n", 3) == 0);
+    assert(GenericFsckStallSeconds("3\0x", 3) == 0);
+    assert(GenericFsckStallSeconds("120\0x", 5) == 0);
+}
+
 int main() {
+    CheckStallFixtureOptions();
     CheckGenericDataPreflight();
     assert(GenericDataCheckSucceeded(true, true, true, 1, 0));
     assert(!GenericDataCheckSucceeded(false, true, true, 1, 0));

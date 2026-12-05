@@ -274,3 +274,21 @@ local boot policy with a corruption check. Pair authenticity remains
 independent of it. A firmware error can conservatively consume an ID
 without a trial boot if its record reached storage before the reported
 failure. The attempted ID must be raised before a retry.
+
+### Private checker stall fixture
+
+Only the generic QA build configured with `BROOK_GENERIC_FSCK_STALL_TEST=ON`
+reads `opt/brook/generic-fsck-stall-seconds` from QEMU fw_cfg. For example,
+pass `-fw_cfg name=opt/brook/generic-fsck-stall-seconds,string=30`. The switch
+accepts a decimal duration from 1 to 120 seconds. A missing switch leaves
+the normal check unchanged. Invalid input logs `BROOK_GENERIC_FSCK_STALL_INVALID`
+and also proceeds without a delay.
+
+The checker worker reserves the existing read-only view, logs
+`BROOK_GENERIC_FSCK_STALL_BEGIN seconds=30` and sleeps before publishing
+the checker process. The authenticated log worker and other scheduled work
+remain available. `BROOK_GENERIC_FSCK_STALL_END seconds=30 reason=elapsed`
+precedes the normal checker log. Shutdown aborts the unpublished process
+and records `reason=shutdown`. This fixture models a responsive kernel
+with a delayed checker. A transport hang in the checker itself requires
+different evidence.

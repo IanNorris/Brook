@@ -14,12 +14,44 @@
 #include "usb_system_fsck_policy.h"
 #include "vfs.h"
 #include "writable_desktop.h"
+#if defined(BROOK_GENERIC_FSCK_STALL_TEST)
+#include "fw_cfg.h"
+#include "generic_fsck_stall_test.h"
+#endif
 
 namespace brook {
 namespace {
 
 Device* pending = nullptr;
 uint64_t targetBytes = 0;
+
+#if defined(BROOK_GENERIC_FSCK_STALL_TEST)
+unsigned stallSeconds = 0;
+
+void ReadStallFixture() {
+    // FwCfgInit validates the QEMU signature. Snapshot the switch on the
+    // BSP before scheduler workers can use the shared fw_cfg selector.
+    if (!FwCfgAvailable()) return;
+    char bytes[5]{};
+    const uint32_t count = FwCfgReadFile(GenericFsckStallFwCfg, bytes, sizeof(bytes));
+    stallSeconds = GenericFsckStallSeconds(bytes, count);
+    if (count && !stallSeconds)
+        KLog("BROOK_GENERIC_FSCK_STALL_INVALID");
+}
+
+bool SleepStallFixture() {
+    if (!stallSeconds) return true;
+    KLog("BROOK_GENERIC_FSCK_STALL_BEGIN seconds=%u", stallSeconds);
+    constexpr uint32_t stepMs = 250;
+    const uint32_t durationMs = stallSeconds * 1000;
+    uint32_t elapsed = 0;
+    for (; elapsed < durationMs && ShutdownLaunchAllowed(); elapsed += stepMs)
+        SchedulerSleepMs(stepMs);
+    const bool resume = elapsed == durationMs && ShutdownLaunchAllowed();
+    KLog("BROOK_GENERIC_FSCK_STALL_END seconds=%u reason=%s", stallSeconds, resume ? "elapsed" : "shutdown");
+    return resume;
+}
+#endif
 
 void Refuse(const char* reason) {
     KLog("generic-storage: /nix remains unavailable (%s)", reason);
@@ -59,6 +91,16 @@ bool CheckFilesystem(Device* data) {
         Refuse("cannot open the pinned read-only checker view");
         return false;
     }
+#if defined(BROOK_GENERIC_FSCK_STALL_TEST)
+    // The checked device view is reserved, but the checker is unpublished.
+    // Only this worker sleeps; the bridge and normal scheduler keep running.
+    if (!SleepStallFixture()) {
+        (void)UsbSystemFsckSessionEnd();
+        ProcessDiscardUnpublished(child);
+        Refuse("checker fixture cancelled by shutdown");
+        return false;
+    }
+#endif
     SchedulerAddProcess(child);
     KLog("generic-storage: running pinned e2fsck -f -n before /nix mount");
     constexpr unsigned waitMs = 100, limitMs = 15 * 60 * 1000;
@@ -148,6 +190,9 @@ void GenericDataCheckPrepare(Device* data, uint64_t inventoryEpoch, uint64_t byt
     if (data && bytes && DevicePinGenericBootReadOnly(data, inventoryEpoch)) {
         pending = data;
         targetBytes = bytes;
+#if defined(BROOK_GENERIC_FSCK_STALL_TEST)
+        ReadStallFixture();
+#endif
     } else KLog("generic-storage: cannot pin normal data in the read-only snapshot");
 }
 
