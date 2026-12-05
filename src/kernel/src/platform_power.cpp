@@ -163,6 +163,10 @@ bool PlatformPowerIssue(bool restart, bool forceWarm){
                      nullptr, Read16, nullptr
 #endif
     };
+#if !defined(BROOK_HOST_TEST)
+    if (!restart && plan.CanPowerOff())
+        (void)SerialWaitForPowerOff();
+#endif
     return restart && forceWarm ? plan.IssueForcedRestart(io) : plan.Issue(restart, io);
 }
 #if !defined(BROOK_HOST_TEST)

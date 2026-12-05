@@ -952,6 +952,11 @@ target_compile_options(test_pmm_drain_policy PRIVATE
     "-iquote${BROOK_ROOT}/src/kernel/src"
 )
 
+add_host_test(test_shutdown_serial "${BROOK_ROOT}/src/kernel/src/klog.cpp")
+target_compile_options(test_shutdown_serial PRIVATE -UNDEBUG -DBROOK_HOST_TEST -ffunction-sections -fdata-sections
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_link_options(test_shutdown_serial PRIVATE -Wl,--gc-sections)
+
 add_host_test(test_shutdown_service_escalation)
 target_compile_options(test_shutdown_service_escalation PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_launch_feedback)
