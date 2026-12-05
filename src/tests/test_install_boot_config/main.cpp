@@ -197,6 +197,15 @@ void SlotPolicy() {
     };
     Config out{};
     Check(Basic + "trial=B", out, Status::Valid);
+    assert(!out.slots.trialId);
+    Check(Basic + "trial-id=18446744073709551615\ntrial=B", out, Status::Valid);
+    assert(out.slots.trialId == ~uint64_t{0});
+    Check(Basic + "trial-id=1", out, Status::Malformed, Error::ConflictingFields, 7);
+    Check(Basic + "trial-id=0\ntrial=B", out, Status::Malformed, Error::InvalidValue, 7);
+    Check(Basic + "trial-id=01\ntrial=B", out, Status::Malformed, Error::InvalidValue, 7);
+    Check(Basic + "trial-id=18446744073709551616\ntrial=B", out, Status::Malformed, Error::InvalidValue, 7);
+    Check(Basic + "trial-id=1\ntrial-id=2\ntrial=B", out, Status::Malformed, Error::DuplicateField, 8);
+    Check(Basic + "trial=B", out, Status::Valid);
     confirm(ChooseBootOrder(out.slots, true), Slot::B, Slot::A, Slot::Recovery);
     confirm(ChooseBootOrder(out.slots, false), Slot::A, Slot::Recovery);
     Check(VolumesText + "[slots]\nprevious=A\nconfirmed=B", out, Status::Valid);

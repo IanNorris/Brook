@@ -8,12 +8,14 @@
 #include <vector>
 
 #include "../../shared/update/signed_boot_pair.h"
+#include "../../shared/update/generic_trial_journal.h"
 #include "../../bootloader/src/boot_compression.h"
 #include "../../bootloader/src/console.h"
 #include "../../bootloader/src/fs.h"
 #include "../../bootloader/src/generic_signed_boot.h"
 #include "../../bootloader/src/memory.h"
 #include "../../shared/boot_protocol/boot_protocol.h"
+#include <Guid/FileInfo.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/LoadedImage.h>
@@ -122,7 +124,84 @@ void TestEsp() {
 }
 }
 
+namespace {
+constexpr char16_t trialPath[] = u"BROOK\\STATE\\TRIAL.BIN";
+enum class TrialFault { None, Write, Flush, Verify, Close, Read };
+EFI_FILE_PROTOCOL trialRoot{}, trialFile{};
+uint64_t trialOffset = 0;
+bool trialOutput = false, verifyPending = false;
+unsigned trialWrites = 0, trialFlushes = 0, trialOpens = 0;
+TrialFault fault = TrialFault::None;
+
+EFI_STATUS EFIAPI TrialInfo(EFI_FILE_PROTOCOL*, EFI_GUID*, UINTN* bytes, void* out) {
+    assert(*bytes >= SIZE_OF_EFI_FILE_INFO && files.count(trialPath));
+    auto* info = static_cast<EFI_FILE_INFO*>(out);
+    info->FileSize = files.at(trialPath).size();
+    info->Attribute = 0;
+    *bytes = SIZE_OF_EFI_FILE_INFO;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI TrialPosition(EFI_FILE_PROTOCOL*, UINT64 offset) {
+    assert(offset == 0 || offset == 512);
+    trialOffset = offset;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI TrialRead(EFI_FILE_PROTOCOL*, UINTN* count, void* data) {
+    assert(*count == 512 && files.at(trialPath).size() == 1024 && !trialOutput);
+    if (fault == TrialFault::Read) return EFI_DEVICE_ERROR;
+    std::memcpy(data, files.at(trialPath).data() + trialOffset, *count);
+    if (fault == TrialFault::Verify && verifyPending)
+        static_cast<uint8_t*>(data)[0] ^= 1;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI TrialWrite(EFI_FILE_PROTOCOL*, UINTN* count, void* data) {
+    assert(*count == 512 && files.at(trialPath).size() == 1024 && trialOutput);
+    ++trialWrites;
+    if (fault == TrialFault::Write) *count = 36;
+    std::memcpy(files.at(trialPath).data() + trialOffset, data, *count);
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI TrialFlush(EFI_FILE_PROTOCOL*) {
+    assert(trialOutput);
+    ++trialFlushes;
+    verifyPending = true;
+    return fault == TrialFault::Flush ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI TrialClose(EFI_FILE_PROTOCOL* file) {
+    const bool flushClose = file == &trialFile && trialOutput;
+    return flushClose && fault == TrialFault::Close ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI TrialOpen(EFI_FILE_PROTOCOL* root, EFI_FILE_PROTOCOL** file, CHAR16* path,
+                            UINT64 mode, UINT64 attributes) {
+    assert(root == &trialRoot && !attributes && std::u16string(reinterpret_cast<char16_t*>(path)) == trialPath);
+    assert(mode == EFI_FILE_MODE_READ || mode == (EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE));
+    ++trialOpens;
+    if (!files.count(trialPath)) return EFI_NOT_FOUND;
+    trialOutput = mode & EFI_FILE_MODE_WRITE;
+    trialFile.GetInfo = TrialInfo;
+    trialFile.SetPosition = TrialPosition;
+    trialFile.Read = TrialRead;
+    trialFile.Write = TrialWrite;
+    trialFile.Flush = TrialFlush;
+    trialFile.Close = TrialClose;
+    *file = &trialFile;
+    return EFI_SUCCESS;
+}
+}
+
 namespace brook::bootloader {
+EFI_FILE_PROTOCOL* OpenLoadedEspRoot(EFI_HANDLE image, EFI_BOOT_SERVICES*) {
+    assert(image == &imageHandle);
+    trialRoot.Open = TrialOpen;
+    trialRoot.Close = TrialClose;
+    return &trialRoot;
+}
 uint8_t* ReadFile(EFI_HANDLE, EFI_BOOT_SERVICES*, const char16_t* path, UINTN* size,
                   UINTN limit, UINTN prefix, FileReadState* state) {
     assert(prefix == 0); // Generic slots require exact whole-file reads.
@@ -467,6 +546,81 @@ void FirmwareSelection() {
     boot(true, true, true, false, true, true);
     assert(saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG") &&
            !saw(std::u16string(b) + u"PAIR.SIG"));
+
+    // Trial is a one-shot only with a valid durable journal and a
+    // separately verified confirmed pair. The local config is never rewritten.
+    config("confirmed=B\ntrial=A\ntrial-id=1\n");
+    const auto untouched = files.at(configFile);
+    boot(false, true);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && !trialWrites);
+    files[trialPath].resize(1024);
+    boot(false, true);
+    assert(console.find(u"booting trial slot once") != std::u16string::npos);
+    assert(trialWrites == 1 && trialFlushes == 1 && files.at(configFile) == untouched);
+    const auto firstAttempt = files.at(trialPath);
+    brook::BootInstallStorage trialEsp{brook::BootInstallStorageVersion, sizeof(brook::BootInstallStorage),
+        brook::BootInstallStorageSata, 2048, 2048, {}, 512, 1, 0, 0, 0x1f, 2, 3, {}};
+    std::memcpy(trialEsp.espPartUuid, espUuid, sizeof(espUuid));
+    uint8_t journalDigest[32], manifestDigest[32];
+    assert(GenericTrialEspDigest(trialEsp, journalDigest));
+    const auto& manifest = files.at(std::u16string(a) + u"PAIR.SIG");
+    BrookUpdateHash(manifest.data(), manifest.size(), manifestDigest);
+    brook::GuardSlotHealth health{};
+    assert(brook::GuardSlotDecode(firstAttempt.data(), journalDigest, health) == brook::GuardSlotRecordKind::Valid);
+    assert(health.slots[0].generation == 1 && health.slots[0].starts == 1 && !health.slots[1].generation);
+    assert(BrookUpdateEqual(health.slots[0].selectorDigest, manifestDigest, sizeof(manifestDigest)));
+    boot(false, true);
+    assert(console.find(u"trial-id was already used") != std::u16string::npos);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && trialWrites == 1);
+    const auto opensBeforeRecovery = trialOpens;
+    boot(true, true, true);
+    assert(opensBeforeRecovery == trialOpens && trialWrites == 1);
+
+    config("confirmed=B\ntrial=A\ntrial-id=2\n");
+    files[std::u16string(a) + u"PAIR.SIG"].back() ^= 1;
+    boot(false, true);
+    assert(files.at(trialPath) == firstAttempt && trialWrites == 1);
+    install(a, PairRole::Normal);
+    files[std::u16string(b) + u"PAIR.SIG"].back() ^= 1;
+    boot(false, true, true);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && files.at(trialPath) == firstAttempt);
+    install(b, PairRole::Normal);
+
+    for (const auto error : {TrialFault::Write, TrialFault::Flush, TrialFault::Verify,
+                             TrialFault::Close, TrialFault::Read}) {
+        files[trialPath] = firstAttempt;
+        verifyPending = false;
+        fault = error;
+        boot(false, true);
+        assert(console.find(u"booting trial slot once") == std::u16string::npos);
+        assert(std::equal(firstAttempt.begin(), firstAttempt.begin() + 512, files.at(trialPath).begin()));
+    }
+    fault = TrialFault::None;
+    files[trialPath] = firstAttempt;
+    auto& foreign = files.at(trialPath);
+    foreign[16] ^= 1; // valid CRC, wrong ESP binding
+    BrookUpdatePut32(foreign.data() + brook::GuardSlotCrcOffset, BrookUpdateCrc(foreign.data(), brook::GuardSlotCrcOffset));
+    const auto writesAtForeign = trialWrites;
+    boot(false, true);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && trialWrites == writesAtForeign);
+    files[trialPath] = firstAttempt;
+    files.at(trialPath).resize(1023);
+    boot(false, true);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && trialWrites == writesAtForeign);
+    files[trialPath] = firstAttempt;
+    files.at(trialPath)[512] = 0x80; // Any damaged sibling bank refuses trial.
+    const auto damaged = files.at(trialPath);
+    const auto writesAtDamage = trialWrites;
+    boot(false, true);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && files.at(trialPath) == damaged && trialWrites == writesAtDamage);
+    files[trialPath] = firstAttempt;
+    boot(false, true);
+    assert(console.find(u"booting trial slot once") != std::u16string::npos);
+    assert(std::equal(firstAttempt.begin(), firstAttempt.begin() + 512, files.at(trialPath).begin()));
+    const auto rearmed = files.at(trialPath);
+    boot(false, true);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && files.at(trialPath) == rearmed);
+    files.erase(trialPath);
 
     config("confirmed=B\nprevious=A\n[operators]\n");
     files[std::u16string(b) + u"PAIR.SIG"].back() ^= 1;

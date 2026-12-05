@@ -41,6 +41,7 @@ struct Slots {
     Slot confirmed = Slot::None;
     Slot previous = Slot::None;
     Slot trial = Slot::None;
+    uint64_t trialId = 0;
 };
 struct BootOrder {
     Slot attempts[3]{};
@@ -255,7 +256,26 @@ constexpr uint16_t RestrictedSystemLine(const Volumes& volumes, const AccessUuid
     return 0;
 }
 
-constexpr Error SlotField(Text key, Text value, Slots& slots) {
+constexpr uint64_t ParseTrialId(Text value) {
+    if (!value.size || value.data[0] == '0') return 0;
+    uint64_t result = 0;
+    for (size_t i = 0; i < value.size; ++i) {
+        if (value.data[i] < '0' || value.data[i] > '9') return 0;
+        const unsigned digit = unsigned(value.data[i] - '0');
+        if (result > ((~uint64_t{0}) - digit) / 10) return 0;
+        result = result * 10 + digit;
+    }
+    return result;
+}
+
+constexpr Error SlotField(Text key, Text value, Slots& slots, uint16_t line, uint16_t& trialIdLine) {
+    if (Is(key, "trial-id")) {
+        if (trialIdLine) return Error::DuplicateField;
+        slots.trialId = ParseTrialId(value);
+        if (!slots.trialId) return Error::InvalidValue;
+        trialIdLine = line;
+        return Error::None;
+    }
     Slot* field = nullptr;
     if (Is(key, "confirmed")) field = &slots.confirmed;
     else if (Is(key, "previous")) field = &slots.previous;
@@ -300,6 +320,7 @@ constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
     Config parsed{};
     bool version = false, esp = false, scheduler = false;
     detail::AccessLines accessLines{};
+    uint16_t trialIdLine = 0;
     unsigned sections = 0;
     auto current = detail::Section::None;
     const Result result = detail::ParseLines(data, size, [&](detail::Text text, uint16_t line) {
@@ -324,7 +345,7 @@ constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
         if (!version) return Error::ExpectedVersion;
         switch (current) {
         case Section::Volumes: return VolumeField(key, value, parsed.volumes, esp);
-        case Section::Slots: return SlotField(key, value, parsed.slots);
+        case Section::Slots: return SlotField(key, value, parsed.slots, line, trialIdLine);
         case Section::Operators: return OperatorField(key, value, parsed);
         case Section::Boot: return BootField(key, value, parsed, scheduler);
         case Section::Access: return AccessField(key, value, parsed.access, accessLines, line);
@@ -335,6 +356,8 @@ constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
     if (result.status != Status::Valid) return result;
     if (!version || !esp || parsed.volumes.dataMatch == DataMatch::None || !detail::IsAB(parsed.slots.confirmed))
         return {Status::Malformed, Error::MissingField};
+    if (parsed.slots.trialId && parsed.slots.trial == Slot::None)
+        return {Status::Malformed, Error::ConflictingFields, trialIdLine};
     if (const auto line = detail::RestrictedSystemLine(parsed.volumes, parsed.access.none, accessLines.none))
         return {Status::Malformed, Error::RestrictedSystemVolume, line};
     if (const auto line = detail::RestrictedSystemLine(parsed.volumes, parsed.access.readOnly, accessLines.readOnly))

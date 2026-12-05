@@ -11,6 +11,24 @@ namespace brook
 namespace bootloader
 {
 
+EFI_FILE_PROTOCOL* OpenLoadedEspRoot(EFI_HANDLE imageHandle, EFI_BOOT_SERVICES* bootServices)
+{
+    if (!imageHandle || !bootServices || !bootServices->HandleProtocol || !bootServices->OpenProtocol)
+        return nullptr;
+    EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID fsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+    EFI_LOADED_IMAGE_PROTOCOL* loaded = nullptr;
+    if (EFI_ERROR(bootServices->HandleProtocol(imageHandle, &loadedGuid, reinterpret_cast<void**>(&loaded))) ||
+        !loaded || !loaded->DeviceHandle)
+        return nullptr;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = nullptr;
+    if (EFI_ERROR(bootServices->OpenProtocol(loaded->DeviceHandle, &fsGuid, reinterpret_cast<void**>(&fs),
+                                            imageHandle, nullptr, EFI_OPEN_PROTOCOL_GET_PROTOCOL)) || !fs)
+        return nullptr;
+    EFI_FILE_PROTOCOL* root = nullptr;
+    return EFI_ERROR(fs->OpenVolume(fs, &root)) ? nullptr : root;
+}
+
 uint8_t* ReadFile(
     EFI_HANDLE         imageHandle,
     EFI_BOOT_SERVICES* bootServices,
@@ -21,31 +39,12 @@ uint8_t* ReadFile(
     FileReadState*     state)
 {
     if (state) *state = FileReadState::Failed;
-    EFI_GUID loadedImageGuid        = EFI_LOADED_IMAGE_PROTOCOL_GUID;
-    EFI_GUID simpleFileSystemGuid   = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
-    EFI_GUID fileInfoGuid           = EFI_FILE_INFO_ID;
-
-    EFI_LOADED_IMAGE_PROTOCOL* loadedImage = nullptr;
-    EFI_STATUS status = bootServices->HandleProtocol(
-        imageHandle, &loadedImageGuid, (void**)&loadedImage);
-    if (EFI_ERROR(status)) { return nullptr; }
-
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = nullptr;
-    status = bootServices->OpenProtocol(
-        loadedImage->DeviceHandle,
-        &simpleFileSystemGuid,
-        (void**)&fs,
-        imageHandle,
-        nullptr,
-        EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-    if (EFI_ERROR(status)) { return nullptr; }
-
-    EFI_FILE_PROTOCOL* root = nullptr;
-    status = fs->OpenVolume(fs, &root);
-    if (EFI_ERROR(status)) { return nullptr; }
+    EFI_GUID fileInfoGuid = EFI_FILE_INFO_ID;
+    EFI_FILE_PROTOCOL* root = OpenLoadedEspRoot(imageHandle, bootServices);
+    if (!root) return nullptr;
 
     EFI_FILE_PROTOCOL* file = nullptr;
-    status = root->Open(root, &file, (CHAR16*)path, EFI_FILE_MODE_READ, 0);
+    auto status = root->Open(root, &file, (CHAR16*)path, EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(status))
     {
         if (state && status == EFI_NOT_FOUND) *state = FileReadState::Missing;

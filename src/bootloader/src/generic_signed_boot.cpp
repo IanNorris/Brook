@@ -5,6 +5,8 @@
 #include "memory.h"
 #include "generic_sata_path.h"
 #include "update/signed_boot_pair.h"
+#include "update/generic_trial_journal.h"
+#include <Guid/FileInfo.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/LoadedImage.h>
@@ -230,7 +232,8 @@ const char16_t* RejectedManifest(ManifestError error) {
 }
 
 bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
-              uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd, UINTN& initrdSize) {
+              uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd, UINTN& initrdSize,
+              uint8_t (*manifestId)[32] = nullptr) {
     const auto files = Files(slot);
     if (!files.name) return false;
     ConsolePrint(u"Brook signed slot ");
@@ -262,6 +265,10 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
         ConsolePrintLine(u"verified INITRD wrapper did not expand to a boot image");
         return false;
     }
+    if (manifestId) {
+        for (unsigned i = 0; i < sizeof(*manifestId); ++i)
+            (*manifestId)[i] = pair.ManifestId()[i];
+    }
     kernelSize = code.size;
     initrdSize = root.size;
     kernel = code.Release();
@@ -269,6 +276,107 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
     ConsolePrintLine(u"verified");
     return true;
 }
+// The file is provisioned by the installer on this ESP. EFI never creates,
+// resizes, or renames it. Both bank operations have fixed offsets and bounds.
+class GenericTrialFile {
+public:
+    explicit GenericTrialFile(EFI_FILE_PROTOCOL* root) : root_(root) {}
+    GenericTrialFile(const GenericTrialFile&) = delete;
+    GenericTrialFile& operator=(const GenericTrialFile&) = delete;
+    ~GenericTrialFile() {
+        if (output_) output_->Close(output_);
+        if (root_) root_->Close(root_);
+    }
+
+    bool read(unsigned bank, uint8_t* data) {
+        auto* file = Open(EFI_FILE_MODE_READ, bank);
+        if (!file) return false;
+        UINTN count = GuardSlotSectorBytes;
+        const auto status = file->Read(file, &count, data);
+        const auto closed = file->Close(file);
+        return status == EFI_SUCCESS && count == GuardSlotSectorBytes && closed == EFI_SUCCESS;
+    }
+
+    bool write(unsigned bank, const uint8_t* data) {
+        output_ = Open(EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, bank);
+        if (!output_) return false;
+        UINTN count = GuardSlotSectorBytes;
+        const auto status = output_->Write(output_, &count, const_cast<uint8_t*>(data));
+        return status == EFI_SUCCESS && count == GuardSlotSectorBytes;
+    }
+
+    bool flush() {
+        if (!output_) return false;
+        const auto flushed = output_->Flush(output_);
+        const auto closed = output_->Close(output_);
+        output_ = nullptr;
+        return flushed == EFI_SUCCESS && closed == EFI_SUCCESS;
+    }
+
+private:
+    EFI_FILE_PROTOCOL* Open(uint64_t mode, unsigned bank) {
+        if (!root_ || bank >= GuardSlotCount) return nullptr;
+        constexpr char16_t path[] = u"BROOK\\STATE\\TRIAL.BIN";
+        EFI_FILE_PROTOCOL* file = nullptr;
+        if (EFI_ERROR(root_->Open(root_, &file, (CHAR16*)path, mode, 0)) || !file)
+            return nullptr;
+        EFI_GUID infoGuid = EFI_FILE_INFO_ID;
+        alignas(EFI_FILE_INFO) uint8_t buffer[256]{};
+        UINTN bytes = sizeof(buffer);
+        const auto status = file->GetInfo(file, &infoGuid, &bytes, buffer);
+        const auto* info = reinterpret_cast<const EFI_FILE_INFO*>(buffer);
+        if (EFI_ERROR(status) || bytes < SIZE_OF_EFI_FILE_INFO || (info->Attribute & EFI_FILE_DIRECTORY) ||
+            info->FileSize != GuardSlotCount * GuardSlotSectorBytes ||
+            EFI_ERROR(file->SetPosition(file, bank * GuardSlotSectorBytes))) {
+            file->Close(file);
+            return nullptr;
+        }
+        return file;
+    }
+
+    EFI_FILE_PROTOCOL* root_;
+    EFI_FILE_PROTOCOL* output_ = nullptr;
+};
+
+void TryTrialAfterConfirmed(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const BootInstallStorage& esp,
+                            const Slots& slots, uint8_t*& kernel, UINTN& kernelSize,
+                            uint8_t*& initrd, UINTN& initrdSize) {
+    if (!slots.trialId) {
+        ConsolePrintLine(u"Trial skipped: set a new trial-id in BROOK.CFG.");
+        return;
+    }
+    uint8_t digest[32]{};
+    if (!GenericTrialEspDigest(esp, digest)) {
+        ConsolePrintLine(u"Trial skipped: unsupported boot ESP geometry.");
+        return;
+    }
+    GenericTrialFile file(OpenLoadedEspRoot(image, services));
+    GuardSlotJournal journal;
+    const auto state = GenericTrialState(file, digest, slots, journal);
+    if (state != GenericTrialResult::Ready) {
+        ConsolePrintLine(state == GenericTrialResult::Consumed
+            ? u"Trial skipped: this trial-id was already used."
+            : u"Trial skipped: attempt journal unavailable or damaged.");
+        return;
+    }
+    FileBuffer trialKernel{services}, trialInitrd{services};
+    uint8_t manifestId[32]{};
+    if (!LoadPair(image, services, slots.trial, trialKernel.data, trialKernel.size,
+                  trialInitrd.data, trialInitrd.size, &manifestId))
+        return;
+    if (!PersistGenericTrial(file, digest, slots, manifestId)) {
+        ConsolePrintLine(u"Trial skipped: attempt journal could not be committed; using confirmed slot.");
+        return;
+    }
+    FreePages(services, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(kernel), kernelSize);
+    FreePages(services, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(initrd), initrdSize);
+    kernelSize = trialKernel.size;
+    initrdSize = trialInitrd.size;
+    kernel = trialKernel.Release();
+    initrd = trialInitrd.Release();
+    ConsolePrintLine(u"Trial attempt recorded and verified; booting trial slot once.");
+}
+
 } // namespace
 
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
@@ -296,12 +404,12 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
     if (anchored && !haveLayout)
         ConsolePrintLine(u"Access handoff failed validation; selecting signed recovery.");
     const Slots slots = haveLayout && !requestRecovery ? config.slots : Slots{};
-    if (slots.trial != Slot::None)
-        ConsolePrintLine(u"Trial skipped until boot attempts can be recorded.");
     const auto order = ChooseBootOrder(slots, false);
     for (size_t i = 0; i < order.count; ++i) {
         const auto slot = order.attempts[i];
         if (LoadPair(image, services, slot, kernel, kernelSize, initrd, initrdSize)) {
+            if (slot == slots.confirmed && slots.trial != Slot::None)
+                TryTrialAfterConfirmed(image, services, observed, slots, kernel, kernelSize, initrd, initrdSize);
             recovery = slot == Slot::Recovery;
             if (haveStorage) storage = observed;
             if (!recovery) {

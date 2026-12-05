@@ -1,6 +1,6 @@
 # Generic Dell boot formats
 
-The generic Dell EFI target can verify and load a signed pair. This is a development path. Kernel data-volume resolution, write admission and trial-attempt persistence are not ready for an installed system.
+The generic Dell EFI target verifies signed pairs, with a checked read-only data mount in normal boot. This is a development path. The trial journal needs disposable boot acceptance, and writable operation is separate.
 
 ## Local configuration
 
@@ -46,7 +46,7 @@ The optional `[access]` section accepts `none`, `readonly` and `write` lists of 
 
 Configure the usual pinned UEFI toolchain with `-DBROOK_GENERIC_BOOT_PUBLIC_KEY=<64-digit-lowercase-hex-release-public-key>` and build `bootloader_generic_dell` to produce `BROOKGEN.efi`. The key is a generic build trust pin. Configure legacy compressed loaders separately. The generic target reads only the versioned section form of `BROOK.CFG` from its loaded ESP. The legacy loader retains its earlier flat configuration and boot policy. It reads each candidate's `PAIR.SIG`, `KERNEL.ELF` and `INITRD.IMG` from fixed directories `BROOK/SLOTS/A/`, `BROOK/SLOTS/B/` and `BROOK/RECOVERY/`.
 
-The loader attempts confirmed, then previous when configured, followed by signed recovery. It reports any configured trial as skipped pending attempt persistence. Setting the desired normal slot as confirmed directly is the fixture's way to choose A or B. F5 selects only the signed recovery directory. If all candidates fail, the loader halts with a signature failure message. Its binary excludes the legacy selectors, update catalog, raw kernel and optional unsigned initrd paths.
+The loader verifies confirmed, then previous when configured, followed by signed recovery. It may try the other slot after it has verified confirmed and durably reserved an explicit trial ID. F5 selects only the signed recovery directory. If all candidates fail, the loader halts with a signature failure message. Its binary excludes the legacy selectors, update catalog, raw kernel and optional unsigned initrd paths.
 
 Before considering a normal slot, the loader resolves the actual Loaded Image handle's device path and partition Block I/O. This first Dell SATA profile requires a PCI root, a chain of one or more PCI nodes, directly attached SATA with LUN 0, and a single GPT partition node. The PCI I/O locator must consume exactly the controller path, and its reported device and function must match the final PCI node. The loader checks partition media bounds and matches the configured ESP PARTUUID to the loaded partition. Missing or malformed volumes and an unsupported or unanchored boot device select signed recovery. F5 selects signed recovery directly.
 
@@ -244,3 +244,33 @@ gate, then starts its thread. If a reader has not drained or the original
 geometry changed, the worker retains GOP. Recovery and failed checks do
 not start the compositor. Desktop services and writable mount admission
 remain separate.
+
+### One-shot primary trial
+
+In the local `[slots]` section, `trial=B` (or `A`) names the slot other
+than `confirmed`. Add `trial-id=1` to request one boot. An ID is a positive
+decimal 64-bit integer without leading zeroes. A trial without an ID
+remains advisory and is skipped, as with older generic loaders. To rearm,
+increase the ID above the last recorded ID for that trial slot. Confirm
+by editing `confirmed` to the accepted slot, removing `trial` and
+`trial-id`, and optionally naming the old confirmed slot as `previous`.
+An incomplete or malformed config follows the existing Recovery path.
+
+The installer preallocates `BROOK/STATE/TRIAL.BIN` as two zeroed 512-byte
+banks on a 512-byte logical-sector ESP. The loader verifies and retains
+the configured confirmed pair before considering a trial. It verifies
+the candidate's complete signed pair and then records the trial ID,
+slot and exact signed manifest digest, bound to the loaded ESP identity
+and extent. It writes only the older bank, flushes and closes the file,
+then reopens the bank for exact readback. Missing, wrong-size, foreign,
+torn or unreadable journal files and failed writes, flushes, closes or
+readbacks leave the verified confirmed choice in place. Manual Recovery
+does not open the journal. An unusable journal never changes the ordinary
+confirmed, previous and Recovery ordering.
+
+The loader does not create the journal, resize it or rewrite the config
+or signed payloads. It does not use firmware variables. The journal is
+local boot policy with a corruption check. Pair authenticity remains
+independent of it. A firmware error can conservatively consume an ID
+without a trial boot if its record reached storage before the reported
+failure. The attempted ID must be raised before a retry.
