@@ -1518,13 +1518,34 @@ static void exactAddressNoReplace() {
     const auto winnerIdentity=MappingRangeFind(space->ranges,high)->identity;
     preparing.release();worker.join();CHECK(result==-17);
     CHECK(MappingRangeFind(space->ranges,high)->identity==winnerIdentity);
+    constexpr uint64_t untracked=high+4*pageSize;
+    auto leafPage=PmmAllocPage();CHECK(leafPage.raw());
+    auto* leafBytes=reinterpret_cast<unsigned char*>(leafPage.raw());
+    leafBytes[0]=0x9c;
+    winner.hint=untracked;
+    Gate leafPreparing;
+    request.hint=untracked;request.context=&leafPreparing;result=0;
+    std::thread leafWorker([&]{result=UserMappingCreate(&actor,space,request);});
+    leafPreparing.wait(1);
+    KRwLockWriteLock(&space->mutation);
+    CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(untracked),leafPage,VMM_USER,
+                        MemTag::User,space->allocationPid,false)==VmmMapResult::Mapped);
+    KRwLockWriteUnlock(&space->mutation);
+    const auto hiddenLeaf=VmmReadLeaf(space->pageTable,VirtualAddress(untracked));
+    CHECK(VmmLeafPhysical(hiddenLeaf)==leafPage);
+    CHECK(!MappingRangeFind(space->ranges,untracked));
+    leafPreparing.release();leafWorker.join();CHECK(result==-17);
+    CHECK(UserMappingCreate(&actor,space,winner)==-17);
+    CHECK(!MappingRangeFind(space->ranges,untracked));
+    CHECK(VmmReadLeaf(space->pageTable,VirtualAddress(untracked))==hiddenLeaf);
+    CHECK(leafBytes[0]==0x9c);
     winner.hint=0x0000800000000000ULL-pageSize;
     CHECK(UserMappingCreate(&actor,space,winner)==static_cast<int64_t>(winner.hint));
     winner.length=2*pageSize;winner.range.end=winner.length;
     CHECK(UserMappingCreate(&actor,space,winner)==-22); // Cannot cross the user boundary.
     AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
     PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
-    std::puts("EXACT ADDRESS NOREPLACE PASS high-address/overlap/preservation/PROT_NONE/commit-race/cleanup");
+    std::puts("EXACT ADDRESS NOREPLACE PASS high-address/overlap/preservation/PROT_NONE/commit-race/untracked-leaf/cleanup");
 }
 static void liveMappingClone() {
     auto root=table();VmmHostSetKernelRoot(root);

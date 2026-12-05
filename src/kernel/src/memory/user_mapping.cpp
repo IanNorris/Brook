@@ -411,6 +411,13 @@ static uint64_t PickMappingAddress(AddressSpaceState* space, const UserMappingRe
     auto found = MappingRangeFindGap(space->ranges,start,request.length,USER_MMAP_BASE,limit);
     return found ? found : MappingRangeFindGap(space->ranges,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
 }
+// Some mappings, such as the initial user image, can have leaves without a
+// MappingRange. Call under the address-space mutation lock.
+static bool ExactMappingOccupied(AddressSpaceState* space,uint64_t begin,uint64_t end) {
+    if (MappingRangeFindGap(space->ranges,begin,end-begin,begin,end)!=begin) return true;
+    uint64_t leaves=0;
+    return !VmmCountRangeLeaves(space->pageTable,begin,end,&leaves) || leaves!=0;
+}
 int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMappingRequest& request) {
     // Declared before every transaction so errors are printed only after AS /
     // file gates and transaction retirement have unwound. No successful calls
@@ -477,8 +484,7 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
         const bool valid=address && (!replaces || VmmCountRangeLeaves(space->pageTable,address,end,&retired));
         const uint64_t pagingPages=valid && replaces ?
             PageableMemoryRetirement::Count(space->ranges,address,end):0;
-        const bool occupied=request.noReplace &&
-            MappingRangeFindGap(space->ranges,address,request.length,address,end)!=address;
+        const bool occupied=request.noReplace && ExactMappingOccupied(space,address,end);
         KRwLockReadUnlock(&space->mutation);
         if(!address)return failure.Fail("address-gap",-12);
         if(!valid)return failure.Fail("retirement-count",-22);
@@ -502,8 +508,12 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
                 break;
             }
             operation.LockInsertion();
+            if(request.noReplace) {
+                if(ExactMappingOccupied(space,address,end))
+                    return failure.Fail("exact-address-occupied",-17);
+                break;
+            }
             if(MappingRangeFindGap(space->ranges,address,request.length,address,end)==address) break;
-            if(request.noReplace)return failure.Fail("exact-address-occupied",-17);
             // Another mapper claimed the gap during preparation. Keep the
             // prepared pages and choose a fresh address under mutation.
             address=PickMappingAddress(space,request);

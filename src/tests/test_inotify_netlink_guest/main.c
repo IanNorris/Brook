@@ -159,7 +159,9 @@ static void inotifySuite(const char* dir)
 
     // select() and epoll readiness, a blocking reader woken by another task,
     // IN_ONESHOT and rm_watch's IN_IGNORED.
-    int blocking = inotify_init();
+    int blocking = (int)syscall(SYS_inotify_init);
+    if (blocking < 0 || fcntl(blocking, F_GETFD) != 0 ||
+        fcntl(blocking, F_GETFL) != O_RDONLY) fail("legacy inotify_init flags");
     int wb = inotify_add_watch(blocking, dir, IN_CREATE | IN_ONESHOT);
     if (blocking < 0 || wb <= 0) fail("blocking watch");
     int ep = epoll_create1(EPOLL_CLOEXEC);
