@@ -4203,6 +4203,13 @@ bool CompositorBeginWindowResize(int windowIdx, bool left, bool right,
 
     int32_t mx = 0, my = 0;
     MouseGetPosition(&mx, &my);
+    // The press's latest request wins: a move started for the same gesture
+    // would otherwise be applied first and the window would move, not resize.
+    if (g_wmDragging) {
+        g_wmDragging = false;
+        g_wmDragWindow = -1;
+        WmDockWindowDragCancel();
+    }
     g_wmResizing = true;
     g_wmResizeWindow = windowIdx;
     g_wmResizeStartMX = static_cast<int16_t>(mx);
@@ -4379,27 +4386,13 @@ static void CompositorHandleMouseWM()
         if (hit.windowIndex >= 0)
         {
             WmSetFocus(hit.windowIndex);
-            Window* hitWindow = WmGetWindow(hit.windowIndex);
-            // Overlaid captions mean the client implements xdg_toplevel.move
-            // from its own title area (Chromium tab strip): never steal it.
-            // The dock's page is fixed in place: its clicks are the client's.
-            if (hitWindow && hitWindow->noChrome && !hitWindow->captionOverlay && !hitWindow->docked)
-            {
-                int32_t localX = mx - hitWindow->x;
-                int32_t localY = my - hitWindow->y;
-                int32_t reservedControls =
-                    static_cast<int32_t>(WM_BUTTON_WIDTH * 4);
-                if (localY >= 0 &&
-                    localY < static_cast<int32_t>(WM_TITLE_BAR_HEIGHT) &&
-                    localX >= 0 &&
-                    localX < static_cast<int32_t>(hitWindow->clientW) - reservedControls)
-                {
-                    CompositorBeginWindowMove(hit.windowIndex);
-                    g_wmLastBtnDown = btnDown;
-                    return;
-                }
-            }
-
+            // Client-decorated windows (GTK CSD, Chromium's tab strip, X11
+            // client chrome, popups) are all hosted by waylandd, whose
+            // clients move and resize themselves through xdg_toplevel.move /
+            // resize or _NET_WM_MOVERESIZE. The kernel used to start a move
+            // for any press in a CSD window's top 36 px; that stole GTK's top
+            // resize edge (it sits in the shadow margin there) and the first
+            // rows of popup menus. Their presses now always reach the client.
             switch (hit.zone)
             {
             case WmHitZone::CloseButton:
