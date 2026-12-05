@@ -560,7 +560,7 @@ private:
     }
   public:
     uint32_t ce_class = 0; uint32_t ce_m[8] = {}; size_t ce_launches = 0; uint64_t ce_bytes = 0;
-    uint32_t ce_remap[3] = {}; size_t ce_remaps = 0; std::vector<uint64_t> ce_order;   // launch destinations in order
+    uint32_t ce_remap[3] = {}, ce_block[5] = {}, ce_origin[2] = {}; size_t ce_remaps = 0; std::vector<uint64_t> ce_order;   // launch destinations in order
     bool CeMethod(uint32_t m, uint32_t d) {
         if (m == 0) { if (d != 0xc5b5) return HostFail("SET_OBJECT class");
             bool have = false; for (auto& kv : objs) if (kv.second.cls == 0xc5b5) have = true;
@@ -568,21 +568,37 @@ private:
         if (!ce_class) return HostFail("CE method before SET_OBJECT");
         if (m >= 0x400 && m <= 0x41c) { ce_m[(m - 0x400) / 4] = d; return true; }
         if (m >= 0x700 && m <= 0x708) { ce_remap[(m - 0x700) / 4] = d; return true; }   // REMAP_CONST_A/B, COMPONENTS
+        if (m >= 0x728 && m <= 0x738) { ce_block[(m - 0x728) / 4] = d; return true; }
+        if (m >= 0x744 && m <= 0x748) { ce_origin[(m - 0x744) / 4] = d; return true; }
         if (m != 0x300) return HostFail("CE method");
-        // LAUNCH_DMA: only the pitch-linear, virtual, non-pipelined + flush, multi-line form Brook uses,
-        // optionally with component remap (zero-copy step 2: 4 x 1-byte components, W = CONST_A)
-        const uint32_t base = 2u | 4u | (1u << 7) | (1u << 8) | (1u << 9), remap = 1u << 10;
-        if (d != base && d != (base | remap)) return HostFail("LAUNCH_DMA flags");
+        const uint32_t srcPitch = 1u << 7, remap = 1u << 10;
+        const uint32_t base = 2u | 4u | srcPitch | (1u << 8) | (1u << 9);
+        const bool tiled = d == ((base & ~srcPitch) | remap);
+        if (d != base && d != (base | remap) && !tiled) return HostFail("LAUNCH_DMA flags");
         const bool rm = d & remap;
         if (rm && ce_remap[2] != (0u | (1u << 4) | (2u << 8) | (4u << 12) | (3u << 20) | (3u << 24))) return HostFail("remap components");
         const uint64_t src = (uint64_t(ce_m[0] & 0xff) << 32) | ce_m[1], dst = (uint64_t(ce_m[2] & 0xff) << 32) | ce_m[3];
         const uint32_t pin = ce_m[4], pout = ce_m[5], lines = ce_m[7];
         const uint32_t len = rm ? ce_m[6] * 4 : ce_m[6];   // remap: LINE_LENGTH_IN counts elements (4 bytes here)
         if (len & 3) return HostFail("line length");
+        const uint32_t gobLog = (ce_block[0] >> 4) & 15;
+        if (tiled && (ce_block[0] != (0x1000u | (gobLog << 4)) || gobLog > 5 ||
+                      pin % 64 || ce_block[1] != pin/4 || ce_block[2] != lines ||
+                      ce_block[3] != 1 || ce_block[4] || ce_origin[0] || ce_origin[1]))
+            return HostFail("unsupported tiled CE source");
         for (uint32_t y = 0; y < lines; ++y)
             for (uint32_t x = 0; x < len; x += 4) {
+                uint64_t offset = uint64_t(y) * pin + x;
+                if (tiled) {
+                    const uint32_t gobRows = 1u << gobLog;
+                    const uint32_t gob = y/8;
+                    const uint32_t swizzle = ((x & 32) << 3) | ((y & 6) << 5) |
+                        ((x & 16) << 1) | ((y & 1) << 4) | (x & 15);
+                    offset = uint64_t(gob/gobRows) * gobRows*8*pin +
+                        uint64_t(x/64) * gobRows*512 + (gob%gobRows)*512 + swizzle;
+                }
                 uint32_t v;
-                if (!CeRead32(src + uint64_t(y) * pin + x, &v)) { ++mmu_faults; return HostFail("CE address not mapped"); }
+                if (!CeRead32(src + offset, &v)) { ++mmu_faults; return HostFail("CE address not mapped"); }
                 if (rm) v = (v & 0x00ffffffu) | ((ce_remap[0] & 0xffu) << 24);
                 if (!CeWrite32(dst + uint64_t(y) * pout + x, v)) { ++mmu_faults; return HostFail("CE address not mapped"); }
             }

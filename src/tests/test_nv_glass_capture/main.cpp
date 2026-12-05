@@ -41,6 +41,18 @@ int main()
     assert(history.slots[0].order>old);
     assert(history.Newest(4,7,0)==-1);
 
+    NvGlassDirectCaptureHold offer;
+    assert(offer.Begin(1,5));
+    assert(offer.Holds(1,5) && !offer.Holds(0,5) && !offer.Holds(1,4));
+    offer.Retired(0);
+    assert(offer.Holds(1,5));
+    offer.Retired(1);
+    assert(!offer.Holds(1,5));
+    assert(offer.Begin(0,4));
+    offer.Retired(-1);
+    offer.Retired(1);
+    assert(offer.Holds(0,4) && !offer.Holds(0,5) && !offer.Begin(0,5));
+
     const NvCeOps ops{Kick,Wait};
     NvCeReadback readback;
     readback.SetOps(&ops);

@@ -66,7 +66,7 @@ bool NvGlassDirectAvailable();
 struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; };
 bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client);
 int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const OutputRect& rect,
-                             const NvGlassClientUpdate& client);
+                             const NvGlassClientUpdate& client, uint64_t epoch);
 int64_t NvGlassDirectStatus(uint64_t owner, struct ::BrookGpuNvDirectStatus& status);
 int64_t NvGlassDirectPolicy(int mode, uint64_t observer, uint64_t display, struct ::BrookGpuNvDirectPolicy& status);
 // Frame stamps: copy the head's flip-completion records after log.cursor (see
@@ -83,6 +83,7 @@ enum class NvGlassCaptureResult : uint8_t { Live, Missing, Busy, Ready };
 struct NvGlassCaptureView {
     uint32_t width = 0, height = 0;
     uint64_t order = 0, epoch = 0, tick = 0;
+    bool direct = false;
 };
 // Probe metadata with no pixels, then copy the exact retained slot via CE.
 // A detached head is never ticked, retrained or rearmed by capture.

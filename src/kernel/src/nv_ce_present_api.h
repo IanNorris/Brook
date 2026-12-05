@@ -27,9 +27,9 @@ struct NvCeJob {
     uint8_t video_block_height = 0; // GOB height log2 + 1 for a tiled source, 0 for pitch
     uint64_t video_src = 0;        // byte address in the NVK VRAM heap
     uint32_t video_pitch = 0;      // bytes
-    // Readback reverses the copy, from the fixed scanout VRAM into a
-    // kernel-owned contiguous system buffer. dst_vram and dst_pitch then
-    // describe the scanout source, including VRAM offset zero.
+    // Readback targets a kernel-owned packed system buffer. A video_src
+    // identifies a pinned client source. Otherwise dst_vram and dst_pitch
+    // describe a fixed scanout slot, including VRAM offset zero.
     uint64_t readback_phys = 0;
 };
 // kick: 1 = kicked (*ticket; the copy runs while the caller continues), 0 = not available

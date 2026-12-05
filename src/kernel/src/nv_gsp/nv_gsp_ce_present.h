@@ -235,15 +235,16 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     if (!job.width || !job.height || blockHeight > 6 || (blockHeight && !glass)) return 0;
     const bool readback = job.readback_phys != 0;
     if (readback) {
-        if (job.src || job.n || layer || glass || job.width > 4096 || job.height > 2160) return 0;
-    } else if (glass) {
+        if (job.src || job.n || layer || job.width > 4096 || job.height > 2160) return 0;
+    }
+    if (glass) {
         if (job.src || job.n || layer || job.width > 8192 || job.height > 8192 || job.video_pitch < job.width * 4 ||
             (job.video_pitch & 3) || job.video_pitch > 8192 * 4) return 0;
-    } else if (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100) return 0;
+    } else if (!readback && (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100)) return 0;
     if (layer && job.n > 99) { ++cp.st.layer_refused; return 0; }   // the push page: 99 * 10 + 15 + 8 words
     const uint64_t dstBytes=uint64_t(job.dst_pitch)*(job.height-1)+uint64_t(job.width)*4;
-    if (!CeDestinationAllowed(cp, job.dst_vram, dstBytes) ||
-        uint64_t(job.dst_pitch) < uint64_t(job.width)*4) {
+    if (!(readback && glass) && (!CeDestinationAllowed(cp, job.dst_vram, dstBytes) ||
+        uint64_t(job.dst_pitch) < uint64_t(job.width)*4)) {
         ++cp.st.refused; return 0;
     }
     const uintptr_t s = reinterpret_cast<uintptr_t>(job.src);
@@ -256,7 +257,7 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     static uint32_t w[1024];   // one presenter, called under the nv-aux lock
     uint32_t n = 0;
     uint64_t bytes = 0;
-    if (readback) {
+    if (readback && !glass) {
         const uint32_t row = job.width * 4;
         bytes = uint64_t(row) * job.height;
         if (!CeMapLayer(bus, c, vram, cp, job.readback_phys, bytes)) return 0;
@@ -277,10 +278,12 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
             return cp.broken ? -1 : 0;
         }
         const uint64_t sourceBase = blockHeight ? kCeVaGlassBlock : kCeVaGlass;
-        CeRect cr{sourceBase + job.video_src, kCeVaVram + job.dst_vram,
-                  job.video_pitch, job.dst_pitch, row, job.height};
-        n += CeOpaqueCopyWords(w + n, cr, blockHeight);
         bytes = uint64_t(row) * job.height;
+        if (readback && !CeMapLayer(bus, c, vram, cp, job.readback_phys, bytes)) return 0;
+        const CeRect cr{sourceBase + job.video_src,
+                        readback ? kCeVaLayer + job.readback_phys : kCeVaVram + job.dst_vram,
+                        job.video_pitch, readback ? row : job.dst_pitch, row, job.height};
+        n += CeOpaqueCopyWords(w + n, cr, blockHeight);
         ++cp.st.rects;
     }
     for (uint32_t i = 0; i < job.n; ++i) {

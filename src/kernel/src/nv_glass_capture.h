@@ -10,6 +10,29 @@ struct NvGlassCaptureStamp {
     }
 };
 
+// Serialize a provider's direct-scanout offer with CE reads. Keeping a
+// PRIME ref alone would let the provider overwrite its released offer.
+struct NvGlassDirectCaptureHold {
+    uint32_t head = 0;
+    int8_t slot = -1;
+    bool quarantined = false;
+
+    bool Holds(uint32_t output, int8_t candidate) const {
+        return slot >= 0 && output == head && candidate == slot;
+    }
+    bool Begin(uint32_t output, int8_t candidate) {
+        if (slot >= 0 || candidate < 0) return false;
+        head=output;
+        slot=candidate;
+        return true;
+    }
+    void Retired(int result) {
+        if (slot < 0 || quarantined || !result) return;
+        if (result < 0) quarantined=true;
+        else slot=-1;
+    }
+};
+
 template <unsigned Slots>
 struct NvGlassCaptureHistory {
     NvGlassCaptureStamp slots[Slots]{};

@@ -761,6 +761,52 @@ static void ApplyFramePrivacy(uint32_t* destination,uint32_t width,uint32_t heig
     for (uint32_t i = 0; i < privacy.count; ++i)
         CaptureMaskPixels(destination, width, height, width, privacy.masks[i]);
 }
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+// The linear-display frame lock is held. Capture retained pixels before the
+// software fallback can reclaim a slot. Requesting this copy does not force
+// direct scanout to stop; only the existing live/composed fallback does.
+static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
+{
+    NvGlassCaptureView retained{};
+    auto result=NvGlassReadRetained(0,retained);
+    if (result==NvGlassCaptureResult::Busy) return true;
+    if (result==NvGlassCaptureResult::Ready) {
+        if (!EnsureDebugFrameBufferLocked(uint64_t(retained.width)*retained.height*4)) {
+            g_debugFrame.state=DebugFrameState::Failed;
+            return true;
+        }
+        auto* destination=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
+        g_debugFrameCleanAddress=0;
+        result=NvGlassReadRetained(0,retained,destination);
+        if (result==NvGlassCaptureResult::Ready) {
+            if (SessionLocked() || g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
+                WmCaptureProtectionEpoch()) return true;
+            g_debugFrame.width=retained.width;
+            g_debugFrame.height=retained.height;
+            g_debugFrame.stride=retained.width;
+            g_debugFrame.address=g_debugFrameBuffer.raw();
+            g_debugFrame.tick=retained.tick;
+            g_debugFrame.epoch=retained.epoch;
+            g_debugFrame.source=BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED;
+            g_debugFrame.presentationMode=BROOK_DEBUG_FRAME_PRESENT_NONE;
+            g_debugFrame.plane=BROOK_DEBUG_FRAME_PLANE_UNREAD;
+            g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
+            g_debugFrameProtectionEpoch=0;
+            g_debugFrame.state=DebugFrameState::Ready;
+            return true;
+        }
+        if (result==NvGlassCaptureResult::Busy) return true;
+    }
+    if (result==NvGlassCaptureResult::Live && allowLiveFallback)
+        __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
+    if (result==NvGlassCaptureResult::Missing && (noFramebuffer || g_nvGlassPrimaryPresented)) {
+        g_debugFrame.state=DebugFrameState::Failed;
+        return true;
+    }
+    return false;
+}
+#endif
+
 static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& presented,
                                        bool softwareFrame = false, uint64_t captureScene = 0)
 {
@@ -776,41 +822,8 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
     const uint64_t protectionEpoch = WmCaptureProtectionEpoch();
     const bool protectedScene = protectionEpoch != 0;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-    if (!softwareFrame && !protectedScene && !g_debugFrameWindowId) {
-        NvGlassCaptureView retained{};
-        auto result=NvGlassReadRetained(0,retained);
-        if (result==NvGlassCaptureResult::Busy) return;
-        if (result==NvGlassCaptureResult::Ready) {
-            if (!EnsureDebugFrameBufferLocked(uint64_t(retained.width)*retained.height*4)) {
-                g_debugFrame.state=DebugFrameState::Failed;
-                return;
-            }
-            auto* destination=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
-            g_debugFrameCleanAddress=0;
-            result=NvGlassReadRetained(0,retained,destination);
-            if (result!=NvGlassCaptureResult::Ready || SessionLocked() ||
-                g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() || WmCaptureProtectionEpoch()) return;
-            g_debugFrame.width=retained.width;
-            g_debugFrame.height=retained.height;
-            g_debugFrame.stride=retained.width;
-            g_debugFrame.address=g_debugFrameBuffer.raw();
-            g_debugFrame.tick=retained.tick;
-            g_debugFrame.epoch=retained.epoch;
-            g_debugFrame.source=BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED;
-            g_debugFrame.presentationMode=BROOK_DEBUG_FRAME_PRESENT_NONE;
-            g_debugFrame.plane=BROOK_DEBUG_FRAME_PLANE_UNREAD;
-            g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
-            g_debugFrameProtectionEpoch=0;
-            g_debugFrame.state=DebugFrameState::Ready;
-            return;
-        }
-        if (result==NvGlassCaptureResult::Live)
-            __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
-        if (result==NvGlassCaptureResult::Missing && (!presented.pixels || g_nvGlassPrimaryPresented)) {
-            g_debugFrame.state=DebugFrameState::Failed;
-            return;
-        }
-    }
+    if (!softwareFrame && !protectedScene && !g_debugFrameWindowId &&
+        TryCaptureNvFrameLocked(true,!presented.pixels)) return;
 #endif
     if (!presented.pixels) return;
     static CapturePrivacy softwarePrivacy;
@@ -6071,12 +6084,17 @@ static void CompositorLoop()
 {
     CompositorMutexGuard displayFrame(&g_linearDisplayFrameLock);
     FrameTimingScope framePhase(FramePhase::Preparation);
-    if (!g_physFb) {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-        CaptureCompletedDebugFrame(0,{});
-#endif
-        return;
+    {
+        CompositorMutexGuard capture(&g_debugFrameLock);
+        ExpireDebugFrameLocked();
+        if (g_debugFrame.state==DebugFrameState::Pending && !g_debugFrameOverlay &&
+            !g_debugFrameWindowFill && !g_debugFrameWindowId && !CompositorKernelScreen() &&
+            !ShutdownReadyForManualPowerOff() && !WmCaptureProtectionEpoch())
+            TryCaptureNvFrameLocked(false,!g_physFb);
     }
+#endif
+    if (!g_physFb) return;
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
     if (SessionLocked()) { CompositorLockedFrame(); return; }
@@ -7138,7 +7156,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             failure=-16;
             continue;
         }
-        const int64_t result=client && !sibling ? NvGlassDirectPresent(head,prime,stride,layout.rect(i),*client) :
+        const int64_t result=client && !sibling ? NvGlassDirectPresent(head,prime,stride,layout.rect(i),*client,epoch) :
             NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow && !sibling,
                            damage,fullscreenModifier,proofMaterial?policyMarker:0,proofMaterial,
                            owner,display,replacementGeneration);
