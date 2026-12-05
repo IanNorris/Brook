@@ -1,0 +1,90 @@
+#include <cassert>
+#include <cstdio>
+#include "update/debug_pairing_lifecycle.h"
+
+using namespace brook::debug_pairing;
+
+static void TestBootstrapPolicy()
+{
+    assert(SelectInstallPolicy(PolicyRead::Missing, false) == InstallPolicy::Fresh);
+    assert(SelectInstallPolicy(PolicyRead::Missing, true) == InstallPolicy::Legacy);
+    assert(SelectInstallPolicy(PolicyRead::Invalid, true) == InstallPolicy::Fresh);
+    assert(SelectInstallPolicy(PolicyRead::Valid, true) == InstallPolicy::Local);
+    assert(!IsLocalApproval(false, true, 20, 21));
+    assert(!IsLocalApproval(true, false, 20, 21));
+    assert(!IsLocalApproval(true, true, 20, 20));
+    assert(IsLocalApproval(true, true, 20, 21));
+}
+
+static void TestExpiryAndDisable()
+{
+    Window code;
+    assert(code.State() == CodeState::Absent && !code.PairingListenerAllowed(0));
+    assert(!code.Begin(0));
+    assert(code.Open(10));
+    assert(code.RemainingMs(10) == CodeLifetimeMs);
+    assert(code.PairingListenerAllowed(10));
+    auto late = code.Begin(10 + CodeLifetimeMs - 1);
+    assert(late);
+    assert(!code.FinishAttempt(late, AttemptOutcome::ProofVerified, 10 + CodeLifetimeMs));
+    assert(code.State() == CodeState::Absent && !code.PairingListenerAllowed(10 + CodeLifetimeMs));
+    assert(!code.Open(MaxMonotonicValue));
+    assert(code.Open(2000000));
+    auto pending = code.Begin(2000001);
+    assert(pending && code.Close());
+    assert(!code.PairingListenerAllowed(2000002));
+    assert(!code.FinishAttempt(pending, AttemptOutcome::ProofVerified, 2000002));
+}
+
+static void TestThreeAttempts()
+{
+    Window code;
+    assert(code.Open(10));
+    auto abandoned = code.Begin(11);
+    assert(abandoned && abandoned.number == 1);
+    assert(!code.Begin(11));
+    const auto expiry = 11 + AttemptLifetimeMs;
+    code.Tick(expiry);
+    assert(!code.Begin(expiry + FailedAttemptDelayMs - 1));
+    auto second = code.Begin(expiry + FailedAttemptDelayMs);
+    assert(second && second.number == 2);
+    assert(!code.FinishAttempt(abandoned, AttemptOutcome::ProofVerified, expiry + FailedAttemptDelayMs));
+    auto now = expiry + FailedAttemptDelayMs + 1;
+    assert(code.FinishAttempt(second, AttemptOutcome::Failed, now));
+    assert(!code.Begin(now));
+    now += FailedAttemptDelayMs;
+    auto third = code.Begin(now);
+    assert(third && third.number == 3);
+    assert(code.FinishAttempt(third, AttemptOutcome::Failed, now + 1));
+    assert(code.State() == CodeState::Absent && !code.PairingListenerAllowed(now + 1));
+    assert(!code.Begin(now + FailedAttemptDelayMs));
+}
+
+static void TestProofAndRegeneration()
+{
+    Window code;
+    assert(code.Open(10));
+    auto old = code.Begin(11);
+    assert(old && code.Open(12));
+    auto current = code.Begin(13);
+    assert(current && old.generation != current.generation);
+    assert(!code.FinishAttempt(old, AttemptOutcome::ProofVerified, 14));
+    assert(code.FinishAttempt(current, AttemptOutcome::ProofVerified, 14));
+    assert(code.State() == CodeState::Enrolling && !code.PairingListenerAllowed(14));
+    assert(!code.Open(15) && !code.Close());
+    assert(!code.FinishAttempt(current, AttemptOutcome::ProofVerified, 15));
+    assert(!code.FinishEnrollment(old));
+    assert(code.FinishEnrollment(current));
+    assert(!code.FinishEnrollment(current) && !code.Begin(16));
+    assert(code.Open(17));
+    assert(code.Begin(18));
+}
+
+int main()
+{
+    TestBootstrapPolicy();
+    TestExpiryAndDisable();
+    TestThreeAttempts();
+    TestProofAndRegeneration();
+    std::puts("DEBUG_PAIRING_LIFECYCLE_PASS local origin, legacy, expiry, three attempts, replay");
+}
