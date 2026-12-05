@@ -162,7 +162,7 @@ static inline void glass_snow_head_step(struct GlassSnowHead *head, double secon
     const double dt = scale * seconds * speed;
     for (unsigned i = 0; i < GLASS_SNOW_LAYERS; ++i) {
         head->fall[i] = glass_snow_wrap(head->fall[i] + glass_snow_layers[i].speed * dt,
-                                       height + 32 * scale);
+                                       100 * (height + 32 * scale));
         head->drift[i] = glass_snow_wrap(head->drift[i] + glass_snow_layers[i].parallax * wind * dt, width);
     }
 }
