@@ -3854,6 +3854,14 @@ static uint16_t AllocatePid(bool user,uint64_t tag=0)
     SchedLockRelease(g_pidLock,flags);
     return pid; // Exhaustion is an allocation failure, never a kernel panic.
 }
+TaskIdStats SchedulerTaskIdStats()
+{
+    const uint64_t flags = SchedLockAcquire(g_pidLock);
+    const auto stats = g_processIds.Stats();
+    SchedLockRelease(g_pidLock, flags);
+    return stats;
+}
+
 uint16_t SchedulerAllocPid() { return AllocatePid(false); }
 uint16_t SchedulerAllocUserPid() { return AllocatePid(true); }
 uint16_t SchedulerAllocDebugUserPid(uint64_t tag) { return AllocatePid(true,tag); }

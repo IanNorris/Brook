@@ -41,6 +41,7 @@
 #include "native_tsc_observe.h"
 #endif
 #include "bridge_reply.h"
+#include "bridge_task_stats.h"
 #include "procfs.h"
 #include "debug_hardware.h"
 #if defined(BROOK_SSD_AUTO_RECOVERY)
@@ -6382,10 +6383,15 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.text(",");r.field("wait_stats_api",1);
         r.text(",");r.field("free_memory_bytes",free*4096);
         r.text(",");r.field("used_memory_bytes",(total-free)*4096);
-        bool userBirthClosed=false;uint32_t pendingUserBirths=0;
-        SchedulerUserBirthStatus(&userBirthClosed,&pendingUserBirths);
-        r.text(",\"user_birth_closed\":");r.text(userBirthClosed?"true":"false");
-        r.text(",");r.field("pending_user_births",pendingUserBirths);
+        const auto tasks = SchedulerTaskIdStats();
+        r.text(",\"user_birth_closed\":");r.text(tasks.userClosed ? "true" : "false");
+        r.text(",");r.field("pending_user_births", tasks.pendingUser);
+#if defined(BROOK_BRIDGE_V3)
+        if (DebugChannelReplyAuthenticated()) {
+            r.text(",\"task_ids\":");
+            WriteBridgeTaskStats(r, tasks, ProcessTaskAllocationFailures(), SmpGetCpuCount(), KERNEL_STACK_SIZE);
+        }
+#endif
         const auto cleanup=ProcessGetCleanupStatus();
         r.text(",\"cleanup\":{");r.field("live_user_address_spaces",cleanup.liveUserAddressSpaces);
         r.text(",");r.field("queued_processes",cleanup.queuedProcesses);

@@ -4,9 +4,14 @@
 #include <thread>
 #include <vector>
 #include <set>
+#include <string>
+#include "bridge_reply.h"
+#include "bridge_task_stats.h"
 #include "process_ids.h"
 namespace {
 int failures=0;
+std::string reply;
+void CollectReply(const char* bytes) { reply += bytes; }
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"PROCESS_IDS FAIL %d: %s\n",__LINE__,#x);++failures;}}while(0)
 }
 int main() {
@@ -71,11 +76,45 @@ int main() {
     CHECK(pool.Pending()==0);CHECK(pool.UserClosed());
     CHECK(pool.Release(17));CHECK(!pool.Release(17));
     CHECK(pool.Allocate(true)==0);CHECK(pool.Allocate(false)==17);
-    CHECK(!pool.Publish(17));CHECK(pool.Pending()==0);
+    CHECK(pool.Publish(17));CHECK(!pool.Publish(17));CHECK(pool.Pending()==0);
     CHECK(pool.Release(17));CHECK(pool.SetUserClosed(false)==0);
     CHECK(pool.Allocate(true)==17);CHECK(pool.Pending()==1);
     CHECK(pool.Release(17));CHECK(pool.Pending()==0);CHECK(pool.Allocate(true)==17);
     CHECK(pool.Publish(17));CHECK(!pool.Publish(17));CHECK(pool.Pending()==0);
+
+    // Occupied IDs outlive registration and can hit the limit while few
+    // tasks are runnable. Kernel tasks count and idle contexts do not.
+    brook::ProcessIdPool<4> pressure;
+    auto pending=pressure.Allocate(true);
+    auto kernel=pressure.Allocate(false);
+    auto stillborn=pressure.Allocate(true);
+    CHECK(pressure.Stats().unpublished==3 && pressure.Stats().pendingUser==2);
+    CHECK(pressure.Publish(kernel) && pressure.Publish(stillborn,false));
+    CHECK(pressure.Stats().live==1 && pressure.Stats().liveKernel==1 && pressure.Stats().terminated==1);
+    CHECK(!pressure.Allocate(true) && pressure.Stats().exhausted==1);
+    CHECK(pressure.Publish(pending));
+    CHECK(pressure.Stats().peakLive==2 && pressure.Stats().peakOccupied==3);
+    CHECK(pressure.MarkTerminated(kernel) && !pressure.MarkTerminated(kernel));
+    CHECK(pressure.Stats().liveKernel==0 && pressure.Stats().terminated==2 && pressure.Stats().occupied==3);
+    CHECK(pressure.Release(stillborn));
+    CHECK(pressure.RegisterJob(1,1));
+    auto heldJob=pressure.Allocate(true,1);
+    CHECK(heldJob && !pressure.Allocate(true,1) && pressure.Stats().jobLimit==1);
+    CHECK(!pressure.Allocate(true,9) && pressure.Stats().invalidJob==1);
+    CHECK(pressure.SetUserClosed(true)==1);
+    CHECK(!pressure.Allocate(true) && pressure.Stats().birthClosed==1 && pressure.Stats().exhausted==1);
+    CHECK(pressure.Release(heldJob) && pressure.Release(kernel));
+    const auto exact=pressure.Stats();
+    CHECK(exact.occupied==exact.live+exact.unpublished+exact.terminated);
+    CHECK(exact.live==1 && exact.terminated==0 && exact.unpublished==0);
+    brook::BridgeReplyBuffer<CollectReply> formatter;
+    // Start against a partially filled bridge reply to exercise chunking.
+    const std::string prefix(700,'x');
+    formatter.text(prefix.c_str());
+    brook::WriteBridgeTaskStats(formatter,exact,{4,5,6},12,262144);
+    formatter.send();
+    CHECK(reply==prefix+
+        R"({"capacity":3,"occupied":1,"peak_occupied":3,"unpublished":0,"live":1,"peak_live":2,"live_kernel":0,"live_user":1,"terminated_retained":0,"idle_contexts":12,"kernel_stack_bytes_per_task":262144,"allocation_refusals":{"pid_exhausted":1,"user_birth_closed":1,"job_limit":1,"invalid_job":1,"process_struct":4,"kernel_stack":5,"address_space":6}})");
 
     // Exercise the largest uint16_t pool and exhaustion without wrapping next.
     brook::ProcessIdPool<65536> large;

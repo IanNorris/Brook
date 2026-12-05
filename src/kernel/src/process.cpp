@@ -823,13 +823,41 @@ static uint64_t LoadInterpreter(Process* proc,const ExecutableImage* prepared=nu
     FreeExecutableImage(&owned);return entry;
 }
 
+namespace {
+TaskAllocationFailures taskAllocationFailures{};
+Process* AllocateTaskStruct()
+{
+    auto* task = static_cast<Process*>(kmalloc(sizeof(Process)));
+    if (!task) __atomic_add_fetch(&taskAllocationFailures.processStruct, 1, __ATOMIC_RELAXED);
+    return task;
+}
+VirtualAddress AllocateTaskStack(uint16_t pid)
+{
+    const auto stack = VmmAllocKernelStack(KERNEL_STACK_PAGES, MemTag::KernelData, pid);
+    if (!stack) __atomic_add_fetch(&taskAllocationFailures.kernelStack, 1, __ATOMIC_RELAXED);
+    return stack;
+}
+AddressSpaceState* AllocateTaskAddressSpace(uint16_t pid)
+{
+    auto* space = AddressSpaceCreate(pid);
+    if (!space) __atomic_add_fetch(&taskAllocationFailures.addressSpace, 1, __ATOMIC_RELAXED);
+    return space;
+}
+}
+TaskAllocationFailures ProcessTaskAllocationFailures()
+{
+    return {__atomic_load_n(&taskAllocationFailures.processStruct, __ATOMIC_RELAXED),
+            __atomic_load_n(&taskAllocationFailures.kernelStack, __ATOMIC_RELAXED),
+            __atomic_load_n(&taskAllocationFailures.addressSpace, __ATOMIC_RELAXED)};
+}
+
 static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
                        int argc, const char* const* argv,
                        int envc, const char* const* envp,
                        const FdEntry* stdFds, uint32_t launchUid, uint32_t launchGid, const ExecutableImage* owned,uint64_t jobTag=0)
 {
     if (!ExecArgumentsFit(argc, argv, envc, envp)) return nullptr;
-    auto* proc = static_cast<Process*>(kmalloc(sizeof(Process)));
+    auto* proc = AllocateTaskStruct();
     if (!proc) return nullptr;
 
     // Zero-initialize
@@ -886,8 +914,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     }
 
     // Allocate per-process kernel stack with guard pages (for ring 3→0 transitions).
-    VirtualAddress kstackAddr = VmmAllocKernelStack(KERNEL_STACK_PAGES,
-        MemTag::KernelData, proc->pid);
+    VirtualAddress kstackAddr = AllocateTaskStack(proc->pid);
     if (!kstackAddr)
     {
         SerialPuts("PROC: kernel stack allocation failed\n");
@@ -900,7 +927,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     proc->kernelStackTop  = kstackAddr.raw() + KERNEL_STACK_SIZE;
 
     // Create per-process page table
-    proc->addressSpace = AddressSpaceCreate(proc->pid);
+    proc->addressSpace = AllocateTaskAddressSpace(proc->pid);
     if (!proc->addressSpace)
     {
         SerialPuts("PROC: page table allocation failed\n");
@@ -1131,7 +1158,7 @@ Process* ProcessCreateDebugExecutable(const ExecutableImage& image,int argc,cons
 Process* KernelThreadCreate(const char* name, KernelThreadFn fn, void* arg,
                             uint8_t priority)
 {
-    auto* proc = static_cast<Process*>(kmalloc(sizeof(Process)));
+    auto* proc = AllocateTaskStruct();
     if (!proc) return nullptr;
 
     // Zero-initialize
@@ -1168,8 +1195,7 @@ Process* KernelThreadCreate(const char* name, KernelThreadFn fn, void* arg,
     proc->addressSpace = AddressSpaceKernel();
 
     // Allocate kernel stack with guard pages
-    VirtualAddress kstackAddr = VmmAllocKernelStack(KERNEL_STACK_PAGES,
-        MemTag::KernelData, proc->pid);
+    VirtualAddress kstackAddr = AllocateTaskStack(proc->pid);
     if (!kstackAddr)
     {
         SerialPuts("KTHREAD: kernel stack allocation failed\n");
@@ -1268,7 +1294,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     if (!parent || parent->isKernelThread) return nullptr;
     ProcessOperationGuard operation(parent);
 
-    auto* child = static_cast<Process*>(kmalloc(sizeof(Process)));
+    auto* child = AllocateTaskStruct();
     if (!child) return nullptr;
 
     // Copy entire parent process struct as a starting point
@@ -1392,8 +1418,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     child->fbExitColor = 0;
 
     // Allocate per-process kernel stack
-    VirtualAddress kstackAddr = VmmAllocKernelStack(KERNEL_STACK_PAGES,
-        MemTag::KernelData, child->pid);
+    VirtualAddress kstackAddr = AllocateTaskStack(child->pid);
     if (!kstackAddr)
     {
         SerialPuts("FORK: kernel stack allocation failed\n");
@@ -1406,7 +1431,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     child->kernelStackTop  = kstackAddr.raw() + KERNEL_STACK_SIZE;
 
     // Create new page table (shares kernel upper half)
-    child->addressSpace = AddressSpaceCreate(child->pid);
+    child->addressSpace = AllocateTaskAddressSpace(child->pid);
     if (!child->addressSpace)
     {
         SerialPuts("FORK: page table allocation failed\n");
@@ -1491,7 +1516,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     if (!parent || parent->isKernelThread) return nullptr;
     ProcessOperationGuard credentialOperation(ProcessCurrent());
 
-    auto* thread = static_cast<Process*>(kmalloc(sizeof(Process)));
+    auto* thread = AllocateTaskStruct();
     if (!thread) return nullptr;
 
     // Copy parent process struct as starting point
@@ -1624,8 +1649,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     thread->fxsave.data[25] = 0x1F;
 
     // Allocate per-thread kernel stack
-    VirtualAddress kstackAddr = VmmAllocKernelStack(KERNEL_STACK_PAGES,
-        MemTag::KernelData, thread->pid);
+    VirtualAddress kstackAddr = AllocateTaskStack(thread->pid);
     if (!kstackAddr)
     {
         SchedulerFreePid(thread->pid);

@@ -20,7 +20,11 @@ uint32_t g_processCount=0;uint64_t g_totalForks=0;
 struct Policy {void InitProcess(void*,uint16_t,int) {assert(g_readyLock.held);}};
 Policy policy;Policy* g_schedOps=&policy;void* g_schedState=nullptr;
 struct Runtime {template<class... Args> void Register(Args...) {assert(g_readyLock.held);}} g_runtime;
-struct Ids {void Publish(uint16_t) {assert(g_pidLock.held);}} g_processIds;
+struct Ids {
+    unsigned births=0, stillborn=0, deaths=0;
+    void Publish(uint16_t, bool live) {assert(g_pidLock.held);++births;if(!live)++stillborn;}
+    void MarkTerminated(uint16_t) {assert(g_readyLock.held&&g_pidLock.held);++deaths;}
+} g_processIds;
 bool queued=false;
 void UserPublishTaskLocked(Process*) {assert(g_readyLock.held);}
 void ReadyQueueInsertLocked(Process*) {assert(g_readyLock.held);queued=true;}
@@ -57,6 +61,7 @@ void test(Process& parent) {
     leader.parentPid=71;stillborn.parentPid=99; // snapshot preceded reparenting
     SchedulerAddProcess(&stillborn);
     assert(stillborn.state==ProcessState::Terminated && stillborn.reapable && !queued);
+    assert(g_processIds.births==1 && g_processIds.stillborn==1 && g_processIds.deaths==0);
     assert(stillborn.parentPid==71);
     assert(!stillborn.mountNamespaceMember && ns->life.IsRetired());
     assert(g_processCount==1 && g_allProcesses[0]==&stillborn && leader.asLiveThreads==1);
@@ -85,6 +90,7 @@ void test(Process& parent) {
     deferred.kernelOperationProtected=true;deferred.kernelRegionDepth=1;deferred.interruptibleWait=true;
     SchedulerMarkTerminated(&deferred,17);SchedulerMarkTerminated(&deferred,23);
     assert(deferred.state==ProcessState::Blocked && deferred.terminalPending && deferred.pendingWaitStatus==17);
+    assert(g_processIds.births==2 && g_processIds.stillborn==2 && g_processIds.deaths==0);
     assert(deferred.mountNamespaceMember==ns && ns->life.Published());
     current=&deferred;assert(!SchedulerKernelOperationBoundary());
     assert(deferred.mountNamespaceMember==ns && ns->life.Published());
@@ -92,6 +98,7 @@ void test(Process& parent) {
     assert(deferred.state==ProcessState::Terminated && deferred.waitStatus==17 && deferred.reapable);
     assert(!deferred.mountNamespaceMember && ns->life.IsRetired() && !deferred.refCount);
     SchedulerMarkTerminated(&deferred,42);assert(deferred.waitStatus==17 && !deferred.refCount);
+    assert(g_processIds.deaths==1);
     ProcessFsClear(&deferred);VfsDrainMountCleanup();FsSnapshotRelease(&observer);VfsDrainMountCleanup();current=nullptr;
 }
 } // namespace scheduler_membership_fixture

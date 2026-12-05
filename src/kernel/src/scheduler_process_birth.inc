@@ -140,7 +140,7 @@ static bool AddProcessForBirth(Process* proc, Process* parent)
     // Placement hints are copied while the birth locks still pin the task.
     const auto wakeHint = SchedulerWakeHint(proc);
     uint64_t pidFlags=SchedLockAcquire(g_pidLock);
-    g_processIds.Publish(pid);
+    g_processIds.Publish(pid, !stillborn);
     SchedLockRelease(g_pidLock,pidFlags);
     SchedLockRelease(g_allProcLock, alf1);
     SchedLockRelease(g_readyLock, birthFlags);

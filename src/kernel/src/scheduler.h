@@ -186,6 +186,7 @@ Process* SchedulerCurrentProcess();
 uint32_t SchedulerReadyCount();
 
 // Allocate a unique PID.
+TaskIdStats SchedulerTaskIdStats();
 uint16_t SchedulerAllocPid(); // Kernel/internal allocation; returns zero on exhaustion.
 uint16_t SchedulerAllocUserPid(); // Holds a birth lease until publish or free.
 uint16_t SchedulerAllocDebugUserPid(uint64_t tag);

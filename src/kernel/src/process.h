@@ -45,6 +45,7 @@ void FdReleaseOwnedEntry(const FdEntry& entry);
 
 // Maximum concurrent processes.
 static constexpr uint32_t MAX_PROCESSES = TaskIdCapacity;
+TaskAllocationFailures ProcessTaskAllocationFailures();
 
 // Program break limit (max brk heap size per process). Browser/WebContent
 // workloads can exceed 64 MB through many small allocator requests before

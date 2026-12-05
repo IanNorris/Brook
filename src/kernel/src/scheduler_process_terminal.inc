@@ -53,6 +53,9 @@ void SchedulerMarkTerminated(Process* proc, int waitStatus)
         __atomic_store_n(reinterpret_cast<uint8_t*>(&proc->state),
                          static_cast<uint8_t>(ProcessState::Terminated),
                          __ATOMIC_RELEASE);
+        const uint64_t pidFlags = SchedLockAcquire(g_pidLock);
+        g_processIds.MarkTerminated(proc->pid);
+        SchedLockRelease(g_pidLock, pidFlags);
     }
     SchedulerCancelHighresBlockLocked(proc);
     ReadyQueueRemoveLocked(proc);
