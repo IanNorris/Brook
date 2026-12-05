@@ -544,6 +544,9 @@ add_host_test(test_nv_glass_refusal)
 target_compile_options(test_nv_glass_refusal PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_nv_glass_capture)
 target_compile_options(test_nv_glass_capture PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_glass_snow)
+target_compile_options(test_glass_snow PRIVATE "-iquote${BROOK_ROOT}/src/shared"
+    "-iquote${BROOK_ROOT}/tools/vulkan-compositor-pkg")
 add_host_test(test_nv_glass_vblank_control)
 target_compile_options(test_nv_glass_vblank_control PRIVATE
     "-iquote${BROOK_ROOT}/src/kernel/src"
