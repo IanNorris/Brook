@@ -178,6 +178,9 @@ void KRwLockWriteLock(KRwLock* lock) {
     hostMutex(lock).lock();
 }
 void KRwLockWriteUnlock(KRwLock* lock) { hostMutex(lock).unlock(); }
+bool KvmClockAvailable() { return true; }
+bool TscClockAvailable() { return false; }
+uint64_t TscClockReadNs() { return 0; }
 bool KvmClockReadStableNs(uint64_t* result) {
     *result=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();return true;

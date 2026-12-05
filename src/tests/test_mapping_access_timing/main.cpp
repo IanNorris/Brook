@@ -7,6 +7,9 @@ namespace {int failures=0;std::atomic<uint64_t> clockCalls{0};}
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"mapping timing line %d: %s\n",__LINE__,#x);++failures;}}while(0)
 namespace brook {
 bool KvmClockReadStableNs(uint64_t* result){*result=clockCalls.fetch_add(1)+1;return true;}
+bool KvmClockAvailable(){return true;}
+bool TscClockAvailable(){return false;}
+uint64_t TscClockReadNs(){return 0;}
 }
 int main(){
     using namespace brook;MappingAccessTimingModel m;

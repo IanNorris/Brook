@@ -15,7 +15,7 @@ static void SpinLockAcquire(SpinLock* lock){CHECK(!lock->held);lock->held=true;}
 static bool SpinLockTryAcquire(SpinLock* lock){++tries;if(refuseTry || lock->held)return false;lock->held=true;return true;}
 static void SpinLockRelease(SpinLock* lock){CHECK(lock->held);lock->held=false;}
 static void* ProcessCurrent(){++ownerReads;return reinterpret_cast<void*>(currentOwner);}
-static bool KvmClockReadStableNs(uint64_t* output){++clockReads;*output=now++;return clockValid;}
+static bool ReadStableElapsedClockNs(uint64_t* output){++clockReads;*output=now++;return clockValid;}
 }
 #include "../../kernel/src/frame_timing_runtime.inc"
 using namespace brook;

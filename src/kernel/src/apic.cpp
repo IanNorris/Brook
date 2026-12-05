@@ -18,6 +18,7 @@ extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "panic.h"
 #include "kvmclock.h"
 #include "tsc_clock.h"
+#include "tlb_wait_stats.h"
 #include "vmware_clock.h"
 #include "vmware_clock_policy.h"
 #include "tick_clock.h"
@@ -401,7 +402,7 @@ static void TimerWakeDrop(uint64_t* counter){
 static TimerIrqHandlerToken TimerIrqArrivalsObserve(uint64_t rip,uint64_t cs){
     const auto epoch=TimerIrqArrivalsEpoch();if(!(epoch&1))return {};
     const unsigned cpu=SmpCurrentCpuIndex();if(cpu>=MAX_CPUS)return {};
-    uint64_t now=0;if(!KvmClockReadStableNs(&now))now=0;
+    uint64_t now=0;if(!ReadStableElapsedClockNs(&now))now=0;
     if(!SpinLockTryAcquire(&g_timerIrqSlots[cpu].lock)){TimerWakeDrop(&g_timerIrqSlots[cpu].dropped);return {};}
     const auto token=g_timerIrqSlots[cpu].model.Observe(epoch,now,rip,cs,cpu,SchedulerContextSwitchGeneration(cpu));
     SpinLockRelease(&g_timerIrqSlots[cpu].lock);return token;
@@ -409,7 +410,7 @@ static TimerIrqHandlerToken TimerIrqArrivalsObserve(uint64_t rip,uint64_t cs){
 static void TimerIrqHandlerComplete(const TimerIrqHandlerToken& token,uint64_t scheduler,const TimerIrqSchedulerStages& stages){
     if(!token.epoch || token.cpu>=MAX_CPUS)return;
     const unsigned cpu=SmpCurrentCpuIndex();
-    uint64_t end=0;if(!KvmClockReadStableNs(&end))end=0;
+    uint64_t end=0;if(!ReadStableElapsedClockNs(&end))end=0;
     auto& slot=g_timerIrqSlots[token.cpu];
     if(!SpinLockTryAcquire(&slot.lock)){TimerWakeDrop(&slot.dropped);return;}
     slot.model.Complete(token,scheduler,end,cpu,SchedulerContextSwitchGeneration(cpu),&stages);SpinLockRelease(&slot.lock);
@@ -427,12 +428,12 @@ TimerWakeSnapshot TimerWakeTimingRead(){
     s.contendedEntries=__atomic_load_n(&g_timerWakeEntryDrops,__ATOMIC_RELAXED);
     s.contendedRecords=__atomic_load_n(&g_timerWakeRecordDrops,__ATOMIC_RELAXED);return s;
 }
-uint64_t TimerWakeTimingNow(){uint64_t now=0;return KvmClockReadStableNs(&now)?now:0;}
+uint64_t TimerWakeTimingNow(){uint64_t now=0;return ReadStableElapsedClockNs(&now)?now:0;}
 TimerWakeToken TimerWakeTimingBegin(uint64_t rip,uint64_t cs){
     const auto epoch=__atomic_load_n(&g_timerWakeEpoch,__ATOMIC_ACQUIRE);
     if(!(epoch&1) || ApicGetId()!=0)return {};
     const bool available=KvmStealAvailable(0);
-    const auto sample=RuntimeReadSample(available,[](uint64_t* wall){return KvmClockReadStableNs(wall);},
+    const auto sample=RuntimeReadSample(available,[](uint64_t* wall){return ReadStableElapsedClockNs(wall);},
         [](uint64_t* steal){return KvmStealReadNs(0,steal);});
     const auto now=sample.valid?sample.wallNs:TimerWakeTimingNow();
     if(!SpinLockTryAcquire(&g_timerWakeLock)){TimerWakeDrop(&g_timerWakeEntryDrops);return {};}
@@ -1683,15 +1684,24 @@ static uint64_t TlbLockAcquireServicing(uint32_t myCpu)
     return flags;
 }
 
+// IRQ-off time spent by shootdown initiators (`tlb waits status`). Always on:
+// three stable-clock reads per remote shootdown, next to an IPI round trip.
+static TlbWaitStats g_tlbWaitStats;
+TlbWaitSnapshot TlbWaitStatsRead(){return g_tlbWaitStats.Snapshot();}
+void TlbWaitStatsReset(){g_tlbWaitStats.Reset();}
+static uint64_t TlbWaitNow(){uint64_t now=0;return ReadStableElapsedClockNs(&now)?now:0;}
+
 // Spin until every target CPU has published g_cpuTlbAckGen[i] >= gen. After a
 // timeout, forgive CPUs not running targetCr3 (a context switch reloads CR3 = a
 // full flush, so they hold no stale entries); CPUs still on targetCr3 MUST ack to
 // guarantee no stale writable entry survives (critical for CoW fork). Self-service
 // in the lock-acquire spin guarantees such CPUs eventually ack, so this no longer
 // livelocks. We also advance our own drain epoch while waiting IF=0.
-static void TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
-                              uint64_t targetCr3, uint64_t addr, uint64_t gen)
+// Returns the widest set of targets still silent at a spin timeout (0 if none).
+static uint64_t TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
+                              uint64_t targetCr3, uint64_t addr, uint64_t gen, uint64_t caller)
 {
+    uint64_t timedOutMask = 0;
     uint32_t cpuCount = SmpGetCpuCount();
     uint64_t forgivenMask = 0;
     uint64_t spins = 0;
@@ -1706,7 +1716,7 @@ static void TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
                 remaining |= (1ULL << i);
         }
         if (remaining == 0)
-            return;
+            return timedOutMask;
 
         TlbEpochFlushLocal();
         __asm__ volatile("pause" ::: "memory");
@@ -1736,12 +1746,17 @@ static void TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
                 }
             }
 
+            // The silent forgiveness path is otherwise invisible (hot logs
+            // are quiet by default); each round here was a long IF=0 spin.
+            timedOutMask |= remaining;
+            g_tlbWaitStats.Timeout(TlbWaitNow(), myCpu, caller, remaining, forgiven);
+
             if (stillWaiting == 0)
             {
                 if (forgiven > 0 && !g_hotLogQuiet)
                     SerialPrintf("TLB_SHOOTDOWN: forgave %u CPU(s) (different CR3), cr3=0x%lx addr=0x%lx\n",
                                  forgiven, targetCr3, addr);
-                return;
+                return timedOutMask;
             }
             if (!g_hotLogQuiet)
                 SerialPrintf("TLB_SHOOTDOWN: forgave %u, waiting for %u on target CR3=0x%lx\n",
@@ -1751,7 +1766,7 @@ static void TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
     }
 }
 
-static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bool user)
+static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bool user, uint64_t caller)
 {
     // Stay on this CPU from local invalidation through target selection.
     uint64_t localFlags;
@@ -1779,7 +1794,9 @@ static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bo
     }
 
     if (targetMask) {
+        const uint64_t waitStart = TlbWaitNow();
         const uint64_t flags = TlbLockAcquireServicing(myCpu);
+        const uint64_t waitLocked = TlbWaitNow();
         g_tlbRequest.targetCr3 = targetCr3;
         g_tlbRequest.addr = address;
         __atomic_store_n(&g_tlbRequest.unconditional, 0u, __ATOMIC_RELAXED);
@@ -1787,25 +1804,26 @@ static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bo
         const uint64_t gen = __atomic_add_fetch(&g_tlbRequest.generation, 1, __ATOMIC_ACQ_REL);
         for (uint32_t i = 0; i < cpuCount; ++i)
             if (targetMask & (1ULL << i)) ApicSendTlbShootdownIpi(i);
-        TlbShootdownWait(myCpu, targetMask, targetCr3, address, gen);
+        const uint64_t pending = TlbShootdownWait(myCpu, targetMask, targetCr3, address, gen, caller);
         IrqSpinLockRelease(&g_tlbRequest.lock, flags);
+        g_tlbWaitStats.Complete(waitStart, waitLocked, TlbWaitNow(), myCpu, caller, pending);
     }
     if (localFlags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
 }
 
 void TlbShootdown(uint64_t targetCr3, uint64_t virtualAddr, uint64_t cpuMask)
 {
-    Shootdown(targetCr3, virtualAddr, cpuMask, false);
+    Shootdown(targetCr3, virtualAddr, cpuMask, false, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 }
 
 void TlbShootdownFull(uint64_t targetCr3, uint64_t cpuMask)
 {
-    Shootdown(targetCr3, 0, cpuMask, false);
+    Shootdown(targetCr3, 0, cpuMask, false, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 }
 
 void TlbShootdownUser(uint64_t targetCr3, uint64_t address, uint64_t cpuMask)
 {
-    Shootdown(targetCr3, address, cpuMask, true);
+    Shootdown(targetCr3, address, cpuMask, true, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 }
 
 // BRO-179 quarantine drain barrier — passive epoch implementation (see the

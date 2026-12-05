@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "tsc_clock_policy.h"
+#include "stable_clock.h"
 
 namespace brook {
 // Invariant-TSC elapsed clock for hosts without a paravirtual clock (the
@@ -35,11 +36,18 @@ TscClockStatus TscClockReadStatus();
 bool KvmClockAvailable();
 uint64_t KvmClockReadNs();
 bool KvmClockReadStableNs(uint64_t* now);
+// Stable elapsed ns, comparable across CPUs, on KVM and on bare metal alike
+// (stable_clock.h). Lock-free and bounded: safe with interrupts off and in the
+// LAPIC timer IRQ. Use this, not KvmClockReadStableNs, unless the caller is
+// tied to pvclock itself (steal-time pairing, virtio devices, tick-source
+// selection).
+inline StableClockSource StableElapsedClockSource() {
+    return StableClockSelect(KvmClockAvailable(), TscClockAvailable());
+}
 inline bool ReadStableElapsedClockNs(uint64_t* now) {
-    if (KvmClockAvailable()) return KvmClockReadStableNs(now);
-    if (!TscClockAvailable()) return false;
-    *now = TscClockReadNs();
-    return true;
+    return StableClockRead(StableElapsedClockSource(),
+        [](uint64_t* ns) { return KvmClockReadStableNs(ns); },
+        [] { return TscClockReadNs(); }, now);
 }
 uint64_t ApicTickCount();
 inline uint64_t ElapsedClockNs(){

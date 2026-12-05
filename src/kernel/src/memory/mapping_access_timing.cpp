@@ -1,12 +1,13 @@
 #include "mapping_access_timing.h"
 #include "spinlock.h"
 #include "kvmclock.h"
+#include "../tsc_clock.h"
 
 namespace brook {
 uint64_t g_mappingAccessTimingEpoch=0;
 static MappingAccessTimingModel g_accessTiming;
 static SpinLock g_accessTimingLock;
-uint64_t MappingAccessTimingClock(){uint64_t ns=0;return KvmClockReadStableNs(&ns)?ns:0;}
+uint64_t MappingAccessTimingClock(){uint64_t ns=0;return ReadStableElapsedClockNs(&ns)?ns:0;}
 void MappingAccessTimingRecord(uint64_t token,bool write,uint64_t before,uint64_t acquired,
                               uint64_t ended,uint16_t pid,uint64_t incarnation){
     // Never hold AS.mutation while acquiring this diagnostic lock. No clock

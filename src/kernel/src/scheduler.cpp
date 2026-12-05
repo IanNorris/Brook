@@ -124,7 +124,7 @@ void SchedulerReadyLockOwnerRead(ReadyLockOwnerSnapshot* out){g_readyOwner.Read(
 static SchedulerLockTrace g_lockTrace;
 static RuntimeSample LockTraceNow(uint32_t cpu)
 {
-    return RuntimeReadSample(KvmStealAvailable(cpu),[](uint64_t* wall){return KvmClockReadStableNs(wall);},
+    return RuntimeReadSample(KvmStealAvailable(cpu),[](uint64_t* wall){return ReadStableElapsedClockNs(wall);},
         [cpu](uint64_t* steal){return KvmStealReadNs(cpu,steal);});
 }
 static LockTraceToken LockTraceReserved(SchedLock& lock,uint32_t ticket,const char* caller)
@@ -903,7 +903,7 @@ void SchedulerPolicyServiceStatus(PolicyServiceStatus* output)
 // stable clock is reported, never replaced with delivered timer-tick time.
 static uint64_t ReadyLatencyNow() {
     uint64_t now = 0;
-    return KvmClockReadStableNs(&now) ? now : 0;
+    return ReadStableElapsedClockNs(&now) ? now : 0;
 }
 static void RecordReadyEnqueue(Process* process) {
     if (process->pid && g_readyLatency.Enabled())
@@ -2032,7 +2032,9 @@ Process* SchedulerCurrentProcess()
 // ---------------------------------------------------------------------------
 
 // Check blocked processes for timed wakeups (called with NO locks held).
-static WakeScanHandoff g_wakeScanHandoff;
+// Shared by default: a stalled BSP must not freeze timed wakeups (`sched wakes
+// bsp` restores the old BSP-only scans live).
+static WakeScanHandoff g_wakeScanHandoff(2000000,true);
 // Only TryBlockedWakeScan calls CheckBlockedWakeups, and its handoff token is
 // held across the complete snapshot, wake and reference-release sequence.
 // Keeping the candidate array here avoids a task-capacity-sized allocation on
@@ -2083,10 +2085,10 @@ static uint32_t CheckBlockedWakeups()
 static uint32_t TryBlockedWakeScan(unsigned cpu)
 {
     if(cpu && !g_wakeScanHandoff.Shared())return 0;
-    uint64_t now=0;if(!KvmClockReadStableNs(&now))now=0;
+    uint64_t now=0;if(!ReadStableElapsedClockNs(&now))now=0;
     const auto token=g_wakeScanHandoff.Begin(cpu,now);if(!token.sequence)return 0;
     const auto count=CheckBlockedWakeups();
-    uint64_t end=0;if(!KvmClockReadStableNs(&end))end=0;
+    uint64_t end=0;if(!ReadStableElapsedClockNs(&end))end=0;
     if(!g_wakeScanHandoff.Complete(token,end,count))__builtin_trap();
     return count;
 }
@@ -2607,7 +2609,8 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     DrainPostSwitch(cpu);
 
     // BSP retains POSIX expiry, alarms, reaping and policy ticks. Sleeping-task
-    // wake scans may be claimed by an AP only with explicit shared-mode opt-in.
+    // wake scans are claimed by an AP when the BSP's are overdue (shared mode,
+    // the default).
     if (cpu == 0)
     {
         // Registry -> timer is the only nested timer lock order. Expiry
