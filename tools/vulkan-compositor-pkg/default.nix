@@ -23,6 +23,8 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_debug_frame.h} brook_debug_frame.h
     cp ${../../src/shared/brook_theme.h} brook_theme.h
     cp ${../../src/shared/brook_rain_preferences.h} brook_rain_preferences.h
+    cp ${../../src/shared/brook_weather_preferences.h} brook_weather_preferences.h
+    cp ${../../src/shared/brook_motion_gesture.h} brook_motion_gesture.h
     cp ${../../src/shared/brook_glass_body.h} brook_glass_body.h
     cp ${../../src/shared/brook_experience_config.h} brook_experience_config.h
     cp ${../../src/shared/brook_chrome_shadow.h} brook_chrome_shadow.h
@@ -38,6 +40,10 @@ pkgs.stdenv.mkDerivation {
     glslangValidator -V --target-env vulkan1.1 -DBROOK_QUAD_BLUR=1 quad.frag -o quad_blur.spv
     glslangValidator -V --target-env vulkan1.1 -DBROOK_BACKDROP_CAPTURE=1 quad_backdrop.frag -o quad_backdrop_capture.spv
     glslangValidator -V --target-env vulkan1.1 quad_backdrop.frag -o quad_backdrop_filter.spv
+    for mode in AIR CAP BURST; do
+      glslangValidator -V --target-env vulkan1.1 -DSNOW_$mode=1 snow_draw.vert -o snow_$mode.vert.spv
+      glslangValidator -V --target-env vulkan1.1 -DSNOW_$mode=1 snow_draw.frag -o snow_$mode.frag.spv
+    done
     python3 - <<'PY'
     import struct
     from pathlib import Path
@@ -70,6 +76,13 @@ pkgs.stdenv.mkDerivation {
         words = struct.unpack('<'+'I'*(len(data)//4),data)
         text += 'static const uint32_t '+symbol+'[] = {\n'+',\n'.join('0x%08xu' % word for word in words)+'\n};\n'
     Path('quad_pass_spv.h').write_text(text)
+    text = ""
+    for mode in ('AIR', 'CAP', 'BURST'):
+        for stage,suffix in (('vert','Vertex'),('frag','Fragment')):
+            data = Path(f'snow_{mode}.{stage}.spv').read_bytes()
+            words = struct.unpack('<' + 'I' * (len(data) // 4), data)
+            text += 'static const uint32_t snow'+mode+suffix+'[] = {\n'+',\n'.join('0x%08xu' % word for word in words)+'\n};\n'
+    Path('snow_pass_spv.h').write_text(text)
     PY
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c renderer.c -o renderer.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror intel_sdl_same_title_probe.c -ldl -o brook-same-title-gpu-probe

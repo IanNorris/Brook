@@ -46,7 +46,7 @@ struct QuadBackdropTile {
     uint32_t radius;          /* blur level from the surface record */
     uint64_t key;             /* placement, P and every sampled input */
 };
-enum { QUAD_GPU_ATLAS, QUAD_GPU_GLASS, QUAD_GPU_FRAME, QUAD_GPU_SHELL, QUAD_GPU_CLASSES };
+enum { QUAD_GPU_ATLAS, QUAD_GPU_GLASS, QUAD_GPU_FRAME, QUAD_GPU_SHELL, QUAD_GPU_SNOW, QUAD_GPU_CLASSES };
 struct QuadBackdrop {
     uint32_t count;
     uint64_t key,damageKey;

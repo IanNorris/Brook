@@ -27,6 +27,9 @@
 #include <vulkan/vulkan.h>
 
 typedef struct BrookVkQuadPass BrookVkQuadPass;
+struct SnowPassFrame;
+int brook_vk_quad_pass_enable_snow(BrookVkQuadPass *);
+int brook_vk_quad_pass_set_snow(BrookVkQuadPass *,const struct SnowPassFrame *);
 /* On the optimal-output path an immutable source keeps its uploaded texels
  * across frames. Its contents must stay fixed for this fd's lifetime. */
 enum { BROOK_VK_QUAD_SOURCE_IMMUTABLE=2, BROOK_VK_QUAD_SOURCE_SHARED=3 };
@@ -107,6 +110,8 @@ BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *,const uint32
 struct BrookVkBackdropStats {
     uint64_t rebuilds,reuses,atlasNs,glassNs,frameNs,shellNs,tileRebuilds,tileReuses;
     uint32_t timedFrames,atlasTimedFrames;
+    uint64_t snowNs;
+    uint32_t snowTimedFrames;
 };
 struct BrookVkBackdropStats brook_vk_quad_pass_backdrop_stats(const BrookVkQuadPass *);
 BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *);

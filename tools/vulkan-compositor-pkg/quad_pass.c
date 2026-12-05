@@ -3,6 +3,7 @@
 #include "frame_cpu_clock.h"
 #include "quad_pass_spv.h"
 #include "quad_upload_damage.h"
+#include "snow_pass.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,8 +65,26 @@ struct QuadImage {
     unsigned shadowRest;
     VkDescriptorSet linear; /* sampled with linearSampler (backdrop capture), made on first use */
 };
+struct SnowGpu {
+    VkPipeline pipeline[SNOW_PASS_COUNT];
+    VkDescriptorSetLayout setLayout;
+    VkPipelineLayout layout;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    VkSampler sampler;
+    VkImage image;
+    VkImageView view;
+    VkDeviceMemory atlasMemory,stagingMemory;
+    VkBuffer staging;
+    unsigned char *mapped;
+    uint64_t validRows,stagedRows,validBursts[SNOW_BURST_MAX/64];
+    int imageReady;
+    const struct SnowPassFrame *next;
+};
+
 struct BrookVkQuadPass {
     VkPhysicalDevice physical;VkDevice device;VkQueue queue;uint32_t family;
+    struct SnowGpu snow;
     VkDescriptorSetLayout setLayout,inputLayout;VkDescriptorPool pool;int fixedBlend;VkPipelineLayout layout;VkRenderPass renderPass;
     VkShaderModule vertex,fragment,glassFragment,captureFragment,filterFragment;VkSampler sampler,atlasSampler,linearSampler;VkPipeline pipeline[QUAD_PIPELINES];
     int linearSources; /* linear-tiled BGRA8 supports filtering: the capture may box 2x2 with one tap */
@@ -114,6 +133,10 @@ struct BrookVkQuadPass {
     uint64_t clock;int pending,uncertain;VkResult lastResult;
     struct BrookVkQuadStats stats;
 };
+
+static int quad_chrome_begin(BrookVkQuadPass *,unsigned);
+static void quad_chrome_end(BrookVkQuadPass *,int);
+#include "snow_gpu.inc"
 
 static void image_destroy(BrookVkQuadPass *p,struct QuadImage *m){
     if(m->framebuffer)vkDestroyFramebuffer(p->device,m->framebuffer,NULL);
@@ -196,6 +219,7 @@ int brook_vk_quad_pass_destroy(BrookVkQuadPass *p){
     output_cleanup(p);
     image_destroy(p,&p->optimalTarget);
     atlas_destroy(p);
+    snow_gpu_destroy(p);
     if(p->glassFragment)vkDestroyShaderModule(p->device,p->glassFragment,NULL);
     if(p->captureFragment)vkDestroyShaderModule(p->device,p->captureFragment,NULL);
     if(p->filterFragment)vkDestroyShaderModule(p->device,p->filterFragment,NULL);
@@ -241,7 +265,9 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
     const int detailed=getenv("BROOK_RENDER_GPU_TIMESTAMPS")!=NULL;
     const int blurOnly=blur && !strcmp(blur,"1") && !(blurTiming && blurTiming[0]=='0');
     p->timingBlurOnly=!detailed && blurOnly;
-    p->timestampCount=detailed || (optimalOutput && !p->timingBlurOnly)?QUAD_TIMESTAMP_COUNT:
+    const char *snow=getenv("BROOK_RENDER_SNOW");
+    p->timestampCount=detailed || (snow && !strcmp(snow,"1")) ||
+        (optimalOutput && !p->timingBlurOnly)?QUAD_TIMESTAMP_COUNT:
         (optimalOutput || blurOnly?QUAD_FIXED_TIMESTAMPS:2);
     VkQueueFamilyProperties q[64];uint32_t n=sizeof(q)/sizeof(q[0]);
     vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,q);
@@ -1012,6 +1038,7 @@ BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *p,const uint3
 {
     if(p && p->optimalOutput)(void)quad_fenced_copy(p); /* one mode for the whole submission */
     const BrookVkResult result=quad_pass_submit(p,scene,words,sources,count,output,plan,backdrop,holes,sourceSnapshots);
+    if(p)p->snow.next=NULL;
     if(p)memset(p->sourceModifiers,0,sizeof(p->sourceModifiers));
     return result;
 }
@@ -1231,6 +1258,9 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         if(measureAtlas)vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,3);
         p->atlasTimed=measureAtlas;
     }
+    const struct SnowPassFrame *snow=p->snow.next;
+    snow_gpu_upload(p,snow);
+    unsigned snowNext=0;
     const struct QuadRect bounds=plan->bounds;
     VkRenderPassBeginInfo render={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=p->renderPass,.framebuffer=target->framebuffer,
         .renderArea={{bounds.x0,bounds.y0},{(uint32_t)(bounds.x1-bounds.x0),(uint32_t)(bounds.y1-bounds.y0)}}};
@@ -1257,6 +1287,13 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     int boundPipeline=-1,boundLayer=-1,written=p->optimalOutput || plan->clearCount!=0;
     for(uint32_t i=0;i<plan->drawCount;++i){
         const struct QuadDraw *d=&plan->draws[i];
+        if (snow_gpu_record(p,plan,snow,&snowNext,d->layer)) {
+            vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,1,1,&target->set,0,NULL);
+            if (glass) vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,2,1,
+                p->rainDraw>0.0f?&p->atlasRain:&p->atlasSample[QUAD_BACKDROP_FINAL],0,NULL);
+            boundPipeline=boundLayer=-1;
+            written=1;
+        }
         const uint32_t *l=quad_backdrop_layer(scene,d->layer);
         const int blend=d->kind==QUAD_KIND_STRAIGHT || d->kind==QUAD_KIND_PREMULTIPLIED;
         struct QuadRect ordinary[QUAD_PLAN_MAX_PIECES]={d->rect};
@@ -1297,6 +1334,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         }
         written=1;
     }
+    (void)snow_gpu_record(p,plan,snow,&snowNext,BROOK_VK_MAX_LAYERS);
     vkCmdEndRenderPass(p->command);
     if(p->optimalOutput){
         if(p->timestamps)vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,5);
@@ -1342,6 +1380,8 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
      const VkResult submitted=vkQueueSubmit(p->queue,1,&submit,p->fence);
      if(start)p->cpuTiming.queueNs=quad_now_ns()-start;
      if(submitted!=VK_SUCCESS){p->lastResult=submitted;p->uncertain=1;return BROOK_VK_UNCERTAIN;}}
+    p->snow.imageReady |= p->snow.stagedRows!=0;
+    p->snow.validRows |= p->snow.stagedRows;
     // A subsequent frame cannot reuse these images until this fence retires.
     for(unsigned i=1;i<=uploadCount;++i){
         struct QuadImage *m=distinct[i];
@@ -1381,7 +1421,7 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
         const int atlasValid=!p->atlasTimed || vkGetQueryPoolResults(p->device,p->timestamps,2,2,2*sizeof(uint64_t),
             ticks+2,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
         const unsigned draws=p->timestampNext-QUAD_FIXED_TIMESTAMPS;
-        const int glassValid=!draws || vkGetQueryPoolResults(p->device,p->timestamps,4,draws,draws*sizeof(uint64_t),
+        const int glassValid=!draws || vkGetQueryPoolResults(p->device,p->timestamps,QUAD_FIXED_TIMESTAMPS,draws,draws*sizeof(uint64_t),
             ticks+QUAD_FIXED_TIMESTAMPS,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
         if(atlasValid && glassValid){
             uint64_t sums[QUAD_GPU_CLASSES]={0};
@@ -1394,6 +1434,8 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
             p->backdropStats.atlasNs+=sums[QUAD_GPU_ATLAS];p->backdropStats.glassNs+=sums[QUAD_GPU_GLASS];
             p->backdropStats.atlasTimedFrames+=p->atlasTimed;
             p->backdropStats.frameNs+=sums[QUAD_GPU_FRAME];p->backdropStats.shellNs+=sums[QUAD_GPU_SHELL];
+            p->backdropStats.snowNs+=sums[QUAD_GPU_SNOW];
+            p->backdropStats.snowTimedFrames+=sums[QUAD_GPU_SNOW]!=0;
             ++p->backdropStats.timedFrames;
         }
     }
