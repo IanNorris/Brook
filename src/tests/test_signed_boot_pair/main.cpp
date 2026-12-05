@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../../shared/update/signed_boot_pair.h"
+#include "../../bootloader/src/boot_compression.h"
 #include "../../bootloader/src/console.h"
 #include "../../bootloader/src/fs.h"
 #include "../../bootloader/src/generic_signed_boot.h"
@@ -17,6 +18,7 @@
 #include <Protocol/DevicePath.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/PciIo.h>
+#include "lz4.h"
 
 namespace {
 struct FileRead {
@@ -27,6 +29,8 @@ std::map<std::u16string, std::vector<uint8_t>> files;
 std::vector<FileRead> reads;
 std::u16string console;
 size_t pages = 0;
+size_t expansionAttempts = 0;
+bool expansionOom = false;
 int imageHandle = 0, espHandle = 0, pciHandle = 0;
 EFI_LOADED_IMAGE_PROTOCOL loadedImage{};
 EFI_BLOCK_IO_MEDIA media{};
@@ -81,6 +85,16 @@ EFI_STATUS EFIAPI GetPciLocation(EFI_PCI_IO_PROTOCOL* pci, UINTN* seg, UINTN* pc
     *pciBus = bus;
     *dev = device;
     *fun = function;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI ExpandPages(EFI_ALLOCATE_TYPE, EFI_MEMORY_TYPE, UINTN count,
+                              EFI_PHYSICAL_ADDRESS* base) {
+    assert(count && count <= EFI_SIZE_TO_PAGES(brook::install_boot::PairInitrdMax));
+    ++expansionAttempts;
+    if (expansionOom) return EFI_OUT_OF_RESOURCES;
+    *base = reinterpret_cast<EFI_PHYSICAL_ADDRESS>(new uint8_t[EFI_PAGES_TO_SIZE(count)]);
+    ++pages;
     return EFI_SUCCESS;
 }
 
@@ -190,17 +204,49 @@ struct Fixture {
                             domainBytes + PairHeaderBytes);
     }
 
-    Manifest Create(PairRole role) const {
+    Manifest Create(PairRole role, const uint8_t* stored, size_t storedBytes, uint32_t flags) const {
         Manifest manifest{};
         std::copy_n(PairMagic, sizeof(PairMagic) - 1, manifest.begin());
         BrookUpdatePut32(manifest.data() + 8, static_cast<uint32_t>(role));
+        BrookUpdatePut32(manifest.data() + 12, flags);
         BrookUpdatePut64(manifest.data() + 16, kernel.size());
-        BrookUpdatePut64(manifest.data() + 24, initrd.size());
+        BrookUpdatePut64(manifest.data() + 24, storedBytes);
         BrookUpdateHash(kernel.data(), kernel.size(), manifest.data() + 32);
-        BrookUpdateHash(initrd.data(), initrd.size(), manifest.data() + 64);
+        BrookUpdateHash(stored, storedBytes, manifest.data() + 64);
         if (role == PairRole::Normal) std::copy_n(inventory, sizeof(inventory), manifest.data() + 96);
         Sign(manifest);
         return manifest;
+    }
+
+    Manifest Create(PairRole role) const {
+        return Create(role, initrd.data(), initrd.size(), 0);
+    }
+
+    void SignWrapper(std::vector<uint8_t>& wrapper) const {
+        using namespace brook::bootloader;
+        BrookUpdateHash(wrapper.data() + BootCompressedPrefixBytes,
+                        wrapper.size() - BootCompressedPrefixBytes, wrapper.data() + 32);
+        uint8_t message[sizeof(BootCompressionSignDomain) + BootCompressedHeaderBytes];
+        std::memcpy(message, BootCompressionSignDomain, sizeof(BootCompressionSignDomain));
+        std::memcpy(message + sizeof(BootCompressionSignDomain), wrapper.data(), BootCompressedHeaderBytes);
+        crypto_ed25519_sign(wrapper.data() + BootCompressedHeaderBytes, secretKey, message, sizeof(message));
+    }
+
+    std::vector<uint8_t> Compress(const std::array<uint8_t,512>& raw) const {
+        using namespace brook::bootloader;
+        const int bound = LZ4_compressBound(raw.size());
+        std::vector<uint8_t> wrapper(BootCompressedPrefixBytes + bound);
+        const int stored = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
+            reinterpret_cast<char*>(wrapper.data() + BootCompressedPrefixBytes), raw.size(), bound);
+        assert(stored > 0);
+        wrapper.resize(BootCompressedPrefixBytes + stored);
+        std::memcpy(wrapper.data(), BROOK_BOOT_COMPRESSED_MAGIC, BROOK_BOOT_COMPRESSED_MAGIC_BYTES);
+        BrookUpdatePut32(wrapper.data() + 8, static_cast<uint32_t>(BootPayloadKind::Initrd));
+        BrookUpdatePut32(wrapper.data() + 12, 1);
+        BrookUpdatePut64(wrapper.data() + 16, raw.size());
+        BrookUpdatePut64(wrapper.data() + 24, stored);
+        SignWrapper(wrapper);
+        return wrapper;
     }
 
     ManifestError Read(const Manifest& manifest, Slot slot, VerifiedPair& out) const {
@@ -222,6 +268,7 @@ void InteropAndRole() {
     constexpr auto ok = ManifestError::None;
     assert(VerifiedPair::Read(PythonNormalManifest, sizeof(PythonNormalManifest), Slot::A, f.publicKey, admitted) == ok);
     assert(admitted.KernelSize() == f.kernel.size() && admitted.InitrdSize() == f.initrd.size());
+    assert(!admitted.InitrdCompressed());
     assert(BrookUpdateEqual(admitted.InventoryHash(), f.inventory, 32));
     assert(f.Payloads(admitted) == PayloadError::None);
     uint8_t digest[32];
@@ -251,9 +298,14 @@ void ManifestRefusals() {
     assert(f.Read(manifest, Slot::A, admitted) == ManifestError::Bounds);
 
     manifest = f.Create(PairRole::Normal);
-    manifest[12] = 1;
+    manifest[12] = 2;
     f.Sign(manifest);
     assert(f.Read(manifest, Slot::A, admitted) == ManifestError::Format);
+    manifest = f.Create(PairRole::Normal);
+    BrookUpdatePut32(manifest.data() + 12, PairInitrdLz4);
+    BrookUpdatePut64(manifest.data() + 24, BROOK_BOOT_COMPRESSED_PREFIX_BYTES);
+    f.Sign(manifest);
+    assert(f.Read(manifest, Slot::A, admitted) == ManifestError::Bounds);
     manifest = f.Create(PairRole::Normal);
     f.Sign(manifest, false);
     assert(f.Read(manifest, Slot::A, admitted) == ManifestError::Signature);
@@ -292,6 +344,9 @@ void PairRefusals() {
     assert(f.Read(f.Create(PairRole::Normal), Slot::A, admitted) == ManifestError::None);
     assert(f.Payloads(admitted) == PayloadError::InitrdFormat);
     f.initrd[511] = 0xaa;
+    assert(f.Read(f.Create(PairRole::Normal, f.initrd.data(), f.initrd.size(), PairInitrdLz4),
+                  Slot::A, admitted) == ManifestError::None);
+    assert(admitted.InitrdCompressed() && f.Payloads(admitted) == PayloadError::InitrdFormat);
     std::copy_n(BROOK_BOOT_COMPRESSED_MAGIC, BROOK_BOOT_COMPRESSED_MAGIC_BYTES, f.initrd.begin());
     assert(f.Read(f.Create(PairRole::Normal), Slot::A, admitted) == ManifestError::None);
     assert(f.Payloads(admitted) == PayloadError::InitrdFormat);
@@ -306,6 +361,7 @@ void FirmwareSelection() {
     EFI_BOOT_SERVICES services{};
     services.HandleProtocol = HandleProtocol;
     services.LocateDevicePath = LocateDevicePath;
+    services.AllocatePages = ExpandPages;
     TestEsp();
     constexpr auto a = u"BROOK\\SLOTS\\A\\";
     constexpr auto b = u"BROOK\\SLOTS\\B\\";
@@ -339,6 +395,8 @@ void FirmwareSelection() {
         if (success) {
             assert(recovery == expectRecovery && pages == 2);
             assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
+            assert(!std::memcmp(kernel, f.kernel.data(), kernelSize));
+            assert(!std::memcmp(initrd, f.initrd.data(), initrdSize));
             assert(brook::BootInstallVolumesValid(volumes) == !expectRecovery);
             assert(brook::BootInstallPolicyValid(policy) == !expectRecovery);
             assert(brook::BootInstallAccessValid(access, volumes) == !expectRecovery);
@@ -521,6 +579,66 @@ void FirmwareSelection() {
     boot(false, true, true);
     assert(!saw(u"KERNEL.ELF") && !saw(std::u16string(a) + u"PAIR.SIG"));
     assert(console.find(u"BROOK.CFG:1: version=1 must precede sections") != std::u16string::npos);
+
+    config("confirmed=A\n");
+    const auto compressed = f.Compress(f.initrd);
+    const std::u16string aRoot = std::u16string(a) + u"INITRD.IMG";
+    const std::u16string aManifest = std::u16string(a) + u"PAIR.SIG";
+    auto installCompressed = [&](const auto& wrapper) {
+        put(aManifest, f.Create(PairRole::Normal, wrapper.data(), wrapper.size(), PairInitrdLz4));
+        put(aRoot, wrapper);
+    };
+    installCompressed(compressed);
+    size_t attempts = expansionAttempts;
+    boot(false, true);
+    assert(expansionAttempts == attempts + 1 && reads.back().limit == compressed.size());
+
+    auto tampered = compressed;
+    tampered.back() ^= 1;
+    put(aRoot, tampered);
+    attempts = expansionAttempts;
+    boot(false, true, true);
+    assert(expansionAttempts == attempts);
+    assert(console.find(u"manifest does not admit") != std::u16string::npos);
+
+    auto assertRejectedWrapper = [&](const auto& wrapper, bool triesToExpand = false) {
+        installCompressed(wrapper);
+        const auto previous = expansionAttempts;
+        boot(false, true, true);
+        assert(expansionAttempts == previous + (triesToExpand ? 1 : 0));
+        assert(console.find(u"did not expand to a boot image") != std::u16string::npos);
+    };
+    auto invalid = compressed;
+    invalid[32] ^= 1; // Signed outer wrapper, invalid inner signature.
+    assertRejectedWrapper(invalid);
+    invalid = compressed;
+    BrookUpdatePut64(invalid.data() + 16, PairInitrdMax + 1);
+    f.SignWrapper(invalid);
+    assertRejectedWrapper(invalid);
+    invalid = compressed;
+    BrookUpdatePut32(invalid.data() + 8, static_cast<uint32_t>(BootPayloadKind::Kernel));
+    f.SignWrapper(invalid);
+    assertRejectedWrapper(invalid);
+    invalid = compressed;
+    invalid.resize(BootCompressedPrefixBytes + 1);
+    invalid.back() = 0xf0; // Truncated LZ4 literal length.
+    BrookUpdatePut64(invalid.data() + 24, 1);
+    f.SignWrapper(invalid);
+    assertRejectedWrapper(invalid, true);
+    auto badImage = f.initrd;
+    badImage[511] = 0;
+    assertRejectedWrapper(f.Compress(badImage), true);
+    expansionOom = true;
+    assertRejectedWrapper(compressed, true);
+    expansionOom = false;
+
+    // Recovery releases use the same compression contract with their own role.
+    put(std::u16string(rescue) + u"PAIR.SIG",
+        f.Create(PairRole::Recovery, compressed.data(), compressed.size(), PairInitrdLz4));
+    put(std::u16string(rescue) + u"INITRD.IMG", compressed);
+    attempts = expansionAttempts;
+    boot(true, true, true);
+    assert(expansionAttempts == attempts + 1);
 
     files.clear();
     put(u"KERNEL.ELF", f.kernel);

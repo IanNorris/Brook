@@ -12,12 +12,20 @@ inline constexpr size_t PairSignatureBytes = 64;
 inline constexpr size_t PairManifestBytes = PairHeaderBytes + PairSignatureBytes;
 inline constexpr size_t PairKernelMax = 16 * 1024u * 1024u;
 inline constexpr size_t PairInitrdMax = 64 * 1024u * 1024u;
+inline constexpr size_t PairInitrdRawMin = 512;
+inline constexpr uint32_t PairInitrdLz4 = 1u << 0;
 inline constexpr char PairMagic[] = "BRKPAIR1";
 inline constexpr char PairSignDomain[] = "BROOK-SIGNED-BOOT-PAIR-V1";
 
 enum class PairRole : uint32_t { Normal = 1, Recovery = 2 };
 enum class ManifestError : uint8_t { None, Size, Signature, Format, Role, Bounds, Inventory };
 enum class PayloadError : uint8_t { None, NoManifest, Size, KernelHash, InitrdHash, KernelFormat, InitrdFormat };
+
+// Minimal boot-sector marker. The installer checks FAT consistency.
+inline bool PairInitrdRawImage(const uint8_t* image, size_t size) {
+    return image && size >= PairInitrdRawMin && !BrookBootCompressed(image, size) &&
+           image[510] == 0x55 && image[511] == 0xaa;
+}
 
 class VerifiedPair {
 public:
@@ -39,8 +47,9 @@ public:
         if (crypto_ed25519_check_strict(signature, publicKey, message, sizeof(message)))
             return ManifestError::Signature;
         const uint8_t* header = message + sizeof(PairSignDomain);
+        const uint32_t flags = BrookUpdateGet32(header + 12);
         if (!BrookUpdateEqual(header, reinterpret_cast<const uint8_t*>(PairMagic), sizeof(PairMagic) - 1) ||
-            BrookUpdateGet32(header + 12) != 0) return ManifestError::Format;
+            (flags & ~PairInitrdLz4)) return ManifestError::Format;
         if (slot != Slot::A && slot != Slot::B && slot != Slot::Recovery) return ManifestError::Role;
         const auto role = static_cast<PairRole>(BrookUpdateGet32(header + 8));
         if (role != (slot == Slot::Recovery ? PairRole::Recovery : PairRole::Normal))
@@ -48,14 +57,16 @@ public:
 
         const uint64_t kernelSize = BrookUpdateGet64(header + 16);
         const uint64_t initrdSize = BrookUpdateGet64(header + 24);
+        const size_t minInitrd = flags & PairInitrdLz4 ? BROOK_BOOT_COMPRESSED_PREFIX_BYTES + 1 : PairInitrdRawMin;
         if (kernelSize < 64 || kernelSize > PairKernelMax ||
-            initrdSize < 512 || initrdSize > PairInitrdMax) return ManifestError::Bounds;
+            initrdSize < minInitrd || initrdSize > PairInitrdMax) return ManifestError::Bounds;
         const uint8_t zeroDigest[32]{};
         const bool hasInventory = !BrookUpdateEqual(header + 96, zeroDigest, sizeof(zeroDigest));
         if (hasInventory != (role == PairRole::Normal)) return ManifestError::Inventory;
 
         out.m_kernelSize = static_cast<size_t>(kernelSize);
         out.m_initrdSize = static_cast<size_t>(initrdSize);
+        out.m_initrdCompressed = flags & PairInitrdLz4;
         for (size_t i = 0; i < sizeof(out.m_kernelHash); ++i) {
             out.m_kernelHash[i] = header[32 + i];
             out.m_initrdHash[i] = header[64 + i];
@@ -71,6 +82,7 @@ public:
 
     size_t KernelSize() const { return m_kernelSize; }
     size_t InitrdSize() const { return m_initrdSize; }
+    bool InitrdCompressed() const { return m_initrdCompressed; }
     const uint8_t (&ManifestId() const)[32] { return m_manifestId; }
     const uint8_t (&InventoryHash() const)[32] { return m_inventoryHash; }
 
@@ -87,14 +99,15 @@ public:
         BrookUpdateHash(initrd, initrdSize, hash);
         if (!BrookUpdateEqual(hash, m_initrdHash, sizeof(hash))) return PayloadError::InitrdHash;
         if (!BrookUpdateExecutable(kernel, kernelSize)) return PayloadError::KernelFormat;
-        // A minimal raw boot-sector marker. The installer checks FAT consistency.
-        if (BrookBootCompressed(initrd, initrdSize) || initrd[510] != 0x55 || initrd[511] != 0xaa)
+        if (m_initrdCompressed ? !BrookBootCompressed(initrd, initrdSize) :
+                                 !PairInitrdRawImage(initrd, initrdSize))
             return PayloadError::InitrdFormat;
         return PayloadError::None;
     }
 
 private:
     size_t m_kernelSize = 0, m_initrdSize = 0;
+    bool m_initrdCompressed = false;
     uint8_t m_kernelHash[32]{}, m_initrdHash[32]{}, m_inventoryHash[32]{}, m_manifestId[32]{};
 };
 
