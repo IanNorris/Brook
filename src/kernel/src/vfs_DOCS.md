@@ -159,6 +159,16 @@ The ext2 driver provides full read/write support for Linux ext2 filesystems.
 - No sparse file support
 - Single global lock limits concurrent I/O throughput
 
+### Linux xattr syscall compatibility
+
+The x86-64 get, list, set and remove xattr calls resolve the requested path
+or open descriptor. The `l*` variants act on the final symlink itself.
+Existing targets return `EOPNOTSUPP` because Brook VFS has no xattr backend.
+Mutations on a read-only mount return `EROFS`. Extended attributes remain
+unavailable on ext2, FAT and tmpfs. The ext4 module does not export the
+vendored library's xattr routines through Brook VFS. No call stores metadata.
+The limited IA-32 WoW64 entry does not implement these syscalls.
+
 ## FAT32 Driver
 
 Wraps the FatFS library for FAT32/FAT16 access (typically the UEFI boot partition).

@@ -209,6 +209,26 @@ int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeSta
 {
     return VfsStatAtWithMountId(root,start,text,out,followFinal,nullptr);
 }
+static int VfsXattrUnavailable(const MountEntry* mount,bool mutation)
+{
+    if(VfsSystemMountDenied(mount))return -13;
+    if(mutation && VfsReadOnly(mount))return -30;
+    return -95;
+}
+int VfsXattrUnsupported(Vnode* node,bool mutation)
+{
+    if(!node)return -9;
+    FileMutationGuard lookup(false);
+    return VfsXattrUnavailable(static_cast<MountEntry*>(node->mountOwner),mutation);
+}
+int VfsXattrUnsupportedAt(const VfsPath& root,const VfsPath& start,const char* text,
+                          bool followFinal,bool mutation)
+{
+    FileMutationGuard lookup(false);
+    VfsOwnedWalk walk;
+    if(int error=VfsWalkAtLocked(root,start,text,walk,{followFinal}))return error;
+    return VfsXattrUnavailable(static_cast<MountEntry*>(walk.value.object.attachment),mutation);
+}
 int VfsAccessAt(const VfsPath& root,const VfsPath& start,const char* text,uint8_t required,bool realIds,bool followFinal)
 {
     if(required&~7u)return -22;

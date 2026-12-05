@@ -73,6 +73,8 @@ uint64_t VfsVnodeMountId(const Vnode* node);
 int VfsStatAtWithMountId(const VfsPath& root,const VfsPath& start,const char* text,
                          VnodeStat* out,bool followFinal,uint64_t* mountId);
 int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal=true);
+int VfsXattrUnsupportedAt(const VfsPath& root,const VfsPath& start,const char* text,
+                          bool followFinal,bool mutation);
 int VfsAccessAt(const VfsPath& root,const VfsPath& start,const char* text,uint8_t required,bool realIds=false,bool followFinal=true);
 int VfsReadlinkAt(const VfsPath& root,const VfsPath& start,const char* text,char* out,uint32_t capacity);
 int VfsMkdirAt(const VfsPath& root,const VfsPath& start,const char* text,uint16_t mode,uint16_t mask);

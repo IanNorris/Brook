@@ -409,6 +409,18 @@ void SyscallTableInit()
     g_syscallTable[119] = sys_setresgid;
     g_syscallTable[SYS_CAPGET]          = sys_capget;
     g_syscallTable[SYS_CAPSET]          = sys_capset;
+    g_syscallTable[188]                  = sys_setxattr;
+    g_syscallTable[189]                  = sys_lsetxattr;
+    g_syscallTable[190]                  = sys_fsetxattr;
+    g_syscallTable[191]                  = sys_getxattr;
+    g_syscallTable[192]                  = sys_lgetxattr;
+    g_syscallTable[193]                  = sys_fgetxattr;
+    g_syscallTable[194]                  = sys_listxattr;
+    g_syscallTable[195]                  = sys_llistxattr;
+    g_syscallTable[196]                  = sys_flistxattr;
+    g_syscallTable[197]                  = sys_removexattr;
+    g_syscallTable[198]                  = sys_lremovexattr;
+    g_syscallTable[199]                  = sys_fremovexattr;
     // inotify (inotify.cpp): Chromium's DnsConfigService and FilePathWatcher,
     // GLib file monitors and pressure-vessel watch through it.
     g_syscallTable[253]                  = sys_inotify_init;

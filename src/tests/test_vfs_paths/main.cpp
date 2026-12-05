@@ -12,6 +12,7 @@
 #include <vector>
 #include "process.h"
 #include "process_fs.h"
+#include "syscall_handlers.h"
 #include "mount_info_format.h"
 #include "../../kernel/src/vfs.cpp"
 
@@ -23,6 +24,7 @@ std::unordered_set<void*> allocations;
 long failAllocation=-1;
 unsigned schedulerLockDepth=0;
 brook::Process* currentCredentials=nullptr;
+brook::FdEntry xattrDescriptor{};
 struct Mount;
 struct Node { Mount* mount;uint64_t id;bool dir;Node* parent;std::map<std::string,Node*> children;std::string target;uint16_t mode=0;uint32_t nlink=1; };
 struct Mount { uint64_t identity=0;bool alive=false;std::atomic<unsigned> live{0};unsigned closed=0;Node root{}; };
@@ -168,6 +170,24 @@ std::map<std::string,unsigned> directoryEntries(const brook::VfsPath& path) {
 }
 namespace brook {
 Process* ProcessCurrent(){return currentCredentials;}
+FdEntry* FdGetRef(Process* proc,int fd)
+{
+    return proc==currentCredentials && fd==5 ? &xattrDescriptor : nullptr;
+}
+void FdPut(Process* proc,int fd) { assert(proc==currentCredentials && fd==5); }
+bool UserBufferReadable(uint64_t address,uint64_t length) { return !length || address; }
+int CopyUserCStringResult(uint64_t address,char* out,uint32_t capacity)
+{
+    if(!address)return -14;
+    const auto* from=reinterpret_cast<const char*>(address);
+    for(uint32_t i=0;i<capacity;++i) {
+        out[i]=from[i];
+        if(!out[i])return 0;
+    }
+    out[capacity-1]=0;
+    return -36;
+}
+
 bool ProcessCapable(Process* p,UserNamespace* target,unsigned capability) {
     return p && UserNamespaceCapable({p->userNamespace,p->euid,p->egid,p->capabilities.effective},target,capability);
 }
@@ -1185,6 +1205,53 @@ int main(){
         assert(!VfsVnodeIsPublishedUserVolume(mountedNode,childPublication,0));
         assert(!VfsUserVolumeStillPublished(liveDisk));
         VfsPathRelease(mountedPath);VfsClose(mountedNode);VfsDrainMountCleanup();
+    }
+    {
+        Node dangling{&mounts[0],901,false,&directory,{},"missing"};
+        directory.children.emplace("dangling",&dangling);
+        Process actor{};
+        int error=0;
+        auto* context=FsContextCreate(root,held,022,&error);assert(context && !error);
+        assert(!ProcessFsInitialize(&actor,"/"));
+        ProcessFsReplaceOwned(&actor,context);
+        currentCredentials=&actor;
+        const auto user=[](const char* value) { return reinterpret_cast<uint64_t>(value); };
+        const auto name=user("user.test");
+        char untouched='Q';
+        const auto output=user(&untouched);
+        assert(sys_getxattr(user("marker"),name,output,1,0,0)==-95 && untouched=='Q');
+        assert(sys_listxattr(user("marker"),output,1,0,0,0)==-95 && untouched=='Q');
+        assert(sys_getxattr(user("missing"),name,0,0,0,0)==-2);
+        assert(sys_getxattr(user("marker/sub"),name,0,0,0,0)==-20);
+        assert(sys_getxattr(user("dangling"),name,0,0,0,0)==-2);
+        assert(sys_lgetxattr(user("dangling"),name,0,0,0,0)==-95);
+        assert(sys_fgetxattr(4,name,0,0,0,0)==-9);
+        assert(sys_getxattr(0,name,0,0,0,0)==-14);
+        assert(sys_getxattr(user("marker"),user(""),0,0,0,0)==-34);
+        assert(sys_setxattr(user("marker"),name,0,0,4,0)==-22);
+        assert(sys_setxattr(user("marker"),name,0,65537,0,0)==-7);
+        assert(sys_setxattr(user("marker"),name,0,1,0,0)==-14);
+        auto* markerNode=VfsOpen("/dir/marker");assert(markerNode);
+        xattrDescriptor.type=FdType::Vnode;
+        xattrDescriptor.handle=markerNode;
+        assert(sys_fsetxattr(5,name,0,0,0,0)==-95);
+        xattrDescriptor.type=FdType::Path;
+        assert(sys_fremovexattr(5,name,0,0,0,0)==-9);
+        xattrDescriptor={};
+        VfsClose(markerNode);
+        currentCredentials=nullptr;
+        ProcessFsClear(&actor);
+        directory.children.erase("dangling");
+
+        uint64_t readOnlyPublication=0;
+        assert(VfsMountConfiguredWithPublication("/namespace-target","objects",7,
+                                                  MountReadOnly,&readOnlyPublication));
+        auto* readOnlyNode=VfsOpen("/namespace-target");assert(readOnlyNode);
+        assert(VfsXattrUnsupported(readOnlyNode,false)==-95);
+        assert(VfsXattrUnsupported(readOnlyNode,true)==-30);
+        assert(VfsXattrUnsupportedAt(root,root,"/namespace-target",true,true)==-30);
+        VfsClose(readOnlyNode);
+        assert(VfsUnmount("/namespace-target"));
     }
     testProcessContexts(root,held);
     auto original=resolve(root,held,"marker");expect(root,held,"absolute",original);

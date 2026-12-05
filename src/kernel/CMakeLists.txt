@@ -285,6 +285,7 @@ add_executable(kernel
     src/syscall_dir.cpp
     src/syscall_path.cpp
     src/syscall_file_ops.cpp
+    src/syscall_xattr.cpp
     src/syscall_mount.cpp
     src/syscall_ioctl.cpp
     src/nv_drm.cpp

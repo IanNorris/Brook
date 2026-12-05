@@ -119,6 +119,7 @@ bool VfsVnodeIsPublishedRoot(Vnode* vn,uint64_t publication,uint8_t pdrv);
 bool VfsVnodeIsPublishedUserVolume(Vnode* vn,uint64_t publication,uint8_t pdrv);
 bool VfsVnodeIsPublishedMember(Vnode* vn,uint64_t publication,uint8_t pdrv);
 extern "C" bool VfsMountReadOnly(const Vnode* vn);
+int VfsXattrUnsupported(Vnode* node,bool mutation);
 bool VfsMountNoExec(const Vnode* vn);
 // Boot workers and initial-user-namespace root may access system storage.
 bool VfsCanAccessSystemFiles();
