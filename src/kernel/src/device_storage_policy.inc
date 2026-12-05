@@ -46,6 +46,7 @@ struct GenericCheckedData {
     uintptr_t owner = 0;
     uint64_t ownerIncarnation = 0;
     uint64_t readOnlyPublication = 0;
+    bool readOnlyRetired = false;
     GenericDirtyMarker marker = GenericDirtyMarker::Reserved;
 };
 GenericCheckedData g_genericCheckedData{};
@@ -579,6 +580,18 @@ bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
 }
 
 namespace {
+bool CheckedGenericProfileMatchesLocked(Device* data, uint64_t publication)
+{
+    const auto& grant = g_genericCheckedData;
+    const auto caller = WriteCaller();
+    const auto* worker = reinterpret_cast<const Process*>(caller);
+    return publication && publication == grant.readOnlyPublication && !grant.readOnlyRetired &&
+        g_genericDataMountReady && data && data == g_genericPinnedBootData &&
+        g_genericMode == GenericMode::Normal && grant.generation == g_genericGeneration &&
+        grant.inventoryEpoch == g_genericInventory && caller && caller == grant.owner &&
+        worker->isKernelThread && worker->incarnation == grant.ownerIncarnation;
+}
+
 bool BeginGenericDirtyMarker(Device* data, const uint8_t (&filesystemUuid)[16], GenericDirtyMarker expected,
                              GenericDirtyMarker running, DeviceGptAlias& scope)
 {
@@ -592,7 +605,8 @@ bool BeginGenericDirtyMarker(Device* data, const uint8_t (&filesystemUuid)[16], 
     const auto* worker = reinterpret_cast<const Process*>(caller);
     bool admitted = caller && caller == grant.owner && uuid == grant.filesystemUuid &&
         worker->isKernelThread && worker->incarnation == grant.ownerIncarnation &&
-        !grant.readOnlyPublication && grant.marker == expected && grant.generation == g_genericGeneration &&
+        (!grant.readOnlyPublication || grant.readOnlyRetired) &&
+        grant.marker == expected && grant.generation == g_genericGeneration &&
         grant.inventoryEpoch == g_genericInventory && g_genericMode == GenericMode::Normal &&
         data == g_genericPinnedBootData && !g_genericDataMountReady && volume &&
         volume == g_genericNormal.Data() && binding->parent == grant.partition.parent &&
@@ -626,6 +640,26 @@ void EndGenericDirtyMarker(GenericDirtyMarker completed, bool success)
     SpinLockRelease(&g_deviceLock);
 }
 } // namespace
+
+bool DeviceMayRetireCheckedGenericProfile(Device* data, uint64_t publication)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool matches = CheckedGenericProfileMatchesLocked(data, publication);
+    SpinLockRelease(&g_deviceLock);
+    return matches;
+}
+
+bool DeviceFinishCheckedGenericProfileRetirement(const GenericDataProfileRetirement& retired)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool matches = CheckedGenericProfileMatchesLocked(retired.Data(), retired.Publication());
+    if (matches) {
+        g_genericCheckedData.readOnlyRetired = true;
+        g_genericDataMountReady = false;
+    }
+    SpinLockRelease(&g_deviceLock);
+    return matches;
+}
 
 int DeviceWriteCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16])
 {
@@ -664,7 +698,10 @@ bool DeviceGenericBootCheckView(Device* data)
 bool DeviceAdmitCheckedGenericBootMount(Device* data, bool admitted)
 {
     SpinLockAcquire(&g_deviceLock);
-    const bool pinned = data && data == g_genericPinnedBootData;
+    bool pinned = data && data == g_genericPinnedBootData;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+    pinned &= !admitted || !g_genericCheckedData.readOnlyRetired;
+#endif
     if (pinned)
         g_genericDataMountReady = admitted;
     SpinLockRelease(&g_deviceLock);

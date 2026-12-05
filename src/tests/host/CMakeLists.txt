@@ -1169,6 +1169,7 @@ add_executable(test_ext2_objects "${BROOK_ROOT}/src/tests/test_ext2_objects/main
 target_link_libraries(test_ext2_objects PRIVATE Threads::Threads)
 add_test(NAME test_ext2_objects COMMAND python3 "${BROOK_ROOT}/src/tests/test_ext2_objects/run.py" "$<TARGET_FILE:test_ext2_objects>")
 target_compile_options(test_ext2_objects PRIVATE -Wall -Wextra -Werror -Wno-unused-function -UNDEBUG -DBROOK_HOST_TEST
+    -DBROOK_GENERIC_WRITABLE_DATA_TEST=1
     -ffunction-sections -fdata-sections -Wno-unused-parameter -Wno-attributes
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km")

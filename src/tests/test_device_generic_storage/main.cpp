@@ -190,6 +190,11 @@ static void TestPinnedMount(const char* arm) {
         assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, publication));
         assert(DeviceAdmitCheckedGenericBootMount(&data, true));
         assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, publication));
+        assert(!DeviceMayRetireCheckedGenericProfile(&data, publication + 1));
+        ++checker.incarnation;
+        assert(!DeviceMayRetireCheckedGenericProfile(&data, publication));
+        --checker.incarnation;
+        assert(DeviceMayRetireCheckedGenericProfile(&data, publication));
         assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
         assert(DeviceAdmitCheckedGenericBootMount(&data, false));
         assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);

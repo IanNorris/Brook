@@ -21,6 +21,24 @@
 #include <thread>
 #include <atomic>
 #include "retained_path_walk.h"
+#include "device_storage_policy.h"
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+namespace brook {
+static Device* retireDevice = nullptr;
+static uint64_t retirePublication = 0;
+static unsigned completedRetirements = 0;
+static bool retainAdmission = true;
+bool DeviceMayRetireCheckedGenericProfile(Device* device, uint64_t publication) {
+    return device == retireDevice && publication == retirePublication;
+}
+bool DeviceFinishCheckedGenericProfileRetirement(const GenericDataProfileRetirement& retired) {
+    assert(DeviceMayRetireCheckedGenericProfile(retired.Data(), retired.Publication()));
+    ++completedRetirements;
+    return retainAdmission;
+}
+}
+#endif
 #include "vfs_path.h"
 #include "fs_context.h"
 #include "mount_namespace.h"
@@ -1698,6 +1716,43 @@ int main(int argc,char** argv){
         VfsPathRelease(a);VfsPathRelease(b);VfsClose(fifo);VfsClose(again);VfsDrainMountCleanup();
     }
     Vnode* exact=VfsOpenAt(fsRoot,cwd,"value",VFS_O_READ,0,0,&error);assert(exact&&!error);
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    {
+        constexpr uint8_t probeDrive = 15;
+        assert(!VfsMkdirAt(fsRoot,fsRoot,"nix",0755,0));
+        assert(!VfsMkdirAt(fsRoot,fsRoot,"nix-alias",0755,0));
+        assert(Ext2BindDevice(probeDrive,&device));
+        retireDevice = &device;
+        uint64_t publication = 0;
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication;
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::Retained);
+        assert(VfsUnmount("/nix"));
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication + 1;
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive,retirePublication)==GenericProfileRetire::Retained);
+        retirePublication = publication;
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive-1,publication)==GenericProfileRetire::Retained);
+        assert(VfsMountConfigured("/nix-alias","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev));
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::Retained);
+        assert(VfsUnmount("/nix-alias"));
+        VfsPath held{};
+        assert(!VfsPathResolve(fsRoot,fsRoot,"/nix",&held,false));
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::Retained);
+        VfsPathRelease(held);
+        assert(!completedRetirements && VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::Retired);
+        Ext2SyncProbe state{};
+        assert(completedRetirements==1 && !Ext2GetSyncProbe(probeDrive,state));
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::Retained);
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication;
+        retainAdmission = false;
+        assert(VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::AdmissionLost);
+        assert(completedRetirements==2 && !Ext2GetSyncProbe(probeDrive,state));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"nix",true));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"nix-alias",true));
+    }
+#endif
     VfsPathRelease(value);VfsPathRelease(cwd);VfsPathRelease(fsRoot);assert(!VfsUnmount("/"));
     VfsClose(exact);assert(VfsUnmount("/"));assert(!g_ext2OpenInodes && allocations.empty() && frames.empty());
     for(unsigned i=1;i<4;++i){

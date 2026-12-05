@@ -34,6 +34,19 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch);
 bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
                                      uint64_t bytes, const uint8_t (&filesystemUuid)[16],
                                      uint64_t readOnlyPublication);
+bool DeviceMayRetireCheckedGenericProfile(Device* data, uint64_t readOnlyPublication);
+enum class GenericProfileRetire;
+class GenericDataProfileRetirement {
+    friend GenericProfileRetire VfsRetireCheckedGenericProfile(Device*, uint8_t, uint64_t);
+    GenericDataProfileRetirement(Device* data, uint64_t publication) : data_(data), publication_(publication) {}
+public:
+    Device* Data() const { return data_; }
+    uint64_t Publication() const { return publication_; }
+private:
+    Device* data_;
+    uint64_t publication_;
+};
+bool DeviceFinishCheckedGenericProfileRetirement(const GenericDataProfileRetirement&);
 // Pre-publication marker transaction, bound to the reserving checker worker.
 int DeviceWriteCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);
 int DeviceFlushCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);

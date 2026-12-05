@@ -845,52 +845,79 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
 #ifdef BROOK_HOST_TEST
 static void (*g_vfsUnmountViewTest)(const MountEntry&,bool);
 #endif
+static bool UnmountPathLocked(const char* mountPoint, VfsPath& covered,
+                              uint64_t publication = 0, uint8_t drive = 0)
+{
+    if(!mountPoint)return false;
+    MountEntry* selected=nullptr;
+    // Stacked attachments are removed top-first, identified by their edge
+    // rather than mount-table slot ordering.
+    for(auto& mount:g_mounts) {
+        if(!VfsMountPublished(mount) || mount.owner!=&g_initialNamespace || !StrEq(mount.mountPoint,mountPoint))continue;
+        bool coveredByChild=false;
+        for(const auto& child:g_mounts)
+            if(child.used && child.covered.attachment==&mount)coveredByChild=true;
+        if(!coveredByChild)selected=&mount;
+    }
+    if(!selected || selected->backing->systemInternal)return false;
+    auto& mount=*selected;
+    if(publication && (mount.publication!=publication || mount.backing->pdrv!=drive ||
+       mount.backing->references!=1 || !StrEq(mount.fsType,"ext2") || !VfsReadOnly(&mount)))
+        return false;
+    if(__atomic_load_n(&mount.vnodeHolds,__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&mount.pathHolds,__ATOMIC_ACQUIRE))return false;
+    // Final releases clear their diagnostic counter before dropping the
+    // combined lease. Only the combined count proves backing teardown safe.
+    if(__atomic_load_n(&mount.referenceState,__ATOMIC_ACQUIRE)!=1)return false;
+    if(mount.rootObject)return false; // arbitrary bind roots use namespace detach
+    auto* backing=mount.backing;
+    if(!backing->references)__builtin_trap();
+    // Finish the fallible backend operation while the attachment still
+    // owns its backing. The short view readers only inspect metadata;
+    // lookups and backend operations wait on the mutation transaction.
+    if(backing->references==1 && VfsBackingUnmountLocked(backing))return false;
+#ifdef BROOK_HOST_TEST
+    if(g_vfsUnmountViewTest)g_vfsUnmountViewTest(mount,true);
+#endif
+    g_mounts.Remove(selected);
+#ifdef BROOK_HOST_TEST
+    if(g_vfsUnmountViewTest)g_vfsUnmountViewTest(mount,false);
+#endif
+    covered=mount.covered;
+    if(!--backing->references)VfsBackingFreeLocked(backing);
+    kfree(selected);
+    return true;
+}
+
 bool VfsUnmount(const char* mountPoint)
 {
     VfsPath covered{};
     {
         FileMutationGuard mutation;
-        if(!mountPoint)return false;
-        MountEntry* selected=nullptr;
-        // Stacked attachments are removed top-first, identified by their edge
-        // rather than mount-table slot ordering.
-        for(auto& mount:g_mounts) {
-            if(!VfsMountPublished(mount) || mount.owner!=&g_initialNamespace || !StrEq(mount.mountPoint,mountPoint))continue;
-            bool coveredByChild=false;
-            for(const auto& child:g_mounts)
-                if(child.used && child.covered.attachment==&mount)coveredByChild=true;
-            if(!coveredByChild)selected=&mount;
-        }
-        if(!selected || selected->backing->systemInternal)return false;
-        auto& mount=*selected;
-        if(__atomic_load_n(&mount.vnodeHolds,__ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&mount.pathHolds,__ATOMIC_ACQUIRE))return false;
-        // Final releases clear their diagnostic counter before dropping the
-        // combined lease. Only the combined count proves backing teardown safe.
-        if(__atomic_load_n(&mount.referenceState,__ATOMIC_ACQUIRE)!=1)return false;
-        if(mount.rootObject)return false; // arbitrary bind roots use namespace detach
-        auto* backing=mount.backing;
-        if(!backing->references)__builtin_trap();
-        // Finish the fallible backend operation while the attachment still
-        // owns its backing. The short view readers only inspect metadata;
-        // lookups and backend operations wait on the mutation transaction.
-        if(backing->references==1 && VfsBackingUnmountLocked(backing))return false;
-#ifdef BROOK_HOST_TEST
-        if(g_vfsUnmountViewTest)g_vfsUnmountViewTest(mount,true);
-#endif
-        g_mounts.Remove(selected);
-#ifdef BROOK_HOST_TEST
-        if(g_vfsUnmountViewTest)g_vfsUnmountViewTest(mount,false);
-#endif
-        covered=mount.covered;
-        if(!--backing->references)VfsBackingFreeLocked(backing);
-        kfree(selected);
+        if (!UnmountPathLocked(mountPoint, covered)) return false;
     }
     // Namespace edge is unpublished before its parent/object holds are dropped.
     VfsPathRelease(covered);
     SerialPrintf("VFS: unmounted '%s'\n",mountPoint);
     return true;
 }
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication)
+{
+    VfsPath covered{};
+    bool admitted = false;
+    {
+        FileMutationGuard mutation;
+        if (!data || !publication || Ext2BoundDevice(drive) != data ||
+            !DeviceMayRetireCheckedGenericProfile(data, publication) ||
+            !UnmountPathLocked("/nix", covered, publication, drive)) return GenericProfileRetire::Retained;
+        admitted = DeviceFinishCheckedGenericProfileRetirement({data, publication});
+    }
+    VfsPathRelease(covered);
+    return admitted ? GenericProfileRetire::Retired : GenericProfileRetire::AdmissionLost;
+}
+#endif
 
 uint32_t VfsRootMountCount()
 {

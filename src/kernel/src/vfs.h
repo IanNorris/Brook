@@ -17,6 +17,7 @@ namespace brook {
 enum class VnodeType : uint8_t { File, Dir, Device, Namespace };
 
 struct Vnode;
+struct Device;
 struct PipeBuffer;
 struct FileObject;
 struct DirEntry;
@@ -296,6 +297,12 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
 // Unmount the filesystem at mountPoint. Returns true after successful detach;
 // a busy mount or failed filesystem/device flush leaves the mount attached.
 extern "C" bool VfsUnmount(const char* mountPoint);
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+// AdmissionLost means the selected backing was detached, but its checked
+// storage grant changed before the completion could be recorded.
+enum class GenericProfileRetire { Retained, Retired, AdmissionLost };
+GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication);
+#endif
 
 // Enumerate root-level mount points (e.g. "boot" for /boot) so directory
 // listings of "/" can expose mounted filesystems even when the backing root
