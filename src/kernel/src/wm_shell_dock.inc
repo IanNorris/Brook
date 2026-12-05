@@ -690,7 +690,8 @@ static void WmCaptureDock(uint32_t screenW, uint32_t screenH, int32_t mouseX, in
         const auto& window = g_windows[g_dock.entries[l.selected]];
         WmStrCopy(snapshot.text, CaptureShellLabel(window.captureExcluded, WindowDisplayTitle(window)), sizeof(snapshot.text));
     }
-    const bool hovered = l.open && (l.strip.contains(mouseX, mouseY) || l.grip.contains(mouseX, mouseY));
+    const bool hovered = l.open ? l.strip.contains(mouseX, mouseY) || l.grip.contains(mouseX, mouseY)
+                                : !l.drop && l.tab.contains(mouseX, mouseY);
     snapshot.mouseX = hovered ? mouseX : -1;
     snapshot.mouseY = hovered ? mouseY : -1;
 }

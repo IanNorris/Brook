@@ -1216,6 +1216,15 @@ void Dock(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
     RenderSnapshot(model, s, list);
     const DesktopRect& t = model.dock.tab;
     Check(prefix + "dock-tab", list, s, 0, t.y - m.pixels(8), m.pixels(24), t.h + m.pixels(16));
+    {
+        // Hovered, the tab fills with the accent (5 Dec: it read as nearly
+        // invisible at rest on the RTX desk).
+        model.mouseX = t.x + 1;
+        model.mouseY = t.y + t.h / 2;
+        ChromeDisplayList hover = ChromeListOn(storage);
+        RenderSnapshot(model, s, hover);
+        Check(prefix + "dock-tab-hover", hover, s, 0, t.y - m.pixels(8), m.pixels(24), t.h + m.pixels(16));
+    }
     // Drag to dock: the shut dock's "Send to dock" chip (placed by the WM),
     // on either edge, and the open strip lit as the target.
     for (bool right : {false, true}) {

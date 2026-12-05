@@ -178,7 +178,7 @@ struct ChromeDockMetrics {
     // The grip straddles the inner edge unevenly: GripInside px over the
     // page (whose own edge, often a scrollbar, keeps the rest), GripOutside
     // px over the desktop.
-    static constexpr int Icon = 24, Tab = 5, TabHeight = 120, GripInside = 6, GripOutside = 12;
+    static constexpr int Icon = 24, Tab = 8, TabHeight = 120, GripInside = 6, GripOutside = 12;
     // Drag to dock: with the dock shut, the last DropEdge px of its screen
     // edge is the target, shown as a DropChipW x DropChipH chip on the edge.
     static constexpr int DropEdge = 28, DropChipW = 168, DropChipH = 44;

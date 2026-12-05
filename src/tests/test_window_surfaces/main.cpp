@@ -2167,7 +2167,7 @@ int main() {
         CHECK(r.right && r.sidebar.x==1180 && r.strip.x==1180 && r.page.x==1180 && r.grip.x==1168 && r.grip.w==18);
         CHECK(r.pin.x==1600-38 && r.cells[0].x==1180);
         const auto rc=ChromeDockLayoutFor(m,1600,852,3,1,false,{0,true});
-        CHECK(rc.tab.x==1595 && rc.grip.w==0);
+        CHECK(rc.tab.x==1600-ChromeDockMetrics::Tab && rc.grip.w==0);
         // Width: logical, scaled, clamped to [MinWidth, half the screen].
         CHECK(ChromeDockSidebar(m,1600,852,{360,false}).w==360 && ChromeDockSidebar(m,1600,852,{100,false}).w==360);
         CHECK(ChromeDockSidebar(DesktopMetric150,2400,1200,{360,false}).w==540);
@@ -2183,7 +2183,7 @@ int main() {
         CHECK(many.count==1+(420-76-42-64)/42 && many.selected==many.count-1 && many.tile.w>=42+64);
         // Closed: the tab only, and the strip is not hit.
         const auto closed=ChromeDockLayoutFor(m,1600,852,3,1,false);
-        CHECK(!closed.open && closed.tab.x==0 && closed.tab.w==5 && closed.tab.h==120 && closed.tab.y==(852-120)/2);
+        CHECK(!closed.open && closed.tab.x==0 && closed.tab.w==ChromeDockMetrics::Tab && closed.tab.h==120 && closed.tab.y==(852-120)/2);
         CHECK(ChromeDockHitTest(closed,2,closed.tab.y+1).target==ChromeDockTarget::Tab);
         CHECK(ChromeDockHitTest(closed,5,5).target==ChromeDockTarget::None);
         CHECK(ChromeDockLayoutFor(m,1600,852,0,-1,false).tab.w==0);
