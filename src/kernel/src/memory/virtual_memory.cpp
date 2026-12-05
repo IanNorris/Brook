@@ -686,10 +686,58 @@ bool VmmClearAccessedIfMatches(PageTable pt,VirtualAddress address,PhysicalAddre
     IrqSpinLockRelease(&g_userPtLock,irq);return changed;
 }
 
+#if defined(BROOK_HOST_TEST) && !defined(BROOK_STANDALONE_TEST)
+static thread_local uint64_t g_detachCr3=0,g_detachCr4=0;
+static thread_local void (*g_detachInvalidate)(uint64_t,void*)=nullptr;
+static thread_local void* g_detachInvalidateContext=nullptr;
+void VmmHostConfigureDetachTlb(uint64_t cr3,uint64_t cr4,
+                               void (*invalidate)(uint64_t,void*),void* context)
+{
+    g_detachCr3=cr3;g_detachCr4=cr4;
+    g_detachInvalidate=invalidate;g_detachInvalidateContext=context;
+}
+#endif
+
+// Only an active, non-PCID root without global translations can use a
+// single CR3 reload for the whole retirement. Retain the per-leaf path
+// for small ranges and all other CPU configurations.
+static uint64_t DetachReloadCr3(PageTable pt,uint64_t leaves) {
+    constexpr uint64_t ReloadThreshold=32;
+    constexpr uint64_t PgeOrPcide=(1ULL<<7)|(1ULL<<17);
+    if(leaves<ReloadThreshold)return 0;
+    uint64_t cr3,cr4;
+#if defined(BROOK_HOST_TEST) && !defined(BROOK_STANDALONE_TEST)
+    cr3=g_detachCr3;cr4=g_detachCr4;
+#else
+    cr3=ReadCR3();
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+#endif
+    return (cr3&PHYS_MASK)==pt.pml4.raw() && !(cr4&PgeOrPcide) ? cr3 : 0;
+}
+
+static void DetachInvalidatePage(VirtualAddress address) {
+#if defined(BROOK_HOST_TEST) && !defined(BROOK_STANDALONE_TEST)
+    if(g_detachInvalidate)g_detachInvalidate(address.raw(),g_detachInvalidateContext);
+#endif
+    Invlpg(address);
+}
+static void DetachInvalidateRoot(uint64_t cr3) {
+#if defined(BROOK_HOST_TEST) && !defined(BROOK_STANDALONE_TEST)
+    (void)cr3;
+    if(g_detachInvalidate)g_detachInvalidate(0,g_detachInvalidateContext);
+#else
+    __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+#endif
+}
+
+struct DetachLeaves {
+    VmmRetireLeaf retire;
+    uint64_t reloadCr3;
+};
 using LeafUpdate = uint64_t (*)(VirtualAddress,VmmOwnedLeaf,void*);
 static bool WalkLeafRange(uint64_t* table, unsigned level, uint64_t base,
-                           uint64_t begin, uint64_t end, bool detach,
-                           VmmRetireLeaf retire, void* context, uint64_t& count,
+                           uint64_t begin, uint64_t end, const DetachLeaves* detach,
+                           void* context, uint64_t& count,
                            LeafUpdate update = nullptr,bool extended=false,bool atomicUpdate=false,bool updateOwnsStore=false)
 {
     const unsigned shift = 12 + 9 * (level - 1);
@@ -706,15 +754,16 @@ static bool WalkLeafRange(uint64_t* table, unsigned level, uint64_t base,
             auto* child = reinterpret_cast<uint64_t*>(PhysToVirt(VmmLeafPhysical(leaf)).raw());
             const uint64_t low = begin > address ? begin : address;
             const uint64_t high = end < address+size ? end : address+size;
-            if (!WalkLeafRange(child,level-1,address,low,high,detach,retire,context,count,update,extended,atomicUpdate,updateOwnsStore)) return false;
+            if (!WalkLeafRange(child,level-1,address,low,high,detach,context,count,update,extended,atomicUpdate,updateOwnsStore)) return false;
         } else {
             ++count;
             const auto captured=CaptureOwnedLeaf(&table[i],leaf,extended);
             if (detach) {
-                retire(VirtualAddress(address),captured,context);
+                detach->retire(VirtualAddress(address),captured,context);
                 if (leaf & VMM_USER) PmmMapDec(VmmLeafPhysical(leaf));
                 ClearExtendedOwner(&table[i],captured,extended);
-                table[i] = 0; Invlpg(VirtualAddress(address));
+                table[i] = 0;
+                if(!detach->reloadCr3)DetachInvalidatePage(VirtualAddress(address));
             } else if (update) {
                 if (atomicUpdate) {
                     // Hardware may set A/D while the software page-table lock is held.
@@ -820,18 +869,18 @@ static bool MoveLeafRange(PageTable pt,uint64_t begin,uint64_t end,uint64_t dest
     uint64_t count=0;
     const bool extended=HostOwnerExperiment(pt);
     MoveLeaves context{pt,begin,destination,prepare,occupied,false,false,extended};
-    bool result=WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,count,nullptr,extended);
+    bool result=WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,count,nullptr,extended);
     if (result && !occupied) {
         count=0;
-        result=WalkLeafRange(table,4,0,destination,destination+(end-begin),false,nullptr,nullptr,count,nullptr,extended) && !count;
+        result=WalkLeafRange(table,4,0,destination,destination+(end-begin),nullptr,nullptr,count,nullptr,extended) && !count;
     }
     if (result) {
         count=0;
-        result=WalkLeafRange(table,4,0,begin,end,false,nullptr,&context,count,MoveLeaf,extended) && !context.failed;
+        result=WalkLeafRange(table,4,0,begin,end,nullptr,&context,count,MoveLeaf,extended) && !context.failed;
     }
     if (result && move) {
         context.move=true;count=0;
-        if (!WalkLeafRange(table,4,0,begin,end,false,nullptr,&context,count,MoveLeaf,extended,false,true) || context.failed) __builtin_trap();
+        if (!WalkLeafRange(table,4,0,begin,end,nullptr,&context,count,MoveLeaf,extended,false,true) || context.failed) __builtin_trap();
     }
     IrqSpinLockRelease(&g_userPtLock,irq);return result;
 }
@@ -939,7 +988,7 @@ bool VmmRequireScrubRange(PageTable pt,uint64_t begin,uint64_t end) {
     const auto irq=IrqSpinLockAcquire(&g_userPtLock);
     auto* table=reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t count=0;
-    const bool result=WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,count,RequireLeafScrub,HostOwnerExperiment(pt));
+    const bool result=WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,count,RequireLeafScrub,HostOwnerExperiment(pt));
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
 }
@@ -949,7 +998,7 @@ bool VmmCountRangeLeaves(PageTable pt, uint64_t begin, uint64_t end, uint64_t* c
     *count = 0;
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
-    bool result = WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,*count);
+    bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,*count);
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
 }
@@ -966,10 +1015,10 @@ bool VmmCollectRangeAddresses(PageTable pt, uint64_t begin, uint64_t end,
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t required = 0;
-    bool result = WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,required,nullptr,HostOwnerExperiment(pt)) && required <= capacity;
+    bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,required,nullptr,HostOwnerExperiment(pt)) && required <= capacity;
     if (result && required) {
         CollectAddresses collected{addresses,0};
-        result = WalkLeafRange(table,4,0,begin,end,false,nullptr,&collected,*count,CollectAddress,HostOwnerExperiment(pt));
+        result = WalkLeafRange(table,4,0,begin,end,nullptr,&collected,*count,CollectAddress,HostOwnerExperiment(pt));
     }
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
@@ -982,12 +1031,17 @@ bool VmmDetachRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t capacit
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t required = 0;
-    bool result = WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,required,nullptr,HostOwnerExperiment(pt)) && required <= capacity;
+    bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,required,nullptr,HostOwnerExperiment(pt)) && required <= capacity;
     if (result && required) {
-        if (!WalkLeafRange(table,4,0,begin,end,true,retire,context,*count,nullptr,HostOwnerExperiment(pt))) {
+        const DetachLeaves detach{retire,DetachReloadCr3(pt,required)};
+        if (!WalkLeafRange(table,4,0,begin,end,&detach,context,*count,nullptr,HostOwnerExperiment(pt))) {
             SerialPuts("VMM: range walk changed under page-table lock\n");
             __builtin_trap();
         }
+        // The local CPU cannot switch roots while g_userPtLock disables
+        // interrupts. Flush before unlocking. The caller still owns all
+        // retired references and the existing remote shootdown obligation.
+        if(detach.reloadCr3)DetachInvalidateRoot(detach.reloadCr3);
     }
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
@@ -1015,10 +1069,10 @@ bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protec
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t count = 0; ProtectLeaves update{protection,query,context};
     const bool extended=HostOwnerExperiment(pt);
-    bool result = WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,count,nullptr,extended);
+    bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,count,nullptr,extended);
     if (result) {
         count = 0;
-        if (!WalkLeafRange(table,4,0,begin,end,false,nullptr,&update,count,ProtectLeaf,extended,true)) __builtin_trap();
+        if (!WalkLeafRange(table,4,0,begin,end,nullptr,&update,count,ProtectLeaf,extended,true)) __builtin_trap();
         if (touched) *touched=count;
     }
     IrqSpinLockRelease(&g_userPtLock,irq); return result;

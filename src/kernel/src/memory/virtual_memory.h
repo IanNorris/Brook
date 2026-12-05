@@ -96,6 +96,11 @@ bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags);
 uint64_t VmmFramebufferMapping(uint64_t physical, uint64_t bytes);
 #ifdef BROOK_HOST_TEST
 void VmmHostSetKernelRoot(PageTable root,uint64_t directMapEnd=0);
+#ifndef BROOK_STANDALONE_TEST
+// Invalidation observer receives a VA for INVLPG, or zero for a root reload.
+void VmmHostConfigureDetachTlb(uint64_t cr3,uint64_t cr4,
+                               void (*invalidate)(uint64_t,void*),void* context);
+#endif
 bool VmmHostUsesKernelPtLock(PageTable root,VirtualAddress address);
 #ifndef BROOK_STANDALONE_TEST
 // A private test-only root: never attach to a process or switch CR3 to it.
@@ -211,6 +216,8 @@ bool VmmCountRangeLeaves(PageTable pt, uint64_t begin, uint64_t end, uint64_t* c
 // Capacity failure never writes beyond the supplied array or changes leaves.
 bool VmmCollectRangeAddresses(PageTable pt, uint64_t begin, uint64_t end,
                               uint64_t* addresses, uint64_t capacity, uint64_t* count);
+// Retire callbacks capture reference ownership under the page-table lock.
+// Callers release retired references only after required remote shootdown.
 bool VmmDetachRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t capacity,
                     VmmRetireLeaf retire, void* context, uint64_t* count);
 using VmmPrivateLeafQuery = bool (*)(VirtualAddress, uint64_t leaf, void* context);

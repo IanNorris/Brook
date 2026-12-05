@@ -318,6 +318,63 @@ static void ownedRangeRetirement() {
         CHECK(VmmGetPagePid(pt,va+i*pageSize)==old.owner);}
     VmmDestroyUserPageTable(pt);empty();
 }
+static void rangeDetachLocalTlb() {
+    constexpr unsigned dense=64;
+    enum class Scenario { Dense, Sparse, Empty, Inactive, GlobalPages, Pcid };
+    for(auto scenario:{Scenario::Dense,Scenario::Sparse,Scenario::Empty,Scenario::Inactive,
+                       Scenario::GlobalPages,Scenario::Pcid}) {
+        auto pt=table();
+        const unsigned expected=scenario==Scenario::Sparse ? 2 : scenario==Scenario::Empty ? 0 : dense;
+        const auto addressAt=[=](unsigned index) {
+            return va+index*(scenario==Scenario::Sparse ? (1ULL<<30) : pageSize);
+        };
+        const uint64_t end=addressAt(expected>0 ? expected-1 : 0).raw()+pageSize;
+        for(unsigned i=0;i<expected;++i)
+            CHECK(VmmTryMapPage(pt,addressAt(i),PmmAllocPage(),flags)==VmmMapResult::Mapped);
+        struct Outcome {
+            std::vector<PhysicalAddress> retired;
+            std::vector<uint64_t> invalidated;
+        } outcome;
+        outcome.retired.reserve(expected);
+        outcome.invalidated.reserve(expected);
+        auto retire=[](VirtualAddress,VmmOwnedLeaf leaf,void* opaque) {
+            const auto physical=VmmLeafPhysical(leaf.raw);
+            CHECK(PmmGetRefCount(physical)==1 && maps(physical)==1);
+            static_cast<Outcome*>(opaque)->retired.push_back(physical);
+        };
+        auto invalidate=[](uint64_t address,void* opaque) {
+            auto& state=*static_cast<Outcome*>(opaque);
+            CHECK(!state.retired.empty());
+            for(auto physical:state.retired)
+                CHECK(PmmGetRefCount(physical)==1 && maps(physical)==0);
+            state.invalidated.push_back(address);
+        };
+        const auto cr3=scenario==Scenario::Inactive ? 0 : pt.pml4.raw();
+        const uint64_t cr4=scenario==Scenario::GlobalPages ? 1ULL<<7 : scenario==Scenario::Pcid ? 1ULL<<17 : 0;
+        VmmHostConfigureDetachTlb(cr3,cr4,invalidate,&outcome);
+        uint64_t leaves=0;
+        if(expected) {
+            CHECK(!VmmDetachRange(pt,va.raw(),end,expected-1,retire,&outcome,&leaves));
+            CHECK(!leaves && outcome.retired.empty() && outcome.invalidated.empty());
+            CHECK(VmmReadLeaf(pt,addressAt(expected-1)) & VMM_PRESENT);
+        }
+        CHECK(VmmDetachRange(pt,va.raw(),end,expected,retire,&outcome,&leaves));
+        CHECK(leaves==expected && outcome.retired.size()==expected);
+        if(scenario==Scenario::Dense) {
+            CHECK(outcome.invalidated.size()==1 && outcome.invalidated[0]==0);
+        } else {
+            CHECK(outcome.invalidated.size()==expected);
+            for(unsigned i=0;i<expected;++i)CHECK(outcome.invalidated[i]==addressAt(i).raw());
+        }
+        for(unsigned i=0;i<expected;++i) {
+            CHECK(!VmmReadLeaf(pt,addressAt(i)));
+            PmmUnrefPage(outcome.retired[i]);
+        }
+        VmmHostConfigureDetachTlb(0,0,nullptr,nullptr);
+        VmmDestroyUserPageTable(pt);empty();
+    }
+    std::puts("RANGE DETACH LOCAL TLB PASS dense=64/page-invalidations=0/reloads=1/sparse/empty/inactive/PGE/PCID/preflight");
+}
 static void ownedSingleRetirement() {
     auto pt=table();auto page=PmmAllocPage(),other=PmmAllocPage();CHECK(page && other);
     CHECK(VmmTryMapPage(pt,va,page,flags,MemTag::User,1001,false)==VmmMapResult::Mapped);
@@ -965,6 +1022,45 @@ static void rangeLeafOwnership() {
 static int prepareMappingPages(MappingTransaction& operation,const UserMappingRequest&,void*) {
     return operation.PrepareZeroed(MemTag::User,31)?0:-12;
 }
+static void rangeDetachWaitsForAck() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(31);CHECK(space);Process actor{};actor.addressSpace=space;
+    constexpr unsigned count=64;
+    UserMappingRequest request{};
+    request.range=rangeRecord(0,count*pageSize,nullptr);
+    request.hint=va.raw();request.fixed=true;request.length=count*pageSize;
+    request.preparedPages=count;request.prepare=prepareMappingPages;
+    CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(va.raw()));
+    PhysicalAddress originals[count];
+    for(unsigned i=0;i<count;++i) {
+        originals[i]=VmmLeafPhysical(VmmReadLeaf(space->pageTable,va+i*pageSize));
+        CHECK(originals[i]);
+    }
+
+    unsigned localReloads=0;
+    Gate ack;pendingAcknowledgement=&ack;
+    std::thread remover([&]{
+        VmmHostConfigureDetachTlb(space->pageTable.pml4.raw(),0,
+            [](uint64_t address,void* opaque) {
+                CHECK(address==0);
+                ++*static_cast<unsigned*>(opaque);
+            },&localReloads);
+        CHECK(UserMappingRemove(&actor,space,va.raw(),request.length)==0);
+        VmmHostConfigureDetachTlb(0,0,nullptr,nullptr);
+    });
+    ack.wait(1);
+    CHECK(localReloads==1 && userShootdownAddress.load()==0);
+    for(unsigned i=0;i<count;++i) {
+        CHECK(!VmmReadLeaf(space->pageTable,va+i*pageSize));
+        CHECK(PmmGetRefCount(originals[i])==1 && maps(originals[i])==0);
+    }
+    ack.release();remover.join();pendingAcknowledgement=nullptr;
+    for(auto physical:originals)CHECK(!PmmGetRefCount(physical));
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    std::puts("RANGE DETACH RETIREMENT PASS local reload before remote ACK/refs live until ACK");
+}
+
 struct CloneBacking { PhysicalAddress page; unsigned released=0; };
 static void releaseCloneBacking(void* object) {
     auto* backing=static_cast<CloneBacking*>(object);
@@ -3513,9 +3609,9 @@ int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
     kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();
-    accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
+    accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();rangeDetachLocalTlb();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
-    addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeTableEdits();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
+    addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeDetachWaitsForAck();rangeTableEdits();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
     liveMappingClone();forkAdvice();secretMappingLifecycle();sharedMappingClone();borrowedDeviceCachePolicies();failedCloneAcknowledgement();sparseLiveRemap();preparedThreadStack();graphicsBufferMappings();
     fileMappingRegistrations();fileMappingGateOom();addressFileGateScope();sharedFaultPublicationAndUnmap();targetFileInvalidation();targetPrivateRestore();privateRestoreObservedEof();
     targetQuarantineRecovery();pageAccessWithoutUnrelatedGate();pageAccessFastPath();
