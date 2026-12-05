@@ -85,6 +85,12 @@ add_host_test(test_update_payload)
 add_host_test(test_boot_catalog)
 add_host_test(test_install_boot_config)
 target_compile_options(test_install_boot_config PRIVATE -UNDEBUG)
+add_host_test(test_signed_boot_pair
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+target_include_directories(test_signed_boot_pair PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
+target_compile_options(test_signed_boot_pair PRIVATE -UNDEBUG)
+add_test(NAME test_signed_boot_pair_python COMMAND python3 "${BROOK_ROOT}/scripts/test_signed_boot_pair.py")
 add_host_test(test_recovery_guard)
 add_host_test(test_recovery_guard_transaction)
 add_host_test(test_guard_readonly_view "${BROOK_ROOT}/src/kernel/src/guard_readonly_view.cpp")
