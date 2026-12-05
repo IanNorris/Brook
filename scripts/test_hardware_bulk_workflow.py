@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Recovery semantics: a lost reply must never cause a second guest launch."""
-import hashlib,json,subprocess,sys,tempfile,unittest
+import hashlib,io,json,struct,subprocess,sys,tempfile,unittest
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -129,7 +129,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(result['state'],'completed')
     @patch('hardware_bulk_protocol.sys.platform','linux')
     @patch('hardware_bulk_protocol.platform.machine',return_value='x86_64')
-    def test_upload_pacing_socket_option_and_failure(self,_machine):
+    @patch('hardware_bulk_protocol.relay_client.require_direct_permission')
+    def test_upload_pacing_socket_option_and_failure(self,_permission,_machine):
         class Connection:
             def __init__(self,fail=False):self.options=[];self.writes=[];self.fail=fail
             def __enter__(self):return self
@@ -301,6 +302,82 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             BulkRun(self.bridge,self.root/'put').execute('session',self.key,'put',self.source,frame_options={'flags':1})
         self.assertEqual(self.bridge.launches,[])
+    def test_explicit_framez_head_receipt(self):
+        advertised = {'frame_helper_actions': ['framez'], 'framez_head_api': 1}
+        self.bridge.load_session = lambda _: {'auth_mode': 'v3', 'guest_boot_id': 'a'*32, 'host': 'fake'}
+        self.bridge.doctor = lambda _: {
+            'probe_stage': 'verified', 'reachable': True, 'identity_matches': True,
+            'guest': {'completed_frame_copy_api': 1, **advertised}
+        }
+
+        class Wire(io.BytesIO):
+            def recv(self, length):
+                return self.read(length)
+
+            def settimeout(self, _seconds):
+                pass
+
+        raw = bytes((0x11, 0x22, 0x33, 0xff))
+        digest = hashlib.sha256(raw).hexdigest()
+        payload = {'state': 'payload', 'bytes': len(raw), 'sha256': digest,
+                   'width': 1, 'height': 1, 'format': 1, 'info_version': 4,
+                   'request_flags': 8, 'info_flags': 16, 'source_kind': 8, 'head': 1}
+        done = {'state': 'completed', 'transaction_id': 'c'*32, 'action': 'framez',
+                'bytes': len(raw), 'sha256': digest}
+
+        def connect(*_args):
+            self.bridge.result = done
+            self.bridge.done = True
+            return Wire(json.dumps(payload).encode()+b'\n'+struct.pack('<IIB', 4, 4, 0)+raw+
+                        json.dumps(done).encode()+b'\n')
+
+        with patch('hardware_bulk_workflow.receiver_key', return_value=object()), \
+             patch('hardware_bulk_protocol.connect_receiver', connect), \
+             patch('hardware_bulk_protocol.authenticate', lambda connection, *_: connection):
+            success = BulkRun(self.bridge, self.root/'head1').execute('session', self.key, 'framez',
+                request_id='c'*32, frame_options={'head': 1})
+            self.assertEqual(self.bridge.launches[0][1][-1], 'o:8:1:0')
+            self.assertEqual(success['requested_head'], 1)
+            self.assertEqual(success['frame']['head'], 1)
+            self.assertTrue(Path(success['artifact_path']).is_file())
+
+            for name, delta in [
+                ('wrong', {'head': 0}), ('implicit', {'request_flags': 0}),
+                ('missing', {'head': None}), ('boolean', {'head': True}),
+                ('legacy', {'info_version': 3}), ('unproven', {'info_flags': 0}),
+                ('fallback', {'source_kind': 1}),
+            ]:
+                with self.subTest(name=name):
+                    self.bridge.launches.clear()
+                    self.bridge.done = False
+                    original = dict(payload)
+                    payload.update(delta)
+                    with self.assertRaisesRegex(ValueError, 'did not prove pixels'):
+                        BulkRun(self.bridge, self.root/name).execute('session', self.key, 'framez',
+                            request_id='c'*32, frame_options={'head': 1})
+                    self.assertFalse((self.root/name/'artifact.bin').exists())
+                    self.assertFalse((self.root/name/'screenshot.png').exists())
+                    payload.update(original)
+
+    def test_head_validation_and_legacy_refuse_before_job(self):
+        for action, options, crop in [
+            ('frame', {'head': 1}, None), ('framez', {'head': 1}, (0, 0, 1, 1)),
+            ('framez', {'head': 1, 'flags': 1}, None), ('framez', {'head': 2}, None),
+            ('framez', {'head': True}, None), ('framez', {'head': None}, None),
+        ]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                BulkRun(self.bridge, self.root/'head').execute('session', self.key, action,
+                    frame_options=options, crop=crop)
+        with self.assertRaisesRegex(RuntimeError, 'authenticated v3 session'):
+            BulkRun(self.bridge, self.root/'head').execute('session', self.key, 'framez',
+                frame_options={'head': 0})
+        self.bridge.load_session = lambda _: {'auth_mode': 'v3', 'guest_boot_id': 'a'*32, 'host': 'fake'}
+        with patch('hardware_bulk_workflow.receiver_key', return_value=object()), \
+             self.assertRaisesRegex(RuntimeError, 'no matched explicit-head'):
+            BulkRun(self.bridge, self.root/'head').execute('session', self.key, 'framez',
+                frame_options={'head': 0})
+        self.assertEqual(self.bridge.launches, [])
+
     def test_window_crop_is_clipped_and_full_frame_kept(self):
         with patch('hardware_bulk_workflow.download',self.frame_download):
             r=BulkRun(self.bridge,self.root/'frame').execute('session',self.key,'frame',crop=(1,-5,10,10))

@@ -587,7 +587,10 @@ int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,ui
         constexpr uint32_t known = BROOK_DEBUG_FRAME_FLAG_CURSOR | BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER |
                                    BROOK_DEBUG_FRAME_FLAG_WINDOW_CROP;
         const bool window = (request.flags & (BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER | BROOK_DEBUG_FRAME_FLAG_WINDOW_CROP)) != 0;
-        if ((request.flags & ~known) ||
+        if (request.flags & BROOK_DEBUG_FRAME_FLAG_HEAD) {
+            if (request.flags != BROOK_DEBUG_FRAME_FLAG_HEAD || request.window_id >= BROOK_DEBUG_FRAME_HEADS ||
+                request.window_incarnation) return -EINVAL;
+        } else if ((request.flags & ~known) ||
             ((request.flags & BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER) && request.flags != BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER) ||
             (window ? (!request.window_id || !request.window_incarnation) : (request.window_id || request.window_incarnation)))
             return -EINVAL;
@@ -602,7 +605,7 @@ int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,ui
         const auto frame=CompositorDebugFrameStatus(uint32_t(token),owner);
         if(frame.state==DebugFrameState::Expired)return -116;
         BrookDebugFrameInfoV4 info{{{{frame.token,uint32_t(frame.state),frame.width,frame.height,frame.stride,
-            BROOK_DEBUG_FRAME_BGRA8,uint64_t(frame.width)*frame.height*4,frame.tick,frame.epoch},frame.source,0},frame.presentationMode,0},
+            BROOK_DEBUG_FRAME_BGRA8,uint64_t(frame.width)*frame.height*4,frame.tick,frame.epoch},frame.source,0},frame.presentationMode,frame.head},
             frame.plane,frame.planeSurface,frame.planeControl,frame.planeStride,frame.infoFlags,frame.windowId,
             frame.windowScale?frame.windowScale:1,frame.copyUs};
         return CopyToUser(destination,&info,sizeof(info))?0:-EFAULT;

@@ -109,9 +109,17 @@ __attribute__((unused)) static int parse_frame_options(const char* text){
     p+=2;
     if(parse_u64(&p,&flags,':')||parse_u64(&p,&id,':')||parse_u64(&p,&incarnation,0))return -1;
     const uint64_t window_flags = BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER | BROOK_DEBUG_FRAME_FLAG_WINDOW_CROP;
-    if (flags & ~(window_flags | BROOK_DEBUG_FRAME_FLAG_CURSOR) || id > 256) return -1;
-    if ((flags & BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER) && flags != BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER) return -1;
-    if ((flags & window_flags) ? (!id || !incarnation) : (id || incarnation)) return -1;
+    if (flags & BROOK_DEBUG_FRAME_FLAG_HEAD) {
+#if !defined(BROOK_BRIDGE_V3)
+        return -1;
+#else
+        if (flags != BROOK_DEBUG_FRAME_FLAG_HEAD || id >= BROOK_DEBUG_FRAME_HEADS || incarnation) return -1;
+#endif
+    } else {
+        if (flags & ~(window_flags | BROOK_DEBUG_FRAME_FLAG_CURSOR) || id > 256) return -1;
+        if ((flags & BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER) && flags != BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER) return -1;
+        if ((flags & window_flags) ? (!id || !incarnation) : (id || incarnation)) return -1;
+    }
     frame_request.flags=(uint32_t)flags;frame_request.window_id=(uint32_t)id;frame_request.window_incarnation=incarnation;
     frame_options=1;return 0;
 }
@@ -140,6 +148,10 @@ static int capture(uint8_t** output,uint64_t* bytes,struct BrookDebugFrameInfo* 
     else if(!syscall(BROOK_SYS_DEBUG_FRAME,5L,token,(long)&frame_info.v3,(long)sizeof(frame_info.v3),0L,0L))frame_info_version=3;
     else if(!syscall(BROOK_SYS_DEBUG_FRAME,4L,token,(long)&frame_info.v3.v2,(long)sizeof(frame_info.v3.v2),0L,0L))frame_info_version=2;
     if(frame_info_version && memcmp(&frame_info.v3.v2.frame,info,sizeof(*info)))goto done;
+    if ((frame_request.flags & BROOK_DEBUG_FRAME_FLAG_HEAD) &&
+        (frame_info_version != 4 || !(frame_info.flags & BROOK_DEBUG_FRAME_INFO_HEAD) ||
+         frame_info.v3.v2.source != BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED ||
+         frame_info.v3.reserved != frame_request.window_id)) goto done;
     *output=data;*bytes=info->bytes;data=NULL;result=0;
 done:
     free(data);if(syscall(BROOK_SYS_DEBUG_FRAME,3L,token,0L,0L,0L,0L)&&!result){free(*output);*output=NULL;result=-1;}
@@ -286,6 +298,8 @@ static int serve(int client,int directory,const char* key,const char* boot,const
             used+=snprintf(text+used,sizeof(text)-(size_t)used,",\"info_version\":%u,\"request_flags\":%u,\"source_kind\":%u,\"presentation_mode\":%u,\"plane\":%u,\"plane_surface\":%u,\"plane_control\":%u,\"plane_stride\":%u,\"info_flags\":%u,\"window_id\":%u,\"window_scale\":%u,\"copy_us\":%u",
                 frame_info_version,frame_request.flags,frame_info_version>=2?v->v3.v2.source:0,frame_info_version>=3?v->v3.presentation_mode:0,
                 v->plane,v->plane_surface,v->plane_control,v->plane_stride,v->flags,v->window_id,frame_info_version>=4?v->window_scale:1,v->copy_us);
+            if ((v->flags & BROOK_DEBUG_FRAME_INFO_HEAD) && used>0 && (size_t)used<sizeof(text))
+                used+=snprintf(text+used,sizeof(text)-(size_t)used,",\"head\":%u",v->v3.reserved);
         }
         if(used<=0 || (size_t)used+2>sizeof(text)){result=25;goto done;}
         strcpy(text+used,"}\n");
@@ -369,6 +383,7 @@ int main(int argc,char** argv){
 #endif
     int frame=!strcmp(argv[3],"frame")||!strcmp(argv[3],"framez");
     if(!valid || (get?(argc!=5||!valid_id(argv[4])):frame?(argc==5&&parse_frame_options(argv[4])):argc!=4))return 2;
+    if ((frame_request.flags & BROOK_DEBUG_FRAME_FLAG_HEAD) && strcmp(argv[3],"framez")) return 2;
 #endif
     const char *root=BULK_ROOT,*keypath="/etc/hardware-update-key";unsigned port=1236;
 #if defined(BROOK_BULK_INSTALL_MEDIA) || defined(BROOK_BULK_USB_PROFILE)

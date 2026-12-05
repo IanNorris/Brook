@@ -27,6 +27,13 @@ int main()
     history.Completed(0,42,110,7,7,0);
     history.Completed(1,42,115,7,7,0);
     assert(history.Newest(3,7,0)==1);
+    // A queued image may have a newer stamp than the displayed front.
+    assert(history.Front(0,3,42,7,0)==0);
+    assert(history.Front(0,3,43,7,0)==-1);
+    assert(history.Front(0,3,42,8,0)==-1);
+    assert(history.Front(0,3,42,7,1)==-1);
+    assert(history.Front(-1,3,42,7,0)==-1);
+    assert(history.Front(3,3,42,7,0)==-1);
     assert(history.slots[1].tick==115 && history.slots[1].epoch==42);
     assert(history.Newest(3,8,0)==-1);
     assert(history.Newest(3,7,1)==-1);

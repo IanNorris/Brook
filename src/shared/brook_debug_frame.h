@@ -40,13 +40,18 @@ struct BrookDebugFrameInfoV3 {
  * CURSOR and WINDOW_BUFFER cannot be combined. WINDOW_CROP binds a screen
  * lease to a window's identity without copying its private buffer. Both modes
  * refuse capture-excluded windows with EACCES.
+ * HEAD selects one existing NVIDIA display head. Put the 0-based head number
+ * in window_id, leave window_incarnation zero, and set no other flag.
+ * V4 returns the copied head in v3.reserved when INFO_HEAD is set.
  * Op 7 fills BrookDebugFrameInfoV4 (exact length) for the same token.
  * Sources 4..7 extend the V2 source field: on Dell builds full-screen
  * captures read the surface primary plane A is fetching (DSPASURFLIVE), so
  * a renderer image, kernel flip buffer or direct client buffer replaces
  * the GOP framebuffer whenever it is the one on the panel. */
 enum { BROOK_DEBUG_FRAME_REQUEST=6, BROOK_DEBUG_FRAME_INFO_V4=7 };
-enum { BROOK_DEBUG_FRAME_FLAG_CURSOR=1, BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER=2, BROOK_DEBUG_FRAME_FLAG_WINDOW_CROP=4 };
+enum { BROOK_DEBUG_FRAME_FLAG_CURSOR=1, BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER=2,
+       BROOK_DEBUG_FRAME_FLAG_WINDOW_CROP=4, BROOK_DEBUG_FRAME_FLAG_HEAD=8,
+       BROOK_DEBUG_FRAME_HEADS=2 };
 struct BrookDebugFrameRequest {
     uint32_t flags,window_id;
     uint64_t window_incarnation;
@@ -60,7 +65,8 @@ enum { BROOK_DEBUG_FRAME_SOURCE_FLIP=4, BROOK_DEBUG_FRAME_SOURCE_ZERO_COPY=5,
 enum { BROOK_DEBUG_FRAME_PLANE_UNREAD=0, BROOK_DEBUG_FRAME_PLANE_GOP=1, BROOK_DEBUG_FRAME_PLANE_FLIP=2,
        BROOK_DEBUG_FRAME_PLANE_ZERO_COPY=3, BROOK_DEBUG_FRAME_PLANE_CLIENT=4, BROOK_DEBUG_FRAME_PLANE_UNKNOWN=5 };
 enum { BROOK_DEBUG_FRAME_INFO_CURSOR_COMPOSITED=1, BROOK_DEBUG_FRAME_INFO_DETILED=2,
-       BROOK_DEBUG_FRAME_INFO_CURSOR_PLANE_VISIBLE=4, BROOK_DEBUG_FRAME_INFO_SWAPPED_RB=8 };
+       BROOK_DEBUG_FRAME_INFO_CURSOR_PLANE_VISIBLE=4, BROOK_DEBUG_FRAME_INFO_SWAPPED_RB=8,
+       BROOK_DEBUG_FRAME_INFO_HEAD=16 };
 struct BrookDebugFrameInfoV4 {
     struct BrookDebugFrameInfoV3 v3;
     uint32_t plane,plane_surface,plane_control,plane_stride;

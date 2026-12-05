@@ -89,7 +89,7 @@ struct NvGlassCaptureView {
 // Probe metadata with no pixels, then copy the exact retained slot via CE.
 // A detached head is never ticked, retrained or rearmed by capture.
 NvGlassCaptureResult NvGlassReadRetained(uint32_t head, NvGlassCaptureView& view,
-                                        uint32_t* pixels = nullptr);
+                                        uint32_t* pixels = nullptr, bool exactHead = false);
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);

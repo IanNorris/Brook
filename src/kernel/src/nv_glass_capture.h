@@ -45,6 +45,12 @@ struct NvGlassCaptureHistory {
         if (session != currentSession || protection || !epoch || serial == ~uint64_t{0}) return;
         slots[slot] = {++serial, epoch, tick, session};
     }
+    int8_t Front(int8_t slot, unsigned count, uint64_t epoch,
+                 uint64_t session, uint64_t protection) const {
+        if (count > Slots || slot < 0 || unsigned(slot) >= count) return -1;
+        const auto& stamp = slots[slot];
+        return stamp.epoch == epoch && stamp.Eligible(session, protection) ? slot : -1;
+    }
     int8_t Newest(unsigned count, uint64_t session, uint64_t protection) const {
         if (count > Slots) return -1;
         int8_t chosen = -1;

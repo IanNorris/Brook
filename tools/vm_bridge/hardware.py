@@ -266,7 +266,8 @@ class Hardware:
     def doctor(self,session,**_):
         data=self.load_session(session)
         caps={'qmp':False,'host_desktop':False,'pause':False,'force_stop':False,'registers':False,
-              'raw_memory':False,'frame_capture':False,'frame_helper_actions':[],'panic_transport':False,'raw_input':False}
+              'raw_memory':False,'frame_capture':False,'frame_helper_actions':[],'framez_head_capture':False,
+              'panic_transport':False,'raw_input':False}
         result={'session':session,'transport':'guest_tcp','guest_boot_id':data['guest_boot_id'],'capabilities':caps,
                 'reachable':None,'identity_matches':None,'probe_stage':'local_lock','completed_frames':0}
         def progress(stage,frames):
@@ -302,6 +303,8 @@ class Hardware:
                 completed_frame_copy=hardware.get('completed_frame_copy_api')==1,
                 binary_transfer=hardware.get('bulk_helper_api')==1,
                 frame_capture=bool(frame_actions),frame_helper_actions=list(frame_actions),
+                framez_head_capture='framez' in frame_actions and data.get('auth_mode')=='v3' and
+                    hardware.get('framez_head_api')==1 and hardware.get('recovery_only') is not True,
                 binary_transfer_limits=({'file_bytes_max':1024**3,'guest_timeout_s':600,'storage':'current_boot_ram',
                     'capture_chunk_bytes_max':65536,'capture_lease_s':30,'capture_width_max':4096,'capture_height_max':2160}
                     if hardware.get('bulk_helper_api')==1 else None),
@@ -445,7 +448,7 @@ class Hardware:
     @tracked("Transfer guest data")
     @agent_presence.operation('Transfer data')
     def transfer(self,session,request_id,action,key_file,output,source=None,artifact_id=None,port=1236,keep_raw=False,
-                 window=None,window_area='frame',cursor=False,**_):
+                 window=None,window_area='frame',cursor=False,head=None,**_):
         # Payloads never pass through the MCP serializer. One job identity,
         # binary socket, verified artifact, metadata-only result.
         from hardware_bulk_workflow import BulkRun,FRAME_CURSOR,FRAME_WINDOW_BUFFER,FRAME_WINDOW_CROP
@@ -456,7 +459,10 @@ class Hardware:
             raise ValueError('window, window_area and cursor apply to action frame only')
         if window is None and window_area!='frame':raise ValueError('window_area requires window')
         if cursor and window_area=='buffer':raise ValueError('cursor requires a screen capture')
-        options=None;row=None;rect=None
+        if head is not None and (action != 'framez' or window is not None or cursor or window_area != 'frame'):
+            raise ValueError('head requires framez with no window or cursor options')
+        options={'head':head} if head is not None else None
+        row=None;rect=None
         if window is not None:
             self.ui.validate_reference(window)
             # Window geometry comes from one snapshot taken just before the

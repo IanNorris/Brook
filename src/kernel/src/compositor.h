@@ -188,7 +188,7 @@ struct DebugFrameSnapshot {
     uint32_t source,presentationMode;
     uint64_t overlayGeneration; // overlay captures: content generation (pointer excluded)
     // BROOK_DEBUG_FRAME_PLANE_* and INFO_* (brook_debug_frame.h).
-    uint32_t plane,planeSurface,planeControl,planeStride,infoFlags,windowId,windowScale,copyUs;
+    uint32_t plane,planeSurface,planeControl,planeStride,infoFlags,windowId,windowScale,copyUs,head;
 };
 // An overlay request with overlayCursor=false omits the pointer image.
 // The screenshot overlay's debug command ("bridge snip ..."); false: not one.

@@ -523,6 +523,7 @@ static uint64_t g_debugFrameSessionEpoch;
 static bool g_debugFrameOverlay=false;
 static bool g_debugFrameOverlayCursor=true;
 static uint32_t g_debugFrameFlags; // BROOK_DEBUG_FRAME_FLAG_* of the pending root capture
+static uint32_t g_debugFrameRequestedHead;
 static bool g_debugFrameWindowFill; // a window-buffer lease is being filled outside the lock
 static DesktopOverlayBands g_debugOverlayBands{};
 static BrookDesktopOverlaySurfaces g_debugOverlaySurfaces{};
@@ -570,6 +571,11 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     }
     g_debugFrame={};g_debugOverlayBands={};g_debugOverlaySurfaces={};g_debugFrame.token=++g_debugFrameNextToken;
     g_debugFrameOwner=owner;
+    g_debugFrameRequestedHead=0;
+    if (flags & BROOK_DEBUG_FRAME_FLAG_HEAD) {
+        g_debugFrameRequestedHead=windowId;
+        windowId=0;
+    }
     g_debugFrameWindowId=windowId;
     g_debugFrameWindowIncarnation=windowIncarnation;
     g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
@@ -599,6 +605,16 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
                                                       uint64_t windowIncarnation,int* error)
 {
     if(error)*error=0;
+    if (flags & BROOK_DEBUG_FRAME_FLAG_HEAD) {
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        if (flags == BROOK_DEBUG_FRAME_FLAG_HEAD && windowId < BROOK_DEBUG_FRAME_HEADS && !windowIncarnation)
+            return CompositorRequestDebugFrame(owner, false, false, flags, windowId);
+        if (error) *error = -22;
+#else
+        if (error) *error = -95;
+#endif
+        return {};
+    }
     if(SessionLocked() && windowId){if(error)*error=-13;return {};}
     if (!(flags & BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER)) {
         const int result = windowId ? WmCheckWindowCapture(windowId, windowIncarnation) : 0;
@@ -767,8 +783,10 @@ static void ApplyFramePrivacy(uint32_t* destination,uint32_t width,uint32_t heig
 // direct scanout to stop; only the existing live/composed fallback does.
 static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
 {
+    const bool explicitHead=(g_debugFrameFlags & BROOK_DEBUG_FRAME_FLAG_HEAD)!=0;
+    const uint32_t head=explicitHead ? g_debugFrameRequestedHead : 0;
     NvGlassCaptureView retained{};
-    auto result=NvGlassReadRetained(0,retained);
+    auto result=NvGlassReadRetained(head,retained,nullptr,explicitHead);
     if (result==NvGlassCaptureResult::Busy) return true;
     if (result==NvGlassCaptureResult::Ready) {
         if (!EnsureDebugFrameBufferLocked(uint64_t(retained.width)*retained.height*4)) {
@@ -777,7 +795,7 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
         }
         auto* destination=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
         g_debugFrameCleanAddress=0;
-        result=NvGlassReadRetained(0,retained,destination);
+        result=NvGlassReadRetained(head,retained,destination,explicitHead);
         if (result==NvGlassCaptureResult::Ready) {
             if (SessionLocked() || g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
                 WmCaptureProtectionEpoch()) return true;
@@ -788,6 +806,10 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
             g_debugFrame.tick=retained.tick;
             g_debugFrame.epoch=retained.epoch;
             g_debugFrame.source=BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED;
+            if (explicitHead) {
+                g_debugFrame.head=head;
+                g_debugFrame.infoFlags=BROOK_DEBUG_FRAME_INFO_HEAD;
+            }
             g_debugFrame.presentationMode=BROOK_DEBUG_FRAME_PRESENT_NONE;
             g_debugFrame.plane=BROOK_DEBUG_FRAME_PLANE_UNREAD;
             g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
@@ -796,6 +818,10 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
             return true;
         }
         if (result==NvGlassCaptureResult::Busy) return true;
+    }
+    if (explicitHead) {
+        g_debugFrame.state=DebugFrameState::Failed;
+        return true;
     }
     if (result==NvGlassCaptureResult::Live && allowLiveFallback)
         __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
@@ -825,6 +851,11 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
     if (!softwareFrame && !protectedScene && !g_debugFrameWindowId &&
         TryCaptureNvFrameLocked(true,!presented.pixels)) return;
 #endif
+    if (g_debugFrameFlags & BROOK_DEBUG_FRAME_FLAG_HEAD) {
+        // An explicit head may use only the exact NVIDIA copy.
+        if (protectedScene) g_debugFrame.state=DebugFrameState::Failed;
+        return;
+    }
     if (!presented.pixels) return;
     static CapturePrivacy softwarePrivacy;
     softwarePrivacy.count = protectedScene && captureScene ? WmGetCaptureMasks(softwarePrivacy.masks) : 0;

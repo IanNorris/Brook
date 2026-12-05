@@ -218,6 +218,8 @@ def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=F
         if subprocess.check_output(['mtype', '-i', initrd, '::/BOOT/' + name]) != binary.read_bytes():
             raise SystemExit(name + ' readback mismatch')
         digests[name] = sha(binary)
+    # Advertise the capability only for a set shipping the matched receiver.
+    fat_write(initrd, 'ETC/hardware-framez-head', b'1\n')
     return digests
 
 

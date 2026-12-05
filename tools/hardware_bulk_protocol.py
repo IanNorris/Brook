@@ -89,7 +89,22 @@ def upload(host,port,key,boot,transaction,path,finalize=True,*,max_bytes=LIMIT,t
             if (completed.get('state'),completed.get('transaction_id'),completed.get('action'),completed.get('bytes'),completed.get('sha256'))!=('completed',transaction,'put',sent,digest.hex()):raise ValueError('Final receipt mismatch')
             return completed
 
-def download(host,port,key,boot,transaction,path,action='get',*,max_bytes=LIMIT,timeout=60,broker=None):
+def valid_frame_head(head):
+    return type(head) is int and head in (0, 1)
+
+
+def require_frame_head(meta, head):
+    flags = meta.get('info_flags')
+    observed = meta.get('head')
+    if (meta.get('info_version') != 4 or meta.get('source_kind') != 8 or
+        meta.get('request_flags') != 8 or type(flags) is not int or not flags & 16 or
+        not valid_frame_head(observed) or observed != head):
+        raise ValueError('Guest did not prove pixels from the requested NVIDIA head')
+
+
+def download(host,port,key,boot,transaction,path,action='get',*,max_bytes=LIMIT,timeout=60,broker=None,expected_head=None):
+    if expected_head is not None and (action != 'framez' or not valid_frame_head(expected_head) or isinstance(key,str)):
+        raise ValueError('A valid head requires authenticated v3 framez')
     if action not in ('get','frame','getz','framez'):raise ValueError('Invalid download action')
     path=Path(path).absolute();partial=path.with_name(path.name+'.part')
     # Exclusive temporary creation; final no-replace publication occurs only
@@ -105,6 +120,8 @@ def download(host,port,key,boot,transaction,path,action='get',*,max_bytes=LIMIT,
             if action in ('frame','framez'):
                 w,h=meta.get('width'),meta.get('height')
                 if isinstance(w,bool) or isinstance(h,bool) or not isinstance(w,int) or not isinstance(h,int) or not 0<w<=4096 or not 0<h<=2160 or meta.get('format')!=1 or count!=w*h*4:raise ValueError('Invalid frame geometry')
+            if expected_head is not None:
+                require_frame_head(meta, expected_head)
             remaining=count;hasher=hashlib.sha256()
             while remaining:
                 if action in ('getz','framez'):

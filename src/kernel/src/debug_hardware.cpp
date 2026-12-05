@@ -560,6 +560,9 @@ void DesktopCaps(Reply& r){
     if (frame) r.text("\"frame\"");
     if (framez) r.text(frame ? ",\"framez\"" : "\"framez\"");
     r.text("],\"panic_transport\":false,\"raw_frame_transfer\":");r.text(frame?"true":"false");
+#if defined(BROOK_NV_DISPLAY) && defined(BROOK_BRIDGE_V3)
+    if (rtxReceiver && framez && present("/etc/hardware-framez-head")) r.text(",\"framez_head_api\":1");
+#endif
 }
 #endif
 const char* I2cProbeResult(DellI2cIdResult result) {

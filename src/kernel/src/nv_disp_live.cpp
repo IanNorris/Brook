@@ -2301,7 +2301,7 @@ bool ReadGlassSlotLocked(NvAuxLock* lock, bool unlock, uint32_t* pixels, uint32_
     return true;
 }
 
-NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,uint32_t* pixels)
+NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,uint32_t* pixels,bool exactHead)
 {
     if(head>=NvGlassHeads)return NvGlassCaptureResult::Missing;
     NvAuxLock* lock=NvAuxSharedLock();
@@ -2314,6 +2314,7 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
         const bool live=p.active && g_driver.Live(head) && linked && !g_dpReconnect[head].paused &&
             !(NvGlassBlankedHeadMask()&(1u<<head)) && NvAuxSinkDetect(kDpWatchRoutes[head].aux)!=0;
         ReapGlassCaptureLocked();
+        if (exactHead && !live) return NvGlassCaptureResult::Missing;
         if(g_glassCaptureSlot>=0 || g_ceStopPending)return NvGlassCaptureResult::Busy;
         if(!g_ceReadback.Available() || !p.width || p.width>4096 || !p.height || p.height>2160 ||
            p.pitchPx<p.width || SessionLocked())
@@ -2353,10 +2354,14 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
                 return NvGlassCaptureResult::Ready;
             }
         }
-        if (live) return NvGlassCaptureResult::Live;
+        if (live && !exactHead) return NvGlassCaptureResult::Live;
         if (pixels && view.direct) return NvGlassCaptureResult::Busy;
-        const int8_t slot=p.capture.Newest(p.nbuf,session,WmCaptureProtectionEpoch());
-        if(slot<0)return NvGlassCaptureResult::Missing;
+        const uint64_t protection=WmCaptureProtectionEpoch();
+        const int8_t slot=exactHead ?
+            p.capture.Front(front,p.nbuf,front>=0 && front<int8_t(p.nbuf) ? p.glassEpoch[front] : 0,
+                            session,protection) :
+            p.capture.Newest(p.nbuf,session,protection);
+        if (slot<0) return exactHead && !protection ? NvGlassCaptureResult::Busy : NvGlassCaptureResult::Missing;
         const auto stamp=p.capture.slots[slot];
         if(!pixels) {
             view={p.width,p.height,stamp.order,stamp.epoch,stamp.tick};

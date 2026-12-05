@@ -1016,6 +1016,8 @@ def register(name,fn,description,props=None,required=None,readonly=False):
                     "annotations":{"readOnlyHint":readonly,"destructiveHint":not readonly,"openWorldHint":False}})
 hardware=Hardware()
 register("hw_transfer",hardware.transfer,"Transfer a staged file or a completed desktop screenshot (frame.source and frame.scanout identify live or retained pixels) over the authenticated binary socket; optional window crop; returns local paths/metadata only, never base64; frame and framez return PNG by default; frame selects the installed desktop receiver; inspect the same hw_job after uncertain delivery",{**SESSION,"request_id":STR,"action":{"type":"string","enum":["put","get","frame","framez"]},"key_file":STR,"output":STR,"source":STR,"artifact_id":STR,"port":INT,"keep_raw":{"type":"boolean"},
+    "head":{"type":"integer","enum":[0,1],
+            "description":"framez only: require a completed capture from this active NVIDIA head. Cannot be combined with window or cursor options."},
     "window":{**schema({"window_id":INT,"incarnation":STR,"session_generation":STR,"guest_boot_id":STR},["window_id","incarnation","session_generation","guest_boot_id"]),
               "description":"frame or framez: exact reference from hw_windows; crops the screen capture to that window (screenshot.png keeps the full frame)"},
     "window_area":{"type":"string","enum":["frame","client","buffer"],"default":"frame",

@@ -5,7 +5,7 @@ from pathlib import Path
 from hardware_update_workflow import UpdateRun
 from binary_bridge import receiver_key
 import relay_client
-from hardware_bulk_protocol import identifier,upload,download,disk_download,frame_png,validate_pacing,LIMIT
+from hardware_bulk_protocol import identifier,upload,download,disk_download,frame_png,validate_pacing,valid_frame_head,LIMIT
 
 # Debug-frame provenance (src/shared/brook_debug_frame.h) in bridge terms.
 FRAME_SOURCES={1:'cpu-backbuffer',2:'gpu-present',3:'legacy-gpu',4:'gpu-present',5:'gpu-present',6:'direct-client',7:'window-buffer',8:'nv-retained'}
@@ -129,6 +129,10 @@ def describe_frame(payload):
 
 def frame_option_argument(options):
     if options is None:return None
+    if 'head' in options:
+        if set(options) != {'head'} or not valid_frame_head(options['head']):
+            raise ValueError('head must be 0 or 1 and cannot be combined with other frame options')
+        return f"o:8:{options['head']}:0"
     flags,window_id,incarnation=options.get('flags',0),options.get('window_id',0),options.get('incarnation',0)
     for value in (flags,window_id,incarnation):
         if isinstance(value,bool) or not isinstance(value,int) or value<0:raise ValueError('Invalid frame options')
@@ -222,8 +226,13 @@ class BulkRun(UpdateRun):
         if artifact_id:identifier(artifact_id)
         if (frame_options is not None or crop is not None) and action not in ('frame','framez'):raise ValueError('Frame options are only for frame capture')
         option_argument=frame_option_argument(frame_options)
+        head=None if frame_options is None else frame_options.get('head')
+        if head is not None and (action != 'framez' or crop is not None):
+            raise ValueError('head requires framez without a crop')
         tx=identifier(request_id) if request_id is not None else uuid.uuid4().hex
         data=self.bridge.load_session(session);boot=data['guest_boot_id']
+        if head is not None and data.get('auth_mode') != 'v3':
+            raise RuntimeError('Explicit-head framez requires an authenticated v3 session')
         key=receiver_key(data,key_file)
         doctor=self.bridge.doctor(session)
         if doctor.get('probe_stage')!='verified' or not doctor.get('reachable') or not doctor.get('identity_matches'):raise RuntimeError('Pinned guest boot probe is incomplete or not reachable/matching')
@@ -231,6 +240,9 @@ class BulkRun(UpdateRun):
         requested_action = action
         if action in ('frame','framez'):
             action = select_frame_action(action, hardware, data.get('machine'))
+            if head is not None and (hardware.get('framez_head_api') != 1 or
+                                     'framez' not in frame_helper_actions(hardware, data.get('machine'))):
+                raise RuntimeError('Guest has no matched explicit-head framez receiver')
         elif hardware.get('bulk_helper_api') != 1:
             raise RuntimeError('Guest has no opted-in binary helper; update its image first')
         if source:
@@ -239,6 +251,8 @@ class BulkRun(UpdateRun):
         self.output.mkdir(parents=True,exist_ok=False,mode=0o700)
         self.save(state='prepared',session=session,guest_boot_id=boot,transaction_id=tx,action=action,requested_action=requested_action,
             source=str(source) if source else None,artifact_id=artifact_id,pace_bytes_per_second=pace_bytes_per_second)
+        if head is not None:
+            self.save(requested_head=head)
         if guest_file is not None:
             self.save(guest_file=guest_file, guest_artifact_path=f'{TRANSFER_ROOT}/{artifact_id}.bin')
         try:
@@ -249,6 +263,8 @@ class BulkRun(UpdateRun):
             self.bridge.guest_run(session,tx,args,cwd='/tmp',uid=0,wait_s=2)
             try:listening=self.wait_job(session,tx,lambda r:'HWBULK_LISTENING' in r.get('stdout',{}).get('text',''))
             except RuntimeError as error:
+                if head is not None:
+                    raise RuntimeError('Guest helper refused explicit-head framez: '+str(error)) from error
                 if option_argument:
                     raise RuntimeError('Guest helper refused frame options (window_area=buffer/cursor need a pair built '
                                        'from work/hw-capture or later): '+str(error)) from error
@@ -264,7 +280,10 @@ class BulkRun(UpdateRun):
                 def event(name,details):
                     self.save(state='disk_'+name,**({'artifact_path':details['artifact_path']} if 'artifact_path' in details else {}),**{'disk_'+name:details})
                 result=disk_download(data['host'],port,key,boot,tx,self.output/'disk.img',disk_identity,max_bytes,event,**transport)
-            else:result=download(data['host'],port,key,boot,tx,self.output/'artifact.bin',action,**transport)
+            else:
+                if head is not None:
+                    transport['expected_head']=head
+                result=download(data['host'],port,key,boot,tx,self.output/'artifact.bin',action,**transport)
             self.save(state='binary_reply',transfer=result,binary_phase_s=self.clock()-binary_start)
             job=self.wait_job(session,tx,lambda r:r.get('state')=='completed')
             self.save(job=job)
