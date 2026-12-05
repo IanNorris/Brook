@@ -65,6 +65,12 @@ brook::WmDebugWindow window{};bool visible=false;
 void step(){try{brook::Worker(nullptr);}catch(Yield&){} }
 void command(const char* id,const char* verb,const char* expected,int expectedError=0,
              decltype(&brook::ShutdownCommand) dispatch=brook::ShutdownCommand){char state[24];int error=123;dispatch(id,verb,state,&error);if(strcmp(state,expected)||error!=expectedError)std::fprintf(stderr,"power test %s: expected %s/%d got %s/%d\n",verb,expected,expectedError,state,error);assert(!strcmp(state,expected));assert(error==expectedError);}
+void BridgeCommand(const char* id,const char* verb,char state[24],int* error) {
+    brook::ShutdownBridgeCommand(id,verb,state,error);
+}
+void AuthenticatedBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
+    brook::ShutdownBridgeCommand(id,verb,state,error,true);
+}
 const char* id="11111111111111111111111111111111";
 const char* second="22222222222222222222222222222222";
 }
@@ -540,7 +546,7 @@ void TestOriginPolicy() {
 
     // The same blocker on a bridge (agent/trial tool) restart: force closed after 15 s.
     const char* remote="12121212121212121212121212121212";
-    x11();command(remote,"restart","closing",0,ShutdownBridgeCommand);
+    x11();command(remote,"restart","closing",0,BridgeCommand);
     {const auto info=ShutdownRequestOrigin(remote);assert(info.origin==ShutdownOrigin::Bridge&&info.autoForceSeconds==15);}
     ShutdownCompositorPoll();step();Show(remote,"windows","force close in 15 s");
     tick+=CloseForceDefaultMs;ShutdownCompositorPoll();step();
@@ -601,14 +607,14 @@ static void TestRestartPromptCoordinator() {
     const char* rejected="baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const char* accepted="bbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const char* timeout="bbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    command(rejected,"restart_boot","prompting",0,ShutdownBridgeCommand);
+    command(rejected,"restart_boot","prompting",0,BridgeCommand);
     const auto first=ShutdownRestartPromptStatus(rejected);
     assert(first.remainingSeconds==2&&first.reason==RestartReason::BootUpdate);
     assert(launched&&jobsAllowed&&ShutdownLaunchAllowed());
     ShutdownRestartPromptChoose(first.token,false);
     command(rejected,"power_status","rejected");
     assert(ShutdownRestartPromptStatus().pending&&launched&&jobsAllowed);
-    command(accepted,"restart_boot","prompting",0,ShutdownBridgeCommand);
+    command(accepted,"restart_boot","prompting",0,BridgeCommand);
     ShutdownRestartPromptChoose(first.token,true); // stale click
     command(accepted,"power_status","prompting");
     ShutdownRestartPromptChoose(ShutdownRestartPromptStatus(accepted).token,true);
@@ -617,7 +623,7 @@ static void TestRestartPromptCoordinator() {
     assert(!launched&&!jobsAllowed&&ShutdownRestartPromptStatus(accepted).automatic);
     command(accepted,"cancel","closing");
     step();
-    command(timeout,"restart","prompting",0,ShutdownBridgeCommand);
+    command(timeout,"restart","prompting",0,BridgeCommand);
     tick+=2000;
     step();
     command(timeout,"power_status","closing");
@@ -627,13 +633,13 @@ static void TestRestartPromptCoordinator() {
 
     restartPending=RestartReason::None;
     const char* agent="b1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    command(agent,"restart","prompting",0,ShutdownBridgeCommand);
+    command(agent,"restart","prompting",0,BridgeCommand);
     ShutdownRestartPromptChoose(ShutdownRestartPromptStatus(agent).token,false);
     command(agent,"power_status","rejected");
     assert(!ShutdownRestartPromptStatus().pending);
     const char* cancelled="b2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    command(cancelled,"restart","prompting",0,ShutdownBridgeCommand);
-    command(cancelled,"cancel","rejected",0,ShutdownBridgeCommand);
+    command(cancelled,"restart","prompting",0,BridgeCommand);
+    command(cancelled,"cancel","rejected",0,BridgeCommand);
     assert(!ShutdownRestartPromptStatus().pending);
 
     // The confirmed launcher, kconsole reboot, VMware GuestRPC and guarded
@@ -653,7 +659,7 @@ static void TestRestartPromptCoordinator() {
     step();
 
     const char* software="b4aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    command(software,"restart_software","closing",0,ShutdownBridgeCommand);
+    command(software,"restart_software","closing",0,BridgeCommand);
     assert(ShutdownRestartPromptStatus(software).decision==RestartDecision::Bypassed);
     assert(ShutdownRestartPromptStatus().pending);
     command(software,"cancel","closing");
@@ -691,6 +697,81 @@ static void TestPowerMenuTrial() {
         assert(lastRestart && trialArms==unsigned(keep) && trialWithdrawals==unsigned(keep));
     }
     trialBoot=false;
+}
+
+static void TestAuthenticatedForceRestart()
+{
+    auto freshBoot=[] {
+        current=-1;irreversible=false;acRecovery={};
+        powerRestart=true;powerOff=true;cleanup={};births=0;gate=false;
+        jobsBusy=false;dispatching=false;visible=false;censusCount=0;
+        canFreeze=true;writebackStopped=false;syncError=0;finalError=0;directFinalError=0;
+        closeForceMs=CloseForceDefaultMs;
+    };
+    freshBoot();
+    promptDesktop=true;
+    trialBoot=true;
+    const auto before=powerWrites, beforeSync=syncs, beforeFinal=finalCalls;
+    const auto beforeTrialArms=trialArms, beforeTrialWithdrawals=trialWithdrawals;
+    const char* forced="c1d1c1d1c1d1c1d1c1d1c1d1c1d1c1d1";
+    command(forced,"restart_force","closing",0,AuthenticatedBridgeCommand);
+    const auto forcedStatus=ShutdownRestartPromptStatus(forced);
+    assert(forcedStatus.automatic && forcedStatus.decision==RestartDecision::Bypassed);
+    assert(!forcedStatus.trialChoice && !operations[current].forced);
+    App(0,70,"application");censusCount=1;
+    ShutdownCompositorPoll();step();
+    assert(powerWrites==before && syncs==beforeSync);
+    censusCount=0;
+    cleanup.activeFinalizers=1;
+    for(unsigned i=0;i<5;++i)step();
+    command(forced,"power_status","cleanup");
+    assert(powerWrites==before && syncs==beforeSync);
+    cleanup.activeFinalizers=0;
+    step();
+    command(forced,"power_status","ready");
+    assert(powerWrites==before && syncs==beforeSync+1 && finalCalls==beforeFinal+1);
+    assert(!operations[current].commit);
+    terminalSleeps=true;step();terminalSleeps=false;
+    assert(powerWrites==before+1 && lastRestart);
+    assert(trialArms==beforeTrialArms && trialWithdrawals==beforeTrialWithdrawals);
+    trialBoot=false;
+
+    freshBoot();
+    const char* failed="c2d2c2d2c2d2c2d2c2d2c2d2c2d2c2d2";
+    finalError=-5;
+    command(failed,"restart_force","closing",0,AuthenticatedBridgeCommand);
+    ShutdownCompositorPoll();
+    for(unsigned i=0;i<5;++i)step();
+    command(failed,"power_status","failed",-5);
+    assert(powerWrites==before+1);
+
+    // A normal headless bridge restart, a legacy forced restart, and a
+    // lifecycle forced restart still stop at Ready pending explicit commit.
+    struct ExplicitCommitCase {
+        const char* request;
+        const char* verb;
+        decltype(&brook::ShutdownCommand) dispatch;
+    };
+    const ExplicitCommitCase cases[]{
+        {"c3d3c3d3c3d3c3d3c3d3c3d3c3d3c3d3","restart",AuthenticatedBridgeCommand},
+        {"c4d4c4d4c4d4c4d4c4d4c4d4c4d4c4d4","restart_force",BridgeCommand},
+        {"c5d5c5d5c5d5c5d5c5d5c5d5c5d5c5d5","restart_force",brook::ShutdownCommand}
+    };
+    promptDesktop=false;
+    for(const auto& test:cases) {
+        freshBoot();
+        command(test.request,test.verb,"closing",0,test.dispatch);
+        assert(!ShutdownRestartPromptStatus(test.request).automatic);
+        ShutdownCompositorPoll();
+        for(unsigned i=0;i<5;++i)step();
+        command(test.request,"power_status","ready");
+        assert(powerWrites==before+1);
+    }
+    freshBoot();
+    powerRestart=false;
+    command("c6d6c6d6c6d6c6d6c6d6c6d6c6d6c6d6","restart_force","unsupported",-95,
+            AuthenticatedBridgeCommand);
+    assert(powerWrites==before+1);
 }
 
 int main(){
@@ -823,6 +904,7 @@ step();assert(!signals&&!syncs&&!gate);
     TestShutdownInhibitors();
     TestXsmpShutdownHandoff();
     TestOriginPolicy();
+    TestAuthenticatedForceRestart();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");
 }

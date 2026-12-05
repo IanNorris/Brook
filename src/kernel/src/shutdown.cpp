@@ -1102,8 +1102,11 @@ void ShutdownCommand(const char* id,const char* verb,char state[24],int* error) 
 void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin) {
     HandleShutdownCommand(id,verb,state,error,false,false,origin);
 }
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
-    HandleShutdownCommand(id,verb,state,error,false,false,ShutdownOrigin::Bridge);
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated) {
+    // This is a fresh restart request. Automatic commit still requires the
+    // worker to reach Ready through app drain, service stop and final sync.
+    const bool automatic=authenticated && !strcmp(verb,"restart_force");
+    HandleShutdownCommand(id,verb,state,error,automatic,false,ShutdownOrigin::Bridge);
 }
 void ShutdownDesktopRequest(bool restart,ShutdownOrigin origin) {RequestDesktopPower(restart,false,origin);}
 void ShutdownRestartFromPowerMenu() {RequestDesktopPower(true,false,ShutdownOrigin::PowerMenu);}
