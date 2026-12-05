@@ -71,6 +71,11 @@ const char16_t* ConfigError(Error error) {
     case Error::MissingField: return u"missing required field";
     case Error::ConflictingFields: return u"conflicting fields";
     case Error::TooManyWriteVolumes: return u"too many writable volumes";
+    case Error::ExpectedVersion: return u"version=1 must precede sections";
+    case Error::ExpectedSection: return u"expected a section";
+    case Error::UnknownSection: return u"unknown section";
+    case Error::DuplicateSection: return u"duplicate section";
+    case Error::TooManyOperators: return u"too many operator keys";
     default: return u"invalid config";
     }
 }
@@ -118,32 +123,33 @@ bool ReadActualEsp(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVol
     return true;
 }
 
-bool ReadVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVolumes& layout) {
-    static_assert(MaxWriteAllow == BootInstallMaxWriteVolumes);
-    static_assert(MaxVolumeLabel == BootInstallMaxLabelBytes);
+bool ReadInstallConfig(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Config& config) {
     FileBuffer file{services};
     FileReadState state{};
-    file.Read(image, u"BROOK\\VOLUMES.CFG", MaxConfigBytes, &state);
+    file.Read(image, u"BROOK.CFG", MaxConfigBytes, &state);
     if (state == FileReadState::Missing || state == FileReadState::Failed) {
         ConsolePrintLine(state == FileReadState::Missing
-            ? u"BROOK\\VOLUMES.CFG missing; selecting signed recovery."
-            : u"BROOK\\VOLUMES.CFG could not be read within its size limit; selecting signed recovery.");
+            ? u"BROOK.CFG missing; selecting signed recovery."
+            : u"BROOK.CFG could not be read within its size limit; selecting signed recovery.");
         return false;
     }
-    Volumes config{};
-    const auto parsed = ParseVolumes(file.data ? reinterpret_cast<const char*>(file.data) : "", file.size, config);
-    if (parsed.status != Status::Valid) {
-        ReportConfigError(u"BROOK\\VOLUMES.CFG", parsed);
-        return false;
-    }
+    const auto parsed = ParseConfig(file.data ? reinterpret_cast<const char*>(file.data) : "", file.size, config);
+    if (parsed.status == Status::Valid) return true;
+    ReportConfigError(u"BROOK.CFG", parsed);
+    return false;
+}
 
+bool AnchorVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const Volumes& config,
+                   BootInstallVolumes& layout) {
+    static_assert(MaxWriteAllow == BootInstallMaxWriteVolumes);
+    static_assert(MaxVolumeLabel == BootInstallMaxLabelBytes);
     BootInstallVolumes candidate{};
     if (!ReadActualEsp(image, services, candidate)) {
         ConsolePrintLine(u"Loaded-image ESP is not an unambiguous GPT partition; selecting signed recovery.");
         return false;
     }
     if (!BootInstallUuidEqual(candidate.espPartUuid, config.esp.bytes)) {
-        ConsolePrintLine(u"BROOK\\VOLUMES.CFG ESP does not match the loaded-image partition; selecting signed recovery.");
+        ConsolePrintLine(u"BROOK.CFG ESP does not match the loaded-image partition; selecting signed recovery.");
         return false;
     }
     candidate.version = BootInstallVolumesVersion;
@@ -167,22 +173,19 @@ bool ReadVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVolum
     return true;
 }
 
-Slots ReadSlots(EFI_HANDLE image, EFI_BOOT_SERVICES* services) {
-    FileBuffer file{services};
-    FileReadState state{};
-    file.Read(image, u"BROOK\\SLOTS.CFG", MaxConfigBytes, &state);
-    Slots config{};
-    if (state == FileReadState::Missing) {
-        ConsolePrintLine(u"BROOK\\SLOTS.CFG missing; selecting signed recovery.");
-        return config;
+BootInstallPolicy NormalizePolicy(const Config& config) {
+    static_assert(MaxOperators == BootInstallMaxOperators);
+    BootInstallPolicy policy{};
+    policy.version = BootInstallPolicyVersion;
+    policy.size = sizeof(policy);
+    policy.scheduler = config.scheduler == Scheduler::Rr
+        ? BootInstallScheduler::Rr : BootInstallScheduler::Eevdf;
+    policy.operatorCount = config.operatorCount;
+    for (unsigned i = 0; i < policy.operatorCount; ++i) {
+        for (unsigned j = 0; j < sizeof(policy.operatorKeys[i]); ++j)
+            policy.operatorKeys[i][j] = config.operators[i].bytes[j];
     }
-    if (state == FileReadState::Failed) {
-        ConsolePrintLine(u"BROOK\\SLOTS.CFG could not be read within its size limit; selecting signed recovery.");
-        return config;
-    }
-    const auto parsed = ParseSlots(file.data ? reinterpret_cast<const char*>(file.data) : "", file.size, config);
-    if (parsed.status != Status::Valid) ReportConfigError(u"BROOK\\SLOTS.CFG", parsed);
-    return config;
+    return policy;
 }
 
 const char16_t* RejectedManifest(ManifestError error) {
@@ -232,19 +235,26 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
 
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
-                           UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes) {
+                           UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
+                           BootInstallPolicy& policy) {
     volumes = {};
+    policy = {};
+    Config config{};
     BootInstallVolumes layout{};
-    const bool haveLayout = !requestRecovery && ReadVolumes(image, services, layout);
-    const Slots config = haveLayout ? ReadSlots(image, services) : Slots{};
-    if (config.trial != Slot::None)
+    const bool haveLayout = !requestRecovery && ReadInstallConfig(image, services, config) &&
+                            AnchorVolumes(image, services, config.volumes, layout);
+    const Slots slots = haveLayout ? config.slots : Slots{};
+    if (slots.trial != Slot::None)
         ConsolePrintLine(u"Trial skipped until boot attempts can be recorded.");
-    const auto order = ChooseBootOrder(config, false);
+    const auto order = ChooseBootOrder(slots, false);
     for (size_t i = 0; i < order.count; ++i) {
         const auto slot = order.attempts[i];
         if (LoadPair(image, services, slot, kernel, kernelSize, initrd, initrdSize)) {
             recovery = slot == Slot::Recovery;
-            if (!recovery) volumes = layout;
+            if (!recovery) {
+                volumes = layout;
+                policy = NormalizePolicy(config);
+            }
             return true;
         }
     }

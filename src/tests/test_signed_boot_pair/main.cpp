@@ -258,10 +258,9 @@ void PairRefusals() {
 }
 void FirmwareSelection() {
     using namespace brook::bootloader;
-    constexpr auto slots = u"BROOK\\SLOTS.CFG";
-    constexpr auto volumesFile = u"BROOK\\VOLUMES.CFG";
+    constexpr auto configFile = u"BROOK.CFG";
     const std::string volumesText =
-        "version=1\nesp=partuuid:01234567-89ab-cdef-0123-456789abcdef\n"
+        "version=1\n[volumes]\nesp=partuuid:01234567-89ab-cdef-0123-456789abcdef\n"
         "data=label:Brook Desktop\nwrite-allow=partuuid:67b22f33-9b63-46f4-9b6c-8e2bdb19652f\n";
     EFI_BOOT_SERVICES services{};
     services.HandleProtocol = HandleProtocol;
@@ -278,9 +277,8 @@ void FirmwareSelection() {
         put(folder + u"KERNEL.ELF", f.kernel);
         put(folder + u"INITRD.IMG", f.initrd);
     };
-    auto config = [&](std::string value) { put(slots, value); };
-    put(volumesFile, volumesText);
-    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false) {
+    auto config = [&](std::string value) { put(configFile, volumesText + "[slots]\n" + value); };
+    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false, bool expectOperator = false) {
         reads.clear();
         console.clear();
         uint8_t* kernel = nullptr;
@@ -288,12 +286,14 @@ void FirmwareSelection() {
         UINTN kernelSize = 0, initrdSize = 0;
         bool recovery = false;
         brook::BootInstallVolumes volumes{};
+        brook::BootInstallPolicy policy{};
         assert(LoadGenericSignedBoot(&imageHandle, &services, forceRecovery, kernel, kernelSize,
-                                     initrd, initrdSize, recovery, volumes) == success);
+                                     initrd, initrdSize, recovery, volumes, policy) == success);
         if (success) {
             assert(recovery == expectRecovery && pages == 2);
             assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
             assert(brook::BootInstallVolumesValid(volumes) == !expectRecovery);
+            assert(brook::BootInstallPolicyValid(policy) == !expectRecovery);
             if (!expectRecovery) {
                 assert(volumes.espStartLba == 2048 && volumes.espSectors == 2048);
                 assert(volumes.espBlockSize == 512 && volumes.espPartitionNumber == 1);
@@ -301,6 +301,16 @@ void FirmwareSelection() {
                 assert(volumes.dataMatch == brook::BootInstallDataMatch::Label);
                 assert(std::strcmp(volumes.dataLabel, "Brook Desktop") == 0);
                 assert(volumes.writeCount == 1);
+                assert(policy.operatorCount == (expectOperator ? 1 : 0));
+                assert(policy.scheduler == (expectOperator ? brook::BootInstallScheduler::Rr
+                                                           : brook::BootInstallScheduler::Eevdf));
+                if (expectOperator) {
+                    assert(std::memcmp(policy.operatorKeys[0], f.publicKey, sizeof(f.publicKey)));
+                    const uint8_t firstOperatorByte = 0x71;
+                    assert(policy.operatorKeys[0][0] == firstOperatorByte);
+                }
+            } else {
+                assert(policy.operatorCount == 0 && policy.version == 0);
             }
             FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(kernel), kernelSize);
             FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(initrd), initrdSize);
@@ -315,15 +325,17 @@ void FirmwareSelection() {
     install(a, PairRole::Normal);
     install(b, PairRole::Normal);
     install(rescue, PairRole::Recovery);
-    config("version=1\nconfirmed=B\ntrial=A\n");
-    boot(false, true);
-    assert(reads.size() == 5 && reads[0].path == volumesFile && reads[1].path == slots &&
-           reads[2].path == std::u16string(b) + u"PAIR.SIG");
-    assert(reads[2].limit == PairManifestBytes && reads[3].limit == f.kernel.size() &&
-           reads[4].limit == f.initrd.size());
+    config("confirmed=B\ntrial=A\n[operators]\n"
+           "key=712651f450ba05b63898b99ef5f7ba45632e8e2527f7f715cd671ec4024cc51e\n"
+           "[boot]\nscheduler=rr\n");
+    boot(false, true, false, true);
+    assert(reads.size() == 4 && reads[0].path == configFile &&
+           reads[1].path == std::u16string(b) + u"PAIR.SIG");
+    assert(reads[1].limit == PairManifestBytes && reads[2].limit == f.kernel.size() &&
+           reads[3].limit == f.initrd.size());
     assert(console.find(u"Trial skipped") != std::u16string::npos);
 
-    config("version=1\nconfirmed=B\nprevious=A\n");
+    config("confirmed=B\nprevious=A\n[operators]\n");
     files[std::u16string(b) + u"PAIR.SIG"].back() ^= 1;
     boot(false, true);
     assert(!saw(std::u16string(b) + u"KERNEL.ELF") && saw(std::u16string(a) + u"KERNEL.ELF"));
@@ -334,39 +346,46 @@ void FirmwareSelection() {
     assert(saw(std::u16string(b) + u"INITRD.IMG") && saw(std::u16string(a) + u"INITRD.IMG"));
 
     boot(true, true, true);
-    assert(!saw(volumesFile) && !saw(slots) && !saw(std::u16string(a) + u"PAIR.SIG"));
+    assert(!saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG"));
 
-    config("version=1\nconfirmed=B\n");
+    config("confirmed=B\n");
     install(b, PairRole::Recovery);
     boot(false, true, true);
     assert(!saw(std::u16string(b) + u"KERNEL.ELF"));
 
-    config("version=1\nconfirmed=other\n");
+    config("confirmed=other\n");
     boot(false, true, true);
-    assert(console.find(u"BROOK\\SLOTS.CFG:2: invalid value") != std::u16string::npos);
-    files.erase(slots);
+    assert(console.find(u"BROOK.CFG:7: invalid value") != std::u16string::npos);
+    config("confirmed=A\n[operators]\n"
+           "key=712651f450ba05b63898b99ef5f7ba45632e8e2527f7f715cd671ec4024cc51e\n"
+           "[boot]\nscheduler=invalid\n");
     boot(false, true, true);
-    assert(console.find(u"BROOK\\SLOTS.CFG missing") != std::u16string::npos);
+    assert(console.find(u"BROOK.CFG:11: invalid value") != std::u16string::npos);
+    files.erase(configFile);
+    boot(false, true, true);
+    assert(console.find(u"BROOK.CFG missing") != std::u16string::npos);
 
-    config("version=1\nconfirmed=A\n");
+    config("confirmed=A\n");
     path[28] ^= 1;
     boot(false, true, true);
-    assert(!saw(slots) && console.find(u"ESP does not match") != std::u16string::npos);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"ESP does not match") != std::u16string::npos);
     path[28] ^= 1;
     media.LastBlock = 2048;
     boot(false, true, true);
-    assert(!saw(slots) && console.find(u"not an unambiguous GPT partition") != std::u16string::npos);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"not an unambiguous GPT partition") != std::u16string::npos);
     media.LastBlock = 2047;
     path[47] = 1; // Multi-instance device path cannot be a boot anchor.
     boot(false, true, true);
-    assert(!saw(slots));
+    assert(!saw(std::u16string(a) + u"PAIR.SIG"));
     path[47] = 0xff;
-    put(volumesFile, std::string("version=1\nesp=path:/dev/sda1\n"));
+    put(configFile, std::string("version=1\n[volumes]\nesp=path:/dev/sda1\n"));
     boot(false, true, true);
-    assert(!saw(slots) && console.find(u"BROOK\\VOLUMES.CFG:2: invalid value") != std::u16string::npos);
-    files.erase(volumesFile);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"BROOK.CFG:3: invalid value") != std::u16string::npos);
+    put(configFile, std::string("TARGET=KERNEL.ELF\nUPDATE_SLOTS=1\nRECOVERY_MENU=1\n"));
+    put(u"KERNEL.ELF", f.kernel);
     boot(false, true, true);
-    assert(!saw(slots) && console.find(u"BROOK\\VOLUMES.CFG missing") != std::u16string::npos);
+    assert(!saw(u"KERNEL.ELF") && !saw(std::u16string(a) + u"PAIR.SIG"));
+    assert(console.find(u"BROOK.CFG:1: version=1 must precede sections") != std::u16string::npos);
 
     files.clear();
     put(u"KERNEL.ELF", f.kernel);

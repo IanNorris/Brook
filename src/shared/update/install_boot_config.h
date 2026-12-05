@@ -8,16 +8,18 @@ namespace brook::install_boot {
 // Shared by the loader and kernel. A null pointer with zero size denotes a
 // missing file; an existing empty file is malformed. Callers must distinguish
 // missing files from filesystem read failures before invoking these parsers.
-inline constexpr size_t MaxConfigBytes = 1024;
+inline constexpr size_t MaxConfigBytes = 4096;
 inline constexpr size_t MaxLineBytes = 128;
 inline constexpr size_t MaxVolumeLabel = 16; // ext2 superblock volume label
 inline constexpr size_t MaxWriteAllow = 8;
+inline constexpr size_t MaxOperators = 2;
 
 enum class Status : uint8_t { Absent, Malformed, Valid };
 enum class Error : uint8_t {
     None, InvalidInput, TooLarge, LineTooLong, InvalidCharacter, ExpectedAssignment,
     UnknownField, InvalidValue, DuplicateField, MissingField, ConflictingFields,
-    TooManyWriteVolumes
+    TooManyWriteVolumes, ExpectedVersion, ExpectedSection, UnknownSection,
+    DuplicateSection, TooManyOperators
 };
 struct Result {
     Status status;
@@ -53,6 +55,24 @@ struct Slots {
 struct BootOrder {
     Slot attempts[3]{};
     uint8_t count = 0;
+};
+
+enum class Scheduler : uint8_t { Eevdf = 1, Rr = 2 };
+struct OperatorKey {
+    uint8_t bytes[32]{};
+};
+constexpr bool operator==(const OperatorKey& a, const OperatorKey& b) {
+    for (size_t i = 0; i < sizeof(a.bytes); ++i)
+        if (a.bytes[i] != b.bytes[i]) return false;
+    return true;
+}
+
+struct Config {
+    Volumes volumes{};
+    Slots slots{};
+    Scheduler scheduler = Scheduler::Eevdf;
+    uint8_t operatorCount = 0;
+    OperatorKey operators[MaxOperators]{};
 };
 
 namespace detail {
@@ -128,13 +148,7 @@ constexpr Result ParseLines(const char* data, size_t size, Handler handle) {
             return {Status::Malformed, Error::InvalidCharacter, line};
         if (pos < size) ++pos;
         if (text.size && text.data[0] != '#') {
-            size_t eq = 0;
-            while (eq < text.size && text.data[eq] != '=') ++eq;
-            if (eq == text.size) return {Status::Malformed, Error::ExpectedAssignment, line};
-            const Text key = Trim({text.data, eq});
-            const Text value = Trim({text.data + eq + 1, text.size - eq - 1});
-            if (!key.size) return {Status::Malformed, Error::ExpectedAssignment, line};
-            if (const auto error = handle(key, value); error != Error::None)
+            if (const auto error = handle(text); error != Error::None)
                 return {Status::Malformed, error, line};
         }
         ++line;
@@ -161,69 +175,122 @@ constexpr bool Consistent(const Slots& slots) {
            (slots.trial == Slot::None || (IsAB(slots.trial) && slots.trial != slots.confirmed)) &&
            (slots.previous == Slot::None || slots.trial == Slot::None);
 }
-} // namespace detail
-
-constexpr Result ParseVolumes(const char* data, size_t size, Volumes& out) {
-    out = {};
-    Volumes parsed{};
-    bool version = false, esp = false;
-    const Result result = detail::ParseLines(data, size, [&](detail::Text key, detail::Text value) {
-        using namespace detail;
-        if (Is(key, "version")) return ParseVersion(value, version);
-        if (Is(key, "esp")) {
-            if (esp) return Error::DuplicateField;
-            if (!ParsePartition(value, parsed.esp)) return Error::InvalidValue;
-            esp = true;
-        } else if (Is(key, "data")) {
-            if (parsed.dataMatch != DataMatch::None) return Error::DuplicateField;
-            if (ParsePartition(value, parsed.dataUuid)) {
-                parsed.dataMatch = DataMatch::PartUuid;
-            } else {
-                if (!StripPrefix(value, "label:") || !value.size || value.size > MaxVolumeLabel ||
-                    value.data[0] == ' ') return Error::InvalidValue;
-                for (size_t i = 0; i < value.size; ++i) parsed.dataLabel[i] = value.data[i];
-                parsed.dataMatch = DataMatch::Label;
-            }
-        } else if (Is(key, "write-allow")) {
-            PartUuid uuid{};
-            if (!ParsePartition(value, uuid)) return Error::InvalidValue;
-            for (size_t i = 0; i < parsed.writableCount; ++i)
-                if (parsed.writable[i] == uuid) return Error::DuplicateField;
-            if (parsed.writableCount == MaxWriteAllow) return Error::TooManyWriteVolumes;
-            parsed.writable[parsed.writableCount++] = uuid;
-        } else {
-            return Error::UnknownField;
-        }
-        if (esp && parsed.dataMatch == DataMatch::PartUuid && parsed.esp == parsed.dataUuid)
-            return Error::ConflictingFields;
-        return Error::None;
-    });
-    if (result.status != Status::Valid) return result;
-    if (!version || !esp || parsed.dataMatch == DataMatch::None)
-        return {Status::Malformed, Error::MissingField};
-    out = parsed;
-    return result;
+enum class Section : uint8_t { Volumes, Slots, Operators, Boot, None };
+constexpr Section ParseSection(Text text) {
+    if (Is(text, "[volumes]")) return Section::Volumes;
+    if (Is(text, "[slots]")) return Section::Slots;
+    if (Is(text, "[operators]")) return Section::Operators;
+    if (Is(text, "[boot]")) return Section::Boot;
+    return Section::None;
 }
 
-constexpr Result ParseSlots(const char* data, size_t size, Slots& out) {
+constexpr Error VolumeField(Text key, Text value, Volumes& volumes, bool& esp) {
+    if (Is(key, "esp")) {
+        if (esp) return Error::DuplicateField;
+        if (!ParsePartition(value, volumes.esp)) return Error::InvalidValue;
+        esp = true;
+    } else if (Is(key, "data")) {
+        if (volumes.dataMatch != DataMatch::None) return Error::DuplicateField;
+        if (ParsePartition(value, volumes.dataUuid)) {
+            volumes.dataMatch = DataMatch::PartUuid;
+        } else {
+            if (!StripPrefix(value, "label:") || !value.size || value.size > MaxVolumeLabel ||
+                value.data[0] == ' ') return Error::InvalidValue;
+            for (size_t i = 0; i < value.size; ++i) volumes.dataLabel[i] = value.data[i];
+            volumes.dataMatch = DataMatch::Label;
+        }
+    } else if (Is(key, "write-allow")) {
+        PartUuid uuid{};
+        if (!ParsePartition(value, uuid)) return Error::InvalidValue;
+        for (size_t i = 0; i < volumes.writableCount; ++i)
+            if (volumes.writable[i] == uuid) return Error::DuplicateField;
+        if (volumes.writableCount == MaxWriteAllow) return Error::TooManyWriteVolumes;
+        volumes.writable[volumes.writableCount++] = uuid;
+    } else {
+        return Error::UnknownField;
+    }
+    if (esp && volumes.dataMatch == DataMatch::PartUuid && volumes.esp == volumes.dataUuid)
+        return Error::ConflictingFields;
+    return Error::None;
+}
+
+constexpr Error SlotField(Text key, Text value, Slots& slots) {
+    Slot* field = nullptr;
+    if (Is(key, "confirmed")) field = &slots.confirmed;
+    else if (Is(key, "previous")) field = &slots.previous;
+    else if (Is(key, "trial")) field = &slots.trial;
+    else return Error::UnknownField;
+    if (*field != Slot::None) return Error::DuplicateField;
+    *field = ParseSlot(value);
+    if (!IsAB(*field)) return Error::InvalidValue;
+    return Consistent(slots) ? Error::None : Error::ConflictingFields;
+}
+
+constexpr Error OperatorField(Text key, Text value, Config& config) {
+    if (!Is(key, "key")) return Error::UnknownField;
+    OperatorKey parsed{};
+    if (value.size != 2 * sizeof(parsed.bytes)) return Error::InvalidValue;
+    for (size_t i = 0; i < sizeof(parsed.bytes); ++i) {
+        const int high = Hex(value.data[2 * i]), low = Hex(value.data[2 * i + 1]);
+        if (high < 0 || low < 0) return Error::InvalidValue;
+        parsed.bytes[i] = static_cast<uint8_t>((high << 4) | low);
+    }
+    if (parsed == OperatorKey{}) return Error::InvalidValue;
+    for (size_t i = 0; i < config.operatorCount; ++i)
+        if (config.operators[i] == parsed) return Error::DuplicateField;
+    if (config.operatorCount == MaxOperators) return Error::TooManyOperators;
+    config.operators[config.operatorCount++] = parsed;
+    return Error::None;
+}
+
+constexpr Error BootField(Text key, Text value, Config& config, bool& scheduler) {
+    if (!Is(key, "scheduler")) return Error::UnknownField;
+    if (scheduler) return Error::DuplicateField;
+    if (Is(value, "eevdf")) config.scheduler = Scheduler::Eevdf;
+    else if (Is(value, "rr")) config.scheduler = Scheduler::Rr;
+    else return Error::InvalidValue;
+    scheduler = true;
+    return Error::None;
+}
+} // namespace detail
+
+constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
     out = {};
-    Slots parsed{};
-    bool version = false;
-    const Result result = detail::ParseLines(data, size, [&](detail::Text key, detail::Text value) {
+    Config parsed{};
+    bool version = false, esp = false, scheduler = false;
+    unsigned sections = 0;
+    auto current = detail::Section::None;
+    const Result result = detail::ParseLines(data, size, [&](detail::Text text) {
         using namespace detail;
+        if (text.data[0] == '[') {
+            if (!version) return Error::ExpectedVersion;
+            const auto next = ParseSection(text);
+            if (next == Section::None) return Error::UnknownSection;
+            const unsigned bit = 1u << static_cast<unsigned>(next);
+            if (sections & bit) return Error::DuplicateSection;
+            sections |= bit;
+            current = next;
+            return Error::None;
+        }
+        size_t eq = 0;
+        while (eq < text.size && text.data[eq] != '=') ++eq;
+        if (eq == text.size) return Error::ExpectedAssignment;
+        const Text key = Trim({text.data, eq});
+        const Text value = Trim({text.data + eq + 1, text.size - eq - 1});
+        if (!key.size) return Error::ExpectedAssignment;
         if (Is(key, "version")) return ParseVersion(value, version);
-        Slot* field = nullptr;
-        if (Is(key, "confirmed")) field = &parsed.confirmed;
-        else if (Is(key, "previous")) field = &parsed.previous;
-        else if (Is(key, "trial")) field = &parsed.trial;
-        else return Error::UnknownField;
-        if (*field != Slot::None) return Error::DuplicateField;
-        *field = ParseSlot(value);
-        if (!IsAB(*field)) return Error::InvalidValue;
-        return Consistent(parsed) ? Error::None : Error::ConflictingFields;
+        if (!version) return Error::ExpectedVersion;
+        switch (current) {
+        case Section::Volumes: return VolumeField(key, value, parsed.volumes, esp);
+        case Section::Slots: return SlotField(key, value, parsed.slots);
+        case Section::Operators: return OperatorField(key, value, parsed);
+        case Section::Boot: return BootField(key, value, parsed, scheduler);
+        case Section::None: return Error::ExpectedSection;
+        }
+        return Error::UnknownField;
     });
     if (result.status != Status::Valid) return result;
-    if (!version || !detail::IsAB(parsed.confirmed))
+    if (!version || !esp || parsed.volumes.dataMatch == DataMatch::None || !detail::IsAB(parsed.slots.confirmed))
         return {Status::Malformed, Error::MissingField};
     out = parsed;
     return result;

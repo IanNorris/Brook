@@ -139,6 +139,8 @@ int main() {
     // keep the same prefix and older timing callers never have to read it.
     static_assert(__builtin_offsetof(BootProtocol, installVolumes) ==
                   __builtin_offsetof(BootProtocol, bootCatalog) + sizeof(BootCatalogHandoff));
+    static_assert(__builtin_offsetof(BootProtocol, installPolicy) ==
+                  __builtin_offsetof(BootProtocol, installVolumes) + sizeof(BootInstallVolumes));
     {
         BootProtocol fresh{};
         fresh.version = 5;
@@ -180,6 +182,25 @@ int main() {
         assert(BootHasInstallVolumes(&fresh));
         v.dataLabel[16] = 'x';
         assert(!BootHasInstallVolumes(&fresh));
+        v.dataLabel[16] = 0;
+        auto& policy = fresh.installPolicy;
+        policy.version = BootInstallPolicyVersion;
+        policy.size = sizeof(policy);
+        policy.scheduler = BootInstallScheduler::Eevdf;
+        assert(!BootHasInstallPolicy(&fresh));
+        fresh.timing.flags |= BootTimingInstallPolicy;
+        assert(BootHasInstallPolicy(&fresh)); // no default or implicit operator
+        policy.operatorKeys[0][0] = 1;
+        assert(!BootHasInstallPolicy(&fresh)); // undeclared key
+        policy.operatorCount = 1;
+        assert(BootHasInstallPolicy(&fresh));
+        policy.operatorKeys[1][0] = 1;
+        policy.operatorCount = 2;
+        assert(!BootHasInstallPolicy(&fresh)); // duplicate operator key
+        policy.operatorKeys[1][0] = 2;
+        assert(BootHasInstallPolicy(&fresh));
+        fresh.timing.flags &= ~BootTimingInstallVolumes;
+        assert(!BootHasInstallPolicy(&fresh)); // no anchored install
     }
     // Inputs with the marker absent but a non-zero `loader` block (it is only
     // copied when present, but the computation must not trust it either way).

@@ -3,12 +3,14 @@
 #include <Uefi.h>
 #include <stdint.h>
 #include "boot_protocol/boot_install_volumes.h"
+#include "boot_protocol/boot_install_policy.h"
 
 namespace brook::bootloader {
 
 // On success the caller owns both verified EFI page buffers.
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
-                           UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes);
+                           UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
+                           BootInstallPolicy& policy);
 
 } // namespace brook::bootloader

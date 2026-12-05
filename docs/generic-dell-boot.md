@@ -4,23 +4,40 @@ The generic Dell EFI target can verify and load a signed pair. This is a develop
 
 ## Local configuration
 
-Both documents use printable ASCII and LF or CRLF. Space around keys and values is ignored. Blank lines and whole-line `#` comments are accepted. A file is limited to 1,024 bytes, and each line to 128 bytes. Unknown fields, repeated singleton fields, invalid characters, and conflicting slot declarations report a one-based line number. Missing required fields and other file-wide errors report line zero. A caller supplies the filename when reporting the diagnostic.
+The generic loader reads one `BROOK.CFG` in the root directory of its boot ESP. Use printable ASCII and LF or CRLF. The first non-comment line must be `version=1`. Space around keys and values is ignored. Blank lines and whole-line `#` comments are accepted. The file limit is 4,096 bytes, and each line is limited to 128 bytes. Errors report the filename with a one-based line for fixable syntax and value errors.
 
-`VOLUMES.CFG` requires `version=1`, `esp=partuuid:<GUID>` and `data=partuuid:<GUID>` or `data=label:<label>`. GUIDs are dashed and nonzero, with case-insensitive hex. The parser converts them to GPT on-disk byte order. The data label is case-sensitive and bounded to the 16-byte ext2 label size. The same partition cannot fill both roles. Up to eight repeated `write-allow=partuuid:<GUID>` lines record distinct explicitly listed GPT partitions. The later resolver must reject a label that identifies zero or multiple volumes, and must check the ESP against the actually loaded image's device.
+```ini
+version=1
 
-`SLOTS.CFG` requires `version=1` and `confirmed=A` or `confirmed=B`. It may name the inactive slot as `previous` or `trial`. In a two-slot layout, a trial occupies the slot that could otherwise be previous, so the fields cannot appear together. An eligible trial is attempted first, followed by confirmed and verified recovery. Without a trial the order is confirmed, previous if present, then verified recovery. The trial eligibility decision is advisory. A skipped trial is not a fallback. If the slots file is absent or malformed, the policy's only candidate is verified recovery.
+[volumes]
+esp=partuuid:01234567-89ab-cdef-0123-456789abcdef
+data=label:BRKDESKTOP
+write-allow=partuuid:67b22f33-9b63-46f4-9b6c-8e2bdb19652f
 
-Config supplies data and fixed slot choices only. A trusted generic release public key authenticates every candidate before it can run.
+[slots]
+confirmed=A
+
+[boot]
+scheduler=eevdf
+```
+
+The `[volumes]` and `[slots]` sections are required exactly once. GUIDs are dashed and nonzero, with case-insensitive hex. The parser converts them to GPT on-disk byte order. `data` takes either a PARTUUID or a case-sensitive label up to 16 bytes. One partition cannot fill both roles. Up to eight `write-allow` lines record distinct explicit PARTUUIDs. The later kernel resolver must check that the observed data selector identifies exactly one acceptable filesystem.
+
+The slot file section maps fixed slots A and B. The inactive slot can appear as either `previous` or `trial`. A trial occupies the inactive slot, so staging it replaces any prior fallback in that slot. Trial eligibility is advisory. Absent or malformed configuration makes verified recovery the only candidate.
+
+An optional `[operators]` section accepts up to two distinct nonzero Ed25519 public keys, each as `key=` followed by 64 hexadecimal digits. Zero explicitly configured keys means the generic bridge must stay off, without a listener or default-key fallback. The handoff preserves the exact explicit public keys for later kernel admission. These keys have no authority over release signatures.
+
+The optional `[boot]` section accepts `scheduler=eevdf` or `scheduler=rr`. EEVDF is the default choice, subject to the later required-module admission path. An unknown key, duplicate section, malformed configuration or mismatched boot ESP selects signed recovery and produces no operator/scheduler-policy handoff.
 
 ## Fixture EFI target
 
-Configure the usual pinned UEFI toolchain with `-DBROOK_GENERIC_BOOT_PUBLIC_KEY=<64-digit-lowercase-hex-release-public-key>` and build `bootloader_generic_dell` to produce `BROOKGEN.efi`. The key is a generic build trust pin. Configure legacy compressed loaders separately. The generic target reads `BROOK/VOLUMES.CFG` and `BROOK/SLOTS.CFG` on the ESP that loaded it. It reads each candidate's `PAIR.SIG`, `KERNEL.ELF` and `INITRD.IMG` from fixed directories `BROOK/SLOTS/A/`, `BROOK/SLOTS/B/` and `BROOK/RECOVERY/`.
+Configure the usual pinned UEFI toolchain with `-DBROOK_GENERIC_BOOT_PUBLIC_KEY=<64-digit-lowercase-hex-release-public-key>` and build `bootloader_generic_dell` to produce `BROOKGEN.efi`. The key is a generic build trust pin. Configure legacy compressed loaders separately. The generic target reads only the versioned section form of `BROOK.CFG` from its loaded ESP. The legacy loader retains its earlier flat configuration and boot policy. It reads each candidate's `PAIR.SIG`, `KERNEL.ELF` and `INITRD.IMG` from fixed directories `BROOK/SLOTS/A/`, `BROOK/SLOTS/B/` and `BROOK/RECOVERY/`.
 
 The loader attempts confirmed, then previous when configured, followed by signed recovery. It reports any configured trial as skipped pending attempt persistence. Setting the desired normal slot as confirmed directly is the fixture's way to choose A or B. F5 selects only the signed recovery directory. If all candidates fail, the loader halts with a signature failure message. Its binary excludes the legacy selectors, update catalog, raw kernel and optional unsigned initrd paths.
 
 Before considering a normal slot, the loader resolves the actual Loaded Image handle's device path and partition Block I/O. It requires a single GPT path and consistent partition media bounds, and matches the configured ESP PARTUUID to that path. Missing or malformed volumes and an unanchored ESP select signed recovery, without trying a normal slot. F5 selects signed recovery directly.
 
-A successful normal boot advertises a 216-byte version-1 volume record at the end of the unchanged version-5 BootProtocol prefix. This record carries the loaded ESP identity and geometry, the normalized data selector and the explicit write UUID list. Recovery does not advertise it. The kernel takes a validated copy before reclaiming the handoff storage. A later kernel resolver must confirm the real data partition and reject missing, duplicate or dirty candidates before mounting or authorizing writes. This record alone authorizes no writes.
+A successful normal boot advertises a 216-byte version-1 volume record at the end of the unchanged version-5 BootProtocol prefix. This record carries the loaded ESP identity and geometry, the normalized data selector and the explicit write UUID list. A separate version-1 80-byte tail carries the scheduler choice and explicit operator public keys. Recovery carries neither block. The kernel takes validated copies before reclaiming the handoff storage. A later kernel resolver must confirm the real data partition and reject missing, duplicate or dirty candidates before mounting or authorizing writes. This record alone authorizes no writes.
 
 ## Signed pair manifest
 
