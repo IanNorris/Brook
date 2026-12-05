@@ -63,6 +63,7 @@
 #include "chrome_layout.h"
 #include "chrome_frame.h"
 #include "chrome_shell.h"
+#include "debug_pairing_desktop.h"
 #include "chrome_launcher.h"
 #include "launcher_model.h"
 #include "desktop_identity.h"
@@ -113,6 +114,8 @@ static constexpr char DesktopTerminalShortcut[] = "/boot/SHORTCUTS/TERMINAL.RC";
 // Rendering continues to use the compositor epoch to retire kernel readers.
 static KMutex g_vfbLock{};
 static uint64_t g_captureProtectionEpoch;
+static CaptureMaskRect g_pairingCaptureMask{};
+static bool g_pairingPrivacyArmed;
 static char g_capturePolicy[8193];
 
 static void LoadCapturePolicy()
@@ -2218,11 +2221,36 @@ int WmCheckWindowCapture(uint32_t id, uint64_t incarnation)
     return window.captureExcluded ? -13 : 0;
 }
 
+bool WmPairingPrivacyArmed()
+{
+    return __atomic_load_n(&g_pairingPrivacyArmed,__ATOMIC_ACQUIRE);
+}
+
+void WmSetPairingCaptureMask(DesktopRect rect)
+{
+    const CaptureMaskRect mask{rect.x, rect.y, uint32_t(rect.w), uint32_t(rect.h)};
+    {
+        VfbGuard guard;
+        if (g_pairingCaptureMask==mask) return;
+        g_pairingCaptureMask=mask;
+        if (mask.width) __atomic_store_n(&g_pairingPrivacyArmed,true,__ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_captureProtectionEpoch, 1, __ATOMIC_RELEASE);
+    }
+    CompositorMarkSceneChanged();
+    CompositorWake();
+}
+
 static uint32_t CaptureMasksLocked(CaptureMaskRect* out)
 {
     uint32_t count = 0;
+    if (g_pairingCaptureMask.width) out[count++] = g_pairingCaptureMask;
     for (const auto& window : g_windows) {
         if (!window.proc || !window.captureExcluded || !window.visible || window.minimized) continue;
+        // The extra native sheet can coincide with all allowed private windows.
+        if (count == CaptureMaskCapacity) {
+            out[0] = {-32768,-32768,65536,65536};
+            return 1;
+        }
         out[count++] = {window.x, window.y, window.outerWidth(), window.outerHeight()};
     }
     return count;
@@ -3517,6 +3545,27 @@ void WmOpenTaskManager()
     WmStrCopy(item.scriptPath, TaskManagerCommand, sizeof(item.scriptPath));
     IdentifyLauncherItem(catalog, 0, item);
     AdmitLauncherRequest(item, catalog.generation, false, &token, &coalesced);
+}
+
+void WmOpenRemoteDebugging()
+{
+    if (!WmIsActive() || !ShutdownLaunchAllowed() || SessionLocked()) return;
+    WmLauncherClose();
+    WmWindowMenuClose();
+    WmTaskbarPopupDismiss();
+    LauncherReadGuard reader;
+    const auto& catalog = reader.get();
+    LauncherItem item{};
+    item.valid = item.isDesktopEntry = true;
+    WmStrCopy(item.title,"Settings",sizeof(item.title));
+    WmStrCopy(item.appId,"brook-settings",sizeof(item.appId));
+    WmStrCopy(item.executable,"brook-settings",sizeof(item.executable));
+    WmStrCopy(item.scriptPath,"--uid 1000 /nix/profile/bin/brook-run /nix/profile/bin/brook-settings --remote-debugging",
+              sizeof(item.scriptPath));
+    IdentifyLauncherItem(catalog,0,item);
+    uint64_t token=0;
+    bool coalesced=false;
+    AdmitLauncherRequest(item,catalog.generation,false,&token,&coalesced);
 }
 
 int WmLauncherActivate(const char* appId,uint32_t generation,uint64_t* token,bool* coalesced)

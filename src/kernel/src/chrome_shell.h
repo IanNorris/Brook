@@ -53,7 +53,7 @@ static constexpr uint32_t ChromeTaskbarButtonLimit = 40 + TaskbarPins::Capacity;
 
 struct ChromeTaskbarLayout {
     int y, textY, screenW, screenH;
-    DesktopRect apps, next, clock, network, volume, agent, build, hud;
+    DesktopRect apps, next, clock, network, volume, agent, build, hud, pairing;
     DesktopRect separators[2]; // after the launcher button; before the tray
     DesktopRect metrics[7];
     DesktopRect trayApps[TrayItemLimit];
@@ -81,7 +81,8 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
                                            const CalendarClock& clock, bool agent, uint32_t enabledMetrics,
                                            const int* ids, int total, int focused, const char* buildText = nullptr,
                                            bool compactHud = false, const char* const* labels = nullptr,
-                                           uint32_t trayAppCount = 0, bool restartPending = false, bool notifications = false);
+                                           uint32_t trayAppCount = 0, bool restartPending = false, bool notifications = false,
+                                           bool pairingEnabled = false);
 DesktopRect ChromeRestartTaskbarTarget(const ChromeStyle& style, const ChromeTaskbarLayout& layout);
 
 struct ChromeTaskbarButton {
@@ -140,6 +141,7 @@ struct ChromeTaskbarModel {
     uint64_t uptimeMs;
     int32_t mouseX, mouseY;
     const ChromeTrayState* tray = nullptr;
+    bool pairingCode = false;
 };
 
 void ChromeBuildTaskbar(const ChromeTaskbarModel& model, const ChromeStyle& style, ChromeDisplayList& out);

@@ -1003,6 +1003,17 @@ add_host_test(test_system_notification)
 target_compile_options(test_system_notification PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_chrome_layout)
 target_compile_options(test_chrome_layout PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_debug_pairing_desktop
+    "${BROOK_ROOT}/src/kernel/src/debug_pairing_desktop.cpp"
+    "${BROOK_ROOT}/src/kernel/src/debug_pairing_sheet.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_raster.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_shell.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_launcher.cpp"
+    "${BROOK_ROOT}/src/kernel/src/launcher_model.cpp"
+    "${BROOK_ROOT}/src/third_party/qrcodegen/qrcodegen.c")
+target_compile_options(test_debug_pairing_desktop PRIVATE -UNDEBUG
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+target_include_directories(test_debug_pairing_desktop PRIVATE "${BROOK_ROOT}/src/third_party/qrcodegen")
 add_host_test(test_chrome_surface)
 target_compile_options(test_chrome_surface PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 

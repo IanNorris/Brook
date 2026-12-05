@@ -18,6 +18,7 @@
 #include "brook_pointer.h"
 #include "input_preferences.h"
 #include "brook_user_experience.h"
+#include "remote-debugging.h"
 
 static GtkWidget *scale_choice,*preview,*status;
 static GtkWidget *volume_slider,*mute_check,*audio_status;
@@ -485,7 +486,29 @@ int main(int argc,char **argv) {
     gtk_window_set_geometry_hints(GTK_WINDOW(window),NULL,&geometry,GDK_HINT_MIN_SIZE|GDK_HINT_MAX_SIZE);
     g_signal_connect(window,"realize",G_CALLBACK(realized),NULL);
     g_signal_connect(window,"destroy",G_CALLBACK(gtk_main_quit),NULL);
-    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_container_set_border_width(GTK_CONTAINER(box),26);GtkWidget *outer=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);gtk_container_add(GTK_CONTAINER(window),outer);
+    GtkWidget *pages=gtk_stack_new();
+    GtkWidget *stack_box=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    GtkWidget *switcher=gtk_stack_switcher_new();
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher),GTK_STACK(pages));
+    gtk_widget_set_halign(switcher,GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(switcher,12);
+    gtk_box_pack_start(GTK_BOX(stack_box),switcher,FALSE,FALSE,0);
+    gtk_box_pack_start(GTK_BOX(stack_box),pages,TRUE,TRUE,0);
+    gtk_container_add(GTK_CONTAINER(window),stack_box);
+    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);
+    gtk_container_set_border_width(GTK_CONTAINER(box),26);
+    GtkWidget *outer=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    gtk_stack_add_titled(GTK_STACK(pages),outer,"appearance","Appearance");
+    struct RemoteDebuggingPage remote={0};
+    gtk_stack_add_titled(GTK_STACK(pages),remote_debugging_page(&remote),"system","System");
+    GtkWidget *about=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);
+    gtk_container_set_border_width(GTK_CONTAINER(about),26);
+    GtkWidget *pair_link=gtk_button_new_with_label("Pair with Mission Control…");
+    gtk_widget_set_halign(pair_link,GTK_ALIGN_START);
+    g_signal_connect(pair_link,"clicked",G_CALLBACK(remote_pairing_link),pages);
+    gtk_box_pack_start(GTK_BOX(about),pair_link,FALSE,FALSE,0);
+    gtk_stack_add_titled(GTK_STACK(pages),about,"about","About");
+    const guint remote_poll=g_timeout_add_seconds(1,remote_pairing_refresh,&remote);
     GtkWidget *scroll=gtk_scrolled_window_new(NULL,NULL);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
     gtk_box_pack_start(GTK_BOX(outer),scroll,TRUE,TRUE,0);gtk_container_add(GTK_CONTAINER(scroll),box);
     GtkWidget *audio_panel=gtk_frame_new("Sound output");
@@ -692,5 +715,9 @@ int main(int argc,char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(status),"muted");gtk_box_pack_start(GTK_BOX(footer),status,TRUE,TRUE,0);
     GtkWidget *button=gtk_button_new_with_label("Apply settings");gtk_style_context_add_class(gtk_widget_get_style_context(button),"primary");
     gtk_box_pack_end(GTK_BOX(footer),button,FALSE,FALSE,0);g_signal_connect(button,"clicked",G_CALLBACK(apply),NULL);
-    controls_changed(NULL,NULL);gtk_widget_show_all(window);refresh_appearance();gtk_main();brook_gtk_appearance_free(appearance_style);g_free(settings_path);return 0;
+    controls_changed(NULL,NULL);gtk_widget_show_all(window);
+    if(argc==2 && !strcmp(argv[1],"--remote-debugging"))
+        gtk_stack_set_visible_child_name(GTK_STACK(pages),"system");
+    refresh_appearance();gtk_main();g_source_remove(remote_poll);
+    brook_gtk_appearance_free(appearance_style);g_free(settings_path);return 0;
 }

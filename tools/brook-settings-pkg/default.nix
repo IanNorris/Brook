@@ -4,6 +4,7 @@ pkgs.stdenv.mkDerivation {
   version = "0.1";
   src = ./.;
   nativeBuildInputs = [ pkgs.pkg-config ];
+  nativeCheckInputs = [ pkgs.xvfb-run ];
   buildInputs = [ pkgs.gtk3 ];
   postPatch = ''
     cp ${../../src/shared/brook_theme.h} brook_theme.h
@@ -16,6 +17,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/input_preferences.h} input_preferences.h
     cp ${../../src/shared/brook_desktop_scale.h} brook_desktop_scale.h
     cp ${../../src/shared/brook_gtk_appearance.h} brook_gtk_appearance.h
+    cp ${../../src/shared/brook_debug_pairing_ui.h} brook_debug_pairing_ui.h
   '';
   buildPhase = ''
     $CC -O2 -Wall -Wextra -Werror settings.c $(pkg-config --cflags --libs gtk+-3.0) -o brook-settings
@@ -25,6 +27,8 @@ pkgs.stdenv.mkDerivation {
     runHook preCheck
     $CC -O2 -Wall -Wextra -Werror settings-persistence-test.c $(pkg-config --cflags --libs gtk+-3.0) -o settings-persistence-test
     ./settings-persistence-test
+    $CC -O2 -Wall -Wextra -Werror remote-debugging-test.c $(pkg-config --cflags --libs gtk+-3.0) -o remote-debugging-test
+    xvfb-run -a ./remote-debugging-test
     runHook postCheck
   '';
   installPhase = ''

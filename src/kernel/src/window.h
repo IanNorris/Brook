@@ -486,6 +486,11 @@ uint32_t WmSnapshotDebugWindows(WmDebugWindow* out,uint32_t capacity,uint64_t* t
 uint64_t WmCaptureProtectionEpoch();
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation);
 uint32_t WmGetCaptureMasks(CaptureMaskRect* out);
+struct ChromeStyle;
+ChromeStyle WmChromeStyle();
+bool WmPairingPrivacyArmed();
+void WmSetPairingCaptureMask(DesktopRect rect);
+void WmOpenRemoteDebugging();
 bool WmExcludeOwnedWindowFromCapture(Process* proc, uint32_t wmId);
 int WmCopyDebugWindowBuffer(uint32_t id,uint64_t incarnation,uint32_t* out,uint64_t capacityPixels,
                             uint32_t* width,uint32_t* height,uint32_t* scale);

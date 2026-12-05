@@ -47,6 +47,7 @@
 #include "window.h"
 #include "nv_layer.h"
 #include "desktop_shell_surfaces.h"
+#include "debug_pairing_desktop.h"
 #include "system_notification.h"
 #include "agent_status.h"
 #include "desktop_disk_popup.h"
@@ -689,14 +690,16 @@ bool CompositorReleaseDebugFrame(uint32_t token,uint64_t owner)
     if (!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner) return false;
     g_debugFrame={};return true;
 }
-int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,void* destination,uint32_t bytes)
+int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,void* destination,uint32_t bytes,
+                                 bool trustedOverlay)
 {
     CompositorMutexGuard guard(&g_debugFrameLock);
     ExpireDebugFrameLocked();
     if(!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner)return -116;
     if(g_debugFrame.state!=DebugFrameState::Ready)return -11;
     if(g_debugFrameSessionEpoch!=SessionLockCaptureEpoch())return -13;
-    if (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) return -13;
+    if (g_debugFrameOverlay ? (!trustedOverlay && WmPairingPrivacyArmed()) :
+        g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) return -13;
     if (g_debugFrameWindowId) {
         const int result = WmCheckWindowCapture(g_debugFrameWindowId, g_debugFrameWindowIncarnation);
         if (result) return result;
@@ -705,7 +708,8 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     if(!destination || bytes>65536 || offset>length || bytes>length-offset)return -22;
     if(bytes)memcpy(destination,reinterpret_cast<const uint8_t*>(g_debugFrame.address)+offset,bytes);
     if (g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
-        (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
+        (g_debugFrameOverlay ? (!trustedOverlay && WmPairingPrivacyArmed()) :
+         g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
         if (bytes) memset(destination, 0, bytes);
         return -13;
     }
@@ -2360,6 +2364,7 @@ struct ShellFrame {
     uint8_t detached[WM_SHELL_SURFACE_LIMIT];
     uint32_t fallbackMask = 0;
     AgentStatusView agent;
+    PairingSheetLayout pairing;
     int32_t agentMouseX{}, agentMouseY{};
 };
 
@@ -2393,9 +2398,13 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     WmShellSurface restart{WmShellSurfaceKind::RestartPrompt,0,0,0,0,true};
     const bool restartVisible=WmRestartPromptRect(primary.w,primary.h,&restart.x,&restart.y,&restart.w,&restart.h);
     frame.agent = AgentStatusSnapshot();
+    if (restartVisible) DebugPairingDesktopLocked();
+    else frame.pairing = DebugPairingFrame(primary.w,WmDesktopHeight(primary.h),primary.x,primary.y,WmDesktopMetrics(),now);
     WmShellSurface agent{WmShellSurfaceKind::AgentStatus,0,0,0,0,true};
-    const bool agentVisible = frame.agent.visible && !restartVisible &&
-        WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h);
+    const auto pairing=frame.pairing.panel;
+    if (pairing.w) agent={WmShellSurfaceKind::AgentStatus,pairing.x,pairing.y,uint32_t(pairing.w),uint32_t(pairing.h),false};
+    const bool agentVisible = !restartVisible && (pairing.w || (frame.agent.visible &&
+        WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h)));
     frame.agentMouseX = int32_t(int64_t(mx) - primary.x);
     frame.agentMouseY = int32_t(int64_t(my) - primary.y);
     const uint32_t count = WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup, tray.menu,
@@ -2504,7 +2513,10 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         kindMask |= 1u << uint32_t(restart.kind);
         append(restart,primary,ShellServiceCapture(restart,primary.w,primary.h,now,x,y),0);
     }
-    if (agentVisible) {
+    if (agentVisible && pairing.w) {
+        const uint64_t key = (uint64_t{1} << 63) ^ DebugPairingPaintKey() ^ WmBackdropStyleVersion();
+        append(agent,primary,key,0);
+    } else if (agentVisible) {
         const auto hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
                                               frame.agentMouseX, frame.agentMouseY);
         const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 16 +
@@ -2532,7 +2544,9 @@ static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t*
         return;
     uint32_t* base = pixels + uint64_t(view.y) * stride + uint32_t(view.x);
     if (surface.kind == WmShellSurfaceKind::AgentStatus) {
-        WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
+        if (frame.pairing.panel.w)
+            DebugPairingPaint(frame.pairing,WmChromeStyle(),{base,stride,view.w,view.h});
+        else WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
         return;
     }
     if (!(frame.fallbackMask >> i & 1u)) {
@@ -3577,6 +3591,10 @@ static void CompositorInputWM()
             return;
         }
         if (ev.sequence && ev.sequence <= SessionLockInputCutoff()) continue;
+        int32_t pairingX=0,pairingY=0;
+        if (ev.type==InputEventType::MouseButtonDown && ev.scanCode==0)
+            MouseGetPosition(&pairingX,&pairingY);
+        if (DebugPairingHandleInput(ev,localSeat,pairingX,pairingY)) continue;
 #ifndef BROOK_HOST_TEST
         if (ev.type >= InputEventType::MouseMove)
             BootTimingPointerMark(BootPointerEvent::Wm, static_cast<uint8_t>(ev.type));
@@ -5811,7 +5829,7 @@ static void CompositorLoop()
         return;
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
-    if (SessionLocked()) { CompositorLockedFrame(); return; }
+    if (SessionLocked()) { DebugPairingDesktopLocked(); CompositorLockedFrame(); return; }
     if (ShutdownReadyForManualPowerOff()) {
         static uint64_t presentedDisplay;
         const uint64_t epoch = __atomic_add_fetch(&g_compositorEpoch, 1, __ATOMIC_ACQ_REL);
@@ -5910,7 +5928,7 @@ static void CompositorLoop()
     if (WmIsActive())
     {
         CompositorLoopWM(clientFrame, captureScene);
-        if (SessionLocked()) { CompositorLockedFrame(); return; }
+        if (SessionLocked()) { DebugPairingDesktopLocked(); CompositorLockedFrame(); return; }
     }
     else
     {

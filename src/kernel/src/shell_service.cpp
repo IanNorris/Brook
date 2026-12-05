@@ -566,7 +566,7 @@ uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& surfac
         ChromeBuildTaskbar({&model.taskbar, buttons, model.launcherOpen, model.icons[ChromeShellModel::AppsIcon].View(),
                            model.networkConnected, model.volumeControl, model.volumeAvailable, model.agentShown,
                            model.agentStale, model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY,
-                           &model.tray}, style, d->list);
+                           &model.tray, model.pairingCode}, style, d->list);
         if (model.taskbar.hud.w > 0)
             ChromeBuildCompactHud({model.taskbar.hud, model.compactTelemetry.View(), model.hudTick}, style, d->list);
     }

@@ -1,4 +1,5 @@
 #include "session_lock.h"
+#include "debug_pairing_desktop.h"
 #include "intel_bdw_scanout_target.h"
 // syscall_brook_desktop.cpp -- Brook desktop syscalls: layer capture, scene graph, debug frame, overlay.
 //
@@ -496,6 +497,22 @@ int64_t sys_brook_scene_ctl(uint64_t fd,uint64_t op,uint64_t arg,uint64_t size,
 // Root-only completed-frame copy. The compositor lock never spans user memory
 // faults, network I/O or filesystem I/O. Process incarnation prevents PID reuse
 // from inheriting another process's capture; abandoned leases expire boundedly.
+int64_t sys_brook_debug_pairing_ui(uint64_t op, uint64_t buffer, uint64_t bytes,
+                                    uint64_t unused0,uint64_t unused1,uint64_t unused2)
+{
+    if (unused0 || unused1 || unused2 || !buffer) return -EINVAL;
+    if (op == BROOK_DEBUG_PAIRING_QUERY && bytes == sizeof(BrookDebugPairingUiStatus)) {
+        const auto status=brook::DebugPairingUiStatus();
+        return CopyToUser(buffer,&status,sizeof(status)) ? 0 : -EFAULT;
+    }
+    if (op == BROOK_DEBUG_PAIRING_OPEN && bytes == sizeof(BrookDebugPairingUiRequest)) {
+        BrookDebugPairingUiRequest request{};
+        if (!CopyFromUser(&request,buffer,sizeof(request))) return -EFAULT;
+        return brook::DebugPairingOpen(request);
+    }
+    return -EINVAL;
+}
+
 int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
@@ -585,6 +602,11 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
     const uint64_t owner=proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation;
     const bool nv=DesktopNvCaptureOwner(proc,owner);
     if(!nv && !DesktopIntelRendererEnabled())return -ENODEV;
+    // An old overlay lease can retain the private sheet even after it closes.
+    // Keep this restriction armed for the boot once any pairing code is drawn.
+    const bool trustedOverlay = nv || DesktopIntelCaptureOwner(proc,owner);
+    if (WmPairingPrivacyArmed() && !trustedOverlay)
+        return -EACCES;
     if(token>0xffffffffULL || (reserved &&
        (op!=BROOK_DESKTOP_OVERLAY_CURSOR ||
         (reserved!=BROOK_DESKTOP_CURSOR_PLANE_V1 && reserved!=BROOK_DESKTOP_CURSOR_PLANE_V2 &&
@@ -606,7 +628,7 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
     if(op==2){
         if(!length || length>BROOK_DEBUG_FRAME_CHUNK)return -EINVAL;
         void* staged=kmalloc(uint32_t(length));if(!staged)return -ENOMEM;
-        int64_t result=CompositorReadDebugFrame(uint32_t(token),owner,offset,staged,uint32_t(length));
+        int64_t result=CompositorReadDebugFrame(uint32_t(token),owner,offset,staged,uint32_t(length),trustedOverlay);
         if(result>0 && !CopyToUser(destination,staged,uint32_t(result)))result=-EFAULT;
         kfree(staged);return result;
     }
