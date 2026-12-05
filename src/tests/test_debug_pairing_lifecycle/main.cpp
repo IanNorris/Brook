@@ -16,6 +16,27 @@ static void TestBootstrapPolicy()
     assert(IsLocalApproval(true, true, 20, 21));
 }
 
+static void TestListenerPolicy()
+{
+    const auto off = [](ListenerPlan plan) { return !plan.pairing && !plan.legacyOperators && !plan.pairedOperators; };
+    assert(off(SelectListeners(InstallPolicy::Fresh, true, true, true, true, true, false)));
+    assert(off(SelectListeners(InstallPolicy::Local, false, true, true, true, true, false)));
+    assert(off(SelectListeners(InstallPolicy::Local, true, true, true, false, true, false)));
+    assert(off(SelectListeners(InstallPolicy::Local, true, true, true, true, true, true)));
+    assert(off(SelectListeners(InstallPolicy::Local, true, false, true, true, false, false)));
+    assert(off(SelectListeners(InstallPolicy::Local, true, true, false, true, false, false)));
+
+    auto pending = SelectListeners(InstallPolicy::Local, true, true, true, true, false, false);
+    assert(pending.pairing && !pending.pairedOperators && !pending.legacyOperators);
+    auto restarted = SelectListeners(InstallPolicy::Local, true, false, false, true, true, false);
+    assert(!restarted.pairing && restarted.pairedOperators && !restarted.legacyOperators);
+    auto legacy = SelectListeners(InstallPolicy::Legacy, false, false, false, false, true, false);
+    assert(!legacy.pairing && legacy.legacyOperators && !legacy.pairedOperators);
+    auto migration = SelectListeners(InstallPolicy::Legacy, true, true, true, true, true, false);
+    assert(migration.pairing && migration.legacyOperators && !migration.pairedOperators);
+    assert(off(SelectListeners(InstallPolicy::Legacy, false, false, false, false, true, true)));
+}
+
 static void TestExpiryAndDisable()
 {
     Window code;
@@ -83,8 +104,9 @@ static void TestProofAndRegeneration()
 int main()
 {
     TestBootstrapPolicy();
+    TestListenerPolicy();
     TestExpiryAndDisable();
     TestThreeAttempts();
     TestProofAndRegeneration();
-    std::puts("DEBUG_PAIRING_LIFECYCLE_PASS local origin, legacy, expiry, three attempts, replay");
+    std::puts("DEBUG_PAIRING_LIFECYCLE_PASS local origin, legacy, listener policy, expiry, three attempts, replay");
 }

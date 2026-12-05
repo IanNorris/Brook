@@ -16,6 +16,26 @@ enum class AttemptOutcome : uint8_t { Failed, ProofVerified };
 enum class InstallPolicy : uint8_t { Fresh, Legacy, Local };
 enum class PolicyRead : uint8_t { Missing, Valid, Invalid };
 
+struct ListenerPlan {
+    bool pairing = false;
+    bool legacyOperators = false;
+    bool pairedOperators = false;
+};
+
+// Inputs come from the authenticated boot policy and the checked local
+// controller, never from a network request. A local disable overrides both
+// listeners immediately, before the controller acknowledges persistence.
+constexpr ListenerPlan SelectListeners(InstallPolicy policy, bool locallyEnabled, bool codeActive,
+                                       bool pakeReady, bool pairedIdentityReady,
+                                       bool usableOperatorKeys, bool disableInProgress)
+{
+    if (disableInProgress || policy == InstallPolicy::Fresh) return {};
+    if (policy == InstallPolicy::Legacy)
+        return {locallyEnabled && codeActive && pakeReady && pairedIdentityReady, usableOperatorKeys, false};
+    if (!locallyEnabled || !pairedIdentityReady) return {};
+    return {codeActive && pakeReady, false, usableOperatorKeys};
+}
+
 // Only missing local policy on an independently recognized legacy install
 // preserves embedded enrollment. Invalid or unreadable local state fails closed.
 constexpr InstallPolicy SelectInstallPolicy(PolicyRead local, bool existingLegacyInstall)
