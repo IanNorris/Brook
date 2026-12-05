@@ -20,6 +20,7 @@
 #include "vfs.h"
 #include "vfs_path.h"
 #include "device.h"
+#include "device_storage_policy.h"
 #include "sync/kmutex.h"
 #include "memory/physical_memory.h"
 #include "memory/virtual_memory.h"
@@ -995,6 +996,8 @@ int AhciPhysicalBlockToolsFinalSync() {
 #endif
 int AhciReadOnlySector(uint64_t lba,void* output) {
     if(!output || !__atomic_load_n(&published,__ATOMIC_ACQUIRE))return -22;
+    if (DeviceGenericStorageEnabled())
+        return lba <= (~uint64_t{0}) / 512 ? device.ops->read(&device, lba * 512, output, 512) : -22;
     NormalIoGuard guard;
     if(!guard.admitted)return -5;
     if(!status.ready || lba>=status.sectors)return -22;
@@ -1007,7 +1010,7 @@ bool AhciPanicTestFatCandidate() {
     return panicTestFat && __atomic_load_n(&published,__ATOMIC_ACQUIRE);
 }
 bool AhciPanicTestMapSectors(const uint64_t* sectors,uint32_t count,uint64_t first,uint64_t length) {
-    if(!panicTestFat || panicTestReady || !sectors || count!=PanicJournalSectors ||
+    if(DeviceGenericStorageEnabled() || !panicTestFat || panicTestReady || !sectors || count!=PanicJournalSectors ||
        !__atomic_load_n(&published,__ATOMIC_ACQUIRE) || !length ||
        first>=status.sectors || length>status.sectors-first)return false;
     NormalIoGuard guard;if(!guard.admitted || !status.ready)return false;
@@ -1052,7 +1055,7 @@ bool AhciGuardPanicRecoveryMapSectors(const uint64_t* sectors,uint32_t count,uin
 }
 #endif
 void AhciPanicReserveBeforeHalt() {
-    if(!panicTestReady)return;
+    if(DeviceGenericStorageEnabled() || !panicTestReady)return;
     const auto request=panicGate.RequestPanic();
     if(request==AhciPanicGate::Request::Unavailable)return;
     panicReservationRequested=true;
@@ -1113,7 +1116,7 @@ static void RecoverGateFromParkedOwner() {
 }
 void AhciPanicTestCapture() {
     const uint8_t* packet=nullptr;uint32_t bytes=0;
-    if(!panicTestReady || !PanicCapturedPacket(&packet,&bytes))return;
+    if(DeviceGenericStorageEnabled() || !panicTestReady || !PanicCapturedPacket(&packet,&bytes))return;
     RecoverGateFromParkedOwner();
     if(!(panicReservationRequested?panicGate.PanicOwned():panicGate.EnterPanic())) {
 #if defined(BROOK_SSD_AUTO_RECOVERY)
@@ -1165,7 +1168,8 @@ int AhciReadOnlyExportRead(uint64_t offset,void* output,uint32_t length) {
     if(!__atomic_load_n(&published,__ATOMIC_ACQUIRE) || !exportEnabled || writeEnabled)return -30;
     if(!output || !length || length>BROOK_AHCI_EXPORT_CHUNK || (length&511) || (offset&511) ||
        offset>status.sectors*512 || length>status.sectors*512-offset)return -22;
-    const int result=Read(&device,offset,output,length);
+    const int result=DeviceGenericStorageEnabled() ?
+        device.ops->read(&device,offset,output,length) : Read(&device,offset,output,length);
     return result==int(length)?result:-5;
 }
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS)

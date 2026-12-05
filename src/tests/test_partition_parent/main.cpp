@@ -1,4 +1,5 @@
 #include "../../kernel/src/gpt.h"
+#include "../../kernel/src/device_storage_policy.h"
 #include "../../kernel/src/ssd_install_source_identity.h"
 #include <cassert>
 #include <cstring>
@@ -7,6 +8,10 @@ using namespace brook;
 static std::vector<Device*> devices;
 static uint8_t mbr[512];
 extern "C" bool brook::DeviceRegister(Device* d){devices.push_back(d);return true;}
+bool brook::DeviceGenericStorageEnabled() { return false; }
+bool brook::DeviceIsRegisteredGptAlias(Device*) { return false; }
+bool brook::DeviceRegisterGptAlias(Device* d, const DeviceGptAlias&) { return DeviceRegister(d); }
+
 extern "C" bool brook::DeviceIsRegistered(Device* d){for(auto* v:devices)if(v==d)return true;return false;}
 extern "C" Device* brook::DeviceFind(const char* name){for(auto* v:devices)if(!strcmp(v->name,name))return v;return nullptr;}
 extern "C" int brook::DeviceWrite(Device*,uint64_t,const void*,uint64_t){return -1;}

@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "device.h"
+#include "device_storage_policy.h"
 #include "vfs_object.h"
 #include "vfs_path.h"
 #include "mount_namespace.h"
@@ -728,6 +729,35 @@ bool VfsMount(const char* mountPoint, const char* fsName, uint8_t pdrv)
 { return VfsMountConfigured(mountPoint,fsName,pdrv,0); }
 bool VfsMountConfigured(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes)
 { return VfsMountConfiguredWithPublication(mountPoint,fsName,pdrv,attributes,nullptr); }
+// Some RAM-only host VFS fixtures do not link block drivers.
+__attribute__((weak)) bool DeviceGenericStorageEnabled();
+__attribute__((weak)) bool DeviceAdmitStorageMount(Device*, bool&);
+__attribute__((weak)) Device* FatFsBoundDevice(uint8_t);
+extern "C" __attribute__((weak)) Device* Ext2BoundDevice(uint8_t);
+
+static bool VfsApplyStoragePolicy(const char* fsName, uint8_t pdrv, uint64_t& attributes,
+                                  bool* forcedReadOnly = nullptr)
+{
+    if (!DeviceGenericStorageEnabled || !DeviceGenericStorageEnabled())
+        return true;
+    if (StrEq(fsName, "tmpfs") || StrEq(fsName, "devpts") ||
+        StrEq(fsName, "procfs") || StrEq(fsName, "mqueue"))
+        return true;
+    Device* device = nullptr;
+    if (StrEq(fsName, "fatfs") && FatFsBoundDevice)
+        device = FatFsBoundDevice(pdrv);
+    if (StrEq(fsName, "ext2") && Ext2BoundDevice)
+        device = Ext2BoundDevice(pdrv);
+    bool readOnly = false;
+    if (!device || !DeviceAdmitStorageMount || !DeviceAdmitStorageMount(device, readOnly))
+        return false;
+    if (readOnly)
+        attributes |= MountReadOnly;
+    if (forcedReadOnly)
+        *forcedReadOnly = readOnly;
+    return true;
+}
+
 bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes,uint64_t* publication)
 {
     if(publication)*publication=0;
@@ -738,6 +768,7 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
     FileMutationGuard mutation;
     if (!mountPoint || mountPoint[0]!='/' || !fsName ||
         StrLen(mountPoint)>=sizeof(MountEntry::mountPoint)) return false;
+    if (!VfsApplyStoragePolicy(fsName, pdrv, attributes)) return false;
     const bool isRoot=StrEq(mountPoint,"/");
     // Root replacement and unresolved object attachments are deliberately not
     // supported. Production boot installs the root before any child mounts.

@@ -1,0 +1,47 @@
+#pragma once
+
+#include "device.h"
+#include "../../shared/update/install_recovery_storage.h"
+
+namespace brook {
+
+struct DeviceGptAlias {
+    Device* parent;
+    uint32_t entry;
+    install_boot::PartUuid uuid;
+    install_boot::VolumeExtent bytes;
+};
+
+// Boot must opt in before registering physical block devices or mounting
+// filesystems. A failure is fatal for that generic storage path.
+bool DeviceEnableGenericStorage();
+bool DeviceGenericStorageEnabled();
+bool DeviceRegisterGptAlias(Device*, const DeviceGptAlias&);
+bool DeviceIsRegisteredGptAlias(Device*);
+
+// A parent identity is a nonzero registration cookie, never a name or a
+// Device pointer. Snapshot discovery must capture the inventory epoch before
+// its reads. Physical attach/detach revokes current admission.
+uintptr_t DeviceGenericParentIdentity(Device*);
+uint64_t DeviceGenericInventoryEpoch();
+bool DevicePublishGenericStorage(const install_boot::VolumeResolution&, uint64_t inventoryEpoch);
+bool DevicePublishGenericRecoveryStorage(const install_boot::RecoveryVolumeAdmission&, uint64_t inventoryEpoch);
+
+// Kernel-only checked GPT and filesystem-identity discovery. No ordinary
+// I/O or userspace maintenance path gets this bypass. Each operation is
+// bounded to the pinned physical parent's capacity.
+int DeviceGenericDiscoveryRead(Device* parent, uint64_t inventoryEpoch,
+                               uint64_t offset, void* output, uint32_t bytes);
+
+// Leaves legacy policy unchanged. In generic mode only a known partition or
+// trusted volatile block may mount. readOnly is strengthened, never cleared.
+bool DeviceAdmitStorageMount(Device*, bool& readOnly);
+
+// Trusted recovery worker only. The lease table must keep this live record
+// pinned until submission returns. Normal leased I/O cannot use this path.
+int DeviceRecoveryWriteLeased(Device* partition, Device* extentOwner, uint64_t offset,
+                              const void* data, uint64_t bytes,
+                              install_boot::RecoveryWriteRequest,
+                              const install_boot::ActiveRecoveryWriteLease&);
+
+} // namespace brook

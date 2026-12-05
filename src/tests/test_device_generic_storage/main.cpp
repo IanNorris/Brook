@@ -1,0 +1,181 @@
+#include "device_storage_policy.h"
+#include "block_write_leases.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+using namespace brook;
+using namespace brook::install_boot;
+
+unsigned reads = 0, writes = 0, ioctls = 0;
+uint64_t last = 0;
+Device* changedDriver = nullptr;
+
+int Read(Device* dev, uint64_t offset, void* output, uint64_t bytes)
+{
+    ++reads;
+    changedDriver = dev;
+    last = offset;
+    std::memset(output, 0x27, bytes);
+    return static_cast<int>(bytes);
+}
+int Write(Device* dev, uint64_t offset, const void*, uint64_t bytes)
+{
+    ++writes;
+    changedDriver = dev;
+    last = offset;
+    return static_cast<int>(bytes);
+}
+int Control(Device*, uint32_t command, void* data)
+{
+    ++ioctls;
+    if (command == DEVICE_IOCTL_USB_TAGGED_READ && data) {
+        last = static_cast<UsbTaggedRead*>(data)->offset;
+        return static_cast<int>(static_cast<UsbTaggedRead*>(data)->bytes);
+    }
+    return 0;
+}
+int MustNotDispatch(Device*, uint64_t, void*, uint64_t)
+{
+    assert(false && "legacy partition callback recursed");
+    return -1;
+}
+const BlockDeviceOps PhysicalOps{Read, Write, Control, nullptr,
+    [](Device*) -> uint64_t { return 1024; }, [](Device*) -> uint32_t { return 512; }};
+const BlockDeviceOps AliasOps{MustNotDispatch, nullptr, nullptr, nullptr, nullptr, nullptr};
+const DeviceOps* AsOps(const BlockDeviceOps& ops) { return reinterpret_cast<const DeviceOps*>(&ops); }
+Device parent{AsOps(PhysicalOps), "test-medium", DeviceType::Block, nullptr};
+Device esp{AsOps(AliasOps), "test-esp", DeviceType::Block, nullptr};
+Device data{AsOps(AliasOps), "test-data", DeviceType::Block, nullptr};
+Device denied{AsOps(AliasOps), "test-denied", DeviceType::Block, nullptr};
+Device mismatch{AsOps(AliasOps), "test-forged-partition", DeviceType::Block, nullptr};
+Device volatileBlock{AsOps(PhysicalOps), "test-memory-backed", DeviceType::Block, nullptr};
+
+PartUuid Id(uint8_t x) { return {{x}}; }
+constexpr uint64_t Generation = 7, Sector = 512;
+}
+
+namespace brook {
+bool RamdiskUsesMemoryBacking(const Device* device) { return device == &volatileBlock; }
+bool ModuleRetainAddresses(const uintptr_t*, uint32_t) { return true; }
+extern "C" void SerialPuts(const char*) {}
+extern "C" void SerialPrintf(const char*, ...) {}
+struct Process;
+static uintptr_t caller = 123;
+Process* ProcessCurrent() { return reinterpret_cast<Process*>(caller); }
+}
+
+int main()
+{
+    using namespace brook;
+    using namespace brook::install_boot;
+
+    // Legacy keeps published driver ops and permits normal reads.
+    assert(DeviceRegister(&parent));
+    assert(parent.ops == AsOps(PhysicalOps));
+    assert(!DeviceEnableGenericStorage());
+    char byte = 0;
+    assert(parent.ops->read(&parent, 0, &byte, 1) == 1 && byte == 0x27);
+    assert(DeviceUnregister(&parent));
+
+    assert(DeviceRegister(&volatileBlock));
+    assert(DeviceEnableGenericStorage());
+    assert(volatileBlock.ops == AsOps(PhysicalOps));
+    bool readOnly = false;
+    assert(DeviceAdmitStorageMount(&volatileBlock, readOnly) && !readOnly);
+    assert(DeviceRegister(&parent) && parent.ops != AsOps(PhysicalOps));
+    const auto identity = DeviceGenericParentIdentity(&parent);
+    const auto inventory = DeviceGenericInventoryEpoch();
+    assert(identity && inventory && DeviceBlockCount(&parent) == 1024);
+
+    assert(DeviceRegisterGptAlias(&esp, {&parent, 1, Id(1), {128 * Sector, 100 * Sector}}));
+    assert(DeviceRegisterGptAlias(&data, {&parent, 2, Id(2), {228 * Sector, 100 * Sector}}));
+    assert(DeviceRegisterGptAlias(&denied, {&parent, 3, Id(3), {328 * Sector, 100 * Sector}}));
+    assert(DeviceRegisterGptAlias(&mismatch, {&parent, 2, Id(2), {229 * Sector, 100 * Sector}}));
+    assert(!DeviceIsRegisteredGptAlias(&data) && !DeviceGenericParentIdentity(&data));
+
+    const auto originalReads = reads;
+    assert(parent.ops->read(&parent, 228 * Sector, &byte, 1) == -13);
+    assert(data.ops->read(&data, 0, &byte, 1) == -13);
+    assert(data.ops->write(&data, 0, &byte, 1) == -30);
+    assert(!DeviceAdmitStorageMount(&data, readOnly) && !DeviceBlockCount(&data));
+    assert(data.ops->ioctl(&data, DEVICE_IOCTL_READ_ONLY, nullptr) == 1);
+    assert(data.ops->ioctl(&data, DEVICE_IOCTL_FLUSH, nullptr) == -13);
+    assert(parent.ops->ioctl(&parent, DEVICE_IOCTL_USB_UNMAP, nullptr) == -95);
+    assert(parent.ops->ioctl(&parent, DEVICE_IOCTL_WRITE_WINDOW, nullptr) == -95);
+    assert(reads == originalReads && !writes && !ioctls);
+    assert(DeviceGenericDiscoveryRead(&parent, inventory, 512, &byte, 1) == 1);
+    assert(DeviceGenericDiscoveryRead(&data, inventory, 0, &byte, 1) == -13);
+    assert(DeviceGenericDiscoveryRead(&parent, inventory - 1, 512, &byte, 1) == -13);
+
+    const GptDiskCandidate disk{identity, 1024, 34, 990, Sector, VolumeTransport::Internal};
+    const InstallEspAnchor boot{identity, Id(1), 128, 100, Sector, 1};
+    const GptPartitionCandidate parts[]{
+        {identity, 1, 128, 100, Id(1), EfiSystemType, VolumeFilesystem::Fat, "EFI"},
+        {identity, 2, 228, 100, Id(2), Id(10), VolumeFilesystem::Ext2, "DATA"},
+        {identity, 3, 328, 100, Id(3), Id(11), VolumeFilesystem::Other, "Foreign"},
+    };
+    Config config{};
+    config.volumes.esp = Id(1);
+    config.volumes.dataMatch = DataMatch::PartUuid;
+    config.volumes.dataUuid = Id(2);
+    config.access.none = {1, {Id(3)}};
+    RecoveryVolumeAdmission recovery;
+    assert(recovery.Prepare(Generation, boot, &config, nullptr, &disk, 1, parts, 3) == ResolveError::None);
+    assert(!DevicePublishGenericRecoveryStorage(recovery, inventory - 1));
+    assert(DevicePublishGenericRecoveryStorage(recovery, inventory));
+
+    assert(DeviceIsRegisteredGptAlias(&data));
+    assert(!DeviceIsRegisteredGptAlias(&denied) && !DeviceIsRegisteredGptAlias(&mismatch));
+    assert(DeviceAdmitStorageMount(&data, readOnly) && readOnly);
+    assert(!DeviceAdmitStorageMount(&denied, readOnly));
+    assert(!DeviceAdmitStorageMount(&mismatch, readOnly));
+    assert(!DeviceAdmitStorageMount(&parent, readOnly));
+    assert(DeviceBlockCount(&data) == 100 && !DeviceBlockCount(&denied));
+    assert(data.ops->read(&data, 17, &byte, 1) == 1 && last == 228 * Sector + 17 && changedDriver == &parent);
+    assert(parent.ops->read(&parent, 228 * Sector + 17, &byte, 1) == 1);
+    assert(mismatch.ops->read(&mismatch, 0, &byte, 1) == -13);
+    assert(parent.ops->read(&parent, 328 * Sector, &byte, 1) == -13);
+    assert(parent.ops->read(&parent, 228 * Sector - 1, &byte, 2) == -13);
+    assert(DeviceGenericDiscoveryRead(&parent, inventory, 512, &byte, 1) == -13);
+    UsbTaggedRead request{19, &byte, 1, UsbReadSource::Bench};
+    assert(data.ops->ioctl(&data, DEVICE_IOCTL_USB_TAGGED_READ, &request) == 1 &&
+           last == 228 * Sector + 19 && request.offset == 19);
+    assert(denied.ops->ioctl(&denied, DEVICE_IOCTL_USB_TAGGED_READ, &request) == -13);
+    assert(data.ops->ioctl(&data, DEVICE_IOCTL_USB_SYSTEM_TRANSPORT, nullptr) == -95);
+    assert(denied.ops->ioctl(&denied, DEVICE_IOCTL_FLUSH, nullptr) == -13);
+    assert(DeviceFlush(&data) == 0);
+
+    BlockWriteLease oldLease{reinterpret_cast<uintptr_t>(&parent), reinterpret_cast<uintptr_t>(&volatileBlock),
+                             228 * Sector, 100 * Sector};
+    assert(DeviceInstallBootWriteLeases(&oldLease, 1));
+    DeviceWriteWindow range{228 * Sector, Sector};
+    UsbUnmapBatch batch{&range, 1};
+    assert(DeviceWriteLeased(&parent, &volatileBlock, range.start, &byte, 1) == -30);
+    assert(DeviceWriteLeased(&parent, nullptr, range.start, &byte, 1) == -30);
+    assert(DeviceUsbUnmapLeased(&parent, &volatileBlock, batch) == -30);
+    assert(DeviceWrite(&data, 0, &byte, 1) == -30 && writes == 0);
+
+    RecoveryWriteRequest editor{caller, 91, RecoveryWritePurpose::ConfigRepair};
+    ActiveRecoveryWriteLease editorLease{editor, {{Generation, identity, 1}, Id(1), {128 * Sector, 100 * Sector}}};
+    assert(esp.ops->write(&esp, 0, &byte, 1) == -30);
+    assert(DeviceRecoveryWriteLeased(&esp, nullptr, 0, &byte, 1, editor, editorLease) == 1);
+    assert(writes == 1 && changedDriver == &parent && last == 128 * Sector);
+    assert(DeviceRecoveryWriteLeased(&parent, nullptr, 128 * Sector, &byte, 1, editor, editorLease) == -30);
+    ++caller;
+    assert(DeviceRecoveryWriteLeased(&esp, nullptr, 0, &byte, 1, editor, editorLease) == -30);
+    --caller;
+    assert(writes == 1);
+
+    Device newcomer{AsOps(PhysicalOps), "new-test-medium", DeviceType::Block, nullptr};
+    assert(DeviceRegister(&newcomer));
+    assert(DeviceGenericInventoryEpoch() != inventory);
+    assert(data.ops->read(&data, 0, &byte, 1) == -13 && !DeviceAdmitStorageMount(&data, readOnly));
+    assert(!DevicePublishGenericRecoveryStorage(recovery, inventory));
+    assert(DeviceUnregister(&newcomer));
+    assert(newcomer.ops->read(&newcomer, 0, &byte, 1) == -13);
+    assert(DeviceRegister(&newcomer) == false); // a retired gate must not redispatch
+    std::puts("generic device storage admission: ok");
+}

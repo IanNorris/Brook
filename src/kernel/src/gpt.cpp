@@ -1,4 +1,5 @@
 #include "gpt.h"
+#include "device_storage_policy.h"
 #include "partition_bounds.h"
 #include "strict_gpt_inventory.h"
 #include "kprintf.h"
@@ -104,12 +105,53 @@ static BlockDeviceOps s_partOps = {
     .block_size  = PartBlockSize,
 };
 
+Device* GptRegisterCheckedPartition(Device* parent, const uint8_t guid[16],
+                                    uint32_t entry, uint64_t firstLba, uint64_t sectors)
+{
+    if (!DeviceGenericStorageEnabled() || !parent || !guid || !entry || entry > 128 || !sectors ||
+        s_partPoolNext >= PART_POOL_SIZE || DeviceBlockSize(parent) != 512)
+        return nullptr;
+    const uint64_t diskSectors = DeviceBlockCount(parent);
+    if (firstLba >= diskSectors || sectors > diskSectors - firstLba ||
+        firstLba + sectors > (~uint64_t{0}) / 512)
+        return nullptr;
+
+    PartitionPriv& part = s_partPool[s_partPoolNext];
+    part = {};
+    part.parent = parent;
+    part.startByte = firstLba * 512;
+    part.lengthBytes = sectors * 512;
+    part.entryNumber = entry;
+    __builtin_memcpy(part.uniqueGuid, guid, sizeof(part.uniqueGuid));
+    uint32_t nameLength = 0;
+    while (nameLength < 10 && parent->name[nameLength]) {
+        part.name[nameLength] = parent->name[nameLength];
+        ++nameLength;
+    }
+    part.name[nameLength++] = 'p';
+    if (entry >= 100)
+        part.name[nameLength++] = '0' + entry / 100;
+    if (entry >= 10)
+        part.name[nameLength++] = '0' + (entry / 10) % 10;
+    part.name[nameLength] = '0' + entry % 10;
+
+    Device& device = s_partDevices[s_partPoolNext];
+    device = {reinterpret_cast<const DeviceOps*>(&s_partOps), part.name, DeviceType::Block, &part};
+    install_boot::PartUuid uuid{};
+    __builtin_memcpy(uuid.bytes, guid, sizeof(uuid.bytes));
+    if (!DeviceRegisterGptAlias(&device, {parent, entry, uuid, {part.startByte, part.lengthBytes}}))
+        return nullptr;
+    ++s_partPoolNext;
+    return &device;
+}
+
 Device* PartitionParentDevice(Device* partition) {
     if(!partition || !DeviceIsRegistered(partition))return nullptr;
     for(uint32_t i=0;i<s_partPoolNext;++i) {
         if(partition!=&s_partDevices[i])continue;
-        if(partition->ops!=reinterpret_cast<const DeviceOps*>(&s_partOps) ||
-           partition->priv!=&s_partPool[i])return nullptr;
+        const bool registered = DeviceGenericStorageEnabled() ? DeviceIsRegisteredGptAlias(partition) :
+            partition->ops == reinterpret_cast<const DeviceOps*>(&s_partOps);
+        if(!registered || partition->priv!=&s_partPool[i])return nullptr;
         Device* parent=s_partPool[i].parent;
         return parent && DeviceIsRegistered(parent)?parent:nullptr;
     }
@@ -247,7 +289,10 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
         d.type = DeviceType::Block;
         d.priv = &pp;
 
-        if (DeviceRegister(&d))
+        install_boot::PartUuid uuid{};
+        __builtin_memcpy(uuid.bytes, pp.uniqueGuid, sizeof(uuid.bytes));
+        if (DeviceRegisterGptAlias(&d, {parentDev, pp.entryNumber, uuid,
+                                       {pp.startByte, pp.lengthBytes}}))
         {
             SerialPrintf("gpt:   %s — LBA %lu..%lu (%lu MB)\n",
                          pp.name,
@@ -270,6 +315,7 @@ int GptProbeBootPartition(Device* parentDev) {
 }
 
 uint32_t MbrProbeDevice(Device* parentDev) {
+    if(DeviceGenericStorageEnabled())return 0;
     if(!parentDev || parentDev->type!=DeviceType::Block || !parentDev->ops || !parentDev->ops->read)return 0;
     const uint64_t blocks=DeviceBlockCount(parentDev);const uint32_t blockSize=DeviceBlockSize(parentDev);
     if(blockSize<512 || blocks>~uint64_t{0}/blockSize)return 0;

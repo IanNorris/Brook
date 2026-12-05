@@ -122,3 +122,39 @@ device and topology generation stable through submission. The caller
 must also enforce that the specific worker performs the intended
 operation. The pure model neither installs a lease nor opens or
 repairs a filesystem.
+
+## Kernel storage gate integration
+
+The generic block dispatcher is opt-in. Enable it before registering physical
+block devices on a validated generic boot. If enablement fails, stop generic
+storage setup. RAM-backed devices and legacy boots keep their existing dispatch.
+
+The kernel inventory collector takes the registry epoch and uses
+`DeviceGenericDiscoveryRead` to check the protective MBR, both GPT copies, and
+the bounded filesystem role probes. Discovery accepts only a registered
+physical descriptor and is available only while the policy is unresolved.
+The collector obtains the independently matched EFI boot-parent descriptor
+from the boot topology code and passes its `DeviceGenericParentIdentity` to
+the resolver. It registers the exact checked partitions with
+`GptRegisterCheckedPartition` before publishing the normal or Recovery
+snapshot for that epoch. The checked GPT path currently supports 512-byte
+logical sectors. Registration alone grants no partition access.
+
+The dispatcher matches partition GUID, entry, byte extent, physical parent,
+and generation. It normalizes each accepted operation once to the parent
+driver. Mount creation uses the same snapshot and locks forced read-only
+attributes. Recovery reads use ordinary block operations. Config repair,
+checked data repair, and evidence export need the recovery-specific entry
+point and a caller-owned purpose-tagged lease. The existing extent lease is
+also required for data repair. The recovery worker must keep the lease live
+through the driver call.
+
+A physical topology change returns the dispatcher to unresolved. Before a
+runtime republish or reuse of a drive slot, the boot/storage owner must drain
+and retire affected mounted filesystems, cached pages, and mappings. Blocking
+new raw I/O and mounts does not invalidate data already cached by VFS. Keep
+live replacement disabled until that lifecycle is wired. The generic policy
+also needs a matching hardware write-admission path where a driver starts
+read-only. Legacy USB write windows and autonomous AHCI panic disk writes
+remain unavailable in generic mode. The GOP and in-memory diagnostic paths
+can operate independently.

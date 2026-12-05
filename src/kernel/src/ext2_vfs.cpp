@@ -5380,3 +5380,9 @@ extern "C" bool Ext2BindDevice(uint8_t pdrv, brook::Device* dev)
     brook::SerialPrintf("ext2: drive %u → '%s'\n", pdrv, dev->name);
     return true;
 }
+
+extern "C" brook::Device* Ext2BoundDevice(uint8_t pdrv)
+{
+    return pdrv < brook::EXT2_MAX_MOUNTS ?
+        __atomic_load_n(&brook::g_ext2Devices[pdrv], __ATOMIC_ACQUIRE) : nullptr;
+}

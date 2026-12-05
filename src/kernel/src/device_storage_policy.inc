@@ -1,0 +1,537 @@
+// Included inside namespace brook in device.cpp. Registry lock protects
+// bindings, snapshot and I/O pins. No driver callback runs under that lock.
+__attribute__((weak)) bool RamdiskUsesMemoryBacking(const Device*);
+
+namespace {
+using namespace install_boot;
+
+bool TrustedVolatileBlock(const Device* device)
+{
+    return RamdiskUsesMemoryBacking && RamdiskUsesMemoryBacking(device);
+}
+
+enum class GenericMode { Unresolved, Normal, Recovery };
+struct GenericBinding {
+    const BlockDeviceOps* driver = nullptr;
+    Device* parent = nullptr;
+    uintptr_t cookie = 0;
+    DeviceGptAlias partition{};
+};
+struct GenericDispatch {
+    Device* parent = nullptr;
+    const BlockDeviceOps* driver = nullptr;
+    uint64_t offset = 0;
+};
+
+bool g_genericStorage = false;
+GenericMode g_genericMode = GenericMode::Unresolved;
+GenericBinding g_genericBindings[DEVICE_MAX]{};
+VolumeResolution g_genericNormal{};
+RecoveryVolumeAdmission g_genericRecovery{};
+uintptr_t g_genericCookie = 0;
+uint64_t g_genericInventory = 0;
+uint64_t g_genericGeneration = 0;
+size_t g_genericInflight = 0;
+
+int GenericBlockRead(Device*, uint64_t, void*, uint64_t);
+int GenericBlockWrite(Device*, uint64_t, const void*, uint64_t);
+int GenericBlockIoctl(Device*, uint32_t, void*);
+uint64_t GenericBlockCount(Device*);
+uint32_t GenericBlockSize(Device*);
+const BlockDeviceOps GenericBlockOps{
+    GenericBlockRead, GenericBlockWrite, GenericBlockIoctl, nullptr, GenericBlockCount, GenericBlockSize
+};
+
+const GenericBinding* BindingLocked(const Device* device)
+{
+    for (size_t i = 0; i < g_deviceCount; ++i)
+        if (g_devices[i] == device && g_genericBindings[i].driver)
+            return &g_genericBindings[i];
+    return nullptr;
+}
+
+void RevokeGenericInventoryLocked()
+{
+    g_genericMode = GenericMode::Unresolved;
+    ++g_genericInventory;
+}
+
+bool RegisterGenericBinding(Device* device, const DeviceGptAlias* alias)
+{
+    if (!g_genericStorage || device->type != DeviceType::Block || TrustedVolatileBlock(device))
+        return true;
+    if (device->ops == reinterpret_cast<const DeviceOps*>(&GenericBlockOps))
+        return false;
+    GenericBinding binding{};
+    binding.driver = reinterpret_cast<const BlockDeviceOps*>(device->ops);
+    if (alias) {
+        const auto* parent = BindingLocked(alias->parent);
+        if (!parent || parent->partition.entry || !alias->entry || alias->entry > 128 ||
+            (alias->bytes.start % 512) || (alias->bytes.length % 512) ||
+            alias->uuid == PartUuid{} || !alias->bytes.length ||
+            alias->bytes.start > (~uint64_t{0}) - alias->bytes.length)
+            return false;
+        binding.parent = alias->parent;
+        binding.cookie = parent->cookie;
+        binding.partition = *alias;
+    } else {
+        if (g_genericInflight || g_genericCookie == (~uintptr_t{0}) || g_genericInventory == (~uint64_t{0}))
+            return false;
+        binding.parent = device;
+        binding.cookie = ++g_genericCookie;
+        RevokeGenericInventoryLocked();
+    }
+    g_genericBindings[g_deviceCount] = binding;
+    device->ops = reinterpret_cast<const DeviceOps*>(&GenericBlockOps);
+    return true;
+}
+
+bool UnregisterGenericBinding(size_t index)
+{
+    if (!g_genericStorage)
+        return true;
+    const auto& existing = g_genericBindings[index];
+    if (existing.driver && (g_genericInflight || g_genericInventory == (~uint64_t{0})))
+        return false;
+    if (existing.driver && !existing.partition.entry)
+        RevokeGenericInventoryLocked();
+    for (size_t i = index; i + 1 < g_deviceCount; ++i)
+        g_genericBindings[i] = g_genericBindings[i + 1];
+    g_genericBindings[g_deviceCount - 1] = {};
+    // Keep the dispatcher on the detached descriptor so a stale reference
+    // cannot dispatch straight to a driver. Re-registration needs fresh ops.
+    return true;
+}
+
+const GenericBinding* ParentLocked(const GenericBinding& binding)
+{
+    const auto* parent = BindingLocked(binding.parent);
+    return parent && parent->cookie == binding.cookie && !parent->partition.entry ? parent : nullptr;
+}
+
+const ResolvedVolume* VolumeLocked(const GenericBinding& binding)
+{
+    if (!binding.partition.entry || !ParentLocked(binding) || g_genericMode == GenericMode::Unresolved)
+        return nullptr;
+    const bool recovery = g_genericMode == GenericMode::Recovery;
+    const size_t count = recovery ? g_genericRecovery.PartitionCount() : g_genericNormal.PartitionCount();
+    for (size_t i = 0; i < count; ++i) {
+        const auto* part = recovery ? g_genericRecovery.Partition(i) : g_genericNormal.Partition(i);
+        if (part->alias.parent == binding.cookie && part->alias.entry == binding.partition.entry)
+            return part->uuid == binding.partition.uuid && part->bytes == binding.partition.bytes ? part : nullptr;
+    }
+    return nullptr;
+}
+
+bool PlanDispatchLocked(Device* device, uint64_t offset, uint64_t bytes, SpanOperation operation,
+                        GenericDispatch& out, RecoveryWriteRequest request = {},
+                        const ActiveRecoveryWriteLease* active = nullptr)
+{
+    const auto* binding = BindingLocked(device);
+    if (!binding || g_genericMode == GenericMode::Unresolved)
+        return false;
+    const auto* parent = ParentLocked(*binding);
+    if (!parent || (binding->partition.entry && !VolumeLocked(*binding)))
+        return false;
+    const VolumeAlias alias{g_genericGeneration, binding->cookie, binding->partition.entry};
+    bool allowed = false;
+    if (g_genericMode == GenericMode::Normal && !active) {
+        allowed = g_genericNormal.CheckSpan(alias, offset, bytes, operation) == SpanResult::Eligible;
+    } else if (g_genericMode == GenericMode::Recovery && operation == SpanOperation::Read) {
+        allowed = g_genericRecovery.CheckRead(alias, offset, bytes) == SpanResult::Eligible;
+    } else if (g_genericMode == GenericMode::Recovery && active) {
+        allowed = g_genericRecovery.CheckWrite(alias, offset, bytes, request, active) == RecoveryWriteResult::Eligible;
+    }
+    if (!allowed)
+        return false;
+    out = {binding->parent, parent->driver, binding->partition.bytes.start + offset};
+    return true;
+}
+
+bool BeginDispatch(Device* device, uint64_t offset, uint64_t bytes, SpanOperation operation,
+                   GenericDispatch& out, RecoveryWriteRequest request = {},
+                   const ActiveRecoveryWriteLease* active = nullptr)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool admitted = PlanDispatchLocked(device, offset, bytes, operation, out, request, active);
+    if (admitted)
+        ++g_genericInflight;
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+bool BeginParentControl(Device* device, GenericDispatch& out, bool requireVolume, bool& readOnly)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(device);
+    const auto* parent = binding ? ParentLocked(*binding) : nullptr;
+    const auto* volume = binding ? VolumeLocked(*binding) : nullptr;
+    const bool admitted = parent && (!requireVolume || (volume && volume->mode != VolumeMode::None));
+    if (admitted) {
+        out = {binding->parent, parent->driver, 0};
+        readOnly |= !volume || volume->mode != VolumeMode::Write;
+        ++g_genericInflight;
+    }
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+void EndDispatch()
+{
+    SpinLockAcquire(&g_deviceLock);
+    --g_genericInflight;
+    SpinLockRelease(&g_deviceLock);
+}
+
+DeviceWriteAdmission ReserveGenericWrite(Device* original, const GenericDispatch& planned, Device* owner,
+                         uint64_t originalOffset, uint64_t bytes)
+{
+    const auto caller = WriteCaller();
+    const auto parent = reinterpret_cast<uintptr_t>(planned.parent);
+    SpinLockAcquire(&g_writeLock);
+    const bool ordinary = !owner && g_blockLeases.AllowOrdinary(parent, planned.offset, bytes) &&
+        (original == planned.parent || g_blockLeases.AllowOrdinary(
+            reinterpret_cast<uintptr_t>(original), originalOffset, bytes));
+    const bool leased = owner && g_blockLeases.AllowOwner(parent, reinterpret_cast<uintptr_t>(owner),
+                                                         planned.offset, bytes);
+    const bool rangeAllowed = ordinary || leased;
+    const bool admitted = rangeAllowed && g_writes.Enter(caller);
+    SpinLockRelease(&g_writeLock);
+    if (admitted)
+        return DeviceWriteAdmission::Admitted;
+    return rangeAllowed ? DeviceWriteAdmission::ShutdownBarrier : DeviceWriteAdmission::ExtentLease;
+}
+
+void EndGenericWrite()
+{
+    SpinLockAcquire(&g_writeLock);
+    g_writes.Leave();
+    SpinLockRelease(&g_writeLock);
+}
+
+DeviceWriteResult GenericWrite(Device* device, Device* leaseOwner, uint64_t offset, const void* data,
+                               uint64_t bytes, RecoveryWriteRequest request,
+                               const ActiveRecoveryWriteLease* active)
+{
+    using Admission = DeviceWriteAdmission;
+    GenericDispatch dispatch{};
+    if (!bytes)
+        return {0, Admission::Admitted};
+    if (!BeginDispatch(device, offset, bytes, SpanOperation::Write, dispatch, request, active))
+        return {-30, Admission::ExtentLease};
+    DeviceWriteResult result{-19, Admission::NoDevice};
+    if (dispatch.driver->write) {
+        const auto admission = ReserveGenericWrite(device, dispatch, leaseOwner, offset, bytes);
+        if (admission == Admission::Admitted) {
+            result = {dispatch.driver->write(dispatch.parent, dispatch.offset, data, bytes), Admission::Admitted};
+            EndGenericWrite();
+        } else {
+            result = {-30, admission};
+        }
+    }
+    EndDispatch();
+    return result;
+}
+
+int GenericUnmapLeased(Device* parent, Device* owner, UsbUnmapBatch& batch)
+{
+    if (!owner)
+        return -30;
+    const uint32_t count = batch.count;
+    const auto* source = batch.ranges;
+    if (!count || count > UsbUnmapMaxRanges || !source)
+        return -22;
+    DeviceWriteWindow requested[UsbUnmapMaxRanges];
+    for (size_t i = 0; i < count; ++i)
+        requested[i] = source[i];
+    GenericDispatch dispatch{};
+    SpinLockAcquire(&g_deviceLock);
+    bool allowed = true;
+    for (size_t i = 0; i < count && allowed; ++i) {
+        const auto& range = requested[i];
+        allowed = PlanDispatchLocked(parent, range.start, range.length, SpanOperation::Write, dispatch) &&
+                  dispatch.parent == parent;
+    }
+    if (allowed)
+        ++g_genericInflight;
+    SpinLockRelease(&g_deviceLock);
+    if (!allowed)
+        return -30;
+
+    const auto caller = WriteCaller();
+    SpinLockAcquire(&g_writeLock);
+    for (size_t i = 0; i < count && allowed; ++i) {
+        const auto& range = requested[i];
+        allowed = g_blockLeases.AllowOwner(reinterpret_cast<uintptr_t>(parent), reinterpret_cast<uintptr_t>(owner),
+                                           range.start, range.length);
+    }
+    allowed = allowed && g_writes.Enter(caller);
+    SpinLockRelease(&g_writeLock);
+    int result = -30;
+    if (allowed) {
+        UsbUnmapBatch pinned{requested, count};
+        result = dispatch.driver->ioctl ? dispatch.driver->ioctl(parent, DEVICE_IOCTL_USB_UNMAP, &pinned) : -95;
+        EndGenericWrite();
+    }
+    EndDispatch();
+    return result;
+}
+
+int GenericBlockRead(Device* device, uint64_t offset, void* data, uint64_t bytes)
+{
+    if (!bytes)
+        return 0;
+    GenericDispatch dispatch{};
+    if (!BeginDispatch(device, offset, bytes, SpanOperation::Read, dispatch))
+        return -13;
+    const int result = dispatch.driver->read ? dispatch.driver->read(dispatch.parent, dispatch.offset, data, bytes) : -19;
+    EndDispatch();
+    return result;
+}
+
+int GenericBlockWrite(Device* device, uint64_t offset, const void* data, uint64_t bytes)
+{
+    return DeviceWrite(device, offset, data, bytes);
+}
+
+bool GenericVolumeReadOnly(Device* device, bool& readOnly)
+{
+    GenericDispatch dispatch{};
+    if (!BeginParentControl(device, dispatch, true, readOnly))
+        return false;
+    const int reported = dispatch.driver->ioctl ? dispatch.driver->ioctl(dispatch.parent, DEVICE_IOCTL_READ_ONLY, nullptr) : -95;
+    readOnly |= reported != 0;
+    EndDispatch();
+    return true;
+}
+
+bool BeginGenericFlush(Device* device, GenericDispatch& dispatch)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(device);
+    const auto* parent = binding ? ParentLocked(*binding) : nullptr;
+    bool allowed = false;
+    if (parent && g_genericMode != GenericMode::Unresolved) {
+        if (binding->partition.entry) {
+            const auto* partition = VolumeLocked(*binding);
+            allowed = partition && partition->mode != VolumeMode::None;
+        } else {
+            const bool recovery = g_genericMode == GenericMode::Recovery;
+            const size_t count = recovery ? g_genericRecovery.PartitionCount() : g_genericNormal.PartitionCount();
+            for (size_t i = 0; i < count && !allowed; ++i) {
+                const auto* part = recovery ? g_genericRecovery.Partition(i) : g_genericNormal.Partition(i);
+                allowed = part->alias.parent == binding->cookie && part->mode != VolumeMode::None;
+            }
+        }
+        if (allowed) {
+            dispatch = {binding->parent, parent->driver, 0};
+            ++g_genericInflight;
+        }
+    }
+    SpinLockRelease(&g_deviceLock);
+    return allowed;
+}
+
+int GenericBlockIoctl(Device* device, uint32_t request, void* argument)
+{
+    if (request == DEVICE_IOCTL_READ_ONLY) {
+        bool readOnly = false;
+        return !GenericVolumeReadOnly(device, readOnly) || readOnly ? 1 : 0;
+    }
+    if (request == DEVICE_IOCTL_USB_TAGGED_READ) {
+        if (!argument)
+            return -22;
+        UsbTaggedRead read = *static_cast<const UsbTaggedRead*>(argument);
+        GenericDispatch dispatch{};
+        if (!BeginDispatch(device, read.offset, read.bytes, SpanOperation::Read, dispatch))
+            return -13;
+        read.offset = dispatch.offset;
+        const int result = dispatch.driver->ioctl ? dispatch.driver->ioctl(dispatch.parent, request, &read) : -95;
+        EndDispatch();
+        return result;
+    }
+
+    // No legacy write windows, direct UNMAP, physical DMA pointers or
+    // unknown operation codes are forwarded by the generic policy.
+    if (request != DEVICE_IOCTL_FLUSH && request != DEVICE_IOCTL_WRITE_FENCED &&
+        request != DEVICE_IOCTL_PREFERRED_READ_BYTES && request != DEVICE_IOCTL_EXT2_STREAM_IO &&
+        request != DEVICE_IOCTL_USB_STORAGE_TIMING && request != DEVICE_IOCTL_USB_UNMAP_LIMITS)
+        return -95;
+    GenericDispatch dispatch{};
+    bool readOnly = false;
+    const bool admitted = request == DEVICE_IOCTL_FLUSH ? BeginGenericFlush(device, dispatch) :
+                          BeginParentControl(device, dispatch, true, readOnly);
+    if (!admitted)
+        return -13;
+    const int result = dispatch.driver->ioctl ? dispatch.driver->ioctl(dispatch.parent, request, argument) : -95;
+    EndDispatch();
+    return result;
+}
+
+uint64_t GenericBlockCount(Device* device)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(device);
+    const bool alias = binding && binding->partition.entry;
+    const auto* volume = alias ? VolumeLocked(*binding) : nullptr;
+    const uint64_t extentBlocks = volume && volume->mode != VolumeMode::None ? volume->bytes.length / 512 : 0;
+    const bool known = binding && ParentLocked(*binding);
+    SpinLockRelease(&g_deviceLock);
+    if (!known || alias)
+        return extentBlocks;
+    GenericDispatch dispatch{};
+    bool readOnly = false;
+    if (!BeginParentControl(device, dispatch, false, readOnly))
+        return 0;
+    const auto result = dispatch.driver->block_count ? dispatch.driver->block_count(dispatch.parent) : 0;
+    EndDispatch();
+    return result;
+}
+
+uint32_t GenericBlockSize(Device* device)
+{
+    GenericDispatch dispatch{};
+    bool readOnly = false;
+    if (!BeginParentControl(device, dispatch, false, readOnly))
+        return 0;
+    const auto result = device == dispatch.parent ?
+        (dispatch.driver->block_size ? dispatch.driver->block_size(dispatch.parent) : 0) : 512;
+    EndDispatch();
+    return result;
+}
+
+template <typename Resolution>
+bool PublishableLocked(const Resolution& resolution, uint64_t inventoryEpoch)
+{
+    if (!g_genericStorage || g_genericInflight || inventoryEpoch != g_genericInventory ||
+        resolution.Generation() <= g_genericGeneration || !resolution.PartitionCount())
+        return false;
+    for (size_t i = 0; i < resolution.PartitionCount(); ++i) {
+        const auto* part = resolution.Partition(i);
+        bool physical = false;
+        for (size_t d = 0; d < g_deviceCount && !physical; ++d) {
+            const auto& binding = g_genericBindings[d];
+            physical = binding.driver && !binding.partition.entry && binding.cookie == part->alias.parent;
+        }
+        if (!physical)
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+bool DeviceEnableGenericStorage()
+{
+    SpinLockAcquire(&g_deviceLock);
+    if (g_genericStorage) {
+        SpinLockRelease(&g_deviceLock);
+        return true;
+    }
+    for (size_t i = 0; i < g_deviceCount; ++i) {
+        if (g_devices[i]->type == DeviceType::Block && !TrustedVolatileBlock(g_devices[i])) {
+            SpinLockRelease(&g_deviceLock);
+            return false;
+        }
+    }
+    g_genericInventory = 1;
+    __atomic_store_n(&g_genericStorage, true, __ATOMIC_RELEASE);
+    SpinLockRelease(&g_deviceLock);
+    return true;
+}
+
+bool DeviceGenericStorageEnabled() { return __atomic_load_n(&g_genericStorage, __ATOMIC_ACQUIRE); }
+
+bool DeviceIsRegisteredGptAlias(Device* device)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(device);
+    const auto* volume = binding ? VolumeLocked(*binding) : nullptr;
+    const bool found = volume && volume->mode != VolumeMode::None;
+    SpinLockRelease(&g_deviceLock);
+    return found;
+}
+
+uintptr_t DeviceGenericParentIdentity(Device* device)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(device);
+    const auto identity = binding && !binding->partition.entry ? binding->cookie : 0;
+    SpinLockRelease(&g_deviceLock);
+    return identity;
+}
+
+uint64_t DeviceGenericInventoryEpoch()
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto epoch = g_genericInventory;
+    SpinLockRelease(&g_deviceLock);
+    return epoch;
+}
+
+bool DevicePublishGenericStorage(const VolumeResolution& resolution, uint64_t inventoryEpoch)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool admitted = PublishableLocked(resolution, inventoryEpoch);
+    if (admitted) {
+        g_genericNormal = resolution;
+        g_genericGeneration = resolution.Generation();
+        g_genericMode = GenericMode::Normal;
+    }
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+bool DevicePublishGenericRecoveryStorage(const RecoveryVolumeAdmission& recovery, uint64_t inventoryEpoch)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const bool admitted = PublishableLocked(recovery, inventoryEpoch);
+    if (admitted) {
+        g_genericRecovery = recovery;
+        g_genericGeneration = recovery.Generation();
+        g_genericMode = GenericMode::Recovery;
+    }
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+int DeviceGenericDiscoveryRead(Device* parent, uint64_t inventoryEpoch, uint64_t offset,
+                               void* output, uint32_t bytes)
+{
+    if (!output || !bytes || bytes > 1024 * 1024)
+        return -22;
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(parent);
+    const auto* driver = binding && !binding->partition.entry && g_genericMode == GenericMode::Unresolved &&
+                         inventoryEpoch == g_genericInventory ? binding->driver : nullptr;
+    if (driver)
+        ++g_genericInflight;
+    SpinLockRelease(&g_deviceLock);
+    if (!driver)
+        return -13;
+    const uint64_t count = driver->block_count ? driver->block_count(parent) : 0;
+    const uint32_t size = driver->block_size ? driver->block_size(parent) : 0;
+    int result = -22;
+    if (size && count <= (~uint64_t{0}) / size && offset <= count * size && bytes <= count * size - offset)
+        result = driver->read ? driver->read(parent, offset, output, bytes) : -19;
+    EndDispatch();
+    return result;
+}
+
+bool DeviceAdmitStorageMount(Device* device, bool& readOnly)
+{
+    if (!DeviceGenericStorageEnabled())
+        return true;
+    if (TrustedVolatileBlock(device))
+        return true;
+    return GenericVolumeReadOnly(device, readOnly);
+}
+
+int DeviceRecoveryWriteLeased(Device* partition, Device* extentOwner, uint64_t offset,
+                              const void* data, uint64_t bytes, RecoveryWriteRequest request,
+                              const ActiveRecoveryWriteLease& active)
+{
+    if (!DeviceGenericStorageEnabled() || !partition || !request.owner || request.owner != WriteCaller() ||
+        (request.purpose == RecoveryWritePurpose::DataRepair && !extentOwner))
+        return -30;
+    return GenericWrite(partition, extentOwner, offset, data, bytes, request, &active).count;
+}

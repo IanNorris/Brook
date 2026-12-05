@@ -1175,6 +1175,10 @@ target_compile_options(test_process_ids PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/s
 set_tests_properties(test_process_ids PROPERTIES TIMEOUT 15)
 
 add_host_test(test_write_admission "${BROOK_ROOT}/src/kernel/src/device.cpp")
+add_host_test(test_device_generic_storage "${BROOK_ROOT}/src/kernel/src/device.cpp")
+target_compile_options(test_device_generic_storage PRIVATE -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+set_tests_properties(test_device_generic_storage PROPERTIES TIMEOUT 15)
 add_host_test(test_block_write_leases)
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)

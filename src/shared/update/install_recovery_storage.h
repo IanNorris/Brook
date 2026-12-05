@@ -86,6 +86,7 @@ public:
     ResolveError EspStatus() const { return espStatus_; }
     const ResolvedVolume* Esp() const { return snapshot_.Esp(); }
     const ResolvedVolume* RepairData() const { return snapshot_.Data(); }
+    uint64_t Generation() const { return snapshot_.Generation(); }
     size_t PartitionCount() const { return snapshot_.PartitionCount(); }
     const ResolvedVolume* Partition(size_t index) const { return snapshot_.Partition(index); }
 
@@ -110,7 +111,7 @@ public:
         if (active->holder.purpose != request.purpose)
             return RecoveryWriteResult::WrongOperation;
         const auto* part = FindPin(active->target);
-        if (!part || part->alias != alias)
+        if (!part || !(part->alias == alias))
             return RecoveryWriteResult::LeaseMismatch;
         if (!snapshot_.Esp() || Transport(*part) == VolumeTransport::Unknown)
             return RecoveryWriteResult::RoleDenied;

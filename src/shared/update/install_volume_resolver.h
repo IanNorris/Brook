@@ -49,14 +49,18 @@ struct InstallEspAnchor {
 struct VolumeExtent {
     uint64_t start = 0;
     uint64_t length = 0;
-    constexpr bool operator==(const VolumeExtent&) const = default;
+    constexpr bool operator==(const VolumeExtent& other) const {
+        return start == other.start && length == other.length;
+    }
 };
 
 struct VolumeAlias {
     uint64_t generation = 0;
     uintptr_t parent = 0;
     uint32_t entry = 0; // zero for the actual whole disk
-    constexpr bool operator==(const VolumeAlias&) const = default;
+    constexpr bool operator==(const VolumeAlias& other) const {
+        return generation == other.generation && parent == other.parent && entry == other.entry;
+    }
 };
 
 struct ResolvedVolume {
@@ -125,6 +129,7 @@ public:
         return ResolveError::None;
     }
 
+    uint64_t Generation() const { return generation_; }
     size_t PartitionCount() const { return partitionCount_; }
     const ResolvedVolume* Partition(size_t index) const
     {
@@ -197,7 +202,7 @@ private:
             const auto& disk = disks[i];
             if (!disk.parent || (disk.blockSize != 512 && disk.blockSize != 4096) ||
                 !disk.firstUsable || disk.firstUsable > disk.lastUsable ||
-                disk.blocks > UINT64_MAX / disk.blockSize || disk.blocks < 3 ||
+                disk.blocks > (~uint64_t{0}) / disk.blockSize || disk.blocks < 3 ||
                 disk.lastUsable >= disk.blocks - 1 || disk.transport > VolumeTransport::Removable ||
                 FindDisk(disk.parent, i))
                 return ResolveError::InvalidDisk;
@@ -240,7 +245,7 @@ private:
             return ResolveError::BadEspAnchor;
         for (size_t i = 0; i < count; ++i) {
             const auto& part = parts[i];
-            if (part.uuid != anchor.uuid)
+            if (!(part.uuid == anchor.uuid))
                 continue;
             if (part.parent != anchor.parent || !(part.type == EfiSystemType) ||
                 part.filesystem != VolumeFilesystem::Fat || part.entry != anchor.entry ||
