@@ -5,7 +5,6 @@
 #include "exec_image.h"
 #include "ext2_vfs.h"
 #include "klog.h"
-#include "large_ext2_geometry.h"
 #include "mount_namespace.h"
 #include "process.h"
 #include "scheduler.h"
@@ -121,9 +120,7 @@ void Work(void*) {
     BootLogoStatus(92, "Checking data read-only");
     uint8_t before[1024], after[1024];
     LargeExt2Geometry geometry{};
-    if (!ReadHeader(pending, before) ||
-        LargeExt2ClassifyHeader(before, sizeof(before), targetBytes, before + 104, geometry) !=
-            LargeExt2HeaderState::Invalid) {
+    if (!ReadHeader(pending, before) || !GenericDataCheckPreflight(before, targetBytes, geometry)) {
         Refuse("incompatible classic ext2 header");
         return;
     }

@@ -68,7 +68,37 @@ void Setup() {
     memcpy(sb + 120, "BROOK_DATA", 10);
 }
 
+void CheckGenericDataPreflight() {
+    uint8_t sb[1024]{};
+    constexpr uint32_t blocks = 8192;
+    constexpr uint64_t bytes = uint64_t(blocks) * 4096;
+    Put32(sb, 4096); // inodes
+    Put32(sb + 4, blocks);
+    Put32(sb + 24, 2);
+    Put32(sb + 28, 2);
+    Put32(sb + 32, 32768);
+    Put32(sb + 36, 32768);
+    Put32(sb + 40, 4096);
+    sb[56] = 0x53;
+    sb[57] = 0xef;
+    sb[58] = 1; // clean
+    Put32(sb + 76, 1);
+    Put32(sb + 84, 11);
+    sb[88] = 128;
+    Put32(sb + 96, 2);
+    Put32(sb + 100, 3);
+    sb[104] = 1;
+    LargeExt2Geometry geometry{};
+    assert(GenericDataCheckPreflight(sb, bytes, geometry) && geometry.blocks == blocks);
+    sb[58] = 0; // dirty can still reach the read-only checker
+    assert(GenericDataCheckPreflight(sb, bytes, geometry));
+    assert(!GenericDataCheckPreflight(sb, bytes - 4096, geometry));
+    sb[56] = 0;
+    assert(!GenericDataCheckPreflight(sb, bytes, geometry));
+}
+
 int main() {
+    CheckGenericDataPreflight();
     assert(GenericDataCheckSucceeded(true, true, true, 1, 0));
     assert(!GenericDataCheckSucceeded(false, true, true, 1, 0));
     assert(!GenericDataCheckSucceeded(true, false, true, 1, 0));
