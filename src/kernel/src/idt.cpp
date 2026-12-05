@@ -1145,12 +1145,20 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         // a valid-but-not-present user page.
         if (!fromUser && !pfPresent && isUserAddr && cowProc) {
             extern bool MemFdHandleUserFault(uint64_t, uint64_t);
-            if (MemFdHandleUserFault(cr2cow, ef->errorCode)) {
-                __asm__ volatile("sti");
-                return;
-            }
             extern bool FileMapHandleUserFault(uint64_t, uint64_t);
-            if (FileMapHandleUserFault(cr2cow, ef->errorCode)) {
+            // Resolve with the interrupted kernel context's interrupt state.
+            // If it had interrupts on it held no IRQ-off lock, and this same
+            // resolver already runs with interrupts on in that context from
+            // CopyToUser/CopyFromUser (user_copy.cpp EnsurePage). Kernel code
+            // is not preempted by the tick, so this only lets IRQs (ticks, TLB
+            // acks) through while the resolver does page-cache or file work.
+            // A context that faulted with interrupts off keeps them off.
+            const bool interruptible = (ef->rflags & 0x200) != 0;
+            if (interruptible) __asm__ volatile("sti" ::: "memory");
+            const bool resolved = MemFdHandleUserFault(cr2cow, ef->errorCode) ||
+                                  FileMapHandleUserFault(cr2cow, ef->errorCode);
+            __asm__ volatile("cli" ::: "memory");
+            if (resolved) {
                 __asm__ volatile("sti");
                 return;
             }
