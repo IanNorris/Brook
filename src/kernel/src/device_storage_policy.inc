@@ -460,6 +460,20 @@ uintptr_t DeviceGenericParentIdentity(Device* device)
     return identity;
 }
 
+bool DeviceIsOnlyGenericParent(Device* parent, uint64_t inventoryEpoch)
+{
+    SpinLockAcquire(&g_deviceLock);
+    const auto* pinned = BindingLocked(parent);
+    bool only = pinned && !pinned->partition.entry && inventoryEpoch == g_genericInventory;
+    for (size_t i = 0; i < g_deviceCount && only; ++i) {
+        const auto& binding = g_genericBindings[i];
+        if (binding.driver && !binding.partition.entry && g_devices[i] != parent)
+            only = false;
+    }
+    SpinLockRelease(&g_deviceLock);
+    return only;
+}
+
 uint64_t DeviceGenericInventoryEpoch()
 {
     SpinLockAcquire(&g_deviceLock);

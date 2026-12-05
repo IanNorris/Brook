@@ -130,6 +130,11 @@ public:
     }
 
     uint64_t Generation() const { return generation_; }
+    void RestrictToReadOnly() {
+        for (size_t i = 0; i < partitionCount_; ++i)
+            if (volumes_[i].mode == VolumeMode::Write)
+                volumes_[i].mode = VolumeMode::ReadOnly;
+    }
     size_t PartitionCount() const { return partitionCount_; }
     const ResolvedVolume* Partition(size_t index) const
     {

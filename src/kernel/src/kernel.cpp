@@ -58,6 +58,10 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ahci_observe.h"
 #include "hda_observe.h"
 #include "native_tsc_observe.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "device_storage_policy.h"
+#include "generic_storage_boot.h"
+#endif
 #include "ahci_readonly.h"
 #include "ramdisk.h"
 #include "fatfs_glue.h"
@@ -690,6 +694,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::ProcFsVfsRegister();  // register "procfs" filesystem driver
     brook::NetInit();
 #if defined(BROOK_GENERIC_INSTALL)
+    if (!brook::DeviceEnableGenericStorage())
+        KernelPanic("generic storage admission could not start before disk registration");
+    brook::BootInstallStorage genericStorage{};
+    const bool genericHasStorage = brook::BootTimingHandoffInstallStorage(&genericStorage);
     const bool genericRecovery = brook::BootTimingHandoffFlags() & brook::BootTimingRecovery;
     if (genericRecovery) {
         brook::BootInstallRecoveryLog logPolicy{};
@@ -949,8 +957,15 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::NativeTscObserveConfigure();
     brook::BdwGopObserveConfigure(bootProtocol);
     brook::HdaObserveConfigure(bootProtocol);
+#if defined(BROOK_GENERIC_INSTALL)
+    if (genericHasStorage) {
+        brook::AhciObserveConfigure(bootProtocol);
+        brook::AhciReadOnlyInit(&genericStorage);
+    }
+#else
     brook::AhciObserveConfigure(bootProtocol);
     brook::AhciReadOnlyInit();
+#endif
 #if defined(BROOK_SSD_GUARD_CHECK)
     // This dedicated check-only build must reserve the selected physical
     // disk ranges before any other storage consumer can bind or cache them.
@@ -961,7 +976,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     brook::DisplayPowerConfigure(bootProtocol);
 #if !defined(BROOK_SSD_GUARD_CHECK)
+#if defined(BROOK_GENERIC_INSTALL)
+    const uint32_t vioCount = 0;
+#else
     uint32_t vioCount = brook::VirtioBlkInitAll();
+#endif
 #endif
     // Shared pdrv counter: 0 = ramdisk, 1+ = everything else.
     uint8_t nextPdrv = 1;
@@ -1062,7 +1081,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::SystemNotificationsConfigure();
     brook::BootStickConfigure();
     brook::UsbSystemConfigure();
+#if defined(BROOK_GENERIC_INSTALL)
+    const bool usbSystemRequested = false;
+#else
     const bool usbSystemRequested=brook::UsbSystemRequested();
+#endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
     brook::KLog("BOOT stage: early modules begin");
     brook::ModuleDiscoverAndLoad("/drivers");
@@ -1097,7 +1120,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // First scan each for GPT partition tables; then probe all resulting
     // partition sub-devices (usb0p1, usb0p2, ...) for filesystems.
     brook::KLog("BOOT stage: USB filesystem probing begin");
-#if !defined(BROOK_SSD_GUARD_CHECK)
+#if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
     bool usbScanComplete=true;
     for (uint32_t i = 0; i < (usbSystemRequested?100u:4u); ++i)
     {
@@ -1155,6 +1178,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::KLog("BOOT stage: USB filesystem probing complete");
     brook::KLog("BOOT stage: application image mount begin");
+#if defined(BROOK_GENERIC_INSTALL)
+    const bool usbSystemReady = false;
+    if (genericHasStorage)
+        brook::GenericBootStorageInitialize(genericStorage, genericRecovery);
+    else
+        brook::KLog("generic-storage: no supported firmware SATA anchor");
+#else
 #if !defined(BROOK_SSD_GUARD_CHECK)
     const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
     if(!usbSystemRequested)(void)brook::LiveStoreBoot(&nextPdrv);
@@ -1198,6 +1228,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             brook::WritableDesktopSource::System : brook::WritableDesktopSource::Usb);
     if(writableDesktop==brook::WritableDesktopBoot::Absent || writableDesktop==brook::WritableDesktopBoot::Fallback)
         brook::CompressedVfsBootMount();
+#endif
     brook::KLog("BOOT stage: application image mount complete");
     // Provision with boot-time kernel authority after every storage mount is
     // available, before scheduler kernel threads acquire ordinary credentials.
@@ -1283,7 +1314,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             brook::KPrintf("SCHED: boot policy requested=%s active=%s\n",
                           requested, brook::SchedulerPolicyName());
         }
+#if !defined(BROOK_GENERIC_INSTALL)
         brook::DeviceDiscoveryStart();
+#endif
         BootStepTime("SchedulerInit", stepStart);
 #if defined(BROOK_GENERIC_INSTALL)
         if (!genericRecovery)

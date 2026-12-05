@@ -166,3 +166,29 @@ also needs a matching hardware write-admission path where a driver starts
 read-only. Legacy USB write windows and autonomous AHCI panic disk writes
 remain unavailable in generic mode. The GOP and in-memory diagnostic paths
 can operate independently.
+
+### Initial SATA readiness
+
+The generic kernel enables the dispatcher before block-device registration.
+Only an unambiguous segment-0 AHCI controller and its single active ATA port
+can match this boot path. Their PCI bus/device/function and port must equal
+the EFI loaded-image SATA handoff. The fallback is an unresolved storage
+policy, with RAM and Recovery diagnostics available. Legacy builds still
+use their existing marker-driven AHCI initialization.
+
+After early modules load, bootstrap checks the sole registered physical
+disk, the protective MBR, both GPT headers and arrays, and filesystem role
+signatures and extents. The initial normal path supports 512-byte logical
+sectors, up to 16 KiB GPT entry arrays, and a data PARTUUID. It grants no access
+if the registered physical inventory changes during discovery. Labels and
+non-SATA disks need a complete multi-device inventory before publication.
+Normal access honors the checked config and caps every admitted volume at
+read-only. Recovery initially admits the exact read-only ESP. It must parse
+its access config and verify repair ownership before admitting other
+volumes or enabling any repair. Neither path mounts persistent storage.
+
+The role probes identify the expected FAT and ext2 families. They do not
+replace a filesystem consistency check. Persistent mounting still needs a
+checked filesystem lifecycle and a mount target owned by generic bootstrap.
+Driver write admission, checker dispatch, and safe invalidation of cached
+mounts remain separate dependencies.

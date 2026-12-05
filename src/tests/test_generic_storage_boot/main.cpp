@@ -1,0 +1,145 @@
+#include "../../kernel/src/generic_storage_boot.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+using namespace brook;
+using namespace brook::install_boot;
+constexpr uint64_t Sectors = 512;
+constexpr uintptr_t Parent = 3;
+uint8_t disk[Sectors][512]{};
+
+void Put32(uint8_t* target, uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) target[i] = uint8_t(value >> (i * 8));
+}
+
+void Header(uint8_t* header, bool backup, uint32_t entriesCrc) {
+    memcpy(header, "EFI PART", 8);
+    Put32(header + 8, 0x10000);
+    Put32(header + 12, 92);
+    Put32(header + 24, backup ? Sectors - 1 : 1);
+    Put32(header + 32, backup ? 1 : Sectors - 1);
+    Put32(header + 40, 34);
+    Put32(header + 48, Sectors - 34);
+    header[56] = 1;
+    Put32(header + 72, backup ? Sectors - 33 : 2);
+    Put32(header + 80, 128);
+    Put32(header + 84, 128);
+    Put32(header + 88, entriesCrc);
+    Put32(header + 16, StrictCrc32(header, 92, true));
+}
+
+void Setup() {
+    auto* mbr = disk[0];
+    mbr[510] = 0x55;
+    mbr[511] = 0xaa;
+    mbr[450] = 0xee;
+    Put32(mbr + 454, 1);
+    Put32(mbr + 458, Sectors - 1);
+    auto* esp = disk[2];
+    memcpy(esp, EfiSystemType.bytes, 16);
+    esp[16] = 1;
+    Put32(esp + 32, 40);
+    Put32(esp + 40, 79);
+    auto* data = esp + 128;
+    data[0] = 0xa3;
+    data[16] = 2;
+    Put32(data + 32, 100);
+    Put32(data + 40, 159);
+    memcpy(disk[Sectors - 33], esp, GenericSataInventory::TableBytes);
+    const auto crc = StrictCrc32(esp, GenericSataInventory::TableBytes);
+    Header(disk[1], false, crc);
+    Header(disk[Sectors - 1], true, crc);
+    auto* bpb = disk[40];
+    bpb[0] = 0xeb;
+    bpb[12] = 2;
+    bpb[13] = 1;
+    bpb[14] = 1;
+    bpb[16] = 2;
+    bpb[19] = 40;
+    bpb[21] = 0xf8;
+    bpb[510] = 0x55;
+    bpb[511] = 0xaa;
+    auto* sb = disk[102];
+    Put32(sb + 4, 30);
+    sb[56] = 0x53;
+    sb[57] = 0xef;
+    memcpy(sb + 120, "BROOK_DATA", 10);
+}
+
+int main() {
+    Setup();
+    BootInstallStorage storage{BootInstallStorageVersion, sizeof(BootInstallStorage),
+        BootInstallStorageSata, 40, 40, {1}, 512, 1, 0, 0, 31, 2, 0, {}};
+    assert(GenericSataAnchorMatches(storage, 0, 0, 31, 2, 0));
+    assert(!GenericSataAnchorMatches(storage, 1, 0, 31, 2, 0));
+    assert(!GenericSataAnchorMatches(storage, 0, 0, 31, 1, 0));
+    assert(!GenericSataAnchorMatches(storage, 0, 0, 31, 2, 1));
+    BootInstallVolumes volumes{};
+    volumes.version = BootInstallVolumesVersion;
+    volumes.size = sizeof(volumes);
+    volumes.flags = BootInstallVolumesEspAnchor;
+    volumes.espStartLba = 40;
+    volumes.espSectors = 40;
+    volumes.espBlockSize = 512;
+    volumes.espPartitionNumber = 1;
+    volumes.espPartUuid[0] = 1;
+    volumes.dataPartUuid[0] = 2;
+    volumes.dataMatch = BootInstallDataMatch::PartUuid;
+    BootInstallAccess access{};
+    access.version = BootInstallAccessVersion;
+    access.size = sizeof(access);
+    assert(GenericSataVolumeHandoffMatches(storage, volumes, access));
+    ++volumes.espSectors;
+    assert(!GenericSataVolumeHandoffMatches(storage, volumes, access));
+    --volumes.espSectors;
+
+    static GenericSataInventory inventory;
+    uint64_t failOffset = 0;
+    const auto read = [&](uint64_t offset, void* out, uint32_t bytes) {
+        assert(bytes && bytes <= GenericSataInventory::TableBytes);
+        if (offset > sizeof(disk) || bytes > sizeof(disk) - offset || (failOffset && offset == failOffset))
+            return false;
+        memcpy(out, &disk[0][0] + offset, bytes);
+        return true;
+    };
+    assert(inventory.Scan(Parent, Sectors, 512, read) && inventory.count == 2);
+    assert(inventory.parts[0].filesystem == VolumeFilesystem::Fat);
+    assert(inventory.parts[1].filesystem == VolumeFilesystem::Ext2);
+    assert(!strcmp(inventory.parts[1].label, "BROOK_DATA"));
+    VolumeResolution normal;
+    RecoveryVolumeAdmission repair;
+    assert(PrepareGenericInitialStorage(inventory, storage, false, 7, &volumes, &access, normal, repair)
+           == ResolveError::None);
+    assert(PrepareGenericInitialStorage(inventory, storage, false, 7, &volumes, nullptr, normal, repair)
+           == ResolveError::BadConfig);
+    assert(normal.CheckSpan({7, Parent, 2}, 0, 512, SpanOperation::Read) == SpanResult::Eligible);
+    assert(normal.CheckSpan({7, Parent, 2}, 0, 512, SpanOperation::Write) == SpanResult::ReadOnly);
+    assert(normal.Resolve(volumes, access.policy, 7, Parent + 1,
+                          &inventory.disk, 1, inventory.parts, inventory.count) == ResolveError::BadEspAnchor);
+    assert(PrepareGenericInitialStorage(inventory, storage, true, 8, nullptr, nullptr, normal, repair)
+           == ResolveError::None);
+    assert(repair.PartitionCount() == 1);
+    assert(repair.CheckRead({8, Parent, 1}, 0, 512) == SpanResult::Eligible);
+    assert(repair.CheckRead({8, Parent, 2}, 0, 512) != SpanResult::Eligible);
+    ++storage.espSectors;
+    assert(PrepareGenericInitialStorage(inventory, storage, true, 8, nullptr, nullptr, normal, repair)
+           == ResolveError::BadEspAnchor);
+    --storage.espSectors;
+    disk[102][56] = 0;
+    assert(inventory.Scan(Parent, Sectors, 512, read));
+    assert(normal.Resolve(volumes, access.policy, 7, Parent,
+                          &inventory.disk, 1, inventory.parts, inventory.count) != ResolveError::None);
+    disk[102][56] = 0x53;
+    disk[102][96] = 0x40; // extents are not ext2
+    assert(inventory.Scan(Parent, Sectors, 512, read));
+    assert(inventory.parts[1].filesystem == VolumeFilesystem::Other);
+    disk[102][96] = 0;
+    failOffset = 102 * 512;
+    assert(!inventory.Scan(Parent, Sectors, 512, read) && inventory.count == 0);
+    failOffset = 0;
+    disk[Sectors - 33][128] ^= 1;
+    assert(!inventory.Scan(Parent, Sectors, 512, read) && inventory.count == 0);
+    assert(!inventory.Scan(Parent, Sectors, 4096, read));
+    std::puts("firmware SATA storage bootstrap: ok");
+}

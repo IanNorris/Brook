@@ -23,6 +23,7 @@ bool DeviceIsRegisteredGptAlias(Device*);
 // Device pointer. Snapshot discovery must capture the inventory epoch before
 // its reads. Physical attach/detach revokes current admission.
 uintptr_t DeviceGenericParentIdentity(Device*);
+bool DeviceIsOnlyGenericParent(Device*, uint64_t inventoryEpoch);
 uint64_t DeviceGenericInventoryEpoch();
 bool DevicePublishGenericStorage(const install_boot::VolumeResolution&, uint64_t inventoryEpoch);
 bool DevicePublishGenericRecoveryStorage(const install_boot::RecoveryVolumeAdmission&, uint64_t inventoryEpoch);

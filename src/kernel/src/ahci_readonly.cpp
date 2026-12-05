@@ -21,6 +21,7 @@
 #include "vfs_path.h"
 #include "device.h"
 #include "device_storage_policy.h"
+#include "generic_storage_boot.h"
 #include "sync/kmutex.h"
 #include "memory/physical_memory.h"
 #include "memory/virtual_memory.h"
@@ -633,8 +634,12 @@ void InstallCompletionIrq() {
 }
 }
 
-void AhciReadOnlyInit() {
-    auto* marker=VfsOpen("/etc/ahci-read-only");if(!marker)return;VfsClose(marker);
+void AhciReadOnlyInit(const BootInstallStorage* genericAnchor) {
+    const bool generic = DeviceGenericStorageEnabled();
+    if (generic && (!genericAnchor || !BootInstallStorageValid(*genericAnchor))) return;
+    if (!generic) {
+        auto* marker=VfsOpen("/etc/ahci-read-only");if(!marker)return;VfsClose(marker);
+    }
     status.requested=true;status.reason="AHCI observation unavailable";
     const auto& observed=AhciObserveRead();hba=AhciObserveMappedPage();
     if(!observed.valid || observed.controllerCount!=1 || !hba)return;
@@ -645,6 +650,11 @@ void AhciReadOnlyInit() {
         if(d.bus==observed.bus && d.dev==observed.slot && d.fn==observed.function){pci=d;found=true;break;}
     }
     if(!found){status.reason="AHCI PCI identity changed";return;}
+    if (generic && (genericAnchor->segment || genericAnchor->bus != pci.bus ||
+        genericAnchor->device != pci.dev || genericAnchor->function != pci.fn)) {
+        status.reason = "AHCI controller does not match firmware boot path";
+        return;
+    }
     const uint16_t original=PciConfigRead16(pci.bus,pci.dev,pci.fn,4);
     if(original==0xffffu){status.reason="AHCI PCI command unavailable";return;}
     // Establish MMIO decode without changing bus mastering until every port
@@ -679,6 +689,9 @@ void AhciReadOnlyInit() {
         if((link&15u)==3 && ((link>>8)&15u)==1) {selected=i;++active;}
     }
     if(active!=1){PciCommand(original);status.reason="expected one active SATA link";return;}
+    if (generic && !GenericSataAnchorMatches(*genericAnchor, 0, pci.bus, pci.dev, pci.fn, selected)) {
+        PciCommand(original);status.reason = "AHCI port does not match firmware boot path";return;
+    }
     HandoffIo handoff;uint32_t failurePort=0;
     const auto stopped=QuiesceFirmware(handoff,pi,maxPorts,failurePort);
     if(stopped!=HandoffResult::Ok) {
@@ -731,6 +744,14 @@ void AhciReadOnlyInit() {
     status.sectors=info.sectors;status.logicalSectorBytes=info.logicalSectorBytes;
     status.physicalSectorBytes=info.physicalSectorBytes;memcpy(status.model,info.model,sizeof(status.model));
     memcpy(status.serial,info.serial,sizeof(status.serial));
+    if (generic) {
+        KMutexInit(&ioLock);
+        if (!DeviceRegister(&device)) { Quarantine("AHCI generic block registration failed");return; }
+        status.ready = true;
+        status.reason = "firmware-anchored AHCI device ready (read-only)";
+        __atomic_store_n(&published, true, __ATOMIC_RELEASE);
+        return;
+    }
     AhciWriteTarget target{};bool targetPresent=false;
     const bool parsed=ReadWriteTarget(target,targetPresent);
     const bool flushExt=AtaSupportsFlushExt(dma+dataOffset,512);
@@ -994,6 +1015,16 @@ int AhciPhysicalBlockToolsFinalSync() {
     return result;
 }
 #endif
+Device* AhciGenericBootParent(const BootInstallStorage& anchor) {
+    if (!DeviceGenericStorageEnabled() || !__atomic_load_n(&published, __ATOMIC_ACQUIRE) ||
+        !GenericSataAnchorMatches(anchor, 0, pci.bus, pci.dev, pci.fn, status.port))
+        return nullptr;
+    KMutexLock(&ioLock);
+    const bool ready = status.ready && !writeEnabled && status.logicalSectorBytes == anchor.espBlockSize;
+    KMutexUnlock(&ioLock);
+    return ready && DeviceGenericParentIdentity(&device) ? &device : nullptr;
+}
+
 int AhciReadOnlySector(uint64_t lba,void* output) {
     if(!output || !__atomic_load_n(&published,__ATOMIC_ACQUIRE))return -22;
     if (DeviceGenericStorageEnabled())
