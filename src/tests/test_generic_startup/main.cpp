@@ -14,6 +14,9 @@ namespace {
 std::vector<std::string> events;
 const char* marker = nullptr;
 size_t markerSize = 0;
+bool markerDirectory = false, markerSymlink = false, optionalTypes = false;
+uint16_t markerMode = 0;
+unsigned markerReads = 0;
 bool operators = false;
 bool ready = true;
 bool controllerLoaded = false;
@@ -61,17 +64,24 @@ int VfsLstatPath(const char* path, VnodeStat* out) {
     if (!std::strcmp(path, GenericEarlyNetworkPath)) {
         if (!marker) return -2;
         out->size = markerSize;
-        out->mode = 0100644;
+        out->mode = markerMode;
+        out->isDir = markerDirectory;
+        out->isSymlink = markerSymlink;
         return 0;
     }
-    if (!std::strcmp(path, "/drivers/E1000.MOD") || !std::strcmp(path, "/drivers/VIRTIO_NET.MOD")) {
-        out->mode = 0100644;
-        return 0;
-    }
-    return -2;
+    if (!std::strcmp(path, "/drivers/E1000.MOD"))
+        out->isDir = optionalTypes;
+    else if (!std::strcmp(path, "/drivers/VIRTIO_NET.MOD"))
+        out->isSymlink = optionalTypes;
+    else if (!std::strcmp(path, "/drivers/VIRTIO_INPUT.MOD"))
+        out->mode = optionalTypes ? 020600 : 0;
+    else
+        return -2;
+    return 0;
 }
 int VfsRead(Vnode* node, void* out, uint64_t capacity, uint64_t* offset) {
     assert(node == &markerFile && !*offset && markerSize <= capacity);
+    ++markerReads;
     std::memcpy(out, marker, markerSize);
     *offset = markerSize;
     return int(markerSize);
@@ -112,9 +122,18 @@ int main(int argc, char** argv) {
     const bool recovery = profile == "recovery" || profile == "recovery-invalid" ||
                           profile == "recovery-early" || profile == "recovery-keyless";
     failEarly = profile == "failed-early";
-    const bool requestEarly = profile == "early" || profile == "keyless" || profile == "recovery-early" ||
-                              profile == "recovery-keyless" || failEarly;
-    operators = profile == "early" || profile == "recovery-early" || failEarly;
+    markerDirectory = profile == "marker-directory";
+    markerSymlink = profile == "marker-symlink";
+    const bool specialMarker = profile == "marker-special";
+    const bool nonFileVnode = profile == "marker-vnode-device";
+    const bool deniedMarker = markerDirectory || markerSymlink || specialMarker || nonFileVnode;
+    optionalTypes = profile == "optional-types";
+    const bool posixMode = profile == "early-posix";
+    markerMode = posixMode ? 0100644 : specialMarker ? 020600 : 0;
+    markerFile.type = nonFileVnode ? VnodeType::Device : VnodeType::File;
+    operators = profile == "early" || profile == "recovery-early" || failEarly ||
+                posixMode || deniedMarker || optionalTypes;
+    const bool requestEarly = operators || profile == "keyless" || profile == "recovery-keyless";
     if (requestEarly) {
         marker = "1\n";
         markerSize = 2;
@@ -141,11 +160,14 @@ int main(int argc, char** argv) {
 
     GenericStartupLoadEarly(recovery, recovery ? nullptr : &policy);
     GenericStartupApplyScheduler();
-    const bool earlyXhci = operators || profile == "recovery";
+    const bool keyedEarly = operators && !deniedMarker;
+    const bool earlyXhci = keyedEarly || profile == "recovery";
     assert(Count("/drivers/XHCI.MOD") == unsigned(earlyXhci));
     assert(Count(GenericInstalledXhciPath) == 0 && Count("compositor-init") == 0);
-    assert(Count("/drivers/E1000.MOD") == unsigned(operators));
-    assert(Count("/drivers/VIRTIO_NET.MOD") == unsigned(operators));
+    assert(markerReads == unsigned(requestEarly && !deniedMarker));
+    assert(Count("/drivers/E1000.MOD") == unsigned(keyedEarly && !optionalTypes));
+    assert(Count("/drivers/VIRTIO_NET.MOD") == unsigned(keyedEarly && !optionalTypes));
+    assert(Count("/drivers/VIRTIO_INPUT.MOD") == unsigned(!optionalTypes));
     assert(Count("/drivers/SCHED_EEVDF.MOD") == unsigned(policy.scheduler == BootInstallScheduler::Eevdf));
     assert(Count(policy.scheduler == BootInstallScheduler::Eevdf ? "eevdf" : "rr") == 1);
     assert(Count("degraded") == unsigned(schedulerFailure));

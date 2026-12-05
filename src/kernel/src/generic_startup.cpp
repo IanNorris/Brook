@@ -20,15 +20,26 @@ BootInstallScheduler scheduler = BootInstallScheduler::Rr;
 bool normal = false;
 bool continued = false;
 
+bool CapsuleRegularFile(const VnodeStat& info) {
+    // Ordinary FatFs path stats leave mode unset. The kind flags still
+    // identify directories and symlinks, and explicit types must agree.
+    const unsigned type = info.mode & 0170000;
+    return !info.isDir && !info.isSymlink && (!type || type == 0100000);
+}
+
 GenericNetworkMarker ReadNetworkMarker() {
     VnodeStat info{};
     const int status = VfsLstatPath(GenericEarlyNetworkPath, &info);
     if (status == -2) return GenericNetworkMarker::Absent;
-    if (status || info.isSymlink || (info.mode & 0170000) != 0100000 || info.size != 2)
+    if (status || !CapsuleRegularFile(info) || info.size != 2)
         return GenericNetworkMarker::Invalid;
 
     auto* file = VfsOpen(GenericEarlyNetworkPath, VFS_O_STREAM);
     if (!file) return GenericNetworkMarker::Invalid;
+    if (file->type != VnodeType::File) {
+        VfsRelease(file);
+        return GenericNetworkMarker::Invalid;
+    }
     char marker[2]{};
     uint64_t offset = 0;
     const int bytes = VfsRead(file, marker, sizeof(marker), &offset);
@@ -38,7 +49,7 @@ GenericNetworkMarker ReadNetworkMarker() {
 
 void LoadOptional(const char* path) {
     VnodeStat info{};
-    if (!VfsLstatPath(path, &info) && !info.isSymlink && (info.mode & 0170000) == 0100000)
+    if (!VfsLstatPath(path, &info) && CapsuleRegularFile(info))
         (void)ModuleLoad(path);
 }
 
