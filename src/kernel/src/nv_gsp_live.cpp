@@ -1810,7 +1810,7 @@ constexpr uint32_t kDpDisplayObject = 0x00730000;
 constexpr uint32_t kDpHpdObject = 0x007e0000, kDpIrqObject = 0x007e0001;
 bool g_dispObjectAllocated = false;   // NVC570 (NvGspDispControlLocked)
 bool g_dpDisplayAllocated = false, g_dpHpdSubscribed = false, g_dpIrqSubscribed = false;
-uint32_t g_dpEventMask = 0;
+uint32_t g_dpEventMask = 0, g_dpPlugMask = 0;
 // nv-disp's once-a-second work (`nv-disp underflow watch on`): called by the drainer below with
 // the nv-aux lock and g_busy held, so it may issue RM controls (NvGspDispControlLocked).
 void (*volatile g_secondHook)() = nullptr;
@@ -1818,9 +1818,11 @@ void (*volatile g_secondHook)() = nullptr;
 void RuntimeEvent(const uint8_t* m, uint32_t len) {   // nv-aux lock held
     const uint32_t fn = Get32(m + offsetof(rm570::rpc_message_header_v, function));
     if (fn == rm570::NV_VGPU_MSG_EVENT_POST_EVENT && len >= kRpcHdr) {
+        uint32_t plug = 0;
         g_dpEventMask |= nvdisp::DpRmEventMask(m + kRpcHdr, len - kRpcHdr, g_static.h_internal_client,
                                             g_dpHpdSubscribed ? kDpHpdObject : 0,
-                                            g_dpIrqSubscribed ? kDpIrqObject : 0);
+                                            g_dpIrqSubscribed ? kDpIrqObject : 0, &plug);
+        g_dpPlugMask |= plug;
     }
     if (fn == rm570::NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && g_rm && len > kRpcHdr) {
         // GSP-RM asks the CPU to run a register sequence (nouveau r535_gsp_msg_run_cpu_sequencer)
@@ -5093,10 +5095,11 @@ bool NvGspDpSubscribeLocked()
     });
 }
 
-uint32_t NvGspDpTakeEventsLocked()
+uint32_t NvGspDpTakeEventsLocked(uint32_t& plug)
 {
     const uint32_t mask = g_dpEventMask;
-    g_dpEventMask = 0;
+    plug = g_dpPlugMask;
+    g_dpEventMask = g_dpPlugMask = 0;
     return mask;
 }
 
@@ -5174,9 +5177,9 @@ void NvGspSetSecondHook(void (*hook)()) { __atomic_store_n(&g_secondHook, hook, 
 
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
-                          const nvdisp::DpRmStream& stream, uint32_t& retryMs, const char*& stage)
+                          const nvdisp::DpRmStream& stream, nvdisp::DpRmResult& result, const char*& stage)
 {
-    retryMs = 0;
+    result = {};
     stage = "invalid link";
     if (!nvdisp::DpLinkConfigValid(rate, lanes)) return false;
     stage = "RM unavailable";
@@ -5189,23 +5192,30 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                                               kRmDisplayCommonClass, nullptr, 0);
             if (!g_dpDisplayAllocated) return false;
         }
+        const auto control = [&](uint32_t cmd, void* params, uint32_t bytes) {
+            result.command = cmd;
+            result.controlOk = api.Control(client, kDpDisplayObject, cmd, params, bytes);
+            result.status = api.status ? api.status : result.controlOk ? 0 :
+                kRmStatusTransport | uint32_t(api.q);
+            return result.controlOk;
+        };
         stage = "active display";
         DpRmActive active{0, head, 0, 0};
-        if (!api.Control(client, kDpDisplayObject, kRmGetActive, &active, sizeof(active)) ||
-            !active.displayId || (active.displayId & (active.displayId - 1))) return false;
+        const bool gotActive = control(kRmGetActive, &active, sizeof(active));
+        result.displayId = active.displayId;
+        if (!gotActive || !active.displayId || (active.displayId & (active.displayId - 1)))
+            return false;
         DpRmOutput out{};
         out.displayId = active.displayId;
         stage = "SOR validation";
-        if (!api.Control(client, kDpDisplayObject, kRmGetOutput, &out, sizeof(out)) ||
+        if (!control(kRmGetOutput, &out, sizeof(out)) ||
             !DpRmRouteMatches(active, out, sor, link)) return false;
         auto train = DpRmTrainSink(active.displayId, rate, lanes, cap2, cap3);
         // Keep the sink training's framing consistent with the committed stream.
         if (!stream.enhancedFraming) train.command &= ~(1u << 7);
-        auto control = [&](uint32_t cmd, void* params, uint32_t bytes) {
-            return api.Control(client, kDpDisplayObject, cmd, params, bytes);
-        };
         const bool ok = DpRmRestoreLink(control, train, stream, stage);
-        if (!ok && (api.status == 0x03 || api.status == 0x17)) retryMs = train.retryMs;
+        result.trainError = train.error;
+        if (!ok && (api.status == 0x03 || api.status == 0x17)) result.retryMs = train.retryMs;
         return ok;
     });
 }

@@ -670,7 +670,7 @@ bool NvAuxHandleLocked(const char* command){
         if(!found||(bar0&1)||!(PciConfigRead16(gpu.bus,gpu.dev,gpu.fn,4)&2)){NvAuxSend("{\"aux_error\":\"no GPU BAR0\"}\n");return true;}
         (void)bar0;
         if(!g_nvAuxWin){NvAuxSend("{\"aux_error\":\"map\"}\n");return true;}
-        if(pwMode || rtMode)__atomic_add_fetch(&g_dpGlassRouteGeneration,1,__ATOMIC_RELEASE);
+        if(pwMode)__atomic_add_fetch(&g_dpGlassRouteGeneration,1,__ATOMIC_RELEASE);
 #if defined(BROOK_NV_DISPLAY)
         if(rtMode){
             nvdisp::DpTrainResult result{};
@@ -679,6 +679,7 @@ bool NvAuxHandleLocked(const char* command){
                 reply.text("{\"aux_api\":1,"); reply.field("ch",ch);
                 reply.text(","); reply.field("cr",result.cr);
                 reply.text(","); reply.field("eq",result.eq);
+                reply.text(","); reply.field("queued",result.queued);
                 reply.text(","); reply.field("cr_tries",result.crTries);
                 reply.text(","); reply.field("eq_tries",result.eqTries);
                 reply.text(","); reply.field("lane01",result.stat[0]);
@@ -693,6 +694,7 @@ bool NvAuxHandleLocked(const char* command){
             }
         }
 #endif
+        if(rtMode)__atomic_add_fetch(&g_dpGlassRouteGeneration,1,__ATOMIC_RELEASE);
         volatile uint32_t* reg=reinterpret_cast<volatile uint32_t*>(g_nvAuxWin.raw());
         const uint32_t base=ch*0x50;
         auto R=[&](uint32_t off)->uint32_t{return reg[(off-0xd000)/4];};

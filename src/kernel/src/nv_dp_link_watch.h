@@ -61,11 +61,13 @@ struct DpLinkWatch {
 };
 
 struct DpReconnect {
+    static constexpr uint8_t MaxAttempts = 4;
     uint64_t edid = 0;
-    uint64_t nextAttempt = 0;
+    uint64_t nextAttempt = 0, rmRetryUntil = 0, firstConfirmation = 0;
     uint8_t rate = 0, lanes = 0;
     uint8_t attempts = 0, confirmed = 0;
-    bool drain = false, needsRepaint = false, edidKnown = false, streamPending = false;
+    bool paused = false, manualPending = false, edidKnown = false, streamPending = false;
+    bool plugPending = false;
 
     void Remember(uint8_t linkRate, uint8_t linkLanes)
     {
@@ -81,47 +83,80 @@ struct DpReconnect {
         edidKnown = true;
     }
 
+    bool SinkMatches(bool haveEdid, uint64_t hash) const
+    {
+        return !edidKnown || !haveEdid || hash == edid;
+    }
+
+    bool Exhausted() const { return attempts >= MaxAttempts; }
+
     bool CanTrain(uint64_t now, bool haveEdid, uint64_t hash) const
     {
-        return lanes && (!edidKnown || !haveEdid || hash == edid) &&
-               now >= nextAttempt;
+        return lanes && SinkMatches(haveEdid, hash) &&
+               (manualPending || !Exhausted()) && now >= nextAttempt && now >= rmRetryUntil;
     }
 
     bool NeedsRelink(DpLinkState state) const
     {
-        return state == DpLinkState::Untrained || (streamPending && state == DpLinkState::Trained);
+        return state == DpLinkState::Untrained ||
+               (state == DpLinkState::Trained && (streamPending || manualPending));
+    }
+
+    void Pause()
+    {
+        confirmed = 0;
+        paused = true;
+    }
+
+    void Rearm(uint64_t now)
+    {
+        attempts = 0;
+        nextAttempt = now;
+        plugPending = false;
+    }
+
+    void ObservePlug(uint64_t now, bool matchingPlug)
+    {
+        if (!Exhausted()) return;
+        plugPending |= matchingPlug;
+        if (plugPending && now >= nextAttempt) Rearm(now);
+    }
+
+    void RequestManual(uint64_t now)
+    {
+        if (!manualPending) Rearm(now);
+        manualPending = true;
+        Pause();
     }
 
     void Attempt(uint64_t now, uint32_t retryMs)
     {
-        drain = false;
-        needsRepaint = true;
-        confirmed = 0;
-        if (attempts != 0xff) ++attempts;
-        const uint32_t delay = attempts >= 3 ? 30000 : 2000;
-        nextAttempt = now + (retryMs > delay ? retryMs : delay);
+        manualPending = false;
+        Pause();
+        if (!Exhausted()) ++attempts;
+        const uint32_t delays[MaxAttempts] = {2000, 10000, 30000, 60000};
+        nextAttempt = now + delays[attempts - 1];
+        rmRetryUntil = now + retryMs;
     }
 
-    void NewDisconnect()
+    bool Observe(uint64_t now, bool trained)
     {
-        attempts = 0;
-        nextAttempt = 0;
-    }
-
-    bool Observe(bool trained)
-    {
-        if (!trained || streamPending) {
+        if (!trained || streamPending || manualPending) {
             confirmed = 0;
             return false;
         }
-        drain = false;
-        if (confirmed < 2) ++confirmed;
-        if (confirmed < 2) return false;
-        attempts = 0;
-        nextAttempt = 0;
-        const bool repaint = needsRepaint;
-        needsRepaint = false;
-        return repaint;
+        if (!paused) return false;
+        if (!confirmed) {
+            confirmed = 1;
+            firstConfirmation = now;
+            return false;
+        }
+        if (now - firstConfirmation < 2000) return false;
+        confirmed = 2;
+        paused = false;
+        Rearm(0);
+        rmRetryUntil = 0;
+        return true;
     }
 };
 

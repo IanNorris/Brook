@@ -6885,7 +6885,7 @@ static uint32_t GlassPolicyHeads()
 {
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    return GlassPolicyHeads(layout,NvGlassBlankedHeadMask());
+    return GlassPolicyHeads(layout,NvGlassBlankedHeadMask() | NvGlassPausedHeadMask());
 }
 
 int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t bit,bool value,
@@ -7073,8 +7073,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
 
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    const uint32_t blanked=NvGlassBlankedHeadMask();
-    const uint32_t policyHeads=GlassPolicyHeads(layout,blanked);
+    const uint32_t unavailable=NvGlassBlankedHeadMask() | NvGlassPausedHeadMask();
+    const uint32_t policyHeads=GlassPolicyHeads(layout,unavailable);
     const bool hadGlobalLease=g_presentLease.Active(now) && g_presentLease.owner==owner;
     const bool hadHeadLeases=(g_nvGlassLeases.ActiveMask(display,now,owner)&policyHeads)==policyHeads;
     if(hadGlobalLease && !hadHeadLeases)++g_glassFrontMaterial;
@@ -7098,7 +7098,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
     }
     const auto lit=[&](uint32_t i){
-        return layout.enabled(i) && !(blanked&(1u<<NvGlassOutputHead(layout.backends[i])));
+        return layout.enabled(i) && !(unavailable&(1u<<NvGlassOutputHead(layout.backends[i])));
     };
     uint32_t retained=0;
     g_nvGlassLeases.Reset(display);

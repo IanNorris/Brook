@@ -12,6 +12,10 @@ constexpr uint32_t kRmDpCtrl = 0x731343;
 constexpr uint32_t kRmDpConfigStream = 0x731362;
 constexpr uint32_t kRmHotplugNotify = 1, kRmDpIrqNotify = 7;
 
+struct DpRmResult {
+    uint32_t command = 0, status = 0, displayId = 0, trainError = 0, retryMs = 0;
+    bool controlOk = false;
+};
 struct DpRmActive { uint32_t subdevice, head, flags, displayId; };
 struct DpRmOutput {
     uint32_t subdevice, displayId, index, type, protocol;
@@ -99,14 +103,18 @@ inline uint32_t DpRmRead32(const uint8_t* data)
 // rpc_post_event_v17_00 has 32 bytes of fixed storage; the flexible
 // notification starts at byte 29 before the ABI's trailing alignment.
 inline uint32_t DpRmEventMask(const uint8_t* data, uint32_t bytes, uint32_t client,
-                              uint32_t hpd, uint32_t irq)
+                              uint32_t hpd, uint32_t irq, uint32_t* plug = nullptr)
 {
+    if (plug) *plug = 0;
     if (bytes < 32 || DpRmRead32(data) != client || DpRmRead32(data + 20)) return 0;
     const uint32_t handle = DpRmRead32(data + 4);
     const uint32_t size = DpRmRead32(data + 24);
     if (size != bytes - 32) return 0;
-    if (hpd && handle == hpd && size == 8)
-        return DpRmRead32(data + 29) | DpRmRead32(data + 33);
+    if (hpd && handle == hpd && size == 8) {
+        const uint32_t plugged = DpRmRead32(data + 29);
+        if (plug) *plug = plugged;
+        return plugged | DpRmRead32(data + 33);
+    }
     if (irq && handle == irq && size == 4) return DpRmRead32(data + 29);
     return 0;
 }

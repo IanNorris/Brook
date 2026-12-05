@@ -127,41 +127,63 @@ int main()
     TestEdid();
 
     DpReconnect recovery[2];
-    CHECK(!recovery[0].CanTrain(0, false, 0));
-    recovery[0].Remember(0x14, 4);
-    CHECK(recovery[0].CanTrain(0, false, 0));
-    CHECK(recovery[0].CanTrain(0, true, 99)); // no old identity to compare
-    recovery[0].RememberEdid(10);
-    recovery[0].RememberEdid(99);
-    CHECK(recovery[0].CanTrain(0, false, 0)); // temporary EDID failure
-    recovery[1].Remember(0x1e, 4);
-    recovery[1].RememberEdid(11);
-    CHECK(recovery[0].CanTrain(2000, true, 10) && !recovery[0].CanTrain(2000, true, 11));
-    recovery[0].Attempt(2000, 1300);
-    CHECK(!recovery[0].CanTrain(3999, true, 10) && recovery[0].CanTrain(4000, true, 10));
-    CHECK(recovery[1].CanTrain(2000, true, 11));
-    recovery[0].Attempt(4000, 0);
-    recovery[0].Attempt(6000, 0);
-    CHECK(!recovery[0].CanTrain(35999, true, 10));
-    CHECK(recovery[0].CanTrain(36000, true, 10));
-    CHECK(!recovery[0].Observe(true));
-    CHECK(!recovery[0].Observe(false));
-    CHECK(!recovery[0].Observe(true) && recovery[0].Observe(true));
-    CHECK(!recovery[0].Observe(true) && recovery[0].CanTrain(5300, true, 10));
-    recovery[0].Attempt(5300, 1300);
-    CHECK(!recovery[0].CanTrain(5400, true, 10));
-    recovery[0].NewDisconnect();
-    CHECK(recovery[0].CanTrain(5400, true, 10) && !recovery[0].CanTrain(5400, true, 11));
+    auto& dark = recovery[0];
+    auto& healthy = recovery[1];
+    CHECK(!dark.CanTrain(0, false, 0));
+    dark.Remember(0x14, 4);
+    dark.RememberEdid(10);
+    dark.RememberEdid(99);
+    CHECK(dark.CanTrain(0, false, 0)); // temporary EDID failure
+    CHECK(!dark.CanTrain(0, true, 11));
+    healthy.Remember(0x1e, 4);
+    healthy.RememberEdid(11);
+    dark.Pause();
+    CHECK(dark.paused && !healthy.paused);
+    CHECK(dark.NeedsRelink(DpLinkState::Untrained));
+    CHECK(!dark.NeedsRelink(DpLinkState::Disconnected));
 
-    recovery[1].Attempt(2000, 0);
-    CHECK(!recovery[1].NeedsRelink(DpLinkState::Trained));
-    CHECK(recovery[1].NeedsRelink(DpLinkState::Untrained));
-    recovery[1].streamPending = true;
-    CHECK(recovery[1].NeedsRelink(DpLinkState::Trained));
-    CHECK(!recovery[1].NeedsRelink(DpLinkState::Disconnected));
-    CHECK(!recovery[1].Observe(true) && !recovery[1].Observe(true));
-    recovery[1].streamPending = false;
-    CHECK(!recovery[1].Observe(true) && recovery[1].Observe(true));
+    dark.Attempt(2000, 3000);
+    CHECK(dark.paused && !dark.CanTrain(4999, true, 10) && dark.CanTrain(5000, true, 10));
+    dark.Attempt(5000, 0);
+    CHECK(dark.paused && !dark.CanTrain(14999, true, 10) && dark.CanTrain(15000, true, 10));
+    dark.Attempt(15000, 0);
+    CHECK(dark.paused && !dark.CanTrain(44999, true, 10) && dark.CanTrain(45000, true, 10));
+    dark.Attempt(45000, 0);
+    CHECK(dark.paused && dark.Exhausted() && !dark.CanTrain(1000000, true, 10));
+    CHECK(!healthy.attempts && !healthy.paused && healthy.CanTrain(45000, true, 11));
+
+    dark.RequestManual(50000);
+    CHECK(dark.manualPending && !dark.attempts && dark.paused);
+    CHECK(dark.NeedsRelink(DpLinkState::Trained) && dark.CanTrain(50000, true, 10));
+    CHECK(!dark.Observe(50000, true));
+    dark.Attempt(50010, 4000);
+    CHECK(!dark.manualPending && dark.paused);
+    dark.streamPending = true;
+    CHECK(dark.NeedsRelink(DpLinkState::Trained));
+    CHECK(!dark.Observe(53000, true) && !dark.Observe(55000, true));
+    dark.RequestManual(51000);
+    CHECK(!dark.CanTrain(54009, true, 10) && dark.CanTrain(54010, true, 10));
+    dark.Attempt(54010, 0);
+    dark.streamPending = false;
+    CHECK(!dark.Observe(55000, true) && dark.paused);
+    CHECK(!dark.Observe(57000, false));
+    CHECK(!dark.Observe(58000, true) && !dark.Observe(58001, true));
+    CHECK(dark.paused && dark.Observe(60000, true));
+    CHECK(!dark.paused && !dark.attempts && !dark.NeedsRelink(DpLinkState::Trained));
+    CHECK(!dark.Observe(62000, true)); // one repaint
+    CHECK(!dark.CanTrain(62000, true, 11));
+
+    dark.Pause();
+    for (unsigned i = 0; i < DpReconnect::MaxAttempts; ++i) {
+        CHECK(dark.CanTrain(dark.nextAttempt, true, 10));
+        dark.Attempt(dark.nextAttempt, 0);
+    }
+    const auto next = dark.nextAttempt;
+    dark.ObservePlug(next - 100, true);
+    CHECK(dark.Exhausted() && !dark.CanTrain(next - 1, true, 10));
+    dark.ObservePlug(next, false);
+    CHECK(dark.CanTrain(next, true, 10) && dark.paused);
+    CHECK(!healthy.paused);
 
     DpRmActive active{0, 1, 0, 8};
     DpRmOutput route{};
@@ -207,10 +229,13 @@ int main()
     uint8_t event[40]{};
     event[0] = 0x22; event[4] = 0x33; event[24] = 8;
     event[29] = 4; event[33] = 8;
-    CHECK(DpRmEventMask(event, sizeof(event), 0x22, 0x33, 0x44) == 12);
+    uint32_t plug = 0;
+    CHECK(DpRmEventMask(event, sizeof(event), 0x22, 0x33, 0x44, &plug) == 12);
+    CHECK(plug == 4);
     CHECK(!DpRmEventMask(event, sizeof(event) - 1, 0x22, 0x33, 0x44));
     CHECK(!DpRmEventMask(event, sizeof(event), 0x23, 0x33, 0x44));
     event[4] = 0x44; event[24] = 4;
-    CHECK(DpRmEventMask(event, 36, 0x22, 0x33, 0x44) == 4);
+    CHECK(DpRmEventMask(event, 36, 0x22, 0x33, 0x44, &plug) == 4);
+    CHECK(!plug); // an IRQ may resample a link but cannot rearm its budget
     puts("NV_DP_LINK_WATCH_PASS lane status, two-head retries, EDID, RM route, train and events");
 }

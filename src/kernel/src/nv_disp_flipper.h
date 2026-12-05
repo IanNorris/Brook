@@ -127,6 +127,15 @@ template<typename B> struct NvWindowFlipper{
     void Fail(FlipFail f){if(state!=FlipState::Failed){fail=f;state=FlipState::Failed;}}
     void Wr(uint32_t a,uint32_t v){if(!Allowed(a)){Fail(FlipFail::Guard);return;}b->wr(a,v);}
 
+    // Drop only the software mailbox entry. The armed/front/retired slots
+    // retain their existing ownership until the hardware proves retirement.
+    void DropQueuedPresent()
+    {
+        if (queued < 0) return;
+        queued = -1;
+        ++st.replaced;
+    }
+
     // Vblank counter from the latched event bit (polled; the IRQ path comes later).
     void TickVblank(){
         const uint32_t e=b->rd(RegHeadTimingEvt(head));
@@ -174,6 +183,13 @@ template<typename B> struct NvWindowFlipper{
     uint32_t lastW[kWordsMax]{};uint32_t rekicksThis=0,rekicks=0,rekickOk=0;bool rekicked=false;
     bool loadvLive=true;   // diagnostic only: loss of LOADV confirmation never frees a front slot
     uint32_t loadvStuck=0;
+    bool FetchedIdle() const {
+        return b->rd(RegGet(chid))==put &&
+               (b->rd(RegChnStatus(chid))&(kWinMethodExecBusy|0xf00))==0x100;
+    }
+    bool PresentDrained() const {
+        return state == FlipState::Idle && armed < 0 && queued < 0 && FetchedIdle();
+    }
     bool ArmMatches() const {
         return b->rd(RegGet(chid))==put&&b->rd(RegArm(chid,c57e::SET_OFFSET0))==armedTarget&&
                b->rd(RegArm(chid,c57e::SET_CONTEXT_DMA_ISO0))==armedIso&&

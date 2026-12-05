@@ -175,7 +175,7 @@ struct DpLink{
     uint32_t Loff()const{return sor*0x800+(link==2?0x80:0);}
     bool Tps3()const{return dpcd[0]>=0x12&&(dpcd[2]&0x40);}
 };
-struct DpTrainResult{bool spreadNote=false;bool cr=false,eq=false;uint8_t stat[6]{},conf[4]{},pc2conf[2]{};uint32_t crTries=0,eqTries=0,drives=0;int err=0;const char* stage="";};
+struct DpTrainResult{bool spreadNote=false;bool cr=false,eq=false,queued=false;uint8_t stat[6]{},conf[4]{},pc2conf[2]{};uint32_t crTries=0,eqTries=0,drives=0;int err=0;const char* stage="";};
 // Io for training: rd/wr (BAR0), aux(read,addr,buf,n) -> 0 ok, udelay(us),
 // and drive(lane,pc,vs,pe,DpCfg&) -> VBIOS table lookup (false = no entry).
 template<bool Recovery, typename Io> struct DpTrainer{

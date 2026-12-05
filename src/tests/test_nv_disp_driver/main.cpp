@@ -58,6 +58,34 @@ static void TestOutput0(){
     // up again (the runner re-preflights)
     assert(g.d->Up0()&&g.d->Down0());g.Gop0();
 }
+static void TestQuiescePresentQueue() {
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    auto& dark = g.d->f[0];
+    auto& healthy = g.d->f[1];
+    dark.SetThird(g.d->HeadZeroThird());
+    const int8_t front = dark.front;
+    const int8_t next = g.d->Back(0);
+    assert(dark.PresentDrained() && next >= 0);
+    assert(g.d->Present(0, next) == 0);
+    assert(!dark.PresentDrained() && dark.armed == next);
+    // Retire only the reserved mailbox request. The exact armed flip
+    // continues through the normal LOADV gate on a real driver tick.
+    const int8_t mailbox = g.d->Back(0);
+    assert(mailbox >= 0 && mailbox != front && mailbox != next);
+    assert(g.d->Present(0, mailbox) == 1 && dark.queued == mailbox);
+    dark.DropQueuedPresent();
+    assert(dark.queued < 0 && dark.front == front && dark.armed == next);
+    g.Flip(1, 3);
+    assert(healthy.st.completes == 3 && dark.PresentDrained() && dark.front == next);
+    assert(dark.st.completes == 1 && dark.st.replaced == 1);
+    g.c.R(RegGet(dark.chid)) ^= 4;
+    assert(!dark.PresentDrained() && healthy.PresentDrained());
+    g.c.R(RegGet(dark.chid)) = dark.put;
+    g.c.R(RegChnStatus(dark.chid)) |= kWinMethodExecBusy;
+    assert(!dark.PresentDrained());
+}
+
 static void TestBothOutputs(){
     for(int order=0;order<2;++order){
         DRig g;
@@ -1248,6 +1276,7 @@ static void TestGlassPolicyPartialLoadv() {
 }
 
 int main(){
+    TestQuiescePresentQueue();
     TestGlassPolicyTransaction();
     TestGlassPolicyDurableCutoff();
     TestGlassPolicyTwoHeadLoadv();
