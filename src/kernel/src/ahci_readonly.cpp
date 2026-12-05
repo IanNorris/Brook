@@ -70,6 +70,9 @@ struct NormalIoGuard {
 bool published=false;
 uint16_t trimPayloadLimit=0;
 bool writeEnabled=false; // immutable after registration, even if quarantined
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+bool genericFlushSupported=false; // identified before publishing the generic SATA parent
+#endif
 bool exportEnabled=false; // immutable boot-only opt-in
 bool staleTaskBusyLogged=false; // serialized by the ordinary or panic owner
 #if defined(BROOK_AHCI_PANIC_TEST) || defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
@@ -363,7 +366,11 @@ void ReportCommandFailure(const AhciReadPlan& plan, uint32_t expected, const cha
                  unsigned(d2h[0]), unsigned(d2h[2]), unsigned(d2h[3]));
 }
 
-bool Run(const AhciReadPlan& plan, uint32_t expected) {
+bool Run(const AhciReadPlan& plan, uint32_t expected
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+         , const install_boot::VolumeExtent* privateRange = nullptr
+#endif
+         ) {
 #if defined(BROOK_AHCI_PANIC_TEST) || defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
     // Let the normal owner unwind after its current command instead of
     // starting another one while panic waits for its DMA buffer. This is a
@@ -372,9 +379,17 @@ bool Run(const AhciReadPlan& plan, uint32_t expected) {
 #endif
     bool valid=(plan.fis[2]==0xec || plan.fis[2]==0x25) && plan.commandFlags==5 &&
         plan.prdtEntries==1 && expected && plan.byteCountMinusOne+1==expected;
-    const bool isFlush=writeEnabled && plan.fis[2]==0xea && plan.commandFlags==5 &&
+    bool flushAllowed=writeEnabled, writeAllowed=writeEnabled;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if (privateRange) {
+        flushAllowed = genericFlushSupported;
+        writeAllowed = genericFlushSupported && AhciCheckedDataWritePlan(
+            plan, expected, privateRange->start, privateRange->length);
+    }
+#endif
+    const bool isFlush=flushAllowed && plan.fis[2]==0xea && plan.commandFlags==5 &&
         !plan.prdtEntries && !expected;
-    valid=valid || isFlush || (writeEnabled && plan.fis[2]==0x35 &&
+    valid=valid || isFlush || (writeAllowed && plan.fis[2]==0x35 &&
         plan.commandFlags==(5u|(1u<<6)) && plan.prdtEntries==1 && expected && plan.byteCountMinusOne+1==expected);
     const bool isTrim=writeEnabled && trimPayloadLimit && plan.fis[2]==0x06 &&
         plan.fis[3]==1 && plan.commandFlags==(5u|(1u<<6)) && plan.prdtEntries==1 &&
@@ -446,9 +461,18 @@ int Read(Device*,uint64_t offset,void* output,uint64_t length) {
     return ReadBytes(offset,output,length);
 }
 struct AhciByteIo {
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    const install_boot::VolumeExtent* privateRange = nullptr;
+#endif
     bool read(uint64_t lba,uint32_t count,uint8_t*) { return ReadBlocks(lba,count); }
     bool write(uint64_t lba,uint32_t count,const uint8_t*) {
-        AhciReadPlan p{};return AhciPlanWrite(p,lba,count,status.sectors,dmaPhys+dataOffset,dma64) && Run(p,count*512);
+        AhciReadPlan p{};
+        if (!AhciPlanWrite(p,lba,count,status.sectors,dmaPhys+dataOffset,dma64)) return false;
+        return Run(p,count*512
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+                   ,privateRange
+#endif
+                   );
     }
 };
 int Write(Device*,uint64_t offset,const void* data,uint64_t len) {
@@ -745,6 +769,9 @@ void AhciReadOnlyInit(const BootInstallStorage* genericAnchor) {
     status.physicalSectorBytes=info.physicalSectorBytes;memcpy(status.model,info.model,sizeof(status.model));
     memcpy(status.serial,info.serial,sizeof(status.serial));
     if (generic) {
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+        genericFlushSupported = AtaSupportsFlushExt(dma + dataOffset, 512);
+#endif
         KMutexInit(&ioLock);
         if (!DeviceRegister(&device)) { Quarantine("AHCI generic block registration failed");return; }
         status.ready = true;
@@ -1024,6 +1051,40 @@ Device* AhciGenericBootParent(const BootInstallStorage& anchor) {
     KMutexUnlock(&ioLock);
     return ready && DeviceGenericParentIdentity(&device) ? &device : nullptr;
 }
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+static bool GenericAhciScopeValid(const GenericAhciWriteScope& scope)
+{
+    const auto range = scope.Bytes();
+    const auto physical = status.physicalSectorBytes;
+    return scope.Parent() == &device && status.ready && !status.quarantined &&
+        genericFlushSupported && !writeEnabled && physical >= 512 && status.logicalSectorBytes == 512 &&
+        !(range.start % physical) && !(range.length % physical) &&
+        status.sectors <= ~uint64_t{0} / 512 && range.length &&
+        range.start < status.sectors * 512 && range.length <= status.sectors * 512 - range.start;
+}
+
+int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, const void* input, uint64_t length)
+{
+    if (!DeviceGenericStorageEnabled() || !__atomic_load_n(&published, __ATOMIC_ACQUIRE)) return -30;
+    NormalIoGuard guard;
+    const auto range = scope.Bytes();
+    if (!guard.admitted || !GenericAhciScopeValid(scope) ||
+        !AhciCheckedDataContains(range.start, range.length, offset, length)) return -30;
+    AhciByteIo bytes{&range};
+    return AhciByteWrite(bytes, offset, input, length, status.sectors, dma + dataOffset);
+}
+
+int AhciGenericDataFlush(const GenericAhciWriteScope& scope)
+{
+    if (!DeviceGenericStorageEnabled() || !__atomic_load_n(&published, __ATOMIC_ACQUIRE)) return -30;
+    NormalIoGuard guard;
+    if (!guard.admitted || !GenericAhciScopeValid(scope)) return -30;
+    const auto range = scope.Bytes();
+    AhciReadPlan plan{};
+    return AhciPlanFlush(plan, true) && Run(plan, 0, &range) ? 0 : -5;
+}
+#endif
 
 int AhciReadOnlySector(uint64_t lba,void* output) {
     if(!output || !__atomic_load_n(&published,__ATOMIC_ACQUIRE))return -22;

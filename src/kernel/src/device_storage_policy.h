@@ -33,6 +33,24 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch);
 // header check. Reserves ownership without publishing a writer or a mount.
 bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
                                      uint64_t bytes, const uint8_t (&filesystemUuid)[16]);
+// Pre-publication marker transaction, bound to the reserving checker worker.
+int DeviceWriteCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);
+int DeviceFlushCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);
+
+// Only the device gate may mint this checked parent/extent capability.
+class GenericAhciWriteScope {
+    friend int DeviceWriteCheckedGenericDataDirty(Device*, const uint8_t (&)[16]);
+    friend int DeviceFlushCheckedGenericDataDirty(Device*, const uint8_t (&)[16]);
+    GenericAhciWriteScope(Device* parent, install_boot::VolumeExtent bytes) : parent_(parent), bytes_(bytes) {}
+public:
+    Device* Parent() const { return parent_; }
+    install_boot::VolumeExtent Bytes() const { return bytes_; }
+private:
+    Device* parent_;
+    install_boot::VolumeExtent bytes_;
+};
+int AhciGenericDataWrite(const GenericAhciWriteScope&, uint64_t offset, const void*, uint64_t bytes);
+int AhciGenericDataFlush(const GenericAhciWriteScope&);
 #endif
 bool DeviceGenericBootCheckView(Device* data);
 bool DeviceAdmitCheckedGenericBootMount(Device* data, bool admitted);

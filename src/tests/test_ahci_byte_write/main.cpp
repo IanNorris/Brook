@@ -1,5 +1,6 @@
 #include "../../kernel/src/ahci_byte_write.h"
 #include "../../kernel/src/ahci_panic_gate.h"
+#include "../../kernel/src/ahci_write_plan.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -35,6 +36,25 @@ struct PendingDisk : Disk {
     }
 };
 int main() {
+    constexpr uint64_t start=100*512, extent=8*512;
+    assert(AhciCheckedDataContains(start,extent,start+1082,2));
+    assert(!AhciCheckedDataContains(start,extent,start-1,2));
+    assert(!AhciCheckedDataContains(start,extent,start+extent-1,2));
+    assert(!AhciCheckedDataContains(start+1,extent,start+1082,2));
+    assert(!AhciCheckedDataContains(~uint64_t{511},extent,~uint64_t{511},1));
+    AhciReadPlan plan{};
+    assert(AhciPlanWrite(plan,102,1,256,0x10000,true));
+    assert(AhciCheckedDataWritePlan(plan,512,start,extent));
+    assert(!AhciCheckedDataWritePlan(plan,1024,start,extent));
+    assert(AhciPlanWrite(plan,107,2,256,0x10000,true));
+    assert(!AhciCheckedDataWritePlan(plan,1024,start,extent));
+    assert(AhciPlanRead(plan,102,1,256,0x10000,true));
+    assert(!AhciCheckedDataWritePlan(plan,512,start,extent));
+    constexpr uint64_t highLba=(1ull<<40)+100, highStart=highLba*512;
+    assert(AhciPlanWrite(plan,highLba+2,1,1ull<<45,0x10000,true));
+    assert(AhciCheckedDataWritePlan(plan,512,highStart,extent));
+    assert(!AhciCheckedDataWritePlan(plan,512,start,extent));
+
     Disk d;d.data.resize(256*512);std::vector<uint8_t> oracle=d.data,scratch(65536),in(90000);
     std::mt19937 rnd(4916);
     for(unsigned i=0;i<500;++i) {

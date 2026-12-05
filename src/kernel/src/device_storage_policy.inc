@@ -37,13 +37,18 @@ Device* g_genericPinnedBootParent = nullptr;
 bool g_genericDataMountReady = false;
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
 uint64_t g_genericPinnedBootEpoch = 0;
+enum class GenericDirtyMarker { Reserved, Writing, Written, Flushing, Flushed, Failed };
 struct GenericCheckedData {
     DeviceGptAlias partition{};
     uint64_t generation = 0;
     uint64_t inventoryEpoch = 0;
     PartUuid filesystemUuid{};
+    uintptr_t owner = 0;
+    uint64_t ownerIncarnation = 0;
+    GenericDirtyMarker marker = GenericDirtyMarker::Reserved;
 };
 GenericCheckedData g_genericCheckedData{};
+constexpr uint64_t GenericDirtyOffset = 1082, GenericDirtyBytes = 2;
 #endif
 
 int GenericBlockRead(Device*, uint64_t, void*, uint64_t);
@@ -539,7 +544,10 @@ bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
 {
     PartUuid uuid{};
     for (unsigned i = 0; i < sizeof(filesystemUuid); ++i) uuid.bytes[i] = filesystemUuid[i];
-    if (!data || !bytes || uuid == PartUuid{} || !WriteCaller()) return false;
+    const auto caller = WriteCaller();
+    if (!data || bytes < GenericDirtyOffset + GenericDirtyBytes || uuid == PartUuid{} || !caller) return false;
+    const auto* owner = reinterpret_cast<const Process*>(caller);
+    if (!owner->isKernelThread || !owner->incarnation) return false;
 
     SpinLockAcquire(&g_deviceLock);
     const auto* binding = BindingLocked(data);
@@ -556,18 +564,93 @@ bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
         SpinLockAcquire(&g_writeLock);
         admitted = !g_privateBootWrite.parent && !g_writes.Closed() && !g_writes.Active() &&
                    g_blockLeases.Install(&lease, 1, true);
-        if (admitted) g_genericCheckedData = {binding->partition, g_genericGeneration, inventoryEpoch, uuid};
+        if (admitted) g_genericCheckedData = {
+            binding->partition, g_genericGeneration, inventoryEpoch, uuid, caller, owner->incarnation};
         SpinLockRelease(&g_writeLock);
     }
     SpinLockRelease(&g_deviceLock);
     return admitted;
+}
+
+namespace {
+bool BeginGenericDirtyMarker(Device* data, const uint8_t (&filesystemUuid)[16], GenericDirtyMarker expected,
+                             GenericDirtyMarker running, DeviceGptAlias& scope)
+{
+    PartUuid uuid{};
+    for (unsigned i = 0; i < sizeof(filesystemUuid); ++i) uuid.bytes[i] = filesystemUuid[i];
+    const auto caller = WriteCaller();
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(data);
+    const auto* volume = binding ? VolumeLocked(*binding) : nullptr;
+    auto& grant = g_genericCheckedData;
+    const auto* worker = reinterpret_cast<const Process*>(caller);
+    bool admitted = caller && caller == grant.owner && uuid == grant.filesystemUuid &&
+        worker->isKernelThread && worker->incarnation == grant.ownerIncarnation &&
+        grant.marker == expected && grant.generation == g_genericGeneration &&
+        grant.inventoryEpoch == g_genericInventory && g_genericMode == GenericMode::Normal &&
+        data == g_genericPinnedBootData && !g_genericDataMountReady && volume &&
+        volume == g_genericNormal.Data() && binding->parent == grant.partition.parent &&
+        binding->partition.entry == grant.partition.entry && volume->uuid == grant.partition.uuid &&
+        volume->bytes == grant.partition.bytes;
+    if (admitted) {
+        const auto parent = reinterpret_cast<uintptr_t>(binding->parent);
+        const auto owner = reinterpret_cast<uintptr_t>(data);
+        SpinLockAcquire(&g_writeLock);
+        admitted = !g_writes.Closed() && g_blockLeases.AllowOwner(parent, owner, volume->bytes.start,
+                                                                volume->bytes.length) && g_writes.Enter(caller);
+        if (admitted) {
+            grant.marker = running;
+            scope = grant.partition;
+            ++g_genericInflight;
+        }
+        SpinLockRelease(&g_writeLock);
+    }
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+void EndGenericDirtyMarker(GenericDirtyMarker completed, bool success)
+{
+    SpinLockAcquire(&g_deviceLock);
+    SpinLockAcquire(&g_writeLock);
+    g_genericCheckedData.marker = success ? completed : GenericDirtyMarker::Failed;
+    g_writes.Leave();
+    --g_genericInflight;
+    SpinLockRelease(&g_writeLock);
+    SpinLockRelease(&g_deviceLock);
+}
+} // namespace
+
+int DeviceWriteCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16])
+{
+    DeviceGptAlias scope{};
+    if (!BeginGenericDirtyMarker(data, filesystemUuid, GenericDirtyMarker::Reserved,
+                                 GenericDirtyMarker::Writing, scope)) return -30;
+    constexpr uint8_t marker[GenericDirtyBytes]{};
+    const int result = AhciGenericDataWrite({scope.parent, scope.bytes}, scope.bytes.start + GenericDirtyOffset,
+                                            marker, sizeof(marker));
+    EndGenericDirtyMarker(GenericDirtyMarker::Written, result == int(sizeof(marker)));
+    return result == int(sizeof(marker)) || result < 0 ? result : -5;
+}
+
+int DeviceFlushCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16])
+{
+    DeviceGptAlias scope{};
+    if (!BeginGenericDirtyMarker(data, filesystemUuid, GenericDirtyMarker::Written,
+                                 GenericDirtyMarker::Flushing, scope)) return -30;
+    const int result = AhciGenericDataFlush({scope.parent, scope.bytes});
+    EndGenericDirtyMarker(GenericDirtyMarker::Flushed, !result);
+    return result < 0 ? result : result ? -5 : 0;
 }
 #endif
 
 bool DeviceGenericBootCheckView(Device* data)
 {
     SpinLockAcquire(&g_deviceLock);
-    const bool admitted = data && data == g_genericPinnedBootData && !g_genericDataMountReady;
+    bool admitted = data && data == g_genericPinnedBootData && !g_genericDataMountReady;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+    admitted &= !g_genericCheckedData.generation;
+#endif
     SpinLockRelease(&g_deviceLock);
     return admitted;
 }

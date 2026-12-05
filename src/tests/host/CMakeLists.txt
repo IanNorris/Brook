@@ -1203,6 +1203,10 @@ add_test(NAME test_device_generic_checked_mount COMMAND test_device_generic_stor
 add_test(NAME test_device_generic_checked_reservation COMMAND test_device_generic_storage reserve)
 add_test(NAME test_device_generic_checked_lease_conflict COMMAND test_device_generic_storage reserve-conflict)
 add_test(NAME test_device_generic_checked_stale_epoch COMMAND test_device_generic_storage reserve-stale)
+foreach(mode marker marker-short marker-flush-fail marker-stale)
+    add_test(NAME test_device_generic_checked_${mode} COMMAND test_device_generic_storage ${mode})
+    set_tests_properties(test_device_generic_checked_${mode} PROPERTIES TIMEOUT 15)
+endforeach()
 set_tests_properties(test_device_generic_storage test_device_generic_checked_mount
     test_device_generic_checked_reservation test_device_generic_checked_lease_conflict
     test_device_generic_checked_stale_epoch PROPERTIES TIMEOUT 15)

@@ -1,5 +1,6 @@
 #include "device_storage_policy.h"
 #include "block_write_leases.h"
+#include "process.h"
 
 #include <cassert>
 #include <cstdio>
@@ -10,6 +11,8 @@ using namespace brook;
 using namespace brook::install_boot;
 
 unsigned reads = 0, writes = 0, ioctls = 0;
+unsigned markerWrites = 0, markerFlushes = 0;
+bool markerFault = false, flushFault = false;
 uint64_t last = 0;
 Device* changedDriver = nullptr;
 
@@ -62,9 +65,23 @@ bool RamdiskUsesMemoryBacking(const Device* device) { return device == &volatile
 bool ModuleRetainAddresses(const uintptr_t*, uint32_t) { return true; }
 extern "C" void SerialPuts(const char*) {}
 extern "C" void SerialPrintf(const char*, ...) {}
-struct Process;
-static uintptr_t caller = 123;
+static Process checker{};
+static uintptr_t caller = reinterpret_cast<uintptr_t>(&checker);
 Process* ProcessCurrent() { return reinterpret_cast<Process*>(caller); }
+int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, const void* bytes, uint64_t n) {
+    ++markerWrites;
+    assert(scope.Parent() == &parent && scope.Bytes().start == 228 * Sector && scope.Bytes().length == 100 * Sector);
+    assert(offset == scope.Bytes().start + 1082 && n == 2);
+    assert(static_cast<const char*>(bytes)[0] == 0 && static_cast<const char*>(bytes)[1] == 0);
+    assert(!DeviceCloseWrites());
+    return markerFault ? 1 : 2;
+}
+int AhciGenericDataFlush(const GenericAhciWriteScope& scope) {
+    ++markerFlushes;
+    assert(scope.Parent() == &parent && scope.Bytes().start == 228 * Sector && scope.Bytes().length == 100 * Sector);
+    assert(!DeviceCloseWrites());
+    return flushFault ? -5 : 0;
+}
 }
 
 static void TestPinnedMount(const char* arm) {
@@ -106,6 +123,7 @@ static void TestPinnedMount(const char* arm) {
     assert(!DeviceGenericBootCheckView(&data));
     assert(!DevicePinGenericBootReadOnly(&esp, epoch));
     assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+    assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
     assert(!DeviceAdmitCheckedGenericBootMount(&data, true));
     assert(DevicePinGenericBootReadOnly(&data, epoch));
     assert(DeviceGenericBootCheckView(&data) && !DeviceGenericBootCheckView(&esp));
@@ -113,7 +131,37 @@ static void TestPinnedMount(const char* arm) {
     assert(!DeviceReserveCheckedGenericData(&esp, epoch, dataBytes, filesystemUuid));
     assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes - 1, filesystemUuid));
     assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, emptyUuid));
-    if (!strcmp(arm, "reserve")) {
+    if (!strcmp(arm, "marker") || !strcmp(arm, "marker-short") ||
+        !strcmp(arm, "marker-flush-fail") || !strcmp(arm, "marker-stale")) {
+        markerFault = !strcmp(arm, "marker-short");
+        flushFault = !strcmp(arm, "marker-flush-fail");
+        const bool stale = !strcmp(arm, "marker-stale");
+        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
+        assert(!DeviceGenericBootCheckView(&data));
+        assert(DeviceWriteCheckedGenericDataDirty(&esp, filesystemUuid) == -30);
+        assert(DeviceWriteCheckedGenericDataDirty(&data, emptyUuid) == -30);
+        assert(DeviceFlushCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        ++caller;
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        --caller;
+        ++checker.incarnation;
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        --checker.incarnation;
+        assert(DeviceCloseWrites());
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        assert(DeviceReopenWrites());
+        if (stale) {
+            Device newcomer{AsOps(PhysicalOps), "new-after-claim", DeviceType::Block, nullptr};
+            assert(DeviceRegister(&newcomer));
+            assert(DeviceUnregister(&newcomer));
+        }
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == (stale ? -30 : markerFault ? -5 : 2));
+        assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        const bool flushable = !stale && !markerFault;
+        assert(DeviceFlushCheckedGenericDataDirty(&data, filesystemUuid) == (!flushable ? -30 : flushFault ? -5 : 0));
+        assert(DeviceFlushCheckedGenericDataDirty(&data, filesystemUuid) == -30);
+        assert(markerWrites == unsigned(!stale) && markerFlushes == unsigned(flushable) && !writes);
+    } else if (!strcmp(arm, "reserve")) {
         assert(DeviceCloseWrites());
         assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid));
         assert(DeviceReopenWrites());
@@ -167,7 +215,9 @@ static void TestPinnedMount(const char* arm) {
 
 int main(int argc, char** argv)
 {
-    if (argc == 2 && (!strcmp(argv[1], "pin") || !strcmp(argv[1], "reserve") ||
+    brook::checker.isKernelThread = true;
+    brook::checker.incarnation = 41;
+    if (argc == 2 && (!strcmp(argv[1], "pin") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
                       !strcmp(argv[1], "reserve-conflict") || !strcmp(argv[1], "reserve-stale"))) {
         TestPinnedMount(argv[1]);
         std::puts("generic checked mount pin: ok");
@@ -233,6 +283,7 @@ int main(int argc, char** argv)
     assert(DevicePublishGenericRecoveryStorage(recovery, inventory));
     const uint8_t filesystemUuid[16]{17};
     assert(!DeviceReserveCheckedGenericData(&data, inventory, 100 * Sector, filesystemUuid));
+    assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
 
     assert(DeviceIsRegisteredGptAlias(&data));
     assert(!DeviceIsRegisteredGptAlias(&denied) && !DeviceIsRegisteredGptAlias(&mismatch));
