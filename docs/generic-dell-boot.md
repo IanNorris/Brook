@@ -96,8 +96,29 @@ submission, and discard old aliases when the generation changes. The
 resolver computes eligibility. It does not install permissions, reserve
 writes or submit I/O.
 
-A recovery caller will need to resolve and classify the boot ESP
-independently of the selected data role, since the latter may be missing
-or unverified. The shared geometry, duplicate checks and parent anchor can
-support a separate recovery mode. That mode and its restricted repair
-operations are outside this resolver.
+## Recovery storage admission model
+
+`src/shared/update/install_recovery_storage.h` reuses the checked GPT
+inventory, byte ranges and ESP parent anchor. Recovery can expose
+eligible read-only spans when the data role is unresolved. A valid
+config's deny rules and removable restrictions still apply to foreign
+volumes. Raw whole-disk aliases never acquire write authority.
+
+The model separates three write purposes. Config repair may use only
+the independently anchored boot ESP. Checked data repair needs an
+independent ext2 extent pin. If usable config uniquely selects data,
+the repair pin must match it, even when the request was attended. With
+missing or unusable config, a separate independently verified attended
+selection can supply the data pin. Evidence export requires a pinned
+removable partition that is outside either system role and allowed by
+the applicable restrictions. Unknown transport never authorizes writes.
+
+All three purposes also require an exact current partition alias, UUID
+and byte interval from a trusted live lease, and a matching owner, lease
+token and purpose. Loss of the lease or a change of topology invalidates
+admission. No write purpose can override an unproved ESP anchor. The
+caller must supply the current live lease and keep it, the pinned
+device and topology generation stable through submission. The caller
+must also enforce that the specific worker performs the intended
+operation. The pure model neither installs a lease nor opens or
+repairs a filesystem.

@@ -37,15 +37,26 @@ struct GptPartitionCandidate {
     char label[MaxVolumeLabel + 1]{};
 };
 
+struct InstallEspAnchor {
+    uintptr_t parent = 0;
+    PartUuid uuid{};
+    uint64_t first = 0;
+    uint64_t blocks = 0;
+    uint32_t blockSize = 0;
+    uint32_t entry = 0;
+};
+
 struct VolumeExtent {
     uint64_t start = 0;
     uint64_t length = 0;
+    constexpr bool operator==(const VolumeExtent&) const = default;
 };
 
 struct VolumeAlias {
     uint64_t generation = 0;
     uintptr_t parent = 0;
     uint32_t entry = 0; // zero for the actual whole disk
+    constexpr bool operator==(const VolumeAlias&) const = default;
 };
 
 struct ResolvedVolume {
@@ -66,6 +77,8 @@ enum class SpanResult : uint8_t {
     Metadata, Unresolved, CrossBoundary, Denied, ReadOnly
 };
 
+class RecoveryVolumeAdmission;
+
 // Pure snapshot. The runtime must pin each parent and preserve the generation
 // through submission. Rebuild on any topology/probe change; stale aliases
 // are rejected. Eligibility does not reserve writes, flush, mount, or do I/O.
@@ -77,83 +90,26 @@ public:
                          uintptr_t loadedEspParent, const GptDiskCandidate* disks, size_t diskCount,
                          const GptPartitionCandidate* parts, size_t partCount)
     {
-        generation_ = 0;
-        diskCount_ = partitionCount_ = 0;
+        Reset();
         if (!BootInstallVolumesValid(boot) || !ValidPolicy(policy))
             return ResolveError::BadConfig;
-        if (!generation || !loadedEspParent || !disks || !parts || !diskCount ||
-            diskCount > MaxResolvedDisks ||
-            !partCount || partCount > MaxResolvedPartitions)
+        if (!loadedEspParent)
             return ResolveError::BadInventory;
-        for (size_t i = 0; i < diskCount; ++i) {
-            const auto& disk = disks[i];
-            if (!disk.parent || (disk.blockSize != 512 && disk.blockSize != 4096) ||
-                !disk.firstUsable || disk.firstUsable > disk.lastUsable ||
-                disk.blocks > UINT64_MAX / disk.blockSize || disk.blocks < 3 ||
-                disk.lastUsable >= disk.blocks - 1 || disk.transport > VolumeTransport::Removable ||
-                FindDisk(disk.parent, i))
-                return ResolveError::InvalidDisk;
-            disks_[i] = {disk.parent, disk.firstUsable * disk.blockSize,
-                         (disk.lastUsable + 1) * disk.blockSize, disk.blocks * disk.blockSize,
-                         disk.blockSize, disk.transport};
-        }
+        const auto loaded = LoadInventory(generation, disks, diskCount, parts, partCount);
+        if (loaded != ResolveError::None)
+            return loaded;
 
+        const InstallEspAnchor anchor{loadedEspParent, ReadUuid(boot.espPartUuid), boot.espStartLba,
+                                      boot.espSectors, boot.espBlockSize, boot.espPartitionNumber};
         size_t esp = partCount, data = partCount;
-        bool ambiguousLabel = false, incompleteLabels = false;
-        for (size_t i = 0; i < partCount; ++i) {
-            const auto& part = parts[i];
-            const auto* disk = FindDisk(part.parent, diskCount);
-            VolumeExtent extent{};
-            if (!disk || !part.entry || part.entry > MaxResolvedPartitions ||
-                !part.blocks || part.uuid == PartUuid{} || part.type == PartUuid{} ||
-                part.filesystem > VolumeFilesystem::Other ||
-                (part.filesystem == VolumeFilesystem::Unprobed && part.label[0]) ||
-                !ValidLabel(part.label) || !CheckedBytes(part, *disk, extent))
-                return ResolveError::InvalidPartition;
-            for (size_t j = 0; j < i; ++j) {
-                const auto& other = volumes_[j];
-                if (part.uuid == other.uuid)
-                    return ResolveError::DuplicateUuid;
-                if (part.parent != other.alias.parent)
-                    continue;
-                if (part.entry == other.alias.entry)
-                    return ResolveError::DuplicateEntry;
-                if (extent.start < End(other.bytes) && other.bytes.start < End(extent))
-                    return ResolveError::OverlappingExtents;
-            }
-            volumes_[i] = {{generation, part.parent, part.entry}, part.uuid, extent, VolumeMode::None};
-            if (BootInstallUuidEqual(part.uuid.bytes, boot.espPartUuid))
-                esp = i;
-            if (boot.dataMatch == BootInstallDataMatch::PartUuid) {
-                if (BootInstallUuidEqual(part.uuid.bytes, boot.dataPartUuid))
-                    data = i;
-            } else {
-                incompleteLabels |= part.filesystem == VolumeFilesystem::Unprobed;
-                if (LabelEqual(part.label, boot.dataLabel)) {
-                    ambiguousLabel |= data != partCount;
-                    data = i;
-                }
-            }
-        }
-
-        if (esp == partCount)
-            return ResolveError::MissingEsp;
-        const auto& espPart = parts[esp];
-        if (espPart.parent != loadedEspParent || !(espPart.type == EfiSystemType) ||
-            espPart.filesystem != VolumeFilesystem::Fat ||
-            espPart.entry != boot.espPartitionNumber || espPart.first != boot.espStartLba ||
-            espPart.blocks != boot.espSectors ||
-            FindDisk(espPart.parent, diskCount)->blockSize != boot.espBlockSize)
-            return ResolveError::BadEspAnchor;
-        if (ambiguousLabel)
-            return ResolveError::AmbiguousDataLabel;
-        if (incompleteLabels)
-            return ResolveError::UnresolvedDataLabel;
-        if (data == partCount)
-            return ResolveError::MissingData;
-        if (data == esp || parts[data].type == EfiSystemType ||
-            parts[data].filesystem != VolumeFilesystem::Ext2)
-            return ResolveError::DataNotExt2;
+        const auto anchored = SelectEsp(anchor, parts, partCount, diskCount, esp);
+        if (anchored != ResolveError::None)
+            return anchored;
+        const auto mode = boot.dataMatch == BootInstallDataMatch::PartUuid ? DataMatch::PartUuid : DataMatch::Label;
+        const auto selected = SelectData(mode, ReadUuid(boot.dataPartUuid), boot.dataLabel,
+                                         parts, partCount, esp, data);
+        if (selected != ResolveError::None)
+            return selected;
 
         for (size_t i = 0; i < partCount; ++i) {
             const auto& part = parts[i];
@@ -165,11 +121,7 @@ public:
             volumes_[i].mode = access.mode;
         }
 
-        esp_ = esp;
-        data_ = data;
-        diskCount_ = diskCount;
-        partitionCount_ = partCount;
-        generation_ = generation;
+        Publish(generation, diskCount, partCount, esp, data);
         return ResolveError::None;
     }
 
@@ -217,6 +169,132 @@ public:
     }
 
 private:
+    friend class RecoveryVolumeAdmission;
+
+    void Reset()
+    {
+        generation_ = 0;
+        diskCount_ = partitionCount_ = 0;
+    }
+
+    void Publish(uint64_t generation, size_t disks, size_t partitions, size_t esp, size_t data)
+    {
+        esp_ = esp;
+        data_ = data;
+        diskCount_ = disks;
+        partitionCount_ = partitions;
+        generation_ = generation;
+    }
+
+    ResolveError LoadInventory(uint64_t generation, const GptDiskCandidate* disks, size_t diskCount,
+                               const GptPartitionCandidate* parts, size_t partCount)
+    {
+        Reset();
+        if (!generation || !disks || !parts || !diskCount || diskCount > MaxResolvedDisks ||
+            !partCount || partCount > MaxResolvedPartitions)
+            return ResolveError::BadInventory;
+        for (size_t i = 0; i < diskCount; ++i) {
+            const auto& disk = disks[i];
+            if (!disk.parent || (disk.blockSize != 512 && disk.blockSize != 4096) ||
+                !disk.firstUsable || disk.firstUsable > disk.lastUsable ||
+                disk.blocks > UINT64_MAX / disk.blockSize || disk.blocks < 3 ||
+                disk.lastUsable >= disk.blocks - 1 || disk.transport > VolumeTransport::Removable ||
+                FindDisk(disk.parent, i))
+                return ResolveError::InvalidDisk;
+            disks_[i] = {disk.parent, disk.firstUsable * disk.blockSize,
+                         (disk.lastUsable + 1) * disk.blockSize, disk.blocks * disk.blockSize,
+                         disk.blockSize, disk.transport};
+        }
+
+        for (size_t i = 0; i < partCount; ++i) {
+            const auto& part = parts[i];
+            const auto* disk = FindDisk(part.parent, diskCount);
+            VolumeExtent extent{};
+            if (!disk || !part.entry || part.entry > MaxResolvedPartitions ||
+                !part.blocks || part.uuid == PartUuid{} || part.type == PartUuid{} ||
+                part.filesystem > VolumeFilesystem::Other ||
+                (part.filesystem == VolumeFilesystem::Unprobed && part.label[0]) ||
+                !ValidLabel(part.label) || !CheckedBytes(part, *disk, extent))
+                return ResolveError::InvalidPartition;
+            for (size_t j = 0; j < i; ++j) {
+                const auto& other = volumes_[j];
+                if (part.uuid == other.uuid)
+                    return ResolveError::DuplicateUuid;
+                if (part.parent != other.alias.parent)
+                    continue;
+                if (part.entry == other.alias.entry)
+                    return ResolveError::DuplicateEntry;
+                if (extent.start < End(other.bytes) && other.bytes.start < End(extent))
+                    return ResolveError::OverlappingExtents;
+            }
+            volumes_[i] = {{generation, part.parent, part.entry}, part.uuid, extent, VolumeMode::None};
+        }
+        return ResolveError::None;
+    }
+
+    ResolveError SelectEsp(const InstallEspAnchor& anchor, const GptPartitionCandidate* parts,
+                           size_t count, size_t diskCount, size_t& index) const
+    {
+        index = count;
+        if (!anchor.parent || anchor.uuid == PartUuid{})
+            return ResolveError::BadEspAnchor;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& part = parts[i];
+            if (part.uuid != anchor.uuid)
+                continue;
+            if (part.parent != anchor.parent || !(part.type == EfiSystemType) ||
+                part.filesystem != VolumeFilesystem::Fat || part.entry != anchor.entry ||
+                part.first != anchor.first || part.blocks != anchor.blocks ||
+                FindDisk(part.parent, diskCount)->blockSize != anchor.blockSize)
+                return ResolveError::BadEspAnchor;
+            index = i;
+            return ResolveError::None;
+        }
+        return ResolveError::MissingEsp;
+    }
+
+    static bool MatchesData(DataMatch match, const PartUuid& uuid,
+                            const char (&label)[MaxVolumeLabel + 1], const GptPartitionCandidate& part)
+    {
+        if (match == DataMatch::PartUuid)
+            return part.uuid == uuid;
+        return match == DataMatch::Label && label[0] && LabelEqual(part.label, label);
+    }
+
+    static ResolveError SelectData(DataMatch match, const PartUuid& uuid,
+                                   const char (&label)[MaxVolumeLabel + 1],
+                                   const GptPartitionCandidate* parts, size_t count,
+                                   size_t esp, size_t& index)
+    {
+        index = count;
+        bool incompleteLabels = false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& part = parts[i];
+            incompleteLabels |= match == DataMatch::Label && part.filesystem == VolumeFilesystem::Unprobed;
+            if (!MatchesData(match, uuid, label, part))
+                continue;
+            if (index != count)
+                return ResolveError::AmbiguousDataLabel;
+            index = i;
+        }
+        if (incompleteLabels)
+            return ResolveError::UnresolvedDataLabel;
+        if (index == count)
+            return ResolveError::MissingData;
+        if (index == esp || parts[index].type == EfiSystemType ||
+            parts[index].filesystem != VolumeFilesystem::Ext2)
+            return ResolveError::DataNotExt2;
+        return ResolveError::None;
+    }
+
+    static PartUuid ReadUuid(const uint8_t (&bytes)[16])
+    {
+        PartUuid uuid{};
+        for (size_t i = 0; i < sizeof(uuid.bytes); ++i)
+            uuid.bytes[i] = bytes[i];
+        return uuid;
+    }
+
     struct Disk {
         uintptr_t parent;
         uint64_t usableStart, usableEnd, bytes;
