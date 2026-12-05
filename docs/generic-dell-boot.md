@@ -12,22 +12,27 @@ version=1
 [volumes]
 esp=partuuid:01234567-89ab-cdef-0123-456789abcdef
 data=label:BRKDESKTOP
-write-allow=partuuid:67b22f33-9b63-46f4-9b6c-8e2bdb19652f
 
 [slots]
 confirmed=A
 
 [boot]
 scheduler=eevdf
+
+[access]
+none=partuuid=67b22f33-9b63-46f4-9b6c-8e2bdb19652f
+removable=readonly
 ```
 
-The `[volumes]` and `[slots]` sections are required exactly once. GUIDs are dashed and nonzero, with case-insensitive hex. The parser converts them to GPT on-disk byte order. `data` takes either a PARTUUID or a case-sensitive label up to 16 bytes. One partition cannot fill both roles. Up to eight `write-allow` lines record distinct explicit PARTUUIDs. The later kernel resolver must check that the observed data selector identifies exactly one acceptable filesystem.
+The `[volumes]` and `[slots]` sections are required exactly once. GUIDs are dashed and nonzero, with case-insensitive hex. The parser converts them to GPT on-disk byte order. `data` takes either a PARTUUID or a case-sensitive label up to 16 bytes. One partition cannot fill both roles. The later kernel resolver must check that the observed data selector identifies exactly one acceptable filesystem.
 
 The slot file section maps fixed slots A and B. The inactive slot can appear as either `previous` or `trial`. A trial occupies the inactive slot, so staging it replaces any prior fallback in that slot. Trial eligibility is advisory. Absent or malformed configuration makes verified recovery the only candidate.
 
 An optional `[operators]` section accepts up to two distinct nonzero Ed25519 public keys, each as `key=` followed by 64 hexadecimal digits. Zero explicitly configured keys means the generic bridge must stay off, without a listener or default-key fallback. The handoff preserves the exact explicit public keys for later kernel admission. These keys have no authority over release signatures.
 
 The optional `[boot]` section accepts `scheduler=eevdf` or `scheduler=rr`. EEVDF is the default choice, subject to the later required-module admission path. An unknown key, duplicate section, malformed configuration or mismatched boot ESP selects signed recovery and produces no operator/scheduler-policy handoff.
+
+The optional `[access]` section accepts `none`, `readonly` and `write` lists of space-separated `partuuid=<GUID>` entries. Each list can span multiple assignments within the section and holds up to eight distinct UUIDs. The strictest matching rule wins. An absent `write` list keeps unrestricted internal volumes writable. A present `write` list, including an empty `write=`, makes unlisted internal volumes read-only. The `removable` default and ceiling is `write`, `readonly` or `none`. Explicit `none` and `readonly` rules can further restrict individual removable volumes. The system ESP and data volumes remain writable on known transport, and listing either under `none` or `readonly` makes the config invalid. The parser checks known UUIDs, and the resolver must check a label-selected data partition after finding its UUID. Unknown transport grants no writes. This checkpoint parses and tests policy only. A later tagged handoff and kernel admission must enforce it for mounts, raw devices and whole-disk aliases.
 
 ## Fixture EFI target
 
@@ -37,7 +42,7 @@ The loader attempts confirmed, then previous when configured, followed by signed
 
 Before considering a normal slot, the loader resolves the actual Loaded Image handle's device path and partition Block I/O. It requires a single GPT path and consistent partition media bounds, and matches the configured ESP PARTUUID to that path. Missing or malformed volumes and an unanchored ESP select signed recovery, without trying a normal slot. F5 selects signed recovery directly.
 
-A successful normal boot advertises a 216-byte version-1 volume record at the end of the unchanged version-5 BootProtocol prefix. This record carries the loaded ESP identity and geometry, the normalized data selector and the explicit write UUID list. A separate version-1 80-byte tail carries the scheduler choice and explicit operator public keys. Recovery carries neither block. The kernel takes validated copies before reclaiming the handoff storage. A later kernel resolver must confirm the real data partition and reject missing, duplicate or dirty candidates before mounting or authorizing writes. This record alone authorizes no writes.
+A successful normal boot advertises a 216-byte version-1 volume record at the end of the unchanged version-5 BootProtocol prefix. This record carries the loaded ESP identity and geometry and the normalized data selector. Its previous write-list fields are zero and carry no authority. A separate version-1 80-byte tail carries the scheduler choice and explicit operator public keys. Recovery carries neither block. The kernel takes validated copies before reclaiming the handoff storage. A later kernel resolver must confirm the real data partition and reject missing, duplicate or dirty candidates before mounting or authorizing writes. This intermediate build is for host fixtures only.
 
 ## Signed pair manifest
 

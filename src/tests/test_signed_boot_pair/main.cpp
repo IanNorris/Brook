@@ -261,7 +261,8 @@ void FirmwareSelection() {
     constexpr auto configFile = u"BROOK.CFG";
     const std::string volumesText =
         "version=1\n[volumes]\nesp=partuuid:01234567-89ab-cdef-0123-456789abcdef\n"
-        "data=label:Brook Desktop\nwrite-allow=partuuid:67b22f33-9b63-46f4-9b6c-8e2bdb19652f\n";
+        "data=label:Brook Desktop\n"
+        "# Matched boot-policy fixture\n";
     EFI_BOOT_SERVICES services{};
     services.HandleProtocol = HandleProtocol;
     TestEsp();
@@ -300,7 +301,7 @@ void FirmwareSelection() {
                 assert(!std::memcmp(volumes.espPartUuid, espUuid, sizeof(espUuid)));
                 assert(volumes.dataMatch == brook::BootInstallDataMatch::Label);
                 assert(std::strcmp(volumes.dataLabel, "Brook Desktop") == 0);
-                assert(volumes.writeCount == 1);
+                assert(volumes.writeCount == 0);
                 assert(policy.operatorCount == (expectOperator ? 1 : 0));
                 assert(policy.scheduler == (expectOperator ? brook::BootInstallScheduler::Rr
                                                            : brook::BootInstallScheduler::Eevdf));
@@ -356,6 +357,10 @@ void FirmwareSelection() {
     config("confirmed=other\n");
     boot(false, true, true);
     assert(console.find(u"BROOK.CFG:7: invalid value") != std::u16string::npos);
+    config("confirmed=B\n[access]\nreadonly=partuuid=01234567-89ab-cdef-0123-456789abcdef\n");
+    boot(false, true, true);
+    assert(console.find(u"BROOK.CFG:9: access list restricts a system volume") != std::u16string::npos);
+    assert(!saw(std::u16string(b) + u"PAIR.SIG"));
     config("confirmed=A\n[operators]\n"
            "key=712651f450ba05b63898b99ef5f7ba45632e8e2527f7f715cd671ec4024cc51e\n"
            "[boot]\nscheduler=invalid\n");

@@ -12,14 +12,15 @@ inline constexpr size_t MaxConfigBytes = 4096;
 inline constexpr size_t MaxLineBytes = 128;
 inline constexpr size_t MaxVolumeLabel = 16; // ext2 superblock volume label
 inline constexpr size_t MaxWriteAllow = 8;
+inline constexpr size_t MaxAccessUuids = 8;
 inline constexpr size_t MaxOperators = 2;
 
 enum class Status : uint8_t { Absent, Malformed, Valid };
 enum class Error : uint8_t {
     None, InvalidInput, TooLarge, LineTooLong, InvalidCharacter, ExpectedAssignment,
     UnknownField, InvalidValue, DuplicateField, MissingField, ConflictingFields,
-    TooManyWriteVolumes, ExpectedVersion, ExpectedSection, UnknownSection,
-    DuplicateSection, TooManyOperators
+    TooManyAccessVolumes, ExpectedVersion, ExpectedSection, UnknownSection,
+    DuplicateSection, TooManyOperators, RestrictedSystemVolume
 };
 struct Result {
     Status status;
@@ -42,9 +43,54 @@ struct Volumes {
     DataMatch dataMatch = DataMatch::None;
     PartUuid dataUuid{};
     char dataLabel[MaxVolumeLabel + 1]{};
+    // Retained until the tagged access-policy handoff replaces these zero fields.
     uint8_t writableCount = 0;
     PartUuid writable[MaxWriteAllow]{};
 };
+
+enum class VolumeMode : uint8_t { None, ReadOnly, Write };
+enum class VolumeTransport : uint8_t { Unknown, Internal, Removable };
+struct AccessUuids {
+    uint8_t count = 0;
+    PartUuid uuids[MaxAccessUuids]{};
+};
+struct AccessPolicy {
+    AccessUuids none{};
+    AccessUuids readOnly{};
+    AccessUuids write{};
+    bool hasWrite = false;
+    VolumeMode removable = VolumeMode::Write;
+};
+struct VolumeAccess {
+    VolumeMode mode = VolumeMode::None;
+    bool systemConflict = false;
+};
+constexpr bool Contains(const AccessUuids& list, const PartUuid& uuid) {
+    for (size_t i = 0; i < list.count; ++i)
+        if (list.uuids[i] == uuid) return true;
+    return false;
+}
+
+// Evaluate only a uniquely resolved partition extent. The caller resolves
+// system roles and also enforces the policy on whole-device aliases.
+constexpr VolumeAccess DecideVolumeAccess(const AccessPolicy& policy, const PartUuid& uuid,
+                                          VolumeTransport transport, bool system) {
+    if (uuid == PartUuid{}) return {};
+    const bool denied = Contains(policy.none, uuid);
+    const bool restricted = Contains(policy.readOnly, uuid);
+    if (system && (denied || restricted)) return {VolumeMode::None, true};
+    if (denied) return {};
+    if (transport != VolumeTransport::Internal && transport != VolumeTransport::Removable)
+        return {VolumeMode::ReadOnly};
+    if (system) return {VolumeMode::Write};
+    if (transport == VolumeTransport::Removable) {
+        if (policy.removable == VolumeMode::None) return {};
+        return {restricted || policy.removable != VolumeMode::Write ?
+                VolumeMode::ReadOnly : VolumeMode::Write};
+    }
+    return {restricted || (policy.hasWrite && !Contains(policy.write, uuid)) ?
+            VolumeMode::ReadOnly : VolumeMode::Write};
+}
 
 enum class Slot : uint8_t { None, A, B, Recovery };
 struct Slots {
@@ -73,6 +119,7 @@ struct Config {
     Scheduler scheduler = Scheduler::Eevdf;
     uint8_t operatorCount = 0;
     OperatorKey operators[MaxOperators]{};
+    AccessPolicy access{};
 };
 
 namespace detail {
@@ -112,8 +159,8 @@ constexpr int Hex(char c) {
     return -1;
 }
 
-constexpr bool ParsePartition(Text value, PartUuid& uuid) {
-    if (!StripPrefix(value, "partuuid:") || value.size != 36) return false;
+constexpr bool ParseUuid(Text value, PartUuid& uuid) {
+    if (value.size != 36) return false;
     constexpr uint8_t order[]{3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
     PartUuid parsed{};
     size_t p = 0;
@@ -128,6 +175,10 @@ constexpr bool ParsePartition(Text value, PartUuid& uuid) {
     if (parsed == PartUuid{}) return false;
     uuid = parsed;
     return true;
+}
+
+constexpr bool ParsePartition(Text value, PartUuid& uuid) {
+    return StripPrefix(value, "partuuid:") && ParseUuid(value, uuid);
 }
 
 template <typename Handler>
@@ -148,7 +199,7 @@ constexpr Result ParseLines(const char* data, size_t size, Handler handle) {
             return {Status::Malformed, Error::InvalidCharacter, line};
         if (pos < size) ++pos;
         if (text.size && text.data[0] != '#') {
-            if (const auto error = handle(text); error != Error::None)
+            if (const auto error = handle(text, line); error != Error::None)
                 return {Status::Malformed, error, line};
         }
         ++line;
@@ -175,12 +226,13 @@ constexpr bool Consistent(const Slots& slots) {
            (slots.trial == Slot::None || (IsAB(slots.trial) && slots.trial != slots.confirmed)) &&
            (slots.previous == Slot::None || slots.trial == Slot::None);
 }
-enum class Section : uint8_t { Volumes, Slots, Operators, Boot, None };
+enum class Section : uint8_t { Volumes, Slots, Operators, Boot, Access, None };
 constexpr Section ParseSection(Text text) {
     if (Is(text, "[volumes]")) return Section::Volumes;
     if (Is(text, "[slots]")) return Section::Slots;
     if (Is(text, "[operators]")) return Section::Operators;
     if (Is(text, "[boot]")) return Section::Boot;
+    if (Is(text, "[access]")) return Section::Access;
     return Section::None;
 }
 
@@ -199,19 +251,64 @@ constexpr Error VolumeField(Text key, Text value, Volumes& volumes, bool& esp) {
             for (size_t i = 0; i < value.size; ++i) volumes.dataLabel[i] = value.data[i];
             volumes.dataMatch = DataMatch::Label;
         }
-    } else if (Is(key, "write-allow")) {
-        PartUuid uuid{};
-        if (!ParsePartition(value, uuid)) return Error::InvalidValue;
-        for (size_t i = 0; i < volumes.writableCount; ++i)
-            if (volumes.writable[i] == uuid) return Error::DuplicateField;
-        if (volumes.writableCount == MaxWriteAllow) return Error::TooManyWriteVolumes;
-        volumes.writable[volumes.writableCount++] = uuid;
     } else {
         return Error::UnknownField;
     }
     if (esp && volumes.dataMatch == DataMatch::PartUuid && volumes.esp == volumes.dataUuid)
         return Error::ConflictingFields;
     return Error::None;
+}
+
+struct AccessLines {
+    uint16_t none[MaxAccessUuids]{};
+    uint16_t readOnly[MaxAccessUuids]{};
+    bool removable = false;
+};
+
+constexpr Error AppendAccessUuids(Text value, AccessUuids& list, uint16_t* sourceLines,
+                                  uint16_t line) {
+    while (value.size) {
+        size_t length = 0;
+        while (length < value.size && value.data[length] != ' ') ++length;
+        Text token{value.data, length};
+        PartUuid uuid{};
+        if (!StripPrefix(token, "partuuid=") || !ParseUuid(token, uuid))
+            return Error::InvalidValue;
+        if (Contains(list, uuid)) return Error::DuplicateField;
+        if (list.count == MaxAccessUuids) return Error::TooManyAccessVolumes;
+        if (sourceLines) sourceLines[list.count] = line;
+        list.uuids[list.count++] = uuid;
+        value = Trim({value.data + length, value.size - length});
+    }
+    return Error::None;
+}
+
+constexpr Error AccessField(Text key, Text value, AccessPolicy& policy, AccessLines& lines,
+                            uint16_t line) {
+    if (Is(key, "none")) return AppendAccessUuids(value, policy.none, lines.none, line);
+    if (Is(key, "readonly"))
+        return AppendAccessUuids(value, policy.readOnly, lines.readOnly, line);
+    if (Is(key, "write")) {
+        policy.hasWrite = true;
+        return AppendAccessUuids(value, policy.write, nullptr, line);
+    }
+    if (!Is(key, "removable")) return Error::UnknownField;
+    if (lines.removable) return Error::DuplicateField;
+    if (Is(value, "none")) policy.removable = VolumeMode::None;
+    else if (Is(value, "readonly")) policy.removable = VolumeMode::ReadOnly;
+    else if (Is(value, "write")) policy.removable = VolumeMode::Write;
+    else return Error::InvalidValue;
+    lines.removable = true;
+    return Error::None;
+}
+
+constexpr uint16_t RestrictedSystemLine(const Volumes& volumes, const AccessUuids& list,
+                                        const uint16_t* sourceLines) {
+    for (size_t i = 0; i < list.count; ++i)
+        if (list.uuids[i] == volumes.esp ||
+            (volumes.dataMatch == DataMatch::PartUuid && list.uuids[i] == volumes.dataUuid))
+            return sourceLines[i];
+    return 0;
 }
 
 constexpr Error SlotField(Text key, Text value, Slots& slots) {
@@ -258,9 +355,10 @@ constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
     out = {};
     Config parsed{};
     bool version = false, esp = false, scheduler = false;
+    detail::AccessLines accessLines{};
     unsigned sections = 0;
     auto current = detail::Section::None;
-    const Result result = detail::ParseLines(data, size, [&](detail::Text text) {
+    const Result result = detail::ParseLines(data, size, [&](detail::Text text, uint16_t line) {
         using namespace detail;
         if (text.data[0] == '[') {
             if (!version) return Error::ExpectedVersion;
@@ -285,6 +383,7 @@ constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
         case Section::Slots: return SlotField(key, value, parsed.slots);
         case Section::Operators: return OperatorField(key, value, parsed);
         case Section::Boot: return BootField(key, value, parsed, scheduler);
+        case Section::Access: return AccessField(key, value, parsed.access, accessLines, line);
         case Section::None: return Error::ExpectedSection;
         }
         return Error::UnknownField;
@@ -292,6 +391,10 @@ constexpr Result ParseConfig(const char* data, size_t size, Config& out) {
     if (result.status != Status::Valid) return result;
     if (!version || !esp || parsed.volumes.dataMatch == DataMatch::None || !detail::IsAB(parsed.slots.confirmed))
         return {Status::Malformed, Error::MissingField};
+    if (const auto line = detail::RestrictedSystemLine(parsed.volumes, parsed.access.none, accessLines.none))
+        return {Status::Malformed, Error::RestrictedSystemVolume, line};
+    if (const auto line = detail::RestrictedSystemLine(parsed.volumes, parsed.access.readOnly, accessLines.readOnly))
+        return {Status::Malformed, Error::RestrictedSystemVolume, line};
     out = parsed;
     return result;
 }

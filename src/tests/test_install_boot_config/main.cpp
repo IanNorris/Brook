@@ -36,12 +36,11 @@ void VolumesConfig() {
     Config out{};
     Check(Basic, out, Status::Valid);
     assert(out.volumes.esp == EspOnDisk && out.volumes.dataMatch == DataMatch::PartUuid);
-    assert(out.volumes.dataUuid != out.volumes.esp && out.volumes.writableCount == 0);
+    assert(out.volumes.dataUuid != out.volumes.esp);
     Check("# Dell\r\n version = 1\r\n[slots]\r\nconfirmed=B\n\n[volumes]\nesp="s + Esp +
-          "\ndata=label:Brook Desktop\nwrite-allow=" + Esp, out, Status::Valid);
+          "\ndata=label:Brook Desktop", out, Status::Valid);
     assert(out.volumes.esp == EspOnDisk && out.volumes.dataMatch == DataMatch::Label);
     assert(std::strcmp(out.volumes.dataLabel, "Brook Desktop") == 0);
-    assert(out.volumes.writableCount == 1 && out.volumes.writable[0] == EspOnDisk);
     Check(VolumesPrefix + "data=label:1234567890123456\n[slots]\nconfirmed=A", out, Status::Valid);
 
     Check(VolumesPrefix, out, Status::Malformed, Error::MissingField);
@@ -52,18 +51,92 @@ void VolumesConfig() {
                              "partuuid:01234567-89ab-cdef-0123-456789abcdeg"})
         Check(VolumesPrefix + "data=" + value, out, Status::Malformed, Error::InvalidValue, 4);
     Check(VolumesPrefix + "data=" + Esp, out, Status::Malformed, Error::ConflictingFields, 4);
-    Check(VolumesText + "write-allow=label:other", out, Status::Malformed, Error::InvalidValue, 5);
-    Check(VolumesText + "write-allow=" + Esp +
-          "\nwrite-allow=partuuid:01234567-89ab-cdef-0123-456789abcdef", out,
-          Status::Malformed, Error::DuplicateField, 6);
-    auto many = VolumesText;
-    for (size_t i = 0; i < MaxWriteAllow; ++i)
-        many += "write-allow=partuuid:01234567-89ab-cdef-0123-456789abcde" + std::to_string(i) + "\n";
-    Check(many + "[slots]\nconfirmed=A", out, Status::Valid);
-    assert(out.volumes.writableCount == MaxWriteAllow);
-    Check(many + "write-allow=partuuid:01234567-89ab-cdef-0123-456789abcde9", out,
-          Status::Malformed, Error::TooManyWriteVolumes, 5 + MaxWriteAllow);
-    assert(out.volumes.dataMatch == DataMatch::None && out.volumes.writableCount == 0);
+    Check(VolumesText + "write-allow=" + Esp, out, Status::Malformed, Error::UnknownField, 5);
+    assert(out.volumes.dataMatch == DataMatch::None);
+}
+
+void AccessConfig() {
+    const auto a = "partuuid=11234567-89ab-cdef-0123-456789abcdef"s;
+    const auto b = "partuuid=21234567-89ab-cdef-0123-456789abcdef"s;
+    const auto c = "partuuid=31234567-89ab-cdef-0123-456789abcdef"s;
+    auto uuid = [](const std::string& token) {
+        PartUuid out{};
+        assert(detail::ParseUuid({token.data() + 9, token.size() - 9}, out));
+        return out;
+    };
+    auto check = [&](std::string text, Config& out, Status expected = Status::Valid,
+                     Error error = Error::None, uint16_t line = 0) {
+        Check(Basic + "[access]\n" + text, out, expected, error, line);
+    };
+    using enum VolumeMode;
+    using enum VolumeTransport;
+    Config out{};
+    auto expect = [&](const std::string& token, VolumeTransport transport, VolumeMode mode,
+                      bool system = false, bool conflict = false) {
+        const auto answer = DecideVolumeAccess(out.access, uuid(token), transport, system);
+        assert(answer.mode == mode && answer.systemConflict == conflict);
+    };
+    Check(Basic, out, Status::Valid);
+    expect(a, Internal, Write);
+    expect(a, Removable, Write);
+    expect(a, Unknown, ReadOnly);
+    assert(DecideVolumeAccess(out.access, {}, Internal, true).mode == None);
+
+    check("write=\n", out);
+    assert(out.access.hasWrite && out.access.write.count == 0);
+    expect(a, Internal, ReadOnly);
+    expect(a, Removable, Write);
+
+    check("none=" + a + "\nreadonly=" + a + "  " + b + "\nwrite=" + a + " " + b +
+          "\nwrite=" + c + "\nremovable=readonly\n", out);
+    assert(out.access.write.count == 3);
+    expect(a, Internal, None);
+    expect(b, Internal, ReadOnly);
+    expect(c, Internal, Write);
+    expect(a, Removable, None);
+    expect(c, Removable, ReadOnly);
+    expect(c, Unknown, ReadOnly);
+    expect(a, Internal, None, true, true);
+    expect(b, Removable, None, true, true);
+    expect(c, Removable, Write, true);
+    expect(c, Unknown, ReadOnly, true);
+    assert(DecideVolumeAccess(out.access, out.volumes.esp, Removable, true).mode == Write);
+    assert(DecideVolumeAccess(out.access, out.volumes.dataUuid, Internal, true).mode == Write);
+
+    check("readonly=" + b + "\nwrite=" + c + "\nremovable=none\n", out);
+    expect(a, Internal, ReadOnly);
+    expect(b, Removable, None);
+    expect(c, Removable, None);
+    expect(c, Removable, Write, true);
+    check("readonly=" + b + "\nremovable=write\n", out);
+    expect(a, Internal, Write);
+    expect(b, Removable, ReadOnly);
+
+    check("readonly=partuuid=01234567-89AB-CDEF-0123-456789ABCDEF", out,
+          Status::Malformed, Error::RestrictedSystemVolume, 8);
+    assert(out.volumes.dataMatch == DataMatch::None && !out.access.hasWrite);
+    Check("version=1\n[access]\nnone=partuuid=67b22f33-9b63-46f4-9b6c-8e2bdb19652f\n" +
+          Basic.substr(sizeof("version=1\n") - 1), out, Status::Malformed, Error::RestrictedSystemVolume, 3);
+    Check(VolumesPrefix + "data=label:Brook Desktop\n[slots]\nconfirmed=A\n[access]\nnone=" + a,
+          out, Status::Valid);
+    expect(a, Internal, None, true, true);
+
+    check("write=partuuid:11234567-89ab-cdef-0123-456789abcdef", out,
+          Status::Malformed, Error::InvalidValue, 8);
+    check("none=partuuid=00000000-0000-0000-0000-000000000000", out,
+          Status::Malformed, Error::InvalidValue, 8);
+    check("readonly=" + a + " " + a, out, Status::Malformed, Error::DuplicateField, 8);
+    check("readonly=" + a + "\nreadonly=" + a, out, Status::Malformed, Error::DuplicateField, 9);
+    check("removable=readonly\nremovable=write", out, Status::Malformed, Error::DuplicateField, 9);
+    check("removable=auto", out, Status::Malformed, Error::InvalidValue, 8);
+    check("write-allow=" + a, out, Status::Malformed, Error::UnknownField, 8);
+    std::string many;
+    for (size_t i = 0; i < MaxAccessUuids; ++i)
+        many += "write=partuuid=11234567-89ab-cdef-0123-456789abcde" + std::to_string(i) + "\n";
+    check(many, out);
+    assert(out.access.write.count == MaxAccessUuids);
+    check(many + "write=partuuid=11234567-89ab-cdef-0123-456789abcde9", out,
+          Status::Malformed, Error::TooManyAccessVolumes, 8 + MaxAccessUuids);
 }
 
 void ConfigDiagnostics() {
@@ -145,6 +218,7 @@ void SlotPolicy() {
 
 int main() {
     VolumesConfig();
+    AccessConfig();
     ConfigDiagnostics();
     OperatorsAndScheduler();
     SlotPolicy();

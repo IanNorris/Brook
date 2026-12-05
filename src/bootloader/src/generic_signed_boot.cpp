@@ -70,12 +70,13 @@ const char16_t* ConfigError(Error error) {
     case Error::DuplicateField: return u"duplicate field";
     case Error::MissingField: return u"missing required field";
     case Error::ConflictingFields: return u"conflicting fields";
-    case Error::TooManyWriteVolumes: return u"too many writable volumes";
+    case Error::TooManyAccessVolumes: return u"too many volumes in access list";
     case Error::ExpectedVersion: return u"version=1 must precede sections";
     case Error::ExpectedSection: return u"expected a section";
     case Error::UnknownSection: return u"unknown section";
     case Error::DuplicateSection: return u"duplicate section";
     case Error::TooManyOperators: return u"too many operator keys";
+    case Error::RestrictedSystemVolume: return u"access list restricts a system volume";
     default: return u"invalid config";
     }
 }
