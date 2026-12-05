@@ -694,7 +694,7 @@ ChromeDockLayout ChromeDockLayoutFor(const DesktopMetrics& m, uint32_t screenW, 
     if (entries > static_cast<int>(ChromeDockEntryLimit)) entries = ChromeDockEntryLimit;
     const int stripH = m.pixels(DM::Strip) < l.sidebar.h ? m.pixels(DM::Strip) : l.sidebar.h;
     if (!open) {
-        // The 5 px tab, vertically centred on the sidebar's screen edge.
+        // The 8 px tab, vertically centred on the sidebar's screen edge.
         const int h = m.pixels(DM::TabHeight) < l.sidebar.h ? m.pixels(DM::TabHeight) : l.sidebar.h;
         const int w = m.pixels(DM::Tab);
         l.tab = {place.right ? l.sidebar.x + l.sidebar.w - w : l.sidebar.x, l.sidebar.y + (l.sidebar.h - h) / 2, w, h};
@@ -793,12 +793,24 @@ void ChromeBuildDock(const ChromeDockModel& m, const ChromeStyle& s, ChromeDispl
         return;
     }
     if (!l.open) {
-        // At rest: a flat quad with a short grip, no glass.
+        // At rest: an opaque pill on the screen edge, no glass. The muted
+        // rim separates it from light and dark wallpaper alike and the
+        // accent grip marks it as a handle; hovered, it fills with the
+        // accent and the grip takes the on-accent ink.
         const DesktopRect& t = l.tab;
         if (t.w <= 0 || t.h <= 0) return;
-        dl.Fill(t.x, t.y, t.w, t.h, 0xff000000u | p.taskbar);
-        const int grip = Px(s, 2) < t.w ? Px(s, 2) : t.w, gripH = Px(s, 32) < t.h ? Px(s, 32) : t.h;
-        dl.Fill(t.x + (t.w - grip) / 2, t.y + (t.h - gripH) / 2, grip, gripH, 0xff000000u | p.mutedText);
+        const bool hot = t.contains(m.mouseX, m.mouseY);
+        const int radius = Px(s, 3) < t.w / 2 ? Px(s, 3) : t.w / 2;
+        // Rounded on the desktop side only: the pill runs past the screen
+        // edge (primitives clip to the surface), so that side stays flush.
+        const DesktopRect pill{l.right ? t.x : t.x - radius - 1, t.y, t.w + radius + 1, t.h};
+        dl.MaterialRect(pill, 0xff000000u | (hot ? p.accent : p.taskbar), unsigned(radius));
+        dl.MaterialOutline(pill, 0xff000000u | (hot ? p.accent : p.mutedText), unsigned(radius));
+        const int inset = Px(s, 3);
+        const int grip = t.w - 2 * inset >= Px(s, 2) ? Px(s, 2) : (t.w > 2 ? 2 : t.w);
+        const int gripH = Px(s, 40) < t.h - 2 * inset ? Px(s, 40) : t.h / 2;
+        dl.MaterialRect({t.x + (t.w - grip) / 2, t.y + (t.h - gripH) / 2, grip, gripH},
+                        0xff000000u | (hot ? p.onAccent : p.accent), unsigned(grip / 2));
         return;
     }
     const DesktopRect& r = l.strip;

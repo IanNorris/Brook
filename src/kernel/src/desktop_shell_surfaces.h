@@ -18,6 +18,7 @@ enum class WmShellSurfaceKind : uint8_t {
     TemperatureFlyout, DiskFlyout, CpuMemoryFlyout, CompositorFlyout, AppFlyout, CalendarFlyout, BuildFlyout, RestartPrompt, AgentStatus, NotificationHistory,
     SnipToast, // the screenshot toast, drawn by the kernel
     RobotFlyout,
+    RestartScrim, // the modal restart countdown's dimmed (and blurred) backdrop, drawn by the kernel
     Count
 };
 inline constexpr WmShellSurfaceKind TaskbarPopupSurfaceKinds[] = {

@@ -355,6 +355,20 @@ inline uint32_t OutputIndexForRect(const OutputLayout& layout, const OutputRect&
     return centre >= 0 ? uint32_t(centre) : OutputIndexForLargestOverlap(layout, r);
 }
 
+// The point is within `band` pixels inside output `index`'s left (or right)
+// edge, and that edge is an outer edge of the desktop at the point's row: no
+// other enabled output continues past it there. An edge shared with a
+// neighbouring output is a seam the pointer crosses, never a screen edge.
+inline bool OutputOuterEdgeBand(const OutputLayout& layout, uint32_t index, bool right,
+                                int64_t px, int64_t py, int64_t band)
+{
+    const OutputRect r = layout.rect(index);
+    if (r.empty() || band <= 0 || py < r.y || py >= r.bottom()) return false;
+    const int64_t inside = right ? r.right() - 1 - px : px - r.x;
+    if (inside < 0 || inside >= band) return false;
+    return OutputIndexForPoint(layout, right ? r.right() : int64_t(r.x) - 1, py) < 0;
+}
+
 // The output's rectangle, or the primary's when `index` is not enabled.
 inline OutputRect OutputRectOrPrimary(const OutputLayout& layout, uint32_t index)
 {

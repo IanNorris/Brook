@@ -56,7 +56,8 @@ glass-100-dock-pinned 52d02ff53a4a63d0
 glass-100-dock-resizing a6f823ff6185949d
 glass-100-dock-right c2b1de5b7eb72f74
 glass-100-dock-selected 2006e8e45b12039e
-glass-100-dock-tab 49dbdff5b6c83db3
+glass-100-dock-tab 5c4892fc29aa31cb
+glass-100-dock-tab-hover 6a6a8103c22930ef
 glass-100-frame-active ab09db2a6bc1a8c6
 glass-100-frame-active-glass 79f4c41f48b2deb0
 glass-100-frame-csd f1df741fbdd6406e
@@ -164,7 +165,8 @@ glass-200-dock-pinned 3380e0485370c535
 glass-200-dock-resizing 4d6f90d29caf6a83
 glass-200-dock-right da7f62ba481dc9be
 glass-200-dock-selected 78bd5fe3c5d48b26
-glass-200-dock-tab 46b05e68bcf701c3
+glass-200-dock-tab 6b33fa16d93d7647
+glass-200-dock-tab-hover a0aff887404475b7
 glass-200-frame-active dfad8058208d418e
 glass-200-frame-active-glass 6c41c25db3c38a9c
 glass-200-frame-csd 862f2cba6b12cfb6
@@ -683,7 +685,8 @@ opaque-dark-100-dock-pinned 56732b85151da8dd
 opaque-dark-100-dock-resizing 8ce466387eb25185
 opaque-dark-100-dock-right b7c5f746b0db54f7
 opaque-dark-100-dock-selected 08718b04423da740
-opaque-dark-100-dock-tab 8169dc479579deb3
+opaque-dark-100-dock-tab 32d21fa3068e173f
+opaque-dark-100-dock-tab-hover 6a6a8103c22930ef
 opaque-dark-100-frame-active 52c08f39446d876e
 opaque-dark-100-frame-active-glass 671ae2efc3f5e2ca
 opaque-dark-100-frame-csd e6c7675f787e7437

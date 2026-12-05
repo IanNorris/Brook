@@ -175,6 +175,8 @@ bool WmNotificationSurface(uint32_t, uint32_t, WmShellSurface&) { return false; 
 void WmNotificationVisible(bool) {}
 bool WmRestartPromptRect(uint32_t,uint32_t,int32_t*,int32_t*,uint32_t*,uint32_t*){return false;}
 bool WmRestartPromptPress(int32_t,int32_t,uint32_t,uint32_t){return false;}
+bool WmRestartPromptModal(){return false;}
+bool WmRestartPromptKey(const InputEvent&){return false;}
 bool WmRestartPendingPress(int32_t,int32_t,uint32_t,uint32_t){return false;}
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char*){return {};}
 void WmGetShellTrayGeometry(uint32_t, uint32_t, int32_t, int32_t, WmShellTrayGeometry& out) { out = {}; }

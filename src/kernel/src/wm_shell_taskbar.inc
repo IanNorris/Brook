@@ -2443,7 +2443,7 @@ void WmNotificationVisible(bool visible) { g_notificationFrame.visible = visible
 bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll)
 {
     const auto& frame = g_notificationFrame;
-    if (y >= int32_t(WmDesktopHeight(sh)) && !WmTaskbarHiddenOn(0) &&
+    if (y >= int32_t(WmDesktopHeight(sh)) && !WmTaskbarHiddenOn(WmShellOutput()) &&
         GetTaskbarLayout(sw, sh).notifications.contains(x, y)) {
         if (pressed && !button) {
             g_notificationHistoryOpen = !g_notificationHistoryOpen;
