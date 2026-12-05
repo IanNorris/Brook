@@ -17,7 +17,6 @@ namespace brook {
 enum class VnodeType : uint8_t { File, Dir, Device, Namespace };
 
 struct Vnode;
-struct Device;
 struct PipeBuffer;
 struct FileObject;
 struct DirEntry;
@@ -301,6 +300,7 @@ extern "C" bool VfsUnmount(const char* mountPoint);
 // storage grant changed before the completion could be recorded.
 enum class GenericProfileRetire { Retained, Retired, AdmissionLost };
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+struct Device;
 enum class GenericWritablePublish { RetainedReadOnly, RecoveryRequired, Ready };
 GenericWritablePublish VfsPublishCheckedGenericBacking(Device* data, uint8_t drive, uint64_t publication);
 int VfsFinishCheckedGenericBacking();
