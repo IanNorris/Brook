@@ -26,6 +26,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 from binary_bridge import session_auth_mode
+from hardware_bulk_workflow import frame_helper_actions
 import relay_client
 
 class HardwareBootChanged(GuestJobError):
@@ -265,7 +266,7 @@ class Hardware:
     def doctor(self,session,**_):
         data=self.load_session(session)
         caps={'qmp':False,'host_desktop':False,'pause':False,'force_stop':False,'registers':False,
-              'raw_memory':False,'frame_capture':False,'panic_transport':False,'raw_input':False}
+              'raw_memory':False,'frame_capture':False,'frame_helper_actions':[],'panic_transport':False,'raw_input':False}
         result={'session':session,'transport':'guest_tcp','guest_boot_id':data['guest_boot_id'],'capabilities':caps,
                 'reachable':None,'identity_matches':None,'probe_stage':'local_lock','completed_frames':0}
         def progress(stage,frames):
@@ -295,11 +296,12 @@ class Hardware:
                 result.update(reachable=True,probe_stage='invalid_capabilities',
                               error='Invalid job or UI capability response')
                 return result
+            frame_actions = frame_helper_actions(hardware, data.get('machine'))
             caps.update(ram_application_snapshot=hardware.get('app_snapshot_api')==1,diagnostics=True,logs=hardware.get('logs_api')==1,stats=True,
                 writable_desktop=hardware.get('writable_desktop_api')==1,
                 completed_frame_copy=hardware.get('completed_frame_copy_api')==1,
                 binary_transfer=hardware.get('bulk_helper_api')==1,
-                frame_capture=hardware.get('completed_frame_copy_api')==1 and hardware.get('bulk_helper_api')==1,
+                frame_capture=bool(frame_actions),frame_helper_actions=list(frame_actions),
                 binary_transfer_limits=({'file_bytes_max':1024**3,'guest_timeout_s':600,'storage':'current_boot_ram',
                     'capture_chunk_bytes_max':65536,'capture_lease_s':30,'capture_width_max':4096,'capture_height_max':2160}
                     if hardware.get('bulk_helper_api')==1 else None),
@@ -450,7 +452,7 @@ class Hardware:
         from window_crop import AREAS,find_window,window_rect
         if not isinstance(cursor,bool):raise ValueError('cursor must be a boolean')
         if window_area not in AREAS:raise ValueError('window_area must be frame, client or buffer')
-        if (window is not None or cursor or window_area!='frame') and action!='frame':
+        if (window is not None or cursor or window_area!='frame') and action not in ('frame','framez'):
             raise ValueError('window, window_area and cursor apply to action frame only')
         if window is None and window_area!='frame':raise ValueError('window_area requires window')
         if cursor and window_area=='buffer':raise ValueError('cursor requires a screen capture')
@@ -474,7 +476,7 @@ class Hardware:
         reply={'session':session,'state':result['state'],'transaction_id':result['transaction_id'],
                'receipt_path':str(Path(output).absolute()/'receipt.json'),
                'artifact_path':result.get('artifact_path'),'binary_phase_s':result['binary_phase_s'],'transfer':result['transfer']}
-        if action=='frame':
+        if action in ('frame','framez'):
             reply['frame']=result.get('frame')
             if window is not None:
                 reply['window']={'reference':window,'area':window_area,'title':row.get('title'),

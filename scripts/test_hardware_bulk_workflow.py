@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Recovery semantics: a lost reply must never cause a second guest launch."""
 import hashlib,json,subprocess,sys,tempfile,unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
-ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
-from hardware_bulk_workflow import BulkRun
+ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT/'tools'),str(ROOT/'tools/vm_bridge')]
+from hardware import Hardware
+from hardware_bulk_workflow import BulkRun, describe_frame, frame_helper_actions
 from hardware_bulk_protocol import upload
 class Bridge:
     def __init__(self):self.launches=[];self.done=False;self.result={};self.matches=True;self.bulk=1;self.capture=1
@@ -175,7 +177,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.bridge.launches,[])
     def frame_download(self,host,port,key,boot,tx,path,action):
         raw=bytes([0,0,255,255,255,0,0,255]);Path(path).write_bytes(raw)
-        self.bridge.result={'state':'completed','transaction_id':tx,'action':'frame','bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'guest_path':None}
+        self.bridge.result={'state':'completed','transaction_id':tx,'action':action,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'guest_path':None}
         self.bridge.done=True
         return {**self.bridge.result,'artifact_path':str(path),'payload':{'width':2,'height':1,'format':1}}
     def test_frame_defaults_to_verified_png_without_raw_disk_copy(self):
@@ -184,6 +186,81 @@ class Tests(unittest.TestCase):
         self.assertEqual(r['state'],'completed');self.assertTrue(Path(r['artifact_path']).is_file())
         self.assertFalse((self.root/'frame/artifact.bin').exists());self.assertIsNone(r['transfer']['raw_artifact_path'])
         self.assertEqual(hashlib.sha256(Path(r['artifact_path']).read_bytes()).hexdigest(),r['artifact_sha256'])
+    def test_rtx_desktop_receiver_uses_framez_under_the_same_boot_and_job_id(self):
+        expected_boot, request = "a" * 32, "b" * 32
+        for machine, bulk, actions in (("rtx", 1, None), ("rtx", 1, ["framez"]), ("test-rtx", 0, ["framez"])):
+            with self.subTest(machine=machine, bulk=bulk, actions=actions):
+                self.bridge.launches.clear()
+                self.bridge.done = False
+                guest = {"completed_frame_copy_api": 1, "bulk_helper_api": bulk}
+                if actions is not None:
+                    guest["frame_helper_actions"] = actions
+                doctor = {"probe_stage": "verified", "reachable": True, "identity_matches": True, "guest": guest}
+                data = {**self.bridge.load_session("session"), "machine": machine}
+                with tempfile.TemporaryDirectory(dir=self.root) as temp, \
+                        patch.object(self.bridge, "doctor", return_value=doctor), \
+                        patch.object(self.bridge, "load_session", return_value=data), \
+                        patch("hardware_bulk_workflow.download", side_effect=self.frame_download) as download:
+                    result = BulkRun(self.bridge, Path(temp) / "new").execute(
+                        "session", self.key, "frame", request_id=request)
+                    self.assertEqual((result["requested_action"], result["action"]), ("frame", "framez"))
+                    self.assertEqual(self.bridge.launches, [(request, ["/boot/HWBULKZ.ELF", expected_boot,
+                                                                      request, "framez"])])
+                    self.assertEqual(download.call_args.args[3:5], (expected_boot, request))
+                    self.assertEqual(download.call_args.args[-1], "framez")
+
+    def test_advertised_missing_frame_receiver_refuses_before_job(self):
+        doctor = {"probe_stage": "verified", "reachable": True, "identity_matches": True,
+                  "guest": {"completed_frame_copy_api": 1, "bulk_helper_api": 1, "frame_helper_actions": []}}
+        with patch.object(self.bridge, "doctor", return_value=doctor):
+            for action in ("frame", "framez"):
+                with self.assertRaisesRegex(RuntimeError, "no installed receiver"):
+                    BulkRun(self.bridge, self.root / "result").execute("session", self.key, action)
+        self.assertEqual(self.bridge.launches, [])
+
+    def test_doctor_separates_verified_copy_and_installed_receiver(self):
+        client = Hardware(self.root / "registry", presence=False)
+        boot = "a" * 32
+        data = {"guest_boot_id": boot, "machine": "rtx"}
+        advertised = {"boot_id": boot, "boot_guard": True, "hardware_api": 1,
+                      "completed_frame_copy_api": 1, "bulk_helper_api": 1, "raw_frame_transfer": True}
+
+        def batch(session, commands, timeout, progress, on_reply):
+            on_reply(1, advertised)
+            return advertised, {"job_api": 2}, {}
+
+        with patch.object(client, "load_session", return_value=data), \
+                patch.object(client, "session_lock", side_effect=lambda _: nullcontext(data)), \
+                patch.object(client, "activity", side_effect=lambda *_: nullcontext()), \
+                patch.object(client, "guest_batch", side_effect=batch):
+            result = client.doctor("rtx")
+            self.assertTrue(result["identity_matches"])
+            self.assertTrue(result["capabilities"]["completed_frame_copy"])
+            self.assertFalse(result["capabilities"]["frame_capture"])
+            advertised["frame_helper_actions"] = ["framez"]
+            advertised["bulk_helper_api"] = 0
+            result = client.doctor("rtx")
+            self.assertTrue(result["capabilities"]["frame_capture"])
+            self.assertFalse(result["capabilities"]["binary_transfer"])
+            self.assertEqual(result["capabilities"]["frame_helper_actions"], ["framez"])
+            advertised["boot_id"] = "b" * 32
+            result = client.doctor("rtx")
+            self.assertFalse(result["identity_matches"])
+            self.assertFalse(result["capabilities"]["frame_capture"])
+
+    def test_retained_frame_reports_no_live_scanout(self):
+        frame = describe_frame({"info_version": 4, "source_kind": 8, "plane": 0, "plane_surface": 0})
+        self.assertEqual(frame["source"], "nv-retained")
+        self.assertEqual(frame["scanout"], "no-live-scanout")
+        self.assertIsNone(frame["scanout_surface"])
+
+    def test_old_put_only_rtx_flag_does_not_prove_a_capture_path(self):
+        bits = {"completed_frame_copy_api": 1, "bulk_helper_api": 1, "raw_frame_transfer": True}
+        self.assertEqual(frame_helper_actions(bits, "rtx"), ())
+        self.assertEqual(frame_helper_actions(bits, "dell"), ("frame",))
+        self.assertEqual(frame_helper_actions({**bits, "frame_helper_actions": "framez"}, "dell"), ())
+        self.assertEqual(frame_helper_actions({**bits, "frame_helper_actions": ["framez"]}, "rtx"), ("framez",))
+
     def test_frame_raw_is_explicit_opt_in(self):
         with patch('hardware_bulk_workflow.download',self.frame_download):
             r=BulkRun(self.bridge,self.root/'frame').execute('session',self.key,'frame',keep_raw=True)

@@ -132,14 +132,18 @@ uint64_t AhciReadOnlySpinUs(){return ahciSpinUs;}
 AhciIrqStatus AhciReadOnlyIrqStatus(){AhciIrqStatus s;s.configured=s.active=true;s.vector=64;s.reason="MSI completion interrupts";return s;}
 const AhciObservation& AhciObserveRead(){return ahciObservation;}
 int AhciReadOnlySector(uint64_t lba,void* out){if(lba!=3)return -22;std::memset(out,0x5a,512);return 512;}
-Vnode binaryNode{},markerNode{},payloadNode{};
-bool binaryPresent=false,markerPresent=false,directory=false,statError=false;
+Vnode binaryNode{},markerNode{},desktopNode{},rtxNode{},effectiveMarkerNode{},payloadNode{};
+bool binaryPresent=false,markerPresent=false,desktopPresent=false,rtxPresent=false,maintenancePresent=false,profilePresent=false,directory=false,statError=false;
 std::string payload;
 unsigned openNodes=0;
 AppSnapshotBootInfo CompressedVfsAppSnapshotInfo(){return snapshot;}
 extern "C" Vnode* VfsOpen(const char* path,int){
     if(!std::strcmp(path,"/boot/HWBULK.ELF")&&binaryPresent){++openNodes;return &binaryNode;}
     if(!std::strcmp(path,"/etc/hardware-bulk")&&markerPresent){++openNodes;return &markerNode;}
+    if(!std::strcmp(path,"/boot/HWBULKZ.ELF")&&desktopPresent){++openNodes;return &desktopNode;}
+    if(!std::strcmp(path,"/etc/rtx-update-signer")&&rtxPresent){++openNodes;return &rtxNode;}
+    if((!std::strcmp(path,"/etc/hardware-maintenance")&&maintenancePresent) ||
+       (!std::strcmp(path,"/etc/usb-profile-plan.pub")&&profilePresent)){++openNodes;return &effectiveMarkerNode;}
     if(!std::strcmp(path,"/etc/hardware-payload-id")&&!payload.empty()){++openNodes;return &payloadNode;}
     return nullptr;
 }
@@ -401,10 +405,30 @@ int main(){
     brook::binaryPresent=true;
     assert(handle("bridge hardware caps") && reply.find("\"bulk_helper_api\":0")!=std::string::npos && !brook::openNodes);
     brook::markerPresent=true;
+    brook::maintenancePresent=true;
 #if defined(BROOK_SSD_AUTO_RECOVERY)
     assert(handle("bridge hardware caps") && reply.find("\"bulk_helper_api\":0")!=std::string::npos && !brook::openNodes);
 #else
     assert(handle("bridge hardware caps") && reply.find("\"bulk_helper_api\":1")!=std::string::npos && !brook::openNodes);
+    assert(reply.find("\"frame_helper_actions\":[\"frame\"]") != std::string::npos);
+    brook::profilePresent = true;
+    assert(handle("bridge hardware caps") && reply.find("\"frame_helper_actions\":[]") != std::string::npos && !brook::openNodes);
+    brook::rtxPresent = true;
+    assert(handle("bridge hardware caps") && reply.find("\"frame_helper_actions\":[]") != std::string::npos &&
+           reply.find("\"raw_frame_transfer\":false") != std::string::npos && !brook::openNodes);
+    brook::desktopPresent = true;
+    assert(handle("bridge hardware caps") && reply.find("\"frame_helper_actions\":[\"framez\"]") != std::string::npos &&
+           !brook::openNodes);
+    brook::markerPresent = false;
+    brook::binaryPresent = false;
+    assert(handle("bridge hardware caps") && reply.find("\"frame_helper_actions\":[\"framez\"]") != std::string::npos &&
+           reply.find("\"bulk_helper_api\":0") != std::string::npos && !brook::openNodes);
+    brook::rtxPresent = false;
+    assert(handle("bridge hardware caps") && reply.find("\"frame_helper_actions\":[]") != std::string::npos &&
+           !brook::openNodes);
+    brook::markerPresent = true;
+    brook::binaryPresent = true;
+    brook::desktopPresent = false;
 #endif
     brook::directory=true;
     assert(handle("bridge hardware caps") && reply.find("\"bulk_helper_api\":0")!=std::string::npos && !brook::openNodes);

@@ -538,15 +538,28 @@ void DesktopCaps(Reply& r){
 #if !defined(BROOK_SSD_GUARD_CHECK) || defined(BROOK_SSD_GUARDED_DESKTOP)
     r.text(",\"recovery_panic_api\":1");
 #endif
-    VnodeStat helper{},optin{};
-    auto* binary=VfsOpen("/boot/HWBULK.ELF",VFS_O_STREAM);
-    auto* marker=VfsOpen("/etc/hardware-bulk",VFS_O_STREAM);
-    const bool bulk=binary&&marker&&!VfsStat(binary,&helper)&&!helper.isDir&&helper.size>0&&
-        !VfsStat(marker,&optin)&&!optin.isDir&&optin.size>0;
-    if(binary)VfsClose(binary);
-    if(marker)VfsClose(marker);
+    const auto present = [](const char* path) {
+        VnodeStat info{};
+        auto* node = VfsOpen(path, VFS_O_STREAM);
+        if (!node) return false;
+        const bool available = !VfsStat(node, &info) && !info.isDir && info.size > 0;
+        VfsClose(node);
+        return available;
+    };
+    const bool bulkEnabled = present("/etc/hardware-bulk");
+    const bool bulk = bulkEnabled && present("/boot/HWBULK.ELF");
+    const bool rtxReceiver = present("/etc/rtx-update-signer");
+    const bool maintenance = bulkEnabled && present("/etc/hardware-maintenance");
+    const bool profileReceiver = present("/etc/usb-profile-plan.pub");
+    // The RTX build installs a USB profile uploader at the uncompressed path.
+    // Its independent desktop receiver is enabled by the RTX signer marker.
+    const bool frame = bulk && maintenance && !rtxReceiver && !profileReceiver;
+    const bool framez = (rtxReceiver || maintenance) && present("/boot/HWBULKZ.ELF");
     r.text(",\"completed_frame_copy_api\":1,\"bulk_helper_api\":");r.number(bulk?1:0);
-    r.text(",\"panic_transport\":false,\"raw_frame_transfer\":");r.text(bulk?"true":"false");
+    r.text(",\"frame_helper_actions\":[");
+    if (frame) r.text("\"frame\"");
+    if (framez) r.text(frame ? ",\"framez\"" : "\"framez\"");
+    r.text("],\"panic_transport\":false,\"raw_frame_transfer\":");r.text(frame?"true":"false");
 }
 #endif
 const char* I2cProbeResult(DellI2cIdResult result) {
@@ -1535,7 +1548,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         if(GuardedDesktopBridgeEnabled()) DesktopCaps(r);
         else
 #endif
-        r.text(",\"power_api\":0,\"recovery_only\":true,\"recovery_panic_api\":1,\"completed_frame_copy_api\":0,\"bulk_helper_api\":0,\"panic_transport\":false,\"raw_frame_transfer\":false");
+        r.text(",\"power_api\":0,\"recovery_only\":true,\"recovery_panic_api\":1,\"completed_frame_copy_api\":0,\"bulk_helper_api\":0,\"frame_helper_actions\":[],\"panic_transport\":false,\"raw_frame_transfer\":false");
 #else
         DesktopCaps(r);
 #endif

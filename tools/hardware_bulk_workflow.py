@@ -8,9 +8,40 @@ import relay_client
 from hardware_bulk_protocol import identifier,upload,download,disk_download,frame_png,validate_pacing,LIMIT
 
 # Debug-frame provenance (src/shared/brook_debug_frame.h) in bridge terms.
-FRAME_SOURCES={1:'cpu-backbuffer',2:'gpu-present',3:'legacy-gpu',4:'gpu-present',5:'gpu-present',6:'direct-client',7:'window-buffer'}
+FRAME_SOURCES={1:'cpu-backbuffer',2:'gpu-present',3:'legacy-gpu',4:'gpu-present',5:'gpu-present',6:'direct-client',7:'window-buffer',8:'nv-retained'}
 SCANOUT_BUFFERS={0:'unverified',1:'gop',2:'kernel-flip',3:'zero-copy',4:'direct-client',5:'unknown'}
 FRAME_CURSOR, FRAME_WINDOW_BUFFER, FRAME_WINDOW_CROP = 1, 2, 4
+
+def frame_helper_actions(hardware, machine):
+    """Describe boot-advertised capture receivers, with old desktop compatibility."""
+    if hardware.get("completed_frame_copy_api") != 1:
+        return ()
+    if "frame_helper_actions" in hardware:
+        actions = hardware["frame_helper_actions"]
+        if not isinstance(actions, list) or any(action not in ("frame", "framez") for action in actions):
+            return ()
+        return tuple(actions)
+    # The old RTX bulk bit describes its put-only helper. Older kernels do
+    # not report whether their separate desktop receiver was installed.
+    if machine == "rtx" or hardware.get("bulk_helper_api") != 1:
+        return ()
+    return ("frame",) if hardware.get("raw_frame_transfer") is True else ()
+
+
+def select_frame_action(action, hardware, machine):
+    if hardware.get("completed_frame_copy_api") != 1:
+        raise RuntimeError("Guest lacks completed-frame copy API")
+    if "frame_helper_actions" not in hardware and hardware.get("bulk_helper_api") == 1:
+        # Preserve older non-RTX callers, including explicit legacy framez.
+        # The confirmed RTX set has the separate compressed desktop helper.
+        return "framez" if machine == "rtx" else action
+    actions = frame_helper_actions(hardware, machine)
+    if action == "frame" and "framez" in actions and "frame" not in actions:
+        return "framez"
+    if action not in actions:
+        raise RuntimeError(f"Guest has no installed receiver for {action}")
+    return action
+
 
 TRANSFER_ROOT = '/data/.brook-transfer'
 # Run on the guest only. The receiver also validates the transfer directory, but
@@ -90,8 +121,10 @@ def describe_frame(payload):
     if version>=4:
         result.update(cursor_composited=bool(flags&1),detiled=bool(flags&2),
                       scanout_surface=f"{payload.get('plane_surface',0):#x}",copy_us=payload.get('copy_us'))
-    if source=='window-buffer':
+    if source == 'window-buffer':
         result.update(scanout='not-applicable',scanout_surface=None)
+    elif source == 'nv-retained':
+        result.update(scanout='no-live-scanout',scanout_surface=None)
     return result
 
 def frame_option_argument(options):
@@ -194,13 +227,17 @@ class BulkRun(UpdateRun):
         key=receiver_key(data,key_file)
         doctor=self.bridge.doctor(session)
         if doctor.get('probe_stage')!='verified' or not doctor.get('reachable') or not doctor.get('identity_matches'):raise RuntimeError('Pinned guest boot probe is incomplete or not reachable/matching')
-        if doctor.get('guest',{}).get('bulk_helper_api')!=1:raise RuntimeError('Guest has no opted-in binary helper; update its image first')
-        if action in ('frame','framez') and doctor.get('guest',{}).get('completed_frame_copy_api')!=1:raise RuntimeError('Guest lacks completed-frame copy API')
+        hardware = doctor.get('guest', {})
+        requested_action = action
+        if action in ('frame','framez'):
+            action = select_frame_action(action, hardware, data.get('machine'))
+        elif hardware.get('bulk_helper_api') != 1:
+            raise RuntimeError('Guest has no opted-in binary helper; update its image first')
         if source:
             source=Path(source).resolve(strict=True);info=source.stat()
             if not stat.S_ISREG(info.st_mode) or not 0<=info.st_size<=LIMIT:raise ValueError('Source must be a regular file of at most1GiB')
         self.output.mkdir(parents=True,exist_ok=False,mode=0o700)
-        self.save(state='prepared',session=session,guest_boot_id=boot,transaction_id=tx,action=action,
+        self.save(state='prepared',session=session,guest_boot_id=boot,transaction_id=tx,action=action,requested_action=requested_action,
             source=str(source) if source else None,artifact_id=artifact_id,pace_bytes_per_second=pace_bytes_per_second)
         if guest_file is not None:
             self.save(guest_file=guest_file, guest_artifact_path=f'{TRANSFER_ROOT}/{artifact_id}.bin')
