@@ -2,6 +2,7 @@
 #include <stdint.h>
 namespace brook {
 bool DebugHardwareHandleCommand(const char* command,uint32_t length);
+void DebugHardwareLogsReply(uint32_t cursor,uint32_t limit,bool nonblocking);
 // Reads /etc/hardware-payload-id (performs VFS I/O; not for render paths).
 // Returns false and an empty string when absent or malformed.
 bool HardwarePayloadIdRead(char* id,uint32_t capacity);

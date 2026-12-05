@@ -34,5 +34,8 @@ void BootLogoClear();
 // Relinquish framebuffer ownership without clearing the completed desktop.
 void BootLogoFinish();
 bool BootLogoActive();
+#if defined(BROOK_GENERIC_INSTALL)
+void BootLogoStartRecoveryLog();
+#endif
 
 } // namespace brook

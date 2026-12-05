@@ -143,6 +143,10 @@ int main() {
                   __builtin_offsetof(BootProtocol, installVolumes) + sizeof(BootInstallVolumes));
     static_assert(__builtin_offsetof(BootProtocol, installAccess) ==
                   __builtin_offsetof(BootProtocol, installPolicy) + sizeof(BootInstallPolicy));
+    static_assert(__builtin_offsetof(BootProtocol, installStorage) ==
+                  __builtin_offsetof(BootProtocol, installAccess) + sizeof(BootInstallAccess));
+    static_assert(__builtin_offsetof(BootProtocol, installRecoveryLog) ==
+                  __builtin_offsetof(BootProtocol, installStorage) + sizeof(BootInstallStorage));
     {
         BootProtocol fresh{};
         fresh.version = 5;
@@ -252,13 +256,68 @@ int main() {
         assert(!BootHasInstallAccess(&fresh)); // known data UUID conflict
         access.policy.readOnly = {};
         assert(BootHasInstallAccess(&fresh));
+        auto& storage = fresh.installStorage;
+        storage.version = BootInstallStorageVersion;
+        storage.size = sizeof(storage);
+        storage.flags = BootInstallStorageSata;
+        storage.espStartLba = v.espStartLba;
+        storage.espSectors = v.espSectors;
+        storage.espBlockSize = v.espBlockSize;
+        storage.espPartitionNumber = v.espPartitionNumber;
+        storage.espPartUuid[0] = v.espPartUuid[0];
+        storage.device = 0x1f;
+        storage.function = 2;
+        storage.port = 3;
+        assert(!BootHasInstallStorage(&fresh)); // safe with old v5 allocations
+        fresh.timing.flags |= BootTimingInstallStorage;
+        assert(BootHasInstallStorage(&fresh));
+        --storage.size;
+        assert(!BootHasInstallStorage(&fresh));
+        ++storage.size;
+        storage.port = 32;
+        assert(!BootHasInstallStorage(&fresh));
+        storage.port = 3;
+        storage.reserved[0] = 1;
+        assert(!BootHasInstallStorage(&fresh));
+        storage.reserved[0] = 0;
+        ++storage.espSectors;
+        assert(!BootHasInstallStorage(&fresh)); // normal handoffs must agree
+        --storage.espSectors;
+        assert(BootHasInstallStorage(&fresh));
         fresh.timing.flags |= BootTimingRecovery;
+        assert(!BootHasInstallVolumes(&fresh));
+        assert(!BootHasInstallPolicy(&fresh));
         assert(!BootHasInstallAccess(&fresh));
+        assert(BootHasInstallStorage(&fresh)); // independent descriptive anchor
         fresh.timing.flags &= ~BootTimingRecovery;
         assert(BootHasInstallAccess(&fresh));
         fresh.timing.flags &= ~BootTimingInstallVolumes;
         assert(!BootHasInstallPolicy(&fresh)); // no anchored install
         assert(!BootHasInstallAccess(&fresh));
+        assert(!BootHasInstallStorage(&fresh));
+        fresh.timing.flags = BootTimingRecovery | BootTimingInstallStorage;
+        assert(BootHasInstallStorage(&fresh));
+        auto& recoveryLog = fresh.installRecoveryLog;
+        recoveryLog.version = BootInstallRecoveryLogVersion;
+        recoveryLog.size = sizeof(recoveryLog);
+        recoveryLog.operatorCount = 1;
+        recoveryLog.operatorKeys[0][0] = 1;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags |= BootTimingInstallRecoveryLog;
+        assert(BootHasInstallRecoveryLog(&fresh));
+        recoveryLog.operatorKeys[1][0] = 1;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        recoveryLog.operatorKeys[1][0] = 0;
+        --recoveryLog.size;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        ++recoveryLog.size;
+        assert(BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags &= ~BootTimingRecovery;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags = BootTimingRecovery | BootTimingInstallRecoveryLog;
+        assert(!BootHasInstallRecoveryLog(&fresh));
+        fresh.timing.flags = BootTimingRecovery;
+        assert(!BootHasInstallStorage(&fresh)); // unsupported boot transport
     }
     // Inputs with the marker absent but a non-zero `loader` block (it is only
     // copied when present, but the computation must not trust it either way).

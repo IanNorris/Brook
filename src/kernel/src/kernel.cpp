@@ -690,9 +690,16 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::ProcFsVfsRegister();  // register "procfs" filesystem driver
     brook::NetInit();
 #if defined(BROOK_GENERIC_INSTALL)
-    brook::BootInstallPolicy bridgePolicy{};
-    const bool haveBridgePolicy = brook::BootTimingHandoffInstallPolicy(&bridgePolicy);
-    brook::DebugBridgeV3Initialize(haveBridgePolicy ? &bridgePolicy : nullptr);
+    const bool genericRecovery = brook::BootTimingHandoffFlags() & brook::BootTimingRecovery;
+    if (genericRecovery) {
+        brook::BootInstallRecoveryLog logPolicy{};
+        const bool haveLogPolicy = brook::BootTimingHandoffInstallRecoveryLog(&logPolicy);
+        brook::DebugBridgeV3InitializeRecovery(haveLogPolicy ? &logPolicy : nullptr);
+    } else {
+        brook::BootInstallPolicy bridgePolicy{};
+        const bool haveBridgePolicy = brook::BootTimingHandoffInstallPolicy(&bridgePolicy);
+        brook::DebugBridgeV3Initialize(haveBridgePolicy ? &bridgePolicy : nullptr);
+    }
 #elif defined(BROOK_BRIDGE_V3)
     brook::DebugBridgeV3Initialize();
 #endif
@@ -1278,7 +1285,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         }
         brook::DeviceDiscoveryStart();
         BootStepTime("SchedulerInit", stepStart);
-        brook::CompositorInit();
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery)
+#endif
+            brook::CompositorInit();
         BootStepTime("CompositorInit", stepStart);
         brook::LifecycleChannelStart();
 #ifdef BROOK_DELL_ACPI_MONITOR
@@ -1297,6 +1307,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // The listener binds the wildcard address and can be queued before
         // DHCP finishes. Generic media need no INIT.RC to start it.
         brook::DebugTcpSpawn();
+        if (genericRecovery) brook::BootLogoStartRecoveryLog();
 #endif
         brook::BootFeaturesStartKeepWorker();
 
@@ -1307,7 +1318,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::ProcessStartCleanupWorker();
         brook::StartFaultSignalLog();
 #if !defined(BROOK_SSD_GUARD_CHECK) || defined(BROOK_SSD_GUARDED_DESKTOP)
-        brook::CoreAutoStart();
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery)
+#endif
+            brook::CoreAutoStart();
 #endif
         brook::PageableMemoryStartReserveWorker();
         brook::FilePageCacheStartReclaimWorker();
@@ -1353,6 +1367,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
         // Constrain TTY to a status bar at the bottom of the screen so boot
         // script output doesn't overwrite the compositor area.
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery)
+#endif
         {
             constexpr uint32_t STATUS_BAR_LINES = 6;
             uint32_t barH = STATUS_BAR_LINES * brook::TtyLineHeight();
@@ -1380,15 +1397,24 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         if(brook::NetGetIf())brook::DebugTcpSpawn();
 #endif
 #else
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery) {
+#endif
         if(usbSystemRequested && !usbSystemReady) {
             // A repair thread runs e2fsck, then the boot script or console.
             if(!brook::UsbSystemRepairPending() || !brook::UsbSystemStartRepair())
                 brook::ShellExecString("set wm\nset vfb none\nkconsole\n");
         } else brook::ShellExecScript("/boot/INIT.RC");
+#if defined(BROOK_GENERIC_INSTALL)
+        }
+#endif
 #endif
 
         // Start the compositor kernel thread (blits VFBs to physical FB).
-        brook::CompositorStartThread();
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery)
+#endif
+            brook::CompositorStartThread();
 
         // Start the audio mixer drain thread.
         brook::AudioMixerThreadStart();

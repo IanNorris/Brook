@@ -16,6 +16,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/PciIo.h>
 
 namespace {
 struct FileRead {
@@ -26,11 +27,16 @@ std::map<std::u16string, std::vector<uint8_t>> files;
 std::vector<FileRead> reads;
 std::u16string console;
 size_t pages = 0;
-int imageHandle = 0, espHandle = 0;
+int imageHandle = 0, espHandle = 0, pciHandle = 0;
 EFI_LOADED_IMAGE_PROTOCOL loadedImage{};
 EFI_BLOCK_IO_MEDIA media{};
 EFI_BLOCK_IO_PROTOCOL block{};
-std::array<uint8_t, 50> path{};
+EFI_PCI_IO_PROTOCOL pciIo{};
+std::array<uint8_t, 96> path{};
+constexpr unsigned SataOffset = 18, HdOffset = SataOffset + 10, EndOffset = HdOffset + 42;
+unsigned locateOffset = SataOffset;
+bool locateFails = false, locateOutside = false, locationFails = false;
+UINTN segment = 0, bus = 0, device = 0x1f, function = 2;
 constexpr uint8_t espUuid[]{0x67, 0x45, 0x23, 0x01, 0xab, 0x89, 0xef, 0xcd,
                             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
 
@@ -38,15 +44,43 @@ EFI_STATUS EFIAPI HandleProtocol(EFI_HANDLE handle, EFI_GUID* protocol, void** o
     constexpr EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
     constexpr EFI_GUID pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
     constexpr EFI_GUID blockGuid = EFI_BLOCK_IO_PROTOCOL_GUID;
+    constexpr EFI_GUID pciGuid = EFI_PCI_IO_PROTOCOL_GUID;
     if (handle == &imageHandle && !std::memcmp(protocol, &loadedGuid, sizeof(*protocol))) {
         *out = &loadedImage;
     } else if (handle == &espHandle && !std::memcmp(protocol, &pathGuid, sizeof(*protocol))) {
         *out = path.data();
     } else if (handle == &espHandle && !std::memcmp(protocol, &blockGuid, sizeof(*protocol))) {
         *out = &block;
+    } else if (handle == &pciHandle && !std::memcmp(protocol, &pciGuid, sizeof(*protocol))) {
+        *out = &pciIo;
     } else {
         return EFI_UNSUPPORTED;
     }
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI LocateDevicePath(EFI_GUID* protocol, EFI_DEVICE_PATH_PROTOCOL** remaining,
+                                  EFI_HANDLE* handle) {
+    constexpr EFI_GUID pciGuid = EFI_PCI_IO_PROTOCOL_GUID;
+    assert(std::memcmp(protocol, &pciGuid, sizeof(*protocol)) == 0);
+    if (locateFails) return EFI_NOT_FOUND;
+    auto* bytes = reinterpret_cast<uint8_t*>(*remaining);
+    assert(std::memcmp(bytes, path.data(), EndOffset + 4) == 0);
+    // `path` is mock firmware storage, not the loader's bounded snapshot.
+    *remaining = reinterpret_cast<EFI_DEVICE_PATH_PROTOCOL*>(locateOutside ? path.data() + SataOffset
+                                                                           : bytes + locateOffset);
+    *handle = &pciHandle;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS EFIAPI GetPciLocation(EFI_PCI_IO_PROTOCOL* pci, UINTN* seg, UINTN* pciBus,
+                                 UINTN* dev, UINTN* fun) {
+    assert(pci == &pciIo);
+    if (locationFails) return EFI_DEVICE_ERROR;
+    *seg = segment;
+    *pciBus = bus;
+    *dev = device;
+    *fun = function;
     return EFI_SUCCESS;
 }
 
@@ -57,14 +91,20 @@ void TestEsp() {
     media.LogicalPartition = true;
     media.BlockSize = 512;
     media.LastBlock = 2047;
-    path[0] = 1; path[1] = 1; path[2] = 4;
-    path[4] = 4; path[5] = 1; path[6] = 42;
-    BrookUpdatePut32(path.data() + 8, 1);
-    BrookUpdatePut64(path.data() + 12, 2048);
-    BrookUpdatePut64(path.data() + 20, 2048);
-    std::copy_n(espUuid, sizeof(espUuid), path.data() + 28);
-    path[44] = 2; path[45] = 2;
-    path[46] = 0x7f; path[47] = 0xff; path[48] = 4;
+    pciIo.GetLocation = GetPciLocation;
+    constexpr uint8_t Root[]{2, 1, 12, 0, 0xd0, 0x41, 0x08, 0x0a, 0, 0, 0, 0};
+    constexpr uint8_t Pci[]{1, 1, 6, 0, 2, 0x1f};
+    constexpr uint8_t Sata[]{3, 0x12, 10, 0, 3, 0, 0xff, 0xff, 0, 0};
+    std::copy_n(Root, sizeof(Root), path.begin());
+    std::copy_n(Pci, sizeof(Pci), path.begin() + sizeof(Root));
+    std::copy_n(Sata, sizeof(Sata), path.begin() + SataOffset);
+    path[HdOffset] = 4; path[HdOffset + 1] = 1; path[HdOffset + 2] = 42;
+    BrookUpdatePut32(path.data() + HdOffset + 4, 1);
+    BrookUpdatePut64(path.data() + HdOffset + 8, 2048);
+    BrookUpdatePut64(path.data() + HdOffset + 16, 2048);
+    std::copy_n(espUuid, sizeof(espUuid), path.data() + HdOffset + 24);
+    path[HdOffset + 40] = 2; path[HdOffset + 41] = 2;
+    path[EndOffset] = 0x7f; path[EndOffset + 1] = 0xff; path[EndOffset + 2] = 4;
 }
 }
 
@@ -265,6 +305,7 @@ void FirmwareSelection() {
         "# Matched boot-policy fixture\n";
     EFI_BOOT_SERVICES services{};
     services.HandleProtocol = HandleProtocol;
+    services.LocateDevicePath = LocateDevicePath;
     TestEsp();
     constexpr auto a = u"BROOK\\SLOTS\\A\\";
     constexpr auto b = u"BROOK\\SLOTS\\B\\";
@@ -279,7 +320,8 @@ void FirmwareSelection() {
         put(folder + u"INITRD.IMG", f.initrd);
     };
     auto config = [&](std::string value) { put(configFile, volumesText + "[slots]\n" + value); };
-    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false, bool expectConfig = false) {
+    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false,
+                    bool expectConfig = false, bool expectStorage = true, bool expectRecoveryLog = false) {
         reads.clear();
         console.clear();
         uint8_t* kernel = nullptr;
@@ -289,20 +331,42 @@ void FirmwareSelection() {
         brook::BootInstallVolumes volumes{};
         brook::BootInstallPolicy policy{};
         brook::BootInstallAccess access{};
+        brook::BootInstallStorage storage{};
+        brook::BootInstallRecoveryLog recoveryLog{};
         assert(LoadGenericSignedBoot(&imageHandle, &services, forceRecovery, kernel, kernelSize,
-                                     initrd, initrdSize, recovery, volumes, policy, access) == success);
+                                     initrd, initrdSize, recovery, volumes, policy, access, storage,
+                                     recoveryLog) == success);
         if (success) {
             assert(recovery == expectRecovery && pages == 2);
             assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
             assert(brook::BootInstallVolumesValid(volumes) == !expectRecovery);
             assert(brook::BootInstallPolicyValid(policy) == !expectRecovery);
             assert(brook::BootInstallAccessValid(access, volumes) == !expectRecovery);
+            assert(brook::BootInstallStorageValid(storage) == expectStorage);
+            assert(brook::BootInstallRecoveryLogValid(recoveryLog) == expectRecoveryLog);
+            if (expectRecoveryLog) {
+                assert(expectRecovery && expectStorage && recoveryLog.operatorCount == 1);
+                constexpr uint8_t Operator[]{0x71,0x26,0x51,0xf4,0x50,0xba,0x05,0xb6,
+                    0x38,0x98,0xb9,0x9e,0xf5,0xf7,0xba,0x45,0x63,0x2e,0x8e,0x25,0x27,0xf7,
+                    0xf7,0x15,0xcd,0x67,0x1e,0xc4,0x02,0x4c,0xc5,0x1e};
+                assert(std::memcmp(recoveryLog.operatorKeys[0], Operator, sizeof(Operator)) == 0);
+            } else {
+                assert(recoveryLog.version == 0 && recoveryLog.operatorCount == 0);
+            }
+            if (expectStorage) {
+                assert(storage.segment == segment && storage.bus == bus &&
+                       storage.device == device && storage.function == function && storage.port == 3);
+                assert(storage.espStartLba == 2048 && storage.espSectors == 2048 &&
+                       storage.espBlockSize == 512 && storage.espPartitionNumber == 1);
+                assert(std::memcmp(storage.espPartUuid, path.data() + HdOffset + 24, sizeof(espUuid)) == 0);
+            }
             if (!expectRecovery) {
                 assert(volumes.espStartLba == 2048 && volumes.espSectors == 2048);
                 assert(volumes.espBlockSize == 512 && volumes.espPartitionNumber == 1);
                 assert(!std::memcmp(volumes.espPartUuid, espUuid, sizeof(espUuid)));
                 assert(volumes.dataMatch == brook::BootInstallDataMatch::Label);
                 assert(std::strcmp(volumes.dataLabel, "Brook Desktop") == 0);
+                assert(brook::BootInstallStorageEspMatches(storage, volumes));
                 assert(policy.operatorCount == (expectConfig ? 1 : 0));
                 assert(policy.scheduler == (expectConfig ? brook::BootInstallScheduler::Rr
                                                            : brook::BootInstallScheduler::Eevdf));
@@ -322,6 +386,7 @@ void FirmwareSelection() {
             FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(initrd), initrdSize);
         } else {
             assert(!kernel && !initrd);
+            assert(storage.version == 0 && recoveryLog.version == 0);
         }
         assert(pages == 0);
     };
@@ -341,6 +406,9 @@ void FirmwareSelection() {
     assert(reads[1].limit == PairManifestBytes && reads[2].limit == f.kernel.size() &&
            reads[3].limit == f.initrd.size());
     assert(console.find(u"Trial skipped") != std::u16string::npos);
+    boot(true, true, true, false, true, true);
+    assert(saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG") &&
+           !saw(std::u16string(b) + u"PAIR.SIG"));
 
     config("confirmed=B\nprevious=A\n[operators]\n");
     files[std::u16string(b) + u"PAIR.SIG"].back() ^= 1;
@@ -353,12 +421,15 @@ void FirmwareSelection() {
     assert(saw(std::u16string(b) + u"INITRD.IMG") && saw(std::u16string(a) + u"INITRD.IMG"));
 
     boot(true, true, true);
-    assert(!saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG"));
+    assert(saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG"));
 
     config("confirmed=B\n");
     install(b, PairRole::Recovery);
     boot(false, true, true);
     assert(!saw(std::u16string(b) + u"KERNEL.ELF"));
+    config("confirmed=B\n[operators]\n"
+           "key=712651f450ba05b63898b99ef5f7ba45632e8e2527f7f715cd671ec4024cc51e\n");
+    boot(false, true, true, false, true, true); // signed normal role refused
 
     config("confirmed=other\n");
     boot(false, true, true);
@@ -377,18 +448,71 @@ void FirmwareSelection() {
     assert(console.find(u"BROOK.CFG missing") != std::u16string::npos);
 
     config("confirmed=A\n");
-    path[28] ^= 1;
+    path[HdOffset + 24] ^= 1;
     boot(false, true, true);
     assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"ESP does not match") != std::u16string::npos);
-    path[28] ^= 1;
+    path[HdOffset + 24] ^= 1;
     media.LastBlock = 2048;
-    boot(false, true, true);
-    assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"not an unambiguous GPT partition") != std::u16string::npos);
+    boot(false, true, true, false, false);
+    assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"without a storage anchor") != std::u16string::npos);
     media.LastBlock = 2047;
-    path[47] = 1; // Multi-instance device path cannot be a boot anchor.
-    boot(false, true, true);
-    assert(!saw(std::u16string(a) + u"PAIR.SIG"));
-    path[47] = 0xff;
+    auto requireUnanchoredRecovery = [&]() {
+        boot(false, true, true, false, false);
+        assert(!saw(configFile) && !saw(std::u16string(a) + u"PAIR.SIG"));
+    };
+    path[EndOffset + 1] = 1; // Multi-instance device path.
+    requireUnanchoredRecovery();
+    path[EndOffset + 1] = 0xff;
+    path[SataOffset + 6] = 0; // Not a direct HBA attachment.
+    requireUnanchoredRecovery();
+    path[SataOffset + 6] = 0xff;
+    path[SataOffset + 8] = 1; // Nonzero LUN.
+    requireUnanchoredRecovery();
+    path[SataOffset + 8] = 0;
+    path[SataOffset + 4] = 32;
+    requireUnanchoredRecovery();
+    path[SataOffset + 4] = 3;
+    path[HdOffset + 40] = 1; // Non-GPT HD node.
+    requireUnanchoredRecovery();
+    path[HdOffset + 40] = 2;
+    const auto validPath = path;
+    std::copy_backward(path.begin() + HdOffset, path.begin() + EndOffset + 4,
+                       path.begin() + EndOffset + 8);
+    path[HdOffset] = 3; path[HdOffset + 1] = 0x12; path[HdOffset + 2] = 4; path[HdOffset + 3] = 0;
+    requireUnanchoredRecovery(); // Extra messaging node before the partition.
+    path = validPath;
+    locateFails = true;
+    requireUnanchoredRecovery();
+    locateFails = false;
+    locateOutside = true;
+    requireUnanchoredRecovery();
+    locateOutside = false;
+    locateOffset = HdOffset;
+    requireUnanchoredRecovery();
+    locateOffset = SataOffset + 1;
+    requireUnanchoredRecovery();
+    locateOffset = SataOffset;
+    locationFails = true;
+    requireUnanchoredRecovery();
+    locationFails = false;
+    function = 3;
+    requireUnanchoredRecovery();
+    function = 2;
+    device = 0x1e;
+    requireUnanchoredRecovery();
+    device = 0x1f;
+    segment = 0x10000;
+    requireUnanchoredRecovery();
+    segment = 0;
+    bus = 0x100;
+    requireUnanchoredRecovery();
+    bus = 0;
+    // GetLocation is the source of the normalized segment and bus.
+    segment = 0x1234;
+    bus = 7;
+    boot(false, true);
+    segment = 0;
+    bus = 0;
     put(configFile, std::string("version=1\n[volumes]\nesp=path:/dev/sda1\n"));
     boot(false, true, true);
     assert(!saw(std::u16string(a) + u"PAIR.SIG") && console.find(u"BROOK.CFG:3: invalid value") != std::u16string::npos);

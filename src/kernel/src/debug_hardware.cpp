@@ -2758,14 +2758,29 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     if(!Decimal(p,cursor) || *p++!=' ' || !Decimal(p,limit) || *p || !limit || limit>64){
         DebugChannelSend("{\"logs_error\":\"Expected uint32 cursor and line count 1..64\"}\n");return true;
     }
+    DebugHardwareLogsReply(cursor,limit,false);return true;
+}
+void DebugHardwareLogsReply(uint32_t cursor,uint32_t limit,bool nonblocking)
+{
+    if(!limit || limit>64){DebugChannelSend("{\"logs_error\":\"Invalid log count\"}\n");return;}
     char lines[64][161]{};uint32_t total=0,dropped=0;
-    const auto requested=cursor;const int count=DebugOverlayReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped);
-    if(count<0){DebugChannelSend("{\"logs_error\":\"Future or invalid log cursor\"}\n");return true;}
+    const auto requested=cursor;
+    const int count=
+#if defined(BROOK_GENERIC_INSTALL)
+        nonblocking ?
+        DebugOverlayTryReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped) :
+#endif
+        DebugOverlayReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped);
+#if !defined(BROOK_GENERIC_INSTALL)
+    (void)nonblocking;
+#endif
+    if(count==-16){DebugChannelSend("{\"logs_error\":\"Kernel log ring busy; retry\"}\n");return;}
+    if(count<0){DebugChannelSend("{\"logs_error\":\"Future or invalid log cursor\"}\n");return;}
     Reply r;r.text("{\"logs_api\":1,");r.field("requested_cursor",requested);
     r.text(",");r.field("next_cursor",cursor);r.text(",");r.field("total_lines",total);
     r.text(",");r.field("dropped_lines",dropped);r.text(",\"line_columns\":160,\"lines\":[");
     for(int i=0;i<count;++i){if(i)r.text(",");r.quoted(lines[i]);}
-    r.text("],\"more\":");r.text(cursor<total?"true":"false");r.text("}\n");r.send();return true;
+    r.text("],\"more\":");r.text(cursor<total?"true":"false");r.text("}\n");r.send();
 }
 }
 

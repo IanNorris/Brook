@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace {
 std::string incoming, outgoing;
@@ -29,6 +30,9 @@ constexpr std::array<uint8_t,32> OperatorKey{
 #if defined(BROOK_GENERIC_INSTALL)
 unsigned starts = 0, reads = 0;
 bool allowEpoch = true;
+unsigned snapshots = 0;
+brook::DebugReplyWriter writer = nullptr;
+void* writerContext = nullptr;
 #endif
 
 std::string Hello(bool known, uint8_t protocol=BrookBridgeV3Command)
@@ -95,8 +99,26 @@ bool DebugEpochInitialize(const char* proposal)
     return true;
 }
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
+#if defined(BROOK_GENERIC_INSTALL)
+bool DebugChannelSetReplyWriter(DebugReplyWriter callback,void* context,bool authenticated)
+{
+    assert(authenticated && callback && !writer);
+    writer = callback;
+    writerContext = context;
+    return true;
+}
+void DebugChannelClearReplyWriter() { assert(writer); writer = nullptr; }
+void DebugHardwareLogsReply(uint32_t cursor, uint32_t limit, bool nonblocking)
+{
+    assert(nonblocking && writer && cursor == 7 && limit == 64);
+    ++snapshots;
+    constexpr char json[] = "{\"logs_api\":1,\"lines\":[\"checker waiting\"]}\n";
+    assert(writer(writerContext, json, sizeof(json) - 1) == static_cast<int>(sizeof(json) - 1));
+}
+#else
 bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool){assert(false);return false;}
 void DebugChannelClearReplyWriter(){assert(false);}
+#endif
 void DebugPresenceRequestBegin(uint32_t){assert(false);}
 void DebugPresenceRequestEnd(){assert(false);}
 void DebugHandleCommand(const char*,uint32_t){assert(false);}
@@ -193,6 +215,84 @@ int main()
     assert(ready[0] == BrookBridgeV3Ready);
     assert(BrookBridgeV3Open(&incoming, nullptr, ready, nullptr, 0, ready + BrookBridgeV3HeaderBytes));
     denied(nullptr); // no stale allowlist after a declined initialization
+
+    BootInstallRecoveryLog recovery{};
+    recovery.version = BootInstallRecoveryLogVersion;
+    recovery.size = sizeof(recovery);
+    DebugBridgeV3InitializeRecovery(&recovery);
+    DebugTcpSpawn();
+    assert(!DebugBridgeV3Available() && starts == 1);
+    recovery.operatorCount = 1;
+    std::copy(OperatorKey.begin(), OperatorKey.end(), recovery.operatorKeys[0]);
+    DebugBridgeV3InitializeRecovery(&recovery);
+    DebugTcpSpawn();
+    assert(DebugBridgeV3Available() && starts == 2);
+    assert(Serve("@123 bridge hardware caps\n").empty());
+
+    auto exchange = [&](const std::string& requestLine, uint8_t operation=1) {
+        hello.operation = operation;
+        if (!operation) std::fill_n(hello.boot_id, sizeof(hello.boot_id), uint8_t{0});
+        else std::fill_n(hello.boot_id, sizeof(hello.boot_id), uint8_t{1});
+        BrookBridgeV3EncodeClient(client, &hello);
+        const std::string currentHello(reinterpret_cast<const char*>(client), sizeof(client));
+        const auto currentChallenge = Serve(currentHello);
+        assert(currentChallenge.size() == BrookBridgeV3ServerBytes);
+        const auto* rawChallenge = reinterpret_cast<const uint8_t*>(currentChallenge.data());
+        BrookBridgeV3Sign(proof, secret, client, rawChallenge);
+        assert(BrookBridgeV3Start(&outgoing, &incoming, clientSecret, server.ephemeral,
+                                  client, rawChallenge, proof));
+        std::string wire = currentHello + std::string(reinterpret_cast<const char*>(proof), sizeof(proof));
+        auto requestRecord = [&](uint8_t type, std::string_view body) {
+            uint8_t header[BrookBridgeV3HeaderBytes], tag[BrookBridgeV3TagBytes];
+            std::string ciphertext(body.size(), '\0');
+            assert(BrookBridgeV3Seal(&outgoing, header, reinterpret_cast<uint8_t*>(ciphertext.data()),
+                                      tag, type, reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+            wire.append(reinterpret_cast<const char*>(header), sizeof(header));
+            wire += ciphertext;
+            wire.append(reinterpret_cast<const char*>(tag), sizeof(tag));
+        };
+        requestRecord(BrookBridgeV3Data, requestLine);
+        requestRecord(BrookBridgeV3End, {});
+        const auto result = Serve(wire);
+        std::string response;
+        bool terminal = false;
+        size_t offset = BrookBridgeV3ServerBytes;
+        while (offset < result.size()) {
+            const auto* record = reinterpret_cast<const uint8_t*>(result.data() + offset);
+            uint32_t bytes = 0;
+            assert(result.size() - offset >= BrookBridgeV3HeaderBytes + BrookBridgeV3TagBytes);
+            assert(BrookBridgeV3RecordSize(&incoming, record, &bytes));
+            assert(result.size() - offset >= BrookBridgeV3HeaderBytes + bytes + BrookBridgeV3TagBytes);
+            std::string plaintext(bytes, '\0');
+            const auto* cipher = record + BrookBridgeV3HeaderBytes;
+            assert(BrookBridgeV3Open(&incoming, reinterpret_cast<uint8_t*>(plaintext.data()),
+                                     record, cipher, bytes, cipher + bytes));
+            if (record[0] == BrookBridgeV3Data) response += plaintext;
+            if (record[0] == BrookBridgeV3End) terminal = true;
+            offset += BrookBridgeV3HeaderBytes + bytes + BrookBridgeV3TagBytes;
+        }
+        assert(terminal == !response.empty());
+        return response;
+    };
+    const auto caps = exchange("@123 bridge hardware caps\n", 0);
+    assert(caps.find("\"recovery_only\":true") != std::string::npos);
+    assert(caps.find("BRIDGE_END 123\n") != std::string::npos);
+    const std::string guard = "@123 bridge guard 01010101010101010101010101010101 ";
+    assert(exchange(guard + "bridge hardware caps\n") == caps);
+    const auto logs = exchange(guard + "bridge hardware logs 7 64\n");
+    assert(logs.find("checker waiting") != std::string::npos && snapshots == 1);
+    assert(exchange("@123 bridge guard 02020202020202020202020202020202 bridge hardware logs 7 64\n").empty());
+    assert(exchange("@123 bridge hardware logs 7 64\n").empty());
+    for (const auto* refused : {"bridge hardware logs 7 65", "bridge hardware logs 7 0",
+                                "bridge hardware logs 4294967296 64", "bridge hardware logs 7 64 1",
+                                "klog clear", "bridge job caps", "bridge hardware power restart",
+                                "bridge input key enter", "bridge hardware logs_follow 7 64",
+                                "bridge guard 01010101010101010101010101010101 bridge hardware logs 7 64"})
+        assert(exchange(guard + refused + "\n").empty());
+    assert(snapshots == 1);
+    DebugBridgeV3InitializeRecovery(nullptr);
+    DebugTcpSpawn();
+    assert(!DebugBridgeV3Available() && starts == 2 && Serve(Hello(true)).empty());
 }
 #else
 int main()
