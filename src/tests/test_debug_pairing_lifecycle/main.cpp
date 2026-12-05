@@ -37,6 +37,28 @@ static void TestListenerPolicy()
     assert(off(SelectListeners(InstallPolicy::Legacy, false, false, false, false, true, true)));
 }
 
+static void TestListenerTeardown()
+{
+    ListenerLifetime listener;
+    assert(!listener.MayDispatch(0) && !listener.Revoke());
+    auto canceled = listener.Begin();
+    assert(canceled && !listener.MayDispatch(canceled));
+    assert(listener.Revoke() == canceled);
+    assert(!listener.Publish(canceled) && !listener.Begin());
+    assert(listener.Released(canceled));
+
+    auto running = listener.Begin();
+    assert(running && running != canceled);
+    assert(!listener.Released(canceled) && !listener.Publish(canceled));
+    assert(listener.Publish(running) && listener.MayDispatch(running));
+    assert(listener.Revoke() == running && !listener.MayDispatch(running));
+    assert(!listener.Released(canceled) && !listener.Begin());
+    assert(listener.Released(running) && !listener.MayDispatch(running));
+    auto replacement = listener.Begin();
+    assert(replacement && !listener.MayDispatch(running));
+    assert(!listener.Released(running) && listener.Publish(replacement));
+}
+
 static void TestExpiryAndDisable()
 {
     Window code;
@@ -105,6 +127,7 @@ int main()
 {
     TestBootstrapPolicy();
     TestListenerPolicy();
+    TestListenerTeardown();
     TestExpiryAndDisable();
     TestThreeAttempts();
     TestProofAndRegeneration();

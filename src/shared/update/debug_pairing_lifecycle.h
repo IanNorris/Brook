@@ -36,6 +36,56 @@ constexpr ListenerPlan SelectListeners(InstallPolicy policy, bool locallyEnabled
     return {codeActive && pakeReady, false, usableOperatorKeys};
 }
 
+// One worker owns both close and publication. Revocation fences new
+// dispatch immediately, including an in-flight bind; a new worker does
+// not receive a generation until the old socket owner acknowledges close.
+enum class ListenerState : uint8_t { Stopped, Starting, Listening, Closing };
+
+class ListenerLifetime {
+public:
+    uint64_t Begin()
+    {
+        if (state_ != ListenerState::Stopped || generation_ == MaxMonotonicValue) return 0;
+        state_ = ListenerState::Starting;
+        return ++generation_;
+    }
+
+    bool Publish(uint64_t generation)
+    {
+        if (!Owns(generation) || state_ != ListenerState::Starting) return false;
+        state_ = ListenerState::Listening;
+        return true;
+    }
+
+    uint64_t Revoke()
+    {
+        if (state_ == ListenerState::Stopped) return 0;
+        state_ = ListenerState::Closing;
+        return generation_;
+    }
+
+    bool Released(uint64_t generation)
+    {
+        if (!Owns(generation)) return false;
+        state_ = ListenerState::Stopped;
+        return true;
+    }
+
+    bool MayDispatch(uint64_t generation) const
+    {
+        return Owns(generation) && state_ == ListenerState::Listening;
+    }
+
+private:
+    bool Owns(uint64_t generation) const
+    {
+        return generation && generation == generation_ && state_ != ListenerState::Stopped;
+    }
+
+    uint64_t generation_ = 0;
+    ListenerState state_ = ListenerState::Stopped;
+};
+
 // Only missing local policy on an independently recognized legacy install
 // preserves embedded enrollment. Invalid or unreadable local state fails closed.
 constexpr InstallPolicy SelectInstallPolicy(PolicyRead local, bool existingLegacyInstall)
