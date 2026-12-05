@@ -135,6 +135,52 @@ int main() {
         fresh.version=4;assert(!BootHasTiming(&fresh));
         assert(!BootHasTiming(nullptr));
     }
+    // The generic volume block is an optional tail. Older power callers
+    // keep the same prefix and older timing callers never have to read it.
+    static_assert(__builtin_offsetof(BootProtocol, installVolumes) ==
+                  __builtin_offsetof(BootProtocol, bootCatalog) + sizeof(BootCatalogHandoff));
+    {
+        BootProtocol fresh{};
+        fresh.version = 5;
+        fresh.extensions = BootExtensionTimingMagic;
+        auto& v = fresh.installVolumes;
+        v.version = BootInstallVolumesVersion;
+        v.size = sizeof(v);
+        v.flags = BootInstallVolumesEspAnchor;
+        v.espStartLba = 2048;
+        v.espSectors = 4096;
+        v.espBlockSize = 512;
+        v.espPartitionNumber = 1;
+        v.espPartUuid[0] = 1;
+        v.dataMatch = BootInstallDataMatch::PartUuid;
+        v.dataPartUuid[0] = 2;
+        assert(!BootHasInstallVolumes(&fresh));
+        fresh.timing.flags = BootTimingInstallVolumes;
+        assert(BootHasInstallVolumes(&fresh));
+        fresh.timing.flags |= BootTimingRecovery;
+        assert(!BootHasInstallVolumes(&fresh));
+        fresh.timing.flags = BootTimingInstallVolumes;
+        --v.size;
+        assert(!BootHasInstallVolumes(&fresh));
+        ++v.size;
+        v.writePartUuids[0][0] = 2;
+        v.writePartUuids[1][0] = 2;
+        v.writeCount = 2;
+        assert(!BootHasInstallVolumes(&fresh));
+        v.writePartUuids[1][0] = 3;
+        assert(BootHasInstallVolumes(&fresh));
+        v.espSectors = ~uint64_t{0};
+        assert(!BootHasInstallVolumes(&fresh));
+        v.espSectors = 4096;
+        v.dataPartUuid[0] = 1;
+        assert(!BootHasInstallVolumes(&fresh));
+        v.dataMatch = BootInstallDataMatch::Label;
+        v.dataPartUuid[0] = 0;
+        std::memcpy(v.dataLabel, "Brook data", sizeof("Brook data"));
+        assert(BootHasInstallVolumes(&fresh));
+        v.dataLabel[16] = 'x';
+        assert(!BootHasInstallVolumes(&fresh));
+    }
     // Inputs with the marker absent but a non-zero `loader` block (it is only
     // copied when present, but the computation must not trust it either way).
     {

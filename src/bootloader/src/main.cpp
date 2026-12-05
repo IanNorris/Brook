@@ -125,6 +125,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     splash(2);
     ConsolePrintLine(u"Brook UEFI: ACPI located; reading kernel");
 
+    // Kept in loader data so optional blobs do not enlarge the firmware stack.
+    static brook::BootProtocol bootProtocol{};
+
     // --- Load kernel ---
     UINTN kernelFileSize = 0;
     uint8_t* kernelData = nullptr;
@@ -184,9 +187,10 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     bool recoveryLoaded = false;
     ConsoleSetQuiet(false);
     if (!LoadGenericSignedBoot(imageHandle, systemTable->BootServices, recoveryRequested, kernelData,
-                               kernelFileSize, initrdData, initrdFileSize, recoveryLoaded))
+                               kernelFileSize, initrdData, initrdFileSize, recoveryLoaded,
+                               bootProtocol.installVolumes))
         Halt(EFI_SECURITY_VIOLATION, u"No signed Brook pair verified; use a signed recovery USB.");
-    if (recoveryLoaded) timing.flags |= brook::BootTimingRecovery;
+    timing.flags |= recoveryLoaded ? brook::BootTimingRecovery : brook::BootTimingInstallVolumes;
     ConsoleSetQuiet(!debugText);
 #else
     bool updatePair = false;
@@ -332,8 +336,6 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         ConsolePrintLine(u"No initrd found (optional)");
     }
 
-    // Kept in loader data so optional blobs do not enlarge the firmware stack.
-    static brook::BootProtocol bootProtocol{};
 #if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     if (stickSet && !recoveryRequested) {
         if (!(timing.flags & brook::BootTimingWaitRan) && systemTable->ConIn) {

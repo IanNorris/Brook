@@ -2,7 +2,11 @@
 #include "console.h"
 #include "fs.h"
 #include "memory.h"
+#include "recovery_device_path.h"
 #include "update/signed_boot_pair.h"
+#include <Protocol/BlockIo.h>
+#include <Protocol/DevicePath.h>
+#include <Protocol/LoadedImage.h>
 
 namespace brook::bootloader {
 namespace {
@@ -65,9 +69,102 @@ const char16_t* ConfigError(Error error) {
     case Error::InvalidValue: return u"invalid value";
     case Error::DuplicateField: return u"duplicate field";
     case Error::MissingField: return u"missing required field";
-    case Error::ConflictingFields: return u"conflicting slot choices";
+    case Error::ConflictingFields: return u"conflicting fields";
+    case Error::TooManyWriteVolumes: return u"too many writable volumes";
     default: return u"invalid config";
     }
+}
+
+void ReportConfigError(const char16_t* name, const Result& parsed) {
+    ConsolePrint(name);
+    if (parsed.line) {
+        ConsolePrint(u":");
+        ConsolePrintDec(parsed.line);
+    }
+    ConsolePrint(u": ");
+    ConsolePrint(ConfigError(parsed.error));
+    ConsolePrintLine(u"; selecting signed recovery.");
+}
+
+bool ReadActualEsp(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVolumes& layout) {
+    if (!image || !services || !services->HandleProtocol) return false;
+    EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_GUID blockGuid = EFI_BLOCK_IO_PROTOCOL_GUID;
+    EFI_LOADED_IMAGE_PROTOCOL* loaded = nullptr;
+    EFI_DEVICE_PATH_PROTOCOL* raw = nullptr;
+    EFI_BLOCK_IO_PROTOCOL* block = nullptr;
+    if (EFI_ERROR(services->HandleProtocol(image, &loadedGuid, reinterpret_cast<void**>(&loaded))) ||
+        !loaded || !loaded->DeviceHandle) return false;
+    if (EFI_ERROR(services->HandleProtocol(loaded->DeviceHandle, &pathGuid, reinterpret_cast<void**>(&raw))) ||
+        EFI_ERROR(services->HandleProtocol(loaded->DeviceHandle, &blockGuid, reinterpret_cast<void**>(&block))) ||
+        !block || !block->Media || !block->Media->MediaPresent || !block->Media->LogicalPartition ||
+        block->Media->LastBlock == ~uint64_t{0}) return false;
+    const auto* path = reinterpret_cast<const uint8_t*>(raw);
+    const uint32_t bytes = RecoveryFirmwarePathBytes(path);
+    if (!bytes) return false;
+    // This code runs once during the single-threaded EFI entry. Use static
+    // scratch to avoid placing a full, bounded firmware path on its stack.
+    static uint8_t snapshot[4096];
+    for (uint32_t i = 0; i < bytes; ++i) snapshot[i] = path[i];
+    RecoveryEspPath esp{};
+    if (!RecoveryParseEspPath(snapshot, bytes, esp) || block->Media->LastBlock + 1 != esp.sectors)
+        return false;
+    layout.espStartLba = esp.first;
+    layout.espSectors = esp.sectors;
+    layout.espBlockSize = block->Media->BlockSize;
+    layout.espPartitionNumber = esp.partitionNumber;
+    for (unsigned i = 0; i < 16; ++i) layout.espPartUuid[i] = esp.guid[i];
+    return true;
+}
+
+bool ReadVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVolumes& layout) {
+    static_assert(MaxWriteAllow == BootInstallMaxWriteVolumes);
+    static_assert(MaxVolumeLabel == BootInstallMaxLabelBytes);
+    FileBuffer file{services};
+    FileReadState state{};
+    file.Read(image, u"BROOK\\VOLUMES.CFG", MaxConfigBytes, &state);
+    if (state == FileReadState::Missing || state == FileReadState::Failed) {
+        ConsolePrintLine(state == FileReadState::Missing
+            ? u"BROOK\\VOLUMES.CFG missing; selecting signed recovery."
+            : u"BROOK\\VOLUMES.CFG could not be read within its size limit; selecting signed recovery.");
+        return false;
+    }
+    Volumes config{};
+    const auto parsed = ParseVolumes(file.data ? reinterpret_cast<const char*>(file.data) : "", file.size, config);
+    if (parsed.status != Status::Valid) {
+        ReportConfigError(u"BROOK\\VOLUMES.CFG", parsed);
+        return false;
+    }
+
+    BootInstallVolumes candidate{};
+    if (!ReadActualEsp(image, services, candidate)) {
+        ConsolePrintLine(u"Loaded-image ESP is not an unambiguous GPT partition; selecting signed recovery.");
+        return false;
+    }
+    if (!BootInstallUuidEqual(candidate.espPartUuid, config.esp.bytes)) {
+        ConsolePrintLine(u"BROOK\\VOLUMES.CFG ESP does not match the loaded-image partition; selecting signed recovery.");
+        return false;
+    }
+    candidate.version = BootInstallVolumesVersion;
+    candidate.size = sizeof(candidate);
+    candidate.flags = BootInstallVolumesEspAnchor;
+    candidate.dataMatch = config.dataMatch == DataMatch::PartUuid
+        ? BootInstallDataMatch::PartUuid : BootInstallDataMatch::Label;
+    candidate.writeCount = config.writableCount;
+    for (unsigned i = 0; i < 16; ++i) {
+        candidate.dataPartUuid[i] = config.dataUuid.bytes[i];
+        for (unsigned j = 0; j < candidate.writeCount; ++j)
+            candidate.writePartUuids[j][i] = config.writable[j].bytes[i];
+    }
+    for (unsigned i = 0; i < sizeof(candidate.dataLabel); ++i)
+        candidate.dataLabel[i] = config.dataLabel[i];
+    if (!BootInstallVolumesValid(candidate)) {
+        ConsolePrintLine(u"Volume handoff failed validation; selecting signed recovery.");
+        return false;
+    }
+    layout = candidate;
+    return true;
 }
 
 Slots ReadSlots(EFI_HANDLE image, EFI_BOOT_SERVICES* services) {
@@ -84,16 +181,7 @@ Slots ReadSlots(EFI_HANDLE image, EFI_BOOT_SERVICES* services) {
         return config;
     }
     const auto parsed = ParseSlots(file.data ? reinterpret_cast<const char*>(file.data) : "", file.size, config);
-    if (parsed.status != Status::Valid) {
-        ConsolePrint(u"BROOK\\SLOTS.CFG");
-        if (parsed.line) {
-            ConsolePrint(u":");
-            ConsolePrintDec(parsed.line);
-        }
-        ConsolePrint(u": ");
-        ConsolePrint(ConfigError(parsed.error));
-        ConsolePrintLine(u"; selecting signed recovery.");
-    }
+    if (parsed.status != Status::Valid) ReportConfigError(u"BROOK\\SLOTS.CFG", parsed);
     return config;
 }
 
@@ -144,8 +232,11 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
 
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
-                           UINTN& initrdSize, bool& recovery) {
-    const Slots config = requestRecovery ? Slots{} : ReadSlots(image, services);
+                           UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes) {
+    volumes = {};
+    BootInstallVolumes layout{};
+    const bool haveLayout = !requestRecovery && ReadVolumes(image, services, layout);
+    const Slots config = haveLayout ? ReadSlots(image, services) : Slots{};
     if (config.trial != Slot::None)
         ConsolePrintLine(u"Trial skipped until boot attempts can be recorded.");
     const auto order = ChooseBootOrder(config, false);
@@ -153,6 +244,7 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
         const auto slot = order.attempts[i];
         if (LoadPair(image, services, slot, kernel, kernelSize, initrd, initrdSize)) {
             recovery = slot == Slot::Recovery;
+            if (!recovery) volumes = layout;
             return true;
         }
     }

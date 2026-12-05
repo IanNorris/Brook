@@ -9,6 +9,19 @@ struct RecoveryEspPath {
     uint32_t parentPrefixBytes = 0;
 };
 
+// EFI device-path protocol storage is firmware-owned and NUL-independent.
+inline uint32_t RecoveryFirmwarePathBytes(const uint8_t* path) {
+    if (!path) return 0;
+    uint32_t at = 0;
+    for (unsigned nodes = 0; nodes < 128 && at <= 4092; ++nodes) {
+        const uint32_t len = uint32_t(path[at + 2]) | (uint32_t(path[at + 3]) << 8);
+        if (len < 4 || len > 4096 - at) return 0;
+        if (path[at] == 0x7f) return path[at + 1] == 0xff && len == 4 ? at + 4 : 0;
+        at += len;
+    }
+    return 0;
+}
+
 // Accept only one complete, bounded path ending in a GPT hard-drive node.
 // The caller must bound and safely copy firmware-owned bytes first.
 inline bool RecoveryParseEspPath(const uint8_t* path, uint32_t bytes, RecoveryEspPath& out) {

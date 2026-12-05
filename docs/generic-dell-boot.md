@@ -1,6 +1,6 @@
 # Generic Dell boot formats
 
-The generic Dell EFI target can verify and load a signed pair. This is a development path. Volume discovery, data admission and trial-attempt persistence are not ready for an installed system.
+The generic Dell EFI target can verify and load a signed pair. This is a development path. Kernel data-volume resolution, write admission and trial-attempt persistence are not ready for an installed system.
 
 ## Local configuration
 
@@ -14,9 +14,13 @@ Config supplies data and fixed slot choices only. A trusted generic release publ
 
 ## Fixture EFI target
 
-Configure the usual pinned UEFI toolchain with `-DBROOK_GENERIC_BOOT_PUBLIC_KEY=<64-digit-lowercase-hex-release-public-key>` and build `bootloader_generic_dell` to produce `BROOKGEN.efi`. The key is a generic build trust pin. Configure legacy compressed loaders separately. The generic target reads `BROOK/SLOTS.CFG` on the ESP that loaded it. It reads each candidate's `PAIR.SIG`, `KERNEL.ELF` and `INITRD.IMG` from fixed directories `BROOK/SLOTS/A/`, `BROOK/SLOTS/B/` and `BROOK/RECOVERY/`.
+Configure the usual pinned UEFI toolchain with `-DBROOK_GENERIC_BOOT_PUBLIC_KEY=<64-digit-lowercase-hex-release-public-key>` and build `bootloader_generic_dell` to produce `BROOKGEN.efi`. The key is a generic build trust pin. Configure legacy compressed loaders separately. The generic target reads `BROOK/VOLUMES.CFG` and `BROOK/SLOTS.CFG` on the ESP that loaded it. It reads each candidate's `PAIR.SIG`, `KERNEL.ELF` and `INITRD.IMG` from fixed directories `BROOK/SLOTS/A/`, `BROOK/SLOTS/B/` and `BROOK/RECOVERY/`.
 
 The loader attempts confirmed, then previous when configured, followed by signed recovery. It reports any configured trial as skipped pending attempt persistence. Setting the desired normal slot as confirmed directly is the fixture's way to choose A or B. F5 selects only the signed recovery directory. If all candidates fail, the loader halts with a signature failure message. Its binary excludes the legacy selectors, update catalog, raw kernel and optional unsigned initrd paths.
+
+Before considering a normal slot, the loader resolves the actual Loaded Image handle's device path and partition Block I/O. It requires a single GPT path and consistent partition media bounds, and matches the configured ESP PARTUUID to that path. Missing or malformed volumes and an unanchored ESP select signed recovery, without trying a normal slot. F5 selects signed recovery directly.
+
+A successful normal boot advertises a 216-byte version-1 volume record at the end of the unchanged version-5 BootProtocol prefix. This record carries the loaded ESP identity and geometry, the normalized data selector and the explicit write UUID list. Recovery does not advertise it. The kernel takes a validated copy before reclaiming the handoff storage. A later kernel resolver must confirm the real data partition and reject missing, duplicate or dirty candidates before mounting or authorizing writes. This record alone authorizes no writes.
 
 ## Signed pair manifest
 

@@ -13,6 +13,8 @@ uint32_t BootTimingHandoffFlags();
 BootGuardSlot BootTimingHandoffSlot();
 struct BootStick;
 struct BootCatalogHandoff;
+struct BootInstallVolumes;
+bool BootTimingHandoffInstallVolumes(BootInstallVolumes* out);
 bool BootTimingHandoffCatalog(BootCatalogHandoff* out);
 // Boot volume + file set from a STICK_SETS loader; false when absent.
 bool BootTimingHandoffStick(BootStick* out);

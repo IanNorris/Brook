@@ -16,16 +16,7 @@ struct PathScratchLease {
 // The 4096-byte traversal cap cannot make an invalid firmware pointer safe.
 // Within that trusted-firmware contract reject malformed/multi-instance paths.
 static uint32_t PathBytes(const EFI_DEVICE_PATH_PROTOCOL* raw) {
-    if(!raw)return 0;
-    const auto* p=reinterpret_cast<const uint8_t*>(raw);
-    uint32_t at=0;
-    for(unsigned nodes=0;nodes<128 && at<=4092;++nodes) {
-        const uint32_t len=uint32_t(p[at+2])|(uint32_t(p[at+3])<<8);
-        if(len<4 || len>4096-at)return 0;
-        if(p[at]==0x7f)return p[at+1]==0xff && len==4 ? at+4 : 0;
-        at+=len;
-    }
-    return 0;
+    return RecoveryFirmwarePathBytes(reinterpret_cast<const uint8_t*>(raw));
 }
 bool RecoveryFindFirmwareDisk(EFI_HANDLE image,EFI_BOOT_SERVICES* bs,RecoveryFirmwareDisk& out) {
     out={};if(!image || !bs || !bs->HandleProtocol || !bs->LocateHandleBuffer || !bs->FreePool)return false;
