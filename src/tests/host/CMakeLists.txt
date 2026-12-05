@@ -85,6 +85,8 @@ add_host_test(test_update_payload)
 add_host_test(test_boot_catalog)
 add_host_test(test_install_boot_config)
 target_compile_options(test_install_boot_config PRIVATE -UNDEBUG)
+add_host_test(test_install_volume_resolver)
+target_compile_options(test_install_volume_resolver PRIVATE -UNDEBUG)
 add_host_test(test_signed_boot_pair
     "${BROOK_ROOT}/src/bootloader/src/generic_signed_boot.cpp"
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
