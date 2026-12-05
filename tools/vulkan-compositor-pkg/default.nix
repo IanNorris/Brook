@@ -97,6 +97,10 @@ pkgs.stdenv.mkDerivation {
     test "$(BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune get | grep -c -e '^speed=2$' -e '^glint=0.5$' -e '=1$')" = 14
     BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune reset
     test ! -e rain-params.test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror glass_snow_tune_test.c -o brook-glass-snow-tune-test
+    ./brook-glass-snow-tune-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror brook_snow_tune.c -o brook-snow-tune
+    python3 brook_snow_tune_test.py "$PWD/brook-snow-tune"
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_plan_test.c -o brook-quad-plan-test
     ./brook-quad-plan-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_upload_damage_test.c -o brook-quad-upload-damage-test
@@ -262,7 +266,7 @@ pkgs.stdenv.mkDerivation {
     cp brook-desktop-layers-vulkan-test $out/bin/
     cp brook-quad-pass-host-test brook-desktop-renderer-host-test $out/bin/
     cp brook-desktop-renderer $out/bin/
-    cp brook-rain-tune $out/bin/
+    cp brook-rain-tune brook-snow-tune $out/bin/
     cp brook-desktop-supervisor-bare brook-desktop-supervisor-reuse-backdrop $out/bin/
     cp brook-desktop-renderer-test-source-crash $out/bin/
     cp brook-desktop-renderer-client-test $out/bin/
