@@ -2159,15 +2159,27 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 const struct BrookDesktopLayer *layer=&layers.layers[i];
                 const struct BrookDesktopSurface *surface=desktop_surface_find(&g_frameSurfaces,layer->window,layer->incarnation);
                 if (!snowAfter[i]) continue;
+                struct QuadRect cover={layer->clientX,layer->clientY,
+                    layer->clientX+(int32_t)layer->clientWidth,layer->clientY+(int32_t)layer->clientHeight};
                 if (surface && desktop_surface_valid(surface)) {
-                    snowCovers[covers]=(struct QuadRect){surface->x,surface->y,
-                        surface->x+(int32_t)surface->width,surface->y+(int32_t)surface->height};
+                    const struct QuadRect outer={surface->x,surface->y,surface->x+(int32_t)surface->width,
+                        surface->y+(int32_t)surface->height};
+                    if (outer.x0<cover.x0) cover.x0=outer.x0;
+                    if (outer.y0<cover.y0) cover.y0=outer.y0;
+                    if (outer.x1>cover.x1) cover.x1=outer.x1;
+                    if (outer.y1>cover.y1) cover.y1=outer.y1;
                     if (glass_snow_ledge_kind(surface->kind) && !(surface->flags&BROOK_DESKTOP_SURFACE_MAXIMIZED) &&
                         !(focus.window==layer->window &&
-                        focus.incarnation==layer->incarnation && (focus.state&BROOK_WINDOW_STATE_MAXIMIZED)))
-                        snowLedges[ledges++]=(struct DesktopSnowLedgeInput){*surface,snowAfter[i]};
-                } else snowCovers[covers]=(struct QuadRect){layer->clientX,layer->clientY,
-                    layer->clientX+(int32_t)layer->clientWidth,layer->clientY+(int32_t)layer->clientHeight};
+                        focus.incarnation==layer->incarnation && (focus.state&BROOK_WINDOW_STATE_MAXIMIZED))) {
+                        struct BrookDesktopSurface ledge=*surface;
+                        if (ledge.kind==BROOK_DESKTOP_SURFACE_CAPTION_BLOCK) {
+                            ledge.x=cover.x0;ledge.y=cover.y0;
+                            ledge.width=(uint32_t)(cover.x1-cover.x0);ledge.height=(uint32_t)(cover.y1-cover.y0);
+                        }
+                        snowLedges[ledges++]=(struct DesktopSnowLedgeInput){ledge,snowAfter[i]};
+                    }
+                }
+                snowCovers[covers]=cover;
                 coverLayers[covers++]=snowAfter[i]-1;
             }
             for(unsigned i=0;i<ctx->overlaySurfaces.count && i<14;++i) {
@@ -3473,7 +3485,7 @@ static void stats_publish(uint64_t now){
                 "\"eligible_presented\":%d,\"intensity\":%s,\"frames\":%llu},"
                 "\"snow\":{\"kind\":\"%s\",\"amount\":%u,\"status\":\"%s\",\"phase\":\"%s\","
                 "\"flakes\":%u,\"ledges\":%u,\"particles\":%u,\"frames\":%llu,\"gpu_ns\":%llu,"
-                "\"gpu_timed_frames\":%u,\"cpu_ns\":%llu,\"height_steps\":%llu}}\n",g_ring.count,
+                "\"gpu_timed_frames\":%u,\"cpu_ns\":%llu,\"height_steps\":%llu,\"height_cpu_ns\":%llu,\"height_cpu_max_ns\":%llu}}\n",g_ring.count,
                 (unsigned long long)g_scanoutPicks,(unsigned long long)g_scanoutWaits,(unsigned long long)g_scanoutStarved,
                 (unsigned long long)g_scanoutPresentDefers,
                 (unsigned long long)g_scanoutFullDraws,(unsigned long long)g_scanoutPartialDraws,(unsigned long long)g_scanoutRepairPixels,
@@ -3506,7 +3518,8 @@ static void stats_publish(uint64_t now){
                 g_snow && !g_snow->paused?g_snow->flakes:0,g_snow && !g_snow->paused?g_snow->ledge_count:0,
                 g_snow && !g_snow->paused?g_snow->particles:0,(unsigned long long)(g_snow?g_snow->frames:0),
                 (unsigned long long)blur.snowNs,blur.snowTimedFrames,(unsigned long long)(g_snow?g_snow->cpu_ns:0),
-                (unsigned long long)(g_snow?g_snow->cpu_steps:0));
+                (unsigned long long)(g_snow?g_snow->cpu_steps:0),(unsigned long long)(g_snow?g_snow->height_cpu_ns:0),
+                (unsigned long long)(g_snow?g_snow->height_cpu_max_ns:0));
             if(n>0 && (size_t)n<sizeof(tail) && end-1+(size_t)n<sizeof(g_statsJson)){memcpy(g_statsJson+end-1,tail,(size_t)n);length=end-1+(size_t)n;}
             /* "timeline":[[start,submit,fence,present_call,presented (us), image, partial, draw_pixels, commit],...] */
             char rows[DESKTOP_TIMELINE*120+640+2560];size_t used=0;

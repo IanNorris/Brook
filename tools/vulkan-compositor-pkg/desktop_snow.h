@@ -3,6 +3,7 @@
 #include "brook_motion_gesture.h"
 #include "brook_outputs.h"
 #include "snow_pass.h"
+#include "frame_cpu_clock.h"
 
 /* The current renderer supplies 32 windows and two keyed shell ledges:
  * one taskbar and one dock. The R8 atlas keeps the protocol's 64-row bound. */
@@ -18,7 +19,7 @@ struct DesktopSnowLedge {
     struct GlassSnowRow row;
     uint64_t incarnation,still,shear,fading;
     uint32_t window,kind;
-    uint16_t layer;
+    uint16_t layer,burst_spent;
     uint8_t seen,visible,motion_index,lifecycle;
 };
 struct DesktopSnow {
@@ -30,8 +31,9 @@ struct DesktopSnow {
     struct DesktopDamageSet owed, footprint;
     struct GlassSnowRect burst_bounds;
     uint64_t wall,clock,air_at,particles_at,deposit_at,melt_at,exit_at,burst_end;
-    uint64_t revision, submitted, frames, cpu_ns, cpu_steps;
-    double sway_time;
+    uint64_t revision, submitted, frames, cpu_ns, cpu_steps, height_cpu_ns, height_cpu_max_ns;
+    double sway_time,prefill;
+    int prefill_known;
     unsigned burst_next, step, flakes, ledge_count, particles;
     int snowing, leaving, paused, ending;
 };
@@ -153,14 +155,23 @@ static inline double desktop_snow_burst_clock(const struct DesktopSnow *s)
     return fmod((double)s->clock*1e-9,840.0);
 }
 
-static inline void desktop_snow_emit(struct DesktopSnow *s,const struct DesktopSnowLedge *ledge,double area,
-                                      double vx,double vy,unsigned cap,double burst_scale,int dropped_edge)
+static inline unsigned desktop_snow_emit(struct DesktopSnow *s,const struct DesktopSnowLedge *ledge,double area,
+    double vx,double vy,unsigned cap,const struct DesktopSnowStyle *style,const struct GlassSnowLedge *retained)
 {
-    if (!(area>0) || !ledge->geometry.samples) return;
+    if (!(area>0) || !ledge->geometry.samples) return 0;
     const double scale=ledge->geometry.scale;
-    const unsigned count=(unsigned)fmin(cap,area * burst_scale / (40*scale*scale));
-    if (!count) return;
+    const unsigned count=(unsigned)fmin(cap,area * style->burst / (40*scale*scale));
+    if (!count) return 0;
+    unsigned columns[GLASS_SNOW_MAX_SAMPLES],eligible=0;
+    for (unsigned j=0;j<ledge->geometry.samples;++j) {
+        if (!ledge->row.height[j]) continue;
+        const double x=ledge->geometry.x+glass_snow_sample_x(&ledge->geometry,j);
+        if (!retained || x<retained->x || x>retained->x+(double)retained->width)
+            columns[eligible++]=j;
+    }
+    if (!eligible) return 0;
     const double now=desktop_snow_burst_clock(s);
+    unsigned emitted=0;
     for (unsigned i=0;i<count;++i) {
         unsigned slot=s->burst_next;
         unsigned tries=0;
@@ -171,18 +182,20 @@ static inline void desktop_snow_emit(struct DesktopSnow *s,const struct DesktopS
         }
         if (tries==SNOW_BURST_MAX) break;
         const uint32_t seed=glass_snow_hash((uint32_t)s->clock+slot*197u+i)+1u;
-        const unsigned column=glass_snow_hash(seed)%ledge->geometry.samples;
+        const unsigned column=columns[glass_snow_hash(seed)%eligible];
         const double carry=0.6+0.5*glass_snow_unit(seed+1);
-        const double spread=(glass_snow_unit(seed+2)*2-1)*(dropped_edge?40:120)*scale;
-        const double kick=dropped_edge?0:(80+180*glass_snow_unit(seed+3))*scale;
+        const double spread=(glass_snow_unit(seed+2)*2-1)*(retained?40:120)*scale;
+        const double kick=retained?0:(80+180*glass_snow_unit(seed+3))*scale;
         s->bursts[slot]=(struct SnowBurst){
             {(float)(ledge->geometry.x+glass_snow_sample_x(&ledge->geometry,column)),
              (float)(ledge->geometry.top-ledge->row.height[column]/256.0)},
             {(float)(vx*carry+spread),(float)(vy*carry-kick)},(float)now,seed?seed:1};
         s->burst_next=(slot+1)%SNOW_BURST_MAX;
+        ++emitted;
     }
+    if (!emitted) return 0;
     const int32_t horizontal=(int32_t)ceil((fabs(vx)*1.1+120*scale)*0.72+16*scale);
-    const int32_t vertical=(int32_t)ceil((fabs(vy)*1.1+260*scale)*0.72+1100*scale);
+    const int32_t vertical=(int32_t)ceil((fabs(vy)*1.1+260*scale)*0.72+(1100*style->gravity+16)*scale);
     const struct GlassSnowRect region={ledge->geometry.x-horizontal,ledge->geometry.top-vertical,
         ledge->geometry.x+(int32_t)ledge->geometry.width+horizontal,ledge->geometry.top+vertical};
     if (s->clock>=s->burst_end) s->burst_bounds=region;
@@ -193,6 +206,7 @@ static inline void desktop_snow_emit(struct DesktopSnow *s,const struct DesktopS
         s->burst_bounds.y1=s->burst_bounds.y1>region.y1?s->burst_bounds.y1:region.y1;
     }
     s->burst_end=s->clock+1600000000ull;
+    return emitted;
 }
 
 static inline double desktop_snow_life(const struct SnowBurst *burst)
@@ -427,7 +441,10 @@ static inline uint64_t desktop_snow_prepare(struct DesktopSnow *s,struct SnowPas
     if (!s->shower.falling || deposit) s->deposit_at=s->clock;
     if (s->shower.falling || melt) s->melt_at=s->clock;
     s->ledge_count=0;
+    const int reset_prefill=want && prefill>=0 && (!s->prefill_known || prefill!=s->prefill);
+    s->prefill=prefill;s->prefill_known=prefill>=0;
     for (unsigned i=0;i<DESKTOP_SNOW_LEDGES;++i) s->ledges[i].seen=0;
+    const uint64_t height_before=s->height_cpu_ns;
     if (prefs->settle || s->leaving) for (unsigned i=0;i<ledge_count;++i) {
         struct DesktopSnowLedge *l=desktop_snow_find(s,&ledges[i]);
         if (!l) continue;
@@ -456,37 +473,48 @@ static inline uint64_t desktop_snow_prepare(struct DesktopSnow *s,struct SnowPas
         } else if (old.width!=g.width || old.samples!=g.samples) {
             struct GlassSnowRow resized={0};
             const double lost=glass_snow_row_resize(&resized,&l->row,&old,&g);
-            if (want && air_due) desktop_snow_emit(s,l,lost,0,0,400,style->burst,1);
+            if (want) desktop_snow_emit(s,l,lost,0,0,400,style,&g);
             l->row=resized;
             changed=1;
         }
         if (!old.samples || old.x!=g.x || old.top!=g.top || old.width!=g.width)
             l->still=s->clock;
         l->geometry=g;
+        if (reset_prefill && old.samples) changed|=glass_snow_row_prefill(&l->row,&g,seed,prefill);
         struct QuadRect above[BROOK_DESKTOP_LAYER_LIMIT+16];
         unsigned above_count=0;
         for (unsigned j=0;j<cover_count && above_count<sizeof(above)/sizeof(above[0]);++j)
             if (cover_layer[j]>=l->layer) above[above_count++]=covers[j];
         if (want && l->motion_index) {
             const struct BrookMotionResult motion=brook_motion_sample(&s->motion[l->motion_index-1],g.x,g.top,s->clock,g.scale,style->grip);
-            if (motion.shake) l->shear=s->clock;
+            if (motion.shake) {l->shear=s->clock;l->burst_spent=0;}
+            if (!l->shear && motion.shed) l->burst_spent=0;
             const uint64_t shear_age=desktop_snow_age(s->clock,l->shear);
             const double fraction=l->shear?glass_snow_shake_fraction(shear_age>elapsed?shear_age-elapsed:0,shear_age):motion.shed;
             if (fraction>0) {
                 double area=0;
                 for (unsigned j=0;j<g.samples;++j) area+=l->row.height[j]/256.0;
-                desktop_snow_emit(s,l,area*g.width/(g.samples-1)*fraction,motion.vx,motion.vy,400,style->burst,0);
+                l->burst_spent+=(uint16_t)desktop_snow_emit(s,l,area*g.width/(g.samples-1)*fraction,motion.vx,motion.vy,
+                    400u-l->burst_spent,style,NULL);
                 changed|=glass_snow_row_shed(&l->row,&g,fraction,NULL);
             }
             if (l->shear && shear_age>=GLASS_SNOW_SHEAR_NS) l->shear=0;
         }
         if (deposit && desktop_snow_age(s->clock,l->still)>=GLASS_SNOW_STILL_NS) {
+            const uint64_t start=frame_thread_cpu_ns();
             uint8_t sheltered[GLASS_SNOW_MAX_SAMPLES]={0};
             desktop_snow_shelter(&g,above,above_count,sheltered);
             const double deposit_dt=fmin(deposit_age*1e-9,0.5)*style->settle_rate*style->speed;
             changed|=glass_snow_row_step(&l->row,&g,sheltered,seed,s->step,deposit_dt,prefs->amount_percent,1);
+            const uint64_t end=frame_thread_cpu_ns();
+            if (end>=start && end!=UINT64_MAX) s->height_cpu_ns+=end-start;
         }
-        if (melt) changed|=glass_snow_row_step(&l->row,&g,NULL,seed,s->step,melt_age*1e-9*style->melt,0,0);
+        if (melt) {
+            const uint64_t start=frame_thread_cpu_ns();
+            changed|=glass_snow_row_step(&l->row,&g,NULL,seed,s->step,melt_age*1e-9*style->melt,0,0);
+            const uint64_t end=frame_thread_cpu_ns();
+            if (end>=start && end!=UINT64_MAX) s->height_cpu_ns+=end-start;
+        }
         if (changed || resumed) l->visible=(uint8_t)desktop_snow_row_visible(l);
         if (old_visible && (changed || old.x!=g.x || old.top!=g.top || old.width!=g.width))
             desktop_snow_damage(&changes,glass_snow_strip(&old),width,height);
@@ -505,7 +533,7 @@ static inline uint64_t desktop_snow_prepare(struct DesktopSnow *s,struct SnowPas
             if (event==BROOK_DESKTOP_SNOW_CLOSED) {
                 double area=0;
                 for (unsigned j=0;j<l->geometry.samples;++j) area+=l->row.height[j]/256.0;
-                desktop_snow_emit(s,l,area*l->geometry.width/(l->geometry.samples-1),0,0,120,style->burst,0);
+                desktop_snow_emit(s,l,area*l->geometry.width/(l->geometry.samples-1),0,0,120,style,NULL);
             }
         }
         if (l->visible) {
@@ -523,7 +551,12 @@ static inline uint64_t desktop_snow_prepare(struct DesktopSnow *s,struct SnowPas
         }
         *l=(struct DesktopSnowLedge){0};
     }
-    if (deposit) {++s->step;++s->cpu_steps;}
+    if (deposit) ++s->step;
+    if (s->height_cpu_ns>height_before) {
+        ++s->cpu_steps;
+        const uint64_t work=s->height_cpu_ns-height_before;
+        if (work>s->height_cpu_max_ns) s->height_cpu_max_ns=work;
+    }
     const int had_bursts=s->particles!=0;
     desktop_snow_burst_plan(s,frame,shell_layer,width,height,fade.air_alpha,style);
     if (s->particles) desktop_snow_damage(&s->footprint,s->burst_bounds,width,height);
