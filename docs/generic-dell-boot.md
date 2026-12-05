@@ -1,6 +1,6 @@
 # Generic Dell boot formats
 
-The shared parsers and signed-pair verifier are host-testable building blocks. EFI and the kernel have no production entry point for these formats yet.
+The generic Dell EFI target can verify and load a signed pair. This is a development path. Volume discovery, data admission and trial-attempt persistence are not ready for an installed system.
 
 ## Local configuration
 
@@ -11,6 +11,12 @@ Both documents use printable ASCII and LF or CRLF. Space around keys and values 
 `SLOTS.CFG` requires `version=1` and `confirmed=A` or `confirmed=B`. It may name the inactive slot as `previous` or `trial`. In a two-slot layout, a trial occupies the slot that could otherwise be previous, so the fields cannot appear together. An eligible trial is attempted first, followed by confirmed and verified recovery. Without a trial the order is confirmed, previous if present, then verified recovery. The trial eligibility decision is advisory. A skipped trial is not a fallback. If the slots file is absent or malformed, the policy's only candidate is verified recovery.
 
 Config supplies data and fixed slot choices only. A trusted generic release public key authenticates every candidate before it can run.
+
+## Fixture EFI target
+
+Configure the usual pinned UEFI toolchain with `-DBROOK_GENERIC_BOOT_PUBLIC_KEY=<64-digit-lowercase-hex-release-public-key>` and build `bootloader_generic_dell` to produce `BROOKGEN.efi`. The key is a generic build trust pin. Configure legacy compressed loaders separately. The generic target reads `BROOK/SLOTS.CFG` on the ESP that loaded it. It reads each candidate's `PAIR.SIG`, `KERNEL.ELF` and `INITRD.IMG` from fixed directories `BROOK/SLOTS/A/`, `BROOK/SLOTS/B/` and `BROOK/RECOVERY/`.
+
+The loader attempts confirmed, then previous when configured, followed by signed recovery. It reports any configured trial as skipped pending attempt persistence. Setting the desired normal slot as confirmed directly is the fixture's way to choose A or B. F5 selects only the signed recovery directory. If all candidates fail, the loader halts with a signature failure message. Its binary excludes the legacy selectors, update catalog, raw kernel and optional unsigned initrd paths.
 
 ## Signed pair manifest
 

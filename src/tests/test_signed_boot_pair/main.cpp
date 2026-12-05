@@ -3,8 +3,60 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <string>
+#include <vector>
 
 #include "../../shared/update/signed_boot_pair.h"
+#include "../../bootloader/src/console.h"
+#include "../../bootloader/src/fs.h"
+#include "../../bootloader/src/generic_signed_boot.h"
+#include "../../bootloader/src/memory.h"
+
+namespace {
+struct FileRead {
+    std::u16string path;
+    UINTN limit;
+};
+std::map<std::u16string, std::vector<uint8_t>> files;
+std::vector<FileRead> reads;
+std::u16string console;
+size_t pages = 0;
+}
+
+namespace brook::bootloader {
+uint8_t* ReadFile(EFI_HANDLE, EFI_BOOT_SERVICES*, const char16_t* path, UINTN* size,
+                  UINTN limit, UINTN prefix, FileReadState* state) {
+    assert(prefix == 0); // Generic slots require exact whole-file reads.
+    reads.push_back({path, limit});
+    auto found = files.find(path);
+    if (found == files.end()) {
+        if (state) *state = FileReadState::Missing;
+        return nullptr;
+    }
+    const auto& data = found->second;
+    if (data.empty() || data.size() > limit) {
+        if (state) *state = data.empty() ? FileReadState::Empty : FileReadState::Failed;
+        return nullptr;
+    }
+    if (state) *state = FileReadState::Read;
+    *size = data.size();
+    auto* result = new uint8_t[*size];
+    std::copy(data.begin(), data.end(), result);
+    ++pages;
+    return result;
+}
+void FreePages(EFI_BOOT_SERVICES*, EFI_PHYSICAL_ADDRESS address, UINT64) {
+    assert(pages > 0);
+    --pages;
+    delete[] reinterpret_cast<uint8_t*>(address);
+}
+void ConsolePrint(const char16_t* value) { console += value; }
+void ConsolePrintLine(const char16_t* value) { console += value; console += u'\n'; }
+void ConsolePrintDec(UINT64 value) {
+    for (const auto c : std::to_string(value)) console += static_cast<char16_t>(c);
+}
+} // namespace brook::bootloader
 
 namespace {
 using namespace brook::install_boot;
@@ -160,11 +212,91 @@ void PairRefusals() {
     assert(f.Read(f.Create(PairRole::Normal), Slot::A, admitted) == ManifestError::None);
     assert(f.Payloads(admitted) == PayloadError::InitrdFormat);
 }
+void FirmwareSelection() {
+    using namespace brook::bootloader;
+    constexpr auto slots = u"BROOK\\SLOTS.CFG";
+    constexpr auto a = u"BROOK\\SLOTS\\A\\";
+    constexpr auto b = u"BROOK\\SLOTS\\B\\";
+    constexpr auto rescue = u"BROOK\\RECOVERY\\";
+    auto put = [](std::u16string name, const auto& data) {
+        files[std::move(name)] = {data.begin(), data.end()};
+    };
+    Fixture f;
+    const auto install = [&](const std::u16string& folder, PairRole role) {
+        put(folder + u"PAIR.SIG", f.Create(role));
+        put(folder + u"KERNEL.ELF", f.kernel);
+        put(folder + u"INITRD.IMG", f.initrd);
+    };
+    auto config = [&](std::string value) { put(slots, value); };
+    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false) {
+        reads.clear();
+        console.clear();
+        uint8_t* kernel = nullptr;
+        uint8_t* initrd = nullptr;
+        UINTN kernelSize = 0, initrdSize = 0;
+        bool recovery = false;
+        assert(LoadGenericSignedBoot(nullptr, nullptr, forceRecovery, kernel, kernelSize,
+                                     initrd, initrdSize, recovery) == success);
+        if (success) {
+            assert(recovery == expectRecovery && pages == 2);
+            assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
+            FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(kernel), kernelSize);
+            FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(initrd), initrdSize);
+        } else {
+            assert(!kernel && !initrd);
+        }
+        assert(pages == 0);
+    };
+    auto saw = [](const std::u16string& path) {
+        return std::any_of(reads.begin(), reads.end(), [&](const FileRead& read) { return read.path == path; });
+    };
+    install(a, PairRole::Normal);
+    install(b, PairRole::Normal);
+    install(rescue, PairRole::Recovery);
+    config("version=1\nconfirmed=B\ntrial=A\n");
+    boot(false, true);
+    assert(reads.size() == 4 && reads[1].path == std::u16string(b) + u"PAIR.SIG");
+    assert(reads[1].limit == PairManifestBytes && reads[2].limit == f.kernel.size() &&
+           reads[3].limit == f.initrd.size());
+    assert(console.find(u"Trial skipped") != std::u16string::npos);
+
+    config("version=1\nconfirmed=B\nprevious=A\n");
+    files[std::u16string(b) + u"PAIR.SIG"].back() ^= 1;
+    boot(false, true);
+    assert(!saw(std::u16string(b) + u"KERNEL.ELF") && saw(std::u16string(a) + u"KERNEL.ELF"));
+
+    install(b, PairRole::Normal);
+    files[std::u16string(b) + u"INITRD.IMG"][40] ^= 1;
+    boot(false, true);
+    assert(saw(std::u16string(b) + u"INITRD.IMG") && saw(std::u16string(a) + u"INITRD.IMG"));
+
+    boot(true, true, true);
+    assert(!saw(slots) && !saw(std::u16string(a) + u"PAIR.SIG"));
+
+    config("version=1\nconfirmed=B\n");
+    install(b, PairRole::Recovery);
+    boot(false, true, true);
+    assert(!saw(std::u16string(b) + u"KERNEL.ELF"));
+
+    config("version=1\nconfirmed=other\n");
+    boot(false, true, true);
+    assert(console.find(u"BROOK\\SLOTS.CFG:2: invalid value") != std::u16string::npos);
+    files.erase(slots);
+    boot(false, true, true);
+    assert(console.find(u"BROOK\\SLOTS.CFG missing") != std::u16string::npos);
+
+    files.clear();
+    put(u"KERNEL.ELF", f.kernel);
+    put(u"INITRD.IMG", f.initrd);
+    boot(false, false);
+    assert(!saw(u"KERNEL.ELF") && !saw(u"INITRD.IMG"));
+}
 } // namespace
 
 int main() {
     InteropAndRole();
     ManifestRefusals();
     PairRefusals();
+    FirmwareSelection();
     std::puts("signed boot pair: ok");
 }

@@ -1,8 +1,9 @@
 #include "graphics.h"
 #include "console.h"
-#include "config.h"
 #include "mode_selection.h"
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
 #include "loader_breadcrumb_efi.h"
+#endif
 #include "Protocol/GraphicsOutput.h"
 
 namespace brook
@@ -27,7 +28,8 @@ bool HeadlessFramebuffer(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& ou
     return true;
 }
 
-bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFramebuffer)
+bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFramebuffer,
+                  uint32_t requestedWidth, uint32_t requestedHeight)
 {
     EFI_GUID gopGuid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = nullptr;
@@ -35,7 +37,9 @@ bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFrameb
     EFI_STATUS status = bootServices->LocateProtocol(&gopGuid, nullptr, (VOID**)&gop);
     if (EFI_ERROR(status) || gop == nullptr)
     {
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
         BreadcrumbGop(false, 0, 0, 0, false, false, status);
+#endif
         return false;
     }
 
@@ -60,7 +64,7 @@ bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFrameb
 
         if (info->PixelFormat != PixelBltOnly &&
             PreferMode(w,h,bestWidth,bestHeight,
-                       g_bootConfig.displayWidth,g_bootConfig.displayHeight))
+                       requestedWidth,requestedHeight))
         {
             bestMode=mode; bestWidth=w; bestHeight=h;
         }
@@ -73,7 +77,9 @@ bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFrameb
     const EFI_STATUS setStatus = gop->SetMode(gop, bestMode);
     if (EFI_ERROR(setStatus) && !gop->Mode->Info)
     {
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
         BreadcrumbGop(false, 0, 0, maxMode, true, true, setStatus);
+#endif
         return false;
     }
 
@@ -107,8 +113,10 @@ bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFrameb
     outFramebuffer.width        = modeInfo->HorizontalResolution;
     outFramebuffer.height       = modeInfo->VerticalResolution;
     outFramebuffer.stride       = modeInfo->PixelsPerScanLine * 4;
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     BreadcrumbGop(true, modeInfo->HorizontalResolution, modeInfo->VerticalResolution, maxMode, true,
                   EFI_ERROR(setStatus), setStatus);
+#endif
     outFramebuffer.format       = pixelFormat;
     outFramebuffer.bitmask      = bitmask;
 

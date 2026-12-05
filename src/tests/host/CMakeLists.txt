@@ -86,9 +86,16 @@ add_host_test(test_boot_catalog)
 add_host_test(test_install_boot_config)
 target_compile_options(test_install_boot_config PRIVATE -UNDEBUG)
 add_host_test(test_signed_boot_pair
+    "${BROOK_ROOT}/src/bootloader/src/generic_signed_boot.cpp"
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
-target_include_directories(test_signed_boot_pair PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
+target_include_directories(test_signed_boot_pair PRIVATE
+    "${BROOK_ROOT}/src/third_party/monocypher" "${BROOK_ROOT}/src/shared")
+target_include_directories(test_signed_boot_pair SYSTEM PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64")
+# Public test fixture key derived from the deterministic seed in the paired test.
+target_compile_definitions(test_signed_boot_pair PRIVATE
+    BROOK_GENERIC_BOOT_PUBLIC_KEY="03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
 target_compile_options(test_signed_boot_pair PRIVATE -UNDEBUG)
 add_test(NAME test_signed_boot_pair_python COMMAND python3 "${BROOK_ROOT}/scripts/test_signed_boot_pair.py")
 add_host_test(test_recovery_guard)

@@ -94,6 +94,39 @@ target_link_options(bootloader PRIVATE
     "/entry:EfiMain"
 )
 
+# Generic Dell lanes require a standalone release trust pin. The alternate
+# EFI target has no legacy file selectors or raw-payload fallback.
+set(BROOK_GENERIC_BOOT_PUBLIC_KEY "" CACHE STRING "Generic Dell release Ed25519 key (hex)")
+if(NOT BROOK_GENERIC_BOOT_PUBLIC_KEY STREQUAL "")
+    string(LENGTH "${BROOK_GENERIC_BOOT_PUBLIC_KEY}" GENERIC_KEY_LENGTH)
+    if(NOT GENERIC_KEY_LENGTH EQUAL 64 OR
+       BROOK_GENERIC_BOOT_PUBLIC_KEY MATCHES "[^0-9a-f]" OR
+       BROOK_GENERIC_BOOT_PUBLIC_KEY MATCHES "^0+$")
+        message(FATAL_ERROR "Generic boot requires a nonzero 64-digit lowercase hex release public key")
+    endif()
+    if(BROOK_BOOT_COMPRESSION_KEY)
+        message(FATAL_ERROR "Configure generic raw signed pairs separately from legacy compression")
+    endif()
+    get_target_property(GENERIC_SOURCES bootloader SOURCES)
+    list(REMOVE_ITEM GENERIC_SOURCES src/config.cpp src/update_slots.cpp src/stick_sets.cpp
+        src/boot_catalog_load.cpp src/boot_payload.cpp src/loader_breadcrumb.cpp
+        src/recovery_firmware_reader.cpp src/recovery_firmware_discovery.cpp)
+    set(GENERIC_CRYPTO "${BROOK_ROOT}/src/third_party/monocypher")
+    add_executable(bootloader_generic_dell ${GENERIC_SOURCES} src/generic_signed_boot.cpp
+        "${GENERIC_CRYPTO}/monocypher.c" "${GENERIC_CRYPTO}/monocypher-ed25519.c")
+    target_include_directories(bootloader_generic_dell PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}" ${UEFI_INCLUDE_DIRS} ${SHARED_INCLUDE_DIRS} "${GENERIC_CRYPTO}" src)
+    target_compile_options(bootloader_generic_dell PRIVATE
+        -Wall -Wextra -Werror -Wshadow -Wno-unused-parameter -mno-stack-arg-probe)
+    if(DEFINED ENV{BROOK_CLANG_RESOURCE_DIR})
+        target_compile_options(bootloader_generic_dell PRIVATE "-resource-dir=$ENV{BROOK_CLANG_RESOURCE_DIR}")
+    endif()
+    target_compile_definitions(bootloader_generic_dell PRIVATE
+        BROOK_GENERIC_BOOT_PUBLIC_KEY="${BROOK_GENERIC_BOOT_PUBLIC_KEY}")
+    target_link_options(bootloader_generic_dell PRIVATE "/entry:EfiMain")
+    set_target_properties(bootloader_generic_dell PROPERTIES OUTPUT_NAME "BROOKGEN" SUFFIX ".efi")
+endif()
+
 # Separate one-time diagnostic: does not alter the regular or guarded target.
 option(BROOK_BUILD_BOOT_INVENTORY "Build a boot-variable inventory loader" OFF)
 if(BROOK_BUILD_BOOT_INVENTORY)

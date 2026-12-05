@@ -2,18 +2,22 @@
 #include "console.h"
 #include "boot_splash.h"
 #include "brook_boot_logo_data.h"
-#include "config.h"
 #include "graphics.h"
-#include "loader_breadcrumb_efi.h"
 #include "memory.h"
 #include "firmware_runtime_cache.h"
 #include "acpi.h"
 #include "elf_loader.h"
+#if defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
+#include "generic_signed_boot.h"
+#else
 #include "boot_payload.h"
+#include "config.h"
 #include "fs.h"
 #include "update_slots.h"
 #include "stick_sets.h"
 #include "boot_catalog_load.h"
+#include "loader_breadcrumb_efi.h"
+#endif
 #include "paging.h"
 #include "boot_protocol/boot_protocol.h"
 #if defined(BROOK_EFI_BOOT_INVENTORY)
@@ -64,8 +68,15 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     // breadcrumb before any console or display call: a hung boot that never reaches it
     // hung in firmware POST. Breadcrumbs and the headless fallback are RTX stick-set
     // behaviour (STICK_SETS=1); other images keep the previous loader behaviour.
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     LoadConfig(imageHandle, systemTable->BootServices);
     if (g_bootConfig.stickSets) BreadcrumbEntry(imageHandle, systemTable->BootServices);
+    const bool debugText = g_bootConfig.debugText;
+    const uint32_t requestedWidth = g_bootConfig.displayWidth, requestedHeight = g_bootConfig.displayHeight;
+#else
+    constexpr bool debugText = false;
+    constexpr uint32_t requestedWidth = 0, requestedHeight = 0;
+#endif
     ConsoleInit(systemTable->ConOut);
     ConsoleSetQuiet(true);
 #if defined(BROOK_EFI_BOOT_INVENTORY)
@@ -73,20 +84,28 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
 #endif
 
     // --- Config (loaded above) ---
-    ConsoleSetQuiet(!g_bootConfig.debugText);
+    ConsoleSetQuiet(!debugText);
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     ConsolePrintLine(u"Brook UEFI: configuration loaded");
+#endif
 
     // --- Graphics ---
     brook::Framebuffer framebuffer{};
-    if (!GraphicsInit(systemTable->BootServices, framebuffer))
+    if (!GraphicsInit(systemTable->BootServices, framebuffer, requestedWidth, requestedHeight))
     {
         // No display attached (e.g. the KVM is on another machine): the firmware publishes
         // no GOP. Boot headless on a reserved RAM surface instead of halting; the kernel
         // sees BootTimingHeadless and leaves the display engine alone.
+#if defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
+        if (!HeadlessFramebuffer(systemTable->BootServices, framebuffer))
+            Halt(EFI_UNSUPPORTED, u"No GOP framebuffer available");
+        timing.flags |= brook::BootTimingHeadless;
+#else
         if (!g_bootConfig.stickSets || !HeadlessFramebuffer(systemTable->BootServices, framebuffer))
             Halt(EFI_UNSUPPORTED, u"No GOP framebuffer available");
         timing.flags |= brook::BootTimingHeadless;
         BreadcrumbHeadless(framebuffer.width, framebuffer.height);
+#endif
     }
     auto splash=[&](unsigned percent,bool full=false){
         brook::DrawBootSplash(reinterpret_cast<uint32_t*>(framebuffer.physicalBase),
@@ -112,7 +131,14 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     uint8_t* initrdData = nullptr;
     UINTN initrdFileSize = 0;
     bool recoveryRequested = false;
+#if defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
+    constexpr uint32_t waitMs = 4000;
+    constexpr bool featureSafePrompt = false;
+#else
     bool featureSafe = false;
+    const bool featureSafePrompt = g_bootConfig.stickSets;
+    const uint32_t waitMs = g_bootConfig.recoveryMenu ? g_bootConfig.recoveryMenuMs : 0;
+#endif
 #if defined(BROOK_RECOVERY_GUARD_REQUIRED)
     // This build variant always checks before considering any normal A/B or
     // legacy payload, regardless of BROOK.CFG. A failed check can only enter
@@ -123,17 +149,15 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
 #endif
     if (guardDenied) recoveryRequested = true;
 #endif
-    if (!recoveryRequested && g_bootConfig.recoveryMenu && systemTable->ConIn &&
-        g_bootConfig.recoveryMenuMs) {
-        const uint32_t waitMs = g_bootConfig.recoveryMenuMs;
+    if (!recoveryRequested && systemTable->ConIn && waitMs) {
         timing.waitConfiguredMs = waitMs;
         ConsoleSetQuiet(false);
-        ConsolePrint(g_bootConfig.stickSets
+        ConsolePrint(featureSafePrompt
             ? u"Press F5 for recovery or F8 for feature safe mode; boot continues in "
             : u"Press F5 for Brook recovery; normal boot continues in ");
         PrintSeconds(waitMs);
         ConsolePrintLine(u" s.");
-        ConsoleSetQuiet(!g_bootConfig.debugText);
+        ConsoleSetQuiet(!debugText);
         timing.waitStartTsc = ReadTsc();
         // Poll in 10 ms steps so short waits stay close to the configured length.
         for (uint32_t elapsed = 0; elapsed < waitMs; elapsed += 10) {
@@ -146,14 +170,25 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             if (!EFI_ERROR(status) && key.ScanCode==SCAN_F5) {
                 recoveryRequested=true;timing.flags|=brook::BootTimingWaitKey;break;
             }
-            if (!EFI_ERROR(status) && g_bootConfig.stickSets && key.ScanCode==SCAN_F8) {
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
+            if (!EFI_ERROR(status) && featureSafePrompt && key.ScanCode==SCAN_F8) {
                 featureSafe=true;break;
             }
+#endif
             systemTable->BootServices->Stall(10000);
         }
         timing.waitEndTsc = ReadTsc();
         timing.flags |= brook::BootTimingWaitRan;
     }
+#if defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
+    bool recoveryLoaded = false;
+    ConsoleSetQuiet(false);
+    if (!LoadGenericSignedBoot(imageHandle, systemTable->BootServices, recoveryRequested, kernelData,
+                               kernelFileSize, initrdData, initrdFileSize, recoveryLoaded))
+        Halt(EFI_SECURITY_VIOLATION, u"No signed Brook pair verified; use a signed recovery USB.");
+    if (recoveryLoaded) timing.flags |= brook::BootTimingRecovery;
+    ConsoleSetQuiet(!debugText);
+#else
     bool updatePair = false;
     bool slotHealthRecovery = false;
     brook::BootGuardSlot selectedSlot{};
@@ -184,7 +219,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             ConsolePrint(u" slot ");
             ConsolePrintDec(selectedSlot.slot);
             ConsolePrintLine(u" verified");
-            ConsoleSetQuiet(!g_bootConfig.debugText);
+            ConsoleSetQuiet(!debugText);
         }
     }
     brook::BootStick bootStick{};
@@ -211,7 +246,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         } else {
             Halt(EFI_SECURITY_VIOLATION, u"No verified pair in the boot catalog");
         }
-        ConsoleSetQuiet(!g_bootConfig.debugText);
+        ConsoleSetQuiet(!debugText);
     }
     if (recoveryRequested) {
         ConsoleSetQuiet(false);
@@ -219,7 +254,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         if (guardDenied) ConsolePrintLine(u"Recovery required; normal boot blocked.");
 #endif
         ConsolePrintLine(u"Recovery selected; verifying payload.");
-        ConsoleSetQuiet(!g_bootConfig.debugText);
+        ConsoleSetQuiet(!debugText);
     }
 #if defined(BROOK_GUARD_ALTERNATE_RECOVERY)
     if (recoveryRequested) updatePair = LoadAlternateRecoveryPair(imageHandle,
@@ -231,7 +266,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         timing.flags |= brook::BootTimingRecovery;
         ConsoleSetQuiet(false);
         ConsolePrintLine(u"Brook SSD recovery payload verified");
-        ConsoleSetQuiet(!g_bootConfig.debugText);
+        ConsoleSetQuiet(!debugText);
     }
     if (recoveryRequested && !updatePair) {
         ConsoleSetQuiet(false);
@@ -244,7 +279,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             ConsolePrint(u" slot ");
             ConsolePrintDec(selectedSlot.slot);
             ConsolePrintLine(u" verified; SSD recovery unavailable.");
-            ConsoleSetQuiet(!g_bootConfig.debugText);
+            ConsoleSetQuiet(!debugText);
         } else {
             Halt(EFI_NOT_FOUND, u"Recovery payload invalid or missing; use a recovery USB.");
         }
@@ -261,6 +296,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     {
         Halt(EFI_NOT_FOUND, u"Kernel not found");
     }
+#endif
     splash(3);
 
     EFI_PHYSICAL_ADDRESS kernelPhysBase = 0;
@@ -276,7 +312,8 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     FreePages(systemTable->BootServices,
         reinterpret_cast<EFI_PHYSICAL_ADDRESS>(kernelData), kernelFileSize);
 
-    // --- Load initrd (optional) ---
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
+    // --- Load initrd (optional in the legacy loader) ---
     if (!updatePair) {
         initrdData = ReadFile(imageHandle, systemTable->BootServices, u"INITRD.IMG", &initrdFileSize);
         if (BootCompressed(initrdData, initrdFileSize) &&
@@ -285,6 +322,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
                                 BootPayloadKind::Initrd, BROOK_UPDATE_INITRD_MAX)))
             Halt(EFI_SECURITY_VIOLATION, u"Compressed initrd verification failed");
     }
+#endif
     if (initrdData != nullptr)
     {
         ConsolePrintLine(u"Initrd loaded");
@@ -296,6 +334,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
 
     // Kept in loader data so optional blobs do not enlarge the firmware stack.
     static brook::BootProtocol bootProtocol{};
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     if (stickSet && !recoveryRequested) {
         if (!(timing.flags & brook::BootTimingWaitRan) && systemTable->ConIn) {
             EFI_INPUT_KEY key{};
@@ -307,6 +346,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     }
 
     BreadcrumbKernel();   // last loader write; boot services end below
+#endif
     // --- Allocate page table memory (must be before ExitBootServices) ---
     // Pass kernelPhysPages so AllocatePageTables can size the kernel PT pool.
     // It also scans the UEFI memory map internally to size the identity map.
@@ -371,6 +411,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     bootProtocol.efiRuntimeMtrrFingerprint = firmwareRuntimeCache.mtrr;
     bootProtocol.efiRuntimeMtrrValid = firmwareRuntimeCache.mtrr ? 1 : 0;
     timing.flags |= brook::BootTimingValid;
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     if (selectedSlot.generation) {
         timing.flags |= brook::BootTimingGuardSlot;
         bootProtocol.guardSlot = selectedSlot;
@@ -385,6 +426,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         timing.flags |= brook::BootTimingCatalog;
         bootProtocol.bootCatalog = selectedCatalog;
     }
+#endif
     timing.kernelJumpTsc = ReadTsc();
     bootProtocol.timing = timing;
     bootProtocol.extensions = brook::BootExtensionTimingMagic;
