@@ -1,4 +1,5 @@
 #include "generic_data_check.h"
+#include "generic_startup.h"
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_logo.h"
 #include "device_storage_policy.h"
@@ -139,6 +140,7 @@ void Work(void*) {
     }
     KLog("generic-storage: checked /nix ready read-only");
     BootLogoStatus(92, "Data checked read-only");
+    GenericStartupAfterCheckedStore();
 }
 }
 

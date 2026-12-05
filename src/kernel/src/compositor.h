@@ -26,6 +26,7 @@ void CompositorRetireVfb(CompositorVfbAllocation* item);
 // Initialise the compositor (caches physical FB info).
 // Must be called after TtyInit().
 void CompositorInit();
+bool CompositorInitCheckedStore();
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
 uint64_t CompositorDesktopPresentCount();
 void CompositorRecordDesktopPresent();

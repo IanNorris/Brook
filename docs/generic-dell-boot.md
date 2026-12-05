@@ -217,3 +217,30 @@ retires a rejected mount. The pilot starts no desktop services from it and
 does not bind the persistent home. The host fixtures verify admission and
 refusal. A disposable generic boot still needs to verify the packaged checker,
 normal mount and rejected-disk paths together.
+
+### Generic boot startup phases
+
+The signed capsule may contain `ETC/EARLY-NETWORK` with exactly the bytes
+`1\n`. The kernel reads it as `/etc/early-network` before loading modules.
+An exact marker and usable explicit v3 operators allow full early xHCI and
+the optional early NIC modules. Default Recovery uses the NIC-free
+`/drivers/XHCI.MOD` when the marker is absent. A malformed marker, or an
+early-network Recovery capsule without usable operators, leaves xHCI off
+in Recovery. It cannot load the same path as a fallback because that path
+could contain the full driver. The installer verifies agreement between
+the signed capsule marker and the outer signed profile.
+
+Default normal boot loads input without xHCI and selects the scheduler
+from the validated EFI handoff. The kernel logs a missing configured
+scheduler and keeps the built-in policy. After the checker admits
+read-only `/nix`, the normal startup worker makes one attempt to load
+`/nix/boot/drivers/XHCI.MOD`. An early xHCI attempt precludes a late load,
+even if initialization failed. The late path starts the existing network
+poller and runtime DHCP service when a NIC registers.
+
+The normal checker runs with GOP ownership. After it succeeds, the
+compositor copies and claims the boot framebuffer using the TTY reader
+gate, then starts its thread. If a reader has not drained or the original
+geometry changed, the worker retains GOP. Recovery and failed checks do
+not start the compositor. Desktop services and writable mount admission
+remain separate.

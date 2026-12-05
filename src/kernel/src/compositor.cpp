@@ -1340,7 +1340,7 @@ static void PublishFramebufferDims(uint32_t width, uint32_t height)
 static void CompositorRegisterOutputs();
 static void CompositorSyncPointerOutputs();
 
-void CompositorInit()
+static bool CompositorInitFramebuffer(bool checkedStore)
 {
     // Get the physical framebuffer address so we can map the real MMIO,
     // not the backbuffer that TtyGetFramebuffer() might return if a
@@ -1350,22 +1350,32 @@ void CompositorInit()
     if (!TtyGetFramebufferPhys(&fbPhysBase, &w, &h, &strideBytes))
     {
         SerialPuts("COMPOSITOR: no framebuffer available\n");
-        return;
+        return false;
     }
 
-    g_physFb       = TtyGetFramebufferMmio();
-    g_physFbWidth  = g_deskWidth  = w;
-    g_physFbHeight = g_deskHeight = h;
-    g_physFbStride = strideBytes / 4; // convert byte stride to pixel stride
-    PublishFramebufferDims(w, h);
-
-    // Allocate a cached-RAM backbuffer for double-buffering.
-    g_backBufStride = g_physFbStride;
-    uint64_t bbSizeBytes = static_cast<uint64_t>(g_backBufStride) * h * 4;
-    uint64_t bbPages = (bbSizeBytes + 4095) / 4096;
+    auto* mmio = TtyGetFramebufferMmio();
+    const uint32_t stride = strideBytes / 4;
+    const uint64_t bbSizeBytes = uint64_t(stride) * h * 4;
+    const uint64_t bbPages = (bbSizeBytes + 4095) / 4096;
     VirtualAddress bbAddr{};
+    if (checkedStore && (!mmio || !w || !h || stride < w || g_managedBackBufferPages))
+        return false;
     if (!g_managedBackBufferPages)
         bbAddr = VmmAllocPages(bbPages, VMM_WRITABLE, MemTag::Device, 0);
+    if (checkedStore) {
+        if (!bbAddr)
+            return false;
+        if (!TtyTryAdoptBootBackbuffer(reinterpret_cast<uint32_t*>(bbAddr.raw()), fbPhysBase, w, h, stride)) {
+            VmmFreePages(bbAddr, bbPages);
+            return false;
+        }
+    }
+
+    g_physFb = mmio;
+    g_physFbWidth = g_deskWidth = w;
+    g_physFbHeight = g_deskHeight = h;
+    g_physFbStride = g_backBufStride = stride;
+    PublishFramebufferDims(w, h);
     if (g_managedBackBufferPages) {
         SerialPrintf("COMPOSITOR: adopting managed backbuffer at 0x%lx\n",
                      reinterpret_cast<uint64_t>(g_backBuffer));
@@ -1373,22 +1383,16 @@ void CompositorInit()
     else if (bbAddr)
     {
         g_backBuffer = reinterpret_cast<uint32_t*>(bbAddr.raw());
-        // Copy current MMIO framebuffer content (boot logo, TTY text) into the
-        // backbuffer so the compositor preserves existing screen content.
-        for (uint32_t y = 0; y < h; ++y)
-        {
-            __builtin_memcpy(
-                g_backBuffer + y * g_backBufStride,
-                const_cast<uint32_t*>(g_physFb + y * g_physFbStride),
-                w * 4);
+        if (!checkedStore) {
+            // BSP startup preserves the current boot logo in the backbuffer.
+            for (uint32_t y = 0; y < h; ++y) {
+                __builtin_memcpy(g_backBuffer + y * g_backBufStride,
+                                 const_cast<uint32_t*>(g_physFb + y * g_physFbStride), w * 4);
+            }
+            TtyRedirectToBackbuffer(g_backBuffer);
         }
         SerialPrintf("COMPOSITOR: backbuffer %lu KB at 0x%lx\n",
                      bbSizeBytes / 1024, bbAddr.raw());
-
-        // Redirect the TTY to render into the backbuffer instead of MMIO.
-        // This ensures TTY text (clock, shell) appears in the compositor's
-        // buffer and isn't overwritten on each frame flip.
-        TtyRedirectToBackbuffer(g_backBuffer);
     }
     else
     {
@@ -1523,7 +1527,12 @@ void CompositorInit()
         g_gpuMouseDemoX = mx; g_gpuMouseDemoY = my; g_gpuMouseDemo = true;
         SerialPrintf("COMPOSITOR: GPU cursor warp demo enabled (opt/gpumouse=%d,%d)\n", mx, my);
     }
+    return true;
 }
+
+void CompositorInit() { (void)CompositorInitFramebuffer(false); }
+
+bool CompositorInitCheckedStore() { return CompositorInitFramebuffer(true); }
 
 void CompositorGetPhysDims(uint32_t* w, uint32_t* h)
 {

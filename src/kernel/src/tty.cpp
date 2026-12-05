@@ -793,6 +793,26 @@ void TtyRemap(uint64_t newPhysBase, uint32_t w, uint32_t h, uint32_t stridePixel
                  w, h, newPhysBase, fbVirt);
 }
 
+bool TtyTryAdoptBootBackbuffer(uint32_t* backbuffer, uint64_t physical, uint32_t width,
+                              uint32_t height, uint32_t stridePixels)
+{
+    if (!backbuffer || !g_framebufferGate.TryClose())
+        return false;
+    const bool sameGop = g_framebufferGate.Drained() && !g_framebufferGate.IsManaged() &&
+        g_fbMMIO && g_fbPixels == g_fbMMIO && g_fbPhysBase == physical &&
+        g_fbWidth == width && g_fbHeight == height && g_fbStride == stridePixels;
+    if (sameGop) {
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint64_t row = uint64_t(y) * stridePixels;
+            __builtin_memcpy(backbuffer + row, const_cast<uint32_t*>(g_fbMMIO + row), size_t(width) * 4);
+        }
+        g_fbPixels = backbuffer;
+        g_ttyUsingBackbuffer = true;
+    }
+    g_framebufferGate.Open();
+    return sameGop;
+}
+
 void TtyRedirectToBackbuffer(uint32_t* backbuffer)
 {
     TtyFramebufferUser user(TtyFramebufferGate::Access::Legacy);

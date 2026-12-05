@@ -95,5 +95,9 @@ extern "C" void TtyRemap(uint64_t newPhysBase, uint32_t w, uint32_t h,
 // instead of the MMIO framebuffer, eliminating the double-write problem.
 // Pass nullptr to revert to the MMIO framebuffer.
 void TtyRedirectToBackbuffer(uint32_t* backbuffer);
+// Once-only late boot handoff from the unchanged GOP target. Failure leaves
+// the live framebuffer untouched, including when a reader still uses it.
+bool TtyTryAdoptBootBackbuffer(uint32_t* backbuffer, uint64_t physical, uint32_t width,
+                              uint32_t height, uint32_t stridePixels);
 
 } // namespace brook

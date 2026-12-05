@@ -86,6 +86,16 @@ add_host_test(test_boot_catalog)
 add_host_test(test_install_boot_config)
 target_compile_options(test_install_boot_config PRIVATE -UNDEBUG)
 add_host_test(test_install_volume_resolver)
+add_executable(test_generic_startup "${BROOK_ROOT}/src/tests/test_generic_startup/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/generic_startup.cpp")
+target_compile_options(test_generic_startup PRIVATE -Wall -Wextra -Werror -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL
+    "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_include_directories(test_generic_startup PRIVATE "${BROOK_ROOT}/src/shared")
+foreach(mode default early keyless recovery recovery-invalid recovery-early recovery-keyless
+             failed-early degraded headless)
+    add_test(NAME test_generic_startup_${mode} COMMAND test_generic_startup ${mode})
+endforeach()
 add_host_test(test_generic_storage_boot)
 target_include_directories(test_generic_storage_boot PRIVATE "${BROOK_ROOT}/src/shared")
 target_compile_options(test_install_volume_resolver PRIVATE -UNDEBUG)

@@ -62,6 +62,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "device_storage_policy.h"
 #include "generic_storage_boot.h"
 #include "generic_data_check.h"
+#include "generic_startup.h"
 #endif
 #include "ahci_readonly.h"
 #include "ramdisk.h"
@@ -700,14 +701,14 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::BootInstallStorage genericStorage{};
     const bool genericHasStorage = brook::BootTimingHandoffInstallStorage(&genericStorage);
     const bool genericRecovery = brook::BootTimingHandoffFlags() & brook::BootTimingRecovery;
+    brook::BootInstallPolicy genericPolicy{};
+    const bool genericHasPolicy = !genericRecovery && brook::BootTimingHandoffInstallPolicy(&genericPolicy);
     if (genericRecovery) {
         brook::BootInstallRecoveryLog logPolicy{};
         const bool haveLogPolicy = brook::BootTimingHandoffInstallRecoveryLog(&logPolicy);
         brook::DebugBridgeV3InitializeRecovery(haveLogPolicy ? &logPolicy : nullptr);
     } else {
-        brook::BootInstallPolicy bridgePolicy{};
-        const bool haveBridgePolicy = brook::BootTimingHandoffInstallPolicy(&bridgePolicy);
-        brook::DebugBridgeV3Initialize(haveBridgePolicy ? &bridgePolicy : nullptr);
+        brook::DebugBridgeV3Initialize(genericHasPolicy ? &genericPolicy : nullptr);
     }
 #elif defined(BROOK_BRIDGE_V3)
     brook::DebugBridgeV3Initialize();
@@ -1087,13 +1088,17 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
     brook::KLog("BOOT stage: early modules begin");
+#if defined(BROOK_GENERIC_INSTALL)
+    brook::GenericStartupLoadEarly(genericRecovery, genericHasPolicy ? &genericPolicy : nullptr);
+#else
     brook::ModuleDiscoverAndLoad("/drivers");
+#endif
     brook::KLog("BOOT stage: early modules complete");
 
     // Phase 2: load late modules from /boot/drivers (virtio disk).
     //   ps2_kbd.mod and virtio_blk.mod live here.
     brook::SerialPuts("module: Phase 2 — loading from /boot/drivers (virtio)\n");
-#if !defined(BROOK_SSD_GUARD_CHECK)
+#if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
     brook::ModuleDiscoverAndLoad("/boot/drivers");
 #endif
     brook::SerialPuts("module: Phase 2 — done\n");
@@ -1299,6 +1304,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         uint64_t stepStart = brook::ApicTickCount();
         brook::SchedulerInit();
         brook::BootModuleReadPreviousFailure();
+#if defined(BROOK_GENERIC_INSTALL)
+        brook::GenericStartupApplyScheduler();
+#else
         // Opted-in RTX media select the policy before queuing desktop services.
         // This also covers the recovery console when the USB profile cannot mount.
         brook::VnodeStat schedulerDefault{};
@@ -1312,15 +1320,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             brook::KPrintf("SCHED: boot policy requested=%s active=%s\n",
                           requested, brook::SchedulerPolicyName());
         }
-#if !defined(BROOK_GENERIC_INSTALL)
         brook::DeviceDiscoveryStart();
 #endif
         BootStepTime("SchedulerInit", stepStart);
-#if defined(BROOK_GENERIC_INSTALL)
-        if (!genericRecovery)
-#endif
-            brook::CompositorInit();
+#if !defined(BROOK_GENERIC_INSTALL)
+        brook::CompositorInit();
         BootStepTime("CompositorInit", stepStart);
+#endif
         brook::LifecycleChannelStart();
 #ifdef BROOK_DELL_ACPI_MONITOR
         brook::DellAcpiMonitorConfigure();
@@ -1398,9 +1404,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
         // Constrain TTY to a status bar at the bottom of the screen so boot
         // script output doesn't overwrite the compositor area.
-#if defined(BROOK_GENERIC_INSTALL)
-        if (!genericRecovery)
-#endif
+#if !defined(BROOK_GENERIC_INSTALL)
         {
             constexpr uint32_t STATUS_BAR_LINES = 6;
             uint32_t barH = STATUS_BAR_LINES * brook::TtyLineHeight();
@@ -1409,6 +1413,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             if (fbH > barH)
                 brook::TtySetRegion(0, fbH - barH, fbW, barH);
         }
+#endif
 
         // Start the async serial/TTY writer thread.
         brook::SerialWriterInit();
@@ -1441,10 +1446,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
 
         // Start the compositor kernel thread (blits VFBs to physical FB).
-#if defined(BROOK_GENERIC_INSTALL)
-        if (!genericRecovery)
+#if !defined(BROOK_GENERIC_INSTALL)
+        brook::CompositorStartThread();
 #endif
-            brook::CompositorStartThread();
 
         // Start the audio mixer drain thread.
         brook::AudioMixerThreadStart();
