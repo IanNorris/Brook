@@ -218,6 +218,45 @@ does not bind the persistent home. The host fixtures verify admission and
 refusal. A disposable generic boot still needs to verify the packaged checker,
 normal mount and rejected-disk paths together.
 
+### Clean-check fast path after writable storage
+
+Keep the pinned `e2fsck -f -n` path until the generic normal writer can
+produce durable clean-shutdown evidence. The existing clean superblock bit
+and the generic EFI trial attempt journal cannot supply that evidence.
+Sparsely seeded media can have a clean header and stale inode tables. A
+fresh installation with no receipt takes the full check.
+
+Use an installer-provisioned, fixed two-bank local record on the anchored
+ESP. Reuse the guard journal's write, flush and readback ordering. Store the
+ESP anchor, data PARTUUID, extent, ext2 UUID and geometry, the verified
+selected pair digest and slot, the actual trial ID when present, and the
+digest of the read-back clean primary superblock. The loader supplies the
+identity of the pair it actually selected after any trial fallback. Blank
+or invalid banks and pending or mismatched trials fall back to a full check.
+The local record grants no write or signature authority. Existing editable
+`BROOK.CFG` stays independent.
+
+Invalidate the clean receipt durably before admitting the next writable
+session or a checked repair. The normal final-sync owner publishes the
+next clean receipt only after application drain, VFS sync, the ext2 clean
+write, its device flush and a matching raw readback. A failed or torn
+publication cannot establish a clean boot. Recovery, reinstall and any
+supported maintenance writer invalidate the old receipt before changing
+the data partition. The first receipt is produced by a successful full
+check followed by an orderly writable shutdown.
+
+Carry the last successful full-check wall time and the count of writable
+sessions since it in that same receipt. A forced read-only check can
+produce these values but cannot persist ext2 counters itself. Increment
+the count for every admitted writable session and reset it only after a
+successful full check. Apply the stricter of the configured internal
+caps and any enabled ext2 maximum-mount/check-interval fields. Unavailable
+or backwards wall time, invalid counters, an elapsed interval, mount
+limit, explicit maintenance or Recovery request all take the full check.
+Use the matching pinned checker with `-n` alone only when all evidence
+agrees and a full check is not due. In either path, reap the checker and
+confirm a fresh matching clean superblock before opening the mount gate.
+
 ### Generic boot startup phases
 
 The signed capsule may contain `ETC/EARLY-NETWORK` with exactly the bytes
