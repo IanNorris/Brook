@@ -73,6 +73,16 @@ add_driver_module(xhci
     EXTRA_FLAGS "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mfpmath="
 )
 
+# The generic default INITRD stages this alternative as XHCI.MOD. Both
+# variants have the same module identity and own the same controllers.
+if(BROOK_GENERIC_INSTALL)
+    add_driver_module(xhci_bootstrap
+        "${BROOK_ROOT}/src/drivers/xhci/xhci_mod.cpp"
+        EXTRA_FLAGS "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mfpmath="
+            "-DBROOK_XHCI_BOOTSTRAP_NO_NETWORK=1"
+    )
+endif()
+
 # ---- lwext4 filesystem module ----
 # Pure-C lwext4 library + C OSAL shim, compiled as a kernel module.
 # The shim include dir provides stdio.h/stdlib.h/errno.h/inttypes.h stubs.

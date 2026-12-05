@@ -20,11 +20,13 @@
 #include "usb_scsi_unmap.h"
 #include "usb_uas.h"
 #include "usb_system.h"
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 #include "usb_ecm_descriptors.h"
 #include "usb_ecm_rx_credits.h"
 #include "usb_ecm_tx_slots.h"
 #include "usb_ecm_trb_ring.h"
 #include "net.h"
+#endif
 #include "xhci_ownership.h"
 #include "xhci_controller_reset.h"
 #include "usb_boot_health.h"
@@ -123,16 +125,18 @@ MODULE_IMPORT_SYMBOL(PmmFreePage);
 MODULE_IMPORT_SYMBOL(KMutexLock);
 MODULE_IMPORT_SYMBOL(KMutexUnlock);
 MODULE_IMPORT_SYMBOL(KMutexTryLock);
-MODULE_IMPORT_SYMBOL(NetEarlyBootPolling);
 MODULE_IMPORT_SYMBOL(VfsOpen);
 MODULE_IMPORT_SYMBOL(VfsClose);
 MODULE_IMPORT_SYMBOL(DeviceRegister);
 MODULE_IMPORT_SYMBOL(StorageIoAccount);
 MODULE_IMPORT_SYMBOL(ApicSendEoi);
 MODULE_IMPORT_SYMBOL(ApicTickCount);
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+MODULE_IMPORT_SYMBOL(NetEarlyBootPolling);
 MODULE_IMPORT_SYMBOL(NetRegisterIf);
 MODULE_IMPORT_SYMBOL(NetReceive);
 MODULE_IMPORT_SYMBOL(NetWakePollThread);
+#endif
 
 using namespace brook;
 
@@ -1049,7 +1053,9 @@ static uint32_t XhciSlotSpeed(uint32_t speed)
 // Per-device state
 // ---------------------------------------------------------------------------
 
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 struct UsbEcmState;
+#endif
 struct XhciUasRing { Trb* ring;uint64_t phys;uint32_t enqueue;bool cycle; };
 struct XhciUas {
     UsbUasConfig config;
@@ -1110,8 +1116,10 @@ struct XhciDevice {
     uint32_t fidoIdentity;
     uint64_t fidoTxStarted;
     bool fidoTxPending;
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     UsbEcmConfiguration ecm;
     UsbEcmState* network;
+#endif
     uint32_t slotId;
     uint32_t portNum;       // 1-based
     uint32_t portSpeed;     // PORTSC speed field value
@@ -1140,16 +1148,18 @@ struct XhciDevice {
     uint8_t  ifaceClass;
     uint8_t  ifaceSubClass;
     uint8_t  ifaceProtocol;
-    uint8_t  interruptEpAddr;   // interrupt IN endpoint address
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+    uint8_t  interruptEpAddr;   // ECM notification endpoint address
     uint16_t interruptMaxPacket;
     uint8_t  interruptInterval;
 
-    // Interrupt IN transfer ring (for HID polling)
+    // ECM notification transfer ring
     Trb*     intRing;
     uint64_t intRingPhys;
     uint32_t intEnqueue;
     bool     intCycle;
     uint32_t intDci;            // device context index for interrupt EP
+#endif
 
     // Bulk endpoints (for mass storage)
     uint8_t  bulkInAddr;        // bulk IN endpoint address
@@ -1212,11 +1222,12 @@ struct XhciDevice {
 static bool XhciUasFixture(const XhciDevice& dev) {
     return g_storageUasFixture && dev.vendorId==0x46f4 && dev.productId==3;
 }
+static_assert(sizeof(Trb)==16);
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 static constexpr unsigned ECM_RX_PACKETS=UsbEcmRxCredits::Capacity;
 static constexpr unsigned ECM_RX_SLOTS=UsbEcmRxCredits::Slots;
 static constexpr unsigned ECM_RX_BYTES=UsbEcmRxCredits::BufferBytes;
 static_assert(ECM_RX_SLOTS < XFER_RING_SIZE-1 && XFER_RING_SIZE==UsbEcmRxCredits::RingEntries);
-static_assert(sizeof(Trb)==16);
 static constexpr unsigned ECM_TX_SLOTS=UsbEcmTxSlots::Capacity;
 static_assert(ECM_TX_SLOTS*2 < XFER_RING_SIZE-1, "ECM frames and ZLPs must fit the transfer ring");
 struct UsbEcmState {
@@ -1239,6 +1250,7 @@ struct UsbEcmState {
 static bool g_networkProbe=false;
 static bool XhciEcmCompletion(XhciDevice&,const Trb&);
 static bool XhciInitEcm(XhciController&,XhciDevice&);
+#endif
 
 static XhciDevice g_devices[MAX_DEVICES];
 static uint32_t   g_deviceCount = 0;
@@ -1647,6 +1659,7 @@ static bool XhciConfigureDevice(XhciController& ctrl, XhciDevice& dev)
     auto* buf = dev.scratch;
     const uint64_t bufPhys = dev.scratchPhys;
 
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     // ECM may be an alternate configuration (Realtek config 2; QEMU's
     // config value 1 is also its second descriptor). Never select by index.
     for(unsigned index=0;index<dev.numConfigurations && index<8;++index){
@@ -1671,6 +1684,7 @@ static bool XhciConfigureDevice(XhciController& ctrl, XhciDevice& dev)
             ecm.value,ecm.control,ecm.data,ecm.alternate,ecm.inBurst,ecm.outBurst);
         return true;
     }
+#endif
 
     UsbSetupPacket setup = {};
     setup.bmRequestType = 0x80;
@@ -1876,6 +1890,7 @@ static bool XhciConfigureInterrupt(XhciController& ctrl, XhciDevice& dev, uint8_
     return true;
 }
 
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 // ECM notification endpoint (generic per-device interrupt ring).
 static bool XhciConfigureInterruptEndpoint(XhciController& ctrl, XhciDevice& dev)
 {
@@ -1887,6 +1902,7 @@ static bool XhciConfigureInterruptEndpoint(XhciController& ctrl, XhciDevice& dev
                               dev.interruptInterval, dev.intRing, dev.intRingPhys,
                               dev.intEnqueue, dev.intCycle, dev.intDci);
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Phase 6: Select HID protocol
@@ -1910,9 +1926,10 @@ static bool XhciSetHidProtocol(XhciController& ctrl, XhciDevice& dev, uint8_t if
 }
 
 // ---------------------------------------------------------------------------
-// Phase 6: Queue interrupt IN transfer for keyboard polling
+// Queue a CDC-ECM notification transfer
 // ---------------------------------------------------------------------------
 
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 static bool XhciQueueInterruptIn(XhciController& ctrl, XhciDevice& dev,
                                   void* buf, uint64_t bufPhys, uint32_t len)
 {
@@ -1938,6 +1955,7 @@ static bool XhciQueueInterruptIn(XhciController& ctrl, XhciDevice& dev,
     XhciRingDoorbell(ctrl, dev.slotId, dev.intDci);
     return true;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // HID boot keyboard report → scancode translation
@@ -2078,7 +2096,7 @@ static bool XhciInputCompletion(XhciDevice& dev, XhciHidFn& fn, const Trb& event
     return true;
 }
 
-static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
+static void XhciDrainController(XhciController& ctrl,[[maybe_unused]] bool& wakeNetwork)
 {
     const auto saved=IrqSpinLockAcquire(&g_eventRingLock);
     unsigned processed=0;
@@ -2102,7 +2120,9 @@ static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
             const int index=XhciMatchTransferEvent(ctrl,event);
             if(index>=0) {
                 auto& dev=g_devices[index];
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
                 if(dev.network && !dev.gone && XhciEcmCompletion(dev,event)){handled=true;wakeNetwork=true;}
+#endif
                 if (!handled) handled = XhciFidoCompletion(dev, event);
                 if (!handled) {
                     handled = XhciInputCompletion(dev, dev.kbd, event) ||
@@ -2140,7 +2160,9 @@ static void XhciPollDrainEvents()
         auto& ctrl=g_controllers[c];
         if(__atomic_load_n(&ctrl.initialized,__ATOMIC_ACQUIRE))XhciDrainController(ctrl,wakeNetwork);
     }
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     if(wakeNetwork)NetWakePollThread();
+#endif
 }
 
 static void XhciKeyboardPoll(InputDevice* /*dev*/)
@@ -2323,6 +2345,7 @@ static bool XhciConfigureBulkEndpoint(XhciController& ctrl, XhciDevice& dev,
     return true;
 }
 
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 // ECM owns bounded DMA slots for the lifetime of this controller. Idle IN
 // requests stay pending; there is no timeout on ordinary absence of traffic.
 static uint64_t XhciEcmTrb(XhciDevice& dev,bool input,uint64_t physical,uint32_t bytes,bool chain,bool publish=true){
@@ -2588,6 +2611,7 @@ static bool XhciInitEcm(XhciController& ctrl,XhciDevice& dev){
     SerialPrintf("xhci: CDC-ECM network interface ready slot=%u rx_depth=%u tx_depth=%u (carrier unverified)\n",dev.slotId,net->rxDepth,net->txDepth);
     return true;
 }
+#endif
 
 // Each 64 KiB DMA boundary consumes a TRB. An unaligned start and a
 // wrap across the link TRB can each add one more.
@@ -3868,7 +3892,9 @@ static void XhciPathText(const XhciDevice& dev, char* out, uint32_t cap)
 static const char* XhciDeviceKind(const XhciDevice& dev)
 {
     if (dev.isHub) return "hub";
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     if (dev.network || dev.ecm.value) return "net";
+#endif
     if (dev.isKeyboard && dev.isMouse) return "kbd+mouse";
     if (dev.isKeyboard) return "kbd";
     if (dev.isMouse) return "mouse";
@@ -3905,7 +3931,15 @@ static bool XhciUacOwnsDevice(uint32_t index);
 static bool XhciDeviceDmaReleasable(uint32_t index)
 {
     const auto& d = g_devices[index];
-    return !d.network && !d.isMassStorage && !d.ecm.value && !XhciUacOwnsDevice(index);
+    return
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+        !d.network &&
+#endif
+        !d.isMassStorage &&
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+        !d.ecm.value &&
+#endif
+        !XhciUacOwnsDevice(index);
 }
 
 static void XhciDeviceGone(uint32_t index)
@@ -3928,7 +3962,9 @@ static void XhciDeviceGone(uint32_t index)
         hadHid |= h->extra.active;
         XhciEndHid(h->extra);
     }
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     if (dev.network) dev.network->failed = true;
+#endif
     IrqSpinLockRelease(&g_eventRingLock, saved);
     auto releaseLayout = [](XhciHidFn& fn) {
         // Inactive endpoints never read the layout after releasing the event lock.
@@ -4271,7 +4307,9 @@ static int XhciEnumerate(XhciController& ctrl, int parent, uint8_t port, uint32_
     dev.parent = static_cast<uint8_t>(parent + 1);
     dev.parentPort = port;
     dev.ep0Cycle = true;
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     dev.intCycle = true;
+#endif
     dev.scratch = static_cast<uint8_t*>(AllocDmaBuffer(1, dev.scratchPhys));
 
     const char* stage = nullptr;
@@ -4302,7 +4340,9 @@ static int XhciEnumerate(XhciController& ctrl, int parent, uint8_t port, uint32_
         else
             dev.note = "mouse setup failed";
     }
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     if (dev.ecm.value && !XhciInitEcm(ctrl, dev)) dev.note = "ECM setup failed";
+#endif
     if(dev.isMassStorage && !XhciInitMassStorage(ctrl,dev,index))dev.note="storage setup failed";
     if (dev.isHub && XhciHubSetup(ctrl, index)) XhciHubScan(ctrl, index, true);
     return static_cast<int>(index);
@@ -4663,11 +4703,13 @@ static void XhciStatusDevice(XhciText& t, const XhciController& ctrl, uint32_t i
     t.x(dev.vendorId, 4); t.c(':'); t.x(dev.productId, 4);
     t.s(" slot "); t.u(dev.slotId);
     if (dev.isHub) { t.c(' '); t.u(dev.hubPortCount); t.s(dev.hubSuper ? " ports SS" : " ports"); }
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
     if (dev.network) {
         t.s(" MAC ");
         for (uint32_t i = 0; i < 6; ++i) { if (i) t.c(':'); t.x(dev.network->interface.mac.b[i], 2); }
         if (dev.network->failed) t.s(" FAILED");
     }
+#endif
     if (dev.isKeyboard) { t.s(dev.kbd.active ? " kbd=on" : " kbd=off"); if (dev.kbd.errorCc) { t.s(" kbd_cc="); t.u(dev.kbd.errorCc); } }
     if (dev.isMouse) t.s(dev.mouse.active ? " mouse=on" : " mouse=off");
     if (dev.note) { t.s(" note="); t.s(dev.note); }
@@ -4743,7 +4785,10 @@ static uint32_t XhciStatusText(char* out, uint32_t cap)
         if (dev.gone) continue;
         ++devices;
         hubs += dev.isHub; kbd += dev.kbd.active; mouse += dev.mouse.active;
-        net += dev.network && !dev.network->failed; storage += dev.isMassStorage;
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+        net += dev.network && !dev.network->failed;
+#endif
+        storage += dev.isMassStorage;
     }
     if (!g_controllerCount) { t.s("USB no xHCI controller found on PCI"); t.nl(); }
     t.s("USB summary: controllers="); t.u(g_controllerCount); t.s(" driven="); t.u(up);
@@ -4818,7 +4863,11 @@ static int XhciMatchTransferEvent(const XhciController& ctrl, const Trb& evt)
         if(!dev.gone && dev.slotId==(evt.control>>24) &&
            (__atomic_load_n(&dev.mscDiscardDcis,__ATOMIC_ACQUIRE)&(1u<<((evt.control>>16)&31))))
             return static_cast<int>(i);
-        if (in(dev.intRingPhys) || in(dev.bulkInRingPhys) || in(dev.bulkOutRingPhys) ||
+        if (
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+            in(dev.intRingPhys) ||
+#endif
+            in(dev.bulkInRingPhys) || in(dev.bulkOutRingPhys) ||
             in(dev.ep0RingPhys) || in(dev.kbd.ringPhys) || in(dev.mouse.ringPhys) ||
             in(dev.fidoIn.ringPhys) || in(dev.fidoOut.ringPhys))
             return static_cast<int>(i);
@@ -5280,7 +5329,11 @@ static uint32_t XhciUsbCommand(const char* args, char* out, uint32_t cap)
             t.s("refused: device-to-host requests of 1..512 bytes only"); return t.len;
         }
         if (dev.gone || !dev.ctrl || !dev.scratch || dev.isHub || dev.isKeyboard || dev.isMouse ||
-            dev.isMassStorage || dev.ecm.value || dev.hidInterfaces || XhciUacOwnsDevice(index) ||
+            dev.isMassStorage ||
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+            dev.ecm.value ||
+#endif
+            dev.hidInterfaces || XhciUacOwnsDevice(index) ||
             (dev.vendorId == 0x2708 && dev.productId == 0x0006)) {
             t.s("refused: device gone or owned by a driver"); return t.len; }
         UsbSetupPacket setup{};
@@ -5824,7 +5877,11 @@ static bool XhciUacFindDevice(uint32_t& index)
     for (uint32_t i = 0; i < count; ++i) {
         const auto& d = g_devices[i];
         if (!d.gone && d.ctrl && d.rawConfig && d.scratch && !d.isHub && !d.isKeyboard && !d.isMouse &&
-            !d.isMassStorage && !d.ecm.value && d.vendorId == 0x2708 && d.productId == 0x0006) { index = i; return true; }
+            !d.isMassStorage &&
+#if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
+            !d.ecm.value &&
+#endif
+            d.vendorId == 0x2708 && d.productId == 0x0006) { index = i; return true; }
     }
     return false;
 }
