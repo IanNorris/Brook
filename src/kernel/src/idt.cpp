@@ -36,6 +36,7 @@
 #include "signal_frame_layout.h"
 #include "signal_altstack.h"
 #include "fault_signal_log.h"
+#include "fault_dump_policy.h"
 #include "signal_fp_user.h"
 #ifdef BROOK_IA32_ENTRY
 #include "seccomp.h"
@@ -124,10 +125,27 @@ extern "C" void ExcForceSerialLock();
 extern "C" bool ExcPanicLockTry(uint32_t cpuId);
 extern "C" bool ExcPanicLockHeldBy(uint32_t cpuId);
 
-// Exception output bypasses the serial lock and gives up on a stuck UART.
+// Exception output bypasses the serial lock. Only a declared panic (kernel
+// fault, #DF: ExcForceSerialLock ran first) writes the UART synchronously, and
+// gives up on a stuck one. A user-mode fault's output is appended to the
+// deferred serial tail: at 115200 baud the polled path held the faulting CPU
+// with interrupts off for 200-480 ms per dump (no ticks, no TLB acks).
 static void ExcPutCharRaw(char c)
 {
-    brook::SerialPanicPutChar(c);
+    brook::SerialFaultPutChar(c);
+}
+
+// For a CPU that is about to halt for good without declaring a panic.
+static void ExcHaltPutsRaw(const char* s)
+{
+    while (*s) brook::SerialPanicPutChar(*s++);
+}
+
+static void ExcHaltPutHex(uint64_t v)
+{
+    ExcHaltPutsRaw("0x");
+    for (int shift = 60; shift >= 0; shift -= 4)
+        brook::SerialPanicPutChar("0123456789abcdef"[(v >> shift) & 0xF]);
 }
 
 static void ExcPutsRaw(const char* s)
@@ -318,8 +336,94 @@ static constexpr int32_t SI_KERNEL = 0x80;
 static constexpr int32_t SEGV_MAPERR = 1;
 static constexpr int32_t SEGV_ACCERR = 2;
 
+// Compact record of a fatal user fault. Runs with interrupts enabled, takes the
+// ordinary serial lock (memory-only once deferred output is on) and is
+// rate-limited machine-wide, so a crash loop costs no IRQ-off time.
+static void ExcUserFaultSummary(brook::Process* proc, uint8_t vector, int signal, const InterruptFrame* frame,
+                                uint64_t errorCode, uint64_t cr2, const FullExceptionFrame* regs)
+{
+    const auto admission = brook::FaultFatalSummaryAdmit();
+    if (!admission.admitted) return;
+    if (admission.suppressed)
+        SerialPrintf("[FAULT] User fault summaries suppressed=%u (limit %u per %lu ms)\n", admission.suppressed,
+                     brook::FaultDumpLimits::FatalBurst, brook::FaultDumpLimits::WindowMs);
+    char comm[sizeof(proc->name) + 1] = {'?', 0};
+    unsigned pid = 0, tid = 0;
+    if (proc) {
+        pid = proc->tgid; tid = proc->pid;
+        unsigned i = 0;
+        for (; i < sizeof(proc->name) && proc->name[i]; ++i) {
+            const auto byte = static_cast<unsigned char>(proc->name[i]);
+            comm[i] = byte >= 33 && byte <= 126 ? proc->name[i] : '_';
+        }
+        if (i) comm[i] = 0;
+    }
+    // CR2 is only this fault's address for #PF.
+    SerialPrintf("[FAULT] User fault vec=%u err=0x%lx rip=0x%lx pid=%u tid=%u sig=%d cr2=0x%lx rsp=0x%lx "
+                 "rflags=0x%lx comm=%s\n", unsigned(vector), errorCode, frame->ip, pid, tid, signal,
+                 vector == 14 ? cr2 : 0, frame->sp, frame->flags, comm);
+    if (regs) {
+        SerialPrintf("[FAULT]   pid=%u rax=0x%lx rbx=0x%lx rcx=0x%lx rdx=0x%lx rsi=0x%lx rdi=0x%lx rbp=0x%lx\n",
+                     pid, regs->rax, regs->rbx, regs->rcx, regs->rdx, regs->rsi, regs->rdi, regs->rbp);
+        SerialPrintf("[FAULT]   pid=%u r8=0x%lx r9=0x%lx r10=0x%lx r11=0x%lx r12=0x%lx r13=0x%lx r14=0x%lx "
+                     "r15=0x%lx\n", pid, regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13,
+                     regs->r14, regs->r15);
+    }
+    SerialPrintf("[FAULT]   pid=%u === KILLING PROCESS ===\n", pid);
+}
+
+// A fatal fault from ring 3: record it, then end the thread group. `verbose`
+// means the caller already wrote the long dump (to the deferred tail).
+[[noreturn]] static void ExcUserFaultExit(uint8_t vector, const InterruptFrame* frame, uint64_t errorCode,
+                                          uint64_t cr2, bool swapgsDone, int signalOverride, volatile int* depth,
+                                          const char* cpuTag, const FullExceptionFrame* regs, bool verbose)
+{
+    brook::Process* diagProc = brook::ProcessCurrent();
+    const int faultSignal = signalOverride ? signalOverride : ExceptionToSignal(vector);
+    if (diagProc && !swapgsDone && vector < 32) {
+        const auto action = brook::ReadSignalAction(diagProc->tgid, faultSignal - 1);
+        const uint64_t address = vector == 0 || vector == 16 || vector == 19 ? frame->ip : 0;
+        brook::QueueFaultSignalLog(diagProc, faultSignal, SI_KERNEL, frame->ip, address,
+                                  action.handler > 1, false, brook::FaultSignalSource::LegacyException);
+    }
+    if (verbose) {
+        // Print ELF bounds to disambiguate which binary the process was actually running.
+        // Useful when the process name may be stale (e.g. after exec before name update).
+        if (diagProc)
+        {
+            ExcPutsRaw(cpuTag); ExcPutsRaw("  ELF base=");
+            ExcPutHex(diagProc->elf.baseAddress);
+            ExcPutsRaw(" breakLow=");
+            ExcPutHex(diagProc->elf.programBreakLow);
+            ExcPutsRaw(" entry=");
+            ExcPutHex(diagProc->elf.entryPoint);
+            ExcPutsRaw("\n");
+        }
+        ExcPutsRaw(cpuTag); ExcPutsRaw("=== KILLING PROCESS ===\n");
+    }
+    --*depth;
+    __asm__ volatile("sti");
+    // Everything the summary reads is on this never-unwound stack or belongs
+    // to the current task, so it is formatted here, with interrupts on.
+    if (!verbose) ExcUserFaultSummary(diagProc, vector, faultSignal, frame, errorCode, cr2, regs);
+    // An unhandled fatal user fault ends the entire thread group, including
+    // when a worker faults. Handled faults returned through the earlier
+    // signal path. Use the same quiescing helper as default-fatal signal
+    // delivery; final scheduler/AS reference drops notify the leader's
+    // parent even when that leader never executes its own exit cleanup.
+    // The quiesce wait requires interrupts enabled (sti above).
+    // Record a fatal signal separately from the diagnostic exception
+    // vector, so wait4 reports a crash rather than a normal exit code.
+    if (diagProc)
+        brook::SchedulerKillThreadGroup(diagProc->tgid, diagProc,
+                                        -static_cast<int>(vector), faultSignal);
+    brook::SchedulerExitCurrentProcess(-static_cast<int>(vector), faultSignal);
+    for (;;) __asm__ volatile("cli; hlt"); // never reached
+}
+
 static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t errorCode, bool hasErrorCode, bool swapgsDone = false,
-                            const uint64_t* capturedFaultAddress = nullptr,int signalOverride = 0)
+                            const uint64_t* capturedFaultAddress = nullptr,int signalOverride = 0,
+                            const FullExceptionFrame* fullRegs = nullptr)
 {
     __asm__ volatile("cli");
     uint64_t cr2 = 0;
@@ -359,13 +463,16 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
 
     if (excDepthPerCpu[cpuSlot] > 0)
     {
-        ExcPutsRaw("\n=== NESTED EXCEPTION on CPU ");
-        ExcPutCharRaw(static_cast<char>('0' + cpuSlot % 10));
-        ExcPutsRaw(" — halting ===\n");
-        ExcPutsRaw("  RIP   "); ExcPutHex(frame->ip); ExcPutsRaw("\n");
-        ExcPutsRaw("  RSP   "); ExcPutHex(frame->sp); ExcPutsRaw("\n");
+        // This CPU never runs again, so nothing here may depend on the
+        // deferred tail being drained by a healthy machine.
+        const char cpuDigit[2] = {static_cast<char>('0' + cpuSlot % 10), 0};
+        ExcHaltPutsRaw("\n=== NESTED EXCEPTION on CPU ");
+        ExcHaltPutsRaw(cpuDigit);
+        ExcHaltPutsRaw(" — halting ===\n");
+        ExcHaltPutsRaw("  RIP   "); ExcHaltPutHex(frame->ip); ExcHaltPutsRaw("\n");
+        ExcHaltPutsRaw("  RSP   "); ExcHaltPutHex(frame->sp); ExcHaltPutsRaw("\n");
         if (brook::SmpIsPanicHaltOwner()) {
-            ExcPutsRaw("PANIC_OWNER_EXCEPTION\n");
+            ExcHaltPutsRaw("PANIC_OWNER_EXCEPTION\n");
             brook::PanicTestResetAfterDump();
         }
         for (;;) __asm__ volatile("cli; hlt");
@@ -406,6 +513,14 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // from multiple CPUs can be disambiguated.
     char cpuTag[6] = {'[','C','0',']',' ','\0'};
     cpuTag[2] = static_cast<char>('0' + cpuSlot % 10);
+
+    // A user fault kills one process; the machine keeps running. Unless the
+    // forensic dump was asked for (`fault dump verbose on`), write nothing
+    // with interrupts off: the summary is emitted after `sti`.
+    const bool userVerbose = brook::FaultDumpVerbose();
+    if ((frame->cs & 3) == 3 && !userVerbose)
+        ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
+                         &excDepthPerCpu[cpuSlot], cpuTag, fullRegs, false);
 
     uint64_t rbp = 0;
     __asm__ volatile("movq %%rbp, %0" : "=r"(rbp));
@@ -715,42 +830,8 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // Kernel-mode faults are unrecoverable — halt.
     if ((frame->cs & 3) == 3)
     {
-        // Print ELF bounds to disambiguate which binary the process was actually running.
-        // Useful when the process name may be stale (e.g. after exec before name update).
-        brook::Process* diagProc = brook::ProcessCurrent();
-        const int faultSignal = signalOverride ? signalOverride : ExceptionToSignal(vector);
-        if (diagProc && !swapgsDone && vector < 32) {
-            const auto action = brook::ReadSignalAction(diagProc->tgid, faultSignal - 1);
-            const uint64_t address = vector == 0 || vector == 16 || vector == 19 ? frame->ip : 0;
-            brook::QueueFaultSignalLog(diagProc, faultSignal, SI_KERNEL, frame->ip, address,
-                                      action.handler > 1, false, brook::FaultSignalSource::LegacyException);
-        }
-        if (diagProc)
-        {
-            ExcPutsRaw(cpuTag); ExcPutsRaw("  ELF base=");
-            ExcPutHex(diagProc->elf.baseAddress);
-            ExcPutsRaw(" breakLow=");
-            ExcPutHex(diagProc->elf.programBreakLow);
-            ExcPutsRaw(" entry=");
-            ExcPutHex(diagProc->elf.entryPoint);
-            ExcPutsRaw("\n");
-        }
-        ExcPutsRaw(cpuTag); ExcPutsRaw("=== KILLING PROCESS ===\n");
-        --excDepthPerCpu[cpuSlot];
-        __asm__ volatile("sti");
-        // An unhandled fatal user fault ends the entire thread group, including
-        // when a worker faults. Handled faults returned through the earlier
-        // signal path. Use the same quiescing helper as default-fatal signal
-        // delivery; final scheduler/AS reference drops notify the leader's
-        // parent even when that leader never executes its own exit cleanup.
-        // The quiesce wait requires interrupts enabled (sti above).
-        // Record a fatal signal separately from the diagnostic exception
-        // vector, so wait4 reports a crash rather than a normal exit code.
-        if (diagProc)
-            brook::SchedulerKillThreadGroup(diagProc->tgid, diagProc,
-                                            -static_cast<int>(vector), faultSignal);
-        brook::SchedulerExitCurrentProcess(-static_cast<int>(vector), faultSignal);
-        // Never reached.
+        ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
+                         &excDepthPerCpu[cpuSlot], cpuTag, fullRegs, true);
     }
 
     ExcPutsRaw(cpuTag); ExcPutsRaw("=== HALTED ===\n");
@@ -1463,11 +1544,19 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     brook::QueueFaultSignalLog(proc, signum, signalCode, ef->rip, faultAddress, hasHandler,
                               useAlt || previousStackFlags == 1, brook::FaultSignalSource::Exception);
 
-    // For fatal user faults that can carry corruption (#GP non-canonical
+    // Debug switch, off at boot (`fault dump verbose on`). Everything it gates
+    // below runs with interrupts off and used to be written straight to the
+    // UART for every user fault, handled ones included: 200 ms (handled) to
+    // 480 ms (fatal) per fault with no ticks and no TLB acks on this CPU. The
+    // default record is the queued FAULT_SIG pair above, plus the compact
+    // fatal summary in ExcUserFaultExit.
+    const bool verboseDump = brook::FaultDumpVerbose();
+
+    // For user faults that can carry corruption (#GP non-canonical
     // pointer, #SS bad stack op, #PF unmapped deref), dump all GPRs plus the
     // BRO-179 poison-origin trace. The corruption surfaces through whichever
     // vector the bad value happens to hit, so cover all three.
-    if (vector == 13 || vector == 12 || vector == 14)
+    if (verboseDump && (vector == 13 || vector == 12 || vector == 14))
     {
         // BRO-198: do NOT ExcForceSerialLock() here — this is the USER-fault
         // dump and the kernel survives the fault. Permanently silencing serial /
@@ -1660,9 +1749,10 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     // (overrun-past-a-mapping vs wild pointer) for the rare gltron AVX-memcpy
     // crash. Runs once per fatal user fault, before signal delivery / exit.
     if (vector == 14 && fromUser && cr2 < 0x800000000000ULL) {
-        ExcDumpUserAddrSpace(proc, cr2, ef->rip, "");
-        // Even an unsuccessful diagnostic try-lock has completed a kernel
-        // operation. Clear its cancellation latch before signal/crash handling.
+        if (verboseDump) ExcDumpUserAddrSpace(proc, cr2, ef->rip, "");
+        // Even an unsuccessful diagnostic try-lock (here or in the fault-signal
+        // log's module lookup) has completed a kernel operation. Clear its
+        // cancellation latch before signal/crash handling.
         if (brook::SchedulerKernelOperationBoundary()) {
             brook::SchedulerYield();__builtin_trap();
         }
@@ -1773,10 +1863,13 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
             brook::SchedulerExitCurrentProcess(128+11,11);
         }
 
-        SerialPrintf("[SIG] Delivering signal %u to pid %u (handler=0x%lx faultAddr=0x%lx RIP=0x%lx)\n",
-                     signum, proc->pid, sa.handler, cr2, ef->rip);
+        // Handled faults are routine (Wine, JITs, Chromium): no per-fault lines
+        // beyond the rate-limited FAULT_SIG pair unless the dump is switched on.
+        if (verboseDump)
+            SerialPrintf("[SIG] Delivering signal %u to pid %u (handler=0x%lx faultAddr=0x%lx RIP=0x%lx)\n",
+                         signum, proc->pid, sa.handler, cr2, ef->rip);
 
-        if (vector == 14 && cr2) {
+        if (verboseDump && vector == 14 && cr2) {
             static constexpr uint64_t DMAP_USR_PT = 0xFFFF800000000000ULL;
             uint64_t cr3val = 0;
             __asm__ volatile("movq %%cr3, %0" : "=r"(cr3val));
@@ -1932,7 +2025,7 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     // No handler registered — print diagnostics and kill the process.
     // For user-mode #PF, dump all GPRs first — critical for diagnosing
     // stray RIPs / corrupted control flow after syscalls or signal returns.
-    if (vector == 14 && fromUser)
+    if (verboseDump && vector == 14 && fromUser)
     {
         // BRO-198: the kernel survives a user fault. Keep the serial ticket
         // lock intact; panic-only force locking strands later UART writers.
@@ -2137,7 +2230,7 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     ifrm.sp    = ef->rsp;
     ifrm.ss    = ef->ss;
     captureFatalRegisters();
-    HandleException(static_cast<uint8_t>(vector), &ifrm, ef->errorCode, true, true /*swapgsDone*/, &cr2,mappingSignal);
+    HandleException(static_cast<uint8_t>(vector), &ifrm, ef->errorCode, true, true /*swapgsDone*/, &cr2,mappingSignal,ef);
     // HandleException never returns for user-mode faults (it exits the process).
     for (;;) __asm__ volatile("cli; pause");
 }

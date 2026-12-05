@@ -107,6 +107,8 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "kvmclock.h"
 #include "tsc_clock.h"
 #include "tlb_wait_stats.h"
+#include "fault_signal_log.h"
+#include "fault_dump_policy.h"
 #include "sched_lock_trace.h"
 #include "vfs.h"
 #include "input.h"
@@ -5696,7 +5698,20 @@ static void DebugTlbWaits()
     BridgeReply tail;tail.text(",");tail.field("last_timeout_ns",s.lastTimeoutNs);tail.text(",");tail.field("last_timeout_cpu",s.lastTimeoutCpu);
     tail.text(",\"last_timeout_caller\":\"0x");tail.number(s.lastTimeoutCaller,true);
     tail.text("\",\"last_timeout_pending_mask\":\"0x");tail.number(s.lastTimeoutPendingMask,true);
-    tail.text("\",\"scope\":\"TLB shootdowns with remote targets since boot/reset; initiator holds IF=0 from lock wait (max_lock_ns) through target acks (max_ack_ns); slow is total at least 1ms; timeouts count ack-wait spin bounds reached with pending_mask CPUs silent; max_* fields describe the longest call; relaxed counters\"}\n");tail.send();
+    tail.text("\",");tail.field("irq_on_lock_waits",s.irqOnLockWaits);
+    tail.text(",\"scope\":\"TLB shootdowns with remote targets since boot/reset; times are the IF=0 part: queued lock wait (max_lock_ns) through target acks (max_ack_ns); irq_on_lock_waits count calls that first waited for a busy lock with interrupts on; slow is total at least 1ms; timeouts count 10 ms ack-wait rounds ended with pending_mask CPUs silent; max_* fields describe the longest call; relaxed counters\"}\n");tail.send();
+}
+
+static void DebugFaultDump()
+{
+    const auto s=FaultDumpStatusRead();BridgeReply r;
+    r.text("{\"verbose\":");r.text(s.verbose?"true":"false");
+    r.text(",");r.field("signal_logged",s.signalLogged);r.text(",");r.field("signal_suppressed",s.signalSuppressed);
+    r.text(",");r.field("signal_queue_lost",s.queueLost);
+    r.text(",");r.field("fatal_summaries",s.fatalSummaries);r.text(",");r.field("fatal_suppressed",s.fatalSuppressed);
+    r.text(",");r.field("signal_burst",FaultDumpLimits::SignalBurst);r.text(",");r.field("fatal_burst",FaultDumpLimits::FatalBurst);
+    r.text(",");r.field("window_ms",FaultDumpLimits::WindowMs);
+    r.text(",\"scope\":\"user-fault diagnostics since boot; default: FAULT_SIG pair per fault (signal_burst per thread group per window) and a compact [FAULT] summary per fatal fault (fatal_burst machine-wide per window), all via the deferred serial tail; verbose adds the register/stack/page-table, BRO-179 and BRO-194 dumps and [SIG] lines, still deferred but computed with interrupts off\"}\n");r.send();
 }
 
 static void DebugTimerIrqArrivals()
@@ -6538,6 +6553,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  sched irq-idle-accounting on|off|status - experimental idle sample coalescing\n"
             "  timer peers on|off|reset|status - per-CPU timer arrivals (default off)\n"
             "  tlb waits status|reset - IRQ-off time in TLB shootdown lock/ack waits\n"
+            "  fault dump status|verbose on|verbose off - user-fault forensic dumps (default off)\n"
             "  sched timing on|off|reset|status - ready-queue latency (default off)\n"
             "  sched timing watch PID - target wake/queue timing; 0 clears target\n"
             "  mapping timing on|off|reset|status - preflight mutex timings (default off)\n"
@@ -8860,6 +8876,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.field("invalidated_epochs",debt.invalidatedEpochs);r.text(",");
         r.field("owner_transitions",debt.ownerTransitions);r.text(",\"saturated\":");
         r.text(debt.saturated?"true":"false");r.text("}}\n");r.send();
+    }
+    else if(NetStrEq(cmd,"fault dump status") || NetStrEq(cmd,"fault dump verbose on") ||
+            NetStrEq(cmd,"fault dump verbose off")) {
+        if(NetStrEq(cmd,"fault dump verbose on"))FaultDumpSetVerbose(true);
+        else if(NetStrEq(cmd,"fault dump verbose off"))FaultDumpSetVerbose(false);
+        DebugFaultDump();
     }
     else if(NetStrEq(cmd,"tlb waits status") || NetStrEq(cmd,"tlb waits reset")) {
         if(NetStrEq(cmd,"tlb waits reset"))TlbWaitStatsReset();

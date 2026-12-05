@@ -18,6 +18,27 @@ constexpr bool IsFaultClassSignal(int signal)
 void QueueFaultSignalLog(Process*, int signal, int32_t code, uint64_t rip, uint64_t address,
                          bool handler, bool altstack, FaultSignalSource);
 void QueueDefaultAbortLog(Process*, int32_t code);
+
+// --- User-fault diagnostics policy -----------------------------------------
+// By default a user fault costs the faulting CPU no UART time: a handled signal
+// produces only the rate-limited FAULT_SIG pair above, and a fatal fault adds
+// one compact, machine-wide rate-limited summary written after interrupts are
+// back on. The long forensic dumps (register/stack/page-table dumps, BRO-179
+// poison origin, BRO-194 address-space map, [SIG] delivery lines) are a debug
+// switch, off at boot: `fault dump verbose on` on the debug bridge. Even then
+// they go to the deferred serial tail, never to the polled UART.
+bool FaultDumpVerbose();
+void FaultDumpSetVerbose(bool);
+struct FaultSummaryAdmission {
+    bool admitted;
+    uint32_t suppressed; // summaries refused since the last admitted window
+};
+FaultSummaryAdmission FaultFatalSummaryAdmit();
+struct FaultDumpStatus {
+    bool verbose;
+    uint64_t signalLogged, signalSuppressed, queueLost, fatalSummaries, fatalSuppressed;
+};
+FaultDumpStatus FaultDumpStatusRead();
 void StartFaultSignalLog();
 
 } // namespace brook

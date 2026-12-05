@@ -13,6 +13,12 @@ extern "C" void SerialPuts(const char* str);
 void SerialPanicBegin();
 void SerialPanicPutChar(char c);
 void SerialPanicPuts(const char* str);
+// Exception-handler output. Outside a declared panic the byte is only appended
+// to the serial tail (never waits for the UART once deferred output is on, and
+// takes no lock); during a panic it takes the polled panic path. See
+// fault_output.h.
+void SerialFaultPutChar(char c);
+bool SerialPanicInProgress();
 // Minimal printf-like: supports %s %d %u %x %lu %lx %ld %p %c %%
 extern "C" void SerialPrintf(const char* fmt, ...);
 extern "C" void SerialVPrintf(const char* fmt, __builtin_va_list args);

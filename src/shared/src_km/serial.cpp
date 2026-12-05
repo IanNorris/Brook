@@ -1,5 +1,6 @@
 #include "serial.h"
 #include "panic_serial.h"
+#include "fault_output.h"
 #ifdef __BROOK_KERNEL__
 #include "lock_watch.h"
 #endif
@@ -220,6 +221,16 @@ void SerialPanicPutChar(char c) {
 }
 void SerialPanicPuts(const char* text) {
     if(text)while(*text)SerialPanicPutChar(*text++);
+}
+
+bool SerialPanicInProgress() { return __atomic_load_n(&g_panicInProgress,__ATOMIC_ACQUIRE)!=0; }
+void SerialFaultPutChar(char c) {
+    struct Port {
+        bool panicInProgress() {return SerialPanicInProgress();}
+        void tail(char b) {SerialPutChar(b);}
+        void polled(char b) {SerialPanicPutChar(b);}
+    } port;
+    FaultOutputPutChar(port,c);
 }
 
 // BRO-179 stress-test toggle (see serial.h). Default false = verbose.

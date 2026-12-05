@@ -12,6 +12,7 @@
 // just enough to launch programs and inspect system state.
 
 #include "shell.h"
+#include "fault_signal_log.h"
 #include "gpu_window_peer_retirement.h"
 #include "nv_glass_vblank_control.h"
 #include "shutdown.h"
@@ -1159,6 +1160,14 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
                 g_gridRows = 0;
                 KPrintf("grid: auto\n");
             }
+        }
+        else if (StrEq(argv[1], "faultdump"))
+        {
+            // 'set faultdump verbose' / 'set faultdump summary' — the boot
+            // script form of the bridge's `fault dump verbose on|off`.
+            const bool verbose = StrEq(argv[2], "verbose");
+            FaultDumpSetVerbose(verbose);
+            KPrintf("faultdump: %s\n", verbose ? "verbose" : "summary");
         }
         else if (StrEq(argv[1], "scale"))
         {
