@@ -56,6 +56,40 @@ void LoadOptional(const char* path) {
         (void)ModuleLoad(path);
 }
 
+const char* PublishMachineId() {
+    VnodeStat directory{}, source{};
+    if (VfsLstatPath("/nix/etc", &directory) || !directory.isDir || directory.isSymlink)
+        return "missing installed identity directory";
+    const int status = VfsLstatPath(GenericInstalledMachineId, &source);
+    if (status == -2) return "no installed machine ID";
+    if (status || source.isDir || source.isSymlink || (source.mode & 0170000) != 0100000 ||
+        source.uid != 0 || source.gid != 0 || (source.mode & 022) ||
+        source.size != GenericMachineIdBytes)
+        return "invalid installed machine ID metadata";
+
+    auto* input = VfsOpen(GenericInstalledMachineId, VFS_O_STREAM);
+    if (!input) return "installed machine ID could not be opened";
+    char bytes[GenericMachineIdBytes]{};
+    uint64_t offset = 0;
+    const int count = input->type == VnodeType::File ? VfsRead(input, bytes, sizeof(bytes), &offset) : -1;
+    VfsClose(input);
+    if (count != int(sizeof(bytes)) || !GenericMachineIdValid(bytes, sizeof(bytes)))
+        return "invalid installed machine ID contents";
+
+    // '/' is the capsule's private RAM-backed FAT, and the installed identity
+    // is the only source. Never overwrite a pre-existing capsule entry.
+    auto* output = VfsOpenModeChecked(GenericRuntimeMachineId, VFS_O_WRITE | VFS_O_CREATE | VFS_O_EXCL,
+                                      0644, nullptr);
+    if (!output) return "runtime machine ID could not be created";
+    offset = 0;
+    const bool written = VfsWrite(output, bytes, sizeof(bytes), &offset) == int(sizeof(bytes)) &&
+                         VfsFsync(output) == 0;
+    VfsClose(output);
+    if (written) return nullptr;
+    (void)VfsUnlink(GenericRuntimeMachineId);
+    return "runtime machine ID could not be written";
+}
+
 void ConfigureLateNetwork(void*) {
     // Use the ordinary runtime client, with no synchronous boot-time polling.
     while (ShutdownLaunchAllowed()) {
@@ -140,6 +174,10 @@ void GenericStartupAfterCheckedStore() {
     if (xhciPhase == GenericXhciPhase::Deferred)
         StartLateXhci();
     if (!displayReady || !ShutdownLaunchAllowed()) return;
+    if (const char* reason = PublishMachineId())
+        KLog("generic-startup: session D-Bus machine ID unavailable (%s)", reason);
+    else
+        KLog("generic-startup: installed machine ID ready for session D-Bus");
     const int result = ShellExecCheckedDesktop();
     KLog("generic-startup: checked desktop script completed status=%d", result);
     if (result < 0) BootLogoStatus(92, "Installed desktop startup failed");

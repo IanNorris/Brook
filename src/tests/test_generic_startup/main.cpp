@@ -30,6 +30,9 @@ int desktopResult = 0;
 const char* selectedScheduler = "rr";
 ModuleHandle module{};
 Vnode markerFile{};
+Vnode identityFile{}, runtimeIdentity{};
+const char* installedIdentity = nullptr;
+bool identitySymlink = false, identityWriteFailure = false;
 NetIf network{};
 Process thread{};
 
@@ -60,10 +63,23 @@ ModuleHandle* ModuleLoad(const char* path) {
 }
 ModuleHandle* ModuleFind(const char*) { return controllerLoaded ? &module : nullptr; }
 Vnode* VfsOpen(const char* path, int) {
+    if (!std::strcmp(path, GenericInstalledMachineId))
+        return installedIdentity ? &identityFile : nullptr;
     assert(!std::strcmp(path, GenericEarlyNetworkPath));
     return marker ? &markerFile : nullptr;
 }
 int VfsLstatPath(const char* path, VnodeStat* out) {
+    if (!std::strcmp(path, "/nix/etc")) {
+        out->isDir = true;
+        return 0;
+    }
+    if (!std::strcmp(path, GenericInstalledMachineId)) {
+        if (!installedIdentity) return -2;
+        out->mode = 0100644;
+        out->size = GenericMachineIdBytes;
+        out->isSymlink = identitySymlink;
+        return 0;
+    }
     if (!std::strcmp(path, GenericEarlyNetworkPath)) {
         if (!marker) return -2;
         out->size = markerSize;
@@ -83,6 +99,13 @@ int VfsLstatPath(const char* path, VnodeStat* out) {
     return 0;
 }
 int VfsRead(Vnode* node, void* out, uint64_t capacity, uint64_t* offset) {
+    if (node == &identityFile) {
+        assert(!*offset && capacity == GenericMachineIdBytes);
+        events.emplace_back("identity-read");
+        std::memcpy(out, installedIdentity, capacity);
+        *offset = capacity;
+        return int(capacity);
+    }
     assert(node == &markerFile && !*offset && markerSize <= capacity);
     ++markerReads;
     std::memcpy(out, marker, markerSize);
@@ -90,7 +113,36 @@ int VfsRead(Vnode* node, void* out, uint64_t capacity, uint64_t* offset) {
     return int(markerSize);
 }
 void VfsRelease(Vnode*) {}
-void KLog(const char*, ...) {}
+void VfsClose(Vnode*) {}
+Vnode* VfsOpenModeChecked(const char* path, int flags, uint16_t mode, int*) {
+    assert(!std::strcmp(path, GenericRuntimeMachineId));
+    assert(flags == (VFS_O_WRITE | VFS_O_CREATE | VFS_O_EXCL) && mode == 0644);
+    events.emplace_back("identity-create");
+    return &runtimeIdentity;
+}
+int VfsWrite(Vnode* node, const void* data, uint64_t size, uint64_t* offset) {
+    assert(node == &runtimeIdentity && !*offset && size == GenericMachineIdBytes);
+    assert(std::memcmp(data, installedIdentity, size) == 0);
+    *offset = size;
+    events.emplace_back("identity-write");
+    return int(size);
+}
+int VfsFsync(Vnode* node) {
+    assert(node == &runtimeIdentity);
+    events.emplace_back("identity-sync");
+    return identityWriteFailure ? -5 : 0;
+}
+int VfsUnlink(const char* path) {
+    assert(!std::strcmp(path, GenericRuntimeMachineId));
+    events.emplace_back("identity-cleanup");
+    return 0;
+}
+void KLog(const char* message, ...) {
+    if (!std::strcmp(message, "generic-startup: installed machine ID ready for session D-Bus"))
+        events.emplace_back("identity-ready");
+    if (!std::strcmp(message, "generic-startup: session D-Bus machine ID unavailable (%s)"))
+        events.emplace_back("identity-unavailable");
+}
 bool SchedulerSwitchPolicy(const char* requested) {
     events.emplace_back(requested);
     if (schedulerFailure) return false;
@@ -111,6 +163,7 @@ void CompositorStartThread() {
 int ShellExecCheckedDesktop() {
     assert(GenericDesktopReady());
     assert(Count("compositor-start") == 1);
+    assert(Count("identity-ready") + Count("identity-unavailable") == 1);
     events.emplace_back(GenericInstalledInitPath);
     return desktopResult;
 }
@@ -136,7 +189,15 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     const std::string profile(argv[1]);
     const bool recovery = profile == "recovery" || profile == "recovery-invalid" ||
-                          profile == "recovery-early" || profile == "recovery-keyless";
+                          profile == "recovery-early" || profile == "recovery-keyless" ||
+                          profile == "identity-recovery";
+    identityFile.type = VnodeType::File;
+    identitySymlink = profile == "identity-symlink";
+    identityWriteFailure = profile == "identity-sync-fail";
+    const bool validIdentity = profile == "identity" || profile == "identity-recovery" ||
+                               identitySymlink || identityWriteFailure;
+    if (validIdentity) installedIdentity = "5e7238873728409d8e449133cfcd9da0\n";
+    if (profile == "identity-zero") installedIdentity = "00000000000000000000000000000000\n";
     failEarly = profile == "failed-early";
     markerDirectory = profile == "marker-directory";
     markerSymlink = profile == "marker-symlink";
@@ -178,7 +239,7 @@ int main(int argc, char** argv) {
     GenericStartupLoadEarly(recovery, recovery ? nullptr : &policy);
     GenericStartupApplyScheduler();
     const bool keyedEarly = operators && !deniedMarker;
-    const bool earlyXhci = keyedEarly || profile == "recovery";
+    const bool earlyXhci = keyedEarly || profile == "recovery" || profile == "identity-recovery";
     assert(Count("/drivers/XHCI.MOD") == unsigned(earlyXhci));
     assert(Count(GenericInstalledXhciPath) == 0 && Count("compositor-init") == 0);
     assert(!GenericDesktopReady() && !Count(GenericInstalledInitPath));
@@ -203,7 +264,17 @@ int main(int argc, char** argv) {
     assert(Count("compositor-init") == unsigned(!recovery));
     assert(Count("compositor-start") == unsigned(!recovery && initFramebuffer));
     const bool desktop = !recovery && initFramebuffer;
+    const bool readsIdentity = desktop && installedIdentity && !identitySymlink;
+    const bool writesIdentity = readsIdentity && validIdentity;
+    const bool publishesIdentity = writesIdentity && !identityWriteFailure;
     assert(GenericDesktopReady() == desktop);
     assert(Count(GenericInstalledInitPath) == unsigned(desktop));
     assert(Count("desktop-failed") == unsigned(desktopResult < 0));
+    assert(Count("identity-read") == unsigned(readsIdentity));
+    assert(Count("identity-create") == unsigned(writesIdentity));
+    assert(Count("identity-write") == unsigned(writesIdentity));
+    assert(Count("identity-sync") == unsigned(writesIdentity));
+    assert(Count("identity-cleanup") == unsigned(identityWriteFailure));
+    assert(Count("identity-ready") == unsigned(publishesIdentity));
+    assert(Count("identity-unavailable") == unsigned(desktop && !publishesIdentity));
 }

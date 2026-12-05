@@ -12,6 +12,20 @@ inline constexpr char GenericInstalledInitPath[] = "/nix/boot/INIT.RC";
 inline constexpr char GenericInstalledShellPath[] = "/nix/boot/CWSHELL.ELF";
 inline constexpr char GenericInstalledSupervisorPath[] = "/nix/boot/VKSUP.ELF";
 inline constexpr char GenericInstalledBashPath[] = "/nix/profile/bin/bash";
+inline constexpr char GenericInstalledMachineId[] = "/nix/etc/machine-id";
+inline constexpr char GenericRuntimeMachineId[] = "/etc/machine-id";
+inline constexpr size_t GenericMachineIdBytes = 33;
+
+inline constexpr bool GenericMachineIdValid(const char* bytes, size_t count) {
+    if (!bytes || count != GenericMachineIdBytes || bytes[count - 1] != '\n') return false;
+    bool nonzero = false;
+    for (size_t i = 0; i + 1 < count; ++i) {
+        const char c = bytes[i];
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return false;
+        nonzero |= c != '0';
+    }
+    return nonzero;
+}
 
 enum class GenericNetworkMarker : uint8_t { Absent, EarlyNetwork, Invalid };
 enum class GenericXhciPhase : uint8_t { Deferred, RecoveryBootstrap, EarlyNetwork, Disabled };

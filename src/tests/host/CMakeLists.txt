@@ -94,7 +94,8 @@ target_compile_options(test_generic_startup PRIVATE -Wall -Wextra -Werror -UNDEB
 target_include_directories(test_generic_startup PRIVATE "${BROOK_ROOT}/src/shared")
 foreach(mode default early keyless recovery recovery-invalid recovery-early recovery-keyless
              failed-early degraded headless desktop-failed early-posix marker-directory marker-symlink
-             marker-special marker-vnode-device optional-types)
+             marker-special marker-vnode-device optional-types identity identity-zero identity-symlink
+             identity-sync-fail identity-recovery)
     add_test(NAME test_generic_startup_${mode} COMMAND test_generic_startup ${mode})
 endforeach()
 add_host_test(test_generic_storage_boot)
