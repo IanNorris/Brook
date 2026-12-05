@@ -7,6 +7,7 @@ import unittest
 from nacl.signing import SigningKey
 
 import signed_boot_pair as pair
+import boot_compression
 
 
 TEST_SIGNER = SigningKey(bytes(range(32)))  # public test fixture, never a release key
@@ -77,6 +78,32 @@ class SignedBootPair(unittest.TestCase):
         confirmed = header + TEST_SIGNER.sign(pair.SIGN_DOMAIN + header).signature
         with self.assertRaisesRegex(ValueError, "payload size outside limits"):
             self.verify(confirmed)
+
+    def test_compression_flag_authenticates_the_stored_wrapper(self):
+        # A one-byte body is enough to test wire signatures and byte hashes.
+        # The C++ loader fixture tests the wrapper and LZ4 decode separately.
+        wrapper = boot_compression.MAGIC + bytes(boot_compression.PREFIX_SIZE - 8) + b"\xaa"
+        signed = pair.make_manifest(pair.NORMAL, self.kernel, wrapper, INVENTORY,
+                                    TEST_SIGNER, initrd_is_compressed=True)
+        seen = self.verify(signed)
+        self.assertTrue(seen.initrd_is_compressed)
+        self.assertEqual(seen.initrd_size, len(wrapper))
+        seen.verify_payloads(self.kernel, wrapper)
+        with self.assertRaisesRegex(ValueError, "initrd hash mismatch"):
+            seen.verify_payloads(self.kernel, wrapper[:-1] + b"\x55")
+        with self.assertRaisesRegex(ValueError, "compression flag mismatch"):
+            pair.make_manifest(pair.NORMAL, self.kernel, self.initrd, INVENTORY,
+                               TEST_SIGNER, initrd_is_compressed=True)
+        with self.assertRaisesRegex(ValueError, "compression flag mismatch"):
+            pair.make_manifest(pair.NORMAL, self.kernel,
+                               boot_compression.MAGIC + self.initrd[8:], INVENTORY, TEST_SIGNER)
+        forged = bytearray(signed)
+        struct.pack_into("<I", forged, 12, pair.INITRD_LZ4 | 2)
+        with self.assertRaisesRegex(ValueError, "invalid boot manifest signature"):
+            self.verify(bytes(forged))
+        header = bytes(forged[:pair.HEADER.size])
+        with self.assertRaisesRegex(ValueError, "invalid boot manifest format"):
+            self.verify(header + TEST_SIGNER.sign(pair.SIGN_DOMAIN + header).signature)
 
 
 if __name__ == "__main__":

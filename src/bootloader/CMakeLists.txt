@@ -105,15 +105,18 @@ if(NOT BROOK_GENERIC_BOOT_PUBLIC_KEY STREQUAL "")
         message(FATAL_ERROR "Generic boot requires a nonzero 64-digit lowercase hex release public key")
     endif()
     if(BROOK_BOOT_COMPRESSION_KEY)
-        message(FATAL_ERROR "Configure generic raw signed pairs separately from legacy compression")
+        message(FATAL_ERROR "Configure the generic release pin separately from legacy compression")
     endif()
     get_target_property(GENERIC_SOURCES bootloader SOURCES)
     list(REMOVE_ITEM GENERIC_SOURCES src/config.cpp src/update_slots.cpp src/stick_sets.cpp
-        src/boot_catalog_load.cpp src/boot_payload.cpp src/loader_breadcrumb.cpp
+        src/boot_catalog_load.cpp src/loader_breadcrumb.cpp
         src/recovery_firmware_reader.cpp src/recovery_firmware_discovery.cpp)
     set(GENERIC_CRYPTO "${BROOK_ROOT}/src/third_party/monocypher")
+    set(GENERIC_LZ4 "${BROOK_ROOT}/src/third_party/lz4/lz4.c")
     add_executable(bootloader_generic_dell ${GENERIC_SOURCES} src/generic_signed_boot.cpp
-        "${GENERIC_CRYPTO}/monocypher.c" "${GENERIC_CRYPTO}/monocypher-ed25519.c")
+        "${GENERIC_CRYPTO}/monocypher.c" "${GENERIC_CRYPTO}/monocypher-ed25519.c" "${GENERIC_LZ4}")
+    set_source_files_properties("${GENERIC_LZ4}" PROPERTIES
+        COMPILE_DEFINITIONS "LZ4_FREESTANDING=1;LZ4_memcpy=__builtin_memcpy;LZ4_memset=__builtin_memset;LZ4_memmove=__builtin_memmove")
     target_include_directories(bootloader_generic_dell PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}" ${UEFI_INCLUDE_DIRS} ${SHARED_INCLUDE_DIRS} "${GENERIC_CRYPTO}" src)
     target_compile_options(bootloader_generic_dell PRIVATE
@@ -122,7 +125,8 @@ if(NOT BROOK_GENERIC_BOOT_PUBLIC_KEY STREQUAL "")
         target_compile_options(bootloader_generic_dell PRIVATE "-resource-dir=$ENV{BROOK_CLANG_RESOURCE_DIR}")
     endif()
     target_compile_definitions(bootloader_generic_dell PRIVATE
-        BROOK_GENERIC_BOOT_PUBLIC_KEY="${BROOK_GENERIC_BOOT_PUBLIC_KEY}")
+        BROOK_GENERIC_BOOT_PUBLIC_KEY="${BROOK_GENERIC_BOOT_PUBLIC_KEY}"
+        BROOK_BOOT_COMPRESSION_KEY="${BROOK_GENERIC_BOOT_PUBLIC_KEY}")
     target_link_options(bootloader_generic_dell PRIVATE "/entry:EfiMain")
     set_target_properties(bootloader_generic_dell PROPERTIES OUTPUT_NAME "BROOKGEN" SUFFIX ".efi")
 endif()

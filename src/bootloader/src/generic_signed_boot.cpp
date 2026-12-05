@@ -1,4 +1,5 @@
 #include "generic_signed_boot.h"
+#include "boot_payload.h"
 #include "console.h"
 #include "fs.h"
 #include "memory.h"
@@ -251,6 +252,14 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
     root.Read(image, files.initrd, pair.InitrdSize());
     if (pair.Verify(code.data, code.size, root.data, root.size) != PayloadError::None) {
         ConsolePrintLine(u"verified manifest does not admit the kernel/initrd files");
+        return false;
+    }
+    // The signed pair covered the exact stored wrapper before expansion is
+    // called. The wrapper uses this target's release pin for its own header.
+    if (pair.InitrdCompressed() &&
+        (!ExpandBootPayload(services, root.data, root.size, BootPayloadKind::Initrd, PairInitrdMax) ||
+         !PairInitrdRawImage(root.data, root.size))) {
+        ConsolePrintLine(u"verified INITRD wrapper did not expand to a boot image");
         return false;
     }
     kernelSize = code.size;
