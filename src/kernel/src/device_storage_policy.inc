@@ -35,6 +35,16 @@ size_t g_genericInflight = 0;
 Device* g_genericPinnedBootData = nullptr;
 Device* g_genericPinnedBootParent = nullptr;
 bool g_genericDataMountReady = false;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+uint64_t g_genericPinnedBootEpoch = 0;
+struct GenericCheckedData {
+    DeviceGptAlias partition{};
+    uint64_t generation = 0;
+    uint64_t inventoryEpoch = 0;
+    PartUuid filesystemUuid{};
+};
+GenericCheckedData g_genericCheckedData{};
+#endif
 
 int GenericBlockRead(Device*, uint64_t, void*, uint64_t);
 int GenericBlockWrite(Device*, uint64_t, const void*, uint64_t);
@@ -515,10 +525,44 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch)
     if (guarded) {
         g_genericPinnedBootData = data;
         g_genericPinnedBootParent = binding->parent;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+        g_genericPinnedBootEpoch = inventoryEpoch;
+#endif
     }
     SpinLockRelease(&g_deviceLock);
     return guarded;
 }
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
+                                     uint64_t bytes, const uint8_t (&filesystemUuid)[16])
+{
+    PartUuid uuid{};
+    for (unsigned i = 0; i < sizeof(filesystemUuid); ++i) uuid.bytes[i] = filesystemUuid[i];
+    if (!data || !bytes || uuid == PartUuid{} || !WriteCaller()) return false;
+
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(data);
+    const auto* volume = binding ? VolumeLocked(*binding) : nullptr;
+    bool admitted = !g_genericCheckedData.generation && !g_genericInflight &&
+        g_genericMode == GenericMode::Normal && inventoryEpoch == g_genericPinnedBootEpoch &&
+        inventoryEpoch == g_genericInventory && data == g_genericPinnedBootData &&
+        !g_genericDataMountReady && volume && volume == g_genericNormal.Data() &&
+        volume->mode == VolumeMode::ReadOnly && binding->parent == g_genericPinnedBootParent &&
+        volume->bytes.length == bytes;
+    if (admitted) {
+        const BlockWriteLease lease{reinterpret_cast<uintptr_t>(binding->parent),
+                                    reinterpret_cast<uintptr_t>(data), volume->bytes.start, bytes};
+        SpinLockAcquire(&g_writeLock);
+        admitted = !g_privateBootWrite.parent && !g_writes.Closed() && !g_writes.Active() &&
+                   g_blockLeases.Install(&lease, 1, true);
+        if (admitted) g_genericCheckedData = {binding->partition, g_genericGeneration, inventoryEpoch, uuid};
+        SpinLockRelease(&g_writeLock);
+    }
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+#endif
 
 bool DeviceGenericBootCheckView(Device* data)
 {

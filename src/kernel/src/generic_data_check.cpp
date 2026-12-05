@@ -14,8 +14,10 @@
 #include "usb_system_fsck_policy.h"
 #include "vfs.h"
 #include "writable_desktop.h"
-#if defined(BROOK_GENERIC_FSCK_STALL_TEST)
+#if defined(BROOK_GENERIC_FSCK_STALL_TEST) || defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
 #include "fw_cfg.h"
+#endif
+#if defined(BROOK_GENERIC_FSCK_STALL_TEST)
 #include "generic_fsck_stall_test.h"
 #endif
 
@@ -24,6 +26,19 @@ namespace {
 
 Device* pending = nullptr;
 uint64_t targetBytes = 0;
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+bool reserveData = false;
+uint64_t targetEpoch = 0;
+
+void ReadWritableDataFixture() {
+    if (!FwCfgAvailable()) return;
+    char value[2]{};
+    const uint32_t count = FwCfgReadFile("opt/brook/generic-writable-data", value, sizeof(value));
+    reserveData = count == 1 && value[0] == '1';
+    if (count && !reserveData) KLog("generic-storage: invalid checked-data fixture request");
+}
+#endif
 
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
 unsigned stallSeconds = 0;
@@ -176,6 +191,14 @@ void Work(void*) {
         Refuse("data identity or geometry changed during the checker");
         return;
     }
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if (reserveData && ShutdownLaunchAllowed()) {
+        uint8_t uuid[16]{};
+        for (unsigned i = 0; i < sizeof(uuid); ++i) uuid[i] = after[104 + i];
+        const bool reserved = DeviceReserveCheckedGenericData(pending, targetEpoch, targetBytes, uuid);
+        KLog("generic-storage: checked-data fixture ownership %s", reserved ? "reserved" : "refused");
+    }
+#endif
     if (!ShutdownLaunchAllowed() || !MountStore(pending)) {
         Refuse("read-only mount or installed profile validation failed");
         return;
@@ -190,6 +213,10 @@ void GenericDataCheckPrepare(Device* data, uint64_t inventoryEpoch, uint64_t byt
     if (data && bytes && DevicePinGenericBootReadOnly(data, inventoryEpoch)) {
         pending = data;
         targetBytes = bytes;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+        targetEpoch = inventoryEpoch;
+        ReadWritableDataFixture();
+#endif
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
         ReadStallFixture();
 #endif
