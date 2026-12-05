@@ -19,6 +19,7 @@ extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "kvmclock.h"
 #include "tsc_clock.h"
 #include "tlb_wait_stats.h"
+#include "tlb_ack_round.h"
 #include "vmware_clock.h"
 #include "vmware_clock_policy.h"
 #include "tick_clock.h"
@@ -1381,9 +1382,14 @@ static inline void TlbServiceLocal(uint32_t cpu)
         __atomic_store_n(&g_cpuTlbAckGen[cpu], gen, __ATOMIC_RELEASE);
 }
 
-// Timeout for the spin-wait: ~10ms at 2.5GHz ≈ 25M iterations of pause loop.
-// Each pause is ~10-100 cycles, so 500K iterations ≈ 5-50ms.
-static constexpr uint64_t TLB_SHOOTDOWN_TIMEOUT = 10000000; // ~10ms at 1GHz loop
+// The acknowledgement wait is bounded in time: see TlbAckRound (10 ms rounds on
+// the stable clock). It was 10,000,000 pause iterations, which measured as more
+// than 227 ms on hardware.
+//
+// The PMM-drain epoch barrier below keeps that iteration count for its own
+// escalation steps. It waits with interrupts on and no lock held, and its last
+// step is a panic, so its (much longer than documented) budget is left alone.
+static constexpr uint64_t TLB_EPOCH_BARRIER_SPINS = 10000000;
 
 // ---------------------------------------------------------------------------
 // BRO-179 passive TLB-epoch barrier (replaces the old IPI-and-wait barrier).
@@ -1691,20 +1697,25 @@ TlbWaitSnapshot TlbWaitStatsRead(){return g_tlbWaitStats.Snapshot();}
 void TlbWaitStatsReset(){g_tlbWaitStats.Reset();}
 static uint64_t TlbWaitNow(){uint64_t now=0;return ReadStableElapsedClockNs(&now)?now:0;}
 
-// Spin until every target CPU has published g_cpuTlbAckGen[i] >= gen. After a
-// timeout, forgive CPUs not running targetCr3 (a context switch reloads CR3 = a
-// full flush, so they hold no stale entries); CPUs still on targetCr3 MUST ack to
-// guarantee no stale writable entry survives (critical for CoW fork). Self-service
-// in the lock-acquire spin guarantees such CPUs eventually ack, so this no longer
-// livelocks. We also advance our own drain epoch while waiting IF=0.
-// Returns the widest set of targets still silent at a spin timeout (0 if none).
+// Spin until every target CPU has published g_cpuTlbAckGen[i] >= gen. At the end
+// of each 10 ms round (TlbAckRound, stable clock), forgive CPUs not running
+// targetCr3 (a context switch reloads CR3 = a full flush, so they hold no stale
+// entries) and re-IPI the rest; CPUs still on targetCr3 MUST ack to guarantee no
+// stale writable entry survives (critical for CoW fork), so the wait for them
+// has no upper bound. Forgiveness depends only on the target's published CR3,
+// never on how long we waited, so a shorter round does not weaken coherence: it
+// only notices a departed target or a lost IPI sooner. Self-service in the
+// lock-acquire spin guarantees same-CR3 CPUs eventually ack, so this does not
+// livelock. We also advance our own drain epoch while waiting IF=0.
+// Returns the widest set of targets still silent at a round end (0 if none).
 static uint64_t TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
                               uint64_t targetCr3, uint64_t addr, uint64_t gen, uint64_t caller)
 {
     uint64_t timedOutMask = 0;
     uint32_t cpuCount = SmpGetCpuCount();
     uint64_t forgivenMask = 0;
-    uint64_t spins = 0;
+    uint64_t rounds = 0;
+    TlbAckRound round(TlbWaitNow());
     for (;;)
     {
         uint64_t remaining = 0;
@@ -1720,7 +1731,7 @@ static uint64_t TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
 
         TlbEpochFlushLocal();
         __asm__ volatile("pause" ::: "memory");
-        if (++spins > TLB_SHOOTDOWN_TIMEOUT)
+        if (round.Expired(TlbWaitNow))
         {
             uint32_t forgiven = 0;
             uint32_t stillWaiting = 0;
@@ -1758,44 +1769,91 @@ static uint64_t TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
                                  forgiven, targetCr3, addr);
                 return timedOutMask;
             }
-            if (!g_hotLogQuiet)
-                SerialPrintf("TLB_SHOOTDOWN: forgave %u, waiting for %u on target CR3=0x%lx\n",
-                             forgiven, stillWaiting, targetCr3);
-            spins = 0;
+            // Keep waiting. SerialPrintf only appends to the deferred tail
+            // once the serial writer is up, so logging here does not extend
+            // the IF=0 wait. Rounds are 10 ms: report the first (hot logs
+            // only) and then one line a second while a target stays silent.
+            ++rounds;
+            if ((rounds == 1 && !g_hotLogQuiet) || rounds % 100 == 0)
+                SerialPrintf("TLB_SHOOTDOWN: cpu %u waited %lu ms, forgave %u, still waiting for %u "
+                             "(mask=0x%lx) on target CR3=0x%lx caller=0x%lx\n", myCpu,
+                             rounds * (TlbAckRound::BoundNs / 1000000), forgiven, stillWaiting,
+                             remaining & ~forgivenMask, targetCr3, caller);
+            round.Restart(TlbWaitNow());
         }
     }
 }
 
+// An initiator that arrives with interrupts on waits for a busy request lock
+// with interrupts on, outside the ticket queue, for up to this long. The queue
+// (TlbLockAcquireServicing) is IF=0 from the moment a ticket is taken, so every
+// CPU that queued behind one slow holder went dark with it: 196 ms of lock wait
+// behind a 227 ms ack wait was measured. After the bound the initiator queues
+// anyway, so a stream of IF=0 queuers cannot starve it.
+static constexpr uint64_t TLB_LOCK_IRQ_ON_WAIT_NS = 100000000; // 100 ms
+static constexpr uint32_t TLB_LOCK_IRQ_ON_RETRIES = 4096;      // bound without a stable clock
+
 static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bool user, uint64_t caller)
 {
-    // Stay on this CPU from local invalidation through target selection.
     uint64_t localFlags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(localFlags) :: "memory");
-    uint64_t cr3;
-    __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
-    if (!user || cr3 == targetCr3) {
-        if (address) __asm__ volatile("invlpg (%0)" :: "r"(address) : "memory");
-        else __asm__ volatile("movq %0, %%cr3" :: "r"(cr3) : "memory");
-    }
+    const bool irqOn = (localFlags & (1ULL << 9)) != 0;
+    uint64_t irqOnSince = 0;
+    uint32_t irqOnRetries = 0;
+    for (;;) {
+        // Stay on this CPU from local invalidation through target selection.
+        // A pass that gives up the CPU to wait for the lock starts again here:
+        // the caller changed the page tables before calling, so an
+        // invalidation and a target set computed at any later time are valid,
+        // and after a migration the previous CPU is an ordinary target.
+        uint64_t cr3;
+        __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
+        if (!user || cr3 == targetCr3) {
+            if (address) __asm__ volatile("invlpg (%0)" :: "r"(address) : "memory");
+            else __asm__ volatile("movq %0, %%cr3" :: "r"(cr3) : "memory");
+        }
 
-    const uint32_t myCpu = SmpCurrentCpuIndex();
-    const uint32_t cpuCount = SmpGetCpuCount();
-    uint64_t targetMask = 0;
-    for (uint32_t i = 0; i < cpuCount; ++i) {
-        if (i == myCpu || !(cpuMask & (1ULL << i))) continue;
-        const auto* info = SmpGetCpu(i);
-        if (!info || !info->online) continue;
-        // Scheduler publishes the next CR3 with interrupts off. If it is
-        // switching away, it cannot use old user entries before the reload.
-        // If it switches in after this check, that reload sees the updated PTE.
-        if (user && __atomic_load_n(&info->currentCr3, __ATOMIC_ACQUIRE) != targetCr3)
-            continue;
-        targetMask |= 1ULL << i;
-    }
+        const uint32_t myCpu = SmpCurrentCpuIndex();
+        const uint32_t cpuCount = SmpGetCpuCount();
+        uint64_t targetMask = 0;
+        for (uint32_t i = 0; i < cpuCount; ++i) {
+            if (i == myCpu || !(cpuMask & (1ULL << i))) continue;
+            const auto* info = SmpGetCpu(i);
+            if (!info || !info->online) continue;
+            // Scheduler publishes the next CR3 with interrupts off. If it is
+            // switching away, it cannot use old user entries before the reload.
+            // If it switches in after this check, that reload sees the updated PTE.
+            if (user && __atomic_load_n(&info->currentCr3, __ATOMIC_ACQUIRE) != targetCr3)
+                continue;
+            targetMask |= 1ULL << i;
+        }
+        if (!targetMask) break;
 
-    if (targetMask) {
+        // The statistics time the IF=0 part only: this pass.
         const uint64_t waitStart = TlbWaitNow();
-        const uint64_t flags = TlbLockAcquireServicing(myCpu);
+        uint64_t flags = 0;
+        bool queue = !irqOn;
+        if (irqOn && irqOnRetries) {
+            if (!irqOnSince) irqOnSince = waitStart;
+            queue = irqOnRetries >= TLB_LOCK_IRQ_ON_RETRIES ||
+                    (waitStart && irqOnSince && waitStart > irqOnSince &&
+                     waitStart - irqOnSince >= TLB_LOCK_IRQ_ON_WAIT_NS);
+        }
+        if (queue) {
+            flags = TlbLockAcquireServicing(myCpu);
+        } else if (!IrqSpinLockTryAcquire(&g_tlbRequest.lock, &flags)) {
+            // Busy. Nothing is held and nothing computed above is kept, so
+            // take interrupts (ticks, and the holder's shootdown IPI if this
+            // CPU is one of its targets) until the lock looks free.
+            if (!irqOnRetries++) g_tlbWaitStats.IrqOnLockWait();
+            __asm__ volatile("sti" ::: "memory");
+            for (uint32_t i = 0; i < 256 &&
+                 __atomic_load_n(&g_tlbRequest.lock.serving, __ATOMIC_ACQUIRE) !=
+                 __atomic_load_n(&g_tlbRequest.lock.next, __ATOMIC_RELAXED); ++i)
+                __asm__ volatile("pause" ::: "memory");
+            __asm__ volatile("cli" ::: "memory");
+            continue;
+        }
         const uint64_t waitLocked = TlbWaitNow();
         g_tlbRequest.targetCr3 = targetCr3;
         g_tlbRequest.addr = address;
@@ -1807,8 +1865,9 @@ static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bo
         const uint64_t pending = TlbShootdownWait(myCpu, targetMask, targetCr3, address, gen, caller);
         IrqSpinLockRelease(&g_tlbRequest.lock, flags);
         g_tlbWaitStats.Complete(waitStart, waitLocked, TlbWaitNow(), myCpu, caller, pending);
+        break;
     }
-    if (localFlags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+    if (irqOn) __asm__ volatile("sti" ::: "memory");
 }
 
 void TlbShootdown(uint64_t targetCr3, uint64_t virtualAddr, uint64_t cpuMask)
@@ -1916,12 +1975,14 @@ void TlbFlushAllCpusBarrier()
 
         __asm__ volatile("pause" ::: "memory");
 
-        // First escalation after a short passive grace (~10ms); each subsequent
-        // NMI round waits longer (~40ms) and re-sends, to ride out a CPU briefly
+        // First escalation after a passive grace; each subsequent NMI round
+        // waits four times longer and re-sends, to ride out a CPU briefly
         // trapped in an SMI (which masks NMI) before declaring a genuine wedge.
+        // These are pause-iteration counts (hundreds of ms each on hardware),
+        // not the "~10ms"/"~40ms" once documented here.
         const uint64_t limit = (nmiRounds == 0)
-                                   ? TLB_SHOOTDOWN_TIMEOUT
-                                   : (TLB_SHOOTDOWN_TIMEOUT * 4);
+                                   ? TLB_EPOCH_BARRIER_SPINS
+                                   : (TLB_EPOCH_BARRIER_SPINS * 4);
         if (++spins > limit)
         {
             if (nmiRounds < BARRIER_MAX_NMI_ROUNDS)

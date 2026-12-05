@@ -4,12 +4,13 @@
 namespace brook {
 
 // How long TLB-shootdown initiators keep interrupts off. An initiator waits
-// IF=0 first for the single global request lock and then for every target CPU's
-// acknowledgement, so one unresponsive target stalls the initiator, and every
-// CPU queued behind it for the lock, with no timer ticks. Diagnostic only:
+// IF=0 for every target CPU's acknowledgement, and for the single global
+// request lock when it queues for it (a caller that had interrupts off, or one
+// whose interrupts-on wait ran out), so one unresponsive target stalls the
+// initiator and the CPUs queued behind it, with no timer ticks. Diagnostic only:
 // lock-free relaxed counters, each field individually consistent.
 struct TlbWaitSnapshot {
-    uint64_t calls=0,slow=0,timeouts=0,forgiven=0,invalidClock=0;
+    uint64_t calls=0,slow=0,timeouts=0,forgiven=0,invalidClock=0,irqOnLockWaits=0;
     uint64_t maxTotalNs=0,maxLockNs=0,maxAckNs=0,maxEndNs=0,maxCaller=0,maxCpu=0,maxPendingMask=0;
     uint64_t lastTimeoutNs=0,lastTimeoutCaller=0,lastTimeoutCpu=0,lastTimeoutPendingMask=0;
 };
@@ -29,7 +30,10 @@ class TlbWaitStats {
     }
 public:
     static constexpr uint64_t SlowNs=1000000;
-    // The acknowledgement wait hit its spin bound with `pendingMask` targets
+    // An initiator found the request lock busy and waited for it with
+    // interrupts on (not part of the IF=0 times below).
+    void IrqOnLockWait(){Add(s_.irqOnLockWaits);}
+    // The acknowledgement wait ended a 10 ms round (TlbAckRound) with `pendingMask` targets
     // still silent; `forgiven` of them (not running the target CR3) were dropped.
     void Timeout(uint64_t now,uint64_t cpu,uint64_t caller,uint64_t pendingMask,uint64_t forgiven){
         Add(s_.timeouts);Add(s_.forgiven,forgiven);
@@ -53,7 +57,7 @@ public:
     void Reset(){
         uint64_t* const fields[]={&s_.calls,&s_.slow,&s_.timeouts,&s_.forgiven,&s_.invalidClock,&s_.maxTotalNs,
             &s_.maxLockNs,&s_.maxAckNs,&s_.maxEndNs,&s_.maxCaller,&s_.maxCpu,&s_.maxPendingMask,&s_.lastTimeoutNs,
-            &s_.lastTimeoutCaller,&s_.lastTimeoutCpu,&s_.lastTimeoutPendingMask};
+            &s_.lastTimeoutCaller,&s_.lastTimeoutCpu,&s_.lastTimeoutPendingMask,&s_.irqOnLockWaits};
         for(uint64_t* v:fields)Store(*v,0);
     }
     TlbWaitSnapshot Snapshot()const{
@@ -63,7 +67,7 @@ public:
         o.maxAckNs=Load(s_.maxAckNs);o.maxEndNs=Load(s_.maxEndNs);o.maxCaller=Load(s_.maxCaller);o.maxCpu=Load(s_.maxCpu);
         o.maxPendingMask=Load(s_.maxPendingMask);o.lastTimeoutNs=Load(s_.lastTimeoutNs);
         o.lastTimeoutCaller=Load(s_.lastTimeoutCaller);o.lastTimeoutCpu=Load(s_.lastTimeoutCpu);
-        o.lastTimeoutPendingMask=Load(s_.lastTimeoutPendingMask);return o;
+        o.lastTimeoutPendingMask=Load(s_.lastTimeoutPendingMask);o.irqOnLockWaits=Load(s_.irqOnLockWaits);return o;
     }
 };
 TlbWaitSnapshot TlbWaitStatsRead();

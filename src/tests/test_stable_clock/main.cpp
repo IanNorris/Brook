@@ -1,9 +1,11 @@
 // Stable elapsed-clock selection (pvclock on KVM, invariant TSC on bare metal)
-// and the TLB-shootdown IRQ-off wait statistics.
+// the TLB-shootdown IRQ-off wait statistics and the time-based ack-wait bound.
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include "../../kernel/src/stable_clock.h"
 #include "../../kernel/src/tlb_wait_stats.h"
+#include "../../kernel/src/tlb_ack_round.h"
 #include "../../kernel/src/wake_scan_handoff.h"
 using namespace brook;
 namespace {int failures=0;}
@@ -100,10 +102,86 @@ static void TlbWaits(){
     CHECK(s.maxTotalNs==552000000 && s.maxLockNs==1000000 && s.maxAckNs==551000000);
     CHECK(s.maxCpu==5 && s.maxCaller==0xbbbb && s.maxPendingMask==0x801 && s.maxEndNs==553000000);
     CHECK(s.lastTimeoutCpu==5 && s.lastTimeoutCaller==0xbbbb && s.lastTimeoutPendingMask==0x801 && s.lastTimeoutNs==700000000);
+    stats.IrqOnLockWait();stats.IrqOnLockWait();CHECK(stats.Snapshot().irqOnLockWaits==2);
     stats.Reset();s=stats.Snapshot();CHECK(!s.calls && !s.slow && !s.timeouts && !s.maxTotalNs && !s.lastTimeoutCaller);
+    CHECK(!s.irqOnLockWaits);
+}
+
+// The acknowledgement wait's round is bounded by elapsed time, whatever one
+// pause iteration costs. Returns the ns at which the round expired.
+static uint64_t RunRound(TlbAckRound& round,uint64_t& clock,uint64_t nsPerSpin,uint64_t* spins=nullptr){
+    uint64_t n=0;
+    for(;;){
+        clock+=nsPerSpin;++n;
+        if(round.Expired([&]{return clock;}))break;
+    }
+    if(spins)*spins=n;
+    return clock;
+}
+static void TlbRounds(){
+    const uint64_t bound=TlbAckRound::BoundNs,stride=TlbAckRound::ClockStride;
+    CHECK(bound==10000000);
+    // The measured hardware case: 10,000,000 iterations took more than 227 ms
+    // (about 23 ns each). The round now ends at 10 ms, not after 10M spins.
+    for(uint64_t nsPerSpin:{uint64_t{5},uint64_t{23},uint64_t{140},uint64_t{25000}}){
+        uint64_t clock=1000000000,spins=0;const uint64_t start=clock;
+        TlbAckRound round(clock);
+        const uint64_t end=RunRound(round,clock,nsPerSpin,&spins);
+        CHECK(end-start>=bound && end-start<bound+stride*nsPerSpin);
+        CHECK(spins<TlbAckRound::FallbackSpins && round.Spins()==spins);
+        // The next round is bounded the same way: a silent target on the
+        // target CR3 is re-IPIed every 10 ms for as long as it takes.
+        round.Restart(clock);
+        const uint64_t second=RunRound(round,clock,nsPerSpin);
+        CHECK(second-end>=bound && second-end<bound+stride*nsPerSpin);
+    }
+    // It does not expire early, and reads the clock once per stride.
+    {
+        uint64_t clock=5000,reads=0;TlbAckRound round(clock);
+        for(uint64_t i=0;i<stride*100;++i){
+            clock+=10;
+            CHECK(!round.Expired([&]{++reads;return clock;}));
+        }
+        CHECK(reads==100);
+    }
+    // No stable clock at all: the old iteration bound still ends the round.
+    {
+        TlbAckRound round(0);uint64_t n=0;
+        while(!round.Expired([]{return uint64_t{0};}))++n;
+        CHECK(n+1==TlbAckRound::FallbackSpins);
+    }
+    // The clock becomes readable mid-round: the bound runs from the first
+    // sample, never from a zero start (which would expire at once).
+    {
+        TlbAckRound round(0);uint64_t clock=900000000000,n=0;bool ok=false;
+        const uint64_t first=clock;uint64_t firstSample=0;
+        for(;;){
+            ++n;if(n>1000)ok=true;
+            if(ok)clock+=100;
+            if(round.Expired([&]{if(ok && !firstSample)firstSample=clock;return ok?clock:uint64_t{0};}))break;
+        }
+        CHECK(firstSample>=first && clock-firstSample>=bound && clock-firstSample<bound+stride*100);
+    }
+    // A sample that precedes the start (another CPU's bounded offset) restarts
+    // the measurement instead of producing a huge unsigned difference.
+    {
+        TlbAckRound round(1000000);uint64_t clock=999000,n=0;
+        for(;n<stride;++n)CHECK(!round.Expired([&]{return clock;}));
+        clock=999000+bound-1;
+        for(n=0;n<stride;++n)CHECK(!round.Expired([&]{return clock;}));
+        clock=999000+bound;bool expired=false;
+        for(n=0;n<stride;++n)expired|=round.Expired([&]{return clock;});
+        CHECK(expired);
+    }
+    // A custom bound.
+    {
+        uint64_t clock=77;TlbAckRound round(clock,1000000);
+        const uint64_t end=RunRound(round,clock,50);
+        CHECK(end-77>=1000000 && end-77<1000000+stride*50);
+    }
 }
 
 int main(){
-    Selection();HandoffNeedsClock();TlbWaits();
+    Selection();HandoffNeedsClock();TlbWaits();TlbRounds();
     std::printf("STABLE_CLOCK %s\n",failures?"FAIL":"PASS");return failures?1:0;
 }
