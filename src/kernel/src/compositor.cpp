@@ -577,7 +577,7 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     g_debugFrame.state=DebugFrameState::Pending;
     g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-    if (!overlay) __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
+    if (!overlay && windowId) __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
 #endif
     CompositorWake();
     return g_debugFrame;
@@ -775,6 +775,44 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
     }
     const uint64_t protectionEpoch = WmCaptureProtectionEpoch();
     const bool protectedScene = protectionEpoch != 0;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (!softwareFrame && !protectedScene && !g_debugFrameWindowId) {
+        NvGlassCaptureView retained{};
+        auto result=NvGlassReadRetained(0,retained);
+        if (result==NvGlassCaptureResult::Busy) return;
+        if (result==NvGlassCaptureResult::Ready) {
+            if (!EnsureDebugFrameBufferLocked(uint64_t(retained.width)*retained.height*4)) {
+                g_debugFrame.state=DebugFrameState::Failed;
+                return;
+            }
+            auto* destination=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
+            g_debugFrameCleanAddress=0;
+            result=NvGlassReadRetained(0,retained,destination);
+            if (result!=NvGlassCaptureResult::Ready || SessionLocked() ||
+                g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() || WmCaptureProtectionEpoch()) return;
+            g_debugFrame.width=retained.width;
+            g_debugFrame.height=retained.height;
+            g_debugFrame.stride=retained.width;
+            g_debugFrame.address=g_debugFrameBuffer.raw();
+            g_debugFrame.tick=retained.tick;
+            g_debugFrame.epoch=retained.epoch;
+            g_debugFrame.source=BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED;
+            g_debugFrame.presentationMode=BROOK_DEBUG_FRAME_PRESENT_NONE;
+            g_debugFrame.plane=BROOK_DEBUG_FRAME_PLANE_UNREAD;
+            g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
+            g_debugFrameProtectionEpoch=0;
+            g_debugFrame.state=DebugFrameState::Ready;
+            return;
+        }
+        if (result==NvGlassCaptureResult::Live)
+            __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
+        if (result==NvGlassCaptureResult::Missing && (!presented.pixels || g_nvGlassPrimaryPresented)) {
+            g_debugFrame.state=DebugFrameState::Failed;
+            return;
+        }
+    }
+#endif
+    if (!presented.pixels) return;
     static CapturePrivacy softwarePrivacy;
     softwarePrivacy.count = protectedScene && captureScene ? WmGetCaptureMasks(softwarePrivacy.masks) : 0;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -6033,8 +6071,12 @@ static void CompositorLoop()
 {
     CompositorMutexGuard displayFrame(&g_linearDisplayFrameLock);
     FrameTimingScope framePhase(FramePhase::Preparation);
-    if (!g_physFb)
+    if (!g_physFb) {
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        CaptureCompletedDebugFrame(0,{});
+#endif
         return;
+    }
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
     if (SessionLocked()) { CompositorLockedFrame(); return; }

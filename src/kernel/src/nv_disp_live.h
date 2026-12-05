@@ -79,6 +79,15 @@ int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t heig
                        const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,
                        uint64_t policyMarker,uint64_t policyMaterial,
                        uint64_t owner,uint64_t display,uint64_t replacementGeneration);
+enum class NvGlassCaptureResult : uint8_t { Live, Missing, Busy, Ready };
+struct NvGlassCaptureView {
+    uint32_t width = 0, height = 0;
+    uint64_t order = 0, epoch = 0, tick = 0;
+};
+// Probe metadata with no pixels, then copy the exact retained slot via CE.
+// A detached head is never ticked, retrained or rearmed by capture.
+NvGlassCaptureResult NvGlassReadRetained(uint32_t head, NvGlassCaptureView& view,
+                                        uint32_t* pixels = nullptr);
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);

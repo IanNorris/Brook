@@ -72,15 +72,18 @@ struct NvCeReadback {
         ops = next;
     }
     bool Available() const { return ops && !failed; }
+    int RetirePending() {
+        if (!pending) return failed ? -1 : 1;
+        const int result = ops ? ops->wait(pending, 0) : -1;
+        if (result < 0) failed = true;
+        if (result != 0) pending = 0;
+        return result;
+    }
     template<class Wait>
     int CopyWithWait(const NvCeJob& job, uint64_t* bytes, Wait wait) {
         if (!Available()) return 0;
-        if (pending) {
-            const int retired = ops->wait(pending, 0);
-            if (retired < 0) failed = true;
-            if (retired <= 0) return retired;
-            pending = 0;
-        }
+        const int retired = RetirePending();
+        if (retired <= 0) return retired;
         const int kicked = ops->kick(job, bytes, &pending);
         if (kicked < 0) failed = true;
         if (kicked <= 0) return kicked;

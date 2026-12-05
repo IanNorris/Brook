@@ -17,6 +17,8 @@
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
 #include "nv_disp_live.h"
+#include "nv_glass_capture.h"
+#include "session_lock.h"
 #include "bridge_reply.h"
 #include "nv_disp_runner.h"
 #include "nv_disp_head_runner.h"
@@ -333,6 +335,7 @@ struct NvPresenterState{
     bool ceInflight=false,shadowContig=false;int8_t ceBb=-1;uint32_t ceTicket=0,ceN=0;NvCeRect ceRects[100]{};
     uint64_t ceWaitNs=0,ceKicks=0,ceFlipsFromPoll=0;
     uint64_t glassEpoch[LiveFlipper::kMaxBuffers]{};
+    NvGlassCaptureHistory<LiveFlipper::kMaxBuffers> capture;
     // Zero-copy step 2 (head 0): the hole (output-local; empty = none) and whose layer fills it,
     // the layer frame (seq) the last flip copied, and, for the kicked copy, the layer it reads.
     DamageRect hole{};uint32_t holeSlot=0;uint64_t holeIdentity=0,holeSeqFlipped=0;bool holeFlipped=false;
@@ -381,6 +384,18 @@ uint32_t g_glassCopyHead = NvGlassHeads;
 int8_t g_glassCopySlot = -1;
 int8_t g_glassCaptureSlot = -1;
 uint32_t g_glassCaptureHead = 0; // the head g_glassCaptureSlot belongs to
+bool g_glassCaptureCopying = false;
+
+void ReapGlassCaptureLocked()
+{
+    if (g_glassCaptureSlot < 0 || g_glassCaptureCopying ||
+        g_ceReadback.RetirePending() == 0) return;
+    // Fixed scanout VRAM never returns to the allocator during this boot.
+    // On terminal CE failure no image is usable and staging stays quarantined.
+    g_glassCaptureSlot = -1;
+    g_glassCaptureHead = 0;
+}
+
 bool g_ceStopPending = false;
 
 uint32_t g_glassUncertainHead=NvGlassHeads;
@@ -597,7 +612,9 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     // Static mode software writes only the retained slot. Once it is the
     // sole scanning slot, copying there deliberately allows tearing.
     const bool scanning=single&&f.front==bb&&f.armed<0&&f.queued<0;
-    if(!scanning&&!SlotWritableLocked(o,bb,ce)){++p.noBuffer;return 0;}
+    if((o==g_glassCaptureHead && bb==g_glassCaptureSlot) ||
+       (!scanning&&!SlotWritableLocked(o,bb,ce))){++p.noBuffer;return 0;}
+    p.capture.Invalidate(bb);
     if(p.glassEpoch[bb])p.age.Stale(bb);
     p.glassEpoch[bb]=0;
     f.ClearPolicy(bb); // The software copy can write the scanning slot in place.
@@ -825,6 +842,7 @@ uint32_t NvPrimaryPoll(){
         ++g_busyHist[busy<2000?0:busy<4000?1:busy<8000?2:busy<16000?3:4];g_loopPresented=false;}
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock)){++g_pollBusy;return g_presenter[0].active?WakeMsUnlocked():2;}
+    ReapGlassCaptureLocked();
     uint32_t ms=16;bool lost1=false;
     if(g_presenter[0].active&&g_driver.Live(0)){
         g_driver.Tick();
@@ -911,6 +929,7 @@ bool MapPresenter(NvPresenterState& p,LiveFlipper& f,const nvdisp::Surface& thir
     AddExtraGlassSlot(p,f);
     p.age.Reset();p.lastUs=0;p.needFull=false;
     for(auto& epoch:p.glassEpoch)epoch=0;
+    p.capture.Reset();
     p.glassDamage.Reset();
     if(!p.shadow){
         // Physically contiguous and 2 MiB aligned when the PMM has the run (the CE present
@@ -934,6 +953,7 @@ void ClearPresenterSlots(uint32_t head,uint32_t first){
     for(uint32_t slot=first;slot<p.nbuf;++slot) {
         if (!p.px[slot] || (head == g_glassCopyHead && int8_t(slot) == g_glassCopySlot) ||
             (head == g_glassCaptureHead && int8_t(slot) == g_glassCaptureSlot)) continue;
+        p.capture.Invalidate(slot);
         for(uint64_t i=0;i<count;++i)p.px[slot][i]=0xff000000u;
     }
     __asm__ volatile("sfence":::"memory");
@@ -961,7 +981,8 @@ bool PresenterOnLocked(){
 bool Presenter1OnLocked(){
     auto& p=g_presenter[1];
     if(p.active)return true;
-    if(g_glassCopyHead==1 || g_glassUncertainHead==1 || !g_presenter[0].active||!g_driver.Live(0))return false;
+    if((g_glassCaptureHead==1 && g_glassCaptureSlot>=0) ||
+       g_glassCopyHead==1 || g_glassUncertainHead==1 || !g_presenter[0].active||!g_driver.Live(0))return false;
     if(!g_driver.Live(1)){
         if(!(g_head.st.live||g_head.st.paused)&&!ConfigureHead())return false;
         if(!g_driver.Up1())return false;
@@ -1411,6 +1432,7 @@ void DpWatchThread(void*)
             __atomic_add_fetch(&g_dpWatchBusy, 1u, __ATOMIC_RELAXED);
             continue;
         }
+        ReapGlassCaptureLocked();
         if (g_glassCopyHead < NvGlassHeads || g_glassCaptureSlot >= 0) {
             NvAuxRelease(lock);
             continue;
@@ -1575,6 +1597,7 @@ void NvDispSnapLocked(const char* why){
 void NvDispSnap(const char* why){NvAuxLock* lock=NvAuxSharedLock();NvAuxAcquire(lock);NvDispSnapLocked(why);NvAuxRelease(lock);}
 namespace { void SnapOnFail(uint32_t){NvDispSnapLocked("flip-failed");} }
 bool NvDispDrainCePresentLocked() {
+    ReapGlassCaptureLocked();
     return g_glassCopyHead >= NvGlassHeads && g_glassCaptureSlot < 0 && CeFinishLocked();
 }
 void NvDispSetCeStopPendingLocked(bool pending) { g_ceStopPending = pending; }
@@ -2064,6 +2087,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         job.dst_vram=p.vram[bb]+uint64_t(copy.y0)*job.dst_pitch+uint32_t(copy.x0)*4;
         job.video_src=blockHeight?video:video+crop.offset+uint64_t(copy.y0)*stride+uint32_t(copy.x0)*4;
         job.video_block_height=uint8_t(blockHeight);
+        const auto captureSession=SessionLockCaptureEpoch();
+        p.capture.Invalidate(bb);
         uint64_t bytes=0;uint32_t ticket=0;
         const int kicked=g_ceOps->kick(job,&bytes,&ticket);
         if(kicked<=0){
@@ -2130,6 +2155,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             DesktopNvRendererOwnedBy(owner) ?
             g_directAdmission.ReplacementTag(owner,display,head,replacementGeneration) : 0;
         if(f.Present(bb,mark,policyMaterial,replacement)<0){frames.Reset();return -5;}
+        p.capture.Completed(bb,epoch,ApicTickCount(),captureSession,
+                            SessionLockCaptureEpoch(),WmCaptureProtectionEpoch());
         if(damage)frames.Commit(*damage,bb,change,mark?candidate:NvGlassRepairProof{},sourceId,stride);
         else frames.Reset();
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;
@@ -2179,7 +2206,7 @@ bool ReadGlassSlotLocked(NvAuxLock* lock, bool unlock, uint32_t* pixels, uint32_
         return result == kCaptureBusy ? 0 : result;
     });
     if (copied < 0) KPrintf("nv-display: BAR1 pool capture CE failed, staging quarantined\n");
-    if (copied != 1) return false;
+    if (copied != 1 || bytes != uint64_t(width)*height*4 || bytes > nvbar1::kScanoutSlot) return false;
     if (unlock) NvAuxRelease(lock);
     const auto* staged = reinterpret_cast<const uint8_t*>(PhysToVirt(staging).raw());
     if (dstStride == width) memcpy(pixels, staged, bytes);
@@ -2191,6 +2218,48 @@ bool ReadGlassSlotLocked(NvAuxLock* lock, bool unlock, uint32_t* pixels, uint32_
     }
     if (unlock) NvAuxAcquire(lock);
     return true;
+}
+
+NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,uint32_t* pixels)
+{
+    if(head>=NvGlassHeads)return NvGlassCaptureResult::Missing;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return NvGlassCaptureResult::Busy;
+    const auto result=[&]{
+        auto& p=g_presenter[head];
+        const auto link=g_dpWatch[head].state;
+        const bool linked=!__atomic_load_n(&g_dpWatchEnabled,__ATOMIC_ACQUIRE) ||
+            link==nvdisp::DpLinkState::Trained || link==nvdisp::DpLinkState::Idle;
+        if(p.active && g_driver.Live(head) && linked && !g_dpReconnect[head].drain &&
+           !(NvGlassBlankedHeadMask()&(1u<<head)) && NvAuxSinkDetect(kDpWatchRoutes[head].aux)!=0)
+            return NvGlassCaptureResult::Live;
+        ReapGlassCaptureLocked();
+        if(g_glassCaptureSlot>=0 || g_ceStopPending)return NvGlassCaptureResult::Busy;
+        if(!g_ceReadback.Available() || !p.width || p.width>4096 || !p.height || p.height>2160 ||
+           p.pitchPx<p.width || SessionLocked())
+            return NvGlassCaptureResult::Missing;
+        const uint64_t session=SessionLockCaptureEpoch();
+        const int8_t slot=p.capture.Newest(p.nbuf,session,WmCaptureProtectionEpoch());
+        if(slot<0)return NvGlassCaptureResult::Missing;
+        const auto stamp=p.capture.slots[slot];
+        if(!pixels) {
+            view={p.width,p.height,stamp.order,stamp.epoch,stamp.tick};
+            return NvGlassCaptureResult::Ready;
+        }
+        if(view.order!=stamp.order || view.width!=p.width || view.height!=p.height)
+            return NvGlassCaptureResult::Busy;
+        g_glassCaptureSlot=slot;
+        g_glassCaptureHead=head;
+        g_glassCaptureCopying=true;
+        const bool copied=ReadGlassSlotLocked(lock,true,pixels,p.width,p.height,p.width,p.vram[slot],p.pitchPx*4);
+        g_glassCaptureCopying=false;
+        ReapGlassCaptureLocked();
+        if(!copied || p.capture.slots[slot].order!=stamp.order || SessionLocked() || !stamp.Eligible(SessionLockCaptureEpoch(),WmCaptureProtectionEpoch()))
+            return NvGlassCaptureResult::Busy;
+        return NvGlassCaptureResult::Ready;
+    }();
+    NvAuxRelease(lock);
+    return result;
 }
 
 bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t height,uint32_t stride,uint64_t* epoch){
@@ -2209,7 +2278,9 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
         if (!src && !g_backend.StaticBar1()) return false;
         *epoch=p.glassEpoch[front];
         if(!*epoch || !pixels)return true;
+        ReapGlassCaptureLocked();
         if (g_glassCaptureSlot >= 0 || g_ceStopPending) return false;
+        g_glassCaptureCopying=true;
         g_glassCaptureSlot = front;
         g_glassCaptureHead = head;
         const bool unlock = lock->FrameUnlocked();
@@ -2223,8 +2294,8 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
                 __builtin_memcpy(pixels+uint64_t(y)*stride,src+uint64_t(y)*pitch,uint64_t(width)*4);
             if (unlock) NvAuxAcquire(lock);
         }
-        g_glassCaptureSlot = -1;
-        g_glassCaptureHead = 0;
+        g_glassCaptureCopying=false;
+        ReapGlassCaptureLocked();
         return ok;
     }();
     NvAuxRelease(lock);

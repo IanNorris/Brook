@@ -52,7 +52,8 @@ struct BrookDebugFrameRequest {
     uint64_t window_incarnation;
 };
 enum { BROOK_DEBUG_FRAME_SOURCE_FLIP=4, BROOK_DEBUG_FRAME_SOURCE_ZERO_COPY=5,
-       BROOK_DEBUG_FRAME_SOURCE_DIRECT_CLIENT=6, BROOK_DEBUG_FRAME_SOURCE_WINDOW_BUFFER=7 };
+       BROOK_DEBUG_FRAME_SOURCE_DIRECT_CLIENT=6, BROOK_DEBUG_FRAME_SOURCE_WINDOW_BUFFER=7,
+       BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED=8 };
 /* What primary plane A was fetching when the pixels were copied. UNREAD:
  * no plane readback on this build/device (the GOP or VM framebuffer is the
  * display). UNKNOWN: an unrecognised surface; the GOP was copied instead. */
