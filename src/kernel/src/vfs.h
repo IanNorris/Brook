@@ -300,6 +300,7 @@ extern "C" bool VfsUnmount(const char* mountPoint);
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
 // AdmissionLost means the selected backing was detached, but its checked
 // storage grant changed before the completion could be recorded.
+int VfsCheckGenericWritableBacking(Device* data, uint8_t drive, uint64_t publication);
 enum class GenericProfileRetire { Retained, Retired, AdmissionLost };
 GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication);
 #endif

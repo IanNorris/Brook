@@ -30,14 +30,6 @@ uint64_t targetBytes = 0;
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
 bool reserveData = false;
 uint64_t targetEpoch = 0;
-
-void ReadWritableDataFixture() {
-    if (!FwCfgAvailable()) return;
-    char value[2]{};
-    const uint32_t count = FwCfgReadFile("opt/brook/generic-writable-data", value, sizeof(value));
-    reserveData = count == 1 && value[0] == '1';
-    if (count && !reserveData) KLog("generic-storage: invalid checked-data fixture request");
-}
 #endif
 
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
@@ -215,7 +207,12 @@ void Work(void*) {
             uint8_t uuid[16]{};
             for (unsigned i = 0; i < sizeof(uuid); ++i) uuid[i] = after[104 + i];
             const bool reserved = DeviceReserveCheckedGenericData(pending, targetEpoch, targetBytes, uuid, publication);
-            KLog("generic-storage: checked-data fixture ownership %s", reserved ? "reserved" : "refused");
+            if (reserved) {
+                const int staged = VfsCheckGenericWritableBacking(pending, CheckedStoreDrive, publication);
+                KLog("generic-storage: checked-data unpublished backing and home probe=%d", staged);
+            } else {
+                KLog("generic-storage: checked-data fixture ownership refused");
+            }
         }
     }
 #endif
@@ -225,13 +222,22 @@ void Work(void*) {
 }
 }
 
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+bool GenericWritableDataFixtureRequested() {
+    if (!FwCfgAvailable()) return false;
+    char value[2]{};
+    const uint32_t count = FwCfgReadFile("opt/brook/generic-writable-data", value, sizeof(value));
+    return count == 1 && value[0] == '1';
+}
+#endif
+
 void GenericDataCheckPrepare(Device* data, uint64_t inventoryEpoch, uint64_t bytes) {
     if (data && bytes && DevicePinGenericBootReadOnly(data, inventoryEpoch)) {
         pending = data;
         targetBytes = bytes;
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
         targetEpoch = inventoryEpoch;
-        ReadWritableDataFixture();
+        reserveData = GenericWritableDataFixtureRequested();
 #endif
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
         ReadStallFixture();

@@ -894,8 +894,17 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         static_assert(brook::DesktopUid == 1000);
         const char* paths[] = {sessionPath, tmpPath, dataPath};
         for (const char* path : paths) {
-            brook::VnodeStat st{};
-            if (path == dataPath && brook::VfsStatPath("/etc/volatile-desktop", &st) != 0) continue;
+            bool diagnosticData = false;
+            if (path == dataPath) {
+                brook::VnodeStat st{};
+                if (brook::VfsStatPath("/etc/volatile-desktop", &st) != 0) {
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+                    diagnosticData = genericHasPolicy && !genericRecovery &&
+                        brook::GenericWritableDataFixtureRequested();
+#endif
+                    if (!diagnosticData) continue;
+                }
+            }
             const uint16_t mode = path == tmpPath ? 01777 : 0755;
             brook::VfsPath root{}, target{};
             int error = brook::VfsPathRoot(&root);
@@ -927,6 +936,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                 }
             }
             brook::VfsPathRelease(target);brook::VfsPathRelease(root);
+            if (error && diagnosticData) {
+                brook::KLog("generic-storage: cannot prepare diagnostic RAM /data (%d)", error);
+                continue;
+            }
             if (error) KernelPanic("volatile desktop mount failed path=%s error=%d", path, error);
             brook::SerialPrintf("VFS: volatile desktop %s ready (RAM only, nodev,nosuid)\n", path);
         }

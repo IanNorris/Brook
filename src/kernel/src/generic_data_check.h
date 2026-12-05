@@ -8,6 +8,9 @@ namespace brook {
 struct Device;
 void GenericDataCheckPrepare(Device*, uint64_t inventoryEpoch, uint64_t bytes);
 void GenericDataCheckStart();
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+bool GenericWritableDataFixtureRequested();
+#endif
 
 inline bool GenericDataCheckPreflight(const uint8_t (&header)[1024], uint64_t bytes,
                                      LargeExt2Geometry& geometry) {

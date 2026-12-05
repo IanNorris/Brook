@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "device.h"
 #include "device_storage_policy.h"
+#include "ext2_vfs.h"
 #include "vfs_object.h"
 #include "vfs_path.h"
 #include "mount_namespace.h"
@@ -1853,6 +1854,88 @@ void VfsRelease(Vnode* vn)
 }
 
 #include "vfs_retained_ops.inc"
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+namespace {
+struct CheckedGenericBacking {
+    void* fs = nullptr;
+    VfsObject* root = nullptr;
+    VfsObject* home = nullptr;
+    VfsPath homeTarget{};
+
+    ~CheckedGenericBacking() {
+        VfsPathRelease(homeTarget);
+        VfsObjectRelease(home);
+        VfsObjectRelease(root);
+        Ext2DiscardUnpublishedCheckedBacking(fs);
+    }
+};
+
+static int CheckedGenericDirectory(VfsObject* parent, const char* name, VfsObject** child,
+                                   bool desktopOwned)
+{
+    if (!parent || !parent->ops->lookup) return -95;
+    if (const int error = parent->ops->lookup(parent, name, child, false)) return error;
+    VnodeStat stat{};
+    if (const int error = VfsObjectStatLocked(*child, &stat)) return error;
+    if (!stat.isDir || stat.isSymlink) return -20;
+    if (desktopOwned && (stat.uid != 1000 || stat.gid != 1000 || (stat.mode & 0300) != 0300))
+        return -13;
+    return 0;
+}
+
+static int PrepareCheckedGenericBacking(Device* data, uint8_t drive, uint64_t publication,
+                                        CheckedGenericBacking& prepared)
+{
+    if (!data || !publication || Ext2BoundDevice(drive) != data ||
+        !DeviceMayRetireCheckedGenericProfile(data, publication)) return -13;
+    VfsPath root{};
+    if (const int error = VfsMountRootLocked(g_rootMount, &root)) return error;
+    VfsOwnedWalk nix, ram, home;
+    int error = VfsWalkAtLocked(root, root, "/nix", nix, {false});
+    if (!error) error = VfsWalkAtLocked(root, root, "/data", ram, {false});
+    if (!error) error = VfsWalkAtLocked(root, root, "/data/home", home, {false});
+    VfsPathRelease(root);
+    if (error) return error;
+
+    const auto* previous = static_cast<const MountEntry*>(nix.value.object.attachment);
+    const auto* temp = static_cast<const MountEntry*>(ram.value.object.attachment);
+    if (!previous || previous->publication != publication || previous->backing->pdrv != drive ||
+        !StrEq(previous->fsType, "ext2") || !VfsReadOnly(previous) || previous->backing->references != 1 ||
+        previous->rootIdentity != nix.value.object.object->identity) return -13;
+    if (!temp || !StrEq(temp->mountPoint, "/data") || !StrEq(temp->fsType, "tmpfs") ||
+        !temp->backing->volatileBacking || VfsReadOnly(temp) || temp->rootIdentity != ram.value.object.object->identity ||
+        home.value.object.attachment != temp || home.value.parent.attachment != temp ||
+        !VfsPathSameObject(home.value.parent, ram.value.object)) return -18;
+    VnodeStat target{};
+    if ((error = VfsObjectStatLocked(home.value.object.object, &target))) return error;
+    if (!target.isDir || target.isSymlink) return -20;
+
+    if (!Ext2OpenUnpublishedCheckedBacking(drive, data, &prepared.fs)) return -5;
+    const auto* ops = previous->backing->fsOps;
+    if ((error = ops->root_object(prepared.fs, drive, &prepared.root))) return error;
+    if (!prepared.root || prepared.root->identity != previous->rootIdentity ||
+        prepared.root->ops != previous->rootObjectOps) return -5;
+    VfsOwnedObject sourceParent;
+    if ((error = CheckedGenericDirectory(prepared.root, "home", &sourceParent.value, false))) return error;
+    if ((error = CheckedGenericDirectory(sourceParent.value, "brook", &prepared.home, true))) return error;
+    prepared.homeTarget = home.value.object;
+    VfsPathRetain(prepared.homeTarget);
+    return DeviceMayRetireCheckedGenericProfile(data, publication) ? 0 : -13;
+}
+}
+
+int VfsCheckGenericWritableBacking(Device* data, uint8_t drive, uint64_t publication)
+{
+    FileMutationGuard mutation;
+    CheckedGenericBacking prepared;
+    // The worker exercises all backing and home-target construction while the
+    // known checked mount remains available. This phase emits no disk writes.
+    return PrepareCheckedGenericBacking(data, drive, publication, prepared);
+}
+
+#endif
+
 #include "vfs_mount_namespace.inc"
 
 } // namespace brook

@@ -1732,6 +1732,34 @@ int main(int argc,char** argv){
         retirePublication = publication + 1;
         assert(VfsRetireCheckedGenericProfile(&device,probeDrive,retirePublication)==GenericProfileRetire::Retained);
         retirePublication = publication;
+        // Exercise the diagnostic's production VFS preflight. The companion
+        // image supplies a synthetic tmpfs namespace edge; ext2 is still the
+        // actual source backend, including on-disk objects and cache lifetime.
+        assert(VfsCheckGenericWritableBacking(&device,probeDrive,publication) < 0);
+        assert(VfsUnmount("/nix"));
+        assert(!VfsMkdir("/home",0755) && !VfsMkdir("/home/brook",0700));
+        assert(!VfsChownAt(fsRoot,fsRoot,"/home/brook",1000,1000));
+        assert(!Ext2FsSync(g_ext2Mounts[0]));
+        auto ramBytes = disk;
+        Device ramDevice{&diskOps,"fixture-ram-data",DeviceType::Block,&ramBytes};
+        constexpr uint8_t ramDrive = 14;
+        assert(VfsRegisterFs("tmpfs",&g_ext2FsOps));
+        assert(Ext2BindDevice(ramDrive,&ramDevice));
+        assert(!VfsMkdir("/data",0755));
+        assert(VfsMountConfigured("/data","tmpfs",ramDrive,MountVolatileBacking));
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication;
+        auto* beforeStage = g_ext2Mounts[probeDrive];
+        const auto beforeStageFlushes = flushCalls;
+        const auto beforeStageDisk = disk;
+        const auto beforeStageAllocations = allocations.size();
+        assert(VfsCheckGenericWritableBacking(&device,probeDrive,publication+1) < 0);
+        assert(!VfsCheckGenericWritableBacking(&device,probeDrive,publication));
+        assert(g_ext2Mounts[probeDrive]==beforeStage && flushCalls==beforeStageFlushes && disk==beforeStageDisk);
+        assert(allocations.size()==beforeStageAllocations);
+        assert(VfsMountConfigured("/data/home","ext2",probeDrive,MountReadOnly|MountNoDev|MountNoSuid));
+        assert(VfsCheckGenericWritableBacking(&device,probeDrive,publication) < 0);
+        assert(VfsUnmount("/data/home"));
         assert(VfsRetireCheckedGenericProfile(&device,probeDrive-1,publication)==GenericProfileRetire::Retained);
         assert(VfsMountConfigured("/nix-alias","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev));
         assert(VfsRetireCheckedGenericProfile(&device,probeDrive,publication)==GenericProfileRetire::Retained);
@@ -1751,6 +1779,10 @@ int main(int argc,char** argv){
         assert(completedRetirements==2 && !Ext2GetSyncProbe(probeDrive,state));
         assert(!VfsRemoveAt(fsRoot,fsRoot,"nix",true));
         assert(!VfsRemoveAt(fsRoot,fsRoot,"nix-alias",true));
+        assert(VfsUnmount("/data"));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"data",true));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"home/brook",true));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"home",true));
     }
 #endif
     VfsPathRelease(value);VfsPathRelease(cwd);VfsPathRelease(fsRoot);assert(!VfsUnmount("/"));

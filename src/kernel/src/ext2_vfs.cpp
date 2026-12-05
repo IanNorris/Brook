@@ -210,6 +210,9 @@ static inline bool Ext2DirEntryValid(const Ext2DirEntry2* de, uint32_t pos,
 struct Ext2Mount {
     Device*  dev;
     bool      hasWriteFence;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    bool      unpublished; // A staged checked-data backing cannot perform mutations.
+#endif
     uint32_t cacheNamespace; // unique for this mount's lifetime, including remounts
     bool taggedReads;
     uint32_t readBurst;      // maximum coalesced data read in bytes
@@ -559,6 +562,9 @@ void Ext2ForceUnlockForPid(uint32_t pid)
 // ---------------------------------------------------------------------------
 
 static bool Ext2DeviceWriteFenced(const Ext2Mount* mnt) {
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if (mnt->unpublished) return true;
+#endif
     return mnt->hasWriteFence && mnt->dev->ops->ioctl(mnt->dev,DEVICE_IOCTL_WRITE_FENCED,nullptr)>0;
 }
 
@@ -3419,7 +3425,7 @@ static uint64_t Ext2CacheId(const Ext2Mount* mnt, uint32_t ino)
     return (static_cast<uint64_t>(mnt->cacheNamespace) << 32) | ino;
 }
 
-static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
+static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
 {
     EnsureLock();
     if (pdrv >= EXT2_MAX_MOUNTS || !g_ext2Devices[pdrv]) {
@@ -3622,14 +3628,24 @@ static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
         SerialPrintf("ext2: pdrv %u write-behind %u bytes (requested %u MiB)\n",pdrv,mnt->writeback.byteCapacity,g_ext2WritebackMiB);
     }
     *mountPriv = mnt;
-    KRwLockWriteLock(&g_ext2Lock);
-    g_ext2Mounts[pdrv] = mnt;
-    KRwLockWriteUnlock(&g_ext2Lock);
+    if (publish) {
+        KRwLockWriteLock(&g_ext2Lock);
+        g_ext2Mounts[pdrv] = mnt;
+        KRwLockWriteUnlock(&g_ext2Lock);
+    }
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    mnt->unpublished = !publish;
+#endif
     mnt->skipPermChecks = false;  // Caller can override for nix mount
     SerialPrintf("ext2: pdrv %u page-cache namespace %u (writable files uncached)\n",
                  pdrv, mnt->cacheNamespace);
-    DbgPrintf("ext2: mounted successfully\n");
+    if (publish) DbgPrintf("ext2: mounted successfully\n");
     return true;
+}
+
+static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
+{
+    return Ext2OpenBacking(pdrv, mountPriv, true);
 }
 
 static bool Ext2FsCanUnmount(void* mountPriv)
@@ -3646,19 +3662,8 @@ static bool Ext2FsCanUnmount(void* mountPriv)
     return !busy;
 }
 
-static int Ext2FsUnmount(void* mountPriv)
+static void Ext2FreeBacking(Ext2Mount* mnt)
 {
-    auto* mnt = static_cast<Ext2Mount*>(mountPriv);
-    if (!mnt) return -22;
-    // Flush any dirty metadata before releasing cache buffers.
-    int error = Ext2FsSync(mnt);
-    if (error) return error;
-    // Retire from diagnostic lookup before freeing. The write lock also
-    // drains any reader that already acquired this mount's snapshot.
-    KRwLockWriteLock(&g_ext2Lock);
-    for (uint32_t i=0;i<EXT2_MAX_MOUNTS;++i)
-        if(g_ext2Mounts[i]==mnt)g_ext2Mounts[i]=nullptr;
-    KRwLockWriteUnlock(&g_ext2Lock);
     if (mnt->blockBitmapCache) {
         for (uint32_t g = 0; g < mnt->groupCount; ++g)
             if (mnt->blockBitmapCache[g]) kfree(mnt->blockBitmapCache[g]);
@@ -3691,6 +3696,22 @@ static int Ext2FsUnmount(void* mountPriv)
     if(mnt->writeback.bytes)kfree(mnt->writeback.bytes);
     if(mnt->writeback.records)kfree(mnt->writeback.records);
     kfree(mnt);
+}
+
+static int Ext2FsUnmount(void* mountPriv)
+{
+    auto* mnt = static_cast<Ext2Mount*>(mountPriv);
+    if (!mnt) return -22;
+    // Flush any dirty metadata before releasing cache buffers.
+    int error = Ext2FsSync(mnt);
+    if (error) return error;
+    // Retire from diagnostic lookup before freeing. The write lock also
+    // drains any reader that already acquired this mount's snapshot.
+    KRwLockWriteLock(&g_ext2Lock);
+    for (uint32_t i=0;i<EXT2_MAX_MOUNTS;++i)
+        if(g_ext2Mounts[i]==mnt)g_ext2Mounts[i]=nullptr;
+    KRwLockWriteUnlock(&g_ext2Lock);
+    Ext2FreeBacking(mnt);
     return 0;
 }
 
@@ -5423,6 +5444,22 @@ void Ext2VfsRegister()
 
     VfsRegisterFs("ext2", &g_ext2FsOps);
 }
+
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** instance)
+{
+    if (!instance || !data || drive >= EXT2_MAX_MOUNTS || Ext2BoundDevice(drive) != data) return false;
+    return Ext2OpenBacking(drive, instance, false);
+}
+
+void Ext2DiscardUnpublishedCheckedBacking(void* instance)
+{
+    auto* mount = static_cast<Ext2Mount*>(instance);
+    if (!mount) return;
+    if (!mount->unpublished || mount->backingDirty || mount->bgdtDirty) __builtin_trap();
+    Ext2FreeBacking(mount);
+}
+#endif
 
 void Ext2SetSkipPermChecks(uint8_t pdrv, bool skip)
 {

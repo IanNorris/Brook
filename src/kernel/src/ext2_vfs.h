@@ -7,6 +7,12 @@
 namespace brook {
 
 struct Device;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+// Only VFS may stage the backing under its namespace mutation lock. Abandoning
+// an unpublished backing never flushes or removes a drive-table entry.
+bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** instance);
+void Ext2DiscardUnpublishedCheckedBacking(void* instance);
+#endif
 #if defined(BROOK_SSD_AUTO_RECOVERY)
 struct MountNamespace;
 struct VfsPath;
@@ -57,3 +63,4 @@ void Ext2SetSkipPermChecks(uint8_t pdrv, bool skip);
 // Bind a block device to an ext2 physical-drive slot (0-based).
 // Must be called before VfsMount(..., "ext2", pdrv).
 extern "C" bool Ext2BindDevice(uint8_t pdrv, brook::Device* dev);
+extern "C" brook::Device* Ext2BoundDevice(uint8_t pdrv);
