@@ -164,6 +164,7 @@ struct BrookDesktopFocus {
 // opacity 255 it may replace what lies beneath).
 #define BROOK_DESKTOP_SURFACE_OPAQUE 1u
 #define BROOK_DESKTOP_SURFACE_LIGHT_SHADOW 2u
+#define BROOK_DESKTOP_SURFACE_MAXIMIZED 4u
 struct BrookDesktopSurface {
     uint32_t kind,window;           // window: the layer's window id (0: a shell surface)
     uint64_t incarnation;           // the layer's incarnation (0: a shell surface)
@@ -240,6 +241,13 @@ struct BrookDesktopBodies {
     uint32_t admitted,tint;
     uint32_t radius,opacity;
     struct BrookDesktopBody bodies[BROOK_DESKTOP_LAYER_LIMIT];
+};
+/* Exact metadata for one disappeared ledge of the authorized renderer.
+ * No pixels or geometry are returned. Unknown includes reused slots. */
+#define BROOK_DESKTOP_SNOW_LIFECYCLE 22
+enum {
+    BROOK_DESKTOP_SNOW_UNKNOWN=0, BROOK_DESKTOP_SNOW_CLOSED=1,
+    BROOK_DESKTOP_SNOW_MINIMIZED=2, BROOK_DESKTOP_SNOW_MAXIMIZED=3
 };
 #define BROOK_DESKTOP_LAYER_LEGACY_OPAQUE 1u
 // Omitted means 255; older renderers reject these new flag bits safely.

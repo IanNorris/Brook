@@ -173,6 +173,7 @@ void WmNoteClientFrame(uint64_t identity,uint64_t commit);
 struct ChromeSurfaceEffects;
 ChromeSurfaceEffects WmChromeSurfaceEffects();
 uint32_t WmDesktopSurfaceRecords(BrookDesktopSurface* out,uint32_t max);
+uint32_t WmDesktopSnowLifecycle(uint32_t window,uint64_t incarnation);
 using WmRect = DesktopRect;
 // Even nonzero values identify a stable badge style; odd means an update is in progress.
 uint64_t WmBackdropStyleVersion();

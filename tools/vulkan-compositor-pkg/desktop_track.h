@@ -44,7 +44,7 @@ struct DesktopTrackState {
     uint32_t valid,width,height,count;
     uint64_t display,backdrop;
     uint64_t glassKey,shellShadowKey,rainKey;
-    struct DesktopDamageSet glassDamage,shellShadowDamage,bodyDamage,rainDamage;
+    struct DesktopDamageSet glassDamage,shellShadowDamage,bodyDamage,rainDamage,snowFootprint;
     struct DesktopTrackWindow windows[BROOK_DESKTOP_LAYER_LIMIT];
 };
 

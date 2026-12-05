@@ -227,6 +227,11 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
     const bool nv=DesktopNvCaptureOwner(proc,owner);
     if(!nv && !DesktopIntelRendererEnabled())return -ENODEV;
     if(!nv && DesktopLayerContentOperation(op) && !DesktopIntelCaptureOwner(proc,owner))return -EPERM;
+    if(op==BROOK_DESKTOP_SNOW_LIFECYCLE){
+        if(address || size || !a || a>WM_MAX_WINDOWS || !b || c) return -EINVAL;
+        if(!nv && !DesktopIntelCaptureOwner(proc,owner)) return -EPERM;
+        return brook::WmDesktopSnowLifecycle(static_cast<uint32_t>(a),b);
+    }
     if(op==BROOK_DESKTOP_FOCUS_QUERY){
         if((size!=sizeof(BrookDesktopFocus) && size!=BROOK_DESKTOP_FOCUS_V1_SIZE) || a || b || c || !address ||
            address>~uint64_t{0}-size)return -EINVAL;

@@ -4285,7 +4285,23 @@ static bool WindowSurfaceLocked(const Window& w,const DesktopChromeEpochs& epoch
     m.outer=block;m.client={w.clientX(),w.clientY(),int(w.clientW),int(w.clientH)};
     m.captionRadius=(w.captionStyle&DesktopCaptionStyleValid)?DesktopCaptionStyleRadius(w.captionStyle):0;
     m.opacity=w.opacity;m.fullWindowBlur=w.blurRadius!=0;
-    out=ChromeFrameSurface(m,effects);return true;
+    out=ChromeFrameSurface(m,effects);
+    if (m.maximised) out.flags|=BROOK_DESKTOP_SURFACE_MAXIMIZED;
+    return true;
+}
+uint32_t WmDesktopSnowLifecycle(uint32_t window,uint64_t incarnation)
+{
+    if (!window || window>WM_MAX_WINDOWS || !incarnation) return BROOK_DESKTOP_SNOW_UNKNOWN;
+    VfbGuard guard;
+    const Window& w=g_windows[window-1];
+    if (w.creationIdentity!=incarnation) return BROOK_DESKTOP_SNOW_UNKNOWN;
+    // Destruction clears proc and wmId but keeps this slot's exact generation
+    // until reuse. An unrelated incarnation never reports a close.
+    if (!w.proc) return BROOK_DESKTOP_SNOW_CLOSED;
+    if (w.wmId!=window) return BROOK_DESKTOP_SNOW_UNKNOWN;
+    if (w.minimized) return BROOK_DESKTOP_SNOW_MINIMIZED;
+    if (w.state==WindowState::Maximized) return BROOK_DESKTOP_SNOW_MAXIMIZED;
+    return BROOK_DESKTOP_SNOW_UNKNOWN;
 }
 uint32_t WmDesktopSurfaceRecords(BrookDesktopSurface* out,uint32_t max) {
     if(!out || !g_wmActive)return 0;

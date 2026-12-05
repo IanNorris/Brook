@@ -179,7 +179,7 @@ int brook_vk_quad_pass_set_snow(BrookVkQuadPass *p,const struct SnowPassFrame *f
         if (b->before_layer<previous || b->before_layer>BROOK_VK_MAX_LAYERS ||
             b->kind>=SNOW_PASS_COUNT || !b->count || b->clip_start+b->clip_count>frame->clip_count) return 0;
         previous=b->before_layer;
-        if (b->kind==SNOW_AIR && (b->first || b->count>GLASS_SNOW_MAX_FLAKES)) return 0;
+        if (b->kind==SNOW_AIR && (b->first+b->count>GLASS_SNOW_MAX_FLAKES)) return 0;
         if (b->kind==SNOW_CAP && (b->first || b->count!=1 || b->push.info[0]>=GLASS_SNOW_MAX_LEDGES ||
             !frame->rows[b->push.info[0]] || b->push.info[1]<2 || b->push.info[1]>GLASS_SNOW_MAX_SAMPLES)) return 0;
         if (b->kind==SNOW_BURST && (!frame->bursts || b->first+b->count>SNOW_BURST_MAX)) return 0;

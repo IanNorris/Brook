@@ -92,6 +92,8 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c quad_pass.c -o quad_pass.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror glass_rain_test.c -lm -o brook-glass-rain-test
     ./brook-glass-rain-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_snow_test.c -lm -o brook-desktop-snow-test
+    ./brook-desktop-snow-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror brook_rain_tune.c -lm -o brook-rain-tune
     BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune set speed=2 glint=0.5
     test "$(BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune get | grep -c -e '^speed=2$' -e '^glint=0.5$' -e '=1$')" = 14
