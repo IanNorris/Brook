@@ -1,9 +1,14 @@
 #include "debug_bridge_v3.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "boot_protocol/boot_install_policy.h"
+#else
 #include "debug_bridge_v3_keys.h"
+#endif
 #include "debug_bridge_v3_policy.h"
 
 #include "apic.h"
 #include "build_info.h"
+#include "debug_overlay.h"
 #include "debug_epoch.h"
 #include "debug_presence.h"
 #include "kprintf.h"
@@ -24,15 +29,21 @@ constexpr uint32_t ReplyBytes = 4096;
 constexpr uint32_t ReplyLimit = 2 * 1024 * 1024;
 constexpr char ClientMagic[] = "BRKAUTH3";
 constexpr char Refusal[] = "BRKREFU3";
+#if !defined(BROOK_GENERIC_INSTALL)
 constexpr char Banner[] = "=== Brook OS Debug Console ===\r\n";
+#endif
 constexpr char Hex[] = "0123456789abcdef";
 
 struct Operator {
     uint8_t key[32];
     uint8_t id[32];
 };
+#if defined(BROOK_GENERIC_INSTALL)
+unsigned OperatorCount = 0;
+#else
 constexpr unsigned OperatorCount = (sizeof(BrookBridgeV3OperatorKeys) - 1) / 65;
 static_assert(OperatorCount <= 2 && (sizeof(BrookBridgeV3OperatorKeys) - 1) % 65 == 0);
+#endif
 Operator operators[2]{};
 uint8_t bootId[16]{};
 char policySha[65]{};
@@ -48,7 +59,9 @@ void EncodeHex(char* out, const uint8_t* bytes, unsigned count)
     out[count * 2] = '\0';
 }
 
+#if !defined(BROOK_GENERIC_INSTALL)
 unsigned HexDigit(char digit) { return digit <= '9' ? digit - '0' : digit - 'a' + 10; }
+#endif
 
 void HashHex(char (&out)[65], const uint8_t* bytes, uint64_t length)
 {
@@ -93,6 +106,7 @@ bool WriteExact(int socket, const void* source, uint32_t bytes, uint64_t deadlin
     return !bytes;
 }
 
+#if !defined(BROOK_GENERIC_INSTALL)
 struct RawReply {
     int socket;
     uint64_t deadline;
@@ -127,6 +141,7 @@ void ServePublicCaps(int socket, char first, bool local, uint64_t deadline)
     DebugHandleCommand(command, length);
     DebugChannelClearReplyWriter();
 }
+#endif
 
 struct Session {
     explicit Session(int descriptor) : socket(descriptor) {}
@@ -241,6 +256,30 @@ bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientB
 
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+void DebugBridgeV3Initialize(const BootInstallPolicy* policy)
+{
+    authAvailable = false;
+    OperatorCount = 0;
+    memset(operators, 0, sizeof(operators));
+    memset(bootId, 0, sizeof(bootId));
+    policySha[0] = '\0';
+    if (!policy || !BootInstallPolicyValid(*policy) || !policy->operatorCount) return;
+    for (unsigned i = 0; i < policy->operatorCount; ++i)
+        if (!crypto_eddsa_public_key_is_valid(policy->operatorKeys[i])) return;
+
+    static_assert(sizeof(operators) / sizeof(operators[0]) == BootInstallMaxOperators);
+    OperatorCount = policy->operatorCount;
+    char canonicalKeys[BootInstallMaxOperators * 65]{};
+    for (unsigned i = 0; i < OperatorCount; ++i) {
+        auto& entry = operators[i];
+        memcpy(entry.key, policy->operatorKeys[i], sizeof(entry.key));
+        BrookBridgeV3OperatorId(entry.id, entry.key);
+        EncodeHex(canonicalKeys + i * 65, entry.key, sizeof(entry.key));
+        canonicalKeys[i * 65 + 64] = '\n';
+    }
+    HashHex(policySha, reinterpret_cast<const uint8_t*>(canonicalKeys), OperatorCount * 65);
+#else
 void DebugBridgeV3Initialize()
 {
     HashHex(policySha, reinterpret_cast<const uint8_t*>(BrookBridgeV3OperatorKeys),
@@ -252,6 +291,7 @@ void DebugBridgeV3Initialize()
             entry.key[j] = static_cast<uint8_t>((HexDigit(hex[j * 2]) << 4) | HexDigit(hex[j * 2 + 1]));
         BrookBridgeV3OperatorId(entry.id, entry.key);
     }
+#endif
     if (StrongRandomBytes(bootId, sizeof(bootId)) && Nonzero(bootId, sizeof(bootId))) {
         char epoch[33];
         EncodeHex(epoch, bootId, sizeof(bootId));
@@ -265,7 +305,7 @@ void DebugBridgeV3LogBoot()
     EncodeHex(epoch, bootId, sizeof(bootId));
     KPrintf("BRIDGE_V3_LOCAL build=%s boot_id=%s operators=%u ready=%u\n",
             BuildGitHash(), epoch, OperatorCount, authAvailable ? 1u : 0u);
-    KPrintf("BRIDGE_V3_LOCAL policy_sha256=%s\n", policySha);
+    KPrintf("BRIDGE_V3_LOCAL policy_sha256=%s\n", policySha[0] ? policySha : "unavailable");
     KPrintf("BRIDGE_V3_LOCAL initrd_sha256=%s\n", initrdSha[0] ? initrdSha : "unavailable");
 }
 
@@ -279,13 +319,27 @@ bool DebugBridgeV3Available() { return authAvailable; }
 const char* DebugBridgeV3PolicySha256() { return policySha; }
 const char* DebugBridgeV3InitrdSha256() { return initrdSha; }
 
+#if defined(BROOK_GENERIC_INSTALL)
+void DebugTcpStart();
+
+void DebugTcpSpawn()
+{
+    if (DebugBridgeV3Available()) DebugTcpStart();
+}
+#endif
+
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline)
 {
+#if defined(BROOK_GENERIC_INSTALL)
+    if (!authAvailable || local) return;
+#endif
     uint8_t client[BrookBridgeV3ClientBytes];
     if (!ReadExact(socket, client, 1, helloDeadline)) return;
     if (client[0] != ClientMagic[0]) {
+#if !defined(BROOK_GENERIC_INSTALL)
         if (client[0] == '@' || client[0] == 'b')
             ServePublicCaps(socket, static_cast<char>(client[0]), local, helloDeadline);
+#endif
         return;
     }
     constexpr uint32_t magicBytes = sizeof(ClientMagic) - 1;

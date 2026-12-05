@@ -2034,6 +2034,18 @@ static int ge_nonzero_prime_order(const ge *point)
 	return crypto_verify32(compressed, identity) == 0;
 }
 
+static int ge_public_key_is_strict(const ge *point, const u8 encoding[32])
+{
+	return ge_canonical_neg(point, encoding) && ge_nonzero_prime_order(point);
+}
+
+int crypto_eddsa_public_key_is_valid(const u8 public_key[32])
+{
+	ge minus_A;
+	return !ge_frombytes_neg_vartime(&minus_A, public_key) &&
+	       ge_public_key_is_strict(&minus_A, public_key);
+}
+
 static int eddsa_check_equation(const u8 signature[64], const u8 public_key[32],
                                 const u8 h[32], int strict)
 {
@@ -2054,9 +2066,8 @@ static int eddsa_check_equation(const u8 signature[64], const u8 public_key[32],
 		}
 	}
 
-	if (strict && (!ge_canonical_neg(&minus_A, public_key) ||
-	               !ge_canonical_neg(&minus_R, signature) ||
-	               !ge_nonzero_prime_order(&minus_A))) {
+	if (strict && (!ge_canonical_neg(&minus_R, signature) ||
+	               !ge_public_key_is_strict(&minus_A, public_key))) {
 		return -1;
 	}
 

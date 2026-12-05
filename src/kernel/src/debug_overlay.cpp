@@ -691,7 +691,12 @@ static void DebugTcpThread(void* /*arg*/)
     }
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+// Generic startup is reachable only through the v3 admission wrapper.
+void DebugTcpStart()
+#else
 void DebugTcpSpawn()
+#endif
 {
     uint32_t expected=0;
     if(!__atomic_compare_exchange_n(&g_debugTcpSpawned,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;

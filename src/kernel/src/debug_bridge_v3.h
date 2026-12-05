@@ -4,7 +4,12 @@
 
 namespace brook {
 
+#if defined(BROOK_GENERIC_INSTALL)
+struct BootInstallPolicy;
+void DebugBridgeV3Initialize(const BootInstallPolicy* policy);
+#else
 void DebugBridgeV3Initialize();
+#endif
 void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length);
 void DebugBridgeV3LogBoot();
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline);

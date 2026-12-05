@@ -109,7 +109,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "vmware_tools.h"
 #include "vdso.h"
 #include "watchdog.h"
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
 #include "debug_overlay.h"
 #endif
 #if defined(BROOK_BRIDGE_V3)
@@ -689,7 +689,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::ProcFsInit();
     brook::ProcFsVfsRegister();  // register "procfs" filesystem driver
     brook::NetInit();
-#if defined(BROOK_BRIDGE_V3)
+#if defined(BROOK_GENERIC_INSTALL)
+    brook::BootInstallPolicy bridgePolicy{};
+    const bool haveBridgePolicy = brook::BootTimingHandoffInstallPolicy(&bridgePolicy);
+    brook::DebugBridgeV3Initialize(haveBridgePolicy ? &bridgePolicy : nullptr);
+#elif defined(BROOK_BRIDGE_V3)
     brook::DebugBridgeV3Initialize();
 #endif
 
@@ -1289,6 +1293,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
         // Module workers (xHCI hotplug) and the opt-in status/DHCP thread.
         brook::BootStatusStartThreads();
+#if defined(BROOK_GENERIC_INSTALL)
+        // The listener binds the wildcard address and can be queued before
+        // DHCP finishes. Generic media need no INIT.RC to start it.
+        brook::DebugTcpSpawn();
+#endif
         brook::BootFeaturesStartKeepWorker();
 
         // BRO-179: start the PMM quarantine drain thread (scheduler is up).
@@ -1406,7 +1415,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
 
         // Start debug channel kernel thread (connects asynchronously).
-#if !defined(BROOK_SSD_GUARD_CHECK)
+#if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
         brook::DebugChannelInit();
 #endif
 

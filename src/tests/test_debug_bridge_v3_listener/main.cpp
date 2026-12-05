@@ -1,4 +1,10 @@
 #include "debug_bridge_v3.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "boot_protocol/boot_install_policy.h"
+#include "debug_overlay.h"
+#include "monocypher.h"
+#include "monocypher-ed25519.h"
+#endif
 #include "net.h"
 #include "update/bridge_v3.h"
 
@@ -16,13 +22,17 @@ char bootEpoch[33]{};
 char console[512]{};
 uint64_t now=1;
 bool idle=false, hasEntropy=true;
+constexpr std::array<uint8_t,32> OperatorKey{
+    0x03,0xa1,0x07,0xbf,0xf3,0xce,0x10,0xbe,0x1d,0x70,0xdd,0x18,0xe7,0x4b,0xc0,0x99,
+    0x67,0xe4,0xd6,0x30,0x9b,0xa5,0x0d,0x5f,0x1d,0xdc,0x86,0x64,0x12,0x55,0x31,0xb8,
+};
+#if defined(BROOK_GENERIC_INSTALL)
+unsigned starts = 0, reads = 0;
+bool allowEpoch = true;
+#endif
 
 std::string Hello(bool known, uint8_t protocol=BrookBridgeV3Command)
 {
-    constexpr std::array<uint8_t,32> key{
-        0x03,0xa1,0x07,0xbf,0xf3,0xce,0x10,0xbe,0x1d,0x70,0xdd,0x18,0xe7,0x4b,0xc0,0x99,
-        0x67,0xe4,0xd6,0x30,0x9b,0xa5,0x0d,0x5f,0x1d,0xdc,0x86,0x64,0x12,0x55,0x31,0xb8,
-    };
     BrookBridgeV3ClientHello hello{};
     hello.protocol=protocol;
     hello.operation=1;
@@ -30,7 +40,7 @@ std::string Hello(bool known, uint8_t protocol=BrookBridgeV3Command)
     hello.transaction_id[0]=1;
     hello.nonce[0]=1;
     hello.ephemeral[0]=1;
-    if(known)BrookBridgeV3OperatorId(hello.operator_id,key.data());
+    if(known)BrookBridgeV3OperatorId(hello.operator_id,OperatorKey.data());
     else hello.operator_id[0]=1;
     uint8_t wire[BrookBridgeV3ClientBytes];
     BrookBridgeV3EncodeClient(wire,&hello);
@@ -58,6 +68,9 @@ uint64_t ApicTickCount(){return now;}
 extern "C" void SchedulerSleepMs(uint32_t ms){now+=ms;}
 int SockRecv(int,void* out,uint32_t len,bool)
 {
+#if defined(BROOK_GENERIC_INSTALL)
+    ++reads;
+#endif
     if(incoming.empty())return idle?-11:0;
     const auto count=std::min<size_t>(len,incoming.size());
     std::memcpy(out,incoming.data(),count);
@@ -73,7 +86,14 @@ int SockSendUntil(int sock,const void* source,uint32_t len,uint64_t deadline)
 {
     return SockSendBefore(sock,source,len,deadline);
 }
-bool DebugEpochInitialize(const char* proposal){std::memcpy(bootEpoch,proposal,sizeof(bootEpoch));return true;}
+bool DebugEpochInitialize(const char* proposal)
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    if (!allowEpoch) return false;
+#endif
+    std::memcpy(bootEpoch,proposal,sizeof(bootEpoch));
+    return true;
+}
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
 bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool){assert(false);return false;}
 void DebugChannelClearReplyWriter(){assert(false);}
@@ -81,6 +101,9 @@ void DebugPresenceRequestBegin(uint32_t){assert(false);}
 void DebugPresenceRequestEnd(){assert(false);}
 void DebugHandleCommand(const char*,uint32_t){assert(false);}
 const char* BuildGitHash(){return "review-test";}
+#if defined(BROOK_GENERIC_INSTALL)
+void DebugTcpStart() { ++starts; }
+#endif
 extern "C" void KPrintf(const char* format,...)
 {
     va_list args;
@@ -91,6 +114,87 @@ extern "C" void KPrintf(const char* format,...)
 }
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+int main()
+{
+    using namespace brook;
+    BootInstallPolicy policy{};
+    policy.version = BootInstallPolicyVersion;
+    policy.size = sizeof(policy);
+    policy.scheduler = BootInstallScheduler::Eevdf;
+    const auto denied = [](const BootInstallPolicy* candidate) {
+        DebugBridgeV3Initialize(candidate);
+        assert(!DebugBridgeV3Available());
+        const auto before = starts;
+        DebugTcpSpawn();
+        assert(starts == before);
+        const auto beforeRead = reads;
+        assert(Serve("bridge hardware caps\n").empty());
+        assert(Serve(Hello(true)).empty());
+        assert(reads == beforeRead);
+    };
+    denied(nullptr);
+    denied(&policy);
+    policy.operatorCount = 1;
+    denied(&policy); // declared zero key
+    policy.operatorKeys[0][0] = 1;
+    assert(BootInstallPolicyValid(policy));
+    denied(&policy); // Ed25519 identity point passes framing, never admits a listener
+    std::copy(OperatorKey.begin(), OperatorKey.end(), policy.operatorKeys[0]);
+    policy.operatorKeys[1][0] = 1;
+    denied(&policy); // undeclared trailing key
+    policy.operatorCount = 2;
+    denied(&policy); // one invalid point disables the whole policy
+    policy.operatorCount = 1;
+    policy.operatorKeys[1][0] = 0;
+    ++policy.version;
+    denied(&policy);
+    --policy.version;
+    hasEntropy = false;
+    denied(&policy);
+    hasEntropy = true;
+    allowEpoch = false;
+    denied(&policy);
+    allowEpoch = true;
+    DebugBridgeV3Initialize(&policy);
+    assert(DebugBridgeV3Available() && DebugBridgeV3OperatorKeyCount() == 1);
+    DebugTcpSpawn();
+    assert(starts == 1);
+    assert(Serve("bridge hardware caps\n").empty());
+    assert(Serve("@123 bridge hardware caps\n").empty());
+    assert(Serve(Hello(true), true).empty());
+    assert(Serve(Hello(false)) == "BRKREFU3");
+
+    uint8_t seed[32], secret[64], publicKey[32];
+    for (unsigned i = 0; i < sizeof(seed); ++i) seed[i] = static_cast<uint8_t>(i);
+    crypto_ed25519_key_pair(secret, publicKey, seed);
+    assert(std::memcmp(publicKey, OperatorKey.data(), OperatorKey.size()) == 0);
+    uint8_t clientSecret[32]{9};
+    BrookBridgeV3ClientHello hello{};
+    const auto prototype = Hello(true);
+    assert(BrookBridgeV3DecodeClient(&hello, reinterpret_cast<const uint8_t*>(prototype.data())));
+    std::fill_n(hello.boot_id, sizeof(hello.boot_id), uint8_t{1});
+    crypto_x25519_public_key(hello.ephemeral, clientSecret);
+    uint8_t client[BrookBridgeV3ClientBytes];
+    BrookBridgeV3EncodeClient(client, &hello);
+    const std::string helloBytes(reinterpret_cast<const char*>(client), sizeof(client));
+    const auto challenge = Serve(helloBytes);
+    assert(challenge.size() == BrookBridgeV3ServerBytes);
+    const auto* serverBytes = reinterpret_cast<const uint8_t*>(challenge.data());
+    BrookBridgeV3ServerHello server{};
+    assert(BrookBridgeV3DecodeServer(&server, serverBytes));
+    uint8_t proof[BrookBridgeV3ProofBytes];
+    BrookBridgeV3Sign(proof, secret, client, serverBytes);
+    auto authenticated = Serve(helloBytes + std::string(reinterpret_cast<const char*>(proof), sizeof(proof)));
+    assert(authenticated.size() == BrookBridgeV3ServerBytes + BrookBridgeV3HeaderBytes + BrookBridgeV3TagBytes);
+    BrookBridgeV3Stream incoming{}, outgoing{};
+    assert(BrookBridgeV3Start(&outgoing, &incoming, clientSecret, server.ephemeral, client, serverBytes, proof));
+    const auto* ready = reinterpret_cast<const uint8_t*>(authenticated.data()) + BrookBridgeV3ServerBytes;
+    assert(ready[0] == BrookBridgeV3Ready);
+    assert(BrookBridgeV3Open(&incoming, nullptr, ready, nullptr, 0, ready + BrookBridgeV3HeaderBytes));
+    denied(nullptr); // no stale allowlist after a declined initialization
+}
+#else
 int main()
 {
     hasEntropy=false;
@@ -133,3 +237,4 @@ int main()
     assert(Serve("BRK").empty());
     assert(now>=started+5 && now<=started+6);
 }
+#endif

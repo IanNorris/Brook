@@ -1398,12 +1398,19 @@ add_test(NAME test_bridge_v3_interop COMMAND python3
     "${BROOK_ROOT}/tools/test_bridge_v3.py" "$<TARGET_FILE:bridge_v3_interop>")
 
 add_host_test(test_debug_bridge_v3_listener "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
-target_compile_definitions(test_debug_bridge_v3_listener PRIVATE BROOK_HOST_TEST BROOK_BRIDGE_V3=1)
-target_compile_options(test_debug_bridge_v3_listener PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
-    "-iquote${BROOK_ROOT}/src/shared")
-target_include_directories(test_debug_bridge_v3_listener PRIVATE
-    "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener" "${BROOK_ROOT}/src/third_party/monocypher")
-target_link_libraries(test_debug_bridge_v3_listener PRIVATE bridge_v3_interop)
+add_executable(test_generic_debug_bridge_v3_listener
+    "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
+add_test(NAME test_generic_debug_bridge_v3_listener COMMAND test_generic_debug_bridge_v3_listener)
+target_compile_definitions(test_generic_debug_bridge_v3_listener PRIVATE BROOK_GENERIC_INSTALL=1)
+foreach(listener test_debug_bridge_v3_listener test_generic_debug_bridge_v3_listener)
+    target_compile_definitions(${listener} PRIVATE BROOK_HOST_TEST BROOK_BRIDGE_V3=1)
+    target_compile_options(${listener} PRIVATE -Wall -Wextra -Werror
+        "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+    target_include_directories(${listener} PRIVATE
+        "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener" "${BROOK_ROOT}/src/third_party/monocypher")
+    target_link_libraries(${listener} PRIVATE bridge_v3_interop)
+endforeach()
 
 # Boot-stick self-update core (tools/rtx_stick_update.h) and loader set choice.
 add_host_test(test_boot_compression)
