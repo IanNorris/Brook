@@ -25,8 +25,8 @@ uint64_t SerialTailTotal();
 #ifdef __BROOK_KERNEL__
 void SerialDeferredEnable();
 void SerialDeferredDrain(); // bounded, nonblocking; boot CPU timer
-// Wait with IRQs enabled for the published serial tail and the hardware TX
-// shifter. The BSP timer remains the sole deferred UART writer.
+// Drain the captured serial tail up to the hardware TX shifter, bounded
+// even when the BSP timer cannot run. Shares the timer's exclusive UART owner.
 bool SerialWaitForPowerOff();
 #endif
 // Copy up to capacity newest bytes, oldest first, starting after the first

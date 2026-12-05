@@ -51,6 +51,7 @@ struct Port {
     uint64_t lost = 0;
     bool readCursor = false;
     bool panic() const { assert(read < count); return samples[read].panic; }
+    void progress() const {}
     uint64_t written() { assert(!readCursor); readCursor = true; return samples[read].written; }
     uint8_t status() { assert(readCursor); return samples[read].status; }
     bool expired() const { return samples[read].expired; }
@@ -83,6 +84,42 @@ void TestDrain()
     Port deadline{deadlined, 1};
     assert(!SerialAwaitDrain(deadline, 42, 40, 1) && deadline.sleeps == 0);
 }
+// No timer callback drives this UART. Only the foreground shutdown poll
+// can move its cursor. Model a one-byte UART so CR/LF straddles two FIFOs.
+void TestForegroundDrainWithoutTimer()
+{
+    struct QueuePort {
+        char ring[8] = {'a', '\n', 'b', 'x'};
+        uint64_t cursor = 0;
+        bool pendingLf = false;
+        bool transmitterBusy = false;
+        unsigned polls = 0;
+        std::string wire;
+
+        bool panic() const { return false; }
+        uint64_t written() const { return cursor; }
+        uint64_t droppedThrough() const { return 0; }
+        void progress() {
+            if (transmitterBusy) return;
+            uint8_t byte{};
+            const unsigned count = brook::SerialStageFifo(ring, 7, cursor, 3, pendingLf, &byte, 1);
+            if (count) {
+                wire.push_back(static_cast<char>(byte));
+                transmitterBusy = true;
+            }
+        }
+        uint8_t status() const { return transmitterBusy ? 0x20 : 0x60; }
+        bool expired() const { return false; }
+        void pause() { transmitterBusy = false; ++polls; }
+    } port;
+
+    assert(!brook::SerialAwaitDrain(port, 3, 0, 2));
+    assert(port.wire == "a\r" && port.cursor == 1 && port.pendingLf);
+    assert(brook::SerialAwaitDrain(port, 3, 0, 3));
+    assert(port.wire == "a\r\nb" && port.cursor == 3);
+    assert(!port.pendingLf && !port.transmitterBusy && port.polls == 4);
+}
+
 } // namespace
 
 namespace brook {
@@ -106,5 +143,6 @@ int main()
 {
     TestKLog();
     TestDrain();
-    std::puts("SHUTDOWN SERIAL PASS KLog cutoff/overlay/wire ordering/TEMT/overwrite/unavailable/panic/timeout");
+    TestForegroundDrainWithoutTimer();
+    std::puts("SHUTDOWN SERIAL PASS KLog cutoff/foreground FIFO/CRLF/watermark/TEMT/overwrite/panic/timeout");
 }

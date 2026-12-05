@@ -96,6 +96,7 @@ static uint64_t g_serialTailHead;   // total bytes ever recorded
 
 #ifdef __BROOK_KERNEL__
 static bool g_serialDeferred;
+static bool g_serialDrainOwned;
 static uint64_t g_serialDrained;
 static uint64_t g_serialWritten;
 static uint64_t g_serialDroppedThrough;
@@ -109,18 +110,16 @@ void SerialDeferredEnable()
     SerialLockRelease();
 }
 
-void SerialDeferredDrain()
+static void SerialDrainOwned(uint64_t watermark)
 {
-    if (!__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE) ||
-        g_serialDrained == SerialTailTotal()) return;
-    // Only the boot CPU drains after deferred mode begins. Read the UART
-    // outside the producer lock, including the FIFO capability port.
+    // UART ownership spans the port reads, FIFO staging and port writes.
+    // The producer lock is needed only while copying bytes out of the ring.
+    if (g_serialDrained >= watermark) return;
     const uint8_t status = inb(COM1_LSR);
     if (status == 0xff || !(status & 0x20)) return;
     const unsigned width = (inb(COM1_FCR) & 0xc0) == 0xc0 ? 16 : 1;
 
-    // Timer IRQ: take an idle lock only and stage at most one FIFO. Producers
+    // Take an idle lock only and stage at most one FIFO. Producers
     // can publish while the subsequent port writes run.
     uint32_t serving = __atomic_load_n(&g_serialLock.serving, __ATOMIC_ACQUIRE);
     uint32_t next = serving;
@@ -133,18 +132,9 @@ void SerialDeferredDrain()
         g_serialPendingLf = false;
     }
     uint8_t bytes[16];
-    unsigned count = 0;
-    while (count < width && g_serialDrained != head) {
-        const char c = g_serialTail[g_serialDrained & (kSerialTailBytes - 1)];
-        if (c == '\n' && !g_serialPendingLf) {
-            bytes[count++] = '\r';
-            g_serialPendingLf = true;
-        } else {
-            bytes[count++] = static_cast<uint8_t>(c);
-            ++g_serialDrained;
-            g_serialPendingLf = false;
-        }
-    }
+    const uint64_t end = head < watermark ? head : watermark;
+    const unsigned count = SerialStageFifo(g_serialTail, kSerialTailBytes - 1, g_serialDrained,
+                                           end, g_serialPendingLf, bytes, width);
     __atomic_fetch_add(&g_serialLock.serving, 1, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < count; ++i) {
         if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return;
@@ -152,7 +142,29 @@ void SerialDeferredDrain()
     }
     // Only publish bytes after writing the FIFO. An inserted CR without its
     // LF does not advance the logical cursor. TEMT is checked by the waiter.
+    // If the ring lapped our watermark without staging a byte, the
+    // dropped-through marker reports the loss independently of this cursor.
     __atomic_store_n(&g_serialWritten, g_serialDrained, __ATOMIC_RELEASE);
+}
+
+static void SerialTryDrain(uint64_t watermark)
+{
+    if (!__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_serialWritten, __ATOMIC_ACQUIRE) >= watermark) return;
+    // The timer can interrupt the shutdown caller, or run on another CPU.
+    // Try once and let the owner finish. Never wait behind a UART owner with
+    // IRQs disabled and never advance the FIFO cursor from two contexts.
+    bool free = false;
+    if (!__atomic_compare_exchange_n(&g_serialDrainOwned, &free, true, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    SerialDrainOwned(watermark);
+    __atomic_store_n(&g_serialDrainOwned, false, __ATOMIC_RELEASE);
+}
+
+void SerialDeferredDrain()
+{
+    SerialTryDrain(SerialTailTotal());
 }
 
 static uint64_t SerialWaitCycles()
@@ -164,10 +176,6 @@ static uint64_t SerialWaitCycles()
 
 bool SerialWaitForPowerOff()
 {
-    uint64_t flags;
-    __asm__ volatile("pushfq; pop %0" : "=r"(flags) :: "memory");
-    if (!(flags & (1u << 9))) return false; // Never wait with the BSP IRQ masked.
-
     constexpr uint64_t waitMs = 1000;
     constexpr uint32_t maxPolls = 1000000;
     const auto alreadyWritten = __atomic_load_n(&g_serialWritten, __ATOMIC_ACQUIRE);
@@ -176,6 +184,7 @@ bool SerialWaitForPowerOff()
         bool deferred;
         uint64_t watermark, startMs, startCycles, cycleBudget;
         bool panic() const { return __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE); }
+        void progress() const { if (deferred) SerialTryDrain(watermark); }
         uint64_t written() const {
             return deferred ? __atomic_load_n(&g_serialWritten, __ATOMIC_ACQUIRE) : watermark;
         }
