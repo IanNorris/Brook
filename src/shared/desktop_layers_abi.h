@@ -220,7 +220,9 @@ struct BrookDesktopOverlaySurfaces {
 // Implies BACKDROP_BLUR. The legacy and CPU paths keep the legacy pixel alpha.
 #define BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES 2u
 #define BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY 4u
-#define BROOK_DESKTOP_CAP_KNOWN (BROOK_DESKTOP_CAP_BACKDROP_BLUR|BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES|BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY)
+// A supported Vulkan weather tier is attached; independent of blur and theme.
+#define BROOK_DESKTOP_CAP_SNOW 8u
+#define BROOK_DESKTOP_CAP_KNOWN (BROOK_DESKTOP_CAP_BACKDROP_BLUR|BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES|BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY|BROOK_DESKTOP_CAP_SNOW)
 
 // The opt-in layer query reports the WM scene revision in reserved. Its
 // high bit indicates that the captured scene has requested body materials.

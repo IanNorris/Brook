@@ -40,6 +40,32 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-test-") as tmp:
         proc.stderr.close()
 print("DESKTOP_SUPERVISOR_RESTART_PASS")
 
+with tempfile.TemporaryDirectory(prefix="brook-supervisor-weather-") as tmp:
+    root = Path(tmp)
+    child = root / "renderer"
+    seen = root / "seen"
+    child.write_text('#!/bin/sh\nprintf "%s %s\\n" "$BROOK_RENDER_SNOW" "$BROOK_RENDER_RAIN" > "$BROOK_TEST_SEEN"\n'
+                     'exec sleep 10\n')
+    child.chmod(0o755)
+    for request, expected in ((None,"0"), ("0","0"), ("1","1"), ("invalid","0")):
+        env = dict(os.environ, BROOK_TEST_SEEN=str(seen), BROOK_RENDER_SNOW="1", BROOK_GLASS_RAIN="0")
+        env.pop("BROOK_GLASS_SNOW",None)
+        if request is not None:
+            env["BROOK_GLASS_SNOW"]=request
+        proc = subprocess.Popen([sys.argv[1],str(child)],env=env,stderr=subprocess.PIPE)
+        try:
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline and (not seen.exists() or not seen.stat().st_size):
+                time.sleep(0.05)
+            assert seen.read_text().strip()==expected+" 0"
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=5)==0
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+            proc.stderr.close()
+        seen.unlink()
+print("DESKTOP_SUPERVISOR_WEATHER_DEFAULT_OFF_PASS")
+
 with tempfile.TemporaryDirectory(prefix="brook-supervisor-partial-") as tmp:
     root=Path(tmp);child=root/"renderer";seen=root/"seen"
     child.write_text('#!/bin/sh\nprintf "%s\\n" "$BROOK_RENDER_PARTIAL" > "$BROOK_TEST_SEEN"\nexec sleep 30\n')

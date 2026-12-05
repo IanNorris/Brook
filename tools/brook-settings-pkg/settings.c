@@ -20,6 +20,7 @@
 #include "input_preferences.h"
 #include "brook_user_experience.h"
 #include "brook_rain_preferences.h"
+#include "brook_weather_preferences.h"
 #include "features-page.h"
 
 static GtkWidget *scale_choice,*preview,*status;
@@ -60,7 +61,14 @@ static const char pro_mode_label[]="Pro mode";
 static const char pro_mode_tooltip[]="Show technical details where available, including system message diagnostics and detailed CPU and memory views.";
 static char *settings_path;
 static GtkWidget *rain_mode,*rain_driver,*rain_slider,*rain_value,*rain_status;
-static GtkWidget *rain_heading,*rain_controls,*rain_intensity_row,*rain_driver_row,*rain_hint;
+static GtkWidget *rain_section,*rain_controls,*rain_intensity_row,*rain_driver_row,*rain_hint;
+static GtkWidget *weather_kind,*weather_hint,*weather_status;
+static GtkWidget *snow_controls,*snow_amount,*snow_value,*snow_fall,*snow_settle;
+static struct BrookWeatherPreferences weather_selection,weather_saved;
+static int snow_available,snow_enabled;
+static enum BrookWeatherKind shown_weather;
+static enum BrookWeatherKind resolved_weather(void);
+static void weather_refresh(void);
 static struct BrookRainPreferences rain_selection,rain_saved;
 static void rain_refresh(void);
 static unsigned selected_scale=BROOK_DESKTOP_SCALE_MIN;
@@ -182,7 +190,7 @@ static void refresh_appearance(void){
     gtk_widget_set_sensitive(opacity_slider,glass);gtk_widget_set_sensitive(blur_choice,glass);
     gtk_label_set_text(GTK_LABEL(accel_note),"Opaque is in use until backdrop blur is available.");
     gtk_widget_set_visible(accel_note,glass && !glass_available);
-    if(rain_controls)rain_refresh();
+    if(weather_kind)weather_refresh();
     updating_controls=0;
     /* This window's own colours preview the selection's app content. */
     const BrookContentTokens *c=&tokens_for(hue)->content[brook_theme_content_dark(mode)?1:0];
@@ -220,7 +228,14 @@ static gboolean follow_status(gpointer unused){
     (void)unused;
     const long status=syscall(0xB02L,(long)BROOK_THEME_OP_STATUS,0L);
     const int available=status<0?1:(status&BROOK_THEME_STATUS_GLASS_AVAILABLE)!=0;
+    const int next_snow_available=status>=0 && (status&BROOK_THEME_STATUS_SNOW_AVAILABLE);
+    const int next_snow_enabled=status>=0 && (status&BROOK_THEME_STATUS_SNOW_ENABLED);
+    const int snow_changed=next_snow_available!=snow_available || next_snow_enabled!=snow_enabled;
+    snow_available=next_snow_available;
+    snow_enabled=next_snow_enabled;
     if(available!=glass_available){glass_available=available;refresh_appearance();}
+    else if(weather_kind && (snow_changed || resolved_weather()!=shown_weather))weather_refresh();
+    if(weather_kind && snow_changed)gtk_widget_queue_draw(weather_kind);
     return G_SOURCE_CONTINUE;
 }
 static long input_pref(long op,long value) {
@@ -337,7 +352,6 @@ static void rain_refresh(void)
     const int glass=sel_theme()==BROOK_THEME_GLASS;
     const int off=rain_selection.mode==BROOK_RAIN_OFF;
     const int always=rain_selection.mode==BROOK_RAIN_ALWAYS;
-    gtk_widget_set_sensitive(rain_heading,glass);
     gtk_widget_set_sensitive(rain_controls,glass);
     gtk_widget_set_sensitive(rain_intensity_row,!off);
     gtk_widget_set_sensitive(rain_driver_row,!off && !always);
@@ -374,6 +388,59 @@ static void rain_changed(GtkWidget *widget,gpointer unused)
     rain_refresh();
 }
 
+static struct BrookWeatherPreferences load_weather(void)
+{
+    char path[4096],contents[BROOK_RAIN_FILE_MAX+1];
+    struct BrookWeatherPreferences preferences=brook_weather_defaults();
+    if(!brook_weather_preferences_path(settings_path,path,sizeof(path)))return preferences;
+    FILE *file=fopen(path,"r");
+    if(!file)return preferences;
+    const size_t count=fread(contents,1,sizeof(contents),file);
+    if(count<sizeof(contents) && !ferror(file) && !memchr(contents,0,count)){
+        contents[count]=0;
+        brook_weather_parse_preferences(contents,&preferences);
+    }
+    fclose(file);
+    return preferences;
+}
+
+static gboolean apply_weather_settings(GError **error)
+{
+    if(weather_selection.kind==weather_saved.kind &&
+       weather_selection.amount_percent==weather_saved.amount_percent &&
+       weather_selection.fall==weather_saved.fall &&
+       weather_selection.settle==weather_saved.settle)return TRUE;
+    char path[4096];
+    if(!brook_weather_preferences_path(settings_path,path,sizeof(path))){
+        g_set_error_literal(error,G_FILE_ERROR,G_FILE_ERROR_NAMETOOLONG,"The weather settings path is too long.");
+        return FALSE;
+    }
+    // Appearance persistence has already established the settings directory.
+    GKeyFile *file=g_key_file_new();
+    g_key_file_set_string(file,BROOK_WEATHER_GROUP,BROOK_WEATHER_KIND_KEY,
+                          brook_weather_kind_keys[weather_selection.kind]);
+    g_key_file_set_integer(file,BROOK_SNOW_GROUP,BROOK_SNOW_AMOUNT_KEY,(int)weather_selection.amount_percent);
+    g_key_file_set_string(file,BROOK_SNOW_GROUP,BROOK_SNOW_FALL_KEY,brook_snow_fall_keys[weather_selection.fall]);
+    g_key_file_set_string(file,BROOK_SNOW_GROUP,BROOK_SNOW_SETTLE_KEY,brook_snow_settle_keys[weather_selection.settle]);
+    gsize length=0;
+    char *contents=g_key_file_to_data(file,&length,error);
+    const gboolean ok=contents && g_file_set_contents_full(path,contents,(gssize)length,
+        G_FILE_SET_CONTENTS_CONSISTENT|G_FILE_SET_CONTENTS_DURABLE,0600,error);
+    g_free(contents);
+    g_key_file_unref(file);
+    if(ok)weather_saved=weather_selection;
+    return ok;
+}
+
+static enum BrookWeatherKind resolved_weather(void)
+{
+    if(weather_selection.kind!=BROOK_WEATHER_SEASONAL)return weather_selection.kind;
+    GDateTime *now=g_date_time_new_now_local();
+    const unsigned month=now?(unsigned)g_date_time_get_month(now):0;
+    if(now)g_date_time_unref(now);
+    return brook_weather_resolve(weather_selection.kind,month);
+}
+
 static GtkWidget *rain_row(GtkWidget *box,const char *name,GtkWidget *control)
 {
     GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
@@ -398,14 +465,10 @@ static GtkWidget *rain_note(GtkWidget *box,const char *text)
 
 static void add_rain_controls(GtkWidget *appearance)
 {
-    GtkWidget *section=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
-    gtk_box_pack_start(GTK_BOX(appearance),section,FALSE,FALSE,0);
-    rain_heading=gtk_label_new("Rain on glass");
-    gtk_widget_set_halign(rain_heading,GTK_ALIGN_START);
-    gtk_style_context_add_class(gtk_widget_get_style_context(rain_heading),"rain-subheading");
-    gtk_box_pack_start(GTK_BOX(section),rain_heading,FALSE,FALSE,0);
+    rain_section=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_box_pack_start(GTK_BOX(appearance),rain_section,FALSE,FALSE,0);
     rain_controls=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
-    gtk_box_pack_start(GTK_BOX(section),rain_controls,FALSE,FALSE,0);
+    gtk_box_pack_start(GTK_BOX(rain_section),rain_controls,FALSE,FALSE,0);
     rain_saved=rain_selection=load_rain();
 
     rain_mode=gtk_combo_box_text_new();
@@ -439,15 +502,126 @@ static void add_rain_controls(GtkWidget *appearance)
     gtk_size_group_add_widget(dropdowns,rain_driver);
     g_object_unref(dropdowns);
 
-    rain_hint=rain_note(section,"");
+    rain_hint=rain_note(rain_section,"");
     gtk_widget_set_no_show_all(rain_hint,TRUE);
-    rain_note(section,"Rain pauses while a game is fullscreen.");
-    rain_status=rain_note(section,"");
+    rain_note(rain_section,"Rain pauses while a game is fullscreen.");
+    rain_status=rain_note(rain_section,"");
     gtk_widget_set_no_show_all(rain_status,TRUE);
+    gtk_widget_show_all(rain_section);
+    gtk_widget_set_no_show_all(rain_section,TRUE);
     rain_refresh();
     g_signal_connect(rain_mode,"changed",G_CALLBACK(rain_changed),NULL);
     g_signal_connect(rain_slider,"value-changed",G_CALLBACK(rain_changed),NULL);
     g_signal_connect(rain_driver,"changed",G_CALLBACK(rain_changed),NULL);
+}
+
+static void weather_refresh(void)
+{
+    const enum BrookWeatherKind kind=resolved_weather();
+    shown_weather=kind;
+    gtk_widget_set_visible(rain_section,kind==BROOK_WEATHER_RAIN);
+    gtk_widget_set_visible(snow_controls,kind==BROOK_WEATHER_SNOW);
+    gtk_widget_set_sensitive(snow_controls,snow_available);
+    char value[16];
+    snprintf(value,sizeof(value),"%u%%",weather_selection.amount_percent);
+    gtk_label_set_text(GTK_LABEL(snow_value),value);
+    const char *hint=!snow_available?"Snow needs the GPU compositor.":
+        !snow_enabled && (weather_selection.kind==BROOK_WEATHER_SNOW ||
+                          weather_selection.kind==BROOK_WEATHER_SEASONAL)?
+            "Enable Snow on windows in Features and restart.":"";
+    gtk_label_set_text(GTK_LABEL(weather_hint),hint);
+    gtk_widget_set_visible(weather_hint,*hint!=0);
+    if(kind==BROOK_WEATHER_RAIN)rain_refresh();
+}
+
+static void weather_kind_cell(GtkCellLayout *layout,GtkCellRenderer *cell,GtkTreeModel *model,
+                              GtkTreeIter *iter,gpointer unused)
+{
+    (void)layout;(void)unused;
+    int kind;
+    gtk_tree_model_get(model,iter,1,&kind,-1);
+    g_object_set(cell,"sensitive",snow_available || kind==BROOK_WEATHER_OFF || kind==BROOK_WEATHER_RAIN,NULL);
+}
+
+static void weather_kind_changed(GtkComboBox *box,gpointer unused)
+{
+    (void)unused;
+    const int kind=gtk_combo_box_get_active(box);
+    if(kind<0)return;
+    if(!snow_available && (kind==BROOK_WEATHER_SNOW || kind==BROOK_WEATHER_SEASONAL)){
+        if(kind!=(int)weather_selection.kind)
+            gtk_combo_box_set_active(box,weather_selection.kind);
+        return;
+    }
+    weather_selection.kind=(enum BrookWeatherKind)kind;
+    weather_refresh();
+}
+
+static void snow_controls_changed(GtkWidget *widget,gpointer unused)
+{
+    (void)widget;(void)unused;
+    const int fall=gtk_combo_box_get_active(GTK_COMBO_BOX(snow_fall));
+    if(fall<0)return;
+    weather_selection.amount_percent=(unsigned)(gtk_range_get_value(GTK_RANGE(snow_amount))+0.5);
+    weather_selection.fall=(enum BrookSnowFall)fall;
+    weather_selection.settle=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(snow_settle));
+    weather_refresh();
+}
+
+static void add_weather_controls(GtkWidget *appearance)
+{
+    GtkWidget *section=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_box_pack_start(GTK_BOX(appearance),section,FALSE,FALSE,0);
+    weather_saved=weather_selection=load_weather();
+    GtkListStore *kinds=gtk_list_store_new(2,G_TYPE_STRING,G_TYPE_INT);
+    const char *labels[]={"Off","Rain","Snow","Seasonal"};
+    for(unsigned i=0;i<G_N_ELEMENTS(labels);++i){
+        GtkTreeIter iter;
+        gtk_list_store_append(kinds,&iter);
+        gtk_list_store_set(kinds,&iter,0,labels[i],1,(int)i,-1);
+    }
+    weather_kind=gtk_combo_box_new_with_model(GTK_TREE_MODEL(kinds));
+    g_object_unref(kinds);
+    GtkCellRenderer *text=gtk_cell_renderer_text_new();
+    gtk_cell_layout_pack_start(GTK_CELL_LAYOUT(weather_kind),text,TRUE);
+    gtk_cell_layout_add_attribute(GTK_CELL_LAYOUT(weather_kind),text,"text",0);
+    gtk_cell_layout_set_cell_data_func(GTK_CELL_LAYOUT(weather_kind),text,weather_kind_cell,NULL,NULL);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(weather_kind),weather_selection.kind);
+    GtkWidget *heading=rain_row(section,"Weather",weather_kind);
+    gtk_style_context_add_class(gtk_widget_get_style_context(heading),"rain-subheading");
+    add_rain_controls(section);
+
+    snow_controls=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_box_pack_start(GTK_BOX(section),snow_controls,FALSE,FALSE,0);
+    snow_value=gtk_label_new("");
+    rain_row(snow_controls,"Amount",snow_value);
+    snow_amount=gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,0,BROOK_RAIN_SCALE_MAX,1);
+    gtk_scale_set_draw_value(GTK_SCALE(snow_amount),FALSE);
+    gtk_scale_add_mark(GTK_SCALE(snow_amount),brook_weather_defaults().amount_percent,GTK_POS_BOTTOM,NULL);
+    gtk_range_set_value(GTK_RANGE(snow_amount),weather_selection.amount_percent);
+    atk_object_set_name(gtk_widget_get_accessible(snow_amount),"Snow amount percent");
+    slider_ignore_wheel(snow_amount);
+    gtk_box_pack_start(GTK_BOX(snow_controls),snow_amount,FALSE,FALSE,0);
+    snow_fall=gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(snow_fall),"Showers");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(snow_fall),"Steady");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(snow_fall),weather_selection.fall);
+    rain_row(snow_controls,"Snowfall",snow_fall);
+    snow_settle=gtk_check_button_new();
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(snow_settle),weather_selection.settle);
+    rain_row(snow_controls,"Settle on windows",snow_settle);
+    gtk_widget_show_all(snow_controls);
+    gtk_widget_set_no_show_all(snow_controls,TRUE);
+    /* show_all on the parent must not reveal the inactive weather's rows. */
+    weather_hint=rain_note(section,"");
+    gtk_widget_set_no_show_all(weather_hint,TRUE);
+    weather_status=rain_note(section,"");
+    gtk_widget_set_no_show_all(weather_status,TRUE);
+    weather_refresh();
+    g_signal_connect(weather_kind,"changed",G_CALLBACK(weather_kind_changed),NULL);
+    g_signal_connect(snow_amount,"value-changed",G_CALLBACK(snow_controls_changed),NULL);
+    g_signal_connect(snow_fall,"changed",G_CALLBACK(snow_controls_changed),NULL);
+    g_signal_connect(snow_settle,"toggled",G_CALLBACK(snow_controls_changed),NULL);
 }
 
 static void scale_changed(GtkComboBox *box,gpointer unused) {
@@ -568,7 +742,15 @@ static void apply(GtkButton *button,gpointer unused) {
     GError *error=NULL;
     if(applied && save_appearance(selected_theme,selected_scale,selected_appearance,pro_mode,&error)) {
         gtk_cursor_size(selected_cursor_size());
-        if(!apply_rain_settings(&error)){
+        if(!apply_weather_settings(&error)){
+            gtk_label_set_text(GTK_LABEL(status),"Appearance saved. Weather changes could not be saved.");
+            gtk_label_set_text(GTK_LABEL(weather_status),error?error->message:"Could not save weather settings.");
+            gtk_widget_show(weather_status);
+            g_clear_error(&error);
+            return;
+        }
+        gtk_widget_hide(weather_status);
+        if(resolved_weather()==BROOK_WEATHER_RAIN && !apply_rain_settings(&error)){
             gtk_label_set_text(GTK_LABEL(status),"Appearance saved. Rain changes could not be saved.");
             gtk_label_set_text(GTK_LABEL(rain_status),error?error->message:"Could not save rain settings.");
             gtk_widget_show(rain_status);
@@ -641,6 +823,8 @@ int main(int argc,char **argv) {
         if(theme_supported)selected_theme=(uint64_t)theme;
         const long glass=syscall(0xB02L,(long)BROOK_THEME_OP_STATUS,0L);
         glass_available=glass<0?1:(glass&BROOK_THEME_STATUS_GLASS_AVAILABLE)!=0;
+        snow_available=glass>=0 && (glass&BROOK_THEME_STATUS_SNOW_AVAILABLE);
+        snow_enabled=glass>=0 && (glass&BROOK_THEME_STATUS_SNOW_ENABLED);
     }
     long output=syscall(BROOK_SYS_AUDIO_CONTROL,0L,0L);
     audio_supported=output>=0 && brook_audio_control_valid((uint32_t)output);
@@ -801,7 +985,7 @@ int main(int argc,char **argv) {
     slider_ignore_wheel(opacity_slider);g_signal_connect(opacity_slider,"value-changed",G_CALLBACK(controls_changed),NULL);
     g_signal_connect(blur_choice,"changed",G_CALLBACK(controls_changed),NULL);
     g_timeout_add(1000,follow_status,NULL);
-    add_rain_controls(box);
+    add_weather_controls(box);
     GtkWidget *scale_row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,16);gtk_box_pack_start(GTK_BOX(box),scale_row,FALSE,FALSE,4);
     GtkWidget *scale_label=gtk_label_new("Desktop scale");gtk_widget_set_halign(scale_label,GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(scale_row),scale_label,TRUE,TRUE,0);

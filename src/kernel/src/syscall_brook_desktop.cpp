@@ -249,7 +249,8 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         // Stage 1.5: the renderer's backdrop-blur capability, used while it
         // holds the present lease (owner as in the capture ops).
         if(address || size || a!=BROOK_DESKTOP_CAPS_VERSION || b>0xffffffffULL || c)return -EINVAL;
-        if ((b & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY) && !nv && !DesktopIntelCaptureOwner(proc,owner))
+        if ((b & (BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY | BROOK_DESKTOP_CAP_SNOW)) &&
+            !nv && !DesktopIntelCaptureOwner(proc,owner))
             return -EPERM;
         return CompositorSetRendererCapabilities(proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation,
                                                  static_cast<uint32_t>(b));

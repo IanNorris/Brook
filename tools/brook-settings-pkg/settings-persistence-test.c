@@ -74,6 +74,52 @@ static void check_rain(const char *directory)
     g_assert_cmpint(g_remove(path),==,0);
 }
 
+static void check_weather(const char *directory)
+{
+    char weather_path[4096],rain_path[4096];
+    g_assert_true(brook_weather_preferences_path(settings_path,weather_path,sizeof(weather_path)));
+    char *expected=g_build_filename(directory,"weather.ini",NULL);
+    g_assert_cmpstr(weather_path,==,expected);
+    g_free(expected);
+    g_assert_true(brook_rain_preferences_path(settings_path,rain_path,sizeof(rain_path)));
+    GError *error=NULL;
+    const char *rain="[Rain]\nmode=always\nscale_percent=86\ndriver=gpu\n";
+    g_assert_true(g_file_set_contents(rain_path,rain,-1,&error));
+    g_assert_no_error(error);
+    weather_saved=weather_selection=load_weather();
+    g_assert_cmpint(weather_selection.kind,==,BROOK_WEATHER_RAIN);
+    g_assert_cmpuint(weather_selection.amount_percent,==,100);
+    g_assert_cmpint(weather_selection.fall,==,BROOK_SNOW_SHOWERS);
+    g_assert_true(weather_selection.settle);
+    g_assert_true(apply_weather_settings(&error));
+    g_assert_no_error(error);
+    g_assert_false(g_file_test(weather_path,G_FILE_TEST_EXISTS));
+
+    weather_selection=(struct BrookWeatherPreferences){BROOK_WEATHER_SNOW,173,BROOK_SNOW_STEADY,0};
+    g_assert_true(apply_weather_settings(&error));
+    g_assert_no_error(error);
+    struct BrookWeatherPreferences read=load_weather();
+    g_assert_cmpint(read.kind,==,BROOK_WEATHER_SNOW);
+    g_assert_cmpuint(read.amount_percent,==,173);
+    g_assert_cmpint(read.fall,==,BROOK_SNOW_STEADY);
+    g_assert_false(read.settle);
+    GStatBuf initial,next;
+    g_assert_cmpint(g_stat(weather_path,&initial),==,0);
+    g_assert_cmpint(initial.st_mode & 0777,==,0600);
+    g_assert_true(apply_weather_settings(&error));
+    g_assert_no_error(error);
+    g_assert_cmpint(g_stat(weather_path,&next),==,0);
+    g_assert_cmpuint(initial.st_ino,==,next.st_ino);
+
+    gchar *text=NULL;
+    g_assert_true(g_file_get_contents(rain_path,&text,NULL,&error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(text,==,rain);
+    g_free(text);
+    g_assert_cmpint(g_remove(weather_path),==,0);
+    g_assert_cmpint(g_remove(rain_path),==,0);
+}
+
 int main(void)
 {
     GError *error=NULL;
@@ -96,6 +142,7 @@ int main(void)
     save(TRUE);
     check_pro_mode(TRUE);
     check_rain(directory);
+    check_weather(directory);
     g_assert_cmpint(g_remove(settings_path),==,0);
     g_assert_cmpint(g_rmdir(directory),==,0);
     g_free(settings_path);g_free(directory);

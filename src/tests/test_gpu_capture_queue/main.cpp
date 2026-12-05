@@ -945,6 +945,13 @@ int main() {
         uint32_t count=RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,600,0,0),rects,keys,records,opaque);
         CHECK(count && !opaque && pixels[47]==(CompositorMaterialOpacity()<<24|0x123456u) && CompositorMaterialOpacity()<255);
         g_materialFrame=BROOK_APPEARANCE_DEFAULT|BROOK_APPEARANCE_PERFORMANCE;CHECK(!CompositorGlassActive());++shellKeyBump;
+        CHECK(!CompositorSnowAvailable());
+        CHECK(CompositorSetRendererCapabilities(42,BROOK_DESKTOP_CAP_SNOW)==BROOK_DESKTOP_CAP_SNOW);
+        CHECK(CompositorSnowAvailable() && !CompositorBackendBlur(t));
+        CompositorReleasePresentLease(43);
+        CHECK(CompositorSnowAvailable());
+        CompositorReleasePresentLease(42);
+        CHECK(!CompositorSnowAvailable());
         count=RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,601,0,0),rects,keys,records,opaque);
         CHECK(count && opaque==(1u<<count)-1u && pixels[47]==0xff123456u);
         // Service death clears its cached popup and restores a theme-colored

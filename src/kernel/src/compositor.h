@@ -43,6 +43,7 @@ bool CompositorGpuActive();
 // The resolved theme is Glass (latched at the frame boundary): the Glass
 // theme is selected and the active backend can blur its backdrop.
 bool CompositorGlassActive();
+bool CompositorSnowAvailable();
 bool CompositorGlassRequested();
 // Layers op 18: record the calling renderer's BROOK_DESKTOP_CAP_* bits
 // (owner: the present-lease owner identity). Returns the bits recorded.

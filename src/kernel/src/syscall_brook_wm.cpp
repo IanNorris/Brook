@@ -404,7 +404,10 @@ int64_t sys_brook_wm_theme(uint64_t op, uint64_t theme,
     }
     if (op == BROOK_THEME_OP_STATUS)
         return (brook::WmBackendBlur() ? BROOK_THEME_STATUS_GLASS_AVAILABLE : 0u) |
-               (brook::CompositorGlassActive() ? BROOK_THEME_STATUS_GLASS_ACTIVE : 0u);
+               (brook::CompositorGlassActive() ? BROOK_THEME_STATUS_GLASS_ACTIVE : 0u) |
+               (brook::CompositorSnowAvailable() ? BROOK_THEME_STATUS_SNOW_AVAILABLE : 0u) |
+               (brook::features::Matches(brook::BootFeatureOverride("glass-snow"), "on") ?
+                   BROOK_THEME_STATUS_SNOW_ENABLED : 0u);
     // Stage 2.3: one app content colour of the theme in use (hue, and the
     // content mode it resolves to), for GTK and native apps.
     if (op == BROOK_THEME_OP_CONTENT) {

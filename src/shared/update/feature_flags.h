@@ -161,6 +161,8 @@ inline constexpr Flag kFlags[] = {
     {"tpm-orderly-shutdown", "Prepare the TPM for an orderly shutdown after storage is flushed",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    {"glass-snow", "Snow on windows (supported Vulkan compositor)",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

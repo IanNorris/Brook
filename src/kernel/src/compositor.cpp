@@ -1355,6 +1355,10 @@ uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps){
     CompositorWake();
     return caps;
 }
+bool CompositorSnowAvailable(){
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    return g_rendererCapsOwner && (g_rendererCaps & BROOK_DESKTOP_CAP_SNOW);
+}
 bool CompositorRendererHasGlassFrameEdges(uint64_t owner){
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     return owner && owner==g_rendererCapsOwner && (g_rendererCaps&BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES);

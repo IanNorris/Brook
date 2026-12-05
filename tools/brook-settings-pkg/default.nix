@@ -13,6 +13,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_user_experience.h} brook_user_experience.h
     cp ${../../src/shared/brook_experience_config.h} brook_experience_config.h
     cp ${../../src/shared/brook_rain_preferences.h} brook_rain_preferences.h
+    cp ${../../src/shared/brook_weather_preferences.h} brook_weather_preferences.h
     cp ${../../src/shared/brook_taskbar.h} brook_taskbar.h
     cp ${../../src/shared/brook_pointer.h} brook_pointer.h
     cp ${../../src/shared/input_preferences.h} input_preferences.h
@@ -32,6 +33,8 @@ pkgs.stdenv.mkDerivation {
     HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-wheel-scroll
     $CC -O2 -Wall -Wextra -Werror features-page-test.c $(pkg-config --cflags --libs gtk+-3.0) -o test-features-page
     HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-features-page
+    $CC -O2 -Wall -Wextra -Werror settings-weather-test.c $(pkg-config --cflags --libs gtk+-3.0) -o test-settings-weather
+    HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-settings-weather
     runHook postCheck
   '';
   installPhase = ''
