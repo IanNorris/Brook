@@ -30,4 +30,3 @@ struct SnowPassFrame {
     const struct SnowBurst *bursts;
     unsigned batch_count, clip_count;
 };
-
