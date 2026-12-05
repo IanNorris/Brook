@@ -142,7 +142,6 @@ bool ReadInstallConfig(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Config& co
 
 bool AnchorVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const Volumes& config,
                    BootInstallVolumes& layout) {
-    static_assert(MaxWriteAllow == BootInstallMaxWriteVolumes);
     static_assert(MaxVolumeLabel == BootInstallMaxLabelBytes);
     BootInstallVolumes candidate{};
     if (!ReadActualEsp(image, services, candidate)) {
@@ -158,12 +157,8 @@ bool AnchorVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const Volumes&
     candidate.flags = BootInstallVolumesEspAnchor;
     candidate.dataMatch = config.dataMatch == DataMatch::PartUuid
         ? BootInstallDataMatch::PartUuid : BootInstallDataMatch::Label;
-    candidate.writeCount = config.writableCount;
-    for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned i = 0; i < 16; ++i)
         candidate.dataPartUuid[i] = config.dataUuid.bytes[i];
-        for (unsigned j = 0; j < candidate.writeCount; ++j)
-            candidate.writePartUuids[j][i] = config.writable[j].bytes[i];
-    }
     for (unsigned i = 0; i < sizeof(candidate.dataLabel); ++i)
         candidate.dataLabel[i] = config.dataLabel[i];
     if (!BootInstallVolumesValid(candidate)) {
@@ -237,13 +232,20 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
                            UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
-                           BootInstallPolicy& policy) {
+                           BootInstallPolicy& policy, BootInstallAccess& access) {
     volumes = {};
     policy = {};
+    access = {};
     Config config{};
     BootInstallVolumes layout{};
-    const bool haveLayout = !requestRecovery && ReadInstallConfig(image, services, config) &&
-                            AnchorVolumes(image, services, config.volumes, layout);
+    const bool anchored = !requestRecovery && ReadInstallConfig(image, services, config) &&
+                          AnchorVolumes(image, services, config.volumes, layout);
+    const BootInstallAccess stagedAccess{
+        BootInstallAccessVersion, sizeof(BootInstallAccess), 0, config.access, {}
+    };
+    const bool haveLayout = anchored && BootInstallAccessValid(stagedAccess, layout);
+    if (anchored && !haveLayout)
+        ConsolePrintLine(u"Access handoff failed validation; selecting signed recovery.");
     const Slots slots = haveLayout ? config.slots : Slots{};
     if (slots.trial != Slot::None)
         ConsolePrintLine(u"Trial skipped until boot attempts can be recorded.");
@@ -255,6 +257,7 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
             if (!recovery) {
                 volumes = layout;
                 policy = NormalizePolicy(config);
+                access = stagedAccess;
             }
             return true;
         }

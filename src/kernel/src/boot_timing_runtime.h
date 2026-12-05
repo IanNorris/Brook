@@ -15,6 +15,8 @@ struct BootStick;
 struct BootCatalogHandoff;
 struct BootInstallVolumes;
 struct BootInstallPolicy;
+struct BootInstallAccess;
+bool BootTimingHandoffInstallAccess(BootInstallAccess* out);
 bool BootTimingHandoffInstallPolicy(BootInstallPolicy* out);
 bool BootTimingHandoffInstallVolumes(BootInstallVolumes* out);
 bool BootTimingHandoffCatalog(BootCatalogHandoff* out);

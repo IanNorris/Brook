@@ -141,6 +141,8 @@ int main() {
                   __builtin_offsetof(BootProtocol, bootCatalog) + sizeof(BootCatalogHandoff));
     static_assert(__builtin_offsetof(BootProtocol, installPolicy) ==
                   __builtin_offsetof(BootProtocol, installVolumes) + sizeof(BootInstallVolumes));
+    static_assert(__builtin_offsetof(BootProtocol, installAccess) ==
+                  __builtin_offsetof(BootProtocol, installPolicy) + sizeof(BootInstallPolicy));
     {
         BootProtocol fresh{};
         fresh.version = 5;
@@ -165,11 +167,12 @@ int main() {
         --v.size;
         assert(!BootHasInstallVolumes(&fresh));
         ++v.size;
-        v.writePartUuids[0][0] = 2;
-        v.writePartUuids[1][0] = 2;
-        v.writeCount = 2;
+        v.reservedOldWriteUuids[0] = 2;
         assert(!BootHasInstallVolumes(&fresh));
-        v.writePartUuids[1][0] = 3;
+        v.reservedOldWriteUuids[0] = 0;
+        v.reserved[0] = 1;
+        assert(!BootHasInstallVolumes(&fresh));
+        v.reserved[0] = 0;
         assert(BootHasInstallVolumes(&fresh));
         v.espSectors = ~uint64_t{0};
         assert(!BootHasInstallVolumes(&fresh));
@@ -199,8 +202,63 @@ int main() {
         assert(!BootHasInstallPolicy(&fresh)); // duplicate operator key
         policy.operatorKeys[1][0] = 2;
         assert(BootHasInstallPolicy(&fresh));
+        auto& access = fresh.installAccess;
+        access.version = BootInstallAccessVersion;
+        access.size = sizeof(access);
+        assert(!BootHasInstallAccess(&fresh)); // old loader with no tagged access block
+        fresh.timing.flags |= BootTimingInstallAccess;
+        assert(BootHasInstallAccess(&fresh));
+        ++access.version;
+        assert(!BootHasInstallAccess(&fresh));
+        --access.version;
+        --access.size;
+        assert(!BootHasInstallAccess(&fresh));
+        ++access.size;
+        access.flags = 1;
+        assert(!BootHasInstallAccess(&fresh));
+        access.flags = 0;
+        access.reserved[0] = 1;
+        assert(!BootHasInstallAccess(&fresh));
+        access.reserved[0] = 0;
+        access.policy.removable = static_cast<install_boot::VolumeMode>(3);
+        assert(!BootHasInstallAccess(&fresh));
+        access.policy.removable = install_boot::VolumeMode::ReadOnly;
+        access.policy.hasWrite = 2;
+        assert(!BootHasInstallAccess(&fresh));
+        access.policy.hasWrite = 0;
+        access.policy.write.count = 1;
+        access.policy.write.uuids[0].bytes[0] = 4;
+        assert(!BootHasInstallAccess(&fresh));
+        access.policy.hasWrite = 1;
+        assert(BootHasInstallAccess(&fresh));
+        access.policy.write.count = install_boot::MaxAccessUuids + 1;
+        assert(!BootHasInstallAccess(&fresh));
+        access.policy.write.count = 2;
+        assert(!BootHasInstallAccess(&fresh)); // declared all-zero UUID
+        access.policy.write.uuids[1] = access.policy.write.uuids[0];
+        assert(!BootHasInstallAccess(&fresh)); // duplicate UUID
+        access.policy.write.count = 1;
+        assert(!BootHasInstallAccess(&fresh)); // trailing UUID
+        access.policy.write.uuids[1] = {};
+        access.policy.readOnly = access.policy.write; // cross-list restrictive precedence
+        assert(BootHasInstallAccess(&fresh));
+        access.policy.readOnly.uuids[0].bytes[0] = 1;
+        assert(!BootHasInstallAccess(&fresh)); // ESP conflict
+        access.policy.readOnly.uuids[0].bytes[0] = 2;
+        assert(BootHasInstallAccess(&fresh)); // defer data-label resolution
+        v.dataMatch = BootInstallDataMatch::PartUuid;
+        std::memset(v.dataLabel, 0, sizeof(v.dataLabel));
+        v.dataPartUuid[0] = 2;
+        assert(!BootHasInstallAccess(&fresh)); // known data UUID conflict
+        access.policy.readOnly = {};
+        assert(BootHasInstallAccess(&fresh));
+        fresh.timing.flags |= BootTimingRecovery;
+        assert(!BootHasInstallAccess(&fresh));
+        fresh.timing.flags &= ~BootTimingRecovery;
+        assert(BootHasInstallAccess(&fresh));
         fresh.timing.flags &= ~BootTimingInstallVolumes;
         assert(!BootHasInstallPolicy(&fresh)); // no anchored install
+        assert(!BootHasInstallAccess(&fresh));
     }
     // Inputs with the marker absent but a non-zero `loader` block (it is only
     // copied when present, but the computation must not trust it either way).

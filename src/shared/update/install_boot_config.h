@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "install_volume_access.h"
+
 namespace brook::install_boot {
 
 // Shared by the loader and kernel. A null pointer with zero size denotes a
@@ -11,8 +13,6 @@ namespace brook::install_boot {
 inline constexpr size_t MaxConfigBytes = 4096;
 inline constexpr size_t MaxLineBytes = 128;
 inline constexpr size_t MaxVolumeLabel = 16; // ext2 superblock volume label
-inline constexpr size_t MaxWriteAllow = 8;
-inline constexpr size_t MaxAccessUuids = 8;
 inline constexpr size_t MaxOperators = 2;
 
 enum class Status : uint8_t { Absent, Malformed, Valid };
@@ -28,69 +28,13 @@ struct Result {
     uint16_t line = 0; // 1-based, zero for file-wide or missing-field errors
 };
 
-struct PartUuid {
-    uint8_t bytes[16]{}; // GPT's on-disk byte order
-};
-constexpr bool operator==(const PartUuid& a, const PartUuid& b) {
-    for (size_t i = 0; i < sizeof(a.bytes); ++i)
-        if (a.bytes[i] != b.bytes[i]) return false;
-    return true;
-}
-
 enum class DataMatch : uint8_t { None, PartUuid, Label };
 struct Volumes {
     PartUuid esp{};
     DataMatch dataMatch = DataMatch::None;
     PartUuid dataUuid{};
     char dataLabel[MaxVolumeLabel + 1]{};
-    // Retained until the tagged access-policy handoff replaces these zero fields.
-    uint8_t writableCount = 0;
-    PartUuid writable[MaxWriteAllow]{};
 };
-
-enum class VolumeMode : uint8_t { None, ReadOnly, Write };
-enum class VolumeTransport : uint8_t { Unknown, Internal, Removable };
-struct AccessUuids {
-    uint8_t count = 0;
-    PartUuid uuids[MaxAccessUuids]{};
-};
-struct AccessPolicy {
-    AccessUuids none{};
-    AccessUuids readOnly{};
-    AccessUuids write{};
-    bool hasWrite = false;
-    VolumeMode removable = VolumeMode::Write;
-};
-struct VolumeAccess {
-    VolumeMode mode = VolumeMode::None;
-    bool systemConflict = false;
-};
-constexpr bool Contains(const AccessUuids& list, const PartUuid& uuid) {
-    for (size_t i = 0; i < list.count; ++i)
-        if (list.uuids[i] == uuid) return true;
-    return false;
-}
-
-// Evaluate only a uniquely resolved partition extent. The caller resolves
-// system roles and also enforces the policy on whole-device aliases.
-constexpr VolumeAccess DecideVolumeAccess(const AccessPolicy& policy, const PartUuid& uuid,
-                                          VolumeTransport transport, bool system) {
-    if (uuid == PartUuid{}) return {};
-    const bool denied = Contains(policy.none, uuid);
-    const bool restricted = Contains(policy.readOnly, uuid);
-    if (system && (denied || restricted)) return {VolumeMode::None, true};
-    if (denied) return {};
-    if (transport != VolumeTransport::Internal && transport != VolumeTransport::Removable)
-        return {VolumeMode::ReadOnly};
-    if (system) return {VolumeMode::Write};
-    if (transport == VolumeTransport::Removable) {
-        if (policy.removable == VolumeMode::None) return {};
-        return {restricted || policy.removable != VolumeMode::Write ?
-                VolumeMode::ReadOnly : VolumeMode::Write};
-    }
-    return {restricted || (policy.hasWrite && !Contains(policy.write, uuid)) ?
-            VolumeMode::ReadOnly : VolumeMode::Write};
-}
 
 enum class Slot : uint8_t { None, A, B, Recovery };
 struct Slots {

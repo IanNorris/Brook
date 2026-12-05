@@ -188,10 +188,12 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     ConsoleSetQuiet(false);
     if (!LoadGenericSignedBoot(imageHandle, systemTable->BootServices, recoveryRequested, kernelData,
                                kernelFileSize, initrdData, initrdFileSize, recoveryLoaded,
-                               bootProtocol.installVolumes, bootProtocol.installPolicy))
+                               bootProtocol.installVolumes, bootProtocol.installPolicy,
+                               bootProtocol.installAccess))
         Halt(EFI_SECURITY_VIOLATION, u"No signed Brook pair verified; use a signed recovery USB.");
     timing.flags |= recoveryLoaded ? brook::BootTimingRecovery
-                                   : brook::BootTimingInstallVolumes | brook::BootTimingInstallPolicy;
+                                   : brook::BootTimingInstallVolumes | brook::BootTimingInstallPolicy |
+                                     brook::BootTimingInstallAccess;
     ConsoleSetQuiet(!debugText);
 #else
     bool updatePair = false;

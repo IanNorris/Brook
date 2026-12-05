@@ -2,6 +2,7 @@
 #include "boot_feature_files.h"
 #include "boot_install_volumes.h"
 #include "boot_install_policy.h"
+#include "boot_install_access.h"
 
 #include <stdint.h>
 
@@ -110,6 +111,7 @@ constexpr uint32_t BootTimingTrialKeep = 1u << 9;
 constexpr uint32_t BootTimingCatalog = 1u << 10; // bootCatalog follows featureFiles
 constexpr uint32_t BootTimingInstallVolumes = 1u << 11; // installVolumes follows bootCatalog
 constexpr uint32_t BootTimingInstallPolicy = 1u << 12; // installPolicy follows installVolumes
+constexpr uint32_t BootTimingInstallAccess = 1u << 13; // installAccess follows installPolicy
 
 struct BootTiming
 {
@@ -206,6 +208,8 @@ struct BootProtocol
     BootInstallVolumes installVolumes;
     // Read only when timing.flags advertises BootTimingInstallPolicy.
     BootInstallPolicy installPolicy;
+    // Read only when timing.flags advertises BootTimingInstallAccess.
+    BootInstallAccess installAccess;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -251,6 +255,12 @@ inline bool BootHasInstallPolicy(const BootProtocol* p)
 {
     return BootHasTiming(p) && (p->timing.flags & BootTimingInstallPolicy) &&
            BootHasInstallVolumes(p) && BootInstallPolicyValid(p->installPolicy);
+}
+
+inline bool BootHasInstallAccess(const BootProtocol* p)
+{
+    return BootHasTiming(p) && (p->timing.flags & BootTimingInstallAccess) &&
+           BootHasInstallPolicy(p) && BootInstallAccessValid(p->installAccess, p->installVolumes);
 }
 
 constexpr bool BootEfiRuntimeCodeContains(const MemoryDescriptor* map, uint32_t count, uint64_t address)

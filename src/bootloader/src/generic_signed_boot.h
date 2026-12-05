@@ -2,7 +2,7 @@
 
 #include <Uefi.h>
 #include <stdint.h>
-#include "boot_protocol/boot_install_volumes.h"
+#include "boot_protocol/boot_install_access.h"
 #include "boot_protocol/boot_install_policy.h"
 
 namespace brook::bootloader {
@@ -11,6 +11,6 @@ namespace brook::bootloader {
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
                            UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
-                           BootInstallPolicy& policy);
+                           BootInstallPolicy& policy, BootInstallAccess& access);
 
 } // namespace brook::bootloader

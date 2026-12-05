@@ -279,7 +279,7 @@ void FirmwareSelection() {
         put(folder + u"INITRD.IMG", f.initrd);
     };
     auto config = [&](std::string value) { put(configFile, volumesText + "[slots]\n" + value); };
-    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false, bool expectOperator = false) {
+    auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false, bool expectConfig = false) {
         reads.clear();
         console.clear();
         uint8_t* kernel = nullptr;
@@ -288,30 +288,35 @@ void FirmwareSelection() {
         bool recovery = false;
         brook::BootInstallVolumes volumes{};
         brook::BootInstallPolicy policy{};
+        brook::BootInstallAccess access{};
         assert(LoadGenericSignedBoot(&imageHandle, &services, forceRecovery, kernel, kernelSize,
-                                     initrd, initrdSize, recovery, volumes, policy) == success);
+                                     initrd, initrdSize, recovery, volumes, policy, access) == success);
         if (success) {
             assert(recovery == expectRecovery && pages == 2);
             assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
             assert(brook::BootInstallVolumesValid(volumes) == !expectRecovery);
             assert(brook::BootInstallPolicyValid(policy) == !expectRecovery);
+            assert(brook::BootInstallAccessValid(access, volumes) == !expectRecovery);
             if (!expectRecovery) {
                 assert(volumes.espStartLba == 2048 && volumes.espSectors == 2048);
                 assert(volumes.espBlockSize == 512 && volumes.espPartitionNumber == 1);
                 assert(!std::memcmp(volumes.espPartUuid, espUuid, sizeof(espUuid)));
                 assert(volumes.dataMatch == brook::BootInstallDataMatch::Label);
                 assert(std::strcmp(volumes.dataLabel, "Brook Desktop") == 0);
-                assert(volumes.writeCount == 0);
-                assert(policy.operatorCount == (expectOperator ? 1 : 0));
-                assert(policy.scheduler == (expectOperator ? brook::BootInstallScheduler::Rr
+                assert(policy.operatorCount == (expectConfig ? 1 : 0));
+                assert(policy.scheduler == (expectConfig ? brook::BootInstallScheduler::Rr
                                                            : brook::BootInstallScheduler::Eevdf));
-                if (expectOperator) {
+                assert(access.policy.hasWrite == expectConfig && access.policy.write.count == 0);
+                assert(access.policy.removable == (expectConfig ? VolumeMode::ReadOnly : VolumeMode::Write));
+                if (expectConfig) {
+                    assert(access.policy.none.count == 1 && access.policy.none.uuids[0].bytes[0] == 0x33);
                     assert(std::memcmp(policy.operatorKeys[0], f.publicKey, sizeof(f.publicKey)));
                     const uint8_t firstOperatorByte = 0x71;
                     assert(policy.operatorKeys[0][0] == firstOperatorByte);
                 }
             } else {
                 assert(policy.operatorCount == 0 && policy.version == 0);
+                assert(access.version == 0 && access.policy.hasWrite == 0);
             }
             FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(kernel), kernelSize);
             FreePages(nullptr, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(initrd), initrdSize);
@@ -328,7 +333,8 @@ void FirmwareSelection() {
     install(rescue, PairRole::Recovery);
     config("confirmed=B\ntrial=A\n[operators]\n"
            "key=712651f450ba05b63898b99ef5f7ba45632e8e2527f7f715cd671ec4024cc51e\n"
-           "[boot]\nscheduler=rr\n");
+           "[boot]\nscheduler=rr\n"
+           "[access]\nwrite=\nnone=partuuid=67b22f33-9b63-46f4-9b6c-8e2bdb19652f\nremovable=readonly\n");
     boot(false, true, false, true);
     assert(reads.size() == 4 && reads[0].path == configFile &&
            reads[1].path == std::u16string(b) + u"PAIR.SIG");
