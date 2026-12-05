@@ -18,6 +18,7 @@ BootCatalogHandoff g_bootCatalog{};
 BootInstallVolumes g_installVolumes{};
 BootInstallPolicy g_installPolicy{};
 BootInstallAccess g_installAccess{};
+BootInstallStorage g_installStorage{};
 bool g_bootStickPresent = false;
 BootTimingSummary g_summary{};
 bool g_ready = false;
@@ -199,6 +200,14 @@ void BootTimingCaptureHandoff(const BootProtocol* protocol)
     if (BootHasInstallVolumes(protocol)) g_installVolumes = protocol->installVolumes;
     if (BootHasInstallPolicy(protocol)) g_installPolicy = protocol->installPolicy;
     if (BootHasInstallAccess(protocol)) g_installAccess = protocol->installAccess;
+    if (BootHasInstallStorage(protocol)) g_installStorage = protocol->installStorage;
+}
+
+bool BootTimingHandoffInstallStorage(BootInstallStorage* out)
+{
+    if (!g_installStorage.version) return false;
+    if (out) *out = g_installStorage;
+    return true;
 }
 
 bool BootTimingHandoffInstallAccess(BootInstallAccess* out)

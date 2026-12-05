@@ -2,11 +2,12 @@
 #include "console.h"
 #include "fs.h"
 #include "memory.h"
-#include "recovery_device_path.h"
+#include "generic_sata_path.h"
 #include "update/signed_boot_pair.h"
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/LoadedImage.h>
+#include <Protocol/PciIo.h>
 
 namespace brook::bootloader {
 namespace {
@@ -92,8 +93,8 @@ void ReportConfigError(const char16_t* name, const Result& parsed) {
     ConsolePrintLine(u"; selecting signed recovery.");
 }
 
-bool ReadActualEsp(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVolumes& layout) {
-    if (!image || !services || !services->HandleProtocol) return false;
+bool ReadActualEsp(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallStorage& layout) {
+    if (!image || !services || !services->HandleProtocol || !services->LocateDevicePath) return false;
     EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
     EFI_GUID pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
     EFI_GUID blockGuid = EFI_BLOCK_IO_PROTOCOL_GUID;
@@ -113,14 +114,40 @@ bool ReadActualEsp(EFI_HANDLE image, EFI_BOOT_SERVICES* services, BootInstallVol
     // scratch to avoid placing a full, bounded firmware path on its stack.
     static uint8_t snapshot[4096];
     for (uint32_t i = 0; i < bytes; ++i) snapshot[i] = path[i];
-    RecoveryEspPath esp{};
-    if (!RecoveryParseEspPath(snapshot, bytes, esp) || block->Media->LastBlock + 1 != esp.sectors)
+    GenericSataPath sata{};
+    if (!ParseGenericSataPath(snapshot, bytes, sata) || block->Media->LastBlock + 1 != sata.esp.sectors)
         return false;
-    layout.espStartLba = esp.first;
-    layout.espSectors = esp.sectors;
-    layout.espBlockSize = block->Media->BlockSize;
-    layout.espPartitionNumber = esp.partitionNumber;
-    for (unsigned i = 0; i < 16; ++i) layout.espPartUuid[i] = esp.guid[i];
+
+    EFI_GUID pciGuid = EFI_PCI_IO_PROTOCOL_GUID;
+    EFI_HANDLE controller = nullptr;
+    auto* remaining = reinterpret_cast<EFI_DEVICE_PATH_PROTOCOL*>(snapshot);
+    if (EFI_ERROR(services->LocateDevicePath(&pciGuid, &remaining, &controller)) ||
+        !controller || remaining != reinterpret_cast<EFI_DEVICE_PATH_PROTOCOL*>(snapshot + sata.sataOffset))
+        return false;
+    EFI_PCI_IO_PROTOCOL* pci = nullptr;
+    if (EFI_ERROR(services->HandleProtocol(controller, &pciGuid, reinterpret_cast<void**>(&pci))) ||
+        !pci || !pci->GetLocation) return false;
+    UINTN segment = 0, bus = 0, device = 0, function = 0;
+    if (EFI_ERROR(pci->GetLocation(pci, &segment, &bus, &device, &function)) ||
+        segment > 0xffff || bus > 0xff || device != sata.device || function != sata.function)
+        return false;
+
+    BootInstallStorage candidate{};
+    candidate.version = BootInstallStorageVersion;
+    candidate.size = sizeof(candidate);
+    candidate.flags = BootInstallStorageSata;
+    candidate.espStartLba = sata.esp.first;
+    candidate.espSectors = sata.esp.sectors;
+    candidate.espBlockSize = block->Media->BlockSize;
+    candidate.espPartitionNumber = sata.esp.partitionNumber;
+    for (unsigned i = 0; i < 16; ++i) candidate.espPartUuid[i] = sata.esp.guid[i];
+    candidate.segment = static_cast<uint16_t>(segment);
+    candidate.bus = static_cast<uint8_t>(bus);
+    candidate.device = sata.device;
+    candidate.function = sata.function;
+    candidate.port = sata.port;
+    if (!BootInstallStorageValid(candidate)) return false;
+    layout = candidate;
     return true;
 }
 
@@ -140,25 +167,27 @@ bool ReadInstallConfig(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Config& co
     return false;
 }
 
-bool AnchorVolumes(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const Volumes& config,
+bool AnchorVolumes(const BootInstallStorage& storage, const Volumes& config,
                    BootInstallVolumes& layout) {
     static_assert(MaxVolumeLabel == BootInstallMaxLabelBytes);
     BootInstallVolumes candidate{};
-    if (!ReadActualEsp(image, services, candidate)) {
-        ConsolePrintLine(u"Loaded-image ESP is not an unambiguous GPT partition; selecting signed recovery.");
-        return false;
-    }
-    if (!BootInstallUuidEqual(candidate.espPartUuid, config.esp.bytes)) {
+    if (!BootInstallUuidEqual(storage.espPartUuid, config.esp.bytes)) {
         ConsolePrintLine(u"BROOK.CFG ESP does not match the loaded-image partition; selecting signed recovery.");
         return false;
     }
     candidate.version = BootInstallVolumesVersion;
     candidate.size = sizeof(candidate);
     candidate.flags = BootInstallVolumesEspAnchor;
+    candidate.espStartLba = storage.espStartLba;
+    candidate.espSectors = storage.espSectors;
+    candidate.espBlockSize = storage.espBlockSize;
+    candidate.espPartitionNumber = storage.espPartitionNumber;
     candidate.dataMatch = config.dataMatch == DataMatch::PartUuid
         ? BootInstallDataMatch::PartUuid : BootInstallDataMatch::Label;
-    for (unsigned i = 0; i < 16; ++i)
+    for (unsigned i = 0; i < 16; ++i) {
+        candidate.espPartUuid[i] = storage.espPartUuid[i];
         candidate.dataPartUuid[i] = config.dataUuid.bytes[i];
+    }
     for (unsigned i = 0; i < sizeof(candidate.dataLabel); ++i)
         candidate.dataLabel[i] = config.dataLabel[i];
     if (!BootInstallVolumesValid(candidate)) {
@@ -232,14 +261,20 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
 bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool requestRecovery,
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
                            UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
-                           BootInstallPolicy& policy, BootInstallAccess& access) {
+                           BootInstallPolicy& policy, BootInstallAccess& access,
+                           BootInstallStorage& storage) {
     volumes = {};
     policy = {};
     access = {};
+    storage = {};
+    BootInstallStorage observed{};
+    const bool haveStorage = ReadActualEsp(image, services, observed);
+    if (!haveStorage)
+        ConsolePrintLine(u"Loaded-image disk is not an unambiguous direct SATA GPT partition; selecting signed recovery without a storage anchor.");
     Config config{};
     BootInstallVolumes layout{};
-    const bool anchored = !requestRecovery && ReadInstallConfig(image, services, config) &&
-                          AnchorVolumes(image, services, config.volumes, layout);
+    const bool anchored = !requestRecovery && haveStorage && ReadInstallConfig(image, services, config) &&
+                          AnchorVolumes(observed, config.volumes, layout);
     const BootInstallAccess stagedAccess{
         BootInstallAccessVersion, sizeof(BootInstallAccess), 0, config.access, {}
     };
@@ -254,6 +289,7 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
         const auto slot = order.attempts[i];
         if (LoadPair(image, services, slot, kernel, kernelSize, initrd, initrdSize)) {
             recovery = slot == Slot::Recovery;
+            if (haveStorage) storage = observed;
             if (!recovery) {
                 volumes = layout;
                 policy = NormalizePolicy(config);

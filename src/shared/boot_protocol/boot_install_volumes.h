@@ -38,15 +38,22 @@ constexpr bool BootInstallUuidEqual(const uint8_t (&left)[16], const uint8_t (&r
     return true;
 }
 
+constexpr bool BootInstallEspExtentValid(uint64_t start, uint64_t sectors,
+                                         uint32_t blockSize, uint32_t partitionNumber,
+                                         const uint8_t (&partUuid)[16]) {
+    const uint8_t zeroUuid[16]{};
+    return (blockSize == 512 || blockSize == 4096) && start && sectors && partitionNumber &&
+           start <= ~uint64_t{0} / blockSize &&
+           sectors <= ~uint64_t{0} / blockSize - start &&
+           !BootInstallUuidEqual(partUuid, zeroUuid);
+}
+
 constexpr bool BootInstallVolumesValid(const BootInstallVolumes& volumes) {
     const uint8_t zeroUuid[16]{};
     if (volumes.version != BootInstallVolumesVersion || volumes.size != sizeof(volumes) ||
         volumes.flags != BootInstallVolumesEspAnchor ||
-        (volumes.espBlockSize != 512 && volumes.espBlockSize != 4096) ||
-        !volumes.espStartLba || !volumes.espSectors || !volumes.espPartitionNumber ||
-        volumes.espStartLba > ~uint64_t{0} / volumes.espBlockSize ||
-        volumes.espSectors > ~uint64_t{0} / volumes.espBlockSize - volumes.espStartLba ||
-        BootInstallUuidEqual(volumes.espPartUuid, zeroUuid)) return false;
+        !BootInstallEspExtentValid(volumes.espStartLba, volumes.espSectors, volumes.espBlockSize,
+                                   volumes.espPartitionNumber, volumes.espPartUuid)) return false;
 
     for (uint8_t bytes : volumes.reserved)
         if (bytes) return false;
