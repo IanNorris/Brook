@@ -12,6 +12,7 @@ struct Device;
 // an unpublished backing never flushes or removes a drive-table entry.
 bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** instance);
 void Ext2DiscardUnpublishedCheckedBacking(void* instance);
+void Ext2PublishCheckedBacking(uint8_t drive, void* instance);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY)
 struct MountNamespace;

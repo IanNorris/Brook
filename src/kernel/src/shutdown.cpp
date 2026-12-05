@@ -177,6 +177,12 @@ int FinalSync() {
 #endif
     if(!error){error=WritableDesktopFinalSync();KPrintf("shutdown: final sync writable-desktop=%d\n",error);}
     error=UsbSystemFinalSync(error);
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if (!error) {
+        error = VfsFinishCheckedGenericBacking();
+        KPrintf("shutdown: final sync generic checked data=%d\n", error);
+    }
+#endif
     return error;
 }
 void FinishSync(int index,int error) {

@@ -17,6 +17,9 @@
 #include "memory/file_object.h"
 #include "memory/file_page_cache.h"
 #include "device.h"
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#include "device_storage_policy.h"
+#endif
 #include "process.h"
 #include "process_fs.h"
 #include "memory/heap.h"
@@ -212,6 +215,7 @@ struct Ext2Mount {
     bool      hasWriteFence;
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
     bool      unpublished; // A staged checked-data backing cannot perform mutations.
+    bool      checkedBacking;
 #endif
     uint32_t cacheNamespace; // unique for this mount's lifetime, including remounts
     bool taggedReads;
@@ -563,7 +567,7 @@ void Ext2ForceUnlockForPid(uint32_t pid)
 
 static bool Ext2DeviceWriteFenced(const Ext2Mount* mnt) {
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
-    if (mnt->unpublished) return true;
+    if (mnt->checkedBacking) return mnt->unpublished || !DeviceCheckedGenericBackingWritable(mnt->dev, mnt);
 #endif
     return mnt->hasWriteFence && mnt->dev->ops->ioctl(mnt->dev,DEVICE_IOCTL_WRITE_FENCED,nullptr)>0;
 }
@@ -583,12 +587,23 @@ struct Ext2RawBackend {
     bool Write(uint64_t offset,const void* buffer,uint64_t length) {
         if(mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
         if(length)mnt->backingDirty=true; // even a failed write can be partial
-        if(DeviceWrite(mnt->dev,offset,buffer,length)==static_cast<int>(length))return true;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+        const int result = mnt->checkedBacking
+            ? DeviceWriteCheckedGenericBacking(mnt->dev, mnt, offset, buffer, length)
+            : DeviceWrite(mnt->dev, offset, buffer, length);
+#else
+        const int result = DeviceWrite(mnt->dev, offset, buffer, length);
+#endif
+        if (result == static_cast<int>(length)) return true;
         __atomic_store_n(&mnt->writeError,-5,__ATOMIC_RELEASE);return false;
     }
     bool Flush() {
         if(Ext2DeviceWriteFenced(mnt))return false;
-        const bool ok=DeviceFlush(mnt->dev)==0;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+        const bool ok = (mnt->checkedBacking ? DeviceFlushCheckedGenericBacking(mnt->dev, mnt) : DeviceFlush(mnt->dev)) == 0;
+#else
+        const bool ok = DeviceFlush(mnt->dev) == 0;
+#endif
         mnt->barrierFailed=!ok;
         if(!ok)mnt->deferredSyncError=-5;
         return ok;
@@ -3635,6 +3650,7 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
     }
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
     mnt->unpublished = !publish;
+    mnt->checkedBacking = !publish;
 #endif
     mnt->skipPermChecks = false;  // Caller can override for nix mount
     SerialPrintf("ext2: pdrv %u page-cache namespace %u (writable files uncached)\n",
@@ -5450,6 +5466,17 @@ bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** insta
 {
     if (!instance || !data || drive >= EXT2_MAX_MOUNTS || Ext2BoundDevice(drive) != data) return false;
     return Ext2OpenBacking(drive, instance, false);
+}
+
+void Ext2PublishCheckedBacking(uint8_t drive, void* instance)
+{
+    auto* mount = static_cast<Ext2Mount*>(instance);
+    KRwLockWriteLock(&g_ext2Lock);
+    if (!mount || !mount->unpublished || drive >= EXT2_MAX_MOUNTS || g_ext2Mounts[drive])
+        __builtin_trap();
+    mount->unpublished = false;
+    g_ext2Mounts[drive] = mount;
+    KRwLockWriteUnlock(&g_ext2Lock);
 }
 
 void Ext2DiscardUnpublishedCheckedBacking(void* instance)

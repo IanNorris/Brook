@@ -297,12 +297,16 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
 // Unmount the filesystem at mountPoint. Returns true after successful detach;
 // a busy mount or failed filesystem/device flush leaves the mount attached.
 extern "C" bool VfsUnmount(const char* mountPoint);
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
 // AdmissionLost means the selected backing was detached, but its checked
 // storage grant changed before the completion could be recorded.
-int VfsCheckGenericWritableBacking(Device* data, uint8_t drive, uint64_t publication);
 enum class GenericProfileRetire { Retained, Retired, AdmissionLost };
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+enum class GenericWritablePublish { RetainedReadOnly, RecoveryRequired, Ready };
+GenericWritablePublish VfsPublishCheckedGenericBacking(Device* data, uint8_t drive, uint64_t publication);
+int VfsFinishCheckedGenericBacking();
+#if defined(BROOK_HOST_TEST)
 GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication);
+#endif
 #endif
 
 // Enumerate root-level mount points (e.g. "boot" for /boot) so directory

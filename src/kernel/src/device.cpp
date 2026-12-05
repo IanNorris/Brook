@@ -7,6 +7,9 @@
 #include "process.h"
 #include "module.h"
 #include "storage_io_stats.h"
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#include "large_data_session.h"
+#endif
 namespace brook { __attribute__((weak)) Process* ProcessCurrent(); }
 
 namespace brook {

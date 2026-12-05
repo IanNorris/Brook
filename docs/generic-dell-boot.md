@@ -218,6 +218,26 @@ does not bind the persistent home. The host fixtures verify admission and
 refusal. A disposable generic boot still needs to verify the packaged checker,
 normal mount and rejected-disk paths together.
 
+### Private checked writable data fixture
+
+A generic kernel built with `BROOK_GENERIC_WRITABLE_DATA_TEST=ON` can
+enable this diagnostic for normal boot with
+`-fw_cfg name=opt/brook/generic-writable-data,string=1`. It starts with
+the same forced checker and checked read-only mount. The worker verifies
+the installed profile and stages one fresh ext2 backing with its exact
+home object. It checks the RAM home mountpoint, retires the temporary
+read-only attachment, then writes, flushes and reads back the dirty
+marker before publishing both `/nix` and `/data/home`.
+
+The runtime writer belongs to that ext2 instance and the pinned SATA
+registration, alias and extent. Unrelated block devices can appear or
+disappear without replacing this grant. Public raw operations keep the
+read-only volume policy. Only the shutdown owner can seal the writer
+after VFS drain. It writes, flushes and reads back the clean marker.
+A failed or ambiguous clean attempt is not replayed. A failed setup
+after retirement leaves the machine in boot diagnostics. The next boot
+performs the forced check again.
+
 ### Clean-check fast path after writable storage
 
 Keep the pinned `e2fsck -f -n` path until the generic normal writer can

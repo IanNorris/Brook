@@ -43,7 +43,9 @@ inline bool WritableDesktopGenerationName(const char* name,int length) {
 }
 inline bool WritableDesktopPlanSame(const WritableDesktopPlan& a,const WritableDesktopPlan& b){
     if(a.bytes!=b.bytes)return false;
-    for(unsigned i=0;i<16;++i)if(a.uuid[i]!=b.uuid[i])return false;return true;
+    for (unsigned i = 0; i < 16; ++i)
+        if (a.uuid[i] != b.uuid[i]) return false;
+    return true;
 }
 enum class WritableDesktopHeaderState { Invalid, NeedsCheck, Clean };
 // Exact builder geometry/features, not a general ext2 verifier. A NeedsCheck

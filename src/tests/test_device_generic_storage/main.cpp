@@ -1,6 +1,8 @@
 #include "device_storage_policy.h"
 #include "block_write_leases.h"
 #include "process.h"
+#include "vfs.h"
+#include "large_ext2_geometry.h"
 
 #include <cassert>
 #include <cstdio>
@@ -13,6 +15,24 @@ using namespace brook::install_boot;
 unsigned reads = 0, writes = 0, ioctls = 0;
 unsigned markerWrites = 0, markerFlushes = 0;
 bool markerFault = false, flushFault = false;
+bool liveTest = false, badReadback = false;
+uint8_t superblock[1024]{};
+uint8_t descriptors[32]{};
+constexpr uint64_t DiskDataStart = 228 * 512;
+void Put32(uint8_t* at, uint32_t value) {
+    for (unsigned byte = 0; byte < 4; ++byte) at[byte] = (value >> (byte * 8)) & 0xff;
+}
+void InitExt2() {
+    Put32(superblock, 32);
+    Put32(superblock + 4, 16);
+    Put32(superblock + 24, 2); Put32(superblock + 28, 2);
+    Put32(superblock + 32, 32768); Put32(superblock + 36, 32768); Put32(superblock + 40, 32);
+    Put32(superblock + 56, 0x0001ef53); Put32(superblock + 76, 1);
+    Put32(superblock + 84, 11); Put32(superblock + 88, 128);
+    Put32(superblock + 96, 2); Put32(superblock + 100, 3);
+    superblock[104] = 17;
+    Put32(descriptors, 2); Put32(descriptors + 4, 3); Put32(descriptors + 8, 4);
+}
 uint64_t last = 0;
 Device* changedDriver = nullptr;
 
@@ -21,7 +41,12 @@ int Read(Device* dev, uint64_t offset, void* output, uint64_t bytes)
     ++reads;
     changedDriver = dev;
     last = offset;
-    std::memset(output, 0x27, bytes);
+    if (liveTest && offset == DiskDataStart + 1024 && bytes == sizeof(superblock)) {
+        std::memcpy(output, superblock, bytes);
+        if (badReadback) static_cast<uint8_t*>(output)[104] ^= 1;
+    } else if (liveTest && offset == DiskDataStart + 4096 && bytes == sizeof(descriptors))
+        std::memcpy(output, descriptors, bytes);
+    else std::memset(output, 0x27, bytes);
     return static_cast<int>(bytes);
 }
 int Write(Device* dev, uint64_t offset, const void*, uint64_t bytes)
@@ -70,6 +95,17 @@ static uintptr_t caller = reinterpret_cast<uintptr_t>(&checker);
 Process* ProcessCurrent() { return reinterpret_cast<Process*>(caller); }
 int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, const void* bytes, uint64_t n) {
     ++markerWrites;
+    if (liveTest) {
+        assert(scope.Parent() == &parent && scope.Bytes().start == DiskDataStart && scope.Bytes().length == 65536);
+        if (offset == DiskDataStart + 1082 && n == 2) {
+            std::memcpy(superblock + 58, bytes, 2);
+            if (superblock[58] == 1 && markerFault) badReadback = true;
+        } else {
+            assert(offset == DiskDataStart + 8192 && n == 1);
+        }
+        assert(!DeviceCloseWrites());
+        return static_cast<int>(n);
+    }
     assert(scope.Parent() == &parent && scope.Bytes().start == 228 * Sector && scope.Bytes().length == 100 * Sector);
     assert(offset == scope.Bytes().start + 1082 && n == 2);
     assert(static_cast<const char*>(bytes)[0] == 0 && static_cast<const char*>(bytes)[1] == 0);
@@ -78,25 +114,41 @@ int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, co
 }
 int AhciGenericDataFlush(const GenericAhciWriteScope& scope) {
     ++markerFlushes;
+    if (liveTest) {
+        assert(scope.Parent() == &parent && scope.Bytes().start == DiskDataStart && scope.Bytes().length == 65536);
+        assert(!DeviceCloseWrites());
+        return flushFault ? -5 : 0;
+    }
     assert(scope.Parent() == &parent && scope.Bytes().start == 228 * Sector && scope.Bytes().length == 100 * Sector);
     assert(!DeviceCloseWrites());
     return flushFault ? -5 : 0;
 }
 }
 
+namespace brook {
+// The VFS test separately drives the locked detach that owns this ticket.
+GenericProfileRetire RetireCheckedProfileLocked(Device* device, uint8_t, uint64_t publication) {
+    return DeviceFinishCheckedGenericProfileRetirement({device, publication})
+        ? GenericProfileRetire::Retired : GenericProfileRetire::AdmissionLost;
+}
+}
+
 static void TestPinnedMount(const char* arm) {
     using namespace brook;
     using namespace brook::install_boot;
+    liveTest = !strncmp(arm, "live", 4);
+    if (liveTest) InitExt2();
+    const uint64_t dataSectors = liveTest ? 128 : 100;
     assert(DeviceEnableGenericStorage());
     assert(DeviceRegister(&parent));
     const auto identity = DeviceGenericParentIdentity(&parent);
     const auto epoch = DeviceGenericInventoryEpoch();
     assert(DeviceRegisterGptAlias(&esp, {&parent, 1, Id(1), {128 * Sector, 100 * Sector}}));
-    assert(DeviceRegisterGptAlias(&data, {&parent, 2, Id(2), {228 * Sector, 100 * Sector}}));
+    assert(DeviceRegisterGptAlias(&data, {&parent, 2, Id(2), {228 * Sector, dataSectors * Sector}}));
     const GptDiskCandidate disk{identity, 1024, 34, 990, Sector, VolumeTransport::Internal};
     const GptPartitionCandidate parts[]{
         {identity, 1, 128, 100, Id(1), EfiSystemType, VolumeFilesystem::Fat, "EFI"},
-        {identity, 2, 228, 100, Id(2), Id(10), VolumeFilesystem::Ext2, "DATA"},
+        {identity, 2, 228, dataSectors, Id(2), Id(10), VolumeFilesystem::Ext2, "DATA"},
     };
     BootInstallVolumes boot{};
     boot.version = BootInstallVolumesVersion;
@@ -115,7 +167,7 @@ static void TestPinnedMount(const char* arm) {
     assert(DevicePublishGenericStorage(normal, epoch));
     const uint8_t filesystemUuid[16]{17};
     const uint8_t emptyUuid[16]{};
-    constexpr auto dataBytes = 100 * Sector;
+    const auto dataBytes = dataSectors * Sector;
     const BlockWriteLease competing{reinterpret_cast<uintptr_t>(&parent), reinterpret_cast<uintptr_t>(&esp),
                                     228 * Sector, dataBytes};
     bool readOnly = false;
@@ -131,6 +183,55 @@ static void TestPinnedMount(const char* arm) {
     assert(!DeviceReserveCheckedGenericData(&esp, epoch, dataBytes, filesystemUuid, 0));
     assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes - 1, filesystemUuid, 0));
     assert(!DeviceReserveCheckedGenericData(&data, epoch, dataBytes, emptyUuid, 0));
+    if (liveTest) {
+        constexpr uint64_t publication = 8;
+        char backing{}, wrong{};
+        uint8_t scratch[32]{};
+        assert(DeviceAdmitCheckedGenericBootMount(&data, true));
+        assert(DeviceReserveCheckedGenericData(&data, epoch, dataBytes, filesystemUuid, publication));
+        assert(DeviceActivateCheckedGenericBacking(&data, &backing, scratch, sizeof(scratch)) == -30);
+        assert(RetireCheckedProfileLocked(&data, 1, publication) == GenericProfileRetire::Retired);
+        flushFault = !strcmp(arm, "live-dirty-flush");
+        assert(DeviceActivateCheckedGenericBacking(&data, &backing, scratch, sizeof(scratch)) == (flushFault ? -5 : 0));
+        assert(superblock[58] == 0 && markerWrites == 1 && markerFlushes == 1);
+        if (flushFault) {
+            assert(!DeviceCheckedGenericBackingWritable(&data, &backing));
+            assert(DeviceFinishCheckedGenericBacking(&backing) == -30);
+            return;
+        }
+        assert(DeviceCheckedGenericBackingWritable(&data, &backing));
+        Device foreign{AsOps(PhysicalOps), "unrelated-usb", DeviceType::Block, nullptr};
+        assert(DeviceRegister(&foreign));
+        assert(DeviceGenericInventoryEpoch() != epoch);
+        assert(!DeviceUnregister(&data) && !DeviceUnregister(&parent));
+        assert(!DeviceAdmitStorageMount(&data, readOnly));
+        assert(DeviceWrite(&data, 8192, &backing, 1) == -30);
+        assert(DeviceWriteCheckedGenericBacking(&data, &wrong, 8192, &backing, 1) == -30);
+        assert(DeviceWriteCheckedGenericBacking(&foreign, &backing, 8192, &backing, 1) == -30);
+        assert(DeviceWriteCheckedGenericBacking(&data, &backing, dataBytes - 1, &backing, 2) == -30);
+        assert(DeviceWriteCheckedGenericBacking(&data, &backing, 1081, &backing, 2) == -30);
+        assert(DeviceWriteCheckedGenericBacking(&data, &backing, 1082, &backing, 1) == -30);
+        assert(DeviceWriteCheckedGenericBacking(&data, &backing, 8192, &backing, 1) == 1);
+        assert(DeviceUnregister(&foreign));
+        assert(DeviceFinishCheckedGenericBacking(&backing) == -30);
+        Process final{};
+        const auto previous = caller;
+        caller = reinterpret_cast<uintptr_t>(&final);
+        assert(DeviceCloseWrites());
+        caller = previous;
+        assert(!DeviceCheckedGenericBackingWritable(&data, &backing));
+        assert(DeviceFinishCheckedGenericBacking(&backing) == -30);
+        caller = reinterpret_cast<uintptr_t>(&final);
+        assert(DeviceCheckedGenericBackingWritable(&data, &backing));
+        assert(DeviceFlushCheckedGenericBacking(&data, &backing) == 0);
+        markerFault = !strcmp(arm, "live-clean-readback");
+        assert(DeviceFinishCheckedGenericBacking(&backing) == (markerFault ? -5 : 0));
+        assert(superblock[58] == 1 && markerWrites == 3 && markerFlushes == 3);
+        assert(!DeviceCheckedGenericBackingWritable(&data, &backing));
+        assert(DeviceFinishCheckedGenericBacking(&backing) == (markerFault ? -30 : 0));
+        assert(markerWrites == 3 && markerFlushes == 3 && !writes);
+        return;
+    }
     if (!strcmp(arm, "marker") || !strcmp(arm, "marker-short") ||
         !strcmp(arm, "marker-flush-fail") || !strcmp(arm, "marker-stale")) {
         markerFault = !strcmp(arm, "marker-short");
@@ -231,7 +332,7 @@ int main(int argc, char** argv)
 {
     brook::checker.isKernelThread = true;
     brook::checker.incarnation = 41;
-    if (argc == 2 && (!strcmp(argv[1], "pin") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
+    if (argc == 2 && (!strncmp(argv[1], "live", 4) || !strcmp(argv[1], "pin") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
                       !strcmp(argv[1], "reserve-conflict") || !strcmp(argv[1], "reserve-stale") ||
                       !strcmp(argv[1], "reserve-mounted"))) {
         TestPinnedMount(argv[1]);

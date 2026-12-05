@@ -883,7 +883,7 @@ int VfsMountNamespaceDetach(MountNamespace* ns,const VfsPath& target)
     // Namespaces can detach their own views. Detaching a protected boot
     // volume, directly or via an ancestor, is forbidden in the initial one.
     if(ns->initial)for(const auto& mount:g_mounts) {
-        if(mount.owner!=ns || !mount.backing->systemInternal)continue;
+        if(mount.owner!=ns || !BootBackingPinned(mount.backing))continue;
         auto* ancestor=&mount;
         for(uint32_t depth=0;ancestor && depth<VFS_MAX_MOUNT_DEPTH;++depth) {
             if(ancestor==selected)return -16;

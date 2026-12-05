@@ -208,8 +208,19 @@ void Work(void*) {
             for (unsigned i = 0; i < sizeof(uuid); ++i) uuid[i] = after[104 + i];
             const bool reserved = DeviceReserveCheckedGenericData(pending, targetEpoch, targetBytes, uuid, publication);
             if (reserved) {
-                const int staged = VfsCheckGenericWritableBacking(pending, CheckedStoreDrive, publication);
-                KLog("generic-storage: checked-data unpublished backing and home probe=%d", staged);
+                switch (VfsPublishCheckedGenericBacking(pending, CheckedStoreDrive, publication)) {
+                case GenericWritablePublish::Ready:
+                    KLog("generic-storage: checked /nix ready writable; home bound");
+                    BootLogoStatus(92, "Data checked writable");
+                    GenericStartupAfterCheckedStore();
+                    return;
+                case GenericWritablePublish::RecoveryRequired:
+                    Refuse("writable diagnostic after read-only retirement; boot again for a full check");
+                    return;
+                case GenericWritablePublish::RetainedReadOnly:
+                    KLog("generic-storage: writable diagnostic refused; retaining checked read-only /nix");
+                    break;
+                }
             } else {
                 KLog("generic-storage: checked-data fixture ownership refused");
             }

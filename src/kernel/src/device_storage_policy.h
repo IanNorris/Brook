@@ -37,7 +37,7 @@ bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
 bool DeviceMayRetireCheckedGenericProfile(Device* data, uint64_t readOnlyPublication);
 enum class GenericProfileRetire;
 class GenericDataProfileRetirement {
-    friend GenericProfileRetire VfsRetireCheckedGenericProfile(Device*, uint8_t, uint64_t);
+    friend GenericProfileRetire RetireCheckedProfileLocked(Device*, uint8_t, uint64_t);
     GenericDataProfileRetirement(Device* data, uint64_t publication) : data_(data), publication_(publication) {}
 public:
     Device* Data() const { return data_; }
@@ -51,10 +51,22 @@ bool DeviceFinishCheckedGenericProfileRetirement(const GenericDataProfileRetirem
 int DeviceWriteCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);
 int DeviceFlushCheckedGenericDataDirty(Device* data, const uint8_t (&filesystemUuid)[16]);
 
+// An ext2 instance is the sole ordinary writer for this private session.
+// The exact pointer remains pinned by VFS until shutdown completes.
+int DeviceActivateCheckedGenericBacking(Device*, const void* backing, uint8_t* scratch, uint32_t scratchBytes);
+bool DeviceCheckedGenericBackingWritable(Device*, const void* backing);
+int DeviceWriteCheckedGenericBacking(Device*, const void* backing, uint64_t, const void*, uint64_t);
+int DeviceFlushCheckedGenericBacking(Device*, const void* backing);
+int DeviceFinishCheckedGenericBacking(const void* backing);
+
 // Only the device gate may mint this checked parent/extent capability.
 class GenericAhciWriteScope {
     friend int DeviceWriteCheckedGenericDataDirty(Device*, const uint8_t (&)[16]);
     friend int DeviceFlushCheckedGenericDataDirty(Device*, const uint8_t (&)[16]);
+    friend int DeviceWriteCheckedGenericBacking(Device*, const void*, uint64_t, const void*, uint64_t);
+    friend int DeviceFlushCheckedGenericBacking(Device*, const void*);
+    friend int DeviceWriteCheckedGenericClean(Device*, const void*, const void*);
+    friend int DeviceFlushCheckedGenericClean(Device*, const void*);
     GenericAhciWriteScope(Device* parent, install_boot::VolumeExtent bytes) : parent_(parent), bytes_(bytes) {}
 public:
     Device* Parent() const { return parent_; }

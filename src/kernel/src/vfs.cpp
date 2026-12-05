@@ -2,6 +2,9 @@
 #include "device.h"
 #include "device_storage_policy.h"
 #include "ext2_vfs.h"
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#include "large_ext2_geometry.h"
+#endif
 #include "vfs_object.h"
 #include "vfs_path.h"
 #include "mount_namespace.h"
@@ -173,6 +176,9 @@ struct MountBacking {
     bool systemInternal;
     bool volatileBacking;
     bool independent; // fresh instances never participate in legacy device coalescing
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    bool checkedBootBacking; // pinned through the final sync transaction
+#endif
     MountBacking* next;
     void RetainLocked() {
         if(!references || references==~uint64_t{0})__builtin_trap();
@@ -180,6 +186,18 @@ struct MountBacking {
     }
 };
 static MountBacking* g_backings;
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+static void* g_checkedGenericWritableBacking;
+static bool g_checkedBackingDrained;
+#endif
+static bool BootBackingPinned(const MountBacking* backing)
+{
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    return backing->systemInternal || backing->checkedBootBacking;
+#else
+    return backing->systemInternal;
+#endif
+}
 
 struct MountEntry;
 struct MountNamespace {
@@ -295,6 +313,18 @@ struct MountRegistry {
         if(isRoot)node->owner->root=node;
         IrqSpinLockRelease(&g_mountViewLock,flags);
     }
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    void PublishPair(MountEntry* first, MountEntry* second) {
+        VfsNoteMountLookupEdgesLocked(first->covered);
+        VfsNoteMountLookupEdgesLocked(second->covered);
+        auto flags = IrqSpinLockAcquire(&g_mountViewLock);
+        second->next = head;
+        first->next = second;
+        head = first;
+        count += 2;
+        IrqSpinLockRelease(&g_mountViewLock, flags);
+    }
+#endif
     void Remove(MountEntry* node) {
         auto flags=IrqSpinLockAcquire(&g_mountViewLock);
         auto** entry=&head;while(*entry && *entry!=node)entry=&(*entry)->next;
@@ -860,7 +890,7 @@ static bool UnmountPathLocked(const char* mountPoint, VfsPath& covered,
             if(child.used && child.covered.attachment==&mount)coveredByChild=true;
         if(!coveredByChild)selected=&mount;
     }
-    if(!selected || selected->backing->systemInternal)return false;
+    if(!selected || BootBackingPinned(selected->backing))return false;
     auto& mount=*selected;
     if(publication && (mount.publication!=publication || mount.backing->pdrv!=drive ||
        mount.backing->references!=1 || !StrEq(mount.fsType,"ext2") || !VfsReadOnly(&mount)))
@@ -904,20 +934,24 @@ bool VfsUnmount(const char* mountPoint)
 }
 
 #if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
-GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication)
+GenericProfileRetire RetireCheckedProfileLocked(Device* data, uint8_t drive, uint64_t publication)
 {
     VfsPath covered{};
-    bool admitted = false;
-    {
-        FileMutationGuard mutation;
-        if (!data || !publication || Ext2BoundDevice(drive) != data ||
-            !DeviceMayRetireCheckedGenericProfile(data, publication) ||
-            !UnmountPathLocked("/nix", covered, publication, drive)) return GenericProfileRetire::Retained;
-        admitted = DeviceFinishCheckedGenericProfileRetirement({data, publication});
-    }
+    if (!data || !publication || Ext2BoundDevice(drive) != data ||
+        !DeviceMayRetireCheckedGenericProfile(data, publication) ||
+        !UnmountPathLocked("/nix", covered, publication, drive)) return GenericProfileRetire::Retained;
+    const bool admitted = DeviceFinishCheckedGenericProfileRetirement({data, publication});
     VfsPathRelease(covered);
     return admitted ? GenericProfileRetire::Retired : GenericProfileRetire::AdmissionLost;
 }
+
+#if defined(BROOK_HOST_TEST)
+GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication)
+{
+    FileMutationGuard mutation;
+    return RetireCheckedProfileLocked(data, drive, publication);
+}
+#endif
 #endif
 
 uint32_t VfsRootMountCount()
@@ -1672,6 +1706,10 @@ static int SyncAll(bool shutdown)
         }
         backing=next;
     }
+#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+    if (shutdown)
+        g_checkedBackingDrained = g_checkedGenericWritableBacking && !result && DeviceFinalSyncOwner();
+#endif
     return result;
 }
 
@@ -1861,9 +1899,12 @@ struct CheckedGenericBacking {
     void* fs = nullptr;
     VfsObject* root = nullptr;
     VfsObject* home = nullptr;
+    VfsPath nixTarget{};
     VfsPath homeTarget{};
+    const VfsFsOps* ops = nullptr;
 
     ~CheckedGenericBacking() {
+        VfsPathRelease(nixTarget);
         VfsPathRelease(homeTarget);
         VfsObjectRelease(home);
         VfsObjectRelease(root);
@@ -1919,19 +1960,94 @@ static int PrepareCheckedGenericBacking(Device* data, uint8_t drive, uint64_t pu
     VfsOwnedObject sourceParent;
     if ((error = CheckedGenericDirectory(prepared.root, "home", &sourceParent.value, false))) return error;
     if ((error = CheckedGenericDirectory(sourceParent.value, "brook", &prepared.home, true))) return error;
+    prepared.ops = ops;
+    prepared.nixTarget = previous->covered;
+    if (!prepared.nixTarget.object) return -5;
+    VfsPathRetain(prepared.nixTarget);
     prepared.homeTarget = home.value.object;
     VfsPathRetain(prepared.homeTarget);
     return DeviceMayRetireCheckedGenericProfile(data, publication) ? 0 : -13;
 }
 }
 
-int VfsCheckGenericWritableBacking(Device* data, uint8_t drive, uint64_t publication)
+static void PrepareCheckedAttachment(MountEntry& mount, MountBacking* backing, VfsObject* root,
+                                     const VfsPath& target, const char* label, const char* source,
+                                     uint64_t rootDevice)
 {
+    mount = {};
+    mount.owner = &g_initialNamespace;
+    mount.referenceState = 1;
+    mount.backing = backing;
+    mount.rootObject = root;
+    VfsObjectRetain(root);
+    mount.rootIdentity = root->identity;
+    mount.rootObjectOps = root->ops;
+    mount.rootIdentityKnown = mount.linked = mount.used = true;
+    mount.rootDevice = rootDevice;
+    mount.attributes = mount.lockedAttributes = MountNoDev | MountNoSuid;
+    mount.covered = target;
+    VfsPathRetain(target);
+    mount.publication = ++g_mountPublication;
+    StrCopy(mount.fsType, "ext2", sizeof(mount.fsType));
+    StrCopy(mount.mountPoint, label, sizeof(mount.mountPoint));
+    StrCopy(mount.physicalRoot, source, sizeof(mount.physicalRoot));
+}
+
+GenericWritablePublish VfsPublishCheckedGenericBacking(Device* data, uint8_t drive, uint64_t publication)
+{
+    using Result = GenericWritablePublish;
     FileMutationGuard mutation;
     CheckedGenericBacking prepared;
-    // The worker exercises all backing and home-target construction while the
-    // known checked mount remains available. This phase emits no disk writes.
-    return PrepareCheckedGenericBacking(data, drive, publication, prepared);
+    if (g_checkedGenericWritableBacking || g_mounts.count > ~uint32_t{0} - 2 ||
+        PrepareCheckedGenericBacking(data, drive, publication, prepared)) return Result::RetainedReadOnly;
+
+    VnodeStat stat{};
+    if (VfsObjectStatLocked(prepared.root, &stat)) return Result::RetainedReadOnly;
+
+    // Allocate everything that publication will need before unlinking the
+    // checked read-only attachment. No new vnode or mount allocation is
+    // possible after the first on-disk transition.
+    constexpr uint32_t scratchBytes = LargeExt2MaxDescriptorBytes;
+    auto* scratch = static_cast<uint8_t*>(kmalloc(scratchBytes));
+    auto* backing = static_cast<MountBacking*>(kmalloc(sizeof(MountBacking)));
+    auto* nix = static_cast<MountEntry*>(kmalloc(sizeof(MountEntry)));
+    auto* home = static_cast<MountEntry*>(kmalloc(sizeof(MountEntry)));
+    auto fail = [&](Result reason) {
+        kfree(scratch); kfree(backing); kfree(nix); kfree(home);
+        return reason;
+    };
+    if (!scratch || !backing || !nix || !home) return fail(Result::RetainedReadOnly);
+    const auto retired = RetireCheckedProfileLocked(data, drive, publication);
+    if (retired != GenericProfileRetire::Retired)
+        return fail(retired == GenericProfileRetire::Retained ? Result::RetainedReadOnly : Result::RecoveryRequired);
+    if (DeviceActivateCheckedGenericBacking(data, prepared.fs, scratch, scratchBytes))
+        return fail(Result::RecoveryRequired);
+
+    kfree(scratch);
+    *backing = {};
+    backing->fsOps = prepared.ops;
+    backing->mountPriv = prepared.fs;
+    backing->pdrv = drive;
+    backing->references = 2;
+    backing->checkedBootBacking = backing->independent = true;
+    PrepareCheckedAttachment(*nix, backing, prepared.root, prepared.nixTarget, "/nix", "/", stat.dev);
+    PrepareCheckedAttachment(*home, backing, prepared.home, prepared.homeTarget,
+                             "/data/home", "/home/brook", stat.dev);
+    Ext2PublishCheckedBacking(drive, prepared.fs);
+    g_checkedGenericWritableBacking = prepared.fs;
+    prepared.fs = nullptr;
+    backing->next = g_backings;
+    g_backings = backing;
+    g_mounts.PublishPair(nix, home);
+    return Result::Ready;
+}
+
+int VfsFinishCheckedGenericBacking()
+{
+    FileMutationGuard mutation;
+    if (!g_checkedGenericWritableBacking) return 0;
+    if (!g_checkedBackingDrained) return -30;
+    return DeviceFinishCheckedGenericBacking(g_checkedGenericWritableBacking);
 }
 
 #endif
