@@ -1134,6 +1134,13 @@ target_compile_options(test_core_autodump_destination PRIVATE
 target_link_options(test_core_autodump_destination PRIVATE -Wl,--gc-sections)
 add_host_test(test_core_dump)
 target_compile_options(test_core_dump PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_core_live_dump)
+target_compile_options(test_core_live_dump PRIVATE
+    -UNDEBUG -DBROOK_HOST_TEST -ffunction-sections -fdata-sections
+    "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_link_options(test_core_live_dump PRIVATE -Wl,--gc-sections)
 add_host_test(test_intel_bdw_ggtt_bind)
 target_compile_options(test_intel_bdw_ggtt_bind PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_intel_bdw_ggtt_space)

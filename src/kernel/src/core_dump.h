@@ -73,6 +73,7 @@ struct CoreDumpDestination {
     // Managed output is created exclusively in a private staging directory.
     bool setOwner=false;
     uint32_t uid=0,gid=0;
+    bool notesOnly=false;
 };
 
 void CoreDumpPublishRegisters(Process*,const CoreRegisters&);

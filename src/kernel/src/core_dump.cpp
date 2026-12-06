@@ -1,4 +1,5 @@
 #include "core_dump_layout.h"
+#include "core_live_dump.h"
 
 #include "apic.h"
 #include "memory/heap.h"
@@ -9,6 +10,8 @@
 #include "signal_context.h"
 #include "vfs.h"
 #include "vfs_path.h"
+#include "spinlock.h"
+#include "sync/ksemaphore.h"
 
 extern "C" void* memcpy(void*,const void*,unsigned long);
 
@@ -65,7 +68,7 @@ constexpr uint32_t MaxFileNoteBytes=4*1024*1024,MaxFilePath=1024;
 
 template<class T> struct Allocation {
     T* ptr;
-    explicit Allocation(uint64_t count):ptr(static_cast<T*>(kmalloc(count*sizeof(T)))){}
+    explicit Allocation(uint64_t count):ptr(count ? static_cast<T*>(kmalloc(count*sizeof(T))) : nullptr){}
     ~Allocation(){kfree(ptr);}
 };
 
@@ -167,16 +170,16 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
     const auto expired=[&]{return destination.expired && destination.expired(destination.context);};
     if(expired())return -110;
     result.stage="allocate";
-    Allocation<uint64_t> addresses(ScanBatchPages);
-    Allocation<uint8_t> page(CorePageSize);
+    Allocation<uint64_t> addresses(destination.notesOnly ? 0 : ScanBatchPages);
+    Allocation<uint8_t> page(destination.notesOnly ? 0 : CorePageSize);
     CoreList<CorePageRef> selected;
     CorePageRange runs[CorePagePriorities]{};
     CoreList<CoreFileEntry> files;
     CoreList<CoreSecretRange> secrets;
     CoreList<char> fileNames;
-    if(!addresses.ptr || !page.ptr)return -12;
+    if(!destination.notesOnly && (!addresses.ptr || !page.ptr))return -12;
 
-    const uint32_t argBytes=UserMappingReadArguments(space,0,info.args,sizeof(info.args)-1,true);
+    const uint32_t argBytes=destination.notesOnly ? 0 : UserMappingReadArguments(space,0,info.args,sizeof(info.args)-1,true);
     for(uint32_t i=0;i<argBytes;++i)if(!info.args[i])info.args[i]=' ';
     if(!argBytes)CopyName(info.args,sizeof(info.args),info.name);
 
@@ -187,7 +190,7 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
     {
         KRwLockWriteLock(&space->mutation);
         struct Unlock { KRwLock* lock;~Unlock(){KRwLockWriteUnlock(lock);} } unlock{&space->mutation};
-        auxWords=space->savedAuxvWords;
+        auxWords=destination.notesOnly ? 0 : space->savedAuxvWords;
         if(auxWords>AddressSpaceState::SavedAuxvWords){result.stage="auxv";return -5;}
         memcpy(aux,space->savedAuxv,uint64_t(auxWords)*sizeof(*aux));
         if(auxWords)notes+=CoreNoteSize(uint64_t(auxWords)*8);
@@ -210,7 +213,7 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
             if(range.dumpFlags & MappingSecret){
                 ++result.discarded.secretRanges;
                 result.discarded.secretPages+=(range.end-range.begin)/CorePageSize;
-                if(secrets.size<MaxSecretRanges && secrets.reserve(secrets.size+1,MaxSecretRanges))
+                if(!destination.notesOnly && secrets.size<MaxSecretRanges && secrets.reserve(secrets.size+1,MaxSecretRanges))
                     secrets.data[secrets.size++]={range.begin,range.end};
                 continue;
             }
@@ -233,7 +236,7 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
             fileNoteBytes=16+uint64_t(files.size)*24+fileNames.size;
             notes+=CoreNoteSize(fileNoteBytes);
         }
-        if(result.discarded.secretRanges){
+        if(!destination.notesOnly && result.discarded.secretRanges){
             secretNoteBytes=3*sizeof(uint64_t)+uint64_t(secrets.size)*sizeof(CoreSecretRange);
             notes+=CoreNoteSize(secretNoteBytes);
         }
@@ -252,11 +255,11 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
                 }
             return false;
         };
-        uint32_t maxPages=CoreLoadPageBudget(byteLimit,notes);
+        uint32_t maxPages=destination.notesOnly ? 0 : CoreLoadPageBudget(byteLimit,notes);
         // Reserve working memory before reading pages. Failure to grow later
         // truncates lower-priority pages while leaving a valid prefix.
         if(maxPages && !selected.reserve(maxPages<256?maxPages:256,maxPages))return -12;
-        for(unsigned pass=0;pass<CorePagePriorities;++pass){
+        for(unsigned pass=0;!destination.notesOnly && pass<CorePagePriorities;++pass){
             runs[pass].begin=selected.size;
             for(const auto* node=space->ranges.head;node;node=node->next){
                 if(expired())return -110;
@@ -414,6 +417,135 @@ int CoreDumpProcess(uint16_t pid,const char* path,bool full,CoreDumpResult& resu
     const int status=CoreDumpWriteSnapshot(snapshot,path,full,{});
     result=snapshot.result;
     return status;
+}
+
+namespace {
+
+constexpr uint64_t LiveNotesLimit = 4u << 20;
+constexpr uint64_t LivePagesLimit = 64u << 20;
+IrqSpinLock g_liveLock;
+KSemaphore g_liveReady;
+CoreLiveStatus g_live;
+CoreDumpSnapshot g_liveSnapshot;
+char g_livePath[1024];
+bool g_liveWorker;
+
+struct LiveGuard {
+    uint64_t flags = IrqSpinLockAcquire(&g_liveLock);
+    ~LiveGuard() { IrqSpinLockRelease(&g_liveLock, flags); }
+};
+
+int LiveStopError() {
+    LiveGuard guard;
+    return g_live.ticket.stopError(ApicTickCount());
+}
+
+bool LiveExpired(void*) { return LiveStopError() != 0; }
+
+void LiveWriteWorker(void*) {
+    for (;;) {
+        KSemaphoreWait(&g_liveReady);
+        bool notesOnly;
+        {
+            LiveGuard guard;
+            g_live.ticket.state = CoreLiveState::Writing;
+            g_live.stage = "write";
+            notesOnly = g_live.ticket.notesOnly;
+        }
+
+        CoreDumpDestination destination{};
+        destination.byteLimit = notesOnly ? LiveNotesLimit : LivePagesLimit;
+        destination.expired = LiveExpired;
+        destination.notesOnly = notesOnly;
+        int error = LiveStopError();
+        if (!error) {
+            error = CoreDumpWriteSnapshot(g_liveSnapshot, g_livePath, false, destination);
+            if (error == -110 && LiveStopError() == -125) error = -125;
+        }
+        AddressSpaceUnref(g_liveSnapshot.space);
+        kfree(g_liveSnapshot.threads);
+        g_liveSnapshot.space = nullptr;
+        g_liveSnapshot.threads = nullptr;
+
+        LiveGuard guard;
+        const auto& result = g_liveSnapshot.result;
+        g_live.error = error;
+        g_live.stage = error ? result.stage : "complete";
+        g_live.bytes = result.bytes;
+        g_live.holes = result.holes;
+        g_live.discarded = result.discarded;
+        g_live.threads = result.threads;
+        g_live.missingRegisters = result.missingRegisters;
+        g_live.mappings = result.mappings;
+        g_live.ticket.finish(error);
+    }
+}
+
+} // namespace
+
+void CoreLiveStart() {
+    KSemaphoreInit(&g_liveReady, 0);
+    if (auto* worker = KernelThreadCreate("core_live", LiveWriteWorker, nullptr, 3)) {
+        SchedulerAddProcess(worker);
+        __atomic_store_n(&g_liveWorker, true, __ATOMIC_RELEASE);
+    }
+}
+
+int CoreLiveSubmit(uint16_t pid, uint64_t incarnation, const char* path, bool notesOnly,
+                   uint32_t& ticket) {
+    if (!pid || !incarnation || !path || path[0] != '/' || !path[1] ||
+        NameLength(path) >= sizeof(g_livePath)) return -22;
+    if (!__atomic_load_n(&g_liveWorker, __ATOMIC_ACQUIRE)) return -19;
+    {
+        LiveGuard guard;
+        if (!g_live.ticket.claim(pid, incarnation, notesOnly, ApicTickCount())) return -11;
+        ticket = g_live.ticket.id;
+        g_live.error = 0;
+        g_live.bytes = 0;
+        g_live.holes = 0;
+        g_live.discarded = {};
+        g_live.threads = 0;
+        g_live.missingRegisters = 0;
+        g_live.mappings = 0;
+        g_live.stage = "capture";
+    }
+    CopyName(g_livePath, sizeof(g_livePath), path);
+    g_liveSnapshot = {};
+    g_liveSnapshot.capacity = MAX_PROCESSES;
+    g_liveSnapshot.threads = static_cast<CoreThreadNote*>(kmalloc(MAX_PROCESSES * sizeof(CoreThreadNote)));
+    int error = -12;
+    if (g_liveSnapshot.threads) {
+        g_liveSnapshot.space = SchedulerCoreDumpThreads(pid, g_liveSnapshot.threads, g_liveSnapshot.capacity,
+            g_liveSnapshot.info, g_liveSnapshot.result, incarnation);
+        error = g_liveSnapshot.space ? 0 : -3;
+    }
+    if (error) {
+        if (g_liveSnapshot.threads) kfree(g_liveSnapshot.threads);
+        g_liveSnapshot.threads = nullptr;
+        LiveGuard guard;
+        g_live.error = error;
+        g_live.ticket.finish(error);
+        return error;
+    }
+    {
+        LiveGuard guard;
+        g_live.ticket.state = CoreLiveState::Queued;
+        g_live.stage = "queued";
+    }
+    KSemaphoreSignal(&g_liveReady);
+    return 0;
+}
+
+bool CoreLiveQuery(uint32_t ticket, CoreLiveStatus& out) {
+    LiveGuard guard;
+    if (!g_live.ticket.matches(ticket)) return false;
+    out = g_live;
+    return true;
+}
+
+bool CoreLiveCancel(uint32_t ticket) {
+    LiveGuard guard;
+    return g_live.ticket.requestCancel(ticket);
 }
 
 }

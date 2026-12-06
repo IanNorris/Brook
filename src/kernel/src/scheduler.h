@@ -313,7 +313,7 @@ uint32_t SchedulerCountTasks(uint16_t tgid, uint64_t groupIncarnation);
 
 // Read-only thread-group snapshots and a retained matching address space.
 AddressSpaceState* SchedulerCoreDumpThreads(uint16_t pid,CoreThreadNote*,uint32_t capacity,
-                                             CoreProcessNote&,CoreDumpResult&);
+                                             CoreProcessNote&,CoreDumpResult&,uint64_t incarnation=0);
 
 // Cumulative scheduler stats for /proc/stat
 uint64_t SchedulerGetTotalForks();

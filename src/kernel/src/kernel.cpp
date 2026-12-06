@@ -15,6 +15,7 @@
 #include "boot_features.h"
 #include "live_store.h"
 #include "core_autodump.h"
+#include "core_live_dump.h"
 #include "fault_signal_log.h"
 #include "lastlog.h"
 #include "desktop_identity.h"
@@ -1351,6 +1352,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::StartFaultSignalLog();
 #if !defined(BROOK_SSD_GUARD_CHECK) || defined(BROOK_SSD_GUARDED_DESKTOP)
         brook::CoreAutoStart();
+        brook::CoreLiveStart();
 #endif
         brook::PageableMemoryStartReserveWorker();
         brook::FilePageCacheStartReclaimWorker();
