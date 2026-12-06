@@ -5,13 +5,17 @@
 
 enum {
     BROOK_SYS_DEBUG_PAIRING_WORKER = 0xB44,
-    BROOK_PAIRING_WORKER_VERSION = 2,
+    BROOK_PAIRING_WORKER_VERSION = 3,
     BROOK_PAIRING_WORKER_ROOT_FD = 3,
     BROOK_PAIRING_WORKER_RTX = 2,
     BROOK_PAIRING_WORKER_INFO = 0,
     BROOK_PAIRING_WORKER_STATUS = 1,
     BROOK_PAIRING_WORKER_POLICY = 2,
     BROOK_PAIRING_WORKER_FENCE = 3,
+    BROOK_PAIRING_WORKER_CODE_ACTIVE = 4,
+    BROOK_PAIRING_WORKER_ENROLL_BEGIN = 5,
+    BROOK_PAIRING_WORKER_ENROLL_END = 6,
+    BROOK_PAIRING_WORKER_ENROLL_RELEASE = 7,
 };
 
 // Only the exact kernel-launched pairing process can use this interface.
@@ -20,6 +24,16 @@ enum {
 struct BrookPairingWorkerInfo {
     uint32_t version, reserved;
     uint8_t boot[16], address[4], bridge_port[2], machine_kind, padding;
+    uint64_t prompt_generation, guarded_generation, deadline;
+};
+
+struct BrookPairingWorkerGrant {
+    uint64_t prompt_generation, guarded_generation, code_generation;
+};
+
+struct BrookPairingWorkerEnrollment {
+    struct BrookPairingWorkerGrant grant;
+    uint8_t persisted, reserved[7];
 };
 
 enum BrookPairingWorkerAction {

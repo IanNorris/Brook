@@ -10,12 +10,14 @@ namespace brook::debug_pairing {
 class PairingController {
 public:
     enum class Action { ShowCode, NewCode, Dismiss, Remove, Disable };
+    enum class CandidateGate { Dispatch, Enroll, Cancel };
     struct Backend {
         PairingSession::Clock clock;
         bool (*random)(uint8_t*, size_t, void*);
         bool (*persist)(const StoreState&, void*);
         bool (*revoke)(void*);
         void* context;
+        bool (*candidateGate)(CandidateGate,uint64_t,void*) = nullptr;
     };
 
     PairingController(const Backend& backend, bool checkedMount, PolicyRead read,

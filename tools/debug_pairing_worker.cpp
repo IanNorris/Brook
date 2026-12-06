@@ -120,39 +120,50 @@ bool ReadWorkerInfo(BrookPairingWorkerInfo& info)
         !info.reserved && !info.padding && wire::Nonzero(info.boot, sizeof(info.boot));
 }
 
-bool SetPairPolicy(const StoreState& record)
-{
-    uint8_t bytes[StoreStateBytes]{};
-    const bool success = EncodeStoreState(bytes, record) &&
-        PrivateCall(BROOK_PAIRING_WORKER_POLICY, bytes, sizeof(bytes)) == 0;
-    OPENSSL_cleanse(bytes, sizeof(bytes));
-    return success;
-}
-
 struct KernelBackend {
     int root = -1;
     Health health = Healthy;
+    uint64_t prompt = 0, guarded = 0, deadline = 0;
+    BrookPairingWorkerGrant admitted{}, releasing{};
 
     static bool Random(uint8_t* bytes, size_t size, void*) { return RAND_bytes(bytes, size) == 1; }
+
+    static bool Gate(PairingController::CandidateGate action,uint64_t code,void* data)
+    {
+        auto& backend=*static_cast<KernelBackend*>(data);
+        if(action==PairingController::CandidateGate::Cancel) {
+            if(!backend.admitted.guarded_generation || backend.admitted.code_generation!=code) return false;
+            BrookPairingWorkerEnrollment result{backend.admitted,0,{}};
+            backend.admitted={};
+            (void)PrivateCall(BROOK_PAIRING_WORKER_ENROLL_END,&result,sizeof(result));
+            return false;
+        }
+        BrookPairingWorkerGrant grant{backend.prompt,backend.guarded,code};
+        if (!grant.guarded_generation || !grant.code_generation || backend.admitted.guarded_generation)
+            return false;
+        const bool enroll=action==PairingController::CandidateGate::Enroll;
+        if (PrivateCall(enroll?BROOK_PAIRING_WORKER_ENROLL_BEGIN:BROOK_PAIRING_WORKER_CODE_ACTIVE,
+                        &grant,sizeof(grant)) != 0) return false;
+        if (enroll) backend.admitted=grant;
+        return true;
+    }
 
     static bool Store(const StoreState& record, void* data)
     {
         auto& backend = *static_cast<KernelBackend*>(data);
-        BrookPairingWorkerInfo info{};
-        if (!ReadWorkerInfo(info)) {
-            backend.health = NoBridgePolicy;
-            return false;
-        }
+        // Only the exact admitted authenticated candidate may write an
+        // enrollment. Desktop management and warm restore remain held here.
+        if (!backend.admitted.guarded_generation) return false;
+        BrookPairingWorkerEnrollment result{};
+        result.grant=backend.admitted;
+        backend.admitted={};
         Descriptor directory(OpenPairingStore(backend.root, true));
-        if (directory.Get() < 0 || WritePairingStore(directory.Get(), record)) {
-            backend.health = NoEntropyOrStore;
-            return false;
-        }
-        if (!SetPairPolicy(record)) {
-            backend.health = NoBridgePolicy;
-            return false;
-        }
-        return true;
+        result.persisted=directory.Get()>=0 && WritePairingStore(directory.Get(),record)==0;
+        const bool acknowledged=PrivateCall(BROOK_PAIRING_WORKER_ENROLL_END,&result,sizeof(result))==0;
+        if (!result.persisted || !acknowledged)
+            backend.health=result.persisted?NoBridgePolicy:NoEntropyOrStore;
+        if (result.persisted && acknowledged) backend.releasing=result.grant;
+        return result.persisted && acknowledged;
     }
 
     static bool Fence(void*)
@@ -187,7 +198,7 @@ class Worker {
 public:
     Worker(KernelBackend& backend, PolicyRead read, const StoreState& record)
         : backend_(backend), controller_({Now, KernelBackend::Random, KernelBackend::Store,
-                                         KernelBackend::Fence, &backend},
+                                         KernelBackend::Fence, &backend, KernelBackend::Gate},
                                          backend.root >= 0, read, false, record) {}
 
     int Run();
@@ -218,6 +229,9 @@ bool Worker::RefreshEndpoint()
     std::memcpy(endpoint_.boot, info.boot, sizeof(info.boot));
     std::memcpy(endpoint_.address, info.address, sizeof(info.address));
     std::memcpy(endpoint_.bridgePort, info.bridge_port, sizeof(info.bridge_port));
+    backend_.prompt=info.prompt_generation;
+    backend_.guarded=info.guarded_generation;
+    backend_.deadline=info.deadline;
     return controller_.SetEndpoint(endpoint_);
 }
 
@@ -235,6 +249,7 @@ bool Worker::Publish()
     if (!status.error && listener_.Get() >= 0 && controller_.ReadLocalCode(code, status.expires)) {
         status.state = CodeVisible;
         status.code_generation = controller_.CodeGeneration();
+        if (status.expires>backend_.deadline) status.expires=backend_.deadline;
         if (!BuildCodeView(status, endpoint_, device, code)) {
             OPENSSL_cleanse(code, sizeof(code));
             OPENSSL_cleanse(&status, sizeof(status));
@@ -252,6 +267,11 @@ void Worker::ClosePeer()
     transport_.reset();
     if (accepted_ >= 0) close(accepted_);
     accepted_ = -1;
+    if (backend_.releasing.guarded_generation) {
+        (void)PrivateCall(BROOK_PAIRING_WORKER_ENROLL_RELEASE,&backend_.releasing,
+                          sizeof(backend_.releasing));
+        backend_.releasing={};
+    }
 }
 
 void Worker::DropListener()
@@ -292,8 +312,9 @@ bool Worker::Apply()
     backend_.health = Healthy;
     const uint64_t generation = request_.generation ? request_.generation : controller_.Generation();
     DropListener();
-    if (opening && !RefreshEndpoint()) backend_.health = NoAddress;
-    if (!controller_.ApplyLocal(action, generation, request_.index) && !backend_.health)
+    if (opening && (!RefreshEndpoint() || !backend_.prompt || !backend_.guarded || Now(nullptr)>=backend_.deadline))
+        backend_.health = NoAddress;
+    if (!backend_.health && !controller_.ApplyLocal(action, generation, request_.index))
         backend_.health = NoEntropyOrStore;
     if (opening && !backend_.health) {
         backend_.health = OpenListener();
@@ -318,7 +339,8 @@ int Worker::Run()
 
         const auto previous = endpoint_;
         if (listener_.Get() >= 0 &&
-            (!RefreshEndpoint() || std::memcmp(previous.address, endpoint_.address, sizeof(endpoint_.address)))) {
+            (!RefreshEndpoint() || !backend_.guarded || Now(nullptr)>=backend_.deadline ||
+             std::memcmp(previous.address, endpoint_.address, sizeof(endpoint_.address)))) {
             DropListener();
             (void)controller_.ApplyLocal(PairingController::Action::Dismiss, controller_.Generation());
             if (!Publish()) return 1;
@@ -362,7 +384,12 @@ int main()
     const auto read = directory.Get() >= 0 ? ReadPairingStore(directory.Get(), record) :
         (directory.Get() == -ENOENT ? PolicyRead::Missing : PolicyRead::Invalid);
     KernelBackend backend{root.Get(), Healthy};
-    if (read == PolicyRead::Valid && !SetPairPolicy(record)) return 1;
+    // A checksum-valid file cannot distinguish fully acknowledged state
+    // from a previous rename whose final sync/readback was uncertain.
+    if (read == PolicyRead::Valid) {
+        OPENSSL_cleanse(&record,sizeof(record));
+        return 1;
+    }
     if (read == PolicyRead::Invalid) backend.health = NoEntropyOrStore;
     Worker worker(backend, read, record);
     OPENSSL_cleanse(&record, sizeof(record));

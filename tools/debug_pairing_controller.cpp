@@ -115,9 +115,9 @@ bool PairingController::OpenCode()
         StoreState next{};
         next.enabled = true;
         ok = backend_.random(next.deviceSeed, sizeof(next.deviceSeed), backend_.context) && ValidStoreState(next);
-        if (ok && policy_ == InstallPolicy::Legacy) {
-            // Keep signed legacy enrollment until a real replacement has
-            // authenticated. An abandoned code cannot change its keys.
+        if (ok && (policy_ == InstallPolicy::Legacy || backend_.candidateGate)) {
+            // The checked candidate gate persists the first key and device
+            // identity together. An abandoned code leaves enrollment alone.
             record_ = next;
             enabled_ = true;
         } else if (ok) {
@@ -206,7 +206,9 @@ bool PairingController::Begin(const uint8_t (&client)[wire::C1Bytes], uint8_t (&
     Tick();
     std::memset(server, 0, sizeof(server));
     if (!available_ || !enabled_ || record_.count == StoreOperators || session_ ||
-        !window_.PairingListenerAllowed(Now())) return false;
+        !window_.PairingListenerAllowed(Now()) ||
+        (backend_.candidateGate && !backend_.candidateGate(CandidateGate::Dispatch,
+                                                          window_.Generation(),backend_.context))) return false;
     session_ = new (active_) PairingSession(window_, backend_.clock, backend_.context);
     sessionOwner_ = owner;
     if (session_->Begin(client, code_, record_.deviceSeed, endpoint_, server)) return true;
@@ -228,7 +230,14 @@ bool PairingController::Enroll(const uint8_t* key, const uint8_t* origin, size_t
     std::memset(next.origin, 0, sizeof(next.origin));
     std::memcpy(next.origin, origin, length);
     const bool replacement = worker.policy_ == InstallPolicy::Legacy || worker.record_.count;
-    const bool ok = ValidStoreState(next) && (!replacement || worker.Revoke()) && worker.Store(next);
+    const bool admitted=ValidStoreState(next) &&
+        (!worker.backend_.candidateGate || worker.backend_.candidateGate(CandidateGate::Enroll,
+            worker.window_.Generation(),worker.backend_.context));
+    const bool revoked=admitted && (!replacement || worker.Revoke());
+    const bool ok=revoked && worker.Store(next);
+    if(admitted && !revoked && worker.backend_.candidateGate)
+        (void)worker.backend_.candidateGate(CandidateGate::Cancel,worker.window_.Generation(),
+                                           worker.backend_.context);
     OPENSSL_cleanse(&next, sizeof(next));
     return ok;
 }
@@ -239,6 +248,11 @@ bool PairingController::Complete(const uint8_t (&confirm)[wire::C2Bytes], uint8_
     std::memset(result, 0, sizeof(result));
     Tick();
     if (!session_ || sessionOwner_ != owner || generation_ == MaxMonotonicValue) return false;
+    if (backend_.candidateGate && !backend_.candidateGate(CandidateGate::Dispatch,
+                                                         window_.Generation(),backend_.context)) {
+        (void)CloseCode();
+        return false;
+    }
     const bool ok = session_->Complete(confirm, result, Enroll, this);
     if (window_.State() == CodeState::Absent) {
         ClearCode();

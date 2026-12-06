@@ -7,6 +7,7 @@
 #include "rtx_pairing_process.h"
 #include "rtx_pairing_start.h"
 #include "rtx_pairing_worker_lease.h"
+#include "rtx_pairing_worker_syscall.h"
 #include "rtx_pairing_worker_image.h"
 #include "vfs.h"
 
@@ -24,6 +25,10 @@ uint8_t bootValue = 3;
 uint64_t nextIncarnation = 9;
 brook::RtxPairingStartupProof proof{1,2,3,3};
 brook::RtxPairingWorkerAttachment* birthAttachment=nullptr;
+uint64_t now=101;
+bool allowApproval=false, locked=false;
+unsigned approvals=0;
+brook::RtxPairingWorkerIpc* ipcFixture=nullptr;
 brook::RtxPairingStartupProof ReadProof(void*) { return proof; }
 }
 
@@ -35,6 +40,8 @@ extern "C" void* kmalloc(uint64_t size)
 }
 extern "C" void kfree(void* p) { --allocations; std::free(p); }
 
+extern "C" void crypto_wipe(void* memory,size_t bytes) { std::memset(memory,0,bytes); }
+
 namespace brook {
 bool UsbSystemPairingBackingAvailable() { return backing; }
 Vnode* UsbSystemPairingOpenRoot() { return backing ? root : nullptr; }
@@ -42,6 +49,22 @@ void VfsRelease(Vnode* node) { assert(node == root); ++releases; }
 int RtxPairingReadWorker(ExecutableImage&) { return imageResult; }
 void FreeExecutableImage(ExecutableImage*) {}
 void KMutexInit(KMutex*) {}
+void KMutexLock(KMutex*) { assert(!locked); locked=true; }
+void KMutexUnlock(KMutex*) { assert(locked); locked=false; }
+Process* ProcessCurrent() { return &task; }
+uint64_t ApicTickCount() { return now; }
+uint64_t CopyFromUserBytes(void* out,uint64_t in,uint64_t bytes) {
+    assert(!locked);
+    if(!in)return 0;
+    std::memcpy(out,reinterpret_cast<const void*>(in),bytes);
+    return bytes;
+}
+uint64_t CopyToUserBytes(uint64_t out,const void* in,uint64_t bytes) {
+    assert(!locked);
+    if(!out)return 0;
+    std::memcpy(reinterpret_cast<void*>(out),in,bytes);
+    return bytes;
+}
 void PipeReleaseEnd(PipeBuffer* end, bool write)
 {
     assert(end);
@@ -97,6 +120,112 @@ void ProcessDiscardUnpublished(Process* child)
         entry = {};
     }
 }
+}
+
+static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
+{
+    using namespace brook;
+    assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_INFO,0,0,0,0,0)==-13);
+    RtxPairingWorkerIpc ipc;
+    ipcFixture=&ipc;
+    assert(ipc.Bind(attachment));
+    const RtxPairingWorkerService service{
+        &ipc,&attachment,nullptr,ReadProof,
+        [](void*) { BrookPairingWorkerInfo info{}; info.address[0]=192;return info; },
+        [](void*,uint64_t prompt,uint64_t guarded,uint64_t tick) {
+            assert(locked && prompt==44 && guarded>=11 && tick==now);
+            ++approvals;
+            ipcFixture->Fence();
+            return allowApproval;
+        },
+    };
+    assert(RtxPairingInstallWorkerService(&service));
+    auto invoke=[](uint64_t op,auto& value) {
+        return sys_brook_rtx_pairing_worker(op,reinterpret_cast<uint64_t>(&value),sizeof(value),0,0,0);
+    };
+    BrookPairingWorkerInfo info{};
+    assert(invoke(BROOK_PAIRING_WORKER_INFO,info)==0 && !info.guarded_generation);
+    assert(info.version==BROOK_PAIRING_WORKER_VERSION && info.boot[0]==bootValue);
+    assert(ipc.Open(44,11,200));
+    assert(invoke(BROOK_PAIRING_WORKER_INFO,info)==0 && info.prompt_generation==44 &&
+           info.guarded_generation==11 && info.deadline==200);
+    BrookPairingWorkerStatus status{};
+    status.version=BROOK_PAIRING_WORKER_VERSION;
+    status.state=uint8_t(debug_pairing::LocalState::CodeVisible);
+    status.generation=1;
+    status.code_generation=2;
+    status.expires=180;
+    std::strcpy(status.address,"inert-address");
+    std::strcpy(status.device_fingerprint,"inert-fingerprint");
+    std::strcpy(status.words,"inert words");
+    std::strcpy(status.qr,"inert-qr");
+    BrookPairingWorkerGrant grant{44,11,2};
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13); // no published candidate
+    assert(invoke(BROOK_PAIRING_WORKER_STATUS,status)==0);
+    debug_pairing::LocalView view{};
+    assert(ipc.PrivateView(proof,11,now,view) && !std::strcmp(view.words,status.words));
+    const auto publicStatus=ipc.PublicStatus();
+    const auto* publicBytes=reinterpret_cast<const char*>(&publicStatus);
+    for(size_t i=0;i+std::strlen(status.words)<=sizeof(publicStatus);++i)
+        assert(std::memcmp(publicBytes+i,status.words,std::strlen(status.words)));
+    auto wrong=grant;
+    ++wrong.prompt_generation;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,wrong)==-13);
+    ++space.identity;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
+    --space.identity;
+    const auto reopen=[&] {
+        assert(ipc.Open(44,++grant.guarded_generation,200));
+        ++status.generation;
+        grant.code_generation=++status.code_generation;
+        assert(invoke(BROOK_PAIRING_WORKER_STATUS,status)==0);
+    };
+    ++bootValue;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
+    --bootValue;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
+    reopen();
+    backing=false;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13 &&
+           !ipc.PrivateView(proof,grant.guarded_generation,now,view) && !view.words[0]);
+    backing=true;
+    reopen();
+    ++proof.serviceGeneration;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
+    --proof.serviceGeneration;
+    reopen();
+    now=180;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13 && !approvals);
+    now=101;
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
+    reopen();
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==0);
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==-13 && approvals==1 && ipc.Drained());
+    assert(!ipc.PrivateView(proof,grant.guarded_generation,now,view) && !view.words[0]);
+
+    allowApproval=true;
+    reopen();
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0 && !ipc.Drained() && approvals==2);
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==-13 && approvals==2);
+    assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
+    assert(!RtxPairingInstallWorkerService(nullptr));
+    BrookPairingWorkerEnrollment durable{grant,1,{}};
+    auto stale=durable;
+    --stale.grant.code_generation;
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,stale)==-5 && !ipc.Drained());
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==0 && !ipc.Drained());
+    assert(!RtxPairingInstallWorkerService(nullptr));
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==-5);
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,stale.grant)==-13 && !ipc.Drained());
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,grant)==0 && ipc.Drained());
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,grant)==-13);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,durable)==-95);
+    reopen();
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0);
+    BrookPairingWorkerEnrollment uncertain{grant,0,{}};
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,uncertain)==-5);
+    assert(ipc.Drained() && !ipc.Open(44,99,200) && !ipc.Clear());
+    assert(RtxPairingInstallWorkerService(nullptr));
 }
 
 int main()
@@ -174,6 +303,7 @@ int main()
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==0 && attachment.actions && births==2);
     assert(!g_rtxPairingWorkerLease.Arm(task.incarnation+1));
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-22 && births==2);
+    TestPrivateIpc(attachment);
     g_rtxPairingWorkerLease.Retire(task.incarnation);
     ProcessDiscardUnpublished(&task); // teardown of the fake scheduler's task
     PipeReleaseEnd(attachment.actions,true);

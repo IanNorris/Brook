@@ -1,0 +1,249 @@
+#include "rtx_pairing_worker_ipc.h"
+
+#include "debug_bridge_v3.h"
+#include "monocypher.h"
+#include "rtx_pairing_worker_lease.h"
+#include "usb_system.h"
+
+namespace brook {
+namespace {
+
+bool Nonzero(const void* data,unsigned bytes)
+{
+    const auto* raw=static_cast<const uint8_t*>(data);
+    uint8_t bits=0;
+    for(unsigned i=0;i<bytes;++i)bits|=raw[i];
+    return bits!=0;
+}
+
+bool SameGrant(const BrookPairingWorkerGrant& a,const BrookPairingWorkerGrant& b)
+{
+    return a.prompt_generation && a.guarded_generation && a.code_generation &&
+        a.prompt_generation==b.prompt_generation && a.guarded_generation==b.guarded_generation && a.code_generation==b.code_generation;
+}
+
+void Fingerprint(char (&out)[65],const uint8_t (&raw)[32])
+{
+    constexpr char hex[]="0123456789abcdef";
+    for(unsigned i=0;i<32;++i) {
+        out[2*i]=hex[raw[i]>>4];
+        out[2*i+1]=hex[raw[i]&15];
+    }
+    out[64]=0;
+}
+
+template<unsigned N> bool PrivateField(const char (&data)[N])
+{
+    return data[0] && !data[N-1];
+}
+
+} // namespace
+
+bool RtxPairingWorkerIpc::Bind(const RtxPairingWorkerAttachment& attachment)
+{
+    if(attachment_.actions || uncertain_ || !attachment.actions || !attachment.proof.Valid() ||
+       !g_rtxPairingWorkerLease.Current(attachment.identity.incarnation) ||
+       !Nonzero(attachment.boot,sizeof(attachment.boot)))return false;
+    attachment_=attachment;
+    return true;
+}
+
+bool RtxPairingWorkerIpc::Open(uint64_t prompt,uint64_t guarded,uint64_t deadline)
+{
+    if(!attachment_.actions || !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !prompt || !guarded || guarded<=guarded_ || !deadline || active_ || !Drained() || uncertain_)return false;
+    WipeView();
+    prompt_=prompt;
+    guarded_=guarded;
+    deadline_=deadline;
+    code_=lastTick_=0;
+    active_=true;
+    admitted_={};
+    return true;
+}
+
+void RtxPairingWorkerIpc::WipeView()
+{
+    crypto_wipe(&view_,sizeof(view_));
+    status_.expiryMs=0;
+    if(status_.state==debug_pairing::LocalState::CodeVisible)
+        status_.state=debug_pairing::LocalState::Ready;
+}
+
+void RtxPairingWorkerIpc::Fence()
+{
+    active_=false;
+    WipeView();
+}
+
+bool RtxPairingWorkerIpc::Clear()
+{
+    if(!Drained())return false;
+    Fence();
+    attachment_={};
+    status_={};
+    admitted_={};
+    prompt_=deadline_=code_=0;
+    // Uncertainty holds the service for this boot. Do not start another
+    // writer over a potentially committed file.
+    return !uncertain_;
+}
+
+bool RtxPairingWorkerIpc::Owner(const Process* task,const RtxPairingStartupProof& proof) const
+{
+    if(!attachment_.actions || !proof.Valid() || !(attachment_.proof==proof) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !RtxPairingProcessMatches(attachment_.identity,task) || !UsbSystemPairingBackingAvailable())
+        return false;
+    uint8_t boot[16]{};
+    return DebugBridgeV3ReadPairingBootId(boot) && !__builtin_memcmp(boot,attachment_.boot,sizeof(boot));
+}
+
+bool RtxPairingWorkerIpc::Info(const Process* task,const RtxPairingStartupProof& proof,
+                              const BrookPairingWorkerInfo& endpoint,uint64_t now,BrookPairingWorkerInfo& out) const
+{
+    out={};
+    if(!Owner(task,proof) || uncertain_)return false;
+    out.version=BROOK_PAIRING_WORKER_VERSION;
+    out.machine_kind=BROOK_PAIRING_WORKER_RTX;
+    __builtin_memcpy(out.boot,attachment_.boot,sizeof(out.boot));
+    __builtin_memcpy(out.address,endpoint.address,sizeof(out.address));
+    __builtin_memcpy(out.bridge_port,endpoint.bridge_port,sizeof(out.bridge_port));
+    if(active_ && now<deadline_) {
+        out.prompt_generation=prompt_;
+        out.guarded_generation=guarded_;
+        out.deadline=deadline_;
+    }
+    return true;
+}
+
+bool RtxPairingWorkerIpc::Report(const Process* task,const RtxPairingStartupProof& proof,
+                                const BrookPairingWorkerStatus& report,uint64_t now)
+{
+    using debug_pairing::LocalState;
+    if(!Owner(task,proof) || uncertain_ || report.version!=BROOK_PAIRING_WORKER_VERSION ||
+       !report.generation || report.generation<status_.stateGeneration || report.reserved ||
+       Nonzero(report.padding,sizeof(report.padding)) || report.state>uint8_t(LocalState::Paired) ||
+       report.error>BROOK_PAIR_BRIDGE_ERROR || report.operator_count>debug_pairing::LocalOperatorLimit)
+        return false;
+
+    const auto state=static_cast<LocalState>(report.state);
+    if(state==LocalState::CodeVisible) {
+        if(!active_ || report.error || !report.code_generation ||
+           report.expires<=now || report.expires>deadline_ ||
+           !PrivateField(report.device_fingerprint) || !PrivateField(report.address) ||
+           !PrivateField(report.words) || !PrivateField(report.qr))return false;
+        if(code_ && (now<lastTick_ || now>=view_.expiryMs)) {
+            Fence();
+            return false;
+        }
+        if(code_ && (code_!=report.code_generation || report.expires!=view_.expiryMs))return false;
+    } else if(report.expires || report.code_generation ||
+              Nonzero(report.device_fingerprint,sizeof(report.device_fingerprint)) ||
+              Nonzero(report.address,sizeof(report.address)) || Nonzero(report.words,sizeof(report.words)) ||
+              Nonzero(report.qr,sizeof(report.qr)))return false;
+
+    for(unsigned i=0;i<debug_pairing::LocalOperatorLimit;++i)
+        if(Nonzero(report.operator_fingerprints[i],32)!=(i<report.operator_count))return false;
+    if(state!=LocalState::CodeVisible && code_)Fence();
+    else WipeView();
+    status_.state=state;
+    status_.operatorCount=report.operator_count;
+    status_.stateGeneration=report.generation;
+    status_.expiryMs=report.expires;
+    status_.error=report.error;
+    for(unsigned i=0;i<debug_pairing::LocalOperatorLimit;++i) {
+        status_.operators[i]={};
+        if(i<report.operator_count)Fingerprint(status_.operators[i].fingerprint,report.operator_fingerprints[i]);
+    }
+    if(state==LocalState::CodeVisible) {
+        view_.stateGeneration=report.generation;
+        view_.codeGeneration=code_=report.code_generation;
+        view_.expiryMs=report.expires;
+        lastTick_=now;
+        __builtin_memcpy(view_.fingerprint,report.device_fingerprint,sizeof(view_.fingerprint));
+        __builtin_memcpy(view_.address,report.address,sizeof(view_.address));
+        __builtin_memcpy(view_.words,report.words,sizeof(view_.words));
+        __builtin_memcpy(view_.qr,report.qr,sizeof(view_.qr));
+    }
+    return true;
+}
+
+bool RtxPairingWorkerIpc::CodeActive(const Process* task,const RtxPairingStartupProof& proof,
+                                    const BrookPairingWorkerGrant& grant,uint64_t now)
+{
+    if(!active_ || pending_ || uncertain_ ||
+       !RtxPairingProcessMatches(attachment_.identity,task) ||
+       !SameGrant(grant,{prompt_,guarded_,view_.codeGeneration}))return false;
+    if(!Owner(task,proof) || now<lastTick_ || now>=deadline_ || now>=view_.expiryMs) {
+        Fence();
+        return false;
+    }
+    lastTick_=now;
+    return true;
+}
+
+bool RtxPairingWorkerIpc::Begin(const Process* task,const RtxPairingStartupProof& proof,
+                               const BrookPairingWorkerGrant& grant,uint64_t now,Approve approve,void* context)
+{
+    if(!approve || !CodeActive(task,proof,grant,now))return false;
+    admitted_=grant;
+    pending_=true;
+    Fence();
+    // The local controller consumes the exact guarded candidate. It may call
+    // Fence reentrantly; that never releases the admitted transaction.
+    if(approve(context,grant.prompt_generation,grant.guarded_generation,now))return true;
+    admitted_={};
+    pending_=false;
+    return false;
+}
+
+bool RtxPairingWorkerIpc::Finish(const Process* task,const RtxPairingStartupProof& proof,
+                                const BrookPairingWorkerEnrollment& report)
+{
+    if(!pending_ || !SameGrant(report.grant,admitted_) || report.persisted>1 ||
+       Nonzero(report.reserved,sizeof(report.reserved)) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !RtxPairingProcessMatches(attachment_.identity,task))return false;
+    const bool durable=report.persisted && Owner(task,proof);
+    uncertain_=!durable;
+    pending_=false;
+    draining_=durable;
+    if(!draining_)admitted_={};
+    return durable;
+}
+
+bool RtxPairingWorkerIpc::Release(const Process* task,const BrookPairingWorkerGrant& grant)
+{
+    if(!draining_ || !SameGrant(grant,admitted_) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !RtxPairingProcessMatches(attachment_.identity,task))return false;
+    draining_=false;
+    admitted_={};
+    return true;
+}
+
+void RtxPairingWorkerIpc::WorkerEnded(uint64_t incarnation)
+{
+    if(!incarnation || incarnation!=attachment_.identity.incarnation)return;
+    uncertain_|=pending_;
+    pending_=draining_=false;
+    (void)Clear();
+}
+
+bool RtxPairingWorkerIpc::PrivateView(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
+                                     debug_pairing::LocalView& out) const
+{
+    crypto_wipe(&out,sizeof(out));
+    if(!active_ || !guarded || guarded!=guarded_ || !view_.codeGeneration ||
+       now<lastTick_ || now>=deadline_ || now>=view_.expiryMs || !(attachment_.proof==proof) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !UsbSystemPairingBackingAvailable())return false;
+    uint8_t boot[16]{};
+    if(!DebugBridgeV3ReadPairingBootId(boot) || __builtin_memcmp(boot,attachment_.boot,sizeof(boot)))
+        return false;
+    out=view_;
+    return true;
+}
+
+} // namespace brook

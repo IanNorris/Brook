@@ -234,6 +234,60 @@ static void TestController(const uint8_t (&clientTemplate)[C1Bytes], const uint8
     assert(!fixture.saved.enabled && ValidStoreState(fixture.saved));
 }
 
+static void TestCheckedEnrollment(const uint8_t (&clientTemplate)[C1Bytes],
+                                  const uint8_t (&operatorSeed)[32])
+{
+    using Gate=PairingController::CandidateGate;
+    using Action=PairingController::Action;
+    struct Checked : ControllerFixture {
+        bool dispatch=true, admit=false, accepted=false;
+        unsigned attempts=0;
+        static bool Write(const StoreState& next,void* ptr) {
+            auto& fixture=*static_cast<Checked*>(ptr);
+            assert(fixture.accepted && fixture.attempts==1);
+            return ControllerFixture::Write(next,&fixture);
+        }
+        static bool Authorize(Gate gate,uint64_t generation,void* ptr) {
+            auto& fixture=*static_cast<Checked*>(ptr);
+            assert(generation==1);
+            if(gate==Gate::Dispatch)return fixture.dispatch && !fixture.accepted;
+            if(gate==Gate::Enroll){
+                ++fixture.attempts;
+                fixture.accepted=fixture.admit;
+                return fixture.accepted;
+            }
+            return false;
+        }
+    };
+    for(unsigned control=0;control<4;++control) {
+        Checked fixture;
+        fixture.admit=control>=2;
+        fixture.failWrite=control==2;
+        PairingController guest({Checked::Clock,Checked::Random,Checked::Write,Checked::Revoke,
+                                 &fixture,Checked::Authorize},true,PolicyRead::Missing,false,{});
+        assert(guest.SetEndpoint({1,{192,168,1,2},{4,210},{7}}));
+        assert(guest.ApplyLocal(Action::ShowCode,guest.Generation()) && !fixture.writes);
+        uint64_t expires=0;
+        uint8_t code[CodeBytes],client[C1Bytes],server[S1Bytes],shared[64],confirm[C2Bytes],result[S2Bytes];
+        assert(guest.ReadLocalCode(code,expires));
+        std::memcpy(client,clientTemplate,sizeof(client));
+        std::memset(client+BootOffset,0,16+32);
+        PakeExchange pake;
+        PairingSecrets secrets;
+        assert(pake.Begin(PakeRole::Client,code,client+SpakeOffset));
+        assert(guest.Begin(client,server) && !fixture.writes && !fixture.attempts);
+        assert(pake.Finish(server+SpakeOffset,shared) && VerifyPairingDevice(client,server,shared,secrets));
+        assert(ProvePairingOperator(client,confirm,operatorSeed,secrets));
+        if(control==0)fixture.dispatch=false; // lease fenced after S1
+        assert(guest.Complete(confirm,result)==(control==3));
+        assert(fixture.attempts==(control ? 1u : 0u));
+        assert(fixture.writes==(control>=2 ? 1u : 0u));
+        assert(Nonzero(result,sizeof(result))==(control==3));
+        if(control==3)assert(VerifyPairingCommitted(confirm,result,secrets));
+        assert(!guest.Complete(confirm,result) && !Nonzero(result,sizeof(result)));
+    }
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
@@ -299,6 +353,7 @@ int main(int argc, char** argv)
 
     TestSession(client, expectServer, seed, operatorSeed, code);
     TestController(client, operatorSeed);
+    TestCheckedEnrollment(client,operatorSeed);
 
     PakeExchange wrongAlice, correctBob;
     assert(correctBob.Begin(PakeRole::Device, code, server + SpakeOffset));

@@ -30,6 +30,9 @@
 #include "syscall_strace.h"
 #include "syscall_dispatch.h"
 #include "syscall_handlers.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "rtx_pairing_worker_syscall.h"
+#endif
 #include "../../shared/brook_glass_body.h"
 #include "../../shared/shutdown_inhibit_abi.h"
 #include "../../shared/wm_input_abi.h"
@@ -676,6 +679,9 @@ void SyscallTableInit()
     g_syscallTable[0xB02]                = sys_brook_wm_theme;
     g_syscallTable[0xB03]                = sys_brook_wm_refresh_apps;
     g_syscallTable[0xB04]                = sys_brook_wm_scale;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    g_syscallTable[BROOK_SYS_DEBUG_PAIRING_WORKER] = sys_brook_rtx_pairing_worker;
+#endif
     g_syscallTable[BROOK_SYS_DEBUG_FRAME] = sys_brook_debug_frame;
     g_syscallTable[BROOK_SYS_DESKTOP_OVERLAY] = sys_brook_desktop_overlay;
     g_syscallTable[brook::ShellServiceSyscall] = brook::ShellServiceSyscallInvoke;

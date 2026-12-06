@@ -384,10 +384,12 @@ target_compile_definitions(test_rtx_pairing_raster PRIVATE BROOK_HOST_TEST BROOK
 target_compile_options(test_rtx_pairing_raster PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km" "-iquote${BROOK_ROOT}/src/third_party/monocypher")
 add_host_test(test_rtx_pairing_process "${BROOK_ROOT}/src/kernel/src/rtx_pairing_process.cpp"
-    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_start.cpp")
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_start.cpp" "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_ipc.cpp"
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_syscall.cpp")
 target_compile_definitions(test_rtx_pairing_process PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_process PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
-    "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+    "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km"
+    "-iquote${BROOK_ROOT}/src/third_party/monocypher")
 add_host_test(test_rtx_pairing_worker_image "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_image.cpp")
 target_compile_definitions(test_rtx_pairing_worker_image PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_worker_image PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
