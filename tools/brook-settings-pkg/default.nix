@@ -20,6 +20,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_desktop_scale.h} brook_desktop_scale.h
     cp ${../../src/shared/brook_gtk_appearance.h} brook_gtk_appearance.h
     cp ${../../src/shared/brook_gtk_scroll.h} brook_gtk_scroll.h
+    cp ${../../src/shared/brook_debug_pairing_ui.h} brook_debug_pairing_ui.h
   '';
   buildPhase = ''
     $CC -O2 -Wall -Wextra -Werror settings.c $(pkg-config --cflags --libs gtk+-3.0) -o brook-settings
@@ -35,6 +36,8 @@ pkgs.stdenv.mkDerivation {
     HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-features-page
     $CC -O2 -Wall -Wextra -Werror settings-weather-test.c $(pkg-config --cflags --libs gtk+-3.0) -o test-settings-weather
     HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-settings-weather
+    $CC -O2 -Wall -Wextra -Werror remote-debugging-test.c $(pkg-config --cflags --libs gtk+-3.0) -o remote-debugging-test
+    XDG_CONFIG_HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./remote-debugging-test
     runHook postCheck
   '';
   installPhase = ''

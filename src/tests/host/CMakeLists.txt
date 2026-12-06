@@ -342,6 +342,18 @@ add_host_test(test_usb_block_bytes)
 target_compile_options(test_usb_block_bytes PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_usb_system)
 target_sources(test_usb_system PRIVATE "${BROOK_ROOT}/src/kernel/src/gpt.cpp")
+add_host_test(test_debug_pairing_desktop
+    "${BROOK_ROOT}/src/kernel/src/debug_pairing_desktop.cpp"
+    "${BROOK_ROOT}/src/kernel/src/debug_pairing_sheet.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_raster.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_shell.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_launcher.cpp"
+    "${BROOK_ROOT}/src/kernel/src/launcher_model.cpp"
+    "${BROOK_ROOT}/src/third_party/qrcodegen/qrcodegen.c")
+target_compile_definitions(test_debug_pairing_desktop PRIVATE BROOK_HOST_PAIRING_DESKTOP_TEST)
+target_compile_options(test_debug_pairing_desktop PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km"
+    "-I${BROOK_ROOT}/src/third_party/qrcodegen")
 add_host_test(test_debug_pairing_store "${BROOK_ROOT}/tools/debug_pairing_store.cpp")
 target_compile_options(test_debug_pairing_store PRIVATE "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/tools")
 add_host_test(test_debug_pairing_wire)
