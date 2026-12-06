@@ -223,6 +223,7 @@ foreach(_t test_nv_gsp_fw test_nv_gsp_core test_nv_gsp_queue test_nv_gsp_boot te
     target_compile_options(${_t} PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     set_tests_properties(${_t} PROPERTIES ENVIRONMENT "${_nv_gsp_env}")
 endforeach()
+target_compile_definitions(test_nv_gsp_p4 PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 add_host_test(test_direct_map_limit)
 add_host_test(test_source_write_gate)
 target_compile_options(test_direct_map_limit PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")

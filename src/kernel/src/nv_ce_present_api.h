@@ -31,6 +31,11 @@ struct NvCeJob {
     // identifies a pinned client source. Otherwise dst_vram and dst_pitch
     // describe a fixed scanout slot, including VRAM offset zero.
     uint64_t readback_phys = 0;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    // Set only by the kernel-owned private raster reservation. This permits
+    // the existing opaque layer command after a full linear Glass copy.
+    bool pairing_opaque = false;
+#endif
 };
 // kick: 1 = kicked (*ticket; the copy runs while the caller continues), 0 = not available
 //       (CPU copies), -1 = failed (CPU copies; CE now off).

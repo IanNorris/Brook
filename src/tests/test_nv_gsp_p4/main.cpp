@@ -25,6 +25,7 @@
 #include "nv_gsp/nv_gsp_m2.h"
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
+#include "rtx_pairing_ce_present.h"
 #include "nv_glass_layout.h"
 #include "nv_bar1_pool.h"
 #include "nv_gsp/nv_gsp_m4.h"
@@ -828,6 +829,81 @@ int main(int argc, char** argv) {
             for (uint32_t x = 0; x < width; ++x)
                 assert(r.gpu.Vram32(job.dst_vram + uint64_t(y) * destPitch + x * 4) ==
                        0xffab0000u + y * (2 * width) + width + x);
+        // The modal's inert raster is kernel-owned in this fixture; the
+        // ordinary renderer job cannot select that physical source.
+        {
+            DmaRegion raster;
+            assert(r.arena(4*3*2,&raster));
+            auto* pixels=reinterpret_cast<uint32_t*>(raster.cpu);
+            for (unsigned i=0;i<6;++i) pixels[i]=0x002aac00+i;
+            brook::RtxPairingCePresent privatePresent;
+            const brook::RtxPairingCeTarget target{
+                5,7,11,job.dst_vram,1,2,job.dst_pitch,job.width,job.height
+            };
+            const NvCeRect panel{2,3,5,5};
+            NvCeJob forged=job;
+            forged.layer_phys=raster.bus;
+            forged.layer_stride=12;
+            forged.layer_dst=panel;
+            assert(r.CePresentOnce(cp,forged,{},&bytes)==0);
+            assert(!privatePresent.Prepare(forged,target,true,raster.bus,24,12,panel));
+            assert(!privatePresent.Prepare(job,target,false,raster.bus,24,12,panel));
+            assert(!privatePresent.Prepare(job,target,true,raster.bus,23,12,panel));
+            assert(!privatePresent.Prepare(job,target,true,raster.bus,24,12,{2,3,9,5}));
+            assert(privatePresent.Prepare(job,target,true,raster.bus,24,12,panel));
+            const auto* reserved=privatePresent.ReservedJob();
+            assert(reserved && reserved->layer_phys==raster.bus);
+            Pramin<fake_gpu::FakeGpu> vram(r.gpu,kChipTu104);
+            auto v2p=[](uintptr_t) -> uint64_t { return 0; };
+            auto poll=[&] { (void)r.Wait(); };
+            const size_t launches=r.rm.ce_launches;
+            uint32_t ticket=0;
+            const int kicked=CePresentKick(r.gpu,kChipTu104,vram,cp,*reserved,v2p,r.sync,&bytes,&ticket);
+            assert(kicked==1 && bytes==uint64_t(width)*height*4+24);
+            assert(privatePresent.NoteKick(kicked,ticket));
+            bool clean=true;
+            assert(!privatePresent.Complete(target,ticket+1,1,true,clean) && privatePresent.Held() && !clean);
+            assert(!privatePresent.Complete(target,ticket,0,true,clean) && privatePresent.Held() && !clean);
+            const int completed=CePresentWait(r.gpu,cp,ticket,50000,poll);
+            assert(completed==1 && r.rm.ce_launches==launches+2);
+            assert(privatePresent.Complete(target,ticket,completed,true,clean) && !privatePresent.Held() && !clean);
+            vram.Restore();
+            for(uint32_t y=0;y<height;++y)
+                for(uint32_t x=0;x<width;++x) {
+                    const bool inPanel=x>=2 && x<5 && y>=3 && y<5;
+                    const uint32_t expected=inPanel?0xff2aac00+(y-3)*3+x-2:
+                        0xffab0000u+y*(2*width)+width+x;
+                    assert(r.gpu.Vram32(job.dst_vram+uint64_t(y)*destPitch+x*4)==expected);
+                }
+            assert(privatePresent.Prepare(job,target,true));
+            const int cleanKick=CePresentKick(r.gpu,kChipTu104,vram,cp,*privatePresent.ReservedJob(),
+                                              v2p,r.sync,&bytes,&ticket);
+            assert(cleanKick==1 && bytes==uint64_t(width)*height*4);
+            assert(privatePresent.NoteKick(cleanKick,ticket) && !clean);
+            const int cleanDone=CePresentWait(r.gpu,cp,ticket,50000,poll);
+            assert(privatePresent.Complete(target,ticket,cleanDone,true,clean) && clean);
+            vram.Restore();
+            assert(r.gpu.Vram32(job.dst_vram+3*destPitch+2*4)==0xffab0000u+3*(2*width)+width+2);
+            auto staleTarget=target;
+            ++staleTarget.slot;
+            assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,103));
+            assert(!privatePresent.Complete(staleTarget,103,1,true,clean) && !clean);
+            auto replacedChannel=target;
+            ++replacedChannel.channel;
+            assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,103));
+            assert(!privatePresent.Complete(replacedChannel,103,1,true,clean) && !clean && privatePresent.Held());
+            assert(privatePresent.ConfirmReset());
+            assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,104));
+            assert(!privatePresent.Complete(target,104,1,false,clean) && !clean);
+            assert(privatePresent.Prepare(job,target,true,raster.bus,24,12,panel));
+            assert(privatePresent.NoteKick(1,105));
+            assert(!privatePresent.Complete(target,105,-1,true,clean) && privatePresent.Held());
+            assert(!privatePresent.Prepare(job,target,true) && !privatePresent.ReservedJob());
+            assert(!privatePresent.Complete(target,105,1,true,clean) && privatePresent.Held());
+            assert(privatePresent.ConfirmReset() && !privatePresent.Held());
+            assert(privatePresent.Prepare(job,target,true,raster.bus,24,12,panel));
+            assert(!privatePresent.NoteKick(-1,0) && privatePresent.Held() && privatePresent.ConfirmReset());
+        }
         const uint32_t ptes = cp.k.ptes;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && cp.k.ptes == ptes);
         // Three slots begin with different stale pixels. Repair each

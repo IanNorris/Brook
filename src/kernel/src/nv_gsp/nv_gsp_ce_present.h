@@ -237,8 +237,15 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     if (readback) {
         if (job.src || job.n || layer || job.width > 4096 || job.height > 2160) return 0;
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    const bool privateLayer = job.pairing_opaque;
+    if (privateLayer && (!glass || !layer || readback || blockHeight ||
+                         (job.layer_phys & 3) || (job.layer_stride & 3))) return 0;
+#else
+    constexpr bool privateLayer = false;
+#endif
     if (glass) {
-        if (job.src || job.n || layer || job.width > 8192 || job.height > 8192 || job.video_pitch < job.width * 4 ||
+        if (job.src || job.n || (layer && !privateLayer) || job.width > 8192 || job.height > 8192 || job.video_pitch < job.width * 4 ||
             (job.video_pitch & 3) || job.video_pitch > 8192 * 4) return 0;
     } else if (!readback && (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100)) return 0;
     if (layer && job.n > 99) { ++cp.st.layer_refused; return 0; }   // the push page: 99 * 10 + 15 + 8 words
