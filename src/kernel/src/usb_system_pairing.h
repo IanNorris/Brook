@@ -8,9 +8,16 @@ namespace brook {
 // Its worker must still pass a fresh write-fence check before using /nix.
 class UsbSystemPairingBacking {
 public:
-    void PublishChecked(Device* parent)
+    void PublishChecked(Device* parent, uint64_t mountPublication)
     {
-        __atomic_store_n(&parent_, parent, __ATOMIC_RELEASE);
+        __atomic_store_n(&publication_, mountPublication, __ATOMIC_RELAXED);
+        __atomic_store_n(&parent_, mountPublication ? parent : nullptr, __ATOMIC_RELEASE);
+    }
+
+    bool MatchesMount(uint64_t publication) const
+    {
+        return publication && __atomic_load_n(&parent_, __ATOMIC_ACQUIRE) &&
+               publication == __atomic_load_n(&publication_, __ATOMIC_RELAXED);
     }
 
     bool Available(bool schedulerRunning, bool launchAllowed, bool windowOpen,
@@ -25,6 +32,7 @@ public:
 
 private:
     Device* parent_ = nullptr;
+    uint64_t publication_ = 0;
 };
 
 } // namespace brook

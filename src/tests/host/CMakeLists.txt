@@ -348,6 +348,14 @@ add_host_test(test_debug_pairing_wire)
 target_compile_options(test_debug_pairing_wire PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 add_host_test(test_debug_pairing_lifecycle)
 target_compile_options(test_debug_pairing_lifecycle PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+set(BROOK_RTX_PAIRING_WORKER_SHA256 8f451674005f67ee8e3100cb43016d80f2775d5145ebcf9cbae1a392ae876791)
+configure_file("${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_digest.h.in"
+               "rtx-pairing-test/rtx_pairing_worker_digest.h" @ONLY)
+unset(BROOK_RTX_PAIRING_WORKER_SHA256)
+add_host_test(test_rtx_pairing_worker_image "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_image.cpp")
+target_compile_definitions(test_rtx_pairing_worker_image PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
+target_compile_options(test_rtx_pairing_worker_image PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km" "-iquote${CMAKE_CURRENT_BINARY_DIR}/rtx-pairing-test")
 target_compile_options(test_usb_system PRIVATE "-iquote${BROOK_ROOT}/src/drivers/xhci"
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_host_test(test_panic_qr_layout)

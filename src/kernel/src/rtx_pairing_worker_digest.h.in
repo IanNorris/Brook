@@ -1,0 +1,5 @@
+#pragma once
+
+namespace brook {
+constexpr char RtxPairingWorkerSha256[] = "@BROOK_RTX_PAIRING_WORKER_SHA256@";
+}

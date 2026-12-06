@@ -4,6 +4,7 @@
 
 namespace brook {
 struct Device;
+struct Vnode;
 
 extern "C" bool UsbSystemRequested();
 void UsbSystemConfigure();
@@ -13,6 +14,8 @@ bool UsbSystemUasImageDefault(bool& enabled);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 // Process context only. Check again before using a previously admitted worker.
 bool UsbSystemPairingBackingAvailable();
+// Returns an owned directory vnode from the exact checked mount publication.
+Vnode* UsbSystemPairingOpenRoot();
 #endif
 
 // An old module can only run its marker-selected behavior. Never call it on

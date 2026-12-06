@@ -476,7 +476,13 @@ bool Activate(uint8_t drive) {
     if(error)return Fail(error==-117?"needs-filesystem-check":"session-begin",error);
     sessionUs=(MountClockNs()-phase)/1000;phase=MountClockNs();
     if(!Ext2BindDevice(drive,&dataDevice))return Fail("ext2-bind",-16);
-    if(!VfsMountConfigured("/nix","ext2",drive,6)) {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    uint64_t mountPublication=0;
+    const bool mounted=VfsMountConfiguredWithPublication("/nix","ext2",drive,6,&mountPublication);
+#else
+    const bool mounted=VfsMountConfigured("/nix","ext2",drive,6);
+#endif
+    if(!mounted) {
         VfsDrainMountCleanup();
         return Fail("mount",-5);
     }
@@ -495,7 +501,7 @@ bool Activate(uint8_t drive) {
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     // This activation is shared by clean normal boot and successful repair.
     // The checked adapter and home bind are both published at this point.
-    pairingBacking.PublishChecked(disk);
+    pairingBacking.PublishChecked(disk,mountPublication);
 #endif
     BootFeatureApplied("ext2-stream-io");
     if (transportPolicy.observed != UsbSystemTransport::Unknown) {
@@ -754,6 +760,29 @@ bool UsbSystemPairingBackingAvailable() {
         __atomic_load_n(&open,__ATOMIC_ACQUIRE),
         __atomic_load_n(&uncertain,__ATOMIC_ACQUIRE),
         __atomic_load_n(&finalAttempted,__ATOMIC_ACQUIRE));
+}
+
+Vnode* UsbSystemPairingOpenRoot() {
+    if (!UsbSystemPairingBackingAvailable()) return nullptr;
+    VfsPath initial{}, mounted{};
+    if (VfsPathRoot(&initial)) return nullptr;
+    const int resolve=VfsPathResolve(initial,initial,"/nix",&mounted,false);
+    VfsPathRelease(initial);
+    VnodeStat entry{};
+    constexpr uint16_t UnsafeMode=07022;
+    Vnode* root=nullptr;
+    if (!resolve && pairingBacking.MatchesMount(VfsPathMountId(mounted)) &&
+        !VfsPathStat(mounted,&entry) && entry.isDir && !entry.isSymlink &&
+        !entry.uid && !entry.gid && !(entry.mode & UnsafeMode)) {
+        int error=0;
+        root=VfsPathOpen(mounted,VFS_O_READ,&error);
+    }
+    VfsPathRelease(mounted);
+    if (root && !UsbSystemPairingBackingAvailable()) {
+        VfsRelease(root);
+        root=nullptr;
+    }
+    return root;
 }
 #endif
 

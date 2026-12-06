@@ -102,7 +102,12 @@ void CheckPairingBacking() {
     assert(!fence.calls);
 
     UsbSystemPairingBacking checked;
-    checked.PublishChecked(&parent);
+    checked.PublishChecked(&parent,0);
+    assert(!checked.Available(true, true, true, false, false));
+    checked.PublishChecked(&parent,161);
+    assert(checked.MatchesMount(161));
+    assert(!checked.MatchesMount(162));
+    assert(!checked.MatchesMount(0));
     assert(!checked.Available(false, true, true, false, false));
     assert(!checked.Available(true, false, true, false, false));
     assert(!checked.Available(true, true, false, false, false));
