@@ -11,13 +11,14 @@
 //   P  <tick> <pid_hex> <cpu> <flags> <rip_hex>   (sample)
 //   CS <tick> <cpu> <old_pid_hex> <new_pid_hex>   (context switch)
 //   ...
-//   PROF_END <totalSamples> <dropped>
+//   PROF_END <totalRecords> <dropped>
 // A host-side script (profiler_to_speedscope.py) extracts these lines from
 // the serial log and converts to Speedscope JSON.
 
 #include "profiler.h"
 #include "profiler_write_all.h"
 #include "profiler_output_dir.h"
+#include "profiler_drain_stats.h"
 #include "profiler_stack_walk.h"
 #include "gdt.h"
 #include "memory/virtual_memory.h"
@@ -74,8 +75,6 @@ static uint8_t CaptureCallers(uint32_t cpu, uint64_t rbp, uint64_t base,
 // Event record — either a sample (P) or context-switch (CS)
 // ---------------------------------------------------------------------------
 
-enum class ProfileEventType : uint8_t { Sample, ContextSwitch, TracePoint };
-
 static constexpr uint32_t MAX_STACK_DEPTH = 8;
 
 struct ProfileSample {
@@ -90,6 +89,7 @@ struct ProfileSample {
     uint16_t newPid;
     uint64_t timestamp;
 };
+static_assert(sizeof(ProfileSample) == 96);
 
 // ---------------------------------------------------------------------------
 // Per-CPU lock-free ring buffer (single-producer ISR, single-consumer thread)
@@ -109,7 +109,7 @@ struct PerCpuBuffer {
     uint32_t          capacity;
     uint32_t          writeIdx;   // producer publishes with release ordering
     uint32_t          readIdx;    // consumer publishes with release ordering
-    uint32_t          dropped;    // samples dropped when buffer full
+    ProfilerRingStats stats;        // producer-owned until the final drain
 };
 
 // Cover the 12-thread RTX desktop. Cap the trace allocation and report the
@@ -284,13 +284,14 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
     auto& buf = g_frameBuf[cpu];
     const uint32_t wi = buf.writeIdx;
     const uint32_t next = (wi + 1) & (buf.capacity - 1);
-    if (next == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
-        ++buf.dropped;
+    const uint32_t read = __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE);
+    if (next == read) {
+        buf.stats.DropFull(ProfileEventType::TracePoint);
         return;
     }
     const uint64_t recorded = TraceTime(timestamp);
     if (!recorded) {
-        ++buf.dropped;
+        buf.stats.DropClock(ProfileEventType::TracePoint);
         return;
     }
     auto& row = buf.samples[wi];
@@ -302,6 +303,7 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
     row.timestamp = recorded;
     row.rip[0] = id;
     row.rip[1] = value;
+    buf.stats.Published(ProfilerPublishedOccupancy(next, read, buf.capacity));
     __atomic_store_n(&buf.writeIdx, next, __ATOMIC_RELEASE);
 }
 
@@ -483,8 +485,9 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
     // Check if buffer is full (leave 1 slot gap for SPSC safety)
     uint32_t wi = buf.writeIdx;
     uint32_t nextWi = (wi + 1) & (buf.capacity - 1);
-    if (nextWi == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
-        buf.dropped++;
+    const uint32_t read = __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE);
+    if (nextWi == read) {
+        buf.stats.DropFull(ProfileEventType::Sample);
         return;
     }
 
@@ -499,7 +502,7 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
     s.flags = userMode ? 1 : 0;
     s.timestamp = writer.trace ? TraceTime() : 0;
     if (writer.trace && !s.timestamp) {
-        ++buf.dropped;
+        buf.stats.DropClock(ProfileEventType::Sample);
         return;
     }
 
@@ -516,6 +519,7 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
     s.depth = depth;
 
     // Release store ensures sample data is visible before advancing writeIdx
+    buf.stats.Published(ProfilerPublishedOccupancy(nextWi, read, buf.capacity));
     __atomic_store_n(&buf.writeIdx, nextWi, __ATOMIC_RELEASE);
 }
 
@@ -543,8 +547,9 @@ void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
 
     uint32_t wi = buf.writeIdx;
     uint32_t nextWi = (wi + 1) & (buf.capacity - 1);
-    if (nextWi == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
-        buf.dropped++;
+    const uint32_t read = __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE);
+    if (nextWi == read) {
+        buf.stats.DropFull(ProfileEventType::ContextSwitch);
         return;
     }
 
@@ -558,7 +563,7 @@ void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
     s.newPid = incoming->pid;
     s.timestamp = writer.trace ? TraceTime() : 0;
     if (writer.trace && !s.timestamp) {
-        ++buf.dropped;
+        buf.stats.DropClock(ProfileEventType::ContextSwitch);
         return;
     }
     s.flags = static_cast<uint8_t>(outgoing->state);
@@ -577,6 +582,7 @@ void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
                             s.rip + depth, MAX_STACK_DEPTH - depth, true);
     s.depth = depth;
 
+    buf.stats.Published(ProfilerPublishedOccupancy(nextWi, read, buf.capacity));
     __atomic_store_n(&buf.writeIdx, nextWi, __ATOMIC_RELEASE);
 }
 
@@ -615,9 +621,11 @@ static uint32_t AppendHex16(char* buf, uint32_t pos, uint64_t v)
     return pos;
 }
 
-static uint32_t AppendDec(char* buf, uint32_t pos, uint32_t v)
+template <typename Integer>
+static uint32_t AppendDec(char* buf, uint32_t pos, Integer v)
 {
-    char tmp[11]; int ti = 10; tmp[ti] = '\0';
+    char tmp[sizeof(Integer) > sizeof(uint32_t) ? 21 : 11];
+    int ti = sizeof(tmp) - 1; tmp[ti] = '\0';
     if (v == 0) { tmp[--ti] = '0'; }
     else { while (v > 0) { tmp[--ti] = '0' + (v % 10); v /= 10; } }
     for (const char* p = &tmp[ti]; *p; ++p)
@@ -825,17 +833,27 @@ struct ProfileWriter {
     char*    buf;
     uint64_t fileOff;
     uint32_t bufPos;
-    uint32_t written;   // total sample lines written so far
+    uint64_t written;   // total sample, switch and trace lines accepted
     int      error;
     char     path[ProfilerOutputDirCapacity + 48];
+    ProfilerTiming open, drain, write, sync, wakeLate;
+};
+
+struct ProfileTimingScope {
+    ProfilerTiming& stats;
+    uint64_t start = ElapsedClockNs();
+    ~ProfileTimingScope() { stats.Observe(start, ElapsedClockNs()); }
 };
 
 static void ProfileWriterFlush(ProfileWriter& pw)
 {
     if (pw.bufPos > 0 && !pw.error) {
-        pw.error=ProfilerWriteAll([&pw](const char* data,uint32_t length) {
-            return VfsWrite(pw.file,data,length,&pw.fileOff);
-        },pw.buf,pw.bufPos);
+        {
+            ProfileTimingScope timing{pw.write};
+            pw.error = ProfilerWriteAll([&pw](const char* data, uint32_t length) {
+                return VfsWrite(pw.file, data, length, &pw.fileOff);
+            }, pw.buf, pw.bufPos);
+        }
         if (pw.error)
             KPrintf("PROFILER: write %s failed (%d) at %lu bytes\n", pw.path, pw.error, pw.fileOff);
         pw.bufPos = 0;
@@ -860,6 +878,7 @@ static void ProfileWriterAppend(ProfileWriter& pw, const char* src, uint32_t len
 static bool ProfileWriterOpen(ProfileWriter& pw)
 {
     pw = {};
+    ProfileTimingScope timing{pw.open};
     BuildProfilePath(pw.path, sizeof(pw.path));
     pw.buf = static_cast<char*>(kmalloc(kProfBufSize));
     if (!pw.buf) {
@@ -922,6 +941,7 @@ static bool ProfileWriterOpen(ProfileWriter& pw)
 static void ProfileWriterDrain(ProfileWriter& pw)
 {
     if (!pw.file || pw.error) return;
+    ProfileTimingScope timing{pw.drain};
     uint32_t cpuCount = ProfileCpuCount();
     char lineBuf[300];
     for (uint32_t c = 0; c < cpuCount; c++) {
@@ -954,7 +974,10 @@ static void ProfileWriterSync(ProfileWriter& pw)
     if (!pw.file) return;
     ProfileWriterFlush(pw);
     if (!pw.error) {
-        pw.error = VfsFsync(pw.file);
+        {
+            ProfileTimingScope timing{pw.sync};
+            pw.error = VfsFsync(pw.file);
+        }
         if (pw.error)
             KPrintf("PROFILER: fsync %s failed (%d)\n", pw.path, pw.error);
     }
@@ -965,10 +988,9 @@ static void ProfileWriterClose(ProfileWriter& pw)
 {
     if (!pw.file) return;
 
-    uint32_t dropped = 0;
-    uint32_t cpuCount = ProfileCpuCount();
-    auto* buffers = TraceTgid() ? g_frameBuf : g_cpuBuf;
-    for (uint32_t c = 0; c < cpuCount; c++) dropped += buffers[c].dropped;
+    uint64_t dropped = 0;
+    const auto* buffers = TraceTgid() ? g_frameBuf : g_cpuBuf;
+    for (uint32_t c = 0; c < ProfileCpuCount(); ++c) dropped += buffers[c].stats.Dropped();
 
     char ftr[80]; uint32_t p = 0;
     p = AppendStr(ftr, p, "PROF_END ");
@@ -983,6 +1005,30 @@ static void ProfileWriterClose(ProfileWriter& pw)
     VfsClose(pw.file);
     pw.file = nullptr;
     pw.buf  = nullptr;
+}
+
+// Called after quiescing writers and closing output, so logs cannot
+// contend with active capture. Counts remain useful if the file failed.
+static void ProfileReportStats(const ProfileWriter& pw, const PerCpuBuffer* buffers, bool frame)
+{
+    const char* mode = frame ? "frame" : "sample";
+    for (uint32_t cpu = 0; cpu < ProfileCpuCount(); ++cpu) {
+        const auto& buffer = buffers[cpu];
+        const auto& stats = buffer.stats;
+        SerialPrintf("PROF_RING mode=%s cpu=%u slots=%u peak=%u full_sample=%lu full_switch=%lu "
+                     "full_trace=%lu clock_sample=%lu clock_switch=%lu clock_trace=%lu\n",
+                     mode, cpu, buffer.capacity - 1, stats.highWater,
+                     stats.full[0], stats.full[1], stats.full[2], stats.clock[0], stats.clock[1], stats.clock[2]);
+    }
+    const auto report = [mode](const char* phase, const ProfilerTiming& stats) {
+        SerialPrintf("PROF_IO mode=%s phase=%s count=%lu total_us=%lu max_us=%lu\n",
+                     mode, phase, stats.count, stats.totalNs / 1000, stats.maxNs / 1000);
+    };
+    report("open", pw.open);
+    report("wake_late", pw.wakeLate);
+    report("drain", pw.drain);
+    report("write", pw.write);
+    report("fsync", pw.sync);
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,6 +1069,7 @@ static void ProfilerThreadFn(void* /*arg*/)
                 ProfileWriterClose(pw);
             }
             __atomic_store_n(&g_profilerLastError, pw.error, __ATOMIC_RELEASE);
+            ProfileReportStats(pw, g_frameBuf, true);
             ReleaseFrameBuffers();
             __atomic_store_n(&g_traceTgid, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_traceIncarnation, 0, __ATOMIC_RELAXED);
@@ -1046,8 +1093,12 @@ static void ProfilerThreadFn(void* /*arg*/)
             while (g_profilerEnabled) {
                 Process* self = ProcessCurrent();
                 if (self) {
-                    self->wakeupTick = ApicTickCount() + kProfileDrainMs;
+                    const uint64_t deadline = ApicTickCount() + kProfileDrainMs;
+                    self->wakeupTick = deadline;
                     SchedulerBlock(self);
+                    const uint64_t resumed = ApicTickCount();
+                    // A stop can wake us before the normal drain deadline.
+                    if (resumed >= deadline) pw.wakeLate.Observe(0, (resumed - deadline) * 1000000);
                 }
                 const uint64_t now = ApicTickCount();
                 if (now >= nextProgress) {
@@ -1076,29 +1127,30 @@ static void ProfilerThreadFn(void* /*arg*/)
             if (fileOk)
                 ProfileWriterDrain(pw);
 
-            uint32_t totalDropped = 0;
+            uint64_t totalDropped = 0;
             for (uint32_t c = 0; c < cpuCount; c++)
-                totalDropped += g_cpuBuf[c].dropped;
+                totalDropped += g_cpuBuf[c].stats.Dropped();
 
             if (fileOk) {
                 ProfileWriterClose(pw);
                 if(pw.error) {
                     __atomic_store_n(&g_profilerLastError,pw.error,__ATOMIC_RELEASE);
                     SerialPrintf("PROFILER: incomplete — output error %d\n",pw.error);
-                } else SerialPrintf("PROFILER: done — %u samples, %u dropped\n",
+                } else SerialPrintf("PROFILER: done — %lu records, %lu dropped\n",
                                     pw.written, totalDropped);
             } else {
-                SerialPrintf("PROFILER: done — file open failed, %u dropped\n",
+                SerialPrintf("PROFILER: done — file open failed, %lu dropped\n",
                              totalDropped);
             }
 
+            ProfileReportStats(pw, g_cpuBuf, false);
             g_profilerFlushReq = false;
 
             // Reset buffers for next run
             for (uint32_t c = 0; c < cpuCount; c++) {
                 g_cpuBuf[c].writeIdx = 0;
                 g_cpuBuf[c].readIdx  = 0;
-                g_cpuBuf[c].dropped  = 0;
+                g_cpuBuf[c].stats    = {};
             }
             __atomic_store_n(&g_profilerFlushing, false, __ATOMIC_RELEASE);
         }
@@ -1112,7 +1164,7 @@ static void ProfilerThreadFn(void* /*arg*/)
 void ProfilerInit()
 {
     for (uint32_t c = 0; c < MAX_PROFILER_CPUS; ++c) {
-        g_cpuBuf[c] = {g_sampleEvents[c], kSamplesPerCpu, 0, 0, 0};
+        g_cpuBuf[c] = {g_sampleEvents[c], kSamplesPerCpu, 0, 0, {}};
     }
 
     g_profilerThread = KernelThreadCreate("profiler", ProfilerThreadFn, nullptr, 3 /* low prio */);
