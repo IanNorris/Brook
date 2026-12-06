@@ -567,7 +567,7 @@ if(BROOK_RTX_PAIRING_RUNTIME)
     configure_file(src/rtx_pairing_worker_digest.h.in rtx_pairing_worker_digest.h @ONLY)
     target_sources(kernel PRIVATE src/rtx_pairing_worker_image.cpp src/rtx_pairing_process.cpp
         src/rtx_pairing_raster.cpp src/rtx_pairing_start.cpp src/rtx_pairing_controller.cpp
-        src/rtx_pairing_native.cpp
+        src/rtx_pairing_native.cpp src/rtx_pairing_desktop.cpp
         src/rtx_pairing_worker_ipc.cpp src/rtx_pairing_worker_syscall.cpp)
 endif()
 
@@ -743,6 +743,9 @@ endif()
 # head 1 / resident driver, dp-idle and link watch, the pre-reset GPU reset.
 # Off by default so other kernels (the Dell pair) carry none of it.
 option(BROOK_NV_DISPLAY "Build the NVIDIA desktop display code (RTX desktop images)" OFF)
+if(BROOK_RTX_PAIRING_RUNTIME AND NOT BROOK_NV_DISPLAY)
+    message(FATAL_ERROR "RTX local pairing requires the protected NVIDIA presentation path")
+endif()
 if(BROOK_NV_DISPLAY)
     target_sources(kernel PRIVATE src/nv_disp_live.cpp)
     target_compile_definitions(kernel PRIVATE BROOK_NV_DISPLAY=1)

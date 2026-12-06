@@ -54,6 +54,7 @@ struct RtxPairingControllerOps {
 
 class RtxPairingController {
     friend class RtxPairingNativeAction;
+    friend class RtxPairingDesktop;
 public:
     enum class Phase : uint8_t { Idle, Prompt, Starting, Active, Hiding, Withdrawing, Retiring, Stopping };
 
@@ -78,6 +79,8 @@ public:
     Phase State() const { return phase_; }
 
 private:
+    // The matching private IPC callback has already fenced this dispatch.
+    bool VerifiedCandidateAfterFence(RtxPairingCandidateToken token,uint64_t now);
     bool CompleteOps() const;
     bool CurrentProof() const;
     bool Physical(const InputEvent&,bool localSeat) const;

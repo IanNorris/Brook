@@ -118,6 +118,13 @@ bool RtxPairingController::VerifiedCandidate(RtxPairingCandidateToken token,uint
     return true;
 }
 
+bool RtxPairingController::VerifiedCandidateAfterFence(RtxPairingCandidateToken token,uint64_t now)
+{
+    if(phase_!=Phase::Active || !(token==RtxPairingCandidateToken{prompt_,guarded_}))return false;
+    phase_=Phase::Hiding;
+    return CurrentTime(now) && CurrentProof();
+}
+
 void RtxPairingController::Abort()
 {
     if(phase_==Phase::Prompt)Clear();

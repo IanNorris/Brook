@@ -381,7 +381,9 @@ add_host_test(test_rtx_pairing_controller "${BROOK_ROOT}/src/kernel/src/rtx_pair
 target_compile_definitions(test_rtx_pairing_controller PRIVATE BROOK_RTX_PAIRING_RUNTIME=1 BROOK_RTX_PAIRING_INERT_TEST)
 target_compile_options(test_rtx_pairing_controller PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
     "-iquote${BROOK_ROOT}/src/shared")
-add_host_test(test_rtx_pairing_raster "${BROOK_ROOT}/src/kernel/src/rtx_pairing_raster.cpp")
+add_host_test(test_rtx_pairing_raster "${BROOK_ROOT}/src/kernel/src/rtx_pairing_raster.cpp"
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_desktop.cpp" "${BROOK_ROOT}/src/kernel/src/rtx_pairing_controller.cpp"
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_native.cpp")
 target_compile_definitions(test_rtx_pairing_raster PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_raster PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km" "-iquote${BROOK_ROOT}/src/third_party/monocypher")

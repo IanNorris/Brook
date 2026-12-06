@@ -62,6 +62,9 @@
 #include "shutdown.h"
 #include "terminal.h"
 #include "input.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+#include "rtx_pairing_desktop.h"
+#endif
 #include "net.h"
 #include "display.h"
 #include "display_power.h"
@@ -123,6 +126,39 @@ static KMutex g_scanoutMappingLock{};
 // Linear device geometry must change between frames. The scanout lock alone
 // protects copy-out, while scene raster also snapshots dimensions and stride.
 static KMutex g_linearDisplayFrameLock{};
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+static RtxPairingDesktop* g_rtxPairingDesktop=nullptr;
+
+RtxPairingDesktopOps CompositorRtxPairingVideo(const RtxPairingControllerOps& worker)
+{
+    return {worker,nullptr,
+        [](void*,const RtxPairingNvLease& lease) { return NvGlassReadPairingPrompt(lease); },
+        [](void*,RtxPairingNvLease& lease) { return NvGlassRetirePairingRaster(lease); }};
+}
+
+// Private lifetime handoff for a future checked bootstrap. The controller
+// must outlive this registration and clear it only after protected retirement.
+bool CompositorBindRtxPairingDesktop(RtxPairingDesktop* desktop)
+{
+    KMutexLock(&g_linearDisplayFrameLock);
+    const bool changed=!g_rtxPairingDesktop || (!desktop && g_rtxPairingDesktop->Drained());
+    if(changed)g_rtxPairingDesktop=desktop;
+    KMutexUnlock(&g_linearDisplayFrameLock);
+    return changed;
+}
+
+bool CompositorApproveRtxPairingWorker(void* context,uint64_t prompt,uint64_t guard,uint64_t now)
+{
+    // Called with worker IPC already locked and fenced. Never wait for the
+    // frame lock or call back into a worker service while holding both.
+    if(!KMutexTryLock(&g_linearDisplayFrameLock))return false;
+    const bool accepted=g_rtxPairingDesktop && context==g_rtxPairingDesktop &&
+        g_rtxPairingDesktop->ApproveFromFencedWorker({prompt,guard},now);
+    KMutexUnlock(&g_linearDisplayFrameLock);
+    return accepted;
+}
+#endif
+
 static CompositorPresentLease g_presentLease{};
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static bool g_nvGlassPrimaryPresented;
@@ -3867,6 +3903,10 @@ static void CompositorInputWM()
             return;
         }
         if (ev.sequence && ev.sequence <= SessionLockInputCutoff()) continue;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+        if(g_rtxPairingDesktop && localSeat && ev.origin==InputOrigin::LocalDevice &&
+           g_rtxPairingDesktop->SeatKey(ev,localSeat,ApicTickCount()))continue;
+#endif
 #ifndef BROOK_HOST_TEST
         if (ev.type >= InputEventType::MouseMove)
             BootTimingPointerMark(BootPointerEvent::Wm, static_cast<uint8_t>(ev.type));
@@ -6147,6 +6187,11 @@ static void CompositorLoop()
             TryCaptureNvFrameLocked(false,!g_physFb);
     }
 #endif
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(g_rtxPairingDesktop)
+        g_rtxPairingDesktop->Service(ApicTickCount(),CompositorKernelScreen() ||
+                                    !g_physFb || ShutdownReadyForManualPowerOff());
+#endif
     if (!g_physFb) return;
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
@@ -7115,6 +7160,13 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         return error;
     };
     if (CompositorKernelScreen())return -11;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    const bool pairing=g_rtxPairingDesktop && g_rtxPairingDesktop->Protected();
+    // The protected path requires a full ordinary desktop source. A fullscreen
+    // or policy/partial frame cannot replace an opaque or clean pending flip.
+    if(pairing && (client || fullscreenWindow || damage || fullscreenModifier ||
+                   policyMarker || replacementGeneration))return -11;
+#endif
     if (client && now<__atomic_load_n(&g_nvCaptureNeedsCompositeUntil,__ATOMIC_ACQUIRE))return -95;
     const bool sibling=skipOutput!=NvGlassAnyOutput;
     if (!owner || !display || display!=g_displayGeneration)
@@ -7130,6 +7182,9 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     CompositorGetOutputs(layout);
     const uint32_t unavailable=NvGlassBlankedHeadMask() | NvGlassPausedHeadMask();
     const uint32_t policyHeads=GlassPolicyHeads(layout,unavailable);
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(pairing && !g_rtxPairingDesktop->MatchesDisplay(owner,display,policyHeads))return -11;
+#endif
     const bool hadGlobalLease=g_presentLease.Active(now) && g_presentLease.owner==owner;
     const bool hadHeadLeases=(g_nvGlassLeases.ActiveMask(display,now,owner)&policyHeads)==policyHeads;
     if(hadGlobalLease && !hadHeadLeases)++g_glassFrontMaterial;
@@ -7218,7 +7273,11 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         const int64_t result=client && !sibling ? NvGlassDirectPresent(head,prime,stride,layout.rect(i),*client,epoch) :
             NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow && !sibling,
                            damage,fullscreenModifier,proofMaterial?policyMarker:0,proofMaterial,
-                           owner,display,replacementGeneration);
+                           owner,display,replacementGeneration
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+                           , pairing?g_rtxPairingDesktop->Present(head):nullptr
+#endif
+                           );
         // A BO that cannot be copied by the fullscreen path can still be composited.
         if((fullscreenModifier || client) && result==-22)return result;
         if(!result) {

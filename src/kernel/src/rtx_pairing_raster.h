@@ -24,6 +24,7 @@ public:
     uint32_t* PaintBuffer();
     bool Seal(const nvdisp::PairingCleanRaster& frame,NvCeRect rect);
     RtxPairingNvLease& Lease() { return lease_; }
+    const RtxPairingNvLease& Lease() const { return lease_; }
     bool Release();
 };
 

@@ -13,6 +13,15 @@ struct BrookGpuNvDirectPolicy;
 #include <stdint.h>
 
 namespace brook {
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+class RtxPairingDesktop;
+struct RtxPairingDesktopOps;
+struct RtxPairingControllerOps;
+RtxPairingDesktopOps CompositorRtxPairingVideo(const RtxPairingControllerOps& worker);
+bool CompositorBindRtxPairingDesktop(RtxPairingDesktop* desktop);
+bool CompositorApproveRtxPairingWorker(void* context,uint64_t prompt,uint64_t guard,uint64_t now);
+#endif
+
 
 struct Process;
 struct AddressSpaceState;
