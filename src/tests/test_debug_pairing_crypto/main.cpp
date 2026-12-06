@@ -1,4 +1,5 @@
 #include "debug_pairing_crypto.h"
+#include "debug_pairing_controller.h"
 #include "debug_pairing_session.h"
 #include <cassert>
 #include <cstring>
@@ -97,6 +98,88 @@ static void TestSession(uint8_t (&client)[C1Bytes], const uint8_t (&serverTempla
     assert(window.State() == CodeState::Absent);
 }
 
+struct ControllerFixture {
+    uint64_t now = 1;
+    unsigned revocations = 0;
+    unsigned writes = 0;
+    uint8_t nextRandom = 1;
+    bool failWrite = false, failRandom = false;
+    StoreState saved{};
+
+    static ControllerFixture& Get(void* self) { return *static_cast<ControllerFixture*>(self); }
+    static uint64_t Clock(void* self) { return Get(self).now; }
+    static bool Random(uint8_t* out, size_t size, void* self)
+    {
+        auto& fixture = Get(self);
+        std::memset(out, fixture.nextRandom++, size);
+        return !fixture.failRandom;
+    }
+    static bool Write(const StoreState& next, void* self)
+    {
+        auto& fixture = Get(self);
+        ++fixture.writes;
+        if (fixture.failWrite) return false;
+        fixture.saved = next;
+        return true;
+    }
+    static void Revoke(void* self) { ++Get(self).revocations; }
+};
+
+static void TestController(const uint8_t (&clientTemplate)[C1Bytes], const uint8_t (&operatorSeed)[32])
+{
+    using Action = PairingController::Action;
+    ControllerFixture fixture;
+    const PairingController::Backend backend{ControllerFixture::Clock, ControllerFixture::Random,
+        ControllerFixture::Write, ControllerFixture::Revoke, &fixture};
+    PairingEndpoint endpoint{1, {192, 168, 1, 2}, {4, 210}, {7}};
+    PairingController readonly(backend, false, PolicyRead::Missing, false, {});
+    assert(!readonly.SetEndpoint(endpoint) && !readonly.ApplyLocal(Action::ShowCode, 1));
+
+    PairingController guest(backend, true, PolicyRead::Missing, false, {});
+    assert(guest.Available() && !guest.Enabled() && guest.Policy() == InstallPolicy::Fresh);
+    assert(!guest.ApplyLocal(Action::ShowCode, 1) && fixture.writes == 0);
+    assert(guest.SetEndpoint(endpoint));
+    fixture.failRandom = true;
+    assert(!guest.ApplyLocal(Action::ShowCode, guest.Generation()) && fixture.writes == 0);
+    fixture.failRandom = false;
+    const uint64_t localGeneration = guest.Generation();
+    assert(guest.ApplyLocal(Action::ShowCode, localGeneration) && guest.Enabled() && fixture.writes == 1);
+    assert(!guest.ApplyLocal(Action::Disable, localGeneration));
+    uint64_t expires = 0;
+    uint8_t first[CodeBytes], code[CodeBytes], client[C1Bytes], server[S1Bytes];
+    assert(guest.ReadLocalCode(first, expires) && expires == fixture.now + CodeLifetimeMs);
+    assert(guest.ApplyLocal(Action::NewCode, guest.Generation()));
+    assert(guest.ReadLocalCode(code, expires) && std::memcmp(first, code, sizeof(code)));
+
+    std::memcpy(client, clientTemplate, sizeof(client));
+    std::memset(client + BootOffset, 0, 16 + 32);
+    PakeExchange clientPake;
+    PairingSecrets secrets;
+    uint8_t shared[64], confirm[C2Bytes], result[S2Bytes];
+    assert(clientPake.Begin(PakeRole::Client, code, client + SpakeOffset));
+    assert(guest.Begin(client, server));
+    assert(clientPake.Finish(server + SpakeOffset, shared));
+    assert(VerifyPairingDevice(client, server, shared, secrets));
+    assert(ProvePairingOperator(client, confirm, operatorSeed, secrets));
+    assert(guest.Complete(confirm, result) && VerifyPairingCommitted(confirm, result, secrets));
+    assert(guest.OperatorCount() == 1 && fixture.saved.count == 1);
+    assert(!guest.ReadLocalCode(code, expires) && !Nonzero(code, sizeof(code)));
+
+    PairingController reboot(backend, true, PolicyRead::Valid, false, fixture.saved);
+    assert(reboot.Enabled() && reboot.OperatorCount() == 1 && reboot.SetEndpoint(endpoint));
+    assert(reboot.ApplyLocal(Action::ShowCode, reboot.Generation()));
+    ++endpoint.address[3];
+    assert(reboot.SetEndpoint(endpoint) && !reboot.ReadLocalCode(code, expires));
+    assert(reboot.ApplyLocal(Action::Remove, reboot.Generation()));
+    assert(fixture.revocations == 1 && reboot.OperatorCount() == 0 && !fixture.saved.originBytes);
+    fixture.failWrite = true;
+    assert(!reboot.ApplyLocal(Action::Disable, reboot.Generation()) && !reboot.Enabled());
+    assert(fixture.revocations >= 2 && !reboot.ApplyLocal(Action::ShowCode, reboot.Generation()));
+    fixture.failWrite = false;
+    assert(reboot.ApplyLocal(Action::Disable, reboot.Generation()) && !reboot.Enabled());
+    assert(!fixture.saved.enabled && ValidStoreState(fixture.saved));
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
@@ -161,6 +244,7 @@ int main(int argc, char** argv)
            VerifyPairingOperator(client, confirm, guest));
 
     TestSession(client, expectServer, seed, operatorSeed, code);
+    TestController(client, operatorSeed);
 
     PakeExchange wrongAlice, correctBob;
     assert(correctBob.Begin(PakeRole::Device, code, server + SpakeOffset));
