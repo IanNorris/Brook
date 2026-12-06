@@ -50,6 +50,13 @@ public:
         return false;
     }
 
+    bool Holds(uint64_t epoch,bool visible) const
+    {
+        const uint64_t snapshot=State();
+        return epoch && (snapshot >> Shift)==epoch && (snapshot & HeadMask) &&
+               bool(snapshot & Visible)==visible;
+    }
+
     bool TryStamp(uint64_t& epoch) const
     {
         const uint64_t snapshot = State();

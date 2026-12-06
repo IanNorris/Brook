@@ -10,6 +10,7 @@
 #include "nv_glass_policy_transaction.h"
 #include "nv_direct_admission.h"
 #include "nv_ce_present_api.h"
+#include "rtx_pairing_nv_lease.h"
 static Rom g_rom;
 
 struct DRig{
@@ -1313,8 +1314,67 @@ static void TestPairingRetirement() {
     g.d->Quiesce();
 }
 
+static void TestKernelPairingRasterLease() {
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.c.manualLoadv=true;
+    auto& flip=g.d->f[1];
+    brook::RtxPairingNvLease raster;
+    const PairingCleanRaster opening{23,9,31,flip.policyRoute,1};
+    constexpr uint64_t privatePhys=0x200000;
+    assert(raster.Begin(opening,privatePhys,24,12,{2,3,5,5}) && !raster.Released());
+    const auto makeScene=[&](const PairingCleanRaster& frame,int8_t slot) {
+        assert(slot>=0);
+        brook::NvCeJob ordinary{};
+        ordinary.video_src=0x12340000;
+        ordinary.video_pitch=flip.surf[slot].pitch;
+        ordinary.width=flip.surf[slot].width;
+        ordinary.height=flip.surf[slot].height;
+        ordinary.dst_pitch=flip.surf[slot].pitch;
+        ordinary.dst_vram=flip.surf[slot].vram;
+        const brook::RtxPairingCeTarget target{
+            frame,7,ordinary.dst_vram,uint32_t(slot),ordinary.dst_pitch,ordinary.width,ordinary.height
+        };
+        const auto* reserved=raster.Reserve(ordinary,target,true);
+        assert(reserved && !ordinary.layer_phys && !ordinary.readback_phys &&
+               !reserved->readback_phys && !reserved->src);
+        assert(reserved->layer_phys==(frame==opening?privatePhys:0));
+        return target;
+    };
+    const auto visible=makeScene(opening,flip.Back());
+    assert(raster.NoteKick(1,101));
+    assert(!raster.CompleteAndQueue(visible,101,0,true,23,flip) && flip.armed<0);
+    assert(raster.CompleteAndQueue(visible,101,1,true,23,flip) && flip.armed==int8_t(visible.slot));
+    assert(!raster.CleanSubmitted());
+    ++g.c.loadvManual[1];
+    assert(flip.Poll()==FlipState::Idle && flip.front==int8_t(visible.slot));
+    ++g.c.loadvManual[1];
+    (void)flip.Back(); // explicit normal poll retires the previous slot
+
+    assert(raster.Dismiss(opening.generation,32));
+    assert(!raster.RetireIfClean(flip,23,true) && !raster.Released());
+    const auto firstClean=makeScene(raster.Frame(),flip.Back());
+    assert(raster.NoteKick(1,102));
+    assert(!raster.CompleteAndQueue(firstClean,102,-1,false,23,flip) && !raster.Released());
+    assert(flip.armed<0 && !raster.RetireIfClean(flip,23,false));
+    assert(raster.ConfirmCeReset() && !raster.Released()); // reset drains DMA, not the old front
+    const auto clean=makeScene(raster.Frame(),flip.Back());
+    assert(raster.NoteKick(1,103));
+    assert(raster.CompleteAndQueue(clean,103,1,true,23,flip) && raster.CleanSubmitted());
+    assert(flip.pairingClean[clean.slot]==raster.Frame() && !raster.RetireIfClean(flip,23,true));
+    ++g.c.loadvManual[1];
+    assert(flip.Poll()==FlipState::Idle && flip.front==int8_t(clean.slot));
+    assert(!raster.RetireIfClean(flip,23,true));
+    ++g.c.loadvManual[1];
+    assert(!raster.RetireIfClean(flip,23,false) && !raster.Released());
+    assert(raster.RetireIfClean(flip,23,true) && raster.Released());
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 int main(){
     TestPairingRetirement();
+    TestKernelPairingRasterLease();
     TestQuiescePresentQueue();
     TestGlassPolicyTransaction();
     TestGlassPolicyDurableCutoff();

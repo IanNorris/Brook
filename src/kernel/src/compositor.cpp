@@ -4902,13 +4902,14 @@ static void DumpFrameBase64(const uint32_t* px, uint32_t w, uint32_t h,
 // Periodic low-res thumbnail of the GPU-composited scanout.
 static void DumpGpuThumbnail()
 {
-    if (WmCaptureProtectionEpoch()) return;
+    uint64_t pairingEpoch=0;
+    if (WmCaptureProtectionEpoch() || !RtxPairingCaptureTryStamp(pairingEpoch)) return;
     const GpuCompositorOps* gpu = GpuCompositorGet();
     if (!gpu || !gpu->CaptureThumb) return;
     static uint32_t thumb[256 * 144];
     uint32_t tw = 0, th = 0;
     uint32_t count = gpu->CaptureThumb(thumb, 256 * 144, &tw, &th);
-    if (count == 0 || tw == 0 || th == 0) return;
+    if (count == 0 || tw == 0 || th == 0 || !RtxPairingCaptureCanExport(pairingEpoch)) return;
     DumpFrameBase64(thumb, tw, th, tw, "GPUTHUMB");
 }
 
@@ -4917,17 +4918,18 @@ static void DumpGpuThumbnail()
 // g_backBuffer directly (CPUFULL). Same encoder → directly diffable.
 static void DumpFullFrameOnce()
 {
-    if (WmCaptureProtectionEpoch()) return;
+    uint64_t pairingEpoch=0;
+    if (WmCaptureProtectionEpoch() || !RtxPairingCaptureTryStamp(pairingEpoch)) return;
     if (CompositorGpuActive())
     {
         const GpuCompositorOps* gpu = GpuCompositorGet();
         if (!gpu || !gpu->CaptureFull) return;
         uint32_t fw = 0, fh = 0;
         const uint32_t* full = gpu->CaptureFull(&fw, &fh);
-        if (full && fw && fh)
+        if (full && fw && fh && RtxPairingCaptureCanExport(pairingEpoch))
             DumpFrameBase64(full, fw, fh, fw, "GPUFULL");
     }
-    else if (g_backBuffer)
+    else if (g_backBuffer && RtxPairingCaptureCanExport(pairingEpoch))
     {
         DumpFrameBase64(g_backBuffer, g_deskWidth, g_deskHeight,
                         g_backBufStride, "CPUFULL");
@@ -6726,10 +6728,12 @@ void CompositorSampleGopWrite(const CompositorGopWrite& write,uint32_t samples[4
     if(!write.token || !samples)return;
     const uint64_t lastRow=uint64_t(g_physFbHeight-1)*g_physFbStride;
     for (uint32_t i = 0; i < 4; ++i) samples[i] = 0;
-    if (WmCaptureProtectionEpoch()) return;
+    uint64_t pairingEpoch=0;
+    if (WmCaptureProtectionEpoch() || !RtxPairingCaptureTryStamp(pairingEpoch)) return;
     samples[0]=g_physFb[0];samples[1]=g_physFb[g_physFbWidth-1];
     samples[2]=g_physFb[lastRow];samples[3]=g_physFb[lastRow+g_physFbWidth-1];
-    if (WmCaptureProtectionEpoch()) for (uint32_t i = 0; i < 4; ++i) samples[i] = 0;
+    if (WmCaptureProtectionEpoch() || !RtxPairingCaptureCanExport(pairingEpoch))
+        for (uint32_t i = 0; i < 4; ++i) samples[i] = 0;
 }
 
 int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool touched,
@@ -6805,11 +6809,15 @@ int CompositorPresentProbe(uint32_t x,uint32_t y,uint32_t width,uint32_t height,
             if(samples){
                 // Drain WC writes before reading diagnostic pixels.
                 __asm__ volatile("sfence" ::: "memory");
-                samples[0]=g_physFb[uint64_t(y)*g_physFbStride+x];
-                samples[1]=g_physFb[uint64_t(y)*g_physFbStride+x+width-1];
-                samples[2]=g_physFb[uint64_t(y+height-1)*g_physFbStride+x];
-                samples[3]=g_physFb[uint64_t(y+height-1)*g_physFbStride+x+width-1];
-                if (WmCaptureProtectionEpoch()) for (uint32_t i = 0; i < 4; ++i) samples[i] = 0;
+                uint64_t pairingEpoch=0;
+                if (RtxPairingCaptureTryStamp(pairingEpoch)) {
+                    samples[0]=g_physFb[uint64_t(y)*g_physFbStride+x];
+                    samples[1]=g_physFb[uint64_t(y)*g_physFbStride+x+width-1];
+                    samples[2]=g_physFb[uint64_t(y+height-1)*g_physFbStride+x];
+                    samples[3]=g_physFb[uint64_t(y+height-1)*g_physFbStride+x+width-1];
+                }
+                if (WmCaptureProtectionEpoch() || !RtxPairingCaptureCanExport(pairingEpoch))
+                    for (uint32_t i = 0; i < 4; ++i) samples[i] = 0;
             }
             DisplayFlush(y,y+height);
             if(leaseOwner) {

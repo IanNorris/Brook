@@ -11,15 +11,16 @@ int main()
     assert(!barrier.Begin(0) && !barrier.Begin(4));
     const uint64_t opened = barrier.Begin(3);
     assert(opened && !barrier.TryStamp(fresh) && !barrier.CanExport(initial));
+    assert(barrier.Holds(opened,true) && !barrier.Holds(opened,false) && !barrier.Holds(opened+1,true));
     assert(!barrier.Begin(3) && !barrier.RetireHead(opened,0));
-    assert(barrier.Dismiss(opened));
+    assert(barrier.Dismiss(opened) && barrier.Holds(opened,false) && !barrier.Holds(opened,true));
     // Neither a lease from before the sheet nor a new one may read the old
     // front immediately after hiding the sheet.
     assert(!barrier.CanExport(initial) && !barrier.CanExport(opened) && !barrier.TryStamp(fresh));
     assert(!barrier.RetireHead(opened,2) && !barrier.RetireHead(opened+1,0));
     assert(barrier.RetireHead(opened,0));
     assert(!barrier.RetireHead(opened,0) && !barrier.TryStamp(fresh) && !barrier.CanExport(opened));
-    assert(barrier.RetireHead(opened,1));
+    assert(barrier.RetireHead(opened,1) && !barrier.Holds(opened,false));
     assert(barrier.TryStamp(fresh) && fresh == opened && barrier.CanExport(fresh));
     assert(!barrier.CanExport(initial));
 

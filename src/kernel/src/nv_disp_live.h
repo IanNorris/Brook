@@ -75,11 +75,19 @@ int64_t NvGlassDirectPolicy(int mode, uint64_t observer, uint64_t display, struc
 int64_t NvGlassFlipLog(struct ::BrookGpuNvFlipLog& log);
 int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase,
                            const struct ::BrookGpuNvVblankClock* clock = nullptr);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+class RtxPairingNvLease;
+bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease);
+#endif
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
                        const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,
                        uint64_t policyMarker,uint64_t policyMaterial,
-                       uint64_t owner,uint64_t display,uint64_t replacementGeneration);
+                       uint64_t owner,uint64_t display,uint64_t replacementGeneration
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+                       , RtxPairingNvLease* pairingRaster=nullptr
+#endif
+                       );
 enum class NvGlassCaptureResult : uint8_t { Live, Missing, Busy, Ready };
 struct NvGlassCaptureView {
     uint32_t width = 0, height = 0;
