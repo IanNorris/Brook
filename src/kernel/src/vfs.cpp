@@ -1299,18 +1299,58 @@ uint32_t VfsExecReadBurst(Vnode* vn) {
     return 65536;
 }
 
-int VfsWrite(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
+static bool g_logicalWriteAccounting;
+
+void VfsConfigureLogicalWriteAccounting(bool enabled)
+{
+    __atomic_store_n(&g_logicalWriteAccounting, enabled, __ATOMIC_RELAXED);
+}
+
+bool VfsLogicalWriteAccountingEnabled()
+{
+    return __atomic_load_n(&g_logicalWriteAccounting, __ATOMIC_RELAXED);
+}
+
+static void AccountLogicalWrite(Process* writer, const Vnode* vn, int result)
+{
+    if (!writer || result <= 0 || !VfsLogicalWriteAccountingEnabled() || writer->isKernelThread ||
+        vn->type != VnodeType::File || !vn->mountDataHold || vn->streamPipe || !vn->mountOwner)
+        return;
+
+    // The open vnode pins its backing. Bind mounts and namespace clones
+    // preserve fsType, so aliases and renames do not change the classification.
+    const auto* mount = static_cast<const MountEntry*>(vn->mountOwner);
+    const bool ext2 = StrEq(mount->fsType, "ext2");
+    if (!ext2 && !StrEq(mount->fsType, "fatfs") && !StrEq(mount->fsType, "tmpfs")) return;
+
+    // The running thread holds its leader through the scheduler's unreaped
+    // thread count, even after the leader exits. Reject an invalid group link.
+    Process* leader = writer->isThread ? writer->threadLeader : writer;
+    const uint64_t incarnation = writer->isThread ? writer->leaderIncarnation : writer->incarnation;
+    if (!incarnation || !leader || leader->pid != writer->tgid ||
+        leader->incarnation != incarnation) return;
+    auto* bytes = ext2 ? &leader->ext2LogicalWriteBytes : &leader->otherLogicalWriteBytes;
+    __atomic_fetch_add(bytes, static_cast<uint64_t>(result), __ATOMIC_RELAXED);
+}
+
+int VfsWriteFromProcess(Process* writer, Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
 {
     if(VfsSystemVnodeDenied(vn))return -13;
     if(VfsMountReadOnly(vn))return -30;
     if (!vn || !vn->ops->write) return -1;
     const int result=vn->ops->file_object ? FileObjectWrite(vn->ops->file_object(vn),vn,buf,len,offset) :
                                             vn->ops->write(vn, buf, len, offset);
+    AccountLogicalWrite(writer, vn, result);
     if(result>0)VfsInotifyVnodeEvent(vn,InotifyModify);
     return result;
 }
 
-int VfsAppend(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
+int VfsWrite(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
+{
+    return VfsWriteFromProcess(nullptr, vn, buf, len, offset);
+}
+
+int VfsAppendFromProcess(Process* writer, Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
 {
     if(VfsSystemVnodeDenied(vn))return -13;
     if(VfsMountReadOnly(vn))return -30;
@@ -1319,8 +1359,14 @@ int VfsAppend(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
     if (vn->ops->file_object)
         result=FileObjectAppend(vn->ops->file_object(vn), vn, buf, len, offset);
     else if (vn->ops->append) result=vn->ops->append(vn, buf, len, offset);
+    AccountLogicalWrite(writer, vn, result);
     if(result>0)VfsInotifyVnodeEvent(vn,InotifyModify);
     return result;
+}
+
+int VfsAppend(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
+{
+    return VfsAppendFromProcess(nullptr, vn, buf, len, offset);
 }
 
 // Mapping descriptors retain their vnode. Dynamic bindings aggregate separate

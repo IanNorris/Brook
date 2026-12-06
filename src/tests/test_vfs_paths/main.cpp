@@ -228,8 +228,19 @@ int FileObjectRead(FileObject*,Vnode*,void*,uint64_t,uint64_t*){assert(false);re
 int FileObjectReadTagged(FileObject* object,Vnode* vn,void* out,uint64_t bytes,uint64_t* offset,UsbReadSource) {
     return FileObjectRead(object,vn,out,bytes,offset);
 }
-int FileObjectWrite(FileObject*,Vnode*,const void*,uint64_t,uint64_t*){assert(false);return -5;}
-int FileObjectAppend(FileObject*,Vnode*,const void*,uint64_t,uint64_t*){assert(false);return -5;}
+static FileObject* expectedWriteObject;
+int FileObjectWrite(FileObject* object,Vnode*,const void*,uint64_t count,uint64_t* at)
+{
+    assert(expectedWriteObject && object == expectedWriteObject && count == 4);
+    *at += 3;
+    return 3;
+}
+int FileObjectAppend(FileObject* object,Vnode*,const void*,uint64_t count,uint64_t* at)
+{
+    assert(expectedWriteObject && object == expectedWriteObject && count == 4);
+    *at = 204;
+    return 4;
+}
 int FileObjectWriteback(FileObject*,Vnode*,uint64_t,uint64_t){assert(false);return -5;}
 int FileObjectTruncateUnmapped(FileObject*,Vnode*,uint64_t){assert(false);return -5;}
 int FileObjectGrowMapped(FileObject*,Vnode*,uint64_t){assert(false);return -5;}
@@ -1163,8 +1174,99 @@ static void testRecursiveBinds(brook::MountNamespace* initial,const brook::VfsPa
     VfsMountNamespaceLeave(ns);VfsDrainMountCleanup();VfsPathRelease(root);VfsPathRelease(cwd);VfsMountNamespaceRelease(ns);VfsDrainMountCleanup();
     assert(allocations.size()==initialAllocations && g_mounts.count==initialRecords);
 }
+static void TestLogicalWrites()
+{
+    using namespace brook;
+    VnodeOps writeOps{};
+    writeOps.write = [](Vnode*, const void*, uint64_t count, uint64_t* offset) -> int {
+        if (!count) return 0;
+        if (count == 1) return -28;
+        *offset += 2;
+        return 2; // short write
+    };
+    writeOps.append = [](Vnode*, const void*, uint64_t, uint64_t* offset) -> int {
+        *offset = 104;
+        return 4;
+    };
+    MountBacking backing{};
+    backing.fsOps = &fsOps;
+    MountEntry ext2{}, fat{}, proc{};
+    ext2.backing = fat.backing = proc.backing = &backing;
+    std::strcpy(ext2.fsType, "ext2");
+    std::strcpy(fat.fsType, "fatfs");
+    std::strcpy(proc.fsType, "proc");
+    Vnode file{};
+    file.ops = &writeOps;
+    file.type = VnodeType::File;
+    file.mountDataHold = true;
+    file.mountOwner = &ext2;
+    Process leader{}, sibling{}, forkChild{};
+    leader.pid = leader.tgid = 8;
+    leader.incarnation = 1;
+    sibling.pid = 9;
+    sibling.tgid = 8;
+    sibling.isThread = true;
+    sibling.leaderIncarnation = leader.incarnation;
+    sibling.threadLeader = &leader;
+    forkChild.pid = forkChild.tgid = 10;
+    forkChild.incarnation = 2;
+    uint64_t offset = 0;
+    assert(!VfsLogicalWriteAccountingEnabled());
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 2);
+    assert(leader.ext2LogicalWriteBytes == 0);
+    VfsConfigureLogicalWriteAccounting(true);
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 2);
+    assert(VfsAppendFromProcess(&sibling, &file, "abcd", 4, &offset) == 4 && offset == 104);
+    assert(VfsWriteFromProcess(&sibling, &file, "x", 1, &offset) == -28);
+    assert(VfsWriteFromProcess(&sibling, &file, "", 0, &offset) == 0);
+    assert(VfsWriteFromProcess(&sibling, nullptr, "abcd", 4, &offset) < 0);
+    assert(VfsWrite(&file, "abcd", 4, &offset) == 2);
+    assert(VfsAppend(&file, "abcd", 4, &offset) == 4);
+    assert(leader.ext2LogicalWriteBytes == 6);
+    sibling.leaderIncarnation = 99; // stale link can never charge the reused PID
+    assert(VfsAppendFromProcess(&sibling, &file, "abcd", 4, &offset) == 4);
+    assert(leader.ext2LogicalWriteBytes == 6);
+    assert(VfsWriteFromProcess(&forkChild, &file, "abcd", 4, &offset) == 2);
+    assert(forkChild.ext2LogicalWriteBytes == 2 && leader.ext2LogicalWriteBytes == 6);
+    ext2.attributes = MountReadOnly;
+    assert(VfsAppendFromProcess(&leader, &file, "abcd", 4, &offset) == -30);
+    file.mountOwner = &fat;
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 2);
+    file.type = VnodeType::Dir;
+    assert(VfsAppendFromProcess(&leader, &file, "abcd", 4, &offset) < 0);
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 2);
+    file.type = VnodeType::File;
+    file.mountOwner = &proc;
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 2);
+    file.mountOwner = nullptr;
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 2);
+    assert(leader.ext2LogicalWriteBytes == 6 && leader.otherLogicalWriteBytes == 2);
+    ext2.attributes = 0;
+    file.mountOwner = &ext2;
+    sibling.leaderIncarnation = leader.incarnation;
+    {
+        std::vector<std::thread> writers;
+        for (unsigned i = 0; i < 4; ++i) writers.emplace_back([&] {
+            uint64_t at = 0;
+            for (unsigned j = 0; j < 1000; ++j)
+                assert(VfsWriteFromProcess(&sibling, &file, "abcd", 4, &at) == 2);
+        });
+        for (auto& writer : writers) writer.join();
+    }
+    assert(leader.ext2LogicalWriteBytes == 8006 && leader.otherLogicalWriteBytes == 2);
+    FileObject managed{};
+    expectedWriteObject = &managed;
+    writeOps.file_object = [](Vnode*) { return expectedWriteObject; };
+    assert(VfsWriteFromProcess(&leader, &file, "abcd", 4, &offset) == 3);
+    assert(VfsAppendFromProcess(&sibling, &file, "abcd", 4, &offset) == 4 && offset == 204);
+    assert(leader.ext2LogicalWriteBytes == 8013 && leader.otherLogicalWriteBytes == 2);
+    expectedWriteObject = nullptr;
+    VfsConfigureLogicalWriteAccounting(false);
+}
+
 int main(){
     using namespace brook;
+    TestLogicalWrites();
     VfsInit();rejectProvider=true;assert(!VfsRegisterFs("rejected",&fsOps));rejectProvider=false;
     assert(VfsRegisterFs("objects",&fsOps));assert(providerCalls==3);assert(VfsRegisterFs("unsupported",&unsupportedOps));
     uint64_t publication=0;

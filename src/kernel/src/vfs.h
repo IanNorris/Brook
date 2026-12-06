@@ -355,6 +355,14 @@ extern "C" int VfsWrite(Vnode* vn, const void* buf, uint64_t len, uint64_t* offs
 // Requires a kernel-staged buffer, not a userspace pointer.
 extern "C" int VfsAppend(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset);
 
+// Descriptor I/O supplies the initiating task, including kernel-buffer copies
+// on its behalf. Internal writes without that provenance use VfsWrite/Append.
+struct Process;
+int VfsWriteFromProcess(Process* writer, Vnode* vn, const void* buf, uint64_t len, uint64_t* offset);
+int VfsAppendFromProcess(Process* writer, Vnode* vn, const void* buf, uint64_t len, uint64_t* offset);
+void VfsConfigureLogicalWriteAccounting(bool enabled);
+bool VfsLogicalWriteAccountingEnabled();
+
 // Read directory entries.  *cookie starts at 0.
 extern "C" int VfsReaddir(Vnode* vn, DirEntry* out, uint32_t* cookie);
 

@@ -70,8 +70,9 @@ static_assert(offsetof(Process,pidNamespaceForChildren)>=offsetof(Process,pidNam
               "the future child PID namespace follows the active identities");
 static_assert(offsetof(Process,nofileLimits)>=offsetof(Process,pidNamespaceForChildren)+sizeof(Process::pidNamespaceForChildren),
               "descriptor limits follow PID namespace ownership");
-static_assert(sizeof(Process)-(offsetof(Process,schedRunProbe)+sizeof(Process::schedRunProbe))<alignof(Process),
-              "scheduler state ends the process tail");
+static_assert(offsetof(Process,ext2LogicalWriteBytes)>offsetof(Process,capabilities) &&
+              offsetof(Process,otherLogicalWriteBytes)>offsetof(Process,capabilities),
+              "fork/thread snapshot must not copy the group I/O counters");
 
 namespace {
 IrqSpinLock signalActionLock;

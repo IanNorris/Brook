@@ -57,7 +57,7 @@ bool IsTerminalFd(const FdEntry* fde)
 // One append syscall commits at most this prefix. A short write permits callers
 // to retry without holding inode/backend locks across user faults or allocation.
 static constexpr uint64_t AppendStageLimit = 64 * 1024;
-static int64_t AppendUserBuffer(Vnode* vn, uint64_t address, uint64_t count, uint64_t* offset)
+static int64_t AppendUserBuffer(Process* proc, Vnode* vn, uint64_t address, uint64_t count, uint64_t* offset)
 {
     if (!count) return 0;
     uint64_t size = count < AppendStageLimit ? count : AppendStageLimit;
@@ -65,7 +65,7 @@ static int64_t AppendUserBuffer(Vnode* vn, uint64_t address, uint64_t count, uin
     if (!staged) return -ENOMEM;
     const uint64_t copied=CopyFromUserBytes(staged,address,size);
     if(!copied) { kfree(staged);return -EFAULT; }
-    int64_t result = VfsAppend(vn, staged, copied, offset);
+    int64_t result = VfsAppendFromProcess(proc, vn, staged, copied, offset);
     kfree(staged);
     return result;
 }
@@ -184,8 +184,8 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
         const uint32_t status = FdStatus(fde);
         FdPosition position(fde);
         int64_t ret = (status & 0x400)
-            ? AppendUserBuffer(vn, bufAddr, count, position.get())
-            : VfsWrite(vn, reinterpret_cast<const void*>(bufAddr),
+            ? AppendUserBuffer(proc, vn, bufAddr, count, position.get())
+            : VfsWriteFromProcess(proc, vn, reinterpret_cast<const void*>(bufAddr),
                        count < VnodeWriteLimit ? count : VnodeWriteLimit, position.get());
         // O_SYNC includes O_DSYNC (0x1000). A stronger full-file sync is valid
         // for either flag and must complete before reporting a durable write.
@@ -1381,7 +1381,7 @@ int64_t sys_writev(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
         int64_t result;
         {
             FdPosition position(entry);
-            result = VfsAppend(vn, staged, capacity, position.get());
+            result = VfsAppendFromProcess(proc, vn, staged, capacity, position.get());
         }
         kfree(staged);
         if (result > 0 && (FdStatus(entry) & 0x1000)) {
@@ -1490,8 +1490,8 @@ int64_t sys_pwrite64(uint64_t fd, uint64_t bufAddr, uint64_t count,
     uint64_t off = offset;
     // Linux pwrite on O_APPEND chooses EOF but leaves the FD offset unchanged.
     int64_t result = (FdStatus(fde) & 0x400)
-        ? AppendUserBuffer(vn, bufAddr, count, &off)
-        : VfsWrite(vn, buf, count < VnodeWriteLimit ? count : VnodeWriteLimit, &off);
+        ? AppendUserBuffer(proc, vn, bufAddr, count, &off)
+        : VfsWriteFromProcess(proc, vn, buf, count < VnodeWriteLimit ? count : VnodeWriteLimit, &off);
     if (result > 0 && (FdStatus(fde) & 0x1000)) {
         int error = VfsFsync(vn);
         if (error) return error;
@@ -1680,7 +1680,7 @@ int64_t sys_copy_file_range(uint64_t inFd, uint64_t inOffsetAddr, uint64_t outFd
         const int got = VfsRead(source, bounce, want, &readAt);
         if (got <= 0) { error = got; break; }
         uint64_t writeAt = outOffset;
-        const int wrote = VfsWrite(target, bounce, static_cast<uint64_t>(got), &writeAt);
+        const int wrote = VfsWriteFromProcess(proc, target, bounce, static_cast<uint64_t>(got), &writeAt);
         if (wrote <= 0 || wrote > got) { error = wrote < 0 ? wrote : -EIO; break; }
         inOffset += static_cast<uint64_t>(wrote);
         outOffset += static_cast<uint64_t>(wrote);

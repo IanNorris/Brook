@@ -641,6 +641,10 @@ struct Process
     bool waitingForBlockIo;
     // Self-opted scheduler run telemetry. Never inherited at fork/clone/exec.
     SchedRunProbe schedRunProbe;
+    // Leader-owned and outside the raw fork/clone snapshot. Exec preserves
+    // the group identity and its totals. Updates and reads are atomic.
+    uint64_t ext2LogicalWriteBytes;
+    uint64_t otherLogicalWriteBytes;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.

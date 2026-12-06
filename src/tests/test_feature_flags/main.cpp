@@ -60,6 +60,9 @@ void Defaults() {
     assert(!strcmp(Default(kFlags[Index("ext2-writeback-mib")], true), "16"));
     assert(!strcmp(Default(kFlags[Index("nv-drm-completion-irq")], true), "off"));
     assert(kFlags[Index("nv-gpu-perf-hold")].phase == Phase::Runtime);
+    const auto& io = kFlags[Index("logical-file-io")];
+    assert(io.phase == Phase::Boot && io.kind == Kind::Switch);
+    assert(!strcmp(Default(io, true), "off"));
     for (const char* name : {"nv-disp-usage-bounds", "nv-disp-rm", "nv-glass"}) {
         const auto index = Index(name);
         const Flag& display = kFlags[index];

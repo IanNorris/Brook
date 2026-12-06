@@ -163,6 +163,9 @@ inline constexpr Flag kFlags[] = {
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"glass-snow", "Snow on windows (supported Vulkan compositor)",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"logical-file-io", "Attribute accepted file bytes to the writing process group",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

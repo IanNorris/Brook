@@ -782,6 +782,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
     brook::BootFeaturesInspect();
+    {
+        constexpr char flag[] = "logical-file-io";
+        const auto request = brook::BootFeatureOverride(flag);
+        brook::VfsConfigureLogicalWriteAccounting(brook::features::Matches(request, "on"));
+        if (request.data) brook::BootFeatureApplied(flag);
+    }
 #if defined(BROOK_NV_DISPLAY)
     brook::NvDispConfigureBootPolicy();
 #endif

@@ -1288,6 +1288,43 @@ static Vnode* GenPidSyscallCounts(const ProcessSnapshot& proc)
     return ProcTaskFile(buf, n, &g_procSyscallCountsOps, proc);
 }
 
+// Open-time snapshot of the retained process group. Existing ptrace-read
+// permission covers the counter; no file names or contents are included.
+static Vnode* OpenPidLogicalFileIo(const ProcessSnapshot& proc, int* error)
+{
+    *error = -19;
+    if (!VfsLogicalWriteAccountingEnabled()) return nullptr;
+    *error = -2;
+    Process* leader = SchedulerFindProcessReference(proc.tgid);
+    if (!leader) return nullptr;
+    const bool sameGroup = !leader->isThread && !leader->isKernelThread &&
+        leader->incarnation == proc.groupIncarnation;
+    const bool admitted = sameGroup && ProcessCanPtraceRead(ProcessCurrent(), leader);
+    const uint64_t ext2 = admitted ? __atomic_load_n(&leader->ext2LogicalWriteBytes, __ATOMIC_RELAXED) : 0;
+    const uint64_t other = admitted ? __atomic_load_n(&leader->otherLogicalWriteBytes, __ATOMIC_RELAXED) : 0;
+    ProcessUnref(leader);
+    if (!admitted) { *error = sameGroup ? -13 : -2; return nullptr; }
+
+    *error = -12;
+    constexpr uint32_t capacity = 248;
+    auto* buf = static_cast<char*>(kmalloc(capacity));
+    if (!buf) return nullptr;
+    const uint32_t n = ProcFmt(buf, capacity,
+        "version 1\ntgid %u\ngroup_incarnation %lu\n"
+        "scope regular-vfs:ext2,fatfs,tmpfs\n"
+        "logical_file_bytes %lu\nlogical_ext2_bytes %lu\n",
+        proc.viewTid ? proc.viewTgid : proc.tgid, proc.groupIncarnation, ext2 + other, ext2);
+    Vnode* node = MakeProcVnode(buf, n);
+    if (node) *error = 0;
+    return node;
+}
+
+static Vnode* GenPidLogicalFileIo(const ProcessSnapshot& proc)
+{
+    int error;
+    return OpenPidLogicalFileIo(proc, &error);
+}
+
 // /proc/[pid]/futex (Brook) — queued futex/futex_waitv nodes of the task or
 // its thread group: tid, wait kind, user VA, expected and current word value
 // and the hash key (private TGID/VA, memfd inode/offset or file object/offset).
@@ -2366,10 +2403,12 @@ static ProcPidEntry g_pidEntries[] = {
     { "comm",    GenPidComm },          // writable (thread_diag.h)
     { "brook_syscalls", GenPidSyscallCounts }, // writable: any write resets
     { "auxv", nullptr }, // flag-aware opener and authorization
+    { "brook_file_io", GenPidLogicalFileIo },
 };
 static constexpr uint32_t NUM_PID_ENTRIES = sizeof(g_pidEntries) / sizeof(g_pidEntries[0]);
 static constexpr uint32_t PROC_PID_AUXV = 18;
-static_assert(NUM_PID_ENTRIES == PROC_PID_AUXV + 1);
+static constexpr uint32_t PROC_PID_LOGICAL_FILE_IO = PROC_PID_AUXV + 1;
+static_assert(NUM_PID_ENTRIES == PROC_PID_LOGICAL_FILE_IO + 1);
 
 static bool StrEqProc(const char* a, const char* b)
 {

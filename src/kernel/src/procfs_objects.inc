@@ -2,7 +2,7 @@
 // every per-task operation checks the captured incarnation. No Process strong
 // reference is kept (cwd=/proc/self must not create a Process ownership cycle).
 static constexpr uint32_t PROC_PID_EXE=5,PROC_PID_CWD=6,PROC_PID_ROOT=8;
-static_assert(NUM_PID_ENTRIES==19,"Update retained proc PID entry indices when changing the catalog");
+static_assert(NUM_PID_ENTRIES==20,"Update retained proc PID entry indices when changing the catalog");
 // comm and brook_syscalls accept writes; their write ops check the target.
 static constexpr uint32_t PROC_PID_COMM=16,PROC_PID_SYSCALL_COUNTS=17;
 
@@ -427,10 +427,15 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
         Vnode* (*const generators[])()={GenNetDev,GenNetTcp,GenNetUdp,GenNetSockstat,GenNetRoute,GenNetIfInet6};
         static_assert(sizeof(generators)/sizeof(*generators)==ProcNetFiles);
         node=generators[value->index]();
-    } else if(value->kind==ProcObjectKind::PidFile && value->index==PROC_PID_AUXV) {
-        node=OpenPidAuxv(snapshot,flags,error);
-        if(!node)return nullptr;
-    } else if(value->kind==ProcObjectKind::PidFile)node=g_pidEntries[value->index].gen(snapshot);
+    } else if (value->kind == ProcObjectKind::PidFile) {
+        if (value->index == PROC_PID_AUXV) {
+            node = OpenPidAuxv(snapshot, flags, error);
+            if (!node) return nullptr;
+        } else if (value->index == PROC_PID_LOGICAL_FILE_IO) {
+            node = OpenPidLogicalFileIo(snapshot, error);
+            if (!node) return nullptr;
+        } else node = g_pidEntries[value->index].gen(snapshot);
+    }
     else { *error=-40;return nullptr; }
     if(!node) { *error=-12;return nullptr; }
     if(value->kind==ProcObjectKind::PidFile) {
