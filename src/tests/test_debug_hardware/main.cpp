@@ -183,7 +183,7 @@ bool ShutdownCanForceRestart(const char*){return powerVerb=="force_restart";}
 ShutdownRequestInfo ShutdownRequestOrigin(const char*){return {true,ShutdownOrigin::Bridge,15};}
 const char* ShutdownOriginName(ShutdownOrigin){return "bridge";}
 bool ShutdownActiveRequest(char id[33],bool* restart){if(activeId.empty()){id[0]=0;return false;}std::memcpy(id,activeId.c_str(),33);if(restart)*restart=true;return true;}
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error,bool authenticated){assert(!authenticated);++powerCalls;powerVerb=verb;powerId=id;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error){++powerCalls;powerVerb=verb;powerId=id;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
 uint32_t SmpGetCpuCount(){return 4;}
 uint32_t PciBootInventoryCount(){return 2;}
 uint32_t PciBootInventorySeen(){return 2;}
