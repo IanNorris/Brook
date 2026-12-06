@@ -63,7 +63,7 @@ void DrawPairingSheet(const PairingSheetLayout& layout, const PairingSheetPaint&
         dl.Text(font, x, r.y, text, color, r.x + r.w - x);
     };
 
-    char first[97]{}, second[97]{};
+    char first[97]{}, second[97]{}, endpoint[38]{}, countdown[24]{};
     if (qr && layout.qr.w) {
         size_t length = 0;
         while (length < sizeof(first)-1 && model.words[length]) ++length;
@@ -82,7 +82,6 @@ void DrawPairingSheet(const PairingSheetLayout& layout, const PairingSheetPaint&
         centered(words, first, Font::Hero, palette.text);
         words.y += px(23);
         centered(words, second, Font::Hero, palette.text);
-        char endpoint[38]{};
         unsigned n = 0;
         while (n < 22 && model.address[n]) { endpoint[n] = model.address[n]; ++n; }
         endpoint[n++] = ' '; endpoint[n++] = ' ';
@@ -91,7 +90,6 @@ void DrawPairingSheet(const PairingSheetLayout& layout, const PairingSheetPaint&
             endpoint[n++] = model.fingerprint[i];
         }
         centered(layout.address, endpoint, Font::Label, palette.secondaryText);
-        char countdown[24];
         PairingCountdownText(countdown,model.seconds);
         dl.Text(Font::Label, layout.countdown.x, layout.countdown.y, countdown,
                 palette.secondaryText, layout.countdown.w);
@@ -132,6 +130,8 @@ void DrawPairingSheet(const PairingSheetLayout& layout, const PairingSheetPaint&
     ClearPairingBytes(reinterpret_cast<uint8_t*>(storage.text), sizeof(storage.text));
     ClearPairingBytes(reinterpret_cast<uint8_t*>(first), sizeof(first));
     ClearPairingBytes(reinterpret_cast<uint8_t*>(second), sizeof(second));
+    ClearPairingBytes(reinterpret_cast<uint8_t*>(endpoint), sizeof(endpoint));
+    ClearPairingBytes(reinterpret_cast<uint8_t*>(countdown), sizeof(countdown));
 }
 
 } // namespace brook

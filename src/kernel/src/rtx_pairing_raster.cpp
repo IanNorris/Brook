@@ -34,6 +34,11 @@ uint32_t* RtxPairingRaster::PaintBuffer()
         ? reinterpret_cast<uint32_t*>(PhysToVirt(PhysicalAddress(physical_)).raw()) : nullptr;
 }
 
+void RtxPairingRaster::ClearPrepared()
+{
+    if(auto* pixels=PaintBuffer())crypto_wipe(pixels,pages_*PageBytes);
+}
+
 bool RtxPairingRaster::Seal(const nvdisp::PairingCleanRaster& frame,NvCeRect rect)
 {
     if(!physical_ || rect.x0<0 || rect.y0<0 || rect.x1<=rect.x0 || rect.y1<=rect.y0 ||

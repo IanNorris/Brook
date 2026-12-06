@@ -389,11 +389,16 @@ target_compile_options(test_rtx_pairing_raster PRIVATE "-iquote${BROOK_ROOT}/src
     "-iquote${BROOK_ROOT}/src/shared/inc_km" "-iquote${BROOK_ROOT}/src/third_party/monocypher")
 add_host_test(test_rtx_pairing_process "${BROOK_ROOT}/src/kernel/src/rtx_pairing_process.cpp"
     "${BROOK_ROOT}/src/kernel/src/rtx_pairing_start.cpp" "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_ipc.cpp"
-    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_syscall.cpp")
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_syscall.cpp"
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_raster.cpp"
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_painter.cpp"
+    "${BROOK_ROOT}/src/kernel/src/debug_pairing_sheet.cpp"
+    "${BROOK_ROOT}/src/kernel/src/chrome_raster.cpp"
+    "${BROOK_ROOT}/src/third_party/qrcodegen/qrcodegen.c")
 target_compile_definitions(test_rtx_pairing_process PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_process PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
     "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km"
-    "-iquote${BROOK_ROOT}/src/third_party/monocypher")
+    "-iquote${BROOK_ROOT}/src/third_party/monocypher" "-I${BROOK_ROOT}/src/third_party/qrcodegen")
 add_host_test(test_rtx_pairing_worker_image "${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_image.cpp")
 target_compile_definitions(test_rtx_pairing_worker_image PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_worker_image PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"

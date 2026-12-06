@@ -3,6 +3,9 @@
 #include <cstring>
 
 #include "pipe.h"
+#include "chrome_style.h"
+#include "debug_pairing_sheet.h"
+#include "memory/physical_memory.h"
 #include "process.h"
 #include "rtx_pairing_process.h"
 #include "rtx_pairing_start.h"
@@ -12,6 +15,9 @@
 #include "vfs.h"
 
 namespace {
+alignas(4096) uint32_t paintPool[512*512];
+bool allocatedPaint=false;
+unsigned releasedPaint=0;
 brook::Process task{};
 brook::FdEntry slots[4]{};
 brook::AddressSpaceState space{};
@@ -26,6 +32,7 @@ uint64_t nextIncarnation = 9;
 brook::RtxPairingStartupProof proof{1,2,3,3};
 brook::RtxPairingWorkerAttachment* birthAttachment=nullptr;
 uint64_t now=101;
+unsigned clockReadsUntilExpiry=0;
 bool allowApproval=false, locked=false;
 unsigned approvals=0;
 brook::RtxPairingWorkerIpc* ipcFixture=nullptr;
@@ -43,6 +50,19 @@ extern "C" void kfree(void* p) { --allocations; std::free(p); }
 extern "C" void crypto_wipe(void* memory,size_t bytes) { std::memset(memory,0,bytes); }
 
 namespace brook {
+PhysicalAddress PmmAllocPagesBelow(uint64_t pages,uint64_t,MemTag,uint16_t,PmmOwner)
+{
+    assert(!allocatedPaint && pages<=sizeof(paintPool)/4096);
+    allocatedPaint=true;
+    return PhysicalAddress(reinterpret_cast<uint64_t>(paintPool));
+}
+void PmmFreePage(PhysicalAddress address)
+{
+    assert(allocatedPaint && address.raw()==reinterpret_cast<uint64_t>(paintPool)+4096*releasedPaint);
+    ++releasedPaint;
+    auto* page=reinterpret_cast<const uint32_t*>(address.raw());
+    for(unsigned i=0;i<1024;++i)assert(!page[i]);
+}
 bool UsbSystemPairingBackingAvailable() { return backing; }
 Vnode* UsbSystemPairingOpenRoot() { return backing ? root : nullptr; }
 void VfsRelease(Vnode* node) { assert(node == root); ++releases; }
@@ -52,7 +72,11 @@ void KMutexInit(KMutex*) {}
 void KMutexLock(KMutex*) { assert(!locked); locked=true; }
 void KMutexUnlock(KMutex*) { assert(locked); locked=false; }
 Process* ProcessCurrent() { return &task; }
-uint64_t ApicTickCount() { return now; }
+uint64_t ApicTickCount()
+{
+    if(clockReadsUntilExpiry && !--clockReadsUntilExpiry)return 180;
+    return now;
+}
 uint64_t CopyFromUserBytes(void* out,uint64_t in,uint64_t bytes) {
     assert(!locked);
     if(!in)return 0;
@@ -129,6 +153,56 @@ void ProcessDiscardUnpublished(Process* child)
 }
 }
 
+static void TestCheckedPainter(const brook::RtxPairingWorkerService& service,
+                               brook::RtxPairingPaintIdentity identity)
+{
+    using namespace brook;
+    const uint64_t incarnation=service.worker->identity.incarnation;
+    const uint64_t generation=service.worker->proof.serviceGeneration;
+    const auto& capture=g_rtxPairingCaptureFence;
+    for(uint64_t epoch=1;epoch<=identity.guard;++epoch) {
+        assert(g_rtxPairingCaptureFence.Begin(1)==epoch);
+        if(epoch==identity.guard)break;
+        assert(g_rtxPairingCaptureFence.Dismiss(epoch) &&
+               g_rtxPairingCaptureFence.RetireHead(epoch,0));
+    }
+    RtxPairingRaster raster;
+    assert(raster.Allocate(512,512));
+    const FontAtlas dummy{};
+    const ChromeFontSet fonts{{&dummy,&dummy,&dummy,&dummy,&dummy,&dummy,&dummy,&dummy}};
+    const ChromeStyle style{{},&DesktopMetric100,&fonts,false,255,nullptr};
+    assert(RtxPairingPaintWorkerView(service,incarnation,generation,identity,raster,style));
+    unsigned white=0, black=0;
+    for(auto pixel:paintPool) {
+        assert(pixel>>24==255);
+        if(pixel==0xffffffffu)++white;
+        if(pixel==0xff000000u)++black;
+    }
+    assert(white>100 && black>100);
+    auto bad=identity;
+    ++bad.code;
+    assert(!RtxPairingPaintWorkerView(service,incarnation,generation,bad,raster,style));
+    for(auto pixel:paintPool)assert(!pixel);
+    assert(!RtxPairingPaintWorkerView(service,incarnation+1,generation,identity,raster,style));
+    assert(!RtxPairingPaintWorkerView(service,incarnation,generation+1,identity,raster,style));
+    backing=false;
+    assert(!RtxPairingPaintWorkerView(service,incarnation,generation,identity,raster,style));
+    backing=true;
+    now=180;
+    assert(!RtxPairingPaintWorkerView(service,incarnation,generation,identity,raster,style));
+    now=101;
+    clockReadsUntilExpiry=2;
+    assert(!RtxPairingPaintWorkerView(service,incarnation,generation,identity,raster,style));
+    for(auto pixel:paintPool)assert(!pixel);
+    assert(RtxPairingPaintWorkerView(service,incarnation,generation,identity,raster,style));
+    assert(g_rtxPairingCaptureFence.Dismiss(identity.guard));
+    assert(!RtxPairingPaintWorkerView(service,incarnation,generation,identity,raster,style));
+    for(auto pixel:paintPool)assert(!pixel);
+    assert(raster.Release() && releasedPaint==sizeof(paintPool)/4096);
+    assert(g_rtxPairingCaptureFence.RetireHead(identity.guard,0));
+    assert(!capture.Holds(identity.guard,true));
+}
+
 static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
 {
     using namespace brook;
@@ -179,6 +253,7 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     assert(invoke(BROOK_PAIRING_WORKER_STATUS,status)==0);
     debug_pairing::LocalView view{};
     assert(ipc.PrivateView(proof,11,now,view) && !std::strcmp(view.words,status.words));
+    TestCheckedPainter(service,{11,1,2});
     const auto publicStatus=ipc.PublicStatus();
     const auto* publicBytes=reinterpret_cast<const char*>(&publicStatus);
     for(size_t i=0;i+std::strlen(status.words)<=sizeof(publicStatus);++i)
@@ -329,6 +404,7 @@ int main()
     assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_INFO,0,0,0,0,0)==-13);
     expectPublishedService=false;
     birthAccepted=true;
+    proof.privacyGeneration=11;
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==0 && attachment.actions && births==2);
     assert(!g_rtxPairingWorkerLease.Arm(task.incarnation+1));
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-22 && births==2);

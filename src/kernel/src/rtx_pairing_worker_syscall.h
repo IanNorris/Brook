@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rtx_pairing_worker_ipc.h"
+#include "rtx_pairing_painter.h"
 
 namespace brook {
 
@@ -23,6 +24,11 @@ bool RtxPairingOpenWorkerService(const RtxPairingWorkerService& service,uint64_t
                                  uint64_t serviceGeneration,uint64_t prompt,uint64_t guarded,uint64_t deadline);
 bool RtxPairingFenceWorkerService(const RtxPairingWorkerService& service,uint64_t incarnation,
                                   uint64_t serviceGeneration);
+// Called by the native modal under its protected frame lifetime. No
+// worker result can leave this function except through private raster pages.
+bool RtxPairingPaintWorkerView(const RtxPairingWorkerService& service,uint64_t incarnation,
+                               uint64_t serviceGeneration,RtxPairingPaintIdentity identity,
+                               RtxPairingRaster& raster,const ChromeStyle& style);
 bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
                                  uint64_t serviceGeneration);
 int64_t sys_brook_rtx_pairing_worker(uint64_t op,uint64_t address,uint64_t bytes,

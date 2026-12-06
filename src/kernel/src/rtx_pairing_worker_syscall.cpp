@@ -73,6 +73,29 @@ bool RtxPairingFenceWorkerService(const RtxPairingWorkerService& service,uint64_
     return true;
 }
 
+bool RtxPairingPaintWorkerView(const RtxPairingWorkerService& service,uint64_t incarnation,
+                               uint64_t serviceGeneration,RtxPairingPaintIdentity identity,
+                               RtxPairingRaster& raster,const ChromeStyle& style)
+{
+    Guard lock;
+    debug_pairing::LocalView view{};
+    const uint64_t now=ApicTickCount();
+    const bool checked=ExactService(service,incarnation,serviceGeneration) &&
+        service.worker->proof.privacyGeneration==identity.guard &&
+        g_rtxPairingCaptureFence.Holds(identity.guard,true) &&
+        service.ipc->PrivateView(service.read(service.context),identity.guard,now,view);
+    const bool painted=checked &&
+        RtxPairingPaintCheckedView(raster,g_rtxPairingCaptureFence,identity,view,style,now);
+    const uint64_t current=ApicTickCount();
+    const bool currentPaint=painted && current>=now &&
+        g_rtxPairingCaptureFence.Holds(identity.guard,true) &&
+        service.ipc->PrivateView(service.read(service.context),identity.guard,current,view) &&
+        view.stateGeneration==identity.state && view.codeGeneration==identity.code;
+    crypto_wipe(&view,sizeof(view));
+    if(!currentPaint)raster.ClearPrepared();
+    return currentPaint;
+}
+
 bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
                                  uint64_t serviceGeneration)
 {

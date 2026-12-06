@@ -1,0 +1,20 @@
+#pragma once
+
+#include "debug_pairing.h"
+#include "rtx_pairing_capture_fence.h"
+#include "rtx_pairing_raster.h"
+
+namespace brook {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+struct ChromeStyle;
+struct RtxPairingPaintIdentity {
+    uint64_t guard=0, state=0, code=0;
+};
+
+// Only a checked worker view may reach this kernel-owned staging raster.
+// Painting does not authorize sealing, presentation or capture.
+bool RtxPairingPaintCheckedView(RtxPairingRaster& raster,const RtxPairingCaptureFence& capture,
+                                RtxPairingPaintIdentity identity,const debug_pairing::LocalView& view,
+                                const ChromeStyle& style,uint64_t now);
+#endif
+} // namespace brook
