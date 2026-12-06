@@ -1,0 +1,30 @@
+#pragma once
+
+#include "device.h"
+
+namespace brook {
+
+// The USB system session holds the parent for the life of the checked mount.
+// Its worker must still pass a fresh write-fence check before using /nix.
+class UsbSystemPairingBacking {
+public:
+    void PublishChecked(Device* parent)
+    {
+        __atomic_store_n(&parent_, parent, __ATOMIC_RELEASE);
+    }
+
+    bool Available(bool schedulerRunning, bool launchAllowed, bool windowOpen,
+                   bool uncertain, bool finalAttempted) const
+    {
+        if (!schedulerRunning || !launchAllowed || !windowOpen || uncertain || finalAttempted)
+            return false;
+        auto* parent = __atomic_load_n(&parent_, __ATOMIC_ACQUIRE);
+        return parent && parent->ops && parent->ops->ioctl &&
+               parent->ops->ioctl(parent, DEVICE_IOCTL_WRITE_FENCED, nullptr) == 0;
+    }
+
+private:
+    Device* parent_ = nullptr;
+};
+
+} // namespace brook

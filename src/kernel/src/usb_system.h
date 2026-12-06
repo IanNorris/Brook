@@ -10,6 +10,10 @@ void UsbSystemConfigure();
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete);
 bool UsbSystemAllowsBootUpdates(Device* disk,uint64_t start,uint64_t length);
 bool UsbSystemUasImageDefault(bool& enabled);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+// Process context only. Check again before using a previously admitted worker.
+bool UsbSystemPairingBackingAvailable();
+#endif
 
 // An old module can only run its marker-selected behavior. Never call it on
 // behalf of an explicit on or off request that it cannot read or confirm.

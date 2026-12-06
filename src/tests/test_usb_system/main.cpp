@@ -2,6 +2,7 @@
 #include "usb_system_layout.h"
 #include "usb_system.h"
 #include "usb_system_fsck_policy.h"
+#include "usb_system_pairing.h"
 #include "usb_write_windows.h"
 
 #include <cassert>
@@ -76,6 +77,44 @@ void CheckTransportPolicy() {
     state.actual = UsbSystemTransport::Uas;
     assert(!UsbSystemSelectTransport(&disk, true, policy) && state.allow);
     assert(policy.observed == UsbSystemTransport::Uas && state.legacy == 1);
+}
+
+void CheckPairingBacking() {
+    struct Fence {
+        int result = 0;
+        unsigned calls = 0;
+    } fence;
+    static const DeviceOps ops{
+        .read = nullptr, .write = nullptr,
+        .ioctl = [](Device* disk, uint32_t operation, void* arg) {
+            assert(operation == DEVICE_IOCTL_WRITE_FENCED && !arg);
+            auto& state = *static_cast<Fence*>(disk->priv);
+            ++state.calls;
+            return state.result;
+        },
+        .close = nullptr,
+    };
+    Device parent{};
+    parent.ops = &ops;
+    parent.priv = &fence;
+    UsbSystemPairingBacking pending;
+    assert(!pending.Available(true, true, true, false, false));
+    assert(!fence.calls);
+
+    UsbSystemPairingBacking checked;
+    checked.PublishChecked(&parent);
+    assert(!checked.Available(false, true, true, false, false));
+    assert(!checked.Available(true, false, true, false, false));
+    assert(!checked.Available(true, true, false, false, false));
+    assert(!checked.Available(true, true, true, true, false));
+    assert(!checked.Available(true, true, true, false, true));
+    assert(!fence.calls);
+    assert(checked.Available(true, true, true, false, false));
+    fence.result = 1;
+    assert(!checked.Available(true, true, true, false, false));
+    fence.result = -95;
+    assert(!checked.Available(true, true, true, false, false));
+    assert(fence.calls == 3);
 }
 
 void CheckBootScan() {
@@ -248,6 +287,7 @@ void CheckFsckPolicy() {
 
 int main() {
     CheckTransportPolicy();
+    CheckPairingBacking();
     CheckBootScan();
     CheckFsckPolicy();
     UsbSystemRecord record{};

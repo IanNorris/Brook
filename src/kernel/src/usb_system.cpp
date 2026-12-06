@@ -31,6 +31,9 @@
 #include "string.h"
 #include "vfs.h"
 #include "writable_desktop.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "usb_system_pairing.h"
+#endif
 
 namespace brook {
 namespace {
@@ -38,6 +41,9 @@ UsbSystemStatus boot;
 UsbSystemRecord record;
 LargeDataSession session;
 Device* disk;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+UsbSystemPairingBacking pairingBacking;
+#endif
 DeviceWriteWindow bootWindow{}, systemWindow{};
 bool ready, open, uncertain, clean, finalAttempted, ext2StreamIo;
 constexpr char kUsbUasFeature[] = "usb-uas";
@@ -486,6 +492,11 @@ bool Activate(uint8_t drive) {
     ready=true;
     boot.mounted=true;boot.dirty=true;boot.stage="ready";
     WritableDesktopMarkDirectReady(drive,systemWindow.length);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    // This activation is shared by clean normal boot and successful repair.
+    // The checked adapter and home bind are both published at this point.
+    pairingBacking.PublishChecked(disk);
+#endif
     BootFeatureApplied("ext2-stream-io");
     if (transportPolicy.observed != UsbSystemTransport::Unknown) {
         __atomic_store_n(&uasDriverReported, true, __ATOMIC_RELEASE);
@@ -735,6 +746,16 @@ bool UsbSystemStartRepair() {
 bool UsbSystemAllowsBootUpdates(Device* parent,uint64_t start,uint64_t length) {
     return !boot.configured || (disk && parent==disk && start==bootWindow.start && length==bootWindow.length);
 }
+
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool UsbSystemPairingBackingAvailable() {
+    return pairingBacking.Available(
+        SchedulerIsRunning(), ShutdownLaunchAllowed(),
+        __atomic_load_n(&open,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&uncertain,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&finalAttempted,__ATOMIC_ACQUIRE));
+}
+#endif
 
 int UsbSystemFinalSync(int syncError) {
     if(!ready)return syncError;
