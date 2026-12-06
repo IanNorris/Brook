@@ -1,6 +1,7 @@
 #include "brook_debug_pairing_worker.h"
 #include "debug_pairing_controller.h"
 #include "debug_pairing_store.h"
+#include "rtx_pairing_recovery.h"
 #include "debug_pairing_transport.h"
 #include "base45.h"
 #include "debug_pairing_words.inc"
@@ -151,14 +152,14 @@ struct KernelBackend {
     static bool Store(const StoreState& record, void* data)
     {
         auto& backend = *static_cast<KernelBackend*>(data);
-        // Only the exact admitted authenticated candidate may write an
-        // enrollment. Desktop management and warm restore remain held here.
+        // Enrollment only leaves a dormant Pending record. Desktop
+        // reconciliation and ordinary bridge ownership are separate.
         if (!backend.admitted.guarded_generation) return false;
         BrookPairingWorkerEnrollment result{};
         result.grant=backend.admitted;
         backend.admitted={};
         Descriptor directory(OpenPairingStore(backend.root, true));
-        result.persisted=directory.Get()>=0 && WritePairingStore(directory.Get(),record)==0;
+        result.persisted=directory.Get()>=0 && WriteRtxPending(directory.Get(),record)==0;
         const bool acknowledged=PrivateCall(BROOK_PAIRING_WORKER_ENROLL_END,&result,sizeof(result))==0;
         if (!result.persisted || !acknowledged)
             backend.health=result.persisted?NoBridgePolicy:NoEntropyOrStore;
@@ -383,10 +384,15 @@ int main()
     StoreState record{};
     const auto read = directory.Get() >= 0 ? ReadPairingStore(directory.Get(), record) :
         (directory.Get() == -ENOENT ? PolicyRead::Missing : PolicyRead::Invalid);
+    RtxPendingIdentity pending{};
+    const auto recovered=directory.Get()>=0?ReadRtxRecovery(directory.Get(),pending):
+        (directory.Get()==-ENOENT?RtxRecoveryState::Missing:RtxRecoveryState::Invalid);
     KernelBackend backend{root.Get(), Healthy};
-    // A checksum-valid file cannot distinguish fully acknowledged state
-    // from a previous rename whose final sync/readback was uncertain.
-    if (read == PolicyRead::Valid) {
+    // A dormant or invalid record cannot reach the one-shot listener.
+    // An explicit local revoke leaves a tombstone, eligible only for a
+    // separately authorized new enrollment through the existing local gate.
+    if(read==PolicyRead::Valid ||
+       (recovered!=RtxRecoveryState::Missing && recovered!=RtxRecoveryState::Revoked)) {
         OPENSSL_cleanse(&record,sizeof(record));
         return 1;
     }
