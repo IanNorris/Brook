@@ -10,6 +10,7 @@ import struct
 
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
+SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 NOTE_HEADER = struct.Struct("<III")
 FILE_HEADER = struct.Struct("<QQ")
 FILE_ENTRY = struct.Struct("<QQQ")
@@ -18,6 +19,7 @@ NT_PRSTATUS = 1
 NT_FILE = 0x46494C45
 MAX_NOTE_BYTES = 16 << 20
 MAX_THREADS = 4096
+MAX_PROGRAM_HEADERS = 1 << 20
 MAX_FILE_ENTRIES = 65536
 
 
@@ -32,34 +34,45 @@ def read_exact(fd, offset, size, file_size):
 
 def read_notes(fd, file_size):
     header = ELF_HEADER.unpack(read_exact(fd, 0, ELF_HEADER.size, file_size))
-    ident, kind, machine, version, _, phoff, _, _, ehsize, phsize, phnum, *_ = header
+    ident, kind, machine, version, _, phoff, shoff, _, ehsize, phsize, phnum, shsize, shnum, _ = header
     if (ident[:7] != b"\x7fELF\x02\x01\x01" or (kind, machine, version) != (4, 62, 1)
-            or ehsize != ELF_HEADER.size or phsize != PROGRAM_HEADER.size
-            or not (0 < phnum < 0xffff) or phoff < ehsize):
+            or ehsize != ELF_HEADER.size or phsize != PROGRAM_HEADER.size or phoff < ehsize):
         raise ValueError("unsupported ELF core header")
-    programs = read_exact(fd, phoff, phnum * phsize, file_size)
+    notes_begin = phoff + phnum * phsize
+    if phnum == 0xffff:
+        if shoff < notes_begin or shsize != SECTION_HEADER.size or shnum != 1:
+            raise ValueError("invalid extended program header count")
+        section = SECTION_HEADER.unpack(read_exact(fd, shoff, shsize, file_size))
+        phnum = section[7]  # SHT_NULL sh_info contains the real phdr count.
+        notes_begin = shoff + shsize
+        if section[1] != 0 or phnum < 0xffff or shoff != phoff + phnum * phsize:
+            raise ValueError("invalid extended program header count")
+    if not (0 < phnum <= MAX_PROGRAM_HEADERS) or notes_begin > file_size:
+        raise ValueError("invalid or excessive program header count")
     budget = MAX_NOTE_BYTES
-    for program in PROGRAM_HEADER.iter_unpack(programs):
-        kind, _, offset, _, _, size, _, _ = program
-        if kind != PT_NOTE or size == 0:
-            continue
-        if offset < phoff + phnum * phsize or size > budget:
-            raise ValueError("invalid or oversized PT_NOTE")
-        budget -= size
-        segment = read_exact(fd, offset, size, file_size)
-        cursor = 0
-        while cursor < size:
-            if size - cursor < NOTE_HEADER.size:
-                raise ValueError("truncated ELF note")
-            namesz, descsz, kind = NOTE_HEADER.unpack_from(segment, cursor)
-            name = cursor + NOTE_HEADER.size
-            desc = name + ((namesz + 3) & ~3)
-            end = desc + ((descsz + 3) & ~3)
-            if end > size:
-                raise ValueError("truncated ELF note descriptor")
-            if namesz == 5 and segment[name:name + namesz] == b"CORE\0":
-                yield kind, segment[desc:desc + descsz]
-            cursor = end
+    for first in range(0, phnum, 4096):
+        programs = read_exact(fd, phoff + first * phsize, min(4096, phnum - first) * phsize, file_size)
+        for program in PROGRAM_HEADER.iter_unpack(programs):
+            kind, _, offset, _, _, size, _, _ = program
+            if kind != PT_NOTE or size == 0:
+                continue
+            if offset < notes_begin or size > budget:
+                raise ValueError("invalid or oversized PT_NOTE")
+            budget -= size
+            segment = read_exact(fd, offset, size, file_size)
+            cursor = 0
+            while cursor < size:
+                if size - cursor < NOTE_HEADER.size:
+                    raise ValueError("truncated ELF note")
+                namesz, descsz, kind = NOTE_HEADER.unpack_from(segment, cursor)
+                name = cursor + NOTE_HEADER.size
+                desc = name + ((namesz + 3) & ~3)
+                end = desc + ((descsz + 3) & ~3)
+                if end > size:
+                    raise ValueError("truncated ELF note descriptor")
+                if namesz == 5 and segment[name:name + namesz] == b"CORE\0":
+                    yield kind, segment[desc:desc + descsz]
+                cursor = end
 
 
 def file_mappings(desc):

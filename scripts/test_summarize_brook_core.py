@@ -56,6 +56,25 @@ class CoreMetadata(unittest.TestCase):
         self.assertEqual(threads[1]["instruction_file_offset"], "0x3010")
         self.assertEqual(threads[1]["orig_rax"], "0xca")
 
+    def test_brook_extended_program_count(self):
+        notes = thread(17, 0x2010)
+        ph_count = 0x10000
+        shoff = core.ELF_HEADER.size + ph_count * core.PROGRAM_HEADER.size
+        note_offset = shoff + core.SECTION_HEADER.size
+        ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+        header = core.ELF_HEADER.pack(ident, 4, 62, 1, 0, core.ELF_HEADER.size, shoff, 0,
+                                      core.ELF_HEADER.size, core.PROGRAM_HEADER.size, 0xffff,
+                                      core.SECTION_HEADER.size, 1, 0)
+        with tempfile.TemporaryFile() as file:
+            file.write(header)
+            file.write(core.PROGRAM_HEADER.pack(4, 0, note_offset, 0, 0, len(notes), 0, 4))
+            file.seek(shoff)
+            file.write(core.SECTION_HEADER.pack(0, 0, 0, 0, 0, 0, 0, ph_count, 0, 0))
+            file.write(notes)
+            file.flush()
+            result, = core.summarize(file.fileno(), file.tell())
+        self.assertEqual(result["tid"], 17)
+
     def test_overlapping_mappings_do_not_guess(self):
         result, = self.check_core(thread(17, 0x2100) + mappings(True))
         self.assertEqual(result["mapping"], "ambiguous")
