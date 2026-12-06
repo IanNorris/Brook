@@ -42,6 +42,7 @@ struct Operator {
 #if defined(BROOK_GENERIC_INSTALL)
 unsigned OperatorCount = 0;
 bool recoveryLogOnly = false;
+bool pairingBootIdentityReady = false;
 #else
 constexpr unsigned OperatorCount = (sizeof(BrookBridgeV3OperatorKeys) - 1) / 65;
 static_assert(OperatorCount <= 2 && (sizeof(BrookBridgeV3OperatorKeys) - 1) % 65 == 0);
@@ -77,6 +78,17 @@ bool Nonzero(const uint8_t* bytes, unsigned length)
     unsigned any = 0;
     for (unsigned i = 0; i < length; ++i) any |= bytes[i];
     return any != 0;
+}
+
+bool InitializeBootIdentity()
+{
+    uint8_t random[sizeof(bootId)]{};
+    if (!StrongRandomBytes(random, sizeof(random)) || !Nonzero(random, sizeof(random))) return false;
+    char epoch[33];
+    EncodeHex(epoch, random, sizeof(random));
+    if (!DebugEpochInitialize(epoch) || !DebugEpochMatches(epoch)) return false;
+    memcpy(bootId, random, sizeof(bootId));
+    return true;
 }
 
 bool ReadExact(int socket, void* destination, uint32_t bytes, uint64_t deadline)
@@ -294,7 +306,11 @@ static void InitializeGeneric(const uint8_t (*keys)[32], unsigned count, bool re
     memset(operators, 0, sizeof(operators));
     memset(bootId, 0, sizeof(bootId));
     policySha[0] = '\0';
-    if (!count) return;
+    // Keyless normal startup needs a boot ID before creating the local QR.
+    // A usable boot identity gives no operator permission and opens no socket.
+    const bool identityReady = (!recovery || count) && InitializeBootIdentity();
+    pairingBootIdentityReady = !recovery && identityReady;
+    if (!identityReady || !count) return;
     for (unsigned i = 0; i < count; ++i)
         if (!crypto_eddsa_public_key_is_valid(keys[i])) return;
 
@@ -309,6 +325,8 @@ static void InitializeGeneric(const uint8_t (*keys)[32], unsigned count, bool re
         canonicalKeys[i * 65 + 64] = '\n';
     }
     HashHex(policySha, reinterpret_cast<const uint8_t*>(canonicalKeys), OperatorCount * 65);
+    authAvailable = true;
+}
 #else
 void DebugBridgeV3Initialize()
 {
@@ -321,15 +339,18 @@ void DebugBridgeV3Initialize()
             entry.key[j] = static_cast<uint8_t>((HexDigit(hex[j * 2]) << 4) | HexDigit(hex[j * 2 + 1]));
         BrookBridgeV3OperatorId(entry.id, entry.key);
     }
-#endif
-    if (StrongRandomBytes(bootId, sizeof(bootId)) && Nonzero(bootId, sizeof(bootId))) {
-        char epoch[33];
-        EncodeHex(epoch, bootId, sizeof(bootId));
-        authAvailable = DebugEpochInitialize(epoch) && DebugEpochMatches(epoch) && OperatorCount;
-    }
+    authAvailable = InitializeBootIdentity() && OperatorCount;
 }
+#endif
 
 #if defined(BROOK_GENERIC_INSTALL)
+bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
+{
+    if (!pairingBootIdentityReady) return false;
+    memcpy(out, bootId, sizeof(bootId));
+    return true;
+}
+
 void DebugBridgeV3Initialize(const BootInstallPolicy* policy)
 {
     const bool valid = policy && BootInstallPolicyValid(*policy);

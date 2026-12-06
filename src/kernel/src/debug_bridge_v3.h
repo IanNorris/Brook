@@ -9,6 +9,8 @@ struct BootInstallPolicy;
 struct BootInstallRecoveryLog;
 void DebugBridgeV3Initialize(const BootInstallPolicy* policy);
 void DebugBridgeV3InitializeRecovery(const BootInstallRecoveryLog* policy);
+// Normal-boot identity for local pairing. It does not imply bridge admission.
+bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16]);
 #else
 void DebugBridgeV3Initialize();
 #endif
