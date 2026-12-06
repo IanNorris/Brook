@@ -400,14 +400,23 @@ int main(int argc,char** argv){
     if(!good||!valid_id(key))return 3;
 #endif
     int directory=directory_open(root);if(directory<0)return 4;
-    int listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0),client=-1,result=5;
+    int listener=-1,client=-1,result=5;
+#ifdef BROOK_BRIDGE_V3
+    if(BridgeV3PosixClaim(&transport,BrookBridgeV3Bulk)){result=10;goto done;}
+#endif
+    listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
     if(listener<0)goto done;
     int reuse=1;if(setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse)))goto done;
     struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons((uint16_t)port),.sin_addr={.s_addr=htonl(INADDR_ANY)}};
     if(bind(listener,(void*)&address,sizeof(address))||listen(listener,1))goto done;
     puts("HWBULK_LISTENING bulk_api=1");fflush(stdout);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    client=BridgeV3PosixAwaitConnection(&transport,listener,BridgeV3PosixDeadline(60000));
+    if(client<0){result=6;goto done;}
+#else
     struct pollfd wait={listener,POLLIN,0};if(poll(&wait,1,60000)<=0){result=6;goto done;}
     client=accept(listener,NULL,NULL);if(client<0){result=7;goto done;}
+#endif
 #ifdef BROOK_BRIDGE_V3
     static const char* operations[]={"put","get","getz","frame","framez","disk"};
     unsigned operation=0;

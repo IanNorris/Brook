@@ -104,10 +104,20 @@ int main(int argc,char **argv){
     fd=open(keypath,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return 3;
     ssize_t n=read(fd,key,33);close(fd);if(n!=32||!hex32(key))return 3;
 #endif
+#ifdef BROOK_BRIDGE_V3
+    if(BridgeV3PosixClaim(&transport,BrookBridgeV3Store))return 10;
+#endif
     fd=open(lock,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(fd<0)return 4;if(close(fd))return 4;
     bool modified=false;int result=5,dir=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),listener=-1,client=-1;
     if(dir>=0){listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener>=0){int reuse=1;setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(uint16_t(port));a.sin_addr.s_addr=htonl(INADDR_ANY);
-        if(!bind(listener,(sockaddr*)&a,sizeof(a))&&!listen(listener,1)){puts("HWSTORE_LISTENING store_api=1");fflush(stdout);pollfd p{listener,POLLIN,0};if(poll(&p,1,60000)>0&&(client=accept(listener,nullptr,nullptr))>=0){
+        if(!bind(listener,(sockaddr*)&a,sizeof(a))&&!listen(listener,1)){puts("HWSTORE_LISTENING store_api=1");fflush(stdout);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+        client=BridgeV3PosixAwaitConnection(&transport,listener,BridgeV3PosixDeadline(60000));
+#else
+        pollfd p{listener,POLLIN,0};
+        if(poll(&p,1,60000)>0)client=accept(listener,nullptr,nullptr);
+#endif
+        if(client>=0){
 #ifdef BROOK_BRIDGE_V3
         if(BridgeV3PosixAccept(&transport,client,BrookBridgeV3Store,1u<<1,argv[1],argv[2])) {
             fputs("HWSTORE_AUTH_REFUSED version=3\n",stderr);result=10;

@@ -530,17 +530,24 @@ int main(int argc, char** argv) {
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0) return 4;
     close(lock);
-    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), client = -1, result = 5;
+    int listener = -1, client = -1, result = 5;
+    if (BridgeV3PosixClaim(&transport, BrookBridgeV3Update)) { result = 10; goto out; }
+    listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int reuse = 1;
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(1235), .sin_addr = {.s_addr = htonl(INADDR_ANY)}};
     if (listener < 0 || setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) ||
         bind(listener, (struct sockaddr*)&address, sizeof(address)) || listen(listener, 1)) goto out;
     puts("HWUPDATE_LISTENING port=1235 boot_stick=1");
     fflush(stdout);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    client = BridgeV3PosixAwaitConnection(&transport, listener, BridgeV3PosixDeadline(60000));
+    if (client < 0) { result = 6; goto out; }
+#else
     struct pollfd wait = {listener, POLLIN, 0};
     if (poll(&wait, 1, 60000) <= 0) { result = 6; goto out; }
     client = accept(listener, NULL, NULL);
     if (client < 0) { result = 7; goto out; }
+#endif
     if (BridgeV3PosixAccept(&transport, client, BrookBridgeV3Update, 1u << STICK_OPERATION, argv[1], argv[2])) {
         fputs("HWRTXUP_AUTH_REFUSED version=3\n", stderr);
         result = 10; goto out;

@@ -641,13 +641,21 @@ int main(int argc,char** argv) {
 start_listener:
 #endif
     (void)require_third;
+#ifdef BROOK_BRIDGE_V3
+    if(BridgeV3PosixClaim(&transport,BrookBridgeV3Update)){result=10;goto done;}
+#endif
     listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener<0)goto done;
     int reuse=1;if(setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse)))goto done;
     struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons((uint16_t)port),.sin_addr={.s_addr=htonl(INADDR_ANY)}};
     if(bind(listener,(struct sockaddr*)&address,sizeof(address))||listen(listener,1))goto done;
     puts("HWUPDATE_LISTENING port=1235 maintenance_only=1");fflush(stdout);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    client=BridgeV3PosixAwaitConnection(&transport,listener,BridgeV3PosixDeadline(60000));
+    if(client<0){result=6;goto done;}
+#else
     struct pollfd wait={listener,POLLIN,0};if(poll(&wait,1,60000)<=0){result=6;goto done;}
     client=accept(listener,NULL,NULL);if(client<0){result=7;goto done;}
+#endif
 #ifdef BROOK_BRIDGE_V3
     if(BridgeV3PosixAccept(&transport,client,BrookBridgeV3Update,(1u<<1)|(1u<<2),argv[1],argv[2])) {
         fputs("HWUPDATE_AUTH_REFUSED version=3\n",stderr);result=10;goto done;

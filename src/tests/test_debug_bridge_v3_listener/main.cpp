@@ -5,6 +5,10 @@
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
 #include "update/debug_pairing_state.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "brook_debug_pairing_receiver.h"
+#include "process.h"
+#endif
 #endif
 #include "net.h"
 #include "update/bridge_v3.h"
@@ -69,7 +73,29 @@ bool RdrandU64(uint64_t* out)
     return true;
 }
 
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+namespace {
+brook::Process helper{};
+brook::Process* currentHelper = nullptr;
+}
+#endif
+
 namespace brook {
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+Process* ProcessCurrent() { return currentHelper; }
+uint64_t CopyFromUserBytes(void* out, uint64_t in, uint64_t n)
+{
+    if (!in) return 0;
+    std::memcpy(out, reinterpret_cast<const void*>(in), n);
+    return n;
+}
+uint64_t CopyToUserBytes(uint64_t out, const void* in, uint64_t n)
+{
+    if (!out) return 0;
+    std::memcpy(reinterpret_cast<void*>(out), in, n);
+    return n;
+}
+#endif
 uint64_t ApicTickCount(){return now;}
 extern "C" void SchedulerSleepMs(uint32_t ms){now+=ms;}
 int SockRecv(int,void* out,uint32_t len,bool)
@@ -363,9 +389,62 @@ int main()
         command.append(reinterpret_cast<const char*>(tag), sizeof(tag));
     }
     assert(Serve(command).size() > BrookBridgeV3DeviceServerBytes && pairedDispatches == 1);
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    helper.euid = 0;
+    helper.pid = helper.tgid = 123;
+    helper.incarnation = 7;
+    helper.debugJobId = 4;
+
+    auto broker = [](unsigned operation, uint64_t value, void* bytes, size_t size) {
+        return sys_brook_debug_pairing_receiver(operation, value, reinterpret_cast<uint64_t>(bytes), size, 0, 0);
+    };
+    BrookPairedReceiverLease readyLease{};
+    assert(broker(BROOK_PAIR_RECEIVER_CLAIM, BrookBridgeV3Update, &readyLease, sizeof(readyLease)) < 0);
+    currentHelper = &helper;
+    struct Arm { unsigned role; const char* path; };
+    const Arm arms[]{{BrookBridgeV3Update, "/nix/boot/HWUPSYS.ELF"},
+                     {BrookBridgeV3Bulk, "/nix/boot/HWBULKZ.ELF"},
+                     {BrookBridgeV3Store, "/nix/boot/HWSTORE.ELF"}};
+    for (const auto& arm : arms) {
+        std::strcpy(helper.exePath, arm.path);
+        assert(broker(BROOK_PAIR_RECEIVER_CLAIM, BrookBridgeV3Command, &readyLease, sizeof(readyLease)) < 0);
+        assert(!broker(BROOK_PAIR_RECEIVER_CLAIM, arm.role, &readyLease, sizeof(readyLease)));
+        assert(readyLease.suite == 2 && readyLease.protocol == arm.role && !DebugBridgeV3LocalCommandsDrained());
+        assert(!broker(BROOK_PAIR_RECEIVER_CURRENT, readyLease.generation, nullptr, 0));
+        assert(broker(BROOK_PAIR_RECEIVER_CURRENT, readyLease.generation + 1, nullptr, 0) < 0);
+        BrookPairedReceiverChallenge transcript{};
+        std::memcpy(transcript.boot, normalBoot, sizeof(transcript.boot));
+        std::memcpy(transcript.ephemeral, server.ephemeral, sizeof(transcript.ephemeral));
+        std::memcpy(transcript.nonce, server.nonce, sizeof(transcript.nonce));
+        BrookBridgeV3ClientHello receiverHello = hello;
+        receiverHello.protocol = arm.role;
+        receiverHello.operation = 1;
+        std::memcpy(receiverHello.boot_id, normalBoot, sizeof(receiverHello.boot_id));
+        BrookBridgeV3EncodePairedClient(transcript.client, &receiverHello);
+        assert(!broker(BROOK_PAIR_RECEIVER_CHALLENGE, readyLease.generation, &transcript, sizeof(transcript)));
+        assert(BrookBridgeV3VerifyDevice(&server, transcript.client, transcript.server, fingerprint));
+        assert(std::memcmp(transcript.operator_key, publicKey, sizeof(publicKey)) == 0);
+        transcript.client[16] ^= 1;
+        assert(broker(BROOK_PAIR_RECEIVER_CHALLENGE, readyLease.generation, &transcript, sizeof(transcript)) < 0);
+        const auto identity = helper.incarnation++;
+        assert(broker(BROOK_PAIR_RECEIVER_CURRENT, readyLease.generation, nullptr, 0) < 0);
+        helper.incarnation = identity;
+        DebugBridgeV3PairedReceiverExiting(&helper);
+        assert(DebugBridgeV3LocalCommandsDrained());
+    }
+    assert(!broker(BROOK_PAIR_RECEIVER_CLAIM, BrookBridgeV3Store, &readyLease, sizeof(readyLease)));
+#endif
     revokeBeforeCommand = true;
     assert(Serve(command).size() == BrookBridgeV3DeviceServerBytes + BrookBridgeV3HeaderBytes + BrookBridgeV3TagBytes);
-    assert(!revokeBeforeCommand && pairedDispatches == 1 && DebugBridgeV3LocalCommandsDrained());
+    assert(!revokeBeforeCommand && pairedDispatches == 1);
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    assert(!DebugBridgeV3LocalCommandsDrained());
+    assert(broker(BROOK_PAIR_RECEIVER_CURRENT, readyLease.generation, nullptr, 0) < 0);
+    assert(!DebugBridgeV3PublishLocalPairing(established));
+    DebugBridgeV3PairedReceiverExiting(&helper);
+    currentHelper = nullptr;
+#endif
+    assert(DebugBridgeV3LocalCommandsDrained());
     assert(!DebugBridgeV3Available() && Serve(command).empty());
     assert(Serve(Hello(true)).empty());
 

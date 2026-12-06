@@ -8,6 +8,11 @@
 #include "debug_bridge_v3_keys.h"
 #endif
 #include "debug_bridge_v3_policy.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "../../shared/brook_debug_pairing_receiver.h"
+#include "process.h"
+#include "user_copy.h"
+#endif
 
 #include "apic.h"
 #include "build_info.h"
@@ -60,6 +65,19 @@ IrqSpinLock commandPolicyLock{};
 bool localOverride = false;
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
 bool missingLocalPolicy = false;
+
+struct ReceiverLease {
+    uint64_t generation, incarnation;
+    uint16_t pid;
+    uint8_t protocol, suite;
+};
+ReceiverLease receivers[4]{};
+
+bool ReceiversDrained()
+{
+    for (const auto& lease : receivers) if (lease.incarnation) return false;
+    return true;
+}
 #endif
 Operator localOperators[debug_pairing::StoreOperators]{};
 unsigned localCount = 0;
@@ -456,6 +474,119 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
 }
 
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+namespace {
+
+bool ReceiverPathAllows(const Process& child, unsigned protocol)
+{
+    const char* path = child.exePath;
+    constexpr char boot[] = "/boot/", installed[] = "/nix/boot/";
+    if (!strncmp(path, boot, sizeof(boot) - 1)) path += sizeof(boot) - 1;
+    else if (!strncmp(path, installed, sizeof(installed) - 1)) path += sizeof(installed) - 1;
+    else return false;
+    switch (protocol) {
+        case BrookBridgeV3Update:
+            return !strcmp(path, "HWUPDATE.ELF") || !strcmp(path, "HWUPSYS.ELF") || !strcmp(path, "HWRTXUP.ELF");
+        case BrookBridgeV3Bulk:
+            return !strcmp(path, "HWBULK.ELF") || !strcmp(path, "HWBULKZ.ELF");
+        case BrookBridgeV3Store:
+            return !strcmp(path, "HWSTORE.ELF");
+        default:
+            return false;
+    }
+}
+
+ReceiverLease* FindReceiver(const Process& proc)
+{
+    for (auto& lease : receivers)
+        if (lease.incarnation == proc.incarnation && lease.pid == proc.pid) return &lease;
+    return nullptr;
+}
+
+bool CurrentReceiver(const ReceiverLease* lease, uint64_t generation)
+{
+    return lease && lease->generation == generation && generation == commandGeneration &&
+        lease->suite == CurrentSuite();
+}
+
+}
+
+void DebugBridgeV3PairedReceiverExiting(const Process* child)
+{
+    if (!child || !child->debugJobId) return;
+    PolicyLock lock;
+    if (auto* lease = FindReceiver(*child)) *lease = {};
+}
+
+int64_t sys_brook_debug_pairing_receiver(uint64_t operation, uint64_t value, uint64_t user,
+                                         uint64_t size, uint64_t, uint64_t)
+{
+    const auto* proc = ProcessCurrent();
+    if (!proc || proc->euid || proc->userNamespace || !proc->debugJobId || proc->pid != proc->tgid ||
+        recoveryLogOnly || !pairingBootIdentityReady) return -13;
+    if (operation == BROOK_PAIR_RECEIVER_CLAIM && size == sizeof(BrookPairedReceiverLease)) {
+        if (value > BrookBridgeV3Store || !ReceiverPathAllows(*proc, value)) return -13;
+        BrookPairedReceiverLease reply{};
+        {
+            PolicyLock lock;
+            const unsigned suite = CurrentSuite();
+            if (!suite || commandGeneration == ~uint64_t{0} || FindReceiver(*proc)) return -13;
+            for (auto& lease : receivers) {
+                if (lease.incarnation) continue;
+                lease = {commandGeneration, proc->incarnation, proc->pid, uint8_t(value), uint8_t(suite)};
+                reply.generation = lease.generation;
+                reply.protocol = lease.protocol;
+                reply.suite = lease.suite;
+                break;
+            }
+        }
+        if (!reply.generation) return -16;
+        if (CopyToUser(user, &reply, sizeof(reply))) return 0;
+        DebugBridgeV3PairedReceiverExiting(proc);
+        return -14;
+    }
+    if (operation == BROOK_PAIR_RECEIVER_CURRENT && !user && !size) {
+        PolicyLock lock;
+        return CurrentReceiver(FindReceiver(*proc), value) ? 0 : -13;
+    }
+    if (operation != BROOK_PAIR_RECEIVER_CHALLENGE || size != sizeof(BrookPairedReceiverChallenge)) return -22;
+
+    BrookPairedReceiverChallenge exchange{};
+    if (!CopyFromUser(&exchange, user, sizeof(exchange))) return -14;
+    BrookBridgeV3ClientHello client{};
+    if (!BrookBridgeV3DecodePairedClient(&client, exchange.client) ||
+        !BrookUpdateEqual(client.boot_id, bootId, sizeof(bootId)) ||
+        !BrookUpdateEqual(exchange.boot, bootId, sizeof(bootId)) ||
+        !Nonzero(exchange.nonce, sizeof(exchange.nonce)) ||
+        !Nonzero(exchange.ephemeral, sizeof(exchange.ephemeral))) return -13;
+
+    EphemeralKey deviceSeed;
+    bool known = false;
+    {
+        PolicyLock lock;
+        const auto* lease = FindReceiver(*proc);
+        if (!CurrentReceiver(lease, value) || lease->suite != BrookBridgeV3DeviceIdentitySuite ||
+            lease->protocol != client.protocol) return -13;
+        for (unsigned i = 0; i < localCount; ++i) {
+            if (!BrookUpdateEqual(localOperators[i].id, client.operator_id, sizeof(client.operator_id))) continue;
+            memcpy(exchange.operator_key, localOperators[i].key, sizeof(exchange.operator_key));
+            memcpy(deviceSeed.bytes, localDeviceSeed, sizeof(deviceSeed.bytes));
+            known = true;
+            break;
+        }
+    }
+    if (!known) return -13;
+    BrookBridgeV3ServerHello hello{};
+    memcpy(hello.boot_id, exchange.boot, sizeof(hello.boot_id));
+    memcpy(hello.nonce, exchange.nonce, sizeof(hello.nonce));
+    memcpy(hello.ephemeral, exchange.ephemeral, sizeof(hello.ephemeral));
+    if (!BrookBridgeV3ProveDevice(exchange.server, &hello, exchange.client, deviceSeed.bytes)) return -13;
+    {
+        PolicyLock lock;
+        if (!CurrentReceiver(FindReceiver(*proc), value)) return -13;
+    }
+    return CopyToUser(user, &exchange, sizeof(exchange)) ? 0 : -14;
+}
+
 bool DebugBridgeV3HasMeasuredLegacyPairingPolicy()
 {
     return pairingBootIdentityReady && authAvailable;
@@ -485,6 +616,9 @@ void DebugBridgeV3RevokeLocalPairing()
 bool DebugBridgeV3LocalCommandsDrained()
 {
     PolicyLock lock;
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    if (!ReceiversDrained()) return false;
+#endif
     return activeCommands == 0;
 }
 
@@ -498,6 +632,9 @@ bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state)
         BrookBridgeV3OperatorId(approved[i].id, approved[i].key);
     }
     PolicyLock lock;
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    if (!ReceiversDrained()) return false;
+#endif
     if (activeCommands || commandGeneration == ~uint64_t{0}) return false;
     localOverride = true;
     localCount = state.enabled ? state.count : 0;

@@ -5,6 +5,8 @@
 #include "../../shared/brook_debug_pairing_ui.h"
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
 #include "../../shared/brook_debug_pairing_worker.h"
+#include "../../shared/brook_debug_pairing_receiver.h"
+#include "debug_bridge_v3.h"
 #include "debug_pairing_worker.h"
 #endif
 #include "shell_service.h"
@@ -658,6 +660,7 @@ void SyscallTableInit()
     g_syscallTable[BROOK_SYS_DEBUG_PAIRING_UI] = sys_brook_debug_pairing_ui;
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
     g_syscallTable[BROOK_SYS_DEBUG_PAIRING_WORKER] = sys_brook_debug_pairing_worker;
+    g_syscallTable[BROOK_SYS_DEBUG_PAIRING_RECEIVER] = sys_brook_debug_pairing_receiver;
 #endif
     g_syscallTable[0xB40]                = sys_brook_pageable_memory;
     g_syscallTable[BROOK_SYS_WM_APPEARANCE] = sys_brook_wm_appearance;

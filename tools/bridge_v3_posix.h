@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #include "../src/shared/update/bridge_v3.h"
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+#include "../src/shared/brook_debug_pairing_receiver.h"
+#endif
 #include "../src/shared/update/payload.h"
 #include "../src/third_party/monocypher/monocypher.h"
 
@@ -28,7 +31,35 @@ typedef struct {
     BrookBridgeV3Stream input, output;
     uint8_t *plain, *cipher;
     uint32_t offset, length;
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    struct BrookPairedReceiverLease lease;
+#endif
 } BridgeV3Posix;
+
+static inline int BridgeV3PosixCurrent(const BridgeV3Posix *session) {
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    return session->lease.generation &&
+        !syscall(BROOK_SYS_DEBUG_PAIRING_RECEIVER, BROOK_PAIR_RECEIVER_CURRENT,
+                 session->lease.generation, NULL, 0UL, 0, 0);
+#else
+    (void)session;
+    return 1;
+#endif
+}
+
+static inline int BridgeV3PosixClaim(BridgeV3Posix *session, unsigned protocol) {
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    if (syscall(BROOK_SYS_DEBUG_PAIRING_RECEIVER, BROOK_PAIR_RECEIVER_CLAIM,
+                (uint64_t)protocol, &session->lease, sizeof(session->lease), 0, 0) ||
+        session->lease.protocol != protocol || !session->lease.generation ||
+        (session->lease.suite != BrookBridgeV3OperatorSuite &&
+         session->lease.suite != BrookBridgeV3DeviceIdentitySuite)) return -1;
+#else
+    (void)session;
+    (void)protocol;
+#endif
+    return 0;
+}
 
 static inline uint64_t BridgeV3PosixNow(void) {
     struct timespec time;
@@ -41,20 +72,25 @@ static inline uint64_t BridgeV3PosixDeadline(uint64_t millis) {
     return now > UINT64_MAX - millis ? 0 : now + millis;
 }
 
-static inline int BridgeV3PosixExact(int fd, void *incoming, const void *outgoing,
+static inline int BridgeV3PosixExact(const BridgeV3Posix *session, int fd, void *incoming, const void *outgoing,
                                      size_t length, uint64_t deadline) {
     uint8_t *in = (uint8_t *)incoming;
     const uint8_t *out = (const uint8_t *)outgoing;
     while (length) {
         const uint64_t now = BridgeV3PosixNow();
-        if (now >= deadline) return -1;
+        if (now >= deadline || !BridgeV3PosixCurrent(session)) return -1;
         const uint64_t left = deadline - now;
         struct pollfd wait = {fd, (short)(out ? POLLOUT : POLLIN), 0};
-        const int result = poll(&wait, 1, left > 60000 ? 60000 : (int)left);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+        const int max_poll = 250;
+#else
+        const int max_poll = 60000;
+#endif
+        const int result = poll(&wait, 1, left > (uint64_t)max_poll ? max_poll : (int)left);
         if (result < 0 && errno == EINTR) continue;
         if (result < 0) return -1;
         if (!result) continue;
-        if (BridgeV3PosixNow() >= deadline) return -1;
+        if (BridgeV3PosixNow() >= deadline || !BridgeV3PosixCurrent(session)) return -1;
         const ssize_t n = out ? send(fd, out, length, MSG_DONTWAIT | MSG_NOSIGNAL) :
                                 recv(fd, in, length, MSG_DONTWAIT);
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
@@ -64,6 +100,25 @@ static inline int BridgeV3PosixExact(int fd, void *incoming, const void *outgoin
         length -= (size_t)n;
     }
     return 0;
+}
+
+static inline int BridgeV3PosixAwaitConnection(const BridgeV3Posix *session, int listener,
+                                               uint64_t deadline) {
+    for (;;) {
+        const uint64_t now = BridgeV3PosixNow();
+        if (now >= deadline || !BridgeV3PosixCurrent(session)) return -1;
+        struct pollfd wait = {listener, POLLIN, 0};
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+        const uint64_t window = 250;
+#else
+        const uint64_t window = 60000;
+#endif
+        const int next = poll(&wait, 1, (int)((deadline - now < window) ? deadline - now : window));
+        if (next < 0 && errno == EINTR) continue;
+        if (!next) continue;
+        return next > 0 && (wait.revents & POLLIN) && BridgeV3PosixCurrent(session) ?
+            accept(listener, NULL, NULL) : -1;
+    }
 }
 
 static inline int BridgeV3PosixHex(const char *text, uint8_t *result, size_t size) {
@@ -142,9 +197,9 @@ static inline int BridgeV3PosixWriteRecord(BridgeV3Posix *session, uint8_t type,
                                           const uint8_t *data, uint32_t length, uint64_t deadline) {
     uint8_t header[BrookBridgeV3HeaderBytes], tag[BrookBridgeV3TagBytes];
     if (session->failed || !BrookBridgeV3Seal(&session->output, header, session->cipher, tag, type, data, length) ||
-        BridgeV3PosixExact(session->fd, NULL, header, sizeof(header), deadline) ||
-        BridgeV3PosixExact(session->fd, NULL, session->cipher, length, deadline) ||
-        BridgeV3PosixExact(session->fd, NULL, tag, sizeof(tag), deadline)) {
+        BridgeV3PosixExact(session, session->fd, NULL, header, sizeof(header), deadline) ||
+        BridgeV3PosixExact(session, session->fd, NULL, session->cipher, length, deadline) ||
+        BridgeV3PosixExact(session, session->fd, NULL, tag, sizeof(tag), deadline)) {
         session->failed = 1;
         return -1;
     }
@@ -154,7 +209,7 @@ static inline int BridgeV3PosixWriteRecord(BridgeV3Posix *session, uint8_t type,
 static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t protocol,
                                       uint32_t operations, const char *boot, const char *transaction) {
     const uint64_t deadline = BridgeV3PosixDeadline(4000);
-    uint8_t wire[BrookBridgeV3ClientBytes], answer[BrookBridgeV3ServerBytes];
+    uint8_t wire[BrookBridgeV3ClientBytes], answer[BrookBridgeV3DeviceServerBytes];
     uint8_t proof[BrookBridgeV3ProofBytes], public_key[32], random[64] = {0};
     uint8_t boot_id[16], transaction_id[16];
     BrookBridgeV3ClientHello client;
@@ -162,18 +217,22 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
     session->fd = fd;
     if (!BridgeV3PosixHex(boot, boot_id, sizeof(boot_id)) ||
         !BridgeV3PosixHex(transaction, transaction_id, sizeof(transaction_id)) ||
-        BridgeV3PosixExact(fd, wire, NULL, sizeof(wire), deadline)) return -1;
-    // This receiver does not yet own a revocable paired-policy grant.
-    // Its legacy allowlist must never admit a paired suite-2 request.
-    if (BrookBridgeV3DecodePairedClient(&client, wire)) {
+        BridgeV3PosixExact(session, fd, wire, NULL, sizeof(wire), deadline)) return -1;
+    const int paired = BrookBridgeV3DecodePairedClient(&client, wire);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    if (session->lease.protocol != protocol ||
+        (session->lease.suite == BrookBridgeV3DeviceIdentitySuite) != paired) return -1;
+#else
+    if (paired) {
         fputs("BRIDGE_V3_PAIRED_UNSUPPORTED\n", stderr);
         return -1;
     }
-    if (!BrookBridgeV3DecodeClient(&client, wire) || client.protocol != protocol ||
+#endif
+    if ((!paired && !BrookBridgeV3DecodeClient(&client, wire)) || client.protocol != protocol ||
         client.operation > 31 || !(operations & (1u << client.operation)) ||
         !BrookUpdateEqual(client.boot_id, boot_id, sizeof(boot_id)) ||
         !BrookUpdateEqual(client.transaction_id, transaction_id, sizeof(transaction_id))) return -1;
-    const int policy = BridgeV3PosixFindKey(client.operator_id, public_key);
+    const int policy = paired ? 1 : BridgeV3PosixFindKey(client.operator_id, public_key);
     if (policy < 0) fputs("BRIDGE_V3_POLICY_REFUSED\n", stderr);
     if (policy <= 0 || !BridgeV3PosixEntropy(random)) {
         crypto_wipe(random, sizeof(random));
@@ -187,12 +246,36 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
     memcpy(server.boot_id, boot_id, sizeof(boot_id));
     memcpy(server.nonce, random, sizeof(server.nonce));
     crypto_x25519_public_key(server.ephemeral, random + 32);
+    size_t answer_bytes = BrookBridgeV3ServerBytes;
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    if (paired) {
+        struct BrookPairedReceiverChallenge request;
+        memset(&request, 0, sizeof(request));
+        memcpy(request.client, wire, sizeof(wire));
+        memcpy(request.boot, server.boot_id, sizeof(request.boot));
+        memcpy(request.nonce, server.nonce, sizeof(request.nonce));
+        memcpy(request.ephemeral, server.ephemeral, sizeof(request.ephemeral));
+        if (syscall(BROOK_SYS_DEBUG_PAIRING_RECEIVER, BROOK_PAIR_RECEIVER_CHALLENGE,
+                    session->lease.generation, &request, sizeof(request), 0, 0)) {
+            crypto_wipe(random, sizeof(random));
+            return -1;
+        }
+        memcpy(answer, request.server, sizeof(answer));
+        memcpy(public_key, request.operator_key, sizeof(public_key));
+        answer_bytes = sizeof(answer);
+    } else
+#endif
     BrookBridgeV3EncodeServer(answer, &server);
-    const int verified =
-        !BridgeV3PosixExact(fd, NULL, answer, sizeof(answer), deadline) &&
-        !BridgeV3PosixExact(fd, proof, NULL, sizeof(proof), deadline) &&
-        BrookBridgeV3Verify(proof, public_key, wire, answer) &&
-        BrookBridgeV3Start(&session->input, &session->output, random + 32, client.ephemeral, wire, answer, proof);
+    int verified = !BridgeV3PosixExact(session, fd, NULL, answer, answer_bytes, deadline) &&
+        !BridgeV3PosixExact(session, fd, proof, NULL, sizeof(proof), deadline);
+    if (verified && paired)
+        verified = BrookBridgeV3VerifyPaired(proof, public_key, wire, answer) &&
+            BrookBridgeV3StartPaired(&session->input, &session->output, random + 32,
+                                    client.ephemeral, wire, answer, proof);
+    else if (verified)
+        verified = BrookBridgeV3Verify(proof, public_key, wire, answer) &&
+            BrookBridgeV3Start(&session->input, &session->output, random + 32,
+                              client.ephemeral, wire, answer, proof);
     crypto_wipe(random, sizeof(random));
     if (!verified) return -1;
     session->plain = (uint8_t *)malloc(BrookBridgeV3MaxRecord);
@@ -208,10 +291,10 @@ static inline int BridgeV3PosixNext(BridgeV3Posix *session, uint64_t deadline) {
     uint8_t header[BrookBridgeV3HeaderBytes], tag[BrookBridgeV3TagBytes];
     uint32_t length;
     if (!session->ready || session->failed || session->peer_end ||
-        BridgeV3PosixExact(session->fd, header, NULL, sizeof(header), deadline) ||
+        BridgeV3PosixExact(session, session->fd, header, NULL, sizeof(header), deadline) ||
         !BrookBridgeV3RecordSize(&session->input, header, &length) ||
-        BridgeV3PosixExact(session->fd, session->cipher, NULL, length, deadline) ||
-        BridgeV3PosixExact(session->fd, tag, NULL, sizeof(tag), deadline) ||
+        BridgeV3PosixExact(session, session->fd, session->cipher, NULL, length, deadline) ||
+        BridgeV3PosixExact(session, session->fd, tag, NULL, sizeof(tag), deadline) ||
         !BrookBridgeV3Open(&session->input, session->plain, header, session->cipher, length, tag)) {
         session->failed = 1;
         return -1;
@@ -226,6 +309,7 @@ static inline int BridgeV3PosixRead(BridgeV3Posix *session, void *data, size_t l
                                     uint64_t deadline) {
     uint8_t *out = (uint8_t *)data;
     const size_t requested = length;
+    if (!BridgeV3PosixCurrent(session)) return -1;
     while (length) {
         if (session->offset == session->length) {
             const int next = BridgeV3PosixNext(session, deadline);
@@ -261,7 +345,7 @@ static inline int BridgeV3PosixWrite(BridgeV3Posix *session, const void *data, s
 static inline int BridgeV3PosixRequireEnd(BridgeV3Posix *session, uint64_t deadline) {
     if (session->failed || session->offset != session->length ||
         (!session->peer_end && BridgeV3PosixNext(session, deadline) != 0)) return -1;
-    return session->peer_end ? 0 : -1;
+    return session->peer_end && BridgeV3PosixCurrent(session) ? 0 : -1;
 }
 
 static inline int BridgeV3PosixReplyEnd(BridgeV3Posix *session, uint64_t deadline) {

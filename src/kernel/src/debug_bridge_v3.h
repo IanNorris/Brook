@@ -11,6 +11,10 @@ namespace debug_pairing { struct StoreState; }
 // Internal controller entry points. No syscall or remote input reaches these
 // without ownership checks from the local pairing worker adapter.
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+struct Process;
+void DebugBridgeV3PairedReceiverExiting(const Process* child);
+int64_t sys_brook_debug_pairing_receiver(uint64_t operation, uint64_t value, uint64_t user,
+                                         uint64_t size, uint64_t, uint64_t);
 bool DebugBridgeV3HasMeasuredLegacyPairingPolicy();
 bool DebugBridgeV3ResumeMeasuredLegacyPairingPolicy();
 #endif
