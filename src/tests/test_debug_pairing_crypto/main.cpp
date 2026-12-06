@@ -1,4 +1,5 @@
 #include "debug_pairing_crypto.h"
+#include "debug_pairing_transport.h"
 #include "debug_pairing_controller.h"
 #include "debug_pairing_session.h"
 #include <cassert>
@@ -125,6 +126,35 @@ struct ControllerFixture {
     static void Revoke(void* self) { ++Get(self).revocations; }
 };
 
+struct FragmentIo {
+    const uint8_t* input = nullptr;
+    size_t length = 0;
+    uint8_t sent[S1Bytes + S2Bytes]{};
+    size_t written = 0;
+
+    static int Receive(uint8_t* out, size_t max, void* arg)
+    {
+        auto& io = *static_cast<FragmentIo*>(arg);
+        size_t size = max < io.length ? max : io.length;
+        if (size > 13) size = 13;
+        if (!size) return 0;
+        std::memcpy(out, io.input, size);
+        io.input += size;
+        io.length -= size;
+        return int(size);
+    }
+
+    static int Send(const uint8_t* data, size_t length, void* arg)
+    {
+        auto& io = *static_cast<FragmentIo*>(arg);
+        if (length > 11) length = 11;
+        assert(length <= sizeof(io.sent) - io.written);
+        std::memcpy(io.sent + io.written, data, length);
+        io.written += length;
+        return int(length);
+    }
+};
+
 static void TestController(const uint8_t (&clientTemplate)[C1Bytes], const uint8_t (&operatorSeed)[32])
 {
     using Action = PairingController::Action;
@@ -157,19 +187,43 @@ static void TestController(const uint8_t (&clientTemplate)[C1Bytes], const uint8
     PairingSecrets secrets;
     uint8_t shared[64], confirm[C2Bytes], result[S2Bytes];
     assert(clientPake.Begin(PakeRole::Client, code, client + SpakeOffset));
-    assert(guest.Begin(client, server));
+    using Status = PairingTransport::Status;
+    FragmentIo io{client, sizeof(client) - 1};
+    PairingTransport connection(guest, ControllerFixture::Clock, &fixture,
+                                FragmentIo::Receive, FragmentIo::Send, &io);
+    for (unsigned i = 0; i < 40; ++i) assert(connection.Step() == Status::Waiting);
+    assert(io.written == 0 && fixture.writes == 1);
+    io.length = 1;
+    for (unsigned i = 0; i < 40; ++i) assert(connection.Step() == Status::Waiting);
+    assert(io.written == sizeof(server));
+    std::memcpy(server, io.sent, sizeof(server));
     assert(clientPake.Finish(server + SpakeOffset, shared));
     assert(VerifyPairingDevice(client, server, shared, secrets));
     assert(ProvePairingOperator(client, confirm, operatorSeed, secrets));
-    assert(guest.Complete(confirm, result) && VerifyPairingCommitted(confirm, result, secrets));
+    io.input = confirm;
+    io.length = sizeof(confirm) - 1;
+    for (unsigned i = 0; i < 20; ++i) assert(connection.Step() == Status::Waiting);
+    assert(io.written == sizeof(server) && fixture.writes == 1);
+    io.length = 1;
+    Status status = Status::Waiting;
+    for (unsigned i = 0; i < 20 && status == Status::Waiting; ++i) status = connection.Step();
+    assert(status == Status::Committed && io.written == sizeof(io.sent));
+    std::memcpy(result, io.sent + sizeof(server), sizeof(result));
+    assert(VerifyPairingCommitted(confirm, result, secrets));
     assert(guest.OperatorCount() == 1 && fixture.saved.count == 1);
     assert(!guest.ReadLocalCode(code, expires) && !Nonzero(code, sizeof(code)));
 
     PairingController reboot(backend, true, PolicyRead::Valid, false, fixture.saved);
     assert(reboot.Enabled() && reboot.OperatorCount() == 1 && reboot.SetEndpoint(endpoint));
     assert(reboot.ApplyLocal(Action::ShowCode, reboot.Generation()));
+    FragmentIo delayed{client, sizeof(client)};
+    PairingTransport stale(reboot, ControllerFixture::Clock, &fixture,
+                           FragmentIo::Receive, FragmentIo::Send, &delayed);
+    for (unsigned i = 0; i < 20; ++i) assert(stale.Step() == Status::Waiting);
     ++endpoint.address[3];
     assert(reboot.SetEndpoint(endpoint) && !reboot.ReadLocalCode(code, expires));
+    const size_t sentBefore = delayed.written;
+    assert(stale.Step() == Status::Close && delayed.written == sentBefore);
     assert(reboot.ApplyLocal(Action::Remove, reboot.Generation()));
     assert(fixture.revocations == 1 && reboot.OperatorCount() == 0 && !fixture.saved.originBytes);
     fixture.failWrite = true;

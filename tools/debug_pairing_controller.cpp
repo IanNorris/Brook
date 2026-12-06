@@ -22,24 +22,35 @@ PairingController::PairingController(const Backend& backend, bool checkedMount, 
 
 PairingController::~PairingController()
 {
-    Abandon();
+    DropAttempt();
     ClearCode();
     OPENSSL_cleanse(&record_, sizeof(record_));
 }
 
 void PairingController::ClearCode() { OPENSSL_cleanse(code_, sizeof(code_)); }
 
-void PairingController::Abandon()
+void PairingController::DropAttempt()
 {
     if (!session_) return;
     session_->~PairingSession();
     session_ = nullptr;
+    sessionOwner_ = nullptr;
     OPENSSL_cleanse(active_, sizeof(active_));
+}
+
+bool PairingController::HasAttempt(const void* owner) const
+{
+    return session_ && sessionOwner_ == owner && window_.State() == CodeState::InProgress;
+}
+
+void PairingController::Abandon(const void* owner)
+{
+    if (sessionOwner_ == owner) DropAttempt();
 }
 
 bool PairingController::CloseCode()
 {
-    Abandon();
+    DropAttempt();
     if (!window_.Close()) return false;
     ClearCode();
     return true;
@@ -65,7 +76,7 @@ void PairingController::Tick()
 {
     if (!available_) return;
     window_.Tick(Now());
-    if (window_.State() != CodeState::InProgress) Abandon();
+    if (window_.State() != CodeState::InProgress) DropAttempt();
     if (window_.State() == CodeState::Absent) ClearCode();
 }
 
@@ -167,15 +178,17 @@ bool PairingController::ReadLocalCode(uint8_t (&code)[wire::CodeBytes], uint64_t
     return true;
 }
 
-bool PairingController::Begin(const uint8_t (&client)[wire::C1Bytes], uint8_t (&server)[wire::S1Bytes])
+bool PairingController::Begin(const uint8_t (&client)[wire::C1Bytes], uint8_t (&server)[wire::S1Bytes],
+                              const void* owner)
 {
     Tick();
     std::memset(server, 0, sizeof(server));
     if (!available_ || !enabled_ || record_.count == StoreOperators || session_ ||
         !window_.PairingListenerAllowed(Now())) return false;
     session_ = new (active_) PairingSession(window_, backend_.clock, backend_.context);
+    sessionOwner_ = owner;
     if (session_->Begin(client, code_, record_.deviceSeed, endpoint_, server)) return true;
-    Abandon();
+    DropAttempt();
     return false;
 }
 
@@ -197,17 +210,18 @@ bool PairingController::Enroll(const uint8_t* key, const uint8_t* origin, size_t
     return ok;
 }
 
-bool PairingController::Complete(const uint8_t (&confirm)[wire::C2Bytes], uint8_t (&result)[wire::S2Bytes])
+bool PairingController::Complete(const uint8_t (&confirm)[wire::C2Bytes], uint8_t (&result)[wire::S2Bytes],
+                                 const void* owner)
 {
     std::memset(result, 0, sizeof(result));
     Tick();
-    if (!session_ || generation_ == MaxMonotonicValue) return false;
+    if (!session_ || sessionOwner_ != owner || generation_ == MaxMonotonicValue) return false;
     const bool ok = session_->Complete(confirm, result, Enroll, this);
     if (window_.State() == CodeState::Absent) {
         ClearCode();
         ++generation_;
     }
-    Abandon();
+    DropAttempt();
     return ok;
 }
 

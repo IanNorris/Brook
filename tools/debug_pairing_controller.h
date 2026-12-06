@@ -37,9 +37,11 @@ public:
     bool ApplyLocal(Action action, uint64_t generation, unsigned index = 0);
     bool ReadLocalCode(uint8_t (&code)[wire::CodeBytes], uint64_t& expires);
     bool Begin(const uint8_t (&client)[wire::C1Bytes],
-               uint8_t (&server)[wire::S1Bytes]);
-    bool Complete(const uint8_t (&confirm)[wire::C2Bytes], uint8_t (&result)[wire::S2Bytes]);
-    void Abandon();
+               uint8_t (&server)[wire::S1Bytes], const void* owner = nullptr);
+    bool Complete(const uint8_t (&confirm)[wire::C2Bytes], uint8_t (&result)[wire::S2Bytes],
+                  const void* owner = nullptr);
+    bool HasAttempt(const void* owner) const;
+    void Abandon(const void* owner);
 
 private:
     static bool Enroll(const uint8_t* key, const uint8_t* origin, size_t length, void* self);
@@ -48,6 +50,7 @@ private:
     bool Store(const StoreState& next);
     bool Remove(unsigned index);
     void ClearCode();
+    void DropAttempt();
     void Revoke();
     uint64_t Now() const { return backend_.clock(backend_.context); }
 
@@ -61,6 +64,7 @@ private:
     uint8_t code_[wire::CodeBytes]{};
     alignas(PairingSession) unsigned char active_[sizeof(PairingSession)]{};
     PairingSession* session_ = nullptr;
+    const void* sessionOwner_ = nullptr;
 };
 
 } // namespace brook::debug_pairing
