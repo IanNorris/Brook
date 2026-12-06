@@ -9,6 +9,7 @@ namespace brook {
 // private pinned raster resident until Released() becomes true. Runtime
 // creation and attachment are separate from this presentation path.
 class RtxPairingNvLease {
+    friend class RtxPairingRaster;
     enum class Phase { Idle, Opaque, Cleaning };
     Phase phase_=Phase::Idle, submitted_=Phase::Idle;
     nvdisp::PairingCleanRaster frame_{}, cleanFront_{};
@@ -17,7 +18,9 @@ class RtxPairingNvLease {
     uint32_t stride_=0;
     NvCeRect rect_{};
 
-public:
+#if defined(BROOK_RTX_PAIRING_INERT_TEST)
+public: // Synthetic backing in the NV driver host fixture.
+#endif
     bool Begin(const nvdisp::PairingCleanRaster& frame,uint64_t physical,
                uint64_t bytes,uint32_t stride,NvCeRect rect) {
         if(phase_!=Phase::Idle || !frame.owner || !frame.generation || !frame.scene ||
@@ -30,6 +33,11 @@ public:
         phase_=Phase::Opaque;
         return true;
     }
+
+public:
+    RtxPairingNvLease()=default;
+    RtxPairingNvLease(const RtxPairingNvLease&)=delete;
+    RtxPairingNvLease& operator=(const RtxPairingNvLease&)=delete;
 
     bool Dismiss(uint64_t generation,uint64_t cleanScene) {
         if(phase_!=Phase::Opaque || frame_.generation!=generation || cleanScene<=frame_.scene)

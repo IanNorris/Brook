@@ -206,7 +206,7 @@ target_compile_options(test_nv_disp_rm PRIVATE "-iquote${BROOK_ROOT}/src/kernel/
 add_host_test(test_xhci_dma_reserve)
 target_compile_options(test_xhci_dma_reserve PRIVATE "-iquote${BROOK_ROOT}/src/drivers/xhci")
 add_host_test(test_nv_disp_driver)
-target_compile_definitions(test_nv_disp_driver PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
+target_compile_definitions(test_nv_disp_driver PRIVATE BROOK_RTX_PAIRING_RUNTIME=1 BROOK_RTX_PAIRING_INERT_TEST=1)
 target_compile_options(test_nv_disp_driver PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 # NVIDIA GSP-RM M0 (src/kernel/src/nv_gsp). The real 570.144 blobs and the
 # VBIOS dump are NVIDIA-licensed and stay outside the repo: point these at
@@ -376,7 +376,12 @@ target_link_options(test_rtx_pairing_panic_packet PRIVATE -Wl,--gc-sections)
 add_host_test(test_rtx_pairing_capture_fence)
 target_compile_definitions(test_rtx_pairing_capture_fence PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_capture_fence PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-add_host_test(test_rtx_pairing_process "${BROOK_ROOT}/src/kernel/src/rtx_pairing_process.cpp")
+add_host_test(test_rtx_pairing_raster "${BROOK_ROOT}/src/kernel/src/rtx_pairing_raster.cpp")
+target_compile_definitions(test_rtx_pairing_raster PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
+target_compile_options(test_rtx_pairing_raster PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km" "-iquote${BROOK_ROOT}/src/third_party/monocypher")
+add_host_test(test_rtx_pairing_process "${BROOK_ROOT}/src/kernel/src/rtx_pairing_process.cpp"
+    "${BROOK_ROOT}/src/kernel/src/rtx_pairing_start.cpp")
 target_compile_definitions(test_rtx_pairing_process PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_process PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
     "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")

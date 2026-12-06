@@ -5,6 +5,8 @@
 #include "pipe.h"
 #include "process.h"
 #include "rtx_pairing_process.h"
+#include "rtx_pairing_start.h"
+#include "rtx_pairing_worker_lease.h"
 #include "rtx_pairing_worker_image.h"
 #include "vfs.h"
 
@@ -16,6 +18,13 @@ brook::Vnode* const root = reinterpret_cast<brook::Vnode*>(1);
 unsigned releases = 0, childDisposals = 0, allocations = 0;
 bool backing = true, revokedDuringCreate = false, refuseMemory = false;
 int imageResult = 0;
+bool bootReady = true, replaceBoot = false, replaceDisplay = false, birthAccepted = true;
+unsigned births = 0;
+uint8_t bootValue = 3;
+uint64_t nextIncarnation = 9;
+brook::RtxPairingStartupProof proof{1,2,3,3};
+brook::RtxPairingWorkerAttachment* birthAttachment=nullptr;
+brook::RtxPairingStartupProof ReadProof(void*) { return proof; }
 }
 
 extern "C" void* kmalloc(uint64_t size)
@@ -51,7 +60,8 @@ Process* ProcessCreateExecutable(const ExecutableImage&, int argc, const char* c
 {
     assert(argc == 1 && !std::strcmp(argv[0], RtxPairingWorkerPath) && !envc && !uid && !gid);
     task.pid = 7;
-    task.incarnation = 9;
+    task.incarnation = nextIncarnation++;
+    task.uid = task.euid = 0;
     task.addressSpace = &space;
     task.fds = slots;
     space.identity = 15;
@@ -59,7 +69,24 @@ Process* ProcessCreateExecutable(const ExecutableImage&, int argc, const char* c
     for (unsigned i = 0; i < 3; ++i) slots[i] = fds[i];
     slots[3].type = FdType::DebugSerial;
     if (revokedDuringCreate) backing = false;
+    if (replaceBoot) ++bootValue;
+    if (replaceDisplay) ++proof.displayGeneration;
     return &task;
+}
+bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
+{
+    if (!bootReady) return false;
+    std::memset(out,bootValue,sizeof(out));
+    return true;
+}
+bool SchedulerAddProcessWithSeccomp(Process* worker,Process* parent)
+{
+    assert(worker==&task && !parent && birthAttachment && birthAttachment->actions==slots[0].handle);
+    assert(birthAttachment->proof==proof && birthAttachment->boot[0]==bootValue);
+    assert(RtxPairingProcessMatches(birthAttachment->identity,worker) &&
+           g_rtxPairingWorkerLease.Current(task.incarnation) && !space.dumpable);
+    ++births;
+    return birthAccepted;
 }
 void ProcessDiscardUnpublished(Process* child)
 {
@@ -108,4 +135,47 @@ int main()
     ProcessDiscardUnpublished(worker.task);
     PipeReleaseEnd(worker.actions,true);
     assert(releases == 4 && !allocations && childDisposals == 2);
+
+    RtxPairingWorkerAttachment attachment{};
+    birthAttachment=&attachment;
+    const auto admitted=proof;
+    proof.displayGeneration=0;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births);
+    proof=admitted;
+    proof.privacyGeneration=0;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births);
+    proof=admitted;
+    proof.serviceGeneration=0;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births);
+    proof=admitted;
+    proof.heads=4;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births);
+    proof=admitted;
+    backing=false;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births);
+    backing=true;
+    bootReady=false;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births);
+    bootReady=true;
+    replaceBoot=true;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-116 && !births && !allocations);
+    replaceBoot=false;
+    replaceDisplay=true;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-116 && !births && !allocations);
+    replaceDisplay=false;
+    revokedDuringCreate=true;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-19 && !births && !allocations);
+    revokedDuringCreate=false;
+    backing=true;
+    birthAccepted=false;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-11 && !attachment.actions &&
+           !g_rtxPairingWorkerLease.Owner() && !allocations && births==1);
+    birthAccepted=true;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==0 && attachment.actions && births==2);
+    assert(!g_rtxPairingWorkerLease.Arm(task.incarnation+1));
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-22 && births==2);
+    g_rtxPairingWorkerLease.Retire(task.incarnation);
+    ProcessDiscardUnpublished(&task); // teardown of the fake scheduler's task
+    PipeReleaseEnd(attachment.actions,true);
+    assert(!allocations);
 }
