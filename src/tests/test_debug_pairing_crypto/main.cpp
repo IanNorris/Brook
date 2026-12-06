@@ -1,4 +1,5 @@
 #include "debug_pairing_crypto.h"
+#include "debug_pairing_session.h"
 #include <cassert>
 #include <cstring>
 #include <fstream>
@@ -24,6 +25,76 @@ static void Read(const std::string& fixture, const char* key, uint8_t (&bytes)[N
     assert(fixture.at(first + 2 * N) == '"');
     for (unsigned i = 0; i < N; ++i)
         bytes[i] = uint8_t(Hex(fixture.at(first + 2 * i)) * 16 + Hex(fixture.at(first + 2 * i + 1)));
+}
+
+struct SessionFixture {
+    uint64_t now = 100;
+    unsigned commits = 0;
+    bool allowWrite = false;
+    uint8_t key[32]{};
+
+    static uint64_t Clock(void* opaque) { return static_cast<SessionFixture*>(opaque)->now; }
+    static bool Commit(const uint8_t* key, const uint8_t* origin, size_t size, void* opaque)
+    {
+        auto& fixture = *static_cast<SessionFixture*>(opaque);
+        ++fixture.commits;
+        assert(ValidOrigin(origin, size));
+        assert(!std::memcmp(key, fixture.key, sizeof(fixture.key)));
+        return fixture.allowWrite;
+    }
+};
+
+static void TestSession(uint8_t (&client)[C1Bytes], const uint8_t (&serverTemplate)[S1Bytes],
+                        const uint8_t (&seed)[32], const uint8_t (&operatorSeed)[32],
+                        const uint8_t (&code)[CodeBytes])
+{
+    SessionFixture fixture;
+    Window window;
+    PairingEndpoint endpoint{serverTemplate[S1Kind], {}, {}, {}};
+    std::memcpy(endpoint.boot, serverTemplate + BootOffset, sizeof(endpoint.boot));
+    std::memcpy(endpoint.address, serverTemplate + S1Address, sizeof(endpoint.address));
+    std::memcpy(endpoint.bridgePort, serverTemplate + S1Port, sizeof(endpoint.bridgePort));
+    std::memcpy(fixture.key, client + PublicOffset, sizeof(fixture.key));
+
+    for (unsigned arm = 0; arm < 4; ++arm) {
+        assert(window.Open(fixture.now));
+        PakeExchange clientPake;
+        PairingSecrets secrets;
+        uint8_t server[S1Bytes], shared[64], confirm[C2Bytes], result[S2Bytes];
+        assert(clientPake.Begin(PakeRole::Client, code, client + SpakeOffset));
+        PairingSession guest(window, SessionFixture::Clock, &fixture);
+        assert(guest.Begin(client, code, seed, endpoint, server));
+        assert(clientPake.Finish(server + SpakeOffset, shared));
+        assert(VerifyPairingDevice(client, server, shared, secrets));
+        assert(ProvePairingOperator(client, confirm, operatorSeed, secrets));
+
+        fixture.commits = 0;
+        fixture.allowWrite = arm == 3;
+        if (arm == 0) confirm[C2Proof] ^= 1;
+        if (arm == 1) fixture.now += AttemptLifetimeMs;
+        assert(guest.Complete(confirm, result, SessionFixture::Commit, &fixture) == (arm == 3));
+        assert(fixture.commits == unsigned(arm >= 2));
+        if (arm < 3) assert(!Nonzero(result, sizeof(result)));
+        else assert(VerifyPairingCommitted(confirm, result, secrets));
+        if (arm >= 2) assert(window.State() == CodeState::Absent);
+        assert(!guest.Complete(confirm, result, SessionFixture::Commit, &fixture));
+        assert(fixture.commits == unsigned(arm >= 2));
+    }
+
+    assert(window.Open(fixture.now));
+    uint8_t server[S1Bytes];
+    for (unsigned n = 0; n < MaxAttempts; ++n) {
+        {
+            PakeExchange abandoned;
+            assert(abandoned.Begin(PakeRole::Client, code, client + SpakeOffset));
+            PairingSession guest(window, SessionFixture::Clock, &fixture);
+            assert(guest.Begin(client, code, seed, endpoint, server));
+        }
+        PairingSession early(window, SessionFixture::Clock, &fixture);
+        assert(!early.Begin(client, code, seed, endpoint, server));
+        fixture.now += FailedAttemptDelayMs;
+    }
+    assert(window.State() == CodeState::Absent);
 }
 
 int main(int argc, char** argv)
@@ -88,6 +159,8 @@ int main(int argc, char** argv)
     assert(VerifyPairingDevice(client, server, a, mc));
     assert(ProvePairingOperator(client, confirm, operatorSeed, mc) &&
            VerifyPairingOperator(client, confirm, guest));
+
+    TestSession(client, expectServer, seed, operatorSeed, code);
 
     PakeExchange wrongAlice, correctBob;
     assert(correctBob.Begin(PakeRole::Device, code, server + SpakeOffset));
