@@ -1526,6 +1526,9 @@ add_library(bridge_v3_interop SHARED
 target_include_directories(bridge_v3_interop PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
 add_test(NAME test_bridge_v3_interop COMMAND python3
     "${BROOK_ROOT}/tools/test_bridge_v3.py" "$<TARGET_FILE:bridge_v3_interop>")
+add_test(NAME test_rtx_pairing_suite2 COMMAND python3
+    "${BROOK_ROOT}/scripts/test_debug_pairing_bridge_fixture.py"
+    "$<TARGET_FILE:bridge_v3_interop>" "${BROOK_ROOT}/tools/testdata/debug-pairing-v3-suite2.json")
 
 add_host_test(test_debug_bridge_v3_listener "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
 target_compile_definitions(test_debug_bridge_v3_listener PRIVATE BROOK_HOST_TEST BROOK_BRIDGE_V3=1)
