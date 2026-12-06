@@ -68,6 +68,11 @@ class ProfileLossTests(unittest.TestCase):
         result = server.profile_event_summary('PROF_BEGIN 1 0\nP 0 1 0 1 1000\nPROF_END 1 0\n')
         self.assertFalse(result['lossy'])
 
+    def test_complete_capture_export_accepts_sampling_period(self):
+        result = server.profile_event_summary('PROF_BEGIN 12 501003 1\nP 0 1 0 1 1000\nPROF_END 1 0\n')
+        self.assertEqual(result['sample_count'], 1)
+        self.assertFalse(result['lossy'])
+
     def test_incomplete_reversed_or_multiple_captures_rejected(self):
         for text in ('PROF_BEGIN 1 0\n', 'PROF_END 0 0\nPROF_BEGIN 1 0\n',
                      'PROF_BEGIN 1 0\nPROF_END 0 0\n' * 2):
@@ -86,6 +91,13 @@ class ProfilePathTests(unittest.TestCase):
                              + b'compiler output\n' * 100000)
         self.assertNotIn('PROFILER:', server.tail(self.log))
         self.assertEqual(server.latest_profile_path(self.log), '/boot/PROF_123.TXT')
+
+    def test_vm_profile_start_requests_the_exportable_fat_explicitly(self):
+        with patch.object(server, "session_lock", return_value=contextlib.nullcontext({})), \
+                patch.object(server, "guest", side_effect=[{"reply": "Profiler: IDLE"}, {"reply": "OK"}]) as guest:
+            self.assertEqual(server.profile("fixture", action="start"), {"reply": "OK"})
+            self.assertEqual([call.args[1] for call in guest.call_args_list],
+                             ['prof status', 'prof start 1000 /boot'])
 
     def test_latest_complete_capture_wins(self):
         self.log.write_bytes(b'PROFILER: writing to /boot/PROF_1.TXT\n'

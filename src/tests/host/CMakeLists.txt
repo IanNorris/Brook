@@ -157,6 +157,8 @@ set_tests_properties(test_stage_selected_launchers test_stage_usb_nar test_stage
 set_tests_properties(test_stage_selected_launchers PROPERTIES SKIP_REGULAR_EXPRESSION "OK [()]skipped=")
 add_host_test(test_profiler_write_all)
 target_compile_options(test_profiler_write_all PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_profiler_output_dir)
+target_compile_options(test_profiler_output_dir PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_guard_fat_profile PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_host_test(test_guard_repair_session "${BROOK_ROOT}/src/kernel/src/guard_repair_session.cpp")
 target_compile_options(test_guard_repair_session PRIVATE -DBROOK_SSD_GUARD_TRANSACTION "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")

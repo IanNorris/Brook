@@ -58,8 +58,7 @@ static int verify_profile(const char *directory, int frame)
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (getuid() != 1000 || mkdir("/tmp/prof-proof", 0777) != 0 ||
-        mkdir("/tmp/prof-frame", 0777) != 0) return 1;
+    if (getuid() != 1000) return 1;
     int frame_done = 0;
     printf("PROFILE_GUEST_READY tid=%d\n", getpid());
     for (int attempt = 0; attempt < 400; ++attempt) {

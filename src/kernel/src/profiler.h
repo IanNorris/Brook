@@ -60,7 +60,8 @@ void ProfilerTraceGpu(uint16_t origin, unsigned stage, uint64_t id,
 void ProfilerInit();
 
 // Start profiling for 'durationMs' milliseconds (0 = until ProfilerStop).
-// Output directory is absolute and defaults to "/boot".
+// Defaults to the checked writable /data/home. For an explicit absolute
+// directory, create the final component if necessary and its parent exists.
 int ProfilerStart(uint32_t durationMs, const char* outputDir = nullptr);
 
 // Stop profiling early and flush remaining samples.
