@@ -1,3 +1,4 @@
+#include "flight_recorder_runtime.h"
 #include "path_buffer.h"
 #include "process_fs.h"
 #include "unix_lifetime_trace.h"
@@ -707,6 +708,7 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
     if (g_spawnCount >= 10) proc->name[ni++] = static_cast<char>('0' + (g_spawnCount / 10) % 10);
     proc->name[ni++] = static_cast<char>('0' + g_spawnCount % 10);
     proc->name[ni] = '\0';
+    FlightRecorderNameTask(proc);
 
     // Configure the unpublished child completely. Once SchedulerAddProcess
     // makes it runnable, even the next instruction may race its final reaping.
@@ -1528,6 +1530,11 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         return 0;
     }
 
+    if (StrEq(cmd, "flight-recorder") && argc == 1) {
+        FlightRecorderPrintStatus();
+        return 0;
+    }
+
     // Built-in: profile <duration_s> [absolute_directory] — start sampling profiler
     // Duration is in seconds (converted to ms internally).
     if (StrEq(cmd, "profile"))
@@ -2068,6 +2075,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     StrCopy(proc->exePath,executable,sizeof(proc->exePath));
     const char* base=argv[0];for (const char* p=base;*p;++p) if (*p=='/') base=p+1;
     StrCopy(proc->name,base,sizeof(proc->name));
+    FlightRecorderNameTask(proc);
     if(ProcessFsSetInitialCwd(proc,cwd)) { ProcessDiscardUnpublished(proc);return nullptr; }
     return proc;
 }

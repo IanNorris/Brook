@@ -23,7 +23,14 @@ static void ResetSignalActions(unsigned){}
 static void SchedulerRemoveProcess(Process*){++removed;}
 static void SchedulerFreePid(unsigned){++freedPid;}
 static void SchedulerReleaseThreadAddressSpace(Process*){--membership;}
-static void FreeProcessStruct(Process*){++freed;}
+static Process* retiredRecorderTask;
+static unsigned retiredRecorderCount;
+static void FlightRecorderForgetTask(Process* process){retiredRecorderTask=process;++retiredRecorderCount;}
+static void FreeProcessStruct(Process* process){
+    if(retiredRecorderTask!=process)std::abort();
+    retiredRecorderTask=nullptr;
+    ++freed;
+}
 #include "../../kernel/src/process_destroy.inc"
 }
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);return 1;}}while(0)
@@ -40,6 +47,6 @@ int main(){
     CHECK(membership==2 && removed==1 && freedPid==2 && freed==3 && closed==1 && windows==0 && contexts==0 && fork.gpuAppCtx==77 && stacks==2 && undo==3);
     Process owner;owner.pid=owner.tgid=11;owner.gpuAppCtx=88;
     ProcessDestroyNow(&owner);CHECK(contexts==1 && lastContext==88 && windows==1);
-    ProcessDiscardUnpublished(nullptr);CHECK(freed==4);
+    ProcessDiscardUnpublished(nullptr);CHECK(freed==4 && retiredRecorderCount==4);
     std::puts("Process published/unpublished cleanup: PASS");
 }

@@ -1,3 +1,4 @@
+#include "flight_recorder_runtime.h"
 #include "path_buffer.h"
 #include "core_autodump.h"
 #include "fault_signal_log.h"
@@ -1100,6 +1101,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
                  proc->addressSpace->programBreak, proc->addressSpace->pageTable.pml4.raw());
 
     AddressSpacePublish(proc->addressSpace);
+    FlightRecorderNameTask(proc);
     return proc;
 }
 
@@ -1189,6 +1191,7 @@ Process* KernelThreadCreate(const char* name, KernelThreadFn fn, void* arg,
     DbgPrintf("KTHREAD: created '%s' pid=%u, stack=0x%lx\n",
                  proc->name, proc->pid, proc->kernelStackTop);
 
+    FlightRecorderNameTask(proc);
     return proc;
 }
 
@@ -1473,6 +1476,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
                  parent->pid, child->pid, child->name, userRip, userRsp);
 
     AddressSpacePublish(child->addressSpace);
+    FlightRecorderNameTask(child);
     return child;
 }
 
@@ -1681,6 +1685,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
               parent->pid, thread->pid, thread->tgid,
               thread->addressSpace->pageTable.pml4.raw());
 
+    FlightRecorderNameTask(thread);
     return thread;
 }
 
@@ -1767,6 +1772,7 @@ uint16_t CreateRemoteThread(Process* target, uint64_t entry,
                  stackBase, stackBase + stackSize);
 
     const uint16_t tid = thread->pid;
+    FlightRecorderNameTask(thread);
     if (!SchedulerAddProcessWithSeccomp(thread, target)) {
         ProcessDiscardUnpublished(thread);
         return 0;

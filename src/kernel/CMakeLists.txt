@@ -478,6 +478,8 @@ add_executable(kernel
     src/sync/ksemaphore.cpp
     src/serial_writer.cpp
     src/profiler.cpp
+    src/flight_recorder.cpp
+    src/flight_recorder_runtime.cpp
     src/watchdog.cpp
     src/sched_policy.cpp
     src/exception_info.cpp
@@ -805,6 +807,8 @@ set_source_files_properties(
     src/panic_qr.cpp
     src/exception_info.cpp
     src/profiler.cpp
+    src/flight_recorder.cpp
+    src/flight_recorder_runtime.cpp
     src/smp.cpp
     src/ksym_addrs.cpp
     # BdwScanoutPanicRestore runs on every panic and exception path.

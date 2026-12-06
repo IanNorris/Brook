@@ -3,6 +3,7 @@
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
+#include "flight_recorder_runtime.h"
 #include "process_namespaces.h"
 #include "process_fs.h"
 #include "process_user_namespace.h"
@@ -738,6 +739,7 @@ int64_t sys_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
             const int copied = CopyUserCStringResult(arg2, comm, sizeof(comm));
             if (copied && copied != -36) return -EFAULT; // -36: truncated to 15, as Linux
             for (uint32_t i = 0; i < sizeof(comm); ++i) proc->comm[i] = comm[i];
+            FlightRecorderNameTask(proc);
             return 0;
         }
         ThreadDiagComm(proc->comm, proc->name, comm);

@@ -1,3 +1,5 @@
+#include "flight_recorder_runtime.h"
+#include "flight_recorder_hotkey.h"
 #include "session_lock.h"
 #include "input.h"
 #include "boot_timing_runtime.h"
@@ -105,6 +107,7 @@ void InputWakeWaiters()
 struct RegisteredInput {
     InputDevice* device;
     InputOrigin origin;
+    FlightRecorderHotkey flightHotkey;
 };
 static RegisteredInput g_inputDevices[INPUT_MAX_DEVICES];
 static uint32_t g_inputDeviceCount;
@@ -142,7 +145,7 @@ static bool RegisterInput(InputDevice* dev, InputOrigin origin)
 
     dev->head = 0;
     dev->tail = 0;
-    g_inputDevices[count] = {dev, origin};
+    g_inputDevices[count] = {dev, origin, {}};
     __atomic_store_n(&g_inputDeviceCount, count + 1, __ATOMIC_RELEASE);
     IrqSpinLockRelease(&g_inputRegistryLock, flags);
     SerialPrintf("INPUT: registered '%s' (%u total)\n",
@@ -153,6 +156,19 @@ static bool RegisterInput(InputDevice* dev, InputOrigin origin)
 bool InputRegister(InputDevice* dev)
 {
     return RegisterInput(dev, InputOrigin::LocalDevice);
+}
+
+// Only hardware ingress calls this, before publication into the seat queue.
+extern "C" bool InputFlightRecorderKey(InputDevice* dev, InputEvent* event)
+{
+    if (!FlightRecorderActive() || !event) return false;
+    const auto count = __atomic_load_n(&g_inputDeviceCount, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& source = g_inputDevices[i];
+        if (source.device == dev)
+            return source.flightHotkey.Key(true, source.origin, SessionLocked(), *event, FlightRecorderRequestSave);
+    }
+    return false;
 }
 
 bool InputRegisterSynthetic(InputDevice* dev)
@@ -181,6 +197,7 @@ bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
             if (source.origin == InputOrigin::LocalDevice)
                 __atomic_add_fetch(&g_localInputSequence, 1, __ATOMIC_RELEASE);
 #endif
+            if (source.origin != InputOrigin::LocalDevice) out->modifiers &= ~INPUT_MOD_FLIGHT_CHORD;
             if (localSeat) *localSeat = source.origin == InputOrigin::LocalDevice;
             return true;
         }

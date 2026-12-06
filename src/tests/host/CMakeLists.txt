@@ -163,6 +163,13 @@ add_host_test(test_profiler_drain_stats)
 target_compile_options(test_profiler_drain_stats PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_flight_recorder "${BROOK_ROOT}/src/kernel/src/flight_recorder.cpp")
 target_compile_options(test_flight_recorder PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_flight_recorder_runtime "${BROOK_ROOT}/src/kernel/src/flight_recorder.cpp")
+target_compile_options(test_flight_recorder_runtime PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_flight_recorder_readback
+        COMMAND "${Python3_EXECUTABLE}" -B "${BROOK_ROOT}/src/tests/test_flight_recorder_runtime/readback.py"
+                "$<TARGET_FILE:test_flight_recorder_runtime>")
+endif()
 target_compile_options(test_guard_fat_profile PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_host_test(test_guard_repair_session "${BROOK_ROOT}/src/kernel/src/guard_repair_session.cpp")
 target_compile_options(test_guard_repair_session PRIVATE -DBROOK_SSD_GUARD_TRANSACTION "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")

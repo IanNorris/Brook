@@ -1,3 +1,4 @@
+#include "flight_recorder_runtime.h"
 #include "smp.h"
 #include "syscall_user_path.h"
 // syscall_exec.cpp -- execve.
@@ -487,6 +488,7 @@ resolve_path:
     }
     proc->name[ni] = '\0';
     proc->comm[0] = '\0'; // Linux: exec resets comm to the new image's name
+    FlightRecorderNameTask(proc);
 
     DbgPrintf("sys_execve: entering user mode for '%s' pid=%u entry=0x%lx sp=0x%lx\n",
               proc->name, proc->pid, newEntry, newStackPtr);

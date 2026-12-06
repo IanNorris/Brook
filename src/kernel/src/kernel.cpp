@@ -1,3 +1,4 @@
+#include "flight_recorder_runtime.h"
 #include "session_lock.h"
 #include "syscall_drm.h"
 #include "hw_inventory.h"
@@ -1432,6 +1433,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
         // Start the profiler kernel thread (sampling disabled until ProfilerStart).
         brook::ProfilerInit();
+        brook::FlightRecorderInit();
 
         // Persist the kernel log tail and compat census for post-hang reading.
         brook::LastLogStart();

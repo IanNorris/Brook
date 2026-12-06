@@ -212,6 +212,7 @@ EXPORT_SYMBOL(InputWaitEvent);
 EXPORT_SYMBOL(InputHasEvents);
 EXPORT_SYMBOL(InputWakeWaiters);
 EXPORT_SYMBOL(InputNextSequence);
+EXPORT_SYMBOL(InputFlightRecorderKey);
 EXPORT_SYMBOL(InputMarkPointerIngress);
 EXPORT_SYMBOL(BootTimingUsbPointer);
 EXPORT_SYMBOL(BootTimingUsbPointerTransfer);

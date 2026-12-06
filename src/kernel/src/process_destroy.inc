@@ -78,6 +78,7 @@ static void DestroyProcessResources(Process* proc, bool published)
     if (published && isThread && !proc->isKernelThread)
         SchedulerReleaseThreadAddressSpace(proc);
 
+    FlightRecorderForgetTask(proc);
     FreeProcessStruct(proc);
 }
 

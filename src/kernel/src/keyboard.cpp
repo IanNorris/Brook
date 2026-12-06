@@ -259,13 +259,17 @@ extern "C" void KbdIrqHandlerInner(void)
     ev.type = release ? InputEventType::KeyRelease : InputEventType::KeyPress;
     ev.scanCode = key;
     ev.modifiers = mods;
-    if (!release && !isExtended) {
+    const bool capture = (key == 0x19 || key == SC_LSUPER || key == SC_RSUPER) &&
+        InputFlightRecorderKey(&g_kbdInputDev, &ev);
+    if (!capture && !release && !isExtended) {
         ev.textCodepoint = KbdTranslateKey(key, mods);
         if (ev.textCodepoint < 128) ev.ascii = char(ev.textCodepoint);
         KbdPushCodepoint(ev.textCodepoint);
     }
-    InputDevicePush(&g_kbdInputDev, ev);
-    InputWakeWaiters();
+    if (!capture) {
+        InputDevicePush(&g_kbdInputDev, ev);
+        InputWakeWaiters();
+    }
 
     // Send EOI to LAPIC.
     ApicSendEoi();
