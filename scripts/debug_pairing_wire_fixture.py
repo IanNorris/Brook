@@ -104,6 +104,7 @@ def fixture(openssl, wordlist_path):
         "word_indices": indices,
         "words": " ".join(words[i] for i in indices),
         "qr": qr,
+        "pairing_port": 1238,
         **{key: value.hex() for key, value in dict(
             password=code, device_seed=device_seed, operator_seed=operator_seed,
             spake_result=spake_result, device_public=device, operator_public=operator,

@@ -6,6 +6,7 @@
 namespace brook::debug_pairing::wire {
 
 inline constexpr char QrPrefix[] = "BRKPAIR1:";
+inline constexpr unsigned PairingPortOffset = 4, MaxBridgePort = 65535 - PairingPortOffset;
 inline constexpr size_t QrBytes = 65, CodeBytes = 9, WordCount = 6, OriginBytes = 96;
 inline constexpr size_t QrTextBytes = sizeof(QrPrefix) - 1 + QrBytes / 2 * 3 + QrBytes % 2 * 2;
 
@@ -63,7 +64,7 @@ inline bool ValidEndpoint(uint8_t kind, const uint8_t* address, const uint8_t* p
 {
     const unsigned number = unsigned(port[0]) << 8 | port[1];
     return (kind == 1 || kind == 2) && address[0] && address[0] < 224 &&
-        number && number < 65535;
+        number && number <= MaxBridgePort;
 }
 
 inline bool ValidQr(const uint8_t* bytes, size_t size)

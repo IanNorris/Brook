@@ -37,9 +37,11 @@ space rather than trimming the payload.
 | 24 | 32 | SHA-256 of the persisted device's raw Ed25519 public key, nonzero |
 | 56 | 9 | Code bytes |
 
-Reject an unknown kind, invalid/missing address, or port outside 1–65534.
-The temporary pairing socket listens on bridge port + 1 (1235 when v3 is
-1234). The displayed address is the base bridge address. Existing direct and
+Reject an unknown kind, invalid/missing address, or port outside 1–65531.
+The temporary pairing socket listens on bridge port + 4 (1238 when v3 is
+1234). The intervening three ports belong to the existing update, bulk and
+store helpers. A bind conflict refuses pairing. The displayed address is the
+base bridge address. Existing direct and
 proxied callers may place different transport endpoints in their private
 configuration. A QR client checks the signed S1 metadata against the QR
 regardless of how it reached that endpoint.

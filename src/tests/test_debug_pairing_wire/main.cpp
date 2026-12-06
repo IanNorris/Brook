@@ -24,7 +24,11 @@ int main()
     qr[56] = 4;
     assert(!ValidQr(qr, sizeof(qr)));
     qr[56] = 0;
-    qr[6] = qr[7] = 0xff;
+    static_assert(1234 + PairingPortOffset == 1238 && MaxBridgePort == 65531);
+    qr[6] = 0xff;
+    qr[7] = 0xfb;
+    assert(ValidQr(qr, sizeof(qr)));
+    qr[7] = 0xfc;
     assert(!ValidQr(qr, sizeof(qr)));
 
     uint8_t c1[C1Bytes]{};
