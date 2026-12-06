@@ -6489,14 +6489,26 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         } else frame=CompositorRequestDebugFrame();
         BridgeReply r;r.text("{\"capture_api\":2,");r.field("token",frame.token);
         r.text(",");r.field("state",static_cast<uint32_t>(frame.state));
-        r.text(",\"address\":\"0x");r.number(frame.address,true);r.text("\",");
+        r.text(",\"address\":\"0x");
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        // Legacy clients cache raw pointers. Pairing-capable boots may export
+        // pixels only through the checked typed capture route.
+        r.number(0,true);
+#else
+        r.number(frame.address,true);
+#endif
+        r.text("\",");
         r.field("width",frame.width);r.text(",");r.field("height",frame.height);r.text(",");r.field("stride",frame.stride);
         r.text(",");r.field("frame_tick_ms",frame.tick);r.text(",");r.field("frame_epoch",frame.epoch);
         // Raw panic capture can be offered only before any exclusion has
         // been armed, because the surviving pixels have no scene metadata.
         uint32_t panicStride=0;
-        const auto* panicFrame=(SessionLocked() || WmCaptureProtectionEpoch())?nullptr:CompositorGetPhysFb(&panicStride);
-        r.text(",\"panic_address\":\"0x");r.number(reinterpret_cast<uint64_t>(panicFrame),true);
+        uint64_t panicAddress=0;
+#if !defined(BROOK_RTX_PAIRING_RUNTIME)
+        if (!SessionLocked() && !WmCaptureProtectionEpoch())
+            panicAddress=reinterpret_cast<uint64_t>(CompositorGetPhysFb(&panicStride));
+#endif
+        r.text(",\"panic_address\":\"0x");r.number(panicAddress,true);
         r.text("\",");r.field("panic_stride",panicStride);r.text("}\n");r.send();return;
     }
     if (StrStartsWith(cmd,"bridge frame release ")) {

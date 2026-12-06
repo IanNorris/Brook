@@ -1,0 +1,68 @@
+#pragma once
+
+#include <stdint.h>
+
+namespace brook {
+
+class RtxPairingCaptureFence {
+    // A candidate must start with a complete, stable output mask. If an
+    // output disappears before clean retirement, exports remain denied.
+    static constexpr uint64_t HeadMask = 3;
+    static constexpr uint64_t Visible = 4;
+    static constexpr uint64_t PhaseMask = HeadMask | Visible;
+    static constexpr unsigned Shift = 3;
+    uint64_t state_ = 0;
+
+    uint64_t State() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
+
+public:
+    uint64_t Begin(uint32_t heads)
+    {
+        uint64_t before = State();
+        const uint64_t epoch = before >> Shift;
+        if (!heads || (heads & ~HeadMask) || (before & PhaseMask) || epoch == (~uint64_t{0} >> Shift))
+            return 0;
+        const uint64_t next = ((epoch + 1) << Shift) | Visible | heads;
+        return __atomic_compare_exchange_n(&state_, &before, next, false,
+            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? epoch + 1 : 0;
+    }
+
+    bool Dismiss(uint64_t epoch)
+    {
+        uint64_t before = State();
+        if (!epoch || (before >> Shift) != epoch || !(before & Visible)) return false;
+        return __atomic_compare_exchange_n(&state_, &before, before & ~Visible, false,
+            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    // Only a completed clean present plus retirement of any other copy of the
+    // protected frame can acknowledge a head. A pending submit is insufficient.
+    bool RetireHead(uint64_t epoch, unsigned head)
+    {
+        if (!epoch || head >= 2) return false;
+        const uint64_t bit = uint64_t{1} << head;
+        uint64_t before = State();
+        while ((before >> Shift) == epoch && !(before & Visible) && (before & bit)) {
+            if (__atomic_compare_exchange_n(&state_, &before, before & ~bit, false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
+    bool TryStamp(uint64_t& epoch) const
+    {
+        const uint64_t snapshot = State();
+        if (snapshot & PhaseMask) return false;
+        epoch = snapshot >> Shift;
+        return true;
+    }
+
+    bool CanExport(uint64_t epoch) const
+    {
+        const uint64_t snapshot = State();
+        return !(snapshot & PhaseMask) && (snapshot >> Shift) == epoch;
+    }
+};
+
+} // namespace brook
