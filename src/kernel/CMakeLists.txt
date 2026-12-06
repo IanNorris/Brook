@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 project(brook-kernel C CXX ASM)
 option(BROOK_BRIDGE_V3 "Require operator-authenticated v3 for the command bridge" OFF)
+option(BROOK_RTX_PAIRING_INERT_FIXTURE "Build the local inert dual-DP display fixture without pairing services" OFF)
 option(BROOK_RTX_PAIRING_RUNTIME "Build the checked USB admission for local RTX pairing" OFF)
 set(BROOK_RTX_PAIRING_WORKER_SHA256 "" CACHE STRING "Digest of the exact static RTX pairing worker")
 set(BROOK_BRIDGE_V3_OPERATOR_KEYS_FILE "" CACHE FILEPATH "Canonical v3 Ed25519 public-key allowlist")
@@ -60,7 +61,12 @@ endif()
 if(BROOK_RTX_PAIRING_RUNTIME AND (NOT BROOK_BRIDGE_V3 OR BROOK_GENERIC_INSTALL OR BROOK_SSD_GUARD_CHECK OR BROOK_SSD_INSTALLER))
     message(FATAL_ERROR "RTX local pairing requires v3 and excludes generic and SSD guard/installer boot")
 endif()
-if(BROOK_RTX_PAIRING_RUNTIME)
+if(BROOK_RTX_PAIRING_INERT_FIXTURE AND (NOT BROOK_RTX_PAIRING_RUNTIME OR
+        NOT BROOK_BRIDGE_V3_OPERATOR_KEYS_FILE STREQUAL "" OR
+        NOT BROOK_RTX_PAIRING_WORKER_SHA256 STREQUAL ""))
+    message(FATAL_ERROR "The inert RTX fixture requires the display runtime with no worker pin or operator file")
+endif()
+if(BROOK_RTX_PAIRING_RUNTIME AND NOT BROOK_RTX_PAIRING_INERT_FIXTURE)
     string(LENGTH "${BROOK_RTX_PAIRING_WORKER_SHA256}" pairingDigestLength)
     if(NOT pairingDigestLength EQUAL 64 OR BROOK_RTX_PAIRING_WORKER_SHA256 MATCHES "[^0-9a-f]|^0+$")
         message(FATAL_ERROR "RTX local pairing requires the exact nonzero worker SHA-256")
@@ -564,12 +570,16 @@ if(BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
 endif()
 if(BROOK_RTX_PAIRING_RUNTIME)
     target_compile_definitions(kernel PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
-    configure_file(src/rtx_pairing_worker_digest.h.in rtx_pairing_worker_digest.h @ONLY)
-    target_sources(kernel PRIVATE src/rtx_pairing_worker_image.cpp src/rtx_pairing_process.cpp
-        src/rtx_pairing_raster.cpp src/rtx_pairing_start.cpp src/rtx_pairing_controller.cpp
-        src/rtx_pairing_native.cpp src/rtx_pairing_desktop.cpp src/rtx_pairing_painter.cpp
-        src/debug_pairing_sheet.cpp
-        src/rtx_pairing_worker_ipc.cpp src/rtx_pairing_worker_syscall.cpp)
+    target_sources(kernel PRIVATE src/rtx_pairing_raster.cpp src/rtx_pairing_controller.cpp
+        src/rtx_pairing_native.cpp src/rtx_pairing_desktop.cpp)
+    if(BROOK_RTX_PAIRING_INERT_FIXTURE)
+        target_compile_definitions(kernel PRIVATE BROOK_RTX_PAIRING_INERT_FIXTURE=1)
+    else()
+        configure_file(src/rtx_pairing_worker_digest.h.in rtx_pairing_worker_digest.h @ONLY)
+        target_sources(kernel PRIVATE src/rtx_pairing_worker_image.cpp src/rtx_pairing_process.cpp
+            src/rtx_pairing_start.cpp src/rtx_pairing_painter.cpp src/debug_pairing_sheet.cpp
+            src/rtx_pairing_worker_ipc.cpp src/rtx_pairing_worker_syscall.cpp)
+    endif()
 endif()
 
 target_compile_options(kernel PRIVATE

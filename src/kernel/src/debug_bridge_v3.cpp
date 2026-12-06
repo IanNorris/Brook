@@ -296,6 +296,9 @@ bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientB
 bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3ClientBytes],
                         BrookBridgeV3ClientHello& request, PairedCommand& grant, uint64_t deadline)
 {
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    return false;
+#endif
     if (!BrookBridgeV3DecodePairedClient(&request, client) ||
         request.protocol != BrookBridgeV3Command ||
         !pairingBootReady || !UsbSystemPairingBackingAvailable())
@@ -376,6 +379,9 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
 
 bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state, uint64_t workerIncarnation)
 {
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    return false;
+#endif
     if (!g_rtxPairingWorkerLease.Current(workerIncarnation) || !pairingBootReady || !UsbSystemPairingBackingAvailable() ||
         !debug_pairing::ValidStoreState(state))
         return false;
@@ -436,6 +442,9 @@ const char* DebugBridgeV3InitrdSha256() { return initrdSha; }
 
 void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t helloDeadline,bool readOnly)
 {
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    return;
+#endif
     uint8_t client[BrookBridgeV3ClientBytes];
     if (!ReadExact(socket, client, 1, helloDeadline)) return;
     if (client[0] != ClientMagic[0]) {

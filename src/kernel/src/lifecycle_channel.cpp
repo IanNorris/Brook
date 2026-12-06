@@ -55,6 +55,10 @@ void Worker(void*) {
 void LifecycleChannelConfigure() {
     ShutdownConfigure();
     PanicTestResetConfigure();
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    // Keep the normal shutdown service, but leave COM2 entirely unattached.
+    return;
+#endif
     const auto n=FwCfgReadFile("opt/brook/lifecycle",configuredCookie,sizeof(configuredCookie));
     if(n!=32){configuredCookie[0]=0;return;}
     configuredCookie[32]=0;

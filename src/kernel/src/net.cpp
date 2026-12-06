@@ -425,6 +425,15 @@ static bool BridgeReservedPort(const Socket& socket, uint16_t port)
            ntohs(port) >= 1234 && ntohs(port) <= 1237;
 }
 
+static bool BridgeBindDenied(const Socket& socket, uint16_t port, SocketBindActor actor)
+{
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    if (socket.type == SOCK_STREAM && ntohs(port) >= 1234 && ntohs(port) <= 1238)
+        return true;
+#endif
+    return BridgeReservedPort(socket,port) && !actor.initialRoot;
+}
+
 static bool BridgeCommandListener(const Socket& listener)
 {
     return listener.networkScope == 0 && listener.localPort == htons(1234);
@@ -2793,7 +2802,7 @@ int SockBind(int sockIdx, const SockAddrIn* addr, SocketBindActor actor)
     if (!borrow) return -9;
     if (addr->sin_family != AF_INET) return -97; // EAFNOSUPPORT
     auto& socket = g_sockets[sockIdx];
-    if (BridgeReservedPort(socket, addr->sin_port) && !actor.initialRoot) return -13;
+    if (BridgeBindDenied(socket,addr->sin_port,actor)) return -13;
     if (addr->sin_addr && !Ipv4IsLoopback(addr->sin_addr) &&
         (socket.networkScope || (!actor.initialRoot && !NetFindOwnInterface(addr->sin_addr))))
         return -99; // EADDRNOTAVAIL
@@ -5054,7 +5063,7 @@ int SockListen(int sockIdx, int backlog, SocketBindActor actor)
     const auto queueFlags = IrqSpinLockAcquire(&g_acceptQueueLock);
     SpinLockAcquire(&socket.lock);
     int error = 0;
-    if (BridgeReservedPort(socket, socket.localPort) && !actor.initialRoot) error = -13;
+    if (BridgeBindDenied(socket,socket.localPort,actor)) error = -13;
     else if (socket.tcpState != TcpState::Closed && socket.tcpState != TcpState::Listen) error = -22;
     else if (!socket.bound) error = PublishPort(sockIdx, 0, 0, actor);
     if (!error && !socket.listening) {

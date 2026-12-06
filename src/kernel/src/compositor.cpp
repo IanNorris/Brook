@@ -20,6 +20,10 @@
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 #include "nv_disp_live.h"
 #include "boot_features.h"
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+#include "rtx_pairing_fixture.h"
+inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage; }
+#endif
 #include "nv_glass_layout.h"
 #include "nv_glass_policy_transaction.h"
 #include "glass_cpu_policy.h"
@@ -131,6 +135,10 @@ static KMutex g_linearDisplayFrameLock{};
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 static RtxPairingDesktop* g_rtxPairingDesktop=nullptr;
 static void CompositorServicePairingCleanupLocked();
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+static bool PairingFixtureSeat(const InputEvent&,bool);
+static bool PairingFixtureService();
+#endif
 
 RtxPairingDesktopOps CompositorRtxPairingVideo(const RtxPairingControllerOps& worker)
 {
@@ -3906,6 +3914,9 @@ static void CompositorInputWM()
         }
         if (ev.sequence && ev.sequence <= SessionLockInputCutoff()) continue;
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+        if(PairingFixtureSeat(ev,localSeat))continue;
+#endif
         if(g_rtxPairingDesktop && localSeat && ev.origin==InputOrigin::LocalDevice &&
            g_rtxPairingDesktop->SeatKey(ev,localSeat,ApicTickCount()))continue;
 #endif
@@ -6190,9 +6201,12 @@ static void CompositorLoop()
     }
 #endif
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    bool pairingObstructed=CompositorKernelScreen() || !g_physFb || ShutdownReadyForManualPowerOff();
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    pairingObstructed=PairingFixtureService() || pairingObstructed;
+#endif
     if(g_rtxPairingDesktop) {
-        g_rtxPairingDesktop->Service(ApicTickCount(),CompositorKernelScreen() ||
-                                    !g_physFb || ShutdownReadyForManualPowerOff());
+        g_rtxPairingDesktop->Service(ApicTickCount(),pairingObstructed);
         if(g_rtxPairingDesktop->Cleaning())CompositorServicePairingCleanupLocked();
     }
 #endif
@@ -7214,7 +7228,12 @@ static void CompositorServicePairingCleanupLocked()
             return DesktopNvRendererOwnedBy(cleanup.owner) &&
                 g_rtxPairingCaptureFence.Holds(cleanup.authority.captureEpoch,false);
         });
-    if(retired)CompositorWake();
+    if(retired) {
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+        KLog("RTX_INERT_FIXTURE clean_loadv_retired ticket=%lu heads=%u",ticket,routes.heads);
+#endif
+        CompositorWake();
+    }
 }
 
 uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display)
@@ -7248,10 +7267,8 @@ int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
     return 0;
 }
 
-bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout)
+bool CompositorAttachNvPairingInertLocked(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout)
 {
-    CompositorMutexGuard frame(&g_linearDisplayFrameLock);
-    CompositorMutexGuard geometry(&g_scanoutMappingLock);
     auto* desktop=g_rtxPairingDesktop;
     RtxNeutralRoutes routes{};
     uint64_t captureEpoch=0;
@@ -7284,6 +7301,196 @@ bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPa
     if(!attached)desktop->AbortPrepared();
     return attached;
 }
+
+bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout)
+{
+    CompositorMutexGuard frame(&g_linearDisplayFrameLock);
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    return CompositorAttachNvPairingInertLocked(display,ticket,layout);
+}
+
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+namespace {
+constexpr uint64_t FixtureRequestMs=3000;
+constexpr uint32_t FixtureHeads=3;
+struct InertFixtureRequest {
+    uint64_t generation=0, owner=0, display=0, ticket=0, until=0, captureEpoch=0;
+    RtxNeutralRoutes routes{};
+    uint32_t visible=0;
+    bool enabled=false, attached=false;
+    RtxPairingFixtureInput input{};
+
+    void Clear() {
+        owner=display=ticket=until=captureEpoch=0;
+        routes={};
+        visible=0;
+        attached=false;
+    }
+
+    RtxPairingStartupProof Proof() const {
+        if(!enabled || !owner || !DesktopNvRendererOwnedBy(owner) ||
+           !display || display!=g_displayGeneration || CompositorKernelScreen() || g_gopWriter)
+            return {};
+        return {display,g_rtxPairingCaptureFence.Epoch(),generation,routes.heads};
+    }
+};
+InertFixtureRequest pairingFixture{};
+
+RtxPairingDesktop& FixtureDesktop() {
+    // The frame lock serializes construction. Kernel code has no hosted
+    // static-initialization guard or automatic protected-raster destructor.
+    alignas(RtxPairingDesktop) static unsigned char storage[sizeof(RtxPairingDesktop)];
+    static RtxPairingDesktop* desktop=nullptr;
+    if(!desktop)desktop=new (storage) RtxPairingDesktop(g_rtxPairingCaptureFence,{
+        {nullptr,[](void*) { return pairingFixture.Proof(); },
+         nullptr,
+         [](void*,const RtxPairingStartupProof&,uint64_t) {
+             KLog("RTX_INERT_FIXTURE worker_refused");
+             return false;
+         },
+         [](void*,RtxPairingCandidateToken,uint64_t) { return false; },
+         [](void*,uint64_t) {},
+         nullptr,
+         [](void*,uint64_t) { return true; },
+         nullptr,
+         [](void*,uint64_t) { return true; }},
+        nullptr,
+        [](void*,const RtxPairingNvLease& lease) {
+            return pairingFixture.visible==pairingFixture.routes.heads
+                ? NvGlassReadPairingPrompt(lease) : RtxPairingVisiblePrompt{};
+        }},true);
+    return *desktop;
+}
+} // namespace
+
+void CompositorInitRtxPairingFixture()
+{
+    char contents[3]{};
+    Vnode* marker=VfsOpen("/etc/rtx-inert-fixture",VFS_O_STREAM);
+    uint64_t offset=0;
+    const auto count=marker?VfsRead(marker,contents,sizeof(contents),&offset):0;
+    if(marker)VfsRelease(marker);
+    pairingFixture.enabled=!BootFeaturesStatus().safe && RtxPairingFixtureOptIn(contents,count);
+    pairingFixture.input.Initialize(InputLatestSequence());
+    SerialPrintf("RTX_INERT_FIXTURE opt_in=%u worker=refused listener=refused paired_command=refused com2=off\n",
+                 unsigned(pairingFixture.enabled));
+}
+
+static bool PairingFixtureSeat(const InputEvent& event,bool localSeat)
+{
+    auto& fixture=pairingFixture;
+    if(!RtxPairingFixtureSeatAction(fixture.enabled,fixture.input,event,localSeat))return false;
+    if(fixture.owner || CompositorKernelScreen() || !WmIsActive() || g_gopWriter ||
+       ShutdownReadyForManualPowerOff())return true;
+
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    const auto owner=DesktopNvRendererCurrentOwner();
+    RtxNeutralRoutes routes{};
+    uint64_t epoch=0;
+    const auto now=ApicTickCount();
+    if(!owner || !g_physFb || !NeutralAvailable() || GlassPolicyHeads()!=FixtureHeads ||
+       !NvGlassNeutralRoutes(FixtureHeads,routes) ||
+       !g_rtxPairingCaptureFence.TryStamp(epoch) || fixture.generation==~uint64_t{0} ||
+       now>~uint64_t{0}-FixtureRequestMs) {
+        KLog("RTX_INERT_FIXTURE refused unsupported_output");
+        return true;
+    }
+    auto& desktop=FixtureDesktop();
+    if((g_rtxPairingDesktop && g_rtxPairingDesktop!=&desktop) || !desktop.Drained())return true;
+    ++fixture.generation;
+    fixture.owner=owner;
+    fixture.display=g_displayGeneration;
+    fixture.captureEpoch=epoch;
+    fixture.routes=routes;
+    fixture.until=now+FixtureRequestMs;
+    fixture.ticket=g_rtxNeutral.Begin(owner,fixture.display,routes,{fixture.generation,epoch},now);
+    if(!fixture.ticket) {
+        fixture.Clear();
+        KLog("RTX_INERT_FIXTURE refused neutral_busy");
+        return true;
+    }
+    g_rtxPairingDesktop=&desktop;
+    KLog("RTX_INERT_FIXTURE request ticket=%lu heads=%u display=%lu",fixture.ticket,routes.heads,fixture.display);
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
+static bool PairingFixtureService()
+{
+    auto& fixture=pairingFixture;
+    if(!fixture.enabled || !fixture.owner)return false;
+    auto& desktop=*g_rtxPairingDesktop;
+    if(fixture.attached && !desktop.Protected()) {
+        KLog("RTX_INERT_FIXTURE capture_reopened ticket=%lu",fixture.ticket);
+        fixture.Clear();
+        return false;
+    }
+
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    RtxNeutralRoutes routes{};
+    const auto now=ApicTickCount();
+    const bool obstructed=!fixture.Proof().serviceGeneration || GlassPolicyHeads()!=fixture.routes.heads ||
+        ShutdownReadyForManualPowerOff();
+    // A busy AUX lock does not prove removal. Wait for the checked route or
+    // the request deadline, while keeping any existing capture fence held.
+    const bool checked=!obstructed && NvGlassNeutralRoutes(fixture.routes.heads,routes);
+    const bool moved=checked && !(routes==fixture.routes);
+    if(fixture.attached) {
+        if(obstructed || moved)return true;
+        if(!checked)return false;
+        for(unsigned head=0;head<NvGlassHeads;++head) {
+            auto* lease=desktop.Present(head);
+            if(!lease || (fixture.visible&(1u<<head)) ||
+               !NvGlassReadPairingPrompt(*lease).Frame().generation)continue;
+            fixture.visible|=1u<<head;
+            KLog("RTX_INERT_FIXTURE opaque_loadv ticket=%lu head=%u",fixture.ticket,head);
+        }
+        return false;
+    }
+
+    if(obstructed || moved || now>=fixture.until || !g_rtxPairingCaptureFence.CanExport(fixture.captureEpoch)) {
+        KLog("RTX_INERT_FIXTURE refused stale_or_unready ticket=%lu",fixture.ticket);
+        fixture.Clear();
+        return false;
+    }
+    if(!checked)return false;
+    const RtxNeutralAuthority authority{fixture.generation,fixture.captureEpoch};
+    if(!g_rtxNeutral.Ready(fixture.ticket,fixture.owner,fixture.display,routes,authority,now))return false;
+
+    OutputLayout outputs;
+    CompositorGetOutputs(outputs);
+    RtxPairingDesktopLayout layout{};
+    layout.owner=fixture.owner;
+    layout.scene=fixture.ticket;
+    layout.heads=routes.heads;
+    for(uint32_t i=0;i<outputs.count;++i) {
+        if(!outputs.enabled(i))continue;
+        const auto head=NvGlassOutputHead(outputs.backends[i]);
+        if(head>=NvGlassHeads || layout.route[head] || !routes.route[head] ||
+           !RtxPairingFixtureLayer(outputs.outputs[i].w,outputs.outputs[i].h,layout.layers[head])) {
+            KLog("RTX_INERT_FIXTURE refused geometry ticket=%lu",fixture.ticket);
+            fixture.Clear();
+            return false;
+        }
+        layout.route[head]=routes.route[head];
+        if(i==0)layout.primary=head;
+    }
+    const auto panel=layout.layers[layout.primary];
+    layout.confirm={panel.x0+32,panel.y1-64,panel.x0+176,panel.y1-24};
+    layout.decline={panel.x1-176,panel.y1-64,panel.x1-32,panel.y1-24};
+    if(CompositorAttachNvPairingInertLocked(fixture.display,fixture.ticket,layout)) {
+        fixture.attached=true;
+        KLog("RTX_INERT_FIXTURE protected ticket=%lu heads=%u capture=closed",fixture.ticket,routes.heads);
+        CompositorMarkDirty();
+        CompositorWake();
+    } else if(desktop.Protected()) {
+        fixture.attached=true;
+        KLog("RTX_INERT_FIXTURE held uncertain_attach ticket=%lu",fixture.ticket);
+    }
+    return false;
+}
+#endif
 
 struct NeutralSubmission {
     bool bound=false;

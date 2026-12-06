@@ -13,6 +13,10 @@ struct BrookGpuNvDirectPolicy;
 #include <stdint.h>
 
 namespace brook {
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+void CompositorInitRtxPairingFixture();
+#endif
+
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 class RtxPairingDesktop;
 struct RtxPairingDesktopOps;

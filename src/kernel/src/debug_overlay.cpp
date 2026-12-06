@@ -714,6 +714,9 @@ static void DebugTcpSpawnOnce(uint32_t* running,const char* name)
 
 void DebugTcpSpawn()
 {
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    return;
+#endif
     DebugTcpSpawnOnce(&g_debugTcpSpawned,"debug_tcp");
 #if defined(BROOK_BRIDGE_V3)
     DebugTcpSpawnOnce(&g_debugRoSpawned,"debug_tcp_ro");

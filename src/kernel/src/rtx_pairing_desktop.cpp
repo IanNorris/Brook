@@ -96,6 +96,12 @@ bool RtxPairingDesktop::PrepareInert(const RtxPairingDesktopLayout& layout,const
         }
         auto* pixels=rasters_[head].PaintBuffer();
         for(uint32_t i=0;i<width*height;++i)pixels[i]=0xff25344a;
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+        // A fixed high-contrast stripe makes this disposable panel easy to
+        // recognize in local optical evidence. It contains no private view.
+        for(uint32_t y=0;y<height && y<12;++y)
+            for(uint32_t x=0;x<width;++x)pixels[y*width+x]=0xffdfae59;
+#endif
     }
     staged_=layout;
     return true;

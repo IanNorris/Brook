@@ -60,6 +60,8 @@ public:
                bool(snapshot & Visible)==visible;
     }
 
+    uint64_t Epoch() const { return State() >> Shift; }
+
     bool TryStamp(uint64_t& epoch) const
     {
         const uint64_t snapshot = State();

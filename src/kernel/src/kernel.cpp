@@ -783,6 +783,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
     brook::BootFeaturesInspect();
+#if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    brook::CompositorInitRtxPairingFixture();
+#endif
     {
         constexpr char flag[] = "logical-file-io";
         const auto request = brook::BootFeatureOverride(flag);

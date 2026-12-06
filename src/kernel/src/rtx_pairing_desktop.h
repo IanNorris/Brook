@@ -41,7 +41,7 @@ public:
 #if !defined(BROOK_HOST_TEST)
 private:
 #endif
-    friend bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout);
+    friend bool CompositorAttachNvPairingInertLocked(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout);
     bool PrepareInert(const RtxPairingDesktopLayout& layout,const RtxPairingStartupProof& proof);
     using CheckAttach=bool(*)(void*);
     bool CommitInert(const RtxPairingStartupProof& proof,uint64_t captureEpoch,uint64_t now,
