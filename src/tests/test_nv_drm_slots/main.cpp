@@ -87,6 +87,77 @@ void TestConcurrentCreates() {
     std::printf("concurrent creates: %d x %d x 2, no duplicates, no leaks\n", kThreads, kRounds);
 }
 
+void TestDeferredRcRetirement() {
+    SlotTable<2> slots;
+    RcChannelLifetimes<2> retirement;
+    constexpr uint32_t firstChid = 8, gr = 1, grCopy = 10, otherCopy = 11;
+    uint32_t victim, peer;
+    assert(slots.Reserve(&victim) && victim == 0 && retirement.Begin(victim));
+    assert(slots.Reserve(&peer) && peer == 1 && retirement.Begin(peer));
+    slots.Publish(victim);
+    slots.Publish(peer);
+
+    // Same wire shape passed by RuntimeEvent and copied by the drainer.
+    uint32_t rc[12]{};
+    const auto capture = [&](uint32_t engine, uint32_t chid, uint32_t gfid = 0,
+                             uint32_t len = 48, uint32_t grCe = 10) {
+        rc[0] = engine;
+        rc[1] = chid;
+        rc[2] = gfid;
+        return retirement.CaptureRmRc(reinterpret_cast<const uint8_t*>(rc), len, firstChid, grCe);
+    };
+    assert(!retirement.Apply(capture(gr, firstChid)));     // live, but not scheduled
+    retirement.ArmForSchedule(victim);
+    retirement.ArmForSchedule(peer);
+    assert(!retirement.Apply(capture(gr, firstChid, 1)));  // wrong GFID
+    assert(!retirement.Apply(capture(gr, firstChid, 0, 47))); // truncated
+    assert(!retirement.Apply(capture(otherCopy, firstChid))); // same numeric CHID, foreign engine
+    assert(!retirement.Apply(capture(grCopy, firstChid, 0, sizeof(rc), 0))); // no GRCE proof
+    assert(!retirement.Apply(capture(gr, firstChid - 1)));
+    assert(!retirement.Apply(capture(gr, firstChid + 2)));
+    assert(!retirement.Dead(victim) && !retirement.Dead(peer));
+
+    auto pending = capture(gr, firstChid);
+    assert(retirement.Apply(pending) && retirement.Apply(pending));
+    assert(retirement.Dead(victim) && !retirement.Dead(peer));
+    retirement.End(victim);
+    assert(!retirement.Apply(pending));   // closing invalidates the old ticket
+    slots.Release(victim);
+    uint32_t replacement;
+    assert(slots.Reserve(&replacement) && replacement == victim && retirement.Begin(replacement));
+    slots.Publish(replacement);
+    retirement.ArmForSchedule(replacement);
+    assert(!retirement.Apply(pending));   // event drained under the old owner
+    assert(!retirement.Dead(replacement) && !retirement.Dead(peer));
+    assert(retirement.Apply(capture(grCopy, firstChid))); // copy engine on verified GR runlist
+    assert(retirement.Dead(replacement) && !retirement.Dead(peer));
+
+    const auto reopen = [&] {
+        retirement.End(replacement);
+        slots.Release(replacement);
+        assert(slots.Reserve(&replacement) && replacement == victim && retirement.Begin(replacement));
+        slots.Publish(replacement);
+    };
+    reopen();
+    retirement.ArmForSchedule(replacement);
+    auto delayed = capture(gr, firstChid); // not a duplicate of an already applied fault
+    std::atomic<bool> reused{false};
+    std::thread drainer([&] {
+        while (!reused.load(std::memory_order_acquire)) std::this_thread::yield();
+        assert(!retirement.Apply(delayed));
+    });
+    reopen();
+    retirement.ArmForSchedule(replacement);
+    reused.store(true, std::memory_order_release);
+    drainer.join();
+    assert(!retirement.Dead(replacement) && !retirement.Dead(peer));
+
+    reopen();
+    retirement.MarkLocalFailure(replacement);  // scheduling RPC can fail before arm
+    assert(retirement.Dead(replacement) && !retirement.Apply(capture(gr, firstChid)));
+    assert(!retirement.Dead(peer));
+}
+
 void TestExhaustion() {
     Backend b;
     uint32_t ids[kSlots];
@@ -178,6 +249,7 @@ int main() {
     TestArenaHooks();
     TestStaleClientRecovery();
     TestConcurrentCreates();
+    TestDeferredRcRetirement();
     std::printf("test_nv_drm_slots: all passed\n");
     return 0;
 }

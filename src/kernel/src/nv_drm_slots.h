@@ -37,6 +37,82 @@ struct SlotTable {
     bool Live(uint32_t i) const { return i < N && __atomic_load_n(&state[i], __ATOMIC_ACQUIRE) == kLive; }
 };
 
+// Scalar render-channel identity at the time Brook dequeues an RM event.
+// RM's R570 RC payload does not carry a lifetime identifier. This only
+// protects the software deferral between dequeuing that event and marking it.
+template <uint32_t N>
+class RcChannelLifetimes {
+    static constexpr uint64_t kArmed = 1, kDead = 2, kFlags = kArmed | kDead;
+    uint64_t words[N]{};
+
+    uint64_t Read(uint32_t slot) const
+    {
+        return __atomic_load_n(&words[slot], __ATOMIC_ACQUIRE);
+    }
+
+public:
+    struct Ticket { uint32_t slot; uint64_t generation; };
+
+    // These transitions have a single writer, the SlotTable owner. Only
+    // Apply races it, and Apply cannot change the generation.
+    bool Begin(uint32_t slot)
+    {
+        const uint64_t generation = Read(slot) & ~kFlags;
+        if (generation > ~uint64_t{0} - (kFlags + 1)) return false;
+        __atomic_store_n(&words[slot], generation + kFlags + 1, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    void ArmForSchedule(uint32_t slot)
+    {
+        __atomic_fetch_or(&words[slot], kArmed, __ATOMIC_RELEASE);
+    }
+
+    void End(uint32_t slot)
+    {
+        __atomic_fetch_and(&words[slot], ~kArmed, __ATOMIC_RELEASE);
+    }
+
+    void MarkLocalFailure(uint32_t slot)
+    {
+        __atomic_fetch_or(&words[slot], kDead, __ATOMIC_RELEASE);
+    }
+
+    bool Dead(uint32_t slot) const { return (Read(slot) & kDead) != 0; }
+
+    Ticket CaptureRmRc(const uint8_t* payload, uint32_t bytes, uint32_t firstChid,
+                       uint32_t grRunlistCopyEngine) const
+    {
+        // NVIDIA R570 rpc_rc_triggered_v17_02. The optional journal follows
+        // the 48-byte fixed header. This target is little-endian x86-64.
+        if (!payload || bytes < 48) return {};
+        const auto read = [&](uint32_t offset) {
+            uint32_t value;
+            __builtin_memcpy(&value, payload + offset, sizeof(value));
+            return value;
+        };
+        const uint32_t engine = read(0), chid = read(4), gfid = read(8);
+        constexpr uint32_t gr0 = 1, copy0 = 9, copy9 = 18;
+        const bool grCopy = engine >= copy0 && engine <= copy9 && engine == grRunlistCopyEngine;
+        if (gfid != 0 || (engine != gr0 && !grCopy) || chid < firstChid ||
+            chid - firstChid >= N) return {};
+        const uint32_t slot = chid - firstChid;
+        const uint64_t current = Read(slot);
+        if (!(current & kArmed)) return {};
+        return {slot, current & ~kFlags};
+    }
+
+    bool Apply(Ticket ticket)
+    {
+        if (!ticket.generation || (ticket.generation & kFlags) || ticket.slot >= N) return false;
+        uint64_t expected = ticket.generation | kArmed;
+        const uint64_t marked = expected | kDead;
+        if (__atomic_compare_exchange_n(&words[ticket.slot], &expected, marked, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+        return expected == marked;   // duplicate for the same armed lifetime
+    }
+};
+
 // open() allocates the RM client and its objects; on failure close() frees what open tracked.
 // If the client allocation itself failed as a duplicate (is_stale_client()), a client with this
 // handle survived an earlier owner: free_stale() frees it (RM frees its whole object tree) and

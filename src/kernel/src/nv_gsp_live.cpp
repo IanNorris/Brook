@@ -236,7 +236,11 @@ void NocatVerb(uint32_t k) {
     o.raw("\""); o.send();
 }
 extern const nvdrm::Backend g_nvdBackend;   // M5 live backend (below)
-void NvdMarkDead(uint32_t chid);
+// Fault bookkeeping uses a scalar ticket, never a pointer into a slot.
+constexpr uint32_t kRenderChanSlots = 32;
+using NvdRcLifetimes = nvdrm::RcChannelLifetimes<kRenderChanSlots>;
+NvdRcLifetimes g_renderRc;
+NvdRcLifetimes::Ticket NvdObserveRmRc(const uint8_t* payload, uint32_t len);
 bool g_ceActiveFlag = false;   // mirrors g_cePresentState.active for Status (declared later)
 struct AutostartState { const char* status = "not run"; uint64_t start_ms = 0, p4_us = 0, ce_us = 0; } g_autostart;
 bool PathExists(const char* path) { auto* f = VfsOpen(path, VFS_O_STREAM); if (!f) return false; VfsRelease(f); return true; }
@@ -1806,6 +1810,7 @@ struct NoWait { bool operator()() { return false; } };
 constexpr uint32_t kEvPend = 16, kEvPendBytes = 1536;   // NOCAT records are 1244 B
 alignas(8) uint8_t g_evPend[kEvPend][kEvPendBytes];
 uint32_t g_evPendLen[kEvPend], g_evPendN = 0;
+NvdRcLifetimes::Ticket g_evPendRc[kEvPend];
 constexpr uint32_t kDpDisplayObject = 0x00730000;
 constexpr uint32_t kDpHpdObject = 0x007e0000, kDpIrqObject = 0x007e0001;
 bool g_dispObjectAllocated = false;   // NVC570 (NvGspDispControlLocked)
@@ -1836,10 +1841,14 @@ void RuntimeEvent(const uint8_t* m, uint32_t len) {   // nv-aux lock held
     if (fn == rm570::NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT) { ++g_liveEv.libos; return; }
     if (g_evPendN >= kEvPend) { ++g_evPendLost; return; }
     const uint32_t keep = len < kEvPendBytes ? len : kEvPendBytes;
-    __builtin_memcpy(g_evPend[g_evPendN], m, keep); g_evPendLen[g_evPendN] = keep; ++g_evPendN;
+    __builtin_memcpy(g_evPend[g_evPendN], m, keep);
+    g_evPendLen[g_evPendN] = keep;
+    g_evPendRc[g_evPendN] = fn == rm570::NV_VGPU_MSG_EVENT_RC_TRIGGERED && keep >= kRpcHdr
+        ? NvdObserveRmRc(m + kRpcHdr, keep - kRpcHdr) : NvdRcLifetimes::Ticket{};
+    ++g_evPendN;
 }
 void FaultShadowDrain();
-void LogEvent(const uint8_t* m, uint32_t len) {
+void LogEvent(const uint8_t* m, uint32_t len, NvdRcLifetimes::Ticket ticket) {
     namespace rm = rm570;
     const uint32_t fn = Get32(m + offsetof(rm::rpc_message_header_v, function));
     const uint8_t* p = m + kRpcHdr;
@@ -1852,7 +1861,12 @@ void LogEvent(const uint8_t* m, uint32_t len) {
             ++g_liveEv.rc;
             KPrintf("nv-gsp: RM event at %lu ms: RC Xid %u engine %u chid %u level %u scope %u fault %x:%08x type %u\n", ms,
                     u32(16), u32(0), u32(4), u32(12), u32(20), u32(32), u32(28), u32(36));
-            NvdMarkDead(u32(4));
+            // The observed chid may have been destroyed and reused since
+            // RuntimeEvent. Do not mark a newer lifetime.
+            if (!g_renderRc.Apply(ticket)) {
+                KPrintf("nv-gsp: RC retirement skipped engine=%u chid=%u reason=%s\n",
+                        u32(0), u32(4), ticket.generation ? "stale" : "unmatched");
+            }
             StallWatchTrigger("rm rc");
             break;
         case rm::NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED: ++g_liveEv.mmu; KPrintf("nv-gsp: RM event at %lu ms: MMU fault queued\n", ms); FaultShadowDrain(); break;
@@ -1897,6 +1911,7 @@ void EventThread(void*) {
     constexpr uint32_t kPend = 16, kPendBytes = 1536;   // NOCAT records are 1244 B; RC/OS error are small
     alignas(8) static uint8_t pend[kPend][kPendBytes];
     static uint32_t pend_len[kPend];
+    static NvdRcLifetimes::Ticket pend_rc[kPend];
     uint32_t npend = 0;
     for (;;) {
         SchedulerSleepMs(500);
@@ -1920,7 +1935,11 @@ void EventThread(void*) {
                 FlushRange(g_rm->objs.q.msgq(), kQueueBytes);
             }
             npend = g_evPendN < kPend ? g_evPendN : kPend;
-            for (uint32_t i = 0; i < npend; ++i) { __builtin_memcpy(pend[i], g_evPend[i], g_evPendLen[i]); pend_len[i] = g_evPendLen[i]; }
+            for (uint32_t i = 0; i < npend; ++i) {
+                __builtin_memcpy(pend[i], g_evPend[i], g_evPendLen[i]);
+                pend_len[i] = g_evPendLen[i];
+                pend_rc[i] = g_evPendRc[i];
+            }
             g_evPendN = 0;
             ++g_liveEv.drains;
             if (ticks % 10 == 0 && g_staticValid && PathExists("/etc/nv-gsp-pstate-poll")) {
@@ -1944,7 +1963,7 @@ void EventThread(void*) {
         }
         NvAuxRelease(lock);
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
-        for (uint32_t i = 0; i < npend; ++i) LogEvent(pend[i], pend_len[i]);
+        for (uint32_t i = 0; i < npend; ++i) LogEvent(pend[i], pend_len[i], pend_rc[i]);
         npend = 0;
         const uint32_t claimed = __atomic_load_n(&g_slowReadN, __ATOMIC_RELAXED);
         for (const uint32_t n = claimed < kSlowReads ? claimed : kSlowReads; g_slowReadLogged < n; ++g_slowReadLogged) {
@@ -3086,7 +3105,7 @@ namespace nvd {
 // below PageOwners::kFree; nv_drm.cpp's open-file table (kMaxFiles) must not be smaller.
 // Channels (kMaxChans) and their chids are unchanged: an extra VAS has no channel until NVK
 // creates one, and channel exhaustion is its own error.
-constexpr uint32_t kMaxVas = 64, kMaxChans = 32, kChidFirst = 8, kChidCount = 56;
+constexpr uint32_t kMaxVas = 64, kMaxChans = kRenderChanSlots, kChidFirst = 8, kChidCount = 56;
 constexpr uint32_t kClientBase = 0xc1d20000;            // + vas * 0x400
 constexpr uint64_t kCtxVa = nvdrm::kKernelVaBase;
 constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, kernel push, semaphore
@@ -3112,8 +3131,8 @@ nvdrm::SlotTable<kMaxVas> g_vasSlots;    // slot ownership (create/destroy race,
 nvdrm::SlotTable<kMaxChans> g_chanSlots;
 uint64_t g_vasSlotFailures = 0;
 uint32_t g_vasLive = 0, g_vasPeak = 0;   // VASes published now / most at once this boot (nv-gsp mem)
-volatile bool g_dead[kChidFirst + kChidCount];
 uint32_t g_grce = 0;                  // GR runlist copy engine (RM engine type), from the device info table
+uint32_t g_rcGrCe = 0;                // Same namespace as GR, only with a known runlist (under AUX).
 volatile bool g_minObjects = false;   // `nv-gsp drm minobj on`: only TURING_A + COMPUTE_A on channels (Xid 62 A/B)
 // GR arena reuse (nv_vram_recycle.h): owner ids 1..kMaxVas for a VAS (its GMMU tables),
 // kChanOwner + slot for a channel (instance block, USERD, context buffers). Set only inside an
@@ -3417,7 +3436,9 @@ const char* NvdMmuInvalidate(const ChipOps& c, uint32_t vas, bool teardown = fal
             unsigned(teardown), reason, r.word, (unsigned long)r.elapsed_us);
     return reason;
 }
-void NvdMarkDead(uint32_t chid) { if (chid >= nvd::kChidFirst && chid < nvd::kChidFirst + nvd::kChidCount) nvd::g_dead[chid] = true; }
+NvdRcLifetimes::Ticket NvdObserveRmRc(const uint8_t* payload, uint32_t len) {
+    return g_renderRc.CaptureRmRc(payload, len, nvd::kChidFirst, nvd::g_rcGrCe);
+}
 
 nvdrm::VramHeap g_visibleHeap;
 IrqSpinLock g_visibleLock{};
@@ -4125,9 +4146,10 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     static_assert(nvd::kMaxChans <= nvd::kChidCount, "a chid per channel slot");
     uint32_t i = 0;
     if (!nvd::g_chanSlots.Reserve(&i)) return false;
+    if (!g_renderRc.Begin(i)) { nvd::g_chanSlots.Release(i); return false; }
     const uint32_t chid = nvd::kChidFirst + i;
     nvd::Chan& ch = nvd::g_chan[i];
-    ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid; nvd::g_dead[chid] = false;
+    ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid;
     auto sys = [](M2Sys* m, uint32_t bytes) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
         m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
     const uint32_t push_bytes = g_nvdGartL2Cache ? kCachedPushBytes : kGpuPushSlots * kUncachedPushSlotBytes;
@@ -4182,6 +4204,16 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                     if (e >= rm::RM_ENGINE_TYPE_COPY0 && e <= rm::RM_ENGINE_TYPE_COPY9 &&
                         t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST] == gr_rl) nvd::g_grce = e;
                 }
+                // R570 resolves a CHID manager by runlist when it is not
+                // global. NV2080 and RM use the same COPY0..COPY9 values.
+                bool consistent = gr_rl != ~0u && nvd::g_grce;
+                for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && consistent; ++k) {
+                    const auto& info = t.entries[k].engineData;
+                    const uint32_t engine = info[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE];
+                    if ((engine == rm::RM_ENGINE_TYPE_GR0 || engine == nvd::g_grce) &&
+                        info[rm::ENGINE_INFO_TYPE_RUNLIST] != gr_rl) consistent = false;
+                }
+                if (consistent) nvd::g_rcGrCe = nvd::g_grce;
                 KPrintf("nv-drm: GR runlist %u copy engine (GRCE) engine type 0x%x\n", gr_rl, nvd::g_grce);
                 if (!__atomic_load_n(&g_engN, __ATOMIC_RELAXED)) {   // engine list for the fence statistics (g_fenceBusy)
                     uint32_t n = 0;
@@ -4242,24 +4274,30 @@ bool NvdChanDestroy(void*, uint32_t chan) {
         safe_to_release = closed && ch.cached_fence.Retired(complete);
         if (!safe_to_release) nvd::g_vas[ch.vas].gart_retire_uncertain = true;
     }
+    g_renderRc.End(chan);
     ch.used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
     nvgpustats::g_stats.ChanClose(chan);
     g_perfFeed.Close(chan);
     if (closed) nvd::g_chanSlots.Release(chan);
     return safe_to_release;
 }
-bool NvdSchedule(nvd::Chan& ch) {
+bool NvdSchedule(uint32_t slot, nvd::Chan& ch) {
     namespace rm = rm570;
     GrScope& s = ch.s;
     const bool ok = NvdWithRm("channel schedule", [&](auto& x, auto&, const ChipOps&) {
         rm::NVA06F_CTRL_BIND_PARAMS bp = {rm::gr::RM_ENGINE_TYPE_GR0};
         rm::NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sp = {1, 0};
         rm::NVC36F_CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS tk = {};
+        if (!s.h_priority_group &&
+            !x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp)))
+            return x.fail("BIND");
+        // An RC can arrive during the scheduling RPC. The slot has not
+        // previously been eligible for a channel-lifetime observation.
+        g_renderRc.ArmForSchedule(slot);
         if (s.h_priority_group) {
             if (!x.api.Control(s.base, s.h_priority_group, rm::NVA06C_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp)))
                 return x.fail("TSG GPFIFO_SCHEDULE");
         } else {
-            if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) return x.fail("BIND");
             if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) return x.fail("GPFIFO_SCHEDULE");
         }
         if (!x.api.Control(s.base, s.h_chan, rm::NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tk, sizeof(tk))) return x.fail("token");
@@ -4274,7 +4312,10 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     namespace h = rm570::host;
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
     nvd::Chan& ch = nvd::g_chan[chan];
-    if (!ch.scheduled && !NvdSchedule(ch)) { nvd::g_dead[ch.chid] = true; return false; }   // chan_error then fails the job
+    if (!ch.scheduled && !NvdSchedule(chan, ch)) {
+        g_renderRc.MarkLocalFailure(chan);    // chan_error then fails the job
+        return false;
+    }
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning) return false;
     NvAuxLock* lock = NvAuxSharedLock();
@@ -4360,7 +4401,7 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
     return done;
 }
 bool NvdChanError(void*, uint32_t chan) {
-    return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || nvd::g_dead[nvd::g_chan[chan].chid] || !g_rmRunning;
+    return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || g_renderRc.Dead(chan) || !g_rmRunning;
 }
 bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void* destination) {
     // The file's live mapping pins this backing. The system allocator already
