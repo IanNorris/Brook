@@ -18,6 +18,8 @@ extern "C" uint32_t FutexSnapshotTask(uint32_t pid, brook::FutexTaskSnapshot* ou
 extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnation, char* buffer, uint32_t capacity);
 #include "synthetic_system_files.h"
 #include "proc_inode.h"
+#include "proc_auxv.h"
+#include "syscall_internal.h"
 #include "vfs.h"
 #include "process.h"
 #include "pid_namespace.h"
@@ -223,6 +225,8 @@ struct ProcPriv {
     uint8_t mapKind; // 1 UID, 2 GID, 3 setgroups; independent namespace lease
     uint8_t sysDirectory; // ProcSysDirectory: fixed /proc/sys and /proc/net listings
     bool commandLine;
+    bool auxiliaryVector;
+    uint64_t auxvImageIdentity;
     bool environment;     // /proc/<pid>/environ (commandLine set too): the environment strings
     uint32_t ownerUid;    // environ: readable by root or this uid only
     bool residentStatusPending;
@@ -271,12 +275,71 @@ static int ProcAppendResidentStatus(ProcPriv& status)
     return 0;
 }
 
+// The descriptor identifies a task incarnation plus the exec image observed
+// at open. Reading never follows a reused PID or exposes a replacement exec.
+struct ProcAuxvTarget {
+    Process* task = nullptr;
+    AddressSpaceState* image = nullptr;
+    ~ProcAuxvTarget() {
+        AddressSpaceUnref(image);
+        if (task) ProcessUnref(task);
+    }
+
+    int acquire(uint16_t pid, uint64_t incarnation) {
+        task = SchedulerFindProcessReference(pid);
+        if (!task || task->incarnation != incarnation) return -3;
+        bool exists = false;
+        image = SchedulerReferenceProcessAddressSpace(pid, incarnation, &exists);
+        return exists ? 0 : -3;
+    }
+};
+
+static int ProcAuxvRead(const ProcPriv& file, void* buf, uint64_t len, uint64_t* offset)
+{
+    if (!len) return 0;
+    auto* reader = ProcessCurrent();
+    KernelOperationGuard operation(reader);
+    ProcAuxvTarget target;
+    if (const int error = target.acquire(file.pid, file.incarnation)) return error;
+    if (!target.image || target.image->identity != file.auxvImageIdentity) return 0;
+    if (!ProcessCanReadAuxv(reader, target.task, target.image)) return -13;
+
+    uint64_t words[AddressSpaceState::SavedAuxvWords];
+    uint32_t size;
+    KRwLockReadLock(&target.image->mutation);
+    const bool valid = ProcAuxvByteCount(target.image->savedAuxv, target.image->savedAuxvWords,
+                                       AddressSpaceState::SavedAuxvWords,size);
+    if (valid && size) memcpy(words,target.image->savedAuxv,size);
+    KRwLockReadUnlock(&target.image->mutation);
+    if (!valid) return -5;
+
+    // Credentials or the image can change during the snapshot. Revalidate
+    // before delivery. No foreign mapping lock survives the user copy.
+    bool exists = false;
+    auto* current = SchedulerReferenceProcessAddressSpace(file.pid,file.incarnation,&exists);
+    const bool unchanged = current == target.image;
+    AddressSpaceUnref(current);
+    if (!unchanged) return exists ? 0 : -3;
+    if (!ProcessCanReadAuxv(reader,target.task,target.image)) return -13;
+
+    const uint32_t bytes = ProcAuxvReadLength(size,*offset,len);
+    if (!bytes) return 0;
+    const auto* source = reinterpret_cast<const uint8_t*>(words) + *offset;
+    uint32_t copied = bytes;
+    if (reinterpret_cast<uint64_t>(buf) < 0x0000800000000000ULL)
+        copied = CopyToUserBytes(reinterpret_cast<uint64_t>(buf),source,bytes);
+    else memcpy(buf,source,bytes);
+    *offset += copied;
+    return copied ? int(copied) : -14;
+}
+
 // VnodeOps for procfs files
 static int ProcFileOpen(Vnode*, int) { return 0; }
 
 static int ProcFileRead(Vnode* vn, void* buf, uint64_t len, uint64_t* offset)
 {
     auto* pp = static_cast<ProcPriv*>(vn->priv);
+    if (pp && pp->auxiliaryVector) return ProcAuxvRead(*pp,buf,len,offset);
     if (pp && pp->commandLine) {
         if (pp->environment) {   // Linux: PTRACE_MODE_READ; here: root or the same uid
             Process* reader=ProcessCurrent();
@@ -335,7 +398,7 @@ static int ProcFileStat(Vnode* vn, VnodeStat* st)
 {
     auto* pp = static_cast<ProcPriv*>(vn->priv);
     st->size = pp ? __atomic_load_n(&pp->size, __ATOMIC_ACQUIRE) : 0;
-    st->isDir = false;st->mode=0100444;st->dev=0x70726f63;
+    st->isDir = false;st->mode=pp && pp->auxiliaryVector?0100400:0100444;st->dev=0x70726f63;
     st->nlink=1;
     if(vn->backendObject)if(int error=ProcOpenedIdentity(vn,st))return error;
     return 0;
@@ -1276,6 +1339,37 @@ static Vnode* GenPidCmdline(const ProcessSnapshot& proc)
         auto* pp=static_cast<ProcPriv*>(node->priv);
         pp->commandLine=true;pp->pid=proc.pid;pp->incarnation=proc.incarnation;
     }
+    return node;
+}
+
+// /proc/[pid]/auxv publishes the original native ELF64 auxv. It does not
+// reconstruct the vector from the target's writable user stack.
+static Vnode* OpenPidAuxv(const ProcessSnapshot& proc, int flags, int* error)
+{
+    if (flags & ~VFS_O_METADATA) { *error=-13;return nullptr; }
+    uint64_t identity = 0;
+    if (!(flags & VFS_O_METADATA)) {
+        auto* reader = ProcessCurrent();
+        KernelOperationGuard operation(reader);
+        ProcAuxvTarget target;
+        if ((*error = target.acquire(proc.pid,proc.incarnation))) return nullptr;
+        if (target.image) {
+            // The retained proc backend delegates the normal file-mode
+            // check to this opener before the ptrace-read check.
+            if (ProcessCheckFileAccess(reader,proc.euid,proc.egid,0100400,4) ||
+                !ProcessCanReadAuxv(reader,target.task,target.image)) {
+                *error=-13;return nullptr;
+            }
+            identity = target.image->identity;
+        }
+    }
+    auto* node = MakeProcVnode(nullptr,0);
+    if (!node) { *error=-12;return nullptr; }
+    auto* file = static_cast<ProcPriv*>(node->priv);
+    file->auxiliaryVector = true;
+    file->pid = proc.pid;
+    file->incarnation = proc.incarnation;
+    file->auxvImageIdentity = identity;
     return node;
 }
 
@@ -2270,8 +2364,11 @@ static ProcPidEntry g_pidEntries[] = {
     { "shmframes", GenPidShmFrames },
     { "comm",    GenPidComm },          // writable (thread_diag.h)
     { "brook_syscalls", GenPidSyscallCounts }, // writable: any write resets
+    { "auxv", nullptr }, // flag-aware opener and authorization
 };
 static constexpr uint32_t NUM_PID_ENTRIES = sizeof(g_pidEntries) / sizeof(g_pidEntries[0]);
+static constexpr uint32_t PROC_PID_AUXV = 18;
+static_assert(NUM_PID_ENTRIES == PROC_PID_AUXV + 1);
 
 static bool StrEqProc(const char* a, const char* b)
 {
@@ -2394,8 +2491,11 @@ Vnode* ProcFsOpen(const char* relPath, int flags)
     ProcLookup path;
     if (!LookupProcPid(resolved, &path)) return nullptr;
     if (!path.rest[0] || StrEqProc(path.rest, "fd") || StrEqProc(path.rest,"ns")) return ProcFsOpenDir(resolved);
-    for (uint32_t i = 0; i < NUM_PID_ENTRIES; ++i)
-        if (StrEqProc(path.rest, g_pidEntries[i].name)) return g_pidEntries[i].gen(path.snap);
+    for (uint32_t i = 0; i < NUM_PID_ENTRIES; ++i) {
+        if (!StrEqProc(path.rest,g_pidEntries[i].name)) continue;
+        if (i == PROC_PID_AUXV) { int error;return OpenPidAuxv(path.snap,flags,&error); }
+        return g_pidEntries[i].gen(path.snap);
+    }
     if(auto kind=ProcMapKind(path.rest))return GenPidUserMap(path.snap,kind);
     int fd;
     if (ProcFdNumber(path.rest, &fd)) return GenPidFdLink(path.snap.pid, fd, path.snap.incarnation);
@@ -2446,7 +2546,7 @@ int ProcFsStatPath(const char* relPath, VnodeStat* st)
     }
     for (uint32_t i = 0; i < NUM_PID_ENTRIES; ++i)
         if (StrEqProc(path.rest, g_pidEntries[i].name))
-        { st->size = 0; st->isDir = false; return 0; }
+        { st->size = 0; st->isDir = false; if (i==PROC_PID_AUXV) st->mode=0100400;return 0; }
     if(ProcMapKind(path.rest)) {st->isDir=false;st->mode=0100644;st->size=0;return 0;}
     int fd;
     FdSnapshot snap;

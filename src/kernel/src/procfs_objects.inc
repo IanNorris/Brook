@@ -2,7 +2,7 @@
 // every per-task operation checks the captured incarnation. No Process strong
 // reference is kept (cwd=/proc/self must not create a Process ownership cycle).
 static constexpr uint32_t PROC_PID_EXE=5,PROC_PID_CWD=6,PROC_PID_ROOT=8;
-static_assert(NUM_PID_ENTRIES==18,"Update retained proc PID entry indices when changing the catalog");
+static_assert(NUM_PID_ENTRIES==19,"Update retained proc PID entry indices when changing the catalog");
 // comm and brook_syscalls accept writes; their write ops check the target.
 static constexpr uint32_t PROC_PID_COMM=16,PROC_PID_SYSCALL_COUNTS=17;
 
@@ -131,6 +131,7 @@ static int ProcObjectStat(VfsObject* object,VnodeStat* out)
         // credentials. Syscall stat conversion maps these canonical IDs.
         out->uid=snapshot.euid;out->gid=snapshot.egid;
     }
+    if(value->kind==ProcObjectKind::PidFile && value->index==PROC_PID_AUXV)out->mode=0100400;
     if(ProcWritablePidFile(value))out->mode=0100644;
     if(value->kind==ProcObjectKind::UserMap) {out->mode=0100644;out->uid=value->userNamespace?value->userNamespace->owner:0;}
     if (value->kind == ProcObjectKind::BootId) out->size = ProcBootIdBytes;
@@ -178,6 +179,8 @@ static int ProcObjectAccess(VfsObject* object,uint8_t required,bool realIds)
         UserNamespaceRelease(scope);
         return allowed ? 0 : -13;
     }
+    if(value->kind==ProcObjectKind::PidFile && value->index==PROC_PID_AUXV)
+        return ProcessCheckFileAccess(ProcessCurrent(),stat.uid,stat.gid,stat.mode,required,realIds);
     if((required&2) && !ProcWritablePidFile(value))return -13;
     return (required&1) && !stat.isDir?-13:0;
 }
@@ -424,6 +427,9 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
         Vnode* (*const generators[])()={GenNetDev,GenNetTcp,GenNetUdp,GenNetSockstat,GenNetRoute,GenNetIfInet6};
         static_assert(sizeof(generators)/sizeof(*generators)==ProcNetFiles);
         node=generators[value->index]();
+    } else if(value->kind==ProcObjectKind::PidFile && value->index==PROC_PID_AUXV) {
+        node=OpenPidAuxv(snapshot,flags,error);
+        if(!node)return nullptr;
     } else if(value->kind==ProcObjectKind::PidFile)node=g_pidEntries[value->index].gen(snapshot);
     else { *error=-40;return nullptr; }
     if(!node) { *error=-12;return nullptr; }
