@@ -15,6 +15,11 @@
 #include "string.h"
 #include "update/bridge_v3.h"
 #include "update/payload.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "spinlock.h"
+#include "usb_system.h"
+#include "update/debug_pairing_state.h"
+#endif
 
 namespace brook {
 namespace {
@@ -39,6 +44,48 @@ uint8_t bootId[16]{};
 char policySha[65]{};
 char initrdSha[65]{};
 bool authAvailable = false;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool pairingBootReady = false;
+SpinLock pairedPolicyLock{};
+Operator pairedOperators[debug_pairing::StoreOperators]{};
+unsigned pairedOperatorCount = 0;
+uint8_t pairedDeviceSeed[32]{};
+uint64_t pairedGeneration = 1;
+unsigned pairedCommands = 0;
+
+struct PairedPolicyGuard {
+    PairedPolicyGuard() { SpinLockAcquire(&pairedPolicyLock); }
+    ~PairedPolicyGuard() { SpinLockRelease(&pairedPolicyLock); }
+};
+
+struct PairedCommand {
+    uint64_t generation = 0;
+    bool dispatched = false;
+
+    bool Current() const
+    {
+        PairedPolicyGuard lock;
+        return generation && generation == pairedGeneration;
+    }
+
+    bool Dispatch()
+    {
+        if (!UsbSystemPairingBackingAvailable()) return false;
+        PairedPolicyGuard lock;
+        if (!generation || generation != pairedGeneration) return false;
+        ++pairedCommands;
+        dispatched = true;
+        return true;
+    }
+
+    ~PairedCommand()
+    {
+        if (!dispatched) return;
+        PairedPolicyGuard lock;
+        --pairedCommands;
+    }
+};
+#endif
 
 void EncodeHex(char* out, const uint8_t* bytes, unsigned count)
 {
@@ -240,10 +287,58 @@ bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientB
                            client, server, proof);
 }
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3ClientBytes],
+                        BrookBridgeV3ClientHello& request, PairedCommand& grant, uint64_t deadline)
+{
+    if (!BrookBridgeV3DecodePairedClient(&request, client) ||
+        request.protocol != BrookBridgeV3Command ||
+        !pairingBootReady || !UsbSystemPairingBackingAvailable())
+        return false;
+    uint8_t key[32]{};
+    EphemeralKey deviceSeed;
+    {
+        PairedPolicyGuard lock;
+        for (unsigned i=0;i<pairedOperatorCount;++i) {
+            if (!BrookUpdateEqual(pairedOperators[i].id,request.operator_id,sizeof(request.operator_id)))
+                continue;
+            memcpy(key,pairedOperators[i].key,sizeof(key));
+            memcpy(deviceSeed.bytes,pairedDeviceSeed,sizeof(deviceSeed.bytes));
+            grant.generation=pairedGeneration;
+            break;
+        }
+    }
+    if (!grant.generation) return false;
+    EphemeralKey privateKey;
+    BrookBridgeV3ServerHello challenge{};
+    if (!StrongRandomBytes(privateKey.bytes,sizeof(privateKey.bytes)) ||
+        !Nonzero(privateKey.bytes,sizeof(privateKey.bytes)) ||
+        !StrongRandomBytes(challenge.nonce,sizeof(challenge.nonce)) ||
+        !Nonzero(challenge.nonce,sizeof(challenge.nonce)))
+        return false;
+    memcpy(challenge.boot_id,bootId,sizeof(bootId));
+    crypto_x25519_public_key(challenge.ephemeral,privateKey.bytes);
+    uint8_t server[BrookBridgeV3DeviceServerBytes], proof[BrookBridgeV3ProofBytes];
+    // The signed challenge permits the pinned client to learn a new boot.
+    // Only an exact boot pin qualifies for READY or command dispatch.
+    return BrookBridgeV3ProveDevice(server,&challenge,client,deviceSeed.bytes) &&
+        WriteExact(session.socket,server,sizeof(server),deadline) &&
+        BrookUpdateEqual(bootId,request.boot_id,sizeof(bootId)) &&
+        ReadExact(session.socket,proof,sizeof(proof),deadline) &&
+        BrookBridgeV3VerifyPaired(proof,key,client,server) &&
+        grant.Current() && UsbSystemPairingBackingAvailable() &&
+        BrookBridgeV3StartPaired(&session.incoming,&session.outgoing,privateKey.bytes,
+                               request.ephemeral,client,server,proof);
+}
+#endif
+
 }
 
 void DebugBridgeV3Initialize()
 {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    pairingBootReady = false;
+#endif
     HashHex(policySha, reinterpret_cast<const uint8_t*>(BrookBridgeV3OperatorKeys),
             sizeof(BrookBridgeV3OperatorKeys) - 1);
     for (unsigned i = 0; i < OperatorCount; ++i) {
@@ -256,9 +351,58 @@ void DebugBridgeV3Initialize()
     if (StrongRandomBytes(bootId, sizeof(bootId)) && Nonzero(bootId, sizeof(bootId))) {
         char epoch[33];
         EncodeHex(epoch, bootId, sizeof(bootId));
-        authAvailable = DebugEpochInitialize(epoch) && DebugEpochMatches(epoch) && OperatorCount;
+        const bool identityReady = DebugEpochInitialize(epoch) && DebugEpochMatches(epoch);
+        authAvailable = identityReady && OperatorCount;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        pairingBootReady = identityReady;
+#endif
     }
 }
+
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
+{
+    if (!pairingBootReady || !UsbSystemPairingBackingAvailable()) return false;
+    memcpy(out,bootId,sizeof(bootId));
+    return true;
+}
+
+bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state)
+{
+    if (!pairingBootReady || !UsbSystemPairingBackingAvailable() ||
+        !debug_pairing::ValidStoreState(state))
+        return false;
+    Operator verified[debug_pairing::StoreOperators]{};
+    for (unsigned i=0;i<state.count;++i) {
+        if (!crypto_eddsa_public_key_is_valid(state.operatorKey[i])) return false;
+        memcpy(verified[i].key,state.operatorKey[i],sizeof(verified[i].key));
+        BrookBridgeV3OperatorId(verified[i].id,verified[i].key);
+    }
+    PairedPolicyGuard lock;
+    if (pairedCommands || pairedGeneration >= ~uint64_t{0}-1) return false;
+    memcpy(pairedOperators,verified,sizeof(pairedOperators));
+    if (state.count) memcpy(pairedDeviceSeed,state.deviceSeed,sizeof(pairedDeviceSeed));
+    else crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
+    pairedOperatorCount=state.count;
+    ++pairedGeneration;
+    return true;
+}
+
+void DebugBridgeV3RevokeLocalPairing()
+{
+    PairedPolicyGuard lock;
+    pairedOperatorCount=0;
+    crypto_wipe(pairedOperators,sizeof(pairedOperators));
+    crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
+    if (pairedGeneration != ~uint64_t{0}) ++pairedGeneration;
+}
+
+bool DebugBridgeV3LocalCommandsDrained()
+{
+    PairedPolicyGuard lock;
+    return pairedCommands==0;
+}
+#endif
 
 void DebugBridgeV3LogBoot()
 {
@@ -296,8 +440,17 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
 
     Session session(socket);
     BrookBridgeV3ClientHello request{};
-    if (!Authenticate(session, client, request, helloDeadline) ||
-        !session.Send(BrookBridgeV3Ready, 0, helloDeadline)) return;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    const bool paired=client[9]==BrookBridgeV3DeviceIdentitySuite;
+    PairedCommand grant;
+    if (paired) {
+        if (!AuthenticatePaired(session,client,request,grant,helloDeadline) ||
+            !grant.Current() || !UsbSystemPairingBackingAvailable())
+            return;
+    } else
+#endif
+    if (!Authenticate(session,client,request,helloDeadline)) return;
+    if (!session.Send(BrookBridgeV3Ready,0,helloDeadline)) return;
 
     const uint64_t requestDeadline = ApicTickCount() + RequestTimeoutMs;
     char command[DebugBridgeV3CommandBytes];
@@ -307,6 +460,12 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
         !session.Read(BrookBridgeV3End, nullptr, 0, endLength, requestDeadline)) return;
     command[--length] = '\0';
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if (paired && !grant.Dispatch()) {
+        crypto_wipe(command,sizeof(command));
+        return;
+    }
+#endif
     if (!DebugChannelSetReplyWriter(WriteEncryptedReply,&session,true,readOnly))return;
     const char* body=command+1;
     while(*body>='0' && *body<='9')++body;

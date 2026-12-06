@@ -2034,6 +2034,13 @@ static int ge_nonzero_prime_order(const ge *point)
 	return crypto_verify32(compressed, identity) == 0;
 }
 
+int crypto_eddsa_public_key_is_valid(const u8 public_key[32])
+{
+	ge minus_A;
+	return !ge_frombytes_neg_vartime(&minus_A, public_key) &&
+	       ge_canonical_neg(&minus_A, public_key) && ge_nonzero_prime_order(&minus_A);
+}
+
 static int eddsa_check_equation(const u8 signature[64], const u8 public_key[32],
                                 const u8 h[32], int strict)
 {

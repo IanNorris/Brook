@@ -243,6 +243,8 @@ int crypto_eddsa_check_equation(const uint8_t signature[64],
 int crypto_eddsa_check_equation_strict(const uint8_t signature[64],
                                       const uint8_t public_key[32],
                                       const uint8_t h[32]);
+// Returns 1 only for a canonical encoding of a nonzero prime-order point.
+int crypto_eddsa_public_key_is_valid(const uint8_t public_key[32]);
 
 
 // Chacha20

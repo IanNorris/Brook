@@ -1,6 +1,11 @@
 #include "debug_bridge_v3.h"
 #include "net.h"
 #include "update/bridge_v3.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "update/debug_pairing_state.h"
+#include "monocypher.h"
+#include "monocypher-ed25519.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -16,6 +21,11 @@ char bootEpoch[33]{};
 char console[512]{};
 uint64_t now=1;
 bool idle=false, hasEntropy=true;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool pairingBacking=true, revokeBeforeDispatch=false, revokeInDispatch=false;
+unsigned pairedDispatches=0;
+bool lastRoleReadOnly=false;
+#endif
 
 std::string Hello(bool known, uint8_t protocol=BrookBridgeV3Command)
 {
@@ -37,11 +47,11 @@ std::string Hello(bool known, uint8_t protocol=BrookBridgeV3Command)
     return {reinterpret_cast<const char*>(wire),sizeof(wire)};
 }
 
-std::string Serve(std::string wire,bool local=false)
+std::string Serve(std::string wire,bool local=false,bool readOnly=false)
 {
     incoming=wire;
     outgoing.clear();
-    brook::DebugBridgeV3Serve(1,2,local,now+5);
+    brook::DebugBridgeV3Serve(1,2,local,now+5,readOnly);
     return outgoing;
 }
 }
@@ -62,6 +72,9 @@ int SockRecv(int,void* out,uint32_t len,bool)
     const auto count=std::min<size_t>(len,incoming.size());
     std::memcpy(out,incoming.data(),count);
     incoming.erase(0,count);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if (incoming.empty() && revokeBeforeDispatch) DebugBridgeV3RevokeLocalPairing();
+#endif
     return static_cast<int>(count);
 }
 int SockSendBefore(int,const void* source,uint32_t len,uint64_t)
@@ -75,11 +88,33 @@ int SockSendUntil(int sock,const void* source,uint32_t len,uint64_t deadline)
 }
 bool DebugEpochInitialize(const char* proposal){std::memcpy(bootEpoch,proposal,sizeof(bootEpoch));return true;}
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool UsbSystemPairingBackingAvailable(){return pairingBacking;}
+bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool encrypted,bool readOnly)
+{
+    assert(encrypted);
+    lastRoleReadOnly=readOnly;
+    return true;
+}
+void DebugChannelClearReplyWriter(){}
+void DebugPresenceRequestBegin(uint32_t){}
+void DebugPresenceRequestEnd(){}
+void DebugHandleCommand(const char*,uint32_t)
+{
+    ++pairedDispatches;
+    assert(!DebugBridgeV3LocalCommandsDrained());
+    if (revokeInDispatch) {
+        DebugBridgeV3RevokeLocalPairing();
+        assert(!DebugBridgeV3LocalCommandsDrained());
+    }
+}
+#else
 bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool,bool){assert(false);return false;}
 void DebugChannelClearReplyWriter(){assert(false);}
 void DebugPresenceRequestBegin(uint32_t){assert(false);}
 void DebugPresenceRequestEnd(){assert(false);}
 void DebugHandleCommand(const char*,uint32_t){assert(false);}
+#endif
 const char* BuildGitHash(){return "review-test";}
 extern "C" void KPrintf(const char* format,...)
 {
@@ -90,6 +125,91 @@ extern "C" void KPrintf(const char* format,...)
     va_end(args);
 }
 }
+
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+namespace {
+using namespace brook;
+using debug_pairing::StoreState;
+
+std::string PairedRequest(const StoreState& state,const uint8_t (&operatorSecret)[64],
+                          const char* command,bool wrongBoot=false)
+{
+    uint8_t clientPrivate[32]{},serverPrivate[32]{};
+    std::memset(clientPrivate,69,sizeof(clientPrivate));
+    std::memset(serverPrivate,1,sizeof(serverPrivate));
+    BrookBridgeV3ClientHello hello{};
+    hello.protocol=BrookBridgeV3Command;
+    hello.operation=1;
+    std::memset(hello.boot_id,wrongBoot?2:1,sizeof(hello.boot_id));
+    hello.transaction_id[0]=1;
+    hello.nonce[0]=2;
+    BrookBridgeV3OperatorId(hello.operator_id,state.operatorKey[0]);
+    crypto_x25519_public_key(hello.ephemeral,clientPrivate);
+    uint8_t client[BrookBridgeV3ClientBytes];
+    BrookBridgeV3EncodePairedClient(client,&hello);
+    BrookBridgeV3ServerHello challenge{};
+    std::memset(challenge.boot_id,1,sizeof(challenge.boot_id));
+    std::memset(challenge.nonce,1,sizeof(challenge.nonce));
+    crypto_x25519_public_key(challenge.ephemeral,serverPrivate);
+    uint8_t server[BrookBridgeV3DeviceServerBytes],proof[BrookBridgeV3ProofBytes];
+    assert(BrookBridgeV3ProveDevice(server,&challenge,client,state.deviceSeed));
+    BrookBridgeV3SignPaired(proof,operatorSecret,client,server);
+    BrookBridgeV3Stream request{},reply{};
+    assert(BrookBridgeV3StartPaired(&request,&reply,clientPrivate,challenge.ephemeral,client,server,proof));
+    std::string wire(reinterpret_cast<const char*>(client),sizeof(client));
+    wire.append(reinterpret_cast<const char*>(proof),sizeof(proof));
+    uint8_t header[BrookBridgeV3HeaderBytes],body[256]{},tag[BrookBridgeV3TagBytes];
+    const unsigned length=std::strlen(command);
+    assert(length<=sizeof(body));
+    const auto add=[&](uint8_t type,const char* plain,unsigned bytes) {
+        assert(BrookBridgeV3Seal(&request,header,body,tag,type,
+                                reinterpret_cast<const uint8_t*>(plain),bytes));
+        wire.append(reinterpret_cast<const char*>(header),sizeof(header));
+        wire.append(reinterpret_cast<const char*>(body),bytes);
+        wire.append(reinterpret_cast<const char*>(tag),sizeof(tag));
+    };
+    add(BrookBridgeV3Data,command,length);
+    add(BrookBridgeV3End,nullptr,0);
+    return wire;
+}
+
+void VerifyPairedCommandRoles()
+{
+    StoreState state{};
+    state.enabled=true;
+    state.count=1;
+    std::memset(state.deviceSeed,93,sizeof(state.deviceSeed));
+    uint8_t seed[32]{},secret[64]{};
+    std::memset(seed,67,sizeof(seed));
+    crypto_ed25519_key_pair(secret,state.operatorKey[0],seed);
+    const auto rw=PairedRequest(state,secret,"@123 bridge hardware reset\n");
+    const auto ro=PairedRequest(state,secret,"@123 bridge status\n");
+    assert(Serve(rw).empty() && pairedDispatches==0);
+    StoreState invalid=state;
+    std::memset(invalid.operatorKey[0],0,32);
+    invalid.operatorKey[0][0]=1; // compressed identity, invalid as an operator
+    assert(!DebugBridgeV3PublishLocalPairing(invalid));
+    pairingBacking=false;
+    assert(!DebugBridgeV3PublishLocalPairing(state));
+    pairingBacking=true;
+    assert(DebugBridgeV3PublishLocalPairing(state));
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==1 && !lastRoleReadOnly);
+    assert(Serve(ro,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
+    assert(Serve(rw,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
+    assert(Serve(PairedRequest(state,secret,"@123 bridge status\n",true)).size()==BrookBridgeV3DeviceServerBytes);
+    assert(pairedDispatches==2);
+    revokeBeforeDispatch=true;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2);
+    revokeBeforeDispatch=false;
+    assert(DebugBridgeV3PublishLocalPairing(state));
+    revokeInDispatch=true;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
+    revokeInDispatch=false;
+    assert(DebugBridgeV3LocalCommandsDrained() && Serve(rw).empty());
+    assert(brook::DebugBridgeV3Available()); // legacy policy is independent
+}
+} // namespace
+#endif
 
 int main()
 {
@@ -128,6 +248,9 @@ int main()
     const auto challenge=Serve(proof);
     assert(challenge.size()==BrookBridgeV3ServerBytes && challenge.compare(0,7,"BRKSRV3")==0);
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    VerifyPairedCommandRoles();
+#endif
     idle=true;
     const uint64_t started=now;
     assert(Serve("BRK").empty());

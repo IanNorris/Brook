@@ -1530,13 +1530,19 @@ add_test(NAME test_rtx_pairing_suite2 COMMAND python3
     "${BROOK_ROOT}/scripts/test_debug_pairing_bridge_fixture.py"
     "$<TARGET_FILE:bridge_v3_interop>" "${BROOK_ROOT}/tools/testdata/debug-pairing-v3-suite2.json")
 
-add_host_test(test_debug_bridge_v3_listener "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
-target_compile_definitions(test_debug_bridge_v3_listener PRIVATE BROOK_HOST_TEST BROOK_BRIDGE_V3=1)
-target_compile_options(test_debug_bridge_v3_listener PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
-    "-iquote${BROOK_ROOT}/src/shared")
-target_include_directories(test_debug_bridge_v3_listener PRIVATE
-    "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener" "${BROOK_ROOT}/src/third_party/monocypher")
-target_link_libraries(test_debug_bridge_v3_listener PRIVATE bridge_v3_interop)
+foreach(listener test_debug_bridge_v3_listener test_rtx_paired_command)
+    add_executable(${listener}
+        "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener/main.cpp"
+        "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
+    target_compile_definitions(${listener} PRIVATE BROOK_HOST_TEST BROOK_BRIDGE_V3=1)
+    target_compile_options(${listener} PRIVATE -Wall -Wextra -Werror -O2
+        "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+    target_include_directories(${listener} PRIVATE
+        "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener" "${BROOK_ROOT}/src/third_party/monocypher")
+    target_link_libraries(${listener} PRIVATE Threads::Threads bridge_v3_interop)
+    add_test(NAME ${listener} COMMAND ${listener})
+endforeach()
+target_compile_definitions(test_rtx_paired_command PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 
 # Boot-stick self-update core (tools/rtx_stick_update.h) and loader set choice.
 add_host_test(test_boot_compression)

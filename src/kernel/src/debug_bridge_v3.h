@@ -14,4 +14,12 @@ bool DebugBridgeV3Available();
 const char* DebugBridgeV3PolicySha256();
 const char* DebugBridgeV3InitrdSha256();
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+namespace debug_pairing { struct StoreState; }
+bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16]);
+bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState&);
+void DebugBridgeV3RevokeLocalPairing();
+bool DebugBridgeV3LocalCommandsDrained();
+#endif
+
 }
