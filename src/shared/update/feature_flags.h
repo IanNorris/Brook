@@ -166,6 +166,8 @@ inline constexpr Flag kFlags[] = {
     {"logical-file-io", "Attribute accepted file bytes to the writing process group",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    {"flight-recorder", "Keep bounded recent CPU samples for physical Super+Shift+P local saves",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

@@ -90,6 +90,7 @@ public:
             } else {
                 const bool held = (m_super & bit) != 0;
                 m_super &= static_cast<uint8_t>(~bit);
+                if (mods & INPUT_MOD_FLIGHT_CHORD) m_superChord = true;
                 if (held && !m_super && !m_superChord && !context.agentChatFocused)
                     r.action = GlobalShortcutAction::ToggleLauncher;
             }

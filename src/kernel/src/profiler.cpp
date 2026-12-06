@@ -1,3 +1,4 @@
+#include "flight_recorder_runtime.h"
 #include "apic.h"
 // profiler.cpp — Sampling profiler implementation
 //
@@ -459,6 +460,7 @@ int ProfilerPollThreadSample(uint16_t tid, uint64_t incarnation, ProfilerThreadS
 
 void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t interruptedRbp)
 {
+    if (FlightRecorderActive()) FlightRecorderSample(interruptedRip, (interruptedCs & 3) != 0);
     SampleWatchedThread(interruptedRip, interruptedCs, interruptedRbp);
     CaptureWriter writer(false);
     if (!writer.enabled) return;
@@ -535,6 +537,7 @@ static const char kHexDigits[] = "0123456789abcdef";
 
 void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
 {
+    if (FlightRecorderActive()) FlightRecorderSwitch(outgoing, incoming);
     if (!g_profilerEnabled || outgoing->pid == incoming->pid) return;
     CaptureWriter writer(false);
     if (!writer.enabled || (writer.trace &&

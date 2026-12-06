@@ -68,6 +68,8 @@ static constexpr uint8_t INPUT_MOD_ALT      = (1 << 3);
 static constexpr uint8_t INPUT_MOD_CAPSLOCK = (1 << 4);
 static constexpr uint8_t INPUT_MOD_SUPER    = (1 << 5);
 static constexpr uint8_t INPUT_MOD_ALTGR    = (1 << 6);
+// Local-only bookkeeping on Super release after an ingress shortcut.
+static constexpr uint8_t INPUT_MOD_FLIGHT_CHORD = (1 << 7);
 
 static constexpr uint8_t INPUT_MOD_SHIFT = (INPUT_MOD_LSHIFT | INPUT_MOD_RSHIFT);
 
@@ -132,6 +134,7 @@ extern "C" void InputInit();
 
 // Register an input device.  Returns true on success.
 extern "C" bool InputRegister(InputDevice* dev);
+extern "C" bool InputFlightRecorderKey(InputDevice* dev, InputEvent* event);
 // For events constructed by the debug bridge. No module ABI export.
 bool InputRegisterSynthetic(InputDevice* dev);
 

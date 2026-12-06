@@ -645,6 +645,7 @@ struct Process
     // the group identity and its totals. Updates and reads are atomic.
     uint64_t ext2LogicalWriteBytes;
     uint64_t otherLogicalWriteBytes;
+    uint32_t flightTaskToken;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.

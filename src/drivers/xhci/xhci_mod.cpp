@@ -115,6 +115,7 @@ MODULE_IMPORT_SYMBOL(BootTimingUsbPointerTransfer);
 MODULE_IMPORT_SYMBOL(InputWakeWaiters);
 MODULE_IMPORT_SYMBOL(CompositorWake);
 MODULE_IMPORT_SYMBOL(InputNextSequence);
+MODULE_IMPORT_SYMBOL(InputFlightRecorderKey);
 MODULE_IMPORT_SYMBOL(KbdPushCodepoint);
 MODULE_IMPORT_SYMBOL(KbdTranslateKey);
 MODULE_IMPORT_SYMBOL(KbdLayout);
@@ -1966,6 +1967,8 @@ static void XhciPushKey(uint8_t scancode, bool pressed, uint8_t modifiers)
     ev.type = pressed ? InputEventType::KeyPress : InputEventType::KeyRelease;
     ev.scanCode = scancode;
     ev.modifiers = modifiers;
+    if ((scancode == 0x19 || scancode == SC_LSUPER || scancode == SC_RSUPER) &&
+        InputFlightRecorderKey(&g_usbKbdDev, &ev)) return;
 
     if (pressed) {
         ev.textCodepoint = KbdTranslateKey(scancode, modifiers);
