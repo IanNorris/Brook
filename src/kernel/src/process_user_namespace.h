@@ -6,6 +6,8 @@ struct SignalInfo;
 bool ProcessCanSignal(Process* sender,Process* target);
 // PTRACE_MODE_READ_REALCREDS-style inspection permission (kcmp).
 bool ProcessCanPtraceRead(Process* viewer,Process* target);
+struct AddressSpaceState;
+bool ProcessCanReadAuxv(Process* viewer,Process* target,const AddressSpaceState* image);
 // Initial-namespace caller and a peer with matching canonical credentials.
 bool ProcessCanInspectPeerRoot(Process* viewer,Process* target);
 void ProcessSignalInfoToUser(Process* viewer,SignalInfo* info);
