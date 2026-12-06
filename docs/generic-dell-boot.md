@@ -305,6 +305,42 @@ not start the compositor. On the unlocked local desktop, Ctrl+Alt+Delete
 opens the checked shutdown prompt. After the settling interval, Tab
 moves focus to Confirm and Enter confirms. Escape cancels.
 
+### Software desktop display timeout
+
+Generic normal Dell boots default to ten minutes of idle time after the
+existing Dell Broadwell backlight probe admits the panel. **Turn off backlight
+after** in Settings updates the live timeout and saves it under
+`[Desktop] display_idle_seconds` in the normal home preferences. **Never**
+restores the backlight and disables the timeout. The existing early boot
+marker remains an override until saved desktop settings are applied. Recovery,
+headless boots and panels that fail PWM qualification get no new automatic
+timeout.
+
+The controller changes only the duty field of the existing firmware PWM route.
+Software INTLWL and Clearwater continue updating the same GOP plane, with the
+same compositor, applications and lock screen. The firmware video link, eDP
+panel rails and plane remain active. The physical input consumed by the normal
+seat path resets the timer after the frame, including keyboard and touchpad
+events on the lock screen. Input still goes to the normal consumer once.
+Synthetic bridge events do not reset the generic Dell timer. Visible Wayland
+idle inhibitors still hold a lit panel, and timed manual wake remains available
+through the existing backlight operation when the bridge is already authorized.
+
+For an attended physical check with the matched Settings package, verify the
+software desktop is visible and Settings initially shows **10 minutes**. Select
+**1 minute**, leave an editor focused and verify the internal panel becomes dark.
+Use a touchpad move for one trial, then an ordinary typed key for another. Check
+that the first move takes effect and the first key arrives once, with no stale
+frame, glare or brightness jump. Repeat on a locked session and confirm it stays
+locked. Verify an active video inhibitor holds the backlight. Reboot with the
+one-minute choice, confirm it persisted, then choose **Never** and reconfirm the
+panel stays lit past the previous deadline. If a bridge was already authorized
+for the trial, compare `backlight status` before and after and exercise `backlight
+off 5` with no local input. The admitted route should return to its exact saved
+duty. If the probe refuses, record its reason. Host verification establishes
+register and input behavior, and physical panel darkness and wake latency remain
+unverified until this check.
+
 ### One-shot primary trial
 
 In the local `[slots]` section, `trial=B` (or `A`) names the slot other

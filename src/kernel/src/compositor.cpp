@@ -6210,10 +6210,17 @@ static void CompositorThreadFn(void* /*arg*/)
             // geometry. Poll only between completed frame transactions.
             DisplayPollModeHints();
             if constexpr (OutputMultiSupported) CompositorApplyOutputExtent();
+#if !defined(BROOK_GENERIC_INSTALL)
             DisplayPowerTick(ApicTickCount(),InputLatestSequence());
+#endif
             { FrameTimingScope phase(FramePhase::DeferredCaptures);DrainOwnedCaptures(); }
             { FrameTimingScope phase(FramePhase::SceneDrain);CompositorDrainScenes(); }
             CompositorLoop();
+#if defined(BROOK_GENERIC_INSTALL)
+            // Light the desktop or lock screen after its normal seat handling.
+            // The power path neither consumes nor replays the wake event.
+            DisplayPowerTick(ApicTickCount(),InputLatestLocalSequence());
+#endif
         }
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.

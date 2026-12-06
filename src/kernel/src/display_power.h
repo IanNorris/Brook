@@ -18,6 +18,9 @@ void DisplayPowerConfigure(const BootProtocol* boot);
 DisplayPowerStatus DisplayPowerRead();
 bool DisplayPowerSetOn(bool on,uint32_t restoreSeconds=0);
 bool DisplayPowerSetIdle(uint32_t seconds);
+#if defined(BROOK_GENERIC_INSTALL)
+int32_t DisplayPowerGetIdle(); // -1 when no qualified panel is available.
+#endif
 // Polls WmIdleInhibitActive() at most once a second; call without the WM lock.
 void DisplayPowerTick(uint64_t now,uint64_t inputSequence);
 void DisplayPowerPanicRestore();

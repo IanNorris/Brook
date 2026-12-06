@@ -20,6 +20,10 @@ uint64_t InputNextSequence(bool dropped) {
 }
 uint64_t InputLatestSequence() { return __atomic_load_n(&g_inputSequence,__ATOMIC_ACQUIRE); }
 uint64_t InputDroppedEvents() { return __atomic_load_n(&g_inputDrops,__ATOMIC_ACQUIRE); }
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
+static uint64_t g_localInputSequence;
+uint64_t InputLatestLocalSequence() { return __atomic_load_n(&g_localInputSequence,__ATOMIC_ACQUIRE); }
+#endif
 
 // ---------------------------------------------------------------------------
 // Input waiter list — processes blocked waiting for events
@@ -173,6 +177,10 @@ bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
         if (InputDevicePop(source.device, out))
         {
             out->origin = source.origin;
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
+            if (source.origin == InputOrigin::LocalDevice)
+                __atomic_add_fetch(&g_localInputSequence, 1, __ATOMIC_RELEASE);
+#endif
             if (localSeat) *localSeat = source.origin == InputOrigin::LocalDevice;
             return true;
         }

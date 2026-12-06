@@ -6,6 +6,9 @@
 #include "fw_cfg.h"
 #include "audio.h"
 #include "audio_settings_runtime.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "display_power.h"
+#endif
 // Brook window manager — z-ordered windows with chrome.
 //
 // Each process gets a Window that wraps its VFB with a title bar, border,
@@ -428,6 +431,10 @@ static void WmRestoreTheme()
     uint32_t cursorSize=BROOK_CURSOR_SIZE_DEFAULT;
     bool cursorLocator=true;
     uint32_t touchpadTap=BROOK_TOUCHPAD_TAP_DEFAULT;
+#if defined(BROOK_GENERIC_INSTALL)
+    constexpr uint32_t noIdlePreference=BROOK_DISPLAY_IDLE_MAX+1;
+    uint32_t displayIdleSeconds=noIdlePreference;
+#endif
     VfsPath root{};Vnode* vn=nullptr;
     if(!VfsPathRoot(&root))vn=VfsOpenAt(root,root,"/data/home/.config/brook/settings.ini",0,0,0,nullptr);
     VfsPathRelease(root);
@@ -489,6 +496,9 @@ static void WmRestoreTheme()
                         (p[15]=='0' || p[15]=='1') && brook_input_tail(p+16))
                         cursorLocator=p[15]=='1';
                     touchpadTap=brook_touchpad_tap_setting(touchpadTap,p);
+#if defined(BROOK_GENERIC_INSTALL)
+                    displayIdleSeconds=brook_display_idle_setting(displayIdleSeconds,p);
+#endif
                 }
                 if (!more) break;
                 line = end + 1;
@@ -520,6 +530,9 @@ static void WmRestoreTheme()
     MouseTouchpadSetSpeed(pointerSpeed);
     MouseTouchpadSetTap(touchpadTap!=0);
     WmSetScale(selectedScale);
+#if defined(BROOK_GENERIC_INSTALL)
+    if (displayIdleSeconds!=noIdlePreference) DisplayPowerSetIdle(displayIdleSeconds);
+#endif
     // Master volume and mute live in ~/.config/brook/audio.json (saved on
     // change); the legacy settings.ini [Audio] output key is no longer read.
     AudioSettingsRestore();

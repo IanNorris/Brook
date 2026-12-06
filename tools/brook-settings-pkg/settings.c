@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include "brook_theme.h"
 #include "brook_desktop_scale.h"
+#include "brook_display_idle.h"
 #include "brook_audio_control.h"
 #include "brook_gtk_appearance.h"
 #include "brook_taskbar.h"
@@ -21,6 +22,7 @@
 #include "remote-debugging.h"
 
 static GtkWidget *scale_choice,*preview,*status;
+static long display_idle_seconds=-1;
 static GtkWidget *volume_slider,*mute_check,*audio_status;
 
 /* Sliders never take the mouse wheel: GtkScale's default handler changes the
@@ -271,6 +273,8 @@ static int save_appearance(uint64_t theme,unsigned scale,uint32_t appearance,
         g_key_file_set_integer(settings,"Desktop","cursor_locator",
                                gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cursor_locator)));
     if(touchpad_tap>=0)g_key_file_set_integer(settings,"Desktop","touchpad_tap",(int)touchpad_tap);
+    if(display_idle_seconds>=0)
+        g_key_file_set_integer(settings,"Desktop",BROOK_DISPLAY_IDLE_KEY,(int)display_idle_seconds);
     /* The kernel saves the master volume itself (~/.config/brook/audio.json);
      * drop the old [Audio] output key so it cannot mislead. */
     g_key_file_remove_group(settings,"Audio",NULL);
@@ -346,6 +350,45 @@ static gboolean audio_follow(gpointer unused){
     g_signal_handlers_unblock_by_func(volume_slider,G_CALLBACK(audio_changed),NULL);
     return G_SOURCE_CONTINUE;
 }
+
+static void display_idle_changed(GtkComboBox *choice,gpointer unused){
+    (void)unused;
+    const char *id=gtk_combo_box_get_active_id(choice);
+    if(id)display_idle_seconds=(long)brook_display_idle_setting((uint32_t)display_idle_seconds,id);
+}
+
+static void append_display_idle(GtkComboBoxText *box,long seconds,const char *label){
+    char id[48];
+    g_snprintf(id,sizeof(id),"%s=%ld",BROOK_DISPLAY_IDLE_KEY,seconds);
+    gtk_combo_box_text_append(box,id,label);
+    if(seconds==display_idle_seconds)gtk_combo_box_set_active_id(GTK_COMBO_BOX(box),id);
+}
+
+static GtkWidget *make_display_idle_row(void){
+    const long seconds=syscall(BROOK_SYS_WM_APPEARANCE,(long)BROOK_APPEARANCE_OP_DISPLAY_IDLE_QUERY,0L);
+    if(seconds<0 || seconds>BROOK_DISPLAY_IDLE_MAX)return NULL;
+    display_idle_seconds=seconds;
+    GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
+    GtkWidget *name=gtk_label_new("Turn off backlight after");
+    GtkWidget *choice=gtk_combo_box_text_new();
+    GtkComboBoxText *box=GTK_COMBO_BOX_TEXT(choice);
+    append_display_idle(box,60,"1 minute");
+    append_display_idle(box,300,"5 minutes");
+    append_display_idle(box,BROOK_DISPLAY_IDLE_DEFAULT,"10 minutes");
+    append_display_idle(box,900,"15 minutes");
+    append_display_idle(box,1800,"30 minutes");
+    append_display_idle(box,0,"Never");
+    if(gtk_combo_box_get_active(GTK_COMBO_BOX(choice))<0){
+        char label[32];
+        g_snprintf(label,sizeof(label),"%ld seconds",seconds);
+        append_display_idle(box,seconds,label);
+    }
+    g_signal_connect(choice,"changed",G_CALLBACK(display_idle_changed),NULL);
+    gtk_box_pack_start(GTK_BOX(row),name,FALSE,FALSE,0);
+    gtk_box_pack_end(GTK_BOX(row),choice,FALSE,FALSE,0);
+    return row;
+}
+
 static int saved_matches_selection(void){
     GKeyFile *file=g_key_file_new();int matches=g_key_file_load_from_file(file,settings_path,0,NULL);
     const char* names[]={"scale","opacity","blur","taskbar_metrics","cursor_size","cursor_locator"};
@@ -355,6 +398,11 @@ static int saved_matches_selection(void){
     const unsigned count=cursor_live?G_N_ELEMENTS(values):G_N_ELEMENTS(values)-1;
     for(unsigned i=0;matches && i<count;++i){GError *error=NULL;int value=g_key_file_get_integer(file,"Desktop",names[i],&error);
         matches=!error && value==values[i];g_clear_error(&error);}
+    if(matches && display_idle_seconds>=0){
+        GError *error=NULL;
+        const int value=g_key_file_get_integer(file,"Desktop",BROOK_DISPLAY_IDLE_KEY,&error);
+        matches=!error && value==display_idle_seconds;g_clear_error(&error);
+    }
     const char* keys[]={"theme","mode","accent"};
     char hex[8];
     const char* words[]={brook_theme_key(sel_theme()),brook_mode_key(sel_mode()),accent_key(selected_theme,hex)};
@@ -376,10 +424,12 @@ static void apply(GtkButton *button,gpointer unused) {
     const gboolean pro_mode=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pro_mode_check));
     const long previous_cursor=cursor_live?input_pref(BROOK_INPUT_PREF_CURSOR,0):0;
     const long previous_locator=cursor_live?input_pref(BROOK_INPUT_PREF_LOCATOR,0):0;
+    const long previous_display_idle=display_idle_seconds>=0?
+        syscall(BROOK_SYS_WM_APPEARANCE,(long)BROOK_APPEARANCE_OP_DISPLAY_IDLE_QUERY,0L):0;
     selected_metrics=0;
     for(unsigned i=0;i<7;++i)if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(metric_choices[i])))selected_metrics|=1u<<i;
     if(previous<0||previous_scale<0||previous_appearance<0||previous_metrics<0||
-       previous_cursor<0||previous_locator<0||
+       previous_cursor<0||previous_locator<0||previous_display_idle<0||
        (pro_mode_supported && !brook_experience_pro_mode_valid((uint64_t)previous_pro_mode))){gtk_label_set_text(GTK_LABEL(status),"Appearance controls need a matching Brook kernel.");return;}
     int applied=syscall(0xB02L,(long)BROOK_THEME_OP_MATERIAL_SET,(long)selected_theme)==0 && syscall(0xB04L,1L,(long)selected_scale)==0;
     if(applied){
@@ -395,6 +445,9 @@ static void apply(GtkButton *button,gpointer unused) {
     if(applied && cursor_live)
         applied=input_pref(BROOK_INPUT_PREF_SET_CURSOR,selected_cursor_size())==0 &&
             input_pref(BROOK_INPUT_PREF_SET_LOCATOR,gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cursor_locator)))==0;
+    const gboolean idle_changed=applied && display_idle_seconds>=0 && display_idle_seconds!=previous_display_idle;
+    if(idle_changed)
+        applied=syscall(BROOK_SYS_WM_APPEARANCE,(long)BROOK_APPEARANCE_OP_DISPLAY_IDLE_SET,display_idle_seconds)==0;
     GError *error=NULL;
     if(applied && save_appearance(selected_theme,selected_scale,selected_appearance,pro_mode,&error)) {
         gtk_cursor_size(selected_cursor_size());
@@ -418,6 +471,8 @@ static void apply(GtkButton *button,gpointer unused) {
         restored=(input_pref(BROOK_INPUT_PREF_SET_CURSOR,previous_cursor)==0)&&restored;
         restored=(input_pref(BROOK_INPUT_PREF_SET_LOCATOR,previous_locator)==0)&&restored;
     }
+    if(idle_changed)
+        restored=(syscall(BROOK_SYS_WM_APPEARANCE,(long)BROOK_APPEARANCE_OP_DISPLAY_IDLE_SET,previous_display_idle)==0)&&restored;
     char *message=g_strdup_printf(restored?"Could not save; previous appearance restored: %s":"Could not save or fully restore appearance: %s",error?error->message:"apply failed");
     gtk_label_set_text(GTK_LABEL(status),message);g_free(message);g_clear_error(&error);
 }
@@ -692,6 +747,9 @@ int main(int argc,char **argv) {
         gtk_grid_attach(GTK_GRID(input),cursor_locator,0,2,2,1);
     }
     gtk_box_pack_start(GTK_BOX(box), input, FALSE, FALSE, 4);
+
+    GtkWidget *display_idle=make_display_idle_row();
+    if(display_idle)gtk_box_pack_start(GTK_BOX(box),display_idle,FALSE,FALSE,4);
 
     GtkWidget *metrics_panel=gtk_expander_new("Taskbar statistics");
     GtkWidget *metrics_grid=gtk_grid_new();gtk_grid_set_column_spacing(GTK_GRID(metrics_grid),12);gtk_grid_set_row_spacing(GTK_GRID(metrics_grid),6);
