@@ -4363,11 +4363,12 @@ static AddressSpaceState* CaptureCoreLocked(const Process* target,const Process*
 }
 
 AddressSpaceState* SchedulerCoreDumpThreads(uint16_t pid,CoreThreadNote* notes,uint32_t capacity,
-                                             CoreProcessNote& info,CoreDumpResult& result)
+                                             CoreProcessNote& info,CoreDumpResult& result,uint64_t incarnation)
 {
     const auto lock=SchedLockAcquire(g_allProcLock);
     const auto* target=FindCoreTaskLocked(pid);
-    auto* space=target?CaptureCoreLocked(target,CoreGroupLeaderLocked(target),notes,capacity,info,result,0):nullptr;
+    const bool matches=target && (!incarnation || target->incarnation==incarnation);
+    auto* space=matches?CaptureCoreLocked(target,CoreGroupLeaderLocked(target),notes,capacity,info,result,0):nullptr;
     SchedLockRelease(g_allProcLock,lock);
     return space;
 }

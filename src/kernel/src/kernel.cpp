@@ -16,6 +16,7 @@
 #include "boot_features.h"
 #include "live_store.h"
 #include "core_autodump.h"
+#include "core_live_dump.h"
 #include "fault_signal_log.h"
 #include "lastlog.h"
 #include "desktop_identity.h"
@@ -1371,7 +1372,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #if defined(BROOK_GENERIC_INSTALL)
         if (!genericRecovery)
 #endif
+        {
             brook::CoreAutoStart();
+            brook::CoreLiveStart();
+        }
 #endif
         brook::PageableMemoryStartReserveWorker();
         brook::FilePageCacheStartReclaimWorker();

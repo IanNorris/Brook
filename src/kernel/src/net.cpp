@@ -2,6 +2,7 @@
 #include "agent_status.h"
 #include "../../shared/brook_debug_frame.h"
 #include "core_dump.h"
+#include "core_live_dump.h"
 #include "core_autodump.h"
 #include "desktop_layers_export.h"
 #include "intel_bdw_worker_overhead.h"
@@ -5427,6 +5428,18 @@ static int ParseUint(const char* s, uint32_t* out)
     return i;
 }
 
+static bool ParseCoreLiveDecimal(const char*& text, uint64_t& value)
+{
+    value = 0;
+    if (*text < '0' || *text > '9') return false;
+    while (*text >= '0' && *text <= '9') {
+        const uint64_t digit = uint64_t(*text++ - '0');
+        if (value > (~uint64_t{0} - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    return value != 0;
+}
+
 // Match a log category name to enum (case insensitive)
 static bool MatchLogCat(const char* name, LogCat* out)
 {
@@ -6541,6 +6554,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "\n"
             "Profiler:\n"
             "  proc dump PID /path [--full] - write a live ELF core\n"
+            "  proc dump-async PID INC /path [--pages] - queue private core notes or capped pages\n"
+            "  proc dump-status TICKET | dump-cancel TICKET - inspect or cancel a queued live core\n"
             "  proc autodump on|off|status - control managed crash dumps\n"
             "  prof start [ms] [/dir] - start profiler (ms=0 or omitted: indefinite)\n"
             "  prof sample TID [INC] - arm/poll a running thread's RIP and kernel frames\n"
@@ -6643,6 +6658,79 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             reply.text("}");
         }else reply.text("null");
         reply.text("}\n");reply.send();
+    }
+    else if (StrStartsWith(cmd, "proc dump-async ")) {
+        const char* text = cmd + sizeof("proc dump-async ") - 1;
+        uint64_t pid = 0, incarnation = 0;
+        const auto usage = [] {
+            DebugChannelSend("{\"error\":\"usage: proc dump-async PID INC /absolute/path [--pages]\"}\n");
+        };
+        if (!ParseCoreLiveDecimal(text, pid) || pid > 65535 || *text++ != ' ' ||
+            !ParseCoreLiveDecimal(text, incarnation) || *text++ != ' ') {
+            usage();
+            return;
+        }
+        char path[1024];
+        uint32_t length = 0;
+        while (*text && *text != ' ' && length + 1 < sizeof(path)) path[length++] = *text++;
+        path[length] = 0;
+        const bool pages = *text == ' ' && NetStrEq(text + 1, "--pages");
+        if (path[0] != '/' || !path[1] || (*text && !pages)) {
+            usage();
+            return;
+        }
+        uint32_t ticket = 0;
+        const int error = CoreLiveSubmit(uint16_t(pid), incarnation, path, !pages, ticket);
+        BridgeReply reply;
+        if (error) {
+            reply.text("{\"error\":\"core request refused\",");
+            reply.field("errno", uint64_t(-error));
+        } else {
+            reply.text("{");
+            reply.field("ticket", ticket);
+            reply.text(",\"mode\":");
+            reply.quoted(pages ? "capped-pages" : "notes-only");
+        }
+        reply.text("}\n");
+        reply.send();
+    }
+    else if (StrStartsWith(cmd, "proc dump-status ") || StrStartsWith(cmd, "proc dump-cancel ")) {
+        static_assert(sizeof("proc dump-status ") == sizeof("proc dump-cancel "));
+        const bool cancel = StrStartsWith(cmd, "proc dump-cancel ");
+        const char* text = cmd + sizeof("proc dump-status ") - 1;
+        uint64_t ticket = 0;
+        if (!ParseCoreLiveDecimal(text, ticket) || *text || ticket > static_cast<uint32_t>(-1)) {
+            DebugChannelSend("{\"error\":\"expected live core ticket\"}\n");
+            return;
+        }
+        CoreLiveStatus status;
+        if ((cancel && !CoreLiveCancel(uint32_t(ticket))) || !CoreLiveQuery(uint32_t(ticket), status)) {
+            DebugChannelSend("{\"error\":\"no matching live core ticket for this operation\"}\n");
+            return;
+        }
+        constexpr const char* states[] = {"idle", "capturing", "queued", "writing", "complete", "failed", "canceled"};
+        BridgeReply reply;
+        reply.text("{");
+        reply.field("ticket", ticket);
+        reply.text(","); reply.field("pid", status.ticket.pid);
+        reply.text(","); reply.field("incarnation", status.ticket.incarnation);
+        reply.text(",\"state\":"); reply.quoted(states[static_cast<unsigned>(status.ticket.state)]);
+        reply.text(",\"mode\":"); reply.quoted(status.ticket.notesOnly ? "notes-only" : "capped-pages");
+        reply.text(","); reply.field("cancel_requested", status.ticket.cancel);
+        reply.text(","); reply.field("errno", uint64_t(-status.error));
+        reply.text(","); reply.field("bytes", status.bytes);
+        reply.text(","); reply.field("holes", status.holes);
+        reply.text(","); reply.field("dropped_data_pages", status.discarded.dataPages);
+        reply.text(","); reply.field("dropped_file_pages", status.discarded.filePages);
+        reply.text(","); reply.field("dropped_stack_heap_pages", status.discarded.stackHeapPages);
+        reply.text(","); reply.field("dropped_file_notes", status.discarded.fileNotes);
+        reply.text(","); reply.field("excluded_secret_pages", status.discarded.secretPages);
+        reply.text(","); reply.field("threads", status.threads);
+        reply.text(","); reply.field("missing_registers", status.missingRegisters);
+        reply.text(","); reply.field("mappings", status.mappings);
+        reply.text(",\"stage\":"); reply.quoted(status.stage);
+        reply.text("}\n");
+        reply.send();
     }
     else if(StrStartsWith(cmd,"proc dump ")){
         const char* argument=cmd+sizeof("proc dump ")-1;
