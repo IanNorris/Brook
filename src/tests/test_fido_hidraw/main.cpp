@@ -4,6 +4,7 @@
 
 #include "devtmpfs.h"
 #include "device_discovery.h"
+#include "epoll_edge.h"
 #include "fd_table.h"
 #include "fido_hidraw.h"
 #include "process.h"
@@ -24,6 +25,12 @@ static uint64_t published;
 static uint32_t submitted;
 static unsigned sleeps;
 static uint32_t feedingIdentity;
+static uint64_t traceClock;
+bool KvmClockAvailable() { return false; }
+bool KvmClockReadStableNs(uint64_t*) { return false; }
+bool TscClockAvailable() { return true; }
+uint64_t TscClockReadNs() { return ++traceClock * 1000; }
+uint64_t ApicTickCount() { return 1; }
 
 int FdAlloc(Process*, FdType type, void* handle, uint32_t flags, uint8_t, uint8_t)
 {
@@ -153,4 +160,74 @@ int main()
     HidrawUnref(old);
     HidrawUnref(static_cast<HidrawFile*>(opened.handle));
     HidrawDetach(second);
+
+    // The actual hidraw path reports level readiness on the next scan. It
+    // also demonstrates the current edge-only compatibility gap without
+    // inferring that Chromium uses an edge-triggered registration.
+    const auto traced = HidrawAttach(0x1050, 0x116, desc, sizeof(desc), queue, nullptr);
+    HidrawActivate(traced);
+    assert(HidrawTraceSet(true));
+    assert(HidrawOpen(nullptr, makeStat(published), 0x802) == 0);
+    auto* key = static_cast<HidrawFile*>(opened.handle);
+    HidrawTraceFallback(key, epoll_bits::In, HidrawObserve::Epoll);
+    HidrawTraceFallback(key, epoll_bits::In, HidrawObserve::Epoll);
+    assert(!HidrawReady(key, 1, HidrawObserve::Epoll));
+
+    uint8_t response[64]{0x12, 0x34, 0x56, 0x78, 0x83, 0, 63, 0x9a};
+    HidrawReceive(traced, response);
+    EpollSourceSnapshot level{};
+    level.ready = HidrawReady(key, 1, HidrawObserve::Epoll);
+    assert(level.ready == 1 && HidrawReady(key, 1, HidrawObserve::Poll) == 1);
+    assert(EpollEdgeReport(epoll_bits::Edge | epoll_bits::In, false, EpollEdgeMarkFor(level), level) == 1);
+    assert(HidrawRead(&opened, address, 64) == 64);
+
+    // The next two bytes in a continuation are payload. The trace must not
+    // interpret them as a length or preserve a marker from the payload.
+    response[4] = 0;
+    response[5] = 0x7a;
+    response[6] = 0xbc;
+    HidrawReceive(traced, response);
+    assert(HidrawRead(&opened, address, 64) == 64);
+    response[4] = 0xbb;
+    response[5] = 0;
+    response[6] = 1;
+    HidrawReceive(traced, response);
+    assert(HidrawRead(&opened, address, 64) == 64);
+
+    HidrawTraceSnapshot snapshot{};
+    assert(HidrawTraceRead(0, snapshot) && snapshot.enabled);
+    unsigned initial = 0, continuation = 0, keptAlive = 0, fallback = 0, rescan = 0;
+    uint64_t open = 0, previous = 0;
+    for (unsigned i = 0; i < snapshot.count; ++i) {
+        const auto& record = snapshot.events[i];
+        assert(record.endpoint == traced && record.monoUs >= previous);
+        previous = record.monoUs;
+        if (record.op == HidrawTraceOp::Open) open = record.open;
+        assert(open && record.open == open);
+        if (record.op == HidrawTraceOp::EpollFallback) ++fallback;
+        if (record.op == HidrawTraceOp::EpollRescanReady) ++rescan;
+        if (record.op != HidrawTraceOp::Input) continue;
+        assert(record.packet.channel == 0x12345678);
+        if (record.packet.kind == HidrawPacketKind::Continuation) {
+            assert(record.packet.code == 0 && record.packet.length == 0);
+            ++continuation;
+        } else if (record.packet.code == 0x83) {
+            assert(record.packet.length == 63);
+            ++initial;
+        } else if (record.packet.code == 0xbb) {
+            assert(record.packet.length == 1);
+            ++keptAlive;
+        }
+    }
+    assert(initial == 1 && continuation == 1 && keptAlive == 1 && fallback == 1 && rescan == 1);
+    for (unsigned i = 0; i < HidrawTraceCapacity + 16; ++i) HidrawReceive(traced, response);
+    assert(HidrawTraceRead(0, snapshot) && snapshot.total > HidrawTraceCapacity);
+    assert(snapshot.events[0].sequence == snapshot.total - HidrawTraceCapacity + 1);
+    assert(snapshot.events[0].op == HidrawTraceOp::InputDropped && snapshot.events[0].queued == 16);
+    assert(HidrawTraceSet(false));
+    const auto total = snapshot.total;
+    HidrawDetach(traced);
+    HidrawUnref(key);
+    assert(HidrawTraceRead(total, snapshot) && !snapshot.enabled && snapshot.count == 0);
+
 }

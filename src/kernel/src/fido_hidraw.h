@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "fido_hidraw_trace.h"
 
 namespace brook {
 
@@ -31,7 +32,8 @@ bool HidrawDeviceNumber(uint64_t rdev);
 int HidrawOpen(Process*, const VnodeStat&, uint32_t flags);
 void HidrawRef(HidrawFile*);
 void HidrawUnref(HidrawFile*);
-uint32_t HidrawReady(HidrawFile*, uint32_t events);
+uint32_t HidrawReady(HidrawFile*, uint32_t events, HidrawObserve origin = HidrawObserve::None);
+void HidrawTraceFallback(HidrawFile*, uint32_t events, HidrawObserve origin);
 void HidrawStat(HidrawFile*, VnodeStat&);
 int64_t HidrawRead(FdEntry*, uint64_t buffer, uint64_t bytes);
 int64_t HidrawWrite(FdEntry*, uint64_t buffer, uint64_t bytes, bool user);

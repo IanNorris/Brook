@@ -91,7 +91,8 @@ int HidrawOpen(Process*, const VnodeStat&, uint32_t) { return -ENODEV; }
 int64_t HidrawRead(FdEntry*, uint64_t, uint64_t) { return -ENODEV; }
 int64_t HidrawWrite(FdEntry*, uint64_t, uint64_t, bool) { return -ENODEV; }
 int64_t HidrawIoctl(HidrawFile*, uint64_t, uint64_t) { return -ENODEV; }
-uint32_t HidrawReady(HidrawFile*, uint32_t) { return 0; }
+uint32_t HidrawReady(HidrawFile*, uint32_t, HidrawObserve) { return 0; }
+void HidrawTraceFallback(HidrawFile*, uint32_t, HidrawObserve) {}
 const GpuAppOps* GpuAppGet() { return harness::g_gpuApp; }
 bool BdwIntelUserNodeEnabled() { return false; }
 bool NvDrmNodeEnabled() { return false; }

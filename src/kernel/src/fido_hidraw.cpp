@@ -11,6 +11,7 @@
 #include "sync/kmutex.h"
 #include "syscall_internal.h"
 #include "tmpfs.h"
+#include "tsc_clock.h"
 #include "user_copy.h"
 #include "vfs.h"
 
@@ -38,6 +39,42 @@ IrqSpinLock stateLock{};
 Tmpfs* deviceFs;
 HidrawDevice devices[MaxDevices];
 uint32_t nextIdentity = 1;
+uint64_t nextOpen = 1;
+
+// Records are collected under a try-lock only. An IRQ may interrupt a
+// recorder on this CPU, so it drops metadata instead of waiting.
+struct TraceRing {
+    HidrawTraceEvent events[HidrawTraceCapacity];
+    uint64_t capture, total, busy, lastUs;
+    bool enabled, locked;
+};
+TraceRing trace;
+
+bool TraceEnter() { return !__atomic_exchange_n(&trace.locked, true, __ATOMIC_ACQUIRE); }
+void TraceLeave() { __atomic_store_n(&trace.locked, false, __ATOMIC_RELEASE); }
+uint64_t ActiveTrace() {
+    return __atomic_load_n(&trace.enabled, __ATOMIC_ACQUIRE)
+        ? __atomic_load_n(&trace.capture, __ATOMIC_RELAXED) : 0;
+}
+
+void StoreTrace(uint64_t capture, HidrawTraceEvent event) {
+    if (!capture) return;
+    if (!TraceEnter()) {
+        __atomic_add_fetch(&trace.busy, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (ActiveTrace() == capture) {
+        uint64_t ns = 0;
+        if (!ReadStableElapsedClockNs(&ns)) ns = ApicTickCount() * 1000000ULL;
+        event.monoUs = ns / 1000;
+        if (event.monoUs < trace.lastUs) event.monoUs = trace.lastUs;
+        trace.lastUs = event.monoUs;
+        event.sequence = ++trace.total;
+        trace.events[(event.sequence - 1) % HidrawTraceCapacity] = event;
+    }
+    TraceLeave();
+}
+
 
 HidrawDevice* Find(uint32_t identity)
 {
@@ -78,9 +115,47 @@ void Publish(HidrawDevice& device)
 }
 } // namespace
 
+bool HidrawTraceSet(bool enabled) {
+    if (!TraceEnter()) return false;
+    if (enabled) {
+        __atomic_add_fetch(&trace.capture, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&trace.busy, 0, __ATOMIC_RELAXED);
+        trace.total = trace.lastUs = 0;
+    }
+    __atomic_store_n(&trace.enabled, enabled, __ATOMIC_RELEASE);
+    TraceLeave();
+    return true;
+}
+
+bool HidrawTraceRead(uint64_t after, HidrawTraceSnapshot& out) {
+    if (!TraceEnter()) return false;
+    out.enabled = __atomic_load_n(&trace.enabled, __ATOMIC_RELAXED);
+    out.capture = __atomic_load_n(&trace.capture, __ATOMIC_RELAXED);
+    out.total = trace.total;
+    out.busyDrops = __atomic_load_n(&trace.busy, __ATOMIC_RELAXED);
+    out.count = 0;
+    if (after < trace.total) {
+        const uint64_t oldest = trace.total > HidrawTraceCapacity ? trace.total - HidrawTraceCapacity + 1 : 1;
+        uint64_t first = after + 1;
+        if (first < oldest) first = oldest;
+        for (; first <= trace.total && out.count < HidrawTraceBatch; ++first)
+            out.events[out.count++] = trace.events[(first - 1) % HidrawTraceCapacity];
+    }
+    TraceLeave();
+    return true;
+}
+
+struct HidrawTraceReady {
+    uint64_t epoch = 0;
+    uint32_t requested = 0, ready = 0;
+    bool armed = false;
+};
+
 struct HidrawFile {
     uint32_t refs;
     uint32_t identity;
+    uint64_t open;
+    HidrawTraceReady observations[2];
     VnodeStat metadata;
     unsigned head, count;
     uint8_t reports[QueueDepth][HidrawReportBytes];
@@ -88,6 +163,40 @@ struct HidrawFile {
 
 namespace {
 HidrawFile files[MaxFiles];
+
+// Called with stateLock held while reading file-local state. Trace
+// publication never waits and has no callbacks or allocation.
+void TraceFile(uint64_t capture, const HidrawFile& file, HidrawTraceOp op,
+               uint32_t requested, int32_t result, uint32_t ready = 0,
+               const uint8_t* packet = nullptr) {
+    if (!capture) return;
+    StoreTrace(capture, {.open=file.open, .endpoint=file.identity, .requested=requested, .ready=ready,
+                         .result=result, .queued=uint16_t(file.count), .op=op,
+                         .packet=HidrawTraceHeader(packet, HidrawReportBytes)});
+}
+
+HidrawTraceReady& TraceObservation(HidrawFile& file, HidrawObserve origin) {
+    return file.observations[origin == HidrawObserve::Poll ? 0 : 1];
+}
+
+uint32_t FileReady(const HidrawFile& file, uint32_t events) {
+    const auto* device = Find(file.identity);
+    constexpr uint32_t In = 1, Out = 4, Err = 8, Hup = 16;
+    if (!device || !device->live) return Err | Hup;
+    return events & ((file.count ? In : 0) | (!device->outgoing ? Out : 0));
+}
+
+
+int64_t TraceIo(uint64_t capture, const HidrawFile& file, HidrawTraceOp op, uint64_t requested,
+                int64_t result, const uint8_t* packet = nullptr) {
+    if (capture) {
+        const auto saved = IrqSpinLockAcquire(&stateLock);
+        TraceFile(capture, file, op, requested > 0xffffffffu ? 0xffffffffu : uint32_t(requested),
+                  int32_t(result), 0, packet);
+        IrqSpinLockRelease(&stateLock, saved);
+    }
+    return result;
+}
 
 int ReadReport(HidrawFile& file, uint8_t* out)
 {
@@ -150,7 +259,13 @@ void HidrawDetach(uint32_t identity)
     KMutexLock(&publishLock);
     const auto saved = IrqSpinLockAcquire(&stateLock);
     auto* device = Find(identity);
-    if (device) device->live = false;
+    if (device) {
+        device->live = false;
+        const auto capture = ActiveTrace();
+        if (capture) for (const auto& file : files)
+            if (file.refs && file.identity == identity)
+                TraceFile(capture, file, HidrawTraceOp::Disconnect, 0, -ENODEV, FileReady(file, 0));
+    }
     IrqSpinLockRelease(&stateLock, saved);
     if (device) {
         if (device->published) {
@@ -168,13 +283,21 @@ void HidrawDetach(uint32_t identity)
 
 void HidrawReceive(uint32_t identity, const uint8_t* report)
 {
+    const auto capture = ActiveTrace();
     const auto saved = IrqSpinLockAcquire(&stateLock);
     auto* device = Find(identity);
     if (device && device->live) {
         for (auto& file : files) {
-            if (!file.refs || file.identity != identity || file.count == QueueDepth) continue;
+            if (!file.refs || file.identity != identity) continue;
+            if (file.count == QueueDepth) {
+                if (capture) TraceFile(capture, file, HidrawTraceOp::InputDropped,
+                                       HidrawReportBytes, -28 /* ENOSPC */, FileReady(file, 5));
+                continue;
+            }
             memcpy(file.reports[(file.head + file.count) % QueueDepth], report, HidrawReportBytes);
             ++file.count;
+            if (capture) TraceFile(capture, file, HidrawTraceOp::Input, HidrawReportBytes,
+                                   HidrawReportBytes, FileReady(file, 5), report);
         }
     }
     IrqSpinLockRelease(&stateLock, saved);
@@ -186,6 +309,11 @@ void HidrawOutputComplete(uint32_t identity, bool ok)
     if (auto* device = Find(identity)) {
         device->outgoing = false;
         if (!ok) device->live = false;
+        const auto capture = ActiveTrace();
+        if (capture) for (const auto& file : files)
+            if (file.refs && file.identity == identity)
+                TraceFile(capture, file, HidrawTraceOp::OutputComplete,
+                          HidrawReportBytes, ok ? 0 : -EIO, FileReady(file, 5));
     }
     IrqSpinLockRelease(&stateLock, saved);
 }
@@ -210,9 +338,13 @@ bool HidrawDeviceNumber(uint64_t rdev)
 
 int HidrawOpen(Process* proc, const VnodeStat& stat, uint32_t flags)
 {
-    if ((flags & 3) == 3) return -EINVAL;
-    const auto saved = IrqSpinLockAcquire(&stateLock);
+    const auto capture = ActiveTrace();
     const auto identity = Minor(stat.rdev);
+    if ((flags & 3) == 3) {
+        StoreTrace(capture, {.endpoint=identity, .requested=flags, .result=-EINVAL, .op=HidrawTraceOp::Open});
+        return -EINVAL;
+    }
+    const auto saved = IrqSpinLockAcquire(&stateLock);
     const auto* device = Find(identity);
     HidrawFile* acquired = nullptr;
     int error = -ENODEV;
@@ -222,16 +354,20 @@ int HidrawOpen(Process* proc, const VnodeStat& stat, uint32_t flags)
             if (file.refs) continue;
             file.refs = 1;
             file.identity = identity;
+            file.open = nextOpen++;
+            file.observations[0] = file.observations[1] = {};
             file.metadata = stat;
             file.head = file.count = 0;
             acquired = &file;
             break;
         }
     }
+    const uint64_t open = acquired ? acquired->open : 0;
     IrqSpinLockRelease(&stateLock, saved);
-    if (!acquired) return error;
-    const int fd = FdAlloc(proc, FdType::DevHidraw, acquired, flags, 0, (flags & 0x80000) != 0);
-    if (fd < 0) HidrawUnref(acquired);
+    const int fd = acquired
+        ? FdAlloc(proc, FdType::DevHidraw, acquired, flags, 0, (flags & 0x80000) != 0) : error;
+    StoreTrace(capture, {.open=open, .endpoint=identity, .requested=flags, .result=fd, .op=HidrawTraceOp::Open});
+    if (acquired && fd < 0) HidrawUnref(acquired);
     return fd;
 }
 
@@ -245,20 +381,51 @@ void HidrawRef(HidrawFile* file)
 void HidrawUnref(HidrawFile* file)
 {
     const auto saved = IrqSpinLockAcquire(&stateLock);
-    --file->refs;
+    if (!--file->refs) {
+        const auto capture = ActiveTrace();
+        if (capture) TraceFile(capture, *file, HidrawTraceOp::Close, 0, 0);
+    }
     IrqSpinLockRelease(&stateLock, saved);
 }
 
-uint32_t HidrawReady(HidrawFile* file, uint32_t events)
+uint32_t HidrawReady(HidrawFile* file, uint32_t events, HidrawObserve origin)
 {
     const auto saved = IrqSpinLockAcquire(&stateLock);
-    const auto* device = Find(file->identity);
-    constexpr uint32_t In = 1, Out = 4, Err = 8, Hup = 16;
-    uint32_t ready = 0;
-    if (!device || !device->live) ready = Err | Hup;
-    else ready = events & ((file->count ? In : 0) | (!device->outgoing ? Out : 0));
+    const uint32_t ready = FileReady(*file, events);
+    if (const auto capture = origin == HidrawObserve::None ? 0 : ActiveTrace()) {
+        auto& observation = TraceObservation(*file, origin);
+        const bool poll = origin == HidrawObserve::Poll;
+        if (observation.epoch != capture) observation = {.epoch=capture};
+        if (observation.armed && ready) {
+            TraceFile(capture, *file, poll ? HidrawTraceOp::PollRescanReady : HidrawTraceOp::EpollRescanReady,
+                      events, 0, ready);
+            observation.armed = false;
+        }
+        if (observation.requested != events || observation.ready != ready) {
+            TraceFile(capture, *file, poll ? HidrawTraceOp::PollReady : HidrawTraceOp::EpollReady,
+                      events, 0, ready);
+            observation.requested = events;
+            observation.ready = ready;
+        }
+    }
     IrqSpinLockRelease(&stateLock, saved);
     return ready;
+}
+
+void HidrawTraceFallback(HidrawFile* file, uint32_t events, HidrawObserve origin)
+{
+    const auto capture = ActiveTrace();
+    if (!capture) return;
+    const auto saved = IrqSpinLockAcquire(&stateLock);
+    auto& observation = TraceObservation(*file, origin);
+    if (observation.epoch != capture) observation = {.epoch=capture};
+    if (!observation.armed && !FileReady(*file, events)) {
+        TraceFile(capture, *file,
+                  origin == HidrawObserve::Poll ? HidrawTraceOp::PollFallback : HidrawTraceOp::EpollFallback,
+                  events, 5);
+        observation.armed = true;
+    }
+    IrqSpinLockRelease(&stateLock, saved);
 }
 
 void HidrawStat(HidrawFile* file, VnodeStat& stat)
@@ -268,33 +435,43 @@ void HidrawStat(HidrawFile* file, VnodeStat& stat)
 
 int64_t HidrawRead(FdEntry* entry, uint64_t buffer, uint64_t bytes)
 {
-    if ((FdStatus(entry) & 3) == 1) return -EBADF;
-    if (!bytes) return 0;
-    if (bytes > HidrawReportBytes) bytes = HidrawReportBytes;
-    if (!UserBufferWritable(buffer, bytes)) return -EFAULT;
     auto& file = *static_cast<HidrawFile*>(entry->handle);
+    const auto capture = ActiveTrace();
+    const uint64_t requested = bytes;
+    const auto finish = [&](int64_t result, const uint8_t* packet = nullptr) {
+        return TraceIo(capture, file, HidrawTraceOp::Read, requested, result, packet);
+    };
+    if ((FdStatus(entry) & 3) == 1) return finish(-EBADF);
+    if (!bytes) return finish(0);
+    if (bytes > HidrawReportBytes) bytes = HidrawReportBytes;
+    if (!UserBufferWritable(buffer, bytes)) return finish(-EFAULT);
     uint8_t report[HidrawReportBytes];
     while (true) {
         const int result = ReadReport(file, report);
         if (result > 0) {
-            return CopyToUser(buffer, report, bytes) ? static_cast<int64_t>(bytes) : -EFAULT;
+            return CopyToUser(buffer, report, bytes) ? finish(static_cast<int64_t>(bytes), report)
+                                                    : finish(-EFAULT);
         }
-        if (result != -EAGAIN || (FdStatus(entry) & 0x800)) return result;
-        if (HasPendingSignals()) return -EINTR;
+        if (result != -EAGAIN || (FdStatus(entry) & 0x800)) return finish(result);
+        if (HasPendingSignals()) return finish(-EINTR);
         SchedulerSleepMs(5);
     }
 }
 
 int64_t HidrawWrite(FdEntry* entry, uint64_t buffer, uint64_t bytes, bool user)
 {
-    if ((FdStatus(entry) & 3) == 0) return -EBADF;
-    if (bytes != HidrawReportBytes + 1) return -EINVAL;
+    auto& file = *static_cast<HidrawFile*>(entry->handle);
+    const auto capture = ActiveTrace();
+    const auto finish = [&](int64_t result, const uint8_t* packet = nullptr) {
+        return TraceIo(capture, file, HidrawTraceOp::Write, bytes, result, packet);
+    };
+    if ((FdStatus(entry) & 3) == 0) return finish(-EBADF);
+    if (bytes != HidrawReportBytes + 1) return finish(-EINVAL);
     uint8_t report[HidrawReportBytes + 1];
     if (user) {
-        if (!CopyFromUser(report, buffer, bytes)) return -EFAULT;
+        if (!CopyFromUser(report, buffer, bytes)) return finish(-EFAULT);
     } else memcpy(report, reinterpret_cast<const void*>(buffer), bytes);
-    if (report[0]) return -EINVAL; // Linux requires a zero report ID for unnumbered writes.
-    auto& file = *static_cast<HidrawFile*>(entry->handle);
+    if (report[0]) return finish(-EINVAL); // Zero report ID for unnumbered writes.
     while (true) {
         const auto saved = IrqSpinLockAcquire(&stateLock);
         auto* device = Find(file.identity);
@@ -307,15 +484,15 @@ int64_t HidrawWrite(FdEntry* entry, uint64_t buffer, uint64_t bytes, bool user)
             cookie = device->cookie;
         }
         IrqSpinLockRelease(&stateLock, saved);
-        if (!live) return -ENODEV;
+        if (!live) return finish(-ENODEV);
         if (queue) {
             int error = queue(cookie, file.identity, report + 1);
-            if (!error) return bytes;
+            if (!error) return finish(bytes, report + 1);
             HidrawOutputComplete(file.identity, false);
-            return error;
+            return finish(error);
         }
-        if (FdStatus(entry) & 0x800) return -EAGAIN;
-        if (HasPendingSignals()) return -EINTR;
+        if (FdStatus(entry) & 0x800) return finish(-EAGAIN);
+        if (HasPendingSignals()) return finish(-EINTR);
         SchedulerSleepMs(5);
     }
 }

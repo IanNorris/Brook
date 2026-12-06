@@ -1,3 +1,4 @@
+#include "fido_hidraw.h"
 // test_epoll_instance_lock — real syscall_epoll.cpp under host pthreads.
 //
 // Covers the per-instance epoll locking (see "Locking" in syscall_epoll.cpp):
@@ -74,7 +75,8 @@ static unsigned g_epollFrees;
 extern "C" void* kmalloc(uint64_t size) { return calloc(1, size ? size : 1); }
 extern "C" void kfree(void* p) { free(p); }
 namespace brook {
-uint32_t HidrawReady(HidrawFile*, uint32_t) { return 0; }
+uint32_t HidrawReady(HidrawFile*, uint32_t, HidrawObserve) { return 0; }
+void HidrawTraceFallback(HidrawFile*, uint32_t, HidrawObserve) {}
 extern "C" void SerialPrintf(const char*, ...) {}
 extern "C" void SerialPuts(const char*) {}
 // Each thread is its own task sharing the leader's fd table (CLONE_FILES),

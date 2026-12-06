@@ -60,6 +60,7 @@ extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU res
 #include "nv_disp_head.h"
 #endif
 #include "input.h"
+#include "fido_hidraw.h"
 #include "process.h"
 #include "memory/virtual_memory.h"
 #include "memory/heap.h"
@@ -1356,6 +1357,90 @@ void DpIdleStart(){}
 #endif
 static uint32_t (*volatile g_nicCommand)(const char*,char*,uint32_t)=nullptr;
 static uint32_t (*volatile g_usbCommand)(const char*,char*,uint32_t)=nullptr;
+#if !defined(BROOK_HOST_TEST)
+static bool HidrawTraceCommand(const char* command)
+{
+    constexpr char prefix[] = "bridge hardware hidraw-trace";
+    if (!Prefix(command, prefix) || (command[sizeof(prefix)-1] && command[sizeof(prefix)-1] != ' '))
+        return false;
+    if (!DebugChannelReplyAuthenticated()) {
+        DebugChannelSend("{\"error\":\"Authenticated operator required\"}\n");
+        return true;
+    }
+    const char* arg = command + sizeof(prefix) - 1;
+    uint64_t after = ~uint64_t{0}; // status only
+    if (!strcmp(arg, " on") || !strcmp(arg, " off")) {
+        if (!HidrawTraceSet(arg[2] == 'n')) {
+            DebugChannelSend("{\"error\":\"Hidraw trace busy\"}\n");
+            return true;
+        }
+    } else if (!strcmp(arg, " read")) {
+        after = 0;
+    } else if (Prefix(arg, " read ")) {
+        after = 0;
+        const char* position = arg + sizeof(" read ") - 1;
+        bool valid = *position >= '0' && *position <= '9';
+        while (valid && *position >= '0' && *position <= '9') {
+            const uint64_t digit = uint64_t(*position++ - '0');
+            valid = after <= (~uint64_t{0} - digit) / 10;
+            if (valid) after = after * 10 + digit;
+        }
+        if (!valid || *position) {
+            DebugChannelSend("{\"error\":\"Expected a decimal hidraw trace cursor\"}\n");
+            return true;
+        }
+    } else if (*arg && strcmp(arg, " status")) {
+        DebugChannelSend("{\"error\":\"Usage: hidraw-trace on|off|status|read [cursor]\"}\n");
+        return true;
+    }
+
+    HidrawTraceSnapshot snapshot;
+    if (!HidrawTraceRead(after, snapshot)) {
+        DebugChannelSend("{\"error\":\"Hidraw trace busy\"}\n");
+        return true;
+    }
+    constexpr const char* ops[] = {"open", "close", "read", "write", "input", "input_dropped",
+        "output_complete", "disconnect", "poll_ready", "epoll_ready", "poll_fallback",
+        "epoll_fallback", "poll_rescan_ready", "epoll_rescan_ready"};
+    Reply reply;
+    reply.text("{\"hidraw_trace_api\":1,\"enabled\":");
+    reply.text(snapshot.enabled ? "true" : "false");
+    reply.text(","); reply.field("capture", snapshot.capture);
+    reply.text(","); reply.field("latest", snapshot.total);
+    reply.text(","); reply.field("busy_drops", snapshot.busyDrops);
+    reply.text(","); reply.field("capacity", HidrawTraceCapacity);
+    reply.text(",\"events\":[");
+    for (unsigned i = 0; i < snapshot.count; ++i) {
+        const auto& event = snapshot.events[i];
+        if (i) reply.text(",");
+        reply.text("{"); reply.field("seq", event.sequence);
+        reply.text(","); reply.field("mono_us", event.monoUs);
+        reply.text(","); reply.field("open", event.open);
+        reply.text(","); reply.field("endpoint", event.endpoint);
+        reply.text(",\"op\":"); reply.quoted(ops[static_cast<unsigned>(event.op)]);
+        reply.text(","); reply.field("requested", event.requested);
+        reply.text(","); reply.field("ready", event.ready);
+        reply.text(","); reply.field("queued", event.queued);
+        reply.text(",\"result\":");
+        if (event.result < 0) reply.text("-");
+        reply.number(event.result < 0 ? uint64_t(-int64_t(event.result)) : uint64_t(event.result));
+        if (event.packet.kind != HidrawPacketKind::None) {
+            reply.text(","); reply.field("channel", event.packet.channel);
+            if (event.packet.kind == HidrawPacketKind::Initial) {
+                reply.text(","); reply.field("command", event.packet.code & 0x7f);
+                reply.text(","); reply.field("length", event.packet.length);
+            } else {
+                reply.text(","); reply.field("continuation", event.packet.code);
+            }
+        }
+        reply.text("}");
+    }
+    reply.text("]}\n");
+    reply.send();
+    return true;
+}
+#endif
+
 bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     constexpr const char* guard="bridge guard ";
     if(Prefix(command,guard)){
@@ -1380,6 +1465,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     if(!strcmp(command,"bridge hardware gpu-reset status")){NvGpuResetStatus();return true;}
 #endif
 #if !defined(BROOK_HOST_TEST)
+    if (HidrawTraceCommand(command)) return true;
     if (!strcmp(command, "bridge hardware boot-partitions")) {
         auto* rows = static_cast<BootStickGptEntry*>(kmalloc(BootStickGptEntryLimit * sizeof(BootStickGptEntry)));
         char disk[6]{};

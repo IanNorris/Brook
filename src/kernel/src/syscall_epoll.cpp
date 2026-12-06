@@ -141,7 +141,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
     if(FdNamedFifo(fde))return NamedFifoReady(fde,events);
     if (fde->type == FdType::Pipe && fde->handle)
         return PipeEndpointReady(*static_cast<PipeBuffer*>(fde->handle), fde->flags & 1, events);
-    if (fde->type == FdType::DevHidraw) return HidrawReady(static_cast<HidrawFile*>(fde->handle), events);
+    if (fde->type == FdType::DevHidraw) return HidrawReady(static_cast<HidrawFile*>(fde->handle), events, HidrawObserve::Epoll);
     if(fde->type==FdType::SyncFile && fde->handle)return SyncFileReady(*static_cast<SyncFileData*>(fde->handle),events);
     if(fde->type==FdType::SignalFd && fde->handle)
         return SignalFdReady(ProcessCurrent(),static_cast<SignalFd*>(fde->handle),events);
@@ -816,6 +816,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
                     if(!eventWaiters.add(static_cast<EventFdData*>(fde->handle),proc))fallbackTick=true;
                 } else if (fde->type == FdType::DevHidraw) {
                     fallbackTick = true;
+                    HidrawTraceFallback(static_cast<HidrawFile*>(fde->handle), walk->masks[wfd], HidrawObserve::Epoll);
                 } else if (fde->type == FdType::SyncFile) {
                     if (walk->masks[wfd] & EPOLLIN) syncWait.Want(*static_cast<SyncFileData*>(fde->handle));
                 } else if (fde->type == FdType::TimerFd) {
