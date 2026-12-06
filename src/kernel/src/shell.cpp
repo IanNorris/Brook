@@ -1584,7 +1584,7 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
         return 0;
     }
 
-    // Built-in: profile <duration_s> — start sampling profiler
+    // Built-in: profile <duration_s> [absolute_directory] — start sampling profiler
     // Duration is in seconds (converted to ms internally).
     if (StrEq(cmd, "profile"))
     {
@@ -1596,8 +1596,11 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
                 secs = secs * 10 + (*s++ - '0');
         }
         if (secs == 0) secs = 10;  // default 10 seconds
+        if (const int error = ProfilerStart(secs * 1000, argc >= 3 ? argv[2] : nullptr)) {
+            KPrintf("PROFILER: start failed (%d)\n", error);
+            return error;
+        }
         KPrintf("PROFILER: starting %u second capture\n", secs);
-        ProfilerStart(secs * 1000);
         return 0;
     }
 

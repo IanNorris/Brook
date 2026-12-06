@@ -17,6 +17,7 @@
 
 #include "profiler.h"
 #include "profiler_write_all.h"
+#include "profiler_output_dir.h"
 #include "profiler_stack_walk.h"
 #include "gdt.h"
 #include "memory/virtual_memory.h"
@@ -32,6 +33,7 @@
 #include "native_tsc_observe.h"
 #include "tsc_clock.h"
 #include "kvmclock.h"
+#include "writable_desktop.h"
 
 extern "C" uint8_t __text_start[], __text_end[];
 
@@ -717,28 +719,38 @@ static uint32_t AppendStr(char* buf, uint32_t pos, const char* str)
 
 static constexpr uint32_t kProfBufSize = 16384;
 
-// Output directory for captures. "/boot" by default; `prof start MS DIR`
-// selects another (e.g. the writable store on the Dell, whose /boot is a full
-// RAM FAT image). Set from the debug command before the capture starts.
-static constexpr uint32_t kProfDirMax = 96;
-static char g_profileDir[kProfDirMax] = "/boot";
+// Start publishes one owned directory to the drain worker. Only the worker
+// creates the profile file. Its VFS leaf lookup never reopens an untrusted
+// replacement of the selected directory by name.
+static char g_profileDir[ProfilerOutputDirCapacity];
+static VfsPath g_profileDirectory{};
 
-// Called only while the start claim is held and the worker is idle.
-static bool ProfileSetOutputDir(const char* dir)
+static int ProfilePrepareOutput(const char* requested)
 {
-    if (!dir) dir = "/boot";
-    if (dir[0] != '/') return false;
-    uint32_t n = 0;
-    while (dir[n]) {
-        if (n + 1 >= kProfDirMax || static_cast<unsigned char>(dir[n]) < 33 ||
-            static_cast<unsigned char>(dir[n]) > 126)
-            return false;
-        ++n;
+    if (int error = ProfilerOutputDir(requested, g_profileDir)) return error;
+    if (!requested && !WritableDesktopRead().ready) return -19;
+    VfsPath root{}, directory{};
+    int error = VfsPathRoot(&root);
+    if (!error) error = ProfilerResolveOutputDir(requested != nullptr, [&] {
+        return VfsPathResolve(root, root, g_profileDir, &directory, requested != nullptr);
+    }, [&] {
+        return VfsMkdirAt(root, root, g_profileDir, 0755, 0);
+    });
+
+    if (!error && !requested) {
+        VfsPath backing{};
+        error = VfsPathResolve(root, root, "/nix/home/brook", &backing, false);
+        if (!error && !VfsPathSameObject(directory, backing)) error = -18;
+        VfsPathRelease(backing);
     }
-    while (n > 1 && dir[n - 1] == '/') --n;
-    __builtin_memcpy(g_profileDir, dir, n);
-    g_profileDir[n] = '\0';
-    return true;
+    VnodeStat stat{};
+    if (!error) error = VfsPathStat(directory, &stat);
+    if (!error && !stat.isDir) error = -20;
+    if (!error) error = VfsPathAccess(directory, 3);
+    VfsPathRelease(root);
+    if (error) VfsPathRelease(directory);
+    else g_profileDirectory = directory;
+    return error;
 }
 
 // Generate a timestamped profile path: <dir>/PROF_YYYYMMDD_HHMMSS.TXT
@@ -785,7 +797,7 @@ static void BuildProfilePath(char* out, uint32_t outLen)
     }
     uint32_t day = static_cast<uint32_t>(days) + 1;
 
-    // Format: /boot/PROF_YYYYMMDD_HHMMSS.TXT
+    // Format: <dir>/PROF_YYYYMMDD_HHMMSS.TXT
     auto d2 = [](char* p, uint32_t v) { p[0] = '0' + (v / 10); p[1] = '0' + (v % 10); };
     auto d4 = [](char* p, uint32_t v) {
         p[0] = '0' + (v / 1000) % 10;
@@ -815,7 +827,7 @@ struct ProfileWriter {
     uint32_t bufPos;
     uint32_t written;   // total sample lines written so far
     int      error;
-    char     path[kProfDirMax + 48];
+    char     path[ProfilerOutputDirCapacity + 48];
 };
 
 static void ProfileWriterFlush(ProfileWriter& pw)
@@ -852,19 +864,28 @@ static bool ProfileWriterOpen(ProfileWriter& pw)
     pw.buf = static_cast<char*>(kmalloc(kProfBufSize));
     if (!pw.buf) {
         pw.error = -12;
+        VfsPathRelease(g_profileDirectory);
+        g_profileDirectory = {};
         KPrintf("PROFILER: buffer allocation for %s failed (%d)\n", pw.path, pw.error);
         return false;
     }
 
-    // Use the same retained object walk as openat(2), from the initial
-    // namespace root. The legacy string walk can miss bind mounts whose
-    // attachment identity does not match a global pathname.
-    VfsPath root{};
+    // Use the same retained object walk as openat(2). If the output name
+    // has moved, report a stale target instead of logging a misleading path.
+    VfsPath root{}, named{};
     pw.error = VfsPathRoot(&root);
-    if (!pw.error)
-        pw.file = VfsOpenAt(root, root, pw.path,
+    if (!pw.error) pw.error = VfsPathResolve(root, root, g_profileDir, &named);
+    if (!pw.error && !VfsPathSame(named, g_profileDirectory)) pw.error = -116;
+    if (!pw.error) {
+        const char* leaf = pw.path;
+        for (const char* p = pw.path; *p; ++p) if (*p == '/') leaf = p + 1;
+        pw.file = VfsOpenAt(root, g_profileDirectory, leaf,
             VFS_O_WRITE | VFS_O_CREATE | VFS_O_EXCL, 0644, 0, &pw.error);
+    }
+    VfsPathRelease(named);
     VfsPathRelease(root);
+    VfsPathRelease(g_profileDirectory);
+    g_profileDirectory = {};
     if (!pw.file) {
         if (!pw.error) pw.error = -5;
         kfree(pw.buf);
@@ -1125,7 +1146,7 @@ int ProfilerStart(uint32_t durationMs, const char* outputDir)
     ProfileStartClaim claim;
     if (!g_profilerThread) return -19;
     if (!claim.acquired || ProfilerIsRunning()) return -16;
-    if (!ProfileSetOutputDir(outputDir)) return -22;
+    if (int error = ProfilePrepareOutput(outputDir)) return error;
     StartProfile(durationMs);
     return 0;
 }
@@ -1137,7 +1158,6 @@ int ProfilerStartFrameTrace(uint32_t durationMs, uint16_t group, uint64_t incarn
     ProfileStartClaim claim;
     if (!g_profilerThread) return -19;
     if (!claim.acquired || ProfilerIsRunning()) return -16;
-    if (!ProfileSetOutputDir(outputDir)) return -22;
 
     const auto& observed = NativeTscObserveRead();
     g_traceClockKhz = TscClockAvailable() ? TscClockReadStatus().khz :
@@ -1146,8 +1166,14 @@ int ProfilerStartFrameTrace(uint32_t durationMs, uint16_t group, uint64_t incarn
     if (g_tracePvclock) g_traceClockKhz = 1000000; // nanosecond timestamps
     if (!g_traceClockKhz) return -95;
     if (!PrepareFrameBuffers()) return -12;
+    if (int error = ProfilePrepareOutput(outputDir)) {
+        ReleaseFrameBuffers();
+        return error;
+    }
     g_traceStart = TraceTime();
     if (!g_traceStart) {
+        VfsPathRelease(g_profileDirectory);
+        g_profileDirectory = {};
         ReleaseFrameBuffers();
         return -95;
     }

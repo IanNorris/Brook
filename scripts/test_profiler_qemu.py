@@ -108,18 +108,23 @@ def main():
             frame_verdict = wait(guest, serial_text, lambda text: re.search(
                 r"PROFILE_FRAME_GUEST_PASS[^\r\n]+", text), 10)
             frame_row = re.search(r"PROFILE_FRAME_GUEST_PASS[^\r\n]+", frame_verdict)[0]
-            assert query("prof start 100 /no-profile-dir").startswith("OK:")
-            failure = wait(guest, lambda: query("prof status"), lambda value: "output failed" in value, 5)
-            assert failure.endswith('"errno":2'), failure
+            missing_parent = query("prof start 100 /tmp/no-profile-parent/capture")
+            assert missing_parent.startswith("ERR:") and missing_parent.endswith('"errno":2'), missing_parent
+            not_directory = query("prof start 100 /boot/PROFTEST.ELF")
+            assert not_directory.startswith("ERR:") and not_directory.endswith('"errno":20'), not_directory
+            no_writable_home = query("prof start 100")
+            assert no_writable_home.startswith("ERR:") and no_writable_home.endswith('"errno":19'), no_writable_home
             assert query("prof start 1200 /tmp/prof-proof").startswith("OK:")
             assert query("prof start 1200 /tmp/prof-proof").startswith("ERR:")
             verdict = wait(guest, serial_text, lambda text: re.search(
                 r"PROFILE_GUEST_PASS uid=1000 cpus=12 events=\d+ dropped=\d+", text), 10)
-            assert re.search(r"PROFILER: create /no-profile-dir/[^ ]+ failed \(-2\)", verdict)
+            assert "PROFILER: writing to /tmp/prof-proof/" in verdict
+            assert "PROFILER: writing to /tmp/prof-frame/" in verdict
             row = re.search(r"PROFILE_GUEST_PASS[^\r\n]+", verdict)[0]
             (output / "verdict.json").write_text(json.dumps(
                 {"passed": True, "guest": row, "frame_guest": frame_row,
-                 "sample": sample, "invalid_directory": failure}, indent=2) + "\n")
+                 "sample": sample, "missing_parent": missing_parent,
+                 "not_directory": not_directory, "no_writable_home": no_writable_home}, indent=2) + "\n")
             print(row)
             print(frame_row)
         finally:

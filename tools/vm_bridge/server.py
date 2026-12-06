@@ -552,7 +552,7 @@ def guest_run(session, command=None, argv=None, cwd="/data/home", env=None, uid=
 
 def profile_event_summary(content):
     """Expose producer losses separately from export/conversion success."""
-    begin = re.findall(r"^PROF_BEGIN \d+ \d+\s*$", content, re.M)
+    begin = re.findall(r"^PROF_BEGIN \d+ \d+(?: \d+)?\s*$", content, re.M)
     end = re.findall(r"^PROF_END (\d+) (\d+)\s*$", content, re.M)
     if len(begin) != 1 or len(end) != 1:
         raise RuntimeError("Profile needs one complete begin/end capture")
@@ -613,7 +613,8 @@ def profile(session, action="status", duration_ms=1000, guest_timeout=8, **_):
         if action=="start" and "RUNNING" in query("prof status").get("reply",""):
             raise RuntimeError("A profiler capture is already recording or flushing")
         if action != "export":
-            command = f"prof start {duration_ms}" if action == "start" else "prof " + action
+            # VM export reads this guest's boot FAT directly.
+            command = f"prof start {duration_ms} /boot" if action == "start" else "prof " + action
             return query(command)
         state = query("prof status")
         require_profile_export_ready(state.get("reply", ""))
