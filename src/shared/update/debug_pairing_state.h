@@ -56,7 +56,7 @@ inline bool EncodeStoreState(uint8_t (&bytes)[StoreStateBytes], const StoreState
 inline bool DecodeStoreState(const uint8_t (&bytes)[StoreStateBytes], StoreState& record)
 {
     record = {};
-    if (__builtin_memcmp(bytes, StoreStateMagic, 8) ||
+    if (!wire::EqualAscii(bytes, StoreStateMagic, 8) ||
         bytes[StoreEnabled] > 1 || bytes[11] ||
         BrookUpdateGet32(bytes + StoreChecksum) != BrookUpdateCrc(bytes, StoreChecksum)) return false;
     record.enabled = bytes[StoreEnabled] == 1;

@@ -1,6 +1,7 @@
 #include "debug_bridge_v3.h"
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_protocol/boot_install_policy.h"
+#include "panic_boot_identity.h"
 #include "debug_overlay.h"
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
@@ -34,7 +35,7 @@ constexpr std::array<uint8_t,32> OperatorKey{
 };
 #if defined(BROOK_GENERIC_INSTALL)
 unsigned starts = 0, reads = 0;
-bool allowEpoch = true, revokeBeforeCommand = false;
+bool allowEpoch = true, revokeBeforeCommand = false, verifiedBootElf = false;
 unsigned pairedDispatches = 0;
 unsigned snapshots = 0;
 brook::DebugReplyWriter writer = nullptr;
@@ -133,6 +134,15 @@ bool DebugEpochInitialize(const char* proposal)
 }
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
 #if defined(BROOK_GENERIC_INSTALL)
+bool BootTimingHandoffVerifiedKernel(BootVerifiedKernel* out)
+{
+    if (!verifiedBootElf) return false;
+    *out = {};
+    out->version = BootVerifiedKernelVersion;
+    out->size = sizeof(*out);
+    out->sha256[0] = 8;
+    return true;
+}
 bool DebugChannelSetReplyWriter(DebugReplyWriter callback,void* context,bool authenticated)
 {
     assert(authenticated && callback && !writer);
@@ -351,13 +361,18 @@ int main()
         established.deviceSeed[i] = static_cast<uint8_t>(32 + i);
     std::copy(OperatorKey.begin(), OperatorKey.end(), established.operatorKey[0]);
     assert(!DebugBridgeV3PublishLocalPairing(established)); // Recovery never admits pairing.
+    verifiedBootElf = true;
     DebugBridgeV3Initialize(nullptr);
     assert(!DebugBridgeV3Available());
+    uint8_t panic[PanicBootIdentity::RecordBytes]{};
+    assert(!DebugBridgeV3AppendBootIdentity(panic, sizeof(panic))); // pre-pair boot identity is not public-ready
     uint8_t normalBoot[16];
     assert(DebugBridgeV3ReadPairingBootId(normalBoot));
     assert(DebugBridgeV3PublishLocalPairing(established));
     assert(DebugBridgeV3ActiveSuite() == BrookBridgeV3DeviceIdentitySuite);
     assert(!*DebugBridgeV3PolicySha256());
+    assert(DebugBridgeV3AppendBootIdentity(panic, sizeof(panic)) == sizeof(panic));
+    assert(std::memcmp(panic + 12, normalBoot, sizeof(normalBoot)) == 0 && panic[28] == 8);
     assert(Serve(Hello(true)) == "BRKREFU3");
 
     uint8_t persistedSecret[64], persistedPublic[32], fingerprint[32], copiedSeed[32];

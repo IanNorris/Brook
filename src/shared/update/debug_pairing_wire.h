@@ -31,6 +31,13 @@ inline bool Nonzero(const uint8_t* bytes, size_t size)
     return combined != 0;
 }
 
+inline bool EqualAscii(const uint8_t* bytes, const char* text, size_t length)
+{
+    for (size_t i = 0; i < length; ++i)
+        if (bytes[i] != static_cast<uint8_t>(text[i])) return false;
+    return true;
+}
+
 inline bool ValidCode(const uint8_t* code) { return (code[0] & 0xfc) == 0; }
 
 inline bool EncodeWords(uint8_t (&code)[CodeBytes], const uint16_t (&words)[WordCount])
@@ -78,7 +85,7 @@ inline bool ValidOrigin(const uint8_t* origin, size_t size)
     if (!size) return true;
     constexpr char prefix[] = "HTTPS://";
     constexpr size_t begin = sizeof(prefix) - 1;
-    if (size > OriginBytes || size <= begin || __builtin_memcmp(origin, prefix, begin)) return false;
+    if (size > OriginBytes || size <= begin || !EqualAscii(origin, prefix, begin)) return false;
     size_t at = begin;
     unsigned labels = 0;
     bool numericHost = true, numericRange = true;
@@ -117,7 +124,7 @@ inline bool ValidOrigin(const uint8_t* origin, size_t size)
 
 inline bool ValidC1(const uint8_t* bytes, size_t size)
 {
-    if (size != C1Bytes || __builtin_memcmp(bytes, C1Magic, 8) ||
+    if (size != C1Bytes || !EqualAscii(bytes, C1Magic, 8) ||
         !Nonzero(bytes + NonceOffset, 32) || !Nonzero(bytes + PublicOffset, 32) ||
         (Nonzero(bytes + BootOffset, 16) && !Nonzero(bytes + C1Pin, 32))) return false;
     const size_t originLength = bytes[C1OriginLength];
@@ -127,16 +134,16 @@ inline bool ValidC1(const uint8_t* bytes, size_t size)
 
 inline bool ValidS1(const uint8_t* bytes, size_t size)
 {
-    return size == S1Bytes && !__builtin_memcmp(bytes, S1Magic, 8) &&
+    return size == S1Bytes && EqualAscii(bytes, S1Magic, 8) &&
         Nonzero(bytes + NonceOffset, 32) && Nonzero(bytes + PublicOffset, 32) &&
         Nonzero(bytes + BootOffset, 16) &&
         ValidEndpoint(bytes[S1Kind], bytes + S1Address, bytes + S1Port);
 }
 
 inline bool ValidC2(const uint8_t* bytes, size_t size)
-{ return size == C2Bytes && !__builtin_memcmp(bytes, C2Magic, 8); }
+{ return size == C2Bytes && EqualAscii(bytes, C2Magic, 8); }
 
 inline bool ValidS2(const uint8_t* bytes, size_t size)
-{ return size == S2Bytes && !__builtin_memcmp(bytes, S2Magic, 8) && bytes[S2Status] == 1; }
+{ return size == S2Bytes && EqualAscii(bytes, S2Magic, 8) && bytes[S2Status] == 1; }
 
 } // namespace brook::debug_pairing::wire
