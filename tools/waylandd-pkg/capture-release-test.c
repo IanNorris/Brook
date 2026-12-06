@@ -1323,8 +1323,42 @@ static void check_intel_release(unsigned fail_request,int uncertain)
     wl_client_destroy(client);close(sockets[1]);wl_display_destroy(display);
     g_drm_intel=0;intel_fail_request=0;
 }
+static void check_cpu_cost_json(void)
+{
+    int sockets[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));
+    struct wl_display *display=wl_display_create();
+    assert(display);
+    struct wl_client *client=wl_client_create(display,sockets[0]);
+    assert(client);
+    struct brook_surface root={.wm_id=4,.role=1,.output_index=1};
+    root.resource=wl_resource_create(client,&wl_surface_interface,4,0);
+    assert(root.resource);
+    g_surfaces=&root;
+    g_cpu_cost_enabled=1;
+    brook_cpu_cost_record(&root.cpu_cost,BROOK_CPU_SHRINK,4,1,150,9,12,100,107);
+    brook_cpu_cost_record(&root.cpu_cost,BROOK_CPU_STRAIGHT,4,1,150,9,32,108,120);
+    char *json=NULL;
+    size_t bytes=0;
+    FILE *out=open_memstream(&json,&bytes);
+    assert(out);
+    surface_cpu_cost_json(out);
+    assert(!fclose(out));
+    assert(bytes>0 && strstr(json,"\"wm\":4") && strstr(json,"\"output\":1,\"scale120\":150"));
+    assert(strstr(json,"\"shrink\":{\"calls\":1,\"pixels\":12,\"elapsed_us\":7"));
+    assert(strstr(json,"\"straight\":{\"calls\":1,\"pixels\":32,\"elapsed_us\":12"));
+    free(json);
+    g_cpu_cost_enabled=0;
+    g_surfaces=NULL;
+    wl_client_destroy(client);
+    close(sockets[1]);
+    wl_display_destroy(display);
+    puts("SURFACE_CPU_COST_STATUS_PASS");
+}
+
 int main(void)
 {
+    check_cpu_cost_json();
     struct GpuWindowTiming timing={0};
     assert(!setenv("BROOK_WAYLAND_GPU_TIMING","1",1));
     gpu_window_timing_add(&timing,100,140);gpu_window_timing_add(&timing,0xfffffff0u,5);

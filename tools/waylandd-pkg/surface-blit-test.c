@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include "surface-blit.h"
+#include "surface-cpu-cost.h"
 
 static uint32_t ref_pixel_over(uint32_t src, uint32_t dst) {
     unsigned a = src >> 24, inv = 255 - a;
@@ -246,11 +247,49 @@ static void bench(void) {
     free(a); free(b); free(vfb); free(page); free(video); free(opaque);
 }
 
+static void measured_shrink(void)
+{
+    uint32_t source[8*8], baseline[4*4]={0}, measured[4*4]={0};
+    for (unsigned i=0;i<8*8;++i) source[i]=rnd_pixel(1);
+    const struct brook_geometry geom={0,0,8*256,8*256,4,4,0};
+    const struct brook_damage clip={1,1,4,3};
+    const unsigned flags=BROOK_BLIT_FILTER_SHRINK | BROOK_BLIT_OPAQUE;
+    uint64_t pixels=99;
+    assert(brook_blit_draw_clipped(baseline,4,4,&geom,source,8,8,0,0,flags,&clip,NULL));
+    assert(brook_blit_draw_clipped(measured,4,4,&geom,source,8,8,0,0,flags,&clip,&pixels));
+    assert(pixels==6 && !memcmp(baseline,measured,sizeof(baseline)));
+    assert(brook_blit_draw_clipped(measured,4,4,&geom,source,8,8,0,0,BROOK_BLIT_OPAQUE,&clip,&pixels));
+    assert(pixels==0);
+    assert(brook_blit_draw_clipped(measured,4,4,&geom,source,8,8,6,0,flags,&clip,&pixels));
+    assert(pixels==0);
+
+    struct brook_cpu_cost cost={0};
+    brook_cpu_cost_record(&cost,BROOK_CPU_SHRINK,0,0,150,7,6,1,2);
+    assert(!cost.segment);
+    brook_cpu_cost_record(&cost,BROOK_CPU_SHRINK,4,1,150,7,6,100,110);
+    brook_cpu_cost_record(&cost,BROOK_CPU_SHRINK,4,1,150,8,2,111,120);
+    brook_cpu_cost_record(&cost,BROOK_CPU_STRAIGHT,4,1,150,8,16,8,7);
+    assert(cost.segment==1 && cost.last_commit==8 && cost.output==1 && cost.scale120==150);
+    assert(cost.stage[BROOK_CPU_SHRINK].calls==2 && cost.stage[BROOK_CPU_SHRINK].pixels==8);
+    assert(cost.stage[BROOK_CPU_SHRINK].elapsed_us==19 && cost.stage[BROOK_CPU_SHRINK].max_us==10);
+    assert(cost.stage[BROOK_CPU_STRAIGHT].clock_misses==1 && !cost.stage[BROOK_CPU_STRAIGHT].elapsed_us);
+    brook_cpu_cost_record(&cost,BROOK_CPU_SHRINK,4,0,120,9,3,121,122);
+    assert(cost.segment==2 && cost.output==0 && cost.scale120==120);
+    assert(cost.stage[BROOK_CPU_SHRINK].calls==1 && !cost.stage[BROOK_CPU_STRAIGHT].calls);
+    brook_cpu_cost_record(&cost,BROOK_CPU_SHRINK,4,0,120,10,UINT64_MAX,121,122);
+    assert(cost.stage[BROOK_CPU_SHRINK].pixels==UINT64_MAX);
+    cost.window=0; // Same Wayland surface maps again with the same WM id.
+    brook_cpu_cost_record(&cost,BROOK_CPU_SHRINK,4,0,120,1,3,121,122);
+    assert(cost.segment==3 && cost.last_commit==1 && cost.stage[BROOK_CPU_SHRINK].pixels==3);
+    puts("SURFACE_CPU_COST PASS");
+}
+
 int main(int argc, char **argv) {
     exhaustive();
     random_scenes();
     native_crop();
     fractional_shrink();
+    measured_shrink();
     if (argc > 1 && !strcmp(argv[1], "--bench")) bench();
     return 0;
 }

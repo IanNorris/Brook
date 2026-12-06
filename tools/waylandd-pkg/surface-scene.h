@@ -288,6 +288,7 @@ static void surface_unmap(struct brook_surface *s) {
     nv_layer_forget(s);
     s->idle_inhibit_sent=0; /* the kernel drops the count with the window */
     s->retained_cpu_layers=0;
+    s->cpu_cost.window=0; // A reused WM id starts a fresh diagnostic segment.
     s->wm_id=0;s->native_focused=0;s->vfb=NULL;s->vfb_w=s->vfb_h=s->vfb_stride=0;s->deco_sent_mode=-1;
     s->strip_due=3;s->strip_trailing=0;s->strip_style=0;strip_retry_drop(s);
 }
@@ -321,6 +322,7 @@ static int surface_window(struct brook_surface *s,struct brook_view *view) {
         // Subsurface pixels publish in this root's buffer and need no WM row.
         if (s->xdg_popup && !popup_apply_position(s)) {
             wm_destroy_window(s->wm_id);
+            s->cpu_cost.window=0;
             s->wm_id=0;
             return 0;
         }
@@ -455,6 +457,22 @@ static int surface_begin_source_write(struct brook_surface *root,uint64_t *incar
 #endif
     return 1;
 }
+static void surface_record_cpu_cost(struct brook_surface *root, enum brook_cpu_stage stage,
+                                    uint32_t scale, uint64_t pixels, uint64_t started) {
+    if (!pixels) return;
+    const uint64_t commit=root->tree.current ? root->tree.current->commit : 0;
+    brook_cpu_cost_record(&root->cpu_cost,stage,root->wm_id,root->output_index,scale,
+                          commit,pixels,started,g_now_us());
+}
+
+static void surface_publish_native_rows(struct brook_surface *root, const uint32_t *source,
+                                        uint32_t stride, uint32_t scale, int opaque) {
+    const int measured=g_cpu_cost_enabled && !opaque;
+    const uint64_t started=measured ? g_now_us() : 0;
+    brook_publish_native_rows(root->vfb,root->vfb_stride,source,stride,root->vfb_w,root->vfb_h,opaque);
+    if (measured) surface_record_cpu_cost(root,BROOK_CPU_STRAIGHT,scale,(uint64_t)root->vfb_w*root->vfb_h,started);
+}
+
 #ifdef BROOK_WAYLAND_VULKAN_COMPOSITOR
 #include "surface-vulkan.h"
 #endif
@@ -703,8 +721,8 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
            root->vfb_w==image->width && root->vfb_h==image->height){
             writeGuard=surface_begin_source_write(root,&writeIncarnation);if(!writeGuard)return 1;
             surface_layer_trace(root,draws,count,LAYER_PATH_SINGLE);
-            brook_publish_native_rows(root->vfb,root->vfb_stride,image->pixels,image->width,root->vfb_w,root->vfb_h,
-                                      view->opaque?BROOK_BLIT_FORCE_ALPHA:0);
+            surface_publish_native_rows(root,image->pixels,image->width,scale,
+                                        view->opaque?BROOK_BLIT_FORCE_ALPHA:0);
             goto publish;
         }
     }
@@ -730,9 +748,8 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
         if (src) {
             writeGuard=surface_begin_source_write(root,&writeIncarnation);if(!writeGuard)return 1;
             surface_layer_trace(root,draws,count,LAYER_PATH_SINGLE);
-            brook_publish_native_rows(root->vfb,root->vfb_stride,src,image->width,
-                                      root->vfb_w,root->vfb_h,
-                                      image->opaque?1:view->opaque?BROOK_BLIT_FORCE_ALPHA:0);
+            surface_publish_native_rows(root,src,image->width,scale,
+                                        image->opaque?1:view->opaque?BROOK_BLIT_FORCE_ALPHA:0);
             goto publish;
         }
     }
@@ -753,18 +770,30 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
         unsigned flags=(image->opaque?BROOK_BLIT_OPAQUE:view->opaque?BROOK_BLIT_FORCE_ALPHA:0)|
             (i==0?BROOK_BLIT_DST_CLEAR:0)|
             (scale % BROOK_WL_SCALE_ONE ? BROOK_BLIT_FILTER_SHRINK : 0);
+        uint64_t shrink_pixels=0;
+        const int measured=g_cpu_cost_enabled && (flags & BROOK_BLIT_FILTER_SHRINK) &&
+            (physical.sw > physical.w * 256 || physical.sh > physical.h * 256);
+        const uint64_t started=measured ? g_now_us() : 0;
         if (!brook_blit_draw_clipped(root->composite,root->vfb_w,root->vfb_h,&physical,image->pixels,
-                             image->width,image->height,dx,dy,flags,partial?&clip:NULL)) return 0;
+                             image->width,image->height,dx,dy,flags,partial?&clip:NULL,
+                             measured?&shrink_pixels:NULL)) return 0;
+        if (shrink_pixels) surface_record_cpu_cost(root,BROOK_CPU_SHRINK,scale,shrink_pixels,started);
     }
     }
     writeGuard=surface_begin_source_write(root,&writeIncarnation);if(!writeGuard)return 1;
     surface_layer_trace(root,draws,count,gpuComposed?LAYER_PATH_VULKAN:LAYER_PATH_GENERAL);
+    const uint64_t alpha_started=g_cpu_cost_enabled ? g_now_us() : 0;
     if (partial && !gpuComposed) {
         brook_straight_rows(root->vfb+(size_t)clip.y0*root->vfb_stride+clip.x0,root->vfb_stride,
             root->composite+(size_t)clip.y0*root->vfb_w+clip.x0,root->vfb_w,
             clip.x1-clip.x0,clip.y1-clip.y0);
         ++g_shm_damage_partial;
     } else brook_straight_rows(root->vfb,root->vfb_stride,root->composite,root->vfb_w,root->vfb_w,root->vfb_h);
+    if (g_cpu_cost_enabled) {
+        const uint64_t alpha_pixels=partial && !gpuComposed ? (uint64_t)(clip.x1-clip.x0)*(clip.y1-clip.y0) :
+            (uint64_t)root->vfb_w*root->vfb_h;
+        surface_record_cpu_cost(root,BROOK_CPU_STRAIGHT,scale,alpha_pixels,alpha_started);
+    }
 publish:;
     nv_layer_detach(root);   /* the VFB now holds the window: stop showing the old layer */
     int tagged=0;

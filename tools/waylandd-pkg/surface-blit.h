@@ -175,7 +175,8 @@ static int brook_blit_shrink(uint32_t *dst, uint32_t dw, const struct brook_geom
 static int brook_blit_draw_clipped(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
                            const struct brook_geometry *physical, const uint32_t *pixels,
                            uint32_t bw, uint32_t bh, int64_t dx, int64_t dy, unsigned flags,
-                           const struct brook_damage *clip) {
+                           const struct brook_damage *clip, uint64_t *shrink_pixels) {
+    if (shrink_pixels) *shrink_pixels=0;
     int64_t x0 = dx < 0 ? -dx : 0, y0 = dy < 0 ? -dy : 0, x1 = physical->w, y1 = physical->h;
     if (dx + x1 > dst_w) x1 = (int64_t)dst_w - dx;
     if (dy + y1 > dst_h) y1 = (int64_t)dst_h - dy;
@@ -187,9 +188,12 @@ static int brook_blit_draw_clipped(uint32_t *dst, uint32_t dst_w, uint32_t dst_h
     }
     if (x1 <= x0 || y1 <= y0) return 1;
     if ((flags & BROOK_BLIT_FILTER_SHRINK) &&
-        (physical->sw > physical->w * 256 || physical->sh > physical->h * 256))
-        return brook_blit_shrink(dst, dst_w, physical, pixels, bw, bh, dx, dy,
-                                 (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1, flags);
+        (physical->sw > physical->w * 256 || physical->sh > physical->h * 256)) {
+        const int ok=brook_blit_shrink(dst, dst_w, physical, pixels, bw, bh, dx, dy,
+                                      (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1, flags);
+        if (ok && shrink_pixels) *shrink_pixels=(uint64_t)(x1-x0)*(uint64_t)(y1-y0);
+        return ok;
+    }
     const size_t cols = (size_t)(x1 - x0), rows = (size_t)(y1 - y0);
     size_t stackCols[1024], stackRows[1024];
     size_t *colOff = cols <= 1024 ? stackCols : malloc(cols * sizeof(size_t));
@@ -241,7 +245,7 @@ static int brook_blit_draw_clipped(uint32_t *dst, uint32_t dst_w, uint32_t dst_h
 static inline int brook_blit_draw(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
         const struct brook_geometry *g, const uint32_t *pixels, uint32_t bw, uint32_t bh,
         int64_t dx, int64_t dy, unsigned flags) {
-    return brook_blit_draw_clipped(dst, dst_w, dst_h, g, pixels, bw, bh, dx, dy, flags, NULL);
+    return brook_blit_draw_clipped(dst, dst_w, dst_h, g, pixels, bw, bh, dx, dy, flags, NULL, NULL);
 }
 
 /* Straight-alpha conversion of a premultiplied composite row (the original

@@ -496,8 +496,10 @@ struct configure_event {
 };
 
 #include "surface-blit.h"
+#include "surface-cpu-cost.h"
 
 static int g_shm_damage_enabled;
+static int g_cpu_cost_enabled;
 
 static int shm_damage_requested(void) {
     const char *value = getenv("BROOK_WAYLAND_SHM_DAMAGE");
@@ -520,6 +522,7 @@ struct brook_surface {
     unsigned output_index, output_mask, entered_outputs;
     uint32_t preferred_scale, preferred_scale120;
     uint32_t rendered_scale;
+    struct brook_cpu_cost cpu_cost;
     struct pointer_region input_region,pending_input_region;
     int input_region_pending;
     /* A revoked pointer lock stays inhibited for this surface until the
@@ -6432,6 +6435,36 @@ static void latency_stats_json(FILE *f) {
     fputs("]}", f);
 }
 
+static void surface_cpu_cost_json(FILE *f)
+{
+    fprintf(f, "\"cpu_composition\":{\"enabled\":%s,\"clock\":\"monotonic_elapsed_us\",\"windows\":[",
+            g_cpu_cost_enabled ? "true" : "false");
+    if (g_cpu_cost_enabled) {
+        unsigned listed=0, omitted=0;
+        for (const struct brook_surface *s=g_surfaces; s; s=s->next) {
+            const struct brook_cpu_cost *cost=&s->cpu_cost;
+            if (!s->resource || !s->wm_id || cost->window!=s->wm_id || !cost->segment) continue;
+            if (listed==32) { ++omitted; continue; }
+            pid_t pid=0;
+            wl_client_get_credentials(wl_resource_get_client(s->resource),&pid,NULL,NULL);
+            fprintf(f,"%s{\"wm\":%u,\"peer_pid\":%ld,\"surface_object\":%u,\"role\":%d,"
+                "\"output\":%u,\"scale120\":%u,\"segment\":%llu,\"last_tree_commit\":%llu",
+                listed++?",":"",s->wm_id,(long)pid,wl_resource_get_id(s->resource),s->role,cost->output,
+                cost->scale120,(unsigned long long)cost->segment,(unsigned long long)cost->last_commit);
+            static const char *const labels[]={"shrink","straight"};
+            for (unsigned i=0;i<BROOK_CPU_STAGES;++i) {
+                const struct brook_cpu_stage_cost *v=&cost->stage[i];
+                fprintf(f,",\"%s\":{\"calls\":%llu,\"pixels\":%llu,\"elapsed_us\":%llu,"
+                    "\"max_us\":%llu,\"clock_misses\":%llu}",labels[i],(unsigned long long)v->calls,
+                    (unsigned long long)v->pixels,(unsigned long long)v->elapsed_us,
+                    (unsigned long long)v->max_us,(unsigned long long)v->clock_misses);
+            }
+            fputc('}',f);
+        }
+        fprintf(f,"],\"omitted\":%u},",omitted);
+    } else fputs("],\"omitted\":0},",f);
+}
+
 /* Live diagnostics: write $XDG_RUNTIME_DIR (or /tmp)/brook-waylandd-<display>.json
  * atomically, so the bridge can read why windows are composed on the CPU
  * without restarting the provider. */
@@ -6564,6 +6597,7 @@ static void waylandd_status_write(const char *display){
         if(!first)fputc(',',f);
         first=0;++listed;surface_status_json(f,x,now);}
     fprintf(f,"],\"stats_epoch\":%llu,", (unsigned long long)g_stats_epoch);
+    surface_cpu_cost_json(f);
     latency_stats_json(f);
     fprintf(f,"}\n");
     if(fclose(f)==0)rename(tmp,path);else unlink(tmp);
@@ -6602,6 +6636,8 @@ int main(int argc, char **argv)
             run_seconds = atoi(argv[++i]);
     }
     g_shm_damage_enabled=shm_damage_requested();
+    const char *cpu_cost=getenv("BROOK_WAYLAND_CPU_COST");
+    g_cpu_cost_enabled=cpu_cost && !strcmp(cpu_cost,"1");
     const char *fullscreen_option=getenv("BROOK_NV_FULLSCREEN_COPY");
     const int fullscreen_copy=fullscreen_option && !strcmp(fullscreen_option,"1");
     const char *dri3=getenv("BROOK_XWAYLAND_DRI3");
