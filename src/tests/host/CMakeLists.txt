@@ -376,6 +376,9 @@ target_link_options(test_rtx_pairing_panic_packet PRIVATE -Wl,--gc-sections)
 add_host_test(test_rtx_pairing_capture_fence)
 target_compile_definitions(test_rtx_pairing_capture_fence PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_capture_fence PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_rtx_pairing_controller "${BROOK_ROOT}/src/kernel/src/rtx_pairing_controller.cpp")
+target_compile_options(test_rtx_pairing_controller PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared")
 add_host_test(test_rtx_pairing_raster "${BROOK_ROOT}/src/kernel/src/rtx_pairing_raster.cpp")
 target_compile_definitions(test_rtx_pairing_raster PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_rtx_pairing_raster PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"

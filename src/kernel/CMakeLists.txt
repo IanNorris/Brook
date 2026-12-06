@@ -566,7 +566,7 @@ if(BROOK_RTX_PAIRING_RUNTIME)
     target_compile_definitions(kernel PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
     configure_file(src/rtx_pairing_worker_digest.h.in rtx_pairing_worker_digest.h @ONLY)
     target_sources(kernel PRIVATE src/rtx_pairing_worker_image.cpp src/rtx_pairing_process.cpp
-        src/rtx_pairing_raster.cpp src/rtx_pairing_start.cpp)
+        src/rtx_pairing_raster.cpp src/rtx_pairing_start.cpp src/rtx_pairing_controller.cpp)
 endif()
 
 target_compile_options(kernel PRIVATE
