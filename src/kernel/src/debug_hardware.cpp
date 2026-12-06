@@ -1401,7 +1401,7 @@ static bool HidrawTraceCommand(const char* command)
     }
     constexpr const char* ops[] = {"open", "close", "read", "write", "input", "input_dropped",
         "output_complete", "disconnect", "poll_ready", "epoll_ready", "poll_fallback",
-        "epoll_fallback", "poll_rescan_ready", "epoll_rescan_ready"};
+        "epoll_fallback", "poll_rescan_ready", "epoll_rescan_ready", "output_dispatch"};
     Reply reply;
     reply.text("{\"hidraw_trace_api\":1,\"enabled\":");
     reply.text(snapshot.enabled ? "true" : "false");
@@ -1421,6 +1421,7 @@ static bool HidrawTraceCommand(const char* command)
         reply.text(","); reply.field("requested", event.requested);
         reply.text(","); reply.field("ready", event.ready);
         reply.text(","); reply.field("queued", event.queued);
+        reply.text(","); reply.field("out_queued", event.outQueued);
         reply.text(",\"result\":");
         if (event.result < 0) reply.text("-");
         reply.number(event.result < 0 ? uint64_t(-int64_t(event.result)) : uint64_t(event.result));

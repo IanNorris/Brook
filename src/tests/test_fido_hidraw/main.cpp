@@ -88,6 +88,16 @@ int queue(void*, uint32_t identity, const uint8_t* report)
     submitted = identity;
     return 0;
 }
+
+static unsigned sentReports;
+static uint8_t firstReport;
+int queueFifo(void*, uint32_t identity, const uint8_t* report)
+{
+    submitted = identity;
+    ++sentReports;
+    firstReport = report[63];
+    return 0;
+}
 } // namespace brook
 
 int main()
@@ -229,5 +239,74 @@ int main()
     HidrawDetach(traced);
     HidrawUnref(key);
     assert(HidrawTraceRead(total, snapshot) && !snapshot.enabled && snapshot.count == 0);
+
+
+    const auto txDevice = HidrawAttachQueued(0x1050, 0x116, desc, sizeof(desc), queueFifo, nullptr);
+    HidrawActivate(txDevice);
+    assert(HidrawOpen(nullptr, makeStat(published), 0x802) == 0);
+    auto firstWriter = opened;
+    auto* firstFile = static_cast<HidrawFile*>(firstWriter.handle);
+    assert(HidrawOpen(nullptr, makeStat(published), 0x802) == 0);
+    auto secondWriter = opened;
+    auto* secondFile = static_cast<HidrawFile*>(secondWriter.handle);
+    assert(firstFile != secondFile);
+
+    uint8_t tx[65]{0, 0x12, 0x34, 0x56, 0x78, 0x83, 0, 71};
+    const auto txAddress = reinterpret_cast<uint64_t>(tx);
+    tx[64] = 1;
+    assert(HidrawWrite(&firstWriter, txAddress, 65, true) == 65 && sentReports == 1 && firstReport == 1);
+    // A successful browser callback can immediately send its continuation
+    // while the fake transport still owns the first report.
+    tx[5] = 0;
+    tx[64] = 2;
+    assert(HidrawWrite(&firstWriter, txAddress, 65, true) == 65 && sentReports == 1);
+    assert(HidrawReady(secondFile, 4) == 4);
+    for (unsigned n = 3; n <= HidrawOutputDepth + 1; ++n) {
+        tx[64] = n;
+        auto& writer = n % 2 ? firstWriter : secondWriter;
+        assert(HidrawWrite(&writer, txAddress, 65, true) == 65);
+    }
+    assert(HidrawReady(firstFile, 4) == 0);
+    assert(HidrawReady(secondFile, 4) == 0);
+    tx[64] = 99;
+    assert(HidrawWrite(&secondWriter, txAddress, 65, true) == -EAGAIN);
+    assert(HidrawWrite(&firstWriter, txAddress, 64, true) == -EINVAL);
+    tx[0] = 1;
+    assert(HidrawWrite(&firstWriter, txAddress, 65, true) == -EINVAL);
+    tx[0] = 0;
+    HidrawUnref(firstFile); // Accepted frames remain owned by this endpoint.
+    uint8_t next[64]{};
+    assert(HidrawRetireOutput(txDevice, true, next) && next[63] == 2 && sentReports == 1);
+    assert(HidrawReady(secondFile, 4) == 4);
+    tx[64] = HidrawOutputDepth + 2;
+    assert(HidrawWrite(&secondWriter, txAddress, 65, true) == 65);
+    for (unsigned n = 3; n <= HidrawOutputDepth + 2; ++n)
+        assert(HidrawRetireOutput(txDevice, true, next) && next[63] == n);
+    assert(!HidrawRetireOutput(txDevice, true, next));
+    assert(!HidrawRetireOutput(txDevice, true, next));
+
+    assert(HidrawWrite(&secondWriter, txAddress, 65, true) == 65 && sentReports == 2);
+    assert(HidrawWrite(&secondWriter, txAddress, 65, true) == 65);
+    next[63] = 0xaa;
+    assert(!HidrawRetireOutput(txDevice, false, next) && next[63] == 0xaa);
+    assert(HidrawReady(secondFile, 5) == 24);
+    assert(HidrawWrite(&secondWriter, txAddress, 65, true) == -ENODEV);
+    HidrawDetach(txDevice);
+    HidrawUnref(secondFile);
+
+    const auto rebound = HidrawAttachQueued(0x1050, 0x116, desc, sizeof(desc), queueFifo, nullptr);
+    HidrawActivate(rebound);
+    assert(rebound != txDevice && HidrawOpen(nullptr, makeStat(published), 0x802) == 0);
+    assert(HidrawWrite(&opened, txAddress, 65, true) == 65 && sentReports == 3 && submitted == rebound);
+    tx[64] = 7;
+    assert(HidrawWrite(&opened, txAddress, 65, true) == 65);
+    assert(!HidrawRetireOutput(txDevice, true, next) && next[63] == 0xaa);
+    assert(HidrawRetireOutput(rebound, true, next) && next[63] == 7);
+    assert(HidrawWrite(&opened, txAddress, 65, true) == 65);
+    HidrawTransportFailed(rebound); // The driver's timeout takes the same terminal path.
+    assert(!HidrawRetireOutput(rebound, true, next));
+    assert(HidrawWrite(&opened, txAddress, 65, true) == -ENODEV);
+    HidrawDetach(rebound);
+    HidrawUnref(static_cast<HidrawFile*>(opened.handle));
 
 }

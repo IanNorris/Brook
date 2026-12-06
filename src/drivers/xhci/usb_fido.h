@@ -9,6 +9,13 @@ inline constexpr uint16_t UsbFidoUsagePage = 0xf1d0;
 inline constexpr unsigned UsbFidoReportBytes = 64;
 inline constexpr unsigned UsbFidoDescriptorLimit = 256;
 
+// A FIDO OUT endpoint submits one Normal TRB per report. Only that TRB
+// may release its DMA buffer for the next queued report.
+inline bool UsbFidoOutCompletionMatches(uint64_t ring, unsigned enqueue, uint64_t completion) {
+    return ring && enqueue && completion >= ring && completion - ring == uint64_t(enqueue - 1) * 16;
+}
+
+
 struct UsbFidoInterface {
     uint8_t number = 0;
     uint8_t in = 0, out = 0;

@@ -102,11 +102,11 @@ MODULE_IMPORT_SYMBOL(IoApicUnregisterHandler);
 MODULE_IMPORT_SYMBOL(ApicGetId);
 MODULE_IMPORT_SYMBOL(IdtInstallHandler);
 MODULE_IMPORT_SYMBOL(InputRegister);
-MODULE_IMPORT_SYMBOL(HidrawAttach);
+MODULE_IMPORT_SYMBOL(HidrawAttachQueued);
 MODULE_IMPORT_SYMBOL(HidrawActivate);
 MODULE_IMPORT_SYMBOL(HidrawDetach);
 MODULE_IMPORT_SYMBOL(HidrawReceive);
-MODULE_IMPORT_SYMBOL(HidrawOutputComplete);
+MODULE_IMPORT_SYMBOL(HidrawRetireOutput);
 MODULE_IMPORT_SYMBOL(HidrawTransportFailed);
 MODULE_IMPORT_SYMBOL(InputMarkPointerIngress);
 extern "C" void BootTimingUsbPointer(bool, uint32_t, const char*, uint16_t, uint16_t);
@@ -2010,10 +2010,17 @@ static bool XhciFidoCompletion(XhciDevice& dev, const Trb& event)
     if (dev.gone || !dev.fidoIn.active) return true;
     const bool success = (event.status >> 24) == TRB_CC_SUCCESS && !(event.status & 0xffffff);
     if (output) {
-        if (!dev.fidoTxPending) return true;
+        static_assert(sizeof(Trb) == 16);
+        if (!dev.fidoTxPending || !UsbFidoOutCompletionMatches(dev.fidoOut.ringPhys,
+                dev.fidoOut.enqueue, event.param)) return true;
         dev.fidoTxPending = false;
-        HidrawOutputComplete(dev.fidoIdentity, success);
-        if (!success) dev.fidoIn.active = false;
+        if (HidrawRetireOutput(dev.fidoIdentity, success, dev.fidoOut.report)) {
+            dev.fidoTxPending = true;
+            dev.fidoTxStarted = ApicTickCount();
+            XhciQueueHidTd(*dev.ctrl, dev, dev.fidoOut);
+        } else if (!success) {
+            dev.fidoIn.active = false;
+        }
     } else if (success) {
         HidrawReceive(dev.fidoIdentity, dev.fidoIn.report);
         XhciQueueHidTd(*dev.ctrl, dev, dev.fidoIn);
@@ -4182,7 +4189,7 @@ static void XhciProbeFido(XhciController& ctrl, XhciDevice& dev, const char* pat
             dev.note = "FIDO endpoint setup failed";
             return;
         }
-        const uint32_t identity = HidrawAttach(dev.vendorId, dev.productId, dev.scratch, received,
+        const uint32_t identity = HidrawAttachQueued(dev.vendorId, dev.productId, dev.scratch, received,
                                               XhciFidoQueueOutput, &dev);
         if (!identity) {
             dev.note = "FIDO node capacity exhausted";

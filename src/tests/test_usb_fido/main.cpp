@@ -8,6 +8,11 @@
 int main()
 {
     using namespace brook;
+    assert(UsbFidoOutCompletionMatches(0x10000, 1, 0x10000));
+    assert(UsbFidoOutCompletionMatches(0x10000, 2, 0x10010));
+    assert(!UsbFidoOutCompletionMatches(0x10000, 2, 0x10000));
+    assert(!UsbFidoOutCompletionMatches(0x10000, 2, 0x10020));
+    assert(!UsbFidoOutCompletionMatches(0x10000, 0, 0x10000));
     constexpr uint8_t report[] = {
         0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01,
         0x09, 0x20, 0x15, 0, 0x26, 0xff, 0, 0x75, 8, 0x95, 64, 0x81, 2,

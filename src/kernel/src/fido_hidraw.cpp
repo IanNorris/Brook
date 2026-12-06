@@ -25,7 +25,9 @@ struct HidrawDevice {
     uint32_t identity;
     uint16_t vendor, product;
     unsigned descBytes;
-    bool live, published, outgoing;
+    bool live, published, outgoing, queuedOutput;
+    unsigned outHead, outCount;
+    uint8_t outReports[HidrawOutputDepth][HidrawReportBytes];
     HidrawQueueOutput output;
     void* cookie;
     uint8_t descriptor[HidrawDescriptorLimit];
@@ -170,8 +172,10 @@ void TraceFile(uint64_t capture, const HidrawFile& file, HidrawTraceOp op,
                uint32_t requested, int32_t result, uint32_t ready = 0,
                const uint8_t* packet = nullptr) {
     if (!capture) return;
+    const auto* device = Find(file.identity);
     StoreTrace(capture, {.open=file.open, .endpoint=file.identity, .requested=requested, .ready=ready,
-                         .result=result, .queued=uint16_t(file.count), .op=op,
+                         .result=result, .queued=uint16_t(file.count),
+                         .outQueued=uint16_t(device ? device->outCount : 0), .op=op,
                          .packet=HidrawTraceHeader(packet, HidrawReportBytes)});
 }
 
@@ -183,7 +187,9 @@ uint32_t FileReady(const HidrawFile& file, uint32_t events) {
     const auto* device = Find(file.identity);
     constexpr uint32_t In = 1, Out = 4, Err = 8, Hup = 16;
     if (!device || !device->live) return Err | Hup;
-    return events & ((file.count ? In : 0) | (!device->outgoing ? Out : 0));
+    const bool writable = !device->outgoing ||
+        (device->queuedOutput && device->outCount < HidrawOutputDepth);
+    return events & ((file.count ? In : 0) | (writable ? Out : 0));
 }
 
 
@@ -215,8 +221,8 @@ int ReadReport(HidrawFile& file, uint8_t* out)
 }
 } // namespace
 
-uint32_t HidrawAttach(uint16_t vendor, uint16_t product, const uint8_t* desc, unsigned size,
-                      HidrawQueueOutput output, void* cookie)
+static uint32_t Attach(uint16_t vendor, uint16_t product, const uint8_t* desc, unsigned size,
+                       HidrawQueueOutput output, void* cookie, bool queued)
 {
     if (!desc || !size || size > HidrawDescriptorLimit || !output) return 0;
     const uintptr_t callback = reinterpret_cast<uintptr_t>(output);
@@ -231,6 +237,7 @@ uint32_t HidrawAttach(uint16_t vendor, uint16_t product, const uint8_t* desc, un
             device.product = product;
             device.descBytes = size;
             device.output = output;
+            device.queuedOutput = queued;
             device.cookie = cookie;
             memcpy(device.descriptor, desc, size);
             found = &device;
@@ -241,6 +248,18 @@ uint32_t HidrawAttach(uint16_t vendor, uint16_t product, const uint8_t* desc, un
     const uint32_t identity = found ? found->identity : 0;
     KMutexUnlock(&publishLock);
     return identity;
+}
+
+uint32_t HidrawAttach(uint16_t vendor, uint16_t product, const uint8_t* desc, unsigned size,
+                      HidrawQueueOutput output, void* cookie)
+{
+    return Attach(vendor, product, desc, size, output, cookie, false);
+}
+
+uint32_t HidrawAttachQueued(uint16_t vendor, uint16_t product, const uint8_t* desc, unsigned size,
+                            HidrawQueueOutput output, void* cookie)
+{
+    return Attach(vendor, product, desc, size, output, cookie, true);
 }
 
 void HidrawActivate(uint32_t identity)
@@ -303,19 +322,49 @@ void HidrawReceive(uint32_t identity, const uint8_t* report)
     IrqSpinLockRelease(&stateLock, saved);
 }
 
-void HidrawOutputComplete(uint32_t identity, bool ok)
+static void ClearOutput(HidrawDevice& device)
+{
+    // Dropped reports must not survive the endpoint or remain in free slots.
+    memset(device.outReports, 0, sizeof(device.outReports));
+    device.outgoing = false;
+    device.outHead = device.outCount = 0;
+}
+
+bool HidrawRetireOutput(uint32_t identity, bool ok, uint8_t* next)
 {
     const auto saved = IrqSpinLockAcquire(&stateLock);
-    if (auto* device = Find(identity)) {
-        device->outgoing = false;
-        if (!ok) device->live = false;
+    bool dispatch = false;
+    if (auto* device = Find(identity); device && device->live && (!ok || device->outgoing)) {
+        if (!ok || (device->outCount && !next)) {
+            device->live = false;
+            ClearOutput(*device);
+            ok = false;
+        } else if (device->outCount) {
+            auto& report = device->outReports[device->outHead];
+            memcpy(next, report, HidrawReportBytes);
+            memset(report, 0, sizeof(report));
+            device->outHead = (device->outHead + 1) % HidrawOutputDepth;
+            --device->outCount;
+            dispatch = true;
+        } else {
+            device->outgoing = false;
+        }
         const auto capture = ActiveTrace();
-        if (capture) for (const auto& file : files)
-            if (file.refs && file.identity == identity)
-                TraceFile(capture, file, HidrawTraceOp::OutputComplete,
-                          HidrawReportBytes, ok ? 0 : -EIO, FileReady(file, 5));
+        if (capture) for (const auto& file : files) {
+            if (!file.refs || file.identity != identity) continue;
+            TraceFile(capture, file, HidrawTraceOp::OutputComplete,
+                      HidrawReportBytes, ok ? 0 : -EIO, FileReady(file, 5));
+            if (dispatch) TraceFile(capture, file, HidrawTraceOp::OutputDispatch,
+                                    HidrawReportBytes, HidrawReportBytes, FileReady(file, 5), next);
+        }
     }
     IrqSpinLockRelease(&stateLock, saved);
+    return dispatch;
+}
+
+void HidrawOutputComplete(uint32_t identity, bool ok)
+{
+    (void)HidrawRetireOutput(identity, ok, nullptr);
 }
 
 void HidrawTransportFailed(uint32_t identity)
@@ -478,13 +527,20 @@ int64_t HidrawWrite(FdEntry* entry, uint64_t buffer, uint64_t bytes, bool user)
         const bool live = device && device->live;
         HidrawQueueOutput queue = nullptr;
         void* cookie = nullptr;
+        bool queued = false;
         if (live && !device->outgoing) {
             device->outgoing = true;
             queue = device->output;
             cookie = device->cookie;
+        } else if (live && device->queuedOutput && device->outCount < HidrawOutputDepth) {
+            const unsigned tail = (device->outHead + device->outCount) % HidrawOutputDepth;
+            memcpy(device->outReports[tail], report + 1, HidrawReportBytes);
+            ++device->outCount;
+            queued = true;
         }
         IrqSpinLockRelease(&stateLock, saved);
         if (!live) return finish(-ENODEV);
+        if (queued) return finish(bytes, report + 1);
         if (queue) {
             int error = queue(cookie, file.identity, report + 1);
             if (!error) return finish(bytes, report + 1);

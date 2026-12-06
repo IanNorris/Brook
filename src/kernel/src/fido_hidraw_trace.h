@@ -6,7 +6,7 @@ namespace brook {
 
 enum class HidrawTraceOp : uint8_t {
     Open, Close, Read, Write, Input, InputDropped, OutputComplete, Disconnect,
-    PollReady, EpollReady, PollFallback, EpollFallback, PollRescanReady, EpollRescanReady
+    PollReady, EpollReady, PollFallback, EpollFallback, PollRescanReady, EpollRescanReady, OutputDispatch
 };
 
 enum class HidrawObserve : uint8_t { None, Poll, Epoll };
@@ -39,7 +39,7 @@ struct HidrawTraceEvent {
     uint64_t sequence = 0, monoUs = 0, open = 0;
     uint32_t endpoint = 0, requested = 0, ready = 0;
     int32_t result = 0;
-    uint16_t queued = 0;
+    uint16_t queued = 0, outQueued = 0;
     HidrawTraceOp op = HidrawTraceOp::Open;
     HidrawHeaderMetadata packet{};
 };
