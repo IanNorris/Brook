@@ -130,12 +130,12 @@ static KMutex g_scanoutMappingLock{};
 static KMutex g_linearDisplayFrameLock{};
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 static RtxPairingDesktop* g_rtxPairingDesktop=nullptr;
+static void CompositorServicePairingCleanupLocked();
 
 RtxPairingDesktopOps CompositorRtxPairingVideo(const RtxPairingControllerOps& worker)
 {
     return {worker,nullptr,
-        [](void*,const RtxPairingNvLease& lease) { return NvGlassReadPairingPrompt(lease); },
-        [](void*,RtxPairingNvLease& lease) { return NvGlassRetirePairingRaster(lease); }};
+        [](void*,const RtxPairingNvLease& lease) { return NvGlassReadPairingPrompt(lease); }};
 }
 
 // Private lifetime handoff for a future checked bootstrap. The controller
@@ -6190,9 +6190,11 @@ static void CompositorLoop()
     }
 #endif
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
-    if(g_rtxPairingDesktop)
+    if(g_rtxPairingDesktop) {
         g_rtxPairingDesktop->Service(ApicTickCount(),CompositorKernelScreen() ||
                                     !g_physFb || ShutdownReadyForManualPowerOff());
+        if(g_rtxPairingDesktop->Cleaning())CompositorServicePairingCleanupLocked();
+    }
 #endif
     if (!g_physFb) return;
     const uint64_t frameStartNs=FrameNowNs();
@@ -7158,6 +7160,63 @@ static bool NeutralAvailable()
         g_rtxPairingCaptureFence.TryStamp(captureEpoch);
 }
 
+static bool NeutralAuthority(uint64_t owner,uint64_t display,uint32_t heads,RtxNeutralAuthority& authority,
+                             RtxPairingCleanup& cleanup)
+{
+    if(!g_rtxPairingDesktop || !DesktopNvRendererOwnedBy(owner) || display!=g_displayGeneration ||
+       CompositorKernelScreen() || g_gopWriter || !heads)return false;
+    if(g_rtxPairingDesktop->CleanupScope(cleanup)) {
+        if(cleanup.owner!=owner || cleanup.display!=display || cleanup.routes.heads!=heads ||
+           !g_rtxPairingCaptureFence.Holds(cleanup.authority.captureEpoch,false))return false;
+        authority=cleanup.authority;
+        return true;
+    }
+    uint64_t epoch=0;
+    if(!NeutralAvailable() || !g_rtxPairingCaptureFence.TryStamp(epoch))return false;
+    const auto proof=g_rtxPairingDesktop->PreAttachProof();
+    if(proof.displayGeneration!=display || proof.heads!=heads || !proof.serviceGeneration)return false;
+    authority={proof.serviceGeneration,epoch,false};
+    return true;
+}
+
+template<class Commit>
+static bool WithNeutralFronts(const RtxNeutralFrame (&marks)[2],uint32_t heads,Commit& commit,
+                              RtxPairingNvLease* const* cleanup=nullptr)
+{
+    return NvGlassWithNeutralFronts(marks,heads,[](void* context) {
+        return (*static_cast<Commit*>(context))();
+    },&commit,cleanup);
+}
+
+static void CompositorServicePairingCleanupLocked()
+{
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    RtxPairingCleanup cleanup{};
+    if(!g_rtxPairingDesktop->CleanupScope(cleanup) ||
+       CompositorKernelScreen() || g_gopWriter || !g_physFb || ShutdownReadyForManualPowerOff() ||
+       !DesktopNvRendererOwnedBy(cleanup.owner) || g_displayGeneration!=cleanup.display ||
+       !g_rtxPairingCaptureFence.Holds(cleanup.authority.captureEpoch,false))return;
+    RtxNeutralRoutes routes{};
+    if(!NvGlassNeutralRoutes(GlassPolicyHeads(),routes) || !(routes==cleanup.routes))return;
+
+    const uint64_t now=ApicTickCount();
+    const auto ticket=g_rtxNeutral.Ticket(cleanup.owner,cleanup.display,cleanup.authority,now);
+    if(!ticket) {
+        (void)g_rtxNeutral.Begin(cleanup.owner,cleanup.display,routes,cleanup.authority,now);
+        return;
+    }
+    const bool retired=g_rtxNeutral.Consume(ticket,cleanup.owner,cleanup.display,routes,
+        cleanup.authority,ApicTickCount,
+        [&](const RtxNeutralFrame (&marks)[2],uint32_t heads,auto& commit) {
+            return WithNeutralFronts(marks,heads,commit,cleanup.leases);
+        },
+        [&](uint64_t,uint64_t) {
+            return DesktopNvRendererOwnedBy(cleanup.owner) &&
+                g_rtxPairingCaptureFence.Holds(cleanup.authority.captureEpoch,false);
+        });
+    if(retired)CompositorWake();
+}
+
 uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
@@ -7178,8 +7237,10 @@ int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
     if(!KMutexTryLock(&g_linearDisplayFrameLock))return -11;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
-        if(NeutralAvailable() && DesktopNvRendererOwnedBy(owner)) {
-            ticket=g_rtxNeutral.Request(owner,g_displayGeneration,ApicTickCount());
+        RtxPairingCleanup cleanup{};
+        RtxNeutralAuthority authority{};
+        if(NeutralAuthority(owner,g_displayGeneration,GlassPolicyHeads(),authority,cleanup)) {
+            ticket=g_rtxNeutral.Request(owner,g_displayGeneration,authority,ApicTickCount());
             if(ticket)display=g_displayGeneration;
         }
     }
@@ -7206,9 +7267,7 @@ bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPa
 
     const bool attached=g_rtxNeutral.Consume(ticket,layout.owner,display,routes,authority,ApicTickCount,
         [](const RtxNeutralFrame (&marks)[2],uint32_t heads,auto& commit) {
-            return NvGlassWithNeutralFronts(marks,heads,[](void* context) {
-                return (*static_cast<decltype(&commit)>(context))();
-            },&commit);
+            return WithNeutralFronts(marks,heads,commit);
         },
         [&](uint64_t now,uint64_t expiry) {
             if(!g_rtxPairingCaptureFence.CanExport(captureEpoch))return false;
@@ -7259,7 +7318,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     // The protected path requires a full ordinary desktop source. A fullscreen
     // or policy/partial frame cannot replace an opaque or clean pending flip.
     if(pairing && (client || fullscreenWindow || damage || fullscreenModifier ||
-                   policyMarker || replacementGeneration))return -11;
+                   policyMarker || replacementGeneration ||
+                   (g_rtxPairingDesktop->Cleaning() && !neutralTicket)))return -11;
 #endif
     if (client && now<__atomic_load_n(&g_nvCaptureNeedsCompositeUntil,__ATOMIC_ACQUIRE))return -95;
     const bool sibling=skipOutput!=NvGlassAnyOutput;
@@ -7349,10 +7409,14 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     NeutralSubmission neutral{};
     if(neutralTicket) {
         RtxNeutralRoutes routes{};
-        const bool full=NeutralAvailable() && !sibling && !client && !fullscreenWindow &&
-            !fullscreenModifier && !damage && !policyMarker && !policySerial && !replacementGeneration;
-        if(!full || !NvGlassNeutralRoutes(policyHeads,routes) ||
-           !g_rtxNeutral.Submit(owner,display,neutralTicket,NvPrimeIdentity(prime),routes,true,now))return -116;
+        RtxNeutralAuthority authority{};
+        RtxPairingCleanup cleanup{};
+        const bool full=!sibling && !client && !fullscreenWindow && !fullscreenModifier &&
+            !damage && !policyMarker && !policySerial && !replacementGeneration;
+        if(!full || !NeutralAuthority(owner,display,policyHeads,authority,cleanup) ||
+           !NvGlassNeutralRoutes(policyHeads,routes) || (authority.cleanup && !(routes==cleanup.routes)) ||
+           !g_rtxNeutral.Submit(owner,display,neutralTicket,NvPrimeIdentity(prime),
+                               routes,authority,true,now))return -116;
         neutral.bound=true;
     }
 #endif

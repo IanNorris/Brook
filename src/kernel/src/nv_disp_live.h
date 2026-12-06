@@ -83,9 +83,8 @@ struct RtxNeutralRoutes;
 bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes);
 using NvGlassNeutralCommit=bool(*)(void*);
 bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
-                             NvGlassNeutralCommit commit,void* context);
+                             NvGlassNeutralCommit commit,void* context,RtxPairingNvLease* const* cleanup=nullptr);
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease);
-bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease);
 #endif
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,

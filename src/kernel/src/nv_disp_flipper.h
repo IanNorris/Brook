@@ -320,8 +320,14 @@ template<typename B> struct NvWindowFlipper{
         if (result>=0)(opaque?pairingOpaque:pairingClean)[buf]=frame;
         return result;
     }
-    int PresentPairingClean(int8_t buf,const PairingCleanRaster& frame,uint64_t currentOwner) {
-        return PresentPairingRaster(buf,frame,currentOwner,false);
+    int PresentPairingClean(int8_t buf,const PairingCleanRaster& frame,uint64_t currentOwner,
+                            const RtxNeutralFrame* neutral=nullptr) {
+        if(neutral && (!neutral->generation || !neutral->source || !neutral->display ||
+           neutral->cleanupEpoch!=frame.generation || neutral->owner!=frame.owner ||
+           neutral->route!=frame.route || neutral->head!=frame.head))return -1;
+        const int result=PresentPairingRaster(buf,frame,currentOwner,false);
+        if(result>=0 && neutral)neutralFrame[buf]=*neutral;
+        return result;
     }
     bool PairingOnFront(const PairingCleanRaster& frame,uint64_t currentOwner,bool connected,bool opaque) const {
         const auto& marks=opaque?pairingOpaque:pairingClean;

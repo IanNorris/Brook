@@ -1328,14 +1328,15 @@ static void TestNeutralRefresh() {
     assert(!refresh.Begin(owner,display,{3,{1,0}},authority,100));
     const auto token=refresh.Begin(owner,display,routes,authority,100);
     assert(token && !refresh.Begin(owner,display,routes,authority,99));
-    assert(!refresh.Request(owner+1,display,101) && !refresh.Request(owner,display+1,101));
-    assert(refresh.Request(owner,display,101)==token);
-    assert(!refresh.Submit(owner,display,token,0,routes,true,102));
-    assert(!refresh.Submit(owner,display,token,source,routes,false,102));
-    assert(!refresh.Submit(owner,display,token+1,source,routes,true,102));
-    assert(!refresh.Submit(owner,display,token,source,{1,{left.policyRoute,0}},true,102));
-    assert(refresh.Submit(owner,display,token,source,routes,true,103));
-    assert(!refresh.Submit(owner,display,token,source+1,routes,true,103));
+    assert(!refresh.Request(owner+1,display,authority,101) && !refresh.Request(owner,display+1,authority,101));
+    assert(refresh.Request(owner,display,authority,101)==token);
+    assert(!refresh.Submit(owner,display,token,0,routes,authority,true,102));
+    assert(!refresh.Submit(owner,display,token,source,routes,authority,false,102));
+    assert(!refresh.Submit(owner,display,token+1,source,routes,authority,true,102));
+    assert(!refresh.Submit(owner,display,token,source,{1,{left.policyRoute,0}},authority,true,102));
+    assert(!refresh.Submit(owner,display,token,source,routes,{authority.service,authority.captureEpoch,true},true,103));
+    assert(refresh.Submit(owner,display,token,source,routes,authority,true,103));
+    assert(!refresh.Submit(owner,display,token,source+1,routes,authority,true,103));
     const auto leftFrame=refresh.Frame(0), rightFrame=refresh.Frame(1);
     assert(leftFrame.generation==token && leftFrame.source==source && rightFrame.source==source);
     const auto l=left.Back(), r=right.Back();
@@ -1376,8 +1377,8 @@ static void TestNeutralRefresh() {
     assert(refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{109}; },fronts,attach));
     assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{110}; },fronts,attach));
     auto orphan=refresh.Begin(owner,display,routes,authority,111);
-    assert(orphan>token && !refresh.Submit(owner,display,token,source,routes,true,112));
-    assert(refresh.Submit(owner,display,orphan,source,routes,true,112));
+    assert(orphan>token && !refresh.Submit(owner,display,token,source,routes,authority,true,112));
+    assert(refresh.Submit(owner,display,orphan,source,routes,authority,true,112));
     refresh.Complete(1,113);
     assert(!refresh.Consume(orphan,owner,display,routes,authority,[] { return uint64_t{114}; },fronts,attach));
     assert(attachments==1);
@@ -1446,15 +1447,24 @@ static void TestKernelPairingRasterLease() {
     assert(flip.armed<0 && !raster.RetireIfClean(flip,23,false));
     assert(raster.ConfirmCeReset() && !raster.Released()); // reset drains DMA, not the old front
     const auto clean=makeScene(raster.Frame(),flip.Back());
+    const brook::RtxNeutralFrame cleanup{13,23,17,19,opening.route,1,opening.generation};
     assert(raster.NoteKick(1,103));
-    assert(raster.CompleteAndQueue(clean,103,1,true,23,flip) && raster.CleanSubmitted());
-    assert(flip.pairingClean[clean.slot]==raster.Frame() && !raster.RetireIfClean(flip,23,true));
+    assert(raster.CompleteAndQueue(clean,103,1,true,23,flip,&cleanup) && raster.CleanSubmitted());
+    assert(flip.pairingClean[clean.slot]==raster.Frame() && !raster.CleanRetired(flip,23,true,&cleanup));
     ++g.c.loadvManual[1];
     assert(flip.Poll()==FlipState::Idle && flip.front==int8_t(clean.slot));
-    assert(!raster.RetireIfClean(flip,23,true));
+    assert(!raster.CleanRetired(flip,23,true,&cleanup)); // former private front still pinned
     ++g.c.loadvManual[1];
-    assert(!raster.RetireIfClean(flip,23,false) && !raster.Released());
-    assert(raster.RetireIfClean(flip,23,true) && raster.Released());
+    auto stale=cleanup;
+    ++stale.source;
+    assert(!raster.CleanRetired(flip,23,true,&stale));
+    stale=cleanup;
+    ++stale.generation;
+    assert(!raster.CleanRetired(flip,23,true,&stale));
+    assert(!raster.CleanRetired(flip,23,false,&cleanup) && !raster.Released());
+    assert(raster.CleanRetired(flip,23,true,&cleanup));
+    raster.FinishCleanRetirement();
+    assert(raster.Released());
     g.c.manualLoadv=false;
     g.d->Quiesce();
 }

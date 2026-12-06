@@ -37,7 +37,8 @@ namespace {
 struct Flip {
     uint32_t head=1;
     uint64_t policyRoute=7;
-    bool latched=false, connected=true;
+    bool latched=false, connected=true, oldSlotRetired=true;
+    brook::RtxNeutralFrame cleanNeutral{};
     brook::nvdisp::PairingCleanRaster clean{}, opaqueFrame{};
     int Present(int8_t) { return 0; }
     int PresentPairingRaster(int8_t,const brook::nvdisp::PairingCleanRaster& marker,
@@ -46,17 +47,22 @@ struct Flip {
         opaqueFrame=marker;
         return Present(0);
     }
-    int PresentPairingClean(int8_t,const brook::nvdisp::PairingCleanRaster& marker,uint64_t owner) {
+    int PresentPairingClean(int8_t,const brook::nvdisp::PairingCleanRaster& marker,uint64_t owner,
+                            const brook::RtxNeutralFrame* neutral=nullptr) {
         assert(marker.owner==owner);
         clean=marker;
+        cleanNeutral=neutral?*neutral:brook::RtxNeutralFrame{};
         return 0;
+    }
+    bool NeutralOnFront(const brook::RtxNeutralFrame& mark,uint64_t owner,bool hasLink) const {
+        return latched && hasLink && owner==mark.owner && cleanNeutral==mark;
     }
     bool PairingOnFront(const brook::nvdisp::PairingCleanRaster& frame,uint64_t owner,
                         bool hasLink,bool opaque) const {
         return latched && opaque && hasLink && owner==frame.owner && opaqueFrame==frame;
     }
     bool PairingRetired(const brook::nvdisp::PairingCleanRaster& marker,uint64_t owner,bool connected) {
-        return connected && latched && marker.owner==owner && marker==clean;
+        return connected && latched && oldSlotRetired && marker.owner==owner && marker==clean;
     }
 };
 }
@@ -158,10 +164,6 @@ static void TestDesktop()
                 const auto& current=f.flip[lease.Frame().head];
                 return lease.VisiblePrompt(current,11,current.connected,[&] { return f.cutoff; });
             };
-            ops.retire=[](void* ctx,RtxPairingNvLease& lease) {
-                auto& current=Get(ctx).flip[lease.Frame().head];
-                return lease.RetireIfClean(current,11,current.connected);
-            };
             return ops;
         }
     } f;
@@ -179,7 +181,7 @@ static void TestDesktop()
     const auto readClock=[&] { return clock; };
     auto submit=[&] {
         const uint64_t token=refresh.Begin(11,4,routes,authority,clock);
-        assert(token && refresh.Submit(11,4,token,53,routes,true,clock));
+        assert(token && refresh.Submit(11,4,token,53,routes,authority,true,clock));
         refresh.Complete(3,clock);
         return token;
     };
@@ -223,7 +225,7 @@ static void TestDesktop()
         event.sequence=seq;
         return desktop.SeatKey(event,origin==InputOrigin::LocalDevice,attachedAt+1);
     };
-    const auto present=[&](unsigned head,uint32_t tick,bool opaque) {
+    const auto present=[&](unsigned head,uint32_t tick,bool opaque,const RtxNeutralFrame* mark=nullptr) {
         auto* raster=desktop.Present(head);
         assert(raster && raster->IsOpaque()==opaque);
         NvCeJob base{};
@@ -236,7 +238,7 @@ static void TestDesktop()
         const RtxPairingCeTarget target{raster->Frame(),1,base.dst_vram,2,512,128,30};
         const auto* job=raster->Reserve(base,target,true);
         assert(job && bool(job->layer_phys)==opaque && raster->NoteKick(1,tick));
-        assert(raster->CompleteAndQueue(target,tick,1,true,11,f.flip[head]));
+        assert(raster->CompleteAndQueue(target,tick,1,true,11,f.flip[head],mark));
     };
     desktop.Service(attachedAt,false);
     assert(!key(InputEventType::KeyPress,0x1c,19) && f.starts==0);
@@ -257,17 +259,47 @@ static void TestDesktop()
     assert(!desktop.ApproveFromFencedWorker(f.token,attachedAt+1));
     desktop.Service(attachedAt+2,false);
     assert(f.withdrawals==1 && !f.stops && !f.privacy.TryStamp(before));
-    for(auto& flip:f.flip)flip.latched=false;
-    present(0,33,false);
-    present(1,34,false);
-    for(auto& flip:f.flip)flip.latched=true;
-    f.flip[1].connected=false;
+    RtxPairingCleanup cleanup{};
+    assert(!desktop.CleanupScope(cleanup)); // the admitted worker has not drained
     f.draining=false;
     desktop.Service(attachedAt+3,false);
-    assert(!f.stops && !desktop.Present(0) && desktop.Present(1) && !f.privacy.TryStamp(before));
-    assert(freed==5 && !desktop.Drained()); // only the first protected raster retired
-    f.flip[1].connected=true;
+    assert(desktop.CleanupScope(cleanup) && cleanup.authority.cleanup && cleanup.routes==routes);
+    clock=attachedAt+3;
+    const auto cleanTicket=refresh.Begin(cleanup.owner,cleanup.display,routes,cleanup.authority,clock);
+    assert(cleanTicket>retry && !refresh.Request(cleanup.owner,cleanup.display,authority,clock));
+    assert(!refresh.Submit(cleanup.owner,cleanup.display,retry,53,routes,cleanup.authority,true,clock));
+    assert(refresh.Submit(cleanup.owner,cleanup.display,cleanTicket,54,routes,cleanup.authority,true,clock));
+    auto leftMark=refresh.Frame(0), rightMark=refresh.Frame(1);
+    for(auto& flip:f.flip) {
+        flip.latched=false;
+        flip.oldSlotRetired=false;
+    }
+    present(0,33,false,&leftMark);
+    present(1,34,false,&rightMark);
+    refresh.Complete(3,clock);
+    const auto consumeCleanup=[&] {
+        return refresh.Consume(cleanTicket,cleanup.owner,cleanup.display,routes,cleanup.authority,
+            readClock,[&](const RtxNeutralFrame (&marks)[2],uint32_t heads,auto& commit) {
+                assert(heads==3);
+                for(unsigned head=0;head<2;++head)
+                    if(!cleanup.leases[head]->CleanRetired(f.flip[head],11,f.flip[head].connected,&marks[head]))
+                        return false;
+                if(!commit())return false;
+                for(auto* lease:cleanup.leases)lease->FinishCleanRetirement();
+                return true;
+            },[&](uint64_t,uint64_t) { return f.privacy.Holds(cleanup.authority.captureEpoch,false); });
+    };
+    assert(!consumeCleanup()); // CE completed, before LOADV
+    for(auto& flip:f.flip)flip.latched=true;
+    assert(!consumeCleanup()); // previous opaque slot has not retired
+    for(auto& flip:f.flip)flip.oldSlotRetired=true;
+    f.flip[1].connected=false;
+    assert(!consumeCleanup());
     desktop.Service(attachedAt+4,false);
+    assert(freed==4 && !f.stops && desktop.Present(0) && desktop.Present(1) && !f.privacy.TryStamp(before));
+    f.flip[1].connected=true;
+    assert(consumeCleanup() && !consumeCleanup()); // replay cannot repeat retirement
+    desktop.Service(attachedAt+5,false);
     uint64_t after=0;
     assert(freed==6 && f.stops==1 && !f.fences && desktop.Drained());
     assert(f.privacy.TryStamp(after) && after>before && !f.privacy.CanExport(before));

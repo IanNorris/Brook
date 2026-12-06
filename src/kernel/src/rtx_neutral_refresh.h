@@ -7,10 +7,12 @@ namespace brook {
 struct RtxNeutralFrame {
     uint64_t generation=0, owner=0, display=0, source=0, route=0;
     uint32_t head=0;
+    uint64_t cleanupEpoch=0;
 
     bool operator==(const RtxNeutralFrame& other) const {
         return generation && generation==other.generation && owner==other.owner &&
-            display==other.display && source==other.source && route==other.route && head==other.head;
+            display==other.display && source==other.source && route==other.route && head==other.head &&
+            cleanupEpoch==other.cleanupEpoch;
     }
 };
 
@@ -29,8 +31,9 @@ struct RtxNeutralRoutes {
 
 struct RtxNeutralAuthority {
     uint64_t service=0, captureEpoch=0;
+    bool cleanup=false;
     bool operator==(const RtxNeutralAuthority& other) const {
-        return service && service==other.service && captureEpoch==other.captureEpoch;
+        return service && service==other.service && captureEpoch==other.captureEpoch && cleanup==other.cleanup;
     }
 };
 
@@ -42,7 +45,8 @@ public:
                    RtxNeutralAuthority authority,uint64_t now)
     {
         if((next_ && now<start_) || (phase_!=Phase::None && InTime(now)))return 0;
-        if(!owner || !display || !authority.service || !routes.Valid() || next_==~uint64_t{0} ||
+        if(!owner || !display || !authority.service || (authority.cleanup && !authority.captureEpoch) ||
+           !routes.Valid() || next_==~uint64_t{0} ||
            now>~uint64_t{0}-Lifetime)return 0;
         owner_=owner;
         display_=display;
@@ -55,15 +59,20 @@ public:
         return next_;
     }
 
-    uint64_t Request(uint64_t owner,uint64_t display,uint64_t now) const
+    uint64_t Ticket(uint64_t owner,uint64_t display,RtxNeutralAuthority authority,uint64_t now) const
     {
-        return phase_==Phase::Requested && Current(owner,display,now)?next_:0;
+        return phase_!=Phase::None && Current(owner,display,now) && authority==authority_?next_:0;
+    }
+
+    uint64_t Request(uint64_t owner,uint64_t display,RtxNeutralAuthority authority,uint64_t now) const
+    {
+        return phase_==Phase::Requested?Ticket(owner,display,authority,now):0;
     }
 
     bool Submit(uint64_t owner,uint64_t display,uint64_t token,uint64_t source,
-                RtxNeutralRoutes routes,bool full,uint64_t now)
+                RtxNeutralRoutes routes,RtxNeutralAuthority authority,bool full,uint64_t now)
     {
-        if(!token || !source || !full || !(routes==routes_) || Request(owner,display,now)!=token)
+        if(!token || !source || !full || !(routes==routes_) || Request(owner,display,authority,now)!=token)
             return false;
         source_=source;
         phase_=Phase::Copying;
@@ -73,7 +82,8 @@ public:
     RtxNeutralFrame Frame(unsigned head) const
     {
         if(head>=2 || !(routes_.heads&(1u<<head)) || phase_<Phase::Copying)return {};
-        return {next_,owner_,display_,source_,routes_.route[head],head};
+        return {next_,owner_,display_,source_,routes_.route[head],head,
+                authority_.cleanup?authority_.captureEpoch:0};
     }
 
     void Complete(uint32_t accepted,uint64_t now)

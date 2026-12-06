@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rtx_pairing_ce_present.h"
+#include "rtx_neutral_refresh.h"
 
 namespace brook {
 
@@ -24,6 +25,7 @@ class RtxPairingNvLease {
     enum class Phase { Idle, Opaque, Cleaning };
     Phase phase_=Phase::Idle, submitted_=Phase::Idle;
     nvdisp::PairingCleanRaster frame_{}, cleanFront_{};
+    RtxNeutralFrame cleanupMark_{};
     RtxPairingCePresent copy_{};
     uint64_t physical_=0, bytes_=0;
     uint32_t stride_=0;
@@ -89,7 +91,7 @@ public:
 
     template<class Flipper>
     bool CompleteAndQueue(const RtxPairingCeTarget& current,uint32_t ticket,int result,bool connected,
-                          uint64_t currentOwner,Flipper& flip) {
+                          uint64_t currentOwner,Flipper& flip,const RtxNeutralFrame* neutral=nullptr) {
         nvdisp::PairingCleanRaster clean{};
         if(!copy_.Complete(current,ticket,result,connected,clean) || submitted_!=phase_ ||
            !(frame_==current.raster) || currentOwner!=frame_.owner || flip.head!=frame_.head ||
@@ -97,8 +99,9 @@ public:
         // Both jobs filled the complete reserved destination; only the
         // no-layer result may prove removal of the previous protected front.
         if(clean.generation) {
-            if(flip.PresentPairingClean(int8_t(current.slot),clean,currentOwner)<0)return false;
+            if(flip.PresentPairingClean(int8_t(current.slot),clean,currentOwner,neutral)<0)return false;
             cleanFront_=clean;
+            cleanupMark_=neutral?*neutral:RtxNeutralFrame{};
             return true;
         }
         return flip.PresentPairingRaster(int8_t(current.slot),frame_,currentOwner,true)>=0;
@@ -117,19 +120,36 @@ public:
     }
 
     template<class Flipper>
-    bool RetireIfClean(Flipper& flip,uint64_t owner,bool connected) {
+    bool CleanRetired(Flipper& flip,uint64_t owner,bool connected,const RtxNeutralFrame* mark=nullptr) {
         if(phase_!=Phase::Cleaning || copy_.Held() || !(cleanFront_==frame_) ||
            !flip.PairingRetired(cleanFront_,owner,connected))return false;
-        // The caller invalidates old retained/display-capture slot stamps
-        // before reopening the shared capture fence. No CPU copy fallback.
-        phase_=Phase::Idle;
-        physical_=0;
-        bytes_=0;
-        stride_=0;
-        cleanFront_={};
-        return true;
+        return !mark || (cleanupMark_==*mark && flip.NeutralOnFront(*mark,owner,connected));
     }
 
+#if !defined(BROOK_RTX_PAIRING_INERT_TEST) && !defined(BROOK_HOST_TEST)
+private:
+#endif
+    friend bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&)[2],uint32_t,
+                                       bool(*)(void*),void*,RtxPairingNvLease* const*);
+    // Only after checking all heads under the presentation lock.
+    void FinishCleanRetirement() {
+        phase_=Phase::Idle;
+        physical_=bytes_=0;
+        stride_=0;
+        cleanFront_={};
+        cleanupMark_={};
+    }
+
+#if defined(BROOK_RTX_PAIRING_INERT_TEST) || defined(BROOK_HOST_TEST)
+    template<class Flipper>
+    bool RetireIfClean(Flipper& flip,uint64_t owner,bool connected) {
+        if(!CleanRetired(flip,owner,connected))return false;
+        FinishCleanRetirement();
+        return true;
+    }
+#endif
+
+public:
     bool IsOpaque() const { return phase_==Phase::Opaque; }
     bool CleanSubmitted() const { return phase_==Phase::Cleaning && cleanFront_==frame_; }
     bool Released() const { return phase_==Phase::Idle && !copy_.Held(); }

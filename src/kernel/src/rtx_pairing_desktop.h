@@ -20,9 +20,14 @@ struct RtxPairingDesktopOps {
     RtxPairingControllerOps worker{};
     void* video=nullptr;
     RtxPairingVisiblePrompt (*visible)(void*,const RtxPairingNvLease&)=nullptr;
-    bool (*retire)(void*,RtxPairingNvLease&)=nullptr;
 };
 
+struct RtxPairingCleanup {
+    uint64_t owner=0, display=0;
+    RtxNeutralAuthority authority{};
+    RtxNeutralRoutes routes{};
+    RtxPairingNvLease* leases[2]{};
+};
 class RtxPairingDesktop {
 public:
     explicit RtxPairingDesktop(RtxPairingCaptureFence& capture,RtxPairingDesktopOps ops={},
@@ -48,12 +53,14 @@ public:
     bool ApproveFromFencedWorker(RtxPairingCandidateToken token,uint64_t now);
     bool Protected() const { return generation_!=0; }
     bool OverlayAttached() const { return Protected() && !attachFailed_; }
+    bool Cleaning() const { return OverlayAttached() && hiding_; }
     bool Drained() const { return !Protected() && controller_.State()==RtxPairingController::Phase::Idle &&
                                   !eatEnterRelease_ && !eatEscapeRelease_; }
     bool MatchesDisplay(uint64_t owner,uint64_t display,uint32_t heads) const {
         return owner==owner_ && display==display_ && heads==layoutHeads_;
     }
     RtxPairingNvLease* Present(uint32_t head);
+    bool CleanupScope(RtxPairingCleanup& scope);
 
 private:
     RtxPairingControllerOps ControllerOps();
@@ -68,7 +75,7 @@ private:
     RtxPairingNativeAction native_{};
     RtxPairingRaster rasters_[2]{};
     RtxPairingDesktopLayout staged_{};
-    uint64_t generation_=0, scene_=0, display_=0, owner_=0, deadline_=0;
+    uint64_t generation_=0, scene_=0, display_=0, owner_=0, service_=0, deadline_=0;
     uint32_t layoutHeads_=0, heads_=0, primary_=0;
     bool shown_=false, hiding_=false, attachFailed_=false;
     bool eatEnterRelease_=false, eatEscapeRelease_=false;

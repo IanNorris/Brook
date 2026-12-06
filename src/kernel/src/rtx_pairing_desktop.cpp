@@ -66,7 +66,7 @@ RtxPairingControllerOps RtxPairingDesktop::ControllerOps()
 RtxPairingStartupProof RtxPairingDesktop::PreAttachProof() const
 {
     if(!optedIn_ || Protected() || controller_.State()!=RtxPairingController::Phase::Idle ||
-       !ops_.visible || !ops_.retire || !ops_.worker.read || !ops_.worker.start ||
+       !ops_.visible || !ops_.worker.read || !ops_.worker.start ||
        !ops_.worker.open || !ops_.worker.fence || !ops_.worker.withdraw || !ops_.worker.stop)return {};
     return ops_.worker.read(ops_.worker.context);
 }
@@ -126,6 +126,7 @@ bool RtxPairingDesktop::CommitInert(const RtxPairingStartupProof& proof,uint64_t
     owner_=staged_.owner;
     primary_=staged_.primary;
     display_=proof.displayGeneration;
+    service_=proof.serviceGeneration;
     scene_=staged_.scene;
     deadline_=now+PromptPresentLimit;
     shown_=hiding_=attachFailed_=false;
@@ -199,6 +200,23 @@ RtxPairingNvLease* RtxPairingDesktop::Present(uint32_t head)
     return OverlayAttached() && head<2 && (heads_&(1u<<head))?&rasters_[head].Lease():nullptr;
 }
 
+bool RtxPairingDesktop::CleanupScope(RtxPairingCleanup& scope)
+{
+    const auto phase=controller_.State();
+    if(!OverlayAttached() || !hiding_ || !capture_.Holds(generation_,false) ||
+       !heads_ || (phase!=RtxPairingController::Phase::Retiring &&
+                   phase!=RtxPairingController::Phase::Idle))return false;
+    scope={owner_,display_,{service_,generation_,true},{heads_,{}},{}};
+    for(unsigned head=0;head<2;++head) {
+        if(!(heads_&(1u<<head)))continue;
+        auto& lease=rasters_[head].Lease();
+        if(lease.IsOpaque() || lease.Released() || lease.Frame().generation!=generation_)return false;
+        scope.routes.route[head]=lease.Frame().route;
+        scope.leases[head]=&lease;
+    }
+    return scope.routes.Valid();
+}
+
 bool RtxPairingDesktop::Hide(uint64_t generation)
 {
     if(!generation || generation!=generation_)return false;
@@ -218,7 +236,7 @@ bool RtxPairingDesktop::Retire(uint64_t generation)
     for(unsigned head=0;head<2;++head) {
         if(!(heads_&(1u<<head)))continue;
         auto& raster=rasters_[head];
-        if(!raster.Lease().Released() && !ops_.retire(ops_.video,raster.Lease()))continue;
+        if(!raster.Lease().Released())continue;
         if(!capture_.RetireHead(generation_,head))continue;
         heads_&=~(1u<<head);
         (void)raster.Release();

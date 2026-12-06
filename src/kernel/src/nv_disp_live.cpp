@@ -2101,18 +2101,44 @@ bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes)
 }
 
 bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
-                             NvGlassNeutralCommit commit,void* context)
+                             NvGlassNeutralCommit commit,void* context,RtxPairingNvLease* const* cleanup)
 {
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock))return false;
     g_driver.Tick();
     const uint64_t owner=DesktopNvRendererCurrentOwner();
     bool complete=heads && !(heads&~3u);
+    if(cleanup && (g_glassCopyHead<NvGlassHeads || g_glassCaptureSlot>=0 || g_ceStopPending ||
+                   g_glassUncertainHead<NvGlassHeads))complete=false;
     for(unsigned head=0;complete && head<NvGlassHeads;++head) {
         if(!(heads&(1u<<head)))continue;
-        complete=g_driver.f[head].NeutralOnFront(frames[head],owner,NvGlassPairingConnectedLocked(head));
+        auto& f=g_driver.f[head];
+        const auto& mark=frames[head];
+        const bool connected=NvGlassPairingConnectedLocked(head);
+        if(!cleanup) {
+            complete=!mark.cleanupEpoch && f.NeutralOnFront(mark,owner,connected);
+            continue;
+        }
+        for(const auto& hold:g_directScanout[head])
+            if(hold.prime)complete=false;
+        complete=complete && cleanup[head] && !g_presenter[head].ceInflight &&
+            g_rtxPairingCaptureFence.Holds(mark.cleanupEpoch,false) &&
+            cleanup[head]->CleanRetired(f,owner,connected,&mark);
     }
     const bool consumed=complete && commit && owner==DesktopNvRendererCurrentOwner() && commit(context);
+    if(consumed && cleanup) {
+        for(unsigned head=0;head<NvGlassHeads;++head) {
+            if(!(heads&(1u<<head)))continue;
+            auto& p=g_presenter[head];
+            const auto front=g_driver.f[head].front;
+            for(uint32_t slot=0;slot<p.nbuf;++slot) {
+                if(int8_t(slot)==front)continue;
+                p.capture.Invalidate(slot);
+                p.glassEpoch[slot]=0;
+            }
+            cleanup[head]->FinishCleanRetirement();
+        }
+    }
     NvAuxRelease(lock);
     return consumed;
 }
@@ -2133,35 +2159,7 @@ RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
     return receipt;
 }
 
-bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease)
-{
-    NvAuxLock* lock=NvAuxSharedLock();
-    if(!NvAuxTryAcquire(lock))return false;
-    const bool retired=[&]{
-        const auto& frame=lease.Frame();
-        const uint32_t head=frame.head;
-        if(head>=NvGlassHeads || !g_rtxPairingCaptureFence.Holds(frame.generation,false) ||
-           !NvGlassPairingConnectedLocked(head) || g_glassCopyHead<NvGlassHeads ||
-           g_glassCaptureSlot>=0 || g_ceStopPending || g_presenter[head].ceInflight)
-            return false;
-        for(const auto& hold:g_directScanout[head])if(hold.prime)return false;
-        g_driver.Tick();
-        auto& p=g_presenter[head];
-        auto& f=g_driver.f[head];
-        if(!lease.RetireIfClean(f,DesktopNvRendererCurrentOwner(),NvGlassPairingConnectedLocked(head)))
-            return false;
-        // Only the verified clean front stays available once the compositor
-        // later opens the capture fence. Do not retain old pixel witnesses.
-        for(uint32_t slot=0;slot<p.nbuf;++slot) {
-            if(int8_t(slot)==f.front)continue;
-            p.capture.Invalidate(slot);
-            p.glassEpoch[slot]=0;
-        }
-        return true;
-    }();
-    NvAuxRelease(lock);
-    return retired;
-}
+
 #endif
 
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
@@ -2174,8 +2172,12 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
 #endif
                        ){
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    if((pairingRaster && neutral) || ((pairingRaster || neutral) &&
-       (damage || fullscreenCopy || fullscreenModifier || replacementGeneration || policyMarker)))return -22;
+    if(((pairingRaster || neutral) &&
+       (damage || fullscreenCopy || fullscreenModifier || replacementGeneration || policyMarker)) ||
+       (pairingRaster && !pairingRaster->IsOpaque() &&
+        (!neutral || neutral->cleanupEpoch!=pairingRaster->Frame().generation)) ||
+       (neutral && bool(neutral->cleanupEpoch)!=bool(pairingRaster)) ||
+       (neutral && pairingRaster && pairingRaster->IsOpaque()))return -22;
 #endif
     const auto timing=CursorTimingBeginStall();
     NvGlassCrop crop;
@@ -2407,7 +2409,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             const bool stillProtected=g_rtxPairingCaptureFence.Holds(pairingTarget.raster.generation,
                                                                     pairingRaster->IsOpaque());
             const bool queued=pairingRaster->CompleteAndQueue(pairingTarget,ticket,completion,
-                stillProtected && NvGlassPairingConnectedLocked(head),DesktopNvRendererCurrentOwner(),f);
+                stillProtected && NvGlassPairingConnectedLocked(head),DesktopNvRendererCurrentOwner(),f,neutral);
             if(!queued || !pairingRaster->CleanSubmitted())p.glassEpoch[bb]=0;
             if(!queued){frames.Reset();return -116;}
         } else if(neutral) {
