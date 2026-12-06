@@ -4,8 +4,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -20,6 +23,7 @@ namespace
 std::mutex tracking;
 std::unordered_set<void *> allocations;
 std::unordered_map<brook::KMutex *, std::unique_ptr<std::mutex>> locks;
+std::unordered_map<brook::KRwLock *, std::unique_ptr<std::shared_mutex>> rwLocks;
 thread_local long failAllocation = -1;
 thread_local brook::Process process{};
 uint64_t rtcSeconds = 1792707600;
@@ -83,6 +87,20 @@ void KMutexUnlock(KMutex *m)
     }
     p->unlock();
 }
+void KRwLockInit(KRwLock *rw)
+{
+    std::lock_guard<std::mutex> g(tracking);
+    rwLocks[rw] = std::make_unique<std::shared_mutex>();
+}
+static std::shared_mutex& HostRwLock(KRwLock *rw)
+{
+    std::lock_guard<std::mutex> g(tracking);
+    return *rwLocks.at(rw);
+}
+void KRwLockReadLock(KRwLock *rw) { HostRwLock(rw).lock_shared(); }
+void KRwLockReadUnlock(KRwLock *rw) { HostRwLock(rw).unlock_shared(); }
+void KRwLockWriteLock(KRwLock *rw) { HostRwLock(rw).lock(); }
+void KRwLockWriteUnlock(KRwLock *rw) { HostRwLock(rw).unlock(); }
 Process *ProcessCurrent()
 {
     return &process;
@@ -234,24 +252,64 @@ static void lookupAtFullQuota(bool aggregate)
     assert(!TmpfsDestroy(fs));if(other)assert(!TmpfsDestroy(other));clean();
     if (aggregate) assert(!TmpfsConfigureByteBudget(256ULL*1024*1024));
 }
+static void shortMetadataSharesReadLock()
+{
+    auto* fs=make();auto* r=root(fs);auto* f=create(r,"shared");
+    auto task=std::packaged_task<void()>([&] {
+        auto* held=child(r,"shared");
+        VnodeStat stat{};
+        assert(!held->ops->stat(held,&stat) && stat.ino==held->identity);
+        assert(!held->ops->access(held,4,false));
+        VfsObject* parent=nullptr;
+        assert(!r->ops->parent(r,&parent,false) && parent==r);
+        VfsObjectRelease(parent);
+        VfsObjectRelease(held);
+    });
+    auto completed=task.get_future();
+    {
+        MetadataReadGuard reader(fs);
+        std::thread other(std::move(task));
+        // A writer acquisition in any tested callback would wait behind
+        // this reader. Bound that negative control with a useful assertion.
+        assert(completed.wait_for(std::chrono::seconds(3))==std::future_status::ready);
+        completed.get();
+        other.join();
+    }
+    VfsClose(f);VfsObjectRelease(r);assert(!TmpfsDestroy(fs));clean();
+}
 static void lookupUnlinkRace()
 {
     auto* fs=make();auto* r=root(fs);auto* original=create(r,"race");
     uint64_t off=0;assert(original->ops->write(original,"A",1,&off)==1);
     auto* old=child(r,"race");const uint64_t oldIdentity=old->identity;
     std::atomic<bool> done{false};
-    std::thread observer([&] {
-        while(!done.load(std::memory_order_acquire)) {
-            VfsObject* seen=nullptr;int e=r->ops->lookup(r,"race",&seen,false);
-            assert(e==0 || e==-2);
-            if(seen) {VnodeStat s{};assert(!seen->ops->stat(seen,&s) && s.ino==seen->identity);VfsObjectRelease(seen);}
-        }
-    });
+    std::atomic<unsigned> started{0}, observations{0};
+    std::thread observers[4];
+    for(auto& observer:observers)
+        observer=std::thread([&] {
+            started.fetch_add(1,std::memory_order_release);
+            do {
+                for(const char* name:{"race","moved"}) {
+                    VfsObject* seen=nullptr;int e=r->ops->lookup(r,name,&seen,false);
+                    assert((e==0 && seen) || (e==-2 && !seen));
+                    if(!seen)continue;
+                    VnodeStat s{};
+                    assert(!seen->ops->stat(seen,&s) && s.ino==seen->identity && s.nlink<=1);
+                    assert(!seen->ops->access(seen,4,false));
+                    VfsObjectRelease(seen);
+                    observations.fetch_add(1,std::memory_order_relaxed);
+                }
+            } while(!done.load(std::memory_order_acquire));
+        });
+    while(started.load(std::memory_order_acquire)!=4 ||
+          !observations.load(std::memory_order_relaxed)) std::this_thread::yield();
     for(unsigned i=0;i<500;++i) {
-        assert(!r->ops->remove(r,"race",false));
+        assert(!r->ops->rename(r,"race",r,"moved"));
+        assert(!r->ops->remove(r,"moved",false));
         auto* replacement=create(r,"race");VfsClose(replacement);
     }
-    done.store(true,std::memory_order_release);observer.join();
+    done.store(true,std::memory_order_release);
+    for(auto& observer:observers) observer.join();
     auto* current=child(r,"race");assert(current->identity!=oldIdentity);
     VnodeStat stat{};assert(!old->ops->stat(old,&stat) && stat.ino==oldIdentity && !stat.nlink);
     char value=0;off=0;assert(original->ops->read(original,&value,1,&off)==1 && value=='A');
@@ -672,6 +730,7 @@ int main()
     coherentTokenLifetime();
     lookupAtFullQuota(false);
     lookupAtFullQuota(true);
+    shortMetadataSharesReadLock();
     lookupUnlinkRace();
     indexedSparsePages();
     indexedMappedQuota();

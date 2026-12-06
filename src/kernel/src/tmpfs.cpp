@@ -9,7 +9,7 @@
 #include "process_user_namespace.h"
 #include "rtc.h"
 #include "spinlock.h"
-#include "sync/kmutex.h"
+#include "sync/krwlock.h"
 #include "vfs.h"
 #include "vfs_object.h"
 #if defined(BROOK_HOST_TEST)
@@ -60,7 +60,7 @@ struct Allocation
 } // namespace
 struct Tmpfs
 {
-    KMutex mutex{};
+    KRwLock access{};
     UserNamespace *owner = nullptr;
     Node *root = nullptr;
     uint64_t device = 0, nextInode = 1, bytes = 0, inodes = 0;
@@ -107,11 +107,23 @@ struct Guard
     Tmpfs *fs;
     explicit Guard(Tmpfs *f) : fs(f)
     {
-        KMutexLock(&fs->mutex);
+        KRwLockWriteLock(&fs->access);
     }
     ~Guard()
     {
-        KMutexUnlock(&fs->mutex);
+        KRwLockWriteUnlock(&fs->access);
+    }
+};
+struct MetadataReadGuard
+{
+    Tmpfs *fs;
+    explicit MetadataReadGuard(Tmpfs *f) : fs(f)
+    {
+        KRwLockReadLock(&fs->access);
+    }
+    ~MetadataReadGuard()
+    {
+        KRwLockReadUnlock(&fs->access);
     }
 };
 VnodeTime Now()
@@ -412,7 +424,7 @@ int StatObject(VfsObject *o, VnodeStat *out)
     if (!out)
         return -22;
     auto *n = Object(o);
-    Guard g(n->fs);
+    MetadataReadGuard g(n->fs);
     Fill(n, out);
     return 0;
 }
@@ -420,7 +432,7 @@ int AccessObject(VfsObject *o, uint8_t required, bool real)
 {
     auto *n = Object(o);
     Actor actor(n->fs, real);
-    Guard g(n->fs);
+    MetadataReadGuard g(n->fs);
     return required & ~7u ? -22 : actor.Access(n, required);
 }
 int Child(VfsObject *o, const char *name, VfsObject **out, bool real)
@@ -430,12 +442,14 @@ int Child(VfsObject *o, const char *name, VfsObject **out, bool real)
         return e;
     auto *n = Object(o);
     Actor actor(n->fs, real);
-    Guard g(n->fs);
+    MetadataReadGuard g(n->fs);
     if ((n->mode & TypeMask) != Directory)
         return -20;
     if (int e = actor.Access(n, 1))
         return e;
     auto *entry = *Find(n, name);
+    // Take the independent object reference before rename/unlink can retire
+    // the directory entry. No Entry pointer escapes the shared guard.
     return entry ? MakeObject(entry->node, out) : -2;
 }
 int Parent(VfsObject *o, VfsObject **out, bool real)
@@ -443,7 +457,7 @@ int Parent(VfsObject *o, VfsObject **out, bool real)
     *out = nullptr;
     auto *n = Object(o);
     Actor actor(n->fs, real);
-    Guard g(n->fs);
+    MetadataReadGuard g(n->fs);
     if ((n->mode & TypeMask) != Directory)
         return -20;
     if (int e = actor.Access(n, 1))
@@ -1604,7 +1618,11 @@ Tmpfs *TmpfsCreate(uint32_t uid, uint32_t gid, UserNamespace *owner, uint64_t fl
     }
     *fs = {};
     fs->byteLimit = byteLimit;
-    KMutexInit(&fs->mutex);
+    KRwLockInit(&fs->access);
+    // Path walks can arrive with the outer VFS mutation rwlock held. The
+    // inner lock keeps its kernel-region lifetime without replacing that
+    // lock's diagnostic ownership slot.
+    fs->access.trackOwnership = false;
     fs->bytes = sizeof(Tmpfs);
     fs->flags = flags | 6;
     fs->device = (uint64_t{0x7e} << 8) | ((device & 0xff) | ((device & ~uint64_t{0xff}) << 12));
