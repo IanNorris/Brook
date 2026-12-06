@@ -7,6 +7,7 @@
 // codes if a single QR cannot hold it all.
 
 #include "panic_qr.h"
+#include "panic_pairing_privacy.h"
 #include "intel_bdw_exec_snapshot.h"
 #include "panic_qr_layout.h"
 #include "base45.h"
@@ -316,6 +317,14 @@ void PanicPreparePacket(const PanicCPURegs* regs,
                    const PanicCpuList* cpuList,
                    const char* message)
 {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    PanicCPURegs redacted{};
+    if (PanicPairingProtectRawState()) {
+        redacted = PanicPairingRedactedRegisters(*regs);
+        regs = &redacted;
+        stackDump = nullptr;
+    }
+#endif
     __atomic_store_n(&g_capturedPacketBytes, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_displayPacketBytes,0,__ATOMIC_RELEASE);
     // Step 1: Build binary TLV payload (no header yet — added per page)

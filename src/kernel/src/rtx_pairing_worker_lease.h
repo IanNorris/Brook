@@ -27,6 +27,7 @@ public:
         return state & Retired ? 0 : state;
     }
     bool Current(uint64_t incarnation) const { return incarnation && Owner() == incarnation; }
+    bool SensitiveHistory() const { return __atomic_load_n(&owner_, __ATOMIC_ACQUIRE) != 0; }
 
     // Exec and terminal hooks can run with interrupts disabled. They only
     // fence dispatch here; the controller retires resources in normal context.

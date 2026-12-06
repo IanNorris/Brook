@@ -11,6 +11,7 @@
 #include "display_power.h"
 #include "panic_screen.h"
 #include "panic_qr.h"
+#include "panic_pairing_privacy.h"
 #include "process.h"
 #include "pid_namespace.h"
 #include "scheduler.h"
@@ -517,7 +518,7 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // A user fault kills one process; the machine keeps running. Unless the
     // forensic dump was asked for (`fault dump verbose on`), write nothing
     // with interrupts off: the summary is emitted after `sti`.
-    const bool userVerbose = brook::FaultDumpVerbose();
+    const bool userVerbose = brook::FaultDumpVerbose() && !brook::PanicPairingProtectRawState();
     if ((frame->cs & 3) == 3 && !userVerbose)
         ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
                          &excDepthPerCpu[cpuSlot], cpuTag, fullRegs, false);
@@ -925,11 +926,13 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
             // by eye here even though the #DF context is too fragile to run the
             // (serial-locking) HeapDecodePoison; the enqueue/#PF paths decode the
             // seq to the kfree callstack.
-            const uint64_t* praw = reinterpret_cast<const uint64_t*>(cur);
-            for (uint32_t w = 0; w < 4; w++)
-            {
-                ExcPutsRaw(cpuTag); ExcPutsRaw("  PROC[+"); ExcPutHex(w * 8);
-                ExcPutsRaw("] = "); ExcPutHex(praw[w]); ExcPutsRaw("\n");
+            if (!brook::PanicPairingProtectRawState()) {
+                const uint64_t* praw = reinterpret_cast<const uint64_t*>(cur);
+                for (uint32_t w = 0; w < 4; w++)
+                {
+                    ExcPutsRaw(cpuTag); ExcPutsRaw("  PROC[+"); ExcPutHex(w * 8);
+                    ExcPutsRaw("] = "); ExcPutHex(praw[w]); ExcPutsRaw("\n");
+                }
             }
         }
         else
@@ -957,8 +960,10 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
             ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_CS    "); ExcPutHex(ef->cs);        ExcPutsRaw("\n");
             ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_FLAGS "); ExcPutHex(ef->rflags);    ExcPutsRaw("\n");
             ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_ERR   "); ExcPutHex(ef->errorCode); ExcPutsRaw("\n");
-            ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_RAX   "); ExcPutHex(ef->rax);       ExcPutsRaw("  FIRST_RBX "); ExcPutHex(ef->rbx); ExcPutsRaw("\n");
-            ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_RDI   "); ExcPutHex(ef->rdi);       ExcPutsRaw("  FIRST_RSI "); ExcPutHex(ef->rsi); ExcPutsRaw("\n");
+            if (!brook::PanicPairingProtectRawState()) {
+                ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_RAX   "); ExcPutHex(ef->rax);       ExcPutsRaw("  FIRST_RBX "); ExcPutHex(ef->rbx); ExcPutsRaw("\n");
+                ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_RDI   "); ExcPutHex(ef->rdi);       ExcPutsRaw("  FIRST_RSI "); ExcPutHex(ef->rsi); ExcPutsRaw("\n");
+            }
             ExcPutsRaw(cpuTag); ExcPutsRaw("  FIRST_RBP   "); ExcPutHex(ef->rbp);       ExcPutsRaw("\n");
         }
     }
@@ -1200,14 +1205,16 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         ExcPutsRaw(")\n");
         ExcPutsRaw("  RIP "); ExcPutHex(ef->rip); ExcPutsRaw("  RSP "); ExcPutHex(ef->rsp); ExcPutsRaw("\n");
         ExcPutsRaw("  ERR "); ExcPutHex(ef->errorCode); ExcPutsRaw("  RFLAGS "); ExcPutHex(ef->rflags); ExcPutsRaw("\n");
-        ExcPutsRaw("  RAX "); ExcPutHex(ef->rax); ExcPutsRaw("  RBX "); ExcPutHex(ef->rbx); ExcPutsRaw("\n");
-        ExcPutsRaw("  RCX "); ExcPutHex(ef->rcx); ExcPutsRaw("  RDX "); ExcPutHex(ef->rdx); ExcPutsRaw("\n");
-        ExcPutsRaw("  RSI "); ExcPutHex(ef->rsi); ExcPutsRaw("  RDI "); ExcPutHex(ef->rdi); ExcPutsRaw("\n");
-        ExcPutsRaw("  RBP "); ExcPutHex(ef->rbp); ExcPutsRaw("\n");
-        ExcPutsRaw("  R8  "); ExcPutHex(ef->r8);  ExcPutsRaw("  R9  "); ExcPutHex(ef->r9);  ExcPutsRaw("\n");
-        ExcPutsRaw("  R10 "); ExcPutHex(ef->r10); ExcPutsRaw("  R11 "); ExcPutHex(ef->r11); ExcPutsRaw("\n");
-        ExcPutsRaw("  R12 "); ExcPutHex(ef->r12); ExcPutsRaw("  R13 "); ExcPutHex(ef->r13); ExcPutsRaw("\n");
-        ExcPutsRaw("  R14 "); ExcPutHex(ef->r14); ExcPutsRaw("  R15 "); ExcPutHex(ef->r15); ExcPutsRaw("\n");
+        if (!brook::PanicPairingProtectRawState()) {
+            ExcPutsRaw("  RAX "); ExcPutHex(ef->rax); ExcPutsRaw("  RBX "); ExcPutHex(ef->rbx); ExcPutsRaw("\n");
+            ExcPutsRaw("  RCX "); ExcPutHex(ef->rcx); ExcPutsRaw("  RDX "); ExcPutHex(ef->rdx); ExcPutsRaw("\n");
+            ExcPutsRaw("  RSI "); ExcPutHex(ef->rsi); ExcPutsRaw("  RDI "); ExcPutHex(ef->rdi); ExcPutsRaw("\n");
+            ExcPutsRaw("  RBP "); ExcPutHex(ef->rbp); ExcPutsRaw("\n");
+            ExcPutsRaw("  R8  "); ExcPutHex(ef->r8);  ExcPutsRaw("  R9  "); ExcPutHex(ef->r9);  ExcPutsRaw("\n");
+            ExcPutsRaw("  R10 "); ExcPutHex(ef->r10); ExcPutsRaw("  R11 "); ExcPutHex(ef->r11); ExcPutsRaw("\n");
+            ExcPutsRaw("  R12 "); ExcPutHex(ef->r12); ExcPutsRaw("  R13 "); ExcPutHex(ef->r13); ExcPutsRaw("\n");
+            ExcPutsRaw("  R14 "); ExcPutHex(ef->r14); ExcPutsRaw("  R15 "); ExcPutHex(ef->r15); ExcPutsRaw("\n");
+        }
         // CR2 is essential for #PF diagnosis
         {
             const uint64_t cr2val = cr2;
@@ -1311,31 +1318,33 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
                     // VmmFreePages only does a local Invlpg). If instead a single
                     // entry is a plausible-but-misflagged PTE, it's a torn/garbage
                     // PTE write. The faulting entry index is (CR2 & 0xFFF) / 8.
-                    const uint64_t* frame =
-                        reinterpret_cast<const uint64_t*>(kDirectMapBase + phys);
-                    ExcPutsRaw("  frame[0..7]:\n");
-                    for (uint32_t q = 0; q < 8; q++)
-                    {
-                        ExcPutsRaw("    +"); ExcPutHex(q * 8);
-                        ExcPutsRaw(" "); ExcPutHex(frame[q]); ExcPutsRaw("\n");
-                    }
-                    uint32_t fidx = static_cast<uint32_t>((cr2val & 0xFFF) / 8);
-                    ExcPutsRaw("  faulting entry["); ExcPutHex(fidx);
-                    ExcPutsRaw("] = "); ExcPutHex(frame[fidx]); ExcPutsRaw("\n");
+                    if (!brook::PanicPairingProtectRawState()) {
+                        const uint64_t* frame =
+                            reinterpret_cast<const uint64_t*>(kDirectMapBase + phys);
+                        ExcPutsRaw("  frame[0..7]:\n");
+                        for (uint32_t q = 0; q < 8; q++)
+                        {
+                            ExcPutsRaw("    +"); ExcPutHex(q * 8);
+                            ExcPutsRaw(" "); ExcPutHex(frame[q]); ExcPutsRaw("\n");
+                        }
+                        uint32_t fidx = static_cast<uint32_t>((cr2val & 0xFFF) / 8);
+                        ExcPutsRaw("  faulting entry["); ExcPutHex(fidx);
+                        ExcPutsRaw("] = "); ExcPutHex(frame[fidx]); ExcPutsRaw("\n");
 
-                    // BRO-179 forensic: if any of these qwords carries the 0xDFDF
-                    // poison marker, decode the ORIGINAL owner PID + free-seq and
-                    // dump that frame's alloc/free callstack history — the
-                    // corruption names the frame's previous life and who freed it.
-                    // Try both the heap (kfree-over-live) and PMM (frame) decoders.
-                    ExcPutsRaw("  [BRO179 poison decode of corrupt qwords]\n");
-                    for (uint32_t q = 0; q < 8; q++)
-                    {
-                        PmmDecodePoison(frame[q]);
-                        brook::HeapDecodePoison(frame[q]);
+                        // BRO-179 forensic: if any of these qwords carries the 0xDFDF
+                        // poison marker, decode the ORIGINAL owner PID + free-seq and
+                        // dump that frame's alloc/free callstack history — the
+                        // corruption names the frame's previous life and who freed it.
+                        // Try both the heap (kfree-over-live) and PMM (frame) decoders.
+                        ExcPutsRaw("  [BRO179 poison decode of corrupt qwords]\n");
+                        for (uint32_t q = 0; q < 8; q++)
+                        {
+                            PmmDecodePoison(frame[q]);
+                            brook::HeapDecodePoison(frame[q]);
+                        }
+                        PmmDecodePoison(frame[fidx]);
+                        brook::HeapDecodePoison(frame[fidx]);
                     }
-                    PmmDecodePoison(frame[fidx]);
-                    brook::HeapDecodePoison(frame[fidx]);
                 }
             }
             // These RSVD/corrupt-table faults make the QR renderer re-fault
@@ -1558,7 +1567,7 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     // 480 ms (fatal) per fault with no ticks and no TLB acks on this CPU. The
     // default record is the queued FAULT_SIG pair above, plus the compact
     // fatal summary in ExcUserFaultExit.
-    const bool verboseDump = brook::FaultDumpVerbose();
+    const bool verboseDump = brook::FaultDumpVerbose() && !brook::PanicPairingProtectRawState();
 
     // For user faults that can carry corruption (#GP non-canonical
     // pointer, #SS bad stack op, #PF unmapped deref), dump all GPRs plus the

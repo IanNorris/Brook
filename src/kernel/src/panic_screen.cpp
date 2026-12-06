@@ -10,6 +10,7 @@
 #include "exception_info.h"
 #include "serial.h"
 #include "panic_qr.h"
+#include "panic_pairing_privacy.h"
 
 namespace brook {
 
@@ -201,7 +202,12 @@ void PanicScreenRender(uint32_t* fb, uint32_t fbW, uint32_t fbH,
     // 4. Register dump (left column, two registers per line)
     if (info->regs)
     {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        const PanicCPURegs r = PanicPairingProtectRawState() ?
+            PanicPairingRedactedRegisters(*info->regs) : *info->regs;
+#else
         const PanicCPURegs& r = *info->regs;
+#endif
         DrawString(fb, stride, textWidth, fbH, leftMargin, y, "Registers:", FG_CYAN);
         y += lineH;
 

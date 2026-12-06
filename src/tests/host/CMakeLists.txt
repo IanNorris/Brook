@@ -364,6 +364,13 @@ set(BROOK_RTX_PAIRING_WORKER_SHA256 8f451674005f67ee8e3100cb43016d80f2775d5145eb
 configure_file("${BROOK_ROOT}/src/kernel/src/rtx_pairing_worker_digest.h.in"
                "rtx-pairing-test/rtx_pairing_worker_digest.h" @ONLY)
 unset(BROOK_RTX_PAIRING_WORKER_SHA256)
+add_host_test(test_rtx_pairing_panic_packet "${BROOK_ROOT}/src/kernel/src/panic_qr.cpp")
+target_compile_definitions(test_rtx_pairing_panic_packet PRIVATE BROOK_HOST_TEST BROOK_RTX_PAIRING_RUNTIME=1)
+target_compile_options(test_rtx_pairing_panic_packet PRIVATE -ffunction-sections -fdata-sections
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_include_directories(test_rtx_pairing_panic_packet PRIVATE
+    "${BROOK_ROOT}/src/third_party/qrcodegen" "${BROOK_ROOT}/src/third_party/lz4")
+target_link_options(test_rtx_pairing_panic_packet PRIVATE -Wl,--gc-sections)
 add_host_test(test_rtx_pairing_capture_fence)
 target_compile_options(test_rtx_pairing_capture_fence PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_rtx_pairing_process "${BROOK_ROOT}/src/kernel/src/rtx_pairing_process.cpp")
