@@ -248,6 +248,9 @@ target_compile_options(test_tcp_send_queue PRIVATE "-iquote${BROOK_ROOT}/src/ker
 add_host_test(test_xhci_completion_queue)
 add_host_test(test_usb_hub_logic)
 target_compile_options(test_usb_hub_logic PRIVATE "-iquote${BROOK_ROOT}/src/drivers/xhci")
+add_host_test(test_cursor_timing)
+target_compile_options(test_cursor_timing PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+
 add_host_test(test_ps2_aux_reset)
 target_compile_options(test_ps2_aux_reset PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_fido_hidraw "${BROOK_ROOT}/src/kernel/src/fido_hidraw.cpp")

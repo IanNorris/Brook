@@ -53,6 +53,7 @@
 #include "net.h"
 #include "kprintf.h"
 #include "tsc_clock.h"
+#include "cursor_timing.h"
 #include "platform_power.h"
 #include "string.h"
 #include "compositor.h"
@@ -2069,6 +2070,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,
                        uint64_t policyMarker,uint64_t policyMaterial,
                        uint64_t owner,uint64_t display,uint64_t replacementGeneration){
+    const auto timing=CursorTimingBeginStall();
     NvGlassCrop crop;
     const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop)){
@@ -2103,6 +2105,12 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
     NvGlassRefusal refusal=NvGlassRefusal::None;
     NvGlassStage stage=NvGlassStage::Present;
     uint32_t detail=0;
+    struct {
+        uint64_t ns=0;
+        uint32_t nbuf=0, loadv=0, lastLoadv=0, retiredLoadv=0, armLoadv=0;
+        int front=-1, armed=-1, retired=-1, queued=-1, excluded=-1;
+        bool armMatch=false, armLoadvSure=false;
+    } slots;
     const auto refuseHead=[&](NvGlassStage where){
         refusal=NvGlassHeadRefusalLocked(head);
         stage=where;
@@ -2148,8 +2156,17 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         }
         // Leave the emergency CPU slot available even if a CE copy is
         // abandoned and its destination is quarantined.
-        const int8_t bb=f.Back(g_backend.StaticBar1()?0:-1);
+        const int8_t excluded=g_backend.StaticBar1()?0:-1;
+        const int8_t bb=f.Back(excluded);
         if(bb<0||!SlotWritableLocked(head,bb,true)){
+            static uint64_t lastSlotMarker[NvGlassHeads]{};
+            uint64_t now;
+            if(bb<0 && timing.generation && ReadStableElapsedClockNs(&now) &&
+               CursorTimingTakeMarker(lastSlotMarker[head],now)) {
+                slots={now,f.nbuf,g_backend.rd(nvdisp::RegLoadvCounter(head)),f.lastLoadv,
+                       f.retiredLoadv,f.armLoadv,f.front,f.armed,f.retired,f.queued,excluded,
+                       f.armed>=0 && f.ArmMatches(),f.armLoadvSure};
+            }
             if(bb>=0)frames.Reset(); // Back may have reclaimed the queued frame.
             refusal=NvGlassRefusal::SlotBusy;
             detail=bb<0?255u:uint32_t(bb);
@@ -2242,6 +2259,14 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         return 0;
     }();
     NvAuxRelease(lock);
+    if (slots.ns && timing.generation==CursorTimingMode())
+        KPrintf("desktop-backpressure: stage=select_scanout_slot head=%u generation=%u frame_epoch=%lu t_ns=%lu "
+                "slots=%u front=%d armed=%d retired=%d queued=%d excluded=%d "
+                "loadv=%u last_loadv=%u retired_loadv=%u arm_loadv=%u arm_match=%u arm_loadv_sure=%u\n",
+                head,timing.generation,epoch,slots.ns,slots.nbuf,slots.front,slots.armed,slots.retired,slots.queued,
+                slots.excluded,slots.loadv,slots.lastLoadv,slots.retiredLoadv,slots.armLoadv,
+                unsigned(slots.armMatch),unsigned(slots.armLoadvSure));
+    if (timing.generation) CursorTimingEndStall(timing,CursorStallStage::PresentHandoff,int(head),epoch,result);
     if(result<0 && refusal!=NvGlassRefusal::None)NvGlassLogRefusal(refusal,stage,result,head,detail);
     return result;
 }

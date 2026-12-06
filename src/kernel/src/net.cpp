@@ -114,6 +114,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "vfs.h"
 #include "input.h"
 #include "mouse.h"
+#include "cursor_timing.h"
 #include "synaptics_touchpad.h"
 #include "shell.h"
 #include "compositor.h"
@@ -8315,6 +8316,59 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
 #else
         DebugChannelSend("{\"error\":\"guarded Dell kernel required\"}\n");
 #endif
+    }
+    else if(StrStartsWith(cmd,"cursor timing ")) {
+        const char* arg=cmd+14;
+        if (NetStrEq(arg,"on") || NetStrEq(arg,"off")) {
+            const bool ok=CursorTimingSet(NetStrEq(arg,"on"));
+            BridgeReply r;
+            r.text(ok?"{\"ok\":true,":"{\"ok\":false,\"error\":\"stable clock unavailable\",");
+            r.field("generation",CursorTimingMode());r.text("}\n");r.send();
+        } else if (NetStrEq(arg,"pending")) {
+            uint64_t since=0,age=0,cpus=0;
+            uint32_t generation=0;
+            const bool stalled=CursorTimingPending(since,age,generation,cpus);
+            BridgeReply r;
+            r.text(stalled?"{\"stage\":\"cursor_overlay_pending\",":"{\"stage\":null,");
+            r.field("generation",generation);r.text(",");r.field("since_ns",since);r.text(",");
+            r.field("age_ns",age);r.text(",");r.field("motion_cpu_mask",cpus);r.text("}\n");r.send();
+        } else if (StrStartsWith(arg,"current ") || StrStartsWith(arg,"previous ")) {
+            const bool previous=arg[0]=='p';
+            const char* id=arg+(previous?9:8);
+            uint32_t cpu;
+            const int digits=ParseUint(id,&cpu);
+            CursorTimingWindow stats{};
+            uint64_t drops=0;
+            if (digits<=0 || digits>2 || id[digits] || !CursorTimingRead(cpu,previous,stats,drops)) {
+                DebugChannelSend("{\"error\":\"invalid CPU or inactive timing window\"}\n");return;
+            }
+            BridgeReply r;
+            r.text("{");r.field("cpu",cpu);r.text(",");r.field("window_ns",CursorTimingWindowNs);
+            r.text(",");r.field("window",stats.index);r.text(",");r.field("generation",stats.generation);
+            r.text(",");r.field("lifetime_drops",drops);r.text(",");r.field("hid_reports",stats.reports);
+            const auto histogram=[&](const char* name,const CursorTimingHistogram& h){
+                r.text(",\"");r.text(name);r.text("\":[");r.number(h.samples);r.text(",");
+                r.number(h.p99UpperNs());r.text(",");r.number(h.maxNs);r.text("]");
+            };
+            histogram("hid_gap_ns",stats.gap);
+            histogram("overlay_oldest_ns",stats.oldest);
+            histogram("overlay_newest_ns",stats.newest);
+            r.text(",");r.field("delivered_motions",stats.deliveredMotions);
+            r.text(",");r.field("undisplayed_motions",stats.undisplayedMotions);
+            r.text(",");r.field("motion_cpu_mask",stats.sourceCpus);
+            r.text(",");r.field("overlay_stall_batches",stats.stalledBatches);
+            r.text(",");r.field("first_overlay_stall_ns",stats.firstStallNs);
+            r.text(",\"xhci\":[");
+            for(unsigned i=0;i<CursorTimingControllers;++i) {
+                const auto& c=stats.drain[i];
+                if(i)r.text(",");
+                r.text("[");r.number(c.drains);r.text(",");r.number(c.events);r.text(",");
+                r.number(c.storageEvents);r.text(",");r.number(c.peak);r.text("]");
+            }
+            r.text("]}\n");r.send();
+        } else {
+            DebugChannelSend("{\"error\":\"expected cursor timing on|off|pending|current CPU|previous CPU\"}\n");
+        }
     }
     else if(StrStartsWith(cmd,"gpu cursor ")) {
         const bool on=NetStrEq(cmd,"gpu cursor on"),off=NetStrEq(cmd,"gpu cursor off");

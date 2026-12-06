@@ -58,6 +58,7 @@
 #include "input.h"
 #include "boot_pointer_usb.h"
 #include "compositor.h"
+#include "cursor_timing.h"
 #include "usb_boot_keyboard.h"
 #include "usb_fido.h"
 #include "usb_consumer.h"
@@ -1081,6 +1082,7 @@ struct XhciHidFn {
     uint8_t  errorCc;
     uint8_t  pointerStages;
     UsbPointerEndpoint pointerEndpoint;
+    CursorReportStamp timingPrevious;
 };
 struct XhciHidInterface {
     XhciHidInterface* next;
@@ -1178,6 +1180,7 @@ struct XhciDevice {
     // Mass storage state
     XhciUas* uas;
     uint32_t mscDiscardDcis;
+    uint32_t timingStorageDcis;
     KMutex controlLock;
     bool controlQuarantined;
     uint8_t mscInterface, mscAlternate;
@@ -1977,7 +1980,7 @@ static uint32_t g_activeUsbMice;
 static volatile uint32_t g_mouseReports;
 
 static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_t dy, int16_t wheel, int16_t pan,
-                                            XhciHidFn& fn);
+                                            XhciHidFn& fn, const CursorReportStamp* stamp = nullptr);
 static void XhciEndHid(XhciHidFn& fn);
 static int XhciMatchTransferEvent(const XhciController& ctrl, const Trb& evt);
 static bool XhciUacEventHit(const XhciController& ctrl, const Trb& event);
@@ -2066,7 +2069,9 @@ static bool XhciInputCompletion(XhciDevice& dev, XhciHidFn& fn, const Trb& event
         const uint8_t buttons = (fn.buttons & ~decoded.buttonMask) | decoded.buttons;
         if (decoded.dx || decoded.dy || decoded.wheel || decoded.pan || buttons || buttons != fn.buttons)
             XhciMarkPointer(fn, UsbPointerStage::Report, cc, residue);
-        const auto reason = XhciApplyMouseReport(buttons, decoded.dx, decoded.dy, decoded.wheel, decoded.pan, fn);
+        CursorReportStamp stamp{};
+        if (CursorTimingMode()) CursorTimingHidReport(&fn.timingPrevious, &stamp);
+        const auto reason = XhciApplyMouseReport(buttons, decoded.dx, decoded.dy, decoded.wheel, decoded.pan, fn, &stamp);
         if (reason != UsbPointerIgnore::None)
             XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue, reason);
         __atomic_fetch_add(&g_mouseReports, 1, __ATOMIC_RELAXED);
@@ -2081,7 +2086,8 @@ static bool XhciInputCompletion(XhciDevice& dev, XhciHidFn& fn, const Trb& event
 static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
 {
     const auto saved=IrqSpinLockAcquire(&g_eventRingLock);
-    unsigned processed=0;
+    const uint32_t timing = CursorTimingMode();
+    unsigned processed=0, storageEvents=0;
     bool wakeInput=false;
     while(processed<EVT_RING_SIZE) {
         const auto& source=ctrl.evtRing[ctrl.evtDequeue];
@@ -2102,6 +2108,10 @@ static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
             const int index=XhciMatchTransferEvent(ctrl,event);
             if(index>=0) {
                 auto& dev=g_devices[index];
+                if (timing) {
+                    const auto storageDcis=__atomic_load_n(&dev.timingStorageDcis,__ATOMIC_RELAXED);
+                    if (storageDcis & (1u << ((event.control >> 16) & 31))) ++storageEvents;
+                }
                 if(dev.network && !dev.gone && XhciEcmCompletion(dev,event)){handled=true;wakeNetwork=true;}
                 if (!handled) handled = XhciFidoCompletion(dev, event);
                 if (!handled) {
@@ -2125,6 +2135,8 @@ static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
         const auto iman=xhci_read32(ctrl.rtBase,XHCI_RT_IMAN);
         xhci_write32(ctrl.rtBase,XHCI_RT_IMAN,iman|1); // ack IP, preserve interrupt enable
     }
+    static_assert(MAX_CONTROLLERS == CursorTimingControllers);
+    if (timing && processed) CursorTimingDrain(timing, unsigned(&ctrl - g_controllers), processed, storageEvents);
     IrqSpinLockRelease(&g_eventRingLock,saved);
     if(wakeInput) {
         CompositorWake();
@@ -2158,6 +2170,10 @@ static void XhciKeyboardPoll(InputDevice* /*dev*/)
 // Byte 2: Y displacement (signed int8)
 
 MODULE_IMPORT_SYMBOL(MouseMoveRelative);
+MODULE_IMPORT_SYMBOL(MouseMoveUsbRelative);
+MODULE_IMPORT_SYMBOL(CursorTimingMode);
+MODULE_IMPORT_SYMBOL(CursorTimingHidReport);
+MODULE_IMPORT_SYMBOL(CursorTimingDrain);
 MODULE_IMPORT_SYMBOL(MouseSetUsbButtons);
 MODULE_IMPORT_SYMBOL(MouseSetUsbAvailable);
 
@@ -2172,7 +2188,7 @@ static uint8_t g_usbButtons;
 static uint8_t g_usbButtonHolders[MOUSE_BTN_COUNT];
 
 static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_t dy, int16_t wheel, int16_t pan,
-                                            XhciHidFn& fn)
+                                            XhciHidFn& fn, const CursorReportStamp* stamp)
 {
     const uint8_t previous = g_usbButtons;
     const bool changed = buttons != fn.buttons;
@@ -2189,7 +2205,8 @@ static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_
 
     bool dropped = false;
     if (dx || dy) {
-        MouseMoveRelative(dx, dy);
+        if (stamp && stamp->generation) MouseMoveUsbRelative(dx, dy, stamp);
+        else MouseMoveRelative(dx, dy);
         InputEvent ev{};
         ev.type = InputEventType::MouseRelativeMove;
         ev.scanCode = g_usbButtons;
@@ -2225,6 +2242,7 @@ static void XhciEndHid(XhciHidFn& fn)
 {
     if (!fn.active) return;
     fn.active = false;
+    fn.timingPrevious = {};
     const uint8_t empty[8]{};
     fn.controlKeys.ReleaseAll([](uint8_t sc, bool down) { XhciPushKey(sc, down, 0); });
     if (fn.keyboard) g_bootKeyboard.Update(empty, fn.previous, XhciPushKey, KbdLayout());
@@ -3696,6 +3714,9 @@ static bool XhciTryUas(XhciController& ctrl,XhciDevice& dev,bool& fallback) {
         const bool identified=XhciIdentifyStorage(ctrl,dev);
         dev.mscTiming.uasIdentifyUs=(MscNowNs()-identifyStart)/1000;
         if(identified) {
+            uint32_t dcis=0;
+            for (const auto& pipe : parsed.pipes) dcis |= 1u << XhciUasDci(pipe.address);
+            __atomic_store_n(&dev.timingStorageDcis,dcis,__ATOMIC_RELAXED);
             KPrintf("xhci: UAS ready slot=%u iface=%u alt=%u depth=%u\n",
                 dev.slotId,parsed.interface,parsed.alternate,UsbUasDepth);
             return true;
@@ -3721,11 +3742,14 @@ static bool XhciTryUas(XhciController& ctrl,XhciDevice& dev,bool& fallback) {
 }
 
 static bool XhciStartBot(XhciController& ctrl,XhciDevice& dev) {
-    return XhciConfigureBulkEndpoint(ctrl,dev,dev.bulkInAddr,dev.bulkInMaxPacket,
+    const bool ready=XhciConfigureBulkEndpoint(ctrl,dev,dev.bulkInAddr,dev.bulkInMaxPacket,
            dev.bulkInRing,dev.bulkInRingPhys,dev.bulkInEnqueue,dev.bulkInCycle,dev.bulkInDci) &&
        XhciConfigureBulkEndpoint(ctrl,dev,dev.bulkOutAddr,dev.bulkOutMaxPacket,
            dev.bulkOutRing,dev.bulkOutRingPhys,dev.bulkOutEnqueue,dev.bulkOutCycle,dev.bulkOutDci) &&
        XhciIdentifyStorage(ctrl,dev);
+    const uint32_t dcis=ready ? (1u<<dev.bulkInDci)|(1u<<dev.bulkOutDci) : 0;
+    __atomic_store_n(&dev.timingStorageDcis,dcis,__ATOMIC_RELAXED);
+    return ready;
 }
 
 static void XhciProbeBotLimit(UsbMscState& storage,XhciDevice& dev) {
@@ -3785,6 +3809,7 @@ static int XhciPromoteSystemStorage(UsbMscState& state, bool allowUas, UsbSystem
     const auto dropStart=MscNowNs();
     if(XhciDropStorageEndpoints(ctrl,dev,mask)!=TRB_CC_SUCCESS)return -5;
     XhciDiscardStorageEvents(ctrl,dev,mask);
+    __atomic_store_n(&dev.timingStorageDcis,0,__ATOMIC_RELAXED);
     FreeDmaBuffer(dev.bulkInRingPhys,1);
     FreeDmaBuffer(dev.bulkOutRingPhys,1);
     dev.bulkInRing=nullptr;dev.bulkOutRing=nullptr;

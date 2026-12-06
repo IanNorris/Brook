@@ -405,6 +405,7 @@ add_executable(kernel
     src/frame_timing.cpp
     src/gpu_app.cpp
     src/gpu_completion.cpp
+    src/cursor_timing.cpp
     src/mouse.cpp
     src/shell.cpp
     src/audio.cpp
@@ -778,6 +779,7 @@ set_source_files_properties(
     "${BROOK_ROOT}/src/modules/sched_rr.cpp"
     src/compositor.cpp
     src/keyboard.cpp
+    src/cursor_timing.cpp
     src/mouse.cpp
     src/panic.cpp
     src/panic_test_reset.cpp

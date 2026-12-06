@@ -5,6 +5,8 @@
 // Updates cursor position and pushes events to the input subsystem.
 
 #include "mouse.h"
+#include "cursor_timing.h"
+#include "tsc_clock.h"
 #include "spinlock.h"
 #include "desktop_pointer_motion.h"
 #include "fw_cfg.h"
@@ -119,6 +121,7 @@ static bool SynSetMode(uint8_t mode)
 // ---------------------------------------------------------------------------
 
 static IrqSpinLock g_pointerPositionLock;
+static CursorMotionBatch g_cursorMotion;
 static int32_t g_fractionX=0,g_fractionY=0;
 static uint32_t g_motionScale=100;
 static volatile int32_t  g_mouseX   = 0;
@@ -258,6 +261,7 @@ static bool SetNormalizedPosition(uint32_t x, uint32_t y)
     if (brook::OutputMultiSupported)
         brook::DesktopClampToOutputs(g_pointerOutputs, g_pointerOutputCount, newX, newY);
     const bool changed = newX != g_mouseX || newY != g_mouseY;
+    if (changed) g_cursorMotion = {};
     g_mouseX = newX;
     g_mouseY = newY;
     g_fractionX = g_fractionY = 0;
@@ -784,12 +788,36 @@ bool MouseIsAvailable()
     return g_mouseInit || __atomic_load_n(&g_usbMouseAvailable, __ATOMIC_ACQUIRE);
 }
 
-void MouseGetPosition(int32_t* x, int32_t* y)
+bool CursorTimingPending(uint64_t& sinceNs, uint64_t& ageNs, uint32_t& generation, uint64_t& sourceCpus)
+{
+    const auto flags = IrqSpinLockAcquire(&g_pointerPositionLock);
+    const auto motion = g_cursorMotion;
+    IrqSpinLockRelease(&g_pointerPositionLock, flags);
+    uint64_t now;
+    if (!motion.motions || !ReadStableElapsedClockNs(&now) ||
+        !motion.activelyStalled(now, CursorTimingMode())) return false;
+    sinceNs = motion.first.ns;
+    ageNs = now - sinceNs;
+    generation = motion.first.generation;
+    sourceCpus = motion.sourceCpus;
+    return true;
+}
+
+void MouseGetPositionTimed(int32_t* x, int32_t* y, CursorMotionBatch* timing)
 {
     const auto flags=IrqSpinLockAcquire(&g_pointerPositionLock);
     if (x) *x = g_mouseX;
     if (y) *y = g_mouseY;
+    if (timing) {
+        *timing = g_cursorMotion;
+        g_cursorMotion = {};
+    }
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
+}
+
+void MouseGetPosition(int32_t* x, int32_t* y)
+{
+    MouseGetPositionTimed(x, y, nullptr);
 }
 
 void MouseSetBounds(uint32_t maxX, uint32_t maxY)
@@ -802,6 +830,7 @@ void MouseSetBounds(uint32_t maxX, uint32_t maxY)
     int32_t x=g_mouseX,y=g_mouseY;
     if(active)PlaceDesktopPointer(g_pointerOutputs,1,g_pointerPlaced,x,y);
     else {x=0;y=0;g_pointerPlaced=false;}
+    if (g_mouseX != x || g_mouseY != y) g_cursorMotion = {};
     g_mouseX=x;g_mouseY=y;
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
@@ -829,21 +858,34 @@ void MouseSetOutputBounds(const brook::OutputRect* rects, uint32_t count)
     g_pointerOutputCount=n;
     int32_t x=g_mouseX,y=g_mouseY;
     PlaceDesktopPointer(kept,n,g_pointerPlaced,x,y);
+    if (g_mouseX != x || g_mouseY != y) g_cursorMotion = {};
     g_mouseX=x;g_mouseY=y;
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }
 #endif
 
-void MouseMoveRelative(int32_t dx,int32_t dy)
+static void MoveRelative(int32_t dx, int32_t dy, CursorReportStamp stamp)
 {
     const uint32_t percent=WmGetAppliedScale();
     const auto flags=IrqSpinLockAcquire(&g_pointerPositionLock);
     if(g_motionScale!=percent){g_fractionX=g_fractionY=0;g_motionScale=percent;}
+    const auto oldX = g_mouseX, oldY = g_mouseY;
     g_mouseX=AdvanceDesktopPointer(g_mouseX,dx,g_maxX,percent,g_fractionX);
     g_mouseY=AdvanceDesktopPointer(g_mouseY,dy,g_maxY,percent,g_fractionY);
     ClampPointerToOutputsLocked();
+    if (g_mouseX != oldX || g_mouseY != oldY) g_cursorMotion.moved(stamp);
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
+}
+
+void MouseMoveRelative(int32_t dx, int32_t dy)
+{
+    MoveRelative(dx, dy, {});
+}
+
+extern "C" void MouseMoveUsbRelative(int32_t dx, int32_t dy, const CursorReportStamp* stamp)
+{
+    MoveRelative(dx, dy, *stamp);
 }
 
 uint8_t MouseGetButtons()
@@ -858,8 +900,10 @@ void MouseSetPosition(int32_t x, int32_t y)
     if (y < 0) y = 0;
     if (x >= static_cast<int32_t>(g_maxX)) x = static_cast<int32_t>(g_maxX) - 1;
     if (y >= static_cast<int32_t>(g_maxY)) y = static_cast<int32_t>(g_maxY) - 1;
+    const auto oldX = g_mouseX, oldY = g_mouseY;
     g_mouseX = x;g_mouseY = y;
     ClampPointerToOutputsLocked();
+    if (g_mouseX != oldX || g_mouseY != oldY) g_cursorMotion = {};
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }

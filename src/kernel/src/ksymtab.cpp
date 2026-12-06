@@ -41,6 +41,7 @@ extern "C" brook::KernelSymbol __stop_ksymtab[];
 #include "tty.h"
 #include "compositor.h"
 #include "mouse.h"
+#include "cursor_timing.h"
 #include "idt.h"
 #include "apic.h"
 #include "net.h"
@@ -180,6 +181,10 @@ EXPORT_SYMBOL(MouseSetBounds);
 EXPORT_SYMBOL(MouseGetButtons);
 EXPORT_SYMBOL(MouseSetPosition);
 EXPORT_SYMBOL(MouseMoveRelative);
+EXPORT_SYMBOL(MouseMoveUsbRelative);
+EXPORT_SYMBOL(CursorTimingMode);
+EXPORT_SYMBOL(CursorTimingHidReport);
+EXPORT_SYMBOL(CursorTimingDrain);
 EXPORT_SYMBOL(MouseSetButtons);
 EXPORT_SYMBOL(MouseSetAvailable);
 EXPORT_SYMBOL(MouseSetUsbAvailable);

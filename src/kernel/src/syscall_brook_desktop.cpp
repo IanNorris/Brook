@@ -6,6 +6,8 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "mouse.h"
+#include "cursor_timing.h"
+#include "kprintf.h"
 
 #include "syscall.h"
 #include "desktop_layers_export.h"
@@ -225,7 +227,22 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
     KernelOperationGuard operation(proc);
     const uint64_t owner=proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation;
     const bool nv=DesktopNvCaptureOwner(proc,owner);
-    if(!nv && !DesktopIntelRendererEnabled())return -ENODEV;
+    const bool chrome=op==BROOK_DESKTOP_CHROME_QUERY || op==BROOK_DESKTOP_CHROME_CAPTURE ||
+        op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE || op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_KEYED ||
+        op==BROOK_DESKTOP_CHROME_TRACKED_KEEP || op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_SPANS;
+    if(!nv && !DesktopIntelRendererEnabled()){
+#if defined(BROOK_NV_DISPLAY)
+        if (chrome && CursorTimingMode()) {
+            const auto timing=CursorTimingBeginStall();
+            static uint64_t lastDenial;
+            if (timing.generation && CursorTimingTakeMarker(lastDenial,timing.ns))
+                KPrintf("desktop-denial: stage=chrome_owner head=-1 generation=%u t_ns=%lu op=%lu "
+                        "owner_match=%u boot_renderer=%u errno=19\n",timing.generation,timing.ns,op,
+                        unsigned(DesktopNvRendererOwnedBy(owner)),unsigned(DesktopBootRendererAuthorized(proc)));
+        }
+#endif
+        return -ENODEV;
+    }
     if(!nv && DesktopLayerContentOperation(op) && !DesktopIntelCaptureOwner(proc,owner))return -EPERM;
     if(op==BROOK_DESKTOP_SNOW_LIFECYCLE){
         if(address || size || !a || a>WM_MAX_WINDOWS || !b || c) return -EINVAL;
@@ -298,11 +315,13 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         }
         kfree(wire);return result;
     }
-    if((op==BROOK_DESKTOP_CHROME_QUERY || op==BROOK_DESKTOP_CHROME_CAPTURE || op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE ||
-        op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_KEYED || op==BROOK_DESKTOP_CHROME_TRACKED_KEEP ||
-        op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_SPANS) &&
-       size==sizeof(BrookDesktopLayers) && !a && !b && !c && address<=~uint64_t{0}-size)
-        return CaptureDesktopChrome(owner,op,address,size,nv);
+    if(chrome && size==sizeof(BrookDesktopLayers) && !a && !b && !c && address<=~uint64_t{0}-size) {
+        const auto timing=nv?CursorTimingBeginStall():CursorStallStart{};
+        const auto result=CaptureDesktopChrome(owner,op,address,size,nv);
+        // This API covers a desktop window and cannot name a display head.
+        if (timing.generation) CursorTimingEndStall(timing,CursorStallStage::ChromeCapture,-1,op,result);
+        return result;
+    }
     if((op==BROOK_DESKTOP_BACKDROP_QUERY || op==BROOK_DESKTOP_BACKDROP_CAPTURE ||
         op==BROOK_DESKTOP_BACKDROP_TRACKED_CAPTURE || op==BROOK_DESKTOP_BACKDROP_TRACKED_BIND) &&
        size==sizeof(BrookDesktopLayers) && !a && !b && !c && address<=~uint64_t{0}-size)
@@ -715,12 +734,15 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
         if(token || (length!=sizeof(BrookDesktopOverlayCursor) && length!=sizeof(BrookDesktopOverlayCursorLarge)))
             return -EINVAL;
         const auto deliver=[&](auto* cursor) -> int64_t {
-            CompositorOverlayCursor(*cursor,offset);
+            CursorMotionBatch timing{};
+            CompositorOverlayCursor(*cursor,offset,nv && CursorTimingMode()?&timing:nullptr);
             bool suppress=false;
             const uint64_t epoch=nv?0:brook::BdwCursorRendererQuery(owner,reserved==BROOK_DESKTOP_CURSOR_PLANE_V3,suppress);
             if(suppress)cursor->visible=0;
             const uint64_t bytes=cursor->serial==offset?offsetof(BrookDesktopOverlayCursor,pixels):sizeof(*cursor);
-            return CopyToUser(destination,cursor,bytes)?int64_t(epoch):-EFAULT;
+            const bool copied = CopyToUser(destination,cursor,bytes);
+            if (timing.motions) CursorTimingDelivered(timing, copied && cursor->visible);
+            return copied?int64_t(epoch):-EFAULT;
         };
         static_assert(offsetof(BrookDesktopOverlayCursor,pixels)==offsetof(BrookDesktopOverlayCursorLarge,pixels));
         void* cursor=kmalloc(length);

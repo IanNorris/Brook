@@ -2921,10 +2921,10 @@ static void PublishOverlayCursor(uint64_t now,bool visible)
 }
 
 template<class Recorder, uint32_t Side>
-static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial)
+static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial, CursorMotionBatch* timing)
 {
     NoteOverlayQuery();
-    int32_t mx=0,my=0;MouseGetPosition(&mx,&my);
+    int32_t mx=0,my=0;MouseGetPositionTimed(&mx,&my,timing);
     SpinLockAcquire(&g_overlayCursorLock);
     const CursorImage& image=g_overlayCursorImage;
     const uint32_t largest=image.width>image.height?image.width:image.height;
@@ -2949,15 +2949,15 @@ static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial)
     SpinLockRelease(&g_overlayCursorLock);
 }
 
-void CompositorOverlayCursor(BrookDesktopOverlayCursor& out,uint64_t knownSerial)
+void CompositorOverlayCursor(BrookDesktopOverlayCursor& out,uint64_t knownSerial,CursorMotionBatch* timing)
 {
-    ReadOverlayCursor<BrookDesktopOverlayCursor,BROOK_DESKTOP_CURSOR_MAX>(out,knownSerial);
+    ReadOverlayCursor<BrookDesktopOverlayCursor,BROOK_DESKTOP_CURSOR_MAX>(out,knownSerial,timing);
 }
 
-void CompositorOverlayCursor(BrookDesktopOverlayCursorLarge& out,uint64_t knownSerial)
+void CompositorOverlayCursor(BrookDesktopOverlayCursorLarge& out,uint64_t knownSerial,CursorMotionBatch* timing)
 {
     static_assert(CursorCapacity==BROOK_DESKTOP_CURSOR_LARGE_MAX);
-    ReadOverlayCursor<BrookDesktopOverlayCursorLarge,BROOK_DESKTOP_CURSOR_LARGE_MAX>(out,knownSerial);
+    ReadOverlayCursor<BrookDesktopOverlayCursorLarge,BROOK_DESKTOP_CURSOR_LARGE_MAX>(out,knownSerial,timing);
 }
 
 // Runs only on the compositor thread, so taskbar/launcher state is sampled at

@@ -12,6 +12,8 @@
 // Lifecycle:
 //   MouseInit() must be called after IoApicInit() and InputInit().
 
+struct CursorMotionBatch;
+
 namespace brook {
 
 // IRQ vector for mouse (ISA IRQ 12).
@@ -33,6 +35,7 @@ extern "C" bool MouseIsAvailable();
 
 // Get cursor position (updated by ISR, read by compositor).
 extern "C" void MouseGetPosition(int32_t* x, int32_t* y);
+void MouseGetPositionTimed(int32_t* x, int32_t* y, CursorMotionBatch* timing);
 
 // Set cursor bounds (call after display mode change).
 extern "C" void MouseSetBounds(uint32_t maxX, uint32_t maxY);
