@@ -2,6 +2,7 @@
 #include "net.h"
 #include "update/bridge_v3.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "rtx_pairing_worker_lease.h"
 #include "update/debug_pairing_state.h"
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
@@ -23,6 +24,7 @@ uint64_t now=1;
 bool idle=false, hasEntropy=true;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool pairingBacking=true, revokeBeforeDispatch=false, revokeInDispatch=false;
+uint64_t retireBeforeDispatch=0;
 unsigned pairedDispatches=0;
 bool lastRoleReadOnly=false;
 #endif
@@ -74,6 +76,7 @@ int SockRecv(int,void* out,uint32_t len,bool)
     incoming.erase(0,count);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     if (incoming.empty() && revokeBeforeDispatch) DebugBridgeV3RevokeLocalPairing();
+    if (incoming.empty() && retireBeforeDispatch) g_rtxPairingWorkerLease.Retire(retireBeforeDispatch);
 #endif
     return static_cast<int>(count);
 }
@@ -185,14 +188,17 @@ void VerifyPairedCommandRoles()
     const auto rw=PairedRequest(state,secret,"@123 bridge hardware reset\n");
     const auto ro=PairedRequest(state,secret,"@123 bridge status\n");
     assert(Serve(rw).empty() && pairedDispatches==0);
+    assert(!DebugBridgeV3PublishLocalPairing(state,21));
+    assert(g_rtxPairingWorkerLease.Arm(21));
+    assert(!g_rtxPairingWorkerLease.Arm(22));
     StoreState invalid=state;
     std::memset(invalid.operatorKey[0],0,32);
     invalid.operatorKey[0][0]=1; // compressed identity, invalid as an operator
-    assert(!DebugBridgeV3PublishLocalPairing(invalid));
+    assert(!DebugBridgeV3PublishLocalPairing(invalid,21));
     pairingBacking=false;
-    assert(!DebugBridgeV3PublishLocalPairing(state));
+    assert(!DebugBridgeV3PublishLocalPairing(state,21));
     pairingBacking=true;
-    assert(DebugBridgeV3PublishLocalPairing(state));
+    assert(DebugBridgeV3PublishLocalPairing(state,21));
     assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==1 && !lastRoleReadOnly);
     assert(Serve(ro,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
     assert(Serve(rw,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
@@ -201,12 +207,24 @@ void VerifyPairedCommandRoles()
     revokeBeforeDispatch=true;
     assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2);
     revokeBeforeDispatch=false;
-    assert(DebugBridgeV3PublishLocalPairing(state));
+    assert(DebugBridgeV3PublishLocalPairing(state,21));
     revokeInDispatch=true;
     assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
     revokeInDispatch=false;
     assert(DebugBridgeV3LocalCommandsDrained() && Serve(rw).empty());
-    assert(brook::DebugBridgeV3Available()); // legacy policy is independent
+    assert(DebugBridgeV3PublishLocalPairing(state,21));
+    retireBeforeDispatch=21;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
+    retireBeforeDispatch=0;
+    assert(!g_rtxPairingWorkerLease.Arm(21)); // old image cannot regain the lease
+    assert(g_rtxPairingWorkerLease.Arm(22));
+    g_rtxPairingWorkerLease.Retire(21); // stale cleanup cannot fence the successor
+    assert(g_rtxPairingWorkerLease.Current(22) && Serve(rw).empty());
+    assert(!DebugBridgeV3PublishLocalPairing(state,21));
+    assert(DebugBridgeV3PublishLocalPairing(state,22));
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
+    g_rtxPairingWorkerLease.Retire(22);
+    assert(Serve(rw).empty() && brook::DebugBridgeV3Available()); // legacy policy is independent
 }
 } // namespace
 #endif

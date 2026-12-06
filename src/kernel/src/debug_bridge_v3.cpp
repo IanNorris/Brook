@@ -16,6 +16,7 @@
 #include "update/bridge_v3.h"
 #include "update/payload.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "rtx_pairing_worker_lease.h"
 #include "spinlock.h"
 #include "usb_system.h"
 #include "update/debug_pairing_state.h"
@@ -51,6 +52,7 @@ Operator pairedOperators[debug_pairing::StoreOperators]{};
 unsigned pairedOperatorCount = 0;
 uint8_t pairedDeviceSeed[32]{};
 uint64_t pairedGeneration = 1;
+uint64_t pairedWorkerIncarnation = 0;
 unsigned pairedCommands = 0;
 
 struct PairedPolicyGuard {
@@ -60,19 +62,22 @@ struct PairedPolicyGuard {
 
 struct PairedCommand {
     uint64_t generation = 0;
+    uint64_t workerIncarnation = 0;
     bool dispatched = false;
 
     bool Current() const
     {
         PairedPolicyGuard lock;
-        return generation && generation == pairedGeneration;
+        return generation && generation == pairedGeneration &&
+            g_rtxPairingWorkerLease.Current(workerIncarnation);
     }
 
     bool Dispatch()
     {
         if (!UsbSystemPairingBackingAvailable()) return false;
         PairedPolicyGuard lock;
-        if (!generation || generation != pairedGeneration) return false;
+        if (!generation || generation != pairedGeneration ||
+            !g_rtxPairingWorkerLease.Current(workerIncarnation)) return false;
         ++pairedCommands;
         dispatched = true;
         return true;
@@ -299,12 +304,14 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
     EphemeralKey deviceSeed;
     {
         PairedPolicyGuard lock;
+        if (!g_rtxPairingWorkerLease.Current(pairedWorkerIncarnation)) return false;
         for (unsigned i=0;i<pairedOperatorCount;++i) {
             if (!BrookUpdateEqual(pairedOperators[i].id,request.operator_id,sizeof(request.operator_id)))
                 continue;
             memcpy(key,pairedOperators[i].key,sizeof(key));
             memcpy(deviceSeed.bytes,pairedDeviceSeed,sizeof(deviceSeed.bytes));
             grant.generation=pairedGeneration;
+            grant.workerIncarnation=pairedWorkerIncarnation;
             break;
         }
     }
@@ -367,9 +374,9 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
     return true;
 }
 
-bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state)
+bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state, uint64_t workerIncarnation)
 {
-    if (!pairingBootReady || !UsbSystemPairingBackingAvailable() ||
+    if (!g_rtxPairingWorkerLease.Current(workerIncarnation) || !pairingBootReady || !UsbSystemPairingBackingAvailable() ||
         !debug_pairing::ValidStoreState(state))
         return false;
     Operator verified[debug_pairing::StoreOperators]{};
@@ -379,11 +386,13 @@ bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state)
         BrookBridgeV3OperatorId(verified[i].id,verified[i].key);
     }
     PairedPolicyGuard lock;
-    if (pairedCommands || pairedGeneration >= ~uint64_t{0}-1) return false;
+    if (pairedCommands || pairedGeneration >= ~uint64_t{0}-1 ||
+        !g_rtxPairingWorkerLease.Current(workerIncarnation)) return false;
     memcpy(pairedOperators,verified,sizeof(pairedOperators));
     if (state.count) memcpy(pairedDeviceSeed,state.deviceSeed,sizeof(pairedDeviceSeed));
     else crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
     pairedOperatorCount=state.count;
+    pairedWorkerIncarnation=state.count?workerIncarnation:0;
     ++pairedGeneration;
     return true;
 }
@@ -392,6 +401,7 @@ void DebugBridgeV3RevokeLocalPairing()
 {
     PairedPolicyGuard lock;
     pairedOperatorCount=0;
+    pairedWorkerIncarnation=0;
     crypto_wipe(pairedOperators,sizeof(pairedOperators));
     crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
     if (pairedGeneration != ~uint64_t{0}) ++pairedGeneration;

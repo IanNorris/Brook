@@ -23,6 +23,9 @@
 #include "posix_timer.h"
 #include "sysv_sem.h"
 #include "process.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "rtx_pairing_worker_lease.h"
+#endif
 #include "panic.h"
 #include "cpu.h"
 #include "smp.h"
@@ -3087,6 +3090,9 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
 [[noreturn]] void SchedulerExitCurrentProcess(int status, int terminationSignal)
 {
     Process* proc = ProcessCurrent();
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    g_rtxPairingWorkerLease.Retire(proc->incarnation);
+#endif
 
     // Release any held kernel rwlocks / remove from wait queues.
     KRwLockCleanupOnExit(proc);

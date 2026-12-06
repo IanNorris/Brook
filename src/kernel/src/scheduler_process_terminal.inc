@@ -48,6 +48,9 @@ void SchedulerMarkTerminated(Process* proc, int waitStatus)
     }
     if (proc->state != ProcessState::Terminated)
     {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        g_rtxPairingWorkerLease.Retire(proc->incarnation);
+#endif
         retiredMounts=ProcessFsRetireMounts(proc);
         proc->waitStatus = waitStatus;
         __atomic_store_n(reinterpret_cast<uint8_t*>(&proc->state),

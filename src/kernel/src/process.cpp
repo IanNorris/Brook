@@ -12,6 +12,9 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "process.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "rtx_pairing_worker_lease.h"
+#endif
 #include "gdt.h"
 #include "pid_namespace.h"
 #include "seccomp.h"
@@ -1847,6 +1850,9 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     UserFramebufferPublish(proc,nullptr,nullptr,0,0,0,0);
     PageTable kernelPt = VmmKernelCR3();
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernelPt.pml4.raw()) : "memory");
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    g_rtxPairingWorkerLease.Retire(proc->incarnation);
+#endif
     SchedulerReplaceProcessAddressSpace(proc, replacement);
     if (proc->schedRunProbe.enabled)
         SchedulerRunProbeControl(proc, BROOK_SCHED_RUN_STOP, nullptr);
