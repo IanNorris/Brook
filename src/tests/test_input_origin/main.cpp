@@ -1,4 +1,5 @@
 #include "../../kernel/src/boot_timing_runtime.h"
+#include "../../kernel/src/flight_recorder_runtime.h"
 #include "../../kernel/src/input.h"
 #include <assert.h>
 
@@ -7,6 +8,9 @@ extern "C" void SerialPuts(const char*) {}
 extern "C" void SerialPrintf(const char*, ...) {}
 void BootTimingPointerMark(BootPointerEvent, uint32_t) {}
 void SchedulerUnblock(Process*) {}
+bool g_flightRecorderEnabled = false;
+unsigned flightSaves = 0;
+void FlightRecorderRequestSave() { ++flightSaves; }
 }
 
 int main()
@@ -31,6 +35,7 @@ int main()
     // Re-registering the same device does not discard queued input.
     assert(InputRegister(&keyboard));
     event.origin = InputOrigin::LocalDevice;
+    event.modifiers = INPUT_MOD_FLIGHT_CHORD;
     assert(InputDevicePush(&bridge, event));
 
     InputEvent polled{};
@@ -42,6 +47,7 @@ int main()
     const auto first = polled.sequence;
     assert(InputPollEvent(&polled));
     assert(polled.origin == InputOrigin::Synthetic && polled.scanCode == 0x1c);
+    assert(!(polled.modifiers & INPUT_MOD_FLIGHT_CHORD));
     assert(InputLatestLocalSequence() == physical + 1);
     assert(polled.sequence > first);
     assert(!InputHasEvents());
@@ -58,4 +64,14 @@ int main()
     assert(local && polled.origin == InputOrigin::LocalDevice &&
            polled.deltaX == 3 && polled.deltaY == -2 && InputLatestLocalSequence() == physical + 2);
     assert(!InputPollSeatEvent(&polled, &local) && !local && InputLatestLocalSequence() == physical + 2);
+    InputEvent record{};
+    record.type = InputEventType::KeyPress;
+    record.scanCode = 0x19;
+    record.modifiers = INPUT_MOD_SUPER | INPUT_MOD_SHIFT;
+    assert(!InputFlightRecorderKey(&keyboard, &record) && flightSaves == 0);
+    g_flightRecorderEnabled = true;
+    assert(!InputFlightRecorderKey(&bridge, &record) && flightSaves == 0);
+    assert(InputFlightRecorderKey(&keyboard, &record) && flightSaves == 1);
+    assert(InputFlightRecorderKey(&keyboard, &record) && flightSaves == 1);
+
 }
