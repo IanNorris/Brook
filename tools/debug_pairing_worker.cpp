@@ -1,5 +1,6 @@
 #include "brook_debug_pairing_worker.h"
 #include "debug_pairing_controller.h"
+#include "debug_pairing_local_prompt.h"
 #include "debug_pairing_store.h"
 #include "debug_pairing_transport.h"
 #include "base45.h"
@@ -16,6 +17,7 @@
 #include <optional>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -113,6 +115,26 @@ private:
     int fd_;
 };
 
+constexpr char SetupIntent[] = "brook-remote-debugging-intent";
+
+int OpenSetupPrompt(int root)
+{
+    struct stat directoryStat{}, rootStat{}, fileStat{};
+    Descriptor directory(openat(root, "etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (directory.Get() < 0 || fstat(root, &rootStat) || fstat(directory.Get(), &directoryStat) ||
+        directoryStat.st_uid || directoryStat.st_gid || (directoryStat.st_mode & 0022) ||
+        directoryStat.st_dev != rootStat.st_dev) return -1;
+
+    Descriptor file(openat(directory.Get(), SetupIntent, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    if (file.Get() < 0 || fstat(file.Get(), &fileStat) || fileStat.st_uid || fileStat.st_gid ||
+        fileStat.st_mode != (S_IFREG | 0644) || fileStat.st_nlink != 1 ||
+        fileStat.st_dev != rootStat.st_dev || fileStat.st_size != 7) return -1;
+    char bytes[8]{};
+    const ssize_t size = read(file.Get(), bytes, sizeof(bytes));
+    if (size != 7 || std::memcmp(bytes, "prompt\n", 7)) return -1;
+    return dup(directory.Get());
+}
+
 bool SetPairPolicy(const StoreState& record)
 {
     uint8_t bytes[StoreStateBytes]{};
@@ -178,7 +200,7 @@ public:
                                          KernelBackend::Fence, &backend},
                                          backend.root >= 0, read, legacy, record) {}
 
-    int Run();
+    int Run(int initialPrompt);
 
 private:
     bool RefreshEndpoint();
@@ -290,17 +312,31 @@ bool Worker::Apply()
     return Publish();
 }
 
-int Worker::Run()
+int Worker::Run(int initialPrompt)
 {
+    Descriptor prompt(initialPrompt);
+    const uint64_t start = Now(nullptr);
+    constexpr uint64_t PromptWaitMs = 60 * 1000;
     if (!Publish()) return 1;
     for (;;) {
+        if (prompt.Get() >= 0) {
+            const uint64_t now = Now(nullptr);
+            if (now == MaxMonotonicValue || now - start >= PromptWaitMs || controller_.Enabled()) {
+                prompt.Reset();
+            } else if (!BrookRequestLocalPairingPrompt()) {
+                // Consumed advisory prompt. Failure only permits another
+                // local confirmation dialog on a later clean boot.
+                if (!unlinkat(prompt.Get(), SetupIntent, 0)) (void)fsync(prompt.Get());
+                prompt.Reset();
+            }
+        }
         const bool serving = listener_.Get() >= 0 || accepted_ >= 0;
         pollfd events[]{
             {0, POLLIN, 0},
             {accepted_ < 0 ? listener_.Get() : -1, POLLIN, 0},
             {accepted_, short(transport_ && transport_->WantsWrite() ? POLLOUT : POLLIN), 0},
         };
-        const int ready = poll(events, 3, serving ? 250 : -1);
+        const int ready = poll(events, 3, serving || prompt.Get() >= 0 ? 250 : -1);
         if (ready < 0) { if (errno == EINTR) continue; return 1; }
         if (events[0].revents) { if (!Apply()) return 1; continue; }
 
@@ -356,5 +392,6 @@ int main()
         PrivateCall(BROOK_PAIRING_WORKER_LEGACY_MISSING)) return 1;
     Worker worker(backend, read, (info.flags & ExistingLegacy) != 0, record);
     OPENSSL_cleanse(&record, sizeof(record));
-    return worker.Run();
+    const int prompt = read == PolicyRead::Missing && !(info.flags & ExistingLegacy) ? OpenSetupPrompt(root.Get()) : -1;
+    return worker.Run(prompt);
 }

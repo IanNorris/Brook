@@ -1463,6 +1463,12 @@ target_include_directories(bridge_v3_interop PRIVATE "${BROOK_ROOT}/src/third_pa
 add_test(NAME test_bridge_v3_interop COMMAND python3
     "${BROOK_ROOT}/tools/test_bridge_v3.py" "$<TARGET_FILE:bridge_v3_interop>")
 
+add_executable(test_pairing_local_prompt
+    "${BROOK_ROOT}/src/tests/test_pairing_local_prompt/main.c")
+target_compile_options(test_pairing_local_prompt PRIVATE -UNDEBUG
+    "-iquote${BROOK_ROOT}/src/shared" -Wall -Wextra -Werror)
+add_test(NAME test_pairing_local_prompt COMMAND test_pairing_local_prompt)
+
 add_executable(test_pairing_receiver_transport
     "${BROOK_ROOT}/src/tests/test_pairing_receiver_transport/main.c")
 target_compile_options(test_pairing_receiver_transport PRIVATE -UNDEBUG

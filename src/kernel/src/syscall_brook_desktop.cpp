@@ -494,9 +494,8 @@ int64_t sys_brook_scene_ctl(uint64_t fd,uint64_t op,uint64_t arg,uint64_t size,
     return -EINVAL;
 }
 
-// Root-only completed-frame copy. The compositor lock never spans user memory
-// faults, network I/O or filesystem I/O. Process incarnation prevents PID reuse
-// from inheriting another process's capture; abandoned leases expire boundedly.
+// Queries public fingerprints and queues a protected local confirmation.
+// Only the native modal can approve the requested action.
 int64_t sys_brook_debug_pairing_ui(uint64_t op, uint64_t buffer, uint64_t bytes,
                                     uint64_t unused0,uint64_t unused1,uint64_t unused2)
 {
