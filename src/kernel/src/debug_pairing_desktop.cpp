@@ -1,5 +1,9 @@
 #include "debug_pairing_desktop.h"
 #include "debug_pairing.h"
+#include "../../shared/brook_debug_pairing_worker.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "debug_pairing_worker.h"
+#endif
 #include "apic.h"
 #include "chrome_style.h"
 #include "compositor.h"
@@ -30,6 +34,7 @@ PairingQr qr{};
 PairingSheetLayout hitLayout{};
 uint64_t revision = 1, readySequence = 0, showUntil = 0;
 uint32_t seconds = 0;
+unsigned openingOperatorCount = 0;
 int32_t originX = 0, originY = 0;
 bool hasProtectedMask = false, primaryFocused = false, swallowClick = false, enterHeld = false;
 bool canFitCode = false;
@@ -154,7 +159,13 @@ void ProcessRequest(uint64_t now)
 
 void LoadCode(uint64_t now, const LocalStatus& status)
 {
-    if (status.state==LocalState::Paired) {
+    if (status.error) {
+        if (status.error == BROOK_PAIR_PORT_BUSY) Reject("Pairing port 1238 is already in use.");
+        else if (status.error == BROOK_PAIR_NO_ADDRESS) Reject("No network address is available for pairing.");
+        else Reject("Remote debugging could not start. Check the connection and try again.");
+        return;
+    }
+    if (status.state==LocalState::Paired && status.operatorCount > openingOperatorCount) {
         showUntil=now+1600;
         ChangeSheet(Sheet::Paired);
         return;
@@ -195,6 +206,7 @@ void Act(bool primary)
             Reject("This display is too small to show the pairing code.");
             return;
         }
+        if (target.action==LocalAction::EnableOrPair) openingOperatorCount=BackendStatus().operatorCount;
         if (!&ApplyLocalAction || ApplyLocalAction(target)) { Reject("The request changed. Open it again in Settings."); return; }
         if (target.action==LocalAction::EnableOrPair) {
             // Protect the scene before asking the backend for any private bytes.
@@ -319,6 +331,9 @@ bool DebugPairingHandleInput(const InputEvent& event, bool localSeat, int32_t x,
 
 void DebugPairingDesktopLocked()
 {
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    DebugPairingCancelWorkerCode();
+#endif
     BrookDebugPairingUiRequest discard{};
     (void)TakePending(ApicTickCount(),discard);
     if (sheet!=Sheet::Closed) ChangeSheet(Sheet::Closed);

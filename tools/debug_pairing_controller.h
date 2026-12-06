@@ -14,7 +14,7 @@ public:
         PairingSession::Clock clock;
         bool (*random)(uint8_t*, size_t, void*);
         bool (*persist)(const StoreState&, void*);
-        void (*revoke)(void*);
+        bool (*revoke)(void*);
         void* context;
     };
 
@@ -29,6 +29,8 @@ public:
     bool Available() const { return available_; }
     bool Enabled() const { return enabled_; }
     unsigned OperatorCount() const { return enabled_ ? record_.count : 0; }
+    uint64_t CodeGeneration() const { return window_.Generation(); }
+    bool Fingerprints(uint8_t (&device)[32], uint8_t (&operators)[StoreOperators][32]) const;
 
     // A network monitor may withdraw or replace the endpoint. Either change
     // cancels the code; only local confirmation opens a replacement.
@@ -51,7 +53,7 @@ private:
     bool Remove(unsigned index);
     void ClearCode();
     void DropAttempt();
-    void Revoke();
+    bool Revoke();
     uint64_t Now() const { return backend_.clock(backend_.context); }
 
     Backend backend_;

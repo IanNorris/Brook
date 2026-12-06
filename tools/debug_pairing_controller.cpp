@@ -3,6 +3,7 @@
 #include <cstring>
 #include <new>
 #include <openssl/mem.h>
+#include <openssl/sha.h>
 
 namespace brook::debug_pairing {
 
@@ -80,18 +81,20 @@ void PairingController::Tick()
     if (window_.State() == CodeState::Absent) ClearCode();
 }
 
-void PairingController::Revoke()
+bool PairingController::Revoke()
 {
     // The worker and ordinary bridge adapter must fence and close before a
     // replacement is persisted or any new listener can claim a generation.
-    backend_.revoke(backend_.context);
     enabled_ = false;
+    if (backend_.revoke(backend_.context)) return true;
+    blocked_ = true;
+    return false;
 }
 
 bool PairingController::Store(const StoreState& next)
 {
     if (!backend_.persist(next, backend_.context)) {
-        Revoke();
+        (void)Revoke();
         blocked_ = true;
         return false;
     }
@@ -111,8 +114,15 @@ bool PairingController::OpenCode()
     if (ok && !record_.enabled) {
         StoreState next{};
         next.enabled = true;
-        ok = backend_.random(next.deviceSeed, sizeof(next.deviceSeed), backend_.context) &&
-            ValidStoreState(next) && Store(next);
+        ok = backend_.random(next.deviceSeed, sizeof(next.deviceSeed), backend_.context) && ValidStoreState(next);
+        if (ok && policy_ == InstallPolicy::Legacy) {
+            // Keep signed legacy enrollment until a real replacement has
+            // authenticated. An abandoned code cannot change its keys.
+            record_ = next;
+            enabled_ = true;
+        } else if (ok) {
+            ok = Store(next);
+        }
         OPENSSL_cleanse(&next, sizeof(next));
     }
     if (ok && window_.Open(Now())) {
@@ -136,8 +146,7 @@ bool PairingController::Remove(unsigned index)
         next.originBytes = 0;
         std::memset(next.origin, 0, sizeof(next.origin));
     }
-    Revoke();
-    const bool ok = Store(next);
+    const bool ok = Revoke() && Store(next);
     OPENSSL_cleanse(&next, sizeof(next));
     return ok;
 }
@@ -158,10 +167,23 @@ bool PairingController::ApplyLocal(Action action, uint64_t generation, unsigned 
             return Remove(index);
         case Action::Disable:
             if (!CloseCode()) return false;
-            Revoke();
-            return Store({});
+            return Revoke() && Store({});
     }
     return false;
+}
+
+bool PairingController::Fingerprints(uint8_t (&device)[32],
+                                     uint8_t (&operators)[StoreOperators][32]) const
+{
+    std::memset(device, 0, sizeof(device));
+    std::memset(operators, 0, sizeof(operators));
+    if (!enabled_) return false;
+    uint8_t secret[64], publicKey[32];
+    ED25519_keypair_from_seed(publicKey, secret, record_.deviceSeed);
+    OPENSSL_cleanse(secret, sizeof(secret));
+    SHA256(publicKey, sizeof(publicKey), device);
+    for (unsigned i = 0; i < record_.count; ++i) SHA256(record_.operatorKey[i], 32, operators[i]);
+    return true;
 }
 
 bool PairingController::ReadLocalCode(uint8_t (&code)[wire::CodeBytes], uint64_t& expires)
@@ -205,7 +227,8 @@ bool PairingController::Enroll(const uint8_t* key, const uint8_t* origin, size_t
     next.originBytes = static_cast<uint8_t>(length);
     std::memset(next.origin, 0, sizeof(next.origin));
     std::memcpy(next.origin, origin, length);
-    const bool ok = ValidStoreState(next) && worker.Store(next);
+    const bool replacement = worker.policy_ == InstallPolicy::Legacy || worker.record_.count;
+    const bool ok = ValidStoreState(next) && (!replacement || worker.Revoke()) && worker.Store(next);
     OPENSSL_cleanse(&next, sizeof(next));
     return ok;
 }

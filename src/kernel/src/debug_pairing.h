@@ -19,6 +19,7 @@ struct LocalStatus {
     uint64_t stateGeneration = 0;
     uint64_t expiryMs = 0;
     OperatorStatus operators[LocalOperatorLimit]{};
+    uint8_t error = 0;
 };
 
 // The native modal owns this view. Never put it in a Settings ABI, shell

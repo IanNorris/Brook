@@ -123,7 +123,7 @@ struct ControllerFixture {
         fixture.saved = next;
         return true;
     }
-    static void Revoke(void* self) { ++Get(self).revocations; }
+    static bool Revoke(void* self) { ++Get(self).revocations; return true; }
 };
 
 struct FragmentIo {

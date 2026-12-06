@@ -198,6 +198,11 @@ int main()
     denied(&policy);
     allowEpoch = true;
     DebugBridgeV3Initialize(&policy);
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    assert(DebugBridgeV3HasMeasuredLegacyPairingPolicy() && !DebugBridgeV3Available());
+    assert(Serve(Hello(true)).empty());
+    assert(DebugBridgeV3ResumeMeasuredLegacyPairingPolicy());
+#endif
     assert(DebugBridgeV3Available() && DebugBridgeV3OperatorKeyCount() == 1);
     DebugTcpSpawn();
     assert(starts == 1);

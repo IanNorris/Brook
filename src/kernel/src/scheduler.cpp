@@ -1,3 +1,6 @@
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "debug_pairing_worker.h"
+#endif
 #include "core_autodump.h"
 #include "resource_limits.h"
 #include "process_fs.h"
@@ -2989,6 +2992,9 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
 [[noreturn]] void SchedulerExitCurrentProcess(int status, int terminationSignal)
 {
     Process* proc = ProcessCurrent();
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    DebugPairingWorkerExiting(proc);
+#endif
 
     // Release any held kernel rwlocks / remove from wait queues.
     KRwLockCleanupOnExit(proc);

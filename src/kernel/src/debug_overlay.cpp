@@ -723,6 +723,13 @@ static void DebugTcpThread(void* /*arg*/)
     }
 }
 
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool DebugTcpStoppedForPairing()
+{
+    return __atomic_load_n(&g_debugTcpSpawned, __ATOMIC_ACQUIRE) == 0;
+}
+#endif
+
 #if defined(BROOK_GENERIC_INSTALL)
 // Generic startup is reachable only through the v3 admission wrapper.
 void DebugTcpStart()

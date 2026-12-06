@@ -58,6 +58,9 @@ bool authAvailable = false;
 #if defined(BROOK_GENERIC_INSTALL)
 IrqSpinLock commandPolicyLock{};
 bool localOverride = false;
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool missingLocalPolicy = false;
+#endif
 Operator localOperators[debug_pairing::StoreOperators]{};
 unsigned localCount = 0;
 uint8_t localDeviceSeed[32]{};
@@ -67,6 +70,9 @@ unsigned activeCommands = 0;
 unsigned CurrentSuite()
 {
     if (localOverride) return localCount ? BrookBridgeV3DeviceIdentitySuite : 0;
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    if (!recoveryLogOnly && !missingLocalPolicy) return 0;
+#endif
     return authAvailable ? BrookBridgeV3OperatorSuite : 0;
 }
 
@@ -396,6 +402,9 @@ static void InitializeGeneric(const uint8_t (*keys)[32], unsigned count, bool re
     localCount = 0;
     crypto_wipe(localOperators, sizeof(localOperators));
     crypto_wipe(localDeviceSeed, sizeof(localDeviceSeed));
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    missingLocalPolicy = false;
+#endif
     recoveryLogOnly = recovery;
     OperatorCount = 0;
     memset(operators, 0, sizeof(operators));
@@ -446,10 +455,26 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
     return true;
 }
 
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool DebugBridgeV3HasMeasuredLegacyPairingPolicy()
+{
+    return pairingBootIdentityReady && authAvailable;
+}
+
+bool DebugBridgeV3ResumeMeasuredLegacyPairingPolicy()
+{
+    PolicyLock lock;
+    if (!DebugBridgeV3HasMeasuredLegacyPairingPolicy() || localOverride) return false;
+    missingLocalPolicy = true;
+    return true;
+}
+#endif
+
 void DebugBridgeV3RevokeLocalPairing()
 {
     if (!pairingBootIdentityReady) return;
     PolicyLock lock;
+    if (localOverride && !localCount && !Nonzero(localDeviceSeed, sizeof(localDeviceSeed))) return;
     localOverride = true;
     localCount = 0;
     crypto_wipe(localOperators, sizeof(localOperators));

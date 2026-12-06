@@ -1011,6 +1011,7 @@ add_host_test(test_debug_pairing_desktop
     "${BROOK_ROOT}/src/kernel/src/chrome_launcher.cpp"
     "${BROOK_ROOT}/src/kernel/src/launcher_model.cpp"
     "${BROOK_ROOT}/src/third_party/qrcodegen/qrcodegen.c")
+target_compile_definitions(test_debug_pairing_desktop PRIVATE BROOK_HOST_PAIRING_DESKTOP_TEST)
 target_compile_options(test_debug_pairing_desktop PRIVATE -UNDEBUG
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
 target_include_directories(test_debug_pairing_desktop PRIVATE "${BROOK_ROOT}/src/third_party/qrcodegen")

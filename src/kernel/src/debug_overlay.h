@@ -42,5 +42,8 @@ void KernelConsoleSpawn();
 // Spawn the TCP debug server (port 1234).
 // Must be called after NetInit + SchedulerInit.
 void DebugTcpSpawn();
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool DebugTcpStoppedForPairing();
+#endif
 
 } // namespace brook

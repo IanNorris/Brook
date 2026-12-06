@@ -1,4 +1,7 @@
 #include "generic_data_check.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "debug_pairing_worker.h"
+#endif
 #include "generic_startup.h"
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_logo.h"
@@ -203,6 +206,9 @@ void Work(void*) {
                 case GenericWritablePublish::Ready:
                     KLog("generic-storage: checked /nix ready writable; home bound");
                     BootLogoStatus(92, "Data checked writable");
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+                    DebugPairingStartCheckedWorker();
+#endif
                     GenericStartupAfterCheckedStore();
                     return;
                 case GenericWritablePublish::RecoveryRequired:

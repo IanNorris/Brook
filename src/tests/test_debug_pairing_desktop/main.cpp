@@ -177,9 +177,9 @@ int main(int argc,char** argv)
     const ChromeStyle style{Palette(),&DesktopMetric100,&fonts,false,255,nullptr};
     const auto layout=LayoutPairingSheet(Width,Height,DesktopMetric100,qr.Modules());
     std::vector<uint32_t> pixels(Width*Height,0xff373645u);
-    const PairingSheetPaint dummy{"Pair with Mission Control","",DemoWords,"192.0.2.12:1234",
+    const PairingSheetPaint specimen{"Pair with Mission Control","",DemoWords,"192.0.2.12:1234",
                                  "01234567","New code","Cancel",581,true};
-    DrawPairingSheet(layout,dummy,&qr,style,{pixels.data(),Width,Width,Height});
+    DrawPairingSheet(layout,specimen,&qr,style,{pixels.data(),Width,Width,Height});
     const auto pix=[&](int x,int y){ return pixels[unsigned(y)*Width+unsigned(x)]; };
     assert(pix(layout.qr.x,layout.qr.y)==0xffffffffu);
     const int margin=layout.module*4;

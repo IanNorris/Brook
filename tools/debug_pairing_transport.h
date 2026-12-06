@@ -21,6 +21,7 @@ public:
 
     enum class Status { Waiting, Close, Committed };
     Status Step();
+    bool WantsWrite() const { return flight_ == Flight::S1 || flight_ == Flight::S2; }
     void Cancel();
 
 private:

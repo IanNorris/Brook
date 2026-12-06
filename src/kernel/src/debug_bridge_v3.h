@@ -10,6 +10,10 @@ struct BootInstallRecoveryLog;
 namespace debug_pairing { struct StoreState; }
 // Internal controller entry points. No syscall or remote input reaches these
 // without ownership checks from the local pairing worker adapter.
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool DebugBridgeV3HasMeasuredLegacyPairingPolicy();
+bool DebugBridgeV3ResumeMeasuredLegacyPairingPolicy();
+#endif
 void DebugBridgeV3RevokeLocalPairing();
 bool DebugBridgeV3LocalCommandsDrained();
 bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state);
