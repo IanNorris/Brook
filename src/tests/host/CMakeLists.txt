@@ -1120,6 +1120,8 @@ target_compile_options(test_debug_hardware_recovery PRIVATE -UNDEBUG -DBROOK_HOS
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
 
 add_host_test(test_bridge_presence)
+add_host_test(test_debug_pairing_store "${BROOK_ROOT}/tools/debug_pairing_store.cpp")
+target_compile_options(test_debug_pairing_store PRIVATE "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/tools")
 add_host_test(test_debug_pairing_wire)
 target_compile_options(test_debug_pairing_wire PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 add_host_test(test_debug_pairing_lifecycle)
