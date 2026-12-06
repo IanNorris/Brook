@@ -27,6 +27,7 @@ class RtxPairingNvLease {
     RtxPairingCePresent copy_{};
     uint64_t physical_=0, bytes_=0;
     uint32_t stride_=0;
+    bool everReserved_=false;
     NvCeRect rect_{};
 
 #if defined(BROOK_RTX_PAIRING_INERT_TEST)
@@ -41,6 +42,7 @@ public: // Synthetic backing in the NV driver host fixture.
         bytes_=bytes;
         stride_=stride;
         rect_=rect;
+        everReserved_=false;
         phase_=Phase::Opaque;
         return true;
     }
@@ -49,6 +51,18 @@ public:
     RtxPairingNvLease()=default;
     RtxPairingNvLease(const RtxPairingNvLease&)=delete;
     RtxPairingNvLease& operator=(const RtxPairingNvLease&)=delete;
+
+    // Rollback is only for a sealed, unpublished layer. Reserving a CE
+    // job makes later ownership depend on the normal clean retirement path.
+    bool CancelUnsubmitted(uint64_t generation) {
+        if(phase_!=Phase::Opaque || generation!=frame_.generation || everReserved_ || copy_.Held())
+            return false;
+        phase_=Phase::Idle;
+        frame_={};
+        physical_=bytes_=0;
+        stride_=0;
+        return true;
+    }
 
     bool Dismiss(uint64_t generation,uint64_t cleanScene) {
         if(phase_!=Phase::Opaque || frame_.generation!=generation || cleanScene<=frame_.scene)
@@ -66,6 +80,7 @@ public:
             ? copy_.Prepare(job,target,connected,physical_,bytes_,stride_,rect_)
             : copy_.Prepare(job,target,connected);
         if(!accepted)return nullptr;
+        everReserved_=true;
         submitted_=phase_;
         return copy_.ReservedJob();
     }

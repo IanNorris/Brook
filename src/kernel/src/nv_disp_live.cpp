@@ -2100,7 +2100,8 @@ bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes)
     return true;
 }
 
-bool NvGlassNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads)
+bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
+                             NvGlassNeutralCommit commit,void* context)
 {
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock))return false;
@@ -2111,8 +2112,9 @@ bool NvGlassNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads)
         if(!(heads&(1u<<head)))continue;
         complete=g_driver.f[head].NeutralOnFront(frames[head],owner,NvGlassPairingConnectedLocked(head));
     }
+    const bool consumed=complete && commit && owner==DesktopNvRendererCurrentOwner() && commit(context);
     NvAuxRelease(lock);
-    return complete;
+    return consumed;
 }
 
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)

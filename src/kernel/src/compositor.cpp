@@ -7163,9 +7163,13 @@ uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display)
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     RtxNeutralRoutes routes{};
-    if(!NeutralAvailable() || !DesktopNvRendererOwnedBy(owner) || display!=g_displayGeneration ||
+    uint64_t captureEpoch=0;
+    if(!g_rtxPairingDesktop || !NeutralAvailable() || !DesktopNvRendererOwnedBy(owner) ||
+       display!=g_displayGeneration || !g_rtxPairingCaptureFence.TryStamp(captureEpoch) ||
        !NvGlassNeutralRoutes(GlassPolicyHeads(),routes))return 0;
-    return g_rtxNeutral.Begin(owner,display,routes,ApicTickCount());
+    const auto proof=g_rtxPairingDesktop->PreAttachProof();
+    if(proof.displayGeneration!=display || proof.heads!=routes.heads)return 0;
+    return g_rtxNeutral.Begin(owner,display,routes,{proof.serviceGeneration,captureEpoch},ApicTickCount());
 }
 
 int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
@@ -7183,14 +7187,43 @@ int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
     return 0;
 }
 
-bool CompositorConsumeNvNeutral(uint64_t owner,uint64_t display,uint64_t ticket)
+bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    auto* desktop=g_rtxPairingDesktop;
     RtxNeutralRoutes routes{};
-    if(!NeutralAvailable() || !DesktopNvRendererOwnedBy(owner) || display!=g_displayGeneration ||
-       !NvGlassNeutralRoutes(GlassPolicyHeads(),routes))return false;
-    return g_rtxNeutral.Consume(ticket,owner,display,routes,ApicTickCount,NvGlassNeutralFronts);
+    uint64_t captureEpoch=0;
+    if(!desktop || !NeutralAvailable() || !DesktopNvRendererOwnedBy(layout.owner) ||
+       display!=g_displayGeneration || !g_rtxPairingCaptureFence.TryStamp(captureEpoch) ||
+       !NvGlassNeutralRoutes(GlassPolicyHeads(),routes) ||
+       !(routes==RtxNeutralRoutes{layout.heads,{layout.route[0],layout.route[1]}}))return false;
+    const auto proof=desktop->PreAttachProof();
+    const RtxNeutralAuthority authority{proof.serviceGeneration,captureEpoch};
+    if(proof.displayGeneration!=display ||
+       !g_rtxNeutral.Ready(ticket,layout.owner,display,routes,authority,ApicTickCount()) ||
+       !desktop->PrepareInert(layout,proof))return false;
+
+    const bool attached=g_rtxNeutral.Consume(ticket,layout.owner,display,routes,authority,ApicTickCount,
+        [](const RtxNeutralFrame (&marks)[2],uint32_t heads,auto& commit) {
+            return NvGlassWithNeutralFronts(marks,heads,[](void* context) {
+                return (*static_cast<decltype(&commit)>(context))();
+            },&commit);
+        },
+        [&](uint64_t now,uint64_t expiry) {
+            if(!g_rtxPairingCaptureFence.CanExport(captureEpoch))return false;
+            struct Check {
+                uint64_t owner, display, earliest, expiry;
+            } check{layout.owner,display,now,expiry};
+            return desktop->CommitInert(proof,captureEpoch,now,[](void* context) {
+                const auto& expected=*static_cast<const Check*>(context);
+                const uint64_t current=ApicTickCount();
+                return current>=expected.earliest && current<expected.expiry &&
+                    DesktopNvRendererOwnedBy(expected.owner) && expected.display==g_displayGeneration;
+            },&check);
+        });
+    if(!attached)desktop->AbortPrepared();
+    return attached;
 }
 
 struct NeutralSubmission {
@@ -7222,7 +7255,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     };
     if (CompositorKernelScreen())return -11;
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
-    const bool pairing=g_rtxPairingDesktop && g_rtxPairingDesktop->Protected();
+    const bool pairing=g_rtxPairingDesktop && g_rtxPairingDesktop->OverlayAttached();
     // The protected path requires a full ordinary desktop source. A fullscreen
     // or policy/partial frame cannot replace an opaque or clean pending flip.
     if(pairing && (client || fullscreenWindow || damage || fullscreenModifier ||

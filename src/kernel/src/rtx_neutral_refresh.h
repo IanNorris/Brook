@@ -27,18 +27,27 @@ struct RtxNeutralRoutes {
     }
 };
 
+struct RtxNeutralAuthority {
+    uint64_t service=0, captureEpoch=0;
+    bool operator==(const RtxNeutralAuthority& other) const {
+        return service && service==other.service && captureEpoch==other.captureEpoch;
+    }
+};
+
 // Serialized by the compositor frame lifetime lock. The ticket carries no
 // pairing or pixel data. Window flippers prove CE and LOADV separately.
 class RtxNeutralRefresh {
 public:
-    uint64_t Begin(uint64_t owner,uint64_t display,RtxNeutralRoutes routes,uint64_t now)
+    uint64_t Begin(uint64_t owner,uint64_t display,RtxNeutralRoutes routes,
+                   RtxNeutralAuthority authority,uint64_t now)
     {
         if((next_ && now<start_) || (phase_!=Phase::None && InTime(now)))return 0;
-        if(!owner || !display || !routes.Valid() || next_==~uint64_t{0} ||
+        if(!owner || !display || !authority.service || !routes.Valid() || next_==~uint64_t{0} ||
            now>~uint64_t{0}-Lifetime)return 0;
         owner_=owner;
         display_=display;
         routes_=routes;
+        authority_=authority;
         start_=now;
         ++next_;
         source_=0;
@@ -73,19 +82,30 @@ public:
             phase_=accepted==routes_.heads && InTime(now)?Phase::AwaitLoadv:Phase::None;
     }
 
-    template<class Clock,class OnFront>
+    bool Ready(uint64_t token,uint64_t owner,uint64_t display,RtxNeutralRoutes routes,
+               RtxNeutralAuthority authority,uint64_t now) const
+    {
+        return phase_==Phase::AwaitLoadv && token==next_ && Current(owner,display,now) &&
+            routes==routes_ && authority==authority_;
+    }
+
+    // The front checker must run the commit callback synchronously while
+    // holding both current scanout fronts. A rejected precheck never invokes
+    // commit. Once commit is invoked, the ticket is spent even on failure.
+    template<class Clock,class OnFront,class Attach>
     bool Consume(uint64_t token,uint64_t owner,uint64_t display,RtxNeutralRoutes routes,
-                 Clock clock,OnFront onFront)
+                 RtxNeutralAuthority authority,Clock clock,OnFront onFront,Attach attach)
     {
         const uint64_t before=clock();
-        if(phase_!=Phase::AwaitLoadv || token!=next_ || !Current(owner,display,before) ||
-           !(routes==routes_))return false;
+        if(!Ready(token,owner,display,routes,authority,before))return false;
         const RtxNeutralFrame marks[2]{Frame(0),Frame(1)};
-        if(!onFront(marks,routes.heads))return false;
-        const uint64_t after=clock();
-        if(after<before || !InTime(after))return false;
-        phase_=Phase::None;
-        return true;
+        auto commit=[&] {
+            const uint64_t after=clock();
+            if(after<before || !InTime(after) || phase_!=Phase::AwaitLoadv)return false;
+            phase_=Phase::None;
+            return attach(after,start_+Lifetime);
+        };
+        return onFront(marks,routes.heads,commit);
     }
 
 private:
@@ -98,6 +118,7 @@ private:
 
     Phase phase_=Phase::None;
     RtxNeutralRoutes routes_{};
+    RtxNeutralAuthority authority_{};
     uint64_t next_=0, owner_=0, display_=0, source_=0, start_=0;
 };
 

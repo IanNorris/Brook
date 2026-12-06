@@ -9,6 +9,11 @@ bool ValidLayer(NvCeRect rect)
     return rect.x0>=0 && rect.y0>=0 && rect.x1>rect.x0 && rect.y1>rect.y0 &&
            rect.x1-rect.x0<=8192 && rect.y1-rect.y0<=8192;
 }
+bool ContainsLayer(NvCeRect bounds,NvCeRect control)
+{
+    return ValidLayer(control) && control.x0>=bounds.x0 && control.y0>=bounds.y0 &&
+           control.x1<=bounds.x1 && control.y1<=bounds.y1;
+}
 } // namespace
 
 RtxPairingDesktop::RtxPairingDesktop(RtxPairingCaptureFence& capture,RtxPairingDesktopOps ops,
@@ -58,20 +63,29 @@ RtxPairingControllerOps RtxPairingDesktop::ControllerOps()
     };
 }
 
-bool RtxPairingDesktop::BeginInert(const RtxPairingDesktopLayout& layout,uint64_t now)
+RtxPairingStartupProof RtxPairingDesktop::PreAttachProof() const
 {
     if(!optedIn_ || Protected() || controller_.State()!=RtxPairingController::Phase::Idle ||
        !ops_.visible || !ops_.retire || !ops_.worker.read || !ops_.worker.start ||
-       !ops_.worker.open || !ops_.worker.fence || !ops_.worker.withdraw || !ops_.worker.stop ||
-       !layout.owner || !layout.scene || layout.scene==~uint64_t{0} || layout.primary>=2 ||
-       !(layout.heads&(1u<<layout.primary)) || (layout.heads&~3u) ||
-       now>~uint64_t{0}-PromptPresentLimit)return false;
-    const auto proof=ops_.worker.read(ops_.worker.context);
-    if(!proof.displayGeneration || !proof.serviceGeneration || proof.heads!=layout.heads)return false;
-    for(unsigned head=0;head<2;++head)
-        if(layout.heads&(1u<<head))
-            if(!layout.route[head] || !ValidLayer(layout.layers[head]))return false;
+       !ops_.worker.open || !ops_.worker.fence || !ops_.worker.withdraw || !ops_.worker.stop)return {};
+    return ops_.worker.read(ops_.worker.context);
+}
 
+bool RtxPairingDesktop::PrepareInert(const RtxPairingDesktopLayout& layout,const RtxPairingStartupProof& proof)
+{
+    if(staged_.heads || !proof.displayGeneration || !proof.serviceGeneration ||
+       !(PreAttachProof()==proof) || proof.heads!=layout.heads ||
+       !layout.owner || !layout.scene || layout.scene==~uint64_t{0} || layout.primary>=2 ||
+       !(layout.heads&(1u<<layout.primary)) || (layout.heads&~3u))return false;
+    const auto bounds=layout.layers[layout.primary];
+    const auto confirm=layout.confirm, decline=layout.decline;
+    if(!ContainsLayer(bounds,confirm) || !ContainsLayer(bounds,decline) ||
+       (confirm.x0<decline.x1 && decline.x0<confirm.x1 &&
+        confirm.y0<decline.y1 && decline.y0<confirm.y1))return false;
+    for(unsigned head=0;head<2;++head) {
+        if((layout.heads&(1u<<head)) && (!layout.route[head] || !ValidLayer(layout.layers[head])))
+            return false;
+    }
     for(unsigned head=0;head<2;++head) {
         if(!(layout.heads&(1u<<head)))continue;
         const auto rect=layout.layers[head];
@@ -83,33 +97,60 @@ bool RtxPairingDesktop::BeginInert(const RtxPairingDesktopLayout& layout,uint64_
         auto* pixels=rasters_[head].PaintBuffer();
         for(uint32_t i=0;i<width*height;++i)pixels[i]=0xff25344a;
     }
-
-    generation_=capture_.Begin(layout.heads);
-    if(!generation_) {
-        for(auto& raster:rasters_)(void)raster.Release();
-        return false;
-    }
-    layoutHeads_=heads_=layout.heads;
-    owner_=layout.owner;
-    primary_=layout.primary;
-    display_=proof.displayGeneration;
-    scene_=layout.scene;
-    deadline_=now+PromptPresentLimit;
-    shown_=hiding_=false;
-    for(unsigned head=0;head<2;++head) {
-        if(!(heads_&(1u<<head)))continue;
-        const nvdisp::PairingCleanRaster frame{layout.owner,generation_,scene_,layout.route[head],head};
-        // Dimensions, state and provenance were checked before capture was
-        // fenced. An unexpected failure stays fail-closed with the pages owned.
-        if(!rasters_[head].Seal(frame,layout.layers[head]))return false;
-        if(head==primary_)native_.Prepare(frame,layout.confirm,layout.decline);
-    }
+    staged_=layout;
     return true;
+}
+
+bool RtxPairingDesktop::CommitInert(const RtxPairingStartupProof& proof,uint64_t captureEpoch,uint64_t now,
+                                    CheckAttach recheck,void* context)
+{
+    if(!staged_.heads || !proof.serviceGeneration || !(PreAttachProof()==proof) ||
+       now>~uint64_t{0}-PromptPresentLimit || !recheck || !recheck(context))return false;
+    generation_=capture_.BeginAt(staged_.heads,captureEpoch);
+    if(!generation_)return false;
+
+    // Set the failure disposition before sealing. Nothing is published for
+    // Present until every head is sealed and the scanout/service proof holds.
+    attachFailed_=true;
+    for(unsigned head=0;head<2;++head) {
+        if(!(staged_.heads&(1u<<head)))continue;
+        const nvdisp::PairingCleanRaster frame{staged_.owner,generation_,staged_.scene,staged_.route[head],head};
+        if(!rasters_[head].Seal(frame,staged_.layers[head]))return false;
+        if(head==staged_.primary)native_.Prepare(frame,staged_.confirm,staged_.decline);
+    }
+    const auto current=ops_.worker.read(ops_.worker.context);
+    if(current.displayGeneration!=proof.displayGeneration || current.serviceGeneration!=proof.serviceGeneration ||
+       current.heads!=proof.heads || current.privacyGeneration!=generation_ ||
+       !capture_.Holds(generation_,true) || !recheck(context))return false;
+    layoutHeads_=heads_=staged_.heads;
+    owner_=staged_.owner;
+    primary_=staged_.primary;
+    display_=proof.displayGeneration;
+    scene_=staged_.scene;
+    deadline_=now+PromptPresentLimit;
+    shown_=hiding_=attachFailed_=false;
+    staged_={};
+    return true;
+}
+
+void RtxPairingDesktop::AbortPrepared()
+{
+    if(!staged_.heads)return;
+    for(unsigned head=0;head<2;++head) {
+        if(!(staged_.heads&(1u<<head)))continue;
+        auto& raster=rasters_[head];
+        if(attachFailed_)(void)raster.Lease().CancelUnsubmitted(generation_);
+        (void)raster.Release();
+    }
+    // Once the capture fence opened, a failed attachment leaves it closed.
+    // An unproven scanout or CE lifetime cannot be repaired by a retry here.
+    staged_={};
+    native_.Reset();
 }
 
 RtxPairingVisiblePrompt RtxPairingDesktop::Visible() const
 {
-    return Protected() && !hiding_ && capture_.Holds(generation_,true)
+    return OverlayAttached() && !hiding_ && capture_.Holds(generation_,true)
         ? ops_.visible(ops_.video,rasters_[primary_].Lease())
         : RtxPairingVisiblePrompt{};
 }
@@ -133,6 +174,7 @@ bool RtxPairingDesktop::SeatKey(const InputEvent& event,bool localSeat,uint64_t 
 
 void RtxPairingDesktop::Service(uint64_t now,bool obstructed)
 {
+    if(attachFailed_)return;
     if(!Protected()) {
         controller_.Service(now); // a worker may still be stopping
         return;
@@ -154,7 +196,7 @@ bool RtxPairingDesktop::ApproveFromFencedWorker(RtxPairingCandidateToken token,u
 
 RtxPairingNvLease* RtxPairingDesktop::Present(uint32_t head)
 {
-    return head<2 && (heads_&(1u<<head))?&rasters_[head].Lease():nullptr;
+    return OverlayAttached() && head<2 && (heads_&(1u<<head))?&rasters_[head].Lease():nullptr;
 }
 
 bool RtxPairingDesktop::Hide(uint64_t generation)

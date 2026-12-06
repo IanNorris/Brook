@@ -81,7 +81,9 @@ class RtxPairingVisiblePrompt;
 struct RtxNeutralFrame;
 struct RtxNeutralRoutes;
 bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes);
-bool NvGlassNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads);
+using NvGlassNeutralCommit=bool(*)(void*);
+bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
+                             NvGlassNeutralCommit commit,void* context);
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease);
 bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease);
 #endif

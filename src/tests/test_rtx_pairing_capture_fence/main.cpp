@@ -8,6 +8,7 @@ int main()
     brook::RtxPairingCaptureFence barrier;
     uint64_t initial, fresh;
     assert(barrier.TryStamp(initial) && initial == 0 && barrier.CanExport(initial));
+    assert(!barrier.BeginAt(3,1) && barrier.CanExport(initial));
     assert(!barrier.Begin(0) && !barrier.Begin(4));
     const uint64_t opened = barrier.Begin(3);
     assert(opened && !barrier.TryStamp(fresh) && !barrier.CanExport(initial));
@@ -19,6 +20,7 @@ int main()
     assert(!barrier.CanExport(initial) && !barrier.CanExport(opened) && !barrier.TryStamp(fresh));
     assert(!barrier.RetireHead(opened,2) && !barrier.RetireHead(opened+1,0));
     assert(barrier.RetireHead(opened,0));
+    assert(!barrier.BeginAt(1,opened));
     assert(!barrier.RetireHead(opened,0) && !barrier.TryStamp(fresh) && !barrier.CanExport(opened));
     assert(barrier.RetireHead(opened,1) && !barrier.Holds(opened,false));
     assert(barrier.TryStamp(fresh) && fresh == opened && barrier.CanExport(fresh));

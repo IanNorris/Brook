@@ -16,15 +16,18 @@ class RtxPairingCaptureFence {
     uint64_t State() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
 
 public:
+    uint64_t BeginAt(uint32_t heads,uint64_t epoch)
+    {
+        if(!heads || (heads & ~HeadMask) || epoch>=(~uint64_t{0} >> Shift))return 0;
+        uint64_t before=epoch << Shift;
+        const uint64_t next=((epoch+1) << Shift) | Visible | heads;
+        return __atomic_compare_exchange_n(&state_, &before, next, false,
+            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? epoch+1 : 0;
+    }
+
     uint64_t Begin(uint32_t heads)
     {
-        uint64_t before = State();
-        const uint64_t epoch = before >> Shift;
-        if (!heads || (heads & ~HeadMask) || (before & PhaseMask) || epoch == (~uint64_t{0} >> Shift))
-            return 0;
-        const uint64_t next = ((epoch + 1) << Shift) | Visible | heads;
-        return __atomic_compare_exchange_n(&state_, &before, next, false,
-            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? epoch + 1 : 0;
+        return BeginAt(heads,State() >> Shift);
     }
 
     bool Dismiss(uint64_t epoch)

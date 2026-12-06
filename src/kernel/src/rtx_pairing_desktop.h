@@ -15,7 +15,8 @@ struct RtxPairingDesktopLayout {
 
 struct RtxPairingDesktopOps {
     // Caller serializes under the compositor frame lifetime lock. read
-    // samples the proof without re-entering that lock or private worker IPC.
+    // samples only non-blocking published state, including while AUX is held.
+    // It cannot re-enter the frame lock, private worker IPC or output locks.
     RtxPairingControllerOps worker{};
     void* video=nullptr;
     RtxPairingVisiblePrompt (*visible)(void*,const RtxPairingNvLease&)=nullptr;
@@ -29,13 +30,24 @@ public:
     RtxPairingDesktop(const RtxPairingDesktop&)=delete;
     RtxPairingDesktop& operator=(const RtxPairingDesktop&)=delete;
 
-    // The source fixture paints only an opaque colour. A real protected
-    // consent painter and installation remain separate and disabled.
-    bool BeginInert(const RtxPairingDesktopLayout& layout,uint64_t now);
+    // Inert pixels only. Prepare/cleanup are outside AUX. Commit is allowed
+    // only from the matched neutral-front callback while frame lock is held.
+    RtxPairingStartupProof PreAttachProof() const;
+#if !defined(BROOK_HOST_TEST)
+private:
+#endif
+    friend bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout);
+    bool PrepareInert(const RtxPairingDesktopLayout& layout,const RtxPairingStartupProof& proof);
+    using CheckAttach=bool(*)(void*);
+    bool CommitInert(const RtxPairingStartupProof& proof,uint64_t captureEpoch,uint64_t now,
+                     CheckAttach recheck,void* context);
+    void AbortPrepared();
+public:
     bool SeatKey(const InputEvent& event,bool localSeat,uint64_t now);
     void Service(uint64_t now,bool obstructed);
     bool ApproveFromFencedWorker(RtxPairingCandidateToken token,uint64_t now);
     bool Protected() const { return generation_!=0; }
+    bool OverlayAttached() const { return Protected() && !attachFailed_; }
     bool Drained() const { return !Protected() && controller_.State()==RtxPairingController::Phase::Idle &&
                                   !eatEnterRelease_ && !eatEscapeRelease_; }
     bool MatchesDisplay(uint64_t owner,uint64_t display,uint32_t heads) const {
@@ -55,9 +67,10 @@ private:
     RtxPairingController controller_;
     RtxPairingNativeAction native_{};
     RtxPairingRaster rasters_[2]{};
+    RtxPairingDesktopLayout staged_{};
     uint64_t generation_=0, scene_=0, display_=0, owner_=0, deadline_=0;
     uint32_t layoutHeads_=0, heads_=0, primary_=0;
-    bool shown_=false, hiding_=false;
+    bool shown_=false, hiding_=false, attachFailed_=false;
     bool eatEnterRelease_=false, eatEscapeRelease_=false;
 };
 #endif

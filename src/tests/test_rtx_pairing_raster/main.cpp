@@ -1,11 +1,12 @@
 #include "rtx_pairing_desktop.h"
+#include "rtx_neutral_refresh.h"
 #include "memory/physical_memory.h"
 
 #include <cassert>
 #include <cstring>
 
 namespace {
-alignas(4096) uint8_t pool[16384];
+alignas(4096) uint8_t pool[65536];
 unsigned used=0;
 bool unavailable=false;
 unsigned allocations=0, freed=0;
@@ -91,6 +92,7 @@ static void TestRaster()
     const RtxPairingCeTarget target{first,6,base.dst_vram,2,base.dst_pitch,base.width,base.height};
     const auto* job=lease.Reserve(base,target,true);
     assert(job && job->layer_phys==reinterpret_cast<uint64_t>(pool) && !base.layer_phys);
+    assert(!lease.CancelUnsubmitted(first.generation)); // CE reservation already owns it
     assert(lease.NoteKick(1,10));
     Flip flip;
     assert(!lease.CompleteAndQueue(target,10,-1,false,11,flip));
@@ -115,7 +117,7 @@ static void TestDesktop()
     struct Fixture {
         RtxPairingCaptureFence privacy{};
         Flip flip[2]{};
-        uint64_t cutoff=20;
+        uint64_t cutoff=20, expectedEpoch=1;
         unsigned starts=0, opens=0, fences=0, withdrawals=0, stops=0;
         RtxPairingCandidateToken token{};
         bool draining=true;
@@ -126,7 +128,7 @@ static void TestDesktop()
             ops.worker.context=this;
             ops.worker.read=[](void* ctx) {
                 auto& f=Get(ctx);
-                return RtxPairingStartupProof{4,f.privacy.Holds(1,true)?1u:0u,3,3};
+                return RtxPairingStartupProof{4,f.privacy.Holds(f.expectedEpoch,true)?f.expectedEpoch:0u,3,3};
             };
             ops.worker.start=[](void* ctx,const RtxPairingStartupProof&,uint64_t guard) {
                 assert(guard==1);
@@ -165,19 +167,61 @@ static void TestDesktop()
     } f;
     f.flip[0].head=0;
     RtxPairingDesktop off(f.privacy,f.Ops()), desktop(f.privacy,f.Ops(),true);
-    const RtxPairingDesktopLayout layout{11,30,{7,7},{{0,0,16,16},{0,0,16,16}},3,0,
+    RtxPairingDesktopLayout layout{11,30,{7,7},{{0,0,16,16},{0,0,16,16}},3,0,
                                         {1,1,6,6},{8,1,14,6}};
     uint64_t before=0;
     assert(f.privacy.TryStamp(before));
-    assert(!off.BeginInert(layout,99) && desktop.BeginInert(layout,100));
+    assert(!off.PreAttachProof().displayGeneration);
+    RtxNeutralRefresh refresh;
+    RtxNeutralRoutes routes{3,{7,7}};
+    RtxNeutralAuthority authority{3,before};
+    uint64_t clock=100;
+    const auto readClock=[&] { return clock; };
+    auto submit=[&] {
+        const uint64_t token=refresh.Begin(11,4,routes,authority,clock);
+        assert(token && refresh.Submit(11,4,token,53,routes,true,clock));
+        refresh.Complete(3,clock);
+        return token;
+    };
+    const auto checkFronts=[&](const RtxNeutralFrame (&marks)[2],uint32_t heads,auto& commit) {
+        assert(heads==3 && marks[0].source==53 && marks[1].source==53);
+        for(unsigned head=0;head<2;++head)
+            if(marks[head].route!=f.flip[head].policyRoute || !f.flip[head].connected)return false;
+        return commit();
+    };
+    const auto start=submit();
+    const auto proof=desktop.PreAttachProof();
+    const auto attach=[&](uint64_t now,uint64_t expiry) {
+        assert(now<expiry);
+        return desktop.CommitInert(proof,authority.captureEpoch,now,[](void*) { return true; },nullptr);
+    };
+    assert(!refresh.Ready(start+1,11,4,routes,authority,clock));
+    assert(!refresh.Ready(start,11,4,routes,{authority.service+1,before},clock));
+    assert(desktop.PrepareInert(layout,proof));
+    f.flip[1].connected=false;
+    ++f.flip[1].policyRoute; // loss after staging, followed by a different route on reconnect
+    assert(!refresh.Consume(start,11,4,routes,authority,readClock,checkFronts,attach));
+    assert(!desktop.Present(0) && f.privacy.TryStamp(before));
+    desktop.AbortPrepared();
+    assert(freed==4 && !desktop.Protected());
+
+    f.flip[1].connected=true;
+    routes.route[1]=layout.route[1]=f.flip[1].policyRoute;
+    clock+=1500;
+    const auto retry=submit();
+    assert(retry>start && !refresh.Ready(start,11,4,routes,authority,clock));
+    assert(desktop.PrepareInert(layout,proof));
+    assert(refresh.Consume(retry,11,4,routes,authority,readClock,checkFronts,attach));
+    assert(!refresh.Consume(retry,11,4,routes,authority,readClock,checkFronts,attach));
     assert(!f.privacy.TryStamp(before) && !f.privacy.CanExport(before));
+    const uint64_t attachedAt=clock;
     const auto key=[&](InputEventType type,uint8_t scan,uint64_t seq,InputOrigin origin=InputOrigin::LocalDevice) {
         InputEvent event{};
         event.type=type;
         event.scanCode=scan;
         event.origin=origin;
         event.sequence=seq;
-        return desktop.SeatKey(event,origin==InputOrigin::LocalDevice,101);
+        return desktop.SeatKey(event,origin==InputOrigin::LocalDevice,attachedAt+1);
     };
     const auto present=[&](unsigned head,uint32_t tick,bool opaque) {
         auto* raster=desktop.Present(head);
@@ -194,24 +238,24 @@ static void TestDesktop()
         assert(job && bool(job->layer_phys)==opaque && raster->NoteKick(1,tick));
         assert(raster->CompleteAndQueue(target,tick,1,true,11,f.flip[head]));
     };
-    desktop.Service(100,false);
+    desktop.Service(attachedAt,false);
     assert(!key(InputEventType::KeyPress,0x1c,19) && f.starts==0);
     present(0,31,true);
     present(1,32,true);
-    desktop.Service(100,false);
+    desktop.Service(attachedAt,false);
     assert(f.starts==0); // CE completion alone
     f.flip[0].latched=true;
-    desktop.Service(100,false);
+    desktop.Service(attachedAt,false);
     assert(!key(InputEventType::KeyPress,0x22,21));
     assert(key(InputEventType::KeyPress,0x1c,22)); // possible held repeat
     assert(key(InputEventType::KeyRelease,0x1c,23));
     assert(key(InputEventType::KeyPress,0x1c,24));
     assert(!key(InputEventType::KeyRelease,0x1c,25,InputOrigin::Synthetic) && f.starts==0);
     assert(key(InputEventType::KeyRelease,0x1c,26) && f.starts==1 && f.opens==1);
-    assert(!desktop.ApproveFromFencedWorker({f.token.prompt,f.token.lease+1},101));
-    assert(desktop.ApproveFromFencedWorker(f.token,101) && !f.fences);
-    assert(!desktop.ApproveFromFencedWorker(f.token,101));
-    desktop.Service(102,false);
+    assert(!desktop.ApproveFromFencedWorker({f.token.prompt,f.token.lease+1},attachedAt+1));
+    assert(desktop.ApproveFromFencedWorker(f.token,attachedAt+1) && !f.fences);
+    assert(!desktop.ApproveFromFencedWorker(f.token,attachedAt+1));
+    desktop.Service(attachedAt+2,false);
     assert(f.withdrawals==1 && !f.stops && !f.privacy.TryStamp(before));
     for(auto& flip:f.flip)flip.latched=false;
     present(0,33,false);
@@ -219,15 +263,33 @@ static void TestDesktop()
     for(auto& flip:f.flip)flip.latched=true;
     f.flip[1].connected=false;
     f.draining=false;
-    desktop.Service(103,false);
+    desktop.Service(attachedAt+3,false);
     assert(!f.stops && !desktop.Present(0) && desktop.Present(1) && !f.privacy.TryStamp(before));
-    assert(freed==3 && !desktop.Drained()); // only the first protected raster retired
+    assert(freed==5 && !desktop.Drained()); // only the first protected raster retired
     f.flip[1].connected=true;
-    desktop.Service(104,false);
+    desktop.Service(attachedAt+4,false);
     uint64_t after=0;
-    assert(freed==4 && f.stops==1 && !f.fences && desktop.Drained());
+    assert(freed==6 && f.stops==1 && !f.fences && desktop.Drained());
     assert(f.privacy.TryStamp(after) && after>before && !f.privacy.CanExport(before));
     assert(!key(InputEventType::KeyPress,0x1c,27)); // normal desktop key delivery restored
+
+    f.expectedEpoch=2;
+    clock=attachedAt+20;
+    authority.captureEpoch=after;
+    const auto failed=submit();
+    const auto again=desktop.PreAttachProof();
+    assert(desktop.PrepareInert(layout,again));
+    unsigned checks=0;
+    const auto failAfterSeal=[&](uint64_t now,uint64_t) {
+        return desktop.CommitInert(again,authority.captureEpoch,now,[](void* context) {
+            return ++*static_cast<unsigned*>(context)==1;
+        },&checks);
+    };
+    assert(!refresh.Consume(failed,11,4,routes,authority,readClock,checkFronts,failAfterSeal));
+    assert(checks==2 && desktop.Protected() && !desktop.OverlayAttached() && !desktop.Present(0));
+    desktop.AbortPrepared();
+    assert(freed==8 && !f.privacy.TryStamp(after));
+    assert(!refresh.Ready(failed,11,4,routes,authority,clock) && !desktop.PrepareInert(layout,again));
 }
 
 int main()

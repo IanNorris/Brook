@@ -351,7 +351,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display);
 int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket);
-bool CompositorConsumeNvNeutral(uint64_t owner,uint64_t display,uint64_t ticket);
+struct RtxPairingDesktopLayout;
+bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout);
 #endif
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);

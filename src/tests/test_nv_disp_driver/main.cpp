@@ -1323,10 +1323,11 @@ static void TestNeutralRefresh() {
     const brook::RtxNeutralRoutes routes{3,{left.policyRoute,right.policyRoute}};
     brook::RtxNeutralRefresh refresh;
     const uint64_t owner=41, display=32, source=23;
-    assert(!refresh.Begin(0,display,routes,100));
-    assert(!refresh.Begin(owner,display,{3,{1,0}},100));
-    const auto token=refresh.Begin(owner,display,routes,100);
-    assert(token && !refresh.Begin(owner,display,routes,99));
+    const brook::RtxNeutralAuthority authority{3,4};
+    assert(!refresh.Begin(0,display,routes,authority,100));
+    assert(!refresh.Begin(owner,display,{3,{1,0}},authority,100));
+    const auto token=refresh.Begin(owner,display,routes,authority,100);
+    assert(token && !refresh.Begin(owner,display,routes,authority,99));
     assert(!refresh.Request(owner+1,display,101) && !refresh.Request(owner,display+1,101));
     assert(refresh.Request(owner,display,101)==token);
     assert(!refresh.Submit(owner,display,token,0,routes,true,102));
@@ -1346,35 +1347,40 @@ static void TestNeutralRefresh() {
     assert(right.PresentNeutral(r,rightFrame,owner,true)==0);
 
     bool rightConnected=true;
-    const auto fronts=[&](const brook::RtxNeutralFrame (&frames)[2],uint32_t heads) {
+    unsigned attachments=0;
+    const auto fronts=[&](const brook::RtxNeutralFrame (&frames)[2],uint32_t heads,auto& commit) {
         return heads==3 && left.NeutralOnFront(frames[0],owner,true) &&
-            right.NeutralOnFront(frames[1],owner,rightConnected);
+            right.NeutralOnFront(frames[1],owner,rightConnected) && commit();
     };
-    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{103}; },fronts)); // still copying
+    const auto attach=[&](uint64_t,uint64_t) { ++attachments;return true; };
+    assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{103}; },fronts,attach)); // still copying
     refresh.Complete(3,104);
-    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{105}; },fronts)); // arm alone
+    assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{105}; },fronts,attach)); // arm alone
     ++g.c.loadvManual[0];
     assert(left.Poll()==FlipState::Idle);
-    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{106}; },fronts)); // only one head loaded
+    assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{106}; },fronts,attach)); // only one head loaded
     ++g.c.loadvManual[1];
     assert(right.Poll()==FlipState::Idle);
     auto wrongBo=leftFrame;
     ++wrongBo.source;
     assert(!left.NeutralOnFront(wrongBo,owner,true));
-    assert(!refresh.Consume(token,owner,display+1,routes,[] { return uint64_t{107}; },fronts));
-    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{1600}; },fronts));
+    assert(!refresh.Consume(token,owner,display+1,routes,authority,[] { return uint64_t{107}; },fronts,attach));
+    assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{1600}; },fronts,attach));
     uint64_t slow=1599;
-    assert(!refresh.Consume(token,owner,display,routes,[&] { return slow++; },fronts));
+    assert(!refresh.Consume(token,owner,display,routes,authority,[&] { return slow++; },fronts,attach));
     rightConnected=false;
-    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{108}; },fronts));
+    assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{108}; },fronts,attach));
     rightConnected=true;
-    assert(refresh.Consume(token,owner,display,routes,[] { return uint64_t{109}; },fronts));
-    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{110}; },fronts));
-    auto orphan=refresh.Begin(owner,display,routes,111);
+    assert(!refresh.Consume(token,owner,display,routes,{authority.service+1,authority.captureEpoch},
+                            [] { return uint64_t{109}; },fronts,attach));
+    assert(refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{109}; },fronts,attach));
+    assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{110}; },fronts,attach));
+    auto orphan=refresh.Begin(owner,display,routes,authority,111);
     assert(orphan>token && !refresh.Submit(owner,display,token,source,routes,true,112));
     assert(refresh.Submit(owner,display,orphan,source,routes,true,112));
     refresh.Complete(1,113);
-    assert(!refresh.Consume(orphan,owner,display,routes,[] { return uint64_t{114}; },fronts));
+    assert(!refresh.Consume(orphan,owner,display,routes,authority,[] { return uint64_t{114}; },fronts,attach));
+    assert(attachments==1);
     right.InvalidatePolicyRoute();
     assert(!right.NeutralOnFront(rightFrame,owner,true));
     ++g.c.loadvManual[0];
