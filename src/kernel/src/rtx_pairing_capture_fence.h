@@ -65,4 +65,28 @@ public:
     }
 };
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+inline RtxPairingCaptureFence g_rtxPairingCaptureFence;
+#endif
+
+inline bool RtxPairingCaptureTryStamp(uint64_t& epoch)
+{
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    return g_rtxPairingCaptureFence.TryStamp(epoch);
+#else
+    epoch = 0;
+    return true;
+#endif
+}
+
+inline bool RtxPairingCaptureCanExport(uint64_t epoch)
+{
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    return g_rtxPairingCaptureFence.CanExport(epoch);
+#else
+    (void)epoch;
+    return true;
+#endif
+}
+
 } // namespace brook

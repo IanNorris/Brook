@@ -57,6 +57,7 @@
 #include "platform_power.h"
 #include "string.h"
 #include "compositor.h"
+#include "rtx_pairing_capture_fence.h"
 #include "display.h"
 #include "display_output.h"
 #include "vfs.h"
@@ -2328,7 +2329,9 @@ bool ReadGlassSlotLocked(NvAuxLock* lock, bool unlock, uint32_t* pixels, uint32_
 
 NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,uint32_t* pixels,bool exactHead)
 {
-    if(head>=NvGlassHeads)return NvGlassCaptureResult::Missing;
+    uint64_t pairingEpoch=0;
+    if(head>=NvGlassHeads || !RtxPairingCaptureTryStamp(pairingEpoch))
+        return NvGlassCaptureResult::Missing;
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock))return NvGlassCaptureResult::Busy;
     const auto result=[&]{
@@ -2405,12 +2408,14 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
         return NvGlassCaptureResult::Ready;
     }();
     NvAuxRelease(lock);
-    return result;
+    return RtxPairingCaptureCanExport(pairingEpoch)?result:NvGlassCaptureResult::Missing;
 }
 
 bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t height,uint32_t stride,uint64_t* epoch){
     if(!epoch || !width || !height || head>=NvGlassHeads || (pixels && stride<width))return false;
     *epoch=0;
+    uint64_t pairingEpoch=0;
+    if (!RtxPairingCaptureTryStamp(pairingEpoch)) return false;
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock))return false;
     const bool copied=[&]{
@@ -2445,6 +2450,10 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
         return ok;
     }();
     NvAuxRelease(lock);
+    if (!RtxPairingCaptureCanExport(pairingEpoch)) {
+        *epoch=0;
+        return false;
+    }
     return copied;
 }
 

@@ -16,6 +16,7 @@
 #include "desktop_pointer_route.h"
 #include "global_shortcuts.h"
 #include "compositor.h"
+#include "rtx_pairing_capture_fence.h"
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 #include "nv_disp_live.h"
 #include "boot_features.h"
@@ -518,6 +519,7 @@ static uint64_t g_nvCaptureNeedsCompositeUntil;
 static uint32_t g_debugFrameWindowId;
 static uint64_t g_debugFrameWindowIncarnation;
 static uint64_t g_debugFrameProtectionEpoch;
+static uint64_t g_debugFramePairingEpoch;
 static uint64_t g_captureSceneRevision=1;
 static uint64_t g_debugFrameSessionEpoch;
 static bool g_debugFrameOverlay=false;
@@ -553,7 +555,8 @@ static constexpr uint64_t DEBUG_FRAME_LEASE_MS=30000;
 static void ExpireDebugFrameLocked()
 {
     if (g_debugFrame.token && (ApicTickCount()>=g_debugFrameDeadline ||
-        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()))
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
+        !RtxPairingCaptureCanExport(g_debugFramePairingEpoch)))
         g_debugFrame={};
 }
 
@@ -564,6 +567,9 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     ExpireDebugFrameLocked();
     if (g_debugFrame.token || g_debugFrameWindowFill) {
         DebugFrameSnapshot busy{};busy.state=DebugFrameState::Busy;return busy;
+    }
+    if (!RtxPairingCaptureTryStamp(g_debugFramePairingEpoch)) {
+        DebugFrameSnapshot denied{};denied.state=DebugFrameState::Failed;return denied;
     }
     // Never recycle a token within this boot, including wraparound.
     if (g_debugFrameNextToken==0xffffffffU) {
@@ -640,6 +646,10 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
         CompositorMutexGuard guard(&g_debugFrameLock);
         ExpireDebugFrameLocked();
         if (g_debugFrame.token || g_debugFrameWindowFill) {failed.state=DebugFrameState::Busy;return failed;}
+        if (!RtxPairingCaptureTryStamp(g_debugFramePairingEpoch)) {
+            if(error)*error=-13;
+            return failed;
+        }
         if (g_debugFrameNextToken==0xffffffffU || !EnsureDebugFrameBufferLocked(uint64_t(width)*height*4)) {
             if(error)*error=-12;return failed;
         }
@@ -660,6 +670,11 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
     CompositorMutexGuard guard(&g_debugFrameLock);
     g_debugFrameWindowFill=false;
     if(g_debugFrame.token!=token || g_debugFrameOwner!=owner){if(error)*error=-116;return failed;}
+    if (!RtxPairingCaptureCanExport(g_debugFramePairingEpoch)) {
+        g_debugFrame={};
+        if(error)*error=-13;
+        return failed;
+    }
     if(result){g_debugFrame={};if(error)*error=result;return failed;}
     g_debugFrame.width=width;g_debugFrame.height=height;g_debugFrame.stride=width;
     g_debugFrame.address=g_debugFrameBuffer.raw();g_debugFrame.tick=ApicTickCount();
@@ -758,6 +773,7 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     if(!destination || bytes>65536 || offset>length || bytes>length-offset)return -22;
     if(bytes)memcpy(destination,reinterpret_cast<const uint8_t*>(g_debugFrame.address)+offset,bytes);
     if (g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
+        !RtxPairingCaptureCanExport(g_debugFramePairingEpoch) ||
         (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
         if (bytes) memset(destination, 0, bytes);
         return -13;

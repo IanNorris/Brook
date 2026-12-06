@@ -37,7 +37,7 @@ struct SnipRuntime {
     SnipKind kind = SnipKind::Overlay;
     DesktopRect requestRect{};
     uint32_t requestWindow = 0;
-    uint64_t freezeStart = 0;
+    uint64_t freezeStart = 0, pairingEpoch = 0;
     uint32_t freezeToken = 0;
     uint32_t* frozen = nullptr;
     uint64_t frozenPages = 0;
@@ -138,6 +138,11 @@ void SnipClose() {
 // Hands the frozen frame and the crop to the worker; the frame then belongs to it.
 void SnipSubmitCapture(const DesktopRect& requested) {
     const DesktopRect rect = SnipIntersect(requested, {0, 0, int(g_snip.frozenW), int(g_snip.frozenH)});
+    if (!RtxPairingCaptureCanExport(g_snip.pairingEpoch)) {
+        SnipToastShow(false, "Screenshot not saved", "Capture unavailable", nullptr);
+        SnipFreeFrozen();
+        return;
+    }
     if (!g_snip.frozen || SnipRectEmpty(rect)) {
         SnipToastShow(false, "Screenshot not saved", "Nothing to capture", nullptr);
         SnipFreeFrozen();
@@ -289,6 +294,10 @@ void SnipFreezeFailed(const char* why) {
 
 // Freezing: request a capture of the next presented frame, then copy it.
 void SnipPollFreeze(uint64_t now) {
+    if (!RtxPairingCaptureCanExport(g_snip.pairingEpoch)) {
+        SnipFreezeFailed("Capture unavailable");
+        return;
+    }
     if (g_snip.frozen && g_snip.headsPending) {
         SnipReadHeads(now);
         return;
@@ -386,6 +395,10 @@ void SnipReadHeads(uint64_t now) {
 
 // The frozen desktop is complete: open the overlay or save.
 void SnipFrozenReady(uint64_t now) {
+    if (!RtxPairingCaptureCanExport(g_snip.pairingEpoch)) {
+        SnipFreezeFailed("Capture unavailable");
+        return;
+    }
     SnipRunTestFile();
     switch (g_snip.kind) {
     case SnipKind::Overlay: SnipOpenOverlay(); return;
@@ -413,7 +426,8 @@ void SnipFrozenReady(uint64_t now) {
 }
 
 void SnipBegin(SnipKind kind, DesktopRect rect = {}, uint32_t window = 0) {
-    if (g_snip.phase != SnipPhase::Off || !WmIsActive() || SessionLocked() || !g_backBuffer) return;
+    if (g_snip.phase != SnipPhase::Off || !WmIsActive() || SessionLocked() || !g_backBuffer ||
+        !RtxPairingCaptureTryStamp(g_snip.pairingEpoch)) return;
     g_snip.kind = kind;
     g_snip.requestRect = rect;
     g_snip.requestWindow = window;

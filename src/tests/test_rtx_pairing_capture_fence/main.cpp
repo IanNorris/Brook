@@ -38,4 +38,14 @@ int main()
     assert(head1 && barrier.Dismiss(head1));
     assert(!barrier.RetireHead(head1,0) && !barrier.CanExport(head1));
     assert(barrier.RetireHead(head1,1) && barrier.CanExport(head1));
+
+    using namespace brook;
+    assert(RtxPairingCaptureTryStamp(initial) && RtxPairingCaptureCanExport(initial));
+    const uint64_t protectedCapture = g_rtxPairingCaptureFence.Begin(3);
+    assert(protectedCapture && !RtxPairingCaptureCanExport(initial));
+    assert(g_rtxPairingCaptureFence.Dismiss(protectedCapture) && !RtxPairingCaptureTryStamp(fresh));
+    assert(g_rtxPairingCaptureFence.RetireHead(protectedCapture,1) && !RtxPairingCaptureTryStamp(fresh));
+    assert(g_rtxPairingCaptureFence.RetireHead(protectedCapture,0));
+    assert(RtxPairingCaptureTryStamp(fresh) && fresh == protectedCapture);
+    assert(!RtxPairingCaptureCanExport(initial) && RtxPairingCaptureCanExport(fresh));
 }
