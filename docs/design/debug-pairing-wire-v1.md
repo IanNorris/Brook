@@ -115,3 +115,34 @@ Cross-language public inputs and expected protocol frames are in
 `scripts/debug_pairing_wire_fixture.py --openssl <pinned openssl>`. The
 fixture's injected SPAKE output tests the byte transcript and is separate
 from the provider agreement vectors.
+
+## Persistent identity on bridge v3 suite 2
+
+After successful pairing, pin the full SHA-256 of the received Ed25519
+public key. Every managed operation, including status, Command, Update,
+Bulk and Store, requires suite 2 and verifies this pin. Any unimplemented
+endpoint refuses paired use. Never probe or retry suite 1 on a paired route.
+
+| Bytes | Definition |
+| --- | --- |
+| Client hello (144) | Existing v3 client hello, byte 9 set to 2 |
+| Server prefix (96) | Existing v3 server hello, little-endian uint64 at offset 8 set to 2 |
+| Server extension (96) | Bytes 96–127 raw device public key, bytes 128–191 Ed25519 signature |
+| Operator proof (64) | Ed25519 signature, after verifying the full server hello |
+
+The device proof signs the exact concatenation of ASCII
+`Brook bridge v3 device v1` (no NUL), all 144 client bytes and server bytes
+0–127, inclusive. Verify proof and the pinned full fingerprint before
+sending the operator proof. Reuse ASCII `Brook bridge v3 operator proof`
+with the entire 144-byte client and 192-byte server messages as input to
+the operator signature. Compute the existing record transcript and HKDF
+using SHA256(client 144 || server 192 || operator proof 64). All encryption
+parameters and record types remain the same. Suite 1 legacy transcripts
+retain the exact 96-byte server message and existing behavior.
+
+The device proof authenticates the boot ID within the server message.
+It does not authorize a request addressed to a different boot. A client
+may use a proved current boot ID for a separate intentional operation, but
+must never send the old operation or its proof on the mismatched session.
+A reconnect uses a fresh client hello and checks the device proof again.
+The guest sends no READY and dispatches nothing for the mismatched boot.
