@@ -5,15 +5,38 @@
 
 namespace brook {
 
+enum class RtxPairingAction : uint8_t { Confirm=1, Decline=2 };
+
+// Issued only by the native modal after its action-specific hit test or
+// release-latched keyboard activation. Raw seat input is not an action.
+struct RtxPairingActionReceipt {
+    RtxPairingAction action;
+    uint64_t prompt;
+    InputEvent input;
+    bool localSeat;
+};
+
+// The private listener binds this to the authenticated worker attempt when
+// opened. A lease number by itself is not a candidate receipt.
+struct RtxPairingCandidateToken {
+    uint64_t prompt=0, lease=0;
+    bool operator==(const RtxPairingCandidateToken& other) const {
+        return prompt && lease && prompt==other.prompt && lease==other.lease;
+    }
+};
+
 // Owned and called serially by the private desktop controller. The callbacks
-// read real compositor/service state and never carry a code or a public
-// bridge operation. A failed acquire/start owns no partial result.
+// read real compositor/service state without re-entering the controller.
+// Callbacks never carry a code or a public bridge operation. A failed guard
+// or start leaves no partial resource owned by that callback.
 struct RtxPairingControllerOps {
     void* context=nullptr;
     RtxPairingReadStartupProof read=nullptr;
     uint64_t (*guard)(void*,const RtxPairingStartupProof&)=nullptr;
     bool (*start)(void*,const RtxPairingStartupProof&,uint64_t)=nullptr;
-    bool (*open)(void*,uint64_t,uint64_t)=nullptr;
+    // Prepare a candidate channel. No callback may authorize enrollment.
+    // The listener must enforce the cutoff when it dispatches an attempt.
+    bool (*open)(void*,RtxPairingCandidateToken,uint64_t)=nullptr;
     void (*fence)(void*,uint64_t)=nullptr; // immediately refuses any new candidate dispatch
     bool (*hide)(void*,uint64_t)=nullptr;
     bool (*withdraw)(void*,uint64_t)=nullptr;
@@ -23,7 +46,7 @@ struct RtxPairingControllerOps {
 
 class RtxPairingController {
 public:
-    enum class Phase : uint8_t { Idle, Prompt, Active, Hiding, Withdrawing, Retiring, Stopping };
+    enum class Phase : uint8_t { Idle, Prompt, Starting, Active, Hiding, Withdrawing, Retiring, Stopping };
 
     explicit RtxPairingController(RtxPairingControllerOps ops={},bool optedIn=false)
         : ops_(ops), optedIn_(optedIn) {}
@@ -31,12 +54,12 @@ public:
     RtxPairingController& operator=(const RtxPairingController&)=delete;
 
     // Notification from the compositor after the request's local prompt is
-    // actually visible. A Settings request only asks to display that prompt.
-    bool PromptShown(uint64_t visibleSequence,uint64_t now);
-    bool Confirm(const InputEvent& event,bool localSeat,uint64_t now);
-    bool Decline(const InputEvent& event,bool localSeat,uint64_t now);
-    // Only an independently authenticated worker result can take this path.
-    bool VerifiedCandidate(uint64_t guardedGeneration,uint64_t now);
+    // actually visible in an acknowledged presentation, with the input
+    // cutoff sampled there. Layout, paint or a Settings request is insufficient.
+    uint64_t PromptShown(uint64_t visibleSequence,uint64_t now);
+    bool Apply(const RtxPairingActionReceipt& receipt,uint64_t now);
+    // Only an independently authenticated worker attempt can take this path.
+    bool VerifiedCandidate(RtxPairingCandidateToken token,uint64_t now);
     void Abort(); // trusted local lock, shutdown or protected display failure
     void Service(uint64_t now);
     Phase State() const { return phase_; }
@@ -45,6 +68,8 @@ private:
     bool CompleteOps() const;
     bool CurrentProof() const;
     bool Physical(const InputEvent&,bool localSeat) const;
+    bool Confirm(const InputEvent&,uint64_t now);
+    bool Decline(uint64_t now);
     bool CurrentTime(uint64_t now) const;
     void Clear();
 
@@ -52,6 +77,7 @@ private:
     bool optedIn_=false;
     Phase phase_=Phase::Idle;
     RtxPairingStartupProof proof_{};
+    uint64_t nextPrompt_=0, prompt_=0;
     uint64_t pressAfter_=0, lastTime_=0, deadline_=0, guarded_=0;
     bool worker_=false;
 };

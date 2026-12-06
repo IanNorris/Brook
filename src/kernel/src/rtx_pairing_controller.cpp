@@ -31,27 +31,40 @@ void RtxPairingController::Clear()
 {
     phase_=Phase::Idle;
     proof_={};
-    pressAfter_=lastTime_=deadline_=guarded_=0;
+    prompt_=pressAfter_=lastTime_=deadline_=guarded_=0;
     worker_=false;
 }
 
-bool RtxPairingController::PromptShown(uint64_t visibleSequence,uint64_t now)
+uint64_t RtxPairingController::PromptShown(uint64_t visibleSequence,uint64_t now)
 {
     if(!optedIn_ || phase_!=Phase::Idle || !CompleteOps() ||
-       now>debug_pairing::MaxMonotonicValue-PromptLifetimeMs)return false;
+       nextPrompt_==debug_pairing::MaxMonotonicValue ||
+       now>debug_pairing::MaxMonotonicValue-PromptLifetimeMs)return 0;
     const auto proof=ops_.read(ops_.context);
-    if(!proof.Valid())return false;
+    if(!proof.Valid())return 0;
     proof_=proof;
+    prompt_=++nextPrompt_;
     pressAfter_=visibleSequence;
     lastTime_=now;
     deadline_=now+PromptLifetimeMs;
     phase_=Phase::Prompt;
-    return true;
+    return prompt_;
 }
 
-bool RtxPairingController::Confirm(const InputEvent& event,bool localSeat,uint64_t now)
+bool RtxPairingController::Apply(const RtxPairingActionReceipt& receipt,uint64_t now)
 {
-    if(phase_!=Phase::Prompt || !Physical(event,localSeat))return false;
+    if(!receipt.prompt || receipt.prompt!=prompt_ || !Physical(receipt.input,receipt.localSeat))
+        return false;
+    switch(receipt.action) {
+    case RtxPairingAction::Confirm: return Confirm(receipt.input,now);
+    case RtxPairingAction::Decline: return Decline(now);
+    }
+    return false;
+}
+
+bool RtxPairingController::Confirm(const InputEvent& event,uint64_t now)
+{
+    if(phase_!=Phase::Prompt)return false;
     if(!CurrentTime(now) || !CurrentProof() || now>debug_pairing::MaxMonotonicValue-debug_pairing::CodeLifetimeMs) {
         Clear();
         return false;
@@ -63,23 +76,24 @@ bool RtxPairingController::Confirm(const InputEvent& event,bool localSeat,uint64
         Clear();
         return false;
     }
-    phase_=Phase::Active;
+    phase_=Phase::Starting;
     deadline_=now+debug_pairing::CodeLifetimeMs;
     if(!CurrentProof() || !ops_.start(ops_.context,proof_,guarded_)) {
         Abort();
         return false;
     }
     worker_=true;
-    if(!CurrentProof() || !ops_.open(ops_.context,guarded_,deadline_)) {
+    if(!CurrentProof() || !ops_.open(ops_.context,{prompt_,guarded_},deadline_) || !CurrentProof()) {
         Abort();
         return false;
     }
+    phase_=Phase::Active;
     return true;
 }
 
-bool RtxPairingController::Decline(const InputEvent& event,bool localSeat,uint64_t now)
+bool RtxPairingController::Decline(uint64_t now)
 {
-    if((phase_!=Phase::Prompt && phase_!=Phase::Active) || !Physical(event,localSeat))return false;
+    if(phase_!=Phase::Prompt && phase_!=Phase::Active)return false;
     if(!CurrentTime(now) || !CurrentProof()) {
         Abort();
         return false;
@@ -88,9 +102,9 @@ bool RtxPairingController::Decline(const InputEvent& event,bool localSeat,uint64
     return true;
 }
 
-bool RtxPairingController::VerifiedCandidate(uint64_t guardedGeneration,uint64_t now)
+bool RtxPairingController::VerifiedCandidate(RtxPairingCandidateToken token,uint64_t now)
 {
-    if(phase_!=Phase::Active || guardedGeneration!=guarded_)return false;
+    if(phase_!=Phase::Active || !(token==RtxPairingCandidateToken{prompt_,guarded_}))return false;
     if(!CurrentTime(now) || !CurrentProof()) {
         Abort();
         return false;
@@ -104,7 +118,7 @@ bool RtxPairingController::VerifiedCandidate(uint64_t guardedGeneration,uint64_t
 void RtxPairingController::Abort()
 {
     if(phase_==Phase::Prompt)Clear();
-    else if(phase_==Phase::Active) {
+    else if(phase_==Phase::Starting || phase_==Phase::Active) {
         phase_=Phase::Hiding;
         ops_.fence(ops_.context,guarded_);
     }

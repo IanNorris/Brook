@@ -13,10 +13,21 @@ struct Fixture {
     bool ready=true, storage=true, service=true, guardOkay=true, openOkay=true;
     bool hideReady=true, withdrawReady=true, retireReady=true, stopReady=true;
     bool guarded=false, worker=false, candidate=false, fenced=false;
-    uint64_t deadline=0;
+    bool changeDuringGuard=false, changeDuringStart=false, changeDuringOpen=false;
+    uint64_t deadline=0, prompt=0;
+    RtxPairingCandidateToken candidateToken{};
     std::string trace;
 
     static Fixture& Get(void* ptr) { return *static_cast<Fixture*>(ptr); }
+    uint64_t Show(RtxPairingController& controller,uint64_t sequence,uint64_t now) {
+        const auto shown=controller.PromptShown(sequence,now);
+        if(shown)prompt=shown;
+        return shown;
+    }
+    bool Apply(RtxPairingController& controller,RtxPairingAction action,const InputEvent& input,
+               bool localSeat,uint64_t now) {
+        return controller.Apply({action,prompt,input,localSeat},now);
+    }
     RtxPairingControllerOps Ops() {
         return {this,
             [](void* p) { auto& f=Get(p); return f.ready?f.proof:RtxPairingStartupProof{}; },
@@ -26,6 +37,8 @@ struct Fixture {
                 f.trace+='G';
                 if(!f.guardOkay)return 0;
                 f.guarded=true;
+                f.fenced=false;
+                if(f.changeDuringGuard)++f.proof.privacyGeneration;
                 return Guard;
             },
             [](void* p,const RtxPairingStartupProof& proof,uint64_t guard) {
@@ -33,14 +46,17 @@ struct Fixture {
                 assert(f.guarded && !f.worker && guard==Guard && proof==f.proof);
                 f.trace+='S';
                 f.worker=f.service && f.storage;
+                if(f.changeDuringStart)++f.proof.serviceGeneration;
                 return f.worker;
             },
-            [](void* p,uint64_t guard,uint64_t deadline) {
+            [](void* p,RtxPairingCandidateToken token,uint64_t deadline) {
                 auto& f=Get(p);
-                assert(f.guarded && f.worker && !f.candidate && guard==Guard);
+                assert(f.guarded && f.worker && !f.candidate && token.prompt==f.prompt && token.lease==Guard);
                 f.trace+='O';
                 f.deadline=deadline;
+                f.candidateToken=token;
                 f.candidate=f.openOkay;
+                if(f.changeDuringOpen)++f.proof.displayGeneration;
                 return f.candidate;
             },
             [](void* p,uint64_t guard) {
@@ -100,30 +116,30 @@ int main()
     assert(!defaultOff.PromptShown(4,Fixture::Begin) && f.trace.empty());
     RtxPairingController controller(f.Ops(),true);
     f.ready=false;
-    assert(!controller.PromptShown(4,Fixture::Begin));
+    assert(!f.Show(controller,4,Fixture::Begin));
     f.ready=true;
-    assert(controller.PromptShown(4,Fixture::Begin) && controller.State()==Phase::Prompt);
-    assert(!controller.Confirm(Press(4),true,Fixture::Begin));
-    assert(!controller.Confirm(Press(7,InputOrigin::Synthetic),true,Fixture::Begin));
-    assert(!controller.Confirm(Press(7),false,Fixture::Begin));
+    assert(f.Show(controller,4,Fixture::Begin) && controller.State()==Phase::Prompt);
+    assert(!f.Apply(controller,RtxPairingAction::Confirm,Press(4),true,Fixture::Begin));
+    assert(!f.Apply(controller,RtxPairingAction::Confirm,Press(7,InputOrigin::Synthetic),true,Fixture::Begin));
+    assert(!f.Apply(controller,RtxPairingAction::Confirm,Press(7),false,Fixture::Begin));
     auto release=Press(7);
     release.type=InputEventType::KeyRelease;
-    assert(!controller.Confirm(release,true,Fixture::Begin));
-    assert(f.trace.empty() && controller.Decline(Press(8),true,Fixture::Begin));
+    assert(!f.Apply(controller,RtxPairingAction::Confirm,release,true,Fixture::Begin));
+    assert(f.trace.empty() && f.Apply(controller,RtxPairingAction::Decline,Press(8),true,Fixture::Begin));
     assert(controller.State()==Phase::Idle && f.trace.empty());
-    assert(controller.PromptShown(8,Fixture::Begin));
+    assert(f.Show(controller,8,Fixture::Begin));
     ++f.proof.privacyGeneration;
-    assert(!controller.Confirm(Press(9),true,Fixture::Begin) && f.trace.empty());
+    assert(!f.Apply(controller,RtxPairingAction::Confirm,Press(9),true,Fixture::Begin) && f.trace.empty());
     assert(controller.State()==Phase::Idle);
 
-    assert(controller.PromptShown(20,Fixture::Begin));
+    assert(f.Show(controller,20,Fixture::Begin));
     const auto confirmed=Fixture::Begin+1;
-    assert(controller.Confirm(Press(21),true,confirmed) && controller.State()==Phase::Active);
+    assert(f.Apply(controller,RtxPairingAction::Confirm,Press(21),true,confirmed) && controller.State()==Phase::Active);
     assert(f.trace=="GSO" && f.deadline==confirmed+debug_pairing::CodeLifetimeMs);
-    assert(!controller.VerifiedCandidate(Fixture::Guard+1,confirmed));
-    assert(!controller.Decline(Press(23,InputOrigin::Synthetic),true,confirmed));
-    assert(controller.VerifiedCandidate(Fixture::Guard,confirmed));
-    assert(!controller.VerifiedCandidate(Fixture::Guard,confirmed) && f.trace=="GSOF");
+    assert(!controller.VerifiedCandidate({f.prompt,Fixture::Guard+1},confirmed));
+    assert(!f.Apply(controller,RtxPairingAction::Decline,Press(23,InputOrigin::Synthetic),true,confirmed));
+    assert(controller.VerifiedCandidate(f.candidateToken,confirmed));
+    assert(!controller.VerifiedCandidate(f.candidateToken,confirmed) && f.trace=="GSOF");
     f.hideReady=false;
     controller.Service(confirmed);
     assert(f.trace=="GSOFH" && controller.State()==Phase::Hiding && f.worker);
@@ -135,7 +151,7 @@ int main()
     f.retireReady=false;
     controller.Service(confirmed);
     assert(f.trace=="GSOFHHWWR" && controller.State()==Phase::Retiring && f.worker);
-    assert(!controller.PromptShown(25,confirmed));
+    assert(!f.Show(controller,25,confirmed));
     f.retireReady=true;
     f.stopReady=false;
     controller.Service(confirmed);
@@ -146,54 +162,104 @@ int main()
 
     Fixture fail;
     RtxPairingController denied(fail.Ops(),true);
-    assert(denied.PromptShown(1,200));
+    assert(fail.Show(denied,1,200));
     fail.storage=false;
-    assert(!denied.Confirm(Press(2),true,201));
+    assert(!fail.Apply(denied,RtxPairingAction::Confirm,Press(2),true,201));
     denied.Service(201);
     assert(fail.trace=="GSFHR" && denied.State()==Phase::Idle && !fail.worker);
     Fixture failedOpen;
     failedOpen.openOkay=false;
     RtxPairingController incomplete(failedOpen.Ops(),true);
-    assert(incomplete.PromptShown(1,200));
-    assert(!incomplete.Confirm(Press(2),true,201));
+    assert(failedOpen.Show(incomplete,1,200));
+    assert(!failedOpen.Apply(incomplete,RtxPairingAction::Confirm,Press(2),true,201));
     incomplete.Service(201);
     assert(failedOpen.trace=="GSOFHWRT" && incomplete.State()==Phase::Idle);
 
     Fixture deniedGuard;
     deniedGuard.guardOkay=false;
     RtxPairingController noGuard(deniedGuard.Ops(),true);
-    assert(noGuard.PromptShown(1,200) && !noGuard.Confirm(Press(2),true,201));
+    assert(deniedGuard.Show(noGuard,1,200) && !deniedGuard.Apply(noGuard,RtxPairingAction::Confirm,Press(2),true,201));
     assert(deniedGuard.trace=="G" && noGuard.State()==Phase::Idle && !deniedGuard.worker);
 
     Fixture localCancel;
     RtxPairingController declining(localCancel.Ops(),true);
-    assert(declining.PromptShown(1,200) && declining.Confirm(Press(2),true,201));
-    assert(!declining.Decline(Press(2),true,201));
-    assert(declining.Decline(Press(3),true,201));
-    assert(!declining.VerifiedCandidate(Fixture::Guard,201) && localCancel.trace=="GSOF");
+    assert(localCancel.Show(declining,1,200) && localCancel.Apply(declining,RtxPairingAction::Confirm,Press(2),true,201));
+    assert(!localCancel.Apply(declining,RtxPairingAction::Decline,Press(2),true,201));
+    assert(localCancel.Apply(declining,RtxPairingAction::Decline,Press(3),true,201));
+    assert(!declining.VerifiedCandidate(localCancel.candidateToken,201) && localCancel.trace=="GSOF");
     declining.Service(201);
     assert(localCancel.trace=="GSOFHWRT" && declining.State()==Phase::Idle);
 
     Fixture revokedService;
     RtxPairingController revoked(revokedService.Ops(),true);
-    assert(revoked.PromptShown(1,200) && revoked.Confirm(Press(2),true,201));
+    assert(revokedService.Show(revoked,1,200) && revokedService.Apply(revoked,RtxPairingAction::Confirm,Press(2),true,201));
     ++revokedService.proof.serviceGeneration;
-    assert(!revoked.VerifiedCandidate(Fixture::Guard,202) && revokedService.trace=="GSOF");
+    assert(!revoked.VerifiedCandidate(revokedService.candidateToken,202) && revokedService.trace=="GSOF");
     revoked.Service(202);
     assert(revokedService.trace=="GSOFHWRT" && revoked.State()==Phase::Idle);
 
     Fixture expiry;
     RtxPairingController expiring(expiry.Ops(),true);
-    assert(expiring.PromptShown(12,100) && expiring.Confirm(Press(13),true,101));
+    assert(expiry.Show(expiring,12,100) && expiry.Apply(expiring,RtxPairingAction::Confirm,Press(13),true,101));
     expiring.Service(expiry.deadline-1);
     assert(expiring.State()==Phase::Active);
-    assert(!expiring.VerifiedCandidate(Fixture::Guard,expiry.deadline));
+    assert(!expiring.VerifiedCandidate(expiry.candidateToken,expiry.deadline));
     expiring.Service(expiry.deadline);
     assert(expiry.trace=="GSOFHWRT" && expiring.State()==Phase::Idle);
 
     Fixture reversed;
     RtxPairingController rollback(reversed.Ops(),true);
-    assert(rollback.PromptShown(12,200) && rollback.Confirm(Press(13),true,201));
+    assert(reversed.Show(rollback,12,200) && reversed.Apply(rollback,RtxPairingAction::Confirm,Press(13),true,201));
     rollback.Service(200);
     assert(reversed.trace=="GSOFHWRT" && rollback.State()==Phase::Idle);
+
+    Fixture startup;
+    RtxPairingController startupA(startup.Ops(),true);
+    startup.changeDuringGuard=true;
+    assert(startup.Show(startupA,9,200));
+    assert(!startup.Apply(startupA,RtxPairingAction::Confirm,Press(10),true,201));
+    assert(startup.trace=="GF" && startupA.State()==Phase::Hiding);
+    startupA.Service(201);
+    assert(startup.trace=="GFHR" && startupA.State()==Phase::Idle);
+
+    startup.changeDuringGuard=false;
+    startup.changeDuringStart=true;
+    startup.trace.clear();
+    assert(startup.Show(startupA,10,202));
+    assert(!startup.Apply(startupA,RtxPairingAction::Confirm,Press(11),true,203));
+    assert(startup.trace=="GSF" && startupA.State()==Phase::Hiding);
+    startupA.Service(203);
+    assert(startup.trace=="GSFHWRT" && startupA.State()==Phase::Idle);
+
+    startup.changeDuringStart=false;
+    startup.changeDuringOpen=true;
+    startup.trace.clear();
+    assert(startup.Show(startupA,11,204));
+    assert(!startup.Apply(startupA,RtxPairingAction::Confirm,Press(12),true,205));
+    assert(startup.trace=="GSOF" && startupA.State()==Phase::Hiding);
+    assert(!startupA.VerifiedCandidate(startup.candidateToken,205));
+    startupA.Service(205);
+    assert(startup.trace=="GSOFHWRT" && startupA.State()==Phase::Idle);
+
+    Fixture reuse;
+    RtxPairingController reissued(reuse.Ops(),true);
+    assert(!reissued.Apply({RtxPairingAction::Confirm,1,Press(6),true},100));
+    assert(reuse.trace.empty());
+    assert(reuse.Show(reissued,5,100));
+    assert(!reuse.Apply(reissued,RtxPairingAction{},Press(6),true,101));
+    assert(!reissued.Apply({RtxPairingAction::Confirm,0,Press(6),true},101));
+    assert(reuse.Apply(reissued,RtxPairingAction::Confirm,Press(6),true,101));
+    const auto stale=reuse.candidateToken;
+    assert(reuse.Apply(reissued,RtxPairingAction::Decline,Press(7),true,102));
+    reissued.Service(102);
+    assert(reissued.State()==Phase::Idle);
+    assert(reuse.Show(reissued,8,103) && reuse.prompt!=stale.prompt);
+    assert(!reissued.Apply({RtxPairingAction::Confirm,stale.prompt,Press(9),true},104));
+    assert(reuse.Apply(reissued,RtxPairingAction::Confirm,Press(9),true,104));
+    assert(stale.lease==reuse.candidateToken.lease);
+    assert(!reissued.VerifiedCandidate(stale,104) && reissued.State()==Phase::Active);
+    assert(reissued.VerifiedCandidate(reuse.candidateToken,104) && reissued.State()==Phase::Hiding);
+    reissued.Service(105);
+    assert(reissued.State()==Phase::Idle);
+
 }
