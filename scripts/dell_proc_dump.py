@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import sys
 import tempfile
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,7 @@ sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools/vm_bridge")]
 
 from hardware import Hardware
 from hardware_bulk_workflow import BulkRun
+from live_core_receipt import await_core_receipt, core_session_identity
 
 DEFAULT_KEY = Path("/data/Programming/Brook/shared/dell/hardware-update-key")
 
@@ -27,16 +29,30 @@ def capture(bridge, session, pid, output, key_file, port=1236, full=False):
     command = f"proc dump {pid} /data/.brook-transfer/{artifact_id}.bin"
     if full:
         command += " --full"
+    deadline = time.monotonic() + 300
     with bridge.session_lock(session) as guest:
-        result = bridge.guest(guest, command, timeout=300)
-    if result.get("error") or not result.get("bytes") or not result.get("threads"):
-        raise RuntimeError(f"{command} returned {result}")
+        identity = core_session_identity(guest)
+        initial = bridge.guest(guest, command, timeout=300)
+
+    def query_status(ticket, timeout):
+        with bridge.session_lock(session) as guest:
+            if core_session_identity(guest) != identity:
+                raise RuntimeError("Core capture session changed before ticket status")
+            return bridge.guest(guest, f"proc dump-status {ticket}", timeout=timeout)
+
+    result = await_core_receipt(initial, query_status, pid=pid,
+                                mode="full" if full else "standard", deadline=deadline)
+    if core_session_identity(bridge.load_session(session)) != identity:
+        raise RuntimeError("Core capture session changed before transfer")
     # Use a private transfer directory beside the output so the completed
     # artifact can be published without overwriting an existing local path.
     with tempfile.TemporaryDirectory(prefix=".brook-core-", dir=output.parent) as staging:
         receipt = BulkRun(bridge, Path(staging) / "transfer").execute(
             session, key_file, "getz", artifact_id=artifact_id, port=port
         )
+        if (receipt.get("guest_boot_id") != identity[0]
+                or core_session_identity(bridge.load_session(session)) != identity):
+            raise RuntimeError("Core transfer changed boot or attachment identity")
         artifact = Path(receipt["artifact_path"])
         if artifact.stat().st_size != result["bytes"]:
             raise RuntimeError("Core size differs from the guest's completion reply")

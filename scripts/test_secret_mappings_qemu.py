@@ -9,23 +9,24 @@ import subprocess
 import time
 from pathlib import Path
 
+from live_core_receipt import await_core_receipt
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def request_full_dump(port, pid, deadline):
+def request_core_command(port, command, deadline, timeout):
     while True:
         try:
-            connection = socket.create_connection(('127.0.0.1', port), timeout=1)
+            connection = socket.create_connection(('127.0.0.1', port), timeout=min(1, timeout))
             break
         except OSError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
-    # The established guest request is sent once. A lost reply is a test
-    # failure because the existing output path may already contain a core.
+    # Only reconnect before sending. An ambiguous submission must not repeat.
     with connection:
-        connection.settimeout(20)
-        connection.sendall(f'@1 proc dump {pid} /data/full.core --full\n'.encode())
+        connection.settimeout(timeout)
+        connection.sendall(f'@1 {command}\n'.encode())
         with connection.makefile('rb') as stream:
             records = []
             for _ in range(32):
@@ -38,7 +39,16 @@ def request_full_dump(port, pid, deadline):
                 raise RuntimeError('No end marker in the full-core reply')
     if len(records) != 1:
         raise RuntimeError(f'Unexpected full-core reply {records}')
-    reply = records[0]
+    return records[0]
+
+
+def request_full_dump(port, pid, deadline):
+    initial = request_core_command(port, f'proc dump {pid} /data/full.core --full', deadline, 20)
+
+    def query_status(ticket, timeout):
+        return request_core_command(port, f'proc dump-status {ticket}', deadline, timeout)
+
+    reply = await_core_receipt(initial, query_status, pid=pid, mode='full', deadline=deadline)
     if (reply.get('dropped_data_pages') != 0 or reply.get('excluded_secret_ranges') != 2 or
             reply.get('excluded_secret_pages') != 2 or not reply.get('bytes')):
         raise RuntimeError(f'Unexpected full-core result {reply}')

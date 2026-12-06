@@ -2,28 +2,49 @@
 
 Run `proc dump PID /data/name.core` over the normal debug channel. Either the
 thread-group leader or a live thread ID selects the group. The destination
-must be a new absolute path. The file is created with mode `0600`. For remote
-capture, use the existing boot-pinned hardware session and bulk transfer.
+must be a new absolute path. Admission pins the selected live address space
+and captures its incarnation before returning a ticket. A low-priority worker
+creates the file exclusively with mode `0600`. The selected process continues
+running while the worker writes.
+
+Use `proc dump-status TICKET` on the same authenticated boot to check
+completion. The most recent finished ticket retains its result while other
+work is queued. `proc dump-cancel TICKET` asks an active worker to stop at the
+next available boundary. It cannot interrupt blocked storage I/O. If a request
+was sent but its reply was lost, inspect the original output path rather than
+resubmitting. For remote capture, use the established boot-pinned hardware
+session and bulk transfer.
 
 ```sh
 python3 scripts/dell_proc_dump.py SESSION PID ./capture.core
 ```
 
-The helper uses the destination's parent directory for private staging, checks
-the downloaded length, and prints a GDB backtrace command. Install the
+The helper accepts an immediate completion from older guests. For a ticket it
+polls with separate boot- and attachment-pinned requests. It uses the
+destination's parent directory for private staging, checks the downloaded
+length, and prints a GDB backtrace command. Install the
 matching guest executable and libraries on the host, or use `--exe` to
 specify the matching executable. GDB's sysroot is `/` so absolute
 `/nix/store` names resolve to the corresponding host paths. The session needs
 the compressed bulk helper and its existing key. Cores on the guest remain
 under `/data/.brook-transfer` for retrieval and disposal.
 
-The reply includes threads, missing register samples, readable mappings,
-logical ELF bytes, holes in pages, and elapsed milliseconds. Both interfaces
+Terminal status includes threads, missing register samples, readable mappings,
+logical ELF bytes, holes in pages, excluded ranges and elapsed milliseconds. Both interfaces
 accept `--full` to include readable file pages and shared RAM that the
 default selection skips. Device mappings are excluded. The logical output
 limit is 1 GiB, matching the existing transfer limit. There are also bounds
 on ELF segments and recorded file paths. An I/O error can leave an incomplete
-file at the chosen path.
+file at the chosen path. Bulk transfer only starts after a complete receipt.
+The standard and full modes keep their existing writer semantics and can still
+contend for disk bandwidth despite running off the bridge listener.
+
+For process and mapping metadata only, use
+`proc dump-async PID INC /data/name.core` with the known process incarnation.
+It caps the notes-only file at 4 MiB and omits load pages, argument strings
+and auxiliary vector. The explicit `--pages` option captures at most 64 MiB
+with the standard page selection. Those two diagnostic modes have a
+cooperative 30-second deadline.
 
 This is a live snapshot. Threads can continue running during collection.
 Syscall entry saves the user register state, while timer and reschedule

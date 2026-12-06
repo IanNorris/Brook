@@ -6610,7 +6610,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  (levels: error warn info debug trace)\n"
             "\n"
             "Profiler:\n"
-            "  proc dump PID /path [--full] - write a live ELF core\n"
+            "  proc dump PID /path [--full] - queue a live ELF core and return its ticket\n"
             "  proc dump-async PID INC /path [--pages] - queue private core notes or capped pages\n"
             "  proc dump-status TICKET | dump-cancel TICKET - inspect or cancel a queued live core\n"
             "  proc autodump on|off|status - control managed crash dumps\n"
@@ -6716,28 +6716,43 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         }else reply.text("null");
         reply.text("}\n");reply.send();
     }
-    else if (StrStartsWith(cmd, "proc dump-async ")) {
-        const char* text = cmd + sizeof("proc dump-async ") - 1;
-        uint64_t pid = 0, incarnation = 0;
-        const auto usage = [] {
-            DebugChannelSend("{\"error\":\"usage: proc dump-async PID INC /absolute/path [--pages]\"}\n");
+    else if (StrStartsWith(cmd, "proc dump ") || StrStartsWith(cmd, "proc dump-async ")) {
+        const bool diagnostic = StrStartsWith(cmd, "proc dump-async ");
+        const char* text = cmd + (diagnostic ? sizeof("proc dump-async ") : sizeof("proc dump ")) - 1;
+        const auto usage = [diagnostic] {
+            DebugChannelSend(diagnostic
+                ? "{\"error\":\"usage: proc dump-async PID INC /absolute/path [--pages]\"}\n"
+                : "{\"error\":\"usage: proc dump PID /absolute/path [--full]\"}\n");
         };
-        if (!ParseCoreLiveDecimal(text, pid) || pid > 65535 || *text++ != ' ' ||
-            !ParseCoreLiveDecimal(text, incarnation) || *text++ != ' ') {
+        uint64_t pid = 0, incarnation = 0;
+        if (!ParseCoreLiveDecimal(text, pid) || pid > 65535 || *text != ' ') {
             usage();
             return;
+        }
+        while (*text == ' ') ++text;
+        if (diagnostic) {
+            if (!ParseCoreLiveDecimal(text, incarnation) || *text != ' ') {
+                usage();
+                return;
+            }
+            while (*text == ' ') ++text;
         }
         char path[1024];
         uint32_t length = 0;
         while (*text && *text != ' ' && length + 1 < sizeof(path)) path[length++] = *text++;
         path[length] = 0;
-        const bool pages = *text == ' ' && NetStrEq(text + 1, "--pages");
-        if (path[0] != '/' || !path[1] || (*text && !pages)) {
+        const bool pathOverflow = *text && *text != ' ';
+        while (*text == ' ') ++text;
+        const bool option = *text && NetStrEq(text, diagnostic ? "--pages" : "--full");
+        if (pathOverflow || path[0] != '/' || !path[1] || (*text && !option)) {
             usage();
             return;
         }
+        const auto mode = diagnostic
+            ? (option ? CoreLiveMode::CappedPages : CoreLiveMode::Notes)
+            : (option ? CoreLiveMode::Full : CoreLiveMode::Standard);
         uint32_t ticket = 0;
-        const int error = CoreLiveSubmit(uint16_t(pid), incarnation, path, !pages, ticket);
+        const int error = CoreLiveSubmit(uint16_t(pid), incarnation, path, mode, ticket);
         BridgeReply reply;
         if (error) {
             reply.text("{\"error\":\"core request refused\",");
@@ -6746,7 +6761,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             reply.text("{");
             reply.field("ticket", ticket);
             reply.text(",\"mode\":");
-            reply.quoted(pages ? "capped-pages" : "notes-only");
+            reply.quoted(CoreLiveModeName(mode));
         }
         reply.text("}\n");
         reply.send();
@@ -6765,72 +6780,9 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             DebugChannelSend("{\"error\":\"no matching live core ticket for this operation\"}\n");
             return;
         }
-        constexpr const char* states[] = {"idle", "capturing", "queued", "writing", "complete", "failed", "canceled"};
         BridgeReply reply;
-        reply.text("{");
-        reply.field("ticket", ticket);
-        reply.text(","); reply.field("pid", status.ticket.pid);
-        reply.text(","); reply.field("incarnation", status.ticket.incarnation);
-        reply.text(",\"state\":"); reply.quoted(states[static_cast<unsigned>(status.ticket.state)]);
-        reply.text(",\"mode\":"); reply.quoted(status.ticket.notesOnly ? "notes-only" : "capped-pages");
-        reply.text(","); reply.field("cancel_requested", status.ticket.cancel);
-        reply.text(","); reply.field("errno", uint64_t(-status.error));
-        reply.text(","); reply.field("bytes", status.bytes);
-        reply.text(","); reply.field("holes", status.holes);
-        reply.text(","); reply.field("dropped_data_pages", status.discarded.dataPages);
-        reply.text(","); reply.field("dropped_file_pages", status.discarded.filePages);
-        reply.text(","); reply.field("dropped_stack_heap_pages", status.discarded.stackHeapPages);
-        reply.text(","); reply.field("dropped_file_notes", status.discarded.fileNotes);
-        reply.text(","); reply.field("excluded_secret_pages", status.discarded.secretPages);
-        reply.text(","); reply.field("threads", status.threads);
-        reply.text(","); reply.field("missing_registers", status.missingRegisters);
-        reply.text(","); reply.field("mappings", status.mappings);
-        reply.text(",\"stage\":"); reply.quoted(status.stage);
-        reply.text("}\n");
+        CoreLiveWriteStatus(reply, status);
         reply.send();
-    }
-    else if(StrStartsWith(cmd,"proc dump ")){
-        const char* argument=cmd+sizeof("proc dump ")-1;
-        uint32_t pid=0;
-        while(*argument>='0' && *argument<='9' && pid<=65535)pid=pid*10+uint32_t(*argument++-'0');
-        if(!pid || pid>65535 || *argument!=' '){
-            DebugChannelSend("{\"error\":\"usage: proc dump PID /absolute/path [--full]\"}\n");return;
-        }
-        while(*argument==' ')++argument;
-        char path[1024];
-        uint32_t length=0;
-        while(*argument && *argument!=' ' && length+1<sizeof(path))path[length++]=*argument++;
-        path[length]=0;
-        while(*argument==' ')++argument;
-        const bool full=NetStrEq(argument,"--full");
-        if(path[0]!='/' || path[1]==0 || (*argument && !full)){
-            DebugChannelSend("{\"error\":\"usage: proc dump PID /absolute/path [--full]\"}\n");return;
-        }
-        CoreDumpResult dump{};
-        const int result=CoreDumpProcess(uint16_t(pid),path,full,dump);
-        BridgeReply reply;
-        if(result){
-            reply.text("{\"error\":\"core dump failed\",");reply.field("errno",uint64_t(-result));
-            reply.text(",\"stage\":");reply.quoted(dump.stage);
-        }else{
-            reply.text("{");reply.field("threads",dump.threads);
-            reply.text(",");reply.field("missing_registers",dump.missingRegisters);
-            reply.text(",");reply.field("mappings",dump.mappings);
-            reply.text(",");reply.field("bytes",dump.bytes);
-            reply.text(",");reply.field("holes",dump.holes);
-            reply.text(",");reply.field("dropped_data_pages",dump.discarded.dataPages);
-            if(dump.discarded.any()){
-                reply.text(",");reply.field("dropped_file_pages",dump.discarded.filePages);
-                reply.text(",");reply.field("dropped_stack_heap_pages",dump.discarded.stackHeapPages);
-                reply.text(",");reply.field("dropped_file_notes",dump.discarded.fileNotes);
-            }
-            if(dump.discarded.secretRanges){
-                reply.text(",");reply.field("excluded_secret_ranges",dump.discarded.secretRanges);
-                reply.text(",");reply.field("excluded_secret_pages",dump.discarded.secretPages);
-            }
-            reply.text(",\"exe\":");reply.quoted(dump.executable);
-        }
-        reply.text(",");reply.field("duration_ms",dump.durationMs);reply.text("}\n");reply.send();
     }
     else if (NetStrEq(cmd, "procs")) {
         extern uint32_t SchedulerSnapshotProcesses(ProcessSnapshot* out, uint32_t maxCount);
