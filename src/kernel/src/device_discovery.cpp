@@ -238,10 +238,7 @@ void RemoveDrm(const DrmDiscoveryNode& node)
     alias.Add("dev/char/");
     alias.Add(paths.alias.bytes);
     TmpfsRemoveMetadata(sysfs, alias.bytes);
-    alias = {};
-    alias.Add("bus/pci/devices/");
-    alias.Add(LastPart(node.device));
-    TmpfsRemoveMetadata(sysfs, alias.bytes);
+    TmpfsRemoveMetadata(sysfs, node.pciAlias + 5);
     TmpfsRemoveMetadata(sysfs, node.device + 5);
     Unregister(paths.number.bytes);
 }
@@ -251,7 +248,6 @@ bool PublishDrm(const DrmDiscoveryNode& node)
     const DrmPaths paths(node);
     const char* pci = node.device + 5;
     const char* render = node.render + 5;
-    const char* bdf = LastPart(node.device);
     const int driver = Seed(sysfs, node.driverLink + 5, Directory);
     const bool success = (driver == 0 || driver == -17) &&
         !Seed(sysfs, pci, Directory) && !Child(sysfs, pci, "drm", Directory) &&
@@ -261,8 +257,9 @@ bool PublishDrm(const DrmDiscoveryNode& node)
         !Attribute(pci, "vendor", node.vendor) && !Attribute(pci, "device", node.product) &&
         !Attribute(pci, "subsystem_vendor", node.subVendor) &&
         !Attribute(pci, "subsystem_device", node.subProduct) &&
+        !Attribute(pci, "class", node.classId) &&
         !Attribute(pci, "revision", node.revision) && !Attribute(pci, "uevent", node.uevent) &&
-        !Child(sysfs, "bus/pci/devices", bdf, Link, node.device) &&
+        !Seed(sysfs, node.pciAlias + 5, Link, node.device) &&
         !Child(sysfs, render, "subsystem", Link, "/sys/class/drm") &&
         !Child(sysfs, render, "device", Link, node.device) &&
         !Attribute(render, "dev", node.devNumber) && !Attribute(render, "uevent", node.renderEvent) &&

@@ -18,16 +18,18 @@ struct DrmDiscoveryNode {
     const char* name{};
     const char* driver{};
     char device[48]{};
+    char pciAlias[40]{};
     char render[65]{};
     char driverLink[40]{};
     char vendor[8]{}, product[8]{}, subVendor[8]{}, subProduct[8]{}, revision[6]{};
+    char classId[10]{};
     char uevent[80]{};
     char devNumber[10]{};
     char renderEvent[80]{};
 
     void Set(unsigned nodeMinor, const char* nodeName, const char* driverName,
              unsigned bus, unsigned slot, unsigned function, unsigned ven, unsigned id,
-             unsigned subVen, unsigned subId, unsigned rev)
+             unsigned subVen, unsigned subId, unsigned rev, unsigned pciClass)
     {
         minor = nodeMinor;
         name = nodeName;
@@ -37,6 +39,7 @@ struct DrmDiscoveryNode {
         Hex(bdf + 8, 2, slot);
         Hex(bdf + 11, 1, function);
         Join(device, "/sys/devices/pci0000:00/", bdf);
+        Join(pciAlias, "/sys/bus/pci/devices/", bdf);
         Join(render, device, "/drm/", name);
         Join(driverLink, "/sys/bus/pci/drivers/", driver);
         Attribute(vendor, ven, 4);
@@ -44,6 +47,7 @@ struct DrmDiscoveryNode {
         Attribute(subVendor, subVen, 4);
         Attribute(subProduct, subId, 4);
         Attribute(revision, rev, 2);
+        Attribute(classId, pciClass, 6);
         Join(uevent, "DRIVER=", driver, "\nPCI_SLOT_NAME=", bdf, "\n");
         Join(devNumber, "226:", name + 7, "\n");
         Join(renderEvent, "MAJOR=226\nMINOR=", name + 7, "\nDEVNAME=dri/", name, "\nDEVTYPE=drm_minor\n");
@@ -71,6 +75,10 @@ struct DrmDiscoveryNode {
             }
         }
         if (const char* suffix = After(path, device)) return PciEntry(suffix);
+        if (const char* suffix = After(path, pciAlias)) {
+            if (!*suffix) return {DrmSysKind::Link, device, minor};
+            return PciEntry(suffix);
+        }
         if (Equal(path, driverLink)) return {DrmSysKind::Directory, nullptr, minor};
         return {};
     }
@@ -123,6 +131,7 @@ private:
         else if (Equal(suffix, "/subsystem_vendor")) attribute = subVendor;
         else if (Equal(suffix, "/subsystem_device")) attribute = subProduct;
         else if (Equal(suffix, "/revision")) attribute = revision;
+        else if (Equal(suffix, "/class")) attribute = classId;
         else if (Equal(suffix, "/uevent")) attribute = uevent;
         return attribute ? DrmSysEntry{DrmSysKind::Attribute, attribute, minor} : DrmSysEntry{};
     }

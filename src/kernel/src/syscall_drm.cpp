@@ -96,9 +96,11 @@ void DrmDiscoveryInitialize()
             continue;
         }
         auto& node = g_drmNodes[index];
+        const unsigned pciClass = (unsigned(pci.classCode) << 16) |
+                                  (unsigned(pci.subclass) << 8) | pci.progIf;
         if (!node.name)
             node.Set(128 + index, name, driver, pci.bus, pci.dev, pci.fn, pci.vendorId, pci.deviceId,
-                     entry.subsystemVendor, entry.subsystemDevice, entry.revision);
+                     entry.subsystemVendor, entry.subsystemDevice, entry.revision, pciClass);
     }
 }
 
@@ -120,7 +122,8 @@ DrmSysEntry DrmDiscoveryLookup(const char* path)
     }
     if (any && (StrEq(path, "/sys/class") || StrEq(path, "/sys/class/drm") ||
                 StrEq(path, "/sys/devices/pci0000:00") || StrEq(path, "/sys/bus") ||
-                StrEq(path, "/sys/bus/pci") || StrEq(path, "/sys/bus/pci/drivers")))
+                StrEq(path, "/sys/bus/pci") || StrEq(path, "/sys/bus/pci/devices") ||
+                StrEq(path, "/sys/bus/pci/drivers")))
         return {DrmSysKind::Directory, nullptr, 0};
     return {};
 }
