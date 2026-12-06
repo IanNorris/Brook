@@ -2,6 +2,8 @@
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_protocol/boot_install_policy.h"
 #include "debug_hardware.h"
+#include "spinlock.h"
+#include "update/debug_pairing_state.h"
 #else
 #include "debug_bridge_v3_keys.h"
 #endif
@@ -52,6 +54,59 @@ uint8_t bootId[16]{};
 char policySha[65]{};
 char initrdSha[65]{};
 bool authAvailable = false;
+
+#if defined(BROOK_GENERIC_INSTALL)
+IrqSpinLock commandPolicyLock{};
+bool localOverride = false;
+Operator localOperators[debug_pairing::StoreOperators]{};
+unsigned localCount = 0;
+uint8_t localDeviceSeed[32]{};
+uint64_t commandGeneration = 1;
+unsigned activeCommands = 0;
+
+unsigned CurrentSuite()
+{
+    if (localOverride) return localCount ? BrookBridgeV3DeviceIdentitySuite : 0;
+    return authAvailable ? BrookBridgeV3OperatorSuite : 0;
+}
+
+struct PolicyLock {
+    uint64_t flags = IrqSpinLockAcquire(&commandPolicyLock);
+    ~PolicyLock() { IrqSpinLockRelease(&commandPolicyLock, flags); }
+};
+
+struct CommandGrant {
+    uint64_t generation = 0;
+    bool active = false;
+    bool IsCurrent() const
+    {
+        PolicyLock lock;
+        return generation && generation != ~uint64_t{0} && generation == commandGeneration;
+    }
+    bool Dispatch()
+    {
+        PolicyLock lock;
+        if (!generation || generation == ~uint64_t{0} || generation != commandGeneration) return false;
+        ++activeCommands;
+        active = true;
+        return true;
+    }
+    ~CommandGrant()
+    {
+        if (!active) return;
+        PolicyLock lock;
+        --activeCommands;
+    }
+};
+
+#else
+
+struct CommandGrant {
+    bool IsCurrent() const { return true; }
+    bool Dispatch() const { return true; }
+};
+
+#endif
 
 void EncodeHex(char* out, const uint8_t* bytes, unsigned count)
 {
@@ -230,24 +285,54 @@ struct EphemeralKey {
 };
 
 bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientBytes],
-                  BrookBridgeV3ClientHello& request, uint64_t deadline)
+                  BrookBridgeV3ClientHello& request, CommandGrant& grant, uint64_t deadline)
 {
-    if (!BrookBridgeV3DecodeClient(&request, client) ||
-        request.protocol != BrookBridgeV3Command) return false;
-
     const auto refused = [&]() {
         WriteExact(session.socket, Refusal, sizeof(Refusal) - 1, deadline);
         return false;
     };
-    if (!authAvailable) return refused();
-    const Operator* allowed = nullptr;
-    for (unsigned i = 0; i < OperatorCount; ++i)
-        if (BrookUpdateEqual(operators[i].id, request.operator_id, sizeof(request.operator_id)))
-            allowed = &operators[i];
+    uint8_t key[32]{};
+    bool paired = false, allowed = false;
+    EphemeralKey deviceSeed;
+#if defined(BROOK_GENERIC_INSTALL)
+    {
+        PolicyLock lock;
+        const unsigned suite = CurrentSuite();
+        if (suite && suite == client[9]) {
+            paired = suite == BrookBridgeV3DeviceIdentitySuite;
+            const bool valid = paired ? BrookBridgeV3DecodePairedClient(&request, client) :
+                BrookBridgeV3DecodeClient(&request, client);
+            if (valid && request.protocol == BrookBridgeV3Command) {
+                const auto* keys = paired ? localOperators : operators;
+                const unsigned count = paired ? localCount : OperatorCount;
+                for (unsigned i = 0; i < count; ++i) {
+                    if (!BrookUpdateEqual(keys[i].id, request.operator_id, sizeof(request.operator_id)))
+                        continue;
+                    memcpy(key, keys[i].key, sizeof(key));
+                    grant.generation = commandGeneration;
+                    if (paired) memcpy(deviceSeed.bytes, localDeviceSeed, sizeof(localDeviceSeed));
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+    }
+#else
+    (void)grant;
+    if (!BrookBridgeV3DecodeClient(&request, client) ||
+        request.protocol != BrookBridgeV3Command) return false;
+    if (authAvailable)
+        for (unsigned i = 0; i < OperatorCount; ++i)
+            if (BrookUpdateEqual(operators[i].id, request.operator_id, sizeof(request.operator_id))) {
+                memcpy(key, operators[i].key, sizeof(key));
+                allowed = true;
+                break;
+            }
+#endif
     if (!allowed) return refused();
+
     const bool currentBoot = !Nonzero(request.boot_id, sizeof(request.boot_id)) ||
         BrookUpdateEqual(bootId, request.boot_id, sizeof(bootId));
-
     EphemeralKey privateKey;
     BrookBridgeV3ServerHello challenge{};
     if (!StrongRandomBytes(privateKey.bytes, sizeof(privateKey.bytes)) ||
@@ -257,13 +342,19 @@ bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientB
 
     memcpy(challenge.boot_id, bootId, sizeof(bootId));
     crypto_x25519_public_key(challenge.ephemeral, privateKey.bytes);
-    uint8_t server[BrookBridgeV3ServerBytes], proof[BrookBridgeV3ProofBytes];
+    uint8_t server[BrookBridgeV3DeviceServerBytes], proof[BrookBridgeV3ProofBytes];
+    if (paired) {
+        if (!BrookBridgeV3ProveDevice(server, &challenge, client, deviceSeed.bytes)) return refused();
+        return WriteExact(session.socket, server, sizeof(server), deadline) && currentBoot &&
+            ReadExact(session.socket, proof, sizeof(proof), deadline) &&
+            BrookBridgeV3VerifyPaired(proof, key, client, server) &&
+            BrookBridgeV3StartPaired(&session.incoming, &session.outgoing, privateKey.bytes,
+                                    request.ephemeral, client, server, proof);
+    }
     BrookBridgeV3EncodeServer(server, &challenge);
-    // A stale pin may learn the current boot ID from the untrusted challenge,
-    // but it cannot get an authenticated READY record or dispatch a command.
-    return WriteExact(session.socket, server, sizeof(server), deadline) && currentBoot &&
+    return WriteExact(session.socket, server, BrookBridgeV3ServerBytes, deadline) && currentBoot &&
         ReadExact(session.socket, proof, sizeof(proof), deadline) &&
-        BrookBridgeV3Verify(proof, allowed->key, client, server) &&
+        BrookBridgeV3Verify(proof, key, client, server) &&
         BrookBridgeV3Start(&session.incoming, &session.outgoing, privateKey.bytes, request.ephemeral,
                            client, server, proof);
 }
@@ -301,6 +392,10 @@ void ReplyRecoveryLog(Session& session, const RecoveryLogRequest& request,
 static void InitializeGeneric(const uint8_t (*keys)[32], unsigned count, bool recovery)
 {
     authAvailable = false;
+    localOverride = false;
+    localCount = 0;
+    crypto_wipe(localOperators, sizeof(localOperators));
+    crypto_wipe(localDeviceSeed, sizeof(localDeviceSeed));
     recoveryLogOnly = recovery;
     OperatorCount = 0;
     memset(operators, 0, sizeof(operators));
@@ -351,6 +446,42 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
     return true;
 }
 
+void DebugBridgeV3RevokeLocalPairing()
+{
+    if (!pairingBootIdentityReady) return;
+    PolicyLock lock;
+    localOverride = true;
+    localCount = 0;
+    crypto_wipe(localOperators, sizeof(localOperators));
+    crypto_wipe(localDeviceSeed, sizeof(localDeviceSeed));
+    if (commandGeneration != ~uint64_t{0}) ++commandGeneration;
+}
+
+bool DebugBridgeV3LocalCommandsDrained()
+{
+    PolicyLock lock;
+    return activeCommands == 0;
+}
+
+bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state)
+{
+    if (!pairingBootIdentityReady || !debug_pairing::ValidStoreState(state)) return false;
+    Operator approved[debug_pairing::StoreOperators]{};
+    for (unsigned i = 0; i < state.count; ++i) {
+        if (!crypto_eddsa_public_key_is_valid(state.operatorKey[i])) return false;
+        memcpy(approved[i].key, state.operatorKey[i], 32);
+        BrookBridgeV3OperatorId(approved[i].id, approved[i].key);
+    }
+    PolicyLock lock;
+    if (activeCommands || commandGeneration == ~uint64_t{0}) return false;
+    localOverride = true;
+    localCount = state.enabled ? state.count : 0;
+    memcpy(localOperators, approved, sizeof(localOperators));
+    memcpy(localDeviceSeed, state.deviceSeed, sizeof(localDeviceSeed));
+    ++commandGeneration;
+    return true;
+}
+
 void DebugBridgeV3Initialize(const BootInstallPolicy* policy)
 {
     const bool valid = policy && BootInstallPolicyValid(*policy);
@@ -379,9 +510,41 @@ void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length)
     if (bytes && length) HashHex(initrdSha, bytes, length);
 }
 
-unsigned DebugBridgeV3OperatorKeyCount() { return OperatorCount; }
-bool DebugBridgeV3Available() { return authAvailable; }
-const char* DebugBridgeV3PolicySha256() { return policySha; }
+unsigned DebugBridgeV3OperatorKeyCount()
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    PolicyLock lock;
+    if (localOverride) return localCount;
+#endif
+    return OperatorCount;
+}
+
+unsigned DebugBridgeV3ActiveSuite()
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    PolicyLock lock;
+    return CurrentSuite();
+#else
+    return BrookBridgeV3OperatorSuite;
+#endif
+}
+
+bool DebugBridgeV3Available()
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    return DebugBridgeV3ActiveSuite() != 0;
+#else
+    return authAvailable;
+#endif
+}
+const char* DebugBridgeV3PolicySha256()
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    PolicyLock lock;
+    if (localOverride) return ""; // The measured boot allowlist no longer supplies authorization.
+#endif
+    return policySha;
+}
 const char* DebugBridgeV3InitrdSha256() { return initrdSha; }
 
 #if defined(BROOK_GENERIC_INSTALL)
@@ -396,7 +559,7 @@ void DebugTcpSpawn()
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline)
 {
 #if defined(BROOK_GENERIC_INSTALL)
-    if (!authAvailable || local) return;
+    if (!DebugBridgeV3Available() || local) return;
 #endif
     uint8_t client[BrookBridgeV3ClientBytes];
     if (!ReadExact(socket, client, 1, helloDeadline)) return;
@@ -414,7 +577,8 @@ void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t h
 
     Session session(socket);
     BrookBridgeV3ClientHello request{};
-    if (!Authenticate(session, client, request, helloDeadline) ||
+    CommandGrant grant;
+    if (!Authenticate(session, client, request, grant, helloDeadline) || !grant.IsCurrent() ||
         !session.Send(BrookBridgeV3Ready, 0, helloDeadline)) return;
 
     const uint64_t requestDeadline = ApicTickCount() + RequestTimeoutMs;
@@ -422,7 +586,8 @@ void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t h
     uint32_t length = 0, endLength = 0;
     if (!session.Read(BrookBridgeV3Data, command, sizeof(command), length, requestDeadline) ||
         !DebugBridgeV3CommandAllowed(command, length, request.operation) ||
-        !session.Read(BrookBridgeV3End, nullptr, 0, endLength, requestDeadline)) return;
+        !session.Read(BrookBridgeV3End, nullptr, 0, endLength, requestDeadline) ||
+        !grant.Dispatch()) return;
 #if defined(BROOK_GENERIC_INSTALL)
     if (recoveryLogOnly) {
         char epoch[33];

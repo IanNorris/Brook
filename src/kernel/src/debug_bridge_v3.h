@@ -7,6 +7,12 @@ namespace brook {
 #if defined(BROOK_GENERIC_INSTALL)
 struct BootInstallPolicy;
 struct BootInstallRecoveryLog;
+namespace debug_pairing { struct StoreState; }
+// Internal controller entry points. No syscall or remote input reaches these
+// without ownership checks from the local pairing worker adapter.
+void DebugBridgeV3RevokeLocalPairing();
+bool DebugBridgeV3LocalCommandsDrained();
+bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state);
 void DebugBridgeV3Initialize(const BootInstallPolicy* policy);
 void DebugBridgeV3InitializeRecovery(const BootInstallRecoveryLog* policy);
 // Normal-boot identity for local pairing. It does not imply bridge admission.
@@ -19,6 +25,7 @@ void DebugBridgeV3LogBoot();
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline);
 
 unsigned DebugBridgeV3OperatorKeyCount();
+unsigned DebugBridgeV3ActiveSuite();
 bool DebugBridgeV3Available();
 const char* DebugBridgeV3PolicySha256();
 const char* DebugBridgeV3InitrdSha256();

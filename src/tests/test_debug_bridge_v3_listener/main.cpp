@@ -4,6 +4,7 @@
 #include "debug_overlay.h"
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
+#include "update/debug_pairing_state.h"
 #endif
 #include "net.h"
 #include "update/bridge_v3.h"
@@ -29,7 +30,8 @@ constexpr std::array<uint8_t,32> OperatorKey{
 };
 #if defined(BROOK_GENERIC_INSTALL)
 unsigned starts = 0, reads = 0;
-bool allowEpoch = true;
+bool allowEpoch = true, revokeBeforeCommand = false;
+unsigned pairedDispatches = 0;
 unsigned snapshots = 0;
 brook::DebugReplyWriter writer = nullptr;
 void* writerContext = nullptr;
@@ -74,6 +76,11 @@ int SockRecv(int,void* out,uint32_t len,bool)
 {
 #if defined(BROOK_GENERIC_INSTALL)
     ++reads;
+    if (revokeBeforeCommand && outgoing.size() >=
+        BrookBridgeV3DeviceServerBytes + BrookBridgeV3HeaderBytes + BrookBridgeV3TagBytes) {
+        revokeBeforeCommand = false;
+        DebugBridgeV3RevokeLocalPairing();
+    }
 #endif
     if(incoming.empty())return idle?-11:0;
     const auto count=std::min<size_t>(len,incoming.size());
@@ -121,7 +128,19 @@ void DebugChannelClearReplyWriter(){assert(false);}
 #endif
 void DebugPresenceRequestBegin(uint32_t){assert(false);}
 void DebugPresenceRequestEnd(){assert(false);}
-void DebugHandleCommand(const char*,uint32_t){assert(false);}
+void DebugHandleCommand(const char* command,uint32_t length)
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    constexpr char expected[] = "@123 bridge hardware caps";
+    assert(length == sizeof(expected) - 1 && std::memcmp(command, expected, length) == 0);
+    assert(!DebugBridgeV3LocalCommandsDrained());
+    ++pairedDispatches;
+#else
+    (void)command;
+    (void)length;
+    assert(false);
+#endif
+}
 const char* BuildGitHash(){return "review-test";}
 #if defined(BROOK_GENERIC_INSTALL)
 void DebugTcpStart() { ++starts; }
@@ -293,6 +312,58 @@ int main()
     DebugBridgeV3InitializeRecovery(nullptr);
     DebugTcpSpawn();
     assert(!DebugBridgeV3Available() && starts == 2 && Serve(Hello(true)).empty());
+
+    debug_pairing::StoreState established{};
+    established.enabled = true;
+    established.count = 1;
+    for (unsigned i = 0; i < sizeof(established.deviceSeed); ++i)
+        established.deviceSeed[i] = static_cast<uint8_t>(32 + i);
+    std::copy(OperatorKey.begin(), OperatorKey.end(), established.operatorKey[0]);
+    assert(!DebugBridgeV3PublishLocalPairing(established)); // Recovery never admits pairing.
+    DebugBridgeV3Initialize(nullptr);
+    assert(!DebugBridgeV3Available());
+    uint8_t normalBoot[16];
+    assert(DebugBridgeV3ReadPairingBootId(normalBoot));
+    assert(DebugBridgeV3PublishLocalPairing(established));
+    assert(DebugBridgeV3ActiveSuite() == BrookBridgeV3DeviceIdentitySuite);
+    assert(!*DebugBridgeV3PolicySha256());
+    assert(Serve(Hello(true)) == "BRKREFU3");
+
+    uint8_t persistedSecret[64], persistedPublic[32], fingerprint[32], copiedSeed[32];
+    std::memcpy(copiedSeed, established.deviceSeed, sizeof(copiedSeed));
+    crypto_ed25519_key_pair(persistedSecret, persistedPublic, copiedSeed);
+    BrookUpdateHash(persistedPublic, sizeof(persistedPublic), fingerprint);
+
+    hello.operation = 0;
+    std::memset(hello.boot_id, 0, sizeof(hello.boot_id));
+    BrookBridgeV3EncodePairedClient(client, &hello);
+    const std::string pairedHello(reinterpret_cast<const char*>(client), sizeof(client));
+    const auto answer = Serve(pairedHello);
+    assert(answer.size() == BrookBridgeV3DeviceServerBytes);
+    const auto* pairedAnswer = reinterpret_cast<const uint8_t*>(answer.data());
+    assert(BrookBridgeV3VerifyDevice(&server, client, pairedAnswer, fingerprint));
+    assert(std::memcmp(server.boot_id, normalBoot, sizeof(normalBoot)) == 0);
+    BrookBridgeV3SignPaired(proof, secret, client, pairedAnswer);
+    assert(BrookBridgeV3StartPaired(&outgoing, &incoming, clientSecret, server.ephemeral,
+                                    client, pairedAnswer, proof));
+    std::string command = pairedHello + std::string(reinterpret_cast<const char*>(proof), sizeof(proof));
+    for (unsigned type : {BrookBridgeV3Data, BrookBridgeV3End}) {
+        const std::string body = type == BrookBridgeV3Data ? "@123 bridge hardware caps\n" : "";
+        std::string encrypted(body.size(), '\0');
+        uint8_t header[BrookBridgeV3HeaderBytes], tag[BrookBridgeV3TagBytes];
+        assert(BrookBridgeV3Seal(&outgoing, header, reinterpret_cast<uint8_t*>(encrypted.data()), tag,
+                                 type, reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+        command.append(reinterpret_cast<const char*>(header), sizeof(header));
+        command += encrypted;
+        command.append(reinterpret_cast<const char*>(tag), sizeof(tag));
+    }
+    assert(Serve(command).size() > BrookBridgeV3DeviceServerBytes && pairedDispatches == 1);
+    revokeBeforeCommand = true;
+    assert(Serve(command).size() == BrookBridgeV3DeviceServerBytes + BrookBridgeV3HeaderBytes + BrookBridgeV3TagBytes);
+    assert(!revokeBeforeCommand && pairedDispatches == 1 && DebugBridgeV3LocalCommandsDrained());
+    assert(!DebugBridgeV3Available() && Serve(command).empty());
+    assert(Serve(Hello(true)).empty());
+
 }
 #else
 int main()

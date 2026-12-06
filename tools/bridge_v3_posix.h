@@ -162,8 +162,14 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
     session->fd = fd;
     if (!BridgeV3PosixHex(boot, boot_id, sizeof(boot_id)) ||
         !BridgeV3PosixHex(transaction, transaction_id, sizeof(transaction_id)) ||
-        BridgeV3PosixExact(fd, wire, NULL, sizeof(wire), deadline) ||
-        !BrookBridgeV3DecodeClient(&client, wire) || client.protocol != protocol ||
+        BridgeV3PosixExact(fd, wire, NULL, sizeof(wire), deadline)) return -1;
+    // This receiver does not yet own a revocable paired-policy grant.
+    // Its legacy allowlist must never admit a paired suite-2 request.
+    if (BrookBridgeV3DecodePairedClient(&client, wire)) {
+        fputs("BRIDGE_V3_PAIRED_UNSUPPORTED\n", stderr);
+        return -1;
+    }
+    if (!BrookBridgeV3DecodeClient(&client, wire) || client.protocol != protocol ||
         client.operation > 31 || !(operations & (1u << client.operation)) ||
         !BrookUpdateEqual(client.boot_id, boot_id, sizeof(boot_id)) ||
         !BrookUpdateEqual(client.transaction_id, transaction_id, sizeof(transaction_id))) return -1;

@@ -557,6 +557,16 @@ static void DebugTcpThread(void* /*arg*/)
     uint64_t nextUploadSweep=0;
     for (;;)
     {
+#if defined(BROOK_GENERIC_INSTALL) && defined(BROOK_BRIDGE_V3)
+        if (!DebugBridgeV3Available()) {
+            SockClose(listenSock);
+            __atomic_store_n(&g_debugTcpSpawned, 0, __ATOMIC_RELEASE);
+            // If a replacement completed while this worker was still marked
+            // spawned, give the replacement one chance to own the port.
+            DebugTcpSpawn();
+            return;
+        }
+#endif
         const uint64_t now=ApicTickCount();
         if(now>=nextUploadSweep) {
             DebugJobsSweepUploads();
