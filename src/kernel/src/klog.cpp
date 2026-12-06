@@ -199,7 +199,7 @@ static uint32_t FormatLog(char* buf, uint32_t maxLen,
 static bool AppendLogFile(const char* line, uint32_t size)
 {
     SpinLockAcquire(&g_logLock);
-    const bool stopped = g_logFileStopped;
+    const bool stopped = __atomic_load_n(&g_logFileStopped, __ATOMIC_RELAXED);
     if (g_logFile && !stopped) VfsWrite(g_logFile, line, size, &g_logOffset);
     SpinLockRelease(&g_logLock);
     return !stopped;
@@ -208,7 +208,7 @@ static bool AppendLogFile(const char* line, uint32_t size)
 void KLogStopFileWrites()
 {
     SpinLockAcquire(&g_logLock);
-    g_logFileStopped = true;
+    __atomic_store_n(&g_logFileStopped, true, __ATOMIC_RELEASE);
     SpinLockRelease(&g_logLock);
 }
 
@@ -247,14 +247,10 @@ static void KLogWrite(LogCat cat, LogLevel level, const char* fmt, __builtin_va_
     line[pos++] = '\n';
     line[pos]   = '\0';
 
-    if (!AppendLogFile(line, pos)) {
-        DebugOverlayPuts(line);
-        return;
-    }
-
-    // Echo to serial.
+    const bool fileWritesOpen = AppendLogFile(line, pos);
     SerialPuts(line);
-    if (console) DebugOverlayPuts(line);
+    if (console || !fileWritesOpen) DebugOverlayPuts(line);
+    if (!fileWritesOpen) return;
 
     // Stream to debug channel if enabled and connected.
     if (g_remoteStream && DebugChannelConnected()) {
@@ -264,7 +260,7 @@ static void KLogWrite(LogCat cat, LogLevel level, const char* fmt, __builtin_va_
 
 void KLog(const char* fmt, ...)
 {
-    if (!g_logFile) return;
+    if (!g_logFile && !__atomic_load_n(&g_logFileStopped, __ATOMIC_ACQUIRE)) return;
 
     char line[512];
     uint32_t pos = 0;
@@ -284,12 +280,8 @@ void KLog(const char* fmt, ...)
     line[pos++] = '\n';
     line[pos]   = '\0';
 
-    if (!AppendLogFile(line, pos)) {
-        DebugOverlayPuts(line);
-        return;
-    }
-
-    // Also echo to serial and debug overlay.
+    AppendLogFile(line, pos);
+    // Serial and the overlay remain available after final file writes stop.
     SerialPuts(line);
     DebugOverlayPuts(line);
 }
@@ -314,7 +306,7 @@ void KLogSync()
 {
     if (!g_logFile) return;
     SpinLockAcquire(&g_logLock);
-    if (!g_logFileStopped) VfsSync(g_logFile);
+    if (!__atomic_load_n(&g_logFileStopped, __ATOMIC_RELAXED)) VfsSync(g_logFile);
     SpinLockRelease(&g_logLock);
 }
 
@@ -341,7 +333,7 @@ void KLogClose()
 {
     if (g_logFile)
     {
-        VfsSync(g_logFile);
+        KLogSync();
         VfsClose(g_logFile);
         g_logFile = nullptr;
     }

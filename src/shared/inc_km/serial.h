@@ -32,6 +32,9 @@ uint64_t SerialTailTotal();
 void SerialDeferredEnable();
 void SerialDeferredDrain(); // bounded, nonblocking; boot CPU timer
 bool SerialDeferredPendingThrough(uint64_t tailPosition);
+// Drain the captured serial tail up to the hardware TX shifter, bounded
+// even when the BSP timer cannot run. Shares the timer's exclusive UART owner.
+bool SerialWaitForPowerOff();
 #endif
 // Copy up to capacity newest bytes, oldest first, starting after the first
 // newline in the window when one exists. Returns bytes copied (no NUL).
