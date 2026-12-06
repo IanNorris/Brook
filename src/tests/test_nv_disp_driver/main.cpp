@@ -1275,7 +1275,46 @@ static void TestGlassPolicyPartialLoadv() {
     g.d->Quiesce();
 }
 
+static void TestPairingRetirement() {
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.c.manualLoadv=true;
+    auto& left=g.d->f[0];
+    auto& right=g.d->f[1];
+    const PairingCleanRaster leftClean{23,9,31,left.policyRoute,0};
+    const PairingCleanRaster rightClean{23,9,31,right.policyRoute,1};
+    const auto slot0=left.Back(), slot1=right.Back();
+    assert(slot0>=0 && slot1>=0);
+    assert(left.PresentPairingClean(slot0,leftClean,24)<0);
+    assert(left.PresentPairingClean(slot0,rightClean,23)<0);
+    assert(left.PresentPairingClean(slot0,leftClean,23)==0);
+    assert(right.PresentPairingClean(slot1,rightClean,23)==0);
+    assert(!left.PairingRetired(leftClean,23,true) && !right.PairingRetired(rightClean,23,true));
+    ++g.c.loadvManual[0];
+    assert(left.Poll()==FlipState::Idle && left.front==slot0 && left.retired>=0);
+    assert(!left.PairingRetired(leftClean,23,true)); // old front has a final LOADV hold
+    ++g.c.loadvManual[0];
+    left.TickVblank();
+    assert(left.PairingRetired(leftClean,23,true) && !right.PairingRetired(rightClean,23,true));
+    assert(!left.PairingRetired(leftClean,23,false) && !left.PairingRetired(leftClean,24,true));
+    ++g.c.loadvManual[1];
+    assert(right.Poll()==FlipState::Idle && right.front==slot1);
+    ++g.c.loadvManual[1];
+    right.TickVblank();
+    assert(right.PairingRetired(rightClean,23,true));
+    auto staleScene=rightClean;
+    --staleScene.scene;
+    assert(!right.PairingRetired(staleScene,23,true));
+    right.InvalidatePolicyRoute();
+    assert(!right.PairingRetired(rightClean,23,true) && right.PresentPairingClean(right.Back(),rightClean,23)<0);
+    assert(left.Present(left.Back())==0);
+    assert(!left.PairingRetired(leftClean,23,true)); // ordinary armed replacement has no clean provenance
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 int main(){
+    TestPairingRetirement();
     TestQuiescePresentQueue();
     TestGlassPolicyTransaction();
     TestGlassPolicyDurableCutoff();

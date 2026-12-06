@@ -206,6 +206,7 @@ target_compile_options(test_nv_disp_rm PRIVATE "-iquote${BROOK_ROOT}/src/kernel/
 add_host_test(test_xhci_dma_reserve)
 target_compile_options(test_xhci_dma_reserve PRIVATE "-iquote${BROOK_ROOT}/src/drivers/xhci")
 add_host_test(test_nv_disp_driver)
+target_compile_definitions(test_nv_disp_driver PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
 target_compile_options(test_nv_disp_driver PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 # NVIDIA GSP-RM M0 (src/kernel/src/nv_gsp). The real 570.144 blobs and the
 # VBIOS dump are NVIDIA-licensed and stay outside the repo: point these at
