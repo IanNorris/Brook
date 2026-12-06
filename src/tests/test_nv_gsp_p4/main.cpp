@@ -838,7 +838,7 @@ int main(int argc, char** argv) {
             for (unsigned i=0;i<6;++i) pixels[i]=0x002aac00+i;
             brook::RtxPairingCePresent privatePresent;
             const brook::RtxPairingCeTarget target{
-                5,7,11,job.dst_vram,1,2,job.dst_pitch,job.width,job.height
+                {23,5,31,7,1},11,job.dst_vram,2,job.dst_pitch,job.width,job.height
             };
             const NvCeRect panel{2,3,5,5};
             NvCeJob forged=job;
@@ -861,12 +861,12 @@ int main(int argc, char** argv) {
             const int kicked=CePresentKick(r.gpu,kChipTu104,vram,cp,*reserved,v2p,r.sync,&bytes,&ticket);
             assert(kicked==1 && bytes==uint64_t(width)*height*4+24);
             assert(privatePresent.NoteKick(kicked,ticket));
-            bool clean=true;
-            assert(!privatePresent.Complete(target,ticket+1,1,true,clean) && privatePresent.Held() && !clean);
-            assert(!privatePresent.Complete(target,ticket,0,true,clean) && privatePresent.Held() && !clean);
+            brook::nvdisp::PairingCleanRaster clean=target.raster;
+            assert(!privatePresent.Complete(target,ticket+1,1,true,clean) && privatePresent.Held() && !clean.generation);
+            assert(!privatePresent.Complete(target,ticket,0,true,clean) && privatePresent.Held() && !clean.generation);
             const int completed=CePresentWait(r.gpu,cp,ticket,50000,poll);
             assert(completed==1 && r.rm.ce_launches==launches+2);
-            assert(privatePresent.Complete(target,ticket,completed,true,clean) && !privatePresent.Held() && !clean);
+            assert(privatePresent.Complete(target,ticket,completed,true,clean) && !privatePresent.Held() && !clean.generation);
             vram.Restore();
             for(uint32_t y=0;y<height;++y)
                 for(uint32_t x=0;x<width;++x) {
@@ -879,22 +879,26 @@ int main(int argc, char** argv) {
             const int cleanKick=CePresentKick(r.gpu,kChipTu104,vram,cp,*privatePresent.ReservedJob(),
                                               v2p,r.sync,&bytes,&ticket);
             assert(cleanKick==1 && bytes==uint64_t(width)*height*4);
-            assert(privatePresent.NoteKick(cleanKick,ticket) && !clean);
+            assert(privatePresent.NoteKick(cleanKick,ticket) && !clean.generation);
             const int cleanDone=CePresentWait(r.gpu,cp,ticket,50000,poll);
-            assert(privatePresent.Complete(target,ticket,cleanDone,true,clean) && clean);
+            assert(privatePresent.Complete(target,ticket,cleanDone,true,clean) && clean==target.raster);
             vram.Restore();
             assert(r.gpu.Vram32(job.dst_vram+3*destPitch+2*4)==0xffab0000u+3*(2*width)+width+2);
             auto staleTarget=target;
             ++staleTarget.slot;
             assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,103));
-            assert(!privatePresent.Complete(staleTarget,103,1,true,clean) && !clean);
+            assert(!privatePresent.Complete(staleTarget,103,1,true,clean) && !clean.generation);
+            auto staleScene=target;
+            ++staleScene.raster.scene;
+            assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,103));
+            assert(!privatePresent.Complete(staleScene,103,1,true,clean) && !clean.generation);
             auto replacedChannel=target;
             ++replacedChannel.channel;
             assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,103));
-            assert(!privatePresent.Complete(replacedChannel,103,1,true,clean) && !clean && privatePresent.Held());
+            assert(!privatePresent.Complete(replacedChannel,103,1,true,clean) && !clean.generation && privatePresent.Held());
             assert(privatePresent.ConfirmReset());
             assert(privatePresent.Prepare(job,target,true) && privatePresent.NoteKick(1,104));
-            assert(!privatePresent.Complete(target,104,1,false,clean) && !clean);
+            assert(!privatePresent.Complete(target,104,1,false,clean) && !clean.generation);
             assert(privatePresent.Prepare(job,target,true,raster.bus,24,12,panel));
             assert(privatePresent.NoteKick(1,105));
             assert(!privatePresent.Complete(target,105,-1,true,clean) && privatePresent.Held());

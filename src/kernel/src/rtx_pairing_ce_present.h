@@ -5,14 +5,26 @@
 namespace brook {
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+namespace nvdisp {
+struct PairingCleanRaster {
+    uint64_t owner=0, generation=0, scene=0, route=0;
+    uint32_t head=0;
+
+    bool operator==(const PairingCleanRaster& other) const {
+        return owner==other.owner && generation==other.generation && scene==other.scene &&
+               route==other.route && head==other.head;
+    }
+};
+}
+
 struct RtxPairingCeTarget {
-    uint64_t generation=0, route=0, channel=0, destination=0;
-    uint32_t head=0, slot=0, pitch=0, width=0, height=0;
+    nvdisp::PairingCleanRaster raster{};
+    uint64_t channel=0, destination=0;
+    uint32_t slot=0, pitch=0, width=0, height=0;
 
     bool operator==(const RtxPairingCeTarget& other) const {
-        return generation==other.generation && route==other.route && channel==other.channel &&
-               destination==other.destination &&
-               head==other.head && slot==other.slot && pitch==other.pitch &&
+        return raster==other.raster && channel==other.channel && destination==other.destination &&
+               slot==other.slot && pitch==other.pitch &&
                width==other.width && height==other.height;
     }
 };
@@ -33,8 +45,9 @@ public:
 
     bool Prepare(const NvCeJob& full,const RtxPairingCeTarget& target,bool connected,
                  uint64_t kernelRaster=0,uint64_t bytes=0,uint32_t stride=0,NvCeRect rect={}) {
-        if(state_!=State::Idle || !connected || !target.generation || !target.route || !target.channel ||
-           target.head>=2 || target.slot>=4 || !full.video_src || full.video_block_height ||
+        if(state_!=State::Idle || !connected || !target.raster.owner || !target.raster.generation ||
+           !target.raster.scene || !target.raster.route || !target.channel ||
+           target.raster.head>=2 || target.slot>=4 || !full.video_src || full.video_block_height ||
            full.readback_phys || full.src || full.n || full.layer_phys || full.layer_stride ||
            full.layer_dst.x0 || full.layer_dst.y0 || full.layer_dst.x1 || full.layer_dst.y1 ||
            full.pairing_opaque || !target.width || !target.height || target.width>8192 ||
@@ -76,8 +89,9 @@ public:
 
     // A clean proof is usable only for the exact still-owned target with a
     // completed no-layer job. It is a CE proof, never confirmation of a flip.
-    bool Complete(const RtxPairingCeTarget& current,uint32_t ticket,int result,bool connected,bool& clean) {
-        clean=false;
+    bool Complete(const RtxPairingCeTarget& current,uint32_t ticket,int result,bool connected,
+                  nvdisp::PairingCleanRaster& clean) {
+        clean={};
         if(state_!=State::Inflight || !ticket || ticket!=ticket_)return false;
         if(result<0 || current.channel!=target_.channel) {
             state_=State::Uncertain;
@@ -86,7 +100,7 @@ public:
         if(result!=1)return false;
         state_=State::Idle;
         if(!connected || !(current==target_))return false;
-        clean=!opaque_;
+        if(!opaque_)clean=target_.raster;
         return true;
     }
 

@@ -12,6 +12,9 @@
 // own ring. Anything else is refused and fails the flipper.
 #include "nv_disp_plan.h"
 #include "display_output.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "rtx_pairing_ce_present.h"
+#endif
 
 namespace brook::nvdisp {
 
@@ -28,18 +31,6 @@ enum class FlipFail:uint8_t{None,Guard,Exception,Timeout,Flush,Bounds};
 // (HEAD_SET_RASTER_BLANK_END/START, ARM), as drm/nouveau classify scanout position.
 struct FlipStats{uint32_t presents=0,completes=0,replaced=0,wraps=0,lastLatUs=0,maxLatUs=0,latchBlank=0,latchActive=0,lastLatchLine=0,paced=0;
                  uint64_t vblanks=0,frames=0,latSumUs=0;uint32_t latHist[7]{},lineHist[8]{};};
-
-#if defined(BROOK_RTX_PAIRING_RUNTIME)
-struct PairingCleanRaster {
-    uint64_t owner=0, generation=0, scene=0, route=0;
-    uint32_t head=0;
-
-    bool operator==(const PairingCleanRaster& other) const {
-        return owner==other.owner && generation==other.generation && scene==other.scene &&
-               route==other.route && head==other.head;
-    }
-};
-#endif
 
 constexpr uint32_t RegHeadTimingEvt(uint32_t h){return 0x611800+h*4;} // EVT_STAT_HEAD_TIMING, bit 2 VBLANK (W1C)
 constexpr uint32_t kEvtVblank=0x4;
