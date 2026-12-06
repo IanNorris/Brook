@@ -80,5 +80,4 @@ void CoreDumpPublishRegisters(Process*,const CoreRegisters&);
 void CoreDumpCaptureIrq(Process*,const IrqSignalFrame&);
 bool CoreDumpReadRegisters(const Process*,uint64_t addressSpace,CoreRegisters&);
 int CoreDumpWriteSnapshot(CoreDumpSnapshot&,const char* path,bool full,const CoreDumpDestination&);
-int CoreDumpProcess(uint16_t pid,const char* path,bool full,CoreDumpResult&);
 }

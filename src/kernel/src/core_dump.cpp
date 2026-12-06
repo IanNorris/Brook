@@ -402,30 +402,13 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
     result.bytes=finalBytes;
     return 0;
 }
-int CoreDumpProcess(uint16_t pid,const char* path,bool full,CoreDumpResult& result)
-{
-    if(!ProcessCurrent() || !pid || !path || *path!='/')return -22;
-    Allocation<CoreThreadNote> threads(MAX_PROCESSES);
-    if(!threads.ptr)return -12;
-    CoreDumpSnapshot snapshot{};
-    snapshot.threads=threads.ptr;
-    snapshot.capacity=MAX_PROCESSES;
-    struct AddressPin {AddressSpaceState* p;~AddressPin(){if(p)AddressSpaceUnref(p);} } pin{
-        SchedulerCoreDumpThreads(pid,snapshot.threads,snapshot.capacity,snapshot.info,snapshot.result)};
-    if(!pin.p)return -3;
-    snapshot.space=pin.p;
-    const int status=CoreDumpWriteSnapshot(snapshot,path,full,{});
-    result=snapshot.result;
-    return status;
-}
-
 namespace {
 
 constexpr uint64_t LiveNotesLimit = 4u << 20;
 constexpr uint64_t LivePagesLimit = 64u << 20;
 IrqSpinLock g_liveLock;
 KSemaphore g_liveReady;
-CoreLiveStatus g_live;
+CoreLiveStatus g_live, g_liveLastFinished;
 CoreDumpSnapshot g_liveSnapshot;
 char g_livePath[1024];
 bool g_liveWorker;
@@ -445,21 +428,22 @@ bool LiveExpired(void*) { return LiveStopError() != 0; }
 void LiveWriteWorker(void*) {
     for (;;) {
         KSemaphoreWait(&g_liveReady);
-        bool notesOnly;
+        CoreLiveMode mode;
         {
             LiveGuard guard;
             g_live.ticket.state = CoreLiveState::Writing;
-            g_live.stage = "write";
-            notesOnly = g_live.ticket.notesOnly;
+            g_live.dump.stage = "write";
+            mode = g_live.ticket.mode;
         }
 
         CoreDumpDestination destination{};
-        destination.byteLimit = notesOnly ? LiveNotesLimit : LivePagesLimit;
+        if (mode == CoreLiveMode::Notes) destination.byteLimit = LiveNotesLimit;
+        if (mode == CoreLiveMode::CappedPages) destination.byteLimit = LivePagesLimit;
         destination.expired = LiveExpired;
-        destination.notesOnly = notesOnly;
+        destination.notesOnly = mode == CoreLiveMode::Notes;
         int error = LiveStopError();
         if (!error) {
-            error = CoreDumpWriteSnapshot(g_liveSnapshot, g_livePath, false, destination);
+            error = CoreDumpWriteSnapshot(g_liveSnapshot, g_livePath, mode == CoreLiveMode::Full, destination);
             if (error == -110 && LiveStopError() == -125) error = -125;
         }
         AddressSpaceUnref(g_liveSnapshot.space);
@@ -468,16 +452,11 @@ void LiveWriteWorker(void*) {
         g_liveSnapshot.threads = nullptr;
 
         LiveGuard guard;
-        const auto& result = g_liveSnapshot.result;
         g_live.error = error;
-        g_live.stage = error ? result.stage : "complete";
-        g_live.bytes = result.bytes;
-        g_live.holes = result.holes;
-        g_live.discarded = result.discarded;
-        g_live.threads = result.threads;
-        g_live.missingRegisters = result.missingRegisters;
-        g_live.mappings = result.mappings;
+        g_live.dump = g_liveSnapshot.result;
+        if (!error) g_live.dump.stage = "complete";
         g_live.ticket.finish(error);
+        g_liveLastFinished = g_live;
     }
 }
 
@@ -491,32 +470,27 @@ void CoreLiveStart() {
     }
 }
 
-int CoreLiveSubmit(uint16_t pid, uint64_t incarnation, const char* path, bool notesOnly,
+int CoreLiveSubmit(uint16_t pid, uint64_t incarnation, const char* path, CoreLiveMode mode,
                    uint32_t& ticket) {
-    if (!pid || !incarnation || !path || path[0] != '/' || !path[1] ||
+    if (!pid || (CoreLiveDiagnostic(mode) && !incarnation) || !path || path[0] != '/' || !path[1] ||
         NameLength(path) >= sizeof(g_livePath)) return -22;
     if (!__atomic_load_n(&g_liveWorker, __ATOMIC_ACQUIRE)) return -19;
     {
         LiveGuard guard;
-        if (!g_live.ticket.claim(pid, incarnation, notesOnly, ApicTickCount())) return -11;
+        if (!g_live.ticket.claim(pid, incarnation, mode, ApicTickCount())) return -11;
         ticket = g_live.ticket.id;
         g_live.error = 0;
-        g_live.bytes = 0;
-        g_live.holes = 0;
-        g_live.discarded = {};
-        g_live.threads = 0;
-        g_live.missingRegisters = 0;
-        g_live.mappings = 0;
-        g_live.stage = "capture";
+        g_live.dump = {};
     }
     CopyName(g_livePath, sizeof(g_livePath), path);
     g_liveSnapshot = {};
     g_liveSnapshot.capacity = MAX_PROCESSES;
     g_liveSnapshot.threads = static_cast<CoreThreadNote*>(kmalloc(MAX_PROCESSES * sizeof(CoreThreadNote)));
     int error = -12;
+    uint64_t capturedIncarnation = 0;
     if (g_liveSnapshot.threads) {
         g_liveSnapshot.space = SchedulerCoreDumpThreads(pid, g_liveSnapshot.threads, g_liveSnapshot.capacity,
-            g_liveSnapshot.info, g_liveSnapshot.result, incarnation);
+            g_liveSnapshot.info, g_liveSnapshot.result, incarnation, &capturedIncarnation);
         error = g_liveSnapshot.space ? 0 : -3;
     }
     if (error) {
@@ -529,8 +503,9 @@ int CoreLiveSubmit(uint16_t pid, uint64_t incarnation, const char* path, bool no
     }
     {
         LiveGuard guard;
+        g_live.ticket.incarnation = capturedIncarnation;
         g_live.ticket.state = CoreLiveState::Queued;
-        g_live.stage = "queued";
+        g_live.dump.stage = "queued";
     }
     KSemaphoreSignal(&g_liveReady);
     return 0;
@@ -538,8 +513,9 @@ int CoreLiveSubmit(uint16_t pid, uint64_t incarnation, const char* path, bool no
 
 bool CoreLiveQuery(uint32_t ticket, CoreLiveStatus& out) {
     LiveGuard guard;
-    if (!g_live.ticket.matches(ticket)) return false;
-    out = g_live;
+    if (g_live.ticket.matches(ticket)) out = g_live;
+    else if (g_liveLastFinished.ticket.matches(ticket)) out = g_liveLastFinished;
+    else return false;
     return true;
 }
 
