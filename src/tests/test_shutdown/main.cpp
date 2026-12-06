@@ -398,7 +398,7 @@ void TestShutdownInhibitors() {
     pendingAutomaticSignal={};
 
     closeForceMs=CloseForceDefaultMs+WindowlessStopPolicy::GraceMs+WindowlessStopPolicy::KillMs;
-    command(requests[0],"restart","closing",0,ShutdownBridgeCommand);
+    command(requests[0],"restart","closing",0,BridgeCommand);
     ShutdownCompositorPoll();step();
     Show(requests[0],"inhibited","editor pid 81 (asked to hold: Saving document)");
     tick+=WindowlessStopPolicy::GraceMs;step();
@@ -407,7 +407,7 @@ void TestShutdownInhibitors() {
            signalPids[1]==82 && signalLog[1]==9);
     tick+=closeForceMs;step();
     assert(signalCount==3 && signalPids[2]==82 && !gate && ShutdownCanForceApps(requests[0]));
-    command(requests[0],"force_apps","closing",0,ShutdownBridgeCommand);
+    command(requests[0],"force_apps","closing",0,BridgeCommand);
     step();
     assert(signalCount>=4 && signalPids[3]==81 && signalLog[3]==9 && gate);
     command(requests[0],"cancel","closing");step();
@@ -419,7 +419,7 @@ void TestShutdownInhibitors() {
     ++appTasks[0].incarnation;++census[0].incarnation;++census[0].groupIncarnation;
     assert(ShutdownReleaseInhibitor(appTasks[0],old)==-1);
     current=-1;signalCount=0;gate=false;
-    command(requests[1],"restart","closing",0,ShutdownBridgeCommand);
+    command(requests[1],"restart","closing",0,BridgeCommand);
     ShutdownCompositorPoll();step();
     tick+=closeForceMs;step();
     assert(signalCount==2 && signalPids[0]==81 && signalLog[0]==9);
