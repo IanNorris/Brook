@@ -73,7 +73,7 @@ template<typename B> struct NvWindowFlipper{
     uint64_t policyRoute=1;
     uint64_t replacementTag[kMaxBuffers]{}, confirmedReplacement=0;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    PairingCleanRaster pairingClean[kMaxBuffers]{};
+    PairingCleanRaster pairingClean[kMaxBuffers]{}, pairingOpaque[kMaxBuffers]{};
 #endif
     uint64_t armedAtUs=0;uint32_t armedTarget=0,armedIso=0;
     FlipStats st{};
@@ -249,6 +249,7 @@ template<typename B> struct NvWindowFlipper{
         policyMarker[slot]=policyMaterial[slot]=0;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
         pairingClean[slot]={};
+        pairingOpaque[slot]={};
 #endif
     }
     void InvalidatePolicyRoute() {
@@ -286,29 +287,40 @@ template<typename B> struct NvWindowFlipper{
         replacementTag[buf]=replacement;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
         pairingClean[buf]={};
+        pairingOpaque[buf]={};
 #endif
         return PresentReady(buf);
     }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    int PresentPairingClean(int8_t buf,const PairingCleanRaster& clean,uint64_t currentOwner) {
-        if (!clean.owner || clean.owner!=currentOwner || !clean.generation || !clean.scene ||
-            clean.head!=head || clean.route!=policyRoute || !loadvLive || clientUncertain) return -1;
+    int PresentPairingRaster(int8_t buf,const PairingCleanRaster& frame,uint64_t currentOwner,bool opaque) {
+        if (!frame.owner || frame.owner!=currentOwner || !frame.generation || !frame.scene ||
+            frame.head!=head || frame.route!=policyRoute || !loadvLive || clientUncertain) return -1;
         const int result=Present(buf);
-        if (result>=0)pairingClean[buf]=clean;
+        if (result>=0)(opaque?pairingOpaque:pairingClean)[buf]=frame;
         return result;
+    }
+    int PresentPairingClean(int8_t buf,const PairingCleanRaster& frame,uint64_t currentOwner) {
+        return PresentPairingRaster(buf,frame,currentOwner,false);
+    }
+    bool PairingOnFront(const PairingCleanRaster& frame,uint64_t currentOwner,bool connected,bool opaque) const {
+        const auto& marks=opaque?pairingOpaque:pairingClean;
+        const auto matches=[&](int8_t slot) {
+            return slot>=0 && slot<int8_t(nbuf) && marks[slot]==frame;
+        };
+        return connected && Live() && loadvLive && !clientUncertain && frame.owner &&
+            frame.owner==currentOwner && frame.generation && frame.scene &&
+            frame.head==head && frame.route==policyRoute && matches(front) && flipLogN &&
+            flipLog[(flipLogN-1)%kFlipLog].buf==front && (armed<0 || matches(armed));
     }
     bool PairingRetired(const PairingCleanRaster& clean,uint64_t currentOwner,bool connected) {
         const auto matches=[&](int8_t slot) {
             return slot>=0 && slot<int8_t(nbuf) && pairingClean[slot]==clean;
         };
-        if (!connected || !Live() || !loadvLive || clientUncertain || !clean.owner ||
-            clean.owner!=currentOwner || !clean.generation || !clean.scene ||
-            clean.head!=head || clean.route!=policyRoute || !matches(front) || !flipLogN) return false;
+        if(!PairingOnFront(clean,currentOwner,connected,false))return false;
         // The latest observed LOADV promoted precisely this front. The prior
         // front remains held until one more LOADV, even after promotion.
-        if (flipLog[(flipLogN-1)%kFlipLog].buf!=front) return false;
         if (retired>=0) ReleaseRetired(b->rd(RegLoadvCounter(head)));
-        return (armed<0 || matches(armed)) && (queued<0 || matches(queued)) &&
+        return (queued<0 || matches(queued)) &&
                (retired<0 || matches(retired));
     }
 #endif

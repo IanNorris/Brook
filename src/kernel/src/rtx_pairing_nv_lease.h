@@ -5,6 +5,17 @@
 namespace brook {
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+class RtxPairingVisiblePrompt {
+    friend class RtxPairingNvLease;
+    nvdisp::PairingCleanRaster frame_{};
+    uint64_t cutoff_=0;
+    NvCeRect bounds_{};
+public:
+    const nvdisp::PairingCleanRaster& Frame() const { return frame_; }
+    uint64_t Cutoff() const { return cutoff_; }
+    NvCeRect Bounds() const { return bounds_; }
+};
+
 // Called with the present lock held. The trusted controller must keep its
 // private pinned raster resident until Released() becomes true. Runtime
 // creation and attachment are separate from this presentation path.
@@ -75,7 +86,19 @@ public:
             cleanFront_=clean;
             return true;
         }
-        return flip.Present(int8_t(current.slot))>=0;
+        return flip.PresentPairingRaster(int8_t(current.slot),frame_,currentOwner,true)>=0;
+    }
+
+    template<class Flipper,class Sequence>
+    RtxPairingVisiblePrompt VisiblePrompt(const Flipper& flip,uint64_t owner,bool connected,
+                                          Sequence latestInput) const {
+        RtxPairingVisiblePrompt receipt{};
+        if(phase_==Phase::Opaque && flip.PairingOnFront(frame_,owner,connected,true)) {
+            receipt.frame_=frame_;
+            receipt.cutoff_=latestInput();
+            receipt.bounds_=rect_;
+        }
+        return receipt;
     }
 
     template<class Flipper>

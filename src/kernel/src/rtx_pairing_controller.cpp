@@ -20,7 +20,8 @@ bool RtxPairingController::CurrentProof() const
 
 bool RtxPairingController::Physical(const InputEvent& event,bool localSeat) const
 {
-    return (event.type==InputEventType::KeyPress || event.type==InputEventType::MouseButtonDown) &&
+    return (event.type==InputEventType::KeyPress || event.type==InputEventType::MouseButtonDown ||
+            (event.type==InputEventType::KeyRelease && event.scanCode==0x1c)) &&
         debug_pairing::IsLocalApproval(true,localSeat && event.origin==InputOrigin::LocalDevice,
                                       pressAfter_,event.sequence);
 }
@@ -54,6 +55,8 @@ uint64_t RtxPairingController::PromptShown(uint64_t visibleSequence,uint64_t now
 bool RtxPairingController::Apply(const RtxPairingActionReceipt& receipt,uint64_t now)
 {
     if(!receipt.prompt || receipt.prompt!=prompt_ || !Physical(receipt.input,receipt.localSeat))
+        return false;
+    if(receipt.input.type==InputEventType::KeyRelease && receipt.action!=RtxPairingAction::Confirm)
         return false;
     switch(receipt.action) {
     case RtxPairingAction::Confirm: return Confirm(receipt.input,now);

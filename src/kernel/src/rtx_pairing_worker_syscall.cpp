@@ -17,6 +17,31 @@ struct Guard {
     ~Guard() { KMutexUnlock(&workerLock); }
 };
 
+bool ExactService(const RtxPairingWorkerService& service,uint64_t incarnation,uint64_t generation)
+{
+    return installed==&service && incarnation && generation &&
+        service.worker->identity.incarnation==incarnation &&
+        service.worker->proof.serviceGeneration==generation;
+}
+
+bool BindWorker(void* context,const RtxPairingWorkerAttachment& attachment)
+{
+    auto& service=*static_cast<RtxPairingWorkerService*>(context);
+    Guard lock;
+    if(installed || service.worker!=&attachment || !service.ipc || !service.read ||
+       !service.endpoint || !service.approve || !attachment.proof.Valid() ||
+       !(service.read(service.context)==attachment.proof) || !service.ipc->Bind(attachment))return false;
+    installed=&service;
+    return true;
+}
+
+void RollbackWorker(void* context,const RtxPairingWorkerAttachment& attachment)
+{
+    auto& service=*static_cast<RtxPairingWorkerService*>(context);
+    (void)RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,
+                                      attachment.proof.serviceGeneration);
+}
+
 bool OwnedService(const Process* task)
 {
     return installed && g_rtxPairingWorkerLease.Current(installed->worker->identity.incarnation) &&
@@ -24,13 +49,38 @@ bool OwnedService(const Process* task)
 }
 } // namespace
 
-bool RtxPairingInstallWorkerService(const RtxPairingWorkerService* service)
+RtxPairingWorkerPublication RtxPairingWorkerServicePublication(RtxPairingWorkerService& service)
+{
+    return {BindWorker,RollbackWorker,&service};
+}
+
+bool RtxPairingOpenWorkerService(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                 uint64_t serviceGeneration,uint64_t prompt,uint64_t guarded,uint64_t deadline)
 {
     Guard lock;
-    if(installed && !installed->ipc->Drained())return false;
-    if(service && (installed || !service->ipc || !service->worker ||
-                   !service->read || !service->endpoint || !service->approve))return false;
-    installed=service;
+    if(!ExactService(service,incarnation,serviceGeneration) ||
+       !g_rtxPairingWorkerLease.Current(incarnation) || deadline<=ApicTickCount() ||
+       !(service.read(service.context)==service.worker->proof))return false;
+    return service.ipc->Open(prompt,guarded,deadline);
+}
+
+bool RtxPairingFenceWorkerService(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                  uint64_t serviceGeneration)
+{
+    Guard lock;
+    if(!ExactService(service,incarnation,serviceGeneration))return false;
+    service.ipc->Fence();
+    return true;
+}
+
+bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                 uint64_t serviceGeneration)
+{
+    Guard lock;
+    if(!ExactService(service,incarnation,serviceGeneration) ||
+       g_rtxPairingWorkerLease.Current(incarnation))return false;
+    service.ipc->WorkerEnded(incarnation);
+    installed=nullptr;
     return true;
 }
 

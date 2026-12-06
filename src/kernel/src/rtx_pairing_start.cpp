@@ -9,9 +9,10 @@
 
 namespace brook {
 
-int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadStartupProof read,void* context)
+int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadStartupProof read,
+                          void* context,RtxPairingWorkerPublication publication)
 {
-    if(!read || attachment.actions)return -22;
+    if(!read || attachment.actions || bool(publication.bind)!=bool(publication.rollback))return -22;
     if(g_rtxPairingWorkerLease.Owner())return -16;
 
     // UsbSystemPairingBackingAvailable also requires a running scheduler and
@@ -47,11 +48,15 @@ int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadS
     attachment.identity=prepared.identity;
     attachment.proof=proof;
     __builtin_memcpy(attachment.boot,boot,sizeof(boot));
-    if(!SchedulerAddProcessWithSeccomp(prepared.task,nullptr)) {
+    const bool bound=!publication.bind || publication.bind(publication.context,attachment);
+    const bool current=bound && read(context)==proof && UsbSystemPairingBackingAvailable() &&
+        DebugBridgeV3ReadPairingBootId(currentBoot) && !__builtin_memcmp(boot,currentBoot,sizeof(boot));
+    if(!current || !SchedulerAddProcessWithSeccomp(prepared.task,nullptr)) {
         g_rtxPairingWorkerLease.Retire(prepared.identity.incarnation);
+        if(bound && publication.rollback)publication.rollback(publication.context,attachment);
         attachment={};
         discard();
-        return -11;
+        return current?-11:-116;
     }
     return 0;
 }

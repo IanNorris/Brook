@@ -1346,12 +1346,22 @@ static void TestKernelPairingRasterLease() {
     assert(!raster.CompleteAndQueue(visible,101,0,true,23,flip) && flip.armed<0);
     assert(raster.CompleteAndQueue(visible,101,1,true,23,flip) && flip.armed==int8_t(visible.slot));
     assert(!raster.CleanSubmitted());
+    auto latestInput=[] { return uint64_t{42}; };
+    assert(!raster.VisiblePrompt(flip,23,true,latestInput).Frame().generation);
     ++g.c.loadvManual[1];
     assert(flip.Poll()==FlipState::Idle && flip.front==int8_t(visible.slot));
+    const auto receipt=raster.VisiblePrompt(flip,23,true,latestInput);
+    assert(receipt.Frame()==opening && receipt.Cutoff()==42 &&
+           receipt.Bounds().x0==2 && receipt.Bounds().y0==3);
+    assert(!raster.VisiblePrompt(g.d->f[0],23,true,latestInput).Frame().generation);
+    assert(!raster.VisiblePrompt(flip,23,false,latestInput).Frame().generation);
+    assert(!raster.VisiblePrompt(flip,24,true,latestInput).Frame().generation);
+    assert(!flip.PairingRetired(opening,23,true)); // opaque mark cannot prove cleanup
     ++g.c.loadvManual[1];
     (void)flip.Back(); // explicit normal poll retires the previous slot
 
     assert(raster.Dismiss(opening.generation,32));
+    assert(!raster.VisiblePrompt(flip,23,true,latestInput).Frame().generation);
     assert(!raster.RetireIfClean(flip,23,true) && !raster.Released());
     const auto firstClean=makeScene(raster.Frame(),flip.Back());
     assert(raster.NoteKick(1,102));

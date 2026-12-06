@@ -102,12 +102,19 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
     std::memset(out,bootValue,sizeof(out));
     return true;
 }
+static bool expectPublishedService=false;
 bool SchedulerAddProcessWithSeccomp(Process* worker,Process* parent)
 {
     assert(worker==&task && !parent && birthAttachment && birthAttachment->actions==slots[0].handle);
     assert(birthAttachment->proof==proof && birthAttachment->boot[0]==bootValue);
     assert(RtxPairingProcessMatches(birthAttachment->identity,worker) &&
            g_rtxPairingWorkerLease.Current(task.incarnation) && !space.dumpable);
+    if(expectPublishedService) {
+        BrookPairingWorkerInfo info{};
+        assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_INFO,
+               reinterpret_cast<uint64_t>(&info),sizeof(info),0,0,0)==0);
+        assert(info.boot[0]==bootValue && !info.guarded_generation);
+    }
     ++births;
     return birthAccepted;
 }
@@ -128,8 +135,7 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_INFO,0,0,0,0,0)==-13);
     RtxPairingWorkerIpc ipc;
     ipcFixture=&ipc;
-    assert(ipc.Bind(attachment));
-    const RtxPairingWorkerService service{
+    RtxPairingWorkerService service{
         &ipc,&attachment,nullptr,ReadProof,
         [](void*) { BrookPairingWorkerInfo info{}; info.address[0]=192;return info; },
         [](void*,uint64_t prompt,uint64_t guarded,uint64_t tick) {
@@ -139,14 +145,23 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
             return allowApproval;
         },
     };
-    assert(RtxPairingInstallWorkerService(&service));
+    const auto publication=RtxPairingWorkerServicePublication(service);
+    assert(publication.bind(publication.context,attachment));
+    assert(!publication.bind(publication.context,attachment));
+    assert(!RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,proof.serviceGeneration));
+    assert(!RtxPairingFenceWorkerService(service,attachment.identity.incarnation,proof.serviceGeneration+1));
     auto invoke=[](uint64_t op,auto& value) {
         return sys_brook_rtx_pairing_worker(op,reinterpret_cast<uint64_t>(&value),sizeof(value),0,0,0);
     };
     BrookPairingWorkerInfo info{};
     assert(invoke(BROOK_PAIRING_WORKER_INFO,info)==0 && !info.guarded_generation);
     assert(info.version==BROOK_PAIRING_WORKER_VERSION && info.boot[0]==bootValue);
-    assert(ipc.Open(44,11,200));
+    assert(!RtxPairingOpenWorkerService(service,attachment.identity.incarnation,
+                                      proof.serviceGeneration+1,44,11,200));
+    assert(!RtxPairingOpenWorkerService(service,attachment.identity.incarnation,
+                                      proof.serviceGeneration,44,11,now));
+    assert(RtxPairingOpenWorkerService(service,attachment.identity.incarnation,
+                                     proof.serviceGeneration,44,11,200));
     assert(invoke(BROOK_PAIRING_WORKER_INFO,info)==0 && info.prompt_generation==44 &&
            info.guarded_generation==11 && info.deadline==200);
     BrookPairingWorkerStatus status{};
@@ -208,13 +223,13 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0 && !ipc.Drained() && approvals==2);
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==-13 && approvals==2);
     assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
-    assert(!RtxPairingInstallWorkerService(nullptr));
+    assert(!RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,proof.serviceGeneration));
     BrookPairingWorkerEnrollment durable{grant,1,{}};
     auto stale=durable;
     --stale.grant.code_generation;
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,stale)==-5 && !ipc.Drained());
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==0 && !ipc.Drained());
-    assert(!RtxPairingInstallWorkerService(nullptr));
+    assert(!RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,proof.serviceGeneration));
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==-5);
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,stale.grant)==-13 && !ipc.Drained());
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,grant)==0 && ipc.Drained());
@@ -225,7 +240,13 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     BrookPairingWorkerEnrollment uncertain{grant,0,{}};
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,uncertain)==-5);
     assert(ipc.Drained() && !ipc.Open(44,99,200) && !ipc.Clear());
-    assert(RtxPairingInstallWorkerService(nullptr));
+    const uint64_t incarnation=attachment.identity.incarnation;
+    assert(RtxPairingFenceWorkerService(service,incarnation,proof.serviceGeneration));
+    g_rtxPairingWorkerLease.Retire(incarnation);
+    assert(!RtxPairingCollectWorkerExit(service,incarnation+1,proof.serviceGeneration));
+    assert(!RtxPairingCollectWorkerExit(service,incarnation,proof.serviceGeneration+1));
+    assert(RtxPairingCollectWorkerExit(service,incarnation,proof.serviceGeneration));
+    assert(!RtxPairingCollectWorkerExit(service,incarnation,proof.serviceGeneration));
 }
 
 int main()
@@ -297,8 +318,16 @@ int main()
     revokedDuringCreate=false;
     backing=true;
     birthAccepted=false;
-    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-11 && !attachment.actions &&
+    RtxPairingWorkerIpc unpublished;
+    RtxPairingWorkerService birthService{&unpublished,&attachment,nullptr,ReadProof,
+        [](void*) { return BrookPairingWorkerInfo{}; },
+        [](void*,uint64_t,uint64_t,uint64_t) { return false; }};
+    expectPublishedService=true;
+    assert(RtxPairingStartWorker(attachment,ReadProof,nullptr,
+           RtxPairingWorkerServicePublication(birthService))==-11 && !attachment.actions &&
            !g_rtxPairingWorkerLease.Owner() && !allocations && births==1);
+    assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_INFO,0,0,0,0,0)==-13);
+    expectPublishedService=false;
     birthAccepted=true;
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==0 && attachment.actions && births==2);
     assert(!g_rtxPairingWorkerLease.Arm(task.incarnation+1));

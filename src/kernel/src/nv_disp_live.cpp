@@ -17,6 +17,7 @@
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
 #include "nv_disp_live.h"
+#include "input.h"
 #include "nv_glass_capture.h"
 #include "session_lock.h"
 #include "bridge_reply.h"
@@ -2080,6 +2081,22 @@ static bool NvGlassPairingConnectedLocked(uint32_t head)
 {
     return NvGlassReadyLocked(head) && !g_dpReconnect[head].paused &&
         !(NvGlassBlankedHeadMask()&(1u<<head)) && NvAuxSinkDetect(kDpWatchRoutes[head].aux)>0;
+}
+
+RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
+{
+    RtxPairingVisiblePrompt receipt{};
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return receipt;
+    const auto& frame=lease.Frame();
+    if(frame.head<NvGlassHeads && g_rtxPairingCaptureFence.Holds(frame.generation,false) &&
+       NvGlassPairingConnectedLocked(frame.head)) {
+        g_driver.Tick();
+        receipt=lease.VisiblePrompt(g_driver.f[frame.head],DesktopNvRendererCurrentOwner(),
+                                    NvGlassPairingConnectedLocked(frame.head),InputLatestSequence);
+    }
+    NvAuxRelease(lock);
+    return receipt;
 }
 
 bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease)

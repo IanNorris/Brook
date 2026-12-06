@@ -77,6 +77,8 @@ int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase,
                            const struct ::BrookGpuNvVblankClock* clock = nullptr);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 class RtxPairingNvLease;
+class RtxPairingVisiblePrompt;
+RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease);
 bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease);
 #endif
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,

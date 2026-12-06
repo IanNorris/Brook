@@ -1,4 +1,4 @@
-#include "rtx_pairing_controller.h"
+#include "rtx_pairing_native.h"
 #include "update/debug_pairing_lifecycle.h"
 
 #include <cassert>
@@ -51,7 +51,7 @@ struct Fixture {
             },
             [](void* p,RtxPairingCandidateToken token,uint64_t deadline) {
                 auto& f=Get(p);
-                assert(f.guarded && f.worker && !f.candidate && token.prompt==f.prompt && token.lease==Guard);
+                assert(f.guarded && f.worker && !f.candidate && token.prompt==(f.prompt?f.prompt:1) && token.lease==Guard);
                 f.trace+='O';
                 f.deadline=deadline;
                 f.candidateToken=token;
@@ -109,8 +109,72 @@ static InputEvent Press(uint64_t sequence,InputOrigin origin=InputOrigin::LocalD
     return event;
 }
 
+static void TestNative()
+{
+    Fixture f;
+    RtxPairingController controller(f.Ops(),true);
+    RtxPairingNativeAction modal;
+    RtxPairingNvLease lease;
+    const nvdisp::PairingCleanRaster expected{3,5,11,17,1};
+    assert(lease.Begin(expected,0x10000,4096,64,{0,0,16,16}));
+    struct Front {
+        nvdisp::PairingCleanRaster exact;
+        bool latched=false;
+        bool PairingOnFront(const nvdisp::PairingCleanRaster& frame,uint64_t owner,
+                            bool connected,bool opaque) const {
+            return latched && frame==exact && owner==exact.owner && connected && opaque;
+        }
+    } front{expected};
+    auto visible=[&](uint64_t cutoff,bool connected=true) {
+        return lease.VisiblePrompt(front,3,connected,[=] { return cutoff; });
+    };
+    modal.Prepare(expected,{2,3,8,9},{9,3,15,9});
+    const auto send=[&](InputEventType type,uint8_t scan,uint64_t sequence,
+                        int32_t x=3,int32_t y=4,uint32_t head=1,
+                        InputOrigin origin=InputOrigin::LocalDevice,bool connected=true) {
+        InputEvent event{};
+        event.type=type;
+        event.scanCode=scan;
+        event.origin=origin;
+        event.sequence=sequence;
+        auto current=visible(sequence,connected);
+        return modal.Input(controller,event,true,[](void* data) {
+            return *static_cast<const RtxPairingVisiblePrompt*>(data);
+        },&current,head,x,y,Fixture::Begin+1);
+    };
+    assert(!modal.Presented(controller,visible(10),Fixture::Begin));
+    assert(!send(InputEventType::MouseButtonDown,0,8) && f.trace.empty());
+    front.latched=true;
+    assert(!modal.Presented(controller,visible(10,false),Fixture::Begin));
+    modal.Prepare(expected,{2,3,8,9},{9,3,17,9}); // overhang is outside protected geometry
+    assert(!modal.Presented(controller,visible(10),Fixture::Begin));
+    modal.Prepare(expected,{2,3,8,9},{9,3,15,9});
+    assert(modal.Presented(controller,visible(10),Fixture::Begin));
+    assert(!modal.Presented(controller,visible(11),Fixture::Begin));
+    assert(!send(InputEventType::MouseButtonDown,0,10)); // queued at visible cutoff
+    assert(!send(InputEventType::MouseButtonDown,0,11,8)); // outside controls
+    assert(!send(InputEventType::MouseButtonDown,1,12)); // wrong button
+    assert(!send(InputEventType::MouseButtonDown,0,13,3,4,0)); // wrong head
+    assert(!send(InputEventType::MouseButtonDown,0,14,3,4,1,InputOrigin::Synthetic));
+    assert(!send(InputEventType::MouseButtonDown,0,15,3,4,1,InputOrigin::LocalDevice,false));
+    assert(!send(InputEventType::KeyPress,0x20,16)); // unrelated physical key
+    assert(!send(InputEventType::KeyPress,0x1c,17)); // could be previsible hold/repeat
+    assert(!send(InputEventType::KeyRelease,0x1c,18));
+    assert(!send(InputEventType::KeyPress,0x1c,19));
+    assert(!send(InputEventType::KeyPress,0x1c,20)); // held repeat
+    assert(!send(InputEventType::KeyRelease,0x1c,21,3,4,1,InputOrigin::Synthetic));
+    assert(f.trace.empty());
+    assert(send(InputEventType::KeyRelease,0x1c,22) && f.trace=="GSO");
+    controller.Abort();
+    controller.Service(Fixture::Begin+2);
+    assert(controller.State()==Phase::Idle);
+    modal.Prepare(expected,{2,3,8,9},{9,3,15,9});
+    assert(!modal.Presented(controller,visible(23),Fixture::Begin+3)); // old front after Reset
+}
+
 int main()
 {
+    TestNative();
     Fixture f;
     RtxPairingController defaultOff(f.Ops());
     assert(!defaultOff.PromptShown(4,Fixture::Begin) && f.trace.empty());

@@ -35,6 +35,11 @@ struct Flip {
     bool latched=false;
     brook::nvdisp::PairingCleanRaster clean{};
     int Present(int8_t) { return 0; }
+    int PresentPairingRaster(int8_t,const brook::nvdisp::PairingCleanRaster& marker,
+                             uint64_t owner,bool opaque) {
+        assert(opaque && owner==marker.owner);
+        return Present(0);
+    }
     int PresentPairingClean(int8_t,const brook::nvdisp::PairingCleanRaster& marker,uint64_t owner) {
         assert(marker.owner==owner);
         clean=marker;

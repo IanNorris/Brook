@@ -29,6 +29,12 @@ struct RtxPairingWorkerAttachment {
 // The controller serializes issuance/withdrawal with publication and worker
 // control. No public service or user-supplied launch path calls this function.
 using RtxPairingReadStartupProof = RtxPairingStartupProof(*)(void*);
-int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadStartupProof read,void* context);
+struct RtxPairingWorkerPublication {
+    bool (*bind)(void*,const RtxPairingWorkerAttachment&)=nullptr;
+    void (*rollback)(void*,const RtxPairingWorkerAttachment&)=nullptr;
+    void* context=nullptr;
+};
+int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadStartupProof read,
+                          void* context,RtxPairingWorkerPublication publication={});
 
 } // namespace brook

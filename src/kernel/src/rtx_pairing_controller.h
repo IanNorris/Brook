@@ -9,7 +9,15 @@ enum class RtxPairingAction : uint8_t { Confirm=1, Decline=2 };
 
 // Issued only by the native modal after its action-specific hit test or
 // release-latched keyboard activation. Raw seat input is not an action.
-struct RtxPairingActionReceipt {
+class RtxPairingActionReceipt {
+    friend class RtxPairingNativeAction;
+    friend class RtxPairingController;
+#if defined(BROOK_RTX_PAIRING_INERT_TEST)
+public:
+#endif
+    RtxPairingActionReceipt(RtxPairingAction which,uint64_t owner,const InputEvent& event,bool local)
+        : action(which),prompt(owner),input(event),localSeat(local) {}
+private:
     RtxPairingAction action;
     uint64_t prompt;
     InputEvent input;
@@ -45,6 +53,7 @@ struct RtxPairingControllerOps {
 };
 
 class RtxPairingController {
+    friend class RtxPairingNativeAction;
 public:
     enum class Phase : uint8_t { Idle, Prompt, Starting, Active, Hiding, Withdrawing, Retiring, Stopping };
 
@@ -53,11 +62,15 @@ public:
     RtxPairingController(const RtxPairingController&)=delete;
     RtxPairingController& operator=(const RtxPairingController&)=delete;
 
+#if !defined(BROOK_RTX_PAIRING_INERT_TEST)
+private:
+#endif
     // Notification from the compositor after the request's local prompt is
     // actually visible in an acknowledged presentation, with the input
     // cutoff sampled there. Layout, paint or a Settings request is insufficient.
     uint64_t PromptShown(uint64_t visibleSequence,uint64_t now);
     bool Apply(const RtxPairingActionReceipt& receipt,uint64_t now);
+public:
     // Only an independently authenticated worker attempt can take this path.
     bool VerifiedCandidate(RtxPairingCandidateToken token,uint64_t now);
     void Abort(); // trusted local lock, shutdown or protected display failure
