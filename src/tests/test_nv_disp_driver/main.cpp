@@ -1314,6 +1314,77 @@ static void TestPairingRetirement() {
     g.d->Quiesce();
 }
 
+static void TestNeutralRefresh() {
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.c.manualLoadv=true;
+    auto& left=g.d->f[0];
+    auto& right=g.d->f[1];
+    const brook::RtxNeutralRoutes routes{3,{left.policyRoute,right.policyRoute}};
+    brook::RtxNeutralRefresh refresh;
+    const uint64_t owner=41, display=32, source=23;
+    assert(!refresh.Begin(0,display,routes,100));
+    assert(!refresh.Begin(owner,display,{3,{1,0}},100));
+    const auto token=refresh.Begin(owner,display,routes,100);
+    assert(token && !refresh.Begin(owner,display,routes,99));
+    assert(!refresh.Request(owner+1,display,101) && !refresh.Request(owner,display+1,101));
+    assert(refresh.Request(owner,display,101)==token);
+    assert(!refresh.Submit(owner,display,token,0,routes,true,102));
+    assert(!refresh.Submit(owner,display,token,source,routes,false,102));
+    assert(!refresh.Submit(owner,display,token+1,source,routes,true,102));
+    assert(!refresh.Submit(owner,display,token,source,{1,{left.policyRoute,0}},true,102));
+    assert(refresh.Submit(owner,display,token,source,routes,true,103));
+    assert(!refresh.Submit(owner,display,token,source+1,routes,true,103));
+    const auto leftFrame=refresh.Frame(0), rightFrame=refresh.Frame(1);
+    assert(leftFrame.generation==token && leftFrame.source==source && rightFrame.source==source);
+    const auto l=left.Back(), r=right.Back();
+    assert(l>=0 && r>=0);
+    assert(left.PresentNeutral(l,rightFrame,owner,true)<0);
+    assert(left.PresentNeutral(l,leftFrame,owner+1,true)<0);
+    assert(left.PresentNeutral(l,leftFrame,owner,false)<0);
+    assert(left.PresentNeutral(l,leftFrame,owner,true)==0);
+    assert(right.PresentNeutral(r,rightFrame,owner,true)==0);
+
+    bool rightConnected=true;
+    const auto fronts=[&](const brook::RtxNeutralFrame (&frames)[2],uint32_t heads) {
+        return heads==3 && left.NeutralOnFront(frames[0],owner,true) &&
+            right.NeutralOnFront(frames[1],owner,rightConnected);
+    };
+    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{103}; },fronts)); // still copying
+    refresh.Complete(3,104);
+    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{105}; },fronts)); // arm alone
+    ++g.c.loadvManual[0];
+    assert(left.Poll()==FlipState::Idle);
+    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{106}; },fronts)); // only one head loaded
+    ++g.c.loadvManual[1];
+    assert(right.Poll()==FlipState::Idle);
+    auto wrongBo=leftFrame;
+    ++wrongBo.source;
+    assert(!left.NeutralOnFront(wrongBo,owner,true));
+    assert(!refresh.Consume(token,owner,display+1,routes,[] { return uint64_t{107}; },fronts));
+    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{1600}; },fronts));
+    uint64_t slow=1599;
+    assert(!refresh.Consume(token,owner,display,routes,[&] { return slow++; },fronts));
+    rightConnected=false;
+    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{108}; },fronts));
+    rightConnected=true;
+    assert(refresh.Consume(token,owner,display,routes,[] { return uint64_t{109}; },fronts));
+    assert(!refresh.Consume(token,owner,display,routes,[] { return uint64_t{110}; },fronts));
+    auto orphan=refresh.Begin(owner,display,routes,111);
+    assert(orphan>token && !refresh.Submit(owner,display,token,source,routes,true,112));
+    assert(refresh.Submit(owner,display,orphan,source,routes,true,112));
+    refresh.Complete(1,113);
+    assert(!refresh.Consume(orphan,owner,display,routes,[] { return uint64_t{114}; },fronts));
+    right.InvalidatePolicyRoute();
+    assert(!right.NeutralOnFront(rightFrame,owner,true));
+    ++g.c.loadvManual[0];
+    left.TickVblank(); // release the previous front before reserving this slot
+    assert(left.Present(left.Back())==0); // ordinary flip must supersede the receipt
+    assert(!left.NeutralOnFront(leftFrame,owner,true));
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 static void TestKernelPairingRasterLease() {
     DRig g;
     assert(g.d->Up0() && g.d->Up1());
@@ -1384,6 +1455,7 @@ static void TestKernelPairingRasterLease() {
 
 int main(){
     TestPairingRetirement();
+    TestNeutralRefresh();
     TestKernelPairingRasterLease();
     TestQuiescePresentQueue();
     TestGlassPolicyTransaction();

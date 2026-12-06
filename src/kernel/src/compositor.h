@@ -343,7 +343,16 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t fullscreenOutput = NvGlassAnyOutput, uint64_t fullscreenBaseline = 0,
                                  uint64_t fullscreenModifier=0,uint64_t policyMarker=0,bool drewBlur=false,
                                  uint64_t policySerial=0,const NvGlassClientUpdate* client=nullptr,
-                                 uint32_t skipOutput=NvGlassAnyOutput,uint64_t replacementGeneration=0);
+                                 uint32_t skipOutput=NvGlassAnyOutput,uint64_t replacementGeneration=0
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+                                 ,uint64_t neutralTicket=0
+#endif
+                                 );
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display);
+int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket);
+bool CompositorConsumeNvNeutral(uint64_t owner,uint64_t display,uint64_t ticket);
+#endif
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);
 

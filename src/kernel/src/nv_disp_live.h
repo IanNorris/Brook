@@ -78,6 +78,10 @@ int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase,
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 class RtxPairingNvLease;
 class RtxPairingVisiblePrompt;
+struct RtxNeutralFrame;
+struct RtxNeutralRoutes;
+bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes);
+bool NvGlassNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads);
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease);
 bool NvGlassRetirePairingRaster(RtxPairingNvLease& lease);
 #endif
@@ -87,7 +91,7 @@ int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t heig
                        uint64_t policyMarker,uint64_t policyMaterial,
                        uint64_t owner,uint64_t display,uint64_t replacementGeneration
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-                       , RtxPairingNvLease* pairingRaster=nullptr
+                       , RtxPairingNvLease* pairingRaster=nullptr, const RtxNeutralFrame* neutral=nullptr
 #endif
                        );
 enum class NvGlassCaptureResult : uint8_t { Live, Missing, Busy, Ready };

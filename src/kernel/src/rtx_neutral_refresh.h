@@ -1,0 +1,104 @@
+#pragma once
+
+#include <stdint.h>
+
+namespace brook {
+
+struct RtxNeutralFrame {
+    uint64_t generation=0, owner=0, display=0, source=0, route=0;
+    uint32_t head=0;
+
+    bool operator==(const RtxNeutralFrame& other) const {
+        return generation && generation==other.generation && owner==other.owner &&
+            display==other.display && source==other.source && route==other.route && head==other.head;
+    }
+};
+
+struct RtxNeutralRoutes {
+    uint32_t heads=0;
+    uint64_t route[2]{};
+
+    bool Valid() const {
+        return heads && !(heads&~3u) && bool(heads&1)==bool(route[0]) &&
+            bool(heads&2)==bool(route[1]);
+    }
+    bool operator==(const RtxNeutralRoutes& other) const {
+        return heads==other.heads && route[0]==other.route[0] && route[1]==other.route[1];
+    }
+};
+
+// Serialized by the compositor frame lifetime lock. The ticket carries no
+// pairing or pixel data. Window flippers prove CE and LOADV separately.
+class RtxNeutralRefresh {
+public:
+    uint64_t Begin(uint64_t owner,uint64_t display,RtxNeutralRoutes routes,uint64_t now)
+    {
+        if((next_ && now<start_) || (phase_!=Phase::None && InTime(now)))return 0;
+        if(!owner || !display || !routes.Valid() || next_==~uint64_t{0} ||
+           now>~uint64_t{0}-Lifetime)return 0;
+        owner_=owner;
+        display_=display;
+        routes_=routes;
+        start_=now;
+        ++next_;
+        source_=0;
+        phase_=Phase::Requested;
+        return next_;
+    }
+
+    uint64_t Request(uint64_t owner,uint64_t display,uint64_t now) const
+    {
+        return phase_==Phase::Requested && Current(owner,display,now)?next_:0;
+    }
+
+    bool Submit(uint64_t owner,uint64_t display,uint64_t token,uint64_t source,
+                RtxNeutralRoutes routes,bool full,uint64_t now)
+    {
+        if(!token || !source || !full || !(routes==routes_) || Request(owner,display,now)!=token)
+            return false;
+        source_=source;
+        phase_=Phase::Copying;
+        return true;
+    }
+
+    RtxNeutralFrame Frame(unsigned head) const
+    {
+        if(head>=2 || !(routes_.heads&(1u<<head)) || phase_<Phase::Copying)return {};
+        return {next_,owner_,display_,source_,routes_.route[head],head};
+    }
+
+    void Complete(uint32_t accepted,uint64_t now)
+    {
+        if(phase_==Phase::Copying)
+            phase_=accepted==routes_.heads && InTime(now)?Phase::AwaitLoadv:Phase::None;
+    }
+
+    template<class Clock,class OnFront>
+    bool Consume(uint64_t token,uint64_t owner,uint64_t display,RtxNeutralRoutes routes,
+                 Clock clock,OnFront onFront)
+    {
+        const uint64_t before=clock();
+        if(phase_!=Phase::AwaitLoadv || token!=next_ || !Current(owner,display,before) ||
+           !(routes==routes_))return false;
+        const RtxNeutralFrame marks[2]{Frame(0),Frame(1)};
+        if(!onFront(marks,routes.heads))return false;
+        const uint64_t after=clock();
+        if(after<before || !InTime(after))return false;
+        phase_=Phase::None;
+        return true;
+    }
+
+private:
+    enum class Phase { None, Requested, Copying, AwaitLoadv };
+    static constexpr uint64_t Lifetime=1500;
+    bool InTime(uint64_t now) const { return now>=start_ && now-start_<Lifetime; }
+    bool Current(uint64_t owner,uint64_t display,uint64_t now) const {
+        return owner==owner_ && display==display_ && InTime(now);
+    }
+
+    Phase phase_=Phase::None;
+    RtxNeutralRoutes routes_{};
+    uint64_t next_=0, owner_=0, display_=0, source_=0, start_=0;
+};
+
+} // namespace brook

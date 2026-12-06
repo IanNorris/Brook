@@ -179,6 +179,19 @@ struct BrookGpuNvPresent {
     uint32_t width, height, stride; // stride in bytes; packed BGRA8
 };
 
+/* Optional ordinary full-frame refresh. Query replies with generation zero
+ * when no request is pending. The echo is associated with one completed
+ * renderer frame, and is not an acknowledgement of kernel scanout. */
+#define BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY 74
+#define BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME 75
+struct BrookGpuNvNeutralQuery {
+    uint64_t display, generation;
+};
+struct BrookGpuNvNeutralFrame {
+    struct BrookGpuNvPresent frame;
+    uint64_t generation;
+};
+
 struct BrookGpuNvRegionalPresent {
     struct BrookGpuNvPresent frame;
     uint64_t serial, base; // base is the last frame acknowledged to this renderer

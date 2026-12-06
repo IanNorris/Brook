@@ -70,6 +70,7 @@ struct FullscreenCounters {
 static struct FullscreenCounters g_fullscreenStats[FULLSCREEN_OUTCOMES];
 static struct DesktopFullscreenSource g_fullscreenShown;
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
+static int g_nvNeutralSupported;
 static int g_nvDirectScanout,g_nvDirectProvisioned,g_nvDirectPolicyUnsupported;
 static uint64_t g_nvDirectReplacement,g_nvDirectPolicyNextNs;
 static int g_nvDirectHeld;
@@ -1573,6 +1574,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     const int traceEnabled=getenv("BROOK_RENDER_TIMELINE")!=NULL;
     const uint64_t traceStart=traceEnabled?monotonic_ns():0;
     nv_direct_poll();
+    struct BrookGpuNvNeutralQuery refresh={0};
+    if(g_nvNeutralSupported &&
+       syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY,&refresh,0,0,0,0))
+        refresh=(struct BrookGpuNvNeutralQuery){0};
     g_gpuChannel.blockAccept=g_directMachine.held!=0 || g_nvDirectHeld;
     desktop_gpu_channel_poll(&g_gpuChannel);
     if(g_directMachine.held && g_gpuChannel.peer<0)direct_scanout_leave();
@@ -1769,6 +1774,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     timing[1]=monotonic_ns();
     struct BackdropIdentity identity={backdrop.layers[0].incarnation,backdrop.layers[0].generation,
         backdrop.layers[0].bytes,backdrop.layers[0].width,backdrop.layers[0].height};
+    const uint64_t neutral=refresh.display==identity.display && !g_nvDirectReplacement?
+        refresh.generation:0;
     stage="backdrop_capture";
     const int reuseBackdrop=backdrop_cache_matches(ctx->backdropIdentity,identity,background->size,background->handle!=0);
     if(!reuseBackdrop){
@@ -2024,7 +2031,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     chromeEndNs=monotonic_ns();
     track->count=layers.count;track->valid=trackOk;
     struct DesktopFocusInfo focus;focus_query(&focus);
-    if(!g_nvDirectReplacement && (g_nvFullscreenCopy || g_nvDirectScanout) && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
+    if(!neutral && !g_nvDirectReplacement && (g_nvFullscreenCopy || g_nvDirectScanout) && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
         fullscreenObserved=1;
         fullscreenSource.window=focus.window;
         fullscreenSource.incarnation=focus.incarnation;
@@ -2128,7 +2135,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         g_glassPolicyKernel.display==identity.display && matchingBlur && (!frameBlur || !g_backdropUnavailable)?g_glassPolicyKernel.revision:0;
     const bool policyFull=g_nvGlass && ((policyAwaiting && policyMarker) ||
         desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur));
-    if(policyFull || g_nvDirectReplacement)fullscreenObserved=0;
+    if(neutral || policyFull || g_nvDirectReplacement)fullscreenObserved=0;
     track->glassKey=bodyKey?quad_backdrop_mix(blur.damageKey,bodyKey):blur.damageKey;
     track->glassDamage=track->bodyDamage;
     for(unsigned n=0;n<blur.count;++n){
@@ -2261,7 +2268,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         direct_scanout_leave();
         result=2;stage="client_scanout_restore";goto done;
     }
-    const int forceFull=cursorHandoff || g_directMachine.fullDrawOwed || policyFull || g_nvDirectReplacement;
+    const int forceFull=cursorHandoff || g_directMachine.fullDrawOwed || policyFull || g_nvDirectReplacement || neutral;
     if(g_directMachine.fullDrawOwed)baselineTicket=0;
     struct DesktopDamageSet damage=forceFull?(struct DesktopDamageSet){1,{{0,0,width,height}}}:
         desktop_damage_current(ctx->damage,identity.display,identity.generation,width,height,footprint);
@@ -2522,7 +2529,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         struct DesktopDamageSet draw={1,{{0,0,width,height}}};
         if(fullscreenScanned)draw=siblingDraw;
-        else if(!g_nvDirectReplacement && g_nvRegionalDraw && ctx->nvOutputReady && tracked && damage.count && damagePixels<(uint64_t)width*height){
+        else if(!neutral && !g_nvDirectReplacement && g_nvRegionalDraw && ctx->nvOutputReady && tracked && damage.count && damagePixels<(uint64_t)width*height){
             struct DesktopDamageRect bounds=damage.rects[0];
             for(uint32_t i=1;i<damage.count;++i){
                 const struct DesktopDamageRect *r=&damage.rects[i];
@@ -2554,7 +2561,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             drawPixels+=(uint64_t)(r->right-r->left)*(uint64_t)(r->bottom-r->top);
             if(i)area=desktop_damage_union(area,*r);
         }
-        uint64_t base=ctx->nvOutputReady && !policyFull && !g_nvDirectReplacement?g_nvPresentedSequence:0;
+        uint64_t base=ctx->nvOutputReady && !policyFull && !g_nvDirectReplacement && !neutral?g_nvPresentedSequence:0;
         /* The retained BO is only a valid baseline after its frame presents.
          * A failed submission or handoff can leave the desktop and BO unequal. */
         ctx->nvOutputReady=0;
@@ -2701,15 +2708,18 @@ nv_quad_replan:
         const struct BrookGpuNvDirectSibling sibling={.regions=regionalRects,.output=g_nvDirect.output,
             .window=g_nvDirect.identity.window,.incarnation=g_nvDirect.identity.incarnation,.offer=g_nvDirect.token};
         const struct BrookGpuNvDirectReplacement replacement={request,g_nvDirectReplacement};
+        const struct BrookGpuNvNeutralFrame neutralFrame={request,neutral};
         // A direct sibling or retirement replacement never supplies a
         // guarded Glass policy witness. A subsequent matched frame can.
-        const int presentOp=replacement.generation?BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT:
+        const int presentOp=neutral && fullDraw?BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME:
+            replacement.generation?BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT:
             fullscreenScanned?BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING:
             policyFrame.revision?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME:
             partialProof?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL:
             useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
             g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
-        const void *presentRequest=replacement.generation?(const void *)&replacement:
+        const void *presentRequest=presentOp==BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME?(const void *)&neutralFrame:
+            replacement.generation?(const void *)&replacement:
             fullscreenScanned?(const void *)&sibling:
             policyFrame.revision?(const void *)&policyFrame:
             partialProof?(const void *)&policyPartial:
@@ -2784,6 +2794,12 @@ nv_quad_replan:
         }
         nv_timing_report(width,height,presentEnd);
         if(presentError){
+            if(presentOp==BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME && presentError==ESTALE){
+                g_nvPresentedSequence=0;
+                if(g_trackDisplayed)g_trackDisplayed->valid=0;
+                result=2;
+                goto done;
+            }
             if(fullscreenScanned){
                 result=2;g_appWakeNs=monotonic_ns()+2000000ull;
                 if(g_trackDisplayed)g_trackDisplayed->valid=0;
@@ -2797,9 +2813,10 @@ nv_quad_replan:
         ++g_quadSubmitted;
         for(unsigned i=0;i<layers.count;++i)frameDirect+=layerOffer[i]!=NULL;
         ctx->nvOutputReady=1;
-        if(g_nvRegionalDraw)g_nvPresentedSequence=regional.serial;
+        const bool neutralPresented=presentOp==BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME;
+        if(g_nvRegionalDraw)g_nvPresentedSequence=neutralPresented?0:regional.serial;
         attemptPartial=drawPixels<(uint64_t)width*height;
-        desktop_glass_policy_handoff(&g_glassPolicy,blurRevision,!attemptPartial,
+        if(!neutralPresented)desktop_glass_policy_handoff(&g_glassPolicy,blurRevision,!attemptPartial,
                                       g_rendererCapsKnown,frameBlur,
                                       brook_vk_quad_pass_drew_blur(ctx->quad),presentEnd);
         statsShaded=g_nvRegionalDraw?ctx->plan->pixelsShaded:drawPixels;
@@ -3923,6 +3940,9 @@ int main(int argc,char **argv){
             }
             usleep(100000);
         }
+        struct BrookGpuNvNeutralQuery probe={0};
+        g_nvNeutralSupported=!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY,&probe,0,0,0,0) ||
+            errno==EAGAIN;
         g_nvFullscreenCopy=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP,0,0,0,0,0)==1;
         g_nvDirectProvisioned=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_DIRECT_CAP,0,0,0,0,0)==1;
         nv_direct_poll();

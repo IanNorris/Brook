@@ -2083,6 +2083,38 @@ static bool NvGlassPairingConnectedLocked(uint32_t head)
         !(NvGlassBlankedHeadMask()&(1u<<head)) && NvAuxSinkDetect(kDpWatchRoutes[head].aux)>0;
 }
 
+bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes)
+{
+    routes={};
+    if(!heads || (heads&~3u))return false;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return false;
+    RtxNeutralRoutes candidate{heads,{}};
+    for(unsigned head=0;head<NvGlassHeads;++head) {
+        if(!(heads&(1u<<head)))continue;
+        if(NvGlassPairingConnectedLocked(head))candidate.route[head]=g_driver.f[head].policyRoute;
+    }
+    NvAuxRelease(lock);
+    if(!candidate.Valid())return false;
+    routes=candidate;
+    return true;
+}
+
+bool NvGlassNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads)
+{
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return false;
+    g_driver.Tick();
+    const uint64_t owner=DesktopNvRendererCurrentOwner();
+    bool complete=heads && !(heads&~3u);
+    for(unsigned head=0;complete && head<NvGlassHeads;++head) {
+        if(!(heads&(1u<<head)))continue;
+        complete=g_driver.f[head].NeutralOnFront(frames[head],owner,NvGlassPairingConnectedLocked(head));
+    }
+    NvAuxRelease(lock);
+    return complete;
+}
+
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
 {
     RtxPairingVisiblePrompt receipt{};
@@ -2136,12 +2168,12 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint64_t policyMarker,uint64_t policyMaterial,
                        uint64_t owner,uint64_t display,uint64_t replacementGeneration
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-                       , RtxPairingNvLease* pairingRaster
+                       , RtxPairingNvLease* pairingRaster, const RtxNeutralFrame* neutral
 #endif
                        ){
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    if(pairingRaster && (damage || fullscreenCopy || fullscreenModifier || replacementGeneration ||
-       policyMarker))return -22;
+    if((pairingRaster && neutral) || ((pairingRaster || neutral) &&
+       (damage || fullscreenCopy || fullscreenModifier || replacementGeneration || policyMarker)))return -22;
 #endif
     const auto timing=CursorTimingBeginStall();
     NvGlassCrop crop;
@@ -2252,6 +2284,11 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         job.dst_vram=p.vram[bb]+uint64_t(copy.y0)*job.dst_pitch+uint32_t(copy.x0)*4;
         job.video_src=blockHeight?video:video+crop.offset+uint64_t(copy.y0)*stride+uint32_t(copy.x0)*4;
         job.video_block_height=uint8_t(blockHeight);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        if(neutral && (neutral->head!=head || neutral->owner!=owner || neutral->display!=display ||
+           neutral->route!=f.policyRoute || neutral->source!=NvPrimeIdentity(prime) ||
+           !DesktopNvRendererOwnedBy(owner) || !NvGlassPairingConnectedLocked(head)))return -116;
+#endif
         const auto captureSession=SessionLockCaptureEpoch();
         p.capture.Invalidate(bb);
         uint64_t bytes=0;uint32_t ticket=0;
@@ -2371,6 +2408,13 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                 stillProtected && NvGlassPairingConnectedLocked(head),DesktopNvRendererCurrentOwner(),f);
             if(!queued || !pairingRaster->CleanSubmitted())p.glassEpoch[bb]=0;
             if(!queued){frames.Reset();return -116;}
+        } else if(neutral) {
+            if(f.PresentNeutral(bb,*neutral,DesktopNvRendererCurrentOwner(),
+                                NvGlassPairingConnectedLocked(head))<0){
+                p.glassEpoch[bb]=0;
+                frames.Reset();
+                return -116;
+            }
         } else
 #endif
         if(f.Present(bb,mark,policyMaterial,replacement)<0){frames.Reset();return -5;}

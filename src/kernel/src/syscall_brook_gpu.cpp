@@ -366,6 +366,25 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
         return 0;
     }
     if (!DesktopNvRendererOwnedBy(owner)) return -EPERM;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(op==BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY) {
+        BrookGpuNvNeutralQuery query{};
+        const int result=CompositorReadNvNeutral(owner,query.display,query.generation);
+        if(result)return result;
+        return CopyToUser(arg,&query,sizeof(query))?0:-EFAULT;
+    }
+    if(op==BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME) {
+        BrookGpuNvNeutralFrame echo{};
+        if(!CopyFromUser(&echo,arg,sizeof(echo)))return -EFAULT;
+        const auto& frame=echo.frame;
+        if(!echo.generation || !BrookGpuNvGlassFrameFits(frame.width,frame.height) ||
+           frame.stride!=frame.width*4u || frame.fd<0 || uint32_t(frame.fd)>=MAX_FDS)return -EINVAL;
+        FdRef source(proc,frame.fd);
+        if(!source || source->type!=FdType::NvPrime || !source->handle)return -EBADF;
+        return CompositorPresentNvGlass(owner,frame.display,source->handle,frame.width,frame.height,
+            frame.stride,0,0,nullptr,NvGlassAnyOutput,0,0,0,false,0,nullptr,NvGlassAnyOutput,0,echo.generation);
+    }
+#endif
     if (op==BROOK_GPU_HANDOFF_NV_GLASS_POLICY) {
         BrookGpuGlassPolicy policy{};
         if(!CopyFromUser(&policy,arg,sizeof(policy)))return -EFAULT;
@@ -618,6 +637,10 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         BootFeatureApplied(flag);
         return 0;
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(op==BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY || op==BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME)
+        return a || b || c || d ? -EINVAL : NvRendererHandoff(op,arg,0);
+#endif
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||

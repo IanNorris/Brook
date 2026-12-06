@@ -64,6 +64,8 @@
 #include "input.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 #include "rtx_pairing_desktop.h"
+#include "rtx_neutral_refresh.h"
+#include "nv_drm.h"
 #endif
 #include "net.h"
 #include "display.h"
@@ -7145,12 +7147,71 @@ int64_t CompositorNvDirectPolicy(int mode,uint64_t observer, ::BrookGpuNvDirectP
     return result;
 }
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+static RtxNeutralRefresh g_rtxNeutral;
+
+static bool NeutralAvailable()
+{
+    uint64_t captureEpoch=0;
+    return !CompositorKernelScreen() && !g_gopWriter &&
+        (!g_rtxPairingDesktop || !g_rtxPairingDesktop->Protected()) &&
+        g_rtxPairingCaptureFence.TryStamp(captureEpoch);
+}
+
+uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display)
+{
+    CompositorMutexGuard frame(&g_linearDisplayFrameLock);
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    RtxNeutralRoutes routes{};
+    if(!NeutralAvailable() || !DesktopNvRendererOwnedBy(owner) || display!=g_displayGeneration ||
+       !NvGlassNeutralRoutes(GlassPolicyHeads(),routes))return 0;
+    return g_rtxNeutral.Begin(owner,display,routes,ApicTickCount());
+}
+
+int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
+{
+    display=ticket=0;
+    if(!KMutexTryLock(&g_linearDisplayFrameLock))return -11;
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        if(NeutralAvailable() && DesktopNvRendererOwnedBy(owner)) {
+            ticket=g_rtxNeutral.Request(owner,g_displayGeneration,ApicTickCount());
+            if(ticket)display=g_displayGeneration;
+        }
+    }
+    KMutexUnlock(&g_linearDisplayFrameLock);
+    return 0;
+}
+
+bool CompositorConsumeNvNeutral(uint64_t owner,uint64_t display,uint64_t ticket)
+{
+    CompositorMutexGuard frame(&g_linearDisplayFrameLock);
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    RtxNeutralRoutes routes{};
+    if(!NeutralAvailable() || !DesktopNvRendererOwnedBy(owner) || display!=g_displayGeneration ||
+       !NvGlassNeutralRoutes(GlassPolicyHeads(),routes))return false;
+    return g_rtxNeutral.Consume(ticket,owner,display,routes,ApicTickCount,NvGlassNeutralFronts);
+}
+
+struct NeutralSubmission {
+    bool bound=false;
+    uint32_t accepted=0;
+    ~NeutralSubmission() {
+        if(bound)g_rtxNeutral.Complete(accepted,ApicTickCount());
+    }
+};
+#endif
+
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
                                  const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline,
                                  uint64_t fullscreenModifier,uint64_t policyMarker,bool drewBlur,uint64_t policySerial,
-                                 const NvGlassClientUpdate* client,uint32_t skipOutput,uint64_t replacementGeneration)
+                                 const NvGlassClientUpdate* client,uint32_t skipOutput,uint64_t replacementGeneration
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+                                 ,uint64_t neutralTicket
+#endif
+                                 )
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -7251,6 +7312,17 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             retained|=1u<<head;
         }
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    NeutralSubmission neutral{};
+    if(neutralTicket) {
+        RtxNeutralRoutes routes{};
+        const bool full=NeutralAvailable() && !sibling && !client && !fullscreenWindow &&
+            !fullscreenModifier && !damage && !policyMarker && !policySerial && !replacementGeneration;
+        if(!full || !NvGlassNeutralRoutes(policyHeads,routes) ||
+           !g_rtxNeutral.Submit(owner,display,neutralTicket,NvPrimeIdentity(prime),routes,true,now))return -116;
+        neutral.bound=true;
+    }
+#endif
     uint32_t expected=0, presented=0;
     int64_t failure=-95;
     bool repair=false, unsupportedOutput=false, refusedHead=false, keptOnRetry=false;
@@ -7270,12 +7342,15 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             failure=-16;
             continue;
         }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        const auto neutralMark=neutral.bound?g_rtxNeutral.Frame(head):RtxNeutralFrame{};
+#endif
         const int64_t result=client && !sibling ? NvGlassDirectPresent(head,prime,stride,layout.rect(i),*client,epoch) :
             NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow && !sibling,
                            damage,fullscreenModifier,proofMaterial?policyMarker:0,proofMaterial,
                            owner,display,replacementGeneration
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
-                           , pairing?g_rtxPairingDesktop->Present(head):nullptr
+                           , pairing?g_rtxPairingDesktop->Present(head):nullptr, neutral.bound?&neutralMark:nullptr
 #endif
                            );
         // A BO that cannot be copied by the fullscreen path can still be composited.
@@ -7354,6 +7429,12 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     if(!expected)return -11; // all outputs are asleep or absent
     if(!presented)return failure;
     if(!regionalComplete)return presented==expected ? -11 : failure;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(neutral.bound) {
+        if(presented!=policyHeads || (active&policyHeads)!=policyHeads)return -116;
+        neutral.accepted=presented;
+    }
+#endif
     CompositorRecordDesktopPresent();
     return 0;
 }

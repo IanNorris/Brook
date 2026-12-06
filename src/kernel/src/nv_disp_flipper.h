@@ -14,6 +14,7 @@
 #include "display_output.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "rtx_pairing_ce_present.h"
+#include "rtx_neutral_refresh.h"
 #endif
 
 namespace brook::nvdisp {
@@ -74,6 +75,7 @@ template<typename B> struct NvWindowFlipper{
     uint64_t replacementTag[kMaxBuffers]{}, confirmedReplacement=0;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     PairingCleanRaster pairingClean[kMaxBuffers]{}, pairingOpaque[kMaxBuffers]{};
+    RtxNeutralFrame neutralFrame[kMaxBuffers]{};
 #endif
     uint64_t armedAtUs=0;uint32_t armedTarget=0,armedIso=0;
     FlipStats st{};
@@ -250,6 +252,7 @@ template<typename B> struct NvWindowFlipper{
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
         pairingClean[slot]={};
         pairingOpaque[slot]={};
+        neutralFrame[slot]={};
 #endif
     }
     void InvalidatePolicyRoute() {
@@ -288,10 +291,28 @@ template<typename B> struct NvWindowFlipper{
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
         pairingClean[buf]={};
         pairingOpaque[buf]={};
+        neutralFrame[buf]={};
 #endif
         return PresentReady(buf);
     }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+    int PresentNeutral(int8_t buf,const RtxNeutralFrame& frame,uint64_t owner,bool connected) {
+        if(!connected || !loadvLive || clientUncertain || !owner || frame.owner!=owner ||
+           !frame.generation || !frame.display || !frame.source || frame.head!=head ||
+           frame.route!=policyRoute)return -1;
+        const int result=Present(buf);
+        if(result>=0)neutralFrame[buf]=frame;
+        return result;
+    }
+    bool NeutralOnFront(const RtxNeutralFrame& frame,uint64_t owner,bool connected) const {
+        const auto matches=[&](int8_t slot) {
+            return slot>=0 && slot<int8_t(nbuf) && neutralFrame[slot]==frame;
+        };
+        return connected && Live() && loadvLive && !clientUncertain && owner && frame.owner==owner &&
+            frame.head==head && frame.route==policyRoute && matches(front) && flipLogN &&
+            flipLog[(flipLogN-1)%kFlipLog].buf==front &&
+            (armed<0 || matches(armed)) && (queued<0 || matches(queued));
+    }
     int PresentPairingRaster(int8_t buf,const PairingCleanRaster& frame,uint64_t currentOwner,bool opaque) {
         if (!frame.owner || frame.owner!=currentOwner || !frame.generation || !frame.scene ||
             frame.head!=head || frame.route!=policyRoute || !loadvLive || clientUncertain) return -1;
