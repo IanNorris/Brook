@@ -2149,7 +2149,9 @@ RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock))return receipt;
     const auto& frame=lease.Frame();
-    if(frame.head<NvGlassHeads && g_rtxPairingCaptureFence.Holds(frame.generation,false) &&
+    // An opaque prompt is only shown while its capture generation is
+    // visible (closed to exports); Dismiss clears that before cleanup.
+    if(frame.head<NvGlassHeads && g_rtxPairingCaptureFence.Holds(frame.generation,true) &&
        NvGlassPairingConnectedLocked(frame.head)) {
         g_driver.Tick();
         receipt=lease.VisiblePrompt(g_driver.f[frame.head],DesktopNvRendererCurrentOwner(),
