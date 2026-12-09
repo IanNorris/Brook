@@ -360,6 +360,33 @@ add_host_test(test_debug_pairing_store "${BROOK_ROOT}/tools/debug_pairing_store.
 target_compile_options(test_debug_pairing_store PRIVATE "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/tools")
 add_host_test(test_debug_pairing_wire)
 target_compile_options(test_debug_pairing_wire PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+# The RTX recovery record derives fingerprints with the pinned BoringSSL
+# provider (Ed25519/SHA-256), the same one the static worker links. The host
+# archive lives outside the repository; point BROOK_DEBUG_PAIRING_PROVIDER at
+# the provider directory (host-build/libcrypto.a + source/boringssl-<rev>).
+set(BROOK_DEBUG_PAIRING_PROVIDER "" CACHE PATH "Pinned BoringSSL provider directory for pairing host tests")
+set(brookPairingProvider "${BROOK_DEBUG_PAIRING_PROVIDER}")
+if(brookPairingProvider STREQUAL "" AND DEFINED ENV{BROOK_DEBUG_PAIRING_PROVIDER})
+    set(brookPairingProvider "$ENV{BROOK_DEBUG_PAIRING_PROVIDER}")
+endif()
+if(brookPairingProvider STREQUAL "" AND EXISTS "${BROOK_ROOT}/../dell-debug-pairing/build/proof/provider/host-build/libcrypto.a")
+    get_filename_component(brookPairingProvider "${BROOK_ROOT}/../dell-debug-pairing/build/proof/provider" ABSOLUTE)
+endif()
+set(brookPairingProviderInclude
+    "${brookPairingProvider}/source/boringssl-33cc43e307e3c60cc2fe31a4623596ba34cab2d1/include")
+if(NOT brookPairingProvider STREQUAL "" AND EXISTS "${brookPairingProvider}/host-build/libcrypto.a"
+        AND EXISTS "${brookPairingProviderInclude}/openssl/curve25519.h")
+    add_host_test(test_rtx_pairing_recovery "${BROOK_ROOT}/tools/rtx_pairing_recovery.cpp"
+        "${BROOK_ROOT}/tools/debug_pairing_store.cpp")
+    target_include_directories(test_rtx_pairing_recovery SYSTEM PRIVATE "${brookPairingProviderInclude}")
+    target_compile_options(test_rtx_pairing_recovery PRIVATE "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/tools")
+    target_link_libraries(test_rtx_pairing_recovery PRIVATE "${brookPairingProvider}/host-build/libcrypto.a")
+else()
+    # Keep the test visible in ctest output instead of silently dropping it.
+    add_test(NAME test_rtx_pairing_recovery COMMAND sh -c
+        "echo 'test_rtx_pairing_recovery: set BROOK_DEBUG_PAIRING_PROVIDER to the pinned BoringSSL provider'; exit 77")
+    set_tests_properties(test_rtx_pairing_recovery PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 add_host_test(test_debug_pairing_lifecycle)
 target_compile_options(test_debug_pairing_lifecycle PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 set(BROOK_RTX_PAIRING_WORKER_SHA256 8f451674005f67ee8e3100cb43016d80f2775d5145ebcf9cbae1a392ae876791)
