@@ -310,6 +310,18 @@ bool Authenticate(Session& session, const uint8_t (&client)[BrookBridgeV3ClientB
 }
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+// A paired close before the challenge is silent on the wire. Name the reason
+// locally (no key or identity bytes), at most once per reason change.
+bool PairedRefusal(const char* reason)
+{
+    static const char* last=nullptr;
+    if (reason != last) {
+        last = reason;
+        KPrintf("BRIDGE_V3_PAIRED refused=%s\n", reason);
+    }
+    return false;
+}
+
 bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3ClientBytes],
                         BrookBridgeV3ClientHello& request, PairedCommand& grant, uint64_t deadline)
 {
@@ -317,16 +329,20 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
     return false;
 #endif
     if (!BrookBridgeV3DecodePairedClient(&request, client) ||
-        request.protocol != BrookBridgeV3Command ||
-        !pairingBootReady || !UsbSystemPairingBackingAvailable())
-        return false;
+        request.protocol != BrookBridgeV3Command)
+        return PairedRefusal("decode");
+    if (!pairingBootReady) return PairedRefusal("boot_not_ready");
+    if (!UsbSystemPairingBackingAvailable()) return PairedRefusal("backing");
     uint8_t key[32]{};
     EphemeralKey deviceSeed;
     const uint64_t checked = CheckedPairingVolume();
+    const char* refusal = "operator_unknown";
     {
         PairedPolicyGuard lock;
-        if (!checked || checked != pairedVolume) return false;
-        for (unsigned i=0;i<pairedOperatorCount;++i) {
+        if (!pairedOperatorCount) refusal = "no_policy";
+        else if (!checked || checked != pairedVolume) refusal = checked ? "volume_mismatch" : "volume";
+        const unsigned count = checked && checked == pairedVolume ? pairedOperatorCount : 0;
+        for (unsigned i=0;i<count;++i) {
             if (!BrookUpdateEqual(pairedOperators[i].id,request.operator_id,sizeof(request.operator_id)))
                 continue;
             memcpy(key,pairedOperators[i].key,sizeof(key));
@@ -336,7 +352,7 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
             break;
         }
     }
-    if (!grant.generation) return false;
+    if (!grant.generation) return PairedRefusal(refusal);
     EphemeralKey privateKey;
     BrookBridgeV3ServerHello challenge{};
     if (!StrongRandomBytes(privateKey.bytes,sizeof(privateKey.bytes)) ||
