@@ -1,0 +1,669 @@
+// Host test for the RTX pairing runtime: the whole two-stage protected panel
+// flow on a fake dual-head NV driver (neutral frames, CE copies, LOADV
+// latches and slot retirement), plus the refusal cases.
+#include "rtx_pairing_runtime.h"
+#include "rtx_pairing_painter.h"
+#include "chrome_style.h"
+#include "memory/physical_memory.h"
+#include "memory/virtual_memory.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+
+namespace {
+constexpr uint64_t PageBytes = 4096;
+constexpr unsigned PoolPages = 8192; // 32 MiB of fake low memory
+alignas(4096) uint8_t pool[PoolPages * PageBytes];
+bool used[PoolPages];
+unsigned allocated = 0, freed = 0;
+} // namespace
+
+namespace brook {
+PhysicalAddress PmmAllocPagesBelow(uint64_t pages, uint64_t limit, MemTag tag, uint16_t pid, PmmOwner)
+{
+    assert(pages && limit == (64ull << 30) && tag == MemTag::Device && pid == KernelPid);
+    for (unsigned start = 0; start + pages <= PoolPages; ++start) {
+        unsigned run = 0;
+        while (run < pages && !used[start + run]) ++run;
+        if (run < pages) {
+            start += run;
+            continue;
+        }
+        for (unsigned i = 0; i < pages; ++i) used[start + i] = true;
+        allocated += unsigned(pages);
+        return PhysicalAddress(reinterpret_cast<uint64_t>(pool) + start * PageBytes - DIRECT_MAP_BASE);
+    }
+    return {};
+}
+void PmmFreePage(PhysicalAddress frame)
+{
+    const uint64_t offset = frame.raw() + DIRECT_MAP_BASE - reinterpret_cast<uint64_t>(pool);
+    assert(offset % PageBytes == 0 && offset / PageBytes < PoolPages && used[offset / PageBytes]);
+    // Every private page is wiped before it goes back.
+    for (uint64_t i = 0; i < PageBytes; ++i) assert(!pool[offset + i]);
+    used[offset / PageBytes] = false;
+    ++freed;
+}
+} // namespace brook
+
+extern "C" void crypto_wipe(void* memory, size_t bytes) { std::memset(memory, 0, bytes); }
+
+namespace {
+using namespace brook;
+
+constexpr uint64_t Owner = 11;
+constexpr uint32_t Width = 1920, Height = 1080;
+
+// One NV head as the presentation path sees it.
+struct Flip {
+    uint32_t head = 0;
+    uint64_t policyRoute = 7;
+    bool latched = false, connected = true, oldSlotRetired = true;
+    RtxNeutralFrame neutral{};
+    nvdisp::PairingCleanRaster clean{}, opaqueFrame{};
+    int PresentPairingRaster(int8_t, const nvdisp::PairingCleanRaster& marker, uint64_t owner, bool opaque)
+    {
+        assert(opaque && owner == marker.owner);
+        opaqueFrame = marker;
+        return 0;
+    }
+    int PresentPairingClean(int8_t, const nvdisp::PairingCleanRaster& marker, uint64_t owner,
+                            const RtxNeutralFrame* mark = nullptr)
+    {
+        assert(marker.owner == owner);
+        clean = marker;
+        neutral = mark ? *mark : RtxNeutralFrame{};
+        return 0;
+    }
+    bool NeutralOnFront(const RtxNeutralFrame& mark, uint64_t owner, bool hasLink) const
+    {
+        return latched && hasLink && owner == mark.owner && neutral == mark;
+    }
+    bool PairingOnFront(const nvdisp::PairingCleanRaster& frame, uint64_t owner, bool hasLink, bool opaque) const
+    {
+        return latched && opaque && hasLink && owner == frame.owner && opaqueFrame == frame;
+    }
+    bool PairingRetired(const nvdisp::PairingCleanRaster& marker, uint64_t owner, bool connected)
+    {
+        return connected && latched && oldSlotRetired && marker.owner == owner && marker == clean;
+    }
+};
+
+struct WorkerFake {
+    bool bootMatches = true, draining = false;
+    unsigned readyAfter = 2, readyCalls = 0;
+    unsigned starts = 0, opens = 0, fences = 0, paints = 0, stops = 0, withdrawals = 0;
+    uint64_t guard = 0;
+    RtxPairingCandidateToken token{};
+    unsigned white = 0, black = 0;
+};
+
+struct Env {
+    RtxPairingCaptureFence capture{};
+    RtxNeutralRefresh neutral{};
+    Flip flip[2]{};
+    WorkerFake worker{};
+    uint64_t now = 1000, display = 4, owner = Owner, sequence = 100, source = 50;
+    uint32_t heads = 3, scale = 100, width[2]{Width, 3840}, height[2]{Height, 2160};
+    bool auxBusy = false, available = true;
+    uint32_t tick = 1;
+    uint64_t presented[2]{};
+    char lastNote[48]{};
+    FontAtlas font{};
+    ChromeFontSet fonts{{&font, &font, &font, &font, &font, &font, &font, &font}};
+    RtxPairingRuntime runtime;
+
+    static Env& Get(void* self) { return *static_cast<Env*>(self); }
+
+    Env() : runtime(capture, neutral, Port(), Worker())
+    {
+        flip[0].head = 0;
+        flip[0].policyRoute = 7;
+        flip[1].head = 1;
+        flip[1].policyRoute = 8;
+        runtime.Initialize(sequence);
+    }
+
+    ChromeStyle Style() const { return {{}, DesktopMetricsFor(scale), &fonts, false, 255, nullptr}; }
+
+    RtxNeutralRoutes Routes() const
+    {
+        RtxNeutralRoutes routes{heads, {}};
+        for (unsigned head = 0; head < 2; ++head)
+            if ((heads & (1u << head)) && flip[head].connected) routes.route[head] = flip[head].policyRoute;
+        return routes;
+    }
+
+    RtxPairingRuntimePort Port()
+    {
+        RtxPairingRuntimePort port{};
+        port.context = this;
+        port.sample = [](void* self, RtxPairingRuntimeOutputs& out) {
+            auto& e = Get(self);
+            if (!e.owner) return false;
+            out.owner = e.owner;
+            out.display = e.display;
+            out.heads = e.heads;
+            out.scale = e.scale;
+            out.primary = 0;
+            for (unsigned head = 0; head < 2; ++head) {
+                out.width[head] = e.width[head];
+                out.height[head] = e.height[head];
+            }
+            const auto routes = e.Routes();
+            out.checked = !e.auxBusy && routes.Valid();
+            if (out.checked) out.routes = routes;
+            return true;
+        };
+        port.current = [](void* self, uint64_t owner, uint64_t display) {
+            auto& e = Get(self);
+            return owner && owner == e.owner && display == e.display;
+        };
+        port.fronts = [](void* self, const RtxNeutralFrame (&marks)[2], uint32_t heads, bool (*commit)(void*),
+                         void* context) {
+            auto& e = Get(self);
+            if (e.auxBusy) return false;
+            for (unsigned head = 0; head < 2; ++head) {
+                if (!(heads & (1u << head))) continue;
+                if (marks[head].cleanupEpoch || !e.flip[head].NeutralOnFront(marks[head], e.owner, e.flip[head].connected))
+                    return false;
+            }
+            return commit(context);
+        };
+        port.visible = [](void* self, const RtxPairingNvLease& lease) {
+            auto& e = Get(self);
+            const auto& frame = lease.Frame();
+            if (frame.head >= 2 || !e.capture.Holds(frame.generation, true)) return RtxPairingVisiblePrompt{};
+            const auto& f = e.flip[frame.head];
+            return lease.VisiblePrompt(f, e.owner, f.connected, [&] { return e.sequence; });
+        };
+        port.consent = [](void* self, RtxPairingRaster& raster) {
+            return RtxPairingPaintConsent(raster, Get(self).Style());
+        };
+        port.clock = [] { return clock; };
+        port.note = [](void* self, const char* event, uint64_t, uint64_t) {
+            auto& e = Get(self);
+            std::snprintf(e.lastNote, sizeof(e.lastNote), "%s", event);
+        };
+        return port;
+    }
+
+    RtxPairingRuntimeWorker Worker()
+    {
+        RtxPairingRuntimeWorker ops{};
+        ops.context = this;
+        ops.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard, RtxPairingRequest request) {
+            auto& e = Get(self);
+            // The consent panel is still protected while the worker starts.
+            uint64_t epoch = 0;
+            assert(proof.Valid() && guard == proof.privacyGeneration && request == RtxPairingRequest::Pair);
+            assert(!e.capture.TryStamp(epoch) && e.capture.Epoch() + 1 == guard);
+            ++e.worker.starts;
+            e.worker.guard = guard;
+            return e.worker.bootMatches;
+        };
+        ops.open = [](void* self, RtxPairingCandidateToken token, uint64_t deadline) {
+            auto& e = Get(self);
+            assert(e.worker.starts && token.prompt && token.lease == e.worker.guard && deadline > clock);
+            e.worker.token = token;
+            ++e.worker.opens;
+            return true;
+        };
+        ops.fence = [](void* self, uint64_t guard) {
+            auto& e = Get(self);
+            assert(guard == e.worker.guard);
+            ++e.worker.fences;
+        };
+        ops.ready = [](void* self, uint64_t guard, uint64_t) {
+            auto& e = Get(self);
+            assert(guard == e.worker.guard);
+            return ++e.worker.readyCalls >= e.worker.readyAfter;
+        };
+        ops.paint = [](void* self, uint64_t guard, RtxPairingRaster& raster) {
+            auto& e = Get(self);
+            uint64_t epoch = 0;
+            // The code generation is open and nothing else may capture.
+            assert(guard == e.worker.guard && e.capture.Holds(guard, true) && !e.capture.TryStamp(epoch));
+            debug_pairing::LocalView view{};
+            view.stateGeneration = 5;
+            view.codeGeneration = 9;
+            view.expiryMs = clock + 600000;
+            std::snprintf(view.words, sizeof(view.words), "%s", "amber delta harbor quiet maple orbit");
+            std::snprintf(view.qr, sizeof(view.qr), "%s",
+                          "brook-pair:v1:6f2b1c0e9a7d4c3b2a1908f7e6d5c4b3a29180f7e6d5c4b3a2918:10.0.2.15:1238");
+            std::snprintf(view.address, sizeof(view.address), "%s", "10.0.2.15:1238");
+            for (unsigned i = 0; i < 64; ++i) view.fingerprint[i] = "0123456789abcdef"[i % 16];
+            const auto style = e.Style();
+            if (!RtxPairingPaintCheckedView(raster, e.capture, {guard, 5, 9}, view, style, clock)) return false;
+            ++e.worker.paints;
+            const auto* pixels = raster.PaintBuffer();
+            for (uint32_t i = 0; i < raster.Width() * raster.Height(); ++i) {
+                e.worker.white += pixels[i] == 0xffffffffu;
+                e.worker.black += pixels[i] == 0xff000000u;
+            }
+            return true;
+        };
+        ops.withdraw = [](void* self, uint64_t) {
+            auto& e = Get(self);
+            ++e.worker.withdrawals;
+            return !e.worker.draining;
+        };
+        ops.stop = [](void* self, uint64_t) {
+            ++Get(self).worker.stops;
+            return true;
+        };
+        return ops;
+    }
+
+    RtxPairingDesktop& Desktop() { return runtime.Desktop(); }
+
+    void PresentLease(unsigned head, bool opaque, const RtxNeutralFrame* mark)
+    {
+        auto* lease = Desktop().Present(head);
+        assert(lease && lease->IsOpaque() == opaque);
+        const uint32_t w = width[head], h = height[head];
+        NvCeJob base{};
+        base.video_src = 0x1200000;
+        base.video_pitch = w * 4;
+        base.dst_vram = 0x4400000;
+        base.dst_pitch = w * 4;
+        base.width = w;
+        base.height = h;
+        const RtxPairingCeTarget target{lease->Frame(), 1, base.dst_vram, 2, w * 4, w, h};
+        const auto* job = lease->Reserve(base, target, flip[head].connected);
+        assert(job && bool(job->layer_phys) == opaque);
+        assert(lease->NoteKick(1, ++tick));
+        assert(lease->CompleteAndQueue(target, tick, 1, flip[head].connected, owner, flip[head], mark));
+    }
+
+    // The renderer: it polls for a neutral request and submits one full
+    // neutral frame. During cleanup the CE then copies the clean frame over
+    // the protected layer on each head; LOADV latches it.
+    void Render()
+    {
+        RtxPairingCleanup cleanup{};
+        RtxNeutralAuthority authority{};
+        const bool cleaning = Desktop().CleanupScope(cleanup);
+        if (cleaning) {
+            authority = cleanup.authority;
+        } else {
+            uint64_t epoch = 0;
+            const auto proof = Desktop().PreAttachProof();
+            if (Desktop().Protected() || !capture.TryStamp(epoch) || !proof.serviceGeneration) return;
+            authority = {proof.serviceGeneration, epoch, false};
+        }
+        const uint64_t ticket = neutral.Request(owner, display, authority, clock);
+        if (!ticket) return;
+        const auto routes = Routes();
+        // A changed route set is refused like the compositor refuses it.
+        if (!neutral.Submit(owner, display, ticket, ++source, routes, authority, true, clock)) return;
+        for (unsigned head = 0; head < 2; ++head) {
+            if (!(routes.heads & (1u << head))) continue;
+            const auto mark = neutral.Frame(head);
+            flip[head].latched = false;
+            if (cleaning) PresentLease(head, false, &mark);
+            else flip[head].neutral = mark;
+            flip[head].latched = true;
+        }
+        neutral.Complete(routes.heads, clock);
+    }
+
+    // The compositor's cleanup pass for a hidden protected panel (WP2 owns
+    // the real one): exact neutral front on both heads plus retirement of
+    // the protected slot, then one synchronous commit.
+    void Cleanup()
+    {
+        RtxPairingCleanup cleanup{};
+        if (!Desktop().CleanupScope(cleanup) || cleanup.display != display ||
+            !capture.Holds(cleanup.authority.captureEpoch, false))
+            return;
+        const auto ticket = neutral.Ticket(cleanup.owner, cleanup.display, cleanup.authority, clock);
+        if (!ticket) {
+            (void)neutral.Begin(cleanup.owner, cleanup.display, cleanup.routes, cleanup.authority, clock);
+            return;
+        }
+        (void)neutral.Consume(ticket, cleanup.owner, cleanup.display, cleanup.routes, cleanup.authority,
+            [] { return clock; },
+            [&](const RtxNeutralFrame (&marks)[2], uint32_t heads, auto& commit) {
+                for (unsigned head = 0; head < 2; ++head)
+                    if ((heads & (1u << head)) &&
+                        !cleanup.leases[head]->CleanRetired(flip[head], owner, flip[head].connected, &marks[head]))
+                        return false;
+                if (!commit()) return false;
+                for (unsigned head = 0; head < 2; ++head)
+                    if (heads & (1u << head)) cleanup.leases[head]->FinishCleanRetirement();
+                return true;
+            },
+            [&](uint64_t, uint64_t) { return capture.Holds(cleanup.authority.captureEpoch, false); });
+    }
+
+    // The ordinary presentation path while a protected panel is attached.
+    void PresentOverlay()
+    {
+        auto& d = Desktop();
+        if (!d.OverlayAttached() || d.Cleaning()) return;
+        for (unsigned head = 0; head < 2; ++head) {
+            auto* lease = d.Present(head);
+            if (!lease || !lease->IsOpaque() || presented[head] == lease->Frame().generation) continue;
+            flip[head].latched = false;
+            PresentLease(head, true, nullptr);
+            flip[head].latched = true;
+            presented[head] = lease->Frame().generation;
+        }
+    }
+
+    void Frame()
+    {
+        now += 16;
+        clock = now;
+        const bool obstructed = runtime.Service(now);
+        Desktop().Service(now, obstructed);
+        if (Desktop().Cleaning()) Cleanup();
+        Render();
+        PresentOverlay();
+    }
+
+    template<class Done> bool Until(Done done, unsigned frames = 200)
+    {
+        for (unsigned i = 0; i < frames; ++i) {
+            if (done()) return true;
+            Frame();
+        }
+        return done();
+    }
+
+    // Input as the compositor routes it: the chord first, then the seat.
+    bool Key(InputEventType type, uint8_t scan, uint8_t modifiers = 0,
+             InputOrigin origin = InputOrigin::LocalDevice, bool local = true)
+    {
+        InputEvent event{};
+        event.type = type;
+        event.scanCode = scan;
+        event.modifiers = modifiers;
+        event.origin = origin;
+        event.sequence = ++sequence;
+        if (runtime.Seat(event, local, available, now)) return true;
+        return local && origin == InputOrigin::LocalDevice && Desktop().SeatKey(event, local, now);
+    }
+
+    void Chord(InputOrigin origin = InputOrigin::LocalDevice, bool local = true)
+    {
+        constexpr uint8_t mods = INPUT_MOD_CTRL | INPUT_MOD_ALT;
+        Key(InputEventType::KeyPress, RtxPairingChord::ScanCode, mods, origin, local);
+        Key(InputEventType::KeyRelease, RtxPairingChord::ScanCode, mods, origin, local);
+    }
+
+    // A physical Enter: an initial release proves the key is up, then the
+    // press arms and the release confirms.
+    void Enter(InputOrigin origin = InputOrigin::LocalDevice)
+    {
+        Key(InputEventType::KeyRelease, 0x1c, 0, origin);
+        Key(InputEventType::KeyPress, 0x1c, 0, origin);
+        Key(InputEventType::KeyRelease, 0x1c, 0, origin);
+    }
+
+    void Escape()
+    {
+        Key(InputEventType::KeyPress, 0x01);
+        Key(InputEventType::KeyRelease, 0x01);
+    }
+
+    bool CaptureOpen()
+    {
+        uint64_t epoch = 0;
+        return capture.TryStamp(epoch);
+    }
+
+    bool Shown(RtxPairingStage stage)
+    {
+        auto& d = Desktop();
+        return d.OverlayAttached() && !d.Cleaning() && d.Stage() == stage && d.Shown();
+    }
+
+    static uint64_t clock;
+};
+uint64_t Env::clock = 0;
+
+using Step = RtxPairingRuntime::Step;
+using Phase = RtxPairingController::Phase;
+
+void TestPanelLayout()
+{
+    for (uint32_t scale : {100u, 150u, 200u}) {
+        const auto& metrics = *DesktopMetricsFor(scale);
+        for (uint32_t w : {1280u, 1920u, 2560u, 3840u}) {
+            const uint32_t h = w * 9 / 16;
+            uint32_t pw = 0, ph = 0;
+            assert(RtxPairingPanelExtent(RtxPairingPanelKind::Consent, w, h, metrics, pw, ph));
+            assert(pw <= w && ph <= h && uint64_t(pw) * ph * 4 <= RtxPairingPanelStyle::MaxRasterBytes);
+            const auto consent = RtxPairingLayoutPanel(RtxPairingPanelKind::Consent, pw, ph, metrics, 0);
+            assert(consent.width && consent.primary.w && consent.secondary.x + consent.secondary.w <= consent.primary.x);
+            if (scale == 200 && w < 2560) continue; // a 4K-scale panel needs a 4K output
+            assert(RtxPairingPanelExtent(RtxPairingPanelKind::Code, w, h, metrics, pw, ph));
+            assert(uint64_t(pw) * ph * 4 <= RtxPairingPanelStyle::MaxRasterBytes);
+            // The largest QR this protocol produces still gets whole modules
+            // and its quiet zone, centred above the words.
+            for (unsigned modules : {21u, 41u, 57u}) {
+                const auto code = RtxPairingLayoutPanel(RtxPairingPanelKind::Code, pw, ph, metrics, modules);
+                assert(code.module >= int(RtxPairingPanelStyle::MinModulePixels));
+                assert(code.qr.w == code.module * int(modules + 2 * PairingQrQuietModules));
+                assert(code.qr.y + code.qr.h <= code.words.y && code.qr.x >= 0 && code.qr.x + code.qr.w <= code.width);
+                assert(code.secondary.y + code.secondary.h <= code.height && !code.primary.w);
+            }
+        }
+    }
+    // 4K at 200%: the QR is large (at least 600 px) yet the layer stays in bounds.
+    uint32_t pw = 0, ph = 0;
+    assert(RtxPairingPanelExtent(RtxPairingPanelKind::Code, 3840, 2160, DesktopMetric200, pw, ph));
+    const auto code = RtxPairingLayoutPanel(RtxPairingPanelKind::Code, pw, ph, DesktopMetric200, 41);
+    assert(code.qr.w >= 600 && pw == 1120);
+    // Too small to show a code legibly.
+    assert(!RtxPairingPanelExtent(RtxPairingPanelKind::Code, 640, 360, DesktopMetric200, pw, ph));
+}
+
+// chord -> consent -> Enter -> worker -> code shown -> capture denied ->
+// Esc -> hide -> neutral cleanup + both-head LOADV -> retire -> capture reopens.
+void TestPairFlow(bool approve)
+{
+    Env e;
+    e.Frame();
+    uint64_t before = 0;
+    assert(e.capture.TryStamp(before));
+    const unsigned pagesBefore = allocated - freed;
+
+    e.Chord();
+    assert(e.runtime.State() == Step::Idle);
+    e.Frame();
+    assert(e.runtime.State() == Step::ConsentRequested);
+    const auto proof = e.runtime.Proof();
+    assert(proof.Valid() && proof.privacyGeneration == before + 2 && proof.heads == 3);
+
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    assert(e.runtime.State() == Step::Consent && !e.CaptureOpen() && !e.capture.CanExport(before));
+    assert(e.capture.Epoch() == before + 1 && e.runtime.Proof() == proof);
+    assert(!e.worker.starts);
+    // The worker cannot approve anything on the consent stage.
+    assert(!e.Desktop().ApproveFromFencedWorker({1, proof.privacyGeneration}, e.now));
+
+    e.Enter();
+    assert(e.worker.starts == 1 && e.worker.opens == 1 && e.worker.guard == proof.privacyGeneration);
+    assert(e.Desktop().ControllerPhase() == Phase::Active);
+    // Too early: the code panel is not shown yet.
+    assert(!e.Desktop().ApproveFromFencedWorker(e.worker.token, e.now));
+
+    // The worker reports a code; consent retires through the clean path.
+    assert(e.Until([&] { return e.Desktop().AwaitingCode() || e.runtime.State() == Step::CodeRequested; }));
+    assert(e.Desktop().ControllerPhase() == Phase::Active && e.runtime.Proof() == proof);
+    assert(e.capture.Epoch() == before + 1);
+    // Between the stages nothing protected is on screen and capture may run.
+    assert(e.CaptureOpen());
+
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
+    assert(e.runtime.State() == Step::Code && e.worker.paints == 2);
+    assert(e.worker.white > 1000 && e.worker.black > 1000);
+    assert(e.capture.Epoch() == proof.privacyGeneration && !e.CaptureOpen());
+    assert(e.runtime.Proof() == proof);
+    // Capture stamped before or during the panel is refused.
+    assert(!e.capture.CanExport(before) && !e.capture.CanExport(before + 1));
+    // The consent's Enter cannot re-confirm the code stage.
+    e.Enter();
+    assert(e.worker.starts == 1 && e.Desktop().ControllerPhase() == Phase::Active);
+    assert(!e.Desktop().ApproveFromFencedWorker({e.worker.token.prompt, e.worker.token.lease + 1}, e.now));
+
+    if (approve) {
+        e.worker.draining = true;
+        assert(e.Desktop().ApproveFromFencedWorker(e.worker.token, e.now));
+        assert(!e.Desktop().ApproveFromFencedWorker(e.worker.token, e.now));
+        e.Frame();
+        e.Frame();
+        assert(!e.CaptureOpen() && e.worker.withdrawals && !e.worker.stops);
+        e.worker.draining = false;
+    } else {
+        e.Escape();
+        assert(e.worker.fences == 1);
+    }
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    assert(e.worker.stops == 1 && e.Desktop().Drained() && !e.runtime.Proof().serviceGeneration);
+    uint64_t after = 0;
+    assert(e.capture.TryStamp(after) && after == proof.privacyGeneration);
+    assert(!e.capture.CanExport(before));
+    assert(allocated - freed == pagesBefore);
+    assert(!std::strcmp(e.lastNote, "capture_reopened"));
+
+    // A second request after a clean retirement works again.
+    e.worker = {};
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    assert(!e.worker.starts && e.CaptureOpen());
+}
+
+void TestSyntheticAndRemote()
+{
+    Env e;
+    e.Frame();
+    e.Chord(InputOrigin::Synthetic);
+    e.Chord(InputOrigin::LocalDevice, false);
+    e.Chord(InputOrigin::Unknown);
+    for (unsigned i = 0; i < 5; ++i) e.Frame();
+    assert(e.runtime.State() == Step::Idle && e.CaptureOpen());
+
+    // Unavailable seat (session lock, inactive WM): consumed and refused.
+    e.available = false;
+    e.Chord();
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && !std::strcmp(e.runtime.LastRefusal(), "refused_unavailable"));
+    e.available = true;
+
+    // A physical chord shows consent, but synthetic or remote Enter cannot confirm.
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter(InputOrigin::Synthetic);
+    InputEvent remote{};
+    remote.type = InputEventType::KeyRelease;
+    remote.scanCode = 0x1c;
+    remote.origin = InputOrigin::LocalDevice;
+    remote.sequence = ++e.sequence;
+    assert(!e.Desktop().SeatKey(remote, false, e.now));
+    e.Frame();
+    assert(!e.worker.starts && e.Desktop().ControllerPhase() == Phase::Prompt);
+    // A worker cannot short-circuit consent either.
+    assert(!e.Desktop().ApproveFromFencedWorker({1, e.runtime.Proof().privacyGeneration}, e.now));
+    // Unanswered consent expires and the panel retires cleanly.
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(!e.worker.starts && e.CaptureOpen());
+}
+
+void TestSettingsQueueOnly()
+{
+    Env e;
+    e.Frame();
+    assert(e.runtime.Queue(RtxPairingRequest::Disable, e.now) == -95);
+    assert(e.runtime.Queue(RtxPairingRequest::Restore, e.now) == -95);
+    assert(e.runtime.Queue(RtxPairingRequest::None, e.now) == -22);
+    assert(!e.runtime.Queue(RtxPairingRequest::Pair, e.now));
+    assert(e.runtime.Queue(RtxPairingRequest::Pair, e.now) == -16);
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    // Nobody presses Enter: no worker ever starts.
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(!e.worker.starts && e.CaptureOpen());
+
+    // A stale queued request is dropped.
+    assert(!e.runtime.Queue(RtxPairingRequest::Pair, e.now - 10000));
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && !std::strcmp(e.runtime.LastRefusal(), "refused_stale_request"));
+}
+
+void TestWrongBoot()
+{
+    // The worker start refuses (boot identity or backing changed). The
+    // consent panel retires and nothing is opened for candidates.
+    Env e;
+    e.worker.bootMatches = false;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.worker.starts == 1 && !e.worker.opens);
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    assert(!e.worker.paints && !e.worker.stops && e.CaptureOpen());
+    assert(e.capture.Epoch() == e.worker.guard - 1);
+}
+
+void TestSingleHead()
+{
+    Env e;
+    e.heads = 1;
+    e.Frame();
+    e.Chord();
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && !std::strcmp(e.runtime.LastRefusal(), "refused_unsupported_output"));
+    assert(e.CaptureOpen() && !e.capture.Epoch());
+}
+
+void TestCodeNeverReady()
+{
+    Env e;
+    e.worker.readyAfter = ~0u;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.worker.opens == 1);
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(e.worker.fences == 1 && e.worker.stops == 1 && !e.worker.paints && e.CaptureOpen());
+}
+
+void TestUnplugDuringGap()
+{
+    // A head disappears between the stages: the session aborts, the worker
+    // is fenced and stopped, and the code stage never attaches.
+    Env e;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.Until([&] { return e.Desktop().AwaitingCode() || e.runtime.State() == Step::CodeRequested; }));
+    e.heads = 1;
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    assert(e.worker.fences == 1 && e.worker.stops == 1 && !e.worker.paints && e.CaptureOpen());
+}
+} // namespace
+
+int main()
+{
+    TestPanelLayout();
+    TestPairFlow(false);
+    TestPairFlow(true);
+    TestSyntheticAndRemote();
+    TestSettingsQueueOnly();
+    TestWrongBoot();
+    TestSingleHead();
+    TestCodeNeverReady();
+    TestUnplugDuringGap();
+    assert(allocated == freed);
+    std::puts("test_rtx_pairing_runtime: ok");
+}

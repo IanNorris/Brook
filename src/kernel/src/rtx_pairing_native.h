@@ -11,6 +11,10 @@ public:
     // layout or re-present of another prompt must use a fresh frame generation.
     void Prepare(const nvdisp::PairingCleanRaster& frame,NvCeRect confirm,NvCeRect decline);
     bool Presented(RtxPairingController& controller,const RtxPairingVisiblePrompt& receipt,uint64_t now);
+    // The code stage of an already confirmed request: decline only. Enter
+    // and clicks outside the decline control do nothing.
+    void PrepareDecline(const nvdisp::PairingCleanRaster& frame,NvCeRect decline);
+    bool PresentedCode(RtxPairingController& controller,const RtxPairingVisiblePrompt& receipt);
     using ReadVisible=RtxPairingVisiblePrompt(*)(void*);
     bool Input(RtxPairingController& controller,const InputEvent& event,bool localSeat,
                ReadVisible read,void* context,

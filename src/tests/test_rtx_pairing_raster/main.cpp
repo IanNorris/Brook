@@ -324,8 +324,308 @@ static void TestDesktop()
     assert(!refresh.Ready(failed,11,4,routes,authority,clock) && !desktop.PrepareInert(layout,again));
 }
 
+// ---- Renderer-loss recovery (WP2) ----
+namespace {
+enum class LossAt { Prompt, ActiveWorker, OldCleanSubmitted };
+
+struct LossRig {
+    static constexpr uint64_t Old=11, Next=12, Third=13, Display=4;
+    brook::RtxPairingCaptureFence privacy{};
+    Flip flip[2]{};
+    unsigned starts=0, opens=0, fences=0, withdrawals=0, stops=0;
+    brook::RtxPairingCandidateToken token{};
+    bool draining=true;
+    uint64_t clock=100, epoch=0;
+    brook::RtxNeutralRefresh refresh;
+    brook::RtxNeutralRoutes routes{3,{7,7}};
+
+    LossRig() { flip[0].head=0; }
+    static LossRig& Get(void* pointer) { return *static_cast<LossRig*>(pointer); }
+    brook::RtxPairingDesktopOps Ops() {
+        using namespace brook;
+        RtxPairingDesktopOps ops{};
+        ops.worker.context=this;
+        ops.worker.read=[](void* ctx) {
+            auto& f=Get(ctx);
+            return RtxPairingStartupProof{Display,f.privacy.Holds(1,true)?1u:0u,3,3};
+        };
+        ops.worker.start=[](void* ctx,const RtxPairingStartupProof&,uint64_t) { ++Get(ctx).starts; return true; };
+        ops.worker.open=[](void* ctx,RtxPairingCandidateToken token,uint64_t) {
+            auto& f=Get(ctx);
+            f.token=token;
+            ++f.opens;
+            return true;
+        };
+        ops.worker.fence=[](void* ctx,uint64_t) { ++Get(ctx).fences; };
+        ops.worker.withdraw=[](void* ctx,uint64_t) {
+            auto& f=Get(ctx);
+            ++f.withdrawals;
+            return !f.draining;
+        };
+        ops.worker.stop=[](void* ctx,uint64_t) { ++Get(ctx).stops; return true; };
+        ops.video=this;
+        ops.visible=[](void* ctx,const RtxPairingNvLease& lease) {
+            auto& f=Get(ctx);
+            const auto& current=f.flip[lease.Frame().head];
+            return lease.VisiblePrompt(current,Old,current.connected,[] { return uint64_t{20}; });
+        };
+        return ops;
+    }
+
+    // One CE copy through the protected lease, completed by `owner`.
+    void Present(brook::RtxPairingDesktop& desktop,unsigned head,uint32_t tick,uint64_t owner,
+                 bool opaque,const brook::RtxNeutralFrame* mark=nullptr) {
+        using namespace brook;
+        auto* raster=desktop.Present(head);
+        assert(raster && raster->IsOpaque()==opaque);
+        NvCeJob base{};
+        base.video_src=0x1200000;
+        base.video_pitch=512;
+        base.dst_vram=0x4400000;
+        base.dst_pitch=512;
+        base.width=128;
+        base.height=30;
+        const RtxPairingCeTarget target{raster->Frame(),1,base.dst_vram,2,512,128,30};
+        const auto* job=raster->Reserve(base,target,true);
+        assert(job && bool(job->layer_phys)==opaque && raster->NoteKick(1,tick));
+        assert(raster->CompleteAndQueue(target,tick,1,true,owner,flip[head],mark));
+    }
+
+    // Attach the panel for Old and make it visible (controller in Prompt).
+    void Show(brook::RtxPairingDesktop& desktop) {
+        using namespace brook;
+        assert(privacy.TryStamp(epoch));
+        const RtxNeutralAuthority authority{3,epoch};
+        const auto token=refresh.Begin(Old,Display,routes,authority,clock);
+        assert(token && refresh.Submit(Old,Display,token,53,routes,authority,true,clock));
+        refresh.Complete(3,clock);
+        const auto proof=desktop.PreAttachProof();
+        const RtxPairingDesktopLayout layout{Old,30,{7,7},{{0,0,16,16},{0,0,16,16}},3,0,{1,1,6,6},{8,1,14,6}};
+        assert(desktop.PrepareInert(layout,proof));
+        assert(refresh.Consume(token,Old,Display,routes,authority,[&] { return clock; },
+            [](const RtxNeutralFrame (&)[2],uint32_t,auto& commit) { return commit(); },
+            [&](uint64_t now,uint64_t) {
+                return desktop.CommitInert(proof,epoch,now,[](void*) { return true; },nullptr);
+            }));
+        Present(desktop,0,31,Old,true);
+        Present(desktop,1,32,Old,true);
+        flip[0].latched=flip[1].latched=true;
+        desktop.Service(clock,false);
+        assert(desktop.OverlayAttached() && !desktop.Cleaning() && !privacy.TryStamp(epoch));
+    }
+
+    bool Key(brook::RtxPairingDesktop& desktop,brook::InputEventType type,uint64_t sequence) {
+        brook::InputEvent event{};
+        event.type=type;
+        event.scanCode=0x1c;
+        event.origin=brook::InputOrigin::LocalDevice;
+        event.sequence=sequence;
+        return desktop.SeatKey(event,true,clock+1);
+    }
+
+    brook::RtxPairingDesktop::SuccessorProof Proof(uint64_t current=Next) const {
+        return {current,Display,true,routes};
+    }
+
+    void ExpectFailClosed(brook::RtxPairingDesktop& desktop) {
+        uint64_t stamp=0;
+        brook::RtxPairingCleanup cleanup{};
+        assert(desktop.Orphaned() && desktop.Owner()==Old && desktop.Protected());
+        assert(!privacy.TryStamp(stamp) && !privacy.CanExport(epoch) && !privacy.Holds(1,true));
+        assert(desktop.Present(0) && desktop.Present(1)); // rasters and leases stay pinned
+        // CleanupScope still names the departed owner, which the compositor
+        // can never match again (DesktopNvRendererOwnedBy).
+        assert(!desktop.CleanupScope(cleanup) || cleanup.owner==Old);
+    }
+
+    // Successor's neutral cleanup; capture reopens only after both LOADVs.
+    void SuccessorRetires(brook::RtxPairingDesktop& desktop,uint64_t owner) {
+        using namespace brook;
+        RtxPairingCleanup cleanup{};
+        clock+=4000;
+        desktop.Service(clock,false);
+        assert(desktop.CleanupScope(cleanup) && cleanup.owner==owner && cleanup.authority.cleanup &&
+               cleanup.routes==routes && cleanup.display==Display);
+        const auto ticket=refresh.Begin(owner,Display,routes,cleanup.authority,clock);
+        assert(ticket && refresh.Submit(owner,Display,ticket,54,routes,cleanup.authority,true,clock));
+        auto left=refresh.Frame(0), right=refresh.Frame(1);
+        assert(left.owner==owner && left.cleanupEpoch==epoch+1);
+        for(auto& f:flip) {
+            f.latched=false;
+            f.oldSlotRetired=false;
+        }
+        Present(desktop,0,41,owner,false,&left);
+        Present(desktop,1,42,owner,false,&right);
+        refresh.Complete(3,clock);
+        const auto consume=[&] {
+            return refresh.Consume(ticket,owner,Display,routes,cleanup.authority,[&] { return clock; },
+                [&](const RtxNeutralFrame (&marks)[2],uint32_t heads,auto& commit) {
+                    assert(heads==3);
+                    for(unsigned head=0;head<2;++head)
+                        if(!cleanup.leases[head]->CleanRetired(flip[head],owner,flip[head].connected,&marks[head]))
+                            return false;
+                    if(!commit())return false;
+                    for(auto* lease:cleanup.leases)lease->FinishCleanRetirement();
+                    return true;
+                },[&](uint64_t,uint64_t) { return privacy.Holds(cleanup.authority.captureEpoch,false); });
+        };
+        uint64_t stamp=0;
+        assert(!consume()); // CE done, no LOADV yet
+        flip[0].latched=flip[0].oldSlotRetired=true;
+        assert(!consume()); // one head only
+        desktop.Service(clock,false);
+        assert(desktop.Protected() && !privacy.TryStamp(stamp));
+        flip[1].latched=true;
+        assert(!consume()); // previous private slot on head 1 still held
+        flip[1].oldSlotRetired=true;
+        assert(consume() && !consume());
+        desktop.Service(clock+1,false);
+        assert(!desktop.Protected() && desktop.Drained() && !desktop.Orphaned());
+        assert(privacy.TryStamp(stamp) && stamp>epoch); // capture reopened
+    }
+};
+} // namespace
+
+static void TestRendererLoss(LossAt when)
+{
+    using namespace brook;
+    using Result=RtxPairingDesktop::AdoptResult;
+    assert(used==freed);
+    const unsigned freedBefore=freed;
+    LossRig f;
+    RtxPairingDesktop desktop(f.privacy,f.Ops(),true);
+    f.Show(desktop);
+    // Nothing to adopt before the renderer is lost.
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,f.Proof())==Result::NotOrphaned);
+    assert(!desktop.MarkOrphaned(LossRig::Next)); // only the panel's own renderer
+
+    if(when!=LossAt::Prompt) {
+        assert(f.Key(desktop,InputEventType::KeyPress,22)); // possibly held at the cutoff
+        assert(f.Key(desktop,InputEventType::KeyRelease,23) && !f.starts);
+        assert(f.Key(desktop,InputEventType::KeyPress,24));
+        assert(f.Key(desktop,InputEventType::KeyRelease,25) && f.starts==1 && f.opens==1);
+    }
+    if(when==LossAt::OldCleanSubmitted) {
+        // The old renderer finishes the code normally and starts cleanup.
+        assert(desktop.ApproveFromFencedWorker(f.token,f.clock+1));
+        f.draining=false;
+        desktop.Service(f.clock+2,false);
+        RtxPairingCleanup cleanup{};
+        assert(desktop.CleanupScope(cleanup) && cleanup.owner==LossRig::Old);
+        const auto ticket=f.refresh.Begin(LossRig::Old,LossRig::Display,f.routes,cleanup.authority,f.clock+1500);
+        assert(ticket && f.refresh.Submit(LossRig::Old,LossRig::Display,ticket,60,f.routes,cleanup.authority,true,f.clock+1500));
+        auto left=f.refresh.Frame(0), right=f.refresh.Frame(1);
+        for(auto& flip:f.flip)flip.latched=false;
+        f.Present(desktop,0,35,LossRig::Old,false,&left);
+        f.Present(desktop,1,36,LossRig::Old,false,&right);
+        f.refresh.Complete(3,f.clock+1500);
+        assert(desktop.Present(0)->CleanSubmitted());
+    }
+
+    // The renderer dies.
+    const unsigned fencesBefore=f.fences;
+    assert(desktop.MarkOrphaned(LossRig::Old) && !desktop.MarkOrphaned(LossRig::Old));
+    assert(desktop.Cleaning() && !desktop.ApproveFromFencedWorker(f.token,f.clock+1));
+    assert(f.fences==fencesBefore+(when==LossAt::ActiveWorker?1u:0u)); // a live code is fenced
+    f.Key(desktop,InputEventType::KeyPress,40);
+    f.Key(desktop,InputEventType::KeyRelease,41);
+    assert(f.starts==(when==LossAt::Prompt?0u:1u)); // the orphaned panel takes no action
+    f.ExpectFailClosed(desktop);
+
+    if(when==LossAt::ActiveWorker) {
+        desktop.Service(f.clock+2,false);
+        assert(f.withdrawals>=1);
+        assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,f.Proof())==Result::WorkerLive);
+        f.ExpectFailClosed(desktop);
+        f.draining=false;
+        desktop.Service(f.clock+3,false);
+    }
+
+    // Negatives: each refusal leaves the desktop exactly fail-closed.
+    auto proof=f.Proof();
+    proof.bootRenderer=false;
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,proof)==Result::Unauthorized);
+    proof=f.Proof();
+    proof.display=LossRig::Display+1;
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,proof)==Result::DisplayChanged);
+    proof=f.Proof();
+    ++proof.routes.route[1];
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,proof)==Result::RoutesChanged);
+    proof=f.Proof();
+    proof.routes={1,{7,0}};
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,proof)==Result::RoutesChanged);
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,f.Proof(LossRig::Third))==Result::NotCurrent);
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Old,f.Proof(LossRig::Old))==Result::NotCurrent);
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,0,f.Proof(0))==Result::NotCurrent);
+    assert(desktop.AdoptCleanupOwner(LossRig::Third,LossRig::Next,f.Proof())==Result::StaleOwner);
+    f.ExpectFailClosed(desktop);
+
+    // An outstanding CE copy keeps the lease busy until reset is confirmed.
+    {
+        auto* lease=desktop.Present(1);
+        NvCeJob base{};
+        base.video_src=0x1200000;
+        base.video_pitch=512;
+        base.dst_vram=0x4400000;
+        base.dst_pitch=512;
+        base.width=128;
+        base.height=30;
+        const RtxPairingCeTarget target{lease->Frame(),1,base.dst_vram,2,512,128,30};
+        assert(lease->Reserve(base,target,true) && lease->NoteKick(1,50));
+        assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,f.Proof())==Result::LeaseBusy);
+        assert(!lease->CompleteAndQueue(target,50,-1,false,LossRig::Old,f.flip[1]));
+        assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,f.Proof())==Result::LeaseBusy);
+        assert(lease->ConfirmCeReset());
+    }
+    f.ExpectFailClosed(desktop);
+
+    // The successor takes over cleanup only.
+    assert(desktop.AdoptCleanupOwner(LossRig::Old,LossRig::Next,f.Proof())==Result::Adopted);
+    assert(!desktop.Orphaned() && desktop.Owner()==LossRig::Next && desktop.Cleaning());
+    assert(desktop.MatchesDisplay(LossRig::Next,LossRig::Display,3) && !desktop.MatchesDisplay(LossRig::Old,LossRig::Display,3));
+    assert(desktop.AdoptCleanupOwner(LossRig::Next,LossRig::Third,f.Proof(LossRig::Third))==Result::NotOrphaned);
+    assert(!desktop.PreAttachProof().displayGeneration); // never a new attach
+    assert(desktop.Present(0)->Frame().owner==LossRig::Next && !desktop.Present(0)->CleanSubmitted());
+    if(when==LossAt::OldCleanSubmitted) {
+        // The departed renderer's clean proof is discarded with its ownership.
+        for(auto& flip:f.flip)flip.latched=flip.oldSlotRetired=true;
+        const auto mark=f.flip[0].cleanNeutral;
+        assert(mark.owner==LossRig::Old);
+        assert(!desktop.Present(0)->CleanRetired(f.flip[0],LossRig::Next,true,&mark));
+        assert(!desktop.Present(0)->CleanRetired(f.flip[0],LossRig::Old,true,&mark));
+    }
+    uint64_t stamp=0;
+    assert(!f.privacy.TryStamp(stamp)); // adoption alone does not reopen capture
+    f.SuccessorRetires(desktop,LossRig::Next);
+    assert(f.stops==(when==LossAt::Prompt?0u:1u));
+    assert(freed==freedBefore+2);
+}
+
+// A display generation that changed cannot be recovered by any successor.
+static void TestRendererLossDisplayChanged()
+{
+    using namespace brook;
+    using Result=RtxPairingDesktop::AdoptResult;
+    LossRig f;
+    RtxPairingDesktop desktop(f.privacy,f.Ops(),true);
+    f.Show(desktop);
+    assert(desktop.MarkOrphaned(LossRig::Old));
+    for(uint64_t successor=LossRig::Next;successor<LossRig::Next+4;++successor) {
+        auto proof=f.Proof(successor);
+        proof.display=LossRig::Display+1;
+        assert(desktop.AdoptCleanupOwner(LossRig::Old,successor,proof)==Result::DisplayChanged);
+        desktop.Service(f.clock+successor,true);
+        f.ExpectFailClosed(desktop);
+    }
+    assert(!desktop.Drained());
+}
+
 int main()
 {
     TestRaster();
     TestDesktop();
+    TestRendererLoss(LossAt::Prompt);
+    TestRendererLoss(LossAt::ActiveWorker);
+    TestRendererLoss(LossAt::OldCleanSubmitted);
+    TestRendererLossDisplayChanged(); // last: its rasters stay pinned by design
 }

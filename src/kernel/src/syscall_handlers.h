@@ -650,6 +650,9 @@ int64_t sys_brook_scene_create(uint64_t window,uint64_t abi,uint64_t flags,
 int64_t sys_brook_scene_ctl(uint64_t fd,uint64_t op,uint64_t arg,uint64_t size,
                             uint64_t flags,uint64_t reserved);
 int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved);
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+int64_t sys_brook_debug_pairing_ui(uint64_t op,uint64_t buffer,uint64_t bytes,uint64_t,uint64_t,uint64_t);
+#endif
 int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved);
 
 } // namespace brook

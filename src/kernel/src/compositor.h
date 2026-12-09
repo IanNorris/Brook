@@ -357,6 +357,11 @@ uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display);
 int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket);
 struct RtxPairingDesktopLayout;
 bool CompositorAttachNvPairingInert(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout);
+// Renderer-loss recovery (WP2). Revoked is called once the departing owner
+// has been cleared; it returns true while protected pairing slots must keep
+// the CPU presenter off scanout. Adopt runs on the successor's neutral query.
+bool CompositorRtxPairingRendererRevoked(uint64_t departed);
+bool CompositorAdoptNvPairingCleanup(uint64_t owner,bool bootRenderer);
 #endif
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);

@@ -7,6 +7,14 @@
 
 namespace brook {
 namespace {
+// The freestanding kernel has no out-of-line memcmp for __builtin_memcmp to
+// fall back on; compare the 16-byte boot IDs explicitly.
+bool SameBootId(const uint8_t (&a)[16],const uint8_t (&b)[16])
+{
+    uint8_t diff=0;
+    for(unsigned i=0;i<16;++i)diff|=uint8_t(a[i]^b[i]);
+    return !diff;
+}
 
 bool Nonzero(const void* data,unsigned bytes)
 {
@@ -96,7 +104,7 @@ bool RtxPairingWorkerIpc::Owner(const Process* task,const RtxPairingStartupProof
        !RtxPairingProcessMatches(attachment_.identity,task) || !UsbSystemPairingBackingAvailable())
         return false;
     uint8_t boot[16]{};
-    return DebugBridgeV3ReadPairingBootId(boot) && !__builtin_memcmp(boot,attachment_.boot,sizeof(boot));
+    return DebugBridgeV3ReadPairingBootId(boot) && SameBootId(boot,attachment_.boot);
 }
 
 bool RtxPairingWorkerIpc::Info(const Process* task,const RtxPairingStartupProof& proof,
@@ -240,7 +248,7 @@ bool RtxPairingWorkerIpc::PrivateView(const RtxPairingStartupProof& proof,uint64
        !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
        !UsbSystemPairingBackingAvailable())return false;
     uint8_t boot[16]{};
-    if(!DebugBridgeV3ReadPairingBootId(boot) || __builtin_memcmp(boot,attachment_.boot,sizeof(boot)))
+    if(!DebugBridgeV3ReadPairingBootId(boot) || !SameBootId(boot,attachment_.boot))
         return false;
     out=view_;
     return true;

@@ -70,6 +70,9 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "rtx_pairing_desktop.h"
 #include "rtx_neutral_refresh.h"
 #include "nv_drm.h"
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+#include "rtx_pairing_runtime_kernel.h"
+#endif
 #endif
 #include "net.h"
 #include "display.h"
@@ -135,9 +138,17 @@ static KMutex g_linearDisplayFrameLock{};
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 static RtxPairingDesktop* g_rtxPairingDesktop=nullptr;
 static void CompositorServicePairingCleanupLocked();
+// Renderer-loss recovery (WP2): true while a protected pairing overlay holds
+// private NV slots. Read without the frame lock by the CPU scanout policy.
+static bool g_rtxPairingScanoutHold=false;
+static void CompositorServicePairingRendererLossLocked();
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 static bool PairingFixtureSeat(const InputEvent&,bool);
 static bool PairingFixtureService();
+#else
+static bool PairingRuntimeSeat(const InputEvent&,bool);
+static bool PairingRuntimeService();
+static void CompositorInitRtxPairingRuntime();
 #endif
 
 RtxPairingDesktopOps CompositorRtxPairingVideo(const RtxPairingControllerOps& worker)
@@ -162,7 +173,10 @@ bool CompositorApproveRtxPairingWorker(void* context,uint64_t prompt,uint64_t gu
     // Called with worker IPC already locked and fenced. Never wait for the
     // frame lock or call back into a worker service while holding both.
     if(!KMutexTryLock(&g_linearDisplayFrameLock))return false;
+    // A panel whose renderer has gone is orphaned on the next service pass;
+    // refuse approval in between (renderer-loss recovery, WP2).
     const bool accepted=g_rtxPairingDesktop && context==g_rtxPairingDesktop &&
+        !g_rtxPairingDesktop->Orphaned() && DesktopNvRendererOwnedBy(g_rtxPairingDesktop->Owner()) &&
         g_rtxPairingDesktop->ApproveFromFencedWorker({prompt,guard},now);
     KMutexUnlock(&g_linearDisplayFrameLock);
     return accepted;
@@ -3916,6 +3930,8 @@ static void CompositorInputWM()
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
         if(PairingFixtureSeat(ev,localSeat))continue;
+#else
+        if(PairingRuntimeSeat(ev,localSeat))continue;
 #endif
         if(g_rtxPairingDesktop && localSeat && ev.origin==InputOrigin::LocalDevice &&
            g_rtxPairingDesktop->SeatKey(ev,localSeat,ApicTickCount()))continue;
@@ -5813,7 +5829,16 @@ static CpuScanoutVerdict CompositorCpuScanoutVerdictLocked(uint64_t tick)
     s.locked=CompositorKernelScreen() || !WmIsActive() || !TtyDisplaySuppressed() || BootLogoActive() ||
              ShutdownReadyForManualPowerOff();
     s.shutdown=!ShutdownLaunchAllowed();
-    return CpuScanoutPolicy(s,tick);
+    const auto verdict=CpuScanoutPolicy(s,tick);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    // G15: after renderer loss the protected pairing slots stay pinned. The
+    // CPU recovery presenter must not flip over them or reuse them; only the
+    // successor's neutral frame and clean retirement release them.
+    if(__atomic_load_n(&g_rtxPairingScanoutHold,__ATOMIC_ACQUIRE) &&
+       (verdict==CpuScanoutVerdict::Recovery || verdict==CpuScanoutVerdict::Degraded))
+        return CpuScanoutVerdict::Refuse;
+#endif
+    return verdict;
 }
 #endif
 CompositorCpuScanoutReport CompositorReadCpuScanout()
@@ -6204,11 +6229,14 @@ static void CompositorLoop()
     bool pairingObstructed=CompositorKernelScreen() || !g_physFb || ShutdownReadyForManualPowerOff();
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     pairingObstructed=PairingFixtureService() || pairingObstructed;
+#else
+    pairingObstructed=PairingRuntimeService() || pairingObstructed;
 #endif
     if(g_rtxPairingDesktop) {
         g_rtxPairingDesktop->Service(ApicTickCount(),pairingObstructed);
         if(g_rtxPairingDesktop->Cleaning())CompositorServicePairingCleanupLocked();
     }
+    CompositorServicePairingRendererLossLocked();
 #endif
     if (!g_physFb) return;
     const uint64_t frameStartNs=FrameNowNs();
@@ -6583,6 +6611,9 @@ static void CompositorThreadFn(void* /*arg*/)
     __atomic_store_n(&g_compositorProcess, ProcessCurrent(), __ATOMIC_RELEASE);
     SerialPrintf("COMPOSITOR: thread started (%ux%u, %u processes)\n",
                  g_deskWidth, g_deskHeight, g_compositedCount);
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE) && !defined(BROOK_HOST_TEST)
+    CompositorInitRtxPairingRuntime();
+#endif
 
     for (;;)
     {
@@ -7177,8 +7208,8 @@ static bool NeutralAvailable()
 static bool NeutralAuthority(uint64_t owner,uint64_t display,uint32_t heads,RtxNeutralAuthority& authority,
                              RtxPairingCleanup& cleanup)
 {
-    if(!g_rtxPairingDesktop || !DesktopNvRendererOwnedBy(owner) || display!=g_displayGeneration ||
-       CompositorKernelScreen() || g_gopWriter || !heads)return false;
+    if(!g_rtxPairingDesktop || g_rtxPairingDesktop->Orphaned() || !DesktopNvRendererOwnedBy(owner) ||
+       display!=g_displayGeneration || CompositorKernelScreen() || g_gopWriter || !heads)return false;
     if(g_rtxPairingDesktop->CleanupScope(cleanup)) {
         if(cleanup.owner!=owner || cleanup.display!=display || cleanup.routes.heads!=heads ||
            !g_rtxPairingCaptureFence.Holds(cleanup.authority.captureEpoch,false))return false;
@@ -7206,7 +7237,7 @@ static void CompositorServicePairingCleanupLocked()
 {
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     RtxPairingCleanup cleanup{};
-    if(!g_rtxPairingDesktop->CleanupScope(cleanup) ||
+    if(g_rtxPairingDesktop->Orphaned() || !g_rtxPairingDesktop->CleanupScope(cleanup) ||
        CompositorKernelScreen() || g_gopWriter || !g_physFb || ShutdownReadyForManualPowerOff() ||
        !DesktopNvRendererOwnedBy(cleanup.owner) || g_displayGeneration!=cleanup.display ||
        !g_rtxPairingCaptureFence.Holds(cleanup.authority.captureEpoch,false))return;
@@ -7234,6 +7265,84 @@ static void CompositorServicePairingCleanupLocked()
 #endif
         CompositorWake();
     }
+}
+
+// ---- Renderer-loss recovery (WP2) ----
+// The renderer that owns a protected panel can die while the panel is up.
+// The kernel then fails closed (code fenced, capture closed, private slots
+// pinned). A successor renderer may adopt the cleanup only; otherwise the
+// state persists until reboot. No pairing data is logged or shown.
+namespace {
+constexpr uint32_t RtxPairingLossNoticeKey=0x52504c53u; // 'RPLS'
+bool rtxPairingLossNoticed=false;
+uint8_t rtxPairingAdoptLogged=0xff;
+}
+
+bool CompositorRtxPairingRendererRevoked(uint64_t departed)
+{
+    // No frame lock here (process teardown or NV detach). The next compositor
+    // pass orphans the panel; until then nothing can present or approve for it.
+    const bool hold=__atomic_load_n(&g_rtxPairingScanoutHold,__ATOMIC_ACQUIRE);
+    if(hold)KLog("RTX_PAIRING renderer_revoked owner=%lu cpu_scanout=held",departed);
+    CompositorWake();
+    return hold;
+}
+
+// Frame lock held (compositor loop).
+static void CompositorServicePairingRendererLossLocked()
+{
+    auto* desktop=g_rtxPairingDesktop;
+    if(desktop && desktop->OverlayAttached() && !desktop->Orphaned() &&
+       !DesktopNvRendererOwnedBy(desktop->Owner())) {
+        const uint64_t departed=desktop->Owner();
+        if(desktop->MarkOrphaned(departed)) {
+            KLog("RTX_PAIRING renderer_lost owner=%lu capture=closed worker=fenced",departed);
+            rtxPairingAdoptLogged=0xff;
+            if(!rtxPairingLossNoticed) {
+                const SystemNotice notice{RtxPairingLossNoticeKey,SystemNoticeSeverity::Warning,
+                    {0,0,"Brook","Screen capture is paused",
+                     "Screen capture is paused until the display recovers.",{}},nullptr};
+                (void)SystemNoticePublish(notice);
+                rtxPairingLossNoticed=true;
+            }
+        }
+    }
+    const bool held=desktop && desktop->OverlayAttached();
+    if(rtxPairingLossNoticed && !(desktop && desktop->Protected())) {
+        KLog("RTX_PAIRING renderer_loss_recovered capture=reopened");
+        (void)SystemNoticeResolve(RtxPairingLossNoticeKey);
+        rtxPairingLossNoticed=false;
+    }
+    __atomic_store_n(&g_rtxPairingScanoutHold,held,__ATOMIC_RELEASE);
+}
+
+bool CompositorAdoptNvPairingCleanup(uint64_t owner,bool bootRenderer)
+{
+    if(!KMutexTryLock(&g_linearDisplayFrameLock))return false;
+    bool adopted=false;
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        auto* desktop=g_rtxPairingDesktop;
+        if(desktop && desktop->Orphaned() && !CompositorKernelScreen() && !g_gopWriter && g_physFb) {
+            RtxPairingDesktop::SuccessorProof proof{DesktopNvRendererCurrentOwner(),g_displayGeneration,
+                                                    bootRenderer,{}};
+            // A busy AUX lock is not a route change: leave routes empty and retry.
+            const bool sampled=NvGlassNeutralRoutes(GlassPolicyHeads(),proof.routes);
+            const uint64_t departed=desktop->Owner();
+            const auto result=sampled
+                ? desktop->AdoptCleanupOwner(departed,owner,proof)
+                : RtxPairingDesktop::AdoptResult::RoutesChanged;
+            adopted=result==RtxPairingDesktop::AdoptResult::Adopted;
+            if(adopted)
+                KLog("RTX_PAIRING cleanup_adopted owner=%lu departed=%lu",owner,departed);
+            else if(sampled && uint8_t(result)!=rtxPairingAdoptLogged)
+                KLog("RTX_PAIRING cleanup_adopt_refused owner=%lu reason=%u fail_closed=1",owner,unsigned(result));
+            if(sampled)rtxPairingAdoptLogged=adopted?0xff:uint8_t(result);
+        }
+    }
+    KMutexUnlock(&g_linearDisplayFrameLock);
+    if(adopted)CompositorWake();
+    return adopted;
 }
 
 uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display)
@@ -7492,6 +7601,101 @@ static bool PairingFixtureService()
 }
 #endif
 
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE) && !defined(BROOK_HOST_TEST)
+// The runtime pairing seat (WP1): the physical Ctrl+Alt+F9 chord or a
+// Settings request opens a two-stage protected panel. Everything here runs
+// under the frame lock; current() is lock-free for worker syscalls.
+namespace {
+RtxPairingRuntime* pairingRuntime=nullptr;
+
+bool PairingRuntimeCurrent(void*,uint64_t owner,uint64_t display)
+{
+    return owner && DesktopNvRendererOwnedBy(owner) && display && display==g_displayGeneration &&
+        !CompositorKernelScreen() && !g_gopWriter;
+}
+
+bool PairingRuntimeSample(void*,RtxPairingRuntimeOutputs& out)
+{
+    const auto owner=DesktopNvRendererCurrentOwner();
+    if(!owner || !g_physFb || CompositorKernelScreen() || g_gopWriter ||
+       ShutdownReadyForManualPowerOff() || SessionLocked())return false;
+    out.owner=owner;
+    out.display=g_displayGeneration;
+    out.heads=GlassPolicyHeads();
+    out.scale=WmDesktopMetrics().percent;
+    RtxNeutralRoutes routes{};
+    // A busy AUX lock does not prove removal: report unchecked routes.
+    out.checked=NvGlassNeutralRoutes(out.heads,routes);
+    if(out.checked)out.routes=routes;
+    OutputLayout outputs;
+    CompositorGetOutputs(outputs);
+    bool primary=false;
+    for(uint32_t i=0;i<outputs.count;++i) {
+        if(!outputs.enabled(i))continue;
+        const auto head=NvGlassOutputHead(outputs.backends[i]);
+        if(head>=NvGlassHeads)continue;
+        out.width[head]=outputs.outputs[i].w;
+        out.height[head]=outputs.outputs[i].h;
+        if(!primary)out.primary=head;
+        primary=true;
+    }
+    return primary;
+}
+} // namespace
+
+static void CompositorInitRtxPairingRuntime()
+{
+    if(BootFeaturesStatus().safe) {
+        SerialPrintf("RTX_PAIRING runtime=off reason=safe_mode\n");
+        return;
+    }
+    RtxPairingRuntimePort port{};
+    port.sample=PairingRuntimeSample;
+    port.current=PairingRuntimeCurrent;
+    port.fronts=[](void*,const RtxNeutralFrame (&marks)[2],uint32_t heads,bool (*commit)(void*),void* context) {
+        return NvGlassWithNeutralFronts(marks,heads,commit,context);
+    };
+    port.visible=[](void*,const RtxPairingNvLease& lease) { return NvGlassReadPairingPrompt(lease); };
+    port.consent=[](void*,RtxPairingRaster& raster) { return RtxPairingRuntimePaintConsent(raster); };
+    port.clock=ApicTickCount;
+    port.note=[](void*,const char* event,uint64_t a,uint64_t b) {
+        KLog("RTX_PAIRING %s a=%lu b=%lu",event,a,b);
+    };
+    auto* runtime=RtxPairingRuntimeCreate(g_rtxPairingCaptureFence,g_rtxNeutral,port);
+    runtime->Initialize(InputLatestSequence());
+    if(!CompositorBindRtxPairingDesktop(&runtime->Desktop())) {
+        SerialPrintf("RTX_PAIRING runtime=off reason=seat_bound\n");
+        return;
+    }
+    pairingRuntime=runtime;
+    SerialPrintf("RTX_PAIRING runtime=ready chord=ctrl+alt+f9 heads=%u settings=b43\n",
+                 RtxPairingRuntime::RequiredHeads);
+}
+
+static bool PairingRuntimeSeat(const InputEvent& event,bool localSeat)
+{
+    if(!pairingRuntime)return false;
+    const bool available=WmIsActive() && !SessionLocked() && !CompositorKernelScreen() &&
+        !ShutdownReadyForManualPowerOff();
+    if(!pairingRuntime->Seat(event,localSeat,available,ApicTickCount()))return false;
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
+static bool PairingRuntimeService()
+{
+    if(!pairingRuntime)return false;
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    const bool obstructed=pairingRuntime->Service(ApicTickCount());
+    if(!pairingRuntime->Busy())return obstructed;
+    // Deadlines and the neutral cleanup need frames while a session runs.
+    // A session lock ends it: the lock screen never shares the seat.
+    CompositorWake();
+    return obstructed || SessionLocked();
+}
+#endif
+
 struct NeutralSubmission {
     bool bound=false;
     uint32_t accepted=0;
@@ -7522,9 +7726,11 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     if (CompositorKernelScreen())return -11;
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
     const bool pairing=g_rtxPairingDesktop && g_rtxPairingDesktop->OverlayAttached();
+    if(pairing)__atomic_store_n(&g_rtxPairingScanoutHold,true,__ATOMIC_RELEASE);
     // The protected path requires a full ordinary desktop source. A fullscreen
     // or policy/partial frame cannot replace an opaque or clean pending flip.
-    if(pairing && (client || fullscreenWindow || damage || fullscreenModifier ||
+    // An orphaned panel accepts nothing until a successor adopts its cleanup.
+    if(pairing && (g_rtxPairingDesktop->Orphaned() || client || fullscreenWindow || damage || fullscreenModifier ||
                    policyMarker || replacementGeneration ||
                    (g_rtxPairingDesktop->Cleaning() && !neutralTicket)))return -11;
 #endif

@@ -155,6 +155,23 @@ public:
     bool Released() const { return phase_==Phase::Idle && !copy_.Held(); }
     bool ConfirmCeReset() { return copy_.ConfirmReset(); }
     const nvdisp::PairingCleanRaster& Frame() const { return frame_; }
+
+    // Renderer-loss recovery. A dismissed lease whose renderer died can be
+    // rebound to the successor for cleanup only. The private raster stays
+    // pinned and no copy may be outstanding. A clean proof made by the
+    // departed renderer is discarded: retirement needs the successor's own
+    // clean CE copy, its neutral front and the usual LOADV on every head.
+    bool CanAdoptCleanup(uint64_t departed,uint64_t successor) const {
+        return phase_==Phase::Cleaning && !copy_.Held() && departed && successor &&
+               departed!=successor && frame_.owner==departed;
+    }
+    bool AdoptCleanup(uint64_t departed,uint64_t successor) {
+        if(!CanAdoptCleanup(departed,successor))return false;
+        frame_.owner=successor;
+        cleanFront_={};
+        cleanupMark_={};
+        return true;
+    }
 };
 #endif
 
