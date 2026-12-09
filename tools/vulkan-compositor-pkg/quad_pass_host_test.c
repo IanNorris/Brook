@@ -6,7 +6,8 @@
  *     taskbar, cursor) with both renderers and reports GPU times for a full
  *     frame, the old footprint damage, a game-only frame and a cursor/clock
  *     frame. Host timings only indicate relative cost.
- * Usage: brook-quad-pass-host-test [random-iterations] */
+ * Usage: brook-quad-pass-host-test [random-iterations]
+ *        brook-quad-pass-host-test --rain-nudge DIR   (frames of the pointer nudging drops, as PPM) */
 #define _GNU_SOURCE
 #include "renderer.h"
 #include "graphics_pass.h"
@@ -18,6 +19,7 @@
 #include "intel_tiling.h"
 #include "desktop_surfaces.h"
 #include "desktop_chrome_spans.h"
+#include "glass_rain.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -845,6 +847,101 @@ static void client_body_pixels(void)
     for(unsigned i=0;i<L;++i)gem_free(&inputs[i]);
 }
 
+/* The pointer nudging drops on a glass body (glass_rain_cursor and
+ * quad.frag rain_nudged): the pointer sweeps across a large bead at a
+ * moderate speed; frames every 1/30 s from just before to 2.5 s after, with
+ * the events (nudge-NNN.ppm) and, for comparison, without (still-NNN.ppm),
+ * at the same rain times. */
+static void write_ppm(const char *dir,const char *name,unsigned index,const uint32_t *pixels,unsigned w,unsigned h)
+{
+    char path[512];
+    snprintf(path,sizeof(path),"%s/%s-%03u.ppm",dir,name,index);
+    FILE *f=fopen(path,"wb");CHECK(f);
+    fprintf(f,"P6\n%u %u\n255\n",w,h);
+    for(unsigned i=0;i<w*h;++i){const uint32_t c=pixels[i];const unsigned char rgb[3]={(unsigned char)(c>>16),(unsigned char)(c>>8),(unsigned char)c};
+        CHECK(fwrite(rgb,1,3,f)==3);}
+    CHECK(!fclose(f));
+}
+static void rain_nudge_frames(const char *dir)
+{
+    enum { W=480,H=320,L=2,WORDS=BROOK_VK_SCENE_HEADER+L*BROOK_VK_LAYER_WORDS };
+    const struct BrookVkSceneLayer layers[L]={
+        {0,W,W,H,0,0,W,H,0,0,W,H,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA|BROOK_VK_OPAQUE_SOURCE},
+        {0,1,1,1,0,0,1,1,16,16,448,288,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA}
+    };
+    uint32_t scene[WORDS]={W,H,L,0};
+    memcpy(scene+BROOK_VK_SCENE_HEADER,layers,sizeof(layers));
+    struct Gem inputs[L],out;struct BrookVkQuadSource sources[L];
+    for(unsigned i=0;i<L;++i){
+        gem_new((uint64_t)layers[i].sourceStrideWords*layers[i].sourceHeight*4,&inputs[i]);
+        gem_cpu(&inputs[i],1);
+        if(!i)for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x){   /* a dusk scene: sky, hills, a few lights */
+            const float sky=(float)y/H,hill=170.0f+28.0f*sinf((float)x*0.021f)+14.0f*sinf((float)x*0.057f+1.3f);
+            unsigned r=(unsigned)(40+120*sky),g=(unsigned)(60+70*sky),b=(unsigned)(120+40*(1.0f-sky));
+            if((float)y>hill){r=30;g=48+(unsigned)(20*sinf((float)x*0.13f));b=42;}
+            if(((x*7+y*13)%97)==0 && (float)y>hill+8.0f){r=250;g=210;b=120;}
+            inputs[i].map[y*W+x]=0xff000000u|(r<<16)|(g<<8)|b;
+        }
+        else inputs[i].map[0]=0x992a3646u;   /* a translucent tint */
+        sources[i]=(struct BrookVkQuadSource){{inputs[i].fd,-1,layers[i].sourceWidth,layers[i].sourceHeight,0,
+            layers[i].sourceStrideWords,inputs[i].size},1};
+    }
+    gem_new(W*H*4,&out);
+    const struct BrookVkQuadSource target={{out.fd,-1,W,H,0,W,out.size},1};
+    const struct DesktopDamageSet full={1,{{0,0,W,H}}};
+    static struct QuadPlan plan;
+    CHECK(quad_plan_build_auto(scene,WORDS,NULL,&full,1,&plan));
+    struct QuadBackdrop glass={0};
+    const uint64_t keys[L]={1,2};
+    quad_backdrop_add(&glass,(struct QuadRect){16,16,464,304},1,1,8);   /* shell glass (a panel), not a client body */
+    CHECK(quad_backdrop_layout_materials(&glass,scene,NULL,keys,NULL,0,NULL,0) && glass.count==1);
+    /* The rain and a large bead in the middle of the glass with time to rest. */
+    struct GlassRain rain;struct GlassRainTune tune;
+    glass_rain_tune_defaults(&tune);
+    glass_rain_init(&rain,1,0);
+    rain.override=GLASS_RAIN_OVERRIDE_FORCED;rain.forced=0.8f;
+    const uint64_t start=40ull*1000000000ull;
+    CHECK(glass_rain_frame(&rain,start,1));
+    struct GlassRainBeads beads[2];struct GlassRainBead bead={0};int found=0;
+    glass_rain_bead_layers(rain.drawn,&tune,1.0f,beads);
+    for(int gy=1;gy<4 && !found;++gy)for(int gx=2;gx<6 && !found;++gx)
+        found=glass_rain_bead_at(&beads[1],gx,gy,rain.time,&bead) && bead.age<11.0f && bead.size>8.0f;
+    if(!found)for(int gy=4;gy<12 && !found;++gy)for(int gx=6;gx<18 && !found;++gx)
+        found=glass_rain_bead_at(&beads[0],gx,gy,rain.time,&bead) && bead.age<11.0f && bead.size>4.0f;
+    CHECK(found);
+    printf("QUAD_HOST_RAIN_NUDGE bead=%.1f,%.1f r=%.1f age=%.1f\n",bead.cx,bead.cy,bead.size,bead.age);
+    /* The sweep: 450 px/s, left to right through the bead, 60 Hz samples. */
+    uint64_t now=start;float x=bead.cx-120.0f;
+    while(x<bead.cx+120.0f){
+        const struct GlassRainPointer pointer={x,bead.cy-3.0f,1.0f,1,1,0};
+        if(glass_rain_cursor(&rain,now,&pointer,&tune)){
+            const struct GlassRainNudgeEvent *e=glass_rain_nudge_event(&rain.nudge,rain.nudge.count-1);
+            printf("QUAD_HOST_RAIN_NUDGE_EVENT t=%.3f at=%.1f,%.1f reach=%.1f drop=%.1f,%.1f r=%.2f largest=%.2f push=%.2f wobble=%.2f\n",
+                (double)e->t,(double)e->seg[2],(double)e->seg[3],(double)e->radius,(double)e->drop[0],(double)e->drop[1],
+                (double)e->drop[2],(double)e->drop[3],(double)e->push,(double)e->wobble);
+        }
+        x+=7.5f;now+=16666667ull;
+    }
+    CHECK(rain.nudge.count>0);
+    const float t0=glass_rain_nudge_event(&rain.nudge,0)->t;
+    struct GlassRainNudgeBlock block,none={0};
+    glass_rain_nudge_pack(&rain,&block);
+    for(unsigned k=0;k<84;++k){
+        const float t=t0-0.2f+(float)k/30.0f;
+        for(unsigned pass=0;pass<2;++pass){
+            brook_vk_quad_pass_set_rain(quad,t,rain.drawn);
+            brook_vk_quad_pass_set_rain_nudges(quad,pass?&none:&block,sizeof(block));
+            CHECK(brook_vk_quad_pass_submit_backdrop(quad,scene,WORDS,sources,L,&target,&plan,&glass,NULL)==BROOK_VK_PENDING);
+            CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+            gem_cpu(&out,0);
+            write_ppm(dir,pass?"still":"nudge",k,out.map,W,H);
+        }
+    }
+    printf("QUAD_HOST_RAIN_NUDGE_PASS frames=84 events=%u dir=%s\n",rain.nudge.count,dir);
+    gem_free(&out);
+    for(unsigned i=0;i<L;++i)gem_free(&inputs[i]);
+}
+
 int main(int argc,char **argv){
     if(argc>1 && !strcmp(argv[1],"--blur-layout")){blur_test_layout();blur_shimmer_reference();return 0;}
     const int optimalOnly=argc>1 && !strcmp(argv[1],"--optimal-output");
@@ -863,6 +960,7 @@ int main(int argc,char **argv){
     CHECK(quad);
     brook_vk_quad_pass_set_modifiers(quad,brook_vk_renderer_modifiers(compute));
     if(argc>1 && !strcmp(argv[1],"--client-body")){client_body_pixels();goto done;}
+    if(argc>2 && !strcmp(argv[1],"--rain-nudge")){rain_nudge_frames(argv[2]);goto done;}
     if(optimalOnly){optimal_output();blur_scene();goto done;}
     if(blurOnly){blur_scene();blur_shimmer_gpu();goto done;}
     if(benchOnly){for(unsigned level=2;level<=16;level*=(level==2?4:2))blur_bench(level);goto done;}

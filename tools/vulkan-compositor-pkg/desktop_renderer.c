@@ -2251,6 +2251,15 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     }
     rainVisible=ctx->quad && blurEnabled && track->rainDamage.count!=0;
     rainFrame=glass_rain_frame(&g_rain,rainNow,rainVisible);
+    {   /* The pointer nudges drops where it passes over rainy glass (glass_rain_cursor). */
+        const struct DesktopOverlayCursorState *c=&frameOverlay.cursor;
+        int overGlass=0;
+        for(unsigned n=0;n<blur.count && !overGlass;++n){const struct QuadRect r=blur.tiles[n].screen;
+            overGlass=!blur.tiles[n].rainDisabled && c->x>=r.x0 && c->x<r.x1 && c->y>=r.y0 && c->y<r.y1;}
+        const struct GlassRainPointer pointer={(float)c->x,(float)c->y,fmaxf(1.0f,(float)height/1080.0f),
+            c->width && c->height,overGlass,(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)!=0};
+        (void)glass_rain_cursor(&g_rain,rainNow,&pointer,&g_rainTune);
+    }
     if(g_rain.drawn>0.0f){
         for(unsigned n=0;n<blur.count;++n)if(!blur.tiles[n].rainDisabled)
             track->rainKey=quad_backdrop_mix_rect(quad_backdrop_mix(track->rainKey,blur.tiles[n].layer),blur.tiles[n].screen);
@@ -2260,6 +2269,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         glass_rain_tune_pack(&g_rainTune,tune);
         brook_vk_quad_pass_set_rain_tune(ctx->quad,tune);
         brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
+        static struct GlassRainNudgeBlock nudges;
+        glass_rain_nudge_pack(&g_rain,&nudges);
+        brook_vk_quad_pass_set_rain_nudges(ctx->quad,&nudges,sizeof(nudges));
     }
     /* A cursor handoff needs a clean scanout image even if cached damage
      * says the desktop was idle or the previous cursor was hidden. */

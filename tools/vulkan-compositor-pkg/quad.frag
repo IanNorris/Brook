@@ -10,6 +10,9 @@ layout(set=0,binding=0) uniform sampler2D source;
 layout(input_attachment_index=0,set=1,binding=0) uniform subpassInput destination;
 #ifdef BROOK_QUAD_BLUR
 layout(set=2,binding=0) uniform sampler2D backdrop;
+// The pointer's nudges (glass_rain.h struct GlassRainNudgeBlock, oldest first; rain_nudged).
+struct RainNudge { vec4 seg; vec4 info; vec4 drop; vec4 from; };   // info: rain time, reach, push, wobble
+layout(std140,set=3,binding=0) uniform RainNudges { uvec4 count; RainNudge e[16]; } nudges;
 #endif
 layout(push_constant) uniform Quad {
     ivec4 rect; vec2 invHalf; ivec2 dst; uvec2 dstSize; uvec2 src; uvec2 srcSize; vec2 scale; uint opacity; uint mode;
@@ -328,6 +331,30 @@ Column rain_column(float gx,uint salt,float t,float scale){
     const vec4 c=rain_rand(rain_key(vec2(gx,3.0),salt+0x77u));
     return Column(gx,floor(c.y*RAIN_BEAD_TURNS),t/RAIN_BEAD_TURN+c.x,(650.0+200.0*c.z)*scale*rain_tune(RAIN_TUNE_SLIDE_SPEED));
 }
+// The pointer's nudges (glass_rain.h glass_rain_cursor, which mirrors rain_bead to
+// find the beads an event took and the drop they made). A bead the pointer
+// reaches while it rests is taken: it runs into the event's drop over
+// RAIN_NUDGE_MERGE and lands again 2.5-5.5 s later (b.y), growing in as a
+// new bead does; one not back by the time it was to let go does not slide.
+const float RAIN_NUDGE_MERGE=0.15,RAIN_NUDGE_HOLD=0.35,RAIN_NUDGE_LIFE=8.0,RAIN_NUDGE_RELAND=2.5,RAIN_NUDGE_RELAND_SPAN=3.0;
+float rain_segment_distance(vec4 s,vec2 c){
+    const vec2 d=s.zw-s.xy;const float l2=dot(d,d);
+    return length(c-s.xy-(l2>0.0?clamp(dot(c-s.xy,d)/l2,0.0,1.0):0.0)*d);
+}
+// How much of the bead (centre c, full radius size, landed at age land) shows
+// at age upto, its age now being age (glass_rain_nudge_keep).
+float rain_nudge_keep(vec2 c,float size,float land,float age,float delay,float upto){
+    float cleared=-1.0,from=land;
+    const uint n=min(nudges.count.x,16u);
+    for(uint k=0u;k<n;++k){
+        const float at=age-mod(q.rainTime-nudges.e[k].info.x,256.0);
+        if(at<from || at>=upto || rain_segment_distance(nudges.e[k].seg,c)>nudges.e[k].info.y+size)continue;
+        cleared=at;from=at+delay;
+    }
+    if(cleared<0.0)return 1.0;
+    if(upto<from)return 1.0-smoothstep(cleared,cleared+RAIN_NUDGE_MERGE,upto);
+    return smoothstep(from,from+0.12,upto);
+}
 float rain_bead_size(float x,float rMin,float rMax,float tail,float cell){
     return min(mix(rMin,rMax,pow(x,tail))*rain_tune(RAIN_TUNE_SIZE),0.5*cell);
 }
@@ -349,10 +376,14 @@ void rain_bead(inout RainHit best,vec2 p,Column C,float gy,float cell,uint salt,
     if(present<=0.0 || age<land)return;
     const vec4 b=rain_bytes(rain_more(h));
     const float size=rain_bead_size(b.x,rMin,rMax,tail,cell)*present;
-    const float r=size*smoothstep(land,land+0.12,age);
+    float r=size*smoothstep(land,land+0.12,age);
     if(r<0.45)return;
     const vec2 c=rain_bead_place(g,a,size,cell);
     if(dot(p-c,p-c)>3.0*r*r || r<=best.r)return;
+    if(nudges.count.x>0u){                              // the pointer took it (rain_nudged), until it lands again
+        r*=rain_nudge_keep(c,size,land,age,RAIN_NUDGE_RELAND+RAIN_NUDGE_RELAND_SPAN*b.y,age);
+        if(r<0.45 || r<=best.r)return;
+    }
     vec2 d=(p-c)/r;
     // Gravity: a round, wider, heavier lower half and a narrower, flatter
     // upper half; 1.15-1.35 times taller than wide, per drop. A faint
@@ -382,14 +413,16 @@ void rain_sliders(inout Slide found,vec2 p,Column C,float cell,uint salt,float d
     const vec2 g=vec2(C.gx,floor((p.y-fall)/cell)+1.0-m);
     const float cycle=mod(floor(n/RAIN_BEAD_TURNS)-1.0,16.0);          // the life that ended at that turn
     const uint h=rain_hash(rain_key(g,salt+0x51u+uint(cycle)*0x1000u));
-    const vec4 a=rain_bytes(h);
+    const vec4 a=rain_bytes(h),b=rain_bytes(rain_more(h));
     const float present=smoothstep(a.x,a.x+0.06,density);
-    const float size=rain_bead_size(rain_bytes(rain_more(h)).x,rMin,rMax,tail,cell)*present;
+    const float size=rain_bead_size(b.x,rMin,rMax,tail,cell)*present;
     const vec2 rest=rain_bead_place(g,a,size,cell);
     const float up=rest.y+fall-p.y;                     // > 0: the pixel is above the drop's centre
     if(present<=0.0 || up>cell || up<-0.75*cell)return;
-    // Gone by two seconds (it is off the glass before that, unless slowed by the tuning).
-    const float r=size*(1.0-smoothstep(1.8,1.98,tau));
+    // Gone by two seconds (it is off the glass before that, unless slowed by the tuning);
+    // none if the pointer took it and it had not landed again when it was to let go.
+    const float r=size*(1.0-smoothstep(1.8,1.98,tau))*(nudges.count.x>0u?
+        rain_nudge_keep(rest,size,(0.02+0.43*a.y)*RAIN_BEAD_LIFE,RAIN_BEAD_LIFE+tau,RAIN_NUDGE_RELAND+RAIN_NUDGE_RELAND_SPAN*b.y,RAIN_BEAD_LIFE):1.0);
     // Only a bead that rested on this glass (or partly on it, at its edge:
     // a bead at rest reaches up to a radius and a half from its centre).
     const vec4 glass=rain_glass();const float edge=1.5*r;
@@ -409,6 +442,41 @@ void rain_beads(inout RainHit best,inout Slide slide,vec2 p,float cell,uint salt
     rain_bead(best,p,C,g.y,cell,salt,density,rMin,rMax,tail,clear,shade,t);
     rain_bead(best,p,C,g.y+(fract(f.y)<0.5?-1.0:1.0),cell,salt,density,rMin,rMax,tail,clear,shade,t);
     if(C.speed>0.0)rain_sliders(slide,p,C,cell,salt,density,rMin,rMax,tail,t);
+}
+// The drops the pointer made: each gathers the beads it took where the
+// largest was resting, wobbling (about 7 Hz, gone in a few tenths of a
+// second) and pushed a little the way the pointer went, then lets go at
+// RAIN_NUDGE_HOLD and slides off the glass like a bead that let go (a
+// larger drop a little faster), on the same thin tail (rain_water).
+void rain_nudged(inout RainHit best,inout Slide slide,vec2 p,float t,float scale){
+    const vec4 glass=rain_glass();
+    const uint n=min(nudges.count.x,16u);
+    for(uint k=0u;k<n;++k){
+        const RainNudge e=nudges.e[k];
+        const float tau=mod(t-e.info.x,256.0),edge=1.5*e.drop.z;
+        if(tau>RAIN_NUDGE_LIFE || e.drop.z<0.45 || e.drop.x<glass.x-edge || e.drop.x>glass.z+edge ||
+           e.drop.y<glass.y-edge || e.drop.y>glass.w+edge)continue;
+        const float m=smoothstep(0.0,RAIN_NUDGE_MERGE,tau),r=mix(e.drop.w,e.drop.z,m);
+        const vec2 at=mix(e.from.xy,e.drop.xy,m)+vec2(e.info.z*smoothstep(0.0,RAIN_NUDGE_HOLD,tau),0.0);
+        const float ts=tau-RAIN_NUDGE_HOLD;
+        if(ts<=0.0){
+            if(r<=best.r || abs(p.x-at.x)>1.5*r+2.0 || abs(p.y-at.y)>1.5*r+2.0)continue;
+            const float w=e.info.w*sin(43.98*tau+6.2831853*e.from.z)*exp(-tau/0.18);
+            vec2 d=(p-at)/r;
+            d.x/=1.0+w;d.y/=1.0-0.8*w;
+            d.y/=d.y>0.0?1.35:1.2;                          // a bead's shape (rain_bead)
+            d.x*=1.03-0.09*clamp(d.y,-1.0,1.0);
+            rain_take(best,d,length(d),at,r,0.9,1.0);
+            continue;
+        }
+        const float v=(650.0+200.0*e.from.z)*scale*max(rain_tune(RAIN_TUNE_SLIDE_SPEED),0.5)*(1.0+0.25*smoothstep(6.0*scale,14.0*scale,r));
+        const float fall=v*ts*ts/(ts+RAIN_BEAD_GATHER),rr=r*(1.0-smoothstep(1.8,1.98,ts));
+        const float speed=v*ts*(ts+2.0*RAIN_BEAD_GATHER)/((ts+RAIN_BEAD_GATHER)*(ts+RAIN_BEAD_GATHER));
+        const vec2 c=vec2(at.x,at.y+fall);
+        const float len=min(0.1*speed,fall),up=c.y-p.y;
+        if(rr<0.45 || rr<=slide.r || abs(p.x-c.x)>rr+1.0 || up>max(len,3.2*rr) || up<-1.4*rr)continue;
+        slide=Slide(c,rr,at.y,speed,len,ts,t-ts);
+    }
 }
 // The mist: a micro-bead (1-2 px) per cell at most, well inside it, coming
 // and going in place over 16 seconds.
@@ -629,6 +697,7 @@ vec4 glass_rain(vec4 c,vec4 own){
             slide.r*=rain_left(L,L.s-slide.tau,vec2(slide.c.x,slide.rest),slide.r,slide.landed,own.a);
             if(slide.r<0.45)slide.r=0.0;
         }
+        if(nudges.count.x>0u)rain_nudged(best,slide,p,t,scale);
         rain_water(best,p,L,reach,slide,own.a,scale,began);
     }
     if(best.r<=0.0)return c;

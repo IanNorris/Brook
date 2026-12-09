@@ -82,9 +82,16 @@ struct SnowGpu {
     const struct SnowPassFrame *next;
 };
 
+struct RainNudgeGpu {
+    VkDescriptorSetLayout layout;VkDescriptorPool pool;VkDescriptorSet set;
+    VkBuffer buffer;VkDeviceMemory memory;unsigned char *mapped;
+    unsigned char block[16+64*16];     /* brook_vk_quad_pass_set_rain_nudges, copied in at submit */
+};
+
 struct BrookVkQuadPass {
     VkPhysicalDevice physical;VkDevice device;VkQueue queue;uint32_t family;
     struct SnowGpu snow;
+    struct RainNudgeGpu nudge;
     VkDescriptorSetLayout setLayout,inputLayout;VkDescriptorPool pool;int fixedBlend;VkPipelineLayout layout;VkRenderPass renderPass;
     VkShaderModule vertex,fragment,glassFragment,captureFragment,filterFragment;VkSampler sampler,atlasSampler,linearSampler;VkPipeline pipeline[QUAD_PIPELINES];
     int linearSources; /* linear-tiled BGRA8 supports filtering: the capture may box 2x2 with one tap */
@@ -137,6 +144,7 @@ struct BrookVkQuadPass {
 static int quad_chrome_begin(BrookVkQuadPass *,unsigned);
 static void quad_chrome_end(BrookVkQuadPass *,int);
 #include "snow_gpu.inc"
+#include "rain_nudge_gpu.inc"
 
 static void image_destroy(BrookVkQuadPass *p,struct QuadImage *m){
     if(m->framebuffer)vkDestroyFramebuffer(p->device,m->framebuffer,NULL);
@@ -220,6 +228,7 @@ int brook_vk_quad_pass_destroy(BrookVkQuadPass *p){
     image_destroy(p,&p->optimalTarget);
     atlas_destroy(p);
     snow_gpu_destroy(p);
+    rain_nudge_gpu_destroy(p);
     if(p->glassFragment)vkDestroyShaderModule(p->device,p->glassFragment,NULL);
     if(p->captureFragment)vkDestroyShaderModule(p->device,p->captureFragment,NULL);
     if(p->filterFragment)vkDestroyShaderModule(p->device,p->filterFragment,NULL);
@@ -293,8 +302,9 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
     OK(vkCreateDescriptorPool(device,&dp,NULL,&p->pool));
     p->fixedBlend=getenv("BROOK_RENDER_QUAD_FIXED_BLEND")!=NULL;
     VkPushConstantRange push={.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,.offset=0,.size=sizeof(struct QuadGlassPush)};
-    const VkDescriptorSetLayout setLayouts[3]={p->setLayout,p->inputLayout,p->setLayout};
-    VkPipelineLayoutCreateInfo pl={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=3,.pSetLayouts=setLayouts,
+    if(!rain_nudge_gpu_create(p))goto fail;
+    const VkDescriptorSetLayout setLayouts[4]={p->setLayout,p->inputLayout,p->setLayout,p->nudge.layout};
+    VkPipelineLayoutCreateInfo pl={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=4,.pSetLayouts=setLayouts,
         .pushConstantRangeCount=1,.pPushConstantRanges=&push};
     OK(vkCreatePipelineLayout(device,&pl,NULL,&p->layout));
     /* Unnormalized nearest sampling: texel floor(coordinate) on each axis. */
@@ -1280,6 +1290,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     }
     vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,1,1,&target->set,0,NULL);
     p->rainDraw=glass && p->atlasRain?p->rainIntensity:0.0f;
+    rain_nudge_gpu_upload(p);
     p->blurDrawn=0;
     p->blurComplete=glass;
     if(glass)vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,2,1,
@@ -1319,6 +1330,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             p->blurDrawn=1;
             if(boundPipeline!=QUAD_PIPELINE_GLASS)vkCmdBindPipeline(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->pipeline[QUAD_PIPELINE_GLASS]);
             boundPipeline=QUAD_PIPELINE_GLASS;
+            rain_nudge_gpu_bind(p);
             const int timing=quad_chrome_begin(p,QUAD_GPU_GLASS);
             for(unsigned t=0;t<effectCount;++t)quad_draw_rect(p,scene,l,effects[t],d->kind,tiles[t]);
             quad_chrome_end(p,timing);
