@@ -109,6 +109,11 @@ bool PlatformPowerIssue(bool restart, bool forceWarm){
     assert(operations[current].forced && forceWarm==restart && writebackStopped && gate);
     ++powerWrites;lastRestart=restart;return true;
 }
+// The forced path after a failed sync (TPM fix 1c5231d3) keeps the old
+// PlatformPowerIssue(restart, restart) contract; it only adds the TPM Shutdown.
+bool PlatformPowerIssueForcedAfterFailedSync(bool restart){
+    return PlatformPowerIssue(restart,restart);
+}
 bool PlatformPowerIssueOrderly(bool restart) {
     assert(!operations[current].forced && operations[current].phase==Phase::Committing);
     assert(writebackStopped && gate && !syncError && !directFinalError && !finalError);
