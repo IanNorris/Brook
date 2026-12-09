@@ -119,6 +119,32 @@ private:
     RtxPairingStage stage_=RtxPairingStage::Inert;
     uint64_t privacy_=0;
     bool awaitingCode_=false, swapping_=false, opened_=false, sealed_=false;
+
+    // ---- Renderer-loss recovery (WP2). Appended block; see rtx_pairing_desktop.cpp. ----
+public:
+    enum class AdoptResult : uint8_t {
+        Adopted, NotOrphaned, StaleOwner, NotCurrent, Unauthorized,
+        DisplayChanged, CaptureOpen, WorkerLive, LeaseBusy, RoutesChanged,
+    };
+    // Facts the compositor samples under the frame and geometry locks.
+    struct SuccessorProof {
+        uint64_t current=0;        // DesktopNvRendererCurrentOwner()
+        uint64_t display=0;        // g_displayGeneration
+        bool bootRenderer=false;   // DesktopBootRendererAuthorized, via neutral op 74
+        RtxNeutralRoutes routes{}; // NvGlassNeutralRoutes(policy heads)
+    };
+    // The renderer that owns the protected panel is gone. Fail closed: the
+    // controller is aborted (a live worker is fenced, so the code is dead),
+    // the panel is hidden, capture stays closed and the rasters stay pinned.
+    bool MarkOrphaned(uint64_t departed);
+    // A successor may take over cleanup only: it can supply the neutral full
+    // frame, never attach or show anything. Capture reopens only through the
+    // normal both-head LOADV retirement.
+    AdoptResult AdoptCleanupOwner(uint64_t departed,uint64_t successor,const SuccessorProof& proof);
+    bool Orphaned() const { return orphaned_!=0; }
+    uint64_t Owner() const { return owner_; }
+private:
+    uint64_t orphaned_=0;
 };
 #endif
 } // namespace brook

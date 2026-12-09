@@ -403,4 +403,47 @@ bool RtxPairingDesktop::Retire(uint64_t generation)
     shown_=hiding_=false;
     return true;
 }
+
+// ---- Renderer-loss recovery (WP2). Appended block. ----
+
+bool RtxPairingDesktop::MarkOrphaned(uint64_t departed)
+{
+    if(!OverlayAttached() || !departed || departed!=owner_ || orphaned_)return false;
+    orphaned_=departed;
+    // Abort fences a Starting/Active worker and clears a Prompt. Normal
+    // service then withdraws and stops it; none of that needs the renderer.
+    controller_.Abort();
+    (void)Hide(generation_);
+    return true;
+}
+
+RtxPairingDesktop::AdoptResult RtxPairingDesktop::AdoptCleanupOwner(uint64_t departed,uint64_t successor,
+                                                                    const SuccessorProof& proof)
+{
+    if(!orphaned_ || !OverlayAttached() || !hiding_)return AdoptResult::NotOrphaned;
+    if(!departed || departed!=orphaned_ || departed!=owner_)return AdoptResult::StaleOwner;
+    if(!successor || successor==departed || proof.current!=successor)return AdoptResult::NotCurrent;
+    if(!proof.bootRenderer)return AdoptResult::Unauthorized;
+    if(!display_ || proof.display!=display_)return AdoptResult::DisplayChanged;
+    if(!capture_.Holds(generation_,false))return AdoptResult::CaptureOpen;
+    const auto phase=controller_.State();
+    if(phase!=RtxPairingController::Phase::Idle && phase!=RtxPairingController::Phase::Retiring)
+        return AdoptResult::WorkerLive;
+    RtxNeutralRoutes recorded{heads_,{}};
+    for(unsigned head=0;head<2;++head) {
+        if(!(heads_&(1u<<head)))continue;
+        const auto& lease=rasters_[head].Lease();
+        if(lease.Frame().generation!=generation_ || !lease.CanAdoptCleanup(departed,successor))
+            return AdoptResult::LeaseBusy;
+        recorded.route[head]=lease.Frame().route;
+    }
+    if(!recorded.Valid() || !(proof.routes==recorded))return AdoptResult::RoutesChanged;
+    // Every check passed before any state changes, so a refusal leaves the
+    // orphaned desktop exactly as it was.
+    for(unsigned head=0;head<2;++head)
+        if(heads_&(1u<<head))(void)rasters_[head].Lease().AdoptCleanup(departed,successor);
+    owner_=successor;
+    orphaned_=0;
+    return AdoptResult::Adopted;
+}
 } // namespace brook
