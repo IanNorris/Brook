@@ -8,6 +8,9 @@ namespace {
 unsigned g_forks,g_threads,g_adds,g_blocks;
 bool g_namespaceAdmin;
 brook::Process* g_child;
+// When set, the next fork/thread birth fails with this cause.
+brook::TaskBirthFailure g_birthFailure=brook::TaskBirthFailure::None;
+brook::Process* Born(brook::TaskBirthFailure* why);
 brook::Process* g_vforkParentWhenRunnable;
 // What the child does as soon as it is runnable, before the parent blocks.
 void (*g_childRunsFirst)(brook::Process*);
@@ -16,14 +19,20 @@ brook::Process* NewChild() {
     child->magic=brook::PROCESS_MAGIC;child->pid=8;child->tgid=8;
     return child;
 }
+brook::Process* Born(brook::TaskBirthFailure* why) {
+    if(g_birthFailure==brook::TaskBirthFailure::None)return NewChild();
+    brook::TaskBirthNote(why,g_birthFailure);
+    return nullptr;
+}
 }
 void harness::SetNamespaceAdmin(bool capable) { g_namespaceAdmin=capable; }
 namespace brook {
 FsContext* ProcessFsAcquire(Process*) { return nullptr; }
 bool FsContextHasNamespaceRoot(FsContext*) { return true; }
 void FsContextRelease(FsContext*) {}
-Process* ProcessFork(Process*,uint64_t,uint64_t,uint64_t,bool) { ++g_forks;return g_child=NewChild(); }
-Process* ProcessCreateThread(Process*,uint64_t,uint64_t,uint64_t,uint64_t,bool) { ++g_threads;return g_child=NewChild(); }
+Process* ProcessFork(Process*,uint64_t,uint64_t,uint64_t,bool,TaskBirthFailure* why) { ++g_forks;return g_child=Born(why); }
+Process* ProcessCreateThread(Process*,uint64_t,uint64_t,uint64_t,uint64_t,bool,TaskBirthFailure* why) { ++g_threads;return g_child=Born(why); }
+TaskIdStats SchedulerTaskIdStats() { return {1023,1023,1023,0,1020,1020,40,3,7,0,0,0,0,false}; }
 int ProcessUserNamespaceCreate(Process*) { return 0; }
 UserNamespace* ProcessUserNamespaceAcquire(Process*) { return nullptr; }
 bool ProcessCapable(Process*,UserNamespace*,unsigned) { return g_namespaceAdmin; }
@@ -53,7 +62,7 @@ static void BlockedParent(brook::Process* parent) {
 
 static void Begin() {
     Reset();ResetProcess();g_namespaceAdmin=false;
-    g_forks=g_threads=g_adds=g_blocks=0;g_child=nullptr;g_vforkParentWhenRunnable=nullptr;g_childRunsFirst=nullptr;
+    g_forks=g_threads=g_adds=g_blocks=0;g_child=nullptr;g_birthFailure=brook::TaskBirthFailure::None;g_vforkParentWhenRunnable=nullptr;g_childRunsFirst=nullptr;
     extern void (*g_schedulerBlockHook)(brook::Process*);
     g_schedulerBlockHook=BlockedParent;
 }
@@ -155,8 +164,44 @@ static void UtsNamespaceIsolation() {
     g_namespaceAdmin=false;
 }
 
+// 9 Dec Bugsnax: a full task-ID pool is EAGAIN (Linux copy_process), an
+// allocation failure stays ENOMEM, for thread, fork, vfork and clone3 alike.
+static void BirthFailureErrno() {
+    using brook::TaskBirthFailure;
+    constexpr uint64_t thread=0x00000100|0x00000200|0x00000400|0x00000800|0x00010000;
+    const struct { TaskBirthFailure cause; int64_t error; } cases[]={
+        {TaskBirthFailure::TaskId,-brook::EAGAIN},{TaskBirthFailure::ProcessStruct,-brook::ENOMEM},
+        {TaskBirthFailure::KernelStack,-brook::ENOMEM},{TaskBirthFailure::AddressSpace,-brook::ENOMEM},
+        {TaskBirthFailure::Setup,-brook::ENOMEM}};
+    for(const auto& c:cases) {
+        Begin();g_birthFailure=c.cause;
+        CHECK(brook::sys_clone(thread,UserAddress(PageSize),0,0,0,0)==c.error);
+        CHECK(brook::sys_clone(17,0,0,0,0,0)==c.error);
+        CHECK(brook::sys_fork(0,0,0,0,0,0)==c.error);
+        CHECK(brook::sys_vfork(0,0,0,0,0,0)==c.error);
+        struct { uint64_t flags,pidfd,child_tid,parent_tid,exit_signal,stack,stack_size,tls; } args{};
+        args.flags=thread;args.stack=UserAddress(0);args.stack_size=PageSize;
+        __builtin_memcpy(reinterpret_cast<void*>(UserAddress(2*PageSize)),&args,sizeof(args));
+        CHECK(brook::sys_clone3(UserAddress(2*PageSize),sizeof(args),0,0,0,0)==c.error);
+        CHECK(g_threads==2 && g_forks==3 && g_adds==0);
+    }
+    // A cause-less null (none recorded) keeps the historical ENOMEM.
+    CHECK(brook::TaskBirthErrno(TaskBirthFailure::None)==-brook::ENOMEM);
+    // The first recorded cause wins.
+    TaskBirthFailure why=TaskBirthFailure::None;
+    brook::TaskBirthNote(&why,TaskBirthFailure::TaskId);brook::TaskBirthNote(&why,TaskBirthFailure::Setup);
+    CHECK(why==TaskBirthFailure::TaskId);brook::TaskBirthNote(nullptr,TaskBirthFailure::Setup);
+    // Rate limit: 1..16, then powers of two only.
+    unsigned logged=0;
+    for(uint64_t i=1;i<=1024;++i)logged+=brook::TaskBirthFailureLogged(i);
+    CHECK(logged==16+6); // 32,64,128,256,512,1024
+    CHECK(!brook::TaskBirthFailureLogged(0)&&!brook::TaskBirthFailureLogged(17)&&brook::TaskBirthFailureLogged(4096));
+    CHECK(!__builtin_strcmp(brook::TaskBirthFailureName(TaskBirthFailure::TaskId),"task-id"));
+}
+
 void RunProcessTests() {
     SetTls();
+    BirthFailureErrno();
     VforkChildFirst();
     VforkParentWaitsForRelease();
     ChildTid();

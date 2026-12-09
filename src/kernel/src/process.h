@@ -8,6 +8,7 @@
 #include "core_autodump_policy.h"
 #include "user_sched_policy.h"
 #include "sched_run_probe.h"
+#include "task_birth_failure.h"
 #include <stdint.h>
 #include "memory/address.h"
 #include "memory/address_space.h"
@@ -833,15 +834,18 @@ static inline bool ProcessFatalPending(const Process* p)
 // Fork the current process, creating a child with a copy of its address space.
 // The caller must provide the user-mode context so the child can resume.
 // Returns the child Process* on success, or null on failure.
+// `why`, when given, receives the first failure cause (task_birth_failure.h).
 Process* ProcessFork(Process* parent, uint64_t userRip,
-                     uint64_t userRsp, uint64_t userRflags,bool shareFs=false);
+                     uint64_t userRsp, uint64_t userRflags,bool shareFs=false,
+                     TaskBirthFailure* why=nullptr);
 
 // Create a new thread in the same address space as parent (CLONE_VM|CLONE_THREAD).
 // Shares the page table (no copy), shares fd table, uses the provided user stack.
 // Returns the thread Process* on success, or null on failure.
 Process* ProcessCreateThread(Process* parent, uint64_t userRip,
                              uint64_t userRsp, uint64_t userRflags,
-                             uint64_t tlsBase,bool shareFs=true);
+                             uint64_t tlsBase,bool shareFs=true,
+                             TaskBirthFailure* why=nullptr);
 
 // Create a new user-mode thread inside `target`'s address space, running at
 // `entry` with a freshly-allocated user stack.  `argBytes` (length `argLen`)
