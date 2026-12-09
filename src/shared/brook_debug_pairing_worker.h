@@ -16,6 +16,8 @@ enum {
     BROOK_PAIRING_WORKER_ENROLL_BEGIN = 5,
     BROOK_PAIRING_WORKER_ENROLL_END = 6,
     BROOK_PAIRING_WORKER_ENROLL_RELEASE = 7,
+    BROOK_PAIRING_WORKER_RECOVERY = 8,
+    BROOK_PAIRING_WORKER_REVOKE = 9,
 };
 
 // Only the exact kernel-launched pairing process can use this interface.
@@ -36,8 +38,11 @@ struct BrookPairingWorkerEnrollment {
     uint8_t persisted, reserved[7];
 };
 
+// RESTORE is written by the kernel only after a local Confirm of the exact
+// dormant identity; its generation is that identity's record generation.
 enum BrookPairingWorkerAction {
     BROOK_PAIR_SHOW, BROOK_PAIR_NEW, BROOK_PAIR_DISMISS, BROOK_PAIR_DISABLE, BROOK_PAIR_REMOVE,
+    BROOK_PAIR_RESTORE,
 };
 
 struct BrookPairingWorkerRequest {
@@ -58,6 +63,33 @@ struct BrookPairingWorkerStatus {
     // These are read by the native modal only, via the private kernel cache.
     char device_fingerprint[65], address[23], words[97], qr[321];
     uint8_t padding[6];
+};
+
+// Paired Command publication. ENROLLED follows this boot's durable
+// enrollment acknowledgement for the same grant. RESTORED follows a local
+// Confirm of the reported dormant identity. state is the encoded 208-byte
+// BRKPRST1 record; the kernel recomputes its fingerprints.
+enum {
+    BROOK_PAIR_POLICY_ENROLLED = 1,
+    BROOK_PAIR_POLICY_RESTORED = 2,
+    BROOK_PAIR_POLICY_STATE_BYTES = 208,
+};
+
+struct BrookPairingWorkerPolicy {
+    struct BrookPairingWorkerGrant grant;
+    uint64_t recovery_generation;
+    uint8_t boot[16];
+    uint8_t kind, reserved[7];
+    uint8_t state[BROOK_PAIR_POLICY_STATE_BYTES];
+};
+
+// Dormant record identity reported by a worker started over an existing
+// record. Fingerprints only: SHA-256 of the device public key and of each
+// operator key, plus the SHA-256 of the exact record image.
+struct BrookPairingWorkerRecovery {
+    uint64_t generation;
+    uint8_t count, reserved[7];
+    uint8_t device[32], operators[2][32], digest[32];
 };
 
 #endif

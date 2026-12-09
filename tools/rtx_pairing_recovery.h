@@ -66,4 +66,15 @@ RtxRecoveryState ReadRtxRecovery(int directory,RtxPendingIdentity& identity,uid_
 // Requires the exact checked directory and the one admitted enrollment writer.
 int WriteRtxPending(int directory,const StoreState& state,uid_t owner=0,gid_t group=0);
 
+// Worker side of a kernel-delivered local decision. The kernel writes
+// RESTORE only after a physical Confirm of the exact identity the worker
+// reported, so the worker re-reads and requires that identity (including
+// the image digest) before it writes Confirmed and returns the record for
+// the kernel to publish. Confirmed is still dormant across the next reboot.
+RtxRecoveryResult ConfirmRtxRecovery(int directory,const RtxPendingIdentity& expected,StoreState& record,
+                                     uid_t owner=0,gid_t group=0);
+// Disable: replace any present record, valid or not, with a Revoked
+// tombstone. A missing record stays missing. Returns 0 or -errno.
+int RevokeRtxRecovery(int directory,uid_t owner=0,gid_t group=0);
+
 } // namespace brook::debug_pairing

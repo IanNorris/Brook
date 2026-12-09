@@ -20,6 +20,14 @@ public:
                publication == __atomic_load_n(&publication_, __ATOMIC_RELAXED);
     }
 
+    // Nonzero only while a checked mount is published. Paired bridge policy
+    // is scoped to this exact publication for the rest of the boot.
+    uint64_t Publication() const
+    {
+        return __atomic_load_n(&parent_, __ATOMIC_ACQUIRE) ?
+            __atomic_load_n(&publication_, __ATOMIC_RELAXED) : 0;
+    }
+
     bool Available(bool schedulerRunning, bool launchAllowed, bool windowOpen,
                    bool uncertain, bool finalAttempted) const
     {

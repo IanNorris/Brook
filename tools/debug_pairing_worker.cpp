@@ -35,10 +35,28 @@ enum Health : uint8_t {
 
 enum DisplayState : uint8_t { Unavailable, Off, Ready, CodeVisible, Enrolling, Paired };
 
+#if defined(BROOK_PAIRING_WORKER_HOST_PEER)
+} // namespace
+// Host interop peer only: the kernel interface is emulated in-process, the
+// store belongs to the test user and the listener is mapped to loopback.
+int HostPairingWorkerCall(unsigned operation, void* data, size_t length);
+void HostPairingListenAddress(int socket, sockaddr_in& address);
+namespace {
+int PrivateCall(unsigned operation, void* data = nullptr, size_t length = 0)
+{
+    return HostPairingWorkerCall(operation, data, length);
+}
+uid_t StoreOwner() { return getuid(); }
+gid_t StoreGroup() { return getgid(); }
+#else
 int PrivateCall(unsigned operation, void* data = nullptr, size_t length = 0)
 {
     return int(syscall(BROOK_SYS_DEBUG_PAIRING_WORKER, operation, data, length, 0, 0, 0));
 }
+constexpr uid_t StoreOwner() { return 0; }
+constexpr gid_t StoreGroup() { return 0; }
+#endif
+static_assert(sizeof(BrookPairingWorkerPolicy::state) == StoreStateBytes);
 
 uint64_t Now(void*)
 {
@@ -121,10 +139,54 @@ bool ReadWorkerInfo(BrookPairingWorkerInfo& info)
         !info.reserved && !info.padding && wire::Nonzero(info.boot, sizeof(info.boot));
 }
 
+// Publishes paired Command under the kernel's boot-scoped owner. The kernel
+// recomputes the record's fingerprints and checks them against what was
+// shown (enrollment) or locally confirmed (restore).
+bool PublishPolicy(const StoreState& record, uint8_t kind, const BrookPairingWorkerGrant& grant,
+                   uint64_t recoveryGeneration, const uint8_t (&boot)[16])
+{
+    BrookPairingWorkerPolicy policy{};
+    policy.grant = grant;
+    policy.recovery_generation = recoveryGeneration;
+    std::memcpy(policy.boot, boot, sizeof(boot));
+    policy.kind = kind;
+    uint8_t bytes[StoreStateBytes]{};
+    const bool published = EncodeStoreState(bytes, record) &&
+        (std::memcpy(policy.state, bytes, sizeof(bytes)), true) &&
+        PrivateCall(BROOK_PAIRING_WORKER_POLICY, &policy, sizeof(policy)) == 0;
+    OPENSSL_cleanse(bytes, sizeof(bytes));
+    OPENSSL_cleanse(&policy, sizeof(policy));
+    return published;
+}
+
+// Revokes paired Command and waits for in-flight paired commands to drain.
+bool RevokeKernelPolicy()
+{
+    const uint64_t began = Now(nullptr);
+    if (began == MaxMonotonicValue) return false;
+    while (Now(nullptr) - began < DrainLimitMs) {
+        const int result = PrivateCall(BROOK_PAIRING_WORKER_REVOKE);
+        if (result == 0) return true;
+        if (result >= 0 || errno != EAGAIN) return false;
+        poll(nullptr, 0, 50);
+    }
+    return false;
+}
+
+// Local disable: Command is off first, then the record becomes a tombstone.
+bool DisableStore(int root)
+{
+    if (!RevokeKernelPolicy()) return false;
+    Descriptor directory(OpenPairingStore(root, false, StoreOwner(), StoreGroup()));
+    if (directory.Get() == -ENOENT) return true;
+    return directory.Get() >= 0 && RevokeRtxRecovery(directory.Get(), StoreOwner(), StoreGroup()) == 0;
+}
+
 struct KernelBackend {
     int root = -1;
     Health health = Healthy;
     uint64_t prompt = 0, guarded = 0, deadline = 0;
+    uint8_t boot[16]{};
     BrookPairingWorkerGrant admitted{}, releasing{};
 
     static bool Random(uint8_t* bytes, size_t size, void*) { return RAND_bytes(bytes, size) == 1; }
@@ -158,13 +220,21 @@ struct KernelBackend {
         BrookPairingWorkerEnrollment result{};
         result.grant=backend.admitted;
         backend.admitted={};
-        Descriptor directory(OpenPairingStore(backend.root, true));
-        result.persisted=directory.Get()>=0 && WriteRtxPending(directory.Get(),record)==0;
+        Descriptor directory(OpenPairingStore(backend.root, true, StoreOwner(), StoreGroup()));
+        result.persisted=directory.Get()>=0 &&
+            WriteRtxPending(directory.Get(),record,StoreOwner(),StoreGroup())==0;
         const bool acknowledged=PrivateCall(BROOK_PAIRING_WORKER_ENROLL_END,&result,sizeof(result))==0;
         if (!result.persisted || !acknowledged)
             backend.health=result.persisted?NoBridgePolicy:NoEntropyOrStore;
         if (result.persisted && acknowledged) backend.releasing=result.grant;
-        return result.persisted && acknowledged;
+        // Paired Command follows the durable acknowledgement, before S2, so
+        // MC's first Command after a verified S2 finds the policy in place.
+        // Without it no S2 is sent; the record stays dormant for a local
+        // restore or disable.
+        const bool published=result.persisted && acknowledged &&
+            PublishPolicy(record,BROOK_PAIR_POLICY_ENROLLED,result.grant,0,backend.boot);
+        if (result.persisted && acknowledged && !published) backend.health=NoBridgePolicy;
+        return published;
     }
 
     static bool Fence(void*)
@@ -220,6 +290,10 @@ private:
     std::optional<PairingTransport> transport_;
     BrookPairingWorkerRequest request_{};
     size_t actionBytes_ = 0;
+    bool disabled_ = false;
+
+public:
+    bool Disabled() const { return disabled_; }
 };
 
 bool Worker::RefreshEndpoint()
@@ -228,6 +302,7 @@ bool Worker::RefreshEndpoint()
     if (!ReadWorkerInfo(info)) return false;
     endpoint_.kind = info.machine_kind;
     std::memcpy(endpoint_.boot, info.boot, sizeof(info.boot));
+    std::memcpy(backend_.boot, info.boot, sizeof(info.boot));
     std::memcpy(endpoint_.address, info.address, sizeof(info.address));
     std::memcpy(endpoint_.bridgePort, info.bridge_port, sizeof(info.bridge_port));
     backend_.prompt=info.prompt_generation;
@@ -289,6 +364,9 @@ Health Worker::OpenListener()
     address.sin_family = AF_INET;
     address.sin_port = htons(CommandBridgePort + wire::PairingPortOffset);
     std::memcpy(&address.sin_addr, endpoint_.address, sizeof(address.sin_addr));
+#if defined(BROOK_PAIRING_WORKER_HOST_PEER)
+    HostPairingListenAddress(listener_.Get(), address);
+#endif
     if (bind(listener_.Get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
         listen(listener_.Get(), 1) == 0) return Healthy;
     const Health failure = errno == EADDRINUSE ? PortBusy : NoBridgePolicy;
@@ -305,8 +383,17 @@ bool Worker::Apply()
     if (actionBytes_ < sizeof(request_)) return true;
     actionBytes_ = 0;
     using Action = PairingController::Action;
-    if (request_.action > BROOK_PAIR_REMOVE ||
+    if (request_.action > BROOK_PAIR_RESTORE ||
         wire::Nonzero(request_.reserved, sizeof(request_.reserved))) return false;
+    if (request_.action == BROOK_PAIR_RESTORE) return true; // nothing dormant here
+    if (request_.action == BROOK_PAIR_DISABLE || request_.action == BROOK_PAIR_REMOVE) {
+        // Paired Command only: removing the operator is disabling pairing.
+        DropListener();
+        (void)controller_.ApplyLocal(Action::Dismiss, controller_.Generation());
+        disabled_ = DisableStore(backend_.root);
+        backend_.health = disabled_ ? Healthy : NoEntropyOrStore;
+        return false;
+    }
     constexpr Action actions[]{Action::ShowCode, Action::NewCode, Action::Dismiss, Action::Disable, Action::Remove};
     const Action action = actions[request_.action];
     const bool opening = action == Action::ShowCode || action == Action::NewCode;
@@ -336,7 +423,17 @@ int Worker::Run()
         };
         const int ready = poll(events, 3, serving ? 250 : -1);
         if (ready < 0) { if (errno == EINTR) continue; return 1; }
-        if (events[0].revents) { if (!Apply()) return 1; continue; }
+        if (events[0].revents) {
+            if (Apply()) continue;
+            if (!disabled_) return 1;
+            // Report Off with no operators, then leave: nothing is paired.
+            BrookPairingWorkerStatus off{};
+            off.version = BROOK_PAIRING_WORKER_VERSION;
+            off.generation = controller_.Generation() + 1;
+            off.state = Off;
+            (void)PrivateCall(BROOK_PAIRING_WORKER_STATUS, &off, sizeof(off));
+            return 0;
+        }
 
         const auto previous = endpoint_;
         if (listener_.Get() >= 0 &&
@@ -369,35 +466,129 @@ int Worker::Run()
     }
 }
 
-} // namespace
-} // namespace brook::debug_pairing
+// Started over an existing dormant record: report its identity, open no
+// listener and emit no code. Only a kernel-delivered RESTORE (after a local
+// Confirm of exactly this identity) or DISABLE changes anything.
+class RecoveryWorker {
+public:
+    RecoveryWorker(int root, const RtxPendingIdentity& identity) : root_(root), identity_(identity) {}
 
-int main()
+    int Run()
+    {
+        BrookPairingWorkerInfo info{};
+        if (!ReadWorkerInfo(info)) return 1;
+        std::memcpy(boot_, info.boot, sizeof(boot_));
+        BrookPairingWorkerRecovery report{};
+        report.generation = identity_.generation;
+        report.count = identity_.count;
+        std::memcpy(report.device, identity_.device, sizeof(report.device));
+        std::memcpy(report.operators, identity_.operators, sizeof(report.operators));
+        std::memcpy(report.digest, identity_.digest, sizeof(report.digest));
+        if (PrivateCall(BROOK_PAIRING_WORKER_RECOVERY, &report, sizeof(report)) != 0 || !Publish(false))
+            return 1;
+        for (;;) {
+            BrookPairingWorkerRequest request{};
+            size_t got = 0;
+            while (got < sizeof(request)) {
+                const ssize_t count = read(0, reinterpret_cast<uint8_t*>(&request) + got, sizeof(request) - got);
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0) return 0; // the kernel closed the action pipe
+                got += size_t(count);
+            }
+            if (wire::Nonzero(request.reserved, sizeof(request.reserved))) return 1;
+            if (request.action == BROOK_PAIR_DISABLE || request.action == BROOK_PAIR_REMOVE) {
+                const bool disabled = DisableStore(root_);
+                (void)Publish(false, true);
+                return disabled ? 0 : 1;
+            }
+            if (request.action != BROOK_PAIR_RESTORE || paired_ ||
+                request.generation != identity_.generation) continue;
+            Restore();
+        }
+    }
+
+private:
+    void Restore()
+    {
+        Descriptor directory(OpenPairingStore(root_, false, StoreOwner(), StoreGroup()));
+        StoreState record{};
+        const auto result = directory.Get() >= 0 ?
+            ConfirmRtxRecovery(directory.Get(), identity_, record, StoreOwner(), StoreGroup()) :
+            RtxRecoveryResult::Refused;
+        // The kernel authorized the identity as reported (pre-Confirm
+        // generation) and recomputes the fingerprints from the record.
+        paired_ = result == RtxRecoveryResult::ConfirmedDormant &&
+            PublishPolicy(record, BROOK_PAIR_POLICY_RESTORED, {}, identity_.generation, boot_);
+        OPENSSL_cleanse(&record, sizeof(record));
+        health_ = paired_ ? Healthy : (result == RtxRecoveryResult::ConfirmedDormant ? NoBridgePolicy :
+                                       NoEntropyOrStore);
+        (void)Publish(paired_);
+    }
+
+    bool Publish(bool paired, bool off = false)
+    {
+        BrookPairingWorkerStatus status{};
+        status.version = BROOK_PAIRING_WORKER_VERSION;
+        status.generation = ++generation_;
+        status.state = paired ? Paired : Off;
+        status.error = off ? Healthy : health_;
+        if (paired) {
+            status.operator_count = identity_.count;
+            std::memcpy(status.operator_fingerprints, identity_.operators, sizeof(status.operator_fingerprints));
+        }
+        return PrivateCall(BROOK_PAIRING_WORKER_STATUS, &status, sizeof(status)) == 0;
+    }
+
+    int root_;
+    RtxPendingIdentity identity_;
+    uint8_t boot_[16]{};
+    uint64_t generation_ = 0;
+    Health health_ = Healthy;
+    bool paired_ = false;
+};
+
+} // namespace
+
+int WorkerMain()
 {
-    using namespace brook::debug_pairing;
     BrookPairingWorkerInfo info{};
     if (!ReadWorkerInfo(info)) return 1;
     Descriptor root(BROOK_PAIRING_WORKER_ROOT_FD);
     struct stat backing{};
     if (fstat(root.Get(), &backing) || !S_ISDIR(backing.st_mode)) return 1;
-    Descriptor directory(OpenPairingStore(root.Get(), false));
+    Descriptor directory(OpenPairingStore(root.Get(), false, StoreOwner(), StoreGroup()));
     StoreState record{};
-    const auto read = directory.Get() >= 0 ? ReadPairingStore(directory.Get(), record) :
+    const auto read = directory.Get() >= 0 ? ReadPairingStore(directory.Get(), record, StoreOwner(), StoreGroup()) :
         (directory.Get() == -ENOENT ? PolicyRead::Missing : PolicyRead::Invalid);
     RtxPendingIdentity pending{};
-    const auto recovered=directory.Get()>=0?ReadRtxRecovery(directory.Get(),pending):
+    const auto recovered=directory.Get()>=0?ReadRtxRecovery(directory.Get(),pending,StoreOwner(),StoreGroup()):
         (directory.Get()==-ENOENT?RtxRecoveryState::Missing:RtxRecoveryState::Invalid);
+    directory.Reset();
     KernelBackend backend{root.Get(), Healthy};
-    // A dormant or invalid record cannot reach the one-shot listener.
-    // An explicit local revoke leaves a tombstone, eligible only for a
-    // separately authorized new enrollment through the existing local gate.
-    if(read==PolicyRead::Valid ||
-       (recovered!=RtxRecoveryState::Missing && recovered!=RtxRecoveryState::Revoked)) {
+    // A legacy record never reaches the RTX paths. A dormant record starts
+    // recovery only: no listener and no code. An explicit local revoke
+    // leaves a tombstone, eligible only for a separately authorized new
+    // enrollment through the existing local gate.
+    if (read == PolicyRead::Valid || recovered == RtxRecoveryState::Invalid) {
         OPENSSL_cleanse(&record,sizeof(record));
         return 1;
+    }
+    if (recovered == RtxRecoveryState::Dormant) {
+        OPENSSL_cleanse(&record, sizeof(record));
+        if (read != PolicyRead::Missing) return 1;
+        return RecoveryWorker(root.Get(), pending).Run();
     }
     if (read == PolicyRead::Invalid) backend.health = NoEntropyOrStore;
     Worker worker(backend, read, record);
     OPENSSL_cleanse(&record, sizeof(record));
     return worker.Run();
 }
+
+} // namespace brook::debug_pairing
+
+#if !defined(BROOK_PAIRING_WORKER_HOST_PEER)
+int main()
+{
+    return brook::debug_pairing::WorkerMain();
+}
+#endif

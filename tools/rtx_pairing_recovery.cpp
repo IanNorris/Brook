@@ -136,6 +136,42 @@ int WriteRtxPending(int directory,const StoreState& state,uid_t owner,gid_t grou
     return WriteRtxRecoveryImage(directory,recovery.bytes,owner,group);
 }
 
+RtxRecoveryResult ConfirmRtxRecovery(int directory,const RtxPendingIdentity& expected,StoreState& record,
+                                     uid_t owner,gid_t group)
+{
+    record={};
+    Image image;
+    RtxPendingIdentity current;
+    if(!expected.Valid() || expected.generation==~uint64_t{0} ||
+       InspectRtxRecovery(ReadRtxRecoveryImage(directory,image.bytes,owner,group),image.bytes,current)!=
+           RtxRecoveryState::Dormant || !(current==expected))
+        return RtxRecoveryResult::Refused;
+    State state;
+    __builtin_memcpy(state.bytes,image.bytes+Payload,sizeof(state.bytes));
+    if(!DecodeStoreState(state.bytes,state.record))return RtxRecoveryResult::Refused;
+    SealImage(image.bytes,RtxRecoveryPhase::Confirmed,expected.generation+1);
+    if(WriteRtxRecoveryImage(directory,image.bytes,owner,group)!=0)return RtxRecoveryResult::Uncertain;
+    record=state.record;
+    return RtxRecoveryResult::ConfirmedDormant;
+}
+
+int RevokeRtxRecovery(int directory,uid_t owner,gid_t group)
+{
+    Image image;
+    const auto read=ReadRtxRecoveryImage(directory,image.bytes,owner,group);
+    if(read==PolicyRead::Missing)return 0;
+    uint64_t generation=1;
+    if(read==PolicyRead::Valid && ValidImage(image.bytes)) {
+        if(image.bytes[Phase]==uint8_t(RtxRecoveryPhase::Revoked) &&
+           !wire::Nonzero(image.bytes+Payload,StoreStateBytes))return 0;
+        const uint64_t prior=BrookUpdateGet64(image.bytes+Generation);
+        generation=prior==~uint64_t{0}?prior:prior+1;
+    }
+    OPENSSL_cleanse(image.bytes,sizeof(image.bytes));
+    SealImage(image.bytes,RtxRecoveryPhase::Revoked,generation);
+    return WriteRtxRecoveryImage(directory,image.bytes,owner,group);
+}
+
 uint64_t RtxRecoveryConsent::Shown(RtxRecoveryAction action,const RtxRecoveryScope& scope,
                                    const RtxPendingIdentity& identity,uint64_t visibleSequence,uint64_t now)
 {

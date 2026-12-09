@@ -2,6 +2,9 @@
 
 #include "debug_bridge_v3.h"
 #include "monocypher.h"
+#include "monocypher-ed25519.h"
+#include "update/debug_pairing_state.h"
+#include "update/payload.h"
 #include "rtx_pairing_worker_lease.h"
 #include "usb_system.h"
 
@@ -45,6 +48,67 @@ template<unsigned N> bool PrivateField(const char (&data)[N])
     return data[0] && !data[N-1];
 }
 
+int HexValue(char digit)
+{
+    if(digit>='0' && digit<='9')return digit-'0';
+    if(digit>='a' && digit<='f')return digit-'a'+10;
+    return -1;
+}
+
+bool ParseFingerprint(uint8_t (&out)[32],const char (&hex)[65])
+{
+    for(unsigned i=0;i<32;++i) {
+        const int high=HexValue(hex[2*i]),low=HexValue(hex[2*i+1]);
+        if(high<0 || low<0)return false;
+        out[i]=uint8_t(high<<4|low);
+    }
+    return !hex[64];
+}
+
+bool Equal(const void* a,const void* b,unsigned bytes)
+{
+    return BrookUpdateEqual(static_cast<const uint8_t*>(a),static_cast<const uint8_t*>(b),bytes);
+}
+
+// Recomputes the reviewed identity of a record: SHA-256 of the Ed25519
+// device public key and of each operator key.
+void RecordIdentity(const debug_pairing::StoreState& state,uint8_t (&device)[32],
+                    uint8_t (&operators)[debug_pairing::StoreOperators][32])
+{
+    uint8_t seed[32],secret[64],publicKey[32];
+    __builtin_memcpy(seed,state.deviceSeed,sizeof(seed));
+    crypto_ed25519_key_pair(secret,publicKey,seed);
+    crypto_wipe(secret,sizeof(secret));
+    crypto_wipe(seed,sizeof(seed));
+    BrookUpdateHash(publicKey,sizeof(publicKey),device);
+    for(unsigned i=0;i<debug_pairing::StoreOperators;++i) {
+        if(i<state.count)BrookUpdateHash(state.operatorKey[i],32,operators[i]);
+        else __builtin_memset(operators[i],0,32);
+    }
+}
+
+bool ValidRecovery(const BrookPairingWorkerRecovery& identity)
+{
+    if(!identity.generation || !identity.count || identity.count>debug_pairing::StoreOperators ||
+       Nonzero(identity.reserved,sizeof(identity.reserved)) ||
+       !Nonzero(identity.device,sizeof(identity.device)) || !Nonzero(identity.digest,sizeof(identity.digest)))
+        return false;
+    for(unsigned i=0;i<debug_pairing::StoreOperators;++i)
+        if(Nonzero(identity.operators[i],32)!=(i<identity.count))return false;
+    return true;
+}
+
+bool SameRecovery(const BrookPairingWorkerRecovery& a,const BrookPairingWorkerRecovery& b)
+{
+    return a.generation==b.generation && a.count==b.count && Equal(&a,&b,sizeof(a));
+}
+
+struct DecodedState {
+    debug_pairing::StoreState state{};
+    uint8_t bytes[debug_pairing::StoreStateBytes]{};
+    ~DecodedState() { crypto_wipe(this,sizeof(*this)); }
+};
+
 } // namespace
 
 bool RtxPairingWorkerIpc::Bind(const RtxPairingWorkerAttachment& attachment)
@@ -59,7 +123,8 @@ bool RtxPairingWorkerIpc::Bind(const RtxPairingWorkerAttachment& attachment)
 bool RtxPairingWorkerIpc::Open(uint64_t prompt,uint64_t guarded,uint64_t deadline)
 {
     if(!attachment_.actions || !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
-       !prompt || !guarded || guarded<=guarded_ || !deadline || active_ || !Drained() || uncertain_)return false;
+       !prompt || !guarded || guarded<=guarded_ || !deadline || active_ || !Drained() || uncertain_ ||
+       recovered_)return false;
     WipeView();
     prompt_=prompt;
     guarded_=guarded;
@@ -92,6 +157,10 @@ bool RtxPairingWorkerIpc::Clear()
     status_={};
     admitted_={};
     prompt_=deadline_=code_=0;
+    crypto_wipe(enrolledDevice_,sizeof(enrolledDevice_));
+    enrolledOwner_=restoreOwner_={};
+    recovery_={};
+    enrolledEligible_=recovered_=restoreAuthorized_=false;
     // Uncertainty holds the service for this boot. Do not start another
     // writer over a potentially committed file.
     return !uncertain_;
@@ -194,7 +263,8 @@ bool RtxPairingWorkerIpc::CodeActive(const Process* task,const RtxPairingStartup
 bool RtxPairingWorkerIpc::Begin(const Process* task,const RtxPairingStartupProof& proof,
                                const BrookPairingWorkerGrant& grant,uint64_t now,Approve approve,void* context)
 {
-    if(!approve || !CodeActive(task,proof,grant,now))return false;
+    if(!approve || !CodeActive(task,proof,grant,now) ||
+       !ParseFingerprint(enrolledDevice_,view_.fingerprint))return false;
     admitted_=grant;
     pending_=true;
     Fence();
@@ -217,8 +287,68 @@ bool RtxPairingWorkerIpc::Finish(const Process* task,const RtxPairingStartupProo
     uncertain_=!durable;
     pending_=false;
     draining_=durable;
+    // Capture the boot-scoped owner now: a revoke from here on voids it.
+    enrolledEligible_=durable && DebugBridgeV3ReadPairedOwner(enrolledOwner_) &&
+        Equal(enrolledOwner_.boot,attachment_.boot,sizeof(attachment_.boot));
     if(!draining_)admitted_={};
     return durable;
+}
+
+bool RtxPairingWorkerIpc::Policy(const Process* task,const RtxPairingStartupProof& proof,
+                                 const BrookPairingWorkerPolicy& policy)
+{
+    if(!Owner(task,proof) || Nonzero(policy.reserved,sizeof(policy.reserved)) ||
+       !Equal(policy.boot,attachment_.boot,sizeof(policy.boot)))return false;
+    DecodedState record;
+    __builtin_memcpy(record.bytes,policy.state,sizeof(record.bytes));
+    if(!debug_pairing::DecodeStoreState(record.bytes,record.state) ||
+       !record.state.enabled || !record.state.count)return false;
+    uint8_t device[32],operators[debug_pairing::StoreOperators][32];
+    RecordIdentity(record.state,device,operators);
+
+    if(policy.kind==BROOK_PAIR_POLICY_ENROLLED) {
+        if(!enrolledEligible_ || !draining_ || uncertain_ || policy.recovery_generation ||
+           !SameGrant(policy.grant,admitted_) || !Equal(device,enrolledDevice_,sizeof(device)))
+            return false;
+        // One publication per durable enrollment, successful or not.
+        enrolledEligible_=false;
+        return DebugBridgeV3PublishPairedPolicy(record.state,enrolledOwner_);
+    }
+    if(policy.kind!=BROOK_PAIR_POLICY_RESTORED || !restoreAuthorized_ || !recovered_ ||
+       Nonzero(&policy.grant,sizeof(policy.grant)) || policy.recovery_generation!=recovery_.generation ||
+       record.state.count!=recovery_.count || !Equal(device,recovery_.device,sizeof(device)) ||
+       !Equal(operators,recovery_.operators,sizeof(operators)))return false;
+    restoreAuthorized_=false;
+    return DebugBridgeV3PublishPairedPolicy(record.state,restoreOwner_);
+}
+
+bool RtxPairingWorkerIpc::Recovery(const Process* task,const RtxPairingStartupProof& proof,
+                                   const BrookPairingWorkerRecovery& identity)
+{
+    if(!Owner(task,proof) || uncertain_ || recovered_ || active_ || pending_ || draining_ || code_ ||
+       !ValidRecovery(identity))return false;
+    recovery_=identity;
+    recovered_=true;
+    return true;
+}
+
+bool RtxPairingWorkerIpc::RecoveryIdentity(BrookPairingWorkerRecovery& out) const
+{
+    out={};
+    if(!recovered_ || !attachment_.actions ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation))return false;
+    out=recovery_;
+    return true;
+}
+
+bool RtxPairingWorkerIpc::AuthorizeRestore(const BrookPairingWorkerRecovery& shown)
+{
+    if(!recovered_ || restoreAuthorized_ || !ValidRecovery(shown) || !SameRecovery(shown,recovery_) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !DebugBridgeV3ReadPairedOwner(restoreOwner_) ||
+       !Equal(restoreOwner_.boot,attachment_.boot,sizeof(attachment_.boot)))return false;
+    restoreAuthorized_=true;
+    return true;
 }
 
 bool RtxPairingWorkerIpc::Release(const Process* task,const BrookPairingWorkerGrant& grant)
@@ -228,6 +358,7 @@ bool RtxPairingWorkerIpc::Release(const Process* task,const BrookPairingWorkerGr
        !RtxPairingProcessMatches(attachment_.identity,task))return false;
     draining_=false;
     admitted_={};
+    enrolledEligible_=false;
     return true;
 }
 
@@ -237,6 +368,21 @@ void RtxPairingWorkerIpc::WorkerEnded(uint64_t incarnation)
     uncertain_|=pending_;
     pending_=draining_=false;
     (void)Clear();
+}
+
+bool RtxPairingWorkerIpc::CodeGenerations(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
+                                          uint64_t& state,uint64_t& code) const
+{
+    state=code=0;
+    if(!active_ || !guarded || guarded!=guarded_ || !view_.codeGeneration ||
+       now<lastTick_ || now>=deadline_ || now>=view_.expiryMs || !(attachment_.proof==proof) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !UsbSystemPairingBackingAvailable())return false;
+    uint8_t boot[16]{};
+    if(!DebugBridgeV3ReadPairingBootId(boot) || !SameBootId(boot,attachment_.boot))return false;
+    state=view_.stateGeneration;
+    code=view_.codeGeneration;
+    return true;
 }
 
 bool RtxPairingWorkerIpc::PrivateView(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,

@@ -16,7 +16,6 @@
 #include "update/bridge_v3.h"
 #include "update/payload.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-#include "rtx_pairing_worker_lease.h"
 #include "spinlock.h"
 #include "usb_system.h"
 #include "update/debug_pairing_state.h"
@@ -52,7 +51,11 @@ Operator pairedOperators[debug_pairing::StoreOperators]{};
 unsigned pairedOperatorCount = 0;
 uint8_t pairedDeviceSeed[32]{};
 uint64_t pairedGeneration = 1;
-uint64_t pairedWorkerIncarnation = 0;
+// Boot-scoped owner: the exact checked-volume publication. Zero when no
+// policy is installed. Worker exit does not touch it; only revoke or loss
+// of the checked volume ends paired Command for this boot.
+uint64_t pairedVolume = 0;
+uint64_t pairedRevocations = 0;
 unsigned pairedCommands = 0;
 
 struct PairedPolicyGuard {
@@ -60,24 +63,35 @@ struct PairedPolicyGuard {
     ~PairedPolicyGuard() { SpinLockRelease(&pairedPolicyLock); }
 };
 
+// Called outside the policy lock: the backing check issues a device ioctl.
+uint64_t CheckedPairingVolume()
+{
+    return pairingBootReady ? UsbSystemPairingCheckedVolume() : 0;
+}
+
 struct PairedCommand {
     uint64_t generation = 0;
-    uint64_t workerIncarnation = 0;
+    uint64_t volume = 0;
     bool dispatched = false;
+
+    bool CurrentLocked(uint64_t checked) const
+    {
+        return generation && generation == pairedGeneration && pairedOperatorCount &&
+            volume && volume == pairedVolume && volume == checked;
+    }
 
     bool Current() const
     {
+        const uint64_t checked = CheckedPairingVolume();
         PairedPolicyGuard lock;
-        return generation && generation == pairedGeneration &&
-            g_rtxPairingWorkerLease.Current(workerIncarnation);
+        return CurrentLocked(checked);
     }
 
     bool Dispatch()
     {
-        if (!UsbSystemPairingBackingAvailable()) return false;
+        const uint64_t checked = CheckedPairingVolume();
         PairedPolicyGuard lock;
-        if (!generation || generation != pairedGeneration ||
-            !g_rtxPairingWorkerLease.Current(workerIncarnation)) return false;
+        if (!CurrentLocked(checked)) return false;
         ++pairedCommands;
         dispatched = true;
         return true;
@@ -305,16 +319,17 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
         return false;
     uint8_t key[32]{};
     EphemeralKey deviceSeed;
+    const uint64_t checked = CheckedPairingVolume();
     {
         PairedPolicyGuard lock;
-        if (!g_rtxPairingWorkerLease.Current(pairedWorkerIncarnation)) return false;
+        if (!checked || checked != pairedVolume) return false;
         for (unsigned i=0;i<pairedOperatorCount;++i) {
             if (!BrookUpdateEqual(pairedOperators[i].id,request.operator_id,sizeof(request.operator_id)))
                 continue;
             memcpy(key,pairedOperators[i].key,sizeof(key));
             memcpy(deviceSeed.bytes,pairedDeviceSeed,sizeof(deviceSeed.bytes));
             grant.generation=pairedGeneration;
-            grant.workerIncarnation=pairedWorkerIncarnation;
+            grant.volume=pairedVolume;
             break;
         }
     }
@@ -377,13 +392,26 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
     return true;
 }
 
-bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state, uint64_t workerIncarnation)
+bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out)
+{
+    out={};
+    const uint64_t checked=CheckedPairingVolume();
+    if (!checked) return false;
+    memcpy(out.boot,bootId,sizeof(bootId));
+    out.volume=checked;
+    PairedPolicyGuard lock;
+    out.revocations=pairedRevocations;
+    return true;
+}
+
+bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,
+                                      const DebugBridgeV3PairedOwner& owner)
 {
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     return false;
 #endif
-    if (!g_rtxPairingWorkerLease.Current(workerIncarnation) || !pairingBootReady || !UsbSystemPairingBackingAvailable() ||
-        !debug_pairing::ValidStoreState(state))
+    if (!pairingBootReady || !BrookUpdateEqual(owner.boot,bootId,sizeof(bootId)) ||
+        !debug_pairing::ValidStoreState(state) || !state.enabled || !state.count)
         return false;
     Operator verified[debug_pairing::StoreOperators]{};
     for (unsigned i=0;i<state.count;++i) {
@@ -391,14 +419,17 @@ bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state, ui
         memcpy(verified[i].key,state.operatorKey[i],sizeof(verified[i].key));
         BrookBridgeV3OperatorId(verified[i].id,verified[i].key);
     }
+    const uint64_t checked=CheckedPairingVolume();
+    if (!checked || owner.volume!=checked) return false;
     PairedPolicyGuard lock;
-    if (pairedCommands || pairedGeneration >= ~uint64_t{0}-1 ||
-        !g_rtxPairingWorkerLease.Current(workerIncarnation)) return false;
+    // A replacement needs an explicit revoke first; a revoke after the
+    // owner was read voids this publication.
+    if (pairedCommands || pairedOperatorCount || pairedVolume ||
+        owner.revocations!=pairedRevocations || pairedGeneration >= ~uint64_t{0}-1) return false;
     memcpy(pairedOperators,verified,sizeof(pairedOperators));
-    if (state.count) memcpy(pairedDeviceSeed,state.deviceSeed,sizeof(pairedDeviceSeed));
-    else crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
+    memcpy(pairedDeviceSeed,state.deviceSeed,sizeof(pairedDeviceSeed));
     pairedOperatorCount=state.count;
-    pairedWorkerIncarnation=state.count?workerIncarnation:0;
+    pairedVolume=checked;
     ++pairedGeneration;
     return true;
 }
@@ -407,16 +438,23 @@ void DebugBridgeV3RevokeLocalPairing()
 {
     PairedPolicyGuard lock;
     pairedOperatorCount=0;
-    pairedWorkerIncarnation=0;
+    pairedVolume=0;
     crypto_wipe(pairedOperators,sizeof(pairedOperators));
     crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
     if (pairedGeneration != ~uint64_t{0}) ++pairedGeneration;
+    if (pairedRevocations != ~uint64_t{0}) ++pairedRevocations;
 }
 
 bool DebugBridgeV3LocalCommandsDrained()
 {
     PairedPolicyGuard lock;
     return pairedCommands==0;
+}
+
+bool DebugBridgeV3PairedPolicyActive()
+{
+    PairedPolicyGuard lock;
+    return pairedOperatorCount!=0;
 }
 #endif
 
