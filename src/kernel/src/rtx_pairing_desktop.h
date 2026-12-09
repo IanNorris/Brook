@@ -33,6 +33,9 @@ struct RtxPairingDesktopOps {
     // the capture generation guard opens and reads only the fenced worker
     // view. Null keeps the fixture's inert fill.
     bool (*paint)(void*,RtxPairingStage,RtxPairingRaster&,uint64_t guard)=nullptr;
+    // Code stage only, while the sealed panel is shown: repaint the
+    // countdown rectangle of a presenting raster through the checked view.
+    bool (*refresh)(void*,RtxPairingRaster&,uint64_t guard)=nullptr;
 };
 
 struct RtxPairingCleanup {
@@ -122,7 +125,7 @@ private:
     bool eatEnterRelease_=false, eatEscapeRelease_=false;
     uint32_t keysUnshown_=0, keysOffPrompt_=0;
     RtxPairingStage stage_=RtxPairingStage::Inert;
-    uint64_t privacy_=0;
+    uint64_t privacy_=0, nextRefresh_=0;
     bool awaitingCode_=false, swapping_=false, opened_=false, sealed_=false;
 
     // ---- Renderer-loss recovery (WP2). Appended block; see rtx_pairing_desktop.cpp. ----

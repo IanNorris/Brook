@@ -113,6 +113,13 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
         const auto style = PanelStyle();
         return RtxPairingPaintWorkerView(w.service, Incarnation(w), ServiceGeneration(w), identity, raster, style);
     };
+    ops.refresh = [](void* self, uint64_t guard, RtxPairingRaster& raster) {
+        auto& w = *static_cast<KernelWorker*>(self);
+        RtxPairingPaintIdentity identity{};
+        if (!CodeIdentity(w, guard, ApicTickCount(), identity)) return false;
+        const auto style = PanelStyle();
+        return RtxPairingRefreshWorkerCountdown(w.service, Incarnation(w), ServiceGeneration(w), identity, raster, style);
+    };
     ops.withdraw = [](void* self, uint64_t) {
         auto& w = *static_cast<KernelWorker*>(self);
         if (!w.attachment.actions) return true;

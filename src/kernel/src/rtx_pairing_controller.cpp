@@ -5,7 +5,7 @@
 namespace brook {
 namespace {
 // Time to read the local consent panel and press Enter once it is visible.
-constexpr uint64_t PromptLifetimeMs=30000;
+constexpr uint64_t PromptLifetimeMs=60000;
 }
 
 bool RtxPairingController::CompleteOps() const

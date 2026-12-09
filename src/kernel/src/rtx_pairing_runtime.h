@@ -86,6 +86,8 @@ struct RtxPairingRuntimeWorker {
     // Public metadata only: the worker reported a current code for guard.
     bool (*ready)(void*, uint64_t guard, uint64_t now) = nullptr;
     bool (*paint)(void*, uint64_t guard, RtxPairingRaster&) = nullptr;
+    // Optional: repaint the countdown of the sealed, presenting code raster.
+    bool (*refresh)(void*, uint64_t guard, RtxPairingRaster&) = nullptr;
     bool (*withdraw)(void*, uint64_t guard) = nullptr;
     bool (*stop)(void*, uint64_t guard) = nullptr;
 };

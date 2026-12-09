@@ -3,6 +3,9 @@
 namespace brook {
 namespace {
 constexpr uint64_t PromptPresentLimit=10000;
+// Four refreshes a second keep the shown seconds within 250 ms of the
+// worker's expiry without tying the cadence to its second boundaries.
+constexpr uint64_t CountdownRefreshMs=250;
 using Phase=RtxPairingController::Phase;
 
 bool ValidLayer(NvCeRect rect)
@@ -327,6 +330,16 @@ void RtxPairingDesktop::Service(uint64_t now,bool obstructed)
         shown_=stage_==RtxPairingStage::Code
             ? native_.PresentedCode(controller_,Visible())
             : native_.Presented(controller_,Visible(),now);
+        nextRefresh_=now+CountdownRefreshMs;
+    }
+    // The countdown is the only live part of the code panel. Each head's
+    // presenting raster is repainted in place through the checked worker
+    // view; a failed refresh leaves the last value and changes nothing else.
+    if(stage_==RtxPairingStage::Code && shown_ && !hiding_ && !obstructed && ops_.refresh &&
+       controller_.State()==Phase::Active && now>=nextRefresh_ && capture_.Holds(generation_,true)) {
+        nextRefresh_=now+CountdownRefreshMs;
+        for(unsigned head=0;head<2;++head)
+            if(heads_&(1u<<head))(void)ops_.refresh(ops_.video,rasters_[head],generation_);
     }
     if(stage_==RtxPairingStage::Code && !shown_ && now>=deadline_)controller_.Abort();
     controller_.Service(now);

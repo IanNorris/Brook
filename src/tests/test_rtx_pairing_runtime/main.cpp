@@ -96,7 +96,7 @@ struct Flip {
 struct WorkerFake {
     bool bootMatches = true, draining = false;
     unsigned readyAfter = 2, readyCalls = 0;
-    unsigned starts = 0, opens = 0, fences = 0, paints = 0, stops = 0, withdrawals = 0;
+    unsigned starts = 0, opens = 0, fences = 0, paints = 0, stops = 0, withdrawals = 0, refreshes = 0;
     uint64_t guard = 0;
     RtxPairingCandidateToken token{};
     unsigned white = 0, black = 0;
@@ -270,6 +270,23 @@ struct Env {
                 e.worker.white += pixels[i] == 0xffffffffu;
                 e.worker.black += pixels[i] == 0xff000000u;
             }
+            return true;
+        };
+        ops.refresh = [](void* self, uint64_t guard, RtxPairingRaster& raster) {
+            auto& e = Get(self);
+            uint64_t epoch = 0;
+            // Only on the sealed, presenting code raster, with capture closed.
+            assert(guard == e.worker.guard && e.capture.Holds(guard, true) && !e.capture.TryStamp(epoch));
+            assert(raster.Lease().IsOpaque() && !raster.PaintBuffer() && raster.PresentingBuffer());
+            debug_pairing::LocalView view{};
+            view.stateGeneration = 5;
+            view.codeGeneration = 9;
+            view.expiryMs = clock + 600000;
+            std::snprintf(view.qr, sizeof(view.qr), "%s",
+                          "brook-pair:v1:6f2b1c0e9a7d4c3b2a1908f7e6d5c4b3a29180f7e6d5c4b3a2918:10.0.2.15:1238");
+            const auto style = e.Style();
+            if (!RtxPairingPaintCountdown(raster, e.capture, {guard, 5, 9}, view, style, clock)) return false;
+            ++e.worker.refreshes;
             return true;
         };
         ops.withdraw = [](void* self, uint64_t) {
@@ -570,6 +587,15 @@ void TestPairFlow(bool approve, uint32_t scale = 100, uint32_t width0 = Width, u
     assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
     assert(e.runtime.State() == Step::Code && e.worker.paints == 2);
     assert(e.worker.white > 1000 && e.worker.black > 1000);
+    // The shown code panel repaints its countdown in place, about every
+    // 250 ms per head, without another full paint or a capture change.
+    {
+        const unsigned refreshed = e.worker.refreshes;
+        for (unsigned i = 0; i < 63; ++i) e.Frame(); // about one second
+        const unsigned heads = __builtin_popcount(e.runtime.Proof().heads);
+        assert(e.worker.refreshes - refreshed >= 3 * heads && e.worker.refreshes - refreshed <= 5 * heads);
+        assert(e.worker.paints == 2 && !e.CaptureOpen());
+    }
     assert(e.capture.Epoch() == proof.privacyGeneration && !e.CaptureOpen());
     assert(e.runtime.Proof() == proof);
     // Capture stamped before or during the panel is refused.
@@ -640,7 +666,7 @@ void TestSyntheticAndRemote()
     // A worker cannot short-circuit consent either.
     assert(!e.Desktop().ApproveFromFencedWorker({1, e.runtime.Proof().privacyGeneration}, e.now));
     // Unanswered consent expires and the panel retires cleanly.
-    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 4500)); // past the 60 s prompt
     assert(!e.worker.starts && e.CaptureOpen());
 }
 
@@ -655,7 +681,7 @@ void TestSettingsQueueOnly()
     assert(e.runtime.Queue(RtxPairingRequest::Pair, e.now) == -16);
     assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
     // Nobody presses Enter: no worker ever starts.
-    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 4500)); // past the 60 s prompt
     assert(!e.worker.starts && e.CaptureOpen());
 
     // A stale queued request is dropped.
@@ -700,7 +726,7 @@ void TestCodeNeverReady()
     assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
     e.Enter();
     assert(e.worker.opens == 1);
-    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 4500)); // past the 60 s prompt
     assert(e.worker.fences == 1 && e.worker.stops == 1 && !e.worker.paints && e.CaptureOpen());
 }
 
@@ -901,7 +927,7 @@ void TestKeyDiagnostics()
     e.Enter();
     assert(e.worker.starts == 1);
     e.Escape();
-    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 4500)); // past the 60 s prompt
     assert(e.CaptureOpen());
 }
 } // namespace

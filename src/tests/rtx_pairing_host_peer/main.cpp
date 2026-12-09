@@ -364,7 +364,7 @@ void WrongBootPolicy()
     BrookPairingWorkerPolicy policy{};
     policy.kind = BROOK_PAIR_POLICY_RESTORED;
     policy.recovery_generation = 1;
-    getrandom(policy.boot, sizeof(policy.boot), 0);
+    if (getrandom(policy.boot, sizeof(policy.boot), 0) != ssize_t(sizeof(policy.boot))) return Say("PROBE error=random");
     const int64_t result = sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_POLICY,
                                                         reinterpret_cast<uint64_t>(&policy), sizeof(policy), 0, 0, 0);
     Say("PROBE wrong_boot_policy=%lld", static_cast<long long>(result));

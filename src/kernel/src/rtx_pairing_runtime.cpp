@@ -63,6 +63,11 @@ RtxPairingDesktopOps RtxPairingRuntime::DesktopOps()
         return stage == RtxPairingStage::Code && guard && guard == r.session_.privacy &&
                r.capture_.Holds(guard, true) && r.worker_.paint(r.worker_.context, guard, raster);
     };
+    ops.refresh = [](void* self, RtxPairingRaster& raster, uint64_t guard) {
+        auto& r = *static_cast<RtxPairingRuntime*>(self);
+        return guard && guard == r.session_.privacy && r.capture_.Holds(guard, true) && r.worker_.refresh &&
+               r.worker_.refresh(r.worker_.context, guard, raster);
+    };
     return ops;
 }
 
