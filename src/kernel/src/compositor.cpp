@@ -7362,7 +7362,15 @@ uint64_t CompositorRequestNvNeutral(uint64_t owner,uint64_t display)
 int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
 {
     display=ticket=0;
-    if(!KMutexTryLock(&g_linearDisplayFrameLock))return -11;
+    // Without a requested ticket the renderer has nothing to miss: keep its
+    // frame start non-blocking. With one, wait for the frame lock as the
+    // present path does; a try-lock lost nearly every race against a busy
+    // compositor pass and the ticket expired unanswered (9 Dec RTX: 0-2
+    // submissions per 1.5 s ticket, consent cleanup taking 44 s).
+    if(!KMutexTryLock(&g_linearDisplayFrameLock)) {
+        if(!g_rtxNeutral.MaybeRequested(ApicTickCount()))return -11;
+        KMutexLock(&g_linearDisplayFrameLock);
+    }
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
         RtxPairingCleanup cleanup{};
@@ -7693,8 +7701,12 @@ static bool PairingRuntimeService()
     const bool obstructed=pairingRuntime->Service(ApicTickCount());
     if(!pairingRuntime->Busy())return obstructed;
     // Deadlines and the neutral cleanup need frames while a session runs.
+    // The loop's own pacing gives them (vblank hint or the 16 ms fallback,
+    // at most 32 ms). Never self-wake here: a wake from inside the pass
+    // made the loop run back to back holding the frame lock, starving the
+    // renderer's presents and neutral queries (frozen screens, Enter acted
+    // on ~20 s late, 141654 withheld CPU frames on 9 Dec).
     // A session lock ends it: the lock screen never shares the seat.
-    CompositorWake();
     return obstructed || SessionLocked();
 }
 #endif

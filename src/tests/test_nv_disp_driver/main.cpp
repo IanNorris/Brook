@@ -1404,11 +1404,17 @@ static void TestNeutralRefresh() {
     assert(!refresh.Abandon(orphan+1,authority));
     assert(refresh.Abandon(orphan,authority) && !refresh.HoldsOrdinary(117) && !refresh.Abandon(orphan,authority));
     assert(refresh.Why(orphan,owner,display,routes,authority,117)==Wait::Idle);
+    // The renderer's query waits for the frame lock only while a ticket is
+    // requested and in time (MaybeRequested); otherwise it stays try-lock.
+    assert(!refresh.MaybeRequested(117));
     const auto fresh=refresh.Begin(owner,display,routes,authority,118);
+    assert(refresh.MaybeRequested(118) && refresh.MaybeRequested(118+1499) && !refresh.MaybeRequested(118+1500));
     assert(fresh==orphan+1 && !refresh.Submits() && !refresh.Rejected());
     // A refusal after the ticket's lifetime ends it.
     assert(refresh.Submit(owner,display,fresh,source,routes,authority,true,119));
+    assert(!refresh.MaybeRequested(119));
     refresh.Complete(1,118+1500);
+    assert(!refresh.MaybeRequested(119));
     assert(refresh.Why(fresh,owner,display,routes,authority,118+1500)==Wait::Expired && !refresh.Request(owner,display,authority,119));
     right.InvalidatePolicyRoute();
     assert(!right.NeutralOnFront(rightFrame,owner,true));

@@ -2267,7 +2267,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     enum DesktopAppReason appReason=DESKTOP_APP_NO_FOCUS_INFO;
     const int dominant=desktop_app_dominant(layers.layers,layers.count,&focus,width,height,DESKTOP_APP_THRESHOLD_PERCENT,&appReason);
     g_app.dominant=dominant>=0?layers.layers[dominant].window:0;
-    if(!cursorHandoff && !policyFull && g_app.direct==DIRECT_MODE_ON){
+    /* A pending neutral ticket (RTX pairing) needs a composed full frame
+     * now; a direct client scanout would leave it unanswered. */
+    if(!cursorHandoff && !policyFull && !neutral && g_app.direct==DIRECT_MODE_ON){
         struct DesktopDirectBuffer layout={0};
         struct DesktopGpuOffer *offer=dominant>=0?layerOffer[dominant]:NULL;
         struct BrookGpuScanoutStatus scanout={0};

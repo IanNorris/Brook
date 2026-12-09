@@ -826,6 +826,9 @@ void TestSilentRenderer()
     assert(e.now - start >= RtxPairingRuntime::TicketLimitMs && e.now - start < RtxPairingRuntime::TicketLimitMs + 64);
     assert(e.Noted("wait_neutral_submits_rejected 0 0;") && e.Noted("wait_sampled_checked 1 1;"));
     assert(e.Noted("neutral_reticket") && e.CaptureOpen());
+    // No frame was submitted: the fronts are not sampled (0xfff), not an
+    // identity mismatch against an empty mark.
+    assert(e.Noted("wait_fronts_waits 4095 0;"));
 }
 
 // A capture fence user between the ticket and the attach: the attach is
@@ -873,6 +876,34 @@ void TestAuxBusyAtAttach()
     e.Escape();
     assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
 }
+
+// Keys on the protected panel that did nothing are counted and logged:
+// before the prompt is proven shown, and while it is not readable on the
+// front. Enter works once the prompt is visible again.
+void TestKeyDiagnostics()
+{
+    Env e;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.runtime.State() == Step::Consent; }));
+    assert(e.Desktop().Protected() && !e.Desktop().Shown());
+    e.Enter();
+    assert(e.Desktop().KeysUnshown() == 3 && !e.worker.starts);
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Frame();
+    assert(e.Noted("seat_key_ignored_unshown_offprompt 3 0;") && e.Noted("panel_shown 1 "));
+    e.flip[0].latched = false; // the prompt is not provably on the front
+    e.Enter();
+    assert(e.Desktop().KeysOffPrompt() == 3 && !e.worker.starts);
+    e.Frame();
+    assert(e.Noted("seat_key_ignored_unshown_offprompt 3 3;"));
+    e.flip[0].latched = true;
+    e.Enter();
+    assert(e.worker.starts == 1);
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 3000));
+    assert(e.CaptureOpen());
+}
 } // namespace
 
 int main()
@@ -898,6 +929,7 @@ int main()
     TestSilentRenderer();
     TestCaptureEpochMoved();
     TestAuxBusyAtAttach();
+    TestKeyDiagnostics();
     assert(allocated == freed);
     std::puts("test_rtx_pairing_runtime: ok");
 }

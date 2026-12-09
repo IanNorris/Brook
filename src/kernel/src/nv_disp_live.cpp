@@ -2100,11 +2100,23 @@ bool NvGlassNeutralRoutes(uint32_t heads,RtxNeutralRoutes& routes)
     return true;
 }
 
+// The pairing checks run once per compositor pass (or per key event) and a
+// lost try-lock read as "not on screen": a busy presenter made the attach,
+// the visible-prompt proof and Enter fail for seconds. Wait briefly, as the
+// flip-log reader does; never unbounded under the frame lock.
+static bool PairingAuxAcquire(NvAuxLock* lock)
+{
+    const uint64_t end=g_backend.nowUs()+2000;
+    bool held=false;
+    while(!(held=NvAuxTryAcquire(lock)) && g_backend.nowUs()<end)__asm__ volatile("pause");
+    return held;
+}
+
 bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
                              NvGlassNeutralCommit commit,void* context,RtxPairingNvLease* const* cleanup)
 {
     NvAuxLock* lock=NvAuxSharedLock();
-    if(!NvAuxTryAcquire(lock))return false;
+    if(!PairingAuxAcquire(lock))return false;
     g_driver.Tick();
     const uint64_t owner=DesktopNvRendererCurrentOwner();
     bool complete=heads && !(heads&~3u);
@@ -2146,7 +2158,7 @@ bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
 uint32_t NvGlassNeutralFrontState(const RtxNeutralFrame (&frames)[2],uint32_t heads)
 {
     NvAuxLock* lock=NvAuxSharedLock();
-    if(!NvAuxTryAcquire(lock))return 0x100u|0xffu;
+    if(!PairingAuxAcquire(lock))return 0x100u|0xffu;
     g_driver.Tick();
     const uint64_t owner=DesktopNvRendererCurrentOwner();
     uint32_t state=0;
@@ -2164,7 +2176,7 @@ RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
 {
     RtxPairingVisiblePrompt receipt{};
     NvAuxLock* lock=NvAuxSharedLock();
-    if(!NvAuxTryAcquire(lock))return receipt;
+    if(!PairingAuxAcquire(lock))return receipt;
     const auto& frame=lease.Frame();
     // An opaque prompt is only shown while its capture generation is
     // visible (closed to exports); Dismiss clears that before cleanup.
