@@ -89,6 +89,12 @@ struct RtxPairingRuntimeWorker {
     // Optional: repaint the countdown of the sealed, presenting code raster.
     bool (*refresh)(void*, uint64_t guard, RtxPairingRaster&) = nullptr;
     bool (*withdraw)(void*, uint64_t guard) = nullptr;
+    // The started worker found a dormant record from an earlier boot: it
+    // opens no listener and shows no code. The RTX has no restore panel, so
+    // a confirmed Pair request revokes it locally (a Revoked tombstone,
+    // written before the worker sees EOF); the next request pairs afresh.
+    bool (*dormant)(void*, uint64_t guard) = nullptr;
+    bool (*revoke)(void*, uint64_t guard) = nullptr;
     bool (*stop)(void*, uint64_t guard) = nullptr;
 };
 

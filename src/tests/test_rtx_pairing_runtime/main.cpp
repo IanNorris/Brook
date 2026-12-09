@@ -94,7 +94,8 @@ struct Flip {
 };
 
 struct WorkerFake {
-    bool bootMatches = true, draining = false;
+    bool bootMatches = true, draining = false, dormant = false;
+    unsigned revokes = 0, stopsAtRevoke = ~0u;
     unsigned readyAfter = 2, readyCalls = 0;
     unsigned starts = 0, opens = 0, fences = 0, paints = 0, stops = 0, withdrawals = 0, refreshes = 0;
     uint64_t guard = 0;
@@ -293,6 +294,19 @@ struct Env {
             auto& e = Get(self);
             ++e.worker.withdrawals;
             return !e.worker.draining;
+        };
+        ops.dormant = [](void* self, uint64_t guard) {
+            auto& e = Get(self);
+            assert(guard == e.worker.guard);
+            return e.worker.dormant;
+        };
+        ops.revoke = [](void* self, uint64_t guard) {
+            auto& e = Get(self);
+            assert(guard == e.worker.guard && e.worker.dormant);
+            ++e.worker.revokes;
+            e.worker.stopsAtRevoke = e.worker.stops;
+            e.worker.dormant = false; // the worker leaves a Revoked tombstone
+            return true;
         };
         ops.stop = [](void* self, uint64_t) {
             ++Get(self).worker.stops;
@@ -730,6 +744,39 @@ void TestCodeNeverReady()
     assert(e.worker.fences == 1 && e.worker.stops == 1 && !e.worker.paints && e.CaptureOpen());
 }
 
+// Hardware 9 Dec (c715ddca): a record paired on the previous boot is dormant
+// after reboot. Its worker opens no listener and never reports a code, so
+// every chord sat for CodeReadyLimitMs and closed. A confirmed Pair now
+// revokes the dormant record at once, before the worker is stopped, and the
+// next chord pairs afresh.
+void TestDormantRecord()
+{
+    Env e;
+    e.worker.dormant = true;
+    e.worker.readyAfter = ~0u;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.worker.starts == 1 && e.worker.opens == 1);
+    const uint64_t entered = e.now;
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 400));
+    assert(e.now - entered < 2000); // not the 15 s code-ready limit
+    assert(e.worker.revokes == 1 && e.worker.stopsAtRevoke == 0 && e.worker.stops == 1);
+    assert(!std::strcmp(e.runtime.LastRefusal(), "refused_dormant_record_revoked"));
+    assert(!e.worker.paints && e.CaptureOpen());
+
+    e.worker.readyAfter = e.worker.readyCalls + 2;
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
+    assert(e.worker.starts == 2 && e.worker.revokes == 1 && e.worker.paints == 2);
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    assert(e.worker.stops == 2 && e.CaptureOpen());
+}
+
 void TestUnplugDuringGap()
 {
     // A head disappears between the stages: the session aborts, the worker
@@ -946,6 +993,7 @@ int main()
     TestWrongBoot();
     TestSingleHead();
     TestCodeNeverReady();
+    TestDormantRecord();
     TestUnplugDuringGap();
     TestHardwareTiming(3, 0, false);
     TestHardwareTiming(0, 3, false);

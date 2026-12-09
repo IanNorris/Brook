@@ -498,6 +498,11 @@ bool RtxPairingRuntime::Service(uint64_t now)
             desktop_.Protected() && confirmedAt_) {
             if (worker_.ready(worker_.context, session_.privacy, now)) {
                 if (desktop_.BeginSwap(now)) Note("consent_retiring", session_.service);
+            } else if (worker_.dormant && worker_.dormant(worker_.context, session_.privacy)) {
+                // Queued before AbortSession closes the action pipe.
+                const bool revoked = worker_.revoke && worker_.revoke(worker_.context, session_.privacy);
+                Refuse(revoked ? "refused_dormant_record_revoked" : "refused_dormant_record", session_.service);
+                desktop_.AbortSession();
             } else if (now < confirmedAt_ || now - confirmedAt_ >= CodeReadyLimitMs) {
                 Refuse("refused_code_not_ready", session_.service);
                 desktop_.AbortSession();
