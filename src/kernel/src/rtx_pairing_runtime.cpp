@@ -156,10 +156,11 @@ bool RtxPairingRuntime::Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t 
     session_ = {outputs.owner, outputs.display, ++nextService_, epoch + 2, outputs.routes, RtxPairingRequest::Pair};
     step_ = Step::ConsentRequested;
     RtxPairingDesktopLayout probe{};
-    if (!Layout(outputs, probe)) {
+    const auto failure = Layout(outputs, probe);
+    if (failure != LayoutFailure::None) {
         step_ = Step::Idle;
         session_ = {};
-        Refuse("refused_geometry");
+        NoteGeometry(outputs, failure);
         return false;
     }
     Publish(session_);
@@ -177,7 +178,19 @@ bool RtxPairingRuntime::Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t 
     return true;
 }
 
-bool RtxPairingRuntime::Layout(const RtxPairingRuntimeOutputs& outputs, RtxPairingDesktopLayout& layout) const
+void RtxPairingRuntime::NoteGeometry(const RtxPairingRuntimeOutputs& outputs, LayoutFailure failure)
+{
+    // Self-explaining refusal: which check failed and every sampled value.
+    lastLayoutFailure_ = uint8_t(failure);
+    Note("geometry_primary_heads", outputs.primary, outputs.heads);
+    Note("geometry_scale_codestage", outputs.scale, step_ == Step::CodeRequested ? 1u : 0u);
+    Note("geometry_head0", outputs.width[0], outputs.height[0]);
+    Note("geometry_head1", outputs.width[1], outputs.height[1]);
+    Refuse("refused_geometry", uint64_t(failure));
+}
+
+RtxPairingRuntime::LayoutFailure RtxPairingRuntime::Layout(const RtxPairingRuntimeOutputs& outputs,
+                                                           RtxPairingDesktopLayout& layout) const
 {
     const bool code = step_ == Step::CodeRequested;
     const auto kind = code ? RtxPairingPanelKind::Code : RtxPairingPanelKind::Consent;
@@ -191,12 +204,12 @@ bool RtxPairingRuntime::Layout(const RtxPairingRuntimeOutputs& outputs, RtxPairi
     layout.primary = outputs.primary;
     layout.stage = code ? RtxPairingStage::Code : RtxPairingStage::Consent;
     layout.privacy = session_.privacy;
-    if (outputs.primary >= 2 || !(heads & (1u << outputs.primary))) return false;
+    if (outputs.primary >= 2 || !(heads & (1u << outputs.primary))) return LayoutFailure::Primary;
     for (unsigned head = 0; head < 2; ++head) {
         if (!(heads & (1u << head))) continue;
         uint32_t width = 0, height = 0;
         if (!RtxPairingPanelExtent(kind, outputs.width[head], outputs.height[head], *metrics, width, height))
-            return false;
+            return head ? LayoutFailure::Head1 : LayoutFailure::Head0;
         const int32_t x = int32_t(outputs.width[head] - width) / 2, y = int32_t(outputs.height[head] - height) / 2;
         layout.layers[head] = {x, y, x + int32_t(width), y + int32_t(height)};
         layout.route[head] = session_.routes.route[head];
@@ -204,10 +217,10 @@ bool RtxPairingRuntime::Layout(const RtxPairingRuntimeOutputs& outputs, RtxPairi
     const auto origin = layout.layers[layout.primary];
     const auto panel = RtxPairingLayoutPanel(kind, uint32_t(origin.x1 - origin.x0), uint32_t(origin.y1 - origin.y0),
                                              *metrics, code ? 21u : 0u);
-    if (!panel.width) return false;
+    if (!panel.width) return LayoutFailure::Panel;
     layout.decline = Offset(panel.secondary, origin);
     if (!code) layout.confirm = Offset(panel.primary, origin);
-    return true;
+    return LayoutFailure::None;
 }
 
 template<class Commit>
@@ -222,7 +235,12 @@ bool RtxPairingRuntime::Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t
 {
     RtxPairingDesktopLayout layout{};
     uint64_t epoch = 0;
-    if (!Layout(outputs, layout) || desktop_.Protected() || !capture_.TryStamp(epoch) ||
+    const auto failure = Layout(outputs, layout);
+    if (failure != LayoutFailure::None) {
+        NoteGeometry(outputs, failure);
+        return false;
+    }
+    if (desktop_.Protected() || !capture_.TryStamp(epoch) ||
         epoch != authority_.captureEpoch || !port_.current(port_.context, session_.owner, session_.display))
         return false;
     const auto proof = desktop_.PreAttachProof();
