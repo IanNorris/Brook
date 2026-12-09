@@ -478,10 +478,12 @@ static void trace_event(struct xwm *wm,xcb_generic_event_t *generic) {
     xcb_query_pointer_reply_t *pointer=xcb_query_pointer_reply(wm->xcb,xcb_query_pointer(wm->xcb,wm->root),NULL);
     xcb_get_input_focus_reply_t *focus=xcb_get_input_focus_reply(wm->xcb,xcb_get_input_focus(wm->xcb),NULL);
     struct window *under=pointer?find(wm,pointer->child):NULL;
-    fprintf(stderr,"[brook-xwm] trace %s %s %u time=%u device=%u source=%u root=%d,%d under=0x%x \"%.32s\" focus=0x%x\n",
-        kind,edge,raw->detail,raw->time,raw->deviceid,raw->sourceid,
+    /* Content-free: no key codes (they reveal what was typed) and no window titles.
+     * Buttons keep their number; windows are identified by XID only. */
+    fprintf(stderr,"[brook-xwm] trace %s %s %u time=%u device=%u source=%u root=%d,%d under=0x%x managed=%u focus=0x%x\n",
+        kind,edge,kind[0]=='k'?0u:raw->detail,raw->time,raw->deviceid,raw->sourceid,
         pointer?pointer->root_x:-1,pointer?pointer->root_y:-1,pointer?pointer->child:0,
-        under?under->state.title:"",focus?focus->focus:0);
+        under?1u:0u,focus?focus->focus:0);
     free(pointer);free(focus);
 }
 static int event(struct xwm *wm,xcb_generic_event_t *generic) {

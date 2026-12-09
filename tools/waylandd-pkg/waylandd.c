@@ -3675,7 +3675,8 @@ static void dispatch_surface_event(struct brook_surface *s,
         wl_keyboard_send_key(sc->keyboard, next_serial(), now,
                              xkb_code, st);
         if (g_input_trace)
-            fprintf(stderr, "[waylandd] trace key %u %s wm=%u focus_wm=%u client=%p\n", xkb_code,
+            /* Content-free: never log key codes (they reveal what was typed). */
+            fprintf(stderr, "[waylandd] trace key %s wm=%u focus_wm=%u client=%p\n",
                     st == WL_KEYBOARD_KEY_STATE_PRESSED ? "down" : "up", s->wm_id,
                     sc->kb_focus ? sc->kb_focus->wm_id : 0, (void *)sc->client);
         latency_input_sent(sc->client, LATENCY_KEY);
@@ -3691,10 +3692,10 @@ static void dispatch_surface_event(struct brook_surface *s,
                                        depressed, 0u, locked, 0u);
         }
 
-        /* Debug: log key events with modifier info */
-        if (e->scan == 0x2A || e->scan == 0x36 || depressed || locked)
-            fprintf(stderr, "[waylandd] KEY sc=0x%02x xkb=%u %s mods=0x%02x dep=%u lock=%u\n",
-                    e->scan, xkb_code,
+        /* Debug: modifier state only, and only under the explicit input trace.
+         * No scan or key codes: with Shift or Ctrl held they reveal typed text. */
+        if (g_input_trace && (e->scan == 0x2A || e->scan == 0x36 || depressed || locked))
+            fprintf(stderr, "[waylandd] KEY %s mods=0x%02x dep=%u lock=%u\n",
                     st == WL_KEYBOARD_KEY_STATE_PRESSED ? "DN" : "UP",
                     e->mods, depressed, locked);
         sc->kb_mods_depressed = depressed;

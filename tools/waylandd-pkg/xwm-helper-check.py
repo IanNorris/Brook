@@ -100,7 +100,7 @@ def main():
                         process.wait()
         if os.getenv('BROOK_XWM_TRACE') == '1':
             output = (Path(tmp) / 'server.log').read_text(errors='replace')
-            expected = ('trace FocusIn', 'trace key down 38', 'trace key up 38',
+            expected = ('trace FocusIn', 'trace key down 0 ', 'trace key up 0 ',
                         'trace button down 1', 'trace button up 1', 'trace _NET_ACTIVE_WINDOW request')
             missing = [event for event in expected if event not in output]
             if missing:
