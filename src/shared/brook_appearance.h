@@ -14,8 +14,8 @@ enum {
     BROOK_THEME_OP_STATUS=4,
     BROOK_THEME_STATUS_GLASS_AVAILABLE=1u, /* the active backend can blur: Glass can be chosen */
     BROOK_THEME_STATUS_GLASS_ACTIVE=2u,    /* the resolved theme is Glass */
-    BROOK_THEME_STATUS_SNOW_AVAILABLE=4u,  /* an attached renderer supports snow */
-    BROOK_THEME_STATUS_SNOW_ENABLED=8u    /* the snow boot feature is enabled */
+    BROOK_THEME_STATUS_SNOW_AVAILABLE=4u,  /* an attached renderer draws snow when it is chosen */
+    BROOK_THEME_STATUS_SNOW_ENABLED=8u    /* the glass-snow kill switch is not "off" */
 };
 static inline unsigned brook_appearance_opacity(uint32_t value){return (value>>8)&255;}
 static inline unsigned brook_appearance_blur(uint32_t value){return (value>>16)&3;}

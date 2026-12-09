@@ -516,20 +516,28 @@ static void add_rain_controls(GtkWidget *appearance)
     g_signal_connect(rain_driver,"changed",G_CALLBACK(rain_changed),NULL);
 }
 
+/* Snow is chosen here and drawn live (9 Dec, Ian D1): the renderer builds its
+ * pipelines the first time Snow is selected. glass-snow in Features is only a
+ * kill switch; with it off Snow stays unavailable until it is turned back on. */
+static int snow_usable(void)
+{
+    return snow_available && snow_enabled;
+}
+
 static void weather_refresh(void)
 {
     const enum BrookWeatherKind kind=resolved_weather();
     shown_weather=kind;
     gtk_widget_set_visible(rain_section,kind==BROOK_WEATHER_RAIN);
     gtk_widget_set_visible(snow_controls,kind==BROOK_WEATHER_SNOW);
-    gtk_widget_set_sensitive(snow_controls,snow_available);
+    gtk_widget_set_sensitive(snow_controls,snow_usable());
     char value[16];
     snprintf(value,sizeof(value),"%u%%",weather_selection.amount_percent);
     gtk_label_set_text(GTK_LABEL(snow_value),value);
-    const char *hint=!snow_available?"Snow needs the GPU compositor.":
-        !snow_enabled && (weather_selection.kind==BROOK_WEATHER_SNOW ||
-                          weather_selection.kind==BROOK_WEATHER_SEASONAL)?
-            "Enable Snow on windows in Features and restart.":"";
+    /* Seasonal is Snow from December to February and Rain otherwise. */
+    const char *hint=!snow_enabled?"Snow is turned off in Features.":
+        !snow_available?"Snow needs the GPU compositor.":
+        weather_selection.kind==BROOK_WEATHER_SEASONAL?"Seasonal: Snow from December to February, Rain otherwise.":"";
     gtk_label_set_text(GTK_LABEL(weather_hint),hint);
     gtk_widget_set_visible(weather_hint,*hint!=0);
     if(kind==BROOK_WEATHER_RAIN)rain_refresh();
@@ -541,7 +549,7 @@ static void weather_kind_cell(GtkCellLayout *layout,GtkCellRenderer *cell,GtkTre
     (void)layout;(void)unused;
     int kind;
     gtk_tree_model_get(model,iter,1,&kind,-1);
-    g_object_set(cell,"sensitive",snow_available || kind==BROOK_WEATHER_OFF || kind==BROOK_WEATHER_RAIN,NULL);
+    g_object_set(cell,"sensitive",snow_usable() || kind==BROOK_WEATHER_OFF || kind==BROOK_WEATHER_RAIN,NULL);
 }
 
 static void weather_kind_changed(GtkComboBox *box,gpointer unused)
@@ -549,7 +557,7 @@ static void weather_kind_changed(GtkComboBox *box,gpointer unused)
     (void)unused;
     const int kind=gtk_combo_box_get_active(box);
     if(kind<0)return;
-    if(!snow_available && (kind==BROOK_WEATHER_SNOW || kind==BROOK_WEATHER_SEASONAL)){
+    if(!snow_usable() && (kind==BROOK_WEATHER_SNOW || kind==BROOK_WEATHER_SEASONAL)){
         if(kind!=(int)weather_selection.kind)
             gtk_combo_box_set_active(box,weather_selection.kind);
         return;

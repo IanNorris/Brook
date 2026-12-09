@@ -107,11 +107,16 @@ BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *,const uint32
  * with BROOK_RENDER_BLUR=1 unless BROOK_RENDER_BLUR_TIMING=0): atlasNs sums
  * capture plus filter passes over atlasTimedFrames frames, glassNs the glass
  * draws over timedFrames. */
+enum { BROOK_VK_SNOW_HEADS = 4 };
 struct BrookVkBackdropStats {
     uint64_t rebuilds,reuses,atlasNs,glassNs,frameNs,shellNs,tileRebuilds,tileReuses;
     uint32_t timedFrames,atlasTimedFrames;
     uint64_t snowNs;
     uint32_t snowTimedFrames;
+    /* snowNs split by output (SnowPassFrame.heads); draws outside every head
+     * count only in snowNs. */
+    uint64_t snowHeadNs[BROOK_VK_SNOW_HEADS];
+    uint32_t snowHeadTimedFrames[BROOK_VK_SNOW_HEADS];
 };
 struct BrookVkBackdropStats brook_vk_quad_pass_backdrop_stats(const BrookVkQuadPass *);
 BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *);
