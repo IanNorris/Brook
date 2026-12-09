@@ -128,6 +128,7 @@ public:
     Step State() const { return step_; }
     bool Busy() const { return step_ != Step::Idle || !desktop_.Drained(); }
     const char* LastRefusal() const { return refusal_; }
+    uint8_t LastLayoutFailure() const { return lastLayoutFailure_; }
 
 private:
     struct Session {
@@ -140,7 +141,10 @@ private:
     bool Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t now);
     bool RequestTicket(uint64_t now);
     bool Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t now);
-    bool Layout(const RtxPairingRuntimeOutputs& outputs, RtxPairingDesktopLayout& layout) const;
+    // Why a layout was refused, logged with the sampled values.
+    enum class LayoutFailure : uint8_t { None, Primary, Head0, Head1, Panel };
+    LayoutFailure Layout(const RtxPairingRuntimeOutputs& outputs, RtxPairingDesktopLayout& layout) const;
+    void NoteGeometry(const RtxPairingRuntimeOutputs& outputs, LayoutFailure failure);
     template<class Commit> bool Fronts(const RtxNeutralFrame (&marks)[2], uint32_t heads, Commit& commit);
     void Publish(const Session& session);
     void Unpublish();
@@ -159,6 +163,7 @@ private:
     RtxNeutralAuthority authority_{};
     bool attached_ = false;
     const char* refusal_ = nullptr;
+    uint8_t lastLayoutFailure_ = 0;
     // Published for lock-free readers.
     uint64_t pubService_ = 0, pubDisplay_ = 0, pubPrivacy_ = 0, pubOwner_ = 0;
     uint32_t pubHeads_ = 0;

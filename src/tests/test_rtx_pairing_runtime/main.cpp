@@ -4,6 +4,7 @@
 #include "rtx_pairing_runtime.h"
 #include "rtx_pairing_painter.h"
 #include "chrome_style.h"
+#include "brook_desktop_scale.h"
 #include "memory/physical_memory.h"
 #include "memory/virtual_memory.h"
 
@@ -465,9 +466,12 @@ void TestPanelLayout()
 
 // chord -> consent -> Enter -> worker -> code shown -> capture denied ->
 // Esc -> hide -> neutral cleanup + both-head LOADV -> retire -> capture reopens.
-void TestPairFlow(bool approve)
+void TestPairFlow(bool approve, uint32_t scale = 100, uint32_t width0 = Width, uint32_t height0 = Height)
 {
     Env e;
+    e.scale = scale;
+    e.width[0] = width0;
+    e.height[0] = height0;
     e.Frame();
     uint64_t before = 0;
     assert(e.capture.TryStamp(before));
@@ -651,6 +655,41 @@ void TestUnplugDuringGap()
     assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
     assert(e.worker.fences == 1 && e.worker.stops == 1 && !e.worker.paints && e.CaptureOpen());
 }
+
+// Every valid desktop scale on the real RTX outputs (two 3840x2160 DP heads)
+// and on smaller ones: extent and layout agree for both stages. The 9 Dec
+// hardware run refused every chord at a scale where per-part rounding made
+// the consent layout one pixel taller than its extent.
+void TestAllScales()
+{
+    const uint32_t outputs[][2] = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1920, 1200}};
+    for (uint32_t scale = BROOK_DESKTOP_SCALE_MIN; scale <= BROOK_DESKTOP_SCALE_MAX; scale += BROOK_DESKTOP_SCALE_STEP) {
+        const auto& metrics = *DesktopMetricsFor(scale);
+        for (const auto& out : outputs) {
+            uint32_t w = 0, h = 0;
+            assert(RtxPairingPanelExtent(RtxPairingPanelKind::Consent, out[0], out[1], metrics, w, h));
+            assert(RtxPairingLayoutPanel(RtxPairingPanelKind::Consent, w, h, metrics, 0).width);
+            if (!RtxPairingPanelExtent(RtxPairingPanelKind::Code, out[0], out[1], metrics, w, h)) {
+                assert(out[1] < 1440); // only a high scale on a small output may refuse the code panel
+                continue;
+            }
+            for (unsigned modules = 21; modules <= 77; modules += 4)
+                assert(RtxPairingLayoutPanel(RtxPairingPanelKind::Code, w, h, metrics, modules).module);
+        }
+    }
+}
+
+// The refusal names the failed check and the sampled values.
+void TestGeometryRefusal()
+{
+    Env e;
+    e.width[1] = 0;
+    e.Frame();
+    e.Chord();
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && !std::strcmp(e.runtime.LastRefusal(), "refused_geometry"));
+    assert(e.runtime.LastLayoutFailure() == 3 && e.CaptureOpen()); // Head1
+}
 } // namespace
 
 int main()
@@ -658,6 +697,10 @@ int main()
     TestPanelLayout();
     TestPairFlow(false);
     TestPairFlow(true);
+    TestAllScales();
+    TestGeometryRefusal();
+    // The RTX desktop: both heads 3840x2160, at the scales that broke and at 200%.
+    for (uint32_t scale : {165u, 115u, 190u, 200u}) TestPairFlow(false, scale, 3840, 2160);
     TestSyntheticAndRemote();
     TestSettingsQueueOnly();
     TestWrongBoot();

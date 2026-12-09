@@ -60,20 +60,22 @@ struct RtxPairingPanelLayout {
 };
 
 namespace rtx_pairing_panel {
-inline constexpr int HeaderBase()
+// Pixel sizes are summed from individually scaled parts, exactly as the
+// layout places them, so extent and layout never disagree by rounding.
+inline int HeaderPixels(const DesktopMetrics& m)
 {
     using S = RtxPairingPanelStyle;
-    return S::StripeHeight + S::TitleTop + S::TitleHeight + S::Gap;
+    return m.pixels(S::StripeHeight) + m.pixels(S::TitleTop) + m.pixels(S::TitleHeight) + m.pixels(S::Gap);
 }
-inline constexpr int CodeFooterBase()
+inline int CodeFooterPixels(const DesktopMetrics& m)
 {
     using S = RtxPairingPanelStyle;
-    return S::Gap + 2 * S::WordsLine + S::AddressHeight + S::FooterHeight;
+    return m.pixels(S::Gap) + 2 * m.pixels(S::WordsLine) + m.pixels(S::AddressHeight) + m.pixels(S::FooterHeight);
 }
-inline constexpr int ConsentHeightBase()
+inline int ConsentPixels(const DesktopMetrics& m)
 {
     using S = RtxPairingPanelStyle;
-    return HeaderBase() + 2 * S::BodyLine + S::FooterHeight;
+    return HeaderPixels(m) + 2 * m.pixels(S::BodyLine) + m.pixels(S::FooterHeight);
 }
 inline constexpr int SmallestQrBox()
 {
@@ -95,9 +97,9 @@ inline bool RtxPairingPanelExtent(RtxPairingPanelKind kind, uint32_t outputWidth
     int w = px(S::Width) < maxWidth ? px(S::Width) : maxWidth;
     int h = 0;
     if (kind == RtxPairingPanelKind::Consent) {
-        h = px(rtx_pairing_panel::ConsentHeightBase());
+        h = rtx_pairing_panel::ConsentPixels(metrics);
     } else {
-        const int fixed = px(rtx_pairing_panel::HeaderBase()) + px(rtx_pairing_panel::CodeFooterBase());
+        const int fixed = rtx_pairing_panel::HeaderPixels(metrics) + rtx_pairing_panel::CodeFooterPixels(metrics);
         int box = px(S::QrTarget);
         if (box > w - 2 * px(S::Pad)) box = w - 2 * px(S::Pad);
         if (fixed + box > maxHeight) box = maxHeight - fixed;
@@ -129,7 +131,7 @@ inline RtxPairingPanelLayout RtxPairingLayoutPanel(RtxPairingPanelKind kind, uin
     if (inner <= 0) return layout;
     const int titleY = px(S::StripeHeight) + px(S::TitleTop);
     layout.title = {pad, titleY, inner, px(S::TitleHeight)};
-    const int contentY = px(rtx_pairing_panel::HeaderBase());
+    const int contentY = rtx_pairing_panel::HeaderPixels(metrics);
     const int footerY = h - px(S::FooterHeight);
     const int buttonY = footerY + (px(S::FooterHeight) - px(S::ButtonHeight)) / 2;
     const int buttonW = px(S::ButtonWidth), buttonH = px(S::ButtonHeight);
