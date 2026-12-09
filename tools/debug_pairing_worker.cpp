@@ -498,6 +498,13 @@ public:
             BrookPairingWorkerRequest request{};
             size_t got = 0;
             while (got < sizeof(request)) {
+                // Wait in poll(): the kernel's action writes wake poll
+                // subscribers, not a reader blocked in read().
+                pollfd input{0, POLLIN, 0};
+                if (poll(&input, 1, -1) < 0) {
+                    if (errno == EINTR) continue;
+                    return 1;
+                }
                 const ssize_t count = read(0, reinterpret_cast<uint8_t*>(&request) + got, sizeof(request) - got);
                 if (count < 0 && errno == EINTR) continue;
                 if (count <= 0) return 0; // the kernel closed the action pipe
