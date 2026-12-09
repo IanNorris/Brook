@@ -325,6 +325,17 @@ void TestRecoveryIpc(const brook::RtxPairingWorkerAttachment& attachment)
     assert(ipc.Policy(&task,proof,restored) && bridgePublications==before+1);
     assert(!ipc.Policy(&task,proof,restored)); // the authorization is consumed
 
+    // The runtime may open the code channel before the worker reports a
+    // dormant record; the report closes it, and no code opens afterwards.
+    RtxPairingWorkerIpc early;
+    assert(early.Bind(attachment) && early.Open(44,12,200));
+    assert(early.Recovery(&task,proof,identity));
+    BrookPairingWorkerInfo info{};
+    assert(early.Info(&task,proof,{},now,info) && !info.guarded_generation);
+    assert(!early.Open(44,13,200));
+    debug_pairing::LocalView none{};
+    assert(!early.PrivateView(proof,12,now,none));
+
     // A revoke between the local Confirm and the publication voids it.
     RtxPairingWorkerIpc second;
     assert(second.Bind(attachment) && second.Recovery(&task,proof,identity));

@@ -325,8 +325,12 @@ bool RtxPairingWorkerIpc::Policy(const Process* task,const RtxPairingStartupProo
 bool RtxPairingWorkerIpc::Recovery(const Process* task,const RtxPairingStartupProof& proof,
                                    const BrookPairingWorkerRecovery& identity)
 {
-    if(!Owner(task,proof) || uncertain_ || recovered_ || active_ || pending_ || draining_ || code_ ||
-       !ValidRecovery(identity))return false;
+    // The runtime may open the code channel before it knows the record is
+    // dormant. That is fine while no code was ever reported on this
+    // attachment: close the channel and make the attachment recovery-only.
+    if(!Owner(task,proof) || uncertain_ || recovered_ || pending_ || draining_ || code_ ||
+       view_.codeGeneration || !ValidRecovery(identity))return false;
+    if(active_)Fence();
     recovery_=identity;
     recovered_=true;
     return true;

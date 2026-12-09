@@ -360,6 +360,14 @@ Health Worker::OpenListener()
 {
     listener_.Reset(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (listener_.Get() < 0) return NoBridgePolicy;
+    // A previous worker's accepted connection may still be in TIME_WAIT on
+    // this port (Brook and Linux both refuse the bind without this); a live
+    // listener still conflicts, so this never lets two workers listen.
+    const int reuse = 1;
+    if (setsockopt(listener_.Get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse))) {
+        listener_.Reset();
+        return NoBridgePolicy;
+    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(CommandBridgePort + wire::PairingPortOffset);

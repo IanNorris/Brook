@@ -180,10 +180,8 @@ int HostPairingWorkerCall(unsigned operation, void* data, size_t length)
     return -1;
 }
 
-void HostPairingListenAddress(int socket, sockaddr_in& address)
+void HostPairingListenAddress(int, sockaddr_in& address)
 {
-    const int one = 1;
-    setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(pairingPort);
 }
@@ -321,6 +319,12 @@ void Pair()
 void Restore()
 {
     if (!Start()) return Say("RESTORE error=start");
+    // Like the runtimes, open the code channel before knowing the record is
+    // dormant; the recovery report must still win.
+    ++guarded;
+    (void)RtxPairingOpenWorkerService(service, task.incarnation, proof.serviceGeneration, 44, guarded,
+                                      Monotonic() + 120000);
+    (void)Kernel({BROOK_PAIR_SHOW, 0, {}, 0});
     BrookPairingWorkerRecovery identity{};
     if (!WaitFor([&] { return RtxPairingRuntimeRecoveryIdentity(identity); }))
         return Say("RESTORE error=identity running=%d rc=%d", running ? 1 : 0, exitCode.load());
