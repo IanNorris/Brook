@@ -32,6 +32,7 @@
 #include "syscall_handlers.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 #include "rtx_pairing_worker_syscall.h"
+#include "../../shared/brook_debug_pairing_ui.h"
 #endif
 #include "../../shared/brook_glass_body.h"
 #include "../../shared/shutdown_inhibit_abi.h"
@@ -681,6 +682,7 @@ void SyscallTableInit()
     g_syscallTable[0xB04]                = sys_brook_wm_scale;
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     g_syscallTable[BROOK_SYS_DEBUG_PAIRING_WORKER] = sys_brook_rtx_pairing_worker;
+    g_syscallTable[BROOK_SYS_DEBUG_PAIRING_UI] = sys_brook_debug_pairing_ui;
 #endif
     g_syscallTable[BROOK_SYS_DEBUG_FRAME] = sys_brook_debug_frame;
     g_syscallTable[BROOK_SYS_DESKTOP_OVERLAY] = sys_brook_desktop_overlay;

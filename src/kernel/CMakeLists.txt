@@ -578,7 +578,8 @@ if(BROOK_RTX_PAIRING_RUNTIME)
         configure_file(src/rtx_pairing_worker_digest.h.in rtx_pairing_worker_digest.h @ONLY)
         target_sources(kernel PRIVATE src/rtx_pairing_worker_image.cpp src/rtx_pairing_process.cpp
             src/rtx_pairing_start.cpp src/rtx_pairing_painter.cpp src/debug_pairing_sheet.cpp
-            src/rtx_pairing_worker_ipc.cpp src/rtx_pairing_worker_syscall.cpp)
+            src/rtx_pairing_worker_ipc.cpp src/rtx_pairing_worker_syscall.cpp
+            src/rtx_pairing_runtime.cpp src/rtx_pairing_runtime_kernel.cpp)
     endif()
 endif()
 

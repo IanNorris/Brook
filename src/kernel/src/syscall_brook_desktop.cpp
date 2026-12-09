@@ -28,6 +28,9 @@
 #include "syscall_drm.h"
 #include "syscall_memory.h"
 #include "syscall_handlers.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+#include "rtx_pairing_runtime_kernel.h"
+#endif
 
 namespace brook {
 
@@ -562,6 +565,26 @@ int64_t sys_brook_scene_ctl(uint64_t fd,uint64_t op,uint64_t arg,uint64_t size,
 // Root-only completed-frame copy. The compositor lock never spans user memory
 // faults, network I/O or filesystem I/O. Process incarnation prevents PID reuse
 // from inheriting another process's capture; abandoned leases expire boundedly.
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+// Settings: public pairing status, and a queued request for the protected
+// local consent panel. Only physical input on that panel can start a worker.
+int64_t sys_brook_debug_pairing_ui(uint64_t op,uint64_t buffer,uint64_t bytes,
+                                   uint64_t unused0,uint64_t unused1,uint64_t unused2)
+{
+    if(unused0 || unused1 || unused2 || !buffer)return -EINVAL;
+    if(op==BROOK_DEBUG_PAIRING_QUERY && bytes==sizeof(BrookDebugPairingUiStatus)) {
+        const auto status=brook::RtxPairingRuntimeStatus();
+        return CopyToUser(buffer,&status,sizeof(status))?0:-EFAULT;
+    }
+    if(op==BROOK_DEBUG_PAIRING_OPEN && bytes==sizeof(BrookDebugPairingUiRequest)) {
+        BrookDebugPairingUiRequest request{};
+        if(!CopyFromUser(&request,buffer,sizeof(request)))return -EFAULT;
+        return brook::RtxPairingRuntimeOpen(request);
+    }
+    return -EINVAL;
+}
+#endif
+
 int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;

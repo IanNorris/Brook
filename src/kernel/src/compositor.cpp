@@ -70,6 +70,9 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "rtx_pairing_desktop.h"
 #include "rtx_neutral_refresh.h"
 #include "nv_drm.h"
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+#include "rtx_pairing_runtime_kernel.h"
+#endif
 #endif
 #include "net.h"
 #include "display.h"
@@ -138,6 +141,10 @@ static void CompositorServicePairingCleanupLocked();
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 static bool PairingFixtureSeat(const InputEvent&,bool);
 static bool PairingFixtureService();
+#else
+static bool PairingRuntimeSeat(const InputEvent&,bool);
+static bool PairingRuntimeService();
+static void CompositorInitRtxPairingRuntime();
 #endif
 
 RtxPairingDesktopOps CompositorRtxPairingVideo(const RtxPairingControllerOps& worker)
@@ -3916,6 +3923,8 @@ static void CompositorInputWM()
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
         if(PairingFixtureSeat(ev,localSeat))continue;
+#else
+        if(PairingRuntimeSeat(ev,localSeat))continue;
 #endif
         if(g_rtxPairingDesktop && localSeat && ev.origin==InputOrigin::LocalDevice &&
            g_rtxPairingDesktop->SeatKey(ev,localSeat,ApicTickCount()))continue;
@@ -6204,6 +6213,8 @@ static void CompositorLoop()
     bool pairingObstructed=CompositorKernelScreen() || !g_physFb || ShutdownReadyForManualPowerOff();
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     pairingObstructed=PairingFixtureService() || pairingObstructed;
+#else
+    pairingObstructed=PairingRuntimeService() || pairingObstructed;
 #endif
     if(g_rtxPairingDesktop) {
         g_rtxPairingDesktop->Service(ApicTickCount(),pairingObstructed);
@@ -6583,6 +6594,9 @@ static void CompositorThreadFn(void* /*arg*/)
     __atomic_store_n(&g_compositorProcess, ProcessCurrent(), __ATOMIC_RELEASE);
     SerialPrintf("COMPOSITOR: thread started (%ux%u, %u processes)\n",
                  g_deskWidth, g_deskHeight, g_compositedCount);
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE) && !defined(BROOK_HOST_TEST)
+    CompositorInitRtxPairingRuntime();
+#endif
 
     for (;;)
     {
@@ -7489,6 +7503,101 @@ static bool PairingFixtureService()
         KLog("RTX_INERT_FIXTURE held uncertain_attach ticket=%lu",fixture.ticket);
     }
     return false;
+}
+#endif
+
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE) && !defined(BROOK_HOST_TEST)
+// The runtime pairing seat (WP1): the physical Ctrl+Alt+F9 chord or a
+// Settings request opens a two-stage protected panel. Everything here runs
+// under the frame lock; current() is lock-free for worker syscalls.
+namespace {
+RtxPairingRuntime* pairingRuntime=nullptr;
+
+bool PairingRuntimeCurrent(void*,uint64_t owner,uint64_t display)
+{
+    return owner && DesktopNvRendererOwnedBy(owner) && display && display==g_displayGeneration &&
+        !CompositorKernelScreen() && !g_gopWriter;
+}
+
+bool PairingRuntimeSample(void*,RtxPairingRuntimeOutputs& out)
+{
+    const auto owner=DesktopNvRendererCurrentOwner();
+    if(!owner || !g_physFb || CompositorKernelScreen() || g_gopWriter ||
+       ShutdownReadyForManualPowerOff() || SessionLocked())return false;
+    out.owner=owner;
+    out.display=g_displayGeneration;
+    out.heads=GlassPolicyHeads();
+    out.scale=WmDesktopMetrics().percent;
+    RtxNeutralRoutes routes{};
+    // A busy AUX lock does not prove removal: report unchecked routes.
+    out.checked=NvGlassNeutralRoutes(out.heads,routes);
+    if(out.checked)out.routes=routes;
+    OutputLayout outputs;
+    CompositorGetOutputs(outputs);
+    bool primary=false;
+    for(uint32_t i=0;i<outputs.count;++i) {
+        if(!outputs.enabled(i))continue;
+        const auto head=NvGlassOutputHead(outputs.backends[i]);
+        if(head>=NvGlassHeads)continue;
+        out.width[head]=outputs.outputs[i].w;
+        out.height[head]=outputs.outputs[i].h;
+        if(!primary)out.primary=head;
+        primary=true;
+    }
+    return primary;
+}
+} // namespace
+
+static void CompositorInitRtxPairingRuntime()
+{
+    if(BootFeaturesStatus().safe) {
+        SerialPrintf("RTX_PAIRING runtime=off reason=safe_mode\n");
+        return;
+    }
+    RtxPairingRuntimePort port{};
+    port.sample=PairingRuntimeSample;
+    port.current=PairingRuntimeCurrent;
+    port.fronts=[](void*,const RtxNeutralFrame (&marks)[2],uint32_t heads,bool (*commit)(void*),void* context) {
+        return NvGlassWithNeutralFronts(marks,heads,commit,context);
+    };
+    port.visible=[](void*,const RtxPairingNvLease& lease) { return NvGlassReadPairingPrompt(lease); };
+    port.consent=[](void*,RtxPairingRaster& raster) { return RtxPairingRuntimePaintConsent(raster); };
+    port.clock=ApicTickCount;
+    port.note=[](void*,const char* event,uint64_t a,uint64_t b) {
+        KLog("RTX_PAIRING %s a=%lu b=%lu",event,a,b);
+    };
+    auto* runtime=RtxPairingRuntimeCreate(g_rtxPairingCaptureFence,g_rtxNeutral,port);
+    runtime->Initialize(InputLatestSequence());
+    if(!CompositorBindRtxPairingDesktop(&runtime->Desktop())) {
+        SerialPrintf("RTX_PAIRING runtime=off reason=seat_bound\n");
+        return;
+    }
+    pairingRuntime=runtime;
+    SerialPrintf("RTX_PAIRING runtime=ready chord=ctrl+alt+f9 heads=%u settings=b43\n",
+                 RtxPairingRuntime::RequiredHeads);
+}
+
+static bool PairingRuntimeSeat(const InputEvent& event,bool localSeat)
+{
+    if(!pairingRuntime)return false;
+    const bool available=WmIsActive() && !SessionLocked() && !CompositorKernelScreen() &&
+        !ShutdownReadyForManualPowerOff();
+    if(!pairingRuntime->Seat(event,localSeat,available,ApicTickCount()))return false;
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
+static bool PairingRuntimeService()
+{
+    if(!pairingRuntime)return false;
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    const bool obstructed=pairingRuntime->Service(ApicTickCount());
+    if(!pairingRuntime->Busy())return obstructed;
+    // Deadlines and the neutral cleanup need frames while a session runs.
+    // A session lock ends it: the lock screen never shares the seat.
+    CompositorWake();
+    return obstructed || SessionLocked();
 }
 #endif
 

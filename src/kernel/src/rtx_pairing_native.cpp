@@ -45,6 +45,28 @@ bool RtxPairingNativeAction::Presented(RtxPairingController& controller,
     return true;
 }
 
+void RtxPairingNativeAction::PrepareDecline(const nvdisp::PairingCleanRaster& frame,NvCeRect decline)
+{
+    Reset();
+    if(frame.generation<=lastPresentedGeneration_ || !Area(decline))return;
+    expected_=frame;
+    confirm_={};
+    decline_=decline;
+}
+
+bool RtxPairingNativeAction::PresentedCode(RtxPairingController& controller,const RtxPairingVisiblePrompt& receipt)
+{
+    if(prompt_ || confirm_.x1 || !(expected_==receipt.Frame()) || !Within(decline_,receipt.Bounds()) ||
+       controller.phase_!=RtxPairingController::Phase::Active || !controller.prompt_)return false;
+    if(receipt.Cutoff()>sequence_) {
+        sequence_=receipt.Cutoff();
+        enter_=Enter::UnknownOrHeld;
+    }
+    prompt_=controller.prompt_;
+    lastPresentedGeneration_=expected_.generation;
+    return true;
+}
+
 bool RtxPairingNativeAction::Input(RtxPairingController& controller,const InputEvent& event,
                                   bool localSeat,ReadVisible read,void* context,
                                   uint32_t head,int32_t x,int32_t y,uint64_t now)
@@ -60,6 +82,7 @@ bool RtxPairingNativeAction::Input(RtxPairingController& controller,const InputE
     if(!enter && !escape && !click)return false;
     const bool onPrompt=prompt_ && head==expected_.head && read && expected_==read(context).Frame();
     RtxPairingAction action{};
+    if(enter && !confirm_.x1)return false; // the code stage has nothing to confirm
     if(enter) {
         if(!onPrompt && enter_==Enter::Armed)enter_=Enter::UnknownOrHeld;
         if(event.type==InputEventType::KeyRelease) {

@@ -6,11 +6,19 @@
 
 namespace brook {
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+// Inert: the display-only fixture. Consent and Code are the two stages of a
+// runtime pairing session, attached one after the other on the same seat.
+enum class RtxPairingStage : uint8_t { Inert, Consent, Code };
+
 struct RtxPairingDesktopLayout {
     uint64_t owner=0, scene=0, route[2]{};
     NvCeRect layers[2]{};
     uint32_t heads=0, primary=0;
     NvCeRect confirm{}, decline{};
+    RtxPairingStage stage=RtxPairingStage::Inert;
+    // Runtime stages: the capture generation that will show the code. The
+    // worker proof and the candidate guard carry it for the whole session.
+    uint64_t privacy=0;
 };
 
 struct RtxPairingDesktopOps {
@@ -20,6 +28,11 @@ struct RtxPairingDesktopOps {
     RtxPairingControllerOps worker{};
     void* video=nullptr;
     RtxPairingVisiblePrompt (*visible)(void*,const RtxPairingNvLease&)=nullptr;
+    // Private staging pixels for one head, before that head is sealed.
+    // Consent runs at prepare time with static text only. Code runs after
+    // the capture generation guard opens and reads only the fenced worker
+    // view. Null keeps the fixture's inert fill.
+    bool (*paint)(void*,RtxPairingStage,RtxPairingRaster&,uint64_t guard)=nullptr;
 };
 
 struct RtxPairingCleanup {
@@ -42,7 +55,12 @@ public:
 private:
 #endif
     friend bool CompositorAttachNvPairingInertLocked(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout);
+    friend class RtxPairingRuntime;
     bool PrepareInert(const RtxPairingDesktopLayout& layout,const RtxPairingStartupProof& proof);
+    // Code stage only, outside the presentation lock: opens the planned
+    // capture generation and paints the worker view before any seal. A
+    // failure here unwinds the unsealed generation and ends the session.
+    bool OpenCode(uint64_t captureEpoch);
     using CheckAttach=bool(*)(void*);
     bool CommitInert(const RtxPairingStartupProof& proof,uint64_t captureEpoch,uint64_t now,
                      CheckAttach recheck,void* context);
@@ -56,6 +74,20 @@ public:
     bool Cleaning() const { return OverlayAttached() && hiding_; }
     bool Drained() const { return !Protected() && controller_.State()==RtxPairingController::Phase::Idle &&
                                   !eatEnterRelease_ && !eatEscapeRelease_; }
+    RtxPairingStage Stage() const { return stage_; }
+    bool Shown() const { return shown_; }
+    // Consent was confirmed and its panel retired. The worker is running
+    // and the code stage may attach through a fresh neutral ticket.
+    bool AwaitingCode() const {
+        return awaitingCode_ && !Protected() && controller_.State()==RtxPairingController::Phase::Active;
+    }
+    // The runtime saw the worker's code become ready. Retire the consent
+    // panel through the proven neutral cleanup path.
+    bool BeginSwap(uint64_t now);
+    // Trusted local failure (no code in time, display change). Fences the
+    // worker; capture stays closed until clean retirement.
+    void AbortSession() { controller_.Abort(); }
+    RtxPairingController::Phase ControllerPhase() const { return controller_.State(); }
     bool MatchesDisplay(uint64_t owner,uint64_t display,uint32_t heads) const {
         return owner==owner_ && display==display_ && heads==layoutHeads_;
     }
@@ -66,6 +98,11 @@ private:
     RtxPairingControllerOps ControllerOps();
     bool Hide(uint64_t generation);
     bool Retire(uint64_t generation);
+    bool HideGuard(uint64_t guard);
+    bool RetireGuard(uint64_t guard);
+    uint64_t Guard() const { return privacy_?privacy_:generation_; }
+    RtxPairingStartupProof AttachProof() const;
+    void UnwindOpened();
     RtxPairingVisiblePrompt Visible() const;
 
     RtxPairingCaptureFence& capture_;
@@ -79,6 +116,9 @@ private:
     uint32_t layoutHeads_=0, heads_=0, primary_=0;
     bool shown_=false, hiding_=false, attachFailed_=false;
     bool eatEnterRelease_=false, eatEscapeRelease_=false;
+    RtxPairingStage stage_=RtxPairingStage::Inert;
+    uint64_t privacy_=0;
+    bool awaitingCode_=false, swapping_=false, opened_=false, sealed_=false;
 };
 #endif
 } // namespace brook

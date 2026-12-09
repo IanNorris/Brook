@@ -16,5 +16,7 @@ struct RtxPairingPaintIdentity {
 bool RtxPairingPaintCheckedView(RtxPairingRaster& raster,const RtxPairingCaptureFence& capture,
                                 RtxPairingPaintIdentity identity,const debug_pairing::LocalView& view,
                                 const ChromeStyle& style,uint64_t now);
+// Stage 1 of the protected panel. Static text only: no worker data, no code.
+bool RtxPairingPaintConsent(RtxPairingRaster& raster,const ChromeStyle& style);
 #endif
 } // namespace brook
