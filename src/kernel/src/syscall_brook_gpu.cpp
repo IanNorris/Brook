@@ -327,6 +327,11 @@ void DesktopNvRendererRevoke(uint64_t owner)
             // The CPU path may present for a bounded recovery window (glass_cpu_policy.h).
             __atomic_store_n(&g_nvRendererDetachedTick, ApicTickCount(), __ATOMIC_RELEASE);
             KLog("glass: renderer detached; CPU presenter recovery window %u ms",unsigned(kGlassRecoveryMs));
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+            // Renderer-loss recovery (WP2): protected pairing slots stay off
+            // limits to the CPU presenter until clean retirement.
+            if (!CompositorRtxPairingRendererRevoked(departing))
+#endif
             NvDispSetCpuScanoutBlocked(false);
             CompositorReleasePresentLease(departing);
         }
@@ -368,6 +373,9 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
     if (!DesktopNvRendererOwnedBy(owner)) return -EPERM;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     if(op==BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY) {
+        // Renderer-loss recovery (WP2): a boot renderer that speaks the
+        // neutral protocol may take over an orphaned panel's cleanup only.
+        (void)CompositorAdoptNvPairingCleanup(owner,DesktopBootRendererAuthorized(proc));
         BrookGpuNvNeutralQuery query{};
         const int result=CompositorReadNvNeutral(owner,query.display,query.generation);
         if(result)return result;

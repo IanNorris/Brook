@@ -1469,8 +1469,71 @@ static void TestKernelPairingRasterLease() {
     g.d->Quiesce();
 }
 
+// Renderer-loss recovery (WP2): a successor renderer adopts a dismissed lease
+// and must prove clean retirement with its own copy and real LOADVs.
+static void TestKernelPairingLeaseAdoption() {
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.c.manualLoadv=true;
+    auto& flip=g.d->f[1];
+    constexpr uint64_t departed=23, successor=29;
+    brook::RtxPairingNvLease raster;
+    const PairingCleanRaster opening{departed,9,31,flip.policyRoute,1};
+    assert(raster.Begin(opening,0x200000,24,12,{2,3,5,5}));
+    const auto makeScene=[&](int8_t slot) {
+        assert(slot>=0);
+        brook::NvCeJob ordinary{};
+        ordinary.video_src=0x12340000;
+        ordinary.video_pitch=flip.surf[slot].pitch;
+        ordinary.width=flip.surf[slot].width;
+        ordinary.height=flip.surf[slot].height;
+        ordinary.dst_pitch=flip.surf[slot].pitch;
+        ordinary.dst_vram=flip.surf[slot].vram;
+        const brook::RtxPairingCeTarget target{
+            raster.Frame(),7,ordinary.dst_vram,uint32_t(slot),ordinary.dst_pitch,ordinary.width,ordinary.height
+        };
+        assert(raster.Reserve(ordinary,target,true));
+        return target;
+    };
+    const auto visible=makeScene(flip.Back());
+    assert(raster.NoteKick(1,201) && raster.CompleteAndQueue(visible,201,1,true,departed,flip));
+    ++g.c.loadvManual[1];
+    assert(flip.Poll()==FlipState::Idle && flip.front==int8_t(visible.slot));
+    assert(!raster.CanAdoptCleanup(departed,successor)); // a visible panel is never adopted
+    ++g.c.loadvManual[1];
+    (void)flip.Back();
+
+    // The renderer dies after the dismissal; its clean copy was still in flight.
+    assert(raster.Dismiss(opening.generation,32));
+    const auto inflight=makeScene(flip.Back());
+    assert(raster.NoteKick(1,202));
+    assert(!raster.AdoptCleanup(departed,successor) && raster.Frame().owner==departed);
+    assert(!raster.CompleteAndQueue(inflight,202,-1,false,departed,flip) && raster.ConfirmCeReset());
+    assert(!raster.AdoptCleanup(successor,successor) && !raster.AdoptCleanup(successor+1,successor));
+    assert(raster.AdoptCleanup(departed,successor) && raster.Frame().owner==successor);
+    assert(!raster.AdoptCleanup(departed,successor+1)); // no third owner from the stale one
+
+    const auto clean=makeScene(flip.Back());
+    const brook::RtxNeutralFrame cleanup{13,successor,17,19,opening.route,1,opening.generation};
+    assert(raster.NoteKick(1,203));
+    assert(raster.CompleteAndQueue(clean,203,1,true,successor,flip,&cleanup) && raster.CleanSubmitted());
+    assert(!raster.CleanRetired(flip,successor,true,&cleanup)); // CE alone
+    ++g.c.loadvManual[1];
+    assert(flip.Poll()==FlipState::Idle && flip.front==int8_t(clean.slot));
+    assert(!raster.CleanRetired(flip,successor,true,&cleanup)); // private slot still pinned
+    ++g.c.loadvManual[1];
+    assert(!raster.CleanRetired(flip,departed,true,&cleanup));
+    assert(!raster.CleanRetired(flip,successor,false,&cleanup));
+    assert(raster.CleanRetired(flip,successor,true,&cleanup));
+    raster.FinishCleanRetirement();
+    assert(raster.Released());
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 int main(){
     TestPairingRetirement();
+    TestKernelPairingLeaseAdoption();
     TestNeutralRefresh();
     TestKernelPairingRasterLease();
     TestQuiescePresentQueue();
