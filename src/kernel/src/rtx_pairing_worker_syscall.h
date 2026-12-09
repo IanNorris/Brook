@@ -31,6 +31,15 @@ bool RtxPairingPaintWorkerView(const RtxPairingWorkerService& service,uint64_t i
                                RtxPairingRaster& raster,const ChromeStyle& style);
 bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
                                  uint64_t serviceGeneration);
+// Narrow interface for the local runtime (WP1). The runtime shows the
+// identity from RtxPairingRuntimeRecoveryIdentity on its protected panel and
+// calls RtxPairingConfirmRestore with exactly that identity only after a
+// fresh physical Confirm. RtxPairingRequestDisable revokes paired Command at
+// once and asks the running worker to write the Revoked tombstone; it
+// returns false when no worker took the action (start one, then retry).
+bool RtxPairingRuntimeRecoveryIdentity(BrookPairingWorkerRecovery& out);
+bool RtxPairingConfirmRestore(const BrookPairingWorkerRecovery& shown);
+bool RtxPairingRequestDisable();
 int64_t sys_brook_rtx_pairing_worker(uint64_t op,uint64_t address,uint64_t bytes,
                                      uint64_t a,uint64_t b,uint64_t c);
 #endif

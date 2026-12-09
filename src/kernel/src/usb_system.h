@@ -16,6 +16,8 @@ bool UsbSystemUasImageDefault(bool& enabled);
 bool UsbSystemPairingBackingAvailable();
 // Returns an owned directory vnode from the exact checked mount publication.
 Vnode* UsbSystemPairingOpenRoot();
+// The checked mount publication behind the backing, or 0 when unavailable.
+uint64_t UsbSystemPairingCheckedVolume();
 #endif
 
 // An old module can only run its marker-selected behavior. Never call it on

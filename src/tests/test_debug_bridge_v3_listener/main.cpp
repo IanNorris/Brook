@@ -24,7 +24,7 @@ uint64_t now=1;
 bool idle=false, hasEntropy=true;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool pairingBacking=true, revokeBeforeDispatch=false, revokeInDispatch=false;
-uint64_t retireBeforeDispatch=0;
+uint64_t retireBeforeDispatch=0, checkedVolume=7;
 unsigned pairedDispatches=0;
 bool lastRoleReadOnly=false;
 #endif
@@ -93,6 +93,7 @@ bool DebugEpochInitialize(const char* proposal){std::memcpy(bootEpoch,proposal,s
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool UsbSystemPairingBackingAvailable(){return pairingBacking;}
+uint64_t UsbSystemPairingCheckedVolume(){return pairingBacking?checkedVolume:0;}
 bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool encrypted,bool readOnly)
 {
     assert(encrypted);
@@ -188,42 +189,66 @@ void VerifyPairedCommandRoles()
     const auto rw=PairedRequest(state,secret,"@123 bridge hardware reset\n");
     const auto ro=PairedRequest(state,secret,"@123 bridge status\n");
     assert(Serve(rw).empty() && pairedDispatches==0);
-    assert(!DebugBridgeV3PublishLocalPairing(state,21));
-    assert(g_rtxPairingWorkerLease.Arm(21));
-    assert(!g_rtxPairingWorkerLease.Arm(22));
+    assert(!DebugBridgeV3PairedPolicyActive());
+
+    DebugBridgeV3PairedOwner owner{};
+    pairingBacking=false;
+    assert(!DebugBridgeV3ReadPairedOwner(owner));
+    pairingBacking=true;
+    assert(DebugBridgeV3ReadPairedOwner(owner) && owner.volume==7 && owner.boot[0]==1);
     StoreState invalid=state;
     std::memset(invalid.operatorKey[0],0,32);
     invalid.operatorKey[0][0]=1; // compressed identity, invalid as an operator
-    assert(!DebugBridgeV3PublishLocalPairing(invalid,21));
+    assert(!DebugBridgeV3PublishPairedPolicy(invalid,owner));
+    StoreState empty{};
+    assert(!DebugBridgeV3PublishPairedPolicy(empty,owner)); // Off is a revoke, never a policy
+    auto wrongBoot=owner;
+    wrongBoot.boot[0]^=1;
+    assert(!DebugBridgeV3PublishPairedPolicy(state,wrongBoot));
+    auto wrongVolume=owner;
+    ++wrongVolume.volume;
+    assert(!DebugBridgeV3PublishPairedPolicy(state,wrongVolume));
     pairingBacking=false;
-    assert(!DebugBridgeV3PublishLocalPairing(state,21));
+    assert(!DebugBridgeV3PublishPairedPolicy(state,owner));
     pairingBacking=true;
-    assert(DebugBridgeV3PublishLocalPairing(state,21));
+    assert(DebugBridgeV3PublishPairedPolicy(state,owner) && DebugBridgeV3PairedPolicyActive());
+    assert(!DebugBridgeV3PublishPairedPolicy(state,owner)); // replacement needs a revoke first
     assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==1 && !lastRoleReadOnly);
     assert(Serve(ro,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
     assert(Serve(rw,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
+    // A stale boot pin learns the new boot from the signed challenge only.
     assert(Serve(PairedRequest(state,secret,"@123 bridge status\n",true)).size()==BrookBridgeV3DeviceServerBytes);
     assert(pairedDispatches==2);
-    revokeBeforeDispatch=true;
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2);
-    revokeBeforeDispatch=false;
-    assert(DebugBridgeV3PublishLocalPairing(state,21));
-    revokeInDispatch=true;
+
+    // The onboarding worker's lease is irrelevant to the boot-scoped owner.
+    assert(g_rtxPairingWorkerLease.Arm(21));
+    g_rtxPairingWorkerLease.Retire(21);
+    assert(!g_rtxPairingWorkerLease.Owner());
     assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
+
+    // Loss or replacement of the checked volume ends this policy.
+    pairingBacking=false;
+    assert(Serve(rw).empty() && pairedDispatches==3);
+    pairingBacking=true;
+    ++checkedVolume;
+    assert(Serve(rw).empty() && pairedDispatches==3);
+    --checkedVolume;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
+
+    revokeBeforeDispatch=true;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
+    revokeBeforeDispatch=false;
+    assert(!DebugBridgeV3PairedPolicyActive() && Serve(rw).empty());
+    // An owner captured before the revoke cannot republish.
+    assert(!DebugBridgeV3PublishPairedPolicy(state,owner));
+    assert(DebugBridgeV3ReadPairedOwner(owner) && DebugBridgeV3PublishPairedPolicy(state,owner));
+    revokeInDispatch=true;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==5);
     revokeInDispatch=false;
     assert(DebugBridgeV3LocalCommandsDrained() && Serve(rw).empty());
-    assert(DebugBridgeV3PublishLocalPairing(state,21));
-    retireBeforeDispatch=21;
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
-    retireBeforeDispatch=0;
-    assert(!g_rtxPairingWorkerLease.Arm(21)); // old image cannot regain the lease
-    assert(g_rtxPairingWorkerLease.Arm(22));
-    g_rtxPairingWorkerLease.Retire(21); // stale cleanup cannot fence the successor
-    assert(g_rtxPairingWorkerLease.Current(22) && Serve(rw).empty());
-    assert(!DebugBridgeV3PublishLocalPairing(state,21));
-    assert(DebugBridgeV3PublishLocalPairing(state,22));
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
-    g_rtxPairingWorkerLease.Retire(22);
+    assert(DebugBridgeV3ReadPairedOwner(owner) && DebugBridgeV3PublishPairedPolicy(state,owner));
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==6);
+    DebugBridgeV3RevokeLocalPairing();
     assert(Serve(rw).empty() && brook::DebugBridgeV3Available()); // legacy policy is independent
 }
 } // namespace

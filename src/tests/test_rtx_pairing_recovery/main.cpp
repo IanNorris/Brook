@@ -192,6 +192,33 @@ int main()
     assert(WriteRtxPending(fd,state,owner,group)==0); // new explicitly admitted enrollment
     assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Dormant);
     assert(recovered.generation==pending.generation+3);
+
+    // Worker-side resolution of kernel-delivered local decisions.
+    StoreState restored{};
+    auto wrong=recovered;
+    wrong.device[0]^=1;
+    assert(ConfirmRtxRecovery(fd,wrong,restored,owner,group)==RtxRecoveryResult::Refused && !restored.enabled);
+    wrong=recovered;
+    wrong.digest[0]^=1;
+    assert(ConfirmRtxRecovery(fd,wrong,restored,owner,group)==RtxRecoveryResult::Refused);
+    assert(ConfirmRtxRecovery(fd,recovered,restored,owner,group)==RtxRecoveryResult::ConfirmedDormant);
+    assert(restored.enabled && restored.count==1 &&
+           !std::memcmp(restored.deviceSeed,state.deviceSeed,sizeof(state.deviceSeed)) &&
+           !std::memcmp(restored.operatorKey[0],state.operatorKey[0],32));
+    RtxPendingIdentity after{};
+    assert(ReadRtxRecovery(fd,after,owner,group)==RtxRecoveryState::Dormant &&
+           after.generation==recovered.generation+1);
+    assert(ConfirmRtxRecovery(fd,recovered,restored,owner,group)==RtxRecoveryResult::Refused); // stale
+    assert(RevokeRtxRecovery(fd,owner,group)==0);
+    assert(ReadRtxRecovery(fd,after,owner,group)==RtxRecoveryState::Revoked);
+    assert(RevokeRtxRecovery(fd,owner,group)==0); // idempotent
+    assert(ConfirmRtxRecovery(fd,recovered,restored,owner,group)==RtxRecoveryResult::Refused);
+    assert(!fchmodat(fd,"rtx-state",0644,0));
+    assert(ReadRtxRecovery(fd,after,owner,group)==RtxRecoveryState::Invalid);
+    assert(RevokeRtxRecovery(fd,owner,group)==0); // an invalid record is tombstoned too
+    assert(ReadRtxRecovery(fd,after,owner,group)==RtxRecoveryState::Revoked);
+    assert(WriteRtxPending(fd,state,owner,group)==0);
+    assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Dormant);
     assert(!linkat(fd,"rtx-state",fd,"copy",0));
     assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Invalid);
     assert(!unlinkat(fd,"copy",0) && !fchmodat(fd,"rtx-state",0644,0));

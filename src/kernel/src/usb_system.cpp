@@ -762,6 +762,10 @@ bool UsbSystemPairingBackingAvailable() {
         __atomic_load_n(&finalAttempted,__ATOMIC_ACQUIRE));
 }
 
+uint64_t UsbSystemPairingCheckedVolume() {
+    return UsbSystemPairingBackingAvailable() ? pairingBacking.Publication() : 0;
+}
+
 Vnode* UsbSystemPairingOpenRoot() {
     if (!UsbSystemPairingBackingAvailable()) return nullptr;
     VfsPath initial{}, mounted{};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "debug_bridge_v3.h"
 #include "debug_pairing.h"
 #include "rtx_pairing_start.h"
 #include "../../shared/brook_debug_pairing_worker.h"
@@ -33,6 +34,21 @@ public:
     bool Release(const Process* task,const BrookPairingWorkerGrant& grant);
     void WorkerEnded(uint64_t incarnation);
 
+    // Paired Command publication (boot-scoped owner, see debug_bridge_v3.h).
+    // ENROLLED: only after this boot's durable Finish for the same grant,
+    // once, with the device identity shown on the protected panel.
+    // RESTORED: only after AuthorizeRestore of the exact reported identity.
+    bool Policy(const Process* task,const RtxPairingStartupProof& proof,
+                const BrookPairingWorkerPolicy& policy);
+    // A worker started over an existing record reports its dormant identity
+    // once; it never opens a code on this attachment.
+    bool Recovery(const Process* task,const RtxPairingStartupProof& proof,
+                  const BrookPairingWorkerRecovery& identity);
+    bool RecoveryIdentity(BrookPairingWorkerRecovery& out) const;
+    // The local controller calls this after a physical Confirm of exactly
+    // the identity it displayed. Revoke before publication voids it.
+    bool AuthorizeRestore(const BrookPairingWorkerRecovery& shown);
+
     debug_pairing::LocalStatus PublicStatus() const { return status_; }
     bool PrivateView(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
                      debug_pairing::LocalView& out) const;
@@ -47,6 +63,11 @@ private:
     BrookPairingWorkerGrant admitted_{};
     uint64_t prompt_=0,guarded_=0,deadline_=0,code_=0,lastTick_=0;
     bool active_=false,pending_=false,draining_=false,uncertain_=false;
+    // Device fingerprint captured from the protected view at Begin.
+    uint8_t enrolledDevice_[32]{};
+    DebugBridgeV3PairedOwner enrolledOwner_{}, restoreOwner_{};
+    BrookPairingWorkerRecovery recovery_{};
+    bool enrolledEligible_=false,recovered_=false,restoreAuthorized_=false;
 };
 #endif
 

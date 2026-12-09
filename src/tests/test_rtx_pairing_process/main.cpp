@@ -1,9 +1,15 @@
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "pipe.h"
 #include "chrome_style.h"
+#include "debug_bridge_v3.h"
+#include "monocypher.h"
+#include "monocypher-ed25519.h"
+#include "update/debug_pairing_state.h"
+#include "update/payload.h"
 #include "debug_pairing_sheet.h"
 #include "memory/physical_memory.h"
 #include "process.h"
@@ -47,7 +53,6 @@ extern "C" void* kmalloc(uint64_t size)
 }
 extern "C" void kfree(void* p) { --allocations; std::free(p); }
 
-extern "C" void crypto_wipe(void* memory,size_t bytes) { std::memset(memory,0,bytes); }
 
 namespace brook {
 PhysicalAddress PmmAllocPagesBelow(uint64_t pages,uint64_t,MemTag,uint16_t,PmmOwner)
@@ -126,6 +131,28 @@ bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16])
     std::memset(out,bootValue,sizeof(out));
     return true;
 }
+uint64_t bridgeRevocations=0;
+unsigned bridgePublications=0, bridgeRevokes=0;
+bool bridgeDrained=true;
+bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out)
+{
+    out={};
+    if (!bootReady || !backing) return false;
+    std::memset(out.boot,bootValue,sizeof(out.boot));
+    out.volume=5;
+    out.revocations=bridgeRevocations;
+    return true;
+}
+bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,const DebugBridgeV3PairedOwner& owner)
+{
+    assert(state.enabled && state.count);
+    if (owner.revocations!=bridgeRevocations || owner.volume!=5 || owner.boot[0]!=bootValue) return false;
+    ++bridgePublications;
+    return true;
+}
+void DebugBridgeV3RevokeLocalPairing() { ++bridgeRevocations; ++bridgeRevokes; }
+bool DebugBridgeV3LocalCommandsDrained() { return bridgeDrained; }
+void PipePollNotify(PipeBuffer*,uint32_t) {}
 static bool expectPublishedService=false;
 bool SchedulerAddProcessWithSeccomp(Process* worker,Process* parent)
 {
@@ -203,6 +230,110 @@ static void TestCheckedPainter(const brook::RtxPairingWorkerService& service,
     assert(!capture.Holds(identity.guard,true));
 }
 
+namespace {
+brook::debug_pairing::StoreState EnrolledState(uint8_t seedByte)
+{
+    brook::debug_pairing::StoreState state{};
+    state.enabled=true;
+    state.count=1;
+    std::memset(state.deviceSeed,seedByte,sizeof(state.deviceSeed));
+    uint8_t seed[32],secret[64];
+    std::memset(seed,67,sizeof(seed));
+    crypto_ed25519_key_pair(secret,state.operatorKey[0],seed);
+    return state;
+}
+
+void DeviceFingerprint(const brook::debug_pairing::StoreState& state,uint8_t (&out)[32])
+{
+    uint8_t seed[32],secret[64],publicKey[32];
+    std::memcpy(seed,state.deviceSeed,sizeof(seed));
+    crypto_ed25519_key_pair(secret,publicKey,seed);
+    BrookUpdateHash(publicKey,sizeof(publicKey),out);
+}
+
+void FingerprintHex(const brook::debug_pairing::StoreState& state,char (&out)[65])
+{
+    uint8_t raw[32];
+    DeviceFingerprint(state,raw);
+    for(unsigned i=0;i<32;++i)std::snprintf(out+2*i,3,"%02x",raw[i]);
+}
+
+BrookPairingWorkerPolicy Policy(const brook::debug_pairing::StoreState& state,uint8_t kind,
+                                const BrookPairingWorkerGrant& grant,uint64_t recovery=0)
+{
+    BrookPairingWorkerPolicy policy{};
+    policy.grant=grant;
+    policy.recovery_generation=recovery;
+    std::memset(policy.boot,bootValue,sizeof(policy.boot));
+    policy.kind=kind;
+    uint8_t bytes[brook::debug_pairing::StoreStateBytes];
+    assert(brook::debug_pairing::EncodeStoreState(bytes,state));
+    std::memcpy(policy.state,bytes,sizeof(bytes));
+    return policy;
+}
+
+BrookPairingWorkerRecovery Identity(const brook::debug_pairing::StoreState& state,uint64_t generation)
+{
+    BrookPairingWorkerRecovery identity{};
+    identity.generation=generation;
+    identity.count=state.count;
+    DeviceFingerprint(state,identity.device);
+    for(unsigned i=0;i<state.count;++i)BrookUpdateHash(state.operatorKey[i],32,identity.operators[i]);
+    std::memset(identity.digest,0x5a,sizeof(identity.digest));
+    return identity;
+}
+
+// A worker started over an existing dormant record: identity only, no code,
+// restore only after the local controller authorizes the exact identity.
+void TestRecoveryIpc(const brook::RtxPairingWorkerAttachment& attachment)
+{
+    using namespace brook;
+    RtxPairingWorkerIpc ipc;
+    assert(ipc.Bind(attachment));
+    const auto state=EnrolledState(93);
+    auto identity=Identity(state,4);
+    BrookPairingWorkerRecovery out{};
+    assert(!ipc.RecoveryIdentity(out));
+    auto invalid=identity;
+    std::memset(invalid.operators[1],1,32); // count says one operator
+    assert(!ipc.Recovery(&task,proof,invalid));
+    assert(ipc.Recovery(&task,proof,identity));
+    assert(!ipc.Recovery(&task,proof,identity)); // once per worker
+    assert(ipc.RecoveryIdentity(out) && !std::memcmp(&out,&identity,sizeof(out)));
+    assert(!ipc.Open(44,11,200)); // a recovery worker never opens a code
+
+    const uint64_t before=bridgePublications;
+    const auto restored=Policy(state,BROOK_PAIR_POLICY_RESTORED,{},4);
+    assert(!ipc.Policy(&task,proof,restored)); // no local Confirm yet
+    auto shown=identity;
+    shown.device[0]^=1;
+    assert(!ipc.AuthorizeRestore(shown)); // a different fingerprint was confirmed
+    shown=identity;
+    ++shown.generation;
+    assert(!ipc.AuthorizeRestore(shown));
+    assert(ipc.AuthorizeRestore(identity));
+    assert(!ipc.AuthorizeRestore(identity));
+    auto enrolled=Policy(state,BROOK_PAIR_POLICY_ENROLLED,{1,2,3});
+    assert(!ipc.Policy(&task,proof,enrolled)); // no enrollment on this attachment
+    auto stale=Policy(state,BROOK_PAIR_POLICY_RESTORED,{},3);
+    assert(!ipc.Policy(&task,proof,stale));
+    assert(!ipc.Policy(&task,proof,Policy(EnrolledState(94),BROOK_PAIR_POLICY_RESTORED,{},4)));
+    ++bootValue;
+    assert(!ipc.Policy(&task,proof,Policy(state,BROOK_PAIR_POLICY_RESTORED,{},4))); // wrong boot
+    --bootValue;
+    assert(bridgePublications==before);
+    assert(ipc.Policy(&task,proof,restored) && bridgePublications==before+1);
+    assert(!ipc.Policy(&task,proof,restored)); // the authorization is consumed
+
+    // A revoke between the local Confirm and the publication voids it.
+    RtxPairingWorkerIpc second;
+    assert(second.Bind(attachment) && second.Recovery(&task,proof,identity));
+    assert(second.AuthorizeRestore(identity));
+    DebugBridgeV3RevokeLocalPairing();
+    assert(!second.Policy(&task,proof,restored) && bridgePublications==before+1);
+}
+} // namespace
+
 static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
 {
     using namespace brook;
@@ -245,7 +376,8 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     status.code_generation=2;
     status.expires=180;
     std::strcpy(status.address,"inert-address");
-    std::strcpy(status.device_fingerprint,"inert-fingerprint");
+    const auto enrolledState=EnrolledState(93);
+    FingerprintHex(enrolledState,status.device_fingerprint);
     std::strcpy(status.words,"inert words");
     std::strcpy(status.qr,"inert-qr");
     BrookPairingWorkerGrant grant{44,11,2};
@@ -302,14 +434,54 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     BrookPairingWorkerEnrollment durable{grant,1,{}};
     auto stale=durable;
     --stale.grant.code_generation;
+    auto policy=Policy(enrolledState,BROOK_PAIR_POLICY_ENROLLED,grant);
+    const uint64_t published=bridgePublications;
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,policy)==-13); // before the durable acknowledgement
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,stale)==-5 && !ipc.Drained());
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==0 && !ipc.Drained());
     assert(!RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,proof.serviceGeneration));
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==-5);
+    auto wrongPolicy=policy;
+    ++wrongPolicy.boot[3];
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,wrongPolicy)==-13); // wrong boot
+    wrongPolicy=Policy(EnrolledState(94),BROOK_PAIR_POLICY_ENROLLED,grant);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,wrongPolicy)==-13); // not the device shown
+    wrongPolicy=Policy(enrolledState,BROOK_PAIR_POLICY_ENROLLED,stale.grant);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,wrongPolicy)==-13);
+    wrongPolicy=Policy(enrolledState,BROOK_PAIR_POLICY_RESTORED,{},1);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,wrongPolicy)==-13);
+    wrongPolicy=policy;
+    wrongPolicy.reserved[0]=1;
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,wrongPolicy)==-13);
+    assert(bridgePublications==published);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,policy)==0 && bridgePublications==published+1);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,policy)==-13); // once per enrollment
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,stale.grant)==-13 && !ipc.Drained());
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,grant)==0 && ipc.Drained());
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,grant)==-13);
-    assert(invoke(BROOK_PAIRING_WORKER_POLICY,durable)==-95);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,policy)==-13);
+
+    // Revoke (worker op) between the durable acknowledgement and POLICY.
+    reopen();
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0);
+    durable.grant=grant;
+    policy=Policy(enrolledState,BROOK_PAIR_POLICY_ENROLLED,grant);
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_END,durable)==0);
+    bridgeDrained=false;
+    assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_REVOKE,0,0,0,0,0)==-11);
+    bridgeDrained=true;
+    assert(sys_brook_rtx_pairing_worker(BROOK_PAIRING_WORKER_REVOKE,0,0,0,0,0)==0);
+    assert(invoke(BROOK_PAIRING_WORKER_POLICY,policy)==-13 && bridgePublications==published+1);
+    assert(invoke(BROOK_PAIRING_WORKER_ENROLL_RELEASE,grant)==0 && ipc.Drained());
+
+    // The runtime's disable path revokes and hands the worker its action.
+    BrookPairingWorkerRecovery none{};
+    assert(!RtxPairingRuntimeRecoveryIdentity(none) && !RtxPairingConfirmRestore(none));
+    const unsigned revokes=bridgeRevokes;
+    assert(RtxPairingRequestDisable() && bridgeRevokes==revokes+1);
+    BrookPairingWorkerRequest request{};
+    assert(attachment.actions->read(reinterpret_cast<char*>(&request),sizeof(request))==sizeof(request));
+    assert(request.action==BROOK_PAIR_DISABLE && !request.generation);
     reopen();
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0);
     BrookPairingWorkerEnrollment uncertain{grant,0,{}};
@@ -408,6 +580,7 @@ int main()
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==0 && attachment.actions && births==2);
     assert(!g_rtxPairingWorkerLease.Arm(task.incarnation+1));
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-22 && births==2);
+    TestRecoveryIpc(attachment);
     TestPrivateIpc(attachment);
     g_rtxPairingWorkerLease.Retire(task.incarnation);
     ProcessDiscardUnpublished(&task); // teardown of the fake scheduler's task

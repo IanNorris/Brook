@@ -1,7 +1,9 @@
 #include "rtx_pairing_worker_syscall.h"
 
 #include "apic.h"
+#include "debug_bridge_v3.h"
 #include "monocypher.h"
+#include "pipe.h"
 #include "process.h"
 #include "rtx_pairing_worker_lease.h"
 #include "sync/kmutex.h"
@@ -47,7 +49,43 @@ bool OwnedService(const Process* task)
     return installed && g_rtxPairingWorkerLease.Current(installed->worker->identity.incarnation) &&
         RtxPairingProcessMatches(installed->worker->identity,task);
 }
+
+// Caller holds workerLock. Only the kernel holds the writer end of fd 0.
+bool SendAction(const BrookPairingWorkerRequest& request)
+{
+    if(!installed || !g_rtxPairingWorkerLease.Current(installed->worker->identity.incarnation))return false;
+    PipeBuffer* actions=installed->worker->actions;
+    if(!actions || !__atomic_load_n(&actions->readers,__ATOMIC_ACQUIRE) ||
+       actions->write(reinterpret_cast<const char*>(&request),sizeof(request),true)!=sizeof(request))
+        return false;
+    PipePollNotify(actions,pipe_poll_bits::In);
+    return true;
+}
 } // namespace
+
+bool RtxPairingRuntimeRecoveryIdentity(BrookPairingWorkerRecovery& out)
+{
+    Guard lock;
+    out={};
+    return installed && installed->ipc->RecoveryIdentity(out);
+}
+
+bool RtxPairingConfirmRestore(const BrookPairingWorkerRecovery& shown)
+{
+    Guard lock;
+    if(!installed || !installed->ipc->AuthorizeRestore(shown))return false;
+    const BrookPairingWorkerRequest request{BROOK_PAIR_RESTORE,0,{},shown.generation};
+    return SendAction(request);
+}
+
+bool RtxPairingRequestDisable()
+{
+    // Fail closed first: paired Command ends now, whatever the worker does.
+    DebugBridgeV3RevokeLocalPairing();
+    Guard lock;
+    const BrookPairingWorkerRequest request{BROOK_PAIR_DISABLE,0,{},0};
+    return SendAction(request);
+}
 
 RtxPairingWorkerPublication RtxPairingWorkerServicePublication(RtxPairingWorkerService& service)
 {
@@ -176,7 +214,34 @@ int64_t sys_brook_rtx_pairing_worker(uint64_t op,uint64_t address,uint64_t bytes
         installed->ipc->Fence();
         return 0;
     }
-    // Ordinary bridge policy publication remains held, including warm restore.
+    if(op==BROOK_PAIRING_WORKER_POLICY && bytes==sizeof(BrookPairingWorkerPolicy)) {
+        BrookPairingWorkerPolicy policy{};
+        const bool copied=CopyFromUser(&policy,address,sizeof(policy));
+        bool published=false;
+        if(copied) {
+            Guard lock;
+            if(OwnedService(task))
+                published=installed->ipc->Policy(task,installed->read(installed->context),policy);
+        }
+        crypto_wipe(&policy,sizeof(policy));
+        return published?0:copied?-13:-14;
+    }
+    if(op==BROOK_PAIRING_WORKER_RECOVERY && bytes==sizeof(BrookPairingWorkerRecovery)) {
+        BrookPairingWorkerRecovery identity{};
+        if(!CopyFromUser(&identity,address,sizeof(identity)))return -14;
+        Guard lock;
+        if(!OwnedService(task))return -13;
+        return installed->ipc->Recovery(task,installed->read(installed->context),identity)?0:-13;
+    }
+    if(op==BROOK_PAIRING_WORKER_REVOKE && !address && !bytes) {
+        {
+            Guard lock;
+            if(!OwnedService(task))return -13;
+        }
+        // Revoking is always permitted to the exact worker; it never grants.
+        DebugBridgeV3RevokeLocalPairing();
+        return DebugBridgeV3LocalCommandsDrained()?0:-11;
+    }
     return -95;
 }
 

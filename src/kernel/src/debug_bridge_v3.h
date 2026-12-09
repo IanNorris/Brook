@@ -17,9 +17,22 @@ const char* DebugBridgeV3InitrdSha256();
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 namespace debug_pairing { struct StoreState; }
 bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16]);
-bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState&, uint64_t workerIncarnation);
+
+// Paired Command authority is boot-scoped: it belongs to this boot ID and the
+// exact checked-volume publication, not to the onboarding worker. The
+// revocation epoch is captured when a publication is authorized (durable
+// enrollment or local restore Confirm); any revoke in between voids it.
+struct DebugBridgeV3PairedOwner {
+    uint8_t boot[16]{};
+    uint64_t volume=0, revocations=0;
+};
+bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out);
+// Installs a nonempty enabled policy only when no paired policy is present,
+// no paired command is in flight and the owner is still exact.
+bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState&, const DebugBridgeV3PairedOwner&);
 void DebugBridgeV3RevokeLocalPairing();
 bool DebugBridgeV3LocalCommandsDrained();
+bool DebugBridgeV3PairedPolicyActive();
 #endif
 
 }
