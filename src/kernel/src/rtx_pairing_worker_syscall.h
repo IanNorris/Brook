@@ -37,6 +37,15 @@ bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t
 // fresh physical Confirm. RtxPairingRequestDisable revokes paired Command at
 // once and asks the running worker to write the Revoked tombstone; it
 // returns false when no worker took the action (start one, then retry).
+// Under the worker lock, for the exact attachment. CodeIdentity reports the
+// state/code generations of the current CodeVisible view for this guard
+// (never code bytes); ServiceDrained is true when no admitted enrollment is
+// pending or draining.
+bool RtxPairingWorkerCodeIdentity(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                  uint64_t serviceGeneration,uint64_t guarded,uint64_t now,
+                                  RtxPairingPaintIdentity& identity);
+bool RtxPairingWorkerServiceDrained(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                    uint64_t serviceGeneration);
 bool RtxPairingRuntimeRecoveryIdentity(BrookPairingWorkerRecovery& out);
 bool RtxPairingConfirmRestore(const BrookPairingWorkerRecovery& shown);
 bool RtxPairingRequestDisable();

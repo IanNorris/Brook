@@ -63,6 +63,28 @@ bool SendAction(const BrookPairingWorkerRequest& request)
 }
 } // namespace
 
+bool RtxPairingWorkerCodeIdentity(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                  uint64_t serviceGeneration,uint64_t guarded,uint64_t now,
+                                  RtxPairingPaintIdentity& identity)
+{
+    identity={};
+    Guard lock;
+    uint64_t state=0,code=0;
+    // No capture-fence check: this gates the request for the code stage.
+    if(!ExactService(service,incarnation,serviceGeneration) || !g_rtxPairingWorkerLease.Current(incarnation) ||
+       service.worker->proof.privacyGeneration!=guarded ||
+       !service.ipc->CodeGenerations(service.read(service.context),guarded,now,state,code))return false;
+    identity={guarded,state,code};
+    return true;
+}
+
+bool RtxPairingWorkerServiceDrained(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                    uint64_t serviceGeneration)
+{
+    Guard lock;
+    return ExactService(service,incarnation,serviceGeneration) && service.ipc->Drained();
+}
+
 bool RtxPairingRuntimeRecoveryIdentity(BrookPairingWorkerRecovery& out)
 {
     Guard lock;

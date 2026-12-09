@@ -52,6 +52,9 @@ public:
     debug_pairing::LocalStatus PublicStatus() const { return status_; }
     bool PrivateView(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
                      debug_pairing::LocalView& out) const;
+    // Same checks as PrivateView; returns the generations only, no code bytes.
+    bool CodeGenerations(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
+                         uint64_t& state,uint64_t& code) const;
 
 private:
     bool Owner(const Process*,const RtxPairingStartupProof&) const;

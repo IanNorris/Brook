@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -244,27 +245,40 @@ void Reap()
     Say("WORKER_EXIT rc=%d collected=%d", exitCode.load(), collected ? 1 : 0);
 }
 
+bool Fail(const char* step)
+{
+    std::fprintf(stderr, "peer: worker start failed at %s (errno %d)\n", step, errno);
+    return false;
+}
+
 bool Start()
 {
     if (running) return true;
     Reap();
-    int pipeFds[2];
-    if (pipe(pipeFds)) return false;
+    int raw[2], pipeFds[2];
+    if (pipe2(raw, O_CLOEXEC)) return Fail("pipe");
+    // Above the worker's fixed fd 0 and fd 3, so the dup2 calls below
+    // cannot close one of these by accident.
+    for (int i = 0; i < 2; ++i) {
+        pipeFds[i] = fcntl(raw[i], F_DUPFD_CLOEXEC, 20);
+        close(raw[i]);
+    }
     task.pid = 7;
     task.incarnation = ++incarnation;
     task.addressSpace = &space;
     space.identity = 15 + incarnation;
     attachment.actions = PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
-    if (!attachment.actions) return false;
+    if (!attachment.actions) return Fail("actions");
     attachment.actions->readers = attachment.actions->writers = 1;
     attachment.identity = {task.pid, task.incarnation, space.identity};
     attachment.proof = proof;
-    if (!DebugBridgeV3ReadPairingBootId(attachment.boot) || !g_rtxPairingWorkerLease.Arm(task.incarnation))
-        return false;
+    if (!DebugBridgeV3ReadPairingBootId(attachment.boot)) return Fail("boot");
+    if (!g_rtxPairingWorkerLease.Arm(task.incarnation)) return Fail("lease");
     const auto publication = RtxPairingWorkerServicePublication(service);
-    if (!publication.bind(publication.context, attachment)) return false;
+    if (!publication.bind(publication.context, attachment)) return Fail("bind");
     // The worker owns fd 0 (actions) and fd 3 (checked root) in this process.
-    if (dup2(pipeFds[0], 0) < 0 || dup2(rootFd, BROOK_PAIRING_WORKER_ROOT_FD) < 0) return false;
+    if (dup2(pipeFds[0], 0) < 0) return Fail("fd0");
+    if (dup2(rootFd, BROOK_PAIRING_WORKER_ROOT_FD) < 0) return Fail("fd3");
     close(pipeFds[0]);
     actionWriter = pipeFds[1];
     running = true;
@@ -355,9 +369,13 @@ void WrongBootPolicy()
 void Serve(int listener)
 {
     for (;;) {
+        // A blocked accept() reserves the lowest free descriptor, which can be
+        // the worker's fd 3 (dup2 then fails with EBUSY). Wait in poll().
+        pollfd ready{listener, POLLIN, 0};
+        if (poll(&ready, 1, -1) <= 0) continue;
         sockaddr_in peer{};
         socklen_t size = sizeof(peer);
-        const int client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &size);
+        const int client = accept4(listener, reinterpret_cast<sockaddr*>(&peer), &size, SOCK_CLOEXEC);
         if (client < 0) continue;
         DebugBridgeV3Serve(client, ntohl(peer.sin_addr.s_addr), false, ApicTickCount() + 5000);
         shutdown(client, SHUT_RDWR);
@@ -378,14 +396,17 @@ int main(int argc, char** argv)
     if (opened >= 0) close(opened);
     commandPort = uint16_t(std::atoi(argv[2]));
     pairingPort = uint16_t(std::atoi(argv[3]));
-    const int control = dup(0);
+    // Likewise the control stream and the listener: fd 3 is the worker's.
+    const int control = fcntl(0, F_DUPFD_CLOEXEC, 11);
     FILE* input = control >= 0 ? fdopen(control, "r") : nullptr;
     if (rootFd < 0 || !commandPort || !pairingPort || !input) return 2;
 
     DebugBridgeV3Initialize();
     uint8_t boot[16]{};
     if (!DebugBridgeV3ReadPairingBootId(boot)) return 3;
-    const int listener = socket(AF_INET, int(::__socket_type::SOCK_STREAM) | SOCK_CLOEXEC, 0);
+    const int socketFd = socket(AF_INET, int(::__socket_type::SOCK_STREAM) | SOCK_CLOEXEC, 0);
+    const int listener = socketFd >= 0 ? fcntl(socketFd, F_DUPFD_CLOEXEC, 12) : -1;
+    if (socketFd >= 0) close(socketFd);
     const int one = 1;
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in address{};

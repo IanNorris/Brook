@@ -87,7 +87,7 @@ class Peer:
     def __init__(self, binary, root, command_port, pairing_port):
         env = {key: value for key, value in os.environ.items() if key not in ("WAYLAND_DISPLAY", "DISPLAY")}
         self.process = subprocess.Popen([str(binary), str(root), str(command_port), str(pairing_port)],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
                                         text=True, env=env)
         ready = self.process.stdout.readline().split()
         assert ready and ready[0] == "READY", ready
@@ -230,14 +230,15 @@ async def main():
             peer = Peer(binary, state_root, command_port, pairing_port)
             relay, pairing = mc()  # MC restart reloads the committed route
             boot_b = peer.boot
-            check("stale boot pin is rejected by the signed challenge",
-                  refused(relay, boot_a) == BridgeV3BootMismatch.__name__)
+            # Dormant: no policy, so the device does not even sign a challenge.
+            check("after reboot a stale boot pin gets nothing", refused(relay, boot_a) is not None)
             check("after reboot the record is dormant: Command refused", refused(relay, boot_b) is not None)
             restored = await peer.ask("restore")
             check("local Confirm of the exact identity restores the policy", restored.startswith("RESTORED"))
             check("restored record is Confirmed on disk", phase(state_root) == "confirmed")
             check("restored Command works with no new PAKE", '"host_peer":true' in command(relay, boot_b))
-            check("stale boot pin still rejected", refused(relay, boot_a) == BridgeV3BootMismatch.__name__)
+            check("stale boot pin is rejected by the signed challenge",
+                  refused(relay, boot_a) == BridgeV3BootMismatch.__name__)
 
             # Unpair: device first (fail closed), then MC forgets the route.
             disabled = await peer.ask("disable")

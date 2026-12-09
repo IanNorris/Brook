@@ -385,6 +385,17 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     assert(invoke(BROOK_PAIRING_WORKER_STATUS,status)==0);
     debug_pairing::LocalView view{};
     assert(ipc.PrivateView(proof,11,now,view) && !std::strcmp(view.words,status.words));
+    {
+        const uint64_t inc=attachment.identity.incarnation, gen=proof.serviceGeneration;
+        RtxPairingPaintIdentity code{};
+        assert(RtxPairingWorkerCodeIdentity(service,inc,gen,11,now,code) &&
+               code.guard==11 && code.state==1 && code.code==2);
+        assert(!RtxPairingWorkerCodeIdentity(service,inc,gen,12,now,code) && !code.code);
+        assert(!RtxPairingWorkerCodeIdentity(service,inc+1,gen,11,now,code));
+        assert(!RtxPairingWorkerCodeIdentity(service,inc,gen,11,180,code)); // expired
+        assert(RtxPairingWorkerServiceDrained(service,inc,gen) &&
+               !RtxPairingWorkerServiceDrained(service,inc,gen+1));
+    }
     TestCheckedPainter(service,{11,1,2});
     const auto publicStatus=ipc.PublicStatus();
     const auto* publicBytes=reinterpret_cast<const char*>(&publicStatus);
@@ -428,6 +439,7 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     allowApproval=true;
     reopen();
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0 && !ipc.Drained() && approvals==2);
+    assert(!RtxPairingWorkerServiceDrained(service,attachment.identity.incarnation,proof.serviceGeneration));
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==-13 && approvals==2);
     assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
     assert(!RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,proof.serviceGeneration));

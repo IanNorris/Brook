@@ -370,6 +370,21 @@ void RtxPairingWorkerIpc::WorkerEnded(uint64_t incarnation)
     (void)Clear();
 }
 
+bool RtxPairingWorkerIpc::CodeGenerations(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
+                                          uint64_t& state,uint64_t& code) const
+{
+    state=code=0;
+    if(!active_ || !guarded || guarded!=guarded_ || !view_.codeGeneration ||
+       now<lastTick_ || now>=deadline_ || now>=view_.expiryMs || !(attachment_.proof==proof) ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+       !UsbSystemPairingBackingAvailable())return false;
+    uint8_t boot[16]{};
+    if(!DebugBridgeV3ReadPairingBootId(boot) || !SameBootId(boot,attachment_.boot))return false;
+    state=view_.stateGeneration;
+    code=view_.codeGeneration;
+    return true;
+}
+
 bool RtxPairingWorkerIpc::PrivateView(const RtxPairingStartupProof& proof,uint64_t guarded,uint64_t now,
                                      debug_pairing::LocalView& out) const
 {
