@@ -10,6 +10,9 @@ void DebugBridgeV3LogBoot();
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline, bool readOnly=false);
 
 unsigned DebugBridgeV3OperatorKeyCount();
+// Handshake suite of the v3 session that owns the current reply writer
+// (1 operator allowlist, 2 paired device identity); 1 outside a session.
+unsigned DebugBridgeV3ReplySuite();
 bool DebugBridgeV3Available();
 const char* DebugBridgeV3PolicySha256();
 const char* DebugBridgeV3InitrdSha256();

@@ -44,6 +44,9 @@ uint8_t bootId[16]{};
 char policySha[65]{};
 char initrdSha[65]{};
 bool authAvailable = false;
+// Suite of the authenticated session that owns the reply writer. Read by
+// `bridge hardware caps` so a paired (suite 2) session reports suite 2.
+unsigned replySuite = BrookBridgeV3OperatorSuite;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool pairingBootReady = false;
 SpinLock pairedPolicyLock{};
@@ -474,6 +477,7 @@ void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length)
 }
 
 unsigned DebugBridgeV3OperatorKeyCount() { return OperatorCount; }
+unsigned DebugBridgeV3ReplySuite() { return __atomic_load_n(&replySuite, __ATOMIC_ACQUIRE); }
 bool DebugBridgeV3Available() { return authAvailable; }
 const char* DebugBridgeV3PolicySha256() { return policySha; }
 const char* DebugBridgeV3InitrdSha256() { return initrdSha; }
@@ -524,6 +528,11 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
     }
 #endif
     if (!DebugChannelSetReplyWriter(WriteEncryptedReply,&session,true,readOnly))return;
+    unsigned suite=BrookBridgeV3OperatorSuite;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if (paired) suite=BrookBridgeV3DeviceIdentitySuite;
+#endif
+    __atomic_store_n(&replySuite,suite,__ATOMIC_RELEASE);
     const char* body=command+1;
     while(*body>='0' && *body<='9')++body;
     if(readOnly && DebugRoClassify(body+1)==DebugRoKind::Denied) {
@@ -542,6 +551,7 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
         DebugHandleCommand(command,length);
         if(presence)DebugPresenceRequestEnd();
     }
+    __atomic_store_n(&replySuite,unsigned(BrookBridgeV3OperatorSuite),__ATOMIC_RELEASE);
     DebugChannelClearReplyWriter();
     if(session.Flush())session.Send(BrookBridgeV3End,0,session.replyDeadline);
     crypto_wipe(command, sizeof(command));

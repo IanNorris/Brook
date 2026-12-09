@@ -25,7 +25,7 @@ bool idle=false, hasEntropy=true;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool pairingBacking=true, revokeBeforeDispatch=false, revokeInDispatch=false;
 uint64_t retireBeforeDispatch=0, checkedVolume=7;
-unsigned pairedDispatches=0;
+unsigned pairedDispatches=0, dispatchSuite=0;
 bool lastRoleReadOnly=false;
 #endif
 
@@ -106,6 +106,7 @@ void DebugPresenceRequestEnd(){}
 void DebugHandleCommand(const char*,uint32_t)
 {
     ++pairedDispatches;
+    dispatchSuite=DebugBridgeV3ReplySuite();
     assert(!DebugBridgeV3LocalCommandsDrained());
     if (revokeInDispatch) {
         DebugBridgeV3RevokeLocalPairing();
@@ -136,15 +137,16 @@ using namespace brook;
 using debug_pairing::StoreState;
 
 std::string PairedRequest(const StoreState& state,const uint8_t (&operatorSecret)[64],
-                          const char* command,bool wrongBoot=false)
+                          const char* command,bool wrongBoot=false,uint8_t operation=1,bool zeroBoot=false)
 {
     uint8_t clientPrivate[32]{},serverPrivate[32]{};
     std::memset(clientPrivate,69,sizeof(clientPrivate));
     std::memset(serverPrivate,1,sizeof(serverPrivate));
     BrookBridgeV3ClientHello hello{};
     hello.protocol=BrookBridgeV3Command;
-    hello.operation=1;
-    std::memset(hello.boot_id,wrongBoot?2:1,sizeof(hello.boot_id));
+    hello.operation=operation;
+    // A status probe with no boot claim (MC's first attach) carries a zero boot.
+    std::memset(hello.boot_id,zeroBoot?0:wrongBoot?2:1,sizeof(hello.boot_id));
     hello.transaction_id[0]=1;
     hello.nonce[0]=2;
     BrookBridgeV3OperatorId(hello.operator_id,state.operatorKey[0]);
@@ -219,35 +221,48 @@ void VerifyPairedCommandRoles()
     // A stale boot pin learns the new boot from the signed challenge only.
     assert(Serve(PairedRequest(state,secret,"@123 bridge status\n",true)).size()==BrookBridgeV3DeviceServerBytes);
     assert(pairedDispatches==2);
+    // MC's unbound status probe (operation 0, zero boot) also only learns the
+    // boot: suite 2 needs the exact boot even for status, unlike suite 1. The
+    // client must retry with the boot from the verified challenge.
+    assert(Serve(PairedRequest(state,secret,"@123 bridge hardware caps\n",false,0,true)).size()==
+           BrookBridgeV3DeviceServerBytes);
+    assert(pairedDispatches==2);
+    // The same status probe with the learned boot dispatches, and the reply
+    // writer reports suite 2 to `bridge hardware caps` for that session only.
+    assert(DebugBridgeV3ReplySuite()==BrookBridgeV3OperatorSuite);
+    assert(Serve(PairedRequest(state,secret,"@123 bridge hardware caps\n",false,0)).size()>
+           BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
+    assert(dispatchSuite==BrookBridgeV3DeviceIdentitySuite);
+    assert(DebugBridgeV3ReplySuite()==BrookBridgeV3OperatorSuite);
 
     // The onboarding worker's lease is irrelevant to the boot-scoped owner.
     assert(g_rtxPairingWorkerLease.Arm(21));
     g_rtxPairingWorkerLease.Retire(21);
     assert(!g_rtxPairingWorkerLease.Owner());
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==3);
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
 
     // Loss or replacement of the checked volume ends this policy.
     pairingBacking=false;
-    assert(Serve(rw).empty() && pairedDispatches==3);
+    assert(Serve(rw).empty() && pairedDispatches==4);
     pairingBacking=true;
     ++checkedVolume;
-    assert(Serve(rw).empty() && pairedDispatches==3);
+    assert(Serve(rw).empty() && pairedDispatches==4);
     --checkedVolume;
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==5);
 
     revokeBeforeDispatch=true;
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==4);
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==5);
     revokeBeforeDispatch=false;
     assert(!DebugBridgeV3PairedPolicyActive() && Serve(rw).empty());
     // An owner captured before the revoke cannot republish.
     assert(!DebugBridgeV3PublishPairedPolicy(state,owner));
     assert(DebugBridgeV3ReadPairedOwner(owner) && DebugBridgeV3PublishPairedPolicy(state,owner));
     revokeInDispatch=true;
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==5);
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==6);
     revokeInDispatch=false;
     assert(DebugBridgeV3LocalCommandsDrained() && Serve(rw).empty());
     assert(DebugBridgeV3ReadPairedOwner(owner) && DebugBridgeV3PublishPairedPolicy(state,owner));
-    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==6);
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==7);
     DebugBridgeV3RevokeLocalPairing();
     assert(Serve(rw).empty() && brook::DebugBridgeV3Available()); // legacy policy is independent
 }
