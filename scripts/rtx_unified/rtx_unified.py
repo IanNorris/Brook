@@ -510,15 +510,16 @@ def phase_components(config):
     p = paths(config)
     p["proof"].mkdir(parents=True, exist_ok=True)
     e = env()
+    if config["pairing_build"]:
+        # build_rtx_pairing_set.py takes /tmp/brook-build.lock itself: run it before ours.
+        worker = Path(config["pairing_worker"])
+        if worker.parent.exists():
+            shutil.rmtree(worker.parent)
+        run([sys.executable, ROOT / "scripts/build_rtx_pairing_set.py", "worker", "--provider", PAIRING_PROVIDER,
+             "--compiler", MUSL + "/x86_64-unknown-linux-musl-g++", "--out", worker.parent], env=e, cwd=ROOT)
+        log("BRKPAIR.ELF", sha(worker), worker.stat().st_size)
     with BuildLock():
         verify_submodules()
-        if config["pairing_build"]:
-            worker = Path(config["pairing_worker"])
-            if worker.parent.exists():
-                shutil.rmtree(worker.parent)
-            run([sys.executable, ROOT / "scripts/build_rtx_pairing_set.py", "worker", "--provider", PAIRING_PROVIDER,
-                 "--compiler", MUSL + "/x86_64-unknown-linux-musl-g++", "--out", worker.parent], env=e, cwd=ROOT)
-            log("BRKPAIR.ELF", sha(worker), worker.stat().st_size)
         wayland = build_waylandd(p, e)
         log("waylandd", wayland)
         with open(p["proof"] / "kernel-build.log", "w") as logf:
