@@ -473,9 +473,9 @@ def build_settings(p, e):
     return stage / "brook-settings", tests
 
 
-WAYLAND_EXPR = ("let pkgs = import ./nix/nixpkgs.nix {}; in pkgs.callPackage ./tools/waylandd-pkg "
-                 "{ enableVulkanCompositor = true; vulkanHeaders = pkgs.vulkan-headers; "
-                 "vulkanLoader = pkgs.vulkan-loader; }")
+# Package defaults (no Vulkan compositor link): the shipped WAYLANDD needs only
+# wayland, libXcursor and glibc, and the SSD closure must keep satisfying it.
+WAYLAND_EXPR = "let pkgs = import ./nix/nixpkgs.nix {}; in pkgs.callPackage ./tools/waylandd-pkg {}"
 
 
 def runtime_signature(binary):
@@ -487,7 +487,7 @@ def runtime_signature(binary):
 
 def build_waylandd(p, e):
     """WAYLANDD + BROOKXWM from this source (content-free input trace), same recipe as
-    build_dell_image.build_boot_services. The set reuses the SSD's /nix closure, so the
+    the template's WAYLANDD (package defaults). The set reuses the SSD's /nix closure, so the
     runtime signature must match the template's binaries exactly (checked at assembly)."""
     with open(p["proof"] / "waylandd-nix.log", "w") as logf:
         result = run(["nix-build", "--no-out-link", "--cores", JOBS, "-E", WAYLAND_EXPR], cwd=ROOT, env=e,
