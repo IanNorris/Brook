@@ -594,6 +594,9 @@ static void desktop_nv_settle(void){
 }
 #define DESKTOP_OVERLAY_ONLY_NS 250000000ull
 static uint64_t g_lastOverlayOnlyNs,g_overlayOnlySkips,g_overlayBandsKept;
+/* Frames drawn with the previous overlay because the kernel refused a new
+ * capture (e.g. while a protected RTX prompt holds the capture fence). */
+static uint64_t g_overlayCaptureHeld;static int g_overlayHeldEpisode;
 /* Per presented frame timeline (CLOCK_MONOTONIC us; on the Dell the same TSC
  * as the kernel's "gpu zerocopy timeline"): start, quad submit, fence,
  * present call, present done; ring image, drawn partial/full, drawn pixels,
@@ -1262,7 +1265,8 @@ static int capture_overlay(int drm,struct Source *output,uint32_t width,uint32_t
     memcpy(heldKeys,keys,sizeof(heldKeys));memset(keys,0,sizeof(heldKeys));*opaque=0;
     uint64_t start=monotonic_ns(),ready=0,pollEnd=0;unsigned polls=0;*generation=0;
     long token=syscall(BROOK_SYS_DESKTOP_OVERLAY,0,0,0,0,g_overlayTracked==1?BROOK_DESKTOP_OVERLAY_NO_CURSOR:0,0);
-    if(token<=0){desktop_stats_overlay(&g_stats,0,0,0);return -1;}
+    /* -2: refused before any state changed; the caller may keep its previous overlay. */
+    if(token<=0){desktop_stats_overlay(&g_stats,0,0,0);return -2;}
     struct BrookDesktopOverlayInfo overlayInfo={{0},0};
     struct BrookDebugFrameInfo info={0};int result=-1,blocking=1;
     for(unsigned retry=0;retry<5000;++retry){
@@ -2059,9 +2063,21 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
        !overlay_adopt(drm,ctx,overlayGeneration,width,height) &&
        (g_app.direct==DIRECT_MODE_ON || !overlay_capture_deferred(drm,ctx,width,height))){
         uint64_t captured=0;ctx->overlayGeneration=0;g_lastOverlayCaptureNs=monotonic_ns();
-        if(capture_overlay(drm,overlay,width,height,&ctx->overlayBands,&ctx->overlayOpaque,ctx->overlayKeys,&captured,
-                           &ctx->overlaySurfaces))goto done;
-        ctx->overlayGeneration=captured;ctx->overlayWidth=width;ctx->overlayHeight=height;
+        const int overlayResult=capture_overlay(drm,overlay,width,height,&ctx->overlayBands,&ctx->overlayOpaque,ctx->overlayKeys,
+                                                &captured,&ctx->overlaySurfaces);
+        if(overlayResult==-2 && ctx->overlayWidth==width && ctx->overlayHeight==height){
+            /* Capture refused (protected prompt fence). Draw with the overlay captured
+             * before the refusal, which therefore holds no protected content, so the
+             * neutral cleanup frames can still be presented and the fence can retire.
+             * Generation 0 retries the capture on the next frame. */
+            ++g_overlayCaptureHeld;
+            if(!g_overlayHeldEpisode){g_overlayHeldEpisode=1;fprintf(stderr,"DESKTOP_RENDERER_OVERLAY_HELD begin\n");}
+        }else if(overlayResult)goto done;
+        else{
+            if(g_overlayHeldEpisode){g_overlayHeldEpisode=0;
+                fprintf(stderr,"DESKTOP_RENDERER_OVERLAY_HELD end frames=%llu\n",(unsigned long long)g_overlayCaptureHeld);}
+            ctx->overlayGeneration=captured;ctx->overlayWidth=width;ctx->overlayHeight=height;
+        }
     }
     const struct BrookDesktopOverlayBands bands=ctx->overlayBands;
     struct DesktopOverlayFrameState frameOverlay={1,width,height,ctx->overlayGeneration,bands,{0},ctx->overlayOpaque,{0}};
