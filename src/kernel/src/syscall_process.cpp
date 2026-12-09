@@ -173,16 +173,39 @@ int64_t sys_getppid(uint64_t, uint64_t, uint64_t,
 // RFLAGS (R11) that were saved on the kernel stack by BrookSyscallDispatcher.
 // These are at known offsets from the current kernel stack frame.
 
+// A failed fork/clone names its cause on the UART (rate-limited) with the
+// task-ID pool counts, and returns Linux's errno: -EAGAIN when the system-wide
+// task-ID pool refused (TaskIdCapacity), -ENOMEM for allocation failures.
+// glibc maps both to EAGAIN for pthread_create; Wine maps either to
+// STATUS_NO_MEMORY (Windows error 8), so the log is what tells them apart.
+static int64_t TaskBirthFailed(const Process* parent, bool thread, TaskBirthFailure why)
+{
+    static uint64_t failures = 0;
+    const uint64_t ordinal = __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
+    if (TaskBirthFailureLogged(ordinal)) {
+        const TaskIdStats ids = SchedulerTaskIdStats();
+        SerialPrintf("[clone-fail] #%lu %s reason=%s errno=%d pid=%u tgid=%u (%s) ids occupied=%u/%u "
+                     "live=%u kernel=%u terminated=%u unpublished=%u refused=%lu\n",
+                     (unsigned long)ordinal, thread ? "thread" : "fork", TaskBirthFailureName(why),
+                     -TaskBirthErrno(why), parent ? unsigned(parent->pid) : 0u,
+                     parent ? unsigned(parent->tgid) : 0u, parent ? parent->name : "?",
+                     ids.occupied, ids.capacity, ids.live, ids.liveKernel, ids.terminated,
+                     ids.unpublished, (unsigned long)ids.exhausted);
+    }
+    return TaskBirthErrno(why);
+}
+
 int64_t sys_fork(uint64_t, uint64_t, uint64_t,
                   uint64_t, uint64_t, uint64_t)
 {
     Process* parent = ProcessCurrent();
     if (!parent) return -ENOSYS;
 
+    TaskBirthFailure why = TaskBirthFailure::None;
     Process* child = ProcessFork(parent, parent->syscallUserRip,
                                  parent->syscallUserRsp,
-                                 parent->syscallUserRflags);
-    if (!child) return -ENOMEM;
+                                 parent->syscallUserRflags, false, &why);
+    if (!child) return TaskBirthFailed(parent, false, why);
     if (const int error = ProcessPidPrepareChild(child, parent, false)) {
         ProcessDiscardUnpublished(child);
         return error;
@@ -263,6 +286,7 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
         userRsp = newStack;
 
     Process* child;
+    TaskBirthFailure why = TaskBirthFailure::None;
 
     if (flags & CLONE_THREAD)
     {
@@ -271,15 +295,15 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
 #ifdef BROOK_IA32_ENTRY
         if (!(flags & CLONE_SETTLS)) tls = ReadMsr(0xC0000100U);
 #endif
-        child = ProcessCreateThread(parent, userRip, userRsp, userRflags, tls,(flags & CLONE_FS)!=0);
-        if (!child) return -ENOMEM;
+        child = ProcessCreateThread(parent, userRip, userRsp, userRflags, tls,(flags & CLONE_FS)!=0, &why);
+        if (!child) return TaskBirthFailed(parent, true, why);
 
     }
     else
     {
         // Fork: copy address space
-        child = ProcessFork(parent, userRip, userRsp, userRflags,(flags & CLONE_FS)!=0);
-        if (!child) return -ENOMEM;
+        child = ProcessFork(parent, userRip, userRsp, userRflags,(flags & CLONE_FS)!=0, &why);
+        if (!child) return TaskBirthFailed(parent, false, why);
     }
 #ifdef BROOK_IA32_ENTRY
     if (flags & CLONE_SETTLS) {

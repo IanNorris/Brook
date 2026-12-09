@@ -327,6 +327,12 @@ extern "C" int VfsAppend(brook::Vnode* vn,const void* buf,uint64_t len,uint64_t*
     auto* file=FakeFile(vn);if(!file)return -brook::EIO;
     *offset=file->size;return VfsWrite(vn,buf,len,offset);
 }
+// The writer-attributed entry points (c6a98f653) behave as the plain ones here.
+namespace brook {
+int VfsWriteFromProcess(Process*,Vnode* vn,const void* buf,uint64_t len,uint64_t* offset) { return VfsWrite(vn,buf,len,offset); }
+int VfsAppendFromProcess(Process*,Vnode* vn,const void* buf,uint64_t len,uint64_t* offset) { return VfsAppend(vn,buf,len,offset); }
+int SchedulerGetTaskAffinity(Process*,uint64_t& mask) { mask=1;return 0; }
+}
 extern "C" int VfsRead(brook::Vnode* vn,void* buf,uint64_t len,uint64_t* offset) {
     auto* file=FakeFile(vn);if(!file)return -brook::EIO;
     if(*offset>=file->size)return 0;

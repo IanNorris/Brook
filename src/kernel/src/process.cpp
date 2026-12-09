@@ -1296,13 +1296,14 @@ void ProcessDestroy(Process* proc)
 // The child's trampoline returns to user mode with RAX=0 (fork return value).
 
 Process* ProcessFork(Process* parent, uint64_t userRip,
-                     uint64_t userRsp, uint64_t userRflags,bool shareFs)
+                     uint64_t userRsp, uint64_t userRflags,bool shareFs,
+                     TaskBirthFailure* why)
 {
-    if (!parent || parent->isKernelThread) return nullptr;
+    if (!parent || parent->isKernelThread) { TaskBirthNote(why, TaskBirthFailure::Setup); return nullptr; }
     ProcessOperationGuard operation(parent);
 
     auto* child = AllocateTaskStruct();
-    if (!child) return nullptr;
+    if (!child) { TaskBirthNote(why, TaskBirthFailure::ProcessStruct); return nullptr; }
 
     // Copy entire parent process struct as a starting point
     // Exclude the concurrently replaceable filesystem-context pointer from
@@ -1355,12 +1356,14 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     child->crashInProgress = false;
     if (child->pid == 0)
     {
-        SerialPuts("FORK: PID allocation failed\n");
+        // sys_clone/sys_fork log this rate-limited with the pool counts.
+        TaskBirthNote(why, TaskBirthFailure::TaskId);
         FreeProcessStruct(child);
         return nullptr;
     }
 
     if(ProcessFsInherit(child,parent,shareFs)) {
+        TaskBirthNote(why, TaskBirthFailure::Setup);
         SchedulerFreePid(child->pid);FreeProcessStruct(child);return nullptr;
     }
 
@@ -1370,6 +1373,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     if (!child->fds)
     {
         SerialPuts("FORK: fd table allocation failed\n");
+        TaskBirthNote(why, TaskBirthFailure::Setup);
         SchedulerFreePid(child->pid);
         FreeProcessStruct(child);
         return nullptr;
@@ -1429,6 +1433,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     if (!kstackAddr)
     {
         SerialPuts("FORK: kernel stack allocation failed\n");
+        TaskBirthNote(why, TaskBirthFailure::KernelStack);
         kfree(child->fds);
         SchedulerFreePid(child->pid);
         FreeProcessStruct(child);
@@ -1442,6 +1447,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     if (!child->addressSpace)
     {
         SerialPuts("FORK: page table allocation failed\n");
+        TaskBirthNote(why, TaskBirthFailure::AddressSpace);
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
         kfree(child->fds);
         SchedulerFreePid(child->pid);
@@ -1454,6 +1460,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     if (!UserMappingClone(parent, parent->addressSpace, child->addressSpace, child->pid))
     {
         SerialPuts("FORK: address space copy failed\n");
+        TaskBirthNote(why, TaskBirthFailure::AddressSpace);
 
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
         kfree(child->fds);
@@ -1465,6 +1472,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     // Snapshot and retain under the source fd lock. Never reread mutable
     // parent slots after copying their handle into the child.
     if (!FdTableForkSnapshot(child->fds, parent->fds, ProcessFdLock(parent), FdRetainCopy, UnixLifePublished)) {
+        TaskBirthNote(why, TaskBirthFailure::Setup);
         ProcessCloseAllFds(child);
 
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
@@ -1519,13 +1527,14 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
 
 Process* ProcessCreateThread(Process* parent, uint64_t userRip,
                              uint64_t userRsp, uint64_t userRflags,
-                             uint64_t tlsBase,bool shareFs)
+                             uint64_t tlsBase,bool shareFs,
+                             TaskBirthFailure* why)
 {
-    if (!parent || parent->isKernelThread) return nullptr;
+    if (!parent || parent->isKernelThread) { TaskBirthNote(why, TaskBirthFailure::Setup); return nullptr; }
     ProcessOperationGuard credentialOperation(ProcessCurrent());
 
     auto* thread = AllocateTaskStruct();
-    if (!thread) return nullptr;
+    if (!thread) { TaskBirthNote(why, TaskBirthFailure::ProcessStruct); return nullptr; }
 
     // Copy parent process struct as starting point
     CopyParentProcess(thread,parent);
@@ -1546,11 +1555,13 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     thread->pid = parent->debugJobId ? SchedulerAllocDebugUserPid(parent->debugJobId) : SchedulerAllocUserPid();
     if (thread->pid == 0)
     {
+        TaskBirthNote(why, TaskBirthFailure::TaskId);
         FreeProcessStruct(thread);
         return nullptr;
     }
 
     if(ProcessFsInherit(thread,parent,shareFs)) {
+        TaskBirthNote(why, TaskBirthFailure::Setup);
         SchedulerFreePid(thread->pid);FreeProcessStruct(thread);return nullptr;
     }
 
@@ -1660,6 +1671,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     VirtualAddress kstackAddr = AllocateTaskStack(thread->pid);
     if (!kstackAddr)
     {
+        TaskBirthNote(why, TaskBirthFailure::KernelStack);
         SchedulerFreePid(thread->pid);
         FreeProcessStruct(thread);
         return nullptr;
@@ -1672,6 +1684,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     // assigning its owning AS reference. A failed clone may conservatively
     // leave the parent's ever-shared bit set; ordinary tasks are unaffected.
     if(!parent->addressSpace->pagingAdmission.Share()) {
+        TaskBirthNote(why, TaskBirthFailure::Setup);
         VmmFreeKernelStack(kstackAddr,KERNEL_STACK_PAGES);
         SchedulerFreePid(thread->pid);FreeProcessStruct(thread);return nullptr;
     }
