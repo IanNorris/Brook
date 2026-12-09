@@ -7657,6 +7657,9 @@ static void CompositorInitRtxPairingRuntime()
     };
     port.visible=[](void*,const RtxPairingNvLease& lease) { return NvGlassReadPairingPrompt(lease); };
     port.consent=[](void*,RtxPairingRaster& raster) { return RtxPairingRuntimePaintConsent(raster); };
+    port.frontState=[](void*,const RtxNeutralFrame (&marks)[2],uint32_t heads) {
+        return NvGlassNeutralFrontState(marks,heads);
+    };
     port.clock=ApicTickCount;
     port.note=[](void*,const char* event,uint64_t a,uint64_t b) {
         KLog("RTX_PAIRING %s a=%lu b=%lu",event,a,b);
@@ -7733,6 +7736,14 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     if(pairing && (g_rtxPairingDesktop->Orphaned() || client || fullscreenWindow || damage || fullscreenModifier ||
                    policyMarker || replacementGeneration ||
                    (g_rtxPairingDesktop->Cleaning() && !neutralTicket)))return -11;
+#endif
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    // An accepted neutral frame waits for LOADV on both heads before the
+    // protected attach (or cleanup) consumes it. An ordinary frame queued
+    // behind it would supersede it on the front; under constant redraw the
+    // attach then never sees it latched. Back off (EAGAIN) until the ticket
+    // is consumed, abandoned or ages out (RtxNeutralRefresh lifetime).
+    if(!neutralTicket && g_rtxNeutral.HoldsOrdinary(now))return -11;
 #endif
     if (client && now<__atomic_load_n(&g_nvCaptureNeedsCompositeUntil,__ATOMIC_ACQUIRE))return -95;
     const bool sibling=skipOutput!=NvGlassAnyOutput;

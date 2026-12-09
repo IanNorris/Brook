@@ -130,14 +130,57 @@ RtxPairingStartupProof RtxPairingRuntime::Proof() const
     return {display, privacy, service, heads};
 }
 
-bool RtxPairingRuntime::RequestTicket(uint64_t now)
+bool RtxPairingRuntime::RequestTicket(uint64_t now, bool keepDeadline)
 {
     uint64_t epoch = 0;
     if (desktop_.Protected() || !capture_.TryStamp(epoch) || now > ~uint64_t{0} - TicketLimitMs) return false;
     authority_ = {session_.service, epoch, false};
     ticket_ = neutral_.Begin(session_.owner, session_.display, session_.routes, authority_, now);
-    until_ = now + TicketLimitMs;
+    if (!keepDeadline) {
+        until_ = now + TicketLimitMs;
+        retickets_ = frontWaits_ = 0;
+        lastFronts_ = 0;
+    }
     return ticket_ != 0;
+}
+
+void RtxPairingRuntime::DropTicket()
+{
+    // An unconsumed ticket would hold ordinary presents and refuse the next
+    // request (refused_neutral_busy) until its lifetime ran out.
+    if (ticket_) (void)neutral_.Abandon(ticket_, authority_);
+}
+
+RtxPairingRuntime::AttachFailure RtxPairingRuntime::NoteAttach(AttachFailure failure, const char* what,
+                                                               uint64_t a, uint64_t b)
+{
+    lastAttach_ = failure;
+    if (what) Note(what, a, b);
+    return failure;
+}
+
+uint32_t RtxPairingRuntime::FrontState() const
+{
+    if (!port_.frontState) return 0xffffffffu;
+    const RtxNeutralFrame marks[2]{neutral_.Frame(0), neutral_.Frame(1)};
+    return port_.frontState(port_.context, marks, session_.routes.heads);
+}
+
+void RtxPairingRuntime::NoteWait(bool sampled, const RtxPairingRuntimeOutputs& outputs, uint64_t now) const
+{
+    // Self-explaining neutral wait: which Ready() sub-condition failed, what
+    // the renderer submitted and which heads accepted or latched it.
+    const auto why = neutral_.Why(ticket_, session_.owner, session_.display, session_.routes, authority_, now);
+    Note("wait_neutral_why_phase", uint64_t(why), neutral_.PhaseCode());
+    Note("wait_neutral_submits_rejected", neutral_.Submits(), neutral_.Rejected());
+    Note("wait_neutral_accepted_heads", neutral_.LastAccepted(), session_.routes.heads);
+    Note("wait_neutral_age_retickets", now - neutral_.Start(), retickets_);
+    Note("wait_sampled_checked", sampled, sampled && outputs.checked);
+    Note("wait_fronts_waits", lastFronts_ ? lastFronts_ : FrontState(), frontWaits_);
+    uint64_t stamp = 0;
+    const bool open = capture_.TryStamp(stamp);
+    Note("wait_capture_open_epoch", open, open ? stamp : capture_.Epoch());
+    Note("wait_capture_authority", authority_.captureEpoch, authority_.service);
 }
 
 bool RtxPairingRuntime::Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t now)
@@ -167,6 +210,7 @@ bool RtxPairingRuntime::Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t 
     confirmedAt_ = 0;
     attached_ = false;
     if (!RequestTicket(now)) {
+        Note("neutral_busy_phase_age", neutral_.PhaseCode(), now - neutral_.Start());
         Unpublish();
         step_ = Step::Idle;
         session_ = {};
@@ -231,41 +275,83 @@ bool RtxPairingRuntime::Fronts(const RtxNeutralFrame (&marks)[2], uint32_t heads
     }, &commit);
 }
 
-bool RtxPairingRuntime::Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t now)
+RtxPairingRuntime::AttachFailure RtxPairingRuntime::Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t now)
 {
+    using F = AttachFailure;
     RtxPairingDesktopLayout layout{};
     uint64_t epoch = 0;
     const auto failure = Layout(outputs, layout);
     if (failure != LayoutFailure::None) {
         NoteGeometry(outputs, failure);
-        return false;
+        return NoteAttach(F::Geometry, nullptr);
     }
-    if (desktop_.Protected() || !capture_.TryStamp(epoch) ||
-        epoch != authority_.captureEpoch || !port_.current(port_.context, session_.owner, session_.display))
-        return false;
+    // Every refusal below names the failed check and its values.
+    if (desktop_.Protected()) return NoteAttach(F::Protected, "attach_protected", ticket_);
+    if (!capture_.TryStamp(epoch))
+        return NoteAttach(F::CaptureBusy, "attach_capture_busy", capture_.Epoch(), authority_.captureEpoch);
+    if (epoch != authority_.captureEpoch)
+        return NoteAttach(F::CaptureEpoch, "attach_capture_epoch", epoch, authority_.captureEpoch);
+    if (!port_.current(port_.context, session_.owner, session_.display))
+        return NoteAttach(F::NotCurrent, "attach_not_current", session_.owner, session_.display);
     const auto proof = desktop_.PreAttachProof();
+    const auto mine = Proof();
+    if (!(proof == mine)) {
+        Note("attach_proof_service", proof.serviceGeneration, mine.serviceGeneration);
+        Note("attach_proof_display", proof.displayGeneration, mine.displayGeneration);
+        Note("attach_proof_privacy", proof.privacyGeneration, mine.privacyGeneration);
+        Note("attach_proof_heads", proof.heads, mine.heads);
+        return NoteAttach(F::ProofMismatch, "attach_proof_epoch", capture_.Epoch(), session_.privacy);
+    }
+    if (proof.serviceGeneration != authority_.service)
+        return NoteAttach(F::ServiceMismatch, "attach_service", proof.serviceGeneration, authority_.service);
     const auto routes = session_.routes;
-    if (!(proof == Proof()) || proof.serviceGeneration != authority_.service ||
-        !neutral_.Ready(ticket_, session_.owner, session_.display, routes, authority_, port_.clock()) ||
-        !desktop_.PrepareInert(layout, proof))
-        return false;
+    const uint64_t readyAt = port_.clock();
+    if (!neutral_.Ready(ticket_, session_.owner, session_.display, routes, authority_, readyAt)) {
+        const auto why = neutral_.Why(ticket_, session_.owner, session_.display, routes, authority_, readyAt);
+        return NoteAttach(F::NeutralNotReady, "attach_neutral_why", uint64_t(why), neutral_.PhaseCode());
+    }
+    // Ready means both heads accepted the neutral frame; LOADV may not have
+    // latched it yet on real vblank. Probe the exact fronts with a commit
+    // that never fires the attachment, so waiting stages nothing and leaves
+    // the ticket unspent (the inert fixture retried the same way).
+    {
+        const RtxNeutralFrame marks[2]{neutral_.Frame(0), neutral_.Frame(1)};
+        bool latched = false;
+        auto probe = [&latched] {
+            latched = true;
+            return false;
+        };
+        (void)Fronts(marks, routes.heads, probe);
+        if (!latched) {
+            lastFronts_ = FrontState();
+            ++frontWaits_;
+            return NoteAttach(F::FrontsNotLatched, nullptr);
+        }
+    }
+    if (!desktop_.PrepareInert(layout, proof))
+        return NoteAttach(F::Prepare, "attach_prepare", uint64_t(layout.stage), proof.heads);
     const bool code = layout.stage == RtxPairingStage::Code;
     // The code generation opens and is painted outside the presentation
     // lock. Until a head is sealed, any refusal below unwinds it.
     if (code && !desktop_.OpenCode(epoch)) {
         desktop_.AbortPrepared();
-        return false;
+        return NoteAttach(F::OpenCode, "attach_open_code", epoch, session_.privacy);
     }
     struct Check {
         const RtxPairingRuntime* self;
         uint64_t earliest, expiry;
     } check{this, 0, 0};
+    bool reached = false, captureMoved = false;
     const bool attached = neutral_.Consume(ticket_, session_.owner, session_.display, routes, authority_, port_.clock,
         [this](const RtxNeutralFrame (&marks)[2], uint32_t heads, auto& commit) {
             return Fronts(marks, heads, commit);
         },
         [&](uint64_t at, uint64_t expiry) {
-            if (code ? !capture_.Holds(session_.privacy, true) : !capture_.CanExport(epoch)) return false;
+            reached = true;
+            if (code ? !capture_.Holds(session_.privacy, true) : !capture_.CanExport(epoch)) {
+                captureMoved = true;
+                return false;
+            }
             check.earliest = at;
             check.expiry = expiry;
             return desktop_.CommitInert(proof, epoch, at, [](void* context) {
@@ -275,9 +361,21 @@ bool RtxPairingRuntime::Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t
                        c.self->port_.current(c.self->port_.context, c.self->session_.owner, c.self->session_.display);
             }, &check);
         });
-    if (!attached) desktop_.AbortPrepared();
     (void)now;
-    return attached;
+    if (attached) return NoteAttach(F::None, nullptr);
+    desktop_.AbortPrepared();
+    if (captureMoved) return NoteAttach(F::CaptureMoved, "attach_capture_moved", capture_.Epoch(), epoch);
+    if (reached) return NoteAttach(F::CommitRefused, "attach_commit_refused", uint64_t(layout.stage), epoch);
+    // The fronts changed between the probe and Consume (AUX busy, a flip),
+    // or the ticket aged out in between. An unspent ticket on the consent
+    // stage staged nothing that survives AbortPrepared.
+    const uint64_t at = port_.clock();
+    if (neutral_.Ready(ticket_, session_.owner, session_.display, routes, authority_, at)) {
+        lastFronts_ = FrontState();
+        return NoteAttach(F::FrontsRefused, "attach_fronts_refused", lastFronts_, uint64_t(layout.stage));
+    }
+    const auto why = neutral_.Why(ticket_, session_.owner, session_.display, routes, authority_, at);
+    return NoteAttach(F::TicketSpent, "attach_ticket_spent", uint64_t(why), at - readyAt);
 }
 
 bool RtxPairingRuntime::Service(uint64_t now)
@@ -302,6 +400,7 @@ bool RtxPairingRuntime::Service(uint64_t now)
     const bool obstructed = !current || moved;
     const auto end = [&](const char* what) {
         Note(what, session_.service, ticket_);
+        DropTicket();
         Unpublish();
         session_ = {};
         step_ = Step::Idle;
@@ -319,7 +418,9 @@ bool RtxPairingRuntime::Service(uint64_t now)
             return obstructed;
         }
         if (obstructed || now >= until_) {
+            if (!obstructed) NoteWait(sampled, outputs, now);
             Refuse(obstructed ? "refused_display_changed" : "refused_stale_or_unready", ticket_);
+            DropTicket();
             if (code) {
                 desktop_.AbortSession();
                 step_ = Step::Code;
@@ -330,12 +431,28 @@ bool RtxPairingRuntime::Service(uint64_t now)
         }
         // A busy AUX lock does not prove removal. Wait for the checked
         // routes or the ticket deadline.
-        if (!sampled || !outputs.checked ||
-            !neutral_.Ready(ticket_, session_.owner, session_.display, session_.routes, authority_, now))
+        if (!sampled || !outputs.checked) return false;
+        if (!neutral_.Ready(ticket_, session_.owner, session_.display, session_.routes, authority_, now)) {
+            // A ticket that aged out (its lifetime is shorter than this
+            // wait) or was abandoned gets a fresh one under the same deadline.
+            if (!neutral_.Ticket(session_.owner, session_.display, authority_, now) && !desktop_.Protected()) {
+                if (RequestTicket(now, true)) {
+                    ++retickets_;
+                    Note("neutral_reticket", ticket_, retickets_);
+                }
+            }
             return false;
-        if (Attach(outputs, now)) {
+        }
+        const auto failure = Attach(outputs, now);
+        const bool retry = failure == AttachFailure::FrontsNotLatched ||
+                           (!code && failure == AttachFailure::FrontsRefused);
+        if (failure == AttachFailure::None) {
             step_ = code ? Step::Code : Step::Consent;
             Note(code ? "code_protected" : "consent_protected", ticket_, session_.routes.heads);
+        } else if (retry && !desktop_.Protected()) {
+            // Accepted but not latched on both heads yet: wait for LOADV
+            // until the deadline. Logged once per ticket wait.
+            if (frontWaits_ == 1) Note("attach_wait_fronts", lastFronts_, ticket_);
         } else if (desktop_.Protected()) {
             // Fail closed: capture stays denied until clean retirement.
             Note("held_uncertain_attach", ticket_);
@@ -343,6 +460,7 @@ bool RtxPairingRuntime::Service(uint64_t now)
             step_ = Step::Code;
         } else {
             Refuse(code ? "refused_code_attach" : "refused_attach", ticket_);
+            DropTicket();
             if (code) {
                 desktop_.AbortSession();
                 step_ = Step::Code;

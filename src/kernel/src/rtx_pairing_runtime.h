@@ -68,6 +68,9 @@ struct RtxPairingRuntimePort {
     // Static consent pixels into an unsealed private raster.
     bool (*consent)(void*, RtxPairingRaster&) = nullptr;
     uint64_t (*clock)() = nullptr;
+    // Optional diagnostics: per-head neutral front state (NvGlassNeutralFrontState
+    // packing, head 0 in bits 0-3, head 1 in bits 4-7, bit 8 AUX busy).
+    uint32_t (*frontState)(void*, const RtxNeutralFrame (&)[2], uint32_t heads) = nullptr;
     // Optional local diagnostics. Never carries a code.
     void (*note)(void*, const char* event, uint64_t a, uint64_t b) = nullptr;
 };
@@ -104,6 +107,14 @@ public:
     static constexpr uint64_t RequestLimitMs = 5000;  // queued Settings request
     static constexpr uint64_t CodeReadyLimitMs = 15000; // Enter to code ready
 
+    // Why the last Attach() did not protect the panel. Logged as
+    // attach_<name> notes before refused_attach / refused_code_attach.
+    enum class AttachFailure : uint8_t {
+        None, Geometry, Protected, CaptureBusy, CaptureEpoch, NotCurrent, ProofMismatch, ServiceMismatch,
+        NeutralNotReady, FrontsNotLatched, Prepare, OpenCode, FrontsRefused, TicketSpent, CaptureMoved,
+        CommitRefused
+    };
+
     RtxPairingRuntime(RtxPairingCaptureFence& capture, RtxNeutralRefresh& neutral,
                       RtxPairingRuntimePort port, RtxPairingRuntimeWorker worker);
     RtxPairingRuntime(const RtxPairingRuntime&) = delete;
@@ -129,6 +140,8 @@ public:
     bool Busy() const { return step_ != Step::Idle || !desktop_.Drained(); }
     const char* LastRefusal() const { return refusal_; }
     uint8_t LastLayoutFailure() const { return lastLayoutFailure_; }
+    AttachFailure LastAttachFailure() const { return lastAttach_; }
+    uint32_t Retickets() const { return retickets_; }
 
 private:
     struct Session {
@@ -139,8 +152,14 @@ private:
 
     RtxPairingDesktopOps DesktopOps();
     bool Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t now);
-    bool RequestTicket(uint64_t now);
-    bool Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t now);
+    bool RequestTicket(uint64_t now, bool keepDeadline = false);
+    void DropTicket();
+    // FrontsNotLatched (and FrontsRefused on the consent stage) leave the
+    // ticket unspent and nothing staged: the caller may retry next pass.
+    AttachFailure Attach(const RtxPairingRuntimeOutputs& outputs, uint64_t now);
+    AttachFailure NoteAttach(AttachFailure failure, const char* what, uint64_t a = 0, uint64_t b = 0);
+    uint32_t FrontState() const;
+    void NoteWait(bool sampled, const RtxPairingRuntimeOutputs& outputs, uint64_t now) const;
     // Why a layout was refused, logged with the sampled values.
     enum class LayoutFailure : uint8_t { None, Primary, Head0, Head1, Panel };
     LayoutFailure Layout(const RtxPairingRuntimeOutputs& outputs, RtxPairingDesktopLayout& layout) const;
@@ -164,6 +183,8 @@ private:
     bool attached_ = false;
     const char* refusal_ = nullptr;
     uint8_t lastLayoutFailure_ = 0;
+    AttachFailure lastAttach_ = AttachFailure::None;
+    uint32_t retickets_ = 0, lastFronts_ = 0, frontWaits_ = 0;
     // Published for lock-free readers.
     uint64_t pubService_ = 0, pubDisplay_ = 0, pubPrivacy_ = 0, pubOwner_ = 0;
     uint32_t pubHeads_ = 0;

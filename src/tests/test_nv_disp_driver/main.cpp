@@ -1356,6 +1356,8 @@ static void TestNeutralRefresh() {
     const auto attach=[&](uint64_t,uint64_t) { ++attachments;return true; };
     assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{103}; },fronts,attach)); // still copying
     refresh.Complete(3,104);
+    assert(refresh.HoldsOrdinary(104) && refresh.Submits()==1 && refresh.LastAccepted()==3);
+    assert(left.NeutralFrontState(leftFrame,owner,true)==6); // armed, LOADV not latched yet
     assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{105}; },fronts,attach)); // arm alone
     ++g.c.loadvManual[0];
     assert(left.Poll()==FlipState::Idle);
@@ -1365,6 +1367,8 @@ static void TestNeutralRefresh() {
     auto wrongBo=leftFrame;
     ++wrongBo.source;
     assert(!left.NeutralOnFront(wrongBo,owner,true));
+    assert(left.NeutralFrontState(wrongBo,owner,true)==7 && left.NeutralFrontState(leftFrame,owner,true)==0);
+    assert(left.NeutralFrontState(leftFrame,owner,false)==1);
     assert(!refresh.Consume(token,owner,display+1,routes,authority,[] { return uint64_t{107}; },fronts,attach));
     assert(!refresh.Consume(token,owner,display,routes,authority,[] { return uint64_t{1600}; },fronts,attach));
     uint64_t slow=1599;
@@ -1382,6 +1386,30 @@ static void TestNeutralRefresh() {
     refresh.Complete(1,113);
     assert(!refresh.Consume(orphan,owner,display,routes,authority,[] { return uint64_t{114}; },fronts,attach));
     assert(attachments==1);
+    // A partial (slot busy) submission returns the ticket to Requested so the
+    // renderer can retry it; it never reaches AwaitLoadv by itself.
+    using Wait=brook::RtxNeutralRefresh::Wait;
+    assert(refresh.Rejected()==1 && refresh.LastAccepted()==1 && !refresh.HoldsOrdinary(114));
+    assert(refresh.Why(orphan,owner,display,routes,authority,114)==Wait::Requested);
+    assert(refresh.Request(owner,display,authority,114)==orphan && !refresh.Begin(owner,display,routes,authority,114));
+    assert(refresh.Submit(owner,display,orphan,source+1,routes,authority,true,115));
+    assert(refresh.Why(orphan,owner,display,routes,authority,115)==Wait::Copying);
+    refresh.Complete(3,116);
+    assert(refresh.Ready(orphan,owner,display,routes,authority,116) && refresh.HoldsOrdinary(116));
+    assert(refresh.Why(orphan,owner,display,routes,authority,116)==Wait::Ready);
+    assert(refresh.Why(orphan,owner,display,routes,authority,111+1500)==Wait::Expired);
+    assert(!refresh.HoldsOrdinary(111+1500));
+    // Only the ticket's own authority may abandon it; then a new one starts.
+    assert(!refresh.Abandon(orphan,{authority.service+1,authority.captureEpoch}));
+    assert(!refresh.Abandon(orphan+1,authority));
+    assert(refresh.Abandon(orphan,authority) && !refresh.HoldsOrdinary(117) && !refresh.Abandon(orphan,authority));
+    assert(refresh.Why(orphan,owner,display,routes,authority,117)==Wait::Idle);
+    const auto fresh=refresh.Begin(owner,display,routes,authority,118);
+    assert(fresh==orphan+1 && !refresh.Submits() && !refresh.Rejected());
+    // A refusal after the ticket's lifetime ends it.
+    assert(refresh.Submit(owner,display,fresh,source,routes,authority,true,119));
+    refresh.Complete(1,118+1500);
+    assert(refresh.Why(fresh,owner,display,routes,authority,118+1500)==Wait::Expired && !refresh.Request(owner,display,authority,119));
     right.InvalidatePolicyRoute();
     assert(!right.NeutralOnFront(rightFrame,owner,true));
     ++g.c.loadvManual[0];
