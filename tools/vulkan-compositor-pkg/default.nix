@@ -98,7 +98,7 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-snow-enable-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror brook_rain_tune.c -lm -o brook-rain-tune
     BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune set speed=2 glint=0.5
-    test "$(BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune get | grep -c -e '^speed=2$' -e '^glint=0.5$' -e '=1$')" = 14
+    test "$(BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune get | grep -c -e '^speed=2$' -e '^glint=0.5$' -e '=1$')" = 15
     BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune reset
     test ! -e rain-params.test
     $CC -std=c11 -O2 -Wall -Wextra -Werror glass_snow_tune_test.c -o brook-glass-snow-tune-test
