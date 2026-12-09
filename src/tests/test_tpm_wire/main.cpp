@@ -271,10 +271,67 @@ static void TestBoundedDeadlineAndFinalStep() {
     assert(diagnosticCommands == 1);
 }
 
+// Intel PTT clears tpmRegValidSts briefly while it processes the previous
+// transaction's relinquish. The claim must wait for it, never fail outright.
+static void TestRegisterValidSettling() {
+    {
+        using namespace brook::tpm::crb;
+        uint32_t regs[0x50 / 4]{};
+        unsigned invalidReads = 3, writes = 0;
+        bool requested = false;
+        const auto read = [&](uint32_t offset) {
+            if (offset == LocalState && invalidReads) { --invalidReads; return uint32_t{0x01}; }
+            return regs[offset / 4];
+        };
+        const auto bounded = [](auto predicate) {
+            for (unsigned i = 0; i < 16; ++i) if (predicate()) return true;
+            return false;
+        };
+        regs[LocalState / 4] = 0x81; // Relinquished: valid, established, unassigned.
+        const auto claim = [&] {
+            return ClaimLocalityZero(read, [&](uint32_t offset, uint32_t value) {
+                    assert(offset == LocalControl && value == RequestAccess);
+                    ++writes;
+                    regs[LocalState / 4] = 0x83;
+                    regs[LocalStatus / 4] = Granted;
+                }, [] { return true; }, bounded, requested);
+        };
+        assert(claim() == TpmResult::Success && requested && writes == 1 && !invalidReads);
+        regs[LocalState / 4] = 0x81;
+        invalidReads = 100; // Never settles: a bounded Timeout before any request.
+        assert(claim() == TpmResult::Timeout && !requested && writes == 1);
+    }
+    {
+        using namespace brook::tpm::fifo;
+        uint8_t access = 0x81;
+        unsigned invalidReads = 2, writes = 0;
+        bool requested = false;
+        const auto claim = [&] {
+            return ClaimLocalityZero([&](uint32_t) -> uint8_t {
+                    if (invalidReads) { --invalidReads; return 0x01; }
+                    return access;
+                }, [](uint32_t) { return Tpm20StatusFamily | Ready; },
+                [&](uint32_t offset, uint8_t value) {
+                    assert(offset == Access && value == Use);
+                    ++writes;
+                    access = AccessValid | Active;
+                }, [] { return true; }, [](auto predicate) {
+                    for (unsigned i = 0; i < 16; ++i) if (predicate()) return true;
+                    return false;
+                }, requested);
+        };
+        assert(claim() == TpmResult::Success && requested && writes == 1);
+        access = 0x81;
+        invalidReads = 100;
+        assert(claim() == TpmResult::Timeout && !requested && writes == 1);
+    }
+}
+
 int main() {
     TestShutdownLog();
     TestCrbFirmwareLocality();
     TestFifoFirmwareLocality();
+    TestRegisterValidSettling();
     TestCrbHandshakes();
     TestBoundedDeadlineAndFinalStep();
     uint8_t shutdown[ShutdownBytes]{};

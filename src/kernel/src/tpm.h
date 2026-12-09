@@ -47,6 +47,9 @@ struct TpmShutdownResult {
 void TpmDiscover();
 void TpmReplayBootDiscovery(const char* boot);
 TpmInfo TpmReadInfo();
+// Read the info (GetCapability only) and print one klog line: the per-boot
+// lockout-counter sample. "reason" names the caller (boot, console).
+void TpmLogInfo(const char* reason);
 TpmShutdownResult TpmShutdownClear();
 TpmTransport TpmDiscoveredTransport();
 const char* TpmResultName(TpmResult result);

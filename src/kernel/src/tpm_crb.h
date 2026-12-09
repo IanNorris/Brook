@@ -27,8 +27,20 @@ bool QuiescentControl(Read read, uint32_t status) {
 template<class Read, class Write, class Before, class Wait>
 TpmResult ClaimLocalityZero(Read read, Write write, Before before, Wait wait, bool& requested) {
     requested = false;
-    const uint32_t state = read(LocalState);
-    if (state == InvalidRead || !(state & LocalValid)) return TpmResult::InterfaceError;
+    uint32_t state = read(LocalState);
+    if (state == InvalidRead) return TpmResult::InterfaceError;
+    if (!(state & LocalValid)) {
+        // PTP 6.5.3.2: the other LocalState bits are meaningful only while
+        // tpmRegValidSts is set. Intel PTT clears it briefly while it
+        // processes the previous transaction's relinquish, so a command that
+        // follows another one closely sees it clear. Wait (bounded) for it.
+        if (!wait([&] {
+                const uint32_t current = read(LocalState);
+                return current != InvalidRead && (current & LocalValid);
+            })) return TpmResult::Timeout;
+        state = read(LocalState);
+        if (state == InvalidRead || !(state & LocalValid)) return TpmResult::InterfaceError;
+    }
     if (state & LocalAssigned) {
         if (!LocalityZeroGranted(read)) return TpmResult::Busy;
         // Firmware can retain locality zero in Idle, Ready/Reception, or

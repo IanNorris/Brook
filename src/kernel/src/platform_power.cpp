@@ -161,7 +161,7 @@ extern "C" void PlatformPowerExtendResetWatchdog(uint32_t ms){
 }
 namespace {
 #if !defined(BROOK_HOST_TEST)
-void RunOrderlyTpm() {
+void RunOrderlyTpm(bool record) {
     if(!orderlyTpmEnabled) {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=disabled\n");
         return;
@@ -182,21 +182,28 @@ void RunOrderlyTpm() {
     } else {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=%s\n",status);
     }
-    TpmShutdownLog record{};
-    record.timestamp = RtcNow();
-    record.transport = TpmDiscoveredTransport();
-    record.attempt = result;
-    LastLogCopyBootId(record.bootId);
-    const int logged = BootStickRecordTpmShutdown(record);
-    KPrintf("tpm: final shutdown log boot=%s verified=%u error=%d\n", record.bootId, logged == 0, logged);
+    if(!record) {
+        // After a failed final sync the storage path is suspect; never let
+        // the diagnostic record hold up the reset.
+        KPrintf("tpm: final shutdown log skipped after failed sync\n");
+        return;
+    }
+    TpmShutdownLog entry{};
+    entry.timestamp = RtcNow();
+    entry.transport = TpmDiscoveredTransport();
+    entry.attempt = result;
+    LastLogCopyBootId(entry.bootId);
+    const int logged = BootStickRecordTpmShutdown(entry);
+    KPrintf("tpm: final shutdown log boot=%s verified=%u error=%d\n", entry.bootId, logged == 0, logged);
 }
 #endif
-void FinishOrderlyTpm() {
+void FinishOrderlyTpm(bool record=true) {
+    (void)record;
 #if !defined(BROOK_HOST_TEST)
     // A returned firmware write can leave the kernel available, but a TPM
     // shutdown cannot be repeated until the next firmware Startup.
     if(__atomic_exchange_n(&orderlyTpmFinished,true,__ATOMIC_ACQ_REL))return;
-    RunOrderlyTpm();
+    RunOrderlyTpm(record);
     // The UART's normal BSP timer owns deferred output. Let it transmit
     // this result before the impending reset, without starting a second
     // writer or waiting indefinitely for an absent UART or backlog.
@@ -209,14 +216,14 @@ void FinishOrderlyTpm() {
     }
 #endif
 }
-bool IssuePower(bool restart,bool forceWarm,bool orderly) {
+bool IssuePower(bool restart,bool forceWarm,bool orderly,bool tpmRecord=true) {
     const bool available=restart?(plan.CanReset() || (forceWarm && plan.CanForceEfiRestart())):plan.CanPowerOff();
     if (orderly && available) {
         // The caller already checked data and filesystem completion. Keep
         // the transport alive for the diagnostic ESP record and arm the
         // reset watchdog only once that final checked I/O has returned.
         __atomic_store_n(&resetDeadline, 0, __ATOMIC_RELEASE);
-        FinishOrderlyTpm();
+        FinishOrderlyTpm(tpmRecord);
     }
     if(available) {
         // A reset with active xHCI/NIC bus masters can hang firmware POST.
@@ -248,6 +255,12 @@ bool PlatformPowerIssue(bool restart,bool forceWarm) {
 }
 bool PlatformPowerIssueOrderly(bool restart) {
     return IssuePower(restart,false,true);
+}
+// The user forced a restart or power-off after a failed checked sync. Data
+// that could not be written is already lost, but the TPM still needs its
+// orderly Shutdown(CLEAR): skipping it costs a dictionary-attack count.
+bool PlatformPowerIssueForcedAfterFailedSync(bool restart) {
+    return IssuePower(restart,restart,true,false);
 }
 void PlatformPowerPrepareManualOff() {
     if(!plan.CanPowerOff())FinishOrderlyTpm();

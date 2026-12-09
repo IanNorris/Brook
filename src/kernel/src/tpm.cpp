@@ -132,7 +132,8 @@ TpmCrbSnapshot SnapshotCrb() {
 // interface have been admitted. Preserve one shutdown sample even if info
 // queries exhausted the boot's diagnostic allowance.
 void ReportControlFailure(const char* phase, TpmResult result, bool finalCommand) {
-    if (result != TpmResult::Busy && result != TpmResult::Timeout) return;
+    if (result != TpmResult::Busy && result != TpmResult::Timeout &&
+        result != TpmResult::InterfaceError) return;
     static unsigned reports;
     if (!finalCommand && reports >= 8) return;
     if (!finalCommand) ++reports;
@@ -144,8 +145,11 @@ void ReportControlFailure(const char* phase, TpmResult result, bool finalCommand
 
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                    uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
-    if ((Read32(Interface) & 0xf) != 1) return TpmResult::InterfaceError;
     const bool finalCommand = count == tpm::ShutdownBytes;
+    if ((Read32(Interface) & 0xf) != 1) {
+        ReportControlFailure("interface", TpmResult::InterfaceError, finalCommand);
+        return TpmResult::InterfaceError;
+    }
     bool requested = false;
     const auto claim = ClaimLocalityZero(Read32, Write32, [&] { return budget.Before(acquireDeadline); },
         [&](auto predicate) { return Wait(budget, acquireDeadline, predicate); }, requested);
@@ -179,6 +183,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
     } else {
         result = TpmResult::InterfaceError;
         prepared = true;
+        phase = "pre-command";
         if (!LocalityZeroGranted(Read32) || Read32(Status) != 0 ||
             Read32(Start) != 0 || Read32(Request) != 0 ||
             !tpm::crb::ClearStaleCancel(Read32, Write32)) {
@@ -191,6 +196,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                 result = TpmResult::Timeout;
                 g_uncertain = true;
             } else if (Read32(Status) & Fatal) {
+                phase = "fatal";
                 g_uncertain = true;
             } else {
                 for (uint32_t i = 0; i < tpm::HeaderBytes; ++i) response[i] = Read8(out + i);
@@ -307,7 +313,16 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
 TpmResult Command(const uint8_t* command, uint32_t count, PollBudget& budget, uint64_t deadline,
                   uint32_t& tpmRc, uint32_t& value) {
     if (!tpm::AllowedCommand(command, count)) return TpmResult::InterfaceError;
-    if (g_uncertain) return TpmResult::InterfaceError;
+    if (g_uncertain) {
+        // Sticky after an unfinished transaction. Say so once per boot, and
+        // again for the final Shutdown, so a refused command is never silent.
+        static bool reported;
+        if (!reported || count == tpm::ShutdownBytes)
+            KPrintf("tpm: command 0x%x refused: an earlier transaction left the interface uncertain\n",
+                    tpm::GetBe(command + 6, 4));
+        reported = true;
+        return TpmResult::InterfaceError;
+    }
     if (!budget.Before(deadline)) return TpmResult::Timeout;
     const uint64_t localityDeadline = budget.ForPhase(deadline, tpm::LocalityBudgetNs);
     uint8_t response[tpm::PropertyBytes]{};
@@ -403,6 +418,9 @@ void TpmReplayBootDiscovery(const char* boot) {
     if (snapshot.valid)
         KPrintf("tpm: initial CRB boot=%s LocalState=0x%x LocalStatus=0x%x Status=0x%x Start=0x%x Request=0x%x\n",
                 boot, snapshot.localState, snapshot.localStatus, snapshot.status, snapshot.start, snapshot.request);
+    // One GetCapability sample per boot, so the lockout counter is in the
+    // persisted log without an operator query.
+    if (g_info.result == TpmResult::Success) TpmLogInfo("boot");
 }
 
 TpmInfo TpmReadInfo() {
@@ -445,6 +463,18 @@ TpmInfo TpmReadInfo() {
         break;
     }
     return out;
+}
+
+void TpmLogInfo(const char* reason) {
+    const auto info = TpmReadInfo();
+    const auto value = [](const TpmProperty& property) -> long {
+        return property.valid ? long(property.value) : -1;
+    };
+    KPrintf("tpm: info reason=%s result=%s rc=0x%x manufacturer=0x%lx lockoutCounter=%ld maxAuthFail=%ld "
+            "lockoutInterval=%ld lockoutRecovery=%ld permanent=0x%lx startupClear=0x%lx\n",
+            reason, TpmResultName(info.result), info.tpmRc, value(info.manufacturer), value(info.lockoutCounter),
+            value(info.maxAuthFail), value(info.lockoutInterval), value(info.lockoutRecovery),
+            value(info.permanent), value(info.startupClear));
 }
 
 TpmShutdownResult TpmShutdownClear() {

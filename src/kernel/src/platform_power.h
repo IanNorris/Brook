@@ -89,6 +89,9 @@ const PlatformPowerPlan& PlatformPowerGetPlan();
 bool PlatformPowerIssue(bool restart, bool forceWarm = false);
 // These entry points require checked, irreversible storage completion.
 bool PlatformPowerIssueOrderly(bool restart);
+// Forced restart/power-off after a failed checked sync: still sends the TPM
+// orderly Shutdown(CLEAR), but writes no diagnostic record to storage.
+bool PlatformPowerIssueForcedAfterFailedSync(bool restart);
 void PlatformPowerPrepareManualOff();
 inline bool PlatformPowerReserveTpmWatchdog(volatile uint64_t& armed, uint64_t now) {
     // Two seconds for the TPM transport plus time for the final diagnostic

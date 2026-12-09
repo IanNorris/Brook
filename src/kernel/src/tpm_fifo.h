@@ -17,8 +17,17 @@ template<class Read8, class Read32, class Write8, class Before, class Wait>
 TpmResult ClaimLocalityZero(Read8 read8, Read32 read32, Write8 write8,
                             Before before, Wait wait, bool& requested) {
     requested = false;
-    const uint8_t access = read8(Access);
-    if (access == 0xff || !(access & AccessValid)) return TpmResult::InterfaceError;
+    uint8_t access = read8(Access);
+    if (access == 0xff) return TpmResult::InterfaceError;
+    if (!(access & AccessValid)) {
+        // tpmRegValidSts can be clear while the previous relinquish completes.
+        if (!wait([&] {
+                const uint8_t current = read8(Access);
+                return current != 0xff && (current & AccessValid);
+            })) return TpmResult::Timeout;
+        access = read8(Access);
+        if (access == 0xff || !(access & AccessValid)) return TpmResult::InterfaceError;
+    }
     if (access & (Seized | Pending | Use)) return TpmResult::Busy;
     if (access & Active) {
         // EFI's last command must have drained the response and left an

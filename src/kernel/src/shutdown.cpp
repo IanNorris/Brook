@@ -663,7 +663,7 @@ void Worker(void*) {
             KLog(op.forcedReset?"shutdown: forced restart after failed shutdown":
                                 "shutdown: forced power off after failed shutdown");
             SchedulerSleepMs(500);
-            if(PlatformPowerIssue(op.forcedReset, op.forcedReset))SchedulerSleepMs(1000);
+            if(PlatformPowerIssueForcedAfterFailedSync(op.forcedReset))SchedulerSleepMs(1000);
             SetPhase(selected,Phase::Failed,-5);
         }else if(op.phase==Phase::Ready&&(op.automatic||op.commit)&&(op.restart?powerRestart:powerOff)) {
             SetPhase(selected,Phase::Committing);

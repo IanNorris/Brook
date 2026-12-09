@@ -52,6 +52,7 @@
 #include "desktop_gpu_environment.h"
 #include "desktop_steam_environment.h"
 #include "boot_features.h"
+#include "tpm.h"
 #include "gpu_presentation_policy.h"
 #include "intel_bdw_scanout.h"
 
@@ -1491,6 +1492,9 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
         KPrintf("All processes finished.\n");
         return 0;
     }
+
+    // TPM GetCapability sample (lockout counter); never any other TPM command.
+    if(StrEq(cmd,"tpminfo")) {TpmLogInfo("console");return 0;}
 
     // Cooperative desktop lifecycle; never discard unsaved application work.
     if(StrEq(cmd,"shutdown")||StrEq(cmd,"halt")||StrEq(cmd,"reboot")) {
