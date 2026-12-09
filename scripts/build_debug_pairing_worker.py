@@ -12,7 +12,8 @@ WORDS_SHA256 = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda
 SOURCES = ("tools/debug_pairing_worker.cpp", "tools/debug_pairing_crypto.cpp",
            "tools/debug_pairing_worker_entropy.cpp", "tools/debug_pairing_session.cpp",
            "tools/debug_pairing_controller.cpp", "tools/debug_pairing_transport.cpp",
-           "tools/debug_pairing_store.cpp", "src/kernel/src/base45.cpp")
+           "tools/debug_pairing_store.cpp", "tools/rtx_pairing_recovery.cpp",
+           "src/kernel/src/base45.cpp")
 
 
 def main():

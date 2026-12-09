@@ -11,6 +11,8 @@ namespace {
 
 constexpr char StateFile[] = "state";
 constexpr char PendingFile[] = "state.new";
+constexpr char RtxStateFile[] = "rtx-state";
+constexpr char RtxPendingFile[] = "rtx-state.new";
 
 class Descriptor {
     int fd_;
@@ -24,8 +26,8 @@ public:
     int Release() { const int fd = fd_; fd_ = -1; return fd; }
 };
 
-struct RecordBytes {
-    uint8_t raw[StoreStateBytes]{};
+template<size_t N> struct RecordBytes {
+    uint8_t raw[N]{};
 
     ~RecordBytes() {
         volatile uint8_t* bytes = raw;
@@ -94,13 +96,61 @@ bool ExactRead(int fd, uint8_t* bytes, size_t count)
     return end == 0;
 }
 
-int RemoveStalePending(int directory, const struct stat& dir, uid_t owner, gid_t group)
+int RemoveStalePending(int directory, const char* pending, const struct stat& dir, uid_t owner, gid_t group)
 {
     struct stat stale{};
-    if (fstatat(directory, PendingFile, &stale, AT_SYMLINK_NOFOLLOW) < 0)
+    if (fstatat(directory, pending, &stale, AT_SYMLINK_NOFOLLOW) < 0)
         return errno == ENOENT ? 0 : -errno;
     if (!FileValid(stale, dir, owner, group)) return -EPERM;
-    return unlinkat(directory, PendingFile, 0) < 0 ? -errno : 0;
+    return unlinkat(directory, pending, 0) < 0 ? -errno : 0;
+}
+
+template<size_t N>
+PolicyRead ReadStoreImage(int directory,const char* name,uint8_t (&bytes)[N],uid_t owner,gid_t group)
+{
+    struct stat dir{}, entry{};
+    if (fstat(directory, &dir) < 0 || !DirectoryValid(dir, owner, group, true))
+        return PolicyRead::Invalid;
+    Descriptor file(openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (file.Get() < 0) return errno == ENOENT ? PolicyRead::Missing : PolicyRead::Invalid;
+    if (fstat(file.Get(), &entry) < 0 || !FileValid(entry, dir, owner, group) ||
+        entry.st_size != ssize_t(N)) return PolicyRead::Invalid;
+    return ExactRead(file.Get(),bytes,sizeof(bytes))?PolicyRead::Valid:PolicyRead::Invalid;
+}
+
+template<size_t N>
+int WriteStoreImage(int directory,const char* name,const char* pending,const uint8_t (&bytes)[N],
+                    uid_t owner, gid_t group)
+{
+    struct stat dir{}, entry{};
+    if (fstat(directory, &dir) < 0) return -errno;
+    if (!DirectoryValid(dir, owner, group, true)) return -EPERM;
+    if (const int error = RemoveStalePending(directory, pending, dir, owner, group)) return error;
+    Descriptor file(openat(directory, pending, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (file.Get() < 0) return -errno;
+
+    // One trusted worker serializes operations. No record is acknowledged
+    // before the new inode and its final name are synced and read back.
+    int error = 0;
+    if (fstat(file.Get(), &entry) < 0) error = -errno;
+    else if (!FileValid(entry, dir, owner, group)) error = -EPERM;
+    else error = ExactWrite(file.Get(), bytes, sizeof(bytes));
+    if (!error && fsync(file.Get()) < 0) error = -errno;
+    if (!error && renameat(directory, pending, directory, name) < 0) error = -errno;
+    if (error) {
+        (void)unlinkat(directory, pending, 0);
+        return error;
+    }
+    if (fsync(directory) < 0) return -errno;
+
+    RecordBytes<N> observed;
+    Descriptor readback(openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    struct stat committed{};
+    if (readback.Get() < 0 || fstat(readback.Get(), &committed) < 0 ||
+        !FileValid(committed, dir, owner, group) || committed.st_ino != entry.st_ino ||
+        !ExactRead(readback.Get(), observed.raw, sizeof(observed.raw)) ||
+        !BrookUpdateEqual(observed.raw, bytes, sizeof(bytes))) return -EIO;
+    return 0;
 }
 
 } // namespace
@@ -119,53 +169,28 @@ int OpenPairingStore(int checkedRoot, bool create, uid_t owner, gid_t group)
 
 PolicyRead ReadPairingStore(int directory, StoreState& record, uid_t owner, gid_t group)
 {
-    record = {};
-    struct stat dir{}, entry{};
-    if (fstat(directory, &dir) < 0 || !DirectoryValid(dir, owner, group, true))
-        return PolicyRead::Invalid;
-    Descriptor file(openat(directory, StateFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-    if (file.Get() < 0) return errno == ENOENT ? PolicyRead::Missing : PolicyRead::Invalid;
-    if (fstat(file.Get(), &entry) < 0 || !FileValid(entry, dir, owner, group) ||
-        entry.st_size != StoreStateBytes) return PolicyRead::Invalid;
-    RecordBytes bytes;
-    if (!ExactRead(file.Get(), bytes.raw, sizeof(bytes.raw)) || !DecodeStoreState(bytes.raw, record))
-        return PolicyRead::Invalid;
-    return PolicyRead::Valid;
+    record={};
+    RecordBytes<StoreStateBytes> bytes;
+    const auto read=ReadStoreImage(directory,StateFile,bytes.raw,owner,group);
+    if(read!=PolicyRead::Valid)return read;
+    return DecodeStoreState(bytes.raw,record)?PolicyRead::Valid:PolicyRead::Invalid;
 }
 
 int WritePairingStore(int directory, const StoreState& record, uid_t owner, gid_t group)
 {
-    struct stat dir{}, entry{};
-    RecordBytes bytes;
-    if (!EncodeStoreState(bytes.raw, record)) return -EINVAL;
-    if (fstat(directory, &dir) < 0) return -errno;
-    if (!DirectoryValid(dir, owner, group, true)) return -EPERM;
-    if (const int error = RemoveStalePending(directory, dir, owner, group)) return error;
-    Descriptor file(openat(directory, PendingFile, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (file.Get() < 0) return -errno;
+    RecordBytes<StoreStateBytes> bytes;
+    if(!EncodeStoreState(bytes.raw,record))return -EINVAL;
+    return WriteStoreImage(directory,StateFile,PendingFile,bytes.raw,owner,group);
+}
 
-    // One trusted worker serializes operations. No record is acknowledged
-    // before the new inode and its final name are synced and read back.
-    int error = 0;
-    if (fstat(file.Get(), &entry) < 0) error = -errno;
-    else if (!FileValid(entry, dir, owner, group)) error = -EPERM;
-    else error = ExactWrite(file.Get(), bytes.raw, sizeof(bytes.raw));
-    if (!error && fsync(file.Get()) < 0) error = -errno;
-    if (!error && renameat(directory, PendingFile, directory, StateFile) < 0) error = -errno;
-    if (error) {
-        (void)unlinkat(directory, PendingFile, 0);
-        return error;
-    }
-    if (fsync(directory) < 0) return -errno;
+PolicyRead ReadRtxRecoveryImage(int directory,RtxRecoveryImage& image,uid_t owner,gid_t group)
+{
+    return ReadStoreImage(directory,RtxStateFile,image,owner,group);
+}
 
-    RecordBytes observed;
-    Descriptor readback(openat(directory, StateFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-    struct stat committed{};
-    if (readback.Get() < 0 || fstat(readback.Get(), &committed) < 0 ||
-        !FileValid(committed, dir, owner, group) || committed.st_ino != entry.st_ino ||
-        !ExactRead(readback.Get(), observed.raw, sizeof(observed.raw)) ||
-        !BrookUpdateEqual(observed.raw, bytes.raw, sizeof(bytes.raw))) return -EIO;
-    return 0;
+int WriteRtxRecoveryImage(int directory,const RtxRecoveryImage& image,uid_t owner,gid_t group)
+{
+    return WriteStoreImage(directory,RtxStateFile,RtxPendingFile,image,owner,group);
 }
 
 } // namespace brook::debug_pairing
