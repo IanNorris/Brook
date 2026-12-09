@@ -7,6 +7,7 @@
 #include "chrome_style.h"
 #include "compositor.h"
 #include "klog.h"
+#include "monocypher.h"
 #include "net.h"
 #include "pipe.h"
 #include "rtx_pairing_worker_syscall.h"
@@ -128,6 +129,20 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
         const bool drained = RtxPairingWorkerServiceDrained(w.service, Incarnation(w), ServiceGeneration(w));
         w.drainedPasses = drained ? w.drainedPasses + 1 : 0;
         return w.drainedPasses >= 2;
+    };
+    ops.dormant = [](void* self, uint64_t) {
+        auto& w = *static_cast<KernelWorker*>(self);
+        BrookPairingWorkerRecovery identity{};
+        const bool dormant = w.attachment.actions && RtxPairingRuntimeRecoveryIdentity(identity);
+        crypto_wipe(&identity, sizeof(identity));
+        return dormant;
+    };
+    ops.revoke = [](void* self, uint64_t) {
+        auto& w = *static_cast<KernelWorker*>(self);
+        if (!w.attachment.actions || w.released) return false;
+        const bool sent = RtxPairingRequestDisable();
+        KLog("RTX_PAIRING dormant_record_revoke sent=%d incarnation=%lu", sent ? 1 : 0, Incarnation(w));
+        return sent;
     };
     ops.stop = [](void* self, uint64_t) {
         auto& w = *static_cast<KernelWorker*>(self);
