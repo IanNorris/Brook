@@ -55,6 +55,7 @@ public:
         start_=now;
         ++next_;
         source_=0;
+        submits_=rejected_=lastAccepted_=0;
         phase_=Phase::Requested;
         return next_;
     }
@@ -76,6 +77,7 @@ public:
             return false;
         source_=source;
         phase_=Phase::Copying;
+        ++submits_;
         return true;
     }
 
@@ -86,11 +88,64 @@ public:
                 authority_.cleanup?authority_.captureEpoch:0};
     }
 
+    // A submission refused on any head (slot busy, backpressure, a partial
+    // present) returns the ticket to Requested while it is in time, so the
+    // renderer can retry the same ticket. Only a full both-head acceptance
+    // reaches AwaitLoadv; Consume still proves the exact marks on every
+    // scanout front, so a retry with a new source cannot borrow an older one.
     void Complete(uint32_t accepted,uint64_t now)
     {
-        if(phase_==Phase::Copying)
-            phase_=accepted==routes_.heads && InTime(now)?Phase::AwaitLoadv:Phase::None;
+        if(phase_!=Phase::Copying)return;
+        lastAccepted_=accepted;
+        if(accepted==routes_.heads && InTime(now)) {
+            phase_=Phase::AwaitLoadv;
+            return;
+        }
+        ++rejected_;
+        source_=0;
+        phase_=InTime(now)?Phase::Requested:Phase::None;
     }
+
+    // An accepted neutral frame is queued but not yet proven on both fronts.
+    // Ordinary desktop presents must wait so they cannot supersede it before
+    // the consumer sees it latched; bounded by the ticket lifetime.
+    bool HoldsOrdinary(uint64_t now) const { return phase_==Phase::AwaitLoadv && InTime(now); }
+
+    // The ticket's own consumer gives it up without consuming it (a refused
+    // or closed session). Never touches a different ticket or authority.
+    bool Abandon(uint64_t token,RtxNeutralAuthority authority)
+    {
+        if(!token || token!=next_ || phase_==Phase::None || !(authority==authority_))return false;
+        phase_=Phase::None;
+        source_=0;
+        return true;
+    }
+
+    // Diagnostics only: why Ready() is false for this ticket now.
+    enum class Wait : uint8_t {
+        Ready, Idle, Requested, Copying, Token, Owner, Expired, Routes, Authority
+    };
+    Wait Why(uint64_t token,uint64_t owner,uint64_t display,RtxNeutralRoutes routes,
+             RtxNeutralAuthority authority,uint64_t now) const
+    {
+        if(token!=next_ || !token)return Wait::Token;
+        if(owner!=owner_ || display!=display_)return Wait::Owner;
+        if(!InTime(now))return Wait::Expired;
+        if(!(routes==routes_))return Wait::Routes;
+        if(!(authority==authority_))return Wait::Authority;
+        switch(phase_) {
+        case Phase::None: return Wait::Idle;
+        case Phase::Requested: return Wait::Requested;
+        case Phase::Copying: return Wait::Copying;
+        case Phase::AwaitLoadv: break;
+        }
+        return Wait::Ready;
+    }
+    uint8_t PhaseCode() const { return uint8_t(phase_); }
+    uint32_t Submits() const { return submits_; }
+    uint32_t Rejected() const { return rejected_; }
+    uint32_t LastAccepted() const { return lastAccepted_; }
+    uint64_t Start() const { return start_; }
 
     bool Ready(uint64_t token,uint64_t owner,uint64_t display,RtxNeutralRoutes routes,
                RtxNeutralAuthority authority,uint64_t now) const
@@ -130,6 +185,7 @@ private:
     RtxNeutralRoutes routes_{};
     RtxNeutralAuthority authority_{};
     uint64_t next_=0, owner_=0, display_=0, source_=0, start_=0;
+    uint32_t submits_=0, rejected_=0, lastAccepted_=0;
 };
 
 } // namespace brook

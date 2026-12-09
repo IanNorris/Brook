@@ -85,6 +85,10 @@ using NvGlassNeutralCommit=bool(*)(void*);
 bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
                              NvGlassNeutralCommit commit,void* context,RtxPairingNvLease* const* cleanup=nullptr);
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease);
+// Diagnostics only: per-head neutral front state, head 0 in bits 0-3 and
+// head 1 in bits 4-7 (NvFlipper::NeutralFront codes); 0xF = head not
+// requested; bit 8 = AUX lock busy (nothing sampled).
+uint32_t NvGlassNeutralFrontState(const RtxNeutralFrame (&frames)[2],uint32_t heads);
 #endif
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,

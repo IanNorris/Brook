@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 
 namespace {
 constexpr uint64_t PageBytes = 4096;
@@ -112,6 +113,15 @@ struct Env {
     uint32_t tick = 1;
     uint64_t presented[2]{};
     char lastNote[48]{};
+    std::string notes;            // every note, "event a b;"
+    // Hardware-like renderer behaviour (all off by default):
+    unsigned latchDelay = 0;      // frames until LOADV latches a queued neutral frame
+    unsigned latchIn[2]{};
+    unsigned busySubmits = 0;     // neutral submissions refused on head 1 (slot busy)
+    bool renderNeutral = true;    // the renderer answers neutral requests
+    bool ordinary = false;        // constant redraw: an ordinary frame every pass
+    bool respectHold = true;      // the compositor's ordinary-present hold
+    unsigned ordinaryHeld = 0;
     FontAtlas font{};
     ChromeFontSet fonts{{&font, &font, &font, &font, &font, &font, &font, &font}};
     RtxPairingRuntime runtime;
@@ -183,10 +193,26 @@ struct Env {
         port.consent = [](void* self, RtxPairingRaster& raster) {
             return RtxPairingPaintConsent(raster, Get(self).Style());
         };
+        port.frontState = [](void* self, const RtxNeutralFrame (&marks)[2], uint32_t heads) {
+            auto& e = Get(self);
+            if (e.auxBusy) return 0x1ffu;
+            uint32_t state = 0;
+            for (unsigned head = 0; head < 2; ++head) {
+                const auto& f = e.flip[head];
+                uint32_t code = 0xf;
+                if (heads & (1u << head))
+                    code = f.NeutralOnFront(marks[head], e.owner, f.connected) ? 0 : !(f.neutral == marks[head]) ? 7 : 6;
+                state |= code << (4 * head);
+            }
+            return state;
+        };
         port.clock = [] { return clock; };
-        port.note = [](void* self, const char* event, uint64_t, uint64_t) {
+        port.note = [](void* self, const char* event, uint64_t a, uint64_t b) {
             auto& e = Get(self);
             std::snprintf(e.lastNote, sizeof(e.lastNote), "%s", event);
+            char line[96];
+            std::snprintf(line, sizeof(line), "%s %llu %llu;", event, (unsigned long long)a, (unsigned long long)b);
+            e.notes += line;
         };
         return port;
     }
@@ -296,20 +322,53 @@ struct Env {
             authority = {proof.serviceGeneration, epoch, false};
         }
         const uint64_t ticket = neutral.Request(owner, display, authority, clock);
-        if (!ticket) return;
+        if (!ticket || (!cleaning && !renderNeutral)) return;
         const auto routes = Routes();
         // A changed route set is refused like the compositor refuses it.
         if (!neutral.Submit(owner, display, ticket, ++source, routes, authority, true, clock)) return;
+        if (!cleaning && busySubmits) {
+            // Slot busy on head 1: head 0 queued the frame, head 1 refused.
+            --busySubmits;
+            flip[0].neutral = neutral.Frame(0);
+            flip[0].latched = false;
+            latchIn[0] = latchDelay + 1;
+            neutral.Complete(1, clock);
+            return;
+        }
         for (unsigned head = 0; head < 2; ++head) {
             if (!(routes.heads & (1u << head))) continue;
             const auto mark = neutral.Frame(head);
             flip[head].latched = false;
-            if (cleaning) PresentLease(head, false, &mark);
-            else flip[head].neutral = mark;
-            flip[head].latched = true;
+            if (cleaning) {
+                PresentLease(head, false, &mark);
+                flip[head].latched = true;
+                continue;
+            }
+            flip[head].neutral = mark;
+            // Real vblank: the flip is armed now and latches later.
+            latchIn[head] = latchDelay;
+            flip[head].latched = !latchDelay;
         }
         neutral.Complete(routes.heads, clock);
     }
+
+    // The desktop under constant redraw: an ordinary frame replaces the
+    // front of every head unless the compositor holds ordinary presents.
+    void Ordinary()
+    {
+        if (!ordinary || Desktop().OverlayAttached()) return;
+        if (respectHold && neutral.HoldsOrdinary(clock)) {
+            ++ordinaryHeld;
+            return;
+        }
+        for (auto& f : flip) {
+            f.neutral = {};
+            f.latched = true;
+            latchIn[f.head] = 0;
+        }
+    }
+
+    bool Noted(const char* event) const { return notes.find(event) != std::string::npos; }
 
     // The compositor's cleanup pass for a hidden protected panel (WP2 owns
     // the real one): exact neutral front on both heads plus retirement of
@@ -361,8 +420,12 @@ struct Env {
         clock = now;
         const bool obstructed = runtime.Service(now);
         Desktop().Service(now, obstructed);
+        // LOADV: a queued neutral frame latches between compositor passes.
+        for (unsigned head = 0; head < 2; ++head)
+            if (latchIn[head] && !--latchIn[head]) flip[head].latched = true;
         if (Desktop().Cleaning()) Cleanup();
         Render();
+        Ordinary();
         PresentOverlay();
     }
 
@@ -690,6 +753,126 @@ void TestGeometryRefusal()
     assert(e.runtime.State() == Step::Idle && !std::strcmp(e.runtime.LastRefusal(), "refused_geometry"));
     assert(e.runtime.LastLayoutFailure() == 3 && e.CaptureOpen()); // Head1
 }
+
+// The full flow on hardware-like timing: LOADV latches a few vblanks after
+// the neutral frame is accepted, the first submissions find a slot busy, and
+// the desktop redraws constantly. The 9 Dec RTX run refused every chord:
+// refused_attach (attach tried once, before LOADV) and
+// refused_stale_or_unready (a slot-busy submission killed the ticket).
+void TestHardwareTiming(unsigned latchDelay, unsigned busySubmits, bool ordinary)
+{
+    Env e;
+    e.latchDelay = latchDelay;
+    e.busySubmits = busySubmits;
+    e.ordinary = ordinary;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    assert(!e.Noted("refused_") && e.runtime.LastAttachFailure() == RtxPairingRuntime::AttachFailure::None);
+    // Slot-busy refusals return the same ticket to the renderer; no renewal.
+    assert(e.neutral.Rejected() == busySubmits && e.runtime.Retickets() == 0);
+    if (latchDelay) assert(e.Noted("attach_wait_fronts"));
+    if (ordinary) assert(e.ordinaryHeld);
+    // Capture closed while protected.
+    assert(!e.CaptureOpen());
+    e.Enter();
+    e.busySubmits = busySubmits;
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
+    assert(!e.CaptureOpen() && e.worker.paints == 2);
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    assert(e.CaptureOpen() && e.worker.stops == 1 && !e.Noted("refused_"));
+}
+
+// Without the ordinary-present hold, constant redraw supersedes the neutral
+// frame before LOADV: the session times out naming the fronts, never
+// attaches, and capture stays open. The next request is not neutral_busy.
+void TestSupersededFronts()
+{
+    Env e;
+    e.ordinary = true;
+    e.respectHold = false;
+    e.latchDelay = 1;
+    e.Frame();
+    e.Chord();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle && e.Noted("closed"); }, 400));
+    assert(!std::strcmp(e.runtime.LastRefusal(), "refused_stale_or_unready"));
+    assert(!e.Desktop().OverlayAttached() && e.CaptureOpen());
+    assert(e.runtime.LastAttachFailure() == RtxPairingRuntime::AttachFailure::FrontsNotLatched);
+    assert(e.Noted("attach_wait_fronts 119 ")); // 0x77: both heads show another frame
+    assert(e.Noted("neutral_reticket") && e.runtime.Retickets() >= 1);
+    assert(e.Noted("wait_neutral_why_phase") && e.Noted("wait_fronts_waits") && e.Noted("wait_capture_open_epoch 1 "));
+    assert(!e.neutral.HoldsOrdinary(e.now));
+    e.respectHold = true;
+    e.notes.clear();
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    assert(!e.Noted("refused_neutral_busy"));
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+}
+
+// The renderer never answers: the refusal says the ticket stayed Requested
+// with no submissions, and the ticket was renewed under the same deadline.
+void TestSilentRenderer()
+{
+    Env e;
+    e.renderNeutral = false;
+    e.Frame();
+    e.Chord();
+    const uint64_t start = e.now;
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle && e.Noted("closed"); }, 400));
+    assert(!std::strcmp(e.runtime.LastRefusal(), "refused_stale_or_unready"));
+    assert(e.now - start >= RtxPairingRuntime::TicketLimitMs && e.now - start < RtxPairingRuntime::TicketLimitMs + 64);
+    assert(e.Noted("wait_neutral_submits_rejected 0 0;") && e.Noted("wait_sampled_checked 1 1;"));
+    assert(e.Noted("neutral_reticket") && e.CaptureOpen());
+}
+
+// A capture fence user between the ticket and the attach: the attach is
+// refused naming both epochs, nothing is shown, the ticket is released.
+void TestCaptureEpochMoved()
+{
+    Env e;
+    e.Frame();
+    uint64_t before = 0;
+    assert(e.capture.TryStamp(before));
+    e.Chord();
+    e.Frame(); // Begin; the renderer submits and latches
+    assert(e.runtime.State() == Step::ConsentRequested && e.neutral.HoldsOrdinary(e.now));
+    const uint64_t other = e.capture.Begin(3);
+    assert(other && e.capture.Dismiss(other) && e.capture.RetireHead(other, 0) && e.capture.RetireHead(other, 1));
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && !std::strcmp(e.runtime.LastRefusal(), "refused_attach"));
+    assert(e.runtime.LastAttachFailure() == RtxPairingRuntime::AttachFailure::CaptureEpoch);
+    char expected[64];
+    std::snprintf(expected, sizeof(expected), "attach_capture_epoch %llu %llu;", (unsigned long long)(before + 1),
+                  (unsigned long long)before);
+    assert(e.Noted(expected));
+    assert(!e.Desktop().OverlayAttached() && e.CaptureOpen() && !e.neutral.HoldsOrdinary(e.now));
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    assert(!e.Noted("refused_neutral_busy"));
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+}
+
+// The AUX lock is busy for a while after the frame latched (routes
+// unchecked, fronts unreadable): the session waits, stages nothing, and
+// attaches once the lock is free.
+void TestAuxBusyAtAttach()
+{
+    Env e;
+    e.Frame();
+    e.Chord();
+    e.Frame();
+    e.auxBusy = true; // routes unchecked, fronts unreadable
+    for (unsigned i = 0; i < 5; ++i) e.Frame();
+    assert(e.runtime.State() == Step::ConsentRequested && !e.Desktop().OverlayAttached());
+    e.auxBusy = false;
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+}
 } // namespace
 
 int main()
@@ -707,6 +890,14 @@ int main()
     TestSingleHead();
     TestCodeNeverReady();
     TestUnplugDuringGap();
+    TestHardwareTiming(3, 0, false);
+    TestHardwareTiming(0, 3, false);
+    TestHardwareTiming(4, 2, true);
+    TestHardwareTiming(1, 0, true);
+    TestSupersededFronts();
+    TestSilentRenderer();
+    TestCaptureEpochMoved();
+    TestAuxBusyAtAttach();
     assert(allocated == freed);
     std::puts("test_rtx_pairing_runtime: ok");
 }

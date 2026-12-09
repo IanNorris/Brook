@@ -2143,6 +2143,23 @@ bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
     return consumed;
 }
 
+uint32_t NvGlassNeutralFrontState(const RtxNeutralFrame (&frames)[2],uint32_t heads)
+{
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return 0x100u|0xffu;
+    g_driver.Tick();
+    const uint64_t owner=DesktopNvRendererCurrentOwner();
+    uint32_t state=0;
+    for(unsigned head=0;head<NvGlassHeads && head<2;++head) {
+        const uint32_t code=(heads&(1u<<head))
+            ? g_driver.f[head].NeutralFrontState(frames[head],owner,NvGlassPairingConnectedLocked(head))
+            : 0xfu;
+        state|=(code&0xfu)<<(4*head);
+    }
+    NvAuxRelease(lock);
+    return state;
+}
+
 RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
 {
     RtxPairingVisiblePrompt receipt{};

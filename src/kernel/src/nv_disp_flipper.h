@@ -304,14 +304,30 @@ template<typename B> struct NvWindowFlipper{
         if(result>=0)neutralFrame[buf]=frame;
         return result;
     }
-    bool NeutralOnFront(const RtxNeutralFrame& frame,uint64_t owner,bool connected) const {
+    // Why a neutral frame is or is not the latched scanout front (0: it is).
+    // NeutralOnFront is exactly NeutralFrontState()==Ok; the codes are logged.
+    enum NeutralFront : uint8_t {
+        NeutralOk=0, NeutralDisconnected=1, NeutralNotLive=2, NeutralLoadvLost=3, NeutralUncertain=4,
+        NeutralIdentity=5, NeutralNotLatched=6, NeutralFrontOther=7, NeutralNoFlipRecord=8,
+        NeutralArmedOther=9, NeutralQueuedOther=10
+    };
+    uint8_t NeutralFrontState(const RtxNeutralFrame& frame,uint64_t owner,bool connected) const {
         const auto matches=[&](int8_t slot) {
             return slot>=0 && slot<int8_t(nbuf) && neutralFrame[slot]==frame;
         };
-        return connected && Live() && loadvLive && !clientUncertain && owner && frame.owner==owner &&
-            frame.head==head && frame.route==policyRoute && matches(front) && flipLogN &&
-            flipLog[(flipLogN-1)%kFlipLog].buf==front &&
-            (armed<0 || matches(armed)) && (queued<0 || matches(queued));
+        if(!connected)return NeutralDisconnected;
+        if(!Live())return NeutralNotLive;
+        if(!loadvLive)return NeutralLoadvLost;
+        if(clientUncertain)return NeutralUncertain;
+        if(!owner || frame.owner!=owner || frame.head!=head || frame.route!=policyRoute)return NeutralIdentity;
+        if(!matches(front))return matches(armed) || matches(queued) ? NeutralNotLatched : NeutralFrontOther;
+        if(!flipLogN || flipLog[(flipLogN-1)%kFlipLog].buf!=front)return NeutralNoFlipRecord;
+        if(armed>=0 && !matches(armed))return NeutralArmedOther;
+        if(queued>=0 && !matches(queued))return NeutralQueuedOther;
+        return NeutralOk;
+    }
+    bool NeutralOnFront(const RtxNeutralFrame& frame,uint64_t owner,bool connected) const {
+        return NeutralFrontState(frame,owner,connected)==NeutralOk;
     }
     int PresentPairingRaster(int8_t buf,const PairingCleanRaster& frame,uint64_t currentOwner,bool opaque) {
         if (!frame.owner || frame.owner!=currentOwner || !frame.generation || !frame.scene ||
