@@ -1,4 +1,5 @@
 #include "rtx_pairing_start.h"
+#include "update/payload.h"
 
 #include "debug_bridge_v3.h"
 #include "pipe.h"
@@ -32,7 +33,7 @@ int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadS
     };
     uint8_t currentBoot[16]{};
     if(!(read(context)==proof) || !UsbSystemPairingBackingAvailable() ||
-       !DebugBridgeV3ReadPairingBootId(currentBoot) || __builtin_memcmp(boot,currentBoot,sizeof(boot)) ||
+       !DebugBridgeV3ReadPairingBootId(currentBoot) || !BrookUpdateEqual(boot,currentBoot,sizeof(boot)) ||
        !RtxPairingProcessMatches(prepared.identity,prepared.task)) {
         discard();
         return -116;
@@ -50,7 +51,7 @@ int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadS
     __builtin_memcpy(attachment.boot,boot,sizeof(boot));
     const bool bound=!publication.bind || publication.bind(publication.context,attachment);
     const bool current=bound && read(context)==proof && UsbSystemPairingBackingAvailable() &&
-        DebugBridgeV3ReadPairingBootId(currentBoot) && !__builtin_memcmp(boot,currentBoot,sizeof(boot));
+        DebugBridgeV3ReadPairingBootId(currentBoot) && BrookUpdateEqual(boot,currentBoot,sizeof(boot));
     if(!current || !SchedulerAddProcessWithSeccomp(prepared.task,nullptr)) {
         g_rtxPairingWorkerLease.Retire(prepared.identity.incarnation);
         if(bound && publication.rollback)publication.rollback(publication.context,attachment);
