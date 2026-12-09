@@ -334,9 +334,9 @@ Column rain_column(float gx,uint salt,float t,float scale){
 // The pointer's nudges (glass_rain.h glass_rain_cursor, which mirrors rain_bead to
 // find the beads an event took and the drop they made). A bead the pointer
 // reaches while it rests is taken: it runs into the event's drop over
-// RAIN_NUDGE_MERGE and lands again 2.5-5.5 s later (b.y), growing in as a
+// RAIN_NUDGE_MERGE and lands again 1.2-2.8 s later (b.y), growing in as a
 // new bead does; one not back by the time it was to let go does not slide.
-const float RAIN_NUDGE_MERGE=0.15,RAIN_NUDGE_HOLD=0.35,RAIN_NUDGE_LIFE=8.0,RAIN_NUDGE_RELAND=2.5,RAIN_NUDGE_RELAND_SPAN=3.0;
+const float RAIN_NUDGE_MERGE=0.15,RAIN_NUDGE_HOLD=0.35,RAIN_NUDGE_LIFE=8.0,RAIN_NUDGE_RELAND=1.2,RAIN_NUDGE_RELAND_SPAN=1.6;
 float rain_segment_distance(vec4 s,vec2 c){
     const vec2 d=s.zw-s.xy;const float l2=dot(d,d);
     return length(c-s.xy-(l2>0.0?clamp(dot(c-s.xy,d)/l2,0.0,1.0):0.0)*d);

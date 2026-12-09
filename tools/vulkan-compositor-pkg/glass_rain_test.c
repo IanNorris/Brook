@@ -214,6 +214,7 @@ static void tune(void){
 
 /* ---- The pointer's nudges ---- */
 static struct GlassRainTune g_tune;
+static unsigned g_trimmed,g_full;
 
 /* Rain at full strength, at rain time 0 when the clock started at 0. */
 static void nudge_rain(struct GlassRain *r)
@@ -260,7 +261,7 @@ static void nudge_lattice(void)
         ++found;
         assert(!memcmp(&a,&b,sizeof(a)));
         assert(a.cx-a.size>=gx*22.0f-1e-3f && a.cx+a.size<=(gx+1)*22.0f+1e-3f);
-        assert(a.age>=a.land && a.age<16.0f && a.delay>=2.5f && a.delay<=5.5f);
+        assert(a.age>=a.land && a.age<16.0f && a.delay>=1.2f && a.delay<=2.8f);
     }
     assert(found>200);   /* heavy rain: most cells hold a bead */
     glass_rain_bead_layers(0.0f,&g_tune,1.0f,layers);
@@ -283,7 +284,31 @@ static void nudge_speed(void)
     }
 }
 
-/* The reach: 24-40 logical px (wider when faster), times the scale. */
+/* The beads the newest event took (the lattice replayed with every event),
+ * checked to be within its reach; at most GLASS_RAIN_NUDGE_TAKE. */
+static unsigned nudge_taken(const struct GlassRain *r,float scale,const struct GlassRainTune *t)
+{
+    const struct GlassRainNudgeEvent *e=glass_rain_nudge_event(&r->nudge,r->nudge.count-1);
+    struct GlassRainBeads layers[2];
+    glass_rain_bead_layers(r->drawn,t,scale,layers);
+    unsigned taken=0;
+    for(unsigned l=0;l<2;++l)
+        for(int gy=(int)floorf((e->seg[3]-80.0f*scale)/layers[l].cell);gy<=(int)floorf((e->seg[3]+80.0f*scale)/layers[l].cell);++gy)
+            for(int gx=(int)floorf((fminf(e->seg[0],e->seg[2])-80.0f*scale)/layers[l].cell);
+                gx<=(int)floorf((fmaxf(e->seg[0],e->seg[2])+80.0f*scale)/layers[l].cell);++gx){
+                struct GlassRainBead b;float cleared,from;
+                if(!glass_rain_bead_at(&layers[l],gx,gy,e->t,&b))continue;
+                if(glass_rain_nudge_replay(&r->nudge,e->t,&b,b.age+1e-3f,&cleared,&from) && fabsf(cleared-b.age)<1e-3f){
+                    assert(glass_rain_segment_distance(e->seg,b.cx,b.cy)<=e->radius+b.size);
+                    ++taken;
+                }
+            }
+    assert(taken<=GLASS_RAIN_NUDGE_TAKE);
+    return taken;
+}
+
+/* The reach: 20-30 logical px (wider when faster), times the scale; drawn
+ * in when more than three beads are within it. */
 static void nudge_radius(void)
 {
     for(unsigned scale=1;scale<=2;++scale)for(unsigned fast=0;fast<2;++fast)for(unsigned near=0;near<2;++near){
@@ -292,7 +317,7 @@ static void nudge_radius(void)
         const float s=(float)scale,clock=glass_rain_clock_at(&r,10*S);
         const struct GlassRainBead b=nudge_bead(clock,s,&gx,&gy);
         const float speed=fast?GLASS_RAIN_NUDGE_SPEED_MAX-1.0f:GLASS_RAIN_NUDGE_SPEED_MIN+1.0f;
-        const float reach=(fast?40.0f:24.0f)*s;
+        const float reach=(fast?30.0f:20.0f)*s;
         /* One step at that speed whose path ends beside the bead, just
          * inside or just outside the reach of its edge. */
         const float gap=reach+b.size+(near?-1.0f:1.0f);
@@ -306,7 +331,8 @@ static void nudge_radius(void)
              * if it did, it did not take this one. */
             if(made){
                 const struct GlassRainNudgeEvent *e=glass_rain_nudge_event(&r.nudge,0);
-                assert(fabsf(e->radius-reach)<0.05f*s);
+                assert(e->radius<=reach+0.05f*s);
+                assert(nudge_taken(&r,s,&g_tune)>=1);
                 float cleared,from;
                 struct GlassRainBead now=b;now.age+=0.016f;
                 assert(!glass_rain_nudge_replay(&r.nudge,clock+0.016f,&now,now.age+1.0f,&cleared,&from));
@@ -315,7 +341,13 @@ static void nudge_radius(void)
         }
         assert(made==1 && r.nudge.count==1);
         const struct GlassRainNudgeEvent *e=glass_rain_nudge_event(&r.nudge,0);
-        assert(fabsf(e->radius-reach)<0.05f*s);
+        const unsigned taken=nudge_taken(&r,s,&g_tune);
+        assert(taken>=1 && e->radius<=reach+0.05f*s);
+        if(e->radius<reach-0.05f*s){   /* more were in reach: the nearest three (fewer on a tie) */
+            ++g_trimmed;
+            continue;
+        }
+        ++g_full;
         assert(e->drop[2]>=b.size-1e-3f && e->drop[3]>=b.size-1e-3f);
         /* The bead runs into the drop, is gone, and lands again later. */
         struct GlassRainBead later=b;
@@ -330,7 +362,7 @@ static void nudge_radius(void)
     }
 }
 
-/* At most three at once, then 1.5 a second: a wiggling pointer cannot
+/* At most two at once, then 1.5 a second: a wiggling pointer cannot
  * empty the glass. Events end after their life and free their places. */
 static void nudge_rate(void)
 {
@@ -343,11 +375,12 @@ static void nudge_rate(void)
         const float dx=((i/20)%2?-1.0f:1.0f)*9.6f;
         const unsigned m=nudge_move(&r,&now,&x,&y,dx,0.0f,1,16*MS,1,0,1.0f);
         made+=m;
+        if(m)assert(nudge_taken(&r,1.0f,&g_tune)>=1);   /* and at most three */
         if(now<=10*S+300*MS)first+=m;
         assert(r.nudge.count<=GLASS_RAIN_NUDGE_MAX);
     }
-    assert(first<=3 && first>=2);
-    assert(made<=3+(unsigned)(10.0f*GLASS_RAIN_NUDGE_RATE)+1);   /* the burst, then the rate */
+    assert(first<=2 && first>=1);
+    assert(made<=2+(unsigned)(10.0f*GLASS_RAIN_NUDGE_RATE)+1);   /* the burst, then the rate */
     assert(made>=10 && r.nudge.refused>0);
     /* Only the last eight seconds' events are kept. */
     const float clock=glass_rain_clock_at(&r,now);
@@ -359,7 +392,7 @@ static void nudge_rate(void)
     assert(!glass_rain_cursor(&r,now,&still,&g_tune) && r.nudge.count==0);
     made=0;
     for(unsigned i=0;i<12;++i)made+=nudge_move(&r,&now,&x,&y,9.6f,0.0f,1,16*MS,1,0,1.0f);
-    assert(made>=2 && made<=3);
+    assert(made>=1 && made<=2);
 }
 
 /* No nudges while a fullscreen app has focus, off glass, with the tuning's
@@ -463,6 +496,8 @@ int main(void)
     nudge_lattice();
     nudge_speed();
     nudge_radius();
+    assert(g_trimmed+g_full==4);
+    printf("GLASS_RAIN_NUDGE reach_full=%u reach_trimmed=%u\n",g_full,g_trimmed);
     nudge_rate();
     nudge_suppressed();
     nudge_determinism();

@@ -112,32 +112,36 @@ static inline void glass_rain_tune_pack(const struct GlassRainTune *t,uint32_t w
  * nudge is an event the shader replays: where the pointer passed (a short
  * stretch of its path), when (rain clock), how far it reaches, and the drop
  * it made. glass_rain_cursor finds the beads at rest that the stretch passed
- * over or near (24-40 logical px, wider the faster it moved) with the
+ * over or near (20-30 logical px, wider the faster it moved) with the
  * shader's own bead lattice (glass_rain_bead_at mirrors rain_bead), merges
- * them into one drop (volume kept, at their centre of volume), and the
+ * the nearest three into one drop (volume kept, at their centre of
+ * volume; the event's reach is drawn in so no other is taken), and the
  * shader draws that drop wobbling for a moment, pushed a little sideways,
  * then sliding off the glass on its thin tail; the beads it took are gone
  * until a new bead lands in their place a few seconds later (the same bead,
- * grown in again). Only a moving pointer (80-1600 logical px/s; slower is
+ * grown in again; 1.2-2.8 s, so the glass looks touched, not wiped).
+ * Only a moving pointer (80-1600 logical px/s; slower is
  * hovering, faster a flick that skims past) over rainy glass nudges, never
- * while a fullscreen app has focus, at most three at once and then 1.5 a
+ * while a fullscreen app has focus, at most two at once and then 1.5 a
  * second, and an event that took no bead costs nothing. Every event is kept
  * until nothing it did can show (GLASS_RAIN_NUDGE_LIFE of rain clock); when
  * all sixteen places are taken the pointer waits. */
 #define GLASS_RAIN_NUDGE_MAX 16u
-#define GLASS_RAIN_NUDGE_LIFE 8.0f              /* rain seconds: the latest landing again (5.5 s) and a slide (2 s) */
-#define GLASS_RAIN_NUDGE_RADIUS_MIN 24.0f       /* logical px, at the slowest nudging speed */
-#define GLASS_RAIN_NUDGE_RADIUS_MAX 40.0f       /* and at the fastest */
+#define GLASS_RAIN_NUDGE_LIFE 8.0f              /* rain seconds: more than the latest landing again (2.8 s) and a slide (2 s) */
+#define GLASS_RAIN_NUDGE_RADIUS_MIN 20.0f       /* logical px, at the slowest nudging speed */
+#define GLASS_RAIN_NUDGE_RADIUS_MAX 30.0f       /* and at the fastest */
+#define GLASS_RAIN_NUDGE_TAKE 3u                /* beads one nudge merges at most (the nearest) */
+#define GLASS_RAIN_NUDGE_SEEN 24u               /* beads considered for them */
 #define GLASS_RAIN_NUDGE_SPEED_MIN 80.0f        /* logical px/s */
 #define GLASS_RAIN_NUDGE_SPEED_MAX 1600.0f
 #define GLASS_RAIN_NUDGE_GAP_NS 100000000ull    /* samples further apart measure no motion */
 #define GLASS_RAIN_NUDGE_SPACING_NS 80000000ull /* the least time between two events */
-#define GLASS_RAIN_NUDGE_BURST 3.0f             /* events at once */
+#define GLASS_RAIN_NUDGE_BURST 2.0f             /* events at once */
 #define GLASS_RAIN_NUDGE_RATE 1.5f              /* and then a second */
 #define GLASS_RAIN_NUDGE_MERGE 0.15f            /* seconds: the beads run together (quad.frag RAIN_NUDGE_*) */
 #define GLASS_RAIN_NUDGE_HOLD 0.35f             /* the drop wobbles in place, then lets go */
-#define GLASS_RAIN_NUDGE_RELAND 2.5f            /* a taken bead lands again 2.5-5.5 s later */
-#define GLASS_RAIN_NUDGE_RELAND_SPAN 3.0f
+#define GLASS_RAIN_NUDGE_RELAND 1.2f            /* a taken bead lands again 1.2-2.8 s later */
+#define GLASS_RAIN_NUDGE_RELAND_SPAN 1.6f
 
 /* One event, as quad.frag reads it (std140: four vec4). */
 struct GlassRainNudgeEvent {
@@ -499,7 +503,7 @@ static inline int glass_rain_cursor(struct GlassRain *r,uint64_t now,const struc
     /* The beads it reaches, as the shader will see them (the earlier events replayed). */
     struct GlassRainBeads layers[2];
     glass_rain_bead_layers(r->drawn,tune,p->scale,layers);
-    float volume=0.0f,mx=0.0f,my=0.0f,largest=0.0f,lx=0.0f,ly=0.0f;
+    struct GlassRainBead found[GLASS_RAIN_NUDGE_SEEN];float gap[GLASS_RAIN_NUDGE_SEEN];unsigned seen=0;
     const float x0=fminf(e.seg[0],e.seg[2])-radius,x1=fmaxf(e.seg[0],e.seg[2])+radius;
     const float y0=fminf(e.seg[1],e.seg[3])-radius,y1=fmaxf(e.seg[1],e.seg[3])+radius;
     for(unsigned l=0;l<2;++l){
@@ -513,12 +517,28 @@ static inline int glass_rain_cursor(struct GlassRain *r,uint64_t now,const struc
                 if(glass_rain_segment_distance(e.seg,b.cx,b.cy)>radius+b.size)continue;
                 glass_rain_nudge_replay(n,clock,&b,b.age+1.0f,&cleared,&from);
                 if(b.age<from)continue;   /* taken already, not landed again */
-                const float v=b.size*b.size*b.size;
-                volume+=v;mx+=v*b.cx;my+=v*b.cy;
-                if(b.size>largest){largest=b.size;lx=b.cx;ly=b.cy;}
+                /* Kept nearest first (by the gap from the path to the bead's edge). */
+                const float g=glass_rain_segment_distance(e.seg,b.cx,b.cy)-b.size;
+                unsigned at=seen<GLASS_RAIN_NUDGE_SEEN?seen++:GLASS_RAIN_NUDGE_SEEN;
+                while(at>0 && gap[at-1]>g){if(at<GLASS_RAIN_NUDGE_SEEN){gap[at]=gap[at-1];found[at]=found[at-1];}--at;}
+                if(at<GLASS_RAIN_NUDGE_SEEN){gap[at]=g;found[at]=b;}
             }
     }
-    if(volume<=0.0f)return 0;   /* nothing there: it costs nothing */
+    if(!seen)return 0;   /* nothing there: it costs nothing */
+    /* At most GLASS_RAIN_NUDGE_TAKE beads: the reach is drawn in to between
+     * the last one taken and the next, so the shader takes the same ones. */
+    unsigned take=seen<GLASS_RAIN_NUDGE_TAKE?seen:GLASS_RAIN_NUDGE_TAKE;
+    if(seen>take){
+        while(take>1 && gap[take]-gap[take-1]<0.02f)--take;   /* a tie: take fewer rather than more */
+        e.radius=0.5f*(gap[take-1]+gap[take]);
+    }
+    float volume=0.0f,mx=0.0f,my=0.0f,largest=0.0f,lx=0.0f,ly=0.0f;
+    for(unsigned i=0;i<take;++i){
+        const struct GlassRainBead *b=&found[i];
+        const float v=b->size*b->size*b->size;
+        volume+=v;mx+=v*b->cx;my+=v*b->cy;
+        if(b->size>largest){largest=b->size;lx=b->cx;ly=b->cy;}
+    }
     const float sizeTune=glass_rain_tune_seen(tune,GLASS_RAIN_TUNE_SIZE);
     float merged=cbrtf(volume);
     merged=fminf(merged,fmaxf(largest,fminf(1.5f*largest,14.0f*p->scale*sizeTune)));
