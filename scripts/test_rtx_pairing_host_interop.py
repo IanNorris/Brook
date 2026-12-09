@@ -173,6 +173,7 @@ async def main():
             relay = Relay(relay_config)
             return relay, DevicePairing(config, mc_dir, relay, connector)
 
+
         def command(relay, boot, text="@41 bridge status\n"):
             """Run one suite-2 Command through MC's paired route and client."""
             host, port = relay.target("rtx", "rwx", "command")
@@ -272,6 +273,22 @@ async def main():
             check("disable survives reboot: nothing to restore", not pending.startswith("RESTORED"))
             check("disable survives reboot: Command refused",
                   "rtx" not in relay.paired_routes or refused(relay, peer.boot) is not None)
+        finally:
+            peer.close()
+
+        # A never-paired device, typed words first: MC sends a zero boot and pin.
+        fresh_root, fresh_mc = work / "device2", work / "mc2"
+        fresh_root.mkdir(mode=0o755)
+        fresh_mc.mkdir(mode=0o700)
+        mc_dir = fresh_mc
+        peer = Peer(binary, fresh_root, command_port, pairing_port)
+        try:
+            relay, pairing = mc()
+            check("fresh device: no route before pairing", "rtx" not in relay.paired_routes)
+            result = await pair(peer, pairing, typed=True)
+            check("typed pairing of a never-paired device", result["paired"] and phase(fresh_root) == "pending")
+            check("Command after first typed pairing",
+                  '"host_peer":true' in command(relay, bytes.fromhex(result["boot_id"])))
         finally:
             peer.close()
     print(f"host interop: {len(checks)} checks passed")

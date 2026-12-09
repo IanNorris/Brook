@@ -360,6 +360,14 @@ Health Worker::OpenListener()
 {
     listener_.Reset(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (listener_.Get() < 0) return NoBridgePolicy;
+    // A previous worker's accepted connection may still be in TIME_WAIT on
+    // this port (Brook and Linux both refuse the bind without this); a live
+    // listener still conflicts, so this never lets two workers listen.
+    const int reuse = 1;
+    if (setsockopt(listener_.Get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse))) {
+        listener_.Reset();
+        return NoBridgePolicy;
+    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(CommandBridgePort + wire::PairingPortOffset);
@@ -490,6 +498,13 @@ public:
             BrookPairingWorkerRequest request{};
             size_t got = 0;
             while (got < sizeof(request)) {
+                // Wait in poll(): the kernel's action writes wake poll
+                // subscribers, not a reader blocked in read().
+                pollfd input{0, POLLIN, 0};
+                if (poll(&input, 1, -1) < 0) {
+                    if (errno == EINTR) continue;
+                    return 1;
+                }
                 const ssize_t count = read(0, reinterpret_cast<uint8_t*>(&request) + got, sizeof(request) - got);
                 if (count < 0 && errno == EINTR) continue;
                 if (count <= 0) return 0; // the kernel closed the action pipe

@@ -9,13 +9,13 @@ constexpr char Payload[]="pairing-worker-fixture";
 uint8_t imageBytes[sizeof(Payload)-1];
 Vnode node{};
 VnodeStat entry{};
-bool backing=true, interpreter=false, ia32=false, validElf=true, pathMatches=true;
+bool backing=true, interpreter=false, ia32=false, validElf=true, pathMatches=true, upperCase=false;
 unsigned opens=0, reads=0, releases=0, freed=0;
 }
 bool UsbSystemPairingBackingAvailable() { return backing; }
 int VfsOpenExecutable(const char* path,Vnode** out,char* resolved,uint32_t capacity) {
     assert(std::strcmp(path,RtxPairingWorkerPath)==0);
-    const char* result=pathMatches ? path : "/other";
+    const char* result=pathMatches ? (upperCase ? "/BOOT/BRKPAIR.ELF" : path) : "/other";
     assert(std::strlen(result)<capacity);
     std::strcpy(resolved,result);
     *out=&node;
@@ -23,6 +23,7 @@ int VfsOpenExecutable(const char* path,Vnode** out,char* resolved,uint32_t capac
     return 0;
 }
 int VfsStat(Vnode* source,VnodeStat* out) { assert(source==&node); *out=entry; return 0; }
+
 void VfsRelease(Vnode* source) { assert(source==&node); ++releases; }
 int ReadExecutableImage(Vnode* source,ExecutableImage* image) {
     assert(source==&node);
@@ -80,4 +81,18 @@ int main() {
     entry.size=RtxPairingWorkerLimit+1;
     assert(RtxPairingReadWorker(image)==-13);
     assert(reads==checkedReads && opens==releases);
+
+    // FAT INITRD stat: no mode bits. Accepted as read-only; the digest still decides.
+    entry.size=sizeof(imageBytes);
+    entry.mode=0;
+    assert(RtxPairingReadWorker(image)==0 && image.data);
+    FreeExecutableImage(&image);
+    validElf=false;
+    assert(RtxPairingReadWorker(image)==-13);
+    validElf=true;
+    upperCase=true; // the FAT stores BOOT/BRKPAIR.ELF
+    assert(RtxPairingReadWorker(image)==0 && image.data);
+    FreeExecutableImage(&image);
+    upperCase=false;
+    assert(opens==releases);
 }
