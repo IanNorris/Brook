@@ -59,6 +59,9 @@ import sys
 import tempfile
 import zlib
 
+PINNED_PYTHON = "/nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3"
+if os.path.realpath(sys.executable) != os.path.realpath(PINNED_PYTHON) and os.path.exists(PINNED_PYTHON):
+    os.execv(PINNED_PYTHON, [PINNED_PYTHON, *sys.argv])  # pyelftools + PIL live in the pinned env
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tools")]
@@ -356,7 +359,38 @@ def build_renderer(p, e):
          f"-L{VULKAN}", f"-Wl,-rpath,{VULKAN}:{GLIBC}", "-lvulkan", "-lm", "-o", "VKRENDER.ELF"], cwd=native, env=e)
     run(["strip", "--strip-debug", native / "VKRENDER.ELF"])
     assert "BROOK_GPU_HANDOFF_NV_NEUTRAL" in (native / "gpu_output_abi.h").read_text()
+    # VKSUP.ELF (brook-desktop-supervisor) is rebuilt too: snow/flag work changes it.
+    run([GCC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "desktop_supervisor.c", "-o", "VKSUP.ELF"],
+        cwd=native, env=e)
+    run([GCC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DBROOK_SUPERVISOR_SERIAL=1",
+         "desktop_supervisor.c", "-o", "brook-desktop-supervisor-serial"], cwd=native, env=e)
+    run(["strip", "--strip-debug", native / "VKSUP.ELF"])
     return native / "VKRENDER.ELF"
+
+
+def renderer_tests(p, e):
+    """The package's host-runnable C checks for the snow, supervisor and damage paths."""
+    native = p["renderer"]
+    results = {}
+    package = (ROOT / "tools/vulkan-compositor-pkg/default.nix").read_text()
+    names = ["desktop_snow_test", "desktop_snow_enable_test", "glass_snow_tune_test", "quad_plan_test",
+             "desktop_head_damage_test", "desktop_supervisor_restart_test"]
+    for name in names:
+        if not (native / f"{name}.c").exists() or f"{name}.c" not in package:
+            continue
+        binary = native / f"host-{name}"
+        build = run([GCC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"{name}.c", "-lm", "-o", binary],
+                    cwd=native, env=e, check=False, capture_output=True, text=True)
+        rc = build.returncode or run([binary], cwd=native, env=e, check=False, capture_output=True).returncode
+        results[name] = "passed" if rc == 0 else f"FAILED rc={rc}"
+    if (native / "desktop_supervisor_test.py").exists():
+        unstripped = native / "brook-desktop-supervisor-host"
+        run([GCC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "desktop_supervisor.c", "-o", unstripped],
+            cwd=native, env=e)
+        rc = run([sys.executable, "desktop_supervisor_test.py", unstripped, native / "brook-desktop-supervisor-serial"],
+                 cwd=native, env=e, check=False, capture_output=True).returncode
+        results["desktop_supervisor_test.py"] = "passed" if rc == 0 else f"FAILED rc={rc}"
+    return results
 
 
 def build_cwshell(p, e, logf):
@@ -431,7 +465,9 @@ def phase_components(config):
         kernel = p["kernel"] / "BROOK.elf"
         log("kernel", sha(kernel), kernel.stat().st_size)
         renderer = build_renderer(p, e)
-        log("VKRENDER.ELF", sha(renderer))
+        log("VKRENDER.ELF", sha(renderer), "VKSUP.ELF", sha(p["renderer"] / "VKSUP.ELF"))
+        package_tests = renderer_tests(p, e)
+        log("renderer package tests", package_tests)
         with open(p["proof"] / "cwshell.log", "w") as logf:
             cwshell, shell_tests = build_cwshell(p, e, logf)
         log("CWSHELL.ELF", sha(cwshell), "shell ctest rc", shell_tests)
@@ -442,10 +478,15 @@ def phase_components(config):
              "toolchain": {"clang": CLANG, "lld": LLD, "musl": MUSL, "gcc": GCC, "font_python": FONT_PYTHON},
              "outputs": {"kernel": [str(kernel), sha(kernel), kernel.stat().st_size],
                          "drivers": {m.stem: sha(m) for m in sorted((p["kernel"] / "drivers").glob("*.mod"))},
-                         "VKRENDER.ELF": sha(renderer), "CWSHELL.ELF": sha(cwshell),
+                         "VKRENDER.ELF": sha(renderer), "VKSUP.ELF": sha(p["renderer"] / "VKSUP.ELF"),
+                         "CWSHELL.ELF": sha(cwshell),
                          "brook-settings": [str(settings), sha(settings)]},
-             "tests": {"cwshell_ctest_rc": shell_tests, "settings": settings_tests}}
+             "tests": {"cwshell_ctest_rc": shell_tests, "settings": settings_tests,
+                       "renderer_package": package_tests}}
     p["state"].write_text(json.dumps(state, indent=2) + "\n")
+    failed = [k for k, v in package_tests.items() if v != "passed"]
+    if failed:
+        raise SystemExit(f"renderer package tests failed: {failed}")
     if shell_tests:
         # Recorded, not fatal: on 9 Dec the frozen 6 Dec CWSHELL build fails the same
         # session-services D-Bus test on this host, so the failure is environmental.
@@ -578,6 +619,7 @@ def phase_assemble(config, out_root):
 
     replace = {
         "::/BOOT/VKRENDER.ELF": (p["renderer"] / "VKRENDER.ELF").read_bytes(),
+        "::/BOOT/VKSUP.ELF": (p["renderer"] / "VKSUP.ELF").read_bytes(),
         "::/BOOT/CWSHELL.ELF": (p["proof"] / "CWSHELL.ELF").read_bytes(),
         "::/ETC/build-provenance": provenance,
         "::/ETC/hardware-payload-id": (payload + "\n").encode(),
@@ -678,6 +720,7 @@ def phase_assemble(config, out_root):
         manifest["assembly"].update(template_manifest_sha256=ARCHIVE_MANIFEST_SHA,
                                     confirmed_rollback_manifest_sha256=sha(CONFIRMED / "manifest.json"))
         manifest["nv_glass"]["services"]["VKRENDER.ELF"] = inventory["BOOT/VKRENDER.ELF"]
+        manifest["nv_glass"]["services"]["VKSUP.ELF"] = inventory["BOOT/VKSUP.ELF"]
         manifest["initrd"]["etc"] = sorted(k[4:].lower() for k in inventory if k.startswith("ETC/"))
         if keyless:
             manifest["init_rc"] = replace["::/BOOT/INIT.RC"].decode()
@@ -781,11 +824,12 @@ def phase_readback(config, candidate):
     assert set(before) - set(after) == {r.upper() for r in report["removed_members"]}
     assert after["BOOT/VKRENDER.ELF"] == (p["renderer"] / "VKRENDER.ELF").read_bytes()
     assert after["BOOT/CWSHELL.ELF"] == (p["proof"] / "CWSHELL.ELF").read_bytes()
+    assert after["BOOT/VKSUP.ELF"] == (p["renderer"] / "VKSUP.ELF").read_bytes()
     for driver in manifest["initrd"]["drivers"]:
         assert after[f"DRIVERS/{driver.upper()}.MOD"] == (p["kernel"] / "drivers" / f"{driver}.mod").read_bytes()
     usb = sp.check_output(["mtype", "-i", CONFIRMED / "INITRD.IMG", "::/ETC/usb-system"])
     assert after["ETC/USB-SYSTEM"] == usb, "USB-system record differs from the confirmed RTX SSD record"
-    required = {"BOOT/VKRENDER.ELF", "BOOT/CWSHELL.ELF", "ETC/BUILD-PROVENANCE", "ETC/HARDWARE-PAYLOAD-ID",
+    required = {"BOOT/VKRENDER.ELF", "BOOT/VKSUP.ELF", "BOOT/CWSHELL.ELF", "ETC/BUILD-PROVENANCE", "ETC/HARDWARE-PAYLOAD-ID",
                 "ETC/BROOK-RELEASE-NOTES"} | {f"DRIVERS/{d.upper()}.MOD" for d in manifest["initrd"]["drivers"]}
     assert required <= set(after)
     if state["config"]["pairing_worker"]:
@@ -805,8 +849,9 @@ def phase_readback(config, candidate):
         assert confirmed_policy in data["KERNEL/BROOK.ELF"]
         for name, digest in manifest["helpers"].items():
             assert sha256(after["BOOT/" + name]).hexdigest() == digest
-    for name in ("CWSUP.ELF", "VKSUP.ELF"):
-        assert after["BOOT/" + name] == before["BOOT/" + name]
+    assert after["BOOT/CWSUP.ELF"] == before["BOOT/CWSUP.ELF"]
+    assert not git("diff", "--name-only", "4e6d3452b43ca89385699bf87a1a71866c1d8937", "HEAD", "--",
+                   "tools/desktop-supervisor-pkg"), "CWSUP source changed: rebuild CWSUP.ELF"
     triple = (manifest["shell_wire"], manifest["shell_snapshot_bytes"], manifest["shell_feature_rows"])
     abi = state["abi"]
     assert triple == (abi["wire"], abi["snapshot_bytes"], abi["feature_rows"])
