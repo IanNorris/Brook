@@ -56,7 +56,7 @@ public:
         ++next_;
         source_=0;
         submits_=rejected_=lastAccepted_=0;
-        phase_=Phase::Requested;
+        SetPhase(Phase::Requested);
         return next_;
     }
 
@@ -76,7 +76,7 @@ public:
         if(!token || !source || !full || !(routes==routes_) || Request(owner,display,authority,now)!=token)
             return false;
         source_=source;
-        phase_=Phase::Copying;
+        SetPhase(Phase::Copying);
         ++submits_;
         return true;
     }
@@ -98,17 +98,21 @@ public:
         if(phase_!=Phase::Copying)return;
         lastAccepted_=accepted;
         if(accepted==routes_.heads && InTime(now)) {
-            phase_=Phase::AwaitLoadv;
+            SetPhase(Phase::AwaitLoadv);
             return;
         }
         ++rejected_;
         source_=0;
-        phase_=InTime(now)?Phase::Requested:Phase::None;
+        SetPhase(InTime(now)?Phase::Requested:Phase::None);
     }
 
     // An accepted neutral frame is queued but not yet proven on both fronts.
     // Ordinary desktop presents must wait so they cannot supersede it before
     // the consumer sees it latched; bounded by the ticket lifetime.
+    // Lock-free hint, any thread: a ticket may be waiting for a renderer
+    // submission. Only decides whether the query waits for the frame lock.
+    bool MaybeRequested(uint64_t now) const { return now<__atomic_load_n(&requestedUntil_,__ATOMIC_ACQUIRE); }
+
     bool HoldsOrdinary(uint64_t now) const { return phase_==Phase::AwaitLoadv && InTime(now); }
 
     // The ticket's own consumer gives it up without consuming it (a refused
@@ -116,7 +120,7 @@ public:
     bool Abandon(uint64_t token,RtxNeutralAuthority authority)
     {
         if(!token || token!=next_ || phase_==Phase::None || !(authority==authority_))return false;
-        phase_=Phase::None;
+        SetPhase(Phase::None);
         source_=0;
         return true;
     }
@@ -167,7 +171,7 @@ public:
         auto commit=[&] {
             const uint64_t after=clock();
             if(after<before || !InTime(after) || phase_!=Phase::AwaitLoadv)return false;
-            phase_=Phase::None;
+            SetPhase(Phase::None);
             return attach(after,start_+Lifetime);
         };
         return onFront(marks,routes.heads,commit);
@@ -181,7 +185,14 @@ private:
         return owner==owner_ && display==display_ && InTime(now);
     }
 
+    void SetPhase(Phase phase)
+    {
+        phase_=phase;
+        __atomic_store_n(&requestedUntil_,phase==Phase::Requested?start_+Lifetime:uint64_t{0},__ATOMIC_RELEASE);
+    }
+
     Phase phase_=Phase::None;
+    uint64_t requestedUntil_=0; // lock-free hint for the renderer's query
     RtxNeutralRoutes routes_{};
     RtxNeutralAuthority authority_{};
     uint64_t next_=0, owner_=0, display_=0, source_=0, start_=0;

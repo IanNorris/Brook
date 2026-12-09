@@ -185,6 +185,8 @@ private:
     uint8_t lastLayoutFailure_ = 0;
     AttachFailure lastAttach_ = AttachFailure::None;
     uint32_t retickets_ = 0, lastFronts_ = 0, frontWaits_ = 0;
+    uint32_t keysUnshownSeen_ = 0, keysOffSeen_ = 0;
+    bool shownSeen_ = false;
     // Published for lock-free readers.
     uint64_t pubService_ = 0, pubDisplay_ = 0, pubPrivacy_ = 0, pubOwner_ = 0;
     uint32_t pubHeads_ = 0;

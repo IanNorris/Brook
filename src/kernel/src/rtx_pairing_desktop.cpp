@@ -281,10 +281,21 @@ bool RtxPairingDesktop::SeatKey(const InputEvent& event,bool localSeat,uint64_t 
     const bool active=shown_ && !hiding_ && Protected();
     const bool eat=active || *latch;
     *latch=down && eat;
-    if(!active)return eat;
-    (void)native_.Input(controller_,event,localSeat,[](void* self) {
-        return static_cast<RtxPairingDesktop*>(self)->Visible();
-    },this,primary_,0,0,now);
+    if(!active) {
+        if(Protected() && !hiding_)++keysUnshown_;
+        return eat;
+    }
+    struct Read {
+        RtxPairingDesktop* self;
+        bool missed;
+    } read{this,false};
+    (void)native_.Input(controller_,event,localSeat,[](void* context) {
+        auto& r=*static_cast<Read*>(context);
+        const auto receipt=r.self->Visible();
+        r.missed|=!receipt.Frame().generation;
+        return receipt;
+    },&read,primary_,0,0,now);
+    if(read.missed)++keysOffPrompt_;
     return true;
 }
 

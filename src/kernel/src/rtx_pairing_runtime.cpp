@@ -176,7 +176,10 @@ void RtxPairingRuntime::NoteWait(bool sampled, const RtxPairingRuntimeOutputs& o
     Note("wait_neutral_accepted_heads", neutral_.LastAccepted(), session_.routes.heads);
     Note("wait_neutral_age_retickets", now - neutral_.Start(), retickets_);
     Note("wait_sampled_checked", sampled, sampled && outputs.checked);
-    Note("wait_fronts_waits", lastFronts_ ? lastFronts_ : FrontState(), frontWaits_);
+    // Front codes only mean something once a frame was accepted (Copying or
+    // later); 0xfff = no neutral frame submitted for this ticket.
+    const uint32_t fronts = lastFronts_ ? lastFronts_ : neutral_.PhaseCode() >= 2 ? FrontState() : 0xfffu;
+    Note("wait_fronts_waits", fronts, frontWaits_);
     uint64_t stamp = 0;
     const bool open = capture_.TryStamp(stamp);
     Note("wait_capture_open_epoch", open, open ? stamp : capture_.Epoch());
@@ -393,6 +396,17 @@ bool RtxPairingRuntime::Service(uint64_t now)
         return false;
     }
     if (__atomic_exchange_n(&pending_, uint8_t{0}, __ATOMIC_ACQ_REL)) Refuse("refused_busy");
+    {
+        // Diagnostics: when the panel was proven visible, and keys it ignored.
+        const bool shown = desktop_.Shown() && desktop_.Protected();
+        if (shown && !shownSeen_) Note("panel_shown", uint64_t(desktop_.Stage()), ticket_);
+        shownSeen_ = shown;
+        const uint32_t unshown = desktop_.KeysUnshown(), off = desktop_.KeysOffPrompt();
+        if (unshown != keysUnshownSeen_ || off != keysOffSeen_)
+            Note("seat_key_ignored_unshown_offprompt", unshown, off);
+        keysUnshownSeen_ = unshown;
+        keysOffSeen_ = off;
+    }
 
     const bool current = port_.current(port_.context, session_.owner, session_.display);
     const bool moved = sampled && (outputs.heads != session_.routes.heads ||

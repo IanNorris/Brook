@@ -76,6 +76,10 @@ public:
                                   !eatEnterRelease_ && !eatEscapeRelease_; }
     RtxPairingStage Stage() const { return stage_; }
     bool Shown() const { return shown_; }
+    // Diagnostics: protected-panel keys that did nothing because the prompt
+    // was not yet proven shown, or was not readable on the front then.
+    uint32_t KeysUnshown() const { return keysUnshown_; }
+    uint32_t KeysOffPrompt() const { return keysOffPrompt_; }
     // Consent was confirmed and its panel retired. The worker is running
     // and the code stage may attach through a fresh neutral ticket.
     bool AwaitingCode() const {
@@ -116,6 +120,7 @@ private:
     uint32_t layoutHeads_=0, heads_=0, primary_=0;
     bool shown_=false, hiding_=false, attachFailed_=false;
     bool eatEnterRelease_=false, eatEscapeRelease_=false;
+    uint32_t keysUnshown_=0, keysOffPrompt_=0;
     RtxPairingStage stage_=RtxPairingStage::Inert;
     uint64_t privacy_=0;
     bool awaitingCode_=false, swapping_=false, opened_=false, sealed_=false;
