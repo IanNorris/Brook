@@ -199,7 +199,9 @@ class RtxUsbVm:
                     state = 'closed'
         except (ConnectionRefusedError, ConnectionResetError):
             state = 'closed'
-        refused = re.compile(r'tcp: no socket for \S+\u2192%d\b' % guest_port)
+        # Only a SYN (flags=0x02) without a socket is a refusal; a late FIN to an
+        # accepted-then-closed socket logs the same text with other flags.
+        refused = re.compile(r'tcp: no socket for \S+\u2192%d \(flags=0x02\)' % guest_port)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if refused.search(self.log()[mark:]):
