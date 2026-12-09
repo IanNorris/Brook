@@ -139,7 +139,9 @@ static constexpr char kNvGlassBlurDefault[] = "BROOK_NV_GLASS_BLUR=";
 static constexpr char kNvGlassLatchReadyDefault[] = "BROOK_NV_GLASS_LATCH_READY=";
 // glass-rain: read by the Glass supervisor (desktop_supervisor.c); empty = image default (on).
 static constexpr char kGlassRainDefault[] = "BROOK_GLASS_RAIN=";
-static constexpr char kGlassSnowDefault[] = "BROOK_GLASS_SNOW=0";
+// glass-snow: a kill switch read by the Glass supervisor; empty = image default (on for the
+// RTX Glass compositor, off elsewhere). Snow itself is chosen live in Settings.
+static constexpr char kGlassSnowDefault[] = "BROOK_GLASS_SNOW=";
 
 const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
     if (entry == kWaylandShmDamageDefault) {
@@ -164,7 +166,7 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
         const auto value = BootFeatureOverride(flag);
         if (value.data) {
             BootFeatureApplied(flag);
-            return features::Matches(value, "on") ? "BROOK_GLASS_SNOW=1" : kGlassSnowDefault;
+            return features::Matches(value, "on") ? "BROOK_GLASS_SNOW=1" : "BROOK_GLASS_SNOW=0";
         }
     }
 #ifdef BROOK_NV_GSP

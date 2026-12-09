@@ -39,6 +39,7 @@
 #include "glass_rain.h"
 #include "glass_rain_preferences_file.h"
 #include "desktop_snow.h"
+#include "desktop_snow_enable.h"
 #include "desktop_weather_file.h"
 #include "glass_snow_tune.h"
 #include <errno.h>
@@ -115,6 +116,8 @@ struct RenderContext {
     uint32_t *batchScenes;struct Source batchBackdrop;int lastPartial,expiryInjected;
     uint64_t lastPresentNs;
     int nvOutputReady,snowTier;
+    /* Snow pipelines are built lazily, the first time Snow is chosen. */
+    struct DesktopSnowEnable snowEnable;
     struct Source client[BROOK_DESKTOP_LAYER_LIMIT],chrome[BROOK_DESKTOP_LAYER_LIMIT];
     struct Source body[BROOK_DESKTOP_LAYER_LIMIT];
     /* Span-only chrome capture leaves the client interior of chrome[i]
@@ -155,6 +158,7 @@ struct PendingDesktopFrame {
     struct BrookGpuPresentRegions kernelRegions;int hasKernelRegions;
     uint64_t presentCallNs,drawPixels,cursorEpoch;int drawPartial;
     uint64_t rainRevision,snowRevision;
+    unsigned snowHeads,drawHeads; /* outputs the frame drew snow on / drew at all (head-scoped snow stats) */
     struct BrookDesktopBodies bodies;
     float rainApplied;
     int rainEligible;
@@ -234,7 +238,11 @@ static int g_surfaceRecords=1,g_chromeSpans=1,g_chromeSpanCapture=1;
 #ifndef BROOK_DESKTOP_CAP_SNOW
 #define BROOK_DESKTOP_CAP_SNOW 8u
 #endif
-static int g_snowRequested,g_snowCapable,g_snowThrottled;
+/* g_snowRequested: the glass-snow kill switch is on (BROOK_RENDER_SNOW=1).
+ * g_snowFailed: the pipelines were refused; Snow is withdrawn until restart. */
+static int g_snowRequested,g_snowCapable,g_snowThrottled,g_snowFailed;
+static uint64_t g_snowEnables;
+static struct DesktopSnowHeadStats g_snowHeads[SNOW_HEAD_MAX];
 static struct GlassRainPreferencesFile g_snowTuneFile;
 static struct DesktopSnowStyle g_snowStyle={1,1,1,1,1,1,0,1,1,1,1,1,1,1};
 static struct {uint64_t start;unsigned frames,slow,seconds;} g_snowLoad;
@@ -433,6 +441,27 @@ static uint32_t snow_lifecycle(uint32_t window,uint64_t incarnation)
         0L,0L,(long)window,(long)incarnation,0L);
     return result>=BROOK_DESKTOP_SNOW_CLOSED && result<=BROOK_DESKTOP_SNOW_MAXIMIZED?
         (uint32_t)result:BROOK_DESKTOP_SNOW_UNKNOWN;
+}
+
+static int snow_enable_pass(void *quad)
+{
+    return brook_vk_quad_pass_enable_snow(quad);
+}
+
+/* Between frames (this context's quad pass has no frame pending): build the
+ * snow pipelines the first time the resolved weather is Snow. */
+static int snow_enable_step(struct RenderContext *ctx,uint64_t now)
+{
+    const int ready=ctx->quad && desktop_snow_enable_step(&ctx->snowEnable,
+        g_snowRequested && ctx->snowTier && !g_snowFailed,g_weather.kind==BROOK_WEATHER_SNOW,now,
+        snow_enable_pass,ctx->quad,&g_snowEnables);
+    if (ctx->snowEnable.failed && !g_snowFailed) {
+        g_snowFailed=1;
+        g_snowCapable=0;
+        fprintf(stderr,"DESKTOP_SNOW_UNAVAILABLE pipelines refused after %u attempts\n",ctx->snowEnable.attempts);
+        renderer_report_capabilities(g_rendererCapsRequested==UINT32_MAX?0:g_rendererCapsRequested&~BROOK_DESKTOP_CAP_SNOW);
+    }
+    return ready;
 }
 
 static void weather_poll(uint64_t now)
@@ -1077,6 +1106,9 @@ static void backdrop_stats_merge(struct BrookVkBackdropStats *total,struct Brook
     total->tileRebuilds+=s.tileRebuilds;total->tileReuses+=s.tileReuses;
     total->timedFrames+=s.timedFrames;total->atlasTimedFrames+=s.atlasTimedFrames;
     total->snowNs+=s.snowNs;total->snowTimedFrames+=s.snowTimedFrames;
+    for(unsigned h=0;h<BROOK_VK_SNOW_HEADS;++h){
+        total->snowHeadNs[h]+=s.snowHeadNs[h];total->snowHeadTimedFrames[h]+=s.snowHeadTimedFrames[h];
+    }
 }
 static void context_close(int drm,struct RenderContext *ctx){
     backdrop_stats_merge(&g_backdropRetired,brook_vk_quad_pass_backdrop_stats(ctx->quad));
@@ -1141,9 +1173,13 @@ static int context_prepare(int drm,struct RenderContext *ctx,uint32_t width,uint
                 vkGetPhysicalDeviceProperties(physical,&deviceProperties);
                 ctx->snowTier=deviceProperties.vendorID==0x10de && g_nvGlass?2:
                     deviceProperties.vendorID==0x8086?1:0;
-                if(ctx->snowTier && g_snowRequested && !brook_vk_quad_pass_enable_snow(ctx->quad))ctx->snowTier=0;
-                if(g_snowCapable!=(ctx->snowTier!=0)){
-                    g_snowCapable=ctx->snowTier!=0;
+                /* No snow resources at start: the frame path builds them the
+                 * first time Snow is chosen (snow_enable_step). The capability
+                 * means "draws snow when chosen", so the kill switch withholds it. */
+                ctx->snowEnable=(struct DesktopSnowEnable){0};
+                const int snowCapable=ctx->snowTier && g_snowRequested && !g_snowFailed;
+                if(g_snowCapable!=snowCapable){
+                    g_snowCapable=snowCapable;
                     renderer_report_capabilities(g_rendererCapsRequested==UINT32_MAX?0:g_rendererCapsRequested&~BROOK_DESKTOP_CAP_SNOW);
                 }
             }
@@ -1612,6 +1648,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     const char *deferReason=NULL;
     uint64_t rainFrame=0,snowFrame=0;
     const struct SnowPassFrame *snowPlan=NULL;
+    unsigned snowHeads=0;
     unsigned snowAfter[BROOK_DESKTOP_LAYER_LIMIT]={0};
     int rainVisible=0,quadUsed=0;
     uint64_t statsSubmitStart=0,statsGpuNs=0,statsFenceCpuNs=0;
@@ -2169,7 +2206,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
      * more when it stops, and never while no glass is on screen. */
     const uint64_t rainNow=monotonic_ns();
     weather_poll(rainNow);
-    if (g_snowRequested && ctx->snowTier && (g_weather.kind==BROOK_WEATHER_SNOW ||
+    if (snow_enable_step(ctx,rainNow) && (g_weather.kind==BROOK_WEATHER_SNOW ||
         (g_snow && (g_snow->snowing || g_snow->leaving || g_snow->owed.count)))){
         if (!g_snow) g_snow=calloc(1,sizeof(*g_snow));
         if (!g_snowPlan) g_snowPlan=calloc(1,sizeof(*g_snowPlan));
@@ -2226,6 +2263,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             else {
                 snowFrame=desktop_snow_prepare(g_snow,g_snowPlan,&g_weather,&g_snowStyle,snowLedges,ledges,snowCovers,coverLayers,
                     covers,width,height,belowShell,rainNow,fullscreen,ctx->snowTier==1,g_weatherFile.prefill,snow_lifecycle);
+                /* Head-scoped GPU timing: the quad pass splits each batch at these edges. */
+                for (unsigned h=0;h<BROOK_OUTPUTS_MAX;++h) g_snowPlan->heads[h]=g_snow->heads[h].rect;
+                g_snowPlan->head_count=BROOK_OUTPUTS_MAX;
+                snowHeads=desktop_snow_plan_heads(g_snowPlan);
                 snowPlan=g_snowPlan;
             }
             const uint64_t ended=frame_thread_cpu_ns();
@@ -3109,7 +3150,9 @@ nv_quad_replan:
             .kernelRegions=kernelRegions,.hasKernelRegions=hasKernelRegions,.cursorEpoch=cursorEpoch,
             .drawPixels=quadUsed?plan_draw_pixels(ctx->plan):0,.drawPartial=ringImage>=0?ringDrawPartial:attemptPartial,
             .statsLayers=traceLayers,.statsDraws=statsDraws,.statsShaded=statsShaded,.statsDamage=statsDamage,
-            .rainRevision=rainFrame,.snowRevision=quadUsed?snowFrame:0,.rainEligible=quadUsed && rainVisible,.bodies=bodies,
+            .rainRevision=rainFrame,.snowRevision=quadUsed?snowFrame:0,
+            .snowHeads=quadUsed?snowHeads:0,.drawHeads=quadUsed && snowHeads?
+                desktop_snow_draw_heads(g_snowPlan->heads,g_snowPlan->head_count,ctx->plan->regions,ctx->plan->regionCount):0,.rainEligible=quadUsed && rainVisible,.bodies=bodies,
             .rainApplied=quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f,
             .damage={identity.display,identity.generation,width,height,footprint},.overlay=frameOverlay,
             .carryExcess=attemptPartial && desktop_pipeline_carry_excess(ownPixels,regionPixels,desktop_pipeline_carry_slack(g_carrySlack,width,height))};
@@ -3279,6 +3322,10 @@ done:
     if(result==0){
         if(!fullscreenCopied && !fullscreenScanned)client_bodies_presented(&bodies,quadUsed);
         desktop_snow_retire(g_snow,snowFrame,quadUsed && !fullscreenCopied && !fullscreenScanned);
+        if (quadUsed && !fullscreenCopied && !fullscreenScanned && snowHeads)
+            desktop_snow_head_presented(g_snowHeads,snowHeads,
+                desktop_snow_draw_heads(g_snowPlan->heads,g_snowPlan->head_count,ctx->plan->regions,ctx->plan->regionCount),
+                statsGpuValid,statsGpuNs);
         if (statsGpuValid) snow_measure_lite(ctx->snowTier,monotonic_ns(),statsGpuNs);
         glass_rain_record_presented(rainFrame,monotonic_ns(),quadUsed && rainVisible,
             quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f);
@@ -3412,6 +3459,7 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
         uint64_t gpuNs=0;const int gpuValid=p->statsGpuReady && (p->quad?brook_vk_quad_pass_gpu_timestamp_ns(ctx->quad,&gpuNs):
             p->graphics?brook_vk_graphics_pass_gpu_timestamp_ns(ctx->graphics,&gpuNs):brook_vk_renderer_gpu_timestamp_ns(renderer,&gpuNs));
         if (gpuValid) snow_measure_lite(ctx->snowTier,*presented,gpuNs);
+        if (p->quad && p->snowHeads) desktop_snow_head_presented(g_snowHeads,p->snowHeads,p->drawHeads,gpuValid,gpuNs);
         desktop_stats_presented(&g_stats,&(struct DesktopStatsFrame){p->sources,p->visible,p->direct,p->partial,p->graphics,
             *presented,p->traceStart,p->statsSubmitStart,p->statsFence,gpuNs,gpuValid,
             p->quad?DESKTOP_STATS_PATH_QUAD:p->graphics?DESKTOP_STATS_PATH_GRAPHICS:DESKTOP_STATS_PATH_COMPUTE,
@@ -3501,9 +3549,26 @@ static void stats_publish(uint64_t now){
      * closing brace. */
     if(length){
         size_t end=length;while(end && g_statsJson[end-1]!='}')--end;
-        if(end){char tail[3500],intensity[32]="null";
+        if(end){char tail[4800],intensity[32]="null",snowHeadsJson[4*320]="";
             if(g_rainPresented.known)snprintf(intensity,sizeof(intensity),"%.3f",g_rainPresented.intensity);
             const struct BrookVkBackdropStats blur=desktop_backdrop_stats();
+            /* Head-scoped snow (G4): per output, presented snow frames, snow GPU time
+             * clipped to the head, and whole-frame GPU time of snow frames drawing there
+             * ("solo": frames that drew on no other head). The aggregate fields above are
+             * unchanged. */
+            {size_t used=0;
+             for(unsigned h=0;h<SNOW_HEAD_MAX && h<BROOK_OUTPUTS_MAX && g_snow;++h){
+                 const struct QuadRect r=g_snow->heads[h].rect;const struct DesktopSnowHeadStats *s=&g_snowHeads[h];
+                 if(quad_rect_empty(r) && !s->frames)continue;
+                 const int k=snprintf(snowHeadsJson+used,sizeof(snowHeadsJson)-used,
+                     "%s{\"index\":%u,\"id\":%u,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"frames\":%llu,"
+                     "\"gpu_ns\":%llu,\"gpu_timed_frames\":%u,\"frame_gpu_ns\":%llu,\"frame_timed\":%llu,"
+                     "\"solo_frame_gpu_ns\":%llu,\"solo_timed\":%llu}",used?",":"",h,g_snow->heads[h].id,r.x0,r.y0,
+                     r.x1-r.x0,r.y1-r.y0,(unsigned long long)s->frames,(unsigned long long)blur.snowHeadNs[h],
+                     blur.snowHeadTimedFrames[h],(unsigned long long)s->frame_ns,(unsigned long long)s->frame_timed,
+                     (unsigned long long)s->solo_ns,(unsigned long long)s->solo_timed);
+                 if(k<0 || (size_t)k>=sizeof(snowHeadsJson)-used){snowHeadsJson[used]=0;break;}
+                 used+=(size_t)k;}}
             const int n=snprintf(tail,sizeof(tail),",\"scanout\":{\"images\":%u,\"picks\":%llu,\"waits\":%llu,\"starved\":%llu,\"present_defers\":%llu,"
                 "\"full_draws\":%llu,\"partial_draws\":%llu,\"repair_pixels\":%llu},\"overlay_only_skips\":%llu,\"overlay_bands_kept\":%llu,"
                 "\"chrome\":{\"keep\":%d,\"keeps\":%llu,\"keep_misses\":%llu,\"captures\":%llu,\"bytes_copied\":%llu,"
@@ -3521,7 +3586,8 @@ static void stats_publish(uint64_t now){
                 "\"eligible_presented\":%d,\"intensity\":%s,\"frames\":%llu},"
                 "\"snow\":{\"kind\":\"%s\",\"amount\":%u,\"status\":\"%s\",\"phase\":\"%s\","
                 "\"flakes\":%u,\"ledges\":%u,\"particles\":%u,\"frames\":%llu,\"gpu_ns\":%llu,"
-                "\"gpu_timed_frames\":%u,\"cpu_ns\":%llu,\"height_steps\":%llu,\"height_cpu_ns\":%llu,\"height_cpu_max_ns\":%llu}}\n",g_ring.count,
+                "\"gpu_timed_frames\":%u,\"cpu_ns\":%llu,\"height_steps\":%llu,\"height_cpu_ns\":%llu,\"height_cpu_max_ns\":%llu,"
+                "\"enables\":%llu,\"heads\":[%s]}}\n",g_ring.count,
                 (unsigned long long)g_scanoutPicks,(unsigned long long)g_scanoutWaits,(unsigned long long)g_scanoutStarved,
                 (unsigned long long)g_scanoutPresentDefers,
                 (unsigned long long)g_scanoutFullDraws,(unsigned long long)g_scanoutPartialDraws,(unsigned long long)g_scanoutRepairPixels,
@@ -3547,7 +3613,7 @@ static void stats_publish(uint64_t now){
                 glass_rain_effective_override(&g_rain)!=GLASS_RAIN_OVERRIDE_NONE,g_rain.enabled,g_rain.paused,glass_rain_source_available(&g_rain),g_rainPresented.eligible,intensity,
                 (unsigned long long)g_rainFrames,brook_weather_kind_keys[g_weather.kind],g_weather.amount_percent,
                 g_weather.kind!=BROOK_WEATHER_SNOW && !(g_snow && g_snow->leaving)?"off":
-                    !g_snowCapable?"unsupported":!g_snowRequested?"off":g_snowThrottled?"throttled":
+                    !g_snowRequested?"off":!g_snowCapable?"unsupported":g_snowThrottled?"throttled":
                     !g_snow?"clear":g_snow->paused?"fullscreen-paused":
                     g_snow->shower.falling || g_snow->ending || g_snow->leaving?"falling":"clear",
                 g_snow && g_snow->leaving?"weather-fade":g_snow && g_snow->ending?"shower-ending":"steady",
@@ -3555,7 +3621,7 @@ static void stats_publish(uint64_t now){
                 g_snow && !g_snow->paused?g_snow->particles:0,(unsigned long long)(g_snow?g_snow->frames:0),
                 (unsigned long long)blur.snowNs,blur.snowTimedFrames,(unsigned long long)(g_snow?g_snow->cpu_ns:0),
                 (unsigned long long)(g_snow?g_snow->cpu_steps:0),(unsigned long long)(g_snow?g_snow->height_cpu_ns:0),
-                (unsigned long long)(g_snow?g_snow->height_cpu_max_ns:0));
+                (unsigned long long)(g_snow?g_snow->height_cpu_max_ns:0),(unsigned long long)g_snowEnables,snowHeadsJson);
             if(n>0 && (size_t)n<sizeof(tail) && end-1+(size_t)n<sizeof(g_statsJson)){memcpy(g_statsJson+end-1,tail,(size_t)n);length=end-1+(size_t)n;}
             /* "timeline":[[start,submit,fence,present_call,presented (us), image, partial, draw_pixels, commit],...] */
             char rows[DESKTOP_TIMELINE*120+640+2560];size_t used=0;

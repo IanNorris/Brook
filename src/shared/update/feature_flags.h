@@ -161,8 +161,12 @@ inline constexpr Flag kFlags[] = {
     {"tpm-orderly-shutdown", "Prepare the TPM for an orderly shutdown after storage is flushed",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    // 9 Dec (Ian D1/D3): a kill switch, not the toggle. Snow is chosen live in Settings >
+    // Appearance > Weather; the renderer creates its pipelines only when Snow is first chosen.
+    // "off" never creates them. Unset follows the image: on for the RTX Glass compositor (the
+    // supervisor applies it), off elsewhere (the Intel lite tier is not shipped).
     {"glass-snow", "Snow on windows (supported Vulkan compositor)",
-     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "off", "on", nullptr, 0},
     {"logical-file-io", "Attribute accepted file bytes to the writing process group",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},

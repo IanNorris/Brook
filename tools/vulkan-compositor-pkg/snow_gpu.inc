@@ -6,6 +6,7 @@ enum { SNOW_HEIGHT_BYTES = GLASS_SNOW_MAX_LEDGES * GLASS_SNOW_MAX_SAMPLES };
 enum { SNOW_STAGING_BYTES = SNOW_HEIGHT_BYTES + SNOW_BURST_MAX * sizeof(struct SnowBurst) };
 _Static_assert(sizeof(struct SnowBurst)==24 && offsetof(struct SnowBurst,start)==16,"snow burst ABI");
 _Static_assert(sizeof(struct SnowPush)==80 && offsetof(struct SnowPush,info)==64,"snow push ABI");
+_Static_assert((int)SNOW_HEAD_MAX==(int)BROOK_VK_SNOW_HEADS,"snow heads timed by the quad pass");
 
 static void snow_gpu_destroy(BrookVkQuadPass *p)
 {
@@ -238,35 +239,64 @@ static void snow_gpu_upload(BrookVkQuadPass *p,const struct SnowPassFrame *frame
     }
 }
 
-static int snow_gpu_record(BrookVkQuadPass *p,const struct QuadPlan *plan,const struct SnowPassFrame *frame,
-                           unsigned *next,unsigned layer)
+/* Draws one batch's pieces that fall inside area (outside every head when
+ * area is NULL), in a timed scope tagged with head (1 + output index). */
+static int snow_gpu_record_area(BrookVkQuadPass *p,const struct QuadPlan *plan,const struct SnowPassFrame *frame,
+                                const struct SnowBatch *b,const struct QuadRect *area,unsigned head)
 {
-    if (!frame) return 0;
     struct SnowGpu *s=&p->snow;
-    int changed=0;
-    while (*next<frame->batch_count && frame->batches[*next].before_layer<=layer) {
-        const struct SnowBatch *b=&frame->batches[(*next)++];
-        int bound=0,timing=0;
-        for (unsigned j=0;j<b->clip_count;++j) {
-            const struct QuadRect clip=frame->clips[b->clip_start+j];
-            for (unsigned i=0;i<plan->regionCount;++i) {
-                const struct QuadRect r=quad_rect_intersect(plan->regions[i],clip);
-                if (quad_rect_empty(r)) continue;
+    int bound=0,timing=0,changed=0;
+    for (unsigned j=0;j<b->clip_count;++j) {
+        const struct QuadRect clip=frame->clips[b->clip_start+j];
+        for (unsigned i=0;i<plan->regionCount;++i) {
+            struct QuadRect pieces[QUAD_PLAN_MAX_PIECES];
+            unsigned n=0;
+            const struct QuadRect r=quad_rect_intersect(plan->regions[i],clip);
+            if (quad_rect_empty(r)) continue;
+            if (area) {
+                pieces[0]=quad_rect_intersect(r,*area);
+                n=!quad_rect_empty(pieces[0]);
+            } else {
+                pieces[0]=r;n=1;
+                /* The remainder is never scanned out; if it fragments past the
+                 * piece cap, skip it rather than draw a head's pixels twice. */
+                for (unsigned h=0;h<frame->head_count && h<SNOW_HEAD_MAX && n;++h)
+                    if (!quad_rect_empty(frame->heads[h]) && !quad_subtract(pieces,&n,frame->heads[h])) n=0;
+            }
+            for (unsigned k=0;k<n;++k) {
                 if (!bound) {
-                    timing=quad_chrome_begin(p,QUAD_GPU_SNOW);
+                    timing=quad_chrome_begin_head(p,QUAD_GPU_SNOW,head);
                     vkCmdBindPipeline(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,s->pipeline[b->kind]);
                     vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,s->layout,0,1,&s->set,0,NULL);
                     vkCmdPushConstants(p->command,s->layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
                                        0,sizeof(b->push),&b->push);
                     bound=1;
                 }
-                const VkRect2D scissor={{r.x0,r.y0},{(uint32_t)(r.x1-r.x0),(uint32_t)(r.y1-r.y0)}};
+                const struct QuadRect d=pieces[k];
+                const VkRect2D scissor={{d.x0,d.y0},{(uint32_t)(d.x1-d.x0),(uint32_t)(d.y1-d.y0)}};
                 vkCmdSetScissor(p->command,0,1,&scissor);
                 vkCmdDraw(p->command,4,b->count,0,b->first);
                 changed=1;
             }
         }
-        quad_chrome_end(p,timing);
+    }
+    quad_chrome_end(p,timing);
+    return changed;
+}
+
+static int snow_gpu_record(BrookVkQuadPass *p,const struct QuadPlan *plan,const struct SnowPassFrame *frame,
+                           unsigned *next,unsigned layer)
+{
+    if (!frame) return 0;
+    int changed=0;
+    while (*next<frame->batch_count && frame->batches[*next].before_layer<=layer) {
+        const struct SnowBatch *b=&frame->batches[(*next)++];
+        /* Scissor pieces of one batch are disjoint, so their order is free:
+         * draw head by head to time each head's share. */
+        for (unsigned h=0;h<frame->head_count && h<SNOW_HEAD_MAX;++h)
+            if (!quad_rect_empty(frame->heads[h]))
+                changed|=snow_gpu_record_area(p,plan,frame,b,&frame->heads[h],h+1);
+        changed|=snow_gpu_record_area(p,plan,frame,b,NULL,0);
     }
     return changed;
 }

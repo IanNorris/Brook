@@ -47,7 +47,9 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-weather-") as tmp:
     child.write_text('#!/bin/sh\nprintf "%s %s\\n" "$BROOK_RENDER_SNOW" "$BROOK_RENDER_RAIN" > "$BROOK_TEST_SEEN"\n'
                      'exec sleep 10\n')
     child.chmod(0o755)
-    for request, expected in ((None,"0"), ("0","0"), ("1","1"), ("invalid","0")):
+    # glass-snow is a kill switch (9 Dec): without the NVIDIA Glass compositor an unset or empty
+    # value keeps Snow off (the Intel lite tier is not shipped); "1" still opts in.
+    for request, expected in ((None,"0"), ("","0"), ("0","0"), ("1","1"), ("invalid","0")):
         env = dict(os.environ, BROOK_TEST_SEEN=str(seen), BROOK_RENDER_SNOW="1", BROOK_GLASS_RAIN="0")
         env.pop("BROOK_GLASS_SNOW",None)
         if request is not None:
@@ -229,6 +231,17 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
     subprocess.run(argv, env=dict(env, BROOK_NV_GLASS_BLUR="1"), capture_output=True, timeout=5, check=True)
     assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
     seen.unlink()
+    # glass-snow on the NVIDIA Glass compositor: unset/empty is the RTX image default (on, a kill
+    # switch); only an explicit "0" (Features off) withholds Snow from the renderer.
+    child.write_text('#!/bin/sh\nprintf "%s\\n" "$BROOK_RENDER_SNOW" >> "$BROOK_TEST_SEEN"\nexit 78\n')
+    for request, expected in ((None,"1"), ("","1"), ("1","1"), ("0","0"), ("invalid","0")):
+        snowEnv = dict(env, BROOK_RENDER_SNOW="1" if expected=="0" else "0")
+        snowEnv.pop("BROOK_GLASS_SNOW", None)
+        if request is not None:
+            snowEnv["BROOK_GLASS_SNOW"] = request
+        subprocess.run(argv, env=snowEnv, capture_output=True, timeout=5, check=True)
+        assert seen.read_text().splitlines() == [expected], (request, seen.read_text())
+        seen.unlink()
     child.write_text(
         "#!/bin/sh\n"
         'printf "attempt\\n" >> "$BROOK_TEST_SEEN"\n'

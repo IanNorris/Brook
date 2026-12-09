@@ -38,6 +38,7 @@ struct DesktopSnow {
     int snowing, leaving, paused, ending;
 };
 _Static_assert(sizeof(struct DesktopSnow)+sizeof(struct SnowPassFrame)<=128*1024,"bounded snow controller and frame plan");
+_Static_assert(BROOK_OUTPUTS_MAX<=SNOW_HEAD_MAX,"every output can be timed as a snow head");
 struct DesktopSnowLedgeInput {
     struct BrookDesktopSurface surface;
     unsigned layer;

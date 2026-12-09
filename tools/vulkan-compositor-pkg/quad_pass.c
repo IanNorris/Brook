@@ -127,6 +127,7 @@ struct BrookVkQuadPass {
     int timingBlurOnly;
     unsigned timestampNext,timestampCount;
     uint8_t timestampClass[QUAD_TIMESTAMP_COUNT/2];
+    uint8_t timestampHead[QUAD_TIMESTAMP_COUNT/2]; /* snow: 1 + output index of the timed pair, 0 = untagged */
     int atlasTimed,chromeTimed,timingOverflow;
     struct BrookVkBackdropStats backdropStats;
     struct BrookVkQuadFrameTiming frameTiming;int frameTimingValid;
@@ -135,6 +136,7 @@ struct BrookVkQuadPass {
 };
 
 static int quad_chrome_begin(BrookVkQuadPass *,unsigned);
+static int quad_chrome_begin_head(BrookVkQuadPass *,unsigned,unsigned);
 static void quad_chrome_end(BrookVkQuadPass *,int);
 #include "snow_gpu.inc"
 
@@ -831,10 +833,15 @@ static void quad_blend_barrier(BrookVkQuadPass *p)
 
 static int quad_chrome_begin(BrookVkQuadPass *p,unsigned category)
 {
+    return quad_chrome_begin_head(p,category,0);
+}
+static int quad_chrome_begin_head(BrookVkQuadPass *p,unsigned category,unsigned head)
+{
     if(!p->timestamps || p->timestampCount<=QUAD_FIXED_TIMESTAMPS)return 0;
     p->chromeTimed=1;
     if(p->timestampNext+1>=p->timestampCount){p->timingOverflow=1;return 0;}
     p->timestampClass[p->timestampNext/2]=(uint8_t)category;
+    p->timestampHead[p->timestampNext/2]=(uint8_t)head;
     vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,p->timestampNext++);
     return 1;
 }
@@ -1424,12 +1431,17 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
         const int glassValid=!draws || vkGetQueryPoolResults(p->device,p->timestamps,QUAD_FIXED_TIMESTAMPS,draws,draws*sizeof(uint64_t),
             ticks+QUAD_FIXED_TIMESTAMPS,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
         if(atlasValid && glassValid){
-            uint64_t sums[QUAD_GPU_CLASSES]={0};
+            uint64_t sums[QUAD_GPU_CLASSES]={0},snowHeads[BROOK_VK_SNOW_HEADS]={0};
             sums[QUAD_GPU_ATLAS]=(uint64_t)((double)((ticks[3]-ticks[2])&mask)*p->timestampPeriod);
             for(unsigned i=QUAD_FIXED_TIMESTAMPS;i<p->timestampNext;i+=2){
-                const unsigned category=p->timestampClass[i/2];
-                if(category && category<QUAD_GPU_CLASSES)
-                    sums[category]+=(uint64_t)((double)((ticks[i+1]-ticks[i])&mask)*p->timestampPeriod);
+                const unsigned category=p->timestampClass[i/2],head=p->timestampHead[i/2];
+                const uint64_t ns=(uint64_t)((double)((ticks[i+1]-ticks[i])&mask)*p->timestampPeriod);
+                if(category && category<QUAD_GPU_CLASSES)sums[category]+=ns;
+                if(category==QUAD_GPU_SNOW && head && head<=BROOK_VK_SNOW_HEADS)snowHeads[head-1]+=ns;
+            }
+            for(unsigned h=0;h<BROOK_VK_SNOW_HEADS;++h){
+                p->backdropStats.snowHeadNs[h]+=snowHeads[h];
+                p->backdropStats.snowHeadTimedFrames[h]+=snowHeads[h]!=0;
             }
             p->backdropStats.atlasNs+=sums[QUAD_GPU_ATLAS];p->backdropStats.glassNs+=sums[QUAD_GPU_GLASS];
             p->backdropStats.atlasTimedFrames+=p->atlasTimed;
