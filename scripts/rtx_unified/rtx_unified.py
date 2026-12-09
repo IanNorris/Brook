@@ -108,6 +108,7 @@ RECEIPT_SHA = "3638bebaf8c064b900ec51ebf12e7153bd97ddc7f61af6fcc192c5526cc39c39"
 PUBLIC_POLICY_SHA = "14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9"
 PREVIOUS_ABI = (31, 445768, 50)
 DEFAULT_OUT = Path("/data/Programming/Brook/rtx-smoke/unified-9dec")
+JOBS = "6"   # MEMORY LIMIT (agent brief, 9 Dec): ninja -j6
 KERNEL_CAP = 8 * 1024 * 1024          # reported; enforced only with --enforce-8mib
 KERNEL_HARD_CAP = 16 * 1024 * 1024    # loader limit used by the 6 Dec assembler
 
@@ -182,7 +183,7 @@ class BuildLock:
         available = int(next(l.split()[1] for l in open("/proc/meminfo") if l.startswith("MemAvailable:")))
         if available < 8 * 1024 * 1024:
             raise SystemExit(f"MemAvailable {available} KiB < 8 GiB")
-        log(f"build lock held, MemAvailable={available} KiB, jobs=8")
+        log(f"build lock held, MemAvailable={available} KiB, jobs={JOBS}")
         return self
 
     def __exit__(self, *exc):
@@ -202,13 +203,22 @@ def config_from_args(args):
         extra[name] = value
     if args.bootstrap_remote:
         extra[args.bootstrap_remote] = "ON"
+    if args.qemu_panel:
+        extra["BROOK_RTX_PAIRING_QEMU_PANEL"] = "ON"
+    if args.pairing_build and args.pairing_worker:
+        raise SystemExit("use --pairing-build or --pairing-worker, not both")
     worker = str(Path(args.pairing_worker).resolve(strict=True)) if args.pairing_worker else None
     variant = args.variant or "-".join(filter(None, [
-        "pairing" if worker else "prepairing",
+        "pairing" if (worker or args.pairing_build) else "prepairing",
         "allowlist" if policy == "bcfaa4fe-public" else "keyless",
         "receiver" if args.pairing_receiver else None,
+        "qemupanel" if args.qemu_panel else None,
+        "inputtrace" if args.input_trace else None,
         "bootstrap" if args.bootstrap_remote else None]))
+    if args.pairing_build:
+        worker = str(ROOT / "build/rtx-unified" / variant / "pairing/BRKPAIR.ELF")
     return {"variant": variant, "policy": policy, "pairing_worker": worker,
+            "pairing_build": bool(args.pairing_build), "input_trace": bool(args.input_trace),
             "pairing_receiver": bool(args.pairing_receiver), "extra_kernel_options": extra,
             "bootstrap_remote_option": args.bootstrap_remote, "label": args.label}
 
@@ -233,7 +243,7 @@ def load_state(config):
     head = require_clean_head()
     if state["head"] != head:
         raise SystemExit(f"components were built at {state['head']}, HEAD is {head}")
-    for key in ("policy", "pairing_worker", "pairing_receiver", "extra_kernel_options"):
+    for key in ("policy", "pairing_worker", "pairing_receiver", "extra_kernel_options", "input_trace"):
         if state["config"][key] != config[key]:
             raise SystemExit(f"configuration {key} differs from the components build")
     return state
@@ -306,6 +316,17 @@ def kernel_definitions(config, p):
     if config["pairing_worker"]:
         digest = sha(config["pairing_worker"])
     definitions.append(f"-DBROOK_RTX_PAIRING_WORKER_SHA256={digest}")
+    if digest:
+        # The pairing WP0 builder owns the worker -> digest -> kernel flag contract;
+        # refuse to diverge from it.
+        from build_rtx_pairing_set import kernel_flags
+        extra = config["extra_kernel_options"]
+        theirs = kernel_flags(config["pairing_worker"], policy, extra.get("BROOK_RTX_PAIRING_QEMU_PANEL") == "ON",
+                              [f"{k}={v}" for k, v in extra.items() if k != "BROOK_RTX_PAIRING_QEMU_PANEL"])
+        ours = {**options, "BROOK_RTX_PAIRING_WORKER_SHA256": digest, "BROOK_BRIDGE_V3_OPERATOR_KEYS_FILE": policy}
+        mismatch = {k: (ours.get(k), v) for k, v in theirs.items() if ours.get(k) != v}
+        if mismatch:
+            raise SystemExit(f"kernel flags differ from build_rtx_pairing_set.py: {mismatch}")
     return options, definitions, policy, digest
 
 
@@ -326,7 +347,7 @@ def build_kernel(config, p, e, logf):
     # The first link emits the generated symbol table; the second finishes it
     # in the same build tree (6 Dec finish-unified-components.sh).
     for _ in range(2):
-        run(["cmake", "--build", p["kernel"], "--parallel", "8"], env=e, stdout=logf, stderr=sp.STDOUT)
+        run(["cmake", "--build", p["kernel"], "--parallel", JOBS], env=e, stdout=logf, stderr=sp.STDOUT)
     cache = dict(re.findall(r"^([A-Z0-9_]+):BOOL=(ON|OFF)$", (p["kernel"] / "CMakeCache.txt").read_text(), re.M))
     for name, value in options.items():
         assert cache.get(name) == value, (name, cache.get(name), value)
@@ -405,7 +426,7 @@ def build_cwshell(p, e, logf):
          f"-DPNG_LIBRARY={PNG}/lib/libpng.a", f"-DPNG_PNG_INCLUDE_DIR={PNG_DEV}/include",
          f"-DZLIB_LIBRARY={ZLIB}/lib/libz.a", f"-DZLIB_INCLUDE_DIR={ZLIB_DEV}/include"],
         env=e, stdout=logf, stderr=sp.STDOUT)
-    run(["cmake", "--build", shell, "-j8"], env=e, stdout=logf, stderr=sp.STDOUT)
+    run(["cmake", "--build", shell, "-j" + JOBS], env=e, stdout=logf, stderr=sp.STDOUT)
     staged = p["proof"] / "CWSHELL.ELF"
     shutil.copyfile(shell / "CWSHELL.ELF", staged)
     run([f"{MUSL}/x86_64-unknown-linux-musl-strip", "--strip-debug", staged])
@@ -452,6 +473,37 @@ def build_settings(p, e):
     return stage / "brook-settings", tests
 
 
+WAYLAND_EXPR = ("let pkgs = import ./nix/nixpkgs.nix {}; in pkgs.callPackage ./tools/waylandd-pkg "
+                 "{ enableVulkanCompositor = true; vulkanHeaders = pkgs.vulkan-headers; "
+                 "vulkanLoader = pkgs.vulkan-loader; }")
+
+
+def runtime_signature(binary):
+    dynamic = out(["readelf", "-dW", binary])
+    interpreter = re.search(r"Requesting program interpreter: (.+)\]", out(["readelf", "-lW", binary]))
+    return (interpreter[1] if interpreter else None, re.findall(r"Shared library: \[(.+)\]", dynamic),
+            re.findall(r"Library runpath: \[(.+)\]", dynamic))
+
+
+def build_waylandd(p, e):
+    """WAYLANDD + BROOKXWM from this source (content-free input trace), same recipe as
+    build_dell_image.build_boot_services. The set reuses the SSD's /nix closure, so the
+    runtime signature must match the template's binaries exactly (checked at assembly)."""
+    with open(p["proof"] / "waylandd-nix.log", "w") as logf:
+        result = run(["nix-build", "--no-out-link", "--cores", JOBS, "-E", WAYLAND_EXPR], cwd=ROOT, env=e,
+                     stdout=sp.PIPE, stderr=logf, text=True)
+    package = Path(result.stdout.strip().splitlines()[-1])
+    staged = {}
+    for name, binary in (("WAYLANDD", "waylandd"), ("BROOKXWM", "brook-xwm")):
+        target = p["proof"] / name
+        if target.exists():
+            target.unlink()
+        shutil.copyfile(package / "bin" / binary, target)
+        staged[name] = [str(package / "bin" / binary), sha(target)]
+    staged["package"] = str(package)
+    return staged
+
+
 def phase_components(config):
     verify_toolchain()
     head = require_clean_head()
@@ -460,6 +512,15 @@ def phase_components(config):
     e = env()
     with BuildLock():
         verify_submodules()
+        if config["pairing_build"]:
+            worker = Path(config["pairing_worker"])
+            if worker.parent.exists():
+                shutil.rmtree(worker.parent)
+            run([sys.executable, ROOT / "scripts/build_rtx_pairing_set.py", "worker", "--provider", PAIRING_PROVIDER,
+                 "--compiler", MUSL + "/x86_64-unknown-linux-musl-g++", "--out", worker.parent], env=e, cwd=ROOT)
+            log("BRKPAIR.ELF", sha(worker), worker.stat().st_size)
+        wayland = build_waylandd(p, e)
+        log("waylandd", wayland)
         with open(p["proof"] / "kernel-build.log", "w") as logf:
             options, digest = build_kernel(config, p, e, logf)
         kernel = p["kernel"] / "BROOK.elf"
@@ -480,7 +541,9 @@ def phase_components(config):
                          "drivers": {m.stem: sha(m) for m in sorted((p["kernel"] / "drivers").glob("*.mod"))},
                          "VKRENDER.ELF": sha(renderer), "VKSUP.ELF": sha(p["renderer"] / "VKSUP.ELF"),
                          "CWSHELL.ELF": sha(cwshell),
-                         "brook-settings": [str(settings), sha(settings)]},
+                         "brook-settings": [str(settings), sha(settings)], "wayland": wayland,
+                         "BRKPAIR.ELF": [config["pairing_worker"], sha(config["pairing_worker"])]
+                         if config["pairing_worker"] else None},
              "tests": {"cwshell_ctest_rc": shell_tests, "settings": settings_tests,
                        "renderer_package": package_tests}}
     p["state"].write_text(json.dumps(state, indent=2) + "\n")
@@ -631,6 +694,15 @@ def phase_assemble(config, out_root):
         replace[f"::/DRIVERS/{driver.upper()}.MOD"] = module.read_bytes()
     if config["pairing_worker"]:
         replace["::/BOOT/BRKPAIR.ELF"] = Path(config["pairing_worker"]).read_bytes()
+    for name in ("WAYLANDD", "BROOKXWM"):
+        built = p["proof"] / name
+        with tempfile.NamedTemporaryFile(dir=p["proof"]) as old:
+            old.write(read_member(ARCHIVE / "INITRD.IMG", f"::/BOOT/BIN/{name}"))
+            old.flush()
+            assert runtime_signature(built) == runtime_signature(old.name), f"{name} runtime closure differs"
+        replace[f"::/BOOT/BIN/{name}"] = built.read_bytes()
+    if config["input_trace"]:
+        replace["::/ETC/xwayland-input-trace"] = b"1\n"
     template_init = read_member(ARCHIVE / "INITRD.IMG", "::/BOOT/INIT.RC")
     if keyless:
         assert template_init.count(HWSTATUS_LINE) == 1
@@ -647,7 +719,9 @@ def phase_assemble(config, out_root):
         image = stage / "INITRD.IMG"
         template = ARCHIVE / "INITRD.IMG"
         entries = set(fat_entries(template))
-        included = {e for e in entries if not (keyless and blocked_member(e))}
+        # The input trace marker is never carried from the template (opt-in only).
+        included = {e for e in entries if not (keyless and blocked_member(e))
+                    and e.casefold() != "::/etc/xwayland-input-trace"}
         removed = sorted(e[3:] for e in entries - included)
         with image.open("xb") as disk:  # fresh zero-filled FAT: no slack from the template
             disk.truncate(template.stat().st_size)
@@ -825,6 +899,9 @@ def phase_readback(config, candidate):
     assert after["BOOT/VKRENDER.ELF"] == (p["renderer"] / "VKRENDER.ELF").read_bytes()
     assert after["BOOT/CWSHELL.ELF"] == (p["proof"] / "CWSHELL.ELF").read_bytes()
     assert after["BOOT/VKSUP.ELF"] == (p["renderer"] / "VKSUP.ELF").read_bytes()
+    for name in ("WAYLANDD", "BROOKXWM"):
+        assert after[f"BOOT/BIN/{name}"] == (p["proof"] / name).read_bytes()
+    assert ("ETC/XWAYLAND-INPUT-TRACE" in after) == bool(state["config"]["input_trace"]), "input trace marker"
     for driver in manifest["initrd"]["drivers"]:
         assert after[f"DRIVERS/{driver.upper()}.MOD"] == (p["kernel"] / "drivers" / f"{driver}.mod").read_bytes()
     usb = sp.check_output(["mtype", "-i", CONFIRMED / "INITRD.IMG", "::/ETC/usb-system"])
@@ -948,6 +1025,12 @@ def main():
     parser.add_argument("--bootstrap-allowlist", action="store_true", help="d03c4f17 one-set public allowlist")
     parser.add_argument("--bootstrap-remote", metavar="CMAKE_OPTION", help="db9b223c one-off remote bootstrap option")
     parser.add_argument("--pairing-worker", metavar="BRKPAIR.ELF")
+    parser.add_argument("--pairing-build", action="store_true",
+                        help="build BRKPAIR.ELF with scripts/build_rtx_pairing_set.py worker (pinned provider)")
+    parser.add_argument("--qemu-panel", action="store_true",
+                        help="BROOK_RTX_PAIRING_QEMU_PANEL=ON (QEMU only; never for hardware)")
+    parser.add_argument("--input-trace", action="store_true",
+                        help="ship /etc/xwayland-input-trace (opt-in debug; default off)")
     parser.add_argument("--pairing-receiver", action="store_true")
     parser.add_argument("--kernel-option", action="append", default=[], metavar="BROOK_NAME=ON|OFF")
     parser.add_argument("--variant", help="build subdirectory name (default derived from options)")

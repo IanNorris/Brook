@@ -71,7 +71,7 @@ def main():
     parser.add_argument("set", type=Path)
     parser.add_argument("evidence", type=Path, help="new directory for COM1 log, screenshot and summary")
     parser.add_argument("--seconds", type=int, default=150)
-    parser.add_argument("--memory", default="6G")
+    parser.add_argument("--memory", default="4G")
     args = parser.parse_args()
     source = args.set.resolve(strict=True)
     evidence = args.evidence
@@ -95,8 +95,10 @@ def main():
                 "-vga", "std", "-display", "none", "-nic", "none", "-no-reboot",
                 "-serial", f"file:{serial}", "-qmp", f"unix:{monitor},server=on,wait=off"]
         (evidence / "qemu-argv.json").write_text(json.dumps(argv, indent=2) + "\n")
-        with open("/tmp/brook-qemu.lock", "w") as lock:
-            print("waiting for /tmp/brook-qemu.lock", flush=True)
+        # MEMORY LIMIT (agent brief, 9 Dec): QEMU runs under both locks, 4 GB guest.
+        with open("/tmp/brook-build.lock", "w") as build_lock, open("/tmp/brook-qemu.lock", "w") as lock:
+            print("waiting for /tmp/brook-build.lock and /tmp/brook-qemu.lock", flush=True)
+            fcntl.flock(build_lock, fcntl.LOCK_EX)
             fcntl.flock(lock, fcntl.LOCK_EX)
             started = time.time()
             proc = sp.Popen(argv, env=env, stdout=open(evidence / "qemu-stdout.log", "w"), stderr=sp.STDOUT)
