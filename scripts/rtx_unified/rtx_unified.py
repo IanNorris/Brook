@@ -851,7 +851,8 @@ def phase_readback(config, candidate):
             assert sha256(after["BOOT/" + name]).hexdigest() == digest
     assert after["BOOT/CWSUP.ELF"] == before["BOOT/CWSUP.ELF"]
     assert not git("diff", "--name-only", "4e6d3452b43ca89385699bf87a1a71866c1d8937", "HEAD", "--",
-                   "tools/desktop-supervisor-pkg"), "CWSUP source changed: rebuild CWSUP.ELF"
+                   "tools/vulkan-compositor-pkg/clearwater_supervisor.c",
+                   "tools/vulkan-compositor-pkg/clearwater-supervisor.nix"), "CWSUP source changed: rebuild CWSUP.ELF"
     triple = (manifest["shell_wire"], manifest["shell_snapshot_bytes"], manifest["shell_feature_rows"])
     abi = state["abi"]
     assert triple == (abi["wire"], abi["snapshot_bytes"], abi["feature_rows"])
