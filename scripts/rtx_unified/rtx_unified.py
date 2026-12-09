@@ -373,7 +373,7 @@ def renderer_tests(p, e):
     native = p["renderer"]
     results = {}
     package = (ROOT / "tools/vulkan-compositor-pkg/default.nix").read_text()
-    names = ["desktop_snow_test", "desktop_snow_enable_test", "glass_snow_tune_test", "quad_plan_test",
+    names = ["glass_rain_test", "desktop_snow_test", "desktop_snow_enable_test", "glass_snow_tune_test", "quad_plan_test",
              "desktop_head_damage_test", "desktop_supervisor_restart_test"]
     for name in names:
         if not (native / f"{name}.c").exists() or f"{name}.c" not in package:
