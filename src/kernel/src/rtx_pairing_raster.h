@@ -25,6 +25,11 @@ public:
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     void ClearPrepared();
+    // Sealed and presenting (lease Opaque) only: the pixels the display CE
+    // copies on every present. The one permitted writer is the code-stage
+    // countdown refresh, which repaints its own non-secret rectangle through
+    // the checked worker-view path. Null before seal and once cleaning starts.
+    uint32_t* PresentingBuffer();
     bool Seal(const nvdisp::PairingCleanRaster& frame,NvCeRect rect);
     RtxPairingNvLease& Lease() { return lease_; }
     const RtxPairingNvLease& Lease() const { return lease_; }

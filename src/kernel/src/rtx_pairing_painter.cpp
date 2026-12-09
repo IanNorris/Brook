@@ -140,7 +140,8 @@ bool RtxPairingPaintCheckedView(RtxPairingRaster& raster,const RtxPairingCapture
         endpoint[n++]=view.fingerprint[i];
     }
     Centered(dl,style,layout.address,endpoint,Font::Label,Style::Secondary);
-    // A static countdown: the panel is sealed once and is not repainted.
+    // The first value; RtxPairingPaintCountdown repaints this rectangle on
+    // the sealed panel while it is shown.
     PairingCountdownText(countdown,PairingCountdownSeconds(view.expiryMs,now));
     dl.Text(Font::Body,layout.countdown.x,layout.countdown.y+(layout.countdown.h-style.Line(Font::Body))/2,
             countdown,Style::Secondary,layout.countdown.w);
@@ -168,6 +169,42 @@ bool RtxPairingPaintCheckedView(RtxPairingRaster& raster,const RtxPairingCapture
     Wipe(first);
     Wipe(second);
     Wipe(endpoint);
+    Wipe(countdown);
+    return true;
+}
+bool RtxPairingPaintCountdown(RtxPairingRaster& raster,const RtxPairingCaptureFence& capture,
+                              RtxPairingPaintIdentity identity,const debug_pairing::LocalView& view,
+                              const ChromeStyle& style,uint64_t now)
+{
+    auto* pixels=raster.PresentingBuffer();
+    if(!pixels || !capture.Holds(identity.guard,true) || !identity.state || !identity.code ||
+       identity.state!=view.stateGeneration || identity.code!=view.codeGeneration ||
+       view.expiryMs<=now || !style.metrics || !style.fonts || !CompleteField(view.qr))return false;
+    // The layout depends on the QR size, exactly as in the full paint.
+    size_t count=0;
+    while(view.qr[count])++count;
+    PairingQr qr{};
+    if(!qr.Encode(reinterpret_cast<const uint8_t*>(view.qr),count))return false;
+    const uint32_t width=raster.Width(), height=raster.Height();
+    const auto layout=RtxPairingLayoutPanel(RtxPairingPanelKind::Code,width,height,*style.metrics,qr.Modules());
+    qr.Clear();
+    const auto box=layout.countdown;
+    if(!layout.module || box.x<0 || box.y<0 || box.w<=0 || box.h<=0 ||
+       uint32_t(box.x+box.w)>width || uint32_t(box.y+box.h)>height)return false;
+    // A target over just this rectangle of the presenting raster: nothing
+    // outside it (QR, words, fingerprint) is touched.
+    // Panel coordinates as in the full paint, clipped by the target.
+    ChromeTarget target{pixels+uint64_t(box.y)*width+uint32_t(box.x),width,uint32_t(box.w),uint32_t(box.h)};
+    target.originX=box.x;
+    target.originY=box.y;
+    Storage storage{};
+    auto dl=ChromeListOn(storage);
+    char countdown[24]{};
+    PairingCountdownText(countdown,PairingCountdownSeconds(view.expiryMs,now));
+    dl.Fill(box.x,box.y,box.w,box.h,Style::Background);
+    dl.Text(Font::Body,box.x,box.y+(box.h-style.Line(Font::Body))/2,countdown,Style::Secondary,box.w);
+    ChromeExecute(dl,target,*style.fonts);
+    Wipe(storage.text);
     Wipe(countdown);
     return true;
 }

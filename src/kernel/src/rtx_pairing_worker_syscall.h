@@ -29,6 +29,13 @@ bool RtxPairingFenceWorkerService(const RtxPairingWorkerService& service,uint64_
 bool RtxPairingPaintWorkerView(const RtxPairingWorkerService& service,uint64_t incarnation,
                                uint64_t serviceGeneration,RtxPairingPaintIdentity identity,
                                RtxPairingRaster& raster,const ChromeStyle& style);
+// The live countdown of the sealed, presenting code panel. The same service,
+// fence and private-view checks as the full paint; only the countdown
+// rectangle of the presenting raster is written. A failure leaves the last
+// value on screen.
+bool RtxPairingRefreshWorkerCountdown(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                      uint64_t serviceGeneration,RtxPairingPaintIdentity identity,
+                                      RtxPairingRaster& raster,const ChromeStyle& style);
 bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
                                  uint64_t serviceGeneration);
 // Narrow interface for the local runtime (WP1). The runtime shows the

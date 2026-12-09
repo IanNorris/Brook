@@ -180,6 +180,44 @@ void ProcessDiscardUnpublished(Process* child)
 }
 }
 
+// The sealed code panel repaints only its countdown rectangle, through the
+// same checked worker view, and never before seal or with a stale identity.
+static void TestCountdownRefresh(const brook::RtxPairingWorkerService& service,
+                                 brook::RtxPairingPaintIdentity identity,brook::RtxPairingRaster& raster,
+                                 const brook::ChromeStyle& style)
+{
+    using namespace brook;
+    const uint64_t incarnation=service.worker->identity.incarnation;
+    const uint64_t generation=service.worker->proof.serviceGeneration;
+    // Unsealed: the staging buffer is not a presenting buffer.
+    assert(!RtxPairingRefreshWorkerCountdown(service,incarnation,generation,identity,raster,style));
+    static uint32_t painted[512*512];
+    __builtin_memcpy(painted,paintPool,sizeof(painted));
+    const nvdisp::PairingCleanRaster frame{7,identity.guard,9,11,0};
+    assert(raster.Seal(frame,{0,0,512,512}) && raster.Lease().IsOpaque() && !raster.PaintBuffer());
+    constexpr uint32_t poison=0x12345678u;
+    for(auto& pixel:paintPool)pixel=poison;
+    auto bad=identity;
+    ++bad.code;
+    assert(!RtxPairingRefreshWorkerCountdown(service,incarnation,generation,bad,raster,style));
+    assert(!RtxPairingRefreshWorkerCountdown(service,incarnation+1,generation,identity,raster,style));
+    for(auto pixel:paintPool)assert(pixel==poison);
+    assert(RtxPairingRefreshWorkerCountdown(service,incarnation,generation,identity,raster,style));
+    // Exactly one rectangle changed, back to the first paint's pixels.
+    int x0=512,y0=512,x1=-1,y1=-1;
+    unsigned changed=0;
+    for(int y=0;y<512;++y)for(int x=0;x<512;++x) {
+        if(paintPool[y*512+x]==poison)continue;
+        ++changed;
+        assert(paintPool[y*512+x]==painted[y*512+x]);
+        x0=x<x0?x:x0; y0=y<y0?y:y0; x1=x>x1?x:x1; y1=y>y1?y:y1;
+    }
+    assert(changed && changed==unsigned((x1-x0+1)*(y1-y0+1)));
+    assert(changed<512u*512u/8u); // the countdown line, not the QR or words
+    __builtin_memcpy(paintPool,painted,sizeof(painted));
+    assert(raster.Lease().CancelUnsubmitted(identity.guard) && raster.PaintBuffer());
+}
+
 static void TestCheckedPainter(const brook::RtxPairingWorkerService& service,
                                brook::RtxPairingPaintIdentity identity)
 {
@@ -206,6 +244,7 @@ static void TestCheckedPainter(const brook::RtxPairingWorkerService& service,
         if(pixel==0xff000000u)++black;
     }
     assert(white>100 && black>100);
+    TestCountdownRefresh(service,identity,raster,style);
     auto bad=identity;
     ++bad.code;
     assert(!RtxPairingPaintWorkerView(service,incarnation,generation,bad,raster,style));

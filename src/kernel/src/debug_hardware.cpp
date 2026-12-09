@@ -1523,7 +1523,8 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         char boot[33];DebugEpochCopy(boot);
         Reply r;r.text("{\"hardware_api\":1,\"boot_guard\":true,\"logs_api\":1,\"boot_id\":");r.quoted(boot);
 #if defined(BROOK_BRIDGE_V3)
-        r.text(",\"auth_version\":3,\"auth_suite\":1,\"agent_status_api\":1,\"presence_named_api\":1,\"auth_ready\":");
+        r.text(",\"auth_version\":3,");r.field("auth_suite",DebugBridgeV3ReplySuite());
+        r.text(",\"agent_status_api\":1,\"presence_named_api\":1,\"auth_ready\":");
         r.text(DebugBridgeV3Available()?"true":"false");
         r.text(",");r.field("operator_keys",DebugBridgeV3OperatorKeyCount());
         if(DebugChannelReplyAuthenticated()) {

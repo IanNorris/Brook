@@ -7,7 +7,7 @@ namespace brook::debug_pairing {
 constexpr uint64_t MaxMonotonicValue = ~uint64_t{0};
 
 constexpr uint64_t CodeLifetimeMs = 10 * 60 * 1000;
-constexpr uint64_t AttemptLifetimeMs = 15 * 1000;
+constexpr uint64_t AttemptLifetimeMs = 60 * 1000;
 constexpr uint64_t FailedAttemptDelayMs = 1000;
 constexpr unsigned MaxAttempts = 3;
 
