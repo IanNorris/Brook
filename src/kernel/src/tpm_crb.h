@@ -91,4 +91,111 @@ bool ClearStaleCancel(Read read, Write write) {
     return read(Cancel) == 0;
 }
 
+constexpr uint32_t CommandSize = 0x58, CommandAddress = 0x5c;
+constexpr uint32_t ResponseSizeRegister = 0x64, ResponseAddress = 0x68, Data = 0x80;
+constexpr uint32_t Invoke = 1;
+constexpr uint64_t ApertureBytes = 4096;
+
+// A command or response buffer inside the admitted locality-zero page.
+template<class Read>
+bool BufferWindow(Read read, uint32_t lengthReg, uint32_t addressReg, uint32_t needed, uint32_t& offset) {
+    const uint32_t length = read(lengthReg);
+    const uint64_t address = uint64_t(read(addressReg)) | (uint64_t(read(addressReg + 4)) << 32);
+    if (address < LocalityZeroBase + Data || address >= LocalityZeroBase + ApertureBytes ||
+        length < needed || length > LocalityZeroBase + ApertureBytes - address) return false;
+    offset = uint32_t(address - LocalityZeroBase);
+    return true;
+}
+
+// One complete locality-zero CRB transaction. Io supplies register access
+// (Read32/Write32/Read8/Write8), the bounded waits (Before, Wait, WaitAcquire,
+// BeforeAcquire, Transition for the 200 ms handshake phase), and keeps the
+// sticky "uncertain" flag. phase names the step a failure happened in.
+//
+// PTP 6.5.3: the buffer address/size registers are only meaningful once the
+// TPM is in Ready (after cmdReady). Intel PTT reads them as zero while it is
+// in the low-power Idle state that every Brook transaction ends in, so they
+// are validated only after PrepareCommand (as Linux tpm_crb does).
+template<class Io>
+TpmResult Transact(Io& io, const uint8_t* command, uint32_t count, uint8_t* response,
+                   uint32_t responseCapacity, uint32_t& responseBytes, const char*& phase) {
+    const auto read = [&](uint32_t offset) { return io.Read32(offset); };
+    const auto write = [&](uint32_t offset, uint32_t value) { io.Write32(offset, value); };
+    bool requested = false;
+    phase = "locality";
+    const auto claim = ClaimLocalityZero(read, write, [&] { return io.BeforeAcquire(); },
+        [&](auto predicate) { return io.WaitAcquire(predicate); }, requested);
+    if (claim != TpmResult::Success) {
+        if (requested) io.uncertain = true; // A late grant must not be mistaken for a new owner.
+        return claim;
+    }
+    TpmResult result = TpmResult::InterfaceError;
+    phase = "prepare";
+    bool prepared = false;
+    const auto transition = [&](uint32_t request) {
+        phase = request == GoIdle ? "normalize" : "cmd-ready";
+        return io.BeforePhase() && Transition(read, write,
+            [&](auto predicate) { return io.WaitPhase(predicate); }, request);
+    };
+    uint32_t in = 0, out = 0;
+    const uint32_t status = read(Status);
+    if (!LocalityZeroGranted(read) || !QuiescentControl(read, status)) {
+        io.uncertain = true;
+        result = TpmResult::Busy;
+    } else if (!io.Before()) {
+        result = TpmResult::Timeout;
+    } else if ((result = PrepareCommand(read, transition)) != TpmResult::Success) {
+        io.uncertain = true;
+    } else {
+        prepared = true;
+        phase = "buffer";
+        if (!BufferWindow(read, CommandSize, CommandAddress, count, in) ||
+            !BufferWindow(read, ResponseSizeRegister, ResponseAddress, HeaderBytes, out)) {
+            result = TpmResult::Unadmitted; // Cleanup below still returns the TPM to Idle.
+        } else {
+            result = TpmResult::InterfaceError;
+            phase = "pre-command";
+            if (!LocalityZeroGranted(read) || read(Status) != 0 || read(Start) != 0 || read(Request) != 0 ||
+                !ClearStaleCancel(read, write)) {
+                io.uncertain = true;
+            } else if (io.Before()) {
+                for (uint32_t i = 0; i < count; ++i) io.Write8(in + i, command[i]);
+                write(Start, Invoke);
+                phase = "command";
+                if (!io.Wait([&] { return read(Start) == 0; })) {
+                    result = TpmResult::Timeout;
+                    io.uncertain = true;
+                } else if (read(Status) & Fatal) {
+                    phase = "fatal";
+                    io.uncertain = true;
+                } else {
+                    phase = "response";
+                    for (uint32_t i = 0; i < HeaderBytes; ++i) response[i] = io.Read8(out + i);
+                    const uint32_t size = GetBe(response + 2, 4);
+                    const uint32_t window = read(ResponseSizeRegister);
+                    if (size < HeaderBytes || size > responseCapacity || size > window) {
+                        result = TpmResult::InvalidResponse;
+                    } else {
+                        for (uint32_t i = HeaderBytes; i < size; ++i) response[i] = io.Read8(out + i);
+                        responseBytes = size;
+                        result = TpmResult::Success;
+                    }
+                }
+            } else {
+                result = TpmResult::Timeout;
+                io.uncertain = true;
+            }
+        }
+    }
+    if (!io.uncertain) {
+        if (prepared && (!io.Before() || !transition(GoIdle))) {
+            io.uncertain = true;
+            if (result == TpmResult::Success) result = TpmResult::Timeout;
+            phase = "cleanup";
+        }
+        if (!io.uncertain && LocalityZeroGranted(read)) write(LocalControl, Relinquish);
+    }
+    return result;
+}
+
 } // namespace brook::tpm::crb

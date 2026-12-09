@@ -327,11 +327,131 @@ static void TestRegisterValidSettling() {
     }
 }
 
+// Model of Intel PTT CRB (RTX): firmware leaves locality 0 assigned and the
+// TPM in Ready; every Brook transaction ends in Idle and relinquishes; once
+// the PTT has dropped to low-power Idle its buffer address/size registers
+// read as zero until cmdReady. tpmRegValidSts drops briefly after relinquish.
+// Runs the boot-time sample, then the late on-demand query and the
+// shutdown-path Shutdown(CLEAR) after the device has idled.
+namespace ptt_model {
+using namespace brook::tpm::crb;
+struct Ptt {
+        uint32_t localState = 0x83, localStatus = Granted, status = 0, request = 0, start = 0, cancel = 0;
+        bool lowPower = false;
+        unsigned invalidAfterRelinquish = 0, invokes = 0, shutdowns = 0;
+        uint8_t buffer[0xf80]{};
+        bool BuffersVisible() const { return !(lowPower && status == IdleStatus); }
+        uint32_t Read32(uint32_t offset) {
+            if (offset == LocalState) {
+                if (invalidAfterRelinquish) { --invalidAfterRelinquish; return localState & ~LocalValid; }
+                return localState;
+            }
+            if (offset == LocalStatus) return localStatus;
+            if (offset == Status) return status;
+            if (offset == Request) return request;
+            if (offset == Start) return start;
+            if (offset == Cancel) return cancel;
+            if (offset == CommandSize || offset == ResponseSizeRegister) return BuffersVisible() ? 0xf80 : 0;
+            if (offset == CommandAddress || offset == ResponseAddress) return BuffersVisible() ? 0xfed40080 : 0;
+            if (offset == CommandAddress + 4 || offset == ResponseAddress + 4) return 0;
+            assert(false);
+            return 0;
+        }
+        void Write32(uint32_t offset, uint32_t value) {
+            if (offset == LocalControl) {
+                if (value == RequestAccess) { localState = 0x83; localStatus = Granted; }
+                else { assert(value == Relinquish); localState = 0x81; localStatus = 0; invalidAfterRelinquish = 2; }
+                return;
+            }
+            if (offset == Request) {
+                assert((localState & LocalAssigned) && !request);
+                if (value == CmdReady) { assert(status == IdleStatus); status = 0; lowPower = false; }
+                else { assert(value == GoIdle); status = IdleStatus; }
+                return;
+            }
+            if (offset == Cancel) { cancel = value; return; }
+            assert(offset == Start && value == Invoke && status == 0 && (localState & LocalAssigned));
+            ++invokes;
+            const uint32_t code = GetBe(buffer + 6, 4);
+            if (code == Shutdown) {
+                ++shutdowns;
+                Header(buffer, HeaderBytes, 0);
+                PutBe(buffer, 2, NoSessions);
+            } else {
+                assert(code == GetCapability);
+                const uint32_t property = GetBe(buffer + 14, 4);
+                Header(buffer, PropertyBytes, 0);
+                PutBe(buffer + 6, 4, 0);
+                buffer[10] = 0;
+                PutBe(buffer + 11, 4, CapProperties);
+                PutBe(buffer + 15, 4, 1);
+                PutBe(buffer + 19, 4, property);
+                PutBe(buffer + 23, 4, property == uint32_t(Property::LockoutCounter) ? 1 : 7);
+            }
+        }
+        uint8_t Read8(uint32_t offset) { assert(offset >= 0x80 && BuffersVisible()); return buffer[offset - 0x80]; }
+        void Write8(uint32_t offset, uint8_t value) { assert(offset >= 0x80 && BuffersVisible()); buffer[offset - 0x80] = value; }
+    };
+struct PttIo {
+        Ptt& device;
+        bool uncertain = false;
+        uint32_t Read32(uint32_t o) { return device.Read32(o); }
+        void Write32(uint32_t o, uint32_t v) { device.Write32(o, v); }
+        uint8_t Read8(uint32_t o) { return device.Read8(o); }
+        void Write8(uint32_t o, uint8_t v) { device.Write8(o, v); }
+        bool Before() { return true; }
+        bool BeforeAcquire() { return true; }
+        bool BeforePhase() { return true; }
+        template<class P> bool Poll(P p) { for (unsigned i = 0; i < 16; ++i) if (p()) return true; return false; }
+        template<class P> bool Wait(P p) { return Poll(p); }
+        template<class P> bool WaitAcquire(P p) { return Poll(p); }
+        template<class P> bool WaitPhase(P p) { return Poll(p); }
+    };
+} // namespace ptt_model
+
+static void TestPttLateQueryAndShutdown() {
+    using namespace brook::tpm::crb;
+    using namespace ptt_model;
+    Ptt ptt;
+    PttIo io{ptt};
+    auto query = [&](Property property, uint32_t& value) {
+        uint8_t command[GetBytes]{}, response[PropertyBytes]{};
+        MakeGet(command, property);
+        uint32_t bytes = 0, rc = 0;
+        const char* phase = nullptr;
+        TpmResult result = Transact(io, command, sizeof(command), response, sizeof(response), bytes, phase);
+        if (result == TpmResult::Success) result = ParseResponse(response, bytes, command, rc, value);
+        return result;
+    };
+    // Boot sample: nine back-to-back GetCapability queries.
+    for (unsigned i = 0; i < 9; ++i) {
+        uint32_t value = 0;
+        assert(query(i == 5 ? Property::LockoutCounter : Property::Manufacturer, value) == TpmResult::Success);
+        assert(ptt.status == IdleStatus && !(ptt.localState & LocalAssigned));
+    }
+    // Minutes later the PTT is in low-power Idle: the buffer registers read zero.
+    ptt.lowPower = true;
+    uint32_t offset = 0;
+    assert(!BufferWindow([&](uint32_t o) { return ptt.Read32(o); }, CommandSize, CommandAddress, GetBytes, offset));
+    uint32_t counter = 0;
+    assert(query(Property::LockoutCounter, counter) == TpmResult::Success && counter == 1);
+    ptt.lowPower = true;
+    // Shutdown path after boot.
+    uint8_t shutdown[ShutdownBytes]{}, response[PropertyBytes]{};
+    MakeShutdown(shutdown);
+    uint32_t bytes = 0, rc = 0, unused = 0;
+    const char* phase = nullptr;
+    assert(Transact(io, shutdown, sizeof(shutdown), response, sizeof(response), bytes, phase) == TpmResult::Success);
+    assert(ParseResponse(response, bytes, shutdown, rc, unused) == TpmResult::Success && rc == 0);
+    assert(ptt.shutdowns == 1 && ptt.invokes == 11 && !io.uncertain && ptt.status == IdleStatus);
+}
+
 int main() {
     TestShutdownLog();
     TestCrbFirmwareLocality();
     TestFifoFirmwareLocality();
     TestRegisterValidSettling();
+    TestPttLateQueryAndShutdown();
     TestCrbHandshakes();
     TestBoundedDeadlineAndFinalStep();
     uint8_t shutdown[ShutdownBytes]{};

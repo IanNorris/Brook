@@ -104,18 +104,7 @@ uint64_t MapPortPage(uint64_t physical) {
 namespace crb {
 using namespace tpm::crb;
 constexpr uint32_t Interface = 0x30;
-constexpr uint32_t CommandSize = 0x58, CommandAddress = 0x5c;
-constexpr uint32_t ResponseSizeRegister = 0x64, ResponseAddress = 0x68, Data = 0x80;
-constexpr uint32_t Invoke = 1, CapLocality = 1u << 8;
-
-bool Buffer(uint32_t lengthReg, uint32_t addressReg, uint32_t needed, uint32_t& offset) {
-    const uint32_t length = Read32(lengthReg);
-    const uint64_t address = uint64_t(Read32(addressReg)) | (uint64_t(Read32(addressReg + 4)) << 32);
-    if (address < tpm::LocalityZeroBase + Data || address >= tpm::LocalityZeroBase + PageBytes ||
-        length < needed || length > tpm::LocalityZeroBase + PageBytes - address) return false;
-    offset = uint32_t(address - tpm::LocalityZeroBase);
-    return true;
-}
+constexpr uint32_t CapLocality = 1u << 8;
 
 TpmCrbSnapshot SnapshotCrb() {
     if (!g_registers || g_info.transport != TpmTransport::Crb || (Read32(Interface) & 0xf) != 1)
@@ -132,16 +121,36 @@ TpmCrbSnapshot SnapshotCrb() {
 // interface have been admitted. Preserve one shutdown sample even if info
 // queries exhausted the boot's diagnostic allowance.
 void ReportControlFailure(const char* phase, TpmResult result, bool finalCommand) {
-    if (result != TpmResult::Busy && result != TpmResult::Timeout &&
-        result != TpmResult::InterfaceError) return;
+    if (result == TpmResult::Success || result == TpmResult::DeviceError) return;
     static unsigned reports;
     if (!finalCommand && reports >= 8) return;
     if (!finalCommand) ++reports;
     const uint32_t localState = Read32(LocalState), localStatus = Read32(LocalStatus);
     const uint32_t status = Read32(Status), start = Read32(Start), request = Read32(Request);
-    KPrintf("tpm: crb phase=%s result=%s LocalState=0x%x LocalStatus=0x%x Status=0x%x Start=0x%x Request=0x%x\n",
-            phase, TpmResultName(result), localState, localStatus, status, start, request);
+    KPrintf("tpm: crb phase=%s result=%s LocalState=0x%x LocalStatus=0x%x Status=0x%x Start=0x%x Request=0x%x "
+            "CmdSize=0x%x CmdAddr=0x%x RspSize=0x%x RspAddr=0x%x\n",
+            phase, TpmResultName(result), localState, localStatus, status, start, request,
+            Read32(CommandSize), Read32(CommandAddress), Read32(ResponseSizeRegister), Read32(ResponseAddress));
 }
+
+// Register access and bounded waits for tpm::crb::Transact.
+struct CrbIo {
+    PollBudget& budget;
+    uint64_t deadline, acquire;
+    bool& uncertain;
+    uint32_t Read32(uint32_t offset) const { return brook::Read32(offset); }
+    void Write32(uint32_t offset, uint32_t value) const { brook::Write32(offset, value); }
+    uint8_t Read8(uint32_t offset) const { return brook::Read8(offset); }
+    void Write8(uint32_t offset, uint8_t value) const { brook::Write8(offset, value); }
+    bool Before() { return budget.Before(deadline); }
+    bool BeforeAcquire() { return budget.Before(acquire); }
+    bool BeforePhase() { return budget.Before(budget.ForPhase(deadline, tpm::CrbTransitionBudgetNs)); }
+    template<class P> bool Wait(P p) { return brook::Wait(budget, deadline, p); }
+    template<class P> bool WaitAcquire(P p) { return brook::Wait(budget, acquire, p); }
+    template<class P> bool WaitPhase(P p) {
+        return brook::Wait(budget, budget.ForPhase(deadline, tpm::CrbTransitionBudgetNs), p);
+    }
+};
 
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                    uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
@@ -150,80 +159,10 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
         ReportControlFailure("interface", TpmResult::InterfaceError, finalCommand);
         return TpmResult::InterfaceError;
     }
-    bool requested = false;
-    const auto claim = ClaimLocalityZero(Read32, Write32, [&] { return budget.Before(acquireDeadline); },
-        [&](auto predicate) { return Wait(budget, acquireDeadline, predicate); }, requested);
-    if (claim != TpmResult::Success) {
-        if (requested) g_uncertain = true; // A late grant must not be mistaken for a new owner.
-        ReportControlFailure("locality", claim, finalCommand);
-        return claim;
-    }
-
-    TpmResult result = TpmResult::InterfaceError;
+    CrbIo io{budget, deadline, acquireDeadline, g_uncertain};
     const char* phase = "prepare";
-    bool prepared = false;
-    const auto transition = [&](uint32_t request) {
-        phase = request == tpm::crb::GoIdle ? "normalize" : "cmd-ready";
-        const uint64_t until = budget.ForPhase(deadline, tpm::CrbTransitionBudgetNs);
-        return budget.Before(until) && tpm::crb::Transition(Read32, Write32,
-            [&](auto predicate) { return Wait(budget, until, predicate); }, request);
-    };
-    uint32_t in = 0, out = 0;
-    const uint32_t status = Read32(Status);
-    if (!LocalityZeroGranted(Read32) || !QuiescentControl(Read32, status)) {
-        g_uncertain = true;
-        result = TpmResult::Busy;
-    } else if (!Buffer(CommandSize, CommandAddress, count, in) ||
-               !Buffer(ResponseSizeRegister, ResponseAddress, tpm::PropertyBytes, out)) {
-        result = TpmResult::Unadmitted;
-    } else if (!budget.Before(deadline)) {
-        result = TpmResult::Timeout;
-    } else if ((result = PrepareCommand(Read32, transition)) != TpmResult::Success) {
-        g_uncertain = true;
-    } else {
-        result = TpmResult::InterfaceError;
-        prepared = true;
-        phase = "pre-command";
-        if (!LocalityZeroGranted(Read32) || Read32(Status) != 0 ||
-            Read32(Start) != 0 || Read32(Request) != 0 ||
-            !tpm::crb::ClearStaleCancel(Read32, Write32)) {
-            g_uncertain = true;
-        } else if (budget.Before(deadline)) {
-            for (uint32_t i = 0; i < count; ++i) Write8(in + i, command[i]);
-            Write32(Start, Invoke);
-            phase = "command";
-            if (!Wait(budget, deadline, [] { return Read32(Start) == 0; })) {
-                result = TpmResult::Timeout;
-                g_uncertain = true;
-            } else if (Read32(Status) & Fatal) {
-                phase = "fatal";
-                g_uncertain = true;
-            } else {
-                for (uint32_t i = 0; i < tpm::HeaderBytes; ++i) response[i] = Read8(out + i);
-                if (!tpm::ResponseSize(response, responseBytes)) result = TpmResult::InvalidResponse;
-                else {
-                    for (uint32_t i = tpm::HeaderBytes; i < responseBytes; ++i) response[i] = Read8(out + i);
-                    result = TpmResult::Success;
-                }
-            }
-        } else {
-            result = TpmResult::Timeout;
-            g_uncertain = true;
-        }
-    }
-    if (!g_uncertain) {
-        if (prepared && (!budget.Before(deadline) ||
-            !transition(tpm::crb::GoIdle))) {
-            g_uncertain = true;
-            if (result == TpmResult::Success) {
-                result = TpmResult::Timeout;
-                phase = "cleanup";
-            } else {
-                ReportControlFailure("cleanup", TpmResult::Timeout, finalCommand);
-            }
-        }
-        if (!g_uncertain && LocalityZeroGranted(Read32)) Write32(LocalControl, Relinquish);
-    }
+    const TpmResult result = tpm::crb::Transact(io, command, count, response, tpm::PropertyBytes,
+                                                responseBytes, phase);
     ReportControlFailure(phase, result, finalCommand);
     return result;
 }
