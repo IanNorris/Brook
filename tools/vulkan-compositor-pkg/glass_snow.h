@@ -26,10 +26,13 @@ struct GlassSnowLayer {
     unsigned count;
 };
 
+/* Look pass (9 Dec, preview at 4K): mid/near diameters 1.4x, far at least
+ * 3 px, a little more alpha and ~18% more flakes so the air reads on the
+ * dark foreground without becoming a blizzard. Speeds are unchanged. */
 static const struct GlassSnowLayer glass_snow_layers[GLASS_SNOW_LAYERS] = {
-    {2, 3, 0.35, 1, 50, 8, 5, 8, 0.5, 130},
-    {4, 6, 0.60, 1.5, 90, 16, 4, 6, 1, 70},
-    {9, 13, 0.45, 4, 150, 28, 3, 5, 1.6, 20}
+    {3, 4, 0.42, 1, 50, 8, 5, 8, 0.5, 150},
+    {5.5, 8.5, 0.70, 1.75, 90, 16, 4, 6, 1, 85},
+    {12.5, 18, 0.50, 5, 150, 28, 3, 5, 1.6, 24}
 };
 
 static inline double glass_snow_scale(unsigned head_height)
@@ -56,7 +59,7 @@ static inline unsigned glass_snow_counts(unsigned width, unsigned height, unsign
 {
     double factor = ((double)width * height / (3840.0 * 2160.0)) * fmin(200, amount) / 100;
     if (lite) factor *= 0.5;
-    const unsigned nominal = lite ? 200 : 220;
+    const unsigned nominal = lite ? 235 : 259; /* far + mid (+ near) at 100% */
     factor = fmin(factor, (double)GLASS_SNOW_MAX_FLAKES / nominal);
     unsigned count = 0;
     for (unsigned i = 0; i < GLASS_SNOW_LAYERS; ++i) {

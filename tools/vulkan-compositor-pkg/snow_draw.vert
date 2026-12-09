@@ -3,7 +3,7 @@
 layout(location=0) out vec2 local;
 layout(location=1) flat out vec4 shape;
 layout(push_constant) uniform Snow {
-    vec4 rect;           // head or ledge: x, y, width, height
+    vec4 rect;           // air: head x, y, width, height; cap: ledge x, top, width, corner radius
     vec2 outputSize;
     float scale;
     float time;
@@ -37,8 +37,10 @@ void main() {
     const float y = mod(sample_hash(seed) * span + snow.motion.x * rate, span) - 16.0 * snow.scale;
     const float x = mod(sample_hash(seed + 1u) * snow.rect.z + snow.motion.y +
         snow.motion.z * sin(6.283185307 * (snow.time / swayPeriod + sample_hash(seed + 3u))), snow.rect.z);
-    const float radius = snow.scale * mix(snow.appearance.x, snow.appearance.y, sample_hash(seed + 2u)) / 2.0;
-    const float padding = max(1.6 * radius + 2.0 * snow.scale, radius + snow.appearance.w * snow.scale);
+    // At least 1.5 physical px radius (3 px across) so no flake is a lone speck.
+    const float radius = max(1.5, snow.scale * mix(snow.appearance.x, snow.appearance.y, sample_hash(seed + 2u)) / 2.0);
+    // Room for the soft glow (2.1 r) used on dark backgrounds.
+    const float padding = max(2.1 * radius + 2.0 * snow.scale, radius + snow.appearance.w * snow.scale);
     local = (2.0 * corner - 1.0) * padding;
     shape = vec4(radius, snow.appearance.z, snow.appearance.w * snow.scale, float(snow.info.y));
     pixel = snow.rect.xy + vec2(x, y) + local;

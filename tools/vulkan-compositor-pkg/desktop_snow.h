@@ -367,7 +367,7 @@ static inline void desktop_snow_cap_plan(struct DesktopSnow *s,struct SnowPassFr
     if (!n) return;
     frame->rows[row]=ledge->row.texels;
     const struct SnowBatch batch={.before_layer=ledge->layer,.kind=SNOW_CAP,.count=1,
-        .push={.rect={g->x,g->top,g->width,0},.output={width,height},.scale=g->scale,.time=s->sway_time,
+        .push={.rect={g->x,g->top,g->width,(float)g->radius},.output={width,height},.scale=g->scale,.time=s->sway_time,
                .motion={lite || (!s->shower.falling&&!s->ending)?0:style->sparkle*fmin(1,s->shower.density)},
                .appearance={0,0,opacity,opacity*fmin(1,style->max_height)},
                .info={row,g->samples,glass_snow_hash(ledge->window+(uint32_t)ledge->incarnation)}}};

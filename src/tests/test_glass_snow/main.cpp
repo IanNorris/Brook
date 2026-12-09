@@ -89,9 +89,9 @@ static void TestShowers()
     assert(!glass_snow_air_damage(&shower, 1, 3, GLASS_SNOW_FRAME_NS, 0, 0));
     assert(!glass_snow_air_damage(&shower, 0, 3, GLASS_SNOW_FRAME_NS, 0, 1));
     unsigned counts[3];
-    assert(glass_snow_counts(3840, 2160, 100, 0, counts) == 220);
-    assert(counts[0] == 130 && counts[1] == 70 && counts[2] == 20);
-    assert(glass_snow_counts(3840, 2160, 100, 1, counts) == 100 && counts[2] == 0);
+    assert(glass_snow_counts(3840, 2160, 100, 0, counts) == 259);
+    assert(counts[0] == 150 && counts[1] == 85 && counts[2] == 24);
+    assert(glass_snow_counts(3840, 2160, 100, 1, counts) == 118 && counts[2] == 0);
     assert(glass_snow_counts(16384, 16384, 200, 0, counts) == 512);
     GlassSnowHead head{};
     const auto wind = glass_snow_wind(0.5, 42);
