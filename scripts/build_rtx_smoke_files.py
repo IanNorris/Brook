@@ -81,7 +81,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds', 'session-lock', 'session-lock.argon2',
                # --session desktop only
-               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'dp-idle-seconds', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
+               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
@@ -468,11 +468,8 @@ def desktop_payload(args, initrd):
     fat_write(initrd, 'ETC/keyboard-layout', (args.keyboard_layout + '\n').encode())
     fat_write(initrd, 'ETC/hardware-bulk', b'1\n')
     fat_write(initrd, 'ETC/usb-audio-mixer', b'1\n')
-    # RTX DP sink idle-off: 5 min, AUX ch 3 / SOR1 link B (the GOP's lit head on this desktop).
     if getattr(args, 'nv_dp_link_watch', False):
         fat_write(initrd, 'ETC/nv-dp-link-watch', b'1\n')
-    elif not getattr(args, 'nv_disp_rm', False):  # the RM display boot runs no DP trainer
-        fat_write(initrd, 'ETC/dp-idle-seconds', b'300 3 1 2\n')
     if getattr(args, 'nv_dp_reconnect', False):
         fat_write(initrd, 'ETC/nv-dp-reconnect', b'1\n')
     if args.nv_gsp:  # GSP-RM: bridge verbs, and at desktop start p4 keep-display + CE present
@@ -790,8 +787,8 @@ def build(args):
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
         raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
     link_watch = getattr(args, 'nv_dp_link_watch', False)
-    if ('nv-dp-link-watch' in etc) != link_watch or (link_watch and 'dp-idle-seconds' in etc):
-        raise SystemExit('Initrd DP link watch must match the trial setting and run without dp-idle')
+    if ('nv-dp-link-watch' in etc) != link_watch:
+        raise SystemExit('Initrd DP link watch must match the trial setting')
     if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
         raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
     disp_rm = getattr(args, 'nv_disp_rm', False)
@@ -803,8 +800,8 @@ def build(args):
         raise SystemExit('Initrd compression marker differs from requested setting')
     if ('nv-drm-bar1-pool' in etc) != getattr(args, 'nv_drm_bar1_pool', False):
         raise SystemExit('Initrd fixed BAR1 overflow marker differs from requested setting')
-    if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
-        raise SystemExit('Initrd RM display marker must match the setting and run without dp-idle')
+    if ('nv-disp-rm' in etc) != disp_rm:
+        raise SystemExit('Initrd RM display marker must match the setting')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
     if sorted(d.rsplit('/', 1)[-1].lower() for d in drivers) != sorted(f'{d}.mod' for d in DRIVERS):
         raise SystemExit(f'Unexpected initrd drivers: {drivers}')

@@ -273,6 +273,13 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
         supported = false;
 #endif
     }
+    if (!strcmp(flag.name, "nv-dp-idle")) {
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        supported = supported && NvDispDpWatchOwnsAux(3);
+#else
+        supported = false;
+#endif
+    }
     bool enabledImageSwitch = false;
     bool hasImageSwitch = false;
     if (!strcmp(flag.name, "usb-uas")) {

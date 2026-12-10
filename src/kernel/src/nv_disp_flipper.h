@@ -198,6 +198,13 @@ template<typename B> struct NvWindowFlipper{
     bool PresentDrained() const {
         return state == FlipState::Idle && armed < 0 && queued < 0 && FetchedIdle();
     }
+    // The RM retrain preserves the presentation window. If the window
+    // fetched the armed update, training can restore LOADV without recycling
+    // either buffer or pretending that the flip has retired.
+    bool ReadyForLinkRestore() const {
+        return PresentDrained() ||
+            (state == FlipState::Armed && armed >= 0 && queued < 0 && ArmMatches());
+    }
     bool ArmMatches() const {
         return b->rd(RegGet(chid))==put&&b->rd(RegArm(chid,c57e::SET_OFFSET0))==armedTarget&&
                b->rd(RegArm(chid,c57e::SET_CONTEXT_DMA_ISO0))==armedIso&&
@@ -397,7 +404,7 @@ template<typename B> struct NvWindowFlipper{
         if(!delta||delta>=0x80000000u)return false;
         lastLoadv=loadv;loadvLive=true;return true;}
     // Non-blocking; call every compositor loop / driver tick.
-    FlipState Poll(){
+    FlipState Poll(bool linkPaused=false){
         if(state!=FlipState::Armed)return state;
         if(b->rd(kRegExcWin)&(1u<<window)){Fail(FlipFail::Exception);return state;}
         const uint64_t now=b->nowUs();
@@ -432,6 +439,9 @@ template<typename B> struct NvWindowFlipper{
             latchFrame=st.frames;
             if(queued>=0&&(!paced||loadvLive)){const int8_t q=queued;queued=-1;Arm(q);} // newest frame -> next vblank
             return state;}
+        // A paused link may be the reason LOADV stopped. Preserve ARM
+        // ownership so that a real LOADV can finish the update after relink.
+        if(linkPaused)return state;
         // Stale fetch: fetched and idle, ARM still not the submission, >= 2 LOADVs since the kick.
         if(rekicksThis<kMaxRekicks&&lastKickN&&lastKickN<=kWordsMax&&now-armedAtUs>2*uint64_t(frameUs)&&
            b->rd(RegLoadvCounter(head))-kickLoadv>=2&&b->rd(RegGet(chid))==put&&

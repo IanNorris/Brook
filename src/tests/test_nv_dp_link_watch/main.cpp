@@ -108,9 +108,15 @@ int main()
     // A KVM may never lower HPD. Detect the silent lane loss.
     CHECK(heads[0].Sample(2000, DpLinkState::Untrained, false));
     CHECK(heads[0].losses == 1 && heads[1].losses == 0);
+    CHECK(heads[0].BlocksPresent() && !heads[1].BlocksPresent());
     CHECK(heads[1].Sample(2000, DpLinkState::Disconnected, false));
     CHECK(heads[1].Sample(3000, DpLinkState::Unreadable, false));
     CHECK(heads[1].needEdid && heads[1].losses == 1);
+    CHECK(!heads[1].BlocksPresent() && heads[1].nextSample == 3100);
+    CHECK(!heads[1].Sample(3100, DpLinkState::Unreadable, false));
+    CHECK(heads[1].BlocksPresent());
+    CHECK(heads[1].Sample(3200, DpLinkState::Trained, false));
+    CHECK(!heads[1].BlocksPresent());
     CHECK(heads[0].Sample(3000, DpLinkState::Trained, true));
     CHECK(!heads[0].Sample(4000, DpLinkState::Trained, true));
     CHECK(heads[0].sinkUpdates == 1 && heads[0].reconnects == 1);
@@ -140,6 +146,7 @@ int main()
     dark.Pause();
     CHECK(dark.paused && !healthy.paused);
     CHECK(dark.NeedsRelink(DpLinkState::Untrained));
+    CHECK(dark.NeedsRelink(DpLinkState::Unreadable));
     CHECK(!dark.NeedsRelink(DpLinkState::Disconnected));
 
     dark.Attempt(2000, 3000);

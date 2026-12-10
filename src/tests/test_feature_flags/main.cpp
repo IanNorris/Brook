@@ -60,6 +60,13 @@ void Defaults() {
     assert(!strcmp(Default(kFlags[Index("ext2-writeback-mib")], true), "16"));
     assert(!strcmp(Default(kFlags[Index("nv-drm-completion-irq")], true), "off"));
     assert(kFlags[Index("nv-gpu-perf-hold")].phase == Phase::Runtime);
+    const auto& dpIdle = kFlags[Index("nv-dp-idle")];
+    assert(Supports(dpIdle, true, false) && !Supports(dpIdle, false, true));
+    assert(dpIdle.kind == Kind::Choice && dpIdle.phase == Phase::Boot && dpIdle.fixedImageDefault);
+    assert(!strcmp(Default(dpIdle, false), "off") && !strcmp(Default(dpIdle, true), "off"));
+    for (const char* time : {"off", "5", "10", "30"})
+        assert(ValidateValue(dpIdle, {time, strlen(time)}));
+    assert(!ValidateValue(dpIdle, {"300", 3}));
     const auto& io = kFlags[Index("logical-file-io")];
     assert(io.phase == Phase::Boot && io.kind == Kind::Switch);
     assert(!strcmp(Default(io, true), "off"));

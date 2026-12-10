@@ -87,6 +87,51 @@ static void TestQuiescePresentQueue() {
     assert(!dark.PresentDrained());
 }
 
+static void TestPausedLinkKeepsSiblingLive() {
+    for (uint32_t darkHead=0;darkHead<2;++darkHead) {
+        DRig g;
+        assert(g.d->Up0() && g.d->Up1());
+        const uint32_t other=darkHead^1;
+        auto& dark=g.d->f[darkHead];
+        auto& healthy=g.d->f[other];
+        g.c.manualLoadv=true;
+        const int8_t oldFront=dark.front;
+        const int8_t pending=g.d->Back(darkHead);
+        assert(pending>=0 && g.d->Present(darkHead,pending)==0);
+        g.d->Tick(1u<<darkHead);
+        assert(dark.ReadyForLinkRestore() && !dark.PresentDrained());
+        g.c.R(RegGet(dark.chid))^=4;
+        assert(!dark.ReadyForLinkRestore());
+        g.c.R(RegGet(dark.chid))=dark.put;
+        assert(dark.ReadyForLinkRestore());
+
+        // The dark head never generates a LOADV, even past its watchdog.
+        // Only the companion advances, and no dark slot is recycled.
+        for(unsigned frame=0;frame<12;++frame){
+            ++g.c.loadvManual[other];
+            const auto slot=healthy.Back();
+            assert(slot>=0 && healthy.Present(slot)==0);
+            g.d->Tick(1u<<darkHead);
+            g.b.t+=50000;
+            ++g.c.loadvManual[other];
+            g.d->Tick(1u<<darkHead);
+            assert(healthy.front==slot && g.d->Live(other));
+            assert(dark.front==oldFront && dark.armed==pending && dark.ScanoutOwns(pending));
+        }
+        assert(dark.fail==FlipFail::None && healthy.st.completes==12);
+        // After relink a real LOADV retires the arm. Only then may both
+        // outputs rejoin, with the ordinary retirement rules still intact.
+        ++g.c.loadvManual[darkHead];
+        g.d->Tick(1u<<darkHead);
+        assert(dark.PresentDrained() && dark.front==pending);
+        assert(dark.ScanoutOwns(oldFront));
+        ++g.c.loadvManual[darkHead];
+        assert(dark.Back()>=0 && !dark.ScanoutOwns(oldFront));
+        g.c.manualLoadv=false;
+        g.d->Quiesce();
+    }
+}
+
 static void TestBothOutputs(){
     for(int order=0;order<2;++order){
         DRig g;
@@ -1571,6 +1616,7 @@ int main(){
     TestNeutralRefresh();
     TestKernelPairingRasterLease();
     TestQuiescePresentQueue();
+    TestPausedLinkKeepsSiblingLive();
     TestGlassPolicyTransaction();
     TestGlassPolicyDurableCutoff();
     TestGlassPolicyTwoHeadLoadv();

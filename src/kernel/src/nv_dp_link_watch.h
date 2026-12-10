@@ -26,10 +26,21 @@ struct DpLinkWatch {
     bool needEdid = false;
     bool edidValid = false;
     uint64_t edidHash = 0;
+    uint8_t unreadableSamples = 0;
+
+    bool BlocksPresent() const
+    {
+        return state == DpLinkState::RouteMismatch || state == DpLinkState::Disconnected ||
+               state == DpLinkState::Untrained || unreadableSamples >= 2;
+    }
 
     bool Sample(uint64_t now, DpLinkState observed, bool sinkUpdate)
     {
-        nextSample = now + 2000;
+        // One AUX timeout is common during a monitor switch. Resample
+        // promptly before excluding a route whose sink still asserts HPD.
+        if (observed != DpLinkState::Unreadable) unreadableSamples = 0;
+        else if (unreadableSamples < 2) ++unreadableSamples;
+        nextSample = now + (unreadableSamples == 1 ? 100 : 2000);
         if (sinkUpdate && !lastUpdate) {
             ++sinkUpdates;
             needEdid = true;
@@ -98,7 +109,7 @@ struct DpReconnect {
 
     bool NeedsRelink(DpLinkState state) const
     {
-        return state == DpLinkState::Untrained ||
+        return state == DpLinkState::Untrained || state == DpLinkState::Unreadable ||
                (state == DpLinkState::Trained && (streamPending || manualPending));
     }
 

@@ -172,6 +172,9 @@ inline constexpr Flag kFlags[] = {
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"flight-recorder", "Keep bounded recent CPU samples for physical Super+Shift+P local saves",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-dp-idle", "Turn off the DisplayPort monitor after inactivity (minutes)",
+     Phase::Boot, Platform::Nvidia, Kind::Choice, "off", nullptr, "off|5|10|30", 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

@@ -720,9 +720,10 @@ def phase_assemble(config, out_root):
         image = stage / "INITRD.IMG"
         template = ARCHIVE / "INITRD.IMG"
         entries = set(fat_entries(template))
-        # The input trace marker is never carried from the template (opt-in only).
+        # Input tracing is opt-in, and DP idle comes from the Settings boot choice.
+        obsolete = {"::/etc/xwayland-input-trace", "::/etc/dp-idle-seconds"}
         included = {e for e in entries if not (keyless and blocked_member(e))
-                    and e.casefold() != "::/etc/xwayland-input-trace"}
+                    and e.casefold() not in obsolete}
         removed = sorted(e[3:] for e in entries - included)
         with image.open("xb") as disk:  # fresh zero-filled FAT: no slack from the template
             disk.truncate(template.stat().st_size)
@@ -903,6 +904,7 @@ def phase_readback(config, candidate):
     for name in ("WAYLANDD", "BROOKXWM"):
         assert after[f"BOOT/BIN/{name}"] == (p["proof"] / name).read_bytes()
     assert ("ETC/XWAYLAND-INPUT-TRACE" in after) == bool(state["config"]["input_trace"]), "input trace marker"
+    assert "ETC/DP-IDLE-SECONDS" not in after, "legacy DP idle marker"
     for driver in manifest["initrd"]["drivers"]:
         assert after[f"DRIVERS/{driver.upper()}.MOD"] == (p["kernel"] / "drivers" / f"{driver}.mod").read_bytes()
     usb = sp.check_output(["mtype", "-i", CONFIRMED / "INITRD.IMG", "::/ETC/usb-system"])

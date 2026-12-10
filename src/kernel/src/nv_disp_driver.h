@@ -163,11 +163,13 @@ template<typename B> struct NvDisplayDriver{
     int Present(uint32_t o,int8_t buf){return Live(o)?f[o].Present(buf):-1;}
     int8_t Back(uint32_t o){return Live(o)?f[o].Back():-1;}
     // Non-blocking tick: vblank count, flip completion, failure handling, invariants.
-    void Tick(){
+    void Tick(uint32_t pausedHeads=0){
         for(uint32_t o=0;o<kDriverOutputs;++o){
             if(!Live(o))continue;
-            f[o].TickVblank();
-            if(f[o].Poll()==FlipState::Failed)OnFailure(o);
+            const bool paused=pausedHeads&(1u<<o);
+            if(paused)f[o].DropQueuedPresent();
+            else f[o].TickVblank();
+            if(f[o].Poll(paused)==FlipState::Failed)OnFailure(o);
             if(f[o].latchGraces!=loggedLatchGraces[o]&&loggedLatchGraces[o]<4){
                 loggedLatchGraces[o]=f[o].latchGraces;
                 Line l;l.raw("{\"nv_driver\":\"flip-latch-grace\",\"output\":");l.dec(o);
@@ -181,7 +183,7 @@ template<typename B> struct NvDisplayDriver{
                 l.raw("\",\"mode\":");l.dec(f[o].kickMode);l.raw("}\n");b->emit(l.t);}
         }
         const uint64_t now=b->nowUs();
-        if(AnyLive()&&now-lastCheckUs>1000000){lastCheckUs=now;if(!Head0Intact()){++invariantFails;
+        if(!(pausedHeads&1u)&&AnyLive()&&now-lastCheckUs>1000000){lastCheckUs=now;if(!Head0Intact()){++invariantFails;
             Msg("WARNING","head-0 invariant changed (raster/pclk/SOR1/window-0 owner): taking all outputs down");Quiesce();}}
     }
     bool Head0Intact(){

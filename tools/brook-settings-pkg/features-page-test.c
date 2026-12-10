@@ -29,6 +29,10 @@ static BrookFeatureRow rows[] = {
     {.index = 7, .kind = BROOK_FEATURE_SWITCH, .application = BROOK_FEATURE_REBOOT,
      .flags = BROOK_FEATURE_SUPPORTED | BROOK_FEATURE_EDITABLE, .name = BROOK_FEATURE_HIGHRES_NAME,
      .registry_default = "off"},
+    {.index = 8, .kind = BROOK_FEATURE_CHOICE, .application = BROOK_FEATURE_REBOOT,
+     .flags = BROOK_FEATURE_SUPPORTED | BROOK_FEATURE_EDITABLE | BROOK_FEATURE_IMAGE_DEFAULT,
+     .name = "nv-dp-idle", .choices = "off|5|10|30", .registry_default = "off",
+     .rtx_default = "off", .image_default = "off"},
 };
 static BrookFeatureEdit request;
 static uint64_t revision = 1;
@@ -413,6 +417,19 @@ int main(int argc, char **argv)
     g_assert_null(find_text(page->page, "not-for-this-machine"));
     g_assert_false(gtk_widget_is_sensitive(find_text(row_at(page, 4), "Apply")));
     g_assert_null(find_text(row_at(page, 1), "Custom override"));
+    GtkWidget *idle = row_at(page, 7);
+    FeatureEditor *idle_editor = g_object_get_data(G_OBJECT(idle), "feature-editor");
+    GtkComboBox *idle_choice = GTK_COMBO_BOX(idle_editor->editor);
+    g_assert_nonnull(find_text(idle, "Needs reboot"));
+    g_assert_cmpstr(gtk_combo_box_get_active_id(idle_choice), ==, "off");
+    g_assert_true(gtk_combo_box_set_active_id(idle_choice, "5"));
+    g_assert_true(gtk_combo_box_set_active_id(idle_choice, "10"));
+    g_assert_true(gtk_combo_box_set_active_id(idle_choice, "30"));
+    g_assert_false(gtk_combo_box_set_active_id(idle_choice, "60"));
+    gtk_button_clicked(GTK_BUTTON(find_text(idle, "Apply")));
+    g_assert_cmpuint(request.index, ==, 8);
+    g_assert_cmpstr(request.value, ==, "30");
+    finish(page, -ECANCELED);
     ++revision;
     gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Apply")));
     g_assert_cmpuint(page->token, ==, 0);

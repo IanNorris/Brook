@@ -650,7 +650,11 @@ bool NvAuxMapWindows(){
     SpinLockRelease(&g_nvMapLock);
     return ok;
 }
-bool NvAuxHandleLocked(const char* command){
+struct DpAuxResult {
+    int power = -1;
+    bool trained = false, queued = false;
+};
+bool NvAuxHandleLocked(const char* command, DpAuxResult* operation){
     constexpr char auxPrefix[]="bridge hardware nv-aux ";
     if(Prefix(command,auxPrefix)) {
         const char* p=command+sizeof(auxPrefix)-1;
@@ -679,6 +683,10 @@ bool NvAuxHandleLocked(const char* command){
         if(rtMode){
             nvdisp::DpTrainResult result{};
             if(NvDispRetrainSinkLocked(ch,sor,link,result)){
+                if(operation){
+                    operation->trained=result.eq;
+                    operation->queued=result.queued;
+                }
                 AuxReply reply;
                 reply.text("{\"aux_api\":1,"); reply.field("ch",ch);
                 reply.text(","); reply.field("cr",result.cr);
@@ -784,6 +792,7 @@ bool NvAuxHandleLocked(const char* command){
                     for(int t=0;!rc&&cr&&t<6&&!eq;++t){spin(400);rc=status(st);eq=!rc&&lanesOk(st,0x7)&&(st[2]&1);}
                     sr[patReg/4]=patOrig; uint8_t tp0=0;n=1;(void)xfer(0x8,0x102,&tp0,n);
                     spin(1000);(void)status(st);
+                    if(operation)operation->trained=eq;
                     r.field("cr",cr?1u:0u);r.text(",");r.field("eq",eq?1u:0u);r.text(",");
                     r.field("lane01",st[0]);r.text(",");r.field("lane23",st[1]);r.text(",");r.field("align",st[2]);r.text(",");
                     KPrintf("nv-aux: retrain SOR%u link %u ch %u cr=%d eq=%d status %02x %02x %02x\n",sor,link,ch,cr,eq,st[0],st[1],st[2]);
@@ -791,7 +800,11 @@ bool NvAuxHandleLocked(const char* command){
             }
         }
         else if(ok&&pwMode){uint32_t one=1;rc=xfer(0x8,0x600,&powerValue,one);
-            uint32_t n=1;uint8_t back=0;if(!rc&&!xfer(0x9,0x600,&back,n)){r.field("dpcd600",back);r.text(",");}
+            uint32_t n=1;uint8_t back=0;
+            if(!rc && !xfer(0x9,0x600,&back,n) && n==1){
+                if(operation)operation->power=back;
+                r.field("dpcd600",back);r.text(",");
+            }
             KPrintf("nv-aux: ch %u DPCD 0x600 <- %u (%s), rc %d\n",ch,powerValue,powerValue==1?"D0":"D3",rc);}
         // release: drop the request
         Wr(0xd954+base,R(0xd954+base)&~0x00710000u);
@@ -820,7 +833,7 @@ bool NvAuxLiveReply(const char* verb, const char* name, features::LiveControl co
     reply.text("}\n"); reply.send();
     return true;
 }
-bool NvAuxHandle(const char* command,char* out,uint32_t cap){
+bool NvAuxHandle(const char* command,char* out,uint32_t cap,DpAuxResult* operation=nullptr){
     constexpr char prefix[] = "bridge hardware nv-aux ";
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
@@ -969,19 +982,15 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     (void)NvAuxMapWindows();
     NvAuxAcquire(&g_nvAuxLock);
     g_nvAuxOut=out;g_nvAuxCap=cap;g_nvAuxLen=0;if(out&&cap)out[0]=0;
-    const bool handled=NvAuxHandleLocked(command);
+    const bool handled=NvAuxHandleLocked(command,operation);
     g_nvAuxOut=nullptr;g_nvAuxCap=0;
     NvAuxRelease(&g_nvAuxLock);
     return handled;
 }
 
-// RTX display idle-off (gated: /etc/dp-idle-seconds "<seconds> [ch sor link]"
-// or `bridge hardware dp-idle`). After <seconds> without input, DPCD 0x600 D3
-// on one DP sink; any input wakes it: D0, then an in-place retrain of the
-// GOP's own link. The head keeps scanning throughout. A failed wake is
-// retried once a second until the link trains, so the screen is never left
-// dark without another attempt.
-// TODO: honour idle inhibitors (video playback) once the desktop has them.
+// Set from the persisted nv-dp-idle boot choice or the diagnostic command.
+// Once D3 is requested the output is excluded until D0 and a successful
+// retrain (or an accepted request for managed recovery).
 struct DpIdleState{
     uint32_t seconds=0,ch=3,sor=1,link=2;
     bool blanked=false,threadStarted=false,wakeRequested=false,handTest=false;
@@ -1002,36 +1011,43 @@ const char* Find(const char* text,const char* key){
     for(;*text;++text){const char* a=text;const char* b=key;while(*b&&*a==*b){++a;++b;}if(!*b)return text;}
     return nullptr;
 }
-bool JsonOne(const char* text,const char* key){
-    const char* f=Find(text,key);if(!f)return false;f+=strlen(key);
-    while(*f==' '||*f==':')++f;return *f=='1';
-}
 // "bridge hardware nv-aux <verb> <hex args...>"
-bool DpIdleAux(const char* verb,uint32_t a,int b=-1,int c=-1,const char* tail=nullptr){
+bool DpIdleAux(const char* verb,uint32_t a,int b=-1,int c=-1,const char* tail=nullptr,
+               DpAuxResult* operation=nullptr){
     char cmd[96];uint32_t n=0;
     auto put=[&](const char* t){while(*t&&n+1<sizeof(cmd))cmd[n++]=*t++;};
     auto hexv=[&](uint32_t v){char t[10];int i=9;t[i]=0;do{t[--i]="0123456789abcdef"[v&15];v>>=4;}while(v);put(" ");put(t+i);};
     put("bridge hardware nv-aux ");put(verb);hexv(a);if(b>=0)hexv(uint32_t(b));if(c>=0)hexv(uint32_t(c));
     if(tail){put(" ");put(tail);}cmd[n]=0;
-    return NvAuxHandle(cmd,g_dpIdle.lastReply,sizeof(g_dpIdle.lastReply));
+    return NvAuxHandle(cmd,g_dpIdle.lastReply,sizeof(g_dpIdle.lastReply),operation);
 }
 // AUX work runs outside g_dpIdleLock (it sleeps); only the worker acts on
 // the sink, the command only changes configuration and requests.
 bool DpIdleBlank(uint32_t ch){
     KPrintf("dp-idle: blank: D3 on aux %u\n",ch);
-    if(DpIdleAux("power",ch,-1,-1,"d3")&&Find(g_dpIdle.lastReply,"\"dpcd600\":2")){
+    DpAuxResult power{};
+    if(DpIdleAux("power",ch,-1,-1,"d3",&power) && power.power==2){
         KPrintf("dp-idle: sink on aux %u -> D3\n",ch);return true;}
     KPrintf("dp-idle: D3 failed: %s\n",g_dpIdle.lastReply);return false;
 }
 bool DpIdleWake(uint32_t ch,uint32_t sor,uint32_t link){
     for(int attempt=0;attempt<3;++attempt){
         KPrintf("dp-idle: wake attempt %d: D0\n",attempt+1);
-        (void)DpIdleAux("power",ch,-1,-1,"d0");
+        DpAuxResult power{};
+        const bool powered=DpIdleAux("power",ch,-1,-1,"d0",&power) && power.power==1;
         KPrintf("dp-idle: D0 reply %s\n",g_dpIdle.lastReply);
         SchedulerSleepMs(200);
-        KPrintf("dp-idle: retrain\n");
-        if(DpIdleAux("retrain",ch,int(sor),int(link))&&JsonOne(g_dpIdle.lastReply,"\"eq\"")){
-            KPrintf("dp-idle: sink on aux %u woke (attempt %d)\n",ch,attempt+1);return true;}
+        if(!powered)continue;
+        DpAuxResult retrain{};
+        if(!DpIdleAux("retrain",ch,int(sor),int(link),nullptr,&retrain))continue;
+        if(retrain.trained){
+            KPrintf("dp-idle: sink on aux %u woke (attempt %d)\n",ch,attempt+1);return true;
+        }
+        if(retrain.queued){
+            // The managed retrain owns the head pause before returning.
+            // The link watcher must be allowed to run after D0.
+            KPrintf("dp-idle: wake handed to DP recovery on aux %u\n",ch);return true;
+        }
     }
     KPrintf("dp-idle: wake failed: %s\n",g_dpIdle.lastReply);return false;
 }
@@ -1056,6 +1072,7 @@ bool DpIdleLinkUp(uint32_t ch){
     return HexByte(h)==0x77&&HexByte(h+2)==0x77&&(HexByte(h+4)&1);
 }
 // Blanking completion publishes after the AUX command drops its lock.
+static uint32_t g_dpGlassUnavailableAux = ~0u;
 static unsigned g_dpGlassPublisherBusy;
 static uint64_t g_dpGlassPublisherSequence;
 static void DpGlassPublishBegin(bool routeChange){
@@ -1070,35 +1087,32 @@ static void DpGlassPublishEnd(){
 void DpIdleWorker(void*){
     for(int i=0;i<10&&!NvAuxMapWindows();++i)SchedulerSleepMs(100);
     KPrintf("dp-idle: worker up, windows %s\n",g_nvMapDone?"mapped":"NOT mapped");
-    // Marker autostart: wait for the root filesystem, read it once.
-    for(int i=0;i<120&&!g_dpIdle.seconds;++i){
-        if(auto* file=VfsOpen("/etc/dp-idle-seconds",VFS_O_STREAM)){
-            char data[40]{};uint64_t off=0;VnodeStat st{};
-            if(!VfsStat(file,&st)&&!st.isDir&&st.size&&st.size<sizeof(data)&&VfsRead(file,data,st.size,&off)==int(st.size)){
-                const char* q=data;uint32_t secs=0,ch=3,sor=1,link=2;
-                if(Decimal(q,secs)&&secs>=10&&secs<=86400){
-                    while(*q==' ')++q;
-                    if(*q>='0'&&*q<='9'){Decimal(q,ch);while(*q==' ')++q;Decimal(q,sor);while(*q==' ')++q;Decimal(q,link);}
-                    if(ch<=7&&sor<=3&&(link==1||link==2)){
-                        SpinLockAcquire(&g_dpIdleLock);
-                        g_dpIdle.ch=ch;g_dpIdle.sor=sor;g_dpIdle.link=link;g_dpIdle.seconds=secs;g_dpIdle.watch=true;
-                        g_dpIdle.seq=InputLatestSequence();g_dpIdle.lastActivityMs=ApicTickCount();
-                        SpinLockRelease(&g_dpIdleLock);
-                        KPrintf("dp-idle: marker: %u s, aux %u SOR%u link %u\n",secs,ch,sor,link);}
-                }
-                if(!g_dpIdle.seconds)KPrintf("dp-idle: invalid /etc/dp-idle-seconds; idle-off disabled\n");
-            }
-            VfsRelease(file);break;
-        }
-        SchedulerSleepMs(1000);
+    const auto idle = BootFeatureOverride("nv-dp-idle", features::Platform::Nvidia);
+    uint32_t configured=0;
+    if(features::Matches(idle,"5"))configured=300;
+    else if(features::Matches(idle,"10"))configured=600;
+    else if(features::Matches(idle,"30"))configured=1800;
+    SpinLockAcquire(&g_dpIdleLock);
+    if(!g_dpIdle.seconds){
+        g_dpIdle.seconds=configured;
+        g_dpIdle.seq=InputLatestSequence();
+        g_dpIdle.lastActivityMs=ApicTickCount();
     }
+    SpinLockRelease(&g_dpIdleLock);
+    if(idle.data && !configured)BootFeatureApplied("nv-dp-idle");
+    bool configuredAdmitted=false;
     for(;;){
-        SchedulerSleepMs(g_dpIdle.blanked?20:250);
+        SchedulerSleepMs(DpIdleBlankedAux()!=~0u?20:250);
         SpinLockAcquire(&g_dpIdleLock);
         const uint64_t now=ApicTickCount(),seq=InputLatestSequence();
         if(seq!=g_dpIdle.seq){g_dpIdle.seq=seq;g_dpIdle.lastActivityMs=now;if(g_dpIdle.blanked)g_dpIdle.wakeRequested=true;
             else if(g_dpIdle.watch)g_dpIdle.linkCheckPending=true;}
-        const bool watch=g_dpIdle.watch&&!NvDispDpWatchOwnsAux(g_dpIdle.ch);
+        const bool managed=NvDispDpWatchOwnsAux(g_dpIdle.ch);
+        if(configured && managed && !configuredAdmitted){
+            BootFeatureApplied("nv-dp-idle");
+            configuredAdmitted=true;
+        }
+        const bool watch=g_dpIdle.watch&&!managed;
         if(watch){const bool sink=DpIdleSinkPresent(g_dpIdle.ch);
             if(sink!=g_dpIdle.sinkPresent)KPrintf("dp-idle: link-watch: sink on aux %u %s\n",g_dpIdle.ch,sink?"present (hotplug)":"gone");
             if(sink&&!g_dpIdle.sinkPresent){++g_dpIdle.hotplugs;g_dpIdle.linkCheckPending=true;g_dpIdle.linkCheckLog=true;
@@ -1121,10 +1135,15 @@ void DpIdleWorker(void*){
                 ((g_dpIdle.linkCheckForce&&g_dpIdle.linkFails<5)||now-g_dpIdle.lastLinkCheckMs>=linkGap)){
             action=3;g_dpIdle.linkCheckPending=false;g_dpIdle.linkCheckForce=false;g_dpIdle.lastLinkCheckMs=now;}
         const bool logCheck=action==3&&g_dpIdle.linkCheckLog;if(action==3)g_dpIdle.linkCheckLog=false;
-        else if(g_dpIdle.blanked&&(g_dpIdle.wakeRequested||!g_dpIdle.seconds)){
+        else if(!g_dpIdle.handTest && g_dpIdle.blanked&&(g_dpIdle.wakeRequested||!g_dpIdle.seconds)){
             if(!g_dpIdle.wakeFails||now-g_dpIdle.lastWakeTryMs>=1000){action=2;g_dpIdle.lastWakeTryMs=now;}}
-        else if(!g_dpIdle.blanked&&g_dpIdle.seconds&&now-g_dpIdle.lastActivityMs>=uint64_t(g_dpIdle.seconds)*1000)action=1;
+        else if(!g_dpIdle.handTest && !g_dpIdle.blanked && g_dpIdle.seconds && (managed || g_dpIdle.watch) &&
+                now-g_dpIdle.lastActivityMs>=uint64_t(g_dpIdle.seconds)*1000)action=1;
         const uint32_t ch=g_dpIdle.ch,sor=g_dpIdle.sor,link=g_dpIdle.link;
+        if(action==1 || action==2){
+            DpGlassPublishBegin(true);
+            if(action==1)__atomic_store_n(&g_dpGlassUnavailableAux,ch,__ATOMIC_RELEASE);
+        }
         SpinLockRelease(&g_dpIdleLock);
         if(!action)continue;
         if(action==3){
@@ -1149,21 +1168,26 @@ void DpIdleWorker(void*){
             SpinLockRelease(&g_dpIdleLock);
             continue;
         }
-        DpGlassPublishBegin(true);
         const bool done=action==1?DpIdleBlank(ch):DpIdleWake(ch,sor,link);
         SpinLockAcquire(&g_dpIdleLock);
-        if(action==1){if(done){g_dpIdle.blanked=true;++g_dpIdle.blanks;}
-            else g_dpIdle.lastActivityMs=ApicTickCount(); // retry after a full timeout
-        }else if(done){g_dpIdle.blanked=false;g_dpIdle.wakeRequested=false;g_dpIdle.wakeFails=0;++g_dpIdle.wakes;
+        if(action==1){
+            // A failed readback does not prove D3 was never applied.
+            g_dpIdle.blanked=true;
+            g_dpIdle.wakeRequested=!done;
+            if(done)++g_dpIdle.blanks;
+        }else if(done){
+            g_dpIdle.blanked=false;g_dpIdle.wakeRequested=false;g_dpIdle.wakeFails=0;++g_dpIdle.wakes;
+            __atomic_store_n(&g_dpGlassUnavailableAux,~0u,__ATOMIC_RELEASE);
             g_dpIdle.lastActivityMs=ApicTickCount();}
         else ++g_dpIdle.wakeFails;
         DpGlassPublishEnd();
         SpinLockRelease(&g_dpIdleLock);
+        if(action==1 || done){CompositorMarkDirty();CompositorWake();}
     }
 }
 static bool g_dpWatchSaved=false; // dp-idle watch off/on
 void DpIdleCommand(const char* p){
-    uint32_t secs=0,ch=0,sor=0,link=0;bool ok=true;
+    uint32_t secs=0,ch=0,sor=0,link=0;bool ok=true,redraw=false;
     SpinLockAcquire(&g_dpIdleLock);
     if(!strcmp(p,"status")){}
     else if(NvDispRmRequested())ok=false;
@@ -1176,21 +1200,33 @@ void DpIdleCommand(const char* p){
         // Hand-driven: run the worker's own blank/wake functions on the bridge
         // thread (worker must be idle: seconds 0 and nothing pending).
         const bool blank=p[5]=='b';
-        if(g_dpIdle.seconds||g_dpIdle.wakeRequested){ok=false;}
+        if(g_dpIdle.seconds||g_dpIdle.wakeRequested||g_dpIdle.handTest){ok=false;}
         else{const uint32_t tch=g_dpIdle.ch,tsor=g_dpIdle.sor,tlink=g_dpIdle.link;
             g_dpIdle.handTest=true;
             DpGlassPublishBegin(true);
+            if(blank)__atomic_store_n(&g_dpGlassUnavailableAux,tch,__ATOMIC_RELEASE);
             SpinLockRelease(&g_dpIdleLock);
             const bool done=blank?DpIdleBlank(tch):DpIdleWake(tch,tsor,tlink);
             SpinLockAcquire(&g_dpIdleLock);g_dpIdle.handTest=false;ok=done;
-            if(done){g_dpIdle.blanked=blank;if(blank)++g_dpIdle.blanks;else ++g_dpIdle.wakes;}DpGlassPublishEnd();}
+            if(blank){
+                g_dpIdle.blanked=true;
+                g_dpIdle.wakeRequested=!done;
+                if(done)++g_dpIdle.blanks;
+            }else if(done){
+                g_dpIdle.blanked=false;
+                g_dpIdle.wakeRequested=false;
+                __atomic_store_n(&g_dpGlassUnavailableAux,~0u,__ATOMIC_RELEASE);
+                ++g_dpIdle.wakes;
+            }
+            DpGlassPublishEnd();
+            redraw=true;}
     }
     else if(Prefix(p,"set ")){p+=4;
         ok=Decimal(p,secs)&&secs>=10&&secs<=86400;while(ok&&*p==' ')++p;
         ok=ok&&Decimal(p,ch)&&ch<=7;while(ok&&*p==' ')++p;
         ok=ok&&Decimal(p,sor)&&sor<=3;while(ok&&*p==' ')++p;
         ok=ok&&Decimal(p,link)&&(link==1||link==2)&&!*p;
-        if(ok){if(g_dpIdle.blanked&&ch!=g_dpIdle.ch)ok=false;
+        if(ok){if(DpIdleBlankedAux()!=~0u&&ch!=g_dpIdle.ch)ok=false;
             else{g_dpIdle.seconds=secs;g_dpIdle.ch=ch;g_dpIdle.sor=sor;g_dpIdle.link=link;g_dpIdle.watch=true;
                 g_dpIdle.seq=InputLatestSequence();g_dpIdle.lastActivityMs=ApicTickCount();}}
     }
@@ -1208,6 +1244,7 @@ void DpIdleCommand(const char* p){
     r.text(",");r.field("hotplugs",g_dpIdle.hotplugs);r.text(",");r.field("link_retrains",g_dpIdle.linkRetrains);
     r.text(",");r.field("link_fails",g_dpIdle.linkFails);r.text(",\"last\":");r.quoted(g_dpIdle.lastReply);r.text("}\n");
     SpinLockRelease(&g_dpIdleLock);
+    if(redraw){CompositorMarkDirty();CompositorWake();}
     r.send();
 }
 }
@@ -1228,11 +1265,10 @@ void DpIdleSuspendForDisplay(bool suspend){
     else{__atomic_store_n(&g_dpIdle.lastActivityMs,ApicTickCount(),__ATOMIC_RELEASE);
         __atomic_store_n(&g_dpIdle.watch,savedWatch,__ATOMIC_RELEASE);__atomic_store_n(&g_dpIdle.seconds,savedSecs,__ATOMIC_RELEASE);}
 }
-// Perf hold's awake mask (NvDispAwakeHeads): lock-free, any thread. The AUX channel whose sink
-// dp-idle has put in D3 (blanked is set once D3 was acknowledged and cleared once a wake
-// retrained the link), or ~0u; and the AUX sink-detect (HPD) bit, -1 while unmapped.
+// Route remains unavailable from the D3 request until D0 hands it back.
 uint32_t DpIdleBlankedAux(){
-    return __atomic_load_n(&g_dpIdle.blanked,__ATOMIC_ACQUIRE)?__atomic_load_n(&g_dpIdle.ch,__ATOMIC_RELAXED):~0u;}
+    return __atomic_load_n(&g_dpGlassUnavailableAux,__ATOMIC_ACQUIRE);
+}
 int NvAuxSinkDetect(uint32_t ch){
     if(!__atomic_load_n(&g_nvMapDone,__ATOMIC_ACQUIRE)||ch>7)return -1;
     return DpIdleSinkPresent(ch)?1:0;}

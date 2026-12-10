@@ -7034,7 +7034,7 @@ static uint32_t GlassPolicyHeads()
 {
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    return GlassPolicyHeads(layout,NvGlassBlankedHeadMask() | NvGlassPausedHeadMask());
+    return GlassPolicyHeads(layout,NvGlassUnavailableHeadMask());
 }
 
 int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t bit,bool value,
@@ -7177,7 +7177,7 @@ bool CompositorNvGlassAttachReady()
         }
         enabled|=1u<<head;
     }
-    const uint32_t required=NvGlassRequiredHeads(enabled,NvGlassBlankedHeadMask());
+    const uint32_t required=NvGlassRequiredHeads(enabled,NvGlassUnavailableHeadMask());
     if(!required){
         NvGlassLogRefusal(NvGlassRefusal::NoOutput,NvGlassStage::Attach,-11,NvGlassHeads);
         return false;
@@ -7770,7 +7770,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
 
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    const uint32_t unavailable=NvGlassBlankedHeadMask() | NvGlassPausedHeadMask();
+    const uint32_t unavailable=NvGlassUnavailableHeadMask();
     const uint32_t policyHeads=GlassPolicyHeads(layout,unavailable);
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
     if(pairing && !g_rtxPairingDesktop->MatchesDisplay(owner,display,policyHeads))return -11;

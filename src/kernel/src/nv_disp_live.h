@@ -48,6 +48,7 @@ struct OutputBackendOps;
 bool NvGlassAvailable();
 uint32_t NvGlassBlankedHeadMask();
 uint32_t NvGlassPausedHeadMask();
+uint32_t NvGlassUnavailableHeadMask();
 bool NvGlassAllHeadsReady(uint32_t required);
 int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed,uint64_t material,
                        bool (*publish)(void*,uint32_t)=nullptr,void* context=nullptr);

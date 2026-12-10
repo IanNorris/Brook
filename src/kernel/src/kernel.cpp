@@ -1456,7 +1456,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // CPU/GPU temperature and power sampler (bare-metal Intel only).
         brook::ThermalSamplerStart();
 
-        // RTX DP sink idle-off (gated by /etc/dp-idle-seconds or bridge command).
+        // RTX DP sink idle-off (Settings feature or diagnostic command).
         brook::DpIdleStart();
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
 #if defined(BROOK_REGISTER_TEST_HOOKS)
