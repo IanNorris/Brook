@@ -136,8 +136,8 @@ static void TestDesktop()
                 auto& f=Get(ctx);
                 return RtxPairingStartupProof{4,f.privacy.Holds(f.expectedEpoch,true)?f.expectedEpoch:0u,3,3};
             };
-            ops.worker.start=[](void* ctx,const RtxPairingStartupProof&,uint64_t guard) {
-                assert(guard==1);
+            ops.worker.start=[](void* ctx,const RtxPairingStartupProof&,uint64_t guard,bool persistent) {
+                assert(guard==1 && !persistent);
                 ++Get(ctx).starts;
                 return true;
             };
@@ -349,7 +349,11 @@ struct LossRig {
             auto& f=Get(ctx);
             return RtxPairingStartupProof{Display,f.privacy.Holds(1,true)?1u:0u,3,3};
         };
-        ops.worker.start=[](void* ctx,const RtxPairingStartupProof&,uint64_t) { ++Get(ctx).starts; return true; };
+        ops.worker.start=[](void* ctx,const RtxPairingStartupProof&,uint64_t,bool persistent) {
+            assert(!persistent);
+            ++Get(ctx).starts;
+            return true;
+        };
         ops.worker.open=[](void* ctx,RtxPairingCandidateToken token,uint64_t) {
             auto& f=Get(ctx);
             f.token=token;
