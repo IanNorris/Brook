@@ -22,6 +22,7 @@
 #include "synaptics_touchpad.h"
 #include "synaptics_tap.h"
 #include "ps2_aux_reset.h"
+#include "dell_input_diagnostics.h"
 
 namespace brook {
 uint32_t WmGetAppliedScale();
@@ -58,14 +59,10 @@ static bool WaitReadMs(uint64_t ms)
 static void WaitRead() { (void)WaitReadMs(100); }
 
 // Send a command byte to the PS/2 auxiliary (mouse) port.
-static void MouseCmd(uint8_t cmd)
+static Ps2AuxReply MouseCmd(uint8_t cmd)
 {
-    WaitWrite();
-    outb(0x64, 0xD4);   // Tell 8042: next byte goes to auxiliary device
-    WaitWrite();
-    outb(0x60, cmd);
-    WaitRead();
-    inb(0x60);           // Read and discard ACK (0xFA)
+    return Ps2AuxObservedCommand(cmd,WaitWrite,[](uint16_t port,uint8_t byte){outb(port,byte);},
+                                 []{return WaitReadMs(100);},[]{return inb(0x60);});
 }
 
 // Send a command to the 8042 controller itself.
@@ -96,18 +93,11 @@ static bool AuxCommand(uint8_t cmd)
 // Synaptics "special" command: E6 then four E8 carrying the argument 2 bits at a time.
 static bool SynSpecial(uint8_t arg)
 {
-    uint8_t slice[4];
-    SynapticsSlice(arg, slice);
-    if (!AuxCommand(0xE6)) return false;
-    for (int i = 0; i < 4; i++)
-        if (!AuxCommand(0xE8) || !AuxCommand(slice[i])) return false;
-    return true;
+    return SynapticsSendSpecial(arg,AuxCommand);
 }
-static bool SynQuery(uint8_t query, uint8_t r[3])
+static bool SynQuery(uint8_t query, uint8_t (&r)[3])
 {
-    if (!SynSpecial(query) || !AuxCommand(0xE9)) return false;
-    for (int i = 0; i < 3; i++) if (!AuxRead(r[i])) return false;
-    return true;
+    return SynapticsReadQuery(query,r,AuxCommand,AuxRead);
 }
 static bool SynSetMode(uint8_t mode)
 {
@@ -191,6 +181,54 @@ static uint8_t  g_packetIdx = 0;
 static InputDeviceOps g_mouseOps = { "ps2_mouse", nullptr };
 static InputDevice    g_mouseInputDev = { &g_mouseOps, {}, 0, 0, nullptr };
 
+static Ps2AuxSnapshot g_auxDiagnostics;
+static bool g_auxDiagnosticsEnabled;
+static IrqSpinLock g_auxInitLock;
+static uint64_t g_auxInitRevision;
+
+inline static void AuxCount(uint64_t& count)
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    if(__atomic_load_n(&g_auxDiagnosticsEnabled,__ATOMIC_RELAXED))
+        __atomic_add_fetch(&count,1,__ATOMIC_RELAXED);
+#else
+    (void)count;
+#endif
+}
+
+void MouseAuxSeatDelivered(const InputDevice* device)
+{
+    if(device==&g_mouseInputDev)AuxCount(g_auxDiagnostics.counts.seatDelivered);
+}
+
+static Ps2AuxCounters AuxCountersSnapshot()
+{
+    const auto& c=g_auxDiagnostics.counts;
+    const auto load=[](const uint64_t& value){return __atomic_load_n(&value,__ATOMIC_RELAXED);};
+    return {load(c.irq),load(c.empty),load(c.bytes),load(c.otherStatus),load(c.packets),
+            load(c.syncRejects),load(c.overflow),load(c.queued),load(c.queueFull),load(c.seatDelivered)};
+}
+
+Ps2AuxSnapshot MouseAuxSnapshot()
+{
+    const auto flags=IrqSpinLockAcquire(&g_auxInitLock);
+    Ps2AuxSnapshot result{g_auxDiagnostics.module,g_auxDiagnostics.direct,AuxCountersSnapshot()};
+    IrqSpinLockRelease(&g_auxInitLock,flags);
+    return result;
+}
+
+uint64_t MouseAuxRevision()
+{
+    const auto c=AuxCountersSnapshot();
+    return __atomic_load_n(&g_auxInitRevision,__ATOMIC_RELAXED) + c.irq + c.queued + c.queueFull + c.seatDelivered;
+}
+
+static void AuxQueuePointer(const InputEvent& event)
+{
+    if(InputDevicePush(&g_mouseInputDev,event))AuxCount(g_auxDiagnostics.counts.queued);
+    else AuxCount(g_auxDiagnostics.counts.queueFull);
+}
+
 // Push motion, scroll and button events for one decoded packet.
 static void EmitPointer(int32_t dx, int32_t dyDown, int8_t wheelY, int8_t wheelX, uint8_t buttons,
                         int32_t fineY120 = 0, int32_t fineX120 = 0, uint8_t scrollFlags = 0,
@@ -210,7 +248,7 @@ static void EmitPointer(int32_t dx, int32_t dyDown, int8_t wheelY, int8_t wheelX
         ev.scanCode = g_buttons;
         ev.deltaX = dx;
         ev.deltaY = dyDown;
-        InputDevicePush(&g_mouseInputDev, ev);
+        AuxQueuePointer(ev);
     }
     if (wheelY || wheelX || fineY120 || fineX120 || (scrollFlags & BROOK_WM_SCROLL_END))
     {
@@ -222,7 +260,7 @@ static void EmitPointer(int32_t dx, int32_t dyDown, int8_t wheelY, int8_t wheelX
         ev.scrollFlags = scrollFlags;
         ev.deltaY = fineY120;
         ev.deltaX = fineX120;
-        InputDevicePush(&g_mouseInputDev, ev);
+        AuxQueuePointer(ev);
     }
     uint8_t changed = g_buttons ^ g_prevButtons;
     for (uint8_t bit = 0; bit < MOUSE_BTN_COUNT; bit++)
@@ -234,7 +272,7 @@ static void EmitPointer(int32_t dx, int32_t dyDown, int8_t wheelY, int8_t wheelX
                                                    : InputEventType::MouseButtonUp;
             ev.scanCode = bit;
             ev.modifiers = g_buttons;
-            InputDevicePush(&g_mouseInputDev, ev);
+            AuxQueuePointer(ev);
         }
     }
     CompositorWake();
@@ -308,6 +346,7 @@ static void SynapticsByte(uint8_t data)
 {
     if (!SynapticsByteValid(g_packetIdx, data))
     {
+        AuxCount(g_auxDiagnostics.counts.syncRejects);
         ++g_synResyncs;
         // A rejected byte may be the start of the next packet. Contact state
         // from before the loss is no longer trustworthy.
@@ -325,6 +364,7 @@ static void SynapticsByte(uint8_t data)
     if (g_packetIdx < 6) return;
     g_packetIdx = 0;
     ++g_synPackets;
+    AuxCount(g_auxDiagnostics.counts.packets);
     const SynapticsPacket p = SynapticsDecodePacket(g_packetBuf, g_synCaps.clickpad());
     const auto flags = IrqSpinLockAcquire(&g_synLock);
     const SynapticsOutput o = g_synGesture.Feed(p);
@@ -366,7 +406,7 @@ void MouseTouchpadTapPoll(uint64_t nowMs)
 
 extern "C" void MouseIrqHandlerInner(void)
 {
-
+    AuxCount(g_auxDiagnostics.counts.irq);
     // On IOAPIC-based systems, IRQ12 fires specifically for mouse data.
     // Check that output buffer is full (bit 0 OBF). We intentionally do NOT
     // require the AUXB bit (bit 5) because some QEMU/KVM versions don't set
@@ -374,11 +414,14 @@ extern "C" void MouseIrqHandlerInner(void)
     uint8_t status = inb(0x64);
     if (!(status & 0x01))
     {
+        AuxCount(g_auxDiagnostics.counts.empty);
         ApicSendEoi();
         return;
     }
 
     uint8_t data = inb(0x60);
+    AuxCount(g_auxDiagnostics.counts.bytes);
+    if(!(status&0x20))AuxCount(g_auxDiagnostics.counts.otherStatus);
 
     // Track IRQ count — lockless UART output to avoid serial-lock deadlock
     // in ISR context (the serial lock may be held with sti during spin-wait).
@@ -412,6 +455,7 @@ extern "C" void MouseIrqHandlerInner(void)
     // Synchronise to packet boundary: status byte (byte 0) always has bit 3 set.
     if (g_packetIdx == 0 && !(data & 0x08))
     {
+        AuxCount(g_auxDiagnostics.counts.syncRejects);
         // Out of sync — discard and wait for a valid status byte
         ApicSendEoi();
         return;
@@ -427,6 +471,7 @@ extern "C" void MouseIrqHandlerInner(void)
 
     // Full packet received
     g_packetIdx = 0;
+    AuxCount(g_auxDiagnostics.counts.packets);
 
     uint8_t stat = g_packetBuf[0];
     int16_t dx   = static_cast<int16_t>(g_packetBuf[1]);
@@ -439,6 +484,7 @@ extern "C" void MouseIrqHandlerInner(void)
     // Discard packets with overflow
     if (stat & 0xC0)
     {
+        AuxCount(g_auxDiagnostics.counts.overflow);
         ApicSendEoi();
         return;
     }
@@ -492,7 +538,7 @@ extern "C" void MouseIrqHandlerInner(void)
         ev.modifiers = 0;
         ev.deltaX = dx;
         ev.deltaY = -dy;
-        InputDevicePush(&g_mouseInputDev, ev);
+        AuxQueuePointer(ev);
     }
 
     // Push scroll event
@@ -505,7 +551,7 @@ extern "C" void MouseIrqHandlerInner(void)
         ev.modifiers = g_buttons;
         ev.deltaY = int32_t(wheelY) * 120;
         ev.deltaX = int32_t(wheelX) * 120;
-        InputDevicePush(&g_mouseInputDev, ev);
+        AuxQueuePointer(ev);
     }
 
     // Push button change events
@@ -534,7 +580,7 @@ extern "C" void MouseIrqHandlerInner(void)
             ev.scanCode = bit; // 0=left, 1=right, 2=middle
             ev.ascii    = 0;
             ev.modifiers = g_buttons;
-            InputDevicePush(&g_mouseInputDev, ev);
+            AuxQueuePointer(ev);
         }
     }
 
@@ -594,7 +640,7 @@ static void NegotiateRelative()
     MouseCmd(0x03);
 }
 
-static bool SynRawQuery(unsigned slot, uint8_t query, uint8_t r[3])
+static bool SynRawQuery(unsigned slot, uint8_t query, uint8_t (&r)[3])
 {
     if (!SynQuery(query, r)) return false;
     for (int i = 0; i < 3; ++i) g_synRaw[slot][i] = r[i];
@@ -625,13 +671,14 @@ static bool SynapticsQueryAll(SynapticsCaps& caps)
     return true;
 }
 
-static bool SynapticsTryEnable()
+static bool SynapticsTryEnable(uint8_t* requested=nullptr)
 {
     uint8_t r[3];
     g_synModeReadback = 0;
     SynapticsCaps caps;
     if (!SynapticsQueryAll(caps)) return false;
     const uint8_t mode = SynapticsModeByte(caps);
+    if(requested)*requested=mode;
     if (!SynSetMode(mode)) { g_synReason = "mode set failed"; (void)SynSetMode(0); return false; }
     if (!SynRawQuery(4, SynQueryModes, r)) { g_synReason = "modes query failed"; (void)SynSetMode(0); return false; }
     g_synModeReadback = r[2];
@@ -667,7 +714,7 @@ static void ConfigureSynapticsPackets()
     g_synActive = true;
 }
 
-void MouseInit()
+static void MouseInitWithPath(Ps2AuxInitPath path)
 {
     if (g_mouseInit) return;
     struct InterruptGuard {
@@ -675,7 +722,20 @@ void MouseInit()
         InterruptGuard() { __asm__ volatile("pushfq; pop %0; cli":"=r"(flags)::"memory"); }
         ~InterruptGuard() { if(flags & (1ull<<9)) __asm__ volatile("sti":::"memory"); }
     } guard; // command-byte responses must not be consumed by IRQ1
-
+    struct DiagnosticAttempt {
+        Ps2AuxInitPath path;
+        Ps2AuxInitSnapshot snapshot;
+        bool enabled;
+        ~DiagnosticAttempt() {
+            if(!enabled)return;
+            const auto flags=IrqSpinLockAcquire(&g_auxInitLock);
+            (path==Ps2AuxInitPath::Module?g_auxDiagnostics.module:g_auxDiagnostics.direct)=snapshot;
+            __atomic_add_fetch(&g_auxInitRevision,1,__ATOMIC_RELAXED);
+            IrqSpinLockRelease(&g_auxInitLock,flags);
+        }
+    } diagnostic{path,{},DellNormalInputDiagnostics()};
+    auto& sample=diagnostic.snapshot;
+    __atomic_store_n(&g_auxDiagnosticsEnabled,diagnostic.enabled,__ATOMIC_RELAXED);
 
     const auto readCpuid = [](uint32_t leaf, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(0));
@@ -693,7 +753,9 @@ void MouseInit()
         VmMouseCall(vmmouse::Command, vmmouse::Disable);
 
     SerialPuts("MOUSE: initialising PS/2 auxiliary device\n");
-    if (inb(0x64) == 0xff) {
+    sample.controllerStatus=inb(0x64);
+    if (sample.controllerStatus == 0xff) {
+        sample.stage=Ps2AuxInitStage::NoController;
         KPuts("MOUSE: no PS/2 controller (status 0xff); mouse unavailable\n");
         return;
     }
@@ -706,11 +768,13 @@ void MouseInit()
 
     // Read current config byte, set bit 1 (enable IRQ12), clear bit 5 (enable aux clock).
     CtrlCmd(0x20);           // Read command byte
-    WaitRead();
+    const bool hadConfig=WaitReadMs(100);
     uint8_t cfg = inb(0x60);
+    sample.configBefore={hadConfig,cfg};
     SerialPrintf("MOUSE: 8042 config byte = 0x%x\n", cfg);
     cfg |=  0x02;            // Enable IRQ12 (auxiliary interrupt)
     cfg &= ~0x20;            // Enable auxiliary clock
+    sample.configWritten=cfg;
     CtrlCmd(0x60);           // Write command byte
     WaitWrite();
     outb(0x60, cfg);
@@ -726,6 +790,8 @@ void MouseInit()
         void Pause() { __asm__ volatile("pause"); }
     } io;
     const Ps2AuxResetOutcome reset = Ps2AuxResetDevice(io);
+    sample.reset=reset;
+    sample.stage=Ps2AuxInitStage::ResetFailed;
     SerialPrintf("MOUSE: reset response: result=%u self-test=0x%x id=0x%x\n",
                  static_cast<unsigned>(reset.result), reset.selfTest, reset.deviceId);
     if (reset.result == Ps2AuxReset::NoDevice) {
@@ -746,17 +812,26 @@ void MouseInit()
     // Synaptics absolute mode (two-finger scroll) when the pad identifies as
     // Synaptics; anything else, or any failed step, keeps the relative path.
     g_synActive = false;
-    if (g_synWanted && SynapticsTryEnable()) ConfigureSynapticsPackets();
+    if (g_synWanted && SynapticsTryEnable(&sample.modeRequested)) ConfigureSynapticsPackets();
     else NegotiateRelative();
+    sample.synaptics=g_synReason;
+    sample.absolute=g_synActive;
+    sample.rawValid=g_synRawValid;
+    sample.modeReadback=g_synModeReadback;
+    for(unsigned i=0;i<MouseTouchpadRawReplies;++i)
+        for(unsigned j=0;j<3;++j)sample.raw[i][j]=g_synRaw[i][j];
+    sample.packetBytes=g_packetLen;
+    sample.protocolId=g_mouseId;
 
     // Enable data reporting — this is critical: without it, the mouse
     // generates no data (and thus no IRQ12).
-    MouseCmd(0xF4);
+    sample.reporting=MouseCmd(0xF4);
 
     // Re-read config to confirm IRQ12 is enabled
     CtrlCmd(0x20);
-    WaitRead();
+    const bool hadReadback=WaitReadMs(100);
     uint8_t cfgAfter = inb(0x60);
+    sample.configAfter={hadReadback,cfgAfter};
     SerialPrintf("MOUSE: 8042 config after init = 0x%x\n", cfgAfter);
 
     // Flush any residual data from init
@@ -768,7 +843,7 @@ void MouseInit()
         KPrintf("MOUSE: %s\n", g_vmmouseActive ? "VMMouse absolute pointer ready" : "relative PS/2 pointer");
 
     // Register with the input subsystem
-    InputRegister(&g_mouseInputDev);
+    sample.registered=InputRegister(&g_mouseInputDev);
 
     // Install IRQ12 handler
     IdtInstallHandler(MOUSE_IRQ_VECTOR,
@@ -776,8 +851,12 @@ void MouseInit()
     IoApicUnmaskIrq(12, MOUSE_IRQ_VECTOR);
 
     g_mouseInit = true;
+    sample.stage=Ps2AuxInitStage::IrqReady;
     KPuts("MOUSE: PS/2 mouse ready (IRQ12 → vector 44)\n");
 }
+
+extern "C" void MouseInit() { MouseInitWithPath(Ps2AuxInitPath::Module); }
+void MouseInitDirect() { MouseInitWithPath(Ps2AuxInitPath::Direct); }
 
 bool MouseIsAvailable()
 {

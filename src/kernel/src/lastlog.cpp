@@ -30,11 +30,36 @@
 #include "string.h"
 #include "vfs.h"
 #include "writable_desktop.h"
+#include "boot_timing_runtime.h"
+#include "dell_input_diagnostics.h"
+#include "spinlock.h"
+#include "update/guard_slot_health.h"
 
 uint64_t SoftRandU64();
 bool RdrandU64(uint64_t* out);
 
 namespace brook {
+
+bool DellNormalInputDiagnostics()
+{
+#if defined(BROOK_GENERIC_INSTALL)
+    return !(BootTimingHandoffFlags()&BootTimingRecovery) && GuardSlotKeyValid(BootTimingHandoffSlot());
+#else
+    return false;
+#endif
+}
+
+extern "C" bool DellXhciSkipLegacyHandoff()
+{
+    if(!DellNormalInputDiagnostics())return false;
+    auto* node=VfsOpen("/etc/xhci-skip-legacy-handoff",VFS_O_READ);
+    if(!node)return false;
+    char marker[3]{};
+    uint64_t offset=0;
+    const auto count=VfsRead(node,marker,sizeof(marker),&offset);
+    VfsClose(node);
+    return DellXhciSkipMarker(marker,count);
+}
 
 namespace {
 
@@ -61,6 +86,10 @@ uint8_t g_previous[LastLogFileBytes];
 LastLogRecord g_previousRecord;
 bool g_previousPublished;          // release-published after g_previous is filled
 char g_bootId[33];
+IrqSpinLock g_xhciDiagnosticLock;
+DellXhciSnapshot g_xhciDiagnostics[4];
+uint64_t g_xhciDiagnosticRevision;
+uint64_t g_lastInputRevision=~uint64_t(0);
 
 bool g_enabled = true;
 bool g_flushRequested;
@@ -178,6 +207,74 @@ int Prepare()
     return 0;
 }
 
+void WriteAuxInit(CompatText& t,const char* route,const Ps2AuxInitSnapshot& s)
+{
+    static constexpr const char* stages[]={"not-run","no-controller","reset-failed","irq-ready"};
+    t.str("PS2_AUX path="); t.str(route); t.str(" stage="); t.str(stages[unsigned(s.stage)]);
+    if(s.stage==Ps2AuxInitStage::NotRun){t.str("\n");return;}
+    const auto reply=[&](const char* field,const Ps2AuxReply& value) {
+        t.str(field);
+        if(value.present)t.num(value.value,true);
+        else t.str("missing");
+    };
+    t.str(" status=");t.num(s.controllerStatus,true);
+    if(s.stage==Ps2AuxInitStage::NoController){t.str("\n");return;}
+    reply(" cfg_before=",s.configBefore); t.str(" cfg_written=");t.num(s.configWritten,true);
+    t.str(" reset=");t.num(unsigned(s.reset.result));
+    reply(" reset_first=",{s.reset.firstPresent,s.reset.firstReply});
+    t.str(" bat=");t.num(s.reset.selfTest,true);
+    reply(" reset_id=",{s.reset.idPresent,s.reset.deviceId});
+    if(s.stage==Ps2AuxInitStage::ResetFailed){t.str("\n");return;}
+    reply(" f4_reply=",s.reporting); reply(" cfg_after=",s.configAfter);
+    t.str(" parser=");t.str(s.absolute?"synaptics":"relative-or-vmport");
+    t.str(" width=");t.num(s.packetBytes);t.str(" id=");t.num(s.protocolId);
+    t.str(" registered=");t.num(s.registered);t.str("\nPS2_AUX synaptics=");t.str(s.synaptics);
+    t.str(" requested=");t.num(s.modeRequested,true);t.str(" mode=");t.num(s.modeReadback,true);
+    static constexpr const char* queries[]={" identify="," caps="," ext09="," ext0c="," modes="," max="," min="};
+    for(unsigned i=0;i<sizeof(queries)/sizeof(queries[0]);++i) {
+        t.str(queries[i]);
+        if(s.rawValid&(1u<<i))t.num((uint32_t(s.raw[i][0])<<16)|(uint32_t(s.raw[i][1])<<8)|s.raw[i][2],true);
+        else t.str("missing");
+    }
+    t.str("\n");
+}
+
+void WriteDellInputDiagnostics(CompatText& t)
+{
+    if(!DellNormalInputDiagnostics())return;
+    const auto slot=BootTimingHandoffSlot();
+    t.str("\n== Dell input diagnostics slot=");t.num(slot.slot);
+    t.str(" generation=");t.num(slot.generation);t.str(" selector=");
+    constexpr char hex[]="0123456789abcdef";
+    for(uint8_t byte:slot.selectorDigest) {
+        const char pair[]={hex[byte>>4],hex[byte&15],0};t.str(pair);
+    }
+    t.str(" ==\n");
+    const auto snapshot=MouseAuxSnapshot();
+    WriteAuxInit(t,"module",snapshot.module);
+    WriteAuxInit(t,"direct",snapshot.direct);
+    const auto& c=snapshot.counts;
+    t.str("PS2_AUX counts irq12=");t.num(c.irq);t.str(" empty=");t.num(c.empty);
+    t.str(" bytes=");t.num(c.bytes);t.str(" aux_status_clear=");t.num(c.otherStatus);
+    t.str(" packets=");t.num(c.packets);t.str(" sync_rejects=");t.num(c.syncRejects);
+    t.str(" overflow=");t.num(c.overflow);t.str(" queued=");t.num(c.queued);
+    t.str(" queue_full=");t.num(c.queueFull);t.str(" seat_delivered=");t.num(c.seatDelivered);t.str("\n");
+
+    DellXhciSnapshot controllers[4];
+    const auto flags=IrqSpinLockAcquire(&g_xhciDiagnosticLock);
+    memcpy(controllers,g_xhciDiagnostics,sizeof(controllers));
+    IrqSpinLockRelease(&g_xhciDiagnosticLock,flags);
+    static constexpr const char* outcomes[]={"none","normal","normal-failed","skip-invalid",
+        "skip-no-cap","skip-ownership","skip-smi-active","skip-already-owned","skip-memory-decode-off","discovery-failed"};
+    for(const auto& x:controllers) {
+        if(x.handoff==DellXhciHandoff::None)continue;
+        t.str("DELL_XHCI bdf=");t.num(x.bus,true);t.str(":");t.num(x.device,true);t.str(".");t.num(x.function);
+        t.str(" handoff=");t.str(outcomes[unsigned(x.handoff)]);t.str(" legacy=");t.num(x.legacy,true);
+        t.str(" sem=");t.num(x.ownership,true);t.str(" ctl=");t.num(x.control,true);
+        t.str(" driving=");t.num(x.driving);t.str("\n");
+    }
+}
+
 int WriteRecord()
 {
     CompatText t(g_text, sizeof(g_text));
@@ -188,6 +285,7 @@ int WriteRecord()
     t.str(" uptime_ms="); t.num(ApicTickCount());
     t.str(" serial_bytes="); t.num(serial);
     t.str(" census_total="); t.num(CompatCensusTotal());
+    WriteDellInputDiagnostics(t);
     t.str("\n== compat census (top 40 by count) ==\n");
     if (t.used + 8192 < sizeof(g_text)) {
         t.used += CompatCensusFormatSummary(g_text + t.used, 8192, 40);
@@ -253,9 +351,12 @@ void LastLogThread(void*)
             SerialPuts(line);
             DebugOverlayPuts(line);
         }
-        if (!flush && SerialTailTotal() == g_lastSerial && CompatCensusTotal() == g_lastCensus) continue;
+        const uint64_t inputRevision=DellNormalInputDiagnostics() ?
+            MouseAuxRevision()+__atomic_load_n(&g_xhciDiagnosticRevision,__ATOMIC_RELAXED) : 0;
+        if (!flush && SerialTailTotal() == g_lastSerial && CompatCensusTotal() == g_lastCensus &&
+            inputRevision==g_lastInputRevision) continue;
         g_lastCensus = CompatCensusTotal();
-        (void)WriteRecord();
+        if(!WriteRecord())g_lastInputRevision=inputRevision;
     }
 }
 
@@ -283,6 +384,15 @@ bool Decimal(const char*& p, uint32_t& out)
 }
 
 } // namespace
+
+extern "C" void DellXhciRecordHandoff(unsigned index,const DellXhciSnapshot* snapshot)
+{
+    if(!snapshot || index>=sizeof(g_xhciDiagnostics)/sizeof(g_xhciDiagnostics[0]) || !DellNormalInputDiagnostics())return;
+    const auto flags=IrqSpinLockAcquire(&g_xhciDiagnosticLock);
+    g_xhciDiagnostics[index]=*snapshot;
+    __atomic_add_fetch(&g_xhciDiagnosticRevision,1,__ATOMIC_RELAXED);
+    IrqSpinLockRelease(&g_xhciDiagnosticLock,flags);
+}
 
 void LastLogStart()
 {

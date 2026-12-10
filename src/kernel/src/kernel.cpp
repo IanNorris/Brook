@@ -1401,7 +1401,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         if (acpiOk && !brook::MouseIsAvailable())
         {
             brook::KPuts("MOUSE: ps2_mouse module not loaded — falling back to direct init\n");
-            brook::MouseInit();
+            brook::MouseInitDirect();
             BootStepTime("MouseInit", stepStart);
         }
 

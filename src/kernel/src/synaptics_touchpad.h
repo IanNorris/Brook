@@ -109,6 +109,22 @@ inline void SynapticsSlice(uint8_t arg, uint8_t out[4]) {
     for (int i = 0; i < 4; ++i) out[i] = (arg >> (6 - 2 * i)) & 3;
 }
 
+template<class Command> bool SynapticsSendSpecial(uint8_t arg,Command command) {
+    uint8_t slice[4];
+    SynapticsSlice(arg,slice);
+    if(!command(0xE6))return false;
+    for(auto part:slice)
+        if(!command(0xE8) || !command(part))return false;
+    return true;
+}
+
+template<class Command,class Read>
+bool SynapticsReadQuery(uint8_t query,uint8_t (&reply)[3],Command command,Read read) {
+    if(!SynapticsSendSpecial(query,command) || !command(0xE9))return false;
+    for(auto& byte:reply)if(!read(byte))return false;
+    return true;
+}
+
 inline bool SynapticsByteValid(unsigned index, uint8_t b) {
     if (index == 0) return (b & 0xC8) == 0x80;
     if (index == 3) return (b & 0xC8) == 0xC0;

@@ -28,6 +28,7 @@
 #include "net.h"
 #endif
 #include "xhci_ownership.h"
+#include "dell_input_diagnostics.h"
 #include "xhci_controller_reset.h"
 #include "usb_boot_health.h"
 #include "xhci_root_port.h"
@@ -72,6 +73,8 @@
 #include "string.h"
 
 MODULE_IMPORT_SYMBOL(PciFindDevice);
+MODULE_IMPORT_SYMBOL(DellXhciSkipLegacyHandoff);
+MODULE_IMPORT_SYMBOL(DellXhciRecordHandoff);
 MODULE_IMPORT_SYMBOL(PciFindNextDevice);
 MODULE_IMPORT_SYMBOL(PciEnableMemSpace);
 MODULE_IMPORT_SYMBOL(PciEnableBusMaster);
@@ -679,7 +682,8 @@ static uint32_t XhciFindControllers(PciDevice* out, uint32_t capacity)
     return count;
 }
 
-static bool XhciPciDetect(XhciController& ctrl, const PciDevice& dev)
+static bool XhciPciDetect(XhciController& ctrl, const PciDevice& dev,bool skipLegacy,
+                          DellXhciSnapshot& diagnostic)
 {
     ctrl.pciDev = dev;
     KPrintf("xhci: c%u controller %04x:%04x at PCI %02x:%02x.%u\n", ctrl.index,
@@ -688,8 +692,17 @@ static bool XhciPciDetect(XhciController& ctrl, const PciDevice& dev)
         ctrl.failure = "BAR0 unassigned"; return false;
     }
 
-    // Enable PCI bus master and memory space
-    PciEnableMemSpace(dev);
+    // Before read-only ownership inspection, leave an inactive device's PCI
+    // command register alone. BAR reads are only safe if decode was enabled.
+    if(skipLegacy) {
+        const uint16_t command=PciConfigRead16(dev.bus,dev.dev,dev.fn,0x04);
+        if(command==0xffffu || !(command&2)) {
+            diagnostic.handoff=DellXhciHandoff::SkipMemoryDisabled;
+            ctrl.handoffText="skip(memory decode off)";
+            ctrl.failure="diagnostic skip: PCI memory decode is not enabled";
+            return false;
+        }
+    } else PciEnableMemSpace(dev);
 
     // Map BAR0 (64-bit MMIO) — map a generous region to cover all register spaces
     ctrl.mapBytes = 64 * 1024;
@@ -4946,9 +4959,10 @@ static void XhciParseProtocols(XhciController& ctrl)
     }
 }
 
-static bool XhciBringUp(XhciController& ctrl)
+static bool XhciBringUp(XhciController& ctrl,bool skipLegacy,DellXhciSnapshot& diagnostic)
 {
-    if (!XhciPciDetect(ctrl, ctrl.pciDev)) {
+    diagnostic.handoff=DellXhciHandoff::DiscoveryFailed;
+    if (!XhciPciDetect(ctrl,ctrl.pciDev,skipLegacy,diagnostic)) {
         if (!ctrl.failure) ctrl.failure = "register discovery failed";
         return false;
     }
@@ -4962,14 +4976,40 @@ static bool XhciBringUp(XhciController& ctrl)
     } ownership{ctrl,ApicTickCount()+1000};
     uint32_t legacy=0;
     const auto extended=(xhci_read32(ctrl.capBase,XHCI_CAP_HCCPARAMS1)>>16)*4;
-    if(!XhciAcquireFirmwareOwnership(ownership,extended,ctrl.mapBytes,legacy)) {
+    if(skipLegacy) {
+        XhciLegacySnapshot observed;
+        const auto result=XhciObserveLegacyOwnership(ownership,extended,ctrl.mapBytes,observed);
+        static constexpr const char* text[]={"skip(invalid capability)","skip(no legacy cap)",
+            "skip(ownership required)","skip(SMI active)","skip(already OS-owned)"};
+        static constexpr DellXhciHandoff outcome[]={DellXhciHandoff::SkipInvalid,DellXhciHandoff::SkipNoLegacy,
+            DellXhciHandoff::SkipNeedsOwnership,DellXhciHandoff::SkipSmi,DellXhciHandoff::SkipReady};
+        ctrl.handoffText=text[unsigned(result)];
+        diagnostic.handoff=outcome[unsigned(result)];
+        diagnostic.legacy=observed.offset;
+        diagnostic.ownership=observed.ownership;
+        diagnostic.control=observed.control;
+        KPrintf("xhci: c%u diagnostic handoff=%s legacy=0x%x sem=0x%x ctl=0x%x\n",ctrl.index,ctrl.handoffText,
+                diagnostic.legacy,diagnostic.ownership,diagnostic.control);
+        if(result!=XhciLegacyObservation::Absent && result!=XhciLegacyObservation::Ready) {
+            ctrl.failure="diagnostic skip: unsafe to drive controller without ownership handoff";
+            return false;
+        }
+    } else if(!XhciAcquireFirmwareOwnership(ownership,extended,ctrl.mapBytes,legacy)) {
+        diagnostic.handoff=DellXhciHandoff::NormalFailed;
+        diagnostic.legacy=legacy;
         KPrintf("xhci: c%u firmware ownership handoff failed; controller untouched\n",ctrl.index);
         ctrl.handoffText="FAIL(BIOS owned)";ctrl.failure="firmware handoff failed; controller untouched";return false;
+    } else {
+        diagnostic.handoff=DellXhciHandoff::Normal;
+        diagnostic.legacy=legacy;
+        KPrintf("xhci: c%u firmware handoff complete legacy=0x%x\n",ctrl.index,legacy);
+        ctrl.handoffText=legacy?"ok":"ok(no-legacy-cap)";
+        if(legacy) {
+            diagnostic.ownership=ownership.read(legacy);
+            diagnostic.control=ownership.read(legacy+4);
+            KPrintf("xhci: ownership after handoff sem=0x%x ctl=0x%x\n",diagnostic.ownership,diagnostic.control);
+        }
     }
-    KPrintf("xhci: c%u firmware handoff complete legacy=0x%x\n",ctrl.index,legacy);
-    ctrl.handoffText=legacy?"ok":"ok(no-legacy-cap)";
-    if(legacy)KPrintf("xhci: ownership after handoff sem=0x%x ctl=0x%x\n",
-                       ownership.read(legacy),ownership.read(legacy+4));
     XhciLogPciState(ctrl.pciDev,"after-handoff");
     if(ctrl.pciDev.vendorId==0x8086 && ctrl.pciDev.deviceId==0x9cb1) {
         const auto& dev=ctrl.pciDev;
@@ -6347,12 +6387,19 @@ static int XhciModuleInit()
         return 0; // not an error — just no hardware present
     }
     uint32_t up = 0;
+    const bool skipLegacy=DellXhciSkipLegacyHandoff();
     for (uint32_t i = 0; i < count; ++i) {
         auto& ctrl = g_controllers[i];
         ctrl.index = i;
         ctrl.pciDev = found[i];
         __atomic_store_n(&g_controllerCount, i + 1, __ATOMIC_RELEASE);
-        if (XhciBringUp(ctrl)) ++up;
+        DellXhciSnapshot diagnostic{};
+        diagnostic.bus=found[i].bus;
+        diagnostic.device=found[i].dev;
+        diagnostic.function=found[i].fn;
+        diagnostic.driving=XhciBringUp(ctrl,skipLegacy,diagnostic);
+        DellXhciRecordHandoff(i,&diagnostic);
+        if (diagnostic.driving) ++up;
         else KPrintf("xhci: c%u %04x:%04x not driven: %s\n", i, found[i].vendorId, found[i].deviceId,
                      ctrl.failure ? ctrl.failure : "unknown");
     }

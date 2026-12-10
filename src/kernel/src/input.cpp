@@ -3,6 +3,7 @@
 #include "session_lock.h"
 #include "input.h"
 #include "boot_timing_runtime.h"
+#include "dell_input_diagnostics.h"
 #include "serial.h"
 #include "scheduler.h"
 #include "process.h"
@@ -193,6 +194,9 @@ bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
         if (InputDevicePop(source.device, out))
         {
             out->origin = source.origin;
+#if defined(BROOK_GENERIC_INSTALL)
+            MouseAuxSeatDelivered(source.device);
+#endif
 #if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
             if (source.origin == InputOrigin::LocalDevice)
                 __atomic_add_fetch(&g_localInputSequence, 1, __ATOMIC_RELEASE);

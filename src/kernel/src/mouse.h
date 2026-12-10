@@ -27,6 +27,7 @@ static constexpr uint8_t MOUSE_BTN_COUNT  = 5;
 
 // Initialise the PS/2 mouse: enable auxiliary device, install IRQ12 handler.
 extern "C" void MouseInit();
+void MouseInitDirect();
 
 // Returns true if MouseInit() has been called successfully.
 extern "C" bool MouseIsAvailable();

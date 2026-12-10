@@ -1,6 +1,7 @@
 #include "fido_hidraw.h"
 #include "ksymtab.h"
 #include "usb_system.h"
+#include "dell_input_diagnostics.h"
 #include "vmware_tools.h"
 #include "serial.h"
 
@@ -77,6 +78,8 @@ EXPORT_SYMBOL(UsbBootReportReset);
 EXPORT_SYMBOL(UsbStatusPublish);
 EXPORT_SYMBOL(UsbStatusSetProvider);
 EXPORT_SYMBOL(UsbStatusChanged);
+EXPORT_SYMBOL(DellXhciSkipLegacyHandoff);
+EXPORT_SYMBOL(DellXhciRecordHandoff);
 EXPORT_SYMBOL(BootStatusPrint);
 EXPORT_SYMBOL(KernelWorkerStart);
 EXPORT_SYMBOL(BootStatusAddProvider);
