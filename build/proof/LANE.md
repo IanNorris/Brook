@@ -112,3 +112,10 @@ never runs `.init_array` (fixed by the coordinator in d2cebb483). The generic IN
   operators=1 ready=1, XHCIDIAG loaded, a QMP-hot-plugged mouse bound.
 - `rehearsal-stage.sh` and the rescue cfg script accept the existing `[operators]` stanza (same
   key only) and replace earlier `trial`/`trial-id` lines; a reused trial-id is refused.
+
+## Last-visit lane (10 Dec late): scope changed to spec-only
+
+Owner: one dev key for both machines (candidate `shared/dell/hardware-update-key`, derived Ed25519),
+RTX line primary, Dell branch minimal, Codex implements. No code changed on this lane. The
+implementation spec (writer, Update/Bulk for operators, 16 MiB -O2, dell_update.py, visit, KVM,
+port-back list, Codex task order) is `notes/night-9dec/dell-last-visit-minimal-spec.md`.
