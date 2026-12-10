@@ -7,6 +7,7 @@ namespace brook {
 
 inline constexpr char GenericEarlyNetworkPath[] = "/etc/early-network";
 inline constexpr char GenericInstalledXhciPath[] = "/nix/boot/drivers/XHCI.MOD";
+inline constexpr char GenericDiagnosticXhciPath[] = "/drivers/XHCIDIAG.MOD";
 inline constexpr char GenericInstalledBootDir[] = "/nix/boot";
 inline constexpr char GenericInstalledInitPath[] = "/nix/boot/INIT.RC";
 inline constexpr char GenericInstalledShellPath[] = "/nix/boot/CWSHELL.ELF";

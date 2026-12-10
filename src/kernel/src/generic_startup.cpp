@@ -5,6 +5,7 @@
 #include "boot_status.h"
 #include "compositor.h"
 #include "debug_bridge_v3.h"
+#include "dell_input_diagnostics.h"
 #include "klog.h"
 #include "module.h"
 #include "net.h"
@@ -105,8 +106,14 @@ void ConfigureLateNetwork(void*) {
 }
 
 void StartLateXhci() {
-    KLog("generic-startup: loading full xHCI from checked /nix");
-    if (ModuleFind("xhci") || !ModuleLoad(GenericInstalledXhciPath)) {
+    // A diagnostic INITRD carries its kernel's matched full xHCI so the shared
+    // /nix module, which the confirmed slot's kernel also loads, stays unchanged.
+    VnodeStat diagnostic{};
+    const bool matched = DellNormalInputDiagnostics() &&
+        VfsLstatPath(GenericDiagnosticXhciPath, &diagnostic) == 0 && CapsuleRegularFile(diagnostic);
+    const char* path = matched ? GenericDiagnosticXhciPath : GenericInstalledXhciPath;
+    KLog("generic-startup: loading full xHCI from %s", matched ? "the verified diagnostic INITRD" : "checked /nix");
+    if (ModuleFind("xhci") || !ModuleLoad(path)) {
         KLog("generic-startup: installed xHCI unavailable; preserving the current controller state");
         return;
     }

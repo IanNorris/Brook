@@ -33,7 +33,8 @@
 #include "boot_timing_runtime.h"
 #include "dell_input_diagnostics.h"
 #include "spinlock.h"
-#include "update/guard_slot_health.h"
+#include "debug_bridge_v3.h"
+#include "boot_protocol/boot_protocol.h"
 
 uint64_t SoftRandU64();
 bool RdrandU64(uint64_t* out);
@@ -45,7 +46,12 @@ static bool g_dellSkipXhciHandoff;
 bool DellNormalInputDiagnostics()
 {
 #if defined(BROOK_GENERIC_INSTALL)
-    return !(BootTimingHandoffFlags()&BootTimingRecovery) && GuardSlotKeyValid(BootTimingHandoffSlot());
+    // The installed generic loader hands off no guard slot. It reaches the
+    // kernel only after verifying a signed pair, and only a normal slot carries
+    // the install policy handoff; Recovery sets BootTimingRecovery instead.
+    const uint32_t flags=BootTimingHandoffFlags();
+    return !(flags&BootTimingRecovery) && (flags&BootTimingInstallPolicy) &&
+           BootTimingHandoffInstallPolicy(nullptr);
 #else
     return false;
 #endif
@@ -248,13 +254,11 @@ void WriteAuxInit(CompatText& t,const char* route,const Ps2AuxInitSnapshot& s)
 void WriteDellInputDiagnostics(CompatText& t)
 {
     if(!DellNormalInputDiagnostics())return;
-    const auto slot=BootTimingHandoffSlot();
-    t.str("\n== Dell input diagnostics slot=");t.num(slot.slot);
-    t.str(" generation=");t.num(slot.generation);t.str(" selector=");
-    constexpr char hex[]="0123456789abcdef";
-    for(uint8_t byte:slot.selectorDigest) {
-        const char pair[]={hex[byte>>4],hex[byte&15],0};t.str(pair);
-    }
+    // Identity: this boot's lastlog ID plus the measured INITRD digest, which
+    // names the signed arm (the generic loader hands off no slot selector).
+    const char* initrd=DebugBridgeV3InitrdSha256();
+    t.str("\n== Dell input diagnostics boot_id=");t.str(g_bootId);
+    t.str(" initrd_sha256=");t.str(initrd && initrd[0]?initrd:"unavailable");
     t.str(" xhci_skip=");t.num(g_dellSkipXhciHandoff);
     t.str(" ==\n");
     const auto snapshot=MouseAuxSnapshot();
