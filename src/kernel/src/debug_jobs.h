@@ -13,6 +13,9 @@ void DebugJobsSweepUploads();
 namespace brook {
 struct DebugPairedGrant;
 struct Process;
+enum class ScopedHelperAction : uint8_t;
+ScopedHelperAction DebugJobStaticHelperAction(const Process&);
+bool DebugJobHelperBindAllowed(const Process&,uint16_t port);
 bool DebugJobPairedStickDispatched(const Process&);
 bool DebugJobPairedStickStatusGrant(const Process&,DebugPairedGrant&);
 // A fixed receiver is bound to the live authorization of its launch job.

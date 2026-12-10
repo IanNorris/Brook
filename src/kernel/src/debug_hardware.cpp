@@ -548,24 +548,33 @@ void DesktopCaps(Reply& r){
         return available;
     };
     const bool bulkEnabled = present("/etc/hardware-bulk");
-    bool pairedImage = false, pairedHelpers = false;
+    bool pairedImage=false,pairedHelpers=false,coexistence=false,staticHelpers=false;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     pairedImage = DebugBridgeV3PairedHelperImage();
+    coexistence=DebugBridgeV3HelperCoexistenceImage();
+    staticHelpers=coexistence && DebugBridgeV3PairedHelpersReady() && DebugChannelReplyAuthenticated() &&
+        DebugBridgeV3ReplySuite()==1;
     pairedHelpers = DebugBridgeV3PairedHelpersReady() && DebugChannelReplyAuthenticated() &&
         DebugBridgeV3ReplySuite()==2 && DebugBridgeV3PairedPolicyActive();
 #endif
-    const bool ordinaryHelpers = !pairedImage;
-    const bool pairedDesktop = pairedHelpers && present("/boot/HWBULKZ.ELF");
+    const bool ordinaryHelpers = !pairedImage || staticHelpers;
+    const char* desktopHelper=pairedHelpers && coexistence?"/boot/HWBULKZ2.ELF":"/boot/HWBULKZ.ELF";
+    const bool pairedDesktop = pairedHelpers && present(desktopHelper);
     const bool bulk = bulkEnabled && ((ordinaryHelpers && present("/boot/HWBULK.ELF")) || pairedDesktop);
     const bool rtxReceiver = (ordinaryHelpers || pairedHelpers) && present("/etc/rtx-update-signer");
-    const bool maintenance = ordinaryHelpers && bulkEnabled && present("/etc/hardware-maintenance");
+    const bool maintenance = !pairedImage && bulkEnabled && present("/etc/hardware-maintenance");
     const bool profileReceiver = present("/etc/usb-profile-plan.pub");
     // The RTX build installs a USB profile uploader at the uncompressed path.
     // Its independent desktop receiver is enabled by the RTX signer marker.
-    const bool frame = pairedDesktop || (bulk && maintenance && !rtxReceiver && !profileReceiver);
-    const bool framez = (rtxReceiver || maintenance) && present("/boot/HWBULKZ.ELF");
+    const bool frame = pairedDesktop || (staticHelpers && present(desktopHelper)) ||
+        (bulk && maintenance && !rtxReceiver && !profileReceiver);
+    const bool framez = (rtxReceiver || maintenance) && present(desktopHelper);
     r.text(",\"completed_frame_copy_api\":1,\"bulk_helper_api\":");r.number(bulk?1:0);
+    if (staticHelpers && frame && framez) r.text(",\"static_desktop_bulk_api\":1");
     if (pairedDesktop) r.text(",\"paired_helper_api\":1");
+    if (pairedDesktop && coexistence)
+        r.text(",\"paired_helper_paths\":{\"update\":\"/boot/HWRTXUP2.ELF\","
+               "\"profile\":\"/boot/HWBULK2.ELF\",\"bulk\":\"/boot/HWBULKZ2.ELF\"}");
     r.text(",\"frame_helper_actions\":[");
     if (frame) r.text("\"frame\"");
     if (framez) r.text(frame ? ",\"framez\"" : "\"framez\"");

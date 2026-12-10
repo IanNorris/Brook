@@ -2091,7 +2091,7 @@ int ShellLaunchCommand(const char* command)
 }
 
 Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
-    int envc, const char* const* env, uint32_t uid, const FdEntry* standardFds,uint64_t jobTag)
+    int envc, const char* const* env, uint32_t uid, const FdEntry* standardFds,uint64_t jobTag,uint8_t requiredImage)
 {
     ShellDispatchGuard dispatch;
     if (argc<1 || argc>64 || envc<0 || envc>64 || argv[0][0]!='/' ||
@@ -2144,6 +2144,11 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     if (result) return nullptr;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     const auto pairedImage=DebugBridgeV3CheckPairedHelperImage(executable,image);
+    if(requiredImage && uint8_t(pairedImage)!=requiredImage) {
+        FreeExecutableImage(&image);return nullptr;
+    }
+#else
+    (void)requiredImage;
 #endif
     Process* proc=ProcessCreateDebugExecutable(image,count,effective,n,launchEnv,standardFds,
                                          uid,LaunchPrimaryGroup(uid),jobTag);

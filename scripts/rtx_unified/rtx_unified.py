@@ -32,6 +32,8 @@ PAIRING INTEGRATION POINTS (owned by the pairing work packages, default off):
                              /boot/BRKPAIR.ELF in the INITRD.
   --pairing-receiver         rebuild HWRTXUP/HWBULK/HWBULKZ for live suite-2
                              enrollment in a keyless pairing build.
+  --prepaired-trial          preserve approved 5f4f4429 suite-1 helpers and
+                             use distinct suite-2 helper names on this RTX trial.
   --kernel-option NAME=VALUE extra -D for pairing kernel options, e.g.
                              BROOK_RTX_PAIRING_QEMU_PANEL=ON (QEMU only). Each
                              NAME must already be declared in src/kernel/CMakeLists.txt.
@@ -105,6 +107,11 @@ CONFIRMED_HEAD = "bcfaa4fea0c209a15e7dbd2afd06dbe56fd280d3"
 RECEIPT = Path("/data/Programming/Brook/rtx-smoke/updates/files-bcfaa4fe-push/receipt.json")
 RECEIPT_SHA = "3638bebaf8c064b900ec51ebf12e7153bd97ddc7f61af6fcc192c5526cc39c39"
 PUBLIC_POLICY_SHA = "14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9"
+PREPAIRED_ROOT = Path("/data/Programming/Brook/rtx-smoke/unified-9dec")
+PREPAIRED_REFERENCE = PREPAIRED_ROOT / "files-5f4f4429-rtx-unified-transition-unsigned"
+PREPAIRED_HEAD = "5f4f4429e1367aae913af925c2d6aa6578728411"
+PREPAIRED_RECEIPT = PREPAIRED_ROOT / "push-5f4f4429/receipt.json"
+PREPAIRED_RECEIPT_SHA = "7836edf215b947ec7b933e361e915570386e961b6f41ee977f3216a8032cf476"
 PREVIOUS_ABI = (31, 445768, 50)
 DEFAULT_OUT = Path("/data/Programming/Brook/rtx-smoke/unified-9dec")
 JOBS = "6"   # MEMORY LIMIT (agent brief, 9 Dec): ninja -j6
@@ -123,8 +130,10 @@ BASE_KERNEL_OPTIONS = {
 # 6 Dec inert fixture assembly.
 KEYLESS_BLOCKED = {"BRKPAIR.ELF", "HWRTXUP.ELF", "HWBULK.ELF", "HWBULKZ.ELF", "HWSTATUS.ELF",
                    "USBSTAGE.PYZ", "USBSTAGE.RC", "BRIDGE-V3-OPERATORS", "RTX-UPDATE-SIGNER",
-                   "BOOT-STICK-UPDATE", "HARDWARE-FRAMEZ-HEAD", "RTX-INERT-FIXTURE", "PAIRED-HARDWARE-HELPERS"}
+                   "BOOT-STICK-UPDATE", "HARDWARE-FRAMEZ-HEAD", "RTX-INERT-FIXTURE", "PAIRED-HARDWARE-HELPERS",
+                   "HWRTXUP2.ELF", "HWBULK2.ELF", "HWBULKZ2.ELF", "PAIRED-HELPER-COEXISTENCE"}
 PAIRED_HELPERS = {"BOOT/HWRTXUP.ELF", "BOOT/HWBULK.ELF", "BOOT/HWBULKZ.ELF"}
+PAIRED_SUFFIX_HELPERS = {name.removesuffix(".ELF") + "2.ELF" for name in PAIRED_HELPERS}
 PAIRED_MARKERS = {"ETC/RTX-UPDATE-SIGNER", "ETC/BOOT-STICK-UPDATE",
                   "ETC/HARDWARE-FRAMEZ-HEAD", "ETC/PAIRED-HARDWARE-HELPERS"}
 HWSTATUS_LINE = b"run --service --once --console /boot/HWSTATUS.ELF\n"
@@ -197,6 +206,10 @@ class BuildLock:
 
 def config_from_args(args):
     policy = "bcfaa4fe-public" if args.bootstrap_allowlist else args.policy
+    if args.prepaired_trial:
+        if policy != "empty" or not args.pairing_receiver or args.qemu_panel or args.bootstrap_remote:
+            raise SystemExit("--prepaired-trial needs --pairing-receiver and no other bootstrap/fixture policy")
+        policy = "5f4f4429-public"
     extra = {}
     for item in args.kernel_option:
         name, _, value = item.partition("=")
@@ -209,12 +222,12 @@ def config_from_args(args):
         extra["BROOK_RTX_PAIRING_QEMU_PANEL"] = "ON"
     if args.pairing_build and args.pairing_worker:
         raise SystemExit("use --pairing-build or --pairing-worker, not both")
-    if args.pairing_receiver and (policy != "empty" or not (args.pairing_build or args.pairing_worker)):
-        raise SystemExit("paired helpers require a keyless pairing runtime")
+    if args.pairing_receiver and (policy == "bcfaa4fe-public" or not (args.pairing_build or args.pairing_worker)):
+        raise SystemExit("paired helpers require a pairing runtime and either keyless or --prepaired-trial")
     worker = str(Path(args.pairing_worker).resolve(strict=True)) if args.pairing_worker else None
     variant = args.variant or "-".join(filter(None, [
         "pairing" if (worker or args.pairing_build) else "prepairing",
-        "allowlist" if policy == "bcfaa4fe-public" else "keyless",
+        {"5f4f4429-public": "prepaired", "bcfaa4fe-public": "allowlist", "empty": "keyless"}[policy],
         "receiver" if args.pairing_receiver else None,
         "qemupanel" if args.qemu_panel else None,
         "inputtrace" if args.input_trace else None,
@@ -285,18 +298,31 @@ def git_at(path, *args):
     return out(["git", "-C", path, *args], stderr=sp.DEVNULL).strip()
 
 
-def extract_public_policy(dest):
-    """bcfaa4fe public allowlist, from the confirmed INITRD after receipt checks."""
-    receipt_raw = RECEIPT.read_bytes()
-    assert sha256(receipt_raw).hexdigest() == RECEIPT_SHA, "receipt digest"
+def policy_reference(policy):
+    if policy == "5f4f4429-public":
+        return PREPAIRED_REFERENCE, PREPAIRED_HEAD, PREPAIRED_RECEIPT, PREPAIRED_RECEIPT_SHA
+    assert policy == "bcfaa4fe-public"
+    return CONFIRMED, CONFIRMED_HEAD, RECEIPT, RECEIPT_SHA
+
+
+def verified_policy_reference(policy):
+    reference, head, receipt, receipt_sha = policy_reference(policy)
+    receipt_raw = receipt.read_bytes()
+    assert sha256(receipt_raw).hexdigest() == receipt_sha, "receipt digest"
     record = json.loads(receipt_raw)
-    manifest = json.loads((CONFIRMED / "manifest.json").read_bytes())
-    assert manifest["commit"] == CONFIRMED_HEAD
+    manifest = json.loads((reference / "manifest.json").read_bytes())
+    assert manifest["commit"] == head
     assert record["state"] == "new_boot_verified" and record["new_payload_id"] == manifest["payload_id"]
-    assert sha(CONFIRMED / "INITRD.IMG") == record["file_sha256"]["INITRD.IMG"]
-    policy = sp.check_output(["mtype", "-i", CONFIRMED / "INITRD.IMG", "::/ETC/bridge-v3-operators"])
-    assert sha256(policy).hexdigest() == PUBLIC_POLICY_SHA, "public policy digest"
-    dest.write_bytes(policy)
+    image = reference / "INITRD.IMG"
+    assert sha(image) == record["file_sha256"]["INITRD.IMG"]
+    public = read_member(image, "::/ETC/bridge-v3-operators")
+    assert sha256(public).hexdigest() == PUBLIC_POLICY_SHA and len(public.splitlines()) == 1, "public policy digest/count"
+    return image, manifest, public
+
+
+def extract_public_policy(dest, policy):
+    _, _, public = verified_policy_reference(policy)
+    dest.write_bytes(public)
     return dest
 
 
@@ -313,8 +339,8 @@ def kernel_definitions(config, p):
         options[name] = value
     definitions = [f"-D{k}={v}" for k, v in options.items()]
     policy = ""
-    if config["policy"] == "bcfaa4fe-public":
-        policy = str(extract_public_policy(p["proof"] / "approved-bcfaa4fe-public-policy"))
+    if config["policy"] != "empty":
+        policy = str(extract_public_policy(p["proof"] / ("approved-" + config["policy"] + "-policy"), config["policy"]))
     definitions.append(f"-DBROOK_BRIDGE_V3_OPERATOR_KEYS_FILE={policy}")
     digest = ""
     if config["pairing_worker"]:
@@ -653,6 +679,9 @@ def phase_assemble(config, out_root):
     usb_record = check_template()
     base = json.loads((ARCHIVE / "manifest.json").read_bytes())
     keyless = config["policy"] == "empty"
+    prepaired = config["policy"] == "5f4f4429-public"
+    reference, previous, prior_receipt, prior_receipt_sha = policy_reference(
+        config["policy"] if not keyless else "bcfaa4fe-public")
     kernel = p["kernel"] / "BROOK.elf"
     assert sha(kernel) == state["outputs"]["kernel"][1], "kernel changed since components"
     assert kernel.stat().st_size < KERNEL_HARD_CAP
@@ -665,7 +694,7 @@ def phase_assemble(config, out_root):
     else:
         for absent in ("RtxPairingStartWorker", "sys_brook_rtx_pairing_worker"):
             assert absent not in symbols, absent
-    policy = Path(p["proof"] / "approved-bcfaa4fe-public-policy").read_bytes() if not keyless else b""
+    policy = (p["proof"] / ("approved-" + config["policy"] + "-policy")).read_bytes() if not keyless else b""
     if policy:
         assert sha256(policy).hexdigest() == PUBLIC_POLICY_SHA and policy in kernel.read_bytes()
 
@@ -681,7 +710,8 @@ def phase_assemble(config, out_root):
     provenance, build = build_provenance(head, False, epoch)
     notes = ("RTX unified " + ("pairing" if config["pairing_worker"] else "pre-pairing") + " candidate\n\n"
              "- Overlay hold, dormant warm restore, Snow off by default.\n"
-             + ("- QEMU/host candidate: empty operator policy, no bridge helpers.\n" if keyless
+             + ("- RTX trial: static suite 1 and locally enabled suite 2 on distinct measured helpers.\n" if prepaired
+                else "- QEMU/host candidate: empty operator policy.\n" if keyless
                 else "- Bootstrap transition: bcfaa4fe public allowlist for this set only.\n")
              + f"\n{head[:12]} · {build['assembled_utc'][:10]}\n")
 
@@ -709,7 +739,7 @@ def phase_assemble(config, out_root):
     if config["input_trace"]:
         replace["::/ETC/xwayland-input-trace"] = b"1\n"
     template_init = read_member(ARCHIVE / "INITRD.IMG", "::/BOOT/INIT.RC")
-    if keyless:
+    if keyless or prepaired:
         assert template_init.count(HWSTATUS_LINE) == 1
         replace["::/BOOT/INIT.RC"] = template_init.replace(HWSTATUS_LINE, b"")
 
@@ -726,7 +756,7 @@ def phase_assemble(config, out_root):
         entries = set(fat_entries(template))
         # Input tracing is opt-in, and DP idle comes from the Settings boot choice.
         obsolete = {"::/etc/xwayland-input-trace", "::/etc/dp-idle-seconds"}
-        included = {e for e in entries if not (keyless and blocked_member(e))
+        included = {e for e in entries if not ((keyless or prepaired) and blocked_member(e))
                     and e.casefold() not in obsolete}
         with image.open("xb") as disk:  # fresh zero-filled FAT: no slack from the template
             disk.truncate(template.stat().st_size)
@@ -748,12 +778,26 @@ def phase_assemble(config, out_root):
             fat_write(image, entry[3:], data)
         helpers = {}
         if config["pairing_receiver"]:
-            signer = read_member(template, "::/ETC/rtx-update-signer").decode().strip()
+            signer_public = read_member(template, "::/ETC/rtx-update-signer")
             helper_root = temp / "helpers"
             helper_root.mkdir()
             os.environ.update(env())
-            helpers = build_rtx_smoke_files.build_helpers(helper_root, image, None, signer,
-                                                          usb_profiles=True, pairing_receiver=True)
+            helpers = build_rtx_smoke_files.build_helpers(helper_root, image, None, signer_public.decode().strip(),
+                                                          usb_profiles=True, pairing_receiver=True,
+                                                          paired_suffix=prepaired)
+            if prepaired:
+                original, original_manifest, original_policy = verified_policy_reference(config["policy"])
+                assert original_policy == policy
+                assert read_member(original, "::/ETC/rtx-update-signer") == signer_public
+                for path in sorted(PAIRED_HELPERS):
+                    data = read_member(original, f"::/{path}")
+                    name = Path(path).name
+                    digest = sha256(data).hexdigest()
+                    assert digest == original_manifest["helpers"][name]
+                    fat_write(image, path, data)
+                    helpers[name] = digest
+                fat_write(image, "ETC/bridge-v3-operators", policy)
+                fat_write(image, "ETC/paired-helper-coexistence", b"1\n")
         elif not keyless:
             helpers = {name: sha256(read_member(image, f"::/BOOT/{name}")).hexdigest() for name in base["helpers"]}
             assert helpers == base["helpers"]
@@ -772,6 +816,9 @@ def phase_assemble(config, out_root):
             require_keyless_image(image)
         else:
             assert read_member(image, "::/ETC/bridge-v3-operators") == policy
+            if prepaired:
+                assert set(helpers) == {Path(path).name for path in PAIRED_HELPERS | PAIRED_SUFFIX_HELPERS}
+                assert {k for k in inventory if k.startswith("BOOT/HW")} == PAIRED_HELPERS | PAIRED_SUFFIX_HELPERS
         assert read_member(image, "::/ETC/usb-system") == usb_record
         validate_initrd(image)
         run(["fsck.fat", "-n", image], stdout=sp.DEVNULL)
@@ -783,7 +830,8 @@ def phase_assemble(config, out_root):
         (stage / "SET.BIN").write_bytes(stick_set(kernel.read_bytes(), image.read_bytes(), payload))
         (stage / "README.TXT").write_text(
             f"Unsigned RTX unified {config['variant']} set from {head}. "
-            + ("QEMU/host only: empty operator policy. Never for hardware.\n" if keyless
+            + ("Pre-paired RTX trial. Keep 5f4f4429 confirmed as PREV. Owner testing only.\n" if prepaired
+               else "QEMU/host only: empty operator policy. Never for hardware.\n" if keyless
                else "Bootstrap transition (d03c4f17). Keep bcfaa4fe confirmed as PREV.\n"))
         options = dict(base["kernel_options"])
         cache = dict(re.findall(r"^([A-Z0-9_]+):BOOL=(ON|OFF)$", (p["kernel"] / "CMakeCache.txt").read_text(), re.M))
@@ -799,11 +847,11 @@ def phase_assemble(config, out_root):
                         bridge_v3={"operator_keys": len(policy.splitlines()),
                                    "policy_sha256": sha256(policy).hexdigest() if policy else None})
         manifest["assembly"].update(template_manifest_sha256=ARCHIVE_MANIFEST_SHA,
-                                    confirmed_rollback_manifest_sha256=sha(CONFIRMED / "manifest.json"))
+                                    confirmed_rollback_manifest_sha256=sha(reference / "manifest.json"))
         manifest["nv_glass"]["services"]["VKRENDER.ELF"] = inventory["BOOT/VKRENDER.ELF"]
         manifest["nv_glass"]["services"]["VKSUP.ELF"] = inventory["BOOT/VKSUP.ELF"]
         manifest["initrd"]["etc"] = sorted(k[4:].lower() for k in inventory if k.startswith("ETC/"))
-        if keyless:
+        if keyless or prepaired:
             manifest["init_rc"] = replace["::/BOOT/INIT.RC"].decode()
             if not config["pairing_receiver"]:
                 manifest.pop("update_signer_public", None)
@@ -811,7 +859,11 @@ def phase_assemble(config, out_root):
             "built_binary": state["outputs"]["brook-settings"][0],
             "binary_sha256": state["outputs"]["brook-settings"][1], "included_in_set": False}
         manifest.pop("operator_policy_transition", None)
-        if policy:
+        if prepaired:
+            manifest["operator_policy_transition"] = {
+                "scope": "pre-paired RTX trial", "confirmed_prev": previous,
+                "public_policy_sha256": PUBLIC_POLICY_SHA, "static_suite": 1, "paired_suite": 2}
+        elif policy:
             manifest["operator_policy_transition"] = {
                 "scope": "single unified RTX USB-set", "decision": "d03c4f173cf5fbbd92c2fafd0",
                 "confirmed_prev": CONFIRMED_HEAD, "public_policy_sha256": PUBLIC_POLICY_SHA, "next_set": "keyless"}
@@ -819,6 +871,7 @@ def phase_assemble(config, out_root):
         manifest["rtx_pairing"] = {
             "runtime": options["BROOK_RTX_PAIRING_RUNTIME"], "inert_fixture": options["BROOK_RTX_PAIRING_INERT_FIXTURE"],
             "worker_sha256": state["pairing_worker_sha256"], "receiver": config["pairing_receiver"],
+            "helper_coexistence": prepaired,
             "bootstrap_remote_option": config["bootstrap_remote_option"],
             "extra_kernel_options": config["extra_kernel_options"]}
         manifest["files"] = {name: {"bytes": (stage / name).stat().st_size, "sha256": sha(stage / name)}
@@ -832,8 +885,8 @@ def phase_assemble(config, out_root):
         (stage / "receiver-manifest.bin").write_bytes(envelope)
         (stage / "signing-input.bin").write_bytes(DOMAIN + envelope)
         report = {"source": head, "variant": config["variant"], "template": str(ARCHIVE),
-                  "template_manifest_sha256": ARCHIVE_MANIFEST_SHA, "confirmed_previous": CONFIRMED_HEAD,
-                  "confirmed_receipt": str(RECEIPT), "confirmed_receipt_sha256": RECEIPT_SHA,
+                  "template_manifest_sha256": ARCHIVE_MANIFEST_SHA, "confirmed_previous": previous,
+                  "confirmed_receipt": str(prior_receipt), "confirmed_receipt_sha256": prior_receipt_sha,
                   "wire": list(triple), "previous_wire": list(PREVIOUS_ABI),
                   "changed_members": changed, "removed_members": removed,
                   "unchanged_members": len(inventory) - len(changed), "member_inventory": inventory,
@@ -938,12 +991,23 @@ def phase_readback(config, candidate):
                 assert sha256(after[f"BOOT/{name}"]).hexdigest() == digest
         assert b"HWSTATUS" not in after["BOOT/INIT.RC"]
     else:
-        confirmed_policy = sp.check_output(["mtype", "-i", CONFIRMED / "INITRD.IMG", "::/ETC/bridge-v3-operators"])
+        original, _, confirmed_policy = verified_policy_reference(state["config"]["policy"])
         assert after["ETC/BRIDGE-V3-OPERATORS"] == confirmed_policy
         assert sha256(confirmed_policy).hexdigest() == policy_digest == PUBLIC_POLICY_SHA
         assert confirmed_policy in data["KERNEL/BROOK.ELF"]
         for name, digest in manifest["helpers"].items():
             assert sha256(after["BOOT/" + name]).hexdigest() == digest
+        if state["config"]["policy"] == "5f4f4429-public":
+            expected = PAIRED_HELPERS | PAIRED_SUFFIX_HELPERS
+            assert {k for k in after if k.startswith("BOOT/HW")} == expected
+            assert {f"BOOT/{name}" for name in manifest["helpers"]} == expected
+            assert after["ETC/PAIRED-HELPER-COEXISTENCE"] == b"1\n"
+            assert after["ETC/RTX-UPDATE-SIGNER"] == read_member(original, "::/ETC/rtx-update-signer")
+            assert b"HWSTATUS" not in after["BOOT/INIT.RC"]
+            for path in PAIRED_HELPERS:
+                assert after[path] == read_member(original, f"::/{path}")
+            for marker in PAIRED_MARKERS - {"ETC/RTX-UPDATE-SIGNER"}:
+                assert after[marker] == b"1\n"
     assert after["BOOT/CWSUP.ELF"] == before["BOOT/CWSUP.ELF"]
     assert not git("diff", "--name-only", "4e6d3452b43ca89385699bf87a1a71866c1d8937", "HEAD", "--",
                    "tools/vulkan-compositor-pkg/clearwater_supervisor.c",
@@ -1050,6 +1114,7 @@ def main():
     parser.add_argument("--input-trace", action="store_true",
                         help="ship /etc/xwayland-input-trace (opt-in debug; default off)")
     parser.add_argument("--pairing-receiver", action="store_true")
+    parser.add_argument("--prepaired-trial", action="store_true", help="5f4f4429 public operator policy + separate paired helpers")
     parser.add_argument("--kernel-option", action="append", default=[], metavar="BROOK_NAME=ON|OFF")
     parser.add_argument("--variant", help="build subdirectory name (default derived from options)")
     parser.add_argument("--label", help="set tag/payload suffix (default unified-<variant>)")

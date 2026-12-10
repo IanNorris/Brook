@@ -4,9 +4,10 @@
 
 namespace brook {
 
-enum class PairedHelperImage : uint8_t { None, Update, Profile, Bulk };
+enum class PairedHelperImage : uint8_t { None, Update, Profile, Bulk, Update2, Profile2, Bulk2 };
 inline PairedHelperImage PairedHelperImageKind(const char* path) {
-    constexpr const char* names[]={"/BOOT/HWRTXUP.ELF","/BOOT/HWBULK.ELF","/BOOT/HWBULKZ.ELF"};
+    constexpr const char* names[]={"/BOOT/HWRTXUP.ELF","/BOOT/HWBULK.ELF","/BOOT/HWBULKZ.ELF",
+                                  "/BOOT/HWRTXUP2.ELF","/BOOT/HWBULK2.ELF","/BOOT/HWBULKZ2.ELF"};
     for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i) {
         const char* actual=path;
         const char* expected=names[i];
@@ -19,12 +20,48 @@ inline PairedHelperImage PairedHelperImageKind(const char* path) {
     return PairedHelperImage::None;
 }
 
+inline PairedHelperImage HelperRole(PairedHelperImage image) {
+    return image>=PairedHelperImage::Update2 ? PairedHelperImage(unsigned(image)-3) : image;
+}
+
+inline unsigned HelperSuite(PairedHelperImage image,bool coexistence) {
+    if(image==PairedHelperImage::None)return 0;
+    if(!coexistence && image>=PairedHelperImage::Update2)return 0;
+    return coexistence && image<PairedHelperImage::Update2 ? BrookBridgeV3OperatorSuite :
+                                                            BrookBridgeV3DeviceIdentitySuite;
+}
+
+inline bool HelperArgumentEquals(const char* actual,const char* expected) {
+    if(!actual)return false;
+    while(*actual && *actual==*expected){++actual;++expected;}
+    return *actual==*expected;
+}
+
 inline bool PairedHelperStatusLaunch(const char* path,unsigned argc,const char* argument) {
-    if(argc!=2 || !argument || PairedHelperImageKind(path)!=PairedHelperImage::Update)return false;
-    constexpr char status[]="--status";
-    for(unsigned i=0;i<sizeof(status);++i)
-        if(argument[i]!=status[i])return false;
-    return true;
+    return argc==2 && HelperRole(PairedHelperImageKind(path))==PairedHelperImage::Update &&
+           HelperArgumentEquals(argument,"--status");
+}
+
+enum class ScopedHelperAction : uint8_t { Denied, Status, Confirm, Update, Bulk };
+
+inline ScopedHelperAction HelperLaunchAction(PairedHelperImage image,unsigned suite,bool coexistence,
+                                            unsigned argc,const char* const* argv,bool transactionMatches) {
+    using A=ScopedHelperAction;
+    if(!suite || suite!=HelperSuite(image,coexistence))return A::Denied;
+    const auto role=HelperRole(image);
+    if(role==PairedHelperImage::Update) {
+        if(argc==2 && HelperArgumentEquals(argv[1],"--status"))return A::Status;
+        if(argc==2 && suite==BrookBridgeV3OperatorSuite && HelperArgumentEquals(argv[1],"--confirm"))
+            return A::Confirm;
+        return argc==3 && transactionMatches ? A::Update : A::Denied;
+    }
+    if((argc!=4 && argc!=5) || !transactionMatches)return A::Denied;
+    if(HelperArgumentEquals(argv[3],"put"))return argc==4 ? A::Bulk : A::Denied;
+    if(role!=PairedHelperImage::Bulk)return A::Denied;
+    if(HelperArgumentEquals(argv[3],"get") || HelperArgumentEquals(argv[3],"getz"))
+        return argc==5 ? A::Bulk : A::Denied;
+    return (HelperArgumentEquals(argv[3],"frame") || HelperArgumentEquals(argv[3],"framez")) ?
+        A::Bulk : A::Denied;
 }
 
 struct DebugPairedGrant {

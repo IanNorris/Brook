@@ -1,6 +1,7 @@
 #include "debug_paired_helper_policy.h"
 
 #include <cassert>
+#include <initializer_list>
 
 using namespace brook;
 
@@ -21,6 +22,49 @@ int main()
     assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",3,"--status"));
     assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--status-more"));
     assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--confirm"));
+    const auto legacyUpdate=PairedHelperImageKind("/boot/HWRTXUP.ELF");
+    const auto pairedUpdate=PairedHelperImageKind("/boot/HWRTXUP2.ELF");
+    const auto pairedBulk=PairedHelperImageKind("/boot/HWBULKZ2.ELF");
+    const auto legacyBulk=PairedHelperImageKind("/boot/HWBULKZ.ELF");
+    assert(pairedUpdate==PairedHelperImage::Update2 && pairedBulk==PairedHelperImage::Bulk2);
+    assert(PairedHelperImageKind("/boot/HWBULK2.ELF")==PairedHelperImage::Profile2);
+    assert(HelperSuite(legacyUpdate,false)==BrookBridgeV3DeviceIdentitySuite);
+    assert(HelperSuite(pairedUpdate,false)==0);
+    assert(PairedHelperStatusLaunch("/boot/HWRTXUP2.ELF",2,"--status"));
+    const char* args[]={"receiver","boot","transaction","put",nullptr};
+    using Action=ScopedHelperAction;
+    const auto legacy=BrookBridgeV3OperatorSuite,paired=BrookBridgeV3DeviceIdentitySuite;
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,3,args,true)==Action::Update);
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,3,args,false)==Action::Denied);
+    assert(HelperLaunchAction(legacyUpdate,paired,true,3,args,true)==Action::Denied);
+    assert(HelperLaunchAction(pairedUpdate,legacy,true,3,args,true)==Action::Denied);
+    assert(HelperLaunchAction(pairedUpdate,paired,true,3,args,true)==Action::Update);
+    args[1]="--status";
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,2,args,false)==Action::Status);
+    assert(HelperLaunchAction(pairedUpdate,paired,true,2,args,false)==Action::Status);
+    assert(HelperLaunchAction(pairedUpdate,0,true,2,args,false)==Action::Denied);
+    args[1]="--confirm";
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,2,args,false)==Action::Confirm);
+    assert(HelperLaunchAction(pairedUpdate,paired,true,2,args,false)==Action::Denied);
+    assert(HelperLaunchAction(legacyUpdate,0,true,2,args,false)==Action::Denied);
+    for(const char* alternate : {"--store","--loader","--pin","--feature-stage"}) {
+        args[3]=alternate;
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,true)==Action::Denied);
+        assert(HelperLaunchAction(pairedUpdate,paired,true,4,args,true)==Action::Denied);
+    }
+    for(const char* action : {"put","frame","framez"}) {
+        args[3]=action;
+        assert(HelperLaunchAction(legacyBulk,legacy,true,4,args,true)==Action::Bulk);
+        assert(HelperLaunchAction(pairedBulk,paired,true,4,args,true)==Action::Bulk);
+        assert(HelperLaunchAction(pairedBulk,legacy,true,4,args,true)==Action::Denied);
+        assert(HelperLaunchAction(legacyBulk,paired,true,4,args,true)==Action::Denied);
+    }
+    args[3]="getz";
+    assert(HelperLaunchAction(legacyBulk,legacy,true,5,args,true)==Action::Bulk);
+    assert(HelperLaunchAction(pairedBulk,paired,true,5,args,true)==Action::Bulk);
+    args[3]="disk";
+    assert(HelperLaunchAction(legacyBulk,legacy,true,4,args,true)==Action::Denied);
+    assert(HelperLaunchAction(pairedBulk,paired,true,4,args,true)==Action::Denied);
     const DebugPairedGrant launch{4,7,{11}};
     const DebugPairedGrant absent{};
     assert(!absent.Current(4,7,7,true));                         // no paired launch
@@ -30,6 +74,8 @@ int main()
     assert(launch.Current(4,7,7,true));                          // enabled enrollment
     assert(!launch.Current(5,7,7,true));                         // revoke/re-enroll
     assert(!launch.Current(4,7,7,false));                        // existing helper refused
+    args[1]="--status"; // static authorization is independent of paired revocation
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,2,args,false)==Action::Status);
 
     PairedHelperLifecycle helper;
     assert(!helper.Prepared() && !helper.Apply(BROOK_PAIRED_HELPER_CHECK,false));

@@ -41,6 +41,8 @@ struct Job {
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     DebugPairedGrant pairedGrant;
     PairedHelperLifecycle receiver;
+    ScopedHelperAction helperAction;
+    bool staticHelper;
 #endif
 };
 Job jobs[MaxJobs]{};
@@ -169,12 +171,28 @@ void Worker(void* argument) {
         Fail(job,"Invalid structured request");return;
     }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    if(DebugBridgeV3PairedHelperImage() && PairedHelperImageKind(request.argv[0])==PairedHelperImage::Update &&
-       !PairedHelperStatusLaunch(request.argv[0],request.argc,request.argc==2?request.argv[1]:nullptr) &&
-       !(job.pairedGrant.generation && request.argc==3 && Id(request.argv[1]) && Id(request.argv[2]))) {
-        Fail(job,"Paired updater accepts signed STICK transactions or status");
-        return;
+    const bool coexistence=DebugBridgeV3HelperCoexistenceImage();
+    const auto image=PairedHelperImageKind(request.argv[0]);
+    const bool scoped=coexistence && image!=PairedHelperImage::None;
+    const bool update=DebugBridgeV3PairedHelperImage() && HelperRole(image)==PairedHelperImage::Update;
+    if(scoped) {
+        const bool transaction=request.argc>=3 && Id(request.argv[1]) && Id(request.argv[2]) &&
+            DebugEpochMatches(request.argv[1]) && !strcmp(request.argv[2],job.id);
+        const unsigned suite=job.staticHelper ? BrookBridgeV3OperatorSuite :
+            job.pairedGrant.generation ? BrookBridgeV3DeviceIdentitySuite : 0;
+        const auto action=HelperLaunchAction(image,suite,coexistence,request.argc,request.argv,transaction);
+        if(action==ScopedHelperAction::Denied || request.uid || request.envc) {
+            Fail(job,"Receiver launch requires the authenticated suite and exact helper operation");
+            return;
+        }
+        job.helperAction=action;
+    } else if(update && !PairedHelperStatusLaunch(request.argv[0],request.argc,request.argv[1]) &&
+              !(job.pairedGrant.generation && request.argc==3 && Id(request.argv[1]) && Id(request.argv[2]))) {
+        Fail(job,"Paired updater accepts signed STICK transactions or status");return;
     }
+    const uint8_t requiredImage=scoped?uint8_t(image):0;
+#else
+    constexpr uint8_t requiredImage=0;
 #endif
     auto* out=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
     auto* err=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
@@ -188,7 +206,7 @@ void Worker(void* argument) {
     fds[1].flags=fds[2].flags=1; // ProcessCreate opens fd 1/2 O_WRONLY
     fds[1].handle=out;fds[2].handle=err;
     auto* child=ShellCreateDebugJob(request.argc,request.argv,request.cwd,
-                                  request.envc,request.env,request.uid,fds,job.tag);
+                                  request.envc,request.env,request.uid,fds,job.tag,requiredImage);
     if (!child) {
         PipeBufferDestroy(out);PipeBufferDestroy(err);
         Fail(job,"Executable, cwd or process creation failed");return;
@@ -220,6 +238,8 @@ void Worker(void* argument) {
         PipeReleaseEnd(pipe,false);
     }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(job.staticHelper && job.helperAction!=ScopedHelperAction::Denied)
+        BootStickDrainPairedReceiver(job.incarnation);
     if(job.receiver.Prepared()) {
         BootStickDrainPairedReceiver(job.incarnation);
         DebugBridgeV3HelperDrained();
@@ -237,10 +257,41 @@ void DebugJobsSweepUploads() {
 }
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+ScopedHelperAction DebugJobStaticHelperAction(const Process& process)
+{
+    if(!DebugBridgeV3HelperCoexistenceImage() || process.euid || process.userNamespace ||
+       !process.debugJobId || process.debugJobId>MaxJobs ||
+       HelperSuite(PairedHelperImage(process.debugPairedHelperImage),true)!=BrookBridgeV3OperatorSuite)
+        return ScopedHelperAction::Denied;
+    Guard guard;
+    const auto& job=jobs[process.debugJobId-1];
+    if(!job.staticHelper || job.state!=State::Running || job.incarnation!=process.incarnation || job.pid!=process.pid)
+        return ScopedHelperAction::Denied;
+    return job.helperAction;
+}
+
+bool DebugJobHelperBindAllowed(const Process& process,uint16_t port)
+{
+    if(!DebugBridgeV3HelperCoexistenceImage() || !process.debugJobId || (port!=1235 && port!=1236))return true;
+    const auto action=DebugJobStaticHelperAction(process);
+    if(action==ScopedHelperAction::Update)return port==1235;
+    if(action==ScopedHelperAction::Bulk)return port==1236;
+    const auto image=PairedHelperImage(process.debugPairedHelperImage);
+    if(process.euid || process.userNamespace || process.debugJobId>MaxJobs ||
+       HelperSuite(image,true)!=BrookBridgeV3DeviceIdentitySuite ||
+       port!=(HelperRole(image)==PairedHelperImage::Update?1235:1236))return false;
+    Guard guard;
+    const auto& job=jobs[process.debugJobId-1];
+    return job.pairedGrant.generation && job.state==State::Running && job.receiver.Prepared() &&
+           job.incarnation==process.incarnation && job.pid==process.pid;
+}
+
 bool DebugJobPairedStickDispatched(const Process& process)
 {
+    const auto image=PairedHelperImage(process.debugPairedHelperImage);
     if(process.euid || process.userNamespace || !process.debugJobId || process.debugJobId>MaxJobs ||
-       process.debugPairedHelperImage!=uint8_t(PairedHelperImage::Update))return false;
+       HelperRole(image)!=PairedHelperImage::Update ||
+       HelperSuite(image,DebugBridgeV3HelperCoexistenceImage())!=BrookBridgeV3DeviceIdentitySuite)return false;
     Guard guard;
     const auto& job=jobs[process.debugJobId-1];
     return job.pairedGrant.generation && job.state==State::Running && job.receiver.Dispatched() &&
@@ -249,8 +300,10 @@ bool DebugJobPairedStickDispatched(const Process& process)
 
 bool DebugJobPairedStickStatusGrant(const Process& process,DebugPairedGrant& grant)
 {
+    const auto image=PairedHelperImage(process.debugPairedHelperImage);
     if(process.euid || process.userNamespace || !process.debugJobId || process.debugJobId>MaxJobs ||
-       process.debugPairedHelperImage!=uint8_t(PairedHelperImage::Update))return false;
+       HelperRole(image)!=PairedHelperImage::Update ||
+       HelperSuite(image,DebugBridgeV3HelperCoexistenceImage())!=BrookBridgeV3DeviceIdentitySuite)return false;
     Guard guard;
     const auto& job=jobs[process.debugJobId-1];
     if(!job.pairedGrant.generation || !Id(job.id) || job.state!=State::Running ||
@@ -274,9 +327,10 @@ bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& rec
        job.incarnation!=process.incarnation || job.pid!=process.pid)
         return false;
     DebugJobRequest launch{};
+    const auto image=PairedHelperImage(process.debugPairedHelperImage);
     if(!DebugJobDecode(job.request,job.size,&launch) || launch.argc<3 ||
-       !process.debugPairedHelperImage ||
-       process.debugPairedHelperImage!=uint8_t(PairedHelperImageKind(launch.argv[0])) ||
+       HelperSuite(image,DebugBridgeV3HelperCoexistenceImage())!=BrookBridgeV3DeviceIdentitySuite ||
+       image!=PairedHelperImageKind(launch.argv[0]) ||
        !Id(launch.argv[1]) || !Id(launch.argv[2]) ||
        strcmp(job.id,launch.argv[2]))
         return false;
@@ -286,13 +340,13 @@ bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& rec
             return false;
     }
     if(receiver.protocol==BrookBridgeV3Update) {
-        if(strcmp(launch.argv[0],"/boot/HWRTXUP.ELF") || receiver.operation!=3 ||
+        if(HelperRole(image)!=PairedHelperImage::Update || receiver.operation!=3 ||
            launch.argc!=3)
             return false;
     } else if(receiver.protocol==BrookBridgeV3Bulk) {
         static constexpr const char* actions[]={"put","get","getz","frame","framez"};
-        const bool profile=!strcmp(launch.argv[0],"/boot/HWBULK.ELF");
-        if((!profile && strcmp(launch.argv[0],"/boot/HWBULKZ.ELF")) ||
+        const bool profile=HelperRole(image)==PairedHelperImage::Profile;
+        if((!profile && HelperRole(image)!=PairedHelperImage::Bulk) ||
            launch.argc<4 || launch.argc>5 || !receiver.operation ||
            receiver.operation>sizeof(actions)/sizeof(actions[0]) ||
            (profile && receiver.operation!=1) || strcmp(launch.argv[3],actions[receiver.operation-1]))
@@ -409,7 +463,7 @@ bool DebugJobHandleCommand(const char* command) {
         auto* worker=KernelThreadCreate("debug_job",Worker,job);
         if(!worker) {kfree(out);kfree(err);Error("Worker allocation failed");return true;}
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-        (void)DebugBridgeV3CopyJobGrant(job->pairedGrant);
+        (void)DebugBridgeV3CopyJobGrant(job->pairedGrant,job->staticHelper);
 #endif
         job->output[0].bytes=out;job->output[1].bytes=err;job->state=State::Queued;
         SchedulerAddProcess(worker);Status(*job);return true;

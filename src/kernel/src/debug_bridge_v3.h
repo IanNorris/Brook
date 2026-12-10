@@ -28,8 +28,9 @@ struct ExecutableImage;
 void DebugBridgeV3PinPairedHelpers();
 bool DebugBridgeV3PairedHelperImage();
 bool DebugBridgeV3PairedHelpersReady();
+bool DebugBridgeV3HelperCoexistenceImage();
 PairedHelperImage DebugBridgeV3CheckPairedHelperImage(const char* resolved,const ExecutableImage&);
-bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out);
+bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out,bool& staticHelper);
 void DebugBridgeV3HelperDrained();
 int64_t DebugBridgeV3PairedHelper(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 

@@ -185,7 +185,8 @@ def stick_set(kernel, initrd, payload_id):
     return raw + struct.pack('<I', zlib.crc32(raw))
 
 
-def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=False, pairing_receiver=False):
+def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=False, pairing_receiver=False,
+                  paired_suffix=False):
     """Static musl helpers with the v3 policy digest; the signer public key."""
     vendor = ROOT / 'src/third_party/monocypher'
     objects = []
@@ -213,18 +214,20 @@ def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=F
     # HWBULKZ.ELF: the general bulk helper (get/put/frame + zlib), so hw_transfer frame/framez
     # screenshots work on the desktop; HWBULK.ELF stays the profile-only receiver.
     helpers['HWBULKZ.ELF'] = 'tools/hardware_bulk.c'
+    assert not paired_suffix or pairing_receiver
     from build_dell_image import bridge_compression
     zlib_flags, zlib_archive = bridge_compression()
     for name, source in helpers.items():
-        binary = build_root / name
+        output = name.removesuffix('.ELF') + '2.ELF' if paired_suffix else name
+        binary = build_root / output
         definitions = (['-DBROOK_BULK_USB_PROFILE'] if name == 'HWBULK.ELF' else
                        [*zlib_flags, '-DBROOK_BULK_MARKER="/etc/rtx-update-signer"'] if name == 'HWBULKZ.ELF' else [])
         libraries = [zlib_archive] if name == 'HWBULKZ.ELF' else []
         run([os.environ['MUSL_CC'], *flags, *definitions, ROOT / source, *objects, *libraries, '-o', binary])
-        run(['mcopy', '-o', '-i', initrd, binary, '::/BOOT/' + name])
-        if subprocess.check_output(['mtype', '-i', initrd, '::/BOOT/' + name]) != binary.read_bytes():
-            raise SystemExit(name + ' readback mismatch')
-        digests[name] = sha(binary)
+        run(['mcopy', '-o', '-i', initrd, binary, '::/BOOT/' + output])
+        if subprocess.check_output(['mtype', '-i', initrd, '::/BOOT/' + output]) != binary.read_bytes():
+            raise SystemExit(output + ' readback mismatch')
+        digests[output] = sha(binary)
     # Advertise the capability only for a set shipping the matched receiver.
     fat_write(initrd, 'ETC/hardware-framez-head', b'1\n')
     if pairing_receiver:

@@ -295,7 +295,7 @@ int DisarmLocked(bool exiting=false)
 
 const char* SetName(uint32_t set);
 
-int ArmLocked(uint32_t mode,Process* pairedOwner=nullptr)
+int ArmLocked(uint32_t mode,Process* pairedOwner=nullptr,bool confirmRoot=false)
 {
     if (!g_enabled) return Refuse(BROOK_BOOT_STICK_REFUSED_DISABLED, "no /etc/boot-stick-update");
     if (!g_stickPresent || !g_stick.volumeValid)
@@ -317,6 +317,10 @@ int ArmLocked(uint32_t mode,Process* pairedOwner=nullptr)
         DisarmLocked();
         return Refuse(g_stick.set ? BROOK_BOOT_STICK_REFUSED_PAYLOAD : BROOK_BOOT_STICK_REFUSED_LEGACY_SET,
                       "running kernel/initrd differ from the booted set on the volume");
+    }
+    if(confirmRoot && (g_stick.set!=BROOK_STICK_ROOT || g_runningLocation!=BROOK_STICK_ROOT)) {
+        DisarmLocked();
+        return Refuse(BROOK_BOOT_STICK_REFUSED_PAYLOAD,"only the verified running root can be confirmed");
     }
     if (mode == BROOK_BOOT_STICK_RW) {
         if(pairedOwner) {
@@ -1492,13 +1496,20 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
                    bool (*copyIn)(void*, uint64_t, uint64_t))
 {
     Process* pairedOwner=nullptr;
+    bool confirmRoot=false;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     auto* caller=ProcessCurrent();
     if(DebugBridgeV3PairedHelperImage() && caller && caller->debugJobId &&
        cmd!=BROOK_IOCTL_BOOT_STICK_STATUS && cmd!=BROOK_IOCTL_BOOT_STICK_CATALOG) {
-        const bool updateOperation=cmd==BROOK_IOCTL_BOOT_STICK_DISARM ||
-            (cmd==BROOK_IOCTL_BOOT_STICK_ARM && (arg==BROOK_BOOT_STICK_RW || arg==BROOK_BOOT_STICK_READBACK));
-        if(!updateOperation || !DebugJobPairedStickDispatched(*caller))return -13;
+        const auto action=DebugJobStaticHelperAction(*caller);
+        const bool update=action==ScopedHelperAction::Update || DebugJobPairedStickDispatched(*caller);
+        confirmRoot=action==ScopedHelperAction::Confirm;
+        const bool readStatus=action==ScopedHelperAction::Status;
+        const bool allowed=(cmd==BROOK_IOCTL_BOOT_STICK_DISARM && (update || confirmRoot || readStatus)) ||
+            (cmd==BROOK_IOCTL_BOOT_STICK_ARM && ((update && (arg==BROOK_BOOT_STICK_RW || arg==BROOK_BOOT_STICK_READBACK)) ||
+                                             (confirmRoot && arg==BROOK_BOOT_STICK_RW) ||
+                                             (readStatus && arg==BROOK_BOOT_STICK_RO)));
+        if(!allowed)return -13;
         pairedOwner=caller;
     }
 #endif
@@ -1512,7 +1523,7 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
     if (cmd == BROOK_IOCTL_BOOT_STICK_ARM) {
         result = arg == BROOK_BOOT_STICK_RW && BootStickBootedTrial() && BootModuleFailed() ? -5 :
             arg == BROOK_BOOT_STICK_READBACK ? ReadbackLocked(pairedOwner) :
-            (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg),pairedOwner) : -22;
+            (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg),pairedOwner,confirmRoot) : -22;
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_DISARM) {
         result = DisarmLocked();
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STORE_OPEN) {

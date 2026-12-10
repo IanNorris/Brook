@@ -29,6 +29,7 @@
 #include "syscall_socket.h"
 #include "syscall_handlers.h"
 #include "boot_status.h"
+#include "debug_jobs.h"
 
 namespace brook {
 
@@ -270,6 +271,9 @@ int64_t sys_bind(uint64_t fdVal, uint64_t addrVal, uint64_t addrLen,
     if (!addrVal || addrLen < sizeof(SockAddrIn)) return -EINVAL;
     SockAddrIn addr{};
     if (!CopyFromUser(&addr, addrVal, sizeof(addr))) return -EFAULT;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(!DebugJobHelperBindAllowed(*proc,ntohs(addr.sin_port)))return -13;
+#endif
 
     return SockBind(sockIdx, &addr, CurrentSocketBindActor(proc));
 }

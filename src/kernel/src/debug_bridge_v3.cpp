@@ -68,7 +68,8 @@ uint64_t pairedRevocations = 0;
 unsigned pairedCommands = 0;
 bool pairedHelperImage = false;
 bool pairedHelpersPinned = false;
-uint8_t pairedHelperDigests[3][32]{};
+bool coexistenceImage = false;
+uint8_t pairedHelperDigests[6][32]{};
 bool pairedPersistent = false;
 
 struct PairedPolicyGuard {
@@ -84,6 +85,7 @@ uint64_t CheckedPairingVolume()
 
 static Process* pairedDispatchOwner;
 static DebugPairedGrant pairedDispatch;
+static bool staticHelperDispatch;
 
 struct PairedCommand : DebugPairedGrant {
     bool dispatched = false;
@@ -508,13 +510,18 @@ bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out)
 // cannot establish trust. Verify the exact executable snapshot at launch.
 void DebugBridgeV3PinPairedHelpers()
 {
+    if(auto* marker=VfsOpen("/etc/paired-helper-coexistence",VFS_O_STREAM)) {
+        VfsClose(marker);
+        coexistenceImage=true;
+    }
     if(auto* marker=VfsOpen("/etc/paired-hardware-helpers",VFS_O_STREAM)) {
         VfsClose(marker);
         pairedHelperImage=true;
     }
-    if(!pairedHelperImage)return;
-    constexpr const char* paths[]={"/boot/HWRTXUP.ELF","/boot/HWBULK.ELF","/boot/HWBULKZ.ELF"};
-    for(unsigned i=0;i<sizeof(paths)/sizeof(paths[0]);++i) {
+    if(!pairedHelperImage || (coexistenceImage && OperatorCount!=1))return;
+    constexpr const char* paths[]={"/boot/HWRTXUP.ELF","/boot/HWBULK.ELF","/boot/HWBULKZ.ELF",
+                                  "/boot/HWRTXUP2.ELF","/boot/HWBULK2.ELF","/boot/HWBULKZ2.ELF"};
+    for(unsigned i=0;i<(coexistenceImage?6u:3u);++i) {
         Vnode* node=nullptr;
         VnodeStat stat{};
         char resolved[32]{};
@@ -538,13 +545,14 @@ void DebugBridgeV3PinPairedHelpers()
     pairedHelpersPinned=true;
 }
 
-bool DebugBridgeV3PairedHelperImage() { return pairedHelperImage; }
+bool DebugBridgeV3PairedHelperImage() { return pairedHelperImage || coexistenceImage; }
 bool DebugBridgeV3PairedHelpersReady() { return pairedHelpersPinned; }
+bool DebugBridgeV3HelperCoexistenceImage() { return coexistenceImage; }
 
 PairedHelperImage DebugBridgeV3CheckPairedHelperImage(const char* resolved,const ExecutableImage& image)
 {
     const auto kind=PairedHelperImageKind(resolved);
-    if(!pairedHelpersPinned || kind==PairedHelperImage::None || !image.data || !image.size ||
+    if(!pairedHelpersPinned || !HelperSuite(kind,coexistenceImage) || !image.data || !image.size ||
        image.size>(8u<<20))return PairedHelperImage::None;
     uint8_t digest[32]{};
     BrookUpdateHash(image.data,image.size,digest);
@@ -557,11 +565,12 @@ void DebugBridgeV3HelperDrained()
     --pairedCommands;
 }
 
-bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out)
+bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out,bool& staticHelper)
 {
     const auto* self=ProcessCurrent();
     if(!self || __atomic_load_n(&pairedDispatchOwner,__ATOMIC_ACQUIRE)!=self)return false;
     out=pairedDispatch;
+    staticHelper=staticHelperDispatch;
     return true;
 }
 
@@ -725,8 +734,12 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
 #endif
     __atomic_store_n(&replySuite,suite,__ATOMIC_RELEASE);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    if(paired && !readOnly) {
+    const bool publishHelperDispatch=!readOnly && (paired || (coexistenceImage && pairedHelpersPinned));
+    if(publishHelperDispatch) {
         pairedDispatch=grant;
+        // Exactly one static key is pinned on coexistence images. The original
+        // legacy binary authenticates the same key on its own receiver socket.
+        staticHelperDispatch=!paired;
         __atomic_store_n(&pairedDispatchOwner,ProcessCurrent(),__ATOMIC_RELEASE);
     }
 #endif
@@ -749,9 +762,10 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
         if(presence)DebugPresenceRequestEnd();
     }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    if(paired && !readOnly) {
+    if(publishHelperDispatch) {
         __atomic_store_n(&pairedDispatchOwner,nullptr,__ATOMIC_RELEASE);
         pairedDispatch={};
+        staticHelperDispatch=false;
     }
 #endif
     __atomic_store_n(&replySuite,unsigned(BrookBridgeV3OperatorSuite),__ATOMIC_RELEASE);
