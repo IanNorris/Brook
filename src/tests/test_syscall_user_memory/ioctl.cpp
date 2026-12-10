@@ -3,6 +3,7 @@
 #include "harness.h"
 #include "syscall_ioctl.cpp"
 #include "syscall_drm.cpp"
+#include <initializer_list>
 #include <stdlib.h>
 
 using namespace harness;
@@ -218,7 +219,7 @@ static void UnclaimedRequestsAreEnotty() {
     proc->fds[4].type=brook::FdType::Vnode;proc->fds[4].handle=&dir;
     const uint64_t out=Patterned(0,0x230);
     constexpr uint64_t fsIocGetflags=0x80086601,fsIocSetflags=0x40086602,vfatReaddirBoth=0x82307201;
-    for(int fd:{3,4}) {
+    for(const int fd:std::initializer_list<int>{3,4}) {
         CHECK(brook::sys_ioctl(fd,fsIocGetflags,out,0,0,0)==-kEnotty);
         CHECK(brook::sys_ioctl(fd,fsIocSetflags,out,0,0,0)==-kEnotty);
         CHECK(brook::sys_ioctl(fd,vfatReaddirBoth,out,0,0,0)==-kEnotty);

@@ -2,6 +2,7 @@
 // tasks. The spec is Linux kernel/ptrace.c with Yama ptrace_scope=3.
 #include "../../kernel/src/syscall_ptrace.cpp"
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
 unsigned failures = 0;
