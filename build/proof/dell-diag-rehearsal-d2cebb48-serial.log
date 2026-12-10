@@ -1,0 +1,663 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU HARDDISK BROOK-GENERIC-QA " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK BROOK-GENERIC-QA " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[2J[001;001HPress F5 for Brook recovery; normal boot continues in 4 s.
+Brook signed slot A: verified
+Brook signed slot B: verified
+Trial attempt recorded and verified; booting trial slot once.
+Brook kernel starting...
+CPU: FPU/SSE enabled (CR0=0x80010033 CR4=0x668)
+CPU: SSE3=yes SSSE3=yes SSE4.1=yes SSE4.2=yes
+CPU: XSAVE enabled (CR4.OSXSAVE=1, XCR0=0x7, AVX=yes, AVX2=yes)
+CPU: PAT WC slot4 ready value=0x7040100070406
+CPU: SYSCALL/SYSRET enabled (STAR=0x0018000800000000 LSTAR=0xffffffff8001d2cf)
+GDT+FPU+SYSCALL loaded
+IDT loaded
+CPU: execute-disable enabled (EFER before=0xd01 after=0xd01)
+PMM: 3985 MB free of 6144 MB total physical
+VMM: direct physical map end=180000000 pages_1g=2 pages_2m=2048
+PMM ready: 1020386 free pages (3985 MB)
+CPU: framebuffer PAT=WC MTRR default=6 enabled=1 effective=WC (Intel)
+FBMEM: effective=WC phys=0x80000000..0x807e9000 split-tables=8 aliases=identity+HHDM
+efi-runtime: handoff=valid ranges=5 pages=1669 (not yet enabled)
+Heap: 1024 KB initial region at 0x0xffffc08000000000
+PMM: tracking enabled — 1572864 pages (560442 used, 1012422 free), descriptors: 30720 KB
+CPU: kernel GS env at 0xffffc08000000040, syscall stack top 0xffffc00001e19ff0
+ACPI: reset available=1 port=0xcf9 value=0xf reason=FADT System I/O reset
+ACPI: PM timer available=1 port=0x608 width=24
+ACPI: MADT — 2 processor(s), LAPIC @ 0x0x00000000fee00000, IOAPIC @ 0x0x00000000fec00000
+ACPI: legacy SCI irq=9 gsi=9 polarity=high trigger=level
+BOOT_TIMING_FPDT present=0 start_image_ms=0
+efi-runtime: identity checked=1669 unavailable=0 wrong=0 nx=0 readonly=0 complete=1
+efi-runtime: firmware-cache-baseline=1 slots=1 pages=1669 match=1
+efi-runtime: firmware-mtrr-baseline=1 available=1 match=1
+APIC: 8259 PIC disabled
+APIC: LAPIC mapped phys 0x0x00000000fee00000 → virt 0x0xffffc00001e1a000
+APIC: LAPIC calibrated 62525 ticks/ms (samples 62525 62513 62513 62510 62508)
+APIC: TSC 2904253 kHz (samples 2904408 2904263 2904253 2904113 2904013)
+APIC: LAPIC ID=0, version=0x14, timer running at 1ms intervals
+APIC: self-test — 50 ms real, 50 ms kernel (skew 0 ms, 0%)
+APIC: self-test — 200 ms real, 200 ms kernel (skew 0 ms, 0%)
+APIC: self-test — 500 ms real, 500 ms kernel (skew 0 ms, 0%)
+IOAPIC: mapped phys 0x0x00000000fec00000 → virt 0x0xffffc00001e1b000, 24 entries, GSI base 0
+KvmClock: enabled at phys 0x101f37000, flags=0x1, t=6367467465 ns
+APIC: elapsed clock KVM pvclock (origin_ms=755)
+KvmSteal: CPU0 registered
+RTC: 2026-12-10 21:27:08 UTC
+RTC: timezone set to UTC0:00
+vDSO: clock helper ready
+TTY: 1920x1080 framebuffer mapped at virt 0x0xffff800080000000 phys 0x80000000, font 19px (lineHeight=19 ascent=15)
+BOOT: 5% Kernel
+BOOT: 5% Memory
+Brook OS
+--------
+Framebuffer  1920x1080
+PMM          3954 MB free / 6144 MB total
+LAPIC        @ 0x0x00000000fee00000  (2 processor(s))
+Timer        62525 ticks/ms
+
+Kernel running.
+BOOT: 20% ACPI
+BOOT: 35% Filesystem
+VFS: initialised
+VFS: registered filesystem 'tmpfs'
+VFS: registered filesystem 'devpts'
+VFS: registered filesystem 'mqueue'
+VFS: registered filesystem 'fatfs'
+VFS: registered filesystem 'ext2'
+VFS: registered filesystem 'brookimg'
+procfs: initialised
+VFS: registered filesystem 'procfs'
+net: initialised
+initrd: 8388608 bytes at phys 0x7c49c000
+DEV: registered 'ramdisk0' (type 0)
+FatFS: drive 0 → 'ramdisk0'
+initrd: mounted at /
+BRIDGE_V3_LOCAL build=87abc154e boot_id=831bbfcad3fb26cf8df41aeb47a8a737 operators=1 ready=1
+BRIDGE_V3_LOCAL policy_sha256=14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9
+BRIDGE_V3_LOCAL initrd_sha256=326f341b0a49dbedb0ac6c48ff3ba23d5775de98cdb1db0d7d551cadd72eef60
+SMP: BSP LAPIC ID=0, 2 processor(s) in MADT
+SMP: trampoline 324 bytes, data block at offset 280
+SMP: AP 1 guarded stack 0xffffc0000261d000..0xffffc0000262d000 (64 KiB)
+SMP: booting AP 1 (LAPIC ID 1)...
+CPU: XSAVE enabled (CR4.OSXSAVE=1, XCR0=0x7, AVX=yes, AVX2=yes)
+CPU: PAT WC slot4 ready value=0x7040100070406
+SMP: AP 1 online
+SMP: AP 1 (LAPIC ID 1) online ✓
+SMP: 2/2 CPUs online
+SMP          2 CPU(s) online
+CLOCK_SOURCE kvmclock reason=kvm-pvclock khz=2904253 invariant=0 hypervisor=1
+BOOT: 40% SMP
+FW_CFG: available (id=0x3000000, no DMA)
+ext2: automatic sync every 256 allocation/free operations
+VFS: /dev device tmpfs result=0
+VFS: canonical device parent anchor result=0
+DEVICE_DISCOVERY sysfs and initialized udev database mounted
+VFS: canonical /dev/shm tmpfs ready (quota=258641920,global=517283840,larger=0,wide=0,01777,nodev,nosuid)
+VFS: compat path /bin ready (0)
+VFS: compat path /usr/bin alias passthrough unavailable (-28)
+VFS: compat path /usr/bin ready (0)
+VFS: compat path /var/lib/flatpak empty-repo-ready (0)
+VFS: compat paths mounted=2 links=2 skipped=0 failed=0 (tmpfs 0755 root,nodev,nosuid)
+VFS: volatile desktop /run/user ready (RAM only, nodev,nosuid)
+VFS: volatile desktop /tmp ready (RAM only, nodev,nosuid)
+VFS: volatile desktop /data ready (RAM only, nodev,nosuid)
+power: reset=acpi-io8 poweroff=acpi-s5 reason=Validated FADT PM1 and static ACPI S5
+power: FADT reset register io 0xcf9 value 0xf
+BOOT: 50% Storage
+PCI scan:
+  00:00.0  8086:29c0  class 06:00
+  00:01.0  1234:1111  class 03:00
+  00:02.0  1b36:000d  class 0c:03
+  00:1f.0  8086:2918  class 06:01
+  00:1f.2  8086:2922  class 01:06
+  00:1f.3  8086:2930  class 0c:05
+DEV: registered 'ahci0' (type 0)
+BOOT: 65% Modules
+KLOG: logging to /boot/BROOK.LOG
+[1028] PMM: 3946 MB free of 6144 MB total
+INPUT: subsystem initialised
+ksymtab: 168 exported symbols
+  kmalloc                           0xffffffff80236116
+  kfree                             0xffffffff80236e8f
+  krealloc                          0xffffffff80237050
+  KPrintf                           0xffffffff80014202
+  KPuts                             0xffffffff800141b0
+  SerialPrintf                      0xffffffff80239687
+  SerialVPrintf                     0xffffffff80238fd4
+  SerialPuts                        0xffffffff80238e80
+  UsbBootReportReset                0xffffffff801f0820
+  UsbStatusPublish                  0xffffffff8011e1c1
+  UsbStatusSetProvider              0xffffffff8011e2ec
+  UsbStatusChanged                  0xffffffff8011e333
+  DellXhciSkipLegacyHandoff         0xffffffff80068e60
+  DellXhciRecordHandoff             0xffffffff80068e6c
+  BootStatusPrint                   0xffffffff8011e341
+  KernelWorkerStart                 0xffffffff8011e94c
+  BootStatusAddProvider             0xffffffff8011e301
+  DebugNicCommandSetHandler         0xffffffff8020300f
+  DebugUsbCommandSetHandler         0xffffffff8020301c
+  PmmAllocPage                      0xffffffff80233176
+  PmmAllocPages                     0xffffffff802337d4
+  PmmAllocPagesAccounted            0xffffffff802337e0
+  PmmAllocPagesBelow                0xffffffff8023382a
+  PmmFreePage                       0xffffffff80233ed3
+  VmmAllocPages                     0xffffffff80221b56
+  VmmAllocPagesAccounted            0xffffffff80221e70
+  VmmFreePages                      0xffffffff80221ea9
+  VmmAllocKernelStack               0xffffffff80221e80
+  VmmFreeKernelStack                0xffffffff80221e9f
+  VmmVirtToPhys                     0xffffffff8021e97b
+  KsymPhysToVirt                    0xffffffff800147d9
+  VmmMapPage                        0xffffffff8021f131
+  VmmDetachPage                     0xffffffff80221b42
+  DeviceRegister                    0xffffffff8000703b
+  StorageIoAccount                  0xffffffff80007d0f
+  UsbSystemRequested                0xffffffff801290ba
+  DeviceFlush                       0xffffffff80006fb2
+  DeviceWrite                       0xffffffff8000692c
+  DeviceUnregister                  0xffffffff8000749b
+  DeviceFind                        0xffffffff8000776b
+  DeviceIterate                     0xffffffff80007c0e
+  VfsMount                          0xffffffff8016e849
+  VfsUnmount                        0xffffffff8016f4ab
+  VfsRegisterFs                     0xffffffff8016b002
+  VfsUnregisterFs                   0xffffffff8016b341
+  VfsOpen                           0xffffffff80170cdb
+  VfsRead                           0xffffffff801719fc
+  VfsWrite                          0xffffffff80171b5e
+  VfsClose                          0xffffffff80170b81
+  VfsReaddir                        0xffffffff80171ff4
+  FatFsBindDrive                    0xffffffff8000916a
+  Ext2BindDevice                    0xffffffff80192d90
+  Ext4BindDevice                    0xffffffff8019fc9f
+  Ext4GetDevice                     0xffffffff8019fce0
+  PciFindDevice                     0xffffffff8001b20e
+  PciFindNextDevice                 0xffffffff8001b39b
+  PciEnumerate                      0xffffffff8001b3ca
+  PciEnableBusMaster                0xffffffff8001b478
+  PciEnableMemSpace                 0xffffffff8001b4b8
+  PciConfigRead32                   0xffffffff8001aecf
+  PciConfigRead16                   0xffffffff8001af2f
+  PciConfigRead8                    0xffffffff8001af52
+  PciConfigWrite16                  0xffffffff8001afdd
+  PciConfigWrite32                  0xffffffff8001af72
+  PciQuiesceFunctionForReset        0xffffffff8001b054
+  PlatformPowerAddQuiesce           0xffffffff801efa3a
+  DisplayRegister                   0xffffffff80114aad
+  DisplayBeginFramebufferChange     0xffffffff8011498a
+  DisplayEndFramebufferChange       0xffffffff80114a53
+  DisplayRegisterCursor             0xffffffff80114b23
+  DisplayRegisterModePoll           0xffffffff80114ca4
+  VmwareToolsRegisterResolution     0xffffffff801128b0
+  VmwareToolsTakeResolution         0xffffffff801128e1
+  VmwareToolsFinishResolution       0xffffffff801129c3
+  DisplaySet3DActive                0xffffffff80114d74
+  GpuCompositorRegister             0xffffffff8014ea34
+  FrameTimingEnter                  0xffffffff8014f1a5
+  FrameTimingLeave                  0xffffffff8014f3f8
+  FrameTimingCommand                0xffffffff8014f607
+  GpuAppRegister                    0xffffffff8014f7cd
+  CpuWriteCombiningReady            0xffffffff80002926
+  TtyGetFramebuffer                 0xffffffff802172ea
+  TtyGetFramebufferPhys             0xffffffff802173ad
+  TtyRemap                          0xffffffff802175ed
+  CompositorRemap                   0xffffffff800b5110
+  CompositorRemapLinearDisplay      0xffffffff800b542f
+  CompositorGetPhysDims             0xffffffff800b0a2d
+  CompositorWake                    0xffffffff800aeeb6
+  MouseInit                         0xffffffff80151831
+  MouseIsAvailable                  0xffffffff8015205e
+  MouseGetPosition                  0xffffffff80152077
+  MouseSetBounds                    0xffffffff8015215b
+  MouseGetButtons                   0xffffffff801526d4
+  MouseSetPosition                  0xffffffff801526e8
+  MouseMoveRelative                 0xffffffff8015159a
+  MouseSetButtons                   0xffffffff801527fd
+  MouseSetAvailable                 0xffffffff80152824
+  MouseSetUsbAvailable              0xffffffff80152817
+  MouseSetUsbButtons                0xffffffff8015280a
+  VirtioBlkInitAll                  0xffffffff80209066
+  KbdInit                           0xffffffff80013ce6
+  KbdGetChar                        0xffffffff80014029
+  KbdPeekChar                       0xffffffff80013fe4
+  KbdIsAvailable                    0xffffffff80013fd8
+  KbdPushChar                       0xffffffff8001406e
+  KbdPushCodepoint                  0xffffffff80013bc7
+  KbdTranslateKey                   0xffffffff80013740
+  KbdLayout                         0xffffffff8001366a
+  InputInit                         0xffffffff800130f7
+  InputRegister                     0xffffffff80013112
+  HidrawAttach                      0xffffffff8006783a
+  HidrawActivate                    0xffffffff800679fc
+  HidrawDetach                      0xffffffff80067d03
+  HidrawReceive                     0xffffffff80067f85
+  HidrawOutputComplete              0xffffffff800680c5
+  HidrawTransportFailed             0xffffffff800681d2
+  InputPollEvent                    0xffffffff800134b6
+  InputWaitEvent                    0xffffffff800135cc
+  InputHasEvents                    0xffffffff80013607
+  InputWakeWaiters                  0xffffffff80012f84
+  InputNextSequence                 0xffffffff80012d1e
+  InputFlightRecorderKey            0xffffffff80013332
+  InputMarkPointerIngress           0xffffffff80012d10
+  BootTimingUsbPointer              0xffffffff8020fae1
+  BootTimingUsbPointerTransfer      0xffffffff8020ed44
+  SchedulerRegisterPolicy           0xffffffff800a0633
+  SchedulerObserveMlfqDecision      0xffffffff8009e8c3
+  SchedulerBlock                    0xffffffff800a181c
+  SchedulerUnblock                  0xffffffff800a2491
+  SchedulerYield                    0xffffffff800a2088
+  SchedulerSleepMs                  0xffffffff800a5a6c
+  KMutexLock                        0xffffffff80217b85
+  KMutexUnlock                      0xffffffff80217d2b
+  KMutexTryLock                     0xffffffff80217e53
+  KvmClockReadStableNs              0xffffffff80111dcb
+  ProcessCurrent                    0xffffffff800a299c
+  ProcessFindByPid                  0xffffffff800a713a
+  ProcessSendSignal                 0xffffffff80080bfd
+  KernelPanic                       0xffffffff800164b4
+  IdtInstallHandler                 0xffffffff80011cc6
+  ApicGetId                         0xffffffff80211e20
+  IoApicUnmaskIrq                   0xffffffff80213d0e
+  IoApicRegisterHandler             0xffffffff80011982
+  IoApicResolvePin                  0xffffffff80213cde
+  IoApicUnregisterHandler           0xffffffff80011baf
+  ApicSendEoi                       0xffffffff80212fb9
+  NetRegisterIf                     0xffffffff801ae424
+  NetEarlyBootPolling               0xffffffff801aecee
+  NetReceive                        0xffffffff801ad5fe
+  NetWakePollThread                 0xffffffff801aedb0
+  NetSetMsiPolling                  0xffffffff801aedc8
+  NetWakeMsiPollThread              0xffffffff801aee3d
+  AudioRegister                     0xffffffff8015eddd
+  AudioOutputControlState           0xffffffff8015b830
+  AudioTrySetHardwareOutputControl  0xffffffff8015b88c
+  AudioRegisterWithHdaStatus        0xffffffff8015ee2a
+  AudioMixerRequestDefaultStaging   0xffffffff8015c645
+  AudioClockNowNs                   0xffffffff8015a7b4
+  AudioDeliveryTimingToken          0xffffffff8015afc3
+  AudioDeliveryTimingRecord         0xffffffff8015b35f
+  memcpy                            0xffffffff8001cc1d
+  memset                            0xffffffff8001cc0a
+  memmove                           0xffffffff8001cc2b
+  ApicTickCount                     0xffffffff8021289f
+  g_lapicTickCount                  0xffffffff8255ff58
+  GpuCompletionRegister             0xffffffff8014f80c
+  GpuCompletionEnabled              0xffffffff8014ff16
+  GpuCompletionPause                0xffffffff8014ff24
+module: Phase 1 — loading from /drivers (ramdisk)
+[1190] BOOT stage: early modules begin
+module: loading '/drivers/PS2_KBD.MOD' (6512 bytes)
+ps2_kbd module: init
+KBD: controller old=0x77 requested=0x67 readback=0x77 stage=0
+INPUT: registered 'ps2_kbd' (1 total)
+KBD: PS/2 keyboard ready (IRQ1 → vector 33)
+ps2_kbd module: PS/2 keyboard initialized
+module: 'ps2_kbd' v1.0.0 loaded OK at 0xffffffff90000000 (1 pages)
+module: loading '/drivers/PS2_MOUSE.MOD' (6024 bytes)
+MOUSE: initialising PS/2 auxiliary device
+MOUSE: 8042 config byte = 0x47
+MOUSE: reset response: result=0 self-test=0xaa id=0x0
+MOUSE: negotiated protocol id=4 (4-byte packets)
+MOUSE: 8042 config after init = 0x47
+INPUT: registered 'ps2_mouse' (2 total)
+MOUSE: PS/2 mouse ready (IRQ12 → vector 44)
+module: 'ps2_mouse' v1.0.0 loaded OK at 0xffffffff90001000 (1 pages)
+module: loading '/drivers/SCHED_EEVDF.MOD' (64000 bytes)
+SCHED: registered policy 'eevdf' (state=59504 bytes)
+module: 'sched_eevdf' v1.0.0 loaded OK at 0xffffffff90002000 (3 pages)
+[1213] generic-startup: default normal xHCI deferred to checked /nix
+[1214] BOOT stage: early modules complete
+module: Phase 2 — loading from /boot/drivers (virtio)
+module: Phase 2 — done
+[1224] BOOT stage: USB filesystem probing begin
+[1225] BOOT stage: USB filesystem probing complete
+[1226] BOOT stage: application image mount begin
+DEV: registered 'ahci0p1' (type 0)
+DEV: registered 'ahci0p2' (type 0)
+[1230] generic-storage: read-only snapshot published
+[1231] BOOT stage: application image mount complete
+[1232] BOOT stage: network configuration begin
+[1233] BOOT stage: network configuration complete
+net: resolver file update failed (-2); rebuild initrd if missing
+BOOT: 80% Syscalls
+SYSCALL: table initialised (3072 entries, 320 implemented)
+SYSCALL: dispatch table locked RO at 0xffffffff805f0000 (24576 bytes)
+[1239] SYSCALL: table initialised
+BOOT: 90% Scheduler
+SCHED: lock mode unfair (hypervisor)
+SCHED: registered policy 'rr' (state=6152 bytes)
+SCHED: loaded policy 'rr'
+SCHED: scheduler initialised
+SCHED: switching 'rr' → 'eevdf'
+SCHED: now using 'eevdf' (0 ready)
+[1246] generic-startup: scheduler requested=eevdf active=eevdf
+BOOT step SchedulerInit 5 ms
+oom: bounded recovery worker enabled
+BOOT step kernel workers 9 ms
+SMP: preparing 1 APs for scheduling
+SMP: CPU 1 prepared (TSS sel=0x40, env=0xffffc080000eec80) gdt=0ms idle=0ms env=0ms
+SMP: 1 application processors prepared (details on serial)
+BOOT step SmpPrepareAPs 3 ms
+[1260] SMP: all APs prepared
+BOOT: 92% Desktop services
+[1263] BOOT: complete, entering shell/scheduler
+SERIAL_WRITER: thread created pid=12
+PROFILER: thread created pid=13
+audio: mixer thread started (pid 16)
+[1265] thermal: sampler unavailable (no bare-metal digital thermal sensor)
+TLB_TEST: starting self-test (2 CPUs online)
+TLB_TEST: test 1 — IPI round-trip (full flush, kernel CR3)...
+CPU: SYSCALL/SYSRET enabled (STAR=0x0018000800000000 LSTAR=0xffffffff8001d2cf)
+KvmSteal: CPU1 registered
+SMP: AP 1 (CPU 1) activated, entering scheduler
+TLB_TEST: test 1 PASS — full flush completed in 0 ms
+TLB_TEST: test 2 — single-page shootdown...
+TLB_TEST: test 2 PASS — single-page shootdown completed in 0 ms
+TLB_TEST: test 3 — rapid shootdown stress test (100 iterations)...
+TLB_TEST: test 3 PASS — 100 shootdowns in 0 ms (avg 0 us/shootdown)
+TLB_TEST: test 4 — non-matching CR3...
+TLB_TEST: test 4 PASS — non-matching CR3 flush completed in 0 ms
+TLB_TEST: all tests passed (2 CPUs)
+WATCHDOG: started (timeout=3000ms, interval=1000ms)
+SHELL: 18 processes queued, starting scheduler
+SCHED: starting scheduler, 18 processes ready
+SCHED: topology 2 CPUs, 2 cores (SMT shift 0)
+SCHED: sched-yield-fast=on
+SCHED: sched-wake-idle=on
+SCHED: CPU0 first dispatch pid=4 saved_rip=0xffffffff800a08f6
+SCHED: CPU1 first dispatch pid=18 saved_rip=0xffffffff800a08f6
+WATCHDOG: monitor thread running
+audio: mixer thread running
+PROFILER: thread started
+ELF HASH: /boot/E2FSCK.ELF size=1286408 hash=0xa3684c13e0a4ef54 entry=0x404907
+[1282] generic-storage: running pinned e2fsck -f -n before /nix mount
+COMPAT: new ioctl nr=16 err=25 a=0x5 b=0x5413 c=0x0 pid 19 ()
+COMPAT: new path nr=21 err=2 a=0x0 b=0x0 c=0x0 path=/dev/brook-generic-data pid 19 ()
+[1283] generic-storage checker: e2fsck 1.47.3 (8-Jul-2025)
+
+e2fsck 1.47.3 (8-Jul-2025)
+COMPAT: new path nr=4 err=2 a=0x0 b=0x0 c=0x0 path=/dev/brook-generic-data pid 19 ()
+COMPAT: new path nr=2 err=2 a=0x0 b=0x0 c=0x0 path=/proc/swaps pid 19 ()
+sys_ioctl: unhandled fd=4 cmd=0x80081272
+COMPAT: new ioctl nr=16 err=38 a=0x1 b=0x80081272 c=0x0 pid 19 ()
+sys_ioctl: unhandled fd=4 cmd=0x1260
+COMPAT: new ioctl nr=16 err=38 a=0x1 b=0x1260 c=0x0 pid 19 ()
+sys_ioctl: unhandled fd=4 cmd=0x80200204
+COMPAT: new ioctl nr=16 err=38 a=0x1 b=0x80200204 c=0x0 pid 19 ()
+COMPAT: new path nr=2 err=2 a=0x0 b=0x0 c=0x0 path=/sys/class/power_supply/AC/online pid 19 ()
+COMPAT: new path nr=2 err=2 a=0x0 b=0x0 c=0x0 path=/proc/apm pid 19 ()
+COMPAT: new path nr=2 err=2 a=0x0 b=0x0 c=0x0 path=/proc/acpi/ac_adapter pid 19 ()
+[1287] generic-storage checker: Pass 1: Checking 
+Pass 1: Checking [1287] generic-storage checker: inode
+inode[1287] generic-storage checker: s, 
+s, [1287] generic-storage checker: block
+block[1287] generic-storage checker: s, and sizes
+
+s, and sizes
+[26065] generic-storage checker: Pass 2: Checking 
+Pass 2: Checking [26065] generic-storage checker: directory
+directory[26065] generic-storage checker:  structure
+
+ structure
+[30588] generic-storage checker: Pass 3: Checking 
+Pass 3: Checking [30588] generic-storage checker: directory
+directory[30588] generic-storage checker:  connectivity
+
+ connectivity
+[30589] generic-storage checker: Pass 4: Checking reference counts
+
+Pass 4: Checking reference counts
+[30597] generic-storage checker: Pass 5: Checking 
+Pass 5: Checking [30597] generic-storage checker: group
+group[30597] generic-storage checker:  summary information
+
+ summary information
+[30641] generic-storage checker: BRKDESKTOP: 213187/362880 files (0.1% non-contiguous), 1142670/2047995 blocks
+
+BRKDESKTOP: 213187/362880 files (0.1% non-contiguous), 1142670/2047995 blocks
+[30642] generic-storage: checker completion code=1 status=0 closed=1
+ext2: drive 1 → 'ahci0p2'
+ext2: ahci0p2 — 2047995 blocks, 362880 inodes, 4096 block size, 63 groups
+ext2: pdrv 1 page-cache namespace 1 (writable files uncached)
+ext2: ahci0p2 — 2047995 blocks, 362880 inodes, 4096 block size, 63 groups
+ext2: pdrv 1 page-cache namespace 2 (writable files uncached)
+[30666] generic-storage: checked /nix ready writable; home bound
+ELF HASH: /nix/boot/BRKPAIR.ELF size=448128 hash=0xb25a89bb40fb7138 entry=0x401fee
+DEBUG_TCP: spawned pid=29
+DEBUG_TCP: listening on port 1234
+COMPOSITOR: backbuffer 8100 KB at 0xffffc00002b94000
+COMPOSITOR: initialised, 1920x1080 stride=1920
+COMPOSITOR: thread created pid=30
+[30724] generic-startup: compositor framebuffer adopted after checked /nix
+COMPOSITOR: thread started (1920x1080, 0 processes)
+[30724] generic-startup: loading full xHCI from the verified diagnostic INITRD
+module: loading '/drivers/XHCIDIAG.MOD' (744152 bytes)
+xhci: initializing USB 3.0 host controller driver
+xhci: c0 controller 1b36:000d at PCI 00:02.0
+xhci: version 1.00, capLen=64
+xhci: maxSlots=64 maxPorts=8 maxIntrs=16 ctx=32B scratchpad=0
+xhci: pci before-handoff cmd=0x7 status=0x10 caps_valid=1 pm_present=0 pmcsr=0x0
+xhci: c0 firmware handoff complete legacy=0x0
+xhci: pci after-handoff cmd=0x7 status=0x10 caps_valid=1 pm_present=0 pmcsr=0x0
+xhci: page=4096
+xhci: controller reset complete
+xhci: DCBAA at virt=0xffff8000020c6000 phys=0x20c6000 (slots=64)
+xhci: command ring at phys=0x20c7000 (256 TRBs)
+xhci: event ring at phys=0x20c8000 (256 TRBs)
+xhci: controller started (R/S=1)
+xhci: c0 protocol USB2 ports 5-8
+xhci: c0 protocol USB3 ports 1-4
+xhci: c0 scanning 8 root ports (1b36:000d)
+xhci: c0 port 1 before power PORTSC=0x000202a0 major=3
+xhci: c0 port 2 before power PORTSC=0x000202a0 major=3
+xhci: c0 port 3 before power PORTSC=0x000202a0 major=3
+xhci: c0 port 4 before power PORTSC=0x000202a0 major=3
+xhci: c0 port 5 before power PORTSC=0x00020ee1 major=2
+xhci: c0 port 6 before power PORTSC=0x000202a0 major=2
+xhci: c0 port 7 before power PORTSC=0x000202a0 major=2
+xhci: c0 port 8 before power PORTSC=0x000202a0 major=2
+xhci: c0 port 5 after reset PORTSC=0x00000e03
+xhci: slot 1 enabled
+xhci: addressing slot 1 root=5 route=0x00000 depth=0 speed=HS tt=0/0
+xhci: device addressed on slot 1
+xhci: device descriptor: USB 2.00 class=0/0/0 vendor=0627 product=0001 configs=1 maxPkt0=64
+xhci: config descriptor: totalLen=34 numIfaces=1 cfgVal=1
+xhci:   interface 0 alt 0: class=3/1/2 endpoints=1
+xhci:   endpoint 0x81: type=3 IN maxPkt=4 interval=7
+xhci: device configured (cfg=1)
+xhci: c0 p5 HS 0627:0001 mouse (slot 1)
+BOOT_POINTER usb_enumerated kernel_tsc=106530357702 tick_ms=31057 kernel_ms=31256 controller=0 port=5 vid=1575 pid=1
+INPUT: registered 'usb_mouse' (3 total)
+xhci: USB mouse registered as input device
+xhci: HID report protocol set (interface 0)
+xhci: configuring interrupt EP 0x81 (DCI 3) mps=4 interval=6
+xhci: interrupt endpoint configured (DCI 3) ring=0x20cf000
+BOOT_POINTER usb_bound kernel_tsc=106530671166 tick_ms=31057 kernel_ms=31256 controller=0 port=5 vid=1575 pid=1
+BOOT_POINTER usb_queued kernel_tsc=106530670654 tick_ms=31057 kernel_ms=31256 controller=0 port=5 vid=1575 pid=1 slot=1 ep=129 requested=4 speed=3 tt_slot=0 tt_port=0 bInterval=7 esit_us=8000 boot_protocol=failed
+xhci: MSI-X cap at 0x90: 16 entries, BAR0+0x3000
+xhci: MSI-X configured — vector 49 → LAPIC 0
+xhci: interrupt-driven mode active (MSI-X=yes)
+xhci: driver initialized (1 of 1 controller, 1 device)
+xhci: DMA reserve 2048 pages at 20de000 for hot-plug enumeration
+module: 'xhci' v1.0.0 loaded OK at 0xffffffff90005000 (83 pages)
+[31118] generic-startup: installed machine ID ready for session D-Bus
+Executing /nix/boot/INIT.RC
+SHELL: executing script '/nix/boot/INIT.RC'
+WM: initialised
+WM: theme glass mode mixed accent blue
+audio: session volume 30 (default, no saved state)
+[31127] INFO/wm: launcher: layout restored
+WM: launcher initial generation=1 items=11
+WM: window manager mode enabled
+window manager: enabled
+vfb: none (auto-window suppressed for spawned procs)
+BOOT: 96% Desktop assets
+[31171] wallpaper: file not found or too small
+ELF HASH: /nix/boot/INTLWL.ELF size=376632 hash=0x730989d35449c311 entry=0x20d8c0
+BOOT: 100% Ready
+  → INTLWL.ELF_0 (pid 37)
+ELF HASH: /nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin/bash size=1217736 hash=0x63181415f34203f0 entry=0x228fb0
+  → bash_1 (pid 38)
+ELF HASH: /nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin/bash size=1217736 hash=0x63181415f34203f0 entry=0x228fb0
+  → bash_2 (pid 39)
+COMPOSITOR: overlay layer 8100 KB at 0xffffc00003fb2000
+ELF HASH: /nix/boot/CWSUP.ELF size=45808 hash=0xb5f562e42c6a9238 entry=0x4014d5
+  → CWSUP.ELF_3 (pid 40)
+SHELL: script '/nix/boot/INIT.RC' finished
+[31236] generic-startup: checked desktop script completed status=0
+CLEARWATER_SUPERVISOR_START pid=41
+sys_execve: envpAddr=0x7fffffffd310 envc=56 argc=1 path='/nix/boot/CWSHELL.ELF'
+BOOT_TIMING firmware_ms=969 src=tsc wait_ms=4003 loader_ms=450 kernel_ms=31509 total_ms=36931 tsc_khz=2904253 proto=5 ext=1
+BOOT_TIMING_DETAIL tsc_fw_ms=969 fpdt_fw_ms=na fpdt_reset_ms=na fpdt_ebs_ms=na flags=0x3 wait_cfg_ms=4000 wait_keys=0 last_key=0x00000000
+BOOT: desktop presented in 36923 ms
+BOOT_POINTER cursor kernel_tsc=107258873816 tick_ms=31308 kernel_ms=31507 trigger=first_frame route=compositor
+BOOT_POINTER desktop kernel_tsc=107263507459 tick_ms=31310 kernel_ms=31509 detail=0
+CLEARWATER_TRAY_STARTED pid=42
+CLEARWATER_SHELL_READY pid=41
+[waylandd] starting (Phase D — kernel-WM unified)
+[waylandd] output scale=120/120 legacy=1
+sys_bind: AF_UNIX fd=8 path='/run/user/1000/wayland-0'
+sys_listen: AF_UNIX fd=8 path='/run/user/1000/wayland-0'
+[waylandd] listening on WAYLAND_DISPLAY=wayland-0
+COMPAT: new path nr=257 err=2 a=0x0 b=0x0 c=0x0 path=/dev/dri/renderD129 pid 37 (INTLWL.ELF_0)
+[waylandd] dmabuf: no DRM node (No such file or directory) — GL windows will be software
+[waylandd] globals advertised
+COMPAT: new path nr=21 err=2 a=0x0 b=0x0 c=0x0 path=/dev/dri/renderD130 pid 37 (INTLWL.ELF_0)
+sys_socketpair: domain=1 type=0x80001 proto=0 sv=0x7fffffffce40
+sys_socketpair: fd[11,12] for pid 37
+sys_socketpair: domain=1 type=0x80001 proto=0 sv=0x7fffffffce48
+sys_socketpair: fd[13,14] for pid 37
+sys_socketpair: domain=1 type=0x80001 proto=0 sv=0x7fffffffce50
+sys_socketpair: fd[15,16] for pid 37
+sys_socketpair: domain=1 type=0x80001 proto=0 sv=0x7fffffffce58
+sys_socketpair: fd[17,18] for pid 37
+[PROFILE] fork t=31401ms parent_pid=37 child_pid=43
+[PROFILE] fork t=31402ms parent_pid=37 child_pid=44
+sys_execve: envpAddr=0x3102a0 envc=57 argc=15 path='/nix/profile/bin/Xwayland'
+sys_execve: envpAddr=0x3102a0 envc=60 argc=4 path='/nix/profile/bin/brook-xwm'
+WAYLANDD_XWAYLAND_FRAME_MIN_US 15000 source=default
+COMPAT: new ioctl nr=16 err=25 a=0x19 b=0x540f c=0x0 pid 38 (bash_1)
+COMPAT: new ioctl nr=16 err=25 a=0x1 b=0x802c542a c=0x0 pid 39 (bash_2)
+sys_execve: envpAddr=0x35e9f0 envc=58 argc=3 path='/nix/profile/bin/brook-run'
+sys_execve: shebang interp='/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin/bash' arg='' script='/nix/profile/bin/brook-run'
+sys_execve: envpAddr=0x35e9f0 envc=58 argc=4 path='/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin/bash'
+[PROFILE] fork t=31495ms parent_pid=38 child_pid=45
+sys_execve: envpAddr=0x353b70 envc=59 argc=4 path='/nix/profile/bin/chmod'
+[PROFILE] fork t=31542ms parent_pid=39 child_pid=46
+sys_execve: envpAddr=0x3539a0 envc=59 argc=4 path='/nix/profile/bin/chmod'
+ext2: CREATE file '/var/log/brook/previous.bin' [#1]
+lastlog: ready (/nix/var/log/brook) next_seq=2 previous=7376a315d1cbb977d092062dc6adcf5d seq=1
+COMPAT: new ioctl nr=16 err=25 a=0x19 b=0x5413 c=0x0 pid 39 (bash)
+SIGRETURN: pid 39 rip=0x101966a8 rax=0 (restart? rsp=0x7fffffffc2e0)
+SIGRETURN: pid 38 rip=0x101966a8 rax=0 (restart? rsp=0x7fffffffc240)
+sys_execve: envpAddr=0x357be0 envc=61 argc=4 path='/nix/profile/bin/brook-dbus'
+[PROFILE] fork t=31595ms parent_pid=39 child_pid=47
+sys_execve: envpAddr=0x35bf10 envc=63 argc=5 path='/nix/profile/bin/mkdir'
+xhci: c0 port 5 PORTSC 00000e03 -> 00000e03 (CCS=1 PED=1 PP=1 PLS=U0 chg=00000 dev=1 tries=0)
+SIGRETURN: pid 39 rip=0x101966a8 rax=0 (restart? rsp=0x7fffffffcc80)
+sys_execve: envpAddr=0x35bf10 envc=62 argc=2 path='/nix/profile/bin/brook-message'
+COMPAT: new path nr=257 err=2 a=0x0 b=0x0 c=0x0 path=/proc/sys/kernel/cap_last_cap pid 38 (brook-dbus)
+COMPAT: new prctl nr=157 err=22 a=0x0 b=0x17 c=0x0 pid 38 (brook-dbus)
+COMPAT: new prctl nr=157 err=22 a=0x0 b=0x2f c=0x0 pid 38 (brook-dbus)
+COMPAT: new path nr=257 err=2 a=0x0 b=0x0 c=0x0 path=/sys/module/apparmor/parameters/enabled pid 38 (brook-dbus)
+COMPAT: new path nr=257 err=2 a=0x0 b=0x0 c=0x0 path=/sys/module/apparmor/parameters/available pid 38 (brook-dbus)
+sys_bind: AF_UNIX fd=5 path='/tmp/brook-session-bus'
+sys_listen: AF_UNIX fd=5 path='/tmp/brook-session-bus'
+sys_socketpair: domain=1 type=0x80001 proto=0 sv=0x7fffffffd010
+sys_socketpair: fd[7,8] for pid 38
+sys_accept: AF_UNIX fd=5 -> newFd=9
+COMPAT: new sockopt nr=55 err=92 a=0x1 b=0x4d c=0xf pid 38 (brook-dbus)
+COMPAT: new sockopt nr=55 err=92 a=0x1 b=0x1f c=0xf pid 38 (brook-dbus)
+COMPAT: new sockopt nr=55 err=92 a=0x1 b=0x3b c=0xf pid 38 (brook-dbus)
+sys_bind: AF_UNIX fd=7 path=''
+sys_listen: AF_UNIX fd=7 path=''
+_XSERVTransmkdir: ERROR: euid != 0,directory /tmp/.X11-unix will not be created.
+sys_bind: AF_UNIX fd=8 path='/tmp/.X11-unix/X0'
+sys_listen: AF_UNIX fd=8 path='/tmp/.X11-unix/X0'
+COMPAT: new path nr=137 err=2 a=0x0 b=0x0 c=0x0 path=/sys/fs/selinux pid 39 (brook-message)
+COMPAT: new mmap nr=28 err=22 a=0x0 b=0x66 c=0x0 pid 39 (brook-message)
+sys_accept: AF_UNIX fd=8 -> newFd=12
+sys_accept: AF_UNIX fd=5 -> newFd=10
+[waylandd] wl_output bind v=2 id=7 client=0x3102a0 output=0
+[waylandd] KDE decoration manager default=server
+[waylandd] keymap: wrote 7851 bytes to memfd=14 via write(), verify=OK first4='xkb_'
+BOOT_POINTER seat_bound kernel_tsc=112956636587 tick_ms=33270 kernel_ms=33469 detail=0
+[waylandd] wl_output bind v=4 id=8 client=0x30bfb0 output=0
+[waylandd] wp_viewporter bind v=1 id=9
+COMPAT: new path nr=262 err=2 a=0x0 b=0x0 c=0x0 path=/sys/dev/char/0:0/device/drm pid 43 (Xwayland)
+linux_dmabuf_feedback.main_device: Failed to fetch DRM device
+linux_dmabuf_feedback.tranche_target_device: Failed to fetch DRM device
+No main linux-dmabuf device advertised by compositor
+EGL setup failed, disabling glamor
+Failed to initialize glamor, falling back to sw
+[PROFILE] fork t=34236ms parent_pid=43 child_pid=53
+sys_execve: envpAddr=0x7fffffffd278 envc=56 argc=3 path='/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin/sh'
+sys_execve: envpAddr=0x358bd0 envc=59 argc=13 path='/nix/store/z8pm0y728bm3wmw9k421jh0dl0crnkr4-xkbcomp-1.5.0/bin/xkbcomp'
+The XKEYBOARD keymap compiler (xkbcomp) reports:
+> Warning:          Multiple symbols for level 1/group 1 on key <FK23>
+>                   Using F23, ignoring XF86TouchpadOff
+> Warning:          Symbol map for key <FK23> redefined
+>                   Using last definition for conflicting fields
+> Warning:          Symbol map for key <FK24> redefined
+>                   Using last definition for conflicting fields
+Errors from xkbcomp are not fatal to the X server
+[waylandd] keymap: wrote 7851 bytes to memfd=16 via write(), verify=OK first4='xkb_'
+[PROFILE] fork t=34337ms parent_pid=43 child_pid=54
+sys_execve: envpAddr=0x7fffffffd278 envc=56 argc=3 path='/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin/sh'
+sys_execve: envpAddr=0x358bd0 envc=59 argc=13 path='/nix/store/z8pm0y728bm3wmw9k421jh0dl0crnkr4-xkbcomp-1.5.0/bin/xkbcomp'
+xhci: c0 port 6 PORTSC 000002a0 -> 00020ee1 (CCS=1 PED=0 PP=1 PLS=Polling chg=00001 dev=0 tries=0)
+xhci: c0 port 6 after reset PORTSC=0x00000e03
+xhci: slot 2 enabled
+xhci: addressing slot 2 root=6 route=0x00000 depth=0 speed=HS tt=0/0
+xhci: device addressed on slot 2
+xhci: device descriptor: USB 2.00 class=0/0/0 vendor=0627 product=0001 configs=1 maxPkt0=64
+xhci: config descriptor: totalLen=34 numIfaces=1 cfgVal=1
+xhci:   interface 0 alt 0: class=3/1/2 endpoints=1
+xhci:   endpoint 0x81: type=3 IN maxPkt=4 interval=7
+xhci: device configured (cfg=1)
+xhci: c0 p6 HS 0627:0001 mouse (slot 2)
+BOOT_POINTER usb_enumerated kernel_tsc=116889992456 tick_ms=34625 kernel_ms=34823 controller=0 port=6 vid=1575 pid=1
+xhci: HID report protocol set (interface 0)
+xhci: configuring interrupt EP 0x81 (DCI 3) mps=4 interval=6
+xhci: interrupt endpoint configured (DCI 3) ring=0x30cc000
+BOOT_POINTER usb_bound kernel_tsc=116890301256 tick_ms=34625 kernel_ms=34823 controller=0 port=6 vid=1575 pid=1
+BOOT_POINTER usb_queued kernel_tsc=116890300588 tick_ms=34625 kernel_ms=34823 controller=0 port=6 vid=1575 pid=1 slot=2 ep=129 requested=4 speed=3 tt_slot=0 tt_port=0 bInterval=7 esit_us=8000 boot_protocol=failed
+xhci: c0 port 6 PORTSC 00000e03 -> 00000e03 (CCS=1 PED=1 PP=1 PLS=U0 chg=00000 dev=2 tries=0)
+KBD: ctrl+scancode=0x38 e0=0
+KBD: ctrl+scancode=0xe0 e0=0
+KBD: ctrl+scancode=0x53 e0=1
+KBD: ctrl+scancode=0xe0 e0=0
+KBD: ctrl+scancode=0xd3 e0=1
+KBD: ctrl+scancode=0xb8 e0=0
+WM: launcher published generation=2 items=11
+KBD: ctrl+scancode=0x9d e0=0
+WM: launcher shutdown confirmed
+[50841] shutdown: request dddddddddddddddd0000000000000001 shutdown from power_menu; apps close on request only (no automatic force close)
+[60862] shutdown: no window for 10 s; SIGTERM to  pid 28
+shutdown: windowless  pid=28 signal=15
+shutdown: service CWSHELL.ELF pid=41 signal=15
+shutdown: service brook-message_t_t_t pid=39 signal=15
+shutdown: service INTLWL.ELF_0 pid=37 signal=15
+shutdown: service brook-dbus pid=38 signal=15
+shutdown: service CWSUP.ELF_3 pid=40 signal=15
+shutdown: service CWSHELL.ELF_child pid=42 signal=15
+shutdown: service Xwayland pid=43 signal=15
+shutdown: service brook-xwm pid=44 signal=15
+[waylandd] XWM pid 44 exited status=0xf
+[waylandd] owned Xwayland generation retired: helper stream hangup (line 477, errno 4)
+[waylandd] client 0x30bfb0 destroyed
+[waylandd] Xwayland's Wayland connection closed
+[waylandd] shutting down (commits=0)
+[waylandd] PASS
+shutdown: request=dddddddddddddddd0000000000000001 phase=cleanup result=0
+shutdown: request=dddddddddddddddd0000000000000001 phase=syncing result=0
+shutdown: final sync vfs=0
+shutdown: final sync ahci-direct=0
+shutdown: final sync writable-desktop=0
+shutdown: final sync generic checked data=0
+shutdown: request=dddddddddddddddd0000000000000001 phase=ready result=0
+shutdown: request=dddddddddddddddd0000000000000001 phase=committing result=0
+power: quiesce 1/1 at 0xffffffff9000c210
+power: quiesce 1/1 done in 1 ms
+power: 1 quiesce hook ran before power-off

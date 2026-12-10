@@ -1,0 +1,14 @@
+mouse generic= True
+mouse generic= False
+input generic= True
+input generic= False
+lastlog generic= True
+lastlog generic= False
+ksymtab generic= True
+ksymtab generic= False
+kernel generic= True
+kernel generic= False
+generic_startup generic= True
+generic_startup generic= False
+xhci generic= True
+xhci_bootstrap generic= True

@@ -1,0 +1,48 @@
+error: /data/Programming/Codex/Brook/build/int30s/.git/objects: ignoring alternate object stores, nesting too deep
+error: /data/Programming/Codex/Brook/build/int30s/.git/objects: ignoring alternate object stores, nesting too deep
+-- Configuring done (0.0s)
+-- Generating done (0.1s)
+-- Build files have been written to: /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel
+[1/4] cd /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel && /nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3 /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../../scripts/write_build_info.py /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../.. /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/build_info_generated.cpp
+[2/4] Checking module import/export symbol consistency
+check-module-symbols: all module imports resolve (17 modules, 169 kernel exports)
+[3/4] Building CXX object CMakeFiles/kernel.dir/build_info_generated.cpp.obj
+[4/4] Linking CXX executable BROOK.elf; Generating kernel symbol address table (rebuild to link it in)
+gen_ksym_table: 6234 function symbols written to /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/ksym_addr_table.cpp.tmp
+[1/4] cd /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel && /nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3 /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../../scripts/write_build_info.py /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../.. /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/build_info_generated.cpp
+[2/2] Checking module import/export symbol consistency
+check-module-symbols: all module imports resolve (17 modules, 169 kernel exports)
+check-module-symbols: all module imports resolve (5 modules, 169 kernel exports)
+ffffffff80068e6c T DellXhciRecordHandoff
+ffffffff80068e60 T DellXhciSkipLegacyHandoff
+{
+  "scope": "unsigned Dell input diagnostic input (single normal arm), no boot proof",
+  "kernel_source": "d2cebb483642a57624eb42fa9f7d19a97470a06c",
+  "installer_source": "fec8481ccf66af92b37ca3a6573196595238a11b",
+  "kernel_bytes": 6982592,
+  "kernel_sha256": "d7ade81de232644f7543e281eca23945cc34d6cd6de5c33166738642f49b74dd",
+  "normal_initrd_sha256": "326f341b0a49dbedb0ac6c48ff3ba23d5775de98cdb1db0d7d551cadd72eef60",
+  "profile": "dell-diagnostic",
+  "fat_members_added_to_reference": [
+    "DRIVERS/XHCIDIAG.MOD",
+    "ETC/USB-HOTPLUG"
+  ],
+  "reference_initrd_sha256": "91d5b368a73063410fadae33bf33e7928c9e85aef55c932506ecec9048d44e8c",
+  "modules": {
+    "ps2_kbd.mod": "b983d42756d665eb8d82e31d2c263682823031413eaf9d1c86db0b00706e007f",
+    "ps2_mouse.mod": "70649d8f59d47c89801dbedd5fb9b32c890d1a4a063d9e1e2719e0ee2c473deb",
+    "sched_eevdf.mod": "b6e18396e3c2d0f5d1a0c25f1d8a7ef92d14884f9df48ac543278a2fbfcfd955",
+    "xhci.mod": "5bf6bffbdb3368137ffdd5ccdbea61acbe8b36ac433f497ce918aa877dc1bbc1",
+    "xhci_bootstrap.mod": "778a4a82b41fedbc408031448a8133ce734d9fcd8872089eaaa19463cef26636"
+  }
+}
+BROOK.elf: OK
+MODULES.json: OK
+modules/ps2_kbd.mod: OK
+modules/ps2_mouse.mod: OK
+modules/sched_eevdf.mod: OK
+modules/xhci_bootstrap.mod: OK
+modules/xhci.mod: OK
+normal/INITRD.IMG: OK
+normal/RECEIPT.json: OK
+Matched unsigned diagnostic inputs only: /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/unsigned-dell-input-diagnostics-d2cebb48
