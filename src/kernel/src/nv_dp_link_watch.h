@@ -77,7 +77,6 @@ struct DpReadmission {
     static constexpr uint64_t SampleMs = 2000;
     static constexpr uint64_t RetryMs = 10000;
     uint64_t nextSample = 0, nextAttempt = 0, nextLog = 0;
-    bool sawAbsent = false;
 
     bool Sample(uint64_t now, bool event)
     {
@@ -87,12 +86,7 @@ struct DpReadmission {
     }
     bool Try(uint64_t now, bool hpd)
     {
-        if (!hpd) {
-            sawAbsent = true;
-            return false;
-        }
-        if (!sawAbsent && now < nextAttempt) return false;
-        sawAbsent = false;
+        if (!hpd || now < nextAttempt) return false;
         nextAttempt = now + RetryMs;
         return true;
     }
@@ -100,6 +94,48 @@ struct DpReadmission {
     {
         if (now < nextLog) return false;
         nextLog = now + RetryMs;
+        return true;
+    }
+};
+
+struct DpRecoveryTrace {
+    static constexpr unsigned MaxRequests = 12, MaxFramesPerHead = 4;
+    bool enabled = false;
+    unsigned generation = 0, requests = 0;
+    struct Head {
+        uint64_t minFlip = 0, nextRequest = 0;
+        unsigned frames = 0;
+        bool waiting = false;
+    } heads[2]{};
+
+    void Enable(bool on)
+    {
+        if (on && !enabled) {
+            ++generation;
+            requests = 0;
+            for (auto& head : heads) head = {};
+        }
+        enabled = on;
+    }
+    unsigned Request(unsigned head, uint64_t now)
+    {
+        if (!enabled || head >= 2 || requests >= MaxRequests || now < heads[head].nextRequest) return 0;
+        heads[head].nextRequest = now + 250;
+        return ++requests;
+    }
+    void AwaitFrame(unsigned head, uint64_t flip)
+    {
+        if (!enabled || head >= 2 || heads[head].frames >= MaxFramesPerHead) return;
+        heads[head].minFlip = flip;
+        heads[head].waiting = true;
+    }
+    bool FreshFrame(unsigned head, uint64_t flip, bool ready)
+    {
+        if (!enabled || head >= 2 || !ready) return false;
+        auto& frame = heads[head];
+        if (!frame.waiting || flip <= frame.minFlip) return false;
+        frame.waiting = false;
+        ++frame.frames;
         return true;
     }
 };

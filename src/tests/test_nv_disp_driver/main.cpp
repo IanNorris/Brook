@@ -392,12 +392,22 @@ static void TestKvmReadmission(){
     assert(primary.Sample(minutesAway,true) && primary.Try(minutesAway,true));
     assert(!g.d->Head0Intact());
     assert(!primary.Try(minutesAway+1,true));
+    assert(!primary.Try(minutesAway+2,false) && !primary.Try(minutesAway+3,true));
     g.c.R(raster)=savedRaster;
     assert(primary.Sample(minutesAway+DpReadmission::RetryMs,false) &&
            primary.Try(minutesAway+DpReadmission::RetryMs,true));
     assert(g.d->Head0Intact() && g.d->Up0());
-    g.Flip(0,1);
+    static DpRecoveryTrace trace;
+    trace.Enable(true);
+    trace.AwaitFrame(0,g.d->f[0].flipLogN);
+    g.d->onRetire=[](uint32_t head,uint64_t flip){(void)trace.FreshFrame(head,flip,true);};
     g.Flip(1,1);
+    assert(!trace.heads[0].frames && !trace.heads[1].frames);
+    g.Flip(0,2);
+    assert(trace.heads[0].frames==1 && !trace.heads[1].frames);
+    trace.AwaitFrame(1,g.d->f[1].flipLogN);
+    g.Flip(1,1);
+    assert(trace.heads[0].frames==1 && trace.heads[1].frames==1);
     assert(g.d->Live(0) && g.d->Live(1) && g.d->f[0].flipLogN && g.d->f[1].flipLogN);
 }
 // Pacing: at most one completed flip per scanned frame; completions record the scanline.

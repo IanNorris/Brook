@@ -5218,7 +5218,8 @@ void NvGspSetSecondHook(void (*hook)()) { __atomic_store_n(&g_secondHook, hook, 
 
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
-                          const nvdisp::DpRmStream& stream, nvdisp::DpRmResult& result, const char*& stage)
+                          const nvdisp::DpRmStream& stream, nvdisp::DpRmResult& result, const char*& stage,
+                          const nvdisp::DpRmTraceObserver* trace)
 {
     result = {};
     stage = "invalid link";
@@ -5240,25 +5241,67 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                 kRmStatusTransport | uint32_t(api.q);
             return result.controlOk;
         };
+        const auto sample = [&](const char* phase, const DpRmCtrl* packet = nullptr, bool after = false) {
+            if (!trace) return;
+            DpRmTraceSample row{phase};
+            if (packet) {
+                row.training = true;
+                row.wantedCommand = result.trainCommand;
+                row.wantedData = result.trainData;
+                row.command = packet->command;
+                row.data = packet->data;
+                row.error = packet->error;
+                row.retryMs = packet->retryMs;
+                row.status = after ? result.status : 0;
+                row.controlOk = after && result.controlOk;
+            }
+            // Keep the extra GET_ACTIVE controls out of the recovery result
+            // and its time budget. Both share the existing nv-aux ownership.
+            const uint64_t begin = NowUs(), oldDeadline = g_rm->wait_deadline_us;
+            if (after) trace->capture(trace->context);
+            g_rm->wait_deadline_us = NowUs() + 15000;
+            for (unsigned index = 0; index < 2; ++index) {
+                if (NowUs() >= g_rm->wait_deadline_us) break;
+                DpRmActive state{0, index, 0, 0};
+                if (api.Control(client, kDpDisplayObject, kRmGetActive, &state, sizeof(state))) {
+                    row.activeOk |= 1u << index;
+                    row.ids[index] = state.displayId;
+                }
+            }
+            if (!after) trace->capture(trace->context);
+            trace->sample(trace->context, row);
+            g_rm->wait_deadline_us = oldDeadline + (NowUs() - begin);
+        };
         stage = "active display";
         DpRmActive active{0, head, 0, 0};
         const bool gotActive = control(kRmGetActive, &active, sizeof(active));
         result.displayId = active.displayId;
-        if (!gotActive || !active.displayId || (active.displayId & (active.displayId - 1)))
+        if (!gotActive || !active.displayId || (active.displayId & (active.displayId - 1))) {
+            sample("no-active");
             return false;
+        }
         DpRmOutput out{};
         out.displayId = active.displayId;
         stage = "SOR validation";
         if (!control(kRmGetOutput, &out, sizeof(out)) ||
-            !DpRmRouteMatches(active, out, sor, link)) return false;
+            !DpRmRouteMatches(active, out, sor, link)) {
+            sample("route-refused");
+            return false;
+        }
         auto train = DpRmTrainSink(active.displayId, rate, lanes, cap2, cap3);
         // Keep the sink training's framing consistent with the committed stream.
         if (!stream.enhancedFraming) train.command &= ~(1u << 7);
         result.trainCommand = train.command;
         result.trainData = train.data;
-        const bool ok = DpRmRestoreLink(control, train, stream, stage);
+        const auto tracedControl = [&](uint32_t cmd, void* params, uint32_t bytes) {
+            if (cmd == kRmDpCtrl) sample("before", &train);
+            const bool ok = control(cmd, params, bytes);
+            if (cmd == kRmDpCtrl && head == 0) sample("after", &train, true);
+            return ok;
+        };
+        const bool ok = DpRmRestoreLink(tracedControl, train, stream, stage);
         result.trainError = train.error;
-        if (!ok && (api.status == 0x03 || api.status == 0x17)) result.retryMs = train.retryMs;
+        if (!ok && (result.status == 0x03 || result.status == 0x17)) result.retryMs = train.retryMs;
         return ok;
     });
 }

@@ -65,6 +65,42 @@ struct SlowAux {
     }
 };
 
+static void TestRecoveryTrace()
+{
+    DpRecoveryTrace trace;
+    CHECK(!trace.Request(0, 100) && !trace.FreshFrame(0, 10, true));
+    trace.Enable(true);
+    CHECK(trace.generation == 1 && trace.Request(0, 100) == 1);
+    CHECK(trace.Request(1, 100) == 2);
+    CHECK(!trace.Request(0, 101));
+    CHECK(trace.Request(0, 350) == 3);
+    trace.AwaitFrame(0, 100);
+    CHECK(!trace.FreshFrame(1, 101, true));  // the active sibling did not rejoin
+    CHECK(!trace.FreshFrame(0, 100, true));  // old front
+    CHECK(!trace.FreshFrame(0, 101, false)); // a paused output may retire an old arm
+    CHECK(trace.FreshFrame(0, 102, true) && !trace.FreshFrame(0, 103, true));
+    trace.AwaitFrame(1, 50);
+    CHECK(trace.FreshFrame(1, 51, true));
+    CHECK(trace.heads[0].frames == 1 && trace.heads[1].frames == 1);
+    for (unsigned i = 3; i < DpRecoveryTrace::MaxRequests; ++i)
+        CHECK(trace.Request(i % 2, i * 500) == i + 1);
+    CHECK(!trace.Request(0, 60000));
+    for (unsigned i = 1; i < DpRecoveryTrace::MaxFramesPerHead; ++i) {
+        trace.AwaitFrame(0, 1000 + i);
+        CHECK(trace.FreshFrame(0, 1001 + i, true));
+    }
+    trace.AwaitFrame(0, 2000);
+    CHECK(!trace.FreshFrame(0, 2001, true));
+    trace.Enable(false);
+    trace.AwaitFrame(1, 2000);
+    CHECK(!trace.Request(1, 70000) && !trace.FreshFrame(1, 2001, true));
+    trace.Enable(true);
+    CHECK(trace.generation == 2 && trace.Request(1, 70000) == 1 &&
+          !trace.heads[0].frames && !trace.heads[1].frames);
+    trace.Enable(true);
+    CHECK(trace.requests == 1); // repeating on does not refill a running trace
+}
+
 static void TestEdid()
 {
     SlowAux slow(1);
@@ -93,6 +129,7 @@ static void TestEdid()
 
 int main()
 {
+    TestRecoveryTrace();
     const uint8_t down[6]{}, one[6]{0x07, 0, 1}, two[6]{0x77, 0, 1}, four[6]{0x77, 0x77, 1};
     const uint8_t noAlign[6]{0x77, 0x77, 0}, noSymbol[6]{0x77, 0x37, 1};
     CHECK(!DpLinkTrained(down, 4) && DpLinkTrained(one, 1));

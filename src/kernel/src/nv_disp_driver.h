@@ -169,7 +169,10 @@ template<typename B> struct NvDisplayDriver{
             const bool paused=pausedHeads&(1u<<o);
             if(paused)f[o].DropQueuedPresent();
             else f[o].TickVblank();
+            const auto retire = onRetire;
+            const uint64_t before = retire ? f[o].flipLogN : 0;
             if(f[o].Poll(paused)==FlipState::Failed)OnFailure(o);
+            else if(retire && f[o].flipLogN!=before)retire(o,f[o].flipLogN);
             if(f[o].latchGraces!=loggedLatchGraces[o]&&loggedLatchGraces[o]<4){
                 loggedLatchGraces[o]=f[o].latchGraces;
                 Line l;l.raw("{\"nv_driver\":\"flip-latch-grace\",\"output\":");l.dec(o);
@@ -192,6 +195,7 @@ template<typename B> struct NvDisplayDriver{
                b->rd(RegArm(kChidCore,c57d::SorSetControl(g.sor)))==g.sorCtl&&(b->rd(RegArm(kChidCore,c57d::WindowSetControl(0)))&0xf)==0;}
     // Failure diagnostics hook (live: nv_disp_live.cpp NvDispSnapLocked, BAR1 vs PRAMIN ring check).
     void (*onFailDiag)(uint32_t o)=nullptr;
+    void (*onRetire)(uint32_t o,uint64_t flip)=nullptr;
     // Three lines: the kernel log keeps 160 characters of a line (27 Nov records ended at arm_notifier).
     void Rekicks(){for(uint32_t o=0;o<kDriverOutputs;++o){Line l;l.raw("{\"nv_driver\":\"rekicks\",\"output\":");l.dec(o);
         l.raw(",\"kickmode\":");l.dec(f[o].kickMode);l.raw(",\"rekicks\":");l.dec(f[o].rekicks);l.raw(",\"ok\":");l.dec(f[o].rekickOk);

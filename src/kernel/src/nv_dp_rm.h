@@ -17,6 +17,19 @@ struct DpRmResult {
     uint32_t trainCommand = 0, trainData = 0;
     bool controlOk = false;
 };
+struct DpRmTraceSample {
+    const char* phase;
+    uint32_t ids[2]{};
+    uint32_t activeOk = 0;
+    uint32_t wantedCommand = 0, wantedData = 0;
+    uint32_t command = 0, data = 0, error = 0, retryMs = 0, status = 0;
+    bool training = false, controlOk = false;
+};
+struct DpRmTraceObserver {
+    void (*capture)(void*);
+    void (*sample)(void*, const DpRmTraceSample&);
+    void* context;
+};
 struct DpRmActive { uint32_t subdevice, head, flags, displayId; };
 struct DpRmOutput {
     uint32_t subdevice, displayId, index, type, protocol;
