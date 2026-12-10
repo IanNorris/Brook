@@ -79,6 +79,8 @@ public:
                                   !eatEnterRelease_ && !eatEscapeRelease_; }
     RtxPairingStage Stage() const { return stage_; }
     bool Shown() const { return shown_; }
+    bool CountdownPresentPending() const { return OverlayAttached() && !hiding_ && countdownHeads_; }
+    void CountdownPresented(uint32_t heads) { countdownHeads_ &= ~heads; }
     // Diagnostics: protected-panel keys that did nothing because the prompt
     // was not yet proven shown, or was not readable on the front then.
     uint32_t KeysUnshown() const { return keysUnshown_; }
@@ -123,9 +125,11 @@ private:
     uint32_t layoutHeads_=0, heads_=0, primary_=0;
     bool shown_=false, hiding_=false, attachFailed_=false;
     bool eatEnterRelease_=false, eatEscapeRelease_=false;
+    bool eatSuperRelease_[2]{};
     uint32_t keysUnshown_=0, keysOffPrompt_=0;
     RtxPairingStage stage_=RtxPairingStage::Inert;
     uint64_t privacy_=0, nextRefresh_=0;
+    uint32_t countdownHeads_=0;
     bool awaitingCode_=false, swapping_=false, opened_=false, sealed_=false;
 
     // ---- Renderer-loss recovery (WP2). Appended block; see rtx_pairing_desktop.cpp. ----

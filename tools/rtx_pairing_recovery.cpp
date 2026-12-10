@@ -8,7 +8,7 @@
 namespace brook::debug_pairing {
 namespace {
 constexpr char Magic[]="BRKRTPN1";
-constexpr size_t Generation=8, Phase=16, Payload=24, Checksum=232;
+constexpr size_t Generation=8, Phase=16, Retention=17, Payload=24, Checksum=232;
 constexpr uint64_t ConsentMs=10000;
 static_assert(Payload+StoreStateBytes==Checksum && Checksum+4==RtxRecoveryBytes);
 
@@ -25,11 +25,12 @@ struct State {
 bool ValidImage(const RtxRecoveryImage& bytes)
 {
     if(!wire::EqualAscii(bytes,Magic,8) || !BrookUpdateGet64(bytes+Generation) ||
-       wire::Nonzero(bytes+Phase+1,Payload-Phase-1) ||
+       bytes[Retention]>uint8_t(RtxPairingRetention::Persistent) ||
+       wire::Nonzero(bytes+Retention+1,Payload-Retention-1) ||
        BrookUpdateGet32(bytes+Checksum)!=BrookUpdateCrc(bytes,Checksum))return false;
     const auto phase=static_cast<RtxRecoveryPhase>(bytes[Phase]);
     return phase==RtxRecoveryPhase::Pending || phase==RtxRecoveryPhase::Confirmed ||
-           phase==RtxRecoveryPhase::Revoked;
+           (phase==RtxRecoveryPhase::Revoked && !bytes[Retention]);
 }
 
 void SealImage(RtxRecoveryImage& bytes,RtxRecoveryPhase phase,uint64_t generation)
@@ -58,7 +59,7 @@ bool RtxPendingIdentity::Valid() const
 
 bool RtxPendingIdentity::operator==(const RtxPendingIdentity& other) const
 {
-    if(generation!=other.generation || count!=other.count ||
+    if(generation!=other.generation || count!=other.count || retention!=other.retention ||
        !BrookUpdateEqual(device,other.device,sizeof(device)) ||
        !BrookUpdateEqual(digest,other.digest,sizeof(digest)))return false;
     for(unsigned i=0;i<StoreOperators;++i)
@@ -91,6 +92,9 @@ RtxRecoveryState InspectRtxRecovery(PolicyRead read,const RtxRecoveryImage& imag
         return RtxRecoveryState::Invalid;
     identity.generation=BrookUpdateGet64(image+Generation);
     identity.count=state.record.count;
+    identity.retention=static_cast<RtxPairingRetention>(image[Retention]);
+    if(identity.retention==RtxPairingRetention::Persistent && identity.count!=1)
+        return RtxRecoveryState::Invalid;
     uint8_t secret[64]{}, publicKey[32]{};
     ED25519_keypair_from_seed(publicKey,secret,state.record.deviceSeed);
     OPENSSL_cleanse(secret,sizeof(secret));
@@ -98,9 +102,9 @@ RtxRecoveryState InspectRtxRecovery(PolicyRead read,const RtxRecoveryImage& imag
     for(unsigned i=0;i<identity.count;++i)
         SHA256(state.record.operatorKey[i],32,identity.operators[i]);
     SHA256(image,sizeof(image),identity.digest);
-    // A complete Confirmed file can survive a failed final flush/readback.
-    // No independent clean-shutdown plus confirmation evidence exists yet.
-    return RtxRecoveryState::Dormant;
+    return identity.retention==RtxPairingRetention::Persistent &&
+        image[Phase]==uint8_t(RtxRecoveryPhase::Confirmed) ?
+        RtxRecoveryState::Persistent : RtxRecoveryState::Dormant;
 }
 
 RtxRecoveryState ReadRtxRecovery(int directory,RtxPendingIdentity& identity,uid_t owner,gid_t group)
@@ -109,9 +113,11 @@ RtxRecoveryState ReadRtxRecovery(int directory,RtxPendingIdentity& identity,uid_
     return InspectRtxRecovery(ReadRtxRecoveryImage(directory,image.bytes,owner,group),image.bytes,identity);
 }
 
-int WriteRtxPending(int directory,const StoreState& state,uid_t owner,gid_t group)
+int WriteRtxPending(int directory,const StoreState& state,uid_t owner,gid_t group,
+                    RtxPairingRetention retention)
 {
-    if(!state.enabled || !state.count)return -EINVAL;
+    if(!state.enabled || !state.count || retention>RtxPairingRetention::Persistent ||
+       (retention==RtxPairingRetention::Persistent && state.count!=1))return -EINVAL;
     State pending;
     if(!EncodeStoreState(pending.bytes,state))return -EINVAL;
 
@@ -132,6 +138,7 @@ int WriteRtxPending(int directory,const StoreState& state,uid_t owner,gid_t grou
     OPENSSL_cleanse(&legacy,sizeof(legacy));
     if(legacyRead!=PolicyRead::Missing)return -EEXIST;
     __builtin_memcpy(recovery.bytes+Payload,pending.bytes,sizeof(pending.bytes));
+    recovery.bytes[Retention]=uint8_t(retention);
     SealImage(recovery.bytes,RtxRecoveryPhase::Pending,generation);
     return WriteRtxRecoveryImage(directory,recovery.bytes,owner,group);
 }
@@ -152,7 +159,23 @@ RtxRecoveryResult ConfirmRtxRecovery(int directory,const RtxPendingIdentity& exp
     SealImage(image.bytes,RtxRecoveryPhase::Confirmed,expected.generation+1);
     if(WriteRtxRecoveryImage(directory,image.bytes,owner,group)!=0)return RtxRecoveryResult::Uncertain;
     record=state.record;
-    return RtxRecoveryResult::ConfirmedDormant;
+    return expected.retention==RtxPairingRetention::Persistent ? RtxRecoveryResult::Committed :
+                                                                RtxRecoveryResult::ConfirmedDormant;
+}
+
+bool ReadRtxPersistent(int directory,const RtxPendingIdentity& expected,StoreState& record,
+                       uid_t owner,gid_t group)
+{
+    record={};
+    Image image;
+    RtxPendingIdentity current;
+    if(InspectRtxRecovery(ReadRtxRecoveryImage(directory,image.bytes,owner,group),image.bytes,current)!=
+           RtxRecoveryState::Persistent || !(current==expected))return false;
+    State state;
+    __builtin_memcpy(state.bytes,image.bytes+Payload,sizeof(state.bytes));
+    if(!DecodeStoreState(state.bytes,state.record))return false;
+    record=state.record;
+    return true;
 }
 
 int RevokeRtxRecovery(int directory,uid_t owner,gid_t group)
@@ -211,7 +234,10 @@ RtxRecoveryResult RtxRecoveryConsent::Apply(const RtxRecoveryReceipt& receipt,co
     if(ready<now || ready>=expires_)return RtxRecoveryResult::Refused;
 
     const bool revoke=action_==RtxRecoveryAction::Revoke;
-    if(revoke)OPENSSL_cleanse(image.bytes+Payload,StoreStateBytes);
+    if(revoke) {
+        image.bytes[Retention]=0;
+        OPENSSL_cleanse(image.bytes+Payload,StoreStateBytes);
+    }
     SealImage(image.bytes,revoke?RtxRecoveryPhase::Revoked:RtxRecoveryPhase::Confirmed,
               identity_.generation+1);
     if(backing.replace(backing.context,image.bytes)!=0 || !(backing.current(backing.context)==scope_)) {

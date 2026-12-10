@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "../../shared/brook_debug_pairing_ui.h"
 
 namespace brook {
 
@@ -32,7 +33,9 @@ struct DebugBridgeV3PairedOwner {
 bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out);
 // Installs a nonempty enabled policy only when no paired policy is present,
 // no paired command is in flight and the owner is still exact.
-bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState&, const DebugBridgeV3PairedOwner&);
+bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState&, const DebugBridgeV3PairedOwner&,
+                                      bool persistent=false);
+bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out);
 void DebugBridgeV3RevokeLocalPairing();
 bool DebugBridgeV3LocalCommandsDrained();
 bool DebugBridgeV3PairedPolicyActive();

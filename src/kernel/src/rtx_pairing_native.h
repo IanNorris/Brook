@@ -19,14 +19,15 @@ public:
     bool Input(RtxPairingController& controller,const InputEvent& event,bool localSeat,
                ReadVisible read,void* context,
                uint32_t head,int32_t x,int32_t y,uint64_t now);
+    void ObserveUnshown(const InputEvent& event,bool localSeat);
     void Reset();
 
 private:
-    enum class Enter { UnknownOrHeld, Up, Armed };
+    enum class Enter { UnknownOrHeld, Up, ArmedSession, ArmedPersistent };
     nvdisp::PairingCleanRaster expected_{};
     NvCeRect confirm_{}, decline_{};
-    uint64_t prompt_=0, sequence_=0, lastPresentedGeneration_=0;
-    Enter enter_=Enter::UnknownOrHeld;
+    uint64_t prompt_=0, sequence_=0, enterSequence_=0, lastPresentedGeneration_=0;
+    Enter enter_=Enter::Up;
 };
 #endif
 } // namespace brook

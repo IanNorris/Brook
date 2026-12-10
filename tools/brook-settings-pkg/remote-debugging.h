@@ -30,7 +30,8 @@ static void remote_pairing_request(struct RemoteDebuggingPage *page, unsigned ac
         .operator_index = index, .generation = page->current.generation
     };
     if (remote_pairing_kernel(BROOK_DEBUG_PAIRING_OPEN,&request,sizeof(request)) == 0)
-        gtk_label_set_text(GTK_LABEL(page->status),"Confirm on this device.");
+        gtk_label_set_text(GTK_LABEL(page->status),action==BROOK_DEBUG_PAIRING_ENABLE_OR_PAIR?
+                           "Confirm on this device.":"Removing pairing…");
     else
         gtk_label_set_text(GTK_LABEL(page->status),"Remote debugging request is unavailable.");
     page->notice_until=g_get_monotonic_time()+5*G_USEC_PER_SEC;
@@ -54,7 +55,9 @@ static gboolean remote_pairing_toggle(GtkSwitch *widget, gboolean on, gpointer d
 static void remote_pairing_new(GtkButton *button, gpointer data)
 {
     (void)button;
-    remote_pairing_request(data,BROOK_DEBUG_PAIRING_ENABLE_OR_PAIR,0);
+    struct RemoteDebuggingPage *page=data;
+    remote_pairing_request(page,(page->current.flags&BROOK_DEBUG_PAIRING_DISABLE_FAILED)?
+                           BROOK_DEBUG_PAIRING_DISABLE:BROOK_DEBUG_PAIRING_ENABLE_OR_PAIR,0);
 }
 
 static void remote_pairing_remove(GtkButton *button, gpointer data)
@@ -84,10 +87,16 @@ static void remote_pairing_update(struct RemoteDebuggingPage *page,
     page->updating=TRUE;
     gtk_switch_set_active(GTK_SWITCH(page->enabled),remote_pairing_enabled(status->state));
     gtk_widget_set_sensitive(page->enabled,supported);
-    gtk_widget_set_sensitive(page->pair,supported);
+    gtk_widget_set_sensitive(page->pair,supported && !(status->flags&BROOK_DEBUG_PAIRING_DISABLE_PENDING));
+    gtk_button_set_label(GTK_BUTTON(page->pair),(status->flags&BROOK_DEBUG_PAIRING_DISABLE_FAILED)?
+                         "Retry removal":"Pair…");
     page->updating=FALSE;
-    const char *detail=status->state==BROOK_DEBUG_PAIRING_CODE?"Pairing code is showing.":
-        status->operator_count?"Paired with Mission Control.":
+    const char *detail=(status->flags&BROOK_DEBUG_PAIRING_DISABLE_FAILED)?
+        "Access stopped for this boot. Could not save removal.":
+        (status->flags&BROOK_DEBUG_PAIRING_DISABLE_PENDING)?"Removing pairing…":
+        status->state==BROOK_DEBUG_PAIRING_CODE?"Pairing code is showing.":
+        status->operator_count?(status->flags&BROOK_DEBUG_PAIRING_PERSISTENT)?
+            "Paired with Mission Control across reboots.":"Paired with Mission Control for this boot.":
         remote_pairing_enabled(status->state)?"No paired operators.":
         supported?"Remote debugging is off.":"Remote debugging is unavailable on this build.";
     gtk_label_set_text(GTK_LABEL(page->status),detail);

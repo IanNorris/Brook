@@ -184,6 +184,8 @@ struct BrookGpuNvPresent {
  * renderer frame, and is not an acknowledgement of kernel scanout. */
 #define BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY 74
 #define BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME 75
+/* A positive QUERY result asks for an ordinary full frame, with no ticket. */
+#define BROOK_GPU_NV_PRESENT_PROTECTED_REFRESH 1
 struct BrookGpuNvNeutralQuery {
     uint64_t display, generation;
 };

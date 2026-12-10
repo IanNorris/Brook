@@ -16,7 +16,7 @@ public:
     using Approve = bool(*)(void*,uint64_t prompt,uint64_t guarded,uint64_t now);
 
     bool Bind(const RtxPairingWorkerAttachment& attachment);
-    bool Open(uint64_t prompt,uint64_t guarded,uint64_t deadline);
+    bool Open(uint64_t prompt,uint64_t guarded,uint64_t deadline,uint64_t monotonicDeadline=0);
     void Fence();
     bool Clear(); // after worker/transactions drain
     bool Drained() const { return !pending_ && !draining_; }
@@ -24,7 +24,7 @@ public:
     bool Info(const Process* task,const RtxPairingStartupProof& proof,
               const BrookPairingWorkerInfo& endpoint,uint64_t now,BrookPairingWorkerInfo& out) const;
     bool Report(const Process* task,const RtxPairingStartupProof& proof,
-                const BrookPairingWorkerStatus& report,uint64_t now);
+                const BrookPairingWorkerStatus& report,uint64_t now,uint64_t monotonicNow=~uint64_t{0});
     bool CodeActive(const Process* task,const RtxPairingStartupProof& proof,
                     const BrookPairingWorkerGrant& grant,uint64_t now);
     bool Begin(const Process* task,const RtxPairingStartupProof& proof,
@@ -65,6 +65,7 @@ private:
     debug_pairing::LocalView view_{};
     BrookPairingWorkerGrant admitted_{};
     uint64_t prompt_=0,guarded_=0,deadline_=0,code_=0,lastTick_=0;
+    uint64_t monotonicDeadline_=0,codeDeadline_=0;
     bool active_=false,pending_=false,draining_=false,uncertain_=false;
     // Device fingerprint captured from the protected view at Begin.
     uint8_t enrolledDevice_[32]{};

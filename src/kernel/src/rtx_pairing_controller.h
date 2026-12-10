@@ -5,7 +5,7 @@
 
 namespace brook {
 
-enum class RtxPairingAction : uint8_t { Confirm=1, Decline=2 };
+enum class RtxPairingAction : uint8_t { Confirm=1, Decline=2, ConfirmPersistent=3 };
 
 // Issued only by the native modal after its action-specific hit test or
 // release-latched keyboard activation. Raw seat input is not an action.
@@ -41,7 +41,7 @@ struct RtxPairingControllerOps {
     void* context=nullptr;
     RtxPairingReadStartupProof read=nullptr;
     uint64_t (*guard)(void*,const RtxPairingStartupProof&)=nullptr;
-    bool (*start)(void*,const RtxPairingStartupProof&,uint64_t)=nullptr;
+    bool (*start)(void*,const RtxPairingStartupProof&,uint64_t,bool persistent)=nullptr;
     // Prepare a candidate channel. No callback may authorize enrollment.
     // The listener must enforce the cutoff when it dispatches an attempt.
     bool (*open)(void*,RtxPairingCandidateToken,uint64_t)=nullptr;
@@ -84,7 +84,7 @@ private:
     bool CompleteOps() const;
     bool CurrentProof() const;
     bool Physical(const InputEvent&,bool localSeat) const;
-    bool Confirm(const InputEvent&,uint64_t now);
+    bool Confirm(const InputEvent&,uint64_t now,bool persistent);
     bool Decline(uint64_t now);
     bool CurrentTime(uint64_t now) const;
     void Clear();

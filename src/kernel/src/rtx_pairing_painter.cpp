@@ -88,6 +88,7 @@ bool RtxPairingPaintConsent(RtxPairingRaster& raster,const ChromeStyle& style)
     const int line=style.metrics->pixels(Style::BodyLine);
     dl.Text(Font::Body,layout.body.x,layout.body.y,Style::ConsentLine1,Style::Secondary,layout.body.w);
     dl.Text(Font::Body,layout.body.x,layout.body.y+line,Style::ConsentLine2,Style::Secondary,layout.body.w);
+    dl.Text(Font::Body,layout.body.x,layout.body.y+2*line,Style::ConsentPersistent,Style::Secondary,layout.body.w);
     Button(dl,style,layout.secondary,Style::ConsentDecline,false);
     Button(dl,style,layout.primary,Style::ConsentConfirm,true);
     ChromeExecute(dl,target,*style.fonts);

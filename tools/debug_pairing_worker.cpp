@@ -136,7 +136,9 @@ bool ReadWorkerInfo(BrookPairingWorkerInfo& info)
 {
     return PrivateCall(BROOK_PAIRING_WORKER_INFO, &info, sizeof(info)) == 0 &&
         info.version == BROOK_PAIRING_WORKER_VERSION && info.machine_kind == BROOK_PAIRING_WORKER_RTX &&
-        !info.reserved && !info.padding && wire::Nonzero(info.boot, sizeof(info.boot));
+        info.purpose <= BROOK_PAIR_PURPOSE_DISABLE && info.retention <= BROOK_PAIR_RETENTION_PERSISTENT &&
+        !wire::Nonzero(info.reserved, sizeof(info.reserved)) && !info.padding &&
+        wire::Nonzero(info.boot, sizeof(info.boot));
 }
 
 // Publishes paired Command under the kernel's boot-scoped owner. The kernel
@@ -187,6 +189,7 @@ struct KernelBackend {
     Health health = Healthy;
     uint64_t prompt = 0, guarded = 0, deadline = 0;
     uint8_t boot[16]{};
+    RtxPairingRetention retention = RtxPairingRetention::Session;
     BrookPairingWorkerGrant admitted{}, releasing{};
 
     static bool Random(uint8_t* bytes, size_t size, void*) { return RAND_bytes(bytes, size) == 1; }
@@ -214,27 +217,40 @@ struct KernelBackend {
     static bool Store(const StoreState& record, void* data)
     {
         auto& backend = *static_cast<KernelBackend*>(data);
-        // Enrollment only leaves a dormant Pending record. Desktop
-        // reconciliation and ordinary bridge ownership are separate.
+        // A pending record has no boot authority. Only persistent enrollment
+        // commits a record for the next boot, after this boot published it.
         if (!backend.admitted.guarded_generation) return false;
         BrookPairingWorkerEnrollment result{};
         result.grant=backend.admitted;
         backend.admitted={};
         Descriptor directory(OpenPairingStore(backend.root, true, StoreOwner(), StoreGroup()));
         result.persisted=directory.Get()>=0 &&
-            WriteRtxPending(directory.Get(),record,StoreOwner(),StoreGroup())==0;
+            WriteRtxPending(directory.Get(),record,StoreOwner(),StoreGroup(),backend.retention)==0;
         const bool acknowledged=PrivateCall(BROOK_PAIRING_WORKER_ENROLL_END,&result,sizeof(result))==0;
         if (!result.persisted || !acknowledged)
             backend.health=result.persisted?NoBridgePolicy:NoEntropyOrStore;
         if (result.persisted && acknowledged) backend.releasing=result.grant;
-        // Paired Command follows the durable acknowledgement, before S2, so
-        // MC's first Command after a verified S2 finds the policy in place.
-        // Without it no S2 is sent; the record stays dormant for a local
-        // restore or disable.
+        // Publish before S2, so MC's first permitted Command sees the policy.
         const bool published=result.persisted && acknowledged &&
             PublishPolicy(record,BROOK_PAIR_POLICY_ENROLLED,result.grant,0,backend.boot);
-        if (result.persisted && acknowledged && !published) backend.health=NoBridgePolicy;
-        return published;
+        if (!published) {
+            if (result.persisted && acknowledged) backend.health=NoBridgePolicy;
+            return false;
+        }
+        if (backend.retention != RtxPairingRetention::Persistent) return true;
+        RtxPendingIdentity identity{};
+        StoreState committed{};
+        const bool commit = ReadRtxRecovery(directory.Get(),identity,StoreOwner(),StoreGroup()) ==
+                RtxRecoveryState::Dormant && identity.retention==backend.retention &&
+            ConfirmRtxRecovery(directory.Get(),identity,committed,StoreOwner(),StoreGroup()) ==
+                RtxRecoveryResult::Committed;
+        OPENSSL_cleanse(&committed,sizeof(committed));
+        if (commit) return true;
+        // An incomplete enrollment does not receive S2. End Command even
+        // when the store cannot durably record the rollback.
+        (void)DisableStore(backend.root);
+        backend.health=NoEntropyOrStore;
+        return false;
     }
 
     static bool Fence(void*)
@@ -308,6 +324,8 @@ bool Worker::RefreshEndpoint()
     backend_.prompt=info.prompt_generation;
     backend_.guarded=info.guarded_generation;
     backend_.deadline=info.deadline;
+    backend_.retention=info.retention==BROOK_PAIR_RETENTION_PERSISTENT ?
+        RtxPairingRetention::Persistent : RtxPairingRetention::Session;
     return controller_.SetEndpoint(endpoint_);
 }
 
@@ -489,11 +507,17 @@ public:
         BrookPairingWorkerRecovery report{};
         report.generation = identity_.generation;
         report.count = identity_.count;
+        report.retention = static_cast<uint8_t>(identity_.retention);
         std::memcpy(report.device, identity_.device, sizeof(report.device));
         std::memcpy(report.operators, identity_.operators, sizeof(report.operators));
         std::memcpy(report.digest, identity_.digest, sizeof(report.digest));
-        if (PrivateCall(BROOK_PAIRING_WORKER_RECOVERY, &report, sizeof(report)) != 0 || !Publish(false))
+        if (PrivateCall(BROOK_PAIRING_WORKER_RECOVERY, &report, sizeof(report)) != 0)
             return 1;
+        if (info.purpose==BROOK_PAIR_PURPOSE_BOOT) {
+            Restore(true);
+            return paired_ ? 0 : 1;
+        }
+        if (!Publish(false)) return 1;
         for (;;) {
             BrookPairingWorkerRequest request{};
             size_t got = 0;
@@ -523,20 +547,19 @@ public:
     }
 
 private:
-    void Restore()
+    void Restore(bool automatic = false)
     {
         Descriptor directory(OpenPairingStore(root_, false, StoreOwner(), StoreGroup()));
         StoreState record{};
-        const auto result = directory.Get() >= 0 ?
-            ConfirmRtxRecovery(directory.Get(), identity_, record, StoreOwner(), StoreGroup()) :
-            RtxRecoveryResult::Refused;
-        // The kernel authorized the identity as reported (pre-Confirm
-        // generation) and recomputes the fingerprints from the record.
-        paired_ = result == RtxRecoveryResult::ConfirmedDormant &&
-            PublishPolicy(record, BROOK_PAIR_POLICY_RESTORED, {}, identity_.generation, boot_);
+        const bool loaded = directory.Get() >= 0 && (automatic ?
+            ReadRtxPersistent(directory.Get(), identity_, record, StoreOwner(), StoreGroup()) :
+            ConfirmRtxRecovery(directory.Get(), identity_, record, StoreOwner(), StoreGroup()) ==
+                RtxRecoveryResult::ConfirmedDormant);
+        // The kernel requires the same device and operator fingerprints when
+        // publishing. MC continues to require its existing device route pin.
+        paired_ = loaded && PublishPolicy(record, BROOK_PAIR_POLICY_RESTORED, {}, identity_.generation, boot_);
         OPENSSL_cleanse(&record, sizeof(record));
-        health_ = paired_ ? Healthy : (result == RtxRecoveryResult::ConfirmedDormant ? NoBridgePolicy :
-                                       NoEntropyOrStore);
+        health_ = paired_ ? Healthy : (loaded ? NoBridgePolicy : NoEntropyOrStore);
         (void)Publish(paired_);
     }
 
@@ -571,6 +594,16 @@ int WorkerMain()
     Descriptor root(BROOK_PAIRING_WORKER_ROOT_FD);
     struct stat backing{};
     if (fstat(root.Get(), &backing) || !S_ISDIR(backing.st_mode)) return 1;
+    if (info.purpose==BROOK_PAIR_PURPOSE_DISABLE) {
+        const bool disabled=DisableStore(root.Get());
+        BrookPairingWorkerStatus status{};
+        status.version=BROOK_PAIRING_WORKER_VERSION;
+        status.state=Off;
+        status.generation=1;
+        status.error=disabled?Healthy:NoEntropyOrStore;
+        const bool reported=PrivateCall(BROOK_PAIRING_WORKER_STATUS,&status,sizeof(status))==0;
+        return disabled && reported ? 0 : 1;
+    }
     Descriptor directory(OpenPairingStore(root.Get(), false, StoreOwner(), StoreGroup()));
     StoreState record{};
     const auto read = directory.Get() >= 0 ? ReadPairingStore(directory.Get(), record, StoreOwner(), StoreGroup()) :
@@ -580,15 +613,25 @@ int WorkerMain()
         (directory.Get()==-ENOENT?RtxRecoveryState::Missing:RtxRecoveryState::Invalid);
     directory.Reset();
     KernelBackend backend{root.Get(), Healthy};
-    // A legacy record never reaches the RTX paths. A dormant record starts
-    // recovery only: no listener and no code. An explicit local revoke
-    // leaves a tombstone, eligible only for a separately authorized new
-    // enrollment through the existing local gate.
+    // A legacy BRKPRST1 file cannot populate RTX policy. The previous RTX
+    // BRKRTPN1 records have no retention marker and are session-only.
     if (read == PolicyRead::Valid || recovered == RtxRecoveryState::Invalid) {
         OPENSSL_cleanse(&record,sizeof(record));
         return 1;
     }
-    if (recovered == RtxRecoveryState::Dormant) {
+    if (info.purpose==BROOK_PAIR_PURPOSE_BOOT) {
+        OPENSSL_cleanse(&record, sizeof(record));
+        if (read != PolicyRead::Missing) return 1;
+        if (recovered==RtxRecoveryState::Persistent) return RecoveryWorker(root.Get(),pending).Run();
+        if (recovered==RtxRecoveryState::Dormant) {
+            // Session consent, and an interrupted persistent enrollment,
+            // confer no boot authority. Retire them before a new Pair.
+            Descriptor store(OpenPairingStore(root.Get(),false,StoreOwner(),StoreGroup()));
+            return store.Get()>=0 && RevokeRtxRecovery(store.Get(),StoreOwner(),StoreGroup())==0 ? 0 : 1;
+        }
+        return 0;
+    }
+    if (recovered==RtxRecoveryState::Dormant || recovered==RtxRecoveryState::Persistent) {
         OPENSSL_cleanse(&record, sizeof(record));
         if (read != PolicyRead::Missing) return 1;
         return RecoveryWorker(root.Get(), pending).Run();

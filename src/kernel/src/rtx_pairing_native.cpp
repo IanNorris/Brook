@@ -35,10 +35,7 @@ bool RtxPairingNativeAction::Presented(RtxPairingController& controller,
     if(prompt_ || !(expected_==receipt.Frame()) ||
        !Within(confirm_,receipt.Bounds()) || !Within(decline_,receipt.Bounds()))return false;
     // An unseen key event may still be queued at the observed cutoff.
-    if(receipt.Cutoff()>sequence_) {
-        sequence_=receipt.Cutoff();
-        enter_=Enter::UnknownOrHeld;
-    }
+    if(receipt.Cutoff()>sequence_)sequence_=receipt.Cutoff();
     prompt_=controller.PromptShown(sequence_,now);
     if(!prompt_)return false;
     lastPresentedGeneration_=expected_.generation;
@@ -58,10 +55,7 @@ bool RtxPairingNativeAction::PresentedCode(RtxPairingController& controller,cons
 {
     if(prompt_ || confirm_.x1 || !(expected_==receipt.Frame()) || !Within(decline_,receipt.Bounds()) ||
        controller.phase_!=RtxPairingController::Phase::Active || !controller.prompt_)return false;
-    if(receipt.Cutoff()>sequence_) {
-        sequence_=receipt.Cutoff();
-        enter_=Enter::UnknownOrHeld;
-    }
+    if(receipt.Cutoff()>sequence_)sequence_=receipt.Cutoff();
     prompt_=controller.prompt_;
     lastPresentedGeneration_=expected_.generation;
     return true;
@@ -71,8 +65,11 @@ bool RtxPairingNativeAction::Input(RtxPairingController& controller,const InputE
                                   bool localSeat,ReadVisible read,void* context,
                                   uint32_t head,int32_t x,int32_t y,uint64_t now)
 {
-    if(!localSeat || event.origin!=InputOrigin::LocalDevice ||
-       !event.sequence || event.sequence<=sequence_)return false;
+    if(!localSeat || event.origin!=InputOrigin::LocalDevice || !event.sequence)return false;
+    if(event.sequence<=sequence_) {
+        ObserveUnshown(event,localSeat);
+        return false;
+    }
     sequence_=event.sequence;
 
     const bool key=event.type==InputEventType::KeyRelease || event.type==InputEventType::KeyPress;
@@ -84,12 +81,20 @@ bool RtxPairingNativeAction::Input(RtxPairingController& controller,const InputE
     RtxPairingAction action{};
     if(enter && !confirm_.x1)return false; // the code stage has nothing to confirm
     if(enter) {
-        if(!onPrompt && enter_==Enter::Armed)enter_=Enter::UnknownOrHeld;
+        if(event.sequence<=enterSequence_)return false;
+        enterSequence_=event.sequence;
+        if(!onPrompt && enter_!=Enter::Up)enter_=Enter::UnknownOrHeld;
         if(event.type==InputEventType::KeyRelease) {
-            if(enter_==Enter::Armed)action=RtxPairingAction::Confirm;
+            if(enter_==Enter::ArmedSession)action=RtxPairingAction::Confirm;
+            if(enter_==Enter::ArmedPersistent)action=RtxPairingAction::ConfirmPersistent;
             enter_=Enter::Up;
         } else if(event.type==InputEventType::KeyPress) {
-            if(enter_==Enter::Up)enter_=onPrompt?Enter::Armed:Enter::UnknownOrHeld;
+            if(enter_==Enter::Up) {
+                constexpr uint8_t otherMods=INPUT_MOD_CTRL|INPUT_MOD_ALT|INPUT_MOD_ALTGR|INPUT_MOD_SHIFT;
+                if(!onPrompt || (event.modifiers&otherMods))enter_=Enter::UnknownOrHeld;
+                else if(event.modifiers&INPUT_MOD_SUPER)enter_=Enter::ArmedPersistent;
+                else enter_=Enter::ArmedSession;
+            }
         }
     }
     if(!onPrompt)return false;
@@ -99,14 +104,24 @@ bool RtxPairingNativeAction::Input(RtxPairingController& controller,const InputE
         if(Contains(confirm_,x,y))action=RtxPairingAction::Confirm;
         else if(Contains(decline_,x,y))action=RtxPairingAction::Decline;
     }
-    if(action!=RtxPairingAction::Confirm && action!=RtxPairingAction::Decline)return false;
+    if(action!=RtxPairingAction::Confirm && action!=RtxPairingAction::ConfirmPersistent &&
+       action!=RtxPairingAction::Decline)return false;
     return controller.Apply({action,prompt_,event,true},now);
+}
+
+void RtxPairingNativeAction::ObserveUnshown(const InputEvent& event,bool localSeat)
+{
+    if(!localSeat || event.origin!=InputOrigin::LocalDevice || event.scanCode!=EnterScanCode ||
+       event.sequence<=enterSequence_)return;
+    if(event.type!=InputEventType::KeyPress && event.type!=InputEventType::KeyRelease)return;
+    enterSequence_=event.sequence;
+    enter_=event.type==InputEventType::KeyPress?Enter::UnknownOrHeld:Enter::Up;
 }
 
 void RtxPairingNativeAction::Reset()
 {
     expected_={};
     prompt_=0;
-    if(enter_==Enter::Armed)enter_=Enter::UnknownOrHeld;
+    if(enter_==Enter::ArmedSession || enter_==Enter::ArmedPersistent)enter_=Enter::UnknownOrHeld;
 }
 } // namespace brook

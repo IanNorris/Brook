@@ -23,6 +23,12 @@ enum BrookDebugPairingUiState {
     BROOK_DEBUG_PAIRING_PAIRED
 };
 
+enum {
+    BROOK_DEBUG_PAIRING_PERSISTENT = 1,
+    BROOK_DEBUG_PAIRING_DISABLE_PENDING = 2,
+    BROOK_DEBUG_PAIRING_DISABLE_FAILED = 4,
+};
+
 enum BrookDebugPairingUiAction {
     BROOK_DEBUG_PAIRING_ENABLE_OR_PAIR = 1,
     BROOK_DEBUG_PAIRING_DISABLE,
@@ -32,7 +38,7 @@ enum BrookDebugPairingUiAction {
 // Only public status crosses this ABI. OPEN queues a native confirmation
 // request. It cannot enable debugging or expose any pairing code.
 struct BrookDebugPairingUiStatus {
-    uint32_t version, state, operator_count, reserved;
+    uint32_t version, state, operator_count, flags;
     uint64_t generation;
     char fingerprint[BROOK_DEBUG_PAIRING_OPERATORS][65];
     uint8_t padding[6];

@@ -223,5 +223,32 @@ int main()
     assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Invalid);
     assert(!unlinkat(fd,"copy",0) && !fchmodat(fd,"rtx-state",0644,0));
     assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Invalid);
+    assert(RevokeRtxRecovery(fd,owner,group)==0);
+    assert(WriteRtxPending(fd,state,owner,group,RtxPairingRetention::Session)==0);
+    assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Dormant &&
+           recovered.retention==RtxPairingRetention::Session);
+    assert(!ReadRtxPersistent(fd,recovered,restored,owner,group));
+    assert(ReadRtxRecoveryImage(fd,image,owner,group)==PolicyRead::Valid);
+    image[17]=uint8_t(RtxPairingRetention::Persistent);
+    assert(InspectRtxRecovery(PolicyRead::Valid,image,after)==RtxRecoveryState::Invalid);
+
+    assert(RevokeRtxRecovery(fd,owner,group)==0);
+    assert(WriteRtxPending(fd,state,owner,group,RtxPairingRetention::Persistent)==0);
+    assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Dormant);
+    assert(!ReadRtxPersistent(fd,recovered,restored,owner,group));
+    assert(ConfirmRtxRecovery(fd,recovered,restored,owner,group)==RtxRecoveryResult::Committed);
+    assert(ReadRtxRecovery(fd,recovered,owner,group)==RtxRecoveryState::Persistent);
+    wrong=recovered;
+    wrong.operators[0][0]^=1;
+    assert(!ReadRtxPersistent(fd,wrong,restored,owner,group));
+    wrong=recovered;
+    wrong.device[0]^=1;
+    assert(!ReadRtxPersistent(fd,wrong,restored,owner,group));
+    assert(ReadRtxPersistent(fd,recovered,restored,owner,group));
+    assert(std::memcmp(restored.deviceSeed,state.deviceSeed,sizeof(state.deviceSeed))==0 &&
+           std::memcmp(restored.operatorKey,state.operatorKey,sizeof(state.operatorKey))==0);
+    assert(RevokeRtxRecovery(fd,owner,group)==0);
+    assert(ReadRtxRecovery(fd,after,owner,group)==RtxRecoveryState::Revoked);
+    assert(!ReadRtxPersistent(fd,recovered,restored,owner,group));
     assert(!unlinkat(fd,"rtx-state",0) && !close(fd) && !rmdir(path));
 }

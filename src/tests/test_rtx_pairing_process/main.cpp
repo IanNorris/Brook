@@ -82,6 +82,11 @@ uint64_t ApicTickCount()
     if(clockReadsUntilExpiry && !--clockReadsUntilExpiry)return 180;
     return now;
 }
+uint64_t monotonicOffset=0;
+bool KvmClockAvailable() { return monotonicOffset!=0; }
+uint64_t KvmClockReadNs() { return (now+monotonicOffset)*1000000; }
+bool TscClockAvailable() { return false; }
+uint64_t TscClockReadNs() { return 0; }
 uint64_t CopyFromUserBytes(void* out,uint64_t in,uint64_t bytes) {
     assert(!locked);
     if(!in)return 0;
@@ -143,7 +148,7 @@ bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out)
     out.revocations=bridgeRevocations;
     return true;
 }
-bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,const DebugBridgeV3PairedOwner& owner)
+bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,const DebugBridgeV3PairedOwner& owner,bool)
 {
     assert(state.enabled && state.count);
     if (owner.revocations!=bridgeRevocations || owner.volume!=5 || owner.boot[0]!=bootValue) return false;
@@ -214,6 +219,34 @@ static void TestCountdownRefresh(const brook::RtxPairingWorkerService& service,
     }
     assert(changed && changed==unsigned((x1-x0+1)*(y1-y0+1)));
     assert(changed<512u*512u/8u); // the countdown line, not the QR or words
+
+    // Give each digit a distinct one-pixel glyph so advancing the code clock
+    // proves the repaint changes the displayed value, not only the fill.
+    uint8_t alpha[10]{};
+    GlyphInfo digits[10]{};
+    for(unsigned i=0;i<10;++i) {
+        alpha[i]=uint8_t(25*(i+1));
+        digits[i]={int16_t(i),0,int16_t(i+1),1,0,1,2};
+    }
+    const FontAtlas digitFont{alpha,10,1,digits,10,'0',1,0,2};
+    const ChromeFontSet digitFonts{{&digitFont,&digitFont,&digitFont,&digitFont,
+                                    &digitFont,&digitFont,&digitFont,&digitFont}};
+    ChromeStyle digitStyle=style;
+    digitStyle.fonts=&digitFonts;
+    debug_pairing::LocalView view{};
+    assert(service.ipc->PrivateView(service.worker->proof,identity.guard,now,view));
+    view.expiryMs=10000;
+    assert(RtxPairingPaintCountdown(raster,g_rtxPairingCaptureFence,identity,view,digitStyle,8000));
+    static uint32_t earlier[512*512];
+    __builtin_memcpy(earlier,paintPool,sizeof(earlier));
+    assert(RtxPairingPaintCountdown(raster,g_rtxPairingCaptureFence,identity,view,digitStyle,9000));
+    unsigned different=0;
+    for(int y=0;y<512;++y)for(int x=0;x<512;++x) {
+        if(paintPool[y*512+x]==earlier[y*512+x])continue;
+        assert(x>=x0 && x<=x1 && y>=y0 && y<=y1);
+        ++different;
+    }
+    assert(different==1);
     __builtin_memcpy(paintPool,painted,sizeof(painted));
     assert(raster.Lease().CancelUnsubmitted(identity.guard) && raster.PaintBuffer());
 }
@@ -322,6 +355,35 @@ BrookPairingWorkerRecovery Identity(const brook::debug_pairing::StoreState& stat
     return identity;
 }
 
+void TestBootRestoreIpc(brook::RtxPairingWorkerAttachment attachment)
+{
+    using namespace brook;
+    attachment.proof={0,0,12,0,BROOK_PAIR_PURPOSE_BOOT};
+    RtxPairingWorkerIpc ipc;
+    assert(ipc.Bind(attachment));
+    const auto state=EnrolledState(93);
+    auto identity=Identity(state,4);
+    const auto restored=Policy(state,BROOK_PAIR_POLICY_RESTORED,{},4);
+    assert(!ipc.Open(1,1,200));
+    assert(!ipc.Policy(&task,attachment.proof,restored)); // no record report
+    identity.retention=BROOK_PAIR_RETENTION_SESSION;
+    assert(!ipc.Recovery(&task,attachment.proof,identity));
+    identity.retention=BROOK_PAIR_RETENTION_PERSISTENT;
+    assert(ipc.Recovery(&task,attachment.proof,identity));
+    auto changed=state;
+    changed.operatorKey[0][0]^=1;
+    assert(!ipc.Policy(&task,attachment.proof,Policy(changed,BROOK_PAIR_POLICY_RESTORED,{},4)));
+    assert(!ipc.Policy(&task,attachment.proof,Policy(EnrolledState(94),BROOK_PAIR_POLICY_RESTORED,{},4)));
+    assert(ipc.Policy(&task,attachment.proof,restored));
+    assert(!ipc.Policy(&task,attachment.proof,restored));
+
+    RtxPairingWorkerIpc revoked;
+    assert(revoked.Bind(attachment));
+    DebugBridgeV3RevokeLocalPairing(); // user disables before boot restore completes
+    assert(revoked.Recovery(&task,attachment.proof,identity));
+    assert(!revoked.Policy(&task,attachment.proof,restored));
+}
+
 // A worker started over an existing dormant record: identity only, no code,
 // restore only after the local controller authorizes the exact identity.
 void TestRecoveryIpc(const brook::RtxPairingWorkerAttachment& attachment)
@@ -415,16 +477,17 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
                                       proof.serviceGeneration+1,44,11,200));
     assert(!RtxPairingOpenWorkerService(service,attachment.identity.incarnation,
                                       proof.serviceGeneration,44,11,now));
+    monotonicOffset=507;
     assert(RtxPairingOpenWorkerService(service,attachment.identity.incarnation,
                                      proof.serviceGeneration,44,11,200));
     assert(invoke(BROOK_PAIRING_WORKER_INFO,info)==0 && info.prompt_generation==44 &&
-           info.guarded_generation==11 && info.deadline==200);
+           info.guarded_generation==11 && info.deadline==200+monotonicOffset);
     BrookPairingWorkerStatus status{};
     status.version=BROOK_PAIRING_WORKER_VERSION;
     status.state=uint8_t(debug_pairing::LocalState::CodeVisible);
     status.generation=1;
     status.code_generation=2;
-    status.expires=180;
+    status.expires=180+monotonicOffset;
     std::strcpy(status.address,"inert-address");
     const auto enrolledState=EnrolledState(93);
     FingerprintHex(enrolledState,status.device_fingerprint);
@@ -458,7 +521,7 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
     --space.identity;
     const auto reopen=[&] {
-        assert(ipc.Open(44,++grant.guarded_generation,200));
+        assert(ipc.Open(44,++grant.guarded_generation,200,200+monotonicOffset));
         ++status.generation;
         grant.code_generation=++status.code_generation;
         assert(invoke(BROOK_PAIRING_WORKER_STATUS,status)==0);
@@ -643,6 +706,7 @@ int main()
     assert(!g_rtxPairingWorkerLease.Arm(task.incarnation+1));
     assert(RtxPairingStartWorker(attachment,ReadProof,nullptr)==-22 && births==2);
     TestRecoveryIpc(attachment);
+    TestBootRestoreIpc(attachment);
     TestPrivateIpc(attachment);
     g_rtxPairingWorkerLease.Retire(task.incarnation);
     ProcessDiscardUnpublished(&task); // teardown of the fake scheduler's task

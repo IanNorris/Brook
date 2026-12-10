@@ -41,7 +41,7 @@ struct Fixture {
                 if(f.changeDuringGuard)++f.proof.privacyGeneration;
                 return Guard;
             },
-            [](void* p,const RtxPairingStartupProof& proof,uint64_t guard) {
+            [](void* p,const RtxPairingStartupProof& proof,uint64_t guard,bool) {
                 auto& f=Get(p);
                 assert(f.guarded && !f.worker && guard==Guard && proof==f.proof);
                 f.trace+='S';
@@ -151,6 +151,7 @@ static void TestNative()
     modal.Prepare(expected,{2,3,8,9},{9,3,15,9});
     assert(modal.Presented(controller,visible(10),Fixture::Begin));
     assert(!modal.Presented(controller,visible(11),Fixture::Begin));
+    assert(!send(InputEventType::KeyPress,0x1c,10)); // Enter was in the pre-visible queue
     assert(!send(InputEventType::MouseButtonDown,0,10)); // queued at visible cutoff
     assert(!send(InputEventType::MouseButtonDown,0,11,8)); // outside controls
     assert(!send(InputEventType::MouseButtonDown,1,12)); // wrong button
