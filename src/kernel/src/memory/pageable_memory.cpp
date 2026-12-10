@@ -599,7 +599,7 @@ bool PageableMemoryFork::PrepareUnlocked(uint16_t childPid,AddressSpaceState* de
     // Prepare every surviving virtual fragment, including moved fragments of
     // the same backing. Empty holes need no paths and gain no mapping/access.
     for(uint64_t i=0;i<spanCount_;++i)
-        if(!VmmPrepareRange(destination->pageTable,spans_[i].begin,spans_[i].end))return false;
+        if(!VmmPrepareRange(destination->pageTable,spans_[i].begin,spans_[i].end,childPid))return false;
     for(uint64_t n=0;n<count_;++n) {
         auto& record=records_[n];
         if(!record.pages || record.pages>(~uint64_t{0}-sizeof(Region))/sizeof(Entry))return false;

@@ -46,7 +46,7 @@ inline bool VmmLeafBacked(uint64_t leaf) { return (leaf & (VMM_PRESENT | PTE_HID
 static constexpr uint64_t PTE_PID_SHIFT  = 53;
 static constexpr uint64_t PTE_PID_MASK   = (0x3FFULL << PTE_PID_SHIFT); // 10 bits = max 1024 PIDs
 static constexpr uint64_t PTE_PID_CAPACITY = (PTE_PID_MASK >> PTE_PID_SHIFT) + 1;
-static_assert(TaskIdCapacity<=PTE_PID_CAPACITY, "Task IDs do not fit PTE ownership metadata");
+// The last inline value escapes to exact, table-scoped owner metadata.
 
 // Base of the VMALLOC virtual address region.
 static constexpr uint64_t VMALLOC_BASE  = 0xFFFFC00000000000ULL;
@@ -103,9 +103,6 @@ void VmmHostConfigureDetachTlb(uint64_t cr3,uint64_t cr4,
 #endif
 bool VmmHostUsesKernelPtLock(PageTable root,VirtualAddress address);
 #ifndef BROOK_STANDALONE_TEST
-// A private test-only root: never attach to a process or switch CR3 to it.
-PageTable VmmHostCreateOwnerExperiment();
-bool VmmHostOwnerExperimentActive(PageTable root);
 bool VmmHostOwnerSlotPresent(PageTable root,VirtualAddress address);
 void VmmHostInjectMoveAccessBits(uint64_t bits);
 #endif
@@ -227,11 +224,12 @@ bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protec
                      VmmPrivateLeafQuery query, void* context, uint64_t* touched=nullptr);
 // Prepare intermediate tables without changing leaves. Empty tables left by
 // failure remain AS-owned. Used before a destructive fixed replacement commit.
-bool VmmPrepareRange(PageTable pt, uint64_t begin, uint64_t end);
+// Preallocate any leaf-owner metadata needed by later publication.
+bool VmmPrepareRange(PageTable pt, uint64_t begin, uint64_t end, uint16_t owner=KernelPid);
 // Reserve future extended-owner storage for one user L1 page table. The caller
 // pins the address space. Failure leaves existing leaves intact; empty
 // intermediate tables may remain owned by the address space until teardown.
-// This does not enable or encode extended owners.
+// This does not change the PTE or grant access.
 bool VmmPrepareOwnerSidecar(PageTable pt,VirtualAddress address);
 bool VmmPrepareMove(PageTable pt, uint64_t begin, uint64_t end, uint64_t destination);
 bool VmmCanMoveRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t destination, bool occupiedDestination);

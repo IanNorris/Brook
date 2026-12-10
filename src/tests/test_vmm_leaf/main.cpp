@@ -293,14 +293,14 @@ static void competingInstallAndDetach() {
 }
 static void rejectUnrepresentableOwner() {
     auto pt=table();auto page=PmmAllocPage();CHECK(page);
-    CHECK(!VmmMapPage(pt,va,page,flags,MemTag::User,PTE_PID_CAPACITY));
+    CHECK(!VmmMapPage(pt,va,page,flags,MemTag::User,MappingOwnerCapacity));
     CHECK(!VmmReadLeaf(pt,va) && maps(page)==0);
-    CHECK(VmmTryMapPage(pt,va,page,flags,MemTag::User,PTE_PID_CAPACITY)==VmmMapResult::InvalidAddress);
+    CHECK(VmmTryMapPage(pt,va,page,flags,MemTag::User,MappingOwnerCapacity)==VmmMapResult::InvalidAddress);
     CHECK(!VmmReadLeaf(pt,va) && maps(page)==0);
-    CHECK(VmmTryMapPage(pt,va,page,flags,MemTag::User,PTE_PID_CAPACITY-1)==VmmMapResult::Mapped);
-    CHECK(VmmGetPagePid(pt,va)==PTE_PID_CAPACITY-1 && maps(page)==1);
+    CHECK(VmmTryMapPage(pt,va,page,flags,MemTag::User,MappingOwnerCapacity-1)==VmmMapResult::Mapped);
+    CHECK(VmmGetPagePid(pt,va)==MappingOwnerCapacity-1 && maps(page)==1);
     cow(pt);const auto before=leaf(pt);
-    CHECK(VmmCowResolveWrite(pt,va,PTE_PID_CAPACITY).result==VmmCowResult::InvalidOwner);
+    CHECK(VmmCowResolveWrite(pt,va,MappingOwnerCapacity).result==VmmCowResult::InvalidOwner);
     CHECK(leaf(pt)==before && maps(page)==1);
     VmmDestroyUserPageTable(pt);empty();
 }
@@ -3151,27 +3151,26 @@ static void ownerSidecarLifetime() {
     const auto fresh=live();CHECK(VmmPrepareOwnerSidecar(next,va) && live()==fresh+1);
     VmmDestroyUserPageTable(next);PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();
 }
-static void extendedOwnerExperiment() {
+static void wideOwnerRoundTrip() {
     auto kernel=table();VmmHostSetKernelRoot(kernel);
     const VirtualAddress high(0xffffc10000000000ULL);
     auto shared=PmmAllocPage();CHECK(shared);
-    CHECK(VmmTryMapPage(kernel,high,shared,flags)==VmmMapResult::Mapped);
-    auto experiment=VmmHostCreateOwnerExperiment();CHECK(experiment);
-    CHECK(!VmmHostCreateOwnerExperiment());
+    CHECK(VmmTryMapPage(kernel,high,shared,flags,MemTag::KernelData,4096)==VmmMapResult::Mapped);
+    auto experiment=VmmCreateUserPageTable();CHECK(experiment);
     auto ordinary=VmmCreateUserPageTable();CHECK(ordinary);
     const auto sharedRaw=VmmReadLeaf(kernel,high);
-    CHECK(VmmTryMapPage(experiment,high,shared,flags,MemTag::User,5119)==VmmMapResult::InvalidAddress);
-    CHECK(!VmmDetachOwnedPage(experiment,high).raw && !VmmReadOwnedLeaf(experiment,high).raw);
+    CHECK(VmmTryMapPage(experiment,high,shared,flags,MemTag::User,4096)==VmmMapResult::Occupied);
+    CHECK(VmmReadOwnedLeaf(experiment,high).owner==4096);
     CHECK(VmmReadLeaf(kernel,high)==sharedRaw && maps(shared)==1);
-    AddressSpaceState src{},dst{};src.pageTable=experiment;dst.pageTable=ordinary;Process actor{};
-    CHECK(!UserMappingClone(&actor,&src,&dst,7));
-    src.pageTable=ordinary;dst.pageTable=experiment;CHECK(!UserMappingClone(&actor,&src,&dst,7));
+    // Shared high-half aliases resolve under the kernel lock; private user
+    // roots retain their independent owner sidecars at identical leaf slots.
+    CHECK(VmmHostUsesKernelPtLock(experiment,high) && !VmmHostUsesKernelPtLock(experiment,va));
     CHECK(VmmPrepareRange(experiment,va.raw(),va.raw()+4*pageSize));
     PhysicalAddress pages[4];for(auto& page:pages){page=PmmAllocPage();CHECK(page);}
     failFrameAfter=0;
     CHECK(VmmTryMapPage(experiment,va,pages[0],flags,MemTag::User,1023)==VmmMapResult::OutOfMemory);
     CHECK(failFrameAfter.load()==-1 && !VmmReadLeaf(experiment,va) && !maps(pages[0]));
-    const uint16_t owners[]={1022,1023,1024,5119};
+    const uint16_t owners[]={1022,1023,1024,4096};
     for(unsigned i=0;i<4;++i){const auto address=va+i*pageSize;
         CHECK(VmmTryMapPage(experiment,address,pages[i],flags,MemTag::User,owners[i],i!=3)==VmmMapResult::Mapped);
         const auto owned=VmmReadOwnedLeaf(experiment,address);CHECK(owned.owner==owners[i] && VmmLeafPhysical(owned.raw)==pages[i]);
@@ -3182,14 +3181,12 @@ static void extendedOwnerExperiment() {
     CHECK(VmmTryMapPage(ordinary,va,ordinaryPage,flags,MemTag::User,1023)==VmmMapResult::Mapped);
     CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);
     CHECK(((VmmReadLeaf(experiment,va+3*pageSize)&PTE_PID_MASK)>>PTE_PID_SHIFT)==1023);
-    CHECK(VmmTryMapPage(experiment,va+4*pageSize,pages[0],flags,MemTag::User,5120)==VmmMapResult::InvalidAddress);
-    CHECK(VmmTryMapPage(experiment,va,pages[1],flags,MemTag::User,5119)==VmmMapResult::Occupied);
-    CHECK(!VmmMapPage(experiment,va,pages[1],flags,MemTag::User,1));
-    CHECK(!VmmGetPte(experiment,va));
+    CHECK(VmmTryMapPage(experiment,va+4*pageSize,pages[0],flags,MemTag::User,4097)==VmmMapResult::InvalidAddress);
+    CHECK(VmmTryMapPage(experiment,va,pages[1],flags,MemTag::User,4096)==VmmMapResult::Occupied);
+    CHECK(VmmGetPte(experiment,va));
     CHECK(!VmmMoveRange(experiment,va.raw(),va.raw()+pageSize,va.raw()+pageSize));
     CHECK(VmmProtectRange(experiment,va.raw(),va.raw()+pageSize,1,nullptr,nullptr));
     CHECK(VmmCowResolveWrite(experiment,va,1).result==VmmCowResult::NotCow);
-    CHECK(!VmmDetachPage(experiment,va));
     CHECK(!VmmDetachOwnedPageIfMatches(experiment,va+2*pageSize,pages[0]).raw);
     CHECK(VmmReadOwnedLeaf(experiment,va+2*pageSize).owner==1024);
     auto old=VmmDetachOwnedPage(experiment,va+2*pageSize);CHECK(old.owner==1024 && VmmLeafPhysical(old.raw)==pages[2]);
@@ -3198,15 +3195,15 @@ static void extendedOwnerExperiment() {
     struct Captures {VmmOwnedLeaf leaf[4]{};unsigned n=0;} captured;
     auto save=[](VirtualAddress,VmmOwnedLeaf leaf,void* p){auto* c=static_cast<Captures*>(p);CHECK(c->n<4);c->leaf[c->n++]=leaf;};
     uint64_t count=99;CHECK(!VmmDetachRange(experiment,va.raw(),va.raw()+4*pageSize,3,save,&captured,&count));
-    CHECK(!count && !captured.n && VmmReadOwnedLeaf(experiment,va+3*pageSize).owner==5119);
+    CHECK(!count && !captured.n && VmmReadOwnedLeaf(experiment,va+3*pageSize).owner==4096);
     CHECK(VmmDetachRange(experiment,va.raw(),va.raw()+4*pageSize,4,save,&captured,&count));
-    const uint16_t expected[]={1022,1023,19,5119};CHECK(count==4 && captured.n==4);
+    const uint16_t expected[]={1022,1023,19,4096};CHECK(count==4 && captured.n==4);
     for(unsigned i=0;i<4;++i)CHECK(captured.leaf[i].owner==expected[i] && !maps(pages[i]));
     // Detach retains the sidecar: restoring to the same L1 needs no allocator.
     failFrameAfter=0;
-    CHECK(VmmTryMapPage(experiment,va,pages[0],flags,MemTag::User,5119)==VmmMapResult::Mapped);
-    CHECK(failFrameAfter.load()==0 && VmmReadOwnedLeaf(experiment,va).owner==5119);
-    failFrameAfter=-1;CHECK(VmmDetachOwnedPage(experiment,va).owner==5119);
+    CHECK(VmmTryMapPage(experiment,va,pages[0],flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    CHECK(failFrameAfter.load()==0 && VmmReadOwnedLeaf(experiment,va).owner==4096);
+    failFrameAfter=-1;CHECK(VmmDetachOwnedPage(experiment,va).owner==4096);
     for(auto page:pages)PmmUnrefPage(page);
     const auto oldRoot=experiment.pml4;VmmDestroyUserPageTable(experiment);
     auto reused=VmmCreateUserPageTable();CHECK(reused && reused.pml4==oldRoot);
@@ -3219,15 +3216,15 @@ static void extendedOwnerExperiment() {
         CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);++reads;
     }});
     while(!reads.load())std::this_thread::yield();
-    for(unsigned i=0;i<32;++i){auto transient=VmmHostCreateOwnerExperiment();CHECK(transient);VmmDestroyUserPageTable(transient);}
+    for(unsigned i=0;i<32;++i){auto transient=VmmCreateUserPageTable();CHECK(transient);VmmDestroyUserPageTable(transient);}
     running=false;reader.join();CHECK(reads.load());
     VmmDestroyUserPageTable(ordinary);
     CHECK(VmmLeafPhysical(VmmDetachPage(kernel,high))==shared);PmmUnrefPage(shared);
     freeEmptyKernelTables(kernel.pml4,4);VmmHostSetKernelRoot({});empty();
 }
-static void extendedOwnerCowExperiment() {
+static void wideOwnerCow() {
     auto kernel=table();VmmHostSetKernelRoot(kernel);
-    auto pt=VmmHostCreateOwnerExperiment();CHECK(pt);
+    auto pt=VmmCreateUserPageTable();CHECK(pt);
     const auto cowFlags=(flags&~VMM_WRITABLE)|PTE_COW_BIT;
     const auto create=[&](VirtualAddress address,uint16_t owner) {
         auto frame=PmmAllocPage();CHECK(frame);
@@ -3239,17 +3236,17 @@ static void extendedOwnerCowExperiment() {
         for(unsigned i=0;i<pageSize;++i)CHECK(frames[indexOf(frame)][i]==static_cast<unsigned char>((i*31)^(i>>8)));
     };
     auto source=create(va,777);PmmRefPage(source);const auto before=VmmReadOwnedLeaf(pt,va);
-    CHECK(VmmCowResolveWrite(pt,va,5120).result==VmmCowResult::InvalidOwner);
-    failFrameAfter=0;auto denied=VmmCowResolveWrite(pt,va,5119);
+    CHECK(VmmCowResolveWrite(pt,va,4097).result==VmmCowResult::InvalidOwner);
+    failFrameAfter=0;auto denied=VmmCowResolveWrite(pt,va,4096);
     CHECK(denied.result==VmmCowResult::OutOfMemory && !denied.retired && failFrameAfter.load()==-1);
     CHECK(VmmReadOwnedLeaf(pt,va).raw==before.raw && VmmReadOwnedLeaf(pt,va).owner==777);
     CHECK(PmmGetRefCount(source)==2 && maps(source)==1);checkBytes(source);
     // Sidecar succeeds, data-frame allocation fails: original remains intact.
-    failFrameAfter=1;denied=VmmCowResolveWrite(pt,va,5119);
+    failFrameAfter=1;denied=VmmCowResolveWrite(pt,va,4096);
     CHECK(denied.result==VmmCowResult::OutOfMemory && !denied.retired && failFrameAfter.load()==-1);
     CHECK(VmmReadOwnedLeaf(pt,va).raw==before.raw && VmmReadOwnedLeaf(pt,va).owner==777);
-    auto copied=VmmCowResolveWrite(pt,va,5119);CHECK(copied.result==VmmCowResult::Resolved && copied.retired==source);
-    auto result=VmmReadOwnedLeaf(pt,va);CHECK(result.owner==5119 && VmmLeafPhysical(result.raw)!=source);
+    auto copied=VmmCowResolveWrite(pt,va,4096);CHECK(copied.result==VmmCowResult::Resolved && copied.retired==source);
+    auto result=VmmReadOwnedLeaf(pt,va);CHECK(result.owner==4096 && VmmLeafPhysical(result.raw)!=source);
     CHECK((result.raw&VMM_WRITABLE) && !(result.raw&PTE_COW_BIT) && maps(source)==0);checkBytes(VmmLeafPhysical(result.raw));
     CHECK(PmmGetRefCount(source)==2);PmmUnrefPage(copied.retired);PmmUnrefPage(source);
     auto sole=create(va+pageSize,1023);failFrameAfter=0;
@@ -3262,7 +3259,7 @@ static void extendedOwnerCowExperiment() {
     CHECK(copied.result==VmmCowResult::Resolved && copied.retired==high);
     result=VmmReadOwnedLeaf(pt,va+2*pageSize);CHECK(result.owner==9);checkBytes(VmmLeafPhysical(result.raw));
     PmmUnrefPage(copied.retired);PmmUnrefPage(high);
-    auto highAgain=create(va+4*pageSize,5119);PmmRefPage(highAgain);
+    auto highAgain=create(va+4*pageSize,4096);PmmRefPage(highAgain);
     copied=VmmCowResolveWrite(pt,va+4*pageSize,1023);
     CHECK(copied.result==VmmCowResult::Resolved && copied.retired==highAgain);
     result=VmmReadOwnedLeaf(pt,va+4*pageSize);CHECK(result.owner==1023);checkBytes(VmmLeafPhysical(result.raw));
@@ -3270,25 +3267,25 @@ static void extendedOwnerCowExperiment() {
     auto hidden=PmmAllocPage();CHECK(hidden);
     CHECK(VmmTryMapPage(pt,va+5*pageSize,hidden,cowFlags,MemTag::User,1024,false)==VmmMapResult::Mapped);
     const auto hiddenBefore=VmmReadOwnedLeaf(pt,va+5*pageSize);
-    CHECK(VmmCowResolveWrite(pt,va+5*pageSize,5119).result==VmmCowResult::NotCow);
+    CHECK(VmmCowResolveWrite(pt,va+5*pageSize,4096).result==VmmCowResult::NotCow);
     CHECK(VmmReadOwnedLeaf(pt,va+5*pageSize).raw==hiddenBefore.raw && VmmReadOwnedLeaf(pt,va+5*pageSize).owner==1024);
     auto raced=create(va+3*pageSize,1023);PmmRefPage(raced);Gate gate;VmmCowResolution a{},b{};
     std::thread t1([&]{gate.park();a=VmmCowResolveWrite(pt,va+3*pageSize,1024);});
-    std::thread t2([&]{gate.park();b=VmmCowResolveWrite(pt,va+3*pageSize,5119);});
+    std::thread t2([&]{gate.park();b=VmmCowResolveWrite(pt,va+3*pageSize,4096);});
     gate.wait(2);gate.release();t1.join();t2.join();
     CHECK((a.result==VmmCowResult::Resolved && b.result==VmmCowResult::NotCow) ||
           (b.result==VmmCowResult::Resolved && a.result==VmmCowResult::NotCow));
     result=VmmReadOwnedLeaf(pt,va+3*pageSize);
-    CHECK(result.owner==(a.result==VmmCowResult::Resolved?1024:5119));
+    CHECK(result.owner==(a.result==VmmCowResult::Resolved?1024:4096));
     checkBytes(VmmLeafPhysical(result.raw));
     auto retired=a.retired?a.retired:b.retired;CHECK(retired==raced);PmmUnrefPage(retired);PmmUnrefPage(raced);
     VmmDestroyUserPageTable(pt);PmmFreePage(kernel.pml4);VmmHostSetKernelRoot({});empty();
 }
-static void extendedOwnerMoveExperiment() {
-    auto kernel=table();VmmHostSetKernelRoot(kernel);auto pt=VmmHostCreateOwnerExperiment();CHECK(pt);
+static void wideOwnerMove() {
+    auto kernel=table();VmmHostSetKernelRoot(kernel);auto pt=VmmCreateUserPageTable();CHECK(pt);
     constexpr uint64_t source=0x40000000,target=0x60000000,span=0x201000;
     constexpr uint64_t offsets[]={0,pageSize,2*pageSize,0x200000};
-    const uint16_t owners[]={1022,1023,1024,5119};PhysicalAddress pages[4];uint64_t raw[4];
+    const uint16_t owners[]={1022,1023,1024,4096};PhysicalAddress pages[4];uint64_t raw[4];
     CHECK(VmmPrepareRange(pt,source,source+span) && VmmPrepareRange(pt,target,target+span));
     for(unsigned i=0;i<4;++i){pages[i]=PmmAllocPage();CHECK(pages[i]);
         const auto bits=i==3?((flags&~VMM_WRITABLE)|PTE_COW_BIT):flags;
@@ -3311,10 +3308,10 @@ static void extendedOwnerMoveExperiment() {
     PmmUnrefPage(displaced);
     // An occupied destination opposite a source hole must reject the entire move.
     auto hole=PmmAllocPage();CHECK(hole);
-    CHECK(VmmTryMapPage(pt,VirtualAddress(target+3*pageSize),hole,flags,MemTag::User,5119)==VmmMapResult::Mapped);
+    CHECK(VmmTryMapPage(pt,VirtualAddress(target+3*pageSize),hole,flags,MemTag::User,4096)==VmmMapResult::Mapped);
     CHECK(!VmmMoveRange(pt,source,source+span,target));
-    CHECK(VmmReadOwnedLeaf(pt,VirtualAddress(source+0x200000)).owner==5119);
-    CHECK(VmmDetachOwnedPage(pt,VirtualAddress(target+3*pageSize)).owner==5119);PmmUnrefPage(hole);
+    CHECK(VmmReadOwnedLeaf(pt,VirtualAddress(source+0x200000)).owner==4096);
+    CHECK(VmmDetachOwnedPage(pt,VirtualAddress(target+3*pageSize)).owner==4096);PmmUnrefPage(hole);
     // Hardware can update the first source PTE after the walker captured it.
     VmmHostInjectMoveAccessBits(VMM_ACCESSED|VMM_DIRTY);
     failFrameAfter=0;CHECK(VmmMoveRange(pt,source,source+span,target));CHECK(failFrameAfter.load()==0);failFrameAfter=-1;
@@ -3334,15 +3331,15 @@ static void extendedOwnerMoveExperiment() {
         CHECK(VmmHostOwnerSlotPresent(pt,VirtualAddress(target+(8+i)*pageSize))==(owners[i]>=1023));
     }
     auto reused=PmmAllocPage();CHECK(reused);
-    CHECK(VmmTryMapPage(pt,VirtualAddress(target),reused,flags,MemTag::User,5119)==VmmMapResult::Mapped);
-    CHECK(VmmReadOwnedLeaf(pt,VirtualAddress(target)).owner==5119);
+    CHECK(VmmTryMapPage(pt,VirtualAddress(target),reused,flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    CHECK(VmmReadOwnedLeaf(pt,VirtualAddress(target)).owner==4096);
     VmmDestroyUserPageTable(pt);PmmFreePage(kernel.pml4);VmmHostSetKernelRoot({});empty();
 }
 static void protectPreservesConcurrentHardwareBits(bool extended) {
     auto kernel=table();VmmHostSetKernelRoot(kernel);
-    auto pt=extended?VmmHostCreateOwnerExperiment():VmmCreateUserPageTable();CHECK(pt);
+    auto pt=VmmCreateUserPageTable();CHECK(pt);
     auto page=PmmAllocPage();CHECK(page);
-    const uint16_t owner=extended?5119:7;
+    const uint16_t owner=extended?4096:7;
     CHECK(VmmTryMapPage(pt,va,page,flags&~(VMM_WRITABLE|VMM_ACCESSED|VMM_DIRTY),MemTag::User,owner)==VmmMapResult::Mapped);
     auto* entries=reinterpret_cast<uint64_t*>(pt.pml4.raw());
     for(unsigned shift: {39u,30u,21u})
@@ -3367,10 +3364,10 @@ static void protectPreservesConcurrentHardwareBits(bool extended) {
     CHECK(moved.raw==((leaf.raw&~VMM_ACCESSED)|VMM_DIRTY) && moved.owner==owner && !VmmReadOwnedLeaf(pt,va).raw && maps(page)==1);
     VmmDestroyUserPageTable(pt);PmmFreePage(kernel.pml4);VmmHostSetKernelRoot({});empty();
 }
-static void extendedOwnerProtectionExperiment() {
-    auto kernel=table();VmmHostSetKernelRoot(kernel);auto pt=VmmHostCreateOwnerExperiment();CHECK(pt);
+static void wideOwnerProtection() {
+    auto kernel=table();VmmHostSetKernelRoot(kernel);auto pt=VmmCreateUserPageTable();CHECK(pt);
     constexpr uint64_t offsets[]={0,pageSize,2*pageSize,3*pageSize,0x200000};
-    constexpr uint16_t owners[]={1022,1023,1024,4096,5119};PhysicalAddress pages[5];
+    constexpr uint16_t owners[]={1022,1023,1024,4096,4096};PhysicalAddress pages[5];
     for(unsigned i=0;i<5;++i){pages[i]=PmmAllocPage();CHECK(pages[i]);
         uint64_t bits=flags|VMM_ACCESSED|VMM_DIRTY|VMM_WRITE_THRU;
         if(i==2)bits=(bits&~VMM_WRITABLE)|PTE_COW_BIT;
@@ -3395,7 +3392,7 @@ static void extendedOwnerProtectionExperiment() {
     CHECK(!VmmClearAccessedIfMatches(pt,agedAddress,pages[0]));
     CHECK(VmmClearAccessedIfMatches(pt,agedAddress,pages[4]));
     const auto after=VmmReadOwnedLeaf(pt,agedAddress);
-    CHECK(after.raw==(before.raw&~VMM_ACCESSED) && after.owner==5119 && (after.raw&VMM_DIRTY));
+    CHECK(after.raw==(before.raw&~VMM_ACCESSED) && after.owner==4096 && (after.raw&VMM_DIRTY));
     CHECK(!VmmClearAccessedIfMatches(pt,agedAddress,pages[4]));
     CHECK(VmmProtectRange(pt,va.raw(),va.raw()+0x201000,3,privateLeaf,nullptr));
     CHECK(failFrameAfter.load()==0);failFrameAfter=-1;
@@ -3441,6 +3438,13 @@ static void vmallocIntegration() {
     CHECK(!VmmReadLeaf(KernelPageTable,stack+2*pageSize));
     CHECK(VmmReadLeaf(KernelPageTable,stack));
     VmmFreeKernelStack(stack,2);CHECK(VmmBeginReclaim());VmmCompleteReclaim();
+    auto wideStack = VmmAllocKernelStack(2, MemTag::KernelData, 4096);
+    CHECK(wideStack && VmmHostOwnerSlotPresent(KernelPageTable, wideStack));
+    CHECK(VmmReadOwnedLeaf(KernelPageTable, wideStack).owner == 4096);
+    CHECK(!VmmReadLeaf(KernelPageTable, wideStack - pageSize));
+    VmmFreeKernelStack(wideStack, 2);
+    CHECK(!VmmHostOwnerSlotPresent(KernelPageTable, wideStack));
+    CHECK(VmmBeginReclaim());VmmCompleteReclaim();
     // The bounded diagnostic registry must not limit safe ordinary frees.
     VirtualAddress many[1100];
     for (auto& address:many) {address=VmmAllocPages(1);CHECK(address);}
@@ -3618,6 +3622,6 @@ int main(int argc,char** argv) {
     anonymousIntervalIsolation();anonymousDiscard();memoryCensus();sharedFilePublicationAndSync();exactAddressNoReplace();
     const auto cleanup=ProcessGetCleanupStatus();
     CHECK(!cleanup.liveUserAddressSpaces&&!cleanup.queuedProcesses&&!cleanup.queuedAddressSpaces&&!cleanup.activeFinalizers);
-    pageableOwnerRoundTrip();moduleAllocationRollback();kernelAliasLocking();ownerSidecarLifetime();extendedOwnerExperiment();extendedOwnerCowExperiment();extendedOwnerMoveExperiment();protectPreservesConcurrentHardwareBits(false);protectPreservesConcurrentHardwareBits(true);extendedOwnerProtectionExperiment();vmallocIntegration();
+    pageableOwnerRoundTrip();moduleAllocationRollback();kernelAliasLocking();ownerSidecarLifetime();wideOwnerRoundTrip();wideOwnerCow();wideOwnerMove();protectPreservesConcurrentHardwareBits(false);protectPreservesConcurrentHardwareBits(true);wideOwnerProtection();vmallocIntegration();
     std::puts("VMM LEAF PASS install/detach races=64 concurrent-cow=32 retirement/OOM/in-place/reuse");
 }

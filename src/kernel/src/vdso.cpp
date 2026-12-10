@@ -66,7 +66,7 @@ uint64_t VdsoInstall(AddressSpaceState* space, uint64_t random) {
     // Allocation failures occur before any metadata/leaf publication. Empty
     // intermediate tables left by preparation remain owned by AS teardown.
     if (space->ranges.nextIdentity > ~uint64_t{0} - 2 || !plan.Prepare(2) ||
-        !VmmPrepareRange(space->pageTable, base, base+8192)) return 0;
+        !VmmPrepareRange(space->pageTable, base, base+8192,space->allocationPid)) return 0;
     if (!plan.Insert(space->ranges, code) || !plan.Insert(space->ranges, clock))
         KernelPanic("vDSO: preallocated metadata insertion failed");
     const PhysicalAddress pages[] = {codePage,clockPage};
