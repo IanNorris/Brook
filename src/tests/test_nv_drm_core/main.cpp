@@ -201,7 +201,7 @@ static void TestInvalidateRetirement(DeviceInfo dev) {
             assert(NvIo(file, NV_EXEC, &exec, sizeof(exec)) == -5);
         }
         g_fake.fail_destroy = test == 3;
-        file.Close();
+        assert(file.Close() == (test != 3));
         assert(g_fake.vram_at_destroy == (test ? 2 << 20 : 0));
         assert(g_fake.vram.Used() == (test == 3 ? 2 << 20 : 0));
         g_fake.fail_destroy = false;
@@ -1333,6 +1333,81 @@ static void TestDeadProducer(const DeviceInfo& dev) {
     xwl.Close(); glass.Close();
 }
 
+// A blocked VM_BIND output can be observed through another DRM file, even
+// while the producer's fd is still held open. Fatal exit must release that
+// dependency and the never-submitted map's BO reference without touching PTEs.
+static void TestDeadProducerBinds(DeviceInfo dev) {
+    dev.vm_max_page_shift = 21;
+    constexpr uint64_t va = 0x400000;
+    static File importer;
+    importer.Init(&dev, &kFakeBe);
+    for (const bool fatal : {true, false}) {
+        File producer{};
+        producer.Init(&dev, &kFakeBe);
+        const int32_t channel = OpenGr(producer);
+        const uint32_t hw = FindChannel(producer, channel)->hw;
+        const uint32_t vas = producer.vas;
+        const uint32_t mapped = NewBo(producer, kPage, GEM_DOMAIN_GART);
+        const uint32_t queued = NewBo(producer, kPage, GEM_DOMAIN_GART);
+        assert(mapped && queued && Bind(producer, {Map(mapped, va, kPage)}) == 0);
+        assert(Exe(producer, channel, {{va, 8, 0}}) == 0);
+        assert(FindChannel(producer, channel)->in_count == 1);
+        const uint32_t blocked = NewSync(producer), output = NewSync(producer);
+        GpuFence* gate = GpuFenceCreate(false);
+        InstallFence(producer, blocked, gate);
+        const auto op = Map(queued, va + kPage, kPage);
+        assert(Bind(producer, {op}, VM_BIND_RUN_ASYNC, {{SYNC_SYNCOBJ, blocked, 0}},
+                    {{SYNC_SYNCOBJ, output, 0}}) == 0);
+        const auto imported = ShareSync(producer, output, importer);
+        GemClose closedHandle{queued, 0};
+        assert(Io(producer, NR_GEM_CLOSE, closedHandle) == 0);
+        assert(producer.job_count == 1 && FindBo(producer, queued)->refs == 1);
+        assert(WaitOne(importer, imported) == kETIME);
+        const uint64_t start = g_now;
+        const uint32_t flushed = g_fake.flushes;
+        if (fatal) {
+            UserAccess sleeping = U;
+            sleeping.ctx = &producer;
+            sleeping.sleep_tick = [](void* ctx) {
+                Abandon(*static_cast<File*>(ctx), g_now, true);
+                return true;
+            };
+            BindOp unmap = Unmap(va, kPage);
+            VmBind request{};
+            request.op_count = 1;
+            request.op_ptr = uint64_t(&unmap);
+            assert(Ioctl(producer, sleeping, Cmd(kDrmCommandBase + NV_VM_BIND, sizeof(request)),
+                         uint64_t(&request)) == kENODEV);
+        } else {
+            Abandon(producer, start, false);
+        }
+        assert(Bind(producer, {Unmap(va, kPage)}) == kENODEV);
+        assert(Bind(producer, {Unmap(va, kPage)}, VM_BIND_RUN_ASYNC) == kENODEV);
+        if (!fatal) {
+            PumpAbandoned(producer, start + kAbandonGraceNs - 1);
+            assert(AbandonPending(producer) && producer.job_count == 1);
+            assert(WaitOne(importer, imported) == kETIME);
+            PumpAbandoned(producer, start + kAbandonGraceNs);
+        }
+        assert(!producer.job_count && !FindBo(producer, queued));
+        assert(FindBo(producer, mapped) && g_fake.vas.at(vas).count(va) == 1);
+        assert(g_fake.chans.count(hw) == 1 && g_fake.flushes == flushed);
+        assert(WaitOne(importer, imported) == 0);
+        GpuSync* shared = importer.syncs.Get(imported);
+        GpuFence* completed = SyncPointFence(shared, 0);
+        assert(GpuFenceState(completed) == 1 && GpuFenceError(completed) == int32_t(kESRCH));
+        GpuFenceUnref(completed);
+        GpuSyncUnref(shared);
+        GpuFenceComplete(gate, true);
+        Pump(producer);
+        assert(g_fake.flushes == flushed && g_fake.vas.at(vas).count(va + kPage) == 0);
+        assert(producer.Close());
+        assert(!g_fake.vas.count(vas) && !g_fake.chans.count(hw));
+        GpuFenceUnref(gate);
+    }
+    assert(importer.Close());
+}
+
 // ---- GPU statistics (nv_gpu_stats.h) through EXEC: where the three stamps are taken ---------
 static uint64_t g_statsNow = 0;
 static void TestGpuStats(const DeviceInfo& dev) {
@@ -1774,6 +1849,7 @@ int main() {
     TestExec(dev);
     TestExecQueueFull(dev);
     TestDeadProducer(dev);
+    TestDeadProducerBinds(dev);
     TestExecDump(dev);
     TestPrime(dev);
     TestInvalidateRetirement(dev);

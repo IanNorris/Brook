@@ -369,7 +369,7 @@ struct File {
     uint32_t last_user_tgid = 0; uint64_t last_user_group = 0;
     bool abandoned = false, abandon_fatal = false; uint64_t abandon_ns = 0;
     void Init(const DeviceInfo* d, const Backend* b = nullptr) { dev = d; be = b; syncs.Init(); }
-    void Close();
+    bool Close();   // checked hardware retirement allows the file to drop its backing refs
 };
 
 inline bool CopyStr(const UserAccess& u, uint64_t dst, uint64_t& len, const char* s) {
@@ -1095,6 +1095,19 @@ inline void JobBoRefs(File& f, const BindJob& j, bool take) {
         if (j.ops[i].op == VM_BIND_OP_MAP && !(j.ops[i].flags & VM_BIND_SPARSE))
             if (Bo* b = FindBo(f, j.ops[i].handle)) { if (take) ++b->refs; else BoPut(f, *b); }
 }
+// None of these binds ran, so only their queue references and fences need retiring.
+inline void CancelBindJobs(File& f) {
+    while (f.job_count) {
+        BindJob& j = f.jobs[f.job_head];
+        if (f.be) JobBoRefs(f, j, false);
+        GpuFenceCompleteError(j.done, int32_t(kESRCH));
+        GpuFenceUnref(j.done);
+        for (uint32_t i = 0; i < j.nwaits; ++i) GpuFenceUnref(j.waits[i]);
+        j = BindJob{};
+        f.job_head = (f.job_head + 1) % kMaxBindJobs;
+        --f.job_count;
+    }
+}
 inline bool NeedsTopologyDrain(const File& f, const BindOp* ops, uint32_t n) {
     if (!f.dev || (f.dev->vm_max_page_shift <= 12 && !f.dev->gart_l2_cache)) return false;
     for (uint32_t i = 0; i < n; ++i) if (ops[i].op == VM_BIND_OP_UNMAP) return true;
@@ -1176,6 +1189,7 @@ inline int64_t VmBindIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (!u.read(u.ctx, &v, arg, sizeof(v))) return kEFAULT;
     if (!f.vm_init || !f.be) return kEINVAL;
     if (f.vm_poisoned) return -5;
+    if (f.abandoned) return kENODEV;
     if ((v.flags & ~VM_BIND_RUN_ASYNC) || !v.op_count || v.op_count > kMaxBindOps) return kEINVAL;
     const bool async = v.flags & VM_BIND_RUN_ASYNC;
     if (!async && (v.wait_count || v.sig_count)) return kEINVAL;   // sync binds take no syncs
@@ -1191,6 +1205,7 @@ inline int64_t VmBindIoctl(File& f, const UserAccess& u, uint64_t arg) {
             if (!f.job_count) break;
             if (u.now_ns(u.ctx) >= deadline) return kEBUSY;
             if (!u.sleep_tick(u.ctx)) return -4;
+            if (f.abandoned) return kENODEV;
             slept = true;
         }
         if (NeedsTopologyDrain(f, ops, v.op_count) && !f.vm_poisoned) {
@@ -1200,6 +1215,7 @@ inline int64_t VmBindIoctl(File& f, const UserAccess& u, uint64_t arg) {
                 if (f.vm_poisoned) { drain_result = -5; break; }
                 if (u.now_ns(u.ctx) >= deadline) { drain_result = kEBUSY; break; }
                 if (!u.sleep_tick(u.ctx)) { drain_result = -4; break; }
+                if (f.abandoned) { drain_result = kENODEV; break; }
                 slept = true;
             }
             --f.vm_sync_drains;
@@ -1432,19 +1448,14 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     PumpChannel(f, *c);
     return 0;
 }
-inline void File::Close() {
-    while (job_count) {   // drop queued binds (their fences fail)
-        BindJob& j = jobs[job_head];
-        if (be) JobBoRefs(*this, j, false);
-        GpuFenceCompleteError(j.done, int32_t(kESRCH)); GpuFenceUnref(j.done);
-        for (uint32_t i = 0; i < j.nwaits; ++i) GpuFenceUnref(j.waits[i]);
-        j = BindJob{}; job_head = (job_head + 1) % kMaxBindJobs; --job_count;
-    }
+inline bool File::Close() {
+    CancelBindJobs(*this);
     for (auto& c : channels) if (c.used) ChannelTeardown(*this, c);
     // Destroy the hardware address space before releasing BOs, including
     // any whose last binding could not be invalidated. A failed close
     // intentionally pins uncertain backing for the rest of this boot.
-    if (be && (!vm_init || be->vas_destroy(be->ctx, vas))) {
+    const bool backingSafe = be && (!vm_init || be->vas_destroy(be->ctx, vas));
+    if (backingSafe) {
         RetireInvalidatedBos(*this);
         for (uint32_t i = 0; i < nmaps; ++i) if (!maps[i].sparse) { Bo* b = FindBo(*this, maps[i].bo); if (b) BoPut(*this, *b); }
         nmaps = 0;
@@ -1463,6 +1474,7 @@ inline void File::Close() {
     bos.release();
     GpuFenceUnref(last_exec); last_exec = nullptr;
     syncs.CloseAll();
+    return !be || backingSafe;
 }
 
 // ---- context death -------------------------------------------------------------------------
@@ -1471,8 +1483,8 @@ inline void File::Close() {
 // has stopped, which can take a long time (a Wine crash handler, a thread stuck in the kernel),
 // and meanwhile the compositor and Xwayland wait on its fences (int30j: Glass 590 ms, then
 // Xwayland's queue filled). Upstream drm_sched_entity_flush/_kill + nouveau_fence_context_kill:
-//   fatal signal: queued jobs are cancelled at once, their fences signalled -ESRCH;
-//   any exit:     after kAbandonGraceNs, queued jobs -ESRCH and in-flight work -ENODEV.
+//   fatal signal: queued binds and EXECs are cancelled at once, with fences signalled -ESRCH;
+//   any exit:     after kAbandonGraceNs, queued binds and EXECs -ESRCH, in-flight EXECs -ENODEV.
 // The fences complete with an error (state 1), so waiters wake and dependent jobs in other
 // files run. Later EXECs on the file fail -ENODEV. The VAS and BOs stay until close.
 constexpr uint64_t kAbandonGraceNs = 1000000000ull;   // MAX_WAIT_SCHED_ENTITY_Q_EMPTY: 1 s
@@ -1483,6 +1495,8 @@ inline bool AbandonMatches(const File& f, uint32_t tgid, uint64_t group) {
 inline void PumpAbandoned(File& f, uint64_t now) {
     if (!f.abandoned || !f.be) return;
     const bool expired = now - f.abandon_ns >= kAbandonGraceNs;
+    if (f.abandon_fatal || expired) CancelBindJobs(f);
+    else Pump(f);   // retain bind-before-EXEC order during the ordinary exit grace
     for (auto& c : f.channels) {
         if (!c.used) continue;
         if (f.abandon_fatal || expired) c.cancel_queued = true;
@@ -1498,6 +1512,7 @@ inline void Abandon(File& f, uint64_t now, bool fatal) {
 // True while the file still owes an error completion (the poller keeps visiting it).
 inline bool AbandonPending(const File& f) {
     if (!f.abandoned) return false;
+    if (f.job_count) return true;
     for (const auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) return true;
     return false;
 }

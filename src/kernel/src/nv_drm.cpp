@@ -177,10 +177,11 @@ void Poller(void*) {
             // the other files even when this file is locked.
             if (KMutexTryLock(&list[i]->lock)) {
                 if (list[i]->core.be) {
-                    nvdrm::Pump(list[i]->core);
                     if (list[i]->core.abandoned) {
                         nvdrm::PumpAbandoned(list[i]->core, ClockNowNs(1));
                         queued |= nvdrm::AbandonPending(list[i]->core);
+                    } else {
+                        nvdrm::Pump(list[i]->core);
                     }
                     nvdrm::PumpExec(list[i]->core);
                     queued |= list[i]->core.job_count != 0;
@@ -392,7 +393,24 @@ void NvDrmFileRef(NvDrmFile* f) { if (f) __atomic_fetch_add(&f->references, 1, _
 void NvDrmFileUnref(NvDrmFile* f) {
     if (f && __atomic_fetch_sub(&f->references, 1, __ATOMIC_ACQ_REL) == 1) {
         Register(f, false);
-        KMutexLock(&f->lock); f->core.Close(); KMutexUnlock(&f->lock);
+        KMutexLock(&f->lock);
+        auto& core = f->core;
+        const uint64_t begin = ClockNowNs(1);
+        const bool fatal = core.abandon_fatal;
+        const bool hadVas = core.vm_init;
+        const bool backingSafe = core.Close();
+        KMutexUnlock(&f->lock);
+        if (fatal || !backingSafe) {
+            static uint64_t reported = 0;
+            const auto count = __atomic_add_fetch(&reported, uint64_t(1), __ATOMIC_RELAXED);
+            if (count <= 16 || !(count & (count - 1))) {
+                const uint64_t end = ClockNowNs(1);
+                KPrintf("nv-drm: teardown pid=%u last=%u file=%lu vas=%u had_vas=%u fatal=%u backing=%s us=%lu count=%lu\n",
+                        core.capture_pid, core.last_user_tgid, (unsigned long)core.capture_file, core.vas,
+                        unsigned(hadVas), unsigned(fatal), backingSafe ? "release-ok" : "retained",
+                        (unsigned long)((end >= begin ? end - begin : 0) / 1000), (unsigned long)count);
+            }
+        }
         kfree(f);
     }
 }
