@@ -3131,18 +3131,23 @@ NvGlassCaptureResult NvGlassReadPairingFront(uint32_t head,const RtxPairingScene
         const auto session=SessionLockCaptureEpoch();
         const auto owner=DesktopNvRendererCurrentOwner();
         const auto display=CompositorPublishedDisplayGeneration();
-        auto valid=[&]{
+        const auto link=[&] {
+            return NvGlassExactFrontLink{p.linkEpoch,f.flipLogN,p.captureAfterFlip};
+        };
+        const auto valid=[&]{
             return owner && display && DesktopNvRendererOwnedBy(owner) &&
                    CompositorPublishedDisplayGeneration()==display &&
                    !SessionLocked() && SessionLockCaptureEpoch()==session &&
                    !WmCaptureProtectionEpoch() && RtxPairingCaptureSceneCurrent(permit) &&
                    f.loadvLive && !f.clientUncertain && NvGlassPairingConnectedLocked(head);
         };
-        if(!valid())return NvGlassCaptureResult::Missing;
-        g_driver.Tick();
+        const uint32_t unavailable=DisplayTickUnavailableLocked();
+        if((unavailable&(1u<<head)) || !valid())return NvGlassCaptureResult::Missing;
+        g_driver.Tick(unavailable);
+        const auto capturedLink=link();
         const int8_t front=f.front;
         NvGlassPrivateRegion region;
-        if(front<0 || front>=int8_t(p.nbuf) || !f.flipLogN ||
+        if(front<0 || front>=int8_t(p.nbuf) || !capturedLink.Fresh() ||
            f.flipLog[(f.flipLogN-1)%LiveFlipper::kFlipLog].buf!=front ||
            !PrivateCaptureSlotLocked(head,front,region) ||
            !p.capture.ExactFront(front,session,WmCaptureProtectionEpoch(),{f.policyRoute,owner,display},
@@ -3182,9 +3187,11 @@ NvGlassCaptureResult NvGlassReadPairingFront(uint32_t head,const RtxPairingScene
         g_glassCaptureCopying=false;
         ReapGlassCaptureLocked();
         if(!copied)return NvGlassCaptureResult::Busy;
-        g_driver.Tick();
+        const uint32_t unavailableAfter=DisplayTickUnavailableLocked();
+        g_driver.Tick(unavailableAfter);
         NvGlassPrivateRegion after;
-        if(!valid() || f.front!=front || p.vram[front]!=vram || p.pitchPx!=pitch ||
+        if((unavailableAfter&(1u<<head)) || !valid() || !capturedLink.Unchanged(link()) ||
+           f.front!=front || p.vram[front]!=vram || p.pitchPx!=pitch ||
            p.width!=width || p.height!=height ||
            !PrivateCaptureSlotLocked(head,front,after) || !(region==after) ||
            p.capture.slots[front].order!=stamp.order || f.policyRoute!=stamp.route.flip) {

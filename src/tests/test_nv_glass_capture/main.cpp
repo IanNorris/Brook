@@ -22,6 +22,15 @@ int Wait(uint32_t ticket, uint32_t)
 
 int main()
 {
+    // A relink needs a fresh LOADV. Even the same slot cannot be reused
+    // when the link epoch or its flip receipt changes during an unlocked copy.
+    const NvGlassExactFrontLink stale{3,8,8}, fresh{3,9,8};
+    assert(!stale.Fresh() && !stale.Unchanged(stale));
+    assert(fresh.Fresh() && fresh.Unchanged(fresh));
+    assert(!fresh.Unchanged({4,9,8}));
+    assert(!fresh.Unchanged({3,10,8}));
+    assert(!fresh.Unchanged({3,9,9}));
+
     NvGlassCaptureHistory<2> primary, secondary;
     constexpr uint64_t base=0x1000;
     auto& region=secondary.privateRegions[1];

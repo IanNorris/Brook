@@ -11,6 +11,17 @@ struct NvGlassCaptureRoute {
     }
 };
 
+// A head can lose and regain its route while capture waits for the copy.
+struct NvGlassExactFrontLink {
+    uint64_t epoch = 0, flip = 0, afterFlip = 0;
+
+    bool Fresh() const { return flip > afterFlip; }
+    bool Unchanged(NvGlassExactFrontLink current) const {
+        return Fresh() && epoch == current.epoch && flip == current.flip &&
+               afterFlip == current.afterFlip;
+    }
+};
+
 struct NvGlassCaptureStamp {
     uint64_t order = 0, epoch = 0, tick = 0, session = 0;
     NvGlassCaptureRoute route{};
