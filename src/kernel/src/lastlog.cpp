@@ -40,6 +40,8 @@ bool RdrandU64(uint64_t* out);
 
 namespace brook {
 
+static bool g_dellSkipXhciHandoff;
+
 bool DellNormalInputDiagnostics()
 {
 #if defined(BROOK_GENERIC_INSTALL)
@@ -49,17 +51,19 @@ bool DellNormalInputDiagnostics()
 #endif
 }
 
-extern "C" bool DellXhciSkipLegacyHandoff()
+void DellInputDiagnosticsConfigure()
 {
-    if(!DellNormalInputDiagnostics())return false;
+    if(!DellNormalInputDiagnostics())return;
     auto* node=VfsOpen("/etc/xhci-skip-legacy-handoff",VFS_O_READ);
-    if(!node)return false;
+    if(!node)return;
     char marker[3]{};
     uint64_t offset=0;
     const auto count=VfsRead(node,marker,sizeof(marker),&offset);
     VfsClose(node);
-    return DellXhciSkipMarker(marker,count);
+    g_dellSkipXhciHandoff=DellXhciSkipMarker(marker,count);
 }
+
+extern "C" bool DellXhciSkipLegacyHandoff() { return g_dellSkipXhciHandoff; }
 
 namespace {
 
@@ -228,6 +232,8 @@ void WriteAuxInit(CompatText& t,const char* route,const Ps2AuxInitSnapshot& s)
     reply(" f4_reply=",s.reporting); reply(" cfg_after=",s.configAfter);
     t.str(" parser=");t.str(s.absolute?"synaptics":"relative-or-vmport");
     t.str(" width=");t.num(s.packetBytes);t.str(" id=");t.num(s.protocolId);
+    if(s.wheelQueried) {reply(" wheel_ack=",s.wheelAck);reply(" wheel_id=",s.wheelId);}
+    if(s.explorerQueried) {reply(" explorer_ack=",s.explorerAck);reply(" explorer_id=",s.explorerId);}
     t.str(" registered=");t.num(s.registered);t.str("\nPS2_AUX synaptics=");t.str(s.synaptics);
     t.str(" requested=");t.num(s.modeRequested,true);t.str(" mode=");t.num(s.modeReadback,true);
     static constexpr const char* queries[]={" identify="," caps="," ext09="," ext0c="," modes="," max="," min="};
@@ -249,6 +255,7 @@ void WriteDellInputDiagnostics(CompatText& t)
     for(uint8_t byte:slot.selectorDigest) {
         const char pair[]={hex[byte>>4],hex[byte&15],0};t.str(pair);
     }
+    t.str(" xhci_skip=");t.num(g_dellSkipXhciHandoff);
     t.str(" ==\n");
     const auto snapshot=MouseAuxSnapshot();
     WriteAuxInit(t,"module",snapshot.module);

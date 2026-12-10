@@ -21,10 +21,11 @@ struct Ps2AuxInitSnapshot {
     Ps2AuxInitStage stage{};
     uint8_t controllerStatus{}, configWritten{}, packetBytes{}, protocolId{};
     Ps2AuxReply configBefore{}, configAfter{}, reporting{};
+    Ps2AuxReply wheelAck{}, wheelId{}, explorerAck{}, explorerId{};
     Ps2AuxResetOutcome reset{};
     const char* synaptics="not attempted";
     uint8_t rawValid{}, raw[7][3]{}, modeRequested{}, modeReadback{};
-    bool absolute{}, registered{};
+    bool absolute{}, registered{}, wheelQueried{}, explorerQueried{};
 };
 struct Ps2AuxCounters {
     uint64_t irq{}, empty{}, bytes{}, otherStatus{}, packets{}, syncRejects{}, overflow{};
@@ -51,6 +52,7 @@ constexpr bool DellXhciSkipMarker(const char* bytes,int length) {
 }
 
 bool DellNormalInputDiagnostics();
+void DellInputDiagnosticsConfigure();
 Ps2AuxSnapshot MouseAuxSnapshot();
 uint64_t MouseAuxRevision();
 void MouseAuxSeatDelivered(const struct InputDevice* device);

@@ -19,6 +19,7 @@
 #include "core_live_dump.h"
 #include "fault_signal_log.h"
 #include "lastlog.h"
+#include "dell_input_diagnostics.h"
 #include "desktop_identity.h"
 namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart(); }
 #ifdef BROOK_DELL_ACPI_MONITOR
@@ -1096,6 +1097,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::BootStatusConfigure();
     brook::SystemNotificationsConfigure();
     brook::BootStickConfigure();
+    brook::DellInputDiagnosticsConfigure();
     brook::UsbSystemConfigure();
 #if !defined(BROOK_GENERIC_INSTALL)
     const bool usbSystemRequested=brook::UsbSystemRequested();

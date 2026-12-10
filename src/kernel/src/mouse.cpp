@@ -56,8 +56,6 @@ static bool WaitReadMs(uint64_t ms)
     }
     return false;
 }
-static void WaitRead() { (void)WaitReadMs(100); }
-
 // Send a command byte to the PS/2 auxiliary (mouse) port.
 static Ps2AuxReply MouseCmd(uint8_t cmd)
 {
@@ -599,7 +597,7 @@ IRQ_NAKED_HANDLER(MouseIrqHandler, MouseIrqHandlerInner)
 // ---------------------------------------------------------------------------
 
 // Relative PS/2: IntelliMouse / Explorer negotiation, 100 Hz, 4 counts/mm.
-static void NegotiateRelative()
+static void NegotiateRelative(Ps2AuxInitSnapshot* sample=nullptr)
 {
     // IntelliMouse Explorer knock sequence.  The magic sample-rate
     // sequence enables extended PS/2 protocols:
@@ -614,23 +612,29 @@ static void NegotiateRelative()
             MouseCmd(rates[i]);
         }
     };
-    auto readId = []() -> uint8_t {
-        MouseCmd(0xF2);       // Get device ID (ACK consumed)
-        WaitRead();
-        return inb(0x60);
+    auto readId = [&](bool explorer) -> uint8_t {
+        const auto command=MouseCmd(0xF2);       // Get device ID.
+        const bool present=WaitReadMs(100);
+        const auto id=inb(0x60);
+        if(sample) {
+            (explorer?sample->explorerQueried:sample->wheelQueried)=true;
+            (explorer?sample->explorerAck:sample->wheelAck)=command;
+            (explorer?sample->explorerId:sample->wheelId)={present,id};
+        }
+        return id;
     };
     static const uint8_t KNOCK_WHEEL[3]   = { 200, 100, 80 };
     static const uint8_t KNOCK_EXPLORER[3] = { 200, 200, 80 };
     g_mouseId = 0;
     g_packetLen = 3;
     tryKnock(KNOCK_WHEEL);
-    uint8_t id = readId();
+    uint8_t id = readId(false);
     if (id == 3)
     {
         g_mouseId = 3;
         g_packetLen = 4;
         tryKnock(KNOCK_EXPLORER);
-        uint8_t id2 = readId();
+        uint8_t id2 = readId(true);
         if (id2 == 4) g_mouseId = 4;
     }
     SerialPrintf("MOUSE: negotiated protocol id=%u (%u-byte packets)\n", g_mouseId, g_packetLen);
@@ -813,7 +817,7 @@ static void MouseInitWithPath(Ps2AuxInitPath path)
     // Synaptics; anything else, or any failed step, keeps the relative path.
     g_synActive = false;
     if (g_synWanted && SynapticsTryEnable(&sample.modeRequested)) ConfigureSynapticsPackets();
-    else NegotiateRelative();
+    else NegotiateRelative(&sample);
     sample.synaptics=g_synReason;
     sample.absolute=g_synActive;
     sample.rawValid=g_synRawValid;
