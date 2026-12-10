@@ -4,6 +4,7 @@
 // failure fallbacks and the head-0 invariant check, against the shared fake engine.
 #include "../test_nv_disp_head/head_fake.h"
 #include "nv_disp_driver.h"
+#include "nv_dp_link_watch.h"
 #include "nv_bar1_pool.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
@@ -342,6 +343,62 @@ static void TestFailures(){
      g.d->Tick();assert(g.d->out[0]==OutState::Failed);}
     // Preflight refused (instmem owned by someone else): nothing written.
     {DRig g;g.c.R(kRegInstTarget)=9;g.c.R(kRegInstAddr)=0x1234;assert(!g.d->Up0()&&g.c.written.empty()&&g.d->out[0]==OutState::Failed);}
+}
+
+static void TestKvmReadmission(){
+    constexpr uint64_t minutesAway = 86 * 60 * 1000;
+    {
+        DRig cold;
+        DpReadmission primary;
+        const size_t writes=cold.c.written.size();
+        assert(primary.Sample(0,false) && !primary.Try(0,false));
+        cold.b.t+=minutesAway*1000;
+        assert(!cold.d->AnyLive() && cold.c.written.size()==writes);
+        assert(primary.Sample(minutesAway,false) && primary.Try(minutesAway,true));
+        assert(cold.d->Head0Intact() && cold.d->Up0() && cold.d->Up1());
+        cold.Flip(0,1);
+        cold.Flip(1,1);
+    }
+    DRig g;
+    DpReadmission secondary;
+    assert(g.d->Up0());
+    for(uint64_t now=0;now<minutesAway;now+=60000){
+        g.b.t+=60000000;
+        assert(secondary.Sample(now,false) && !secondary.Try(now,false));
+        g.Flip(0,1);
+    }
+    assert(!g.d->Live(1) && g.d->f[0].st.completes>=86);
+    // The KVM emits no HPD event. The next periodic qualified probe enables
+    // the never-bound output through its actual preflight/train/init path.
+    assert(secondary.Sample(minutesAway,false) && secondary.Try(minutesAway,true));
+    assert(g.d->Up1());
+    g.Flip(1,1);
+
+    assert(g.d->Down0());
+    const auto raster=RegArm(kChidCore,c57d::HeadRasterSize(0));
+    const uint32_t savedRaster=g.c.R(raster);
+    g.c.R(raster)=0;
+    DpReadmission primary;
+    const uint64_t before=g.d->f[1].st.completes;
+    for(uint64_t now=0;now<minutesAway;now+=60000){
+        g.b.t+=60000000;
+        assert(primary.Sample(now,false) && !primary.Try(now,false));
+        g.Flip(1,1);
+    }
+    assert(!g.d->Live(0) && g.d->Live(1) && !g.d->invariantFails);
+    assert(g.d->f[1].st.completes>=before+86);
+    // HPD alone says nothing about the returning primary's mode. The
+    // hardware invariant and primary adoption still have to qualify it.
+    assert(primary.Sample(minutesAway,true) && primary.Try(minutesAway,true));
+    assert(!g.d->Head0Intact());
+    assert(!primary.Try(minutesAway+1,true));
+    g.c.R(raster)=savedRaster;
+    assert(primary.Sample(minutesAway+DpReadmission::RetryMs,false) &&
+           primary.Try(minutesAway+DpReadmission::RetryMs,true));
+    assert(g.d->Head0Intact() && g.d->Up0());
+    g.Flip(0,1);
+    g.Flip(1,1);
+    assert(g.d->Live(0) && g.d->Live(1) && g.d->f[0].flipLogN && g.d->f[1].flipLogN);
 }
 // Pacing: at most one completed flip per scanned frame; completions record the scanline.
 static void TestPacing(){
@@ -1611,6 +1668,7 @@ static void TestKernelPairingLeaseAdoption() {
 }
 
 int main(){
+    TestKvmReadmission();
     TestPairingRetirement();
     TestKernelPairingLeaseAdoption();
     TestNeutralRefresh();

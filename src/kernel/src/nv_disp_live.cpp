@@ -20,6 +20,7 @@
 #include "input.h"
 #include "nv_glass_capture.h"
 #include "session_lock.h"
+#include "shutdown.h"
 #include "bridge_reply.h"
 #include "nv_disp_runner.h"
 #include "nv_disp_head_runner.h"
@@ -340,6 +341,7 @@ struct NvPresenterState{
     uint64_t ceWaitNs=0,ceKicks=0,ceFlipsFromPoll=0;
     uint64_t glassEpoch[LiveFlipper::kMaxBuffers]{};
     NvGlassCaptureHistory<LiveFlipper::kMaxBuffers> capture;
+    uint64_t captureAfterFlip=0, linkEpoch=0;
     // Zero-copy step 2 (head 0): the hole (output-local; empty = none) and whose layer fills it,
     // the layer frame (seq) the last flip copied, and, for the kicked copy, the layer it reads.
     DamageRect hole{};uint32_t holeSlot=0;uint64_t holeIdentity=0,holeSeqFlipped=0;bool holeFlipped=false;
@@ -385,6 +387,7 @@ struct DirectScanoutRetired {
 };
 nvdisp::DpReconnect g_dpReconnect[nvdisp::kDriverOutputs]{};
 uint32_t g_dpPausedHeads = 0;
+uint32_t DisplayTickUnavailableLocked();
 const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 uint64_t g_pairingCeGeneration=1;     // explicit channel reinstall may reuse the ops pointer
@@ -579,7 +582,8 @@ bool CeFinishLocked(bool allowBaselineWait = false){
     __asm__ volatile("sfence":::"memory");
     TraceSlotWrite(0,p.ceBb,rows,r==1&&!g_ceVerifyOff?"software-ce":"software-repair");
     f.tag[p.ceBb]=0;
-    if(f.Present(p.ceBb)<0){g_driver.Tick(NvGlassUnavailableHeadMask());return true;}
+    if (NvGlassUnavailableHeadMask() & 1u) return true; // drain the CE without queuing a flip
+    if(f.Present(p.ceBb)<0){g_driver.Tick(DisplayTickUnavailableLocked());return true;}
     ++p.frames;NoteFrame(p);
     return true;
 }
@@ -690,7 +694,7 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     if(bo)rows.Add(lrect.y0,lrect.y1);
     TraceSlotWrite(o,bb,rows,"software-cpu");
     if(!scanning)f.tag[bb]=0;
-    if(!scanning&&f.Present(bb)<0){g_driver.Tick(NvGlassUnavailableHeadMask());return g_driver.Live(o)?0:-1;}
+    if(!scanning&&f.Present(bb)<0){g_driver.Tick(DisplayTickUnavailableLocked());return g_driver.Live(o)?0:-1;}
     ++p.frames;NoteFrame(p);
     return 1;
 }
@@ -720,8 +724,9 @@ int PresentOutput(uint32_t o,const uint32_t* src,uint32_t srcStride,const Damage
     if(!NvAuxTryAcquire(lock)){++p.busy;return kPresenterBusy;}
     auto& f=g_driver.f[o];
     if(!p.active||!g_driver.Live(o)){NvAuxRelease(lock);return -1;}
-    if(NvGlassUnavailableHeadMask()&(1u<<o)){NvAuxRelease(lock);return kPresenterBusy;}
-    g_driver.Tick(NvGlassUnavailableHeadMask());
+    const uint32_t unavailable=DisplayTickUnavailableLocked();
+    if(unavailable&(1u<<o)){NvAuxRelease(lock);return kPresenterBusy;}
+    g_driver.Tick(unavailable);
     if(!g_driver.Live(o)){NvAuxRelease(lock);return -1;}
     const uint32_t width=p.width,height=p.height;
     if(o==0&&p.ceInflight&&!CeFinishLocked(true)){
@@ -841,10 +846,12 @@ uint32_t MsUntilUs(uint64_t atUs,uint64_t nowUs){
     return ms>g_wakePeriodUs/1000+2?g_wakePeriodUs/1000+2:ms;}
 uint32_t WakeMsLocked(){
     const uint32_t unavailable=NvGlassUnavailableHeadMask();
+    const bool first=g_presenter[0].active && g_driver.Live(0) && !(unavailable&1u);
     const bool second=g_presenter[1].active && g_driver.Live(1) && !(unavailable&2u);
-    const auto& primary=g_driver.f[(unavailable&1u) && second ? 1 : 0];
+    if(!first && !second)return 16;
+    const auto& primary=g_driver.f[first ? 0 : 1];
     uint32_t target=primary.UsToWrap(primary.lastVline);
-    if(!(unavailable&1u) && second){
+    if(first && second){
         const auto& f1=g_driver.f[1];const uint32_t t1=f1.UsToWrap(f1.lastVline);
         if(t1>target&&t1-target<5000)target=t1;
         if(f1.state==nvdisp::FlipState::Armed&&f1.queued>=0&&t1<target)target=t1;
@@ -869,14 +876,15 @@ uint32_t NvPrimaryPoll(){
     if(!NvAuxTryAcquire(lock)){++g_pollBusy;return g_presenter[0].active?WakeMsUnlocked():2;}
     ReapGlassCaptureLocked();
     uint32_t ms=16;bool lost1=false;
-    if(g_presenter[0].active&&g_driver.Live(0)){
-        g_driver.Tick(NvGlassUnavailableHeadMask());
+    if(g_driver.AnyLive()){
+        const uint32_t unavailable=DisplayTickUnavailableLocked();
+        g_driver.Tick(unavailable);
         if(g_presenter[0].ceInflight&&CeFinishLocked())++g_presenter[0].ceFlipsFromPoll;
         // Changes held back while a flip was armed go out once it has landed. The back
         // buffer equals the shadow here (between frames), so it is the copy source.
         for(uint32_t o=0;o<2;++o){
             auto& p=g_presenter[o];
-            if(NvGlassUnavailableHeadMask()&(1u<<o))continue;
+            if(unavailable&(1u<<o))continue;
             if(!p.active||!g_driver.Live(o)||(p.pending.empty()&&!p.pending.full&&!(o==0&&HoleNeedsFlip(p)))||g_driver.f[o].state!=nvdisp::FlipState::Idle||p.ceInflight)continue;
             if(o==0&&__atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE))continue;
             uint32_t stride=0;const uint32_t* src=CompositorPresentSource(&stride);
@@ -884,7 +892,7 @@ uint32_t NvPrimaryPoll(){
             if(!src||(o&&!x)||stride<x+p.width)continue;
             (void)FlipPendingLocked(o,src+x,stride);
         }
-        if(g_driver.Live(0))ms=WakeMsLocked();
+        ms=WakeMsLocked();
         if(g_presenter[0].ceInflight)ms=1;   // look again soon: the copy lands in a few ms
     }
     if(g_presenter[1].active&&!g_driver.Live(1)){g_presenter[1].active=false;g_driver.out1External=false;lost1=true;}
@@ -955,6 +963,7 @@ bool MapPresenter(NvPresenterState& p,LiveFlipper& f,const nvdisp::Surface& thir
     p.age.Reset();p.lastUs=0;p.needFull=false;
     for(auto& epoch:p.glassEpoch)epoch=0;
     p.capture.Reset();
+    p.captureAfterFlip=0;
     p.glassDamage.Reset();
     if(!p.shadow){
         // Physically contiguous and 2 MiB aligned when the PMM has the run (the CE present
@@ -1191,13 +1200,18 @@ nvdisp::DpLinkWatch g_dpWatch[2]{};
 uint64_t g_dpEdidRetry[2]{};
 nvdisp::DpEdidRead g_dpEdidRead[2]{};
 #if defined(BROOK_NV_GSP)
+nvdisp::DpReadmission g_dpReadmission[2]{};
 nvdisp::DpRmStream g_dpStream[2]{};
 uint32_t g_dpRmDisplayId[2]{};
 #endif
 bool g_dpWatchEnabled = false;
 bool g_dpRecoverEnabled = false;
+uint32_t g_dpDesiredHeads = 0;
 uint32_t g_dpWatchBusy = 0;
 uint32_t g_dpWatchEvents = 0;
+#if defined(BROOK_NV_GSP)
+bool g_dpDisplayAutostarted = false;
+#endif
 
 const char* DpWatchStateName(nvdisp::DpLinkState state)
 {
@@ -1231,14 +1245,35 @@ bool DpRouteAttached(unsigned head)
                                                 : nvdisp::c57d::SOR_PROTOCOL_DP_B);
 }
 
+bool DpHpd(unsigned head)
+{
+    DpWatchIo io;
+    NvAux<DpWatchIo> aux{io, kDpWatchRoutes[head].aux};
+    return (aux.R(0xd958) & 0x10000000u) != 0;
+}
+
 bool PauseDpPresentLocked(unsigned head)
 {
     auto& reconnect = g_dpReconnect[head];
     if (reconnect.paused) return false;
     reconnect.Pause();
     g_driver.f[head].DropQueuedPresent();
+    g_presenter[head].capture.Reset();
+    for(auto& epoch:g_presenter[head].glassEpoch)epoch=0;
+    g_presenter[head].captureAfterFlip=g_driver.f[head].flipLogN;
+    ++g_presenter[head].linkEpoch;
     __atomic_or_fetch(&g_dpPausedHeads, 1u << head, __ATOMIC_RELEASE);
     return true;
+}
+
+uint32_t DisplayTickUnavailableLocked()
+{
+    if (__atomic_load_n(&g_dpWatchEnabled, __ATOMIC_ACQUIRE) && g_dpRecoverEnabled)
+        for (unsigned head = 0; head < NvGlassHeads; ++head)
+            if (g_driver.Live(head) && DpIdleBlankedAux() != kDpWatchRoutes[head].aux &&
+                (!DpHpd(head) || !DpRouteAttached(head)))
+                (void)PauseDpPresentLocked(head);
+    return NvGlassUnavailableHeadMask();
 }
 
 bool DpCanRetrain(unsigned head)
@@ -1340,9 +1375,13 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         recovery.lanes, caps[2], caps[3], stream, rm, result.stage);
     if (rm.command == kRmDpCtrl || rm.command == kRmDpConfigStream)
         g_dpRmDisplayId[head] = rm.displayId;
-    if (!restored)
+    if (!restored) {
         KPrintf("nv-dp-watch: head=%u RM cmd=%x status=%x control_ok=%u id=%x dp_error=%x retry_ms=%u\n",
                 head, rm.command, rm.status, unsigned(rm.controlOk), rm.displayId, rm.trainError, rm.retryMs);
+        KPrintf("nv-dp-watch: head=%u route=sor%u/%u anchor=%u caps=%02x%02x%02x%02x dp_cmd=%x dp_data=%x\n",
+                head, route.sor, route.link, unsigned(g_driver.Head0Intact()),
+                caps[0], caps[1], caps[2], caps[3], rm.trainCommand, rm.trainData);
+    }
     recovery.Attempt(ApicTickCount(), rm.retryMs);
     recovery.streamPending = !restored;
     if (!restored) return;
@@ -1360,6 +1399,19 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
     result.stage = result.eq ? "stream restored, confirming" : "stream restored, link not yet stable";
 }
 #endif
+
+void RefreshDpPresenterLocked(unsigned head)
+{
+    auto& presenter = g_presenter[head];
+    presenter.needFull = true;
+    presenter.shadowValid = false;
+    presenter.age.Reset();
+    presenter.glassDamage.Reset();
+    presenter.capture.Reset();
+    for(auto& epoch:presenter.glassEpoch)epoch=0;
+    presenter.captureAfterFlip = g_driver.f[head].flipLogN;
+    ++presenter.linkEpoch;
+}
 
 bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshHpd)
 {
@@ -1385,14 +1437,15 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
     unsigned lanes = 0;
     uint8_t rate = 0;
     const bool active = g_presenter[head].active && g_driver.Live(head);
-    if (active && !attached) state = DpLinkState::RouteMismatch;
+    const bool hpd = DpHpd(head);
+    if (active && !attached) state = hpd ? DpLinkState::RouteMismatch : DpLinkState::Disconnected;
     if (active && attached) {
 #if defined(BROOK_NV_GSP)
         if (g_dpRecoverEnabled) RememberDpStream(head);
 #endif
         DpWatchIo io;
         NvAux<DpWatchIo> aux{io, route.aux};
-        if (!(aux.R(0xd958) & 0x10000000u)) state = DpLinkState::Disconnected;
+        if (!hpd) state = DpLinkState::Disconnected;
         else {
             state = DpLinkState::Unreadable;
             const int acquired = aux.Acquire();
@@ -1442,7 +1495,7 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
     bool repaint = false;
     if (watch.BlocksPresent())
         repaint = PauseDpPresentLocked(head);
-    if (changed && previous == DpLinkState::Disconnected &&
+    if (changed && (previous == DpLinkState::Disconnected || previous == DpLinkState::RouteMismatch) &&
         (state == DpLinkState::Untrained || state == DpLinkState::Trained ||
          state == DpLinkState::Unreadable))
         reconnect.Rearm(now);
@@ -1463,13 +1516,9 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
     if (reconnect.Observe(now, trained && rate == reconnect.rate && lanes == reconnect.lanes &&
                           reconnect.SinkMatches(watch.edidValid, watch.edidHash) &&
                           g_driver.f[head].PresentDrained() && (head || g_driver.Head0Intact()))) {
-        auto& presenter = g_presenter[head];
-        presenter.needFull = true;
-        presenter.shadowValid = false;
-        presenter.age.Reset();
-        presenter.glassDamage.Reset();
+        RefreshDpPresenterLocked(head);
         __atomic_and_fetch(&g_dpPausedHeads, ~(1u << head), __ATOMIC_RELEASE);
-        KPrintf("nv-dp-watch: head=%u link stable, refreshing scanout\n", head);
+        KPrintf("nv-dp-watch: head=%u readmit=stable hpd=%u train=0 refreshing scanout\n", head, unsigned(hpd));
         return true;
     }
     return repaint;
@@ -1480,22 +1529,132 @@ void TryDpRecoveryLocked(unsigned head, uint64_t now)
 {
     const auto& watch = g_dpWatch[head];
     auto& recovery = g_dpReconnect[head];
-    if (!recovery.paused || !g_presenter[head].active || !g_driver.Live(head) ||
-        !DpRouteAttached(head) || !recovery.NeedsRelink(watch.state) ||
-        !recovery.CanTrain(now, watch.edidValid, watch.edidHash))
+    const auto& flip = g_driver.f[head];
+    const bool stalled = watch.state == nvdisp::DpLinkState::Trained &&
+        flip.state == nvdisp::FlipState::Armed &&
+        g_backend.nowUs() - flip.armedAtUs >= uint64_t(flip.frameUs)*3;
+    if (!recovery.paused || !g_presenter[head].active || !g_driver.Live(head)) return;
+    const bool hpd = DpHpd(head);
+    if (!hpd || !DpRouteAttached(head)) {
+        if (g_dpReadmission[head].Log(now))
+            KPrintf("nv-dp-watch: head=%u readmit=%s hpd=%u train=-11\n",
+                    head, hpd ? "awaiting-committed-route" : "sink-absent", unsigned(hpd));
         return;
-    if (!DpCanRetrain(head)) return;
+    }
+    if (!recovery.NeedsRelink(watch.state)) {
+        if (stalled && g_dpReadmission[head].Log(now))
+            KPrintf("nv-dp-watch: head=%u readmit=awaiting-LOADV hpd=1 train=0\n", head);
+        return;
+    }
+    if (!NvGspDispRmInfoGet().rmUp) return;
+    if (!DpCanRetrain(head)) {
+        if (g_dpReadmission[head].Log(now))
+            KPrintf("nv-dp-watch: head=%u readmit=awaiting-scanout-drain hpd=1 train=-11\n", head);
+        return;
+    }
+    if (!recovery.CanTrain(now, watch.edidValid, watch.edidHash)) return;
     nvdisp::DpTrainResult result{};
     RelinkDisplayLocked(head, result);
-    KPrintf("nv-dp-watch: head=%u relink rc=%d stage=%s try=%u suspended=%u\n",
-            head, result.err, result.stage, recovery.attempts, unsigned(recovery.Exhausted()));
+    KPrintf("nv-dp-watch: head=%u readmit=relink hpd=%u train=%d stage=%s try=%u\n",
+            head, unsigned(DpHpd(head)), result.err, result.stage, recovery.attempts);
+}
+
+bool TryDpReadmissionLocked(unsigned head, uint64_t now, bool hpdEvent)
+{
+    const auto route = kDpWatchRoutes[head];
+    auto& admission = g_dpReadmission[head];
+    if (!(g_dpDesiredHeads & (1u << head)) || g_driver.Live(head) ||
+        DpIdleBlankedAux() == route.aux || !admission.Sample(now, hpdEvent)) return false;
+    const bool hpd = DpHpd(head);
+    const auto report = [&](const char* reason, int train) {
+        if (admission.Log(now) || !train)
+            KPrintf("nv-dp-watch: head=%u readmit=%s hpd=%u train=%d\n", head, reason, unsigned(hpd), train);
+    };
+    if (!admission.Try(now, hpd)) {
+        if (!hpd) report("sink-absent", -11);
+        return false;
+    }
+    if (g_presenter[head].ceInflight || g_glassCaptureSlot >= 0 ||
+        g_glassCopyHead == head || g_glassUncertainHead == head || g_ceStopPending ||
+        (head == 0 && g_softwareUncertainDestination >= 0) ||
+        (g_driver.f[head].clientUncertain && !g_driver.f[head].clientStopped)) {
+        report("old-scanout-busy", -11);
+        return false;
+    }
+    for (const auto& hold : g_directScanout[head])
+        if (hold.prime) { report("old-client-held", -11); return false; }
+
+    DpWatchIo io;
+    NvAux<DpWatchIo> aux{io, route.aux};
+    const int acquired = aux.Acquire();
+    if (acquired) {
+        if (acquired == -17) aux.Release();
+        report("AUX-acquire", acquired);
+        return false;
+    }
+    uint8_t caps[4]{}, status[6]{}, config[2]{};
+    const bool qualified = ReadDpExact(aux, 0, caps, sizeof(caps)) &&
+        caps[0] >= 0x11 && caps[1] >= 0x06 && (caps[2] & 0x1f) && DpFixedSst(aux);
+    const bool trained = qualified && ReadDpExact(aux, 0x100, config, sizeof(config)) &&
+        nvdisp::DpLinkConfigValid(config[0], config[1] & 0x1f) &&
+        ReadDpExact(aux, nvdisp::kDpcdLaneStatus, status, 3) &&
+        nvdisp::DpLinkTrained(status, config[1] & 0x1f);
+    auto& recovery = g_dpReconnect[head];
+    if (qualified && recovery.edidKnown) {
+        const auto edid = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); });
+        if (edid.Valid()) {
+            g_dpWatch[head].Edid(edid.hash);
+            if (!recovery.SinkMatches(true, edid.hash)) {
+                aux.Release();
+                report("different-sink-EDID", -22);
+                return false;
+            }
+        }
+    }
+    aux.Release();
+    if (!qualified) { report("sink-qualification", -5); return false; }
+    if (head == 0) {
+        // Window 0 is an adoption of the existing firmware mode. The known
+        // board does not make an unprogrammed raster or SOR a safe mode.
+        if (!DpRouteAttached(0) || !g_driver.Head0Intact()) {
+            report("no-qualified-GOP-route", -22);
+            return false;
+        }
+        if (!trained) { report("GOP-link-not-trained", -11); return false; }
+    }
+    // A driver failure may leave the presenter published. Reconstruct only
+    // this output through its existing preflight and first-flip path.
+    g_presenter[head].active = false;
+    const bool ready = head ? Presenter1OnLocked() : PresenterOnLocked();
+    if (!ready) { report("presenter-bring-up", -5); return false; }
+    RefreshDpPresenterLocked(head);
+    RememberDpStream(head);
+    if (head && nvdisp::DpLinkConfigValid(g_head.cfg.dp.bw, g_head.cfg.dp.nr))
+        recovery.Remember(g_head.cfg.dp.bw, g_head.cfg.dp.nr);
+    else if (trained)
+        recovery.Remember(config[0], config[1] & 0x1f);
+    recovery.streamPending = false;
+    recovery.manualPending = false;
+    recovery.Rearm(now);
+    recovery.rmRetryUntil = 0;
+    // Reconfirm through the ordinary trained-link path before Glass requires
+    // this head, including when only the second head was absent at boot.
+    recovery.Pause();
+    __atomic_or_fetch(&g_dpPausedHeads, 1u << head, __ATOMIC_RELEASE);
+    g_dpWatch[head].nextSample = now;
+    report("presenter-mapped", 0);
+    return true;
 }
 #endif
 
 void DpWatchThread(void*)
 {
+#if defined(BROOK_NV_GSP)
+    bool subscribed = false;
+#endif
     for (;;) {
         SchedulerSleepMs(g_dpRecoverEnabled ? 100 : 1000);
+        if (!ShutdownLaunchAllowed()) return;
         NvAuxLock* lock = NvAuxSharedLock();
         if (!NvAuxTryAcquire(lock)) {
             __atomic_add_fetch(&g_dpWatchBusy, 1u, __ATOMIC_RELAXED);
@@ -1505,8 +1664,14 @@ void DpWatchThread(void*)
         const uint64_t now = ApicTickCount();
         bool hpdEvent = false, repaint = false;
         uint32_t freshHpd = 0;
+        uint32_t publish = 0;
 #if defined(BROOK_NV_GSP)
-        if (g_dpRecoverEnabled) {
+        if (g_dpRecoverEnabled && NvGspDispRmInfoGet().rmUp) {
+            if (!subscribed) {
+                const bool events = NvGspDpSubscribeLocked();
+                subscribed = true;
+                KPrintf("nv-dp-watch: RM HPD and IRQ subscription %s\n", events ? "ready" : "incomplete");
+            }
             const uint32_t events = NvGspDpTakeEventsLocked(freshHpd);
             hpdEvent = events != 0;
             if (hpdEvent) {
@@ -1519,7 +1684,7 @@ void DpWatchThread(void*)
             repaint |= PollDisplayLink(head, now, hpdEvent, freshHpd);
 #if defined(BROOK_NV_GSP)
         if (g_dpRecoverEnabled && NvGlassPausedHeadMask()) {
-            g_driver.Tick(NvGlassUnavailableHeadMask());
+            g_driver.Tick(DisplayTickUnavailableLocked());
             if (g_dpReconnect[0].paused && g_glassCopyHead >= NvGlassHeads &&
                 g_glassCaptureSlot < 0)
                 (void)CeFinishLocked();
@@ -1527,9 +1692,24 @@ void DpWatchThread(void*)
                 if (DpIdleBlankedAux() != kDpWatchRoutes[head].aux)
                     TryDpRecoveryLocked(head, now);
         }
+        if (g_dpRecoverEnabled)
+            for (unsigned head = 0; head < NvGlassHeads; ++head)
+                if (TryDpReadmissionLocked(head, now, hpdEvent)) publish |= 1u << head;
 #endif
         NvAuxRelease(lock);
+        if (publish & 1u) {
+            NvLayerSetRetireHook(NvLayerRetireLocked);
+            CompositorSetPrimaryPresenter(&g_presenterOps);
+        }
+        if (publish & 2u) Head1Publish();
+        repaint |= publish != 0;
         if (repaint) { CompositorMarkDirty(); CompositorWake(); }
+#if defined(BROOK_NV_GSP)
+        if ((publish & 1u) && !g_dpDisplayAutostarted) {
+            g_dpDisplayAutostarted = true;
+            NvGspAutostart();
+        }
+#endif
     }
 }
 
@@ -1542,10 +1722,8 @@ void StartDpWatch()
     const bool match = ReadVbios() &&
         nvdisp::VbiosHash(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}) == kVbiosHash;
 #if defined(BROOK_NV_GSP)
-    if (match && g_dpRecoverEnabled && !NvGspDispRmInfoGet().rmUp) {
-        g_dpRecoverEnabled = false;
-        KPrintf("nv-dp-watch: recovery disabled, RM unavailable\n");
-    }
+    if (match && g_dpRecoverEnabled && !NvGspDispRmInfoGet().rmUp)
+        KPrintf("nv-dp-watch: sink discovery available; RM retrain unavailable\n");
     if (match && g_dpRecoverEnabled)
         for (unsigned head = 0; head < 2; ++head)
             if (g_presenter[head].active && DpRouteAttached(head)) RememberDpStream(head);
@@ -1553,14 +1731,6 @@ void StartDpWatch()
     NvAuxRelease(lock);
     if (!match) { KPrintf("nv-dp-watch: board routes not qualified\n"); return; }
     if (!observe && !g_dpRecoverEnabled) return;
-#if defined(BROOK_NV_GSP)
-    if (g_dpRecoverEnabled) {
-        NvAuxAcquire(lock);
-        const bool events = NvGspDpSubscribeLocked();
-        NvAuxRelease(lock);
-        KPrintf("nv-dp-watch: RM HPD and IRQ subscription %s\n", events ? "ready" : "incomplete");
-    }
-#endif
     if (auto* thread = KernelThreadCreate("nv_dp_watch", DpWatchThread, nullptr, 3)) {
         __atomic_store_n(&g_dpWatchEnabled, true, __ATOMIC_RELEASE);
         SchedulerAddProcess(thread);
@@ -1619,25 +1789,30 @@ void DesktopStartThread(void*){
     const auto flag = BootFeatureOverride("nv-dp-reconnect", features::Platform::Nvidia);
     const bool recover = !flag.data || features::Matches(flag, {"on", 2});
 #endif
+    const bool second = !FileExists("/etc/nv-no-second-head");
     NvAuxLock* lock=NvAuxSharedLock();
     NvAuxAcquire(lock);
 #if defined(BROOK_NV_GSP)
     g_dpRecoverEnabled = recover;
+    g_dpDesiredHeads = second ? 3u : 1u;
 #endif
     EnsureRunners();
-    bool ok=Configure();
-    if(ok){g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;ok=PresenterOnLocked();}
+    const bool configured=Configure();
+    bool ok=false;
+    if(configured){g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;ok=PresenterOnLocked();}
+    const bool canWatch = configured && g_dpRecoverEnabled && ReadVbios() &&
+        nvdisp::VbiosHash(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}) == kVbiosHash;
     NvAuxRelease(lock);
     if(ok){
         NvLayerSetRetireHook(NvLayerRetireLocked);
         CompositorSetPrimaryPresenter(&g_presenterOps);
         BootFeatureApplied(kRmDisplayFeature);
     }
-    else{KPrintf("nv-display: bring-up failed; the desktop stays on the GOP framebuffer\n");return;}
+    else{KPrintf("nv-display: bring-up failed; the desktop stays on the GOP framebuffer\n");if(!canWatch)return;}
     // D3: the second monitor (conn2) joins unless /etc/nv-no-second-head exists. The head-1
     // preflight reads the sink's DPCD first and refuses without one; DP training takes
     // ~1-2 s, during which head 0 presents are deferred (try-lock busy).
-    if(!FileExists("/etc/nv-no-second-head")){
+    if(ok && second){
         NvAuxAcquire(lock);
         const bool on1=Presenter1OnLocked();
         NvAuxRelease(lock);
@@ -1645,7 +1820,10 @@ void DesktopStartThread(void*){
         else KPrintf("nv-display: head 1 bring-up failed or no sink; the desktop stays on head 0\n");
     }
 #if defined(BROOK_NV_GSP)
-    NvGspAutostart();   // GSP-RM (p4 keep-display) + CE present, unless /etc/nv-gsp-no-autostart
+    if (ok) {
+        g_dpDisplayAutostarted = true;
+        NvGspAutostart();
+    }
 #endif
     StartDpWatch();
 }
@@ -1788,7 +1966,14 @@ uint32_t NvGlassBlankedHeadMask(){
 }
 
 uint32_t NvGlassUnavailableHeadMask() {
-    return NvGlassBlankedHeadMask() | NvGlassPausedHeadMask();
+    uint32_t mask = NvGlassBlankedHeadMask() | NvGlassPausedHeadMask();
+    if (__atomic_load_n(&g_dpWatchEnabled, __ATOMIC_ACQUIRE) && g_dpRecoverEnabled)
+        for (unsigned head = 0; head < NvGlassHeads; ++head)
+            if (!__atomic_load_n(&g_presenter[head].active, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(reinterpret_cast<const uint8_t*>(&g_driver.out[head]), __ATOMIC_ACQUIRE)
+                    != uint8_t(nvdisp::OutState::Live))
+                mask |= 1u << head;
+    return mask;
 }
 
 void NvGlassLogRefusal(NvGlassRefusal reason,NvGlassStage stage,int64_t error,uint32_t head,uint32_t detail){
@@ -2056,7 +2241,9 @@ int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const 
         nvdisp::ClientSurface image{};
         if (!nvdisp::ClientScanoutSurface({address,rect.w,rect.h,stride,nvdisp::c57e::FORMAT_X8R8G8B8},
                 extent,g_runner.base.clientIsoLimit,block,blockHeight,image)) return -22;
-        g_driver.Tick(NvGlassUnavailableHeadMask());
+        const uint32_t unavailable=DisplayTickUnavailableLocked();
+        if (unavailable & (1u<<head)) return -11;
+        g_driver.Tick(unavailable);
         retired.CollectLocked();
         if (!NvGlassReadyLocked(head) || f.clientUncertain) return -95;
         int8_t free=-1;
@@ -2131,7 +2318,7 @@ bool NvGlassWithNeutralFronts(const RtxNeutralFrame (&frames)[2],uint32_t heads,
 {
     NvAuxLock* lock=NvAuxSharedLock();
     if(!PairingAuxAcquire(lock))return false;
-    g_driver.Tick(NvGlassUnavailableHeadMask());
+    g_driver.Tick(DisplayTickUnavailableLocked());
     const uint64_t owner=DesktopNvRendererCurrentOwner();
     bool complete=heads && !(heads&~3u);
     if(cleanup && (g_glassCopyHead<NvGlassHeads || g_glassCaptureSlot>=0 || g_ceStopPending ||
@@ -2173,7 +2360,7 @@ uint32_t NvGlassNeutralFrontState(const RtxNeutralFrame (&frames)[2],uint32_t he
 {
     NvAuxLock* lock=NvAuxSharedLock();
     if(!PairingAuxAcquire(lock))return 0x100u|0xffu;
-    g_driver.Tick();
+    g_driver.Tick(DisplayTickUnavailableLocked());
     const uint64_t owner=DesktopNvRendererCurrentOwner();
     uint32_t state=0;
     for(unsigned head=0;head<NvGlassHeads && head<2;++head) {
@@ -2196,7 +2383,7 @@ RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
     // visible (closed to exports); Dismiss clears that before cleanup.
     if(frame.head<NvGlassHeads && g_rtxPairingCaptureFence.Holds(frame.generation,true) &&
        NvGlassPairingConnectedLocked(frame.head)) {
-        g_driver.Tick(NvGlassUnavailableHeadMask());
+        g_driver.Tick(DisplayTickUnavailableLocked());
         receipt=lease.VisiblePrompt(g_driver.f[frame.head],DesktopNvRendererCurrentOwner(),
                                     NvGlassPairingConnectedLocked(frame.head),InputLatestSequence);
     }
@@ -2283,7 +2470,9 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             refusal=NvGlassRefusal::Geometry;
             return -116;
         }
-        g_driver.Tick(NvGlassUnavailableHeadMask());
+        const uint32_t unavailable=DisplayTickUnavailableLocked();
+        if (unavailable & (1u<<head)) return -11;
+        g_driver.Tick(unavailable);
         if(refuseHead(NvGlassStage::Tick))return -95;
         // The legacy head-0 presenter shares this CE channel.
         if(g_presenter[0].ceInflight && !CeFinishLocked(true)){++p.glassCeBusy;return -11;}
@@ -2562,6 +2751,8 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
             !(NvGlassBlankedHeadMask()&(1u<<head)) && NvAuxSinkDetect(kDpWatchRoutes[head].aux)!=0;
         ReapGlassCaptureLocked();
         if (exactHead && !live) return NvGlassCaptureResult::Missing;
+        if (exactHead && g_driver.f[head].flipLogN <= p.captureAfterFlip && p.captureAfterFlip)
+            return NvGlassCaptureResult::Busy;
         if(g_glassCaptureSlot>=0 || g_ceStopPending)return NvGlassCaptureResult::Busy;
         if(!g_ceReadback.Available() || !p.width || p.width>4096 || !p.height || p.height>2160 ||
            p.pitchPx<p.width || SessionLocked())
@@ -2569,7 +2760,9 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
         const uint64_t session=SessionLockCaptureEpoch();
         const auto& f=g_driver.f[head];
         const int8_t front=f.front;
-        if (LiveFlipper::IsClient(front) && !f.clientUncertain && !f.clientStopped && f.flipLogN) {
+        const uint64_t linkEpoch=p.linkEpoch;
+        if (LiveFlipper::IsClient(front) && !f.clientUncertain && !f.clientStopped &&
+            f.flipLogN > p.captureAfterFlip) {
             const auto& offer=g_directScanout[head][front-LiveFlipper::kFirstClient];
             const auto& flip=f.flipLog[(f.flipLogN-1)%LiveFlipper::kFlipLog];
             if (offer.prime && offer.captureAddress && offer.captureEpoch &&
@@ -2596,7 +2789,8 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
                     if (g_glassCaptureSlot>=0) return NvGlassCaptureResult::Busy;
                     return live ? NvGlassCaptureResult::Live : NvGlassCaptureResult::Missing;
                 }
-                if (SessionLocked() || session!=SessionLockCaptureEpoch() || WmCaptureProtectionEpoch())
+                if (p.linkEpoch!=linkEpoch || SessionLocked() ||
+                    session!=SessionLockCaptureEpoch() || WmCaptureProtectionEpoch())
                     return NvGlassCaptureResult::Busy;
                 return NvGlassCaptureResult::Ready;
             }
@@ -2622,7 +2816,8 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
         const bool copied=ReadGlassSlotLocked(lock,true,pixels,p.width,p.height,p.width,p.vram[slot],p.pitchPx*4);
         g_glassCaptureCopying=false;
         ReapGlassCaptureLocked();
-        if(!copied || p.capture.slots[slot].order!=stamp.order || SessionLocked() || !stamp.Eligible(SessionLockCaptureEpoch(),WmCaptureProtectionEpoch()))
+        if(!copied || p.linkEpoch!=linkEpoch || p.capture.slots[slot].order!=stamp.order ||
+           SessionLocked() || !stamp.Eligible(SessionLockCaptureEpoch(),WmCaptureProtectionEpoch()))
             return NvGlassCaptureResult::Busy;
         return NvGlassCaptureResult::Ready;
     }();
@@ -2640,8 +2835,10 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
     const bool copied=[&]{
         auto& p=g_presenter[head];
         if(!p.active)return true;
+        const uint32_t unavailable=DisplayTickUnavailableLocked();
+        if (unavailable & (1u<<head)) return false;
         if(width!=p.width || height!=p.height)return false;
-        g_driver.Tick(NvGlassUnavailableHeadMask());
+        g_driver.Tick(unavailable);
         const int8_t front=g_driver.f[head].front;
         if(!g_driver.Live(head) || front<0 || front>=int8_t(p.nbuf))return false;
         const uint32_t* src=p.px[front];
@@ -2655,6 +2852,7 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
         g_glassCaptureHead = head;
         const bool unlock = lock->FrameUnlocked();
         const uint32_t pitch = p.pitchPx;
+        const uint64_t linkEpoch = p.linkEpoch;
         bool ok = true;
         if (!src) {
             ok = ReadGlassSlotLocked(lock,unlock,pixels,width,height,stride,p.vram[front],pitch*4);
@@ -2666,7 +2864,7 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
         }
         g_glassCaptureCopying=false;
         ReapGlassCaptureLocked();
-        return ok;
+        return ok && p.linkEpoch == linkEpoch;
     }();
     NvAuxRelease(lock);
     if (!RtxPairingCaptureCanExport(pairingEpoch)) {
@@ -3324,10 +3522,11 @@ bool NvDispHandle(const char* command){
         // `driver desktop on|off|on1|off1|status|stats [reset]|anim on|off`: the compositor presents into
         // head 0's flips (D2) and head 1's as a second output (D3). `off` takes both down.
         if(strncmp(v,"desktop",7)==0){v+=7;while(*v==' ')++v;
-            if(strncmp(v,"on1",3)==0){const bool ok=Presenter1OnLocked();NvAuxRelease(lock);if(ok)Head1Publish();PresenterStatus();return true;}
-            if(strncmp(v,"off1",4)==0){Presenter1OffLocked();NvAuxRelease(lock);Head1Unpublish();PresenterStatus();return true;}
-            if(strncmp(v,"on",2)==0){const bool ok=PresenterOnLocked();NvAuxRelease(lock);if(ok){NvLayerSetRetireHook(NvLayerRetireLocked);CompositorSetPrimaryPresenter(&g_presenterOps);}PresenterStatus();return true;}
+            if(strncmp(v,"on1",3)==0){g_dpDesiredHeads|=2u;const bool ok=Presenter1OnLocked();NvAuxRelease(lock);if(ok)Head1Publish();PresenterStatus();return true;}
+            if(strncmp(v,"off1",4)==0){g_dpDesiredHeads&=~2u;Presenter1OffLocked();NvAuxRelease(lock);Head1Unpublish();PresenterStatus();return true;}
+            if(strncmp(v,"on",2)==0){g_dpDesiredHeads|=1u;const bool ok=PresenterOnLocked();NvAuxRelease(lock);if(ok){NvLayerSetRetireHook(NvLayerRetireLocked);CompositorSetPrimaryPresenter(&g_presenterOps);}PresenterStatus();return true;}
             if(strncmp(v,"off",3)==0){
+                g_dpDesiredHeads=0;
                 if(g_presenter[1].active)Presenter1OffLocked();
                 g_presenter[0].active=false;NvAuxRelease(lock);Head1Unpublish();CompositorSetPrimaryPresenter(nullptr);
                 NvAuxAcquire(lock);g_driver.out0External=false;(void)g_driver.Down0();NvAuxRelease(lock);PresenterStatus();return true;}
@@ -3402,7 +3601,7 @@ NvHead0Arm NvDispHead0Fence(bool on,const char* why){
         // let an armed flip land (the presenter's Tick moves it to Idle) before RM work starts
         for(int i=0;i<100;++i){
             NvAuxLock* lock=NvAuxSharedLock();NvAuxAcquire(lock);
-            if(g_driver.Live(0))g_driver.Tick(NvGlassUnavailableHeadMask());
+            if(g_driver.Live(0))g_driver.Tick(DisplayTickUnavailableLocked());
             const bool armed=(g_driver.Live(0)&&g_driver.f[0].state==nvdisp::FlipState::Armed) ||
                              g_glassCopyHead == 0 || g_glassCaptureSlot >= 0;
             NvAuxRelease(lock);

@@ -183,7 +183,7 @@ template<typename B> struct NvDisplayDriver{
                 l.raw("\",\"mode\":");l.dec(f[o].kickMode);l.raw("}\n");b->emit(l.t);}
         }
         const uint64_t now=b->nowUs();
-        if(!(pausedHeads&1u)&&AnyLive()&&now-lastCheckUs>1000000){lastCheckUs=now;if(!Head0Intact()){++invariantFails;
+        if(!(pausedHeads&1u)&&Live(0)&&now-lastCheckUs>1000000){lastCheckUs=now;if(!Head0Intact()){++invariantFails;
             Msg("WARNING","head-0 invariant changed (raster/pclk/SOR1/window-0 owner): taking all outputs down");Quiesce();}}
     }
     bool Head0Intact(){

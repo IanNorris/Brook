@@ -71,6 +71,39 @@ struct DpLinkWatch {
     }
 };
 
+// An unbound connector has no link training state to restore. Probe it without
+// touching scanout, then let the normal bring-up qualify the mode and route.
+struct DpReadmission {
+    static constexpr uint64_t SampleMs = 2000;
+    static constexpr uint64_t RetryMs = 10000;
+    uint64_t nextSample = 0, nextAttempt = 0, nextLog = 0;
+    bool sawAbsent = false;
+
+    bool Sample(uint64_t now, bool event)
+    {
+        if (!event && now < nextSample) return false;
+        nextSample = now + SampleMs;
+        return true;
+    }
+    bool Try(uint64_t now, bool hpd)
+    {
+        if (!hpd) {
+            sawAbsent = true;
+            return false;
+        }
+        if (!sawAbsent && now < nextAttempt) return false;
+        sawAbsent = false;
+        nextAttempt = now + RetryMs;
+        return true;
+    }
+    bool Log(uint64_t now)
+    {
+        if (now < nextLog) return false;
+        nextLog = now + RetryMs;
+        return true;
+    }
+};
+
 struct DpReconnect {
     static constexpr uint8_t MaxAttempts = 4;
     uint64_t edid = 0;

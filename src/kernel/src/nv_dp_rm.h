@@ -14,6 +14,7 @@ constexpr uint32_t kRmHotplugNotify = 1, kRmDpIrqNotify = 7;
 
 struct DpRmResult {
     uint32_t command = 0, status = 0, displayId = 0, trainError = 0, retryMs = 0;
+    uint32_t trainCommand = 0, trainData = 0;
     bool controlOk = false;
 };
 struct DpRmActive { uint32_t subdevice, head, flags, displayId; };

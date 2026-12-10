@@ -5254,6 +5254,8 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
         auto train = DpRmTrainSink(active.displayId, rate, lanes, cap2, cap3);
         // Keep the sink training's framing consistent with the committed stream.
         if (!stream.enhancedFraming) train.command &= ~(1u << 7);
+        result.trainCommand = train.command;
+        result.trainData = train.data;
         const bool ok = DpRmRestoreLink(control, train, stream, stage);
         result.trainError = train.error;
         if (!ok && (api.status == 0x03 || api.status == 0x17)) result.retryMs = train.retryMs;
