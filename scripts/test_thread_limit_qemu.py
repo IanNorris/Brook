@@ -34,11 +34,13 @@ def main():
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--memory', default='4096', help='Guest MiB (kernel stacks are 256 KiB per task)')
     parser.add_argument('--mode', default='suite', help='tlprobe mode and arguments, e.g. "pthread 900"')
+    parser.add_argument('--source', type=Path, default=root / 'src/tests/test_thread_limit_guest/main.c',
+                        help='Guest probe source; e.g. src/tests/test_compat_errno_guest/main.c with --mode compat')
     args = parser.parse_args()
     base = args.output.resolve(); base.mkdir(parents=True, exist_ok=False)
     elf = base / 'TLPROBE.ELF'
     run(os.environ['MUSL_CC'], '-static', '-Wall', '-Wextra', '-Werror', '-O2',
-        root / 'src/tests/test_thread_limit_guest/main.c', '-o', elf, '-lpthread')
+        args.source.resolve(), '-o', elf, '-lpthread')
     probe = base / 'probe'
     scheduler = ['--driver', 'sched_eevdf'] if args.scheduler else []
     run(sys.executable, root / 'scripts/make_uefi_probe.py', '--build', args.build, '--output', probe,
@@ -86,8 +88,8 @@ def main():
     print(json.dumps(result))
     print('THREAD_LIMIT_QEMU', verdict.upper().replace(' ', '_'), flush=True)
     passed = verdict == 'done' and not result['unhealthy']
-    if args.mode == 'task-capacity':
-        passed &= 'TLP_DONE mode=task-capacity rc=0' in lines
+    if args.mode in ('task-capacity', 'compat'):
+        passed &= f'TLP_DONE mode={args.mode} rc=0' in lines
     return 0 if passed else 1
 
 
