@@ -397,7 +397,17 @@ static int mode_fork(unsigned n)
     report("fork", created, n, error ? "fork" : NULL, error, now_us() - start);
     close(wake[1]);
     close(wake[0]);
-    for (unsigned i = 0; i < created; ++i) waitpid(pids[i], NULL, 0);
+    for (unsigned i = 0; i < created; ++i) {
+        int status;
+        pid_t waited;
+        do {
+            waited = waitpid(pids[i], &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited != pids[i] || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "TLP_BAD_CHILD pid=%d wait_result=%d\n", pids[i], waited);
+            error = ECHILD;
+        }
+    }
     return error ? 1 : 0;
 }
 
