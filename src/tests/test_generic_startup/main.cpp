@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "generic_startup.h"
+#include "dell_input_diagnostics.h"
 #include "boot_logo.h"
 #include "shell.h"
 #include "module.h"
@@ -20,6 +21,7 @@ bool markerDirectory = false, markerSymlink = false, optionalTypes = false;
 uint16_t markerMode = 0;
 unsigned markerReads = 0;
 bool operators = false;
+bool dellDiagnostics = false, diagnosticModule = false;
 bool ready = true;
 bool controllerLoaded = false;
 bool late = false;
@@ -47,10 +49,11 @@ unsigned Count(const char* event) {
 
 namespace brook {
 bool DebugBridgeV3Available() { return operators; }
+bool DellNormalInputDiagnostics() { return dellDiagnostics; }
 unsigned DebugBridgeV3OperatorKeyCount() { return operators ? 1 : 0; }
 ModuleHandle* ModuleLoad(const char* path) {
     events.emplace_back(path);
-    if (!std::strcmp(path, GenericInstalledXhciPath)) {
+    if (!std::strcmp(path, GenericInstalledXhciPath) || !std::strcmp(path, GenericDiagnosticXhciPath)) {
         assert(!controllerLoaded);
         controllerLoaded = true;
         late = true;
@@ -87,6 +90,10 @@ int VfsLstatPath(const char* path, VnodeStat* out) {
         out->isDir = markerDirectory;
         out->isSymlink = markerSymlink;
         return 0;
+    }
+    if (!std::strcmp(path, GenericDiagnosticXhciPath)) {
+        events.emplace_back("diagnostic-stat");
+        return diagnosticModule ? 0 : -2;
     }
     if (!std::strcmp(path, "/drivers/E1000.MOD"))
         out->isDir = optionalTypes;
@@ -199,6 +206,9 @@ int main(int argc, char** argv) {
     if (validIdentity) installedIdentity = "5e7238873728409d8e449133cfcd9da0\n";
     if (profile == "identity-zero") installedIdentity = "00000000000000000000000000000000\n";
     failEarly = profile == "failed-early";
+    // Dell input diagnostic boots prefer the INITRD's matched full xHCI; others keep /nix.
+    dellDiagnostics = profile == "diagnostic-xhci" || profile == "diagnostic-absent";
+    diagnosticModule = profile == "diagnostic-xhci" || profile == "diagnostic-off";
     markerDirectory = profile == "marker-directory";
     markerSymlink = profile == "marker-symlink";
     const bool specialMarker = profile == "marker-special";
@@ -259,7 +269,10 @@ int main(int argc, char** argv) {
     GenericStartupAfterCheckedStore();
     GenericStartupAfterCheckedStore(); // already continued
     const unsigned lateXhci = unsigned(!recovery && !earlyXhci);
-    assert(Count(GenericInstalledXhciPath) == lateXhci);
+    const unsigned diagnosticXhci = unsigned(lateXhci && dellDiagnostics && diagnosticModule);
+    assert(Count(GenericDiagnosticXhciPath) == diagnosticXhci);
+    assert(Count(GenericInstalledXhciPath) == lateXhci - diagnosticXhci);
+    assert(Count("diagnostic-stat") == unsigned(lateXhci && dellDiagnostics));
     assert(Count("net-poll") == lateXhci && Count("generic_late_dhcp") == lateXhci);
     assert(Count("compositor-init") == unsigned(!recovery));
     assert(Count("compositor-start") == unsigned(!recovery && initFramebuffer));

@@ -37,3 +37,49 @@ What would be signed once the above is fixed: per arm, (a) the capsule `INITRD.s
 - Legacy HWUPSYS does not understand the generic `BROOK.CFG`/`PAIR.SIG` layout, and the generic managed updater (`8f87398a`) is not in 13c8efe2.
 
 So neither slot B staging nor the `[operators]` stanza can be written over the bridge. The fallback is one attended rescue-stick session. Mount the ESP read-write, back up `BROOK.CFG`, `BROOK/SLOTS/B/*` and `BROOK/STATE/TRIAL.BIN`, write the B payloads and `PAIR.SIG`, add `trial=B`, `trial-id` and `[operators]`, read everything back, and verify `PAIR.SIG` against the production public key with `signed_boot_pair.verify_manifest`. The operators stanza can go in during that same session even without the arms.
+
+## d2ea6990: blockers fixed, kit and KVM rehearsal (10 Dec, supersedes 918adde1)
+
+- **Activation gate and its reasoning.** The installed generic loader hands off no guard slot and
+  no verified-kernel digest. It does hand off the install policy, and only after verifying a signed
+  normal pair: it halts when no pair verifies, and Recovery boots set `BootTimingRecovery` with no
+  policy. `DellNormalInputDiagnostics()` therefore needs three things: generic build, not Recovery,
+  and `BootTimingInstallPolicy` with a present handoff (`lastlog.cpp`). That is the smallest existing
+  signal that means "verified normal pair" on this loader, with no loader change.
+  - Boot identity in the lastlog header is the lastlog `boot_id` plus the kernel's measured INITRD
+    SHA-256. That digest names the signed arm exactly: normal `9d56885d…`, skip `efb6b552…`.
+  - The skip marker is still latched only when that gate holds, so never in Recovery.
+- **Slot-safe xHCI.** Each diagnostic INITRD carries its kernel's matched full xHCI as
+  `DRIVERS/XHCIDIAG.MOD`. On a gated boot, the late xHCI loads it from the INITRD if it is a regular
+  file, else falls back to `/nix/boot/drivers/XHCI.MOD` (`generic_startup.cpp`). The A kernel
+  (775a8cd6) has no such code and still loads the unchanged /nix module e8995c9c. Nothing in the
+  installed root changes.
+  - Builder `8bd92f67` (branch `claude/dell-aux-diagnostics-builder-10dec`) adds the normal profile
+    `dell-diagnostic`. It requires the module in `dell-diagnostic` and `dell-xhci-skip` and refuses it
+    in default, early-network and Recovery.
+- **Set** `build/unsigned-dell-input-diagnostics-d2ea6990`, SHA256SUMS `36926a22…`.
+  - Kernel `2eff9ebf…`, 6,790,672 bytes (1,597,936 bytes under 8 MiB).
+  - Module exports resolve: 17 modules and 5 selected, 169 exports.
+  - FAT readback: normal and skip differ only by the marker; XHCIDIAG equals `xhci.mod` `5bf6bffb…`;
+    the other members equal the reference.
+- **Host checks.**
+  - Syntax: 14 arms pass. The 12 previous arms plus `generic_startup` with and without the generic
+    build.
+  - Focused ctest 28/28 (`dell-diag-focused-ctest.log`): test_generic_startup with 3 new
+    diagnostic-xhci modes, test_ps2_aux_reset, test_xhci_ownership and test_lastlog_format.
+  - Builder and release verifier unit tests 23/23 (`dell-diagnostic-profile-host-lz4.log`).
+- **Kit** `build/proof/kit/dell-diag-kit.py` (messages, pairs, finalize, verify-slot). Production kit
+  `build/dell-diag-kit-d2ea6990-production`; owner commands are in `OWNER-SIGNING.md`.
+- **KVM rehearsal** (`dell-diag-rehearsal.log`). A new disposable Ed25519 key was destroyed after use.
+  The fixture EFI was built from the frozen production source; its control build reproduced
+  3e472c44. The 13c8efe2-equivalent fixture install was re-keyed (`kit/rehearsal-rekey.py`). The
+  arms were staged by `kit/rehearsal-stage.sh` with `trial=B`, `trial-id=1001` and `[operators]`.
+  - Normal trial: B booted once, `operators=1 ready=1`, XHCIDIAG loaded, and the lastlog
+    `Dell input diagnostics ... initrd_sha256=9d56885d… xhci_skip=0` with `DELL_XHCI handoff=normal`.
+  - Next boot: `Trial skipped: this trial-id was already used.` A loaded `/nix/boot/drivers/XHCI.MOD`
+    (736,720 bytes, e8995c9c read back from ext2) and registered the USB mouse. `operators=1 ready=1`.
+  - Skip trial: `xhci_skip=1`, `handoff=skip-no-cap` (QEMU's xHCI has no legacy capability, so it
+    still drives).
+  - All boots ended with a clean keyboard power-off, and both filesystems check clean afterwards.
+- **Install path.** The rescue-stick session is in `OWNER-RESCUE-SESSION.md`. The paired Command
+  bridge cannot write the ESP (see above).

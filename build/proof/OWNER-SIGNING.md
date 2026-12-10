@@ -1,34 +1,66 @@
-# Dell input diagnostics 918adde1, pre-paired (10 Dec)
+# Dell input diagnostics d2ea6990: owner signing (supersedes 918adde1, 10 Dec)
 
-**HOLD: do not sign yet (follow-up review, 10 Dec).** On the installed generic loader the 918adde1
-diagnostics never activate, and the matched full `xhci.mod` would break the confirmed A fallback. See
-`LANE.md`, "Signing and install follow-up". The rest of this section still applies to a fixed set.
+Do not sign 918adde1: its diagnostics are inert under the installed loader. Sign the d2ea6990 kit.
+It signs two diagnostic arms for the **inactive slot B** only. A (13c8efe2), Recovery, the EFI and
+the installed root are untouched. Installation is the rescue-stick session in
+`build/proof/OWNER-RESCUE-SESSION.md`, which also adds the bridge `[operators]` stanza. KVM rehearsal
+with a disposable key: `build/proof/dell-diag-rehearsal.log`.
 
-Sign the existing matched unsigned set `build/unsigned-dell-input-diagnostics-918adde1` unchanged
-(both arms; `sha256sum -c SHA256SUMS` 11/11, SHA256SUMS digest
-`e83d5935fc810aef36d04b093e0aaef4b14af5f7bbf0fa150fcdc0861e3617f2`), with the same owner procedure.
-No rebuild: the generic Dell kernel and INITRD cannot carry operators (see `LANE.md`, "Pre-paired bridge").
+- Set `build/unsigned-dell-input-diagnostics-d2ea6990`, with SHA256SUMS digest
+  `36926a2264879b7944c26eef206884eac242c5c2decd39ed662cc2b498e6d607`.
+  - Kernel `2eff9ebf…`, 6,790,672 bytes (8 MiB limit).
+  - Raw INITRDs: normal `9d56885d…` (profile `dell-diagnostic`) and skip `efb6b552…` (profile
+    `dell-xhci-skip`). Both carry the matched full xHCI as `DRIVERS/XHCIDIAG.MOD`.
+- Kit `build/dell-diag-kit-d2ea6990-production`, with SHA256SUMS digest
+  `67c3651996b5a183a7efe37d843f0fbfde294ef360d748127ab269ce518b2153`. Bound inventory is
+  `f5a5f869…` (the Dell's installed `BROOK/INSTALL.INV`).
+- Four Ed25519 messages, in two phases:
 
-Pre-pairing is a separate, unsigned, device-local step on the Dell ESP `BROOK.CFG`, done in the same
-guarded session that installs the signed pair. Back up `BROOK.CFG` first, then add directly after the
-`[slots]` rows:
+| # | Message | SHA-256 |
+|---|---|---|
+| 1 | `normal/INITRD.signing-message` (capsule) | `7b8492346d39273025d61d8a9085d54d243bac6a2faf22ea8cdd4197120f1e7d` |
+| 2 | `skip/INITRD.signing-message` (capsule) | `e0849388448ef794d965dbf7b55877682f58a04203efa52e624e17211d115412` |
+| 3 | `normal/B.signing-message` (normal-role PAIR for SLOTS/B) | known after 1 |
+| 4 | `skip/B.signing-message` | known after 2 |
 
+```bash
+set -euo pipefail
+: "${owner_release_private_key:?Set the owner-host Ed25519 PEM path in this shell}"
+lane=/data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec
+kit=$lane/build/dell-diag-kit-d2ea6990-production
+tool=$lane/build/proof/kit/dell-diag-kit.py
+pub=/data/Programming/Brook/shared/dell/generic-release-key.pub.raw
+py=/nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3
+openssl=/nix/store/46fx7z9wfh7svbi9igjl04xwad9smq46-openssl-3.6.5-bin/bin/openssl
+export PYTHONDONTWRITEBYTECODE=1 BROOK_IMAGE_LZ4_LIBRARY=/nix/store/fy28r1ynjk65gnj898k9dabyvzz9mryc-lz4-1.10.0-lib/lib/liblz4.so.1
+sigs=$(mktemp -d)
+(cd "$kit" && sha256sum -c --quiet SHA256SUMS)
+printf '%s  %s\n' bb2ee4c09953e667ad1581bd7bf9aa7617855c84f8874a17d55c1c9964937795 "$pub" | sha256sum -c -
+printf '%s  %s\n' 7b8492346d39273025d61d8a9085d54d243bac6a2faf22ea8cdd4197120f1e7d "$kit/normal/INITRD.signing-message" \
+                  e0849388448ef794d965dbf7b55877682f58a04203efa52e624e17211d115412 "$kit/skip/INITRD.signing-message" | sha256sum -c -
+# Phase 1: the two capsules
+for arm in normal skip; do
+  "$openssl" pkeyutl -sign -rawin -inkey "$owner_release_private_key" \
+    -in "$kit/$arm/INITRD.signing-message" -out "$sigs/$arm-INITRD.sig"
+  test "$(wc -c < "$sigs/$arm-INITRD.sig")" -eq 64
+done
+"$py" -B "$tool" pairs "$kit" --public-key "$pub" --signatures "$sigs"
+# Phase 2: the two slot B pair manifests
+for arm in normal skip; do
+  "$openssl" pkeyutl -sign -rawin -inkey "$owner_release_private_key" \
+    -in "$kit/$arm/B.signing-message" -out "$sigs/$arm-B.sig"
+  test "$(wc -c < "$sigs/$arm-B.sig")" -eq 64
+done
+"$py" -B "$tool" finalize "$kit" --public-key "$pub" --signatures "$sigs"
+cat "$kit/MEDIA.json"
 ```
-[operators]
-key=6408c41cb81a4024636b0761dd9a66f823a6a040c4ffbe5759d3ada77659bccc
-```
 
-Read it back and confirm exactly one `[operators]` section with that key (RTX public policy
-`5f4f4429-public`, file `build/proof/bridge-v3-operators-rtx-public`, SHA-256
-`14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9`). A malformed `BROOK.CFG` makes
-the loader select signed Recovery. Also confirm `/nix/brook/debug-pairing` is absent on the installed
-root, or the pairing worker replaces the ESP operators. Expected boot lines: `BRIDGE_V3_LOCAL ...
-operators=1 ready=1` and `policy_sha256=14bc0148...`, then after the checked `/nix` mount the full xHCI
-(USB CDC-ECM, unchanged transport) brings up DHCP for the port-1234 v3 listener. KVM evidence:
-`build/proof/dell-prepair-kvm.log`.
-
-Skip-arm caveat: if the skip arm withholds the xHCI controller it also withholds the USB CDC-ECM
-Ethernet, so expect no bridge reachability on that arm; read its lastlog instead.
+- `pairs` checks each capsule signature against the production pin, and that the signed capsule
+  expands to the planned raw INITRD. Only then does it write the pair messages.
+- `finalize` checks the pair signatures, payloads, inventory binding and INITRD profile. It then
+  writes `<arm>/SLOTS-B/{KERNEL.ELF,INITRD.IMG,PAIR.SIG}` and `MEDIA.json`.
+- Neither step reads a private key. Hand `MEDIA.json` and the `SLOTS-B` directories to the rescue
+  session.
 
 # Owner signing: unified Dell candidate (claude/dell-unified-9dec, Option A)
 

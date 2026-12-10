@@ -1,0 +1,58 @@
+error: /data/Programming/Codex/Brook/build/int30s/.git/objects: ignoring alternate object stores, nesting too deep
+error: /data/Programming/Codex/Brook/build/int30s/.git/objects: ignoring alternate object stores, nesting too deep
+-- Configuring done (0.0s)
+-- Generating done (0.1s)
+-- Build files have been written to: /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel
+[1/12] cd /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel && /nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3 /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../../scripts/write_build_info.py /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../.. /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/build_info_generated.cpp
+[2/12] Checking module import/export symbol consistency
+check-module-symbols: all module imports resolve (17 modules, 169 kernel exports)
+[3/12] Building CXX object CMakeFiles/kernel.dir/src/generic_startup.cpp.obj
+[4/12] Building CXX object CMakeFiles/kernel.dir/src/generic_data_check.cpp.obj
+[5/12] Building CXX object CMakeFiles/kernel.dir/build_info_generated.cpp.obj
+[6/12] Building CXX object CMakeFiles/kernel.dir/src/lastlog.cpp.obj
+[7/12] Building CXX object CMakeFiles/kernel.dir/src/kernel.cpp.obj
+[8/12] Building CXX object CMakeFiles/kernel.dir/src/terminal.cpp.obj
+[9/12] Building CXX object CMakeFiles/kernel.dir/src/shell_service.cpp.obj
+[10/12] Building CXX object CMakeFiles/kernel.dir/src/shell.cpp.obj
+[11/12] Building CXX object CMakeFiles/kernel.dir/src/window.cpp.obj
+[12/12] Linking CXX executable BROOK.elf; Generating kernel symbol address table (rebuild to link it in)
+gen_ksym_table: 6244 function symbols written to /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/ksym_addr_table.cpp.tmp
+[1/5] cd /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel && /nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3 /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../../scripts/write_build_info.py /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/src/kernel/../.. /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/build_info_generated.cpp
+[2/4] Checking module import/export symbol consistency
+check-module-symbols: all module imports resolve (17 modules, 169 kernel exports)
+[3/4] Building CXX object CMakeFiles/kernel.dir/ksym_addr_table.cpp.obj
+[4/4] Linking CXX executable BROOK.elf; Generating kernel symbol address table (rebuild to link it in)
+gen_ksym_table: 6244 function symbols written to /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diagnostic-kernel/ksym_addr_table.cpp.tmp
+check-module-symbols: all module imports resolve (5 modules, 169 kernel exports)
+ffffffff80068ffa T DellXhciRecordHandoff
+ffffffff80068fee T DellXhciSkipLegacyHandoff
+{
+  "scope": "unsigned Dell input diagnostic inputs, no boot proof",
+  "kernel_source": "d2ea69905c244857fde4ff56ca39725c92b018fb",
+  "installer_source": "8bd92f6781c41c3cca9db4048908c0c6d7af22ea",
+  "kernel_bytes": 6790672,
+  "kernel_sha256": "2eff9ebffb3c18c4e23ec92ca24e1a4198c70d88cd8404fb8ad983547797eeae",
+  "normal_initrd_sha256": "9d56885d454490cddb16a6eaf3ae4214d5b41e95628619e12e375d9ea7493d72",
+  "skip_initrd_sha256": "efb6b55233750e8022ee79f437078d256140208a1e97bd088518ad427ecae1a5",
+  "only_fat_member_delta": "ETC/XHCI-SKIP-LEGACY-HANDOFF",
+  "reference_initrd_sha256": "91d5b368a73063410fadae33bf33e7928c9e85aef55c932506ecec9048d44e8c",
+  "modules": {
+    "ps2_kbd.mod": "b983d42756d665eb8d82e31d2c263682823031413eaf9d1c86db0b00706e007f",
+    "ps2_mouse.mod": "70649d8f59d47c89801dbedd5fb9b32c890d1a4a063d9e1e2719e0ee2c473deb",
+    "sched_eevdf.mod": "b6e18396e3c2d0f5d1a0c25f1d8a7ef92d14884f9df48ac543278a2fbfcfd955",
+    "xhci.mod": "5bf6bffbdb3368137ffdd5ccdbea61acbe8b36ac433f497ce918aa877dc1bbc1",
+    "xhci_bootstrap.mod": "778a4a82b41fedbc408031448a8133ce734d9fcd8872089eaaa19463cef26636"
+  }
+}
+BROOK.elf: OK
+MODULES.json: OK
+modules/ps2_kbd.mod: OK
+modules/ps2_mouse.mod: OK
+modules/sched_eevdf.mod: OK
+modules/xhci_bootstrap.mod: OK
+modules/xhci.mod: OK
+normal/INITRD.IMG: OK
+normal/RECEIPT.json: OK
+skip/INITRD.IMG: OK
+skip/RECEIPT.json: OK
+Matched unsigned diagnostic inputs only: /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/unsigned-dell-input-diagnostics-d2ea6990
