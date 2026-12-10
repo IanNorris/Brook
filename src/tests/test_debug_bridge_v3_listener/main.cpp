@@ -25,7 +25,9 @@ bool idle=false, hasEntropy=true;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool pairingBacking=true, revokeBeforeDispatch=false, revokeInDispatch=false;
 uint64_t retireBeforeDispatch=0, checkedVolume=7;
-unsigned pairedDispatches=0, dispatchSuite=0;
+unsigned pairedDispatches=0, dispatchSuite=0, connectedNotices=0;
+bool disconnectInNotice=false;
+uint8_t noticeOperator[32]{};
 bool lastRoleReadOnly=false;
 #endif
 
@@ -94,6 +96,20 @@ bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expect
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 bool UsbSystemPairingBackingAvailable(){return pairingBacking;}
 uint64_t UsbSystemPairingCheckedVolume(){return pairingBacking?checkedVolume:0;}
+void RtxPairingReportConnection(uint64_t generation,const uint8_t (&key)[32])
+{
+    ++connectedNotices;
+    std::memcpy(noticeOperator,key,sizeof(key));
+    BrookDebugPairingUiStatus view{};
+    assert(DebugBridgeV3ReadPairedStatus(view) && generation==view.generation &&
+           (view.flags&BROOK_DEBUG_PAIRING_CONNECTED));
+    if(disconnectInNotice) {
+        assert(!DebugBridgeV3DisconnectPaired(generation-1));
+        assert(DebugBridgeV3DisconnectPaired(generation));
+        assert(DebugBridgeV3ReadPairedStatus(view) && !(view.flags&BROOK_DEBUG_PAIRING_CONNECTED));
+    }
+}
+void RtxPairingReportDisconnection(){}
 bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool encrypted,bool readOnly)
 {
     assert(encrypted);
@@ -213,14 +229,24 @@ void VerifyPairedCommandRoles()
     pairingBacking=false;
     assert(!DebugBridgeV3PublishPairedPolicy(state,owner));
     pairingBacking=true;
-    assert(DebugBridgeV3PublishPairedPolicy(state,owner) && DebugBridgeV3PairedPolicyActive());
+    assert(DebugBridgeV3PublishPairedPolicy(state,owner,true) && DebugBridgeV3PairedPolicyActive());
+    BrookDebugPairingUiStatus view{};
+    assert(DebugBridgeV3ReadPairedStatus(view) && view.flags==BROOK_DEBUG_PAIRING_PERSISTENT);
+    assert(view.operator_count==1 && std::strlen(view.fingerprint[0])==64);
+    assert(!DebugBridgeV3DisconnectPaired(view.generation)); // idle pairing stays enrolled
+    disconnectInNotice=true;
+    assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==0);
+    assert(connectedNotices==1 && !std::memcmp(noticeOperator,state.operatorKey[0],32));
+    assert(DebugBridgeV3ReadPairedStatus(view) && view.flags==BROOK_DEBUG_PAIRING_PERSISTENT);
+    disconnectInNotice=false;
     assert(!DebugBridgeV3PublishPairedPolicy(state,owner)); // replacement needs a revoke first
     assert(Serve(rw).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==1 && !lastRoleReadOnly);
     assert(Serve(ro,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
     assert(Serve(rw,false,true).size()>BrookBridgeV3DeviceServerBytes && pairedDispatches==2 && lastRoleReadOnly);
     // A stale boot pin learns the new boot from the signed challenge only.
+    const auto notified=connectedNotices;
     assert(Serve(PairedRequest(state,secret,"@123 bridge status\n",true)).size()==BrookBridgeV3DeviceServerBytes);
-    assert(pairedDispatches==2);
+    assert(pairedDispatches==2 && connectedNotices==notified);
     // MC's unbound status probe (operation 0, zero boot) also only learns the
     // boot: suite 2 needs the exact boot even for status, unlike suite 1. The
     // client must retry with the boot from the verified challenge.

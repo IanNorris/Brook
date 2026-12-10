@@ -190,6 +190,7 @@ bool ShellServiceRobotAction(RobotAction kind, const char* argument)
     return true;
 }
 bool SystemNoticeHasHistory() { return false; }
+bool SystemNoticeHasLive() { return false; }
 bool SystemNotificationsEnabled() { return fixtureNotificationsEnabled; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
     CHECK(fixtureTray.itemCount || fixtureTray.notice.id);
@@ -1012,6 +1013,23 @@ int main() {
 
         const auto controls = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
         CHECK(controls.edit.w > 0 && controls.send.w > 0);
+        CHECK(!controls.pairedDisconnect.w && !controls.pairedForget.w);
+        BrookDebugPairingUiStatus pairing{};
+        pairing.state=BROOK_DEBUG_PAIRING_PAIRED;
+        pairing.flags=BROOK_DEBUG_PAIRING_PERSISTENT;
+        pairing.operator_count=1;
+        memset(pairing.fingerprint[0],'a',32);
+        memset(pairing.fingerprint[0]+32,'b',32);
+        const auto pairedControls=ChromeRobotChat(WmChromeStyle(),robotModel.rect,
+                                                fixtureRobotWorker,g_robotChat,pairing);
+        CHECK(pairedControls.pairedColumns==32 && pairedControls.pairedDisconnect.w>0 &&
+              pairedControls.pairedForget.x>pairedControls.pairedDisconnect.x);
+        robotModel.robotPairing=pairing;
+        robotList.Clear();
+        BuildShellModel(robotModel,WmChromeStyle(),robotList);
+        CHECK(hasText("Idle · Allow forever") && hasText("Disconnect") && hasText("Forget"));
+        CHECK(hasText("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") && hasText("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        robotModel.robotPairing={};
         fixtureRobotWorker.paired = fixtureRobotWorker.observed = 1;
         fixtureRobotWorker.listener = RobotListener::Online;
         memcpy(fixtureRobotWorker.machine, "qemu", 5);

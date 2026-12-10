@@ -1192,7 +1192,7 @@ DesktopRect ChromeRobotPopupRect(const ChromeStyle& s, DesktopRect anchor, int s
 }
 
 ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p, const RobotWorkerView& worker,
-                                     const RobotComposer& chat)
+                                     const RobotComposer& chat,const BrookDebugPairingUiStatus& pairing)
 {
     ChromeRobotChatLayout l{};
     const int pad = Px(s, FlyoutPad), gap = Px(s, 6), row = s.Line(CF::Label) + Px(s, 5);
@@ -1215,6 +1215,20 @@ ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p, const
     l.presence = {left, footer, width, row};
     footer -= gap;
 
+    if (pairing.state==BROOK_DEBUG_PAIRING_PAIRED && pairing.operator_count) {
+        const int columns=width>=Px(s,320)?32:16;
+        const int height=(1+64/columns)*row;
+        if(top+height+row+gap<=footer) {
+            l.pairedColumns=columns;
+            l.pairedLabel={left,top,width,row};
+            l.pairedFingerprint={left,top+row,width,height-row};
+            const int controls=top+height;
+            const int actionW=(width-gap)/2;
+            l.pairedDisconnect={left,controls,actionW,row};
+            l.pairedForget={left+actionW+gap,controls,width-actionW-gap,row};
+            top=controls+row+gap;
+        }
+    }
     for (unsigned i = 0; i < 2; ++i) {
         if (top + 3 * row > footer) break;
         const int leaseHeight = worker.observed && worker.holders[i].step[0] && top + 5 * row <= footer ? 2 * row : row;
@@ -1345,11 +1359,11 @@ static void RobotThreadRows(const ChromeStyle& s, DesktopRect thread, const Robo
 }
 
 void ChromeRobotReadBatch(const ChromeStyle& s, DesktopRect panel, const RobotWorkerView& worker,
-                         const RobotComposer& chat, char (&shown)[RobotActionBytes])
+                         const RobotComposer& chat, char (&shown)[RobotActionBytes], const BrookDebugPairingUiStatus& pairing)
 {
     shown[0] = 0;
     if (!worker.paired || !worker.unread) return;
-    const auto layout = ChromeRobotChat(s, panel, worker, chat);
+    const auto layout = ChromeRobotChat(s, panel, worker, chat, pairing);
     unsigned count = 0;
     RobotThreadRows(s, layout.thread, worker, chat, [&](const RobotMessage& message, auto&, unsigned, bool, bool,
                                                        int top, int bottom) {
@@ -1363,7 +1377,7 @@ void ChromeRobotReadBatch(const ChromeStyle& s, DesktopRect panel, const RobotWo
 
 void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
                            const RobotWorkerView& worker, const RobotComposer& chat, bool pinned,
-                           int mx, int my, const ChromeStyle& s, ChromeDisplayList& dl)
+                           int mx, int my, const ChromeStyle& s, ChromeDisplayList& dl,const BrookDebugPairingUiStatus& pairing)
 {
     if (p.w <= 0 || p.h <= 0) return;
     const auto& pal = s.P();
@@ -1371,7 +1385,7 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
     dl.MaterialOutline(p, s.MaterialColor(pal.launcherBorder), Px(s, 10));
     const int pad = Px(s, FlyoutPad), gap = Px(s, 6), x = p.x + pad, width = p.w - 2 * pad;
     const int row = s.Line(CF::Label) + Px(s, 5);
-    const auto l = ChromeRobotChat(s, p, worker, chat);
+    const auto l = ChromeRobotChat(s, p, worker, chat, pairing);
     const auto pin = ChromeTrayFlyoutPinRect(s, p);
     PopupPin(dl, s, pin, pinned, mx, my);
     const char* state = "Free";
@@ -1385,6 +1399,26 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
     PanelHeader(dl, s, x, p.y + pad, pin.x - x - gap, ChromeGlyph::Inbox,
                 worker.machine[0] ? worker.machine : "Agents", state, dot, true);
     if (l.edit.w <= 0) return;
+    if(l.pairedLabel.w) {
+        const bool connected=pairing.flags&BROOK_DEBUG_PAIRING_CONNECTED;
+        const bool persistent=pairing.flags&BROOK_DEBUG_PAIRING_PERSISTENT;
+        const char* status=connected?(persistent?"Connected · Allow forever":"Connected · This boot"):
+                                     (persistent?"Idle · Allow forever":"Idle · This boot");
+        const auto label=l.pairedLabel;
+        ChromeElidedText(dl,s,CF::Strong,label.x,label.y,status,pal.text,label.w);
+        const auto digest=l.pairedFingerprint;
+        for(unsigned at=0;at<64;at+=l.pairedColumns) {
+            char part[33]{};
+            for(unsigned j=0;j<l.pairedColumns;++j)part[j]=pairing.fingerprint[0][at+j];
+            ChromeElidedText(dl,s,CF::Label,digest.x,digest.y+int(at/l.pairedColumns)*row,part,pal.mutedText,digest.w);
+        }
+        const auto disconnect=l.pairedDisconnect, forget=l.pairedForget;
+        dl.MaterialRect(disconnect,s.MaterialColor(pal.taskHover),Px(s,4));
+        dl.MaterialRect(forget,s.MaterialColor(pal.taskHover),Px(s,4));
+        dl.Text(CF::Label,disconnect.x+gap,disconnect.y,"Disconnect",
+                connected?pal.text:pal.mutedText,disconnect.w-2*gap);
+        dl.Text(CF::Label,forget.x+gap,forget.y,"Forget",pal.text,forget.w-2*gap);
+    }
 
     auto headline = [&](const DesktopRect& rect, const char* label, bool open, bool expandable) {
         if (!rect.w) return;

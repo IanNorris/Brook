@@ -50,6 +50,13 @@ bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out);
 bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState&, const DebugBridgeV3PairedOwner&,
                                       bool persistent=false);
 bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out);
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+// Desktop hooks receive only authenticated public identity and generation.
+void RtxPairingReportConnection(uint64_t generation,const uint8_t (&operatorKey)[32]);
+void RtxPairingReportDisconnection();
+#endif
+// Fence current authenticated sessions while keeping the enrolled policy.
+bool DebugBridgeV3DisconnectPaired(uint64_t expectedGeneration);
 void DebugBridgeV3RevokeLocalPairing();
 bool DebugBridgeV3LocalCommandsDrained();
 bool DebugBridgeV3PairedPolicyActive();

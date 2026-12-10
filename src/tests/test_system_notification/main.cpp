@@ -34,6 +34,13 @@ int main()
     invoke(action);
     assert(calls == 1 && selected == 1 && !queue.Current());
     assert(!queue.Act(id, 0, invoke));
+    SystemNotice physical=ostp;
+    physical.key=3;
+    physical.localOnly=true;
+    const auto protectedId=queue.Publish(physical);
+    assert(!queue.Act(protectedId,0,invoke,false) && queue.Current()->id==protectedId);
+    assert(!queue.Act(protectedId,-1,invoke,false) && queue.Current()->id==protectedId);
+    assert(queue.Act(protectedId,0,invoke,true) && invoke && !queue.Current());
     bool recorded = false;
     for (uint32_t i = 0; i < SystemNoticeQueue::Capacity; ++i)
         if (queue.Entry(i).id == id && queue.Entry(i).result == 1) recorded = true;

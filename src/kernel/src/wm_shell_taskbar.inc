@@ -55,6 +55,15 @@ bool WmTaskbarPopupPinned()
 // Debug-bridge agent indicator cache (see WmAgentIndicatorRefresh).
 static bool g_agentIndicatorBusy = false;
 static uint8_t g_agentIndicatorState = 0; // BridgePresenceState
+static uint64_t g_robotShownPairingGeneration;
+static BrookDebugPairingUiStatus WmPairedAgent()
+{
+    BrookDebugPairingUiStatus status{};
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    (void)DebugBridgeV3ReadPairedStatus(status);
+#endif
+    return status;
+}
 static uint32_t g_agentIndicatorPeer = 0;
 static uint64_t g_agentIndicatorSilentMs = 0;
 
@@ -233,7 +242,10 @@ bool WmAgentIndicatorRefresh(uint64_t now)
     NamedPresenceSnapshot named{};
     DebugNamedPresenceSnapshot(now, named);
     const auto& observed = ShellServiceRobot();
-    const bool busy = view.busy || named.busy || observed.holders[0].agent[0] || observed.holders[1].agent[0];
+    const auto pairing=WmPairedAgent();
+    const bool busy=pairing.state==BROOK_DEBUG_PAIRING_PAIRED?
+        bool(pairing.flags&BROOK_DEBUG_PAIRING_CONNECTED):
+        view.busy || named.busy || observed.holders[0].agent[0] || observed.holders[1].agent[0];
     const bool busyChanged = __atomic_exchange_n(&g_agentIndicatorBusy, busy, __ATOMIC_ACQ_REL) != busy;
     const uint8_t previous = __atomic_exchange_n(&g_agentIndicatorState, state, __ATOMIC_ACQ_REL);
     if (previous == state) return busyChanged;
@@ -257,6 +269,11 @@ static void AgentIndicatorTooltip(char (&text)[48])
         append(digits);
     };
     text[0] = 0;
+    const auto pairing=WmPairedAgent();
+    if(pairing.state==BROOK_DEBUG_PAIRING_PAIRED) {
+        append((pairing.flags&BROOK_DEBUG_PAIRING_CONNECTED)?"Paired agent connected":"Paired access idle");
+        return;
+    }
     if (state == static_cast<uint8_t>(BridgePresenceState::Hidden)) {
         append("Agents");
         return;
@@ -1245,9 +1262,25 @@ bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool lo
     }
     const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
     const auto& worker = ShellServiceRobot();
+    const auto pairing=WmPairedAgent();
     const auto controls = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
-                                          worker, g_robotChat);
+                                          worker, g_robotChat,pairing);
     const auto activate = [&](DesktopRect rect) { return rect.w > 0 && rect.contains(x, y); };
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    const bool disconnect=activate(controls.pairedDisconnect), forget=activate(controls.pairedForget);
+    if(disconnect || forget) {
+        if(local && pairing.generation==g_robotShownPairingGeneration) {
+            g_robotChat.focused=false;
+            if(disconnect) (void)DebugBridgeV3DisconnectPaired(pairing.generation);
+            else {
+                const BrookDebugPairingUiRequest request{BROOK_DEBUG_PAIRING_UI_VERSION,
+                    BROOK_DEBUG_PAIRING_DISABLE,0,0,pairing.generation};
+                (void)RtxPairingRuntimeOpen(request);
+            }
+        }
+        return true;
+    }
+#endif
     if (activate(controls.queue) || activate(controls.activity) ||
         activate(controls.agents) || activate(controls.agentsMore)) {
         if (!local) return true;
@@ -1285,7 +1318,7 @@ bool WmRobotScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh,
     const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
     const auto& worker = ShellServiceRobot();
     const auto layout = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
-                                        worker, g_robotChat);
+                                        worker, g_robotChat,WmPairedAgent());
     if (local && layout.thread.contains(x, y) && worker.messageCount && delta120) {
         const int offset = int(g_robotChat.threadOffset) + (delta120 > 0 ? 1 : -1);
         g_robotChat.threadOffset = offset < 0 ? 0 : offset >= worker.messageCount ? worker.messageCount - 1 : offset;
@@ -1649,6 +1682,8 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         snapshot.robotPopup = true;
         DebugNamedPresenceSnapshot(uptimeMs, snapshot.robot);
         snapshot.robotWorker = ShellServiceRobot();
+        snapshot.robotPairing = WmPairedAgent();
+        g_robotShownPairingGeneration=snapshot.robotPairing.generation;
         g_robotChat.Reconcile(snapshot.robotWorker);
         snapshot.robotComposer = g_robotChat;
         WmCapturePopupPin(ChromeTrayFlyoutPinRect(WmChromeStyle(), snapshot.rect), mx, my,
@@ -1922,8 +1957,11 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
     if (layout.agent.w > 0) {
         const uint8_t agent = __atomic_load_n(&g_agentIndicatorState, __ATOMIC_ACQUIRE);
         snapshot.agentShown = true;
-        snapshot.agentBusy = __atomic_load_n(&g_agentIndicatorBusy, __ATOMIC_ACQUIRE);
-        snapshot.agentStale = agent == static_cast<uint8_t>(BridgePresenceState::Stale);
+        const auto pairing=WmPairedAgent();
+        const bool paired=pairing.state==BROOK_DEBUG_PAIRING_PAIRED;
+        snapshot.agentBusy=paired?bool(pairing.flags&BROOK_DEBUG_PAIRING_CONNECTED):
+                                 __atomic_load_n(&g_agentIndicatorBusy,__ATOMIC_ACQUIRE);
+        snapshot.agentStale=!paired && agent==static_cast<uint8_t>(BridgePresenceState::Stale);
         snapshot.robotUnread = ShellServiceRobot().unread;
     }
     snapshot.uptimeMs = ShellCadenceTick + (busy ? (uptimeMs / 100 % 8) * 100 : 0);
@@ -2252,7 +2290,7 @@ void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmSh
     g_taskbarPopupPin.RetainAppMenu(owner);
     const auto style = WmChromeStyle();
     const auto hud = WmInteractiveHudLayout(sw, sh);
-    if (!SystemNotificationsEnabled() && tray.notice.id) {
+    if (!SystemNotificationsEnabled() && !SystemNoticeHasLive() && tray.notice.id) {
         const auto notice = ChromeNoticeRect(style, sw, WmDesktopHeight(sh), tray.notice.actionCount);
         if (hud.w <= 0 || notice.x >= hud.x + hud.w || hud.x >= notice.x + notice.w ||
             notice.y >= hud.y + hud.h || hud.y >= notice.y + notice.h)
@@ -2379,7 +2417,7 @@ bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
 {
     auto& frame = g_notificationFrame;
     frame = {};
-    if (!SystemNotificationsEnabled() || !g_wmActive || WmLauncherVisible() ||
+    if ((!SystemNotificationsEnabled() && !SystemNoticeHasLive()) || !g_wmActive || WmLauncherVisible() ||
         WmVolumePopupVisible() || WmTrayFlyoutVisible()) return false;
     const auto& app = ShellServiceTrayState();
     const auto style = WmChromeStyle();
@@ -2409,10 +2447,11 @@ bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
     } else {
         ChromeNoticeCard system[NoticeStackLimit]{};
         const auto systemCount = SystemNoticeStack(system, NoticeStackLimit);
+        const uint32_t appCount=SystemNotificationsEnabled()?app.noticeCount:0;
         uint32_t si = 0, ai = 0;
         int bottom = 0;
-        while ((si < systemCount || ai < app.noticeCount) && frame.count < NoticeStackLimit) {
-            const bool useSystem = ai == app.noticeCount ||
+        while ((si < systemCount || ai < appCount) && frame.count < NoticeStackLimit) {
+            const bool useSystem = ai == appCount ||
                 (si < systemCount && system[si].severity >= app.notices[ai].severity);
             const auto& card = useSystem ? system[si++] : app.notices[ai++];
             const auto rect = ChromeNoticeStackRect(style, sw, height, card.content.actionCount, bottom);
@@ -2434,13 +2473,13 @@ bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
 
 uint64_t WmNotificationKey()
 {
-    if (SystemNotificationsEnabled()) return g_notificationFrame.key;
+    if (SystemNotificationsEnabled() || SystemNoticeHasLive()) return g_notificationFrame.key;
     const auto& tray = ShellServiceTrayState();
     return (uint64_t(tray.notice.id) << 32) | tray.noticeRevision;
 }
 void WmNotificationVisible(bool visible) { g_notificationFrame.visible = visible; }
 
-bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll)
+bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll,bool local)
 {
     const auto& frame = g_notificationFrame;
     if (y >= int32_t(WmDesktopHeight(sh)) && !WmTaskbarHiddenOn(WmShellOutput()) &&
@@ -2484,7 +2523,7 @@ bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool 
             const auto id = card.content.id;
             const auto action = ChromeNoticeHit(style, rect, card.content.actionCount, x, y);
             if (action >= -1 && id) {
-                if (SystemNoticeId(id)) SystemNoticeDispatch(id, action);
+                if (SystemNoticeId(id)) SystemNoticeDispatch(id, action, local);
                 else ShellServiceQueueTrayInput({action < 0 ? TrayInputKind::CloseNotice :
                      TrayInputKind::NoticeAction, id, action, int32_t(card.revision), 0});
             }
@@ -2503,7 +2542,7 @@ static void WmCaptureAppTray(const WmShellSurface& surface, uint32_t sw, uint32_
     model.mouseY = y;
     if (surface.kind == WmShellSurfaceKind::Notification) {
         model.kind = ChromeShellKind::Notification;
-        if (!SystemNotificationsEnabled()) {
+        if (!SystemNotificationsEnabled() && !SystemNoticeHasLive()) {
             model.tray.notice = tray.notice;
             return;
         }

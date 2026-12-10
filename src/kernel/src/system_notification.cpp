@@ -9,7 +9,7 @@ namespace brook {
 namespace {
 SpinLock lock{};
 SystemNoticeQueue queue;
-bool hasHistory;
+bool hasHistory, hasLive;
 bool enabled;
 
 void Changed()
@@ -35,10 +35,13 @@ bool SystemNotificationsEnabled()
 
 uint32_t SystemNoticePublish(const SystemNotice& notice)
 {
-    if (!SystemNotificationsEnabled()) return 0;
+    if (!SystemNotificationsEnabled() && !notice.alwaysShow) return 0;
     SpinLockAcquire(&lock);
     const uint32_t id = queue.Publish(notice, ApicTickCount());
-    if (id) __atomic_store_n(&hasHistory, true, __ATOMIC_RELEASE);
+    if (id) {
+        __atomic_store_n(&hasHistory,true,__ATOMIC_RELEASE);
+        __atomic_store_n(&hasLive,true,__ATOMIC_RELEASE);
+    }
     SpinLockRelease(&lock);
     if (id) Changed();
     return id;
@@ -48,6 +51,7 @@ bool SystemNoticeResolve(uint32_t key)
 {
     SpinLockAcquire(&lock);
     const bool resolved = queue.Resolve(key);
+    if(resolved)__atomic_store_n(&hasLive,queue.Current()!=nullptr,__ATOMIC_RELEASE);
     SpinLockRelease(&lock);
     if (resolved) Changed();
     return resolved;
@@ -69,6 +73,11 @@ bool SystemNoticeCurrent(ChromeNotice& content, SystemNoticeSeverity& severity)
 bool SystemNoticeHasHistory()
 {
     return __atomic_load_n(&hasHistory, __ATOMIC_ACQUIRE);
+}
+
+bool SystemNoticeHasLive()
+{
+    return __atomic_load_n(&hasLive,__ATOMIC_ACQUIRE);
 }
 
 uint32_t SystemNoticeStack(ChromeNoticeCard* out, uint32_t capacity)
@@ -104,9 +113,10 @@ uint32_t SystemNoticeHistory(ChromeNoticeHistoryItem* out, uint32_t capacity)
 
 void SystemNoticeTick(uint64_t now)
 {
-    if (!SystemNoticeHasHistory()) return;
+    if (!SystemNoticeHasLive()) return;
     SpinLockAcquire(&lock);
     const bool expired = queue.Expire(now);
+    if(expired)__atomic_store_n(&hasLive,queue.Current()!=nullptr,__ATOMIC_RELEASE);
     SpinLockRelease(&lock);
     if (expired) Changed();
 }
@@ -119,11 +129,12 @@ bool SystemNoticeResult(uint32_t id, int32_t& result)
     return found;
 }
 
-bool SystemNoticeDispatch(uint32_t id, int32_t action)
+bool SystemNoticeDispatch(uint32_t id, int32_t action,bool local)
 {
     void (*invoke)(uint32_t) = nullptr;
     SpinLockAcquire(&lock);
-    const bool handled = queue.Act(id, action, invoke);
+    const bool handled = queue.Act(id, action, invoke, local);
+    if(handled)__atomic_store_n(&hasLive,queue.Current()!=nullptr,__ATOMIC_RELEASE);
     SpinLockRelease(&lock);
     if (handled) Changed();
     if (invoke) invoke(uint32_t(action));

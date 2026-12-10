@@ -9,7 +9,7 @@ namespace brook {
 
 inline constexpr uint64_t ShellServiceSyscall = BROOK_SYS_CLEARWATER_SHELL;
 // Wire 31 requires the compiled snapshot size and feature row count at Register.
-inline constexpr uint32_t ShellServiceVersion = 31;
+inline constexpr uint32_t ShellServiceVersion = 32;
 inline constexpr uint32_t ShellCommandLimit = 1536;
 inline constexpr uint32_t ShellTextLimit = 4096;
 // One 24x24 icon per launcher row, plus room for the material gradient.

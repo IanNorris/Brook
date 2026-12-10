@@ -17,6 +17,7 @@
 #include "chrome_tray.h"
 #include "named_bridge_presence_view.h"
 #include "chrome_robot.h"
+#include "../../shared/brook_debug_pairing_ui.h"
 
 namespace brook {
 
@@ -149,15 +150,18 @@ struct ChromeTaskbarModel {
 DesktopRect ChromeRobotPopupRect(const ChromeStyle&, DesktopRect anchor, int screenW, int taskbarY);
 struct ChromeRobotChatLayout {
     DesktopRect edit, send, status, presence, queue, activity, thread, agents, agentsMore;
+    DesktopRect pairedLabel, pairedFingerprint, pairedDisconnect, pairedForget;
+    uint8_t pairedColumns;
     uint8_t queueRows, activeRows, readyRows, recentRows;
     DesktopRect leases[2], blockers[RobotBlockers];
 };
-ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle&, DesktopRect, const RobotWorkerView&, const RobotComposer&);
+ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle&, DesktopRect, const RobotWorkerView&, const RobotComposer&,
+                                     const BrookDebugPairingUiStatus& pairing={});
 void ChromeRobotReadBatch(const ChromeStyle&, DesktopRect, const RobotWorkerView&, const RobotComposer&,
-                          char (&shown)[RobotActionBytes]);
+                          char (&shown)[RobotActionBytes], const BrookDebugPairingUiStatus& pairing={});
 void ChromeBuildRobotPopup(DesktopRect, const NamedPresenceSnapshot&, const RobotWorkerView&,
                            const RobotComposer&, bool pinned, int mouseX, int mouseY,
-                           const ChromeStyle&, ChromeDisplayList&);
+                           const ChromeStyle&, ChromeDisplayList&, const BrookDebugPairingUiStatus& pairing={});
 void ChromeBuildTaskbar(const ChromeTaskbarModel& model, const ChromeStyle& style, ChromeDisplayList& out);
 
 // The speaker glyph shared by the tray icon and the popup's mute button.

@@ -167,7 +167,7 @@ int64_t Receive(Process& proc, uint64_t exchange, uint64_t modelAddress)
                     const ChromeStyle style{config.palette, &config.metrics, &Fonts(slot->offeredScale),
                                             config.glass != 0, config.materialOpacity, nullptr};
                     ChromeRobotReadBatch(style, slot->model.rect, slot->model.robotWorker,
-                                         slot->model.robotComposer, slot->offeredRobotShown);
+                                         slot->model.robotComposer, slot->offeredRobotShown, slot->model.robotPairing);
                 }
                 break;
             }

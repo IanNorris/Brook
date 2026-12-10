@@ -37,6 +37,8 @@
 #include "storage_io_stats.h"
 #include "net.h"
 #include "debug_presence.h"
+#include "debug_bridge_v3.h"
+#include "rtx_pairing_runtime_kernel.h"
 #include "smp.h"
 #include "build_info.h"
 #include "kvmclock.h"

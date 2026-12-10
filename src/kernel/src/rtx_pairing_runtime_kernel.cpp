@@ -14,6 +14,9 @@
 #include "pipe.h"
 #include "rtx_pairing_worker_syscall.h"
 #include "session_lock.h"
+#include "system_notification.h"
+#include "rtc.h"
+#include "update/payload.h"
 #include "window.h"
 
 namespace brook {
@@ -42,6 +45,14 @@ struct KernelWorker {
 
 RtxPairingRuntime* g_runtime = nullptr;
 KernelWorker* g_worker = nullptr;
+constexpr uint32_t PairedConnectionNotice = 0x50414952u; // PAIR
+uint64_t noticeGeneration=0;
+
+void DisconnectNotice(uint32_t)
+{
+    const auto generation=__atomic_load_n(&noticeGeneration,__ATOMIC_ACQUIRE);
+    (void)DebugBridgeV3DisconnectPaired(generation);
+}
 
 RtxPairingStartupProof ReadProof(void*)
 {
@@ -173,6 +184,42 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
 }
 
 } // namespace
+
+void RtxPairingReportConnection(uint64_t generation,const uint8_t (&operatorKey)[32])
+{
+    BrookDebugPairingUiStatus current{};
+    if(!DebugBridgeV3ReadPairedStatus(current) || current.generation!=generation ||
+       !(current.flags&BROOK_DEBUG_PAIRING_CONNECTED))return;
+    SystemNotice notice{PairedConnectionNotice,SystemNoticeSeverity::Info,{},DisconnectNotice,10000,true,true};
+    notice.content.actionCount=1;
+    __builtin_memcpy(notice.content.app,"Remote debugging",17);
+    __builtin_memcpy(notice.content.title,"Mission Control connected",26);
+    __builtin_memcpy(notice.content.actions[0],"Disconnect",11);
+    uint8_t digest[32];
+    BrookUpdateHash(operatorKey,sizeof(operatorKey),digest);
+    // The toast has one text line; the tray provides the full fingerprint.
+    auto* body=notice.content.body;
+    constexpr char digits[]="0123456789abcdef";
+    __builtin_memcpy(body,"Operator ",9);
+    for(unsigned i=0;i<6;++i) {
+        body[9+2*i]=digits[digest[i]>>4];
+        body[10+2*i]=digits[digest[i]&15];
+    }
+    __builtin_memcpy(body+21," at ",4);
+    RtcFormatTime(body+25,RtcNow(),true);
+    __atomic_store_n(&noticeGeneration,generation,__ATOMIC_RELEASE);
+    (void)SystemNoticePublish(notice);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+void RtxPairingReportDisconnection()
+{
+    __atomic_store_n(&noticeGeneration,uint64_t{0},__ATOMIC_RELEASE);
+    (void)SystemNoticeResolve(PairedConnectionNotice);
+    CompositorMarkDirty();
+    CompositorWake();
+}
 
 // Fail-closed defaults until the worker service owner (WP3) provides the
 // locked implementations. Without them the code stage never attaches: the

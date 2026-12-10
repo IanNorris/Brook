@@ -10,6 +10,8 @@ struct SystemNotice {
     // Runs after the queue lock is released. The argument is the action index.
     void (*action)(uint32_t);
     uint32_t timeoutMs = 0;
+    bool localOnly = false;
+    bool alwaysShow = false;
 };
 
 void SystemNotificationsConfigure();
@@ -21,8 +23,9 @@ bool SystemNoticeCurrent(ChromeNotice&, SystemNoticeSeverity&);
 uint32_t SystemNoticeStack(ChromeNoticeCard*, uint32_t capacity);
 uint32_t SystemNoticeHistory(ChromeNoticeHistoryItem*, uint32_t capacity);
 bool SystemNoticeHasHistory();
+bool SystemNoticeHasLive();
 void SystemNoticeTick(uint64_t now);
-bool SystemNoticeDispatch(uint32_t id, int32_t action);
+bool SystemNoticeDispatch(uint32_t id, int32_t action,bool local=true);
 void SystemNoticePrintHistory();
 
 inline constexpr bool SystemNoticeId(uint32_t id) { return (id & 0x80000000u) != 0; }
@@ -92,11 +95,12 @@ public:
         return expired;
     }
 
-    bool Act(uint32_t id, int32_t action, void (*&invoke)(uint32_t))
+    bool Act(uint32_t id, int32_t action, void (*&invoke)(uint32_t),bool local=true)
     {
         for (auto& e : entries) {
             if (e.id != id || !id || e.result != Pending ||
-                action < -1 || action >= int32_t(e.notice.content.actionCount)) continue;
+                action < -1 || action >= int32_t(e.notice.content.actionCount) ||
+                (e.notice.localOnly && !local)) continue;
             e.result = action;
             invoke = action >= 0 ? e.notice.action : nullptr;
             return true;
@@ -143,7 +147,8 @@ private:
 
     static bool Same(const SystemNotice& a, const SystemNotice& b)
     {
-        if (a.severity != b.severity || a.action != b.action || a.timeoutMs != b.timeoutMs ||
+        if (a.severity != b.severity || a.action != b.action || a.timeoutMs != b.timeoutMs || a.localOnly != b.localOnly ||
+            a.alwaysShow != b.alwaysShow ||
             a.content.actionCount != b.content.actionCount ||
             !Equal(a.content.app, b.content.app, sizeof(a.content.app)) ||
             !Equal(a.content.title, b.content.title, sizeof(a.content.title)) ||

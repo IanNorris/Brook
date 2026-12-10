@@ -65,7 +65,7 @@ uint64_t pairedGeneration = 1;
 // of the checked volume ends paired Command for this boot.
 uint64_t pairedVolume = 0;
 uint64_t pairedRevocations = 0;
-unsigned pairedCommands = 0;
+unsigned pairedCommands = 0, pairedAttached = 0;
 bool pairedHelperImage = false;
 bool pairedHelpersPinned = false;
 bool coexistenceImage = false;
@@ -88,7 +88,8 @@ static DebugPairedGrant pairedDispatch;
 static bool staticHelperDispatch;
 
 struct PairedCommand : DebugPairedGrant {
-    bool dispatched = false;
+    bool attached = false, dispatched = false;
+    uint8_t operatorKey[32]{};
 
     bool CurrentLocked(uint64_t checked) const
     {
@@ -100,6 +101,16 @@ struct PairedCommand : DebugPairedGrant {
         const uint64_t checked = CheckedPairingVolume();
         PairedPolicyGuard lock;
         return CurrentLocked(checked);
+    }
+
+    bool Attach()
+    {
+        const uint64_t checked = CheckedPairingVolume();
+        PairedPolicyGuard lock;
+        if (!CurrentLocked(checked)) return false;
+        ++pairedAttached;
+        attached = true;
+        return true;
     }
 
     bool Dispatch()
@@ -114,9 +125,10 @@ struct PairedCommand : DebugPairedGrant {
 
     ~PairedCommand()
     {
-        if (!dispatched) return;
+        if (!attached && !dispatched) return;
         PairedPolicyGuard lock;
-        --pairedCommands;
+        if (attached && generation==pairedGeneration) --pairedAttached;
+        if (dispatched) --pairedCommands;
     }
 };
 #endif
@@ -146,10 +158,25 @@ bool Nonzero(const uint8_t* bytes, unsigned length)
     return any != 0;
 }
 
-bool ReadExact(int socket, void* destination, uint32_t bytes, uint64_t deadline)
+// Authenticated sockets carry a connection-generation cancellation witness.
+// Legacy and pre-auth input pass no witness and keep their existing behavior.
+bool SessionCurrent(const uint64_t* generation)
+{
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(generation) {
+        PairedPolicyGuard lock;
+        return *generation==pairedGeneration;
+    }
+#endif
+    (void)generation;
+    return true;
+}
+
+bool ReadExact(int socket, void* destination, uint32_t bytes, uint64_t deadline,
+               const uint64_t* generation=nullptr)
 {
     auto* out = static_cast<uint8_t*>(destination);
-    while (bytes && ApicTickCount() < deadline) {
+    while (bytes && ApicTickCount() < deadline && SessionCurrent(generation)) {
         const int got = SockRecv(socket, out, bytes, true);
         if (got == -11) {
             SchedulerSleepMs(2);
@@ -220,6 +247,7 @@ struct Session {
     }
 
     int socket;
+    const uint64_t* generation=nullptr;
     BrookBridgeV3Stream incoming{};
     BrookBridgeV3Stream outgoing{};
     uint64_t replyDeadline = 0;
@@ -231,7 +259,7 @@ struct Session {
 
     bool Send(uint8_t type, uint32_t count, uint64_t deadline)
     {
-        if (failed) return false;
+        if (failed || !SessionCurrent(generation)) return false;
         auto* body = Body();
         failed = !BrookBridgeV3Seal(&outgoing, frame, body, body + count, type, body, count) ||
                  !WriteExact(socket, frame, BrookBridgeV3HeaderBytes + count + BrookBridgeV3TagBytes,
@@ -250,7 +278,7 @@ struct Session {
 
     bool Append(const char* bytes, uint32_t length)
     {
-        if (outgoing.bytes + buffered + length > ReplyLimit) failed = true;
+        if (!SessionCurrent(generation) || outgoing.bytes + buffered + length > ReplyLimit) failed = true;
         while (length && !failed) {
             const uint32_t available = ReplyBytes - buffered;
             const uint32_t count = length < available ? length : available;
@@ -265,9 +293,9 @@ struct Session {
 
     bool Read(uint8_t type, void* plain, uint32_t capacity, uint32_t& length, uint64_t deadline)
     {
-        return ReadExact(socket, frame, BrookBridgeV3HeaderBytes, deadline) && frame[0] == type &&
+        return ReadExact(socket, frame, BrookBridgeV3HeaderBytes, deadline, generation) && frame[0] == type &&
             BrookBridgeV3RecordSize(&incoming, frame, &length) && length <= capacity &&
-            ReadExact(socket, Body(), length + BrookBridgeV3TagBytes, deadline) &&
+            ReadExact(socket, Body(), length + BrookBridgeV3TagBytes, deadline, generation) &&
             BrookBridgeV3Open(&incoming, static_cast<uint8_t*>(plain), frame, Body(), length, Body() + length);
     }
 };
@@ -363,6 +391,7 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
             if (!BrookUpdateEqual(pairedOperators[i].id,request.operator_id,sizeof(request.operator_id)))
                 continue;
             memcpy(key,pairedOperators[i].key,sizeof(key));
+            memcpy(grant.operatorKey,key,sizeof(key));
             memcpy(deviceSeed.bytes,pairedDeviceSeed,sizeof(deviceSeed.bytes));
             grant.generation=pairedGeneration;
             grant.volume=pairedVolume;
@@ -474,16 +503,37 @@ bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,
     return true;
 }
 
+bool DebugBridgeV3DisconnectPaired(uint64_t expectedGeneration)
+{
+    {
+        PairedPolicyGuard lock;
+        if(!pairedAttached || !expectedGeneration || pairedGeneration!=expectedGeneration ||
+           pairedGeneration==~uint64_t{0})return false;
+        ++pairedGeneration;
+        pairedAttached=0;
+    }
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    RtxPairingReportDisconnection();
+#endif
+    return true;
+}
+
 void DebugBridgeV3RevokeLocalPairing()
 {
-    PairedPolicyGuard lock;
-    pairedOperatorCount=0;
-    pairedPersistent=false;
-    pairedVolume=0;
-    crypto_wipe(pairedOperators,sizeof(pairedOperators));
-    crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
-    if (pairedGeneration != ~uint64_t{0}) ++pairedGeneration;
-    if (pairedRevocations != ~uint64_t{0}) ++pairedRevocations;
+    {
+        PairedPolicyGuard lock;
+        pairedAttached=0;
+        pairedOperatorCount=0;
+        pairedPersistent=false;
+        pairedVolume=0;
+        crypto_wipe(pairedOperators,sizeof(pairedOperators));
+        crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
+        if (pairedGeneration != ~uint64_t{0}) ++pairedGeneration;
+        if (pairedRevocations != ~uint64_t{0}) ++pairedRevocations;
+    }
+#if !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    RtxPairingReportDisconnection();
+#endif
 }
 
 bool DebugBridgeV3LocalCommandsDrained()
@@ -494,12 +544,14 @@ bool DebugBridgeV3LocalCommandsDrained()
 
 bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out)
 {
+    const uint64_t checked = CheckedPairingVolume();
     PairedPolicyGuard lock;
-    if(!pairedOperatorCount)return false;
+    if(!pairedOperatorCount || !checked || checked!=pairedVolume)return false;
     out.state=BROOK_DEBUG_PAIRING_PAIRED;
     out.generation=pairedGeneration;
     out.operator_count=pairedOperatorCount;
-    out.flags=pairedPersistent?BROOK_DEBUG_PAIRING_PERSISTENT:0;
+    out.flags=(pairedPersistent?BROOK_DEBUG_PAIRING_PERSISTENT:0) |
+        (pairedAttached?BROOK_DEBUG_PAIRING_CONNECTED:0);
     for(unsigned i=0;i<pairedOperatorCount;++i)
         HashHex(out.fingerprint[i],pairedOperators[i].key,sizeof(pairedOperators[i].key));
     return true;
@@ -708,10 +760,17 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
         if (!AuthenticatePaired(session,client,request,grant,helloDeadline) ||
             !grant.Current() || !UsbSystemPairingBackingAvailable())
             return;
+        session.generation=&grant.generation;
     } else
 #endif
     if (!Authenticate(session,client,request,helloDeadline)) return;
     if (!session.Send(BrookBridgeV3Ready,0,helloDeadline)) return;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    if(paired) {
+        if(!grant.Attach())return;
+        RtxPairingReportConnection(grant.generation,grant.operatorKey);
+    }
+#endif
 
     const uint64_t requestDeadline = ApicTickCount() + RequestTimeoutMs;
     char command[DebugBridgeV3CommandBytes];

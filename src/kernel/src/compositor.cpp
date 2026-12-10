@@ -4055,10 +4055,10 @@ static void CompositorInputWM()
             int32_t restartX, restartY;
             uint32_t restartW, restartH;
             // Notifications are on the shell output (CaptureShellFrame).
-            const bool notificationEvent = SystemNotificationsEnabled() &&
+            const bool notificationEvent = (SystemNotificationsEnabled() || SystemNoticeHasLive()) &&
                     !WmRestartPromptRect(sv.w,sv.h,&restartX,&restartY,&restartW,&restartH) &&
                     WmNotificationPointer(sx,sy,sv.w,sv.h,kind==DesktopPointerEvent::Down,ev.scanCode,
-                                          kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
+                                          kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0, localSeat);
             const bool trayEvent = notificationEvent || ((!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
                     kind == DesktopPointerEvent::Down, ev.scanCode,
                     kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0));
@@ -6639,11 +6639,9 @@ static void CompositorThreadFn(void* /*arg*/)
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.
         ShutdownCompositorPoll();
-        if (SystemNotificationsEnabled()) {
-            const auto now = ApicTickCount();
-            SystemNoticeTick(now);
-            if (WmIsActive()) DesktopDiskPollSpace(now);
-        }
+        const auto now=ApicTickCount();
+        SystemNoticeTick(now);
+        if(SystemNotificationsEnabled() && WmIsActive())DesktopDiskPollSpace(now);
         {
             static uint64_t revision;
             static uint32_t elapsed;
