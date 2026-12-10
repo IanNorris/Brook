@@ -5,6 +5,22 @@
 
 int main()
 {
+    {
+        brook::RtxPairingCaptureFence capture;
+        brook::RtxPairingSceneCapture ordinary, exact;
+        assert(capture.TryScene(ordinary,true) && !ordinary.exact && capture.SceneCurrent(ordinary));
+        const auto generation=capture.Begin(3);
+        assert(generation && !capture.SceneCurrent(ordinary));
+        assert(!capture.TryScene(exact,false)); // renderer and raw exports
+        assert(capture.TryScene(exact,true) && exact.exact && exact.generation==generation);
+        assert(capture.SceneCurrent(exact) && !capture.CanExport(generation));
+        assert(capture.Dismiss(generation));
+        assert(!capture.SceneCurrent(exact) && !capture.TryScene(exact,true));
+        assert(capture.RetireHead(generation,0) && capture.RetireHead(generation,1));
+        assert(capture.TryScene(ordinary,true) && !ordinary.exact);
+        assert(!capture.SceneCurrent(exact));
+        assert(capture.Begin(3) && !capture.SceneCurrent(ordinary) && !capture.SceneCurrent(exact));
+    }
     brook::RtxPairingCaptureFence barrier;
     uint64_t initial, fresh;
     assert(barrier.TryStamp(initial) && initial == 0 && barrier.CanExport(initial));

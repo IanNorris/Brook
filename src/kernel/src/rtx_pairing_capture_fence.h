@@ -4,6 +4,13 @@
 
 namespace brook {
 
+// A scene lease may use the visible generation only with a verified
+// scanout source. It never authorizes raw, overlay, or fallback pixels.
+struct RtxPairingSceneCapture {
+    uint64_t generation=0;
+    bool exact=false;
+};
+
 class RtxPairingCaptureFence {
     // A candidate must start with a complete, stable output mask. If an
     // output disappears before clean retirement, exports remain denied.
@@ -70,6 +77,20 @@ public:
         return true;
     }
 
+    bool TryScene(RtxPairingSceneCapture& capture,bool exactAllowed) const
+    {
+        const uint64_t snapshot=State();
+        const bool exact=(snapshot & Visible)!=0;
+        if ((snapshot & PhaseMask) && (!exact || !exactAllowed)) return false;
+        capture={snapshot >> Shift,exact};
+        return true;
+    }
+
+    bool SceneCurrent(const RtxPairingSceneCapture& capture) const
+    {
+        return capture.exact ? Holds(capture.generation,true) : CanExport(capture.generation);
+    }
+
     bool CanExport(uint64_t epoch) const
     {
         const uint64_t snapshot = State();
@@ -98,6 +119,26 @@ inline bool RtxPairingCaptureCanExport(uint64_t epoch)
 #else
     (void)epoch;
     return true;
+#endif
+}
+
+inline bool RtxPairingCaptureTryScene(RtxPairingSceneCapture& capture,bool exactAllowed)
+{
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    return g_rtxPairingCaptureFence.TryScene(capture,exactAllowed);
+#else
+    (void)exactAllowed;
+    capture={};
+    return true;
+#endif
+}
+
+inline bool RtxPairingCaptureSceneCurrent(const RtxPairingSceneCapture& capture)
+{
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    return g_rtxPairingCaptureFence.SceneCurrent(capture);
+#else
+    return !capture.exact;
 #endif
 }
 

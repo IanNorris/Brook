@@ -113,6 +113,12 @@ struct NvGlassCaptureView {
     uint64_t order = 0, epoch = 0, tick = 0;
     bool direct = false;
 };
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+struct RtxPairingSceneCapture;
+NvGlassCaptureResult NvGlassReadPairingFront(uint32_t head,const RtxPairingSceneCapture& permit,
+                                            NvGlassCaptureView& view,uint32_t* pixels=nullptr,
+                                            uint32_t stride=0);
+#endif
 // Probe metadata with no pixels, then copy the exact retained slot via CE.
 // A detached head is never ticked, retrained or rearmed by capture.
 NvGlassCaptureResult NvGlassReadRetained(uint32_t head, NvGlassCaptureView& view,

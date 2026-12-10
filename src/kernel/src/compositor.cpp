@@ -579,7 +579,10 @@ static uint64_t g_nvCaptureNeedsCompositeUntil;
 static uint32_t g_debugFrameWindowId;
 static uint64_t g_debugFrameWindowIncarnation;
 static uint64_t g_debugFrameProtectionEpoch;
-static uint64_t g_debugFramePairingEpoch;
+static RtxPairingSceneCapture g_debugFramePairingCapture;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+static uint64_t g_debugFramePairingOwner, g_debugFramePairingDisplay;
+#endif
 static uint64_t g_captureSceneRevision=1;
 static uint64_t g_debugFrameSessionEpoch;
 static bool g_debugFrameOverlay=false;
@@ -612,11 +615,24 @@ static uint32_t g_debugFrameCleanWidth,g_debugFrameCleanHeight;
 static DesktopOverlaySurfaceCache g_overlaySurfaceCache;
 static constexpr uint64_t DEBUG_FRAME_LEASE_MS=30000;
 
+static bool DebugPairingCaptureCurrent()
+{
+    const auto& capture=g_debugFramePairingCapture;
+    if(!RtxPairingCaptureSceneCurrent(capture))return false;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(capture.exact)
+        return g_debugFramePairingOwner && g_debugFramePairingDisplay && DesktopNvRendererOwnedBy(g_debugFramePairingOwner) &&
+               !WmCaptureProtectionEpoch() &&
+               g_debugFramePairingDisplay==__atomic_load_n(&g_publishedDisplayGeneration,__ATOMIC_ACQUIRE);
+#endif
+    return !capture.exact;
+}
+
 static void ExpireDebugFrameLocked()
 {
     if (g_debugFrame.token && (ApicTickCount()>=g_debugFrameDeadline ||
         g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
-        !RtxPairingCaptureCanExport(g_debugFramePairingEpoch)))
+        !DebugPairingCaptureCurrent()))
         g_debugFrame={};
 }
 
@@ -628,9 +644,20 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     if (g_debugFrame.token || g_debugFrameWindowFill) {
         DebugFrameSnapshot busy{};busy.state=DebugFrameState::Busy;return busy;
     }
-    if (!RtxPairingCaptureTryStamp(g_debugFramePairingEpoch)) {
+    const bool exact=!overlay && (!flags || flags==BROOK_DEBUG_FRAME_FLAG_HEAD) &&
+                     (!windowId || flags==BROOK_DEBUG_FRAME_FLAG_HEAD) && !WmCaptureProtectionEpoch();
+    if (!RtxPairingCaptureTryScene(g_debugFramePairingCapture,exact)) {
         DebugFrameSnapshot denied{};denied.state=DebugFrameState::Failed;return denied;
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(g_debugFramePairingCapture.exact) {
+        g_debugFramePairingOwner=DesktopNvRendererCurrentOwner();
+        g_debugFramePairingDisplay=__atomic_load_n(&g_publishedDisplayGeneration,__ATOMIC_ACQUIRE);
+        if(!DebugPairingCaptureCurrent()) {
+            DebugFrameSnapshot denied{};denied.state=DebugFrameState::Failed;return denied;
+        }
+    }
+#endif
     // Never recycle a token within this boot, including wraparound.
     if (g_debugFrameNextToken==0xffffffffU) {
         DebugFrameSnapshot failed{};failed.state=DebugFrameState::Failed;return failed;
@@ -706,7 +733,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
         CompositorMutexGuard guard(&g_debugFrameLock);
         ExpireDebugFrameLocked();
         if (g_debugFrame.token || g_debugFrameWindowFill) {failed.state=DebugFrameState::Busy;return failed;}
-        if (!RtxPairingCaptureTryStamp(g_debugFramePairingEpoch)) {
+        if (!RtxPairingCaptureTryScene(g_debugFramePairingCapture,false)) {
             if(error)*error=-13;
             return failed;
         }
@@ -730,7 +757,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
     CompositorMutexGuard guard(&g_debugFrameLock);
     g_debugFrameWindowFill=false;
     if(g_debugFrame.token!=token || g_debugFrameOwner!=owner){if(error)*error=-116;return failed;}
-    if (!RtxPairingCaptureCanExport(g_debugFramePairingEpoch)) {
+    if (!DebugPairingCaptureCurrent()) {
         g_debugFrame={};
         if(error)*error=-13;
         return failed;
@@ -833,7 +860,7 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     if(!destination || bytes>65536 || offset>length || bytes>length-offset)return -22;
     if(bytes)memcpy(destination,reinterpret_cast<const uint8_t*>(g_debugFrame.address)+offset,bytes);
     if (g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
-        !RtxPairingCaptureCanExport(g_debugFramePairingEpoch) ||
+        !DebugPairingCaptureCurrent() ||
         (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
         if (bytes) memset(destination, 0, bytes);
         return -13;
@@ -862,7 +889,14 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
     const bool explicitHead=(g_debugFrameFlags & BROOK_DEBUG_FRAME_FLAG_HEAD)!=0;
     const uint32_t head=explicitHead ? g_debugFrameRequestedHead : 0;
     NvGlassCaptureView retained{};
-    auto result=NvGlassReadRetained(head,retained,nullptr,explicitHead);
+    auto read=[&](uint32_t* pixels) {
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        if(g_debugFramePairingCapture.exact)
+            return NvGlassReadPairingFront(head,g_debugFramePairingCapture,retained,pixels,retained.width);
+#endif
+        return NvGlassReadRetained(head,retained,pixels,explicitHead);
+    };
+    auto result=read(nullptr);
     if (result==NvGlassCaptureResult::Busy) return true;
     if (result==NvGlassCaptureResult::Ready) {
         if (!EnsureDebugFrameBufferLocked(uint64_t(retained.width)*retained.height*4)) {
@@ -871,10 +905,10 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
         }
         auto* destination=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
         g_debugFrameCleanAddress=0;
-        result=NvGlassReadRetained(head,retained,destination,explicitHead);
+        result=read(destination);
         if (result==NvGlassCaptureResult::Ready) {
             if (SessionLocked() || g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
-                WmCaptureProtectionEpoch()) return true;
+                WmCaptureProtectionEpoch() || !DebugPairingCaptureCurrent()) return true;
             g_debugFrame.width=retained.width;
             g_debugFrame.height=retained.height;
             g_debugFrame.stride=retained.width;
@@ -895,7 +929,7 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
         }
         if (result==NvGlassCaptureResult::Busy) return true;
     }
-    if (explicitHead) {
+    if (explicitHead || g_debugFramePairingCapture.exact) {
         g_debugFrame.state=DebugFrameState::Failed;
         return true;
     }
@@ -927,6 +961,7 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
     if (!softwareFrame && !protectedScene && !g_debugFrameWindowId &&
         TryCaptureNvFrameLocked(true,!presented.pixels)) return;
 #endif
+    if (g_debugFramePairingCapture.exact) return; // No software, legacy GPU or GOP provenance.
     if (g_debugFrameFlags & BROOK_DEBUG_FRAME_FLAG_HEAD) {
         // An explicit head may use only the exact NVIDIA copy.
         if (protectedScene) g_debugFrame.state=DebugFrameState::Failed;
@@ -6060,7 +6095,7 @@ static void CaptureLockedFrame(uint64_t epoch)
     ExpireDebugFrameLocked();
     if (g_debugFrame.state!=DebugFrameState::Pending ||
         g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()) return;
-    if (g_debugFrameOverlay || g_debugFrameWindowId || g_debugFrameWindowFill) {
+    if (g_debugFramePairingCapture.exact || g_debugFrameOverlay || g_debugFrameWindowId || g_debugFrameWindowFill) {
         g_debugFrame.state=DebugFrameState::Failed;
         return;
     }

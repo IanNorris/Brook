@@ -4,10 +4,19 @@
 
 namespace brook {
 
+struct NvGlassCaptureRoute {
+    uint64_t flip = 0, owner = 0, display = 0;
+    bool operator==(const NvGlassCaptureRoute& other) const {
+        return flip == other.flip && owner == other.owner && display == other.display;
+    }
+};
+
 struct NvGlassCaptureStamp {
     uint64_t order = 0, epoch = 0, tick = 0, session = 0;
-    bool Eligible(uint64_t currentSession, uint64_t protection) const {
-        return order && epoch && session == currentSession && !protection;
+    NvGlassCaptureRoute route{};
+    bool privatePixels = false;
+    bool Eligible(uint64_t currentSession, uint64_t protection, bool exact = false) const {
+        return order && epoch && session == currentSession && !protection && (exact || !privatePixels);
     }
 };
 
@@ -85,9 +94,20 @@ struct NvGlassCaptureHistory {
     void Invalidate(unsigned slot) { slots[slot] = {}; }
     void Reset() { for (auto& slot : slots) slot = {}; }
     void Completed(unsigned slot, uint64_t epoch, uint64_t tick,
-                   uint64_t session, uint64_t currentSession, uint64_t protection) {
+                   uint64_t session, uint64_t currentSession, uint64_t protection, NvGlassCaptureRoute route = {},
+                   bool privatePixels = false) {
         if (session != currentSession || protection || !epoch || serial == ~uint64_t{0}) return;
-        slots[slot] = {++serial, epoch, tick, session};
+        slots[slot] = {++serial, epoch, tick, session, route, privatePixels};
+    }
+    bool ExactFront(unsigned slot, uint64_t session, uint64_t protection, const NvGlassCaptureRoute& route,
+                    uint64_t generation, uint64_t ordinaryEpoch,
+                    const NvGlassPrivateRegion& region) const {
+        if(slot>=Slots || !route.flip || !route.owner || !route.display || !generation)return false;
+        const auto& stamp=slots[slot];
+        if(!stamp.Eligible(session,protection,true) || !(stamp.route==route) ||
+           stamp.privatePixels!=bool(region.generation))return false;
+        return region.generation ? region.completed && region.generation==generation && region.route==route.flip
+                                 : ordinaryEpoch==stamp.epoch;
     }
     int8_t Front(int8_t slot, unsigned count, uint64_t epoch,
                  uint64_t session, uint64_t protection) const {

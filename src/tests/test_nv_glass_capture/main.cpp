@@ -46,9 +46,26 @@ int main()
     region.Mask(&image[1][6],4,3,12,3,0);
     for(unsigned y=0;y<5;++y)for(unsigned x=0;x<12;++x)
         assert(image[y][x]==((y==2 || y==3) && (x==6 || x==7) ? 0xff000000u : 0x123456u));
+    // Exact capture may accept the live protected head and a clean sibling.
+    // The same private receipt is not eligible for an ordinary retained read.
+    const NvGlassCaptureRoute right{40,60,70}, left{50,60,70};
+    secondary.Completed(1,21,2,7,7,0,right,true);
+    primary.Completed(1,22,2,7,7,0,left);
+    assert(secondary.ExactFront(1,7,0,right,11,0,region));
+    assert(primary.ExactFront(1,7,0,left,11,22,primary.privateRegions[1]));
+    assert(secondary.Newest(2,7,0)==-1);
+    assert(!secondary.ExactFront(1,7,1,right,11,0,region)); // independent WM fence
+    assert(!secondary.ExactFront(1,8,0,right,11,0,region)); // session changed
+    assert(!secondary.ExactFront(1,7,0,{41,60,70},11,0,region)); // route changed
+    assert(!secondary.ExactFront(1,7,0,{40,61,70},11,0,region)); // renderer replaced
+    assert(!secondary.ExactFront(1,7,0,{40,60,71},11,0,region)); // output layout replaced
+    assert(!secondary.ExactFront(1,7,0,right,12,0,region)); // new panel
+    assert(!secondary.ExactFront(1,7,0,right,11,0,{})); // source lost its mask
+    assert(!primary.ExactFront(1,7,0,left,11,21,{})); // different clean front
     const auto previous=region;
     region={base,12,2,42,6,4,32,{1,0,1,4},false};
     assert(!(region==previous) && region.Occupies(base,128));
+    assert(!secondary.ExactFront(1,7,0,{42,60,70},12,0,region)); // pending write
     secondary.CleanPrivate(1,base,6,4,32);
     assert(!region.Occupies(base,128));
 

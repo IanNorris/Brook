@@ -37,7 +37,9 @@ struct SnipRuntime {
     SnipKind kind = SnipKind::Overlay;
     DesktopRect requestRect{};
     uint32_t requestWindow = 0;
-    uint64_t freezeStart = 0, pairingEpoch = 0;
+    uint64_t freezeStart = 0;
+    RtxPairingSceneCapture pairingCapture;
+    uint64_t pairingOwner=0, pairingDisplay=0, pairingSession=0, pairingLayout=0;
     uint32_t freezeToken = 0;
     uint32_t* frozen = nullptr;
     uint64_t frozenPages = 0;
@@ -135,10 +137,23 @@ void SnipClose() {
     SnipPublishStatus();
 }
 
+bool SnipPairingCaptureCurrent()
+{
+    if(!RtxPairingCaptureSceneCurrent(g_snip.pairingCapture))return false;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(g_snip.pairingCapture.exact)
+        return g_snip.pairingOwner && g_snip.pairingDisplay &&
+               DesktopNvRendererOwnedBy(g_snip.pairingOwner) && !SessionLocked() &&
+               !WmCaptureProtectionEpoch() && g_snip.pairingSession==SessionLockCaptureEpoch() &&
+               g_snip.pairingDisplay==__atomic_load_n(&g_publishedDisplayGeneration,__ATOMIC_ACQUIRE);
+#endif
+    return !g_snip.pairingCapture.exact;
+}
+
 // Hands the frozen frame and the crop to the worker; the frame then belongs to it.
 void SnipSubmitCapture(const DesktopRect& requested) {
     const DesktopRect rect = SnipIntersect(requested, {0, 0, int(g_snip.frozenW), int(g_snip.frozenH)});
-    if (!RtxPairingCaptureCanExport(g_snip.pairingEpoch)) {
+    if (!SnipPairingCaptureCurrent()) {
         SnipToastShow(false, "Screenshot not saved", "Capture unavailable", nullptr);
         SnipFreeFrozen();
         return;
@@ -294,7 +309,7 @@ void SnipFreezeFailed(const char* why) {
 
 // Freezing: request a capture of the next presented frame, then copy it.
 void SnipPollFreeze(uint64_t now) {
-    if (!RtxPairingCaptureCanExport(g_snip.pairingEpoch)) {
+    if (!SnipPairingCaptureCurrent()) {
         SnipFreezeFailed("Capture unavailable");
         return;
     }
@@ -335,8 +350,9 @@ void SnipPollFreeze(uint64_t now) {
     g_snip.frozenH = height;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        const bool software=!g_snip.pairingCapture.exact && g_backBuffer;
         const SnipPlacedImage sources[] = {
-            {g_backBuffer, g_backBufStride, g_backBuffer ? g_deskWidth : 0, g_backBuffer ? g_deskHeight : 0, 0, 0},
+            {software ? g_backBuffer : nullptr, g_backBufStride, software ? g_deskWidth : 0, software ? g_deskHeight : 0, 0, 0},
             {reinterpret_cast<const uint32_t*>(frame.address), frame.stride, frame.width, frame.height, 0, 0},
         };
         // One head: the debug frame is the whole desktop.
@@ -353,6 +369,29 @@ void SnipPollFreeze(uint64_t now) {
             CaptureMaskPixels(g_snip.frozen, width, height, width, masks[i]);
     }
     g_snip.headsPending = SnipGlassHeads();
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(g_snip.pairingCapture.exact) {
+        OutputLayout layout;
+        CompositorGetOutputs(layout);
+        g_snip.pairingLayout=layout.generation;
+        uint32_t seen=0;
+        for(uint32_t i=0;i<layout.count;++i) {
+            if(!layout.enabled(i))continue;
+            const auto head=NvGlassOutputHead(layout.backends[i]);
+            const auto r=layout.rect(i);
+            if(head>=NvGlassHeads || (seen&(1u<<head)) || r.x<0 || r.y<0 ||
+               r.right()>width || r.bottom()>height ||
+               (head && uint32_t(r.x)<frame.width && uint32_t(r.y)<frame.height) ||
+               (!head && (r.x || r.y || r.w!=frame.width || r.h!=frame.height))) {
+                SnipFreezeFailed("Display changed during capture");
+                return;
+            }
+            seen|=1u<<head;
+        }
+        if(!(seen&1u)) {SnipFreezeFailed("Primary display unavailable");return;}
+        g_snip.headsPending=seen&~1u;
+    }
+#endif
     g_snip.headsStart = now;
     SnipReadHeads(now);
 }
@@ -365,22 +404,38 @@ void SnipReadHeads(uint64_t now) {
     OutputLayout layout;
     CompositorGetOutputs(layout);
     const bool giveUp = now - g_snip.headsStart > SnipHeadReadTimeoutMs;
+    if(g_snip.pairingCapture.exact && layout.generation!=g_snip.pairingLayout) {
+        SnipFreezeFailed("Display changed during capture");
+        return;
+    }
     for (uint32_t i = 0; i < layout.count && g_snip.headsPending; ++i) {
         if (!layout.enabled(i)) continue;
         const uint32_t head = NvGlassOutputHead(layout.backends[i]);
         if (head >= NvGlassHeads || !(g_snip.headsPending & (1u << head))) continue;
         const OutputRect r = layout.rect(i);
         if (r.x < 0 || r.y < 0 || uint64_t(r.x) + r.w > g_snip.frozenW || uint64_t(r.y) + r.h > g_snip.frozenH) {
+            if(g_snip.pairingCapture.exact) {SnipFreezeFailed("Display changed during capture");return;}
             g_snip.headsPending &= ~(1u << head);
             continue;
         }
         uint64_t glass = 0;
         uint32_t* at = g_snip.frozen + uint64_t(r.y) * g_snip.frozenW + uint32_t(r.x);
-        if (NvGlassReadFrontHead(head, at, r.w, r.h, g_snip.frozenW, &glass)) {
+        bool copied;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        if(g_snip.pairingCapture.exact) {
+            NvGlassCaptureView view{};
+            copied=NvGlassReadPairingFront(head,g_snip.pairingCapture,view)==NvGlassCaptureResult::Ready &&
+                   view.width==r.w && view.height==r.h &&
+                   NvGlassReadPairingFront(head,g_snip.pairingCapture,view,at,g_snip.frozenW)==NvGlassCaptureResult::Ready;
+        } else
+#endif
+        copied=NvGlassReadFrontHead(head,at,r.w,r.h,g_snip.frozenW,&glass);
+        if (copied) {
             g_snip.headsPending &= ~(1u << head);
             continue;
         }
         if (!giveUp) continue;
+        if(g_snip.pairingCapture.exact) {SnipFreezeFailed("Display could not be verified");return;}
         g_snip.headsPending &= ~(1u << head);
         for (uint32_t y = 0; y < r.h; ++y)
             DeskBackdropSpan(at + uint64_t(y) * g_snip.frozenW, uint32_t(r.x), uint32_t(r.x) + r.w, uint32_t(r.y) + y);
@@ -389,13 +444,17 @@ void SnipReadHeads(uint64_t now) {
 #else
     (void)now;
 #endif
-    if (g_snip.headsPending) return;  // the next frame retries
+    if (g_snip.headsPending) {
+        if(g_snip.pairingCapture.exact && now-g_snip.headsStart>SnipHeadReadTimeoutMs)
+            SnipFreezeFailed("Display could not be verified");
+        return; // the next frame retries
+    }
     SnipFrozenReady(now);
 }
 
 // The frozen desktop is complete: open the overlay or save.
 void SnipFrozenReady(uint64_t now) {
-    if (!RtxPairingCaptureCanExport(g_snip.pairingEpoch)) {
+    if (!SnipPairingCaptureCurrent()) {
         SnipFreezeFailed("Capture unavailable");
         return;
     }
@@ -427,7 +486,15 @@ void SnipFrozenReady(uint64_t now) {
 
 void SnipBegin(SnipKind kind, DesktopRect rect = {}, uint32_t window = 0) {
     if (g_snip.phase != SnipPhase::Off || !WmIsActive() || SessionLocked() || !g_backBuffer ||
-        !RtxPairingCaptureTryStamp(g_snip.pairingEpoch)) return;
+        !RtxPairingCaptureTryScene(g_snip.pairingCapture,!WmCaptureProtectionEpoch())) return;
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(g_snip.pairingCapture.exact) {
+        g_snip.pairingOwner=DesktopNvRendererCurrentOwner();
+        g_snip.pairingDisplay=__atomic_load_n(&g_publishedDisplayGeneration,__ATOMIC_ACQUIRE);
+        g_snip.pairingSession=SessionLockCaptureEpoch();
+        if(!SnipPairingCaptureCurrent())return;
+    }
+#endif
     g_snip.kind = kind;
     g_snip.requestRect = rect;
     g_snip.requestWindow = window;

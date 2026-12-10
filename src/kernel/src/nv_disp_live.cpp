@@ -2937,9 +2937,11 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         if(f.Present(bb,mark,policyMaterial,replacement)<0){frames.Reset();return -5;}
         if(cleanCopy)
             p.capture.CleanPrivate(bb,slotVram,p.width,p.height,job.dst_pitch);
-        if(p.glassEpoch[bb])
+        const bool privatePixels=!cleanCopy && p.capture.privateRegions[bb].completed;
+        if(p.glassEpoch[bb] || privatePixels)
             p.capture.Completed(bb,epoch,ApicTickCount(),captureSession,
-                                SessionLockCaptureEpoch(),WmCaptureProtectionEpoch());
+                                SessionLockCaptureEpoch(),WmCaptureProtectionEpoch(),
+                                {f.policyRoute,owner,display},privatePixels);
         if(damage)frames.Commit(*damage,bb,change,mark?candidate:NvGlassRepairProof{},sourceId,stride);
         else frames.Reset();
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;
@@ -3087,7 +3089,7 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
         if (slot<0) return exactHead && !protection ? NvGlassCaptureResult::Busy : NvGlassCaptureResult::Missing;
         const auto stamp=p.capture.slots[slot];
         NvGlassPrivateRegion region;
-        if(!PrivateCaptureSlotLocked(head,slot,region))return NvGlassCaptureResult::Busy;
+        if(!PrivateCaptureSlotLocked(head,slot,region) || region.generation)return NvGlassCaptureResult::Busy;
         if(!pixels) {
             view={p.width,p.height,stamp.order,stamp.epoch,stamp.tick};
             return NvGlassCaptureResult::Ready;
@@ -3114,6 +3116,88 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
     NvAuxRelease(lock);
     return RtxPairingCaptureCanExport(pairingEpoch)?result:NvGlassCaptureResult::Missing;
 }
+
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+NvGlassCaptureResult NvGlassReadPairingFront(uint32_t head,const RtxPairingSceneCapture& permit,
+                                            NvGlassCaptureView& view,uint32_t* pixels,uint32_t stride)
+{
+    if(head>=NvGlassHeads || !permit.exact || !RtxPairingCaptureSceneCurrent(permit))
+        return NvGlassCaptureResult::Missing;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return NvGlassCaptureResult::Busy;
+    const auto result=[&]{
+        auto& p=g_presenter[head];
+        const auto& f=g_driver.f[head];
+        const auto session=SessionLockCaptureEpoch();
+        const auto owner=DesktopNvRendererCurrentOwner();
+        const auto display=CompositorPublishedDisplayGeneration();
+        auto valid=[&]{
+            return owner && display && DesktopNvRendererOwnedBy(owner) &&
+                   CompositorPublishedDisplayGeneration()==display &&
+                   !SessionLocked() && SessionLockCaptureEpoch()==session &&
+                   !WmCaptureProtectionEpoch() && RtxPairingCaptureSceneCurrent(permit) &&
+                   f.loadvLive && !f.clientUncertain && NvGlassPairingConnectedLocked(head);
+        };
+        if(!valid())return NvGlassCaptureResult::Missing;
+        g_driver.Tick();
+        const int8_t front=f.front;
+        NvGlassPrivateRegion region;
+        if(front<0 || front>=int8_t(p.nbuf) || !f.flipLogN ||
+           f.flipLog[(f.flipLogN-1)%LiveFlipper::kFlipLog].buf!=front ||
+           !PrivateCaptureSlotLocked(head,front,region) ||
+           !p.capture.ExactFront(front,session,WmCaptureProtectionEpoch(),{f.policyRoute,owner,display},
+                                 permit.generation,p.glassEpoch[front],region))
+            return NvGlassCaptureResult::Busy;
+        if(region.generation &&
+           (!f.PairingOnFront(f.pairingOpaque[front],DesktopNvRendererCurrentOwner(),true,true) ||
+            f.pairingOpaque[front].scene!=region.scene ||
+            f.pairingOpaque[front].generation!=region.generation))
+            return NvGlassCaptureResult::Busy;
+        const auto stamp=p.capture.slots[front];
+        if(!pixels) {
+            view={p.width,p.height,stamp.order,stamp.epoch,stamp.tick};
+            return NvGlassCaptureResult::Ready;
+        }
+        const auto width=view.width,height=view.height;
+        if(view.order!=stamp.order || width!=p.width || height!=p.height || stride<width)
+            return NvGlassCaptureResult::Busy;
+        ReapGlassCaptureLocked();
+        if(g_glassCaptureSlot>=0 || g_ceStopPending)return NvGlassCaptureResult::Busy;
+        g_glassCaptureHead=head;
+        g_glassCaptureSlot=front;
+        g_glassCaptureCopying=true;
+        const auto pitch=p.pitchPx;
+        const auto vram=p.vram[front];
+        const auto* src=p.px[front];
+        bool copied;
+        if(src) {
+            NvAuxRelease(lock);
+            for(uint32_t y=0;y<height;++y)
+                memcpy(pixels+uint64_t(y)*stride,src+uint64_t(y)*pitch,uint64_t(width)*4);
+            NvAuxAcquire(lock);
+            copied=true;
+        } else {
+            copied=ReadGlassSlotLocked(lock,true,pixels,width,height,stride,vram,pitch*4);
+        }
+        g_glassCaptureCopying=false;
+        ReapGlassCaptureLocked();
+        if(!copied)return NvGlassCaptureResult::Busy;
+        g_driver.Tick();
+        NvGlassPrivateRegion after;
+        if(!valid() || f.front!=front || p.vram[front]!=vram || p.pitchPx!=pitch ||
+           p.width!=width || p.height!=height ||
+           !PrivateCaptureSlotLocked(head,front,after) || !(region==after) ||
+           p.capture.slots[front].order!=stamp.order || f.policyRoute!=stamp.route.flip) {
+            CaptureMaskPixels(pixels,width,height,stride,{0,0,width,height});
+            return NvGlassCaptureResult::Busy;
+        }
+        region.Mask(pixels,width,height,stride);
+        return NvGlassCaptureResult::Ready;
+    }();
+    NvAuxRelease(lock);
+    return result;
+}
+#endif
 
 bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t height,uint32_t stride,uint64_t* epoch){
     if(!epoch || !width || !height || head>=NvGlassHeads || (pixels && stride<width))return false;
