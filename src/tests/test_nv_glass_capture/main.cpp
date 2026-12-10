@@ -22,15 +22,6 @@ int Wait(uint32_t ticket, uint32_t)
 
 int main()
 {
-    // A relink needs a fresh LOADV. Even the same slot cannot be reused
-    // when the link epoch or its flip receipt changes during an unlocked copy.
-    const NvGlassExactFrontLink stale{3,8,8}, fresh{3,9,8};
-    assert(!stale.Fresh() && !stale.Unchanged(stale));
-    assert(fresh.Fresh() && fresh.Unchanged(fresh));
-    assert(!fresh.Unchanged({4,9,8}));
-    assert(!fresh.Unchanged({3,10,8}));
-    assert(!fresh.Unchanged({3,9,9}));
-
     NvGlassCaptureHistory<2> primary, secondary;
     constexpr uint64_t base=0x1000;
     auto& region=secondary.privateRegions[1];
@@ -71,6 +62,22 @@ int main()
     assert(!secondary.ExactFront(1,7,0,right,12,0,region)); // new panel
     assert(!secondary.ExactFront(1,7,0,right,11,0,{})); // source lost its mask
     assert(!primary.ExactFront(1,7,0,left,11,21,{})); // different clean front
+    // Re-admitting the head retires its old capture receipt but leaves
+    // the private bytes protected even if the next flip uses another slot.
+    const NvGlassExactFrontLink before{2,8,0}, stale{3,8,8}, fresh{3,9,8};
+    secondary.Reset();
+    assert(region.Occupies(base,128));
+    assert(!stale.Fresh() && !before.Unchanged(stale));
+    assert(!secondary.ExactFront(1,7,0,right,11,0,region));
+    const NvGlassCaptureRoute reattached{42,60,70};
+    secondary.Completed(0,23,3,7,7,0,reattached);
+    assert(fresh.Fresh() && fresh.Unchanged(fresh));
+    assert(secondary.ExactFront(0,7,0,reattached,11,23,secondary.privateRegions[0]));
+    assert(secondary.Newest(2,7,0)==0 && region.Occupies(base,128));
+    assert(!fresh.Unchanged({4,9,8}));
+    assert(!fresh.Unchanged({3,10,8}));
+    assert(!fresh.Unchanged({3,9,9}));
+
     const auto previous=region;
     region={base,12,2,42,6,4,32,{1,0,1,4},false};
     assert(!(region==previous) && region.Occupies(base,128));
