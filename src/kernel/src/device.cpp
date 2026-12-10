@@ -3,6 +3,7 @@
 #include "spinlock.h"
 #include "write_admission.h"
 #include "block_write_leases.h"
+#include "gpt.h"
 #include "process.h"
 #include "module.h"
 #include "storage_io_stats.h"
@@ -40,11 +41,13 @@ DeviceWriteResult DeviceWriteWithAdmission(Device* dev, uint64_t offset, const v
     SpinLockRelease(&g_writeLock);
     if (!admitted)
         return {-30, rangeAllowed ? Admission::ShutdownBarrier : Admission::ExtentLease};
-    const int result = dev->ops->write(dev, offset, data, len);
+    DeviceWriteResult result{};
+    if (!PartitionWriteWithAdmission(dev, offset, data, len, result))
+        result = {dev->ops->write(dev, offset, data, len), Admission::Admitted};
     SpinLockAcquire(&g_writeLock);
     g_writes.Leave();
     SpinLockRelease(&g_writeLock);
-    return {result, Admission::Admitted};
+    return result;
 }
 
 int DeviceWrite(Device* dev, uint64_t offset, const void* data, uint64_t len)

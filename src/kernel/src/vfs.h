@@ -300,6 +300,9 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
 // Unmount the filesystem at mountPoint. Returns true after successful detach;
 // a busy mount or failed filesystem/device flush leaves the mount attached.
 extern "C" bool VfsUnmount(const char* mountPoint);
+// Checked disarm after closing the write window of an owner-bound mount.
+// Retain the teardown error if the backing cannot be released.
+bool VfsUnmountClosingOwner(const char* mountPoint,uint64_t ownerIncarnation,int closeError);
 
 // Enumerate root-level mount points (e.g. "boot" for /boot) so directory
 // listings of "/" can expose mounted filesystems even when the backing root

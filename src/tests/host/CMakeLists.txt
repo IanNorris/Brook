@@ -1369,7 +1369,8 @@ add_host_test(test_process_ids)
 target_compile_options(test_process_ids PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 set_tests_properties(test_process_ids PROPERTIES TIMEOUT 15)
 
-add_host_test(test_write_admission "${BROOK_ROOT}/src/kernel/src/device.cpp")
+add_host_test(test_write_admission "${BROOK_ROOT}/src/kernel/src/device.cpp"
+    "${BROOK_ROOT}/src/kernel/src/gpt.cpp")
 add_host_test(test_block_write_leases)
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)

@@ -260,6 +260,9 @@ namespace brook {
 extern "C" bool DeviceRegister(Device*) {return true;}
 extern "C" bool DeviceIsRegistered(Device*) {return true;}
 extern "C" int DeviceWrite(Device*,uint64_t,const void*,uint64_t) {return -30;}
+DeviceWriteResult DeviceWriteWithAdmission(Device* dev,uint64_t offset,const void* data,uint64_t length) {
+    return {DeviceWrite(dev,offset,data,length),DeviceWriteAdmission::ExtentLease};
+}
 extern "C" int DeviceFlush(Device*) {return 0;}
 extern "C" void KPrintf(const char*,...) {}
 extern "C" void SerialPrintf(const char*,...) {}

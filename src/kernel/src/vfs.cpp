@@ -169,6 +169,7 @@ struct MountBacking {
     uint8_t pdrv;
     uint64_t references;
     uint64_t ownerIncarnation;
+    int ownerCloseError; // failed teardown after release of an exclusive write window
     bool systemInternal;
     bool volatileBacking;
     bool independent; // fresh instances never participate in legacy device coalescing
@@ -252,17 +253,20 @@ bool VfsCanAccessSystemFiles()
     return ProcessCapable(caller,nullptr,CapSysAdmin);
 }
 
+static bool VfsBackingOwnerDenied(const MountBacking* backing)
+{
+    if(!backing->ownerIncarnation)return false;
+#if defined(BROOK_HOST_TEST)
+    if(!ProcessCurrent)return true;
+#endif
+    const auto* caller=ProcessCurrent();
+    return !caller || caller->incarnation!=backing->ownerIncarnation;
+}
+
 static bool VfsSystemMountDenied(const MountEntry* mount)
 {
     if(!mount)return false;
-    const auto owner=mount->backing->ownerIncarnation;
-    if(owner) {
-#if defined(BROOK_HOST_TEST)
-        if(!ProcessCurrent)return true;
-#endif
-        const auto* caller=ProcessCurrent();
-        if(!caller || caller->incarnation!=owner)return true;
-    }
+    if(VfsBackingOwnerDenied(mount->backing))return true;
     return __atomic_load_n(&mount->backing->systemInternal,__ATOMIC_ACQUIRE) &&
         !VfsCanAccessSystemFiles();
 }
@@ -839,7 +843,7 @@ bool VfsMountConfiguredForOwner(const char* mountPoint,const char* fsName,uint8_
 #ifdef BROOK_HOST_TEST
 static void (*g_vfsUnmountViewTest)(const MountEntry&,bool);
 #endif
-bool VfsUnmount(const char* mountPoint)
+static bool VfsUnmountInternal(const char* mountPoint, uint64_t closingOwner, int closeError)
 {
     VfsPath covered{};
     {
@@ -857,18 +861,26 @@ bool VfsUnmount(const char* mountPoint)
         }
         if(!selected || selected->backing->systemInternal)return false;
         auto& mount=*selected;
+        auto* backing=mount.backing;
+        if(closingOwner && backing->ownerIncarnation!=closingOwner)return false;
+        const auto failed = [&](int error) {
+            if(closingOwner)backing->ownerCloseError=closeError?closeError:error;
+            return false;
+        };
         if(__atomic_load_n(&mount.vnodeHolds,__ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&mount.pathHolds,__ATOMIC_ACQUIRE))return false;
+           __atomic_load_n(&mount.pathHolds,__ATOMIC_ACQUIRE))return failed(-16);
         // Final releases clear their diagnostic counter before dropping the
         // combined lease. Only the combined count proves backing teardown safe.
-        if(__atomic_load_n(&mount.referenceState,__ATOMIC_ACQUIRE)!=1)return false;
-        if(mount.rootObject)return false; // arbitrary bind roots use namespace detach
-        auto* backing=mount.backing;
+        if(__atomic_load_n(&mount.referenceState,__ATOMIC_ACQUIRE)!=1)return failed(-16);
+        if(mount.rootObject)return failed(-16); // arbitrary bind roots use namespace detach
         if(!backing->references)__builtin_trap();
+        if(closingOwner && backing->references!=1)return failed(-16);
         // Finish the fallible backend operation while the attachment still
         // owns its backing. The short view readers only inspect metadata;
         // lookups and backend operations wait on the mutation transaction.
-        if(backing->references==1 && VfsBackingUnmountLocked(backing))return false;
+        if(backing->references==1) {
+            if(const int error=VfsBackingUnmountLocked(backing))return failed(error);
+        }
 #ifdef BROOK_HOST_TEST
         if(g_vfsUnmountViewTest)g_vfsUnmountViewTest(mount,true);
 #endif
@@ -884,6 +896,16 @@ bool VfsUnmount(const char* mountPoint)
     VfsPathRelease(covered);
     SerialPrintf("VFS: unmounted '%s'\n",mountPoint);
     return true;
+}
+
+bool VfsUnmount(const char* mountPoint)
+{
+    return VfsUnmountInternal(mountPoint, 0, 0);
+}
+
+bool VfsUnmountClosingOwner(const char* mountPoint, uint64_t ownerIncarnation, int closeError)
+{
+    return ownerIncarnation && VfsUnmountInternal(mountPoint, ownerIncarnation, closeError);
 }
 
 uint32_t VfsRootMountCount()
@@ -1626,19 +1648,24 @@ int VfsSetTimesPath(const char* path, const VnodeTime* times, bool nofollow)
 // that link vfs.cpp alone keep this no-op.
 __attribute__((weak)) void VfsSyncFailureLog(int, uint8_t, const void*, int, bool) {}
 
-static bool PersistentVnode(const Vnode* vn, const void*)
+static bool GlobalSyncVnode(const Vnode* vn, const void* shutdown)
 {
     const auto* mount=static_cast<const MountEntry*>(vn->mountOwner);
-    return !mount || !mount->backing->volatileBacking;
+    return !mount || ((!shutdown || !mount->backing->volatileBacking) &&
+                      !VfsBackingOwnerDenied(mount->backing));
+}
+
+static int ReportBackingSync(const MountBacking* backing, bool ignoreError, int error)
+{
+    if (!error) return 0;
+    VfsSyncFailureLog(1, backing->pdrv, reinterpret_cast<const void*>(backing->fsOps->sync), error, ignoreError);
+    return error < 0 ? error : -5;
 }
 
 static int SyncBacking(const MountBacking* backing, bool ignoreError)
 {
     if (!backing->fsOps->sync) return 0;
-    const int error = backing->fsOps->sync(backing->mountPriv);
-    if (!error) return 0;
-    VfsSyncFailureLog(1, backing->pdrv, reinterpret_cast<const void*>(backing->fsOps->sync), error, ignoreError);
-    return error < 0 ? error : -5;
+    return ReportBackingSync(backing, ignoreError, backing->fsOps->sync(backing->mountPriv));
 }
 
 int VfsSyncFs(Vnode* vn)
@@ -1665,7 +1692,7 @@ static int SyncAll(bool shutdown)
 {
     // Try every mount even after a failure, but never acknowledge a failed
     // filesystem/device flush as successful to sync(2) or the VM bridge.
-    int result = FileObjectWritebackAll(shutdown ? PersistentVnode : nullptr);
+    int result = FileObjectWritebackAll(GlobalSyncVnode, shutdown ? &shutdown : nullptr);
     // Failures go to the kernel log ring too, so a failed shutdown sync is
     // diagnosable over the bridge (the serial tail is not persisted then).
     if (result) VfsSyncFailureLog(0, 0, nullptr, result, false);
@@ -1674,7 +1701,17 @@ static int SyncAll(bool shutdown)
     for(auto* backing=g_backings;backing;) {
         auto* next=backing->next;
         const bool ignoreError=shutdown && backing->volatileBacking;
-        const int flush = SyncBacking(backing, ignoreError);
+        // An attached private mount can write only as the exact owner.
+        // In particular, the generic worker can be here for an unrelated
+        // filesystem while the boot updater has dirty FAT staging data.
+        // Still surface failed owner teardown and do not skip retired backings.
+        int flush;
+        if(backing->references && backing->ownerCloseError)
+            flush=ReportBackingSync(backing,ignoreError,backing->ownerCloseError);
+        else if(backing->references && VfsBackingOwnerDenied(backing))
+            flush=shutdown?ReportBackingSync(backing,ignoreError,-16):0;
+        else
+            flush=SyncBacking(backing,ignoreError);
         if (!result && flush && !ignoreError) result = flush;
         if(!backing->references) {
             int error=VfsBackingUnmountLocked(backing);

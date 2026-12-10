@@ -86,6 +86,8 @@ void VmmFreePages(VirtualAddress address,uint64_t){
 int FatFsFlushDrive(uint8_t){++driveFlushes;return failSync||failDriveFlush||driveFlushes==failDriveFlushAt?-5:0;}
 void VfsRelease(Vnode* node){if(__atomic_fetch_sub(&node->refCount,1,__ATOMIC_ACQ_REL)==1)::closeNode(node);}
 static bool bootUpdateMount = false;
+static bool bootUpdateOwner = false;
+bool FatFsBootStickHasOwner(uint8_t drive){return drive==0 && bootUpdateOwner;}
 bool FatFsAcquireDrive(uint8_t drive,bool* ro,bool* bootUpdate){if(bootUpdate)*bootUpdate=bootUpdateMount;if(drive || driveAcquired || exclusiveBound)return false;driveAcquired=true;*ro=intrinsicReadOnly;return true;}
 bool FatFsBindExclusiveDrive(uint8_t drive,Device* device){if(drive!=(guardDrive?1:0) || !device || driveAcquired || exclusiveBound)return false;exclusiveBound=device;return true;}
 bool FatFsAcquireExclusiveDrive(uint8_t drive,Device* expected,bool* ro){if(drive!=(guardDrive?1:0) || !ro || driveAcquired || !exclusiveBound || expected!=exclusiveBound)return false;driveAcquired=true;*ro=intrinsicReadOnly;return true;}
@@ -352,6 +354,18 @@ int main(int argc,char** argv){
     assert(!FatFsBackgroundSync() && !mount->backgroundDirty);
     closeNode(emptyCreated);VfsObjectRelease(idleRoot);assert(!FatFsUnmount(mount));
     assert(!FatFsBackgroundSync() && allocations.empty() && pages.empty());
+    bootUpdateMount=bootUpdateOwner=true;
+    assert(FatFsMount(0,&privateMount));mount=static_cast<FatFsMountData*>(privateMount);
+    auto* staged=FatFsOpen(mount,0,"/INITRD.IMG.new",VFS_O_CREATE|VFS_O_WRITE);assert(staged);
+    uint64_t stagedAt=0;
+    assert(staged->ops->write(staged,"pending",7,&stagedAt)==7 && mount->backgroundDirty);
+    const auto beforePrivateSync=driveFlushes;
+    assert(!FatFsBackgroundSync() && driveFlushes==beforePrivateSync && mount->backgroundDirty);
+    assert(!staged->ops->fsync(staged) && driveFlushes>beforePrivateSync);
+    FILINFO stagedInfo{};
+    assert(f_stat("0:/INITRD.IMG.new",&stagedInfo)==FR_OK && stagedInfo.fsize==7);
+    closeNode(staged);assert(!FatFsUnlink(mount,0,"/INITRD.IMG.new"));assert(!FatFsUnmount(mount));
+    bootUpdateMount=bootUpdateOwner=false;
     // Ordinary readers can still populate a cache, but streaming must bypass it.
     assert(FatFsMount(0,&privateMount));mount=static_cast<FatFsMountData*>(privateMount);
     auto* cached=FatFsOpen(mount,0,"/image.brk",VFS_O_READ);assert(cached && cached->ops==&g_cachedFileOps);

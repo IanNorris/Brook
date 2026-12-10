@@ -4,6 +4,7 @@
 #include <thread>
 #include "device.h"
 #include "block_write_leases.h"
+#include "gpt.h"
 #include <cstdarg>
 namespace brook {
 static bool retainAllowed=true;static unsigned retainedCount=0;
@@ -14,8 +15,9 @@ struct Process;thread_local uintptr_t caller=1;Process* ProcessCurrent(){return 
 namespace {
 std::atomic<bool> entered=false,release=false,hold=false;
 std::atomic<unsigned> writes=0;
+int writeError=0;
 int write(brook::Device*,uint64_t,const void*,uint64_t n) {
-    ++writes;if(hold){entered=true;while(!release)std::this_thread::yield();}return int(n);
+    ++writes;if(hold){entered=true;while(!release)std::this_thread::yield();}return writeError?writeError:int(n);
 }
 brook::BlockDeviceOps ops{nullptr,write,nullptr,nullptr,
     [](brook::Device*)->uint64_t{return 8;},[](brook::Device*)->uint32_t{return 512;}};
@@ -74,6 +76,37 @@ int main() {
     assert(!DeviceReleasePrivateBootWrite(&partition, true));
     assert(DeviceReleasePrivateBootWrite(&dev, true));
     assert(DeviceWrite(&partition,512,&data,1)==1);
+    // Exercise the production GPT/MBR sub-device handler with a lease at the
+    // translated parent offset. It must preserve the type of the rejection.
+    const BlockDeviceOps tableOps{[](Device*,uint64_t at,void* dst,uint64_t length) {
+        assert(!at && length==512);
+        auto* sector=static_cast<uint8_t*>(dst);
+        for(unsigned i=0;i<512;++i)sector[i]=0;
+        sector[450]=0x0c;sector[454]=1;sector[458]=2;sector[510]=0x55;sector[511]=0xaa;
+        return 512;
+    },write,nullptr,nullptr,ops.block_count,ops.block_size};
+    Device table{reinterpret_cast<const DeviceOps*>(&tableOps),"admit",DeviceType::Block,nullptr};
+    assert(DeviceRegister(&table) && MbrProbeDevice(&table)==1);
+    auto* sub=DeviceFind("admitp1");
+    assert(sub && PartitionParentDevice(sub)==&table);
+    assert(DeviceReservePrivateBootWrite(&table,{512,1024}));
+    old=writes;
+    std::thread foreign([&] {
+        caller=2;
+        const auto admission=DeviceWriteWithAdmission(sub,0,&data,1);
+        assert(admission.count==-30 && admission.admission==DeviceWriteAdmission::ExtentLease);
+        assert(DeviceWrite(sub,0,&data,1)==-30);
+    });
+    foreign.join();
+    assert(writes==old && DeviceWrite(sub,0,&data,1)==1);
+    writeError=-30;
+    auto driverError=DeviceWriteWithAdmission(sub,0,&data,1);
+    assert(driverError.count==-30 && driverError.admission==DeviceWriteAdmission::Admitted);
+    writeError=-5;
+    driverError=DeviceWriteWithAdmission(sub,0,&data,1);
+    assert(driverError.count==-5 && driverError.admission==DeviceWriteAdmission::Admitted);
+    writeError=0;
+    assert(DeviceReleasePrivateBootWrite(&table,true));
     Device parent{reinterpret_cast<DeviceOps*>(&registeredOps),"lease-parent",DeviceType::Block,nullptr};
     Device owner{reinterpret_cast<DeviceOps*>(&registeredOps),"lease-owner",DeviceType::Block,nullptr};
     assert(DeviceRegister(&parent));assert(DeviceRegister(&owner));

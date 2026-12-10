@@ -23,7 +23,9 @@ std::mutex allocationLock;
 std::unordered_set<void*> allocations;
 long failAllocation=-1;
 unsigned schedulerLockDepth=0;
-brook::Process* currentCredentials=nullptr;
+thread_local brook::Process* currentCredentials=nullptr;
+brook::Vnode* queuedWritebackProbe=nullptr;
+unsigned queuedWrites=0;
 brook::FdEntry xattrDescriptor{};
 struct Mount;
 struct Node { Mount* mount;uint64_t id;bool dir;Node* parent;std::map<std::string,Node*> children;std::string target;uint16_t mode=0;uint32_t nlink=1; };
@@ -223,7 +225,11 @@ void KRwLockWriteUnlock(KRwLock*){namespaceLock.unlock();}
 extern "C" void SerialPrintf(const char*,...){}
 void SerialPuts(const char*){}
 extern "C" void KernelPanic(const char*,...){std::abort();}
-int FileObjectWritebackAll(bool (*)(const Vnode*,const void*),const void*){return 0;}
+int FileObjectWritebackAll(bool (*include)(const Vnode*,const void*),const void* context)
+{
+    if(queuedWritebackProbe && (!include || include(queuedWritebackProbe,context)))++queuedWrites;
+    return 0;
+}
 int FileObjectRead(FileObject*,Vnode*,void*,uint64_t,uint64_t*){assert(false);return -5;}
 int FileObjectReadTagged(FileObject* object,Vnode* vn,void* out,uint64_t bytes,uint64_t* offset,UsbReadSource) {
     return FileObjectRead(object,vn,out,bytes,offset);
@@ -1283,6 +1289,53 @@ int main(){
     assert(VfsSyncForShutdown()==-28);
     syncError[0]=syncError[1]=0;
     assert(VfsUnmount("/namespace-target"));
+    {
+        Process updater{}, unrelated{};
+        updater.pid=unrelated.pid=14;
+        updater.incarnation=21;unrelated.incarnation=22;
+        currentCredentials=&updater;
+        assert(VfsMountConfiguredForOwner("/namespace-target","objects",2,0,updater.incarnation));
+        assert(VfsMount("/dir","objects",1));
+        Node staged{&mounts[2],2,false,&mounts[2].root,{},{}};
+        mounts[2].root.children={{"INITRD.IMG.new",&staged}};
+        auto* stagedFile=VfsOpen("/namespace-target/INITRD.IMG.new");
+        assert(stagedFile);
+        const auto* originalOps=stagedFile->ops;
+        VnodeOps stagedOps=*originalOps;
+        stagedOps.fsync=[](Vnode* file) {
+            assert(ProcessCurrent()->incarnation==21);
+            return syncBackend(static_cast<const MountEntry*>(file->mountOwner)->backing->mountPriv);
+        };
+        stagedFile->ops=&stagedOps;
+        queuedWritebackProbe=stagedFile;
+        queuedWrites=0;
+        const auto peer=syncCalls[1], privateCalls=syncCalls[2];
+        syncError[2]=-30;
+        std::thread global([&] {
+            currentCredentials=&unrelated;
+            assert(!VfsSync(nullptr));
+            assert(VfsSyncForShutdown()==-16);
+        });
+        global.join();
+        assert(syncCalls[1]==peer+2 && syncCalls[2]==privateCalls && queuedWrites==0);
+        assert(VfsFsync(stagedFile)==-30 && syncCalls[2]==privateCalls+1);
+        syncError[2]=0;
+        assert(!VfsFsync(stagedFile) && syncCalls[2]==privateCalls+2);
+        assert(!VfsSync(nullptr) && syncCalls[2]==privateCalls+3 && queuedWrites==1);
+        assert(!VfsUnmountClosingOwner("/namespace-target",unrelated.incarnation,-30));
+        assert(!VfsUnmountClosingOwner("/namespace-target",updater.incarnation,-5));
+        queuedWritebackProbe=nullptr;
+        stagedFile->ops=originalOps;
+        VfsClose(stagedFile);
+        currentCredentials=&unrelated;
+        assert(VfsSync(nullptr)==-5 && VfsSyncForShutdown()==-5);
+        assert(syncCalls[2]==privateCalls+3);
+        assert(VfsUnmountClosingOwner("/namespace-target",updater.incarnation,0));
+        assert(VfsMount("/namespace-target","objects",2));
+        assert(!VfsSync(nullptr) && syncCalls[2]==privateCalls+4);
+        assert(VfsUnmount("/namespace-target") && VfsUnmount("/dir"));
+        currentCredentials=nullptr;
+    }
     auto* rootNode=VfsOpen("/");auto* childNode=VfsOpen("/dir");
     assert(rootNode && childNode && VfsVnodeIsPublishedRoot(rootNode,publication,0));
     assert(VfsVnodeIsPublishedUserVolume(rootNode,publication,0));

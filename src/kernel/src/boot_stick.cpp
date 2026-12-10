@@ -280,7 +280,9 @@ int DisarmLocked(bool exiting=false)
                                                         closed,reinterpret_cast<uintptr_t>(owner)))
             result=-5;
     }
-    if (!VfsUnmount(MountPath) && !result) result = -16;
+    const bool unmounted = owner ? VfsUnmountClosingOwner(MountPath, owner->incarnation, result)
+                                 : VfsUnmount(MountPath);
+    if (!unmounted && !result) result = -16;
     if (g_armed == BROOK_BOOT_STICK_RW && !FatFsSetBootStickWritable(g_pdrv, g_partition, false)) {
         // The window is already closed, so no write can reach the device.
         KPuts("STICK: FAT binding still writable (mount busy); USB window closed\n");

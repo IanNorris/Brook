@@ -67,12 +67,18 @@ static int PartRead(Device* dev, uint64_t offset, void* buf, uint64_t len)
     return pp->parent->ops->read(pp->parent,physical,buf,amount);
 }
 
-static int PartWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len)
+static DeviceWriteResult PartWriteResult(Device* dev, uint64_t offset, const void* buf, uint64_t len)
 {
     auto* pp = static_cast<PartitionPriv*>(dev->priv);
     uint64_t physical,amount;
-    if(!PartitionIoSpan(pp->startByte,pp->lengthBytes,offset,len,physical,amount))return -22;
-    return DeviceWrite(pp->parent,physical,buf,amount);
+    if(!PartitionIoSpan(pp->startByte,pp->lengthBytes,offset,len,physical,amount))
+        return {-22,DeviceWriteAdmission::Admitted};
+    return DeviceWriteWithAdmission(pp->parent,physical,buf,amount);
+}
+
+static int PartWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len)
+{
+    return PartWriteResult(dev,offset,buf,len).count;
 }
 
 static uint64_t PartBlockCount(Device* dev)
@@ -103,6 +109,14 @@ static BlockDeviceOps s_partOps = {
     .block_count = PartBlockCount,
     .block_size  = PartBlockSize,
 };
+
+bool PartitionWriteWithAdmission(Device* dev, uint64_t offset, const void* buf,
+                                 uint64_t len, DeviceWriteResult& result)
+{
+    if(dev->ops!=reinterpret_cast<const DeviceOps*>(&s_partOps))return false;
+    result=PartWriteResult(dev,offset,buf,len);
+    return true;
+}
 
 Device* PartitionParentDevice(Device* partition) {
     if(!partition || !DeviceIsRegistered(partition))return nullptr;
