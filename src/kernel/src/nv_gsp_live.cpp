@@ -2177,7 +2177,7 @@ void AutostartRun(bool display, bool dispRm) {
         const auto tiling = NvidiaFlag("nv-drm-tiled-bo");
         d.tiled_bos = tiling.data ? features::Matches(tiling, {"on", 2}) : MarkerSet("/etc/nv-drm-tiled-bo");
         // The DRI3 flag alone no longer turns tiling on: only an admitted DRI3 profile does.
-        d.tiled_bos_admitted = !tiling.data && features::Matches(NvidiaFlag("nv-xwayland-dri3"), {"on", 2}) ?
+        d.tiled_bos_admitted = !tiling.data && BootFeatureXwaylandDri3Requested() ?
             ShellXwaylandDri3Admission() : nullptr;
         if (tiling.data) BootFeatureApplied("nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");

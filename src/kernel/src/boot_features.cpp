@@ -28,6 +28,7 @@ uint8_t g_esp[16]{};
 bool g_present = false;
 uint8_t g_signer[32]{};
 bool g_hasSigner = false;
+bool g_trialXwaylandDri3 = false;
 features::Config g_effective{};
 features::Journal g_attempt{};
 features::AdmissionMask g_applied{};
@@ -146,6 +147,15 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
 }
 
 void BootFeaturesInspect() {
+#if defined(BROOK_NV_GSP)
+    if (auto* marker = VfsOpen("/etc/rtx-trial-xwayland-dri3", VFS_O_STREAM)) {
+        char bytes[3];
+        uint64_t offset = 0;
+        const auto count = VfsRead(marker, bytes, sizeof(bytes), &offset);
+        VfsClose(marker);
+        g_trialXwaylandDri3 = count == 2 && bytes[0] == '1' && bytes[1] == '\n';
+    }
+#endif
     g_hasSigner = ReadSigner(g_signer);
     g_status.signedRequests = g_hasSigner;
     if (!g_present) return;
@@ -181,6 +191,13 @@ void BootFeaturesInspect() {
         g_attempt = inspected.journal;
     KPrintf("features: selected=%lu\n", static_cast<unsigned long>(g_effective.generation));
 }
+bool BootFeatureXwaylandDri3Requested()
+{
+    if (g_status.safe) return false;
+    const auto override = BootFeatureOverride("nv-xwayland-dri3", features::Platform::Nvidia);
+    return features::ResolveBootSwitch(override, g_trialXwaylandDri3);
+}
+
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
     return features::BootOverride(g_effective, name, platform);
 }
@@ -285,6 +302,9 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     if (!strcmp(flag.name, "usb-uas")) {
         supported = UsbSystemUasImageDefault(enabledImageSwitch);
         hasImageSwitch = supported;
+    } else if (supported && g_trialXwaylandDri3 && !strcmp(flag.name, "nv-xwayland-dri3")) {
+        enabledImageSwitch = !status.safe;
+        hasImageSwitch = true;
     }
 #if defined(BROOK_NV_DISPLAY)
     else if (supported && flag.platform == Platform::Nvidia) {

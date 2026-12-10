@@ -52,6 +52,7 @@ void BootFeaturesPublishJournal(const features::Journal& journal, const features
                                 unsigned acknowledgedGlassIndex = features::kFlagCount);
 void BootFeaturesCapture(const BootProtocol* protocol);
 void BootFeaturesInspect();
+bool BootFeatureXwaylandDri3Requested();
 features::Text BootFeatureOverride(const char* name, features::Platform platform = features::Platform::Any);
 features::Text BootFeatureRuntimeInitial(const char* name, features::Platform platform);
 void BootFeatureApplied(const char* name);

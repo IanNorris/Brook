@@ -114,6 +114,7 @@ PREPAIRED_RECEIPT = PREPAIRED_ROOT / "push-5f4f4429/receipt.json"
 PREPAIRED_RECEIPT_SHA = "7836edf215b947ec7b933e361e915570386e961b6f41ee977f3216a8032cf476"
 PREVIOUS_ABI = (31, 445768, 50)
 DEFAULT_OUT = Path("/data/Programming/Brook/rtx-smoke/unified-9dec")
+TRIAL_DRI3_MEMBER = "::/ETC/rtx-trial-xwayland-dri3"
 JOBS = "6"   # MEMORY LIMIT (agent brief, 9 Dec): ninja -j6
 KERNEL_CAP = 8 * 1024 * 1024          # reported; enforced only with --enforce-8mib
 KERNEL_HARD_CAP = 16 * 1024 * 1024    # loader limit used by the 6 Dec assembler
@@ -210,6 +211,8 @@ def config_from_args(args):
         if policy != "empty" or not args.pairing_receiver or args.qemu_panel or args.bootstrap_remote:
             raise SystemExit("--prepaired-trial needs --pairing-receiver and no other bootstrap/fixture policy")
         policy = "5f4f4429-public"
+    if args.trial2_xwayland_dri3_default and (not args.prepaired_trial or args.label != "trial2"):
+        raise SystemExit("--trial2-xwayland-dri3-default requires --prepaired-trial --label trial2")
     extra = {}
     for item in args.kernel_option:
         name, _, value = item.partition("=")
@@ -230,6 +233,7 @@ def config_from_args(args):
         {"5f4f4429-public": "prepaired", "bcfaa4fe-public": "allowlist", "empty": "keyless"}[policy],
         "receiver" if args.pairing_receiver else None,
         "qemupanel" if args.qemu_panel else None,
+        "trialdri3" if args.trial2_xwayland_dri3_default else None,
         "inputtrace" if args.input_trace else None,
         "bootstrap" if args.bootstrap_remote else None]))
     if args.pairing_build:
@@ -237,7 +241,8 @@ def config_from_args(args):
     return {"variant": variant, "policy": policy, "pairing_worker": worker,
             "pairing_build": bool(args.pairing_build), "input_trace": bool(args.input_trace),
             "pairing_receiver": bool(args.pairing_receiver), "extra_kernel_options": extra,
-            "bootstrap_remote_option": args.bootstrap_remote, "label": args.label}
+            "bootstrap_remote_option": args.bootstrap_remote, "label": args.label,
+            "trial_xwayland_dri3_default": args.trial2_xwayland_dri3_default}
 
 
 def paths(config):
@@ -260,8 +265,9 @@ def load_state(config):
     head = require_clean_head()
     if state["head"] != head:
         raise SystemExit(f"components were built at {state['head']}, HEAD is {head}")
-    for key in ("policy", "pairing_worker", "pairing_receiver", "extra_kernel_options", "input_trace"):
-        if state["config"][key] != config[key]:
+    for key in ("policy", "pairing_worker", "pairing_receiver", "extra_kernel_options", "input_trace",
+                "trial_xwayland_dri3_default"):
+        if state["config"].get(key, False) != config[key]:
             raise SystemExit(f"configuration {key} differs from the components build")
     return state
 
@@ -738,6 +744,9 @@ def phase_assemble(config, out_root):
         replace[f"::/BOOT/BIN/{name}"] = built.read_bytes()
     if config["input_trace"]:
         replace["::/ETC/xwayland-input-trace"] = b"1\n"
+    if config.get("trial_xwayland_dri3_default", False):
+        assert prepaired
+        replace[TRIAL_DRI3_MEMBER] = b"1\n"
     template_init = read_member(ARCHIVE / "INITRD.IMG", "::/BOOT/INIT.RC")
     if keyless or prepaired:
         assert template_init.count(HWSTATUS_LINE) == 1
@@ -755,7 +764,7 @@ def phase_assemble(config, out_root):
         template = ARCHIVE / "INITRD.IMG"
         entries = set(fat_entries(template))
         # Input tracing is opt-in, and DP idle comes from the Settings boot choice.
-        obsolete = {"::/etc/xwayland-input-trace", "::/etc/dp-idle-seconds"}
+        obsolete = {"::/etc/xwayland-input-trace", "::/etc/dp-idle-seconds", TRIAL_DRI3_MEMBER.casefold()}
         included = {e for e in entries if not ((keyless or prepaired) and blocked_member(e))
                     and e.casefold() not in obsolete}
         with image.open("xb") as disk:  # fresh zero-filled FAT: no slack from the template
@@ -963,6 +972,11 @@ def phase_readback(config, candidate):
     for name in ("WAYLANDD", "BROOKXWM"):
         assert after[f"BOOT/BIN/{name}"] == (p["proof"] / name).read_bytes()
     assert ("ETC/XWAYLAND-INPUT-TRACE" in after) == bool(state["config"]["input_trace"]), "input trace marker"
+    trial_dri3 = bool(state["config"].get("trial_xwayland_dri3_default", False))
+    assert (TRIAL_DRI3_MEMBER[3:].upper() in after) == trial_dri3, "trial DRI3 marker"
+    if trial_dri3:
+        assert state["config"]["policy"] == "5f4f4429-public" and manifest["tag"] == "trial2"
+        assert after[TRIAL_DRI3_MEMBER[3:].upper()] == b"1\n"
     assert "ETC/DP-IDLE-SECONDS" not in after, "legacy DP idle marker"
     for driver in manifest["initrd"]["drivers"]:
         assert after[f"DRIVERS/{driver.upper()}.MOD"] == (p["kernel"] / "drivers" / f"{driver}.mod").read_bytes()
@@ -1115,6 +1129,8 @@ def main():
                         help="ship /etc/xwayland-input-trace (opt-in debug; default off)")
     parser.add_argument("--pairing-receiver", action="store_true")
     parser.add_argument("--prepaired-trial", action="store_true", help="5f4f4429 public operator policy + separate paired helpers")
+    parser.add_argument("--trial2-xwayland-dri3-default", action="store_true",
+                        help="only for a prepaired RTX trial: request Xwayland DRI3 after profile qualification")
     parser.add_argument("--kernel-option", action="append", default=[], metavar="BROOK_NAME=ON|OFF")
     parser.add_argument("--variant", help="build subdirectory name (default derived from options)")
     parser.add_argument("--label", help="set tag/payload suffix (default unified-<variant>)")

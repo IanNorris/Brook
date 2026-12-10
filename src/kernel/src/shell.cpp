@@ -339,12 +339,13 @@ static constexpr auto g_nvFullscreenXwaylandEnvironment =
     DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, true, true);
 #endif
 static bool g_xwaylandDri3Admitted = false;
+static constexpr char kXwaylandDri3Feature[] = "nv-xwayland-dri3";
+
 static bool NvXwaylandProfileAvailable()
 {
-    constexpr char flag[] = "nv-xwayland-dri3";
-    const auto override = BootFeatureOverride(flag, features::Platform::Nvidia);
-    if (!features::Matches(override, {"on", 2})) {
-        if (override.data) BootFeatureApplied(flag);
+    if (!BootFeatureXwaylandDri3Requested()) {
+        if (BootFeatureOverride(kXwaylandDri3Feature, features::Platform::Nvidia).data)
+            BootFeatureApplied(kXwaylandDri3Feature);
         return false;
     }
     if (__atomic_load_n(&g_xwaylandDri3Admitted, __ATOMIC_ACQUIRE)) return true;
@@ -368,7 +369,7 @@ static bool NvXwaylandProfileAvailable()
     // Latched for the boot: launch environments and NVK's tiled-BO report stay consistent.
     if (!__atomic_exchange_n(&g_xwaylandDri3Admitted, true, __ATOMIC_ACQ_REL))
         KPrintf("shell: Xwayland DRI3 admitted (trusted profile marker)\n");
-    BootFeatureApplied(flag);
+    BootFeatureApplied(kXwaylandDri3Feature);
     return true;
 }
 const bool* ShellXwaylandDri3Admission() { return &g_xwaylandDri3Admitted; }
