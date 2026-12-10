@@ -1,3 +1,31 @@
+# Dell input diagnostics 918adde1, pre-paired (10 Dec)
+
+Sign the existing matched unsigned set `build/unsigned-dell-input-diagnostics-918adde1` unchanged
+(both arms; `sha256sum -c SHA256SUMS` 11/11, SHA256SUMS digest
+`e83d5935fc810aef36d04b093e0aaef4b14af5f7bbf0fa150fcdc0861e3617f2`), with the same owner procedure.
+No rebuild: the generic Dell kernel and INITRD cannot carry operators (see `LANE.md`, "Pre-paired bridge").
+
+Pre-pairing is a separate, unsigned, device-local step on the Dell ESP `BROOK.CFG`, done in the same
+guarded session that installs the signed pair. Back up `BROOK.CFG` first, then add directly after the
+`[slots]` rows:
+
+```
+[operators]
+key=6408c41cb81a4024636b0761dd9a66f823a6a040c4ffbe5759d3ada77659bccc
+```
+
+Read it back and confirm exactly one `[operators]` section with that key (RTX public policy
+`5f4f4429-public`, file `build/proof/bridge-v3-operators-rtx-public`, SHA-256
+`14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9`). A malformed `BROOK.CFG` makes
+the loader select signed Recovery. Also confirm `/nix/brook/debug-pairing` is absent on the installed
+root, or the pairing worker replaces the ESP operators. Expected boot lines: `BRIDGE_V3_LOCAL ...
+operators=1 ready=1` and `policy_sha256=14bc0148...`, then after the checked `/nix` mount the full xHCI
+(USB CDC-ECM, unchanged transport) brings up DHCP for the port-1234 v3 listener. KVM evidence:
+`build/proof/dell-prepair-kvm.log`.
+
+Skip-arm caveat: if the skip arm withholds the xHCI controller it also withholds the USB CDC-ECM
+Ethernet, so expect no bridge reachability on that arm; read its lastlog instead.
+
 # Owner signing: unified Dell candidate (claude/dell-unified-9dec, Option A)
 
 DRAFT for the coordinator. Nothing here was signed with the production key. No agent read
