@@ -504,10 +504,10 @@ static void TestRendererLoss(LossAt when)
     assert(!desktop.MarkOrphaned(LossRig::Next)); // only the panel's own renderer
 
     if(when!=LossAt::Prompt) {
-        assert(f.Key(desktop,InputEventType::KeyPress,22)); // possibly held at the cutoff
-        assert(f.Key(desktop,InputEventType::KeyRelease,23) && !f.starts);
-        assert(f.Key(desktop,InputEventType::KeyPress,24));
-        assert(f.Key(desktop,InputEventType::KeyRelease,25) && f.starts==1 && f.opens==1);
+        assert(f.Key(desktop,InputEventType::KeyPress,20)); // queued at the visibility cutoff
+        assert(f.Key(desktop,InputEventType::KeyRelease,21) && !f.starts);
+        assert(f.Key(desktop,InputEventType::KeyPress,22));
+        assert(f.Key(desktop,InputEventType::KeyRelease,23) && f.starts==1 && f.opens==1);
     }
     if(when==LossAt::OldCleanSubmitted) {
         // The old renderer finishes the code normally and starts cleanup.
