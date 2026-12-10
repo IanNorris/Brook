@@ -335,6 +335,11 @@ struct NvPresenterState{
     DamageRects pending{};uint32_t deferred=0;   // changed (shadow updated) but not yet in VRAM
     uint64_t compared=0,copiedBytes=0,diffNs=0,copyNs=0;uint32_t unchanged=0,fullDiffs=0,copyMaxUs=0;
     uint64_t vram[LiveFlipper::kMaxBuffers]{};   // VRAM addresses; px[] is optional
+    uint64_t bar1Offset[LiveFlipper::kMaxBuffers]{},bar1Extent[LiveFlipper::kMaxBuffers]{};
+
+    bool Bar1Matches(uint32_t slot,uint64_t offset,uint64_t bytes) const {
+        return !px[slot] || (bar1Offset[slot]==offset && bytes<=bar1Extent[slot]);
+    }
     // CE present path (head 0, `nv-gsp ce-present on`): frames the copy engine wrote, frames
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
@@ -928,6 +933,7 @@ bool PrivateCaptureSlotLocked(uint32_t head, uint32_t slot, NvGlassPrivateRegion
     region=p.capture.privateRegions[slot];
     const uint64_t vram=p.vram[slot];
     const uint32_t pitch=p.pitchPx*4;
+    if(!p.Bar1Matches(slot,vram,uint64_t(pitch)*p.height))return false;
     for (const auto& output : g_presenter) {
         for (const auto& candidate : output.capture.privateRegions) {
             if (!candidate.Occupies(vram,uint64_t(pitch)*p.height)) continue;
@@ -988,8 +994,21 @@ void AddExtraGlassSlot(NvPresenterState& p, LiveFlipper& f)
 bool MapPresenter(NvPresenterState& p,LiveFlipper& f,const nvdisp::Surface& third){
     const nvdisp::Surface& a=f.surf[0];
     const uint64_t bytes=uint64_t(a.pitch)*a.height;
-    if(!p.px[0]){p.px[0]=MapBar1Surface(a.vram,bytes);p.px[1]=MapBar1Surface(f.surf[1].vram,bytes);}
-    if(third.vram&&!p.px[2])p.px[2]=MapBar1Surface(third.vram,bytes);
+    // Reusing a BAR1 pointer after its slot changed layout could copy or
+    // clear old private VRAM under the new slot's identity.
+    if(!p.Bar1Matches(0,a.vram,bytes) || !p.Bar1Matches(1,f.surf[1].vram,bytes) ||
+       (third.vram && !p.Bar1Matches(2,third.vram,bytes)))return false;
+    const auto map=[&](unsigned slot,uint64_t offset) {
+        if(p.px[slot])return;
+        p.px[slot]=MapBar1Surface(offset,bytes);
+        if(p.px[slot]) {
+            p.bar1Offset[slot]=offset;
+            p.bar1Extent[slot]=bytes;
+        }
+    };
+    map(0,a.vram);
+    map(1,f.surf[1].vram);
+    if(third.vram)map(2,third.vram);
     const bool single=g_backend.StaticBar1();
     if(!p.px[0]||(!single&&!p.px[1]))return false;
     if(third.vram&&(p.px[2]||single))f.SetThird(third);
