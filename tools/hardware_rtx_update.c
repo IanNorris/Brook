@@ -619,7 +619,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 #ifdef BROOK_BRIDGE_V3_PAIRED_HELPER
-    if(store)return 3;
+    if(store || loader)return 3;
 #endif
     if(!BridgeV3PosixPrepare(&transport,BrookBridgeV3Update,STICK_OPERATION,argv[1],argv[2]))return 10;
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

@@ -15,6 +15,8 @@
 #include "compositor.h"
 #include "guarded_feature_journal.h"
 #include "scheduler.h"
+#include "debug_jobs.h"
+#include "process.h"
 #include "session_lock.h"
 #include "../../shared/gpu_output_abi.h"
 #include "debug_epoch.h"
@@ -57,6 +59,8 @@ namespace {
 KMutex g_lock{};
 bool g_enabled = false;
 bool g_managedStick = false;
+Process* g_pairedStickOwner = nullptr; // exact writer, retained through disarm and exit cleanup
+
 uint32_t g_armed = 0;
 int32_t g_lastRefusal = 0;
 uint32_t g_runningLocation = 0; // where ARM last found the running pair
@@ -250,13 +254,31 @@ uint8_t BoundDrive(Device* dev)
     return 0xff;
 }
 
-int DisarmLocked()
+bool MountBootStick(uint8_t drive,uint64_t attributes,const Process* owner)
+{
+    return owner ? VfsMountConfiguredForOwner(MountPath,"fatfs",drive,attributes,owner->incarnation)
+                 : VfsMountConfigured(MountPath,"fatfs",drive,attributes);
+}
+
+void SetPairedStickOwner(Process* owner)
+{
+    g_pairedStickOwner=owner;
+    if(owner)ProcessRef(owner);
+}
+
+int DisarmLocked(bool exiting=false)
 {
     if (!g_armed) return 0;
+    auto* owner=g_pairedStickOwner;
+    if(owner && !exiting && owner!=ProcessCurrent())return -16;
     int result = 0;
     if (g_armed == BROOK_BOOT_STICK_RW) {
         if (DeviceFlush(g_partition) != 0) result = -5;
-        if (SetWindow(false) != 0) result = -5;
+        const bool closed=SetWindow(false)==0;
+        if(!closed)result=-5;
+        if(owner && !DeviceReleasePrivateBootWriteOwned(PartitionParentDevice(g_partition),
+                                                        closed,reinterpret_cast<uintptr_t>(owner)))
+            result=-5;
     }
     if (!VfsUnmount(MountPath) && !result) result = -16;
     if (g_armed == BROOK_BOOT_STICK_RW && !FatFsSetBootStickWritable(g_pdrv, g_partition, false)) {
@@ -266,12 +288,14 @@ int DisarmLocked()
     }
     KPrintf("STICK: disarmed (%s)\n", result ? "with errors" : "clean");
     g_armed = 0;
+    g_pairedStickOwner=nullptr;
+    if(owner)ProcessUnref(owner);
     return result;
 }
 
 const char* SetName(uint32_t set);
 
-int ArmLocked(uint32_t mode)
+int ArmLocked(uint32_t mode,Process* pairedOwner=nullptr)
 {
     if (!g_enabled) return Refuse(BROOK_BOOT_STICK_REFUSED_DISABLED, "no /etc/boot-stick-update");
     if (!g_stickPresent || !g_stick.volumeValid)
@@ -285,25 +309,38 @@ int ArmLocked(uint32_t mode)
     const uint8_t pdrv = BoundDrive(part);
     if (pdrv == 0xff) return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "no FAT drive slot");
     g_partition = part; g_pdrv = pdrv;
-    if (!VfsMountConfigured(MountPath, "fatfs", pdrv, MountReadOnly))
+    if (!MountBootStick(pdrv,MountReadOnly,pairedOwner))
         return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "read-only mount failed");
     g_armed = BROOK_BOOT_STICK_RO;
+    SetPairedStickOwner(pairedOwner);
     if (!RunningPayloadMatches()) {
         DisarmLocked();
         return Refuse(g_stick.set ? BROOK_BOOT_STICK_REFUSED_PAYLOAD : BROOK_BOOT_STICK_REFUSED_LEGACY_SET,
                       "running kernel/initrd differ from the booted set on the volume");
     }
     if (mode == BROOK_BOOT_STICK_RW) {
-        VfsUnmount(MountPath);
-        g_armed = 0;
-        if (!FatFsSetBootStickWritable(pdrv, part, true))
+        if(pairedOwner) {
+            if(DisarmLocked())return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT,"paired read mount busy");
+        } else {
+            VfsUnmount(MountPath);
+            g_armed=0;
+        }
+        if (!FatFsSetBootStickWritable(pdrv,part,true,pairedOwner?pairedOwner->incarnation:0))
             return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "FAT binding busy");
+        auto* parent=PartitionParentDevice(part);
+        if(pairedOwner && (g_stick.firstLba>~uint64_t{0}/512 || g_stick.sectors>~uint64_t{0}/512 ||
+           !DeviceReservePrivateBootWrite(parent,{g_stick.firstLba*512,g_stick.sectors*512}))) {
+            FatFsSetBootStickWritable(pdrv,part,false);
+            return Refuse(BROOK_BOOT_STICK_REFUSED_BUSY,"paired write extent busy");
+        }
         if (SetWindow(true) != 0) {
+            if(pairedOwner)DeviceReleasePrivateBootWrite(parent,SetWindow(false)==0);
             FatFsSetBootStickWritable(pdrv, part, false);
             return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "USB write window refused");
         }
         g_armed = BROOK_BOOT_STICK_RW;
-        if (!VfsMountConfigured(MountPath, "fatfs", pdrv, 0)) {
+        SetPairedStickOwner(pairedOwner);
+        if (!MountBootStick(pdrv,0,pairedOwner)) {
             DisarmLocked();
             return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "writable mount failed");
         }
@@ -314,7 +351,7 @@ int ArmLocked(uint32_t mode)
     return 0;
 }
 
-int ReadbackLocked()
+int ReadbackLocked(Process* pairedOwner=nullptr)
 {
     if (g_armed != BROOK_BOOT_STICK_RW) return -16;
     Device* const previous = g_partition;
@@ -328,9 +365,10 @@ int ReadbackLocked()
     if (!part || part != previous)
         return Refuse(code ? code : BROOK_BOOT_STICK_REFUSED_NO_DEVICE, "boot volume changed during update");
     if (!LabelMatches(part)) return Refuse(BROOK_BOOT_STICK_REFUSED_LABEL, "volume label changed during update");
-    if (FatFsBoundDevice(pdrv) != part || !VfsMountConfigured(MountPath, "fatfs", pdrv, MountReadOnly))
+    if (FatFsBoundDevice(pdrv) != part || !MountBootStick(pdrv,MountReadOnly,pairedOwner))
         return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "readback mount failed");
     g_armed = BROOK_BOOT_STICK_RO;
+    SetPairedStickOwner(pairedOwner);
     g_lastRefusal = 0;
     KPrintf("STICK: armed read-only post-update readback on %s\n", part->name);
     return 0;
@@ -487,6 +525,9 @@ void BootStickConfigure()
         g_managedStick = true;
     }
     if (Vnode* marker = VfsOpen("/etc/boot-stick-update")) { VfsClose(marker); g_enabled = true; }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    DebugBridgeV3PinPairedHelpers();
+#endif
     if (!g_enabled) return;
     if (!g_stickPresent || !g_stick.volumeValid) {
         KPuts("STICK: loader reported no boot volume; remote stick updates disabled\n");
@@ -1400,15 +1441,41 @@ static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64
     });
 }
 
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+void BootStickDrainPairedReceiver(uint64_t incarnation)
+{
+    KMutexLock(&g_lock);
+    if(g_pairedStickOwner && g_pairedStickOwner->incarnation==incarnation)
+        (void)DisarmLocked(true);
+    KMutexUnlock(&g_lock);
+}
+#endif
+
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),
                    bool (*copyIn)(void*, uint64_t, uint64_t))
 {
+    Process* pairedOwner=nullptr;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    auto* caller=ProcessCurrent();
+    if(DebugBridgeV3PairedHelperImage() && caller && caller->debugJobId &&
+       cmd!=BROOK_IOCTL_BOOT_STICK_STATUS && cmd!=BROOK_IOCTL_BOOT_STICK_CATALOG) {
+        const bool updateOperation=cmd==BROOK_IOCTL_BOOT_STICK_DISARM ||
+            (cmd==BROOK_IOCTL_BOOT_STICK_ARM && (arg==BROOK_BOOT_STICK_RW || arg==BROOK_BOOT_STICK_READBACK));
+        if(!updateOperation || !DebugJobPairedStickDispatched(*caller))return -13;
+        pairedOwner=caller;
+    }
+#endif
     KMutexLock(&g_lock);
+    if(pairedOwner && g_armed && g_pairedStickOwner!=pairedOwner &&
+       (cmd==BROOK_IOCTL_BOOT_STICK_DISARM || (cmd==BROOK_IOCTL_BOOT_STICK_ARM && arg==BROOK_BOOT_STICK_READBACK))) {
+        KMutexUnlock(&g_lock);
+        return -13;
+    }
     int result = -25;
     if (cmd == BROOK_IOCTL_BOOT_STICK_ARM) {
         result = arg == BROOK_BOOT_STICK_RW && BootStickBootedTrial() && BootModuleFailed() ? -5 :
-            arg == BROOK_BOOT_STICK_READBACK ? ReadbackLocked() :
-            (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg)) : -22;
+            arg == BROOK_BOOT_STICK_READBACK ? ReadbackLocked(pairedOwner) :
+            (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg),pairedOwner) : -22;
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_DISARM) {
         result = DisarmLocked();
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STORE_OPEN) {

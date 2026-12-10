@@ -8,6 +8,11 @@ int main()
 {
     static_assert(sizeof(BrookPairedHelperRequest)==40);
     static_assert(sizeof(BrookPairedHelperStreams)==136);
+    assert(PairedHelperImageKind("/boot/HWRTXUP.ELF")==PairedHelperImage::Update);
+    assert(PairedHelperImageKind("/BOOT/HWBULKZ.ELF")==PairedHelperImage::Bulk);
+    assert(PairedHelperImageKind("/boot/HWBULK.ELF")==PairedHelperImage::Profile);
+    assert(PairedHelperImageKind("/tmp/HWRTXUP.ELF")==PairedHelperImage::None);
+    assert(PairedHelperImageKind("/boot/HWRTXUP.ELF/extra")==PairedHelperImage::None);
     const DebugPairedGrant launch{4,7,{11}};
     const DebugPairedGrant absent{};
     assert(!absent.Current(4,7,7,true));                         // no paired launch
@@ -19,10 +24,11 @@ int main()
     assert(!launch.Current(4,7,7,false));                        // existing helper refused
 
     PairedHelperLifecycle helper;
-    assert(!helper.Apply(BROOK_PAIRED_HELPER_CHECK,false));
+    assert(!helper.Prepared() && !helper.Apply(BROOK_PAIRED_HELPER_CHECK,false));
     assert(!helper.Apply(BROOK_PAIRED_HELPER_AUTHENTICATE,true));
     assert(!helper.Apply(BROOK_PAIRED_HELPER_DISPATCH,true));
     assert(helper.Apply(BROOK_PAIRED_HELPER_PREPARE,true));
+    assert(helper.Prepared() && !helper.Dispatched()); // idle listener owns a drain vote
     assert(helper.Apply(BROOK_PAIRED_HELPER_CHECK,false));
     assert(!helper.Apply(BROOK_PAIRED_HELPER_PREPARE,true));
     assert(!helper.Apply(BROOK_PAIRED_HELPER_DISPATCH,true));

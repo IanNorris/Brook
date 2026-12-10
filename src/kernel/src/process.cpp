@@ -1887,6 +1887,10 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     // Any user-space pointers the kernel held into the old address space are
     // now stale. If we fail later in ProcessExec, SchedulerExitCurrentProcess
     // must not dereference them. Linux does the same in flush_old_exec().
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    // The launch's exact executable proof does not survive exec.
+    proc->debugPairedHelperImage=0;
+#endif
     proc->clearChildTid = 0;
     proc->sigAltstackSp = 0;
     proc->sigAltstackSize = 0;

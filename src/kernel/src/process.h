@@ -362,6 +362,9 @@ struct Process
 
     uint64_t launchId; // UI launch token; inherited by fork/threads and preserved across exec
     uint64_t debugJobId; // Debug job lineage; inherited by fork/threads, preserved across exec
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    uint8_t debugPairedHelperImage;
+#endif
 
     // CPU time accounting (in LAPIC ticks, ~1ms each)
     volatile uint64_t userTicks;     // Ticks spent in user mode

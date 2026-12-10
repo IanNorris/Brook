@@ -160,6 +160,8 @@ int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch);
 // Other partitions remain writable.
 bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range, bool finalSync = false);
 bool DeviceReleasePrivateBootWrite(Device* parent, bool driverWindowClosed);
+// Cleanup after the exact owner has exited; the caller holds its identity reference.
+bool DeviceReleasePrivateBootWriteOwned(Device* parent,bool driverWindowClosed,uintptr_t owner);
 // Final-sync worker only; failed closure has no side effects. No sleeping I/O
 // or driver callback is executed under the admission lock.
 bool DeviceCloseWrites();

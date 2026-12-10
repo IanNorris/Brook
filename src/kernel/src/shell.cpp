@@ -1,3 +1,4 @@
+#include "debug_bridge_v3.h"
 #include "flight_recorder_runtime.h"
 #include "path_buffer.h"
 #include "process_fs.h"
@@ -2141,10 +2142,16 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     if (!result) result=ReadExecutableImage(vnode,&image);
     if (vnode) VfsClose(vnode);
     if (result) return nullptr;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    const auto pairedImage=DebugBridgeV3CheckPairedHelperImage(executable,image);
+#endif
     Process* proc=ProcessCreateDebugExecutable(image,count,effective,n,launchEnv,standardFds,
                                          uid,LaunchPrimaryGroup(uid),jobTag);
     FreeExecutableImage(&image);
     if (!proc) return nullptr;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    proc->debugPairedHelperImage=uint8_t(pairedImage);
+#endif
     StrCopy(proc->exePath,executable,sizeof(proc->exePath));
     const char* base=argv[0];for (const char* p=base;*p;++p) if (*p=='/') base=p+1;
     StrCopy(proc->name,base,sizeof(proc->name));

@@ -728,7 +728,6 @@ def phase_assemble(config, out_root):
         obsolete = {"::/etc/xwayland-input-trace", "::/etc/dp-idle-seconds"}
         included = {e for e in entries if not (keyless and blocked_member(e))
                     and e.casefold() not in obsolete}
-        removed = sorted(e[3:] for e in entries - included)
         with image.open("xb") as disk:  # fresh zero-filled FAT: no slack from the template
             disk.truncate(template.stat().st_size)
         run(["mformat", "-v", "INITRD", "-i", image, "::"])
@@ -777,7 +776,8 @@ def phase_assemble(config, out_root):
         validate_initrd(image)
         run(["fsck.fat", "-n", image], stdout=sp.DEVNULL)
         before = {e[3:].upper(): sha256(read_member(template, e)).hexdigest()
-                  for e in included if not e.endswith("/")}
+                  for e in entries if not e.endswith("/")}
+        removed = sorted(set(before) - set(inventory))
         changed = sorted(k for k in inventory if before.get(k) != inventory[k])
 
         (stage / "SET.BIN").write_bytes(stick_set(kernel.read_bytes(), image.read_bytes(), payload))
@@ -805,7 +805,8 @@ def phase_assemble(config, out_root):
         manifest["initrd"]["etc"] = sorted(k[4:].lower() for k in inventory if k.startswith("ETC/"))
         if keyless:
             manifest["init_rc"] = replace["::/BOOT/INIT.RC"].decode()
-            manifest.pop("update_signer_public", None)
+            if not config["pairing_receiver"]:
+                manifest.pop("update_signer_public", None)
         manifest["matched_packages"]["settings"] = {
             "built_binary": state["outputs"]["brook-settings"][0],
             "binary_sha256": state["outputs"]["brook-settings"][1], "included_in_set": False}

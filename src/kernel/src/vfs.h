@@ -290,6 +290,9 @@ extern "C" void VfsInit();
 extern "C" bool VfsMount(const char* mountPoint, const char* fsName, uint8_t pdrv);
 // Boot-owned mount publication with RDONLY/NOSUID/NODEV attributes.
 bool VfsMountConfigured(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes);
+// A mount for one exact process incarnation. No authority is inherited by aliases.
+bool VfsMountConfiguredForOwner(const char* mountPoint,const char* fsName,uint8_t pdrv,
+                                uint64_t attributes,uint64_t ownerIncarnation);
 // Boot callers may retain the unique publication identity, not a mount pointer.
 // On failure the output is zero; success returns the newly published identity.
 bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes,uint64_t* publication);

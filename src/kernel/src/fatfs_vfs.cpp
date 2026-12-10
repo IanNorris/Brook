@@ -1884,6 +1884,7 @@ int FatFsBackgroundSync()
     int result = 0;
     for (auto* data : g_fatBackgroundMounts) {
         if (!data || data->intrinsicReadOnly ||
+            (data->bootUpdate && FatFsBootStickHasOwner(data->pdrv)) ||
             (!data->backgroundDirty && !data->deferredCloseError)) continue;
         const int error = FatFsSyncLocked(data);
         if (error) { data->backgroundDirty = true; if (!result) result = error; }

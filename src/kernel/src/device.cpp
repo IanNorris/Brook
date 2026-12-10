@@ -119,8 +119,11 @@ bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range, bool
 }
 
 bool DeviceReleasePrivateBootWrite(Device* parent, bool driverWindowClosed) {
+    return DeviceReleasePrivateBootWriteOwned(parent,driverWindowClosed,WriteCaller());
+}
+
+bool DeviceReleasePrivateBootWriteOwned(Device* parent,bool driverWindowClosed,uintptr_t caller) {
     const auto identity = reinterpret_cast<uintptr_t>(parent);
-    const auto caller = WriteCaller();
     SpinLockAcquire(&g_writeLock);
     const bool owned = identity && caller && g_privateBootWrite.parent == identity && g_privateBootWrite.owner == caller;
     if (owned) {

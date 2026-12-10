@@ -18,6 +18,8 @@
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "spinlock.h"
 #include "debug_jobs.h"
+#include "exec_image.h"
+#include "vfs.h"
 #include "syscall_internal.h"
 #include "user_copy.h"
 #include "usb_system.h"
@@ -63,6 +65,9 @@ uint64_t pairedGeneration = 1;
 uint64_t pairedVolume = 0;
 uint64_t pairedRevocations = 0;
 unsigned pairedCommands = 0;
+bool pairedHelperImage = false;
+bool pairedHelpersPinned = false;
+uint8_t pairedHelperDigests[3][32]{};
 bool pairedPersistent = false;
 
 struct PairedPolicyGuard {
@@ -497,6 +502,54 @@ bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out)
     return true;
 }
 
+// Run from BootStickConfigure before loading modules or starting user work.
+// The booted INITRD is the source of truth; later opens of mutable names
+// cannot establish trust. Verify the exact executable snapshot at launch.
+void DebugBridgeV3PinPairedHelpers()
+{
+    if(auto* marker=VfsOpen("/etc/paired-hardware-helpers",VFS_O_STREAM)) {
+        VfsClose(marker);
+        pairedHelperImage=true;
+    }
+    if(!pairedHelperImage)return;
+    constexpr const char* paths[]={"/boot/HWRTXUP.ELF","/boot/HWBULK.ELF","/boot/HWBULKZ.ELF"};
+    for(unsigned i=0;i<sizeof(paths)/sizeof(paths[0]);++i) {
+        Vnode* node=nullptr;
+        VnodeStat stat{};
+        char resolved[32]{};
+        int error=VfsOpenExecutable(paths[i],&node,resolved,sizeof(resolved));
+        ExecutableImage image{};
+        if(!error && (VfsStat(node,&stat) || stat.isDir || stat.uid || stat.gid ||
+           !stat.size || stat.size>(8u<<20) || PairedHelperImageKind(resolved)!=PairedHelperImage(i+1)))error=-13;
+        if(!error)error=ReadExecutableImage(node,&image);
+        if(node)VfsClose(node);
+        char interpreter[2]{};
+        if(!error && (image.size!=stat.size || !ElfValidateMainImage(image.data,image.size) ||
+           ElfIsIa32Executable(image.data,image.size) ||
+           !ElfMainInterpreter(image.data,image.size,interpreter,sizeof(interpreter)) || interpreter[0]))error=-13;
+        if(!error)BrookUpdateHash(image.data,image.size,pairedHelperDigests[i]);
+        FreeExecutableImage(&image);
+        if(error) {
+            KPrintf("BRIDGE_V3_PAIRED helper image refused at boot index=%u\n",i);
+            return;
+        }
+    }
+    pairedHelpersPinned=true;
+}
+
+bool DebugBridgeV3PairedHelperImage() { return pairedHelperImage; }
+bool DebugBridgeV3PairedHelpersReady() { return pairedHelpersPinned; }
+
+PairedHelperImage DebugBridgeV3CheckPairedHelperImage(const char* resolved,const ExecutableImage& image)
+{
+    const auto kind=PairedHelperImageKind(resolved);
+    if(!pairedHelpersPinned || kind==PairedHelperImage::None || !image.data || !image.size ||
+       image.size>(8u<<20))return PairedHelperImage::None;
+    uint8_t digest[32]{};
+    BrookUpdateHash(image.data,image.size,digest);
+    return BrookUpdateEqual(digest,pairedHelperDigests[unsigned(kind)-1],sizeof(digest))?kind:PairedHelperImage::None;
+}
+
 void DebugBridgeV3HelperDrained()
 {
     PairedPolicyGuard lock;
@@ -515,7 +568,7 @@ int64_t DebugBridgeV3PairedHelper(uint64_t operation,uint64_t descriptor,uint64_
                                  uint64_t length,uint64_t output,uint64_t outputLength)
 {
     auto* process=ProcessCurrent();
-    if(!process || !argument || length!=sizeof(BrookPairedHelperRequest) ||
+    if(!pairedHelpersPinned || !process || !argument || length!=sizeof(BrookPairedHelperRequest) ||
        operation>BROOK_PAIRED_HELPER_DISPATCH)return -22;
     KernelOperationGuard held(process);
     BrookPairedHelperRequest receiver{};
@@ -530,15 +583,15 @@ int64_t DebugBridgeV3PairedHelper(uint64_t operation,uint64_t descriptor,uint64_
     if(operation!=BROOK_PAIRED_HELPER_AUTHENTICATE) {
         if(descriptor || output || outputLength)return -22;
         if(operation==BROOK_PAIRED_HELPER_CHECK)return 0;
-        if(operation==BROOK_PAIRED_HELPER_DISPATCH) {
-            if(!BrookPairedHelperCanDispatch(receiver) || !current.Dispatch())return -13;
-            if(!DebugJobPairedReceiver(*process,receiver,expected,uint32_t(operation),true))return -13;
-            // The job owns the drain vote until the receiver has finished
-            // its committed mutation and taken down its socket.
+        if(operation==BROOK_PAIRED_HELPER_PREPARE) {
+            if(!current.Dispatch() ||
+               !DebugJobPairedReceiver(*process,receiver,expected,BROOK_PAIRED_HELPER_PREPARE,true))return -13;
+            // Every prepared helper owns this drain vote until process exit.
             current.dispatched=false;
             return 0;
         }
-        return DebugJobPairedReceiver(*process,receiver,expected,uint32_t(operation),true)?0:-13;
+        if(!BrookPairedHelperCanDispatch(receiver))return -13;
+        return DebugJobPairedReceiver(*process,receiver,expected,BROOK_PAIRED_HELPER_DISPATCH,true)?0:-13;
     }
     if(descriptor>0x7fffffff || !output || outputLength!=sizeof(BrookPairedHelperStreams))return -22;
     FdRef fd(process,static_cast<int>(descriptor));

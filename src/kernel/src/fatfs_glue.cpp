@@ -32,6 +32,7 @@ static bool g_driveReadOnly[FATFS_MAX_DRIVES] = {};
 static bool g_driveMounted[FATFS_MAX_DRIVES] = {};
 static bool g_driveExclusive[FATFS_MAX_DRIVES] = {};
 static bool g_driveBootUpdate[FATFS_MAX_DRIVES] = {};
+static uint64_t g_driveBootOwner[FATFS_MAX_DRIVES] = {};
 static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
 static IrqSpinLock g_driveLock;
 // FatFS ignores some secondary-FAT/FSInfo write results. Report any such
@@ -130,13 +131,14 @@ static bool BindDrive(uint8_t pdrv, Device* dev, bool exclusive, bool bootReadOn
     g_driveReadOnly[pdrv] = readOnly;
     g_driveExclusive[pdrv] = exclusive;
     g_driveBootUpdate[pdrv] = false;
+    g_driveBootOwner[pdrv] = 0;
     __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
     IrqSpinLockRelease(&g_driveLock, flags);
     SerialPrintf("FatFS: drive %u → '%s'\n", pdrv, dev->name);
     return true;
 }
 bool FatFsBindDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,false);}
-bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable)
+bool FatFsSetBootStickWritable(uint8_t pdrv,Device* dev,bool writable,uint64_t ownerIncarnation)
 {
     if (pdrv >= FATFS_MAX_DRIVES || !dev) return false;
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
@@ -144,11 +146,21 @@ bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable)
     if (ok) {
         g_driveReadOnly[pdrv] = !writable;
         g_driveBootUpdate[pdrv] = writable;
+        g_driveBootOwner[pdrv] = writable?ownerIncarnation:0;
         __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
     }
     IrqSpinLockRelease(&g_driveLock, flags);
     return ok;
 }
+bool FatFsBootStickHasOwner(uint8_t pdrv)
+{
+    if(pdrv>=FATFS_MAX_DRIVES)return false;
+    const auto flags=IrqSpinLockAcquire(&g_driveLock);
+    const bool owned=g_driveBootOwner[pdrv]!=0;
+    IrqSpinLockRelease(&g_driveLock,flags);
+    return owned;
+}
+
 bool FatFsAcquirePrivateBootWriter(uint8_t pdrv, Device* dev) {
     if (pdrv >= FATFS_MAX_DRIVES || !dev) return false;
     const auto flags = IrqSpinLockAcquire(&g_driveLock);

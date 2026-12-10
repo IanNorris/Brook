@@ -24,6 +24,11 @@ const char* DebugBridgeV3InitrdSha256();
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 namespace debug_pairing { struct StoreState; }
 
+struct ExecutableImage;
+void DebugBridgeV3PinPairedHelpers();
+bool DebugBridgeV3PairedHelperImage();
+bool DebugBridgeV3PairedHelpersReady();
+PairedHelperImage DebugBridgeV3CheckPairedHelperImage(const char* resolved,const ExecutableImage&);
 bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out);
 void DebugBridgeV3HelperDrained();
 int64_t DebugBridgeV3PairedHelper(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);

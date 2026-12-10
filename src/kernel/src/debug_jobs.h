@@ -13,6 +13,7 @@ void DebugJobsSweepUploads();
 namespace brook {
 struct DebugPairedGrant;
 struct Process;
+bool DebugJobPairedStickDispatched(const Process&);
 // A fixed receiver is bound to the live authorization of its launch job.
 bool DebugJobPairedReceiver(Process& process, const BrookPairedHelperRequest& request,
                             DebugPairedGrant& grant, uint32_t phase, bool transition);

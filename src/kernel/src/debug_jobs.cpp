@@ -1,5 +1,6 @@
 #include "debug_jobs.h"
 #include "debug_bridge_v3.h"
+#include "boot_stick.h"
 #include "apic.h"
 #include "debug_epoch.h"
 #include "debug_job_wire.h"
@@ -167,6 +168,14 @@ void Worker(void* argument) {
     if (!DebugJobDecode(job.request,job.size,&request)) {
         Fail(job,"Invalid structured request");return;
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(DebugBridgeV3PairedHelperImage() && PairedHelperImageKind(request.argv[0])==PairedHelperImage::Update &&
+       !(request.argc==2 && !strcmp(request.argv[1],"--status")) &&
+       !(job.pairedGrant.generation && request.argc==3 && Id(request.argv[1]) && Id(request.argv[2]))) {
+        Fail(job,"Paired updater accepts signed STICK transactions or status");
+        return;
+    }
+#endif
     auto* out=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
     auto* err=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
     if (!out || !err) {
@@ -210,11 +219,14 @@ void Worker(void* argument) {
         SpinLockAcquire(&pipe->lock);pipe->writerWaiter=nullptr;SpinLockRelease(&pipe->lock);
         PipeReleaseEnd(pipe,false);
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(job.receiver.Prepared()) {
+        BootStickDrainPairedReceiver(job.incarnation);
+        DebugBridgeV3HelperDrained();
+    }
+#endif
     // Publish the terminal state after the worker's final use of the job.
     Guard guard;
-#if defined(BROOK_RTX_PAIRING_RUNTIME)
-    if(job.receiver.Dispatched())DebugBridgeV3HelperDrained();
-#endif
     job.state=State::Complete;
 }
 } // namespace
@@ -225,6 +237,16 @@ void DebugJobsSweepUploads() {
 }
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool DebugJobPairedStickDispatched(const Process& process)
+{
+    if(process.euid || process.userNamespace || !process.debugJobId || process.debugJobId>MaxJobs ||
+       process.debugPairedHelperImage!=uint8_t(PairedHelperImage::Update))return false;
+    Guard guard;
+    const auto& job=jobs[process.debugJobId-1];
+    return job.pairedGrant.generation && job.state==State::Running && job.receiver.Dispatched() &&
+           job.incarnation==process.incarnation && job.pid==process.pid;
+}
+
 bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& receiver,
                             DebugPairedGrant& grant,uint32_t phase,bool transition)
 {
@@ -238,7 +260,9 @@ bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& rec
         return false;
     DebugJobRequest launch{};
     if(!DebugJobDecode(job.request,job.size,&launch) || launch.argc<3 ||
-       strcmp(process.exePath,launch.argv[0]) || !Id(launch.argv[1]) || !Id(launch.argv[2]) ||
+       !process.debugPairedHelperImage ||
+       process.debugPairedHelperImage!=uint8_t(PairedHelperImageKind(launch.argv[0])) ||
+       !Id(launch.argv[1]) || !Id(launch.argv[2]) ||
        strcmp(job.id,launch.argv[2]))
         return false;
     for(unsigned i=0;i<16;++i) {
@@ -248,7 +272,7 @@ bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& rec
     }
     if(receiver.protocol==BrookBridgeV3Update) {
         if(strcmp(launch.argv[0],"/boot/HWRTXUP.ELF") || receiver.operation!=3 ||
-           (launch.argc!=3 && (launch.argc!=4 || strcmp(launch.argv[3],"--loader"))))
+           launch.argc!=3)
             return false;
     } else if(receiver.protocol==BrookBridgeV3Bulk) {
         static constexpr const char* actions[]={"put","get","getz","frame","framez"};

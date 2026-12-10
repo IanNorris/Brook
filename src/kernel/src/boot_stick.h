@@ -51,6 +51,9 @@ int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* l
 // Read one whole fixed-size archive entry through the identified read-only ESP.
 // UINT64_MAX selects the newest complete slot. Partial trailing bytes are excluded.
 int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, uint64_t& count);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+void BootStickDrainPairedReceiver(uint64_t incarnation);
+#endif
 // BROOK_IOCTL_BOOT_STICK_*; caller has checked CAP_SYS_ADMIN.
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),
                    bool (*copyIn)(void*, uint64_t, uint64_t));

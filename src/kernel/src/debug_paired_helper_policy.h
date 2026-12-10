@@ -4,6 +4,21 @@
 
 namespace brook {
 
+enum class PairedHelperImage : uint8_t { None, Update, Profile, Bulk };
+inline PairedHelperImage PairedHelperImageKind(const char* path) {
+    constexpr const char* names[]={"/BOOT/HWRTXUP.ELF","/BOOT/HWBULK.ELF","/BOOT/HWBULKZ.ELF"};
+    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i) {
+        const char* actual=path;
+        const char* expected=names[i];
+        for(;;++actual,++expected) {
+            const char upper=*actual>='a' && *actual<='z'?char(*actual-'a'+'A'):*actual;
+            if(upper!=*expected)break;
+            if(!upper)return PairedHelperImage(i+1);
+        }
+    }
+    return PairedHelperImage::None;
+}
+
 struct DebugPairedGrant {
     uint64_t generation=0, volume=0;
     uint8_t operatorId[32]{};
@@ -53,6 +68,7 @@ public:
         if(transition)phase_=after;
         return true;
     }
+    bool Prepared() const { return phase_!=Phase::Idle; }
     bool Dispatched() const { return phase_==Phase::Dispatched; }
 };
 

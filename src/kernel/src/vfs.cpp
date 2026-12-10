@@ -168,6 +168,7 @@ struct MountBacking {
     void* mountPriv;
     uint8_t pdrv;
     uint64_t references;
+    uint64_t ownerIncarnation;
     bool systemInternal;
     bool volatileBacking;
     bool independent; // fresh instances never participate in legacy device coalescing
@@ -253,7 +254,16 @@ bool VfsCanAccessSystemFiles()
 
 static bool VfsSystemMountDenied(const MountEntry* mount)
 {
-    return mount && __atomic_load_n(&mount->backing->systemInternal,__ATOMIC_ACQUIRE) &&
+    if(!mount)return false;
+    const auto owner=mount->backing->ownerIncarnation;
+    if(owner) {
+#if defined(BROOK_HOST_TEST)
+        if(!ProcessCurrent)return true;
+#endif
+        const auto* caller=ProcessCurrent();
+        if(!caller || caller->incarnation!=owner)return true;
+    }
+    return __atomic_load_n(&mount->backing->systemInternal,__ATOMIC_ACQUIRE) &&
         !VfsCanAccessSystemFiles();
 }
 static bool VfsSystemVnodeDenied(const Vnode* node)
@@ -729,7 +739,8 @@ bool VfsMount(const char* mountPoint, const char* fsName, uint8_t pdrv)
 { return VfsMountConfigured(mountPoint,fsName,pdrv,0); }
 bool VfsMountConfigured(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes)
 { return VfsMountConfiguredWithPublication(mountPoint,fsName,pdrv,attributes,nullptr); }
-bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes,uint64_t* publication)
+static bool VfsMountConfigureAs(const char* mountPoint,const char* fsName,uint8_t pdrv,
+                                uint64_t attributes,uint64_t* publication,uint64_t ownerIncarnation)
 {
     if(publication)*publication=0;
     const bool systemInternal=(attributes&MountSystemInternal)!=0;
@@ -762,13 +773,15 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
     if(backing) {
         // FAT's drive slots are global to its driver. Do not remount over a
         // failed retirement: its later unmount could unregister the new mount.
-        if(!backing->references || (systemInternal && !backing->systemInternal) ||
+        if(!backing->references || backing->ownerIncarnation!=ownerIncarnation ||
+           (systemInternal && !backing->systemInternal) ||
            (volatileBacking && !backing->volatileBacking)) { kfree(slot);return false; }
         backing->RetainLocked();
     } else {
         backing=static_cast<MountBacking*>(kmalloc(sizeof(MountBacking)));
         if(!backing) { kfree(slot);return false; }
         *backing={};backing->fsOps=ops;backing->pdrv=pdrv;backing->references=1;
+        backing->ownerIncarnation=ownerIncarnation;
         backing->systemInternal=systemInternal;
         backing->volatileBacking=volatileBacking;
         void* privateData=nullptr;
@@ -810,6 +823,17 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
 
     DbgPrintf("VFS: mounted '%s' at '%s' (pdrv=%u)\n", fsName, mountPoint, pdrv);
     return true;
+}
+
+bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName,uint8_t pdrv,uint64_t attributes,uint64_t* publication)
+{
+    return VfsMountConfigureAs(mountPoint,fsName,pdrv,attributes,publication,0);
+}
+
+bool VfsMountConfiguredForOwner(const char* mountPoint,const char* fsName,uint8_t pdrv,
+                                uint64_t attributes,uint64_t ownerIncarnation)
+{
+    return ownerIncarnation && VfsMountConfigureAs(mountPoint,fsName,pdrv,attributes,nullptr,ownerIncarnation);
 }
 
 #ifdef BROOK_HOST_TEST

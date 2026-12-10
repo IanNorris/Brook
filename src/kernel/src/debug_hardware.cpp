@@ -548,10 +548,10 @@ void DesktopCaps(Reply& r){
         return available;
     };
     const bool bulkEnabled = present("/etc/hardware-bulk");
-    const bool pairedImage = present("/etc/paired-hardware-helpers");
-    bool pairedHelpers = false;
+    bool pairedImage = false, pairedHelpers = false;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
-    pairedHelpers = pairedImage && DebugChannelReplyAuthenticated() &&
+    pairedImage = DebugBridgeV3PairedHelperImage();
+    pairedHelpers = DebugBridgeV3PairedHelpersReady() && DebugChannelReplyAuthenticated() &&
         DebugBridgeV3ReplySuite()==2 && DebugBridgeV3PairedPolicyActive();
 #endif
     const bool ordinaryHelpers = !pairedImage;
