@@ -29,26 +29,33 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='New directory for the disposable image and logs')
     parser.add_argument('--build', type=Path, default=root / 'build/release')
     parser.add_argument('--smp', default='4')
+    parser.add_argument('--accel', choices=('kvm', 'tcg'), default='kvm')
+    parser.add_argument('--scheduler', choices=('eevdf',))
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--memory', default='4096', help='Guest MiB (kernel stacks are 256 KiB per task)')
     parser.add_argument('--mode', default='suite', help='tlprobe mode and arguments, e.g. "pthread 900"')
+    parser.add_argument('--source', type=Path, default=root / 'src/tests/test_thread_limit_guest/main.c',
+                        help='Guest probe source; e.g. src/tests/test_compat_errno_guest/main.c with --mode compat')
     args = parser.parse_args()
     base = args.output.resolve(); base.mkdir(parents=True, exist_ok=False)
     elf = base / 'TLPROBE.ELF'
     run(os.environ['MUSL_CC'], '-static', '-Wall', '-Wextra', '-Werror', '-O2',
-        root / 'src/tests/test_thread_limit_guest/main.c', '-o', elf, '-lpthread')
+        args.source.resolve(), '-o', elf, '-lpthread')
     probe = base / 'probe'
+    scheduler = ['--driver', 'sched_eevdf'] if args.scheduler else []
     run(sys.executable, root / 'scripts/make_uefi_probe.py', '--build', args.build, '--output', probe,
-        '--display-width', '800', '--display-height', '600')
+        '--display-width', '800', '--display-height', '600', *scheduler)
     initrd = base / 'INITRD.IMG'; shutil.copy2(probe / 'payload/INITRD.IMG', initrd)
     fat_write(initrd, 'BOOT/TLPROBE.ELF', elf.read_bytes())
-    script = 'set wm\nset vfb none\nkconsole\nrun --console --uid 1000 /boot/TLPROBE.ELF ' + args.mode + '\n'
+    policy = 'sched eevdf\n' if args.scheduler else ''
+    script = 'set wm\nset vfb none\n' + policy + 'kconsole\nrun --console --uid 1000 /boot/TLPROBE.ELF ' + args.mode + '\n'
     fat_write(initrd, 'BOOT/INIT.RC', script.encode())
     disk = probe / 'probe.raw'
     run('mcopy', '-o', '-i', str(disk) + '@@1048576', initrd, '::INITRD.IMG')
     vars_fd = base / 'VARS.fd'; shutil.copy2(os.environ['OVMF_VARS'], vars_fd); vars_fd.chmod(0o600)
     serial = base / 'serial.log'
-    argv = ['qemu-system-x86_64', '-machine', 'q35', '-accel', 'kvm', '-cpu', 'host', '-smp', args.smp, '-m', args.memory,
+    cpu = 'host' if args.accel == 'kvm' else 'max'
+    argv = ['qemu-system-x86_64', '-machine', 'q35', '-accel', args.accel, '-cpu', cpu, '-smp', args.smp, '-m', args.memory,
             '-nodefaults', '-display', 'none', '-nic', 'none', '-serial', 'file:' + str(serial), '-no-reboot',
             '-drive', 'if=pflash,format=raw,readonly=on,file=' + os.environ['OVMF_CODE'],
             '-drive', 'if=pflash,format=raw,file=' + str(vars_fd), '-device', 'VGA',
@@ -80,7 +87,10 @@ def main():
     (base / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result))
     print('THREAD_LIMIT_QEMU', verdict.upper().replace(' ', '_'), flush=True)
-    return 0 if verdict == 'done' and not result['unhealthy'] else 1
+    passed = verdict == 'done' and not result['unhealthy']
+    if args.mode in ('task-capacity', 'compat'):
+        passed &= f'TLP_DONE mode={args.mode} rc=0' in lines
+    return 0 if passed else 1
 
 
 if __name__ == '__main__':

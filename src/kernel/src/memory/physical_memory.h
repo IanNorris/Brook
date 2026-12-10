@@ -25,7 +25,7 @@ namespace brook {
 static constexpr uint32_t PMM_NULL_PAGE = 0xFFFFFFFFu;
 
 // Maximum number of PIDs tracked simultaneously.
-static constexpr uint32_t PMM_MAX_PIDS  = TaskIdCapacity;
+static constexpr uint32_t PMM_MAX_PIDS  = MappingOwnerCapacity;
 
 // Per-page ownership record. 20 bytes, doubly-linked within its PID's list.
 struct PageDescriptor

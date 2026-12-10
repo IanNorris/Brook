@@ -1,4 +1,13 @@
 // Production fatal-request implementation, also compiled by hosted race tests.
+// This path can run in an interrupt. The snapshot is per CPU in the kernel;
+// the caller keeps local interrupts disabled from acquisition to the last ref
+// drop. NMI and double-fault handlers never deliver process signals.
+#ifdef BROOK_HOST_TEST
+static thread_local Process* g_fatalTargets[MAX_PROCESSES];
+#else
+static Process* g_fatalTargets[SCHED_MAX_CPUS][MAX_PROCESSES];
+#endif
+
 static bool RequestFatalSignalImpl(Process* anchor,int signal,AddressSpaceState* expectedSpace,uint64_t expectedIncarnation)
 {
     // Signal senders include the timer ISR and TerminalClose with its mutex
@@ -8,7 +17,11 @@ static bool RequestFatalSignalImpl(Process* anchor,int signal,AddressSpaceState*
 #ifndef BROOK_HOST_TEST
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
 #endif
-    Process* targets[MAX_PROCESSES];
+#ifdef BROOK_HOST_TEST
+    auto& targets = g_fatalTargets;
+#else
+    auto& targets = g_fatalTargets[ThisCpu()];
+#endif
     uint32_t count = 0;
     const uint64_t alf = SchedLockAcquire(g_allProcLock);
     if(expectedSpace && !OomEligibleLocked(anchor,expectedSpace,expectedIncarnation)) {

@@ -3,6 +3,7 @@
 #include "harness.h"
 #include "syscall_ioctl.cpp"
 #include "syscall_drm.cpp"
+#include <initializer_list>
 #include <stdlib.h>
 
 using namespace harness;
@@ -206,10 +207,40 @@ static void SystemEspGuardIdentity() {
     g_espRoot=nullptr;
 }
 
+// Linux answers any request no handler claims with ENOTTY, never ENOSYS.
+// Wine's FS_IOC_GETFLAGS and VFAT_IOCTL_READDIR_BOTH probes on ordinary files
+// and directories (W3 launch, 5 Dec census) rely on that to fall back.
+static void UnclaimedRequestsAreEnotty() {
+    constexpr int64_t kEnotty=25;
+    Reset();ResetProcess();auto* proc=CurrentProcess();
+    brook::Vnode file{},dir{};
+    file.type=brook::VnodeType::File;dir.type=brook::VnodeType::Dir;
+    proc->fds[3].type=brook::FdType::Vnode;proc->fds[3].handle=&file;
+    proc->fds[4].type=brook::FdType::Vnode;proc->fds[4].handle=&dir;
+    const uint64_t out=Patterned(0,0x230);
+    constexpr uint64_t fsIocGetflags=0x80086601,fsIocSetflags=0x40086602,vfatReaddirBoth=0x82307201;
+    for(const int fd:std::initializer_list<int>{3,4}) {
+        CHECK(brook::sys_ioctl(fd,fsIocGetflags,out,0,0,0)==-kEnotty);
+        CHECK(brook::sys_ioctl(fd,fsIocSetflags,out,0,0,0)==-kEnotty);
+        CHECK(brook::sys_ioctl(fd,vfatReaddirBoth,out,0,0,0)==-kEnotty);
+        CHECK(brook::sys_ioctl(fd,0x12345678,0,0,0,0)==-kEnotty);
+    }
+    CHECK(Untouched(out,0x230));
+    // Repeated probes past the serial-log budget keep the same answer.
+    for(int i=0;i<64;++i)CHECK(brook::sys_ioctl(3,fsIocGetflags,out,0,0,0)==-kEnotty);
+    // A pipe is no different.
+    auto* pipe=brook::PipeBufferCreate(64);pipe->readers=pipe->writers=1;
+    proc->fds[5].type=brook::FdType::Pipe;proc->fds[5].handle=pipe;
+    CHECK(brook::sys_ioctl(5,fsIocGetflags,out,0,0,0)==-kEnotty);
+    // Descriptor validation still comes first.
+    CHECK(brook::sys_ioctl(9,fsIocGetflags,out,0,0,0)==-brook::EBADF);
+}
+
 void RunIoctlTests() {
     Termios();
     Fionread();
     VirtioGetCaps();
     SystemEspBootSlot();
     SystemEspGuardIdentity();
+    UnclaimedRequestsAreEnotty();
 }

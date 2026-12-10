@@ -2,10 +2,9 @@
 #include <stdint.h>
 
 namespace brook {
-// One shared ceiling for task IDs used by the scheduler and memory owner
-// lists. Raising this also requires changing the PTE owner representation;
-// virtual_memory.h deliberately asserts that the two remain compatible.
-inline constexpr uint32_t TaskIdCapacity=1024;
+// Task ID zero is reserved. Mapping owner zero remains valid for the kernel.
+inline constexpr uint32_t TaskIdCapacity = 4097;
+inline constexpr uint32_t MappingOwnerCapacity = TaskIdCapacity;
 
 // All ID counts are system-wide and exclude per-CPU idle contexts (PID 0).
 struct TaskIdStats {

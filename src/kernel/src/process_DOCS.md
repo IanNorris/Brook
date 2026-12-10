@@ -135,7 +135,7 @@ Uses `PROCESS_MAGIC` sentinel for use-after-free detection.
 
 5. **~~ProcessSendSignal SIGKILL race~~** — **IMPROVED**: Now uses `__atomic_store` with RELEASE ordering for the Terminated state transition. SIGSTOP uses `SchedulerStop()` for proper ready queue removal. A small race window remains for processes Running on other CPUs (acceptable for hobby OS; production fix would need IPI).
 
-6. **MAX_PROCESSES = 1024**: PID space supports up to 1024 concurrent processes. `g_sigHandlers[1024][64]` = 2MB static. Sized for package-manager workloads (nix-install spawns ~3 processes per package × 150+ packages).
+6. **Task IDs**: 4096 usable system-wide IDs shared by process leaders, threads and kernel tasks. ID 0 is reserved for idle contexts. The signal-action table uses the same capacity.
 
 7. **ProcessFork uses Copy-on-Write**: Writable pages are shared between parent and child as RO+COW. First write triggers a page fault that copies the page on demand. TLB shootdown is now fully integrated (affinity pinning removed).
 
@@ -176,8 +176,8 @@ Uses `PROCESS_MAGIC` sentinel for use-after-free detection.
 4. `CompositorUnregisterProcess()` — remove from compositor
 5. `WmDestroyWindowForProcess()` — destroy WM windows
 6. `ProcessClearLazyMappings()` — release memfd/file VMA references
-7. `VmmDestroyUserPageTable()` — free user page table pages
-8. `VmmKillPid()` — free VMALLOC + PMM pages
+7. Retire the task's address-space reference.
+8. After the final reference and TLB quiescence, `VmmDestroyUserPageTable()` releases pages and their exact-owner sidecars. A numeric PID can already have been reused, so teardown follows the retained address-space identity.
 9. `VmmFreeKernelStack()` — free kernel stack
 10. `SchedulerRemoveProcess()` — remove from scheduler
 11. Clear `g_sigHandlers[tgid]` — prevent stale handler pointers

@@ -13,6 +13,7 @@
 //   tlprobe fork N                      up to N parked child processes
 //   tlprobe churn K                     K create/join cycles, then census delta
 //   tlprobe burst K                     K detached threads that exit at once
+//   tlprobe task-capacity               QEMU only: exhaust, reap and refill 4096 IDs
 //   tlprobe suite                       QEMU only: every mode to exhaustion, then
 //                                       pthread again to check that IDs came back
 //
@@ -162,7 +163,7 @@ static void census_impl(const char* tag, int top)
     while (proc && (entry = readdir(proc))) {
         if (!is_number(entry->d_name)) continue;
         ++processes;
-        char path[64];
+        char path[sizeof entry->d_name + 16];
         snprintf(path, sizeof path, "/proc/%s/task", entry->d_name);
         DIR* tasks = opendir(path);
         unsigned here = 0;
@@ -264,7 +265,22 @@ static void release_all(void)
 
 static void* pthread_parked(void* unused) { parked_child(unused); return NULL; }
 
-static int mode_pthread(unsigned n, size_t stack)
+static int task_count(void)
+{
+    int fd = open("/proc/loadavg", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[128];
+    ssize_t length = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (length <= 0) return -1;
+    buf[length] = 0;
+    const char* slash = strchr(buf, '/');
+    return slash ? atoi(slash + 1) : -1;
+}
+
+struct PthreadWave { unsigned created; int error, occupied; };
+
+static int mode_pthread(unsigned n, size_t stack, struct PthreadWave* wave)
 {
     static pthread_t ids[MaxTasks];
     pthread_attr_t attr;
@@ -280,6 +296,7 @@ static int mode_pthread(unsigned n, size_t stack)
         ++created;
     }
     if (error) census("at-failure");
+    if (wave) *wave = (struct PthreadWave){created, error, task_count()};
     report("pthread", created, n, error ? "pthread_create" : NULL, error, now_us() - start);
     release_all();
     for (unsigned i = 0; i < created; ++i) pthread_join(ids[i], NULL);
@@ -357,7 +374,10 @@ static int mode_raw(const char* name, unsigned n, size_t stack, int useClone3, i
     return step ? 1 : 0;
 }
 
-static int mode_fork(unsigned n)
+static volatile sig_atomic_t seen_usr1;
+static void mark_usr1(int signal) { seen_usr1 = signal; }
+
+static int mode_fork(unsigned n, int exercise_signals)
 {
     static pid_t pids[MaxTasks];
     int wake[2];
@@ -371,6 +391,7 @@ static int mode_fork(unsigned n)
             char c;
             close(wake[1]);
             while (read(wake[0], &c, 1) < 0 && errno == EINTR) {}
+            if (exercise_signals && (raise(SIGUSR1) != 0 || seen_usr1 != SIGUSR1)) _exit(2);
             _exit(0);
         }
         if (pid < 0) { error = errno; break; }
@@ -380,7 +401,17 @@ static int mode_fork(unsigned n)
     report("fork", created, n, error ? "fork" : NULL, error, now_us() - start);
     close(wake[1]);
     close(wake[0]);
-    for (unsigned i = 0; i < created; ++i) waitpid(pids[i], NULL, 0);
+    for (unsigned i = 0; i < created; ++i) {
+        int status;
+        pid_t waited;
+        do {
+            waited = waitpid(pids[i], &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited != pids[i] || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "TLP_BAD_CHILD pid=%d wait_result=%d\n", pids[i], waited);
+            error = ECHILD;
+        }
+    }
     return error ? 1 : 0;
 }
 
@@ -440,17 +471,50 @@ static void settle(void)
     nanosleep(&pause, NULL);
 }
 
+static int capacity_wave(void)
+{
+    int before = task_count();
+    if (before <= 0 || before >= MaxTasks) return 1;
+    // Brook reserves 256 KiB of kernel stack per task. Use small userspace
+    // stacks so the proof hits the task-ID pool before RAM pressure.
+    struct PthreadWave wave;
+    mode_pthread(MaxTasks, 64u << 10, &wave);
+    int after;
+    for (unsigned i = 0; ; ++i) {
+        settle();
+        after = task_count();
+        if (after <= before || i == 9) break;
+    }
+    printf("TLP_CAPACITY before=%d occupied=%d after=%d created=%u\n",
+           before, wave.occupied, after, wave.created);
+    return wave.error != EAGAIN || wave.occupied != MaxTasks ||
+           wave.created <= 1024 || after <= 0 || after > before;
+}
+
+static int task_capacity(void)
+{
+    settle();
+    if (capacity_wave()) return 1;
+    // Old and wide task IDs exercise both address-space ownership and the
+    // inherited signal-action table. Each child must handle its own signal.
+    struct sigaction action = {.sa_handler = mark_usr1};
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGUSR1, &action, NULL)) return 1;
+    if (mode_fork(1100, 1)) return 1;
+    settle();
+    return capacity_wave();
+}
+
 static int suite(void)
 {
     const size_t stack = 8u << 20;
-    mode_pthread(MaxTasks, stack); settle();
+    mode_pthread(MaxTasks, stack, NULL); settle();
     mode_raw("clone", MaxTasks, stack, 0, 0); settle();
     mode_raw("clone3", MaxTasks, stack, 1, 0); settle();
     mode_raw("wine", MaxTasks, stack, 1, 1); settle();
-    mode_fork(MaxTasks); settle();
+    mode_fork(MaxTasks, 0); settle();
     mode_churn(20000); settle();
     mode_burst(20000); settle();
-    mode_pthread(MaxTasks, stack); settle();
+    mode_pthread(MaxTasks, stack, NULL); settle();
     return 0;
 }
 
@@ -465,14 +529,15 @@ int main(int argc, char** argv)
     census_impl("start", !strcmp(mode, "census"));
     int rc = 2;
     if (!strcmp(mode, "census")) rc = 0;
-    else if (!strcmp(mode, "pthread")) rc = mode_pthread(n, stack);
+    else if (!strcmp(mode, "pthread")) rc = mode_pthread(n, stack, NULL);
     else if (!strcmp(mode, "clone")) rc = mode_raw("clone", n, stack, 0, 0);
     else if (!strcmp(mode, "clone3")) rc = mode_raw("clone3", n, stack, 1, 0);
     else if (!strcmp(mode, "wine")) rc = mode_raw("wine", n, stack, 1, 1);
-    else if (!strcmp(mode, "fork")) rc = mode_fork(n);
+    else if (!strcmp(mode, "fork")) rc = mode_fork(n, 0);
     else if (!strcmp(mode, "churn")) rc = mode_churn(n);
     else if (!strcmp(mode, "burst")) rc = mode_burst(n);
     else if (!strcmp(mode, "suite")) rc = suite();
+    else if (!strcmp(mode, "task-capacity")) rc = task_capacity();
     else fprintf(stderr, "unknown mode %s\n", mode);
     census("end");
     printf("TLP_DONE mode=%s rc=%d\n", mode, rc);

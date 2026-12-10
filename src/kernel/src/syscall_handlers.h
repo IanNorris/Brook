@@ -18,6 +18,8 @@ int64_t sys_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
                  uint64_t index1, uint64_t index2, uint64_t);
 int64_t KcmpTasks(Process* self, Process* first, Process* second, uint64_t type,
                   uint64_t index1, uint64_t index2);
+// syscall_ptrace.cpp
+int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_getitimer(uint64_t which, uint64_t valueAddr, uint64_t,
                       uint64_t, uint64_t, uint64_t);
 int64_t sys_setitimer(uint64_t which, uint64_t valueAddr, uint64_t oldAddr,

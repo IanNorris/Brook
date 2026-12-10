@@ -314,6 +314,7 @@ add_executable(kernel
     src/seccomp_bpf.cpp
     src/seccomp.cpp
     src/syscall_kcmp.cpp
+    src/syscall_ptrace.cpp
     src/syscall_exec.cpp
     src/syscall_sched.cpp
     src/syscall_futex.cpp

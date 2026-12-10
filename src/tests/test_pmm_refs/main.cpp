@@ -62,6 +62,18 @@ int main() {
     CHECK(!PmmAllocPages(2,MemTag::User,PMM_MAX_PIDS));
     PmmKillPid(PMM_MAX_PIDS);PmmFreeByTag(PMM_MAX_PIDS,MemTag::User);
     CHECK(owned(PMM_MAX_PIDS)==0 && PmmGetFreePageCount()==freeBefore);
+    auto low = PmmAllocPage(MemTag::User, 1);
+    auto boundary = PmmAllocPage(MemTag::User, 1025);
+    auto last = PmmAllocPage(MemTag::User, 4096);
+    CHECK(low && boundary && last);
+    uint32_t owner = 0;
+    PmmDescribe(boundary.raw(), nullptr, nullptr, nullptr, nullptr, &owner);
+    CHECK(owner == 1025 && owned(1) == 1 && owned(1025) == 1 && owned(4096) == 1);
+    PmmUnrefPage(boundary);
+    PmmUnrefPage(last);
+    CHECK(owned(1) == 1 && owned(1025) == 0 && owned(4096) == 0);
+    PmmUnrefPage(low);
+    CHECK(PmmGetFreePageCount() == freeBefore);
     const auto accountingBefore=PmmReadOwnerStats();
     CHECK(!PmmAllocPagesBelow(2,2*4096,MemTag::Device,KernelPid,PmmOwner::XhciDma));
     const auto bounded=PmmAllocPagesBelow(1,2*4096,MemTag::Device,KernelPid,PmmOwner::XhciDma);

@@ -1040,10 +1040,12 @@ extern "C" void ProcessDumpFrameMappers(uint64_t targetPhys)
                         if (!(e1 & VMM_PRESENT)) continue;
                         if ((e1 & PHYS_MASK) != targetPhys) continue;
                         uint64_t va = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
-                        SerialPrintf("    MAPPER pid=%u va=0x%lx pte=0x%lx (W=%d U=%d COW-pid=%lu)\n",
+                        const uint64_t ownerTag = (e1 & PTE_PID_MASK) >> PTE_PID_SHIFT;
+                        // Panic code cannot take the owner-directory lock.
+                        SerialPrintf("    MAPPER pid=%u va=0x%lx pte=0x%lx (W=%d U=%d owner-tag=%lu%s)\n",
                                      (unsigned)p->pid, va, e1,
-                                     (int)((e1 >> 1) & 1), (int)((e1 >> 2) & 1),
-                                     (e1 & PTE_PID_MASK) >> PTE_PID_SHIFT);
+                                     (int)((e1 >> 1) & 1), (int)((e1 >> 2) & 1), ownerTag,
+                                     ownerTag == PTE_OWNER_ESCAPE ? " extended" : "");
                         ++hits;
                     }
                 }
@@ -1342,7 +1344,7 @@ static Process* PickNextLocked(uint32_t cpu)
         // BRO-176/SIG2: bounds-check the pid BEFORE indexing g_pidToProcess.
         // PickNext is only supposed to return pids < SCHED_MAX_PIDS, but if the
         // policy state is corrupt it can return an out-of-range value; indexing
-        // the 1024-entry array with it was an out-of-bounds read that returned a
+        // the PID-indexed array with it was an out-of-bounds read that returned a
         // stack/garbage pointer the scheduler then treated as a live Process*
         // (the "inserting RUNNING proc=<stack addr>" crash). Skip + log loudly.
         if (pid >= SCHED_MAX_PIDS)

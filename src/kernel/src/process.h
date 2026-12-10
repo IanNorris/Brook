@@ -63,6 +63,9 @@ static constexpr uint64_t USER_STACK_SIZE = 8 * 1024 * 1024; // 8 MB (Linux defa
 // The allocation includes unmapped guard pages at both ends for overflow detection.
 static constexpr uint64_t KERNEL_STACK_SIZE = 256 * 1024;
 static constexpr uint64_t KERNEL_STACK_PAGES = KERNEL_STACK_SIZE / 4096;
+// Process-context signal and exit paths keep a snapshot of pinned tasks even
+// while they yield. Keep the snapshot within a small fraction of a task stack.
+static_assert(sizeof(void*) * MAX_PROCESSES <= KERNEL_STACK_SIZE / 4);
 
 // Scheduler time slice in milliseconds (~10ms).
 static constexpr uint64_t SCHED_TIMESLICE_MS = 10;

@@ -877,8 +877,18 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
         return -25; // ENOTTY
     }
 
-    SerialPrintf("sys_ioctl: unhandled fd=%lu cmd=0x%lx\n", fd, cmd);
-    return -ENOSYS;
+    // Linux never answers ioctl with ENOSYS: vfs_ioctl() turns a request no
+    // handler claims (or a file without an ioctl method) into ENOTTY. Wine
+    // probes FS_IOC_GETFLAGS and VFAT_IOCTL_READDIR_BOTH on ordinary files and
+    // directories thousands of times per game launch and expects ENOTTY. The
+    // compat census counts every ENOTTY by fd type and request, so only the
+    // first few reach the serial log.
+    static uint32_t unhandled = 0;
+    const uint32_t seen = __atomic_fetch_add(&unhandled, 1, __ATOMIC_RELAXED);
+    if (seen < 16)
+        SerialPrintf("sys_ioctl: unhandled fd=%lu type=%u cmd=0x%lx -> ENOTTY%s\n", fd,
+                     static_cast<unsigned>(fde->type), cmd, seen == 15 ? " (further hits: compat census only)" : "");
+    return -25; // ENOTTY
 }
 
 } // namespace brook

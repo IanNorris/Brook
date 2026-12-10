@@ -3,7 +3,7 @@
 // for it, and a rate limiter for the serial line that names it. Pure; host-tested.
 //
 // 9 Dec (Bugsnax under Proton): Wine reported error 8 for CreateThread and
-// CreateProcess when the system-wide task-ID pool (TaskIdCapacity, 1023 usable)
+// CreateProcess when the then-1023-ID system-wide task pool
 // was full, but clone returned -ENOMEM for every failure and only fork logged
 // anything, so the hardware log could not tell ID exhaustion from memory.
 #include <stdint.h>

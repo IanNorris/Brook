@@ -35,7 +35,7 @@ struct Workspace {
 bool g_sampling = false;
 uint64_t g_lastSample = 0;
 constexpr uint32_t DesktopUid = 1000;
-static_assert(MAX_PROCESSES <= BROOK_TASK_MANAGER_MAX_ROWS);
+static_assert(MAX_PROCESSES - 1 <= BROOK_TASK_MANAGER_MAX_ROWS);
 static_assert(MAX_PROCESSES < 65535);
 
 struct TableSample {

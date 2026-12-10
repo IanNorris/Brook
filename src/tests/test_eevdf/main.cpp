@@ -45,6 +45,25 @@ int main(int argc,char** argv){
                         CHECK(actual->Inspect(1).runnable && !actual->Inspect(1).queued);
                         CHECK(!actual->Inspect(2).runnable && !actual->Inspect(2).queued);
                         CHECK(ops->PickNext(storage)==3 && ops->PickNext(storage)==SCHED_PID_NONE);
+                        ops->Init(storage);
+                        for (uint16_t pid = 1; pid <= 4096; ++pid) {
+                            ops->InitProcess(storage, pid, 2);
+                            ops->Enqueue(storage, pid);
+                        }
+                        ops->InitProcess(storage, 4097, 0);
+                        ops->Enqueue(storage, 4097);
+                        ops->Remove(storage, 1024);
+                        ops->SetRunnable(storage, 1024, false);
+                        ops->InitProcess(storage, 1024, 0);
+                        ops->Enqueue(storage, 1024);
+                        CHECK(ops->PickNext(storage) == 1024);
+                        for (uint16_t pid = 1; pid <= 4096; ++pid)
+                            if (pid != 1024) CHECK(ops->PickNext(storage) == pid);
+                        CHECK(ops->PickNext(storage) == SCHED_PID_NONE);
+                        ops->SetRunnable(storage, 4096, false);
+                        ops->InitProcess(storage, 4096, 0);
+                        ops->Enqueue(storage, 4096);
+                        CHECK(ops->PickNext(storage) == 4096);
                         std::free(storage);
                     }
                 }
