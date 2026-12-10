@@ -83,3 +83,32 @@ So neither slot B staging nor the `[operators]` stanza can be written over the b
   - All boots ended with a clean keyboard power-off, and both filesystems check clean afterwards.
 - **Install path.** The rescue-stick session is in `OWNER-RESCUE-SESSION.md`. The paired Command
   bridge cannot write the ESP (see above).
+
+## d2cebb48 single normal arm with USB hot-plug (10 Dec, visit 2)
+
+Hardware result from d2ea6990 trial 1001: the bridge works; the touchpad was dead because the kernel
+never runs `.init_array` (fixed by the coordinator in d2cebb483). The generic INITRD also lacked the
+`/etc/usb-hotplug` marker, so `XhciHotplugThread` never started. xhci_mod tests presence of
+`/etc/usb-hotplug` or `/etc/boot-status`; the Dell image builder writes `ETC/usb-hotplug` = `1\n`.
+
+- Builder fec8481c (`claude/dell-aux-diagnostics-builder-10dec`): `--usb-hotplug` writes
+  `ETC/USB-HOTPLUG` = exactly `1\n`; admitted only in the Dell diagnostic profiles, any other
+  contents refused. Builder tests 24/24 (`dell-diagnostic-hotplug-host.log` there).
+- Set `build/unsigned-dell-input-diagnostics-d2cebb48` (SHA256SUMS `a58011c6…`), one arm, profile
+  `dell-diagnostic`: kernel `d7ade81d…` 6,982,592 bytes, no `.init_array` (build asserts it), raw
+  INITRD `326f341b…` = reference + `DRIVERS/XHCIDIAG.MOD` + `ETC/USB-HOTPLUG` only. Modules
+  unchanged from d2ea6990 (xhci.mod `5bf6bffb…`, the bytes that already ran on the Dell).
+  Note: xhci.mod and xhci_bootstrap.mod still carry an 8-byte `.init_array` (the default
+  constructors of `g_controllers`/`g_devices`), and nothing in the kernel runs module constructors.
+  Every default member initializer in those types is zero/false/null, so the objects stay
+  correctly zero in `.bss`; harmless today, but the kernel-only POST_BUILD guard does not cover
+  modules.
+- Host checks: syntax 14 arms (`dell-aux-syntax-d2cebb48.log`), focused ctest 29/29
+  (`dell-diag-focused-ctest-d2cebb48.log`), module symbols and FAT delta in the build log.
+- Kit `build/dell-diag-kit-d2cebb48-production` (SHA256SUMS `2da5269d…`), inventory f5a5f869,
+  capsule message `f4526b6b…`. `dell-diag-kit.py messages` now takes `--arm NAME=PROFILE`
+  (default `normal=dell-diagnostic`); later phases follow PLAN.json.
+- KVM visit-2 rehearsal (`dell-diag-rehearsal-d2cebb48.log`): trial 1002 from a visit-1 cfg,
+  operators=1 ready=1, XHCIDIAG loaded, a QMP-hot-plugged mouse bound.
+- `rehearsal-stage.sh` and the rescue cfg script accept the existing `[operators]` stanza (same
+  key only) and replace earlier `trial`/`trial-id` lines; a reused trial-id is refused.

@@ -8,7 +8,7 @@ Recovery, the EFI and the installed root are not changed. This script never read
 key: it writes signing messages and checks detached 64-byte Ed25519 signatures against the
 pinned public key.
 
-  messages SET KIT [--inventory-sha256 HEX]    capsule signing messages (phase 1)
+  messages SET KIT [--inventory-sha256 HEX] [--arm NAME=PROFILE ...]   capsule messages (phase 1)
   pairs    KIT --public-key PUB --signatures DIR    check capsule sigs, write pair messages (phase 2)
   finalize KIT --public-key PUB --signatures DIR    check pair sigs, write PAIR.SIG + MEDIA.json
   verify-slot KIT ARM SLOT_DIR INSTALL_INV --public-key PUB   check a staged slot B copy
@@ -33,7 +33,8 @@ from build_dell_generic_initrd import DIAGNOSTIC_PROFILE, XHCI_SKIP_PROFILE, ver
 from nacl.signing import VerifyKey  # noqa: E402
 
 PRODUCTION_INVENTORY = "f5a5f86955fa97c036e9ecbc77024c8c082bfd7b8f855b3343c96fd881968b62"
-ARMS = {"normal": DIAGNOSTIC_PROFILE, "skip": XHCI_SKIP_PROFILE}
+PROFILES = (DIAGNOSTIC_PROFILE, XHCI_SKIP_PROFILE)
+DEFAULT_ARMS = ("normal=" + DIAGNOSTIC_PROFILE,)
 KERNEL_MAX = 8 * 1024 * 1024
 
 
@@ -97,7 +98,10 @@ def messages(args):
             "set_sha256sums": sha((source / "SHA256SUMS").read_bytes()),
             "kernel_sha256": sha(kernel), "kernel_bytes": len(kernel),
             "inventory_sha256": args.inventory_sha256, "arms": {}}
-    for arm, profile in ARMS.items():
+    arms = dict(value.split("=", 1) for value in args.arm)
+    if not arms or any(profile not in PROFILES or not arm.isalnum() for arm, profile in arms.items()):
+        raise SystemExit("--arm takes NAME=PROFILE with a Dell diagnostic profile")
+    for arm, profile in arms.items():
         raw = (source / arm / "INITRD.IMG").read_bytes()
         verify_initrd(raw, profile=profile)
         header, body, message = capsule_parts(raw)
@@ -142,7 +146,7 @@ def pairs(args):
     plan = load_plan(kit)
     kernel = (kit / "KERNEL.ELF").read_bytes()
     inventory = bytes.fromhex(plan["inventory_sha256"])
-    for arm in ARMS:
+    for arm in plan["arms"]:
         capsule = signed_capsule(kit, arm, key, args.signatures)
         header = pair_header(kernel, capsule, inventory)
         write_new(kit / arm / "INITRD.IMG", capsule)
@@ -169,7 +173,8 @@ def finalize(args):
     inventory = bytes.fromhex(plan["inventory_sha256"])
     media = {"format": "brook-dell-diag-media-v1", "public_key_sha256": sha(key),
              "inventory_sha256": plan["inventory_sha256"], "kernel_sha256": plan["kernel_sha256"], "arms": {}}
-    for arm, profile in ARMS.items():
+    for arm, entry in plan["arms"].items():
+        profile = entry["profile"]
         capsule = (kit / arm / "INITRD.IMG").read_bytes()
         header = (kit / arm / "B.header").read_bytes()
         if header != pair_header(kernel, capsule, inventory):
@@ -202,7 +207,8 @@ def verify_slot(args):
     if {name: sha(data) for name, data in files.items()} != media["arms"][args.arm]["files"]:
         raise SystemExit("staged slot files differ from the finalized arm")
     check_slot(files["KERNEL.ELF"], files["INITRD.IMG"], files["PAIR.SIG"], key,
-               bytes.fromhex(plan["inventory_sha256"]), ARMS[args.arm], plan["arms"][args.arm]["raw_initrd_sha256"])
+               bytes.fromhex(plan["inventory_sha256"]), plan["arms"][args.arm]["profile"],
+               plan["arms"][args.arm]["raw_initrd_sha256"])
     print(f"slot B verified: arm={args.arm} {json.dumps(media['arms'][args.arm]['files'], sort_keys=True)}")
 
 
@@ -213,6 +219,7 @@ def main():
     m.add_argument("set", type=Path)
     m.add_argument("kit", type=Path)
     m.add_argument("--inventory-sha256", default=PRODUCTION_INVENTORY)
+    m.add_argument("--arm", action="append", default=None, help="NAME=PROFILE; default normal=dell-diagnostic")
     for name in ("pairs", "finalize"):
         p = sub.add_parser(name)
         p.add_argument("kit", type=Path)
@@ -220,11 +227,13 @@ def main():
         p.add_argument("--signatures", required=True, type=Path)
     v = sub.add_parser("verify-slot")
     v.add_argument("kit", type=Path)
-    v.add_argument("arm", choices=tuple(ARMS))
+    v.add_argument("arm")
     v.add_argument("slot_dir", type=Path)
     v.add_argument("install_inv", type=Path)
     v.add_argument("--public-key", required=True, type=Path)
     args = parser.parse_args()
+    if args.phase == "messages" and args.arm is None:
+        args.arm = list(DEFAULT_ARMS)
     {"messages": messages, "pairs": pairs, "finalize": finalize, "verify-slot": verify_slot}[args.phase](args)
 
 

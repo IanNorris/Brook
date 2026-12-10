@@ -11,8 +11,13 @@ in `notes/m5/hw/dell-install-prep/production-13c8efe2/evidence-13c8-1`):
 
 The whole flow was rehearsed in KVM with a disposable key (`dell-diag-rehearsal.log`).
 
-Inputs come from the finalized production kit, `build/dell-diag-kit-d2ea6990-production` after the
-OWNER-SIGNING steps. Per arm, `<arm>/SLOTS-B/{KERNEL.ELF,INITRD.IMG,PAIR.SIG}`, `MEDIA.json`, the
+**Visit 2 (current):** arm `normal` from `build/dell-diag-kit-d2cebb48-production` (d2cebb48
+kernel with the `.init_array` fix, plus the USB hot-plug marker), `trial-id=1002`. Visit 1 already ran
+d2ea6990 normal as trial 1001 and added `[operators]`; the cfg step below keeps that stanza (same key)
+and replaces the old `trial`/`trial-id` lines. The d2ea6990 skip arm is superseded and not staged.
+Visit 2 was rehearsed in KVM from a visit-1 `BROOK.CFG` (`dell-diag-rehearsal-d2cebb48.log`).
+
+Inputs come from the finalized production kit after the OWNER-SIGNING steps. Per arm, `<arm>/SLOTS-B/{KERNEL.ELF,INITRD.IMG,PAIR.SIG}`, `MEDIA.json`, the
 operator policy `build/proof/bridge-v3-operators-rtx-public` and the production public key.
 
 ## Plan for the two arms
@@ -25,8 +30,10 @@ re-plugging is needed.
    one lastlog interval, and shut down from the desktop.
 3. Internal disk again: the next boot is A (13c8efe2), with `operators=1 ready=1` because A also reads
    the ESP stanza. The bridge can read A's lastlog/previous record over the unchanged USB CDC-ECM path.
-4. Rescue: stage `skip` with `trial-id=1002`. Never reuse a trial-id; a used one is skipped.
-5. Internal disk: the skip trial runs once, then the next boot is A.
+4. Rescue (visit 2): stage the d2cebb48 `normal` arm with `trial-id=1002`. Never reuse a trial-id; a
+   used one is skipped. `[operators]` stays as it is.
+5. Internal disk: the d2cebb48 trial runs once (touchpad and USB hot-plug checks), then the next
+   boot is A.
 6. Rescue (optional): restore B from the backup and remove the `trial`/`trial-id` lines. Keep
    `[operators]` if Ian wants the bridge to stay pre-paired.
 
@@ -36,10 +43,10 @@ A torn or invalid `BROOK.CFG` makes the loader select signed Recovery. Restore i
 
 ```bash
 set -euo pipefail
-arm=normal            # or skip
-trial_id=1001         # 1002 for the second visit; always a new decimal
+arm=normal
+trial_id=1002         # visit 2 (visit 1 used 1001); always a new decimal
 key=6408c41cb81a4024636b0761dd9a66f823a6a040c4ffbe5759d3ada77659bccc
-kit=/root/diag-kit    # copy of the finalized kit fetched from the host; check MEDIA.json first
+kit=/root/diag-kit    # copy of the finalized d2cebb48 kit fetched from the host; check MEDIA.json first
 
 # 1. Identify the disk exactly as in the 13c8efe2 session.
 #    Samsung PM851, serial S1D3NYAFC17877, sda1 "Brook EFI" at LBA 2048 (390625 sectors).
@@ -65,7 +72,12 @@ python3 - "$b/BROOK.CFG" /root/BROOK.CFG.new "$trial_id" "$key" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
 anchor = "\n[slots]\nconfirmed=A\n"
-assert text.count(anchor) == 1 and not re.search(r"(?m)^(trial|previous|trial-id)=", text)
+assert text.count(anchor) == 1 and not re.search(r"(?m)^previous=", text)
+# Visit 2: drop visit 1's one-shot lines (trial=B, trial-id=1001); never reuse a trial-id.
+assert sys.argv[3] not in re.findall(r"(?m)^trial-id=([0-9]+)$", text)
+assert re.findall(r"(?m)^trial=(.*)$", text) in ([], ["B"])
+text = re.sub(r"(?m)^(trial|trial-id)=.*\n", "", text)
+assert text.count("[operators]") <= 1
 operators = "" if "[operators]" in text else f"[operators]\nkey={sys.argv[4]}\n"
 if "[operators]" in text:
     assert f"\nkey={sys.argv[4]}\n" in text, "a different operator key is already present"
@@ -80,7 +92,7 @@ fsck.fat -n "$esp"
 mount -t vfat -o ro "$esp" /mnt/esp
 cmp /mnt/esp/BROOK.CFG /root/BROOK.CFG.new
 sha256sum /mnt/esp/BROOK/SLOTS/B/{KERNEL.ELF,INITRD.IMG,PAIR.SIG}   # must equal MEDIA.json arms.<arm>.files
-diff "$b/BROOK.CFG" /mnt/esp/BROOK.CFG || true                      # only trial=B, trial-id, [operators]/key
+diff "$b/BROOK.CFG" /mnt/esp/BROOK.CFG || true                      # visit 2: only trial-id 1001 -> 1002
 sha256sum -c "$b.untouched.sha256"                                  # A, Recovery and the EFI unchanged
 mkdir -p /root/readback && cp /mnt/esp/BROOK/SLOTS/B/* /mnt/esp/BROOK/INSTALL.INV /mnt/esp/BROOK.CFG /root/readback/
 umount /mnt/esp
@@ -93,7 +105,7 @@ the production pin. This step uses only the public key:
 lane=/data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec
 export PYTHONDONTWRITEBYTECODE=1 BROOK_IMAGE_LZ4_LIBRARY=/nix/store/fy28r1ynjk65gnj898k9dabyvzz9mryc-lz4-1.10.0-lib/lib/liblz4.so.1
 /nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3 -B "$lane/build/proof/kit/dell-diag-kit.py" \
-  verify-slot "$lane/build/dell-diag-kit-d2ea6990-production" "$arm" "$rb" "$rb/INSTALL.INV" \
+  verify-slot "$lane/build/dell-diag-kit-d2cebb48-production" "$arm" "$rb" "$rb/INSTALL.INV" \
   --public-key /data/Programming/Brook/shared/dell/generic-release-key.pub.raw
 ```
 
@@ -106,7 +118,11 @@ export PYTHONDONTWRITEBYTECODE=1 BROOK_IMAGE_LZ4_LIBRARY=/nix/store/fy28r1ynjk65
 
 ## Expected boots
 
-- **Trial boot:** `Brook signed slot A: verified`, `Brook signed slot B: verified`,
+- **Visit 2 trial boot (d2cebb48):** as below, but `BRIDGE_V3_LOCAL build=87abc154e` (the lane
+  commit that built it; kernel source d2cebb483), `initrd_sha256=326f341b…`, `xhci_skip=0`, and a
+  device plugged in after the desktop is up enumerates (`BOOT_POINTER usb_bound`). The touchpad
+  should now track (`g_synGesture` is constant-initialised).
+- **Visit 1 trial boot (d2ea6990, done):** `Brook signed slot A: verified`, `Brook signed slot B: verified`,
   `Trial attempt recorded and verified; booting trial slot once.`, then
   `BRIDGE_V3_LOCAL build=d2ea69905 ... operators=1 ready=1` and `policy_sha256=14bc0148…`. After the
   checked `/nix` mount, `module: loading '/drivers/XHCIDIAG.MOD'` (the diagnostic INITRD's matched

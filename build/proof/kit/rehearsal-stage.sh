@@ -18,10 +18,19 @@ python3 - "$backup/BROOK.CFG" "$backup/BROOK.CFG.new" "$trial_id" "$key" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
 anchor = "\n[slots]\nconfirmed=A\n"
-assert text.count(anchor) == 1 and "[operators]" not in text, "unexpected BROOK.CFG"
-assert not re.search(r"(?m)^(trial|previous|trial-id)=", text), "slots already hold a trial"
+assert text.count(anchor) == 1, "unexpected BROOK.CFG"
+assert not re.search(r"(?m)^previous=", text), "slots hold a previous slot"
+# A later visit replaces the earlier one-shot trial lines; a trial-id is never reused.
+old_ids = re.findall(r"(?m)^trial-id=([0-9]+)\n", text)
+assert sys.argv[3] not in old_ids and re.findall(r"(?m)^trial=(.*)$", text) in ([], ["B"])
+text = re.sub(r"(?m)^(trial|trial-id)=.*\n", "", text)
 assert re.fullmatch(r"[1-9][0-9]*", sys.argv[3]) and re.fullmatch(r"[0-9a-f]{64}", sys.argv[4])
-text = text.replace(anchor, f"{anchor}trial=B\ntrial-id={sys.argv[3]}\n[operators]\nkey={sys.argv[4]}\n")
+if "[operators]" in text:  # a later visit: the stanza is already present and must be ours
+    assert text.count("[operators]") == 1 and f"\nkey={sys.argv[4]}\n" in text, "different operator policy"
+    operators = ""
+else:
+    operators = f"[operators]\nkey={sys.argv[4]}\n"
+text = text.replace(anchor, f"{anchor}trial=B\ntrial-id={sys.argv[3]}\n{operators}")
 open(sys.argv[2], "w").write(text)
 PY
 mcopy -o -i "$img" "$backup/BROOK.CFG.new" ::/BROOK.CFG

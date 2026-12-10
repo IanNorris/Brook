@@ -2,7 +2,9 @@
 """KVM rehearsal boot of a writable fixture disk: desktop, one lastlog interval, keyboard power-off.
 
 Usage (under flock /tmp/brook-qemu.lock, with WAYLAND_DISPLAY/DISPLAY unset):
-  rehearsal-kvm.py DISK WORKDIR
+  rehearsal-kvm.py DISK WORKDIR [hotplug]
+With "hotplug", a second USB mouse is attached over QMP after the desktop is up and the boot must
+register it (proves the xHCI hot-plug worker runs).
 KVM, 4 GiB, 2 vCPUs, no NIC, a qemu-xhci controller with a USB mouse (so the xHCI driver
 binds a device), the pinned OVMF and the dc4469ee qemu_command layout. The disk is written in place.
 """
@@ -71,6 +73,7 @@ def wait_for(process, serial, marker, timeout, after=0):
 
 def main():
     disk, work = Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2])
+    hotplug = sys.argv[3:] == ["hotplug"]
     work.mkdir(parents=True)
     code, template = firmware_paths()
     variables, serial = work / "vars.fd", work / "serial.log"
@@ -95,6 +98,17 @@ def main():
                 time.sleep(.1)
             qmp = Qmp(qmp_path)
             wait_for(process, serial, DONE, 300)
+            if hotplug:
+                time.sleep(3)
+                registered = serial.read_bytes().count(b"BOOT_POINTER usb_bound")
+                qmp.call("device_add", driver="usb-mouse", bus="xhci.0", id="late-mouse")
+                deadline = time.monotonic() + 20
+                while serial.read_bytes().count(b"BOOT_POINTER usb_bound") <= registered:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("hot-plugged USB mouse was not bound")
+                    time.sleep(.5)
+                (work / "hotplug.json").write_text(json.dumps({"registered_before": registered,
+                                                              "late_device_registered": True}) + "\n")
             time.sleep(15)  # at least two five-second lastlog intervals
             before = serial.stat().st_size
             qmp.key("ctrl", "alt", "delete")

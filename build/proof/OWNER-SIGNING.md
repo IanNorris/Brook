@@ -1,33 +1,33 @@
-# Dell input diagnostics d2ea6990: owner signing (supersedes 918adde1, 10 Dec)
+# Dell input diagnostics d2cebb48: owner signing (visit 2, supersedes the skip arm, 10 Dec)
 
-Do not sign 918adde1: its diagnostics are inert under the installed loader. Sign the d2ea6990 kit.
-It signs two diagnostic arms for the **inactive slot B** only. A (13c8efe2), Recovery, the EFI and
-the installed root are untouched. Installation is the rescue-stick session in
-`build/proof/OWNER-RESCUE-SESSION.md`, which also adds the bridge `[operators]` stanza. KVM rehearsal
-with a disposable key: `build/proof/dell-diag-rehearsal.log`.
+One arm only: `normal`, profile `dell-diagnostic`, for the **inactive slot B**. A (13c8efe2),
+Recovery, the EFI and the installed root are untouched. The d2ea6990 kit (below the fold in git
+history) is superseded: its skip arm is dropped and its normal arm already ran as trial 1001.
+Installation is visit 2 of `build/proof/OWNER-RESCUE-SESSION.md` (trial-id 1002; `[operators]` is
+already present). KVM rehearsal with a disposable key: `dell-diag-rehearsal-d2cebb48.log`.
 
-- Set `build/unsigned-dell-input-diagnostics-d2ea6990`, with SHA256SUMS digest
-  `36926a2264879b7944c26eef206884eac242c5c2decd39ed662cc2b498e6d607`.
-  - Kernel `2eff9ebf…`, 6,790,672 bytes (8 MiB limit).
-  - Raw INITRDs: normal `9d56885d…` (profile `dell-diagnostic`) and skip `efb6b552…` (profile
-    `dell-xhci-skip`). Both carry the matched full xHCI as `DRIVERS/XHCIDIAG.MOD`.
-- Kit `build/dell-diag-kit-d2ea6990-production`, with SHA256SUMS digest
-  `67c3651996b5a183a7efe37d843f0fbfde294ef360d748127ab269ce518b2153`. Bound inventory is
+- Set `build/unsigned-dell-input-diagnostics-d2cebb48`, SHA256SUMS digest
+  `a58011c6d656bca78923c0b9dc52c69f58c08f0f5e859d985ed6699d16d42e5a`.
+  - Kernel from d2cebb483 (constinit globals; `.init_array` absent, checked by the build):
+    `d7ade81de232644f7543e281eca23945cc34d6cd6de5c33166738642f49b74dd`, 6,982,592 bytes (8 MiB limit).
+  - Raw INITRD `326f341b0a49dbedb0ac6c48ff3ba23d5775de98cdb1db0d7d551cadd72eef60`: the reference
+    INITRD plus exactly `DRIVERS/XHCIDIAG.MOD` (matched full xHCI `5bf6bffb…`) and `ETC/USB-HOTPLUG`
+    (`1\n`, starts the xHCI hot-plug worker). Builder fec8481c.
+- Kit `build/dell-diag-kit-d2cebb48-production`, SHA256SUMS digest
+  `2da5269d6692098d6aadf7453628441c748c9e1b74b3d5b241abae5bb1e81b11`. Bound inventory is
   `f5a5f869…` (the Dell's installed `BROOK/INSTALL.INV`).
-- Four Ed25519 messages, in two phases:
+- Two Ed25519 messages, in two phases:
 
 | # | Message | SHA-256 |
 |---|---|---|
-| 1 | `normal/INITRD.signing-message` (capsule) | `7b8492346d39273025d61d8a9085d54d243bac6a2faf22ea8cdd4197120f1e7d` |
-| 2 | `skip/INITRD.signing-message` (capsule) | `e0849388448ef794d965dbf7b55877682f58a04203efa52e624e17211d115412` |
-| 3 | `normal/B.signing-message` (normal-role PAIR for SLOTS/B) | known after 1 |
-| 4 | `skip/B.signing-message` | known after 2 |
+| 1 | `normal/INITRD.signing-message` (capsule) | `f4526b6b7f617034eca69dd183b8bbbbc328f62ea801509ba5dcb6b56b7d38b1` |
+| 2 | `normal/B.signing-message` (normal-role PAIR for SLOTS/B) | known after 1 |
 
 ```bash
 set -euo pipefail
 : "${owner_release_private_key:?Set the owner-host Ed25519 PEM path in this shell}"
 lane=/data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec
-kit=$lane/build/dell-diag-kit-d2ea6990-production
+kit=$lane/build/dell-diag-kit-d2cebb48-production
 tool=$lane/build/proof/kit/dell-diag-kit.py
 pub=/data/Programming/Brook/shared/dell/generic-release-key.pub.raw
 py=/nix/store/g19swvgw86vv3i7irrqgxxxmg8d21i5x-python3-3.13.12-env/bin/python3
@@ -36,31 +36,28 @@ export PYTHONDONTWRITEBYTECODE=1 BROOK_IMAGE_LZ4_LIBRARY=/nix/store/fy28r1ynjk65
 sigs=$(mktemp -d)
 (cd "$kit" && sha256sum -c --quiet SHA256SUMS)
 printf '%s  %s\n' bb2ee4c09953e667ad1581bd7bf9aa7617855c84f8874a17d55c1c9964937795 "$pub" | sha256sum -c -
-printf '%s  %s\n' 7b8492346d39273025d61d8a9085d54d243bac6a2faf22ea8cdd4197120f1e7d "$kit/normal/INITRD.signing-message" \
-                  e0849388448ef794d965dbf7b55877682f58a04203efa52e624e17211d115412 "$kit/skip/INITRD.signing-message" | sha256sum -c -
-# Phase 1: the two capsules
-for arm in normal skip; do
-  "$openssl" pkeyutl -sign -rawin -inkey "$owner_release_private_key" \
-    -in "$kit/$arm/INITRD.signing-message" -out "$sigs/$arm-INITRD.sig"
-  test "$(wc -c < "$sigs/$arm-INITRD.sig")" -eq 64
-done
+printf '%s  %s\n' f4526b6b7f617034eca69dd183b8bbbbc328f62ea801509ba5dcb6b56b7d38b1 "$kit/normal/INITRD.signing-message" | sha256sum -c -
+# Phase 1: the capsule
+"$openssl" pkeyutl -sign -rawin -inkey "$owner_release_private_key" \
+  -in "$kit/normal/INITRD.signing-message" -out "$sigs/normal-INITRD.sig"
+test "$(wc -c < "$sigs/normal-INITRD.sig")" -eq 64
 "$py" -B "$tool" pairs "$kit" --public-key "$pub" --signatures "$sigs"
-# Phase 2: the two slot B pair manifests
-for arm in normal skip; do
-  "$openssl" pkeyutl -sign -rawin -inkey "$owner_release_private_key" \
-    -in "$kit/$arm/B.signing-message" -out "$sigs/$arm-B.sig"
-  test "$(wc -c < "$sigs/$arm-B.sig")" -eq 64
-done
+# Phase 2: the slot B pair manifest
+"$openssl" pkeyutl -sign -rawin -inkey "$owner_release_private_key" \
+  -in "$kit/normal/B.signing-message" -out "$sigs/normal-B.sig"
+test "$(wc -c < "$sigs/normal-B.sig")" -eq 64
 "$py" -B "$tool" finalize "$kit" --public-key "$pub" --signatures "$sigs"
 cat "$kit/MEDIA.json"
 ```
 
-- `pairs` checks each capsule signature against the production pin, and that the signed capsule
-  expands to the planned raw INITRD. Only then does it write the pair messages.
-- `finalize` checks the pair signatures, payloads, inventory binding and INITRD profile. It then
-  writes `<arm>/SLOTS-B/{KERNEL.ELF,INITRD.IMG,PAIR.SIG}` and `MEDIA.json`.
-- Neither step reads a private key. Hand `MEDIA.json` and the `SLOTS-B` directories to the rescue
-  session.
+- `pairs` checks the capsule signature against the production pin, and that the signed capsule
+  expands to the planned raw INITRD. Only then does it write the pair message.
+- `finalize` checks the pair signature, payloads, inventory binding and INITRD profile. It then
+  writes `normal/SLOTS-B/{KERNEL.ELF,INITRD.IMG,PAIR.SIG}` and `MEDIA.json`.
+- Neither step reads a private key. Hand `MEDIA.json` and `normal/SLOTS-B` to the rescue session.
+
+The d2ea6990 instructions (two arms, kit `build/dell-diag-kit-d2ea6990-production`) are in git
+history at ca5ba068b; do not sign its skip arm.
 
 # Owner signing: unified Dell candidate (claude/dell-unified-9dec, Option A)
 
