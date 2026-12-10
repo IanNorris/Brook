@@ -30,9 +30,8 @@ PAIRING INTEGRATION POINTS (owned by the pairing work packages, default off):
                              BROOK_RTX_PAIRING_RUNTIME, passes its SHA-256 as
                              BROOK_RTX_PAIRING_WORKER_SHA256 and installs it at
                              /boot/BRKPAIR.ELF in the INITRD.
-  --pairing-receiver         rebuild HWRTXUP/HWBULK/HWBULKZ with the suite-2
-                             receiver. Requires build_rtx_smoke_files.build_helpers
-                             to accept pairing_receiver=True (the pairing branch adds it).
+  --pairing-receiver         rebuild HWRTXUP/HWBULK/HWBULKZ for live suite-2
+                             enrollment in a keyless pairing build.
   --kernel-option NAME=VALUE extra -D for pairing kernel options, e.g.
                              BROOK_RTX_PAIRING_QEMU_PANEL=ON (QEMU only). Each
                              NAME must already be declared in src/kernel/CMakeLists.txt.
@@ -124,7 +123,10 @@ BASE_KERNEL_OPTIONS = {
 # 6 Dec inert fixture assembly.
 KEYLESS_BLOCKED = {"BRKPAIR.ELF", "HWRTXUP.ELF", "HWBULK.ELF", "HWBULKZ.ELF", "HWSTATUS.ELF",
                    "USBSTAGE.PYZ", "USBSTAGE.RC", "BRIDGE-V3-OPERATORS", "RTX-UPDATE-SIGNER",
-                   "BOOT-STICK-UPDATE", "HARDWARE-FRAMEZ-HEAD", "RTX-INERT-FIXTURE"}
+                   "BOOT-STICK-UPDATE", "HARDWARE-FRAMEZ-HEAD", "RTX-INERT-FIXTURE", "PAIRED-HARDWARE-HELPERS"}
+PAIRED_HELPERS = {"BOOT/HWRTXUP.ELF", "BOOT/HWBULK.ELF", "BOOT/HWBULKZ.ELF"}
+PAIRED_MARKERS = {"ETC/RTX-UPDATE-SIGNER", "ETC/BOOT-STICK-UPDATE",
+                  "ETC/HARDWARE-FRAMEZ-HEAD", "ETC/PAIRED-HARDWARE-HELPERS"}
 HWSTATUS_LINE = b"run --service --once --console /boot/HWSTATUS.ELF\n"
 SHADERS = [  # (args, source, output) from build-matched-fixture.sh
     ([], "composite.comp", "composite.spv"),
@@ -207,6 +209,8 @@ def config_from_args(args):
         extra["BROOK_RTX_PAIRING_QEMU_PANEL"] = "ON"
     if args.pairing_build and args.pairing_worker:
         raise SystemExit("use --pairing-build or --pairing-worker, not both")
+    if args.pairing_receiver and (policy != "empty" or not (args.pairing_build or args.pairing_worker)):
+        raise SystemExit("paired helpers require a keyless pairing runtime")
     worker = str(Path(args.pairing_worker).resolve(strict=True)) if args.pairing_worker else None
     variant = args.variant or "-".join(filter(None, [
         "pairing" if (worker or args.pairing_build) else "prepairing",
@@ -745,17 +749,11 @@ def phase_assemble(config, out_root):
             fat_write(image, entry[3:], data)
         helpers = {}
         if config["pairing_receiver"]:
-            # PAIRING INTEGRATION POINT: suite-2 receiver helpers.
-            import inspect
-            if "pairing_receiver" not in inspect.signature(build_rtx_smoke_files.build_helpers).parameters:
-                raise SystemExit("PAIRING INTEGRATION POINT: build_rtx_smoke_files.build_helpers has no "
-                                 "pairing_receiver parameter on this head; merge the pairing branch first")
-            policy_file = p["proof"] / "approved-bcfaa4fe-public-policy"
             signer = read_member(template, "::/ETC/rtx-update-signer").decode().strip()
             helper_root = temp / "helpers"
             helper_root.mkdir()
             os.environ.update(env())
-            helpers = build_rtx_smoke_files.build_helpers(helper_root, image, policy_file, signer,
+            helpers = build_rtx_smoke_files.build_helpers(helper_root, image, None, signer,
                                                           usb_profiles=True, pairing_receiver=True)
         elif not keyless:
             helpers = {name: sha256(read_member(image, f"::/BOOT/{name}")).hexdigest() for name in base["helpers"]}
@@ -764,7 +762,14 @@ def phase_assemble(config, out_root):
             if not entry.endswith("/"):
                 inventory[entry[3:].upper()] = sha256(read_member(image, entry)).hexdigest()
         if keyless:
-            assert not any(blocked_member(e) for e in fat_entries(image))
+            permitted = set()
+            if config["pairing_worker"]:
+                permitted.add("BOOT/BRKPAIR.ELF")
+                assert read_member(image, "::/BOOT/BRKPAIR.ELF") == Path(config["pairing_worker"]).read_bytes()
+            if config["pairing_receiver"]:
+                permitted |= PAIRED_HELPERS | PAIRED_MARKERS
+                assert PAIRED_HELPERS | PAIRED_MARKERS <= set(inventory)
+            assert not any(blocked_member(e) and e[3:].upper() not in permitted for e in fat_entries(image))
             require_keyless_image(image)
         else:
             assert read_member(image, "::/ETC/bridge-v3-operators") == policy
@@ -920,7 +925,16 @@ def phase_readback(config, candidate):
     policy_digest = manifest["bridge_v3"]["policy_sha256"]
     if state["config"]["policy"] == "empty":
         assert policy_digest is None and "ETC/BRIDGE-V3-OPERATORS" not in after
-        assert not any(k.startswith("BOOT/HW") for k in after)
+        expected_helpers = PAIRED_HELPERS if state["config"]["pairing_receiver"] else set()
+        assert {k for k in after if k.startswith("BOOT/HW")} == expected_helpers
+        if expected_helpers:
+            assert PAIRED_MARKERS <= set(after)
+            for marker in PAIRED_MARKERS - {"ETC/RTX-UPDATE-SIGNER"}:
+                assert after[marker] == b"1\n"
+            assert after["ETC/RTX-UPDATE-SIGNER"] == read_member(ARCHIVE / "INITRD.IMG", "::/ETC/rtx-update-signer")
+            assert {f"BOOT/{name}" for name in manifest["helpers"]} == expected_helpers
+            for name, digest in manifest["helpers"].items():
+                assert sha256(after[f"BOOT/{name}"]).hexdigest() == digest
         assert b"HWSTATUS" not in after["BOOT/INIT.RC"]
     else:
         confirmed_policy = sp.check_output(["mtype", "-i", CONFIRMED / "INITRD.IMG", "::/ETC/bridge-v3-operators"])

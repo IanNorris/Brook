@@ -310,6 +310,9 @@ static int receive(const char* boot, const char* tx, int loader) {
     if (BridgeV3PosixRead(&transport, command, 8, deadline) || memcmp(command, loader ? "STAGEEFI" : "ACTIVATE", 8) ||
         BridgeV3PosixRequireEnd(&transport, deadline)) { result = 22; goto done; }
 
+    // An already authorized, signed activation finishes its guarded write
+    // and readback even if the network authorization is withdrawn hereafter.
+    if(!BridgeV3PosixDispatch(&transport)) { result=22; goto done; }
     if (arm(BROOK_BOOT_STICK_RW)) {
         gate_status(&status);
         fprintf(stderr, "HWRTXUP_GATE_REFUSED code=%d errno=%d\n", status.last_refusal, errno);
@@ -615,6 +618,10 @@ int main(int argc, char** argv) {
         fputs("usage: HWRTXUP.ELF --status | --catalog COMMAND | --list [PATH] | --read PATH | --confirm | --feature-stage RECORD | --glass-keep SIGNED_RECORD | BOOT_ID32 TRANSACTION_ID32 [--store|--loader]\n", stderr);
         return 2;
     }
+#ifdef BROOK_BRIDGE_V3_PAIRED_HELPER
+    if(store)return 3;
+#endif
+    if(!BridgeV3PosixPrepare(&transport,BrookBridgeV3Update,STICK_OPERATION,argv[1],argv[2]))return 10;
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0) return 4;
     close(lock);
@@ -625,8 +632,7 @@ int main(int argc, char** argv) {
         bind(listener, (struct sockaddr*)&address, sizeof(address)) || listen(listener, 1)) goto out;
     puts("HWUPDATE_LISTENING port=1235 boot_stick=1");
     fflush(stdout);
-    struct pollfd wait = {listener, POLLIN, 0};
-    if (poll(&wait, 1, 60000) <= 0) { result = 6; goto out; }
+    if (BridgeV3PosixWaitListener(&transport,listener) <= 0) { result = 6; goto out; }
     client = accept(listener, NULL, NULL);
     if (client < 0) { result = 7; goto out; }
     if (BridgeV3PosixAccept(&transport, client, BrookBridgeV3Update, 1u << STICK_OPERATION, argv[1], argv[2])) {

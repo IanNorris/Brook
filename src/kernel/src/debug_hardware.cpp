@@ -548,15 +548,24 @@ void DesktopCaps(Reply& r){
         return available;
     };
     const bool bulkEnabled = present("/etc/hardware-bulk");
-    const bool bulk = bulkEnabled && present("/boot/HWBULK.ELF");
-    const bool rtxReceiver = present("/etc/rtx-update-signer");
-    const bool maintenance = bulkEnabled && present("/etc/hardware-maintenance");
+    const bool pairedImage = present("/etc/paired-hardware-helpers");
+    bool pairedHelpers = false;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    pairedHelpers = pairedImage && DebugChannelReplyAuthenticated() &&
+        DebugBridgeV3ReplySuite()==2 && DebugBridgeV3PairedPolicyActive();
+#endif
+    const bool ordinaryHelpers = !pairedImage;
+    const bool pairedDesktop = pairedHelpers && present("/boot/HWBULKZ.ELF");
+    const bool bulk = bulkEnabled && ((ordinaryHelpers && present("/boot/HWBULK.ELF")) || pairedDesktop);
+    const bool rtxReceiver = (ordinaryHelpers || pairedHelpers) && present("/etc/rtx-update-signer");
+    const bool maintenance = ordinaryHelpers && bulkEnabled && present("/etc/hardware-maintenance");
     const bool profileReceiver = present("/etc/usb-profile-plan.pub");
     // The RTX build installs a USB profile uploader at the uncompressed path.
     // Its independent desktop receiver is enabled by the RTX signer marker.
-    const bool frame = bulk && maintenance && !rtxReceiver && !profileReceiver;
+    const bool frame = pairedDesktop || (bulk && maintenance && !rtxReceiver && !profileReceiver);
     const bool framez = (rtxReceiver || maintenance) && present("/boot/HWBULKZ.ELF");
     r.text(",\"completed_frame_copy_api\":1,\"bulk_helper_api\":");r.number(bulk?1:0);
+    if (pairedDesktop) r.text(",\"paired_helper_api\":1");
     r.text(",\"frame_helper_actions\":[");
     if (frame) r.text("\"frame\"");
     if (framez) r.text(frame ? ",\"framez\"" : "\"framez\"");

@@ -33,6 +33,8 @@
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 #include "rtx_pairing_worker_syscall.h"
 #include "../../shared/brook_debug_pairing_ui.h"
+#include "../../shared/brook_paired_helper.h"
+#include "debug_bridge_v3.h"
 #endif
 #include "../../shared/brook_glass_body.h"
 #include "../../shared/shutdown_inhibit_abi.h"
@@ -683,6 +685,7 @@ void SyscallTableInit()
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     g_syscallTable[BROOK_SYS_DEBUG_PAIRING_WORKER] = sys_brook_rtx_pairing_worker;
     g_syscallTable[BROOK_SYS_DEBUG_PAIRING_UI] = sys_brook_debug_pairing_ui;
+    g_syscallTable[BROOK_SYS_PAIRED_HELPER] = brook::DebugBridgeV3PairedHelper;
 #endif
     g_syscallTable[BROOK_SYS_DEBUG_FRAME] = sys_brook_debug_frame;
     g_syscallTable[BROOK_SYS_DESKTOP_OVERLAY] = sys_brook_desktop_overlay;

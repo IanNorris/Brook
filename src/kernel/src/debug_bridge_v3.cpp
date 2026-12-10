@@ -17,6 +17,9 @@
 #include "update/payload.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "spinlock.h"
+#include "debug_jobs.h"
+#include "syscall_internal.h"
+#include "user_copy.h"
 #include "usb_system.h"
 #include "update/debug_pairing_state.h"
 #endif
@@ -73,15 +76,15 @@ uint64_t CheckedPairingVolume()
     return pairingBootReady ? UsbSystemPairingCheckedVolume() : 0;
 }
 
-struct PairedCommand {
-    uint64_t generation = 0;
-    uint64_t volume = 0;
+static Process* pairedDispatchOwner;
+static DebugPairedGrant pairedDispatch;
+
+struct PairedCommand : DebugPairedGrant {
     bool dispatched = false;
 
     bool CurrentLocked(uint64_t checked) const
     {
-        return generation && generation == pairedGeneration && pairedOperatorCount &&
-            volume && volume == pairedVolume && volume == checked;
+        return DebugPairedGrant::Current(pairedGeneration,pairedVolume,checked,pairedOperatorCount!=0);
     }
 
     bool Current() const
@@ -324,14 +327,19 @@ bool PairedRefusal(const char* reason)
 }
 
 bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3ClientBytes],
-                        BrookBridgeV3ClientHello& request, PairedCommand& grant, uint64_t deadline)
+                        BrookBridgeV3ClientHello& request, PairedCommand& grant, uint64_t deadline,
+                        const BrookPairedHelperRequest* receiver=nullptr,
+                        const DebugPairedGrant* expected=nullptr)
 {
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     return false;
 #endif
-    if (!BrookBridgeV3DecodePairedClient(&request, client) ||
-        request.protocol != BrookBridgeV3Command)
+    if (!BrookBridgeV3DecodePairedClient(&request, client))
         return PairedRefusal("decode");
+    if(receiver) {
+        if(!expected || !BrookPairedHelperIdentity(*receiver,*expected,request))
+            return PairedRefusal("receiver_identity");
+    } else if(request.protocol!=BrookBridgeV3Command) return PairedRefusal("protocol");
     if (!pairingBootReady) return PairedRefusal("boot_not_ready");
     if (!UsbSystemPairingBackingAvailable()) return PairedRefusal("backing");
     uint8_t key[32]{};
@@ -350,10 +358,13 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
             memcpy(deviceSeed.bytes,pairedDeviceSeed,sizeof(deviceSeed.bytes));
             grant.generation=pairedGeneration;
             grant.volume=pairedVolume;
+            memcpy(grant.operatorId,request.operator_id,sizeof(grant.operatorId));
             break;
         }
     }
     if (!grant.generation) return PairedRefusal(refusal);
+    if(expected && (grant.generation!=expected->generation || grant.volume!=expected->volume))
+        return PairedRefusal("receiver_generation");
     EphemeralKey privateKey;
     BrookBridgeV3ServerHello challenge{};
     if (!StrongRandomBytes(privateKey.bytes,sizeof(privateKey.bytes)) ||
@@ -486,6 +497,78 @@ bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out)
     return true;
 }
 
+void DebugBridgeV3HelperDrained()
+{
+    PairedPolicyGuard lock;
+    --pairedCommands;
+}
+
+bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out)
+{
+    const auto* self=ProcessCurrent();
+    if(!self || __atomic_load_n(&pairedDispatchOwner,__ATOMIC_ACQUIRE)!=self)return false;
+    out=pairedDispatch;
+    return true;
+}
+
+int64_t DebugBridgeV3PairedHelper(uint64_t operation,uint64_t descriptor,uint64_t argument,
+                                 uint64_t length,uint64_t output,uint64_t outputLength)
+{
+    auto* process=ProcessCurrent();
+    if(!process || !argument || length!=sizeof(BrookPairedHelperRequest) ||
+       operation>BROOK_PAIRED_HELPER_DISPATCH)return -22;
+    KernelOperationGuard held(process);
+    BrookPairedHelperRequest receiver{};
+    if(!CopyFromUser(&receiver,argument,sizeof(receiver)))return -14;
+    if(Nonzero(receiver.reserved,sizeof(receiver.reserved)) ||
+       !BrookUpdateEqual(receiver.boot,bootId,sizeof(bootId)))return -13;
+    DebugPairedGrant expected;
+    if(!DebugJobPairedReceiver(*process,receiver,expected,uint32_t(operation),false))return -13;
+    PairedCommand current;
+    static_cast<DebugPairedGrant&>(current)=expected;
+    if(!current.Current())return -13;
+    if(operation!=BROOK_PAIRED_HELPER_AUTHENTICATE) {
+        if(descriptor || output || outputLength)return -22;
+        if(operation==BROOK_PAIRED_HELPER_CHECK)return 0;
+        if(operation==BROOK_PAIRED_HELPER_DISPATCH) {
+            if(!BrookPairedHelperCanDispatch(receiver) || !current.Dispatch())return -13;
+            if(!DebugJobPairedReceiver(*process,receiver,expected,uint32_t(operation),true))return -13;
+            // The job owns the drain vote until the receiver has finished
+            // its committed mutation and taken down its socket.
+            current.dispatched=false;
+            return 0;
+        }
+        return DebugJobPairedReceiver(*process,receiver,expected,uint32_t(operation),true)?0:-13;
+    }
+    if(descriptor>0x7fffffff || !output || outputLength!=sizeof(BrookPairedHelperStreams))return -22;
+    FdRef fd(process,static_cast<int>(descriptor));
+    if(!fd || fd->type!=FdType::Socket || !fd->handle)return -9;
+    const int socket=static_cast<int>(reinterpret_cast<uintptr_t>(fd->handle))-1;
+    uint16_t port=0;
+    SockGetLocal(socket,nullptr,&port);
+    if(ntohs(port)!=1233u+receiver.protocol)return -13;
+    const uint64_t deadline=ApicTickCount()+4000;
+    uint8_t client[BrookBridgeV3ClientBytes];
+    Session session(socket);
+    BrookBridgeV3ClientHello request{};
+    if(!ReadExact(socket,client,sizeof(client),deadline) ||
+       !AuthenticatePaired(session,client,request,current,deadline,&receiver,&expected) ||
+       !current.Current() ||
+       !DebugJobPairedReceiver(*process,receiver,expected,BROOK_PAIRED_HELPER_AUTHENTICATE,true))
+        return -13;
+    BrookPairedHelperStreams streams{};
+    const auto exportStream=[](BrookPairedHelperStream& to,const BrookBridgeV3Stream& from) {
+        memcpy(to.key,from.key,sizeof(to.key));
+        memcpy(to.nonce_prefix,from.nonce_prefix,sizeof(to.nonce_prefix));
+        memcpy(to.transcript,from.transcript,sizeof(to.transcript));
+    };
+    exportStream(streams.incoming,session.incoming);
+    exportStream(streams.outgoing,session.outgoing);
+    const bool copied=CopyToUser(output,&streams,sizeof(streams));
+    crypto_wipe(&streams,sizeof(streams));
+    return copied?0:-14;
+}
+
 bool DebugBridgeV3PairedPolicyActive()
 {
     PairedPolicyGuard lock;
@@ -565,6 +648,12 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
     if (paired) suite=BrookBridgeV3DeviceIdentitySuite;
 #endif
     __atomic_store_n(&replySuite,suite,__ATOMIC_RELEASE);
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(paired && !readOnly) {
+        pairedDispatch=grant;
+        __atomic_store_n(&pairedDispatchOwner,ProcessCurrent(),__ATOMIC_RELEASE);
+    }
+#endif
     const char* body=command+1;
     while(*body>='0' && *body<='9')++body;
     if(readOnly && DebugRoClassify(body+1)==DebugRoKind::Denied) {
@@ -583,6 +672,12 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
         DebugHandleCommand(command,length);
         if(presence)DebugPresenceRequestEnd();
     }
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(paired && !readOnly) {
+        __atomic_store_n(&pairedDispatchOwner,nullptr,__ATOMIC_RELEASE);
+        pairedDispatch={};
+    }
+#endif
     __atomic_store_n(&replySuite,unsigned(BrookBridgeV3OperatorSuite),__ATOMIC_RELEASE);
     DebugChannelClearReplyWriter();
     if(session.Flush())session.Send(BrookBridgeV3End,0,session.replyDeadline);

@@ -195,6 +195,9 @@ static int serve(int client,int directory,const char* key,const char* boot,const
        BridgeV3PosixRequireEnd(&transport,deadline_ms))goto done;
 #endif
     if(message(client,"{\"state\":\"ready\",\"bulk_api\":1}\n")){result=11;goto done;}
+#ifdef BROOK_BRIDGE_V3
+    if(!BridgeV3PosixActive(&transport)){result=10;goto done;}
+#endif
     uint8_t hash[32],meta[40];uint64_t bytes=0;struct BrookDebugFrameInfo info={0};
     if(!strcmp(action,"disk")){
         struct BrookAhciExportInfo disk={0};
@@ -255,7 +258,8 @@ static int serve(int client,int directory,const char* key,const char* boot,const
         if(message(client,"{\"state\":\"staged\",\"published\":false}\n")){result=18;goto done;}
         uint8_t commit[8];if(io_bytes(client,commit,8,0,1)||memcmp(commit,"FINALIZE",8)){result=19;goto done;}
 #ifdef BROOK_BRIDGE_V3
-        if(BridgeV3PosixRequireEnd(&transport,deadline_ms)){result=19;goto done;}
+        if(BridgeV3PosixRequireEnd(&transport,deadline_ms) ||
+           !BridgeV3PosixDispatch(&transport)){result=19;goto done;}
 #endif
         /* Atomic no-replace publication; another transaction can never
          * replace an existing completed artifact, even under a race. */
@@ -414,6 +418,13 @@ int main(int argc,char** argv){
     if(keyfd>=0)close(keyfd);
     if(!good||!valid_id(key))return 3;
 #endif
+#ifdef BROOK_BRIDGE_V3
+    static const char* operations[]={"put","get","getz","frame","framez","disk"};
+    unsigned operation=0;
+    for(unsigned i=0;i<sizeof(operations)/sizeof(operations[0]);i++)
+        if(!strcmp(argv[3],operations[i]))operation=i+1;
+    if(!operation || !BridgeV3PosixPrepare(&transport,BrookBridgeV3Bulk,operation,argv[1],argv[2]))return 10;
+#endif
     int directory=directory_open(root);if(directory<0)return 4;
     int listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0),client=-1,result=5;
     if(listener<0)goto done;
@@ -421,14 +432,14 @@ int main(int argc,char** argv){
     struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons((uint16_t)port),.sin_addr={.s_addr=htonl(INADDR_ANY)}};
     if(bind(listener,(void*)&address,sizeof(address))||listen(listener,1))goto done;
     puts("HWBULK_LISTENING bulk_api=1");fflush(stdout);
+#ifdef BROOK_BRIDGE_V3
+    if(BridgeV3PosixWaitListener(&transport,listener)<=0){result=6;goto done;}
+#else
     struct pollfd wait={listener,POLLIN,0};if(poll(&wait,1,60000)<=0){result=6;goto done;}
+#endif
     client=accept(listener,NULL,NULL);if(client<0){result=7;goto done;}
 #ifdef BROOK_BRIDGE_V3
-    static const char* operations[]={"put","get","getz","frame","framez","disk"};
-    unsigned operation=0;
-    for(unsigned i=0;i<sizeof(operations)/sizeof(operations[0]);i++)
-        if(!strcmp(argv[3],operations[i]))operation=i+1;
-    if(!operation || BridgeV3PosixAccept(&transport,client,BrookBridgeV3Bulk,1u<<operation,argv[1],argv[2])) {
+    if(BridgeV3PosixAccept(&transport,client,BrookBridgeV3Bulk,1u<<operation,argv[1],argv[2])) {
         fputs("HWBULK_AUTH_REFUSED version=3\n",stderr);result=10;goto done;
     }
 #endif

@@ -1,4 +1,5 @@
 #include "debug_jobs.h"
+#include "debug_bridge_v3.h"
 #include "apic.h"
 #include "debug_epoch.h"
 #include "debug_job_wire.h"
@@ -36,6 +37,10 @@ struct Job {
     uint32_t tasks,groupTasks;
     Output output[2];
     const char* error;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    DebugPairedGrant pairedGrant;
+    PairedHelperLifecycle receiver;
+#endif
 };
 Job jobs[MaxJobs]{};
 KMutex lock{};bool launchInhibited=false;
@@ -207,6 +212,9 @@ void Worker(void* argument) {
     }
     // Publish the terminal state after the worker's final use of the job.
     Guard guard;
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(job.receiver.Dispatched())DebugBridgeV3HelperDrained();
+#endif
     job.state=State::Complete;
 }
 } // namespace
@@ -215,6 +223,47 @@ void DebugJobsSweepUploads() {
     Guard guard;
     SweepUploads(ApicTickCount());
 }
+
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& receiver,
+                            DebugPairedGrant& grant,uint32_t phase,bool transition)
+{
+    if(process.euid || process.userNamespace || !process.debugJobId || process.debugJobId>MaxJobs ||
+       !BrookPairedHelperSupported(receiver))
+        return false;
+    Guard guard;
+    auto& job=jobs[process.debugJobId-1];
+    if(!job.pairedGrant.generation || job.state!=State::Running ||
+       job.incarnation!=process.incarnation || job.pid!=process.pid)
+        return false;
+    DebugJobRequest launch{};
+    if(!DebugJobDecode(job.request,job.size,&launch) || launch.argc<3 ||
+       strcmp(process.exePath,launch.argv[0]) || !Id(launch.argv[1]) || !Id(launch.argv[2]) ||
+       strcmp(job.id,launch.argv[2]))
+        return false;
+    for(unsigned i=0;i<16;++i) {
+        const auto decode=[i](const char* text){return uint8_t((Hex(text[2*i])<<4)|Hex(text[2*i+1]));};
+        if(decode(launch.argv[1])!=receiver.boot[i] || decode(job.id)!=receiver.transaction[i])
+            return false;
+    }
+    if(receiver.protocol==BrookBridgeV3Update) {
+        if(strcmp(launch.argv[0],"/boot/HWRTXUP.ELF") || receiver.operation!=3 ||
+           (launch.argc!=3 && (launch.argc!=4 || strcmp(launch.argv[3],"--loader"))))
+            return false;
+    } else if(receiver.protocol==BrookBridgeV3Bulk) {
+        static constexpr const char* actions[]={"put","get","getz","frame","framez"};
+        const bool profile=!strcmp(launch.argv[0],"/boot/HWBULK.ELF");
+        if((!profile && strcmp(launch.argv[0],"/boot/HWBULKZ.ELF")) ||
+           launch.argc<4 || launch.argc>5 || !receiver.operation ||
+           receiver.operation>sizeof(actions)/sizeof(actions[0]) ||
+           (profile && receiver.operation!=1) || strcmp(launch.argv[3],actions[receiver.operation-1]))
+            return false;
+    } else return false;
+    if(!job.receiver.Apply(phase,transition))return false;
+    grant=job.pairedGrant;
+    return true;
+}
+#endif
 
 void DebugJobsSetLaunchInhibited(bool inhibited) {Guard guard;launchInhibited=inhibited;}
 bool DebugJobsActive() {
@@ -320,6 +369,9 @@ bool DebugJobHandleCommand(const char* command) {
         if(!out || !err) {kfree(out);kfree(err);Error("Output allocation failed");return true;}
         auto* worker=KernelThreadCreate("debug_job",Worker,job);
         if(!worker) {kfree(out);kfree(err);Error("Worker allocation failed");return true;}
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        (void)DebugBridgeV3CopyJobGrant(job->pairedGrant);
+#endif
         job->output[0].bytes=out;job->output[1].bytes=err;job->state=State::Queued;
         SchedulerAddProcess(worker);Status(*job);return true;
     }

@@ -2,6 +2,9 @@
 
 #include <stdint.h>
 #include "../../shared/brook_debug_pairing_ui.h"
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#include "debug_paired_helper_policy.h"
+#endif
 
 namespace brook {
 
@@ -20,6 +23,11 @@ const char* DebugBridgeV3InitrdSha256();
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 namespace debug_pairing { struct StoreState; }
+
+bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out);
+void DebugBridgeV3HelperDrained();
+int64_t DebugBridgeV3PairedHelper(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+
 bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16]);
 
 // Paired Command authority is boot-scoped: it belongs to this boot ID and the

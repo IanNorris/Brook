@@ -185,7 +185,7 @@ def stick_set(kernel, initrd, payload_id):
     return raw + struct.pack('<I', zlib.crc32(raw))
 
 
-def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=False):
+def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=False, pairing_receiver=False):
     """Static musl helpers with the v3 policy digest; the signer public key."""
     vendor = ROOT / 'src/third_party/monocypher'
     objects = []
@@ -193,14 +193,21 @@ def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=F
         obj = build_root / ('helper-' + source.stem + '.o')
         run([os.environ['MUSL_CC'], '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I', vendor, '-c', source, '-o', obj])
         objects.append(obj)
-    flags = ['-static', '-O2', '-Wall', '-Wextra', '-Werror', '-DBROOK_BRIDGE_V3',
-             f'-DBROOK_BRIDGE_V3_POLICY_SHA256="{sha(policy_file)}"', '-I', vendor]
-    run(['mcopy', '-o', '-i', initrd, policy_file, '::/ETC/bridge-v3-operators'])
+    flags = ['-static', '-O2', '-Wall', '-Wextra', '-Werror', '-DBROOK_BRIDGE_V3', '-I', vendor]
+    if pairing_receiver:
+        if policy_file is not None:
+            raise SystemExit('paired helpers require a keyless image')
+        flags.append('-DBROOK_BRIDGE_V3_PAIRED_HELPER=1')
+    else:
+        flags.append(f'-DBROOK_BRIDGE_V3_POLICY_SHA256="{sha(policy_file)}"')
+        run(['mcopy', '-o', '-i', initrd, policy_file, '::/ETC/bridge-v3-operators'])
     signer = build_root / 'rtx-update-signer'
     signer.write_text(signer_hex + '\n')
     run(['mcopy', '-o', '-i', initrd, signer, '::/ETC/rtx-update-signer'])
     digests = {}
     helpers = dict(HELPERS)
+    if pairing_receiver:
+        del helpers['HWSTATUS.ELF']   # No autonomous boot listener for paired helpers.
     if usb_profiles:
         helpers['HWBULK.ELF'] = 'tools/hardware_bulk.c'
     # HWBULKZ.ELF: the general bulk helper (get/put/frame + zlib), so hw_transfer frame/framez
@@ -220,6 +227,9 @@ def build_helpers(build_root, initrd, policy_file, signer_hex, *, usb_profiles=F
         digests[name] = sha(binary)
     # Advertise the capability only for a set shipping the matched receiver.
     fat_write(initrd, 'ETC/hardware-framez-head', b'1\n')
+    if pairing_receiver:
+        fat_write(initrd, 'ETC/paired-hardware-helpers', b'1\n')
+        fat_write(initrd, 'ETC/boot-stick-update', b'1\n')
     return digests
 
 
