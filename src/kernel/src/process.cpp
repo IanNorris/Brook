@@ -1042,7 +1042,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
                    RegisterInitialRange(proc,stackVirtBase+guardPages*4096,stackVirtTop,3,MappingKind::Stack);
     static_assert(EXEC_INITIAL_STACK_PAGES*4096<=USER_STACK_SIZE);
     stackOk=stackOk && VmmPrepareRange(proc->addressSpace->pageTable,
-        stackVirtBase+guardPages*4096,stackVirtTop);
+        stackVirtBase+guardPages*4096,stackVirtTop,proc->addressSpace->allocationPid);
     for (uint64_t i = totalStackPages-EXEC_INITIAL_STACK_PAGES; stackOk && i < totalStackPages; i++)
     {
         VirtualAddress vaddr(stackVirtBase + i * 4096);
@@ -1947,7 +1947,7 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
         !RegisterInitialRange(proc,stackVirtBase+guardPages*4096,stackVirtTop,3,MappingKind::Stack)) return 0;
 
     if(!VmmPrepareRange(proc->addressSpace->pageTable,
-        stackVirtBase+guardPages*4096,stackVirtTop))return 0;
+        stackVirtBase+guardPages*4096,stackVirtTop,proc->addressSpace->allocationPid))return 0;
     for (uint64_t i = totalStackPages-EXEC_INITIAL_STACK_PAGES; i < totalStackPages; i++)
     {
         VirtualAddress vaddr(stackVirtBase + i * 4096);

@@ -25,7 +25,7 @@ static constexpr uint32_t SCHED_MAX_PIDS = TaskIdCapacity;
 
 // Shared kernel/module storage contract. Policy fixtures must fit the same
 // storage used by the kernel, rather than allocating unbounded host memory.
-static constexpr size_t SCHED_POLICY_STATE_CAPACITY = 65536;
+static constexpr size_t SCHED_POLICY_STATE_CAPACITY = 256 * 1024;
 
 // Sentinel value: no process (returned by PickNext when queue is empty).
 static constexpr uint16_t SCHED_PID_NONE = 0xFFFF;
@@ -54,7 +54,8 @@ struct SchedDebugInfo {
 //
 // Thread safety: the caller (scheduler.cpp) holds a lock around all calls.
 // Modules do NOT need internal locking.
-static constexpr uint32_t SCHED_POLICY_ABI_VERSION = 2;
+// Version 3 expands the task-indexed policy state to include PID 4096.
+static constexpr uint32_t SCHED_POLICY_ABI_VERSION = 3;
 
 struct SchedOps {
     const char* name;        // Human-readable name, e.g. "rr", "mlfq"

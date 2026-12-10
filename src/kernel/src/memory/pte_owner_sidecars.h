@@ -2,8 +2,8 @@
 #include <stdint.h>
 
 namespace brook {
-// Software owner storage for leaf page tables. This is not connected to the
-// live VMM yet. All operations require the caller's page-table domain lock;
+// Software owner storage for leaf page tables. All operations require the
+// caller's page-table domain lock;
 // no pointer returned from Find may outlive that lock or table retirement.
 // Pages are supplied by the caller, so allocation and failure handling remain
 // explicit and no allocator is called from this directory.
@@ -14,6 +14,7 @@ public:
     struct Page {
         Page* next;
         uint64_t tablePhysical;
+        unsigned used;
         uint16_t owner[Slots];
     };
     static_assert(sizeof(Page)<=4096,"owner sidecar must fit one page");
@@ -38,6 +39,7 @@ public:
         if(!spare || !ValidTable(table) || Find(table))return false;
         const auto bucket=Hash(table);
         spare->tablePhysical=table;
+        spare->used=0;
         for(auto& owner:spare->owner)owner=Empty;
         spare->next=buckets_[bucket];buckets_[bucket]=spare;return true;
     }
@@ -46,6 +48,7 @@ public:
     bool Set(uint64_t table,unsigned slot,uint16_t owner) {
         if(slot>=Slots || owner<Escape || owner==Empty)return false;
         auto* p=Find(table);if(!p)return false;
+        if(p->owner[slot]==Empty)++p->used;
         p->owner[slot]=owner;return true;
     }
     bool Read(uint64_t table,unsigned slot,uint16_t& owner) const {
@@ -55,10 +58,20 @@ public:
     }
     void Clear(uint64_t table,unsigned slot) {
         if(slot>=Slots)return;
-        auto* p=Find(table);if(p)p->owner[slot]=Empty;
+        auto* p=Find(table);
+        if(p && p->owner[slot]!=Empty) {
+            p->owner[slot]=Empty;
+            --p->used;
+        }
     }
-    // Detaching a leaf does not remove its table's sidecar. Only unlink after
-    // the table's last user is gone and its TLB retirement has completed.
+    // The kernel's shared tables have no transactional restore contract.
+    // Their empty metadata can be returned while the leaf-table lock is held.
+    Page* RemoveEmpty(uint64_t table) {
+        auto* p=Find(table);
+        return p && !p->used?Remove(table):nullptr;
+    }
+    // User mappings keep empty metadata for allocation-free rollback.
+    // Unlink when the containing table retires, before recycling its frame.
     Page* Remove(uint64_t table) {
         if(!ValidTable(table))return nullptr;
         auto** link=&buckets_[Hash(table)];

@@ -76,9 +76,6 @@ static bool CloneLeaves(MappingTransaction& operation, AddressSpaceState* destin
 bool UserMappingClone(Process* actor, AddressSpaceState* source, AddressSpaceState* destination, uint16_t pid) {
     if (!actor || !source || !destination || source->kernel || destination->kernel ||
         source==destination || destination->ranges.head) return false;
-#if defined(BROOK_HOST_TEST) && !defined(BROOK_STANDALONE_TEST)
-    if(VmmHostOwnerExperimentActive(source->pageTable) || VmmHostOwnerExperimentActive(destination->pageTable))return false;
-#endif
     for (;;) {
         PageableMemoryFork paging(actor,source);
         MappingTransaction operation(actor,source);
@@ -501,7 +498,7 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
             if (!operation.PreparedPage(i)) return failure.Fail("prepared-page-missing",-12);
         for (;;) {
             if ((request.preparedPages || request.range.kind==MappingKind::Pageable) &&
-                !VmmPrepareRange(space->pageTable,address,end))
+                !VmmPrepareRange(space->pageTable,address,end,space->allocationPid))
                 return failure.Fail("page-table-prepare",-12);
             if (replaces) {
                 if(!operation.LockInterval(address,end))return failure.Fail("gate-set-commit",-12);
@@ -888,7 +885,7 @@ int64_t UserMappingBreak(Process* actor,AddressSpaceState* space,uint64_t reques
         } else if (!operation.RangeLeafCount(newEnd,oldEnd,retired)) return static_cast<int64_t>(previous);
         const uint64_t generation=space->generation;operation.Unlock();
         if (!operation.Prepare(growth?growth:retired,growth) || !operation.PrepareRanges(3) ||
-            (growth && (!operation.PrepareZeroed(MemTag::User,space->allocationPid) || !VmmPrepareRange(space->pageTable,oldEnd,newEnd)))) {
+            (growth && (!operation.PrepareZeroed(MemTag::User,space->allocationPid) || !VmmPrepareRange(space->pageTable,oldEnd,newEnd,space->allocationPid)))) {
             if(!operation.Lock())return SnapshotProgramBreak(space);return static_cast<int64_t>(space->programBreak);
         }
         if(!operation.Lock())return SnapshotProgramBreak(space);if (space->generation!=generation || space->programBreak!=previous) continue;
@@ -964,7 +961,7 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
             int error=prepare(snapshot.range,newLength,context);if (error) return error;
         }
         if (!shrink && !inPlace && !VmmPrepareMove(space->pageTable,source,source+movedLength,target)) return -12;
-        if(pageable && !shrink && (!inPlace || growing) && !VmmPrepareRange(space->pageTable,target,target+newLength))return -12;
+        if(pageable && !shrink && (!inPlace || growing) && !VmmPrepareRange(space->pageTable,target,target+newLength,space->allocationPid))return -12;
         if(!operation.Lock())return -12;if (!operation.ValidateMapping(snapshot,source)) continue;
         if(growing && !growth.ValidateLocked(snapshot.range))return -12;
         if(growing && !inPlace && !growth.DestinationDisjointLocked(snapshot.range,target,target+newLength))return -22;

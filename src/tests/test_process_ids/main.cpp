@@ -82,6 +82,22 @@ int main() {
     CHECK(pool.Release(17));CHECK(pool.Pending()==0);CHECK(pool.Allocate(true)==17);
     CHECK(pool.Publish(17));CHECK(!pool.Publish(17));CHECK(pool.Pending()==0);
 
+    // The production pool includes ID 4096 and still reserves ID zero.
+    brook::ProcessIdPool<brook::TaskIdCapacity> production;
+    for (uint16_t id = 1; id <= 4096; ++id) {
+        CHECK(production.Allocate(true) == id);
+        CHECK(production.Publish(id));
+    }
+    CHECK(production.Stats().capacity == 4096 && production.Stats().live == 4096);
+    CHECK(!production.Allocate(true) && !production.Release(4097));
+    CHECK(production.MarkTerminated(1024) && production.MarkTerminated(4096));
+    CHECK(production.Stats().terminated == 2 && !production.Allocate(false));
+    CHECK(production.Release(1024) && production.Release(4096));
+    CHECK(production.Allocate(false) == 1024);
+    CHECK(production.Allocate(false) == 4096);
+    for (uint16_t id = 1; id <= 4096; ++id) CHECK(production.Release(id));
+    CHECK(production.Stats().occupied == 0);
+
     // Occupied IDs outlive registration and can hit the limit while few
     // tasks are runnable. Kernel tasks count and idle contexts do not.
     brook::ProcessIdPool<4> pressure;
