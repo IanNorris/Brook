@@ -2,14 +2,14 @@
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
-device_tip=d2ea69905c244857fde4ff56ca39725c92b018fb
-builder_tip=8bd92f6781c41c3cca9db4048908c0c6d7af22ea
+device_tip=d2cebb483642a57624eb42fa9f7d19a97470a06c
+builder_tip=fec8481ccf66af92b37ca3a6573196595238a11b
 builder="$root/../dell-aux-diagnostics-builder-10dec"
 donor="$root/../dell-unified-9dec"
 source_image=/data/Programming/Brook/dell-smoke/unified-9dec/initrd/default.img
 build="$root/build/dell-diagnostic-kernel"
 proof="$root/build/proof"
-output="$root/build/unsigned-dell-input-diagnostics-d2ea6990"
+output="$root/build/unsigned-dell-input-diagnostics-d2cebb48"
 # Later commits may touch proof files only; the built sources must be the device tip.
 git diff --quiet "$device_tip" HEAD -- src/kernel src/drivers src/shared src/bootloader cmake scripts
 test "$(git -C "$builder" rev-parse HEAD)" = "$builder_tip"
@@ -43,11 +43,14 @@ else
     cmake --build "$build" -j8
 fi
 size=$(stat -c %s "$build/BROOK.elf")
+# The kernel never runs constructors: .init_array must be absent or empty.
+init_array=$(/nix/store/3zv0slhf2ppzi3c26152d14mac395ga4-binutils-2.46/bin/readelf -SW "$build/BROOK.elf" | awk '{for (i = 1; i <= NF; i++) if ($i == ".init_array") print $(i + 4)}')
+test -z "$init_array" || test "$((16#$init_array))" -eq 0
 test "$size" -le 8388608
 
 scratch=$(mktemp -d "$root/build/unsigned-dell-input-diagnostics.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-mkdir "$scratch/modules" "$scratch/normal" "$scratch/skip" "$scratch/imports"
+mkdir "$scratch/modules" "$scratch/normal" "$scratch/imports"
 cp "$build/BROOK.elf" "$scratch/BROOK.elf"
 for name in xhci_bootstrap ps2_kbd ps2_mouse sched_eevdf xhci; do
     cp "$build/drivers/$name.mod" "$scratch/modules/$name.mod"
@@ -71,11 +74,11 @@ args=(--busybox "$scratch/imports/BUSYBOX"
       --component "DRIVERS/SCHED_EEVDF.MOD=$scratch/modules/sched_eevdf.mod"
       --component "DRIVERS/XHCIDIAG.MOD=$scratch/modules/xhci.mod")
 builder_script="$builder/scripts/build_dell_generic_initrd.py"
-python3 "$builder_script" --output "$scratch/normal/INITRD.IMG" --dell-diagnostic "${args[@]}" > "$scratch/normal/RECEIPT.json"
-python3 "$builder_script" --output "$scratch/skip/INITRD.IMG" --xhci-skip-legacy-handoff "${args[@]}" > "$scratch/skip/RECEIPT.json"
+# Single normal diagnostic arm (supersedes the skip arm): matched full xHCI plus the hot-plug marker.
+python3 "$builder_script" --output "$scratch/normal/INITRD.IMG" --dell-diagnostic --usb-hotplug "${args[@]}" > "$scratch/normal/RECEIPT.json"
 rm -r "$scratch/imports"
 python3 "$proof/check-matched-dell-initrds.py" "$scratch" "$builder" "$device_tip" "$builder_tip" "$source_image"
-(cd "$scratch" && sha256sum BROOK.elf MODULES.json modules/*.mod normal/* skip/* > SHA256SUMS && sha256sum -c SHA256SUMS)
+(cd "$scratch" && sha256sum BROOK.elf MODULES.json modules/*.mod normal/* > SHA256SUMS && sha256sum -c SHA256SUMS)
 mv --no-clobber -T "$scratch" "$output"
 test ! -d "$scratch"
 printf 'Matched unsigned diagnostic inputs only: %s\n' "$output"
