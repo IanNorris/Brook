@@ -21,6 +21,12 @@ bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
                              nvdisp::DpTrainResult& result);
 // The nv-aux lock (debug_hardware.cpp): serialises nv-disp with nv-aux and dp-idle.
 NvAuxLock* NvAuxSharedLock();
+// Caller holds nv-aux. Raw VRAM readers have no pixel layout to redact.
+#if defined(BROOK_NV_DISPLAY)
+bool NvDispProtectedVramRangeLocked(uint64_t offset, uint64_t bytes);
+#else
+inline bool NvDispProtectedVramRangeLocked(uint64_t, uint64_t) { return false; }
+#endif
 // Called with the nv-aux lock held. Checks the layout for both display heads.
 bool NvDispBar1PoolFits(uint64_t bar1);
 bool NvDispStaticBar1Fits(uint64_t bar1);

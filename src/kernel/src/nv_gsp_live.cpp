@@ -4615,6 +4615,11 @@ void VramDumpVerb(const char* args) {
     const bool fromStatic = g_staticValid && g_static.fb_length;
     const uint64_t vramBytes = fromStatic ? g_static.fb_length : FbSizeFromReg(g_bus.rd32(c->reg_fb_size));
     if (const char* e = nvdump::CheckVramRange(a.offset, a.bytes, vramBytes)) { refuse(e); return; }
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const bool protectedRange = NvDispProtectedVramRangeLocked(a.offset, a.bytes);
+    NvAuxRelease(lock);
+    if (protectedRange) { refuse("range overlaps a protected scanout slot"); return; }
     const VirtualAddress va = VmmAllocPages(kVramStageBytes / 4096, VMM_WRITABLE | VMM_NO_EXEC, MemTag::KernelData, KernelPid);
     if (!va) { refuse("cannot allocate the staging buffer"); return; }
     uint32_t* stage = reinterpret_cast<uint32_t*>(va.raw());
@@ -4624,12 +4629,17 @@ void VramDumpVerb(const char* args) {
     const uint64_t t0 = NowUs();
     uint64_t done = 0, fileOff = 0, holdMaxUs = 0, readUs = 0, writeUs = 0; uint32_t chunks = 0; int w = 0;
     nvdump::Fnv1a64 hash;
-    NvAuxLock* lock = NvAuxSharedLock();
+    bool protectionChanged = false;
     while (done < a.bytes && !w) {
         if (chunks) SchedulerSleepMs(kVramGapMs);
         const uint64_t want = a.bytes - done < kVramStageBytes ? a.bytes - done : kVramStageBytes;
         uint32_t words = 0;
         NvAuxAcquire(lock);
+        if (NvDispProtectedVramRangeLocked(a.offset + done, want)) {
+            protectionChanged = true;
+            NvAuxRelease(lock);
+            break;
+        }
         const uint64_t h0 = NowUs();
         {
             g_bus.praminOperation = "vram dump";
@@ -4657,7 +4667,8 @@ void VramDumpVerb(const char* args) {
     VfsClose(file);
     VmmFreePages(va, kVramStageBytes / 4096);
     char b[768]; nvdump::Json j(b, sizeof(b), "nv_gsp", "vram dump");
-    j.kb("ok", w == 0);
+    j.kb("ok", w == 0 && !protectionChanged);
+    if (protectionChanged) j.ks("error", "range overlaps a protected scanout slot");
     if (w) { j.ks("error", "cannot write the file"); j.ki("vfs_error", w); }
     j.ks("path", a.path); j.kh("offset", a.offset); j.kd("requested", a.bytes); j.kd("bytes", done);
     j.kh("vram_bytes", vramBytes); j.ks("vram_size_from", fromStatic ? "gsp static info" : "fb size register");

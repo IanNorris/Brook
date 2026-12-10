@@ -643,14 +643,17 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     if (single && f.retired==0) f.ReleaseRetired(g_backend.rd(nvdisp::RegLoadvCounter(f.head)));
     const int8_t bb=single?0:f.Back(excluded);
     if(bb<0||!p.px[bb]||bb==excluded){++p.noBuffer;return 0;}
-    const bool ce=!single&&o==0&&!g_ceStopPending&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
+    const auto& privateRegion=p.capture.privateRegions[bb];
+    const bool privateStorage=privateRegion.generation &&
+        privateRegion.Occupies(p.vram[bb],uint64_t(p.pitchPx)*4*p.height);
+    const bool ce=!privateStorage&&!single&&o==0&&!g_ceStopPending&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
     // Static mode software writes only the retained slot. Once it is the
     // sole scanning slot, copying there deliberately allows tearing.
     const bool scanning=single&&f.front==bb&&f.armed<0&&f.queued<0;
     if((o==g_glassCaptureHead && bb==g_glassCaptureSlot) ||
        (!scanning&&!SlotWritableLocked(o,bb,ce))){++p.noBuffer;return 0;}
     p.capture.Invalidate(bb);
-    if(p.glassEpoch[bb])p.age.Stale(bb);
+    if(p.glassEpoch[bb] || privateStorage)p.age.Stale(bb);
     p.glassEpoch[bb]=0;
     f.ClearPolicy(bb); // The software copy can write the scanning slot in place.
     p.glassDamage.Reset();
@@ -699,6 +702,7 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     __asm__ volatile("sfence":::"memory");
     {const uint64_t c1=PresentNowNs();p.copyNs+=c1-c0;p.copiedBytes+=bytes;if((c1-c0)/1000>p.copyMaxUs)p.copyMaxUs=uint32_t((c1-c0)/1000);}
     if(kicked)return 1;   // CeFinishLocked flips it
+    if(privateStorage)p.capture.CleanPrivate(bb,p.vram[bb],width,height,pitch*4);
     if(bo)rows.Add(lrect.y0,lrect.y1);
     TraceSlotWrite(o,bb,rows,"software-cpu");
     if(!scanning)f.tag[bb]=0;
@@ -916,6 +920,25 @@ bool NvDirectAvailable(){
     const auto& p=g_presenter[0];
     return !g_directOff&&p.active&&p.shadow&&g_ceOps&&!g_ceVerifyOff&&g_driver.Live(0);}
 void NvSetHole(const CompositorDirectHole* h){if(h){g_holeReq=*h;g_holeReqOn=true;}else g_holeReqOn=false;}
+// Resolve all physical aliases, including a slot from a retired mode. A
+// single matching completed receipt is necessary to interpret private pixels.
+bool PrivateCaptureSlotLocked(uint32_t head, uint32_t slot, NvGlassPrivateRegion& region)
+{
+    const auto& p=g_presenter[head];
+    region=p.capture.privateRegions[slot];
+    const uint64_t vram=p.vram[slot];
+    const uint32_t pitch=p.pitchPx*4;
+    for (const auto& output : g_presenter) {
+        for (const auto& candidate : output.capture.privateRegions) {
+            if (!candidate.Occupies(vram,uint64_t(pitch)*p.height)) continue;
+            if (&candidate!=&p.capture.privateRegions[slot] || !region.completed ||
+                !region.SameLayout(vram,p.width,p.height,pitch)) return false;
+        }
+    }
+    if (region.generation && !region.SameLayout(vram,p.width,p.height,pitch)) region={};
+    return true;
+}
+
 // A captured frame: the hole as the front buffer shows it (through BAR1), alpha forced.
 void NvCaptureHole(uint32_t* dst,uint32_t dstStride,uint32_t width,uint32_t height){
     NvAuxLock* lock=NvAuxSharedLock();
@@ -923,9 +946,14 @@ void NvCaptureHole(uint32_t* dst,uint32_t dstStride,uint32_t width,uint32_t heig
     const auto& p=g_presenter[0];const auto& f=g_driver.f[0];
     if(p.active&&g_driver.Live(0)&&!p.hole.empty()&&f.front>=0&&f.front<int8_t(p.nbuf)&&p.px[f.front]){
         const DamageRect c=nvdisp::ClipRect(p.hole,width<p.width?width:p.width,height<p.height?height:p.height);
-        const uint32_t* s2=p.px[f.front];
-        for(int32_t y=c.y0;y<c.y1;++y)for(int32_t x=c.x0;x<c.x1;++x)
-            dst[uint64_t(y)*dstStride+x]=s2[uint64_t(y)*p.pitchPx+x]|0xff000000u;
+        NvGlassPrivateRegion region;
+        if(PrivateCaptureSlotLocked(0,f.front,region) && !c.empty()){
+            const uint32_t* s2=p.px[f.front];
+            auto* hole=dst+uint64_t(c.y0)*dstStride+c.x0;
+            for(int32_t y=c.y0;y<c.y1;++y)for(int32_t x=c.x0;x<c.x1;++x)
+                dst[uint64_t(y)*dstStride+x]=s2[uint64_t(y)*p.pitchPx+x]|0xff000000u;
+            region.Mask(hole,c.x1-c.x0,c.y1-c.y0,dstStride,c.x0,c.y0);
+        }
     }
     NvAuxRelease(lock);
 }
@@ -997,6 +1025,10 @@ void ClearPresenterSlots(uint32_t head,uint32_t first){
             (head == g_glassCaptureHead && int8_t(slot) == g_glassCaptureSlot)) continue;
         p.capture.Invalidate(slot);
         for(uint64_t i=0;i<count;++i)p.px[slot][i]=0xff000000u;
+        if(p.capture.privateRegions[slot].generation) {
+            __asm__ volatile("sfence":::"memory");
+            p.capture.CleanPrivate(slot,p.vram[slot],p.width,p.height,p.pitchPx*4);
+        }
     }
     __asm__ volatile("sfence":::"memory");
     KPrintf("nv-display: slot clear head=%u slots=%u..%u rows=0..%u\n",head,first,p.nbuf,p.height);
@@ -2021,6 +2053,14 @@ void DesktopStartThread(void*){
 }
 
 } // namespace
+
+bool NvDispProtectedVramRangeLocked(uint64_t offset, uint64_t bytes)
+{
+    for (const auto& p : g_presenter)
+        for (const auto& region : p.capture.privateRegions)
+            if (region.Occupies(offset, bytes)) return true;
+    return false;
+}
 // 27 Nov NVK head freeze diagnostics: display state snapshots (window ARM/status, LOADV, the
 // last ring kick read back through BAR1 and through PRAMIN, BAR1's PD3[0] in VRAM). nv-gsp
 // registers the PRAMIN reader and the PD3[0] location once its BAR1 identity map is committed.
@@ -2698,7 +2738,11 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         }
         // Leave the emergency CPU slot available even if a CE copy is
         // abandoned and its destination is quarantined.
-        const int8_t excluded=g_backend.StaticBar1()?0:-1;
+        bool preserveGop=g_backend.StaticBar1();
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+        preserveGop=preserveGop || (head==0 && pairingRaster);
+#endif
+        const int8_t excluded=preserveGop?0:-1;
         const int8_t bb=f.Back(excluded);
         if(bb<0||!SlotWritableLocked(head,bb,true)){
             static uint64_t lastSlotMarker[NvGlassHeads]{};
@@ -2714,7 +2758,9 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             detail=bb<0?255u:uint32_t(bb);
             ++p.glassSlotBusy;return -11;
         }
-        const DamageRect copy=damage?frames.Repair(*damage,rect,bb,change):change;
+        const DamageRect copy=p.capture.privateRegions[bb].generation
+            ? NvGlassDamageFrames::Full(rect)
+            : (damage?frames.Repair(*damage,rect,bb,change):change);
         NvCeJob job{};
         job.width=copy.x1-copy.x0;job.height=copy.y1-copy.y0;
         job.dst_pitch=p.pitchPx*4;job.video_pitch=stride;
@@ -2732,16 +2778,29 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         const NvCeJob* submission=&job;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
         RtxPairingCeTarget pairingTarget{};
+        const auto previousPrivate=p.capture.privateRegions[bb];
         if(pairingRaster) {
             const auto& frame=pairingRaster->Frame();
             if(frame.owner!=owner || frame.head!=head || frame.route!=f.policyRoute ||
                !DesktopNvRendererOwnedBy(owner) ||
                !g_rtxPairingCaptureFence.Holds(frame.generation,pairingRaster->IsOpaque()))return -116;
             pairingTarget={frame,g_pairingCeGeneration,p.vram[bb],uint32_t(bb),p.pitchPx*4,p.width,p.height};
+            NvGlassPrivateRegion region{p.vram[bb],frame.generation,frame.scene,frame.route,
+                                        p.width,p.height,job.dst_pitch};
+            if(pairingRaster->IsOpaque() && !p.capture.CanReplacePrivate(bb,region))return -11;
             submission=pairingRaster->Reserve(job,pairingTarget,NvGlassPairingConnectedLocked(head));
             if(!submission)return -11;
+            if(pairingRaster->IsOpaque()) {
+                const auto& bounds=submission->layer_dst;
+                region.rect={bounds.x0,bounds.y0,uint32_t(bounds.x1-bounds.x0),
+                             uint32_t(bounds.y1-bounds.y0)};
+                // From this point even a failed kick can leave private bytes.
+                p.capture.privateRegions[bb]=region;
+            }
         }
 #endif
+        const bool cleanCopy=!submission->layer_phys && copy.x0==0 && copy.y0==0 &&
+                             uint32_t(copy.x1)==p.width && uint32_t(copy.y1)==p.height;
         const int kicked=g_ceOps->kick(*submission,&bytes,&ticket);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
         if(pairingRaster && !pairingRaster->NoteKick(kicked,ticket)) {
@@ -2753,6 +2812,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                 g_ceOps=nullptr;
                 return -5;
             }
+            p.capture.privateRegions[bb]=previousPrivate;
             return -11;
         }
 #endif
@@ -2845,6 +2905,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                 stillProtected && NvGlassPairingConnectedLocked(head),DesktopNvRendererCurrentOwner(),f,neutral);
             if(!queued || !pairingRaster->CleanSubmitted())p.glassEpoch[bb]=0;
             if(!queued){frames.Reset();return -116;}
+            if(pairingRaster->IsOpaque())p.capture.privateRegions[bb].completed=true;
         } else if(neutral) {
             if(f.PresentNeutral(bb,*neutral,DesktopNvRendererCurrentOwner(),
                                 NvGlassPairingConnectedLocked(head))<0){
@@ -2855,6 +2916,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         } else
 #endif
         if(f.Present(bb,mark,policyMaterial,replacement)<0){frames.Reset();return -5;}
+        if(cleanCopy)
+            p.capture.CleanPrivate(bb,slotVram,p.width,p.height,job.dst_pitch);
         if(p.glassEpoch[bb])
             p.capture.Completed(bb,epoch,ApicTickCount(),captureSession,
                                 SessionLockCaptureEpoch(),WmCaptureProtectionEpoch());
@@ -3004,6 +3067,8 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
             p.capture.Newest(p.nbuf,session,protection);
         if (slot<0) return exactHead && !protection ? NvGlassCaptureResult::Busy : NvGlassCaptureResult::Missing;
         const auto stamp=p.capture.slots[slot];
+        NvGlassPrivateRegion region;
+        if(!PrivateCaptureSlotLocked(head,slot,region))return NvGlassCaptureResult::Busy;
         if(!pixels) {
             view={p.width,p.height,stamp.order,stamp.epoch,stamp.tick};
             return NvGlassCaptureResult::Ready;
@@ -3016,6 +3081,12 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
         const bool copied=ReadGlassSlotLocked(lock,true,pixels,p.width,p.height,p.width,p.vram[slot],p.pitchPx*4);
         g_glassCaptureCopying=false;
         ReapGlassCaptureLocked();
+        NvGlassPrivateRegion after;
+        if(copied && (!PrivateCaptureSlotLocked(head,slot,after) || !(region==after))) {
+            CaptureMaskPixels(pixels,view.width,view.height,view.width,{0,0,view.width,view.height});
+            return NvGlassCaptureResult::Busy;
+        }
+        if(copied)region.Mask(pixels,view.width,view.height,view.width);
         if(!copied || p.linkEpoch!=linkEpoch || p.capture.slots[slot].order!=stamp.order ||
            SessionLocked() || !stamp.Eligible(SessionLockCaptureEpoch(),WmCaptureProtectionEpoch()))
             return NvGlassCaptureResult::Busy;
@@ -3043,6 +3114,8 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
         if(!g_driver.Live(head) || front<0 || front>=int8_t(p.nbuf))return false;
         const uint32_t* src=p.px[front];
         if (!src && !g_backend.StaticBar1()) return false;
+        NvGlassPrivateRegion region;
+        if(!PrivateCaptureSlotLocked(head,front,region))return false;
         *epoch=p.glassEpoch[front];
         if(!*epoch || !pixels)return true;
         ReapGlassCaptureLocked();
@@ -3064,6 +3137,12 @@ bool NvGlassReadFrontHead(uint32_t head,uint32_t* pixels,uint32_t width,uint32_t
         }
         g_glassCaptureCopying=false;
         ReapGlassCaptureLocked();
+        NvGlassPrivateRegion after;
+        if(ok && (!PrivateCaptureSlotLocked(head,front,after) || !(region==after))) {
+            CaptureMaskPixels(pixels,width,height,stride,{0,0,width,height});
+            return false;
+        }
+        if(ok)region.Mask(pixels,width,height,stride);
         return ok && p.linkEpoch == linkEpoch;
     }();
     NvAuxRelease(lock);
@@ -3327,7 +3406,8 @@ namespace {
 constexpr uint64_t kDumpHoldNs=1000000;
 constexpr uint32_t kDumpGapMs=1;
 struct DumpSig{bool ok=false;const uint32_t* px=nullptr;uint64_t vram=0;uint32_t width=0,height=0,pitchPx=0;
-    uint32_t written=0;uint64_t glass=0;bool ceTarget=false;};
+    uint32_t written=0;uint64_t glass=0;bool ceTarget=false;
+    NvGlassPrivateRegion privateRegion{};bool privacyKnown=false;};
 // nv-aux lock held, runners built.
 DumpSig DumpSigLocked(uint32_t head,uint32_t slot){
     const auto& p=g_presenter[head];DumpSig s{};
@@ -3336,7 +3416,9 @@ DumpSig DumpSigLocked(uint32_t head,uint32_t slot){
     if(!s.ok)return s;
     s.px=p.px[slot];s.vram=p.vram[slot];s.width=p.width;s.height=p.height;s.pitchPx=p.pitchPx;
     s.written=p.slotWriteFrame[slot];s.glass=p.glassEpoch[slot];
-    s.ceTarget=head==0&&p.ceInflight&&p.ceBb==int8_t(slot);
+    s.ceTarget=(head==0&&p.ceInflight&&p.ceBb==int8_t(slot)) ||
+               (g_glassCopyHead==head&&g_glassCopySlot==int8_t(slot));
+    s.privacyKnown=PrivateCaptureSlotLocked(head,slot,s.privateRegion);
     return s;
 }
 void DumpRefuse(const char* why){
@@ -3373,6 +3455,7 @@ void NvDispDump(const char* args){
     const DumpSig sig=DumpSigLocked(a.head,a.slot);
     NvAuxRelease(lock);
     if(!sig.ok){DumpRefuse(a.front?"no front slot":"slot out of range or not mapped");return;}
+    if(!sig.privacyKnown){DumpRefuse("slot capture protection is unresolved");return;}
     nvdump::ScanoutHeader h{};
     if(const char* e=nvdump::ResolveRows(a,sig.height,&h.y0,&h.y1)){DumpRefuse(e);return;}
     h.head=a.head;h.slot=a.slot;h.vram=sig.vram;h.width=sig.width;h.height=sig.height;h.pitch=sig.pitchPx*4;
@@ -3390,6 +3473,8 @@ void NvDispDump(const char* args){
         const DumpSig now=DumpSigLocked(a.head,a.slot);
         if(!now.ok||now.px!=sig.px||now.vram!=sig.vram||now.width!=sig.width||now.height!=sig.height||now.pitchPx!=sig.pitchPx){
             NvAuxRelease(lock);lost="the slot was unmapped or reconfigured during the copy";break;}
+        if(!now.privacyKnown || !(now.privateRegion==sig.privateRegion)){
+            NvAuxRelease(lock);lost="slot capture protection changed during the copy";break;}
         const auto& f=g_driver.f[a.head];
         if(!chunks){h.ns=c0;h.front=f.front;h.armed=f.armed;h.retired=f.retired;}
         if(f.front!=int8_t(a.slot))frontMoved=true;
@@ -3399,6 +3484,7 @@ void NvDispDump(const char* args){
             if (sig.px) nvdump::PackRows(row,sig.px,sig.pitchPx,h.width,y,y+1);
             else for (uint32_t x=0;x<h.width;++x)
                 row[x]=g_snapPramin(sig.vram+(uint64_t(y)*sig.pitchPx+x)*4);
+            sig.privateRegion.Mask(row,h.width,1,h.width,0,y);
             ++y;
         }
         while(y<h.y1&&PresentNowNs()-c0<kDumpHoldNs);

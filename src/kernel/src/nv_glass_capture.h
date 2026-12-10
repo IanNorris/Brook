@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "wm_capture_protection.h"
 
 namespace brook {
 
@@ -7,6 +8,39 @@ struct NvGlassCaptureStamp {
     uint64_t order = 0, epoch = 0, tick = 0, session = 0;
     bool Eligible(uint64_t currentSession, uint64_t protection) const {
         return order && epoch && session == currentSession && !protection;
+    }
+};
+
+// A kernel-owned overlay is written only to a physical scanout slot. Its
+// protection belongs to those bytes, not to the currently visible panel,
+// renderer, flip or ordinary capture receipt.
+struct NvGlassPrivateRegion {
+    uint64_t vram = 0, generation = 0, scene = 0, route = 0;
+    uint32_t width = 0, height = 0, pitch = 0;
+    CaptureMaskRect rect{};
+    bool completed = false;
+
+    uint64_t Span() const { return uint64_t(pitch) * height; }
+    bool Occupies(uint64_t offset, uint64_t bytes) const {
+        if (!generation || !bytes) return false;
+        return offset >= vram ? offset - vram < Span() : vram - offset < bytes;
+    }
+    bool SameLayout(uint64_t offset, uint32_t w, uint32_t h, uint32_t stride) const {
+        return vram == offset && width == w && height == h && pitch == stride;
+    }
+    bool operator==(const NvGlassPrivateRegion& other) const {
+        return SameLayout(other.vram, other.width, other.height, other.pitch) &&
+               generation == other.generation && scene == other.scene && route == other.route &&
+               completed == other.completed && rect == other.rect;
+    }
+
+    // Crops and multihead layouts supply head-local x/y and a destination
+    // stride. Redact before the caller can export or reuse the destination.
+    void Mask(uint32_t* pixels, uint32_t w, uint32_t h, uint32_t stride,
+              uint32_t x = 0, uint32_t y = 0) const {
+        if (!generation) return;
+        CaptureMaskPixels(pixels, w, h, stride,
+                          {rect.x - int32_t(x), rect.y - int32_t(y), rect.width, rect.height});
     }
 };
 
@@ -36,6 +70,16 @@ struct NvGlassDirectCaptureHold {
 template <unsigned Slots>
 struct NvGlassCaptureHistory {
     NvGlassCaptureStamp slots[Slots]{};
+    NvGlassPrivateRegion privateRegions[Slots]{};
+
+    bool CanReplacePrivate(unsigned slot, const NvGlassPrivateRegion& next) const {
+        const auto& old = privateRegions[slot];
+        return !old.generation || old.SameLayout(next.vram, next.width, next.height, next.pitch);
+    }
+    void CleanPrivate(unsigned slot, uint64_t vram, uint32_t width, uint32_t height, uint32_t pitch) {
+        auto& old = privateRegions[slot];
+        if (old.SameLayout(vram, width, height, pitch)) old = {};
+    }
     uint64_t serial = 0;
 
     void Invalidate(unsigned slot) { slots[slot] = {}; }

@@ -22,6 +22,36 @@ int Wait(uint32_t ticket, uint32_t)
 
 int main()
 {
+    NvGlassCaptureHistory<2> primary, secondary;
+    constexpr uint64_t base=0x1000;
+    auto& region=secondary.privateRegions[1];
+    region={base,11,1,40,6,4,32,{2,1,3,2},true};
+    // Draw and retirement receipts are independent. A reattach or dismiss
+    // cannot make a stale slot available to a raw physical reader.
+    secondary.Completed(1,11,1,7,7,0);
+    secondary.Reset();
+    assert(region.Occupies(base-4,8));
+    assert(region.Occupies(base+127,1));
+    assert(!region.Occupies(base+128,1));
+    assert(!region.Occupies(base-8,8));
+    assert(!primary.privateRegions[1].Occupies(base,128));
+    assert(!secondary.CanReplacePrivate(1,{base+4,12,1,41,6,4,32}));
+    secondary.CleanPrivate(1,base,5,4,32);
+    assert(region.generation==11);
+
+    // Copy a crop from the secondary head into a wider composite. The mask
+    // clips in head coordinates and keeps neighbouring pixels and padding.
+    uint32_t image[5][12];
+    for(auto& row:image)for(auto& pixel:row)pixel=0x123456;
+    region.Mask(&image[1][6],4,3,12,3,0);
+    for(unsigned y=0;y<5;++y)for(unsigned x=0;x<12;++x)
+        assert(image[y][x]==((y==2 || y==3) && (x==6 || x==7) ? 0xff000000u : 0x123456u));
+    const auto previous=region;
+    region={base,12,2,42,6,4,32,{1,0,1,4},false};
+    assert(!(region==previous) && region.Occupies(base,128));
+    secondary.CleanPrivate(1,base,6,4,32);
+    assert(!region.Occupies(base,128));
+
     NvGlassCaptureHistory<3> history;
     assert(history.Newest(3,7,0)==-1);
     history.Completed(0,42,110,7,7,0);
