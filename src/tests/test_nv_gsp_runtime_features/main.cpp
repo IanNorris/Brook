@@ -14,7 +14,7 @@ namespace {
 bool gpuNode = true, glassProvisioned = true, glassBoot = true, rmDisplay = false;
 bool g_rmRunning = true, g_finiDone = false;
 unsigned g_busy = 0;
-bool trial2c = false;
+features::Trial2cPreset trial2c = features::Trial2cPreset::None;
 NvAuxLock aux;
 bool NvDrmNodeEnabled() { return gpuNode; }
 bool NvDispGlassBootProvisioned() { return glassProvisioned; }
@@ -143,15 +143,18 @@ void Transaction() {
 
 void Trial2cRuntimeReset()
 {
-    trial2c = true;
-    aux.SetFrameUnlocked(false);  // Explicit persisted Off.
-    aux.SetImportCache(true);
-    Receipt receipt{0, 0, false, true};
-    const NvRuntimeFeatureEdit reset[] = {{unlock, nullptr, 0, "off"}};
-    assert(NvGspRuntimeFeaturesApply(reset, 1, Commit, &receipt) == 0);
-    assert(receipt.calls == 1);
-    Read(unlock, "on");
-    trial2c = false;
+    for (const auto arm : {features::Trial2cPreset::All, features::Trial2cPreset::WithoutScheduler,
+                           features::Trial2cPreset::WithoutGlass, features::Trial2cPreset::WithoutDrm}) {
+        trial2c = arm;
+        aux.SetFrameUnlocked(false);  // Explicit persisted Off.
+        aux.SetImportCache(true);
+        Receipt receipt{0, 0, false, true};
+        const NvRuntimeFeatureEdit reset[] = {{unlock, nullptr, 0, "off"}};
+        assert(NvGspRuntimeFeaturesApply(reset, 1, Commit, &receipt) == 0);
+        assert(receipt.calls == 1);
+        Read(unlock, arm == features::Trial2cPreset::WithoutGlass ? "off" : "on");
+    }
+    trial2c = features::Trial2cPreset::None;
 }
 
 void Unsupported() {

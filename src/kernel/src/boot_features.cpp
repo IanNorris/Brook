@@ -30,7 +30,7 @@ bool g_present = false;
 uint8_t g_signer[32]{};
 bool g_hasSigner = false;
 bool g_trialXwaylandDri3 = false;
-bool g_trial2c = false;
+features::Trial2cPreset g_trial2c = features::Trial2cPreset::None;
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 bool g_trial2cBoot = false;
 uint32_t g_trial2cRawSet = 0;
@@ -139,7 +139,7 @@ bool VerifySigner(void* key, const uint8_t* bytes, size_t length, const uint8_t*
 #if defined(BROOK_NV_GSP)
 enum class ImageMarker { Missing, Invalid, Unit };
 
-ImageMarker ReadImageMarker(const char* path)
+ImageMarker ReadImageMarker(const char* path, char* selector = nullptr)
 {
     auto* marker = VfsOpen(path, VFS_O_STREAM);
     if (!marker) return ImageMarker::Missing;
@@ -147,8 +147,9 @@ ImageMarker ReadImageMarker(const char* path)
     uint64_t offset = 0;
     const auto count = VfsRead(marker, bytes, sizeof(bytes), &offset);
     VfsClose(marker);
-    return count == 2 && bytes[0] == '1' && bytes[1] == '\n'
-        ? ImageMarker::Unit : ImageMarker::Invalid;
+    if (count != 2 || bytes[1] != '\n') return ImageMarker::Invalid;
+    if (selector) *selector = bytes[0];
+    return selector || bytes[0] == '1' ? ImageMarker::Unit : ImageMarker::Invalid;
 }
 #endif
 
@@ -166,11 +167,12 @@ const char* MarkerLabel(ImageMarker marker)
 void LogTrial2cGate(ImageMarker preset, ImageMarker coexistence)
 {
     KPrintf("features: Trial 2c gate volume=%u raw_set=0x%x trial=%u scoped=%u "
-            "preset=%s coexistence=%s loader_features=%u safe=%u active=%u\n",
+            "preset=%s coexistence=%s loader_features=%u safe=%u active=%u arm=%s\n",
             unsigned(g_status.hasEsp), g_trial2cRawSet, g_trial2cRawTrial,
             unsigned(g_trial2cBoot), MarkerLabel(preset), MarkerLabel(coexistence),
             unsigned(g_trial2cLoaderFeatures), unsigned(g_status.safe),
-            unsigned(g_trial2c && !g_status.safe));
+            unsigned(g_trial2c != features::Trial2cPreset::None && !g_status.safe),
+            features::Trial2cPresetLabel(g_trial2c));
 }
 #endif
 } // namespace
@@ -205,8 +207,12 @@ void BootFeaturesInspect() {
 #endif
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     const auto coexistence = ReadImageMarker("/etc/paired-helper-coexistence");
-    const auto preset = ReadImageMarker("/etc/rtx-trial2c-bg3-defaults");
-    g_trial2c = g_trial2cBoot && coexistence == ImageMarker::Unit && preset == ImageMarker::Unit;
+    char selector = 0;
+    auto preset = ReadImageMarker("/etc/rtx-trial2c-bg3-defaults", &selector);
+    const auto arm = features::DecodeTrial2cPreset(selector);
+    if (preset == ImageMarker::Unit && arm == features::Trial2cPreset::None) preset = ImageMarker::Invalid;
+    g_trial2c = g_trial2cBoot && coexistence == ImageMarker::Unit && preset == ImageMarker::Unit
+        ? arm : features::Trial2cPreset::None;
     const auto logTrial = [&] { LogTrial2cGate(preset, coexistence); };
 #else
     const auto logTrial = [] {};
@@ -267,7 +273,7 @@ features::Text BootFeatureRuntimeInitial(const char* name, features::Platform pl
 features::Text BootFeatureTrial2cRuntimeDefault(const char* name)
 {
     return features::Trial2cImageDefault(name, features::Platform::Nvidia, features::Phase::Runtime,
-                                         g_trial2c && !g_status.safe);
+                                         g_status.safe ? features::Trial2cPreset::None : g_trial2c);
 }
 bool BootVerifyRtxUpdateSignature(const uint8_t* bytes, size_t length, const uint8_t* signature) {
     return g_hasSigner && VerifySigner(g_signer, bytes, length, signature);
@@ -381,7 +387,7 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     if (supported && BootFeatureGlassControl(index)) row.flags |= BROOK_FEATURE_GLASS_KEEP_CAPABLE;
 #endif
     const auto trialImage = Trial2cImageDefault(flag.name, nvidia ? Platform::Nvidia : Platform::Any,
-                                               flag.phase, supported && g_trial2c && !status.safe);
+                                               flag.phase, supported && !status.safe ? g_trial2c : Trial2cPreset::None);
     if (trialImage.data) {
         CopyText(row.image_default, trialImage);
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;

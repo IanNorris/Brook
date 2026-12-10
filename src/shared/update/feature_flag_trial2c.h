@@ -7,23 +7,50 @@
 
 namespace brook::features {
 
+enum class Trial2cPreset { None, All, WithoutScheduler, WithoutGlass, WithoutDrm };
+
+inline Trial2cPreset DecodeTrial2cPreset(char marker)
+{
+    switch (marker) {
+    case '1': return Trial2cPreset::All;
+    case 'a': return Trial2cPreset::WithoutScheduler;
+    case 'b': return Trial2cPreset::WithoutGlass;
+    case 'c': return Trial2cPreset::WithoutDrm;
+    default: return Trial2cPreset::None;
+    }
+}
+
+inline const char* Trial2cPresetLabel(Trial2cPreset preset)
+{
+    switch (preset) {
+    case Trial2cPreset::All: return "2c";
+    case Trial2cPreset::WithoutScheduler: return "2d-a";
+    case Trial2cPreset::WithoutGlass: return "2d-b";
+    case Trial2cPreset::WithoutDrm: return "2d-c";
+    case Trial2cPreset::None: return "none";
+    }
+    return "none";
+}
+
 // Kept gen-40 admissions common to the four December 3 reference runs.
-struct Trial2cSetting { const char* name; const char* value; };
+// A reverted group leaves the original image path in charge. In particular,
+// supplying an explicit "4k" value would enable the GPU page experiment.
+struct Trial2cSetting { const char* name; const char* value; Trial2cPreset omit; };
 inline constexpr Trial2cSetting kTrial2cSettings[] = {
-    {"nv-drm-pages", "2m"},
-    {"nv-glass-fullscreen-copy", "off"},
-    {"nv-glass-extra-scanout", "on"},
-    {"wayland-shm-damage", "on"},
-    {"nv-glass-regional-draw", "on"},
-    {"nv-xwayland-dri3", "on"},
-    {"nv-drm-compression", "on"},
-    {"nv-glass-fast-release", "off"},
-    {"sched-yield-fast", "on"},
-    {"sched-wake-idle", "off"},
-    {"scheduler-policy", "eevdf"},
-    {"sched-yield-native", "on"},
-    {"nv-aux-frame-unlock", "on"},
-    {"nv-glass-import-cache", "on"},
+    {"nv-drm-pages", "2m", Trial2cPreset::WithoutDrm},
+    {"nv-glass-fullscreen-copy", "off", Trial2cPreset::WithoutGlass},
+    {"nv-glass-extra-scanout", "on", Trial2cPreset::WithoutGlass},
+    {"wayland-shm-damage", "on", Trial2cPreset::WithoutGlass},
+    {"nv-glass-regional-draw", "on", Trial2cPreset::WithoutGlass},
+    {"nv-xwayland-dri3", "on", Trial2cPreset::None},
+    {"nv-drm-compression", "on", Trial2cPreset::WithoutDrm},
+    {"nv-glass-fast-release", "off", Trial2cPreset::WithoutGlass},
+    {"sched-yield-fast", "on", Trial2cPreset::WithoutScheduler},
+    {"sched-wake-idle", "off", Trial2cPreset::WithoutScheduler},
+    {"scheduler-policy", "eevdf", Trial2cPreset::None},
+    {"sched-yield-native", "on", Trial2cPreset::WithoutScheduler},
+    {"nv-aux-frame-unlock", "on", Trial2cPreset::WithoutGlass},
+    {"nv-glass-import-cache", "on", Trial2cPreset::None},
 };
 
 inline bool Trial2cBootScope(const BootProtocol* protocol)
@@ -40,25 +67,25 @@ inline bool Trial2cBootScope(const BootProtocol* protocol)
         protocol->bootCatalog.platform == BROOK_BOOT_CATALOG_RTX;
 }
 
-inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase, bool enabled)
+inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase, Trial2cPreset preset)
 {
-    if (!enabled) return {};
+    if (preset == Trial2cPreset::None) return {};
     const Text key{name, Length(name)};
     const auto index = Lookup(key);
     if (index == kFlagCount) return {};
     const auto& flag = kFlags[index];
     if (flag.phase != phase || (flag.platform != Platform::Any && flag.platform != platform)) return {};
     for (const auto& setting : kTrial2cSettings)
-        if (Matches(key, setting.name)) return {setting.value, Length(setting.value)};
+        if (setting.omit != preset && Matches(key, setting.name)) return {setting.value, Length(setting.value)};
     return {};
 }
 
 inline Text Trial2cBootValue(const Config& journal, const char* name, Platform platform,
-                             Phase phase, bool scopedImage, bool safe)
+                             Phase phase, Trial2cPreset preset, bool safe)
 {
     if (safe) return {};
     const auto saved = BootOverride(journal, name, platform, phase);
-    return saved.data ? saved : Trial2cImageDefault(name, platform, phase, scopedImage);
+    return saved.data ? saved : Trial2cImageDefault(name, platform, phase, preset);
 }
 
 } // namespace brook::features

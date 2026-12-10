@@ -59,22 +59,22 @@ void Trial2cDefaults()
     unsigned count = 0;
     for (unsigned i = 0; i < kFlagCount; ++i) {
         const auto& flag = kFlags[i];
-        const auto image = Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, true);
+        const auto image = Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, Trial2cPreset::All);
         assert(bool(image.data) == bool(journal.saved[i].data));
         assert(Matches(image, journal.saved[i]));
         if (image.data) ++count;
-        assert(!Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, false).data);
+        assert(!Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, Trial2cPreset::None).data);
         assert(!Trial2cImageDefault(flag.name, Platform::Nvidia,
-                                   flag.phase == Phase::Boot ? Phase::Runtime : Phase::Boot, true).data);
+                                   flag.phase == Phase::Boot ? Phase::Runtime : Phase::Boot, Trial2cPreset::All).data);
         if (flag.platform == Platform::Nvidia)
-            assert(!Trial2cImageDefault(flag.name, Platform::Intel, flag.phase, true).data);
+            assert(!Trial2cImageDefault(flag.name, Platform::Intel, flag.phase, Trial2cPreset::All).data);
     }
     assert(count == 14);
     const Config empty{};
-    assert(!Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, false, false).data);
-    assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, true, false), "2m"));
-    assert(Matches(Trial2cBootValue(empty, "sched-wake-idle", Platform::Any, Phase::Boot, true, false), "off"));
-    assert(Matches(Trial2cBootValue(empty, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime, true, false), "on"));
+    assert(!Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, Trial2cPreset::None, false).data);
+    assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, Trial2cPreset::All, false), "2m"));
+    assert(Matches(Trial2cBootValue(empty, "sched-wake-idle", Platform::Any, Phase::Boot, Trial2cPreset::All, false), "off"));
+    assert(Matches(Trial2cBootValue(empty, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime, Trial2cPreset::All, false), "on"));
     assert(RequestedAdmissions(empty) == 0);
 
     const auto off = Sign(41, "nv-xwayland-dri3=off\nnv-aux-frame-unlock=off\nnv-drm-pages=4k\n");
@@ -83,11 +83,55 @@ void Trial2cDefaults()
     for (const auto* name : {"nv-xwayland-dri3", "nv-aux-frame-unlock", "nv-drm-pages"}) {
         const auto index = Index(name);
         const auto phase = kFlags[index].phase;
-        assert(Matches(Trial2cBootValue(explicitChoice, name, Platform::Nvidia, phase, true, false),
+        assert(Matches(Trial2cBootValue(explicitChoice, name, Platform::Nvidia, phase, Trial2cPreset::All, false),
                        explicitChoice.saved[index]));
-        assert(!Trial2cBootValue(explicitChoice, name, Platform::Nvidia, phase, true, true).data);
+        assert(!Trial2cBootValue(explicitChoice, name, Platform::Nvidia, phase, Trial2cPreset::All, true).data);
     }
-    assert(!Trial2cBootValue(empty, "nv-glass-regional-draw", Platform::Nvidia, Phase::Boot, true, true).data);
+    assert(!Trial2cBootValue(empty, "nv-glass-regional-draw", Platform::Nvidia, Phase::Boot, Trial2cPreset::All, true).data);
+
+
+    constexpr struct {
+        char marker;
+        Trial2cPreset preset;
+        const char* label;
+        const char* omitted[6];
+        unsigned omittedCount;
+    } arms[] = {
+        {'a', Trial2cPreset::WithoutScheduler, "2d-a",
+         {"sched-wake-idle", "sched-yield-native", "sched-yield-fast"}, 3},
+        {'b', Trial2cPreset::WithoutGlass, "2d-b",
+         {"nv-glass-regional-draw", "nv-glass-extra-scanout", "wayland-shm-damage",
+          "nv-glass-fast-release", "nv-glass-fullscreen-copy", "nv-aux-frame-unlock"}, 6},
+        {'c', Trial2cPreset::WithoutDrm, "2d-c", {"nv-drm-pages", "nv-drm-compression"}, 2},
+    };
+    for (const auto& arm : arms) {
+        assert(DecodeTrial2cPreset(arm.marker) == arm.preset);
+        assert(strcmp(Trial2cPresetLabel(arm.preset), arm.label) == 0);
+        unsigned included = 0;
+        for (size_t index = 0; index < kFlagCount; ++index) {
+            const auto& flag = kFlags[index];
+            bool omitted = false;
+            for (unsigned j = 0; j < arm.omittedCount; ++j)
+                omitted |= strcmp(flag.name, arm.omitted[j]) == 0;
+            const Text expected = omitted ? Text{} : journal.saved[index];
+            const Text image = Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, arm.preset);
+            assert(bool(image.data) == bool(expected.data));
+            assert(Matches(image, expected));
+            if (image.data) ++included;
+            assert(Matches(Trial2cBootValue(empty, flag.name, Platform::Nvidia, flag.phase,
+                                            arm.preset, false), expected));
+            assert(!Trial2cBootValue(journal, flag.name, Platform::Nvidia, flag.phase, arm.preset, true).data);
+        }
+        assert(included == 14 - arm.omittedCount);
+        for (const auto* name : {"nv-xwayland-dri3", "nv-aux-frame-unlock", "nv-drm-pages"}) {
+            const auto index = Index(name);
+            assert(Matches(Trial2cBootValue(explicitChoice, name, Platform::Nvidia, kFlags[index].phase,
+                                            arm.preset, false), explicitChoice.saved[index]));
+        }
+    }
+    assert(DecodeTrial2cPreset('1') == Trial2cPreset::All);
+    for (const char invalid : {'0', 'd', 'A', '\0'})
+        assert(DecodeTrial2cPreset(invalid) == Trial2cPreset::None);
 
     brook::BootProtocol boot{};
     assert(!Trial2cBootScope(nullptr));
@@ -106,11 +150,11 @@ void Trial2cDefaults()
     assert(Trial2cBootScope(&boot));
     assert(!brook::BootHasFeatureFiles(&boot));
     assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
-                                   Trial2cBootScope(&boot), false), "2m"));
+                                   Trial2cBootScope(&boot) ? Trial2cPreset::All : Trial2cPreset::None, false), "2m"));
     assert(!Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
-                            Trial2cBootScope(&boot), true).data);
+                            Trial2cBootScope(&boot) ? Trial2cPreset::All : Trial2cPreset::None, true).data);
     assert(Matches(Trial2cBootValue(explicitChoice, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
-                                   Trial2cBootScope(&boot), false), "4k"));
+                                   Trial2cBootScope(&boot) ? Trial2cPreset::All : Trial2cPreset::None, false), "4k"));
     boot.bootStick.trial = BROOK_STICK_TRIAL_NONE;
     assert(!Trial2cBootScope(&boot));
     boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
