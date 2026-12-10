@@ -388,6 +388,82 @@ int main() {
     CHECK(pm.Feed(P(3000, 2000, 60, 2)).dx == 0);
     CHECK(pm.fingerHistogram[0] >= 1);
 
+    // Dell d2ea6990 lastlog: this exact pad (identify 0x014718, caps 0xd00123,
+    // ext0c 0x12e800, max 0xb1f193, no min query, mode 0xc5) sent 2015 valid
+    // packets with no sync rejects, but only 26 events were queued. Replay
+    // byte-level streams through the same decode and configuration path as
+    // mouse.cpp (SynapticsQueryAll/SynapticsTryEnable/SynapticsByte).
+    {
+        const uint8_t rid[3] = {0x01, 0x47, 0x18}, rcap[3] = {0xd0, 0x01, 0x23};
+        const uint8_t r0c[3] = {0x12, 0xe8, 0x00}, rmax[3] = {0xb1, 0xf1, 0x93};
+        const auto dellId = SynapticsDecodeIdentify(rid);
+        auto dellCaps = SynapticsDecodeCaps(rcap, dellId);
+        dellCaps.ext0c = SynapticsWord(r0c);
+        CHECK(dellId.valid && dellCaps.valid && dellCaps.clickpad() && dellCaps.agm());
+        CHECK(dellCaps.maxCoords() && !dellCaps.minCoords());
+        CHECK(SynapticsModeByte(dellCaps) == 0xc5);
+        const auto range = SynapticsDecodeRange(rmax, nullptr);
+        CHECK(range.reportedMax && range.xMax == 5666 && range.yMax == 4734 && range.xMin == 1472);
+        SynapticsGestureConfig dellCfg;
+        SynapticsSetButtonAreas(dellCfg, range, dellCaps.clickpad());
+
+        struct Tally { int packets = 0, moved = 0, sumX = 0, sumY = 0, downs = 0, ups = 0; uint8_t buttons = 0; };
+        // One packet through the byte validator and decoder, as the IRQ path does.
+        auto feed = [&](SynapticsGesture& g, Tally& t, int x, int y, int z, int w, bool click) {
+            uint8_t b[6]; Encode(x, y, z, w, click, true, b);
+            for (unsigned i = 0; i < 6; ++i) CHECK(SynapticsByteValid(i, b[i]));
+            const auto o = g.Feed(SynapticsDecodePacket(b, dellCaps.clickpad()));
+            ++t.packets;
+            if (o.dx || o.dy) { ++t.moved; t.sumX += o.dx; t.sumY += o.dy; }
+            if ((o.buttons & 1) && !(t.buttons & 1)) ++t.downs;
+            if (!(o.buttons & 1) && (t.buttons & 1)) ++t.ups;
+            t.buttons = o.buttons;
+        };
+        // Deterministic pressure wobble of +-amp around a mean (image sensors
+        // report Z with a few counts of noise per packet).
+        auto wobble = [](int i, int amp) { static const int k[8] = {0, 3, -2, 4, -4, 1, -3, 2}; return k[i & 7] * amp / 4; };
+
+        // A normal-pressure swipe: finger down, 60 packets right and up, lift.
+        {
+            SynapticsGesture g(dellCfg); Tally t;
+            for (int i = 0; i < 60; ++i) feed(g, t, 2500 + 12 * i, 2500 + 6 * i, 60 + wobble(i, 8), 6, false);
+            for (int i = 0; i < 3; ++i) feed(g, t, 3220, 2860, 0, 0, false);
+            CHECK(t.moved >= 55 && t.sumX > 0 && t.sumY < 0);
+        }
+        // The same swipe with a light contact whose pressure hovers around the
+        // touch threshold (Z 18..32): once a touch has started it must keep
+        // tracking until the finger really lifts, not re-anchor on every
+        // packet that dips below touchZ and drop all motion.
+        {
+            SynapticsGesture g(dellCfg); Tally t;
+            for (int i = 0; i < 60; ++i) feed(g, t, 2500 + 12 * i, 2500 + 6 * i, 26 + wobble(i, 8), 6, false);
+            for (int i = 0; i < 3; ++i) feed(g, t, 3220, 2860, 0, 0, false);
+            CHECK(t.moved >= 50);
+            CHECK(t.sumX >= 60 * 12 * 42 * 80 / 100 / 256 - 2 && t.sumY < 0);
+        }
+        // Clickpad press and release in the main area (button bit mirrored in
+        // byte 3), then a click-drag: one left down/up pair, drag moves.
+        {
+            SynapticsGesture g(dellCfg); Tally t;
+            for (int i = 0; i < 5; ++i) feed(g, t, 3000, 3000, 30 + 10 * i, 6, false);
+            for (int i = 0; i < 8; ++i) feed(g, t, 3000, 3000, 110, 9, true);
+            for (int i = 0; i < 5; ++i) feed(g, t, 3000, 3000, 60, 6, false);
+            CHECK(t.downs == 1 && t.ups == 1 && t.moved == 0);
+            for (int i = 0; i < 12; ++i) feed(g, t, 3000, 3000, 90, 7, true);
+            for (int i = 0; i < 40; ++i) feed(g, t, 3000 + 15 * i, 3000, 90 + wobble(i, 8), 7, true);
+            for (int i = 0; i < 3; ++i) feed(g, t, 3600, 3000, 0, 0, false);
+            CHECK(t.downs == 2 && t.ups == 2 && t.moved >= 20 && t.sumX > 0);
+        }
+        // Two-finger scroll still needs a firm contact: a light two-finger
+        // hover that started firm and dipped under touchZ does not scroll.
+        {
+            SynapticsGesture g(dellCfg); int ticks = 0;
+            for (int i = 0; i < 4; ++i) g.Feed(P(3000, 2000 + 10 * i, 70, 0));
+            for (int i = 1; i <= 20; ++i) ticks += g.Feed(P(3000, 2000 + 60 * i, 18, 0)).scrollY;
+            CHECK(ticks == 0);
+        }
+    }
+
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
     std::printf("test_synaptics_touchpad: all passed\n");
     return 0;

@@ -160,6 +160,11 @@ inline SynapticsPacket SynapticsDecodePacket(const uint8_t b[6], bool clickpad) 
 
 struct SynapticsGestureConfig {
     int32_t touchZ = 25;          // pressure needed to count as a finger
+    // A touch that has started stays down until Z falls below this (libinput
+    // style hysteresis). Without it a light contact whose Z wobbles around
+    // touchZ re-anchors on every dip and produces no motion (Dell d2ea6990:
+    // 2015 valid packets, 26 queued events).
+    int32_t releaseZ = 10;
     int32_t palmW = 12;           // widths at or above this are palms
     int32_t palmZ = 200;          // pressures at or above this are palms
     int32_t jumpUnits = 800;      // per-packet motion larger than this is a reposition
@@ -227,7 +232,7 @@ public:
     // re-establish a stable touch before any motion or scroll.
     bool Reset() {
         ++resets;
-        lastFingers_ = 0; haveAnchor_ = false; haveAgm_ = false; stable_ = 0;
+        lastFingers_ = 0; haveAnchor_ = false; haveAgm_ = false; stable_ = 0; touching_ = false;
         fracX_ = fracY_ = scrollAccX_ = scrollAccY_ = 0; fine120X_ = fine120Y_ = 0; lastZ_ = 0;
         haveContact_ = false; contactRaw_ = 0;
         return EndScroll();
@@ -246,7 +251,7 @@ public:
             agmX_ = p.agmX; agmY_ = p.agmY; haveAgm_ = true;
             return o;
         }
-        const int fingers = Fingers(p);
+        const int fingers = TrackFingers(p);
         ++fingerHistogram[fingers > 3 ? 3 : fingers];
         // Buttons: the press picks left or right from the contact positions
         // (ChooseClick) and keeps that button until release.
@@ -306,7 +311,7 @@ public:
             // previous packet pressed, a few consecutive packets since touch
             // down, and plausible per-packet travel. Anything else is dropped
             // and the accumulators cleared so no stale fraction can fire later.
-            if (prevZ < cfg_.touchZ || stable_ < cfg_.scrollStablePackets ||
+            if (p.z < cfg_.touchZ || prevZ < cfg_.touchZ || stable_ < cfg_.scrollStablePackets ||
                 Abs(dx) > cfg_.scrollJumpUnits || Abs(dy) > cfg_.scrollJumpUnits) {
                 if (stable_ >= cfg_.scrollStablePackets) ++scrollRejected;
                 scrollAccX_ = scrollAccY_ = 0; fine120X_ = fine120Y_ = 0;
@@ -349,6 +354,17 @@ public:
     }
 
 private:
+    // Fingers() with touch hysteresis: a new touch needs touchZ, an existing
+    // one holds down to releaseZ. Palm and count rules are unchanged.
+    int TrackFingers(const SynapticsPacket& p) {
+        const int32_t hold = cfg_.releaseZ < cfg_.touchZ ? cfg_.releaseZ : cfg_.touchZ;
+        touching_ = p.z >= (touching_ ? hold : cfg_.touchZ);
+        if (!touching_) return 0;
+        SynapticsPacket q = p;
+        if (q.z < cfg_.touchZ) q.z = cfg_.touchZ;
+        return Fingers(q);
+    }
+
     bool EndScroll() {
         const bool ended = scrolling_;
         scrolling_ = false;
@@ -433,6 +449,7 @@ private:
     SynapticsGestureConfig cfg_;
     int lastFingers_ = 0;
     bool haveAnchor_ = false;
+    bool touching_ = false;         // touch hysteresis state (TrackFingers)
     bool scrolling_ = false;
     int32_t ax_ = 0, ay_ = 0, fracX_ = 0, fracY_ = 0, scrollAccX_ = 0, scrollAccY_ = 0;
     int32_t fine120X_ = 0, fine120Y_ = 0;
