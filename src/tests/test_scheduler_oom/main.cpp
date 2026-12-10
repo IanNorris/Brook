@@ -87,5 +87,23 @@ int main() {
     assert(!SchedulerOomGroupPresent(10,100)); // reused PID cannot delay old completion
     assert(SchedulerOomGroupPresent(10,200));
     g_processCount=0;assert(!SchedulerOomCommitVictim(&anchor,&space,200));
+    static Process group[MAX_PROCESSES - 1]{};
+    g_processCount = MAX_PROCESSES - 1;
+    for (uint16_t pid = 1; pid < MAX_PROCESSES; ++pid) {
+        auto& target = group[pid - 1];
+        target.pid = pid;
+        target.tgid = 1;
+        target.incarnation = pid;
+        target.leaderIncarnation = 1;
+        target.isThread = pid != 1;
+        target.refCount = 1;
+        target.state = ProcessState::Ready;
+        g_allProcesses[pid - 1] = &target;
+    }
+    SchedulerRequestFatalSignal(group, 9);
+    for (const auto& target : group)
+        assert(target.state == ProcessState::Terminated && target.refCount == 1 &&
+               target.tgidExiting && target.reapable);
+    assert(fatalRequests == 2 + g_processCount);
     std::puts("OOM scheduler: service/shared-AS exclusion, stale identity/exec rejection, atomic latches and async request PASS");
 }

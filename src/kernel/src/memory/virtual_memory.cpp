@@ -50,7 +50,7 @@ static IrqSpinLock g_userPtLock;
 // tables use a separate directory so the two page-table lock domains cannot
 // race. Kernel tables persist, while a user L1's sidecar retires with its frame.
 static PteOwnerSidecars g_userOwnerSidecars, g_kernelOwnerSidecars;
-static_assert(PteOwnerSidecars::Escape==PTE_PID_CAPACITY-1);
+static_assert(PteOwnerSidecars::Escape==PTE_OWNER_ESCAPE);
 // The kernel's PML4 physical address, captured at init time.
 static PhysicalAddress g_kernelCR3{};
 static uint64_t g_directMapEnd;

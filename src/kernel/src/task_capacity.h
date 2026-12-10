@@ -2,11 +2,9 @@
 #include <stdint.h>
 
 namespace brook {
-// The owner namespace reserves zero for the kernel and can tag all 4096
-// planned user/task IDs exactly. The scheduler already reserves task ID zero.
-inline constexpr uint32_t MappingOwnerCapacity=4097;
-inline constexpr uint32_t TaskIdCapacity=1024;
-static_assert(TaskIdCapacity<=MappingOwnerCapacity);
+// Task ID zero is reserved. Mapping owner zero remains valid for the kernel.
+inline constexpr uint32_t TaskIdCapacity = 4097;
+inline constexpr uint32_t MappingOwnerCapacity = TaskIdCapacity;
 
 // All ID counts are system-wide and exclude per-CPU idle contexts (PID 0).
 struct TaskIdStats {

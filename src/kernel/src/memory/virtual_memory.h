@@ -44,8 +44,9 @@ static constexpr uint64_t PTE_COW_BIT    = (1ULL << 52); // COW: page was writab
 static constexpr uint64_t PTE_HIDDEN_BIT = (1ULL << 8);
 inline bool VmmLeafBacked(uint64_t leaf) { return (leaf & (VMM_PRESENT | PTE_HIDDEN_BIT)) != 0; }
 static constexpr uint64_t PTE_PID_SHIFT  = 53;
-static constexpr uint64_t PTE_PID_MASK   = (0x3FFULL << PTE_PID_SHIFT); // 10 bits = max 1024 PIDs
+static constexpr uint64_t PTE_PID_MASK   = (0x3FFULL << PTE_PID_SHIFT); // 10-bit inline owner tag; all ones selects an exact sidecar entry
 static constexpr uint64_t PTE_PID_CAPACITY = (PTE_PID_MASK >> PTE_PID_SHIFT) + 1;
+static constexpr uint64_t PTE_OWNER_ESCAPE = PTE_PID_CAPACITY - 1;
 // The last inline value escapes to exact, table-scoped owner metadata.
 
 // Base of the VMALLOC virtual address region.
