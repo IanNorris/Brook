@@ -1,4 +1,5 @@
 #include "fido_hidraw.h"
+#include "kernel_constinit.h"
 
 #include "devtmpfs.h"
 #include "device_discovery.h"
@@ -87,7 +88,7 @@ struct HidrawFile {
 };
 
 namespace {
-HidrawFile files[MaxFiles];
+BROOK_CONSTINIT HidrawFile files[MaxFiles]{};
 
 int ReadReport(HidrawFile& file, uint8_t* out)
 {

@@ -40,6 +40,7 @@
 // retried in the same boot. The direct nv-disp path and the GOP are not
 // touched: only GSP/SEC2 falcon registers are written.
 #include "nv_gsp_live.h"
+#include "kernel_constinit.h"
 #include "nv_dp_rm.h"
 #include "nv_disp_underflow.h"
 #include "nv_gsp/nv_gsp_p3.h"
@@ -214,7 +215,7 @@ struct Bar0Bus {
     uint64_t now_us() { return NowUs(); }
     void mark(const char* p, const char* s) { phase = p; step = s; }
 };
-Bar0Bus g_bus;   // .bss
+BROOK_CONSTINIT Bar0Bus g_bus{};   // .bss
 
 // ---------------------------------------------------------- live state
 struct Gpu { uint8_t bus = 0, dev = 0, fn = 0; uint64_t bar0 = 0; bool ok = false; };
@@ -3151,9 +3152,9 @@ void CensusComm(Out& o, uint32_t pid) {
     o.ks("comm", comm);
 }
 struct CensusRow { uint32_t pid, files; nvdrm::CensusTotals t; };
-NvDrmCensusFile g_censusFiles[32];   // verbs are serialised (g_busy)
+BROOK_CONSTINIT NvDrmCensusFile g_censusFiles[32]{};   // verbs are serialised (g_busy)
 nvdrm::CensusDetail g_censusDetail;
-CensusRow g_censusRows[32];
+BROOK_CONSTINIT CensusRow g_censusRows[32]{};
 void CensusBarOwner(Out& o, uint32_t pid) {
     constexpr uint32_t cap = 8;
     nvdrm::MemoryOwnerSnapshot owners[cap];

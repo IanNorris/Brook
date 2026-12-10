@@ -1,4 +1,5 @@
 #include "session_lock.h"
+#include "kernel_constinit.h"
 #include "agent_status.h"
 #include "../../shared/brook_debug_frame.h"
 #include "core_dump.h"
@@ -232,7 +233,7 @@ static bool     g_loopbackDraining = false;  // guarded by g_loopbackLock
 // TODO: Replace with per-process dynamic socket pool to support high socket
 // counts. The current global fixed table limits the whole system to
 static constexpr uint32_t MAX_SOCKETS = 1024;
-static Socket g_sockets[MAX_SOCKETS];
+BROOK_CONSTINIT static Socket g_sockets[MAX_SOCKETS]{};
 // Slot-owned, like Socket::lock: never clear or reinitialise on reuse.
 static KMutex g_tcpSendGates[MAX_SOCKETS];
 static KMutex g_tcpAsyncProducerGates[MAX_SOCKETS];

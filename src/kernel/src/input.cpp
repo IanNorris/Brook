@@ -1,4 +1,5 @@
 #include "flight_recorder_runtime.h"
+#include "kernel_constinit.h"
 #include "flight_recorder_hotkey.h"
 #include "session_lock.h"
 #include "input.h"
@@ -110,7 +111,7 @@ struct RegisteredInput {
     InputOrigin origin;
     FlightRecorderHotkey flightHotkey;
 };
-static RegisteredInput g_inputDevices[INPUT_MAX_DEVICES];
+BROOK_CONSTINIT static RegisteredInput g_inputDevices[INPUT_MAX_DEVICES]{};
 static uint32_t g_inputDeviceCount;
 static IrqSpinLock g_inputRegistryLock;
 

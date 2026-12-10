@@ -5,6 +5,7 @@
 // (interrupts enabled, may touch user memory). See compat_census.h.
 
 #include "compat_census_runtime.h"
+#include "kernel_constinit.h"
 #include "compat_census.h"
 #include "apic.h"
 #include "bridge_reply.h"
@@ -22,12 +23,12 @@ constexpr uint64_t kEnoent = 2, kEnodev = 19, kEinval = 22, kEnotty = 25, kEnosy
                    kEnoprotoopt = 92, kEprotonosupport = 93, kEsocktnosupport = 94,
                    kEopnotsupp = 95, kEafnosupport = 97;
 
-CompatCensusTable<512> g_compatCensus;
-CompatCensusTable<128> g_compatProcesses;
+BROOK_CONSTINIT CompatCensusTable<512> g_compatCensus{};
+BROOK_CONSTINIT CompatCensusTable<128> g_compatProcesses{};
 
 // Debug commands are serial per listener; a busy flag protects the single
 // static snapshot buffer if two listeners ask at once.
-CompatEntry g_compatSnapshot[512];
+BROOK_CONSTINIT CompatEntry g_compatSnapshot[512]{};
 uint32_t g_compatSnapshotBusy;
 
 bool Unsupported(uint64_t error)

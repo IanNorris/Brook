@@ -10,6 +10,7 @@
 // on). States that stop the LAPIC timer (C3/C6) are refused without ARAT.
 // The invariant TSC keeps counting in every C-state used here.
 #include "cpu_idle.h"
+#include "kernel_constinit.h"
 #include "cpu.h"
 #include "smp.h"
 #include "spinlock.h"
@@ -33,7 +34,7 @@ inline uint64_t Rdtsc() { uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), 
 
 Platform g_platform;
 MonitorLine g_monitor[CpuIdleMaxCpus];
-CpuIdlePerCpu g_cpu[CpuIdleMaxCpus];
+BROOK_CONSTINIT CpuIdlePerCpu g_cpu[CpuIdleMaxCpus]{};
 
 // Published choice: hint (-1 = HLT) and ECX packed so idle loops read one word.
 volatile int64_t g_choice = -1;            // (ecx << 32) | (uint32_t)hint, or -1

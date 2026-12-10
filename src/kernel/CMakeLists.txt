@@ -890,6 +890,9 @@ set_property(TARGET kernel APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/linker.ld" "${KERNEL_CAPABILITIES_SCRIPT}")
 add_custom_command(TARGET kernel POST_BUILD
     BYPRODUCTS "${KERNEL_CAPABILITIES_JSON}"
+    # The kernel never runs .init_array: dynamically initialized globals
+    # would stay zero (see kernel_constinit.h). Fail the link instead.
+    COMMAND ${BROOK_PYTHON3} "${BROOK_ROOT}/scripts/check_kernel_init_array.py" "$<TARGET_FILE:kernel>"
     COMMAND ${BROOK_PYTHON3} "${KERNEL_CAPABILITIES_SCRIPT}"
             "$<TARGET_FILE:kernel>" --output "${KERNEL_CAPABILITIES_JSON}"
     COMMAND ${BROOK_PYTHON3} "${BROOK_ROOT}/scripts/gen_ksym_table.py"
