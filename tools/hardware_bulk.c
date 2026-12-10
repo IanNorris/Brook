@@ -438,6 +438,11 @@ int main(int argc,char** argv){
     struct pollfd wait={listener,POLLIN,0};if(poll(&wait,1,60000)<=0){result=6;goto done;}
 #endif
     client=accept(listener,NULL,NULL);if(client<0){result=7;goto done;}
+#ifdef BROOK_BRIDGE_V3_PAIRED_HELPER
+    // The launch ticket is for exactly this connection.
+    close(listener);
+    listener=-1;
+#endif
 #ifdef BROOK_BRIDGE_V3
     if(BridgeV3PosixAccept(&transport,client,BrookBridgeV3Bulk,1u<<operation,argv[1],argv[2])) {
         fputs("HWBULK_AUTH_REFUSED version=3\n",stderr);result=10;goto done;

@@ -378,7 +378,7 @@ bool AuthenticatePaired(Session& session, const uint8_t (&client)[BrookBridgeV3C
     // The signed challenge permits the pinned client to learn a new boot.
     // Only an exact boot pin qualifies for READY or command dispatch.
     return BrookBridgeV3ProveDevice(server,&challenge,client,deviceSeed.bytes) &&
-        WriteExact(session.socket,server,sizeof(server),deadline) &&
+        grant.Current() && WriteExact(session.socket,server,sizeof(server),deadline) &&
         BrookUpdateEqual(bootId,request.boot_id,sizeof(bootId)) &&
         ReadExact(session.socket,proof,sizeof(proof),deadline) &&
         BrookBridgeV3VerifyPaired(proof,key,client,server) &&

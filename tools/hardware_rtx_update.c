@@ -635,6 +635,11 @@ int main(int argc, char** argv) {
     if (BridgeV3PosixWaitListener(&transport,listener) <= 0) { result = 6; goto out; }
     client = accept(listener, NULL, NULL);
     if (client < 0) { result = 7; goto out; }
+#ifdef BROOK_BRIDGE_V3_PAIRED_HELPER
+    // The launch ticket is for exactly this connection.
+    close(listener);
+    listener=-1;
+#endif
     if (BridgeV3PosixAccept(&transport, client, BrookBridgeV3Update, 1u << STICK_OPERATION, argv[1], argv[2])) {
         fputs("HWRTXUP_AUTH_REFUSED version=3\n", stderr);
         result = 10; goto out;
