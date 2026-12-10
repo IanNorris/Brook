@@ -5241,6 +5241,13 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                 kRmStatusTransport | uint32_t(api.q);
             return result.controlOk;
         };
+        struct ActiveObservation {
+            uint64_t atUs;
+            uint32_t id;
+            unsigned generation;
+            bool ok;
+        };
+        static ActiveObservation observed[2]{};
         const auto sample = [&](const char* phase, const DpRmCtrl* packet = nullptr, bool after = false) {
             if (!trace) return;
             DpRmTraceSample row{phase};
@@ -5255,26 +5262,24 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                 row.status = after ? result.status : 0;
                 row.controlOk = after && result.controlOk;
             }
-            // Keep the extra GET_ACTIVE controls out of the recovery result
-            // and its time budget. Both share the existing nv-aux ownership.
-            const uint64_t begin = NowUs(), oldDeadline = g_rm->wait_deadline_us;
-            if (after) trace->capture(trace->context);
-            g_rm->wait_deadline_us = NowUs() + 15000;
+            // Only the ordinary validated route query populates this cache.
+            // An extra timed-out RM_CONTROL could leave a stale reply for
+            // DP_CTRL, which uses the same outer RPC function.
+            const uint64_t now = NowUs();
             for (unsigned index = 0; index < 2; ++index) {
-                if (NowUs() >= g_rm->wait_deadline_us) break;
-                DpRmActive state{0, index, 0, 0};
-                if (api.Control(client, kDpDisplayObject, kRmGetActive, &state, sizeof(state))) {
+                const auto& state = observed[index];
+                if (state.generation == trace->generation && state.ok) {
                     row.activeOk |= 1u << index;
-                    row.ids[index] = state.displayId;
+                    row.ids[index] = state.id;
+                    row.ageUs[index] = now - state.atUs;
                 }
             }
-            if (!after) trace->capture(trace->context);
             trace->sample(trace->context, row);
-            g_rm->wait_deadline_us = oldDeadline + (NowUs() - begin);
         };
         stage = "active display";
         DpRmActive active{0, head, 0, 0};
         const bool gotActive = control(kRmGetActive, &active, sizeof(active));
+        if (trace && head < 2) observed[head] = {NowUs(), active.displayId, trace->generation, gotActive};
         result.displayId = active.displayId;
         if (!gotActive || !active.displayId || (active.displayId & (active.displayId - 1))) {
             sample("no-active");

@@ -101,6 +101,33 @@ static void TestRecoveryTrace()
     CHECK(trace.requests == 1); // repeating on does not refill a running trace
 }
 
+static void TestNativeRecovery()
+{
+    DpReconnect native;
+    native.Remember(0x14, 4);
+    native.RememberEdid(17);
+    native.Pause();
+    // RM sees no active head and never touches a trained native stream.
+    for (unsigned i = 0; i < DpReconnect::MaxAttempts; ++i) {
+        native.Attempt(native.nextAttempt, 0);
+        native.RestoreOutcome(false, DpRmMayChangeStream(kRmGetActive));
+    }
+    CHECK(native.Exhausted() && !native.NeedsRelink(DpLinkState::Trained));
+    CHECK(!native.Observe(200000, native.SinkMatches(true, 18)));
+    CHECK(!native.Observe(202000, native.SinkMatches(true, 17)));
+    CHECK(native.Observe(204000, native.SinkMatches(true, 17)));
+    CHECK(!native.paused && !native.Exhausted());
+
+    // A real failed mutation remains unresolved, even if a later lookup
+    // refuses and the sink has since reported lane lock.
+    native.Pause();
+    native.RestoreOutcome(false, DpRmMayChangeStream(kRmDpCtrl));
+    native.RestoreOutcome(false, DpRmMayChangeStream(kRmGetOutput));
+    CHECK(native.NeedsRelink(DpLinkState::Trained) && !native.Observe(400000, true));
+    native.RestoreOutcome(true, DpRmMayChangeStream(kRmDpConfigStream));
+    CHECK(!native.Observe(400001, true) && native.Observe(402001, true));
+}
+
 static void TestEdid()
 {
     SlowAux slow(1);
@@ -130,6 +157,7 @@ static void TestEdid()
 int main()
 {
     TestRecoveryTrace();
+    TestNativeRecovery();
     const uint8_t down[6]{}, one[6]{0x07, 0, 1}, two[6]{0x77, 0, 1}, four[6]{0x77, 0x77, 1};
     const uint8_t noAlign[6]{0x77, 0x77, 0}, noSymbol[6]{0x77, 0x37, 1};
     CHECK(!DpLinkTrained(down, 4) && DpLinkTrained(one, 1));

@@ -11,6 +11,10 @@ constexpr uint32_t kRmGetOutput = 0x73028b;
 constexpr uint32_t kRmDpCtrl = 0x731343;
 constexpr uint32_t kRmDpConfigStream = 0x731362;
 constexpr uint32_t kRmHotplugNotify = 1, kRmDpIrqNotify = 7;
+constexpr bool DpRmMayChangeStream(uint32_t command)
+{
+    return command == kRmDpCtrl || command == kRmDpConfigStream;
+}
 
 struct DpRmResult {
     uint32_t command = 0, status = 0, displayId = 0, trainError = 0, retryMs = 0;
@@ -20,15 +24,16 @@ struct DpRmResult {
 struct DpRmTraceSample {
     const char* phase;
     uint32_t ids[2]{};
+    uint64_t ageUs[2]{};
     uint32_t activeOk = 0;
     uint32_t wantedCommand = 0, wantedData = 0;
     uint32_t command = 0, data = 0, error = 0, retryMs = 0, status = 0;
     bool training = false, controlOk = false;
 };
 struct DpRmTraceObserver {
-    void (*capture)(void*);
     void (*sample)(void*, const DpRmTraceSample&);
     void* context;
+    unsigned generation;
 };
 struct DpRmActive { uint32_t subdevice, head, flags, displayId; };
 struct DpRmOutput {

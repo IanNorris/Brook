@@ -219,6 +219,13 @@ struct DpReconnect {
         rmRetryUntil = now + retryMs;
     }
 
+    void RestoreOutcome(bool restored, bool mayHaveChangedStream)
+    {
+        // Failed discovery cannot create repair debt on a native stream:
+        // no training or stream-config request was sent.
+        streamPending = !restored && (streamPending || mayHaveChangedStream);
+    }
+
     bool Observe(uint64_t now, bool trained)
     {
         if (!trained || streamPending || manualPending) {

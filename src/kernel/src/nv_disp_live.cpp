@@ -1259,6 +1259,18 @@ bool DpRouteAttached(unsigned head)
                                                 : nvdisp::c57d::SOR_PROTOCOL_DP_B);
 }
 
+bool DpPresenterModeIntact(unsigned head)
+{
+    if (!head) return g_driver.Head0Intact();
+    // Head 1's native enable sequence owns window 2. RM's active-display
+    // book can lack that head even while the pinned SOR/raster is scanning.
+    return g_head.st.enabled && g_head.st.windowLive &&
+        g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore, nvdisp::c57d::HeadRasterSize(head))) ==
+            g_head.cfg.mode.rasterSize &&
+        (g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore,
+            nvdisp::c57d::WindowSetControl(nvdisp::kDriverWindow[head]))) & 0xfu) == head;
+}
+
 bool DpHpd(unsigned head)
 {
     DpWatchIo io;
@@ -1317,68 +1329,90 @@ bool DpFixedSst(NvAux<Io>& aux)
 }
 
 #if defined(BROOK_NV_GSP)
+struct DpTraceLinkConfig {
+    uint64_t at = 0;
+    unsigned generation = 0;
+    uint8_t rate = 0, lanes = 0;
+};
+DpTraceLinkConfig g_dpTraceConfig[2]{};
+
 struct DpTraceCapture {
-    unsigned head, request, generation;
-    uint64_t sampledAt;
+    unsigned head, request, generation, count = 0;
     struct AuxReply {
         int result = -6;
         uint32_t bytes = 0;
         uint8_t data[3]{};
-    };
-    struct Route {
-        uint32_t sorCtl;
-        uint64_t epoch;
-        bool hpd;
-        AuxReply lane, config, power;
-    } routes[2]{};
+    } power{};
+    struct Phase {
+        nvdisp::DpRmTraceSample rm;
+        uint64_t sampledAt;
+        struct Route {
+            uint32_t sorCtl;
+            uint64_t epoch;
+            bool hpd;
+            AuxReply lane;
+            DpTraceLinkConfig config;
+        } routes[2];
+    } phases[2]{};
 };
 
-void DpTraceRead(void* context)
+void DpTraceCaptureSample(void* context, const nvdisp::DpRmTraceSample& sample)
 {
     auto& trace = *static_cast<DpTraceCapture*>(context);
-    trace.sampledAt = ApicTickCount();
+    if (trace.count >= 2) return;
+    auto& phase = trace.phases[trace.count++];
+    phase.rm = sample;
+    phase.sampledAt = ApicTickCount();
     for (unsigned head = 0; head < NvGlassHeads; ++head) {
         const auto route = kDpWatchRoutes[head];
-        auto& row = trace.routes[head];
-        row = {};
+        auto& row = phase.routes[head];
         row.sorCtl = g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore, nvdisp::c57d::SorSetControl(route.sor)));
         row.epoch = g_presenter[head].linkEpoch;
         row.hpd = DpHpd(head);
+        row.config = g_dpTraceConfig[head];
         if (!row.hpd || DpIdleBlankedAux() == route.aux) continue;
         DpWatchIo io;
         NvAux<DpWatchIo> aux{io, route.aux};
         const int acquired = aux.Acquire();
-        const auto read = [&](DpTraceCapture::AuxReply& reply, uint32_t reg, uint32_t size) {
-            reply.result = acquired ? acquired : aux.Xfer(kAuxNativeRead, reg, reply.data, size, 1);
-            if (!reply.result) reply.bytes = size;
-        };
-        read(row.lane, nvdisp::kDpcdLaneStatus, 3);
-        read(row.config, 0x100, 2);
-        read(row.power, nvdisp::kDpcdPower, 1);
+        row.lane.result = acquired;
+        if (acquired == 0) {
+            uint32_t size = 3;
+            row.lane.result = aux.Xfer(kAuxNativeRead, nvdisp::kDpcdLaneStatus, row.lane.data, size, 1);
+            if (!row.lane.result) row.lane.bytes = size;
+        }
         if (acquired == 0 || acquired == -17) aux.Release();
     }
 }
 
-void DpTraceSample(void* context, const nvdisp::DpRmTraceSample& sample)
+void DpTraceReport(const DpTraceCapture& trace)
 {
-    const auto& trace = *static_cast<DpTraceCapture*>(context);
-    for (unsigned head = 0; head < NvGlassHeads; ++head) {
-        const auto route = kDpWatchRoutes[head];
-        const auto& row = trace.routes[head];
-        KPrintf("nv-dp-trace: gen=%u req=%u target=%u %s ms=%lu h=%u id=%x idok=%u aux=%u sor=%u/%u arm=%x hpd=%u epoch=%lu\n",
-            trace.generation, trace.request, trace.head, sample.phase, (unsigned long)trace.sampledAt, head,
-            sample.ids[head], (sample.activeOk >> head) & 1u, route.aux, route.sor, route.link,
-            row.sorCtl, unsigned(row.hpd), (unsigned long)row.epoch);
-        KPrintf("nv-dp-trace: gen=%u req=%u %s h=%u dpcd=%02x%02x%02x rc=%d/%u cfg=%02x%02x rc=%d/%u d0=%02x rc=%d/%u\n",
-            trace.generation, trace.request, sample.phase, head,
-            row.lane.data[0], row.lane.data[1], row.lane.data[2], row.lane.result, row.lane.bytes,
-            row.config.data[0], row.config.data[1], row.config.result, row.config.bytes,
-            row.power.data[0], row.power.result, row.power.bytes);
+    if (!trace.request) return;
+    KPrintf("nv-dp-trace: gen=%u req=%u target=%u preflight_d0=%02x rc=%d/%u\n",
+        trace.generation, trace.request, trace.head, trace.power.data[0], trace.power.result, trace.power.bytes);
+    for (unsigned index = 0; index < trace.count; ++index) {
+        const auto& phase = trace.phases[index];
+        const auto& sample = phase.rm;
+        for (unsigned head = 0; head < NvGlassHeads; ++head) {
+            const auto route = kDpWatchRoutes[head];
+            const auto& row = phase.routes[head];
+            const bool configKnown = row.config.generation == trace.generation;
+            KPrintf("nv-dp-trace: gen=%u req=%u %s ms=%lu h=%u id=%x idok=%u idage_us=%lu\n",
+                trace.generation, trace.request, sample.phase, (unsigned long)phase.sampledAt, head,
+                sample.ids[head], (sample.activeOk >> head) & 1u, (unsigned long)sample.ageUs[head]);
+            KPrintf("nv-dp-trace: gen=%u req=%u %s h=%u aux=%u sor=%u/%u arm=%x hpd=%u epoch=%lu\n",
+                trace.generation, trace.request, sample.phase, head, route.aux, route.sor, route.link,
+                row.sorCtl, unsigned(row.hpd), (unsigned long)row.epoch);
+            KPrintf("nv-dp-trace: gen=%u req=%u %s h=%u dpcd=%02x%02x%02x rc=%d/%u cfg=%02x%02x cfgok=%u cfgage_ms=%lu\n",
+                trace.generation, trace.request, sample.phase, head,
+                row.lane.data[0], row.lane.data[1], row.lane.data[2], row.lane.result, row.lane.bytes,
+                row.config.rate, row.config.lanes, unsigned(configKnown),
+                (unsigned long)(configKnown ? phase.sampledAt - row.config.at : 0));
+        }
+        if (sample.training)
+            KPrintf("nv-dp-trace: gen=%u req=%u %s wanted=%x/%x got=%x/%x status=%x ok=%u error=%x retry_ms=%u\n",
+                trace.generation, trace.request, sample.phase, sample.wantedCommand, sample.wantedData,
+                sample.command, sample.data, sample.status, unsigned(sample.controlOk), sample.error, sample.retryMs);
     }
-    if (sample.training)
-        KPrintf("nv-dp-trace: gen=%u req=%u %s wanted=%x/%x got=%x/%x status=%x ok=%u error=%x retry_ms=%u\n",
-            trace.generation, trace.request, sample.phase, sample.wantedCommand, sample.wantedData,
-            sample.command, sample.data, sample.status, unsigned(sample.controlOk), sample.error, sample.retryMs);
 }
 
 void DpTraceRetired(unsigned head, uint64_t sequence)
@@ -1450,6 +1484,14 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         ReadDpExact(aux, 0, caps, sizeof(caps), 3) && caps[0] >= 0x11 &&
         caps[1] >= recovery.rate && (caps[2] & 0x1f) >= recovery.lanes &&
         (!stream.enhancedFraming || (caps[2] & 0x80)) && DpFixedSst(aux);
+    const unsigned traceRequest = supported ? g_dpTrace.Request(head, ApicTickCount()) : 0;
+    DpTraceCapture traceCapture{head, traceRequest, g_dpTrace.generation};
+    if (traceRequest) {
+        uint32_t size = 1;
+        auto& observed = traceCapture.power;
+        observed.result = aux.Xfer(kAuxNativeRead, kDpcdPower, observed.data, size, 1);
+        if (!observed.result) observed.bytes = size;
+    }
     aux.Release();
     if (!supported) {
         result.stage = wake ? "sink D0" : "fixed SST capabilities";
@@ -1458,14 +1500,14 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
     }
 
     DpRmResult rm{};
-    const unsigned traceRequest = g_dpTrace.Request(head, ApicTickCount());
-    DpTraceCapture traceCapture{head, traceRequest, g_dpTrace.generation, 0};
-    const DpRmTraceObserver trace{DpTraceRead, DpTraceSample, &traceCapture};
+    const DpRmTraceObserver trace{DpTraceCaptureSample, &traceCapture, g_dpTrace.generation};
     g_underflow.h[head].InvalidateSample(); // this stream is about to be re-established
     NvDisplayMarkWritten();
     const bool restored = NvGspDpRetrainLocked(head, route.sor, route.link, recovery.rate,
         recovery.lanes, caps[2], caps[3], stream, rm, result.stage, traceRequest ? &trace : nullptr);
-    if (rm.command == kRmDpCtrl || rm.command == kRmDpConfigStream)
+    if (traceRequest) DpTraceReport(traceCapture);
+    const bool mayHaveChangedStream = DpRmMayChangeStream(rm.command);
+    if (mayHaveChangedStream)
         g_dpRmDisplayId[head] = rm.displayId;
     if (!restored) {
         KPrintf("nv-dp-watch: head=%u RM cmd=%x status=%x control_ok=%u id=%x dp_error=%x retry_ms=%u\n",
@@ -1475,7 +1517,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
                 caps[0], caps[1], caps[2], caps[3], rm.trainCommand, rm.trainData);
     }
     recovery.Attempt(ApicTickCount(), rm.retryMs);
-    recovery.streamPending = !restored;
+    recovery.RestoreOutcome(restored, mayHaveChangedStream);
     if (!restored) return;
 
     // The watcher also requires consecutive good samples before resetting
@@ -1552,6 +1594,10 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
                 if (config) {
                     lanes = link[1] & 0x1f;
                     rate = link[0];
+#if defined(BROOK_NV_GSP)
+                    if (g_dpTrace.enabled)
+                        g_dpTraceConfig[head] = {now, g_dpTrace.generation, link[0], link[1]};
+#endif
                 }
                 if (ReadDpExact(aux, nvdisp::kDpcdLaneStatus, status, 3)) {
                     const bool valid = config && nvdisp::DpLinkConfigValid(rate, lanes);
@@ -1610,7 +1656,7 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
     }
     if (reconnect.Observe(now, trained && rate == reconnect.rate && lanes == reconnect.lanes &&
                           reconnect.SinkMatches(watch.edidValid, watch.edidHash) &&
-                          g_driver.f[head].PresentDrained() && (head || g_driver.Head0Intact()))) {
+                          g_driver.f[head].PresentDrained() && DpPresenterModeIntact(head))) {
         RefreshDpPresenterLocked(head);
         __atomic_and_fetch(&g_dpPausedHeads, ~(1u << head), __ATOMIC_RELEASE);
         KPrintf("nv-dp-watch: head=%u readmit=stable hpd=%u train=0 refreshing scanout\n", head, unsigned(hpd));
@@ -3604,7 +3650,7 @@ void DpTraceVerb(const char* arg)
     const auto trace = g_dpTrace;
     const bool watched = __atomic_load_n(&g_dpWatchEnabled, __ATOMIC_ACQUIRE);
     NvAuxRelease(lock);
-    DebugReplyLine<384> reply;
+    BridgeReplyBuffer<DebugChannelSend> reply;
     reply.text("{");
     reply.field("enabled", trace.enabled);
     reply.text(",");

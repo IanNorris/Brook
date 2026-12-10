@@ -69,8 +69,6 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-dp-reconnect", "Recover a lost DisplayPort link without rebooting", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "on", nullptr, nullptr, 0},
-    {"nv-dp-trace", "Trace DisplayPort recovery and the first frame after reconnect", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-drm-gpu-stats", "NVIDIA job timing and occupancy counters", Phase::Runtime, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Live, LiveControl::NvidiaGpuStats},
     {"dell-gpu-prompt-wake", "Prompt Intel GPU completion wakeups", Phase::Boot, Platform::Intel,
@@ -177,6 +175,8 @@ inline constexpr Flag kFlags[] = {
     {"nv-dp-idle", "Turn off the DisplayPort monitor after inactivity (minutes)",
      Phase::Boot, Platform::Nvidia, Kind::Choice, "off", nullptr, "off|5|10|30", 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    {"nv-dp-trace", "Trace DisplayPort recovery and the first frame after reconnect", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

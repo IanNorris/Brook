@@ -169,7 +169,7 @@ template<typename B> struct NvDisplayDriver{
             const bool paused=pausedHeads&(1u<<o);
             if(paused)f[o].DropQueuedPresent();
             else f[o].TickVblank();
-            const auto retire = onRetire;
+            const auto retire = f[o].armed >= 0 ? onRetire : nullptr;
             const uint64_t before = retire ? f[o].flipLogN : 0;
             if(f[o].Poll(paused)==FlipState::Failed)OnFailure(o);
             else if(retire && f[o].flipLogN!=before)retire(o,f[o].flipLogN);
