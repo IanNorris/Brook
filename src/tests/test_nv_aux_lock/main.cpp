@@ -99,6 +99,36 @@ int main()
     }
     renderer.join();
 
+    // Contended reacquire reports before the owner releases, preserving
+    // the original ticket and blocking other contenders from barging.
+    NvAuxLock reacquire;
+    NvAuxAcquireAt(&reacquire, hold);
+    std::atomic<unsigned> reports{0};
+    std::atomic<bool> acquired{false};
+    std::thread present([&] {
+        uint64_t now = 0;
+        NvAuxAcquireWatchAt(&reacquire, submit, 100, [&] { return now += 10; },
+                            [&](uint64_t waited) {
+            if (waited != 100 || reports.fetch_add(1) != 0) std::abort();
+        });
+        acquired = true;
+        NvAuxRelease(&reacquire);
+    });
+    while (!reports.load()) std::this_thread::yield();
+    if (acquired.load() || SpinLockTryAcquire(&reacquire.gate) ||
+        __atomic_load_n(&reacquire.gate.next, __ATOMIC_RELAXED) != 2) std::abort();
+    NvAuxRelease(&reacquire);
+    present.join();
+    if (!acquired.load() || reports.load() != 1 || reacquire.Sites()) return 7;
+
+    // The same slot address can survive a route or link recovery change.
+    // Already completed DMA cannot then establish a fresh partial history.
+    const NvCeFrameDestination destination{0x200000, 31, 11};
+    if (!destination.Matches(0x200000, 31, 11) ||
+        destination.Matches(0x400000, 31, 11) ||
+        destination.Matches(0x200000, 32, 11) ||
+        destination.Matches(0x200000, 31, 12)) return 8;
+
     NvAuxLockSite sample{"test", "histogram", 4};
     for (unsigned i = 0; i < 99; ++i) sample.RecordHold(8);
     sample.RecordHold(4096);

@@ -49,6 +49,17 @@ void NvDispSetCePresent(const NvCeOps* ops);
 bool NvDispDrainCePresentLocked();
 void NvDispSetCeStopPendingLocked(bool pending);
 
+// The destination's pixel history can become stale while AUX is released,
+// even when the underlying VRAM address and slot number stay the same.
+struct NvCeFrameDestination {
+    uint64_t vram, route, linkEpoch;
+
+    bool Matches(uint64_t currentVram, uint64_t currentRoute, uint64_t currentLinkEpoch) const
+    {
+        return vram == currentVram && route == currentRoute && linkEpoch == currentLinkEpoch;
+    }
+};
+
 // The probe and its final result are serialized with kick and teardown.
 // Between incomplete probes, other users can take the shared AUX lock.
 template<class Probe, class Unlock, class Lock, class Backoff>

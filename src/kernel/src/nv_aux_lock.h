@@ -73,22 +73,50 @@ struct NvAuxLock {
     }
 };
 
-inline void NvAuxAcquireAt(NvAuxLock* lock, NvAuxLockSite& site)
+template<class Wait>
+inline void NvAuxAcquireWithWaitAt(NvAuxLock* lock, NvAuxLockSite& site, Wait wait)
 {
-    if (!lock->Measuring()) {
-        SpinLockAcquire(&lock->gate);
-        return;
-    }
-    lock->Register(site);
+    const bool measuring = lock->Measuring();
+    if (measuring) lock->Register(site);
     auto& gate = lock->gate;
     const uint32_t ticket = __atomic_fetch_add(&gate.next, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&gate.serving, __ATOMIC_ACQUIRE) != ticket) {
-        lock->Contended(site);
-        while (__atomic_load_n(&gate.serving, __ATOMIC_ACQUIRE) != ticket)
-            __asm__ volatile("pause" ::: "memory");
+        if (measuring) lock->Contended(site);
+        wait(gate, ticket);
     }
     LockWatchAcquire(&gate, LockWatchKind::Spin);
-    lock->Acquired(site);
+    if (measuring) lock->Acquired(site);
+}
+
+inline void NvAuxAcquireAt(NvAuxLock* lock, NvAuxLockSite& site)
+{
+    NvAuxAcquireWithWaitAt(lock, site, [](SpinLock& gate, uint32_t ticket) {
+        while (__atomic_load_n(&gate.serving, __ATOMIC_ACQUIRE) != ticket)
+            __asm__ volatile("pause" ::: "memory");
+    });
+}
+
+// A wait overrun reports while the caller still owns its unfinished work.
+// Ticket locks require the waiter to acquire and release even after this report.
+template<class Clock, class Report>
+inline void NvAuxAcquireWatchAt(NvAuxLock* lock, NvAuxLockSite& site, uint64_t limit,
+                                Clock now, Report report)
+{
+    NvAuxAcquireWithWaitAt(lock, site, [&](SpinLock& gate, uint32_t ticket) {
+        const uint64_t start = now();
+        bool reported = false;
+        unsigned polls = 0;
+        while (__atomic_load_n(&gate.serving, __ATOMIC_ACQUIRE) != ticket) {
+            if (!reported && (++polls & 255u) == 0) {
+                const uint64_t current = now();
+                if (current >= start && current - start >= limit) {
+                    reported = true;
+                    report(current - start);
+                }
+            }
+            __asm__ volatile("pause" ::: "memory");
+        }
+    });
 }
 
 inline bool NvAuxTryAcquireAt(NvAuxLock* lock, NvAuxLockSite& site)

@@ -505,6 +505,18 @@ void PauseBetweenCeProbes()
     const uint64_t check = PresentNowNs() + 8000;
     while (PresentNowNs() < check) __asm__ volatile("pause" ::: "memory");
 }
+// Keep the original FIFO ticket and DMA reservation even on an overrun.
+void ReacquireGlassPresentAux(NvAuxLock* lock, uint32_t head, int8_t slot, uint32_t ticket)
+{
+    static NvAuxLockSite site{__FILE__, __func__, __LINE__};
+    static bool reported = false;
+    constexpr uint64_t kGlassAuxReacquireNs = 100000000;
+    NvAuxAcquireWatchAt(lock, site, kGlassAuxReacquireNs, PresentNowNs, [&](uint64_t waitedNs) {
+        if (__atomic_exchange_n(&reported, true, __ATOMIC_RELAXED)) return;
+        KPrintf("nv-glass: AUX reacquire timeout head=%u slot=%d ticket=%u wait_us=%lu (DMA reserved)\n",
+                head, int(slot), ticket, static_cast<unsigned long>(waitedNs / 1000));
+    });
+}
 bool SlotWritableLocked(uint32_t head,int8_t slot,bool ce){
     if ((head == g_glassCopyHead && slot == g_glassCopySlot) ||
         (head == g_glassCaptureHead && slot == g_glassCaptureSlot)) return false;
@@ -2853,8 +2865,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         g_glassCopyHead = head;
         g_glassCopySlot = bb;
         const auto* ops = g_ceOps;
-        const uint64_t slotVram = p.vram[bb];
-        const uint64_t policyRoute = candidate.route;
+        const NvCeFrameDestination destination{p.vram[bb], f.policyRoute, p.linkEpoch};
         ++p.ceKicks;
         const uint64_t w0 = PresentNowNs();
         const int completion = lock->FrameUnlocked() ? NvCeWaitBetweenProbes(
@@ -2865,7 +2876,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                 return g_ceOps == ops ? ops->wait(ticket, 0) : -1;
             },
             [&] { NvAuxRelease(lock); },
-            [&] { NvAuxAcquire(lock); },
+            [&] { ReacquireGlassPresentAux(lock, head, bb, ticket); },
             PauseBetweenCeProbes) : ops->wait(ticket, 100000);
         g_glassCopyHead = NvGlassHeads;
         g_glassCopySlot = -1;
@@ -2887,7 +2898,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             return -5;
         }
         if (!NvGlassReadyLocked(head) || bb >= int8_t(p.nbuf) ||
-            p.vram[bb] != slotVram || !SlotWritableLocked(head, bb, true)) {
+            !destination.Matches(p.vram[bb], f.policyRoute, p.linkEpoch) ||
+            !SlotWritableLocked(head, bb, true)) {
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
             if(pairingRaster) {
                 pairingTarget.channel=g_pairingCeGeneration;
@@ -2909,8 +2921,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.glassEpoch[bb]=epoch;
         TraceSlotWrite(head,bb,{uint32_t(copy.y0),uint32_t(copy.y1)},"glass-ce");
         f.tag[bb]=damage?damage->serial:0;   // flip log: the Glass serial this slot shows
-        // A route reset may have occurred while CE completion released AUX.
-        const uint64_t mark=policyRoute==f.policyRoute && (!partial || continues)?policyMarker:0;
+        const uint64_t mark=(!partial || continues)?policyMarker:0;
         const bool full=change.x0==0 && change.y0==0 && uint32_t(change.x1)==p.width && uint32_t(change.y1)==p.height;
         const uint64_t replacement=replacementGeneration && !damage && !fullscreenCopy && full &&
             DesktopNvRendererOwnedBy(owner) ?
@@ -2936,7 +2947,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
 #endif
         if(f.Present(bb,mark,policyMaterial,replacement)<0){frames.Reset();return -5;}
         if(cleanCopy)
-            p.capture.CleanPrivate(bb,slotVram,p.width,p.height,job.dst_pitch);
+            p.capture.CleanPrivate(bb,destination.vram,p.width,p.height,job.dst_pitch);
         const bool privatePixels=!cleanCopy && p.capture.privateRegions[bb].completed;
         if(p.glassEpoch[bb] || privatePixels)
             p.capture.Completed(bb,epoch,ApicTickCount(),captureSession,
