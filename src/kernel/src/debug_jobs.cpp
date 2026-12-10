@@ -272,7 +272,8 @@ ScopedHelperAction DebugJobStaticHelperAction(const Process& process)
 
 bool DebugJobHelperBindAllowed(const Process& process,uint16_t port)
 {
-    if(!DebugBridgeV3HelperCoexistenceImage() || !process.debugJobId || (port!=1235 && port!=1236))return true;
+    if(!DebugBridgeV3HelperCoexistenceImage() || (port!=1235 && port!=1236))return true;
+    if(!process.debugJobId)return !process.debugRemoteShell;
     const auto action=DebugJobStaticHelperAction(process);
     if(action==ScopedHelperAction::Update)return port==1235;
     if(action==ScopedHelperAction::Bulk)return port==1236;

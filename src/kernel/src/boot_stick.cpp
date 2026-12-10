@@ -1499,17 +1499,13 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
     bool confirmRoot=false;
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     auto* caller=ProcessCurrent();
-    if(DebugBridgeV3PairedHelperImage() && caller && caller->debugJobId &&
+    if(DebugBridgeV3PairedHelperImage() && caller && ScopedHelperRemoteOrigin(false,caller->debugRemoteShell,caller->debugJobId) &&
        cmd!=BROOK_IOCTL_BOOT_STICK_STATUS && cmd!=BROOK_IOCTL_BOOT_STICK_CATALOG) {
-        const auto action=DebugJobStaticHelperAction(*caller);
-        const bool update=action==ScopedHelperAction::Update || DebugJobPairedStickDispatched(*caller);
+        auto action=DebugJobStaticHelperAction(*caller);
+        if(action==ScopedHelperAction::Denied && DebugJobPairedStickDispatched(*caller))
+            action=ScopedHelperAction::Update;
         confirmRoot=action==ScopedHelperAction::Confirm;
-        const bool readStatus=action==ScopedHelperAction::Status;
-        const bool allowed=(cmd==BROOK_IOCTL_BOOT_STICK_DISARM && (update || confirmRoot || readStatus)) ||
-            (cmd==BROOK_IOCTL_BOOT_STICK_ARM && ((update && (arg==BROOK_BOOT_STICK_RW || arg==BROOK_BOOT_STICK_READBACK)) ||
-                                             (confirmRoot && arg==BROOK_BOOT_STICK_RW) ||
-                                             (readStatus && arg==BROOK_BOOT_STICK_RO)));
-        if(!allowed)return -13;
+        if(!ScopedHelperStickIoctl(action,cmd,arg))return -13;
         pairedOwner=caller;
     }
 #endif

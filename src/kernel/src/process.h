@@ -364,6 +364,7 @@ struct Process
     uint64_t debugJobId; // Debug job lineage; inherited by fork/threads, preserved across exec
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     uint8_t debugPairedHelperImage;
+    bool debugRemoteShell; // Authenticated bridge shell origin, retained across exec, fork and credential changes.
 #endif
 
     // CPU time accounting (in LAPIC ticks, ~1ms each)

@@ -22,6 +22,12 @@ int main()
     assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",3,"--status"));
     assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--status-more"));
     assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--confirm"));
+    // Remote shell origin persists after the command context ends. A new
+    // regular root process or typed local shell has neither remote origin.
+    assert(ScopedHelperRemoteOrigin(true,false,0));
+    assert(ScopedHelperRemoteOrigin(false,true,0));
+    assert(ScopedHelperRemoteOrigin(false,false,12));
+    assert(!ScopedHelperRemoteOrigin(false,false,0));
     const auto legacyUpdate=PairedHelperImageKind("/boot/HWRTXUP.ELF");
     const auto pairedUpdate=PairedHelperImageKind("/boot/HWRTXUP2.ELF");
     const auto pairedBulk=PairedHelperImageKind("/boot/HWBULKZ2.ELF");
@@ -33,6 +39,16 @@ int main()
     assert(PairedHelperStatusLaunch("/boot/HWRTXUP2.ELF",2,"--status"));
     const char* args[]={"receiver","boot","transaction","put",nullptr};
     using Action=ScopedHelperAction;
+    assert(!ScopedHelperStickIoctl(Action::Denied,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RW));
+    assert(!ScopedHelperStickIoctl(Action::Denied,BROOK_IOCTL_BOOT_STICK_DISARM,0));
+    assert(ScopedHelperStickIoctl(Action::Update,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RW));
+    assert(ScopedHelperStickIoctl(Action::Update,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_READBACK));
+    assert(ScopedHelperStickIoctl(Action::Status,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RO));
+    assert(!ScopedHelperStickIoctl(Action::Status,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RW));
+    assert(ScopedHelperStickIoctl(Action::Confirm,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RW));
+    assert(!ScopedHelperStickIoctl(Action::Confirm,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_READBACK));
+    assert(!ScopedHelperStickIoctl(Action::Confirm,BROOK_IOCTL_BOOT_STICK_STORE_OPEN,0));
+    assert(!ScopedHelperStickIoctl(Action::Update,BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE,0));
     const auto legacy=BrookBridgeV3OperatorSuite,paired=BrookBridgeV3DeviceIdentitySuite;
     assert(HelperLaunchAction(legacyUpdate,legacy,true,3,args,true)==Action::Update);
     assert(HelperLaunchAction(legacyUpdate,legacy,true,3,args,false)==Action::Denied);

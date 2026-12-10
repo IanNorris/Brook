@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../shared/brook_paired_helper.h"
+#include "../../shared/brook_boot_stick.h"
 
 namespace brook {
 
@@ -43,6 +44,23 @@ inline bool PairedHelperStatusLaunch(const char* path,unsigned argc,const char* 
 }
 
 enum class ScopedHelperAction : uint8_t { Denied, Status, Confirm, Update, Bulk };
+
+inline bool ScopedHelperRemoteOrigin(bool authenticatedShell,bool inheritedShell,uint64_t job) {
+    return authenticatedShell || inheritedShell || job;
+}
+
+inline bool ScopedHelperStickIoctl(ScopedHelperAction action,uint32_t request,uint64_t arm) {
+    using A=ScopedHelperAction;
+    if(request==BROOK_IOCTL_BOOT_STICK_DISARM)
+        return action==A::Update || action==A::Confirm || action==A::Status;
+    if(request!=BROOK_IOCTL_BOOT_STICK_ARM)return false;
+    switch(action) {
+    case A::Update: return arm==BROOK_BOOT_STICK_RW || arm==BROOK_BOOT_STICK_READBACK;
+    case A::Confirm: return arm==BROOK_BOOT_STICK_RW;
+    case A::Status: return arm==BROOK_BOOT_STICK_RO;
+    default: return false;
+    }
+}
 
 inline ScopedHelperAction HelperLaunchAction(PairedHelperImage image,unsigned suite,bool coexistence,
                                             unsigned argc,const char* const* argv,bool transactionMatches) {

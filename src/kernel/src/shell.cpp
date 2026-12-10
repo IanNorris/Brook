@@ -1,4 +1,5 @@
 #include "debug_bridge_v3.h"
+#include "net.h"
 #include "flight_recorder_runtime.h"
 #include "path_buffer.h"
 #include "process_fs.h"
@@ -653,6 +654,18 @@ static bool g_spawnStraceKlog = false;
 
 enum class BootScriptOrigin { None, System, GuardedDesktop };
 
+static bool ScopedRemoteShell()
+{
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    if(DebugBridgeV3HelperCoexistenceImage()) {
+        const auto* caller=ProcessCurrent();
+        return ScopedHelperRemoteOrigin(DebugChannelReplyAuthenticated(),caller && caller->debugRemoteShell,
+                                       caller?caller->debugJobId:0);
+    }
+#endif
+    return false;
+}
+
 static bool VblankBootExecutable(const char* path)
 {
     return StrEq(path, "/boot/bin/WAYLANDD") || StrEq(path, "/BOOT/BIN/WAYLANDD");
@@ -779,6 +792,9 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
         proc->fds[2].handle = nullptr;
     }
     Process* launcher = ProcessCurrent();
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
+    proc->debugRemoteShell=ScopedRemoteShell();
+#endif
     proc->launchId = trackLaunch && launcher ? launcher->launchId : 0;
     // Desktop applications have no controlling terminal. Keeping the default
     // kernel-console stdin makes ioquake3 enter its tty console path and makes
@@ -1662,6 +1678,7 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
     // Built-in: modload <path> — load a kernel module
     if (StrEq(cmd, "modload") && argc >= 2)
     {
+        if(ScopedRemoteShell())return -13;
         ModuleHandle* h = ModuleLoad(argv[1]);
         if (h)
             KPrintf("Loaded module '%s' v%s\n", h->info->name, h->info->version);
@@ -1673,6 +1690,7 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
     // Built-in: modunload <name> — unload a kernel module
     if (StrEq(cmd, "modunload") && argc >= 2)
     {
+        if(ScopedRemoteShell())return -13;
         ModuleHandle* h = ModuleFind(argv[1]);
         if (h)
         {
