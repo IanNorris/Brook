@@ -1334,15 +1334,22 @@ struct DpTraceLinkConfig {
     unsigned generation = 0;
     uint8_t rate = 0, lanes = 0;
 };
+struct DpTraceAuxReply {
+    int result = -6;
+    uint32_t bytes = 0;
+    uint8_t data[3]{};
+};
+struct DpTraceLaneSample {
+    uint64_t at = 0;
+    unsigned generation = 0;
+    DpTraceAuxReply reply;
+};
 DpTraceLinkConfig g_dpTraceConfig[2]{};
+DpTraceLaneSample g_dpTraceLane[2]{};
 
 struct DpTraceCapture {
     unsigned head, request, generation, count = 0;
-    struct AuxReply {
-        int result = -6;
-        uint32_t bytes = 0;
-        uint8_t data[3]{};
-    } power{};
+    DpTraceAuxReply power{};
     struct Phase {
         nvdisp::DpRmTraceSample rm;
         uint64_t sampledAt;
@@ -1350,16 +1357,16 @@ struct DpTraceCapture {
             uint32_t sorCtl;
             uint64_t epoch;
             bool hpd;
-            AuxReply lane;
+            DpTraceLaneSample lane;
             DpTraceLinkConfig config;
         } routes[2];
-    } phases[2]{};
+    } phases[3]{};
 };
 
 void DpTraceCaptureSample(void* context, const nvdisp::DpRmTraceSample& sample)
 {
     auto& trace = *static_cast<DpTraceCapture*>(context);
-    if (trace.count >= 2) return;
+    if (trace.count >= 3) return;
     auto& phase = trace.phases[trace.count++];
     phase.rm = sample;
     phase.sampledAt = ApicTickCount();
@@ -1370,18 +1377,38 @@ void DpTraceCaptureSample(void* context, const nvdisp::DpRmTraceSample& sample)
         row.epoch = g_presenter[head].linkEpoch;
         row.hpd = DpHpd(head);
         row.config = g_dpTraceConfig[head];
-        if (!row.hpd || DpIdleBlankedAux() == route.aux) continue;
+        row.lane = g_dpTraceLane[head];
+    }
+}
+
+void DpTracePostSequence(DpTraceCapture& trace)
+{
+    if (!trace.count) return;
+    // The existing RM transaction and verification have finished. Read one
+    // lane-status sample per present sink, without taking any other lock.
+    nvdisp::DpRmTraceSample sample = trace.phases[trace.count-1].rm;
+    sample.phase = "post-sequence";
+    sample.training = false;
+    const uint64_t now = ApicTickCount();
+    for (auto& age : sample.ageUs)
+        age += 1000 * (now - trace.phases[trace.count-1].sampledAt);
+    for (unsigned head = 0; head < NvGlassHeads; ++head) {
+        const auto route = kDpWatchRoutes[head];
+        auto& lane = g_dpTraceLane[head];
+        lane = {ApicTickCount(), trace.generation, {}};
+        if (!DpHpd(head) || DpIdleBlankedAux() == route.aux) continue;
         DpWatchIo io;
         NvAux<DpWatchIo> aux{io, route.aux};
         const int acquired = aux.Acquire();
-        row.lane.result = acquired;
-        if (acquired == 0) {
+        lane.reply.result = acquired;
+        if (!acquired) {
             uint32_t size = 3;
-            row.lane.result = aux.Xfer(kAuxNativeRead, nvdisp::kDpcdLaneStatus, row.lane.data, size, 1);
-            if (!row.lane.result) row.lane.bytes = size;
+            lane.reply.result = aux.Xfer(kAuxNativeRead,nvdisp::kDpcdLaneStatus,lane.reply.data,size,1);
+            if (!lane.reply.result) lane.reply.bytes = size;
         }
         if (acquired == 0 || acquired == -17) aux.Release();
     }
+    DpTraceCaptureSample(&trace,sample);
 }
 
 void DpTraceReport(const DpTraceCapture& trace)
@@ -1395,6 +1422,8 @@ void DpTraceReport(const DpTraceCapture& trace)
         for (unsigned head = 0; head < NvGlassHeads; ++head) {
             const auto route = kDpWatchRoutes[head];
             const auto& row = phase.routes[head];
+            const auto& lane = row.lane.reply;
+            const bool laneKnown = row.lane.generation == trace.generation;
             const bool configKnown = row.config.generation == trace.generation;
             KPrintf("nv-dp-trace: gen=%u req=%u %s ms=%lu h=%u id=%x idok=%u idage_us=%lu\n",
                 trace.generation, trace.request, sample.phase, (unsigned long)phase.sampledAt, head,
@@ -1402,9 +1431,9 @@ void DpTraceReport(const DpTraceCapture& trace)
             KPrintf("nv-dp-trace: gen=%u req=%u %s h=%u aux=%u sor=%u/%u arm=%x hpd=%u epoch=%lu\n",
                 trace.generation, trace.request, sample.phase, head, route.aux, route.sor, route.link,
                 row.sorCtl, unsigned(row.hpd), (unsigned long)row.epoch);
-            KPrintf("nv-dp-trace: gen=%u req=%u %s h=%u dpcd=%02x%02x%02x rc=%d/%u cfg=%02x%02x cfgok=%u cfgage_ms=%lu\n",
-                trace.generation, trace.request, sample.phase, head,
-                row.lane.data[0], row.lane.data[1], row.lane.data[2], row.lane.result, row.lane.bytes,
+            KPrintf("nv-dp-trace: gen=%u req=%u %s h=%u dpcd=%02x%02x%02x rc=%d/%u known=%u age_ms=%lu cfg=%02x%02x cfgok=%u cfgage_ms=%lu\n",
+                trace.generation, trace.request, sample.phase, head, lane.data[0], lane.data[1], lane.data[2],
+                lane.result, lane.bytes, unsigned(laneKnown), (unsigned long)(laneKnown ? phase.sampledAt - row.lane.at : 0),
                 row.config.rate, row.config.lanes, unsigned(configKnown),
                 (unsigned long)(configKnown ? phase.sampledAt - row.config.at : 0));
         }
@@ -1505,7 +1534,6 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
     NvDisplayMarkWritten();
     const bool restored = NvGspDpRetrainLocked(head, route.sor, route.link, recovery.rate,
         recovery.lanes, caps[2], caps[3], stream, rm, result.stage, traceRequest ? &trace : nullptr);
-    if (traceRequest) DpTraceReport(traceCapture);
     const bool mayHaveChangedStream = DpRmMayChangeStream(rm.command);
     if (mayHaveChangedStream)
         g_dpRmDisplayId[head] = rm.displayId;
@@ -1518,19 +1546,23 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
     }
     recovery.Attempt(ApicTickCount(), rm.retryMs);
     recovery.RestoreOutcome(restored, mayHaveChangedStream);
-    if (!restored) return;
-
-    // The watcher also requires consecutive good samples before resetting
-    // the presenter's damage history.
-    const int verify = aux.Acquire();
-    if (!verify || verify == -17) {
-        if (!verify) result.eq = ReadDpExact(aux, kDpcdLaneStatus, result.stat, sizeof(result.stat), 3)
-                                && DpLinkTrained(result.stat, recovery.lanes);
-        aux.Release();
+    if (restored) {
+        // The watcher also requires consecutive good samples before resetting
+        // the presenter's damage history.
+        const int verify = aux.Acquire();
+        if (!verify || verify == -17) {
+            if (!verify) result.eq = ReadDpExact(aux, kDpcdLaneStatus, result.stat, sizeof(result.stat), 3)
+                                    && DpLinkTrained(result.stat, recovery.lanes);
+            aux.Release();
+        }
+        result.cr = result.eq;
+        result.err = result.eq ? 0 : -5;
+        result.stage = result.eq ? "stream restored, confirming" : "stream restored, link not yet stable";
     }
-    result.cr = result.eq;
-    result.err = result.eq ? 0 : -5;
-    result.stage = result.eq ? "stream restored, confirming" : "stream restored, link not yet stable";
+    if (traceRequest) {
+        DpTracePostSequence(traceCapture);
+        DpTraceReport(traceCapture);
+    }
 }
 #endif
 
@@ -1599,7 +1631,18 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
                         g_dpTraceConfig[head] = {now, g_dpTrace.generation, link[0], link[1]};
 #endif
                 }
-                if (ReadDpExact(aux, nvdisp::kDpcdLaneStatus, status, 3)) {
+                uint32_t laneBytes = 3;
+                const int laneResult = aux.Xfer(kAuxNativeRead, nvdisp::kDpcdLaneStatus, status, laneBytes, 1);
+#if defined(BROOK_NV_GSP)
+                if (g_dpTrace.enabled) {
+                    auto& lane = g_dpTraceLane[head];
+                    lane = {now, g_dpTrace.generation, {}};
+                    lane.reply.result = laneResult;
+                    lane.reply.bytes = laneResult ? 0 : laneBytes;
+                    memcpy(lane.reply.data, status, sizeof(lane.reply.data));
+                }
+#endif
+                if (!laneResult && laneBytes == 3) {
                     const bool valid = config && nvdisp::DpLinkConfigValid(rate, lanes);
                     const auto statusLanes = valid ? lanes : reconnect.lanes;
                     state = statusLanes == 0 ? DpLinkState::Unreadable :
@@ -1944,6 +1987,11 @@ void DesktopStartThread(void*){
     const bool canWatch = configured && g_dpRecoverEnabled && ReadVbios() &&
         nvdisp::VbiosHash(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}) == kVbiosHash;
     NvAuxRelease(lock);
+#if defined(BROOK_NV_GSP)
+    if (g_dpTraceBoot)
+        KPrintf("nv-dp-trace: boot gop=present configured=%u primary=%u discovery=%u secondary_requested=%u\n",
+            unsigned(configured), unsigned(ok), unsigned(canWatch), unsigned(second));
+#endif
     if(ok){
         NvLayerSetRetireHook(NvLayerRetireLocked);
         CompositorSetPrimaryPresenter(&g_presenterOps);
@@ -1959,6 +2007,9 @@ void DesktopStartThread(void*){
         NvAuxRelease(lock);
         if(on1)Head1Publish();
         else KPrintf("nv-display: head 1 bring-up failed or no sink; the desktop stays on head 0\n");
+#if defined(BROOK_NV_GSP)
+        if (g_dpTraceBoot) KPrintf("nv-dp-trace: boot secondary=%u\n", unsigned(on1));
+#endif
     }
 #if defined(BROOK_NV_GSP)
     if (ok) {
@@ -3812,12 +3863,18 @@ NvHead0Arm NvDispHead0Fence(bool on,const char* why){
     if(!on)__atomic_store_n(&g_head0Fence,false,__ATOMIC_RELEASE);
     return a;
 }
+void NvDispTraceHeadless(){
+#if defined(BROOK_NV_GSP)
+    if (g_dpTraceBoot) KPrintf("nv-dp-trace: boot gop=absent discovery=0 reason=no-firmware-mode\n");
+#endif
+}
 void NvDisplayDesktopStart(){
     // No /etc/nv-display (builder without --nv-display): Brook leaves the display engine alone
     // (GOP framebuffer stays as the firmware set it), but GSP-RM still comes up headless (plain
     // p4, no keep-display, no CE present) - the 27 Nov "hands-off display" A/B.
     if(!MarkerSet("/etc/nv-display")){
 #if defined(BROOK_NV_GSP)
+        if (g_dpTraceBoot) KPrintf("nv-dp-trace: boot discovery=0 reason=resident-display-disabled\n");
         NvGspAutostartHeadless();
 #endif
         return;
@@ -3829,6 +3886,7 @@ void NvDisplayDesktopStart(){
         g_dispRmBoot=true;
         KPrintf("nv-display: RM boot policy: direct bring-up skipped, firmware picture kept, desktop on the GOP framebuffer\n");
 #if defined(BROOK_NV_GSP)
+        if (g_dpTraceBoot) KPrintf("nv-dp-trace: boot discovery=0 reason=RM-display-policy\n");
         NvGspAutostartDispRm();
 #else
         KPrintf("nv-display: built without BROOK_NV_GSP; GSP-RM does not boot\n");
