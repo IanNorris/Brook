@@ -8,6 +8,7 @@
 #include "rtx_pairing_worker_lease.h"
 #include "sync/kmutex.h"
 #include "user_copy.h"
+#include "tsc_clock.h"
 
 namespace brook {
 namespace {
@@ -118,10 +119,13 @@ bool RtxPairingOpenWorkerService(const RtxPairingWorkerService& service,uint64_t
                                  uint64_t serviceGeneration,uint64_t prompt,uint64_t guarded,uint64_t deadline)
 {
     Guard lock;
+    const auto now=ApicTickCount();
     if(!ExactService(service,incarnation,serviceGeneration) ||
-       !g_rtxPairingWorkerLease.Current(incarnation) || deadline<=ApicTickCount() ||
+       !g_rtxPairingWorkerLease.Current(incarnation) || deadline<=now ||
        !(service.read(service.context)==service.worker->proof))return false;
-    return service.ipc->Open(prompt,guarded,deadline);
+    // Controller tickets run on the scheduler tick. Worker reports and the
+    // displayed clock run on CLOCK_MONOTONIC, with its independent epoch.
+    return service.ipc->Open(prompt,guarded,deadline,ElapsedClockNs()/1000000+deadline-now);
 }
 
 bool RtxPairingFenceWorkerService(const RtxPairingWorkerService& service,uint64_t incarnation,
@@ -145,7 +149,7 @@ bool RtxPairingPaintWorkerView(const RtxPairingWorkerService& service,uint64_t i
         g_rtxPairingCaptureFence.Holds(identity.guard,true) &&
         service.ipc->PrivateView(service.read(service.context),identity.guard,now,view);
     const bool painted=checked &&
-        RtxPairingPaintCheckedView(raster,g_rtxPairingCaptureFence,identity,view,style,now);
+        RtxPairingPaintCheckedView(raster,g_rtxPairingCaptureFence,identity,view,style,ElapsedClockNs()/1000000);
     const uint64_t current=ApicTickCount();
     const bool currentPaint=painted && current>=now &&
         g_rtxPairingCaptureFence.Holds(identity.guard,true) &&
@@ -167,17 +171,22 @@ bool RtxPairingRefreshWorkerCountdown(const RtxPairingWorkerService& service,uin
         service.worker->proof.privacyGeneration==identity.guard &&
         g_rtxPairingCaptureFence.Holds(identity.guard,true) &&
         service.ipc->PrivateView(service.read(service.context),identity.guard,now,view) &&
-        RtxPairingPaintCountdown(raster,g_rtxPairingCaptureFence,identity,view,style,now);
+        RtxPairingPaintCountdown(raster,g_rtxPairingCaptureFence,identity,view,style,ElapsedClockNs()/1000000);
     crypto_wipe(&view,sizeof(view));
     return painted;
 }
 
 bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
-                                 uint64_t serviceGeneration)
+                                 uint64_t serviceGeneration,bool* disableCommitted)
 {
     Guard lock;
     if(!ExactService(service,incarnation,serviceGeneration) ||
        g_rtxPairingWorkerLease.Current(incarnation))return false;
+    if(disableCommitted) {
+        const auto status=service.ipc->PublicStatus();
+        *disableCommitted=service.worker->proof.purpose==BROOK_PAIR_PURPOSE_DISABLE &&
+            status.stateGeneration && status.state==debug_pairing::LocalState::Off && !status.error;
+    }
     service.ipc->WorkerEnded(incarnation);
     installed=nullptr;
     return true;
@@ -211,7 +220,7 @@ int64_t sys_brook_rtx_pairing_worker(uint64_t op,uint64_t address,uint64_t bytes
         if(copied) {
             Guard lock;
             if(OwnedService(task))
-                accepted=installed->ipc->Report(task,installed->read(installed->context),report,ApicTickCount());
+                accepted=installed->ipc->Report(task,installed->read(installed->context),report,ApicTickCount(),ElapsedClockNs()/1000000);
         }
         crypto_wipe(&report,sizeof(report));
         return accepted?0:copied?-13:-14;

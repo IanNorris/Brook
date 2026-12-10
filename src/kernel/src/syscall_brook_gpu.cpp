@@ -378,8 +378,8 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
         (void)CompositorAdoptNvPairingCleanup(owner,DesktopBootRendererAuthorized(proc));
         BrookGpuNvNeutralQuery query{};
         const int result=CompositorReadNvNeutral(owner,query.display,query.generation);
-        if(result)return result;
-        return CopyToUser(arg,&query,sizeof(query))?0:-EFAULT;
+        if(result<0)return result;
+        return CopyToUser(arg,&query,sizeof(query))?result:-EFAULT;
     }
     if(op==BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME) {
         BrookGpuNvNeutralFrame echo{};

@@ -6,6 +6,8 @@
 #include "apic.h"
 #include "chrome_style.h"
 #include "compositor.h"
+#include "debug_bridge_v3.h"
+#include "usb_system.h"
 #include "klog.h"
 #include "monocypher.h"
 #include "net.h"
@@ -31,6 +33,11 @@ struct KernelWorker {
     RtxPairingWorkerService service{};
     bool released = false;
     unsigned drainedPasses = 0;
+    uint8_t maintenance = 0;
+    bool checkedBoot = false;
+    uint8_t disableRequested = 0;
+    uint8_t disableStatus = 0;
+    uint64_t nextMaintenanceAttempt = 0;
 };
 
 RtxPairingRuntime* g_runtime = nullptr;
@@ -39,7 +46,13 @@ KernelWorker* g_worker = nullptr;
 RtxPairingStartupProof ReadProof(void*)
 {
     auto* runtime = __atomic_load_n(&g_runtime, __ATOMIC_ACQUIRE);
-    return runtime ? runtime->Proof() : RtxPairingStartupProof{};
+    if(!runtime)return {};
+    const auto purpose=__atomic_load_n(&g_worker->maintenance,__ATOMIC_ACQUIRE);
+    // An auxiliary worker has no display or code capability. These service
+    // generations use a disjoint range from the protected compositor's.
+    if(purpose)
+        return {0,0,~uint64_t{0}-purpose,0,static_cast<BrookPairingWorkerPurpose>(purpose)};
+    return runtime->Proof();
 }
 
 BrookPairingWorkerInfo Endpoint(void*)
@@ -72,7 +85,7 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
 {
     RtxPairingRuntimeWorker ops{};
     ops.context = &worker;
-    ops.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard, RtxPairingRequest request) {
+    ops.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard, RtxPairingRequest request,bool persistent) {
         auto& w = *static_cast<KernelWorker*>(self);
         if (request != RtxPairingRequest::Pair || w.attachment.actions || proof.privacyGeneration != guard)
             return false;
@@ -80,7 +93,7 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
         w.released = false;
         w.drainedPasses = 0;
         const int result = RtxPairingStartWorker(w.attachment, ReadProof, nullptr,
-                                                 RtxPairingWorkerServicePublication(w.service));
+                                                 RtxPairingWorkerServicePublication(w.service),persistent);
         KLog("RTX_PAIRING worker_start result=%d incarnation=%lu", result, Incarnation(w));
         if (result) w.attachment = {};
         return !result;
@@ -136,13 +149,6 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
         const bool dormant = w.attachment.actions && RtxPairingRuntimeRecoveryIdentity(identity);
         crypto_wipe(&identity, sizeof(identity));
         return dormant;
-    };
-    ops.revoke = [](void* self, uint64_t) {
-        auto& w = *static_cast<KernelWorker*>(self);
-        if (!w.attachment.actions || w.released) return false;
-        const bool sent = RtxPairingRequestDisable();
-        KLog("RTX_PAIRING dormant_record_revoke sent=%d incarnation=%lu", sent ? 1 : 0, Incarnation(w));
-        return sent;
     };
     ops.stop = [](void* self, uint64_t) {
         auto& w = *static_cast<KernelWorker*>(self);
@@ -202,6 +208,50 @@ RtxPairingRuntime* RtxPairingRuntimeCreate(RtxPairingCaptureFence& capture, RtxN
     return runtime;
 }
 
+void RtxPairingRuntimeServiceMaintenance()
+{
+    auto* runtime=__atomic_load_n(&g_runtime,__ATOMIC_ACQUIRE);
+    if(!runtime)return;
+    auto& w=*g_worker;
+    if(w.maintenance) {
+        bool disabled=false;
+        if(!RtxPairingCollectWorkerExit(w.service,Incarnation(w),ServiceGeneration(w),&disabled))return;
+        if(w.maintenance==BROOK_PAIR_PURPOSE_DISABLE) {
+            __atomic_store_n(&w.disableStatus,uint8_t(disabled?0:BROOK_DEBUG_PAIRING_DISABLE_FAILED),
+                             __ATOMIC_RELEASE);
+            if(!disabled)KLog("RTX_PAIRING disable_tombstone_failed");
+        }
+        PipeReleaseEnd(w.attachment.actions,true);
+        w.attachment={};
+        __atomic_store_n(&w.maintenance,uint8_t{0},__ATOMIC_RELEASE);
+    }
+    if(w.attachment.actions || runtime->Busy())return;
+    constexpr uint64_t RetryMs=1000;
+    const auto now=ApicTickCount();
+    if(now<w.nextMaintenanceAttempt || !UsbSystemPairingBackingAvailable())return;
+    const bool disable=__atomic_load_n(&w.disableRequested,__ATOMIC_ACQUIRE);
+    if(!disable && w.checkedBoot)return;
+    const auto purpose=disable?BROOK_PAIR_PURPOSE_DISABLE:BROOK_PAIR_PURPOSE_BOOT;
+    __atomic_store_n(&w.maintenance,uint8_t(purpose),__ATOMIC_RELEASE);
+    const int result=RtxPairingStartWorker(w.attachment,ReadProof,nullptr,
+                                          RtxPairingWorkerServicePublication(w.service));
+    if(result) {
+        __atomic_store_n(&w.maintenance,uint8_t{0},__ATOMIC_RELEASE);
+        w.nextMaintenanceAttempt=now+RetryMs;
+        if(result!=-19)KLog("RTX_PAIRING maintenance_start purpose=%u error=%d",unsigned(purpose),result);
+        return;
+    }
+    // Disable also suppresses any subsequent boot restore.
+    w.checkedBoot=true;
+    if(disable)__atomic_store_n(&w.disableRequested,uint8_t{0},__ATOMIC_RELEASE);
+}
+
+void RtxPairingRuntimeAbortIfDisabling(RtxPairingRuntime& runtime)
+{
+    if(__atomic_load_n(&g_worker->disableStatus,__ATOMIC_ACQUIRE)&BROOK_DEBUG_PAIRING_DISABLE_PENDING)
+        runtime.Desktop().AbortSession();
+}
+
 bool RtxPairingRuntimePaintConsent(RtxPairingRaster& raster)
 {
     const auto style = PanelStyle();
@@ -217,9 +267,23 @@ int RtxPairingRuntimeOpen(const BrookDebugPairingUiRequest& request)
     if (SessionLocked() || !WmIsActive()) return -13;
     RtxPairingRequest kind = RtxPairingRequest::None;
     switch (request.action) {
-    case BROOK_DEBUG_PAIRING_ENABLE_OR_PAIR: kind = RtxPairingRequest::Pair; break;
-    case BROOK_DEBUG_PAIRING_DISABLE: kind = RtxPairingRequest::Disable; break;
-    case BROOK_DEBUG_PAIRING_REMOVE: return -95;
+    case BROOK_DEBUG_PAIRING_ENABLE_OR_PAIR:
+        if(DebugBridgeV3PairedPolicyActive() ||
+           (__atomic_load_n(&g_worker->disableStatus,__ATOMIC_ACQUIRE)&BROOK_DEBUG_PAIRING_DISABLE_PENDING))
+            return -16;
+        kind=RtxPairingRequest::Pair;
+        break;
+    case BROOK_DEBUG_PAIRING_DISABLE:
+    case BROOK_DEBUG_PAIRING_REMOVE: {
+        const auto current=RtxPairingRuntimeStatus();
+        if(request.generation && request.generation!=current.generation)return -116;
+        __atomic_store_n(&g_worker->disableStatus,uint8_t(BROOK_DEBUG_PAIRING_DISABLE_PENDING),
+                          __ATOMIC_RELEASE);
+        DebugBridgeV3RevokeLocalPairing();
+        __atomic_store_n(&g_worker->disableRequested,uint8_t{1},__ATOMIC_RELEASE);
+        CompositorWake();
+        return 0;
+    }
     default: return -22;
     }
     const int queued = runtime->Queue(kind, ApicTickCount());
@@ -239,8 +303,8 @@ BrookDebugPairingUiStatus RtxPairingRuntimeStatus()
         out.state = BROOK_DEBUG_PAIRING_UNAVAILABLE;
         return out;
     }
-    // Public state only. The persisted paired identity belongs to the
-    // worker service (WP3); until it reports one, an idle runtime is Off.
+    if(DebugBridgeV3ReadPairedStatus(out))return out;
+    out.flags=__atomic_load_n(&g_worker->disableStatus,__ATOMIC_ACQUIRE);
     const auto proof = runtime->Proof();
     out.generation = proof.serviceGeneration;
     out.state = proof.serviceGeneration ? BROOK_DEBUG_PAIRING_READY : BROOK_DEBUG_PAIRING_OFF;

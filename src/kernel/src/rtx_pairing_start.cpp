@@ -11,7 +11,7 @@
 namespace brook {
 
 int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadStartupProof read,
-                          void* context,RtxPairingWorkerPublication publication)
+                          void* context,RtxPairingWorkerPublication publication,bool persistent)
 {
     if(!read || attachment.actions || bool(publication.bind)!=bool(publication.rollback))return -22;
     if(g_rtxPairingWorkerLease.Owner())return -16;
@@ -48,6 +48,7 @@ int RtxPairingStartWorker(RtxPairingWorkerAttachment& attachment,RtxPairingReadS
     attachment.actions=prepared.actions;
     attachment.identity=prepared.identity;
     attachment.proof=proof;
+    attachment.persistent=persistent && proof.purpose==BROOK_PAIR_PURPOSE_ENROLL;
     __builtin_memcpy(attachment.boot,boot,sizeof(boot));
     const bool bound=!publication.bind || publication.bind(publication.context,attachment);
     const bool current=bound && read(context)==proof && UsbSystemPairingBackingAvailable() &&

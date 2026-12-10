@@ -6631,6 +6631,9 @@ static void CompositorThreadFn(void* /*arg*/)
             DisplayPowerTick(ApicTickCount(),InputLatestSequence());
             { FrameTimingScope phase(FramePhase::DeferredCaptures);DrainOwnedCaptures(); }
             { FrameTimingScope phase(FramePhase::SceneDrain);CompositorDrainScenes(); }
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE) && !defined(BROOK_HOST_TEST)
+            RtxPairingRuntimeServiceMaintenance();
+#endif
             CompositorLoop();
         }
         // Shutdown must also drain window state when there is no window
@@ -7371,6 +7374,7 @@ int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
         if(!g_rtxNeutral.MaybeRequested(ApicTickCount()))return -11;
         KMutexLock(&g_linearDisplayFrameLock);
     }
+    int result=0;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
         RtxPairingCleanup cleanup{};
@@ -7379,9 +7383,14 @@ int CompositorReadNvNeutral(uint64_t owner,uint64_t& display,uint64_t& ticket)
             ticket=g_rtxNeutral.Request(owner,g_displayGeneration,authority,ApicTickCount());
             if(ticket)display=g_displayGeneration;
         }
+        if(!ticket && g_rtxPairingDesktop && g_rtxPairingDesktop->CountdownPresentPending() &&
+           g_rtxPairingDesktop->MatchesDisplay(owner,g_displayGeneration,GlassPolicyHeads())) {
+            display=g_displayGeneration;
+            result=BROOK_GPU_NV_PRESENT_PROTECTED_REFRESH;
+        }
     }
     KMutexUnlock(&g_linearDisplayFrameLock);
-    return 0;
+    return result;
 }
 
 bool CompositorAttachNvPairingInertLocked(uint64_t display,uint64_t ticket,const RtxPairingDesktopLayout& layout)
@@ -7461,7 +7470,7 @@ RtxPairingDesktop& FixtureDesktop() {
     if(!desktop)desktop=new (storage) RtxPairingDesktop(g_rtxPairingCaptureFence,{
         {nullptr,[](void*) { return pairingFixture.Proof(); },
          nullptr,
-         [](void*,const RtxPairingStartupProof&,uint64_t) {
+         [](void*,const RtxPairingStartupProof&,uint64_t,bool) {
              KLog("RTX_INERT_FIXTURE worker_refused");
              return false;
          },
@@ -7698,6 +7707,7 @@ static bool PairingRuntimeService()
 {
     if(!pairingRuntime)return false;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    RtxPairingRuntimeAbortIfDisabling(*pairingRuntime);
     const bool obstructed=pairingRuntime->Service(ApicTickCount());
     if(!pairingRuntime->Busy())return obstructed;
     // Deadlines and the neutral cleanup need frames while a session runs.
@@ -7967,6 +7977,9 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         if(presented!=policyHeads || (active&policyHeads)!=policyHeads)return -116;
         neutral.accepted=presented;
     }
+#endif
+#if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_HOST_TEST)
+    if(pairing && !neutral.bound)g_rtxPairingDesktop->CountdownPresented(presented);
 #endif
     CompositorRecordDesktopPresent();
     return 0;

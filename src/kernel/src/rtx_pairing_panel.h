@@ -31,7 +31,7 @@ struct RtxPairingPanelStyle {
     static constexpr int TitleTop = 20;      // below the stripe
     static constexpr int TitleHeight = 32;
     static constexpr int Gap = 12;
-    static constexpr int BodyLine = 24;      // consent text, two lines
+    static constexpr int BodyLine = 24;      // consent text, three lines
     static constexpr int QrTarget = 360;     // QR box including its quiet zone
     static constexpr int WordsLine = 32;     // two lines of words
     static constexpr int AddressHeight = 22;
@@ -47,7 +47,8 @@ struct RtxPairingPanelStyle {
     static constexpr const char* ConsentTitle = "Pair this PC with Mission Control?";
     static constexpr const char* ConsentLine1 = "A pairing code will appear on this screen.";
     static constexpr const char* ConsentLine2 = "Screen capture is paused while it is shown.";
-    static constexpr const char* ConsentConfirm = "Pair   Enter";
+    static constexpr const char* ConsentPersistent = "Super+Enter: allow forever (including after reboot)";
+    static constexpr const char* ConsentConfirm = "This boot   Enter";
     static constexpr const char* ConsentDecline = "Cancel   Esc";
     static constexpr const char* CodeTitle = "Pair with Mission Control";
     static constexpr const char* CodeDecline = "Cancel   Esc";
@@ -75,7 +76,7 @@ inline int CodeFooterPixels(const DesktopMetrics& m)
 inline int ConsentPixels(const DesktopMetrics& m)
 {
     using S = RtxPairingPanelStyle;
-    return HeaderPixels(m) + 2 * m.pixels(S::BodyLine) + m.pixels(S::FooterHeight);
+    return HeaderPixels(m) + 3 * m.pixels(S::BodyLine) + m.pixels(S::FooterHeight);
 }
 inline constexpr int SmallestQrBox()
 {
@@ -138,7 +139,7 @@ inline RtxPairingPanelLayout RtxPairingLayoutPanel(RtxPairingPanelKind kind, uin
     layout.secondary = {w - pad - buttonW, buttonY, buttonW, buttonH};
     if (kind == RtxPairingPanelKind::Consent) {
         if (modules) return {};
-        layout.body = {pad, contentY, inner, 2 * px(S::BodyLine)};
+        layout.body = {pad, contentY, inner, 3 * px(S::BodyLine)};
         layout.primary = layout.secondary;
         layout.secondary.x = layout.primary.x - px(S::ButtonGap) - buttonW;
         if (layout.secondary.x < pad || layout.body.y + layout.body.h > footerY) return {};

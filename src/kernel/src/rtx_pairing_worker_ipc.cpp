@@ -90,6 +90,8 @@ void RecordIdentity(const debug_pairing::StoreState& state,uint8_t (&device)[32]
 bool ValidRecovery(const BrookPairingWorkerRecovery& identity)
 {
     if(!identity.generation || !identity.count || identity.count>debug_pairing::StoreOperators ||
+       identity.retention>BROOK_PAIR_RETENTION_PERSISTENT ||
+       (identity.retention==BROOK_PAIR_RETENTION_PERSISTENT && identity.count!=1) ||
        Nonzero(identity.reserved,sizeof(identity.reserved)) ||
        !Nonzero(identity.device,sizeof(identity.device)) || !Nonzero(identity.digest,sizeof(identity.digest)))
         return false;
@@ -116,19 +118,24 @@ bool RtxPairingWorkerIpc::Bind(const RtxPairingWorkerAttachment& attachment)
     if(attachment_.actions || uncertain_ || !attachment.actions || !attachment.proof.Valid() ||
        !g_rtxPairingWorkerLease.Current(attachment.identity.incarnation) ||
        !Nonzero(attachment.boot,sizeof(attachment.boot)))return false;
+    if(attachment.proof.purpose==BROOK_PAIR_PURPOSE_BOOT &&
+       (!DebugBridgeV3ReadPairedOwner(restoreOwner_) ||
+        !Equal(restoreOwner_.boot,attachment.boot,sizeof(attachment.boot))))return false;
     attachment_=attachment;
     return true;
 }
 
-bool RtxPairingWorkerIpc::Open(uint64_t prompt,uint64_t guarded,uint64_t deadline)
+bool RtxPairingWorkerIpc::Open(uint64_t prompt,uint64_t guarded,uint64_t deadline,uint64_t monotonicDeadline)
 {
-    if(!attachment_.actions || !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
+    if(!attachment_.actions || attachment_.proof.purpose!=BROOK_PAIR_PURPOSE_ENROLL ||
+       !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
        !prompt || !guarded || guarded<=guarded_ || !deadline || active_ || !Drained() || uncertain_ ||
        recovered_)return false;
     WipeView();
     prompt_=prompt;
     guarded_=guarded;
     deadline_=deadline;
+    monotonicDeadline_=monotonicDeadline?monotonicDeadline:deadline;
     code_=lastTick_=0;
     active_=true;
     admitted_={};
@@ -139,6 +146,7 @@ void RtxPairingWorkerIpc::WipeView()
 {
     crypto_wipe(&view_,sizeof(view_));
     status_.expiryMs=0;
+    codeDeadline_=0;
     if(status_.state==debug_pairing::LocalState::CodeVisible)
         status_.state=debug_pairing::LocalState::Ready;
 }
@@ -183,19 +191,21 @@ bool RtxPairingWorkerIpc::Info(const Process* task,const RtxPairingStartupProof&
     if(!Owner(task,proof) || uncertain_)return false;
     out.version=BROOK_PAIRING_WORKER_VERSION;
     out.machine_kind=BROOK_PAIRING_WORKER_RTX;
+    out.purpose=attachment_.proof.purpose;
+    out.retention=attachment_.persistent?BROOK_PAIR_RETENTION_PERSISTENT:BROOK_PAIR_RETENTION_SESSION;
     __builtin_memcpy(out.boot,attachment_.boot,sizeof(out.boot));
     __builtin_memcpy(out.address,endpoint.address,sizeof(out.address));
     __builtin_memcpy(out.bridge_port,endpoint.bridge_port,sizeof(out.bridge_port));
     if(active_ && now<deadline_) {
         out.prompt_generation=prompt_;
         out.guarded_generation=guarded_;
-        out.deadline=deadline_;
+        out.deadline=monotonicDeadline_;
     }
     return true;
 }
 
 bool RtxPairingWorkerIpc::Report(const Process* task,const RtxPairingStartupProof& proof,
-                                const BrookPairingWorkerStatus& report,uint64_t now)
+                                const BrookPairingWorkerStatus& report,uint64_t now,uint64_t monotonicNow)
 {
     using debug_pairing::LocalState;
     if(!Owner(task,proof) || uncertain_ || report.version!=BROOK_PAIRING_WORKER_VERSION ||
@@ -205,16 +215,20 @@ bool RtxPairingWorkerIpc::Report(const Process* task,const RtxPairingStartupProo
         return false;
 
     const auto state=static_cast<LocalState>(report.state);
+    if(monotonicNow==~uint64_t{0})monotonicNow=now;
+    uint64_t codeDeadline=0;
     if(state==LocalState::CodeVisible) {
         if(!active_ || report.error || !report.code_generation ||
-           report.expires<=now || report.expires>deadline_ ||
+           report.expires<=monotonicNow || report.expires>monotonicDeadline_ || now>=deadline_ ||
            !PrivateField(report.device_fingerprint) || !PrivateField(report.address) ||
            !PrivateField(report.words) || !PrivateField(report.qr))return false;
-        if(code_ && (now<lastTick_ || now>=view_.expiryMs)) {
+        if(code_ && (now<lastTick_ || now>=codeDeadline_)) {
             Fence();
             return false;
         }
         if(code_ && (code_!=report.code_generation || report.expires!=view_.expiryMs))return false;
+        const auto remaining=report.expires-monotonicNow;
+        codeDeadline=code_?codeDeadline_:remaining<deadline_-now?now+remaining:deadline_;
     } else if(report.expires || report.code_generation ||
               Nonzero(report.device_fingerprint,sizeof(report.device_fingerprint)) ||
               Nonzero(report.address,sizeof(report.address)) || Nonzero(report.words,sizeof(report.words)) ||
@@ -237,6 +251,7 @@ bool RtxPairingWorkerIpc::Report(const Process* task,const RtxPairingStartupProo
         view_.stateGeneration=report.generation;
         view_.codeGeneration=code_=report.code_generation;
         view_.expiryMs=report.expires;
+        codeDeadline_=codeDeadline;
         lastTick_=now;
         __builtin_memcpy(view_.fingerprint,report.device_fingerprint,sizeof(view_.fingerprint));
         __builtin_memcpy(view_.address,report.address,sizeof(view_.address));
@@ -252,7 +267,7 @@ bool RtxPairingWorkerIpc::CodeActive(const Process* task,const RtxPairingStartup
     if(!active_ || pending_ || uncertain_ ||
        !RtxPairingProcessMatches(attachment_.identity,task) ||
        !SameGrant(grant,{prompt_,guarded_,view_.codeGeneration}))return false;
-    if(!Owner(task,proof) || now<lastTick_ || now>=deadline_ || now>=view_.expiryMs) {
+    if(!Owner(task,proof) || now<lastTick_ || now>=deadline_ || now>=codeDeadline_) {
         Fence();
         return false;
     }
@@ -307,19 +322,21 @@ bool RtxPairingWorkerIpc::Policy(const Process* task,const RtxPairingStartupProo
     RecordIdentity(record.state,device,operators);
 
     if(policy.kind==BROOK_PAIR_POLICY_ENROLLED) {
-        if(!enrolledEligible_ || !draining_ || uncertain_ || policy.recovery_generation ||
+        if(proof.purpose!=BROOK_PAIR_PURPOSE_ENROLL ||
+           !enrolledEligible_ || !draining_ || uncertain_ || policy.recovery_generation ||
+           (attachment_.persistent && record.state.count!=1) ||
            !SameGrant(policy.grant,admitted_) || !Equal(device,enrolledDevice_,sizeof(device)))
             return false;
         // One publication per durable enrollment, successful or not.
         enrolledEligible_=false;
-        return DebugBridgeV3PublishPairedPolicy(record.state,enrolledOwner_);
+        return DebugBridgeV3PublishPairedPolicy(record.state,enrolledOwner_,attachment_.persistent);
     }
     if(policy.kind!=BROOK_PAIR_POLICY_RESTORED || !restoreAuthorized_ || !recovered_ ||
        Nonzero(&policy.grant,sizeof(policy.grant)) || policy.recovery_generation!=recovery_.generation ||
        record.state.count!=recovery_.count || !Equal(device,recovery_.device,sizeof(device)) ||
        !Equal(operators,recovery_.operators,sizeof(operators)))return false;
     restoreAuthorized_=false;
-    return DebugBridgeV3PublishPairedPolicy(record.state,restoreOwner_);
+    return DebugBridgeV3PublishPairedPolicy(record.state,restoreOwner_,proof.purpose==BROOK_PAIR_PURPOSE_BOOT);
 }
 
 bool RtxPairingWorkerIpc::Recovery(const Process* task,const RtxPairingStartupProof& proof,
@@ -329,7 +346,12 @@ bool RtxPairingWorkerIpc::Recovery(const Process* task,const RtxPairingStartupPr
     // dormant. That is fine while no code was ever reported on this
     // attachment: close the channel and make the attachment recovery-only.
     if(!Owner(task,proof) || uncertain_ || recovered_ || pending_ || draining_ || code_ ||
-       view_.codeGeneration || !ValidRecovery(identity))return false;
+       view_.codeGeneration || !ValidRecovery(identity) || proof.purpose==BROOK_PAIR_PURPOSE_DISABLE ||
+       (proof.purpose==BROOK_PAIR_PURPOSE_BOOT && identity.retention!=BROOK_PAIR_RETENTION_PERSISTENT))
+        return false;
+    // Boot can publish only the exact persistent identity reported from the
+    // checked store by the boot worker. A later revoke invalidates this owner.
+    if(proof.purpose==BROOK_PAIR_PURPOSE_BOOT)restoreAuthorized_=true;
     if(active_)Fence();
     recovery_=identity;
     recovered_=true;
@@ -347,7 +369,8 @@ bool RtxPairingWorkerIpc::RecoveryIdentity(BrookPairingWorkerRecovery& out) cons
 
 bool RtxPairingWorkerIpc::AuthorizeRestore(const BrookPairingWorkerRecovery& shown)
 {
-    if(!recovered_ || restoreAuthorized_ || !ValidRecovery(shown) || !SameRecovery(shown,recovery_) ||
+    if(attachment_.proof.purpose!=BROOK_PAIR_PURPOSE_ENROLL || !recovered_ || restoreAuthorized_ ||
+       !ValidRecovery(shown) || !SameRecovery(shown,recovery_) ||
        !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
        !DebugBridgeV3ReadPairedOwner(restoreOwner_) ||
        !Equal(restoreOwner_.boot,attachment_.boot,sizeof(attachment_.boot)))return false;
@@ -379,7 +402,7 @@ bool RtxPairingWorkerIpc::CodeGenerations(const RtxPairingStartupProof& proof,ui
 {
     state=code=0;
     if(!active_ || !guarded || guarded!=guarded_ || !view_.codeGeneration ||
-       now<lastTick_ || now>=deadline_ || now>=view_.expiryMs || !(attachment_.proof==proof) ||
+       now<lastTick_ || now>=deadline_ || now>=codeDeadline_ || !(attachment_.proof==proof) ||
        !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
        !UsbSystemPairingBackingAvailable())return false;
     uint8_t boot[16]{};
@@ -394,7 +417,7 @@ bool RtxPairingWorkerIpc::PrivateView(const RtxPairingStartupProof& proof,uint64
 {
     crypto_wipe(&out,sizeof(out));
     if(!active_ || !guarded || guarded!=guarded_ || !view_.codeGeneration ||
-       now<lastTick_ || now>=deadline_ || now>=view_.expiryMs || !(attachment_.proof==proof) ||
+       now<lastTick_ || now>=deadline_ || now>=codeDeadline_ || !(attachment_.proof==proof) ||
        !g_rtxPairingWorkerLease.Current(attachment_.identity.incarnation) ||
        !UsbSystemPairingBackingAvailable())return false;
     uint8_t boot[16]{};

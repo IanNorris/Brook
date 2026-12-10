@@ -5,7 +5,7 @@
 
 enum {
     BROOK_SYS_DEBUG_PAIRING_WORKER = 0xB44,
-    BROOK_PAIRING_WORKER_VERSION = 3,
+    BROOK_PAIRING_WORKER_VERSION = 4,
     BROOK_PAIRING_WORKER_ROOT_FD = 3,
     BROOK_PAIRING_WORKER_RTX = 2,
     BROOK_PAIRING_WORKER_INFO = 0,
@@ -23,8 +23,17 @@ enum {
 // Only the exact kernel-launched pairing process can use this interface.
 // Local actions arrive on read-only fd 0. The checked persistent root is
 // inherited at BROOK_PAIRING_WORKER_ROOT_FD and may not be reopened by name.
+enum BrookPairingWorkerPurpose {
+    BROOK_PAIR_PURPOSE_ENROLL, BROOK_PAIR_PURPOSE_BOOT, BROOK_PAIR_PURPOSE_DISABLE,
+};
+
+enum BrookPairingWorkerRetention {
+    BROOK_PAIR_RETENTION_LEGACY, BROOK_PAIR_RETENTION_SESSION, BROOK_PAIR_RETENTION_PERSISTENT,
+};
+
 struct BrookPairingWorkerInfo {
-    uint32_t version, reserved;
+    uint32_t version;
+    uint8_t purpose, retention, reserved[2];
     uint8_t boot[16], address[4], bridge_port[2], machine_kind, padding;
     uint64_t prompt_generation, guarded_generation, deadline;
 };
@@ -88,7 +97,7 @@ struct BrookPairingWorkerPolicy {
 // operator key, plus the SHA-256 of the exact record image.
 struct BrookPairingWorkerRecovery {
     uint64_t generation;
-    uint8_t count, reserved[7];
+    uint8_t count, retention, reserved[6];
     uint8_t device[32], operators[2][32], digest[32];
 };
 

@@ -37,7 +37,7 @@ bool RtxPairingRefreshWorkerCountdown(const RtxPairingWorkerService& service,uin
                                       uint64_t serviceGeneration,RtxPairingPaintIdentity identity,
                                       RtxPairingRaster& raster,const ChromeStyle& style);
 bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t incarnation,
-                                 uint64_t serviceGeneration);
+                                 uint64_t serviceGeneration,bool* disableCommitted=nullptr);
 // Narrow interface for the local runtime (WP1). The runtime shows the
 // identity from RtxPairingRuntimeRecoveryIdentity on its protected panel and
 // calls RtxPairingConfirmRestore with exactly that identity only after a

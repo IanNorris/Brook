@@ -7,8 +7,8 @@
 namespace brook {
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 
-// What the local user asked for. Only Pair is wired tonight; Restore and
-// Disable are refused until the worker side (WP3) provides their actions.
+// The protected panel accepts only a Pair request. Boot restore and Disable
+// are separate worker purposes with no display or listener authority.
 enum class RtxPairingRequest : uint8_t { None = 0, Pair = 1, Restore = 2, Disable = 3 };
 
 // The physical Ctrl+Alt+F9 chord, latched on release. Only a fresh
@@ -80,7 +80,7 @@ struct RtxPairingRuntimePort {
 // paint, which writes only into the private raster.
 struct RtxPairingRuntimeWorker {
     void* context = nullptr;
-    bool (*start)(void*, const RtxPairingStartupProof&, uint64_t guard, RtxPairingRequest) = nullptr;
+    bool (*start)(void*, const RtxPairingStartupProof&, uint64_t guard, RtxPairingRequest, bool persistent) = nullptr;
     bool (*open)(void*, RtxPairingCandidateToken, uint64_t deadline) = nullptr;
     void (*fence)(void*, uint64_t guard) = nullptr;
     // Public metadata only: the worker reported a current code for guard.
@@ -89,12 +89,8 @@ struct RtxPairingRuntimeWorker {
     // Optional: repaint the countdown of the sealed, presenting code raster.
     bool (*refresh)(void*, uint64_t guard, RtxPairingRaster&) = nullptr;
     bool (*withdraw)(void*, uint64_t guard) = nullptr;
-    // The started worker found a dormant record from an earlier boot: it
-    // opens no listener and shows no code. The RTX has no restore panel, so
-    // a confirmed Pair request revokes it locally (a Revoked tombstone,
-    // written before the worker sees EOF); the next request pairs afresh.
+    // An existing pairing has to be explicitly disabled before enrolling again.
     bool (*dormant)(void*, uint64_t guard) = nullptr;
-    bool (*revoke)(void*, uint64_t guard) = nullptr;
     bool (*stop)(void*, uint64_t guard) = nullptr;
 };
 

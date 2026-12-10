@@ -95,7 +95,7 @@ struct Flip {
 
 struct WorkerFake {
     bool bootMatches = true, draining = false, dormant = false;
-    unsigned revokes = 0, stopsAtRevoke = ~0u;
+    bool persistent = false;
     unsigned readyAfter = 2, readyCalls = 0;
     unsigned starts = 0, opens = 0, fences = 0, paints = 0, stops = 0, withdrawals = 0, refreshes = 0;
     uint64_t guard = 0;
@@ -222,7 +222,8 @@ struct Env {
     {
         RtxPairingRuntimeWorker ops{};
         ops.context = this;
-        ops.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard, RtxPairingRequest request) {
+        ops.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard, RtxPairingRequest request, bool persistent) {
+            Get(self).worker.persistent = persistent;
             auto& e = Get(self);
             // The consent panel is still protected while the worker starts.
             uint64_t epoch = 0;
@@ -299,14 +300,6 @@ struct Env {
             auto& e = Get(self);
             assert(guard == e.worker.guard);
             return e.worker.dormant;
-        };
-        ops.revoke = [](void* self, uint64_t guard) {
-            auto& e = Get(self);
-            assert(guard == e.worker.guard && e.worker.dormant);
-            ++e.worker.revokes;
-            e.worker.stopsAtRevoke = e.worker.stops;
-            e.worker.dormant = false; // the worker leaves a Revoked tombstone
-            return true;
         };
         ops.stop = [](void* self, uint64_t) {
             ++Get(self).worker.stops;
@@ -492,10 +485,10 @@ struct Env {
 
     // A physical Enter: an initial release proves the key is up, then the
     // press arms and the release confirms.
-    void Enter(InputOrigin origin = InputOrigin::LocalDevice)
+    void Enter(InputOrigin origin = InputOrigin::LocalDevice, uint8_t modifiers = 0)
     {
         Key(InputEventType::KeyRelease, 0x1c, 0, origin);
-        Key(InputEventType::KeyPress, 0x1c, 0, origin);
+        Key(InputEventType::KeyPress, 0x1c, modifiers, origin);
         Key(InputEventType::KeyRelease, 0x1c, 0, origin);
     }
 
@@ -601,13 +594,18 @@ void TestPairFlow(bool approve, uint32_t scale = 100, uint32_t width0 = Width, u
     assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
     assert(e.runtime.State() == Step::Code && e.worker.paints == 2);
     assert(e.worker.white > 1000 && e.worker.black > 1000);
-    // The shown code panel repaints its countdown in place, about every
-    // 250 ms per head, without another full paint or a capture change.
+    // One countdown repaint per head requests an ordinary present even
+    // with no scene damage. A partial success leaves the other head pending.
     {
         const unsigned refreshed = e.worker.refreshes;
-        for (unsigned i = 0; i < 63; ++i) e.Frame(); // about one second
+        for (unsigned i = 0; i < 66; ++i) e.Frame(); // just over one second
         const unsigned heads = __builtin_popcount(e.runtime.Proof().heads);
-        assert(e.worker.refreshes - refreshed >= 3 * heads && e.worker.refreshes - refreshed <= 5 * heads);
+        assert(e.worker.refreshes - refreshed == heads);
+        assert(e.Desktop().CountdownPresentPending());
+        e.Desktop().CountdownPresented(1);
+        assert(e.Desktop().CountdownPresentPending());
+        e.Desktop().CountdownPresented(2);
+        assert(!e.Desktop().CountdownPresentPending());
         assert(e.worker.paints == 2 && !e.CaptureOpen());
     }
     assert(e.capture.Epoch() == proof.privacyGeneration && !e.CaptureOpen());
@@ -744,11 +742,7 @@ void TestCodeNeverReady()
     assert(e.worker.fences == 1 && e.worker.stops == 1 && !e.worker.paints && e.CaptureOpen());
 }
 
-// Hardware 9 Dec (c715ddca): a record paired on the previous boot is dormant
-// after reboot. Its worker opens no listener and never reports a code, so
-// every chord sat for CodeReadyLimitMs and closed. A confirmed Pair now
-// revokes the dormant record at once, before the worker is stopped, and the
-// next chord pairs afresh.
+// A committed pair is not replaced by an unrelated consent prompt.
 void TestDormantRecord()
 {
     Env e;
@@ -758,23 +752,36 @@ void TestDormantRecord()
     e.Chord();
     assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
     e.Enter();
-    assert(e.worker.starts == 1 && e.worker.opens == 1);
-    const uint64_t entered = e.now;
+    assert(e.worker.starts == 1 && e.worker.opens == 1 && !e.worker.persistent);
     assert(e.Until([&] { return e.runtime.State() == Step::Idle; }, 400));
-    assert(e.now - entered < 2000); // not the 15 s code-ready limit
-    assert(e.worker.revokes == 1 && e.worker.stopsAtRevoke == 0 && e.worker.stops == 1);
-    assert(!std::strcmp(e.runtime.LastRefusal(), "refused_dormant_record_revoked"));
+    assert(e.worker.dormant && e.worker.stops == 1);
+    assert(!std::strcmp(e.runtime.LastRefusal(), "refused_existing_pairing"));
     assert(!e.worker.paints && e.CaptureOpen());
+}
 
-    e.worker.readyAfter = e.worker.readyCalls + 2;
+void TestPersistentConsent()
+{
+    Env e;
+    e.Frame();
     e.Chord();
     assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
-    e.Enter();
-    assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
-    assert(e.worker.starts == 2 && e.worker.revokes == 1 && e.worker.paints == 2);
+    e.Enter(InputOrigin::Synthetic, INPUT_MOD_SUPER);
+    assert(!e.worker.starts);
+    // A synthetic modifier cannot upgrade a press from the physical seat.
+    e.Key(InputEventType::KeyRelease, 0x1c);
+    e.Key(InputEventType::KeyPress, 0x1c);
+    e.Key(InputEventType::KeyPress, 0x1c, INPUT_MOD_SUPER, InputOrigin::Synthetic);
+    e.Key(InputEventType::KeyRelease, 0x1c);
+    assert(e.worker.starts == 1 && !e.worker.persistent);
     e.Escape();
     assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
-    assert(e.worker.stops == 2 && e.CaptureOpen());
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Key(InputEventType::KeyPress, 0x1c, INPUT_MOD_SUPER);
+    e.Key(InputEventType::KeyRelease, 0x1c);
+    assert(e.worker.starts == 2 && e.worker.persistent);
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
 }
 
 void TestUnplugDuringGap()
@@ -994,6 +1001,7 @@ int main()
     TestSingleHead();
     TestCodeNeverReady();
     TestDormantRecord();
+    TestPersistentConsent();
     TestUnplugDuringGap();
     TestHardwareTiming(3, 0, false);
     TestHardwareTiming(0, 3, false);

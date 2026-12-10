@@ -57,16 +57,18 @@ bool RtxPairingController::Apply(const RtxPairingActionReceipt& receipt,uint64_t
 {
     if(!receipt.prompt || receipt.prompt!=prompt_ || !Physical(receipt.input,receipt.localSeat))
         return false;
-    if(receipt.input.type==InputEventType::KeyRelease && receipt.action!=RtxPairingAction::Confirm)
+    if(receipt.input.type==InputEventType::KeyRelease && receipt.action==RtxPairingAction::Decline)
         return false;
     switch(receipt.action) {
-    case RtxPairingAction::Confirm: return Confirm(receipt.input,now);
+    case RtxPairingAction::Confirm: return Confirm(receipt.input,now,false);
+    case RtxPairingAction::ConfirmPersistent:
+        return receipt.input.type==InputEventType::KeyRelease && Confirm(receipt.input,now,true);
     case RtxPairingAction::Decline: return Decline(now);
     }
     return false;
 }
 
-bool RtxPairingController::Confirm(const InputEvent& event,uint64_t now)
+bool RtxPairingController::Confirm(const InputEvent& event,uint64_t now,bool persistent)
 {
     if(phase_!=Phase::Prompt)return false;
     if(!CurrentTime(now) || !CurrentProof() || now>debug_pairing::MaxMonotonicValue-debug_pairing::CodeLifetimeMs) {
@@ -82,7 +84,7 @@ bool RtxPairingController::Confirm(const InputEvent& event,uint64_t now)
     }
     phase_=Phase::Starting;
     deadline_=now+debug_pairing::CodeLifetimeMs;
-    if(!CurrentProof() || !ops_.start(ops_.context,proof_,guarded_)) {
+    if(!CurrentProof() || !ops_.start(ops_.context,proof_,guarded_,persistent)) {
         Abort();
         return false;
     }

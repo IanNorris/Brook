@@ -25,12 +25,12 @@ RtxPairingDesktopOps RtxPairingRuntime::DesktopOps()
     RtxPairingDesktopOps ops{};
     ops.worker.context = this;
     ops.worker.read = [](void* self) { return static_cast<const RtxPairingRuntime*>(self)->Proof(); };
-    ops.worker.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard) {
+    ops.worker.start = [](void* self, const RtxPairingStartupProof& proof, uint64_t guard, bool persistent) {
         auto& r = *static_cast<RtxPairingRuntime*>(self);
         if (!guard || guard != r.session_.privacy || !(proof == r.Proof())) return false;
         r.confirmedAt_ = r.port_.clock();
         r.Note("worker_start", r.session_.service, guard);
-        const bool started = r.worker_.start(r.worker_.context, proof, guard, r.session_.request);
+        const bool started = r.worker_.start(r.worker_.context, proof, guard, r.session_.request, persistent);
         if (!started) r.Refuse("worker_refused", guard);
         return started;
     };
@@ -97,7 +97,7 @@ bool RtxPairingRuntime::Seat(const InputEvent& event, bool localSeat, bool avail
 int RtxPairingRuntime::Queue(RtxPairingRequest request, uint64_t now)
 {
     if (request == RtxPairingRequest::None || uint8_t(request) > uint8_t(RtxPairingRequest::Disable)) return -22;
-    // Restore and Disable need worker actions that do not exist yet.
+    // Only Pair owns a protected display prompt.
     if (request != RtxPairingRequest::Pair) return -95;
     uint8_t expected = 0;
     Store(pendingAt_, now);
@@ -499,9 +499,7 @@ bool RtxPairingRuntime::Service(uint64_t now)
             if (worker_.ready(worker_.context, session_.privacy, now)) {
                 if (desktop_.BeginSwap(now)) Note("consent_retiring", session_.service);
             } else if (worker_.dormant && worker_.dormant(worker_.context, session_.privacy)) {
-                // Queued before AbortSession closes the action pipe.
-                const bool revoked = worker_.revoke && worker_.revoke(worker_.context, session_.privacy);
-                Refuse(revoked ? "refused_dormant_record_revoked" : "refused_dormant_record", session_.service);
+                Refuse("refused_existing_pairing", session_.service);
                 desktop_.AbortSession();
             } else if (now < confirmedAt_ || now - confirmedAt_ >= CodeReadyLimitMs) {
                 Refuse("refused_code_not_ready", session_.service);

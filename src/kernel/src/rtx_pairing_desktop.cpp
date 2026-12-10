@@ -3,9 +3,8 @@
 namespace brook {
 namespace {
 constexpr uint64_t PromptPresentLimit=10000;
-// Four refreshes a second keep the shown seconds within 250 ms of the
-// worker's expiry without tying the cadence to its second boundaries.
-constexpr uint64_t CountdownRefreshMs=250;
+// The protected display path needs an ordinary full present for each update.
+constexpr uint64_t CountdownRefreshMs=1000;
 using Phase=RtxPairingController::Phase;
 
 bool ValidLayer(NvCeRect rect)
@@ -45,9 +44,9 @@ RtxPairingControllerOps RtxPairingDesktop::ControllerOps()
                    proof.privacyGeneration==expected && d.Visible().Frame().generation
                 ? expected : uint64_t{};
         },
-        [](void* self,const RtxPairingStartupProof& proof,uint64_t guard) {
+        [](void* self,const RtxPairingStartupProof& proof,uint64_t guard,bool persistent) {
             const auto& d=*static_cast<RtxPairingDesktop*>(self);
-            return d.ops_.worker.start(d.ops_.worker.context,proof,guard);
+            return d.ops_.worker.start(d.ops_.worker.context,proof,guard,persistent);
         },
         [](void* self,RtxPairingCandidateToken token,uint64_t deadline) {
             const auto& d=*static_cast<RtxPairingDesktop*>(self);
@@ -279,12 +278,19 @@ bool RtxPairingDesktop::SeatKey(const InputEvent& event,bool localSeat,uint64_t 
     if(!localSeat || event.origin!=InputOrigin::LocalDevice)return false;
     const bool down=event.type==InputEventType::KeyPress;
     if(!down && event.type!=InputEventType::KeyRelease)return false;
+    const bool active=shown_ && !hiding_ && Protected();
+    if(event.scanCode==SC_LSUPER || event.scanCode==SC_RSUPER) {
+        auto& consumed=eatSuperRelease_[event.scanCode==SC_RSUPER];
+        const bool eat=consumed || (down && active && stage_==RtxPairingStage::Consent);
+        consumed=down && eat;
+        return eat;
+    }
     bool* latch=event.scanCode==0x1c?&eatEnterRelease_:event.scanCode==0x01?&eatEscapeRelease_:nullptr;
     if(!latch)return false;
-    const bool active=shown_ && !hiding_ && Protected();
     const bool eat=active || *latch;
     *latch=down && eat;
     if(!active) {
+        native_.ObserveUnshown(event,localSeat);
         if(Protected() && !hiding_)++keysUnshown_;
         return eat;
     }
@@ -331,6 +337,7 @@ void RtxPairingDesktop::Service(uint64_t now,bool obstructed)
             ? native_.PresentedCode(controller_,Visible())
             : native_.Presented(controller_,Visible(),now);
         nextRefresh_=now+CountdownRefreshMs;
+        countdownHeads_=0;
     }
     // The countdown is the only live part of the code panel. Each head's
     // presenting raster is repainted in place through the checked worker
@@ -339,7 +346,8 @@ void RtxPairingDesktop::Service(uint64_t now,bool obstructed)
        controller_.State()==Phase::Active && now>=nextRefresh_ && capture_.Holds(generation_,true)) {
         nextRefresh_=now+CountdownRefreshMs;
         for(unsigned head=0;head<2;++head)
-            if(heads_&(1u<<head))(void)ops_.refresh(ops_.video,rasters_[head],generation_);
+            if((heads_&(1u<<head)) && ops_.refresh(ops_.video,rasters_[head],generation_))
+                countdownHeads_|=1u<<head;
     }
     if(stage_==RtxPairingStage::Code && !shown_ && now>=deadline_)controller_.Abort();
     controller_.Service(now);

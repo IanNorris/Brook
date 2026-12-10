@@ -5,15 +5,17 @@
 namespace brook::debug_pairing {
 
 enum class RtxRecoveryPhase : uint8_t { Pending=1, Confirmed=2, Revoked=3 };
-enum class RtxRecoveryState : uint8_t { Missing, Dormant, Revoked, Invalid };
+enum class RtxRecoveryState : uint8_t { Missing, Dormant, Revoked, Invalid, Persistent };
+enum class RtxPairingRetention : uint8_t { Legacy=0, Session=1, Persistent=2 };
 enum class RtxRecoveryAction : uint8_t { Confirm=1, Revoke=2 };
-enum class RtxRecoveryResult : uint8_t { Refused, ConfirmedDormant, Revoked, Uncertain };
+enum class RtxRecoveryResult : uint8_t { Refused, ConfirmedDormant, Revoked, Uncertain, Committed };
 
 // Exact reviewed metadata. This has no seed, origin, passphrase or policy
 // authority. Confirmation covers the displayed device and entire operator set.
 struct RtxPendingIdentity {
     uint64_t generation=0;
     uint8_t count=0;
+    RtxPairingRetention retention=RtxPairingRetention::Legacy;
     uint8_t device[32]{}, operators[StoreOperators][32]{}, digest[32]{};
     bool Valid() const;
     bool operator==(const RtxPendingIdentity& other) const;
@@ -64,7 +66,11 @@ private:
 RtxRecoveryState InspectRtxRecovery(PolicyRead read,const RtxRecoveryImage& image,RtxPendingIdentity& identity);
 RtxRecoveryState ReadRtxRecovery(int directory,RtxPendingIdentity& identity,uid_t owner=0,gid_t group=0);
 // Requires the exact checked directory and the one admitted enrollment writer.
-int WriteRtxPending(int directory,const StoreState& state,uid_t owner=0,gid_t group=0);
+int WriteRtxPending(int directory,const StoreState& state,uid_t owner=0,gid_t group=0,
+                    RtxPairingRetention retention=RtxPairingRetention::Legacy);
+// Read an exact, committed persistent record without rewriting it.
+bool ReadRtxPersistent(int directory,const RtxPendingIdentity& expected,StoreState& state,
+                       uid_t owner=0,gid_t group=0);
 
 // Worker side of a kernel-delivered local decision. The kernel writes
 // RESTORE only after a physical Confirm of the exact identity the worker

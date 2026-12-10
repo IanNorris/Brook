@@ -60,6 +60,7 @@ uint64_t pairedGeneration = 1;
 uint64_t pairedVolume = 0;
 uint64_t pairedRevocations = 0;
 unsigned pairedCommands = 0;
+bool pairedPersistent = false;
 
 struct PairedPolicyGuard {
     PairedPolicyGuard() { SpinLockAcquire(&pairedPolicyLock); }
@@ -424,7 +425,7 @@ bool DebugBridgeV3ReadPairedOwner(DebugBridgeV3PairedOwner& out)
 }
 
 bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,
-                                      const DebugBridgeV3PairedOwner& owner)
+                                      const DebugBridgeV3PairedOwner& owner,bool persistent)
 {
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     return false;
@@ -448,6 +449,7 @@ bool DebugBridgeV3PublishPairedPolicy(const debug_pairing::StoreState& state,
     memcpy(pairedOperators,verified,sizeof(pairedOperators));
     memcpy(pairedDeviceSeed,state.deviceSeed,sizeof(pairedDeviceSeed));
     pairedOperatorCount=state.count;
+    pairedPersistent=persistent;
     pairedVolume=checked;
     ++pairedGeneration;
     return true;
@@ -457,6 +459,7 @@ void DebugBridgeV3RevokeLocalPairing()
 {
     PairedPolicyGuard lock;
     pairedOperatorCount=0;
+    pairedPersistent=false;
     pairedVolume=0;
     crypto_wipe(pairedOperators,sizeof(pairedOperators));
     crypto_wipe(pairedDeviceSeed,sizeof(pairedDeviceSeed));
@@ -468,6 +471,19 @@ bool DebugBridgeV3LocalCommandsDrained()
 {
     PairedPolicyGuard lock;
     return pairedCommands==0;
+}
+
+bool DebugBridgeV3ReadPairedStatus(BrookDebugPairingUiStatus& out)
+{
+    PairedPolicyGuard lock;
+    if(!pairedOperatorCount)return false;
+    out.state=BROOK_DEBUG_PAIRING_PAIRED;
+    out.generation=pairedGeneration;
+    out.operator_count=pairedOperatorCount;
+    out.flags=pairedPersistent?BROOK_DEBUG_PAIRING_PERSISTENT:0;
+    for(unsigned i=0;i<pairedOperatorCount;++i)
+        HashHex(out.fingerprint[i],pairedOperators[i].key,sizeof(pairedOperators[i].key));
+    return true;
 }
 
 bool DebugBridgeV3PairedPolicyActive()

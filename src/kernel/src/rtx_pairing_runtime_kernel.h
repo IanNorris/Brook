@@ -13,7 +13,10 @@ namespace brook {
 RtxPairingRuntime* RtxPairingRuntimeCreate(RtxPairingCaptureFence& capture, RtxNeutralRefresh& neutral,
                                            const RtxPairingRuntimePort& port);
 
-// Settings syscall 0xB43. OPEN only queues a consent request; QUERY returns
+// Polls the one-shot boot/disable worker outside the frame/geometry locks.
+void RtxPairingRuntimeServiceMaintenance();
+void RtxPairingRuntimeAbortIfDisabling(RtxPairingRuntime& runtime);
+// Settings syscall 0xB43. OPEN queues a consent or disable request; QUERY returns
 // public state only. Neither can start a worker or expose a code.
 int RtxPairingRuntimeOpen(const BrookDebugPairingUiRequest& request);
 BrookDebugPairingUiStatus RtxPairingRuntimeStatus();
