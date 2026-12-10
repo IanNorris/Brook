@@ -176,8 +176,8 @@ Uses `PROCESS_MAGIC` sentinel for use-after-free detection.
 4. `CompositorUnregisterProcess()` — remove from compositor
 5. `WmDestroyWindowForProcess()` — destroy WM windows
 6. `ProcessClearLazyMappings()` — release memfd/file VMA references
-7. `VmmDestroyUserPageTable()` — free user page table pages
-8. `VmmKillPid()` — free VMALLOC + PMM pages
+7. Retire the task's address-space reference.
+8. After the final reference and TLB quiescence, `VmmDestroyUserPageTable()` releases pages and their exact-owner sidecars. A numeric PID can already have been reused, so teardown follows the retained address-space identity.
 9. `VmmFreeKernelStack()` — free kernel stack
 10. `SchedulerRemoveProcess()` — remove from scheduler
 11. Clear `g_sigHandlers[tgid]` — prevent stale handler pointers
