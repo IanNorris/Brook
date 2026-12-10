@@ -1,5 +1,9 @@
 # Dell input diagnostics 918adde1, pre-paired (10 Dec)
 
+**HOLD: do not sign yet (follow-up review, 10 Dec).** On the installed generic loader the 918adde1
+diagnostics never activate, and the matched full `xhci.mod` would break the confirmed A fallback. See
+`LANE.md`, "Signing and install follow-up". The rest of this section still applies to a fixed set.
+
 Sign the existing matched unsigned set `build/unsigned-dell-input-diagnostics-918adde1` unchanged
 (both arms; `sha256sum -c SHA256SUMS` 11/11, SHA256SUMS digest
 `e83d5935fc810aef36d04b093e0aaef4b14af5f7bbf0fa150fcdc0861e3617f2`), with the same owner procedure.
