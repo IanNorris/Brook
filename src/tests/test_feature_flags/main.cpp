@@ -101,8 +101,23 @@ void Trial2cDefaults()
     assert(!Trial2cBootScope(&boot));
     boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
     assert(Trial2cBootScope(&boot)); // Legacy active trial can omit feature handoff.
-    boot.bootStick.set = BROOK_STICK_PREV;
+    boot.bootStick.set = 0x101;      // Raw selector emitted by the managed legacy loader.
+    assert(boot.bootStick.set == (BROOK_STICK_ROOT | BROOK_STICK_MANAGED));
+    assert(Trial2cBootScope(&boot));
+    assert(!brook::BootHasFeatureFiles(&boot));
+    assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
+                                   Trial2cBootScope(&boot), false), "2m"));
+    assert(!Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
+                            Trial2cBootScope(&boot), true).data);
+    assert(Matches(Trial2cBootValue(explicitChoice, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
+                                   Trial2cBootScope(&boot), false), "4k"));
+    boot.bootStick.trial = BROOK_STICK_TRIAL_NONE;
     assert(!Trial2cBootScope(&boot));
+    boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
+    for (unsigned raw : {0x100u, 0x102u, 0x103u, 0x104u, 0x301u, unsigned(BROOK_STICK_PREV)}) {
+        boot.bootStick.set = raw;
+        assert(!Trial2cBootScope(&boot));
+    }
     boot.bootStick.set = 4;
     assert(!Trial2cBootScope(&boot));
     boot.timing.flags |= brook::BootTimingCatalog;

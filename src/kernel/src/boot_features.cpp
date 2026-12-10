@@ -33,6 +33,9 @@ bool g_trialXwaylandDri3 = false;
 bool g_trial2c = false;
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 bool g_trial2cBoot = false;
+uint32_t g_trial2cRawSet = 0;
+uint32_t g_trial2cRawTrial = 0;
+bool g_trial2cLoaderFeatures = false;
 #endif
 features::Config g_effective{};
 features::Journal g_attempt{};
@@ -134,20 +137,53 @@ bool VerifySigner(void* key, const uint8_t* bytes, size_t length, const uint8_t*
     return crypto_ed25519_check_strict(signature, static_cast<uint8_t*>(key), bytes, length) == 0;
 }
 #if defined(BROOK_NV_GSP)
-bool UnitImageMarker(const char* path)
+enum class ImageMarker { Missing, Invalid, Unit };
+
+ImageMarker ReadImageMarker(const char* path)
 {
     auto* marker = VfsOpen(path, VFS_O_STREAM);
-    if (!marker) return false;
+    if (!marker) return ImageMarker::Missing;
     char bytes[3];
     uint64_t offset = 0;
     const auto count = VfsRead(marker, bytes, sizeof(bytes), &offset);
     VfsClose(marker);
-    return count == 2 && bytes[0] == '1' && bytes[1] == '\n';
+    return count == 2 && bytes[0] == '1' && bytes[1] == '\n'
+        ? ImageMarker::Unit : ImageMarker::Invalid;
+}
+#endif
+
+#if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+const char* MarkerLabel(ImageMarker marker)
+{
+    switch (marker) {
+    case ImageMarker::Missing: return "missing";
+    case ImageMarker::Invalid: return "invalid";
+    case ImageMarker::Unit: return "match";
+    }
+    return "invalid";
+}
+
+void LogTrial2cGate(ImageMarker preset, ImageMarker coexistence)
+{
+    KPrintf("features: Trial 2c gate volume=%u raw_set=0x%x trial=%u scoped=%u "
+            "preset=%s coexistence=%s loader_features=%u safe=%u active=%u\n",
+            unsigned(g_status.hasEsp), g_trial2cRawSet, g_trial2cRawTrial,
+            unsigned(g_trial2cBoot), MarkerLabel(preset), MarkerLabel(coexistence),
+            unsigned(g_trial2cLoaderFeatures), unsigned(g_status.safe),
+            unsigned(g_trial2c && !g_status.safe));
 }
 #endif
 } // namespace
 
 void BootFeaturesCapture(const BootProtocol* protocol) {
+#if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    if (BootHasBootStick(protocol)) {
+        g_trial2cRawSet = protocol->bootStick.set;
+        g_trial2cRawTrial = protocol->bootStick.trial;
+        g_trial2cLoaderFeatures = (protocol->timing.flags & BootTimingFeatureFiles) != 0;
+    }
+    g_trial2cBoot = features::Trial2cBootScope(protocol);
+#endif
     if (!BootHasBootStick(protocol) || protocol->bootStick.volumeValid != 1) return;
     for (unsigned i = 0; i < sizeof(g_esp); ++i) {
         g_esp[i] = protocol->bootStick.partitionGuid[i];
@@ -158,10 +194,6 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
     // active entry. Fallback catalog boots keep their own image defaults.
     g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT ||
         (protocol->bootStick.set == 4 && BootHasFeatureFiles(protocol));
-#if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
-    // The current loader may omit the journal even on an active trial.
-    g_trial2cBoot = features::Trial2cBootScope(protocol);
-#endif
     if (!BootHasFeatureFiles(protocol)) return;
     g_files = protocol->featureFiles;
     g_present = true;
@@ -169,18 +201,25 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
 
 void BootFeaturesInspect() {
 #if defined(BROOK_NV_GSP)
-    g_trialXwaylandDri3 = UnitImageMarker("/etc/rtx-trial-xwayland-dri3");
+    g_trialXwaylandDri3 = ReadImageMarker("/etc/rtx-trial-xwayland-dri3") == ImageMarker::Unit;
 #endif
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
-    g_trial2c = g_trial2cBoot && UnitImageMarker("/etc/paired-helper-coexistence") &&
-        UnitImageMarker("/etc/rtx-trial2c-bg3-defaults");
-    if (g_trial2c) KPrintf("features: Trial 2c image defaults present (BG3 gen 40)\n");
+    const auto coexistence = ReadImageMarker("/etc/paired-helper-coexistence");
+    const auto preset = ReadImageMarker("/etc/rtx-trial2c-bg3-defaults");
+    g_trial2c = g_trial2cBoot && coexistence == ImageMarker::Unit && preset == ImageMarker::Unit;
+    const auto logTrial = [&] { LogTrial2cGate(preset, coexistence); };
+#else
+    const auto logTrial = [] {};
 #endif
     g_hasSigner = ReadSigner(g_signer);
     g_status.signedRequests = g_hasSigner;
-    if (!g_present) return;
+    if (!g_present) {
+        logTrial();
+        return;
+    }
     g_status.safe = g_files.safe != 0;
     if (g_files.safe) {
+        logTrial();
         KPrintf("features: safe boot requested; using image defaults\n");
         return;
     }
@@ -210,6 +249,7 @@ void BootFeaturesInspect() {
         inspected.proposal.generation && g_effective.generation == inspected.proposal.generation)
         g_attempt = inspected.journal;
     KPrintf("features: selected=%lu\n", static_cast<unsigned long>(g_effective.generation));
+    logTrial();
 }
 bool BootFeatureXwaylandDri3Requested()
 {
