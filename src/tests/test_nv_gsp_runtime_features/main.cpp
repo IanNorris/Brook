@@ -7,12 +7,14 @@
 #include "nv_gsp_live.h"
 #include "nv_aux_lock.h"
 #include "update/feature_flags.h"
+#include "update/feature_flag_trial2c.h"
 
 namespace brook {
 namespace {
 bool gpuNode = true, glassProvisioned = true, glassBoot = true, rmDisplay = false;
 bool g_rmRunning = true, g_finiDone = false;
 unsigned g_busy = 0;
+bool trial2c = false;
 NvAuxLock aux;
 bool NvDrmNodeEnabled() { return gpuNode; }
 bool NvDispGlassBootProvisioned() { return glassProvisioned; }
@@ -58,6 +60,11 @@ unsigned FeatureNumber(features::Text value) {
     return result;
 }
 void KPrintf(const char*, ...) {}
+}
+
+features::Text BootFeatureTrial2cRuntimeDefault(const char* name)
+{
+    return features::Trial2cImageDefault(name, features::Platform::Nvidia, features::Phase::Runtime, trial2c);
 }
 
 #include "nv_gsp_runtime_features.inc"
@@ -134,6 +141,19 @@ void Transaction() {
     assert(receipt.calls == 3);
 }
 
+void Trial2cRuntimeReset()
+{
+    trial2c = true;
+    aux.SetFrameUnlocked(false);  // Explicit persisted Off.
+    aux.SetImportCache(true);
+    Receipt receipt{0, 0, false, true};
+    const NvRuntimeFeatureEdit reset[] = {{unlock, nullptr, 0, "off"}};
+    assert(NvGspRuntimeFeaturesApply(reset, 1, Commit, &receipt) == 0);
+    assert(receipt.calls == 1);
+    Read(unlock, "on");
+    trial2c = false;
+}
+
 void Unsupported() {
     bool on = true, effective = false;
     Receipt receipt{};
@@ -160,5 +180,6 @@ void Unsupported() {
 
 int main() {
     brook::Transaction();
+    brook::Trial2cRuntimeReset();
     brook::Unsupported();
 }

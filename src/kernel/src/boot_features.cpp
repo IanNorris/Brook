@@ -3,6 +3,7 @@
 #include "../../shared/boot_protocol/boot_protocol.h"
 #include "../../shared/update/stick_set.h"
 #include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_trial2c.h"
 #include "apic.h"
 #include "boot_stick.h"
 #include "ext2_vfs.h"
@@ -29,6 +30,10 @@ bool g_present = false;
 uint8_t g_signer[32]{};
 bool g_hasSigner = false;
 bool g_trialXwaylandDri3 = false;
+bool g_trial2c = false;
+#if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+bool g_trial2cBoot = false;
+#endif
 features::Config g_effective{};
 features::Journal g_attempt{};
 features::AdmissionMask g_applied{};
@@ -128,6 +133,18 @@ bool ReadSigner(uint8_t (&key)[32]) {
 bool VerifySigner(void* key, const uint8_t* bytes, size_t length, const uint8_t* signature) {
     return crypto_ed25519_check_strict(signature, static_cast<uint8_t*>(key), bytes, length) == 0;
 }
+#if defined(BROOK_NV_GSP)
+bool UnitImageMarker(const char* path)
+{
+    auto* marker = VfsOpen(path, VFS_O_STREAM);
+    if (!marker) return false;
+    char bytes[3];
+    uint64_t offset = 0;
+    const auto count = VfsRead(marker, bytes, sizeof(bytes), &offset);
+    VfsClose(marker);
+    return count == 2 && bytes[0] == '1' && bytes[1] == '\n';
+}
+#endif
 } // namespace
 
 void BootFeaturesCapture(const BootProtocol* protocol) {
@@ -141,6 +158,10 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
     // active entry. Fallback catalog boots keep their own image defaults.
     g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT ||
         (protocol->bootStick.set == 4 && BootHasFeatureFiles(protocol));
+#if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    // The current loader may omit the journal even on an active trial.
+    g_trial2cBoot = features::Trial2cBootScope(protocol);
+#endif
     if (!BootHasFeatureFiles(protocol)) return;
     g_files = protocol->featureFiles;
     g_present = true;
@@ -148,13 +169,12 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
 
 void BootFeaturesInspect() {
 #if defined(BROOK_NV_GSP)
-    if (auto* marker = VfsOpen("/etc/rtx-trial-xwayland-dri3", VFS_O_STREAM)) {
-        char bytes[3];
-        uint64_t offset = 0;
-        const auto count = VfsRead(marker, bytes, sizeof(bytes), &offset);
-        VfsClose(marker);
-        g_trialXwaylandDri3 = count == 2 && bytes[0] == '1' && bytes[1] == '\n';
-    }
+    g_trialXwaylandDri3 = UnitImageMarker("/etc/rtx-trial-xwayland-dri3");
+#endif
+#if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
+    g_trial2c = g_trial2cBoot && UnitImageMarker("/etc/paired-helper-coexistence") &&
+        UnitImageMarker("/etc/rtx-trial2c-bg3-defaults");
+    if (g_trial2c) KPrintf("features: Trial 2c image defaults present (BG3 gen 40)\n");
 #endif
     g_hasSigner = ReadSigner(g_signer);
     g_status.signedRequests = g_hasSigner;
@@ -199,10 +219,15 @@ bool BootFeatureXwaylandDri3Requested()
 }
 
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
-    return features::BootOverride(g_effective, name, platform);
+    return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Boot, g_trial2c, g_status.safe);
 }
 features::Text BootFeatureRuntimeInitial(const char* name, features::Platform platform) {
-    return features::BootOverride(g_effective, name, platform, features::Phase::Runtime);
+    return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Runtime, g_trial2c, g_status.safe);
+}
+features::Text BootFeatureTrial2cRuntimeDefault(const char* name)
+{
+    return features::Trial2cImageDefault(name, features::Platform::Nvidia, features::Phase::Runtime,
+                                         g_trial2c && !g_status.safe);
 }
 bool BootVerifyRtxUpdateSignature(const uint8_t* bytes, size_t length, const uint8_t* signature) {
     return g_hasSigner && VerifySigner(g_signer, bytes, length, signature);
@@ -315,7 +340,12 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     if (supported && BootFeatureGlassControl(index)) row.flags |= BROOK_FEATURE_GLASS_KEEP_CAPABLE;
 #endif
-    if (hasImageSwitch) {
+    const auto trialImage = Trial2cImageDefault(flag.name, nvidia ? Platform::Nvidia : Platform::Any,
+                                               flag.phase, supported && g_trial2c && !status.safe);
+    if (trialImage.data) {
+        CopyText(row.image_default, trialImage);
+        row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+    } else if (hasImageSwitch) {
         CopyText(row.image_default, enabledImageSwitch ? "on" : "off");
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
     } else if (flag.fixedImageDefault) {

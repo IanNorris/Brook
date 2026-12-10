@@ -63,7 +63,8 @@ unsigned RuntimeValue(RuntimeOption option, features::Text value) {
         return unsigned(Matches(value, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off);
     case RuntimeOption::Cap: return value.data ? FeatureNumber(value) : g_imagePerfHold.cap_min;
     case RuntimeOption::Stats: return value.data ? Matches(value, "on") : g_imageGpuStats;
-    case RuntimeOption::FrameUnlock: return ResolveBootSwitch(value, false);
+    case RuntimeOption::FrameUnlock:
+        return ResolveBootSwitch(value, Matches(BootFeatureTrial2cRuntimeDefault("nv-aux-frame-unlock"), "on"));
 #if defined(BROOK_NV_DISPLAY)
     case RuntimeOption::ImportCache: return ResolveBootSwitch(value, NvAuxSharedLock()->ImageImportCache());
 #endif

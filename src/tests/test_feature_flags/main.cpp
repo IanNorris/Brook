@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_trial2c.h"
 #include "../../shared/update/feature_flag_journal_io.h"
 #include "../../shared/update/feature_flag_history.h"
 #include "../../kernel/src/feature_confirmation.h"
@@ -42,6 +43,75 @@ size_t Index(const char* label) {
     const size_t index = Lookup({label, strlen(label)});
     assert(index != kFlagCount);
     return index;
+}
+
+void Trial2cDefaults()
+{
+    const auto historical = std::string_view(
+        "nv-drm-pages=2m\nnv-glass-fullscreen-copy=off\nnv-glass-extra-scanout=on\n"
+        "wayland-shm-damage=on\nnv-glass-regional-draw=on\nnv-xwayland-dri3=on\n"
+        "nv-drm-compression=on\nnv-glass-fast-release=off\nsched-yield-fast=on\n"
+        "sched-wake-idle=off\nscheduler-policy=eevdf\nsched-yield-native=on\n"
+        "nv-aux-frame-unlock=on\nnv-glass-import-cache=on\n");
+    const auto record = Sign(40, historical);
+    Config journal{};
+    assert(ParseRecord(View(record), esp, Check, signer, journal) == Error::None);
+    unsigned count = 0;
+    for (unsigned i = 0; i < kFlagCount; ++i) {
+        const auto& flag = kFlags[i];
+        const auto image = Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, true);
+        assert(bool(image.data) == bool(journal.saved[i].data));
+        assert(Matches(image, journal.saved[i]));
+        if (image.data) ++count;
+        assert(!Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, false).data);
+        assert(!Trial2cImageDefault(flag.name, Platform::Nvidia,
+                                   flag.phase == Phase::Boot ? Phase::Runtime : Phase::Boot, true).data);
+        if (flag.platform == Platform::Nvidia)
+            assert(!Trial2cImageDefault(flag.name, Platform::Intel, flag.phase, true).data);
+    }
+    assert(count == 14);
+    const Config empty{};
+    assert(!Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, false, false).data);
+    assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, true, false), "2m"));
+    assert(Matches(Trial2cBootValue(empty, "sched-wake-idle", Platform::Any, Phase::Boot, true, false), "off"));
+    assert(Matches(Trial2cBootValue(empty, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime, true, false), "on"));
+    assert(RequestedAdmissions(empty) == 0);
+
+    const auto off = Sign(41, "nv-xwayland-dri3=off\nnv-aux-frame-unlock=off\nnv-drm-pages=4k\n");
+    Config explicitChoice{};
+    assert(ParseRecord(View(off), esp, Check, signer, explicitChoice) == Error::None);
+    for (const auto* name : {"nv-xwayland-dri3", "nv-aux-frame-unlock", "nv-drm-pages"}) {
+        const auto index = Index(name);
+        const auto phase = kFlags[index].phase;
+        assert(Matches(Trial2cBootValue(explicitChoice, name, Platform::Nvidia, phase, true, false),
+                       explicitChoice.saved[index]));
+        assert(!Trial2cBootValue(explicitChoice, name, Platform::Nvidia, phase, true, true).data);
+    }
+    assert(!Trial2cBootValue(empty, "nv-glass-regional-draw", Platform::Nvidia, Phase::Boot, true, true).data);
+
+    brook::BootProtocol boot{};
+    assert(!Trial2cBootScope(nullptr));
+    assert(!Trial2cBootScope(&boot));
+    boot.version = 5;
+    boot.extensions = brook::BootExtensionTimingMagic;
+    boot.timing.flags = brook::BootTimingBootStick;
+    boot.bootStick.volumeValid = 1;
+    boot.bootStick.set = BROOK_STICK_ROOT;
+    boot.bootStick.trial = BROOK_STICK_TRIAL_NONE;
+    assert(!Trial2cBootScope(&boot));
+    boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
+    assert(Trial2cBootScope(&boot)); // Legacy active trial can omit feature handoff.
+    boot.bootStick.set = BROOK_STICK_PREV;
+    assert(!Trial2cBootScope(&boot));
+    boot.bootStick.set = 4;
+    assert(!Trial2cBootScope(&boot));
+    boot.timing.flags |= brook::BootTimingCatalog;
+    boot.bootCatalog.id = 42;
+    boot.bootCatalog.trial = 41;
+    boot.bootCatalog.platform = BROOK_BOOT_CATALOG_RTX;
+    assert(Trial2cBootScope(&boot));
+    boot.bootCatalog.platform = BROOK_BOOT_CATALOG_DELL;
+    assert(!Trial2cBootScope(&boot));
 }
 
 void Defaults() {
@@ -884,6 +954,7 @@ int main() {
     uint8_t seed[32]{};
     seed[0] = 7;
     crypto_ed25519_key_pair(secret, signer, seed);
+    Trial2cDefaults();
     Defaults();
     assert(ResolveBootSwitch({}, false) == false);
     assert(ResolveBootSwitch({}, true) == true);
