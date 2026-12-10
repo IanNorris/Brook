@@ -483,6 +483,10 @@ void SyscallTableInit()
     g_syscallTable[SYS_ALARM]           = sys_alarm;
     g_syscallTable[SYS_GETITIMER]       = sys_getitimer;
     g_syscallTable[312]                 = sys_kcmp;
+    g_syscallTable[101]                 = sys_ptrace;       // no tracing: EPERM/ESRCH as under Yama scope 3
+    // userfaultfd: ENOSYS as on a kernel built without CONFIG_USERFAULTFD. Wine
+    // probes it for kernel write watches and falls back to mprotect tracking.
+    g_syscallTable[323]                 = sys_enosys_quiet;
     g_syscallTable[SYS_SETITIMER]       = sys_setitimer;
     g_syscallTable[SYS_PAUSE]           = sys_pause;
     g_syscallTable[SYS_RT_SIGPENDING] = sys_rt_sigpending;
