@@ -1217,12 +1217,12 @@ ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p, const
 
     if (pairing.state==BROOK_DEBUG_PAIRING_PAIRED && pairing.operator_count) {
         const int columns=width>=Px(s,320)?32:16;
-        const int height=(1+64/columns)*row;
-        if(top+height+row+gap<=footer) {
+        const int pairingHeight=(1+64/columns)*row;
+        if(top+pairingHeight+row+gap<=footer) {
             l.pairedColumns=columns;
             l.pairedLabel={left,top,width,row};
-            l.pairedFingerprint={left,top+row,width,height-row};
-            const int controls=top+height;
+            l.pairedFingerprint={left,top+row,width,pairingHeight-row};
+            const int controls=top+pairingHeight;
             const int actionW=(width-gap)/2;
             l.pairedDisconnect={left,controls,actionW,row};
             l.pairedForget={left+actionW+gap,controls,width-actionW-gap,row};
