@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "update/bridge_v3.h"
+#include "update/stick_set.h"
 
 enum {
     BROOK_SYS_PAIRED_HELPER = 0xB45,
@@ -8,7 +9,15 @@ enum {
     BROOK_PAIRED_HELPER_AUTHENTICATE,
     BROOK_PAIRED_HELPER_CHECK,
     BROOK_PAIRED_HELPER_DISPATCH,
+    BROOK_PAIRED_HELPER_STATUS,
 };
+
+enum { BROOK_PAIRED_STICK_TRIAL_PENDING=1, BROOK_PAIRED_STICK_TRIAL_RUNNING=2 };
+typedef struct {
+    uint32_t set, trial, markers;
+    char root[BROOK_STICK_PAYLOAD_ID_BYTES];
+    char previous[BROOK_STICK_PAYLOAD_ID_BYTES];
+} BrookPairedStickStatus;
 
 typedef struct {
     uint8_t boot[16];

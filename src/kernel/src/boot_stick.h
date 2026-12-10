@@ -1,4 +1,5 @@
 #pragma once
+#include "../../shared/brook_paired_helper.h"
 #include <stdint.h>
 #include "../../shared/brook_feature_control.h"
 namespace brook {
@@ -53,6 +54,7 @@ int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* l
 int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, uint64_t& count);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 void BootStickDrainPairedReceiver(uint64_t incarnation);
+int BootStickReadPairedStatus(BrookPairedStickStatus& status);
 #endif
 // BROOK_IOCTL_BOOT_STICK_*; caller has checked CAP_SYS_ADMIN.
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),

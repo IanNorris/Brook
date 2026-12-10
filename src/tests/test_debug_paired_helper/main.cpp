@@ -13,6 +13,14 @@ int main()
     assert(PairedHelperImageKind("/boot/HWBULK.ELF")==PairedHelperImage::Profile);
     assert(PairedHelperImageKind("/tmp/HWRTXUP.ELF")==PairedHelperImage::None);
     assert(PairedHelperImageKind("/boot/HWRTXUP.ELF/extra")==PairedHelperImage::None);
+    static_assert(sizeof(BrookPairedStickStatus)==108);
+    assert(PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--status"));
+    assert(PairedHelperStatusLaunch("/BOOT/HWRTXUP.ELF",2,"--status"));
+    assert(!PairedHelperStatusLaunch("/boot/HWBULKZ.ELF",2,"--status"));
+    assert(!PairedHelperStatusLaunch("/tmp/HWRTXUP.ELF",2,"--status"));
+    assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",3,"--status"));
+    assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--status-more"));
+    assert(!PairedHelperStatusLaunch("/boot/HWRTXUP.ELF",2,"--confirm"));
     const DebugPairedGrant launch{4,7,{11}};
     const DebugPairedGrant absent{};
     assert(!absent.Current(4,7,7,true));                         // no paired launch
@@ -25,6 +33,7 @@ int main()
 
     PairedHelperLifecycle helper;
     assert(!helper.Prepared() && !helper.Apply(BROOK_PAIRED_HELPER_CHECK,false));
+    assert(!helper.Apply(BROOK_PAIRED_HELPER_STATUS,true)); // status cannot acquire a writer phase
     assert(!helper.Apply(BROOK_PAIRED_HELPER_AUTHENTICATE,true));
     assert(!helper.Apply(BROOK_PAIRED_HELPER_DISPATCH,true));
     assert(helper.Apply(BROOK_PAIRED_HELPER_PREPARE,true));

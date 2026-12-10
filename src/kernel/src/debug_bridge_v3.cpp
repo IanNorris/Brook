@@ -18,6 +18,7 @@
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "spinlock.h"
 #include "debug_jobs.h"
+#include "boot_stick.h"
 #include "exec_image.h"
 #include "vfs.h"
 #include "syscall_internal.h"
@@ -564,10 +565,32 @@ bool DebugBridgeV3CopyJobGrant(DebugPairedGrant& out)
     return true;
 }
 
+static int64_t ReadPairedStickStatus(Process* process,uint64_t output,uint64_t outputLength)
+{
+    // A local invocation uses the existing CLI, including on older images.
+    if(!process || !process->debugJobId)return -95;
+    if(!output || outputLength!=sizeof(BrookPairedStickStatus))return -22;
+    KernelOperationGuard held(process);
+    PairedCommand current;
+    if(!pairedHelpersPinned || !DebugJobPairedStickStatusGrant(*process,current) || !current.Dispatch())
+        return -13;
+    BrookPairedStickStatus status{};
+    const int result=BootStickReadPairedStatus(status);
+    if(result)return result;
+    if(!current.Current())return -13;
+    if(!CopyToUser(output,&status,sizeof(status)))return -14;
+    if(current.Current())return 0;
+    status={};
+    (void)CopyToUser(output,&status,sizeof(status));
+    return -13;
+}
+
 int64_t DebugBridgeV3PairedHelper(uint64_t operation,uint64_t descriptor,uint64_t argument,
                                  uint64_t length,uint64_t output,uint64_t outputLength)
 {
     auto* process=ProcessCurrent();
+    if(operation==BROOK_PAIRED_HELPER_STATUS)
+        return descriptor || argument || length ? -22 : ReadPairedStickStatus(process,output,outputLength);
     if(!pairedHelpersPinned || !process || !argument || length!=sizeof(BrookPairedHelperRequest) ||
        operation>BROOK_PAIRED_HELPER_DISPATCH)return -22;
     KernelOperationGuard held(process);

@@ -1442,6 +1442,43 @@ static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64
 }
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+int BootStickReadPairedStatus(BrookPairedStickStatus& status)
+{
+    auto* caller=ProcessCurrent();
+    if(!caller)return -13;
+    KMutexLock(&g_lock);
+    const int result=ArmLocked(BROOK_BOOT_STICK_RO,caller);
+    if(result) {
+        KMutexUnlock(&g_lock);
+        return result;
+    }
+    status={};
+    status.set=g_stick.set;
+    status.trial=g_stick.trial;
+    const auto payload=[](const char* path,char* dest) {
+        auto* file=VfsOpen(path,VFS_O_STREAM);
+        if(!file)return;
+        uint8_t set[BROOK_STICK_SET_BYTES+1];
+        uint64_t offset=0;
+        if(VfsRead(file,set,sizeof(set),&offset)==int(BROOK_STICK_SET_BYTES) && BrookStickSetValid(set))
+            memcpy(dest,BrookStickSetPayloadId(set),BROOK_STICK_PAYLOAD_ID_BYTES);
+        VfsClose(file);
+    };
+    payload(BROOK_BOOT_STICK_MOUNT "/SET.BIN",status.root);
+    payload(BROOK_BOOT_STICK_MOUNT "/PREV/SET.BIN",status.previous);
+    const auto marker=[](const char* path) {
+        auto* file=VfsOpen(path,VFS_O_STREAM);
+        if(!file)return false;
+        VfsClose(file);
+        return true;
+    };
+    if(marker(BROOK_BOOT_STICK_MOUNT "/TRIAL.BIN"))status.markers|=BROOK_PAIRED_STICK_TRIAL_PENDING;
+    if(marker(BROOK_BOOT_STICK_MOUNT "/TRIAL.RUN"))status.markers|=BROOK_PAIRED_STICK_TRIAL_RUNNING;
+    const int disarmed=DisarmLocked();
+    KMutexUnlock(&g_lock);
+    return disarmed;
+}
+
 void BootStickDrainPairedReceiver(uint64_t incarnation)
 {
     KMutexLock(&g_lock);

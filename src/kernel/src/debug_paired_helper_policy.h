@@ -19,6 +19,14 @@ inline PairedHelperImage PairedHelperImageKind(const char* path) {
     return PairedHelperImage::None;
 }
 
+inline bool PairedHelperStatusLaunch(const char* path,unsigned argc,const char* argument) {
+    if(argc!=2 || !argument || PairedHelperImageKind(path)!=PairedHelperImage::Update)return false;
+    constexpr char status[]="--status";
+    for(unsigned i=0;i<sizeof(status);++i)
+        if(argument[i]!=status[i])return false;
+    return true;
+}
+
 struct DebugPairedGrant {
     uint64_t generation=0, volume=0;
     uint8_t operatorId[32]{};

@@ -98,6 +98,23 @@ static int read_signer(uint8_t key[32]) {
 }
 
 static int status_main(void) {
+#ifdef BROOK_BRIDGE_V3_PAIRED_HELPER
+    BrookPairedStickStatus paired = {0};
+    if (!syscall(BROOK_SYS_PAIRED_HELPER, BROOK_PAIRED_HELPER_STATUS, 0L, 0L, 0L, &paired, sizeof(paired))) {
+        const char *markers = "-";
+        if (paired.markers == (BROOK_PAIRED_STICK_TRIAL_PENDING | BROOK_PAIRED_STICK_TRIAL_RUNNING)) markers = "BR";
+        else if (paired.markers == BROOK_PAIRED_STICK_TRIAL_PENDING) markers = "B";
+        else if (paired.markers == BROOK_PAIRED_STICK_TRIAL_RUNNING) markers = "R";
+        printf("HWRTXUP_ROOT_PAYLOAD %s\n", paired.root[0] ? paired.root : "-");
+        printf("HWRTXUP_STATUS enabled=1 set=%s trial=%s markers=%s prev_payload=%s gate=ok\n",
+               set_name(paired.set), trial_name(paired.trial), markers, paired.previous[0] ? paired.previous : "-");
+        return 0;
+    }
+    if (errno != EOPNOTSUPP && errno != ENOSYS) {
+        printf("HWRTXUP_STATUS gate=refused errno=%d\n", errno);
+        return 4;
+    }
+#endif
     BrookBootStickStatus status;
     if (gate_status(&status)) { printf("HWRTXUP_STATUS enabled=0 errno=%d\n", errno); return 3; }
     char prev[256] = "", trial[8] = "";

@@ -170,7 +170,7 @@ void Worker(void* argument) {
     }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     if(DebugBridgeV3PairedHelperImage() && PairedHelperImageKind(request.argv[0])==PairedHelperImage::Update &&
-       !(request.argc==2 && !strcmp(request.argv[1],"--status")) &&
+       !PairedHelperStatusLaunch(request.argv[0],request.argc,request.argc==2?request.argv[1]:nullptr) &&
        !(job.pairedGrant.generation && request.argc==3 && Id(request.argv[1]) && Id(request.argv[2]))) {
         Fail(job,"Paired updater accepts signed STICK transactions or status");
         return;
@@ -245,6 +245,21 @@ bool DebugJobPairedStickDispatched(const Process& process)
     const auto& job=jobs[process.debugJobId-1];
     return job.pairedGrant.generation && job.state==State::Running && job.receiver.Dispatched() &&
            job.incarnation==process.incarnation && job.pid==process.pid;
+}
+
+bool DebugJobPairedStickStatusGrant(const Process& process,DebugPairedGrant& grant)
+{
+    if(process.euid || process.userNamespace || !process.debugJobId || process.debugJobId>MaxJobs ||
+       process.debugPairedHelperImage!=uint8_t(PairedHelperImage::Update))return false;
+    Guard guard;
+    const auto& job=jobs[process.debugJobId-1];
+    if(!job.pairedGrant.generation || !Id(job.id) || job.state!=State::Running ||
+       job.incarnation!=process.incarnation || job.pid!=process.pid || job.receiver.Prepared())return false;
+    DebugJobRequest launch{};
+    if(!DebugJobDecode(job.request,job.size,&launch) ||
+       !PairedHelperStatusLaunch(launch.argv[0],launch.argc,launch.argc==2?launch.argv[1]:nullptr))return false;
+    grant=job.pairedGrant;
+    return true;
 }
 
 bool DebugJobPairedReceiver(Process& process,const BrookPairedHelperRequest& receiver,
