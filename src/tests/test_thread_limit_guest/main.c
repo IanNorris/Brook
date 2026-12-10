@@ -374,7 +374,10 @@ static int mode_raw(const char* name, unsigned n, size_t stack, int useClone3, i
     return step ? 1 : 0;
 }
 
-static int mode_fork(unsigned n)
+static volatile sig_atomic_t seen_usr1;
+static void mark_usr1(int signal) { seen_usr1 = signal; }
+
+static int mode_fork(unsigned n, int exercise_signals)
 {
     static pid_t pids[MaxTasks];
     int wake[2];
@@ -388,6 +391,7 @@ static int mode_fork(unsigned n)
             char c;
             close(wake[1]);
             while (read(wake[0], &c, 1) < 0 && errno == EINTR) {}
+            if (exercise_signals && (raise(SIGUSR1) != 0 || seen_usr1 != SIGUSR1)) _exit(2);
             _exit(0);
         }
         if (pid < 0) { error = errno; break; }
@@ -491,9 +495,11 @@ static int task_capacity(void)
 {
     settle();
     if (capacity_wave()) return 1;
-    // Creating user processes as well as threads exercises extended ownership
-    // for user page tables. A deterministic full fork wave is unnecessary.
-    if (mode_fork(1100)) return 1;
+    // Old and wide task IDs exercise both address-space ownership and the
+    // inherited signal-action table. Each child must handle its own signal.
+    struct sigaction action = {.sa_handler = mark_usr1};
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGUSR1, &action, NULL)) return 1;
+    if (mode_fork(1100, 1)) return 1;
     settle();
     return capacity_wave();
 }
@@ -505,7 +511,7 @@ static int suite(void)
     mode_raw("clone", MaxTasks, stack, 0, 0); settle();
     mode_raw("clone3", MaxTasks, stack, 1, 0); settle();
     mode_raw("wine", MaxTasks, stack, 1, 1); settle();
-    mode_fork(MaxTasks); settle();
+    mode_fork(MaxTasks, 0); settle();
     mode_churn(20000); settle();
     mode_burst(20000); settle();
     mode_pthread(MaxTasks, stack, NULL); settle();
@@ -527,7 +533,7 @@ int main(int argc, char** argv)
     else if (!strcmp(mode, "clone")) rc = mode_raw("clone", n, stack, 0, 0);
     else if (!strcmp(mode, "clone3")) rc = mode_raw("clone3", n, stack, 1, 0);
     else if (!strcmp(mode, "wine")) rc = mode_raw("wine", n, stack, 1, 1);
-    else if (!strcmp(mode, "fork")) rc = mode_fork(n);
+    else if (!strcmp(mode, "fork")) rc = mode_fork(n, 0);
     else if (!strcmp(mode, "churn")) rc = mode_churn(n);
     else if (!strcmp(mode, "burst")) rc = mode_burst(n);
     else if (!strcmp(mode, "suite")) rc = suite();
