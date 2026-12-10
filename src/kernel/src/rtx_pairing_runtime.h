@@ -85,6 +85,7 @@ struct RtxPairingRuntimeWorker {
     void (*fence)(void*, uint64_t guard) = nullptr;
     // Public metadata only: the worker reported a current code for guard.
     bool (*ready)(void*, uint64_t guard, uint64_t now) = nullptr;
+    bool (*listenerClosed)(void*, uint64_t guard) = nullptr;
     bool (*paint)(void*, uint64_t guard, RtxPairingRaster&) = nullptr;
     // Optional: repaint the countdown of the sealed, presenting code raster.
     bool (*refresh)(void*, uint64_t guard, RtxPairingRaster&) = nullptr;
@@ -142,6 +143,7 @@ public:
 
     Step State() const { return step_; }
     bool Busy() const { return step_ != Step::Idle || !desktop_.Drained(); }
+    void AbortForDisable() { retry_ = 0; desktop_.AbortSession(); }
     const char* LastRefusal() const { return refusal_; }
     uint8_t LastLayoutFailure() const { return lastLayoutFailure_; }
     AttachFailure LastAttachFailure() const { return lastAttach_; }
@@ -156,6 +158,7 @@ private:
 
     RtxPairingDesktopOps DesktopOps();
     bool Begin(const RtxPairingRuntimeOutputs& outputs, uint64_t now);
+    bool CodeListenerClosed() const;
     bool RequestTicket(uint64_t now, bool keepDeadline = false);
     void DropTicket();
     // FrontsNotLatched (and FrontsRefused on the consent stage) leave the
@@ -194,9 +197,11 @@ private:
     // Published for lock-free readers.
     uint64_t pubService_ = 0, pubDisplay_ = 0, pubPrivacy_ = 0, pubOwner_ = 0;
     uint32_t pubHeads_ = 0;
-    // Queued request (RtxPairingRequest) and its time.
-    uint8_t pending_ = 0;
-    uint64_t pendingAt_ = 0;
+    // Pair is the only queued action. Encode its time and presence in one word.
+    uint64_t pending_ = 0;
+    // Frame-lock state. Only a physical chord can request a retry of closed code.
+    uint64_t retry_ = 0;
+    bool closingStaleCode_ = false;
 };
 
 #endif

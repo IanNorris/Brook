@@ -120,6 +120,11 @@ RtxPairingRuntimeWorker WorkerOps(KernelWorker& worker)
         RtxPairingPaintIdentity identity{};
         return CodeIdentity(*static_cast<KernelWorker*>(self), guard, now, identity);
     };
+    ops.listenerClosed = [](void* self, uint64_t guard) {
+        auto& w = *static_cast<KernelWorker*>(self);
+        return w.attachment.actions &&
+               RtxPairingWorkerListenerClosed(w.service, Incarnation(w), ServiceGeneration(w), guard);
+    };
     ops.paint = [](void* self, uint64_t guard, RtxPairingRaster& raster) {
         auto& w = *static_cast<KernelWorker*>(self);
         RtxPairingPaintIdentity identity{};
@@ -249,7 +254,7 @@ void RtxPairingRuntimeServiceMaintenance()
 void RtxPairingRuntimeAbortIfDisabling(RtxPairingRuntime& runtime)
 {
     if(__atomic_load_n(&g_worker->disableStatus,__ATOMIC_ACQUIRE)&BROOK_DEBUG_PAIRING_DISABLE_PENDING)
-        runtime.Desktop().AbortSession();
+        runtime.AbortForDisable();
 }
 
 bool RtxPairingRuntimePaintConsent(RtxPairingRaster& raster)

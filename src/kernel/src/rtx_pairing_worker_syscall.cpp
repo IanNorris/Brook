@@ -79,6 +79,15 @@ bool RtxPairingWorkerCodeIdentity(const RtxPairingWorkerService& service,uint64_
     return true;
 }
 
+bool RtxPairingWorkerListenerClosed(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                     uint64_t serviceGeneration,uint64_t guarded)
+{
+    Guard lock;
+    if(!ExactService(service,incarnation,serviceGeneration) ||
+       service.worker->proof.privacyGeneration!=guarded)return false;
+    return service.ipc->ListenerClosed(guarded);
+}
+
 bool RtxPairingWorkerServiceDrained(const RtxPairingWorkerService& service,uint64_t incarnation,
                                     uint64_t serviceGeneration)
 {

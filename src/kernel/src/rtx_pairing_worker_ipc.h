@@ -20,6 +20,8 @@ public:
     void Fence();
     bool Clear(); // after worker/transactions drain
     bool Drained() const { return !pending_ && !draining_; }
+    // The caller checks the attached worker incarnation under the service lock.
+    bool ListenerClosed(uint64_t guarded) const;
 
     bool Info(const Process* task,const RtxPairingStartupProof& proof,
               const BrookPairingWorkerInfo& endpoint,uint64_t now,BrookPairingWorkerInfo& out) const;
@@ -67,6 +69,7 @@ private:
     uint64_t prompt_=0,guarded_=0,deadline_=0,code_=0,lastTick_=0;
     uint64_t monotonicDeadline_=0,codeDeadline_=0;
     bool active_=false,pending_=false,draining_=false,uncertain_=false;
+    bool listenerClosed_=false;
     // Device fingerprint captured from the protected view at Begin.
     uint8_t enrolledDevice_[32]{};
     DebugBridgeV3PairedOwner enrolledOwner_{}, restoreOwner_{};

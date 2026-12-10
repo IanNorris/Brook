@@ -89,6 +89,10 @@ bool RtxPairingRuntime::Seat(const InputEvent& event, bool localSeat, bool avail
         Refuse("refused_unavailable");
         return true;
     }
+    if (closingStaleCode_ || CodeListenerClosed()) {
+        if (!retry_ && now != ~uint64_t{0}) retry_ = now + 1;
+        return true;
+    }
     const int queued = Queue(RtxPairingRequest::Pair, now);
     if (queued) Refuse("refused_busy", uint64_t(-queued));
     return true;
@@ -99,9 +103,9 @@ int RtxPairingRuntime::Queue(RtxPairingRequest request, uint64_t now)
     if (request == RtxPairingRequest::None || uint8_t(request) > uint8_t(RtxPairingRequest::Disable)) return -22;
     // Only Pair owns a protected display prompt.
     if (request != RtxPairingRequest::Pair) return -95;
-    uint8_t expected = 0;
-    Store(pendingAt_, now);
-    if (!__atomic_compare_exchange_n(&pending_, &expected, uint8_t(request), false,
+    if (now == ~uint64_t{0}) return -22;
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&pending_, &expected, now + 1, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -16;
     return 0;
 }
@@ -386,21 +390,30 @@ RtxPairingRuntime::AttachFailure RtxPairingRuntime::Attach(const RtxPairingRunti
     return NoteAttach(F::TicketSpent, "attach_ticket_spent", uint64_t(why), at - readyAt);
 }
 
+bool RtxPairingRuntime::CodeListenerClosed() const
+{
+    return (step_ == Step::CodeRequested || step_ == Step::Code) && worker_.listenerClosed &&
+           worker_.listenerClosed(worker_.context, session_.privacy);
+}
+
 bool RtxPairingRuntime::Service(uint64_t now)
 {
     RtxPairingRuntimeOutputs outputs{};
     const bool sampled = port_.sample && port_.sample(port_.context, outputs);
     if (step_ == Step::Idle) {
-        const uint8_t request = __atomic_exchange_n(&pending_, uint8_t{0}, __ATOMIC_ACQ_REL);
+        const auto pending = __atomic_exchange_n(&pending_, uint64_t{0}, __ATOMIC_ACQ_REL);
+        const auto retry = retry_;
+        retry_ = 0;
+        const auto request = retry && now >= retry - 1 && now - (retry - 1) <= RequestLimitMs ? retry : pending;
         if (!request) return false;
-        const uint64_t at = Load(pendingAt_);
+        const uint64_t at = request - 1;
         if (now < at || now - at > RequestLimitMs) Refuse("refused_stale_request");
         else if (!desktop_.Drained() || desktop_.Protected()) Refuse("refused_busy");
         else if (!sampled) Refuse("refused_unsupported_output");
         else (void)Begin(outputs, now);
         return false;
     }
-    if (__atomic_exchange_n(&pending_, uint8_t{0}, __ATOMIC_ACQ_REL)) Refuse("refused_busy");
+    if (__atomic_exchange_n(&pending_, uint64_t{0}, __ATOMIC_ACQ_REL)) Refuse("refused_busy");
     {
         // Diagnostics: when the panel was proven visible, and keys it ignored.
         const bool shown = desktop_.Shown() && desktop_.Protected();
@@ -417,12 +430,21 @@ bool RtxPairingRuntime::Service(uint64_t now)
     const bool moved = sampled && (outputs.heads != session_.routes.heads ||
                                    (outputs.checked && !(outputs.routes == session_.routes)));
     const bool obstructed = !current || moved;
+    if (obstructed) retry_ = 0;
+    if (!closingStaleCode_ && CodeListenerClosed()) {
+        closingStaleCode_ = true;
+        DropTicket();
+        desktop_.AbortSession();
+        step_ = Step::Code;
+        Note("code_listener_closed", session_.service);
+    }
     const auto end = [&](const char* what) {
         Note(what, session_.service, ticket_);
         DropTicket();
         Unpublish();
         session_ = {};
         step_ = Step::Idle;
+        closingStaleCode_ = false;
         ticket_ = until_ = confirmedAt_ = 0;
         authority_ = {};
     };

@@ -2,6 +2,7 @@
 // flow on a fake dual-head NV driver (neutral frames, CE copies, LOADV
 // latches and slot retirement), plus the refusal cases.
 #include "rtx_pairing_runtime.h"
+#include "update/debug_pairing_lifecycle.h"
 #include "rtx_pairing_painter.h"
 #include "chrome_style.h"
 #include "brook_desktop_scale.h"
@@ -95,7 +96,7 @@ struct Flip {
 
 struct WorkerFake {
     bool bootMatches = true, draining = false, dormant = false;
-    bool persistent = false;
+    bool persistent = false, listenerClosed = false;
     unsigned readyAfter = 2, readyCalls = 0;
     unsigned starts = 0, opens = 0, fences = 0, paints = 0, stops = 0, withdrawals = 0, refreshes = 0;
     uint64_t guard = 0;
@@ -249,6 +250,10 @@ struct Env {
             auto& e = Get(self);
             assert(guard == e.worker.guard);
             return ++e.worker.readyCalls >= e.worker.readyAfter;
+        };
+        ops.listenerClosed = [](void* self, uint64_t guard) {
+            const auto& worker = Get(self).worker;
+            return guard == worker.guard && worker.listenerClosed && !worker.draining;
         };
         ops.paint = [](void* self, uint64_t guard, RtxPairingRaster& raster) {
             auto& e = Get(self);
@@ -646,6 +651,83 @@ void TestPairFlow(bool approve, uint32_t scale = 100, uint32_t width0 = Width, u
     assert(!e.worker.starts && e.CaptureOpen());
 }
 
+void TestClosedListenerAndChord()
+{
+    Env e;
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
+    const auto first = e.runtime.Proof();
+
+    e.Chord(); // a healthy listener is not interrupted
+    e.Frame();
+    assert(e.runtime.Proof() == first && !e.worker.fences);
+    e.worker.draining = true;
+    e.worker.listenerClosed = true;
+    e.Chord(); // report closed, but enrollment is still draining
+    e.Frame();
+    assert(e.runtime.Proof() == first && !e.worker.fences);
+
+    e.worker.draining = false;
+    e.flip[0].oldSlotRetired = false;
+    assert(e.Until([&] { return e.Desktop().Cleaning(); }));
+    assert(e.worker.fences == 1 && !e.CaptureOpen());
+    e.Chord(InputOrigin::Synthetic);
+    e.Chord(InputOrigin::LocalDevice, false);
+    e.Chord();
+    e.Chord();
+    for (unsigned i = 0; i < 10; ++i) e.Frame();
+    assert(e.runtime.Proof() == first && !e.worker.stops && !e.CaptureOpen());
+
+    e.flip[0].oldSlotRetired = true;
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    const auto second = e.runtime.Proof();
+    assert(second.Valid() && second.serviceGeneration > first.serviceGeneration);
+    assert(e.worker.stops == 1 && e.worker.starts == 1);
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && e.CaptureOpen());
+}
+
+void TestClosedListenerWithoutFreshChord(bool expireReplay)
+{
+    Env e;
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Enter();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Code); }));
+    e.flip[0].oldSlotRetired = false;
+    if (expireReplay) e.now += debug_pairing::CodeLifetimeMs;
+    e.worker.listenerClosed = true;
+    if (expireReplay) e.Chord();
+    else e.Chord(InputOrigin::Synthetic);
+    assert(e.Until([&] { return e.Desktop().Cleaning(); }));
+    if (expireReplay) e.now += RtxPairingRuntime::RequestLimitMs + 1;
+    e.flip[0].oldSlotRetired = true;
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+    e.Frame();
+    assert(e.runtime.State() == Step::Idle && e.CaptureOpen() && e.worker.stops == 1);
+
+    e.Chord();
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+}
+
+void TestRejectedRequestKeepsOriginalTimestamp()
+{
+    Env e;
+    assert(e.runtime.Queue(RtxPairingRequest::Pair, e.now) == 0);
+    assert(e.runtime.Queue(RtxPairingRequest::Pair, e.now + 1000) == -16);
+    e.Frame();
+    assert(e.runtime.State() == Step::ConsentRequested);
+    assert(e.Until([&] { return e.Shown(RtxPairingStage::Consent); }));
+    e.Escape();
+    assert(e.Until([&] { return e.runtime.State() == Step::Idle; }));
+}
+
 void TestSyntheticAndRemote()
 {
     Env e;
@@ -995,6 +1077,10 @@ int main()
     TestGeometryRefusal();
     // The RTX desktop: both heads 3840x2160, at the scales that broke and at 200%.
     for (uint32_t scale : {165u, 115u, 190u, 200u}) TestPairFlow(false, scale, 3840, 2160);
+    TestClosedListenerAndChord();
+    TestClosedListenerWithoutFreshChord(false);
+    TestClosedListenerWithoutFreshChord(true);
+    TestRejectedRequestKeepsOriginalTimestamp();
     TestSyntheticAndRemote();
     TestSettingsQueueOnly();
     TestWrongBoot();

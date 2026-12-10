@@ -51,6 +51,8 @@ bool RtxPairingCollectWorkerExit(const RtxPairingWorkerService& service,uint64_t
 bool RtxPairingWorkerCodeIdentity(const RtxPairingWorkerService& service,uint64_t incarnation,
                                   uint64_t serviceGeneration,uint64_t guarded,uint64_t now,
                                   RtxPairingPaintIdentity& identity);
+bool RtxPairingWorkerListenerClosed(const RtxPairingWorkerService& service,uint64_t incarnation,
+                                     uint64_t serviceGeneration,uint64_t guarded);
 bool RtxPairingWorkerServiceDrained(const RtxPairingWorkerService& service,uint64_t incarnation,
                                     uint64_t serviceGeneration);
 bool RtxPairingRuntimeRecoveryIdentity(BrookPairingWorkerRecovery& out);

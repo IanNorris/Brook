@@ -138,6 +138,7 @@ bool RtxPairingWorkerIpc::Open(uint64_t prompt,uint64_t guarded,uint64_t deadlin
     monotonicDeadline_=monotonicDeadline?monotonicDeadline:deadline;
     code_=lastTick_=0;
     active_=true;
+    listenerClosed_=false;
     admitted_={};
     return true;
 }
@@ -157,6 +158,12 @@ void RtxPairingWorkerIpc::Fence()
     WipeView();
 }
 
+bool RtxPairingWorkerIpc::ListenerClosed(uint64_t guarded) const
+{
+    return guarded && guarded == guarded_ && Drained() && !uncertain_ &&
+           status_.state != debug_pairing::LocalState::Paired && listenerClosed_;
+}
+
 bool RtxPairingWorkerIpc::Clear()
 {
     if(!Drained())return false;
@@ -165,6 +172,7 @@ bool RtxPairingWorkerIpc::Clear()
     status_={};
     admitted_={};
     prompt_=deadline_=code_=0;
+    listenerClosed_=false;
     crypto_wipe(enrolledDevice_,sizeof(enrolledDevice_));
     enrolledOwner_=restoreOwner_={};
     recovery_={};
@@ -236,8 +244,10 @@ bool RtxPairingWorkerIpc::Report(const Process* task,const RtxPairingStartupProo
 
     for(unsigned i=0;i<debug_pairing::LocalOperatorLimit;++i)
         if(Nonzero(report.operator_fingerprints[i],32)!=(i<report.operator_count))return false;
-    if(state!=LocalState::CodeVisible && code_)Fence();
-    else WipeView();
+    if(state!=LocalState::CodeVisible && code_) {
+        listenerClosed_=true;
+        Fence();
+    } else WipeView();
     status_.state=state;
     status_.operatorCount=report.operator_count;
     status_.stateGeneration=report.generation;

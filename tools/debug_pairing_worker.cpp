@@ -486,7 +486,7 @@ int Worker::Run()
         const bool hasCode = listener_.Get() >= 0 && controller_.ReadLocalCode(code, expires);
         OPENSSL_cleanse(code, sizeof(code));
         if (listener_.Get() >= 0 && !hasCode) {
-            listener_.Reset();
+            DropListener();
             if (!Publish()) return 1;
         }
     }

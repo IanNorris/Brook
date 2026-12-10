@@ -510,6 +510,24 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
                !RtxPairingWorkerServiceDrained(service,inc,gen+1));
     }
     TestCheckedPainter(service,{11,1,2});
+    {
+        const uint64_t inc=attachment.identity.incarnation, gen=proof.serviceGeneration;
+        assert(!RtxPairingWorkerListenerClosed(service,inc,gen,11));
+        BrookPairingWorkerStatus closed{};
+        closed.version=BROOK_PAIRING_WORKER_VERSION;
+        closed.generation=2;
+        closed.state=uint8_t(debug_pairing::LocalState::Ready);
+        assert(invoke(BROOK_PAIRING_WORKER_STATUS,closed)==0);
+        assert(RtxPairingWorkerListenerClosed(service,inc,gen,11));
+        assert(!RtxPairingWorkerListenerClosed(service,inc+1,gen,11) &&
+               !RtxPairingWorkerListenerClosed(service,inc,gen+1,11) &&
+               !RtxPairingWorkerListenerClosed(service,inc,gen,12));
+        assert(ipc.Open(44,12,200,200+monotonicOffset));
+        assert(!ipc.ListenerClosed(12));
+        status.generation=3;
+        grant.guarded_generation=12;
+        assert(invoke(BROOK_PAIRING_WORKER_STATUS,status)==0);
+    }
     const auto publicStatus=ipc.PublicStatus();
     const auto* publicBytes=reinterpret_cast<const char*>(&publicStatus);
     for(size_t i=0;i+std::strlen(status.words)<=sizeof(publicStatus);++i)
@@ -553,6 +571,7 @@ static void TestPrivateIpc(const brook::RtxPairingWorkerAttachment& attachment)
     reopen();
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==0 && !ipc.Drained() && approvals==2);
     assert(!RtxPairingWorkerServiceDrained(service,attachment.identity.incarnation,proof.serviceGeneration));
+    assert(!ipc.ListenerClosed(grant.guarded_generation));
     assert(invoke(BROOK_PAIRING_WORKER_ENROLL_BEGIN,grant)==-13 && approvals==2);
     assert(invoke(BROOK_PAIRING_WORKER_CODE_ACTIVE,grant)==-13);
     assert(!RtxPairingCollectWorkerExit(service,attachment.identity.incarnation,proof.serviceGeneration));
