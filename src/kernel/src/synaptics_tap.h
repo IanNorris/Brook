@@ -60,7 +60,7 @@ struct SynapticsTapOutput {
 
 class SynapticsTap {
 public:
-    explicit SynapticsTap(SynapticsTapConfig c = {}) : cfg_(c) {}
+    constexpr explicit SynapticsTap(SynapticsTapConfig c = {}) : cfg_(c) {}
     const SynapticsTapConfig& Config() const { return cfg_; }
     // Diagnostics.
     uint32_t tapsLeft = 0, tapsRight = 0, drags = 0, doubleTaps = 0;

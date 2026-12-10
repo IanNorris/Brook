@@ -1,4 +1,5 @@
 #include "apic.h"
+#include "kernel_constinit.h"
 // serial_writer.cpp — Async serial/TTY output via lockless MPSC queue.
 //
 // Userspace writes and profiler output queue here. After the scheduler is
@@ -20,7 +21,7 @@ namespace brook {
 // With 2048 slots, 8 producers and a ~11 KB/s UART backend, the queue absorbs
 // ~90 seconds of flat-out burst before producers start spinning (in practice
 // much longer since most messages are short).
-static MpscQueue<2048, 512> g_serialQueue;
+BROOK_CONSTINIT static MpscQueue<2048, 512> g_serialQueue{};
 
 // The writer thread process (kept for unblocking on wakeup).
 static Process* g_writerProc = nullptr;

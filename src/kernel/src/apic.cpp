@@ -1,4 +1,5 @@
 #include "gdt.h"
+#include "kernel_constinit.h"
 #include "ioapic_route_policy.h"
 #include "apic.h"
 #include "stall_watch.h"
@@ -1310,7 +1311,7 @@ struct TlbShootdownRequest {
     volatile uint64_t generation;     // monotonic; published LAST under lock (release)
 };
 
-static TlbShootdownRequest g_tlbRequest;
+BROOK_CONSTINIT static TlbShootdownRequest g_tlbRequest{};
 
 // Per-CPU: the highest shootdown generation this CPU has serviced. Monotonic —
 // this is what makes the protocol ABA-free across the single reused request slot.

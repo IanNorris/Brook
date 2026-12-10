@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "cursor_timing.h"
 
+#include "kernel_constinit.h"
 #include "kprintf.h"
 #include "smp.h"
 #include "spinlock.h"
@@ -15,7 +16,7 @@ struct alignas(64) CpuTiming {
     uint64_t drops;
 };
 
-CpuTiming cpuTiming[MAX_CPUS];
+BROOK_CONSTINIT CpuTiming cpuTiming[MAX_CPUS]{};
 uint32_t control; // Low bit enables sampling; upper bits distinguish sessions.
 
 template<class Add>

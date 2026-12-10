@@ -197,7 +197,7 @@ struct SynapticsOutput {
 // (synaptics_tap.h) fed from the same packets.
 class SynapticsGesture {
 public:
-    explicit SynapticsGesture(SynapticsGestureConfig c = {}) : cfg_(c) {}
+    constexpr explicit SynapticsGesture(SynapticsGestureConfig c = {}) : cfg_(c) {}
     void SetConfig(const SynapticsGestureConfig& c) { cfg_ = c; }
     const SynapticsGestureConfig& Config() const { return cfg_; }
     unsigned fingerHistogram[4] = {0, 0, 0, 0}; // packets seen with 0,1,2,3+ fingers

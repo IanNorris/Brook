@@ -7,6 +7,7 @@
 #include "mouse.h"
 #include "cursor_timing.h"
 #include "tsc_clock.h"
+#include "kernel_constinit.h"
 #include "spinlock.h"
 #include "desktop_pointer_motion.h"
 #include "fw_cfg.h"
@@ -170,13 +171,13 @@ static uint8_t              g_synRaw[MouseTouchpadRawReplies][3];
 static SynapticsRange       g_synRange;
 static uint8_t              g_synRawValid = 0;
 static const char*          g_synReason = "not attempted";
-static SynapticsGesture     g_synGesture;
+BROOK_CONSTINIT static SynapticsGesture g_synGesture;
 static volatile uint32_t    g_synPackets = 0, g_synResyncs = 0, g_synScrollTicks = 0;
 // Tap-to-click (user setting, default off). g_synLock serialises the gesture
 // and tap state between IRQ12, the LAPIC timer poll that releases a tap whose
 // drag window expired without further packets, and the runtime setters.
 static IrqSpinLock          g_synLock;
-static SynapticsTap         g_synTap;
+BROOK_CONSTINIT static SynapticsTap g_synTap;
 static uint8_t              g_synPhysButtons = 0;   // physical buttons as last reported
 volatile uint64_t           g_touchpadTapDeadline = 0;
 // Raw packet trace (debug bridge "input touchpad trace"): a ring of the most

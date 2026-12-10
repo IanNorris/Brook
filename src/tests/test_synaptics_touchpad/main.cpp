@@ -1,7 +1,10 @@
 // Host tests for the Synaptics PS/2 decoder and gesture state machine.
 #include "synaptics_touchpad.h"
+#include "synaptics_tap.h"
+#include "kernel_constinit.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 using namespace brook;
 static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
@@ -23,7 +26,24 @@ static SynapticsPacket P(int x, int y, int z, int w, bool left = false) {
     return SynapticsDecodePacket(b, true);
 }
 
+// The kernel never runs .init_array (Dell d2ea6990: the -Os kernel left
+// g_synGesture's thresholds at zero, so every packet was a palm). The kernel
+// globals are BROOK_CONSTINIT; these must compile the same way.
+BROOK_CONSTINIT static SynapticsGesture g_constGesture;
+BROOK_CONSTINIT static SynapticsTap g_constTap;
+
 int main() {
+    CHECK(g_constGesture.Config().touchZ == 25 && g_constGesture.Config().palmW == 12 &&
+          g_constGesture.Config().palmZ == 200 && g_constTap.Config().tapMs == 180);
+    {   // A zeroed config (what the unconstructed global held) classes a
+        // real Dell finger packet (W=4, Z=47) as a palm; the default does not.
+        uint8_t b[6] = {0x90, 0x5c, 0x2f, 0xc0, 0x3a, 0xbe};
+        const auto p = SynapticsDecodePacket(b, true);
+        CHECK(p.x == 3130 && p.y == 1470 && p.z == 47 && p.w == 4);
+        SynapticsGestureConfig zero; zero = SynapticsGestureConfig{};
+        std::memset(static_cast<void*>(&zero), 0, sizeof zero);
+        CHECK(SynapticsGesture(zero).Fingers(p) == 0 && g_constGesture.Fingers(p) == 1);
+    }
     // Identify / caps decoding (values in the shape the 06CB:76AD part returns).
     const uint8_t id[3] = {0x01, 0x47, 0x18};
     auto ident = SynapticsDecodeIdentify(id);

@@ -1,4 +1,5 @@
 #include "address_space.h"
+#include "../kernel_constinit.h"
 #include "exec_page_cache.h"
 #include "virtual_memory.h"
 #include "physical_memory.h"
@@ -20,7 +21,7 @@ void VfsDrainMountCleanup() __attribute__((weak)); }
 
 namespace brook {
 void ProcessDestroyNow(Process* process);
-static AddressSpaceState g_kernelSpace;
+BROOK_CONSTINIT static AddressSpaceState g_kernelSpace{};
 static uint64_t g_identity;
 static IrqSpinLock g_cleanupLock;
 static IrqSpinLock g_registryLock;

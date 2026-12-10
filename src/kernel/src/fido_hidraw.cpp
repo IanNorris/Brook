@@ -1,4 +1,5 @@
 #include "fido_hidraw.h"
+#include "kernel_constinit.h"
 
 #include "devtmpfs.h"
 #include "device_discovery.h"
@@ -50,7 +51,7 @@ struct TraceRing {
     uint64_t capture, total, busy, lastUs;
     bool enabled, locked;
 };
-TraceRing trace;
+BROOK_CONSTINIT TraceRing trace{};
 
 bool TraceEnter() { return !__atomic_exchange_n(&trace.locked, true, __ATOMIC_ACQUIRE); }
 void TraceLeave() { __atomic_store_n(&trace.locked, false, __ATOMIC_RELEASE); }
@@ -164,7 +165,7 @@ struct HidrawFile {
 };
 
 namespace {
-HidrawFile files[MaxFiles];
+BROOK_CONSTINIT HidrawFile files[MaxFiles]{};
 
 // Called with stateLock held while reading file-local state. Trace
 // publication never waits and has no callbacks or allocation.

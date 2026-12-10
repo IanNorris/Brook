@@ -1,4 +1,5 @@
 #include "flight_recorder_runtime.h"
+#include "kernel_constinit.h"
 #include "apic.h"
 // profiler.cpp — Sampling profiler implementation
 //
@@ -122,8 +123,8 @@ static uint32_t ProfileCpuCount()
     return count < MAX_PROFILER_CPUS ? count : MAX_PROFILER_CPUS;
 }
 static ProfileSample g_sampleEvents[MAX_PROFILER_CPUS][kSamplesPerCpu];
-static PerCpuBuffer g_cpuBuf[MAX_PROFILER_CPUS];
-static PerCpuBuffer g_frameBuf[MAX_PROFILER_CPUS];
+BROOK_CONSTINIT static PerCpuBuffer g_cpuBuf[MAX_PROFILER_CPUS]{};
+BROOK_CONSTINIT static PerCpuBuffer g_frameBuf[MAX_PROFILER_CPUS]{};
 
 static void ReleaseFrameBuffers()
 {
