@@ -105,7 +105,7 @@ static void mac_of(const uint8_t *copy, const uint8_t key[64], uint8_t out[64])
 
 static int geometry_ok(uint64_t doff, uint64_t dbytes)
 {
-    return (doff % BRKVOL_UNIT) == 0 && (dbytes % BRKVOL_UNIT) == 0 && doff >= 2u * BRKVOL_COPY_BYTES &&
+    return (doff % BRKVOL_UNIT) == 0 && (dbytes % BRKVOL_UNIT) == 0 && doff >= UINT64_C(2) * BRKVOL_COPY_BYTES &&
            doff + dbytes >= doff;
 }
 

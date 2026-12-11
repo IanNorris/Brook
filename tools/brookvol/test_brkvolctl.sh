@@ -8,7 +8,24 @@ trap 'rm -rf "$dir"' EXIT
 cd "$dir"
 head -c 3000000 /dev/urandom > plain
 export BROOKVOL_PASSPHRASE=first-pass
-off=1048576
+expect_bad_geometry() {
+    local error=$1
+    shift
+    if "$tool" format rejected.img --size-mib 1 --argon 8192,1,1 "$@" > /dev/null 2> bad-geometry.txt; then
+        echo "format accepted invalid geometry: $*" >&2
+        exit 1
+    fi
+    grep -Fq -- "$error" bad-geometry.txt
+    test ! -e rejected.img
+}
+expect_bad_geometry "invalid --offset" --offset -1
+expect_bad_geometry "invalid --offset" --offset 18446744073709551616
+expect_bad_geometry "invalid --offset" --offset 1garbage
+expect_bad_geometry "invalid --size-mib" --size-mib 17592186044417
+expect_bad_geometry "invalid --data-offset-kib" --data-offset-kib 18014398509482112
+expect_bad_geometry "image extent exceeds the host offset limit" --offset 0x7fffffffffffffff
+
+off=0x100000
 "$tool" format v.img --offset $off --size-mib 4 --data-offset-kib 128 --argon 8192,1,1 --ext2 plain > fmt.txt
 rec=$(tail -1 fmt.txt)
 "$tool" inspect v.img --offset $off | grep -q "slot 1: recovery"

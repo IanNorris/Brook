@@ -16,10 +16,12 @@
 //   rekey          IMG [--offset B] [--recovery] [--argon m,t,p]
 //   decrypt        IMG [--offset B] [--recovery] --out FILE
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <string>
 #include <sys/random.h>
@@ -34,7 +36,7 @@ namespace {
 
 struct Args {
     std::string cmd, image, out, ext2, label;
-    uint64_t offset = 0, size_mib = 0, data_offset = BRKVOL_DEFAULT_DATA_OFFSET;
+    uint64_t offset = 0, data_bytes = 0, data_offset = BRKVOL_DEFAULT_DATA_OFFSET;
     uint32_t m = 262144, t = 3, p = 4;
     bool recovery = false;
     int slot = -1;
@@ -44,6 +46,24 @@ struct Args {
     if (err) std::fprintf(stderr, "brkvolctl: %s: %s\n", what, brkvol_error_name(err));
     else std::fprintf(stderr, "brkvolctl: %s\n", what);
     std::exit(1);
+}
+
+constexpr uint64_t kMaxImageSize = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+
+uint64_t CheckedImageOffset(uint64_t base, uint64_t size) {
+    if (base > kMaxImageSize || size > kMaxImageSize - base)
+        Die("image extent exceeds the host offset limit");
+    return base + size;
+}
+
+uint64_t ParseSize(const char* text, uint64_t unit, const char* error) {
+    const char* first = text + std::strspn(text, " \t\n\r\f\v");
+    if (*first == '-') Die(error);
+    char* end;
+    errno = 0;
+    const auto value = std::strtoull(first, &end, 0);
+    if (end == first || *end || errno == ERANGE || value > kMaxImageSize / unit) Die(error);
+    return value * unit;
 }
 
 void Rng(void*, uint8_t* out, size_t n) {
@@ -85,11 +105,16 @@ struct Image {
         if (fd < 0) Die("cannot open image");
     }
     ~Image() { if (fd >= 0) close(fd); }
+    off_t Position(uint64_t off, size_t n) const {
+        const uint64_t pos = CheckedImageOffset(base, off);
+        CheckedImageOffset(pos, n);
+        return static_cast<off_t>(pos);
+    }
     void Read(uint64_t off, void* buf, size_t n) const {
-        if (pread(fd, buf, n, off_t(base + off)) != ssize_t(n)) Die("short read");
+        if (pread(fd, buf, n, Position(off, n)) != ssize_t(n)) Die("short read");
     }
     void Write(uint64_t off, const void* buf, size_t n) const {
-        if (pwrite(fd, buf, n, off_t(base + off)) != ssize_t(n)) Die("short write");
+        if (pwrite(fd, buf, n, Position(off, n)) != ssize_t(n)) Die("short write");
     }
     void Sync() const { if (fsync(fd)) Die("fsync failed"); }
 };
@@ -112,6 +137,8 @@ struct Volume {
         int which = -1;
         const int r = brkvol_select(a0.data(), b0.data(), h.get(), &which);
         if (r) Die("no valid BRKVOL1 header", r);
+        const uint64_t data_start = CheckedImageOffset(img.base, h->data_offset);
+        CheckedImageOffset(data_start, h->data_bytes);
     }
     void Unlock(const Args& a) {
         brkvol_factors f = Mem();
@@ -182,7 +209,7 @@ void WriteData(Volume& v, int source, uint64_t source_bytes) {
     std::vector<uint8_t> buf(1u << 20);
     for (uint64_t off = 0; off < v.h->data_bytes; off += buf.size()) {
         const size_t n = size_t(std::min<uint64_t>(buf.size(), v.h->data_bytes - off));
-        std::fill(buf.begin(), buf.begin() + n, 0);
+        std::fill_n(buf.data(), n, uint8_t{0});
         if (source >= 0 && off < source_bytes) {
             const size_t want = size_t(std::min<uint64_t>(n, source_bytes - off));
             if (pread(source, buf.data(), want, off_t(off)) != ssize_t(want)) Die("short read from --ext2");
@@ -195,8 +222,9 @@ void WriteData(Volume& v, int source, uint64_t source_bytes) {
 }
 
 int Format(const Args& a) {
-    if (!a.size_mib) Die("--size-mib is required");
-    const uint64_t data_bytes = a.size_mib << 20;
+    if (!a.data_bytes) Die("--size-mib is required");
+    const uint64_t data_start = CheckedImageOffset(a.offset, a.data_offset);
+    const uint64_t need = CheckedImageOffset(data_start, a.data_bytes);
     int source = -1;
     uint64_t source_bytes = 0;
     if (!a.ext2.empty()) {
@@ -204,13 +232,12 @@ int Format(const Args& a) {
         source = open(a.ext2.c_str(), O_RDONLY);
         if (source < 0 || fstat(source, &st)) Die("cannot open --ext2 image");
         source_bytes = uint64_t(st.st_size);
-        if (source_bytes > data_bytes) Die("--ext2 image larger than the data area");
+        if (source_bytes > a.data_bytes) Die("--ext2 image larger than the data area");
     }
     {
         const int fd = open(a.image.c_str(), O_RDWR | O_CREAT, 0600);
         struct stat st{};
         if (fd < 0 || fstat(fd, &st)) Die("cannot create image");
-        const uint64_t need = a.offset + a.data_offset + data_bytes;
         if (uint64_t(st.st_size) < need && ftruncate(fd, off_t(need))) Die("cannot size image");
         close(fd);
     }
@@ -219,19 +246,21 @@ int Format(const Args& a) {
     Rng(nullptr, uuid, 16);
     Rng(nullptr, v.vmk, 32);
     Rng(nullptr, rec, 32);
-    int r = brkvol_init_header(v.h.get(), uuid, a.data_offset, data_bytes);
+    int r = brkvol_init_header(v.h.get(), uuid, a.data_offset, a.data_bytes);
     if (r) Die("geometry", r);
     std::string pw = Secret("BROOKVOL_PASSPHRASE", "New passphrase: ");
     if (pw.empty()) Die("empty passphrase");
     brkvol_factors mem = Mem();
     brkvol_slot_spec sp = PassSpec(a, pw);
-    if ((r = brkvol_build_slot(v.h.get(), 0, v.vmk, &sp, Rng, nullptr, &mem))) Die("passphrase slot", r);
+    r = brkvol_build_slot(v.h.get(), 0, v.vmk, &sp, Rng, nullptr, &mem);
+    if (r) Die("passphrase slot", r);
     WipeString(pw);
     brkvol_slot_spec sr{};
     sr.factors = BRKVOL_F_RECOVERY;
     sr.label = "recovery";
     sr.recovery = rec;
-    if ((r = brkvol_build_slot(v.h.get(), 1, v.vmk, &sr, Rng, nullptr, &mem))) Die("recovery slot", r);
+    r = brkvol_build_slot(v.h.get(), 1, v.vmk, &sr, Rng, nullptr, &mem);
+    if (r) Die("recovery slot", r);
     std::vector<uint8_t> zero(BRKVOL_COPY_BYTES);
     v.img.Write(0, zero.data(), zero.size());
     v.img.Write(BRKVOL_COPY_BYTES, zero.data(), zero.size());
@@ -376,13 +405,15 @@ int Rekey(const Args& a) {
     if (r) Die("rekey", r);
     brkvol_factors mem = Mem();
     brkvol_slot_spec sp = PassSpec(a, pw);
-    if ((r = brkvol_build_slot(v.h.get(), 0, new_vmk, &sp, Rng, nullptr, &mem))) Die("passphrase slot", r);
+    r = brkvol_build_slot(v.h.get(), 0, new_vmk, &sp, Rng, nullptr, &mem);
+    if (r) Die("passphrase slot", r);
     WipeString(pw);
     brkvol_slot_spec sr{};
     sr.factors = BRKVOL_F_RECOVERY;
     sr.label = "recovery";
     sr.recovery = rec;
-    if ((r = brkvol_build_slot(v.h.get(), 1, new_vmk, &sr, Rng, nullptr, &mem))) Die("recovery slot", r);
+    r = brkvol_build_slot(v.h.get(), 1, new_vmk, &sr, Rng, nullptr, &mem);
+    if (r) Die("recovery slot", r);
     std::memcpy(v.vmk, new_vmk, 32);
     v.Commit();
     Xts oldx(old_vmk, v.h.get(), v.h->epoch - 1), newx(new_vmk, v.h.get(), v.h->epoch);
@@ -459,9 +490,10 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) Usage();
             return argv[++i];
         };
-        if (o == "--offset") a.offset = std::strtoull(next(), nullptr, 0);
-        else if (o == "--size-mib") a.size_mib = std::strtoull(next(), nullptr, 0);
-        else if (o == "--data-offset-kib") a.data_offset = std::strtoull(next(), nullptr, 0) << 10;
+        if (o == "--offset") a.offset = ParseSize(next(), 1, "invalid --offset");
+        else if (o == "--size-mib") a.data_bytes = ParseSize(next(), 1u << 20, "invalid --size-mib");
+        else if (o == "--data-offset-kib")
+            a.data_offset = ParseSize(next(), 1u << 10, "invalid --data-offset-kib");
         else if (o == "--argon") { if (!ParseArgon(next(), a)) Usage(); }
         else if (o == "--ext2") a.ext2 = next();
         else if (o == "--out") a.out = next();
