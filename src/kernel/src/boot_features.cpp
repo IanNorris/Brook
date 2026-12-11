@@ -192,6 +192,7 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
         g_status.esp[i] = g_esp[i];
     }
     g_status.hasEsp = true;
+    g_status.safe = BootFeatureSafeRequested(protocol);
     // The loader only hands over feature files when it selected the catalog's
     // active entry. Fallback catalog boots keep their own image defaults.
     g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT ||
@@ -223,8 +224,8 @@ void BootFeaturesInspect() {
         logTrial();
         return;
     }
-    g_status.safe = g_files.safe != 0;
-    if (g_files.safe) {
+    g_status.safe = g_status.safe || g_files.safe != 0;
+    if (g_status.safe) {
         logTrial();
         KPrintf("features: safe boot requested; using image defaults\n");
         return;

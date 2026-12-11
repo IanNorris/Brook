@@ -13,6 +13,7 @@
 #include "fs.h"
 #include "update_slots.h"
 #include "stick_sets.h"
+#include "update/stick_slots.h"
 #include "boot_catalog_load.h"
 #include "paging.h"
 #include "boot_protocol/boot_protocol.h"
@@ -149,7 +150,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             if (!EFI_ERROR(status) && key.ScanCode==SCAN_F5) {
                 recoveryRequested=true;timing.flags|=brook::BootTimingWaitKey;break;
             }
-            if (!EFI_ERROR(status) && g_bootConfig.stickSets && key.ScanCode==SCAN_F8) {
+            if (status == EFI_SUCCESS && g_bootConfig.stickSets && key.ScanCode==SCAN_F8) {
                 featureSafe=true;break;
             }
             systemTable->BootServices->Stall(10000);
@@ -303,8 +304,10 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         if (!(timing.flags & brook::BootTimingWaitRan) && systemTable->ConIn) {
             EFI_INPUT_KEY key{};
             const auto keyStatus=systemTable->ConIn->ReadKeyStroke(systemTable->ConIn,&key);
-            featureSafe=!EFI_ERROR(keyStatus) && key.ScanCode==SCAN_F8;
+            featureSafe=keyStatus==EFI_SUCCESS && key.ScanCode==SCAN_F8;
         }
+        if (featureSafe && bootStick.set == (BROOK_STICK_PREV | BROOK_STICK_MANAGED))
+            timing.flags |= brook::BootTimingFeatureSafe;
         if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles,catalogActive))
             timing.flags |= brook::BootTimingFeatureFiles;
     }

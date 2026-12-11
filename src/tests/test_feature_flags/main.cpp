@@ -143,6 +143,39 @@ void Trial2cDefaults()
     boot.bootStick.set = BROOK_STICK_ROOT;
     boot.bootStick.trial = BROOK_STICK_TRIAL_NONE;
     assert(!Trial2cBootScope(&boot));
+    boot.bootStick.set = 0x102; // The loader independently checks this confirmed PREV digest.
+    for (unsigned trial : {BROOK_STICK_TRIAL_NONE, BROOK_STICK_TRIAL_UNCONFIRMED}) {
+        boot.bootStick.trial = trial;
+        boot.timing.flags = brook::BootTimingBootStick;
+        assert(Trial2cBootScope(&boot));
+        for (const uint32_t otherRoute : {brook::BootTimingFeatureFiles, brook::BootTimingCatalog,
+                                         brook::BootTimingRecovery, brook::BootTimingGuardSlot,
+                                         brook::BootTimingGuardEmergency}) {
+            boot.timing.flags = brook::BootTimingBootStick | otherRoute;
+            assert(!Trial2cBootScope(&boot));
+            assert(!brook::BootHasFeatureFiles(&boot)); // A pending ROOT journal has no PREV admission.
+        }
+        boot.timing.flags = brook::BootTimingBootStick;
+        const auto& eligible = brook::BootHasFeatureFiles(&boot) ? explicitChoice : empty;
+        assert(!brook::BootFeatureSafeRequested(&boot));
+        const auto prevValue = [&](Trial2cPreset selectedPreset) {
+            return Trial2cBootValue(eligible, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
+                                    selectedPreset, brook::BootFeatureSafeRequested(&boot));
+        };
+        assert(Matches(prevValue(DecodeTrial2cPreset('1')), "2m"));
+        assert(!prevValue(DecodeTrial2cPreset('c')).data);
+        boot.timing.flags |= brook::BootTimingFeatureSafe;
+        assert(brook::BootFeatureSafeRequested(&boot));
+        assert(!prevValue(DecodeTrial2cPreset('1')).data);
+    }
+    boot.timing.flags = brook::BootTimingBootStick;
+    boot.bootStick.trial = BROOK_STICK_TRIAL_MARK_FAILED;
+    assert(!Trial2cBootScope(&boot));
+    boot.bootStick.volumeValid = 0;
+    boot.bootStick.trial = BROOK_STICK_TRIAL_UNCONFIRMED;
+    assert(!Trial2cBootScope(&boot));
+    boot.bootStick.volumeValid = 1;
+    boot.bootStick.set = BROOK_STICK_ROOT;
     boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
     assert(Trial2cBootScope(&boot)); // Legacy active trial can omit feature handoff.
     boot.bootStick.set = 0x101;      // Raw selector emitted by the managed legacy loader.
@@ -157,12 +190,17 @@ void Trial2cDefaults()
                                    Trial2cBootScope(&boot) ? Trial2cPreset::All : Trial2cPreset::None, false), "4k"));
     boot.bootStick.trial = BROOK_STICK_TRIAL_NONE;
     assert(!Trial2cBootScope(&boot));
-    boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
     for (unsigned raw : {0x100u, 0x102u, 0x103u, 0x104u, 0x301u, unsigned(BROOK_STICK_PREV)}) {
         boot.bootStick.set = raw;
+        boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
         assert(!Trial2cBootScope(&boot));
+        if (raw != 0x102u) {
+            boot.bootStick.trial = BROOK_STICK_TRIAL_UNCONFIRMED;
+            assert(!Trial2cBootScope(&boot));
+        }
     }
     boot.bootStick.set = 4;
+    boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;
     assert(!Trial2cBootScope(&boot));
     boot.timing.flags |= brook::BootTimingCatalog;
     boot.bootCatalog.id = 42;

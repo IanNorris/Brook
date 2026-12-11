@@ -57,9 +57,16 @@ inline bool Trial2cBootScope(const BootProtocol* protocol)
 {
     if (!BootHasBootStick(protocol)) return false;
     const auto& stick = protocol->bootStick;
-    if (stick.volumeValid != 1 || stick.trial != BROOK_STICK_TRIAL_STARTED) return false;
-    // LoadManaged tags the selector. Accept exactly its ROOT encoding
-    // without accepting the separately encoded rollback slots.
+    if (stick.volumeValid != 1) return false;
+    // With an exact managed PREV selection, UNCONFIRMED describes the pending
+    // ROOT, not the fallback whose SET digest LoadManaged independently checked.
+    if (stick.set == (BROOK_STICK_PREV | BROOK_STICK_MANAGED)) {
+        constexpr uint32_t otherRoutes = BootTimingCatalog | BootTimingFeatureFiles | BootTimingRecovery |
+                                         BootTimingGuardSlot | BootTimingGuardEmergency;
+        return !(protocol->timing.flags & otherRoutes) &&
+               (stick.trial == BROOK_STICK_TRIAL_NONE || stick.trial == BROOK_STICK_TRIAL_UNCONFIRMED);
+    }
+    if (stick.trial != BROOK_STICK_TRIAL_STARTED) return false;
     if (stick.set == BROOK_STICK_ROOT || stick.set == (BROOK_STICK_ROOT | BROOK_STICK_MANAGED))
         return true;
     return stick.set == 4 && (protocol->timing.flags & BootTimingCatalog) &&

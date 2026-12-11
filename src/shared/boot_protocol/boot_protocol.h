@@ -106,6 +106,8 @@ constexpr uint32_t BootTimingHeadless  = 1u << 7; // no GOP: framebuffer is a lo
 constexpr uint32_t BootTimingFeatureFiles = 1u << 8;
 constexpr uint32_t BootTimingTrialKeep = 1u << 9;
 constexpr uint32_t BootTimingCatalog = 1u << 10; // bootCatalog follows featureFiles
+// Bit 11 is reserved for the encrypted-volume key handoff.
+constexpr uint32_t BootTimingFeatureSafe = 1u << 12; // F8 even on slots without journal files
 
 struct BootTiming
 {
@@ -217,6 +219,11 @@ inline bool BootIsHeadless(const BootProtocol* p)
 inline bool BootHasBootStick(const BootProtocol* p)
 {
     return BootHasTiming(p) && (p->timing.flags & BootTimingBootStick);
+}
+
+inline bool BootFeatureSafeRequested(const BootProtocol* p)
+{
+    return BootHasBootStick(p) && (p->timing.flags & BootTimingFeatureSafe);
 }
 
 inline bool BootHasFeatureFiles(const BootProtocol* p)
