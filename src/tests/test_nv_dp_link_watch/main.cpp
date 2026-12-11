@@ -74,6 +74,7 @@ struct SourceIo {
         unsigned writes = 0;
     } heads[2];
     bool complete = true;
+    bool driftClockDuringLaneSequence = false;
     unsigned waitedUs = 0;
 
     uint32_t& Reg(uint32_t address, unsigned& head)
@@ -110,6 +111,8 @@ struct SourceIo {
         if (complete) {
             for (auto& head : heads) {
                 head.sor &= ~kStart;
+                if ((head.laneSequence & kStart) && driftClockDuringLaneSequence)
+                    head.clock = 0xau << 18;
                 head.laneSequence &= ~kStart;
             }
         }
@@ -172,6 +175,12 @@ static void TestLiveHotplugSource()
     CHECK(head0() == DpLiveSourceResult::PowerTimeout && io.waitedUs - began == 1000);
     CHECK(io.heads[0].writes == 4 && io.heads[1].writes == 2);
     CHECK(head0() == DpLiveSourceResult::Busy && io.heads[0].writes == 4);
+
+    io.complete = true;
+    io.driftClockDuringLaneSequence = true;
+    io.heads[1].lanePower = 0;
+    CHECK(head1() == DpLiveSourceResult::ConfigMismatch);
+    CHECK(!ReadDpLiveSource(io, 2, 1).Ready(0x14, 4, true) && io.heads[0].writes == 4);
 
     const uint8_t updateWithoutLock[6] = {0, 0, 0x80};
     CHECK(!DpLinkTrained(updateWithoutLock, 4));

@@ -1724,6 +1724,11 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
                ReadDpExact(aux, kDpcdLaneStatus, result.stat, 3) &&
                DpLinkTrained(result.stat, recovery.lanes);
     };
+    const auto sourceReady = [&] {
+        return current() && DpPresenterModeIntact(head) &&
+               ReadDpLiveSource(io, route.sor, route.link).Ready(recovery.rate, recovery.lanes,
+                                                                stream.enhancedFraming);
+    };
     const auto readmit = [&] {
         aux.Release();
         recovery.Attempt(ApicTickCount(), 0);
@@ -1733,7 +1738,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         result.stage = "existing link trained, confirming";
     };
     if (g_dpWatch[head].state == DpLinkState::Trained &&
-        sinkTrained() && current() && DpPresenterModeIntact(head)) {
+        sinkTrained() && sourceReady()) {
         readmit();
         return;
     }
@@ -1766,7 +1771,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         if (routeCurrent) recovery.Attempt(ApicTickCount(), 0);
         return;
     }
-    if (sinkTrained() && current() && DpPresenterModeIntact(head)) {
+    if (sinkTrained() && sourceReady()) {
         readmit();
         if (traceRequest) DpTraceReport(traceCapture);
         return;
@@ -1798,9 +1803,10 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
             native.stage = DpLiveSourceResultName(prepared);
             rmIdle = prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored ||
                      prepared == DpLiveSourceResult::ConfigMismatch;
-            if ((prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored) &&
-                sourceCurrent())
-                RunDpNativeTrainingLocked(head, io, aux, link, native, true);
+            if (prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored) {
+                if (sourceReady()) RunDpNativeTrainingLocked(head, io, aux, link, native, true);
+                else { rmIdle = false; native.stage = "source changed before training"; }
+            }
         }
     }
     aux.Release();

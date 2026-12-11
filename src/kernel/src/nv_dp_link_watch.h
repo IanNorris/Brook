@@ -43,6 +43,13 @@ struct DpLiveSource {
                (control & 0xf4001u) == (((1u << lanes) - 1) << 16 |
                                        (enhancedFraming ? 0x4000u : 0u) | 1u);
     }
+
+    bool Ready(uint8_t rate, uint8_t lanes, bool enhancedFraming) const
+    {
+        return Matches(rate, lanes, enhancedFraming) && (sorPower & 1) &&
+               !(sorPower & 0x80000000u) && !(sorState & 0x10000000u) &&
+               !(laneSequence & 0x80000000u) && (lanePower & 0xf) == (1u << lanes) - 1;
+    }
 };
 
 enum class DpLiveSourceResult { Ready, Restored, Stale, ConfigMismatch, Busy, PowerTimeout, LaneTimeout };
@@ -121,6 +128,9 @@ DpLiveSourceResult PrepareDpLiveSource(Io& io, Current current, uint8_t sor,
         restored = true;
     }
     if (!current()) return DpLiveSourceResult::Stale;
+    source = ReadDpLiveSource(io, sor, link);
+    if (!source.Matches(rate, lanes, ef)) return DpLiveSourceResult::ConfigMismatch;
+    if (!source.Ready(rate, lanes, ef)) return DpLiveSourceResult::Busy;
     return restored ? DpLiveSourceResult::Restored : DpLiveSourceResult::Ready;
 }
 
