@@ -12,6 +12,7 @@ SECTIONS
     }
 
     .rodata : ALIGN(4096) {
+        __kernel_ro_start = .;
         *(.rodata .rodata.*)
     }
 
@@ -20,9 +21,11 @@ SECTIONS
         __start_ksymtab = .;
         KEEP(*(.ksymtab))
         __stop_ksymtab = .;
+        __kernel_ro_end = .;
     }
 
     .data : ALIGN(4096) {
+        __kernel_writable_start = .;
         *(.data .data.*)
     }
 

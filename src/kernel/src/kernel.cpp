@@ -64,6 +64,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #if defined(BROOK_GENERIC_INSTALL)
 #include "device_storage_policy.h"
 #include "generic_storage_boot.h"
+#include "generic_running_pair.h"
 #include "generic_data_check.h"
 #include "generic_startup.h"
 #endif
@@ -712,6 +713,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::DebugBridgeV3InitializeRecovery(haveLogPolicy ? &logPolicy : nullptr);
     } else {
         brook::DebugBridgeV3Initialize(genericHasPolicy ? &genericPolicy : nullptr);
+        if (genericHasStorage && genericHasPolicy)
+            brook::install_boot::CaptureGenericRunningKernel(bootProtocol->kernelPhysBase,
+                                                             bootProtocol->kernelPhysPages);
     }
 #elif defined(BROOK_BRIDGE_V3)
     brook::DebugBridgeV3Initialize();

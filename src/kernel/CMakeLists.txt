@@ -525,6 +525,7 @@ target_sources(kernel PRIVATE "${monocypher}/monocypher.c" "${monocypher}/monocy
 target_include_directories(kernel PRIVATE "${monocypher}")
 
 if(BROOK_GENERIC_INSTALL)
+    target_sources(kernel PRIVATE src/generic_running_pair.cpp)
     target_compile_definitions(kernel PRIVATE BROOK_GENERIC_INSTALL=1)
     target_sources(kernel PRIVATE src/generic_esp_publication.cpp)
 endif()

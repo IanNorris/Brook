@@ -86,6 +86,12 @@ add_host_test(test_boot_catalog)
 add_host_test(test_install_boot_config)
 target_compile_options(test_install_boot_config PRIVATE -UNDEBUG)
 add_host_test(test_generic_esp_update_plan)
+add_host_test(test_generic_running_pair
+    "${BROOK_ROOT}/src/third_party/lz4/lz4.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+target_include_directories(test_generic_running_pair PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
+target_compile_options(test_generic_running_pair PRIVATE -UNDEBUG)
 add_host_test(test_install_volume_resolver)
 add_executable(test_generic_startup "${BROOK_ROOT}/src/tests/test_generic_startup/main.cpp"
     "${BROOK_ROOT}/src/kernel/src/generic_startup.cpp")

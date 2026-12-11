@@ -61,6 +61,10 @@ Operator operators[2]{};
 uint8_t bootId[16]{};
 char policySha[65]{};
 char initrdSha[65]{};
+#if defined(BROOK_GENERIC_INSTALL)
+uint8_t measuredInitrdSha[32]{};
+uint64_t measuredInitrdBytes = 0;
+#endif
 bool authAvailable = false;
 
 #if defined(BROOK_GENERIC_INSTALL)
@@ -690,8 +694,25 @@ void DebugBridgeV3LogBoot()
 
 void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length)
 {
+#if defined(BROOK_GENERIC_INSTALL)
+    if (!bytes || !length || __atomic_load_n(&measuredInitrdBytes, __ATOMIC_ACQUIRE)) return;
+    BrookUpdateHash(bytes, length, measuredInitrdSha);
+    EncodeHex(initrdSha, measuredInitrdSha, sizeof(measuredInitrdSha));
+    __atomic_store_n(&measuredInitrdBytes, length, __ATOMIC_RELEASE);
+#else
     if (bytes && length) HashHex(initrdSha, bytes, length);
+#endif
 }
+
+#if defined(BROOK_GENERIC_INSTALL)
+bool DebugBridgeV3MeasuredInitrd(uint8_t (&sha)[32], uint64_t& bytes)
+{
+    bytes = __atomic_load_n(&measuredInitrdBytes, __ATOMIC_ACQUIRE);
+    if (!bytes) return false;
+    __builtin_memcpy(sha, measuredInitrdSha, sizeof(sha));
+    return true;
+}
+#endif
 
 unsigned DebugBridgeV3OperatorKeyCount()
 {

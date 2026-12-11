@@ -13,6 +13,7 @@
 #include "boot_protocol/boot_protocol.h"
 #include "cpu.h"
 #include "acpi.h"
+#include "string.h"
 
 namespace brook {
 // ---------------------------------------------------------------------------
@@ -653,6 +654,35 @@ bool VmmInspectKernelAddress(uint64_t address,KernelAliasMapping& mapping) {
     const bool ok=InspectKernelAlias(tables,g_kernelCR3.raw(),address,mapping);
     IrqSpinLockRelease(&g_kernelPtLock,irq);if(!ok)mapping={};return ok;
 }
+#if defined(BROOK_GENERIC_INSTALL)
+bool VmmCompareBootKernelPage(uint64_t address, uint64_t physical,
+                              const uint8_t* expected, size_t bytes, bool& equal)
+{
+    equal = false;
+    if (address < 0xffffffff80000000ull || !physical || !bytes || bytes > 4096 ||
+        (address & 4095) || (physical & 4095) || !expected || physical >= g_directMapEnd)
+        return false;
+    BootResourceClassification backing{};
+    const uint32_t expectedType = 1u << uint32_t(MemoryType::BootData);
+    if (!AcpiClassifyBootRange(physical, 4096, backing) || backing.unreported || backing.types != expectedType)
+        return false;
+
+    AuditedAliasTables tables;
+    const uint64_t irq = IrqSpinLockAcquire(&g_kernelPtLock);
+    KernelAliasMapping kernel{}, activeMapping{};
+    const uint64_t root = g_kernelCR3.raw(), active = ReadCR3() & PHYS_MASK;
+    const auto matches = [&](const KernelAliasMapping& alias) {
+        return alias.present && alias.pageShift == 12 && !alias.user && alias.physical == physical;
+    };
+    bool mapped = InspectKernelAlias(tables, root, address, kernel) && matches(kernel);
+    if (mapped && active != root)
+        mapped = InspectKernelAlias(tables, active, address, activeMapping) && matches(activeMapping);
+    if (mapped) equal = memcmp(reinterpret_cast<const uint8_t*>(address), expected, bytes) == 0;
+    IrqSpinLockRelease(&g_kernelPtLock, irq);
+    return mapped;
+}
+#endif
+
 // Kernel page-table critical section for driver MMIO through the direct map.
 // See virtual_memory.h. Same lock, IRQ state and walk as the callers previously
 // performed inline; the caller's file/line is recorded for lock diagnostics.

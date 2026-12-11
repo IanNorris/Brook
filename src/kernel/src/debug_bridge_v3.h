@@ -30,6 +30,10 @@ uint32_t DebugBridgeV3AppendBootIdentity(uint8_t* out, uint32_t capacity);
 void DebugBridgeV3Initialize();
 #endif
 void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length);
+#if defined(BROOK_GENERIC_INSTALL)
+// Immutable, raw initrd evidence measured before the writable ramdisk mounts.
+bool DebugBridgeV3MeasuredInitrd(uint8_t (&sha)[32], uint64_t& bytes);
+#endif
 void DebugBridgeV3LogBoot();
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline);
 
