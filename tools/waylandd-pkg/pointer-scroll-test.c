@@ -8,7 +8,7 @@ static long test_syscall(long, ...);
 #undef main
 #undef syscall
 
-static int legacy_kernel;
+static enum { DRAG_KERNEL, SCROLL_KERNEL, LEGACY_KERNEL } kernel_level;
 static unsigned create_attempts;
 static long test_syscall(long number, ...) {
     if (number != BROOK_SYS_WM_CREATE_WINDOW) return 0;
@@ -19,12 +19,19 @@ static long test_syscall(long number, ...) {
     va_end(args);
     ++create_attempts;
     assert(flags & BROOK_WM_CREATE_FLAG_CSD);
-    if (legacy_kernel && create_attempts == 2) {
-        assert(!(flags & BROOK_WM_CREATE_FLAG_FINE_SCROLL));
+    if (create_attempts == 1) {
+        assert(flags & BROOK_WM_CREATE_FLAG_DRAG_ROUTE);
+        assert(flags & BROOK_WM_CREATE_FLAG_FINE_SCROLL);
+        if (kernel_level == DRAG_KERNEL) return 0;
+    } else if (create_attempts == 2) {
+        assert(!(flags & BROOK_WM_CREATE_FLAG_DRAG_ROUTE));
+        assert(flags & BROOK_WM_CREATE_FLAG_FINE_SCROLL);
+        if (kernel_level == SCROLL_KERNEL) return 0;
+    } else {
+        assert(kernel_level == LEGACY_KERNEL && create_attempts == 3);
+        assert(!(flags & (BROOK_WM_CREATE_FLAG_DRAG_ROUTE | BROOK_WM_CREATE_FLAG_FINE_SCROLL)));
         return 0;
     }
-    assert(flags & BROOK_WM_CREATE_FLAG_FINE_SCROLL);
-    if (!legacy_kernel) return 0;
     errno = EINVAL;
     return -1;
 }
@@ -204,9 +211,12 @@ static void check_scroll(uint32_t version) {
 int main(void) {
     struct brook_wm_create_out out;
     assert(wm_create_window(100, 100, "scroll", BROOK_WM_CREATE_FLAG_CSD, &out) == 0 && create_attempts == 1);
-    legacy_kernel = 1;
+    kernel_level = SCROLL_KERNEL;
     create_attempts = 0;
     assert(wm_create_window(100, 100, "scroll", BROOK_WM_CREATE_FLAG_CSD, &out) == 0 && create_attempts == 2);
+    kernel_level = LEGACY_KERNEL;
+    create_attempts = 0;
+    assert(wm_create_window(100, 100, "scroll", BROOK_WM_CREATE_FLAG_CSD, &out) == 0 && create_attempts == 3);
     check_scroll(4);
     check_scroll(5);
     check_scroll(7);
