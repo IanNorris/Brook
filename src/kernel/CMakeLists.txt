@@ -526,6 +526,7 @@ target_include_directories(kernel PRIVATE "${monocypher}")
 
 if(BROOK_GENERIC_INSTALL)
     target_compile_definitions(kernel PRIVATE BROOK_GENERIC_INSTALL=1)
+    target_sources(kernel PRIVATE src/generic_esp_publication.cpp)
 endif()
 if(BROOK_GENERIC_PAIRING_RUNTIME)
     target_compile_definitions(kernel PRIVATE BROOK_GENERIC_PAIRING_RUNTIME=1)

@@ -1192,6 +1192,16 @@ target_include_directories(test_fat_drive PRIVATE "${FATFS_OBJECT_HOST_DIR}")
 target_compile_options(test_fat_drive PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_ESP_TEST -ffunction-sections -fdata-sections
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_link_options(test_fat_drive PRIVATE -Wl,--gc-sections)
+add_executable(test_generic_esp_publish
+    "${BROOK_ROOT}/src/tests/test_generic_esp_publish/main.cpp"
+    "${FATFS_OBJECT_HOST_DIR}/ff.c" "${FATFS_OBJECT_HOST_DIR}/ffunicode.c")
+target_include_directories(test_generic_esp_publish PRIVATE "${FATFS_OBJECT_HOST_DIR}"
+    "${BROOK_ROOT}/src/third_party/monocypher")
+target_compile_options(test_generic_esp_publish PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>")
+add_test(NAME test_generic_esp_publish COMMAND python3
+    "${BROOK_ROOT}/src/tests/test_generic_esp_publish/run.py" "$<TARGET_FILE:test_generic_esp_publish>")
+set_tests_properties(test_generic_esp_publish PROPERTIES TIMEOUT 130)
 add_executable(test_fat_objects
     "${BROOK_ROOT}/src/tests/test_fat_objects/main.cpp"
     "${BROOK_ROOT}/src/kernel/src/fat_image_device.cpp"

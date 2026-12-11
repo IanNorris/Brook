@@ -84,6 +84,7 @@ public:
     size_t InitrdSize() const { return m_initrdSize; }
     bool InitrdCompressed() const { return m_initrdCompressed; }
     const uint8_t (&KernelHash() const)[32] { return m_kernelHash; }
+    const uint8_t (&InitrdHash() const)[32] { return m_initrdHash; }
     const uint8_t (&ManifestId() const)[32] { return m_manifestId; }
     const uint8_t (&InventoryHash() const)[32] { return m_inventoryHash; }
 
