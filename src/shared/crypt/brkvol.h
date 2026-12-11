@@ -182,6 +182,11 @@ typedef struct {
     /* Optional: called before each expensive attempt, for logging. */
     void (*on_attempt)(void *ctx, unsigned slot, uint16_t factors);
     void *attempt_ctx;
+
+    /* Nonzero: only slots whose factor mask equals this are tried. A PIN
+     * offered for TPM+PIN (0x5) must never be tried against a passphrase-only
+     * slot, and a TPM-only slot must not satisfy a TPM+PIN request. */
+    uint16_t exact_factors;
 } brkvol_factors;
 
 /* Try one slot. BRKVOL_E_NOMATCH when the slot needs a factor that was not

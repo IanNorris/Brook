@@ -359,9 +359,14 @@ int TpmUnlock(unsigned index, const uint8_t* pin, size_t pinBytes) {
     f.tpm_ctx = &ctx;
     f.passphrase = pin;
     f.passphrase_len = pinBytes;
+    f.exact_factors = pin ? (BRKVOL_F_TPM | BRKVOL_F_PASSPHRASE) : BRKVOL_F_TPM;
     const uint32_t before = g_client.CommandsSent();
     const int r = TryUnlock(index, f, pin ? "tpm+pin" : "tpm");
-    if (r != BRKVOL_OK && ctx.attempts) LogResult("unseal", ctx.last);
+    if (r != BRKVOL_OK && ctx.attempts) {
+        LogResult("unseal", ctx.last);
+        if (ctx.last.status == Status::PolicyMismatch)
+            KPrintf("cryptvol: PCR policy differs from the sealed policy; TPM2_Unseal not sent\n");
+    }
     KPrintf("cryptvol: tpm attempts=%u commands=%u\n", ctx.attempts, g_client.CommandsSent() - before);
     const auto flushed = g_client.FlushContext(srk.handle);
     if (!flushed.Ok()) LogResult("flush srk", flushed);

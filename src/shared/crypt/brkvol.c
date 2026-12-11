@@ -397,6 +397,7 @@ int brkvol_unwrap_slot(const brkvol_header *h, unsigned index, const brkvol_fact
     if (slot[BRKVOL_S_STATE] != 1 || le32(slot + BRKVOL_S_EPOCH) != h->epoch) return BRKVOL_E_NOMATCH;
     const uint16_t need = le16(slot + BRKVOL_S_FACTORS);
     if (need == 0 || (need & ~BRKVOL_F_ALL)) return BRKVOL_E_NOMATCH;
+    if (f->exact_factors && need != f->exact_factors) return BRKVOL_E_NOMATCH;
     if (!slot_present(slot, need, f)) return BRKVOL_E_NOMATCH;
     ikm_t ikm;
     uint8_t kek[32];

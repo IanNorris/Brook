@@ -103,9 +103,10 @@ def make_stick(phase, files, init_rc, patch_loader=False):
     loader = bundle / 'EFI/BOOT/BOOTX64.EFI'
     if patch_loader:
         raw = loader.read_bytes()
-        assert raw.count(b'Memory map built') == 1
+        old, new = 'Memory map built'.encode('utf-16-le'), 'Memory map BUILT'.encode('utf-16-le')
+        assert raw.count(old) == 1  # a CHAR16 log string: changes the image hash only
         patched = out / phase / 'ORIG.EFI'
-        patched.write_bytes(raw.replace(b'Memory map built', b'Memory map BUILT'))
+        patched.write_bytes(raw.replace(old, new))
         loader = patched
     # CRB through the ready-shim (leaves the CRB in Ready like the RTX PTT).
     run('mcopy', '-i', image, loader, '::/EFI/BOOT/ORIG.EFI')
@@ -169,7 +170,8 @@ def boot(phase, i, disk):
            'factors': unlocked and unlocked.group(3),
            'proof_read': 'cryptvol: proof.txt: brkvol1 qemu proof' in log,
            'capped': 'cryptvol: PCR 12 capped' in log,
-           'policy_mismatch': 'status=PolicyMismatch' in log,
+           'policy_mismatch': 'status=pcr-policy-mismatch' in log,
+           'unseal_not_sent': 'TPM2_Unseal not sent' in log,
            'cryptvol': [l for l in log.splitlines() if l.startswith('cryptvol:')]}
     print(json.dumps({k: v for k, v in cyc.items() if k != 'cryptvol'}), flush=True)
     return cyc
@@ -194,7 +196,16 @@ for phase, files, rc, patch, count in phases:
         continue
     disk = make_stick(phase, files, rc, patch)
     for i in range(count):
-        result['boots'].append(boot(phase, i, disk))
+        cyc = boot(phase, i, disk)
+        # OVMF occasionally fails to enumerate the USB stick ("BdsDxe: failed to
+        # load Boot0002 ... Not Found") and never starts Brook; retry such a boot
+        # once and keep the record of the firmware failure.
+        log = (out / phase / f'serial-{i}.log').read_text(errors='replace')
+        if 'cryptvol:' not in log and 'BdsDxe: failed to load' in log:
+            (out / phase / f'serial-{i}.log').rename(out / phase / f'serial-{i}-firmware-miss.log')
+            cyc = boot(phase, i, disk)
+            cyc['firmware_retry'] = True
+        result['boots'].append(cyc)
     disk.unlink()
 result['lockout_counters'] = [b['lockout_counter'] for b in result['boots']]
 (out / 'verdict.json').write_text(json.dumps(result, indent=2) + '\n')

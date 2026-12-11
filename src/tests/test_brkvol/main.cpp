@@ -386,6 +386,17 @@ void TestBehaviour() {
     CHECK(brkvol_unlock(h2, &ft, vmk, &slot) == BRKVOL_E_TPM);
     fake.secret = tpm_secret;
     ft.tpm_unseal = unseal;
+    // exact_factors: a TPM+PIN request (0x5) skips the TPM-only slot and never
+    // tries the PIN against the passphrase-only slot 0 (no Argon2id, no unseal).
+    brkvol_factors fx = ft;
+    fx.passphrase = (const uint8_t*)pw.data();
+    fx.passphrase_len = pw.size();
+    fx.exact_factors = BRKVOL_F_TPM | BRKVOL_F_PASSPHRASE;
+    fx.argon_alloc = nullptr; // an Argon2id attempt would return E_RESOURCE
+    fake.calls = 0;
+    CHECK(brkvol_unlock(h2, &fx, vmk, &slot) == BRKVOL_E_NOMATCH && fake.calls == 0);
+    fx.exact_factors = BRKVOL_F_TPM;
+    CHECK(brkvol_unlock(h2, &fx, vmk, &slot) == BRKVOL_OK && slot == 2 && fake.calls == 1);
 
     // Argon2id cost above the caller's cap is skipped, not attempted.
     brkvol_factors fp = Mem();
