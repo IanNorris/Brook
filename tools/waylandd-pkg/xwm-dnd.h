@@ -186,7 +186,7 @@ static void xwm_dnd_in_route(struct xwm *wm,const struct xdnd_packet *packet) {
         in->visible=1;
     } else if (in->visible) {
         xcb_unmap_window(wm->xcb,in->proxy);
-        in->visible=0;in->source=0;in->accept=0;
+        in->visible=0;in->source=0;in->positioned=0;in->accept=0;in->wants_copy=0;
     }
     in->deadline=xclip_now_ms()+60000;
     /* This motion updates the isolated X server's existing grab without
@@ -239,10 +239,18 @@ static void xwm_dnd_in_command(struct xwm *wm,const struct xdnd_packet *packet,i
     if (!in->armed) { if (fd>=0) close(fd);return; }
     switch (packet->operation) {
     case XDND_IN_ROUTE: xwm_dnd_in_route(wm,packet);break;
-    case XDND_IN_ACCEPT:
-        in->accept=packet->accepted && in->visible && in->formats;
-        if (in->source && !in->drop_pending) xwm_dnd_in_response(wm,wm->dnd.status,in->accept && in->wants_copy);
+    case XDND_IN_ACCEPT: {
+        const int accept=packet->accepted && in->visible && in->formats;
+        if (in->accept!=accept) {
+            in->accept=accept;
+            if (in->positioned && !in->drop_pending && !in->released) {
+                xwm_dnd_in_response(wm,wm->dnd.status,in->accept && in->wants_copy);
+                if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source proxy status accepted=%u\n",
+                                       in->accept && in->wants_copy);
+            }
+        }
         break;
+    }
     case XDND_IN_RELEASE:
         in->released=1;in->accept=in->accept && packet->accepted;
         in->deadline=xclip_now_ms()+XCLIP_DEADLINE_MS;
@@ -295,10 +303,15 @@ static int xwm_dnd_in_event(struct xwm *wm,xcb_generic_event_t *generic) {
         if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source proxy enter source=0x%x formats=0x%x\n",
                                source,in->formats);
     } else if (source==in->source && e->type==d->position) {
-        in->wants_copy=e->data.data32[4]==d->copy;
+        const int wants_copy=e->data.data32[4]==d->copy;
+        if (wm->trace && (!in->positioned || wants_copy!=in->wants_copy))
+            fprintf(stderr,"[brook-xwm] dnd X source proxy position copy=%u status_accepted=%u\n",
+                    wants_copy,in->accept && wants_copy);
+        in->positioned=1;
+        in->wants_copy=wants_copy;
         xwm_dnd_in_response(wm,d->status,in->accept && in->wants_copy);
     } else if (source==in->source && e->type==d->leave) {
-        in->source=0;in->accept=0;
+        in->source=0;in->positioned=0;in->accept=0;in->wants_copy=0;
     } else if (source==in->source && e->type==d->drop) {
         in->drop_pending=1;
         if (wm->trace) fprintf(stderr,

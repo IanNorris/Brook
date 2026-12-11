@@ -59,7 +59,7 @@ struct peer {
     struct wl_compositor *compositor;
     struct wl_data_offer *pending,*selection,*drag_offer;
     uint32_t drag_serial,drag_action;
-    unsigned drag_enters,drag_leaves,drag_drops,drag_finished;
+    unsigned drag_enters,drag_motions,drag_leaves,drag_drops,drag_finished;
     char offered[8][64];unsigned offered_count;unsigned selections;
     /* As a source: */
     char sent_mime[64];int sent_fd;unsigned cancelled;
@@ -103,7 +103,12 @@ static void device_leave(void *d,struct wl_data_device *dev) {
     if (p->drag_offer) wl_data_offer_destroy(p->drag_offer);
     p->drag_offer=NULL;
 }
-static void device_motion(void *d,struct wl_data_device *dev,uint32_t t,wl_fixed_t x,wl_fixed_t y) { (void)d;(void)dev;(void)t;(void)x;(void)y; }
+static void device_motion(void *d,struct wl_data_device *dev,uint32_t t,wl_fixed_t x,wl_fixed_t y) {
+    struct peer *p=d;
+    (void)dev;(void)t;(void)x;(void)y;
+    assert(p->drag_offer);
+    ++p->drag_motions;
+}
 static void device_drop(void *d,struct wl_data_device *dev) { ++((struct peer *)d)->drag_drops;(void)dev; }
 static void device_selection(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
     struct peer *p=data;(void)device;
@@ -236,8 +241,9 @@ static void test_wayland_inbound(struct peer *a,struct peer *b,struct peer **bot
     dnd_pump_route(40);pump(both,2);
     packet=read_drag_packet(proxy[1],XDND_IN_ROUTE,&fd);
     assert(packet.accepted && !b->drag_offer);
+    const unsigned motions=b->drag_motions;
     assert(xdnd_send(proxy[1],XDND_IN_TYPES,46,owner,XDND_URI,0,0,0,-1));pump(both,2);
-    assert(b->drag_offer && has_offer(b,"text/uri-list"));
+    assert(b->drag_offer && has_offer(b,"text/uri-list") && b->drag_motions==motions+1);
     const uint32_t copy=WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
     wl_data_offer_accept(b->drag_offer,b->drag_serial,"text/uri-list");
     wl_data_offer_set_actions(b->drag_offer,copy,copy);

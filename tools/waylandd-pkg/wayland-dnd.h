@@ -218,6 +218,9 @@ static void dnd_motion(struct wl_resource *surface,uint32_t now,wl_fixed_t x,wl_
         if (version >= WL_DATA_OFFER_SOURCE_ACTIONS_SINCE_VERSION)
             wl_data_offer_send_source_actions(offer,g_dnd.source->actions & DND_ACTIONS);
         wl_data_device_send_enter(device->resource,g_dnd.enter_serial,surface,x,y,offer);
+        // Destinations such as GTK select their widget and accept on motion,
+        // even when the pointer stops at the first position in the surface.
+        wl_data_device_send_motion(device->resource,now,x,y);
         if (version < WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {
             g_dnd.actions = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
             dnd_update_action();
@@ -278,6 +281,8 @@ static void dnd_in_motion(struct brook_surface *target,const BrookWindowState *g
     else g_dnd.last_ms=now;
     if (sample->state!=BROOK_WM_DRAG_RELEASED) return;
     g_dnd.in_released=1;
+    if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source release target_wm=%u accepted=%u\n",
+                               sample->target,!!(g_dnd.in_native && g_dnd.mime && g_dnd.action));
     (void)dnd_in_send(XDND_IN_RELEASE,0,0,0,g_dnd.in_native && g_dnd.mime && g_dnd.action,-1);
     dnd_release_route();
     dnd_in_release_button(now);

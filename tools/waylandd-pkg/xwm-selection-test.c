@@ -243,11 +243,14 @@ static void test_xdnd_inbound(xcb_window_t clipboard_owner) {
     send_xdnd(proxy,source,enter,5u<<24,XDND_URI_TYPE,0,0);
     p=dnd_packet(XDND_IN_TYPES);
     assert(p.generation==id && p.formats==XDND_URI);
-    assert(xdnd_send(clip,XDND_IN_ACCEPT,id,source,0,0,0,1,-1));
+    assert(xdnd_send(clip,XDND_IN_ACCEPT,id,source,0,0,0,0,-1));
+    assert(!wait_x(XCB_CLIENT_MESSAGE,100)); /* Enter and a native refusal aren't Position. */
     send_xdnd(proxy,source,position,0,400u<<16|350u,0,copy);
-    xcb_client_message_event_t e;
-    do e=wait_client_message(status);while (!(e.data.data32[1]&1u));
-    assert(e.window==source && e.data.data32[4]==copy);
+    xcb_client_message_event_t e=wait_client_message(status);
+    assert(e.window==source && !(e.data.data32[1]&1u));
+    assert(xdnd_send(clip,XDND_IN_ACCEPT,id,source,0,0,0,1,-1));
+    e=wait_client_message(status);
+    assert(e.window==source && (e.data.data32[1]&1u) && e.data.data32[4]==copy);
 
     send_xdnd(proxy,source,drop,0,0,0,0);
     char data[CLIP_WIRE_MAX];int fd=-1;

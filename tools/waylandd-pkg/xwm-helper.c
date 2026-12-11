@@ -28,7 +28,7 @@ struct xwm_dnd_in {
     xcb_window_t owner,source,proxy;
     xcb_atom_t types[3];
     uint32_t version,formats;
-    int armed,visible,accept,wants_copy,released,drop_pending,drop_sent;
+    int armed,visible,positioned,accept,wants_copy,released,drop_pending,drop_sent;
 };
 struct xwm_dnd {
     struct xclip transfer;
