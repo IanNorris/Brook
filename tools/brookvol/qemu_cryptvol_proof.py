@@ -51,7 +51,8 @@ env = {k: v for k, v in os.environ.items() if k not in ('WAYLAND_DISPLAY', 'DISP
 
 
 def run(*args, **kw):
-    return subprocess.run([str(x) for x in args], check=True, env=env, **kw)
+    kw.setdefault('env', env)
+    return subprocess.run([str(x) for x in args], check=True, **kw)
 
 
 # ---- Disposable data disk: GPT, one partition, BRKVOL1 with an ext2 payload ----
@@ -67,7 +68,7 @@ payload_dir.mkdir()
 payload = out / 'payload.ext2'
 data_mib = part_mib - 16  # default 16 MiB header area
 run('mkfs.ext2', '-q', '-F', '-b', '4096', '-I', '128', '-m', '0', '-d', payload_dir, payload, f'{data_mib}M')
-fmt = run(a.brkvolctl, 'format', data, '--offset', part_offset, '--size-mib', part_mib, '--argon', '65536,3,1',
+fmt = run(a.brkvolctl, 'format', data, '--offset', part_offset, '--size-mib', data_mib, '--argon', '65536,3,1',
           '--ext2', payload, capture_output=True, text=True,
           env={**env, 'BROOKVOL_PASSPHRASE': PASSPHRASE.decode()})
 (out / 'format.txt').write_text(fmt.stdout)   # includes the disposable recovery key
@@ -118,7 +119,10 @@ shutil.copyfile(FV / 'OVMF_VARS.fd', variables)
 os.chmod(variables, 0o600)
 state = out / 'tpmstate'
 state.mkdir()
-sock = out / 'swtpm.sock'
+# sun_path is limited to 108 bytes: keep the socket in a short private directory.
+import tempfile  # noqa: E402
+sock_dir = Path(tempfile.mkdtemp(prefix='cvp-', dir=os.environ.get('BROOK_SOCK_DIR', '/tmp')))
+sock = sock_dir / 'swtpm.sock'
 
 
 def boot(phase, i, disk):
@@ -195,4 +199,5 @@ for phase, files, rc, patch, count in phases:
 result['lockout_counters'] = [b['lockout_counter'] for b in result['boots']]
 (out / 'verdict.json').write_text(json.dumps(result, indent=2) + '\n')
 data.unlink()
+shutil.rmtree(sock_dir, ignore_errors=True)
 print('LOCKOUT_COUNTERS', result['lockout_counters'])

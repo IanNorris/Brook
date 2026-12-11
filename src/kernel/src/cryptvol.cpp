@@ -23,6 +23,8 @@ extern "C" {
 #define BROOK_CRYPTVOL_ROLE "dev"
 #endif
 
+inline void* operator new(__SIZE_TYPE__, void* storage) noexcept { return storage; }
+
 namespace brook {
 namespace {
 
@@ -119,8 +121,18 @@ public:
         return false;
     }
 };
-KernelTransport g_transport;
-tpm2::Client g_client(g_transport, TpmRandom, nullptr);
+// The kernel runs no global constructors: build the client in place on first use.
+alignas(KernelTransport) unsigned char g_transportStorage[sizeof(KernelTransport)];
+alignas(tpm2::Client) unsigned char g_clientStorage[sizeof(tpm2::Client)];
+tpm2::Client* g_clientPtr;
+tpm2::Client& Tpm() {
+    if (!g_clientPtr) {
+        auto* transport = new (g_transportStorage) KernelTransport();
+        g_clientPtr = new (g_clientStorage) tpm2::Client(*transport, TpmRandom, nullptr);
+    }
+    return *g_clientPtr;
+}
+#define g_client Tpm()
 
 void LogResult(const char* what, const tpm2::Result& r) {
     KPrintf("cryptvol: %s status=%s rc=0x%x cc=0x%x\n", what, tpm2::StatusName(r.status), r.rc, r.command);
@@ -241,12 +253,18 @@ bool Activate(Volume& v, unsigned index) {
     }
     uint8_t key[64];
     const int keyed = brkvol_xts_key(v.vmk, v.header, v.header->epoch, key);
-    const int init = keyed == BRKVOL_OK ? brook_xts_init(&v.xts, key) : -1;
+    const bool keyedOk = keyed == BRKVOL_OK && brook_xts_init(&v.xts, key) == 1; // 1 = initialised
     brook_crypt_wipe(key, sizeof(key));
-    if (init) return false;
+    if (!keyedOk) {
+        KPrintf("cryptvol: volume %u XTS key setup failed\n", index);
+        return false;
+    }
     v.units = brkvol_units(v.header);
     v.bounce = static_cast<uint8_t*>(PageAlloc(Unit));
-    if (!v.bounce) return false;
+    if (!v.bounce) {
+        KPrintf("cryptvol: volume %u bounce allocation failed\n", index);
+        return false;
+    }
     KMutexInit(&v.lock);
     auto& c = v.crypt;
     c.volume = &v;
@@ -256,7 +274,10 @@ bool Activate(Volume& v, unsigned index) {
     c.name[n++] = char('0' + index);
     c.name[n] = 0;
     c.device = {reinterpret_cast<const DeviceOps*>(&g_cryptOps), c.name, DeviceType::Block, &c};
-    if (!DeviceRegister(&c.device)) return false;
+    if (!DeviceRegister(&c.device)) {
+        KPrintf("cryptvol: volume %u device registration failed\n", index);
+        return false;
+    }
     for (uint8_t slot = 1; slot < 16; ++slot) {
         if (!Ext2DriveAvailable(slot) || !Ext2BindDevice(slot, &c.device)) continue;
         if (!VfsMountConfigured("/mnt/crypt", "ext2", slot, 0)) {
