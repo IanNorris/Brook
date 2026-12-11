@@ -129,7 +129,11 @@ int main()
     assert(!lease.CompleteProof(false) && !lease.CompleteProof(true) && !lease.BeginProof());
     assert(lease.RecordChallenge(hello) && lease.BeginProof() && lease.CompleteProof(true));
     assert(!lease.RecordChallenge(hello) && !lease.BeginProof());
-    assert(lease.HoldsUpdate() && lease.ConsumeUpdate() && !lease.ConsumeUpdate());
+    assert(!lease.HoldsUpdate() && !lease.ConsumeUpdate());
+    const uint8_t announced[32]{4}, replaced[32]{5};
+    assert(lease.RecordManifest(announced) && lease.RecordManifest(announced));
+    assert(!lease.RecordManifest(replaced) && !lease.MatchesManifest(replaced));
+    assert(lease.MatchesManifest(announced) && lease.ConsumeUpdate() && !lease.ConsumeUpdate());
     assert(lease.Current(admitted, 7, 11, operatorSuite, false)); // Can report a committed result.
     lease = {};
     assert(!lease.Current(admitted, 7, 11, operatorSuite, false)); // Exit or re-exec removed the owner.
@@ -138,5 +142,5 @@ int main()
     hello.operation = 4;
     assert(lease.Claim(BrookBridgeV3Bulk) && lease.RecordChallenge(hello) &&
            lease.BeginProof() && lease.CompleteProof(true));
-    assert(!lease.HoldsUpdate() && !lease.ConsumeUpdate());
+    assert(!lease.RecordManifest(announced) && !lease.HoldsUpdate() && !lease.ConsumeUpdate());
 }

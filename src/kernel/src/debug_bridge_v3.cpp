@@ -602,6 +602,13 @@ int64_t DellUpdateStage(const Process& proc, uint64_t user)
     BrookDellUpdateStage request{};
     if (!CopyFromUser(&request, user, sizeof(request))) return -14;
     const auto& manifest = request.manifest;
+    uint8_t manifestSha[32];
+    BrookUpdateHash(reinterpret_cast<const uint8_t*>(&manifest), sizeof(manifest), manifestSha);
+    {
+        PolicyLock lock;
+        const auto* record = FindDellReceiver(proc);
+        if (!DellCurrent(record, proc) || !record->lease.MatchesManifest(manifestSha)) return -13;
+    }
     if (request.outcome || request.slot || request.trial_id || request.publisher_status ||
         Nonzero(request.reserved, sizeof(request.reserved)) || !request.kernel || !request.capsule ||
         !ValidateGenericEspManifest({manifest.pair, sizeof(manifest.pair)}, manifest.kernel_bytes,
@@ -655,15 +662,21 @@ int64_t DellReceiverSyscall(const Process& proc, uint64_t operation, uint64_t va
             PolicyLock lock;
             const auto* record = FindDellReceiver(proc);
             if (!DellCurrent(record, proc) || value != record->lease.generation ||
-                !record->lease.HoldsUpdate()) return -13;
+                !record->lease.ProvedUpdate()) return -13;
         }
         if (operation == BROOK_PAIR_RECEIVER_DELL_STAGE)
             return size == sizeof(BrookDellUpdateStage) ? DellUpdateStage(proc, user) : -22;
         BrookDellUpdateManifest manifest{};
         if (size != sizeof(manifest)) return -22;
         if (!CopyFromUser(&manifest, user, sizeof(manifest))) return -14;
-        return install_boot::esp_update::ValidateGenericEspManifest({manifest.pair, sizeof(manifest.pair)},
-            manifest.kernel_bytes, manifest.capsule_bytes) ? 0 : -13;
+        if (!install_boot::esp_update::ValidateGenericEspManifest({manifest.pair, sizeof(manifest.pair)},
+                manifest.kernel_bytes, manifest.capsule_bytes)) return -13;
+        uint8_t sha[32];
+        BrookUpdateHash(reinterpret_cast<const uint8_t*>(&manifest), sizeof(manifest), sha);
+        PolicyLock lock;
+        auto* record = FindDellReceiver(proc);
+        return DellCurrent(record, proc) && value == record->lease.generation &&
+               record->lease.RecordManifest(sha) ? 0 : -13;
     }
     if (operation == BROOK_PAIR_RECEIVER_CLAIM && size == sizeof(BrookPairedReceiverLease)) {
         BrookPairedReceiverLease reply{};

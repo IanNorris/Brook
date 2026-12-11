@@ -68,6 +68,7 @@ struct DellReceiverLease {
     uint64_t generation = 0, beginMs = 0;
     uint8_t protocol = 0, operation = 0, operatorId[32]{}, bootId[16]{}, transactionId[16]{};
     Phase phase = Phase::Empty;
+    uint8_t manifestSha[32]{};
 
     static bool Present(const uint8_t* bytes, size_t count)
     {
@@ -147,9 +148,27 @@ struct DellReceiverLease {
         return verified;
     }
 
-    bool HoldsUpdate() const
+    bool ProvedUpdate() const
     {
         return phase == Phase::Proved && protocol == BrookBridgeV3Update;
+    }
+
+    bool RecordManifest(const uint8_t (&sha)[32])
+    {
+        if (!ProvedUpdate() || !Present(sha, sizeof(sha))) return false;
+        if (Present(manifestSha, sizeof(manifestSha))) return MatchesManifest(sha);
+        __builtin_memcpy(manifestSha, sha, sizeof(manifestSha));
+        return true;
+    }
+
+    bool MatchesManifest(const uint8_t (&sha)[32]) const
+    {
+        return HoldsUpdate() && BrookUpdateEqual(manifestSha, sha, sizeof(sha));
+    }
+
+    bool HoldsUpdate() const
+    {
+        return ProvedUpdate() && Present(manifestSha, sizeof(manifestSha));
     }
 
     bool ConsumeUpdate()
