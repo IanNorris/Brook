@@ -2438,6 +2438,8 @@ static void CompositorHandleMouseWM();
 // Button latch state — set by input queue event processing, consumed by mouse handler
 static volatile bool g_wmBtnLatch        = false;
 static volatile bool g_wmBtnReleaseLatch = false;
+static bool g_wmLastBtnDown = false;
+static bool g_wmPrimaryDown = false;
 
 // GPU DRAW chrome layer: lazily allocate the full-screen chrome buffer (same
 // geometry as the backbuffer). Returns false if unavailable (falls back to
@@ -4441,8 +4443,6 @@ static bool    g_wmResizeLeft    = false;
 static bool    g_wmResizeRight   = false;
 static bool    g_wmResizeTop     = false;
 static bool    g_wmResizeBottom  = false;
-static bool    g_wmLastBtnDown   = false;
-static bool    g_wmPrimaryDown   = false;
 static DesktopTitleClicks g_titleClicks;
 
 static void CompositorReconcilePointerCapture() {
