@@ -141,7 +141,7 @@ UINTN BuildMemoryMap(
         fail(status, u"GetMemoryMap failed");
     }
     if (descriptorSize < sizeof(EFI_MEMORY_DESCRIPTOR) || mapSize > uefiAllocSize ||
-        mapSize % descriptorSize || mapSize / descriptorSize > maxEntries || maxEntries > UINT32_MAX)
+        mapSize % descriptorSize || mapSize / descriptorSize > maxEntries || maxEntries > ~UINT32{0})
         fail(EFI_INVALID_PARAMETER, u"Malformed firmware memory map");
 
     // Convert UEFI descriptors to our format. No allocations here.
