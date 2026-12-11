@@ -1478,6 +1478,8 @@ target_compile_options(test_acpi_tables PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/s
 
 add_host_test(test_boot_volume_key)
 target_compile_options(test_boot_volume_key PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_boot_volume_descriptor)
+target_compile_options(test_boot_volume_descriptor PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 
 add_host_test(test_tpm_wire)
 target_compile_options(test_tpm_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")

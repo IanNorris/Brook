@@ -31,7 +31,7 @@ boot_encryption::Authorization ReadRtxEncryptionAuthorization(
     }
 
     UINTN bytes = 0;
-    const uint8_t* proof = ReadFile(image, bs, path, &bytes, boot_encryption::ProofBytes);
+    const uint8_t* proof = ReadFile(image, bs, path, &bytes, boot_encryption::HandoffProofBytes);
     if (!proof) return {};
     constexpr BootPublicKey key(BROOK_BOOT_ENCRYPTION_KEY);
     const auto result = boot_encryption::Verify(proof, bytes, key.bytes, BROOK_BOOT_ENCRYPTION_MIN_VERSION,

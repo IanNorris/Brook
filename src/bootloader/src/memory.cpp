@@ -1,5 +1,6 @@
 #include "memory.h"
 #include "console.h"
+#include "volume_key_descriptor.h"
 
 namespace brook
 {
@@ -59,30 +60,50 @@ static brook::MemoryType ConvertMemoryType(UINT32 uefiType)
 UINTN BuildMemoryMap(
     EFI_BOOT_SERVICES*        bootServices,
     brook::MemoryDescriptor** outMap,
-    UINT32*                   outCount)
+    UINT32*                   outCount,
+    EFI_PHYSICAL_ADDRESS      volumeKeyPage,
+    bool*                     volumeKeyMarked)
 {
     UINTN  mapSize         = 0;
     UINTN  mapKey          = 0;
     UINTN  descriptorSize  = 0;
     UINT32 descriptorVer   = 0;
+    const auto fail = [&](EFI_STATUS error, const char16_t* message) {
+        WipeVolumeKeyPage(volumeKeyPage);
+        Halt(error, message);
+    };
+    const auto allocate = [&](UINTN bytes) {
+        EFI_PHYSICAL_ADDRESS start = 0;
+        const auto result = bootServices->AllocatePages(AllocateAnyPages, EfiLoaderData,
+                                                         PageCount(bytes), &start);
+        if (result != EFI_SUCCESS || !start) fail(result, u"Cannot allocate memory-map buffer");
+        return start;
+    };
 
     // Query required buffer size (expect EFI_BUFFER_TOO_SMALL)
     EFI_STATUS status = bootServices->GetMemoryMap(&mapSize, nullptr, &mapKey, &descriptorSize, &descriptorVer);
     if (status != EFI_BUFFER_TOO_SMALL && EFI_ERROR(status))
     {
-        Halt(status, u"GetMemoryMap (size query) failed");
+        fail(status, u"GetMemoryMap (size query) failed");
     }
-
     // Allocate both buffers BEFORE the final GetMemoryMap call so the key
     // we return reflects a map state AFTER all our allocations are done.
     // Extra headroom absorbs any descriptors added by our own AllocatePages calls.
-    const UINTN Headroom   = 16;
-    UINTN maxEntries       = (mapSize / descriptorSize) + Headroom;
-    UINTN uefiAllocSize    = maxEntries * descriptorSize;
-    UINTN outAllocSize     = maxEntries * sizeof(brook::MemoryDescriptor);
+    constexpr UINTN Headroom = 16, MaxBytes = ~UINTN{0} - EFI_PAGE_SIZE;
+    UINTN maxEntries = 0, uefiAllocSize = 0, outAllocSize = 0;
+    const auto sizeBuffers = [&] {
+        if (!mapSize || descriptorSize < sizeof(EFI_MEMORY_DESCRIPTOR))
+            fail(EFI_INVALID_PARAMETER, u"Bad memory descriptor size");
+        maxEntries = (mapSize / descriptorSize) + Headroom;
+        if (maxEntries > MaxBytes / descriptorSize || maxEntries > MaxBytes / sizeof(brook::MemoryDescriptor))
+            fail(EFI_INVALID_PARAMETER, u"Firmware memory map is too large");
+        uefiAllocSize = maxEntries * descriptorSize;
+        outAllocSize = maxEntries * sizeof(brook::MemoryDescriptor);
+    };
+    sizeBuffers();
 
-    EFI_PHYSICAL_ADDRESS uefiBufferAddr = AllocatePages(bootServices, EfiLoaderData, uefiAllocSize);
-    EFI_PHYSICAL_ADDRESS outArrayAddr   = AllocatePages(bootServices, EfiLoaderData, outAllocSize);
+    EFI_PHYSICAL_ADDRESS uefiBufferAddr = allocate(uefiAllocSize);
+    EFI_PHYSICAL_ADDRESS outArrayAddr   = allocate(outAllocSize);
 
     EFI_MEMORY_DESCRIPTOR*   uefiBuffer  = (EFI_MEMORY_DESCRIPTOR*)uefiBufferAddr;
     brook::MemoryDescriptor* descriptors = (brook::MemoryDescriptor*)outArrayAddr;
@@ -101,27 +122,27 @@ UINTN BuildMemoryMap(
             FreePages(bootServices, outArrayAddr, outAllocSize);
 
             mapSize = 0;
-            EFI_STATUS sizeStatus = bootServices->GetMemoryMap(&mapSize, nullptr, nullptr, &descriptorSize, nullptr);
+            EFI_STATUS sizeStatus = bootServices->GetMemoryMap(&mapSize, nullptr, &mapKey, &descriptorSize, &descriptorVer);
             if (sizeStatus != EFI_BUFFER_TOO_SMALL && EFI_ERROR(sizeStatus))
             {
-                Halt(sizeStatus, u"GetMemoryMap (re-query) failed");
+                fail(sizeStatus, u"GetMemoryMap (re-query) failed");
             }
+            sizeBuffers();
 
-            maxEntries    = (mapSize / descriptorSize) + Headroom;
-            uefiAllocSize = maxEntries * descriptorSize;
-            outAllocSize  = maxEntries * sizeof(brook::MemoryDescriptor);
-
-            uefiBufferAddr = AllocatePages(bootServices, EfiLoaderData, uefiAllocSize);
-            outArrayAddr   = AllocatePages(bootServices, EfiLoaderData, outAllocSize);
+            uefiBufferAddr = allocate(uefiAllocSize);
+            outArrayAddr   = allocate(outAllocSize);
             uefiBuffer     = (EFI_MEMORY_DESCRIPTOR*)uefiBufferAddr;
             descriptors    = (brook::MemoryDescriptor*)outArrayAddr;
         }
     } while (status == EFI_BUFFER_TOO_SMALL && retries-- > 0);
 
-    if (EFI_ERROR(status))
+    if (status != EFI_SUCCESS)
     {
-        Halt(status, u"GetMemoryMap failed");
+        fail(status, u"GetMemoryMap failed");
     }
+    if (descriptorSize < sizeof(EFI_MEMORY_DESCRIPTOR) || mapSize > uefiAllocSize ||
+        mapSize % descriptorSize || mapSize / descriptorSize > maxEntries || maxEntries > UINT32_MAX)
+        fail(EFI_INVALID_PARAMETER, u"Malformed firmware memory map");
 
     // Convert UEFI descriptors to our format. No allocations here.
     UINTN entryCount = mapSize / descriptorSize;
@@ -137,6 +158,8 @@ UINTN BuildMemoryMap(
 
     *outMap   = descriptors;
     *outCount = (UINT32)entryCount;
+    if (volumeKeyMarked)
+        *volumeKeyMarked = MarkVolumeKeyDescriptor(descriptors, *outCount, UINT32(maxEntries), volumeKeyPage);
 
     // mapKey is valid: all allocations completed before the GetMemoryMap call that produced it.
     return mapKey;

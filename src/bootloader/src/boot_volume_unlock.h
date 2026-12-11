@@ -47,4 +47,8 @@ private:
 BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system,
     const boot_encryption::Authorization& authority, BootUnlockedVolume& output);
 
+// The caller supplies an owned, aligned, full page and advertises it only
+// after final memory-map qualification.
+bool WriteBootVolumeKeyRecord(uint8_t* page, const BootUnlockedVolume& volume);
+
 } // namespace brook::bootloader

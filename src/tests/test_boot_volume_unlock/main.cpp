@@ -7,6 +7,8 @@
 #include "boot_volume_console.h"
 #include "boot_volume_unlock.h"
 #include "recovery_firmware_discovery.h"
+#include "volume_key_descriptor.h"
+#include "../../kernel/src/boot_volume_key.h"
 #include "../test_boot_encryption_measurement/fixture.h"
 #include "../../third_party/monocypher/monocypher-ed25519.h"
 
@@ -185,18 +187,20 @@ struct Fixture {
     static void Rng(void*, uint8_t* out, size_t bytes) { std::memset(out, 0x42, bytes); }
 };
 
-brook::boot_encryption::Authorization Authority()
+brook::boot_encryption::Authorization Authority(bool legacy = false)
 {
     uint8_t seed[32]{1}, secret[64], pub[32];
-    uint8_t kernel[32]{1}, initrd[32]{2}, proof[152]{};
+    uint8_t kernel[32]{1}, initrd[32]{2}, proof[156]{};
     crypto_ed25519_key_pair(secret, pub, seed);
-    std::memcpy(proof, "BROOK-ENC-BOOT1", 16);
+    std::memcpy(proof, legacy ? "BROOK-ENC-BOOT1" : "BROOK-ENC-BOOT2", 16);
     BrookUpdatePut32(proof + 16, 1);
     BrookUpdatePut32(proof + 20, 5);
-    std::memcpy(proof + 24, kernel, 32);
-    std::memcpy(proof + 56, initrd, 32);
-    crypto_ed25519_sign(proof + 88, secret, proof, 88);
-    return brook::boot_encryption::Verify(proof, sizeof(proof), pub, 5, kernel, initrd);
+    const auto shift = legacy ? 0 : 4;
+    if (!legacy) BrookUpdatePut32(proof + 24, 1);
+    std::memcpy(proof + 24 + shift, kernel, 32);
+    std::memcpy(proof + 56 + shift, initrd, 32);
+    crypto_ed25519_sign(proof + 88 + shift, secret, proof, 88 + shift);
+    return brook::boot_encryption::Verify(proof, 152 + shift, pub, 5, kernel, initrd);
 }
 } // namespace
 
@@ -229,6 +233,14 @@ int main()
     {
         Fixture f;
         BootUnlockedVolume volume;
+        const auto legacy = Authority(true);
+        assert(legacy.Authorized() && !legacy.AllowsVolumeKeyHandoff());
+        assert(UnlockRtxBootVolume(nullptr, &f.system, legacy, volume).status == BootVolumeStatus::Unqualified);
+        assert(!f.allocated && !f.tpm.located && !f.timers && !volume.Key());
+    }
+    {
+        Fixture f;
+        BootUnlockedVolume volume;
         f.TypeRecovery(true);
         f.TypeRecovery(false);
         const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
@@ -238,6 +250,29 @@ int main()
         assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.timers == 2);
         assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
         assert(volume.Identity().partition == 2 && volume.Identity().first == DataFirst);
+        alignas(brook::BootVolumeKeyRecord) uint8_t page[brook::BootVolumeKeyPageBytes];
+        assert(WriteBootVolumeKeyRecord(page, volume));
+        constexpr uint64_t physical = 0x601000;
+        brook::MemoryDescriptor map[3]{{physical - 4096, 3, brook::MemoryType::BootData, 0}};
+        brook::BootProtocol boot{};
+        boot.memoryMapCount = 1;
+        assert(MarkVolumeKeyDescriptor(map, boot.memoryMapCount, 3, physical));
+        boot.memoryMap = map;
+        boot.magic = brook::BootProtocolMagic;
+        boot.version = brook::BootProtocolVersion;
+        boot.extensions = brook::BootExtensionTimingMagic;
+        boot.timing.flags = brook::BootTimingVolumeKey;
+        boot.volumeKey = {physical, brook::BootVolumeKeyPageBytes, 0};
+        brook::BootVolumeKeyInbox inbox;
+        assert(inbox.Capture(&boot, true, [&](uint64_t address) {
+            assert(address == physical);
+            return page;
+        }) == brook::BootVolumeKeyCapture::Pending);
+        for (const auto byte : page) assert(!byte);
+        const brook::BootVolumeKeyIdentity identity{2, DataFirst, DataSectors, {0x11}, {0x22}, {0x33}};
+        uint8_t captured[32]{};
+        assert(inbox.Take(identity, captured) && std::memcmp(captured, Vmk, sizeof(Vmk)) == 0);
+        assert(!inbox.Take(identity, captured));
         volume.Clear();
         assert(!volume.Key());
         assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::AlreadyAttempted);
@@ -250,6 +285,9 @@ int main()
         BootUnlockedVolume volume;
         const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
         assert(result.status == BootVolumeStatus::CapFailed && result.humanAuthenticated && !volume.Key());
+        alignas(brook::BootVolumeKeyRecord) uint8_t page[brook::BootVolumeKeyPageBytes];
+        assert(!WriteBootVolumeKeyRecord(page, volume));
+        for (const auto byte : page) assert(!byte);
         assert(f.tpm.extended == 2);
     }
     {

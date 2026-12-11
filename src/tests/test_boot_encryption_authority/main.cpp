@@ -47,6 +47,7 @@ int main()
     MakeProof(proof, release, 1, 5, kernelSha, initrdSha);
     const auto authorized = check();
     assert(authorized.Authorized() && authorized.SecurityVersion() == 5);
+    assert(!authorized.AllowsVolumeKeyHandoff());
     assert(authorized.Role() == 1 && authorized.MinimumVersion() == 5);
     assert(std::memcmp(authorized.Signer(), release.pub, sizeof(release.pub)) == 0);
     assert(!check(0).Authorized());
@@ -73,4 +74,23 @@ int main()
     assert(!locked.Authorized() && locked.Role() == 0 && locked.MinimumVersion() == 0);
     const uint8_t zeroSigner[32]{};
     assert(std::memcmp(locked.Signer(), zeroSigner, sizeof(zeroSigner)) == 0);
+
+    uint8_t v2[156]{};
+    std::memcpy(v2, "BROOK-ENC-BOOT2", 16);
+    BrookUpdatePut32(v2 + 16, 1);
+    BrookUpdatePut32(v2 + 20, 5);
+    BrookUpdatePut32(v2 + 24, 1);
+    std::memcpy(v2 + 28, kernelSha, 32);
+    std::memcpy(v2 + 60, initrdSha, 32);
+    crypto_ed25519_sign(v2 + 92, release.secret, v2, 92);
+    assert(Verify(v2, sizeof(v2), release.pub, 5, kernelSha, initrdSha).AllowsVolumeKeyHandoff());
+    assert(!Verify(v2, sizeof(v2), release.pub, 5, otherKernelSha, initrdSha).Authorized());
+    assert(!Verify(v2, sizeof(v2), release.pub, 5, kernelSha, otherInitrdSha).Authorized());
+    BrookUpdatePut32(v2 + 24, 3);
+    crypto_ed25519_sign(v2 + 92, release.secret, v2, 92);
+    assert(!Verify(v2, sizeof(v2), release.pub, 5, kernelSha, initrdSha).Authorized());
+    BrookUpdatePut32(v2 + 24, 0);
+    crypto_ed25519_sign(v2 + 92, release.secret, v2, 92);
+    const auto v2Locked = Verify(v2, sizeof(v2), release.pub, 5, kernelSha, initrdSha);
+    assert(v2Locked.Authorized() && !v2Locked.AllowsVolumeKeyHandoff());
 }

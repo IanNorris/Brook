@@ -238,13 +238,37 @@ void BootUnlockedVolume::Clear()
 
 BootUnlockedVolume::~BootUnlockedVolume() { Clear(); }
 
+bool WriteBootVolumeKeyRecord(uint8_t* page, const BootUnlockedVolume& volume)
+{
+    if (!page || reinterpret_cast<uintptr_t>(page) % alignof(BootVolumeKeyRecord)) return false;
+    brook_crypt_wipe(page, BootVolumeKeyPageBytes);
+    const auto* key = volume.Key();
+    if (!key || StrictAllZero(key, 32)) return false;
+
+    auto& record = *reinterpret_cast<BootVolumeKeyRecord*>(page);
+    const auto& id = volume.Identity();
+    record.magic = BootVolumeKeyMagic;
+    record.version = BootVolumeKeyVersion;
+    record.bytes = sizeof(record);
+    record.partitionNumber = id.partition;
+    record.firstLba = id.first;
+    record.sectors = id.sectors;
+    for (unsigned i = 0; i < 16; ++i) {
+        record.diskGuid[i] = id.diskGuid[i];
+        record.partitionGuid[i] = id.dataGuid[i];
+        record.volumeUuid[i] = id.uuid[i];
+    }
+    for (unsigned i = 0; i < sizeof(record.vmk); ++i) record.vmk[i] = key[i];
+    return true;
+}
+
 BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system,
     const boot_encryption::Authorization& authority, BootUnlockedVolume& output)
 {
     output.Clear();
     if (output.attempted) return {BootVolumeStatus::AlreadyAttempted};
     output.attempted = true;
-    if (!authority.Authorized() || !system || !system->BootServices)
+    if (!authority.AllowsVolumeKeyHandoff() || !system || !system->BootServices)
         return {BootVolumeStatus::Unqualified};
 
     auto* bs = system->BootServices;

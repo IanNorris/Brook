@@ -13,6 +13,12 @@
 #if defined(BROOK_BOOT_ENCRYPTION_KEY)
 #include "boot_encryption.h"
 #endif
+#if defined(BROOK_BOOT_ENCRYPTION_VOLUME_V1)
+#include "boot_volume_console.h"
+#include "boot_volume_unlock.h"
+#include "update/stick_slots.h"
+#endif
+#include "volume_key_descriptor.h"
 #include "fs.h"
 #include "update_slots.h"
 #include "stick_sets.h"
@@ -43,6 +49,51 @@ static inline uint64_t ReadTsc()
     __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
     return (static_cast<uint64_t>(hi) << 32) | lo;
 }
+
+#if defined(BROOK_BOOT_ENCRYPTION_VOLUME_V1)
+static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE* system,
+    const brook::boot_encryption::Authorization& authorization, uint64_t kernel, UINTN kernelPages,
+    uint64_t initrd, UINTN initrdBytes, const brook::Framebuffer& framebuffer)
+{
+    using namespace brook;
+    using namespace brook::bootloader;
+    if (!authorization.AllowsVolumeKeyHandoff()) return 0;
+    auto* bs = system->BootServices;
+    EFI_PHYSICAL_ADDRESS page = BootVolumeKeyLimit - 1;
+    if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, 1, &page) != EFI_SUCCESS) return 0;
+    const auto disjoint = [page](uint64_t base, uint64_t size) {
+        return !size || (size <= ~uint64_t{0} - base &&
+                         (base >= page + BootVolumeKeyPageBytes || base + size <= page));
+    };
+    if (!ValidVolumeKeyPage(page) || kernelPages > ~uint64_t{0} / BootVolumeKeyPageBytes ||
+        !disjoint(kernel, kernelPages * BootVolumeKeyPageBytes) || !disjoint(initrd, initrdBytes) ||
+        !disjoint(framebuffer.physicalBase, uint64_t(framebuffer.stride) * framebuffer.height)) {
+        bs->FreePages(page, 1);
+        return 0;
+    }
+    WipeVolumeKeyPage(page);
+    BootUnlockedVolume volume;
+    const auto result = UnlockRtxBootVolume(image, system, authorization, volume);
+    if (!WriteBootVolumeKeyRecord(reinterpret_cast<uint8_t*>(page), volume)) {
+        if (result.status == BootVolumeStatus::ResealFailed) {
+            using Step = tpm2::ResealStep;
+            const bool uncertain = result.reseal == Step::OtherCopyWrite || result.reseal == Step::OtherCopyFlush ||
+                result.reseal == Step::SelectedCopyWrite || result.reseal == Step::SelectedCopyFlush;
+            BootVolumeMessage(system, uncertain ? u"Volume locked: TPM slot write or flush was uncertain.\r\n"
+                                                : u"Volume locked: TPM slot refresh failed.\r\n");
+        } else if (result.status == BootVolumeStatus::CapFailed) {
+            BootVolumeMessage(system, u"Volume locked: TPM cap could not be confirmed.\r\n");
+        } else {
+            ConsolePrintLine(u"Brook boot encryption: volume locked");
+        }
+        bs->FreePages(page, 1);
+        return 0;
+    }
+
+    volume.Clear();
+    return page;
+}
+#endif
 
 // Decimal seconds with up to two fractional digits, e.g. "0.5", "2", "1.25".
 static void PrintSeconds(uint32_t ms)
@@ -268,8 +319,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         Halt(EFI_NOT_FOUND, u"Kernel not found");
     }
 #if defined(BROOK_BOOT_ENCRYPTION_KEY)
-    // This authorizes the selected pair only. No TPM access or key handoff is
-    // possible here. Recovery and configured-file fallback always stay locked.
+    // Recovery and configured-file fallback never acquire an authorization.
     const auto encryption = stickSet && !recoveryRequested
         ? ReadRtxEncryptionAuthorization(imageHandle, systemTable->BootServices, bootStick, selectedCatalog)
         : brook::boot_encryption::Authorization{};
@@ -328,6 +378,17 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     PageTableAllocation pageTableAlloc = AllocatePageTables(systemTable->BootServices, kernelPhysPages);
     splash(5);
 
+    EFI_PHYSICAL_ADDRESS volumeKeyPage = 0;
+    bool volumeKeyMarked = false;
+#if defined(BROOK_BOOT_ENCRYPTION_VOLUME_V1)
+    const bool volumeKeyPrimary = selectedCatalog.id ? catalogActive
+        : (bootStick.set & ~BROOK_STICK_MANAGED) == BROOK_STICK_ROOT;
+    if (volumeKeyPrimary) {
+        volumeKeyPage = PrepareVolumeKey(imageHandle, systemTable, encryption,
+            kernelPhysBase, kernelPhysPages, reinterpret_cast<uint64_t>(initrdData), initrdFileSize, framebuffer);
+    }
+#endif
+
     // Remember the physical entrypoint before leaving firmware. It is only
     // handed off if the final memory map identifies it as runtime code.
     const UINT64 efiResetSystem = systemTable->RuntimeServices
@@ -336,7 +397,8 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     // --- Memory map (must be last thing before ExitBootServices) ---
     brook::MemoryDescriptor* memoryMap = nullptr;
     UINT32 memoryMapCount              = 0;
-    UINTN mapKey = BuildMemoryMap(systemTable->BootServices, &memoryMap, &memoryMapCount);
+    UINTN mapKey = BuildMemoryMap(systemTable->BootServices, &memoryMap, &memoryMapCount,
+                                  volumeKeyPage, &volumeKeyMarked);
     ConsolePrintLine(u"Memory map built");
 
     ConsolePrintLine(u"Brook UEFI: leaving firmware and entering kernel");
@@ -346,12 +408,18 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     EFI_STATUS status = systemTable->BootServices->ExitBootServices(imageHandle, mapKey);
     if (EFI_ERROR(status))
     {
-        mapKey = BuildMemoryMap(systemTable->BootServices, &memoryMap, &memoryMapCount);
+        mapKey = BuildMemoryMap(systemTable->BootServices, &memoryMap, &memoryMapCount,
+                                volumeKeyPage, &volumeKeyMarked);
         status = systemTable->BootServices->ExitBootServices(imageHandle, mapKey);
         if (EFI_ERROR(status))
         {
+            WipeVolumeKeyPage(volumeKeyPage);
             Halt(status, u"ExitBootServices failed");
         }
+    }
+    if (volumeKeyPage && (!volumeKeyMarked || status != EFI_SUCCESS)) {
+        WipeVolumeKeyPage(volumeKeyPage);
+        volumeKeyMarked = false;
     }
 
     // No UEFI calls after ExitBootServices; capture the actual firmware page
@@ -399,6 +467,10 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     if (selectedCatalog.id) {
         timing.flags |= brook::BootTimingCatalog;
         bootProtocol.bootCatalog = selectedCatalog;
+    }
+    if (volumeKeyMarked) {
+        timing.flags |= brook::BootTimingVolumeKey;
+        bootProtocol.volumeKey = {volumeKeyPage, brook::BootVolumeKeyPageBytes, 0};
     }
     timing.kernelJumpTsc = ReadTsc();
     bootProtocol.timing = timing;

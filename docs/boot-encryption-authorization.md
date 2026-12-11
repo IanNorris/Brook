@@ -1,10 +1,9 @@
 # RTX boot encryption authorization
 
-The EFI loader can authorize a selected RTX kernel and INITRD for the future
-encrypted-volume unlock path. The result stays inside the loader. In this
-revision the loader leaves the volume locked after either result and continues
-ordinary boot selection, including a fallback to PREV. Authorization alone
-confers no permission to access a disk or hand a key to the kernel.
+The EFI loader can authorize a selected RTX kernel and INITRD for the
+encrypted-volume unlock path. The loader continues ordinary boot selection
+when authorization fails, including a fallback to PREV. Authorization
+alone confers no permission to access a disk or hand a key to the kernel.
 The successful result carries the compiled signer, role, minimum security
 version and admitted pair version for a later measurement step.
 
@@ -20,7 +19,7 @@ The signing authority must assign a security version before signing the proof.
 Increasing the minimum version requires replacing the trusted loader. The floor
 assumes that firmware boots a trusted loader with the intended configuration.
 
-## Proof format
+## Version 1 proof format
 
 The exact 152-byte `ENCBOOT.BIN` file holds the following values.
 
@@ -43,7 +42,31 @@ inside `PREV` or `PREV2` for the corresponding legacy slot, or in the
 `SETS/<id>` directory for a catalog entry. Only the chosen slot's proof is
 considered. Recovery, configured-file fallback, and Dell pair selection leave
 the volume locked. A missing, malformed or mismatched proof also leaves the
-volume locked. A debug-text boot prints the result.
+volume locked. A debug-text boot prints the result. Version 1 authorizes
+the pair for inspection and always leaves the volume locked.
+
+## Version 2 proof format
+
+Version 2 uses the domain `BROOK-ENC-BOOT2`, followed by the same role and
+security version fields, then an extra little-endian uint32 at byte 24.
+The only defined bit is bit 0, which authorizes the kernel's
+`BootVolumeKeyRef` version 1 contract. The kernel and INITRD digests begin
+at bytes 28 and 60. The signature covers the first 92 bytes, and the complete
+proof is 156 bytes. An unknown bit makes the proof invalid.
+
+`scripts/boot_encryption_signing_bytes.py KERNEL INITRD VERSION OUTPUT`
+prepares the unsigned 92-byte prefix. Supply the exact stored raw kernel ELF
+and raw INITRD. It derives the bit from the linked kernel's structured
+`.brook_capabilities` section. Only a build with the real encrypted-volume
+consumer advertises `brkvol-key-handoff:1`. The disposable kernel test mode
+and guarded recovery kernels leave it absent. Enable `volume-encryption` in
+the production kernel's boot feature settings and leave the kernel's
+disposable `tpm-seal` path disabled. The owner signs the prefix and appends the 64-byte detached
+Ed25519 signature. The helper never handles a key.
+
+The loader considers version 2 for key delivery on a verified RTX root set
+or active RTX catalog entry. PREV, PREV2, catalog fallback, F5 recovery,
+Dell slots and the configured-file fallback boot with encrypted storage locked.
 
 Before automated rollout, the updater must publish and verify the proof with
 its selected pair, preserving it when a slot moves. Before an authorized pair
@@ -75,9 +98,8 @@ events require an exact `EFI_SUCCESS` result. A warning or error permanently
 closes the attempt because the firmware may already have changed the PCR.
 Only a confirmed cap allows the caller to publish a key handoff.
 
-The primitive is compiled into the encryption-enabled EFI build inputs.
-Ordinary loader execution leaves it uncalled until the EFI unlock caller
-and kernel handoff are integrated.
+The normal loader calls the primitive through the volume provider only for
+an eligible version 2 pair with a configured volume identity.
 
 ## Bound volume and EFI credential provider
 
@@ -113,5 +135,8 @@ An uncertain write or flush suppresses the key result. Credentials, temporary
 keys, and TPM buffers are cleared when the operation finishes.
 
 The provider yields a private key result only after the cap is confirmed and
-the selected medium still matches. The normal boot path does not call this
-provider or publish a handoff in this revision.
+the selected medium still matches. The loader places that key in a dedicated
+zero-padded page below 4 GiB. It advertises the reference only after the final
+firmware memory map proves that this page has an exact, separate Reserved
+descriptor. It repeats that check if ExitBootServices needs a new map and
+scrubs the key on any rejected handoff.
