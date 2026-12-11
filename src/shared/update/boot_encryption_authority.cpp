@@ -17,7 +17,10 @@ Authorization Verify(const uint8_t* proof, BrookUpdateSize size, const uint8_t (
         !BrookUpdateEqual(proof + InitrdOffset, initrdSha, sizeof(initrdSha)) ||
         crypto_ed25519_check_strict(proof + SignatureOffset, key, proof, SignatureOffset) != 0)
         return {};
-    Authorization authorized{version, minimumVersion, RtxNormalRole};
+    Authorization authorized;
+    authorized.securityVersion = version;
+    authorized.minimumVersion = minimumVersion;
+    authorized.role = RtxNormalRole;
     for (unsigned i = 0; i < sizeof(key); ++i) authorized.signer[i] = key[i];
     return authorized;
 }

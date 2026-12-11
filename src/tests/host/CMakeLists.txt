@@ -1493,6 +1493,15 @@ add_library(brook_crypt_host STATIC ${BROOK_CRYPT_SOURCES})
 target_compile_options(brook_crypt_host PRIVATE -Wall -Wextra -Werror -O2)
 add_host_test(test_boot_encryption_authority "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp")
 target_link_libraries(test_boot_encryption_authority PRIVATE brook_crypt_host)
+add_host_test(test_boot_encryption_measurement "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_encryption_measurement.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_tcg2.c"
+    "${BROOK_ROOT}/src/tests/test_boot_encryption_measurement/fixture.c")
+target_include_directories(test_boot_encryption_measurement PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
+    "${BROOK_ROOT}/src/bootloader/src")
+target_compile_options(test_boot_encryption_measurement PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+target_link_libraries(test_boot_encryption_measurement PRIVATE brook_crypt_host)
 add_host_test(test_brkvol)
 target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
 target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")

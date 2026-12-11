@@ -1,0 +1,57 @@
+#include "boot_tcg2.h"
+// These EDK2 headers contain C field names reserved as C++ keywords.
+#include <Protocol/Tcg2Protocol.h>
+#include "crypt/crypt_prims.h"
+
+enum { PcrIndex = 12, InitialProgramLoad = 0x0000000d /* EV_IPL */ };
+
+int BootTcg2Sha256Active(EFI_TCG2_PROTOCOL* tpm)
+{
+    UINT32 active = 0;
+    return tpm->GetActivePcrBanks(tpm, &active) == EFI_SUCCESS &&
+           (active & EFI_TCG2_BOOT_HASH_ALG_SHA256);
+}
+
+EFI_TCG2_PROTOCOL* BootTcg2Find(EFI_BOOT_SERVICES* bs)
+{
+    EFI_GUID guid = EFI_TCG2_PROTOCOL_GUID;
+    void* protocol = NULL;
+    if (!bs || !bs->LocateProtocol || bs->LocateProtocol(&guid, NULL, &protocol) != EFI_SUCCESS || !protocol)
+        return NULL;
+    EFI_TCG2_PROTOCOL* tpm = protocol;
+    if (!tpm->GetCapability || !tpm->GetActivePcrBanks || !tpm->HashLogExtendEvent)
+        return NULL;
+
+    EFI_TCG2_BOOT_SERVICE_CAPABILITY cap = {0};
+    cap.Size = sizeof(cap);
+    const UINTN activeBanksEnd = __builtin_offsetof(EFI_TCG2_BOOT_SERVICE_CAPABILITY, ActivePcrBanks) +
+                                sizeof(cap.ActivePcrBanks);
+    if (tpm->GetCapability(tpm, &cap) != EFI_SUCCESS || cap.Size < activeBanksEnd ||
+        cap.StructureVersion.Major != 1 || cap.ProtocolVersion.Major != 1 || !cap.TPMPresentFlag ||
+        !(cap.HashAlgorithmBitmap & EFI_TCG2_BOOT_HASH_ALG_SHA256) ||
+        !(cap.ActivePcrBanks & EFI_TCG2_BOOT_HASH_ALG_SHA256) ||
+        !(cap.SupportedEventLogs & EFI_TCG2_EVENT_LOG_FORMAT_TCG_2) || !BootTcg2Sha256Active(tpm))
+        return NULL;
+    return tpm;
+}
+
+int BootTcg2ExtendPcr12(EFI_TCG2_PROTOCOL* tpm, const UINT8* payload, UINTN bytes)
+{
+    struct {
+        EFI_TCG2_EVENT event;
+        UINT8 tail[BROOK_SHA384_BYTES - 1];
+    } packet = {0};
+    const UINTN prefix = __builtin_offsetof(EFI_TCG2_EVENT, Event);
+    if (!bytes || bytes > sizeof(packet) - prefix)
+        return 0;
+    EFI_TCG2_EVENT* event = &packet.event;
+    event->Size = (UINT32)(prefix + bytes);
+    event->Header.HeaderSize = sizeof(event->Header);
+    event->Header.HeaderVersion = EFI_TCG2_EVENT_HEADER_VERSION;
+    event->Header.PCRIndex = PcrIndex;
+    event->Header.EventType = InitialProgramLoad;
+    UINT8* log = (UINT8*)&packet + prefix;
+    for (UINTN i = 0; i < bytes; ++i) log[i] = payload[i];
+    // EFI_VOLUME_FULL can mean the PCR changed while the event was discarded.
+    return tpm->HashLogExtendEvent(tpm, 0, (EFI_PHYSICAL_ADDRESS)payload, bytes, event) == EFI_SUCCESS;
+}

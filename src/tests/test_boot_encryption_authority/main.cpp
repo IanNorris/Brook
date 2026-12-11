@@ -46,9 +46,9 @@ int main()
 
     MakeProof(proof, release, 1, 5, kernelSha, initrdSha);
     const auto authorized = check();
-    assert(authorized.Authorized() && authorized.securityVersion == 5);
-    assert(authorized.role == 1 && authorized.minimumVersion == 5);
-    assert(std::memcmp(authorized.signer, release.pub, sizeof(release.pub)) == 0);
+    assert(authorized.Authorized() && authorized.SecurityVersion() == 5);
+    assert(authorized.Role() == 1 && authorized.MinimumVersion() == 5);
+    assert(std::memcmp(authorized.Signer(), release.pub, sizeof(release.pub)) == 0);
     assert(!check(0).Authorized());
     assert(!check(proofBytes - 1).Authorized());
     assert(!check(proofBytes + 1).Authorized());
@@ -61,7 +61,7 @@ int main()
     assert(!check().Authorized());
 
     MakeProof(proof, release, 1, 6, kernelSha, initrdSha);
-    assert(check().Authorized() && check().securityVersion == 6);
+    assert(check().Authorized() && check().SecurityVersion() == 6);
     proof[0] ^= 1;
     assert(!check().Authorized());
     MakeProof(proof, release, 1, 4, kernelSha, initrdSha);
@@ -70,7 +70,7 @@ int main()
     assert(!check().Authorized());
     MakeProof(proof, foreign, 1, 5, kernelSha, initrdSha);
     const auto locked = check();
-    assert(!locked.Authorized() && locked.role == 0 && locked.minimumVersion == 0);
+    assert(!locked.Authorized() && locked.Role() == 0 && locked.MinimumVersion() == 0);
     const uint8_t zeroSigner[32]{};
-    assert(std::memcmp(locked.signer, zeroSigner, sizeof(zeroSigner)) == 0);
+    assert(std::memcmp(locked.Signer(), zeroSigner, sizeof(zeroSigner)) == 0);
 }

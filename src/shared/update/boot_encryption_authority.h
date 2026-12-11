@@ -13,12 +13,22 @@ inline constexpr unsigned InitrdOffset = KernelOffset + 32;
 inline constexpr unsigned SignatureOffset = InitrdOffset + 32;
 inline constexpr unsigned ProofBytes = SignatureOffset + 64;
 
-struct Authorization {
+class Authorization {
+public:
+    bool Authorized() const { return securityVersion != 0; }
+    uint32_t SecurityVersion() const { return securityVersion; }
+    uint32_t MinimumVersion() const { return minimumVersion; }
+    uint32_t Role() const { return role; }
+    const uint8_t (&Signer() const)[32] { return signer; }
+
+private:
     uint32_t securityVersion = 0;
     uint32_t minimumVersion = 0;
     uint32_t role = 0;
     uint8_t signer[32]{};
-    bool Authorized() const { return securityVersion != 0; }
+
+    friend Authorization Verify(const uint8_t*, BrookUpdateSize, const uint8_t (&)[32],
+                                uint32_t, const uint8_t (&)[32], const uint8_t (&)[32]);
 };
 
 // The digests are for the selected files as stored, before any expansion.

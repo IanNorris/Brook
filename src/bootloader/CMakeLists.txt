@@ -62,7 +62,15 @@ if(NOT BROOK_BOOT_ENCRYPTION_KEY STREQUAL "" OR NOT BROOK_BOOT_ENCRYPTION_MIN_VE
         message(FATAL_ERROR "Boot encryption requires a security version floor of 1 through 4294967295")
     endif()
     set(BOOT_ENCRYPTION_VERIFIER "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp")
-    target_sources(bootloader PRIVATE src/boot_encryption.cpp "${BOOT_ENCRYPTION_VERIFIER}")
+    set(BOOT_ENCRYPTION_CRYPT
+        "${BROOK_ROOT}/src/shared/crypt/crypt_prims.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_enc.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c")
+    set(BOOT_ENCRYPTION_SOURCES src/boot_encryption.cpp src/boot_encryption_measurement.cpp src/boot_tcg2.c
+        "${BOOT_ENCRYPTION_VERIFIER}")
+    target_sources(bootloader PRIVATE ${BOOT_ENCRYPTION_SOURCES} ${BOOT_ENCRYPTION_CRYPT})
     add_compile_definitions(BROOK_BOOT_ENCRYPTION_KEY="${BROOK_BOOT_ENCRYPTION_KEY}"
         BROOK_BOOT_ENCRYPTION_MIN_VERSION=${BROOK_BOOT_ENCRYPTION_MIN_VERSION}u)
 endif()
@@ -75,10 +83,10 @@ if(BROOK_BOOT_COMPRESSION_KEY OR BROOK_BOOT_ENCRYPTION_KEY)
     if(DEFINED ENV{BROOK_CLANG_RESOURCE_DIR})
         set(BOOT_CRYPTO_RESOURCE "-resource-dir=$ENV{BROOK_CLANG_RESOURCE_DIR}")
         list(APPEND BOOT_CRYPTO_OPTIONS "${BOOT_CRYPTO_RESOURCE}")
-        set_property(SOURCE src/boot_payload.cpp ${BOOT_ENCRYPTION_VERIFIER} APPEND PROPERTY
+        set_property(SOURCE src/boot_payload.cpp ${BOOT_ENCRYPTION_SOURCES} APPEND PROPERTY
             COMPILE_OPTIONS "${BOOT_CRYPTO_RESOURCE}")
     endif()
-    set_source_files_properties("${CRYPTO}/monocypher.c" "${CRYPTO}/monocypher-ed25519.c"
+    set_source_files_properties("${CRYPTO}/monocypher.c" "${CRYPTO}/monocypher-ed25519.c" ${BOOT_ENCRYPTION_CRYPT}
         PROPERTIES COMPILE_OPTIONS "${BOOT_CRYPTO_OPTIONS}")
 endif()
 
