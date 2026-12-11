@@ -198,7 +198,7 @@ Result Client::PcrRead(uint32_t mask, uint8_t (*values)[DigestBytes]) {
         got &= 0xffffff;
         const uint32_t count = out.U32();
         if (!out.ok || (got & ~remaining) || count != PopCount(got) || !got) return Fail(Status::Malformed, cc::PcrRead);
-        for (uint32_t pcr = 0, k = 0; pcr < 24; ++pcr) {
+        for (uint32_t pcr = 0; pcr < 24; ++pcr) {
             if (!(got & (1u << pcr))) continue;
             uint16_t n = 0;
             const uint8_t* d = out.Sized(n);
@@ -206,7 +206,6 @@ Result Client::PcrRead(uint32_t mask, uint8_t (*values)[DigestBytes]) {
             // Index in ascending order of the full mask.
             const uint32_t index = PopCount(mask & ((1u << pcr) - 1));
             Copy(scratch[index], d, DigestBytes);
-            ++k;
         }
         if (!out.Done()) return Fail(Status::Malformed, cc::PcrRead);
         remaining &= ~got;

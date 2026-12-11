@@ -8,6 +8,7 @@
 #include "rtc.h"
 #include "scheduler.h"
 #include "tpm.h"
+#include "cryptvol.h"
 #include "tpm_shutdown_log.h"
 #include "tsc_clock.h"
 #endif
@@ -162,6 +163,9 @@ extern "C" void PlatformPowerExtendResetWatchdog(uint32_t ms){
 namespace {
 #if !defined(BROOK_HOST_TEST)
 void RunOrderlyTpm(bool record) {
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    CryptVolWipeKeys();
+#endif
     if(!orderlyTpmEnabled) {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=disabled\n");
         return;

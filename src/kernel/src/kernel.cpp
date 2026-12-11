@@ -122,6 +122,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "boot_timing_runtime.h"
 #include "string.h"
 #include "stall_watch.h"
+#include "cryptvol.h"
 
 // All kernel initialization and runtime — called by KernelMain after stack switch.
 __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootProtocol);
@@ -1070,6 +1071,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     brook::Device* pd = brook::DeviceFind(pname);
                     if (!pd) continue;
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+                    if (brook::CryptVolClaimPartition(pd)) continue; // BRKVOL1: never probe ciphertext
+#endif
                     char label[24] = "virtio-gpt: ";
                     for (uint32_t j = 0; pname[j] && j < 10; ++j) label[12 + j] = pname[j];
                     ProbeAndMountDevice(label, pd, nextPdrv++);
@@ -1084,6 +1088,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             }
         }
     }
+#endif
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // PCR 12 authority, TPM-only unlock, then the PCR 12 cap (design 5.4).
+    brook::CryptVolBoot();
 #endif
 
     // ---- Module loader ----

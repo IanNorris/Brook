@@ -52,6 +52,13 @@ TpmInfo TpmReadInfo();
 void TpmLogInfo(const char* reason);
 TpmShutdownResult TpmShutdownClear();
 TpmTransport TpmDiscoveredTransport();
+#if defined(BROOK_VOLUME_ENCRYPTION)
+// Seal path (BRKVOL1 TPM slots). TpmSealArm is called once, only when the
+// `tpm-seal` boot flag is on; until then TpmSealTransact refuses everything.
+void TpmSealArm();
+TpmResult TpmSealTransact(const uint8_t* command, uint32_t count, uint8_t* response, uint32_t capacity,
+                          uint32_t& responseBytes);
+#endif
 const char* TpmResultName(TpmResult result);
 const char* TpmTransportName(TpmTransport transport);
 

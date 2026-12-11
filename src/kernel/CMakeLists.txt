@@ -40,6 +40,19 @@ option(BROOK_VM_PERSISTENT_AHCI "Admit a configured, identity-checked AHCI disk 
 option(BROOK_SSD_GUARDED_DESKTOP "Enable checked desktop handoff from the automatic guard kernel" OFF)
 option(BROOK_SSD_GUARDED_DESKTOP_RESET "Arm panic reset after checked guarded desktop handoff" OFF)
 option(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST "Enable disposable QEMU guarded desktop panic reset test" OFF)
+# BRKVOL1 encrypted data volumes + TPM sealing (docs/brkvol1-format.md). Off for
+# every hardware set; even when compiled in, the `volume-encryption` and
+# `tpm-seal` boot flags default off. The QEMU test option defaults both flags
+# on and reads test secrets from initrd files: disposable QEMU kernels only.
+option(BROOK_VOLUME_ENCRYPTION "Compile BRKVOL1 volume encryption and the TPM seal path" OFF)
+option(BROOK_CRYPTVOL_QEMU_TEST "Disposable QEMU proof kernel: flags on, secrets from initrd files" OFF)
+set(BROOK_CRYPTVOL_ROLE "dev" CACHE STRING "Role string measured into PCR 12 with the update authority")
+if(BROOK_CRYPTVOL_QEMU_TEST AND NOT BROOK_VOLUME_ENCRYPTION)
+    message(FATAL_ERROR "The cryptvol QEMU test requires BROOK_VOLUME_ENCRYPTION")
+endif()
+if(BROOK_CRYPTVOL_QEMU_TEST AND (BROOK_SSD_INSTALLER OR BROOK_SSD_AUTO_RECOVERY OR BROOK_RTX_PAIRING_RUNTIME))
+    message(FATAL_ERROR "The cryptvol QEMU test kernel cannot be a hardware image")
+endif()
 if(BROOK_VM_PERSISTENT_AHCI AND NOT BROOK_SSD_AUTO_RECOVERY)
     message(FATAL_ERROR "Persistent VM AHCI requires isolated automatic recovery")
 endif()
@@ -529,6 +542,27 @@ target_include_directories(kernel PRIVATE
 set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
 target_sources(kernel PRIVATE "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
 target_include_directories(kernel PRIVATE "${monocypher}")
+
+if(BROOK_VOLUME_ENCRYPTION)
+    set(brook_crypt_sources
+        "${BROOK_ROOT}/src/shared/crypt/crypt_prims.c"
+        "${BROOK_ROOT}/src/shared/crypt/brkvol.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_enc.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c")
+    target_sources(kernel PRIVATE ${brook_crypt_sources}
+        src/cryptvol.cpp src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
+    # Integer-only constant-time code; keep it off the SIMD state like other
+    # third-party C in the kernel.
+    set_source_files_properties(${brook_crypt_sources} PROPERTIES COMPILE_OPTIONS
+        "-mgeneral-regs-only;-mno-sse;-mno-sse2;-mfpmath=;-Wno-unused-parameter;-Wno-sign-compare")
+    target_compile_definitions(kernel PRIVATE BROOK_VOLUME_ENCRYPTION=1
+        "BROOK_CRYPTVOL_ROLE=\"${BROOK_CRYPTVOL_ROLE}\"")
+    if(BROOK_CRYPTVOL_QEMU_TEST)
+        target_compile_definitions(kernel PRIVATE BROOK_CRYPTVOL_QEMU_TEST=1)
+    endif()
+endif()
 
 if(BROOK_BRIDGE_V3)
     set(operator_keys "")

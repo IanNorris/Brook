@@ -8,6 +8,9 @@
 #include "tpm_crb.h"
 #include "tpm_deadline.h"
 #include "tpm_fifo.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "tpm2/tpm2_wire.h"
+#endif
 #include "tsc_clock.h"
 
 namespace brook {
@@ -153,7 +156,8 @@ struct CrbIo {
 };
 
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
-                   uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
+                   uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline,
+                   uint32_t capacity = tpm::PropertyBytes) {
     const bool finalCommand = count == tpm::ShutdownBytes;
     if ((Read32(Interface) & 0xf) != 1) {
         ReportControlFailure("interface", TpmResult::InterfaceError, finalCommand);
@@ -161,7 +165,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
     }
     CrbIo io{budget, deadline, acquireDeadline, g_uncertain};
     const char* phase = "prepare";
-    const TpmResult result = tpm::crb::Transact(io, command, count, response, tpm::PropertyBytes,
+    const TpmResult result = tpm::crb::Transact(io, command, count, response, capacity,
                                                 responseBytes, phase);
     ReportControlFailure(phase, result, finalCommand);
     return result;
@@ -190,21 +194,29 @@ uint32_t Burst(PollBudget& budget, uint64_t deadline, uint32_t bits) {
     return burst;
 }
 
-bool ReadResponse(uint8_t* response, uint32_t& responseBytes, PollBudget& budget, uint64_t deadline) {
+bool ReadResponse(uint8_t* response, uint32_t& responseBytes, PollBudget& budget, uint64_t deadline,
+                  uint32_t capacity = tpm::PropertyBytes) {
     uint32_t length = tpm::HeaderBytes, cursor = 0, burst = 0;
+    const auto sized = [&] {
+        if (capacity == tpm::PropertyBytes) return tpm::ResponseSize(response, length);
+        length = tpm::GetBe(response + 2, 4); // seal path: either tag, bounded by the caller's buffer
+        const uint32_t tag = tpm::GetBe(response, 2);
+        return (tag == 0x8001 || tag == 0x8002) && length >= tpm::HeaderBytes && length <= capacity;
+    };
     while (cursor < length) {
         if (!burst) burst = Burst(budget, deadline, Valid | Available);
         if (!burst) return false;
         --burst;
         response[cursor++] = Read8(Data);
-        if (cursor == tpm::HeaderBytes && !tpm::ResponseSize(response, length)) return false;
+        if (cursor == tpm::HeaderBytes && !sized()) return false;
     }
     responseBytes = length;
     return Wait(budget, deadline, [] { return State(Valid | Available, Valid); });
 }
 
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
-                   uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
+                   uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline,
+                   uint32_t capacity = tpm::PropertyBytes) {
     bool requested = false;
     const auto claim = ClaimLocalityZero(Read8, Read32, Write8,
         [&] { return budget.Before(acquireDeadline); },
@@ -234,7 +246,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                 })) {
                     Write8(Status, Go);
                     if (Wait(budget, deadline, [] { return State(Valid | Available, Valid | Available); })) {
-                        result = ReadResponse(response, responseBytes, budget, deadline) ? TpmResult::Success :
+                        result = ReadResponse(response, responseBytes, budget, deadline, capacity) ? TpmResult::Success :
                                                                                    TpmResult::InvalidResponse;
                     } else {
                         g_uncertain = true;
@@ -434,6 +446,41 @@ TpmShutdownResult TpmShutdownClear() {
     out.finalCrb = crb::SnapshotCrb();
     return out;
 }
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+// BRKVOL1 TPM slots (design 5.4). Off unless the `tpm-seal` boot flag armed it;
+// every command must pass tpm2::SealCommandAllowed (no NV, no persistent
+// handles, no hierarchy/DA/auth changes, PCR 12 only). Shares the busy owner,
+// the sticky uncertainty flag and the final-shutdown seal with the
+// diagnostic path, so nothing can follow the final Shutdown(CLEAR).
+namespace { bool g_sealArmed; }
+
+void TpmSealArm() { __atomic_store_n(&g_sealArmed, true, __ATOMIC_RELEASE); }
+
+TpmResult TpmSealTransact(const uint8_t* command, uint32_t count, uint8_t* response, uint32_t capacity,
+                          uint32_t& responseBytes) {
+    responseBytes = 0;
+    if (!__atomic_load_n(&g_sealArmed, __ATOMIC_ACQUIRE)) return TpmResult::Unsupported;
+    if (g_info.result != TpmResult::Success) return g_info.result;
+    if (!tpm2::SealCommandAllowed(command, count) || capacity < tpm::HeaderBytes) {
+        KPrintf("tpm: seal command 0x%x refused by the allowlist\n", count >= 10 ? tpm::GetBe(command + 6, 4) : 0);
+        return TpmResult::InterfaceError;
+    }
+    Owner owner;
+    if (g_finalStep.Sealed()) return TpmResult::Quiesced;
+    if (!owner.held) return TpmResult::Busy;
+    if (g_uncertain) return TpmResult::InterfaceError;
+    PollBudget budget;
+    if (!budget.started || budget.started > ~uint64_t{0} - tpm::ServiceBudgetNs) return TpmResult::NoClock;
+    // CreatePrimary (ECC key generation) can take far longer than a
+    // GetCapability; allow up to 4 service budgets for one seal command.
+    const uint64_t deadline = budget.started + 4 * tpm::ServiceBudgetNs;
+    const uint64_t localityDeadline = budget.ForPhase(deadline, tpm::LocalityBudgetNs);
+    return g_info.transport == TpmTransport::Crb ?
+        crb::Transfer(command, count, response, responseBytes, budget, deadline, localityDeadline, capacity) :
+        fifo::Transfer(command, count, response, responseBytes, budget, deadline, localityDeadline, capacity);
+}
+#endif
 
 TpmTransport TpmDiscoveredTransport() { return g_info.transport; }
 
