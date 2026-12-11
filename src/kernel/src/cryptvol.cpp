@@ -270,7 +270,7 @@ int CommitHeader(Volume& v) {
 
 // ---- Unlock and mount ----
 
-bool Activate(Volume& v, unsigned index) {
+bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
     if (v.header->flags & BRKVOL_FLAG_REENCRYPT) {
         KPrintf("cryptvol: volume %u has an interrupted rekey; finish it with brkvolctl (not mounted)\n", index);
         return false;
@@ -302,8 +302,9 @@ bool Activate(Volume& v, unsigned index) {
         KPrintf("cryptvol: volume %u device registration failed\n", index);
         return false;
     }
-    for (uint8_t slot = 1; slot < 16; ++slot) {
+    for (uint8_t slot = nextDrive ? *nextDrive : 1; slot < 16; ++slot) {
         if (!Ext2DriveAvailable(slot) || !Ext2BindDevice(slot, &c.device)) continue;
+        if (nextDrive) *nextDrive = slot + 1;
         if (!VfsMountConfigured("/mnt/crypt", "ext2", slot, v.readOnly ? MountReadOnly : 0)) {
             KPrintf("cryptvol: volume %u unlocked but ext2 mount failed (drive %u)\n", index, slot);
             return false;
@@ -548,10 +549,11 @@ void Status() {
 
 bool CryptVolClaimPartition(Device* partition) {
     ReadFlags();
-    if (!g_volumeFlag || !partition || g_volumeCount >= MaxVolumes) return false;
+    if (!partition || (!g_volumeFlag && !KernelBootVolumeKey().Managed())) return false;
     char magic[8]{};
     if (partition->ops->read(partition, 0, magic, sizeof(magic)) != int(sizeof(magic))) return false;
     if (!brook_crypt_equal(magic, BRKVOL_MAGIC, 8)) return false;
+    if (!g_volumeFlag || g_volumeCount >= MaxVolumes) return true;
     auto& v = g_volumes[g_volumeCount];
     v.header = static_cast<brkvol_header*>(PageAlloc(sizeof(brkvol_header)));
     if (!v.header || !ReadHeader(partition, v.header, v.which)) {
@@ -566,6 +568,49 @@ bool CryptVolClaimPartition(Device* partition) {
             static_cast<unsigned long>(v.header->data_bytes));
     ++g_volumeCount;
     return true;
+}
+
+static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& identity, uint8_t* nextDrive) {
+    auto& inbox = KernelBootVolumeKey();
+    auto& v = g_volumes[index];
+    const auto bytes = identity.sectors * 512;
+    if ((v.header->flags & BRKVOL_FLAG_REENCRYPT) || v.header->data_offset > bytes ||
+        v.header->data_bytes > bytes - v.header->data_offset || !inbox.Take(identity, v.vmk) ||
+        !brkvol_mac_ok(v.header, v.vmk)) {
+        inbox.Discard();
+        brook_crypt_wipe(v.vmk, sizeof v.vmk);
+        KPrintf("cryptvol: boot volume header rejected\n");
+        return;
+    }
+
+    // This admission has no system-disk write window. Both the device and the
+    // mount stay read-only until the guarded storage integration owns writes.
+    v.readOnly = true;
+    v.unlocked = true;
+    const bool mounted = Activate(v, index, nextDrive);
+    brook_crypt_wipe(v.vmk, sizeof v.vmk);
+    if (!mounted) {
+        v.unlocked = false;
+        if (DeviceIsRegistered(&v.crypt.device)) DeviceUnregister(&v.crypt.device);
+        PageFree(v.bounce, Unit);
+        v.bounce = nullptr;
+        brook_crypt_wipe(&v.xts, sizeof v.xts);
+    }
+}
+
+void CryptVolMountUsbBacking(Device* view, const BootVolumeKeyIdentity& scope, uint8_t* nextDrive) {
+    ReadFlags();
+    auto& inbox = KernelBootVolumeKey();
+    if (!g_volumeFlag || !view || !nextDrive || !inbox.MatchesPartition(scope) ||
+        view->ops->ioctl(view, DEVICE_IOCTL_READ_ONLY, nullptr) != 1) return;
+    const unsigned index = g_volumeCount;
+    if (!CryptVolClaimPartition(view) || g_volumeCount == index) {
+        KPrintf("cryptvol: admitted USB extent does not contain a readable BRKVOL header\n");
+        return;
+    }
+    auto identity = scope;
+    __builtin_memcpy(identity.volumeUuid, g_volumes[index].header->uuid, sizeof identity.volumeUuid);
+    MountBootVolumeKey(index, identity, nextDrive);
 }
 
 void CryptVolFinishBoot() {
@@ -599,30 +644,7 @@ void CryptVolFinishBoot() {
         return;
     }
 
-    auto& v = g_volumes[match];
-    const auto bytes = identity.sectors * 512;
-    if ((v.header->flags & BRKVOL_FLAG_REENCRYPT) || v.header->data_offset > bytes ||
-        v.header->data_bytes > bytes - v.header->data_offset || !inbox.Take(identity, v.vmk) ||
-        !brkvol_mac_ok(v.header, v.vmk)) {
-        inbox.Discard();
-        brook_crypt_wipe(v.vmk, sizeof v.vmk);
-        KPrintf("cryptvol: boot volume header rejected\n");
-        return;
-    }
-
-    // This admission has no system-disk write window. Both the device and the
-    // mount stay read-only until the guarded storage integration owns writes.
-    v.readOnly = true;
-    v.unlocked = true;
-    const bool mounted = Activate(v, match);
-    brook_crypt_wipe(v.vmk, sizeof v.vmk);
-    if (!mounted) {
-        v.unlocked = false;
-        if (DeviceIsRegistered(&v.crypt.device)) DeviceUnregister(&v.crypt.device);
-        PageFree(v.bounce, Unit);
-        v.bounce = nullptr;
-        brook_crypt_wipe(&v.xts, sizeof v.xts);
-    }
+    MountBootVolumeKey(match, identity, nullptr);
 }
 
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)

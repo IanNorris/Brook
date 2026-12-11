@@ -124,6 +124,9 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "stall_watch.h"
 #include "cryptvol.h"
 #include "boot_volume_key.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "usb_encrypted_backing.h"
+#endif
 
 // All kernel initialization and runtime — called by KernelMain after stack switch.
 __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootProtocol);
@@ -1124,6 +1127,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::BootStickConfigure();
     brook::UsbSystemConfigure();
     const bool usbSystemRequested=brook::UsbSystemRequested();
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // A stick-backed key follows the managed USB path. Missing USB policy
+    // leaves the volume locked even when an ordinary partition probe follows.
+    brook::DiscardUnmanagedStickVolumeKey(brook::KernelBootVolumeKey(),
+                                         brook::BootHasBootStick(bootProtocol), usbSystemRequested);
+#endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
     brook::KLog("BOOT stage: early modules begin");
     brook::ModuleDiscoverAndLoad("/drivers");
@@ -1218,7 +1227,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
 
 #if defined(BROOK_VOLUME_ENCRYPTION)
-    brook::CryptVolFinishBoot();
+    if (!usbSystemRequested) brook::CryptVolFinishBoot();
 #endif
     brook::KLog("BOOT stage: USB filesystem probing complete");
     brook::KLog("BOOT stage: application image mount begin");

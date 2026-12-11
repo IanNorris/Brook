@@ -114,13 +114,17 @@ public:
 
     bool Managed() const { return managed_; }
     bool Pending() const { return pending_; }
-    bool Matches(const BootVolumeKeyIdentity& id) const
+    bool MatchesPartition(const BootVolumeKeyIdentity& id) const
     {
         return pending_ && id.partitionNumber == record_.partitionNumber &&
                id.firstLba == record_.firstLba && id.sectors == record_.sectors &&
                BootVolumeEqual(id.diskGuid, record_.diskGuid, sizeof id.diskGuid) &&
-               BootVolumeEqual(id.partitionGuid, record_.partitionGuid, sizeof id.partitionGuid) &&
-               BootVolumeEqual(id.volumeUuid, record_.volumeUuid, sizeof id.volumeUuid);
+               BootVolumeEqual(id.partitionGuid, record_.partitionGuid, sizeof id.partitionGuid);
+    }
+
+    bool Matches(const BootVolumeKeyIdentity& id) const
+    {
+        return MatchesPartition(id) && BootVolumeEqual(id.volumeUuid, record_.volumeUuid, sizeof id.volumeUuid);
     }
 
     bool Take(const BootVolumeKeyIdentity& id, uint8_t (&vmk)[32])

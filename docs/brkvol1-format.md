@@ -193,8 +193,23 @@ The kernel validates ownership and the supervisor mapping before reading the
 page. It wipes the full page on capture or discard. It permits one matching
 consumer and checks live, agreeing GPT copies plus the selected BRKVOL header
 MAC before exposing the decrypted device. The initial consumer attaches
-read-only. Managed USB-system/UAS admission and a writable mount are separate
-from the handoff contract.
+read-only. For a managed USB boot, the encrypted volume must be a separate
+non-ESP partition beyond the existing ESP and BROOK_SYSTEM entries. It must
+match the key on the exact qualified boot parent after an explicit
+`usb-uas=on`, a typed transport result of UAS and a clean /nix activation.
+Repair, no-mount, failed and BOT boots discard the key. The encrypted view
+holds no write lease and does not forward writes, device-control operations
+or flushes to the parent.
+
+For an attended trial with a matched loader, kernel and test partition, stage
+`usb-uas=on` and `volume-encryption=on` in the Build popup's Features
+section. The [operator feature command](design-feature-flags.md#operator-commands)
+can stage the same overrides. The normal feature trial writes to the boot
+partition and takes effect at reboot. It requires no change to
+`/etc/usb-system`, the BROOK_SYSTEM extent, or the /nix configuration.
+Once the checked /nix mount is ready, verify that /mnt/crypt contains the
+test file and is read-only. A missing policy, BOT fallback, or pending
+repair must keep /mnt/crypt unmounted.
 
 ## 6. Recovery key
 
