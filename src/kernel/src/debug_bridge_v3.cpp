@@ -20,6 +20,7 @@
 #include "exec_image.h"
 #include "shutdown.h"
 #include "vfs.h"
+#include "vfs_path.h"
 #include "process.h"
 #include "user_copy.h"
 #endif
