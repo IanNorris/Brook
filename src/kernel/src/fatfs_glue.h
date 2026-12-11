@@ -27,6 +27,10 @@ bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable);
 // acquire the unmounted read-only binding without publishing it to VFS.
 bool FatFsAcquirePrivateBootWriter(uint8_t pdrv, Device* dev);
 void FatFsReleasePrivateBootWriter(uint8_t pdrv);
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+bool FatFsAcquireGenericEspWriter(uint8_t pdrv, Device* esp, uint64_t writer);
+void FatFsReleaseGenericEspWriter(uint8_t pdrv, uint64_t writer);
+#endif
 // Boot-only reservation for a pinned device. The slot cannot be rebound and
 // the same Device cannot be bound elsewhere for the remainder of this boot.
 // Ordinary FatFsAcquireDrive cannot acquire this slot. Exclusive acquisition

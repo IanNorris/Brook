@@ -1,5 +1,11 @@
 #include "device.h"
 #include "device_storage_policy.h"
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+#include "ahci_readonly.h"
+#include "boot_timing_runtime.h"
+#include "boot_protocol/boot_protocol.h"
+#include "generic_storage_boot.h"
+#endif
 #include "serial.h"
 #include "spinlock.h"
 #include "write_admission.h"

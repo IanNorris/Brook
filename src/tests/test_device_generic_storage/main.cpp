@@ -1,4 +1,8 @@
 #include "device_storage_policy.h"
+#include "ahci_readonly.h"
+#include "boot_timing_runtime.h"
+#include "boot_protocol/boot_protocol.h"
+#include "generic_storage_boot.h"
 #include "block_write_leases.h"
 #include "process.h"
 #include "vfs.h"
@@ -7,6 +11,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace {
 using namespace brook;
@@ -83,6 +88,16 @@ Device volatileBlock{AsOps(PhysicalOps), "test-memory-backed", DeviceType::Block
 
 PartUuid Id(uint8_t x) { return {{x}}; }
 constexpr uint64_t Generation = 7, Sector = 512;
+constexpr uint64_t EspStart = 128 * Sector, EspBytes = 100 * Sector;
+BootInstallStorage espAnchor{};
+BootInstallVolumes espVolumes{};
+BootInstallAccess espAccess{};
+BootInstallPolicy espPolicy{};
+Device* espParent = nullptr;
+uint32_t espFlags = 0, espPhysical = 512;
+unsigned espWrites = 0, espFlushes = 0;
+uint64_t activeEspWriter = 0, activeEspEpoch = 0;
+
 }
 
 namespace brook {
@@ -91,9 +106,33 @@ bool ModuleRetainAddresses(const uintptr_t*, uint32_t) { return true; }
 extern "C" void SerialPuts(const char*) {}
 extern "C" void SerialPrintf(const char*, ...) {}
 static Process checker{};
-static uintptr_t caller = reinterpret_cast<uintptr_t>(&checker);
+static thread_local uintptr_t caller = reinterpret_cast<uintptr_t>(&checker);
 Process* ProcessCurrent() { return reinterpret_cast<Process*>(caller); }
+uint32_t BootTimingHandoffFlags() { return espFlags; }
+bool BootTimingHandoffInstallStorage(BootInstallStorage* out) { *out = espAnchor; return espAnchor.version; }
+bool BootTimingHandoffInstallVolumes(BootInstallVolumes* out) { *out = espVolumes; return espVolumes.version; }
+bool BootTimingHandoffInstallAccess(BootInstallAccess* out) { *out = espAccess; return espAccess.version; }
+bool BootTimingHandoffInstallPolicy(BootInstallPolicy* out) { *out = espPolicy; return espPolicy.version; }
+Device* AhciGenericBootParent(const BootInstallStorage&) { return espParent; }
+AhciReadOnlyStatus AhciReadOnlyGetStatus(AhciPortRegisters*) {
+    AhciReadOnlyStatus info{};
+    info.ready = true;
+    info.logicalSectorBytes = 512;
+    info.physicalSectorBytes = espPhysical;
+    info.sectors = 1024;
+    return info;
+}
 int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, const void* bytes, uint64_t n) {
+    if (scope.Bytes().start == EspStart) {
+        assert(scope.Parent() == &parent && scope.Bytes().length == EspBytes);
+        assert(offset >= EspStart && offset + n <= EspStart + EspBytes && n == Sector);
+        assert(!DeviceCloseWrites());
+        assert(!DeviceEndGenericEspWriter(&esp, activeEspWriter));
+        assert(!DeviceBeginGenericEspWriter(&esp, activeEspEpoch));
+        assert(DeviceFlushGenericEsp(&esp, activeEspWriter) == -30);
+        ++espWrites;
+        return int(n);
+    }
     ++markerWrites;
     if (liveTest) {
         assert(scope.Parent() == &parent && scope.Bytes().start == DiskDataStart && scope.Bytes().length == 65536);
@@ -113,6 +152,12 @@ int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, co
     return markerFault ? 1 : 2;
 }
 int AhciGenericDataFlush(const GenericAhciWriteScope& scope) {
+    if (scope.Bytes().start == EspStart) {
+        assert(scope.Parent() == &parent && scope.Bytes().length == EspBytes);
+        assert(!DeviceCloseWrites());
+        ++espFlushes;
+        return flushFault ? -5 : 0;
+    }
     ++markerFlushes;
     if (liveTest) {
         assert(scope.Parent() == &parent && scope.Bytes().start == DiskDataStart && scope.Bytes().length == 65536);
@@ -131,6 +176,101 @@ GenericProfileRetire RetireCheckedProfileLocked(Device* device, uint8_t, uint64_
     return DeviceFinishCheckedGenericProfileRetirement({device, publication})
         ? GenericProfileRetire::Retired : GenericProfileRetire::AdmissionLost;
 }
+}
+
+static void TestEspWriter(uint64_t epoch, const BootInstallVolumes& boot)
+{
+    using namespace brook;
+    espAnchor.version = BootInstallStorageVersion;
+    espAnchor.size = sizeof(espAnchor);
+    espAnchor.flags = BootInstallStorageSata;
+    espAnchor.espStartLba = boot.espStartLba;
+    espAnchor.espSectors = boot.espSectors;
+    espAnchor.espBlockSize = boot.espBlockSize;
+    espAnchor.espPartitionNumber = boot.espPartitionNumber;
+    std::memcpy(espAnchor.espPartUuid, boot.espPartUuid, sizeof(espAnchor.espPartUuid));
+    espVolumes = boot;
+    espAccess.version = BootInstallAccessVersion;
+    espAccess.size = sizeof(espAccess);
+    espPolicy.version = BootInstallPolicyVersion;
+    espPolicy.size = sizeof(espPolicy);
+    espPolicy.scheduler = BootInstallScheduler::Eevdf;
+    espParent = &parent;
+    espFlags = BootTimingValid | BootTimingInstallVolumes | BootTimingInstallPolicy |
+               BootTimingInstallAccess | BootTimingInstallStorage; // frozen normal handoff
+    assert(DeviceGenericEspAlias(epoch) == &esp);
+    assert(!DeviceGenericEspAlias(epoch - 1));
+    assert(!DeviceBeginGenericEspWriter(&data, epoch));
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch - 1));
+    espFlags |= BootTimingRecovery;
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+    espFlags &= ~BootTimingRecovery;
+    const auto version = espPolicy.version;
+    espPolicy.version = 0;
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+    espPolicy.version = version;
+    ++espAnchor.espStartLba;
+    ++espVolumes.espStartLba;
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+    --espAnchor.espStartLba;
+    --espVolumes.espStartLba;
+    espParent = &data;
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+    espParent = &parent;
+    espPhysical = 4096;
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch)); // extent ends mid-physical sector
+    espPhysical = Sector;
+    assert(DeviceCloseWrites());
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch)); // includes final-sync owner
+    assert(DeviceReopenWrites());
+
+    char buffer[Sector]{};
+    activeEspEpoch = epoch;
+    const auto writer = DeviceBeginGenericEspWriter(&esp, epoch);
+    activeEspWriter = writer;
+    assert(writer && !DeviceBeginGenericEspWriter(&esp, epoch));
+    assert(!DeviceUnregister(&esp) && !DeviceCloseWrites());
+    assert(DeviceWrite(&esp, 0, buffer, sizeof(buffer)) == -30);
+    assert(DeviceWrite(&data, 0, buffer, sizeof(buffer)) == -30);
+    assert(data.ops->read(&data, 0, buffer, sizeof(buffer)) == sizeof(buffer));
+    assert(DeviceWriteGenericEsp(&esp, writer, 1, buffer, sizeof(buffer)) == -22);
+    assert(DeviceWriteGenericEsp(&esp, writer, 0, buffer, sizeof(buffer) - 1) == -22);
+    assert(DeviceWriteGenericEsp(&esp, writer, EspBytes, buffer, sizeof(buffer)) == -30);
+    assert(DeviceWriteGenericEsp(&data, writer, 0, buffer, sizeof(buffer)) == -30);
+    Process other{};
+    other.incarnation = checker.incarnation + 1;
+    std::thread contender([&] {
+        caller = reinterpret_cast<uintptr_t>(&other);
+        assert(!DeviceOwnsGenericEspWriter(&esp, writer));
+        assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+        assert(!DeviceEndGenericEspWriter(&esp, writer));
+        assert(DeviceWriteGenericEsp(&esp, writer, 0, buffer, sizeof(buffer)) == -30);
+        assert(DeviceFlushGenericEsp(&esp, writer) == -30);
+    });
+    contender.join();
+    assert(DeviceOwnsGenericEspWriter(&esp, writer));
+    ++checker.incarnation;
+    assert(DeviceFlushGenericEsp(&esp, writer) == -30);
+    assert(!DeviceEndGenericEspWriter(&esp, writer));
+    --checker.incarnation;
+    assert(DeviceWriteGenericEsp(&esp, writer, EspBytes - Sector, buffer, Sector) == Sector);
+    flushFault = true;
+    assert(DeviceFlushGenericEsp(&esp, writer) == -5);
+    flushFault = false;
+    assert(DeviceFlushGenericEsp(&esp, writer) == 0);
+    assert(DeviceEndGenericEspWriter(&esp, writer));
+    assert(!DeviceEndGenericEspWriter(&esp, writer));
+    const auto next = DeviceBeginGenericEspWriter(&esp, epoch);
+    assert(next && next != writer);
+    assert(DeviceFlushGenericEsp(&esp, writer) == -30);
+    assert(DeviceEndGenericEspWriter(&esp, next));
+    const BlockWriteLease competing{reinterpret_cast<uintptr_t>(&parent),
+                                    reinterpret_cast<uintptr_t>(&esp), EspStart, Sector};
+    assert(DeviceInstallBootWriteLeases(&competing, 1));
+    assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+    assert(DeviceCloseWrites() && DeviceReopenWrites());
+    assert(espWrites == 1 && espFlushes == 2 && !writes && !markerWrites && !markerFlushes);
+    std::puts("generic ESP writer gate: ok");
 }
 
 static void TestPinnedMount(const char* arm) {
@@ -178,6 +318,10 @@ static void TestPinnedMount(const char* arm) {
     assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
     assert(!DeviceAdmitCheckedGenericBootMount(&data, true));
     assert(DevicePinGenericBootReadOnly(&data, epoch));
+    if (!strcmp(arm, "esp")) {
+        TestEspWriter(epoch, boot);
+        return;
+    }
     assert(DeviceGenericBootCheckView(&data) && !DeviceGenericBootCheckView(&esp));
     assert(!DeviceAdmitStorageMount(&data, readOnly));
     assert(!DeviceReserveCheckedGenericData(&esp, epoch, dataBytes, filesystemUuid, 0));
@@ -332,7 +476,7 @@ int main(int argc, char** argv)
 {
     brook::checker.isKernelThread = true;
     brook::checker.incarnation = 41;
-    if (argc == 2 && (!strncmp(argv[1], "live", 4) || !strcmp(argv[1], "pin") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
+    if (argc == 2 && (!strncmp(argv[1], "live", 4) || !strcmp(argv[1], "pin") || !strcmp(argv[1], "esp") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
                       !strcmp(argv[1], "reserve-conflict") || !strcmp(argv[1], "reserve-stale") ||
                       !strcmp(argv[1], "reserve-mounted"))) {
         TestPinnedMount(argv[1]);

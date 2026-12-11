@@ -13,6 +13,13 @@ int FatFsInstallBootLocaltime(const char* target);
 struct FatImageLease;
 struct FatPrivateMount;
 struct Device;
+#if defined(BROOK_GENERIC_INSTALL)
+using GenericEspFatOperation = int (*)(const char* privateDrive, void* context);
+// Synchronous kernel-only operation on the verified generic boot ESP. The
+// callback closes its handles before returning and must not call the VFS.
+int FatFsGenericEspTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                               GenericEspFatOperation, void* context);
+#endif
 namespace features { struct Journal; struct TrialState; struct Config; enum class Origin; }
 // Fixed feature-journal commit on an unpublished boot ESP binding. Caller
 // owns the disk write reservation and the boot-stick transaction lock.

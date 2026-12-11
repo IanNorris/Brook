@@ -1189,7 +1189,7 @@ set_tests_properties(test_fat_object_adapter PROPERTIES TIMEOUT 60)
 add_host_test(test_fat_drive "${BROOK_ROOT}/src/kernel/src/fatfs_glue.cpp"
     "${BROOK_ROOT}/src/kernel/src/klog.cpp")
 target_include_directories(test_fat_drive PRIVATE "${FATFS_OBJECT_HOST_DIR}")
-target_compile_options(test_fat_drive PRIVATE -UNDEBUG -DBROOK_HOST_TEST -ffunction-sections -fdata-sections
+target_compile_options(test_fat_drive PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_ESP_TEST -ffunction-sections -fdata-sections
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_link_options(test_fat_drive PRIVATE -Wl,--gc-sections)
 add_executable(test_fat_objects
@@ -1242,8 +1242,9 @@ set_tests_properties(test_process_ids PROPERTIES TIMEOUT 15)
 
 add_host_test(test_write_admission "${BROOK_ROOT}/src/kernel/src/device.cpp")
 add_host_test(test_device_generic_storage "${BROOK_ROOT}/src/kernel/src/device.cpp")
-target_compile_options(test_device_generic_storage PRIVATE -UNDEBUG -DBROOK_HOST_TEST
-    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_compile_options(test_device_generic_storage PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_ESP_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+add_test(NAME test_device_generic_esp_writer COMMAND test_device_generic_storage esp)
 add_test(NAME test_device_generic_checked_mount COMMAND test_device_generic_storage pin)
 add_test(NAME test_device_generic_checked_reservation COMMAND test_device_generic_storage reserve)
 add_test(NAME test_device_generic_checked_lease_conflict COMMAND test_device_generic_storage reserve-conflict)

@@ -31,6 +31,7 @@
 #include "../../shared/brook_system_esp.h"
 #include "process.h"
 #include "fatfs_glue.h"
+#include "device_storage_policy.h"
 #include "ahci_system_volume.h"
 #include "memory/heap.h"
 #include "serial.h"
@@ -1255,6 +1256,33 @@ static int WithPrivateFeatureFat(uint8_t pdrv, Device* device, Operation operati
     KMutexUnlock(&g_fatLock);
     return result;
 }
+
+#if defined(BROOK_GENERIC_INSTALL)
+int FatFsGenericEspTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                               GenericEspFatOperation operation, void* context)
+{
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !operation) return -FVFS_EINVAL;
+    EnsureLock();
+    KMutexLock(&g_fatLock);
+    const auto writer = DeviceBeginGenericEspWriter(esp, inventoryEpoch);
+    int result = -16;
+    if (writer && FatFsAcquireGenericEspWriter(pdrv, esp, writer)) {
+        char drive[] = "0:";
+        drive[0] += pdrv;
+        FATFS fs{};
+        result = -FVFS_EIO;
+        if (f_mount(&fs, drive, 1) == FR_OK) {
+            result = operation(drive, context);
+            if (!result && FatFsFlushDrive(pdrv)) result = -FVFS_EIO;
+        }
+        if (f_mount(nullptr, drive, 0) != FR_OK) result = -FVFS_EIO;
+        FatFsReleaseGenericEspWriter(pdrv, writer);
+    }
+    if (writer && !DeviceEndGenericEspWriter(esp, writer)) result = -FVFS_EIO;
+    KMutexUnlock(&g_fatLock);
+    return result;
+}
+#endif
 
 static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, UINT& count) {
     FIL file{};

@@ -59,8 +59,23 @@ int DeviceWriteCheckedGenericBacking(Device*, const void* backing, uint64_t, con
 int DeviceFlushCheckedGenericBacking(Device*, const void* backing);
 int DeviceFinishCheckedGenericBacking(const void* backing);
 
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+// Unpublished, synchronous, and only for the boot ESP. The caller supplies
+// its observed inventory epoch; no caller may specify arbitrary sectors.
+Device* DeviceGenericEspAlias(uint64_t inventoryEpoch);
+uint64_t DeviceBeginGenericEspWriter(Device* esp, uint64_t inventoryEpoch);
+bool DeviceOwnsGenericEspWriter(Device* esp, uint64_t writer);
+int DeviceWriteGenericEsp(Device* esp, uint64_t writer, uint64_t offset, const void*, uint64_t length);
+int DeviceFlushGenericEsp(Device* esp, uint64_t writer);
+bool DeviceEndGenericEspWriter(Device* esp, uint64_t writer);
+#endif
+
 // Only the device gate may mint this checked parent/extent capability.
 class GenericAhciWriteScope {
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+    friend int DeviceWriteGenericEsp(Device*, uint64_t, uint64_t, const void*, uint64_t);
+    friend int DeviceFlushGenericEsp(Device*, uint64_t);
+#endif
     friend int DeviceWriteCheckedGenericDataDirty(Device*, const uint8_t (&)[16]);
     friend int DeviceFlushCheckedGenericDataDirty(Device*, const uint8_t (&)[16]);
     friend int DeviceWriteCheckedGenericBacking(Device*, const void*, uint64_t, const void*, uint64_t);

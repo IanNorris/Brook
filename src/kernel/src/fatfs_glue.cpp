@@ -11,6 +11,7 @@
 #include "kprintf.h"
 #include "rtc.h"
 #include "device.h"
+#include "device_storage_policy.h"
 #include "process.h"
 #include "serial.h"
 #include "spinlock.h"
@@ -32,8 +33,19 @@ static bool g_driveReadOnly[FATFS_MAX_DRIVES] = {};
 static bool g_driveMounted[FATFS_MAX_DRIVES] = {};
 static bool g_driveExclusive[FATFS_MAX_DRIVES] = {};
 static bool g_driveBootUpdate[FATFS_MAX_DRIVES] = {};
-static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
 static IrqSpinLock g_driveLock;
+static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+static uint64_t g_driveGenericEspWriter[FATFS_MAX_DRIVES]{};
+static uint64_t GenericEspWriter(uint8_t pdrv)
+{
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    const auto writer = g_driveGenericEspWriter[pdrv];
+    IrqSpinLockRelease(&g_driveLock, flags);
+    return writer;
+}
+#endif
+
 // FatFS ignores some secondary-FAT/FSInfo write results. Report any such
 // failure at every checked sync until drive rebind: successful later I/O
 // cannot establish that the lost metadata was repaired. FLUSH-only failures
@@ -110,6 +122,12 @@ static bool BindDrive(uint8_t pdrv, Device* dev, bool exclusive, bool bootReadOn
     if(exclusive && roResult!=0 && roResult!=1)return false;
     const bool readOnly=bootReadOnly || roResult==1;
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+    if (g_driveGenericEspWriter[pdrv]) {
+        IrqSpinLockRelease(&g_driveLock, flags);
+        return false;
+    }
+#endif
     if (g_fatfsDrives[pdrv] == dev && !exclusive && !g_driveExclusive[pdrv]) {
         const bool compatible=readOnly==g_driveReadOnly[pdrv];
         IrqSpinLockRelease(&g_driveLock, flags);
@@ -122,6 +140,9 @@ static bool BindDrive(uint8_t pdrv, Device* dev, bool exclusive, bool bootReadOn
     }
     for(uint8_t i=0;i<FATFS_MAX_DRIVES;++i) {
         if(g_fatfsDrives[i]==dev && (exclusive || g_driveExclusive[i] || g_drivePrivateBootWriter[i] ||
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+                                   g_driveGenericEspWriter[i] ||
+#endif
                                    g_driveReadOnly[i]!=readOnly)) {
             IrqSpinLockRelease(&g_driveLock,flags);return false;
         }
@@ -177,6 +198,39 @@ void FatFsReleasePrivateBootWriter(uint8_t pdrv) {
     IrqSpinLockRelease(&g_driveLock, flags);
 }
 
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+bool FatFsAcquireGenericEspWriter(uint8_t pdrv, Device* esp, uint64_t writer)
+{
+    if (pdrv >= FATFS_MAX_DRIVES || !DeviceOwnsGenericEspWriter(esp, writer)) return false;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    bool available = !g_fatfsDrives[pdrv] && !g_driveMounted[pdrv] && !g_driveExclusive[pdrv];
+    for (uint8_t i = 0; i < FATFS_MAX_DRIVES && available; ++i)
+        if (g_fatfsDrives[i] == esp || g_driveGenericEspWriter[i]) available = false;
+    if (available) {
+        g_fatfsDrives[pdrv] = esp;
+        g_driveReadOnly[pdrv] = false;
+        g_driveMounted[pdrv] = true;
+        g_driveGenericEspWriter[pdrv] = writer;
+        __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+    return available;
+}
+
+void FatFsReleaseGenericEspWriter(uint8_t pdrv, uint64_t writer)
+{
+    if (pdrv >= FATFS_MAX_DRIVES || !DeviceOwnsGenericEspWriter(FatFsBoundDevice(pdrv), writer)) return;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    if (g_driveGenericEspWriter[pdrv] == writer) {
+        g_driveGenericEspWriter[pdrv] = 0;
+        g_fatfsDrives[pdrv] = nullptr;
+        g_driveReadOnly[pdrv] = true;
+        g_driveMounted[pdrv] = false;
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+}
+#endif
+
 bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,false,true);}
 bool FatFsBindExclusiveDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,true);}
 
@@ -205,7 +259,11 @@ void FatFsReleaseDrive(uint8_t pdrv)
 {
     if (pdrv >= FATFS_MAX_DRIVES) return;
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
-    if(!g_driveExclusive[pdrv] && !g_drivePrivateBootWriter[pdrv])g_driveMounted[pdrv] = false;
+    if(!g_driveExclusive[pdrv] && !g_drivePrivateBootWriter[pdrv]
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+       && !g_driveGenericEspWriter[pdrv]
+#endif
+       ) g_driveMounted[pdrv] = false;
     IrqSpinLockRelease(&g_driveLock, flags);
 }
 bool FatFsDriveReadOnly(uint8_t pdrv)
@@ -221,7 +279,12 @@ int FatFsFlushDrive(uint8_t pdrv)
 {
     Device* dev = nullptr;
     if (!FatFsDeviceReady(pdrv, &dev)) return -19;
-    int error = DeviceFlush(dev);
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+    const auto writer = GenericEspWriter(pdrv);
+    const int error = writer ? DeviceFlushGenericEsp(dev, writer) : DeviceFlush(dev);
+#else
+    const int error = DeviceFlush(dev);
+#endif
     if (error) return error;
     return __atomic_load_n(&g_fatfsWriteErrors[pdrv], __ATOMIC_RELAXED) ? -5 : 0;
 }
@@ -272,7 +335,14 @@ DRESULT disk_write(BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)
     uint64_t offset = static_cast<uint64_t>(sector) * SECTOR_SIZE;
     uint64_t len    = static_cast<uint64_t>(count)  * SECTOR_SIZE;
 
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+    const auto writer = brook::GenericEspWriter(pdrv);
+    const auto result = writer ? brook::DeviceWriteResult{
+        brook::DeviceWriteGenericEsp(dev, writer, offset, buff, len), brook::DeviceWriteAdmission::Admitted
+    } : brook::DeviceWriteWithAdmission(dev, offset, buff, len);
+#else
     const auto result = brook::DeviceWriteWithAdmission(dev, offset, buff, len);
+#endif
     if (result.count == static_cast<int>(len)) return RES_OK;
     // A refused sector reached no driver, but the same FatFS operation may
     // already have written other metadata sectors. Keep checked sync honest.

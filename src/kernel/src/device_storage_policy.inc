@@ -888,6 +888,189 @@ int DeviceFinishCheckedGenericBacking(const void* backing)
 }
 #endif
 
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+namespace {
+struct EspWriteLease {
+    Device* alias;
+    DeviceGptAlias partition;
+    const Process* owner;
+    uint64_t incarnation, epoch, serial;
+    bool inIo;
+};
+EspWriteLease g_espWriter{};
+uint64_t g_espSerial = 0;
+
+struct EspAnchor {
+    Device* parent;
+    uint32_t entry;
+    PartUuid uuid;
+    VolumeExtent bytes;
+};
+
+bool ReadGenericEspAnchor(EspAnchor& out)
+{
+    BootInstallStorage storage{};
+    BootInstallVolumes volumes{};
+    BootInstallAccess access{};
+    BootInstallPolicy policy{};
+    // The frozen generic loader authenticates a normal pair before making
+    // these records. It does not emit BootTimingVerifiedKernel.
+    constexpr uint32_t required = BootTimingValid | BootTimingInstallStorage |
+        BootTimingInstallVolumes | BootTimingInstallAccess | BootTimingInstallPolicy;
+    const auto flags = BootTimingHandoffFlags();
+    if ((flags & required) != required || (flags & BootTimingRecovery) ||
+        !BootTimingHandoffInstallStorage(&storage) || !BootTimingHandoffInstallVolumes(&volumes) ||
+        !BootTimingHandoffInstallAccess(&access) || !BootTimingHandoffInstallPolicy(&policy) ||
+        !BootInstallPolicyValid(policy) || !GenericSataVolumeHandoffMatches(storage, volumes, access))
+        return false;
+    auto* parent = AhciGenericBootParent(storage);
+    if (!parent || storage.espBlockSize != 512) return false;
+    const auto status = AhciReadOnlyGetStatus();
+    const auto physical = status.physicalSectorBytes;
+    const VolumeExtent bytes{storage.espStartLba * 512, storage.espSectors * 512};
+    if (!status.ready || status.quarantined || status.logicalSectorBytes != 512 || physical < 512 ||
+        (physical & (physical - 1)) || bytes.start % physical || bytes.length % physical ||
+        storage.espStartLba > status.sectors || storage.espSectors > status.sectors - storage.espStartLba)
+        return false;
+    out = {parent, storage.espPartitionNumber, GenericPartUuid(storage.espPartUuid), bytes};
+    return true;
+}
+
+Device* GenericEspAliasLocked(const EspAnchor& anchor, uint64_t epoch)
+{
+    const auto* esp = g_genericNormal.Esp();
+    if (g_genericMode != GenericMode::Normal || !epoch || epoch != g_genericInventory ||
+        epoch != g_genericPinnedBootEpoch || anchor.parent != g_genericPinnedBootParent ||
+        !esp || esp->mode != VolumeMode::ReadOnly || esp->alias.entry != anchor.entry ||
+        !(esp->uuid == anchor.uuid) || !(esp->bytes == anchor.bytes))
+        return nullptr;
+
+    Device* alias = nullptr;
+    for (size_t i = 0; i < g_deviceCount; ++i) {
+        const auto& binding = g_genericBindings[i];
+        if (binding.parent != anchor.parent || VolumeLocked(binding) != esp) continue;
+        if (alias) return nullptr;
+        alias = g_devices[i];
+    }
+    return alias;
+}
+
+bool OwnsGenericEspLocked(Device* esp, uint64_t serial, const Process* caller)
+{
+    const auto& lease = g_espWriter;
+    return caller && serial && lease.serial == serial && lease.alias == esp &&
+        lease.owner == caller && lease.incarnation == caller->incarnation;
+}
+
+bool BeginGenericEspIo(Device* esp, uint64_t serial, uint64_t offset, uint64_t length,
+                       DeviceGptAlias& out)
+{
+    const auto* caller = reinterpret_cast<const Process*>(WriteCaller());
+    SpinLockAcquire(&g_deviceLock);
+    SpinLockAcquire(&g_writeLock);
+    auto& lease = g_espWriter;
+    const auto& range = lease.partition.bytes;
+    const bool admitted = OwnsGenericEspLocked(esp, serial, caller) && !lease.inIo &&
+        lease.epoch == g_genericInventory && !g_writes.Closed() &&
+        offset <= range.length && length <= range.length - offset &&
+        g_writes.Enter(reinterpret_cast<uintptr_t>(caller));
+    if (admitted) {
+        lease.inIo = true;
+        out = lease.partition;
+    }
+    SpinLockRelease(&g_writeLock);
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+void EndGenericEspIo()
+{
+    SpinLockAcquire(&g_writeLock);
+    g_espWriter.inIo = false;
+    g_writes.Leave();
+    SpinLockRelease(&g_writeLock);
+}
+} // namespace
+
+Device* DeviceGenericEspAlias(uint64_t inventoryEpoch)
+{
+    EspAnchor anchor{};
+    if (!ReadGenericEspAnchor(anchor)) return nullptr;
+    SpinLockAcquire(&g_deviceLock);
+    auto* result = GenericEspAliasLocked(anchor, inventoryEpoch);
+    SpinLockRelease(&g_deviceLock);
+    return result;
+}
+
+uint64_t DeviceBeginGenericEspWriter(Device* esp, uint64_t inventoryEpoch)
+{
+    const auto* caller = reinterpret_cast<const Process*>(WriteCaller());
+    EspAnchor anchor{};
+    if (!esp || !caller || !caller->incarnation || !ReadGenericEspAnchor(anchor)) return 0;
+    SpinLockAcquire(&g_deviceLock);
+    const auto* binding = BindingLocked(esp);
+    SpinLockAcquire(&g_writeLock);
+    const bool admitted = binding && GenericEspAliasLocked(anchor, inventoryEpoch) == esp &&
+        !g_espWriter.serial && g_espSerial != UINT64_MAX && !g_privateBootWrite.parent &&
+        !g_writes.Closed() && g_blockLeases.AllowOrdinary(reinterpret_cast<uintptr_t>(anchor.parent),
+                anchor.bytes.start, anchor.bytes.length) &&
+        g_blockLeases.AllowOrdinary(reinterpret_cast<uintptr_t>(esp), 0, anchor.bytes.length) &&
+        g_writes.Enter(reinterpret_cast<uintptr_t>(caller));
+    uint64_t serial = 0;
+    if (admitted) {
+        serial = ++g_espSerial;
+        g_espWriter = {esp, binding->partition, caller, caller->incarnation, inventoryEpoch, serial, false};
+        ++g_genericInflight;
+    }
+    SpinLockRelease(&g_writeLock);
+    SpinLockRelease(&g_deviceLock);
+    return serial;
+}
+
+bool DeviceOwnsGenericEspWriter(Device* esp, uint64_t writer)
+{
+    const auto* caller = reinterpret_cast<const Process*>(WriteCaller());
+    SpinLockAcquire(&g_writeLock);
+    const bool owned = OwnsGenericEspLocked(esp, writer, caller);
+    SpinLockRelease(&g_writeLock);
+    return owned;
+}
+
+int DeviceWriteGenericEsp(Device* esp, uint64_t writer, uint64_t offset, const void* input, uint64_t length)
+{
+    if (!input || !length || offset % 512 || length % 512 || length > INT32_MAX) return -22;
+    DeviceGptAlias scope{};
+    if (!BeginGenericEspIo(esp, writer, offset, length, scope)) return -30;
+    const int result = AhciGenericDataWrite({scope.parent, scope.bytes}, scope.bytes.start + offset, input, length);
+    EndGenericEspIo();
+    return result;
+}
+
+int DeviceFlushGenericEsp(Device* esp, uint64_t writer)
+{
+    DeviceGptAlias scope{};
+    if (!BeginGenericEspIo(esp, writer, 0, 0, scope)) return -30;
+    const int result = AhciGenericDataFlush({scope.parent, scope.bytes});
+    EndGenericEspIo();
+    return result;
+}
+
+bool DeviceEndGenericEspWriter(Device* esp, uint64_t writer)
+{
+    const auto* caller = reinterpret_cast<const Process*>(WriteCaller());
+    SpinLockAcquire(&g_deviceLock);
+    SpinLockAcquire(&g_writeLock);
+    const bool owned = OwnsGenericEspLocked(esp, writer, caller) && !g_espWriter.inIo;
+    if (owned) {
+        g_espWriter = {};
+        --g_genericInflight;
+        g_writes.Leave();
+    }
+    SpinLockRelease(&g_writeLock);
+    SpinLockRelease(&g_deviceLock);
+    return owned;
+}
+#endif
+
 bool DeviceGenericBootCheckView(Device* data)
 {
     SpinLockAcquire(&g_deviceLock);

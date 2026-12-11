@@ -8,11 +8,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "fatfs_glue.h"
+#include "device_storage_policy.h"
 #include "klog.h"
 #include "vfs.h"
 #include "diskio.h"
 namespace {bool readOnly=true,roError=false,failWrite=false;unsigned writes=0;bool barrier=false;
 bool lease=false;
+unsigned espWrites=0, espFlushes=0;
+bool espFault=false;
+brook::Device* espDevice=nullptr;
+constexpr uint64_t EspToken=47;
 uint8_t logDrive=6;
 unsigned logAttempts=0,ringEntries=0;
 char diagnosticLine[256]{};
@@ -25,6 +30,19 @@ DeviceWriteResult DeviceWriteWithAdmission(Device*,uint64_t,const void*,uint64_t
     if (barrier) return {-30, DeviceWriteAdmission::ShutdownBarrier};
     ++writes;
     return {failWrite?-5:int(n), DeviceWriteAdmission::Admitted};}
+bool DeviceOwnsGenericEspWriter(Device* device, uint64_t writer) {
+    return espDevice && device == espDevice && writer == EspToken;
+}
+int DeviceWriteGenericEsp(Device* device, uint64_t writer, uint64_t offset, const void*, uint64_t bytes) {
+    assert(device == espDevice && writer == EspToken && offset == 512 && bytes == 512);
+    ++espWrites;
+    return espFault ? -30 : int(bytes);
+}
+int DeviceFlushGenericEsp(Device* device, uint64_t writer) {
+    assert(device == espDevice && writer == EspToken);
+    ++espFlushes;
+    return 0;
+}
 uint32_t DeviceCountRaw(){return 2;}
 bool DeviceRegistryCorrupted(){return false;}
 void DeviceDumpRegistry(){}
@@ -94,6 +112,31 @@ int main(){
     FatFsReleasePrivateBootWriter(9);
     assert(FatFsAcquireDrive(9,&ro) && ro);
     FatFsReleaseDrive(9);
+
+    Device generic{reinterpret_cast<DeviceOps*>(&ops),"generic-esp",DeviceType::Block,&ops};
+    espDevice = &generic;
+    assert(!FatFsAcquireGenericEspWriter(9,&generic,EspToken)); // existing read-only attachment
+    assert(FatFsAcquireGenericEspWriter(8,&generic,EspToken));
+    assert(FatFsBoundDevice(8) == &generic);
+    assert(!FatFsAcquireGenericEspWriter(7,&generic,EspToken));
+    assert(!FatFsBindDrive(8,&generic) && !FatFsBindDrive(7,&generic));
+    assert(!FatFsAcquireDrive(8,&ro) && !FatFsAcquirePrivateBootWriter(8,&generic));
+    FatFsReleaseDrive(8);
+    FatFsReleaseGenericEspWriter(8,EspToken+1);
+    assert(!FatFsAcquireDrive(8,&ro) && FatFsBoundDevice(8) == &generic);
+    assert(disk_read(8,reinterpret_cast<BYTE*>(data),1,1)==RES_OK);
+    assert(disk_write(8,reinterpret_cast<BYTE*>(data),1,1)==RES_OK);
+    assert(disk_ioctl(8,CTRL_SYNC,nullptr)==RES_OK && espFlushes==1);
+    espFault=true;
+    assert(disk_write(8,reinterpret_cast<BYTE*>(data),1,1)==RES_ERROR);
+    espFault=false;
+    assert(disk_ioctl(8,CTRL_SYNC,nullptr)==RES_ERROR); // metadata loss remains sticky
+    FatFsReleaseGenericEspWriter(8,EspToken);
+    assert(!FatFsBoundDevice(8) && !FatFsAcquireDrive(8,&ro));
+    assert(FatFsAcquireGenericEspWriter(8,&generic,EspToken));
+    assert(disk_ioctl(8,CTRL_SYNC,nullptr)==RES_OK);
+    FatFsReleaseGenericEspWriter(8,EspToken);
+    assert(espWrites==2 && espFlushes==3 && writes==1);
 
     // Aliases stay disqualifying even after a normal mount is released.
     assert(!FatFsBindExclusiveDrive(2,&a));assert(!FatFsBindExclusiveDrive(0,&c));
