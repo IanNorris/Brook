@@ -1498,6 +1498,13 @@ add_executable(brkvolctl "${BROOK_ROOT}/tools/brookvol/brkvolctl.cpp")
 target_link_libraries(brkvolctl PRIVATE brook_crypt_host)
 target_compile_options(brkvolctl PRIVATE -Wall -Wextra -Werror -O2)
 add_test(NAME test_brkvolctl COMMAND bash "${BROOK_ROOT}/tools/brookvol/test_brkvolctl.sh" $<TARGET_FILE:brkvolctl>)
+add_host_test(test_tpm2_seal
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp")
+target_link_libraries(test_tpm2_seal PRIVATE brook_crypt_host)
+target_compile_options(test_tpm2_seal PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+target_compile_definitions(test_tpm2_seal PRIVATE
+    "BROOK_TPM2_TRANSCRIPT=\"${BROOK_ROOT}/src/tests/test_tpm2_seal/transcript.txt\"")
 
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
