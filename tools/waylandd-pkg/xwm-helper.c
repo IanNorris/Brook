@@ -20,9 +20,22 @@
 #include "xwm-wire.h"
 #include "xwm-selection.h"
 #include "xdnd-wire.h"
+#include <xcb/xtest.h>
 
+struct xwm_dnd_in {
+    struct xclip transfer;
+    uint64_t generation,deadline;
+    xcb_window_t owner,source,proxy;
+    xcb_atom_t types[3];
+    uint32_t version,formats;
+    int armed,visible,accept,wants_copy,released,drop_pending,drop_sent;
+};
 struct xwm_dnd {
     struct xclip transfer;
+    struct xwm_dnd_in incoming;
+    uint64_t next_incoming;
+    xcb_atom_t type_list,incoming_property;
+    int xtest;
     uint64_t generation,deadline;
     xcb_window_t target,proxy;
     xcb_atom_t selection,aware,proxy_property,enter,position,leave,drop,status,finished,copy,uri;
@@ -918,11 +931,12 @@ int main(int argc,char **argv) {
             success=event(&wm,e);free(e);continue;
         }
         if (work==64 || commands==64) continue;
-        struct pollfd fds[2+2*(XCLIP_MAX_SERVES+2)]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
+        struct pollfd fds[2+3*(XCLIP_MAX_SERVES+2)]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
             {wm.control,POLLIN|(wm.stream.count?POLLOUT:0),0}};
         unsigned nfds=2+xclip_poll_fds(&wm.clip,fds+2,XCLIP_MAX_SERVES+2);
         nfds+=xclip_io_fds(&wm.dnd.transfer,fds+nfds,XCLIP_MAX_SERVES+2);
-        int timeout=wm.cursor_live?100:wm.dnd.generation?250:-1;
+        nfds+=xclip_io_fds(&wm.dnd.incoming.transfer,fds+nfds,XCLIP_MAX_SERVES+2);
+        int timeout=wm.cursor_live?100:(wm.dnd.generation || wm.dnd.incoming.generation)?250:-1;
         const int clip_timeout=xclip_timeout_ms(&wm.clip);
         if (clip_timeout>=0 && (timeout<0 || clip_timeout<timeout)) timeout=clip_timeout;
         if (poll(fds,nfds,timeout)<0 && errno!=EINTR) { success=0;break; }

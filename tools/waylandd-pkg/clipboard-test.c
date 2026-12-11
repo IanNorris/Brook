@@ -180,6 +180,100 @@ static int control(const char *request,size_t length,char *reply,size_t capacity
     return 1;
 }
 
+static uint32_t x_test_releases;
+static void x_test_button(void *data,struct wl_pointer *pointer,uint32_t serial,
+                          uint32_t time,uint32_t button,uint32_t state) {
+    (void)data;(void)pointer;(void)serial;(void)time;
+    if (button==0x110 && state==WL_POINTER_BUTTON_STATE_RELEASED) ++x_test_releases;
+}
+static const struct wl_pointer_listener x_pointer_events={.button=x_test_button};
+static struct xdnd_packet read_drag_packet(int socket,uint32_t wanted,int *fd) {
+    char message[CLIP_WIRE_MAX];
+    struct xdnd_packet packet;
+    for (;;) {
+        const ssize_t n=clip_wire_receive(socket,message,sizeof(message),fd);
+        assert(n>0 && xdnd_decode(message,(size_t)n,*fd,&packet));
+        if (packet.operation==wanted) return packet;
+        assert(*fd<0);
+    }
+}
+static void test_wayland_inbound(struct peer *a,struct peer *b,struct peer **both) {
+    int proxy[2];assert(socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,proxy)==0);
+    clipboard_xwm_attach(proxy[0]);
+    struct wl_surface *source=wl_compositor_create_surface(a->compositor);
+    struct wl_surface *target=wl_compositor_create_surface(b->compositor);
+    struct wl_pointer *x_pointer=wl_seat_get_pointer(a->seat);
+    wl_pointer_add_listener(x_pointer,&x_pointer_events,NULL);
+    pump(both,2);
+    struct brook_surface *x=wl_resource_get_user_data(
+        wl_client_get_object(a->server_side,wl_proxy_get_id((struct wl_proxy *)source)));
+    struct brook_surface *native=wl_resource_get_user_data(
+        wl_client_get_object(b->server_side,wl_proxy_get_id((struct wl_proxy *)target)));
+    struct brook_seat_client *seat=seat_for_resource(
+        wl_client_get_object(a->server_side,wl_proxy_get_id((struct wl_proxy *)a->seat)));
+    struct brook_xwindow xwindow={.surface=x,.state={.window=202,.flags=BXWM_MAPPED,.serial=42}};
+    x->role=4;x->wm_id=3;x->xwindow=&xwindow;x->xwayland_serial=42;
+    x->xwayland_generation=g_xwayland_generation;native->wm_id=4;
+    g_xwayland_client=a->server_side;
+    seat->buttons=1;seat->drag_press_serial=111;seat->drag_press_surface=x->resource;
+    seat->drag_press_window=3;seat->drag_press_token=141;
+    test_drag_origin=3;test_press_token=141;
+    test_drag_sample=(BrookWmDragSample){.target=3,.target_incarnation=1003,.revision=1,
+        .state=BROOK_WM_DRAG_HELD,.local_x=20,.local_y=20};
+
+    int fd=-1;const uint32_t owner=203;
+    assert(xdnd_send(proxy[1],XDND_IN_SOURCE,46,owner,0,0,0,1,-1));pump(both,2);
+    struct xdnd_packet packet=read_drag_packet(proxy[1],XDND_IN_CLAIM,&fd);
+    assert(packet.peer==202 && packet.window==owner && !dnd_active());
+    assert(xdnd_send(proxy[1],XDND_IN_READY,45,owner,0,0,0,1,-1));pump(both,2);
+    assert(!dnd_active());
+    assert(xdnd_send(proxy[1],XDND_IN_READY,46,owner,0,0,0,1,-1));pump(both,2);
+    packet=read_drag_packet(proxy[1],XDND_IN_ROUTE,&fd);
+    assert(dnd_active() && !packet.accepted && !x_test_releases);
+
+    test_drag_sample.target=4;test_drag_sample.target_incarnation=1004;
+    ++test_drag_sample.revision;
+    dnd_pump_route(40);pump(both,2);
+    packet=read_drag_packet(proxy[1],XDND_IN_ROUTE,&fd);
+    assert(packet.accepted && !b->drag_offer);
+    assert(xdnd_send(proxy[1],XDND_IN_TYPES,46,owner,XDND_URI,0,0,0,-1));pump(both,2);
+    assert(b->drag_offer && has_offer(b,"text/uri-list"));
+    const uint32_t copy=WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    wl_data_offer_accept(b->drag_offer,b->drag_serial,"text/uri-list");
+    wl_data_offer_set_actions(b->drag_offer,copy,copy);
+    pump(both,2);
+    do packet=read_drag_packet(proxy[1],XDND_IN_ACCEPT,&fd);while (!packet.accepted);
+    const unsigned drops=b->drag_drops;
+    assert(xdnd_send(proxy[1],XDND_IN_DROP,46,owner,0,0,0,0,-1));pump(both,2);
+    assert(b->drag_drops==drops && !x_test_releases);
+
+    test_drag_sample.state=BROOK_WM_DRAG_RELEASED;++test_drag_sample.revision;
+    dnd_pump_route(41);pump(both,2);
+    packet=read_drag_packet(proxy[1],XDND_IN_RELEASE,&fd);
+    assert(packet.accepted && x_test_releases==1 && !dnd_pointer_owned());
+    assert(xdnd_send(proxy[1],XDND_IN_DROP,46,owner,0,0,0,0,-1));pump(both,2);
+    assert(b->drag_drops==drops+1);
+
+    int pipes[2];assert(pipe2(pipes,O_CLOEXEC)==0);
+    wl_data_offer_receive(b->drag_offer,"text/uri-list",pipes[1]);close(pipes[1]);pump(both,2);
+    packet=read_drag_packet(proxy[1],XDND_IN_FETCH,&fd);
+    assert(packet.formats==XDND_URI && fd>=0);
+    static const char uri[]="file:///data/home/X%20sender.png\r\n";
+    assert(write(fd,uri,sizeof(uri)-1)==sizeof(uri)-1);close(fd);
+    char result[128];size_t count=drain(pipes[0],result,sizeof(result),both,2);
+    assert(count==sizeof(uri)-1 && !memcmp(result,uri,count));
+    wl_data_offer_finish(b->drag_offer);
+    wl_data_offer_destroy(b->drag_offer);b->drag_offer=NULL;
+    pump(both,2);
+    packet=read_drag_packet(proxy[1],XDND_IN_FINISH,&fd);
+    assert(packet.accepted && !g_dnd.source && g_clip.kind==CLIP_NONE);
+    clipboard_xwm_attach(-1);close(proxy[1]);
+    x->wm_id=native->wm_id=0;x->xwindow=NULL;x->role=0;g_xwayland_client=NULL;
+    wl_pointer_destroy(x_pointer);
+    wl_surface_destroy(source);wl_surface_destroy(target);pump(both,2);
+    printf("WAYLAND_XDND_X2W_PASS exact native press binding, pre-release drop rejected, escaped URI transfer\n");
+}
+
 static void test_wire(void) {
     const char *mimes[]={"text/plain;charset=utf-8","bad mime","image/png","noslash"};
     char out[CLIP_WIRE_MAX];size_t n=clip_wire_format(out,sizeof(out),CLIP_WIRE_OFFER,mimes,4);
@@ -408,6 +502,8 @@ int main(void) {
     wl_surface_destroy(drag_surfaces[0]);
     pump(both,2);
     printf("WAYLAND_DND_TEST_PASS uri-list, accepted drop, stale press, outside release, incompatible offer, recycled and destroyed targets\n");
+
+    test_wayland_inbound(&a,&b,both);
 
     /* 7. CLEAR, and a Wayland source that goes away clears its selection. */
     assert(control("SET 1 text/plain\nz",18,reply,sizeof(reply),&got,both,2) && got==3);

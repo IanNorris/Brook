@@ -58,7 +58,7 @@ struct xclip {
     int owns;
     int (*request)(void *context,const char *mime,int fd);
     void *request_context;
-    xcb_window_t requestor_target,requestor_proxy;
+    xcb_window_t requestor_target,requestor_proxy,expected_owner;
     uint32_t requestor_client_mask;
     xcb_timestamp_t owned_at;
     char offer[CLIP_WIRE_MAX_MIMES][CLIP_WIRE_MIME_MAX+1];unsigned offer_count;
@@ -189,22 +189,36 @@ static void xclip_fetch_start(xcb_connection_t *c,struct xclip *x) {
     while (x->fetches && x->fetches->state==0) {
         struct xclip_fetch *f=x->fetches;
         if (!f->target) { xclip_fetch_free(x);continue; }
+        if (x->expected_owner) {
+            /* Enqueue conversion under the same short local server grab as
+             * the owner check, including a resumed queued fetch. */
+            xcb_grab_server(c);
+            xcb_get_selection_owner_reply_t *owner=xcb_get_selection_owner_reply(c,
+                xcb_get_selection_owner(c,x->clipboard),NULL);
+            const int matches=owner && owner->owner==x->expected_owner;
+            free(owner);
+            if (!matches) { xcb_ungrab_server(c);xclip_fetch_free(x);continue; }
+        }
         xcb_delete_property(c,x->window,x->data_property);
         xcb_convert_selection(c,x->window,x->clipboard,f->target,x->data_property,XCB_CURRENT_TIME);
+        if (x->expected_owner) xcb_ungrab_server(c);
         f->state=1;f->deadline=xclip_now_ms()+XCLIP_DEADLINE_MS;
     }
 }
-static void xclip_fetch_queue(xcb_connection_t *c,struct xclip *x,const char *mime,int fd) {
+static void xclip_fetch_queue_target(xcb_connection_t *c,struct xclip *x,xcb_atom_t target,int fd) {
     struct xclip_fetch *f=calloc(1,sizeof(*f));
     if (!f) { close(fd);return; }
     int flags=fcntl(fd,F_GETFL);
     if (flags>=0) (void)fcntl(fd,F_SETFL,flags|O_NONBLOCK);
     f->fd=fd;
-    f->target=!strncmp(mime,"text/plain",10)?x->utf8:xclip_intern(c,mime);
+    f->target=target;
     struct xclip_fetch **link=&x->fetches;
     while (*link) link=&(*link)->next;
     *link=f;
     xclip_fetch_start(c,x);
+}
+static void xclip_fetch_queue(xcb_connection_t *c,struct xclip *x,const char *mime,int fd) {
+    xclip_fetch_queue_target(c,x,!strncmp(mime,"text/plain",10)?x->utf8:xclip_intern(c,mime),fd);
 }
 /* Reads (and deletes) data_property; 1 ok, 0 failure. *incr set for INCR. */
 static int xclip_read_property(xcb_connection_t *c,struct xclip *x,struct xclip_buffer *out,int *incr) {

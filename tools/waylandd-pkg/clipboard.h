@@ -450,7 +450,8 @@ static void clipboard_xwm_attach(int fd) {
     if (g_clip.xwm_fd>=0) close(g_clip.xwm_fd);
     g_clip.xwm_fd=fd;
     if (fd<0) {
-        if (g_dnd.x_generation) dnd_end(0,1);
+        if (g_dnd.x_generation || g_dnd.in_generation) dnd_end(0,1);
+        g_dnd_in_claim.generation=0;
         if (g_clip.kind==CLIP_X11) clip_clear();
         return;
     }

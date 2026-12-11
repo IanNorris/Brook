@@ -152,7 +152,7 @@ _Static_assert(sizeof(struct brook_wm_event) == 12 &&
 static struct wl_display *g_display = NULL;
 static uint32_t next_serial(void);
 static void dnd_resource_gone(struct wl_resource *);
-static int dnd_active(void);
+static int dnd_pointer_owned(void);
 static void dnd_motion(struct wl_resource *,uint32_t,wl_fixed_t,wl_fixed_t);
 static void dnd_drop(uint32_t);
 static void dnd_end(int,int);
@@ -3910,7 +3910,7 @@ static void dispatch_window_event(struct brook_surface *surface,
         }
     // During an admitted drag only the global route may update or drop it.
     // Per-window queues can still contain pointer events from before admission.
-    if (dnd_active() && (event->type==EVT_MOUSE_MOVE || event->type==EVT_MOUSE_BTN_UP ||
+    if (dnd_pointer_owned() && (event->type==EVT_MOUSE_MOVE || event->type==EVT_MOUSE_BTN_UP ||
         event->type==EVT_MOUSE_BTN_DOWN || event->type==EVT_MOUSE_SCROLL ||
         event->type==EVT_MOUSE_RELATIVE)) return;
     xwayland_window_event(surface,event->type);
