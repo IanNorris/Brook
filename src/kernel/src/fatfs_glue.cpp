@@ -336,9 +336,9 @@ DRESULT disk_write(BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)
     uint64_t len    = static_cast<uint64_t>(count)  * SECTOR_SIZE;
 
 #if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
-    const auto writer = brook::GenericEspWriter(pdrv);
-    const auto result = writer ? brook::DeviceWriteResult{
-        brook::DeviceWriteGenericEsp(dev, writer, offset, buff, len), brook::DeviceWriteAdmission::Admitted
+    const auto espWriter = brook::GenericEspWriter(pdrv);
+    const auto result = espWriter ? brook::DeviceWriteResult{
+        brook::DeviceWriteGenericEsp(dev, espWriter, offset, buff, len), brook::DeviceWriteAdmission::Admitted
     } : brook::DeviceWriteWithAdmission(dev, offset, buff, len);
 #else
     const auto result = brook::DeviceWriteWithAdmission(dev, offset, buff, len);
