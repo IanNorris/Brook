@@ -407,8 +407,8 @@ uint32_t g_dpPausedHeads = 0;
 uint32_t g_standbyOwned = 0, g_standbyBlanked = 0;
 // Injected link-loss events (`display hpd`, `display unlink`): forced-low HPD
 // per head, and a pending synthetic HPD event / matching plug for the watcher.
-uint32_t g_dpHpdForcedLow = 0, g_dpInjectedPlug = 0, g_dpPlugThisTick = 0;
-bool g_dpInjectedEvent = false;
+uint32_t g_dpHpdForcedLow = 0, g_dpInjectedPlug = 0;
+uint32_t g_dpInjectedEvents = 0;
 uint32_t g_dpReadmits[2]{}, g_dpInjectedUnlinks[2]{}, g_dpInjectedHpd[2]{};
 uint32_t DisplayTickUnavailableLocked();
 const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
@@ -1675,13 +1675,13 @@ void RememberDpStream(unsigned head)
             g_backend.rd(0x616550 + base), dp);
 }
 
-bool DpCommittedSourceReady(unsigned head, DpWatchIo& io)
+bool DpCommittedVideoReady(unsigned head, DpWatchIo& io)
 {
     const auto& recovery = g_dpReconnect[head];
     const auto& stream = g_dpStream[head];
     const auto route = kDpWatchRoutes[head];
     return stream.tuSize && nvdisp::ReadDpLiveSource(io, route.sor, route.link)
-        .Ready(recovery.rate, recovery.lanes, stream.enhancedFraming);
+        .VideoReady(recovery.rate, recovery.lanes, stream.enhancedFraming);
 }
 
 void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
@@ -1733,8 +1733,9 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
                ReadDpExact(aux, kDpcdLaneStatus, result.stat, 3) &&
                DpLinkTrained(result.stat, recovery.lanes);
     };
-    const auto sourceReady = [&] {
-        return current() && DpPresenterModeIntact(head) && DpCommittedSourceReady(head, io);
+    const auto videoReady = [&] {
+        return !recovery.injectedPending && current() && DpPresenterModeIntact(head) &&
+               DpCommittedVideoReady(head, io);
     };
     const auto readmit = [&] {
         aux.Release();
@@ -1745,7 +1746,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         result.stage = "existing link trained, confirming";
     };
     if (g_dpWatch[head].state == DpLinkState::Trained &&
-        sinkTrained() && sourceReady()) {
+        sinkTrained() && videoReady()) {
         readmit();
         return;
     }
@@ -1778,7 +1779,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         if (routeCurrent) recovery.Attempt(ApicTickCount(), 0);
         return;
     }
-    if (sinkTrained() && sourceReady()) {
+    if (sinkTrained() && videoReady()) {
         readmit();
         if (traceRequest) DpTraceReport(traceCapture);
         return;
@@ -1804,14 +1805,17 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
             KPrintf("nv-dp-watch: head=%u source=%s d0=%x caps=%02x%02x%02x%02x lane=%02x%02x%02x\n",
                     head, DpLiveSourceResultName(prepared), power, caps[0], caps[1], caps[2], caps[3],
                     observed[0], observed[1], observed[2]);
-            KPrintf("nv-dp-watch: head=%u source regs sor=%x/%x state=%x lanes=%x/%x seq=%x clk=%x ctl=%x\n",
+            KPrintf("nv-dp-watch: head=%u source regs sor=%x/%x state=%x lanes=%x/%x seq=%x clk=%x ctl=%x pattern=%08x\n",
                     head, before.sorPower, after.sorPower, after.sorState, before.lanePower,
-                    after.lanePower, after.laneSequence, before.clock, before.control);
+                    after.lanePower, after.laneSequence, before.clock, before.control, after.pattern);
             native.stage = DpLiveSourceResultName(prepared);
             rmIdle = prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored ||
                      prepared == DpLiveSourceResult::ConfigMismatch;
             if (prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored) {
-                if (sourceReady()) RunDpNativeTrainingLocked(head, io, aux, link, native, true);
+                // TPS1 or another non-video pattern blocks readmission, but is
+                // the expected starting point for repairing an injected loss.
+                if (sourceCurrent() && after.Ready(recovery.rate, recovery.lanes, stream.enhancedFraming))
+                    RunDpNativeTrainingLocked(head, io, aux, link, native, true);
                 else { rmIdle = false; native.stage = "source changed before training"; }
             }
         }
@@ -1907,7 +1911,9 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
         g_backend.nowUs() - flip.armedAtUs >= uint64_t(flip.frameUs)*3;
     if (!hpdEvent && !missedVblanks && now < watch.nextSample) return false;
     const auto route = kDpWatchRoutes[head];
-    if (DpHeadHeld(head)) {
+    // A debug HPD-low intentionally changes the recovery gate, not the real
+    // AUX/HPD observation or its loss/reconnect counters.
+    if (DpHeadHeld(head) || (__atomic_load_n(&g_dpHpdForcedLow, __ATOMIC_ACQUIRE) & (1u << head))) {
         watch.nextSample = now + 2000;
         return false;
     }
@@ -1998,7 +2004,7 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
 #if defined(BROOK_NV_GSP)
     // IRQ_HPD from training is useful for an early sample. Only a real
     // matching plug and an elapsed quiet period can refill an exhausted budget.
-    reconnect.ObservePlug(now, (freshHpd & g_dpRmDisplayId[head]) != 0 || (g_dpPlugThisTick & (1u << head)));
+    reconnect.ObservePlug(now, (freshHpd & g_dpRmDisplayId[head]) != 0);
 #else
     (void)freshHpd;
 #endif
@@ -2015,7 +2021,7 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
 #if defined(BROOK_NV_GSP)
     if (canConfirm && reconnect.paused) {
         DpWatchIo io;
-        canConfirm = DpCommittedSourceReady(head, io);
+        canConfirm = DpCommittedVideoReady(head, io);
     }
 #endif
     if (reconnect.Observe(now, canConfirm)) {
@@ -2048,7 +2054,7 @@ void TryDpRecoveryLocked(unsigned head, uint64_t now)
     }
     DpWatchIo io;
     const bool trainedWithStaleSource = watch.state == nvdisp::DpLinkState::Trained &&
-                                       !DpCommittedSourceReady(head, io);
+                                       !DpCommittedVideoReady(head, io);
     if (!trainedWithStaleSource && !recovery.NeedsRelink(watch.state)) {
         if (stalled && g_dpReadmission[head].Log(now))
             KPrintf("nv-dp-watch: head=%u readmit=awaiting-LOADV hpd=1 train=0\n", head);
@@ -2304,10 +2310,9 @@ bool StandbyTickLocked(uint64_t now, uint64_t inputSequence, bool inhibited)
     return ops.repaint;
 }
 
-// Injected KVM link loss: force the source's main link from video to TPS1
-// (the stream stops; the sink loses EQ/symbol lock as after a KVM switch).
-// The SOR, head, clock and route stay programmed; nv-dp-watch then sees the
-// link untrained and runs its ordinary pause / relink / readmit path.
+// Force the source from video to TPS1 while keeping the SOR, head, clock
+// and route programmed. Arm the paused recovery directly because the sink
+// can keep reporting trained. This tests recovery, not a physical HPD drop.
 bool DpInjectUnlinkLocked(unsigned head, const char* why)
 {
     const auto route = kDpWatchRoutes[head];
@@ -2315,15 +2320,27 @@ bool DpInjectUnlinkLocked(unsigned head, const char* why)
         KPrintf("nv-dp-watch: head=%u INJECTED %s refused: route not attached or head not live\n", head, why);
         return false;
     }
-    const uint32_t reg = ((route.link & 1) ? 0x61c110 : 0x61c12c) + route.sor * 0x800;
+    using namespace nvdisp;
+#if defined(BROOK_NV_GSP)
+    RememberDpStream(head);
+#endif
+    if (!g_dpReconnect[head].lanes) {
+        KPrintf("nv-dp-watch: head=%u INJECTED %s refused: missing committed lanes\n", head, why);
+        return false;
+    }
+    const uint32_t reg = DpSourcePatternRegister(route.sor, route.link);
     const uint32_t before = g_backend.rd(reg);
+    (void)PauseDpPresentLocked(head);
+    g_dpReconnect[head].InjectedUnlink(ApicTickCount());
     NvDisplayMarkWritten();
-    g_backend.wr(reg, (before & ~0x1f1f1f1fu) | 0x01010101u);
-    ++g_dpInjectedUnlinks[head];
+    g_backend.wr(reg, (before & ~DpSourcePatternMask) | DpSourcePatternTps1);
+    const uint32_t after = g_backend.rd(reg);
+    const bool applied = DpSourcePatternIs(after, DpSourcePatternTps1, g_dpReconnect[head].lanes);
+    if (applied) ++g_dpInjectedUnlinks[head];
     g_dpWatch[head].nextSample = 0;
-    KPrintf("nv-dp-watch: head=%u INJECTED %s: SOR%u link %u main link forced to TPS1 (pattern %08x -> %08x); recovery left to nv-dp-watch\n",
-            head, why, route.sor, route.link, before, g_backend.rd(reg));
-    return true;
+    KPrintf("nv-dp-watch: head=%u INJECTED %s: SOR%u link %u TPS1=%u pattern %08x -> %08x; recovery armed\n",
+            head, why, route.sor, route.link, unsigned(applied), before, after);
+    return applied;
 }
 
 void StandbyStatusLocked(BridgeReplyBuffer<DebugChannelSend>* lines, unsigned count)
@@ -2375,6 +2392,7 @@ void StandbyStatusLocked(BridgeReplyBuffer<DebugChannelSend>* lines, unsigned co
         line.text(","); line.field("in_state_ms", s.standbyAt ? now - s.standbyAt : 0);
         line.text(","); line.field("watch_readmits", g_dpReadmits[h]);
         line.text(","); line.field("injected_unlinks", g_dpInjectedUnlinks[h]);
+        line.text(","); line.field("injected_recovery_pending", g_dpReconnect[h].injectedPending);
         line.text(","); line.field("injected_hpd", g_dpInjectedHpd[h]);
         line.text(",\"watch_state\":"); line.quoted(DpWatchStateName(g_dpWatch[h].state));
         line.text(","); line.field("watch_paused", g_dpReconnect[h].paused);
@@ -2415,12 +2433,11 @@ void DpWatchThread(void*)
         uint32_t freshHpd = 0;
         uint32_t publish = 0;
         if (standby) repaint |= StandbyTickLocked(now, inputSequence, inhibited);
-        g_dpPlugThisTick = __atomic_exchange_n(&g_dpInjectedPlug, 0u, __ATOMIC_ACQ_REL);
-        if (__atomic_exchange_n(&g_dpInjectedEvent, false, __ATOMIC_ACQ_REL)) {
-            hpdEvent = true;
-            KPrintf("nv-dp-watch: INJECTED HPD event plug=%x forced_low=%x\n", g_dpPlugThisTick,
-                    __atomic_load_n(&g_dpHpdForcedLow, __ATOMIC_ACQUIRE));
-        }
+        const uint32_t injectedPlug = __atomic_exchange_n(&g_dpInjectedPlug, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t injectedEvents = __atomic_exchange_n(&g_dpInjectedEvents, 0u, __ATOMIC_ACQ_REL);
+        if (injectedEvents)
+            KPrintf("nv-dp-watch: INJECTED HPD event heads=%x plug=%x forced_low=%x\n", injectedEvents,
+                    injectedPlug, __atomic_load_n(&g_dpHpdForcedLow, __ATOMIC_ACQUIRE));
 #if defined(BROOK_NV_GSP)
         if (g_dpRecoverEnabled && NvGspDispRmInfoGet().rmUp) {
             if (!subscribed) {
@@ -2437,7 +2454,7 @@ void DpWatchThread(void*)
         }
 #endif
         for (unsigned head = 0; head < 2; ++head)
-            repaint |= PollDisplayLink(head, now, hpdEvent, freshHpd);
+            repaint |= PollDisplayLink(head, now, hpdEvent || (injectedEvents & (1u << head)), freshHpd);
 #if defined(BROOK_NV_GSP)
         if (g_dpRecoverEnabled && NvGlassPausedHeadMask()) {
             g_driver.Tick(DisplayTickUnavailableLocked());
@@ -2727,7 +2744,7 @@ bool NvDispStandbyHandle(const char* command)
         NvAuxRelease(lock);
         reply("unlink", held ? "refused: head is in standby or dp-idle" :
               !g_dpRecoverEnabled ? "refused: nv-dp-reconnect recovery is off" :
-              ok ? "injected; watch `nv-dp-watch:` lines" : "refused: head not live/attached", ok);
+              ok ? "injected; watch `nv-dp-watch:` lines" : "TPS1 not verified; check `nv-dp-watch:` lines", ok);
         return true;
     }
     if (word("hpd")) {
@@ -2752,7 +2769,7 @@ bool NvDispStandbyHandle(const char* command)
         if (ok) {
             ++g_dpInjectedHpd[value];
             g_dpWatch[value].nextSample = 0;
-            __atomic_store_n(&g_dpInjectedEvent, true, __ATOMIC_RELEASE);
+            __atomic_or_fetch(&g_dpInjectedEvents, 1u << value, __ATOMIC_ACQ_REL);
             KPrintf("nv-dp-watch: head=%u INJECTED HPD %s (synthetic; the sink stays powered)\n", value, low ? "deassert" : "assert");
         }
         NvAuxRelease(lock);

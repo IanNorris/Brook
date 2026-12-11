@@ -1,4 +1,5 @@
 #pragma once
+#include "nv_dp_source_pattern.h"
 // RTX 2080 (TU104) step 4: light a second head (head 1 -> SOR2 DP link A ->
 // conn2, AUX ch 4) next to the GOP's head 0, without NVIDIA firmware.
 // Pure, allocation-free plan builder in the style of nv_disp_plan.h: VBIOS
@@ -183,8 +184,8 @@ template<bool Recovery, typename Io> struct DpTrainer{
     void Mask(uint32_t a,uint32_t m,uint32_t v){io.wr(a,(io.rd(a)&~m)|v);}
     // gm107_sor_dp_pattern (soff-based: 0x110 link A, 0x12c link B) + DPCD 0x102 (H7 202-226)
     int Pattern(uint8_t p){
-        static const uint32_t d[]={0x10101010,0x01010101,0x02020202,0x03030303,0x1b1b1b1b};
-        Mask(((l.link&1)?0x61c110:0x61c12c)+l.Soff(),0x1f1f1f1f,d[p]);
+        static const uint32_t d[]={DpSourcePatternVideo,DpSourcePatternTps1,0x02020202,0x03030303,0x1b1b1b1b};
+        Mask(DpSourcePatternRegister(l.sor,l.link),DpSourcePatternMask,d[p]);
         uint8_t tp=0;
         const int status=io.aux(true,kDpcdTpSet,&tp,1);
         if(Recovery&&status)return status;
@@ -347,8 +348,8 @@ inline void AddBeforeLt(Plan& p,const DpLink& l){
     p.Add(Op::Delay,0,0,10,0,"10 us");
     p.Add(Op::Mask,0x61c130+s,0xf0,0,0,"lanes");
     p.Add(Op::Mask,0x61c1b0+s,0xf0,0,0,"lanes");
-    p.Add(Op::Mask,0x61c110+s,0x1f1f1f1f,0,0,"patterns off");
-    p.Add(Op::Mask,0x61c12c+s,0x1f1f1f1f,0,0,"patterns off");
+    p.Add(Op::Mask,0x61c110+s,DpSourcePatternMask,0,0,"patterns off");
+    p.Add(Op::Mask,0x61c12c+s,DpSourcePatternMask,0,0,"patterns off");
     // ASSR branch (DPCD 0x00d bit0, eDP only) intentionally not taken: DP sink.
 }
 // lnkcmp (HBR2 0x617b) + tu102_sor_dp_links (H8 tu102.c 58-83) + g94_sor_dp_power (H8 g94.c 101-118)
@@ -369,8 +370,8 @@ inline void AddDpLinks(Plan& p,const DpLink& l){
 // AfterLinkTraining 0x5bec (the DPCD 0x102 &= 0xd0 is done by the trainer's pattern 0)
 inline void AddAfterLt(Plan& p,const DpLink& l){
     const uint32_t s=l.Soff();
-    p.Add(Op::Mask,0x61c110+s,0x1f1f1f1f,0x10101010,0,"AfterLT patterns");
-    p.Add(Op::Mask,0x61c12c+s,0x1f1f1f1f,0x10101010,0,"AfterLT patterns");
+    p.Add(Op::Mask,0x61c110+s,DpSourcePatternMask,DpSourcePatternVideo,0,"AfterLT patterns");
+    p.Add(Op::Mask,0x61c12c+s,DpSourcePatternMask,DpSourcePatternVideo,0,"AfterLT patterns");
     p.Add(Op::Mask,0x61c1b8+s,0x80000000,0x80000000,0,"AfterLT 0x61c1b8 |= bit31");
 }
 // DisableLT 0x5c55

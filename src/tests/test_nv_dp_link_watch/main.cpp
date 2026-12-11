@@ -70,7 +70,7 @@ struct SourceIo {
     static constexpr uint32_t kStart = 0x80000000;
     struct Head {
         uint32_t clock = 0x14u << 18, control = 0x000f4001;
-        uint32_t sor = 1, lanePower = 0xf, laneSequence = 0;
+        uint32_t sor = 1, lanePower = 0xf, laneSequence = 0, pattern = DpSourcePatternVideo;
         unsigned writes = 0;
     } heads[2];
     bool complete = true;
@@ -88,6 +88,7 @@ struct SourceIo {
             if (address == 0x61c004 + sor) return h.sor;
             if (address == 0x61c130 + link) return h.lanePower;
             if (address == 0x61c034 + sor) return h.laneSequence;
+            if (address == (head ? 0x61c110u : 0x61c12cu) + sor) return h.pattern;
         }
         CHECK(false);
         return heads[0].sor;
@@ -186,6 +187,58 @@ static void TestLiveHotplugSource()
     CHECK(!DpLinkTrained(updateWithoutLock, 4));
 }
 
+static void TestInjectedPatternRecovery()
+{
+    SourceIo io;
+    io.heads[0].pattern = 0x50505050;
+    io.heads[1].pattern = 0x10101010;
+    const uint32_t patternReg = DpSourcePatternRegister(1, 2);
+    CHECK(patternReg == 0x61c92c && DpSourcePatternRegister(2, 1) == 0x61d110);
+    CHECK(ReadDpLiveSource(io, 1, 2).VideoReady(0x14, 4, true));
+    const uint32_t before = io.rd(patternReg);
+    io.wr(patternReg, (before & ~DpSourcePatternMask) | DpSourcePatternTps1);
+    CHECK(io.heads[0].pattern == 0x41414141 && io.heads[0].writes == 1 && !io.heads[1].writes);
+    CHECK(ReadDpLiveSource(io, 2, 1).VideoReady(0x14, 4, true));
+    const auto tps1 = ReadDpLiveSource(io, 1, 2);
+    CHECK(tps1.Ready(0x14, 4, true) && !tps1.VideoReady(0x14, 4, true));
+    CHECK(DpSourcePatternIs(0x41414141, DpSourcePatternTps1, 4));
+    CHECK(DpSourcePatternIs(0x00005050, DpSourcePatternVideo, 2));
+    CHECK(!DpSourcePatternIs(0x00005050, DpSourcePatternVideo, 4));
+    CHECK(!DpSourcePatternIs(0x50504150, DpSourcePatternVideo, 4));
+    CHECK(!DpSourcePatternIs(0x50505050, DpSourcePatternVideo, 0));
+
+    DpLinkWatch watch;
+    DpReconnect recovery;
+    recovery.Remember(0x14, 4);
+    CHECK(watch.Sample(0, DpLinkState::Trained, false));
+    recovery.InjectedUnlink(10);
+    const uint8_t lingeringLock[6]{0x77, 0x77, 1};
+    CHECK(DpLinkTrained(lingeringLock, 4));
+    CHECK(!watch.Sample(10, DpLinkState::Trained, false) && !watch.losses && !watch.reconnects);
+    CHECK(recovery.paused && recovery.NeedsRelink(watch.state) && recovery.CanTrain(10, false, 0));
+    CHECK(!recovery.Observe(10, tps1.VideoReady(0x14, 4, true)));
+    recovery.Attempt(10, 0);
+    recovery.RestoreOutcome(false, false);
+    recovery.InjectedUnlink(11);
+    CHECK(recovery.attempts == 1 && !recovery.CanTrain(11, false, 0));
+    CHECK(recovery.NeedsRelink(watch.state) && !recovery.Observe(11, tps1.VideoReady(0x14, 4, true)));
+    recovery.Attempt(2010, 0);
+    recovery.RestoreOutcome(true, false);
+    CHECK(!recovery.Observe(2010, tps1.VideoReady(0x14, 4, true)));
+    io.heads[0].pattern = 0x50505050;
+    const bool video = ReadDpLiveSource(io, 1, 2).VideoReady(0x14, 4, true);
+    CHECK(video && !recovery.Observe(2020, video) && recovery.Observe(4020, video));
+    CHECK(!recovery.paused && !watch.losses && !watch.reconnects);
+
+    recovery.InjectedUnlink(5000);
+    // No attempt completed after a stale route. Two fresh video-ready
+    // samples can retire synthetic state once the committed route returns.
+    CHECK(!recovery.Observe(5000, false) && recovery.NeedsRelink(watch.state));
+    CHECK(!recovery.Observe(6000, video) && !recovery.NeedsRelink(watch.state));
+    CHECK(!recovery.Observe(7000, video) && recovery.Observe(8000, video));
+    CHECK(!recovery.injectedPending && !recovery.paused && !recovery.attempts);
+}
+
 static void TestRecoveryTrace()
 {
     DpRecoveryTrace trace;
@@ -278,6 +331,7 @@ static void TestEdid()
 int main()
 {
     TestLiveHotplugSource();
+    TestInjectedPatternRecovery();
     TestRecoveryTrace();
     TestNativeRecovery();
     const uint8_t down[6]{}, one[6]{0x07, 0, 1}, two[6]{0x77, 0, 1}, four[6]{0x77, 0x77, 1};

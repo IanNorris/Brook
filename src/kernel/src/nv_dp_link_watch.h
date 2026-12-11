@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "nv_dp_source_pattern.h"
 
 namespace brook::nvdisp {
 
@@ -34,7 +35,7 @@ inline bool DpReceiverSupportsLiveSst(const uint8_t (&caps)[16], uint8_t rate,
 
 struct DpLiveSource {
     uint32_t clock = 0, control = 0, sorPower = 0, sorState = 0;
-    uint32_t lanePower = 0, laneSequence = 0;
+    uint32_t lanePower = 0, laneSequence = 0, pattern = 0;
 
     bool Matches(uint8_t rate, uint8_t lanes, bool enhancedFraming) const
     {
@@ -49,6 +50,12 @@ struct DpLiveSource {
         return Matches(rate, lanes, enhancedFraming) && (sorPower & 1) &&
                !(sorPower & 0x80000000u) && !(sorState & 0x10000000u) &&
                !(laneSequence & 0x80000000u) && (lanePower & 0xf) == (1u << lanes) - 1;
+    }
+
+    bool VideoReady(uint8_t rate, uint8_t lanes, bool enhancedFraming) const
+    {
+        return Ready(rate, lanes, enhancedFraming) &&
+               DpSourcePatternIs(pattern, DpSourcePatternVideo, lanes);
     }
 };
 
@@ -75,7 +82,8 @@ DpLiveSource ReadDpLiveSource(Io& io, uint8_t sor, uint8_t link)
     const uint32_t linkOffset = offset + (link == 2 ? 0x80 : 0);
     return {io.rd(0x612300 + offset), io.rd(0x61c10c + linkOffset),
             io.rd(0x61c004 + offset), io.rd(0x61c030 + offset),
-            io.rd(0x61c130 + linkOffset), io.rd(0x61c034 + offset)};
+            io.rd(0x61c130 + linkOffset), io.rd(0x61c034 + offset),
+            io.rd(DpSourcePatternRegister(sor, link))};
 }
 
 // These are the normal-PU and lane power operations from AddSorPower and
@@ -267,7 +275,7 @@ struct DpReconnect {
     uint8_t rate = 0, lanes = 0;
     uint8_t attempts = 0, confirmed = 0;
     bool paused = false, manualPending = false, edidKnown = false, streamPending = false;
-    bool plugPending = false;
+    bool plugPending = false, injectedPending = false;
 
     void Remember(uint8_t linkRate, uint8_t linkLanes)
     {
@@ -299,7 +307,7 @@ struct DpReconnect {
     bool NeedsRelink(DpLinkState state) const
     {
         return state == DpLinkState::Untrained || state == DpLinkState::Unreadable ||
-               (state == DpLinkState::Trained && (streamPending || manualPending));
+               (state == DpLinkState::Trained && (streamPending || manualPending || (injectedPending && !confirmed)));
     }
 
     void Pause()
@@ -329,6 +337,15 @@ struct DpReconnect {
         Pause();
     }
 
+    // Record synthetic stream loss without modifying sink observations.
+    // A repeated injection while recovery is pending keeps its retry budget.
+    void InjectedUnlink(uint64_t now)
+    {
+        if (!injectedPending) Rearm(now);
+        injectedPending = true;
+        Pause();
+    }
+
     void Attempt(uint64_t now, uint32_t retryMs)
     {
         manualPending = false;
@@ -344,6 +361,7 @@ struct DpReconnect {
         // Failed discovery cannot create repair debt on a native stream:
         // no training or stream-config request was sent.
         streamPending = !restored && (streamPending || mayHaveChangedStream);
+        if (restored) injectedPending = false;
     }
 
     bool Observe(uint64_t now, bool trained)
@@ -361,6 +379,7 @@ struct DpReconnect {
         if (now - firstConfirmation < 2000) return false;
         confirmed = 2;
         paused = false;
+        injectedPending = false; // Also allow an independently confirmed video-mode return.
         Rearm(0);
         rmRetryUntil = 0;
         return true;
