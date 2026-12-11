@@ -61,6 +61,7 @@ static void xwm_dnd_begin(struct xwm *wm,const struct xdnd_packet *packet) {
     if (proxy && property_word(wm,proxy,d->proxy_property,0)!=proxy) proxy=0;
     xcb_window_t receiver=proxy?proxy:d->target;
     const uint32_t version=property_word(wm,receiver,d->aware,0);
+    if (wm->trace) fprintf(stderr,"[brook-xwm] dnd target xid=0x%x aware_version=%u\n",d->target,version);
     if (version<3) { xwm_dnd_clear(wm,1,0);return; }
     d->proxy=receiver;d->version=version>5?5:version;
     d->deadline=xclip_now_ms()+60000;
@@ -85,6 +86,7 @@ static void xwm_dnd_begin(struct xwm *wm,const struct xdnd_packet *packet) {
     }
     xcb_set_selection_owner(wm->xcb,d->transfer.window,d->selection,XCB_CURRENT_TIME);
     xwm_dnd_client_message(wm,d->enter,d->version<<24,atoms[0],atoms[1],atoms[2]);
+    if (wm->trace) fprintf(stderr,"[brook-xwm] dnd enter xid=0x%x version=%u\n",d->target,d->version);
 }
 
 static int xwm_dnd_in_send(struct xwm *wm,uint32_t operation,uint32_t formats,int accepted) {
@@ -322,6 +324,8 @@ static int xwm_dnd_event(struct xwm *wm,xcb_generic_event_t *generic) {
             (e->data.data32[0]!=d->target && e->data.data32[0]!=d->proxy)) return 1;
         if (e->type==d->status && !d->dropped) {
             d->accepted=(e->data.data32[1]&1u) && e->data.data32[4]==d->copy;
+            if (wm->trace) fprintf(stderr,"[brook-xwm] dnd status xid=0x%x accepted=%u\n",
+                                   d->target,(unsigned)d->accepted);
             (void)xdnd_send(wm->clip.fd,XDND_STATUS,d->generation,d->target,0,0,0,d->accepted,-1);
         } else if (e->type==d->finished && d->dropped)
             xwm_dnd_clear(wm,1,d->version<5 || ((e->data.data32[1]&1u) && e->data.data32[2]==d->copy));

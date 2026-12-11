@@ -4176,7 +4176,7 @@ static void CompositorInputWM()
                     // The explicit re-engage gesture after a revoked pointer
                     // lock; the press itself is still delivered (as in mutter
                     // and sway), before any lock it permits can activate.
-                    const uint32_t dragPress=WmPointerEngage(hit.windowIndex);
+                    const uint32_t dragPress=WmPointerEngage(hit.windowIndex,&ev);
                     ProcessInputPush(target->proc, ev);
                     WmInputPush(target, ev,
                                 static_cast<int16_t>(mx - target->clientX()),

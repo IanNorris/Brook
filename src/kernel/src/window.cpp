@@ -629,18 +629,21 @@ static uint64_t g_pointerCaptureIdentity=0,g_pointerCaptureSequence=0,g_pointerC
 static uint64_t g_pointerReleaseSequence=0,g_pointerCaptureRevision=0;
 static uint64_t g_pointerInteractionSerial=0;
 static int g_dragPressWindow=-1;
-static uint64_t g_dragPressIdentity=0,g_dragPressDrops=0;
+static uint64_t g_dragPressIdentity=0,g_dragPressDrops=0,g_dragPressSequence=0;
+static InputOrigin g_dragPressOrigin=InputOrigin::Unknown;
 static uint32_t g_dragPressToken=0,g_dragNextPressToken=0,g_dragPublished=0;
 static bool g_dragSuppressRelease=false;
 static int g_dragOwner=-1;
 static uint64_t g_dragOwnerIdentity=0;
 static uint32_t g_dragToken=0;
+static InputOrigin g_dragOwnerOrigin=InputOrigin::Unknown;
 static BrookWmDragSample g_dragSample{};
 
 static void PointerDragEndLocked() {
     if(g_dragSample.state==BROOK_WM_DRAG_HELD)
         g_dragSuppressRelease=true;
     g_dragOwner=-1;g_dragOwnerIdentity=0;g_dragToken=0;g_dragSample={};
+    g_dragOwnerOrigin=InputOrigin::Unknown;
     __atomic_store_n(&g_dragPublished,0u,__ATOMIC_RELEASE);
 }
 static void PointerDragValidateLocked() {
@@ -763,15 +766,18 @@ void WmPointerActivate(int idx) {
     PointerActivateLocked(idx);
 }
 
-uint32_t WmPointerEngage(int idx) {
+uint32_t WmPointerEngage(int idx,const InputEvent* press) {
     if(idx<0 || idx>=static_cast<int>(WM_MAX_WINDOWS))return 0;
     VfbGuard guard;
     Window& w=g_windows[idx];
     if(!w.proc)return 0;
     if(g_pointerInteractionSerial<0x7fffffffffffffffull)++g_pointerInteractionSerial;
     w.pointerEngageSerial=g_pointerInteractionSerial;w.pointerDisengaged=false;
-    if(!w.dragRoute || g_dragNextPressToken==0xffffffffu)return 0;
+    if(!w.dragRoute || g_dragNextPressToken==0xffffffffu || !press ||
+       press->type!=InputEventType::MouseButtonDown || press->scanCode ||
+       press->origin==InputOrigin::Unknown)return 0;
     g_dragPressWindow=idx;g_dragPressIdentity=w.creationIdentity;
+    g_dragPressOrigin=press->origin;g_dragPressSequence=press->sequence;
     g_dragPressDrops=InputDroppedEvents();
     g_dragPressToken=++g_dragNextPressToken;
     return g_dragPressToken;
@@ -792,10 +798,14 @@ int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_
         if(g_dragOwner>=0 || g_pointerCaptureIndex>=0 || SessionLocked() || !g_wmActive ||
            !w->vfb || !w->visible || w->minimized ||
            g_dragPressWindow!=owner || g_dragPressIdentity!=w->creationIdentity ||
-           g_dragPressToken!=token || InputDroppedEvents()!=g_dragPressDrops ||
-           !(MouseGetButtons()&1u))return -11;
+           g_dragPressToken!=token || InputDroppedEvents()!=g_dragPressDrops)return -11;
+        const bool held=g_dragPressOrigin==InputOrigin::Synthetic
+            ?InputManagedPrimaryHeld(g_dragPressSequence)
+            :g_dragPressOrigin==InputOrigin::LocalDevice && (MouseGetButtons()&1u);
+        if(!held)return -11;
         g_dragPressToken=0;
         g_dragOwner=owner;g_dragOwnerIdentity=w->creationIdentity;g_dragToken=token;
+        g_dragOwnerOrigin=g_dragPressOrigin;
         g_dragSample.state=BROOK_WM_DRAG_HELD;
         int32_t x=0,y=0;MouseGetPosition(&x,&y);
         PointerDragSampleLocked(WmPointerHoverIdentity()==g_pointerEnteredIdentity?g_pointerEnteredIdx:-1,x,y);
@@ -822,6 +832,10 @@ bool WmRoutePointerDrag(const InputEvent& event,int target,int32_t x,int32_t y) 
         }
     }
     if(g_dragSample.state!=BROOK_WM_DRAG_HELD)return false;
+    if(primary && event.origin!=g_dragOwnerOrigin) {
+        PointerDragEndLocked();
+        return true;
+    }
     if(event.type==InputEventType::KeyPress && event.scanCode==1) {
         PointerDragEndLocked();return true;
     }

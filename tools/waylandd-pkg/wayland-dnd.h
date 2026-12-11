@@ -241,6 +241,7 @@ static void dnd_xmotion(struct brook_surface *target,uint32_t now,int32_t x,int3
         const uint64_t generation=++g_dnd_x_generation;
         if (!xdnd_send(g_clip.xwm_fd,XDND_ENTER,generation,xid,g_dnd.x_formats,0,0,0,-1)) return;
         g_dnd.x_target=xid;g_dnd.x_generation=generation;g_dnd.target=target->resource;
+        if (g_input_trace) fprintf(stderr,"[waylandd] dnd X target enter xid=0x%x\n",xid);
     }
     if (x>=INT16_MIN && x<=INT16_MAX && y>=INT16_MIN && y<=INT16_MAX)
         (void)xdnd_send(g_clip.xwm_fd,XDND_MOVE,g_dnd.x_generation,xid,0,x,y,0,-1);
@@ -343,6 +344,8 @@ static int dnd_xwm_message(const char *message,size_t length,int fd)
     else if (valid && g_dnd.source && g_dnd.x_generation &&
              packet.generation==g_dnd.x_generation && packet.window==g_dnd.x_target) {
         if (packet.operation==XDND_STATUS && !g_dnd.dropped) {
+            if (g_input_trace) fprintf(stderr,"[waylandd] dnd X target status xid=0x%x accepted=%u\n",
+                                       g_dnd.x_target,packet.accepted);
             g_dnd.action=packet.accepted?WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY:0;
             g_dnd.mime=packet.accepted?xdnd_mime(g_dnd.x_formats & (0u-g_dnd.x_formats)):NULL;
             wl_data_source_send_target(g_dnd.source->resource,g_dnd.mime);
@@ -412,7 +415,11 @@ static void dnd_pump_route(uint32_t now)
         }
         g_dnd.route_revision=sample.revision;
     }
-    if (sample.state==BROOK_WM_DRAG_RELEASED) dnd_drop(now);
+    if (sample.state==BROOK_WM_DRAG_RELEASED) {
+        if (g_input_trace) fprintf(stderr,"[waylandd] dnd release target_wm=%u accepted=%u\n",
+                                   sample.target,!!(g_dnd.mime && g_dnd.action));
+        dnd_drop(now);
+    }
 }
 
 static void dnd_sweep(uint32_t now)

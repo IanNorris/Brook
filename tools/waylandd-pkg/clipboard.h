@@ -304,6 +304,9 @@ static void data_device_start_drag(struct wl_client *c,struct wl_resource *r,str
         !seat || seat->client!=c || !serial || seat->drag_press_serial!=serial ||
         seat->drag_press_surface!=origin || !(seat->buttons & 1u) ||
         wl_resource_get_client(origin)!=c || wl_resource_get_client(src)!=c) {
+        if (g_input_trace)
+            fprintf(stderr,"[waylandd] dnd start refused: press/source/seat serial=%u press_serial=%u\n",
+                    serial,seat?seat->drag_press_serial:0);
         if (source && source!=g_clip.client && !source->used_for_drag) wl_data_source_send_cancelled(src);
         return;
     }
@@ -314,6 +317,8 @@ static void data_device_start_drag(struct wl_client *c,struct wl_resource *r,str
     }
     if (!seat->drag_press_window || !seat->drag_press_token ||
         !wm_drag_route(seat->drag_press_window,BROOK_WM_DRAG_BEGIN,seat->drag_press_token,NULL)) {
+        if (g_input_trace) fprintf(stderr,"[waylandd] dnd start refused: WM route wm=%u errno=%d\n",
+                                   seat->drag_press_window,errno);
         wl_data_source_send_cancelled(src);
         return;
     }
@@ -322,6 +327,7 @@ static void data_device_start_drag(struct wl_client *c,struct wl_resource *r,str
     source->used_for_drag=1;
     g_dnd.source=source;g_dnd.origin=origin;g_dnd.origin_device=r;g_dnd.seat=device->seat;
     g_dnd.route_window=seat->drag_press_window;g_dnd.route_token=seat->drag_press_token;
+    if (g_input_trace) fprintf(stderr,"[waylandd] dnd start accepted wm=%u serial=%u\n",g_dnd.route_window,serial);
     g_dnd.last_ms=g_now_ms();
     for (struct brook_seat_client *sc=g_seat_clients;sc;sc=sc->next) {
         sc->buttons &= ~1u;

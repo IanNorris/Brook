@@ -10,7 +10,7 @@ namespace brook { void NvLayerDetach(uint32_t, uint64_t) {} }   // zero-copy ste
 // device is mocked into claiming physical capture; that remains a VM gate.
 namespace {
 unsigned lockDepth=0;
-uint64_t sequence=10,drops=0;
+uint64_t sequence=10,drops=0,managedPrimary=0;
 int32_t mouseX=100,mouseY=100;
 uint8_t mouseButtons=0;
 #define CHECK(x) do { if(!(x)) { std::fprintf(stderr,"POINTER_CAPTURE %d: %s\n",__LINE__,#x);std::abort(); } } while(0)
@@ -43,6 +43,7 @@ extern "C" uint8_t MouseGetButtons() { return mouseButtons; }
 extern "C" uint64_t InputNextSequence(bool dropped) { if(dropped)++drops;return ++sequence; }
 uint64_t InputLatestSequence() { return sequence; }
 uint64_t InputDroppedEvents() { return drops; }
+bool InputManagedPrimaryHeld(uint64_t press) { return press && managedPrimary==press; }
 Process* ProcessCurrent() { return nullptr; }
 int64_t UserMappingRemoveBacking(Process*,AddressSpaceState*,MappingBacking*) { std::abort(); }
 void MappingBackingUnref(MappingBacking* p) { CHECK(!p); }
@@ -310,6 +311,50 @@ int main() {
     WmPointerEngage(slot);
     g_nextPointerCaptureToken=0xffffffffu;
     CHECK(WmPointerCapture(owner,id,1,0)==-75 && !WmPointerCaptureActive());
+
+    InputDevice input{};
+    InputEvent press{},queuedRelease{};
+    press.type=InputEventType::MouseButtonDown;press.origin=InputOrigin::Synthetic;
+    queuedRelease.type=InputEventType::MouseButtonUp;queuedRelease.origin=InputOrigin::Synthetic;
+    CHECK(InputDevicePush(&input,press,&managedPrimary) && InputDevicePop(&input,&press));
+    CHECK(!WmPointerEngage(slot,&press)); // Provider did not opt in.
+    w->dragRoute=true;
+    CHECK(!WmRoutePointerDrag(press,slot,centreX,centreY));
+    auto dragToken=WmPointerEngage(slot,&press);
+    CHECK(dragToken && !mouseButtons && InputManagedPrimaryHeld(press.sequence));
+    CHECK(WmPointerDrag(stranger,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==-2);
+    const auto incarnation=w->creationIdentity;
+    ++w->creationIdentity;
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==-11);
+    w->creationIdentity=incarnation;
+    CHECK(InputDevicePush(&input,queuedRelease,&managedPrimary));
+    CHECK(!InputManagedPrimaryHeld(press.sequence));
+    // The release was published, but deliberately never passed to the WM.
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==-11);
+    CHECK(InputDevicePop(&input,&queuedRelease));
+    CHECK(!WmRoutePointerDrag(queuedRelease,slot,centreX,centreY));
+    CHECK(InputDevicePush(&input,press,&managedPrimary) && InputDevicePop(&input,&press));
+    CHECK(!WmRoutePointerDrag(press,slot,centreX,centreY));
+    dragToken=WmPointerEngage(slot,&press);
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==0);
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==-11);
+    CHECK(InputDevicePush(&input,queuedRelease,&managedPrimary) && InputDevicePop(&input,&queuedRelease));
+    CHECK(WmRoutePointerDrag(queuedRelease,slot,centreX,centreY));
+    BrookWmDragSample sample{};
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_SAMPLE,dragToken,&sample)==0);
+    CHECK(sample.state==BROOK_WM_DRAG_RELEASED && sample.target==id);
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_END,dragToken,nullptr)==0);
+
+    press.origin=InputOrigin::LocalDevice;
+    WmRoutePointerDrag(press,slot,centreX,centreY);
+    dragToken=WmPointerEngage(slot,&press);
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==-11);
+    mouseButtons=1;
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==0);
+    CHECK(WmRoutePointerDrag(queuedRelease,slot,centreX,centreY)); // Wrong origin cancels.
+    CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_SAMPLE,dragToken,&sample)==-116);
+    mouseButtons=0;
+    std::puts("POINTER_DRAG_PRESS PASS managed held sequence, pre-BEGIN queued release, provider and incarnation, physical held bit, wrong-origin release");
     w->vfb=nullptr;WmDestroyWindowById(owner,id);WmDestroyWindow(other);
     std::free(owner);std::free(stranger);CHECK(!lockDepth);
     std::puts("POINTER_CAPTURE PASS: ownership, ordering, signed totals, focus/death/reuse, overflow, emergency and Super release, re-engage by content click or Alt+Tab/taskbar activation (hover waived, click withheld), no lock over shell surfaces");

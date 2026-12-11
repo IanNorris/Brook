@@ -860,7 +860,7 @@ uint64_t WmWindowCreationIdentity(Process* proc, uint32_t wmId);
 int WmSetOwnedGlassBody(Process* proc, uint32_t wmId, uint64_t incarnation, uint32_t flags);
 int WmOwnedGlassBodyStatus(Process* proc, uint32_t wmId, uint64_t incarnation, uint64_t renderer);
 // A physical primary press was delivered to window `idx`'s client area.
-uint32_t WmPointerEngage(int idx);
+uint32_t WmPointerEngage(int idx,const InputEvent* press=nullptr);
 int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_t token,
                       BrookWmDragSample* out);
 bool WmPointerDragActive();

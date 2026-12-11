@@ -176,20 +176,27 @@ extern "C" uint64_t InputNextSequence(bool dropped);
 extern "C" void InputMarkPointerIngress(uint8_t type);
 uint64_t InputLatestSequence();
 uint64_t InputDroppedEvents();
+// Only the authenticated bridge's button ingress records this latch. Its
+// publication precedes the input event becoming readable by the compositor.
+bool InputPushManagedPrimary(InputDevice* device,const InputEvent& event);
+bool InputManagedPrimaryHeld(uint64_t pressSequence);
 
 // Push an event into a device's ring buffer.
 // Safe to call from ISR context.  Uses atomic stores so that the
 // consumer (on another CPU) sees a consistent head/tail.
-inline bool InputDevicePush(InputDevice* dev, const InputEvent& ev)
+inline bool InputDevicePush(InputDevice* dev, const InputEvent& ev, uint64_t* managedPrimary=nullptr)
 {
     uint32_t head = __atomic_load_n(&dev->head, __ATOMIC_RELAXED);
     uint32_t next = (head + 1) & (INPUT_RING_SIZE - 1);
     if (next == __atomic_load_n(&dev->tail, __ATOMIC_ACQUIRE)) {
         InputNextSequence(true);
+        if (managedPrimary) __atomic_store_n(managedPrimary,0u,__ATOMIC_RELEASE);
         return false;
     }
     dev->ring[head] = ev;
     dev->ring[head].sequence = InputNextSequence(false);
+    if (managedPrimary) __atomic_store_n(managedPrimary,
+        ev.type==InputEventType::MouseButtonDown?dev->ring[head].sequence:0u,__ATOMIC_RELEASE);
 #ifndef BROOK_HOST_TEST
     if (ev.type >= InputEventType::MouseMove) InputMarkPointerIngress(static_cast<uint8_t>(ev.type));
 #endif
