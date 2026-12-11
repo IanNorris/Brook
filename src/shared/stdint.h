@@ -16,3 +16,6 @@ typedef __INTPTR_TYPE__  intptr_t;
 typedef __UINTPTR_TYPE__ uintptr_t;
 
 typedef __SIZE_TYPE__ size_t;
+
+#define UINT32_MAX __UINT32_MAX__
+#define UINT64_MAX __UINT64_MAX__

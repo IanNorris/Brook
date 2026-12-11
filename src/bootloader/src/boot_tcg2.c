@@ -55,3 +55,10 @@ int BootTcg2ExtendPcr12(EFI_TCG2_PROTOCOL* tpm, const UINT8* payload, UINTN byte
     // EFI_VOLUME_FULL can mean the PCR changed while the event was discarded.
     return tpm->HashLogExtendEvent(tpm, 0, (EFI_PHYSICAL_ADDRESS)payload, bytes, event) == EFI_SUCCESS;
 }
+
+int BootTcg2Submit(EFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32 commandBytes,
+                   UINT8* response, UINT32 capacity)
+{
+    return tpm && tpm->SubmitCommand &&
+           tpm->SubmitCommand(tpm, commandBytes, (UINT8*)command, capacity, response) == EFI_SUCCESS;
+}

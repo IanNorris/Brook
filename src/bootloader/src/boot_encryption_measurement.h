@@ -18,6 +18,7 @@ public:
 
     bool Measure(EFI_BOOT_SERVICES* bs, const boot_encryption::Authorization& authority);
     bool CanUnlock() const { return state == State::Measured; }
+    tdEFI_TCG2_PROTOCOL* UnlockProtocol() const { return CanUnlock() ? tpm : nullptr; }
 
     // Call only after successful unlock and any required reseal.
     bool CapAfterUnlock();

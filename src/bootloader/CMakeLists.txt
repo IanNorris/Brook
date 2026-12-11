@@ -50,6 +50,7 @@ add_executable(bootloader
 set(BROOK_BOOT_COMPRESSION_KEY "" CACHE STRING "Ed25519 boot compression public key (hex)")
 set(BROOK_BOOT_ENCRYPTION_KEY "" CACHE STRING "Ed25519 RTX boot-encryption public key (hex)")
 set(BROOK_BOOT_ENCRYPTION_MIN_VERSION "" CACHE STRING "Lowest authorized RTX encryption security version")
+set(BROOK_BOOT_ENCRYPTION_VOLUME_V1 "" CACHE STRING "136 hex digits pinning one GPT and BRKVOL1 volume")
 if(NOT BROOK_BOOT_ENCRYPTION_KEY STREQUAL "" OR NOT BROOK_BOOT_ENCRYPTION_MIN_VERSION STREQUAL "")
     string(LENGTH "${BROOK_BOOT_ENCRYPTION_KEY}" PIN_LENGTH)
     if(NOT PIN_LENGTH EQUAL 64 OR BROOK_BOOT_ENCRYPTION_KEY MATCHES "[^0-9a-f]" OR
@@ -75,6 +76,22 @@ if(NOT BROOK_BOOT_ENCRYPTION_KEY STREQUAL "" OR NOT BROOK_BOOT_ENCRYPTION_MIN_VE
         BROOK_BOOT_ENCRYPTION_MIN_VERSION=${BROOK_BOOT_ENCRYPTION_MIN_VERSION}u)
 endif()
 
+if(NOT BROOK_BOOT_ENCRYPTION_VOLUME_V1 STREQUAL "")
+    string(LENGTH "${BROOK_BOOT_ENCRYPTION_VOLUME_V1}" VOLUME_PIN_LENGTH)
+    if(NOT BROOK_BOOT_ENCRYPTION_KEY OR NOT VOLUME_PIN_LENGTH EQUAL 136 OR
+       BROOK_BOOT_ENCRYPTION_VOLUME_V1 MATCHES "[^0-9a-f]")
+        message(FATAL_ERROR "Boot volume unlock requires an authority and 136 lowercase hex identity digits")
+    endif()
+    set(BOOT_VOLUME_SOURCES
+        src/boot_volume_unlock.cpp src/boot_volume_console.cpp
+        "${BROOK_ROOT}/src/shared/crypt/brkvol.c"
+        "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+        "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp")
+    target_sources(bootloader PRIVATE ${BOOT_VOLUME_SOURCES})
+    set_source_files_properties(${BOOT_VOLUME_SOURCES} PROPERTIES COMPILE_OPTIONS "-mno-stack-arg-probe")
+    add_compile_definitions(BROOK_BOOT_ENCRYPTION_VOLUME_V1="${BROOK_BOOT_ENCRYPTION_VOLUME_V1}")
+endif()
+
 if(BROOK_BOOT_COMPRESSION_KEY OR BROOK_BOOT_ENCRYPTION_KEY)
     set(CRYPTO "${BROOK_ROOT}/src/third_party/monocypher")
     target_sources(bootloader PRIVATE "${CRYPTO}/monocypher.c" "${CRYPTO}/monocypher-ed25519.c")
@@ -83,7 +100,7 @@ if(BROOK_BOOT_COMPRESSION_KEY OR BROOK_BOOT_ENCRYPTION_KEY)
     if(DEFINED ENV{BROOK_CLANG_RESOURCE_DIR})
         set(BOOT_CRYPTO_RESOURCE "-resource-dir=$ENV{BROOK_CLANG_RESOURCE_DIR}")
         list(APPEND BOOT_CRYPTO_OPTIONS "${BOOT_CRYPTO_RESOURCE}")
-        set_property(SOURCE src/boot_payload.cpp ${BOOT_ENCRYPTION_SOURCES} APPEND PROPERTY
+        set_property(SOURCE src/boot_payload.cpp ${BOOT_ENCRYPTION_SOURCES} ${BOOT_VOLUME_SOURCES} APPEND PROPERTY
             COMPILE_OPTIONS "${BOOT_CRYPTO_RESOURCE}")
     endif()
     set_source_files_properties("${CRYPTO}/monocypher.c" "${CRYPTO}/monocypher-ed25519.c" ${BOOT_ENCRYPTION_CRYPT}

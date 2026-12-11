@@ -78,3 +78,40 @@ Only a confirmed cap allows the caller to publish a key handoff.
 The primitive is compiled into the encryption-enabled EFI build inputs.
 Ordinary loader execution leaves it uncalled until the EFI unlock caller
 and kernel handoff are integrated.
+
+## Bound volume and EFI credential provider
+
+The optional `BROOK_BOOT_ENCRYPTION_VOLUME_V1` EFI CMake setting enables the
+provider. Its value consists of 136 lowercase hex digits encoding 68 bytes.
+
+| Byte offset | Length | Field |
+| --- | --- | --- |
+| 0 | 16 | GPT disk GUID in on-disk byte order |
+| 16 | 16 | GPT data partition GUID in on-disk byte order |
+| 32 | 16 | BRKVOL1 UUID in on-disk byte order |
+| 48 | 4 | One-based GPT partition number, little-endian |
+| 52 | 8 | First 512-byte LBA, little-endian |
+| 60 | 8 | Count of 512-byte sectors, little-endian |
+
+The loaded ESP must resolve to a unique whole disk with a USB messaging node.
+Both GPT copies must agree and match the named disk and extent. The provider
+then checks both BRKVOL1 header banks, matches the UUID and refuses an active
+rekey. GPT labels play no part in selecting the encrypted volume.
+
+After the authority event and a SHA-256 PCR 4, 7 and 12 snapshot, the provider
+tries the local TPM-only slot. The EFI console offers P for passphrase, R for
+the recovery key and Esc to skip. It reads credentials without echo, allows
+three bounded attempts and times out each attempt after two minutes. It
+identifies a bad recovery-key checksum separately. Type passphrases in NFC
+form. The console encodes supported UEFI characters directly to UTF-8.
+
+A successful human credential can refresh an existing TPM-only slot tied to
+the same TPM before the cap. The provider restricts writes to the two bound
+header banks through the shared reseal API and flushes each bank before
+continuing. It reports human authentication and the reseal step independently.
+An uncertain write or flush suppresses the key result. Credentials, temporary
+keys, and TPM buffers are cleared when the operation finishes.
+
+The provider yields a private key result only after the cap is confirmed and
+the selected medium still matches. The normal boot path does not call this
+provider or publish a handoff in this revision.

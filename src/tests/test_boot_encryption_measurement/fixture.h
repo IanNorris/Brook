@@ -4,10 +4,10 @@
 
 typedef struct {
     EFI_BOOT_SERVICES bs;
-    unsigned located, extended;
+    unsigned located, extended, submitted;
     UINT32 banks;
     BOOLEAN present, legacyLogOnly;
-    EFI_STATUS locateResult, extendResult;
+    EFI_STATUS locateResult, extendResult, capResult;
     UINT8 data[48];
     UINT64 size;
 } Tcg2Fixture;

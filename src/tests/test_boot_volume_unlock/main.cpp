@@ -1,0 +1,304 @@
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#undef NULL
+#include "boot_volume_console.h"
+#include "boot_volume_unlock.h"
+#include "recovery_firmware_discovery.h"
+#include "../test_boot_encryption_measurement/fixture.h"
+#include "../../third_party/monocypher/monocypher-ed25519.h"
+
+using namespace brook::bootloader;
+
+namespace {
+constexpr uint64_t Sectors = 100000, DataFirst = 4096, DataSectors = 4096;
+constexpr UINT16 Escape = SCAN_ESC;
+constexpr uint8_t Vmk[32]{1, 2, 3}, Recovery[32]{5, 4, 3};
+const auto KeyEvent = reinterpret_cast<EFI_EVENT>(1), TimerEvent = reinterpret_cast<EFI_EVENT>(2);
+
+struct Fixture {
+    Tcg2Fixture tpm{};
+    EFI_SYSTEM_TABLE system{};
+    EFI_SIMPLE_TEXT_INPUT_PROTOCOL input{};
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL output{};
+    EFI_BLOCK_IO_PROTOCOL whole{}, esp{};
+    EFI_BLOCK_IO_MEDIA parentMedia{}, espMedia{};
+    uint8_t mbr[512]{}, primary[512]{}, backup[512]{}, entries[16384]{};
+    brkvol_header header{};
+    std::vector<EFI_INPUT_KEY> keys;
+    std::u16string printed;
+    size_t next = 0;
+    bool usb = true;
+    unsigned timers = 0, closed = 0, allocated = 0, released = 0;
+    static inline Fixture* current = nullptr;
+
+    Fixture(uint8_t volumeUuid = 0x33) {
+        assert(!current);
+        current = this;
+        AttachTcg2Fixture(&tpm);
+        system.BootServices = &tpm.bs;
+        system.ConIn = &input;
+        system.ConOut = &output;
+        tpm.bs.CreateEvent = CreateEvent;
+        tpm.bs.SetTimer = SetTimer;
+        tpm.bs.WaitForEvent = WaitForEvent;
+        tpm.bs.CloseEvent = CloseEvent;
+        tpm.bs.AllocatePages = Allocate;
+        tpm.bs.FreePages = Free;
+        input.WaitForKey = KeyEvent;
+        input.ReadKeyStroke = ReadKey;
+        output.OutputString = Print;
+        whole.Media = &parentMedia;
+        whole.ReadBlocks = ReadBlocks;
+        esp.Media = &espMedia;
+        parentMedia.MediaId = 7;
+        parentMedia.MediaPresent = TRUE;
+        parentMedia.BlockSize = 512;
+        parentMedia.ReadOnly = TRUE;
+        parentMedia.LastBlock = Sectors - 1;
+        espMedia.MediaId = 8;
+        espMedia.MediaPresent = TRUE;
+        espMedia.LogicalPartition = TRUE;
+        espMedia.BlockSize = 512;
+        espMedia.LastBlock = 2047;
+        MakeGpt();
+        uint8_t uuid[16]{volumeUuid};
+        assert(brkvol_init_header(&header, uuid, 2 * BRKVOL_COPY_BYTES, BRKVOL_UNIT) == BRKVOL_OK);
+        brkvol_slot_spec spec{};
+        spec.factors = BRKVOL_F_RECOVERY;
+        spec.label = "disposable";
+        spec.recovery = Recovery;
+        assert(brkvol_build_slot(&header, 0, Vmk, &spec, Rng, nullptr, nullptr) == BRKVOL_OK);
+        brkvol_seal_copy(&header, Vmk);
+    }
+
+    ~Fixture() {
+        assert(timers == closed && allocated == released);
+        current = nullptr;
+    }
+
+    void Type(char16_t ch) { keys.push_back(EFI_INPUT_KEY{0, static_cast<CHAR16>(ch)}); }
+    void TypeRecovery(bool typo) {
+        char text[BRKVOL_RECOVERY_TEXT];
+        brkvol_recovery_encode(Recovery, text);
+        if (typo) text[2] = text[2] == '0' ? '1' : '0';
+        Type(u'R');
+        for (const char* p = text; *p; ++p) Type(static_cast<char16_t>(*p));
+        Type(u'\r');
+    }
+    void Cancel() { keys.push_back(EFI_INPUT_KEY{Escape, 0}); }
+
+    void MakeGpt() {
+        mbr[510] = 0x55; mbr[511] = 0xaa; mbr[450] = 0xee;
+        BrookUpdatePut32(mbr + 454, 1);
+        BrookUpdatePut32(mbr + 458, Sectors - 1);
+        const uint8_t types[2][16] = {
+            {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0,0xa0,0xc9,0x3e,0xc9,0x3b},
+            {0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4},
+        };
+        std::memcpy(entries, types[0], 16);
+        entries[16] = 0x10;
+        BrookUpdatePut64(entries + 32, 2048);
+        BrookUpdatePut64(entries + 40, 4095);
+        std::memcpy(entries + 128, types[1], 16);
+        entries[144] = 0x22;
+        BrookUpdatePut64(entries + 160, DataFirst);
+        BrookUpdatePut64(entries + 168, DataFirst + DataSectors - 1);
+        for (bool last : {false, true}) {
+            uint8_t* h = last ? backup : primary;
+            std::memcpy(h, "EFI PART", 8);
+            BrookUpdatePut32(h + 8, 0x10000);
+            BrookUpdatePut32(h + 12, 92);
+            BrookUpdatePut64(h + 24, last ? Sectors - 1 : 1);
+            BrookUpdatePut64(h + 32, last ? 1 : Sectors - 1);
+            BrookUpdatePut64(h + 40, 34);
+            BrookUpdatePut64(h + 48, Sectors - 34);
+            h[56] = 0x11;
+            BrookUpdatePut64(h + 72, last ? Sectors - 33 : 2);
+            BrookUpdatePut32(h + 80, 128);
+            BrookUpdatePut32(h + 84, 128);
+            BrookUpdatePut32(h + 88, brook::StrictCrc32(entries, sizeof(entries)));
+            BrookUpdatePut32(h + 16, brook::StrictCrc32(h, 92, true));
+        }
+    }
+
+    static EFI_STATUS EFIAPI CreateEvent(UINT32, EFI_TPL, EFI_EVENT_NOTIFY, void*, EFI_EVENT* out) {
+        ++current->timers;
+        *out = TimerEvent;
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI SetTimer(EFI_EVENT event, EFI_TIMER_DELAY mode, UINT64 time) {
+        assert(event == TimerEvent && mode == TimerRelative && time == 1200000000ull);
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI WaitForEvent(UINTN count, EFI_EVENT* events, UINTN* out) {
+        assert(count == 2 && events[0] == TimerEvent && events[1] == KeyEvent);
+        *out = current->next < current->keys.size() ? 1 : 0;
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI CloseEvent(EFI_EVENT event) {
+        assert(event == TimerEvent);
+        ++current->closed;
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI ReadKey(EFI_SIMPLE_TEXT_INPUT_PROTOCOL*, EFI_INPUT_KEY* key) {
+        *key = current->keys[current->next++];
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI Print(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL*, CHAR16* text) {
+        for (; *text; ++text) current->printed.push_back(static_cast<char16_t>(*text));
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI Allocate(EFI_ALLOCATE_TYPE, EFI_MEMORY_TYPE, UINTN pages, EFI_PHYSICAL_ADDRESS* out) {
+        void* memory = nullptr;
+        if (posix_memalign(&memory, 4096, pages * 4096)) return EFI_OUT_OF_RESOURCES;
+        ++current->allocated;
+        *out = reinterpret_cast<EFI_PHYSICAL_ADDRESS>(memory);
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI Free(EFI_PHYSICAL_ADDRESS address, UINTN) {
+        ++current->released;
+        std::free(reinterpret_cast<void*>(address));
+        return EFI_SUCCESS;
+    }
+    static EFI_STATUS EFIAPI ReadBlocks(EFI_BLOCK_IO_PROTOCOL* self, UINT32 media, EFI_LBA lba,
+                                       UINTN bytes, void* out) {
+        auto& f = *current;
+        assert(self == &f.whole && media == f.parentMedia.MediaId);
+        const uint8_t* p = nullptr;
+        UINTN length = 512;
+        switch (lba) {
+        case 0: p = f.mbr; break;
+        case 1: p = f.primary; break;
+        case Sectors - 1: p = f.backup; break;
+        case 2: case Sectors - 33: p = f.entries; length = sizeof(f.entries); break;
+        case DataFirst: case DataFirst + BRKVOL_COPY_BYTES / 512:
+            p = f.header.raw; length = BRKVOL_COPY_BYTES; break;
+        default: assert(false);
+        }
+        assert(bytes == length);
+        std::memcpy(out, p, bytes);
+        return EFI_SUCCESS;
+    }
+    static void Rng(void*, uint8_t* out, size_t bytes) { std::memset(out, 0x42, bytes); }
+};
+
+brook::boot_encryption::Authorization Authority()
+{
+    uint8_t seed[32]{1}, secret[64], pub[32];
+    uint8_t kernel[32]{1}, initrd[32]{2}, proof[152]{};
+    crypto_ed25519_key_pair(secret, pub, seed);
+    std::memcpy(proof, "BROOK-ENC-BOOT1", 16);
+    BrookUpdatePut32(proof + 16, 1);
+    BrookUpdatePut32(proof + 20, 5);
+    std::memcpy(proof + 24, kernel, 32);
+    std::memcpy(proof + 56, initrd, 32);
+    crypto_ed25519_sign(proof + 88, secret, proof, 88);
+    return brook::boot_encryption::Verify(proof, sizeof(proof), pub, 5, kernel, initrd);
+}
+} // namespace
+
+// The parent-discovery branch has its own fake device-path fixture. Here the
+// real producer uses the returned medium to read both GPT and BRKVOL banks.
+namespace brook::bootloader {
+bool RecoveryFindFirmwareDisk(EFI_HANDLE, EFI_BOOT_SERVICES*, RecoveryFirmwareDisk& found)
+{
+    auto& f = *Fixture::current;
+    found.whole = &f.whole;
+    found.esp = &f.esp;
+    found.wholeMedia = &f.parentMedia;
+    found.espMedia = &f.espMedia;
+    found.wholeMediaId = f.parentMedia.MediaId;
+    found.espMediaId = f.espMedia.MediaId;
+    found.wholeLast = f.parentMedia.LastBlock;
+    found.espLast = f.espMedia.LastBlock;
+    found.espPath.partitionNumber = 1;
+    found.espPath.first = 2048;
+    found.espPath.sectors = 2048;
+    found.espPath.guid[0] = 0x10;
+    found.espPath.usb = f.usb;
+    return true;
+}
+} // namespace brook::bootloader
+
+int main()
+{
+    const auto authority = Authority();
+    {
+        Fixture f;
+        BootUnlockedVolume volume;
+        f.TypeRecovery(true);
+        f.TypeRecovery(false);
+        const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
+        assert(result.status == BootVolumeStatus::Ready && result.humanAuthenticated);
+        assert(result.reseal == brook::tpm2::ResealStep::NoLocalSlot);
+        assert(f.printed.find(u"checksum mismatch") != std::u16string::npos);
+        assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.timers == 2);
+        assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
+        assert(volume.Identity().partition == 2 && volume.Identity().first == DataFirst);
+        volume.Clear();
+        assert(!volume.Key());
+        assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::AlreadyAttempted);
+        assert(f.tpm.extended == 2);
+    }
+    {
+        Fixture f;
+        f.TypeRecovery(false);
+        f.tpm.capResult = EFI_VOLUME_FULL;
+        BootUnlockedVolume volume;
+        const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
+        assert(result.status == BootVolumeStatus::CapFailed && result.humanAuthenticated && !volume.Key());
+        assert(f.tpm.extended == 2);
+    }
+    {
+        Fixture f;
+        f.tpm.extendResult = EFI_VOLUME_FULL;
+        BootUnlockedVolume volume;
+        assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::MeasurementFailed);
+        assert(f.tpm.extended == 1 && !f.tpm.submitted && !f.timers && !volume.Key());
+    }
+    {
+        Fixture f;
+        f.Type(u'p');
+        f.Type(u's');
+        f.Cancel();
+        BootUnlockedVolume volume;
+        assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::Cancelled);
+        assert(!volume.Key() && f.tpm.extended == 1 && f.closed == 1);
+    }
+    {
+        Fixture f(0x44);
+        BootUnlockedVolume volume;
+        assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::Unqualified);
+        assert(!f.tpm.located && !f.timers && !volume.Key());
+    }
+    {
+        Fixture f;
+        f.usb = false;
+        BootUnlockedVolume volume;
+        assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::Unqualified);
+        assert(!f.allocated && !f.tpm.located && !f.timers && !volume.Key());
+    }
+    {
+        Fixture f;
+        BootCredential credential;
+        f.Type(u'p');
+        f.Type(u'x');
+        f.Type(u'\u00e9');
+        f.Type(u'\b');
+        f.Type(u'\r');
+        assert(ReadBootCredential(&f.system, credential) == BootCredentialStatus::Ready);
+        assert(credential.length == 1 && credential.bytes[0] == 'x' && !credential.bytes[1]);
+        credential.Clear();
+        f.Type(u'p');
+        for (unsigned i = 0; i < sizeof(credential.bytes) + 1; ++i) f.Type(u'x');
+        assert(ReadBootCredential(&f.system, credential) == BootCredentialStatus::TooLong);
+        for (const auto byte : credential.bytes) assert(!byte);
+        f.Type(u'p');
+        f.Type(u'x');
+        assert(ReadBootCredential(&f.system, credential) == BootCredentialStatus::Cancelled);
+        for (const auto byte : credential.bytes) assert(!byte);
+    }
+}

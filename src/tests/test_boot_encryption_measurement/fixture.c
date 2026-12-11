@@ -10,7 +10,8 @@ static EFI_TCG2_PROTOCOL tpm;
 static EFI_STATUS EFIAPI Locate(EFI_GUID* guid, void* registration, void** result)
 {
     EFI_GUID expected = EFI_TCG2_PROTOCOL_GUID;
-    assert(!registration && memcmp(guid, &expected, sizeof(expected)) == 0);
+    assert(!registration);
+    if (memcmp(guid, &expected, sizeof(expected)) != 0) return EFI_NOT_FOUND;
     ++active->located;
     *result = &tpm;
     return active->locateResult;
@@ -48,7 +49,24 @@ static EFI_STATUS EFIAPI Extend(EFI_TCG2_PROTOCOL* self, UINT64 flags, EFI_PHYSI
     memcpy(active->data, payload, size);
     active->size = size;
     ++active->extended;
+    if (active->extended == 2 && active->capResult != EFI_SUCCESS) return active->capResult;
     return active->extendResult;
+}
+
+static EFI_STATUS EFIAPI Submit(EFI_TCG2_PROTOCOL* self, UINT32 bytes, UINT8* input,
+                              UINT32 capacity, UINT8* response)
+{
+    const UINT8 prefix[] = {
+        0x80, 1, 0, 0, 0, 130, 0, 0, 0, 0, // successful TPM_ST_NO_SESSIONS
+        0, 0, 0, 1, 0, 0, 0, 1, 0, 11, 3, 0x90, 0x10, 0, 0, 0, 0, 3,
+    };
+    assert(self == &tpm && bytes == 20 && input[8] == 1 && input[9] == 0x7e);
+    assert(active->extended == 1 && capacity >= 130);
+    memset(response, 0, 130);
+    memcpy(response, prefix, sizeof(prefix));
+    for (unsigned i = 0; i < 3; ++i) response[29 + 34 * i] = 32;
+    ++active->submitted;
+    return EFI_SUCCESS;
 }
 
 void AttachTcg2Fixture(Tcg2Fixture* fixture)
@@ -60,4 +78,5 @@ void AttachTcg2Fixture(Tcg2Fixture* fixture)
     tpm.GetCapability = Capability;
     tpm.GetActivePcrBanks = ActiveBanks;
     tpm.HashLogExtendEvent = Extend;
+    tpm.SubmitCommand = Submit;
 }
