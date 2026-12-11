@@ -52,7 +52,7 @@ TpmInfo TpmReadInfo();
 void TpmLogInfo(const char* reason);
 TpmShutdownResult TpmShutdownClear();
 TpmTransport TpmDiscoveredTransport();
-#if defined(BROOK_VOLUME_ENCRYPTION)
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 // Seal path (BRKVOL1 TPM slots). TpmSealArm is called once, only when the
 // `tpm-seal` boot flag is on; until then TpmSealTransact refuses everything.
 void TpmSealArm();

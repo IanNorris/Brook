@@ -8,7 +8,7 @@
 #include "tpm_crb.h"
 #include "tpm_deadline.h"
 #include "tpm_fifo.h"
-#if defined(BROOK_VOLUME_ENCRYPTION)
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 #include "tpm2/tpm2_wire.h"
 #endif
 #include "tsc_clock.h"
@@ -447,7 +447,7 @@ TpmShutdownResult TpmShutdownClear() {
     return out;
 }
 
-#if defined(BROOK_VOLUME_ENCRYPTION)
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 // BRKVOL1 TPM slots (design 5.4). Off unless the `tpm-seal` boot flag armed it;
 // every command must pass tpm2::SealCommandAllowed (no NV, no persistent
 // handles, no hierarchy/DA/auth changes, PCR 12 only). Shares the busy owner,

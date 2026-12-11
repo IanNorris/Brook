@@ -123,6 +123,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "string.h"
 #include "stall_watch.h"
 #include "cryptvol.h"
+#include "boot_volume_key.h"
 
 // All kernel initialization and runtime — called by KernelMain after stack switch.
 __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootProtocol);
@@ -502,6 +503,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::PmmInit(bootProtocol);
     if (!brook::VmmInit(bootProtocol)) KernelPanic("Cannot construct or validate the kernel direct map");
+    brook::CaptureBootVolumeKey(bootProtocol);
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),
                    static_cast<uint32_t>((brook::PmmGetFreePageCount() * 4096) / (1024*1024)));
@@ -1089,9 +1091,8 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         }
     }
 #endif
-#if defined(BROOK_VOLUME_ENCRYPTION)
-    // PCR 12 authority, TPM-only unlock, then the PCR 12 cap (design 5.4).
-    brook::CryptVolBoot();
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+    brook::CryptVolBootDisposableTest();
 #endif
 
     // ---- Module loader ----
@@ -1198,6 +1199,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     continue;
                 }
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+                if (brook::CryptVolClaimPartition(pd)) continue;
+#endif
                 char label[24] = "usb-gpt: ";
                 for (uint32_t j = 0; pname[j] && j < 12; ++j) label[9 + j] = pname[j];
                 ProbeAndMountDevice(label, pd, nextPdrv++);
@@ -1213,6 +1217,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     }
 #endif
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    brook::CryptVolFinishBoot();
+#endif
     brook::KLog("BOOT stage: USB filesystem probing complete");
     brook::KLog("BOOT stage: application image mount begin");
 #if !defined(BROOK_SSD_GUARD_CHECK)

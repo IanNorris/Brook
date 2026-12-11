@@ -4,15 +4,20 @@
 
 #if defined(BROOK_VOLUME_ENCRYPTION)
 #include "boot_features.h"
+#include "boot_volume_key.h"
 #include "device.h"
 #include "ext2_vfs.h"
+#include "gpt.h"
 #include "kprintf.h"
 #include "memory/virtual_memory.h"
-#include "strong_random.h"
+#include "mount_namespace.h"
 #include "sync/kmutex.h"
+#include "vfs.h"
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#include "strong_random.h"
 #include "tpm.h"
 #include "tpm2/tpm2_brkvol.h"
-#include "vfs.h"
+#endif
 
 extern "C" {
 #include "../../shared/crypt/brkvol.h"
@@ -23,17 +28,20 @@ extern "C" {
 #define BROOK_CRYPTVOL_ROLE "dev"
 #endif
 
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 inline void* operator new(__SIZE_TYPE__, void* storage) noexcept { return storage; }
+#endif
 
 namespace brook {
 namespace {
 
-using tpm2::Status;
-
 constexpr unsigned MaxVolumes = 4;
 constexpr uint32_t Unit = 4096;
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+using tpm2::Status;
 constexpr uint32_t ArgonMaxKib = 1u << 20; // kernel cap: 1 GiB per attempt
 constexpr char CapEvent[] = "brook: volume unlocked";
+#endif
 
 struct Volume;
 
@@ -50,7 +58,7 @@ struct Volume {
     Device* partition = nullptr;
     brkvol_header* header = nullptr; // selected copy (~66 KiB)
     int which = 0;                   // which copy the header came from
-    bool unlocked = false, mounted = false;
+    bool unlocked = false, mounted = false, readOnly = false;
     uint8_t vmk[32]{};
     brook_xts xts{};
     uint64_t units = 0;
@@ -62,14 +70,17 @@ struct Volume {
 
 Volume g_volumes[MaxVolumes];
 unsigned g_volumeCount;
-bool g_volumeFlag, g_sealFlag, g_flagsRead;
+bool g_volumeFlag, g_flagsRead;
 
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+bool g_sealFlag;
 // Pre-cap PCR snapshot (SHA-256 bank, PCR 4, 7, 12 ascending) taken right after
 // the authority measurement: the values a later boot of the same loader,
 // Secure Boot state and authority reproduces. Enrolment seals to these.
 bool g_snapshotValid, g_capped, g_tpmReady;
 uint8_t g_snapshot[3][tpm2::DigestBytes];
 uint8_t g_binding[16];
+#endif
 
 void ReadFlags() {
     if (g_flagsRead) return;
@@ -85,9 +96,13 @@ void ReadFlags() {
         return value;
     };
     g_volumeFlag = on("volume-encryption");
-    g_sealFlag = on("tpm-seal");
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+    g_sealFlag = on("tpm-seal") && !KernelBootVolumeKey().Managed();
     KPrintf("cryptvol: volume-encryption=%s tpm-seal=%s role=%s\n", g_volumeFlag ? "on" : "off",
             g_sealFlag ? "on" : "off", BROOK_CRYPTVOL_ROLE);
+#else
+    KPrintf("cryptvol: volume-encryption=%s key-source=loader\n", g_volumeFlag ? "on" : "off");
+#endif
 }
 
 void* PageAlloc(uint64_t bytes) {
@@ -99,6 +114,7 @@ void PageFree(void* p, uint64_t bytes) {
     brook_crypt_wipe(p, bytes);
     VmmFreePages(VirtualAddress(reinterpret_cast<uint64_t>(p)), (bytes + 4095) / 4096);
 }
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 extern "C" void* ArgonAlloc(void*, size_t bytes) { return PageAlloc(bytes); }
 extern "C" void ArgonFree(void*, void* p, size_t bytes) { PageFree(p, bytes); }
 
@@ -138,6 +154,8 @@ void LogResult(const char* what, const tpm2::Result& r) {
     KPrintf("cryptvol: %s status=%s rc=0x%x cc=0x%x\n", what, tpm2::StatusName(r.status), r.rc, r.command);
 }
 
+#endif
+
 // ---- Block adapter ----
 
 int RawRead(Volume& v, uint64_t unit, uint8_t* out) {
@@ -154,6 +172,7 @@ int RawWrite(Volume& v, uint64_t unit, uint8_t* plain) {
 
 int CryptRead(Device* dev, uint64_t offset, void* buf, uint64_t len) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
+    if (!v.unlocked) return -5;
     const uint64_t size = v.units * Unit;
     if (offset > size || len > size - offset) return -22;
     auto* out = static_cast<uint8_t*>(buf);
@@ -177,6 +196,7 @@ int CryptRead(Device* dev, uint64_t offset, void* buf, uint64_t len) {
 
 int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
+    if (!v.unlocked || v.readOnly) return -30;
     const uint64_t size = v.units * Unit;
     if (offset > size || len > size - offset) return -22;
     const auto* in = static_cast<const uint8_t*>(buf);
@@ -200,7 +220,8 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
 
 int CryptIoctl(Device* dev, uint32_t cmd, void*) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
-    if (cmd == DEVICE_IOCTL_FLUSH) return DeviceFlush(v.partition);
+    if (cmd == DEVICE_IOCTL_FLUSH) return v.readOnly ? 0 : DeviceFlush(v.partition);
+    if (cmd == DEVICE_IOCTL_READ_ONLY && v.readOnly) return 1;
     if (cmd == DEVICE_IOCTL_READ_ONLY && v.partition->ops->ioctl)
         return v.partition->ops->ioctl(v.partition, cmd, nullptr);
     return -95;
@@ -229,6 +250,7 @@ bool ReadHeader(Device* partition, brkvol_header* h, int& which) {
     return ok;
 }
 
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 // Spec 4.2 commit order: seqno+1, write one copy, flush, write the other, flush.
 int CommitHeader(Volume& v) {
     if (!brkvol_writable(v.header)) return BRKVOL_E_READONLY;
@@ -243,6 +265,8 @@ int CommitHeader(Volume& v) {
     }
     return BRKVOL_OK;
 }
+
+#endif
 
 // ---- Unlock and mount ----
 
@@ -280,7 +304,7 @@ bool Activate(Volume& v, unsigned index) {
     }
     for (uint8_t slot = 1; slot < 16; ++slot) {
         if (!Ext2DriveAvailable(slot) || !Ext2BindDevice(slot, &c.device)) continue;
-        if (!VfsMountConfigured("/mnt/crypt", "ext2", slot, 0)) {
+        if (!VfsMountConfigured("/mnt/crypt", "ext2", slot, v.readOnly ? MountReadOnly : 0)) {
             KPrintf("cryptvol: volume %u unlocked but ext2 mount failed (drive %u)\n", index, slot);
             return false;
         }
@@ -289,7 +313,7 @@ bool Activate(Volume& v, unsigned index) {
         KPrintf("cryptvol: volume %u mounted at /mnt/crypt (%s, %lu units)\n", index, c.name,
                 static_cast<unsigned long>(v.units));
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
-        if (auto* proof = VfsOpen("/mnt/crypt/proof.txt", VFS_O_STREAM)) {
+        if (auto* proof = v.readOnly ? nullptr : VfsOpen("/mnt/crypt/proof.txt", VFS_O_STREAM)) {
             char text[80]{};
             uint64_t offset = 0;
             const auto bytes = VfsRead(proof, text, sizeof(text) - 1, &offset);
@@ -306,6 +330,7 @@ bool Activate(Volume& v, unsigned index) {
     return false;
 }
 
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 void FillMemory(brkvol_factors& f) {
     f.argon_alloc = ArgonAlloc;
     f.argon_free = ArgonFree;
@@ -418,7 +443,6 @@ void Cap() {
     else LogResult("PCR 12 cap", r);
 }
 
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 // Disposable QEMU kernels only: secrets from initrd files stand in for the
 // console prompt so the proof can run unattended.
 size_t ReadSecretFile(const char* path, uint8_t* out, size_t capacity) {
@@ -432,7 +456,6 @@ size_t ReadSecretFile(const char* path, uint8_t* out, size_t capacity) {
     while (n && (out[n - 1] == '\n' || out[n - 1] == '\r')) --n;
     return n;
 }
-#endif
 
 int Enroll(unsigned index, bool withPin, const uint8_t* pin, size_t pinBytes) {
     auto& v = g_volumes[index];
@@ -494,14 +517,20 @@ int Enroll(unsigned index, bool withPin, const uint8_t* pin, size_t pinBytes) {
     return result;
 }
 
+#endif
+
 bool StrEq(const char* a, const char* b) {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
 }
 
 void Status() {
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
     KPrintf("cryptvol: %u volume(s); tpm=%s capped=%s snapshot=%s\n", g_volumeCount, g_tpmReady ? "ready" : "off",
             g_capped ? "yes" : "no", g_snapshotValid ? "yes" : "no");
+#else
+    KPrintf("cryptvol: %u volume(s); key-source=loader\n", g_volumeCount);
+#endif
     for (unsigned n = 0; n < g_volumeCount; ++n) {
         const auto& v = g_volumes[n];
         KPrintf("cryptvol: volume %u on %s seqno=%lu epoch=%u %s%s\n", n, v.partition->name,
@@ -510,9 +539,7 @@ void Status() {
         for (unsigned i = 0; i < BRKVOL_SLOT_COUNT; ++i) {
             if (!brkvol_slot_active(v.header, i)) continue;
             const uint16_t factors = brkvol_slot_factors(v.header, i);
-            KPrintf("cryptvol:   slot %u factors=0x%x%s\n", i, factors,
-                    (factors & BRKVOL_F_TPM) ? (brook_crypt_equal(brkvol_slot(v.header, i) + 132, g_binding, 16) ?
-                                                    " (this TPM)" : " (other TPM)") : "");
+            KPrintf("cryptvol:   slot %u factors=0x%x\n", i, factors);
         }
     }
 }
@@ -541,7 +568,66 @@ bool CryptVolClaimPartition(Device* partition) {
     return true;
 }
 
-void CryptVolBoot() {
+void CryptVolFinishBoot() {
+    auto& inbox = KernelBootVolumeKey();
+    if (!inbox.Pending()) return;
+    ReadFlags();
+    if (!g_volumeFlag) {
+        inbox.Discard();
+        return;
+    }
+
+    unsigned match = MaxVolumes;
+    BootVolumeKeyIdentity identity{};
+    for (unsigned i = 0; i < g_volumeCount; ++i) {
+        const auto& v = g_volumes[i];
+        BootVolumeKeyIdentity candidate{};
+        if (!v.header || !PartitionVerifiedVolumeIdentity(v.partition, candidate)) continue;
+        __builtin_memcpy(candidate.volumeUuid, v.header->uuid, sizeof candidate.volumeUuid);
+        if (!inbox.Matches(candidate)) continue;
+        if (match != MaxVolumes) {
+            inbox.Discard();
+            KPrintf("cryptvol: boot volume identity is ambiguous\n");
+            return;
+        }
+        match = i;
+        identity = candidate;
+    }
+    if (match == MaxVolumes) {
+        inbox.Discard();
+        KPrintf("cryptvol: no verified partition for the boot key\n");
+        return;
+    }
+
+    auto& v = g_volumes[match];
+    const auto bytes = identity.sectors * 512;
+    if ((v.header->flags & BRKVOL_FLAG_REENCRYPT) || v.header->data_offset > bytes ||
+        v.header->data_bytes > bytes - v.header->data_offset || !inbox.Take(identity, v.vmk) ||
+        !brkvol_mac_ok(v.header, v.vmk)) {
+        inbox.Discard();
+        brook_crypt_wipe(v.vmk, sizeof v.vmk);
+        KPrintf("cryptvol: boot volume header rejected\n");
+        return;
+    }
+
+    // This admission has no system-disk write window. Both the device and the
+    // mount stay read-only until the guarded storage integration owns writes.
+    v.readOnly = true;
+    v.unlocked = true;
+    const bool mounted = Activate(v, match);
+    brook_crypt_wipe(v.vmk, sizeof v.vmk);
+    if (!mounted) {
+        v.unlocked = false;
+        if (DeviceIsRegistered(&v.crypt.device)) DeviceUnregister(&v.crypt.device);
+        PageFree(v.bounce, Unit);
+        v.bounce = nullptr;
+        brook_crypt_wipe(&v.xts, sizeof v.xts);
+    }
+}
+
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+void CryptVolBootDisposableTest() {
+    if (KernelBootVolumeKey().Managed()) return;
     ReadFlags();
     if (g_sealFlag && TpmDiscoveredTransport() != TpmTransport::None) {
         TpmSealArm();
@@ -571,16 +657,13 @@ void CryptVolBoot() {
     if (g_volumeFlag) {
         for (unsigned n = 0; n < g_volumeCount; ++n) {
             if (!g_volumes[n].header) continue;
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
             // A test PIN file means "prove TPM+PIN": try it before TPM-only.
             uint8_t secret[128];
             if (g_tpmReady) {
                 if (const size_t pin = ReadSecretFile("/etc/cryptvol-test-pin", secret, sizeof(secret)))
                     TpmUnlock(n, secret, pin);
             }
-#endif
             if (g_tpmReady && !g_volumes[n].unlocked) TpmUnlock(n, nullptr, 0); // TPM-only: the dev default
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
             if (!g_volumes[n].unlocked) {
                 if (const size_t pass = ReadSecretFile("/etc/cryptvol-test-passphrase", secret, sizeof(secret))) {
                     brkvol_factors f{};
@@ -590,7 +673,6 @@ void CryptVolBoot() {
                 }
             }
             brook_crypt_wipe(secret, sizeof(secret));
-#endif
             if (!g_volumes[n].unlocked)
                 KPrintf("cryptvol: volume %u stays locked (unlock with the passphrase or recovery key)\n", n);
         }
@@ -599,11 +681,15 @@ void CryptVolBoot() {
     Cap();
 }
 
+#endif
+
 int CryptVolCommand(int argc, const char* const* argv) {
     if (argc < 2 || StrEq(argv[1], "status")) {
         Status();
         return 0;
     }
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+    if (KernelBootVolumeKey().Managed()) return -1;
     const unsigned index = 0;
     if (index >= g_volumeCount || !g_volumes[index].header) {
         KPrintf("cryptvol: no volume\n");
@@ -616,9 +702,7 @@ int CryptVolCommand(int argc, const char* const* argv) {
         uint8_t pin[128];
         size_t pinBytes = 0;
         if (withPin) {
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
             pinBytes = argc >= 4 ? ReadSecretFile(argv[3], pin, sizeof(pin)) : 0;
-#endif
             if (!pinBytes) {
                 KPrintf("cryptvol: PIN prompt not implemented yet (QEMU test kernels: enroll tpm-pin FILE)\n");
                 return -1;
@@ -632,7 +716,6 @@ int CryptVolCommand(int argc, const char* const* argv) {
     if (StrEq(argv[1], "unlock") && argc >= 3) {
         // Passphrase / recovery after boot. The interactive prompt is a later
         // step; QEMU test kernels read the secret from a file.
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
         if (argc >= 4) {
             uint8_t text[128], recovery[32];
             const size_t n = ReadSecretFile(argv[3], text, sizeof(text));
@@ -653,7 +736,6 @@ int CryptVolCommand(int argc, const char* const* argv) {
             brook_crypt_wipe(recovery, sizeof(recovery));
             return r ? -1 : 0;
         }
-#endif
         KPrintf("cryptvol: passphrase prompt not implemented yet\n");
         return -1;
     }
@@ -661,10 +743,14 @@ int CryptVolCommand(int argc, const char* const* argv) {
         Cap();
         return 0;
     }
+#else
+    KPrintf("cryptvol: unlock and enrolment are handled by the boot loader\n");
+#endif
     return -1;
 }
 
 void CryptVolWipeKeys() {
+    KernelBootVolumeKey().Discard();
     for (unsigned n = 0; n < g_volumeCount; ++n) {
         auto& v = g_volumes[n];
         brook_crypt_wipe(v.vmk, sizeof(v.vmk));

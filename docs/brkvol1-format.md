@@ -180,6 +180,22 @@ format, a failed slot unwrap, or a failed header MAC stops the attempt. An
 older copy is ineligible in those cases, even if the supplied credential would
 have unlocked it.
 
+### Loader key handoff
+
+The optional BootProtocol v5 extension appends a reference to one isolated,
+reserved page. It carries a versioned record with the GPT disk GUID, unique
+partition GUID, partition number, exact 512-byte LBA range, BRKVOL volume UUID
+and VMK. The trusted loader may publish it only after verifying its selected
+authority and capping PCR 12. Legacy boots without the extension keep the
+encrypted volume locked.
+
+The kernel validates ownership and the supervisor mapping before reading the
+page. It wipes the full page on capture or discard. It permits one matching
+consumer and checks live, agreeing GPT copies plus the selected BRKVOL header
+MAC before exposing the decrypted device. The initial consumer attaches
+read-only. Managed USB-system/UAS admission and a writable mount are separate
+from the handoff contract.
+
 ## 6. Recovery key
 
 `0x01 ‖ secret (32) ‖ first 2 bytes of SHA-512("BRKVOL1 recovery-check" ‖ 0x01 ‖ secret)`

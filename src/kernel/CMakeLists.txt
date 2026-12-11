@@ -270,6 +270,7 @@ add_executable(kernel
     src/volume_pop.cpp
     "${BOOT_LOGO_HEADER}"
     src/kernel.cpp
+    src/boot_volume_key.cpp
     src/cpu.cpp
     src/device.cpp
     src/fatfs_glue.cpp
@@ -552,7 +553,7 @@ if(BROOK_VOLUME_ENCRYPTION)
         "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
         "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c")
     target_sources(kernel PRIVATE ${brook_crypt_sources}
-        src/cryptvol.cpp src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
+        src/cryptvol.cpp)
     # Integer-only constant-time code; keep it off the SIMD state like other
     # third-party C in the kernel.
     set_source_files_properties(${brook_crypt_sources} PROPERTIES COMPILE_OPTIONS
@@ -560,6 +561,7 @@ if(BROOK_VOLUME_ENCRYPTION)
     target_compile_definitions(kernel PRIVATE BROOK_VOLUME_ENCRYPTION=1
         "BROOK_CRYPTVOL_ROLE=\"${BROOK_CRYPTVOL_ROLE}\"")
     if(BROOK_CRYPTVOL_QEMU_TEST)
+        target_sources(kernel PRIVATE src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
         target_compile_definitions(kernel PRIVATE BROOK_CRYPTVOL_QEMU_TEST=1)
     endif()
 endif()

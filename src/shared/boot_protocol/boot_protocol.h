@@ -49,6 +49,8 @@ constexpr uint32_t BootMemoryEfiRuntime = 1u << 31;
 constexpr uint32_t BootMemoryEfiRuntimeCode = 1u << 30;
 constexpr uint32_t BootMemoryEfiRuntimeData = 1u << 29;
 constexpr uint32_t BootMemoryEfiAttributesMask = (1u << 28) - 1;
+// An exact non-runtime Reserved descriptor for one loader-owned secret page.
+constexpr uint32_t BootMemoryVolumeKey = 1u << 28;
 
 // Runtime memory must never enter the page allocator even if a firmware map
 // reports an unexpectedly reclaimable type. MMIO keeps its classification.
@@ -106,6 +108,7 @@ constexpr uint32_t BootTimingHeadless  = 1u << 7; // no GOP: framebuffer is a lo
 constexpr uint32_t BootTimingFeatureFiles = 1u << 8;
 constexpr uint32_t BootTimingTrialKeep = 1u << 9;
 constexpr uint32_t BootTimingCatalog = 1u << 10; // bootCatalog follows featureFiles
+constexpr uint32_t BootTimingVolumeKey = 1u << 11; // volumeKey follows bootCatalog
 
 struct BootTiming
 {
@@ -148,6 +151,33 @@ struct BootCatalogHandoff
     uint32_t platform, reserved;
     uint8_t kernelSha256[32], initrdSha256[32];
 };
+
+constexpr uint32_t BootVolumeKeyMagic = 0x314b5642u; // 'BVK1'
+constexpr uint16_t BootVolumeKeyVersion = 1;
+constexpr uint32_t BootVolumeKeyPageBytes = 4096;
+constexpr uint64_t BootVolumeKeyMinimum = 1ull << 20;
+constexpr uint64_t BootVolumeKeyLimit = 1ull << 32;
+
+struct BootVolumeKeyRef
+{
+    uint64_t physical;
+    uint32_t pageBytes;
+    uint32_t reserved;
+};
+
+// At the start of the reserved page. GUIDs are in on-disk byte order.
+// LBAs use 512-byte sectors. The rest of the page must be zero.
+struct BootVolumeKeyRecord
+{
+    uint32_t magic;
+    uint16_t version, bytes;
+    uint32_t partitionNumber, reserved;
+    uint64_t firstLba, sectors;
+    uint8_t diskGuid[16], partitionGuid[16], volumeUuid[16], vmk[32];
+};
+static_assert(sizeof(BootVolumeKeyRef) == 16);
+static_assert(sizeof(BootVolumeKeyRecord) == 112);
+static_assert(__builtin_offsetof(BootVolumeKeyRecord, vmk) == 80);
 
 struct BootProtocol
 {
@@ -198,16 +228,27 @@ struct BootProtocol
     BootFeatureFiles featureFiles;
     // Read only with BootTimingCatalog. Older fields keep their exact offsets.
     BootCatalogHandoff bootCatalog;
+    // Read only with BootTimingVolumeKey. No key bytes in this handoff.
+    BootVolumeKeyRef volumeKey;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
 // unless BootHasTiming() says the appended block exists.
 constexpr uint64_t BootProtocolV5Size = __builtin_offsetof(BootProtocol, timing);
 static_assert(BootProtocolV5Size == 152, "version-5 BootProtocol layout changed (152 bytes in every older loader)");
+static_assert(__builtin_offsetof(BootProtocol, guardSlot) == 208);
+static_assert(__builtin_offsetof(BootProtocol, bootStick) == 256);
+static_assert(__builtin_offsetof(BootProtocol, featureFiles) == 368);
+static_assert(__builtin_offsetof(BootProtocol, bootCatalog) == 17584);
+static_assert(__builtin_offsetof(BootProtocol, volumeKey) == 17688);
 
 inline bool BootHasTiming(const BootProtocol* p)
 {
     return p && p->version >= 5 && p->extensions == BootExtensionTimingMagic;
+}
+inline bool BootHasVolumeKey(const BootProtocol* p)
+{
+    return BootHasTiming(p) && (p->timing.flags & BootTimingVolumeKey);
 }
 inline bool BootIsHeadless(const BootProtocol* p)
 {

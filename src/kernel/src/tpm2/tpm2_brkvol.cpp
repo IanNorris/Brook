@@ -120,7 +120,7 @@ struct SlotRandom {
 
 int ReadSlotRandom(void* context, uint8_t* out, size_t count) {
     const auto& random = *static_cast<const SlotRandom*>(context);
-    return count <= UINT32_MAX && random.read(random.context, out, static_cast<uint32_t>(count));
+    return count <= ~uint32_t{0} && random.read(random.context, out, static_cast<uint32_t>(count));
 }
 } // namespace
 
@@ -137,7 +137,7 @@ ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const Recovery
         return {ResealStep::Preconditions, BRKVOL_E_ARG};
     if (!brkvol_mac_ok(&header, vmk)) return {ResealStep::Preconditions, BRKVOL_E_TAMPER};
     if (!brkvol_writable(&header) || header.version_minor != BRKVOL_VERSION_MINOR ||
-        (header.flags & BRKVOL_FLAG_REENCRYPT) || header.seqno == UINT64_MAX)
+        (header.flags & BRKVOL_FLAG_REENCRYPT) || header.seqno == ~uint64_t{0})
         return {ResealStep::Preconditions, BRKVOL_E_READONLY};
 
     unsigned slot = 0;
