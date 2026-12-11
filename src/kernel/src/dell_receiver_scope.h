@@ -32,9 +32,13 @@ inline DellReceiverTarget DellReceiverTargetFor(DellReceiverOperation operation)
 inline bool DellReceiverPathMatches(const DellReceiverTarget& target, const char* resolved)
 {
     if (!target.path || !resolved) return false;
-    if (__builtin_strcmp(resolved, target.path) == 0) return true;
-    return __builtin_strncmp(resolved, "/BOOT/", 6) == 0 &&
-           __builtin_strcmp(resolved + 6, target.path + 6) == 0;
+    constexpr char fatParent[] = "/BOOT/";
+    bool exact = true, uppercaseParent = true;
+    for (unsigned i = 0; ; ++i) {
+        exact &= resolved[i] == target.path[i];
+        uppercaseParent &= resolved[i] == (i < sizeof(fatParent) - 1 ? fatParent[i] : target.path[i]);
+        if (!resolved[i] || !target.path[i]) return exact || uppercaseParent;
+    }
 }
 
 inline bool DellReceiverMetadataValid(uint32_t uid, uint32_t gid, uint32_t mode, uint64_t size)
