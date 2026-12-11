@@ -1,6 +1,9 @@
 #include "flight_recorder_runtime.h"
 #include "smp.h"
 #include "syscall_user_path.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "debug_bridge_v3.h"
+#endif
 // syscall_exec.cpp -- execve.
 //
 // Split from syscall.cpp.
@@ -436,6 +439,9 @@ resolve_path:
     // Crossing the exec commit point never carries boot-service authority
     // into the next image, even on a re-exec of the original pathname.
     GpuWindowRevokeBootProvider(proc->incarnation);
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    DebugBridgeV3DellReceiverReexec(*proc);
+#endif
 
     // --- Replace the process image ---
     uint64_t newStackPtr = 0;

@@ -20,7 +20,8 @@
 #include "../src/shared/update/payload.h"
 #include "../src/third_party/monocypher/monocypher.h"
 
-#if !defined(BROOK_BRIDGE_V3_TEST) && !defined(BROOK_BRIDGE_V3_POLICY_SHA256)
+#if !defined(BROOK_BRIDGE_V3_TEST) && !defined(BROOK_BRIDGE_V3_POLICY_SHA256) && \
+    !defined(BROOK_BRIDGE_V3_PAIRING_RECEIVER)
 #error "v3 helpers require the SHA-256 of the boot operator policy"
 #endif
 
@@ -53,7 +54,9 @@ static inline int BridgeV3PosixClaim(BridgeV3Posix *session, unsigned protocol) 
                 (uint64_t)protocol, &session->lease, sizeof(session->lease), 0, 0) ||
         session->lease.protocol != protocol || !session->lease.generation ||
         (session->lease.suite != BrookBridgeV3OperatorSuite &&
-         session->lease.suite != BrookBridgeV3DeviceIdentitySuite)) return -1;
+         session->lease.suite != BrookBridgeV3DeviceIdentitySuite) ||
+        (session->lease.flags & ~BROOK_PAIR_RECEIVER_TYPED_DELL) ||
+        (session->lease.flags && session->lease.suite != BrookBridgeV3OperatorSuite)) return -1;
 #else
     (void)session;
     (void)protocol;
@@ -141,9 +144,11 @@ static inline int BridgeV3PosixFindKey(const uint8_t operator_id[32], uint8_t ke
 #ifdef BROOK_BRIDGE_V3_TEST
     const char *path = getenv("BROOK_BRIDGE_V3_TEST_ALLOWLIST");
     const char *policy = getenv("BROOK_BRIDGE_V3_TEST_POLICY_SHA256");
-#else
+#elif defined(BROOK_BRIDGE_V3_POLICY_SHA256)
     const char *path = "/etc/bridge-v3-operators";
     const char *policy = BROOK_BRIDGE_V3_POLICY_SHA256;
+#else
+    const char *path = NULL, *policy = NULL;
 #endif
     uint8_t expected[32], actual[32];
     if (!path || !policy || strlen(policy) != 64 || !BridgeV3PosixHex(policy, expected, 32)) return -1;
@@ -219,7 +224,10 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
         !BridgeV3PosixHex(transaction, transaction_id, sizeof(transaction_id)) ||
         BridgeV3PosixExact(session, fd, wire, NULL, sizeof(wire), deadline)) return -1;
     const int paired = BrookBridgeV3DecodePairedClient(&client, wire);
+    int kernel_policy = paired;
 #ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    const int typed = (session->lease.flags & BROOK_PAIR_RECEIVER_TYPED_DELL) != 0;
+    kernel_policy |= typed;
     if (session->lease.protocol != protocol ||
         (session->lease.suite == BrookBridgeV3DeviceIdentitySuite) != paired) return -1;
 #else
@@ -232,7 +240,7 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
         client.operation > 31 || !(operations & (1u << client.operation)) ||
         !BrookUpdateEqual(client.boot_id, boot_id, sizeof(boot_id)) ||
         !BrookUpdateEqual(client.transaction_id, transaction_id, sizeof(transaction_id))) return -1;
-    const int policy = paired ? 1 : BridgeV3PosixFindKey(client.operator_id, public_key);
+    const int policy = kernel_policy ? 1 : BridgeV3PosixFindKey(client.operator_id, public_key);
     if (policy < 0) fputs("BRIDGE_V3_POLICY_REFUSED\n", stderr);
     if (policy <= 0 || !BridgeV3PosixEntropy(random)) {
         crypto_wipe(random, sizeof(random));
@@ -248,7 +256,7 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
     crypto_x25519_public_key(server.ephemeral, random + 32);
     size_t answer_bytes = BrookBridgeV3ServerBytes;
 #ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
-    if (paired) {
+    if (kernel_policy) {
         struct BrookPairedReceiverChallenge request;
         memset(&request, 0, sizeof(request));
         memcpy(request.client, wire, sizeof(wire));
@@ -262,7 +270,7 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
         }
         memcpy(answer, request.server, sizeof(answer));
         memcpy(public_key, request.operator_key, sizeof(public_key));
-        answer_bytes = sizeof(answer);
+        answer_bytes = paired ? sizeof(answer) : BrookBridgeV3ServerBytes;
     } else
 #endif
     BrookBridgeV3EncodeServer(answer, &server);
@@ -276,6 +284,11 @@ static inline int BridgeV3PosixAccept(BridgeV3Posix *session, int fd, uint8_t pr
         verified = BrookBridgeV3Verify(proof, public_key, wire, answer) &&
             BrookBridgeV3Start(&session->input, &session->output, random + 32,
                               client.ephemeral, wire, answer, proof);
+#ifdef BROOK_BRIDGE_V3_PAIRING_RECEIVER
+    if (verified && typed)
+        verified = !syscall(BROOK_SYS_DEBUG_PAIRING_RECEIVER, BROOK_PAIR_RECEIVER_PROVE,
+                            session->lease.generation, proof, sizeof(proof), 0, 0);
+#endif
     crypto_wipe(random, sizeof(random));
     if (!verified) return -1;
     session->plain = (uint8_t *)malloc(BrookBridgeV3MaxRecord);

@@ -12,6 +12,18 @@ namespace debug_pairing { struct StoreState; }
 // without ownership checks from the local pairing worker adapter.
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
 struct Process;
+struct FdEntry;
+enum class DellReceiverOperation : uint8_t;
+struct DellReceiverCommandAdmission;
+void DebugBridgeV3CaptureDellReceivers();
+// Private seam for an authenticated, boot-bound v3 command. The caller
+// copies its admission from the same command, owns the job tag and fds,
+// and must schedule the result or revoke its record before discarding it.
+Process* DebugBridgeV3PrepareDellReceiver(DellReceiverOperation, const DellReceiverCommandAdmission&,
+    const uint8_t (&transaction)[16], const uint8_t (&bulkId)[16], const FdEntry* fds, uint64_t jobTag);
+bool DebugBridgeV3HoldsUpdateLease(const Process&);
+bool DebugBridgeV3ConsumeDellUpdateLease(const Process&);
+void DebugBridgeV3DellReceiverReexec(const Process&);
 void DebugBridgeV3PairedReceiverExiting(const Process* child);
 int64_t sys_brook_debug_pairing_receiver(uint64_t operation, uint64_t value, uint64_t user,
                                          uint64_t size, uint64_t, uint64_t);

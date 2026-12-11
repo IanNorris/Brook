@@ -31,6 +31,8 @@ static ssize_t MockSend(int fd, const void *input, size_t size, int flags);
 #undef syscall
 
 static int live = 1, claimed = 0, role = BrookBridgeV3Update;
+static int typed, proof_admitted, refuse_proof;
+static size_t answer_length;
 static uint8_t input[BrookBridgeV3ClientBytes + BrookBridgeV3ProofBytes];
 static uint8_t output[BrookBridgeV3DeviceServerBytes + BrookBridgeV3HeaderBytes + BrookBridgeV3TagBytes];
 static uint8_t device_seed[32], fingerprint[32], operator_secret[64], operator_public[32], client_secret[32];
@@ -59,7 +61,8 @@ static long MockSyscall(long number, ...)
         assert(va_arg(args, size_t) == sizeof(*out));
         out->generation = 7;
         out->protocol = role;
-        out->suite = BrookBridgeV3DeviceIdentitySuite;
+        out->suite = typed ? BrookBridgeV3OperatorSuite : BrookBridgeV3DeviceIdentitySuite;
+        out->flags = typed ? BROOK_PAIR_RECEIVER_TYPED_DELL : 0;
         claimed = 1;
         result = 0;
     }
@@ -69,14 +72,28 @@ static long MockSyscall(long number, ...)
             struct BrookPairedReceiverChallenge *request = va_arg(args, struct BrookPairedReceiverChallenge *);
             assert(va_arg(args, size_t) == sizeof(*request));
             BrookBridgeV3ClientHello client;
-            assert(BrookBridgeV3DecodePairedClient(&client, request->client) && client.protocol == role);
+            const int valid = typed ? BrookBridgeV3DecodeClient(&client, request->client)
+                                    : BrookBridgeV3DecodePairedClient(&client, request->client);
+            assert(valid && client.protocol == role);
             BrookBridgeV3ServerHello hello;
             memcpy(hello.boot_id, request->boot, sizeof(hello.boot_id));
             memcpy(hello.nonce, request->nonce, sizeof(hello.nonce));
             memcpy(hello.ephemeral, request->ephemeral, sizeof(hello.ephemeral));
             memcpy(request->operator_key, operator_public, sizeof(request->operator_key));
-            assert(BrookBridgeV3ProveDevice(request->server, &hello, request->client, device_seed));
+            if (typed) {
+                memset(hello.nonce, 9, sizeof(hello.nonce));
+                BrookBridgeV3EncodeServer(request->server, &hello);
+            } else {
+                assert(BrookBridgeV3ProveDevice(request->server, &hello, request->client, device_seed));
+            }
             result = 0;
+        }
+        if (operation == BROOK_PAIR_RECEIVER_PROVE) {
+            const uint8_t *proof = va_arg(args, const uint8_t *);
+            assert(typed && !proof_admitted && va_arg(args, size_t) == BrookBridgeV3ProofBytes);
+            assert(BrookBridgeV3Verify(proof, operator_public, input, output));
+            proof_admitted++;
+            result = refuse_proof ? -1 : 0;
         }
     }
     va_end(args);
@@ -113,12 +130,18 @@ static ssize_t MockSend(int fd, const void *bytes, size_t size, int flags)
     assert(size <= sizeof(output) - output_at);
     memcpy(output + output_at, bytes, size);
     output_at += size;
-    if (output_at == BrookBridgeV3DeviceServerBytes) {
+    if (output_at == answer_length) {
         BrookBridgeV3ServerHello hello;
-        assert(BrookBridgeV3VerifyDevice(&hello, input, output, fingerprint));
         uint8_t *proof = input + BrookBridgeV3ClientBytes;
-        BrookBridgeV3SignPaired(proof, operator_secret, input, output);
-        assert(BrookBridgeV3StartPaired(&outgoing, &incoming, client_secret, hello.ephemeral, input, output, proof));
+        if (typed) {
+            BrookBridgeV3DecodeServer(&hello, output);
+            BrookBridgeV3Sign(proof, operator_secret, input, output);
+            assert(BrookBridgeV3Start(&outgoing, &incoming, client_secret, hello.ephemeral, input, output, proof));
+        } else {
+            assert(BrookBridgeV3VerifyDevice(&hello, input, output, fingerprint));
+            BrookBridgeV3SignPaired(proof, operator_secret, input, output);
+            assert(BrookBridgeV3StartPaired(&outgoing, &incoming, client_secret, hello.ephemeral, input, output, proof));
+        }
         input_length = sizeof(input);
     }
     return size;
@@ -130,7 +153,8 @@ static void Run(unsigned protocol)
     const char *boot = "01010101010101010101010101010101";
     const char *tx = "02020202020202020202020202020202";
     role = (int)protocol;
-    input_at = output_at = claimed = 0;
+    input_at = output_at = claimed = proof_admitted = 0;
+    answer_length = typed ? BrookBridgeV3ServerBytes : BrookBridgeV3DeviceServerBytes;
     input_length = BrookBridgeV3ClientBytes;
     BrookBridgeV3ClientHello client;
     memset(&client, 0, sizeof(client));
@@ -141,14 +165,23 @@ static void Run(unsigned protocol)
     memset(client.nonce, 4, sizeof(client.nonce));
     BrookBridgeV3OperatorId(client.operator_id, operator_public);
     crypto_x25519_public_key(client.ephemeral, client_secret);
-    BrookBridgeV3EncodePairedClient(input, &client);
+    if (typed) BrookBridgeV3EncodeClient(input, &client);
+    else BrookBridgeV3EncodePairedClient(input, &client);
     live = 0;
     assert(BridgeV3PosixClaim(&session, protocol) < 0);
     live = 1;
     assert(!BridgeV3PosixClaim(&session, protocol));
     int fd = BridgeV3PosixAwaitConnection(&session, 5, BridgeV3PosixDeadline(4000));
-    assert(fd == 6 && !BridgeV3PosixAccept(&session, fd, protocol, 1u << 1, boot, tx));
-    const uint8_t *ready = output + BrookBridgeV3DeviceServerBytes;
+    assert(fd == 6);
+    const int accepted = BridgeV3PosixAccept(&session, fd, protocol, 1u << 1, boot, tx);
+    assert(proof_admitted == typed);
+    if (refuse_proof) {
+        assert(accepted < 0 && output_at == answer_length && !session.ready);
+        BridgeV3PosixClear(&session);
+        return;
+    }
+    assert(!accepted);
+    const uint8_t *ready = output + answer_length;
     assert(ready[0] == BrookBridgeV3Ready);
     assert(BrookBridgeV3Open(&incoming, NULL, ready, NULL, 0, ready + BrookBridgeV3HeaderBytes));
     live = 0;
@@ -170,4 +203,9 @@ int main(void)
     Run(BrookBridgeV3Update);
     Run(BrookBridgeV3Bulk);
     Run(BrookBridgeV3Store);
+    typed = 1;
+    Run(BrookBridgeV3Update);
+    Run(BrookBridgeV3Bulk);
+    refuse_proof = 1;
+    Run(BrookBridgeV3Update);
 }

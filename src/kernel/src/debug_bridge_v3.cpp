@@ -12,6 +12,10 @@
 #include "debug_bridge_v3_policy.h"
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
 #include "../../shared/brook_debug_pairing_receiver.h"
+#include "dell_receiver_scope.h"
+#include "exec_image.h"
+#include "shutdown.h"
+#include "vfs.h"
 #include "process.h"
 #include "user_copy.h"
 #endif
@@ -80,9 +84,18 @@ struct ReceiverLease {
 };
 ReceiverLease receivers[4]{};
 
+struct DellReceiverRecord {
+    DellReceiverLease lease{};
+    uint8_t client[BrookBridgeV3ClientBytes]{}, server[BrookBridgeV3ServerBytes]{};
+};
+DellReceiverPin dellPins[2]{};
+DellReceiverRecord dellReceivers[4]{};
+
 bool ReceiversDrained()
 {
     for (const auto& lease : receivers) if (lease.incarnation) return false;
+    for (const auto& record : dellReceivers)
+        if (record.lease.phase != DellReceiverLease::Phase::Empty) return false;
     return true;
 }
 #endif
@@ -525,6 +538,218 @@ bool CurrentReceiver(const ReceiverLease* lease, uint64_t generation)
         lease->suite == CurrentSuite();
 }
 
+DellReceiverProcess DellOwner(const Process& proc)
+{
+    return {proc.incarnation, proc.debugJobId, proc.pid, proc.tgid,
+            !proc.euid && !proc.userNamespace};
+}
+
+DellReceiverRecord* FindDellReceiver(const Process& proc)
+{
+    for (auto& record : dellReceivers)
+        if (record.lease.Owns(DellOwner(proc))) return &record;
+    return nullptr;
+}
+
+bool DellCurrent(const DellReceiverRecord* record, const Process& proc)
+{
+    return record && record->lease.Current(DellOwner(proc), commandGeneration, ApicTickCount(),
+                                           CurrentSuite(), recoveryLogOnly);
+}
+
+const Operator* MeasuredDellOperator(const uint8_t (&id)[32])
+{
+    if (!pairingBootIdentityReady || recoveryLogOnly || CurrentSuite() != BrookBridgeV3OperatorSuite)
+        return nullptr;
+    for (unsigned i = 0; i < OperatorCount; ++i)
+        if (BrookUpdateEqual(operators[i].id, id, sizeof(id))) return &operators[i];
+    return nullptr;
+}
+
+bool OpenDellReceiver(const DellReceiverTarget& target, ExecutableImage& image, DellReceiverPin& pin)
+{
+    constexpr uint64_t limit = 4 * 1024 * 1024;
+    Vnode* vnode = nullptr;
+    VnodeStat entry{};
+    char resolved[64]{};
+    int error = VfsOpenExecutable(target.path, &vnode, resolved, sizeof(resolved));
+    if (!error && strcmp(resolved, target.path)) error = -13;
+    if (!error) error = VfsStat(vnode, &entry);
+    if (!error && (entry.uid || entry.gid || (entry.mode & 0170022) != 0100000 ||
+                   !entry.size || entry.size > limit)) error = -13;
+    if (!error) error = ReadExecutableImage(vnode, &image);
+    if (vnode) VfsClose(vnode);
+    if (error) return false;
+    char interpreter[2]{};
+    if (image.size != entry.size || !ElfMainInterpreter(image.data, image.size, interpreter, sizeof(interpreter)) ||
+        interpreter[0]) return false;
+    pin.size = image.size;
+    BrookUpdateHash(image.data, image.size, pin.sha);
+    return true;
+}
+
+int64_t DellReceiverSyscall(const Process& proc, uint64_t operation, uint64_t value,
+                            uint64_t user, uint64_t size)
+{
+    using Phase = DellReceiverLease::Phase;
+    if (operation == BROOK_PAIR_RECEIVER_CLAIM && size == sizeof(BrookPairedReceiverLease)) {
+        BrookPairedReceiverLease reply{};
+        {
+            PolicyLock lock;
+            auto* record = FindDellReceiver(proc);
+            if (!DellCurrent(record, proc) || value != record->lease.protocol ||
+                !record->lease.Claim(static_cast<uint8_t>(value))) return -13;
+            reply.generation = record->lease.generation;
+            reply.protocol = record->lease.protocol;
+            reply.suite = BrookBridgeV3OperatorSuite;
+            reply.flags = BROOK_PAIR_RECEIVER_TYPED_DELL;
+        }
+        if (CopyToUser(user, &reply, sizeof(reply))) return 0;
+        DebugBridgeV3DellReceiverReexec(proc);
+        return -14;
+    }
+    if (operation == BROOK_PAIR_RECEIVER_CURRENT && !user && !size) {
+        PolicyLock lock;
+        const auto* record = FindDellReceiver(proc);
+        return DellCurrent(record, proc) && value == record->lease.generation &&
+               record->lease.phase != Phase::Prepared ? 0 : -13;
+    }
+    if (operation == BROOK_PAIR_RECEIVER_CHALLENGE && size == sizeof(BrookPairedReceiverChallenge)) {
+        BrookPairedReceiverChallenge exchange{};
+        BrookBridgeV3ClientHello client{};
+        BrookBridgeV3ServerHello server{};
+        if (!CopyFromUser(&exchange, user, sizeof(exchange))) return -14;
+        if (!BrookBridgeV3DecodeClient(&client, exchange.client) ||
+            !Nonzero(exchange.ephemeral, sizeof(exchange.ephemeral))) return -13;
+        if (!StrongRandomBytes(server.nonce, sizeof(server.nonce)) ||
+            !Nonzero(server.nonce, sizeof(server.nonce))) return -5;
+        {
+            PolicyLock lock;
+            auto* record = FindDellReceiver(proc);
+            if (!DellCurrent(record, proc) || value != record->lease.generation ||
+                !BrookUpdateEqual(exchange.boot, record->lease.bootId, sizeof(exchange.boot))) return -13;
+            const auto* entry = MeasuredDellOperator(record->lease.operatorId);
+            if (!entry || !record->lease.RecordChallenge(client)) return -13;
+            memcpy(server.boot_id, record->lease.bootId, sizeof(server.boot_id));
+            memcpy(server.ephemeral, exchange.ephemeral, sizeof(server.ephemeral));
+            memcpy(exchange.operator_key, entry->key, sizeof(exchange.operator_key));
+            memset(exchange.server, 0, sizeof(exchange.server));
+            BrookBridgeV3EncodeServer(exchange.server, &server);
+            memcpy(record->client, exchange.client, sizeof(record->client));
+            memcpy(record->server, exchange.server, sizeof(record->server));
+        }
+        if (CopyToUser(user, &exchange, sizeof(exchange))) return 0;
+        DebugBridgeV3DellReceiverReexec(proc);
+        return -14;
+    }
+    if (operation != BROOK_PAIR_RECEIVER_PROVE || size != BrookBridgeV3ProofBytes) return -22;
+
+    uint8_t proof[BrookBridgeV3ProofBytes], client[BrookBridgeV3ClientBytes];
+    uint8_t server[BrookBridgeV3ServerBytes], key[32];
+    if (!CopyFromUser(proof, user, sizeof(proof))) return -14;
+    {
+        PolicyLock lock;
+        auto* record = FindDellReceiver(proc);
+        if (!DellCurrent(record, proc) || value != record->lease.generation) return -13;
+        const auto* entry = MeasuredDellOperator(record->lease.operatorId);
+        if (!entry || !record->lease.BeginProof()) return -13;
+        memcpy(client, record->client, sizeof(client));
+        memcpy(server, record->server, sizeof(server));
+        memcpy(key, entry->key, sizeof(key));
+    }
+    const bool verified = BrookBridgeV3Verify(proof, key, client, server);
+    PolicyLock lock;
+    auto* record = FindDellReceiver(proc);
+    if (!DellCurrent(record, proc) || value != record->lease.generation) return -13;
+    return record->lease.CompleteProof(verified) ? 0 : -13;
+}
+
+}
+
+void DebugBridgeV3CaptureDellReceivers()
+{
+    if (!pairingBootIdentityReady || recoveryLogOnly || !authAvailable) return;
+    uint8_t raw[32];
+    uint64_t bytes = 0;
+    if (!DebugBridgeV3MeasuredInitrd(raw, bytes)) return;
+    constexpr DellReceiverOperation targets[]{DellReceiverOperation::Update, DellReceiverOperation::BulkGet};
+    for (auto operation : targets) {
+        const auto target = DellReceiverTargetFor(operation);
+        ExecutableImage image{};
+        DellReceiverPin pin{};
+        const bool opened = OpenDellReceiver(target, image, pin);
+        FreeExecutableImage(&image);
+        if (!opened) continue;
+        PolicyLock lock;
+        if (!dellPins[target.pin].size) dellPins[target.pin] = pin;
+    }
+}
+
+Process* DebugBridgeV3PrepareDellReceiver(DellReceiverOperation operation,
+    const DellReceiverCommandAdmission& admission, const uint8_t (&transaction)[16],
+    const uint8_t (&bulkId)[16], const FdEntry* fds, uint64_t jobTag)
+{
+    if (!jobTag || !fds || !admission.BoundTo(bootId) || !ShutdownLaunchAllowed()) return nullptr;
+    const auto target = DellReceiverTargetFor(operation);
+    if (!target.path || !DellReceiverLease::Present(transaction, sizeof(transaction)) ||
+        (operation == DellReceiverOperation::BulkGet && !DellReceiverLease::Present(bulkId, sizeof(bulkId))))
+        return nullptr;
+    DellReceiverPin expected{};
+    {
+        PolicyLock lock;
+        if (admission.generation != commandGeneration || !MeasuredDellOperator(admission.operatorId)) return nullptr;
+        expected = dellPins[target.pin];
+    }
+    if (!expected.size) return nullptr;
+    ExecutableImage image{};
+    DellReceiverPin opened{};
+    Process* child = nullptr;
+    if (OpenDellReceiver(target, image, opened) && expected.Matches(opened.sha, opened.size)) {
+        char boot[33], tx[33], item[33];
+        EncodeHex(boot, bootId, sizeof(bootId));
+        EncodeHex(tx, transaction, sizeof(transaction));
+        EncodeHex(item, bulkId, sizeof(bulkId));
+        const char* bulkMode = operation == DellReceiverOperation::BulkGet ? "get" : "frame";
+        const char* argv[]{target.path, boot, tx, bulkMode, item, nullptr};
+        const char* env[]{nullptr};
+        const int argc = operation == DellReceiverOperation::Update ? 3 :
+                         operation == DellReceiverOperation::BulkGet ? 5 : 4;
+        child = ProcessCreateDebugExecutable(image, argc, argv, 0, env, fds, 0, 0, jobTag);
+    }
+    FreeExecutableImage(&image);
+    if (!child) return nullptr;
+    memcpy(child->exePath, target.path, strlen(target.path) + 1);
+    {
+        PolicyLock lock;
+        if (admission.generation == commandGeneration && MeasuredDellOperator(admission.operatorId))
+            for (auto& record : dellReceivers)
+                if (record.lease.Prepare(target, DellOwner(*child), true, CurrentSuite(), recoveryLogOnly,
+                                         admission.generation, ApicTickCount(), admission.operatorId, bootId, transaction))
+                    return child;
+    }
+    ProcessDiscardUnpublished(child);
+    return nullptr;
+}
+
+bool DebugBridgeV3HoldsUpdateLease(const Process& proc)
+{
+    PolicyLock lock;
+    const auto* record = FindDellReceiver(proc);
+    return DellCurrent(record, proc) && record->lease.HoldsUpdate();
+}
+
+bool DebugBridgeV3ConsumeDellUpdateLease(const Process& proc)
+{
+    PolicyLock lock;
+    auto* record = FindDellReceiver(proc);
+    return DellCurrent(record, proc) && record->lease.ConsumeUpdate();
+}
+
+void DebugBridgeV3DellReceiverReexec(const Process& proc)
+{
+    if (!proc.debugJobId) return;
+    PolicyLock lock;
+    if (auto* record = FindDellReceiver(proc)) *record = {};
 }
 
 void DebugBridgeV3PairedReceiverExiting(const Process* child)
@@ -532,6 +757,7 @@ void DebugBridgeV3PairedReceiverExiting(const Process* child)
     if (!child || !child->debugJobId) return;
     PolicyLock lock;
     if (auto* lease = FindReceiver(*child)) *lease = {};
+    if (auto* record = FindDellReceiver(*child)) *record = {};
 }
 
 int64_t sys_brook_debug_pairing_receiver(uint64_t operation, uint64_t value, uint64_t user,
@@ -540,13 +766,21 @@ int64_t sys_brook_debug_pairing_receiver(uint64_t operation, uint64_t value, uin
     const auto* proc = ProcessCurrent();
     if (!proc || proc->euid || proc->userNamespace || !proc->debugJobId || proc->pid != proc->tgid ||
         recoveryLogOnly || !pairingBootIdentityReady) return -13;
+    bool dell = false;
+    {
+        PolicyLock lock;
+        dell = FindDellReceiver(*proc) != nullptr;
+    }
+    if (dell) return DellReceiverSyscall(*proc, operation, value, user, size);
     if (operation == BROOK_PAIR_RECEIVER_CLAIM && size == sizeof(BrookPairedReceiverLease)) {
         if (value > BrookBridgeV3Store || !ReceiverPathAllows(*proc, value)) return -13;
         BrookPairedReceiverLease reply{};
         {
             PolicyLock lock;
             const unsigned suite = CurrentSuite();
-            if (!suite || commandGeneration == ~uint64_t{0} || FindReceiver(*proc)) return -13;
+            if (!suite || commandGeneration == ~uint64_t{0} || FindReceiver(*proc) ||
+                (suite == BrookBridgeV3OperatorSuite &&
+                 (value == BrookBridgeV3Update || value == BrookBridgeV3Bulk))) return -13;
             for (auto& lease : receivers) {
                 if (lease.incarnation) continue;
                 lease = {commandGeneration, proc->incarnation, proc->pid, uint8_t(value), uint8_t(suite)};

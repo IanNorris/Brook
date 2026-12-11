@@ -1521,6 +1521,9 @@ target_compile_options(test_pairing_receiver_transport PRIVATE -UNDEBUG
     "-iquote${BROOK_ROOT}/src/shared" -Wall -Wextra -Werror)
 target_link_libraries(test_pairing_receiver_transport PRIVATE bridge_v3_interop)
 add_test(NAME test_pairing_receiver_transport COMMAND test_pairing_receiver_transport)
+add_host_test(test_dell_receiver_scope)
+target_include_directories(test_dell_receiver_scope PRIVATE "${BROOK_ROOT}/src/shared")
+target_compile_options(test_dell_receiver_scope PRIVATE -UNDEBUG)
 
 add_host_test(test_debug_bridge_v3_listener "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
 add_executable(test_generic_debug_bridge_v3_listener

@@ -748,9 +748,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             if (rd && brook::DeviceRegister(rd))
             {
                 if (!brook::FatFsBindDrive(0, rd)) KernelPanic("initrd: drive binding refused");
-                if (brook::VfsMountConfigured("/", "fatfs", 0, brook::MountVolatileBacking))
+                if (brook::VfsMountConfigured("/", "fatfs", 0, brook::MountVolatileBacking)) {
                     brook::KPuts("initrd: mounted at /\n");
-                else
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+                    if (genericHasStorage && genericHasPolicy && !genericRecovery)
+                        brook::DebugBridgeV3CaptureDellReceivers();
+#endif
+                } else
                     brook::KPuts("initrd: mount failed\n");
             }
             else

@@ -8,13 +8,16 @@ enum {
     BROOK_PAIR_RECEIVER_CLAIM = 0,
     BROOK_PAIR_RECEIVER_CHALLENGE = 1,
     BROOK_PAIR_RECEIVER_CURRENT = 2,
+    BROOK_PAIR_RECEIVER_PROVE = 3,
+    BROOK_PAIR_RECEIVER_TYPED_DELL = 1,
 };
 
 struct BrookPairedReceiverLease {
     uint64_t generation;
     uint8_t protocol;
     uint8_t suite;
-    uint8_t reserved[6];
+    uint8_t flags;
+    uint8_t reserved[5];
 };
 
 struct BrookPairedReceiverChallenge {
