@@ -123,8 +123,10 @@ typedef struct {
 /* Structural parse of one copy plus the SHA-512 corruption checksum.
  * Authenticity needs the VMK (brkvol_mac_ok). */
 int brkvol_parse(const uint8_t *copy, brkvol_header *h);
-/* Pick the newest checksum-valid copy (never falls back on MAC failure).
- * Returns BRKVOL_OK with *which = 0 or 1. */
+/* Pick the newest checksum-valid copy. A checksum-invalid copy may be torn.
+ * An unsupported newest copy is an error. Authenticate the selected copy
+ * without falling back if the credential or header MAC subsequently fails.
+ * Returns BRKVOL_OK with *which = 0 or 1. Either copy may alias h->raw. */
 int brkvol_select(const uint8_t *copy_a, const uint8_t *copy_b, brkvol_header *h, int *which);
 int brkvol_mac_ok(const brkvol_header *h, const uint8_t vmk[32]);
 /* Write fields into raw, recompute checksum and MAC under vmk. */
@@ -198,6 +200,7 @@ int brkvol_unlock(const brkvol_header *h, const brkvol_factors *f, uint8_t vmk[3
 
 /* ---- Enrolment ---- */
 typedef void (*brkvol_rng)(void *ctx, uint8_t *out, size_t len);
+typedef int (*brkvol_checked_rng)(void *ctx, uint8_t *out, size_t len); /* nonzero on success */
 
 typedef struct {
     uint16_t factors;
@@ -226,6 +229,10 @@ typedef struct {
  * has a passphrase. Does not touch other slots; caller seals the copy. */
 int brkvol_build_slot(brkvol_header *h, unsigned index, const uint8_t vmk[32], const brkvol_slot_spec *spec,
                       brkvol_rng rng, void *rng_ctx, const brkvol_factors *mem);
+/* The checked variant leaves both the target slot and the header untouched
+ * when entropy generation fails. */
+int brkvol_build_slot_checked(brkvol_header *h, unsigned index, const uint8_t vmk[32], const brkvol_slot_spec *spec,
+                              brkvol_checked_rng rng, void *rng_ctx, const brkvol_factors *mem);
 int brkvol_free_slot(const brkvol_header *h); /* first free index or BRKVOL_E_FULL */
 int brkvol_remove_slot(brkvol_header *h, unsigned index);
 

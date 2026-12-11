@@ -109,13 +109,16 @@ static int geometry_ok(uint64_t doff, uint64_t dbytes)
            doff + dbytes >= doff;
 }
 
-int brkvol_parse(const uint8_t *copy, brkvol_header *h)
+static int copy_checksum_ok(const uint8_t *copy)
 {
-    if (!copy || !h) return BRKVOL_E_ARG;
-    if (!bsame(copy, kMagic, 8)) return BRKVOL_E_FORMAT;
+    if (!copy || !bsame(copy, kMagic, 8)) return 0;
     uint8_t sum[64];
     checksum_of(copy, sum);
-    if (!brook_crypt_equal(sum, copy + BRKVOL_H_CHECKSUM, 64)) return BRKVOL_E_FORMAT;
+    return brook_crypt_equal(sum, copy + BRKVOL_H_CHECKSUM, sizeof sum);
+}
+
+static int parse_checked(const uint8_t *copy, brkvol_header *h)
+{
     if (le16(copy + BRKVOL_H_VERSION_MAJOR) != BRKVOL_VERSION_MAJOR ||
         le32(copy + BRKVOL_H_COPY_BYTES) != BRKVOL_COPY_BYTES || le16(copy + BRKVOL_H_SUITE) != BRKVOL_SUITE_1 ||
         copy[BRKVOL_H_UNIT_SHIFT] != BRKVOL_UNIT_SHIFT || copy[BRKVOL_H_INTEGRITY] != BRKVOL_INTEGRITY_NONE ||
@@ -135,36 +138,24 @@ int brkvol_parse(const uint8_t *copy, brkvol_header *h)
     return BRKVOL_OK;
 }
 
+int brkvol_parse(const uint8_t *copy, brkvol_header *h)
+{
+    if (!copy || !h) return BRKVOL_E_ARG;
+    return copy_checksum_ok(copy) ? parse_checked(copy, h) : BRKVOL_E_FORMAT;
+}
+
 int brkvol_select(const uint8_t *copy_a, const uint8_t *copy_b, brkvol_header *h, int *which)
 {
-    /* Parse A into h; parse B over it only if B is valid and newer. A second
-     * header-sized buffer is avoided by re-parsing. */
-    const int ra = copy_a ? brkvol_parse(copy_a, h) : BRKVOL_E_FORMAT;
-    const uint64_t seq_a = ra == BRKVOL_OK ? h->seqno : 0;
-    int rb = BRKVOL_E_FORMAT;
-    if (copy_b) {
-        /* Checksum-validate B without clobbering h unless it wins. */
-        uint8_t sum[64];
-        if (bsame(copy_b, kMagic, 8)) {
-            checksum_of(copy_b, sum);
-            if (brook_crypt_equal(sum, copy_b + BRKVOL_H_CHECKSUM, 64)) rb = BRKVOL_OK;
-        }
-    }
-    if (rb == BRKVOL_OK && (ra != BRKVOL_OK || le64(copy_b + BRKVOL_H_SEQNO) > seq_a)) {
-        rb = brkvol_parse(copy_b, h);
-        if (rb == BRKVOL_OK) {
-            if (which) *which = 1;
-            return BRKVOL_OK;
-        }
-        /* B is newest but unsupported: do not silently fall back to A. */
-        if (ra == BRKVOL_OK) return rb;
-        return rb;
-    }
-    if (ra == BRKVOL_OK) {
-        if (which) *which = 0;
-        return BRKVOL_OK;
-    }
-    return ra;
+    if (!h) return BRKVOL_E_ARG;
+    const int a_valid = copy_checksum_ok(copy_a);
+    const int b_valid = copy_checksum_ok(copy_b);
+    if (!a_valid && !b_valid) return BRKVOL_E_FORMAT;
+    const int picked_b = b_valid && (!a_valid || le64(copy_b + BRKVOL_H_SEQNO) > le64(copy_a + BRKVOL_H_SEQNO));
+    /* Only a checksum-invalid copy is treated as torn. Refuse unsupported or
+     * unauthentic newer headers instead of retrying superseded credentials. */
+    const int result = parse_checked(picked_b ? copy_b : copy_a, h);
+    if (result == BRKVOL_OK && which) *which = picked_b;
+    return result;
 }
 
 int brkvol_mac_ok(const brkvol_header *h, const uint8_t vmk[32])
@@ -442,10 +433,10 @@ int brkvol_free_slot(const brkvol_header *h)
     return BRKVOL_E_FULL;
 }
 
-int brkvol_build_slot(brkvol_header *h, unsigned index, const uint8_t vmk[32], const brkvol_slot_spec *spec,
-                      brkvol_rng rng, void *rng_ctx, const brkvol_factors *mem)
+int brkvol_build_slot_checked(brkvol_header *h, unsigned index, const uint8_t vmk[32], const brkvol_slot_spec *spec,
+                              brkvol_checked_rng rng, void *rng_ctx, const brkvol_factors *mem)
 {
-    if (!h || !spec || !rng || index >= BRKVOL_SLOT_COUNT) return BRKVOL_E_ARG;
+    if (!h || !vmk || !spec || !rng || index >= BRKVOL_SLOT_COUNT) return BRKVOL_E_ARG;
     const uint16_t need = spec->factors;
     if (need == 0 || (need & ~BRKVOL_F_ALL)) return BRKVOL_E_ARG;
     if ((need & BRKVOL_F_PASSPHRASE) && (!spec->passphrase || !spec->passphrase_len)) return BRKVOL_E_ARG;
@@ -460,19 +451,20 @@ int brkvol_build_slot(brkvol_header *h, unsigned index, const uint8_t vmk[32], c
     bzero_(s, sizeof s);
     s[BRKVOL_S_STATE] = 1;
     put16(s + BRKVOL_S_FACTORS, need);
-    rng(rng_ctx, s + BRKVOL_S_UUID, 16);
+    int r = BRKVOL_E_RESOURCE;
+    if (!rng(rng_ctx, s + BRKVOL_S_UUID, 16)) goto out_slot;
     if (spec->label) {
         size_t n = 0;
         while (spec->label[n] && n < 32) ++n;
         bcopy_(s + BRKVOL_S_LABEL, spec->label, n);
     }
     put32(s + BRKVOL_S_EPOCH, h->epoch);
-    rng(rng_ctx, s + BRKVOL_S_KDF_SALT, 32);
+    if (!rng(rng_ctx, s + BRKVOL_S_KDF_SALT, 32)) goto out_slot;
     if (need & BRKVOL_F_PASSPHRASE) {
         put32(s + BRKVOL_S_ARGON, spec->argon_m_kib);
         put32(s + BRKVOL_S_ARGON + 4, spec->argon_t);
         put32(s + BRKVOL_S_ARGON + 8, spec->argon_p);
-        rng(rng_ctx, s + BRKVOL_S_ARGON_SALT, 32);
+        if (!rng(rng_ctx, s + BRKVOL_S_ARGON_SALT, 32)) goto out_slot;
     }
     if (need & BRKVOL_F_TPM) {
         bcopy_(s + BRKVOL_S_TPM_BIND, spec->tpm_binding, 16);
@@ -491,7 +483,7 @@ int brkvol_build_slot(brkvol_header *h, unsigned index, const uint8_t vmk[32], c
     /* Factor material, same order and encoding as unlock. */
     ikm_t ikm;
     uint8_t secret[32], kek[32];
-    int r = BRKVOL_OK;
+    r = BRKVOL_OK;
     ikm.len = 0;
     if (need & BRKVOL_F_PASSPHRASE) {
         r = argon_pass(h, s, spec->passphrase, spec->passphrase_len, mem, spec->argon_m_kib, spec->argon_t,
@@ -503,7 +495,7 @@ int brkvol_build_slot(brkvol_header *h, unsigned index, const uint8_t vmk[32], c
     if (need & BRKVOL_F_TPM) ikm_add(&ikm, BRKVOL_F_TPM, spec->tpm_secret, 32);
     if (need & BRKVOL_F_KEM) ikm_add(&ikm, BRKVOL_F_KEM, spec->kem_ss, 64);
     derive_kek(h, s, need, &ikm, kek);
-    rng(rng_ctx, s + BRKVOL_S_WRAP_NONCE, 12);
+    if (!rng(rng_ctx, s + BRKVOL_S_WRAP_NONCE, 12)) { r = BRKVOL_E_RESOURCE; goto out; }
     {
         uint8_t aad[SLOT_AAD_BYTES];
         slot_aad(h, index, s, aad);
@@ -514,8 +506,29 @@ out:
     brook_crypt_wipe(&ikm, sizeof ikm);
     brook_crypt_wipe(secret, sizeof secret);
     brook_crypt_wipe(kek, sizeof kek);
+out_slot:
     brook_crypt_wipe(s, sizeof s);
     return r;
+}
+
+struct fixed_rng {
+    brkvol_rng call;
+    void *context;
+};
+
+static int fixed_rng_fill(void *context, uint8_t *out, size_t len)
+{
+    struct fixed_rng *rng = context;
+    rng->call(rng->context, out, len);
+    return 1;
+}
+
+int brkvol_build_slot(brkvol_header *h, unsigned index, const uint8_t vmk[32], const brkvol_slot_spec *spec,
+                      brkvol_rng rng, void *rng_ctx, const brkvol_factors *mem)
+{
+    if (!rng) return BRKVOL_E_ARG;
+    struct fixed_rng legacy = {rng, rng_ctx};
+    return brkvol_build_slot_checked(h, index, vmk, spec, fixed_rng_fill, &legacy, mem);
 }
 
 int brkvol_remove_slot(brkvol_header *h, unsigned index)

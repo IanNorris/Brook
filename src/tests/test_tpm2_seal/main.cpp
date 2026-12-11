@@ -20,10 +20,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
@@ -558,11 +560,262 @@ void TestSrkFallback() {
     }
 }
 
+// Use proven swtpm responses for one reseal. The seal command itself must
+// match byte for byte, including the policy derived from the current PCRs.
+void SelectResealCommands(Replay& t) {
+    const std::pair<uint32_t, uint32_t> wanted[] = {
+        {cc::GetCapability, CapTpmProperties}, {cc::GetCapability, CapEccCurves},
+        {cc::CreatePrimary, 0}, {cc::PcrRead, 0}, {cc::Create, 0}, {cc::FlushContext, 0x80000000}
+    };
+    std::vector<std::string> chosen;
+    for (const auto& [code, argument] : wanted) {
+        for (size_t i = 0; i + 1 < t.script.size(); ++i) {
+            if (t.script[i].compare(0, 2, "C ") != 0) continue;
+            const auto bytes = Hex(t.script[i].substr(2));
+            if (Code(bytes.data()) != code) continue;
+            if (argument && GetBe32(bytes.data() + 10) != argument) continue;
+            if (argument == CapTpmProperties && GetBe32(bytes.data() + 14) != PtPermanent) continue;
+            chosen.push_back(t.script[i]);
+            chosen.push_back(t.script[i + 1]);
+            break;
+        }
+    }
+    CHECK(chosen.size() == 2 * std::size(wanted));
+    t.script = std::move(chosen);
+}
+
+using Copy = std::vector<uint8_t>;
+Copy HeaderBytes(const brkvol_header& h) { return Copy(h.raw, h.raw + BRKVOL_COPY_BYTES); }
+
+struct InterruptedHeaders {
+    std::array<Copy, 2> durable;
+    Copy pending;
+    unsigned pendingCopy = 0;
+    unsigned failOperation = 0;
+    unsigned operation = 0;
+    std::vector<unsigned> writeOrder;
+
+    static bool Write(void* context, unsigned copy, const uint8_t* data) {
+        auto& disk = *static_cast<InterruptedHeaders*>(context);
+        disk.writeOrder.push_back(copy);
+        if (++disk.operation == disk.failOperation) {
+            // The header prefix can reach media while the changed slot does not.
+            std::memcpy(disk.durable[copy].data(), data, BRKVOL_UNIT);
+            return false;
+        }
+        disk.pending.assign(data, data + BRKVOL_COPY_BYTES);
+        disk.pendingCopy = copy;
+        return true;
+    }
+    static bool Flush(void* context) {
+        auto& disk = *static_cast<InterruptedHeaders*>(context);
+        if (++disk.operation == disk.failOperation) return false; // cache is lost on this power cut
+        disk.durable[disk.pendingCopy] = disk.pending;
+        return true;
+    }
+    HeaderWrites Writer() { return {this, Write, Flush}; }
+};
+
+struct FailingRandom {
+    uint64_t seed = 1;
+    unsigned calls = 0;
+    static bool Read(void* context, uint8_t* out, uint32_t size) {
+        auto& self = *static_cast<FailingRandom*>(context);
+        DetRandom(&self.seed, out, size);
+        return ++self.calls != 4; // fail after partially supplying the slot nonce
+    }
+};
+
+void TestRecoveryReseal() {
+    constexpr uint64_t OldSequence = 7;
+    constexpr uint8_t Uuid[16] = {2};
+    constexpr uint8_t HumanKey[32] = {3};
+    constexpr uint8_t OtherHumanKey[32] = {4};
+    constexpr uint8_t OldPolicy[32] = {5};
+    constexpr uint8_t OldBlob[] = {6};
+    constexpr uint8_t OldSecret[32] = {7};
+    constexpr uint8_t Passphrase[] = "a test passphrase";
+    Volume v;
+    uint64_t random = 1;
+    DetRandom(&random, v.vmk, sizeof v.vmk);
+    CHECK(brkvol_init_header(v.h, Uuid, 2 * BRKVOL_COPY_BYTES, 4 * BRKVOL_UNIT) == BRKVOL_OK);
+
+    // Get the binding from the same proven SRK response the reseal will use.
+    Replay primary(BROOK_TPM2_TRANSCRIPT);
+    SelectResealCommands(primary);
+    Client srkClient(primary, DetRandom, &random);
+    Srk srk{};
+    CHECK(srkClient.OpenSrk(srk).Ok());
+
+    brkvol_factors memory{};
+    memory.argon_alloc = AAlloc;
+    memory.argon_free = AFree;
+    memory.argon_max_kib = 8192;
+    brkvol_slot_spec spec{};
+    spec.factors = BRKVOL_F_PASSPHRASE;
+    spec.passphrase = Passphrase;
+    spec.passphrase_len = sizeof Passphrase - 1;
+    spec.argon_m_kib = 8192;
+    spec.argon_t = 1;
+    spec.argon_p = 1;
+    CHECK(brkvol_build_slot(v.h, 0, v.vmk, &spec, RngAdapter, &random, &memory) == BRKVOL_OK);
+    spec = {};
+    spec.factors = BRKVOL_F_RECOVERY;
+    spec.recovery = HumanKey;
+    CHECK(brkvol_build_slot(v.h, 1, v.vmk, &spec, RngAdapter, &random, nullptr) == BRKVOL_OK);
+    spec = {};
+    spec.factors = BRKVOL_F_TPM;
+    spec.label = "this TPM";
+    spec.tpm_binding = srk.binding;
+    spec.tpm_pcr_bank = AlgSha256;
+    spec.tpm_pcr_mask = DefaultPcrMask;
+    spec.tpm_policy = OldPolicy;
+    spec.tpm_policy_len = sizeof OldPolicy;
+    spec.tpm_blob = OldBlob;
+    spec.tpm_blob_len = sizeof OldBlob;
+    spec.tpm_secret = OldSecret;
+    CHECK(brkvol_build_slot(v.h, 2, v.vmk, &spec, RngAdapter, &random, nullptr) == BRKVOL_OK);
+    // A neighboring knowledge-factor slot must not be changed.
+    spec.factors = BRKVOL_F_TPM | BRKVOL_F_PASSPHRASE;
+    spec.passphrase = Passphrase;
+    spec.passphrase_len = sizeof Passphrase - 1;
+    spec.argon_m_kib = 8192;
+    spec.argon_t = 1;
+    spec.argon_p = 1;
+    CHECK(brkvol_build_slot(v.h, 3, v.vmk, &spec, RngAdapter, &random, &memory) == BRKVOL_OK);
+
+    v.h->seqno = OldSequence - 1;
+    brkvol_seal_copy(v.h, v.vmk);
+    const Copy older = HeaderBytes(*v.h);
+    v.h->seqno = OldSequence;
+    brkvol_seal_copy(v.h, v.vmk);
+    const Copy selected = HeaderBytes(*v.h);
+
+    char recovery[BRKVOL_RECOVERY_TEXT], wrong[BRKVOL_RECOVERY_TEXT], typo[BRKVOL_RECOVERY_TEXT];
+    brkvol_recovery_encode(HumanKey, recovery);
+    brkvol_recovery_encode(OtherHumanKey, wrong);
+    std::memcpy(typo, recovery, sizeof typo);
+    typo[sizeof typo - 2] = typo[sizeof typo - 2] == '0' ? '1' : '0';
+    Volume started;
+    auto unlock = [&](const Copy& a, const Copy& b, const char* credential) {
+        return UnlockWithCredential(a.data(), b.data(), *started.h, RecoveryCredential::RecoveryKey,
+                                    reinterpret_cast<const uint8_t*>(credential), std::strlen(credential),
+                                    memory, started.vmk);
+    };
+    CHECK(unlock(older, selected, typo).error == BRKVOL_E_CHECKSUM);
+    CHECK(unlock(older, selected, wrong).error == BRKVOL_E_AUTH);
+    const uint8_t zero[DigestBytes]{};
+    CHECK(std::memcmp(started.vmk, zero, sizeof zero) == 0);
+    CHECK(UnlockWithCredential(selected.data(), older.data(), *started.h, RecoveryCredential::Passphrase,
+                               Passphrase, sizeof Passphrase - 1, memory, started.vmk).slot == 0);
+    std::memcpy(started.h->raw, older.data(), BRKVOL_COPY_BYTES);
+    CHECK(UnlockWithCredential(started.h->raw, selected.data(), *started.h, RecoveryCredential::RecoveryKey,
+                               reinterpret_cast<const uint8_t*>(recovery), std::strlen(recovery),
+                               memory, started.vmk).copy == 1);
+
+    Copy badMac = selected;
+    badMac[BRKVOL_H_MAC] ^= 1;
+    CHECK(unlock(badMac, older, recovery).error == BRKVOL_E_TAMPER);
+    CHECK(unlock(older, badMac, recovery).error == BRKVOL_E_TAMPER);
+    Copy unsupported = selected;
+    unsupported[BRKVOL_H_SUITE] ^= 1;
+    std::memset(unsupported.data() + BRKVOL_H_CHECKSUM, 0, 128);
+    uint8_t checksum[64];
+    brook_sha512(checksum, unsupported.data(), unsupported.size());
+    std::memcpy(unsupported.data() + BRKVOL_H_CHECKSUM, checksum, sizeof checksum);
+    CHECK(unlock(unsupported, older, recovery).error == BRKVOL_E_UNSUPPORTED);
+    CHECK(unlock(older, unsupported, recovery).error == BRKVOL_E_UNSUPPORTED);
+    Copy torn = selected;
+    torn[200] ^= 1;
+    CHECK(unlock(torn, older, recovery).copy == 1 && started.h->seqno == OldSequence - 1);
+
+    CHECK(brkvol_parse(selected.data(), started.h) == BRKVOL_OK);
+    brkvol_slot_spec newRecovery{};
+    newRecovery.factors = BRKVOL_F_RECOVERY;
+    newRecovery.recovery = OtherHumanKey;
+    CHECK(brkvol_build_slot(started.h, 1, v.vmk, &newRecovery, RngAdapter, &random, nullptr) == BRKVOL_OK);
+    brkvol_seal_copy(started.h, v.vmk);
+    const Copy newCredential = HeaderBytes(*started.h);
+    CHECK(unlock(older, newCredential, recovery).error == BRKVOL_E_AUTH);
+    CHECK(unlock(newCredential, older, recovery).error == BRKVOL_E_AUTH);
+
+    // Exercise power loss at each write/flush boundary, for both copy orders.
+    const ResealStep outcome[] = {ResealStep::Complete, ResealStep::OtherCopyWrite, ResealStep::OtherCopyFlush,
+                                  ResealStep::SelectedCopyWrite, ResealStep::SelectedCopyFlush};
+    for (unsigned newest : {0u, 1u}) {
+        for (unsigned cut = 0; cut < std::size(outcome); ++cut) {
+            InterruptedHeaders disk;
+            disk.durable[newest] = selected;
+            disk.durable[1 - newest] = older;
+            disk.failOperation = cut;
+            const auto opened = unlock(disk.durable[0], disk.durable[1], recovery);
+            CHECK(opened.error == BRKVOL_OK && opened.copy == int(newest) && opened.slot == 1);
+            Replay t(BROOK_TPM2_TRANSCRIPT);
+            SelectResealCommands(t);
+            uint64_t rng = 1;
+            Client c(t, DetRandom, &rng);
+            const auto result = ResealTpmOnly(c, *started.h, opened, started.vmk, DetRandom, &rng, disk.Writer());
+            CHECK(result.step == outcome[cut]);
+            CHECK(t.at == t.script.size() && t.allowlistOk);
+            CHECK(disk.operation == (cut ? cut : 4));
+            CHECK(disk.writeOrder.front() == 1 - newest);
+            if (disk.writeOrder.size() == 2) CHECK(disk.writeOrder.back() == newest);
+            CHECK(std::memcmp(started.vmk, v.vmk, sizeof v.vmk) == 0);
+
+            // Reopen from durable bytes only, with all unflushed writes lost.
+            const bool otherDurable = cut == 0 || cut >= 3;
+            const auto cold = unlock(disk.durable[0], disk.durable[1], recovery);
+            CHECK(cold.error == BRKVOL_OK && cold.slot == 1);
+            const auto& reopened = *started.h;
+            CHECK(reopened.seqno == OldSequence + unsigned(otherDurable));
+            if (cut >= 3) CHECK(cold.copy == int(1 - newest));
+            CHECK(std::memcmp(started.vmk, v.vmk, sizeof v.vmk) == 0);
+            for (const unsigned preserved : {0u, 1u, 3u})
+                CHECK(std::memcmp(brkvol_slot(&reopened, preserved), brkvol_slot(v.h, preserved),
+                                  BRKVOL_SLOT_BYTES) == 0);
+            const auto* tpm = brkvol_slot(&reopened, 2);
+            CHECK((std::memcmp(tpm + BRKVOL_S_TPM_POLICY, OldPolicy, sizeof OldPolicy) != 0) == otherDurable);
+        }
+    }
+
+    // Recovery stays usable and no disk writes occur on entropy or TPM failure.
+    for (const bool entropyFailure : {false, true}) {
+        InterruptedHeaders disk;
+        disk.durable = {older, selected};
+        const auto opened = unlock(older, selected, recovery);
+        Replay t(BROOK_TPM2_TRANSCRIPT);
+        SelectResealCommands(t);
+        if (!entropyFailure) t.script[9] = "R 80010000000a00000922"; // TPM_RC_RETRY on Create
+        FailingRandom rng;
+        Client c(t, FailingRandom::Read, &rng);
+        const auto result = ResealTpmOnly(c, *started.h, opened, started.vmk, FailingRandom::Read, &rng, disk.Writer());
+        CHECK(result.step == (entropyFailure ? ResealStep::BuildSlot : ResealStep::Tpm));
+        CHECK(t.at == t.script.size() && t.allowlistOk);
+        CHECK(disk.operation == 0 && HeaderBytes(*started.h) == selected);
+        CHECK(std::memcmp(started.vmk, v.vmk, sizeof v.vmk) == 0);
+    }
+
+    // Do not add a passwordless TPM slot to a header with only TPM+PIN.
+    CHECK(brkvol_parse(selected.data(), started.h) == BRKVOL_OK);
+    CHECK(brkvol_remove_slot(started.h, 2) == BRKVOL_OK);
+    brkvol_seal_copy(started.h, v.vmk);
+    InterruptedHeaders disk;
+    disk.durable = {older, HeaderBytes(*started.h)};
+    const auto opened = unlock(disk.durable[0], disk.durable[1], recovery);
+    Replay t(BROOK_TPM2_TRANSCRIPT);
+    SelectResealCommands(t);
+    Client c(t, DetRandom, &random);
+    CHECK(ResealTpmOnly(c, *started.h, opened, started.vmk, DetRandom, &random, disk.Writer()).step ==
+          ResealStep::NoLocalSlot);
+    CHECK(t.at == 0 && disk.operation == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     TestAllowlist();
     TestSrkFallback();
+    TestRecoveryReseal();
     if (argc == 5 && std::string(argv[1]) == "--record") {
         Live live(argv[2], argv[3]);
         Scenario(live);

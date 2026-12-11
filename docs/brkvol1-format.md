@@ -164,6 +164,22 @@ Two enrolments use factor bit 4:
   attempts with `"brook: volume unlocked"`, so nothing later in that boot can
   satisfy the policy again.
 
+After a successful passphrase or recovery-key unlock, the trusted loader may
+refresh an existing TPM-only slot bound to the local TPM. It reads PCRs 4, 7
+and 12 after verifying and measuring the active authority and before capping
+PCR 12. It keeps all other slots, including passphrase, recovery and TPM+PIN,
+byte-for-byte. The refresh writes and flushes the non-selected header copy
+first, then writes and flushes the selected copy. The original copy remains
+available until its replacement is durable. An incomplete refresh is a
+separate result from the successful credential unlock. Reread both copies
+before retrying a failed write or flush.
+
+A checksum-invalid copy can indicate a torn write. In that case the other
+checksum-valid copy can be used. A checksum-valid newest copy with unsupported
+format, a failed slot unwrap, or a failed header MAC stops the attempt. An
+older copy is ineligible in those cases, even if the supplied credential would
+have unlocked it.
+
 ## 6. Recovery key
 
 `0x01 ‖ secret (32) ‖ first 2 bytes of SHA-512("BRKVOL1 recovery-check" ‖ 0x01 ‖ secret)`
