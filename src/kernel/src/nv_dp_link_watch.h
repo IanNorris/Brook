@@ -14,6 +14,116 @@ inline bool DpLinkTrained(const uint8_t (&status)[6], unsigned lanes)
     return true;
 }
 
+// A live recovery may only operate on the committed, drained head. The
+// caller rechecks this gate after AUX, before any source write, and after
+// bounded sequencer waits.
+inline bool DpLiveRecoveryCurrent(bool active, bool attached, bool hpd, bool held,
+                                  bool drained, bool isolatedSor, uint64_t epoch,
+                                  uint64_t expectedEpoch)
+{
+    return active && attached && hpd && !held && drained && isolatedSor && epoch == expectedEpoch;
+}
+
+inline bool DpReceiverSupportsLiveSst(const uint8_t (&caps)[16], uint8_t rate,
+                                      uint8_t lanes, bool enhancedFraming)
+{
+    return caps[0] >= 0x11 && caps[1] >= rate &&
+           (caps[2] & 0x1f) >= lanes && (!enhancedFraming || (caps[2] & 0x80)) &&
+           !(caps[0x0d] & 1u); // No eDP alternate scrambler reset.
+}
+
+struct DpLiveSource {
+    uint32_t clock = 0, control = 0, sorPower = 0, sorState = 0;
+    uint32_t lanePower = 0, laneSequence = 0;
+
+    bool Matches(uint8_t rate, uint8_t lanes, bool enhancedFraming) const
+    {
+        if (lanes != 1 && lanes != 2 && lanes != 4) return false;
+        return ((clock >> 18) & 0x1f) == rate &&
+               (control & 0xf4001u) == (((1u << lanes) - 1) << 16 |
+                                       (enhancedFraming ? 0x4000u : 0u) | 1u);
+    }
+};
+
+enum class DpLiveSourceResult { Ready, Restored, Stale, ConfigMismatch, Busy, PowerTimeout, LaneTimeout };
+
+inline const char* DpLiveSourceResultName(DpLiveSourceResult result)
+{
+    switch (result) {
+    case DpLiveSourceResult::Ready: return "ready";
+    case DpLiveSourceResult::Restored: return "power-restored";
+    case DpLiveSourceResult::Stale: return "stale-route";
+    case DpLiveSourceResult::ConfigMismatch: return "config-mismatch";
+    case DpLiveSourceResult::Busy: return "sequencer-busy";
+    case DpLiveSourceResult::PowerTimeout: return "sor-power-timeout";
+    case DpLiveSourceResult::LaneTimeout: return "lane-power-timeout";
+    }
+    return "unknown";
+}
+
+template<typename Io>
+DpLiveSource ReadDpLiveSource(Io& io, uint8_t sor, uint8_t link)
+{
+    const uint32_t offset = sor * 0x800;
+    const uint32_t linkOffset = offset + (link == 2 ? 0x80 : 0);
+    return {io.rd(0x612300 + offset), io.rd(0x61c10c + linkOffset),
+            io.rd(0x61c004 + offset), io.rd(0x61c030 + offset),
+            io.rd(0x61c130 + linkOffset), io.rd(0x61c034 + offset)};
+}
+
+// These are the normal-PU and lane power operations from AddSorPower and
+// AddDpLinks. Never replay a clock/modeset, disable an existing link or touch
+// the board's shared pad-calibration registers from the live recovery path.
+template<typename Io, typename Current>
+DpLiveSourceResult PrepareDpLiveSource(Io& io, Current current, uint8_t sor,
+                                      uint8_t link, uint8_t rate, uint8_t lanes,
+                                      bool ef)
+{
+    const uint32_t offset = sor * 0x800;
+    const uint32_t linkOffset = offset + (link == 2 ? 0x80 : 0);
+    const uint32_t sorPower = 0x61c004 + offset;
+    const uint32_t sorState = 0x61c030 + offset;
+    const uint32_t lanePower = 0x61c130 + linkOffset;
+    const uint32_t laneSequence = 0x61c034 + offset;
+    constexpr uint32_t request = 0x80000000u, sorBusy = 0x10000000u;
+    const auto waitClear = [&](uint32_t reg, uint32_t mask) {
+        for (unsigned i = 0; i < 20; ++i) {
+            if (!current()) return false;
+            if (!(io.rd(reg) & mask)) return true;
+            io.udelay(50);
+        }
+        return false;
+    };
+    if (!current()) return DpLiveSourceResult::Stale;
+    auto source = ReadDpLiveSource(io, sor, link);
+    if (!source.Matches(rate, lanes, ef)) return DpLiveSourceResult::ConfigMismatch;
+    if (source.sorPower & request || source.sorState & sorBusy || source.laneSequence & request)
+        return DpLiveSourceResult::Busy;
+    const uint32_t mask = (1u << lanes) - 1;
+    bool restored = false;
+    if (!(source.sorPower & 1)) {
+        if (!current()) return DpLiveSourceResult::Stale;
+        io.wr(sorPower, source.sorPower | request | 1);
+        if (!waitClear(sorPower, request) || !waitClear(sorState, sorBusy) ||
+            !(io.rd(sorPower) & 1))
+            return current() ? DpLiveSourceResult::PowerTimeout : DpLiveSourceResult::Stale;
+        restored = true;
+    }
+    source = ReadDpLiveSource(io, sor, link);
+    if (!source.Matches(rate, lanes, ef)) return DpLiveSourceResult::ConfigMismatch;
+    if ((source.lanePower & 0xf) != mask || restored) {
+        if (!current()) return DpLiveSourceResult::Stale;
+        if (source.laneSequence & request) return DpLiveSourceResult::Busy;
+        io.wr(lanePower, (source.lanePower & ~0xfu) | mask);
+        io.wr(laneSequence, source.laneSequence | request);
+        if (!waitClear(laneSequence, request) || (io.rd(lanePower) & 0xf) != mask)
+            return current() ? DpLiveSourceResult::LaneTimeout : DpLiveSourceResult::Stale;
+        restored = true;
+    }
+    if (!current()) return DpLiveSourceResult::Stale;
+    return restored ? DpLiveSourceResult::Restored : DpLiveSourceResult::Ready;
+}
+
 struct DpLinkWatch {
     DpLinkState state = DpLinkState::Idle;
     uint32_t transitions = 0;

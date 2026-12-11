@@ -1401,6 +1401,26 @@ bool ReadDpExact(NvAux<Io>& aux, uint32_t address, uint8_t* bytes, uint32_t size
     return aux.Xfer(kAuxNativeRead, address, bytes, length, attempts) == 0 && length == size;
 }
 
+// SET_POWER ACK only proves the request got through AUX. Confirm D0 before
+// using receiver capabilities or driving a training pattern.
+template<typename Io>
+int DpSetAndObservePower(NvAux<Io>& aux, Io& io, uint8_t value,
+                         uint32_t writeAttempts, unsigned polls, uint8_t& readback)
+{
+    uint32_t length = 1;
+    const int rc = aux.Xfer(kAuxNativeWrite, nvdisp::kDpcdPower, &value, length, writeAttempts);
+    if (rc || length != 1) return rc ? rc : -5;
+    for (unsigned i = 0; i < polls; ++i) {
+        if (value == 1) io.udelay(1000);
+        uint8_t observed = 0;
+        readback = 0;
+        if (!ReadDpExact(aux, nvdisp::kDpcdPower, &observed, 1, 3)) continue;
+        readback = observed;
+        if ((readback & 7) == value) break;
+    }
+    return 0;
+}
+
 template<typename Io>
 bool DpFixedSst(NvAux<Io>& aux)
 {
@@ -1441,13 +1461,42 @@ bool DpDriveTableLocked(unsigned head)
     return g_dpDriveResolved[head];
 }
 
+int RunDpNativeTrainingLocked(unsigned head, DpWatchIo& io, NvAux<DpWatchIo>& aux,
+                              const nvdisp::DpLink& link, nvdisp::DpTrainResult& r,
+                              bool verifiedD0)
+{
+    struct TrainIo {
+        DpWatchIo& io;
+        NvAux<DpWatchIo>& ax;
+        unsigned head;
+        uint32_t rd(uint32_t a) { return g_backend.rd(a); }
+        void wr(uint32_t a, uint32_t v) { g_backend.wr(a, v); }
+        void udelay(uint32_t us) { io.udelay(us); }
+        int aux(bool read, uint32_t a, uint8_t* d, uint32_t n) { return ax.Dpcd(read, a, d, n); }
+        bool drive(uint32_t, uint8_t pc, uint8_t vs, uint8_t pe, nvdisp::DpCfg& o)
+        {
+            return nvdisp::DpDrive(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}, g_dpDrive[head], pc, vs, pe, o);
+        }
+    } trainIo{io, aux, head};
+    NvDisplayMarkWritten();
+    g_driver.f[head].InvalidatePolicyRoute();
+    g_underflow.h[head].InvalidateSample();
+    const bool ok = nvdisp::DpTrain<true>(trainIo, link, r, verifiedD0);
+    if (ok) { r.err = 0; r.stage = "native: trained"; }
+    else if (!r.err) r.err = -5;
+    KPrintf("nv-dp-native: head=%u sor=%u link=%u bw=%x lanes=%u ef=%u cr=%u eq=%u cr_tries=%u eq_tries=%u rc=%d stage=%s lane=%02x%02x%02x\n",
+            head, link.sor, link.link, link.bw, link.nr, unsigned(link.ef), unsigned(r.cr), unsigned(r.eq),
+            r.crTries, r.eqTries, r.err, r.stage, r.stat[0], r.stat[1], r.stat[2]);
+    return r.err;
+}
+
 int DpNativeRetrainLocked(unsigned head, nvdisp::DpTrainResult& r)
 {
     r = nvdisp::DpTrainResult{};
-    const auto route = kDpWatchRoutes[head];
     r.stage = "native: route not an active DP link";
     r.err = -22;
     if (head >= NvGlassHeads || !DpRouteAttached(head)) return r.err;
+    const auto route = kDpWatchRoutes[head];
     const uint32_t sor = route.sor * 0x800;
     const uint32_t dp = g_backend.rd(0x61c10c + sor + (route.link == 2 ? 0x80 : 0));
     nvdisp::DpLink link{};
@@ -1476,30 +1525,9 @@ int DpNativeRetrainLocked(unsigned head, nvdisp::DpTrainResult& r)
         r.stage = "native: sink caps";
         return r.err;
     }
-    struct TrainIo {
-        DpWatchIo& io;
-        NvAux<DpWatchIo>& ax;
-        unsigned head;
-        uint32_t rd(uint32_t a) { return g_backend.rd(a); }
-        void wr(uint32_t a, uint32_t v) { g_backend.wr(a, v); }
-        void udelay(uint32_t us) { io.udelay(us); }
-        int aux(bool read, uint32_t a, uint8_t* d, uint32_t n) { return ax.Dpcd(read, a, d, n); }
-        bool drive(uint32_t, uint8_t pc, uint8_t vs, uint8_t pe, nvdisp::DpCfg& o)
-        {
-            return nvdisp::DpDrive(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}, g_dpDrive[head], pc, vs, pe, o);
-        }
-    } trainIo{io, aux, head};
-    NvDisplayMarkWritten();
-    g_driver.f[head].InvalidatePolicyRoute();
-    g_underflow.h[head].InvalidateSample();
-    const bool ok = nvdisp::DpTrain<true>(trainIo, link, r);
+    const int rc = RunDpNativeTrainingLocked(head, io, aux, link, r, false);
     aux.Release();
-    if (ok) { r.err = 0; r.stage = "native: trained"; }
-    else if (!r.err) r.err = -5;
-    KPrintf("nv-dp-native: head=%u sor=%u link=%u bw=%x lanes=%u ef=%u cr=%u eq=%u cr_tries=%u eq_tries=%u rc=%d stage=%s lane=%02x%02x%02x\n",
-            head, route.sor, route.link, link.bw, link.nr, unsigned(link.ef), unsigned(r.cr), unsigned(r.eq),
-            r.crTries, r.eqTries, r.err, r.stage, r.stat[0], r.stat[1], r.stat[2]);
-    return r.err;
+    return rc;
 }
 
 #if defined(BROOK_NV_GSP)
@@ -1678,48 +1706,126 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         return;
     }
 
-    g_driver.f[head].InvalidatePolicyRoute();
-    uint8_t power = 1, caps[4]{};
-    uint32_t length = 1;
-    const int wake = aux.Xfer(kAuxNativeWrite, kDpcdPower, &power, length, 3);
-    if (!wake && length == 1) io.udelay(1000);
-    const bool supported = !wake && length == 1 &&
-        ReadDpExact(aux, 0, caps, sizeof(caps), 3) && caps[0] >= 0x11 &&
-        caps[1] >= recovery.rate && (caps[2] & 0x1f) >= recovery.lanes &&
-        (!stream.enhancedFraming || (caps[2] & 0x80)) && DpFixedSst(aux);
-    const unsigned traceRequest = supported ? g_dpTrace.Request(head, ApicTickCount()) : 0;
-    DpTraceCapture traceCapture{head, traceRequest, g_dpTrace.generation};
-    if (traceRequest) {
-        uint32_t size = 1;
-        auto& observed = traceCapture.power;
-        observed.result = aux.Xfer(kAuxNativeRead, kDpcdPower, observed.data, size, 1);
-        if (!observed.result) observed.bytes = size;
+    const uint64_t epoch = g_presenter[head].linkEpoch;
+    const auto current = [&] {
+        return DpLiveRecoveryCurrent(g_presenter[head].active && g_driver.Live(head) && recovery.paused,
+             DpRouteAttached(head), DpHpd(head), DpHeadHeld(head), DpCanRetrain(head),
+             route.sor != kDpWatchRoutes[head ^ 1].sor, g_presenter[head].linkEpoch, epoch);
+    };
+    if (!current()) {
+        aux.Release();
+        result.stage = "relink route changed";
+        return;
     }
-    aux.Release();
-    if (!supported) {
-        result.stage = wake ? "sink D0" : "fixed SST capabilities";
+    const auto sinkTrained = [&] {
+        uint8_t config[2]{};
+        return ReadDpExact(aux, kDpcdLinkBw, config, sizeof(config)) &&
+               config[0] == recovery.rate && (config[1] & 0x1f) == recovery.lanes &&
+               ReadDpExact(aux, kDpcdLaneStatus, result.stat, 3) &&
+               DpLinkTrained(result.stat, recovery.lanes);
+    };
+    const auto readmit = [&] {
+        aux.Release();
         recovery.Attempt(ApicTickCount(), 0);
+        recovery.RestoreOutcome(true, false);
+        result.cr = result.eq = true;
+        result.err = 0;
+        result.stage = "existing link trained, confirming";
+    };
+    if (g_dpWatch[head].state == DpLinkState::Trained &&
+        sinkTrained() && current() && DpPresenterModeIntact(head)) {
+        readmit();
         return;
     }
 
-    // Native in-place training first (see DpNativeRetrainLocked); GSP-RM's
-    // DP_CTRL + stream restore stays as the second tier.
-    {
-        nvdisp::DpTrainResult native{};
-        const int rc = DpNativeRetrainLocked(head, native);
-        if (!rc) {
-            recovery.Attempt(ApicTickCount(), 0);
-            recovery.RestoreOutcome(true, false);
-            result = native;
-            result.err = 0;
-            result.stage = "native retrain, confirming";
-            KPrintf("nv-dp-watch: head=%u relink tier=native ok lane=%02x%02x%02x\n",
-                    head, native.stat[0], native.stat[1], native.stat[2]);
-            if (traceRequest) DpTraceReport(traceCapture);
-            return;
-        }
-        KPrintf("nv-dp-watch: head=%u relink tier=native rc=%d stage=%s; trying RM\n", head, rc, native.stage);
+    uint8_t power = 0;
+    DpLink link{};
+    link.sor = route.sor;
+    link.link = route.link;
+    link.bw = recovery.rate;
+    link.nr = recovery.lanes;
+    link.ef = stream.enhancedFraming;
+    auto& caps = link.dpcd;
+    g_driver.f[head].InvalidatePolicyRoute();
+    const int wake = DpSetAndObservePower(aux, io, 1, 3, 4, power);
+    const bool awake = !wake && (power & 7) == 1;
+    const bool supported = awake && current() && ReadDpExact(aux, 0, caps, sizeof(caps), 3) &&
+        DpReceiverSupportsLiveSst(caps, recovery.rate, recovery.lanes, stream.enhancedFraming) &&
+        DpFixedSst(aux);
+    const unsigned traceRequest = supported ? g_dpTrace.Request(head, ApicTickCount()) : 0;
+    DpTraceCapture traceCapture{head, traceRequest, g_dpTrace.generation};
+    if (traceRequest) traceCapture.power = {wake, 1, {power}};
+    uint8_t observed[3]{};
+    if (supported) (void)ReadDpExact(aux, kDpcdLaneStatus, observed, sizeof(observed));
+    const bool routeCurrent = current();
+    if (!supported || !routeCurrent) {
+        aux.Release();
+        result.stage = !routeCurrent ? "relink route changed" : !awake ? "sink D0 unverified" : "fixed SST capabilities";
+        KPrintf("nv-dp-watch: head=%u preflight rc=%d d0=%x caps=%02x%02x%02x%02x stage=%s\n",
+                head, wake, power, caps[0], caps[1], caps[2], caps[3], result.stage);
+        if (routeCurrent) recovery.Attempt(ApicTickCount(), 0);
+        return;
     }
+    if (sinkTrained() && current() && DpPresenterModeIntact(head)) {
+        readmit();
+        if (traceRequest) DpTraceReport(traceCapture);
+        return;
+    }
+
+    DpTrainResult native{};
+    native.err = -5;
+    native.stage = "presenter mode changed";
+    const auto before = ReadDpLiveSource(io, route.sor, route.link);
+    bool rmIdle = true;
+    const auto sourceCurrent = [&] { return current() && DpPresenterModeIntact(head); };
+    if (sourceCurrent()) {
+        native.err = -95;
+        native.stage = "native: no VBIOS drive table";
+        if (DpDriveTableLocked(head)) {
+            // Arm diagnostics before issuing a bounded SOR-local power repair.
+            if (before.Matches(recovery.rate, recovery.lanes, stream.enhancedFraming) &&
+                (!(before.sorPower & 1u) || (before.lanePower & 0xfu) != ((1u << recovery.lanes) - 1)))
+                NvDisplayMarkWritten();
+            const auto prepared = PrepareDpLiveSource(io, sourceCurrent, link.sor, link.link,
+                                                       recovery.rate, recovery.lanes, link.ef);
+            const auto after = ReadDpLiveSource(io, route.sor, route.link);
+            KPrintf("nv-dp-watch: head=%u source=%s d0=%x caps=%02x%02x%02x%02x lane=%02x%02x%02x\n",
+                    head, DpLiveSourceResultName(prepared), power, caps[0], caps[1], caps[2], caps[3],
+                    observed[0], observed[1], observed[2]);
+            KPrintf("nv-dp-watch: head=%u source regs sor=%x/%x state=%x lanes=%x/%x seq=%x clk=%x ctl=%x\n",
+                    head, before.sorPower, after.sorPower, after.sorState, before.lanePower,
+                    after.lanePower, after.laneSequence, before.clock, before.control);
+            native.stage = DpLiveSourceResultName(prepared);
+            rmIdle = prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored ||
+                     prepared == DpLiveSourceResult::ConfigMismatch;
+            if ((prepared == DpLiveSourceResult::Ready || prepared == DpLiveSourceResult::Restored) &&
+                sourceCurrent())
+                RunDpNativeTrainingLocked(head, io, aux, link, native, true);
+        }
+    }
+    aux.Release();
+    if (!native.err) {
+        recovery.Attempt(ApicTickCount(), 0);
+        recovery.RestoreOutcome(true, false);
+        result = native;
+        result.stage = "native retrain, confirming";
+        KPrintf("nv-dp-watch: head=%u relink tier=native ok lane=%02x%02x%02x\n",
+                head, native.stat[0], native.stat[1], native.stat[2]);
+        if (traceRequest) DpTraceReport(traceCapture);
+        return;
+    }
+    if (!current()) {
+        result.stage = "relink route changed";
+        return;
+    }
+    if (!rmIdle) {
+        result = native;
+        recovery.Attempt(ApicTickCount(), 0);
+        if (traceRequest) DpTraceReport(traceCapture);
+        return;
+    }
+    KPrintf("nv-dp-watch: head=%u relink tier=native rc=%d stage=%s; trying RM\n",
+            head, native.err, native.stage);
 
     DpRmResult rm{};
     const DpRmTraceObserver trace{DpTraceCaptureSample, &traceCapture, g_dpTrace.generation};
@@ -2065,18 +2171,9 @@ struct StandbyOps {
             if (acquired == -17) aux.Release();
             return acquired;
         }
-        uint32_t length = 1;
-        int rc = aux.Xfer(kAuxNativeWrite, nvdisp::kDpcdPower, &value, length, 8);
-        if (!rc && length != 1) rc = -5;
-        // DP 1.4 2.5.3.1.2: the sink exits D3 within 1 ms; re-read until it
-        // reports D0 (bounded: 10 reads 1 ms apart), D3 needs one readback.
-        for (unsigned read = 0; !rc && read < (value == 1 ? 10u : 1u); ++read) {
-            if (value == 1) io.udelay(1000);
-            uint32_t size = 1;
-            readback = 0;
-            if (!aux.Xfer(kAuxNativeRead, nvdisp::kDpcdPower, &readback, size, 3) && size == 1 &&
-                (readback & 7) == value) break;
-        }
+        // DP 1.4 2.5.3.1.2: the sink exits D3 within 1 ms. Read back
+        // until it reports D0, at most ten times; D3 needs one readback.
+        const int rc = DpSetAndObservePower(aux, io, value, 8, value == 1 ? 10 : 1, readback);
         aux.Release();
         g_driver.f[h].InvalidatePolicyRoute();
         return rc;
