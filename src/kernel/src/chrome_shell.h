@@ -74,6 +74,33 @@ inline bool ChromeTaskbarStatsContains(const ChromeTaskbarLayout& layout, int x,
            layout.metrics[4].contains(x, y) || layout.metrics[5].contains(x, y);
 }
 
+inline int ChromeTaskbarButtonAt(const ChromeTaskbarLayout& layout, int x, int y)
+{
+    for (int i = 0; i < layout.count; ++i)
+        if (layout.buttons[i].contains(x, y)) return i;
+    return -1;
+}
+
+inline bool ChromeTaskbarBackgroundContains(const ChromeTaskbarLayout& layout, int x, int y)
+{
+    if (x < 0 || x >= layout.screenW || y < layout.y || y >= layout.screenH ||
+        layout.apps.contains(x, y) || layout.next.contains(x, y) || layout.clock.contains(x, y) ||
+        layout.network.contains(x, y) || layout.volume.contains(x, y) || layout.agent.contains(x, y) ||
+        layout.build.contains(x, y) || layout.hud.contains(x, y) || layout.notifications.contains(x, y) ||
+        ChromeTaskbarButtonAt(layout, x, y) >= 0) return false;
+    for (const auto& metric : layout.metrics)
+        if (metric.contains(x, y)) return false;
+    for (unsigned i = 0; i < layout.trayAppCount; ++i)
+        if (layout.trayApps[i].contains(x, y)) return false;
+    return true;
+}
+
+inline bool ChromeTaskbarOpensTaskManager(const ChromeTaskbarLayout& layout, int x, int y,
+                                           bool pressed, int button, bool popupModal)
+{
+    return pressed && button == 1 && !popupModal && ChromeTaskbarBackgroundContains(layout, x, y);
+}
+
 inline constexpr ChromeTrayMenuRow ChromeTaskManagerMenuRow{1, "Task Manager", true, false, false};
 
 // ids: the taskbar entries in order (WM window indices, or -10 - launch

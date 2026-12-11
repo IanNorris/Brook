@@ -4080,8 +4080,11 @@ static void CompositorInputWM()
             }
             const bool launcher=WmLauncherVisible();
             const bool taskbarPanel = WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h);
-            overlay=launcher || taskbarPanel || ShellTaskbarBand(mx,my) ||
+            const bool taskbarGesture = WmTaskbarGestureHeld();
+            overlay=launcher || taskbarPanel || taskbarGesture || ShellTaskbarBand(mx,my) ||
                     WmDockPointerOwned(dx,dy,dv.w,dv.h) || WmRestartPromptModal();
+            if (taskbarGesture && kind == DesktopPointerEvent::Move)
+                WmTaskbarUpdateGesture(sx, sy, sv.w, sv.h, sv.output, false);
             // Shell surfaces own the pointer: no window may acquire a lock
             // while it is over the taskbar, launcher or volume popup.
             if(overlay)WmPointerSetHover(-1);
@@ -4099,7 +4102,12 @@ static void CompositorInputWM()
                     kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0));
             overlay |= trayEvent;
             if(g_desktopPointerGate.consume(kind,ev.scanCode,overlay)) {
-                if (trayEvent) { WmPointerSetHover(-1); continue; }
+                if (trayEvent) {
+                    if (taskbarGesture && ev.scanCode == 0 && kind == DesktopPointerEvent::Up)
+                        g_wmBtnReleaseLatch = true;
+                    WmPointerSetHover(-1);
+                    continue;
+                }
                 // The WM still needs its own primary-button transitions.
                 if(ev.scanCode==0 && kind==DesktopPointerEvent::Down)g_wmBtnLatch=true;
                 if(ev.scanCode==0 && kind==DesktopPointerEvent::Up)g_wmBtnReleaseLatch=true;
@@ -4519,6 +4527,7 @@ static void CompositorHandleMouseWM()
     if (!MouseIsAvailable()) return;
     CompositorReconcilePointerCapture();
     if(WmPointerCaptureActive()) {
+        WmTaskbarResetGesture();
         g_wmBtnLatch=g_wmBtnReleaseLatch=g_wmPrimaryDown=false;
         g_wmLastBtnDown=(MouseGetButtons()&MOUSE_BTN_LEFT)!=0;
         g_wmDragging=g_wmResizing=false;
@@ -4557,6 +4566,11 @@ static void CompositorHandleMouseWM()
     const ShellView sv = ShellPointerView(mx, my, shellPress), dv = ShellPrimaryView();
     const int32_t sx = int32_t(int64_t(mx) - sv.x), sy = int32_t(int64_t(my) - sv.y);
     const int32_t dockX = int32_t(int64_t(mx) - dv.x), dockY = int32_t(int64_t(my) - dv.y);
+    const bool gestureReleased = releaseLatched || !btnDown;
+    if (WmTaskbarUpdateGesture(sx, sy, sv.w, sv.h, sv.output, gestureReleased)) {
+        if (gestureReleased) g_wmPrimaryDown = g_wmLastBtnDown = false;
+        return;
+    }
     if (WmLauncherGesture(sx, sy, sv.w, sv.h, releaseLatched || !btnDown)) {
         if (releaseLatched || !btnDown) g_wmPrimaryDown = g_wmLastBtnDown = false;
         return;
@@ -4626,6 +4640,14 @@ static void CompositorHandleMouseWM()
             // Clicked elsewhere — close launcher
             WmLauncherToggle();
             launcherPressDone();
+            return;
+        }
+
+        if (WmTaskbarStartGesture(sx, sy, sv.w, sv.h, sv.output)) {
+            if (releaseLatched && !polledDown) {
+                WmTaskbarUpdateGesture(sx, sy, sv.w, sv.h, sv.output, true);
+                g_wmPrimaryDown = g_wmLastBtnDown = false;
+            } else g_wmLastBtnDown = btnDown;
             return;
         }
 

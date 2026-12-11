@@ -9,6 +9,7 @@
 // ---------------------------------------------------------------------------
 
 #include "desktop_telemetry_runtime.inc"
+#include "taskbar_gesture.h"
 
 using TaskbarLayout = ChromeTaskbarLayout;
 
@@ -134,6 +135,46 @@ static bool WmTaskbarHandlePin(int target)
     return true;
 }
 
+struct TaskbarEntry {
+    TaskbarItemIdentity id;
+    int target;
+    const char* label;
+    bool focused;
+};
+
+static constexpr unsigned TaskbarItemLimit = WM_MAX_WINDOWS + TaskbarPins::Capacity;
+static TaskbarOrder<TaskbarItemLimit> g_taskbarOrder;
+static SpinLock g_taskbarOrderLock;
+static TaskbarGesture g_taskbarGesture;
+
+static unsigned TaskbarEntries(const LauncherSnapshot& catalog,
+                               TaskbarEntry (&entries)[TaskbarItemLimit],
+                               const LauncherItem* (&shownPins)[TaskbarPins::Capacity])
+{
+    unsigned count = 0;
+    bool primary[WM_MAX_WINDOWS]{};
+    const auto& pins = g_launcherModel.DesktopPins();
+    for (unsigned pin = 0; pin < pins.Count(); ++pin) {
+        const auto* item = shownPins[pin] = TaskbarPinItem(catalog, pin);
+        if (!item) continue;
+        const int window = TaskbarPrimaryWindow(catalog, *item);
+        if (window >= 0) primary[window] = true;
+        entries[count++] = {TaskbarItemIdentity::Pin(pins.Key(pin)), TaskbarPinBase - int(pin),
+                            nullptr, window >= 0 && g_windows[window].focused};
+    }
+    for (unsigned i = 0; i < WM_MAX_WINDOWS; ++i) {
+        const auto& window = g_windows[i];
+        if (!window.proc || !window.visible || !window.focusable || window.docked || primary[i]) continue;
+        entries[count++] = {TaskbarItemIdentity::Window(window.creationIdentity), int(i),
+                            CaptureShellLabel(window.captureExcluded, WindowDisplayTitle(window)), window.focused};
+    }
+    SpinLockAcquire(&g_taskbarOrderLock);
+    const auto order = g_taskbarOrder;
+    SpinLockRelease(&g_taskbarOrderLock);
+    order.Apply(entries, count);
+    return count;
+}
+
 static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
 {
     const auto clock = RtcReadTaskbarClock();
@@ -149,29 +190,16 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
     }
     int ids[ChromeTaskbarButtonLimit], total = 0, focused = 0;
     const char* labels[ChromeTaskbarButtonLimit];
-    bool primary[WM_MAX_WINDOWS]{};
+    TaskbarEntry entries[TaskbarItemLimit];
     const LauncherItem* shownPins[TaskbarPins::Capacity]{};
     LauncherReadGuard reader;
     const auto& catalog = reader.get();
-    for (unsigned pin = 0; pin < g_launcherModel.DesktopPins().Count(); ++pin) {
-        const auto* item = shownPins[pin] = TaskbarPinItem(catalog, pin);
-        if (!item) continue;
-        const int target = TaskbarPinBase - int(pin);
-        const int window = TaskbarPrimaryWindow(catalog, *item);
-        if (window >= 0) {
-            primary[window] = true;
-            if (g_windows[window].focused) focused = total;
-        }
-        ids[total] = target;
-        labels[total++] = nullptr;
-    }
-    for (uint32_t i = 0; i < WM_MAX_WINDOWS; ++i)
-    {
-        const Window& w = g_windows[i];
-        if (!w.proc || !w.visible || !w.focusable || w.docked || primary[i]) continue;
-        if (w.focused) focused = total;
-        labels[total] = CaptureShellLabel(w.captureExcluded, WindowDisplayTitle(w));
-        ids[total++] = static_cast<int>(i);
+    const unsigned count = TaskbarEntries(catalog, entries, shownPins);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& entry = entries[i];
+        if (entry.focused) focused = total;
+        ids[total] = entry.target;
+        labels[total++] = entry.label;
     }
     SpinLockAcquire(&g_launchLock);
     for (unsigned i = 0; i < LaunchFeedbackTable::Capacity; ++i) {
@@ -2152,11 +2180,102 @@ int WmTaskbarHitTest(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH)
         if (pin >= 0) return TaskbarPinPageBase - pin;
         return l.nextIndex <= -10 ? l.nextIndex - 90 : l.nextIndex;
     }
-    for (int i = 0; i < l.count; ++i)
-        if (l.buttons[i].contains(mx, my)) return l.indices[i];
-    return -1;
+    const int button = ChromeTaskbarButtonAt(l, mx, my);
+    return button < 0 ? -1 : l.indices[button];
 }
 
+
+static TaskbarItemIdentity TaskbarIdentity(int target)
+{
+    const int pin = TaskbarPinIndex(target);
+    if (pin >= 0) return TaskbarItemIdentity::Pin(g_launcherModel.DesktopPins().Key(unsigned(pin)));
+    if (target < 0 || target >= int(WM_MAX_WINDOWS)) return {};
+    const auto& window = g_windows[target];
+    return window.proc && window.visible && window.focusable && !window.docked ?
+        TaskbarItemIdentity::Window(window.creationIdentity) : TaskbarItemIdentity{};
+}
+
+static TaskbarPage TaskbarGesturePage(const TaskbarLayout& layout, uint32_t output)
+{
+    return {output, uint32_t(layout.screenW), uint32_t(layout.screenH), g_taskbarPageTarget,
+            layout.count ? TaskbarIdentity(layout.indices[0]) : TaskbarItemIdentity{}};
+}
+
+static bool TaskbarGestureBlocked()
+{
+    return WmTaskbarHidden() || WmLauncherVisible() || WmWindowMenuOpen() ||
+           g_taskbarContextMenu.open || WmRestartPromptModal() || WmTaskbarSystemPopupModal();
+}
+
+bool WmTaskbarGestureHeld() { return g_taskbarGesture.Held(); }
+void WmTaskbarResetGesture() { g_taskbarGesture = {}; }
+
+bool WmTaskbarStartGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output)
+{
+    if (TaskbarGestureBlocked()) return false;
+    VfbGuard guard;
+    const auto layout = GetTaskbarLayout(sw, sh);
+    const int button = ChromeTaskbarButtonAt(layout, x, y);
+    return button >= 0 && g_taskbarGesture.Press(TaskbarIdentity(layout.indices[button]),
+                                               TaskbarGesturePage(layout, output), x, y);
+}
+
+static void TaskbarMoveItem(const LauncherSnapshot& catalog, TaskbarItemIdentity source, TaskbarItemIdentity target)
+{
+    TaskbarEntry entries[TaskbarItemLimit];
+    const LauncherItem* shownPins[TaskbarPins::Capacity]{};
+    const unsigned count = TaskbarEntries(catalog, entries, shownPins);
+    SpinLockAcquire(&g_taskbarOrderLock);
+    const bool moved = g_taskbarOrder.Move(entries, count, source, target);
+    SpinLockRelease(&g_taskbarOrderLock);
+    if (!moved) return;
+    const char* pins[TaskbarPins::Capacity];
+    unsigned pinCount = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (entries[i].id.kind == TaskbarItemIdentity::Kind::Pin) pins[pinCount++] = entries[i].id.pin;
+    if (g_launcherModel.DesktopPins().ReorderVisible(pins, pinCount)) TaskbarNotePins();
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output, bool released)
+{
+    if (!g_taskbarGesture.Held()) return false;
+    if (TaskbarGestureBlocked()) g_taskbarGesture.Cancel();
+
+    int pinToActivate = -1;
+    {
+        LauncherReadGuard reader;
+        VfbGuard guard;
+        const auto layout = GetTaskbarLayout(sw, sh);
+        const auto page = TaskbarGesturePage(layout, output);
+        if (!released) {
+            g_taskbarGesture.Motion(page, x, y, WmMetric(6));
+            return true;
+        }
+        const int button = ChromeTaskbarButtonAt(layout, x, y);
+        const int target = button >= 0 ? layout.indices[button] : -1;
+        const auto id = TaskbarIdentity(target);
+        const auto result = g_taskbarGesture.Release(id, page, x, y, WmMetric(6));
+        if (result.action == TaskbarGesture::Action::Move) TaskbarMoveItem(reader.get(), result.source, id);
+        if (result.action == TaskbarGesture::Action::Activate) {
+            if (id.kind == TaskbarItemIdentity::Kind::Pin) pinToActivate = target;
+            else {
+                auto& window = g_windows[target];
+                if (window.minimized) {
+                    RestoreWindowLocked(target);
+                    PointerActivateLocked(target);
+                } else if (window.focused) MinimizeWindowLocked(target);
+                else {
+                    FocusWindowLocked(target);
+                    PointerActivateLocked(target);
+                }
+            }
+        }
+    }
+    if (pinToActivate != -1) WmTaskbarHandlePin(pinToActivate);
+    return true;
+}
 
 static const LauncherItem* TaskbarWindowItem(const Window& window, const LauncherSnapshot& catalog)
 {
@@ -2167,12 +2286,8 @@ void WmTaskbarLaunchAnother(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 {
     if (WmTaskbarHidden() || WmWindowMenuOpen()) return;
     const auto layout = GetTaskbarLayout(sw, sh);
-    int target = -1;
-    for (int i = 0; i < layout.count; ++i) {
-        if (!layout.buttons[i].contains(x, y)) continue;
-        target = layout.indices[i];
-        break;
-    }
+    const int button = ChromeTaskbarButtonAt(layout, x, y);
+    const int target = button < 0 ? -1 : layout.indices[button];
     const int pin = TaskbarPinIndex(target);
     if (pin < 0 && (target < 0 || target >= int(WM_MAX_WINDOWS))) return;
     LauncherReadGuard reader;
@@ -2204,7 +2319,7 @@ static DesktopRect TaskbarContextMenuRect(uint32_t sw, uint32_t sh)
 static bool TaskbarContextMenuValid(const LauncherSnapshot& catalog)
 {
     const auto& menu = g_taskbarContextMenu;
-    if (!menu.open || WmTaskbarHidden()) return false;
+    if (!menu.open || WmTaskbarHidden() || WmRestartPromptModal()) return false;
     if (menu.taskManager) return true;
     if ((g_launcherModel.DesktopPins().Find(menu.key) >= 0) != menu.pinned) return false;
     const auto* item = TaskbarCatalogItem(catalog, menu.key);
@@ -2236,8 +2351,12 @@ static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32
         return true;
     }
     if (!pressed || button != 1 || WmWindowMenuOpen() || WmLauncherVisible() || WmTaskbarHidden() ||
-        y < int32_t(WmTaskbarTop(sh))) return false;
+        WmRestartPromptModal() || y < int32_t(WmTaskbarTop(sh))) return false;
     const auto layout = GetTaskbarLayout(sw, sh);
+    if (ChromeTaskbarOpensTaskManager(layout, x, y, pressed, button, WmTaskbarPopupDismissible())) {
+        WmOpenTaskManager();
+        return true;
+    }
     const bool taskManager = ChromeTaskbarStatsContains(layout, x, y);
     {
         LauncherReadGuard reader;

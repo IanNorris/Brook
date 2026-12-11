@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include "chrome_layout.h"
+#include "chrome_shell.h"
 
 using namespace brook;
 
@@ -87,7 +88,39 @@ void CheckButtons(const char* scene, const ChromeFrameState& s, const DesktopMet
 }
 } // namespace
 
+static void TaskbarBackground()
+{
+    ChromeTaskbarLayout layout{};
+    layout.y = 760;
+    layout.screenW = 1280;
+    layout.screenH = 800;
+    layout.apps = {0, 760, 80, 40};
+    layout.buttons[0] = {90, 760, 110, 40};
+    layout.count = 1;
+    layout.next = {200, 760, 40, 40};
+    layout.metrics[5] = {920, 760, 60, 40};
+    layout.hud = {840, 760, 60, 40};
+    layout.trayApps[0] = {982, 760, 40, 40};
+    layout.trayAppCount = 1;
+    layout.volume = {1024, 760, 40, 40};
+    layout.notifications = {1064, 760, 40, 40};
+    int launches = 0;
+    for (bool pressed : {true, false})
+        if (ChromeTaskbarOpensTaskManager(layout, 350, 782, pressed, 1, false)) ++launches;
+    CHECK(launches == 1);
+    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 782, true, 1, true));
+    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 782, true, 0, false));
+    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 782, true, 2, false));
+    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 750, true, 1, false));
+    CHECK(!ChromeTaskbarOpensTaskManager(layout, 1280, 782, true, 1, false));
+    for (int x : {30, 130, 220, 870, 950, 1000, 1050, 1080})
+        CHECK(!ChromeTaskbarOpensTaskManager(layout, x, 782, true, 1, false));
+    CHECK(ChromeTaskbarButtonAt(layout, 130, 782) == 0);
+    CHECK(ChromeTaskbarButtonAt(layout, 220, 782) == -1);
+}
+
 int main() {
+    TaskbarBackground();
     const DesktopRect screen{0, 0, 1280, 800};
     for (const DesktopMetrics* metrics : {&DesktopMetric100, &DesktopMetric150, &DesktopMetric200}) {
         const DesktopMetrics& m = *metrics;

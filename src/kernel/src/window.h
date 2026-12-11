@@ -669,6 +669,10 @@ bool WmTrayTooltipGetRect(uint32_t screenW, uint32_t screenH, int32_t mx, int32_
 void WmLaunchFeedbackPoll();
 void WmTaskbarPendingClick(int target);
 void WmTaskbarLaunchAnother(int32_t x, int32_t y, uint32_t screenW, uint32_t screenH);
+bool WmTaskbarGestureHeld();
+void WmTaskbarResetGesture();
+bool WmTaskbarStartGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output);
+bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output, bool released);
 bool WmLaunchBusy();
 
 int WmTaskbarHitTest(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH);

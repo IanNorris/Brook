@@ -130,6 +130,28 @@ bool TaskbarPins::Toggle(const char* key)
     return true;
 }
 
+bool TaskbarPins::ReorderVisible(const char* const* keys, uint32_t count)
+{
+    if (!keys || count < 2 || count > count_) return false;
+    bool visible[Capacity]{};
+    for (unsigned i = 0; i < count; ++i) {
+        const int at = Find(keys[i]);
+        if (at < 0 || visible[at]) return false;
+        visible[at] = true;
+    }
+    auto reordered = *this;
+    bool changed = false;
+    unsigned next = 0;
+    for (unsigned i = 0; i < count_; ++i) {
+        if (!visible[i]) continue;
+        const char* key = keys[next++];
+        changed |= !Equal(keys_[i], key);
+        Copy(reordered.keys_[i], key, sizeof(keys_[i]));
+    }
+    if (changed) *this = reordered;
+    return changed;
+}
+
 void TaskbarPins::SetDefault()
 {
     *this = {};

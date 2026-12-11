@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include "launcher_model.h"
+#include "taskbar_gesture.h"
 #include "launcher_window_identity.h"
 using namespace brook;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
@@ -61,6 +62,75 @@ std::string Names(const LauncherModel& m, const uint16_t* list, uint32_t n) {
 std::string Results(const LauncherModel& m) {
     uint16_t r[LauncherLimits::Apps];
     return Names(m, r, m.SearchResults(r, LauncherLimits::Apps));
+}
+
+void TaskbarDrag()
+{
+    const auto a = TaskbarItemIdentity::Pin("browser");
+    const auto b = TaskbarItemIdentity::Pin("files");
+    const auto c = TaskbarItemIdentity::Window(101);
+    const auto d = TaskbarItemIdentity::Window(202);
+    const auto reused = TaskbarItemIdentity::Window(303);
+    const TaskbarPage page{0, 1600, 900, -1, a};
+    TaskbarGesture input;
+    using Action = TaskbarGesture::Action;
+
+    CHECK(!input.Press({}, page, 100, 880));
+    CHECK(input.Press(a, page, 100, 880));
+    CHECK(!input.Press(c, page, 120, 880));
+    CHECK(input.Release(a, page, 105, 880, 6).action == Action::Activate);
+    CHECK(!input.Held());
+    CHECK(input.Press(c, page, 120, 880));
+    input.Motion(page, 128, 880, 6);
+    CHECK(input.Release(c, page, 120, 880, 6).action == Action::None);
+
+    CHECK(input.Press(a, page, 100, 880));
+    const auto cross = input.Release(d, page, 180, 880, 6);
+    CHECK(cross.action == Action::Move && cross.source == a);
+    CHECK(input.Press(c, page, 120, 880));
+    const auto recycledSlot = input.Release(reused, page, 120, 880, 6);
+    CHECK(recycledSlot.action == Action::None);
+    CHECK(input.Press(c, page, 120, 880));
+    CHECK(input.Release({}, page, 170, 840, 6).action == Action::None);
+
+    CHECK(input.Press(b, page, 100, 880));
+    auto secondHead = page;
+    secondHead.output = 1;
+    input.Motion(secondHead, 180, 880, 6);
+    CHECK(input.Release(a, page, 100, 880, 6).action == Action::None);
+    CHECK(input.Press(b, page, 100, 880));
+    auto paged = page;
+    paged.first = c;
+    CHECK(input.Release(a, paged, 100, 880, 6).action == Action::None);
+    CHECK(input.Press(b, page, 100, 880));
+    input.Cancel(); // A modal opens before release.
+    CHECK(input.Release(b, page, 100, 880, 6).action == Action::None);
+
+    struct Entry { TaskbarItemIdentity id; unsigned marker; };
+    Entry list[]{{a, 1}, {b, 2}, {c, 3}, {d, 4}};
+    TaskbarOrder<4> order;
+    order.Apply(list, 4);
+    CHECK(list[0].id == a && list[1].id == b);
+    CHECK(order.Move(list, 4, a, d));
+    CHECK(list[0].id == b && list[1].id == c && list[2].id == d && list[3].id == a);
+    CHECK(order.Move(list, 4, d, b));
+    CHECK(list[0].id == d && list[1].id == b && list[2].id == c && list[3].id == a);
+    Entry refreshed[]{{a, 1}, {b, 2}, {reused, 5}, {d, 4}};
+    order.Apply(refreshed, 4);
+    CHECK(refreshed[0].id == d && refreshed[1].id == b && refreshed[2].id == a && refreshed[3].id == reused);
+    CHECK(refreshed[3].marker == 5 && !order.Move(refreshed, 4, c, a));
+
+    TaskbarPins pins{};
+    CHECK(pins.Parse("[Taskbar]\nversion=1\npinned=browser,offline,files\n"));
+    const char* reversed[] = {list[1].id.pin, list[3].id.pin};
+    CHECK(pins.ReorderVisible(reversed, 2));
+    CHECK(pins.Find("files") == 0 && pins.Find("offline") == 1 && pins.Find("browser") == 2);
+    const char* invalid[] = {"files", "files"};
+    CHECK(!pins.ReorderVisible(invalid, 2));
+    char saved[TaskbarPins::TextCapacity];
+    CHECK(pins.Serialize(saved, sizeof(saved)));
+    TaskbarPins roundTrip{};
+    CHECK(roundTrip.Parse(saved) && roundTrip.Find("browser") == 2);
 }
 
 void TaskbarLayout()
@@ -541,6 +611,7 @@ void WindowIdentity() {
 int main() {
     WindowIdentity();
     TaskbarLayout();
+    TaskbarDrag();
     Defaults();
     Search();
     Navigation();

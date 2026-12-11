@@ -38,6 +38,7 @@ struct TaskbarPins {
     const char* Key(uint32_t i) const { return i < count_ ? keys_[i] : ""; }
     int Find(const char* key) const;
     bool Toggle(const char* key);
+    bool ReorderVisible(const char* const* keys, uint32_t count);
     void SetDefault();
     bool Parse(const char* text);
     uint32_t Serialize(char* out, uint32_t capacity) const;
