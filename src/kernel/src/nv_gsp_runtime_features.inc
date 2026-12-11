@@ -1,7 +1,7 @@
 // Included in the NVIDIA policy implementation. The runtime policy lock
 // covers preflight, journal publication and checked policy readback.
 namespace {
-enum class RuntimeOption { Invalid, Hold, Cap, Stats, FrameUnlock, ImportCache, Count };
+enum class RuntimeOption { Invalid, Hold, Cap, Stats, FrameUnlock, ImportCache, Standby, StandbyMinutes, Count };
 
 RuntimeOption RuntimeOptionFor(features::LiveControl control) {
     using features::LiveControl;
@@ -11,6 +11,8 @@ RuntimeOption RuntimeOptionFor(features::LiveControl control) {
     case LiveControl::NvidiaGpuStats: return RuntimeOption::Stats;
     case LiveControl::NvidiaAuxFrameUnlock: return RuntimeOption::FrameUnlock;
     case LiveControl::NvidiaGlassImportCache: return RuntimeOption::ImportCache;
+    case LiveControl::NvidiaDisplayStandby: return RuntimeOption::Standby;
+    case LiveControl::NvidiaDisplayStandbyMinutes: return RuntimeOption::StandbyMinutes;
     case LiveControl::None: break;
     }
     return RuntimeOption::Invalid;
@@ -24,6 +26,12 @@ RuntimeOption RuntimeOptionFor(unsigned index) {
 bool RuntimeOptionSupported(RuntimeOption option) {
     if (option == RuntimeOption::FrameUnlock || option == RuntimeOption::ImportCache)
         return NvGspAuxRuntimeSupported();
+#if defined(BROOK_NV_DISPLAY)
+    if (option == RuntimeOption::Standby || option == RuntimeOption::StandbyMinutes)
+        return NvDispStandbySupported();
+#else
+    if (option == RuntimeOption::Standby || option == RuntimeOption::StandbyMinutes) return false;
+#endif
     return option != RuntimeOption::Invalid;
 }
 
@@ -42,12 +50,16 @@ unsigned ReadRuntimeOption(RuntimeOption option) {
 #if defined(BROOK_NV_DISPLAY)
     case RuntimeOption::FrameUnlock: return NvAuxSharedLock()->FrameUnlocked();
     case RuntimeOption::ImportCache: return NvAuxSharedLock()->ImportCacheEnabled();
+    case RuntimeOption::Standby: return NvDispStandbyEnabled();
+    case RuntimeOption::StandbyMinutes: return NvDispStandbyMinutes();
 #endif
     case RuntimeOption::Invalid:
     case RuntimeOption::Count:
 #if !defined(BROOK_NV_DISPLAY)
     case RuntimeOption::FrameUnlock:
     case RuntimeOption::ImportCache:
+    case RuntimeOption::Standby:
+    case RuntimeOption::StandbyMinutes:
 #endif
         return 0;
     }
@@ -67,11 +79,14 @@ unsigned RuntimeValue(RuntimeOption option, features::Text value) {
         return ResolveBootSwitch(value, Matches(BootFeatureTrial2cRuntimeDefault("nv-aux-frame-unlock"), "on"));
 #if defined(BROOK_NV_DISPLAY)
     case RuntimeOption::ImportCache: return ResolveBootSwitch(value, NvAuxSharedLock()->ImageImportCache());
+    case RuntimeOption::Standby: return ResolveBootSwitch(value, NvDispStandbyImageDefault());
 #endif
+    case RuntimeOption::StandbyMinutes: return value.data ? FeatureNumber(value) : 10;
     case RuntimeOption::Invalid:
     case RuntimeOption::Count:
 #if !defined(BROOK_NV_DISPLAY)
     case RuntimeOption::ImportCache:
+    case RuntimeOption::Standby:
 #endif
         return 0;
     }
@@ -81,8 +96,8 @@ unsigned RuntimeValue(RuntimeOption option, features::Text value) {
 void FormatRuntimeOption(RuntimeOption option, unsigned value, char (&out)[NvRuntimeFeatureValueSize]) {
     if (option == RuntimeOption::Hold) strcpy(out, nvperfhold::ModeName(nvperfhold::Mode(value)));
     else if (option == RuntimeOption::Stats || option == RuntimeOption::FrameUnlock ||
-             option == RuntimeOption::ImportCache) strcpy(out, value ? "on" : "off");
-    else if (option == RuntimeOption::Cap) {
+             option == RuntimeOption::ImportCache || option == RuntimeOption::Standby) strcpy(out, value ? "on" : "off");
+    else if (option == RuntimeOption::Cap || option == RuntimeOption::StandbyMinutes) {
         unsigned digits = value >= 100 ? 3 : value >= 10 ? 2 : 1;
         out[digits] = '\0';
         while (digits) {
@@ -100,9 +115,13 @@ void WriteRuntimeOption(RuntimeOption option, unsigned value) {
 #if defined(BROOK_NV_DISPLAY)
     case RuntimeOption::FrameUnlock: NvAuxSharedLock()->SetFrameUnlocked(value != 0); break;
     case RuntimeOption::ImportCache: NvAuxSharedLock()->SetImportCache(value != 0); break;
+    case RuntimeOption::Standby: NvDispStandbySetEnabled(value != 0); break;
+    case RuntimeOption::StandbyMinutes: NvDispStandbySetMinutes(value); break;
 #else
     case RuntimeOption::FrameUnlock:
     case RuntimeOption::ImportCache:
+    case RuntimeOption::Standby:
+    case RuntimeOption::StandbyMinutes:
 #endif
     case RuntimeOption::Count:
     case RuntimeOption::Invalid: break;

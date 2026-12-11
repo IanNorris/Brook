@@ -1273,6 +1273,7 @@ bool DpIdleGlassPublisherSnapshot(uint64_t& sequence){
 uint64_t DpIdleGlassRouteGeneration(){
     return __atomic_load_n(&g_dpGlassRouteGeneration,__ATOMIC_ACQUIRE);
 }
+void DpGlassRouteChanged(bool begin){if(begin)DpGlassPublishBegin(true);else DpGlassPublishEnd();}
 NvAuxLock* NvAuxSharedLock(){return &g_nvAuxLock;}
 // nv-disp head1 sessions suspend dp-idle (idle-off and link watch) and restore it.
 // Plain atomic stores, no g_dpIdleLock: the caller already holds the nv-aux lock.
@@ -2337,6 +2338,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
 #if defined(BROOK_NV_DISPLAY)
     if(NvAuxHandle(command,nullptr,0))return true;
     if(NvDispHandle(command))return true;          // RTX step 3 flips (nv_disp_live.cpp), gated
+    if(NvDispStandbyHandle(command))return true;   // monitor standby + injected link loss (nv_disp_live.cpp)
 #if defined(BROOK_NV_GSP)
     if(NvGspHandle(command))return true;           // GSP-RM M1 (nv_gsp_live.cpp), gated by /etc/nv-gsp
 #endif

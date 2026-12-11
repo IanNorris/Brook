@@ -12,6 +12,7 @@ enum class Kind { Switch, Choice, Unsigned, Programs };
 enum class ApplyKind { Reboot, Live, Restart, Unavailable };
 enum class LiveControl {
     None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats, NvidiaAuxFrameUnlock, NvidiaGlassImportCache,
+    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes,
 };
 
 constexpr bool NvidiaAuxLiveControl(LiveControl control) {
@@ -177,6 +178,11 @@ inline constexpr Flag kFlags[] = {
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"nv-dp-trace", "Trace DisplayPort recovery and the first frame after reconnect", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
+    // 11 Dec: DPCD sink-power standby (D3) with relink on wake; nv_display_standby.h.
+    {"nv-display-standby", "Put DisplayPort monitors in standby after inactivity", Phase::Runtime, Platform::Nvidia,
+     Kind::Switch, "on", nullptr, nullptr, 0, ApplyKind::Live, LiveControl::NvidiaDisplayStandby},
+    {"display-standby-minutes", "Minutes of inactivity before monitor standby", Phase::Runtime, Platform::Nvidia,
+     Kind::Choice, "10", nullptr, "1|5|10|15|30", 0, ApplyKind::Live, LiveControl::NvidiaDisplayStandbyMinutes},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

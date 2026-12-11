@@ -163,5 +163,17 @@ int NvAuxSinkDetect(uint32_t ch);
 // is awake once dp-idle has put its sink in D3 (the user is idle). Lock-free (atomic loads of state the display code already keeps,
 // one read-only AUX status register): never takes the nv-aux lock.
 uint32_t NvDispAwakeHeads();
+// Monitor standby (nv_display_standby.h, nv_disp_live.cpp): live feature
+// state (nv-display-standby, display-standby-minutes) and the bridge verbs.
+bool NvDispStandbySupported();
+bool NvDispStandbyEnabled();
+void NvDispStandbySetEnabled(bool on);
+unsigned NvDispStandbyMinutes();
+void NvDispStandbySetMinutes(unsigned minutes);
+bool NvDispStandbyImageDefault();
+bool NvDispStandbyHandle(const char* command);
+// debug_hardware.cpp: bracket a Glass route change (blanked heads) so policy
+// transactions retry across it (begin, then end after publishing).
+void DpGlassRouteChanged(bool begin);
 inline bool NvDispAnyHeadAwake() { return NvDispAwakeHeads() != 0; }
 }

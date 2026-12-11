@@ -21,6 +21,14 @@ bool NvDispGlassBootProvisioned() { return glassProvisioned; }
 bool NvDispGlassBootEnabled() { return glassBoot; }
 bool NvDispRmBoot() { return rmDisplay; }
 NvAuxLock* NvAuxSharedLock() { return &aux; }
+bool standbyReady = true, standbyOn = true;
+unsigned standbyMinutes = 10;
+bool NvDispStandbySupported() { return standbyReady; }
+bool NvDispStandbyEnabled() { return standbyOn; }
+void NvDispStandbySetEnabled(bool on) { standbyOn = on; }
+unsigned NvDispStandbyMinutes() { return standbyMinutes; }
+void NvDispStandbySetMinutes(unsigned minutes) { standbyMinutes = minutes; }
+bool NvDispStandbyImageDefault() { return true; }
 
 namespace nvperfhold {
 enum class Mode { Off, Display, Busy };
