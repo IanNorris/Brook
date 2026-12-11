@@ -25,7 +25,7 @@ inline Plan Stage(const Slots& slots, Slot running, const GuardSlotHealth& healt
     uint64_t latest = slots.trialId;
     for (const auto& entry : health.slots)
         if (entry.generation > latest) latest = entry.generation;
-    if (latest == UINT64_MAX) return {};
+    if (latest == ~uint64_t{0}) return {};
     const Slot target = slots.confirmed == Slot::A ? Slot::B : Slot::A;
     return {Decision::Publish, {slots.confirmed, Slot::None, target, latest + 1}};
 }

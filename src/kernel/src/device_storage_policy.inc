@@ -1010,7 +1010,7 @@ uint64_t DeviceBeginGenericEspWriter(Device* esp, uint64_t inventoryEpoch)
     const auto* binding = BindingLocked(esp);
     SpinLockAcquire(&g_writeLock);
     const bool admitted = binding && GenericEspAliasLocked(anchor, inventoryEpoch) == esp &&
-        !g_espWriter.serial && g_espSerial != UINT64_MAX && !g_privateBootWrite.parent &&
+        !g_espWriter.serial && g_espSerial != ~uint64_t{0} && !g_privateBootWrite.parent &&
         !g_writes.Closed() && g_blockLeases.AllowOrdinary(reinterpret_cast<uintptr_t>(anchor.parent),
                 anchor.bytes.start, anchor.bytes.length) &&
         g_blockLeases.AllowOrdinary(reinterpret_cast<uintptr_t>(esp), 0, anchor.bytes.length) &&
@@ -1037,7 +1037,7 @@ bool DeviceOwnsGenericEspWriter(Device* esp, uint64_t writer)
 
 int DeviceWriteGenericEsp(Device* esp, uint64_t writer, uint64_t offset, const void* input, uint64_t length)
 {
-    if (!input || !length || offset % 512 || length % 512 || length > INT32_MAX) return -22;
+    if (!input || !length || offset % 512 || length % 512 || length > uint64_t{0x7fffffff}) return -22;
     DeviceGptAlias scope{};
     if (!BeginGenericEspIo(esp, writer, offset, length, scope)) return -30;
     const int result = AhciGenericDataWrite({scope.parent, scope.bytes}, scope.bytes.start + offset, input, length);
