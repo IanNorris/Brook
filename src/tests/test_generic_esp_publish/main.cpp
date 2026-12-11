@@ -288,6 +288,19 @@ void ReadbackAndSpaceChecks(const std::vector<uint8_t>& initial, const Pair& old
     assert(PublishStage(badReadback, freshB.Input(), fromA, oldA.Site(), JournalDisk, scratch).status ==
            PublishStatus::ConfigUnchanged);
     assert(GetText(ConfigPath) == previous && GetText(BackupPath) == backup);
+
+    struct LoseRoomAfterNeutral : FatBackend {
+        using FatBackend::FatBackend;
+        unsigned checks = 0;
+        bool Room(SiteFiles files, size_t kernel, size_t capsule, size_t config) {
+            return ++checks == 1 && FatBackend::Room(files, kernel, capsule, config);
+        }
+    } lost("0:", Sync, nullptr);
+    const auto priorManifest = GetText(paths[1][2]);
+    const auto result = PublishStage(lost, freshB.Input(), fromA, oldA.Site(), JournalDisk, scratch);
+    assert(result.status == PublishStatus::NoSpace && result.previousCleared);
+    assert(GetText(ConfigPath) == TextFor("confirmed=A\r\n") && GetText(paths[1][2]) == priorManifest);
+
 }
 void PolicyChecks(const std::vector<uint8_t>& initial, const Pair& oldA, const Pair& freshB) {
     Restore(initial, 0, false);
