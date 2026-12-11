@@ -940,8 +940,11 @@ class Volume:
 VECTOR_ARGON = (8192, 2, 1)   # small, for fast tests only
 
 
-def build_vectors() -> dict:
-    """Deterministic known-answer data for the BRKVOL1 hierarchy."""
+def build_vectors(fixture_out: str | None = None) -> dict:
+    """Deterministic known-answer data for the BRKVOL1 hierarchy.
+
+    fixture_out: also write the vector image and the test-only SoftTpm
+    secrets there (for the C reference implementation's ctest)."""
     import tempfile
     rng = DetRng(b"brookvol test vector seed v1")
     recovery_secret = rng.bytes(32)
@@ -978,6 +981,13 @@ def build_vectors() -> dict:
         signer = HybridSigner.generate(rng)
         manifest = b"brook update manifest example\n"
         sig = signer.sign(manifest, b"brook-update-manifest", rng)
+        if fixture_out:
+            with open(fixture_out + ".img", "wb") as fp:
+                fp.write(img)
+            with open(fixture_out + ".softtpm.json", "w") as fp:
+                json.dump({"note": "SoftTpm simulation secrets for the vector image (test only)",
+                           "machine_seed": tpm.seed.hex(), "binding_id": tpm.binding_id.hex(),
+                           "recovery_secret": recovery_secret.hex()}, fp, indent=1)
         kem_rng = DetRng(b"brookvol kem vector")
         ss, eph, ct = kem_encapsulate(escrow.public(), kem_rng)
         return {
@@ -1077,6 +1087,8 @@ def main(argv=None) -> int:
     p.add_argument("signature")
     p.add_argument("--policy", choices=["hybrid", "pq-only"], default="hybrid")
     sub.add_parser("gen-vectors")
+    p = sub.add_parser("gen-fixture", help="write the vector image for the C ctest")
+    p.add_argument("out_prefix")
     args = ap.parse_args(argv)
 
     if args.cmd == "create":
@@ -1149,6 +1161,9 @@ def main(argv=None) -> int:
                            args.policy)
         print("OK" if ok else "BAD")
         return 0 if ok else 1
+    if args.cmd == "gen-fixture":
+        build_vectors(args.out_prefix)
+        return 0
     if args.cmd == "gen-vectors":
         print(json.dumps(build_vectors(), indent=1))
         return 0

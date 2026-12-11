@@ -1,0 +1,9 @@
+BearSSL 0.6 constant-time AES (aes_ct64) and GHASH (ghash_ctmul64)
+Source: https://bearssl.org/bearssl-0.6.tar.gz
+        nix store /nix/store/xjc3vp4585ry3wqrhv47dw3s8bvyflb2-bearssl-0.6.tar.gz
+Files aes_ct64.c, aes_ct64_enc.c, aes_ct64_dec.c, ghash_ctmul64.c are
+unmodified. inner.h is a Brook-written minimal shim (byte codecs and the
+prototypes these files use). Licence: MIT (LICENSE.txt).
+Used by src/shared/crypt (BRKVOL1 AES-256-GCM key wraps and AES-256-XTS).
+No AES-NI here: the portable bitsliced path is constant time but slow
+(phase 2 replaces the bulk XTS path with vendored OpenSSL aesni-x86_64).

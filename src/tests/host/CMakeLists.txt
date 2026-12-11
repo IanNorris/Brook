@@ -1479,6 +1479,26 @@ target_compile_options(test_acpi_tables PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/s
 add_host_test(test_tpm_wire)
 target_compile_options(test_tpm_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 
+# BRKVOL1 encrypted volumes and the TPM 2.0 seal library (claude/tpm-encryption-11dec).
+set(BROOK_CRYPT_SOURCES
+    "${BROOK_ROOT}/src/shared/crypt/crypt_prims.c"
+    "${BROOK_ROOT}/src/shared/crypt/brkvol.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_enc.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+add_library(brook_crypt_host STATIC ${BROOK_CRYPT_SOURCES})
+target_compile_options(brook_crypt_host PRIVATE -Wall -Wextra -Werror -O2)
+add_host_test(test_brkvol)
+target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
+target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")
+add_executable(brkvolctl "${BROOK_ROOT}/tools/brookvol/brkvolctl.cpp")
+target_link_libraries(brkvolctl PRIVATE brook_crypt_host)
+target_compile_options(brkvolctl PRIVATE -Wall -Wextra -Werror -O2)
+add_test(NAME test_brkvolctl COMMAND bash "${BROOK_ROOT}/tools/brookvol/test_brkvolctl.sh" $<TARGET_FILE:brkvolctl>)
+
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
