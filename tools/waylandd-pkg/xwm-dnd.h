@@ -14,6 +14,8 @@ static void xwm_dnd_initialize(struct xwm *wm) {
 #undef XDND_ATOM
     const xcb_query_extension_reply_t *ext=xcb_get_extension_data(wm->xcb,&xcb_test_id);
     d->xtest=ext && ext->present;
+    if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source monitor xtest=%u xfixes=%u\n",
+                           d->xtest,wm->clip.xfixes_event);
     if (d->xtest)
         xcb_xfixes_select_selection_input(wm->xcb,wm->clip.window,d->selection,
             XCB_XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER |
@@ -124,6 +126,7 @@ static void xwm_dnd_in_clear(struct xwm *wm,int notify,int accepted) {
 static void xwm_dnd_in_owner(struct xwm *wm,xcb_window_t owner) {
     struct xwm_dnd *d=&wm->dnd;
     xwm_dnd_in_clear(wm,1,0);
+    if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source selection owner=0x%x\n",owner);
     if (!owner || owner==d->transfer.window || d->next_incoming==UINT64_MAX) return;
     d->incoming.generation=++d->next_incoming;
     d->incoming.owner=owner;
@@ -136,6 +139,8 @@ static void xwm_dnd_in_claim(struct xwm *wm,uint32_t candidate) {
     const struct window *origin=find(wm,candidate);
     if (in->armed || !origin || !(origin->state.flags&BXWM_MAPPED) ||
         ((candidate^in->owner)&~wm->client_mask)) {
+        if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source claim refused owner=0x%x origin=0x%x\n",
+                               in->owner,candidate);
         (void)xwm_dnd_in_send(wm,XDND_IN_READY,0,0);
         return;
     }
@@ -143,7 +148,11 @@ static void xwm_dnd_in_claim(struct xwm *wm,uint32_t candidate) {
         xcb_get_selection_owner(wm->xcb,d->selection),NULL);
     const int matches=owner && owner->owner==in->owner;
     free(owner);
-    if (!matches) { (void)xwm_dnd_in_send(wm,XDND_IN_READY,0,0);return; }
+    if (!matches) {
+        if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source claim became stale owner=0x%x\n",in->owner);
+        (void)xwm_dnd_in_send(wm,XDND_IN_READY,0,0);
+        return;
+    }
 
     in->proxy=xcb_generate_id(wm->xcb);
     const uint32_t values[]={1,XCB_EVENT_MASK_PROPERTY_CHANGE};
@@ -154,6 +163,8 @@ static void xwm_dnd_in_claim(struct xwm *wm,uint32_t candidate) {
     in->transfer=(struct xclip){.fd=-1,.window=in->proxy,.clipboard=d->selection,.expected_owner=in->owner,
          .incr=wm->clip.incr,.data_property=d->incoming_property};
     in->armed=1;in->deadline=xclip_now_ms()+60000;
+    if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source proxy ready owner=0x%x origin=0x%x proxy=0x%x\n",
+                           in->owner,candidate,in->proxy);
     (void)xwm_dnd_in_send(wm,XDND_IN_READY,0,1);
 }
 static void xwm_dnd_in_route(struct xwm *wm,const struct xdnd_packet *packet) {
@@ -167,7 +178,11 @@ static void xwm_dnd_in_route(struct xwm *wm,const struct xdnd_packet *packet) {
         const uint32_t configuration[]={x,y,XCB_STACK_MODE_ABOVE};
         xcb_configure_window(wm->xcb,in->proxy,XCB_CONFIG_WINDOW_X|XCB_CONFIG_WINDOW_Y|
             XCB_CONFIG_WINDOW_STACK_MODE,configuration);
-        if (!in->visible) xcb_map_window(wm->xcb,in->proxy);
+        if (!in->visible) {
+            xcb_map_window(wm->xcb,in->proxy);
+            if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source proxy shown xid=0x%x at=%d,%d\n",
+                                   in->proxy,x,y);
+        }
         in->visible=1;
     } else if (in->visible) {
         xcb_unmap_window(wm->xcb,in->proxy);
@@ -210,6 +225,7 @@ static void xwm_dnd_in_drop(struct xwm *wm) {
     if (!in->drop_pending || !in->released || in->drop_sent) return;
     if (!in->accept || !in->wants_copy || !in->visible) { xwm_dnd_in_clear(wm,1,0);return; }
     in->drop_sent=1;
+    if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source drop forwarded source=0x%x\n",in->source);
     in->deadline=xclip_now_ms()+XCLIP_DEADLINE_MS;
     (void)xwm_dnd_in_send(wm,XDND_IN_DROP,0,0);
 }
@@ -276,6 +292,8 @@ static int xwm_dnd_in_event(struct xwm *wm,xcb_generic_event_t *generic) {
         if (version<3) return 1;
         in->source=source;in->version=version>5?5:version;
         xwm_dnd_in_types(wm,e);
+        if (wm->trace) fprintf(stderr,"[brook-xwm] dnd X source proxy enter source=0x%x formats=0x%x\n",
+                               source,in->formats);
     } else if (source==in->source && e->type==d->position) {
         in->wants_copy=e->data.data32[4]==d->copy;
         xwm_dnd_in_response(wm,d->status,in->accept && in->wants_copy);
@@ -283,6 +301,9 @@ static int xwm_dnd_in_event(struct xwm *wm,xcb_generic_event_t *generic) {
         in->source=0;in->accept=0;
     } else if (source==in->source && e->type==d->drop) {
         in->drop_pending=1;
+        if (wm->trace) fprintf(stderr,
+            "[brook-xwm] dnd X source proxy drop source=0x%x released=%u accept=%u copy=%u visible=%u\n",
+            source,in->released,in->accept,in->wants_copy,in->visible);
         xwm_dnd_in_drop(wm);
     }
     return 1;

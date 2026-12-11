@@ -296,7 +296,11 @@ static void dnd_in_message(const struct xdnd_packet *packet)
         if (g_dnd.source) return;
         struct brook_seat_client *seat=dnd_in_origin(0,0);
         struct brook_surface *root=seat?find_surface_by_wm_id(seat->drag_press_window):NULL;
-        if (!root || !xwayland_surface_ready(root)) return;
+        if (!root || !xwayland_surface_ready(root)) {
+            if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source refused owner=0x%x no X press origin\n",
+                                       packet->window);
+            return;
+        }
         if (xdnd_claim(g_clip.xwm_fd,packet->generation,packet->window,root->xwindow->state.window)) {
             g_dnd_in_claim.generation=packet->generation;g_dnd_in_claim.owner=packet->window;
             g_dnd_in_claim.window=seat->drag_press_window;g_dnd_in_claim.token=seat->drag_press_token;
@@ -310,6 +314,8 @@ static void dnd_in_message(const struct xdnd_packet *packet)
         if (!packet->accepted) return;
         if (g_dnd.source || !seat || !wm_drag_route(seat->drag_press_window,BROOK_WM_DRAG_BEGIN,
                                                     seat->drag_press_token,NULL)) {
+            if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source refused owner=0x%x route BEGIN\n",
+                                       packet->window);
             (void)xdnd_send(g_clip.xwm_fd,XDND_IN_FINISH,packet->generation,packet->window,0,0,0,0,-1);
             return;
         }
@@ -318,6 +324,8 @@ static void dnd_in_message(const struct xdnd_packet *packet)
         g_dnd.origin=seat->drag_press_surface;g_dnd.seat=seat->seat;
         g_dnd.route_window=seat->drag_press_window;g_dnd.route_token=seat->drag_press_token;
         g_dnd.in_generation=packet->generation;g_dnd.in_owner=packet->window;
+        if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source accepted wm=%u owner=0x%x\n",
+                                   g_dnd.route_window,packet->window);
         g_dnd.last_ms=g_now_ms();
         seat->drag_press_serial=0;seat->drag_press_token=0;seat->drag_press_surface=NULL;
         dnd_pump_route(g_dnd.last_ms);
