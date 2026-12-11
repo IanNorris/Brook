@@ -1200,10 +1200,15 @@ target_compile_options(test_fat_drive PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK
 target_link_options(test_fat_drive PRIVATE -Wl,--gc-sections)
 add_executable(test_generic_esp_publish
     "${BROOK_ROOT}/src/tests/test_generic_esp_publish/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/generic_esp_publication.cpp"
+    "${BROOK_ROOT}/src/third_party/lz4/lz4.c"
     "${FATFS_OBJECT_HOST_DIR}/ff.c" "${FATFS_OBJECT_HOST_DIR}/ffunicode.c")
 target_include_directories(test_generic_esp_publish PRIVATE "${FATFS_OBJECT_HOST_DIR}"
-    "${BROOK_ROOT}/src/third_party/monocypher")
+    "${BROOK_ROOT}/src/third_party/monocypher" "${BROOK_ROOT}/src/third_party/lz4")
+target_compile_definitions(test_generic_esp_publish PRIVATE BROOK_GENERIC_INSTALL=1
+    BROOK_GENERIC_UPDATE_PUBLIC_KEY="2a00000000000000000000000000000000000000000000000000000000000000")
 target_compile_options(test_generic_esp_publish PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km"
     "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>")
 add_test(NAME test_generic_esp_publish COMMAND python3
     "${BROOK_ROOT}/src/tests/test_generic_esp_publish/run.py" "$<TARGET_FILE:test_generic_esp_publish>")

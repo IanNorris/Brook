@@ -1,12 +1,17 @@
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string_view>
 #include <vector>
 #include "generic_esp_fat.h"
+#include "generic_esp_publication.h"
+#include "fatfs_vfs.h"
+#include "memory/virtual_memory.h"
 #include "diskio.h"
+#include "lz4.h"
 
 using namespace brook;
 using namespace brook::install_boot;
@@ -28,9 +33,15 @@ constexpr const char* paths[][3] = {
 };
 constexpr uint8_t FixturePublic[32]{42};
 const Digest JournalDisk{{1}};
+Digest journalDisk = JournalDisk;
 std::vector<uint8_t> live, durable;
 bool writeThrough = false, cut = false;
 unsigned steps = 0, cutAt = 0;
+BootInstallStorage testEsp{};
+unsigned coordinatorMounts = 0;
+bool coordinatorLocked = false;
+uint8_t runningLabel = 0;
+uint8_t* changeSourceAtMount = nullptr;
 
 bool BeginMutation() {
     if (cut) return false;
@@ -113,7 +124,7 @@ void PutJournal(const BootGuardSlot& key) {
         }
         bool flush() { return true; }
     } journal;
-    assert(GuardSlotWrite(journal, JournalDisk.bytes, health));
+    assert(GuardSlotWrite(journal, journalDisk.bytes, health));
     Put(JournalPath, journal.raw, sizeof(journal.raw));
 }
 std::string TextFor(std::string_view rows) { return std::string(Prefix) + std::string(rows) + Suffix; }
@@ -334,7 +345,138 @@ void PolicyChecks(const std::vector<uint8_t>& initial, const Pair& oldA, const P
            PublishStatus::RecoverConfig);
     assert(GetText(BackupPath) == saved && GetText(NewPath) == prepared && steps == before);
 }
+void CoordinatorChecks(const std::vector<uint8_t>& initial, const Pair& freshB) {
+    Restore(initial, 0, false);
+    auto kernel = freshB.kernel;
+    std::array<uint8_t, 512> raw{};
+    raw[510] = 0x55;
+    raw[511] = 0xaa;
+    std::array<uint8_t, BROOK_BOOT_COMPRESSED_PREFIX_BYTES + 1024> capsule{};
+    auto* body = capsule.data() + BROOK_BOOT_COMPRESSED_PREFIX_BYTES;
+    const int compressed = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
+                                                reinterpret_cast<char*>(body), raw.size(), 1024);
+    assert(compressed > 0);
+    const size_t capsuleBytes = BROOK_BOOT_COMPRESSED_PREFIX_BYTES + compressed;
+    std::memcpy(capsule.data(), BROOK_BOOT_COMPRESSED_MAGIC, BROOK_BOOT_COMPRESSED_MAGIC_BYTES);
+    BrookUpdatePut32(capsule.data() + 8, 2);
+    BrookUpdatePut32(capsule.data() + 12, 1);
+    BrookUpdatePut64(capsule.data() + 16, raw.size());
+    BrookUpdatePut64(capsule.data() + 24, compressed);
+    BrookUpdateHash(body, compressed, capsule.data() + 32);
+    capsule[64] = 0x71;
+    auto manifest = freshB.record;
+    BrookUpdatePut64(manifest.data() + 24, capsuleBytes);
+    BrookUpdateHash(capsule.data(), capsuleBytes, manifest.data() + 64);
+    const StagePayload input{{kernel.data(), kernel.size()}, {capsule.data(), capsuleBytes},
+                             {manifest.data(), manifest.size()}};
+    assert(StageGenericEsp(0, input).publication.status == PublishStatus::Refused);
+    assert(coordinatorMounts == 0 && initial == durable);
+    testEsp.version = BootInstallStorageVersion;
+    testEsp.size = sizeof(testEsp);
+    testEsp.flags = BootInstallStorageSata;
+    testEsp.espStartLba = 2048;
+    testEsp.espSectors = live.size() / 512;
+    testEsp.espPartUuid[0] = 1;
+    testEsp.espBlockSize = 512;
+    testEsp.espPartitionNumber = 1;
+    assert(GenericTrialEspDigest(testEsp, journalDisk.bytes));
+    runningLabel = 1;
+    capsule[64] ^= 1;
+    BrookUpdateHash(capsule.data(), capsuleBytes, manifest.data() + 64);
+    assert(StageGenericEsp(0, input).publication.status == PublishStatus::Refused);
+    assert(coordinatorMounts == 0 && initial == durable);
+    capsule[64] ^= 1;
+    BrookUpdateHash(capsule.data(), capsuleBytes, manifest.data() + 64);
+    {
+        Mounted mount;
+        auto bad = manifest;
+        bad[PairHeaderBytes] ^= 1;
+        Put(paths[1][2], bad.data(), bad.size());
+    }
+    const auto badSite = durable;
+    const auto ambiguous = StageGenericEsp(0, input);
+    assert(ambiguous.publication.status == PublishStatus::Refused &&
+           ambiguous.slotA == RunningPairMatch::MatchedProjection &&
+           ambiguous.slotB == RunningPairMatch::BadManifest && badSite == durable);
+    Restore(initial, 0, false);
+    changeSourceAtMount = &kernel.back();
+    const auto stage = StageGenericEsp(0, input);
+    changeSourceAtMount = nullptr;
+    assert(stage.publication.status == PublishStatus::Published && stage.publication.slot == Slot::B);
+    assert(kernel.back() != freshB.kernel.back());
+    BootGuardSlot consumed{};
+    consumed.generation = stage.publication.trialId;
+    consumed.slot = 1;
+    BrookUpdateHash(manifest.data(), manifest.size(), consumed.selectorDigest);
+    {
+        Mounted mount;
+        const auto installed = GetText(paths[1][0]);
+        assert(installed.size() == freshB.kernel.size() &&
+               std::memcmp(installed.data(), freshB.kernel.data(), installed.size()) == 0);
+        PutJournal(consumed);
+    }
+    runningLabel = freshB.kernel.back();
+    assert(ConfirmGenericEsp(0, consumed).publication.status == PublishStatus::Published);
+    assert(ConfirmGenericEsp(0, consumed).publication.status == PublishStatus::AlreadyConfirmed);
+    {
+        Mounted mount;
+        assert(GetText(ConfigPath) == TextFor("confirmed=B\r\nprevious=A\r\n"));
+    }
+    std::puts("GENERIC_ESP_COORDINATOR_PASS");
+}
 } // namespace
+
+namespace brook {
+bool BootTimingHandoffInstallStorage(BootInstallStorage* out) {
+    if (!testEsp.version) return false;
+    *out = testEsp;
+    return true;
+}
+uint64_t DeviceGenericInventoryEpoch() { return 42; }
+Device* DeviceGenericEspAlias(uint64_t epoch) {
+    return epoch == 42 ? reinterpret_cast<Device*>(&testEsp) : nullptr;
+}
+int FatFsFlushDrive(uint8_t drive) { return drive == 0 && Sync(nullptr) ? 0 : -1; }
+int FatFsGenericEspTransaction(uint8_t drive, Device* esp, uint64_t epoch, GenericEspFatOperation operation,
+                               void* context) {
+    assert(drive == 0 && esp == DeviceGenericEspAlias(epoch) && !coordinatorLocked);
+    coordinatorLocked = true;
+    ++coordinatorMounts;
+    if (changeSourceAtMount) *changeSourceAtMount ^= 1;
+    int result;
+    {
+        Mounted mounted;
+        result = operation("0:", context);
+        if (result == 0) result = FatFsFlushDrive(drive);
+    }
+    coordinatorLocked = false;
+    return result;
+}
+VirtualAddress VmmAllocPages(uint64_t pages, uint64_t, MemTag, uint16_t) {
+    assert(!coordinatorLocked);
+    return VirtualAddress(reinterpret_cast<uintptr_t>(std::malloc(pages * 4096)));
+}
+void VmmFreePages(VirtualAddress address, uint64_t) {
+    assert(!coordinatorLocked);
+    std::free(reinterpret_cast<void*>(address.raw()));
+}
+namespace install_boot {
+RunningPairVerdict VerifyGenericRunningPair(const RunningPairFile& file, const uint8_t (&key)[32],
+                                           const uint8_t (&expected)[32], uint8_t*, size_t) {
+    assert(coordinatorLocked);
+    VerifiedPair pair{};
+    if (VerifiedPair::Read(file.manifest.data, file.manifest.size, file.slot, key, pair) != ManifestError::None)
+        return {RunningPairMatch::BadManifest};
+    if (pair.Verify(file.kernel.data, file.kernel.size, file.initrd.data, file.initrd.size) != PayloadError::None)
+        return {RunningPairMatch::BadPayload};
+    RunningPairVerdict result{file.kernel.data[file.kernel.size - 1] == runningLabel ?
+        RunningPairMatch::MatchedProjection : RunningPairMatch::DifferentImage};
+    if (result.match == RunningPairMatch::MatchedProjection)
+        std::memcpy(result.manifestId, expected, sizeof(result.manifestId));
+    return result;
+}
+}
+}
 
 // Only the test fixture authenticates by marker. No signing material is used.
 extern "C" int crypto_ed25519_check_strict(const uint8_t signature[64], const uint8_t key[32],
@@ -402,6 +544,7 @@ int main(int argc, char** argv) {
     const auto confirmPoints = ConfirmChecks(simple, a, freshB);
     PolicyChecks(simple, a, freshB);
     ReadbackAndSpaceChecks(withPrevious, a, freshB);
+    CoordinatorChecks(simple, freshB);
     std::printf("GENERIC_ESP_PUBLISH_PASS ordinary_cuts=%u previous_cuts=%u confirm_cuts=%u\n",
                 simplePoints, previousPoints, confirmPoints);
 }
