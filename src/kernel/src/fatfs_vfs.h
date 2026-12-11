@@ -19,6 +19,8 @@ using GenericEspFatOperation = int (*)(const char* privateDrive, void* context);
 // callback closes its handles before returning and must not call the VFS.
 int FatFsGenericEspTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
                                GenericEspFatOperation, void* context);
+int FatFsGenericEspReadTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                                   GenericEspFatOperation, void* context);
 #endif
 namespace features { struct Journal; struct TrialState; struct Config; enum class Origin; }
 // Fixed feature-journal commit on an unpublished boot ESP binding. Caller

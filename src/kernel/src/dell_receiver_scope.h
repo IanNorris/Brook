@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../shared/brook_dell_update_protocol.h"
 #include "update/bridge_v3.h"
 #include "update/payload.h"
 
@@ -61,7 +62,7 @@ struct DellReceiverPin {
 
 struct DellReceiverLease {
     enum class Phase : uint8_t { Empty, Prepared, Claimed, Challenged, Verifying, Proved, Consumed };
-    static constexpr uint64_t LifetimeMs = 5 * 60 * 1000;
+    static constexpr uint64_t LifetimeMs = BROOK_DELL_UPDATE_TRANSFER_MS;
 
     DellReceiverProcess owner{};
     uint64_t generation = 0, beginMs = 0;

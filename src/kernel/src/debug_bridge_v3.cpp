@@ -12,7 +12,11 @@
 #include "debug_bridge_v3_policy.h"
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
 #include "../../shared/brook_debug_pairing_receiver.h"
-#include "dell_receiver_scope.h"
+#include "dell_update_command.h"
+#include "debug_jobs.h"
+#include "generic_esp_publication.h"
+#include "memory/virtual_memory.h"
+#include "syscall_internal.h"
 #include "exec_image.h"
 #include "shutdown.h"
 #include "vfs.h"
@@ -588,10 +592,79 @@ bool OpenDellReceiver(const DellReceiverTarget& target, ExecutableImage& image, 
     return true;
 }
 
+int64_t DellUpdateStage(const Process& proc, uint64_t user)
+{
+    using namespace install_boot;
+    using namespace esp_update;
+    static_assert(BROOK_DELL_UPDATE_KERNEL_MAX == PairKernelMax);
+    static_assert(BROOK_DELL_UPDATE_CAPSULE_MAX == PairInitrdMax);
+    static_assert(BROOK_DELL_UPDATE_MANIFEST_BYTES == PairManifestBytes);
+    BrookDellUpdateStage request{};
+    if (!CopyFromUser(&request, user, sizeof(request))) return -14;
+    const auto& manifest = request.manifest;
+    if (request.outcome || request.slot || request.trial_id || request.publisher_status ||
+        Nonzero(request.reserved, sizeof(request.reserved)) || !request.kernel || !request.capsule ||
+        !ValidateGenericEspManifest({manifest.pair, sizeof(manifest.pair)}, manifest.kernel_bytes,
+                                    manifest.capsule_bytes)) return -22;
+    const uint64_t pages = (manifest.kernel_bytes + manifest.capsule_bytes + 4095) / 4096;
+    const auto memory = VmmAllocPages(pages, VMM_WRITABLE | VMM_NO_EXEC);
+    if (!memory) return -12;
+    auto* kernel = reinterpret_cast<uint8_t*>(memory.raw());
+    auto* capsule = kernel + manifest.kernel_bytes;
+    auto copy = [&](uint8_t* destination, uint64_t source, size_t bytes) {
+        if (source > ~uint64_t{0} - bytes) return false;
+        for (size_t offset = 0; offset < bytes;) {
+            const size_t chunk = bytes - offset < 65536 ? bytes - offset : 65536;
+            if (HasPendingSignals() || !DebugBridgeV3HoldsUpdateLease(proc) ||
+                !CopyFromUser(destination + offset, source + offset, chunk)) return false;
+            offset += chunk;
+        }
+        return true;
+    };
+    if (!copy(kernel, request.kernel, manifest.kernel_bytes) ||
+        !copy(capsule, request.capsule, manifest.capsule_bytes)) {
+        VmmFreePages(memory, pages);
+        return -13;
+    }
+    const PublicationAdmission admission{
+        [](void* owner) { return !HasPendingSignals() && DebugBridgeV3HoldsUpdateLease(*static_cast<const Process*>(owner)); },
+        [](void* owner) { return !HasPendingSignals() && DebugBridgeV3ConsumeDellUpdateLease(*static_cast<const Process*>(owner)); },
+        const_cast<Process*>(&proc),
+    };
+    const auto result = StageGenericEsp(GenericEspFreeDrive(),
+        {{kernel, manifest.kernel_bytes}, {capsule, manifest.capsule_bytes}, {manifest.pair, sizeof(manifest.pair)}},
+        admission).publication;
+    VmmFreePages(memory, pages);
+    request.publisher_status = static_cast<uint8_t>(result.status);
+    request.slot = result.slot == Slot::A ? 'A' : result.slot == Slot::B ? 'B' : 0;
+    request.trial_id = result.trialId;
+    request.outcome = result.status == PublishStatus::Published ? BROOK_DELL_UPDATE_UPDATED :
+        result.status == PublishStatus::ConfigUncertain || result.status == PublishStatus::RecoverConfig ||
+        result.status == PublishStatus::ConfigUnchanged || result.status == PublishStatus::SlotFailed ||
+        result.previousCleared ? BROOK_DELL_UPDATE_NEEDS_INSPECTION : BROOK_DELL_UPDATE_REFUSED;
+    DebugJobDellUpdateResult(proc, request.outcome, request.slot, request.trial_id, request.publisher_status);
+    return CopyToUser(user, &request, sizeof(request)) ? 0 : -14;
+}
+
 int64_t DellReceiverSyscall(const Process& proc, uint64_t operation, uint64_t value,
                             uint64_t user, uint64_t size)
 {
     using Phase = DellReceiverLease::Phase;
+    if (operation == BROOK_PAIR_RECEIVER_DELL_MANIFEST || operation == BROOK_PAIR_RECEIVER_DELL_STAGE) {
+        {
+            PolicyLock lock;
+            const auto* record = FindDellReceiver(proc);
+            if (!DellCurrent(record, proc) || value != record->lease.generation ||
+                !record->lease.HoldsUpdate()) return -13;
+        }
+        if (operation == BROOK_PAIR_RECEIVER_DELL_STAGE)
+            return size == sizeof(BrookDellUpdateStage) ? DellUpdateStage(proc, user) : -22;
+        BrookDellUpdateManifest manifest{};
+        if (size != sizeof(manifest)) return -22;
+        if (!CopyFromUser(&manifest, user, sizeof(manifest))) return -14;
+        return install_boot::esp_update::ValidateGenericEspManifest({manifest.pair, sizeof(manifest.pair)},
+            manifest.kernel_bytes, manifest.capsule_bytes) ? 0 : -13;
+    }
     if (operation == BROOK_PAIR_RECEIVER_CLAIM && size == sizeof(BrookPairedReceiverLease)) {
         BrookPairedReceiverLease reply{};
         {
@@ -680,8 +753,14 @@ void DebugBridgeV3CaptureDellReceivers()
         const bool opened = OpenDellReceiver(target, image, pin);
         FreeExecutableImage(&image);
         if (!opened) continue;
-        PolicyLock lock;
-        if (!dellPins[target.pin].size) dellPins[target.pin] = pin;
+        {
+            PolicyLock lock;
+            if (dellPins[target.pin].size) continue;
+            dellPins[target.pin] = pin;
+        }
+        char digest[65];
+        EncodeHex(digest, pin.sha, sizeof(pin.sha));
+        KPrintf("dell-update: measured helper %s bytes=%lu sha256=%s\n", target.path, pin.size, digest);
     }
 }
 
@@ -994,6 +1073,94 @@ void DebugTcpSpawn()
 }
 #endif
 
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+namespace {
+
+bool DellAdmissionCurrent(void* opaque)
+{
+    const auto& admission = *static_cast<const DellReceiverCommandAdmission*>(opaque);
+    if (!admission.BoundTo(bootId)) return false;
+    PolicyLock lock;
+    return admission.generation == commandGeneration && MeasuredDellOperator(admission.operatorId);
+}
+
+const char* DellSlotName(install_boot::Slot slot, const char* unknown = "none")
+{
+    using install_boot::Slot;
+    return slot == Slot::A ? "A" : slot == Slot::B ? "B" : unknown;
+}
+
+bool ReplyDellCommand(Session& session, const char* raw, uint32_t length,
+                      const BrookBridgeV3ClientHello& authenticated, const CommandGrant& grant)
+{
+    using namespace install_boot;
+    using namespace esp_update;
+    char epoch[33];
+    EncodeHex(epoch, bootId, sizeof(bootId));
+    const auto request = ParseDellUpdateCommand(raw, length, authenticated.operation, epoch);
+    if (request.command == DellUpdateCommand::Other) return false;
+    DellReceiverCommandAdmission admission{grant.generation, authenticated.operation, {}, {}};
+    memcpy(admission.boot, authenticated.boot_id, sizeof(admission.boot));
+    memcpy(admission.operatorId, authenticated.operator_id, sizeof(admission.operatorId));
+    const auto reply = [&](const char* text) { session.Append(text, static_cast<uint32_t>(strlen(text))); };
+    const auto marker = [&](const char* text) {
+        reply(text);
+        session.Append(raw + 1, request.tokenBytes);
+        reply("\n");
+    };
+    const auto number = [&](uint64_t value) {
+        char text[20];
+        unsigned pos = sizeof(text);
+        do { text[--pos] = char('0' + value % 10); value /= 10; } while (value);
+        session.Append(text + pos, sizeof(text) - pos);
+    };
+    const auto digest = [&](const uint8_t (&sha)[32]) {
+        char text[65]{};
+        if (GuardSlotHasDigest(sha)) EncodeHex(text, sha, sizeof(sha));
+        reply(text);
+    };
+    marker("BRIDGE_BEGIN ");
+    if (request.command == DellUpdateCommand::Refuse || !DellAdmissionCurrent(&admission) ||
+        (request.operation == DellReceiverOperation::Update && !GenericEspPublicationConfigured())) {
+        reply("{\"state\":\"refused\"}\n");
+    } else if (request.command == DellUpdateCommand::Start) {
+        if (DebugChannelSetReplyWriter(WriteEncryptedReply, &session, true)) {
+            DebugJobStartDellReceiver(request.job, request.operation, admission, request.transaction, request.bulkId);
+            DebugChannelClearReplyWriter();
+        } else reply("{\"state\":\"refused\"}\n");
+    } else if (request.command == DellUpdateCommand::Status) {
+        const auto status = ReadGenericEspStatus(GenericEspFreeDrive());
+        reply("{\"state\":\"status\",\"config_readable\":"); number(status.readable);
+        reply(",\"running\":\""); reply(DellSlotName(status.running, "unknown"));
+        reply("\",\"confirmed\":\""); reply(DellSlotName(status.slots.confirmed));
+        reply("\",\"previous\":\""); reply(DellSlotName(status.slots.previous));
+        reply("\",\"trial\":\""); reply(DellSlotName(status.slots.trial));
+        reply("\",\"trial_id\":"); number(status.slots.trialId);
+        reply(",\"slot_a\":\""); reply(GuardSlotHasDigest(status.slotAManifest) ? "valid" : "unknown");
+        reply("\",\"slot_b\":\""); reply(GuardSlotHasDigest(status.slotBManifest) ? "valid" : "unknown");
+        reply("\",\"slot_a_manifest\":\""); digest(status.slotAManifest);
+        reply("\",\"slot_b_manifest\":\""); digest(status.slotBManifest);
+        reply("\"}\n");
+    } else {
+        const auto result = ConfirmGenericEsp(GenericEspFreeDrive(), request.confirm,
+            {DellAdmissionCurrent, DellAdmissionCurrent, &admission}).publication;
+        const char* outcome = result.status == PublishStatus::Published ? "confirmed" :
+            result.status == PublishStatus::AlreadyConfirmed ? "already_confirmed" :
+            result.status == PublishStatus::ConfigUncertain || result.status == PublishStatus::RecoverConfig
+            ? "needs_inspection" : "refused";
+        reply("{\"state\":\""); reply(outcome);
+        reply("\",\"slot\":\""); reply(DellSlotName(result.slot));
+        reply("\",\"trial_id\":"); number(result.trialId);
+        reply("}\n");
+    }
+    marker("BRIDGE_END ");
+    if (session.Flush()) session.Send(BrookBridgeV3End, 0, session.replyDeadline);
+    return true;
+}
+
+} // namespace
+#endif
+
 void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline)
 {
 #if defined(BROOK_GENERIC_INSTALL)
@@ -1032,6 +1199,12 @@ void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t h
         EncodeHex(epoch, bootId, sizeof(bootId));
         const auto logRequest = DebugBridgeV3RecoveryLogRequest(command, length, request.operation, epoch);
         if (logRequest.op != RecoveryLogOp::Deny) ReplyRecoveryLog(session, logRequest, command + 1, epoch);
+        return;
+    }
+#endif
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    if (ReplyDellCommand(session, command, length, request, grant)) {
+        crypto_wipe(command, sizeof(command));
         return;
     }
 #endif

@@ -11,9 +11,28 @@ struct TrustedPublication {
     RunningPairMatch slotB = RunningPairMatch::Unavailable;
 };
 
-// Trusted synchronous kernel operations. Stage copies these kernel-resident
-// buffers before taking the filesystem lock. There is no userspace entry.
-TrustedPublication StageGenericEsp(uint8_t drive, StagePayload);
-TrustedPublication ConfirmGenericEsp(uint8_t drive, const BootGuardSlot&);
+struct PublicationAdmission {
+    bool (*current)(void*);
+    bool (*start)(void*);
+    void* context;
+};
+
+struct TrustedEspStatus {
+    bool readable = false;
+    Slots slots{};
+    Slot running = Slot::None;
+    uint8_t slotAManifest[32]{}, slotBManifest[32]{};
+    RunningPairMatch slotA = RunningPairMatch::Unavailable;
+    RunningPairMatch slotB = RunningPairMatch::Unavailable;
+};
+
+bool GenericEspPublicationConfigured();
+bool ValidateGenericEspManifest(Buffer, uint64_t kernelBytes, uint64_t capsuleBytes);
+uint8_t GenericEspFreeDrive();
+TrustedEspStatus ReadGenericEspStatus(uint8_t drive);
+// Input stays resident through signature checking. Revalidate the policy just
+// before opening the private writer, then consume admission before publication.
+TrustedPublication StageGenericEsp(uint8_t drive, StagePayload, PublicationAdmission);
+TrustedPublication ConfirmGenericEsp(uint8_t drive, const BootGuardSlot&, PublicationAdmission);
 
 } // namespace brook::install_boot::esp_update

@@ -1,4 +1,8 @@
 #include "debug_jobs.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "debug_bridge_v3.h"
+#include "dell_receiver_scope.h"
+#endif
 #include "apic.h"
 #include "debug_epoch.h"
 #include "debug_job_wire.h"
@@ -36,6 +40,15 @@ struct Job {
     uint32_t tasks,groupTasks;
     Output output[2];
     const char* error;
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    bool dellReceiver;
+    DellReceiverOperation dellOperation;
+    DellReceiverCommandAdmission dellAdmission;
+    uint8_t dellTransaction[16], dellBulk[16];
+    bool dellResultReady;
+    uint8_t dellOutcome, dellResultSlot, dellPublisherStatus;
+    uint64_t dellTrialId;
+#endif
 };
 Job jobs[MaxJobs]{};
 KMutex lock{};bool launchInhibited=false;
@@ -80,6 +93,15 @@ void Status(const Job& job) {
         Field("task_limit",budget.limit);Field("reserved_tasks",budget.reserved);
         Field("peak_reserved_tasks",budget.peak);Field("denied_births",budget.denied);
     }
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    if (job.dellResultReady) {
+        Send(",\"dell_update_result\":{\"outcome\":"); Number(job.dellOutcome);
+        Field("slot_ascii", job.dellResultSlot);
+        Field("trial_id", job.dellTrialId);
+        Field("publisher_status", job.dellPublisherStatus);
+        Send("}");
+    }
+#endif
     if (job.error) {Send(",\"error\":\"");Send(job.error);Send("\"");}
     Send("}\n");
 }
@@ -159,7 +181,11 @@ void Drain(Output& output,PipeBuffer* pipe) {
 void Worker(void* argument) {
     auto& job=*static_cast<Job*>(argument);
     DebugJobRequest request{};
-    if (!DebugJobDecode(job.request,job.size,&request)) {
+    if (
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+        !job.dellReceiver &&
+#endif
+        !DebugJobDecode(job.request,job.size,&request)) {
         Fail(job,"Invalid structured request");return;
     }
     auto* out=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
@@ -173,8 +199,15 @@ void Worker(void* argument) {
     fds[1].type=fds[2].type=FdType::Pipe;
     fds[1].flags=fds[2].flags=1; // ProcessCreate opens fd 1/2 O_WRONLY
     fds[1].handle=out;fds[2].handle=err;
-    auto* child=ShellCreateDebugJob(request.argc,request.argv,request.cwd,
-                                  request.envc,request.env,request.uid,fds,job.tag);
+    Process* child = nullptr;
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    if (job.dellReceiver)
+        child = DebugBridgeV3PrepareDellReceiver(job.dellOperation, job.dellAdmission,
+            job.dellTransaction, job.dellBulk, fds, job.tag);
+    else
+#endif
+        child = ShellCreateDebugJob(request.argc, request.argv, request.cwd,
+                                    request.envc, request.env, request.uid, fds, job.tag);
     if (!child) {
         PipeBufferDestroy(out);PipeBufferDestroy(err);
         Fail(job,"Executable, cwd or process creation failed");return;
@@ -209,7 +242,97 @@ void Worker(void* argument) {
     Guard guard;
     job.state=State::Complete;
 }
+bool QueueJob(Job& job, uint32_t taskLimit) {
+    if (!SchedulerRegisterDebugJobBudget(job.tag, taskLimit)) { Error("Invalid task budget"); return false; }
+    auto* out = static_cast<char*>(kmalloc(Retain));
+    auto* err = static_cast<char*>(kmalloc(Retain));
+    if (!out || !err) {
+        kfree(out); kfree(err); Error("Output allocation failed"); return false;
+    }
+    auto* worker = KernelThreadCreate("debug_job", Worker, &job);
+    if (!worker) {
+        kfree(out); kfree(err); Error("Worker allocation failed"); return false;
+    }
+    job.output[0].bytes = out;
+    job.output[1].bytes = err;
+    job.state = State::Queued;
+    SchedulerAddProcess(worker);
+    Status(job);
+    return true;
+}
 } // namespace
+
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+void DebugJobDellUpdateResult(const Process& owner, uint8_t outcome, uint8_t slot,
+                              uint64_t trialId, uint8_t publisherStatus)
+{
+    Guard guard;
+    if (!owner.debugJobId || owner.debugJobId > MaxJobs) return;
+    auto& job = jobs[owner.debugJobId - 1];
+    if (!job.dellReceiver || job.dellOperation != DellReceiverOperation::Update ||
+        job.state != State::Running || job.pid != owner.pid || job.incarnation != owner.incarnation ||
+        job.dellResultReady) return;
+    job.dellResultReady = true;
+    job.dellOutcome = outcome;
+    job.dellResultSlot = slot;
+    job.dellPublisherStatus = publisherStatus;
+    job.dellTrialId = trialId;
+}
+
+void DebugJobStartDellReceiver(const char (&id)[33], DellReceiverOperation operation,
+    const DellReceiverCommandAdmission& admission, const uint8_t (&transaction)[16], const uint8_t (&bulkId)[16])
+{
+    Response response;
+    if (launchInhibited) { Error("Shutdown in progress"); return; }
+    const auto now = ApicTickCount();
+    SweepUploads(now);
+    Job* spare = nullptr;
+    unsigned active = 0;
+    for (auto& job : jobs) {
+        if (!job.id[0]) {
+            if (!spare) spare = &job;
+            continue;
+        }
+        if (!strcmp(job.id, id)) {
+            if (!job.dellReceiver || job.dellOperation != operation ||
+                !BrookUpdateEqual(job.dellTransaction, transaction, sizeof(transaction)) ||
+                !BrookUpdateEqual(job.dellBulk, bulkId, sizeof(bulkId)) ||
+                !BrookUpdateEqual(job.dellAdmission.operatorId, admission.operatorId, sizeof(admission.operatorId)))
+                Error("Request ID data mismatch");
+            else Status(job);
+            return;
+        }
+        if (job.dellReceiver && BrookUpdateEqual(job.dellTransaction, transaction, sizeof(transaction))) {
+            Error("Use the original job ID for this receiver transaction");
+            return;
+        }
+        if (job.state == State::Uploading || job.state == State::Queued || job.state == State::Running) ++active;
+    }
+    if (WasEvicted(id)) { Error("Job result expired"); return; }
+    if (active >= MaxActive) { Error("Job capacity exceeded"); return; }
+    if (!spare) {
+        for (auto& job : jobs) {
+            if (!Recyclable(job) || (spare && job.lastAccess >= spare->lastAccess)) continue;
+            DebugJobBudgetSnapshot budget{};
+            if (SchedulerDebugJobBudgetSnapshot(job.tag, budget) && budget.reserved) continue;
+            spare = &job;
+        }
+        if (!spare || !Recycle(*spare)) { Error("Job capacity exceeded"); return; }
+    }
+    memcpy(spare->id, id, sizeof(id));
+    spare->tag = uint64_t(spare - jobs) + 1;
+    spare->lastAccess = ++accessClock;
+    spare->dellReceiver = true;
+    spare->dellOperation = operation;
+    spare->dellAdmission = admission;
+    memcpy(spare->dellTransaction, transaction, sizeof(transaction));
+    memcpy(spare->dellBulk, bulkId, sizeof(bulkId));
+    if (!QueueJob(*spare, 4)) {
+        SchedulerForgetDebugJobBudget(spare->tag);
+        *spare = {};
+    }
+}
+#endif
 
 void DebugJobsSweepUploads() {
     Guard guard;
@@ -315,13 +438,8 @@ bool DebugJobHandleCommand(const char* command) {
         if(job->received!=job->size) {Error("Incomplete request");return true;}
         DebugJobRequest request{};
         if(!DebugJobDecode(job->request,job->size,&request)) {Error("Invalid structured request");return true;}
-        if(!SchedulerRegisterDebugJobBudget(job->tag,request.taskLimit)) {Error("Invalid task budget");return true;}
-        auto* out=static_cast<char*>(kmalloc(Retain));auto* err=static_cast<char*>(kmalloc(Retain));
-        if(!out || !err) {kfree(out);kfree(err);Error("Output allocation failed");return true;}
-        auto* worker=KernelThreadCreate("debug_job",Worker,job);
-        if(!worker) {kfree(out);kfree(err);Error("Worker allocation failed");return true;}
-        job->output[0].bytes=out;job->output[1].bytes=err;job->state=State::Queued;
-        SchedulerAddProcess(worker);Status(*job);return true;
+        (void)QueueJob(*job, request.taskLimit);
+        return true;
     }
     if(!strcmp(args[0],"status") && count==2) {Status(*job);return true;}
     // This operates on the existing job rather than allocating another slot.

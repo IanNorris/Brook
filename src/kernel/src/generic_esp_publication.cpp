@@ -87,20 +87,21 @@ Site ReadSite(FatBackend& fat, Slot slot, Workspace& work) {
 }
 
 template<class Operation>
-TrustedPublication RunOnEsp(uint8_t drive, Workspace& work, Operation operation) {
+TrustedPublication RunOnEsp(uint8_t drive, Workspace& work, PublicationAdmission admission, Operation operation) {
     BootInstallStorage storage{};
     Digest disk{};
     const auto epoch = DeviceGenericInventoryEpoch();
     auto* esp = DeviceGenericEspAlias(epoch);
-    if (!esp || !BootTimingHandoffInstallStorage(&storage) || !GenericTrialEspDigest(storage, disk.bytes))
-        return {};
+    if (!esp || !BootTimingHandoffInstallStorage(&storage) || !GenericTrialEspDigest(storage, disk.bytes) ||
+        !admission.current(admission.context)) return {};
     struct Call {
         uint8_t drive;
         Workspace& work;
         Operation& operation;
         const Digest& disk;
+        PublicationAdmission admission;
         TrustedPublication result{{PublishStatus::ReadFailed}};
-    } call{drive, work, operation, disk};
+    } call{drive, work, operation, disk, admission};
     const int finished = FatFsGenericEspTransaction(drive, esp, epoch,
         [](const char* volume, void* context) {
             auto& active = *static_cast<Call*>(context);
@@ -112,7 +113,7 @@ TrustedPublication RunOnEsp(uint8_t drive, Workspace& work, Operation operation)
             active.result.slotA = a.verdict.match;
             active.result.slotB = b.verdict.match;
             const auto slot = UniqueGenericRunningPair(a.verdict, b.verdict);
-            if (slot == Slot::None) {
+            if (slot == Slot::None || !active.admission.start(active.admission.context)) {
                 active.result.publication = {PublishStatus::Refused};
                 return -1;
             }
@@ -142,8 +143,67 @@ Buffer CopyResident(Buffer source, uint8_t*& output) {
 
 } // namespace
 
-TrustedPublication StageGenericEsp(uint8_t drive, StagePayload input) {
-    if (!Pin.Present() || !Bounded(input)) return {};
+bool GenericEspPublicationConfigured() { return Pin.Present(); }
+
+bool ValidateGenericEspManifest(Buffer manifest, uint64_t kernelBytes, uint64_t capsuleBytes)
+{
+    VerifiedPair pair{};
+    return Pin.Present() &&
+           VerifiedPair::Read(manifest.bytes, manifest.size, Slot::A, Pin.bytes, pair) == ManifestError::None &&
+           pair.InitrdCompressed() && pair.KernelSize() == kernelBytes && pair.InitrdSize() == capsuleBytes;
+}
+
+uint8_t GenericEspFreeDrive() {
+    for (uint8_t drive = FF_VOLUMES; drive > 1;) {
+        --drive;
+        if (drive <= 9 && !FatFsBoundDevice(drive)) return drive;
+    }
+    return 0xff;
+}
+
+TrustedEspStatus ReadGenericEspStatus(uint8_t drive) {
+    if (!Pin.Present() || drive == 0xff) return {};
+    const auto epoch = DeviceGenericInventoryEpoch();
+    auto* esp = DeviceGenericEspAlias(epoch);
+    if (!esp) return {};
+    Pages pages(sizeof(Workspace));
+    auto* work = pages.Construct();
+    if (!work) return {};
+    struct Call {
+        Workspace& work;
+        TrustedEspStatus status{};
+    } call{*work};
+    const int rc = FatFsGenericEspReadTransaction(drive, esp, epoch,
+        [](const char* volume, void* context) {
+            auto& active = *static_cast<Call*>(context);
+            FatBackend fat(volume, nullptr, nullptr);
+            const auto a = ReadSite(fat, Slot::A, active.work);
+            const auto b = ReadSite(fat, Slot::B, active.work);
+            active.status.slotA = a.verdict.match;
+            active.status.slotB = b.verdict.match;
+            const auto capture = [](const Site& site, uint8_t (&hash)[32]) {
+                if (site.verdict.match == RunningPairMatch::MatchedProjection ||
+                    site.verdict.match == RunningPairMatch::DifferentImage)
+                    __builtin_memcpy(hash, site.pair.ManifestId(), sizeof(hash));
+            };
+            capture(a, active.status.slotAManifest);
+            capture(b, active.status.slotBManifest);
+            Config config{};
+            size_t bytes = 0;
+            const auto outcome = publish_detail::ReadConfig(fat, File::Config,
+                active.work.publication.oldConfig, bytes, config);
+            if (outcome != PublishStatus::Published) return 0;
+            active.status.readable = true;
+            active.status.slots = config.slots;
+            active.status.running = UniqueGenericRunningPair(a.verdict, b.verdict);
+            return 0;
+        }, &call);
+    return rc ? TrustedEspStatus{} : call.status;
+}
+
+TrustedPublication StageGenericEsp(uint8_t drive, StagePayload input, PublicationAdmission admission) {
+    if (!Pin.Present() || !Bounded(input) || !admission.current || !admission.start ||
+        !admission.current(admission.context)) return {};
     Pages pages(sizeof(Workspace) + input.kernel.size + input.capsule.size + input.manifest.size);
     auto* work = pages.Construct();
     if (!work) return {{PublishStatus::ReadFailed}};
@@ -166,19 +226,21 @@ TrustedPublication StageGenericEsp(uint8_t drive, StagePayload input) {
     Digest capsuleHash{};
     BrookUpdateHash(capsule.bytes, capsule.size, capsuleHash.bytes);
     const Candidate candidate{{pair, capsuleHash}, kernel, capsule, manifest};
-    return RunOnEsp(drive, *work, [&](FatBackend& fat, const Digest& disk, const RunningSite& running,
+    return RunOnEsp(drive, *work, admission, [&](FatBackend& fat, const Digest& disk, const RunningSite& running,
                                      const VerifiedSite& confirmed) {
         return PublishStage(fat, candidate, running, confirmed, disk, work->publication);
     });
 }
 
-TrustedPublication ConfirmGenericEsp(uint8_t drive, const BootGuardSlot& identity) {
+TrustedPublication ConfirmGenericEsp(uint8_t drive, const BootGuardSlot& identity,
+                                    PublicationAdmission admission) {
     const BootGuardSlot expected = identity;
-    if (!Pin.Present() || expected.slot >= 2 || !GuardSlotKeyValid(expected)) return {};
+    if (!Pin.Present() || expected.slot >= 2 || !GuardSlotKeyValid(expected) ||
+        !admission.current || !admission.start || !admission.current(admission.context)) return {};
     Pages pages(sizeof(Workspace));
     auto* work = pages.Construct();
     if (!work) return {{PublishStatus::ReadFailed}};
-    return RunOnEsp(drive, *work, [&](FatBackend& fat, const Digest& disk, const RunningSite& running,
+    return RunOnEsp(drive, *work, admission, [&](FatBackend& fat, const Digest& disk, const RunningSite& running,
                                      const VerifiedSite& site) {
         return PublishConfirm(fat, site, running, expected, disk, work->publication);
     });

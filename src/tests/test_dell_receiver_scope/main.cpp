@@ -1,12 +1,47 @@
-#include "../../kernel/src/dell_receiver_scope.h"
+#include "../../kernel/src/dell_update_command.h"
 
 #include <cassert>
 #include <cstring>
+#include <string>
 
 using namespace brook;
 
+static void TestDellCommands()
+{
+    constexpr char epoch[] = "11111111111111111111111111111111";
+    const std::string prefix = std::string("@100 bridge guard ") + epoch + " bridge hardware ";
+    const std::string job(32, 'a'), transaction(32, 'b'), manifest(64, 'c'), file(32, 'd');
+    const auto parse = [&](const std::string& body) {
+        const auto form = prefix + body + "\n";
+        return ParseDellUpdateCommand(form.data(), form.size(), 1, epoch);
+    };
+    assert(parse("dell-update status").command == DellUpdateCommand::Status);
+    const auto start = parse("dell-update start " + job + " " + transaction);
+    assert(start.command == DellUpdateCommand::Start && start.operation == DellReceiverOperation::Update &&
+           start.tokenBytes == 3 && start.transaction[0] == 0xbb && start.job == job);
+    const auto confirm = parse("dell-update confirm B 174 " + manifest);
+    assert(confirm.command == DellUpdateCommand::Confirm && confirm.confirm.slot == 1 &&
+           confirm.confirm.generation == 174 && confirm.confirm.selectorDigest[0] == 0xcc);
+    const auto bulk = parse("dell-bulk get " + job + " " + transaction + " " + file);
+    assert(bulk.command == DellUpdateCommand::Start && bulk.operation == DellReceiverOperation::BulkGet &&
+           bulk.bulkId[0] == 0xdd);
+    assert(parse("dell-bulk frame " + job + " " + transaction).operation == DellReceiverOperation::BulkFrame);
+    assert(parse("dell-bulk put " + job + " " + transaction).command == DellUpdateCommand::Refuse);
+    assert(parse("dell-update status aliased").command == DellUpdateCommand::Refuse);
+    assert(parse("dell-update confirm Recovery 174 " + manifest).command == DellUpdateCommand::Refuse);
+    assert(parse("dell-update confirm A 0 " + manifest).command == DellUpdateCommand::Refuse);
+    assert(parse("dell-update confirm A 18446744073709551616 " + manifest).command == DellUpdateCommand::Refuse);
+    assert(parse("dell-update confirm A 174 " + std::string(64, '0')).command == DellUpdateCommand::Refuse);
+    const auto stale = prefix + "dell-update status\n";
+    assert(ParseDellUpdateCommand(stale.data(), stale.size(), 1,
+        "22222222222222222222222222222222").command == DellUpdateCommand::Refuse);
+    assert(ParseDellUpdateCommand(stale.data(), stale.size() - 1, 1, epoch).command == DellUpdateCommand::Other);
+    assert(ParseDellUpdateCommand(stale.data(), stale.size(), 0, epoch).command == DellUpdateCommand::Other);
+}
+
 int main()
 {
+    TestDellCommands();
     const auto update = DellReceiverTargetFor(DellReceiverOperation::Update);
     const auto get = DellReceiverTargetFor(DellReceiverOperation::BulkGet);
     const auto frame = DellReceiverTargetFor(DellReceiverOperation::BulkFrame);

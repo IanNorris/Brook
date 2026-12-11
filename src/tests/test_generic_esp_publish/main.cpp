@@ -6,6 +6,7 @@
 #include <fstream>
 #include <string_view>
 #include <vector>
+#include <utility>
 #include "generic_esp_fat.h"
 #include "generic_esp_publication.h"
 #include "fatfs_vfs.h"
@@ -369,7 +370,8 @@ void CoordinatorChecks(const std::vector<uint8_t>& initial, const Pair& freshB) 
     BrookUpdateHash(capsule.data(), capsuleBytes, manifest.data() + 64);
     const StagePayload input{{kernel.data(), kernel.size()}, {capsule.data(), capsuleBytes},
                              {manifest.data(), manifest.size()}};
-    assert(StageGenericEsp(0, input).publication.status == PublishStatus::Refused);
+    const PublicationAdmission admitted{[](void*) { return true; }, [](void*) { return true; }, nullptr};
+    assert(StageGenericEsp(0, input, admitted).publication.status == PublishStatus::Refused);
     assert(coordinatorMounts == 0 && initial == durable);
     testEsp.version = BootInstallStorageVersion;
     testEsp.size = sizeof(testEsp);
@@ -383,7 +385,7 @@ void CoordinatorChecks(const std::vector<uint8_t>& initial, const Pair& freshB) 
     runningLabel = 1;
     capsule[64] ^= 1;
     BrookUpdateHash(capsule.data(), capsuleBytes, manifest.data() + 64);
-    assert(StageGenericEsp(0, input).publication.status == PublishStatus::Refused);
+    assert(StageGenericEsp(0, input, admitted).publication.status == PublishStatus::Refused);
     assert(coordinatorMounts == 0 && initial == durable);
     capsule[64] ^= 1;
     BrookUpdateHash(capsule.data(), capsuleBytes, manifest.data() + 64);
@@ -394,13 +396,36 @@ void CoordinatorChecks(const std::vector<uint8_t>& initial, const Pair& freshB) 
         Put(paths[1][2], bad.data(), bad.size());
     }
     const auto badSite = durable;
-    const auto ambiguous = StageGenericEsp(0, input);
+    const auto ambiguous = StageGenericEsp(0, input, admitted);
     assert(ambiguous.publication.status == PublishStatus::Refused &&
            ambiguous.slotA == RunningPairMatch::MatchedProjection &&
            ambiguous.slotB == RunningPairMatch::BadManifest && badSite == durable);
+    const auto uncertain = ReadGenericEspStatus(0);
+    assert(uncertain.readable && uncertain.slots.confirmed == Slot::A && uncertain.running == Slot::None);
+    assert(GuardSlotHasDigest(uncertain.slotAManifest) && !GuardSlotHasDigest(uncertain.slotBManifest));
+    assert(badSite == durable);
     Restore(initial, 0, false);
+    {
+        const auto status = ReadGenericEspStatus(0);
+        assert(status.readable && status.slots.confirmed == Slot::A && status.running == Slot::A);
+        assert(GuardSlotHasDigest(status.slotAManifest) && GuardSlotHasDigest(status.slotBManifest));
+        const PublicationAdmission denied{[](void*) { return false; }, admitted.start, nullptr};
+        const auto before = coordinatorMounts;
+        assert(StageGenericEsp(0, input, denied).publication.status == PublishStatus::Refused);
+        assert(coordinatorMounts == before && initial == durable);
+        bool once = false;
+        const PublicationAdmission expireBeforeOpening{[](void* ctx) {
+            auto& old = *static_cast<bool*>(ctx);
+            return !std::exchange(old, true);
+        }, admitted.start, &once};
+        assert(StageGenericEsp(0, input, expireBeforeOpening).publication.status == PublishStatus::Refused);
+        assert(coordinatorMounts == before && initial == durable);
+        const PublicationAdmission cancelBeforeWrite{admitted.current, [](void*) { return false; }, nullptr};
+        assert(StageGenericEsp(0, input, cancelBeforeWrite).publication.status == PublishStatus::Refused);
+        assert(coordinatorMounts == before + 1 && initial == durable);
+    }
     changeSourceAtMount = &kernel.back();
-    const auto stage = StageGenericEsp(0, input);
+    const auto stage = StageGenericEsp(0, input, admitted);
     changeSourceAtMount = nullptr;
     assert(stage.publication.status == PublishStatus::Published && stage.publication.slot == Slot::B);
     assert(kernel.back() != freshB.kernel.back());
@@ -416,8 +441,12 @@ void CoordinatorChecks(const std::vector<uint8_t>& initial, const Pair& freshB) 
         PutJournal(consumed);
     }
     runningLabel = freshB.kernel.back();
-    assert(ConfirmGenericEsp(0, consumed).publication.status == PublishStatus::Published);
-    assert(ConfirmGenericEsp(0, consumed).publication.status == PublishStatus::AlreadyConfirmed);
+    const auto beforeConfirm = durable;
+    const PublicationAdmission cancelConfirm{admitted.current, [](void*) { return false; }, nullptr};
+    assert(ConfirmGenericEsp(0, consumed, cancelConfirm).publication.status == PublishStatus::Refused);
+    assert(beforeConfirm == durable);
+    assert(ConfirmGenericEsp(0, consumed, admitted).publication.status == PublishStatus::Published);
+    assert(ConfirmGenericEsp(0, consumed, admitted).publication.status == PublishStatus::AlreadyConfirmed);
     {
         Mounted mount;
         assert(GetText(ConfigPath) == TextFor("confirmed=B\r\nprevious=A\r\n"));
@@ -435,6 +464,22 @@ bool BootTimingHandoffInstallStorage(BootInstallStorage* out) {
 uint64_t DeviceGenericInventoryEpoch() { return 42; }
 Device* DeviceGenericEspAlias(uint64_t epoch) {
     return epoch == 42 ? reinterpret_cast<Device*>(&testEsp) : nullptr;
+}
+Device* FatFsBoundDevice(uint8_t) { return nullptr; }
+int FatFsGenericEspReadTransaction(uint8_t drive, Device* esp, uint64_t epoch,
+                                   GenericEspFatOperation operation, void* context) {
+    assert(drive == 0 && esp == DeviceGenericEspAlias(epoch) && !coordinatorLocked);
+    coordinatorLocked = true;
+    int result;
+    {
+        Mounted mounted;
+        const auto before = durable;
+        const auto writes = steps;
+        result = operation("0:", context);
+        assert(durable == before && steps == writes);
+    }
+    coordinatorLocked = false;
+    return result;
 }
 int FatFsFlushDrive(uint8_t drive) { return drive == 0 && Sync(nullptr) ? 0 : -1; }
 int FatFsGenericEspTransaction(uint8_t drive, Device* esp, uint64_t epoch, GenericEspFatOperation operation,

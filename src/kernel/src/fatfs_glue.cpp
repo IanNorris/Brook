@@ -37,6 +37,9 @@ static IrqSpinLock g_driveLock;
 static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
 #if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
 static uint64_t g_driveGenericEspWriter[FATFS_MAX_DRIVES]{};
+#if defined(BROOK_GENERIC_INSTALL)
+static bool g_driveGenericEspReader[FATFS_MAX_DRIVES]{};
+#endif
 static uint64_t GenericEspWriter(uint8_t pdrv)
 {
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
@@ -231,6 +234,38 @@ void FatFsReleaseGenericEspWriter(uint8_t pdrv, uint64_t writer)
 }
 #endif
 
+#if defined(BROOK_GENERIC_INSTALL)
+bool FatFsAcquireGenericEspReader(uint8_t pdrv, Device* esp)
+{
+    if (pdrv >= FATFS_MAX_DRIVES || !esp) return false;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    bool available = !g_fatfsDrives[pdrv] && !g_driveMounted[pdrv] && !g_driveExclusive[pdrv];
+    for (uint8_t i = 0; i < FATFS_MAX_DRIVES && available; ++i)
+        if (g_fatfsDrives[i] == esp || g_driveGenericEspWriter[i]) available = false;
+    if (available) {
+        g_fatfsDrives[pdrv] = esp;
+        g_driveReadOnly[pdrv] = true;
+        g_driveMounted[pdrv] = true;
+        g_driveGenericEspReader[pdrv] = true;
+        __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+    return available;
+}
+
+void FatFsReleaseGenericEspReader(uint8_t pdrv, Device* esp)
+{
+    if (pdrv >= FATFS_MAX_DRIVES || !esp) return;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    if (g_driveGenericEspReader[pdrv] && g_fatfsDrives[pdrv] == esp) {
+        g_driveGenericEspReader[pdrv] = false;
+        g_fatfsDrives[pdrv] = nullptr;
+        g_driveMounted[pdrv] = false;
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+}
+#endif
+
 bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,false,true);}
 bool FatFsBindExclusiveDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,true);}
 
@@ -262,6 +297,9 @@ void FatFsReleaseDrive(uint8_t pdrv)
     if(!g_driveExclusive[pdrv] && !g_drivePrivateBootWriter[pdrv]
 #if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
        && !g_driveGenericEspWriter[pdrv]
+#endif
+#if defined(BROOK_GENERIC_INSTALL)
+       && !g_driveGenericEspReader[pdrv]
 #endif
        ) g_driveMounted[pdrv] = false;
     IrqSpinLockRelease(&g_driveLock, flags);

@@ -1282,6 +1282,26 @@ int FatFsGenericEspTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoc
     KMutexUnlock(&g_fatLock);
     return result;
 }
+int FatFsGenericEspReadTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                                   GenericEspFatOperation operation, void* context)
+{
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !operation) return -FVFS_EINVAL;
+    EnsureLock();
+    KMutexLock(&g_fatLock);
+    int result = -16;
+    if (esp && DeviceGenericEspAlias(inventoryEpoch) == esp && FatFsAcquireGenericEspReader(pdrv, esp)) {
+        char drive[] = "0:";
+        drive[0] += pdrv;
+        FATFS fs{};
+        result = -FVFS_EIO;
+        if (f_mount(&fs, drive, 1) == FR_OK) result = operation(drive, context);
+        if (f_mount(nullptr, drive, 0) != FR_OK || DeviceGenericEspAlias(inventoryEpoch) != esp)
+            result = -FVFS_EIO;
+        FatFsReleaseGenericEspReader(pdrv, esp);
+    }
+    KMutexUnlock(&g_fatLock);
+    return result;
+}
 #endif
 
 static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, UINT& count) {

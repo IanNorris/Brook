@@ -13,7 +13,7 @@ public:
     FatBackend(const char* drive, SyncDevice sync, void* context)
         : drive_(drive[0]), sync_(sync), context_(context) {}
 
-    bool Sync() { return sync_(context_); }
+    bool Sync() { return sync_ && sync_(context_); }
 
     ReadStatus ReadSmall(File id, uint8_t* output, size_t capacity, size_t& size) {
         Path path(drive_, id);
