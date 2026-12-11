@@ -628,6 +628,45 @@ static int g_pointerCaptureIndex=-1;
 static uint64_t g_pointerCaptureIdentity=0,g_pointerCaptureSequence=0,g_pointerCaptureDrops=0;
 static uint64_t g_pointerReleaseSequence=0,g_pointerCaptureRevision=0;
 static uint64_t g_pointerInteractionSerial=0;
+static int g_dragPressWindow=-1;
+static uint64_t g_dragPressIdentity=0,g_dragPressDrops=0;
+static uint32_t g_dragPressToken=0,g_dragNextPressToken=0,g_dragPublished=0;
+static bool g_dragSuppressRelease=false;
+static int g_dragOwner=-1;
+static uint64_t g_dragOwnerIdentity=0;
+static uint32_t g_dragToken=0;
+static BrookWmDragSample g_dragSample{};
+
+static void PointerDragEndLocked() {
+    if(g_dragSample.state==BROOK_WM_DRAG_HELD)
+        g_dragSuppressRelease=true;
+    g_dragOwner=-1;g_dragOwnerIdentity=0;g_dragToken=0;g_dragSample={};
+    __atomic_store_n(&g_dragPublished,0u,__ATOMIC_RELEASE);
+}
+static void PointerDragValidateLocked() {
+    if(g_dragOwner<0)return;
+    const Window& w=g_windows[g_dragOwner];
+    if(!g_wmActive || SessionLocked() || !w.proc || !w.vfb || !w.visible || w.minimized ||
+       w.creationIdentity!=g_dragOwnerIdentity || InputDroppedEvents()!=g_dragPressDrops)
+        PointerDragEndLocked();
+}
+static void PointerDragSampleLocked(int target,int32_t x,int32_t y) {
+    const Window& source=g_windows[g_dragOwner];
+    if(target>=0 && target<static_cast<int>(WM_MAX_WINDOWS)) {
+        const Window& w=g_windows[target];
+        const int32_t localX=x-w.clientX(),localY=y-w.clientY();
+        if(w.proc==source.proc && w.vfb && w.visible && !w.minimized && w.dragRoute &&
+           localX>=0 && localY>=0 && localX<w.clientW && localY<w.clientH) {
+            g_dragSample.target=w.wmId;g_dragSample.target_incarnation=w.creationIdentity;
+            g_dragSample.local_x=localX;g_dragSample.local_y=localY;
+            ++g_dragSample.revision;
+            return;
+        }
+    }
+    g_dragSample.target=0;g_dragSample.target_incarnation=0;
+    g_dragSample.local_x=g_dragSample.local_y=0;
+    ++g_dragSample.revision;
+}
 // Creation identity of the window whose client area receives pointer input;
 // zero over shell surfaces, chrome and desktop. Written by WM routing.
 static uint64_t g_pointerHoverIdentity=0;
@@ -724,13 +763,79 @@ void WmPointerActivate(int idx) {
     PointerActivateLocked(idx);
 }
 
-void WmPointerEngage(int idx) {
-    if(idx<0 || idx>=static_cast<int>(WM_MAX_WINDOWS))return;
+uint32_t WmPointerEngage(int idx) {
+    if(idx<0 || idx>=static_cast<int>(WM_MAX_WINDOWS))return 0;
     VfbGuard guard;
     Window& w=g_windows[idx];
-    if(!w.proc)return;
+    if(!w.proc)return 0;
     if(g_pointerInteractionSerial<0x7fffffffffffffffull)++g_pointerInteractionSerial;
     w.pointerEngageSerial=g_pointerInteractionSerial;w.pointerDisengaged=false;
+    if(!w.dragRoute || g_dragNextPressToken==0xffffffffu)return 0;
+    g_dragPressWindow=idx;g_dragPressIdentity=w.creationIdentity;
+    g_dragPressDrops=InputDroppedEvents();
+    g_dragPressToken=++g_dragNextPressToken;
+    return g_dragPressToken;
+}
+
+bool WmPointerDragActive() {
+    return __atomic_load_n(&g_dragPublished,__ATOMIC_ACQUIRE)!=0;
+}
+
+int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_t token,
+                      BrookWmDragSample* out) {
+    if(!provider || !wmId || wmId>WM_MAX_WINDOWS || !token)return -22;
+    VfbGuard guard;PointerDragValidateLocked();PointerCaptureValidateLocked();
+    Window* w=WmFindWindowById(provider,wmId);
+    if(!w || !w->dragRoute)return -2;
+    const int owner=static_cast<int>(wmId)-1;
+    if(operation==BROOK_WM_DRAG_BEGIN) {
+        if(g_dragOwner>=0 || g_pointerCaptureIndex>=0 || SessionLocked() || !g_wmActive ||
+           !w->vfb || !w->visible || w->minimized ||
+           g_dragPressWindow!=owner || g_dragPressIdentity!=w->creationIdentity ||
+           g_dragPressToken!=token || InputDroppedEvents()!=g_dragPressDrops ||
+           !(MouseGetButtons()&1u))return -11;
+        g_dragPressToken=0;
+        g_dragOwner=owner;g_dragOwnerIdentity=w->creationIdentity;g_dragToken=token;
+        g_dragSample.state=BROOK_WM_DRAG_HELD;
+        int32_t x=0,y=0;MouseGetPosition(&x,&y);
+        PointerDragSampleLocked(WmPointerHoverIdentity()==g_pointerEnteredIdentity?g_pointerEnteredIdx:-1,x,y);
+        __atomic_store_n(&g_dragPublished,1u,__ATOMIC_RELEASE);
+        return 0;
+    }
+    if(g_dragOwner!=owner || g_dragOwnerIdentity!=w->creationIdentity || g_dragToken!=token)return -116;
+    if(operation==BROOK_WM_DRAG_END) { PointerDragEndLocked();return 0; }
+    if(operation!=BROOK_WM_DRAG_SAMPLE || !out)return -22;
+    *out=g_dragSample;
+    return 0;
+}
+
+bool WmRoutePointerDrag(const InputEvent& event,int target,int32_t x,int32_t y) {
+    const bool primary=event.scanCode==0 &&
+        (event.type==InputEventType::MouseButtonDown || event.type==InputEventType::MouseButtonUp);
+    if(!primary && !WmPointerDragActive())return false;
+    VfbGuard guard;PointerDragValidateLocked();
+    if(primary) {
+        g_dragPressToken=0;
+        if(g_dragSuppressRelease) {
+            g_dragSuppressRelease=false;
+            if(event.type==InputEventType::MouseButtonUp)return true;
+        }
+    }
+    if(g_dragSample.state!=BROOK_WM_DRAG_HELD)return false;
+    if(event.type==InputEventType::KeyPress && event.scanCode==1) {
+        PointerDragEndLocked();return true;
+    }
+    if(event.type==InputEventType::MouseMove || event.type==InputEventType::MouseRelativeMove ||
+       (primary && event.type==InputEventType::MouseButtonUp)) {
+        PointerDragSampleLocked(target,x,y);
+        if(primary) {
+            g_dragSample.state=BROOK_WM_DRAG_RELEASED;
+            __atomic_store_n(&g_dragPublished,0u,__ATOMIC_RELEASE);
+        }
+        return true;
+    }
+    return event.type==InputEventType::MouseButtonDown || event.type==InputEventType::MouseButtonUp ||
+           event.type==InputEventType::MouseScroll;
 }
 bool WmPointerCaptureReleaseByUser() {
     VfbGuard guard;
@@ -758,7 +863,7 @@ int64_t WmPointerCapture(Process* provider,uint32_t wmId,uint32_t operation,uint
     }
     if(operation!=1 || token)return -22;
     if(owned)return g_pointerCaptureToken;
-    if(g_pointerCaptureIndex>=0)return -16;
+    if(g_pointerCaptureIndex>=0 || WmPointerDragActive())return -16;
     if(WmLauncherVisible() || WmTaskbarSystemPopupModal())PointerActivationCancel();
     const bool hovered=__atomic_load_n(&g_pointerHoverIdentity,__ATOMIC_ACQUIRE)==w->creationIdentity;
     // An activation waiver never inherits the activating click: the taskbar
@@ -1258,6 +1363,7 @@ static int CreateWindowLocked(Process* proc, int16_t x, int16_t y,
     w.pointerEngageSerial = 0;
     w.pointerDisengaged = false;
     w.fineScroll = false;
+    w.dragRoute = false;
     w.idleInhibitors = 0;
     w.captureExcluded = false;
     w.captureParent = 0;
@@ -3853,7 +3959,8 @@ WmCreateWindowResult WmCreateWindowForProcess(Process* proc,
                                                bool focusable,
                                                bool nativeClient,
                                                bool fineScroll,
-                                               bool captureExcluded)
+                                               bool captureExcluded,
+                                               bool dragRoute)
 {
     WmCreateWindowResult res = {};
     VfbGuard guard;
@@ -3877,6 +3984,7 @@ WmCreateWindowResult WmCreateWindowForProcess(Process* proc,
     Window& w = g_windows[idx];
 
     w.fineScroll = fineScroll;
+    w.dragRoute = dragRoute;
     if (captureExcluded) ExcludeWindowFromCapture(w);
     ApplyCapturePolicy(w);
 
@@ -4714,7 +4822,7 @@ void WmSetTitleById(Process* proc, uint32_t wmId, const char* title, bool incomp
     CompositorWake();
 }
 
-bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t localY, uint32_t captureToken)
+bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t localY, uint32_t captureToken, uint32_t dragPress)
 {
     if (!win) return false;
     uint32_t head = __atomic_load_n(&win->inputHead, __ATOMIC_ACQUIRE);
@@ -4751,6 +4859,10 @@ bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t loca
     slot.x         = localX;
     slot.y         = localY;
     slot.reserved  = captureToken;
+    if (dragPress) {
+        slot.ascii = BROOK_WM_INPUT_DRAG_PRESS;
+        slot.reserved = dragPress;
+    }
     if (ev.type == InputEventType::MouseScroll && win->fineScroll && !captureToken) {
         const auto clampV120 = [](int32_t value) {
             return static_cast<int16_t>(value < (-32768) ? (-32768) :
@@ -4768,6 +4880,8 @@ bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t loca
 void WmDiscardLockedInput()
 {
     VfbGuard guard;
+    g_dragPressToken=0;
+    PointerDragEndLocked();
     for (auto& window : g_windows)
         __atomic_store_n(&window.inputTail, __atomic_load_n(&window.inputHead, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }

@@ -157,6 +157,7 @@ static void dnd_motion(struct wl_resource *,uint32_t,wl_fixed_t,wl_fixed_t);
 static void dnd_drop(uint32_t);
 static void dnd_end(int,int);
 static void dnd_sweep(uint32_t);
+static void dnd_pump_route(uint32_t);
 static volatile sig_atomic_t g_shutdown = 0;
 static int g_commit_count = 0;
 /* Opt-in diagnostics: no extra clock reads or logging in normal operation. */
@@ -224,11 +225,15 @@ static uint32_t g_now_ms(void) {
 static long wm_create_window(uint32_t w, uint32_t h, const char* title,
                              uint32_t flags, struct brook_wm_create_out* out) {
     long result = syscall(BROOK_SYS_WM_CREATE_WINDOW, (long)w, (long)h,
-                          (long)title, (long)out, (long)(flags | BROOK_WM_CREATE_FLAG_FINE_SCROLL));
+                          (long)title, (long)out,
+                          (long)(flags | BROOK_WM_CREATE_FLAG_FINE_SCROLL | BROOK_WM_CREATE_FLAG_DRAG_ROUTE));
     if (result == -1 && errno == EINVAL) {
-        /* Older kernels reject the fine scroll opt-in bit. */
+        /* Older kernels can support fine scroll without drag routing. */
         result = syscall(BROOK_SYS_WM_CREATE_WINDOW, (long)w, (long)h,
-                         (long)title, (long)out, (long)flags);
+                         (long)title, (long)out, (long)(flags | BROOK_WM_CREATE_FLAG_FINE_SCROLL));
+        if (result == -1 && errno == EINVAL)
+            result = syscall(BROOK_SYS_WM_CREATE_WINDOW, (long)w, (long)h,
+                             (long)title, (long)out, (long)flags);
     }
     return result;
 }
@@ -252,6 +257,10 @@ static void wm_register_client(uint32_t id, struct wl_resource* surface) {
     // X11 windows are attributed through WM_SET_CONTENT_PROCESS instead.
     if (syscall(BROOK_SYS_WM_SET_CLIENT_SOCKET,(long)id,(long)fd)<0 && errno!=EOPNOTSUPP)
         fprintf(stderr,"[waylandd] client-origin registration wm=%u failed: %s\n",id,strerror(errno));
+}
+static int wm_drag_route(uint32_t id,uint32_t op,uint32_t token,BrookWmDragSample *sample) {
+    return syscall(BROOK_SYS_WM_POINTER_CAPTURE,(long)id,(long)op,(long)token,(long)sample,
+                   sample?(long)sizeof(*sample):0L,0L)==0;
 }
 static long wm_pop_input(uint32_t id, struct brook_wm_event* buf, long max) {
     return syscall(BROOK_SYS_WM_POP_INPUT, (long)id, (long)buf, max);
@@ -2734,6 +2743,7 @@ struct brook_seat_client {
     wl_fixed_t motion_lx,motion_ly;         /* last enter/motion position sent */
     uint32_t buttons;                       /* held buttons: implicit grab */
     uint32_t drag_press_serial;             /* active primary implicit grab */
+    uint32_t drag_press_window,drag_press_token;
     struct wl_resource *drag_press_surface;
     unsigned finger_axes;                   /* axes moved on the entered surface */
     uint32_t kb_mods_depressed;
@@ -3624,7 +3634,8 @@ static void dispatch_surface_event(struct brook_surface *s,
                     s->wm_id);
             break;
         }
-        if(e->reserved && !pointer_event_token(s,e->reserved))break;
+        const int drag_press=e->type==EVT_MOUSE_BTN_DOWN && !e->scan && e->ascii==BROOK_WM_INPUT_DRAG_PRESS;
+        if(e->reserved && !drag_press && !pointer_event_token(s,e->reserved))break;
         sc->pointer_x=pointer_fixed_floor(surface_pointer_fixed(s,e->x));
         sc->pointer_y=pointer_fixed_floor(surface_pointer_fixed(s,e->y));
         {
@@ -3639,8 +3650,9 @@ static void dispatch_surface_event(struct brook_surface *s,
                          ? WL_POINTER_BUTTON_STATE_PRESSED
                          : WL_POINTER_BUTTON_STATE_RELEASED;
         const uint32_t serial=next_serial();
-        if (!e->scan && st==WL_POINTER_BUTTON_STATE_PRESSED && !pointer_surface_locked(s)) {
+        if (drag_press && e->reserved && sc->entered_surface && !pointer_surface_locked(s)) {
             sc->drag_press_serial=serial;
+            sc->drag_press_window=s->wm_id;sc->drag_press_token=e->reserved;
             sc->drag_press_surface=sc->entered_surface->resource;
         }
         wl_pointer_send_button(sc->pointer, serial, now, btn, st);
@@ -3896,18 +3908,11 @@ static void dispatch_window_event(struct brook_surface *surface,
         for (struct brook_seat_client *seat=g_seat_clients;seat;seat=seat->next) {
             seat->drag_press_serial=0;seat->drag_press_surface=NULL;
         }
-    if (dnd_active()) {
-        if (event->type==EVT_MOUSE_MOVE || (event->type==EVT_MOUSE_BTN_UP && !event->scan)) {
-            wl_fixed_t x,y;
-            struct brook_surface *target=pointer_target(surface,NULL,event->x,event->y,&x,&y);
-            dnd_motion(target->resource,now,x,y);
-            if (event->type==EVT_MOUSE_BTN_UP) dnd_drop(now);
-            return;
-        }
-        if (event->type==EVT_MOUSE_BTN_UP || event->type==EVT_MOUSE_BTN_DOWN ||
-            event->type==EVT_MOUSE_SCROLL || event->type==EVT_MOUSE_RELATIVE) return;
-        if (event->type==EVT_KEY_PRESS && event->scan==1) { dnd_end(0,1);return; }
-    }
+    // During an admitted drag only the global route may update or drop it.
+    // Per-window queues can still contain pointer events from before admission.
+    if (dnd_active() && (event->type==EVT_MOUSE_MOVE || event->type==EVT_MOUSE_BTN_UP ||
+        event->type==EVT_MOUSE_BTN_DOWN || event->type==EVT_MOUSE_SCROLL ||
+        event->type==EVT_MOUSE_RELATIVE)) return;
     xwayland_window_event(surface,event->type);
     /* Window management requests are per window. Input is per resource: GTK
      * and application libraries can independently bind the same wl_seat. */
@@ -3969,7 +3974,9 @@ static void pump_input_once(void) {
     idle_inhibit_sync();
     for (struct brook_surface *s = g_surfaces; s; s = s->next)
         pump_input_for_surface(s);
-    dnd_sweep(g_now_ms());
+    const uint32_t now=g_now_ms();
+    dnd_pump_route(now);
+    dnd_sweep(now);
     focus_reconcile();
 }
 

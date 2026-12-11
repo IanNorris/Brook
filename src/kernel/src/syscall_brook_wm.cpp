@@ -215,7 +215,8 @@ int64_t sys_brook_wm_create_window(uint64_t cW, uint64_t cH,
         if (int64_t error = CopyWindowTitle(titlePtr, titleBuf, incomplete)) return error;
     }
 
-    if (flags & ~(7ull | BROOK_WM_CREATE_FLAG_FINE_SCROLL | BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED)) return -EINVAL;
+    if (flags & ~(7ull | BROOK_WM_CREATE_FLAG_FINE_SCROLL | BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED |
+                  BROOK_WM_CREATE_FLAG_DRAG_ROUTE)) return -EINVAL;
     // Check the result buffer before creating anything; a raced unmap after
     // creation is rolled back below.
     if (!UserBufferWritable(outPtr, sizeof(BrookWmCreateOut))) return -EFAULT;
@@ -226,7 +227,8 @@ int64_t sys_brook_wm_create_window(uint64_t cW, uint64_t cH,
                                                  titlePtr ? titleBuf : nullptr,
                                                  focusable, (flags & 4u) != 0,
                                                  (flags & BROOK_WM_CREATE_FLAG_FINE_SCROLL) != 0,
-                                                 incomplete || (flags & BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED));
+                                                 incomplete || (flags & BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED),
+                                                 (flags & BROOK_WM_CREATE_FLAG_DRAG_ROUTE) != 0);
     if (res.wmId == 0) return -ENOMEM;
     if (flags & 1u) {
         brook::WmSetClientSideDecoration(static_cast<int>(res.wmId) - 1, true);
@@ -540,11 +542,21 @@ int64_t sys_brook_wm_set_title(uint64_t wmId, uint64_t titlePtr,
 // 0xB0A: owned-window pointer lease. Query is independent of event delivery,
 // so a full user queue cannot keep a revoked capture active in userspace.
 int64_t sys_brook_wm_pointer_capture(uint64_t wmId,uint64_t operation,uint64_t token,
-                                    uint64_t,uint64_t,uint64_t) {
+                                    uint64_t output,uint64_t size,uint64_t reserved) {
     Process* proc=ProcessCurrent();
     if(!proc)return -ESRCH;
-    if(!wmId || wmId>WM_MAX_WINDOWS || operation>3 || token>0xffffffffu)return -EINVAL;
+    if(!wmId || wmId>WM_MAX_WINDOWS || operation==4 || operation>BROOK_WM_DRAG_END || token>0xffffffffu)return -EINVAL;
     KernelOperationGuard operationGuard(proc);
+    if(operation>=BROOK_WM_DRAG_BEGIN) {
+        BrookWmDragSample sample{};
+        const bool read=operation==BROOK_WM_DRAG_SAMPLE;
+        if(reserved || (read ? size!=sizeof(sample) : (output || size)))return -EINVAL;
+        if(read && !UserBufferWritable(output,sizeof(sample)))return -EFAULT;
+        const int64_t result=brook::WmPointerDrag(proc,static_cast<uint32_t>(wmId),
+            static_cast<uint32_t>(operation),static_cast<uint32_t>(token),read?&sample:nullptr);
+        if(result || !read)return result;
+        return CopyToUser(output,&sample,sizeof(sample))?0:-EFAULT;
+    }
     return brook::WmPointerCapture(proc,static_cast<uint32_t>(wmId),
                                    static_cast<uint32_t>(operation),static_cast<uint32_t>(token));
 }

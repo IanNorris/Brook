@@ -10,10 +10,11 @@
 static struct {
     struct clip_source_rec *source;
     struct wl_resource *origin, *origin_device, *seat, *target, *target_device, *offer_resource;
-    struct clip_offer *offer;
     const char *mime;
     uint32_t enter_serial, action, actions, preferred;
     uint32_t last_ms;
+    uint32_t route_window,route_token;
+    uint64_t route_revision;
     int dropped;
 } g_dnd;
 
@@ -21,15 +22,22 @@ static void dnd_invalidate_offer(int leave)
 {
     if (leave && g_dnd.target_device) wl_data_device_send_leave(g_dnd.target_device);
     g_dnd.target = g_dnd.target_device = g_dnd.offer_resource = NULL;
-    g_dnd.offer = NULL;
     g_dnd.mime = NULL;
     g_dnd.action = g_dnd.actions = g_dnd.preferred = g_dnd.enter_serial = 0;
+}
+
+static void dnd_release_route(void)
+{
+    if (g_dnd.route_window && g_dnd.route_token)
+        (void)wm_drag_route(g_dnd.route_window,BROOK_WM_DRAG_END,g_dnd.route_token,NULL);
+    g_dnd.route_window=g_dnd.route_token=0;
 }
 
 static void dnd_end(int successful, int notify_source)
 {
     if (!g_dnd.source) return;
     struct wl_resource *source = g_dnd.source->resource;
+    dnd_release_route();
     dnd_invalidate_offer(!g_dnd.dropped);
     memset(&g_dnd,0,sizeof(g_dnd));
     if (!notify_source) return;
@@ -141,7 +149,6 @@ static void dnd_motion(struct wl_resource *surface,uint32_t now,wl_fixed_t x,wl_
         g_dnd.target = surface;
         g_dnd.target_device = device->resource;
         g_dnd.offer_resource = offer;
-        g_dnd.offer = state;
         g_dnd.enter_serial = next_serial();
         wl_data_device_send_data_offer(device->resource,offer);
         for (unsigned i=0;i<g_dnd.source->mimes.count;++i)
@@ -162,10 +169,36 @@ static void dnd_drop(uint32_t now)
     if (!dnd_active()) return;
     if (!g_dnd.target_device || !g_dnd.mime || !g_dnd.action) { dnd_end(0,1);return; }
     g_dnd.dropped = 1;
+    dnd_release_route();
     g_dnd.last_ms = now;
     wl_data_device_send_drop(g_dnd.target_device);
     if (wl_resource_get_version(g_dnd.source->resource) >= WL_DATA_SOURCE_DND_DROP_PERFORMED_SINCE_VERSION)
         wl_data_source_send_dnd_drop_performed(g_dnd.source->resource);
+}
+
+static void dnd_pump_route(uint32_t now)
+{
+    if (!dnd_active()) return;
+    BrookWmDragSample sample={0};
+    if (!wm_drag_route(g_dnd.route_window,BROOK_WM_DRAG_SAMPLE,g_dnd.route_token,&sample) ||
+        (sample.state!=BROOK_WM_DRAG_HELD && sample.state!=BROOK_WM_DRAG_RELEASED)) {
+        dnd_end(0,1);
+        return;
+    }
+    if (g_dnd.route_revision!=sample.revision || sample.state==BROOK_WM_DRAG_RELEASED) {
+        struct brook_surface *target=sample.target?find_surface_by_wm_id(sample.target):NULL;
+        BrookWindowState geometry={0};
+        wl_fixed_t x=0,y=0;
+        if (!target || !target->resource || !wm_read_geometry(sample.target,&geometry) ||
+            geometry.incarnation!=sample.target_incarnation)
+            target=NULL;
+        if (target) target=pointer_target(target,NULL,sample.local_x,sample.local_y,&x,&y);
+        // A new target on the terminal sample gets an enter, but cannot
+        // inherit the previous surface's accepted MIME or action.
+        dnd_motion(target?target->resource:NULL,now,x,y);
+        g_dnd.route_revision=sample.revision;
+    }
+    if (sample.state==BROOK_WM_DRAG_RELEASED) dnd_drop(now);
 }
 
 static void dnd_sweep(uint32_t now)

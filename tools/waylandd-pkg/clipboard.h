@@ -312,17 +312,23 @@ static void data_device_start_drag(struct wl_client *c,struct wl_resource *r,str
         wl_resource_post_error(r,WL_DATA_DEVICE_ERROR_ROLE,"drag icon already has a surface role");
         return;
     }
+    if (!seat->drag_press_window || !seat->drag_press_token ||
+        !wm_drag_route(seat->drag_press_window,BROOK_WM_DRAG_BEGIN,seat->drag_press_token,NULL)) {
+        wl_data_source_send_cancelled(src);
+        return;
+    }
     if (icon_surface) icon_surface->role=5;
     dnd_end(0,1);
     source->used_for_drag=1;
     g_dnd.source=source;g_dnd.origin=origin;g_dnd.origin_device=r;g_dnd.seat=device->seat;
+    g_dnd.route_window=seat->drag_press_window;g_dnd.route_token=seat->drag_press_token;
     g_dnd.last_ms=g_now_ms();
     for (struct brook_seat_client *sc=g_seat_clients;sc;sc=sc->next) {
         sc->buttons &= ~1u;
         sc->drag_press_serial=0;sc->drag_press_surface=NULL;
         if (sc->client==c) pointer_enter_if_needed(sc,NULL,0,0);
     }
-    dnd_motion(origin,g_dnd.last_ms,seat->motion_lx,seat->motion_ly);
+    dnd_pump_route(g_dnd.last_ms);
 }
 static void data_device_set_selection(struct wl_client *c,struct wl_resource *r,
                                       struct wl_resource *src,uint32_t serial) {

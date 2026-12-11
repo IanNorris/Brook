@@ -16,7 +16,39 @@ static long test_syscall(long,...);
 #include "waylandd.c"
 #undef main
 #undef syscall
-static long test_syscall(long number,...) { (void)number;return 0; }
+static BrookWmDragSample test_drag_sample;
+static uint32_t test_press_token,test_drag_origin;
+static unsigned test_drag_ends;
+static int test_drag_held;
+static long test_syscall(long number,...) {
+    va_list args;
+    va_start(args,number);
+    long result=0;
+    if (number==BROOK_SYS_WM_POINTER_CAPTURE) {
+        long wm=va_arg(args,long), op=va_arg(args,long), token=va_arg(args,long);
+        if (op==BROOK_WM_DRAG_BEGIN || op==BROOK_WM_DRAG_SAMPLE || op==BROOK_WM_DRAG_END) {
+            if (wm!=test_drag_origin || !token || token!=test_press_token) result=-1;
+            else if (op==BROOK_WM_DRAG_BEGIN) {
+                if (test_drag_held) result=-1;
+                else test_drag_held=1;
+            } else if (!test_drag_held) result=-1;
+            else if (op==BROOK_WM_DRAG_SAMPLE) {
+                BrookWmDragSample *sample=(void *)va_arg(args,long);
+                *sample=test_drag_sample;
+            } else {
+                test_drag_held=0;
+                ++test_drag_ends;
+            }
+        }
+    } else if (number==BROOK_SYS_WM_WINDOW_STATE) {
+        long wm=va_arg(args,long);(void)va_arg(args,long);
+        BrookWindowState *state=(void *)va_arg(args,long);
+        *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=wm,
+                                  .incarnation=1000u+wm,.width=400,.height=400};
+    }
+    va_end(args);
+    return result;
+}
 
 static struct wl_display *server;
 static struct wl_event_loop *loop;
@@ -24,7 +56,10 @@ struct peer {
     struct wl_display *display;struct wl_client *server_side;
     struct wl_data_device_manager *manager;struct wl_data_device *device;
     struct wl_seat *seat;
-    struct wl_data_offer *pending,*selection;
+    struct wl_compositor *compositor;
+    struct wl_data_offer *pending,*selection,*drag_offer;
+    uint32_t drag_serial,drag_action;
+    unsigned drag_enters,drag_leaves,drag_drops,drag_finished;
     char offered[8][64];unsigned offered_count;unsigned selections;
     /* As a source: */
     char sent_mime[64];int sent_fd;unsigned cancelled;
@@ -48,7 +83,10 @@ static void offer_offer(void *data,struct wl_data_offer *offer,const char *mime)
     if (p->offered_count<8) snprintf(p->offered[p->offered_count++],64,"%s",mime);
 }
 static void offer_source_actions(void *d,struct wl_data_offer *o,uint32_t a) { (void)d;(void)o;(void)a; }
-static void offer_action(void *d,struct wl_data_offer *o,uint32_t a) { (void)d;(void)o;(void)a; }
+static void offer_action(void *d,struct wl_data_offer *o,uint32_t a) {
+    struct peer *p=d;
+    if (o==p->drag_offer) p->drag_action=a;
+}
 static const struct wl_data_offer_listener offer_listener={offer_offer,offer_source_actions,offer_action};
 static void device_data_offer(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
     struct peer *p=data;(void)device;
@@ -56,11 +94,17 @@ static void device_data_offer(void *data,struct wl_data_device *device,struct wl
     wl_data_offer_add_listener(offer,&offer_listener,p);
 }
 static void device_enter(void *d,struct wl_data_device *dev,uint32_t s,struct wl_surface *su,wl_fixed_t x,wl_fixed_t y,struct wl_data_offer *o) {
-    (void)d;(void)dev;(void)s;(void)su;(void)x;(void)y;(void)o;
+    struct peer *p=d;
+    (void)dev;(void)su;(void)x;(void)y;
+    p->drag_offer=o;p->drag_serial=s;p->drag_action=0;++p->drag_enters;
 }
-static void device_leave(void *d,struct wl_data_device *dev) { (void)d;(void)dev; }
+static void device_leave(void *d,struct wl_data_device *dev) {
+    struct peer *p=d;(void)dev;++p->drag_leaves;
+    if (p->drag_offer) wl_data_offer_destroy(p->drag_offer);
+    p->drag_offer=NULL;
+}
 static void device_motion(void *d,struct wl_data_device *dev,uint32_t t,wl_fixed_t x,wl_fixed_t y) { (void)d;(void)dev;(void)t;(void)x;(void)y; }
-static void device_drop(void *d,struct wl_data_device *dev) { (void)d;(void)dev; }
+static void device_drop(void *d,struct wl_data_device *dev) { ++((struct peer *)d)->drag_drops;(void)dev; }
 static void device_selection(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
     struct peer *p=data;(void)device;
     if (p->selection && p->selection!=offer) wl_data_offer_destroy(p->selection);
@@ -75,7 +119,10 @@ static void source_send(void *data,struct wl_data_source *s,const char *mime,int
 }
 static void source_cancelled(void *data,struct wl_data_source *s) { struct peer *p=data;++p->cancelled;wl_data_source_destroy(s); }
 static void source_dnd_drop(void *d,struct wl_data_source *s) { (void)d;(void)s; }
-static void source_dnd_finished(void *d,struct wl_data_source *s) { (void)d;(void)s; }
+static void source_dnd_finished(void *d,struct wl_data_source *s) {
+    ++((struct peer *)d)->drag_finished;
+    wl_data_source_destroy(s);
+}
 static void source_action(void *d,struct wl_data_source *s,uint32_t a) { (void)d;(void)s;(void)a; }
 static const struct wl_data_source_listener source_listener={source_target,source_send,source_cancelled,
     source_dnd_drop,source_dnd_finished,source_action};
@@ -84,10 +131,7 @@ static void registry_global(void *data,struct wl_registry *registry,uint32_t nam
     if (!strcmp(interface,"wl_data_device_manager"))
         p->manager=wl_registry_bind(registry,name,&wl_data_device_manager_interface,3);
     if (!strcmp(interface,"wl_seat")) p->seat=wl_registry_bind(registry,name,&wl_seat_interface,1);
-}
-/* A bare seat: get_data_device needs one, nothing else is used. */
-static void test_seat_bind(struct wl_client *client,void *data,uint32_t version,uint32_t id) {
-    (void)data;assert(wl_resource_create(client,&wl_seat_interface,(int)version,id));
+    if (!strcmp(interface,"wl_compositor")) p->compositor=wl_registry_bind(registry,name,&wl_compositor_interface,4);
 }
 static void registry_remove(void *d,struct wl_registry *r,uint32_t n) { (void)d;(void)r;(void)n; }
 static const struct wl_registry_listener registry_listener={registry_global,registry_remove};
@@ -157,7 +201,8 @@ int main(void) {
     server=wl_display_create();assert(server);g_display=server;
     loop=wl_display_get_event_loop(server);
     assert(wl_global_create(server,&wl_data_device_manager_interface,3,NULL,ddm_bind));
-    assert(wl_global_create(server,&wl_seat_interface,1,NULL,test_seat_bind));
+    assert(wl_global_create(server,&wl_seat_interface,1,NULL,seat_bind));
+    assert(wl_global_create(server,&wl_compositor_interface,4,NULL,compositor_bind));
     char dir[]="/tmp/brook-clip-test-XXXXXX";assert(mkdtemp(dir));
     assert(clipboard_listen(dir,"wayland-test"));
     struct stat st;assert(stat(g_clip.path,&st)==0 && (st.st_mode&0777)==0600);
@@ -275,7 +320,96 @@ int main(void) {
     clipboard_xwm_attach(-1);assert(g_clip.kind==CLIP_NONE && g_clip.xwm_fd<0);
     close(xwm[1]);
 
-    /* 6. CLEAR, and a Wayland source that goes away clears its selection. */
+    /* 6. Drag between distinct Wayland clients. The kernel route is
+     * mocked here, including a non-client terminal and an incarnation change. */
+    struct wl_surface *drag_surfaces[2]={wl_compositor_create_surface(a.compositor),
+                                         wl_compositor_create_surface(b.compositor)};
+    pump(both,2);
+    struct broker_drag_test {
+        struct brook_surface *a,*b;
+        struct brook_seat_client *seat;
+    } drag={
+        wl_resource_get_user_data(wl_client_get_object(a.server_side,wl_proxy_get_id((struct wl_proxy *)drag_surfaces[0]))),
+        wl_resource_get_user_data(wl_client_get_object(b.server_side,wl_proxy_get_id((struct wl_proxy *)drag_surfaces[1]))),
+        seat_for_resource(wl_client_get_object(a.server_side,wl_proxy_get_id((struct wl_proxy *)a.seat))),
+    };
+    assert(drag.a && drag.b && drag.seat);
+    drag.a->wm_id=1;drag.b->wm_id=2;
+    test_drag_origin=1;
+    const char uri[]="file:///data/home/Pictures/Two%20Words.png\r\n";
+    const uint32_t copy=WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    for (unsigned arm=0;arm<7;++arm) {
+        unsigned cancelled=a.cancelled, ends=test_drag_ends, drops=b.drag_drops;
+        uint64_t selection_generation=g_clip.generation;
+        source=wl_data_device_manager_create_data_source(a.manager);
+        wl_data_source_add_listener(source,&source_listener,&a);
+        wl_data_source_offer(source,"text/uri-list");
+        wl_data_source_set_actions(source,copy);
+        drag.seat->buttons=1;
+        drag.seat->drag_press_serial=89+arm;
+        drag.seat->drag_press_token=100+arm;
+        drag.seat->drag_press_window=1;
+        drag.seat->drag_press_surface=drag.a->resource;
+        test_press_token=100+arm;
+        test_drag_sample=(BrookWmDragSample){.target=1,.target_incarnation=1001,
+            .revision=1,.state=BROOK_WM_DRAG_HELD,.local_x=10,.local_y=20};
+        wl_data_device_start_drag(a.device,source,drag_surfaces[0],NULL,arm==0?1:89+arm);
+        pump(both,2);
+        if (arm==0) {
+            assert(a.cancelled==cancelled+1 && !test_drag_held && !dnd_active());
+            continue;
+        }
+        assert(dnd_active() && test_drag_held && a.drag_offer);
+        test_drag_sample.target=2;
+        test_drag_sample.target_incarnation=arm==5?2002:1002;
+        ++test_drag_sample.revision;
+        dnd_pump_route(30);
+        pump(both,2);
+        if (arm!=5) {
+            assert(b.drag_offer && has_offer(&b,"text/uri-list"));
+            wl_data_offer_accept(b.drag_offer,b.drag_serial,arm==3?"image/png":"text/uri-list");
+            uint32_t action=arm==4?WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE:copy;
+            wl_data_offer_set_actions(b.drag_offer,action,action);
+            pump(both,2);
+            if (arm==1) assert(b.drag_action==copy);
+        }
+        if (arm==2) test_drag_sample.target=0; /* Release in shell or other provider. */
+        if (arm==6) {
+            wl_surface_destroy(drag_surfaces[1]);
+            pump(both,2);
+            assert(!dnd_active() && !test_drag_held && a.cancelled==cancelled+1);
+            assert(test_drag_ends==ends+1 && b.drag_drops==drops);
+            continue;
+        }
+        test_drag_sample.state=BROOK_WM_DRAG_RELEASED;
+        ++test_drag_sample.revision;
+        dnd_pump_route(31);
+        pump(both,2);
+        assert(!dnd_active() && !test_drag_held && test_drag_ends==ends+1);
+        assert(g_clip.generation==selection_generation);
+        if (arm!=1) {
+            assert(b.drag_drops==drops && a.cancelled==cancelled+1);
+            continue;
+        }
+        assert(b.drag_drops==drops+1 && a.cancelled==cancelled);
+        assert(pipe2(pipe_fds,O_CLOEXEC)==0);
+        wl_data_offer_receive(b.drag_offer,"text/uri-list",pipe_fds[1]);close(pipe_fds[1]);
+        pump(both,2);
+        assert(!strcmp(a.sent_mime,"text/uri-list") && a.sent_fd>=0);
+        assert(write(a.sent_fd,uri,sizeof(uri)-1)==(ssize_t)(sizeof(uri)-1));close(a.sent_fd);a.sent_fd=-1;
+        got=drain(pipe_fds[0],buffer,sizeof(buffer),both,2);
+        assert(got==sizeof(uri)-1 && !memcmp(buffer,uri,got));
+        wl_data_offer_finish(b.drag_offer);
+        wl_data_offer_destroy(b.drag_offer);b.drag_offer=NULL;
+        pump(both,2);
+        assert(a.drag_finished==1 && !g_dnd.source);
+    }
+    drag.a->wm_id=0;
+    wl_surface_destroy(drag_surfaces[0]);
+    pump(both,2);
+    printf("WAYLAND_DND_TEST_PASS uri-list, accepted drop, stale press, outside release, incompatible offer, recycled and destroyed targets\n");
+
+    /* 7. CLEAR, and a Wayland source that goes away clears its selection. */
     assert(control("SET 1 text/plain\nz",18,reply,sizeof(reply),&got,both,2) && got==3);
     assert(control("CLEAR\n",6,reply,sizeof(reply),&got,both,2) && got==3 && g_clip.kind==CLIP_NONE);
     source=wl_data_device_manager_create_data_source(a.manager);
@@ -292,7 +426,7 @@ int main(void) {
     for (unsigned i=0;i<20 && g_clip.kind!=CLIP_NONE;++i) { struct peer *only[1]={&b};pump(only,1); }
     assert(g_clip.kind==CLIP_NONE);
 
-    /* 7. The brook-clip CLI (built beside this test) end to end. */
+    /* 8. The brook-clip CLI (built beside this test) end to end. */
     if (access("./brook-clip",X_OK)==0) {
         char file[300];snprintf(file,sizeof(file),"%s/shot.png",dir);
         FILE *f=fopen(file,"wb");assert(f && fwrite(png,1,sizeof(png)-1,f)==sizeof(png)-1);fclose(f);
