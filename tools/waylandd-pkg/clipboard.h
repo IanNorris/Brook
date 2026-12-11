@@ -403,6 +403,7 @@ static int clip_client_focused(struct wl_client *client) { return client==CLIP_T
 
 /* ---- messages from brook-xwm ---- */
 static void clip_xwm_message(const char *message,size_t length,int fd) {
+    if (dnd_xwm_message(message,length,fd)) return;
     struct clip_wire_parsed parsed;
     if (!clip_wire_parse(message,length,&parsed)) { if (fd>=0) close(fd);return; }
     switch (parsed.type) {
@@ -448,7 +449,11 @@ static void clipboard_xwm_attach(int fd) {
     if (g_clip.xwm_source) { wl_event_source_remove(g_clip.xwm_source);g_clip.xwm_source=NULL; }
     if (g_clip.xwm_fd>=0) close(g_clip.xwm_fd);
     g_clip.xwm_fd=fd;
-    if (fd<0) { if (g_clip.kind==CLIP_X11) clip_clear();return; }
+    if (fd<0) {
+        if (g_dnd.x_generation) dnd_end(0,1);
+        if (g_clip.kind==CLIP_X11) clip_clear();
+        return;
+    }
     g_clip.xwm_source=wl_event_loop_add_fd(wl_display_get_event_loop(g_display),fd,WL_EVENT_READABLE,clip_xwm_ready,NULL);
     if (g_clip.kind!=CLIP_NONE) clip_xwm_offer();
 }

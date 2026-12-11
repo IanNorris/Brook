@@ -19,6 +19,18 @@
 #include "input_preferences.h"
 #include "xwm-wire.h"
 #include "xwm-selection.h"
+#include "xdnd-wire.h"
+
+struct xwm_dnd {
+    struct xclip transfer;
+    uint64_t generation,deadline;
+    xcb_window_t target,proxy;
+    xcb_atom_t selection,aware,proxy_property,enter,position,leave,drop,status,finished,copy,uri;
+    uint32_t version,formats;
+    int accepted,dropped;
+};
+
+
 
 struct window {
     struct window *next;
@@ -62,6 +74,7 @@ struct xwm {
     unsigned scaled_client_count;
     uint64_t activity;
     struct xclip clip;   /* CLIPBOARD bridge (BROOK_XWM_CLIPBOARD_FD) */
+    struct xwm_dnd dnd;
 };
 static xcb_atom_t atom(struct xwm *wm,const char *name) {
     xcb_intern_atom_reply_t *reply=xcb_intern_atom_reply(wm->xcb,
@@ -90,6 +103,7 @@ static struct window *find(struct xwm *wm,xcb_window_t id) {
     for (struct window *w=wm->windows;w;w=w->next) if (w->state.window==id) return w;
     return NULL;
 }
+#include "xwm-dnd.h"
 static int emit(struct xwm *wm,const struct bxwm_message *message) {
     int result=bxwm_enqueue(&wm->stream,message) && bxwm_flush(wm->control,&wm->stream)>=0;
     if (!result) wm->failed=1;
@@ -489,7 +503,7 @@ static void trace_event(struct xwm *wm,xcb_generic_event_t *generic) {
     free(pointer);free(focus);
 }
 static int event(struct xwm *wm,xcb_generic_event_t *generic) {
-    if (xclip_event(wm->xcb,&wm->clip,generic)) return 1;
+    if (xwm_dnd_event(wm,generic) || xclip_event(wm->xcb,&wm->clip,generic)) return 1;
     unsigned type=generic->response_type&127;
     if (type==XCB_GE_GENERIC) { if (wm->trace) trace_event(wm,generic);return 1; }
     struct window *w=NULL;
@@ -875,6 +889,7 @@ int main(int argc,char **argv) {
             (int)clip_fd!=(int)wm_fd && (int)clip_fd!=(int)control) {
             (void)fcntl((int)clip_fd,F_SETFD,FD_CLOEXEC);
             xclip_init(wm.xcb,&wm.clip,wm.root,(int)clip_fd);
+            if (wm.clip.fd>=0) xwm_dnd_initialize(&wm);
             xcb_flush(wm.xcb);
         }
     }
@@ -896,16 +911,18 @@ int main(int argc,char **argv) {
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
             success=event(&wm,e);free(e);continue;
         }
-        xclip_service(wm.xcb,&wm.clip);
+        xclip_service(wm.xcb,&wm.clip,xwm_dnd_command,&wm);
+        xwm_dnd_service(&wm);
         if (xcb_flush(wm.xcb)<=0) { success=0;break; }
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
             success=event(&wm,e);free(e);continue;
         }
         if (work==64 || commands==64) continue;
-        struct pollfd fds[2+XCLIP_MAX_SERVES+2]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
+        struct pollfd fds[2+2*(XCLIP_MAX_SERVES+2)]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
             {wm.control,POLLIN|(wm.stream.count?POLLOUT:0),0}};
-        const unsigned nfds=2+xclip_poll_fds(&wm.clip,fds+2,XCLIP_MAX_SERVES+2);
-        int timeout=wm.cursor_live?100:-1;
+        unsigned nfds=2+xclip_poll_fds(&wm.clip,fds+2,XCLIP_MAX_SERVES+2);
+        nfds+=xclip_io_fds(&wm.dnd.transfer,fds+nfds,XCLIP_MAX_SERVES+2);
+        int timeout=wm.cursor_live?100:wm.dnd.generation?250:-1;
         const int clip_timeout=xclip_timeout_ms(&wm.clip);
         if (clip_timeout>=0 && (timeout<0 || clip_timeout<timeout)) timeout=clip_timeout;
         if (poll(fds,nfds,timeout)<0 && errno!=EINTR) { success=0;break; }

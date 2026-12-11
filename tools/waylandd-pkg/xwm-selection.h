@@ -55,7 +55,11 @@ struct xclip {
     xcb_window_t window;
     xcb_atom_t clipboard,targets,timestamp,incr,text,utf8,multiple,targets_property,data_property;
     uint8_t xfixes_event;
-    int owns;                     /* this helper owns CLIPBOARD for waylandd */
+    int owns;
+    int (*request)(void *context,const char *mime,int fd);
+    void *request_context;
+    xcb_window_t requestor_target,requestor_proxy;
+    uint32_t requestor_client_mask;
     xcb_timestamp_t owned_at;
     char offer[CLIP_WIRE_MAX_MIMES][CLIP_WIRE_MIME_MAX+1];unsigned offer_count;
     struct xclip_serve *serves;unsigned serve_count;
@@ -113,7 +117,7 @@ static void xclip_serve_finish(xcb_connection_t *c,struct xclip *x,struct xclip_
         do {
             const size_t piece=s->bytes.size-at>XCLIP_PIECE?XCLIP_PIECE:s->bytes.size-at;
             xcb_change_property(c,at?XCB_PROP_MODE_APPEND:XCB_PROP_MODE_REPLACE,s->requestor,s->property,
-                                s->type,8,(uint32_t)piece,s->bytes.data+at);
+                                s->type,8,(uint32_t)piece,piece?s->bytes.data+at:NULL);
             at+=piece;
         } while (at<s->bytes.size);
         property=s->property;
@@ -134,7 +138,9 @@ static void xclip_targets_reply(xcb_connection_t *c,struct xclip *x,xcb_window_t
 }
 static void xclip_selection_request(xcb_connection_t *c,struct xclip *x,xcb_selection_request_event_t *e) {
     xcb_atom_t property=e->property?e->property:e->target;  /* obsolete requestors pass None */
-    if (e->selection!=x->clipboard || !x->owns || e->target==x->multiple) {
+    if (e->selection!=x->clipboard || !x->owns || e->target==x->multiple ||
+        (x->requestor_target && ((e->requestor^x->requestor_target)&~x->requestor_client_mask) &&
+         (!x->requestor_proxy || ((e->requestor^x->requestor_proxy)&~x->requestor_client_mask)))) {
         xclip_notify(c,e->requestor,e->selection,e->target,XCB_ATOM_NONE,e->time);return;
     }
     if (e->target==x->targets) {
@@ -162,8 +168,13 @@ static void xclip_selection_request(xcb_connection_t *c,struct xclip *x,xcb_sele
     s->requestor=e->requestor;s->property=property;s->target=e->target;s->type=type;s->time=e->time;
     s->fd=pipe_fds[0];s->deadline=xclip_now_ms()+XCLIP_DEADLINE_MS;
     s->next=x->serves;x->serves=s;++x->serve_count;
-    char message[CLIP_WIRE_MAX];const char *one[1]={mime};
-    xclip_send(x,message,clip_wire_format(message,sizeof(message),CLIP_WIRE_REQUEST,one,1),pipe_fds[1]);
+    if (x->request) {
+        if (!x->request(x->request_context,mime,pipe_fds[1]))
+            xclip_serve_finish(c,x,s,0);
+    } else {
+        char message[CLIP_WIRE_MAX];const char *one[1]={mime};
+        xclip_send(x,message,clip_wire_format(message,sizeof(message),CLIP_WIRE_REQUEST,one,1),pipe_fds[1]);
+    }
     close(pipe_fds[1]);
 }
 
@@ -342,29 +353,23 @@ static int xclip_event(xcb_connection_t *c,struct xclip *x,xcb_generic_event_t *
     }
 }
 /* Adds the bridge's descriptors; returns the count added. */
-static unsigned xclip_poll_fds(struct xclip *x,struct pollfd *fds,unsigned capacity) {
+static unsigned xclip_io_fds(struct xclip *x,struct pollfd *fds,unsigned capacity) {
     unsigned n=0;
-    if (x->fd<0) return 0;
-    if (n<capacity) fds[n++]=(struct pollfd){x->fd,POLLIN,0};
     for (struct xclip_serve *s=x->serves;s && n<capacity;s=s->next) fds[n++]=(struct pollfd){s->fd,POLLIN,0};
     if (x->fetches && x->fetches->state==3 && n<capacity) fds[n++]=(struct pollfd){x->fetches->fd,POLLOUT,0};
     return n;
+}
+static unsigned xclip_poll_fds(struct xclip *x,struct pollfd *fds,unsigned capacity) {
+    if (x->fd<0 || !capacity) return 0;
+    fds[0]=(struct pollfd){x->fd,POLLIN,0};
+    return 1+xclip_io_fds(x,fds+1,capacity-1);
 }
 static int xclip_timeout_ms(const struct xclip *x) {
     return x->serves || x->fetches?250:-1;
 }
 /* Services everything without blocking: channel, pipes, deadlines. 0: the
  * channel to waylandd failed (the bridge turns itself off, the WM goes on). */
-static void xclip_service(xcb_connection_t *c,struct xclip *x) {
-    if (x->fd<0) return;
-    for (unsigned rounds=0;rounds<32;++rounds) {
-        char message[CLIP_WIRE_MAX];int fd=-1;
-        ssize_t n=clip_wire_receive(x->fd,message,sizeof(message),&fd);
-        if (n<0 && errno==EMSGSIZE) continue;
-        if (n<0) break;
-        if (n==0) { close(x->fd);x->fd=-1;return; }
-        xclip_command(c,x,message,(size_t)n,fd);
-    }
+static void xclip_service_io(xcb_connection_t *c,struct xclip *x) {
     const uint64_t now=xclip_now_ms();
     for (struct xclip_serve *s=x->serves,*next;s;s=next) {
         next=s->next;
@@ -393,5 +398,19 @@ static void xclip_service(xcb_connection_t *c,struct xclip *x) {
         fprintf(stderr,"[brook-xwm] clipboard: X owner did not answer, transfer dropped\n");
         xclip_fetch_free(x);xclip_fetch_start(c,x);
     }
+}
+static void xclip_service(xcb_connection_t *c,struct xclip *x,
+                          int (*route)(void *,const char *,size_t,int),void *context) {
+    if (x->fd<0) return;
+    for (unsigned rounds=0;rounds<32;++rounds) {
+        char message[CLIP_WIRE_MAX];int fd=-1;
+        ssize_t n=clip_wire_receive(x->fd,message,sizeof(message),&fd);
+        if (n<0 && errno==EMSGSIZE) continue;
+        if (n<0) break;
+        if (n==0) { close(x->fd);x->fd=-1;return; }
+        if (!route || !route(context,message,(size_t)n,fd))
+            xclip_command(c,x,message,(size_t)n,fd);
+    }
+    xclip_service_io(c,x);
 }
 #endif

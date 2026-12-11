@@ -1,6 +1,7 @@
 /* Transient wl_data_device drag, independent of clipboard ownership. */
 #ifndef BROOK_WAYLANDD_DND_H
 #define BROOK_WAYLANDD_DND_H
+#include "xdnd-wire.h"
 
 #define DND_ACTIONS (WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE)
 #define DND_WIRE_ACTIONS (DND_ACTIONS | WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK)
@@ -14,12 +15,18 @@ static struct {
     uint32_t enter_serial, action, actions, preferred;
     uint32_t last_ms;
     uint32_t route_window,route_token;
-    uint64_t route_revision;
+    uint64_t route_revision,x_generation;
+    uint32_t x_target,x_formats;
     int dropped;
 } g_dnd;
 
+static uint64_t g_dnd_x_generation;
 static void dnd_invalidate_offer(int leave)
 {
+    if (g_dnd.x_generation) {
+        (void)xdnd_send(g_clip.xwm_fd,XDND_LEAVE,g_dnd.x_generation,g_dnd.x_target,0,0,0,0,-1);
+        g_dnd.x_generation=0;g_dnd.x_target=g_dnd.x_formats=0;
+    }
     if (leave && g_dnd.target_device) wl_data_device_send_leave(g_dnd.target_device);
     g_dnd.target = g_dnd.target_device = g_dnd.offer_resource = NULL;
     g_dnd.mime = NULL;
@@ -164,14 +171,63 @@ static void dnd_motion(struct wl_resource *surface,uint32_t now,wl_fixed_t x,wl_
     }
 }
 
+static void dnd_xmotion(struct brook_surface *target,uint32_t now,int32_t x,int32_t y)
+{
+    if (!dnd_active() || !xwayland_surface_ready(target)) return;
+    const uint32_t xid=target->xwindow->state.window;
+    if (g_dnd.x_target!=xid || g_dnd.target!=target->resource) {
+        dnd_invalidate_offer(1);
+        wl_data_source_send_target(g_dnd.source->resource,NULL);
+        const uint32_t copy=WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+        if (!(g_dnd.source->actions&copy) || g_dnd_x_generation==UINT64_MAX) return;
+        for (unsigned i=0;i<g_dnd.source->mimes.count;++i)
+            g_dnd.x_formats|=xdnd_format(g_dnd.source->mimes.names[i]);
+        if (!g_dnd.x_formats) return;
+        const uint64_t generation=++g_dnd_x_generation;
+        if (!xdnd_send(g_clip.xwm_fd,XDND_ENTER,generation,xid,g_dnd.x_formats,0,0,0,-1)) return;
+        g_dnd.x_target=xid;g_dnd.x_generation=generation;g_dnd.target=target->resource;
+    }
+    if (x>=INT16_MIN && x<=INT16_MAX && y>=INT16_MIN && y<=INT16_MAX)
+        (void)xdnd_send(g_clip.xwm_fd,XDND_MOVE,g_dnd.x_generation,xid,0,x,y,0,-1);
+    g_dnd.last_ms=now;
+}
+
+static int dnd_xwm_message(const char *message,size_t length,int fd)
+{
+    if (!length || (unsigned char)message[0]!=(XDND_WIRE_MAGIC&0xffu)) return 0;
+    struct xdnd_packet packet;
+    if (xdnd_decode(message,length,fd,&packet) && g_dnd.source && g_dnd.x_generation &&
+        packet.generation==g_dnd.x_generation && packet.window==g_dnd.x_target) {
+        if (packet.operation==XDND_STATUS && !g_dnd.dropped) {
+            g_dnd.action=packet.accepted?WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY:0;
+            g_dnd.mime=packet.accepted?xdnd_mime(g_dnd.x_formats & (0u-g_dnd.x_formats)):NULL;
+            wl_data_source_send_target(g_dnd.source->resource,g_dnd.mime);
+            if (wl_resource_get_version(g_dnd.source->resource)>=WL_DATA_SOURCE_ACTION_SINCE_VERSION)
+                wl_data_source_send_action(g_dnd.source->resource,g_dnd.action);
+        } else if (packet.operation==XDND_FINISH) {
+            if (g_dnd.dropped) dnd_end(packet.accepted,1);
+            else dnd_invalidate_offer(0);
+        } else if (packet.operation==XDND_REQUEST && g_dnd.action && (g_dnd.x_formats&packet.formats)) {
+            wl_data_source_send_send(g_dnd.source->resource,xdnd_mime(packet.formats),fd);
+            wl_client_flush(wl_resource_get_client(g_dnd.source->resource));
+        }
+    }
+    if (fd>=0) close(fd);
+    return 1;
+}
+
 static void dnd_drop(uint32_t now)
 {
     if (!dnd_active()) return;
-    if (!g_dnd.target_device || !g_dnd.mime || !g_dnd.action) { dnd_end(0,1);return; }
+    if ((!g_dnd.target_device && !g_dnd.x_generation) || !g_dnd.mime || !g_dnd.action) {
+        dnd_end(0,1);return;
+    }
+    if (g_dnd.x_generation && !xdnd_send(g_clip.xwm_fd,XDND_DROP,g_dnd.x_generation,
+        g_dnd.x_target,0,0,0,0,-1)) { dnd_end(0,1);return; }
     g_dnd.dropped = 1;
     dnd_release_route();
     g_dnd.last_ms = now;
-    wl_data_device_send_drop(g_dnd.target_device);
+    if (g_dnd.target_device) wl_data_device_send_drop(g_dnd.target_device);
     if (wl_resource_get_version(g_dnd.source->resource) >= WL_DATA_SOURCE_DND_DROP_PERFORMED_SINCE_VERSION)
         wl_data_source_send_dnd_drop_performed(g_dnd.source->resource);
 }
@@ -192,10 +248,18 @@ static void dnd_pump_route(uint32_t now)
         if (!target || !target->resource || !wm_read_geometry(sample.target,&geometry) ||
             geometry.incarnation!=sample.target_incarnation)
             target=NULL;
-        if (target) target=pointer_target(target,NULL,sample.local_x,sample.local_y,&x,&y);
-        // A new target on the terminal sample gets an enter, but cannot
-        // inherit the previous surface's accepted MIME or action.
-        dnd_motion(target?target->resource:NULL,now,x,y);
+        if (target && xwayland_surface_ready(target)) {
+            int32_t x_root,y_root;
+            xw_to_x(target->xwindow,geometry.client_x+sample.local_x,geometry.client_y+sample.local_y,
+                    &x_root,&y_root);
+            dnd_xmotion(target,now,x_root,y_root);
+        } else {
+            if (g_dnd.x_generation) dnd_invalidate_offer(0);
+            if (target) target=pointer_target(target,NULL,sample.local_x,sample.local_y,&x,&y);
+            // A new target on the terminal sample cannot inherit the
+            // previous surface's accepted MIME or action.
+            dnd_motion(target?target->resource:NULL,now,x,y);
+        }
         g_dnd.route_revision=sample.revision;
     }
     if (sample.state==BROOK_WM_DRAG_RELEASED) dnd_drop(now);
