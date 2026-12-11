@@ -2040,10 +2040,11 @@ struct StandbyOps {
                (state == nvdisp::DpLinkState::Trained || state == nvdisp::DpLinkState::Idle);
     }
     bool SinkPresent(unsigned h) { return DpHpd(h); }
+    // The owned/blanked masks are published from the machine's state at the
+    // end of the same locked tick (PublishStandbyMasksLocked), before any
+    // present or watcher step can see the head.
     void Pause(unsigned h)
     {
-        __atomic_or_fetch(&g_standbyBlanked, 1u << h, __ATOMIC_RELEASE);
-        __atomic_or_fetch(&g_standbyOwned, 1u << h, __ATOMIC_RELEASE);
         g_driver.f[h].DropQueuedPresent();
         g_presenter[h].capture.Reset();
         for (auto& epoch : g_presenter[h].glassEpoch) epoch = 0;
@@ -2053,7 +2054,6 @@ struct StandbyOps {
     }
     void Resume(unsigned h)
     {
-        __atomic_and_fetch(&g_standbyBlanked, ~(1u << h), __ATOMIC_RELEASE);
         RefreshDpPresenterLocked(h);
         repaint = true;
     }
@@ -2142,8 +2142,6 @@ struct StandbyOps {
         // fallback is nv-dp-watch's managed recovery: it holds presents,
         // retries native then RM training on its own schedule, readmits after
         // 2 s of stable lanes, and refills its budget on a real plug.
-        __atomic_and_fetch(&g_standbyOwned, ~(1u << h), __ATOMIC_RELEASE);
-        __atomic_and_fetch(&g_standbyBlanked, ~(1u << h), __ATOMIC_RELEASE);
         (void)PauseDpPresentLocked(h);
         g_dpReconnect[h].RequestManual(ApicTickCount());
         g_dpWatch[h].nextSample = 0;
