@@ -42,7 +42,11 @@ struct TaskbarPage {
     uint32_t output, width, height;
     int selected;
     TaskbarItemIdentity first;
-    bool operator==(const TaskbarPage&) const = default;
+    bool operator==(const TaskbarPage& other) const
+    {
+        return output == other.output && width == other.width && height == other.height &&
+               selected == other.selected && first == other.first;
+    }
 };
 
 // Own one primary press through release. A cancelled drag must not turn back

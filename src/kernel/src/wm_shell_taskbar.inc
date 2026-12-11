@@ -9,7 +9,6 @@
 // ---------------------------------------------------------------------------
 
 #include "desktop_telemetry_runtime.inc"
-#include "taskbar_gesture.h"
 
 using TaskbarLayout = ChromeTaskbarLayout;
 
@@ -97,7 +96,7 @@ static const LauncherItem* TaskbarPinItem(const LauncherSnapshot& catalog, unsig
     return TaskbarCatalogItem(catalog, g_launcherModel.DesktopPins().Key(pin));
 }
 
-static bool WmTaskbarHandlePin(int target)
+static bool WmTaskbarHandlePin(int target, const char* expectedKey)
 {
     const int page = TaskbarPinIndex(target, TaskbarPinPageBase);
     if (page >= 0) {
@@ -107,6 +106,7 @@ static bool WmTaskbarHandlePin(int target)
     }
     const int pin = TaskbarPinIndex(target);
     if (pin < 0) return false;
+    if (expectedKey && strcmp(g_launcherModel.DesktopPins().Key(unsigned(pin)), expectedKey)) return true;
     LauncherReadGuard reader;
     const auto& catalog = reader.get();
     const auto* item = TaskbarPinItem(catalog, unsigned(pin));
@@ -2204,7 +2204,7 @@ static TaskbarPage TaskbarGesturePage(const TaskbarLayout& layout, uint32_t outp
 static bool TaskbarGestureBlocked()
 {
     return WmTaskbarHidden() || WmLauncherVisible() || WmWindowMenuOpen() ||
-           g_taskbarContextMenu.open || WmRestartPromptModal() || WmTaskbarSystemPopupModal();
+           g_taskbarContextMenu.open || WmRestartPromptModal() || WmTaskbarPopupDismissible();
 }
 
 bool WmTaskbarGestureHeld() { return g_taskbarGesture.Held(); }
@@ -2244,6 +2244,7 @@ bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint
     if (TaskbarGestureBlocked()) g_taskbarGesture.Cancel();
 
     int pinToActivate = -1;
+    TaskbarItemIdentity expectedPin{};
     {
         LauncherReadGuard reader;
         VfbGuard guard;
@@ -2259,8 +2260,10 @@ bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint
         const auto result = g_taskbarGesture.Release(id, page, x, y, WmMetric(6));
         if (result.action == TaskbarGesture::Action::Move) TaskbarMoveItem(reader.get(), result.source, id);
         if (result.action == TaskbarGesture::Action::Activate) {
-            if (id.kind == TaskbarItemIdentity::Kind::Pin) pinToActivate = target;
-            else {
+            if (id.kind == TaskbarItemIdentity::Kind::Pin) {
+                pinToActivate = target;
+                expectedPin = id;
+            } else {
                 auto& window = g_windows[target];
                 if (window.minimized) {
                     RestoreWindowLocked(target);
@@ -2273,7 +2276,7 @@ bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint
             }
         }
     }
-    if (pinToActivate != -1) WmTaskbarHandlePin(pinToActivate);
+    if (pinToActivate != -1) WmTaskbarHandlePin(pinToActivate, expectedPin.pin);
     return true;
 }
 

@@ -70,6 +70,7 @@
 #include "chrome_shell.h"
 #include "chrome_launcher.h"
 #include "launcher_model.h"
+#include "taskbar_gesture.h"
 #include "desktop_identity.h"
 #include "chrome_surface.h"
 #include "desktop_shell_surfaces.h"
@@ -963,7 +964,7 @@ void WmLaunchFeedbackPoll()
     if(hadEntries||busyChanged)CompositorMarkDirty(); // Also erase the final expired notice.
 }
 
-static bool WmTaskbarHandlePin(int target);
+static bool WmTaskbarHandlePin(int target, const char* expectedKey = nullptr);
 
 void WmTaskbarPendingClick(int target)
 {

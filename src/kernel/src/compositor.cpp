@@ -3958,6 +3958,10 @@ static void CompositorInputWM()
             (ev.modifiers & INPUT_MOD_SUPER) && SessionLockBegin()) {
             (void)WmPointerCaptureReleaseByUser();
             CompositorReconcilePointerCapture();
+            if (WmTaskbarGestureHeld()) {
+                WmTaskbarResetGesture();
+                g_wmBtnLatch = g_wmBtnReleaseLatch = g_wmPrimaryDown = g_wmLastBtnDown = false;
+            }
             g_globalShortcuts = {};
             return;
         }
@@ -4108,8 +4112,15 @@ static void CompositorInputWM()
                     WmPointerSetHover(-1);
                     continue;
                 }
-                // The WM still needs its own primary-button transitions.
-                if(ev.scanCode==0 && kind==DesktopPointerEvent::Down)g_wmBtnLatch=true;
+                // Reserve a real taskbar item at the press event, before
+                // a later queued motion can move the WM's press target.
+                const bool taskbarStarted =
+                    kind == DesktopPointerEvent::Down && ev.scanCode == 0 && !taskbarGesture &&
+                    !g_wmPrimaryDown && !g_wmLastBtnDown && !g_wmBtnLatch && !launcher && !taskbarPanel &&
+                    !WmDockPointerOwned(dx,dy,dv.w,dv.h) && ShellTaskbarBand(mx,my) &&
+                    WmTaskbarStartGesture(sx, sy, sv.w, sv.h, sv.output);
+                if (taskbarStarted) g_wmPrimaryDown = g_wmLastBtnDown = true;
+                else if(ev.scanCode==0 && kind==DesktopPointerEvent::Down)g_wmBtnLatch=true;
                 if(ev.scanCode==0 && kind==DesktopPointerEvent::Up)g_wmBtnReleaseLatch=true;
                 if(kind==DesktopPointerEvent::Scroll && launcher)
                     WmLauncherScroll(LauncherScroll120(ev),sv.w,sv.h);
@@ -4524,7 +4535,13 @@ bool CompositorBeginWindowResize(int windowIdx, bool left, bool right,
 
 static void CompositorHandleMouseWM()
 {
-    if (!MouseIsAvailable()) return;
+    if (!MouseIsAvailable()) {
+        if (WmTaskbarGestureHeld()) {
+            WmTaskbarResetGesture();
+            g_wmBtnLatch = g_wmBtnReleaseLatch = g_wmPrimaryDown = g_wmLastBtnDown = false;
+        }
+        return;
+    }
     CompositorReconcilePointerCapture();
     if(WmPointerCaptureActive()) {
         WmTaskbarResetGesture();
