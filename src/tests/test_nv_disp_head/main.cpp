@@ -336,12 +336,13 @@ static void TestPowerCycledGopLink()
         const DpOut& table;
         uint32_t waited=0;
         bool failPatternRead=false;
+        unsigned powerWrites=0;
         uint32_t rd(uint32_t a){return core.rd(a);}
         void wr(uint32_t a,uint32_t v){core.wr(a,v);}
         void udelay(uint32_t us){waited+=us;}
         int aux(bool read,uint32_t addr,uint8_t* data,uint32_t count){
             auto& sink=core.sink;
-            if(!read&&addr==kDpcdPower){assert(count==1&&*data==1);waited=0;}
+            if(!read&&addr==kDpcdPower){assert(count==1&&*data==1);++powerWrites;waited=0;}
             else assert(sink.dpcd[kDpcdPower]==1&&waited>=1000);
             if(read&&addr==kDpcdTpSet&&failPatternRead)return -6;
             if(read){sink.Update();memcpy(data,sink.dpcd+addr,count);}
@@ -357,6 +358,9 @@ static void TestPowerCycledGopLink()
     assert(c.sink.dpcd[kDpcdLinkBw]==0x14&&c.sink.dpcd[kDpcdTpSet]==0);
     assert((result.conf[0]&3)==2&&((result.conf[0]>>3)&3)==1);
     for(uint32_t addr:c.written)assert(addr>=0x61c92c&&addr<0x61ca00);
+    assert(io.powerWrites==1);
+    assert(DpTrain<true>(io,link,result,true)&&result.cr&&result.eq);
+    assert(io.powerWrites==1); // The live preflight already verified D0.
 
     // The strict algorithm refuses the failed sink pattern read, while the
     // original head bring-up still writes its training pattern as before.

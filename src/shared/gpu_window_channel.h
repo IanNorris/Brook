@@ -26,7 +26,9 @@
  *    SAFE keeps its version 1 meaning: no remaining renderer GPU use.
  *  - PRESENTED is sent at most once per offer, before its SAFE, after the OS
  *    accepted the first frame that sampled it. It carries no fds and grants
- *    nothing; the provider may use it to pace frame callbacks.
+ *    nothing; the provider may use it to pace frame callbacks. When both
+ *    processes opt in to occlusion, OCCLUDED reports whole-scene coverage,
+ *    and PRESENTED can be repeated after a retained offer becomes visible.
  * Version 1 offers keep the original behaviour: SAFE after the frame that
  * received them, no PRESENTED. */
 #define BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN 2u
@@ -63,6 +65,9 @@ static inline uint64_t brook_gpu_window_layer_modifier(uint32_t flags){
 #define BROOK_GPU_WINDOW_OFFER 1u
 #define BROOK_GPU_WINDOW_SAFE 2u
 #define BROOK_GPU_WINDOW_PRESENTED 3u
+// Opt-in visibility feedback for a retained offer. It does not retire the
+// buffer or signal that any producer or renderer fence has completed.
+#define BROOK_GPU_WINDOW_OCCLUDED 4u
 struct BrookGpuWindowPacket {
     uint32_t magic,version,type,reserved;
     struct BrookGpuWindowIdentity identity;
@@ -74,8 +79,9 @@ static inline int brook_gpu_window_packet_valid(const struct BrookGpuWindowPacke
        (p->version!=BROOK_GPU_WINDOW_WIRE_VERSION && p->version!=BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN &&
         p->version!=BROOK_GPU_WINDOW_WIRE_VERSION_LAYERS) ||
        p->reserved || p->reserved2 || !brook_gpu_window_identity_valid(&p->identity))return 0;
-    if(p->type==BROOK_GPU_WINDOW_PRESENTED && p->version<BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN)return 0;
-    if(p->type==BROOK_GPU_WINDOW_SAFE || p->type==BROOK_GPU_WINDOW_PRESENTED)
+    if((p->type==BROOK_GPU_WINDOW_PRESENTED || p->type==BROOK_GPU_WINDOW_OCCLUDED) &&
+       p->version<BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN)return 0;
+    if(p->type==BROOK_GPU_WINDOW_SAFE || p->type==BROOK_GPU_WINDOW_PRESENTED || p->type==BROOK_GPU_WINDOW_OCCLUDED)
         return !p->words && !p->offset && !p->stride && !p->width && !p->height && !p->fourcc;
     if(p->type!=BROOK_GPU_WINDOW_OFFER || !p->words || p->words>UINT32_MAX || !p->width || !p->height ||
        p->width>16384 || p->height>16384 || p->stride<p->width || p->stride>16384 ||
@@ -106,11 +112,11 @@ static inline int brook_gpu_window_send_offer(int socket,const struct BrookGpuWi
     if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR))return 0;
     return -1;
 }
-/* Renderer replies (SAFE or PRESENTED) without fds, in the offer's version. */
+/* Renderer replies without fds, in the offer's version. */
 static inline int brook_gpu_window_send_reply(int socket,uint32_t version,uint32_t type,const struct BrookGpuWindowIdentity *identity){
     struct BrookGpuWindowPacket p={.magic=BROOK_GPU_WINDOW_WIRE_MAGIC,.version=version,.type=type};
     if(identity)p.identity=*identity;
-    if((type!=BROOK_GPU_WINDOW_SAFE && type!=BROOK_GPU_WINDOW_PRESENTED) || !brook_gpu_window_packet_valid(&p)){errno=EINVAL;return -1;}
+    if(type==BROOK_GPU_WINDOW_OFFER || !brook_gpu_window_packet_valid(&p)){errno=EINVAL;return -1;}
     ssize_t n=send(socket,&p,sizeof(p),MSG_DONTWAIT|MSG_NOSIGNAL);
     if(n==(ssize_t)sizeof(p))return 1;
     if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR))return 0;

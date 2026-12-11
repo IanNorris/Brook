@@ -246,7 +246,36 @@ static int per_head_regional_plan(void){
     puts("QUAD_PLAN_PER_HEAD_REGIONAL_PASS");
     return 0;
 }
+static int whole_scene_occlusion(void){
+    enum {W=320,H=180,HALF=160};
+    uint32_t scene[BROOK_VK_SCENE_HEADER+3*BROOK_VK_LAYER_WORDS]={W,H,3,0};
+    struct BrookVkSceneLayer base={0,W,W,H,0,0,W,H,0,0,W,H,0,0,W,H,255};
+    struct BrookVkSceneLayer overlay=base;
+    overlay.opacity|=BROOK_VK_OPAQUE_SOURCE;
+    overlay.width=HALF;
+    set_layer(scene,0,&base);
+    set_layer(scene,1,&overlay);
+    overlay.x=HALF;
+    overlay.opacity=254|BROOK_VK_OPAQUE_SOURCE;
+    set_layer(scene,2,&overlay);
+    const struct QuadRect outputs[2]={{0,0,HALF,H},{HALF,0,W,H}};
+    struct QuadRect holes[3]={{0}};
+    struct DesktopDamageSet damage={1,{{0,0,HALF,H}}};
+    static struct QuadPlan plan;
+    CHECK(quad_plan_build(scene,sizeof(scene)/4,NULL,&damage,1,&plan));
+    CHECK(!plan.used[0] && quad_layer_fully_covered(scene,NULL,0,outputs,1));
+    CHECK(!quad_layer_fully_covered(scene,NULL,0,outputs,2));
+    CHECK(!quad_layer_fully_covered(scene,NULL,0,outputs,0));
+    overlay.opacity=255|BROOK_VK_OPAQUE_SOURCE;
+    set_layer(scene,2,&overlay);
+    CHECK(quad_layer_fully_covered(scene,NULL,0,outputs,2));
+    holes[2]=(struct QuadRect){HALF+1,1,HALF+2,2};
+    CHECK(!quad_layer_fully_covered(scene,holes,0,outputs,2));
+    puts("QUAD_PLAN_WHOLE_SCENE_OCCLUSION_PASS");
+    return 0;
+}
 int main(void){
+    if(whole_scene_occlusion())return 1;
     if(per_head_regional_plan())return 1;
     if(dual_4k_scene())return 1;
     if(desktop_scene())return 1;

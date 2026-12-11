@@ -77,6 +77,21 @@ void Trial2cDefaults()
     assert(Matches(Trial2cBootValue(empty, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime, Trial2cPreset::All, false), "on"));
     assert(RequestedAdmissions(empty) == 0);
 
+    constexpr char throttle[] = "nv-glass-occluded-throttle";
+    const auto& throttleFlag = kFlags[Index(throttle)];
+    assert(throttleFlag.phase == Phase::Boot && throttleFlag.application == ApplyKind::Reboot);
+    assert(throttleFlag.platform == Platform::Nvidia && strcmp(throttleFlag.currentDefault, "off") == 0);
+    Config throttleChoice{};
+    assert(ParseRecord(View(Sign(42, "nv-glass-occluded-throttle=on\n")),
+                       esp, Check, signer, throttleChoice) == Error::None);
+    assert(Matches(Trial2cBootValue(throttleChoice, throttle, Platform::Nvidia,
+                                   Phase::Boot, Trial2cPreset::All, false), "on"));
+    assert(!Trial2cBootValue(throttleChoice, throttle, Platform::Intel,
+                            Phase::Boot, Trial2cPreset::All, false).data);
+    assert(!Trial2cBootValue(throttleChoice, throttle, Platform::Nvidia,
+                            Phase::Boot, Trial2cPreset::All, true).data);
+
+
     const auto off = Sign(41, "nv-xwayland-dri3=off\nnv-aux-frame-unlock=off\nnv-drm-pages=4k\n");
     Config explicitChoice{};
     assert(ParseRecord(View(off), esp, Check, signer, explicitChoice) == Error::None);
@@ -129,6 +144,30 @@ void Trial2cDefaults()
                                             arm.preset, false), explicitChoice.saved[index]));
         }
     }
+    const auto attended = DecodeTrial2cPreset('4');
+    assert(attended == Trial2cPreset::AttendedFour);
+    assert(strcmp(Trial2cPresetLabel(attended), "2c-attended-four") == 0);
+    unsigned attendedOverrides = 0;
+    for (const auto& flag : kFlags) {
+        const auto value = Trial2cImageDefault(flag.name, Platform::Nvidia, flag.phase, attended);
+        if (!value.data) continue;
+        ++attendedOverrides;
+        if (strcmp(flag.name, "nv-drm-pages") == 0) assert(Matches(value, "2m"));
+        else {
+            assert(strcmp(flag.name, "nv-drm-compression") == 0 ||
+                   strcmp(flag.name, "nv-xwayland-dri3") == 0 ||
+                   strcmp(flag.name, "nv-glass-regional-draw") == 0);
+            assert(Matches(value, "on"));
+        }
+        assert(!Trial2cBootValue(journal, flag.name, Platform::Nvidia, flag.phase, attended, true).data);
+    }
+    assert(attendedOverrides == 4);
+    const auto occluded = Index("nv-glass-occluded-throttle");
+    assert(kFlags[occluded].phase == Phase::Boot);
+    assert(strcmp(kFlags[occluded].currentDefault, "off") == 0);
+    assert(!Trial2cImageDefault(kFlags[occluded].name, Platform::Nvidia, Phase::Boot, attended).data);
+    assert(Matches(Trial2cBootValue(explicitChoice, "nv-drm-pages", Platform::Nvidia,
+                                   Phase::Boot, attended, false), "4k"));
     assert(DecodeTrial2cPreset('1') == Trial2cPreset::All);
     for (const char invalid : {'0', 'd', 'A', '\0'})
         assert(DecodeTrial2cPreset(invalid) == Trial2cPreset::None);
@@ -190,6 +229,26 @@ void Trial2cDefaults()
                                    Trial2cBootScope(&boot) ? Trial2cPreset::All : Trial2cPreset::None, false), "4k"));
     boot.bootStick.trial = BROOK_STICK_TRIAL_NONE;
     assert(!Trial2cBootScope(&boot));
+    assert(Trial2cConfirmedAttendedScope(&boot, DecodeTrial2cPreset('4')));
+    for (char marker : {'1', 'a', 'b', 'c', '?', '\0'})
+        assert(!Trial2cConfirmedAttendedScope(&boot, DecodeTrial2cPreset(marker)));
+    boot.timing.flags |= brook::BootTimingFeatureFiles;
+    assert(Trial2cConfirmedAttendedScope(&boot, attended));
+    for (uint32_t route : {brook::BootTimingCatalog, brook::BootTimingRecovery, brook::BootTimingGuardSlot, brook::BootTimingGuardEmergency}) {
+        boot.timing.flags |= route;
+        assert(!Trial2cConfirmedAttendedScope(&boot, attended));
+        boot.timing.flags &= ~route;
+    }
+    boot.timing.flags &= ~brook::BootTimingFeatureFiles;
+    boot.bootStick.volumeValid = 0;
+    assert(!Trial2cConfirmedAttendedScope(&boot, attended));
+    boot.bootStick.volumeValid = 1;
+    for (const unsigned selector : {0x1u, 0x102u, 0x103u, 0x301u})
+    {
+        boot.bootStick.set = selector;
+        assert(!Trial2cConfirmedAttendedScope(&boot, attended));
+    }
+    boot.bootStick.set = 0x101;
     for (unsigned raw : {0x100u, 0x102u, 0x103u, 0x104u, 0x301u, unsigned(BROOK_STICK_PREV)}) {
         boot.bootStick.set = raw;
         boot.bootStick.trial = BROOK_STICK_TRIAL_STARTED;

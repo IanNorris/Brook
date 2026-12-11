@@ -7,12 +7,13 @@
 
 namespace brook::features {
 
-enum class Trial2cPreset { None, All, WithoutScheduler, WithoutGlass, WithoutDrm };
+enum class Trial2cPreset { None, All, AttendedFour, WithoutScheduler, WithoutGlass, WithoutDrm };
 
 inline Trial2cPreset DecodeTrial2cPreset(char marker)
 {
     switch (marker) {
     case '1': return Trial2cPreset::All;
+    case '4': return Trial2cPreset::AttendedFour;
     case 'a': return Trial2cPreset::WithoutScheduler;
     case 'b': return Trial2cPreset::WithoutGlass;
     case 'c': return Trial2cPreset::WithoutDrm;
@@ -24,6 +25,7 @@ inline const char* Trial2cPresetLabel(Trial2cPreset preset)
 {
     switch (preset) {
     case Trial2cPreset::All: return "2c";
+    case Trial2cPreset::AttendedFour: return "2c-attended-four";
     case Trial2cPreset::WithoutScheduler: return "2d-a";
     case Trial2cPreset::WithoutGlass: return "2d-b";
     case Trial2cPreset::WithoutDrm: return "2d-c";
@@ -53,6 +55,18 @@ inline constexpr Trial2cSetting kTrial2cSettings[] = {
     {"nv-glass-import-cache", "on", Trial2cPreset::None},
 };
 
+// An attended four-feature trial keeps its baseline when the exact managed
+// ROOT is later confirmed. Other legacy selectors keep their prior scope.
+inline bool Trial2cConfirmedAttendedScope(const BootProtocol* protocol, Trial2cPreset preset)
+{
+    if (preset != Trial2cPreset::AttendedFour || !BootHasBootStick(protocol)) return false;
+    const auto& stick = protocol->bootStick;
+    constexpr uint32_t otherRoutes = BootTimingCatalog | BootTimingRecovery |
+                                     BootTimingGuardSlot | BootTimingGuardEmergency;
+    return stick.volumeValid == 1 && stick.set == (BROOK_STICK_ROOT | BROOK_STICK_MANAGED) &&
+           stick.trial == BROOK_STICK_TRIAL_NONE && !(protocol->timing.flags & otherRoutes);
+}
+
 inline bool Trial2cBootScope(const BootProtocol* protocol)
 {
     if (!BootHasBootStick(protocol)) return false;
@@ -78,6 +92,9 @@ inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase
 {
     if (preset == Trial2cPreset::None) return {};
     const Text key{name, Length(name)};
+    if (preset == Trial2cPreset::AttendedFour &&
+        !Matches(key, "nv-drm-pages") && !Matches(key, "nv-drm-compression") &&
+        !Matches(key, "nv-xwayland-dri3") && !Matches(key, "nv-glass-regional-draw")) return {};
     const auto index = Lookup(key);
     if (index == kFlagCount) return {};
     const auto& flag = kFlags[index];

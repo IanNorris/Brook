@@ -356,10 +356,19 @@ int main(int argc,char **argv) {
     native_state=receive(control,BXWM_WINDOW,id,124,640,360);
     assert((native_state.flags&(BXWM_MAXIMIZED|BXWM_MINIMIZED))==(BXWM_MAXIMIZED|BXWM_MINIMIZED));
     xcb_get_property_reply_t *state_reply=xcb_get_property_reply(c,xcb_get_property(c,0,id,net_state,XCB_ATOM_ATOM,0,4),NULL);
-    assert(state_reply && state_reply->format==32 && xcb_get_property_value_length(state_reply)==12);
+    const char *throttle=getenv("BROOK_NV_GLASS_OCCLUDED_THROTTLE");
+    const int hidden_enabled=throttle && !strcmp(throttle,"1");
+    assert(state_reply && state_reply->format==32 &&
+           xcb_get_property_value_length(state_reply)==(hidden_enabled?16:12));
     assert(((xcb_atom_t *)xcb_get_property_value(state_reply))[0]==foreign &&
         ((xcb_atom_t *)xcb_get_property_value(state_reply))[1]==max_h &&
-        ((xcb_atom_t *)xcb_get_property_value(state_reply))[2]==max_v);free(state_reply);
+        ((xcb_atom_t *)xcb_get_property_value(state_reply))[2]==max_v);
+    const xcb_atom_t hidden=atom(c,"_NET_WM_STATE_HIDDEN");
+    if (hidden_enabled) {
+        assert(((xcb_atom_t *)xcb_get_property_value(state_reply))[3]==hidden);
+        assert(state_has(c,screen->root,atom(c,"_NET_SUPPORTED"),hidden));
+    }
+    free(state_reply);
     send_command(control,configured,BXWM_CONFIGURE);
     native_state=receive(control,BXWM_WINDOW,id,124,640,360);
     assert(!(native_state.flags&(BXWM_MAXIMIZED|BXWM_MINIMIZED)));
@@ -382,8 +391,10 @@ int main(int argc,char **argv) {
     native_state=configured;native_state.flags|=BXWM_MINIMIZED;
     send_command(control,native_state,BXWM_CONFIGURE);receive(control,BXWM_WINDOW,id,124,640,360);
     state_reply=xcb_get_property_reply(c,xcb_get_property(c,0,id,net_state,XCB_ATOM_ATOM,0,4),NULL);
-    assert(state_reply && xcb_get_property_value_length(state_reply)==8 &&
-        !memcmp(xcb_get_property_value(state_reply),axis_state,sizeof(axis_state)));free(state_reply);
+    assert(state_reply && xcb_get_property_value_length(state_reply)==(hidden_enabled?12:8) &&
+        !memcmp(xcb_get_property_value(state_reply),axis_state,sizeof(axis_state)));
+    if(hidden_enabled)assert(((xcb_atom_t *)xcb_get_property_value(state_reply))[2]==hidden);
+    free(state_reply);
     send_command(control,configured,BXWM_CONFIGURE);receive(control,BXWM_WINDOW,id,124,640,360);
     xcb_atom_t many[4095];for(size_t i=0;i<4095;++i)many[i]=foreign;
     property_cookie=xcb_change_property_checked(c,XCB_PROP_MODE_REPLACE,id,net_state,XCB_ATOM_ATOM,32,4095,many);

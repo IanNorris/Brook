@@ -121,6 +121,11 @@ TRIAL2D_ARMS = {
     "glass": ("trial2d-b", b"b\n"),
     "drm": ("trial2d-c", b"c\n"),
 }
+MATCHED_OCCLUSION_SHA = {
+    "brook-desktop-renderer": "9367a956d7923be0beb7a3296f0a39b1959fecf1a2ffc6ceb80a10a7a73aad4a",
+    "waylandd": "3088b656582bbcc3260eb737c5cb2546d1ca4d7253ac322fa0250aa60f37fba7",
+    "brook-xwm": "0fe472510afd8b982295a25044e36f9d918cf4fc72dca80428df27ac3b79f852",
+}
 TRIAL2C_WORKER_SHA = "eb8906e2c320197fcb3dcb55f2e3d0df38ab146bdd955244b120528d57ec3fd8"
 JOBS = "6"   # MEMORY LIMIT (agent brief, 9 Dec): ninja -j6
 KERNEL_CAP = 8 * 1024 * 1024          # reported; enforced only with --enforce-8mib
@@ -223,6 +228,16 @@ def config_from_args(args):
     trial2c = args.trial2c_bg3_defaults
     if trial2c != (args.label == "trial2c"):
         raise SystemExit("--trial2c-bg3-defaults and --label trial2c must be used together")
+    attended_four = args.trial2c_attended_four
+    if attended_four and not trial2c:
+        raise SystemExit("--trial2c-attended-four requires the Trial 2c recipe")
+    if args.matched_occlusion_bin and not attended_four:
+        raise SystemExit("--matched-occlusion-bin requires the attended four-feature recipe")
+    occlusion = str(args.matched_occlusion_bin.resolve(strict=True)) if args.matched_occlusion_bin else None
+    if occlusion:
+        for name, expected in MATCHED_OCCLUSION_SHA.items():
+            if sha(Path(occlusion) / name) != expected:
+                raise SystemExit(f"matched occlusion digest differs: {name}")
     revert_options = getattr(args, "trial2d_revert", ())
     if len(revert_options) > 1:
         raise SystemExit("Trial 2d accepts exactly one reverted group")
@@ -267,11 +282,12 @@ def config_from_args(args):
             "pairing_receiver": bool(args.pairing_receiver), "extra_kernel_options": extra,
             "bootstrap_remote_option": args.bootstrap_remote, "label": args.label,
             "trial_xwayland_dri3_default": args.trial2_xwayland_dri3_default,
-            "trial2c_bg3_defaults": trial2c, "trial2d_revert": trial2d}
+            "trial2c_bg3_defaults": trial2c, "trial2d_revert": trial2d,
+            "trial2c_attended_four": attended_four, "matched_occlusion_bin": occlusion}
 
 
 def paths(config):
-    build = ROOT / "build/rtx-unified" / config["variant"]
+    build = (ROOT / "build/rtx-unified" / config["variant"]).resolve()
     return {"build": build, "kernel": build / "kernel", "renderer": build / "renderer",
             "cwshell": build / "cwshell", "settings": build / "settings", "proof": build / "proof",
             "state": build / "proof/BUILD-CONFIG.json"}
@@ -291,8 +307,10 @@ def load_state(config):
     if state["head"] != head:
         raise SystemExit(f"components were built at {state['head']}, HEAD is {head}")
     for key in ("policy", "pairing_worker", "pairing_receiver", "extra_kernel_options", "input_trace",
-                "trial_xwayland_dri3_default", "trial2c_bg3_defaults", "trial2d_revert"):
-        previous = state["config"].get(key, "" if key == "trial2d_revert" else False)
+                "trial_xwayland_dri3_default", "trial2c_bg3_defaults", "trial2d_revert",
+                "trial2c_attended_four", "matched_occlusion_bin"):
+        defaults = {"trial2d_revert": "", "matched_occlusion_bin": None}
+        previous = state["config"].get(key, defaults.get(key, False))
         if previous != config[key]:
             raise SystemExit(f"configuration {key} differs from the components build")
     return state
@@ -582,13 +600,39 @@ def phase_components(config):
         log("BRKPAIR.ELF", sha(worker), worker.stat().st_size)
     with BuildLock():
         verify_submodules()
-        wayland = build_waylandd(p, e)
+        occlusion = Path(config["matched_occlusion_bin"]) if config["matched_occlusion_bin"] else None
+        if occlusion:
+            wayland = {}
+            for logical, name in (("WAYLANDD", "waylandd"), ("BROOKXWM", "brook-xwm")):
+                binary = occlusion / name
+                staged = p["proof"] / logical
+                shutil.copyfile(binary, staged)
+                assert sha(staged) == MATCHED_OCCLUSION_SHA[name]
+                wayland[logical] = [str(binary), sha(staged)]
+            wayland["package"] = str(occlusion)
+        else:
+            wayland = build_waylandd(p, e)
         log("waylandd", wayland)
         with open(p["proof"] / "kernel-build.log", "w") as logf:
             options, digest = build_kernel(config, p, e, logf)
         kernel = p["kernel"] / "BROOK.elf"
         log("kernel", sha(kernel), kernel.stat().st_size)
         renderer = build_renderer(p, e)
+        if occlusion:
+            binary = occlusion / "brook-desktop-renderer"
+            base_loader, base_needed, base_runpath = runtime_signature(renderer)
+            loader, needed, runpath = runtime_signature(binary)
+            expected_dirs = base_runpath[0].split(":")
+            dirs = runpath[0].split(":")
+            assert loader == base_loader and needed == base_needed, "renderer runtime dependencies differ"
+            assert dirs == [directory for directory in expected_dirs if directory in dirs], "renderer runpath differs"
+            # The approved Nix binary omits unused GCC/dev-shell entries. Prove
+            # all direct and transitive loads still use the same pinned paths.
+            def loaded(path):
+                return [line.partition(" (0x")[0] for line in out([loader, "--list", path], env=e).splitlines()]
+            assert loaded(renderer) == loaded(binary), "renderer loaded paths differ"
+            shutil.copyfile(binary, renderer)
+            assert sha(renderer) == MATCHED_OCCLUSION_SHA[binary.name]
         log("VKRENDER.ELF", sha(renderer), "VKSUP.ELF", sha(p["renderer"] / "VKSUP.ELF"))
         package_tests = renderer_tests(p, e)
         log("renderer package tests", package_tests)
@@ -775,7 +819,7 @@ def phase_assemble(config, out_root):
         replace[TRIAL_DRI3_MEMBER] = b"1\n"
     if config["trial2c_bg3_defaults"]:
         assert prepaired and tag == "trial2c"
-        replace[TRIAL2C_MEMBER] = b"1\n"
+        replace[TRIAL2C_MEMBER] = b"4\n" if config["trial2c_attended_four"] else b"1\n"
     if revert := config["trial2d_revert"]:
         arm_label, marker = TRIAL2D_ARMS[revert]
         assert prepaired and tag == arm_label
@@ -873,7 +917,9 @@ def phase_assemble(config, out_root):
         (stage / "SET.BIN").write_bytes(stick_set(kernel.read_bytes(), image.read_bytes(), payload))
         (stage / "README.TXT").write_text(
             f"Unsigned RTX unified {config['variant']} set from {head}. "
-            + ("Pre-paired RTX trial. Keep 5f4f4429 confirmed as PREV. Owner testing only.\n" if prepaired
+            + ("Pre-paired RTX trial. Preserve the current confirmed fallback. Owner testing only.\n"
+               if config["trial2c_attended_four"] else
+               "Pre-paired RTX trial. Keep 5f4f4429 confirmed as PREV. Owner testing only.\n" if prepaired
                else "QEMU/host only: empty operator policy. Never for hardware.\n" if keyless
                else "Bootstrap transition (d03c4f17). Keep bcfaa4fe confirmed as PREV.\n"))
         options = dict(base["kernel_options"])
@@ -1015,11 +1061,16 @@ def phase_readback(config, candidate):
     trial2d = state["config"].get("trial2d_revert", "")
     assert (TRIAL2C_MEMBER[3:].upper() in after) == bool(trial2c or trial2d), "BG3 trial preset marker"
     if trial2c or trial2d:
-        label, marker = TRIAL2D_ARMS[trial2d] if trial2d else ("trial2c", b"1\n")
+        attended = state["config"].get("trial2c_attended_four", False)
+        label, marker = TRIAL2D_ARMS[trial2d] if trial2d else ("trial2c", b"4\n" if attended else b"1\n")
         assert not trial_dri3 and state["config"]["policy"] == "5f4f4429-public" and manifest["tag"] == label
         assert state["pairing_worker_sha256"] == TRIAL2C_WORKER_SHA
         assert after[TRIAL2C_MEMBER[3:].upper()] == marker
         assert after["ETC/PAIRED-HELPER-COEXISTENCE"] == b"1\n"
+    if state["config"].get("matched_occlusion_bin"):
+        for member, name in (("BOOT/VKRENDER.ELF", "brook-desktop-renderer"),
+                             ("BOOT/BIN/WAYLANDD", "waylandd"), ("BOOT/BIN/BROOKXWM", "brook-xwm")):
+            assert sha256(after[member]).hexdigest() == MATCHED_OCCLUSION_SHA[name]
     assert "ETC/DP-IDLE-SECONDS" not in after, "legacy DP idle marker"
     for driver in manifest["initrd"]["drivers"]:
         assert after[f"DRIVERS/{driver.upper()}.MOD"] == (p["kernel"] / "drivers" / f"{driver}.mod").read_bytes()
@@ -1176,6 +1227,10 @@ def main():
                         help="only for a prepaired RTX trial: request Xwayland DRI3 after profile qualification")
     parser.add_argument("--trial2c-bg3-defaults", action="store_true",
                         help="only for --prepaired-trial --label trial2c: use the 14 historical BG3 trial defaults")
+    parser.add_argument("--trial2c-attended-four", action="store_true",
+                        help="use only pages, compression, DRI3 and regional draw in the Trial 2c preset")
+    parser.add_argument("--matched-occlusion-bin", type=Path,
+                        help="use three verified occlusion package binaries in the attended Trial 2c recipe")
     parser.add_argument("--trial2d-revert", choices=tuple(TRIAL2D_ARMS), action="append", default=[],
                         help="restore original defaults for one BG3 group on the matching prepaired trial label")
     parser.add_argument("--kernel-option", action="append", default=[], metavar="BROOK_NAME=ON|OFF")

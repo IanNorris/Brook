@@ -200,6 +200,9 @@ static uint64_t g_pace_dmabuf_created[2],g_pace_early_callbacks;
 #include "xwayland-pace.h"
 static struct xpace_hist g_xpace[XPACE_KINDS];
 static uint64_t g_xpace_reasons[XPACE_REASONS];
+static int g_occluded_throttle;
+static uint64_t g_hidden_releases;
+#include "hidden-frames.h"
 static void pace_add(int x11,int kind,uint64_t start_us,uint64_t end_us){
     if(!start_us || end_us<start_us)return;
     struct brook_pace *p=&g_pace[x11?1:0][kind];const uint64_t d=end_us-start_us;
@@ -545,6 +548,9 @@ struct brook_surface {
      * layered offer or tagged CPU snapshot). Independent of tree commits so
      * a desynchronised subsurface update still publishes a newer source. */
     uint64_t publish_commit;
+    struct brook_frame_visibility frame_visibility;
+    uint32_t minimized_checked_ms, minimized_checked_window, hidden_callback_ms;
+    int frame_minimized;
     /* wl_surface.set_opaque_region, kept only when it is one added rectangle
      * (the exact, conservative case); applied on commit. */
     int opaque_set,pending_opaque_set,opaque_pending;
@@ -1233,6 +1239,24 @@ static int xwayland_early_frames(void){
     if(enabled<0){const char *v=getenv("BROOK_WAYLAND_XWAYLAND_FRAME");enabled=!v || strcmp(v,"presented");}
     return enabled;
 }
+static int root_frames_hidden(struct brook_surface *root,uint32_t now){
+    if(!g_occluded_throttle || !root->wm_id || root->is_cursor)return 0;
+    const uint32_t interval=root->frame_minimized?50:250;
+    if(root->wm_id!=root->minimized_checked_window || !root->minimized_checked_ms ||
+       (int32_t)(now-root->minimized_checked_ms)>=(int32_t)interval){
+        BrookWindowState wm={0};
+        root->minimized_checked_ms=now?now:1;
+        root->minimized_checked_window=root->wm_id;
+        root->frame_minimized=0;
+        if(!syscall(BROOK_SYS_WM_WINDOW_STATE,(long)root->wm_id,0L,(long)&wm,(long)sizeof(wm),0L,0L) &&
+           wm.version==BROOK_WINDOW_STATE_VERSION && wm.window==root->wm_id){
+            root->frame_minimized=(wm.flags&BROOK_WINDOW_STATE_MINIMIZED)!=0;
+            if(wm.incarnation!=root->frame_visibility.incarnation)
+                root->frame_visibility=(struct brook_frame_visibility){0};
+        }else root->frame_visibility=(struct brook_frame_visibility){0};
+    }
+    return root->frame_minimized || root->frame_visibility.occluded;
+}
 /* -1 not due, else why (XPACE_REASON_TICK_DUE, _TICK_EARLY or _FALLBACK). The
  * early rule is named before the fallback: it would have released them first. */
 static int root_callbacks_reason(const struct brook_surface *root,const struct brook_image *image,uint32_t now){
@@ -1393,6 +1417,16 @@ static int frame_clock_tick(void *unused) {
     for (struct brook_surface *surface = g_surfaces; surface; surface = surface->next) {
         struct brook_surface *root = surface;
         while (root->subsurface_parent) root = root->subsurface_parent;
+        if(root_frames_hidden(root,now)){
+            if(!wl_list_empty(&surface->committed_frames) && brook_hidden_callback_due(&surface->hidden_callback_ms,now)){
+                ++g_hidden_releases;
+                g_stamp_cb_reason="hidden";
+                surface_send_frame_callbacks(surface,now);
+                g_stamp_cb_reason="other";
+            }
+            continue;
+        }
+        surface->hidden_callback_ms=0;
         struct brook_draw draws[64];unsigned n=0;int pending=0,reason=-1;
         if(!surface_layers(root,draws,&n))pending=1;
         for(unsigned i=0;i<n;++i){const int r=root_callbacks_reason(root,draws[i].view->image,now);
@@ -1419,6 +1453,7 @@ static const char *surface_callback_state(struct brook_surface *surface,uint32_t
     struct brook_surface *root=surface;
     while(root->subsurface_parent)root=root->subsurface_parent;
     if(!root->wm_id && !surface->is_cursor)return "no_window";
+    if(root_frames_hidden(root,now))return "hidden";
     struct brook_draw draws[64];unsigned n=0;
     if(!surface_layers(root,draws,&n))return "layers";
     for(unsigned i=0;i<n;++i){const struct brook_image *image=draws[i].view->image;
@@ -5220,6 +5255,8 @@ static void gpu_window_channel_lost(const char *reason){
         }
     }
     g_gpu_window_channel=-1;
+    if(g_occluded_throttle)for(struct brook_surface *s=g_surfaces;s;s=s->next)
+        s->frame_visibility=(struct brook_frame_visibility){0};
     for(struct brook_image *i=g_intel_pending_head;i;i=i->pending_next)if(i->offer_state==1)gpu_image_mark_uncertain(i);
     gpu_groups_lost();
 }
@@ -5240,8 +5277,8 @@ static void gpu_window_maybe_restart(void){
     g_gpu_peer_restart_error=result<0?errno:0;
     g_gpu_peer_restart_asked=g_gpu_peer_restart_error!=EAGAIN;
 }
-static int gpu_window_channel_event(int fd,uint32_t mask,void *unused){
-    (void)fd;(void)unused;
+static int gpu_window_channel_event(int fd,uint32_t mask,void *epoch){
+    if(fd!=g_gpu_window_channel || (uintptr_t)epoch!=(uintptr_t)g_gpu_channel_connections)return 0;
     struct wl_event_source *self=g_gpu_window_source;
     intel_pending_poll();
     /* A hangup with nothing left to read must not spin the event loop. */
@@ -5269,7 +5306,8 @@ static int gpu_window_channel_connect(void){
     }
     g_gpu_window_channel=fd;++g_gpu_channel_connections;g_gpu_connect_refusal="none";
     /* Without the fd source the frame clock still drains the channel. */
-    if(g_display)g_gpu_window_source=wl_event_loop_add_fd(wl_display_get_event_loop(g_display),fd,WL_EVENT_READABLE,gpu_window_channel_event,NULL);
+    if(g_display)g_gpu_window_source=wl_event_loop_add_fd(wl_display_get_event_loop(g_display),fd,WL_EVENT_READABLE,
+        gpu_window_channel_event,(void *)(uintptr_t)g_gpu_channel_connections);
     return 1;
 }
 static int gpu_window_retain_enabled(void){
@@ -5281,6 +5319,13 @@ static int gpu_window_retain_enabled(void){
  * still waits for its own presentation. Unknown identities are ignored. */
 static struct gpu_group *gpu_group_find(const struct BrookGpuWindowIdentity *identity);
 static void gpu_group_presented(struct gpu_group *g);
+static void gpu_window_visibility_retired(const struct BrookGpuWindowIdentity *identity);
+static int gpu_window_visibility(const struct BrookGpuWindowIdentity *identity,int occluded){
+    if(!g_occluded_throttle)return 0;
+    struct brook_surface *root=find_surface_by_wm_id(identity->window);
+    if(!root || root->subsurface_parent || identity->commit>root->publish_commit)return 0;
+    return brook_frame_visibility_update(&root->frame_visibility,identity->incarnation,identity->commit,occluded);
+}
 static void gpu_window_presented(const struct BrookGpuWindowIdentity *identity){
     struct brook_image *match=NULL;
     for(struct brook_image *i=g_intel_pending_head;i;i=i->pending_next)
@@ -5292,13 +5337,20 @@ static void gpu_window_presented(const struct BrookGpuWindowIdentity *identity){
         image_buffer_trace(match, BUFFER_ACK, identity);
         match->buffer_trace_offer_ack = 1;
     }
-    if(match->gpu_presented)return;
-    match->gpu_presented=1;++g_gpu_window_presented;
-    pace_add(match->pace_x11,PACE_PRESENTED,match->pace_offer_us,g_now_us());
+    const int revealed=gpu_window_visibility(identity,0);
+    if(match->gpu_presented && !revealed)return;
     const uint32_t now=g_now_ms();
-    gpu_window_timing_add(&g_presentWait,match->offer_sent_ms,now);
+    if(!match->gpu_presented){
+        match->gpu_presented=1;++g_gpu_window_presented;
+        pace_add(match->pace_x11,PACE_PRESENTED,match->pace_offer_us,g_now_us());
+        gpu_window_timing_add(&g_presentWait,match->offer_sent_ms,now);
+    }
     for(struct brook_surface *s=g_surfaces;s;s=s->next){
         if(s->tree.parent || s->wm_id!=identity->window)continue;
+        if(g_occluded_throttle && s->frame_visibility.incarnation &&
+           s->frame_visibility.incarnation!=identity->incarnation)continue;
+        if(root_frames_hidden(s,now))continue;
+        s->hidden_callback_ms=0;
         const struct brook_view *view=s->tree.current?s->tree.current->value:NULL;
         if(s->role==4 && !wl_list_empty(&s->committed_frames)){++g_xpace_reasons[XPACE_REASON_PRESENTED];++s->xpace_reasons[XPACE_REASON_PRESENTED];}
         g_stamp_cb_reason="presented";
@@ -5321,6 +5373,15 @@ static void gpu_window_channel_drain(void){
         struct BrookGpuWindowPacket packet={0};int fds[2];
         int result=brook_gpu_window_receive(g_gpu_window_channel,&packet,fds);
         if(!result)return;
+        if(result>0 && packet.type==BROOK_GPU_WINDOW_OCCLUDED){
+            if(g_occluded_throttle){
+                int match=gpu_group_find(&packet.identity)!=NULL;
+                for(struct brook_image *i=g_intel_pending_head;!match && i;i=i->pending_next)
+                    match=i->offer_state==1 && brook_gpu_window_identity_equal(&i->offer_identity,&packet.identity);
+                if(match)(void)gpu_window_visibility(&packet.identity,1);
+            }
+            continue;
+        }
         if(result<0 || (packet.type!=BROOK_GPU_WINDOW_SAFE && packet.type!=BROOK_GPU_WINDOW_PRESENTED)){
             if(result>0){if(fds[0]>=0)close(fds[0]);if(fds[1]>=0)close(fds[1]);}
             gpu_window_channel_lost(result<0?"receive-error-or-eof":"unexpected-message");return;
@@ -5334,13 +5395,16 @@ static void gpu_window_channel_drain(void){
         if(!match){
             struct gpu_group *g=gpu_group_find(&packet.identity);
             if(!g){gpu_window_channel_lost("unknown-safe");return;}
-            ++g_gpu_group_safe;gpu_group_release(g);continue;
+            ++g_gpu_group_safe;gpu_group_release(g);
+            gpu_window_visibility_retired(&packet.identity);
+            continue;
         }
         ++g_gpu_window_acks;
         if(match->pace_x11)xpace_record(&g_xpace[XPACE_SAFE],match->pace_commit_us,g_now_us());
         image_buffer_trace(match, BUFFER_SAFE, &packet.identity);
         match->offer_identity=(struct BrookGpuWindowIdentity){0};
         gpu_release_if_unheld(match);
+        gpu_window_visibility_retired(&packet.identity);
         if(getenv("BROOK_WAYLAND_GPU_TIMING")){match->offer_ack_ms=g_now_ms();
             gpu_window_timing_add(&g_offerWait,match->offer_sent_ms,match->offer_ack_ms);}
     }
@@ -5457,9 +5521,12 @@ static int gpu_window_offer(struct brook_image *image){
         if(sent==1 && scaled)++g_gpu_scaled_offers;
     }else sent=brook_gpu_window_send_offer(g_gpu_window_channel,&offer,image->pending_fd,image->producer_fence);
     if(sent==1){const uint64_t now_us=g_now_us();pace_add(root->role==4,PACE_OFFER,image->pace_commit_us,now_us);image->pace_offer_us=now_us;}
+    if(sent==1 && g_occluded_throttle)
+        brook_frame_visibility_bind(&root->frame_visibility,offer.identity.incarnation);
     if(sent==1 && root->role==4){
         ++g_gpu_xwayland_offers;
-        if(xwayland_early_frames() && now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[pick].view==root->tree.current->value){
+        if(xwayland_early_frames() && (!g_occluded_throttle || !root_frames_hidden(root,g_now_ms())) &&
+           now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[pick].view==root->tree.current->value){
             ++g_pace_early_callbacks;
             if(!wl_list_empty(&root->committed_frames)){++g_xpace_reasons[XPACE_REASON_OFFER];++root->xpace_reasons[XPACE_REASON_OFFER];}
             g_stamp_cb_reason="offer";surface_send_frame_callbacks(root,g_now_ms());g_stamp_cb_reason="other";}
@@ -5492,6 +5559,27 @@ struct gpu_group {int live;struct BrookGpuWindowIdentity identity;uint64_t tree_
     unsigned count;struct brook_image *images[BROOK_GPU_WINDOW_LAYERS_MAX];uint32_t producer_layers;};
 enum {GPU_GROUPS=48};
 static struct gpu_group g_gpu_groups[GPU_GROUPS];
+/* If the GPU route disappears (for example a switch to SHM), no later
+ * PRESENTED can reveal this root. Only keep the throttle across SAFE when a
+ * newer offer can still supply visibility feedback. */
+static void gpu_window_visibility_retired(const struct BrookGpuWindowIdentity *identity){
+    if(!g_occluded_throttle)return;
+    struct brook_surface *root=find_surface_by_wm_id(identity->window);
+    if(!root || !root->frame_visibility.occluded ||
+       root->frame_visibility.incarnation!=identity->incarnation ||
+       root->frame_visibility.commit!=identity->commit)return;
+    for(const struct brook_image *i=g_intel_pending_head;i;i=i->pending_next)
+        if(i->offer_state==1 && i->offer_identity.window==identity->window &&
+           i->offer_identity.incarnation==identity->incarnation &&
+           i->offer_identity.commit>identity->commit)return;
+    for(unsigned i=0;i<GPU_GROUPS;++i){
+        const struct gpu_group *g=&g_gpu_groups[i];
+        if(g->count && g->identity.window==identity->window &&
+           g->identity.incarnation==identity->incarnation && g->identity.commit>identity->commit)return;
+    }
+    root->frame_visibility.occluded=0;
+}
+
 static int gpu_layers_enabled(void){
     static int enabled=-1;
     if(enabled<0){const char *e=getenv("BROOK_WAYLAND_GPU_LAYERS");enabled=!e || strcmp(e,"0");}
@@ -5528,20 +5616,27 @@ static int image_gem_upload(struct brook_image *image){
     image->gem_fence=(int)fence;++g_gpu_group_uploads;return 1;
 }
 static void gpu_group_presented(struct gpu_group *g){
-    if(g->presented)return;
-    g->presented=1;++g_gpu_group_presented;++g_gpu_window_presented;
+    const int revealed=gpu_window_visibility(&g->identity,0);
+    if(g->presented && !revealed)return;
     const uint32_t now=g_now_ms();
-    gpu_window_timing_add(&g_presentWait,g->sent_ms,now);
     /* Every layer of the commit is on screen: callbacks of every surface in
      * the window (subsurfaces included) are paced like a single offer. */
-    for(unsigned i=0;i<g->count;++i){
-        g->images[i]->gpu_presented=1;
-        if (g->producer_layers & (1u << i))
-            image_buffer_trace(g->images[i], BUFFER_ACK, &g->identity);
+    if(!g->presented){
+        g->presented=1;++g_gpu_group_presented;++g_gpu_window_presented;
+        gpu_window_timing_add(&g_presentWait,g->sent_ms,now);
+        for(unsigned i=0;i<g->count;++i){
+            g->images[i]->gpu_presented=1;
+            if (g->producer_layers & (1u << i))
+                image_buffer_trace(g->images[i], BUFFER_ACK, &g->identity);
+        }
     }
     for(struct brook_surface *s=g_surfaces;s;s=s->next){
         struct brook_surface *root=s;while(root->subsurface_parent)root=root->subsurface_parent;
         if(root->wm_id!=g->identity.window)continue;
+        if(g_occluded_throttle && root->frame_visibility.incarnation &&
+           root->frame_visibility.incarnation!=g->identity.incarnation)continue;
+        if(root_frames_hidden(root,now))continue;
+        s->hidden_callback_ms=0;
         struct brook_draw draws[64];unsigned n=0;int pending=!surface_layers(root,draws,&n);
         for(unsigned k=0;!pending && k<n;++k)if(!image_callbacks_due(draws[k].view->image,now))pending=1;
         if(!pending){g_stamp_cb_reason="presented";surface_send_frame_callbacks(s,now);g_stamp_cb_reason="other";}
@@ -5646,6 +5741,7 @@ static int gpu_window_offer_layers(struct brook_surface *root,const struct brook
         gpu_window_channel_lost("send-error");return -1;
     }
     if(!sent)return 2;
+    if(g_occluded_throttle)brook_frame_visibility_bind(&root->frame_visibility,packet.header.identity.incarnation);
     STAMP("{\"ev\":\"offer\",\"t\":%llu,\"wm\":%u,\"commit\":%llu,\"dev\":%llu,\"ino\":%llu,\"tree_commit\":%llu,\"layers\":%u}",
         (unsigned long long)brook_frame_stamps_now(),root->wm_id,(unsigned long long)packet.header.identity.commit,
         (unsigned long long)packet.header.identity.device,(unsigned long long)packet.header.identity.inode,
@@ -6486,6 +6582,7 @@ static void waylandd_status_write(const char *display){
     fprintf(f,"{\"schema\":\"brook-waylandd-status/1\",\"pid\":%ld,\"now_ms\":%u,\"gpu_socket\":%d,",
         (long)getpid(),now,getenv("BROOK_WAYLAND_GPU_SOCKET")!=NULL);
     fprintf(f,"\"buffer_trace_active_pid\":%ld,",g_buffer_trace.pid);
+    fprintf(f,"\"hidden_releases\":%llu,",(unsigned long long)g_hidden_releases);
     {unsigned inert=0,live=idle_inhibit_count(&inert);
      fprintf(f,"\"idle_inhibit\":{\"inhibitors\":%u,\"inert\":%u,\"created\":%llu,\"destroyed\":%llu,\"failures\":%llu,\"windows\":[",
          live,inert,(unsigned long long)g_idle_inhibit_created,(unsigned long long)g_idle_inhibit_destroyed,(unsigned long long)g_idle_inhibit_failures);
@@ -6637,6 +6734,8 @@ int main(int argc, char **argv)
             run_seconds = atoi(argv[++i]);
     }
     g_shm_damage_enabled=shm_damage_requested();
+    const char *throttle=getenv("BROOK_NV_GLASS_OCCLUDED_THROTTLE");
+    g_occluded_throttle=throttle && !strcmp(throttle,"1");
     const char *cpu_cost=getenv("BROOK_WAYLAND_CPU_COST");
     g_cpu_cost_enabled=cpu_cost && !strcmp(cpu_cost,"1");
     const char *fullscreen_option=getenv("BROOK_NV_FULLSCREEN_COPY");

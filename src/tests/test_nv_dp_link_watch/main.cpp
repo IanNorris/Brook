@@ -65,6 +65,127 @@ struct SlowAux {
     }
 };
 
+struct SourceIo {
+    static constexpr uint32_t kHead0 = 0x800, kHead1 = 0x1000;
+    static constexpr uint32_t kStart = 0x80000000;
+    struct Head {
+        uint32_t clock = 0x14u << 18, control = 0x000f4001;
+        uint32_t sor = 1, lanePower = 0xf, laneSequence = 0;
+        unsigned writes = 0;
+    } heads[2];
+    bool complete = true;
+    bool driftClockDuringLaneSequence = false;
+    unsigned waitedUs = 0;
+
+    uint32_t& Reg(uint32_t address, unsigned& head)
+    {
+        for (head = 0; head < 2; ++head) {
+            const uint32_t sor = head ? kHead1 : kHead0;
+            const uint32_t link = sor + (head ? 0 : 0x80);
+            auto& h = heads[head];
+            if (address == 0x612300 + sor) return h.clock;
+            if (address == 0x61c10c + link) return h.control;
+            if (address == 0x61c004 + sor) return h.sor;
+            if (address == 0x61c130 + link) return h.lanePower;
+            if (address == 0x61c034 + sor) return h.laneSequence;
+        }
+        CHECK(false);
+        return heads[0].sor;
+    }
+    uint32_t rd(uint32_t address)
+    {
+        if (address == 0x61c030 + kHead0 || address == 0x61c030 + kHead1) return 0;
+        unsigned head = 0;
+        return Reg(address, head);
+    }
+    void wr(uint32_t address, uint32_t value)
+    {
+        unsigned head = 0;
+        auto& reg = Reg(address, head);
+        ++heads[head].writes;
+        reg = value;
+    }
+    void udelay(unsigned us)
+    {
+        waitedUs += us;
+        if (complete) {
+            for (auto& head : heads) {
+                head.sor &= ~kStart;
+                if ((head.laneSequence & kStart) && driftClockDuringLaneSequence)
+                    head.clock = 0xau << 18;
+                head.laneSequence &= ~kStart;
+            }
+        }
+    }
+};
+
+static void TestLiveHotplugSource()
+{
+    uint8_t caps[16]{0x12, 0x14, 0xc4, 1};
+    CHECK(DpReceiverSupportsLiveSst(caps, 0x14, 4, true));
+    caps[2] &= ~0x80u;
+    CHECK(!DpReceiverSupportsLiveSst(caps, 0x14, 4, true));
+    caps[2] |= 0x80u;
+    caps[1] = 0xa;
+    CHECK(!DpReceiverSupportsLiveSst(caps, 0x14, 4, true));
+    caps[1] = 0x14;
+    caps[0x0d] = 1;
+    CHECK(!DpReceiverSupportsLiveSst(caps, 0x14, 4, true));
+
+    SourceIo io;
+    bool attached = true, hpd = true, held = false, isolated = true, drained = true;
+    uint64_t epoch = 8;
+    const auto current = [&] {
+        return DpLiveRecoveryCurrent(true, attached, hpd, held, drained, isolated, epoch, 8);
+    };
+    const auto head0 = [&] { return PrepareDpLiveSource(io, current, 1, 2, 0x14, 4, true); };
+    const auto head1 = [&] { return PrepareDpLiveSource(io, current, 2, 1, 0x14, 4, true); };
+    CHECK(head0() == DpLiveSourceResult::Ready && !io.heads[0].writes);
+    io.heads[0].sor = 0;
+    io.heads[0].lanePower = 0x2000;
+    // Standby peer, absent sink, detached route, a stale epoch, and a sibling
+    // sharing the SOR all forbid any source mutation.
+    held = true;
+    CHECK(head0() == DpLiveSourceResult::Stale);
+    held = false; hpd = false;
+    CHECK(head0() == DpLiveSourceResult::Stale);
+    hpd = true; attached = false;
+    CHECK(head0() == DpLiveSourceResult::Stale);
+    attached = true; epoch = 9;
+    CHECK(head0() == DpLiveSourceResult::Stale);
+    epoch = 8; isolated = false;
+    CHECK(head0() == DpLiveSourceResult::Stale);
+    isolated = true; drained = false;
+    CHECK(head0() == DpLiveSourceResult::Stale);
+    drained = true;
+    CHECK(!io.heads[0].writes && !io.heads[1].writes);
+    io.heads[0].control = 0x34001; // Saved four lanes must not hide live x2 state.
+    CHECK(head0() == DpLiveSourceResult::ConfigMismatch && !io.heads[0].writes);
+    io.heads[0].control = 0xf4001;
+    CHECK(head0() == DpLiveSourceResult::Restored);
+    CHECK(io.heads[0].writes == 3 && io.heads[0].sor == 1 && io.heads[0].lanePower == 0x200f);
+    CHECK(!io.heads[1].writes && head1() == DpLiveSourceResult::Ready);
+    io.heads[1].lanePower = 0;
+    CHECK(head1() == DpLiveSourceResult::Restored && io.heads[1].writes == 2);
+    CHECK(io.heads[0].writes == 3);
+
+    io.heads[0].sor = 0;
+    io.complete = false;
+    const auto began = io.waitedUs;
+    CHECK(head0() == DpLiveSourceResult::PowerTimeout && io.waitedUs - began == 1000);
+    CHECK(io.heads[0].writes == 4 && io.heads[1].writes == 2);
+    CHECK(head0() == DpLiveSourceResult::Busy && io.heads[0].writes == 4);
+
+    io.complete = true;
+    io.driftClockDuringLaneSequence = true;
+    io.heads[1].lanePower = 0;
+    CHECK(head1() == DpLiveSourceResult::ConfigMismatch);
+    CHECK(!ReadDpLiveSource(io, 2, 1).Ready(0x14, 4, true) && io.heads[0].writes == 4);
+
+    const uint8_t updateWithoutLock[6] = {0, 0, 0x80};
+    CHECK(!DpLinkTrained(updateWithoutLock, 4));
+}
+
 static void TestRecoveryTrace()
 {
     DpRecoveryTrace trace;
@@ -156,6 +277,7 @@ static void TestEdid()
 
 int main()
 {
+    TestLiveHotplugSource();
     TestRecoveryTrace();
     TestNativeRecovery();
     const uint8_t down[6]{}, one[6]{0x07, 0, 1}, two[6]{0x77, 0, 1}, four[6]{0x77, 0x77, 1};

@@ -33,6 +33,7 @@ bool g_trialXwaylandDri3 = false;
 features::Trial2cPreset g_trial2c = features::Trial2cPreset::None;
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 bool g_trial2cBoot = false;
+bool g_trial2cConfirmedAttended = false;
 uint32_t g_trial2cRawSet = 0;
 uint32_t g_trial2cRawTrial = 0;
 bool g_trial2cLoaderFeatures = false;
@@ -185,6 +186,8 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
         g_trial2cLoaderFeatures = (protocol->timing.flags & BootTimingFeatureFiles) != 0;
     }
     g_trial2cBoot = features::Trial2cBootScope(protocol);
+    g_trial2cConfirmedAttended = features::Trial2cConfirmedAttendedScope(protocol,
+        features::Trial2cPreset::AttendedFour);
 #endif
     if (!BootHasBootStick(protocol) || protocol->bootStick.volumeValid != 1) return;
     for (unsigned i = 0; i < sizeof(g_esp); ++i) {
@@ -212,6 +215,7 @@ void BootFeaturesInspect() {
     auto preset = ReadImageMarker("/etc/rtx-trial2c-bg3-defaults", &selector);
     const auto arm = features::DecodeTrial2cPreset(selector);
     if (preset == ImageMarker::Unit && arm == features::Trial2cPreset::None) preset = ImageMarker::Invalid;
+    g_trial2cBoot |= g_trial2cConfirmedAttended && arm == features::Trial2cPreset::AttendedFour;
     g_trial2c = g_trial2cBoot && coexistence == ImageMarker::Unit && preset == ImageMarker::Unit
         ? arm : features::Trial2cPreset::None;
     const auto logTrial = [&] { LogTrial2cGate(preset, coexistence); };

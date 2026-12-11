@@ -162,7 +162,7 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_chrome_test.c -o brook-desktop-chrome-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation desktop_chrome_present_test.c -o brook-desktop-chrome-present-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_layers_vulkan_test.c renderer.o -lvulkan -o brook-desktop-layers-vulkan-test
-    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_pass_host_test.c renderer.o quad_pass.o -lvulkan -o brook-quad-pass-host-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_pass_host_test.c renderer.o quad_pass.o -lvulkan -lm -o brook-quad-pass-host-test
     ./brook-quad-pass-host-test --blur-layout
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_shared_cache_test.c -lvulkan -lm -o quad-shared-cache-test
     ./quad-shared-cache-test

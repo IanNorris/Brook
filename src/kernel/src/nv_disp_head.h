@@ -263,14 +263,16 @@ template<bool Recovery, typename Io> struct DpTrainer{
         const uint32_t interval=l.dpcd[kDpcdRdInterval]&0x7f;
         return (Recovery&&interval>4?4:interval)*4000u;
     }
-    bool Run(){ // nvkm_dp_train_link (H7 312-366), sink only (no LTTPRs on this path)
+    bool Run(bool sinkAwake){ // nvkm_dp_train_link (H7 312-366), no LTTPRs on this path
         // The plan programs EF and skips the ASSR branch: refuse sinks that differ.
         if(Recovery)r.stage="sink capabilities";
         if(!(l.dpcd[2]&0x80)){r.err=-8;return false;}            // DPCD 0x002 bit7 ENHANCED_FRAME_CAP
         if(l.dpcd[0x0d]&1){r.err=-9;return false;}               // DPCD 0x00d bit0 ASSR (eDP) not handled
         if(Recovery)r.stage="sink power D0";
-        uint8_t d0=1;if(io.aux(false,kDpcdPower,&d0,1)){r.err=-6;return false;}
-        io.udelay(1000);
+        if (!sinkAwake) {
+            uint8_t d0=1;if(io.aux(false,kDpcdPower,&d0,1)){r.err=-6;return false;}
+            io.udelay(1000);
+        }
         // Spread: mirror only the sink's MSA downspread bit (DPCD 0x107 bit4) to the
         // source state the GOP left in 0x00ea80 bit4; never write 0xea80.
         if(Recovery)r.stage="sink link settings";
@@ -293,8 +295,9 @@ template<bool Recovery, typename Io> struct DpTrainer{
 };
 // Preserve head bring-up's original training. Recovery uses the bounded,
 // error-aware algorithm only after the desktop reconnect marker is admitted.
-template<bool Recovery = false, typename Io> inline bool DpTrain(Io& io,const DpLink& l,DpTrainResult& r){
-    r=DpTrainResult{};DpTrainer<Recovery, Io> t{io,l,r};return t.Run();
+template<bool Recovery = false, typename Io>
+inline bool DpTrain(Io& io,const DpLink& l,DpTrainResult& r,bool sinkAwake = false){
+    r=DpTrainResult{};DpTrainer<Recovery, Io> t{io,l,r};return t.Run(sinkAwake);
 }
 
 // ------------------------------------------------------- SOR/DP op lists
