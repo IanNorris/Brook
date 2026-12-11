@@ -9487,14 +9487,14 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
 
             ev.type = InputEventType::MouseButtonDown;
             ev.scanCode = 0; // left button
-            InputDevicePush(&s_debugInput, ev);
+            InputPushManagedPrimary(&s_debugInput,ev);
             InputWakeWaiters();
 
             // Schedule button-up after a short delay — push it immediately
             // (the compositor will process it on the next poll cycle).
             ev.type = InputEventType::MouseButtonUp;
             ev.scanCode = 0;
-            InputDevicePush(&s_debugInput, ev);
+            InputPushManagedPrimary(&s_debugInput,ev);
             InputWakeWaiters();
 
             char resp[64];
@@ -9518,7 +9518,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             ev.type = down ? InputEventType::MouseButtonDown : InputEventType::MouseButtonUp;
             ev.scanCode = button;
             ev.modifiers = s_injectButtons;
-            InputDevicePush(&s_debugInput, ev);
+            if (button==0) InputPushManagedPrimary(&s_debugInput,ev);
+            else InputDevicePush(&s_debugInput,ev);
             InputWakeWaiters();
             DebugChannelSend(down ? "inject: button down\n" : "inject: button up\n");
         }

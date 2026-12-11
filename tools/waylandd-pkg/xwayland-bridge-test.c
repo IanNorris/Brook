@@ -324,6 +324,14 @@ int main(int argc,char **argv) {
     struct brook_surface *scaled_popup=new_surface(client,59);image(scaled_popup,4,3);
     uint32_t pid=scaled_popup->wm_id;
     assert(native[pid].client_x==60 && native[pid].client_y==96 && native[pid].width==8 && native[pid].height==6);
+    assert(!(create_flags[pid]&BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT));
+    struct brook_xwindow icon={.state=popup_menu};
+    icon.state.flags=BXWM_DND_ICON|BXWM_MAPPED;
+    assert(!bxwm_valid(&icon.state,g_xwayland_generation,1));
+    icon.state.flags|=BXWM_OVERRIDE;
+    assert(bxwm_valid(&icon.state,g_xwayland_generation,1));
+    struct brook_surface visual={.xwindow=&icon};
+    assert(xwayland_surface_flags(&visual)&BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT);
     configure=command_from_peer(peer,&rx,BXWM_CONFIGURE);
     assert(configure.window==127 && configure.x==55 && configure.y==93 && configure.width==4 && configure.height==3);
     // Moving the popup in X units moves it twice as far natively.

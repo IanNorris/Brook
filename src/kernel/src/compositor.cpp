@@ -3983,8 +3983,31 @@ static void CompositorInputWM()
 #endif
         if (!localSeat && AgentStatusBlocksRemoteInput() &&
             ev.type != InputEventType::KeyRelease && ev.type != InputEventType::MouseButtonUp) continue;
-        // The screenshot overlay takes every event while it is open.
-        if (SnipConsumeEvent(ev)) continue;
+        // An admitted drag follows global hit testing, independent of the
+        // ordinary per-window queues. Shell surfaces are never drop targets.
+        const bool dragPrimary=ev.scanCode==0 &&
+            (ev.type==InputEventType::MouseButtonDown || ev.type==InputEventType::MouseButtonUp);
+        const bool snipConsumed=SnipConsumeEvent(ev);
+        if(dragPrimary || WmPointerDragActive()) {
+            int target=-1;int32_t mx=0,my=0;
+            if(WmPointerDragActive() && !snipConsumed) {
+                MouseGetPosition(&mx,&my);
+                const ShellView sv=ShellPointerView(mx,my,false), dv=ShellPrimaryView();
+                const int32_t sx=mx-sv.x,sy=my-sv.y,dx=mx-dv.x,dy=my-dv.y;
+                if(!WmLauncherVisible() && !WmTaskbarPopupPointerOwned(sx,sy,sv.w,sv.h) &&
+                   !ShellTaskbarBand(mx,my) && !WmDockPointerOwned(dx,dy,dv.w,dv.h) &&
+                   !WmRestartPromptModal() &&
+                   WmAgentStatusButton(g_agentStatusPainted,dv.w,dv.h,dx,dy)==AgentButton::None) {
+                    const WmHitResult hit=WmHitTest(mx,my);
+                    if(hit.zone==WmHitZone::ClientArea)target=hit.windowIndex;
+                }
+            }
+            if(WmRoutePointerDrag(ev,target,mx,my)) {
+                if(dragPrimary && ev.type==InputEventType::MouseButtonUp)g_wmBtnReleaseLatch=true;
+                continue;
+            }
+        }
+        if(snipConsumed)continue;
         const bool fineOnly = ev.type == InputEventType::MouseScroll && !InputHasScrollTicks(ev);
         const bool captured=WmRouteCapturedPointer(ev);
         CompositorReconcilePointerCapture();
@@ -4174,11 +4197,11 @@ static void CompositorInputWM()
                     // The explicit re-engage gesture after a revoked pointer
                     // lock; the press itself is still delivered (as in mutter
                     // and sway), before any lock it permits can activate.
-                    WmPointerEngage(hit.windowIndex);
+                    const uint32_t dragPress=WmPointerEngage(hit.windowIndex,&ev);
                     ProcessInputPush(target->proc, ev);
                     WmInputPush(target, ev,
                                 static_cast<int16_t>(mx - target->clientX()),
-                                static_cast<int16_t>(my - target->clientY()));
+                                static_cast<int16_t>(my - target->clientY()),0,dragPress);
                 }
             }
             continue;

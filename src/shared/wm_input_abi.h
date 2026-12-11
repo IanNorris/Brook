@@ -18,3 +18,23 @@
 #define BROOK_WM_SCROLL_FINE    0x20u
 #define BROOK_WM_SCROLL_FINGER  0x40u
 #define BROOK_WM_SCROLL_END     0x80u
+
+// An opted-in window gets an exact routed primary-press token in reserved
+// when ascii is this marker. Ordinary and locked-pointer events are unchanged.
+#define BROOK_WM_CREATE_FLAG_DRAG_ROUTE 32u
+// A non-focusable visual can remain above windows without receiving pointer hits.
+#define BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT 64u
+#define BROOK_WM_INPUT_DRAG_PRESS 0xffu
+#define BROOK_WM_DRAG_BEGIN 5u
+#define BROOK_WM_DRAG_SAMPLE 6u
+#define BROOK_WM_DRAG_END 7u
+#define BROOK_WM_DRAG_HELD 1u
+#define BROOK_WM_DRAG_RELEASED 2u
+#include <stdint.h>
+typedef struct BrookWmDragSample {
+    uint64_t target_incarnation;
+    uint64_t revision;
+    uint32_t target;
+    uint32_t state;
+    int32_t local_x, local_y;
+} BrookWmDragSample;

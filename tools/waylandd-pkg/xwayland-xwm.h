@@ -150,7 +150,8 @@ static unsigned xwayland_surface_flags(const struct brook_surface *s) {
     unsigned flags=s->xwindow->state.flags;
     if (s->xwindow->want_fullscreen) flags|=BXWM_CLIENT_CHROME;
     return ((flags&(BXWM_OVERRIDE|BXWM_CLIENT_CHROME))?BROOK_WM_CREATE_FLAG_CSD:0)|
-        ((flags&BXWM_OVERRIDE)?BROOK_WM_CREATE_FLAG_NO_FOCUS:0);
+        ((flags&BXWM_OVERRIDE)?BROOK_WM_CREATE_FLAG_NO_FOCUS:0)|
+        ((flags&BXWM_DND_ICON)?BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT:0);
 }
 static void xwayland_native_unmapped(struct brook_surface *s) {
     if (!s->xwindow) return;

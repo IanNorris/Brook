@@ -1,4 +1,4 @@
-/* Clipboard (CLIPBOARD selection only; no primary selection, no drag and drop).
+/* Clipboard (CLIPBOARD selection only; no primary selection).
  *
  * waylandd keeps one current selection, from one of three sources:
  *   CLIP_CLIENT    a Wayland client's wl_data_source (set_selection);
@@ -55,9 +55,18 @@ static int clip_mimes_add(struct clip_mimes *m,const char *mime) {
     m->names[m->count++]=copy;return 1;
 }
 
-struct clip_source_rec { struct wl_resource *resource; struct clip_mimes mimes; };
-struct clip_device { struct wl_list link; struct wl_resource *resource; };
-struct clip_offer { uint64_t generation; };
+struct clip_source_rec {
+    struct wl_resource *resource;
+    struct clip_mimes mimes;
+    uint32_t actions;
+    int actions_set, used_for_drag;
+};
+struct clip_device {
+    struct wl_list link;
+    struct wl_resource *resource, *seat;
+    struct wl_listener seat_destroy;
+};
+struct clip_offer { uint64_t generation; int drag; };
 static struct {
     int kind;
     uint64_t generation;
@@ -152,18 +161,28 @@ static void clip_serve(const char *mime,int fd) {
 }
 
 /* ---- wl_data_offer / wl_data_source / wl_data_device ---- */
+static const struct wl_data_offer_interface data_offer_impl;
+static void clip_offer_free(struct wl_resource *);
+#include "wayland-dnd.h"
 static void data_offer_accept(struct wl_client *c,struct wl_resource *r,uint32_t serial,const char *mt) {
-    (void)c;(void)r;(void)serial;(void)mt;
+    (void)c;
+    struct clip_offer *offer=wl_resource_get_user_data(r);
+    if (offer && offer->drag) dnd_offer_accept(r,serial,mt);
 }
 static void data_offer_receive(struct wl_client *c,struct wl_resource *r,const char *mt,int32_t fd) {
     (void)c;struct clip_offer *offer=wl_resource_get_user_data(r);
+    if (offer && offer->drag) { dnd_offer_receive(r,mt,fd);return; }
     if (!offer || offer->generation!=g_clip.generation) { close(fd);return; }
     clip_serve(mt,fd);
 }
 static void data_offer_destroy(struct wl_client *c,struct wl_resource *r) { (void)c;wl_resource_destroy(r); }
-static void data_offer_finish(struct wl_client *c,struct wl_resource *r) { (void)c;(void)r; }
+static void data_offer_finish(struct wl_client *c,struct wl_resource *r) {
+    (void)c;dnd_offer_finish(r);
+}
 static void data_offer_set_actions(struct wl_client *c,struct wl_resource *r,uint32_t da,uint32_t pa) {
-    (void)c;(void)r;(void)da;(void)pa;
+    (void)c;
+    struct clip_offer *offer=wl_resource_get_user_data(r);
+    if (offer && offer->drag) dnd_offer_actions(r,da,pa);
 }
 static const struct wl_data_offer_interface data_offer_impl = {
     .accept      = data_offer_accept,
@@ -172,7 +191,9 @@ static const struct wl_data_offer_interface data_offer_impl = {
     .finish      = data_offer_finish,
     .set_actions = data_offer_set_actions,
 };
-static void clip_offer_free(struct wl_resource *r) { free(wl_resource_get_user_data(r)); }
+static void clip_offer_free(struct wl_resource *r) {
+    dnd_resource_gone(r);free(wl_resource_get_user_data(r));
+}
 
 static void clip_advertise_device(struct wl_resource *device) {
     struct wl_client *client=wl_resource_get_client(device);
@@ -243,11 +264,21 @@ static void clip_clear(void) { clip_drop_current();clip_changed(); }
 
 static void data_source_offer(struct wl_client *c,struct wl_resource *r,const char *mt) {
     (void)c;struct clip_source_rec *s=wl_resource_get_user_data(r);
-    if (s && !clip_mimes_add(&s->mimes,mt)) wl_client_post_no_memory(c);
+    if (s && !s->used_for_drag && !clip_mimes_add(&s->mimes,mt)) wl_client_post_no_memory(c);
 }
 static void data_source_destroy(struct wl_client *c,struct wl_resource *r) { (void)c;wl_resource_destroy(r); }
 static void data_source_set_actions(struct wl_client *c,struct wl_resource *r,uint32_t da) {
-    (void)c;(void)r;(void)da;
+    (void)c;
+    struct clip_source_rec *s=wl_resource_get_user_data(r);
+    if (da & ~DND_WIRE_ACTIONS) {
+        wl_resource_post_error(r,WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK,"invalid source drag actions");
+        return;
+    }
+    if (s && (s->actions_set || s->used_for_drag || s==g_clip.client)) {
+        wl_resource_post_error(r,WL_DATA_SOURCE_ERROR_INVALID_SOURCE,"data source already used");
+        return;
+    }
+    if (s) { s->actions=da;s->actions_set=1; }
 }
 static const struct wl_data_source_interface data_source_impl = {
     .offer       = data_source_offer,
@@ -257,6 +288,7 @@ static const struct wl_data_source_interface data_source_impl = {
 static void clip_source_free(struct wl_resource *r) {
     struct clip_source_rec *s=wl_resource_get_user_data(r);
     if (!s) return;
+    dnd_resource_gone(r);
     if (g_clip.kind==CLIP_CLIENT && g_clip.client==s) {
         g_clip.client=NULL;g_clip.kind=CLIP_NONE;clip_changed();
     }
@@ -265,14 +297,54 @@ static void clip_source_free(struct wl_resource *r) {
 
 static void data_device_start_drag(struct wl_client *c,struct wl_resource *r,struct wl_resource *src,
                                    struct wl_resource *origin,struct wl_resource *icon,uint32_t serial) {
-    (void)c;(void)r;(void)origin;(void)icon;(void)serial;
-    /* No drag and drop: cancel so the client ends its drag state. */
-    if (src) wl_data_source_send_cancelled(src);
+    const struct clip_device *device=wl_resource_get_user_data(r);
+    struct clip_source_rec *source=src?wl_resource_get_user_data(src):NULL;
+    struct brook_seat_client *seat=device && device->seat ? seat_for_resource(device->seat) : NULL;
+    if (!source || source==g_clip.client || source->used_for_drag || !source->mimes.count ||
+        !seat || seat->client!=c || !serial || seat->drag_press_serial!=serial ||
+        seat->drag_press_surface!=origin || !(seat->buttons & 1u) ||
+        wl_resource_get_client(origin)!=c || wl_resource_get_client(src)!=c) {
+        if (g_input_trace)
+            fprintf(stderr,"[waylandd] dnd start refused: press/source/seat serial=%u press_serial=%u\n",
+                    serial,seat?seat->drag_press_serial:0);
+        if (source && source!=g_clip.client && !source->used_for_drag) wl_data_source_send_cancelled(src);
+        return;
+    }
+    struct brook_surface *icon_surface=icon?wl_resource_get_user_data(icon):NULL;
+    if (icon_surface && (icon_surface->role && icon_surface->role!=5)) {
+        wl_resource_post_error(r,WL_DATA_DEVICE_ERROR_ROLE,"drag icon already has a surface role");
+        return;
+    }
+    if (!seat->drag_press_window || !seat->drag_press_token ||
+        !wm_drag_route(seat->drag_press_window,BROOK_WM_DRAG_BEGIN,seat->drag_press_token,NULL)) {
+        if (g_input_trace) fprintf(stderr,"[waylandd] dnd start refused: WM route wm=%u errno=%d\n",
+                                   seat->drag_press_window,errno);
+        wl_data_source_send_cancelled(src);
+        return;
+    }
+    if (icon_surface) icon_surface->role=5;
+    dnd_end(0,1);
+    source->used_for_drag=1;
+    g_dnd.source=source;g_dnd.origin=origin;g_dnd.origin_device=r;g_dnd.seat=device->seat;
+    g_dnd.route_window=seat->drag_press_window;g_dnd.route_token=seat->drag_press_token;
+    if (g_input_trace) fprintf(stderr,"[waylandd] dnd start accepted wm=%u serial=%u\n",g_dnd.route_window,serial);
+    g_dnd.last_ms=g_now_ms();
+    for (struct brook_seat_client *sc=g_seat_clients;sc;sc=sc->next) {
+        sc->buttons &= ~1u;
+        sc->drag_press_serial=0;sc->drag_press_surface=NULL;
+        if (sc->client==c) pointer_enter_if_needed(sc,NULL,0,0);
+    }
+    dnd_pump_route(g_dnd.last_ms);
 }
 static void data_device_set_selection(struct wl_client *c,struct wl_resource *r,
                                       struct wl_resource *src,uint32_t serial) {
-    (void)c;(void)r;(void)serial;
-    clip_set_client(src?wl_resource_get_user_data(src):NULL);
+    (void)c;(void)serial;
+    struct clip_source_rec *source=src?wl_resource_get_user_data(src):NULL;
+    if (source && (source->used_for_drag || source->actions_set)) {
+        wl_resource_post_error(r,WL_DATA_DEVICE_ERROR_USED_SOURCE,"a drag source cannot be selected");
+        return;
+    }
+    clip_set_client(source);
 }
 static void data_device_release(struct wl_client *c,struct wl_resource *r) { (void)c;wl_resource_destroy(r); }
 static const struct wl_data_device_interface data_device_impl = {
@@ -280,9 +352,19 @@ static const struct wl_data_device_interface data_device_impl = {
     .set_selection = data_device_set_selection,
     .release       = data_device_release,
 };
+static void clip_seat_gone(struct wl_listener *listener,void *data) {
+    struct clip_device *d=wl_container_of(listener,d,seat_destroy);
+    dnd_resource_gone(data);
+    wl_list_remove(&d->seat_destroy.link);
+    d->seat=NULL;
+}
 static void clip_device_free(struct wl_resource *r) {
     struct clip_device *d=wl_resource_get_user_data(r);
-    if (d) { wl_list_remove(&d->link);free(d); }
+    if (d) {
+        dnd_resource_gone(r);
+        if (d->seat) wl_list_remove(&d->seat_destroy.link);
+        wl_list_remove(&d->link);free(d);
+    }
 }
 static int clip_client_focused(struct wl_client *client);
 
@@ -290,15 +372,18 @@ static void ddm_create_data_source(struct wl_client *c,struct wl_resource *r,uin
     struct clip_source_rec *s=calloc(1,sizeof(*s));
     struct wl_resource *res=s?wl_resource_create(c,&wl_data_source_interface,wl_resource_get_version(r),id):NULL;
     if (!res) { free(s);wl_client_post_no_memory(c);return; }
-    s->resource=res;
+    s->resource=res;s->actions=WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
     wl_resource_set_implementation(res,&data_source_impl,s,clip_source_free);
 }
 static void ddm_get_data_device(struct wl_client *c,struct wl_resource *r,uint32_t id,struct wl_resource *seat) {
-    (void)seat;clip_devices_init();
+    clip_devices_init();
     struct clip_device *d=calloc(1,sizeof(*d));
     struct wl_resource *res=d?wl_resource_create(c,&wl_data_device_interface,wl_resource_get_version(r),id):NULL;
     if (!res) { free(d);wl_client_post_no_memory(c);return; }
-    d->resource=res;wl_list_insert(&g_clip.devices,&d->link);
+    d->resource=res;d->seat=seat;
+    d->seat_destroy.notify=clip_seat_gone;
+    wl_resource_add_destroy_listener(seat,&d->seat_destroy);
+    wl_list_insert(&g_clip.devices,&d->link);
     wl_resource_set_implementation(res,&data_device_impl,d,clip_device_free);
     if (clip_client_focused(c)) clip_advertise_device(res);
 }
@@ -324,6 +409,7 @@ static int clip_client_focused(struct wl_client *client) { return client==CLIP_T
 
 /* ---- messages from brook-xwm ---- */
 static void clip_xwm_message(const char *message,size_t length,int fd) {
+    if (dnd_xwm_message(message,length,fd)) return;
     struct clip_wire_parsed parsed;
     if (!clip_wire_parse(message,length,&parsed)) { if (fd>=0) close(fd);return; }
     switch (parsed.type) {
@@ -369,7 +455,12 @@ static void clipboard_xwm_attach(int fd) {
     if (g_clip.xwm_source) { wl_event_source_remove(g_clip.xwm_source);g_clip.xwm_source=NULL; }
     if (g_clip.xwm_fd>=0) close(g_clip.xwm_fd);
     g_clip.xwm_fd=fd;
-    if (fd<0) { if (g_clip.kind==CLIP_X11) clip_clear();return; }
+    if (fd<0) {
+        if (g_dnd.x_generation || g_dnd.in_generation) dnd_end(0,1);
+        g_dnd_in_claim.generation=0;
+        if (g_clip.kind==CLIP_X11) clip_clear();
+        return;
+    }
     g_clip.xwm_source=wl_event_loop_add_fd(wl_display_get_event_loop(g_display),fd,WL_EVENT_READABLE,clip_xwm_ready,NULL);
     if (g_clip.kind!=CLIP_NONE) clip_xwm_offer();
 }

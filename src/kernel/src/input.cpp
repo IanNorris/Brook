@@ -17,6 +17,17 @@ extern "C" void InputMarkPointerIngress(uint8_t type)
 }
 
 static uint64_t g_inputSequence = 0, g_inputDrops = 0;
+static uint64_t g_managedPrimarySequence = 0;
+bool InputPushManagedPrimary(InputDevice* device,const InputEvent& event)
+{
+    if (event.scanCode || (event.type!=InputEventType::MouseButtonDown &&
+                           event.type!=InputEventType::MouseButtonUp))return false;
+    return InputDevicePush(device,event,&g_managedPrimarySequence);
+}
+bool InputManagedPrimaryHeld(uint64_t pressSequence)
+{
+    return pressSequence && __atomic_load_n(&g_managedPrimarySequence,__ATOMIC_ACQUIRE)==pressSequence;
+}
 uint64_t InputNextSequence(bool dropped) {
     if(dropped)__atomic_add_fetch(&g_inputDrops,1,__ATOMIC_RELAXED);
     return __atomic_add_fetch(&g_inputSequence,1,__ATOMIC_ACQ_REL);

@@ -19,6 +19,31 @@
 #include "input_preferences.h"
 #include "xwm-wire.h"
 #include "xwm-selection.h"
+#include "xdnd-wire.h"
+#include <xcb/xtest.h>
+
+struct xwm_dnd_in {
+    struct xclip transfer;
+    uint64_t generation,deadline;
+    xcb_window_t owner,source,proxy;
+    xcb_atom_t types[3];
+    uint32_t version,formats;
+    int armed,visible,positioned,accept,wants_copy,released,drop_pending,drop_sent;
+};
+struct xwm_dnd {
+    struct xclip transfer;
+    struct xwm_dnd_in incoming;
+    uint64_t next_incoming;
+    xcb_atom_t type_list,incoming_property;
+    int xtest;
+    uint64_t generation,deadline;
+    xcb_window_t target,proxy;
+    xcb_atom_t selection,aware,proxy_property,enter,position,leave,drop,status,finished,copy,uri;
+    uint32_t version,formats;
+    int accepted,dropped;
+};
+
+
 
 struct window {
     struct window *next;
@@ -35,7 +60,7 @@ struct xwm {
     struct bxwm_stream stream;
     struct window *windows;
     xcb_atom_t serial,protocols,delete_window,take_focus,hints,transient,motif;
-    xcb_atom_t utf8,name,supporting,supported,active,wm_state;
+    xcb_atom_t utf8,name,supporting,supported,active,wm_state,window_type,dnd_icon;
     xcb_atom_t time_property,net_state,max_h,max_v,fullscreen,hidden,moveresize,change_state,net_pid;
     xcb_atom_t allowed_actions,actions[8];unsigned action_count;
     xcb_timestamp_t timestamp;
@@ -62,6 +87,7 @@ struct xwm {
     unsigned scaled_client_count;
     uint64_t activity;
     struct xclip clip;   /* CLIPBOARD bridge (BROOK_XWM_CLIPBOARD_FD) */
+    struct xwm_dnd dnd;
 };
 static xcb_atom_t atom(struct xwm *wm,const char *name) {
     xcb_intern_atom_reply_t *reply=xcb_intern_atom_reply(wm->xcb,
@@ -90,6 +116,7 @@ static struct window *find(struct xwm *wm,xcb_window_t id) {
     for (struct window *w=wm->windows;w;w=w->next) if (w->state.window==id) return w;
     return NULL;
 }
+#include "xwm-dnd.h"
 static int emit(struct xwm *wm,const struct bxwm_message *message) {
     int result=bxwm_enqueue(&wm->stream,message) && bxwm_flush(wm->control,&wm->stream)>=0;
     if (!result) wm->failed=1;
@@ -217,6 +244,14 @@ static int refresh(struct xwm *wm,struct window *w) {
         (attributes->override_redirect?BXWM_OVERRIDE:0)|
         (attributes->map_state!=XCB_MAP_STATE_UNMAPPED?BXWM_MAPPED:0)|BXWM_INPUT;
     free(geometry);free(attributes);
+    if ((w->state.flags&BXWM_OVERRIDE) && wm->window_type && wm->dnd_icon) {
+        xcb_get_property_reply_t *type=property(wm,w->state.window,wm->window_type,1);
+        if (type && type->type==XCB_ATOM_ATOM && type->format==32 &&
+            xcb_get_property_value_length(type)==4 &&
+            *(const xcb_atom_t *)xcb_get_property_value(type)==wm->dnd_icon)
+            w->state.flags|=BXWM_DND_ICON;
+        free(type);
+    }
     xcb_get_property_reply_t *hints=property(wm,w->state.window,wm->hints,9);
     if (hints && hints->format==32 && xcb_get_property_value_length(hints)>=8) {
         uint32_t *values=xcb_get_property_value(hints);
@@ -489,7 +524,7 @@ static void trace_event(struct xwm *wm,xcb_generic_event_t *generic) {
     free(pointer);free(focus);
 }
 static int event(struct xwm *wm,xcb_generic_event_t *generic) {
-    if (xclip_event(wm->xcb,&wm->clip,generic)) return 1;
+    if (xwm_dnd_event(wm,generic) || xclip_event(wm->xcb,&wm->clip,generic)) return 1;
     unsigned type=generic->response_type&127;
     if (type==XCB_GE_GENERIC) { if (wm->trace) trace_event(wm,generic);return 1; }
     struct window *w=NULL;
@@ -796,6 +831,8 @@ static int initialize(struct xwm *wm,int wm_fd) {
     wm->delete_window=atom(wm,"WM_DELETE_WINDOW");wm->take_focus=atom(wm,"WM_TAKE_FOCUS");
     wm->hints=atom(wm,"WM_HINTS");wm->transient=atom(wm,"WM_TRANSIENT_FOR");
     wm->motif=atom(wm,"_MOTIF_WM_HINTS");
+    wm->window_type=atom(wm,"_NET_WM_WINDOW_TYPE");
+    wm->dnd_icon=atom(wm,"_NET_WM_WINDOW_TYPE_DND");
     wm->utf8=atom(wm,"UTF8_STRING");wm->name=atom(wm,"_NET_WM_NAME");
     wm->supporting=atom(wm,"_NET_SUPPORTING_WM_CHECK");wm->supported=atom(wm,"_NET_SUPPORTED");
     wm->active=atom(wm,"_NET_ACTIVE_WINDOW");wm->wm_state=atom(wm,"WM_STATE");
@@ -875,6 +912,7 @@ int main(int argc,char **argv) {
             (int)clip_fd!=(int)wm_fd && (int)clip_fd!=(int)control) {
             (void)fcntl((int)clip_fd,F_SETFD,FD_CLOEXEC);
             xclip_init(wm.xcb,&wm.clip,wm.root,(int)clip_fd);
+            if (wm.clip.fd>=0) xwm_dnd_initialize(&wm);
             xcb_flush(wm.xcb);
         }
     }
@@ -896,16 +934,19 @@ int main(int argc,char **argv) {
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
             success=event(&wm,e);free(e);continue;
         }
-        xclip_service(wm.xcb,&wm.clip);
+        xclip_service(wm.xcb,&wm.clip,xwm_dnd_command,&wm);
+        xwm_dnd_service(&wm);
         if (xcb_flush(wm.xcb)<=0) { success=0;break; }
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
             success=event(&wm,e);free(e);continue;
         }
         if (work==64 || commands==64) continue;
-        struct pollfd fds[2+XCLIP_MAX_SERVES+2]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
+        struct pollfd fds[2+3*(XCLIP_MAX_SERVES+2)]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
             {wm.control,POLLIN|(wm.stream.count?POLLOUT:0),0}};
-        const unsigned nfds=2+xclip_poll_fds(&wm.clip,fds+2,XCLIP_MAX_SERVES+2);
-        int timeout=wm.cursor_live?100:-1;
+        unsigned nfds=2+xclip_poll_fds(&wm.clip,fds+2,XCLIP_MAX_SERVES+2);
+        nfds+=xclip_io_fds(&wm.dnd.transfer,fds+nfds,XCLIP_MAX_SERVES+2);
+        nfds+=xclip_io_fds(&wm.dnd.incoming.transfer,fds+nfds,XCLIP_MAX_SERVES+2);
+        int timeout=wm.cursor_live?100:(wm.dnd.generation || wm.dnd.incoming.generation)?250:-1;
         const int clip_timeout=xclip_timeout_ms(&wm.clip);
         if (clip_timeout>=0 && (timeout<0 || clip_timeout<timeout)) timeout=clip_timeout;
         if (poll(fds,nfds,timeout)<0 && errno!=EINTR) { success=0;break; }

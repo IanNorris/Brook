@@ -11,6 +11,7 @@
 #include "../../shared/brook_appearance.h"
 #include "../../shared/brook_taskbar.h"
 #include "../../shared/wm_window_state.h"
+#include "../../shared/wm_input_abi.h"
 
 struct BrookDesktopSurface;
 struct BrookDesktopBodies;
@@ -284,6 +285,8 @@ struct Window
     // Only compositor-owned copies are published for hardware GL. No raw
     // source resource is retained here after WM_PRESENT_GRES returns.
     bool fineScroll;
+    bool dragRoute;
+    bool pointerTransparent;
     // Wayland idle inhibitors on this window's surfaces (syscall 0xB27).
     // They hold the display idle only while the window is shown (idle_inhibit.h).
     uint16_t    idleInhibitors;
@@ -761,7 +764,9 @@ WmCreateWindowResult WmCreateWindowForProcess(Process* proc,
                                                bool focusable = true,
                                                bool nativeClient = false,
                                                bool fineScroll = false,
-                                               bool captureExcluded = false);
+                                               bool captureExcluded = false,
+                                               bool dragRoute = false,
+                                               bool pointerTransparent = false);
 
 void WmDestroyWindowById(Process* proc, uint32_t wmId);
 void WmSignalDirtyById(Process* proc, uint32_t wmId);
@@ -827,7 +832,7 @@ int WmPlaceOwnedWindow(Process* proc, uint32_t wmId, uint64_t incarnation,
 // Push an input event into a window's per-window queue.  Coords should be
 // client-local for mouse events.  Drops on overflow.
 bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t localY,
-                 uint32_t captureToken = 0);
+                 uint32_t captureToken = 0, uint32_t dragPress = 0);
 // WM_POINTER_CAPTURE: query=0, acquire=1, release=2, engage serial=3,
 // activation pending=4 (1 when acquire may skip the hover requirement).
 // Positive leases never identify a later incarnation of the same window slot.
@@ -861,7 +866,11 @@ uint64_t WmWindowCreationIdentity(Process* proc, uint32_t wmId);
 int WmSetOwnedGlassBody(Process* proc, uint32_t wmId, uint64_t incarnation, uint32_t flags);
 int WmOwnedGlassBodyStatus(Process* proc, uint32_t wmId, uint64_t incarnation, uint64_t renderer);
 // A physical primary press was delivered to window `idx`'s client area.
-void WmPointerEngage(int idx);
+uint32_t WmPointerEngage(int idx,const InputEvent* press=nullptr);
+int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_t token,
+                      BrookWmDragSample* out);
+bool WmPointerDragActive();
+bool WmRoutePointerDrag(const InputEvent& event,int target,int32_t x,int32_t y);
 // Window `idx` was just deliberately activated (Alt+Tab, taskbar button) and
 // is focused. Call after the focus change, never for click-to-focus.
 void WmPointerActivate(int idx);
