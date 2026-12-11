@@ -10,6 +10,9 @@
 #include "acpi.h"
 #include "elf_loader.h"
 #include "boot_payload.h"
+#if defined(BROOK_BOOT_ENCRYPTION_KEY)
+#include "boot_encryption.h"
+#endif
 #include "fs.h"
 #include "update_slots.h"
 #include "stick_sets.h"
@@ -264,6 +267,15 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     {
         Halt(EFI_NOT_FOUND, u"Kernel not found");
     }
+#if defined(BROOK_BOOT_ENCRYPTION_KEY)
+    // This authorizes the selected pair only. No TPM access or key handoff is
+    // possible here. Recovery and configured-file fallback always stay locked.
+    const auto encryption = stickSet && !recoveryRequested
+        ? ReadRtxEncryptionAuthorization(imageHandle, systemTable->BootServices, bootStick, selectedCatalog)
+        : brook::boot_encryption::Authorization{};
+    ConsolePrintLine(encryption.Authorized() ? u"Brook boot encryption: pair authorized"
+                                             : u"Brook boot encryption: locked");
+#endif
     splash(3);
 
     EFI_PHYSICAL_ADDRESS kernelPhysBase = 0;

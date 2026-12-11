@@ -1,0 +1,76 @@
+#include "../../shared/update/boot_encryption_authority.h"
+#include "../../third_party/monocypher/monocypher-ed25519.h"
+
+#include <cassert>
+#include <cstring>
+
+namespace {
+using brook::boot_encryption::Verify;
+
+struct TestSigner {
+    uint8_t secret[64], pub[32];
+    explicit TestSigner(uint8_t discriminator) {
+        uint8_t seed[32]{discriminator};
+        crypto_ed25519_key_pair(secret, pub, seed);
+    }
+};
+
+void MakeProof(uint8_t* bytes, const TestSigner& signer, uint32_t role, uint32_t version,
+               const uint8_t (&kernelSha)[32], const uint8_t (&initrdSha)[32])
+{
+    // Keep the fixture offsets independent of the verifier.
+    std::memcpy(bytes, "BROOK-ENC-BOOT1", 16);
+    BrookUpdatePut32(bytes + 16, role);
+    BrookUpdatePut32(bytes + 20, version);
+    std::memcpy(bytes + 24, kernelSha, 32);
+    std::memcpy(bytes + 56, initrdSha, 32);
+    crypto_ed25519_sign(bytes + 88, signer.secret, bytes, 88);
+}
+}
+
+int main()
+{
+    const TestSigner release{1}, foreign{2};
+    const uint8_t kernel[] = "stored kernel", initrd[] = "stored initrd";
+    const uint8_t otherKernel[] = "other stored kernel", otherInitrd[] = "other stored initrd";
+    uint8_t kernelSha[32], initrdSha[32], otherKernelSha[32], otherInitrdSha[32];
+    BrookUpdateHash(kernel, sizeof(kernel), kernelSha);
+    BrookUpdateHash(initrd, sizeof(initrd), initrdSha);
+    BrookUpdateHash(otherKernel, sizeof(otherKernel), otherKernelSha);
+    BrookUpdateHash(otherInitrd, sizeof(otherInitrd), otherInitrdSha);
+    constexpr unsigned proofBytes = 152;
+    uint8_t proof[proofBytes + 1]{};
+    auto check = [&](unsigned bytes = proofBytes) {
+        return Verify(proof, bytes, release.pub, 5, kernelSha, initrdSha);
+    };
+
+    MakeProof(proof, release, 1, 5, kernelSha, initrdSha);
+    const auto authorized = check();
+    assert(authorized.Authorized() && authorized.securityVersion == 5);
+    assert(authorized.role == 1 && authorized.minimumVersion == 5);
+    assert(std::memcmp(authorized.signer, release.pub, sizeof(release.pub)) == 0);
+    assert(!check(0).Authorized());
+    assert(!check(proofBytes - 1).Authorized());
+    assert(!check(proofBytes + 1).Authorized());
+    assert(!Verify(nullptr, proofBytes, release.pub, 5, kernelSha, initrdSha).Authorized());
+    assert(!Verify(proof, proofBytes, release.pub, 0, kernelSha, initrdSha).Authorized());
+    assert(!Verify(proof, proofBytes, release.pub, 5, otherKernelSha, initrdSha).Authorized());
+    assert(!Verify(proof, proofBytes, release.pub, 5, kernelSha, otherInitrdSha).Authorized());
+    assert(!Verify(proof, proofBytes, release.pub, 5, initrdSha, kernelSha).Authorized());
+    proof[20] = 6;
+    assert(!check().Authorized());
+
+    MakeProof(proof, release, 1, 6, kernelSha, initrdSha);
+    assert(check().Authorized() && check().securityVersion == 6);
+    proof[0] ^= 1;
+    assert(!check().Authorized());
+    MakeProof(proof, release, 1, 4, kernelSha, initrdSha);
+    assert(!check().Authorized());
+    MakeProof(proof, release, 2, 5, kernelSha, initrdSha);
+    assert(!check().Authorized());
+    MakeProof(proof, foreign, 1, 5, kernelSha, initrdSha);
+    const auto locked = check();
+    assert(!locked.Authorized() && locked.role == 0 && locked.minimumVersion == 0);
+    const uint8_t zeroSigner[32]{};
+    assert(std::memcmp(locked.signer, zeroSigner, sizeof(zeroSigner)) == 0);
+}

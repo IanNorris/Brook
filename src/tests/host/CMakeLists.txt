@@ -1491,6 +1491,8 @@ set(BROOK_CRYPT_SOURCES
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
 add_library(brook_crypt_host STATIC ${BROOK_CRYPT_SOURCES})
 target_compile_options(brook_crypt_host PRIVATE -Wall -Wextra -Werror -O2)
+add_host_test(test_boot_encryption_authority "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp")
+target_link_libraries(test_boot_encryption_authority PRIVATE brook_crypt_host)
 add_host_test(test_brkvol)
 target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
 target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")
