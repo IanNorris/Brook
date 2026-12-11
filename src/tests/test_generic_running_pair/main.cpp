@@ -181,7 +181,7 @@ void ExistingFixture(const std::string& path)
     const auto model = FixedElf();
     RunningElfProjection projection{};
     assert(ReadRunningElfProjection(View(model), projection));
-    const auto evidence = Evidence(projection, raw);
+    auto evidence = Evidence(projection, raw);
     const RunningPairFile candidate{Slot::A, View(manifest), View(kernel), View(initrd)};
     auto noReads = [](auto...) {
         assert(false && "must authenticate and qualify layout before live memory access");
@@ -191,6 +191,9 @@ void ExistingFixture(const std::string& path)
         return VerifyRunningPairProjection(candidate, key, identity, evidence, scratch.data(), scratch.size(), noReads).match;
     };
     assert(verify() == RunningPairMatch::UnsupportedElf);
+    evidence.rawInitrdSha[0] ^= 1;
+    assert(verify() == RunningPairMatch::DifferentImage);
+    assert(UniqueGenericRunningPair({verify()}, {RunningPairMatch::MatchedProjection}) == Slot::B);
     identity[0] ^= 1;
     assert(verify() == RunningPairMatch::WrongManifest);
     identity[0] ^= 1;
@@ -201,6 +204,9 @@ void ExistingFixture(const std::string& path)
     initrd.back() ^= 1;
     manifest.back() ^= 1;
     assert(verify() == RunningPairMatch::BadManifest);
+    evidence.rawInitrdSha[0] ^= 1;
+    manifest.back() ^= 1;
+    assert(UniqueGenericRunningPair({verify()}, {RunningPairMatch::MatchedProjection}) == Slot{});
 }
 }
 

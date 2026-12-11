@@ -190,15 +190,16 @@ RunningPairVerdict VerifyRunningPairProjection(const RunningPairFile& file, cons
         return {RunningPairMatch::ScratchRequired};
     // Both payloads were authenticated before disturbing scratch or accessing
     // a running kernel page. Authenticate the capsule before reporting a
-    // meaningful difference, allowing the caller to disambiguate two slots.
-    RunningElfProjection projection{};
-    if (!ReadRunningElfProjection(file.kernel, projection)) return {RunningPairMatch::UnsupportedElf};
+    // meaningful difference, including for an older alternate kernel. An
+    // equal INITRD still requires a supported immutable ELF projection.
     RunningPairBytes decoded{};
     const auto decode = DecodeVerifiedGenericInitrd(file.initrd, verified.InitrdCompressed(),
                                                    key, scratch, scratchBytes, decoded);
     if (decode != RunningPairMatch::MatchedProjection) return {decode};
     const auto initrd = CompareRunningInitrd(decoded, evidence);
     if (initrd != RunningPairMatch::MatchedProjection) return {initrd};
+    RunningElfProjection projection{};
+    if (!ReadRunningElfProjection(file.kernel, projection)) return {RunningPairMatch::UnsupportedElf};
     RunningPairVerdict result{MatchRunningElfProjection(file.kernel, projection, evidence, comparePage)};
     if (result.match == RunningPairMatch::MatchedProjection)
         __builtin_memcpy(result.manifestId, verified.ManifestId(), sizeof(result.manifestId));
