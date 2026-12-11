@@ -151,6 +151,12 @@ _Static_assert(sizeof(struct brook_wm_event) == 12 &&
 
 static struct wl_display *g_display = NULL;
 static uint32_t next_serial(void);
+static void dnd_resource_gone(struct wl_resource *);
+static int dnd_active(void);
+static void dnd_motion(struct wl_resource *,uint32_t,wl_fixed_t,wl_fixed_t);
+static void dnd_drop(uint32_t);
+static void dnd_end(int,int);
+static void dnd_sweep(uint32_t);
 static volatile sig_atomic_t g_shutdown = 0;
 static int g_commit_count = 0;
 /* Opt-in diagnostics: no extra clock reads or logging in normal operation. */
@@ -515,7 +521,7 @@ struct brook_surface {
     struct bt_node tree;
     struct brook_scene_owner *scene;
     int scene_disabled;
-    int role; /* permanent: 1=xdg, 2=subsurface, 3=cursor, 4=Xwayland */
+    int role; /* permanent: 1=xdg, 2=subsurface, 3=cursor, 4=Xwayland, 5=drag icon */
     struct wl_resource *resource;
     struct wl_resource *fractional_scale;
     struct wl_resource *glass_body_resource;
@@ -2727,6 +2733,8 @@ struct brook_seat_client {
     int32_t pointer_x,pointer_y;
     wl_fixed_t motion_lx,motion_ly;         /* last enter/motion position sent */
     uint32_t buttons;                       /* held buttons: implicit grab */
+    uint32_t drag_press_serial;             /* active primary implicit grab */
+    struct wl_resource *drag_press_surface;
     unsigned finger_axes;                   /* axes moved on the entered surface */
     uint32_t kb_mods_depressed;
     uint32_t kb_mods_locked;
@@ -2763,7 +2771,11 @@ static void seat_clear_cursor(struct brook_seat_client *seat)
 }
 
 static void seat_clients_scrub_surface(struct brook_surface *s) {
+    dnd_resource_gone(s->resource);
     for (struct brook_seat_client *sc = g_seat_clients; sc; sc = sc->next) {
+        if (sc->drag_press_surface==s->resource) {
+            sc->drag_press_serial=0;sc->drag_press_surface=NULL;
+        }
         if (sc->cursor_surface == s) seat_clear_cursor(sc);
         if (sc->entered_surface == s) {
             seat_clear_cursor(sc);
@@ -3626,7 +3638,12 @@ static void dispatch_surface_event(struct brook_surface *s,
         uint32_t st  = (e->type == EVT_MOUSE_BTN_DOWN)
                          ? WL_POINTER_BUTTON_STATE_PRESSED
                          : WL_POINTER_BUTTON_STATE_RELEASED;
-        wl_pointer_send_button(sc->pointer, next_serial(), now, btn, st);
+        const uint32_t serial=next_serial();
+        if (!e->scan && st==WL_POINTER_BUTTON_STATE_PRESSED && !pointer_surface_locked(s)) {
+            sc->drag_press_serial=serial;
+            sc->drag_press_surface=sc->entered_surface->resource;
+        }
+        wl_pointer_send_button(sc->pointer, serial, now, btn, st);
         if (wl_resource_get_version(sc->pointer) >= 5)
             wl_pointer_send_frame(sc->pointer);
         latency_input_sent(sc->client, LATENCY_BUTTON);
@@ -3875,6 +3892,22 @@ static void toplevel_set_activated(struct brook_surface *surface, int active) {
 
 static void dispatch_window_event(struct brook_surface *surface,
                                   struct brook_wm_event *event,uint32_t now) {
+    if ((event->type==EVT_MOUSE_BTN_DOWN || event->type==EVT_MOUSE_BTN_UP) && !event->scan)
+        for (struct brook_seat_client *seat=g_seat_clients;seat;seat=seat->next) {
+            seat->drag_press_serial=0;seat->drag_press_surface=NULL;
+        }
+    if (dnd_active()) {
+        if (event->type==EVT_MOUSE_MOVE || (event->type==EVT_MOUSE_BTN_UP && !event->scan)) {
+            wl_fixed_t x,y;
+            struct brook_surface *target=pointer_target(surface,NULL,event->x,event->y,&x,&y);
+            dnd_motion(target->resource,now,x,y);
+            if (event->type==EVT_MOUSE_BTN_UP) dnd_drop(now);
+            return;
+        }
+        if (event->type==EVT_MOUSE_BTN_UP || event->type==EVT_MOUSE_BTN_DOWN ||
+            event->type==EVT_MOUSE_SCROLL || event->type==EVT_MOUSE_RELATIVE) return;
+        if (event->type==EVT_KEY_PRESS && event->scan==1) { dnd_end(0,1);return; }
+    }
     xwayland_window_event(surface,event->type);
     /* Window management requests are per window. Input is per resource: GTK
      * and application libraries can independently bind the same wl_seat. */
@@ -3936,6 +3969,7 @@ static void pump_input_once(void) {
     idle_inhibit_sync();
     for (struct brook_surface *s = g_surfaces; s; s = s->next)
         pump_input_for_surface(s);
+    dnd_sweep(g_now_ms());
     focus_reconcile();
 }
 
