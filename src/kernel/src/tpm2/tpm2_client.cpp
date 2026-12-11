@@ -114,13 +114,15 @@ Result Client::Execute(uint32_t code, const uint32_t* handles, uint32_t handleCo
     uint32_t got = 0;
     ++commands_;
     if (!transport_.Transact(command_, w.size, response_, sizeof response_, got)) return Fail(Status::Transport, code);
+    if (got > sizeof response_) return Fail(Status::Malformed, code);
     Reader r{response_, got};
     const uint16_t tag = r.U16();
     const uint32_t size = r.U32(), rc = r.U32();
     if (!r.ok || size != got) return Fail(Status::Malformed, code);
     if (rc) return Fail(Status::Tpm, code, rc);
     if (tag != (authSession ? TagSessions : TagNoSessions)) return Fail(Status::Malformed, code);
-    for (uint32_t i = 0; i < responseHandles; ++i) outHandles[i] = r.U32();
+    Reader handlesReader = r;
+    if (!r.Bytes(4 * responseHandles)) return Fail(Status::Malformed, code);
     uint32_t paramSize = got - r.at;
     if (authSession) {
         paramSize = r.U32();
@@ -129,6 +131,7 @@ Result Client::Execute(uint32_t code, const uint32_t* handles, uint32_t handleCo
         // integrity for unsalted, unbound sessions; it is skipped, not trusted.
     }
     if (!r.ok) return Fail(Status::Malformed, code);
+    for (uint32_t i = 0; i < responseHandles; ++i) outHandles[i] = handlesReader.U32();
     out = Reader{response_ + r.at, paramSize};
     return {};
 }
@@ -169,7 +172,6 @@ Result Client::HasEccCurve(uint16_t curve, bool& present) {
     Reader out{nullptr, 0};
     Result r = Execute(cc::GetCapability, nullptr, 0, 0, parameters_, w.size, 0, nullptr, out);
     present = false;
-    if (r.status == Status::Tpm) return {}; // no ECC support at all
     if (!r.Ok()) return r;
     out.U8();
     if (out.U32() != CapEccCurves) return Fail(Status::Malformed, cc::GetCapability);
@@ -180,7 +182,8 @@ Result Client::HasEccCurve(uint16_t curve, bool& present) {
 
 Result Client::PcrRead(uint32_t mask, uint8_t (*values)[DigestBytes]) {
     // The TPM may return a subset per call (at most 8 digests); repeat for the rest.
-    uint32_t remaining = mask & 0xffffff;
+    if (mask != DefaultPcrMask) return Fail(Status::Argument, cc::PcrRead);
+    uint32_t remaining = mask;
     uint32_t done = 0;
     const uint32_t total = PopCount(remaining);
     uint8_t (*scratch)[DigestBytes] = values;
@@ -193,6 +196,7 @@ Result Client::PcrRead(uint32_t mask, uint8_t (*values)[DigestBytes]) {
         out.U32(); // update counter
         if (out.U32() != 1 || out.U16() != AlgSha256) return Fail(Status::Malformed, cc::PcrRead);
         const uint8_t sizeOfSelect = out.U8();
+        if (sizeOfSelect == 0 || sizeOfSelect > 3) return Fail(Status::Malformed, cc::PcrRead);
         uint32_t got = 0;
         for (uint8_t i = 0; i < sizeOfSelect && out.ok; ++i) got |= uint32_t(out.U8()) << (8 * i);
         got &= 0xffffff;
@@ -224,6 +228,7 @@ Result Client::PcrEvent(const uint8_t* data, uint16_t bytes) {
 }
 
 Result Client::FlushContext(uint32_t handle) {
+    if (!TransientHandle(handle) && !PolicySessionHandle(handle)) return Fail(Status::Argument, cc::FlushContext);
     uint8_t p[4] = {uint8_t(handle >> 24), uint8_t(handle >> 16), uint8_t(handle >> 8), uint8_t(handle)};
     Reader out{nullptr, 0};
     return Execute(cc::FlushContext, nullptr, 0, 0, p, 4, 0, nullptr, out);
@@ -237,6 +242,7 @@ Result Client::CreateSrk(uint8_t templateId, Srk& srk) {
     Reader out{nullptr, 0};
     Result r = Execute(cc::CreatePrimary, &owner, 1, RsPassword, parameters_, n, 1, &handle, out);
     if (!r.Ok()) return r;
+    if (!TransientHandle(handle)) return Fail(Status::Malformed, cc::CreatePrimary);
     uint16_t len = 0;
     out.Sized(len);   // outPublic
     out.Sized(len);   // creationData
@@ -268,18 +274,26 @@ Result Client::OpenSrk(Srk& srk) {
     if (!r.Ok()) return r;
     if (p384) {
         r = CreateSrk(SrkP384, srk);
-        // A TPM listing P-384 but not AES-256 answers with a parameter error;
-        // fall back to the TCG default shape. Auth errors are not retried.
-        if (r.Ok() || r.status != Status::Tpm || (r.rc & 0x0fff) == 0x0a2 /*TPM_RC_BAD_AUTH*/ ||
-            (r.rc & 0x0fff) == 0x08e /*TPM_RC_AUTH_FAIL*/)
+        // Only accept format-one errors attributed to inPublic (parameter 2)
+        // and naming a field that differs between the two templates.
+        constexpr uint32_t InPublic = 0x240; // TPM_RC_P | TPM_RC_2
+        if (r.status != Status::Tpm) return r;
+        switch (r.rc) {
+        case InPublic | 0x087: // TPM_RC_KEY_SIZE
+        case InPublic | 0x096: // TPM_RC_SYMMETRIC
+        case InPublic | 0x0a6: // TPM_RC_CURVE
+            break;
+        default:
             return r;
+        }
     }
     return CreateSrk(SrkP256, srk);
 }
 
 Result Client::Seal(const Srk& srk, uint32_t pcrMask, const uint8_t (&policy)[DigestBytes], const uint8_t* secret,
                     uint16_t secretBytes, SealedObject& out) {
-    if (!secretBytes || secretBytes > 64 || !(pcrMask & 0xffffff)) return Fail(Status::Argument, cc::Create);
+    if (!secretBytes || secretBytes > 64 || pcrMask != DefaultPcrMask || !TransientHandle(srk.handle))
+        return Fail(Status::Argument, cc::Create);
     Writer w{parameters_, sizeof parameters_};
     const uint32_t sens = w.Open();
     w.U16(0);                    // userAuth: empty (policy-only object)
@@ -305,7 +319,8 @@ Result Client::Seal(const Srk& srk, uint32_t pcrMask, const uint8_t (&policy)[Di
     const uint8_t* priv = resp.Sized(privBytes);
     const uint8_t* pubArea = resp.Sized(pubBytes);
     resp.Sized(len); resp.Sized(len); resp.U16(); resp.U32(); resp.Sized(len);
-    if (!priv || !pubArea || privBytes > MaxPrivateBytes || pubBytes > MaxPublicBytes || !resp.Done())
+    if (!priv || !privBytes || privBytes > MaxPrivateBytes || pubBytes > MaxPublicBytes || !resp.Done() ||
+        !IsBrkvolSealedPublic(pubArea, pubBytes, DigestBytes, policy))
         return Fail(Status::Malformed, cc::Create);
     out.templateId = srk.templateId;
     out.publicBytes = pubBytes;
@@ -328,16 +343,24 @@ Result Client::StartPolicySession(uint32_t& session) {
     Reader out{nullptr, 0};
     Result r = Execute(cc::StartAuthSession, handles, 2, 0, parameters_, w.size, 1, &session, out);
     if (!r.Ok()) return r;
+    if (!PolicySessionHandle(session)) {
+        session = 0;
+        return Fail(Status::Malformed, cc::StartAuthSession);
+    }
     uint16_t n = 0;
     out.Sized(n);
-    return out.Done() ? Result{} : Fail(Status::Malformed, cc::StartAuthSession);
+    return out.Done() && n == DigestBytes ? Result{} : Fail(Status::Malformed, cc::StartAuthSession);
 }
 
 Result Client::Unseal(const Srk& srk, const SealedObject& object, uint32_t pcrMask,
                       const uint8_t (&policy)[DigestBytes], uint8_t* secret, uint16_t capacity,
                       uint16_t& secretBytes) {
     secretBytes = 0;
-    if (object.templateId != srk.templateId) return Fail(Status::Argument, cc::Load);
+    if (object.templateId != srk.templateId || pcrMask != DefaultPcrMask || !TransientHandle(srk.handle))
+        return Fail(Status::Argument, cc::Load);
+    if (!object.privateBytes || object.privateBytes > MaxPrivateBytes || object.publicBytes > MaxPublicBytes ||
+        !IsBrkvolSealedPublic(object.publicArea, object.publicBytes, DigestBytes, policy))
+        return Fail(Status::Malformed, cc::Load);
     // Load the sealed object under the transient SRK.
     Writer w{parameters_, sizeof parameters_};
     w.Sized(object.privateArea, object.privateBytes);
@@ -347,6 +370,7 @@ Result Client::Unseal(const Srk& srk, const SealedObject& object, uint32_t pcrMa
     Reader out{nullptr, 0};
     Result r = Execute(cc::Load, &parent, 1, RsPassword, parameters_, w.size, 1, &item, out);
     if (!r.Ok()) return r;
+    if (!TransientHandle(item) || item == parent) return Fail(Status::Malformed, cc::Load);
     uint32_t session = 0;
     r = StartPolicySession(session);
     if (r.Ok()) {

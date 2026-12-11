@@ -40,6 +40,8 @@ constexpr uint32_t SrkAttributes = ObjFixedTpm | ObjFixedParent | ObjSensitiveDa
 // Sealed data object: policy-only (userWithAuth clear), admin by policy, noDA.
 constexpr uint32_t SealedAttributes = ObjFixedTpm | ObjFixedParent | ObjAdminWithPolicy | ObjNoDa;
 constexpr uint32_t BrookPcr = 12;
+constexpr uint32_t DefaultPcrMask = (1u << 4) | (1u << 7) | (1u << BrookPcr);
+constexpr uint32_t DigestBytes = 32;
 constexpr uint32_t MaxCommandBytes = 2048;
 
 // SRK templates (design 5.4). Id 1: ECC P-384 + AES-256-CFB; id 2: ECC P-256 +
@@ -105,6 +107,38 @@ inline void PutPcrSelection(Writer& w, uint32_t mask) {
     w.U8(uint8_t(mask >> 16));
 }
 
+inline bool IsBrkvolPcrSelection(Reader& p, bool exact) {
+    const uint32_t count = p.U32();
+    const uint16_t bank = p.U16();
+    const uint8_t width = p.U8();
+    const uint8_t* mask = p.Bytes(3);
+    if (!p.Done() || count != 1 || bank != AlgSha256 || width != 3) return false;
+    const uint32_t selected = uint32_t(mask[0]) | (uint32_t(mask[1]) << 8) | (uint32_t(mask[2]) << 16);
+    // PCR_Read may request a subset when the TPM returns a partial response.
+    return exact ? selected == DefaultPcrMask : selected != 0 && (selected & ~DefaultPcrMask) == 0;
+}
+
+// Create takes an empty unique field. Load takes the SHA-256 unique returned by Create.
+inline bool IsBrkvolSealedPublic(const uint8_t* bytes, uint16_t size, uint16_t uniqueBytes,
+                                const uint8_t* expectedPolicy = nullptr) {
+    if (!bytes) return false;
+    Reader p{bytes, size};
+    const uint16_t type = p.U16(), nameAlg = p.U16();
+    const uint32_t attributes = p.U32();
+    uint16_t policySize = 0, uniqueSize = 0;
+    const uint8_t* policy = p.Sized(policySize);
+    const uint16_t scheme = p.U16();
+    p.Sized(uniqueSize);
+    if (!p.Done() || type != AlgKeyedHash || nameAlg != AlgSha256 || attributes != SealedAttributes ||
+        scheme != AlgNull || policySize != DigestBytes || uniqueSize != uniqueBytes) return false;
+    if (expectedPolicy) {
+        uint8_t difference = 0;
+        for (uint16_t i = 0; i < DigestBytes; ++i) difference |= policy[i] ^ expectedPolicy[i];
+        if (difference) return false;
+    }
+    return true;
+}
+
 // TPM2B_PUBLIC for an SRK template (byte-exact; also used by the allowlist).
 inline void PutSrkTemplate(Writer& w, uint8_t id) {
     const uint32_t at = w.Open();
@@ -163,6 +197,7 @@ inline bool SealCommandAllowed(const uint8_t* bytes, uint32_t size) {
     Reader r{bytes, size, 10};
     uint32_t h[2]{};
     for (int i = 0; i < handles; ++i) h[i] = r.U32();
+    if (!r.ok) return false;
     // Authorization area: only the empty password session or a policy session.
     const bool needsAuth = code == cc::PcrEvent || code == cc::CreatePrimary || code == cc::Create ||
                            code == cc::Load || code == cc::Unseal;
@@ -174,13 +209,13 @@ inline bool SealCommandAllowed(const uint8_t* bytes, uint32_t size) {
         const uint32_t session = a.U32();
         uint16_t nonce = 0, hmac = 0;
         a.Sized(nonce);
-        a.U8();
+        const uint8_t attributes = a.U8();
         a.Sized(hmac);
-        if (!a.Done()) return false; // exactly one session
+        if (!a.Done() || attributes || hmac) return false;
         if (code == cc::Unseal) {
-            if (!PolicySessionHandle(session) || hmac != 0) return false;
-        } else if (session != RsPassword || nonce != 0 || hmac != 0) {
-            return false; // empty password only: no auth value is ever presented
+            if (!PolicySessionHandle(session) || nonce != DigestBytes) return false;
+        } else if (session != RsPassword || nonce) {
+            return false; // empty password session
         }
         r.at += authSize;
     }
@@ -194,10 +229,16 @@ inline bool SealCommandAllowed(const uint8_t* bytes, uint32_t size) {
         p.U32();
         return p.Done() && (cap == CapAlgs || cap == CapPcrs || cap == CapTpmProperties || cap == CapEccCurves);
     }
-    case cc::PcrRead:
-        return true; // read-only by definition
-    case cc::PcrEvent:
-        return h[0] == BrookPcr;
+    case cc::PcrRead: {
+        Reader p{params, paramBytes};
+        return IsBrkvolPcrSelection(p, false);
+    }
+    case cc::PcrEvent: {
+        Reader p{params, paramBytes};
+        uint16_t eventBytes = 0;
+        p.Sized(eventBytes);
+        return h[0] == BrookPcr && p.Done() && eventBytes <= 1024;
+    }
     case cc::CreatePrimary: {
         if (h[0] != RhOwner) return false;
         uint8_t want[96];
@@ -217,22 +258,29 @@ inline bool SealCommandAllowed(const uint8_t* bytes, uint32_t size) {
         // inSensitive (empty userAuth), then a keyedhash sealed object with
         // exactly SealedAttributes and a non-empty authPolicy.
         Reader p{params, paramBytes};
-        p.U16();
-        uint16_t userAuth = 0, data = 0;
-        p.Sized(userAuth);
-        p.Sized(data);
-        if (!p.ok || userAuth != 0 || data == 0 || data > 64) return false;
-        p.U16(); // inPublic size
-        const uint16_t type = p.U16(), nameAlg = p.U16();
-        const uint32_t attributes = p.U32();
-        uint16_t policy = 0;
-        p.Sized(policy);
-        return p.ok && type == AlgKeyedHash && nameAlg == AlgSha256 && attributes == SealedAttributes &&
-               policy == 32;
+        uint16_t sensitiveBytes = 0, userAuth = 0, data = 0, publicBytes = 0;
+        const uint8_t* sensitive = p.Sized(sensitiveBytes);
+        if (!sensitive) return false;
+        Reader s{sensitive, sensitiveBytes};
+        s.Sized(userAuth);
+        s.Sized(data);
+        if (!s.Done() || userAuth != 0 || data == 0 || data > 64) return false;
+        const uint8_t* publicArea = p.Sized(publicBytes);
+        const uint16_t outsideInfo = p.U16();
+        const uint32_t creationPcrCount = p.U32();
+        return p.Done() && outsideInfo == 0 && creationPcrCount == 0 &&
+               IsBrkvolSealedPublic(publicArea, publicBytes, 0);
     }
-    case cc::Load:
+    case cc::Load: {
+        Reader p{params, paramBytes};
+        uint16_t privateBytes = 0, publicBytes = 0;
+        p.Sized(privateBytes);
+        const uint8_t* publicArea = p.Sized(publicBytes);
+        return TransientHandle(h[0]) && p.Done() && privateBytes != 0 &&
+               IsBrkvolSealedPublic(publicArea, publicBytes, DigestBytes);
+    }
     case cc::Unseal:
-        return TransientHandle(h[0]);
+        return TransientHandle(h[0]) && paramBytes == 0;
     case cc::StartAuthSession: {
         if (h[0] != RhNull || h[1] != RhNull) return false; // unsalted, unbound
         Reader p{params, paramBytes};
@@ -241,15 +289,20 @@ inline bool SealCommandAllowed(const uint8_t* bytes, uint32_t size) {
         p.Sized(salt);
         const uint8_t type = p.U8();
         const uint16_t sym = p.U16(), hash = p.U16();
-        return p.Done() && salt == 0 && type == SessionPolicy && sym == AlgNull && hash == AlgSha256;
+        return p.Done() && nonce == DigestBytes && salt == 0 && type == SessionPolicy &&
+               sym == AlgNull && hash == AlgSha256;
     }
-    case cc::PolicyPcr:
+    case cc::PolicyPcr: {
+        Reader p{params, paramBytes};
+        const uint16_t digestBytes = p.U16();
+        return PolicySessionHandle(h[0]) && digestBytes == 0 && IsBrkvolPcrSelection(p, true);
+    }
     case cc::PolicyGetDigest:
-        return PolicySessionHandle(h[0]);
+        return PolicySessionHandle(h[0]) && paramBytes == 0;
     case cc::FlushContext: {
         Reader p{params, paramBytes};
         const uint32_t handle = p.U32();
-        return p.Done() && (TransientHandle(handle) || (handle >> 24) == 0x02 || PolicySessionHandle(handle));
+        return p.Done() && (TransientHandle(handle) || PolicySessionHandle(handle));
     }
     }
     return false;

@@ -244,6 +244,37 @@ void Scenario(Recording& t) {
     v.h->seqno = 1;
     brkvol_seal_copy(v.h, v.vmk);
 
+    // Reject disk-supplied masks and malformed public areas before sending Load.
+    UnsealContext strict{&c, &srk};
+    uint8_t secret[DigestBytes];
+    uint8_t diskPolicy[48]{};
+    std::memcpy(diskPolicy, st.tpm_policy, DigestBytes);
+    brkvol_tpm_slot diskSlot{AlgSha256, DefaultPcrMask & ~(1u << BrookPcr), diskPolicy,
+                            st.tpm_blob, st.tpm_blob_len};
+    const unsigned beforeInvalid = c.CommandsSent();
+    CHECK(BrkvolTpmUnseal(&strict, &diskSlot, secret) != 0 && strict.last.status == Status::Unsupported);
+
+    uint8_t encoded[SealedBlobMax];
+    diskSlot.pcr_mask = DefaultPcrMask;
+    uint8_t wrongPolicy[48]{};
+    std::memcpy(wrongPolicy, diskPolicy, DigestBytes);
+    wrongPolicy[0] ^= 1;
+    diskSlot.policy = wrongPolicy;
+    CHECK(BrkvolTpmUnseal(&strict, &diskSlot, secret) != 0 && strict.last.status == Status::Malformed);
+    diskSlot.policy = diskPolicy;
+    diskSlot.blob = encoded;
+
+    SealedObject object{};
+    CHECK(DecodeSealed(st.tpm_blob, st.tpm_blob_len, object));
+    object.publicArea[6] ^= 4; // clear TPMA_OBJECT.noDA
+    diskSlot.blob_len = static_cast<uint16_t>(EncodeSealed(object, encoded, sizeof encoded));
+    CHECK(BrkvolTpmUnseal(&strict, &diskSlot, secret) != 0 && strict.last.status == Status::Malformed);
+    object.publicArea[6] ^= 4;
+    --object.publicBytes;
+    diskSlot.blob_len = static_cast<uint16_t>(EncodeSealed(object, encoded, sizeof encoded));
+    CHECK(BrkvolTpmUnseal(&strict, &diskSlot, secret) != 0 && strict.last.status == Status::Malformed);
+    CHECK(c.CommandsSent() == beforeInvalid);
+
     // TPM-only unlock.
     UnsealContext ctx{&c, &srk};
     brkvol_factors f = TpmFactors(ctx, srk.binding);
@@ -325,9 +356,11 @@ std::vector<uint8_t> Cmd(uint16_t tag, uint32_t code, std::vector<uint32_t> hand
     w.U32(code);
     for (uint32_t h : handles) w.U32(h);
     if (pwAuth) {
-        w.U32(9);
+        const bool policy = authHandle != RsPassword;
+        const uint8_t nonce[DigestBytes]{};
+        w.U32(9 + (policy ? DigestBytes : 0));
         w.U32(authHandle);
-        w.U16(0);
+        w.Sized(nonce, policy ? DigestBytes : 0);
         w.U8(0);
         w.U16(0);
     }
@@ -382,10 +415,25 @@ void TestAllowlist() {
     // Unseal only through a policy session.
     CHECK(!allowed(Cmd(TagSessions, cc::Unseal, {0x80000001}, true, {})));
     CHECK(allowed(Cmd(TagSessions, cc::Unseal, {0x80000001}, true, {}, 0x03000000)));
+    CHECK(!allowed(Cmd(TagSessions, cc::Unseal, {0x80000001}, true, {0}, 0x03000000)));
+    auto eventWithAuthBits = Cmd(TagSessions, cc::PcrEvent, {BrookPcr}, true, {0, 1, 'x'});
+    eventWithAuthBits[24] = 1; // continueSession
+    CHECK(!allowed(eventWithAuthBits));
+    auto unsealWithAuthBits = Cmd(TagSessions, cc::Unseal, {0x80000001}, true, {}, 0x03000000);
+    unsealWithAuthBits[24 + DigestBytes] = 0x20; // decrypt
+    CHECK(!allowed(unsealWithAuthBits));
+    CHECK(!allowed(Cmd(TagNoSessions, cc::FlushContext, {}, false, {2, 0, 0, 1})));
+    std::vector<uint8_t> selection(12);
+    Writer selectionWriter{selection.data(), uint32_t(selection.size())};
+    selectionWriter.U16(0); // digest comes from the TPM's current PCR values
+    PutPcrSelection(selectionWriter, DefaultPcrMask);
+    CHECK(allowed(Cmd(TagNoSessions, cc::PolicyPcr, {0x03000000}, false, selection)));
+    selection[10] &= ~0x10; // omit PCR12
+    CHECK(!allowed(Cmd(TagNoSessions, cc::PolicyPcr, {0x03000000}, false, selection)));
     // StartAuthSession salted / bound / HMAC type / with symmetric.
     auto sas = [](uint16_t salt, uint8_t type, uint16_t sym) {
-        std::vector<uint8_t> p = {0, 16};
-        p.insert(p.end(), 16, 0x11);
+        std::vector<uint8_t> p = {0, DigestBytes};
+        p.insert(p.end(), DigestBytes, 0x11);
         p.push_back(uint8_t(salt >> 8)); p.push_back(uint8_t(salt));
         p.insert(p.end(), salt, 0x22);
         p.push_back(type);
@@ -414,6 +462,9 @@ void TestAllowlist() {
     CHECK(!allowed(Cmd(TagSessions, cc::Create, {0x80000000}, true, create(SealedAttributes | ObjUserWithAuth))));
     CHECK(!allowed(Cmd(TagSessions, cc::Create, {0x80000000}, true, create(SealedAttributes & ~ObjNoDa))));
     CHECK(!allowed(Cmd(TagSessions, cc::Create, {RhOwner}, true, create(SealedAttributes))));
+    auto falseSensitiveSize = create(SealedAttributes);
+    ++falseSensitiveSize[1];
+    CHECK(!allowed(Cmd(TagSessions, cc::Create, {0x80000000}, true, falseSensitiveSize)));
     // GetCapability of anything but the read-only capability sets used.
     CHECK(allowed(Cmd(TagNoSessions, cc::GetCapability, {}, false, {0, 0, 0, 6, 0, 0, 2, 0, 0, 0, 0, 1})));
     CHECK(!allowed(Cmd(TagNoSessions, cc::GetCapability, {}, false, {0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1})));
@@ -424,10 +475,94 @@ void TestAllowlist() {
     std::printf("allowlist: forbidden shapes refused\n");
 }
 
+// Exercise the fallback with TPM status responses while recording the requested template.
+struct SrkProbe : Transport {
+    uint32_t firstError = 0;
+    uint32_t permanent = 0;
+    bool malformed = false;
+    bool timeout = false;
+    std::vector<uint8_t> templates;
+
+    bool Transact(const uint8_t* cmd, uint32_t n, uint8_t* rsp, uint32_t cap, uint32_t& got) override {
+        CHECK(SealCommandAllowed(cmd, n));
+        Writer w{rsp, cap};
+        w.U16(TagNoSessions);
+        w.U32(0);
+        if (Code(cmd) == cc::GetCapability) {
+            const uint32_t capability = GetBe32(cmd + 10);
+            w.U32(0);
+            w.U8(0);
+            w.U32(capability);
+            w.U32(1);
+            if (capability == CapTpmProperties) {
+                w.U32(PtPermanent);
+                w.U32(permanent);
+            } else {
+                CHECK(capability == CapEccCurves);
+                w.U16(CurveP384);
+            }
+        } else {
+            CHECK(Code(cmd) == cc::CreatePrimary);
+            const uint8_t* params = cmd + 18 + GetBe32(cmd + 14);
+            uint8_t p384[96];
+            const uint32_t expected = SrkCreatePrimaryParameters(SrkP384, p384, sizeof p384);
+            templates.push_back(n - (params - cmd) == expected && std::memcmp(params, p384, expected) == 0
+                                    ? SrkP384 : SrkP256);
+            if (timeout) return false;
+            w.U32(templates.size() == 1 ? firstError : 0x922 /* TPM_RC_RETRY */);
+        }
+        w.PatchU32(2, w.size + (malformed && Code(cmd) == cc::CreatePrimary ? 1 : 0));
+        got = w.size;
+        return w.ok;
+    }
+};
+
+void TestSrkFallback() {
+    uint64_t random = 1;
+    for (const uint32_t refusal : {0x9a2, 0x98e, 0x0a2, 0x08e, 0x921, 0x922, 0x128, 0x1c7}) {
+        SrkProbe t;
+        t.firstError = refusal;
+        Client c(t, DetRandom, &random);
+        Srk srk{};
+        const auto result = c.OpenSrk(srk);
+        CHECK(result.status == Status::Tpm && result.rc == refusal);
+        CHECK(t.templates == std::vector<uint8_t>{SrkP384});
+    }
+    for (const uint32_t templateError : {0x2c7, 0x2d6, 0x2e6}) {
+        SrkProbe t;
+        t.firstError = templateError;
+        Client c(t, DetRandom, &random);
+        Srk srk{};
+        const auto result = c.OpenSrk(srk);
+        CHECK(result.status == Status::Tpm && result.rc == 0x922);
+        const std::vector<uint8_t> expected{SrkP384, SrkP256};
+        CHECK(t.templates == expected);
+    }
+    {
+        SrkProbe t;
+        t.permanent = PermanentOwnerAuthSet;
+        Client c(t, DetRandom, &random);
+        Srk srk{};
+        CHECK(c.OpenSrk(srk).status == Status::Refused);
+        CHECK(t.templates.empty());
+    }
+    for (const bool timeout : {false, true}) {
+        SrkProbe t;
+        t.firstError = 0x2c7;
+        t.malformed = !timeout;
+        t.timeout = timeout;
+        Client c(t, DetRandom, &random);
+        Srk srk{};
+        CHECK(c.OpenSrk(srk).status == (timeout ? Status::Transport : Status::Malformed));
+        CHECK(t.templates == std::vector<uint8_t>{SrkP384});
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     TestAllowlist();
+    TestSrkFallback();
     if (argc == 5 && std::string(argv[1]) == "--record") {
         Live live(argv[2], argv[3]);
         Scenario(live);

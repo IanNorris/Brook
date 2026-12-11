@@ -24,11 +24,9 @@
 
 namespace brook::tpm2 {
 
-constexpr uint32_t DigestBytes = 32;
 constexpr uint32_t MaxPublicBytes = 256, MaxPrivateBytes = 512;
 constexpr uint32_t SealedBlobVersion = 1;
 constexpr uint32_t SealedBlobMax = 2 + 2 + MaxPublicBytes + 2 + MaxPrivateBytes;
-constexpr uint32_t DefaultPcrMask = (1u << 4) | (1u << 7) | (1u << BrookPcr);
 
 enum class Status : uint8_t { Ok, Transport, Malformed, Tpm, Refused, Unsupported, PolicyMismatch, Argument };
 struct Result {
@@ -93,7 +91,6 @@ public:
     // Owner-hierarchy transient SRK. Refuses (Status::Refused) when ownerAuth
     // is set, so a wrong owner authorization is never presented.
     Result OpenSrk(Srk& srk);
-    Result CreateSrk(uint8_t templateId, Srk& srk);
     Result Seal(const Srk& srk, uint32_t pcrMask, const uint8_t (&policy)[DigestBytes], const uint8_t* secret,
                 uint16_t secretBytes, SealedObject& out);
     // Load + policy session + PolicyPCR + PolicyGetDigest check + Unseal + flush.
@@ -107,6 +104,7 @@ private:
     Result Execute(uint32_t code, const uint32_t* handles, uint32_t handleCount, uint32_t authSession,
                    const uint8_t* parameters, uint32_t parameterBytes, uint32_t responseHandles,
                    uint32_t* outHandles, Reader& out);
+    Result CreateSrk(uint8_t templateId, Srk& srk);
     Result StartPolicySession(uint32_t& session);
 
     Transport& transport_;

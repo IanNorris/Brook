@@ -8,7 +8,7 @@ extern "C" int BrkvolTpmUnseal(void* ctx, const brkvol_tpm_slot* slot, uint8_t s
     auto* c = static_cast<UnsealContext*>(ctx);
     if (!c || !c->client || !c->srk || !slot) return -1;
     ++c->attempts;
-    if (slot->pcr_bank != AlgSha256 || !(slot->pcr_mask & 0xffffff) || (slot->pcr_mask >> 24)) {
+    if (slot->pcr_bank != AlgSha256 || slot->pcr_mask != DefaultPcrMask) {
         c->last = Result{Status::Unsupported, 0, 0};
         return -1;
     }
@@ -35,6 +35,7 @@ extern "C" int BrkvolTpmUnseal(void* ctx, const brkvol_tpm_slot* slot, uint8_t s
 Result EnrollSecret(Client& client, const Srk& srk, uint32_t mask, const uint8_t (*pcrValues)[DigestBytes],
                     RandomFn random, void* randomContext, Enrolment& out) {
     out = Enrolment{};
+    if (mask != DefaultPcrMask) return Result{Status::Unsupported, 0, cc::Create};
     if (!random(randomContext, out.secret, sizeof out.secret)) return Result{Status::Transport, 0, 0};
     PolicyPcrDigest(mask, pcrValues, out.policy);
     SealedObject object;
