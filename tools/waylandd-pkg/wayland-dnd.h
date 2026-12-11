@@ -18,7 +18,8 @@ static struct {
     uint64_t route_revision,x_generation;
     uint32_t x_target,x_formats;
     uint64_t in_generation;
-    uint32_t in_owner;
+    uint32_t in_owner, in_hover_window, in_offer_window;
+    uint64_t in_hover_incarnation, in_offer_incarnation;
     struct wl_resource *in_hover;
     wl_fixed_t in_x,in_y;
     int in_released,in_native;
@@ -38,9 +39,16 @@ static int dnd_in_send(uint32_t op,uint32_t formats,int32_t x,int32_t y,int acce
 }
 static void dnd_source_target(const char *mime)
 {
-    if (g_dnd.in_generation)
-        (void)dnd_in_send(XDND_IN_ACCEPT,0,0,0,mime && g_dnd.action,-1);
-    else wl_data_source_send_target(g_dnd.source->resource,mime);
+    if (g_dnd.in_generation) {
+        const int accepted=mime && g_dnd.action==WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY &&
+            g_dnd.in_offer_window && g_dnd.in_offer_window==g_dnd.in_hover_window &&
+            g_dnd.in_offer_incarnation==g_dnd.in_hover_incarnation;
+        if (g_input_trace && g_dnd.in_offer_window)
+            fprintf(stderr,"[waylandd] dnd X source offer wm=%u incarnation=%llu generation=%llu serial=%u accepted=%u\n",
+                g_dnd.in_offer_window,(unsigned long long)g_dnd.in_offer_incarnation,
+                (unsigned long long)g_dnd.in_generation,g_dnd.enter_serial,accepted);
+        (void)dnd_in_send(XDND_IN_ACCEPT,0,0,0,accepted,-1);
+    } else wl_data_source_send_target(g_dnd.source->resource,mime);
 }
 static void dnd_source_action(void)
 {
@@ -80,8 +88,15 @@ static void dnd_invalidate_offer(int leave)
     g_dnd.target = g_dnd.target_device = g_dnd.offer_resource = NULL;
     g_dnd.mime = NULL;
     g_dnd.action = g_dnd.actions = g_dnd.preferred = g_dnd.enter_serial = 0;
-    if (g_dnd.in_generation && !g_dnd.dropped)
+    if (g_dnd.in_generation && !g_dnd.dropped) {
+        if (g_input_trace && g_dnd.in_offer_window)
+            fprintf(stderr,"[waylandd] dnd X source offer invalidated wm=%u incarnation=%llu generation=%llu\n",
+                g_dnd.in_offer_window,(unsigned long long)g_dnd.in_offer_incarnation,
+                (unsigned long long)g_dnd.in_generation);
         (void)dnd_in_send(XDND_IN_ACCEPT,0,0,0,0,-1);
+    }
+    g_dnd.in_offer_window=0;
+    g_dnd.in_offer_incarnation=0;
 }
 
 static void dnd_release_route(void)
@@ -191,7 +206,9 @@ static void dnd_motion(struct wl_resource *surface,uint32_t now,wl_fixed_t x,wl_
 {
     if (!dnd_active()) return;
     g_dnd.last_ms = now;
-    if (g_dnd.target == surface) {
+    if (g_dnd.target==surface && (!surface || !g_dnd.in_generation ||
+        (g_dnd.in_offer_window==g_dnd.in_hover_window &&
+         g_dnd.in_offer_incarnation==g_dnd.in_hover_incarnation))) {
         if (g_dnd.target_device) wl_data_device_send_motion(g_dnd.target_device,now,x,y);
         return;
     }
@@ -212,6 +229,8 @@ static void dnd_motion(struct wl_resource *surface,uint32_t now,wl_fixed_t x,wl_
         g_dnd.target_device = device->resource;
         g_dnd.offer_resource = offer;
         g_dnd.enter_serial = next_serial();
+        g_dnd.in_offer_window=g_dnd.in_hover_window;
+        g_dnd.in_offer_incarnation=g_dnd.in_hover_incarnation;
         wl_data_device_send_data_offer(device->resource,offer);
         for (unsigned i=0;i<g_dnd.source->mimes.count;++i)
             wl_data_offer_send_offer(offer,g_dnd.source->mimes.names[i]);
@@ -276,17 +295,24 @@ static void dnd_in_motion(struct brook_surface *target,const BrookWindowState *g
         native=pointer_target(target,NULL,sample->local_x,sample->local_y,&g_dnd.in_x,&g_dnd.in_y);
     g_dnd.in_native=native!=NULL;
     g_dnd.in_hover=native?native->resource:NULL;
+    g_dnd.in_hover_window=native?sample->target:0;
+    g_dnd.in_hover_incarnation=native?sample->target_incarnation:0;
     if (g_dnd_in_source.mimes.count)
         dnd_motion(g_dnd.in_hover,now,g_dnd.in_x,g_dnd.in_y);
     else g_dnd.last_ms=now;
     if (sample->state!=BROOK_WM_DRAG_RELEASED) return;
     g_dnd.in_released=1;
-    if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source release target_wm=%u accepted=%u\n",
-                               sample->target,!!(g_dnd.in_native && g_dnd.mime && g_dnd.action));
-    (void)dnd_in_send(XDND_IN_RELEASE,0,0,0,g_dnd.in_native && g_dnd.mime && g_dnd.action,-1);
+    const int accepted=g_dnd.in_native && g_dnd.target==g_dnd.in_hover &&
+        g_dnd.in_offer_window==sample->target && g_dnd.in_offer_incarnation==sample->target_incarnation &&
+        g_dnd.mime && g_dnd.action==WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    if (g_input_trace)
+        fprintf(stderr,"[waylandd] dnd X source release target_wm=%u incarnation=%llu generation=%llu accepted=%u\n",
+                sample->target,(unsigned long long)sample->target_incarnation,
+                (unsigned long long)g_dnd.in_generation,accepted);
+    (void)dnd_in_send(XDND_IN_RELEASE,0,0,0,accepted,-1);
     dnd_release_route();
     dnd_in_release_button(now);
-    if (!g_dnd.in_native || !g_dnd.mime || !g_dnd.action) dnd_end(0,1);
+    if (!accepted) dnd_end(0,1);
 }
 static void dnd_drop(uint32_t now);
 static void dnd_in_message(const struct xdnd_packet *packet)
@@ -329,8 +355,8 @@ static void dnd_in_message(const struct xdnd_packet *packet)
         g_dnd.origin=seat->drag_press_surface;g_dnd.seat=seat->seat;
         g_dnd.route_window=seat->drag_press_window;g_dnd.route_token=seat->drag_press_token;
         g_dnd.in_generation=packet->generation;g_dnd.in_owner=packet->window;
-        if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source accepted wm=%u owner=0x%x\n",
-                                   g_dnd.route_window,packet->window);
+        if (g_input_trace) fprintf(stderr,"[waylandd] dnd X source accepted wm=%u owner=0x%x generation=%llu\n",
+                                   g_dnd.route_window,packet->window,(unsigned long long)packet->generation);
         g_dnd.last_ms=g_now_ms();
         seat->drag_press_serial=0;seat->drag_press_token=0;seat->drag_press_surface=NULL;
         dnd_pump_route(g_dnd.last_ms);

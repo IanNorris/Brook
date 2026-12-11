@@ -216,7 +216,9 @@ int64_t sys_brook_wm_create_window(uint64_t cW, uint64_t cH,
     }
 
     if (flags & ~(7ull | BROOK_WM_CREATE_FLAG_FINE_SCROLL | BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED |
-                  BROOK_WM_CREATE_FLAG_DRAG_ROUTE)) return -EINVAL;
+                  BROOK_WM_CREATE_FLAG_DRAG_ROUTE | BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT)) return -EINVAL;
+    const bool pointerTransparent = flags & BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT;
+    if (pointerTransparent && !(flags & 2u)) return -EINVAL;
     // Check the result buffer before creating anything; a raced unmap after
     // creation is rolled back below.
     if (!UserBufferWritable(outPtr, sizeof(BrookWmCreateOut))) return -EFAULT;
@@ -228,7 +230,8 @@ int64_t sys_brook_wm_create_window(uint64_t cW, uint64_t cH,
                                                  focusable, (flags & 4u) != 0,
                                                  (flags & BROOK_WM_CREATE_FLAG_FINE_SCROLL) != 0,
                                                  incomplete || (flags & BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED),
-                                                 (flags & BROOK_WM_CREATE_FLAG_DRAG_ROUTE) != 0);
+                                                 (flags & BROOK_WM_CREATE_FLAG_DRAG_ROUTE) != 0,
+                                                 pointerTransparent);
     if (res.wmId == 0) return -ENOMEM;
     if (flags & 1u) {
         brook::WmSetClientSideDecoration(static_cast<int>(res.wmId) - 1, true);

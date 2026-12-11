@@ -339,7 +339,13 @@ int main() {
     CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==0);
     CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_BEGIN,dragToken,nullptr)==-11);
     CHECK(InputDevicePush(&input,queuedRelease,&managedPrimary) && InputDevicePop(&input,&queuedRelease));
-    CHECK(WmRoutePointerDrag(queuedRelease,slot,centreX,centreY));
+    const int icon=CreateWindowLocked(owner,centreX-10,centreY-10,30,30,"Drag icon",1,false);
+    CHECK(icon>=0);
+    CHECK(WmHitTest(centreX,centreY).windowIndex==icon); // Ordinary popup still intercepts.
+    g_windows[icon].pointerTransparent=true;
+    CHECK(WmHitTest(centreX,centreY).windowIndex==slot);
+    CHECK(WmRoutePointerDrag(queuedRelease,WmHitTest(centreX,centreY).windowIndex,centreX,centreY));
+    WmDestroyWindow(icon);
     BrookWmDragSample sample{};
     CHECK(WmPointerDrag(owner,id,BROOK_WM_DRAG_SAMPLE,dragToken,&sample)==0);
     CHECK(sample.state==BROOK_WM_DRAG_RELEASED && sample.target==id);

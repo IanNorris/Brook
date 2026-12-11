@@ -1378,6 +1378,7 @@ static int CreateWindowLocked(Process* proc, int16_t x, int16_t y,
     w.pointerDisengaged = false;
     w.fineScroll = false;
     w.dragRoute = false;
+    w.pointerTransparent = false;
     w.idleInhibitors = 0;
     w.captureExcluded = false;
     w.captureParent = 0;
@@ -1570,7 +1571,7 @@ WmHitResult WmHitTest(int32_t mx, int32_t my)
     {
         int idx = sorted[i];
         const Window& w = g_windows[idx];
-        if (!w.proc || !w.visible || w.minimized) continue;
+        if (!w.proc || !w.visible || w.minimized || w.pointerTransparent) continue;
         const ChromeLayout layout = WindowChromeLayout(w, screenW, screenH);
         const ChromePart* part = layout.Hit(mx, my);
         if (!part) continue;
@@ -3974,7 +3975,8 @@ WmCreateWindowResult WmCreateWindowForProcess(Process* proc,
                                                bool nativeClient,
                                                bool fineScroll,
                                                bool captureExcluded,
-                                               bool dragRoute)
+                                               bool dragRoute,
+                                               bool pointerTransparent)
 {
     WmCreateWindowResult res = {};
     VfbGuard guard;
@@ -3999,6 +4001,7 @@ WmCreateWindowResult WmCreateWindowForProcess(Process* proc,
 
     w.fineScroll = fineScroll;
     w.dragRoute = dragRoute;
+    w.pointerTransparent = pointerTransparent;
     if (captureExcluded) ExcludeWindowFromCapture(w);
     ApplyCapturePolicy(w);
 

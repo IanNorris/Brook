@@ -324,8 +324,21 @@ int main(int argc,char **argv) {
     struct brook_surface *scaled_popup=new_surface(client,59);image(scaled_popup,4,3);
     uint32_t pid=scaled_popup->wm_id;
     assert(native[pid].client_x==60 && native[pid].client_y==96 && native[pid].width==8 && native[pid].height==6);
+    assert(!(create_flags[pid]&BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT));
+    struct bxwm_message icon=popup_menu;
+    icon.window=129;icon.identity=8;icon.serial=73;icon.flags=BXWM_DND_ICON|BXWM_MAPPED;
+    assert(!bxwm_valid(&icon,g_xwayland_generation,1));
+    icon.flags|=BXWM_OVERRIDE;
+    assert(xwayland_accept_message(&icon));
+    struct brook_surface *drag_icon=new_surface(client,73);image(drag_icon,4,3);
+    assert(drag_icon->wm_id && (create_flags[drag_icon->wm_id]&BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT));
     configure=command_from_peer(peer,&rx,BXWM_CONFIGURE);
     assert(configure.window==127 && configure.x==55 && configure.y==93 && configure.width==4 && configure.height==3);
+    struct bxwm_message popup_configure=configure;
+    configure=command_from_peer(peer,&rx,BXWM_CONFIGURE);
+    assert(configure.window==129);
+    // Restore the popup serial before checking its move.
+    configure=popup_configure;
     // Moving the popup in X units moves it twice as far natively.
     popup_menu.configure_serial=configure.configure_serial;popup_menu.x=57;assert(xwayland_accept_message(&popup_menu));
     assert(native[pid].client_x==64);

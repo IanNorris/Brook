@@ -228,7 +228,8 @@ static long wm_create_window(uint32_t w, uint32_t h, const char* title,
                           (long)title, (long)out,
                           (long)(flags | BROOK_WM_CREATE_FLAG_FINE_SCROLL | BROOK_WM_CREATE_FLAG_DRAG_ROUTE));
     if (result == -1 && errno == EINVAL) {
-        /* Older kernels can support fine scroll without drag routing. */
+        /* Older kernels can show the visual and support fine scroll. */
+        flags &= ~BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT;
         result = syscall(BROOK_SYS_WM_CREATE_WINDOW, (long)w, (long)h,
                          (long)title, (long)out, (long)(flags | BROOK_WM_CREATE_FLAG_FINE_SCROLL));
         if (result == -1 && errno == EINVAL)

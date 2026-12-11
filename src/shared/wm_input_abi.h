@@ -22,6 +22,8 @@
 // An opted-in window gets an exact routed primary-press token in reserved
 // when ascii is this marker. Ordinary and locked-pointer events are unchanged.
 #define BROOK_WM_CREATE_FLAG_DRAG_ROUTE 32u
+// A non-focusable visual can remain above windows without receiving pointer hits.
+#define BROOK_WM_CREATE_FLAG_POINTER_TRANSPARENT 64u
 #define BROOK_WM_INPUT_DRAG_PRESS 0xffu
 #define BROOK_WM_DRAG_BEGIN 5u
 #define BROOK_WM_DRAG_SAMPLE 6u

@@ -286,6 +286,7 @@ struct Window
     // source resource is retained here after WM_PRESENT_GRES returns.
     bool fineScroll;
     bool dragRoute;
+    bool pointerTransparent;
     // Wayland idle inhibitors on this window's surfaces (syscall 0xB27).
     // They hold the display idle only while the window is shown (idle_inhibit.h).
     uint16_t    idleInhibitors;
@@ -760,7 +761,8 @@ WmCreateWindowResult WmCreateWindowForProcess(Process* proc,
                                                bool nativeClient = false,
                                                bool fineScroll = false,
                                                bool captureExcluded = false,
-                                               bool dragRoute = false);
+                                               bool dragRoute = false,
+                                               bool pointerTransparent = false);
 
 void WmDestroyWindowById(Process* proc, uint32_t wmId);
 void WmSignalDirtyById(Process* proc, uint32_t wmId);

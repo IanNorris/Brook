@@ -60,7 +60,7 @@ struct xwm {
     struct bxwm_stream stream;
     struct window *windows;
     xcb_atom_t serial,protocols,delete_window,take_focus,hints,transient,motif;
-    xcb_atom_t utf8,name,supporting,supported,active,wm_state;
+    xcb_atom_t utf8,name,supporting,supported,active,wm_state,window_type,dnd_icon;
     xcb_atom_t time_property,net_state,max_h,max_v,fullscreen,hidden,moveresize,change_state,net_pid;
     xcb_atom_t allowed_actions,actions[8];unsigned action_count;
     xcb_timestamp_t timestamp;
@@ -244,6 +244,14 @@ static int refresh(struct xwm *wm,struct window *w) {
         (attributes->override_redirect?BXWM_OVERRIDE:0)|
         (attributes->map_state!=XCB_MAP_STATE_UNMAPPED?BXWM_MAPPED:0)|BXWM_INPUT;
     free(geometry);free(attributes);
+    if ((w->state.flags&BXWM_OVERRIDE) && wm->window_type && wm->dnd_icon) {
+        xcb_get_property_reply_t *type=property(wm,w->state.window,wm->window_type,1);
+        if (type && type->type==XCB_ATOM_ATOM && type->format==32 &&
+            xcb_get_property_value_length(type)==4 &&
+            *(const xcb_atom_t *)xcb_get_property_value(type)==wm->dnd_icon)
+            w->state.flags|=BXWM_DND_ICON;
+        free(type);
+    }
     xcb_get_property_reply_t *hints=property(wm,w->state.window,wm->hints,9);
     if (hints && hints->format==32 && xcb_get_property_value_length(hints)>=8) {
         uint32_t *values=xcb_get_property_value(hints);
@@ -823,6 +831,8 @@ static int initialize(struct xwm *wm,int wm_fd) {
     wm->delete_window=atom(wm,"WM_DELETE_WINDOW");wm->take_focus=atom(wm,"WM_TAKE_FOCUS");
     wm->hints=atom(wm,"WM_HINTS");wm->transient=atom(wm,"WM_TRANSIENT_FOR");
     wm->motif=atom(wm,"_MOTIF_WM_HINTS");
+    wm->window_type=atom(wm,"_NET_WM_WINDOW_TYPE");
+    wm->dnd_icon=atom(wm,"_NET_WM_WINDOW_TYPE_DND");
     wm->utf8=atom(wm,"UTF8_STRING");wm->name=atom(wm,"_NET_WM_NAME");
     wm->supporting=atom(wm,"_NET_SUPPORTING_WM_CHECK");wm->supported=atom(wm,"_NET_SUPPORTED");
     wm->active=atom(wm,"_NET_ACTIVE_WINDOW");wm->wm_state=atom(wm,"WM_STATE");
