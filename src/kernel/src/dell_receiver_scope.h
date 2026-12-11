@@ -27,6 +27,22 @@ inline DellReceiverTarget DellReceiverTargetFor(DellReceiverOperation operation)
     return {};
 }
 
+// The retained FAT walk reports the directory's on-disk spelling. Some
+// signed initrds use the uppercase short name, while others use lowercase.
+inline bool DellReceiverPathMatches(const DellReceiverTarget& target, const char* resolved)
+{
+    if (!target.path || !resolved) return false;
+    if (__builtin_strcmp(resolved, target.path) == 0) return true;
+    return __builtin_strncmp(resolved, "/BOOT/", 6) == 0 &&
+           __builtin_strcmp(resolved + 6, target.path + 6) == 0;
+}
+
+inline bool DellReceiverMetadataValid(uint32_t uid, uint32_t gid, uint32_t mode, uint64_t size)
+{
+    constexpr uint64_t limit = 4 * 1024 * 1024;
+    return !uid && !gid && (mode & 0170022) == 0100000 && size && size <= limit;
+}
+
 struct DellReceiverProcess {
     uint64_t incarnation;
     uint64_t job;

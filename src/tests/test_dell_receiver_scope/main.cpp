@@ -51,6 +51,22 @@ int main()
     assert(get.protocol == BrookBridgeV3Bulk && get.operation == 2 && get.pin == frame.pin);
     assert(frame.protocol == BrookBridgeV3Bulk && frame.operation == 4 && frame.pin == 1);
     assert(!DellReceiverTargetFor(static_cast<DellReceiverOperation>(255)).path);
+    assert(DellReceiverPathMatches(update, "/boot/HWDELLUP.ELF"));
+    assert(DellReceiverPathMatches(update, "/BOOT/HWDELLUP.ELF"));
+    assert(DellReceiverPathMatches(get, "/BOOT/HWBULK.ELF"));
+    assert(!DellReceiverPathMatches(update, "/BOOT/HWBULK.ELF"));
+    assert(!DellReceiverPathMatches(update, "/BOOT/HWDELLUP.ELF.extra"));
+    assert(!DellReceiverPathMatches(update, "/elsewhere/BOOT/HWDELLUP.ELF"));
+    assert(!DellReceiverPathMatches(update, "/BOOT/elsewhere/HWDELLUP.ELF"));
+    assert(!DellReceiverPathMatches(update, "/BOOT"));
+    assert(DellReceiverMetadataValid(0, 0, 0100755, 17));
+    assert(!DellReceiverMetadataValid(0, 0, 0, 17));
+    assert(!DellReceiverMetadataValid(0, 0, 0100775, 17));
+    assert(!DellReceiverMetadataValid(0, 0, 0100755, (4 << 20) + 1));
+    assert(!DellReceiverMetadataValid(1, 0, 0100755, 17));
+    assert(!DellReceiverMetadataValid(0, 1, 0100755, 17));
+    assert(!DellReceiverMetadataValid(0, 0, 0040755, 17));
+    assert(!DellReceiverMetadataValid(0, 0, 0100755, 0));
 
     const uint8_t helper[] = {'E', 'L', 'F', 'X'}, changed[] = {'E', 'L', 'F', 'Y'};
     DellReceiverPin pin{};

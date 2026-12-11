@@ -572,15 +572,22 @@ const Operator* MeasuredDellOperator(const uint8_t (&id)[32])
 
 bool OpenDellReceiver(const DellReceiverTarget& target, ExecutableImage& image, DellReceiverPin& pin)
 {
-    constexpr uint64_t limit = 4 * 1024 * 1024;
     Vnode* vnode = nullptr;
     VnodeStat entry{};
     char resolved[64]{};
     int error = VfsOpenExecutable(target.path, &vnode, resolved, sizeof(resolved));
-    if (!error && strcmp(resolved, target.path)) error = -13;
-    if (!error) error = VfsStat(vnode, &entry);
-    if (!error && (entry.uid || entry.gid || (entry.mode & 0170022) != 0100000 ||
-                   !entry.size || entry.size > limit)) error = -13;
+    if (!error && !DellReceiverPathMatches(target, resolved)) error = -13;
+    // Obtain metadata for the already opened object. FAT's vnode stat omits
+    // the regular file mode, and another lookup could select a different file.
+    if (!error) {
+        VfsPath exact{};
+        error = VfsPathFromVnode(vnode, &exact);
+        if (!error) {
+            error = VfsPathStat(exact, &entry);
+            VfsPathRelease(exact);
+        }
+    }
+    if (!error && !DellReceiverMetadataValid(entry.uid, entry.gid, entry.mode, entry.size)) error = -13;
     if (!error) error = ReadExecutableImage(vnode, &image);
     if (vnode) VfsClose(vnode);
     if (error) return false;
@@ -765,7 +772,10 @@ void DebugBridgeV3CaptureDellReceivers()
         DellReceiverPin pin{};
         const bool opened = OpenDellReceiver(target, image, pin);
         FreeExecutableImage(&image);
-        if (!opened) continue;
+        if (!opened) {
+            KPrintf("dell-update: helper admission failed: %s\n", target.path);
+            continue;
+        }
         {
             PolicyLock lock;
             if (dellPins[target.pin].size) continue;
