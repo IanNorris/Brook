@@ -2,7 +2,7 @@
 # Fresh generic Dell kernel for the unified candidate (Option A, no managed updater).
 # Options follow the keyless pairing measurement (2a2f6fba build-generic-pairing-kernel.sh):
 # generic install (keyless, bridge v3 implied, operators only from the ESP handoff),
-# pairing runtime on, size-optimised to stay under the loader's 8 MiB ELF limit.
+# pairing runtime on, -O2 Release under the generic loader's 16 MiB ELF limit.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 proof="$root/build/proof"
@@ -22,15 +22,15 @@ git rev-parse HEAD > "$proof/kernel-build-source.txt"
 cmake -S src/kernel -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$root/cmake/toolchains/kernel-x86_64-clang.cmake" \
   -DBROOK_GENERIC_INSTALL=ON -DBROOK_GENERIC_PAIRING_RUNTIME=ON \
-  -DBROOK_KERNEL_OPTIMIZE_SIZE=ON -DBROOK_NV_GSP=OFF -DBROOK_NV_DISPLAY=OFF \
+  -DBROOK_KERNEL_OPTIMIZE_SIZE=OFF -DBROOK_NV_GSP=OFF -DBROOK_NV_DISPLAY=OFF \
   -DBROOK_MULTI_OUTPUT=ON -DBROOK_REGISTER_TEST_HOOKS=OFF \
   -DBROOK_QEMU_LEGACY_OUTBOUND_DEBUG=OFF -DBROOK_BRIDGE_V3_OPERATOR_KEYS_FILE= \
   >"$proof/kernel-build.log" 2>&1
 # Two builds: the second links the real symbol table.
-cmake --build "$build" -j8 >>"$proof/kernel-build.log" 2>&1
-cmake --build "$build" -j8 >>"$proof/kernel-build.log" 2>&1
+cmake --build "$build" -j6 >>"$proof/kernel-build.log" 2>&1
+cmake --build "$build" -j6 >>"$proof/kernel-build.log" 2>&1
 grep -E '^BROOK_' "$build/CMakeCache.txt" > "$proof/kernel-options.txt"
 size=$(stat -c %s "$build/BROOK.elf")
-test "$size" -le 8388608
-{ sha256sum "$build/BROOK.elf"; echo "size $size (limit 8388608, headroom $((8388608 - size)))"; \
+test "$size" -le 16777216
+{ sha256sum "$build/BROOK.elf"; echo "size $size (limit 16777216, headroom $((16777216 - size)))"; \
   (cd "$build/drivers" && sha256sum *.mod); } | tee "$proof/kernel.sha256"

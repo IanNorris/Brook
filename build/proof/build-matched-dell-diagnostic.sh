@@ -36,17 +36,17 @@ else
     cmake -S src/kernel -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$root/cmake/toolchains/kernel-x86_64-clang.cmake" \
         -DBROOK_GENERIC_INSTALL=ON -DBROOK_GENERIC_PAIRING_RUNTIME=ON \
-        -DBROOK_KERNEL_OPTIMIZE_SIZE=ON -DBROOK_NV_GSP=OFF -DBROOK_NV_DISPLAY=OFF \
+        -DBROOK_KERNEL_OPTIMIZE_SIZE=OFF -DBROOK_NV_GSP=OFF -DBROOK_NV_DISPLAY=OFF \
         -DBROOK_MULTI_OUTPUT=ON -DBROOK_REGISTER_TEST_HOOKS=OFF \
         -DBROOK_QEMU_LEGACY_OUTBOUND_DEBUG=OFF -DBROOK_BRIDGE_V3_OPERATOR_KEYS_FILE=
-    cmake --build "$build" -j8
-    cmake --build "$build" -j8
+    cmake --build "$build" -j6
+    cmake --build "$build" -j6
 fi
 size=$(stat -c %s "$build/BROOK.elf")
 # The kernel never runs constructors: .init_array must be absent or empty.
 init_array=$(/nix/store/3zv0slhf2ppzi3c26152d14mac395ga4-binutils-2.46/bin/readelf -SW "$build/BROOK.elf" | awk '{for (i = 1; i <= NF; i++) if ($i == ".init_array") print $(i + 4)}')
 test -z "$init_array" || test "$((16#$init_array))" -eq 0
-test "$size" -le 8388608
+test "$size" -le 16777216
 
 scratch=$(mktemp -d "$root/build/unsigned-dell-input-diagnostics.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT

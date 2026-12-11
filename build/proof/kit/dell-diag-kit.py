@@ -35,7 +35,7 @@ from nacl.signing import VerifyKey  # noqa: E402
 PRODUCTION_INVENTORY = "f5a5f86955fa97c036e9ecbc77024c8c082bfd7b8f855b3343c96fd881968b62"
 PROFILES = (DIAGNOSTIC_PROFILE, XHCI_SKIP_PROFILE)
 DEFAULT_ARMS = ("normal=" + DIAGNOSTIC_PROFILE,)
-KERNEL_MAX = 8 * 1024 * 1024
+KERNEL_MAX = 16 * 1024 * 1024
 
 
 def sha(data):
@@ -88,7 +88,7 @@ def messages(args):
     (source / "SHA256SUMS").exists() or sys.exit("set lacks SHA256SUMS")
     kernel = (source / "BROOK.elf").read_bytes()
     if len(kernel) > KERNEL_MAX:
-        raise SystemExit("kernel exceeds the loader's 8 MiB limit")
+        raise SystemExit("kernel exceeds the loader's 16 MiB limit")
     inventory = bytes.fromhex(args.inventory_sha256)
     if len(inventory) != 32:
         raise SystemExit("inventory digest must be 32 bytes")
