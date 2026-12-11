@@ -1675,6 +1675,15 @@ void RememberDpStream(unsigned head)
             g_backend.rd(0x616550 + base), dp);
 }
 
+bool DpCommittedSourceReady(unsigned head, DpWatchIo& io)
+{
+    const auto& recovery = g_dpReconnect[head];
+    const auto& stream = g_dpStream[head];
+    const auto route = kDpWatchRoutes[head];
+    return stream.tuSize && nvdisp::ReadDpLiveSource(io, route.sor, route.link)
+        .Ready(recovery.rate, recovery.lanes, stream.enhancedFraming);
+}
+
 void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
 {
     using namespace nvdisp;
@@ -1725,9 +1734,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
                DpLinkTrained(result.stat, recovery.lanes);
     };
     const auto sourceReady = [&] {
-        return current() && DpPresenterModeIntact(head) &&
-               ReadDpLiveSource(io, route.sor, route.link).Ready(recovery.rate, recovery.lanes,
-                                                                stream.enhancedFraming);
+        return current() && DpPresenterModeIntact(head) && DpCommittedSourceReady(head, io);
     };
     const auto readmit = [&] {
         aux.Release();
@@ -2002,9 +2009,16 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent, uint32_t freshH
         if (edidRead && rate == reconnect.rate && lanes == reconnect.lanes)
             reconnect.RememberEdid(watch.edidHash);
     }
-    if (reconnect.Observe(now, trained && rate == reconnect.rate && lanes == reconnect.lanes &&
-                          reconnect.SinkMatches(watch.edidValid, watch.edidHash) &&
-                          g_driver.f[head].PresentDrained() && DpPresenterModeIntact(head))) {
+    bool canConfirm = trained && rate == reconnect.rate && lanes == reconnect.lanes &&
+                      reconnect.SinkMatches(watch.edidValid, watch.edidHash) &&
+                      g_driver.f[head].PresentDrained() && DpPresenterModeIntact(head);
+#if defined(BROOK_NV_GSP)
+    if (canConfirm && reconnect.paused) {
+        DpWatchIo io;
+        canConfirm = DpCommittedSourceReady(head, io);
+    }
+#endif
+    if (reconnect.Observe(now, canConfirm)) {
         RefreshDpPresenterLocked(head);
         __atomic_and_fetch(&g_dpPausedHeads, ~(1u << head), __ATOMIC_RELEASE);
         ++g_dpReadmits[head];
@@ -2032,7 +2046,10 @@ void TryDpRecoveryLocked(unsigned head, uint64_t now)
                     head, hpd ? "awaiting-committed-route" : "sink-absent", unsigned(hpd));
         return;
     }
-    if (!recovery.NeedsRelink(watch.state)) {
+    DpWatchIo io;
+    const bool trainedWithStaleSource = watch.state == nvdisp::DpLinkState::Trained &&
+                                       !DpCommittedSourceReady(head, io);
+    if (!trainedWithStaleSource && !recovery.NeedsRelink(watch.state)) {
         if (stalled && g_dpReadmission[head].Log(now))
             KPrintf("nv-dp-watch: head=%u readmit=awaiting-LOADV hpd=1 train=0\n", head);
         return;
