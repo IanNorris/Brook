@@ -46,7 +46,7 @@ static int test_fprintf(FILE *stream,const char *format,...)
     va_end(args);return written;
 }
 static long result;
-static int result_errno, calls;
+static int result_errno, calls, wm_minimized;
 static unsigned intel_fail_request;
 static unsigned created_windows;static uint32_t created_vfb[16];
 static int try_error,snapshot_error,snapshot_status=1,mock_fence_fd=-1,gem_create_ok,gem_creates,gem_closes;
@@ -106,12 +106,14 @@ static long test_syscall(long number, ...)
         long window=va_arg(args,long),expected=va_arg(args,long);BrookWindowState *state=(void *)(uintptr_t)va_arg(args,long);
         (void)va_arg(args,long);va_end(args);++window_queries;
         if(window_stale && expected){errno=ESTALE;return -1;}
-        *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=(uint32_t)window,.incarnation=window_incarnation,.width=1,.height=1};return 0;
+        *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=(uint32_t)window,.incarnation=window_incarnation,.width=1,.height=1,
+            .flags=wm_minimized?BROOK_WINDOW_STATE_MINIMIZED:0};return 0;
     }
 #else
     if(number==BROOK_SYS_WM_WINDOW_STATE){
         long window=va_arg(args,long);(void)va_arg(args,long);BrookWindowState *state=(void *)(uintptr_t)va_arg(args,long);va_end(args);
-        *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=(uint32_t)window,.incarnation=77,.width=1,.height=1};return 0;
+        *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=(uint32_t)window,.incarnation=77,.width=1,.height=1,
+            .flags=wm_minimized?BROOK_WINDOW_STATE_MINIMIZED:0};return 0;
     }
 #endif
     /* Native windows (check_xwayland_vram_window_mapped). */
@@ -525,6 +527,34 @@ static void check_gpu_window_retained(int nv)
         assert(done==1 && released[1]==0 && released[0]==(unsigned)i);
         assert(vfb==sentinel && held[i]->uses==1);
         if(i)assert(!held[0]->uses);
+    }
+    if(nv){
+        g_occluded_throttle=1;
+        brook_frame_visibility_bind(&surface.frame_visibility,offers[1].identity.incarnation);
+        assert(brook_gpu_window_send_reply(channel[1],BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,
+            BROOK_GPU_WINDOW_OCCLUDED,&offers[1].identity)==1);
+        gpu_window_channel_event(channel[0],WL_EVENT_HANGUP,
+            (void *)(uintptr_t)(g_gpu_channel_connections+1));
+        assert(!surface.frame_visibility.occluded && g_gpu_window_channel==channel[0]);
+        intel_pending_poll();
+        assert(root_frames_hidden(&surface,g_now_ms()) && held[1]->uses==1);
+        assert(brook_gpu_window_send_reply(channel[1],BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,
+            BROOK_GPU_WINDOW_PRESENTED,&offers[0].identity)==1);
+        intel_pending_poll();
+        assert(surface.frame_visibility.occluded && held[1]->uses==1);
+        surface_frame(client,surface.resource,8);
+        surface_commit(client,surface.resource);
+        assert(wl_list_length(&surface.committed_frames)==1);
+        assert(brook_gpu_window_send_reply(channel[1],BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,
+            BROOK_GPU_WINDOW_PRESENTED,&offers[1].identity)==1);
+        intel_pending_poll();
+        assert(!root_frames_hidden(&surface,g_now_ms()) && held[1]->uses==1);
+        assert(wl_list_empty(&surface.committed_frames));
+        wl_display_flush_clients(display);
+        assert(count_events(clientSockets[1],8,WL_CALLBACK_DONE)==1);
+        assert(!count_events(clientSockets[1],5,WL_BUFFER_RELEASE));
+        g_occluded_throttle=0;
+        puts("HIDDEN_CALLBACK_SAME_OFFER_REVEAL_AND_SAFE_PASS");
     }
     /* A metadata-only commit of the presented source is paced by the clock. */
     assert(image_callbacks_due(images[1],g_now_ms()));
@@ -1356,8 +1386,36 @@ static void check_cpu_cost_json(void)
     puts("SURFACE_CPU_COST_STATUS_PASS");
 }
 
+static void check_hidden_clock(void){
+    struct brook_frame_visibility v={0};
+    uint32_t last=0;
+    brook_frame_visibility_bind(&v,77);
+    assert(!brook_frame_visibility_update(&v,77,10,1) && v.occluded);
+    assert(!brook_hidden_callback_due(&last,100));
+    assert(!brook_hidden_callback_due(&last,349));
+    assert(brook_hidden_callback_due(&last,350));
+    assert(!brook_hidden_callback_due(&last,599));
+    assert(brook_hidden_callback_due(&last,600));
+    assert(!brook_frame_visibility_update(&v,77,9,0) && v.occluded);
+    assert(!brook_frame_visibility_update(&v,66,11,0) && v.occluded);
+    assert(brook_frame_visibility_update(&v,77,10,0) && !v.occluded);
+    brook_frame_visibility_bind(&v,78);
+    assert(!brook_frame_visibility_update(&v,77,11,1) && !v.occluded);
+    struct brook_surface root={.wm_id=2};
+    wm_minimized=1;
+    assert(!root_frames_hidden(&root,1000));
+    g_occluded_throttle=1;
+    assert(root_frames_hidden(&root,1000));
+    wm_minimized=0;
+    assert(root_frames_hidden(&root,1049));
+    assert(!root_frames_hidden(&root,1050));
+    g_occluded_throttle=0;
+    puts("HIDDEN_CALLBACK_CLOCK_AND_INCARNATION_PASS");
+}
+
 int main(void)
 {
+    check_hidden_clock();
     check_cpu_cost_json();
     struct GpuWindowTiming timing={0};
     assert(!setenv("BROOK_WAYLAND_GPU_TIMING","1",1));

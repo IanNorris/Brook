@@ -140,6 +140,7 @@ static constexpr char kNvFastReleaseDefault[] = "BROOK_NV_FAST_RELEASE=";
 static constexpr char kNvGlassBlurDefault[] = "BROOK_NV_GLASS_BLUR=";
 // nv-glass-latch-ready: read by the Glass renderer; empty = image default (on).
 static constexpr char kNvGlassLatchReadyDefault[] = "BROOK_NV_GLASS_LATCH_READY=";
+static constexpr char kNvGlassOccludedThrottleDefault[] = "BROOK_NV_GLASS_OCCLUDED_THROTTLE=";
 // glass-rain: read by the Glass supervisor (desktop_supervisor.c); empty = image default (on).
 static constexpr char kGlassRainDefault[] = "BROOK_GLASS_RAIN=";
 // glass-snow: a kill switch read by the Glass supervisor; empty = image default (on for the
@@ -205,6 +206,15 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
             return features::Matches(value, "on") ? "BROOK_NV_GLASS_LATCH_READY=1" : "BROOK_NV_GLASS_LATCH_READY=0";
         }
     }
+    if (entry == kNvGlassOccludedThrottleDefault) {
+        constexpr char flag[] = "nv-glass-occluded-throttle";
+        const auto value = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (value.data) {
+            BootFeatureApplied(flag);
+            return features::Matches(value, "on") ? "BROOK_NV_GLASS_OCCLUDED_THROTTLE=1" :
+                                                     "BROOK_NV_GLASS_OCCLUDED_THROTTLE=0";
+        }
+    }
 #endif
     return entry == kSystemDataDirs && uid == DesktopUid ? kDesktopDataDirs : entry;
 }
@@ -239,6 +249,7 @@ static constexpr const char* g_defaultEnvp[] = {
     kNvFastReleaseDefault,
     kNvGlassBlurDefault,
     kNvGlassLatchReadyDefault,
+    kNvGlassOccludedThrottleDefault,
     kGlassRainDefault,
     kGlassSnowDefault,
     "DISPLAY=:0",

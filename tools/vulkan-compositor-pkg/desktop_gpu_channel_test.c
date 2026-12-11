@@ -64,6 +64,23 @@ static void check_retained(void){
     f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
     assert(o && o->packet.identity.commit==1 && o->current);
     desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+    /* A newer occlusion does not retire a retained buffer or release any
+     * older GPU use. Revealing the very same offer sends a new PRESENTED. */
+    const uint64_t inFlight=desktop_gpu_channel_begin_frame(&c);
+    assert(desktop_gpu_channel_select(&c,&layer,100,100,&scene,inFlight)==o);
+    f=desktop_gpu_channel_begin_frame(&c);
+    assert(desktop_gpu_channel_select(&c,&layer,100,100,&scene,f)==o);
+    assert(desktop_gpu_channel_occluded(&c,o,f));
+    assert(desktop_gpu_offer_used_by(o,inFlight) && !desktop_gpu_offer_used_by(o,f));
+    assert(!desktop_gpu_channel_occluded(&c,o,f));
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);
+    expect_reply(pair[0],BROOK_GPU_WINDOW_OCCLUDED,1);expect_quiet(pair[0]);
+    desktop_gpu_channel_presented(&c,inFlight);desktop_gpu_channel_finish(&c,inFlight);
+    expect_quiet(pair[0]);
+    f=desktop_gpu_channel_begin_frame(&c);
+    assert(desktop_gpu_channel_select(&c,&layer,100,100,&scene,f)==o);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);
+    expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,1);expect_quiet(pair[0]);
     /* An untagged CPU buffer never displaces the retained source. */
     assert(snapshot_queries>=1);
     /* A newer presentation releases the old source only after its frame. */

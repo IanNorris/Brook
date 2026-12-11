@@ -78,6 +78,31 @@ static inline int quad_subtract(struct QuadRect *pieces,unsigned *count,struct Q
     }
     memcpy(pieces,out,n*sizeof(*out));*count=n;return 1;
 }
+/* Visibility is independent of the current damage. Use the same opaque
+ * source and clipping rules, but require proof on every intersecting
+ * output and leave uncertain geometry visible. */
+static inline int quad_layer_fully_covered(const uint32_t *scene,const struct QuadRect *holes,
+        unsigned layer,const struct QuadRect *outputs,unsigned outputCount){
+    const uint32_t width=scene[0],height=scene[1],count=scene[2];
+    const uint32_t *layers=scene+BROOK_VK_SCENE_HEADER;
+    const struct QuadRect bounds=quad_layer_bounds(layers+layer*BROOK_VK_LAYER_WORDS,width,height);
+    int intersects=0;
+    for(unsigned output=0;output<outputCount;++output){
+        struct QuadRect pieces[QUAD_PLAN_MAX_PIECES]={quad_rect_intersect(bounds,outputs[output])};
+        if(quad_rect_empty(pieces[0]))continue;
+        intersects=1;
+        unsigned n=1;
+        for(unsigned j=layer+1;j<count && n;++j){
+            const uint32_t *upper=layers+j*BROOK_VK_LAYER_WORDS;
+            if(!quad_layer_replaces(upper))continue;
+            const struct QuadRect cover=quad_layer_bounds(upper,width,height);
+            if(quad_rect_empty(cover) || (holes && !quad_rect_empty(quad_rect_intersect(cover,holes[j]))))continue;
+            if(!quad_subtract(pieces,&n,cover))return 0;
+        }
+        if(n)return 0;
+    }
+    return intersects;
+}
 /* scene: header and layer words (validated by the caller or quad_pass).
  * holes: optional per-layer output rectangles to skip (empty = none).
  * damage: disjoint rectangles inside the output. Returns 0 if the input is

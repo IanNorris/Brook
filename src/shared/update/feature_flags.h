@@ -183,6 +183,8 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "on", nullptr, nullptr, 0, ApplyKind::Live, LiveControl::NvidiaDisplayStandby},
     {"display-standby-minutes", "Minutes of inactivity before monitor standby", Phase::Runtime, Platform::Nvidia,
      Kind::Choice, "10", nullptr, "1|5|10|15|30", 0, ApplyKind::Live, LiveControl::NvidiaDisplayStandbyMinutes},
+    {"nv-glass-occluded-throttle", "Slow frame callbacks for fully covered or minimized windows",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

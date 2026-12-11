@@ -81,6 +81,8 @@ static struct {
     uint32_t output;
 } g_nvDirect;
 /* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
+static int g_nvOccludedThrottle;
+static uint64_t g_nvOccludedOffers;
 static int g_nvFastRelease,g_nvImportCache;
 /* nv-glass-latch-ready (int30n, desktop_gpu_channel.h): the boot setting
  * (BROOK_NV_GLASS_LATCH_READY, "0" = off, default on) and the run-time
@@ -1572,6 +1574,32 @@ static const uint8_t *desktop_offer_used_merge(struct DesktopGpuOffer *const *of
     for(unsigned i=0;i<count;++i)out[i]=used[i] || (offers[i] && desktop_offer_slot_used(offers,used,count,offers[i]));
     return out;
 }
+static void desktop_nv_report_occlusion(const uint32_t *scene,const struct QuadRect *holes,
+    struct DesktopGpuOffer *const *offers,const uint8_t *sampled,unsigned count,unsigned blurTiles,
+    const struct DesktopGpuOffer *direct,uint64_t frame){
+    // Any backdrop tile can depend on a layer outside this frame's damage.
+    if(!g_nvOccludedThrottle || !g_quadOcclusion || blurTiles)return;
+    struct brook_outputs_header header={0};
+    struct brook_output_desc output[BROOK_OUTPUTS_MAX];
+    struct QuadRect rects[BROOK_OUTPUTS_MAX];
+    const long reported=brook_wm_get_outputs(&header,output,BROOK_OUTPUTS_MAX);
+    if(reported<=0 || reported>BROOK_OUTPUTS_MAX)return;
+    unsigned n=0;
+    for(long i=0;i<reported;++i){
+        const struct brook_output_desc *o=&output[i];
+        if(!(o->flags&BROOK_OUTPUT_ENABLED))continue;
+        const int64_t right=(int64_t)o->x+o->width,bottom=(int64_t)o->y+o->height;
+        if(right>INT32_MAX || bottom>INT32_MAX)return;
+        rects[n++]=(struct QuadRect){o->x,o->y,(int32_t)right,(int32_t)bottom};
+    }
+    uint8_t visible[BROOK_VK_MAX_LAYERS]={0};
+    for(unsigned i=0;i<count;++i)
+        if(offers[i])visible[i]=offers[i]==direct || (sampled && sampled[i]) ||
+                               !quad_layer_fully_covered(scene,holes,i,rects,n);
+    for(unsigned i=0;i<count;++i)
+        if(offers[i] && !visible[i] && !desktop_offer_slot_used(offers,visible,count,offers[i]))
+            g_nvOccludedOffers+=desktop_gpu_channel_occluded(&g_gpuChannel,offers[i],frame);
+}
 /* Match the body descriptor to the actual captured client layer, which can
  * have changed since the earlier query. Do not reuse a material past a remap. */
 static unsigned client_body_row(const struct BrookDesktopBodies *bodies,const struct BrookDesktopLayer *layer)
@@ -2748,6 +2776,8 @@ nv_quad_replan:
          * waiting for a scanout slot, the CE copy and the flip. A present that
          * then fails or is dropped leaves the newest offers current and
          * retained, so the next frame redraws the same content. */
+        if(!fullscreenScanned)
+            desktop_nv_report_occlusion(scene,holes,directOffer,ctx->plan->used,count,blur.count,NULL,frame);
         if(g_nvFastRelease){desktop_gpu_channel_composited(&g_gpuChannel,frame);++g_nvTiming.earlyReleases;}
         desktop_nv_settle();
         timing[4]=monotonic_ns();
@@ -3262,6 +3292,9 @@ presented_frame:
         graphicsUsed?DESKTOP_STATS_PATH_GRAPHICS:DESKTOP_STATS_PATH_COMPUTE,
         traceLayers,statsDraws,statsShaded,statsDamage});
     g_lastPresentNs=*presentedNs;
+    if(fullscreenCopied || (fullscreenScanned && !siblingDraw.count))
+        desktop_nv_report_occlusion(scene,holes,directOffer,NULL,count,blur.count,
+            fullscreenLayer>=0?layerOffer[fullscreenLayer]:NULL,frame);
     desktop_gpu_channel_presented(&g_gpuChannel,frame);
     if(getenv("BROOK_RENDER_TRACE_OCCLUSION"))for(unsigned i=0;i<count;++i){
         const struct DesktopGpuOffer *offer=directOffer[i];if(!offer || offer->state!=2)continue;
@@ -3596,7 +3629,7 @@ static void stats_publish(uint64_t now){
                 "\"blur\":{\"enabled\":%d,\"capable\":%u,\"unavailable\":%d,\"rebuilds\":%llu,\"reuses\":%llu,\"layout_skips\":%llu,"
                 "\"atlas_gpu_ns\":%llu,\"glass_gpu_ns\":%llu,\"frame_gpu_ns\":%llu,\"shell_gpu_ns\":%llu,\"timed_frames\":%u,"
                 "\"atlas_timed_frames\":%u,\"tile_rebuilds\":%llu,\"tile_reuses\":%llu},"
-                "\"gpu_channel\":{\"listening\":%d,\"connected\":%d,\"accept_blocked\":%d,\"accepted\":%llu,\"disconnected\":%llu},"
+                "\"gpu_channel\":{\"listening\":%d,\"connected\":%d,\"accept_blocked\":%d,\"accepted\":%llu,\"disconnected\":%llu,\"occluded_offers\":%llu},"
                 "\"client\":{\"keep\":%d,\"keeps\":%llu,\"keep_misses\":%llu,\"captures\":%llu,\"bytes_copied\":%llu,\"bytes_kept\":%llu,\"band_reuses\":%llu,\"occluded\":%llu,\"dropped\":%llu,\"drop_frames\":%llu,\"cull\":%d},"
                 "\"glass_bodies\":{\"requested\":%llu,\"admitted\":%llu,\"fallback\":%llu,\"stale\":%llu,\"atlas_rejected\":%llu},"
                 "\"rain\":{\"mode\":\"%s\",\"driver\":\"%s\",\"scale_percent\":%u,\"status\":\"%s\",\"override\":\"%s\","
@@ -3620,6 +3653,7 @@ static void stats_publish(uint64_t now){
                 blur.atlasTimedFrames,(unsigned long long)blur.tileRebuilds,(unsigned long long)blur.tileReuses,
                 g_gpuChannel.listener>=0,g_gpuChannel.peer>=0,g_gpuChannel.blockAccept,
                 (unsigned long long)g_gpuChannel.accepted,(unsigned long long)g_gpuChannel.disconnected,
+                (unsigned long long)g_nvOccludedOffers,
                 g_clientKeep,g_clientStats.keeps,g_clientStats.keepMisses,
                 g_clientStats.captures,g_clientStats.bytesCopied,g_clientStats.bytesKept,g_clientStats.bandReuses,
                 g_clientStats.occluded,g_clientStats.dropped,g_clientStats.dropFrames,g_cullOccluded,
@@ -4051,6 +4085,7 @@ int main(int argc,char **argv){
         g_nvRegionalRects=g_nvRegionalDraw && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,
                                                       BROOK_GPU_NV_REGIONAL_CAP_RECTS,0,0,0,0)==1;
         {const char *fast=getenv("BROOK_NV_FAST_RELEASE");g_nvFastRelease=fast && !strcmp(fast,"1");}
+        {const char *throttle=getenv("BROOK_NV_GLASS_OCCLUDED_THROTTLE");g_nvOccludedThrottle=throttle && !strcmp(throttle,"1");}
         atexit(glass_stamps_exit);
         {const char *latch=getenv("BROOK_NV_GLASS_LATCH_READY");g_nvLatchReadyBoot=!(latch && !strcmp(latch,"0"));
          g_desktopGpuLatchReady=g_nvLatchReadyBoot;}

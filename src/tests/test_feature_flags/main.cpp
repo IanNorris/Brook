@@ -77,6 +77,21 @@ void Trial2cDefaults()
     assert(Matches(Trial2cBootValue(empty, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime, Trial2cPreset::All, false), "on"));
     assert(RequestedAdmissions(empty) == 0);
 
+    constexpr char throttle[] = "nv-glass-occluded-throttle";
+    const auto& throttleFlag = kFlags[Index(throttle)];
+    assert(throttleFlag.phase == Phase::Boot && throttleFlag.application == ApplyKind::Reboot);
+    assert(throttleFlag.platform == Platform::Nvidia && strcmp(throttleFlag.currentDefault, "off") == 0);
+    Config throttleChoice{};
+    assert(ParseRecord(View(Sign(42, "nv-glass-occluded-throttle=on\n")),
+                       esp, Check, signer, throttleChoice) == Error::None);
+    assert(Matches(Trial2cBootValue(throttleChoice, throttle, Platform::Nvidia,
+                                   Phase::Boot, Trial2cPreset::All, false), "on"));
+    assert(!Trial2cBootValue(throttleChoice, throttle, Platform::Intel,
+                            Phase::Boot, Trial2cPreset::All, false).data);
+    assert(!Trial2cBootValue(throttleChoice, throttle, Platform::Nvidia,
+                            Phase::Boot, Trial2cPreset::All, true).data);
+
+
     const auto off = Sign(41, "nv-xwayland-dri3=off\nnv-aux-frame-unlock=off\nnv-drm-pages=4k\n");
     Config explicitChoice{};
     assert(ParseRecord(View(off), esp, Check, signer, explicitChoice) == Error::None);

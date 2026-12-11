@@ -36,7 +36,7 @@ struct xwm {
     struct window *windows;
     xcb_atom_t serial,protocols,delete_window,take_focus,hints,transient,motif;
     xcb_atom_t utf8,name,supporting,supported,active,wm_state;
-    xcb_atom_t time_property,net_state,max_h,max_v,fullscreen,moveresize,change_state,net_pid;
+    xcb_atom_t time_property,net_state,max_h,max_v,fullscreen,hidden,moveresize,change_state,net_pid;
     xcb_atom_t allowed_actions,actions[8];unsigned action_count;
     xcb_timestamp_t timestamp;
     uint32_t time_counter;
@@ -390,6 +390,8 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
             const xcb_atom_t maximized[]={wm->max_h,wm->max_v};
             if((changed&BXWM_MAXIMIZED) && !update_net_state(wm,message->window,maximized,2,(message->flags&BXWM_MAXIMIZED)!=0))return 0;
             if((changed&BXWM_FULLSCREEN) && !update_net_state(wm,message->window,&wm->fullscreen,1,(message->flags&BXWM_FULLSCREEN)!=0))return 0;
+            if(wm->hidden && (changed&BXWM_MINIMIZED) &&
+               !update_net_state(wm,message->window,&wm->hidden,1,(message->flags&BXWM_MINIMIZED)!=0))return 0;
             uint32_t state[]={(message->flags&BXWM_MINIMIZED)?3:1,XCB_WINDOW_NONE};
             xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,message->window,wm->wm_state,wm->wm_state,32,2,state);
         }
@@ -800,6 +802,8 @@ static int initialize(struct xwm *wm,int wm_fd) {
     wm->time_property=atom(wm,"_BROOK_XWM_TIME");
     wm->net_state=atom(wm,"_NET_WM_STATE");wm->max_h=atom(wm,"_NET_WM_STATE_MAXIMIZED_HORZ");
     wm->max_v=atom(wm,"_NET_WM_STATE_MAXIMIZED_VERT");wm->fullscreen=atom(wm,"_NET_WM_STATE_FULLSCREEN");wm->moveresize=atom(wm,"_NET_WM_MOVERESIZE");
+    const char *throttle=getenv("BROOK_NV_GLASS_OCCLUDED_THROTTLE");
+    if(throttle && !strcmp(throttle,"1"))wm->hidden=atom(wm,"_NET_WM_STATE_HIDDEN");
     wm->change_state=atom(wm,"WM_CHANGE_STATE");wm->net_pid=atom(wm,"_NET_WM_PID");
     if (!wm->serial || !wm->wm_state) return 0;
     uint32_t mask=XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY|XCB_EVENT_MASK_PROPERTY_CHANGE;
@@ -820,11 +824,12 @@ static int initialize(struct xwm *wm,int wm_fd) {
         xcb_atom_t action=atom(wm,action_names[i]);
         if (action) wm->actions[wm->action_count++]=action;
     }
-    xcb_atom_t supported[16];uint32_t supported_count=0;
+    xcb_atom_t supported[17];uint32_t supported_count=0;
     const xcb_atom_t always[]={wm->supporting,wm->name,wm->active,wm->net_state,wm->max_h,wm->max_v,
         wm->moveresize,wm->allowed_actions};
     for (unsigned i=0;i<sizeof(always)/sizeof(always[0]);++i) if (always[i]) supported[supported_count++]=always[i];
     if (wm->protocol>=2) supported[supported_count++]=wm->fullscreen;
+    if (wm->hidden) supported[supported_count++]=wm->hidden;
     for (unsigned i=0;i<wm->action_count;++i) supported[supported_count++]=wm->actions[i];
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->supported,XCB_ATOM_ATOM,32,
         supported_count,supported);

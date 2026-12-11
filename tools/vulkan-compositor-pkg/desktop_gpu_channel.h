@@ -29,8 +29,8 @@ static struct brook_frame_stamps g_glassStamps=BROOK_FRAME_STAMPS_INIT("glass","
  * handoff's maximum depth, plus the selective-capture preselection. */
 #define DESKTOP_GPU_OFFER_USES 4
 /* uses: in-flight frames sampling a version 2 offer. current: the newest
- * presented offer of its window, kept for later frames. notify: 1 queued,
- * 2 sent PRESENTED. */
+ * presented offer of its window, kept for later frames. notify records the
+ * queued or last sent visibility reply. */
 /* Version 3 offers carry layers (count>0): layer 0's buffer and fence are
  * buffer/fence; extraBuffer/extraFence[i-1] hold layer i. */
 /* nv-glass-latch-ready (int30n): fenceReady caches that every producer fence
@@ -40,10 +40,12 @@ static struct brook_frame_stamps g_glassStamps=BROOK_FRAME_STAMPS_INIT("glass","
  * first selection. */
 struct DesktopGpuOffer {struct BrookGpuWindowPacket packet;int buffer,fence,state;uint64_t frame,receivedNs;
     uint64_t uses[DESKTOP_GPU_OFFER_USES];int current,notify,failed,retire,scanoutHeld;
-    uint64_t nvScanoutToken;
+    uint64_t nvScanoutToken,visibilityFrame;
     unsigned layers;struct BrookGpuWindowLayer layer[BROOK_GPU_WINDOW_LAYERS_MAX];
     int extraBuffer[BROOK_GPU_WINDOW_LAYERS_MAX-1],extraFence[BROOK_GPU_WINDOW_LAYERS_MAX-1];
     int fenceReady,latchArmed,latchCounted;uint64_t latchDeferNs;};
+enum { DESKTOP_GPU_NOTIFY_PRESENTED = 1, DESKTOP_GPU_NOTIFIED_PRESENTED,
+       DESKTOP_GPU_NOTIFY_OCCLUDED, DESKTOP_GPU_NOTIFIED_OCCLUDED };
 static inline void desktop_gpu_offer_free(struct DesktopGpuOffer *o){
     if(o->buffer>=0)close(o->buffer);
     if(o->fence>=0)close(o->fence);
@@ -255,15 +257,19 @@ static inline void desktop_gpu_channel_close(struct DesktopGpuChannel *c){
 /* state: 0 free, 1 available, 2 selected, 3 safe acknowledgement queued. */
 static inline void desktop_gpu_channel_flush(struct DesktopGpuChannel *c){
     if(c->peer<0)return;
-    /* PRESENTED precedes the SAFE of the same offer: SAFE ends the identity. */
-    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];if(!o->state || o->notify!=1)continue;
-        int sent=brook_gpu_window_send_reply(c->peer,o->packet.version,BROOK_GPU_WINDOW_PRESENTED,&o->packet.identity);
+    /* Visibility/presentation precedes SAFE, which ends the identity. */
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];
+        if(!o->state || (o->notify!=DESKTOP_GPU_NOTIFY_PRESENTED && o->notify!=DESKTOP_GPU_NOTIFY_OCCLUDED))continue;
+        const int hidden=o->notify==DESKTOP_GPU_NOTIFY_OCCLUDED;
+        int sent=brook_gpu_window_send_reply(c->peer,o->packet.version,
+            hidden?BROOK_GPU_WINDOW_OCCLUDED:BROOK_GPU_WINDOW_PRESENTED,&o->packet.identity);
         if(!sent)return;
         if(sent<0){desktop_gpu_channel_disconnect(c);return;}
-        GLASS_STAMP("{\"ev\":\"presented\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu}",
-            (unsigned long long)brook_frame_stamps_now(),(unsigned long long)o->frame,o->packet.identity.window,
+        GLASS_STAMP("{\"ev\":\"%s\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu}",
+            hidden?"occluded":"presented",(unsigned long long)brook_frame_stamps_now(),
+            (unsigned long long)o->frame,o->packet.identity.window,
             (unsigned long long)o->packet.identity.commit);
-        o->notify=2;
+        o->notify=hidden?DESKTOP_GPU_NOTIFIED_OCCLUDED:DESKTOP_GPU_NOTIFIED_PRESENTED;
     }
     for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];if(o->state!=3 || o->scanoutHeld)continue;
         /* An ACK can let the producer rewrite the underlying DMA-BUF, even
@@ -525,6 +531,16 @@ static inline void desktop_gpu_channel_unselect(struct DesktopGpuChannel *c,stru
     for(unsigned i=0;i<DESKTOP_GPU_OFFER_USES;++i)if(o->uses[i]==frame)o->uses[i]=0;
     if(!desktop_gpu_offer_in_use(o))o->state=1;
 }
+/* The caller has proved this offer is unused by this frame on every output. */
+static inline int desktop_gpu_channel_occluded(struct DesktopGpuChannel *c,struct DesktopGpuOffer *o,uint64_t frame){
+    if(!o || (o->state!=1 && o->state!=2) || !desktop_gpu_offer_retained(o))return 0;
+    desktop_gpu_channel_unselect(c,o,frame);
+    if(frame<o->visibilityFrame)return 0;
+    o->visibilityFrame=frame;
+    if(o->notify==DESKTOP_GPU_NOTIFY_OCCLUDED || o->notify==DESKTOP_GPU_NOTIFIED_OCCLUDED)return 0;
+    o->notify=DESKTOP_GPU_NOTIFY_OCCLUDED;
+    return 1;
+}
 /* Call only after the OS accepted the frame. Prevent later delivery of an
  * older commit from replacing a newer frame for the same window incarnation. */
 static inline void desktop_gpu_channel_presented(struct DesktopGpuChannel *c,uint64_t frame){
@@ -538,7 +554,11 @@ static inline void desktop_gpu_channel_presented(struct DesktopGpuChannel *c,uin
         if(!desktop_gpu_offer_retained(o) || !desktop_gpu_offer_in_frame(o,frame))continue;
         uint32_t slot=o->packet.identity.window;if(!slot || slot>BROOK_DESKTOP_LAYER_LIMIT)continue;
         if(c->presented[slot-1].incarnation!=o->packet.identity.incarnation || c->presented[slot-1].commit!=o->packet.identity.commit)continue;
-        if(!o->notify)o->notify=1;
+        if(frame>=o->visibilityFrame){
+            o->visibilityFrame=frame;
+            if(!o->notify || o->notify==DESKTOP_GPU_NOTIFY_OCCLUDED || o->notify==DESKTOP_GPU_NOTIFIED_OCCLUDED)
+                o->notify=DESKTOP_GPU_NOTIFY_PRESENTED;
+        }
         if(o->current)continue;
         for(unsigned j=0;j<DESKTOP_GPU_OFFERS;++j)if(c->offers[j].packet.identity.window==o->packet.identity.window)c->offers[j].current=0;
         o->current=1;
