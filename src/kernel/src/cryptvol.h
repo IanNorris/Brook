@@ -19,7 +19,9 @@ bool CryptVolClaimPartition(Device* partition);
 // After storage probing: PCR 12 measurement, automatic TPM-only unlock of the
 // claimed volumes, then the post-unlock cap (design 5.4).
 void CryptVolBoot();
-// Console: `cryptvol status|unlock|enroll|cap`.
+// Console: `cryptvol status`, `cryptvol enroll [tpm-only|tpm-pin FILE]` (bare
+// enroll = TPM-only, the dev default), `cryptvol unlock passphrase|recovery FILE`
+// (QEMU test kernels; the prompt is not written yet), `cryptvol cap`.
 int CryptVolCommand(int argc, const char* const* argv);
 // Shutdown/restart: forget every volume key (called before the final TPM Shutdown).
 void CryptVolWipeKeys();

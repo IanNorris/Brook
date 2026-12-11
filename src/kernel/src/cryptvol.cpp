@@ -604,9 +604,10 @@ int CryptVolCommand(int argc, const char* const* argv) {
         KPrintf("cryptvol: no volume\n");
         return -1;
     }
-    if (StrEq(argv[1], "enroll") && argc >= 3) {
-        const bool withPin = StrEq(argv[2], "tpm-pin");
-        if (!withPin && !StrEq(argv[2], "tpm-only")) return -1;
+    if (StrEq(argv[1], "enroll")) {
+        // Ian, 11 Dec: TPM-only is the default enrolment on dev/test machines.
+        const bool withPin = argc >= 3 && StrEq(argv[2], "tpm-pin");
+        if (argc >= 3 && !withPin && !StrEq(argv[2], "tpm-only")) return -1;
         uint8_t pin[128];
         size_t pinBytes = 0;
         if (withPin) {
