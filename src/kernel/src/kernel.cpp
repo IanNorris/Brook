@@ -72,6 +72,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ramdisk.h"
 #include "fatfs_glue.h"
 #include "vfs.h"
+#include "cpu_idle.h"
 #include "vfs_path.h"
 #include "tmpfs.h"
 #include "posix_mqueue.h"
@@ -1527,6 +1528,22 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // RTX DP sink idle-off (gated by /etc/dp-idle-seconds or bridge command).
         brook::DpIdleStart();
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+        {
+            // Idle C-states: HLT by default (see CpuIdleEnter); the marker
+            // /etc/cpu-idle-deep opts back into the MWAIT C1E/C3/C6 governor.
+            brook::Vnode* marker = brook::VfsOpen("/etc/cpu-idle-deep", brook::VFS_O_STREAM);
+            const bool deep = marker != nullptr;
+            if (marker) brook::VfsRelease(marker);
+            const bool governed = brook::CpuIdleApplyBootPolicy(deep);
+            if (deep)
+                brook::KLog("cpu-idle: /etc/cpu-idle-deep present: MWAIT governor %s (LAPIC tick loss "
+                            "in C3/C6 was measured on this Dell)", governed ? "active" : "unavailable");
+            else
+                brook::KLog("cpu-idle: HLT by default: LAPIC timer interrupts were lost in MWAIT C3/C6 "
+                            "(1.4 s stalls); add /etc/cpu-idle-deep for deep C-states");
+        }
+#endif
 #if defined(BROOK_NV_DISPLAY)
         // RTX head-0 flip presentation (gated by /etc/nv-display). Not on a headless boot:
         // with no GOP nothing is lit and the display engine is left alone (no GSP autostart).
