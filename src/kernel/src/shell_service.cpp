@@ -659,7 +659,6 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
     return ready->key;
 }
 
-#if !defined(BROOK_MULTI_OUTPUT) || BROOK_MULTI_OUTPUT
 namespace {
 struct DetachedShell {
     ChromeShellModel model;
@@ -752,7 +751,6 @@ void ShellServiceDrawDetached(uint32_t slot, const WmShellSurface& surface, uint
                             surface.x - surface.popupShiftX, surface.y}, Fonts(d->config.metrics.percent));
 }
 
-#endif // BROOK_MULTI_OUTPUT
 
 uint64_t ShellServiceCapture(const WmShellSurface& surface, uint32_t width, uint32_t height,
                              uint64_t now, int32_t mx, int32_t my)

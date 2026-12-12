@@ -2633,14 +2633,13 @@ static ShellView ShellViewFor(uint32_t output)
     return {output, r.x, r.y, r.w, r.h};
 }
 // The shell output: the launcher and the taskbar popups are shown there.
-static ShellView ShellOwnerView() { return ShellViewFor(OutputMultiSupported ? WmShellOutput() : 0); }
+static ShellView ShellOwnerView() { return ShellViewFor(WmShellOutput()); }
 // The side dock is on the primary output.
 static ShellView ShellPrimaryView() { return ShellViewFor(0); }
 // The output whose taskbar holds the pointer, else the shell output. A
 // press (select) on another output's taskbar moves the shell there.
 static ShellView ShellPointerView(int32_t mx, int32_t my, bool select)
 {
-    if constexpr (!OutputMultiSupported) return ShellViewFor(0);
     OutputLayout layout;
     CompositorGetOutputs(layout);
     if (layout.multi()) {
@@ -2655,7 +2654,6 @@ static ShellView ShellPointerView(int32_t mx, int32_t my, bool select)
 // `my >= WmTaskbarTop(screenH)` per output: the pointer is on a taskbar.
 static bool ShellTaskbarBand(int32_t mx, int32_t my)
 {
-    if constexpr (!OutputMultiSupported) return my >= static_cast<int32_t>(WmTaskbarTop(g_deskHeight));
     OutputLayout layout;
     CompositorGetOutputs(layout);
     if (!layout.multi()) return my >= static_cast<int32_t>(WmTaskbarTop(g_deskHeight));
@@ -2707,7 +2705,7 @@ struct ShellFrame {
 static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t now, int32_t mx, int32_t my)
 {
     static_assert(WM_SHELL_SURFACE_LIMIT <= DESKTOP_OVERLAY_SURFACE_LIMIT);
-    static_assert(!OutputMultiSupported || OutputMax <= ShellServiceDetachedLimit);
+    static_assert(OutputMax <= ShellServiceDetachedLimit);
     ShellFrame frame{};
     frame.width = width;
     frame.height = height;
@@ -5941,19 +5939,12 @@ const uint32_t* CompositorPresentSource(uint32_t* stridePixels)
 // The pointer moves over the union of the enabled outputs.
 static void CompositorSyncPointerOutputs()
 {
-    if constexpr (!OutputMultiSupported) {
-        // The one output is the framebuffer at 0,0.
-        uint32_t w=0,h=0;
-        CompositorSnapshotPhysDims(&w,&h);
-        MouseSetBounds(w && h ? w : 0, w && h ? h : 0);
-    } else {
-        OutputLayout layout;
-        CompositorGetOutputs(layout);
-        OutputRect rects[OutputMax];
-        uint32_t n=0;
-        for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i))rects[n++]=layout.rect(i);
-        MouseSetOutputBounds(rects,n);
-    }
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    OutputRect rects[OutputMax];
+    uint32_t n=0;
+    for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i))rects[n++]=layout.rect(i);
+    MouseSetOutputBounds(rects,n);
 }
 
 __attribute__((noinline)) bool CompositorGetOutputRect(uint32_t index, OutputRect* rect)

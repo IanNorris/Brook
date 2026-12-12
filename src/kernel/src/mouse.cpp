@@ -920,7 +920,6 @@ void MouseSetBounds(uint32_t maxX, uint32_t maxY)
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }
 
-#if BROOK_MULTI_OUTPUT
 void MouseSetOutputBounds(const brook::OutputRect* rects, uint32_t count)
 {
     uint32_t n=0;
@@ -947,7 +946,6 @@ void MouseSetOutputBounds(const brook::OutputRect* rects, uint32_t count)
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }
-#endif
 
 static void MoveRelative(int32_t dx, int32_t dy, CursorReportStamp stamp)
 {

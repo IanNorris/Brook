@@ -45,7 +45,7 @@ PROFILES = {
     # Matches the RTX fixture/unified kernel options, with the inert fixture off.
     'rtx-pairing': {
         'BROOK_NV_GSP': 'ON', 'BROOK_NV_DISPLAY': 'ON', 'BROOK_BRIDGE_V3': 'ON',
-        'BROOK_IA32_ENTRY': 'ON', 'BROOK_MULTI_OUTPUT': 'ON', 'BROOK_HIGHRES_TRANSIENT': 'ON',
+        'BROOK_IA32_ENTRY': 'ON', 'BROOK_HIGHRES_TRANSIENT': 'ON',
         'BROOK_RTX_PAIRING_RUNTIME': 'ON', 'BROOK_RTX_PAIRING_INERT_FIXTURE': 'OFF',
         'BROOK_REGISTER_TEST_HOOKS': 'OFF', 'BROOK_QEMU_LEGACY_OUTBOUND_DEBUG': 'OFF',
     },
@@ -53,7 +53,7 @@ PROFILES = {
     'generic-dell': {
         'BROOK_GENERIC_INSTALL': 'ON', 'BROOK_GENERIC_DELL_MEDIA': 'ON',
         'BROOK_GENERIC_DELL_GLASS': 'ON', 'BROOK_GENERIC_PAIRING_RUNTIME': 'ON',
-        'BROOK_KERNEL_GC_SECTIONS': 'ON', 'BROOK_MULTI_OUTPUT': 'ON',
+        'BROOK_KERNEL_GC_SECTIONS': 'ON',
     },
     # Kernel options matching the accepted gen 338/355 Dell baseline.
     'guarded-ssd': {
@@ -61,8 +61,6 @@ PROFILES = {
         'BROOK_SSD_GUARDED_DESKTOP': 'ON', 'BROOK_SSD_GUARDED_DESKTOP_RESET': 'ON',
         'BROOK_DELL_ACPI_MONITOR': 'ON', 'BROOK_BDW_COHERENT_RENDER': 'ON',
         'BROOK_BDW_RPS_TRIAL': 'ON', 'BROOK_GPU_SUBMISSION_TIMING': 'ON',
-        # The Dell has one panel: leave the multi-output desktop paths out.
-        'BROOK_MULTI_OUTPUT': 'OFF',
         'BROOK_KERNEL_OPTIMIZE_SIZE': 'ON',
     },
     'qemu-dev': {},

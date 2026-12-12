@@ -28,7 +28,7 @@ SUFFIX = re.compile(r'\.(c|cc|cpp|h|hpp|inc|S)$')
 CONDITION = re.compile(r'^\s*#\s*(?:if|ifdef|ifndef|elif)\b(.*)')
 MACRO = re.compile(r'\bBROOK_[A-Z0-9_]+\b')
 MACHINE = re.compile(r'^BROOK_(?:\w*(?:DELL|RTX|XPS)\w*|NV_\w+)$')
-TRACKED = re.compile(r'^BROOK_(?:GENERIC_\w+|\w*(?:DELL|RTX|XPS)\w*|NV_\w+|BDW_\w+|BRIDGE_V3\w*|MULTI_OUTPUT|'
+TRACKED = re.compile(r'^BROOK_(?:GENERIC_\w+|\w*(?:DELL|RTX|XPS)\w*|NV_\w+|BDW_\w+|BRIDGE_V3\w*|'
                      r'IA32_ENTRY|HIGHRES_TRANSIENT|SSD_AUTO_RECOVERY|SSD_GUARDED_DESKTOP|'
                      r'XHCI_BOOTSTRAP_NO_NETWORK|UPDATE_SYSTEM|BULK_\w+)$')
 # Test-only names (they never ship) and include guards.

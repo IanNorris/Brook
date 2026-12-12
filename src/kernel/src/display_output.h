@@ -16,16 +16,11 @@
 
 #include <stdint.h>
 
-// BROOK_MULTI_OUTPUT=0 (the kernel CMake option, OFF on single-output
-// machines) keeps the first output only and compiles the multi-output
-// branches out. One output behaves the same either way.
-#ifndef BROOK_MULTI_OUTPUT
-#define BROOK_MULTI_OUTPUT 1
-#endif
-
 namespace brook {
 
-inline constexpr bool OutputMultiSupported = BROOK_MULTI_OUTPUT != 0;
+// Every kernel builds the multi-output paths (the BROOK_MULTI_OUTPUT option
+// was removed 12 Dec); one output behaves the same as a single-output build.
+inline constexpr bool OutputMultiSupported = true;
 inline constexpr uint32_t OutputMax = 4;
 inline constexpr uint32_t OutputBackendMax = 4;
 // DRM fourcc 'XR24': the only format the compositor produces.

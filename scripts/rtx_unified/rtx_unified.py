@@ -133,7 +133,7 @@ KERNEL_HARD_CAP = 16 * 1024 * 1024    # loader limit used by the 6 Dec assembler
 
 BASE_KERNEL_OPTIONS = {
     "BROOK_NV_GSP": "ON", "BROOK_NV_DISPLAY": "ON", "BROOK_BRIDGE_V3": "ON",
-    "BROOK_IA32_ENTRY": "ON", "BROOK_MULTI_OUTPUT": "ON", "BROOK_HIGHRES_TRANSIENT": "ON",
+    "BROOK_IA32_ENTRY": "ON", "BROOK_HIGHRES_TRANSIENT": "ON",
     "BROOK_REGISTER_TEST_HOOKS": "OFF", "BROOK_QEMU_LEGACY_OUTBOUND_DEBUG": "OFF",
     # This line never ships the inert display fixture (and so never the 1234-1238
     # bind denial it compiles in). The fixture source stays in the tree.
