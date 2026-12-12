@@ -906,6 +906,10 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
     // BROOK_SYSTEM access, so a forced hang and power cycle cannot leave the ext2 store dirty.
     if(auto* nm=VfsOpen("/etc/usb-system-no-mount",VFS_O_STREAM)){
         VfsRelease(nm);boot.stage="not-mounted-by-request";boot.error=0;
+        // The MSC driver lets only a device that held the system window open a
+        // boot-update window; mark the identified disk instead (P2 stays closed).
+        if(const int identified=disk->ops->ioctl?disk->ops->ioctl(disk,DEVICE_IOCTL_USB_BOOT_IDENTIFIED,nullptr):-95)
+            KPrintf("usb-system: boot disk identification for updates failed (%d); boot updates will be refused\n",identified);
         SerialPrintf("USB_SYSTEM_MAINTENANCE stage=not-mounted-by-request error=0\n");
         KPrintf("usb-system: /nix not mounted by request (/etc/usb-system-no-mount); desktop stopped, boot updates allowed\n");
 #if defined(BROOK_VOLUME_ENCRYPTION)

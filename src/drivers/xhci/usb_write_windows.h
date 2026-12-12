@@ -13,8 +13,11 @@ struct UsbWriteWindows {
     // exactly as for the system window; everything else stays read-only.
     DeviceWriteWindow encrypted{};
     bool heldSystem=false;
+    // No-mount USB system boot: the kernel identified this device as the boot
+    // disk without opening the system window (DEVICE_IOCTL_USB_BOOT_IDENTIFIED).
+    bool identifiedBoot=false;
 
-    bool CanOpenUpdate(bool systemBoot) const { return !systemBoot || heldSystem; }
+    bool CanOpenUpdate(bool systemBoot) const { return !systemBoot || heldSystem || identifiedBoot; }
 
     static bool Contains(const DeviceWriteWindow& window,uint64_t start,uint64_t length) {
         return window.length && length && start>=window.start && length<=window.length &&

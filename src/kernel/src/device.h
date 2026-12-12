@@ -82,6 +82,11 @@ static constexpr uint32_t DEVICE_IOCTL_USB_ENCRYPTED_WINDOW = 0x4246000f;
 // Arg UsbStorageIdentity*. Issued on request only; never during boot.
 struct UsbStorageIdentity { char vendor[9], product[17], serial[41]; };
 static constexpr uint32_t DEVICE_IOCTL_USB_IDENTITY = 0x42460010;
+// USB system boot with /etc/usb-system-no-mount only (usb_system.cpp): the
+// kernel has identified this device as the boot disk (GPT + boot partition)
+// but never opens the system window. Lets this one device open a boot-stick
+// update window, as a held system window would. No arg; permanent for the boot.
+static constexpr uint32_t DEVICE_IOCTL_USB_BOOT_IDENTIFIED = 0x42460011;
 enum class UsbSystemTransport : uint8_t { Unknown, Bot, Uas };
 struct UsbSystemTransportPolicy {
     uint32_t version = 1;

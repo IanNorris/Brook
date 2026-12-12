@@ -3673,6 +3673,14 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
             static_cast<unsigned long>(window->start/512),static_cast<unsigned long>(window->length/512));
         return 0;
     }
+    if (cmd == DEVICE_IOCTL_USB_BOOT_IDENTIFIED) {
+        if(!g_storageReadOnly || arg || !UsbSystemRequested())return -22;
+        MscIoGuard guard;
+        if(__atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
+        st->windows.identifiedBoot=true;
+        KPrintf("xhci: %s identified as the no-mount boot disk (boot-stick updates allowed)\n",st->name);
+        return 0;
+    }
     if (cmd == DEVICE_IOCTL_WRITE_WINDOW || cmd == DEVICE_IOCTL_USB_SYSTEM_WINDOW) {
         const auto* window=static_cast<const DeviceWriteWindow*>(arg);
         const bool persistent=cmd==DEVICE_IOCTL_USB_SYSTEM_WINDOW;
