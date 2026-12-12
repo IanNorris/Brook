@@ -180,9 +180,9 @@ static void TestStackedReadahead(const char* fixturePath, bool stream)
     assert(input);
     struct Stacked {
         std::vector<unsigned char> image;
-        std::vector<uint64_t> reads;
+        std::vector<uint64_t> reads, writes;
         bool stream;
-    } stacked{{std::istreambuf_iterator<char>(input), {}}, {}, stream};
+    } stacked{{std::istreambuf_iterator<char>(input), {}}, {}, {}, stream};
     const DeviceOps ops = {
         [](Device* device, uint64_t at, void* data, uint64_t len) {
             auto& fixture = *static_cast<Stacked*>(device->priv);
@@ -192,8 +192,10 @@ static void TestStackedReadahead(const char* fixturePath, bool stream)
             return readDisk(&raw, at, data, len);
         },
         [](Device* device, uint64_t at, const void* data, uint64_t len) {
+            auto& fixture = *static_cast<Stacked*>(device->priv);
+            fixture.writes.push_back(len);
             Device raw = *device;
-            raw.priv = &static_cast<Stacked*>(device->priv)->image;
+            raw.priv = &fixture.image;
             return writeDisk(&raw, at, data, len);
         },
         [](Device* device, uint32_t cmd, void*) {
@@ -213,16 +215,28 @@ static void TestStackedReadahead(const char* fixturePath, bool stream)
     auto* mnt = static_cast<Ext2Mount*>(priv);
     mnt->skipPermChecks = true;
     assert(!mnt->taggedReads && mnt->sequentialReads == stream && mnt->readBurst == (1u << 20));
+    // 1 MiB append transactions only on the stream opt-in; 64 KiB otherwise.
+    assert(Ext2AppendBlocks(mnt) == (stream ? 256u : 16u));
     VfsObject* root = nullptr;
     assert(!Ext2RootObject(mnt, drive, &root));
     int error = 0;
     Vnode* node = Ext2ObjectCreate(root, "stream", VFS_O_WRITE, 0600, &error);
     assert(node && !error);
     constexpr uint64_t bytes = 6u << 20;
+    constexpr uint64_t total = bytes + 300000;
     std::vector<unsigned char> data(bytes);
     for (uint64_t i = 0; i < bytes; ++i) data[i] = static_cast<unsigned char>(i * 131 + (i >> 16));
     uint64_t offset = 0;
+    stacked.writes.clear();
     assert(node->ops->write(node, data.data(), bytes, &offset) == int(bytes));
+    uint64_t largestWrite = 0;
+    for (auto n : stacked.writes) largestWrite = n > largestWrite ? n : largestWrite;
+    assert(largestWrite == (stream ? (1u << 20) : 65536u));
+    // An unaligned tail append and a small append still land correctly.
+    std::vector<unsigned char> tail(300000);
+    for (size_t i = 0; i < tail.size(); ++i) tail[i] = static_cast<unsigned char>(i * 7 + 1);
+    assert(node->ops->write(node, tail.data(), tail.size(), &offset) == int(tail.size()));
+    data.insert(data.end(), tail.begin(), tail.end());
     closeNode(node);
     // Drop cached data blocks so the reads below reach the device.
     for (uint32_t i = 0; i < mnt->blockCacheSlots; ++i) mnt->blockCacheBlockNum[i] = 0;
@@ -231,10 +245,12 @@ static void TestStackedReadahead(const char* fixturePath, bool stream)
     node = Ext2ObjectOpen(object, VFS_O_READ, &error);
     assert(node && !error);
     stacked.reads.clear();
-    std::vector<unsigned char> back(bytes);
+    std::vector<unsigned char> back(total);
     offset = 0;
-    for (uint64_t at = 0; at < bytes; at += 65536)
-        assert(Ext2FileReadKernel(node, back.data() + at, 65536, &offset) == 65536);
+    for (uint64_t at = 0; at < total; at += 65536) {
+        const uint64_t want = total - at < 65536 ? total - at : 65536;
+        assert(Ext2FileReadKernel(node, back.data() + at, want, &offset) == int(want));
+    }
     assert(back == data);
     uint64_t largest = 0;
     for (auto n : stacked.reads) largest = n > largest ? n : largest;
@@ -249,6 +265,11 @@ static void TestStackedReadahead(const char* fixturePath, bool stream)
     VfsObjectRelease(root);
     assert(!Ext2FsUnmount(mnt));
     g_ext2Devices[drive] = savedDevice;
+    // run.py checks every child image with e2fsck -fn.
+    std::ofstream result(std::string(fixturePath) + (stream ? ".child-stacked" : ".child-stacked-64k"),
+                         std::ios::binary);
+    result.write(reinterpret_cast<const char*>(stacked.image.data()), stacked.image.size());
+    assert(result);
 }
 
 static void TestTaggedInodeTable(const char* fixturePath, bool writeBehind)

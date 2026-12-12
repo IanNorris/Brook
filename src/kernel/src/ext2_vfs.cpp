@@ -213,6 +213,7 @@ struct Ext2Mount {
     uint32_t cacheNamespace; // unique for this mount's lifetime, including remounts
     bool taggedReads;
     uint32_t readBurst;      // maximum coalesced data read in bytes
+    uint32_t appendBlocks;   // file blocks per append transaction (Ext2AppendInodeData)
     bool sequentialReads;
     uint32_t blockSize;      // bytes per block
     uint32_t blockShift;     // log2(blockSize)
@@ -1401,12 +1402,24 @@ static uint32_t Ext2EnsureBlock(Ext2Mount* mnt, Ext2Inode* ino,
     return parent;
 }
 
-// Private metadata for one 64 KiB append chunk. With 1--4 KiB filesystem
-// blocks (at least 256 pointers per indirect block), 64 consecutive file
-// blocks cross at most one indirect boundary, so a chunk touches at most five
-// indirect pages: the doubly indirect root and leaf followed by a new triply
-// indirect root, middle and leaf, or a triply indirect root with two
-// middle/leaf pairs.
+static constexpr uint32_t EXT2_APPEND_MAX_BLOCKS = 256;
+// 64 KiB unless the mount chose larger transactions; never more than one
+// indirect block's worth of pointers (see Ext2AppendBatch).
+static uint32_t Ext2AppendBlocks(const Ext2Mount* mnt)
+{
+    uint32_t blocks = mnt->appendBlocks ? mnt->appendBlocks : (64u * 1024) >> mnt->blockShift;
+    if (blocks > EXT2_APPEND_MAX_BLOCKS) blocks = EXT2_APPEND_MAX_BLOCKS;
+    if (blocks > mnt->blockSize / 4) blocks = mnt->blockSize / 4;
+    return blocks ? blocks : 1;
+}
+
+// Private metadata for one append chunk of at most mnt->appendBlocks file
+// blocks: 16 (64 KiB at 4 KiB) by default, up to EXT2_APPEND_MAX_BLOCKS on a
+// stacked stream device. appendBlocks never exceeds the pointers per indirect
+// block (at least 256 with 1--4 KiB blocks), so a chunk crosses at most one
+// indirect boundary and touches at most five indirect pages: the doubly
+// indirect root and leaf followed by a new triply indirect root, middle and
+// leaf, or a triply indirect root with two middle/leaf pairs.
 // The caller holds g_ext2Lock for writing throughout the transaction.
 struct Ext2AppendBatch {
     Ext2Mount* mnt;
@@ -1417,7 +1430,7 @@ struct Ext2AppendBatch {
     } pages[5];
     PhysicalAddress tailPage;
     uint32_t count = 0;
-    uint32_t allocated[69]; // 64 data blocks plus at most five indirect blocks
+    uint32_t allocated[EXT2_APPEND_MAX_BLOCKS + 5]; // data blocks plus at most five indirect blocks
     uint32_t allocatedCount = 0;
     int error = -5;
 
@@ -1428,7 +1441,7 @@ struct Ext2AppendBatch {
     }
     void Reset() { count = allocatedCount = 0; error = -5; }
     uint32_t Allocate() {
-        if (allocatedCount == 69) return 0;
+        if (allocatedCount == EXT2_APPEND_MAX_BLOCKS + 5) return 0;
         uint32_t block = Ext2AllocBlock(mnt);
         if (!block) { error = -28; return 0; }
         allocated[allocatedCount++] = block;
@@ -1531,11 +1544,11 @@ static int Ext2AppendInodeData(Ext2Mount* mnt, Ext2Inode* ino, uint32_t inoNum,
         batch.Reset();
         Ext2Inode staged = *ino;
         const uint32_t headOffset=uint32_t(offset+done)&(mnt->blockSize-1);
-        const uint64_t capacity=64*1024-headOffset;
+        const uint64_t capacity=(uint64_t(Ext2AppendBlocks(mnt))<<mnt->blockShift)-headOffset;
         const uint64_t chunk=len-done<capacity?len-done:capacity;
         const uint32_t blocks=static_cast<uint32_t>((headOffset+chunk+mnt->blockSize-1)
                                                     >>mnt->blockShift);
-        uint32_t diskBlocks[64];
+        uint32_t diskBlocks[EXT2_APPEND_MAX_BLOCKS];
         const uint32_t first=static_cast<uint32_t>((offset+done)>>mnt->blockShift);
         bool headFresh=false;
         for (uint32_t i=0;i<blocks;++i) {
@@ -1636,7 +1649,7 @@ static int Ext2WriteInodeData(Ext2Mount* mnt, Ext2Inode* ino, uint32_t inoNum,
     const uint32_t minimumAppend=mnt->writeback.bytes?mnt->blockSize:64*1024;
     if (regular && mnt->blockSize <= 4096 && len >= minimumAppend &&
         offset == oldSize && (mnt->writeback.bytes || (offset & (mnt->blockSize - 1)) == 0)) {
-        // A batch allocates a whole 64 KiB chunk or nothing. When none fits,
+        // A batch allocates a whole chunk or nothing. When none fits,
         // fall back to block-at-a-time so a nearly full filesystem still
         // takes the bytes that fit before ENOSPC.
         const int appended = Ext2AppendInodeData(mnt, ino, inoNum, buf, len, offset);
@@ -3464,6 +3477,12 @@ static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
         (g_ext2SequentialReads==2 && streamIo && (directUsb || !mnt->taggedReads));
     mnt->readBurst=preferred>=int(blockSize) && preferred<=(1<<20)?uint32_t(preferred):
         (mnt->sequentialReads?256*1024:65536);
+    // Each append transaction ends with a pointer and inode write. A stacked
+    // stream device (cryptvol, 12 Dec) takes up to 1 MiB per transaction so a
+    // sequential writer pays that metadata once per MiB rather than per
+    // 64 KiB. Other devices, including BROOK_SYSTEM, keep 64 KiB for now.
+    mnt->appendBlocks=(streamIo && !mnt->taggedReads && preferred>=(1<<20))?(1u<<20)>>blockShift:
+        (64u*1024)>>blockShift;
     mnt->blockCacheSlots=Ext2Mount::BLOCK_CACHE_SLOTS;
 #ifndef BROOK_HOST_TEST
     if (mnt->sequentialReads && blockSize==4096) {
