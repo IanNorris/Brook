@@ -1,11 +1,14 @@
 #pragma once
 #include <stdint.h>
+#include "../../shared/brook_display_idle.h"
 
 namespace brook {
 inline bool DisplayIdleSecondsParse(const char* text,uint32_t bytes,uint32_t& seconds){
-    if(!text || !bytes || bytes>6)return false;if(text[bytes-1]=='\n')--bytes;if(!bytes)return false;
+    if(!text || !bytes || bytes>6)return false;
+    if(text[bytes-1]=='\n')--bytes;
+    if(!bytes)return false;
     uint32_t value=0;
-    for(uint32_t i=0;i<bytes;++i){if(text[i]<'0'||text[i]>'9')return false;value=value*10+text[i]-'0';if(value>86400)return false;}
+    for(uint32_t i=0;i<bytes;++i){if(text[i]<'0'||text[i]>'9')return false;value=value*10+text[i]-'0';if(value>BROOK_DISPLAY_IDLE_MAX)return false;}
     seconds=value;return true;
 }
 // Broadwell/LPT register layout. Reference: Linux's MIT-licensed
@@ -119,7 +122,7 @@ struct DisplayBacklightController {
         return true;
     }
     bool SetIdle(const BacklightIo& io,uint32_t seconds,uint64_t now,uint64_t sequence) {
-        if(seconds>86400 || !pwm.SetOn(io,true))return false;
+        if(seconds>BROOK_DISPLAY_IDLE_MAX || !pwm.SetOn(io,true))return false;
         idle.timeoutSeconds=seconds;idle.Reset(now,sequence);return true;
     }
     void Tick(const BacklightIo& io,uint64_t now,uint64_t sequence,bool inhibited=false) {
@@ -127,9 +130,9 @@ struct DisplayBacklightController {
         const bool wake=idle.Observe(now,sequence);
         if(wake || pwm.uncertain){
             if(pwm.uncertain)idle.timeoutSeconds=0;
-            if(pwm.SetOn(io,true))idle.Reset(now,sequence);
+            if((pwm.on && !pwm.uncertain) || pwm.SetOn(io,true))idle.Reset(now,sequence);
         } else if(inhibited)idle.Hold(now);
-        else if(pwm.on && idle.Expired(now))pwm.SetOn(io,false);
+        else if(pwm.on && idle.Expired(now) && !pwm.SetOn(io,false))idle.timeoutSeconds=0;
     }
 };
 }

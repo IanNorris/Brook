@@ -11,6 +11,9 @@
 #include "intel_bdw_exec_snapshot.h"
 #include "panic_qr_layout.h"
 #include "base45.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "debug_bridge_v3.h"
+#endif
 #include "debug_overlay.h"
 #include "serial.h"
 #include "string.h"
@@ -220,6 +223,9 @@ static uint32_t BuildPanicPayload(uint8_t* buf, uint32_t bufLen,
         memcpy(buf+countOffset,&written,4);const uint32_t size=off-packetOffset-sizeof(ph);
         memcpy(buf+packetOffset+4,&size,4);
     }
+#if defined(BROOK_GENERIC_INSTALL)
+    if (off <= bufLen) off += DebugBridgeV3AppendBootIdentity(buf + off, bufLen - off);
+#endif
     return off;
 }
 

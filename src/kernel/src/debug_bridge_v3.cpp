@@ -1,3 +1,6 @@
+// RTX and legacy-image bridge v3. Generic signed-install (Dell) kernels use
+// debug_bridge_v3_generic.cpp instead.
+#if !defined(BROOK_GENERIC_INSTALL)
 #include "debug_bridge_v3.h"
 #include "debug_bridge_v3_keys.h"
 #include "debug_bridge_v3_policy.h"
@@ -834,3 +837,4 @@ void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t hell
 }
 
 }
+#endif // !BROOK_GENERIC_INSTALL

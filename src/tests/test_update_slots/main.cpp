@@ -136,6 +136,26 @@ static void SlotHealthCheckedShutdown() {
     assert(GuardChooseSlot(health,active,older)==GuardSlotChoice::Newest);
 }
 
+static void RequiredModuleRejectsOnlyTheTrial() {
+    using namespace brook;
+    const BootGuardSlot knownGood{520,1,0,{20}};
+    const BootGuardSlot candidate{521,0,0,{21}};
+    const BootGuardSlot stale{520,1,0,{22}};
+    GuardSlotHealth health{};
+
+    assert(GuardSlotStart(health,candidate));
+    assert(!GuardSlotRejectRequiredModule(health,candidate,knownGood));
+    assert(GuardSlotStart(health,knownGood));
+    assert(!GuardSlotRejectRequiredModule(health,candidate,knownGood));
+    assert(GuardSlotFinish(health,knownGood,false));
+    assert(!GuardSlotRejectRequiredModule(health,candidate,stale));
+    assert(!GuardSlotRejectRequiredModule(health,knownGood,candidate));
+    assert(GuardSlotRejectRequiredModule(health,candidate,knownGood));
+    assert(!health.slots[0].profileRejected && !health.slots[1].profileRejected);
+    assert(GuardChooseSlot(health,candidate,knownGood)==GuardSlotChoice::Previous);
+    assert(!GuardSlotRejectRequiredModule(health,candidate,knownGood));
+}
+
 static void SlotHealthPolicy() {
     using namespace brook;
     const BootGuardSlot previous{1,0,0,{10}};
@@ -478,6 +498,7 @@ static void EmergencySlotSelection()
 int main() {
     SlotHealthCheckedShutdown();
     SlotHealthPolicy();
+    RequiredModuleRejectsOnlyTheTrial();
     SlotProfileRejectionPolicy();
     SlotHealthPersistence();
     GuardedSlotSelection();

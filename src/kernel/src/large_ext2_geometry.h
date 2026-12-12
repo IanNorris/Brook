@@ -5,6 +5,8 @@ namespace brook {
 // Geometry helpers for a prospective direct-partition ext2 store. These do
 // not admit or mount a device; identity, superblock features and clean state
 // must be checked separately. The group limit bounds descriptor storage.
+inline constexpr uint32_t LargeExt2MaxGroups = 4096;
+inline constexpr uint32_t LargeExt2MaxDescriptorBytes = LargeExt2MaxGroups * 32;
 struct LargeExt2Geometry {
     uint32_t blocks = 0, groups = 0, descriptorBytes = 0, descriptorBlocks = 0;
 };
@@ -19,7 +21,7 @@ inline bool LargeExt2GeometryMake(uint32_t blocks, LargeExt2Geometry& out) {
     out = {};
     if (!blocks) return false;
     const uint64_t groups = (uint64_t(blocks) + 32767) / 32768;
-    if (!groups || groups > 4096) return false;
+    if (!groups || groups > LargeExt2MaxGroups) return false;
     const uint64_t bytes = groups * 32;
     out = {blocks, uint32_t(groups), uint32_t(bytes), uint32_t((bytes + 4095) / 4096)};
     return true;

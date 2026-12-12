@@ -45,6 +45,7 @@ void CompositorRetireVfb(CompositorVfbAllocation* item);
 // Initialise the compositor (caches physical FB info).
 // Must be called after TtyInit().
 void CompositorInit();
+bool CompositorInitCheckedStore();
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
 uint64_t CompositorDesktopPresentCount();
 void CompositorRecordDesktopPresent();
@@ -231,7 +232,8 @@ int CompositorOverlaySurfaces(uint32_t token,uint64_t owner,BrookDesktopOverlayS
 bool CompositorReleaseDebugFrame(uint32_t token,uint64_t owner=0);
 // Destination must be kernel memory. Copies under the lease lock; callers
 // must copy to userspace only after this returns and releases that lock.
-int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,void* destination,uint32_t bytes);
+int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,void* destination,uint32_t bytes,
+                                 bool trustedOverlay = false);
 
 // Allocate a per-process virtual framebuffer of size vfbWidth × vfbHeight.
 // The process sees this as its screen. The compositor blits it 1:1 at

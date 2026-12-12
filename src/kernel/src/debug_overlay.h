@@ -28,6 +28,8 @@ uint32_t DebugOverlayReadFrom(uint32_t* cursor, char* out, uint32_t maxLines, ui
 // One bounded snapshot, including retention loss. Reject future cursors.
 int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
                           uint32_t* total,uint32_t* skipped);
+int DebugOverlayTryReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                             uint32_t* total,uint32_t* skipped);
 
 // Panic context: copy the newest complete lines, in order, without waiting
 // for a lock that may be held by a halted CPU. Returns bytes or -16 if busy.
@@ -40,5 +42,8 @@ void KernelConsoleSpawn();
 // Spawn the TCP debug server (port 1234).
 // Must be called after NetInit + SchedulerInit.
 void DebugTcpSpawn();
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool DebugTcpStoppedForPairing();
+#endif
 
 } // namespace brook

@@ -35,6 +35,8 @@ extern const ChromeFontSet g_chromeFonts200 TEST_FONT_SET;
 const ChromeFontSet& ChromeFontsForScale(uint32_t) { return g_chromeFonts100; }
 const FontAtlas& DesktopFontForScale(uint32_t) { return g_desktopFont100; }
 const char* BuildGitHash(){return "test";}
+// The generic Dell pairing tray (debug_pairing_desktop.cpp) is not linked here.
+PairingTrayState DebugPairingTray(){return {};}
 const char* BuildGitCommit(){return "0123456789abcdef0123456789abcdef01234567";}
 static NamedPresenceSnapshot fixtureRobot{};
 void DebugNamedPresenceSnapshot(uint64_t, NamedPresenceSnapshot& out) { out = fixtureRobot; }

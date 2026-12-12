@@ -62,7 +62,7 @@ struct PrivatePages {
     }
     void free(BdwOwnedPage p){PmmFreePage(PhysicalAddress(p.dma));}
     uint32_t inspectDma(const BdwOwnedPage* pages,unsigned count) {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
         const auto& prior=DellGpuVtdObserveRead();
         if(!PanicRecoveryResetArmed())return BdwDmaResetUnarmed;
         // Each VT-d read validates aliases and memory types on the CPU that
@@ -261,7 +261,7 @@ bool BdwRunRetainedBcs(BdwBcsExecutionBackend& backend,uint64_t scratchDma,BdwBc
     }
     return false;
 }
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 namespace {
 BdwBcsOneShot scanoutImage;
 BdwGgttReservation scanoutReservation;
@@ -780,7 +780,7 @@ BdwClockLoadSample BdwWorkerRenderLoad(){
 }
 #endif
 #endif
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)
 // Fixed kernel-authored jobs only. Retain everything for the boot on error.
 static bool TestSubmissionWorker(BdwWorkerProbeResult& result,bool contexts) {
     result={};
@@ -889,6 +889,7 @@ static uint64_t offscreenSceneOwner=0,offscreenSceneId=0,offscreenDisplay=0,next
 static uint64_t offscreenBackdrop=0;
 static uint32_t offscreenChromeMask=0;
 static bool offscreenChromeTracking=false;
+#if defined(BROOK_SSD_AUTO_RECOVERY)
 enum : uint32_t {ScanoutIdle,ScanoutQueued,ScanoutRunning,ScanoutDone};
 static struct {
     uint32_t state=ScanoutIdle;
@@ -950,6 +951,12 @@ static bool ServiceScanout(void*,BdwSubmissionQueue& queue){
 #endif
     return true;
 }
+#else
+// Generic Dell boots keep the firmware framebuffer display path.
+static constexpr auto ServiceScanout=nullptr;
+static constexpr auto ScanoutPending=nullptr;
+static constexpr bool BdwBcsScanoutEnabled(){return false;}
+#endif
 static void FreeOffscreenScene(WmDesktopLayers* scene){if(scene){WmReleaseDesktopLayers(scene);kfree(scene);}}
 // Called with offscreenMutex held. Return retired scene references to the
 // caller so their final release occurs outside the session lock.
@@ -1105,6 +1112,7 @@ static int64_t InitApplicationWorker(){
 enum class BdwPresentCopy { Completed, CompletedFlip, Unavailable, Expired, RepairRequired, Deferred };
 static BdwPresentCopy PresentOnBcs(BdwGpuBuffer* source,uint64_t token,const CompositorPresentRegion* regions,uint32_t count,uint64_t owner,
                                   const CapturePrivacy& privacy){
+#if defined(BROOK_SSD_AUTO_RECOVERY)
     if(!source || !token || !regions || !count || count>COMPOSITOR_MAX_REGIONS ||
        !BdwBcsScanoutEnabled() || InitApplicationWorker() ||
        __atomic_load_n(&scanoutWork.state,__ATOMIC_ACQUIRE)!=ScanoutIdle)return BdwPresentCopy::Unavailable;
@@ -1149,6 +1157,9 @@ static BdwPresentCopy PresentOnBcs(BdwGpuBuffer* source,uint64_t token,const Com
         }
         BdwGpuEventWaitTick(BdwGpuEvent::Retire,seen);
     }
+#else
+    return BdwPresentCopy::Unavailable;
+#endif
 }
 #if defined(BROOK_BDW_ZERO_COPY_SCANOUT)
 bool BdwClientScanoutWakeWorker(){if(InitApplicationWorker())return false;applicationWorker.Wake();return true;}

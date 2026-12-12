@@ -3,6 +3,7 @@
 #include "../../shared/brook_ahci_export.h"
 namespace brook {
 struct Device;
+struct BootInstallStorage;
 struct TrimRange;
 struct SsdTrimLog;
 struct AhciReadOnlyStatus {
@@ -27,7 +28,8 @@ struct AhciIoStats {
     uint64_t irqLatencyNs=0, wakeLatencyNs=0, maxWakeLatencyNs=0;
 };
 struct AhciIrqStatus { bool configured=false, active=false; uint8_t vector=0, apic=0; const char* reason="not configured"; };
-void AhciReadOnlyInit();
+void AhciReadOnlyInit(const BootInstallStorage* genericAnchor = nullptr);
+Device* AhciGenericBootParent(const BootInstallStorage& anchor);
 AhciIoStats AhciReadOnlyIoStats();
 AhciIrqStatus AhciReadOnlyIrqStatus();
 // Runtime spin budget before an interrupt sleep, 0..2000 us (diagnostic).

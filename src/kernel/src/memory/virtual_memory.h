@@ -154,6 +154,12 @@ uint64_t VmmReadLeaf(PageTable pt, VirtualAddress address); // locked value snap
 bool VmmInspectKernelAliases(uint64_t physical,KernelAliasMapping& identity,KernelAliasMapping& direct);
 // Locked diagnostic page-table walk for a kernel virtual address.
 bool VmmInspectKernelAddress(uint64_t address,KernelAliasMapping& mapping);
+#if defined(BROOK_GENERIC_INSTALL)
+// Compare through the active supervisor alias, under the kernel page-table
+// lock. The caller supplies the expected physical frame of the boot image.
+bool VmmCompareBootKernelPage(uint64_t address, uint64_t physical,
+                              const uint8_t* expected, size_t bytes, bool& equal);
+#endif
 // Kernel page-table critical section for device MMIO through the direct map.
 // Enter acquires the kernel page-table lock with interrupts disabled and
 // returns the saved RFLAGS; Exit releases the lock and restores that state.

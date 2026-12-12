@@ -8,6 +8,7 @@ namespace brook { namespace bootloader {
 enum class BootPayloadKind : uint32_t { Kernel = 1, Initrd = 2 };
 constexpr uint32_t BootCompressedHeaderBytes = 64;
 constexpr uint32_t BootCompressedPrefixBytes = BootCompressedHeaderBytes + 64;
+static_assert(BootCompressedPrefixBytes == BROOK_BOOT_COMPRESSED_PREFIX_BYTES);
 constexpr char BootCompressionSignDomain[] = "BROOK-BOOT-COMPRESSION-V1";
 
 inline bool BootCompressed(const uint8_t* file, BrookUpdateSize bytes)

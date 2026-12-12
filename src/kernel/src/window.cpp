@@ -1,10 +1,14 @@
 #include "session_lock.h"
+#include "generic_startup.h"
 #include "boot_timing.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
 #include "fw_cfg.h"
 #include "audio.h"
 #include "audio_settings_runtime.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "display_power.h"
+#endif
 // Brook window manager — z-ordered windows with chrome.
 //
 // Each process gets a Window that wraps its VFB with a title bar, border,
@@ -68,6 +72,7 @@
 #include "chrome_layout.h"
 #include "chrome_frame.h"
 #include "chrome_shell.h"
+#include "debug_pairing_desktop.h"
 #include "chrome_launcher.h"
 #include "launcher_model.h"
 #include "taskbar_gesture.h"
@@ -101,6 +106,16 @@
 
 namespace brook {
 
+#if defined(BROOK_GENERIC_INSTALL)
+static constexpr char DesktopShortcutsRoot[] = "/nix/boot/SHORTCUTS";
+static constexpr char DesktopShortcutsPrefix[] = "/nix/boot/SHORTCUTS/";
+static constexpr char DesktopTerminalShortcut[] = "/nix/boot/SHORTCUTS/TERMINAL.RC";
+#else
+static constexpr char DesktopShortcutsRoot[] = "/boot/SHORTCUTS";
+static constexpr char DesktopShortcutsPrefix[] = "/boot/SHORTCUTS/";
+static constexpr char DesktopTerminalShortcut[] = "/boot/SHORTCUTS/TERMINAL.RC";
+#endif
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -109,6 +124,8 @@ namespace brook {
 // Rendering continues to use the compositor epoch to retire kernel readers.
 static KMutex g_vfbLock{};
 static uint64_t g_captureProtectionEpoch;
+static CaptureMaskRect g_pairingCaptureMask{};
+static bool g_pairingPrivacyArmed;
 static char g_capturePolicy[8193];
 
 static void LoadCapturePolicy()
@@ -421,6 +438,10 @@ static void WmRestoreTheme()
     uint32_t cursorSize=BROOK_CURSOR_SIZE_DEFAULT;
     bool cursorLocator=true;
     uint32_t touchpadTap=BROOK_TOUCHPAD_TAP_DEFAULT;
+#if defined(BROOK_GENERIC_INSTALL)
+    constexpr uint32_t noIdlePreference=BROOK_DISPLAY_IDLE_MAX+1;
+    uint32_t displayIdleSeconds=noIdlePreference;
+#endif
     VfsPath root{};Vnode* vn=nullptr;
     if(!VfsPathRoot(&root))vn=VfsOpenAt(root,root,"/data/home/.config/brook/settings.ini",0,0,0,nullptr);
     VfsPathRelease(root);
@@ -482,6 +503,9 @@ static void WmRestoreTheme()
                         (p[15]=='0' || p[15]=='1') && brook_input_tail(p+16))
                         cursorLocator=p[15]=='1';
                     touchpadTap=brook_touchpad_tap_setting(touchpadTap,p);
+#if defined(BROOK_GENERIC_INSTALL)
+                    displayIdleSeconds=brook_display_idle_setting(displayIdleSeconds,p);
+#endif
                 }
                 if (!more) break;
                 line = end + 1;
@@ -513,6 +537,9 @@ static void WmRestoreTheme()
     MouseTouchpadSetSpeed(pointerSpeed);
     MouseTouchpadSetTap(touchpadTap!=0);
     WmSetScale(selectedScale);
+#if defined(BROOK_GENERIC_INSTALL)
+    if (displayIdleSeconds!=noIdlePreference) DisplayPowerSetIdle(displayIdleSeconds);
+#endif
     // Master volume and mute live in ~/.config/brook/audio.json (saved on
     // change); the legacy settings.ini [Audio] output key is no longer read.
     AudioSettingsRestore();
@@ -2425,11 +2452,36 @@ int WmCheckWindowCapture(uint32_t id, uint64_t incarnation)
     return window.captureExcluded ? -13 : 0;
 }
 
+bool WmPairingPrivacyArmed()
+{
+    return __atomic_load_n(&g_pairingPrivacyArmed,__ATOMIC_ACQUIRE);
+}
+
+void WmSetPairingCaptureMask(DesktopRect rect)
+{
+    const CaptureMaskRect mask{rect.x, rect.y, uint32_t(rect.w), uint32_t(rect.h)};
+    {
+        VfbGuard guard;
+        if (g_pairingCaptureMask==mask) return;
+        g_pairingCaptureMask=mask;
+        if (mask.width) __atomic_store_n(&g_pairingPrivacyArmed,true,__ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_captureProtectionEpoch, 1, __ATOMIC_RELEASE);
+    }
+    CompositorMarkSceneChanged();
+    CompositorWake();
+}
+
 static uint32_t CaptureMasksLocked(CaptureMaskRect* out)
 {
     uint32_t count = 0;
+    if (g_pairingCaptureMask.width) out[count++] = g_pairingCaptureMask;
     for (const auto& window : g_windows) {
         if (!window.proc || !window.captureExcluded || !window.visible || window.minimized) continue;
+        // The extra native sheet can coincide with all allowed private windows.
+        if (count == CaptureMaskCapacity) {
+            out[0] = {-32768,-32768,65536,65536};
+            return 1;
+        }
         out[count++] = {window.x, window.y, window.outerWidth(), window.outerHeight()};
     }
     return count;
@@ -3029,7 +3081,11 @@ static LauncherSnapshot* BuildLauncherSnapshot(uint32_t generation)
     snapshot->terminalIcon = LoadIconFile("terminal.rgba");
     snapshot->appsIcon = LoadIconFile("applications.rgba");
     bool ok = true;
-    Vnode* dir = VfsOpen("/boot/SHORTCUTS", 0);
+#if defined(BROOK_GENERIC_INSTALL)
+    Vnode* dir = GenericDesktopReady() ? VfsOpen(DesktopShortcutsRoot, 0) : nullptr;
+#else
+    Vnode* dir = VfsOpen(DesktopShortcutsRoot, 0);
+#endif
     if (dir)
     {
         DirEntry de; uint32_t cookie = 0; int rd;
@@ -3037,7 +3093,7 @@ static LauncherSnapshot* BuildLauncherSnapshot(uint32_t generation)
         {
             if (de.isDir) continue;
             LauncherItem item{};
-            const char* prefix = "/boot/SHORTCUTS/";
+            const char* prefix = DesktopShortcutsPrefix;
             const uint32_t prefixLen = strlen(prefix);
             if (prefixLen + strlen(de.name) >= sizeof(item.scriptPath)) { ok = false; break; }
             WmStrCopy(item.scriptPath, prefix, sizeof(item.scriptPath));
@@ -3685,12 +3741,24 @@ static void LauncherPowerRun(LauncherPowerCommand command)
 
 bool WmLauncherPowerPrompt() { return g_launcherOpen && g_launcherPower.prompt(); }
 
-void WmLauncherPowerKey(uint8_t scan)
+void WmLauncherPromptShutdown()
+{
+    char active[33];
+    if (ShutdownActiveRequest(active)) return;
+    if (!g_launcherOpen) WmLauncherToggle();
+    if (!g_launcherOpen || g_launcherPower.pending() == LauncherPowerAction::Shutdown) return;
+    g_launcherModel.CancelPointer();
+    g_launcherModel.CloseMenu();
+    g_launcherPower.PromptLocalShutdown(ApicTickCount());
+    CompositorMarkDirty();CompositorWake();
+}
+
+void WmLauncherPowerKey(uint8_t scan, bool localSeat)
 {
     if(!WmLauncherPowerPrompt())return;
     const LauncherPowerKey key=scan==0x01?LauncherPowerKey::Escape:scan==0x1C?LauncherPowerKey::Enter:
         scan==SC_EXT_LEFT?LauncherPowerKey::Previous:LauncherPowerKey::Next;
-    LauncherPowerRun(g_launcherPower.Key(key,ApicTickCount()));
+    LauncherPowerRun(g_launcherPower.Key(key, ApicTickCount(), localSeat));
 }
 
 void WmLauncherExec(int itemIdx)
@@ -3814,6 +3882,26 @@ int WmOpenInPhotos(const char* path) { return WmOpenWith(WmPhotosProgram, true, 
 int WmEditInPhotos(const char* path) { return WmOpenWith(WmPhotosProgram, true, "--edit", path); }
 int WmOpenFolderInFiles(const char* path) { return WmOpenWith(WmFilesProgram, false, "--new-window", path); }
 int WmCopyImageToClipboard(const char* path) { return WmOpenWith(WmClipboardProgram, false, "--type image/png --file", path); }
+void WmOpenRemoteDebugging()
+{
+    if (!WmIsActive() || !ShutdownLaunchAllowed() || SessionLocked()) return;
+    WmLauncherClose();
+    WmWindowMenuClose();
+    WmTaskbarPopupDismiss();
+    LauncherReadGuard reader;
+    const auto& catalog = reader.get();
+    LauncherItem item{};
+    item.valid = item.isDesktopEntry = true;
+    WmStrCopy(item.title,"Settings",sizeof(item.title));
+    WmStrCopy(item.appId,"brook-settings",sizeof(item.appId));
+    WmStrCopy(item.executable,"brook-settings",sizeof(item.executable));
+    WmStrCopy(item.scriptPath,"--uid 1000 /nix/profile/bin/brook-run /nix/profile/bin/brook-settings --remote-debugging",
+              sizeof(item.scriptPath));
+    IdentifyLauncherItem(catalog,0,item);
+    uint64_t token=0;
+    bool coalesced=false;
+    AdmitLauncherRequest(item,catalog.generation,false,&token,&coalesced);
+}
 
 int WmLauncherActivate(const char* appId,uint32_t generation,uint64_t* token,bool* coalesced)
 {

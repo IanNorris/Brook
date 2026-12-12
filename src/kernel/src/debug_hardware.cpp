@@ -72,7 +72,7 @@ extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU res
 #include "intel_bdw_pat.h"
 #include "intel_bdw_render_gt_init.h"
 #include "intel_bdw_oneshot.h"
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 #include "process.h"
 #include "scheduler.h"
 #include "apic.h"
@@ -449,7 +449,7 @@ void HardwarePayloadId(Reply& reply) {
     reply.text(",\"payload_id\":");
     if(valid)reply.quoted(id);else reply.text("null");
 }
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 // One persistent receipt per test variant. A timed-out bridge observation
 // must never start another worker while the original may still be running.
 struct RcsDebugJob {
@@ -485,6 +485,8 @@ bool RcsDebugRun(unsigned mode,BdwForcewakeAdapterResult& forcewake,BdwRenderRun
     if(__atomic_load_n(&job.state,__ATOMIC_ACQUIRE)!=2){pending=true;return false;}
     forcewake=job.forcewake;render=job.render;return job.ok;
 }
+#endif
+#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
 struct SubmissionDebugJob {uint32_t state=0;bool ok=false,contexts=false;BdwWorkerProbeResult result{};};
 SubmissionDebugJob submissionDebugJobs[2];
 void SubmissionDebugWorker(void* opaque){
@@ -593,7 +595,7 @@ const char* I2cProbeResult(DellI2cIdResult result) {
 
 }
 bool DebugHardwareAutoInitializeIntel(){
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
     if(BdwRenderExperimentEnabled())return true;
     if(!BdwAutomaticRenderRequested())return false;
     // A single boot-lifetime owner performs the deferred observation and
@@ -606,6 +608,10 @@ bool DebugHardwareAutoInitializeIntel(){
         const bool sampled=DellGpuVtdObserveRead().sampled;
         KPrintf("INTEL_AUTO_BOOTSTRAP sampled=%u ready=%u pending=%u stage=%u dma=%u\n",
                 unsigned(sampled),unsigned(ok),unsigned(pending),render.preflightStage,render.dmaStatus);
+        if(!ok && !pending){
+            BdwMarkAutoBootstrapFailed();
+            KPrintf("INTEL_AUTO_BOOTSTRAP failed; /dev/dri/renderD129 hidden for new opens this boot\n");
+        }
         gate.Finish(ok);
         return ok;
     }
@@ -1578,8 +1584,14 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         char boot[33];DebugEpochCopy(boot);
         Reply r;r.text("{\"hardware_api\":1,\"boot_guard\":true,\"logs_api\":1,\"boot_id\":");r.quoted(boot);
 #if defined(BROOK_BRIDGE_V3)
+#if defined(BROOK_GENERIC_INSTALL)
+        r.text(",\"auth_version\":3,");
+        r.field("auth_suite",DebugBridgeV3ActiveSuite());
+        r.text(",\"agent_status_api\":1,\"auth_ready\":");
+#else
         r.text(",\"auth_version\":3,");r.field("auth_suite",DebugBridgeV3ReplySuite());
         r.text(",\"agent_status_api\":1,\"presence_named_api\":1,\"auth_ready\":");
+#endif
         r.text(DebugBridgeV3Available()?"true":"false");
         r.text(",");r.field("operator_keys",DebugBridgeV3OperatorKeyCount());
         if(DebugChannelReplyAuthenticated()) {
@@ -3214,7 +3226,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         } else if (pendingBoot || pendingSoftware) {
             ShutdownRestartPending(pendingBoot?RestartReason::BootUpdate:RestartReason::SoftwareUpdate);
             memcpy(state,"pending",8);
-        } else ShutdownBridgeCommand(id,verb,state,&error);
+        } else ShutdownBridgeCommand(id,verb,state,&error,DebugChannelReplyAuthenticated());
         const auto prompt=ShutdownRestartPromptStatus(target);
         Reply r;r.text("{\"power_api\":1,\"request_id\":");r.quoted(id);r.text(",\"operation\":");r.quoted(verb);
         if(activeOnly || cancelActive || forceActive){r.text(",\"active_request_id\":");if(haveActive)r.quoted(target);else r.text("null");}
@@ -3253,14 +3265,29 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     if(!Decimal(p,cursor) || *p++!=' ' || !Decimal(p,limit) || *p || !limit || limit>64){
         DebugChannelSend("{\"logs_error\":\"Expected uint32 cursor and line count 1..64\"}\n");return true;
     }
+    DebugHardwareLogsReply(cursor,limit,false);return true;
+}
+void DebugHardwareLogsReply(uint32_t cursor,uint32_t limit,bool nonblocking)
+{
+    if(!limit || limit>64){DebugChannelSend("{\"logs_error\":\"Invalid log count\"}\n");return;}
     char lines[64][161]{};uint32_t total=0,dropped=0;
-    const auto requested=cursor;const int count=DebugOverlayReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped);
-    if(count<0){DebugChannelSend("{\"logs_error\":\"Future or invalid log cursor\"}\n");return true;}
+    const auto requested=cursor;
+    const int count=
+#if defined(BROOK_GENERIC_INSTALL)
+        nonblocking ?
+        DebugOverlayTryReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped) :
+#endif
+        DebugOverlayReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped);
+#if !defined(BROOK_GENERIC_INSTALL)
+    (void)nonblocking;
+#endif
+    if(count==-16){DebugChannelSend("{\"logs_error\":\"Kernel log ring busy; retry\"}\n");return;}
+    if(count<0){DebugChannelSend("{\"logs_error\":\"Future or invalid log cursor\"}\n");return;}
     Reply r;r.text("{\"logs_api\":1,");r.field("requested_cursor",requested);
     r.text(",");r.field("next_cursor",cursor);r.text(",");r.field("total_lines",total);
     r.text(",");r.field("dropped_lines",dropped);r.text(",\"line_columns\":160,\"lines\":[");
     for(int i=0;i<count;++i){if(i)r.text(",");r.quoted(lines[i]);}
-    r.text("],\"more\":");r.text(cursor<total?"true":"false");r.text("}\n");r.send();return true;
+    r.text("],\"more\":");r.text(cursor<total?"true":"false");r.text("}\n");r.send();
 }
 }
 

@@ -32,7 +32,7 @@ NATIVE_FRAMES = 'GUARD_NATIVE_FRAMES_PASS'
 RECOVERY_USB = 'Recovery payload invalid or missing; use a recovery USB.'
 SLOT_CASES = ('fallback', 'confirmed', 'exhausted', 'profile-rejected', 'profile-repaired',
               'profile-both-repaired', 'profile-retry-interrupted', 'early-restart', 'checked-early-restart', 'post-init-panic',
-              'zero-journal', 'emergency', 'legacy-loader')
+              'zero-journal', 'emergency', 'legacy-loader', 'missing-module', 'missing-module-known-good')
 
 
 def read_fat(media, name):
@@ -53,12 +53,14 @@ def expect_legacy_bootstat(disk, state):
         raise RuntimeError(f'archived RECOVERY expected BOOTSTAT {state}, found {actual}')
 
 
-def seed_health(identity, selectors, prior_strike):
-    if not prior_strike:
+def seed_health(identity, selectors, prior_strike, *, confirmed=None):
+    if not prior_strike and confirmed is None:
         return bytes(1024)
     sector = bytearray(512)
     struct.pack_into('<8sQ32s', sector, 0, b'BRKSLT01', 1, hashlib.sha256(identity.encode()).digest())
-    struct.pack_into('<Q32sII', sector, 96, GENERATIONS[1], hashlib.sha256(selectors[1]).digest(), 1, 0)
+    slot = confirmed if confirmed is not None else 1
+    struct.pack_into('<Q32sII', sector, 48 + slot * 48, GENERATIONS[slot],
+                     hashlib.sha256(selectors[slot]).digest(), int(prior_strike), 0)
     struct.pack_into('<I', sector, 508, zlib.crc32(sector[:508]))
     return sector + bytes(512)
 
@@ -322,6 +324,9 @@ def run_matrix(a, base_disk, normal, work, guards, metadata, panic_journal):
         (*recovery, [failed_a_profile, failed_b_profile]),
     ]
     scenarios = (
+        ('missing-module', (normal, normal), True, [(1, 1, 'module-reject', [a0, b2]),
+                                                    (0, 1, 'module-fallback', [a1, b2])]),
+        ('missing-module-known-good', (normal, normal), True, [(1, 1, 'module-degraded', [blank, b0])]),
         ('fallback', (framed, bad), False, [bad_b_first, bad_b_second, (0, 1, 'success', [a0, b2])]),
         ('confirmed', (normal, framed), True, [(1, 2, 'success', [blank, b0])]),
         ('exhausted', (bad, bad), False, [bad_b_first, bad_b_second, (0, 1, 'failure', [a1, b2]),
@@ -362,6 +367,15 @@ def run_matrix(a, base_disk, normal, work, guards, metadata, panic_journal):
             edit_profile_index(disk, scenario)
         for directory in ('UPDATES', 'UPDATES/A', 'UPDATES/B'):
             subprocess.run(['mmd', '-i', media, '::/' + directory], check=True)
+        if name.startswith('missing-module'):
+            missing = scenario / 'missing-module.img'
+            shutil.copyfile(images[1], missing)
+            init = scenario / 'INIT.RC'
+            init.write_bytes(read_fat(str(missing), 'BOOT/INIT.RC') + b'\nsched eevdf\n')
+            subprocess.run(['mdel', '-i', str(missing), '::/DRIVERS/SCHED_EEVDF.MOD'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            write_fat(str(missing), 'BOOT/INIT.RC', init)
+            images = (images[0], missing)
         selectors = []
         for slot, (letter, initrd) in enumerate(zip('AB', images)):
             selector = record(GENERATIONS[slot], slot, kernel_bytes, initrd.read_bytes())
@@ -378,7 +392,9 @@ def run_matrix(a, base_disk, normal, work, guards, metadata, panic_journal):
         cfg.write_bytes(config.rstrip(b'\r\n') + b'\nUPDATE_SLOTS=1\n')
         write_fat(media, 'BROOK.CFG', cfg)
         health = scenario / 'BOOTSTAT.BIN'
-        raw_health = seed_health(a.identity, selectors, seed)
+        known_good = {'missing-module': 0, 'missing-module-known-good': 1}.get(name)
+        raw_health = seed_health(a.identity, selectors, seed and known_good is None,
+                                 confirmed=known_good)
         if name == 'confirmed':
             # Simulate a completely torn write-target sector beside the valid strike.
             raw_health = raw_health[:512] + bytes([0xa5])*512
@@ -419,7 +435,7 @@ def run_matrix(a, base_disk, normal, work, guards, metadata, panic_journal):
             early_restart = result in ('early-restart', 'checked-early-restart')
             qualifying_frames = result in ('success', 'checked-early-restart')
             repairing = result in ('repair', 'repair-profile', 'repair-malformed-profile', 'resume-profile')
-            reset = repairing or result in ('failure', 'panic', 'cut-profile-retry') or early_restart
+            reset = repairing or result in ('failure', 'panic', 'cut-profile-retry', 'module-reject') or early_restart
             evidence = 'GUARD_COMPLETE_RESTART' if repairing else CLEAN_RESET
             failure_marker = '*** KERNEL PANIC ***'
             gdb_script = on_marker = on_intermediate = intermediate = port = None
@@ -441,6 +457,15 @@ def run_matrix(a, base_disk, normal, work, guards, metadata, panic_journal):
                 on_marker = finish
             if result == 'failure':
                 marker = f'GUARD_SLOT_RESTART requested=1 {key} stage=script status=-1'
+                sequence += 1
+            elif result == 'module-reject':
+                marker = f'GUARD_SLOT_RESTART requested=1 {key} stage=required-module'
+                sequence += 2
+            elif result == 'module-degraded':
+                marker = f'GUARD_SLOT_MODULE_DEGRADED status=0 {key} persist=0'
+                sequence += 2
+            elif result == 'module-fallback':
+                marker = 'GUARD_DESKTOP_HANDOFF_SCRIPT status=0'
                 sequence += 1
             elif result == 'success':
                 marker = f'GUARD_SLOT_CONFIRMED status=0 {key}'
@@ -489,6 +514,14 @@ def run_matrix(a, base_disk, normal, work, guards, metadata, panic_journal):
             fallback = 'Brook guard fallback generation 41 slot 0 verified'
             if (fallback in serial) != (slot == 0):
                 raise RuntimeError(f'{name}-{i}: unexpected firmware fallback')
+            if result in ('module-reject', 'module-degraded'):
+                if b'scheduler policy eevdf' not in read_fat(media, 'BOOTFAIL.BIN'):
+                    raise RuntimeError(f'{name}: missing persisted module failure reason')
+                if (('GUARD_SLOT_RESTART requested=1' in serial) != (result == 'module-reject') or
+                        'GUARD_SLOT_CONFIRMED' in serial):
+                    raise RuntimeError(f'{name}: wrong restart or confirmation')
+                if result == 'module-reject' and f'GUARD_SLOT_MODULE_REJECTED status=0 {key} persist=0' not in serial:
+                    raise RuntimeError(f'{name}: restart did not follow durable rejection')
             if result == 'failure' and ('GUARD_DESKTOP_HANDOFF_SCRIPT status=-1' not in serial or
                                         'GUARD_SLOT_CONFIRMED' in serial):
                 raise RuntimeError(f'{name}-{i}: did not fail at the startup-script checkpoint')

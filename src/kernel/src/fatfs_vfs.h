@@ -13,6 +13,15 @@ int FatFsInstallBootLocaltime(const char* target);
 struct FatImageLease;
 struct FatPrivateMount;
 struct Device;
+#if defined(BROOK_GENERIC_INSTALL)
+using GenericEspFatOperation = int (*)(const char* privateDrive, void* context);
+// Synchronous kernel-only operation on the verified generic boot ESP. The
+// callback closes its handles before returning and must not call the VFS.
+int FatFsGenericEspTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                               GenericEspFatOperation, void* context);
+int FatFsGenericEspReadTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                                   GenericEspFatOperation, void* context);
+#endif
 namespace features { struct Journal; struct TrialState; struct Config; enum class Origin; }
 // Fixed feature-journal commit on an unpublished boot ESP binding. Caller
 // owns the disk write reservation and the boot-stick transaction lock.
@@ -114,7 +123,9 @@ struct BootGuardSlot;
 // One when the canonical slot journal still matches a validated live pin,
 // zero when there is no pin, and a negative error on uncertain state.
 int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount*,const uint8_t (&digest)[32]);
-int FatFsPrivateRecoveryStartSlot(FatPrivateMount* mount, const BootGuardSlot& slot, uint32_t& starts);
+int FatFsPrivateRecoveryStartSlot(FatPrivateMount* mount, const BootGuardSlot& slot,
+                                  uint32_t& starts, bool& newGeneration);
+int FatFsPrivateRecoveryRejectSlotModule(FatPrivateMount* mount, const BootGuardSlot& slot);
 enum class GuardSlotCompletion { Confirmed, ProfileRejected, CheckedShutdown };
 int FatFsPrivateRecoveryFinishSlot(FatPrivateMount* mount, GuardSlotCompletion completion);
 int FatFsPrivateRecoveryBootModuleFailure(FatPrivateMount*, BootModuleFailureRecord&, bool write);

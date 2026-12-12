@@ -1,4 +1,5 @@
 #include "ahci_observe.h"
+#include "device_storage_policy.h"
 #include "pci.h"
 #include "vfs.h"
 #include "memory/virtual_memory.h"
@@ -40,8 +41,9 @@ uint32_t Read(uint32_t offset) { return page[offset / 4]; }
 
 void AhciObserveConfigure(const BootProtocol* boot) {
     auto* marker = VfsOpen("/etc/ahci-observe");
-    if (!marker) return;
-    VfsClose(marker); observation.requested = true; observation.reason = "AHCI controller not found";
+    if (!marker && !DeviceGenericStorageEnabled()) return;
+    if (marker) VfsClose(marker);
+    observation.requested = true; observation.reason = "AHCI controller not found";
     PciBootEntry chosen{};
     for (uint32_t i = 0; i < PciBootInventoryCount(); ++i) {
         PciBootEntry e{}; if (!PciBootInventoryRead(i, &e)) continue;

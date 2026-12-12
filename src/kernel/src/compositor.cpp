@@ -55,6 +55,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "window.h"
 #include "nv_layer.h"
 #include "desktop_shell_surfaces.h"
+#include "debug_pairing_desktop.h"
 #include "system_notification.h"
 #include "agent_status.h"
 #include "desktop_disk_popup.h"
@@ -75,6 +76,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #endif
 #endif
 #include "net.h"
+#include "klog.h"
 #include "display.h"
 #include "display_power.h"
 #include "display_output.h"
@@ -844,14 +846,16 @@ bool CompositorReleaseDebugFrame(uint32_t token,uint64_t owner)
     if (!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner) return false;
     g_debugFrame={};return true;
 }
-int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,void* destination,uint32_t bytes)
+int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,void* destination,uint32_t bytes,
+                                 bool trustedOverlay)
 {
     CompositorMutexGuard guard(&g_debugFrameLock);
     ExpireDebugFrameLocked();
     if(!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner)return -116;
     if(g_debugFrame.state!=DebugFrameState::Ready)return -11;
     if(g_debugFrameSessionEpoch!=SessionLockCaptureEpoch())return -13;
-    if (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) return -13;
+    if (g_debugFrameOverlay ? (!trustedOverlay && WmPairingPrivacyArmed()) :
+        g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) return -13;
     if (g_debugFrameWindowId) {
         const int result = WmCheckWindowCapture(g_debugFrameWindowId, g_debugFrameWindowIncarnation);
         if (result) return result;
@@ -861,7 +865,8 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     if(bytes)memcpy(destination,reinterpret_cast<const uint8_t*>(g_debugFrame.address)+offset,bytes);
     if (g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
         !DebugPairingCaptureCurrent() ||
-        (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
+        (g_debugFrameOverlay ? (!trustedOverlay && WmPairingPrivacyArmed()) :
+         g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
         if (bytes) memset(destination, 0, bytes);
         return -13;
     }
@@ -1554,6 +1559,32 @@ static bool CompositorBackendBlur(uint64_t now,CompositorBlurReason* reason=null
     return blur;
 }
 bool CompositorBackendBlurActive(){return __atomic_load_n(&g_backendBlurLatched,__ATOMIC_ACQUIRE);}
+// Say which Glass path the desktop is on, and why: once at the first frame,
+// then on each change of path or reason (capped, so a flapping lease cannot
+// flood the log). Glass needs backdrop blur from a renderer that holds the
+// present lease (the Vulkan desktop renderer) or from the kernel GPU (virgl)
+// compositor; otherwise the Glass theme resolves to its Opaque stand-in
+// (square, opaque chrome).
+static void CompositorLogGlassPath(bool blur,CompositorBlurReason why){
+    static const char* const reasons[uint32_t(CompositorBlurReason::Count)]={
+        "renderer-reported-blur","kernel-gpu","gop-writer-unleased","gop-writer-revoked","foreign-gop-writer",
+        "caps-owner-mismatch","renderer-caps-without-blur","renderer-lease-lapsed","no-renderer","renderer-grace"};
+    static uint32_t lastKey=~0u,logged=0;
+    const uint32_t key=(uint32_t(why)<<1)|(blur?1u:0u);
+    if(key==lastKey || logged>=32)return;
+    lastKey=key;++logged;
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+    constexpr unsigned rendererSupport=1;
+#else
+    constexpr unsigned rendererSupport=0; // desktop-layer/renderer syscalls compiled out
+#endif
+    const auto* gpu=GpuCompositorGet();
+    const char* path=blur?(why==CompositorBlurReason::Gpu?"kernel-gpu":"renderer"):"software-opaque-stand-in";
+    KLog("glass: path=%s reason=%s requested=%u renderer_support=%u kernel_gpu=%u gpu_blur=%u",
+         path,uint32_t(why)<uint32_t(CompositorBlurReason::Count)?reasons[uint32_t(why)]:"?",
+         CompositorGlassRequested()?1u:0u,rendererSupport,CompositorGpuActive()?1u:0u,
+         (gpu && gpu->BlurSupported && gpu->BlurSupported())?1u:0u);
+}
 // Latch transitions with the branch that decided each, newest last
 // (compositor thread writes; the debug reader tolerates a torn entry).
 static CompositorBlurChange g_blurChangeRing[COMPOSITOR_BLUR_CHANGE_RING]{};
@@ -1618,7 +1649,7 @@ static void PublishFramebufferDims(uint32_t width, uint32_t height)
 static void CompositorRegisterOutputs();
 static void CompositorSyncPointerOutputs();
 
-void CompositorInit()
+static bool CompositorInitFramebuffer(bool checkedStore)
 {
     // Get the physical framebuffer address so we can map the real MMIO,
     // not the backbuffer that TtyGetFramebuffer() might return if a
@@ -1628,22 +1659,32 @@ void CompositorInit()
     if (!TtyGetFramebufferPhys(&fbPhysBase, &w, &h, &strideBytes))
     {
         SerialPuts("COMPOSITOR: no framebuffer available\n");
-        return;
+        return false;
     }
 
-    g_physFb       = TtyGetFramebufferMmio();
-    g_physFbWidth  = g_deskWidth  = w;
-    g_physFbHeight = g_deskHeight = h;
-    g_physFbStride = strideBytes / 4; // convert byte stride to pixel stride
-    PublishFramebufferDims(w, h);
-
-    // Allocate a cached-RAM backbuffer for double-buffering.
-    g_backBufStride = g_physFbStride;
-    uint64_t bbSizeBytes = static_cast<uint64_t>(g_backBufStride) * h * 4;
-    uint64_t bbPages = (bbSizeBytes + 4095) / 4096;
+    auto* mmio = TtyGetFramebufferMmio();
+    const uint32_t stride = strideBytes / 4;
+    const uint64_t bbSizeBytes = uint64_t(stride) * h * 4;
+    const uint64_t bbPages = (bbSizeBytes + 4095) / 4096;
     VirtualAddress bbAddr{};
+    if (checkedStore && (!mmio || !w || !h || stride < w || g_managedBackBufferPages))
+        return false;
     if (!g_managedBackBufferPages)
         bbAddr = VmmAllocPages(bbPages, VMM_WRITABLE, MemTag::Device, 0);
+    if (checkedStore) {
+        if (!bbAddr)
+            return false;
+        if (!TtyTryAdoptBootBackbuffer(reinterpret_cast<uint32_t*>(bbAddr.raw()), fbPhysBase, w, h, stride)) {
+            VmmFreePages(bbAddr, bbPages);
+            return false;
+        }
+    }
+
+    g_physFb = mmio;
+    g_physFbWidth = g_deskWidth = w;
+    g_physFbHeight = g_deskHeight = h;
+    g_physFbStride = g_backBufStride = stride;
+    PublishFramebufferDims(w, h);
     if (g_managedBackBufferPages) {
         SerialPrintf("COMPOSITOR: adopting managed backbuffer at 0x%lx\n",
                      reinterpret_cast<uint64_t>(g_backBuffer));
@@ -1651,22 +1692,16 @@ void CompositorInit()
     else if (bbAddr)
     {
         g_backBuffer = reinterpret_cast<uint32_t*>(bbAddr.raw());
-        // Copy current MMIO framebuffer content (boot logo, TTY text) into the
-        // backbuffer so the compositor preserves existing screen content.
-        for (uint32_t y = 0; y < h; ++y)
-        {
-            __builtin_memcpy(
-                g_backBuffer + y * g_backBufStride,
-                const_cast<uint32_t*>(g_physFb + y * g_physFbStride),
-                w * 4);
+        if (!checkedStore) {
+            // BSP startup preserves the current boot logo in the backbuffer.
+            for (uint32_t y = 0; y < h; ++y) {
+                __builtin_memcpy(g_backBuffer + y * g_backBufStride,
+                                 const_cast<uint32_t*>(g_physFb + y * g_physFbStride), w * 4);
+            }
+            TtyRedirectToBackbuffer(g_backBuffer);
         }
         SerialPrintf("COMPOSITOR: backbuffer %lu KB at 0x%lx\n",
                      bbSizeBytes / 1024, bbAddr.raw());
-
-        // Redirect the TTY to render into the backbuffer instead of MMIO.
-        // This ensures TTY text (clock, shell) appears in the compositor's
-        // buffer and isn't overwritten on each frame flip.
-        TtyRedirectToBackbuffer(g_backBuffer);
     }
     else
     {
@@ -1801,7 +1836,12 @@ void CompositorInit()
         g_gpuMouseDemoX = mx; g_gpuMouseDemoY = my; g_gpuMouseDemo = true;
         SerialPrintf("COMPOSITOR: GPU cursor warp demo enabled (opt/gpumouse=%d,%d)\n", mx, my);
     }
+    return true;
 }
+
+void CompositorInit() { (void)CompositorInitFramebuffer(false); }
+
+bool CompositorInitCheckedStore() { return CompositorInitFramebuffer(true); }
 
 void CompositorGetPhysDims(uint32_t* w, uint32_t* h)
 {
@@ -2659,6 +2699,7 @@ struct ShellFrame {
     uint8_t detached[WM_SHELL_SURFACE_LIMIT];
     uint32_t fallbackMask = 0;
     AgentStatusView agent;
+    PairingSheetLayout pairing;
     int32_t agentMouseX{}, agentMouseY{};
 };
 
@@ -2703,9 +2744,13 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         WmRestartPromptRect(restartView.w,restartView.h,&restart.x,&restart.y,&restart.w,&restart.h);
     const bool modal = restartModal && restartVisible;
     frame.agent = AgentStatusSnapshot();
+    if (restartVisible) DebugPairingDesktopLocked();
+    else frame.pairing = DebugPairingFrame(primary.w,WmDesktopHeight(primary.h),primary.x,primary.y,WmDesktopMetrics(),now);
     WmShellSurface agent{WmShellSurfaceKind::AgentStatus,0,0,0,0,true};
-    const bool agentVisible = frame.agent.visible && !restartVisible &&
-        WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h);
+    const auto pairing=frame.pairing.panel;
+    if (pairing.w) agent={WmShellSurfaceKind::AgentStatus,pairing.x,pairing.y,uint32_t(pairing.w),uint32_t(pairing.h),false};
+    const bool agentVisible = !restartVisible && (pairing.w || (frame.agent.visible &&
+        WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h)));
     frame.agentMouseX = int32_t(int64_t(mx) - primary.x);
     frame.agentMouseY = int32_t(int64_t(my) - primary.y);
     // While the countdown is modal it and its scrim are the only shell
@@ -2856,7 +2901,10 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         kindMask |= 1u << uint32_t(restart.kind);
         append(restart,owner,ShellServiceCapture(restart,owner.w,owner.h,now,ownerMx,ownerMy),0);
     }
-    if (agentVisible) {
+    if (agentVisible && pairing.w) {
+        const uint64_t key = (uint64_t{1} << 63) ^ DebugPairingPaintKey() ^ WmBackdropStyleVersion();
+        append(agent,primary,key,0);
+    } else if (agentVisible) {
         const auto hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
                                               frame.agentMouseX, frame.agentMouseY);
         const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 16 +
@@ -2885,7 +2933,9 @@ static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t*
         return;
     uint32_t* base = pixels + uint64_t(view.y) * stride + uint32_t(view.x);
     if (surface.kind == WmShellSurfaceKind::AgentStatus) {
-        WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
+        if (frame.pairing.panel.w)
+            DebugPairingPaint(frame.pairing,WmChromeStyle(),{base,stride,view.w,view.h});
+        else WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
         return;
     }
     if (surface.kind == WmShellSurfaceKind::SnipToast) {
@@ -3878,7 +3928,7 @@ static void CompositorReconcilePointerCapture();
 
 // Desktop shortcuts run before the raw grabber, pointer-capture routing and
 // focused delivery, so they work over any client, including a captured game.
-static void CompositorRunShortcut(const GlobalShortcutResult& r)
+static void CompositorRunShortcut(const GlobalShortcutResult& r, bool localSeat)
 {
     if(r.releasePointer) {
         const bool released=WmPointerCaptureReleaseByUser();
@@ -3902,7 +3952,8 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
         break;
     case GlobalShortcutAction::CloseVolumePopup:WmTaskbarPopupDismiss();break;
     case GlobalShortcutAction::CyclePerformanceHud:WmCyclePerformanceHud();break;
-    case GlobalShortcutAction::LauncherPromptKey:WmLauncherPowerKey(r.key);break;
+    case GlobalShortcutAction::PromptShutdown:WmLauncherPromptShutdown();break;
+    case GlobalShortcutAction::LauncherPromptKey:WmLauncherPowerKey(r.key, localSeat);break;
     case GlobalShortcutAction::LauncherKey:WmLauncherKey(r.key,r.ascii,r.modifiers);break;
     case GlobalShortcutAction::CloseFocusedWindow: {
         // The same advisory close as the title-bar button and semantic action:
@@ -3984,6 +4035,12 @@ static void CompositorInputWM()
         if(g_rtxPairingDesktop && localSeat && ev.origin==InputOrigin::LocalDevice &&
            g_rtxPairingDesktop->SeatKey(ev,localSeat,ApicTickCount()))continue;
 #endif
+#if !defined(BROOK_RTX_PAIRING_RUNTIME)
+        int32_t pairingX=0,pairingY=0;
+        if (ev.type==InputEventType::MouseButtonDown && ev.scanCode==0)
+            MouseGetPosition(&pairingX,&pairingY);
+        if (DebugPairingHandleInput(ev,localSeat,pairingX,pairingY)) continue;
+#endif
 #ifndef BROOK_HOST_TEST
         if (ev.type >= InputEventType::MouseMove)
             BootTimingPointerMark(BootPointerEvent::Wm, static_cast<uint8_t>(ev.type));
@@ -4042,11 +4099,15 @@ static void CompositorInputWM()
             context.windowMenuOpen=WmWindowMenuOpen();
             context.agentChatAvailable = localSeat && ev.scanCode == GlobalShortcuts::ScA && AgentStatusAvailable();
             context.agentChatFocused = AgentStatusChatFocused();
+#if defined(BROOK_GENERIC_INSTALL)
+    // Ctrl+Alt+Del checked shutdown is the generic Dell keyboard path only.
+            context.localDesktopShutdown = localSeat && WmIsActive() && !SessionLocked();
+#endif
             GlobalShortcutResult shortcut=g_globalShortcuts.Key(
                 ev.type==InputEventType::KeyPress,ev.scanCode,ev.modifiers,context);
             shortcut.ascii=ev.ascii;shortcut.modifiers=ev.modifiers;
             if (localSeat || shortcut.action != GlobalShortcutAction::AgentChatKey)
-                CompositorRunShortcut(shortcut);
+                CompositorRunShortcut(shortcut, localSeat);
             if(shortcut.releasePointer)CompositorReconcilePointerCapture();
             if(!shortcut.deliver)continue;
             // Media keys go to an MPRIS player through the session services
@@ -6348,7 +6409,11 @@ static void CompositorLoop()
     if (!g_physFb) return;
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
+#if defined(BROOK_RTX_PAIRING_RUNTIME)
     if (SessionLocked()) { CompositorLockedFrame(); return; }
+#else
+    if (SessionLocked()) { DebugPairingDesktopLocked(); CompositorLockedFrame(); return; }
+#endif
     if (SnipOwnsScreen()) { CompositorSnipFrame(); return; }
     if (ShutdownReadyForManualPowerOff()) {
         static uint64_t presentedDisplay;
@@ -6371,6 +6436,7 @@ static void CompositorLoop()
         if(blur!=__atomic_load_n(&g_backendBlurLatched,__ATOMIC_ACQUIRE))CompositorNoteBlurChange(blur,why,tick);
         __atomic_store_n(&g_backendBlurLatched,blur,__ATOMIC_RELEASE);
         WmSetBackendBlur(blur);
+        CompositorLogGlassPath(blur,why);
     }
     const auto material=WmResolvedAppearance();
     const auto previousMaterial=__atomic_load_n(&g_materialFrame,__ATOMIC_ACQUIRE);
@@ -6448,7 +6514,7 @@ static void CompositorLoop()
     if (WmIsActive())
     {
         CompositorLoopWM(clientFrame, captureScene);
-        if (SessionLocked()) { CompositorLockedFrame(); return; }
+        if (SessionLocked()) { DebugPairingDesktopLocked(); CompositorLockedFrame(); return; }
     }
     else
     {
@@ -6735,13 +6801,20 @@ static void CompositorThreadFn(void* /*arg*/)
             // geometry. Poll only between completed frame transactions.
             DisplayPollModeHints();
             if constexpr (OutputMultiSupported) CompositorApplyOutputExtent();
+#if !defined(BROOK_GENERIC_INSTALL)
             DisplayPowerTick(ApicTickCount(),InputLatestSequence());
+#endif
             { FrameTimingScope phase(FramePhase::DeferredCaptures);DrainOwnedCaptures(); }
             { FrameTimingScope phase(FramePhase::SceneDrain);CompositorDrainScenes(); }
 #if defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE) && !defined(BROOK_HOST_TEST)
             RtxPairingRuntimeServiceMaintenance();
 #endif
             CompositorLoop();
+#if defined(BROOK_GENERIC_INSTALL)
+            // Light the desktop or lock screen after its normal seat handling.
+            // The power path neither consumes nor replays the wake event.
+            DisplayPowerTick(ApicTickCount(),InputLatestLocalSequence());
+#endif
         }
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.

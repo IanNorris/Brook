@@ -1,6 +1,7 @@
 #pragma once
 #include <Uefi.h>
 #include <stdint.h>
+#include <Protocol/SimpleFileSystem.h>
 
 namespace brook
 {
@@ -8,6 +9,9 @@ namespace bootloader
 {
 
 enum class FileReadState { Failed, Missing, Empty, Read };
+
+// Only the filesystem containing this loaded EFI image.
+EFI_FILE_PROTOCOL* OpenLoadedEspRoot(EFI_HANDLE image, EFI_BOOT_SERVICES*);
 
 // Read the entire contents of a file from the EFI System Partition into a
 // freshly allocated EfiLoaderData buffer. Sets *outSize to the file size.

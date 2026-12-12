@@ -114,4 +114,21 @@ int main(){
     r={};assert(brook::XhciAcquireFirmwareOwnership(r,0,65536,legacy));assert(!legacy && !r.byteWrites);
     assert(!brook::XhciAcquireFirmwareOwnership(r,3,65536,legacy));
     r.values[0x40]=0xffffffff;assert(!brook::XhciAcquireFirmwareOwnership(r,0x40,65536,legacy));
+    const auto observe=[](uint32_t first,uint32_t ownership,uint32_t control,XhciLegacyObservation want) {
+        Registers mock;
+        mock.values[0x40]=ownership;mock.values[0x44]=control;
+        XhciLegacySnapshot snapshot;
+        assert(XhciObserveLegacyOwnership(mock,first,65536,snapshot)==want);
+        assert(!mock.byteWrites && !mock.fullWrites && !mock.polls);
+        if(first==0x40 && (ownership&255)==1)assert(snapshot.ownership==ownership && snapshot.control==control);
+    };
+    observe(0,0,0,XhciLegacyObservation::Absent);
+    observe(0x40,1|XhciLegacyBiosOwned,0,XhciLegacyObservation::NeedsOwnership);
+    observe(0x40,1|XhciLegacyBiosOwned|XhciLegacyOsOwned,0,XhciLegacyObservation::NeedsOwnership);
+    observe(0x40,1,0,XhciLegacyObservation::NeedsOwnership);
+    observe(0x40,1|XhciLegacyOsOwned,0xe011,XhciLegacyObservation::SmiEnabled);
+    observe(0x40,1|XhciLegacyOsOwned,7u<<29,XhciLegacyObservation::Ready);
+    observe(0x40,1|XhciLegacyOsOwned,0xffffffffu,XhciLegacyObservation::Invalid);
+    observe(0x40,0xffffffffu,0,XhciLegacyObservation::Invalid);
+    observe(3,0,0,XhciLegacyObservation::Invalid);
 }

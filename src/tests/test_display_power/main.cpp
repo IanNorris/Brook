@@ -5,7 +5,7 @@
 using namespace brook;
 struct Device {
     BacklightRegisters registers{IntelBacklight::Enable|0x60000000,300,IntelBacklight::Enable,(1000u<<16)|200};
-    uint32_t writes=0,lastOffset=0,lastValue=0;
+    uint32_t reads=0,writes=0,lastOffset=0,lastValue=0;
     bool corruptWrite=false;
     uint32_t& Reg(uint32_t offset){
         switch(offset){case IntelBacklight::CpuControl:return registers.cpuControl;
@@ -14,7 +14,7 @@ struct Device {
             case IntelBacklight::PchDuty:return registers.pchDuty;}
         assert(false);return registers.cpuControl;
     }
-    BacklightIo io(){return {this,[](void* c,uint32_t offset){return static_cast<Device*>(c)->Reg(offset);},
+    BacklightIo io(){return {this,[](void* c,uint32_t offset){auto& d=*static_cast<Device*>(c);++d.reads;return d.Reg(offset);},
         [](void* c,uint32_t offset,uint32_t value){auto& d=*static_cast<Device*>(c);
             ++d.writes;d.lastOffset=offset;d.lastValue=value;d.Reg(offset)=value^(d.corruptWrite?1:0);}};}
 };
@@ -23,6 +23,13 @@ int main(){
     assert(DisplayIdleSecondsParse("0",1,seconds)&&seconds==0);
     const char* invalidTimeouts[]={"","-1","86401","300\nmore","\n"};
     for(const auto* bad:invalidTimeouts)assert(!DisplayIdleSecondsParse(bad,__builtin_strlen(bad),seconds));
+    assert(brook_display_idle_setting(123,"display_idle_seconds=0\r")==0);
+    assert(brook_display_idle_setting(123,"display_idle_seconds=600")==BROOK_DISPLAY_IDLE_DEFAULT);
+    assert(brook_display_idle_setting(123,"display_idle_seconds=86400")==BROOK_DISPLAY_IDLE_MAX);
+    const char* invalidSettings[]={"display_idle_seconds=-1","display_idle_seconds=86401","display_idle_seconds=",
+        "display_idle_seconds=000000","display_idle_seconds=5more","idle_seconds=42"};
+    for(const auto* bad:invalidSettings)
+        assert(brook_display_idle_setting(123,bad)==123);
     Device d;IntelBacklight b;
     assert(b.Probe(d.io()) && b.cpuRoute && !d.writes);b.PanicRestore(d.io());assert(!d.writes);
     const auto saved=d.registers;
@@ -100,6 +107,21 @@ int main(){
     // Timed manual restore still fires while inhibited.
     assert(c.SetOn(d.io(),false,3,300000,2));c.Tick(d.io(),301000,2,true);assert(!c.pwm.on);
     c.Tick(d.io(),303000,2,true);assert(c.pwm.on);
+    // Generic Dell's default deadline. Activity retains the software frame;
+    // only PWM duty is written, at most once per idle/wake transition.
+    c={};d={};assert(c.pwm.Probe(d.io()) && c.SetIdle(d.io(),BROOK_DISPLAY_IDLE_DEFAULT,100,1));
+    c.Tick(d.io(),600099,1);assert(c.pwm.on && d.writes==0);
+    c.Tick(d.io(),600100,1);assert(!c.pwm.on && d.writes==1);
+    c.Tick(d.io(),600101,2);assert(c.pwm.on && d.writes==2 && d.registers.cpuDuty==300);
+    const auto reads=d.reads;
+    c.Tick(d.io(),600102,3);c.Tick(d.io(),600103,4);assert(d.writes==2 && d.reads==reads);
+    c.Tick(d.io(),1200102,4);assert(c.pwm.on);
+    c.Tick(d.io(),1200103,4);assert(!c.pwm.on && d.writes==3);
+    c={};d={};assert(c.pwm.Probe(d.io()) && c.SetIdle(d.io(),1,0,1));
+    d.registers.pchControl ^= IntelBacklight::Override;
+    c.Tick(d.io(),1000,1);assert(c.pwm.on && !c.idle.timeoutSeconds && !d.writes);
+    const auto refusedReads=d.reads;
+    c.Tick(d.io(),1001,1);assert(d.reads==refusedReads);
     // Visibility: only live, shown, unminimised windows apply; hidden ones are reported.
     struct W{void* proc;uint16_t idleInhibitors,wmId,clientPid;bool visible,minimized;char appId[128],title[64];};
     int owner=0;W ws[5]{};

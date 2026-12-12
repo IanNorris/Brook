@@ -120,6 +120,15 @@ static void check_weather(const char *directory)
     g_assert_cmpint(g_remove(rain_path),==,0);
 }
 
+static void check_display_idle(long seconds)
+{
+    GKeyFile *file=g_key_file_new();
+    g_assert_true(g_key_file_load_from_file(file,settings_path,0,NULL));
+    if(seconds<0)g_assert_false(g_key_file_has_key(file,"Desktop",BROOK_DISPLAY_IDLE_KEY,NULL));
+    else g_assert_cmpint(g_key_file_get_integer(file,"Desktop",BROOK_DISPLAY_IDLE_KEY,NULL),==,seconds);
+    g_key_file_unref(file);
+}
+
 int main(void)
 {
     GError *error=NULL;
@@ -139,10 +148,19 @@ int main(void)
     check_pro_mode(TRUE);
     save(FALSE);
     check_pro_mode(FALSE);
+    check_display_idle(-1);
+    display_idle_seconds=BROOK_DISPLAY_IDLE_DEFAULT;
+    save(FALSE);
+    check_display_idle(BROOK_DISPLAY_IDLE_DEFAULT);
+    display_idle_seconds=0;
     save(TRUE);
     check_pro_mode(TRUE);
     check_rain(directory);
     check_weather(directory);
+    check_display_idle(0);
+    display_idle_seconds=-1; /* An older or unsupported backend leaves the preference alone. */
+    save(TRUE);
+    check_display_idle(0);
     g_assert_cmpint(g_remove(settings_path),==,0);
     g_assert_cmpint(g_rmdir(directory),==,0);
     g_free(settings_path);g_free(directory);

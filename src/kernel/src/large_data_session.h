@@ -31,7 +31,10 @@ struct LargeDataSession {
         r=io.read(io.context,1024,sb,sizeof(sb));if(r!=int(sizeof(sb)))return r<0?r:-5;
         LargeExt2Geometry verified{};
         if(LargeExt2ClassifyHeader(sb,sizeof(sb),bytes,uuid,verified)!=LargeExt2HeaderState::NeedsCheck ||
-           LargeExt2Read16(sb+58)!=0)return -5;
+           LargeExt2Read16(sb+58)!=0 || LargeExt2Read32(sb+40)!=ipg)return -5;
+        admitted.bytes=bytes;
+        for(unsigned i=0;i<sizeof(admitted.uuid);++i)admitted.uuid[i]=uuid[i];
+        admittedInodesPerGroup=ipg;
         dirty=true;return 0;
     }
     bool Arm(){if(!dirty || clean)return false;armed=true;return true;}
@@ -39,11 +42,22 @@ struct LargeDataSession {
         if(!armed)return 0;
         if(!finalSyncOwner)return -1;
         if(clean)return 0;
-        if(cleanAttempted)return -5; // uncertain prior write/flush is not replayed
+        if(cleanAttempted)return -5; // an uncertain clean attempt is not replayed
+        if(!io.read || !io.write || !io.flush)return -22;
         const uint8_t stateBytes[2]={1,0};cleanAttempted=true;
         const int r=io.write(io.context,1082,stateBytes,2);if(r!=2)return r<0?r:-5;
         const int f=io.flush(io.context);if(f)return f<0?f:-5;
+        uint8_t sb[1024]{};
+        const int readback=io.read(io.context,1024,sb,sizeof(sb));
+        if(readback!=int(sizeof(sb)))return readback<0?readback:-5;
+        LargeExt2Geometry verified{};
+        if(LargeExt2ClassifyHeader(sb,sizeof(sb),admitted.bytes,admitted.uuid,verified)!=LargeExt2HeaderState::Clean ||
+           LargeExt2Read32(sb+40)!=admittedInodesPerGroup)return -5;
         clean=true;return 0;
     }
+
+private:
+    WritableDesktopPlan admitted{};
+    uint32_t admittedInodesPerGroup=0;
 };
 }

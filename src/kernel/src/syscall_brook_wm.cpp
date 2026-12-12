@@ -34,6 +34,9 @@
 #include "../../shared/brook_experience_config.h"
 #include "../../shared/brook_outputs.h"
 #include "display_output.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "display_power.h"
+#endif
 #include "nv_layer.h"
 #include "nv_drm.h"
 #include "../../shared/wm_nv_layer_abi.h"
@@ -427,6 +430,15 @@ int64_t sys_brook_wm_theme(uint64_t op, uint64_t theme,
 // 0xB0B: atomic appearance preferences, independent of material palette/scale.
 int64_t sys_brook_wm_appearance(uint64_t op,uint64_t value,uint64_t,uint64_t,uint64_t,uint64_t){
     if(!ProcessCurrent())return -ESRCH;
+#if defined(BROOK_GENERIC_INSTALL)
+    if (op==BROOK_APPEARANCE_OP_DISPLAY_IDLE_QUERY || op==BROOK_APPEARANCE_OP_DISPLAY_IDLE_SET) {
+        const auto seconds=DisplayPowerGetIdle();
+        if (seconds<0) return -ENODEV;
+        if (op==BROOK_APPEARANCE_OP_DISPLAY_IDLE_QUERY) return seconds;
+        if (value>BROOK_DISPLAY_IDLE_MAX) return -EINVAL;
+        return DisplayPowerSetIdle(static_cast<uint32_t>(value)) ? 0 : -EIO;
+    }
+#endif
     if(op==0)return WmGetAppearance();
     if(op!=1||value>0xffffffffULL)return -EINVAL;
     return WmSetAppearance(static_cast<uint32_t>(value))?0:-EINVAL;

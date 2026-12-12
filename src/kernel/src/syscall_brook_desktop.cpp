@@ -1,4 +1,5 @@
 #include "session_lock.h"
+#include "debug_pairing_desktop.h"
 #include "intel_bdw_scanout_target.h"
 // syscall_brook_desktop.cpp -- Brook desktop syscalls: layer capture, scene graph, debug frame, overlay.
 //
@@ -8,6 +9,7 @@
 #include "mouse.h"
 #include "cursor_timing.h"
 #include "kprintf.h"
+#include "klog.h"
 
 #include "syscall.h"
 #include "desktop_layers_export.h"
@@ -37,7 +39,7 @@ namespace brook {
 WmChromeCaptureStats g_chromeCaptureStats{}; // window.h / wm_chrome_key.h
 DesktopCaptureCounters g_desktopCaptureStats{}; // desktop_layers_export.h
 uint32_t g_desktopPresentPolicy=BROOK_DESKTOP_POLICY_APP_CADENCE|BROOK_DESKTOP_POLICY_DIRECT_SHADOW,g_desktopPresentDeferUs=0; // desktop_present_policy.h
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
 static bool DesktopNvCaptureOwner(Process* proc, uint64_t owner)
 {
 #if defined(BROOK_NV_DISPLAY)
@@ -49,7 +51,7 @@ static bool DesktopNvCaptureOwner(Process* proc, uint64_t owner)
 
 static bool DesktopIntelCaptureOwner(Process* proc, uint64_t owner)
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
     return DesktopBootRendererAuthorized(proc) && BdwOffscreenRendererOwnedBy(owner);
 #else
     (void)proc;(void)owner;return false;
@@ -58,7 +60,7 @@ static bool DesktopIntelCaptureOwner(Process* proc, uint64_t owner)
 
 static bool DesktopIntelRendererEnabled()
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
     return BdwRenderExperimentEnabled();
 #else
     return false;
@@ -67,7 +69,7 @@ static bool DesktopIntelRendererEnabled()
 
 static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,uint64_t size,bool nv)
 {
-#if !defined(BROOK_SSD_AUTO_RECOVERY)
+#if !defined(BROOK_BDW_OFFSCREEN_RENDERER)
     (void)nv;
 #endif
     const bool glassFrameEdges=CompositorRendererHasGlassFrameEdges(owner);
@@ -150,7 +152,7 @@ static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,
                     }
                 }
                 kfree(pixels);
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
                 if(!nv && !result && (op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE || keyed || keep))
                     result=brook::BdwOffscreenRegisterChrome(owner,source);
 #endif
@@ -171,7 +173,7 @@ static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,
 }
 static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t address,uint64_t size,bool nv)
 {
-#if !defined(BROOK_SSD_AUTO_RECOVERY)
+#if !defined(BROOK_BDW_OFFSCREEN_RENDERER)
     (void)owner;(void)nv;
 #endif
     auto* wire=static_cast<BrookDesktopLayers*>(kmalloc(sizeof(BrookDesktopLayers)));
@@ -189,7 +191,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
             const bool capture=op==BROOK_DESKTOP_BACKDROP_CAPTURE ||
                 op==BROOK_DESKTOP_BACKDROP_TRACKED_CAPTURE;
             result=0;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
             if(!nv && op==BROOK_DESKTOP_BACKDROP_TRACKED_BIND)result=brook::BdwOffscreenRegisterBackdrop(owner,info);
 #endif
             if(capture && (wire->count!=1 || layer.incarnation!=info.display || layer.generation!=info.generation ||
@@ -206,7 +208,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
                 brook::CompositorBackdropInfo after{};
                 if(!result && (!brook::CompositorGetBackdropInfo(&after) || after.display!=info.display ||
                    after.generation!=info.generation || after.width!=info.width || after.height!=info.height))result=-EAGAIN;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
                 if(!nv && !result && op==BROOK_DESKTOP_BACKDROP_TRACKED_CAPTURE)
                     result=brook::BdwOffscreenRegisterBackdrop(owner,info);
 #endif
@@ -225,7 +227,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
 int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint64_t a,uint64_t b,uint64_t c)
 {
     if (brook::SessionLocked()) return -13;
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);
     const uint64_t owner=proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation;
@@ -272,8 +274,14 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         if ((b & (BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY | BROOK_DESKTOP_CAP_SNOW)) &&
             !nv && !DesktopIntelCaptureOwner(proc,owner))
             return -EPERM;
-        return CompositorSetRendererCapabilities(proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation,
-                                                 static_cast<uint32_t>(b));
+        const int64_t accepted=CompositorSetRendererCapabilities(proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation,
+                                                                 static_cast<uint32_t>(b));
+#if defined(BROOK_GENERIC_DELL_GLASS)
+        // The renderer reports only on change; the Dell bridge log carries KLog, not serial.
+        KLog("glass: renderer caps pid=%u requested=0x%lx accepted=%ld capture_owner=%u",
+             proc->pid,b,accepted,unsigned(!nv && DesktopIntelCaptureOwner(proc,owner)));
+#endif
+        return accepted;
     }
     if(op==BROOK_DESKTOP_CLIENT_FRAME){
         if(address || size || !a || a>BROOK_DESKTOP_LAYER_LIMIT || !b || !c)return -EINVAL;
@@ -413,7 +421,7 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
                 __atomic_add_fetch(&brook::g_desktopCaptureStats.writerRaced,1,__ATOMIC_RELAXED);result=-EAGAIN;
             }
             bool adopted=false;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
             if(!nv && !result && tracked){
                 result=brook::BdwOffscreenRegisterScene(owner,layers,&wire->reserved);adopted=!result;
             }
@@ -583,6 +591,24 @@ int64_t sys_brook_debug_pairing_ui(uint64_t op,uint64_t buffer,uint64_t bytes,
     }
     return -EINVAL;
 }
+#elif !defined(BROOK_RTX_PAIRING_RUNTIME)
+// Generic (Dell) pairing desktop. Queries public fingerprints and queues a protected local confirmation.
+// Only the native modal can approve the requested action.
+int64_t sys_brook_debug_pairing_ui(uint64_t op, uint64_t buffer, uint64_t bytes,
+                                    uint64_t unused0,uint64_t unused1,uint64_t unused2)
+{
+    if (unused0 || unused1 || unused2 || !buffer) return -EINVAL;
+    if (op == BROOK_DEBUG_PAIRING_QUERY && bytes == sizeof(BrookDebugPairingUiStatus)) {
+        const auto status=brook::DebugPairingUiStatus();
+        return CopyToUser(buffer,&status,sizeof(status)) ? 0 : -EFAULT;
+    }
+    if (op == BROOK_DEBUG_PAIRING_OPEN && bytes == sizeof(BrookDebugPairingUiRequest)) {
+        BrookDebugPairingUiRequest request{};
+        if (!CopyFromUser(&request,buffer,sizeof(request))) return -EFAULT;
+        return brook::DebugPairingOpen(request);
+    }
+    return -EINVAL;
+}
 #endif
 
 int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
@@ -671,12 +697,17 @@ int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,ui
 int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
     if (brook::SessionLocked()) return -13;
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);
     const uint64_t owner=proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation;
     const bool nv=DesktopNvCaptureOwner(proc,owner);
     if(!nv && !DesktopIntelRendererEnabled())return -ENODEV;
+    // An old overlay lease can retain the private sheet even after it closes.
+    // Keep this restriction armed for the boot once any pairing code is drawn.
+    const bool trustedOverlay = nv || DesktopIntelCaptureOwner(proc,owner);
+    if (WmPairingPrivacyArmed() && !trustedOverlay)
+        return -13; // EACCES
     if(token>0xffffffffULL || (reserved &&
        (op!=BROOK_DESKTOP_OVERLAY_CURSOR ||
         (reserved!=BROOK_DESKTOP_CURSOR_PLANE_V1 && reserved!=BROOK_DESKTOP_CURSOR_PLANE_V2 &&
@@ -698,7 +729,7 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
     if(op==2){
         if(!length || length>BROOK_DEBUG_FRAME_CHUNK)return -EINVAL;
         void* staged=kmalloc(uint32_t(length));if(!staged)return -ENOMEM;
-        int64_t result=CompositorReadDebugFrame(uint32_t(token),owner,offset,staged,uint32_t(length));
+        int64_t result=CompositorReadDebugFrame(uint32_t(token),owner,offset,staged,uint32_t(length),trustedOverlay);
         if(result>0 && !CopyToUser(destination,staged,uint32_t(result)))result=-EFAULT;
         kfree(staged);return result;
     }

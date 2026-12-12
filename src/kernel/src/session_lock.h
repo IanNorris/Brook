@@ -10,7 +10,7 @@ struct SessionLockView {
     uint64_t revision;
     bool locked;
 };
-#ifdef BROOK_HOST_TEST
+#if defined(BROOK_HOST_TEST) && !defined(BROOK_HOST_PAIRING_DESKTOP_TEST)
 inline bool SessionLockEnabled() { return false; }
 inline bool SessionLocked() { return false; }
 inline uint64_t SessionLockInputCutoff() { return 0; }

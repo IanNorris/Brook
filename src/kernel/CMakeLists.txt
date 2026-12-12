@@ -1,11 +1,43 @@
 cmake_minimum_required(VERSION 3.25)
 project(brook-kernel C CXX ASM)
+option(BROOK_GENERIC_INSTALL "Use the generic signed-install handoff for boot, storage and bridge policy" OFF)
+set(BROOK_GENERIC_UPDATE_PUBLIC_KEY "" CACHE STRING "Compiled Ed25519 public pin for the private generic ESP updater")
+if(NOT BROOK_GENERIC_UPDATE_PUBLIC_KEY STREQUAL "")
+    string(LENGTH "${BROOK_GENERIC_UPDATE_PUBLIC_KEY}" generic_update_key_length)
+    if(NOT BROOK_GENERIC_INSTALL OR NOT generic_update_key_length EQUAL 64 OR
+       NOT BROOK_GENERIC_UPDATE_PUBLIC_KEY MATCHES "^[0-9a-fA-F]+$" OR
+       BROOK_GENERIC_UPDATE_PUBLIC_KEY MATCHES "^0+$")
+        message(FATAL_ERROR "BROOK_GENERIC_UPDATE_PUBLIC_KEY needs a generic install and a nonzero 32-byte hex public key")
+    endif()
+endif()
+option(BROOK_GENERIC_DELL_MEDIA "Enable the verified generic Dell Broadwell and HDA desktop paths" OFF)
+if(BROOK_GENERIC_DELL_MEDIA AND NOT BROOK_GENERIC_INSTALL)
+    message(FATAL_ERROR "The Dell media path requires generic install")
+endif()
+option(BROOK_GENERIC_DELL_GLASS "Enable the Vulkan offscreen desktop renderer (Glass) on the generic Dell, with CPU-copy present" OFF)
+if(BROOK_GENERIC_DELL_GLASS AND NOT BROOK_GENERIC_DELL_MEDIA)
+    message(FATAL_ERROR "Generic Dell Glass requires the generic Dell media path")
+endif()
+option(BROOK_GENERIC_PAIRING_RUNTIME "Enable the private generic debug-pairing worker runtime" OFF)
+if(BROOK_GENERIC_PAIRING_RUNTIME AND NOT BROOK_GENERIC_INSTALL)
+    message(FATAL_ERROR "The private pairing worker requires the generic checked writable data mount")
+endif()
+option(BROOK_GENERIC_FSCK_STALL_TEST "Enable the private QEMU generic checker stall fixture" OFF)
+if(BROOK_GENERIC_FSCK_STALL_TEST AND NOT BROOK_GENERIC_INSTALL)
+    message(FATAL_ERROR "The generic checker stall fixture requires BROOK_GENERIC_INSTALL")
+endif()
 option(BROOK_BRIDGE_V3 "Require operator-authenticated v3 for the command bridge" OFF)
 option(BROOK_RTX_PAIRING_INERT_FIXTURE "Build the local inert dual-DP display fixture without pairing services" OFF)
 option(BROOK_RTX_PAIRING_RUNTIME "Build the checked USB admission for local RTX pairing" OFF)
 set(BROOK_RTX_PAIRING_WORKER_SHA256 "" CACHE STRING "Digest of the exact static RTX pairing worker")
 set(BROOK_BRIDGE_V3_OPERATOR_KEYS_FILE "" CACHE FILEPATH "Canonical v3 Ed25519 public-key allowlist")
 option(BROOK_QEMU_LEGACY_OUTBOUND_DEBUG "Allow disposable QEMU kernels to connect to the legacy debug server" OFF)
+if(BROOK_GENERIC_INSTALL)
+    if(NOT BROOK_BRIDGE_V3_OPERATOR_KEYS_FILE STREQUAL "")
+        message(FATAL_ERROR "Generic installs obtain bridge operators from the validated boot ESP handoff")
+    endif()
+    set(BROOK_BRIDGE_V3 ON)
+endif()
 if(BROOK_BRIDGE_V3 AND BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
     message(FATAL_ERROR "Bridge v3 excludes the legacy outbound debug channel")
 endif()
@@ -272,6 +304,8 @@ add_executable(kernel
     src/panic.cpp
     src/panic_test_reset.cpp
     src/panic_qr.cpp
+    src/debug_pairing_sheet.cpp
+    src/debug_pairing_desktop.cpp
     src/base45.cpp
     src/pci.cpp
     src/ramdisk.cpp
@@ -404,6 +438,9 @@ add_executable(kernel
     src/hda_observe.cpp
     src/native_tsc_observe.cpp
     src/ahci_readonly.cpp
+    src/generic_storage_boot.cpp
+    src/generic_data_check.cpp
+    src/generic_startup.cpp
     src/ahci_system_volume.cpp
     src/panic_snapshot.cpp
     src/ssd_install_qemu.cpp
@@ -530,6 +567,23 @@ set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
 target_sources(kernel PRIVATE "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
 target_include_directories(kernel PRIVATE "${monocypher}")
 
+if(BROOK_GENERIC_INSTALL)
+    target_sources(kernel PRIVATE src/generic_running_pair.cpp)
+    target_compile_definitions(kernel PRIVATE BROOK_GENERIC_INSTALL=1)
+    target_sources(kernel PRIVATE src/generic_esp_publication.cpp)
+    if(NOT BROOK_GENERIC_UPDATE_PUBLIC_KEY STREQUAL "")
+        set_source_files_properties(src/generic_esp_publication.cpp PROPERTIES
+            COMPILE_DEFINITIONS BROOK_GENERIC_UPDATE_PUBLIC_KEY="${BROOK_GENERIC_UPDATE_PUBLIC_KEY}")
+    endif()
+endif()
+if(BROOK_GENERIC_PAIRING_RUNTIME)
+    target_compile_definitions(kernel PRIVATE BROOK_GENERIC_PAIRING_RUNTIME=1)
+    target_sources(kernel PRIVATE src/debug_pairing_worker.cpp)
+endif()
+if(BROOK_GENERIC_FSCK_STALL_TEST)
+    target_compile_definitions(kernel PRIVATE BROOK_GENERIC_FSCK_STALL_TEST=1)
+endif()
+
 if(BROOK_BRIDGE_V3)
     set(operator_keys "")
     set(policy_bytes 0)
@@ -562,7 +616,7 @@ if(BROOK_BRIDGE_V3)
     endforeach()
     string(REPLACE "\n" "\\n" operator_keys_literal "${operator_keys}")
     configure_file(src/debug_bridge_v3_keys.h.in debug_bridge_v3_keys.h @ONLY)
-    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp src/debug_bridge_ro.cpp "${BROOK_ROOT}/src/shared/update/bridge_v3.c")
+    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp src/debug_bridge_v3_generic.cpp src/debug_bridge_ro.cpp "${BROOK_ROOT}/src/shared/update/bridge_v3.c")
     target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(kernel PRIVATE BROOK_BRIDGE_V3=1)
 endif()
@@ -680,6 +734,18 @@ if(BROOK_SSD_AUTO_RECOVERY)
 endif()
 if(BROOK_GPU_CAPTURE_FAULT_TEST)
     target_compile_definitions(kernel PRIVATE BROOK_GPU_CAPTURE_FAULT_TEST=1)
+endif()
+if(BROOK_GENERIC_DELL_MEDIA)
+    target_compile_definitions(kernel PRIVATE BROOK_GENERIC_DELL_MEDIA=1)
+endif()
+if(BROOK_GENERIC_DELL_GLASS)
+    target_compile_definitions(kernel PRIVATE BROOK_GENERIC_DELL_GLASS=1)
+endif()
+# The Broadwell offscreen renderer's user surface (desktop-layer capture,
+# renderer caps, GPU output buffers, present handoff): the guarded gen-4xx
+# kernels and, with CPU-copy present, the generic Dell Glass build.
+if(BROOK_SSD_AUTO_RECOVERY OR BROOK_GENERIC_DELL_GLASS)
+    target_compile_definitions(kernel PRIVATE BROOK_BDW_OFFSCREEN_RENDERER=1)
 endif()
 if(BROOK_BDW_COHERENT_RENDER)
     if(NOT BROOK_SSD_GUARDED_DESKTOP_RESET)

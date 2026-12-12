@@ -11,7 +11,7 @@ namespace brook {
 namespace {
 bool enabled = false;
 bool headless = false;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
 bool recoveryArmed = false;
 #endif
 void PanicRaw(const char* text) {
@@ -56,7 +56,7 @@ void PanicTestResetConfigure() {
 }
 void PanicTestResetAfterDump() {
     bool recovery=false;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     recovery=__atomic_load_n(&recoveryArmed,__ATOMIC_ACQUIRE);
 #endif
     if(!enabled && !recovery)return;
@@ -68,7 +68,7 @@ void PanicTestResetAfterDump() {
     }
     if(result==PanicResetResult::TimerFailed) {
         PanicRaw(enabled?"PANIC_TEST_RESET_TIMER_FAILED\n":"PANIC_RECOVERY_RESET_TIMER_FAILED\n");
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
         // Crash capture has been attempted and recovery has explicitly armed reset.
         // The bounded polling loops failed, so no clock remains to enforce the
         // display delay. Attempt the authorized reset rather than halt forever.
@@ -81,7 +81,7 @@ void PanicTestResetAfterDump() {
     }
     else if(result==PanicResetResult::ResetReturned) PanicRaw(enabled?"PANIC_TEST_RESET_RETURNED\n":"PANIC_RECOVERY_RESET_RETURNED\n");
 }
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
 bool PanicRecoveryResetArm() {
     if(!PlatformPowerGetPlan().CanReset())return false;
     __atomic_store_n(&recoveryArmed,true,__ATOMIC_RELEASE);return true;

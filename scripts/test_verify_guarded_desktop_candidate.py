@@ -78,6 +78,22 @@ class VerifyGuardedDesktop(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'shortcut mismatch'):self.check()
     def test_valid_pair(self):
         self.assertEqual(self.check()['modules']['xhci.mod'],verifier.sha(self.module))
+    def test_dell_ps2_modules_are_required_and_verified(self):
+        with self.assertRaisesRegex(ValueError, 'module inventory changed'):
+            self.check(expect_dell_ps2=True)
+        for name in verifier.DELL_PS2_MODULES:
+            data = name.encode()
+            (self.build / 'drivers' / name).write_bytes(data)
+            self.copy('DRIVERS/' + name, data)
+        with self.assertRaisesRegex(ValueError, 'module inventory changed'):
+            self.check()
+        result = self.check(expect_dell_ps2=True)
+        for name in verifier.DELL_PS2_MODULES:
+            self.assertEqual(result['modules'][name], verifier.sha(name.encode()))
+        self.copy('DRIVERS/ps2_mouse.mod', b'wrong mouse module')
+        with self.assertRaisesRegex(ValueError, 'module mismatch ps2_mouse.mod'):
+            self.check(expect_dell_ps2=True)
+
     def test_rejects_key_and_local_provisioning_paths(self):
         for path in ('ETC/Hardware-Update-Key', 'BOOT/BRIDGE0.BIN', 'ETC/bridge1.bin'):
             with self.subTest(path=path):

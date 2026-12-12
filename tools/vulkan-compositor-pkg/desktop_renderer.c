@@ -598,6 +598,7 @@ static void renderer_exit_for_restart(const char *cause,long detail){
  * BROOK_GPU_PRESENT_CAP_SCANOUT; BROOK_RENDER_SCANOUT_IMAGES=0|3|4 overrides. */
 static unsigned g_scanoutImages;
 static const char *g_failStage="none";
+static int g_vulkanCreated;static unsigned g_vulkanCreateFailures;
 static const char kNvPresentStage[]="nv_present";
 /* Trial switch for the one-frame band seen when the GPU is slow (P8): wait
  * this long after the render fence before presenting or reusing staging
@@ -1163,6 +1164,14 @@ static int context_prepare(int drm,struct RenderContext *ctx,uint32_t width,uint
      ctx->outputBytes=(uint64_t)size;}
     }
     ctx->renderer=brook_vk_renderer_create_multi_output(words,0);
+    if(ctx->renderer)g_vulkanCreated=1;
+    else if(!g_vulkanCreated && ++g_vulkanCreateFailures>=DESKTOP_NO_VULKAN_ATTEMPTS){
+        /* Never had a device: no usable ICD. Retrying recreates the instance
+         * every frame (and floods stderr with driver warnings) forever. */
+        fprintf(stderr,"DESKTOP_RENDERER_NO_VULKAN attempts=%u errno=%d: no usable Vulkan device; exiting\n",
+                g_vulkanCreateFailures,errno);
+        fflush(stderr);_exit(DESKTOP_NO_VULKAN);
+    }
     ctx->plan=calloc(1,sizeof(*ctx->plan));ctx->track=calloc(1,sizeof(*ctx->track));
     if(!ctx->renderer || !ctx->plan || !ctx->track){context_close(drm,ctx);return -1;}
     if(g_quadMode && !getenv("BROOK_RENDER_GRAPHICS_SCENE")){

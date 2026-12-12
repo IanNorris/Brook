@@ -1,7 +1,7 @@
 #include "debug_pairing_desktop.h"
 #include "debug_pairing.h"
 #include "../../shared/brook_debug_pairing_worker.h"
-#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
 #include "debug_pairing_worker.h"
 #endif
 #include "apic.h"
@@ -331,7 +331,7 @@ bool DebugPairingHandleInput(const InputEvent& event, bool localSeat, int32_t x,
 
 void DebugPairingDesktopLocked()
 {
-#if defined(BROOK_RTX_PAIRING_RUNTIME)
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
     DebugPairingCancelWorkerCode();
 #endif
     BrookDebugPairingUiRequest discard{};

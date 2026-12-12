@@ -140,6 +140,7 @@ int FatFsFlushDrive(uint8_t drive){return drive>1||failLowerFlush?-5:0;}
 bool FatFsAcquireDrive(uint8_t drive,bool* ro,bool* bootUpdate){if(bootUpdate)*bootUpdate=false;if(drive>1||driveAcquired[drive])return false;driveAcquired[drive]=true;*ro=drive==1 && mediaReadOnly;return true;}
 void FatFsReleaseDrive(uint8_t drive){assert(drive<2 && driveAcquired[drive]);driveAcquired[drive]=false;}
 bool FatFsDriveReadOnly(uint8_t drive){return drive==1 && mediaReadOnly;}
+Device* FatFsBoundDevice(uint8_t){return nullptr;} // vfs.cpp storage policy (generic installs only)
 extern "C" int DeviceWrite(Device* device,uint64_t offset,const void* bytes,uint64_t size){return device->ops->write(device,offset,bytes,size);}
 extern "C" void SerialPrintf(const char*,...){}
 void SerialPuts(const char*){}

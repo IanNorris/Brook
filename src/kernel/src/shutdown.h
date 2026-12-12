@@ -24,7 +24,7 @@ ShutdownAcStatus ShutdownGetAcStatus();
 // Request/result identities are retained until reboot. Caller binds the boot.
 // The VM lifecycle channel's verbs (origin "lifecycle" for a request they start).
 void ShutdownCommand(const char* id,const char* verb,char state[24],int* error);
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error);
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated=false);
 // Where a request came from (2 Dec, Ian). Interactive origins (the desktop power menu,
 // the "Restart now" notice and the Build popup) hold in Closing until the user presses
 // "Close anyway" (force close) or Cancel: there is no automatic force close. Every other origin

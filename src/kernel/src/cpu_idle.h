@@ -27,7 +27,18 @@ struct CpuIdlePerCpu {
     uint64_t autoSelected[uint32_t(CpuIdleState::Count)];
     uint64_t hits, tooDeep, tooShallow, holds;
     uint32_t lastPredictUs;
+    // Single idle residencies of 100 ms or more. The LAPIC timer ticks every
+    // 1 ms and Broadwell reports ARAT, so one is only possible if the timer
+    // stopped in that state (stall-watch prints them with the state used).
+    uint64_t longIdles;
+    uint64_t lastLongIdleUs, lastLongIdleEndNs; // end on the TSC clock (0: unavailable)
+    uint8_t lastLongIdleState;
 };
+
+// Long idle residencies of `cpu` (see CpuIdlePerCpu::longIdles); false when
+// the CPU has none or is out of range.
+struct CpuIdleLongIdle { uint64_t count, us, endNs; CpuIdleState state; };
+bool CpuIdleReadLongIdle(uint32_t cpu, CpuIdleLongIdle& out);
 
 struct CpuIdleStatus {
     CpuIdleCaps caps;
@@ -52,6 +63,11 @@ void CpuIdleEnter(uint32_t cpu);
 CpuIdleChoice CpuIdleRequest(CpuIdleState state);
 // Menu-style governor: per-CPU predicted idle chooses C1E/C3/C6.
 void CpuIdleRequestAuto();
+// Generic Dell boot policy, applied once after /etc is readable: HLT unless
+// `deepOptIn` (the /etc/cpu-idle-deep marker), which starts the MWAIT
+// governor. Elsewhere the governor is the boot default and this only
+// reports it. Returns whether the governor is active.
+bool CpuIdleApplyBootPolicy(bool deepOptIn);
 // MSR_PKG_CST_CONFIG_CONTROL package C-state limit (0 = C0/C1 .. 8 = C10;
 // hardware caps it to what the part supports), applied by every CPU at its
 // next idle entry. Volatile. -95 unsupported model, -22 range, -1 locked.

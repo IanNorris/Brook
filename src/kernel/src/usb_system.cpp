@@ -427,21 +427,8 @@ bool PrepareChecker() {
         KPrintf("usb-system: automatic repair disabled by %s\n",UsbSystemFsckOptOut);
         return false;
     }
-    Vnode* node=nullptr;char resolved[256]{};VnodeStat stat{};
-    int error=VfsOpenExecutable(UsbSystemFsckPath,&node,resolved,sizeof(resolved));
-    if(!error)error=VfsStat(node,&stat);
-    if(!error && (stat.isDir || stat.isSymlink || !stat.size || stat.size>UsbSystemFsckMaxBytes))error=-8;
-    if(!error)error=ReadExecutableImage(node,&checker);
-    if(node)VfsRelease(node);
-    const char* problem=error==-2?"missing":"unreadable";
-    if(!error) {
-        uint8_t hash[32]{};char interpreter[256]{};
-        BrookUpdateHash(checker.data,checker.size,hash);
-        if(!UsbSystemFsckDigestMatches(hash)) {problem="digest mismatch";error=-8;}
-        else if(!ElfMainInterpreter(checker.data,checker.size,interpreter,sizeof(interpreter)) || interpreter[0]) {
-            problem="not a static executable";error=-8;
-        }
-    }
+    const char* problem = nullptr;
+    const int error = ReadPinnedBootFsck(&checker, &problem);
     if(error) {
         ReleaseChecker();
         boot.fsck="unavailable";

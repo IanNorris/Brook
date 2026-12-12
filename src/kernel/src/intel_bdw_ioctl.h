@@ -27,6 +27,10 @@ struct BdwI915UserAccess {
     int64_t (*submit)(void*,BdwExecSnapshot*)=nullptr;
     // Explicitly gated bring-up mode only; never implies complete i915 ABI.
     bool renderExperiment=false;
+    // Report HAS_EXEC_CAPTURE (the flag is always accepted as a bounded hint).
+    // Set only for the generic Dell's authorized boot renderer: stock HasVK
+    // refuses to create a device without it.
+    bool execCaptureHint=false;
     // Diagnostic identity sampled at admission; PID may later be reused.
     uint32_t submitterPid=0;
     // Optional kernel-owned handoff router, called after immutable copy and

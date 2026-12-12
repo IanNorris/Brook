@@ -13,7 +13,8 @@ bool HeadlessFramebuffer(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& ou
 // Query GOP and fill in the Framebuffer struct.
 // Tries to find the best available mode (prefer 1920x1080, fallback to largest available).
 // Returns false if GOP is unavailable.
-bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFramebuffer);
+bool GraphicsInit(EFI_BOOT_SERVICES* bootServices, brook::Framebuffer& outFramebuffer,
+                  uint32_t requestedWidth, uint32_t requestedHeight);
 
 } // namespace bootloader
 } // namespace brook

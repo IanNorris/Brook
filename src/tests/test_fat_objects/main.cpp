@@ -12,6 +12,7 @@
 #include "retained_path_walk.h"
 #include "../../kernel/src/fatfs_vfs.cpp"
 #include "fatfs_object.h"
+#include "dell_receiver_scope.h"
 #include "fat_image_device.h"
 #include "guard_fat_profile.h"
 #include "diskio.h"
@@ -161,6 +162,39 @@ int main(int argc,char** argv){
     VfsObject *root=nullptr,*held=nullptr,*file=nullptr,*empty=nullptr,*after=nullptr;
     assert(!FatRootObject(mount,0,&root));Vnode* legacyRoot=FatFsOpen(mount,0,"/",VFS_O_READ);
     assert(legacyRoot && legacyRoot->backendObject==root);closeNode(legacyRoot);
+    {
+        // Reproduce the signed initrd's uppercase short directory and the
+        // two independent prelaunch failures against production FatFs.
+        assert(!FatFsMkdir(mount,0,"/BOOT",0755));
+        create("/BOOT/HWDELLUP.ELF","fixed receiver");
+        VfsObject *boot=nullptr, *helper=nullptr;
+        assert(!FatObjectChild(root,"boot",&boot));
+        assert(!FatObjectChild(boot,"HWDELLUP.ELF",&helper));
+        char resolved[64]{};
+        assert(!boot->ops->directory_path(boot,resolved,sizeof(resolved)));
+        assert(!std::strcmp(resolved,"/BOOT"));
+        std::strcat(resolved,"/HWDELLUP.ELF");
+        const auto target = DellReceiverTargetFor(DellReceiverOperation::Update);
+        assert(std::strcmp(resolved,target.path) && DellReceiverPathMatches(target,resolved));
+        int error=0;
+        Vnode* executable=helper->ops->open(helper,VFS_O_EXEC,&error);
+        assert(executable && !error && executable->backendObject==helper);
+        VnodeStat entry{};
+        assert(!executable->ops->stat(executable,&entry));
+        assert(!DellReceiverMetadataValid(entry.uid,entry.gid,entry.mode,entry.size));
+        entry={};
+        assert(!executable->backendObject->ops->stat(executable->backendObject,&entry));
+        assert(DellReceiverMetadataValid(entry.uid,entry.gid,entry.mode,entry.size));
+        char snapshot[sizeof("fixed receiver")]{};
+        uint64_t offset=0;
+        assert(executable->ops->read(executable,snapshot,sizeof(snapshot),&offset)==int(entry.size));
+        assert(!std::strcmp(snapshot,"fixed receiver"));
+        closeNode(executable);
+        VfsObjectRelease(helper);
+        VfsObjectRelease(boot);
+        assert(!FatFsUnlink(mount,0,"/BOOT/HWDELLUP.ELF"));
+        assert(!FatFsUnlink(mount,0,"/BOOT"));
+    }
     assert(!FatObjectChild(root,"dir",&held));
     assert(!FatObjectChild(held,"meaningfully-long-name.txt",&file));assert(!FatObjectChild(held,"empty",&empty));
     assert(file->identity!=empty->identity);

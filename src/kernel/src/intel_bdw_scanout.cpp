@@ -58,6 +58,8 @@ struct DiagnosticLease {
 };
 #if defined(BROOK_SSD_AUTO_RECOVERY)
 uint32_t scratchMappingReady=0;
+#endif
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)
 uint32_t firstReleased=0;
 // Read from the boot filesystem before the scheduler starts. Device identity,
 // D0 and recovery admission are still checked at the existing call sites.
@@ -105,7 +107,7 @@ bool LiveGpuMatches(const PciBootEntry& e){const auto& d=e.device;
 }
 }
 bool BdwObserveDisplayLive(BdwDisplaySnapshot& out) {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     if(!PanicRecoveryResetArmed() || !observation.inventory || !observation.planned)return false;
     for(unsigned i=0;i<3;++i)if(!PageAdmitted(0xf6070000ull+i*4096))return false;
     for(uint32_t i=0;i<PciBootInventoryCount();++i) {
@@ -1124,7 +1126,7 @@ bool BdwTestRenderGtInit(BdwForcewakeAdapterResult& out,BdwRenderGtInitResult& i
 }
 static bool BdwTestRenderRunImpl(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render,bool rebased,bool repeat=false) {
     out={};render={};
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     DiagnosticLease lease;if(!lease.held)return false;
     static uint32_t attempted[3]{};auto* gate=&attempted[repeat?2:rebased?1:0];
     render.preflightStage=1;if(__atomic_load_n(gate,__ATOMIC_ACQUIRE))return false;
@@ -1159,8 +1161,14 @@ static bool BdwTestRenderRunImpl(BdwForcewakeAdapterResult& out,BdwRenderRunResu
         PciBootEntry entry{};if(!PciBootInventoryRead(i,&entry))return false;
         const auto& d=entry.device;if(d.bus!=0 || d.dev!=2 || d.fn!=0)continue;
         BdwGgttReservation reservation{};
-        if(!LiveGpuMatches(entry) || !PowerD0(d) || !(PciConfigRead16(d.bus,d.dev,d.fn,4)&4) ||
-           (!rebased && (!BdwRetainedRenderReservation(reservation) || reservation.first!=65544 || reservation.count!=29)))return false;
+        const bool live=LiveGpuMatches(entry),d0=live && PowerD0(d);
+        const bool busMaster=d0 && (PciConfigRead16(d.bus,d.dev,d.fn,4)&4);
+        const bool reserved=rebased || (busMaster && BdwRetainedRenderReservation(reservation));
+        if(!busMaster || !reserved || (!rebased && (reservation.first!=65544 || reservation.count!=29))){
+            KPrintf("gpu-rcs: render preflight stage 10 refused live=%u d0=%u bus_master=%u reserved=%u first=%u count=%u (want 65544/29)\n",
+                unsigned(live),unsigned(d0),unsigned(busMaster),unsigned(reserved),reservation.first,reservation.count);
+            return false;
+        }
         if(!repeat){uint32_t expected=0;if(!__atomic_compare_exchange_n(gate,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;}
         render.admitted=true;
         render.preflightStage=11;
@@ -1228,7 +1236,7 @@ static bool BdwTestRenderRunImpl(BdwForcewakeAdapterResult& out,BdwRenderRunResu
 bool BdwTestRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render){return BdwTestRenderRunImpl(out,render,false);}
 bool BdwTestRenderRepeat(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render){return BdwTestRenderRunImpl(out,render,false,true);}
 bool BdwTestRebasedRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render){return BdwTestRenderRunImpl(out,render,true);}
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 static void CaptureWorkerObjects(const BdwExecSnapshot* snapshot){
     static BdwGpuCapture capture{};BdwExecSnapshotCapture(snapshot,capture);
     if(capture.requested)PanicSetGpuCapture(capture);
@@ -1553,8 +1561,35 @@ bool BdwRenderExperimentEnabled(){
 #endif
 static BdwNodeCache g_intelNodeCache{};
 BdwNodeCache& BdwIntelNodeCache(){return g_intelNodeCache;}
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+bool BdwArmCheckedGenericDesktop() {
+    // The validated RCS image/tables sit at GGTT 65544/29 (render preflight,
+    // worker and critical path all check it), which holds only when the
+    // 8-entry BCS slot was retained first at 65536.
+    const bool ready = observation.inventory && observation.planned && observation.retainBuilt &&
+        observation.renderRetainBuilt &&
+        observation.patRequested && runtimeBootOptions.intelNode && runtimeBootOptions.autoBootstrap &&
+        runtimeBootOptions.renderExperiment && runtimeBootOptions.execStore && runtimeBootOptions.contextWorker;
+    const bool armed = ready && PanicRecoveryResetArm();
+    if (!armed)
+        KPrintf("generic-startup: Broadwell reset route refused: inventory=%u planned=%u bcs_retained=%u rcs_retained=%u pat=%u "
+             "intel_node=%u auto_bootstrap=%u render=%u exec_store=%u context_worker=%u reset_arm=%u\n",
+             unsigned(observation.inventory), unsigned(observation.planned), unsigned(observation.retainBuilt),
+             unsigned(observation.renderRetainBuilt),
+             unsigned(observation.patRequested), unsigned(runtimeBootOptions.intelNode),
+             unsigned(runtimeBootOptions.autoBootstrap), unsigned(runtimeBootOptions.renderExperiment),
+             unsigned(runtimeBootOptions.execStore), unsigned(runtimeBootOptions.contextWorker), unsigned(armed));
+    return armed;
+}
+#endif
+static bool g_intelBootstrapFailed=false;
+void BdwMarkAutoBootstrapFailed(){__atomic_store_n(&g_intelBootstrapFailed,true,__ATOMIC_RELEASE);}
 bool BdwIntelUserNodeEnabled(){
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
+    // After a definite first-use bootstrap failure the i915 uAPI cannot become
+    // ready this boot. Hide the node so new clients take the no-GPU path that
+    // confirmed B uses instead of a node whose GETPARAM/QUERY fail.
+    if(__atomic_load_n(&g_intelBootstrapFailed,__ATOMIC_ACQUIRE))return false;
     if(!PanicRecoveryResetArmed() || !observation.inventory || !observation.planned || !runtimeBootOptions.intelNode)return false;
     return BdwNodeCachedCheck(g_intelNodeCache,ApicTickCount(),[]{
         for(uint32_t i=0;i<PciBootInventoryCount();++i){PciBootEntry entry{};if(!PciBootInventoryRead(i,&entry))return false;
@@ -1565,7 +1600,7 @@ bool BdwIntelUserNodeEnabled(){
 #endif
 }
 bool BdwAutomaticRenderRequested(){
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
     return BdwIntelUserNodeEnabled() && runtimeBootOptions.autoBootstrap &&
         runtimeBootOptions.renderExperiment;
 #else
@@ -1893,7 +1928,7 @@ BdwScanoutStatus BdwExecuteBcsScanout(BdwGpuBuffer* source,uint64_t token,const 
 void BdwGopObserveConfigure(const BootProtocol* boot) {
     if(probeAttempted)return;
     observation={};
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     runtimeBootOptions={};
 #endif
     if(!boot)return;
@@ -1910,7 +1945,7 @@ void BdwGopObserveConfigure(const BootProtocol* boot) {
         const auto& f=boot->framebuffer;
         observation.planned=BdwPlanGopPtes(bar0,16ull<<20,bar2,256ull<<20,e.bdwGraphics.apertureControl,
             e.bdwGraphics.graphicsControl,f.physicalBase,f.width,f.height,f.stride,observation.plan);
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
         runtimeBootOptions={
             OptedIn("/etc/dell-gpu-exec-store-test"),
             OptedIn("/etc/dell-gpu-rcs-context-test"),
@@ -1969,6 +2004,11 @@ void BdwGopObserveConfigure(const BootProtocol* boot) {
             if(staging){observation.renderPrepareBuilt=BdwPreparePrivateRenderImages(*staging);kfree(staging);}
             SerialPrintf("gpu-rcs: private preparation %s; no hardware submission\n",observation.renderPrepareBuilt?"ok":"failed");
         }
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+        // First-use render bootstrap samples hardware after the checked store
+        // has armed the reset route. Early boot only reserves its private pages.
+        return;
+#endif
         if(!observation.probeRequested && !observation.ackRequested && !observation.wakeRequested)return;
         observation.powerD0=LiveGpuMatches(e) && PowerD0(d);
         if(observation.probeRequested)observation.pagesAdmitted=PageAdmitted(observation.plan.firstAddress&~4095ull) &&

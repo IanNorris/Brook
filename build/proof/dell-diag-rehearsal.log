@@ -1,0 +1,105 @@
+# Dell diagnostic d2ea6990 KVM rehearsal (disposable key), 2026-12-10T18:53:16+00:00
+Disposable key: generated with openssl genpkey ed25519 into a private scratch dir (not kept, never committed). Public 4f62a58293d9481d3051035e57ba256e5af7f14e38059c67154f406ed3dba5cc.
+Fixture EFI (build-efi.sh from the frozen production source): control_reproduces_production 3e472c443b13fb6c3f4b63c72b33b9ffd696e94664964f6facd98afdd6bf1022 b9233789ec2667cce48ba06ff9bb19b00fd24cac6fdcebb4673a961fd4c07e0c  /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/dell-diag-rehearsal/efi/BROOKGEN-fixture-9dec.efi 
+Base disk: reflink copy of dell-smoke/unified-9dec/kvm/dell-prod-kvm-install-fix-2/installed.raw (13c8efe2-equivalent fixture install, kernel 775a8cd6, root XHCI.MOD e8995c9c). Re-keyed with build/proof/kit/rehearsal-rekey.py: payload bytes unchanged; the capsule signature, the A/B/RECOVERY PAIR.SIG and BOOTX64.EFI were replaced. INSTALL.INV d977ac48... (fixture inventory).
+Kit: dell-diag-kit.py messages/pairs/finalize with openssl pkeyutl -sign -rawin. Capsule messages are byte-identical to the production kit. Media:
+{
+  "arms": {
+    "normal": {
+      "files": {
+        "INITRD.IMG": "b768fe836583a80f4c39b4694dcdc712c022e5e4098be2c61a935d6b82392dde",
+        "KERNEL.ELF": "2eff9ebffb3c18c4e23ec92ca24e1a4198c70d88cd8404fb8ad983547797eeae",
+        "PAIR.SIG": "286a8ed8509e912ab0ce354c5a6592f36651d767ad911604d734f66e2188fc0f"
+      },
+      "profile": "dell-diagnostic",
+      "raw_initrd_sha256": "9d56885d454490cddb16a6eaf3ae4214d5b41e95628619e12e375d9ea7493d72"
+    },
+    "skip": {
+      "files": {
+        "INITRD.IMG": "63e41da7aae874c6e07c3ff009a99f09862ca364684835a1ded128b3c05fd77f",
+        "KERNEL.ELF": "2eff9ebffb3c18c4e23ec92ca24e1a4198c70d88cd8404fb8ad983547797eeae",
+        "PAIR.SIG": "deb4145a4923c6fc137ab67373336d2e797e0d1800cfdea7b63a8f0e5871eca1"
+      },
+      "profile": "dell-xhci-skip",
+      "raw_initrd_sha256": "efb6b55233750e8022ee79f437078d256140208a1e97bd088518ad427ecae1a5"
+    }
+  },
+  "format": "brook-dell-diag-media-v1",
+  "inventory_sha256": "d977ac48492d5c5afb4f6260989d11398c1918dc3c8deca92903cfeca7afb1f9",
+  "kernel_sha256": "2eff9ebffb3c18c4e23ec92ca24e1a4198c70d88cd8404fb8ad983547797eeae",
+  "public_key_sha256": "4f62a58293d9481d3051035e57ba256e5af7f14e38059c67154f406ed3dba5cc"
+}
+Staging: rehearsal-stage.sh (back up, write SLOTS/B, BROOK.CFG + trial=B trial-id=1001 + [operators], read back, verify-slot).
+
+== boot-normal-1 ({"timestamp": {"seconds": 1796928521, "microseconds": 584933}, "event": "SHUTDOWN", "data": {"guest": true, "reason": "guest-shutdown"}})
+Brook signed slot A: verified
+Brook signed slot B: verified
+Trial attempt recorded and verified; booting trial slot once.
+BRIDGE_V3_LOCAL build=d2ea69905 boot_id=05ce1abfbc464deb53815ce4b2943ad9 operators=1 ready=1
+BRIDGE_V3_LOCAL policy_sha256=14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9
+BRIDGE_V3_LOCAL initrd_sha256=9d56885d454490cddb16a6eaf3ae4214d5b41e95628619e12e375d9ea7493d72
+DEBUG_TCP: listening on port 1234
+[30806] generic-startup: loading full xHCI from the verified diagnostic INITRD
+module: loading '/drivers/XHCIDIAG.MOD' (744152 bytes)
+xhci: c0 firmware handoff complete legacy=0x0
+xhci: USB mouse registered as input device
+lastlog lastlog0.bin: == Dell input diagnostics boot_id=05ce1abfbc464deb53815ce4b2943ad9 initrd_sha256=9d56885d454490cddb16a6eaf3ae4214d5b41e95628619e12e375d9ea7493d72 xhci_skip=0 ==
+PS2_AUX path=module stage=irq-ready status=0x1c cfg_before=0x47 cfg_written=0x47 reset=0 reset_first=0xfa bat=0xaa reset_id=0x0 f4_reply=0xfa cfg_after=0x47 parser=relative-or-vmport width=4 id=4 wheel_ack=0xfa wheel_id=0x3 explorer_ack=0xfa explorer_id=0x4 registered=1
+PS2_AUX synaptics=not a Synaptics pad requested=0x0 mode=0x0 identify=0x64 caps=missing ext09=missing ext0c=missing modes=missing max=missing min=missing
+PS2_AUX path=direct stage=not-run
+PS2_AUX counts irq12=0 empty=0 bytes=0 aux_status_clear=0 packets=0 sync_rejects=0 overflow=0 queued=0 queue_full=0 seat_delivered=0
+DELL_XHCI bdf=0x0:0x2.0 handoff=normal legacy=0x0 sem=0xffffffff ctl=0xffffffff driving=1
+lastlog lastlog1.bin: == Dell input diagnostics boot_id=05ce1abfbc464deb53815ce4b2943ad9 initrd_sha256=9d56885d454490cddb16a6eaf3ae4214d5b41e95628619e12e375d9ea7493d72 xhci_skip=0 ==
+PS2_AUX path=module stage=irq-ready status=0x1c cfg_before=0x47 cfg_written=0x47 reset=0 reset_first=0xfa bat=0xaa reset_id=0x0 f4_reply=0xfa cfg_after=0x47 parser=relative-or-vmport width=4 id=4 wheel_ack=0xfa wheel_id=0x3 explorer_ack=0xfa explorer_id=0x4 registered=1
+PS2_AUX synaptics=not a Synaptics pad requested=0x0 mode=0x0 identify=0x64 caps=missing ext09=missing ext0c=missing modes=missing max=missing min=missing
+PS2_AUX path=direct stage=not-run
+PS2_AUX counts irq12=0 empty=0 bytes=0 aux_status_clear=0 packets=0 sync_rejects=0 overflow=0 queued=0 queue_full=0 seat_delivered=0
+DELL_XHCI bdf=0x0:0x2.0 handoff=normal legacy=0x0 sem=0xffffffff ctl=0xffffffff driving=1
+
+== boot-normal-2 ({"timestamp": {"seconds": 1796928597, "microseconds": 306239}, "event": "SHUTDOWN", "data": {"guest": true, "reason": "guest-shutdown"}})
+Brook signed slot A: verified
+Trial skipped: this trial-id was already used.
+BRIDGE_V3_LOCAL build=e9e9844c1 boot_id=84283fd1fe2add5f388697188791c8ed operators=1 ready=1
+BRIDGE_V3_LOCAL policy_sha256=14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9
+BRIDGE_V3_LOCAL initrd_sha256=91d5b368a73063410fadae33bf33e7928c9e85aef55c932506ecec9048d44e8c
+DEBUG_TCP: listening on port 1234
+[28730] generic-startup: loading full xHCI from checked /nix
+module: loading '/nix/boot/drivers/XHCI.MOD' (736720 bytes)
+xhci: c0 firmware handoff complete legacy=0x0
+xhci: USB mouse registered as input device
+lastlog lastlog0.bin: no Dell input section
+lastlog lastlog1.bin: == Dell input diagnostics boot_id=05ce1abfbc464deb53815ce4b2943ad9 initrd_sha256=9d56885d454490cddb16a6eaf3ae4214d5b41e95628619e12e375d9ea7493d72 xhci_skip=0 ==
+PS2_AUX path=module stage=irq-ready status=0x1c cfg_before=0x47 cfg_written=0x47 reset=0 reset_first=0xfa bat=0xaa reset_id=0x0 f4_reply=0xfa cfg_after=0x47 parser=relative-or-vmport width=4 id=4 wheel_ack=0xfa wheel_id=0x3 explorer_ack=0xfa explorer_id=0x4 registered=1
+PS2_AUX synaptics=not a Synaptics pad requested=0x0 mode=0x0 identify=0x64 caps=missing ext09=missing ext0c=missing modes=missing max=missing min=missing
+PS2_AUX path=direct stage=not-run
+PS2_AUX counts irq12=0 empty=0 bytes=0 aux_status_clear=0 packets=0 sync_rejects=0 overflow=0 queued=0 queue_full=0 seat_delivered=0
+DELL_XHCI bdf=0x0:0x2.0 handoff=normal legacy=0x0 sem=0xffffffff ctl=0xffffffff driving=1
+
+== boot-skip-1 ({"timestamp": {"seconds": 1796928674, "microseconds": 331958}, "event": "SHUTDOWN", "data": {"guest": true, "reason": "guest-shutdown"}})
+Brook signed slot A: verified
+Brook signed slot B: verified
+Trial attempt recorded and verified; booting trial slot once.
+BRIDGE_V3_LOCAL build=d2ea69905 boot_id=b5fe4e07280359e36d5d633f8d3a73ae operators=1 ready=1
+BRIDGE_V3_LOCAL policy_sha256=14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9
+BRIDGE_V3_LOCAL initrd_sha256=efb6b55233750e8022ee79f437078d256140208a1e97bd088518ad427ecae1a5
+[30763] generic-startup: loading full xHCI from the verified diagnostic INITRD
+module: loading '/drivers/XHCIDIAG.MOD' (744152 bytes)
+xhci: c0 diagnostic handoff=skip(no legacy cap) legacy=0x0 sem=0xffffffff ctl=0xffffffff
+DEBUG_TCP: listening on port 1234
+xhci: USB mouse registered as input device
+lastlog lastlog0.bin: == Dell input diagnostics boot_id=b5fe4e07280359e36d5d633f8d3a73ae initrd_sha256=efb6b55233750e8022ee79f437078d256140208a1e97bd088518ad427ecae1a5 xhci_skip=1 ==
+PS2_AUX path=module stage=irq-ready status=0x1c cfg_before=0x47 cfg_written=0x47 reset=0 reset_first=0xfa bat=0xaa reset_id=0x0 f4_reply=0xfa cfg_after=0x47 parser=relative-or-vmport width=4 id=4 wheel_ack=0xfa wheel_id=0x3 explorer_ack=0xfa explorer_id=0x4 registered=1
+PS2_AUX synaptics=not a Synaptics pad requested=0x0 mode=0x0 identify=0x64 caps=missing ext09=missing ext0c=missing modes=missing max=missing min=missing
+PS2_AUX path=direct stage=not-run
+PS2_AUX counts irq12=0 empty=0 bytes=0 aux_status_clear=0 packets=0 sync_rejects=0 overflow=0 queued=0 queue_full=0 seat_delivered=0
+DELL_XHCI bdf=0x0:0x2.0 handoff=skip-no-cap legacy=0x0 sem=0xffffffff ctl=0xffffffff driving=1
+lastlog lastlog1.bin: == Dell input diagnostics boot_id=b5fe4e07280359e36d5d633f8d3a73ae initrd_sha256=efb6b55233750e8022ee79f437078d256140208a1e97bd088518ad427ecae1a5 xhci_skip=1 ==
+PS2_AUX path=module stage=irq-ready status=0x1c cfg_before=0x47 cfg_written=0x47 reset=0 reset_first=0xfa bat=0xaa reset_id=0x0 f4_reply=0xfa cfg_after=0x47 parser=relative-or-vmport width=4 id=4 wheel_ack=0xfa wheel_id=0x3 explorer_ack=0xfa explorer_id=0x4 registered=1
+PS2_AUX synaptics=not a Synaptics pad requested=0x0 mode=0x0 identify=0x64 caps=missing ext09=missing ext0c=missing modes=missing max=missing min=missing
+PS2_AUX path=direct stage=not-run
+PS2_AUX counts irq12=0 empty=0 bytes=0 aux_status_clear=0 packets=0 sync_rejects=0 overflow=0 queued=0 queue_full=0 seat_delivered=0
+DELL_XHCI bdf=0x0:0x2.0 handoff=skip-no-cap legacy=0x0 sem=0xffffffff ctl=0xffffffff driving=1
+
+A root module after the trial: e8995c9c6c61116941075fb6e424d20dfe5d2c78aee2ccbb8ab37a7ce3e01aef (e8995c9c expected), 736720 bytes as loaded in boot-normal-2.
+Filesystems after the rehearsal: e2fsck -fn clean and fsck.fat -n clean on both disks.
+Negative: production public key rejects the disposable capsule signatures (BadSignatureError); verify-slot refuses the normal slot files when checked as the skip arm.

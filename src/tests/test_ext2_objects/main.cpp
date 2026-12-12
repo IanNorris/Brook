@@ -20,7 +20,57 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "retained_path_walk.h"
+#include "device_storage_policy.h"
+
+#if defined(BROOK_GENERIC_INSTALL)
+namespace brook {
+static Device* retireDevice = nullptr;
+static uint64_t retirePublication = 0;
+static unsigned completedRetirements = 0;
+static bool retainAdmission = true;
+static const void* protectedBacking = nullptr;
+static bool finalOwner = false, failActivation = false;
+bool DeviceFinalSyncOwner() { return finalOwner; }
+static unsigned protectedWrites = 0, protectedFinishes = 0;
+int DeviceActivateCheckedGenericBacking(Device* device, const void* backing, uint8_t*, uint32_t bytes) {
+    assert(device == retireDevice && completedRetirements == 1 && backing && bytes >= 4096);
+    if (failActivation) return -5;
+    protectedBacking = backing;
+    return 0;
+}
+bool DeviceCheckedGenericBackingWritable(Device* device, const void* backing) {
+    return device == retireDevice && backing == protectedBacking && !protectedFinishes;
+}
+int DeviceWriteCheckedGenericBacking(Device* device, const void* backing, uint64_t at, const void* input,
+                                    uint64_t bytes) {
+    if (!DeviceCheckedGenericBackingWritable(device, backing)) return -30;
+    ++protectedWrites;
+    return DeviceWrite(device, at, input, bytes);
+}
+int DeviceFlushCheckedGenericBacking(Device* device, const void* backing) {
+    return DeviceCheckedGenericBackingWritable(device, backing) ? DeviceFlush(device) : -30;
+}
+int DeviceFinishCheckedGenericBacking(const void* backing) {
+    if (backing != protectedBacking || !finalOwner) return -30;
+    ++protectedFinishes;
+    return 0;
+}
+int FileObjectWritebackAll(bool (*)(const Vnode*, const void*), const void*) { return 0; }
+int FileObjectWriteback(FileObject*, Vnode*, uint64_t, uint64_t) { return 0; }
+
+bool DeviceMayRetireCheckedGenericProfile(Device* device, uint64_t publication) {
+    return device == retireDevice && publication == retirePublication;
+}
+bool DeviceFinishCheckedGenericProfileRetirement(const GenericDataProfileRetirement& retired) {
+    assert(DeviceMayRetireCheckedGenericProfile(retired.Data(), retired.Publication()));
+    ++completedRetirements;
+    return retainAdmission;
+}
+}
+#endif
 #include "vfs_path.h"
 #include "fs_context.h"
 #include "mount_namespace.h"
@@ -67,7 +117,9 @@ std::atomic<unsigned> indirectReaders{0};
 std::atomic<bool> indirectGate{false};
 bool indirectCheckSingle=false;
 bool indirectFailRead=false;
+unsigned diskWriteCalls=0;
 int writeDisk(brook::Device* device,uint64_t offset,const void* in,uint64_t bytes){
+    ++diskWriteCalls;
     if(offset==failWriteOffset){failWriteOffset=nextFailWriteOffset;nextFailWriteOffset=~uint64_t{0};writeFailureInjected=true;++injectedWriteFailures;return -5;}
     auto& storage=device->priv?*static_cast<std::vector<unsigned char>*>(device->priv):disk;
     if(offset>storage.size() || bytes>storage.size()-offset)return -5;
@@ -982,12 +1034,14 @@ int main(int argc,char** argv){
     auto allocateBlock = [](Ext2Mount* mount) {
         KRwLockWriteLock(&g_ext2Lock);
         const uint32_t block = Ext2AllocBlock(mount);
+        if (block) (void)Ext2FinishMutation(mount, 0);
         KRwLockWriteUnlock(&g_ext2Lock);
         return block;
     };
     auto freeBlock = [](Ext2Mount* mount, uint32_t block) {
         KRwLockWriteLock(&g_ext2Lock);
         const bool freed = Ext2FreeBlock(mount, block);
+        if (freed) (void)Ext2FinishMutation(mount, 0);
         KRwLockWriteUnlock(&g_ext2Lock);
         return freed;
     };
@@ -1013,9 +1067,11 @@ int main(int argc,char** argv){
     assert(Ext2FsSync(m)==-5); // report the earlier failed flush once
     // If the worker cannot start, successful writes flush synchronously.
     g_ext2SynchronousFallback=true;periodicFlushes=flushCalls;
-    assert(periodicIo.Write(4096,stableBytes,sizeof(stableBytes)) && !m->backingDirty);
+    assert(periodicIo.Write(4096,stableBytes,sizeof(stableBytes)));
+    assert(!Ext2FinishMutation(m,0) && !m->backingDirty);
     assert(flushCalls==periodicFlushes+1);
-    failFlush=true;assert(!periodicIo.Write(4096,stableBytes,sizeof(stableBytes)) && m->backingDirty);
+    failFlush=true;assert(periodicIo.Write(4096,stableBytes,sizeof(stableBytes)));
+    assert(Ext2FinishMutation(m,0)==-5 && m->backingDirty);
     assert(m->deferredSyncError==-5);failFlush=false;g_ext2SynchronousFallback=false;
     assert(Ext2FsSync(m)==-5 && !m->backingDirty);
     m->syncProbe.errors=0;
@@ -1038,9 +1094,15 @@ int main(int argc,char** argv){
     auto retainedBlock=allocateBlock(m);assert(retainedBlock);
     assert(m->pendingMetaOps==1 && m->bgdtDirty && m->deferredSyncError==-5);
     assert(m->syncProbe.errors==1);
+    const unsigned submittedWrites=diskWriteCalls;
+    assert(Ext2PrepareMutation(m)==-5);
+    assert(!Ext2DevWrite(m,4096,stableBytes,sizeof(stableBytes)));
+    assert(Ext2FsSync(m)==-5 && m->bgdtDirty);
+    assert(diskWriteCalls==submittedWrites);
     failFlush=false;
     assert(Ext2FsSync(m)==-5); // sticky automatic error is reported once
     assert(!m->pendingMetaOps && !m->bgdtDirty);
+    assert(!Ext2PrepareMutation(m) && diskWriteCalls==submittedWrites);
     assert(freeBlock(m,retainedBlock));assert(!Ext2FsSync(m));
     m->syncProbe.autoOps=4096;
     retainedBlock=allocateBlock(m);assert(retainedBlock && m->pendingMetaOps);
@@ -1686,6 +1748,126 @@ int main(int argc,char** argv){
         VfsPathRelease(a);VfsPathRelease(b);VfsClose(fifo);VfsClose(again);VfsDrainMountCleanup();
     }
     Vnode* exact=VfsOpenAt(fsRoot,cwd,"value",VFS_O_READ,0,0,&error);assert(exact&&!error);
+#if defined(BROOK_GENERIC_INSTALL)
+    {
+        constexpr uint8_t probeDrive = 15;
+        assert(!VfsMkdirAt(fsRoot,fsRoot,"nix",0755,0));
+        assert(!VfsMkdirAt(fsRoot,fsRoot,"nix-alias",0755,0));
+        assert(!VfsMkdir("/home",0755) && !VfsMkdir("/home/brook",0700));
+        assert(!VfsChownAt(fsRoot,fsRoot,"/home/brook",1000,1000));
+        assert(!Ext2FsSync(g_ext2Mounts[0]));
+        auto dataBytes = disk;
+        Device dataDevice{&diskOps,"fixture-installed-data",DeviceType::Block,&dataBytes};
+        assert(Ext2BindDevice(probeDrive,&dataDevice));
+        retireDevice = &dataDevice;
+        uint64_t publication = 0;
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication;
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,publication)==GenericProfileRetire::Retained);
+        assert(VfsUnmount("/nix"));
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication + 1;
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,retirePublication)==GenericProfileRetire::Retained);
+        retirePublication = publication;
+        // Exercise the diagnostic's production VFS preflight. The companion
+        // image supplies a synthetic tmpfs namespace edge; ext2 is still the
+        // actual source backend, including on-disk objects and cache lifetime.
+        assert(VfsPublishCheckedGenericBacking(&dataDevice,probeDrive,publication)==GenericWritablePublish::RetainedReadOnly);
+        assert(VfsUnmount("/nix"));
+        auto ramBytes = disk;
+        Device ramDevice{&diskOps,"fixture-ram-data",DeviceType::Block,&ramBytes};
+        constexpr uint8_t ramDrive = 14;
+        assert(VfsRegisterFs("tmpfs",&g_ext2FsOps));
+        assert(Ext2BindDevice(ramDrive,&ramDevice));
+        assert(!VfsMkdir("/data",0755));
+        assert(VfsMountConfigured("/data","tmpfs",ramDrive,MountVolatileBacking));
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication;
+        auto* beforeStage = g_ext2Mounts[probeDrive];
+        const auto beforeStageFlushes = flushCalls;
+        const auto beforeStageDisk = dataBytes;
+        const auto beforeStageAllocations = allocations.size();
+        assert(VfsPublishCheckedGenericBacking(&dataDevice,probeDrive,publication+1)==GenericWritablePublish::RetainedReadOnly);
+        const pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            assert(VfsPublishCheckedGenericBacking(&dataDevice,probeDrive,publication)==GenericWritablePublish::Ready);
+            assert(g_ext2Mounts[probeDrive] == protectedBacking);
+            auto* a = VfsOpen("/nix/home/brook",VFS_O_METADATA);
+            auto* b = VfsOpen("/data/home",VFS_O_METADATA);
+            VfsPath aPath{}, bPath{};
+            assert(a && b && !VfsMountReadOnly(a) && !VfsMountReadOnly(b));
+            assert(!VfsPathFromVnode(a,&aPath) && !VfsPathFromVnode(b,&bPath) && VfsPathSameObject(aPath,bPath));
+            auto* ns = VfsMountNamespaceInitial();
+            assert(VfsMountNamespaceDetach(ns,bPath)==-16);
+            VfsMountNamespaceRelease(ns);
+            VfsPathRelease(aPath);
+            VfsPathRelease(bPath);
+            VfsClose(a);
+            VfsClose(b);
+            assert(!VfsUnmount("/nix"));
+            assert(!VfsMkdir("/data/home/persisted",0700));
+            auto* persisted = VfsOpen("/nix/home/brook/persisted",VFS_O_METADATA);
+            assert(persisted);
+            VfsClose(persisted);
+            assert(protectedWrites && VfsFinishCheckedGenericBacking()==-30);
+            finalOwner = true;
+            assert(VfsFinishCheckedGenericBacking()==-30);
+            failFlush = true;
+            assert(VfsSyncForShutdown()==-5 && VfsFinishCheckedGenericBacking()==-30);
+            failFlush = false;
+            assert(VfsSyncForShutdown()==-5 && VfsFinishCheckedGenericBacking()==-30);
+            assert(!VfsSyncForShutdown() && !VfsFinishCheckedGenericBacking() && protectedFinishes==1);
+            std::ofstream image(std::string(argv[1])+".child-generic",std::ios::binary|std::ios::trunc);
+            image.write(reinterpret_cast<char*>(dataBytes.data()),dataBytes.size());
+            image.close();
+            assert(image);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+        const pid_t failed = fork();
+        assert(failed >= 0);
+        if (!failed) {
+            failActivation = true;
+            assert(VfsPublishCheckedGenericBacking(&dataDevice,probeDrive,publication)==GenericWritablePublish::RecoveryRequired);
+            assert(!protectedBacking && !protectedWrites && !g_ext2Mounts[probeDrive]);
+            auto* home = VfsOpen("/data/home",VFS_O_METADATA);
+            assert(home && !VfsOpen("/nix/home/brook",VFS_O_METADATA));
+            VfsClose(home);
+            _exit(0);
+        }
+        assert(waitpid(failed,&status,0)==failed && WIFEXITED(status) && WEXITSTATUS(status)==0);
+        assert(g_ext2Mounts[probeDrive]==beforeStage && flushCalls==beforeStageFlushes && dataBytes==beforeStageDisk);
+        assert(allocations.size()==beforeStageAllocations);
+        assert(VfsMountConfigured("/data/home","ext2",probeDrive,MountReadOnly|MountNoDev|MountNoSuid));
+        assert(VfsPublishCheckedGenericBacking(&dataDevice,probeDrive,publication)==GenericWritablePublish::RetainedReadOnly);
+        assert(VfsUnmount("/data/home"));
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive-1,publication)==GenericProfileRetire::Retained);
+        assert(VfsMountConfigured("/nix-alias","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev));
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,publication)==GenericProfileRetire::Retained);
+        assert(VfsUnmount("/nix-alias"));
+        VfsPath held{};
+        assert(!VfsPathResolve(fsRoot,fsRoot,"/nix",&held,false));
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,publication)==GenericProfileRetire::Retained);
+        VfsPathRelease(held);
+        assert(!completedRetirements && VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,publication)==GenericProfileRetire::Retired);
+        Ext2SyncProbe state{};
+        assert(completedRetirements==1 && !Ext2GetSyncProbe(probeDrive,state));
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,publication)==GenericProfileRetire::Retained);
+        assert(VfsMountConfiguredWithPublication("/nix","ext2",probeDrive,MountReadOnly|MountNoSuid|MountNoDev,&publication));
+        retirePublication = publication;
+        retainAdmission = false;
+        assert(VfsRetireCheckedGenericProfile(&dataDevice,probeDrive,publication)==GenericProfileRetire::AdmissionLost);
+        assert(completedRetirements==2 && !Ext2GetSyncProbe(probeDrive,state));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"nix",true));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"nix-alias",true));
+        assert(VfsUnmount("/data"));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"data",true));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"home/brook",true));
+        assert(!VfsRemoveAt(fsRoot,fsRoot,"home",true));
+    }
+#endif
     VfsPathRelease(value);VfsPathRelease(cwd);VfsPathRelease(fsRoot);assert(!VfsUnmount("/"));
     VfsClose(exact);assert(VfsUnmount("/"));assert(!g_ext2OpenInodes && allocations.empty() && frames.empty());
     for(unsigned i=1;i<4;++i){

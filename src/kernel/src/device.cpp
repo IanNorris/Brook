@@ -1,4 +1,11 @@
 #include "device.h"
+#include "device_storage_policy.h"
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+#include "ahci_readonly.h"
+#include "boot_timing_runtime.h"
+#include "boot_protocol/boot_protocol.h"
+#include "generic_storage_boot.h"
+#endif
 #include "serial.h"
 #include "spinlock.h"
 #include "write_admission.h"
@@ -7,6 +14,9 @@
 #include "process.h"
 #include "module.h"
 #include "storage_io_stats.h"
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
+#include "large_data_session.h"
+#endif
 namespace brook { __attribute__((weak)) Process* ProcessCurrent(); }
 
 namespace brook {
@@ -27,11 +37,24 @@ static bool PrivateBootWriteAllows(uintptr_t parent, uintptr_t caller, uint64_t 
     return caller && caller == reservation.owner && start >= reservation.start && start + length <= reservation.start + reservation.length;
 }
 
+// ---- Registry storage ----
+
+static constexpr uint32_t DEVICE_CANARY = 0xDE41CE42;
+static uint32_t g_deviceCanaryPre = DEVICE_CANARY;
+static Device* g_devices[DEVICE_MAX];
+static uint32_t g_deviceCount = 0;
+static uint32_t g_deviceCanaryPost = DEVICE_CANARY;
+static SpinLock g_deviceLock;
+
+#include "device_storage_policy.inc"
+
 DeviceWriteResult DeviceWriteWithAdmission(Device* dev, uint64_t offset, const void* data, uint64_t len)
 {
     using Admission = DeviceWriteAdmission;
     if (!dev || dev->type != DeviceType::Block || !dev->ops || !dev->ops->write)
         return {-19, Admission::NoDevice};
+    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(dev))
+        return GenericWrite(dev, nullptr, offset, data, len, {}, nullptr);
     const auto caller = WriteCaller();
     SpinLockAcquire(&g_writeLock);
     const auto identity = reinterpret_cast<uintptr_t>(dev);
@@ -56,6 +79,8 @@ int DeviceWrite(Device* dev, uint64_t offset, const void* data, uint64_t len)
 }
 int DeviceWriteLeased(Device* parent,Device* owner,uint64_t offset,const void* data,uint64_t len) {
     if(!parent || parent->type!=DeviceType::Block || !parent->ops || !parent->ops->write)return -19;
+    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(parent))
+        return owner ? GenericWrite(parent, owner, offset, data, len, {}, nullptr).count : -30;
     const auto caller=WriteCaller();
     SpinLockAcquire(&g_writeLock);
     const bool admitted=g_blockLeases.AllowOwner(reinterpret_cast<uintptr_t>(parent),reinterpret_cast<uintptr_t>(owner),offset,len) && g_writes.Enter(caller);
@@ -67,6 +92,8 @@ int DeviceWriteLeased(Device* parent,Device* owner,uint64_t offset,const void* d
 int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch) {
     if(!parent || parent->type!=DeviceType::Block || !parent->ops || !parent->ops->ioctl ||
        !batch.count || batch.count>UsbUnmapMaxRanges || !batch.ranges)return -22;
+    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(parent))
+        return GenericUnmapLeased(parent, owner, batch);
     const auto caller=WriteCaller();
     SpinLockAcquire(&g_writeLock);
     bool admitted=true;
@@ -95,19 +122,10 @@ bool DeviceFinalSyncOwner() {
     const bool result=g_writes.OwnedBy(caller);SpinLockRelease(&g_writeLock);return result;
 }
 
-// ---- Registry storage ----
-
-static constexpr uint32_t DEVICE_CANARY = 0xDE41CE42;
-static uint32_t g_deviceCanaryPre = DEVICE_CANARY;
-static Device* g_devices[DEVICE_MAX];
-static uint32_t g_deviceCount = 0;
-static uint32_t g_deviceCanaryPost = DEVICE_CANARY;
-static SpinLock g_deviceLock;
-
 bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range, bool finalSync) {
     const auto identity = reinterpret_cast<uintptr_t>(parent);
     const auto caller = WriteCaller();
-    if (!identity || !caller || !range.length || range.start > ~uint64_t{0} - range.length) return false;
+    if (DeviceGenericStorageEnabled() || !identity || !caller || !range.length || range.start > ~uint64_t{0} - range.length) return false;
     SpinLockAcquire(&g_deviceLock);
     bool registered = false;
     for (uint32_t i = 0; i < g_deviceCount && !registered; ++i) registered = g_devices[i] == parent;
@@ -221,12 +239,14 @@ static bool StrEq(const char* a, const char* b)
 int DeviceFlush(Device* dev)
 {
     if (!dev || dev->type != DeviceType::Block) return -19; // ENODEV
+    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(dev) &&
+        dev->ops != reinterpret_cast<const DeviceOps*>(&GenericBlockOps)) return -13;
     if (!dev->ops || !dev->ops->ioctl) return -95; // EOPNOTSUPP
     int result = dev->ops->ioctl(dev, DEVICE_IOCTL_FLUSH, nullptr);
     return result <= 0 ? result : -5; // never mistake an invalid result for success
 }
 
-bool DeviceRegister(Device* dev)
+static bool RegisterDevice(Device* dev, const DeviceGptAlias* alias)
 {
     if (!dev || !dev->name || !dev->ops)
     {
@@ -246,7 +266,10 @@ bool DeviceRegister(Device* dev)
         if (ops->block_count) callbacks[count++] = reinterpret_cast<uintptr_t>(ops->block_count);
         if (ops->block_size) callbacks[count++] = reinterpret_cast<uintptr_t>(ops->block_size);
     }
-    if (count && !ModuleRetainAddresses(callbacks, count)) return false;
+    if (count && !ModuleRetainAddresses(callbacks, count)) {
+        SerialPrintf("DeviceRegister: '%s' refused: callbacks are not owned by a live module\n", dev->name);
+        return false;
+    }
     SpinLockAcquire(&g_deviceLock);
 
     if (g_deviceCount >= DEVICE_MAX)
@@ -267,13 +290,30 @@ bool DeviceRegister(Device* dev)
         }
     }
 
+    const auto generic = RegisterGenericBinding(dev, alias);
+    const auto inflight = g_genericInflight;
+    if (generic != GenericRegistration::Bound && generic != GenericRegistration::Deferred) {
+        SpinLockRelease(&g_deviceLock);
+        SerialPrintf("DeviceRegister: '%s' refused by generic storage: %s\n",
+                     dev->name, GenericRegistrationReason(generic));
+        return false;
+    }
     g_devices[g_deviceCount++] = dev;
     UpdateDeviceChecksum();
     SpinLockRelease(&g_deviceLock);
 
     SerialPrintf("DEV: registered '%s' (type %u)\n",
                  dev->name, static_cast<unsigned>(dev->type));
+    if (generic == GenericRegistration::Deferred)
+        SerialPrintf("DeviceRegister: '%s' inventory change deferred until %u in-flight generic I/O drain\n",
+                     dev->name, static_cast<unsigned>(inflight));
     return true;
+}
+
+bool DeviceRegister(Device* dev) { return RegisterDevice(dev, nullptr); }
+
+bool DeviceRegisterGptAlias(Device* dev, const DeviceGptAlias& alias) {
+    return RegisterDevice(dev, &alias);
 }
 
 bool DeviceUnregister(Device* dev)
@@ -292,6 +332,10 @@ bool DeviceUnregister(Device* dev)
     {
         if (g_devices[i] == dev)
         {
+            if (!UnregisterGenericBinding(i)) {
+                SpinLockRelease(&g_deviceLock);
+                return false;
+            }
             // Shift remaining entries down.
             for (uint32_t j = i; j + 1 < g_deviceCount; ++j)
                 g_devices[j] = g_devices[j + 1];

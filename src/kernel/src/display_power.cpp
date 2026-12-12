@@ -31,6 +31,14 @@ void Write(void*,uint32_t offset,uint32_t value) {
 }
 BacklightIo io{nullptr,Read,Write};
 
+uint64_t ActivitySequence() {
+#if defined(BROOK_GENERIC_INSTALL)
+    return InputLatestLocalSequence();
+#else
+    return InputLatestSequence();
+#endif
+}
+
 bool DeviceRange(const BootProtocol* boot,uint64_t base) {
     if(!base || (base&4095) || base>~uint64_t{0}-4096)return false;
     for(uint32_t i=0;i<boot->memoryMapCount;++i){
@@ -78,15 +86,21 @@ void DisplayPowerConfigure(const BootProtocol* boot) {
     cpuPage=Map(base+0x48000);pchPage=Map(base+0xc8000);
     if(!cpuPage || !pchPage){backlight.reason="Backlight register mapping failed";return;}
     backlight.Probe(io);
-    policy.Reset(ApicTickCount(),InputLatestSequence());
-    // The default stays passive. A hardware payload can opt in after physical
-    // acceptance, independently of user apps and the writable-store admission.
+    policy.Reset(ApicTickCount(),ActivitySequence());
+#if defined(BROOK_GENERIC_INSTALL)
+    if(backlight.ready && BootHasTiming(boot) && !(boot->timing.flags & BootTimingRecovery) &&
+       !BootIsHeadless(boot)) policy.timeoutSeconds=BROOK_DISPLAY_IDLE_DEFAULT;
+#endif
+    // The existing explicit boot marker still overrides the platform default.
     if(backlight.ready)if(auto* file=VfsOpen("/etc/display-idle-seconds",VFS_O_STREAM)){
         char data[8]{};uint64_t offset=0;VnodeStat st{};uint32_t seconds=0;
         const bool valid=!VfsStat(file,&st) && !st.isDir && st.size && st.size<=6 &&
             VfsRead(file,data,st.size,&offset)==int(st.size) && DisplayIdleSecondsParse(data,st.size,seconds);
         VfsRelease(file);if(valid)policy.timeoutSeconds=seconds;
-        else SerialPuts("backlight: invalid display-idle-seconds; idle disabled\n");
+        else {
+            policy.timeoutSeconds=0;
+            SerialPuts("backlight: invalid display-idle-seconds; idle disabled\n");
+        }
     }
     SerialPrintf("backlight: %s available=%u idle_seconds=%u\n",backlight.reason,backlight.ready?1u:0u,policy.timeoutSeconds);
 }
@@ -99,14 +113,22 @@ DisplayPowerStatus DisplayPowerRead() {
 }
 bool DisplayPowerSetOn(bool on,uint32_t restoreSeconds) {
     SpinLockAcquire(&lock);
-    const bool result=controller.SetOn(io,on,restoreSeconds,ApicTickCount(),InputLatestSequence());
+    const bool result=controller.SetOn(io,on,restoreSeconds,ApicTickCount(),ActivitySequence());
     SpinLockRelease(&lock);return result;
 }
 bool DisplayPowerSetIdle(uint32_t seconds) {
     SpinLockAcquire(&lock);
-    const bool result=controller.SetIdle(io,seconds,ApicTickCount(),InputLatestSequence());
+    const bool result=controller.SetIdle(io,seconds,ApicTickCount(),ActivitySequence());
     SpinLockRelease(&lock);return result;
 }
+#if defined(BROOK_GENERIC_INSTALL)
+int32_t DisplayPowerGetIdle() {
+    SpinLockAcquire(&lock);
+    const int32_t seconds=backlight.ready?static_cast<int32_t>(policy.timeoutSeconds):-1;
+    SpinLockRelease(&lock);
+    return seconds;
+}
+#endif
 void DisplayPowerTick(uint64_t now,uint64_t inputSequence) {
     if(!backlight.ready)return;
     // Only the compositor thread ticks. The WM mutex is taken here, outside

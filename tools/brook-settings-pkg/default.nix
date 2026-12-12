@@ -4,12 +4,14 @@ pkgs.stdenv.mkDerivation {
   version = "0.1";
   src = ./.;
   nativeBuildInputs = [ pkgs.pkg-config ];
+  nativeCheckInputs = [ pkgs.xvfb-run ];
   buildInputs = [ pkgs.gtk3 ];
   postPatch = ''
     cp ${../../src/shared/brook_theme.h} brook_theme.h
     cp ${../../src/shared/brook_feature_control.h} brook_feature_control.h
     cp ${../../src/shared/brook_audio_control.h} brook_audio_control.h
     cp ${../../src/shared/brook_appearance.h} brook_appearance.h
+    cp ${../../src/shared/brook_display_idle.h} brook_display_idle.h
     cp ${../../src/shared/brook_user_experience.h} brook_user_experience.h
     cp ${../../src/shared/brook_experience_config.h} brook_experience_config.h
     cp ${../../src/shared/brook_rain_preferences.h} brook_rain_preferences.h

@@ -18,7 +18,7 @@ from bridge_operator_policy import validate_operator_policy
 from stage_clearwater_shell import CLEARWATER_EXECUTABLES, TERMINAL_SHORTCUT, TERMINAL_SHORTCUT_PATH
 from prepare_guard_check_pair import CHECKER_SHA, E2FSCK_SHA, REQUIRED, selector
 from prepare_hardware_kernel_pair import (INITRD_MAX, kernel_capacity, module_version, regular, desktop_startup, add_vulkan_desktop_start,
-                                          KERNEL_CONSOLE_SHORTCUT, KERNEL_CONSOLE_SHORTCUT_PATH)
+                                          DELL_PS2_MODULES, KERNEL_CONSOLE_SHORTCUT, KERNEL_CONSOLE_SHORTCUT_PATH)
 
 FILES=('ETC/ahci-write-target','ETC/ahci-boot-volume','ETC/ahci-data-volume',
        'BOOT/FATFSCK.ELF','BOOT/E2FSCK.ELF')
@@ -30,7 +30,7 @@ DERIVED={'BROOK_SSD_GUARD_TRANSACTION','BROOK_SSD_GUARD_REPAIR','BROOK_SSD_GUARD
 
 def sha(data):return hashlib.sha256(data).hexdigest()
 
-def verify(candidate, source, reference, build, expected_kernel, expected_source, expected_reference, abi, allow_gpu_capture_test=False, allow_gpu_submission_timing=False, allow_vulkan_desktop=False, expected_vulkan_supervisor=None, expected_vulkan_renderer=None, allow_vulkan_partial=False, allow_gpu_blocked_recovery_test=False, expected_gpu_provider=None, allow_gpu_source_trace=False, allow_dell_acpi_monitor=False, allow_ac_loss_poweroff=False, allow_dell_bcs_present=False, allow_vulkan_async_partial=False, allow_bdw_cache_probe=False, allow_bdw_rps_trial=False, allow_bdw_coherent_render=False, allow_irq_signal_probe=False, allow_hidden_kernel_console=False, allow_bdw_persistent_scanout_map=False, allow_bdw_scanout_flip=False, allow_bdw_zero_copy_scanout=False, allow_bdw_video_engine=False, expected_clearwater_supervisor=None, expected_clearwater_shell=None, expected_update_helpers=(), expected_bridge_policy=None, kernel_slot_mib=8):
+def verify(candidate, source, reference, build, expected_kernel, expected_source, expected_reference, abi, allow_gpu_capture_test=False, allow_gpu_submission_timing=False, allow_vulkan_desktop=False, expected_vulkan_supervisor=None, expected_vulkan_renderer=None, allow_vulkan_partial=False, allow_gpu_blocked_recovery_test=False, expected_gpu_provider=None, allow_gpu_source_trace=False, allow_dell_acpi_monitor=False, allow_ac_loss_poweroff=False, allow_dell_bcs_present=False, allow_vulkan_async_partial=False, allow_bdw_cache_probe=False, allow_bdw_rps_trial=False, allow_bdw_coherent_render=False, allow_irq_signal_probe=False, allow_hidden_kernel_console=False, allow_bdw_persistent_scanout_map=False, allow_bdw_scanout_flip=False, allow_bdw_zero_copy_scanout=False, allow_bdw_video_engine=False, expected_clearwater_supervisor=None, expected_clearwater_shell=None, expected_update_helpers=(), expected_bridge_policy=None, kernel_slot_mib=8, *, expect_dell_ps2=False):
     if bool(expected_clearwater_supervisor) != bool(expected_clearwater_shell):
         raise ValueError('Clearwater requires both executable hashes')
     if (allow_vulkan_partial or allow_vulkan_async_partial) and not allow_vulkan_desktop:
@@ -184,7 +184,11 @@ def verify(candidate, source, reference, build, expected_kernel, expected_source
                 raise ValueError('invalid module inventory')
             return names
         names=modules(live)
-        if {n.lower() for n in names}!={n.lower() for n in modules(base)}:raise ValueError('module inventory changed')
+        expected_modules = {name.lower() for name in modules(base)}
+        if expect_dell_ps2:
+            expected_modules.update(DELL_PS2_MODULES)
+        if {name.lower() for name in names} != expected_modules:
+            raise ValueError('module inventory changed')
         module_hashes={}
         for name in names:
             contents=regular(build/'drivers'/name.lower(),16*1024*1024)
@@ -205,6 +209,7 @@ def main():
     for name in ('candidate','source','reference','build'):p.add_argument('--'+name,type=Path,required=True)
     for name in ('expected-kernel','expected-source','expected-reference'):p.add_argument('--'+name,required=True)
     p.add_argument('--abi',type=int,required=True)
+    p.add_argument('--expect-dell-ps2', action='store_true', help='Verify the matched Dell PS/2 modules')
     p.add_argument('--allow-bdw-coherent-render',action='store_true',help='explicitly permit the coherent Broadwell render trial')
     p.add_argument('--allow-bdw-rps-trial',action='store_true',help='explicitly permit the bounded Broadwell clock trial')
     p.add_argument('--allow-bdw-persistent-scanout-map',action='store_true',help='explicitly permit the runtime-gated persistent GOP map')
@@ -236,6 +241,6 @@ def main():
     a=p.parse_args();print(json.dumps(verify(a.candidate,a.source,a.reference,a.build,a.expected_kernel,a.expected_source,a.expected_reference,a.abi,a.allow_gpu_capture_test,a.allow_gpu_submission_timing,a.allow_vulkan_desktop,a.expected_vulkan_supervisor,a.expected_vulkan_renderer,a.allow_vulkan_partial,a.allow_gpu_blocked_recovery_test,a.expected_gpu_provider,a.allow_gpu_source_trace,a.allow_dell_acpi_monitor,a.allow_ac_loss_poweroff,a.allow_dell_bcs_present,a.allow_vulkan_async_partial,a.allow_bdw_cache_probe,a.allow_bdw_rps_trial,a.allow_bdw_coherent_render,a.allow_irq_signal_probe,a.allow_hidden_kernel_console,a.allow_bdw_persistent_scanout_map,a.allow_bdw_scanout_flip,a.allow_bdw_zero_copy_scanout,a.allow_bdw_video_engine,
                                         a.expected_clearwater_supervisor, a.expected_clearwater_shell,
                                         a.expected_update_helper, a.expected_bridge_policy,
-                                        kernel_slot_mib=a.kernel_slot_mib),indent=2))
+                                        kernel_slot_mib=a.kernel_slot_mib, expect_dell_ps2=a.expect_dell_ps2),indent=2))
 
 if __name__=='__main__':main()

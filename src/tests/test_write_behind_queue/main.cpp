@@ -75,6 +75,7 @@ int main() {
     Fixture pressure;
     for(unsigned i=0;i<5;++i)assert(pressure.q.Write(pressure.disk,i*100,a.data(),8,i+1));
     assert(pressure.q.capacityDrains==1 && pressure.disk.calls==4 && pressure.q.count==1);
+    assert(!pressure.disk.flushes);
     assert(pressure.q.Drain(pressure.disk)==R::Ok);
     // Byte pressure and a large synchronous bypass retain older-write order.
     Fixture large;std::array<uint8_t,700> big{};big.fill(61);
@@ -97,14 +98,15 @@ int main() {
     failed.disk.failAll=false;failed.disk.failAt=0;
     assert(failed.q.Drain(failed.disk)==R::Ok && !failed.q.count);
     assert(failed.disk.order[failed.disk.order.size()-2]==0 && failed.disk.order.back()==100);
-    // Flush failure also retains bytes; a subsequent write must replay first.
+    // Flush failure retains bytes. Retry the barrier without any OUT replay.
     Fixture flush;
     assert(flush.q.Write(flush.disk,0,a.data(),32,1));flush.disk.failFlush=true;
     assert(flush.q.Drain(flush.disk)==R::FlushError && flush.q.count==1);
     assert(!flush.q.Write(flush.disk,200,b.data(),32,2) && flush.q.count==1);
+    assert(flush.disk.order==std::vector<uint64_t>({0}));
     flush.disk.failFlush=false;
     assert(flush.q.Write(flush.disk,200,b.data(),32,3));
-    assert(flush.disk.order==std::vector<uint64_t>({0,0,0}));
+    assert(flush.disk.order==std::vector<uint64_t>({0}));
     assert(flush.q.Drain(flush.disk)==R::Ok && flush.disk.order.back()==200);
     // Empty-batch flush failure still blocks admission until a successful retry.
     Fixture empty;empty.disk.failFlush=true;

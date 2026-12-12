@@ -1,4 +1,5 @@
 #include "inotify.h"
+#include "usb_system_fsck.h"
 #include "fido_hidraw.h"
 #include "core_autodump.h"
 #include "resource_limits.h"
@@ -82,7 +83,7 @@ Vnode* VfsCreateSocketAt(const VfsPath&,const VfsPath&,const char*,uint16_t,uint
 void VfsRelease(Vnode*) {}
 int VfsStat(Vnode*,VnodeStat*) { return -ENOENT; }
 Vnode* GuardCheckerOpenLinux(uint64_t,int* error) { *error=-13;return nullptr; }
-Vnode* UsbSystemFsckOpenLinux(uint64_t,int* error) { *error=-13;return nullptr; }
+Vnode* UsbSystemFsckOpenLinux(uint64_t,int* error,BootFsckAccess) { *error=-13;return nullptr; }
 void UsbSystemFsckCapture(const Process*,const char*,uint32_t) {}
 
 // Devices and GPU: absent.

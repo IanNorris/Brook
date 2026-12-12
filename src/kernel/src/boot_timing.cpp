@@ -15,6 +15,12 @@ BootTimingInputs g_inputs{};
 BootGuardSlot g_selectedSlot{};
 BootStick g_bootStick{};
 BootCatalogHandoff g_bootCatalog{};
+BootInstallVolumes g_installVolumes{};
+BootInstallPolicy g_installPolicy{};
+BootInstallAccess g_installAccess{};
+BootInstallStorage g_installStorage{};
+BootInstallRecoveryLog g_installRecoveryLog{};
+BootVerifiedKernel g_verifiedKernel{};
 bool g_bootStickPresent = false;
 BootTimingSummary g_summary{};
 bool g_ready = false;
@@ -193,6 +199,40 @@ void BootTimingCaptureHandoff(const BootProtocol* protocol)
     if (BootHasBootStick(protocol)) { g_bootStick = protocol->bootStick; g_bootStickPresent = true; }
     if (BootHasTiming(protocol) && (protocol->timing.flags & BootTimingCatalog))
         g_bootCatalog = protocol->bootCatalog;
+    if (BootHasInstallVolumes(protocol)) g_installVolumes = protocol->installVolumes;
+    if (BootHasInstallPolicy(protocol)) g_installPolicy = protocol->installPolicy;
+    if (BootHasInstallAccess(protocol)) g_installAccess = protocol->installAccess;
+    if (BootHasInstallStorage(protocol)) g_installStorage = protocol->installStorage;
+    if (BootHasInstallRecoveryLog(protocol)) g_installRecoveryLog = protocol->installRecoveryLog;
+    if (BootHasVerifiedKernel(protocol)) g_verifiedKernel = protocol->verifiedKernel;
+}
+
+bool BootTimingHandoffVerifiedKernel(BootVerifiedKernel* out)
+{
+    if (!g_verifiedKernel.version) return false;
+    if (out) *out = g_verifiedKernel;
+    return true;
+}
+
+bool BootTimingHandoffInstallRecoveryLog(BootInstallRecoveryLog* out)
+{
+    if (!g_installRecoveryLog.version) return false;
+    if (out) *out = g_installRecoveryLog;
+    return true;
+}
+
+bool BootTimingHandoffInstallStorage(BootInstallStorage* out)
+{
+    if (!g_installStorage.version) return false;
+    if (out) *out = g_installStorage;
+    return true;
+}
+
+bool BootTimingHandoffInstallAccess(BootInstallAccess* out)
+{
+    if (!g_installAccess.version) return false;
+    if (out) *out = g_installAccess;
+    return true;
 }
 
 bool BootTimingHandoffStick(BootStick* out) { if (g_bootStickPresent && out) *out = g_bootStick; return g_bootStickPresent; }
@@ -201,6 +241,20 @@ bool BootTimingHandoffCatalog(BootCatalogHandoff* out)
 {
     if (!g_bootCatalog.id || g_bootCatalog.reserved) return false;
     if (out) *out = g_bootCatalog;
+    return true;
+}
+
+bool BootTimingHandoffInstallPolicy(BootInstallPolicy* out)
+{
+    if (!g_installPolicy.version) return false;
+    if (out) *out = g_installPolicy;
+    return true;
+}
+
+bool BootTimingHandoffInstallVolumes(BootInstallVolumes* out)
+{
+    if (!g_installVolumes.version) return false;
+    if (out) *out = g_installVolumes;
     return true;
 }
 

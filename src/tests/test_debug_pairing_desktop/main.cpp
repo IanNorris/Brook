@@ -144,7 +144,7 @@ extern const FontAtlas g_chromeFace0Px11,g_chromeFace0Px12,g_chromeFace0Px13,
 
 int main(int argc,char** argv)
 {
-    static_assert(ShellServiceVersion==31);
+    static_assert(ShellServiceVersion==32);
     static_assert(sizeof(BrookDebugPairingUiStatus)==160);
     static_assert(sizeof(BrookDebugPairingUiRequest)==24);
     VerifyLocalBoundary();
@@ -194,6 +194,29 @@ int main(int argc,char** argv)
     assert(!qr.Dark(qr.Modules(),0));
     qr.Clear();assert(!qr.Modules());
 
+    CalendarClock clock{};
+    const auto off=ChromeTaskbarLayoutFor(style,Width,Height,clock,false,0,nullptr,0,-1);
+    const auto on=ChromeTaskbarLayoutFor(style,Width,Height,clock,false,0,nullptr,0,-1,
+                                        nullptr,false,nullptr,0,false,false,true);
+    assert(!off.pairing.w && on.pairing.w>0);
+    ChromeListStorage<512,4096> storage{};
+    auto list=ChromeListOn(storage);
+    const auto hasInk=[&](uint32_t color) {
+        for (uint32_t i=0;i<list.Count();++i) {
+            const auto& c=list.At(i);
+            if (c.op==ChromeOp::Fill && on.pairing.contains(c.x,c.y) && c.color==(color|0xff000000u))
+                return true;
+        }
+        return false;
+    };
+    ChromeTaskbarModel bar{};
+    bar.layout=&on;
+    ChromeBuildTaskbar(bar,style,list);
+    assert(!list.Overflowed() && hasInk(style.P().secondaryText));
+    list.Clear();
+    bar.pairingCode=true;
+    ChromeBuildTaskbar(bar,style,list);
+    assert(!list.Overflowed() && hasInk(style.P().accent));
     if (argc==2) {
         // The presentation specimen contains only a fixed, unusable QR payload.
         ChromeRenderString({pixels.data(),Width,Width,Height},style.Font(ChromeFont::Hero),

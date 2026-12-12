@@ -49,13 +49,13 @@ int PrepareTarget() {
     VfsPathRelease(root);return result;
 }
 struct ProfileView {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
     VfsPath root{};
     const void* attachment=nullptr;
 #endif
 
     int Stat(const char* path,VnodeStat* out,bool follow=true) const {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
         if(attachment) {
             VfsPath object{};
             int error=VfsPathResolve(root,root,path,&object,follow);
@@ -67,7 +67,7 @@ struct ProfileView {
         return follow?VfsStatPath(path,out):VfsLstatPath(path,out);
     }
     int Readlink(const char* path,char* out,uint32_t capacity) const {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
         if(attachment) {
             VfsPath object{};
             int error=VfsPathResolve(root,root,path,&object,false);
@@ -234,8 +234,26 @@ bool WritableDesktopPrepareDirect(WritableDesktopFailure* failure) {
     if(failure)*failure=details;
     return !details.status;
 }
+WritableDesktopFailure WritableDesktopValidateDirectProfile() { return PayloadFailure(); }
+#if defined(BROOK_GENERIC_INSTALL)
+WritableDesktopFailure WritableDesktopValidateCheckedProfile(uint64_t publication, uint8_t drive) {
+    VfsPath root{}, mount{};
+    int error=VfsPathRoot(&root);
+    if(!error)error=VfsPathResolve(root,root,"/nix",&mount,false);
+    auto* node=!error ? VfsPathOpen(mount,VFS_O_METADATA,&error) : nullptr;
+    const bool valid=!error && node && mount.attachment!=root.attachment &&
+        node->mountOwner==mount.attachment && VfsMountReadOnly(node) &&
+        VfsVnodeIsPublishedRoot(node,publication,drive);
+    auto failure=valid ? PayloadFailure({root,mount.attachment}) :
+        WritableDesktopFailure{"/nix","checked-read-only-publication",error ? error : -13};
+    if(node)VfsRelease(node);
+    VfsPathRelease(mount);
+    VfsPathRelease(root);
+    return failure;
+}
+#endif
 WritableDesktopPublish WritableDesktopPublishDirect(WritableDesktopFailure* failure) {
-    const auto details=PayloadFailure();
+    const auto details=WritableDesktopValidateDirectProfile();
     if(failure)*failure=details;
     if(details.status)return WritableDesktopPublish::SharedProfileRejected;
     VfsPath root{};int error=VfsPathRoot(&root);

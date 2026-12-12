@@ -31,6 +31,10 @@ int ShellExecScript(const char* path);
 int ShellExecBootInit();
 // Only the kernel's verified guarded desktop handoff calls this entry point.
 int ShellExecGuardedDesktop();
+#if defined(BROOK_GENERIC_INSTALL)
+// Only the normal generic startup worker calls this after the checked mount.
+int ShellExecCheckedDesktop();
+#endif
 
 // Execute an inline script under the same serialized dispatch rules.
 int ShellExecString(const char* script);
@@ -58,6 +62,9 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
 //
 // Returns a NULL-terminated array of "KEY=VALUE" strings.
 const char* const* ShellGetDefaultEnvp();
+// The Dell's Brook HasVK ICD passes its ownership checks; with the Intel render
+// path on, ShellGetDefaultEnvp() then selects it through VK_DRIVER_FILES.
+bool ShellDellVulkanAvailable();
 // Set (for the rest of the boot) once `nv-xwayland-dri3` is on and the selected
 // profile's marker is a trusted store file; read with an atomic load.
 const bool* ShellXwaylandDri3Admission();

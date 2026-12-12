@@ -17,6 +17,9 @@
 #include "memory/file_object.h"
 #include "memory/file_page_cache.h"
 #include "device.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "device_storage_policy.h"
+#endif
 #include "process.h"
 #include "process_fs.h"
 #include "memory/heap.h"
@@ -210,6 +213,10 @@ static inline bool Ext2DirEntryValid(const Ext2DirEntry2* de, uint32_t pos,
 struct Ext2Mount {
     Device*  dev;
     bool      hasWriteFence;
+#if defined(BROOK_GENERIC_INSTALL)
+    bool      unpublished; // A staged checked-data backing cannot perform mutations.
+    bool      checkedBacking;
+#endif
     uint32_t cacheNamespace; // unique for this mount's lifetime, including remounts
     bool taggedReads;
     uint32_t readBurst;      // maximum coalesced data read in bytes
@@ -254,6 +261,7 @@ struct Ext2Mount {
     // ignored by a legacy caller. No retry ledger exists for those writes:
     // retain EIO for this mount's lifetime, unlike retryable FLUSH failures.
     int       writeError;
+    bool      barrierFailed; // only FLUSH may advance the device after a failed barrier
 
     // --- Indirect-block read cache ---
     // BlockMap() is called once per file-block during sequential reads,
@@ -557,6 +565,13 @@ void Ext2ForceUnlockForPid(uint32_t pid)
 // Device I/O helpers
 // ---------------------------------------------------------------------------
 
+static bool Ext2DeviceWriteFenced(const Ext2Mount* mnt) {
+#if defined(BROOK_GENERIC_INSTALL)
+    if (mnt->checkedBacking) return mnt->unpublished || !DeviceCheckedGenericBackingWritable(mnt->dev, mnt);
+#endif
+    return mnt->hasWriteFence && mnt->dev->ops->ioctl(mnt->dev,DEVICE_IOCTL_WRITE_FENCED,nullptr)>0;
+}
+
 // This backend bypasses the queue: drains must never enqueue recursively.
 struct Ext2RawBackend {
     Ext2Mount* mnt;
@@ -570,19 +585,29 @@ struct Ext2RawBackend {
         return mnt->dev->ops->read(mnt->dev,offset,buffer,length)==static_cast<int>(length);
     }
     bool Write(uint64_t offset,const void* buffer,uint64_t length) {
+        if(mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
         if(length)mnt->backingDirty=true; // even a failed write can be partial
-        if(DeviceWrite(mnt->dev,offset,buffer,length)==static_cast<int>(length)) {
-            if(length && g_ext2SynchronousFallback) {
-                if(DeviceFlush(mnt->dev)!=0){mnt->deferredSyncError=-5;return false;}
-                mnt->backingDirty=false;
-            }
-            return true;
-        }
-        // Preserve the existing permanent error for incomplete data/pointer/
-        // inode writes. A flush-only failure instead remains retryable.
-        mnt->writeError=-5;return false;
+#if defined(BROOK_GENERIC_INSTALL)
+        const int result = mnt->checkedBacking
+            ? DeviceWriteCheckedGenericBacking(mnt->dev, mnt, offset, buffer, length)
+            : DeviceWrite(mnt->dev, offset, buffer, length);
+#else
+        const int result = DeviceWrite(mnt->dev, offset, buffer, length);
+#endif
+        if (result == static_cast<int>(length)) return true;
+        __atomic_store_n(&mnt->writeError,-5,__ATOMIC_RELEASE);return false;
     }
-    bool Flush(){return DeviceFlush(mnt->dev)==0;}
+    bool Flush() {
+        if(Ext2DeviceWriteFenced(mnt))return false;
+#if defined(BROOK_GENERIC_INSTALL)
+        const bool ok = (mnt->checkedBacking ? DeviceFlushCheckedGenericBacking(mnt->dev, mnt) : DeviceFlush(mnt->dev)) == 0;
+#else
+        const bool ok = DeviceFlush(mnt->dev) == 0;
+#endif
+        mnt->barrierFailed=!ok;
+        if(!ok)mnt->deferredSyncError=-5;
+        return ok;
+    }
 };
 static bool Ext2DevRead(Ext2Mount* mnt,uint64_t offset,void* buffer,uint64_t length,
                         uint64_t physical=0,bool* retain=nullptr,UsbReadSource source=UsbReadSource::Other) {
@@ -636,19 +661,19 @@ static uint32_t Ext2ResolvePath(Ext2Mount* mnt, uint32_t startIno,
 
 static bool Ext2WriteFenced(void* privateMount) {
     const auto* mnt=static_cast<const Ext2Mount*>(privateMount);
-    return mnt->hasWriteFence && mnt->dev->ops->ioctl(mnt->dev,DEVICE_IOCTL_WRITE_FENCED,nullptr)>0;
+    return __atomic_load_n(&mnt->writeError,__ATOMIC_ACQUIRE)!=0 || Ext2DeviceWriteFenced(mnt);
 }
 
 // Write exactly `len` bytes to device at `byteOffset`.
 static bool Ext2DevWrite(Ext2Mount* mnt, uint64_t byteOffset, const void* buf, uint64_t len,
                          WriteBehindQueue::Kind kind=WriteBehindQueue::Kind::Other,uint32_t file=0)
 {
-    if(Ext2WriteFenced(mnt))return false;
+    if(Ext2DeviceWriteFenced(mnt) || mnt->barrierFailed)return false;
     Ext2RawBackend io{mnt};
     if(!mnt->writeback.bytes)return io.Write(byteOffset,buf,len);
     if(!g_ext2QueueAvailable) {
         if((mnt->writeback.count || mnt->writeback.retry) &&
-           mnt->writeback.Drain(io)!=WriteBehindQueue::Result::Ok) {
+           !mnt->writeback.Submit(io)) {
             mnt->deferredSyncError=-5;return false;
         }
         return io.Write(byteOffset,buf,len);
@@ -977,43 +1002,58 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
     else if(reason==Ext2SyncReason::Fsync)++mnt->syncProbe.fsyncCount;
     else if(reason==Ext2SyncReason::Background)++mnt->syncProbe.backgroundCount;
     else ++mnt->syncProbe.mountCount;
-    int result = 0;
-    bool bgdtWasDirty = mnt->bgdtDirty;
-    for (uint32_t g = 0; g < mnt->groupCount; ++g) {
-        if (mnt->blockBitmapCache[g] && mnt->blockBitmapDirty[g]) {
-            if (!Ext2WriteBlock(mnt, mnt->bgdt[g].bg_block_bitmap,
-                                mnt->blockBitmapCache[g])) result = -5;
+    Ext2RawBackend io{mnt};
+    const bool bgdtWasDirty = mnt->bgdtDirty;
+    const int result = [&] {
+        if(Ext2DeviceWriteFenced(mnt))return -5;
+        if(mnt->barrierFailed) {
+            // A failed FLUSH lost the durability acknowledgement. Re-flush the
+            // submitted bytes before writing or enqueuing any metadata at all.
+            if(mnt->writeback.flushPending) {
+                if(mnt->writeback.Drain(io)!=WriteBehindQueue::Result::Ok)return -5;
+            } else if(!io.Flush())return -5;
+            return mnt->writeError;
         }
-        if (mnt->inodeBitmapCache[g] && mnt->inodeBitmapDirty[g]) {
-            if (!Ext2WriteBlock(mnt, mnt->bgdt[g].bg_inode_bitmap,
-                                mnt->inodeBitmapCache[g])) result = -5;
+        if(mnt->writeError) {
+            // Replay already owned records on an unfenced device, then report
+            // the permanent error. Never advance the dirty metadata checkpoint.
+            if(mnt->writeback.retry) (void)mnt->writeback.Drain(io);
+            return -5;
         }
-    }
-    if (bgdtWasDirty) {
-        if (!Ext2WriteBGDT(mnt)) result = -5;
-        // The superblock totals must agree with the group descriptors after
-        // guest allocations. Previously only the group counts were persisted.
-        uint32_t totals[2] = {};
         for (uint32_t g = 0; g < mnt->groupCount; ++g) {
-            totals[0] += mnt->bgdt[g].bg_free_blocks_count;
-            totals[1] += mnt->bgdt[g].bg_free_inodes_count;
+            if (mnt->blockBitmapCache[g] && mnt->blockBitmapDirty[g]) {
+                if (!Ext2WriteBlock(mnt, mnt->bgdt[g].bg_block_bitmap,
+                                    mnt->blockBitmapCache[g])) return -5;
+            }
+            if (mnt->inodeBitmapCache[g] && mnt->inodeBitmapDirty[g]) {
+                if (!Ext2WriteBlock(mnt, mnt->bgdt[g].bg_inode_bitmap,
+                                    mnt->inodeBitmapCache[g])) return -5;
+            }
         }
-        if (!Ext2DevWrite(mnt, 1024 + __builtin_offsetof(Ext2Superblock, s_free_blocks_count),
-                         totals, sizeof(totals))) result = -5;
-    }
-    int flushError=0;
-    if(mnt->writeback.bytes) {
-        if(reason==Ext2SyncReason::Background)++mnt->writeback.backgroundDrains;
-        else ++mnt->writeback.syncDrains;
-        Ext2RawBackend io{mnt};
-        if(mnt->writeback.Drain(io)!=WriteBehindQueue::Result::Ok) {
-            flushError=-5;
-            if(mnt->writeback.retry && !mnt->writeback.oldestNs)mnt->writeback.oldestNs=RtcNowNs();
+        if (bgdtWasDirty) {
+            if (!Ext2WriteBGDT(mnt)) return -5;
+            // The superblock totals must agree with the group descriptors after
+            // guest allocations. Previously only the group counts were persisted.
+            uint32_t totals[2] = {};
+            for (uint32_t g = 0; g < mnt->groupCount; ++g) {
+                totals[0] += mnt->bgdt[g].bg_free_blocks_count;
+                totals[1] += mnt->bgdt[g].bg_free_inodes_count;
+            }
+            if (!Ext2DevWrite(mnt, 1024 + __builtin_offsetof(Ext2Superblock, s_free_blocks_count),
+                             totals, sizeof(totals))) return -5;
         }
-    } else flushError=DeviceFlush(mnt->dev);
-    if (!result) result = flushError;
+        if(mnt->writeback.bytes) {
+            if(reason==Ext2SyncReason::Background)++mnt->writeback.backgroundDrains;
+            else ++mnt->writeback.syncDrains;
+            if(mnt->writeback.Drain(io)!=WriteBehindQueue::Result::Ok) {
+                if(mnt->writeback.retry && !mnt->writeback.oldestNs)mnt->writeback.oldestNs=RtcNowNs();
+                return -5;
+            }
+        } else if(!io.Flush())return -5;
+        return 0;
+    }();
     // Retain dirty metadata until the complete write+flush succeeds. A retry
-    // rewrites the same cached values even after a device flush failure.
+    // acknowledges the already submitted bytes before releasing this state.
     mnt->bgdtDirty = result ? bgdtWasDirty : false;
     if (!result) {
         for (uint32_t g = 0; g < mnt->groupCount; ++g) {
@@ -1035,13 +1075,32 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
     return result;
 }
 
-// Called from each mutating op to bump the counter + trigger periodic flush.
+// Allocation helpers never perform a barrier in the middle of a mutation.
 static inline void Ext2BumpMetaOps(Ext2Mount* mnt)
 {
-    if (++mnt->pendingMetaOps >= mnt->syncProbe.autoOps) {
-        int error = Ext2Sync(mnt,Ext2SyncReason::Auto);
-        if (error) mnt->deferredSyncError = error;
+    if(mnt->pendingMetaOps!=~uint32_t{0})++mnt->pendingMetaOps;
+}
+
+// Called with the filesystem writer held, before changing any cached state.
+static int Ext2PrepareMutation(Ext2Mount* mnt)
+{
+    if (Ext2WriteFenced(mnt)) return -30;
+    return mnt->barrierFailed ? -5 : 0;
+}
+
+// Called at the completed VFS mutation boundary, while holding the writer.
+static int Ext2FinishMutation(Ext2Mount* mnt,int result)
+{
+    if (result < 0) return result;
+    if (Ext2WriteFenced(mnt) || mnt->barrierFailed) return -5;
+    if (mnt->pendingMetaOps >= mnt->syncProbe.autoOps ||
+        (g_ext2SynchronousFallback && (mnt->backingDirty || mnt->writeback.count))) {
+        if(const int error=Ext2Sync(mnt,Ext2SyncReason::Auto)) {
+            mnt->deferredSyncError=error;
+            return error;
+        }
     }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1832,6 +1891,7 @@ static bool Ext2ReclaimInode(Ext2Mount* mnt, uint32_t ino, Ext2Inode* data)
 // bitmap auto-sync or an IRQ close. Each queued inode remains allocated.
 static int Ext2DrainOrphans(Ext2Mount* mnt)
 {
+    if (int error = Ext2PrepareMutation(mnt)) return error;
     for (;;) {
         uint64_t flags = IrqSpinLockAcquire(&g_ext2OpenLock);
         auto** link = &g_ext2OpenInodes;
@@ -2683,11 +2743,13 @@ static int Ext2FileReadKernel(Vnode* vn,void* buf,uint64_t len,uint64_t* offset,
         (data.i_atime <= data.i_mtime || data.i_atime <= data.i_ctime ||
          (now > data.i_atime && now - data.i_atime >= 86400))) {
         KRwLockWriteLock(&g_ext2Lock);
-        if (Ext2ReadInode(fp->mnt, fp->inode, &data) && data.i_atime != now &&
+        if (!Ext2PrepareMutation(mount) && Ext2ReadInode(mount, fp->inode, &data) &&
+            data.i_atime != now &&
             (data.i_atime <= data.i_mtime || data.i_atime <= data.i_ctime ||
              (now > data.i_atime && now - data.i_atime >= 86400))) {
             data.i_atime = now;
-            Ext2WriteInode(fp->mnt, fp->inode, &data);
+            if (Ext2WriteInode(mount, fp->inode, &data))
+                (void)Ext2FinishMutation(mount, 0);
         }
         KRwLockWriteUnlock(&g_ext2Lock);
     }
@@ -2698,10 +2760,15 @@ static int Ext2FileWrite(Vnode* vn, const void* buf, uint64_t len, uint64_t* off
 {
     auto* fp = static_cast<Ext2FilePriv*>(vn->priv);
     KRwLockWriteLock(&g_ext2Lock);
+    if (int error = Ext2PrepareMutation(fp->mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
     if (!Ext2ReadInode(fp->mnt, fp->inode, &fp->inodeData)) {
         KRwLockWriteUnlock(&g_ext2Lock); return -5;
     }
     int r = Ext2WriteInodeData(fp->mnt, &fp->inodeData, fp->inode, buf, len, *offset);
+    r = Ext2FinishMutation(fp->mnt, r);
     if (r > 0) *offset += r;
     KRwLockWriteUnlock(&g_ext2Lock);
     return r;
@@ -2787,6 +2854,10 @@ static int Ext2FileTruncate(Vnode* vn, uint64_t size)
     auto* mnt = fp->mnt;
     if (size > mnt->maxFileBytes) return -27; // EFBIG, as at Linux s_maxbytes
     KRwLockWriteLock(&g_ext2Lock);
+    if (int error = Ext2PrepareMutation(mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
     Ext2Inode inode;
     int result = -5;
     Ext2FreeBatch* freed = nullptr;
@@ -2845,6 +2916,7 @@ static int Ext2FileTruncate(Vnode* vn, uint64_t size)
     kfree(tail);
     while (edits) { auto* next = edits->next; kfree(edits); edits = next; }
     Ext2DisposeFreeBatch(freed);
+    result = Ext2FinishMutation(mnt, result);
     KRwLockWriteUnlock(&g_ext2Lock);
     return result;
 }
@@ -2868,9 +2940,9 @@ static int Ext2FileFallocate(Vnode* vn, uint64_t offset, uint64_t length, uint64
     if (!zero) return -12;
     memset(zero, 0, ZERO_BYTES);
     KRwLockWriteLock(&g_ext2Lock);
-    int result = 0;
+    int result = Ext2PrepareMutation(mnt);
     Ext2Inode inode;
-    do {
+    if (!result) do {
         if (!Ext2ReadInode(mnt, fp->inode, &inode)) { result = -5; break; }
         if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) { result = -19; break; }
         const uint64_t size = Ext2InodeSize(&inode);
@@ -2929,6 +3001,7 @@ static int Ext2FileFallocate(Vnode* vn, uint64_t offset, uint64_t length, uint64
             else if (!result) result = -5;
         }
     } while (false);
+    result = Ext2FinishMutation(mnt, result);
     KRwLockWriteUnlock(&g_ext2Lock);
     kfree(zero);
     return result;
@@ -3083,6 +3156,7 @@ static int Ext2CheckStickyRemoval(Ext2Mount* mnt, const Ext2Inode& parent, const
 // explicit subsecond values are rounded down to that on-disk precision.
 static int Ext2SetInodeTimes(Ext2Mount* mnt, uint32_t ino, const VnodeTime* times)
 {
+    if (int error = Ext2PrepareMutation(mnt)) return error;
     Ext2Inode data;
     if (!Ext2ReadInode(mnt, ino, &data)) return -5;
     if (times[0].nsec == VFS_UTIME_OMIT && times[1].nsec == VFS_UTIME_OMIT) return 0;
@@ -3103,7 +3177,7 @@ static int Ext2SetInodeTimes(Ext2Mount* mnt, uint32_t ino, const VnodeTime* time
     if (times[1].nsec != VFS_UTIME_OMIT)
         data.i_mtime = times[1].nsec == VFS_UTIME_NOW ? now : static_cast<uint32_t>(times[1].sec);
     data.i_ctime = now;
-    return Ext2WriteInode(mnt, ino, &data) ? 0 : -5;
+    return Ext2FinishMutation(mnt, Ext2WriteInode(mnt, ino, &data) ? 0 : -5);
 }
 
 static int Ext2VnodeSetTimes(Vnode* vn, const VnodeTime* times)
@@ -3126,6 +3200,7 @@ static int Ext2VnodeSetTimes(Vnode* vn, const VnodeTime* times)
 // Caller holds the filesystem write lock.
 static int Ext2SetInodeMode(Ext2Mount* mnt, uint32_t ino, uint16_t mode)
 {
+    if (int error = Ext2PrepareMutation(mnt)) return error;
     Ext2Inode data;
     if (!Ext2ReadInode(mnt, ino, &data)) return -5;
     auto access = ProcessFileAccess(ProcessCurrent(), Ext2Uid(data), Ext2Gid(data), data.i_mode);
@@ -3135,7 +3210,7 @@ static int Ext2SetInodeMode(Ext2Mount* mnt, uint32_t ino, uint16_t mode)
     }
     data.i_mode = (data.i_mode & EXT2_S_IFMT) | (mode & 07777);
     data.i_ctime = Ext2Now();
-    return Ext2WriteInode(mnt, ino, &data) ? 0 : -5;
+    return Ext2FinishMutation(mnt, Ext2WriteInode(mnt, ino, &data) ? 0 : -5);
 }
 
 static int Ext2VnodeChmod(Vnode* vn, uint16_t mode)
@@ -3159,6 +3234,7 @@ static int Ext2VnodeChmod(Vnode* vn, uint16_t mode)
 static int Ext2SetInodeOwner(Ext2Mount* mnt, uint32_t ino, uint32_t uid, uint32_t gid)
 {
     Process* cur = ProcessCurrent();
+    if (int error = Ext2PrepareMutation(mnt)) return error;
     Ext2Inode data;
     if (!Ext2ReadInode(mnt, ino, &data)) return -5;
     if (cur && !ProcessCapable(cur, nullptr, CapChown)) {
@@ -3175,7 +3251,7 @@ static int Ext2SetInodeOwner(Ext2Mount* mnt, uint32_t ino, uint32_t uid, uint32_
         if (data.i_mode & 0010) data.i_mode &= ~02000;
     }
     data.i_ctime = Ext2Now();
-    return Ext2WriteInode(mnt, ino, &data) ? 0 : -5;
+    return Ext2FinishMutation(mnt, Ext2WriteInode(mnt, ino, &data) ? 0 : -5);
 }
 
 static int Ext2VnodeChown(Vnode* vn, uint32_t uid, uint32_t gid)
@@ -3364,7 +3440,7 @@ static uint64_t Ext2CacheId(const Ext2Mount* mnt, uint32_t ino)
     return (static_cast<uint64_t>(mnt->cacheNamespace) << 32) | ino;
 }
 
-static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
+static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
 {
     EnsureLock();
     if (pdrv >= EXT2_MAX_MOUNTS || !g_ext2Devices[pdrv]) {
@@ -3567,14 +3643,25 @@ static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
         SerialPrintf("ext2: pdrv %u write-behind %u bytes (requested %u MiB)\n",pdrv,mnt->writeback.byteCapacity,g_ext2WritebackMiB);
     }
     *mountPriv = mnt;
-    KRwLockWriteLock(&g_ext2Lock);
-    g_ext2Mounts[pdrv] = mnt;
-    KRwLockWriteUnlock(&g_ext2Lock);
+    if (publish) {
+        KRwLockWriteLock(&g_ext2Lock);
+        g_ext2Mounts[pdrv] = mnt;
+        KRwLockWriteUnlock(&g_ext2Lock);
+    }
+#if defined(BROOK_GENERIC_INSTALL)
+    mnt->unpublished = !publish;
+    mnt->checkedBacking = !publish;
+#endif
     mnt->skipPermChecks = false;  // Caller can override for nix mount
     SerialPrintf("ext2: pdrv %u page-cache namespace %u (writable files uncached)\n",
                  pdrv, mnt->cacheNamespace);
-    DbgPrintf("ext2: mounted successfully\n");
+    if (publish) DbgPrintf("ext2: mounted successfully\n");
     return true;
+}
+
+static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
+{
+    return Ext2OpenBacking(pdrv, mountPriv, true);
 }
 
 static bool Ext2FsCanUnmount(void* mountPriv)
@@ -3591,19 +3678,8 @@ static bool Ext2FsCanUnmount(void* mountPriv)
     return !busy;
 }
 
-static int Ext2FsUnmount(void* mountPriv)
+static void Ext2FreeBacking(Ext2Mount* mnt)
 {
-    auto* mnt = static_cast<Ext2Mount*>(mountPriv);
-    if (!mnt) return -22;
-    // Flush any dirty metadata before releasing cache buffers.
-    int error = Ext2FsSync(mnt);
-    if (error) return error;
-    // Retire from diagnostic lookup before freeing. The write lock also
-    // drains any reader that already acquired this mount's snapshot.
-    KRwLockWriteLock(&g_ext2Lock);
-    for (uint32_t i=0;i<EXT2_MAX_MOUNTS;++i)
-        if(g_ext2Mounts[i]==mnt)g_ext2Mounts[i]=nullptr;
-    KRwLockWriteUnlock(&g_ext2Lock);
     if (mnt->blockBitmapCache) {
         for (uint32_t g = 0; g < mnt->groupCount; ++g)
             if (mnt->blockBitmapCache[g]) kfree(mnt->blockBitmapCache[g]);
@@ -3636,6 +3712,22 @@ static int Ext2FsUnmount(void* mountPriv)
     if(mnt->writeback.bytes)kfree(mnt->writeback.bytes);
     if(mnt->writeback.records)kfree(mnt->writeback.records);
     kfree(mnt);
+}
+
+static int Ext2FsUnmount(void* mountPriv)
+{
+    auto* mnt = static_cast<Ext2Mount*>(mountPriv);
+    if (!mnt) return -22;
+    // Flush any dirty metadata before releasing cache buffers.
+    int error = Ext2FsSync(mnt);
+    if (error) return error;
+    // Retire from diagnostic lookup before freeing. The write lock also
+    // drains any reader that already acquired this mount's snapshot.
+    KRwLockWriteLock(&g_ext2Lock);
+    for (uint32_t i=0;i<EXT2_MAX_MOUNTS;++i)
+        if(g_ext2Mounts[i]==mnt)g_ext2Mounts[i]=nullptr;
+    KRwLockWriteUnlock(&g_ext2Lock);
+    Ext2FreeBacking(mnt);
     return 0;
 }
 
@@ -3647,7 +3739,7 @@ static int Ext2FsSyncReason(void* mountPriv,Ext2SyncReason reason)
     KRwLockWriteLock(&g_ext2Lock);
     int result = mnt->writeError ? mnt->writeError : mnt->deferredSyncError;
     mnt->deferredSyncError = 0;
-    int orphanError = Ext2DrainOrphans(mnt);
+    const int orphanError = Ext2PrepareMutation(mnt) ? 0 : Ext2DrainOrphans(mnt);
     int syncError = Ext2Sync(mnt,reason);
     if (!result) result = mnt->writeError ? mnt->writeError :
                          (orphanError ? orphanError : syncError);
@@ -3764,6 +3856,11 @@ static Vnode* Ext2FsOpenModeAt(void* mountPriv,uint8_t pdrv,const char* relPath,
     if (needsWrite) {
         // Take write lock up front — create and truncate mutate metadata.
         KRwLockWriteLock(&g_ext2Lock);
+        if (int denied = Ext2PrepareMutation(mnt)) {
+            if (error) *error = denied;
+            KRwLockWriteUnlock(&g_ext2Lock);
+            return nullptr;
+        }
         Ext2DrainOrphans(mnt);
     } else {
         KRwLockReadLock(&g_ext2Lock);
@@ -3907,6 +4004,13 @@ static Vnode* Ext2FsOpenModeAt(void* mountPriv,uint8_t pdrv,const char* relPath,
         else KRwLockReadUnlock(&g_ext2Lock);
         return nullptr;
     }
+    if (needsWrite) {
+        if (int failure = Ext2FinishMutation(mnt, 0)) {
+            if (error) *error = failure;
+            KRwLockWriteUnlock(&g_ext2Lock);
+            return nullptr;
+        }
+    }
     Ext2OpenInode* hold = nullptr;
     if (mode == EXT2_S_IFDIR || mode == EXT2_S_IFREG || mode == EXT2_S_IFSOCK)
         hold = Ext2HoldInode(mnt, ino);
@@ -4048,10 +4152,15 @@ static int Ext2FsRemoveAt(void* mountPriv,uint8_t pdrv,const char* relPath,bool 
     (void)pdrv;
     auto* mnt = static_cast<Ext2Mount*>(mountPriv);
     KRwLockWriteLock(&g_ext2Lock);
+    if (int error = Ext2PrepareMutation(mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
     Ext2DrainOrphans(mnt);
     Ext2OpenInode* deletionHold = nullptr;
     auto finish = [&](int result) {
         Ext2ReleaseInode(deletionHold);
+        result = Ext2FinishMutation(mnt, result);
         KRwLockWriteUnlock(&g_ext2Lock);
         return result;
     };
@@ -4110,7 +4219,6 @@ static Vnode* Ext2FsCreateSocketAt(void* mountPriv,uint8_t pdrv,const char* path
     }
     *vn = {};
     KRwLockWriteLock(&g_ext2Lock);
-    Ext2DrainOrphans(mnt);
     uint32_t ino = 0;
     Ext2OpenInode* hold = nullptr;
     bool published = false;
@@ -4122,6 +4230,8 @@ static Vnode* Ext2FsCreateSocketAt(void* mountPriv,uint8_t pdrv,const char* path
         if (error) *error = code;
         return nullptr;
     };
+    if (int denied = Ext2PrepareMutation(mnt)) return fail(denied);
+    Ext2DrainOrphans(mnt);
     char name[256];
     int lookupError=0;
     uint32_t parent = Ext2ResolveParent(mnt, path, name, sizeof(name),startInode,&lookupError);
@@ -4147,6 +4257,7 @@ static Vnode* Ext2FsCreateSocketAt(void* mountPriv,uint8_t pdrv,const char* path
     if (!Ext2WriteInode(mnt, ino, &data)) return fail(-5);
     if (!Ext2DirAdd(mnt, parent, &directory, ino, name, type==EXT2_S_IFIFO?5:6 /* FIFO/SOCK */, &published))
         return fail(-5); // An uncertain published entry retains its allocated inode.
+    if (int failure = Ext2FinishMutation(mnt, 0)) return fail(failure);
     *fp = {mnt, ino, data, hold};
     vn->ops = &g_ext2SocketOps;
     vn->type = type==EXT2_S_IFIFO ? VnodeType::Device : VnodeType::File;
@@ -4174,6 +4285,10 @@ static int Ext2FsMkdirAt(void* mountPriv,uint8_t pdrv,const char* relPath,uint16
     DbgPrintf("ext2: MKDIR '%s'\n", relPath);
 
     KRwLockWriteLock(&g_ext2Lock);
+    if (int error = Ext2PrepareMutation(mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
     Ext2DrainOrphans(mnt);
 
     char name[256];
@@ -4277,8 +4392,9 @@ static int Ext2FsMkdirAt(void* mountPriv,uint8_t pdrv,const char* relPath,uint16
     parentData.i_links_count++;
     Ext2WriteInode(mnt, parentIno, &parentData);
 
+    const int result = Ext2FinishMutation(mnt, 0);
     KRwLockWriteUnlock(&g_ext2Lock);
-    return 0;
+    return result;
 }
 
 
@@ -4327,12 +4443,17 @@ static int Ext2FsRenameAt(void* mountPriv,uint8_t pdrv,const char* oldRelPath,co
     (void)pdrv;
     auto* mnt = static_cast<Ext2Mount*>(mountPriv);
     KRwLockWriteLock(&g_ext2Lock);
+    if (int error = Ext2PrepareMutation(mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
     Ext2DrainOrphans(mnt);
     Ext2OpenInode* deletionHold = nullptr;
     Ext2OpenInode* entryParentHold = nullptr;
     auto finish = [&](int result) {
         Ext2ReleaseInode(entryParentHold);
         Ext2ReleaseInode(deletionHold);
+        result = Ext2FinishMutation(mnt, result);
         KRwLockWriteUnlock(&g_ext2Lock);
         return result;
     };
@@ -4485,6 +4606,10 @@ static int Ext2FsSymlinkAt(void* mountPriv,uint8_t pdrv,const char* target,const
     if (targetLen >= PathMax || targetLen >= mnt->blockSize) return -36;
 
     KRwLockWriteLock(&g_ext2Lock);
+    if (int error = Ext2PrepareMutation(mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
 
     char name[256];
     int lookupError=0;
@@ -4578,8 +4703,9 @@ static int Ext2FsSymlinkAt(void* mountPriv,uint8_t pdrv,const char* target,const
         return -28; // -ENOSPC (probably couldn't extend dir)
     }
 
+    const int result = Ext2FinishMutation(mnt, 0);
     KRwLockWriteUnlock(&g_ext2Lock);
-    return 0;
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -4956,7 +5082,15 @@ static int Ext2ObjectLink(VfsObject* parent,VfsObject* source,const char* name)
     auto* file=static_cast<Ext2OpenInode*>(source->priv);
     auto* mnt=directory->mnt;if(mnt!=file->mnt)return -18;
     KRwLockWriteLock(&g_ext2Lock);
-    auto finish=[&](int result){KRwLockWriteUnlock(&g_ext2Lock);return result;};
+    if (int error = Ext2PrepareMutation(mnt)) {
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return error;
+    }
+    auto finish = [&](int result) {
+        result = Ext2FinishMutation(mnt, result);
+        KRwLockWriteUnlock(&g_ext2Lock);
+        return result;
+    };
     if(int error=Ext2DrainOrphans(mnt))return finish(error);
     Ext2Inode parentData{},data{};
     if(!Ext2ReadInode(mnt,directory->inode,&parentData) ||
@@ -5222,11 +5356,11 @@ void Ext2ConfigureAutoSync() {
 // Caller holds the ext2 write lock. The safety pass is independent of the
 // optional write-behind queue and only flushes mounts with pending work.
 static int Ext2BackgroundMaybeSync(Ext2Mount* mnt,uint64_t now,bool safetyPass) {
-    if(!mnt)return 0;
+    if(!mnt || Ext2DeviceWriteFenced(mnt))return 0;
     const bool queued=mnt->writeback.count || mnt->writeback.retry;
     const uint64_t age=now>=mnt->writeback.oldestNs?now-mnt->writeback.oldestNs:0;
     const bool queueDue=queued && age>=static_cast<uint64_t>(g_ext2WritebackMs)*1000000;
-    if(!queueDue && !(safetyPass && (queued || mnt->pendingMetaOps || mnt->backingDirty)))return 0;
+    if(!queueDue && !(safetyPass && (queued || mnt->pendingMetaOps || mnt->backingDirty || mnt->barrierFailed)))return 0;
     const int error=Ext2Sync(mnt,Ext2SyncReason::Background);
     if(error)mnt->deferredSyncError=error;
     return error;
@@ -5327,6 +5461,33 @@ void Ext2VfsRegister()
     VfsRegisterFs("ext2", &g_ext2FsOps);
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** instance)
+{
+    if (!instance || !data || drive >= EXT2_MAX_MOUNTS || Ext2BoundDevice(drive) != data) return false;
+    return Ext2OpenBacking(drive, instance, false);
+}
+
+void Ext2PublishCheckedBacking(uint8_t drive, void* instance)
+{
+    auto* mount = static_cast<Ext2Mount*>(instance);
+    KRwLockWriteLock(&g_ext2Lock);
+    if (!mount || !mount->unpublished || drive >= EXT2_MAX_MOUNTS || g_ext2Mounts[drive])
+        __builtin_trap();
+    mount->unpublished = false;
+    g_ext2Mounts[drive] = mount;
+    KRwLockWriteUnlock(&g_ext2Lock);
+}
+
+void Ext2DiscardUnpublishedCheckedBacking(void* instance)
+{
+    auto* mount = static_cast<Ext2Mount*>(instance);
+    if (!mount) return;
+    if (!mount->unpublished || mount->backingDirty || mount->bgdtDirty) __builtin_trap();
+    Ext2FreeBacking(mount);
+}
+#endif
+
 void Ext2SetSkipPermChecks(uint8_t pdrv, bool skip)
 {
     if (pdrv >= EXT2_MAX_MOUNTS || !g_ext2Mounts[pdrv]) return;
@@ -5379,4 +5540,10 @@ extern "C" bool Ext2BindDevice(uint8_t pdrv, brook::Device* dev)
                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return empty==dev;
     brook::SerialPrintf("ext2: drive %u → '%s'\n", pdrv, dev->name);
     return true;
+}
+
+extern "C" brook::Device* Ext2BoundDevice(uint8_t pdrv)
+{
+    return pdrv < brook::EXT2_MAX_MOUNTS ?
+        __atomic_load_n(&brook::g_ext2Devices[pdrv], __ATOMIC_ACQUIRE) : nullptr;
 }

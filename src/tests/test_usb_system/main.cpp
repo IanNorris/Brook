@@ -1,4 +1,5 @@
 #include "gpt.h"
+#include "device_storage_policy.h"
 #include "usb_system_layout.h"
 #include "usb_system.h"
 #include "usb_system_fsck_policy.h"
@@ -257,6 +258,10 @@ void CheckRecordBounds() {
 }
 
 namespace brook {
+bool DeviceGenericStorageEnabled() { return false; }
+bool DeviceIsRegisteredGptAlias(Device*) { return false; }
+bool DeviceRegisterGptAlias(Device* device, const DeviceGptAlias&) { return DeviceRegister(device); }
+
 extern "C" bool DeviceRegister(Device*) {return true;}
 extern "C" bool DeviceIsRegistered(Device*) {return true;}
 extern "C" int DeviceWrite(Device*,uint64_t,const void*,uint64_t) {return -30;}

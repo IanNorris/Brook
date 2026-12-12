@@ -1,3 +1,7 @@
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "debug_pairing_worker.h"
+#include "debug_bridge_v3.h"
+#endif
 #include "core_autodump.h"
 #include "resource_limits.h"
 #include "process_fs.h"
@@ -3094,6 +3098,10 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     Process* proc = ProcessCurrent();
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     g_rtxPairingWorkerLease.Retire(proc->incarnation);
+#endif
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    DebugPairingWorkerExiting(proc);
+    DebugBridgeV3PairedReceiverExiting(proc);
 #endif
 
     // Release any held kernel rwlocks / remove from wait queues.

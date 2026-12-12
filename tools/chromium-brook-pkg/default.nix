@@ -18,6 +18,13 @@ in pkgs.symlinkJoin {
   paths = [ pkgs.chromium ];
   nativeBuildInputs = [ pkgs.makeWrapper ];
   postBuild = ''
-    wrapProgram $out/bin/chromium --run 'if [ -z "''${ALSA_CONFIG_PATH:-}" ] || [ "$ALSA_CONFIG_PATH" = /nix/etc/asound.conf ]; then export ALSA_CONFIG_PATH=${config}; fi'
+    wrapProgram "$out/bin/chromium" --run '
+      if [ -z "''${ALSA_CONFIG_PATH:-}" ] || [ "$ALSA_CONFIG_PATH" = /nix/etc/asound.conf ]; then
+        export ALSA_CONFIG_PATH=${config}
+      fi
+      if [ "$ALSA_CONFIG_PATH" = ${config} ]; then
+        set -- --alsa-output-device=default "$@"
+      fi
+    '
   '';
 }

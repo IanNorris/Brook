@@ -390,6 +390,8 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
     // Registered tables/callbacks are permanently provider-pinned. Unregistered
     // or mismatched tables cannot become a backing through this entry point.
     if(FindFsDriver(fsName)!=ops || !ops->root_object || !ops->unmount)return -95;
+    bool storageReadOnly = false;
+    if (!VfsApplyStoragePolicy(fsName, pdrv, attributes, &storageReadOnly)) return -13;
     uint64_t inheritedRestrictions = 0;
     if (visibility) {
         int error = VfsFreshMountRestrictionsLocked(ns, ops, privateData, *visibility, inheritedRestrictions);
@@ -426,6 +428,7 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
     if(proc || mqueue)mount->lockedAttributes=MountNoSuid|MountNoDev|MountNoExec;
     if(devpts)mount->lockedAttributes=MountReadOnly|MountNoSuid|MountNoExec;
     if(guardProfile || bootMetadata)mount->lockedAttributes=MountRestrictionMask;
+    if(storageReadOnly)mount->lockedAttributes |= MountReadOnly;
     mount->lockedAttributes |= inheritedRestrictions;
     StrCopy(mount->physicalRoot,"/",sizeof(mount->physicalRoot));
     mount->covered=target;VfsPathRetain(target);mount->used=true;mount->linked=true;
@@ -884,7 +887,7 @@ int VfsMountNamespaceDetach(MountNamespace* ns,const VfsPath& target)
     // Namespaces can detach their own views. Detaching a protected boot
     // volume, directly or via an ancestor, is forbidden in the initial one.
     if(ns->initial)for(const auto& mount:g_mounts) {
-        if(mount.owner!=ns || !mount.backing->systemInternal)continue;
+        if(mount.owner!=ns || !BootBackingPinned(mount.backing))continue;
         auto* ancestor=&mount;
         for(uint32_t depth=0;ancestor && depth<VFS_MAX_MOUNT_DEPTH;++depth) {
             if(ancestor==selected)return -16;

@@ -34,9 +34,7 @@
 #include "debug_epoch.h"
 #include "guard_checker_runner.h"
 #endif
-#if defined(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP_RESET)
 #include "panic_test_reset.h"
-#endif
 
 namespace brook {
 // Strong definition of vfs.cpp's weak sync failure hook: bridge-visible.
@@ -221,6 +219,12 @@ int FinalSync() {
 #endif
     if(!error){error=WritableDesktopFinalSync();KPrintf("shutdown: final sync writable-desktop=%d\n",error);}
     error=UsbSystemFinalSync(error);
+#if defined(BROOK_GENERIC_INSTALL)
+    if (!error) {
+        error = VfsFinishCheckedGenericBacking();
+        KPrintf("shutdown: final sync generic checked data=%d\n", error);
+    }
+#endif
     KPrintf("shutdown: final storage completion=%d\n",error);
     return error;
 }
@@ -626,7 +630,8 @@ void Worker(void*) {
             const auto cleanup=ProcessGetCleanupStatus();uint32_t apps=0;
             FormatCleanupStatus(cleanup,closed,births);
             if(closed&&!births&&!Census(&apps)&&!cleanup.liveUserAddressSpaces&&!cleanup.queuedProcesses&&!cleanup.queuedAddressSpaces&&!cleanup.activeFinalizers) {
-#if defined(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP_RESET)
+#if defined(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP_RESET) || \
+    defined(BROOK_GENERIC_DELL_MEDIA)
                 // The clean-marker transaction may fail after an uncertain
                 // write. Do not force a reset across shutdown's final sync.
                 PanicRecoveryResetDisarm();
@@ -1002,7 +1007,14 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
             op.automatic=automatic;op.acLoss=acLoss;op.origin=origin;started=true;
+#if defined(BROOK_GENERIC_INSTALL)
+            // Dell: only a stuck request escalates here; a fresh force restart
+            // auto-commits only when the bridge request was authenticated.
+            if(stuck&&op.phase==Phase::Closing) {
+#else
+            // RTX: every fresh force restart that reaches Closing auto-commits.
             if(forceRestart&&op.phase==Phase::Closing) {
+#endif
                 // Escalate at once when the stuck request already spent the close grace.
                 if(stuckClosing)op.closingSince=stuckSince;
                 op.forceRequested=true;op.forceClosingRestart=true;op.automatic=true;
@@ -1102,8 +1114,16 @@ void ShutdownCommand(const char* id,const char* verb,char state[24],int* error) 
 void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin) {
     HandleShutdownCommand(id,verb,state,error,false,false,origin);
 }
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
-    HandleShutdownCommand(id,verb,state,error,false,false,ShutdownOrigin::Bridge);
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated) {
+    // This is a fresh restart request. Automatic commit still requires the
+    // worker to reach Ready through app drain, service stop and final sync.
+#if defined(BROOK_GENERIC_INSTALL)
+    const bool automatic=authenticated && !strcmp(verb,"restart_force");
+#else
+    (void)authenticated; // RTX: HandleShutdownCommand escalates every fresh force restart.
+    const bool automatic=false;
+#endif
+    HandleShutdownCommand(id,verb,state,error,automatic,false,ShutdownOrigin::Bridge);
 }
 void ShutdownDesktopRequest(bool restart,ShutdownOrigin origin) {RequestDesktopPower(restart,false,origin);}
 void ShutdownRestartFromPowerMenu() {RequestDesktopPower(true,false,ShutdownOrigin::PowerMenu);}

@@ -3,8 +3,26 @@
 #include "ata_identify.h"
 
 namespace brook {
-// Pure command descriptions only: they cannot submit to a controller. The
-// read-only driver deliberately does not accept either of these opcodes.
+// Private generic writes pin a whole-sector extent. Check both the byte
+// request and every resulting DMA command, including partial-sector RMWs.
+inline bool AhciCheckedDataContains(uint64_t start, uint64_t extent, uint64_t offset, uint64_t bytes)
+{
+    return extent && !(start % 512) && !(extent % 512) && start <= ~uint64_t{0} - extent &&
+           bytes && offset >= start && offset - start < extent && bytes <= extent - (offset - start);
+}
+
+inline bool AhciCheckedDataWritePlan(const AhciReadPlan& plan, uint32_t bytes, uint64_t start,
+                                    uint64_t extent)
+{
+    if (plan.fis[2] != 0x35 || !bytes || bytes > 65536) return false;
+    const auto* fis = plan.fis;
+    const uint64_t lba = uint64_t(fis[4]) | (uint64_t(fis[5]) << 8) | (uint64_t(fis[6]) << 16) |
+                         (uint64_t(fis[8]) << 24) | (uint64_t(fis[9]) << 32) | (uint64_t(fis[10]) << 40);
+    const uint32_t sectors = uint32_t(fis[12]) | (uint32_t(fis[13]) << 8);
+    return sectors * 512 == bytes && AhciCheckedDataContains(start, extent, lba * 512, bytes);
+}
+
+// Pure command descriptions. Submission still requires driver admission.
 inline bool AhciPlanWrite(AhciReadPlan& out, uint64_t lba, uint32_t sectors,
                           uint64_t diskSectors, uint64_t dma, bool dma64) {
     if(!AhciPlanRead(out,lba,sectors,diskSectors,dma,dma64))return false;

@@ -245,7 +245,8 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH, bool p
                                   WmGetTaskbarMetrics(), ids, total, focused, buildText, g_hudMode == WmHudMode::Compact,
                                   labels, ShellServiceTrayState().itemCount, ShutdownRestartPromptStatus().pending,
                                   SystemNotificationsEnabled() &&
-                                      (SystemNoticeHasHistory() || ShellServiceTrayState().historyCount));
+                                      (SystemNoticeHasHistory() || ShellServiceTrayState().historyCount),
+                                  DebugPairingTray().enabled);
 }
 
 // Network indicator. The compositor thread refreshes this cache at most once
@@ -1437,6 +1438,10 @@ bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
         return true;
     }
     const auto l = GetTaskbarLayout(sw, sh);
+    if (l.pairing.contains(mx,my)) {
+        WmOpenRemoteDebugging();
+        return true;
+    }
     if (l.hud.contains(mx, my)) {
         WmPreferPopup(TaskbarPopup::Performance);
         g_hudMode = WmHudMode::Panel;
@@ -2013,6 +2018,7 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
         snapshot.volumeControl = g_volumeControl;
         snapshot.volumeAvailable = g_volumeAvailable;
     }
+    if (layout.pairing.w > 0) snapshot.pairingCode=DebugPairingTray().code;
     if (layout.agent.w > 0) {
         const uint8_t agent = __atomic_load_n(&g_agentIndicatorState, __ATOMIC_ACQUIRE);
         snapshot.agentShown = true;
@@ -2077,6 +2083,12 @@ static bool WmTrayTooltip(uint32_t screenW, uint32_t screenH, int32_t mx, int32_
     } else if (l.metrics[6].w && l.metrics[6].contains(mx, my)) {
         anchor = &l.metrics[6];
         DesktopThermalTooltip(text);
+    } else if (l.pairing.contains(mx,my)) {
+        anchor = &l.pairing;
+        const unsigned operators=DebugPairingTray().operators;
+        WmStrCopy(text,operators==1 ? "Remote debugging on — paired with 1 operator" :
+                       operators==2 ? "Remote debugging on — paired with 2 operators" :
+                                      "Remote debugging on — no paired operators",sizeof(text));
     } else if (l.agent.w && l.agent.contains(mx, my)) {
         anchor = &l.agent;
         AgentIndicatorTooltip(text);

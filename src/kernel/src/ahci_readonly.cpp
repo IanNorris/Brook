@@ -20,6 +20,8 @@
 #include "vfs.h"
 #include "vfs_path.h"
 #include "device.h"
+#include "device_storage_policy.h"
+#include "generic_storage_boot.h"
 #include "sync/kmutex.h"
 #include "memory/physical_memory.h"
 #include "memory/virtual_memory.h"
@@ -68,6 +70,9 @@ struct NormalIoGuard {
 bool published=false;
 uint16_t trimPayloadLimit=0;
 bool writeEnabled=false; // immutable after registration, even if quarantined
+#if defined(BROOK_GENERIC_INSTALL)
+bool genericFlushSupported=false; // identified before publishing the generic SATA parent
+#endif
 bool exportEnabled=false; // immutable boot-only opt-in
 bool staleTaskBusyLogged=false; // serialized by the ordinary or panic owner
 #if defined(BROOK_AHCI_PANIC_TEST) || defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
@@ -361,7 +366,11 @@ void ReportCommandFailure(const AhciReadPlan& plan, uint32_t expected, const cha
                  unsigned(d2h[0]), unsigned(d2h[2]), unsigned(d2h[3]));
 }
 
-bool Run(const AhciReadPlan& plan, uint32_t expected) {
+bool Run(const AhciReadPlan& plan, uint32_t expected
+#if defined(BROOK_GENERIC_INSTALL)
+         , const install_boot::VolumeExtent* privateRange = nullptr
+#endif
+         ) {
 #if defined(BROOK_AHCI_PANIC_TEST) || defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
     // Let the normal owner unwind after its current command instead of
     // starting another one while panic waits for its DMA buffer. This is a
@@ -370,9 +379,17 @@ bool Run(const AhciReadPlan& plan, uint32_t expected) {
 #endif
     bool valid=(plan.fis[2]==0xec || plan.fis[2]==0x25) && plan.commandFlags==5 &&
         plan.prdtEntries==1 && expected && plan.byteCountMinusOne+1==expected;
-    const bool isFlush=writeEnabled && plan.fis[2]==0xea && plan.commandFlags==5 &&
+    bool flushAllowed=writeEnabled, writeAllowed=writeEnabled;
+#if defined(BROOK_GENERIC_INSTALL)
+    if (privateRange) {
+        flushAllowed = genericFlushSupported;
+        writeAllowed = genericFlushSupported && AhciCheckedDataWritePlan(
+            plan, expected, privateRange->start, privateRange->length);
+    }
+#endif
+    const bool isFlush=flushAllowed && plan.fis[2]==0xea && plan.commandFlags==5 &&
         !plan.prdtEntries && !expected;
-    valid=valid || isFlush || (writeEnabled && plan.fis[2]==0x35 &&
+    valid=valid || isFlush || (writeAllowed && plan.fis[2]==0x35 &&
         plan.commandFlags==(5u|(1u<<6)) && plan.prdtEntries==1 && expected && plan.byteCountMinusOne+1==expected);
     const bool isTrim=writeEnabled && trimPayloadLimit && plan.fis[2]==0x06 &&
         plan.fis[3]==1 && plan.commandFlags==(5u|(1u<<6)) && plan.prdtEntries==1 &&
@@ -444,9 +461,18 @@ int Read(Device*,uint64_t offset,void* output,uint64_t length) {
     return ReadBytes(offset,output,length);
 }
 struct AhciByteIo {
+#if defined(BROOK_GENERIC_INSTALL)
+    const install_boot::VolumeExtent* privateRange = nullptr;
+#endif
     bool read(uint64_t lba,uint32_t count,uint8_t*) { return ReadBlocks(lba,count); }
     bool write(uint64_t lba,uint32_t count,const uint8_t*) {
-        AhciReadPlan p{};return AhciPlanWrite(p,lba,count,status.sectors,dmaPhys+dataOffset,dma64) && Run(p,count*512);
+        AhciReadPlan p{};
+        if (!AhciPlanWrite(p,lba,count,status.sectors,dmaPhys+dataOffset,dma64)) return false;
+        return Run(p,count*512
+#if defined(BROOK_GENERIC_INSTALL)
+                   ,privateRange
+#endif
+                   );
     }
 };
 int Write(Device*,uint64_t offset,const void* data,uint64_t len) {
@@ -632,8 +658,12 @@ void InstallCompletionIrq() {
 }
 }
 
-void AhciReadOnlyInit() {
-    auto* marker=VfsOpen("/etc/ahci-read-only");if(!marker)return;VfsClose(marker);
+void AhciReadOnlyInit(const BootInstallStorage* genericAnchor) {
+    const bool generic = DeviceGenericStorageEnabled();
+    if (generic && (!genericAnchor || !BootInstallStorageValid(*genericAnchor))) return;
+    if (!generic) {
+        auto* marker=VfsOpen("/etc/ahci-read-only");if(!marker)return;VfsClose(marker);
+    }
     status.requested=true;status.reason="AHCI observation unavailable";
     const auto& observed=AhciObserveRead();hba=AhciObserveMappedPage();
     if(!observed.valid || observed.controllerCount!=1 || !hba)return;
@@ -644,6 +674,11 @@ void AhciReadOnlyInit() {
         if(d.bus==observed.bus && d.dev==observed.slot && d.fn==observed.function){pci=d;found=true;break;}
     }
     if(!found){status.reason="AHCI PCI identity changed";return;}
+    if (generic && (genericAnchor->segment || genericAnchor->bus != pci.bus ||
+        genericAnchor->device != pci.dev || genericAnchor->function != pci.fn)) {
+        status.reason = "AHCI controller does not match firmware boot path";
+        return;
+    }
     const uint16_t original=PciConfigRead16(pci.bus,pci.dev,pci.fn,4);
     if(original==0xffffu){status.reason="AHCI PCI command unavailable";return;}
     // Establish MMIO decode without changing bus mastering until every port
@@ -678,6 +713,9 @@ void AhciReadOnlyInit() {
         if((link&15u)==3 && ((link>>8)&15u)==1) {selected=i;++active;}
     }
     if(active!=1){PciCommand(original);status.reason="expected one active SATA link";return;}
+    if (generic && !GenericSataAnchorMatches(*genericAnchor, 0, pci.bus, pci.dev, pci.fn, selected)) {
+        PciCommand(original);status.reason = "AHCI port does not match firmware boot path";return;
+    }
     HandoffIo handoff;uint32_t failurePort=0;
     const auto stopped=QuiesceFirmware(handoff,pi,maxPorts,failurePort);
     if(stopped!=HandoffResult::Ok) {
@@ -730,6 +768,17 @@ void AhciReadOnlyInit() {
     status.sectors=info.sectors;status.logicalSectorBytes=info.logicalSectorBytes;
     status.physicalSectorBytes=info.physicalSectorBytes;memcpy(status.model,info.model,sizeof(status.model));
     memcpy(status.serial,info.serial,sizeof(status.serial));
+    if (generic) {
+#if defined(BROOK_GENERIC_INSTALL)
+        genericFlushSupported = AtaSupportsFlushExt(dma + dataOffset, 512);
+#endif
+        KMutexInit(&ioLock);
+        if (!DeviceRegister(&device)) { Quarantine("AHCI generic block registration failed");return; }
+        status.ready = true;
+        status.reason = "firmware-anchored AHCI device ready (read-only)";
+        __atomic_store_n(&published, true, __ATOMIC_RELEASE);
+        return;
+    }
     AhciWriteTarget target{};bool targetPresent=false;
     const bool parsed=ReadWriteTarget(target,targetPresent);
     const bool flushExt=AtaSupportsFlushExt(dma+dataOffset,512);
@@ -993,8 +1042,54 @@ int AhciPhysicalBlockToolsFinalSync() {
     return result;
 }
 #endif
+Device* AhciGenericBootParent(const BootInstallStorage& anchor) {
+    if (!DeviceGenericStorageEnabled() || !__atomic_load_n(&published, __ATOMIC_ACQUIRE) ||
+        !GenericSataAnchorMatches(anchor, 0, pci.bus, pci.dev, pci.fn, status.port))
+        return nullptr;
+    KMutexLock(&ioLock);
+    const bool ready = status.ready && !writeEnabled && status.logicalSectorBytes == anchor.espBlockSize;
+    KMutexUnlock(&ioLock);
+    return ready && DeviceGenericParentIdentity(&device) ? &device : nullptr;
+}
+
+#if defined(BROOK_GENERIC_INSTALL)
+static bool GenericAhciScopeValid(const GenericAhciWriteScope& scope)
+{
+    const auto range = scope.Bytes();
+    const auto physical = status.physicalSectorBytes;
+    return scope.Parent() == &device && status.ready && !status.quarantined &&
+        genericFlushSupported && !writeEnabled && physical >= 512 && status.logicalSectorBytes == 512 &&
+        !(range.start % physical) && !(range.length % physical) &&
+        status.sectors <= ~uint64_t{0} / 512 && range.length &&
+        range.start < status.sectors * 512 && range.length <= status.sectors * 512 - range.start;
+}
+
+int AhciGenericDataWrite(const GenericAhciWriteScope& scope, uint64_t offset, const void* input, uint64_t length)
+{
+    if (!DeviceGenericStorageEnabled() || !__atomic_load_n(&published, __ATOMIC_ACQUIRE)) return -30;
+    NormalIoGuard guard;
+    const auto range = scope.Bytes();
+    if (!guard.admitted || !GenericAhciScopeValid(scope) ||
+        !AhciCheckedDataContains(range.start, range.length, offset, length)) return -30;
+    AhciByteIo bytes{&range};
+    return AhciByteWrite(bytes, offset, input, length, status.sectors, dma + dataOffset);
+}
+
+int AhciGenericDataFlush(const GenericAhciWriteScope& scope)
+{
+    if (!DeviceGenericStorageEnabled() || !__atomic_load_n(&published, __ATOMIC_ACQUIRE)) return -30;
+    NormalIoGuard guard;
+    if (!guard.admitted || !GenericAhciScopeValid(scope)) return -30;
+    const auto range = scope.Bytes();
+    AhciReadPlan plan{};
+    return AhciPlanFlush(plan, true) && Run(plan, 0, &range) ? 0 : -5;
+}
+#endif
+
 int AhciReadOnlySector(uint64_t lba,void* output) {
     if(!output || !__atomic_load_n(&published,__ATOMIC_ACQUIRE))return -22;
+    if (DeviceGenericStorageEnabled())
+        return lba <= (~uint64_t{0}) / 512 ? device.ops->read(&device, lba * 512, output, 512) : -22;
     NormalIoGuard guard;
     if(!guard.admitted)return -5;
     if(!status.ready || lba>=status.sectors)return -22;
@@ -1007,7 +1102,7 @@ bool AhciPanicTestFatCandidate() {
     return panicTestFat && __atomic_load_n(&published,__ATOMIC_ACQUIRE);
 }
 bool AhciPanicTestMapSectors(const uint64_t* sectors,uint32_t count,uint64_t first,uint64_t length) {
-    if(!panicTestFat || panicTestReady || !sectors || count!=PanicJournalSectors ||
+    if(DeviceGenericStorageEnabled() || !panicTestFat || panicTestReady || !sectors || count!=PanicJournalSectors ||
        !__atomic_load_n(&published,__ATOMIC_ACQUIRE) || !length ||
        first>=status.sectors || length>status.sectors-first)return false;
     NormalIoGuard guard;if(!guard.admitted || !status.ready)return false;
@@ -1052,7 +1147,7 @@ bool AhciGuardPanicRecoveryMapSectors(const uint64_t* sectors,uint32_t count,uin
 }
 #endif
 void AhciPanicReserveBeforeHalt() {
-    if(!panicTestReady)return;
+    if(DeviceGenericStorageEnabled() || !panicTestReady)return;
     const auto request=panicGate.RequestPanic();
     if(request==AhciPanicGate::Request::Unavailable)return;
     panicReservationRequested=true;
@@ -1113,7 +1208,7 @@ static void RecoverGateFromParkedOwner() {
 }
 void AhciPanicTestCapture() {
     const uint8_t* packet=nullptr;uint32_t bytes=0;
-    if(!panicTestReady || !PanicCapturedPacket(&packet,&bytes))return;
+    if(DeviceGenericStorageEnabled() || !panicTestReady || !PanicCapturedPacket(&packet,&bytes))return;
     RecoverGateFromParkedOwner();
     if(!(panicReservationRequested?panicGate.PanicOwned():panicGate.EnterPanic())) {
 #if defined(BROOK_SSD_AUTO_RECOVERY)
@@ -1165,7 +1260,8 @@ int AhciReadOnlyExportRead(uint64_t offset,void* output,uint32_t length) {
     if(!__atomic_load_n(&published,__ATOMIC_ACQUIRE) || !exportEnabled || writeEnabled)return -30;
     if(!output || !length || length>BROOK_AHCI_EXPORT_CHUNK || (length&511) || (offset&511) ||
        offset>status.sectors*512 || length>status.sectors*512-offset)return -22;
-    const int result=Read(&device,offset,output,length);
+    const int result=DeviceGenericStorageEnabled() ?
+        device.ops->read(&device,offset,output,length) : Read(&device,offset,output,length);
     return result==int(length)?result:-5;
 }
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS)

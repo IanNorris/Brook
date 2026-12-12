@@ -76,6 +76,13 @@ static const BlockDeviceOps g_immutableRamdiskOps={
     RamdiskRead,ImmutableRamdiskWrite,ImmutableRamdiskIoctl,RamdiskClose,RamdiskBlockCount,RamdiskBlockSize
 };
 
+bool RamdiskUsesMemoryBacking(const Device* dev)
+{
+    return dev && dev->type == DeviceType::Block &&
+        (dev->ops == reinterpret_cast<const DeviceOps*>(&g_ramdiskOps) ||
+         dev->ops == reinterpret_cast<const DeviceOps*>(&g_immutableRamdiskOps));
+}
+
 // ---- Factory ----
 
 Device* RamdiskCreate(void* data, uint64_t size, uint32_t blockSize, const char* name)

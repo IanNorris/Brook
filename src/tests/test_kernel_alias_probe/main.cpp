@@ -21,6 +21,11 @@ int main(){
     t.data[1][0]=0x3001;assert(InspectKernelAlias(t,0x1000,va,out) && out.present && !out.writable);
     t.data[1][0]=0x3003;t.data[3][pt]=0x56789001;
     assert(InspectKernelAlias(t,0x1000,va,out) && out.present && !out.writable);
+    t.data[0][0]|=4;t.data[1][0]|=4;t.data[2][(va>>21)&511]|=4;t.data[3][pt]|=4;
+    assert(InspectKernelAlias(t,0x1000,va,out) && out.user);
+    t.data[1][0]&=~4ull;
+    assert(InspectKernelAlias(t,0x1000,va,out) && !out.user);
+    t.data[0][0]&=~4ull;t.data[2][(va>>21)&511]&=~4ull;
     t.data[3][pt]=0x56789003;
     for(unsigned pat=0;pat<8;++pat){
         uint64_t flags=3|uint64_t(pat&1)<<3|uint64_t((pat>>1)&1)<<4|uint64_t((pat>>2)&1)<<7;

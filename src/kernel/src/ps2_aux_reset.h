@@ -19,6 +19,8 @@ struct Ps2AuxResetOutcome {
     Ps2AuxReset result;
     uint8_t selfTest;  // 0xAA ok, 0xFC failed, 0 none
     uint8_t deviceId;
+    uint8_t firstReply{}; // 0xFA ACK, 0xAA direct BAT or another observed byte
+    bool firstPresent{}, idPresent{};
 };
 
 // A device ACKs a command within 25 ms; no byte at all after this means no
@@ -56,6 +58,7 @@ Ps2AuxResetOutcome Ps2AuxResetDevice(Io& io)
     io.Out(0x60, 0xFF);
     if (!Ps2WaitRead(io, kPs2AuxAckMs)) return {Ps2AuxReset::NoDevice, 0, 0};
     uint8_t first = io.In(0x60);
+    const uint8_t firstReply=first;
     const uint64_t start = io.NowMs();
     // Normally 0xFA then 0xAA 0x00. Skip ACK/resend bytes; a device that
     // answers 0xAA directly (no ACK) is accepted too.
@@ -63,13 +66,14 @@ Ps2AuxResetOutcome Ps2AuxResetDevice(Io& io)
         if (first == 0xAA || first == 0xFC) break;
         const uint64_t spent = io.NowMs() - start;
         if (spent >= kPs2AuxBatMs || !Ps2WaitRead(io, kPs2AuxBatMs - spent))
-            return {Ps2AuxReset::Timeout, 0, 0};
+            return {Ps2AuxReset::Timeout, 0, 0, firstReply, true};
         first = io.In(0x60);
     }
-    if (first == 0xFC) return {Ps2AuxReset::SelfTestFailed, 0xFC, 0};
+    if (first == 0xFC) return {Ps2AuxReset::SelfTestFailed, 0xFC, 0, firstReply, true};
     uint8_t id = 0;
-    if (Ps2WaitRead(io, 100)) id = io.In(0x60);
-    return {Ps2AuxReset::Ok, 0xAA, id};
+    const bool haveId=Ps2WaitRead(io, 100);
+    if (haveId) id = io.In(0x60);
+    return {Ps2AuxReset::Ok, 0xAA, id, firstReply, true, haveId};
 }
 
 // After a failed auxiliary init: disable the port, mask its interrupt and

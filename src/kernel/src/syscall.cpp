@@ -2,6 +2,13 @@
 #include "brook_core_dump.h"
 #include "gdt.h"
 #include "chrome_shell_wire.h"
+#include "../../shared/brook_debug_pairing_ui.h"
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+#include "../../shared/brook_debug_pairing_worker.h"
+#include "../../shared/brook_debug_pairing_receiver.h"
+#include "debug_bridge_v3.h"
+#include "debug_pairing_worker.h"
+#endif
 #include "shell_service.h"
 #include "../../shared/brook_pointer.h"
 #include "../../shared/brook_outputs.h"
@@ -697,6 +704,14 @@ void SyscallTableInit()
     g_syscallTable[BROOK_SYS_AHCI_EXPORT] = sys_brook_ahci_export;
     g_syscallTable[BROOK_SYS_SYSTEM_MESSAGE] = sys_brook_system_message;
     g_syscallTable[BROOK_SYS_CORE_DUMP] = sys_brook_core_dump;
+#if !defined(BROOK_RTX_PAIRING_RUNTIME)
+    // The RTX runtime registers its own pairing UI above.
+    g_syscallTable[BROOK_SYS_DEBUG_PAIRING_UI] = sys_brook_debug_pairing_ui;
+#endif
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+    g_syscallTable[BROOK_SYS_DEBUG_PAIRING_WORKER] = sys_brook_debug_pairing_worker;
+    g_syscallTable[BROOK_SYS_DEBUG_PAIRING_RECEIVER] = sys_brook_debug_pairing_receiver;
+#endif
     g_syscallTable[0xB40]                = sys_brook_pageable_memory;
     g_syscallTable[BROOK_SYS_WM_APPEARANCE] = sys_brook_wm_appearance;
     g_syscallTable[BROOK_SYS_FEATURE_CONTROL] = sys_brook_feature_control;

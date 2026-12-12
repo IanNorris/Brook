@@ -1,0 +1,61 @@
+Test project /data/Programming/Codex/Brook/build/dell-aux-diagnostics-10dec/build/host-tests
+      Start  19: test_generic_startup_default
+ 1/28 Test  #19: test_generic_startup_default ...............   Passed    0.00 sec
+      Start  20: test_generic_startup_early
+ 2/28 Test  #20: test_generic_startup_early .................   Passed    0.00 sec
+      Start  21: test_generic_startup_keyless
+ 3/28 Test  #21: test_generic_startup_keyless ...............   Passed    0.00 sec
+      Start  22: test_generic_startup_recovery
+ 4/28 Test  #22: test_generic_startup_recovery ..............   Passed    0.00 sec
+      Start  23: test_generic_startup_recovery-invalid
+ 5/28 Test  #23: test_generic_startup_recovery-invalid ......   Passed    0.00 sec
+      Start  24: test_generic_startup_recovery-early
+ 6/28 Test  #24: test_generic_startup_recovery-early ........   Passed    0.00 sec
+      Start  25: test_generic_startup_recovery-keyless
+ 7/28 Test  #25: test_generic_startup_recovery-keyless ......   Passed    0.00 sec
+      Start  26: test_generic_startup_failed-early
+ 8/28 Test  #26: test_generic_startup_failed-early ..........   Passed    0.00 sec
+      Start  27: test_generic_startup_degraded
+ 9/28 Test  #27: test_generic_startup_degraded ..............   Passed    0.00 sec
+      Start  28: test_generic_startup_headless
+10/28 Test  #28: test_generic_startup_headless ..............   Passed    0.00 sec
+      Start  29: test_generic_startup_desktop-failed
+11/28 Test  #29: test_generic_startup_desktop-failed ........   Passed    0.00 sec
+      Start  30: test_generic_startup_early-posix
+12/28 Test  #30: test_generic_startup_early-posix ...........   Passed    0.00 sec
+      Start  31: test_generic_startup_marker-directory
+13/28 Test  #31: test_generic_startup_marker-directory ......   Passed    0.00 sec
+      Start  32: test_generic_startup_marker-symlink
+14/28 Test  #32: test_generic_startup_marker-symlink ........   Passed    0.00 sec
+      Start  33: test_generic_startup_marker-special
+15/28 Test  #33: test_generic_startup_marker-special ........   Passed    0.00 sec
+      Start  34: test_generic_startup_marker-vnode-device
+16/28 Test  #34: test_generic_startup_marker-vnode-device ...   Passed    0.00 sec
+      Start  35: test_generic_startup_optional-types
+17/28 Test  #35: test_generic_startup_optional-types ........   Passed    0.00 sec
+      Start  36: test_generic_startup_identity
+18/28 Test  #36: test_generic_startup_identity ..............   Passed    0.00 sec
+      Start  37: test_generic_startup_identity-zero
+19/28 Test  #37: test_generic_startup_identity-zero .........   Passed    0.00 sec
+      Start  38: test_generic_startup_identity-symlink
+20/28 Test  #38: test_generic_startup_identity-symlink ......   Passed    0.00 sec
+      Start  39: test_generic_startup_identity-sync-fail
+21/28 Test  #39: test_generic_startup_identity-sync-fail ....   Passed    0.00 sec
+      Start  40: test_generic_startup_identity-recovery
+22/28 Test  #40: test_generic_startup_identity-recovery .....   Passed    0.00 sec
+      Start  41: test_generic_startup_diagnostic-xhci
+23/28 Test  #41: test_generic_startup_diagnostic-xhci .......   Passed    0.00 sec
+      Start  42: test_generic_startup_diagnostic-absent
+24/28 Test  #42: test_generic_startup_diagnostic-absent .....   Passed    0.00 sec
+      Start  43: test_generic_startup_diagnostic-off
+25/28 Test  #43: test_generic_startup_diagnostic-off ........   Passed    0.00 sec
+      Start 117: test_ps2_aux_reset
+26/28 Test #117: test_ps2_aux_reset .........................   Passed    0.01 sec
+      Start 214: test_xhci_ownership
+27/28 Test #214: test_xhci_ownership ........................   Passed    0.00 sec
+      Start 305: test_lastlog_format
+28/28 Test #305: test_lastlog_format ........................   Passed    0.00 sec
+
+100% tests passed, 0 tests failed out of 28
+
+Total Test time (real) =   0.05 sec

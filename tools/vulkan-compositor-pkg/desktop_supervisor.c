@@ -155,6 +155,7 @@ int main(int argc,char **argv){
     struct sigaction action={0};action.sa_handler=stop;sigemptyset(&action.sa_mask);
     if(sigaction(SIGTERM,&action,NULL) || sigaction(SIGINT,&action,NULL))return 1;
     struct DesktopRestartPolicy restart={.retry_s=1};
+    unsigned noVulkanExits=0;
     while(!stopping){
         uint64_t started_ns=0,finished_ns=0;
         const bool started_ok=monotonic_ns(&started_ns);
@@ -185,6 +186,11 @@ int main(int argc,char **argv){
             // Renderer rejected a permanent configuration, including dual-head.
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined this configuration\n");
             notice_glass_fallback();
+            return 0;
+        }
+        if(pid>0 && desktop_no_vulkan_give_up(&noVulkanExits,status)){
+            fprintf(stderr,"DESKTOP_SUPERVISOR_GIVE_UP no usable Vulkan device in %u consecutive renderer starts; "
+                    "not restarting (the software desktop stays)\n",noVulkanExits);
             return 0;
         }
         const bool finished_ok=monotonic_ns(&finished_ns);

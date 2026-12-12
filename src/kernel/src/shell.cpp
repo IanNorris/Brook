@@ -16,6 +16,7 @@
 
 #include "shell.h"
 #include "fault_signal_log.h"
+#include "generic_startup.h"
 #include "gpu_window_peer_retirement.h"
 #include "nv_glass_vblank_control.h"
 #include "shutdown.h"
@@ -236,7 +237,11 @@ static constexpr const char* g_defaultEnvp[] = {
           "/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin:"
           "/boot/BIN:/boot/bin:/data/bin:/usr/bin:/bin",
     "TERM=linux",
+#if defined(BROOK_GENERIC_INSTALL)
+    "SHELL=/nix/profile/bin/bash",
+#else
     "SHELL=/boot/BIN/BASH",
+#endif
     "USER=root",
     "LOGNAME=root",
     "SSL_CERT_FILE=/nix/etc/ssl/certs/ca-bundle.crt",
@@ -406,6 +411,7 @@ static bool DellVulkanAvailable() {
     }
     return true;
 }
+bool ShellDellVulkanAvailable() { return DellVulkanAvailable(); }
 static bool DellMesaAvailable() {
     const char* paths[]={
         "/nix/store/9kypdl7xqn01sis0ly591wmnsa7hm509-mesa-26.0.6/lib/dri/iris_dri.so",
@@ -940,12 +946,34 @@ static void WallpaperLoaderThread(void* /*arg*/)
 {
     using namespace brook;
     struct FinishAssets { ~FinishAssets(){CompositorBootAssetsPending(false);} } finish;
-    VnodeStat st;
-    if (VfsStatPath("/boot/WALLPAPER.RAW", &st) != 0 || st.size <= 8)
+    // A generic install keeps its full-resolution wallpaper in the checked
+    // store; the 8 MiB capsule INITRD only has room for a reduced copy.
+    static const char* const candidates[] = {
+#if defined(BROOK_GENERIC_INSTALL)
+        "/nix/boot/WALLPAPER.RAW",
+#endif
+        "/boot/WALLPAPER.RAW",
+    };
+    VnodeStat st{};
+    const char* path = nullptr;
+    for (const char* candidate : candidates)
     {
-        KLog("wallpaper: file not found or too small");
+        VnodeStat info{};
+        if (VfsLstatPath(candidate, &info) == 0 && !info.isDir && !info.isSymlink && info.size > 8 &&
+            info.size <= 8 + 3840ull * 2160 * 4)
+        {
+            st = info;
+            path = candidate;
+            break;
+        }
+    }
+    if (!path)
+    {
+        KLog("wallpaper: no usable WALLPAPER.RAW (%u location%s checked)",
+             unsigned(sizeof(candidates) / sizeof(candidates[0])), sizeof(candidates) > sizeof(candidates[0]) ? "s" : "");
         return;
     }
+    KLog("wallpaper: loading %s (%llu bytes)", path, st.size);
 
     auto* pixels = static_cast<uint32_t*>(kmalloc(st.size));
     if (!pixels)
@@ -954,7 +982,7 @@ static void WallpaperLoaderThread(void* /*arg*/)
         return;
     }
 
-    Vnode* vn = VfsOpen("/boot/WALLPAPER.RAW", 0);
+    Vnode* vn = VfsOpen(path, 0);
     if (!vn)
     {
         kfree(pixels);
@@ -2195,7 +2223,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     return proc;
 }
 
-static int ExecScript(const char* path, BootScriptOrigin boot)
+static int ExecScript(const char* path, BootScriptOrigin boot, bool checkedDesktopBoot = false)
 {
     ShellDispatchGuard dispatch;
     Vnode* vn = VfsOpen(path, 0);
@@ -2235,7 +2263,7 @@ static int ExecScript(const char* path, BootScriptOrigin boot)
             const bool driver = argc >= 2 && StrEq(argv[0], "modload");
             const bool policy = argc >= 2 && StrEq(argv[0], "sched") &&
                 !StrEq(argv[1], "yield-fast") && !StrEq(argv[1], "wake-idle") && !StrEq(argv[1], "yield-native");
-            if (StrEq(path, "/boot/INIT.RC") && (driver || policy)) {
+            if ((checkedDesktopBoot || StrEq(path, "/boot/INIT.RC")) && (driver || policy)) {
                 if (argc == 3 && StrEq(argv[2], "--optional")) continue;
                 BootModuleRequiredFailure(driver ? "driver module" : "scheduler policy", argv[1]);
             }
@@ -2264,6 +2292,19 @@ int ShellExecGuardedDesktop()
 {
     return ExecScript("/boot/INIT.RC", BootScriptOrigin::GuardedDesktop);
 }
+
+#if defined(BROOK_GENERIC_INSTALL)
+int ShellExecCheckedDesktop()
+{
+    if (!GenericDesktopReady()) return -1;
+    VnodeStat directory{}, script{};
+    if (VfsLstatPath(GenericInstalledBootDir, &directory) || !directory.isDir || directory.isSymlink ||
+        VfsLstatPath(GenericInstalledInitPath, &script) || script.isDir || script.isSymlink ||
+        (script.mode & 0170000) != 0100000)
+        return -1;
+    return ExecScript(GenericInstalledInitPath, BootScriptOrigin::None, true);
+}
+#endif
 
 int ShellExecString(const char* script)
 {

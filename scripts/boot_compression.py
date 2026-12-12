@@ -39,12 +39,17 @@ def lz4():
     return lib
 
 
-def compress(data, kind, signer, maximum):
+def compress(data, kind, signer, maximum, *, high_compression=False):
     if not MIN_SIZE[kind] <= len(data) <= maximum:
         raise ValueError('boot payload size is outside the allowed range')
     lib = lz4()
     target = ctypes.create_string_buffer(lib.LZ4_compressBound(len(data)))
-    size = lib.LZ4_compress_default(data, target, len(data), len(target))
+    if high_compression:
+        encode = lib.LZ4_compress_HC
+        encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        size = encode(data, target, len(data), len(target), 12)
+    else:
+        size = lib.LZ4_compress_default(data, target, len(data), len(target))
     if size <= 0:
         raise ValueError('LZ4 compression failed')
     if not MIN_SIZE[kind] <= size + PREFIX_SIZE < len(data):

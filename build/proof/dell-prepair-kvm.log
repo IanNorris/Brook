@@ -1,0 +1,22 @@
+# Pre-paired Dell bridge KVM proof 2026-12-10T18:34:37+00:00
+Disk: reflink copy of /data/Programming/Brook/dell-smoke/unified-9dec/kvm/dell-prod-kvm-install-fix-2/installed.raw (fixture-signed unified e9e9844c, kernel 775a8cd6, raw INITRD 91d5b368), booted snapshot=on, KVM, 4 GiB, -nic none.
+Only change: ESP BROOK.CFG gained, after [slots] confirmed=A:
+> [operators]
+> key=6408c41cb81a4024636b0761dd9a66f823a6a040c4ffbe5759d3ada77659bccc
+Operator policy file sha256: 14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9 (RTX 73ebb612 INITRD ETC/bridge-v3-operators, policy 5f4f4429-public; same digest as rtx_unified.py PUBLIC_POLICY_SHA)
+Serial excerpt:
+Brook signed slot A: verified
+BRIDGE_V3_LOCAL build=e9e9844c1 boot_id=76027f6236018c39d6e82ddcc1f6aaf2 operators=1 ready=1
+BRIDGE_V3_LOCAL policy_sha256=14bc01487da41a7ecc68bd0b0ad2c6f76e3c876f221b352f710a02e8f50c0be9
+BRIDGE_V3_LOCAL initrd_sha256=91d5b368a73063410fadae33bf33e7928c9e85aef55c932506ecec9048d44e8c
+[1245] generic-startup: default normal xHCI deferred to checked /nix
+ELF HASH: /nix/boot/BRKPAIR.ELF size=448128 hash=0xb25a89bb40fb7138 entry=0x401fee
+DEBUG_TCP: spawned pid=29
+DEBUG_TCP: listening on port 1234
+[31565] generic-startup: loading full xHCI from checked /nix
+[31757] generic-startup: checked desktop script completed status=0
+Control (same disk without [operators], dell-prod-kvm-normal-fix-2/serial.log):
+BRIDGE_V3_LOCAL build=e9e9844c1 boot_id=7376a315d1cbb977d092062dc6adcf5d operators=0 ready=0
+Compiled allowlist probe: cmake -DBROOK_GENERIC_INSTALL=ON -DBROOK_BRIDGE_V3_OPERATOR_KEYS_FILE=<this file> -> CMake Error at CMakeLists.txt:17: Generic installs obtain bridge operators from the validated boot ESP handoff
+Unchanged set: (cd build/unsigned-dell-input-diagnostics-918adde1 && sha256sum -c SHA256SUMS) 11/11 OK; SHA256SUMS sha256 e83d5935fc810aef36d04b093e0aaef4b14af5f7bbf0fa150fcdc0861e3617f2
+Focused host tests rerun: test_ps2_aux_reset, test_xhci_ownership, test_lastlog_format PASS (3/3)

@@ -1,0 +1,30 @@
+Dell diagnostics d2cebb48 visit-2 KVM rehearsal (10 Dec), disposable key only
+==============================================================================
+Disposable Ed25519 key generated in scratch, public a5ddb8e34d07bccbb30739b82bb7d2b7ddd159db99ffb5896d910269c0a99755;
+private key shredded after use. No pre-existing private key read.
+Fixture EFI from frozen 3e472c44 source with the fixture pin: 26d2f7203ee5647d951148d3f7f61bba9b514f5e31042616cae9f0f3165c484a
+(control build reproduced production 3e472c443b13fb6c3f4b63c72b33b9ffd696e94664964f6facd98afdd6bf1022).
+Base disk: reflink of unified-9dec kvm/dell-prod-kvm-install-fix-2/installed.raw; A/B/Recovery re-signed for the fixture key.
+Visit-1 state applied first: BROOK.CFG with trial=B, trial-id=1001, [operators] key=6408c41c... (RTX public policy).
+Kit: dell-diag-kit.py messages on unsigned-dell-input-diagnostics-d2cebb48 with the fixture INSTALL.INV;
+     capsule signing message byte-identical to the production kit's (inventory is in the pair only).
+Stage: rehearsal-stage.sh disk normal kit fixture.pub bridge-v3-operators-rtx-public 1002 -> slot B verified
+     (INITRD 1abb0e59..., KERNEL d7ade81d..., PAIR 625c4240...); BROOK.CFG diff: trial-id=1001 -> 1002 only.
+Boot (rehearsal-kvm.py ... hotplug; KVM 4 GiB, qemu-xhci + usb-mouse, no NIC):
+  Brook signed slot A: verified
+  Brook signed slot B: verified
+  Trial attempt recorded and verified; booting trial slot once.
+  BRIDGE_V3_LOCAL build=87abc154e ... operators=1 ready=1
+  BRIDGE_V3_LOCAL initrd_sha256=326f341b0a49dbedb0ac6c48ff3ba23d5775de98cdb1db0d7d551cadd72eef60
+  DEBUG_TCP: listening on port 1234
+  generic-startup: loading full xHCI from the verified diagnostic INITRD
+  module: loading '/drivers/XHCIDIAG.MOD' (744152 bytes)
+  BOOT_POINTER usb_bound ... port=5 vid=1575 pid=1     (boot mouse)
+  [QMP device_add usb-mouse after the desktop script completed]
+  BOOT_POINTER usb_bound ... port=6 vid=1575 pid=1     (late device: hot-plug worker running)
+  WM: launcher shutdown confirmed; clean guest shutdown
+Note: a late device logs usb_bound but not "xhci: USB mouse registered" (that line is boot-time only);
+the first attempt keyed on that line and was aborted, the rerun on a fresh disk keyed on usb_bound.
+Not rehearsed this round: the fallback-to-A boot (unchanged A, proven in the d2ea6990 rehearsal).
+QEMU has no Synaptics: touchpad behaviour is only provable on the Dell.
+Serial log: dell-diag-rehearsal-d2cebb48-serial.log. Disks, key and signatures deleted.

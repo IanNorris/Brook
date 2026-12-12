@@ -19,6 +19,7 @@
 #include "core_live_dump.h"
 #include "fault_signal_log.h"
 #include "lastlog.h"
+#include "dell_input_diagnostics.h"
 #include "desktop_identity.h"
 namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart(); }
 #ifdef BROOK_DELL_ACPI_MONITOR
@@ -62,10 +63,18 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ahci_observe.h"
 #include "hda_observe.h"
 #include "native_tsc_observe.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "device_storage_policy.h"
+#include "generic_storage_boot.h"
+#include "generic_running_pair.h"
+#include "generic_data_check.h"
+#include "generic_startup.h"
+#endif
 #include "ahci_readonly.h"
 #include "ramdisk.h"
 #include "fatfs_glue.h"
 #include "vfs.h"
+#include "cpu_idle.h"
 #include "vfs_path.h"
 #include "tmpfs.h"
 #include "posix_mqueue.h"
@@ -113,7 +122,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "vmware_tools.h"
 #include "vdso.h"
 #include "watchdog.h"
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
 #include "debug_overlay.h"
 #endif
 #if defined(BROOK_BRIDGE_V3)
@@ -153,14 +162,27 @@ static void ConfigureResolverFile()
     // event. Change the size on every rewrite with one extra newline.
     static uint32_t lastLength=0;
     if(length==lastLength)text[length++]='\n';
+    // Normally the initrd seeds the file. An image without the seed (the
+    // generic Dell capsule template had none) must still get one: create it
+    // on the initrd rather than leave every glibc resolver on 127.0.0.1.
+    bool created=false;
     auto* file=brook::VfsOpen("/etc/resolv.conf",brook::VFS_O_WRITE|brook::VFS_O_TRUNC);
+    if(!file){
+        file=brook::VfsOpen("/etc/resolv.conf",brook::VFS_O_WRITE|brook::VFS_O_TRUNC|brook::VFS_O_CREATE);
+        created=file!=nullptr;
+    }
     uint64_t offset=0;
     const int written=file?brook::VfsWrite(file,text,length,&offset):-2;
     if(file)brook::VfsClose(file);
     if(written==static_cast<int>(length))lastLength=length;
-    if(written!=static_cast<int>(length))
-        brook::SerialPrintf("net: resolver file update failed (%d); rebuild initrd if missing\n",written);
-    else brook::SerialPrintf("net: retained resolver configuration ready (%u bytes)\n",length);
+    else g_resolverDns=0; // let the refresh worker retry
+    const uint32_t shown=address;
+    static unsigned failures=0;
+    if(written!=static_cast<int>(length)){
+        if(failures++<3)brook::KLog("net: resolver file update failed (%d) nameserver=%u.%u.%u.%u; retrying",written,
+                    shown>>24,(shown>>16)&255,(shown>>8)&255,shown&255);
+    } else brook::KLog("net: resolver configuration %s nameserver=%u.%u.%u.%u (%u bytes)",
+                     created?"created (initrd had no seed)":"ready",shown>>24,(shown>>16)&255,(shown>>8)&255,shown&255,length);
 }
 
 // DHCP may bind after the boot-time write (background DHCP on hardware):
@@ -694,7 +716,25 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::ProcFsInit();
     brook::ProcFsVfsRegister();  // register "procfs" filesystem driver
     brook::NetInit();
-#if defined(BROOK_BRIDGE_V3)
+#if defined(BROOK_GENERIC_INSTALL)
+    if (!brook::DeviceEnableGenericStorage())
+        KernelPanic("generic storage admission could not start before disk registration");
+    brook::BootInstallStorage genericStorage{};
+    const bool genericHasStorage = brook::BootTimingHandoffInstallStorage(&genericStorage);
+    const bool genericRecovery = brook::BootTimingHandoffFlags() & brook::BootTimingRecovery;
+    brook::BootInstallPolicy genericPolicy{};
+    const bool genericHasPolicy = !genericRecovery && brook::BootTimingHandoffInstallPolicy(&genericPolicy);
+    if (genericRecovery) {
+        brook::BootInstallRecoveryLog logPolicy{};
+        const bool haveLogPolicy = brook::BootTimingHandoffInstallRecoveryLog(&logPolicy);
+        brook::DebugBridgeV3InitializeRecovery(haveLogPolicy ? &logPolicy : nullptr);
+    } else {
+        brook::DebugBridgeV3Initialize(genericHasPolicy ? &genericPolicy : nullptr);
+        if (genericHasStorage && genericHasPolicy)
+            brook::install_boot::CaptureGenericRunningKernel(bootProtocol->kernelPhysBase,
+                                                             bootProtocol->kernelPhysPages);
+    }
+#elif defined(BROOK_BRIDGE_V3)
     brook::DebugBridgeV3Initialize();
 #endif
 
@@ -725,9 +765,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             if (rd && brook::DeviceRegister(rd))
             {
                 if (!brook::FatFsBindDrive(0, rd)) KernelPanic("initrd: drive binding refused");
-                if (brook::VfsMountConfigured("/", "fatfs", 0, brook::MountVolatileBacking))
+                if (brook::VfsMountConfigured("/", "fatfs", 0, brook::MountVolatileBacking)) {
                     brook::KPuts("initrd: mounted at /\n");
-                else
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+                    if (genericHasStorage && genericHasPolicy && !genericRecovery)
+                        brook::DebugBridgeV3CaptureDellReceivers();
+#endif
+                } else
                     brook::KPuts("initrd: mount failed\n");
             }
             else
@@ -936,8 +980,16 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         static_assert(brook::DesktopUid == 1000);
         const char* paths[] = {sessionPath, tmpPath, dataPath};
         for (const char* path : paths) {
-            brook::VnodeStat st{};
-            if (path == dataPath && brook::VfsStatPath("/etc/volatile-desktop", &st) != 0) continue;
+            bool genericRamData = false;
+            if (path == dataPath) {
+                brook::VnodeStat st{};
+                if (brook::VfsStatPath("/etc/volatile-desktop", &st) != 0) {
+#if defined(BROOK_GENERIC_INSTALL)
+                    genericRamData = genericHasPolicy;
+#endif
+                    if (!genericRamData) continue;
+                }
+            }
             const uint16_t mode = path == tmpPath ? 01777 : 0755;
             brook::VfsPath root{}, target{};
             int error = brook::VfsPathRoot(&root);
@@ -969,6 +1021,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                 }
             }
             brook::VfsPathRelease(target);brook::VfsPathRelease(root);
+            if (error && genericRamData) {
+                brook::KLog("generic-storage: cannot prepare RAM /data for checked home (%d)", error);
+                continue;
+            }
             if (error) KernelPanic("volatile desktop mount failed path=%s error=%d", path, error);
             brook::SerialPrintf("VFS: volatile desktop %s ready (RAM only, nodev,nosuid)\n", path);
         }
@@ -995,14 +1051,44 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::DrmDiscoveryInitialize();
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
-    brook::DellGpuVtdObserveConfigure();
-    // One-shot HDA observation executes on the BSP before AP scheduler entry
-    // and before audio modules can claim the controller.
-    brook::NativeTscObserveConfigure();
-    brook::BdwGopObserveConfigure(bootProtocol);
-    brook::HdaObserveConfigure(bootProtocol);
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+    // The frozen generic Dell loader (c0ce6cda) authenticates the signed pair
+    // before it emits the install storage/volumes/access/policy records, but
+    // it predates BootTimingVerifiedKernel. Accept either proof of a verified
+    // normal boot; refusing on the missing flag alone disabled HDA and i915.
+    constexpr uint32_t genericNormalRecords = brook::BootTimingValid | brook::BootTimingInstallStorage |
+        brook::BootTimingInstallVolumes | brook::BootTimingInstallAccess | brook::BootTimingInstallPolicy;
+    const bool mediaVerifiedKernel = brook::BootTimingHandoffVerifiedKernel(nullptr);
+    const bool mediaInstallRecords =
+        (brook::BootTimingHandoffFlags() & genericNormalRecords) == genericNormalRecords && genericHasStorage;
+    const char* mediaRefusal = genericRecovery ? "Recovery boot" :
+        !genericHasPolicy ? "no generic install policy record" :
+        !mediaVerifiedKernel && !mediaInstallRecords ? "no verified-kernel or authenticated install records" : nullptr;
+    if (mediaRefusal)
+        brook::KLog("generic-startup: Dell media observers refused: %s (flags=0x%x)", mediaRefusal,
+                    brook::BootTimingHandoffFlags());
+    else
+        brook::KLog("generic-startup: Dell media observers admitted verified_kernel=%u install_records=%u",
+                    unsigned(mediaVerifiedKernel), unsigned(mediaInstallRecords));
+    if (!mediaRefusal) {
+#endif
+        brook::DellGpuVtdObserveConfigure();
+        // Observe HDA on the BSP before scheduling and before audio modules.
+        brook::NativeTscObserveConfigure();
+        brook::BdwGopObserveConfigure(bootProtocol);
+        brook::HdaObserveConfigure(bootProtocol);
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+    }
+#endif
+#if defined(BROOK_GENERIC_INSTALL)
+    if (genericHasStorage) {
+        brook::AhciObserveConfigure(bootProtocol);
+        brook::AhciReadOnlyInit(&genericStorage);
+    }
+#else
     brook::AhciObserveConfigure(bootProtocol);
     brook::AhciReadOnlyInit();
+#endif
 #if defined(BROOK_SSD_GUARD_CHECK)
     // This dedicated check-only build must reserve the selected physical
     // disk ranges before any other storage consumer can bind or cache them.
@@ -1013,7 +1099,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     brook::DisplayPowerConfigure(bootProtocol);
 #if !defined(BROOK_SSD_GUARD_CHECK)
+#if defined(BROOK_GENERIC_INSTALL)
+    const uint32_t vioCount = 0;
+#else
     uint32_t vioCount = brook::VirtioBlkInitAll();
+#endif
 #endif
     // Shared pdrv counter: 0 = ramdisk, 1+ = everything else.
     uint8_t nextPdrv = 1;
@@ -1113,17 +1203,24 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::BootStatusConfigure();
     brook::SystemNotificationsConfigure();
     brook::BootStickConfigure();
+    brook::DellInputDiagnosticsConfigure();
     brook::UsbSystemConfigure();
+#if !defined(BROOK_GENERIC_INSTALL)
     const bool usbSystemRequested=brook::UsbSystemRequested();
+#endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
     brook::KLog("BOOT stage: early modules begin");
+#if defined(BROOK_GENERIC_INSTALL)
+    brook::GenericStartupLoadEarly(genericRecovery, genericHasPolicy ? &genericPolicy : nullptr);
+#else
     brook::ModuleDiscoverAndLoad("/drivers");
+#endif
     brook::KLog("BOOT stage: early modules complete");
 
     // Phase 2: load late modules from /boot/drivers (virtio disk).
     //   ps2_kbd.mod and virtio_blk.mod live here.
     brook::SerialPuts("module: Phase 2 — loading from /boot/drivers (virtio)\n");
-#if !defined(BROOK_SSD_GUARD_CHECK)
+#if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
     brook::ModuleDiscoverAndLoad("/boot/drivers");
 #endif
     brook::SerialPuts("module: Phase 2 — done\n");
@@ -1149,7 +1246,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // First scan each for GPT partition tables; then probe all resulting
     // partition sub-devices (usb0p1, usb0p2, ...) for filesystems.
     brook::KLog("BOOT stage: USB filesystem probing begin");
-#if !defined(BROOK_SSD_GUARD_CHECK)
+#if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
     bool usbScanComplete=true;
     for (uint32_t i = 0; i < (usbSystemRequested?100u:4u); ++i)
     {
@@ -1207,6 +1304,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::KLog("BOOT stage: USB filesystem probing complete");
     brook::KLog("BOOT stage: application image mount begin");
+#if defined(BROOK_GENERIC_INSTALL)
+    if (genericHasStorage)
+        brook::GenericBootStorageInitialize(genericStorage, genericRecovery);
+    else
+        brook::KLog("generic-storage: no supported firmware SATA anchor");
+#else
 #if !defined(BROOK_SSD_GUARD_CHECK)
     const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
     if(!usbSystemRequested)(void)brook::LiveStoreBoot(&nextPdrv);
@@ -1250,6 +1353,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             brook::WritableDesktopSource::System : brook::WritableDesktopSource::Usb);
     if(writableDesktop==brook::WritableDesktopBoot::Absent || writableDesktop==brook::WritableDesktopBoot::Fallback)
         brook::CompressedVfsBootMount();
+#endif
     brook::KLog("BOOT stage: application image mount complete");
     // Provision with boot-time kernel authority after every storage mount is
     // available, before scheduler kernel threads acquire ordinary credentials.
@@ -1322,6 +1426,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         uint64_t stepStart = brook::ApicTickCount();
         brook::SchedulerInit();
         brook::BootModuleReadPreviousFailure();
+#if defined(BROOK_GENERIC_INSTALL)
+        brook::GenericStartupApplyScheduler();
+#else
         // Opted-in RTX media select the policy before queuing desktop services.
         // This also covers the recovery console when the USB profile cannot mount.
         brook::VnodeStat schedulerDefault{};
@@ -1336,9 +1443,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                           requested, brook::SchedulerPolicyName());
         }
         brook::DeviceDiscoveryStart();
+#endif
         BootStepTime("SchedulerInit", stepStart);
+#if !defined(BROOK_GENERIC_INSTALL)
         brook::CompositorInit();
         BootStepTime("CompositorInit", stepStart);
+#endif
         brook::LifecycleChannelStart();
 #ifdef BROOK_DELL_ACPI_MONITOR
         brook::DellAcpiMonitorConfigure();
@@ -1352,6 +1462,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
         // Module workers (xHCI hotplug) and the opt-in status/DHCP thread.
         brook::BootStatusStartThreads();
+#if defined(BROOK_GENERIC_INSTALL)
+        // The listener binds the wildcard address and can be queued before
+        // DHCP finishes. Generic media need no INIT.RC to start it.
+        brook::DebugTcpSpawn();
+        if (genericRecovery) brook::BootLogoStartRecoveryLog();
+#endif
         brook::BootFeaturesStartKeepWorker();
 
         // BRO-179: start the PMM quarantine drain thread (scheduler is up).
@@ -1361,8 +1477,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::ProcessStartCleanupWorker();
         brook::StartFaultSignalLog();
 #if !defined(BROOK_SSD_GUARD_CHECK) || defined(BROOK_SSD_GUARDED_DESKTOP)
-        brook::CoreAutoStart();
-        brook::CoreLiveStart();
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery)
+#endif
+        {
+            brook::CoreAutoStart();
+            brook::CoreLiveStart();
+        }
 #endif
         brook::PageableMemoryStartReserveWorker();
         brook::FilePageCacheStartReclaimWorker();
@@ -1388,7 +1509,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         if (acpiOk && !brook::MouseIsAvailable())
         {
             brook::KPuts("MOUSE: ps2_mouse module not loaded — falling back to direct init\n");
-            brook::MouseInit();
+            brook::MouseInitDirect();
             BootStepTime("MouseInit", stepStart);
         }
 
@@ -1408,6 +1529,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
         // Constrain TTY to a status bar at the bottom of the screen so boot
         // script output doesn't overwrite the compositor area.
+#if !defined(BROOK_GENERIC_INSTALL)
         {
             constexpr uint32_t STATUS_BAR_LINES = 6;
             uint32_t barH = STATUS_BAR_LINES * brook::TtyLineHeight();
@@ -1416,6 +1538,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             if (fbH > barH)
                 brook::TtySetRegion(0, fbH - barH, fbW, barH);
         }
+#endif
 
         // Start the async serial/TTY writer thread.
         brook::SerialWriterInit();
@@ -1436,15 +1559,22 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         if(brook::NetGetIf())brook::DebugTcpSpawn();
 #endif
 #else
+#if defined(BROOK_GENERIC_INSTALL)
+        if (!genericRecovery)
+            brook::GenericDataCheckStart();
+#else
         if(usbSystemRequested && !usbSystemReady) {
             // A repair thread runs e2fsck, then the boot script or console.
             if(!brook::UsbSystemRepairPending() || !brook::UsbSystemStartRepair())
                 brook::ShellExecString("set wm\nset vfb none\nkconsole\n");
         } else brook::ShellExecBootInit();
 #endif
+#endif
 
         // Start the compositor kernel thread (blits VFBs to physical FB).
+#if !defined(BROOK_GENERIC_INSTALL)
         brook::CompositorStartThread();
+#endif
 
         // Start the audio mixer drain thread.
         brook::AudioMixerThreadStart();
@@ -1462,6 +1592,22 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #if defined(BROOK_REGISTER_TEST_HOOKS)
         brook::HardLockupQemuSelfTestStart();
 #endif
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+        {
+            // Idle C-states: HLT by default (see CpuIdleEnter); the marker
+            // /etc/cpu-idle-deep opts back into the MWAIT C1E/C3/C6 governor.
+            brook::Vnode* marker = brook::VfsOpen("/etc/cpu-idle-deep", brook::VFS_O_STREAM);
+            const bool deep = marker != nullptr;
+            if (marker) brook::VfsRelease(marker);
+            const bool governed = brook::CpuIdleApplyBootPolicy(deep);
+            if (deep)
+                brook::KLog("cpu-idle: /etc/cpu-idle-deep present: MWAIT governor %s (LAPIC tick loss "
+                            "in C3/C6 was measured on this Dell)", governed ? "active" : "unavailable");
+            else
+                brook::KLog("cpu-idle: HLT by default: LAPIC timer interrupts were lost in MWAIT C3/C6 "
+                            "(1.4 s stalls); add /etc/cpu-idle-deep for deep C-states");
+        }
+#endif
 #if defined(BROOK_NV_DISPLAY)
         // RTX head-0 flip presentation (gated by /etc/nv-display). Not on a headless boot:
         // with no GOP nothing is lit and the display engine is left alone (no GSP autostart).
@@ -1475,7 +1621,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
 
         // Start debug channel kernel thread (connects asynchronously).
-#if !defined(BROOK_SSD_GUARD_CHECK)
+#if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
         brook::DebugChannelInit();
 #endif
 

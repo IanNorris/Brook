@@ -529,6 +529,11 @@ inline constexpr char WmClipboardProgram[] = "/nix/profile/bin/brook-clip";
 int WmCopyImageToClipboard(const char* path);
 bool WmProgramAvailable(const char* path);
 uint32_t WmGetCaptureMasks(CaptureMaskRect* out);
+struct ChromeStyle;
+ChromeStyle WmChromeStyle();
+bool WmPairingPrivacyArmed();
+void WmSetPairingCaptureMask(DesktopRect rect);
+void WmOpenRemoteDebugging();
 bool WmExcludeOwnedWindowFromCapture(Process* proc, uint32_t wmId);
 int WmCopyDebugWindowBuffer(uint32_t id,uint64_t incarnation,uint32_t* out,uint64_t capacityPixels,
                             uint32_t* width,uint32_t* height,uint32_t* scale);
@@ -1052,7 +1057,8 @@ void WmLauncherExec(int itemIdx);
 // The launcher power confirmation is showing; it owns Enter, Escape, Tab and
 // Left/Right until dismissed.
 bool WmLauncherPowerPrompt();
-void WmLauncherPowerKey(uint8_t scan);
+void WmLauncherPromptShutdown();
+void WmLauncherPowerKey(uint8_t scan, bool localSeat);
 void WmSetLaunchInhibited(bool inhibited);
 bool WmLauncherDispatching();
 

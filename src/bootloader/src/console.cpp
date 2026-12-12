@@ -1,5 +1,7 @@
 #include "console.h"
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
 #include "loader_breadcrumb_efi.h"
+#endif
 
 namespace brook
 {
@@ -69,7 +71,9 @@ void ConsolePrintDec(UINT64 value)
 
 [[noreturn]] void Halt(EFI_STATUS status, const char16_t* message)
 {
+#if !defined(BROOK_GENERIC_BOOT_PUBLIC_KEY)
     BreadcrumbHalt(status, message);   // HALT.TXT + LOADER.TXT stage=halt (no-op after boot services end)
+#endif
     gQuiet=false;
     ConsolePrint(u"\r\nFATAL ERROR (");
     ConsolePrintHex((UINT64)status);

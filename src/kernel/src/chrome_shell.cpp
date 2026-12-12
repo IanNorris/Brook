@@ -108,7 +108,7 @@ static int ClockMaxAdvance(const ChromeStyle& s, const char* set, CF font)
 ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screenW, uint32_t screenH,
                                            const CalendarClock& clock, bool agent, uint32_t enabledMetrics,
                                            const int* ids, int total, int focused, const char* buildText,
-                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending, bool notifications)
+                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending, bool notifications, bool pairingEnabled)
 {
     ChromeTaskbarLayout l = {};
     l.nextIndex = -1;
@@ -171,6 +171,7 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
     reserve(l.volume, trayTarget);
     reserve(l.network, trayTarget);
     if (enabledMetrics & (1u << 2)) reserve(l.metrics[2], trayTarget);
+    if (pairingEnabled) reserve(l.pairing, Px(s, 28));
     // Leftmost fixed icon, so its appearance never moves the tray targets.
     if (agent) reserve(l.agent, Px(s, 16) + Px(s, 12));
     while (l.trayAppCount < trayAppCount && l.trayAppCount < TrayItemLimit &&
@@ -477,6 +478,23 @@ DesktopRect ChromeRestartTaskbarTarget(const ChromeStyle& s,const ChromeTaskbarL
     return {l.apps.x+launcherW,l.apps.y,l.apps.w-launcherW,l.apps.h};
 }
 
+static void PairingIndicator(ChromeDisplayList& dl, const ChromeStyle& s, const DesktopRect& r, bool code)
+{
+    if (!r.w) return;
+    constexpr uint16_t link[] = {0x0000,0x1800,0x2400,0x4200,0x4100,0x2080,0x1240,0x0920,
+                                0x0490,0x0248,0x0104,0x0082,0x0042,0x0024,0x0018,0x0000};
+    const int size = Px(s, 16), x = r.x + (r.w - size) / 2, y = r.y + (r.h - size) / 2;
+    const uint32_t ink = code ? s.P().accent : s.P().secondaryText;
+    for (unsigned row = 0; row < 16; ++row) {
+        for (unsigned col = 0; col < 16; ++col) {
+            if (!(link[row] & (1u << col))) continue;
+            const int x0 = x + int(col) * size / 16, y0 = y + int(row) * size / 16;
+            dl.Fill(x0, y0, x + int(col+1) * size / 16 - x0,
+                    y + int(row+1) * size / 16 - y0, ink | 0xff000000u);
+        }
+    }
+}
+
 void ChromeBuildTaskbar(const ChromeTaskbarModel& m, const ChromeStyle& s, ChromeDisplayList& dl)
 {
     const ChromeTaskbarLayout& l = *m.layout;
@@ -651,6 +669,7 @@ void ChromeBuildTaskbar(const ChromeTaskbarModel& m, const ChromeStyle& s, Chrom
         const uint32_t ink = p.chromeDark ? 0xff061121u : 0xffffffffu;
         dl.Text(CF::Small, badge.x + Px(s, 2), badge.y, text, ink);
     }
+    PairingIndicator(dl, s, l.pairing, m.pairingCode);
     for (unsigned i = 0; i < 6; ++i) DesktopMetric(dl, s, m.telemetry, l.metrics[i], i, m.uptimeMs);
 }
 

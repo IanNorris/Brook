@@ -7,6 +7,11 @@
 
 enum { DESKTOP_PROMPT_RESTARTS = 3 };
 enum { DESKTOP_NV_RETRY = 75, DESKTOP_NV_COOLDOWN = 77, DESKTOP_NV_UNSUPPORTED = 78 };
+/* The renderer exits DESKTOP_NO_VULKAN after DESKTOP_NO_VULKAN_ATTEMPTS failed
+ * Vulkan device creations without one success (no usable ICD: e.g. stock HasVK
+ * on Broadwell). After DESKTOP_NO_VULKAN_STARTS such exits in a row the
+ * supervisor stops restarting it, instead of looping and flooding the log. */
+enum { DESKTOP_NO_VULKAN = 79, DESKTOP_NO_VULKAN_ATTEMPTS = 3, DESKTOP_NO_VULKAN_STARTS = 3 };
 #define DESKTOP_PROMPT_WINDOW_NS 60000000000ull
 #define DESKTOP_STABLE_RUN_NS 30000000000ull
 
@@ -28,6 +33,17 @@ static inline bool desktop_claim_prompt_restart(struct DesktopRestartPolicy *pol
     policy->prompt_ns[policy->prompt_next] = now_ns;
     policy->prompt_next = (policy->prompt_next + 1) % DESKTOP_PROMPT_RESTARTS;
     return true;
+}
+
+/* Returns true when the supervisor should stop: the latest run was the
+ * DESKTOP_NO_VULKAN_STARTS-th consecutive no-Vulkan exit. Any other outcome
+ * resets the count. */
+static inline bool desktop_no_vulkan_give_up(unsigned *consecutive, int status)
+{
+    if (status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == DESKTOP_NO_VULKAN)
+        return ++*consecutive >= DESKTOP_NO_VULKAN_STARTS;
+    *consecutive = 0;
+    return false;
 }
 
 static inline unsigned desktop_restart_delay(struct DesktopRestartPolicy *policy, int status,

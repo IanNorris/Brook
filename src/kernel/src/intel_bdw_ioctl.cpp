@@ -320,9 +320,10 @@ static int64_t RenderIoctl(BdwGpuFile* file,uint64_t cmd,uint64_t arg,const BdwI
         // separate DRM_CAP_SYNCOBJ_TIMELINE interface (which remains disabled).
         case 55: // HAS_EXEC_TIMELINE_FENCES
             value=(u.renderExperiment && u.submit)?1:0;break;
+        case 45: // HAS_EXEC_CAPTURE: 0 unless the caller opted in (see execCaptureHint)
+            value=(u.renderExperiment && u.submit && u.execCaptureHint)?1:0;break;
         case 41: // HAS_SCHEDULER
         case 44: // HAS_EXEC_FENCE
-        case 45: // HAS_EXEC_CAPTURE
         case 53: // HAS_EXEC_SUBMIT_FENCE
             break;
         default:return invalid;

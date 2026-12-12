@@ -14,6 +14,9 @@ SOURCES = ("tools/debug_pairing_worker.cpp", "tools/debug_pairing_crypto.cpp",
            "tools/debug_pairing_controller.cpp", "tools/debug_pairing_transport.cpp",
            "tools/debug_pairing_store.cpp", "tools/rtx_pairing_recovery.cpp",
            "src/kernel/src/base45.cpp")
+# The generic (Dell) worker speaks protocol v1 to the generic kernel and has
+# no RTX recovery envelope. It is BRKPAIR.ELF on the Dell's installed /nix.
+GENERIC_SOURCES = ("tools/generic_pairing_worker.cpp", *SOURCES[1:7], "src/kernel/src/base45.cpp")
 
 
 def main():
@@ -21,6 +24,8 @@ def main():
     parser.add_argument("--provider", type=Path, required=True)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--generic", action="store_true",
+                        help="build the generic (Dell) protocol-v1 worker instead of the RTX worker")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     provider = args.provider.resolve(strict=True)
@@ -48,7 +53,7 @@ def main():
                         "-s", "-Wall", "-Wextra", "-Werror", "-pthread", "-DBROOK_PAIRING_WORKER",
                         "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections,--wrap=RAND_bytes",
                         "-I", str(include), "-I", str(stage), "-iquote", "src/kernel/src",
-                        "-iquote", "src/shared", *SOURCES, str(library), "-o", str(result)],
+                        "-iquote", "src/shared", *(GENERIC_SOURCES if args.generic else SOURCES), str(library), "-o", str(result)],
                        cwd=root, check=True)
         payload = result.read_bytes()
         if not 0 < len(payload) <= 2 * 1024 * 1024:

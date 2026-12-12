@@ -42,6 +42,7 @@ enum class GlobalShortcutAction : uint8_t {
     AgentChatKey,
     OpenSnip,          // Super+Shift+S or Shift+PrtScn: the screenshot overlay
     SaveScreenshot,    // PrtScn: save the full screen now
+    PromptShutdown,
 };
 
 struct GlobalShortcutResult {
@@ -61,6 +62,7 @@ struct GlobalShortcutContext {
     bool windowMenuOpen = false;  // a title bar's window menu: Escape closes it
     bool agentChatAvailable = false;
     bool agentChatFocused = false;
+    bool localDesktopShutdown = false;
 };
 
 class GlobalShortcuts {
@@ -114,6 +116,18 @@ public:
         }
         const bool super = m_super || (mods & INPUT_MOD_SUPER);
         const bool alt = (mods & INPUT_MOD_ALT) != 0;
+        if (context.localDesktopShutdown && !context.agentChatFocused &&
+            scan == SC_EXT_DELETE && alt && !super &&
+            (mods & INPUT_MOD_CTRL) && !(mods & (INPUT_MOD_SHIFT | INPUT_MOD_ALTGR)) &&
+            !Delivered(scan)) {
+            if (!Swallowed(scan)) {
+                r.action = GlobalShortcutAction::PromptShutdown;
+                r.releasePointer = true;
+            }
+            SetSwallowed(scan, true);
+            r.deliver = false;
+            return r;
+        }
         if (context.agentChatAvailable && super && scan == ScA) {
             if (!Swallowed(scan) && !Delivered(scan)) r.action = GlobalShortcutAction::ToggleAgentChat;
             if (!Delivered(scan)) SetSwallowed(scan, true);

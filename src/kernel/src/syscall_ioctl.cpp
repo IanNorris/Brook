@@ -319,7 +319,7 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
     // libsync uses this query to distinguish a sync_file from an arbitrary fd.
     if(cmd==SYNC_FILE_INFO_IOCTL)return -25;
 
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
     if(fde->type==FdType::IntelPrime && cmd==0x40086203) { // DMA_BUF_IOCTL_IMPORT_SYNC_FILE
         if(!fde->handle)return -EBADF;
         auto* target=static_cast<BdwGpuBuffer*>(fde->handle);

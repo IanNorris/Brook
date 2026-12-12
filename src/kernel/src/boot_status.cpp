@@ -244,14 +244,21 @@ extern "C" void BootStatusPrint(const char* reason)
         }
         KPrintf("\n");
     }
-    // The listener binds every interface: print one endpoint per address.
-    for (uint32_t i = 0; i < count; ++i) {
-        const NetIf* nif = NetIfAt(i);
-        if (!nif || !nif->ipAddr) continue;
-        PrintIp("BRIDGE endpoint tcp ", nif->ipAddr);
-        KPrintf(":1234 (v3 operator auth) via if%u\n", i);
+#if defined(BROOK_GENERIC_INSTALL)
+    if (!DebugBridgeV3Available()) {
+        KPrintf("BRIDGE disabled by boot operator policy or unavailable boot identity\n");
+    } else
+#endif
+    {
+        // The listener binds every interface: print one endpoint per address.
+        for (uint32_t i = 0; i < count; ++i) {
+            const NetIf* nif = NetIfAt(i);
+            if (!nif || !nif->ipAddr) continue;
+            PrintIp("BRIDGE endpoint tcp ", nif->ipAddr);
+            KPrintf(":1234 (v3 operator auth) via if%u\n", i);
+        }
+        if (!bridgeIps) KPrintf("BRIDGE no IPv4 address yet; DHCP keeps retrying\n");
     }
-    if (!bridgeIps) KPrintf("BRIDGE no IPv4 address yet; DHCP keeps retrying\n");
 #if defined(BROOK_BRIDGE_V3)
     DebugBridgeV3LogBoot();
 #endif

@@ -33,6 +33,16 @@ int main(void)
     assert(desktop_restart_delay(&policy, kernel, true, 108 * NS, 0) == 2);
     assert(desktop_restart_delay(&policy, DESKTOP_NV_COOLDOWN << 8, true, 120 * NS, 0) == 30);
     assert(desktop_restart_delay(&policy, DESKTOP_NV_COOLDOWN << 8, true, 150 * NS, 31 * NS) == 30);
+    /* No usable Vulkan device: give up after consecutive exits only. */
+    unsigned noVulkan = 0;
+    assert(!desktop_no_vulkan_give_up(&noVulkan, DESKTOP_NO_VULKAN << 8) && noVulkan == 1);
+    assert(!desktop_no_vulkan_give_up(&noVulkan, DESKTOP_NO_VULKAN << 8) && noVulkan == 2);
+    assert(!desktop_no_vulkan_give_up(&noVulkan, SIGSEGV) && noVulkan == 0);
+    assert(!desktop_no_vulkan_give_up(&noVulkan, -1) && noVulkan == 0);
+    assert(!desktop_no_vulkan_give_up(&noVulkan, DESKTOP_NO_VULKAN << 8));
+    assert(!desktop_no_vulkan_give_up(&noVulkan, DESKTOP_NO_VULKAN << 8));
+    assert(desktop_no_vulkan_give_up(&noVulkan, DESKTOP_NO_VULKAN << 8) && noVulkan == DESKTOP_NO_VULKAN_STARTS);
+    assert(!desktop_no_vulkan_give_up(&noVulkan, 1 << 8) && noVulkan == 0);
     puts("DESKTOP_SUPERVISOR_RESTART_WINDOW_PASS");
     return 0;
 }

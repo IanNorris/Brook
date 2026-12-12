@@ -110,10 +110,67 @@ add_host_test(test_usb_bot_recovery)
 add_host_test(test_usb_scsi_cache)
 add_host_test(test_update_payload)
 add_host_test(test_boot_catalog)
+add_host_test(test_install_boot_config)
+target_compile_options(test_install_boot_config PRIVATE -UNDEBUG)
+add_host_test(test_generic_esp_update_plan)
+add_host_test(test_generic_running_pair
+    "${BROOK_ROOT}/src/third_party/lz4/lz4.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+target_include_directories(test_generic_running_pair PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
+target_compile_options(test_generic_running_pair PRIVATE -UNDEBUG)
+add_host_test(test_install_volume_resolver)
+add_executable(test_generic_startup "${BROOK_ROOT}/src/tests/test_generic_startup/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/generic_startup.cpp")
+target_compile_options(test_generic_startup PRIVATE -Wall -Wextra -Werror -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL -DBROOK_GENERIC_DELL_MEDIA
+    "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_include_directories(test_generic_startup PRIVATE "${BROOK_ROOT}/src/shared")
+foreach(mode default early keyless recovery recovery-invalid recovery-early recovery-keyless
+             failed-early degraded headless desktop-failed early-posix marker-directory marker-symlink
+             marker-special marker-vnode-device optional-types identity identity-zero identity-symlink
+             identity-sync-fail identity-recovery diagnostic-xhci diagnostic-absent diagnostic-off)
+    add_test(NAME test_generic_startup_${mode} COMMAND test_generic_startup ${mode})
+endforeach()
+add_executable(test_generic_startup_glass "${BROOK_ROOT}/src/tests/test_generic_startup/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/generic_startup.cpp")
+target_compile_options(test_generic_startup_glass PRIVATE -Wall -Wextra -Werror -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL
+    -DBROOK_GENERIC_DELL_MEDIA -DBROOK_GENERIC_DELL_GLASS
+    "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_include_directories(test_generic_startup_glass PRIVATE "${BROOK_ROOT}/src/shared")
+foreach(mode default recovery headless desktop-failed glass-opt-out glass-no-intel glass-no-renderer glass-late-bootstrap glass-no-icd glass-stock-hasvk)
+    add_test(NAME test_generic_startup_glass_${mode} COMMAND test_generic_startup_glass ${mode})
+endforeach()
+add_host_test(test_generic_storage_boot)
+target_include_directories(test_generic_storage_boot PRIVATE "${BROOK_ROOT}/src/shared")
+target_compile_options(test_install_volume_resolver PRIVATE -UNDEBUG)
+add_host_test(test_install_recovery_storage)
+target_compile_options(test_install_recovery_storage PRIVATE -UNDEBUG)
+add_host_test(test_signed_boot_pair
+    "${BROOK_ROOT}/src/bootloader/src/generic_signed_boot.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_payload.cpp"
+    "${BROOK_ROOT}/src/third_party/lz4/lz4.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+target_include_directories(test_signed_boot_pair PRIVATE
+    "${BROOK_ROOT}/src/third_party/monocypher" "${BROOK_ROOT}/src/third_party/lz4" "${BROOK_ROOT}/src/shared")
+target_include_directories(test_signed_boot_pair SYSTEM PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64")
+# Public test fixture key derived from the deterministic seed in the paired test.
+target_compile_definitions(test_signed_boot_pair PRIVATE
+    BROOK_GENERIC_BOOT_PUBLIC_KEY="03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+    BROOK_BOOT_COMPRESSION_KEY="03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
+target_compile_options(test_signed_boot_pair PRIVATE -UNDEBUG)
+add_test(NAME test_signed_boot_pair_python COMMAND python3 "${BROOK_ROOT}/scripts/test_signed_boot_pair.py")
 add_host_test(test_recovery_guard)
 add_host_test(test_recovery_guard_transaction)
 add_host_test(test_guard_readonly_view "${BROOK_ROOT}/src/kernel/src/guard_readonly_view.cpp")
 target_compile_options(test_guard_readonly_view PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+add_host_test(test_generic_fsck_view "${BROOK_ROOT}/src/kernel/src/usb_system_fsck.cpp")
+target_compile_options(test_generic_fsck_view PRIVATE -ffunction-sections -fdata-sections
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_link_options(test_generic_fsck_view PRIVATE -Wl,--gc-sections)
 add_host_test(test_guard_checker_session "${BROOK_ROOT}/src/kernel/src/guard_checker_session.cpp" "${BROOK_ROOT}/src/kernel/src/guard_readonly_view.cpp")
 target_compile_options(test_guard_checker_session PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_host_test(test_guard_fat_profile "${BROOK_ROOT}/src/kernel/src/guard_fat_profile.cpp")
@@ -1321,9 +1378,24 @@ set_tests_properties(test_fat_object_adapter PROPERTIES TIMEOUT 60)
 add_host_test(test_fat_drive "${BROOK_ROOT}/src/kernel/src/fatfs_glue.cpp"
     "${BROOK_ROOT}/src/kernel/src/klog.cpp")
 target_include_directories(test_fat_drive PRIVATE "${FATFS_OBJECT_HOST_DIR}")
-target_compile_options(test_fat_drive PRIVATE -UNDEBUG -DBROOK_HOST_TEST -ffunction-sections -fdata-sections
+target_compile_options(test_fat_drive PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_ESP_TEST -ffunction-sections -fdata-sections
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_link_options(test_fat_drive PRIVATE -Wl,--gc-sections)
+add_executable(test_generic_esp_publish
+    "${BROOK_ROOT}/src/tests/test_generic_esp_publish/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/generic_esp_publication.cpp"
+    "${BROOK_ROOT}/src/third_party/lz4/lz4.c"
+    "${FATFS_OBJECT_HOST_DIR}/ff.c" "${FATFS_OBJECT_HOST_DIR}/ffunicode.c")
+target_include_directories(test_generic_esp_publish PRIVATE "${FATFS_OBJECT_HOST_DIR}"
+    "${BROOK_ROOT}/src/third_party/monocypher" "${BROOK_ROOT}/src/third_party/lz4")
+target_compile_definitions(test_generic_esp_publish PRIVATE BROOK_GENERIC_INSTALL=1
+    BROOK_GENERIC_UPDATE_PUBLIC_KEY="2a00000000000000000000000000000000000000000000000000000000000000")
+target_compile_options(test_generic_esp_publish PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror>")
+add_test(NAME test_generic_esp_publish COMMAND python3
+    "${BROOK_ROOT}/src/tests/test_generic_esp_publish/run.py" "$<TARGET_FILE:test_generic_esp_publish>")
+set_tests_properties(test_generic_esp_publish PROPERTIES TIMEOUT 130)
 add_executable(test_fat_objects
     "${BROOK_ROOT}/src/tests/test_fat_objects/main.cpp"
     "${BROOK_ROOT}/src/kernel/src/fat_image_device.cpp"
@@ -1345,6 +1417,7 @@ add_executable(test_ext2_objects "${BROOK_ROOT}/src/tests/test_ext2_objects/main
 target_link_libraries(test_ext2_objects PRIVATE Threads::Threads)
 add_test(NAME test_ext2_objects COMMAND python3 "${BROOK_ROOT}/src/tests/test_ext2_objects/run.py" "$<TARGET_FILE:test_ext2_objects>")
 target_compile_options(test_ext2_objects PRIVATE -Wall -Wextra -Werror -Wno-unused-function -UNDEBUG -DBROOK_HOST_TEST
+    -DBROOK_GENERIC_INSTALL=1
     -ffunction-sections -fdata-sections -Wno-unused-parameter -Wno-attributes
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
@@ -1373,6 +1446,23 @@ set_tests_properties(test_process_ids PROPERTIES TIMEOUT 15)
 
 add_host_test(test_write_admission "${BROOK_ROOT}/src/kernel/src/device.cpp"
     "${BROOK_ROOT}/src/kernel/src/gpt.cpp")
+add_host_test(test_device_generic_storage "${BROOK_ROOT}/src/kernel/src/device.cpp"
+    "${BROOK_ROOT}/src/kernel/src/gpt.cpp")
+target_compile_options(test_device_generic_storage PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_ESP_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+add_test(NAME test_device_generic_esp_writer COMMAND test_device_generic_storage esp)
+add_test(NAME test_device_generic_checked_mount COMMAND test_device_generic_storage pin)
+add_test(NAME test_device_generic_checked_reservation COMMAND test_device_generic_storage reserve)
+add_test(NAME test_device_generic_checked_lease_conflict COMMAND test_device_generic_storage reserve-conflict)
+add_test(NAME test_device_generic_checked_stale_epoch COMMAND test_device_generic_storage reserve-stale)
+add_test(NAME test_device_generic_checked_ro_publication COMMAND test_device_generic_storage reserve-mounted)
+foreach(mode marker marker-short marker-flush-fail marker-stale live live-dirty-flush live-clean-readback)
+    add_test(NAME test_device_generic_checked_${mode} COMMAND test_device_generic_storage ${mode})
+    set_tests_properties(test_device_generic_checked_${mode} PROPERTIES TIMEOUT 15)
+endforeach()
+set_tests_properties(test_device_generic_storage test_device_generic_checked_mount
+    test_device_generic_checked_reservation test_device_generic_checked_lease_conflict
+    test_device_generic_checked_stale_epoch test_device_generic_checked_ro_publication PROPERTIES TIMEOUT 15)
 add_host_test(test_block_write_leases)
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)
@@ -1382,6 +1472,7 @@ target_compile_options(test_writable_desktop_plan PRIVATE "-iquote${BROOK_ROOT}/
 add_executable(test_writable_desktop "${BROOK_ROOT}/src/tests/test_writable_desktop/main.cpp"
     "${BROOK_ROOT}/src/kernel/src/writable_desktop.cpp")
 target_compile_options(test_writable_desktop PRIVATE -Wall -Wextra -Werror -O2 -DBROOK_HOST_TEST
+    -DBROOK_GENERIC_INSTALL=1
     "-iquote${BROOK_ROOT}/src/kernel/src")
 add_test(NAME test_writable_desktop COMMAND python3 "${BROOK_ROOT}/src/tests/test_writable_desktop/run.py" "$<TARGET_FILE:test_writable_desktop>")
 set_tests_properties(test_writable_desktop PROPERTIES TIMEOUT 90)
@@ -1400,6 +1491,14 @@ target_compile_options(test_shutdown_large_data PRIVATE -UNDEBUG -DBROOK_HOST_TE
 target_link_options(test_shutdown_large_data PRIVATE -Wl,--gc-sections)
 add_test(NAME test_shutdown_large_data COMMAND test_shutdown_large_data)
 set_tests_properties(test_shutdown_large_data PROPERTIES TIMEOUT 15)
+# The same suite with the generic (Dell) shutdown semantics.
+add_executable(test_shutdown_generic "${BROOK_ROOT}/src/tests/test_shutdown/main.cpp")
+target_compile_options(test_shutdown_generic PRIVATE -Wall -Wextra -Werror -O2 -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL
+    -ffunction-sections -fdata-sections "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_link_options(test_shutdown_generic PRIVATE -Wl,--gc-sections)
+target_link_libraries(test_shutdown_generic PRIVATE Threads::Threads)
+add_test(NAME test_shutdown_generic COMMAND test_shutdown_generic)
+set_tests_properties(test_shutdown_generic PROPERTIES TIMEOUT 15)
 
 add_host_test(test_gpu_scene)
 target_sources(test_gpu_scene PRIVATE ../test_gpu_scene/versions.cpp)
@@ -1419,6 +1518,7 @@ add_host_test(test_cpu_execute_disable)
 target_compile_options(test_cpu_execute_disable PRIVATE -UNDEBUG)
 add_host_test(test_vmware_clock)
 add_host_test(test_tty_framebuffer_gate)
+add_host_test(test_recovery_gop_log)
 target_compile_options(test_tty_framebuffer_gate PRIVATE -UNDEBUG)
 set_tests_properties(test_tty_framebuffer_gate PROPERTIES TIMEOUT 10)
 add_host_test(test_vmware_svga)
@@ -1614,10 +1714,11 @@ add_test(NAME test_rtx_pairing_suite2 COMMAND python3
     "${BROOK_ROOT}/scripts/test_debug_pairing_bridge_fixture.py"
     "$<TARGET_FILE:bridge_v3_interop>" "${BROOK_ROOT}/tools/testdata/debug-pairing-v3-suite2.json")
 
-foreach(listener test_debug_bridge_v3_listener test_rtx_paired_command)
+foreach(listener test_debug_bridge_v3_listener test_rtx_paired_command test_generic_debug_bridge_v3_listener)
     add_executable(${listener}
         "${BROOK_ROOT}/src/tests/test_debug_bridge_v3_listener/main.cpp"
-        "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp")
+        "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3.cpp"
+        "${BROOK_ROOT}/src/kernel/src/debug_bridge_v3_generic.cpp")
     target_compile_definitions(${listener} PRIVATE BROOK_HOST_TEST BROOK_BRIDGE_V3=1)
     target_compile_options(${listener} PRIVATE -Wall -Wextra -Werror -O2
         "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
@@ -1627,6 +1728,28 @@ foreach(listener test_debug_bridge_v3_listener test_rtx_paired_command)
     add_test(NAME ${listener} COMMAND ${listener})
 endforeach()
 target_compile_definitions(test_rtx_paired_command PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
+target_compile_definitions(test_generic_debug_bridge_v3_listener PRIVATE BROOK_GENERIC_INSTALL=1)
+
+add_executable(test_pairing_local_prompt
+    "${BROOK_ROOT}/src/tests/test_pairing_local_prompt/main.c")
+target_compile_options(test_pairing_local_prompt PRIVATE -UNDEBUG
+    "-iquote${BROOK_ROOT}/src/shared" -Wall -Wextra -Werror)
+add_test(NAME test_pairing_local_prompt COMMAND test_pairing_local_prompt)
+
+add_executable(test_pairing_receiver_transport
+    "${BROOK_ROOT}/src/tests/test_pairing_receiver_transport/main.c")
+target_compile_options(test_pairing_receiver_transport PRIVATE -UNDEBUG
+    "-iquote${BROOK_ROOT}/src/shared" -Wall -Wextra -Werror)
+target_link_libraries(test_pairing_receiver_transport PRIVATE bridge_v3_interop)
+add_test(NAME test_pairing_receiver_transport COMMAND test_pairing_receiver_transport)
+add_executable(test_dell_update_transport
+    "${BROOK_ROOT}/src/tests/test_dell_update_transport/main.c")
+target_compile_options(test_dell_update_transport PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(test_dell_update_transport PRIVATE bridge_v3_interop)
+add_test(NAME test_dell_update_transport COMMAND test_dell_update_transport)
+add_host_test(test_dell_receiver_scope)
+target_include_directories(test_dell_receiver_scope PRIVATE "${BROOK_ROOT}/src/shared")
+target_compile_options(test_dell_receiver_scope PRIVATE -UNDEBUG)
 
 # Boot-stick self-update core (tools/rtx_stick_update.h) and loader set choice.
 add_host_test(test_boot_compression)

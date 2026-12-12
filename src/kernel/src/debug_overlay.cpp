@@ -160,11 +160,13 @@ uint32_t DebugOverlayReadFrom(uint32_t* cursor, char* out, uint32_t maxLines, ui
     return count;
 }
 
-int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
-                          uint32_t* total,uint32_t* skipped)
+static int ReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                     uint32_t* total,uint32_t* skipped,bool nonblocking)
 {
     if(!cursor || !out || !total || !skipped || !maxLines || lineLen<2)return -22;
-    SpinLockAcquire(&g_ringLock);
+    if(nonblocking) {
+        if(!SpinLockTryAcquire(&g_ringLock))return -16;
+    } else SpinLockAcquire(&g_ringLock);
     *total=g_totalLines;*skipped=0;
     if(*cursor>*total){SpinLockRelease(&g_ringLock);return -22;}
     const auto oldest=*total>RING_LINES-1?*total-(RING_LINES-1):0;
@@ -176,6 +178,18 @@ int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t 
     }
     *cursor+=count;
     SpinLockRelease(&g_ringLock);return count;
+}
+
+int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                          uint32_t* total,uint32_t* skipped)
+{
+    return ReadRange(cursor,out,maxLines,lineLen,total,skipped,false);
+}
+
+int DebugOverlayTryReadRange(uint32_t* cursor,char* out,uint32_t maxLines,uint32_t lineLen,
+                             uint32_t* total,uint32_t* skipped)
+{
+    return ReadRange(cursor,out,maxLines,lineLen,total,skipped,true);
 }
 
 int DebugOverlayTryPanicSnapshot(char* out,uint32_t capacity)
@@ -205,6 +219,14 @@ int DebugOverlayTestPanicSnapshotBusy(char* out,uint32_t capacity)
 {
     SpinLockAcquire(&g_ringLock);
     const int result=DebugOverlayTryPanicSnapshot(out,capacity);
+    SpinLockRelease(&g_ringLock);
+    return result;
+}
+int DebugOverlayTestReadRangeBusy(uint32_t* cursor,char* out,uint32_t lineLen)
+{
+    uint32_t total=0,skipped=0;
+    SpinLockAcquire(&g_ringLock);
+    const int result=DebugOverlayTryReadRange(cursor,out,1,lineLen,&total,&skipped);
     SpinLockRelease(&g_ringLock);
     return result;
 }
@@ -451,7 +473,7 @@ static constexpr uint64_t TCP_LOCAL_REQUEST_TIMEOUT_MS = 250;
 // Recovery starts this before desktop handoff; the desktop script may request
 // it again. Keep one listener, including during concurrent spawn attempts.
 static uint32_t g_debugTcpSpawned = 0;
-#if defined(BROOK_BRIDGE_V3)
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_GENERIC_INSTALL)
 static uint32_t g_debugRoSpawned = 0;
 #endif
 
@@ -542,6 +564,16 @@ static void DebugTcpThread(void* role)
     uint64_t nextUploadSweep=0;
     for (;;)
     {
+#if defined(BROOK_GENERIC_INSTALL) && defined(BROOK_BRIDGE_V3)
+        if (!DebugBridgeV3Available()) {
+            SockClose(listenSock);
+            __atomic_store_n(&g_debugTcpSpawned, 0, __ATOMIC_RELEASE);
+            // If a replacement completed while this worker was still marked
+            // spawned, give the replacement one chance to own the port.
+            DebugTcpSpawn();
+            return;
+        }
+#endif
         const uint64_t now=ApicTickCount();
         if(!readOnly && now>=nextUploadSweep) {
             DebugJobsSweepUploads();
@@ -698,6 +730,13 @@ static void DebugTcpThread(void* role)
     }
 }
 
+#if defined(BROOK_GENERIC_PAIRING_RUNTIME)
+bool DebugTcpStoppedForPairing()
+{
+    return __atomic_load_n(&g_debugTcpSpawned, __ATOMIC_ACQUIRE) == 0;
+}
+#endif
+
 static void DebugTcpSpawnOnce(uint32_t* running,const char* name)
 {
     uint32_t expected=0;
@@ -712,6 +751,15 @@ static void DebugTcpSpawnOnce(uint32_t* running,const char* name)
     SerialPrintf("DEBUG_TCP: spawned pid=%u\n",thread->pid);
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+// Generic startup is reachable only through the v3 admission wrapper
+// (DebugTcpSpawn in debug_bridge_v3_generic.cpp). The generic Dell line has
+// no read-only listener.
+void DebugTcpStart()
+{
+    DebugTcpSpawnOnce(&g_debugTcpSpawned,"debug_tcp");
+}
+#else
 void DebugTcpSpawn()
 {
 #if defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
@@ -722,6 +770,7 @@ void DebugTcpSpawn()
     DebugTcpSpawnOnce(&g_debugRoSpawned,"debug_tcp_ro");
 #endif
 }
+#endif
 
 #endif // BROOK_DEBUG_RING_TEST
 } // namespace brook

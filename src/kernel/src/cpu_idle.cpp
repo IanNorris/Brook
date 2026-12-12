@@ -132,10 +132,18 @@ void CpuIdleEnter(uint32_t cpu) {
     // yquake frame-time penalty). Selected once, by CPU 0's first idle entry;
     // `cpu idle state hlt` (or any explicit state) overrides it. VMs and parts
     // without usable MWAIT states stay on HLT (CpuIdleRequestAuto declines).
+    //
+    // Generic Dell (Broadwell-U) image: HLT instead. Stall-watch showed single
+    // MWAIT C3/C6 residencies of 100-1483 ms with the 1 ms periodic LAPIC
+    // timer, so its interrupt is lost in those states despite CPUID ARAT; a
+    // ~1.4 s loss on CPU 0 stalls every timed wake (BSP wake scan) and
+    // quarantines HDA (service-late). CpuIdleApplyBootPolicy opts back in.
+#if !defined(BROOK_GENERIC_DELL_MEDIA)
     if (cpu == 0 && !__atomic_load_n(&g_bootDefaultDone, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g_bootDefaultDone, true, __ATOMIC_RELEASE);
         CpuIdleRequestAuto();
     }
+#endif
     CpuIdlePerCpu* pc = cpu < CpuIdleMaxCpus ? &g_cpu[cpu] : nullptr;
     if (pc) {
         pc->seen = true;
@@ -200,6 +208,17 @@ void CpuIdleEnter(uint32_t cpu) {
     if (!pc) return;
     const uint64_t dt = Rdtsc() - t0;
     pc->idleTsc += dt;
+    {
+        const uint32_t khz = Khz();
+        const uint64_t us = khz ? dt * 1000 / khz : 0;
+        if (us >= 100000) {
+            const uint8_t used = uint8_t(choice < 0 ? uint32_t(CpuIdleState::Hlt) : state);
+            __atomic_store_n(&pc->lastLongIdleUs, us, __ATOMIC_RELAXED);
+            __atomic_store_n(&pc->lastLongIdleEndNs, TscClockAvailable() ? TscClockReadNs() : 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&pc->lastLongIdleState, used, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&pc->longIdles, 1, __ATOMIC_RELEASE);
+        }
+    }
     if (govern) {
         const uint32_t khz = Khz();
         const uint64_t us64 = khz ? dt * 1000 / khz : 0;
@@ -468,6 +487,29 @@ void CpuIdleResetCounters() {
         g_cpu[i].idleTsc = 0;
         g_cpu[i].hits = g_cpu[i].tooDeep = g_cpu[i].tooShallow = g_cpu[i].holds = 0;
     }
+}
+
+bool CpuIdleReadLongIdle(uint32_t cpu, CpuIdleLongIdle& out) {
+    if (cpu >= CpuIdleMaxCpus) return false;
+    const CpuIdlePerCpu& pc = g_cpu[cpu];
+    out.count = __atomic_load_n(&pc.longIdles, __ATOMIC_ACQUIRE);
+    if (!out.count) return false;
+    out.us = __atomic_load_n(&pc.lastLongIdleUs, __ATOMIC_RELAXED);
+    out.endNs = __atomic_load_n(&pc.lastLongIdleEndNs, __ATOMIC_RELAXED);
+    const uint8_t state = __atomic_load_n(&pc.lastLongIdleState, __ATOMIC_RELAXED);
+    out.state = state < uint8_t(CpuIdleState::Count) ? CpuIdleState(state) : CpuIdleState::Hlt;
+    return true;
+}
+
+bool CpuIdleApplyBootPolicy(bool deepOptIn) {
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+    if (__atomic_exchange_n(&g_bootDefaultDone, true, __ATOMIC_ACQ_REL)) return false;
+    if (deepOptIn) CpuIdleRequestAuto();
+    return deepOptIn && __atomic_load_n(&g_auto, __ATOMIC_ACQUIRE);
+#else
+    (void)deepOptIn;
+    return __atomic_load_n(&g_auto, __ATOMIC_ACQUIRE);
+#endif
 }
 
 } // namespace brook

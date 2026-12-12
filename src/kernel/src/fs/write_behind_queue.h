@@ -19,22 +19,37 @@ struct WriteBehindQueue {
     uint32_t recordCapacity=0, byteCapacity=0, count=0, used=0;
     uint64_t oldestNs=0, inputs=0, merges=0, backendWrites=0, backendBytes=0;
     uint64_t drains=0, capacityDrains=0, syncDrains=0, backgroundDrains=0, errors=0;
-    bool retry=false, poisoned=false;
+    bool retry=false, poisoned=false, flushPending=false;
 
     void Init(Record* rows,uint32_t rowsCount,uint8_t* data,uint32_t capacity) {
         *this={};records=rows;recordCapacity=rowsCount;bytes=data;byteCapacity=capacity;
     }
-    template<class Backend> Result Drain(Backend& io) {
-        if(poisoned)return Result::WriteError;
-        ++drains;
+    template<class Backend> bool WriteRecords(Backend& io) {
         for(uint32_t i=0;i<count;++i) {
             const auto& r=records[i];++backendWrites;backendBytes+=r.size;
             if(!io.Write(r.offset,bytes+r.payload,r.size)) {
-                retry=true;++errors;return Result::WriteError;
+                retry=true;++errors;return false;
             }
         }
-        if(!io.Flush()) {retry=true;++errors;return Result::FlushError;}
-        count=used=0;oldestNs=0;retry=false;return Result::Ok;
+        return true;
+    }
+    void Clear() {
+        count=used=0;oldestNs=0;retry=false;flushPending=false;
+    }
+    // Queue pressure is not a filesystem commit boundary. Complete OUTs
+    // to make space and leave durability to the next filesystem checkpoint.
+    template<class Backend> bool Submit(Backend& io) {
+        if(poisoned || flushPending || !WriteRecords(io))return false;
+        Clear();
+        return true;
+    }
+    template<class Backend> Result Drain(Backend& io) {
+        if(poisoned)return Result::WriteError;
+        ++drains;
+        if(!flushPending && !WriteRecords(io))return Result::WriteError;
+        if(!io.Flush()) {retry=true;flushPending=true;++errors;return Result::FlushError;}
+        Clear();
+        return Result::Ok;
     }
     template<class Backend> bool Write(Backend& io,uint64_t offset,const void* source,
                                        uint64_t length,uint64_t now,Kind kind=Kind::Other,uint32_t file=0) {
@@ -46,7 +61,7 @@ struct WriteBehindQueue {
         if(retry && Drain(io)!=Result::Ok)return false;
         if(length>byteCapacity || !recordCapacity) {
             ++capacityDrains;
-            if(Drain(io)!=Result::Ok)return false;
+            if(!Submit(io))return false;
             ++backendWrites;backendBytes+=length;
             const bool ok=io.Write(offset,source,length);
             if(!ok){poisoned=true;++errors;}return ok;
@@ -88,7 +103,7 @@ struct WriteBehindQueue {
             }
         }
         if(count==recordCapacity || length>byteCapacity-used) {
-            ++capacityDrains;if(Drain(io)!=Result::Ok)return false;
+            ++capacityDrains;if(!Submit(io))return false;
         }
         if(!count)oldestNs=now;
         records[count++]={offset,static_cast<uint32_t>(length),used,file,kind};

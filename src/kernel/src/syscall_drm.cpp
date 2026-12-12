@@ -32,6 +32,9 @@
 #include "syscall_memory.h"
 #include "syscall_time.h"
 #include "syscall_handlers.h"
+#if defined(BROOK_GENERIC_DELL_GLASS) && !defined(BROOK_HOST_TEST)
+#include "desktop_capture_access.h"
+#endif
 
 namespace brook {
 
@@ -1017,12 +1020,19 @@ int64_t IntelRenderIoctl(brook::BdwGpuFile* file,uint64_t cmd,uint64_t arg,uint6
         user.submitterTgid=current->tgid?current->tgid:current->pid;
         user.submitterIncarnation=current->leaderIncarnation?current->leaderIncarnation:current->incarnation;
     }
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
     if(brook::BdwRenderExperimentEnabled() || brook::DebugHardwareAutoInitializeIntel()){
         user.submit=brook::BdwSubmitRenderExperiment;user.renderExperiment=true;
         user.handoffSubmit=brook::BdwOffscreenHandoffSubmit;
     } else if(brook::BdwStoreProbeEnabled())user.submit=brook::BdwSubmitStoreProbe;
     if(user.submit){user.beginExec=brook::BdwBeginRenderPreparation;user.endExec=brook::BdwEndRenderPreparation;}
+#endif
+#if defined(BROOK_GENERIC_DELL_GLASS) && !defined(BROOK_HOST_TEST)
+    // Stock HasVK (the Dell's /nix/system/graphics copy is stock Mesa 26.0.6)
+    // refuses to create a device without HAS_EXEC_CAPTURE. Report it to the
+    // authorized boot renderer only; the flag is accepted as a bounded hint.
+    if(user.renderExperiment && (cmd&0xffff)==0x6446)
+        if(auto* current=ProcessCurrent())user.execCaptureHint=brook::DesktopBootRendererAuthorized(current);
 #endif
 #ifdef BROOK_BDW_CACHE_PROBE
     if(cmd==BROOK_BDW_CACHE_PROBE_IOCTL){

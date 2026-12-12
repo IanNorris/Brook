@@ -303,6 +303,18 @@ extern "C" bool VfsUnmount(const char* mountPoint);
 // Checked disarm after closing the write window of an owner-bound mount.
 // Retain the teardown error if the backing cannot be released.
 bool VfsUnmountClosingOwner(const char* mountPoint,uint64_t ownerIncarnation,int closeError);
+// AdmissionLost means the selected backing was detached, but its checked
+// storage grant changed before the completion could be recorded.
+enum class GenericProfileRetire { Retained, Retired, AdmissionLost };
+#if defined(BROOK_GENERIC_INSTALL)
+struct Device;
+enum class GenericWritablePublish { RetainedReadOnly, RecoveryRequired, Ready };
+GenericWritablePublish VfsPublishCheckedGenericBacking(Device* data, uint8_t drive, uint64_t publication);
+int VfsFinishCheckedGenericBacking();
+#if defined(BROOK_HOST_TEST)
+GenericProfileRetire VfsRetireCheckedGenericProfile(Device* data, uint8_t drive, uint64_t publication);
+#endif
+#endif
 
 // Enumerate root-level mount points (e.g. "boot" for /boot) so directory
 // listings of "/" can expose mounted filesystems even when the backing root

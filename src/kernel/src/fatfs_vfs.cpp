@@ -33,6 +33,7 @@
 #include "../../shared/brook_system_esp.h"
 #include "process.h"
 #include "fatfs_glue.h"
+#include "device_storage_policy.h"
 #include "ahci_system_volume.h"
 #include "memory/heap.h"
 #include "serial.h"
@@ -1269,6 +1270,53 @@ static int WithPrivateFeatureFat(uint8_t pdrv, Device* device, Operation operati
     KMutexUnlock(&g_fatLock);
     return result;
 }
+
+#if defined(BROOK_GENERIC_INSTALL)
+int FatFsGenericEspTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                               GenericEspFatOperation operation, void* context)
+{
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !operation) return -FVFS_EINVAL;
+    EnsureLock();
+    KMutexLock(&g_fatLock);
+    const auto writer = DeviceBeginGenericEspWriter(esp, inventoryEpoch);
+    int result = -16;
+    if (writer && FatFsAcquireGenericEspWriter(pdrv, esp, writer)) {
+        char drive[] = "0:";
+        drive[0] += pdrv;
+        FATFS fs{};
+        result = -FVFS_EIO;
+        if (f_mount(&fs, drive, 1) == FR_OK) {
+            result = operation(drive, context);
+            if (!result && FatFsFlushDrive(pdrv)) result = -FVFS_EIO;
+        }
+        if (f_mount(nullptr, drive, 0) != FR_OK) result = -FVFS_EIO;
+        FatFsReleaseGenericEspWriter(pdrv, writer);
+    }
+    if (writer && !DeviceEndGenericEspWriter(esp, writer)) result = -FVFS_EIO;
+    KMutexUnlock(&g_fatLock);
+    return result;
+}
+int FatFsGenericEspReadTransaction(uint8_t pdrv, Device* esp, uint64_t inventoryEpoch,
+                                   GenericEspFatOperation operation, void* context)
+{
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !operation) return -FVFS_EINVAL;
+    EnsureLock();
+    KMutexLock(&g_fatLock);
+    int result = -16;
+    if (esp && DeviceGenericEspAlias(inventoryEpoch) == esp && FatFsAcquireGenericEspReader(pdrv, esp)) {
+        char drive[] = "0:";
+        drive[0] += pdrv;
+        FATFS fs{};
+        result = -FVFS_EIO;
+        if (f_mount(&fs, drive, 1) == FR_OK) result = operation(drive, context);
+        if (f_mount(nullptr, drive, 0) != FR_OK || DeviceGenericEspAlias(inventoryEpoch) != esp)
+            result = -FVFS_EIO;
+        FatFsReleaseGenericEspReader(pdrv, esp);
+    }
+    KMutexUnlock(&g_fatLock);
+    return result;
+}
+#endif
 
 static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, UINT& count) {
     FIL file{};
@@ -3379,9 +3427,11 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount* session,const uin
     return valid?BROOK_ESP_GUARD_PINNED_SLOT_HEALTH:-117;
 }
 
-int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot& slot, uint32_t& starts)
+int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot& slot,
+                                  uint32_t& starts, bool& newGeneration)
 {
     starts = 0;
+    newGeneration = false;
     if (!session || !GuardSlotKeyValid(slot) || session->slotHealthThird!=(slot.slot==2)) return -22;
     auto* device = FatFsImageLeaseDevice(session->slotHealthLease);
     if (!device) return -5;
@@ -3394,6 +3444,7 @@ int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot&
         session->slotHealthReady = false;return -117;
     }
     const auto bankKey=GuardSlotBankKey(slot);
+    const bool first = !GuardSlotMatches(journal.health, bankKey);
     if (!GuardSlotStart(journal.health, bankKey)) return -13;
     if (!GuardSlotWrite(io, session->slotHealthDisk, journal.health)) {
         session->slotHealthReady = false;return -5;
@@ -3401,6 +3452,34 @@ int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot&
     session->slotHealthKey = bankKey;
     session->slotStartSequence = journal.health.sequence + 1;
     starts = journal.health.slots[bankKey.slot].starts;
+    newGeneration = first;
+    return 0;
+}
+
+int FatFsPrivateRecoveryRejectSlotModule(FatPrivateMount* session, const BootGuardSlot& slot)
+{
+    if (!session || slot.slot > 1 || session->slotHealthThird) return -22;
+    auto* device = FatFsImageLeaseDevice(session->slotHealthLease);
+    if (!device) return -5;
+    GuardFatLock lock;
+    SlotHealthSectorIo io{device, session->slotHealthSectors};
+    SlotSelectors records{};
+    GuardSlotJournal journal;
+    GuardRecoverySlotState state{};
+    if (const int error = ReadSlotStateLocked(session, io, records, journal, state)) return error;
+    if (state.sequence != session->slotStartSequence || state.generations[2] ||
+        state.newestGeneration != slot.generation || state.generations[slot.slot] != slot.generation ||
+        !BrookUpdateEqual(state.selectorDigests[slot.slot], slot.selectorDigest, sizeof(slot.selectorDigest)))
+        return -116;
+    const unsigned previous = 1 - slot.slot;
+    BootGuardSlot fallback{state.generations[previous], previous, 0, {}};
+    memcpy(fallback.selectorDigest, state.selectorDigests[previous], sizeof(fallback.selectorDigest));
+    if (!GuardSlotRejectRequiredModule(journal.health, slot, fallback)) return -13;
+    if (!GuardSlotWrite(io, session->slotHealthDisk, journal.health)) {
+        session->slotHealthReady = false;
+        return -5;
+    }
+    session->slotStartSequence = 0;
     return 0;
 }
 

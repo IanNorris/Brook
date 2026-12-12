@@ -3,7 +3,10 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
-namespace brook { int DebugOverlayTestPanicSnapshotBusy(char*,uint32_t); }
+namespace brook {
+int DebugOverlayTestPanicSnapshotBusy(char*,uint32_t);
+int DebugOverlayTestReadRangeBusy(uint32_t*,char*,uint32_t);
+}
 int main(){
     auto small=brook::ConsoleFitInitial(800,556,800,1000,2,28);
     assert(small.x+small.width+4<=800 && small.y+small.height+32<=556);
@@ -37,6 +40,8 @@ int main(){
     assert(!std::memcmp(tail,"L4112\nL4113\n",12));
     assert(brook::DebugOverlayTestPanicSnapshotBusy(tail,sizeof(tail))==-16);
     char lines[64][161]{};uint32_t cursor=0,total=0,skipped=0;unsigned expected=19;
+    assert(brook::DebugOverlayTestReadRangeBusy(&cursor,&lines[0][0],161)==-16);
+    assert(cursor==0 && lines[0][0]==0);
     do{
         int n=brook::DebugOverlayReadRange(&cursor,&lines[0][0],64,161,&total,&skipped);
         assert(n>=0 && total==4114);assert(skipped==(expected==19?19:0));
@@ -45,7 +50,7 @@ int main(){
     assert(cursor==4114 && expected==4114);
     assert(brook::DebugOverlayReadRange(&cursor,&lines[0][0],64,161,&total,&skipped)==0);
     brook::DebugOverlayPuts("\n");
-    assert(brook::DebugOverlayReadRange(&cursor,&lines[0][0],64,161,&total,&skipped)==1);
+    assert(brook::DebugOverlayTryReadRange(&cursor,&lines[0][0],64,161,&total,&skipped)==1);
     assert(!std::strcmp(lines[0],"PARTIAL") && cursor==4115 && skipped==0);
     uint32_t future=4116;assert(brook::DebugOverlayReadRange(&future,&lines[0][0],1,161,&total,&skipped)==-22);
     uint32_t legacy=0;assert(brook::DebugOverlayReadFrom(&legacy,&lines[0][0],1,161)==1);assert(!std::strcmp(lines[0],"L0020"));
