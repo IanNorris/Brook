@@ -13,6 +13,8 @@
 using namespace brook;
 
 static ShellSnapshot snapshot;
+// Wire 33: header + named section table + the kernel's snapshot bytes.
+alignas(16) static uint8_t received[ShellReceiveCapacity];
 static ChromeShellStorage storage;
 static ShellWireList submission;
 static ChromeMaterialCache material;
@@ -112,15 +114,15 @@ struct SessionServiceChild {
 
 int main()
 {
-    const auto layout = ExpectedShellRegistration;
+    std::fprintf(stderr, "CLEARWATER_SHELL_START %s\n", ShellSchemaMarker.text);
     for (unsigned retries = 0; ; ++retries) {
-        if (!syscall(ShellServiceSyscall, uint64_t(ShellServiceOp::Register), uint64_t{0}, uint64_t{0},
-                     layout.version, layout.snapshotBytes, layout.featureRows)) break;
+        if (!syscall(ShellServiceSyscall, uint64_t(ShellServiceOp::Register), uint64_t{0},
+                     ShellLocalSections.entries, uint64_t{ShellServiceVersion}, ShellSchemaHash,
+                     uint64_t{ShellSnapshotSectionCount})) break;
         const int error = errno;
         if (error == EPROTO || error == EINVAL || error == ENOSYS) {
-            std::fprintf(stderr, "CLEARWATER_SHELL_HANDSHAKE_REJECT wire=%lu snapshot=%lu rows=%lu errno=%d\n",
-                         static_cast<unsigned long>(layout.version), static_cast<unsigned long>(layout.snapshotBytes),
-                         static_cast<unsigned long>(layout.featureRows), error);
+            // The kernel log names the differing sections (CLEARWATER_SHELL_SCHEMA).
+            std::fprintf(stderr, "CLEARWATER_SHELL_HANDSHAKE_REJECT %s errno=%d\n", ShellSchemaMarker.text, error);
             return BROOK_CLEARWATER_INCOMPATIBLE_EXIT;
         }
         if (error != EBUSY || retries == 50) {
@@ -136,10 +138,23 @@ int main()
         tray.Poll(StartSessionServices);
         robot.Poll(StartRobotServices);
         ShellExchange offer{};
-        if (Exchange(ShellServiceOp::Receive, &offer, &snapshot, sizeof(snapshot))) {
+        if (Exchange(ShellServiceOp::Receive, &offer, received, sizeof(received))) {
             if (errno == EINTR) continue;
             std::perror("clearwater-shell receive");
-            return 1;
+            return errno == ENOBUFS ? BROOK_CLEARWATER_INCOMPATIBLE_EXIT : 1;
+        }
+        static bool loggedSchema = false;
+        const auto note = [](ShellSectionDiff diff, const char* name, bool required, uint32_t shellBytes,
+                             uint32_t kernelBytes) {
+            if (!loggedSchema)
+                std::fprintf(stderr, "CLEARWATER_SHELL_SCHEMA %s section=%s%s shell_bytes=%u kernel_bytes=%u\n",
+                             ShellSectionDiffName(diff), name, required ? " required" : "", shellBytes, kernelBytes);
+        };
+        const bool decoded = DecodeShellSnapshot(received, sizeof(received), snapshot, note);
+        loggedSchema = true;
+        if (!decoded) {
+            std::fprintf(stderr, "CLEARWATER_SHELL_SNAPSHOT_REJECT %s\n", ShellSchemaMarker.text);
+            return BROOK_CLEARWATER_INCOMPATIBLE_EXIT;
         }
         const auto scale = snapshot.config.metrics.percent;
         const auto& fonts = ChromeFontsForScale(scale);

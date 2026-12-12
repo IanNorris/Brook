@@ -1209,6 +1209,8 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     if (!edit.token) return;
     view.shown = view.editing = true;
     view.editingIndex = edit.request.index;
+    if (view.editingIndex < features::kFlagCount)
+        WmStrCopy(view.editingName, features::kFlags[view.editingIndex].name, sizeof(view.editingName));
     WmStrCopy(view.state, edit.kind==FeatureEditKind::HighresLive ? "Apply for this boot only." :
         edit.kind==FeatureEditKind::GlassKeep ? "Keep only after the renderer acknowledges." :
         features::kFlags[view.editingIndex].phase==features::Phase::Runtime ?

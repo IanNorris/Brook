@@ -161,7 +161,7 @@ int64_t Register(Process& proc)
         g_incarnation = proc.incarnation;
         __atomic_store_n(&g_registered, true, __ATOMIC_RELEASE);
     }
-    SerialPrintf("CLEARWATER_SHELL_REGISTERED wire=%u\n", ShellServiceVersion);
+    SerialPrintf("CLEARWATER_SHELL_REGISTERED %s\n", ShellSchemaMarker.text);
     CompositorWake();
     return 0;
 }
@@ -204,7 +204,10 @@ int64_t Receive(Process& proc, uint64_t exchange, uint64_t modelAddress)
             g_waiter = nullptr;
         }
     }
-    if (CopyToUser(modelAddress, &g_shell->receive, sizeof(g_shell->receive)) &&
+    // Wire 33: header, section table, then this kernel's ShellSnapshot bytes.
+    if (CopyToUser(modelAddress, &ShellLocalSnapshotHeader, sizeof(ShellLocalSnapshotHeader)) &&
+        CopyToUser(modelAddress + sizeof(ShellLocalSnapshotHeader), &ShellLocalSections, sizeof(ShellLocalSections)) &&
+        CopyToUser(modelAddress + ShellLocalSnapshotHeader.headerBytes, &g_shell->receive, sizeof(g_shell->receive)) &&
         CopyToUser(exchange, &offer, sizeof(offer))) return 0;
     // Let a retry receive the same work if the destination faulted.
     Lock lock;
@@ -914,29 +917,50 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     KernelOperationGuard guard(proc);
     switch (ShellServiceOp(op)) {
     case ShellServiceOp::Register: {
-        if (exchange || payload) return -22;
-        const auto mismatch = ValidateShellRegistration({bytes, reserved1, reserved2});
-        if (mismatch != ShellRegistrationMismatch::None) {
-            static uint32_t loggedMismatches = 0;
-            const unsigned reason = unsigned(mismatch);
-            const uint32_t bit = 1u << reason;
-            if (!(__atomic_fetch_or(&loggedMismatches, bit, __ATOMIC_RELAXED) & bit)) {
-                constexpr const char* names[] = {"none", "wire", "snapshot", "rows"};
-                SerialPrintf("CLEARWATER_SHELL_WIRE_MISMATCH reason=%s offered_wire=%lu required_wire=%lu"
-                             " offered_snapshot=%lu required_snapshot=%lu offered_rows=%lu required_rows=%lu\n",
-                             names[reason], static_cast<unsigned long>(bytes),
-                             static_cast<unsigned long>(ExpectedShellRegistration.version),
-                             static_cast<unsigned long>(reserved1),
-                             static_cast<unsigned long>(ExpectedShellRegistration.snapshotBytes),
-                             static_cast<unsigned long>(reserved2),
-                             static_cast<unsigned long>(ExpectedShellRegistration.featureRows));
-            }
+        // bytes = wire version, reserved1 = the shell's schema hash,
+        // reserved2 = its section count, payload = its section table.
+        if (exchange) return -22;
+        if (bytes != ShellServiceVersion) {
+            static uint64_t loggedWire = ~uint64_t{0};
+            if (__atomic_exchange_n(&loggedWire, bytes, __ATOMIC_RELAXED) != bytes)
+                SerialPrintf("CLEARWATER_SHELL_WIRE_MISMATCH offered_wire=%lu required_wire=%u (%s)\n",
+                             static_cast<unsigned long>(bytes), ShellServiceVersion, ShellSchemaMarker.text);
             return -71; // EPROTO
+        }
+        if (reserved1 != ShellSchemaHash) {
+            if (!payload || !reserved2 || reserved2 > ShellSectionLimit) return -22;
+            const uint32_t count = uint32_t(reserved2);
+            auto* offered = static_cast<ShellSectionEntry*>(kmalloc(count * sizeof(ShellSectionEntry)));
+            if (!offered) return -12;
+            if (!CopyFromUser(offered, payload, count * sizeof(ShellSectionEntry))) {
+                kfree(offered);
+                return -14;
+            }
+            SanitizeShellSections(offered, count);
+            // Log the differing section names once per offered schema.
+            static uint64_t loggedSchema = 0;
+            const bool log = __atomic_exchange_n(&loggedSchema, reserved1, __ATOMIC_RELAXED) != reserved1;
+            const auto report = CompareShellSchema(offered, count, ShellLocalSections.entries,
+                ShellSnapshotSectionCount, [&](ShellSectionDiff diff, const char* name, bool required,
+                                               uint32_t shellSize, uint32_t kernelSize) {
+                    if (log)
+                        SerialPrintf("CLEARWATER_SHELL_SCHEMA %s section=%s%s shell_bytes=%u kernel_bytes=%u\n",
+                                     ShellSectionDiffName(diff), name, required ? " required" : "",
+                                     shellSize, kernelSize);
+                });
+            kfree(offered);
+            if (log)
+                SerialPrintf("CLEARWATER_SHELL_SCHEMA_%s shell_hash=%016lx kernel_hash=%016lx missing=%u changed=%u"
+                             " extra=%u required_broken=%u\n",
+                             report.Compatible() ? "COMPATIBLE" : "INCOMPATIBLE",
+                             static_cast<unsigned long>(reserved1), static_cast<unsigned long>(ShellSchemaHash),
+                             report.missing, report.changed, report.extra, report.requiredBroken);
+            if (!report.Compatible()) return -71; // EPROTO
         }
         return Register(*proc);
     }
     case ShellServiceOp::Receive:
-        if (bytes != sizeof(ShellSnapshot)) return -22;
+        if (bytes < ShellSnapshotWireBytes) return -105; // ENOBUFS: the shell's buffer is too small
         return Receive(*proc, exchange, payload);
     case ShellServiceOp::Present:
         if (bytes != sizeof(ShellWireList)) return -22;

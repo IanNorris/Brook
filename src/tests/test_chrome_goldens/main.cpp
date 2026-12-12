@@ -1058,6 +1058,7 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             if (index >= features::kFlagCount) std::abort();
             info.features.shown = info.features.editing = true;
             info.features.editingIndex = unsigned(index);
+            std::strcpy(info.features.editingName, features::kFlags[index].name);
             std::strcpy(info.features.state, "Stage this change for restart.");
             std::strcpy(info.features.history, "Confirm from the local keyboard.");
             std::memcpy(info.features.proposed, proposal.data(), proposal.size());
@@ -1082,6 +1083,7 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             if (runtimeIndex >= features::kFlagCount) std::abort();
             const auto checkConfirmation = [&](unsigned flagIndex, const char* action) {
                 info.features.editingIndex = flagIndex;
+                std::strcpy(info.features.editingName, features::kFlags[flagIndex].name);
                 std::strcpy(info.features.state, action);
                 std::strcpy(info.features.proposed, "off");
                 model.buildLayout = ChromeBuildPopupLayoutFor(s, layout.build, screenW, screenH - m.taskbar(), info);

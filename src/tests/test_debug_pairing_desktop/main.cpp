@@ -144,7 +144,7 @@ extern const FontAtlas g_chromeFace0Px11,g_chromeFace0Px12,g_chromeFace0Px13,
 
 int main(int argc,char** argv)
 {
-    static_assert(ShellServiceVersion==32);
+    static_assert(ShellServiceVersion==33);
     static_assert(sizeof(BrookDebugPairingUiStatus)==160);
     static_assert(sizeof(BrookDebugPairingUiRequest)==24);
     VerifyLocalBoundary();

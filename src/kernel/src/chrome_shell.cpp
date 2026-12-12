@@ -2680,7 +2680,9 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
     emit(view.state, CF::Small);
     emit(view.history, CF::Small);
     if (view.editing) {
-        emit(features::kFlags[view.editingIndex].name, CF::Small);
+        char editing[DesktopBuildFeatures::NameSize];
+        CopyText(editing, view.editingName, sizeof(editing));
+        emit(editing, CF::Small);
         const char* value = view.proposed;
         if (!*value) emit("(empty)", CF::Mono);
         while (*value && columns) {
@@ -2693,19 +2695,24 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
         return;
     }
     emit("[Feature history]", CF::Small);
-    for (unsigned i = 0; i < features::kFlagCount; ++i) {
-        if (!(view.available & (features::AdmissionMask{1} << i))) continue;
-        const auto& flag = features::kFlags[i];
+    const unsigned rows = view.rowCount < DesktopBuildFeatures::RowCapacity ?
+        view.rowCount : DesktopBuildFeatures::RowCapacity;
+    for (unsigned i = 0; i < rows; ++i) {
         const auto& value = view.values[i];
-        emit(flag.name, CF::Small);
+        if (!value.available || !value.name[0]) continue;
+        char name[DesktopBuildFeatures::NameSize];
+        CopyText(name, value.name, sizeof(name));
+        emit(name, CF::Small);
         char row[BuildIdCapacity];
-        const char* display = value.present ? value.text :
-            flag.phase == features::Phase::Runtime ? "Live value unavailable" : "Image default";
+        char text[sizeof(value.text)];
+        CopyText(text, value.text, sizeof(text));
+        const char* display = value.present ? text :
+            value.runtime ? "Live value unavailable" : "Image default";
         unsigned len = 0;
         while (*display && len < sizeof(row) - 24) row[len++] = *display++;
         if (!len) row[len++] = '-';
         if (value.truncated || *display) { row[len++] = '.'; row[len++] = '.'; row[len++] = '.'; }
-        CopyText(row + len, view.editable & (features::AdmissionMask{1} << i) ? "  [Edit]" : "",
+        CopyText(row + len, value.editable ? "  [Edit]" : "",
                  sizeof(row) - len);
         emit(row, CF::Mono);
     }

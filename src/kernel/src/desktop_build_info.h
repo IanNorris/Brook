@@ -39,11 +39,21 @@ struct DesktopBuildFeatures {
     static constexpr unsigned ArchiveOlderRow = 2;
     static constexpr unsigned ArchiveNewerRow = 3;
     static constexpr unsigned ValueSize = 257;
-    struct Value { char text[61]; bool present, truncated; };
-    Value values[features::kFlagCount];
-    features::AdmissionMask available, editable;
+    // Rows are keyed by the flag name the kernel writes, not by the reader's
+    // own flag table, and the row capacity is fixed: adding a feature flag
+    // changes neither this layout nor what an older shell draws for a row.
+    static constexpr unsigned RowCapacity = 128;
+    static constexpr unsigned NameSize = 48;
+    struct Value {
+        char name[NameSize];
+        char text[61];
+        bool present, truncated, available, editable, runtime;
+    };
+    Value values[RowCapacity];
+    uint32_t rowCount;
     uint64_t revision, proposal;
-    unsigned editingIndex;
+    unsigned editingIndex;  // the kernel's flag index; only the kernel reads it
+    char editingName[NameSize];
     char state[48], history[96], proposed[ValueSize];
     bool shown, editing, busy;
     DesktopBuildFeatureArchive archive;
