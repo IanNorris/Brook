@@ -260,7 +260,10 @@ static bool RegisterDevice(Device* dev, const DeviceGptAlias* alias)
         if (ops->block_count) callbacks[count++] = reinterpret_cast<uintptr_t>(ops->block_count);
         if (ops->block_size) callbacks[count++] = reinterpret_cast<uintptr_t>(ops->block_size);
     }
-    if (count && !ModuleRetainAddresses(callbacks, count)) return false;
+    if (count && !ModuleRetainAddresses(callbacks, count)) {
+        SerialPrintf("DeviceRegister: '%s' refused: callbacks are not owned by a live module\n", dev->name);
+        return false;
+    }
     SpinLockAcquire(&g_deviceLock);
 
     if (g_deviceCount >= DEVICE_MAX)
@@ -281,8 +284,12 @@ static bool RegisterDevice(Device* dev, const DeviceGptAlias* alias)
         }
     }
 
-    if (!RegisterGenericBinding(dev, alias)) {
+    const auto generic = RegisterGenericBinding(dev, alias);
+    const auto inflight = g_genericInflight;
+    if (generic != GenericRegistration::Bound && generic != GenericRegistration::Deferred) {
         SpinLockRelease(&g_deviceLock);
+        SerialPrintf("DeviceRegister: '%s' refused by generic storage: %s\n",
+                     dev->name, GenericRegistrationReason(generic));
         return false;
     }
     g_devices[g_deviceCount++] = dev;
@@ -291,6 +298,9 @@ static bool RegisterDevice(Device* dev, const DeviceGptAlias* alias)
 
     SerialPrintf("DEV: registered '%s' (type %u)\n",
                  dev->name, static_cast<unsigned>(dev->type));
+    if (generic == GenericRegistration::Deferred)
+        SerialPrintf("DeviceRegister: '%s' inventory change deferred until %u in-flight generic I/O drain\n",
+                     dev->name, static_cast<unsigned>(inflight));
     return true;
 }
 

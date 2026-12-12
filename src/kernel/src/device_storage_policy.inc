@@ -32,6 +32,11 @@ uintptr_t g_genericCookie = 0;
 uint64_t g_genericInventory = 0;
 uint64_t g_genericGeneration = 0;
 size_t g_genericInflight = 0;
+// A whole-disk registration that arrives while admitted generic I/O is in
+// flight is published at once but its inventory revocation waits for the
+// in-flight count to drain. Invariant: pending implies g_genericInflight > 0,
+// so every transition that requires quiescence also sees the new epoch.
+bool g_genericRevokePending = false;
 Device* g_genericPinnedBootData = nullptr;
 Device* g_genericPinnedBootParent = nullptr;
 bool g_genericDataMountReady = false;
@@ -82,34 +87,69 @@ void RevokeGenericInventoryLocked()
     ++g_genericInventory;
 }
 
-bool RegisterGenericBinding(Device* device, const DeviceGptAlias* alias)
+void ReleaseGenericInflightLocked()
+{
+    --g_genericInflight;
+    if (!g_genericInflight && g_genericRevokePending) {
+        g_genericRevokePending = false;
+        RevokeGenericInventoryLocked();
+    }
+}
+
+enum class GenericRegistration {
+    Bound, Deferred, GenericOps, AliasRejected, CookieExhausted, InventoryExhausted
+};
+
+const char* GenericRegistrationReason(GenericRegistration result)
+{
+    switch (result) {
+    case GenericRegistration::GenericOps: return "already uses the generic dispatcher";
+    case GenericRegistration::AliasRejected: return "GPT alias has no live parent or an invalid extent";
+    case GenericRegistration::CookieExhausted: return "parent identity space exhausted";
+    case GenericRegistration::InventoryExhausted: return "inventory epoch exhausted";
+    default: return "bound";
+    }
+}
+
+GenericRegistration RegisterGenericBinding(Device* device, const DeviceGptAlias* alias)
 {
     if (!g_genericStorage || device->type != DeviceType::Block || TrustedVolatileBlock(device))
-        return true;
+        return GenericRegistration::Bound;
     if (device->ops == reinterpret_cast<const DeviceOps*>(&GenericBlockOps))
-        return false;
+        return GenericRegistration::GenericOps;
     GenericBinding binding{};
     binding.driver = reinterpret_cast<const BlockDeviceOps*>(device->ops);
+    auto result = GenericRegistration::Bound;
     if (alias) {
         const auto* parent = BindingLocked(alias->parent);
         if (!parent || parent->partition.entry || !alias->entry || alias->entry > 128 ||
             (alias->bytes.start % 512) || (alias->bytes.length % 512) ||
             alias->uuid == PartUuid{} || !alias->bytes.length ||
             alias->bytes.start > (~uint64_t{0}) - alias->bytes.length)
-            return false;
+            return GenericRegistration::AliasRejected;
         binding.parent = alias->parent;
         binding.cookie = parent->cookie;
         binding.partition = *alias;
     } else {
-        if (g_genericInflight || g_genericCookie == (~uintptr_t{0}) || g_genericInventory == (~uint64_t{0}))
-            return false;
+        if (g_genericCookie == (~uintptr_t{0}))
+            return GenericRegistration::CookieExhausted;
+        if (g_genericInventory == (~uint64_t{0}))
+            return GenericRegistration::InventoryExhausted;
         binding.parent = device;
         binding.cookie = ++g_genericCookie;
-        RevokeGenericInventoryLocked();
+        // A new parent gets a fresh cookie and no volume, so no admitted
+        // dispatch can reach it and in-flight I/O keeps its captured parent.
+        // Hotplug must not fail because unrelated I/O is in flight.
+        if (g_genericInflight) {
+            g_genericRevokePending = true;
+            result = GenericRegistration::Deferred;
+        } else {
+            RevokeGenericInventoryLocked();
+        }
     }
     g_genericBindings[g_deviceCount] = binding;
     device->ops = reinterpret_cast<const DeviceOps*>(&GenericBlockOps);
-    return true;
+    return result;
 }
 
 bool UnregisterGenericBinding(size_t index)
@@ -207,7 +247,7 @@ bool BeginParentControl(Device* device, GenericDispatch& out, bool requireVolume
 void EndDispatch()
 {
     SpinLockAcquire(&g_deviceLock);
-    --g_genericInflight;
+    ReleaseGenericInflightLocked();
     SpinLockRelease(&g_deviceLock);
 }
 
@@ -661,7 +701,7 @@ void EndGenericDirtyMarker(GenericDirtyMarker completed, bool success)
     SpinLockAcquire(&g_writeLock);
     g_genericCheckedData.marker = success ? completed : GenericDirtyMarker::Failed;
     g_writes.Leave();
-    --g_genericInflight;
+    ReleaseGenericInflightLocked();
     SpinLockRelease(&g_writeLock);
     SpinLockRelease(&g_deviceLock);
 }
@@ -1064,7 +1104,7 @@ bool DeviceEndGenericEspWriter(Device* esp, uint64_t writer)
     const bool owned = OwnsGenericEspLocked(esp, writer, caller) && !g_espWriter.inIo;
     if (owned) {
         g_espWriter = {};
-        --g_genericInflight;
+        ReleaseGenericInflightLocked();
         g_writes.Leave();
     }
     SpinLockRelease(&g_writeLock);

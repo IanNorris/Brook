@@ -40,10 +40,20 @@ void InitExt2() {
 }
 uint64_t last = 0;
 Device* changedDriver = nullptr;
+// Runs once inside the next driver read, while that generic I/O is in flight.
+void (*duringRead)() = nullptr;
+Device* hotplugDevice = nullptr;
+bool hotplugRegistered = false;
+uint64_t hotplugEpoch = 0;
+void RegisterHotplugDuringRead();
 
 int Read(Device* dev, uint64_t offset, void* output, uint64_t bytes)
 {
     ++reads;
+    if (auto hook = duringRead) {
+        duringRead = nullptr;
+        hook();
+    }
     changedDriver = dev;
     last = offset;
     if (liveTest && offset == DiskDataStart + 1024 && bytes == sizeof(superblock)) {
@@ -170,6 +180,21 @@ int AhciGenericDataFlush(const GenericAhciWriteScope& scope) {
 }
 }
 
+namespace {
+void RegisterHotplugDuringRead()
+{
+    using namespace brook;
+    const auto before = DeviceGenericInventoryEpoch();
+    hotplugRegistered = DeviceRegister(hotplugDevice);
+    hotplugEpoch = DeviceGenericInventoryEpoch();
+    // The device is published, but the inventory change waits for this read.
+    assert(hotplugEpoch == before && DeviceFind(hotplugDevice->name) == hotplugDevice);
+    assert(!DeviceUnregister(hotplugDevice));
+    char byte = 0;
+    assert(hotplugDevice->ops->read(hotplugDevice, 0, &byte, 1) == -13);
+}
+}
+
 namespace brook {
 // The VFS test separately drives the locked detach that owns this ticket.
 GenericProfileRetire RetireCheckedProfileLocked(Device* device, uint8_t, uint64_t publication) {
@@ -291,12 +316,42 @@ static void TestEspWriter(uint64_t epoch, const BootInstallVolumes& boot)
     const auto afterUnplug = DeviceBeginGenericEspWriter(&esp, unplugged);
     assert(afterUnplug && DeviceEndGenericEspWriter(&esp, afterUnplug));
 
+    // Dell run 3: a USB disk attached while pinned /nix I/O was in flight was
+    // refused. Registration now succeeds and the epoch changes once I/O drains.
+    Device busyUsb{AsOps(PhysicalOps), "hotplug-during-io", DeviceType::Block, nullptr};
+    hotplugDevice = &busyUsb;
+    hotplugRegistered = false;
+    duringRead = RegisterHotplugDuringRead;
+    assert(data.ops->read(&data, 0, buffer, Sector) == Sector);
+    assert(!duringRead && hotplugRegistered && hotplugEpoch == unplugged);
+    const auto drained = DeviceGenericInventoryEpoch();
+    assert(drained != unplugged && !DeviceGenericEspAlias(unplugged));
+    assert(DeviceGenericEspAlias(drained) == &esp && data.ops->read(&data, 0, buffer, Sector) == Sector);
+
+    // An ESP transaction holds its epoch: a disk attached mid-transaction is
+    // registered, the transaction completes, then the epoch moves on.
+    Device writerUsb{AsOps(PhysicalOps), "hotplug-during-esp-writer", DeviceType::Block, nullptr};
+    activeEspEpoch = drained;
+    activeEspWriter = DeviceBeginGenericEspWriter(&esp, drained);
+    assert(activeEspWriter && DeviceRegister(&writerUsb));
+    assert(DeviceGenericInventoryEpoch() == drained && !DeviceUnregister(&writerUsb));
+    assert(DeviceWriteGenericEsp(&esp, activeEspWriter, 0, buffer, Sector) == Sector);
+    assert(DeviceFlushGenericEsp(&esp, activeEspWriter) == 0);
+    assert(DeviceEndGenericEspWriter(&esp, activeEspWriter));
+    const auto afterWriter = DeviceGenericInventoryEpoch();
+    assert(afterWriter != drained && !DeviceBeginGenericEspWriter(&esp, drained));
+    assert(DeviceGenericEspAlias(afterWriter) == &esp);
+    assert(DeviceUnregister(&writerUsb) && DeviceUnregister(&busyUsb));
+    const auto settled = DeviceGenericInventoryEpoch();
+    const auto afterHotplug = DeviceBeginGenericEspWriter(&esp, settled);
+    assert(afterHotplug && DeviceEndGenericEspWriter(&esp, afterHotplug));
+
     const BlockWriteLease competing{reinterpret_cast<uintptr_t>(&parent),
                                     reinterpret_cast<uintptr_t>(&esp), EspStart, Sector};
     assert(DeviceInstallBootWriteLeases(&competing, 1));
-    assert(!DeviceBeginGenericEspWriter(&esp, unplugged));
+    assert(!DeviceBeginGenericEspWriter(&esp, settled));
     assert(DeviceCloseWrites() && DeviceReopenWrites());
-    assert(espWrites == 2 && espFlushes == 3 && !writes && !markerWrites && !markerFlushes);
+    assert(espWrites == 3 && espFlushes == 4 && !writes && !markerWrites && !markerFlushes);
     std::puts("generic ESP writer gate: ok");
 }
 
@@ -613,6 +668,19 @@ int main(int argc, char** argv)
     assert(DeviceRecoveryWriteLeased(&esp, nullptr, 0, &byte, 1, editor, editorLease) == -30);
     --caller;
     assert(writes == 1);
+
+    // Un-pinned Recovery: a disk attached during an admitted read registers;
+    // the Recovery admission is revoked only after that read completes.
+    Device lateUsb{AsOps(PhysicalOps), "hotplug-during-recovery-read", DeviceType::Block, nullptr};
+    hotplugDevice = &lateUsb;
+    hotplugRegistered = false;
+    duringRead = RegisterHotplugDuringRead;
+    assert(data.ops->read(&data, 0, &byte, 1) == 1);
+    assert(!duringRead && hotplugRegistered && hotplugEpoch == inventory);
+    assert(DeviceGenericInventoryEpoch() != inventory);
+    assert(data.ops->read(&data, 0, &byte, 1) == -13 && !DeviceAdmitStorageMount(&data, readOnly));
+    assert(!DevicePublishGenericRecoveryStorage(recovery, inventory));
+    assert(DeviceUnregister(&lateUsb));
 
     Device newcomer{AsOps(PhysicalOps), "new-test-medium", DeviceType::Block, nullptr};
     assert(DeviceRegister(&newcomer));
