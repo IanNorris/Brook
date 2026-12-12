@@ -44,6 +44,9 @@ static int dnd_in_send(uint32_t op,uint32_t formats,int32_t x,int32_t y,int acce
 static void dnd_publish_cursor(void)
 {
     if (!g_dnd.source || g_dnd.dropped || !g_dnd.route_window || !g_dnd.route_token) return;
+    // An X source names its types after the drag starts: until then the
+    // kernel keeps the plain grab hand rather than guess file or not.
+    if (g_dnd.in_generation && !g_dnd_in_source.mimes.count) return;
     uint32_t bits=BROOK_WM_DRAG_CURSOR_KNOWN;
     if (clip_mimes_has(&g_dnd.source->mimes,"text/uri-list")) bits|=BROOK_WM_DRAG_CURSOR_FILE;
     if (g_dnd.mime && g_dnd.action==WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) bits|=BROOK_WM_DRAG_CURSOR_COPY;
@@ -392,6 +395,7 @@ static void dnd_in_message(const struct xdnd_packet *packet)
         for (uint32_t bit=1;bit<=XDND_PLAIN;bit<<=1)
             if (packet->formats&bit) clip_mimes_add(&g_dnd_in_source.mimes,xdnd_mime(bit));
         dnd_motion(g_dnd.in_hover,g_now_ms(),g_dnd.in_x,g_dnd.in_y);
+        dnd_publish_cursor();
     } else if (packet->operation==XDND_IN_DROP && g_dnd.in_released)
         dnd_drop(g_now_ms());
 }

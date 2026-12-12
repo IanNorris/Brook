@@ -233,6 +233,7 @@ static void test_wayland_inbound(struct peer *a,struct peer *b,struct peer **bot
     test_drag_sample=(BrookWmDragSample){.target=3,.target_incarnation=1003,.revision=1,
         .state=BROOK_WM_DRAG_HELD,.local_x=20,.local_y=20};
 
+    test_drag_cursor=-1;
     int fd=-1;const uint32_t owner=203;
     assert(xdnd_send(proxy[1],XDND_IN_SOURCE,46,owner,0,0,0,1,-1));pump(both,2);
     struct xdnd_packet packet=read_drag_packet(proxy[1],XDND_IN_CLAIM,&fd);
@@ -248,9 +249,12 @@ static void test_wayland_inbound(struct peer *a,struct peer *b,struct peer **bot
     dnd_pump_route(40);pump(both,2);
     packet=read_drag_packet(proxy[1],XDND_IN_ROUTE,&fd);
     assert(packet.accepted && !b->drag_offer);
+    /* Types unknown yet: no drag cursor report (the kernel keeps the grab hand). */
+    assert(test_drag_cursor==-1);
     const unsigned motions=b->drag_motions;
     assert(xdnd_send(proxy[1],XDND_IN_TYPES,46,owner,XDND_URI,0,0,0,-1));pump(both,2);
     assert(b->drag_offer && has_offer(b,"text/uri-list") && b->drag_motions==motions+1);
+    assert(test_drag_cursor==(BROOK_WM_DRAG_CURSOR_KNOWN|BROOK_WM_DRAG_CURSOR_FILE));
     const uint32_t copy=WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
     wl_data_offer_accept(b->drag_offer,b->drag_serial,"text/uri-list");
     wl_data_offer_set_actions(b->drag_offer,copy,copy);
