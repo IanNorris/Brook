@@ -24,6 +24,11 @@
 #include "syscall_internal.h"
 #include "syscall_open.h"
 #include "syscall_handlers.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "generic_startup.h"
+#include "klog.h"
+#include "vfs.h"
+#endif
 
 namespace brook {
 
@@ -84,6 +89,22 @@ int64_t sys_execve(uint64_t pathAddr, uint64_t argvAddr, uint64_t envpAddr,
     // --- Copy filename from user memory into kernel buffer ---
     PathBuffer kPath;
     if (int error = CopyUserPath(pathAddr, kPath)) return error;
+#if defined(BROOK_GENERIC_INSTALL)
+    // Slot-local Clearwater shell: prefer the signed capsule's copy, built for
+    // this kernel's shell wire, over the installed one (generic_startup.h).
+    if (GenericPathEquals(kPath.data(), GenericInstalledShellPath)) {
+        VnodeStat info{};
+        const bool regular = !VfsLstatPath(GenericCapsuleShellPath, &info) && !info.isDir &&
+            !info.isSymlink && (!(info.mode & 0170000) || (info.mode & 0170000) == 0100000);
+        const char* path = GenericShellExecPath(kPath.data(), regular);
+        if (path != kPath.data()) {
+            memcpy(kPath, path, sizeof(GenericCapsuleShellPath));
+            static bool logged = false;
+            if (!__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
+                KLog("generic-shell: %s runs the capsule shell %s", GenericInstalledShellPath, path);
+        }
+    }
+#endif
 
     DbgPrintf("sys_execve: pid=%u path='%s'\n", proc->pid, kPath.data());
     if (!g_hotLogQuiet)

@@ -11,6 +11,34 @@ inline constexpr char GenericDiagnosticXhciPath[] = "/drivers/XHCIDIAG.MOD";
 inline constexpr char GenericInstalledBootDir[] = "/nix/boot";
 inline constexpr char GenericInstalledInitPath[] = "/nix/boot/INIT.RC";
 inline constexpr char GenericInstalledShellPath[] = "/nix/boot/CWSHELL.ELF";
+// Slot-local Clearwater shell. The installed /nix is shared by both slots, so
+// its CWSHELL.ELF speaks the shell wire of whichever kernel installed it. A
+// signed capsule may carry BOOT/CWSHELL.ELF built for its own kernel's wire;
+// when it does, an exec of the installed path runs the capsule copy instead.
+// A kernel whose capsule has no shell (and every older kernel) keeps the
+// installed one, so booting the other slot never sees this slot's shell.
+inline constexpr char GenericCapsuleShellPath[] = "/boot/CWSHELL.ELF";
+inline constexpr char GenericCapsuleShellFatPath[] = "/BOOT/CWSHELL.ELF";
+
+constexpr bool GenericPathEquals(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+// The path sys_execve opens for a requested path. Only the exact installed
+// shell path is redirected, and only when the capsule carries a regular file.
+constexpr const char* GenericShellExecPath(const char* requested, bool capsuleShellRegular) {
+    return capsuleShellRegular && GenericPathEquals(requested, GenericInstalledShellPath) ?
+        GenericCapsuleShellPath : requested;
+}
+
+// Executable paths the shell service accepts on generic installs.
+constexpr bool GenericShellExecutablePath(const char* exePath) {
+    return GenericPathEquals(exePath, GenericInstalledShellPath) ||
+           GenericPathEquals(exePath, GenericCapsuleShellPath) ||
+           GenericPathEquals(exePath, GenericCapsuleShellFatPath);
+}
 inline constexpr char GenericInstalledSupervisorPath[] = "/nix/boot/VKSUP.ELF";
 inline constexpr char GenericInstalledBashPath[] = "/nix/profile/bin/bash";
 inline constexpr char GenericInstalledMachineId[] = "/nix/etc/machine-id";

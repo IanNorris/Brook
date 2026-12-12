@@ -141,7 +141,8 @@ bool IsCheckedDesktopExecutable(const Process& proc, const char* path)
 bool IsShellExecutable(const Process& proc)
 {
 #if defined(BROOK_GENERIC_INSTALL)
-    return IsCheckedDesktopExecutable(proc, GenericInstalledShellPath);
+    // The installed shell, or the slot-local capsule shell (generic_startup.h).
+    return GenericShellExecutablePath(proc.exePath) && IsCheckedDesktopExecutable(proc, proc.exePath);
 #else
     // QEMU's boot volume and the guarded initrd use different FAT spellings.
     return !strcmp(proc.exePath, "/boot/CWSHELL.ELF") ||

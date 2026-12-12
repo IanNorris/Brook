@@ -142,6 +142,8 @@ target_include_directories(test_generic_startup_glass PRIVATE "${BROOK_ROOT}/src
 foreach(mode default recovery headless desktop-failed glass-opt-out glass-no-intel glass-no-renderer glass-late-bootstrap glass-no-icd glass-stock-hasvk)
     add_test(NAME test_generic_startup_glass_${mode} COMMAND test_generic_startup_glass ${mode})
 endforeach()
+add_host_test(test_generic_shell_path)
+target_compile_options(test_generic_shell_path PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
 add_host_test(test_generic_storage_boot)
 target_include_directories(test_generic_storage_boot PRIVATE "${BROOK_ROOT}/src/shared")
 target_compile_options(test_install_volume_resolver PRIVATE -UNDEBUG)

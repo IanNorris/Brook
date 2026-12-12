@@ -266,3 +266,17 @@ Host tests, `ctest -LE stress -j8`, nix-shell host toolchain:
   toolchain-only 37 (`test_generic_startup*`, `test_signed_boot_pair`,
   `test_dell_receiver_scope`). With the Dell toolchain those 37 pass on the
   merge.
+
+## Follow-up: slot-local Clearwater shell (generic installs)
+
+The merged kernel speaks shell wire 32. The Dell's installed
+`/nix/boot/CWSHELL.ELF` speaks 23, and the 23 to 32 change is not additive
+(fields inserted in the middle of `ChromeShellModel`, new ops, registration
+now checks the snapshot size and feature row count), so a compat path would
+need frozen copies of the old model types. Instead a signed capsule may carry
+`BOOT/CWSHELL.ELF` built for its own kernel. On `BROOK_GENERIC_INSTALL`
+kernels, an exec of exactly `/nix/boot/CWSHELL.ELF` runs `/boot/CWSHELL.ELF`
+when that is a regular file, and the shell service accepts either path. The
+installed supervisor and INIT.RC are unchanged. A capsule without a shell, and
+every older kernel (the B slot), keeps the installed shell, so rollback stays
+per slot. Host test: `test_generic_shell_path`.
