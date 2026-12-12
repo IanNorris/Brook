@@ -225,6 +225,40 @@ struct BackendProvider {
 // gets ext2 readahead: sequential 64 KiB reads become large device reads,
 // sized by DEVICE_IOCTL_PREFERRED_READ_BYTES. Without the opt-in, reads stay
 // at the 64 KiB syscall chunk.
+// Sync writes only the descriptor-table blocks that changed (whole blocks, so
+// the disk image matches a full-table write); an unknown range writes it all.
+static void TestPartialBgdtWrite()
+{
+    using namespace brook;
+    struct Recorder { std::vector<std::pair<uint64_t, uint64_t>> writes; } recorder;
+    const DeviceOps ops = {nullptr,
+        [](Device* device, uint64_t at, const void*, uint64_t len) {
+            static_cast<Recorder*>(device->priv)->writes.push_back({at, len});
+            return int(len);
+        }, nullptr, nullptr};
+    Device device{&ops, "bgdt-range", DeviceType::Block, &recorder};
+    Ext2Mount mount{};
+    mount.dev = &device;
+    mount.blockSize = 1024;
+    mount.blockShift = 10;
+    mount.groupCount = 300;
+    mount.bgdtDiskOff = 2048;
+    std::vector<Ext2BlockGroupDesc> table(300);
+    mount.bgdt = table.data();
+    const uint64_t size = 300 * sizeof(Ext2BlockGroupDesc);
+    assert(Ext2WriteBGDT(&mount));
+    assert(recorder.writes.size() == 1 && recorder.writes[0] == std::make_pair(uint64_t(2048), size));
+    recorder.writes.clear();
+    Ext2MarkGroupDirty(&mount, 100);
+    assert(mount.bgdtDirty && Ext2WriteBGDT(&mount));
+    assert(recorder.writes.size() == 1 && recorder.writes[0] == std::make_pair(uint64_t(2048 + 3072), uint64_t(1024)));
+    recorder.writes.clear();
+    Ext2MarkGroupDirty(&mount, 299); // range now spans blocks 3..9; the last is partial
+    assert(Ext2WriteBGDT(&mount));
+    assert(recorder.writes.size() == 1 &&
+           recorder.writes[0] == std::make_pair(uint64_t(2048 + 3072), size - 3072));
+}
+
 static void TestStackedReadahead(const char* fixturePath, bool stream)
 {
     using namespace brook;
@@ -1106,6 +1140,7 @@ int main(int argc,char** argv){
     TestBatchedIndirectReads(true);
     TestTaggedInodeTable(argv[2], false);
     TestTaggedInodeTable(argv[2], true);
+    TestPartialBgdtWrite();
     TestStackedReadahead(argv[2], true);
     TestStackedReadahead(argv[2], false);
     TestFailedIndirectReads();
