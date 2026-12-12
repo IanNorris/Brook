@@ -27,7 +27,18 @@ struct CpuIdlePerCpu {
     uint64_t autoSelected[uint32_t(CpuIdleState::Count)];
     uint64_t hits, tooDeep, tooShallow, holds;
     uint32_t lastPredictUs;
+    // Single idle residencies of 100 ms or more. The LAPIC timer ticks every
+    // 1 ms and Broadwell reports ARAT, so one is only possible if the timer
+    // stopped in that state (stall-watch prints them with the state used).
+    uint64_t longIdles;
+    uint64_t lastLongIdleUs, lastLongIdleEndNs; // end on the TSC clock (0: unavailable)
+    uint8_t lastLongIdleState;
 };
+
+// Long idle residencies of `cpu` (see CpuIdlePerCpu::longIdles); false when
+// the CPU has none or is out of range.
+struct CpuIdleLongIdle { uint64_t count, us, endNs; CpuIdleState state; };
+bool CpuIdleReadLongIdle(uint32_t cpu, CpuIdleLongIdle& out);
 
 struct CpuIdleStatus {
     CpuIdleCaps caps;
