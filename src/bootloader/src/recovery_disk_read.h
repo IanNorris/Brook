@@ -17,9 +17,11 @@ inline bool RecoveryRangesOverlap(uintptr_t a,uintptr_t as,uintptr_t b,uintptr_t
     return a<b+bs && b<a+as;
 }
 template<class Reader>
-RecoveryDiskState RecoveryReadDiskState(Reader& io, uint64_t sectors,
+bool RecoveryReadDataPartition(Reader& io, uint64_t sectors,
         const RecoveryDiskIdentity& id, uint8_t* firstEntries,
-        uint8_t* lastEntries, uint32_t capacity) {
+        uint8_t* lastEntries, uint32_t capacity, RecoveryDataPartition& data,
+        RecoveryTypePolicy types = {}) {
+    data = {};
     const uintptr_t first=reinterpret_cast<uintptr_t>(firstEntries);
     const uintptr_t last=reinterpret_cast<uintptr_t>(lastEntries);
     if (!firstEntries || !lastEntries || !capacity || first>~uintptr_t{0}-capacity ||
@@ -29,23 +31,32 @@ RecoveryDiskState RecoveryReadDiskState(Reader& io, uint64_t sectors,
         RecoveryRangesOverlap(first,capacity,reinterpret_cast<uintptr_t>(&io),sizeof(io)) ||
         RecoveryRangesOverlap(last,capacity,reinterpret_cast<uintptr_t>(&io),sizeof(io)) ||
         !io.Stable() || sectors<68)
-        return RecoveryDiskState::Invalid;
-    uint8_t mbr[512]{},primary[512]{},backup[512]{},superblock[1024]{};
+        return false;
+    uint8_t mbr[512]{},primary[512]{},backup[512]{};
     if (!io.Read(0,1,mbr) || !io.Read(1,1,primary) || !io.Read(sectors-1,1,backup))
-        return RecoveryDiskState::Invalid;
+        return false;
     StrictGptHeader a{},b{};
     if (StrictGptCheckHeader(primary,512,sectors,false,a)!=StrictGptResult::Ok ||
         StrictGptCheckHeader(backup,512,sectors,true,b)!=StrictGptResult::Ok)
-        return RecoveryDiskState::Invalid;
+        return false;
     const uint64_t bytes=uint64_t(a.count)*a.entrySize;
     const uint64_t blocks=(bytes+511)/512;
     if (!bytes || blocks>capacity/512 || blocks>0xffffffffu ||
         uint64_t(b.count)*b.entrySize!=bytes ||
         !io.Read(a.entriesLba,uint32_t(blocks),firstEntries) ||
         !io.Read(b.entriesLba,uint32_t(blocks),lastEntries))
-        return RecoveryDiskState::Invalid;
+        return false;
+    return RecoveryLocateData(mbr,primary,backup,firstEntries,lastEntries,uint32_t(bytes),sectors,id,data,types)
+        && io.Stable();
+}
+
+template<class Reader>
+RecoveryDiskState RecoveryReadDiskState(Reader& io, uint64_t sectors,
+        const RecoveryDiskIdentity& id, uint8_t* firstEntries,
+        uint8_t* lastEntries, uint32_t capacity) {
+    uint8_t superblock[1024]{};
     RecoveryDataPartition data{};
-    if (!RecoveryLocateData(mbr,primary,backup,firstEntries,lastEntries,uint32_t(bytes),sectors,id,data) ||
+    if (!RecoveryReadDataPartition(io,sectors,id,firstEntries,lastEntries,capacity,data) ||
         data.sectors<4 || !io.Read(data.first+2,2,superblock) || !io.Stable())
         return RecoveryDiskState::Invalid;
     LargeExt2Geometry geometry{};

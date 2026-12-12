@@ -50,10 +50,13 @@ class Bridge:
         elif argv[1] == '--pin':
             output = f'HWRTXUP_PINNED slot={argv[2]} payload=vgla1'
         elif argv[1] == '--loader-identity':
-            output = 'HWRTXUP_ESP_GUID ' + '4' * 32
+            output = ('HWRTXUP_ESP_GUID ' + '4' * 32 + '\nHWRTXUP_DEFAULT_LOADER_SHA256 ' + 'c' * 64 +
+                      '\nHWRTXUP_EFI_FILE EFI/BOOT/BOOTX64.EFI ' + 'c' * 64)
         elif argv[1] == '--promote-loader-hex':
             backup = int(self.read_fault != 'loader-backup')
-            output = (f'HWRTXUP_LOADER_PROMOTION_READBACK default=candidate backup={backup} staged=1 disarmed=1\n'
+            output = ('HWRTXUP_LOADER_PROMOTION_PREVIOUS ' + 'c' * 64 + '\n'
+                      f'HWRTXUP_LOADER_PROMOTION_READBACK default=candidate backup={backup} staged=1 disarmed=1\n'
+                      'HWRTXUP_LOADER_BACKUP EFI/BOOT/B' + 'C' * 64 + '.EFI ' + 'c' * 64 + '\n'
                       'HWRTXUP_LOADER_PROMOTED verified=1 restart_required=1')
         elif argv[1] == '--promote':
             restart = int(not self.selection_is_running)
@@ -83,7 +86,7 @@ class SlotTests(unittest.TestCase):
         signed = Mock()
         signed.sign.return_value.signature = b'Q' * 64
         with patch.object(rtx, 'signing_key', return_value=signed):
-            result = self.run.promote_loader(SESSION, DIGEST, 'b' * 64, Path('local-key'))
+            result = self.run.promote_loader(SESSION, 'b' * 64, Path('local-key'))
         self.assertEqual(result['state'], 'loader_promoted')
         session, transaction, argv = self.bridge.launches[-1]
         self.assertEqual(session, SESSION)
@@ -93,17 +96,21 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(request[:16], bytes.fromhex('4' * 32))
         self.assertEqual(request[16:48], BOOT.encode())
         self.assertEqual(request[48:80], transaction.encode())
-        self.assertEqual(request[80:112], bytes.fromhex(DIGEST))
+        self.assertEqual(request[80:112], bytes(32))   # V2: previous is reported, never requested
         self.assertEqual(request[112:144], bytes.fromhex('b' * 64))
         self.assertEqual(request[144:], b'Q' * 64)
         signed.sign.assert_called_once_with(rtx.LOADER_PROMOTE_DOMAIN + request[:144])
+        self.assertEqual(rtx.LOADER_PROMOTE_DOMAIN, b'BROOK-RTX-LOADER-PROMOTE-V2\0')
+        self.assertEqual(result['previous_sha256'], 'c' * 64)
+        self.assertEqual(result['default_before'], 'c' * 64)
+        self.assertEqual(result['backup_path'], 'EFI/BOOT/B' + 'C' * 64 + '.EFI')
         self.run.restart.assert_not_called()
 
     def test_promote_loader_rejects_a_stale_identity_before_signing(self):
         self.bridge.read_fault = 'epoch'
         with patch.object(rtx, 'signing_key') as signer:
             with self.assertRaisesRegex(RuntimeError, 'attest'):
-                self.run.promote_loader(SESSION, DIGEST, 'b' * 64, Path('local-key'))
+                self.run.promote_loader(SESSION, 'b' * 64, Path('local-key'))
             signer.assert_not_called()
         self.assertEqual(len(self.bridge.launches), 1)
 
@@ -112,7 +119,7 @@ class SlotTests(unittest.TestCase):
         signed = Mock()
         signed.sign.return_value.signature = b'Q' * 64
         with patch.object(rtx, 'signing_key', return_value=signed):
-            result = self.run.promote_loader(SESSION, DIGEST, 'b' * 64, Path('local-key'))
+            result = self.run.promote_loader(SESSION, 'b' * 64, Path('local-key'))
         self.assertEqual(result['state'], 'needs_inspection')
         self.run.restart.assert_not_called()
 

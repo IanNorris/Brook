@@ -119,9 +119,29 @@ static void TrimAndDma() {
         assert(count==1 && ranges[0].length==8192);return false;
     }));
     const DeviceWriteWindow good{16384,8192}, crossing{20480,8192}, p1{4096,4096};
-    UsbWriteWindows windows{p1,good,true};
+    UsbWriteWindows windows{p1,good,{},true};
     assert(windows.CheckUnmap({&good,1})==0 && windows.CheckUnmap({&crossing,1})==-30);
     assert(windows.CheckUnmap({&p1,1})==-30 && windows.CheckUnmap({nullptr,0})==-22);
+    {
+        // 12 Dec BRKVOL target window: exact, 512-byte, disjoint, set once.
+        UsbWriteWindows w{p1,good,{},true};
+        const DeviceWriteWindow p4{65536,32768}, inside{65536+4096,4096}, past{65536+32768-512,1024};
+        assert(!w.SetEncrypted(p4,1u<<20,4096));                 // 512-byte sectors only
+        assert(!w.SetEncrypted({16384+4096,32768},1u<<20,512));  // overlaps the system window
+        assert(!w.SetEncrypted({0,8192},1u<<20,512));            // overlaps the update window
+        assert(!w.SetEncrypted({(1u<<20)-512,1024},1u<<20,512)); // past the disk
+        assert(!w.SetEncrypted({65536+1,32768},1u<<20,512));
+        assert(!w.Allows(inside.start,inside.length));
+        assert(w.SetEncrypted(p4,1u<<20,512) && w.SetEncrypted(p4,1u<<20,512));
+        assert(!w.SetEncrypted({65536,4096},1u<<20,512));        // never re-pointed
+        assert(w.Allows(inside.start,inside.length) && !w.Allows(past.start,past.length));
+        assert(w.CheckUnmap({&inside,1})==0 && w.CheckUnmap({&past,1})==-30);
+        assert(!w.Set(false,{65536,4096},1u<<20,512));           // no update window over it
+        assert(!w.CanReadDma(UsbDmaRead{inside.start,4096,4096,false},512,65536,1u<<20)); // no DMA reads
+        UsbWriteWindows noSystem{};
+        assert(noSystem.SetEncrypted(p4,1u<<20,512));             // no-mount boot: P2 never opened
+        assert(!noSystem.Allows(16384,4096) && noSystem.Allows(inside.start,inside.length));
+    }
     UsbDmaRead dma{good.start,4096,4096,false};
     assert(windows.CanReadDma(dma,512,65536,1u<<20));
     dma.offset=p1.start;assert(!windows.CanReadDma(dma,512,65536,1u<<20));

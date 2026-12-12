@@ -43,7 +43,17 @@ inline bool PairedHelperStatusLaunch(const char* path,unsigned argc,const char* 
            HelperArgumentEquals(argument,"--status");
 }
 
-enum class ScopedHelperAction : uint8_t { Denied, Status, Confirm, Update, Bulk };
+enum class ScopedHelperAction : uint8_t { Denied, Status, Confirm, Update, Bulk, LoaderPromote };
+
+// HWRTXUP --promote-loader-hex HEX HEX: one BrookRtxLoaderPromotion (208 bytes)
+// as two 208-digit lowercase hex chunks (rtx_smoke_update.py promote-loader).
+inline bool HelperPromotionChunk(const char* text) {
+    if(!text)return false;
+    unsigned n=0;
+    for(;text[n];++n)
+        if(n>=208 || !((text[n]>='0' && text[n]<='9') || (text[n]>='a' && text[n]<='f')))return false;
+    return n==208;
+}
 
 inline bool ScopedHelperRemoteOrigin(bool authenticatedShell,bool inheritedShell,uint64_t job) {
     return authenticatedShell || inheritedShell || job;
@@ -51,13 +61,15 @@ inline bool ScopedHelperRemoteOrigin(bool authenticatedShell,bool inheritedShell
 
 inline bool ScopedHelperStickIoctl(ScopedHelperAction action,uint32_t request,uint64_t arm) {
     using A=ScopedHelperAction;
+    // The kernel verifies the promotion's signature, boot and ESP binding.
+    if(request==BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE)return action==A::LoaderPromote;
     if(request==BROOK_IOCTL_BOOT_STICK_DISARM)
-        return action==A::Update || action==A::Confirm || action==A::Status;
+        return action==A::Update || action==A::Confirm || action==A::Status || action==A::LoaderPromote;
     if(request!=BROOK_IOCTL_BOOT_STICK_ARM)return false;
     switch(action) {
     case A::Update: return arm==BROOK_BOOT_STICK_RW || arm==BROOK_BOOT_STICK_READBACK;
     case A::Confirm: return arm==BROOK_BOOT_STICK_RW;
-    case A::Status: return arm==BROOK_BOOT_STICK_RO;
+    case A::Status: case A::LoaderPromote: return arm==BROOK_BOOT_STICK_RO;
     default: return false;
     }
 }
@@ -69,9 +81,21 @@ inline ScopedHelperAction HelperLaunchAction(PairedHelperImage image,unsigned su
     const auto role=HelperRole(image);
     if(role==PairedHelperImage::Update) {
         if(argc==2 && HelperArgumentEquals(argv[1],"--status"))return A::Status;
+        // Read-only: prints the boot ESP partition GUID from the gate status.
+        if(argc==2 && HelperArgumentEquals(argv[1],"--loader-identity"))return A::Status;
+        // Read-only: the loader's own breadcrumb (volume outcome), exact path only.
+        if(argc==3 && HelperArgumentEquals(argv[1],"--read") &&
+           (HelperArgumentEquals(argv[2],"LOADER.TXT") || HelperArgumentEquals(argv[2],"/LOADER.TXT")))
+            return A::Status;
+        if(argc==4 && suite==BrookBridgeV3OperatorSuite && HelperArgumentEquals(argv[1],"--promote-loader-hex") &&
+           HelperPromotionChunk(argv[2]) && HelperPromotionChunk(argv[3]))
+            return A::LoaderPromote;
         if(argc==2 && suite==BrookBridgeV3OperatorSuite && HelperArgumentEquals(argv[1],"--confirm"))
             return A::Confirm;
-        return argc==3 && transactionMatches ? A::Update : A::Denied;
+        // BOOT TRANSACTION [--loader]: a signed set, or a signed EFI candidate
+        // staged beside the default loader (same RW + readback arms).
+        if(argc==4 && !HelperArgumentEquals(argv[3],"--loader"))return A::Denied;
+        return (argc==3 || argc==4) && transactionMatches ? A::Update : A::Denied;
     }
     if((argc!=4 && argc!=5) || !transactionMatches)return A::Denied;
     if(HelperArgumentEquals(argv[3],"put"))return argc==4 ? A::Bulk : A::Denied;

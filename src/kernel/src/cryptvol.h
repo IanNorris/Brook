@@ -1,0 +1,44 @@
+#pragma once
+#include <stdint.h>
+// BRKVOL1 encrypted data volumes (design phases 2 and 5), kernel side.
+// Hardware keys come only from the verified loader's versioned handoff.
+// Disposable QEMU kernels retain the standalone TPM test fixture.
+namespace brook {
+struct Device;
+struct BootVolumeKeyIdentity;
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+// A claimed encrypted partition skips the generic filesystem probe.
+bool CryptVolClaimPartition(Device* partition);
+// Consume one matching firmware key, or discard it at the end of storage probing.
+void CryptVolFinishBoot();
+// Private read-only view of a partition on the checked USB-system parent.
+void CryptVolMountUsbBacking(Device* view, const BootVolumeKeyIdentity& scope, uint8_t* nextDrive);
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+void CryptVolBootDisposableTest();
+#endif
+int CryptVolCommand(int argc, const char* const* argv);
+
+// Format an admitted, writable BRKVOL target view (12 Dec, owner receipt
+// path). Writes the data area's ext2 metadata through the cipher, then both
+// header copies last, reads them back, and mounts the volume read-write at
+// /mnt/crypt. The only key slot is a recovery-key slot; the loader enrolls
+// the TPM-only slot on the first boot that is unlocked with that key.
+// recovery receives the 56-character key text (NUL-terminated); the caller
+// shows it once and wipes it. uuid may be null (random) or 16 bytes chosen
+// in advance so a loader descriptor can be built before formatting.
+struct CryptVolFormatResult {
+    int error = 0;
+    const char* stage = "";
+    uint8_t uuid[16]{};
+    uint64_t dataOffset = 0, dataBytes = 0, ext2Blocks = 0;
+    uint32_t ext2Groups = 0;
+    bool mounted = false;
+    char recovery[72]{};  // BRKVOL_RECOVERY_TEXT (70): 14 groups of 4, 13 hyphens, NUL
+};
+CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* uuid, bool overwrite);
+bool CryptVolEnabled();
+void CryptVolWipeKeys();
+#endif
+
+} // namespace brook

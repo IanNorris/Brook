@@ -1,0 +1,6 @@
+{
+ "note": "SoftTpm simulation secrets for the vector image (test only)",
+ "machine_seed": "f4de25cb0c3ed2518dc10a968a5fa0208ec9177fba7de2fd3a5fdbd1349a6537",
+ "binding_id": "f805d1b094136b87bb9e3e2b693552d2",
+ "recovery_secret": "4bddf9102b5473cdeef6f0e15b219404db94465e8f3221155c4425802847a97c"
+}

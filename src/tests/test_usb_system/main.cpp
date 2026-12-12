@@ -230,6 +230,10 @@ void CheckWindows() {
     assert(!windows.Allows(4096,512));
     assert(windows.CanOpenUpdate(true));
     assert(!UsbWriteWindows{}.CanOpenUpdate(true)); // A different device remains ineligible.
+    UsbWriteWindows noMount;            // no-mount boot: identified, system window never held
+    noMount.identifiedBoot=true;
+    assert(noMount.CanOpenUpdate(true) && !noMount.heldSystem);
+    assert(noMount.Set(false,{512,3584},bytes,512) && noMount.Allows(1024,1) && !noMount.Allows(4096,512));
 }
 
 void CheckRecordBounds() {

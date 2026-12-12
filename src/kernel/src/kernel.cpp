@@ -100,6 +100,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ext2_vfs.h"
 #include "usb_system.h"
 #include "fs/compressed_vfs.h"
+#include "fs/ntfs_vfs.h"
 #include "memory/file_page_cache.h"
 #include "ext4_vfs.h"
 #include "procfs_vfs.h"
@@ -135,6 +136,12 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "boot_timing_runtime.h"
 #include "string.h"
 #include "stall_watch.h"
+#include "cryptvol.h"
+#include "debug_brkvol.h"
+#include "boot_volume_key.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "usb_encrypted_backing.h"
+#endif
 
 // All kernel initialization and runtime — called by KernelMain after stack switch.
 __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootProtocol);
@@ -357,6 +364,10 @@ namespace brook { void UsbSystemPrepareDesktopHome() { PrepareDesktopHome(); } }
 [[maybe_unused]] static bool ProbeAndMountDevice(const char* label, brook::Device* dev, uint8_t pdrv,
                                 bool allowDefer = true)
 {
+    // NTFS (and BitLocker) volumes never reach a writable driver: they are
+    // sealed read-only in the block layer and mounted at /media/<device>.
+    if (brook::NtfsProbeDevice(dev) != brook::NtfsProbeResult::None)
+        return brook::NtfsAutomount(label, dev, pdrv);
     uint32_t mountFlags=0;
     if(dev->name && dev->name[0]=='u' && dev->name[1]=='s' && dev->name[2]=='b') {
         if(auto* marker=brook::VfsOpen("/etc/usb-read-only")) {
@@ -528,6 +539,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::PmmInit(bootProtocol);
     if (!brook::VmmInit(bootProtocol)) KernelPanic("Cannot construct or validate the kernel direct map");
+    brook::CaptureBootVolumeKey(bootProtocol);
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),
                    static_cast<uint32_t>((brook::PmmGetFreePageCount() * 4096) / (1024*1024)));
@@ -718,6 +730,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::FatFsVfsRegister();   // register "fatfs" filesystem driver
     brook::Ext2VfsRegister();    // register "ext2" filesystem driver
     brook::CompressedVfsRegister();
+    brook::NtfsVfsRegister();    // register read-only "ntfs" driver
     brook::ProcFsInit();
     brook::ProcFsVfsRegister();  // register "procfs" filesystem driver
     brook::NetInit();
@@ -1173,6 +1186,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     brook::Device* pd = brook::DeviceFind(pname);
                     if (!pd) continue;
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+                    if (brook::CryptVolClaimPartition(pd)) continue; // BRKVOL1: never probe ciphertext
+#endif
                     char label[24] = "virtio-gpt: ";
                     for (uint32_t j = 0; pname[j] && j < 10; ++j) label[12 + j] = pname[j];
                     ProbeAndMountDevice(label, pd, nextPdrv++);
@@ -1187,6 +1203,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             }
         }
     }
+#endif
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+    brook::CryptVolBootDisposableTest();
 #endif
 
     // ---- Module loader ----
@@ -1221,6 +1240,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::UsbSystemConfigure();
 #if !defined(BROOK_GENERIC_INSTALL)
     const bool usbSystemRequested=brook::UsbSystemRequested();
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // A stick-backed key follows the managed USB path. Missing USB policy
+    // leaves the volume locked even when an ordinary partition probe follows.
+    brook::DiscardUnmanagedStickVolumeKey(brook::KernelBootVolumeKey(),
+                                         brook::BootHasBootStick(bootProtocol), usbSystemRequested);
 #endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
     brook::KLog("BOOT stage: early modules begin");
@@ -1301,6 +1325,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     continue;
                 }
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+                if (brook::CryptVolClaimPartition(pd)) continue;
+#endif
                 char label[24] = "usb-gpt: ";
                 for (uint32_t j = 0; pname[j] && j < 12; ++j) label[9 + j] = pname[j];
                 ProbeAndMountDevice(label, pd, nextPdrv++);
@@ -1316,6 +1343,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     }
 #endif
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    if (!usbSystemRequested) brook::CryptVolFinishBoot();
+#endif
     brook::KLog("BOOT stage: USB filesystem probing complete");
     brook::KLog("BOOT stage: application image mount begin");
 #if defined(BROOK_GENERIC_INSTALL)
@@ -1326,6 +1356,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #else
 #if !defined(BROOK_SSD_GUARD_CHECK)
     const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
+    // Seal the boot disk outside P1/P2/P4 and expose P3 read-only before
+    // anything else (including the BRKVOL QEMU script) touches it.
+    if(usbSystemRequested)brook::UsbSystemExposeDataPartitions(&nextPdrv);
+#if defined(BROOK_BRKVOL_QEMU_SCRIPT)
+    brook::BrkvolRunQemuScript();
+#endif
     if(!usbSystemRequested)(void)brook::LiveStoreBoot(&nextPdrv);
 #else
     const bool usbSystemReady=false;

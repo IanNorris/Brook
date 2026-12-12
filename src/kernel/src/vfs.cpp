@@ -1073,6 +1073,7 @@ VfsMountSnapshot VfsMountNamespaceSnapshotAt(MountNamespace* ns,uint32_t idx)
     snap.systemInternal = m.backing->systemInternal;
     snap.publication = m.publication;
     snap.drive = m.backing->pdrv;
+    snap.readOnly = VfsReadOnly(&m);
     StrCopy(snap.mountPoint, m.mountPoint, sizeof(snap.mountPoint));
     StrCopy(snap.fsType, m.fsType, sizeof(snap.fsType));
     return snap;

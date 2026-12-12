@@ -63,11 +63,57 @@ int main()
     assert(HelperLaunchAction(legacyUpdate,legacy,true,2,args,false)==Action::Confirm);
     assert(HelperLaunchAction(pairedUpdate,paired,true,2,args,false)==Action::Denied);
     assert(HelperLaunchAction(legacyUpdate,0,true,2,args,false)==Action::Denied);
-    for(const char* alternate : {"--store","--loader","--pin","--feature-stage"}) {
+    for(const char* alternate : {"--store","--pin","--feature-stage","--loaderx","--promote-loader-hex"}) {
         args[3]=alternate;
         assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,true)==Action::Denied);
         assert(HelperLaunchAction(pairedUpdate,paired,true,4,args,true)==Action::Denied);
     }
+    {   // promote-loader: identity (read-only) and the signed promotion request.
+        static char chunk[209], other[209];
+        for(unsigned i=0;i<208;++i){chunk[i]="0123456789abcdef"[i%16];other[i]='a';}
+        const char* identity[]={"receiver","--loader-identity",nullptr};
+        const char* readLog[]={"receiver","--read","LOADER.TXT",nullptr};
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,3,readLog,false)==Action::Status);
+        assert(HelperLaunchAction(pairedUpdate,paired,true,3,readLog,false)==Action::Status);
+        for(const char* path : {"HALT.TXT","loader.txt","LOADER.TXT/..","/EFI/BOOT/BOOTX64.EFI","SET.BIN"}) {
+            readLog[2]=path;
+            assert(HelperLaunchAction(legacyUpdate,legacy,true,3,readLog,false)==Action::Denied);
+        }
+        const char* list[]={"receiver","--list","/",nullptr};
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,3,list,false)==Action::Denied);
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,2,identity,false)==Action::Status);
+        assert(HelperLaunchAction(pairedUpdate,paired,true,2,identity,false)==Action::Status);
+        assert(HelperLaunchAction(legacyBulk,legacy,true,2,identity,false)==Action::Denied);
+        const char* promote[]={"receiver","--promote-loader-hex",chunk,other,nullptr};
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,4,promote,false)==Action::LoaderPromote);
+        assert(HelperLaunchAction(pairedUpdate,paired,true,4,promote,false)==Action::Denied);
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,3,promote,false)==Action::Denied);
+        assert(HelperLaunchAction(legacyUpdate,0,true,4,promote,false)==Action::Denied);
+        chunk[5]='A';
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,4,promote,false)==Action::Denied);
+        chunk[5]='5'; chunk[207]=0;
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,4,promote,false)==Action::Denied);
+        chunk[207]='f';
+        static char longer[210]; for(unsigned i=0;i<209;++i)longer[i]='0';
+        promote[3]=longer;
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,4,promote,false)==Action::Denied);
+        using A=Action;
+        assert(ScopedHelperStickIoctl(A::LoaderPromote,BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE,0));
+        assert(ScopedHelperStickIoctl(A::LoaderPromote,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RO));
+        assert(ScopedHelperStickIoctl(A::LoaderPromote,BROOK_IOCTL_BOOT_STICK_DISARM,0));
+        assert(!ScopedHelperStickIoctl(A::LoaderPromote,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_RW));
+        assert(!ScopedHelperStickIoctl(A::LoaderPromote,BROOK_IOCTL_BOOT_STICK_ARM,BROOK_BOOT_STICK_READBACK));
+        assert(!ScopedHelperStickIoctl(A::LoaderPromote,BROOK_IOCTL_BOOT_STICK_STORE_OPEN,0));
+        assert(!ScopedHelperStickIoctl(A::Status,BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE,0));
+        assert(!ScopedHelperStickIoctl(A::Confirm,BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE,0));
+    }
+    // A signed EFI candidate staged beside the default loader (stage-loader).
+    args[3]="--loader";
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,true)==Action::Update);
+    assert(HelperLaunchAction(pairedUpdate,paired,true,4,args,true)==Action::Update);
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,false)==Action::Denied);
+    assert(HelperLaunchAction(legacyUpdate,paired,true,4,args,true)==Action::Denied);
+    assert(HelperLaunchAction(legacyBulk,legacy,true,4,args,true)==Action::Denied);
     for(const char* action : {"put","frame","framez"}) {
         args[3]=action;
         assert(HelperLaunchAction(legacyBulk,legacy,true,4,args,true)==Action::Bulk);

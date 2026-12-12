@@ -460,6 +460,9 @@ else()
     set_tests_properties(test_rtx_pairing_recovery PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 add_host_test(test_debug_paired_helper)
+add_host_test(test_rtx_loader_promotion)
+target_compile_options(test_rtx_loader_promotion PRIVATE -UNDEBUG)
+target_compile_options(test_debug_paired_helper PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_debug_pairing_lifecycle)
 target_compile_options(test_debug_pairing_lifecycle PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 set(BROOK_RTX_PAIRING_WORKER_SHA256 8f451674005f67ee8e3100cb43016d80f2775d5145ebcf9cbae1a392ae876791)
@@ -1480,6 +1483,8 @@ set_tests_properties(test_device_generic_storage test_device_generic_checked_mou
     test_device_generic_checked_reservation test_device_generic_checked_lease_conflict
     test_device_generic_checked_stale_epoch test_device_generic_checked_ro_publication PROPERTIES TIMEOUT 15)
 add_host_test(test_block_write_leases)
+add_host_test(test_usb_disk_seal_map)
+target_compile_options(test_usb_disk_seal_map PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)
 target_compile_options(test_seek_position PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -1588,8 +1593,101 @@ target_compile_options(test_acpi_tables PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/s
     "-iquote${BROOK_ROOT}/src/shared/boot_protocol" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
 
+add_host_test(test_boot_volume_key)
+target_compile_options(test_boot_volume_key PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_boot_volume_descriptor)
+target_compile_options(test_boot_volume_descriptor PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+
 add_host_test(test_tpm_wire)
 target_compile_options(test_tpm_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
+
+# BRKVOL1 encrypted volumes and the TPM 2.0 seal library (claude/tpm-encryption-11dec).
+set(BROOK_CRYPT_SOURCES
+    "${BROOK_ROOT}/src/shared/crypt/crypt_prims.c"
+    "${BROOK_ROOT}/src/shared/crypt/brkvol.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_enc.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+add_library(brook_crypt_host STATIC ${BROOK_CRYPT_SOURCES})
+target_compile_options(brook_crypt_host PRIVATE -Wall -Wextra -Werror -O2)
+add_host_test(test_boot_encryption_authority "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp")
+target_link_libraries(test_boot_encryption_authority PRIVATE brook_crypt_host)
+add_host_test(test_boot_encryption_measurement "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_encryption_measurement.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_tcg2.c"
+    "${BROOK_ROOT}/src/tests/test_boot_encryption_measurement/fixture.c")
+target_include_directories(test_boot_encryption_measurement PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
+    "${BROOK_ROOT}/src/bootloader/src")
+target_compile_options(test_boot_encryption_measurement PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+target_link_libraries(test_boot_encryption_measurement PRIVATE brook_crypt_host)
+add_host_test(test_boot_volume_unlock
+    "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_encryption_measurement.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_tcg2.c"
+    "${BROOK_ROOT}/src/bootloader/src/boot_volume_console.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_volume_unlock.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp"
+    "${BROOK_ROOT}/src/tests/test_boot_encryption_measurement/fixture.c")
+target_include_directories(test_boot_volume_unlock PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
+    "${BROOK_ROOT}/src/bootloader/src")
+target_compile_options(test_boot_volume_unlock PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+# The TCG2 fixture answers PCR reads only: keep the pre-12 Dec "no TPM-only
+# slot means no TPM writes" path here; test_tpm2_seal covers enrollment.
+target_compile_definitions(test_boot_volume_unlock PRIVATE BROOK_BOOT_ENCRYPTION_NO_ENROLL=1
+    BROOK_BOOT_ENCRYPTION_VOLUME_V1="1100000000000000000000000000000022000000000000000000000000000000330000000000000000000000000000000200000000100000000000000010000000000000")
+target_link_libraries(test_boot_volume_unlock PRIVATE brook_crypt_host)
+# T2f: the same producer with first enrollment on (the RTX default); the
+# fixture refuses every TPM command but PCR_Read, so the reseal fails before
+# any header write and the human unlock must still hand off the key.
+add_executable(test_boot_volume_unlock_enroll
+    "${BROOK_ROOT}/src/tests/test_boot_volume_unlock/main.cpp"
+    "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_encryption_measurement.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_tcg2.c"
+    "${BROOK_ROOT}/src/bootloader/src/boot_volume_console.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_volume_unlock.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp"
+    "${BROOK_ROOT}/src/tests/test_boot_encryption_measurement/fixture.c")
+target_include_directories(test_boot_volume_unlock_enroll PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
+    "${BROOK_ROOT}/src/bootloader/src")
+target_compile_options(test_boot_volume_unlock_enroll PRIVATE -Wall -Wextra -Werror -O2 "-iquote${BROOK_ROOT}/src/shared")
+target_compile_definitions(test_boot_volume_unlock_enroll PRIVATE
+    BROOK_BOOT_ENCRYPTION_VOLUME_V1="1100000000000000000000000000000022000000000000000000000000000000330000000000000000000000000000000200000000100000000000000010000000000000")
+target_link_libraries(test_boot_volume_unlock_enroll PRIVATE brook_crypt_host Threads::Threads)
+add_test(NAME test_boot_volume_unlock_enroll COMMAND test_boot_volume_unlock_enroll)
+add_host_test(test_boot_volume_diagnostic "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp")
+target_compile_options(test_boot_volume_diagnostic PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/bootloader/src")
+target_link_libraries(test_boot_volume_diagnostic PRIVATE brook_crypt_host)
+add_host_test(test_recovery_key_input)
+target_compile_options(test_recovery_key_input PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/shared")
+target_link_libraries(test_recovery_key_input PRIVATE brook_crypt_host)
+add_host_test(test_brkvol)
+target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
+target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")
+add_host_test(test_brkvol_ext2_format)
+target_compile_options(test_brkvol_ext2_format PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_usb_encrypted_backing)
+target_link_libraries(test_usb_encrypted_backing PRIVATE brook_crypt_host)
+target_compile_options(test_usb_encrypted_backing PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_executable(brkvolctl "${BROOK_ROOT}/tools/brookvol/brkvolctl.cpp")
+target_link_libraries(brkvolctl PRIVATE brook_crypt_host)
+target_compile_options(brkvolctl PRIVATE -Wall -Wextra -Werror -O2)
+add_test(NAME test_brkvolctl COMMAND bash "${BROOK_ROOT}/tools/brookvol/test_brkvolctl.sh" $<TARGET_FILE:brkvolctl>)
+add_host_test(test_tpm2_seal
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp")
+target_link_libraries(test_tpm2_seal PRIVATE brook_crypt_host)
+target_compile_options(test_tpm2_seal PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+target_compile_definitions(test_tpm2_seal PRIVATE
+    "BROOK_TPM2_TRANSCRIPT=\"${BROOK_ROOT}/src/tests/test_tpm2_seal/transcript.txt\"")
 
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -1801,3 +1899,14 @@ target_compile_options(test_inject_parse PRIVATE "-iquote${BROOK_ROOT}/src/kerne
 # ext2 write-behind options (fw_cfg / /etc/ext2-writeback-mib).
 add_host_test(test_ext2_options)
 target_compile_options(test_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+
+# Read-only NTFS parser: unit checks, ntfs-3g oracle comparison on fixture
+# images (generated under build/ntfs-fixtures, skipped without ntfs3g), and a
+# structural check that the NTFS sources contain no block write path.
+add_host_test(test_ntfs_volume "${BROOK_ROOT}/src/kernel/src/fs/ntfs_volume.cpp")
+add_test(NAME test_ntfs_images
+    COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/run.py"
+            "$<TARGET_FILE:test_ntfs_volume>" "${BROOK_ROOT}/build/ntfs-fixtures")
+set_tests_properties(test_ntfs_images PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+add_test(NAME test_ntfs_no_write_paths
+    COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/check_no_write_paths.py")

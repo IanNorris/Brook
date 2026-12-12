@@ -3,6 +3,7 @@
 #include "acpi.h"
 #include "cpu.h"
 #include "module.h"
+#include "gpt.h"
 
 extern "C" uint8_t __text_start[], __kernel_end[];
 
@@ -15,6 +16,11 @@ bool ModuleRetainAddresses(const uintptr_t* addresses, uint32_t count)
             addresses[i] >= reinterpret_cast<uintptr_t>(__kernel_end)) return false;
     return true;
 }
+
+// No partition scanner in standalone ELFs: no device is ever a partition.
+__attribute__((weak)) bool PartitionWriteWithAdmission(Device*, uint64_t, const void*, uint64_t, DeviceWriteResult&) { return false; }
+__attribute__((weak)) Device* PartitionParentDevice(Device*) { return nullptr; }
+__attribute__((weak)) bool PartitionExtent(Device*, uint64_t*, uint64_t*) { return false; }
 
 bool AcpiClassifyBootRange(uint64_t, uint32_t, BootResourceClassification& result)
 {

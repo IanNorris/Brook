@@ -1436,7 +1436,8 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
 
 // Called under the transaction lock. Signature and boot binding are checked
 // before asking the disk gate for write access.
-static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t)) {
+static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t),
+                            bool (*copyOut)(uint64_t, const void*, uint64_t)) {
     BrookRtxLoaderPromotion request{};
     if (!copyIn(&request, arg, sizeof(request))) return -14;
     if (!g_stickPresent || memcmp(request.partition_guid, g_stick.partitionGuid, sizeof(request.partition_guid)))
@@ -1452,9 +1453,17 @@ static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64
     memcpy(signedMessage + sizeof(domain), &request, signedBytes);
     if (!BootVerifyRtxUpdateSignature(signedMessage, sizeof(signedMessage), request.signature))
         return -13;
-    return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-        return FatFsPromoteRtxLoader(drive, partition, request.current_sha256, request.candidate_sha256);
+    uint8_t zero = 0;
+    for (uint8_t byte : request.previous_sha256) zero |= byte;
+    if (zero) return -22;   // input names only the candidate
+    uint8_t previous[32]{};
+    const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsPromoteRtxLoader(drive, partition, request.candidate_sha256, previous);
     });
+    // Report the old default (and so the backup name) whenever it was read.
+    if (!copyOut(arg + __builtin_offsetof(BrookRtxLoaderPromotion, previous_sha256), previous, sizeof(previous)))
+        return result ? result : -14;
+    return result;
 }
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
@@ -1553,7 +1562,7 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
         result = StageRemoteFeature(arg,copyIn,&id);
         if (!result && cmd == BROOK_IOCTL_BOOT_STICK_GLASS_KEEP_ID) result = int(id);
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE) {
-        result = PromoteRtxLoader(arg, copyIn);
+        result = PromoteRtxLoader(arg, copyIn, copyOut);
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_CATALOG) {
         const BrookBootStickCatalog catalog{g_catalog.id, g_catalog.trial};
         if (!g_enabled || g_catalog.platform != BROOK_BOOT_CATALOG_RTX || g_stick.set != 4) result = -19;

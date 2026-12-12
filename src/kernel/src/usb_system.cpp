@@ -1,5 +1,11 @@
 #include "usb_system.h"
 #include "usb_system_layout.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "cryptvol.h"
+#include "usb_encrypted_backing.h"
+#endif
+#include "usb_disk_seal_map.h"
+#include "fs/ntfs_vfs.h"
 #include "apic.h"
 #include "audio.h"
 
@@ -13,6 +19,7 @@
 #include "usb_trim_batch.h"
 #include "gpt.h"
 #include "memory/heap.h"
+#include "sync/kmutex.h"
 #include "mount_namespace.h"
 #include "kprintf.h"
 #include "large_data_session.h"
@@ -36,11 +43,15 @@
 #endif
 
 namespace brook {
+struct BootVolumeKeyIdentity;
 namespace {
 UsbSystemStatus boot;
 UsbSystemRecord record;
 LargeDataSession session;
 Device* disk;
+#if defined(BROOK_VOLUME_ENCRYPTION)
+UsbEncryptedBacking encryptedBacking;
+#endif
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 UsbSystemPairingBacking pairingBacking;
 #endif
@@ -229,7 +240,8 @@ bool Fail(const char* stage,int error) {
     return false;
 }
 
-bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint64_t first,uint64_t count) {
+bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint64_t first,uint64_t count,
+                 BootVolumeKeyIdentity* encrypted=nullptr) {
     if(!parent || DeviceBlockSize(parent)!=512)return false;
     const uint64_t sectors=DeviceBlockCount(parent);
     if(sectors<68 || sectors>uint64_t(0xffffffffu)+1)return false;
@@ -249,6 +261,9 @@ bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint6
         ReadExact(parent,backup.entriesLba*512,entries+bytes,bytes) &&
         StrictGptCheckCopies(primary,entries,backup,entries+bytes,bytes)==StrictGptResult::Ok &&
         UsbSystemEntriesMatch(primary,entries,bootEntry,bootGuid,first,count,record);
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    if (ok && encrypted) *encrypted = UsbEncryptedPartition(primary, entries, KernelBootVolumeKey());
+#endif
     kfree(entries);
     return ok;
 }
@@ -640,7 +655,222 @@ void RepairWorker(void*) {
 }
 }
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+namespace {
+bool brkvolNoMount;
+// 12 Dec: the loader's BVK1 key names one partition. Admit exactly that
+// extent (BOT or UAS; its own window and lease, never P2's), then unlock and
+// mount it. Any refusal leaves the volume locked and the key wiped by
+// UsbSystemBoot's guard when it returns.
+void MountKeyedVolume(uint8_t* nextDrive) {
+    BootVolumeKeyIdentity keyed{};
+    if (IsUncertain() || !KernelBootVolumeKey().PendingIdentity(keyed)) return;
+    UsbEncryptedTarget keyedTarget{};
+    keyedTarget.partitionNumber = keyed.partitionNumber;
+    keyedTarget.firstLba = keyed.firstLba;
+    keyedTarget.sectors = keyed.sectors;
+    memcpy(keyedTarget.diskGuid, keyed.diskGuid, 16);
+    memcpy(keyedTarget.partitionGuid, keyed.partitionGuid, 16);
+    const auto keyedAdmission = UsbSystemAdmitBrkvolTarget(keyedTarget);
+    if (keyedAdmission.view) CryptVolMountUsbBacking(keyedAdmission.view, keyed, nextDrive);
+    else KPrintf("usb-system: encrypted volume not admitted: %s (%s, %d)\n", keyedAdmission.stage,
+                 UsbEncryptedTargetCheckName(keyedAdmission.check), keyedAdmission.error);
+}
+}
+#endif
+#if defined(BROOK_USB_SEAL_TEST_HOOKS)
+// Disposable QEMU fixture only (never on hardware): try one sector write at
+// each interesting place on the boot disk and report the admission result.
+// Refused targets rewrite the bytes just read, so a wrongly admitted write
+// would still leave the image unchanged; the host also hashes every region.
+#if defined(BROOK_VOLUME_ENCRYPTION)
+namespace { bool ReadLiveGpt(Device* parent,StrictGptHeader& primary,uint8_t*& entries,uint64_t& sectors); }
+#endif
+static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t sectors) {
+    if(auto* marker=VfsOpen("/etc/usb-seal-selftest",VFS_O_STREAM))VfsRelease(marker);
+    else return;
+    char p3Name[16],p4Name[16];
+    uint32_t n=0;while(parent->name[n] && n<10){p3Name[n]=p4Name[n]=parent->name[n];++n;}
+    p3Name[n]=p4Name[n]='p';p3Name[n+1]='3';p4Name[n+1]=char('0'+(map.targetEntry%10));p3Name[n+2]=p4Name[n+2]=0;
+    Device* p3=DeviceFind(p3Name);
+    Device* p4=map.targetEntry?DeviceFind(p4Name):nullptr;
+    struct Target{const char* name;Device* device;uint64_t offset;bool pattern;};
+    const Target targets[]={
+        {"mbr",parent,0,false},{"gpt-primary",parent,512,false},{"gpt-entries",parent,1024,false},
+        {"p1",parent,map.boot.start+512*64,false},{"p2",parent,map.system.start+512*64,false},
+        {"p3",parent,map.system.start+map.system.length+(1ull<<20),false},
+        {"p3-alias",p3,1ull<<20,false},{"gpt-backup",parent,(sectors-1)*512,false},
+        {"p4",parent,map.target.start+4096,true},{"p4-alias",p4,8192,true},
+        {"p4-straddle",parent,map.target.start-512,false},
+    };
+    static uint8_t sector[1024];
+    for(const auto& t:targets) {
+        if(!t.device){SerialPrintf("USB_SEAL_SELFTEST name=%s result=nodev\n",t.name);continue;}
+        const bool straddle=t.name[1]=='4' && t.name[2]=='-' && t.name[3]=='s';
+        const uint32_t bytes=straddle?1024:512;
+        if(t.device->ops->read(t.device,t.offset,sector,bytes)!=int(bytes)) {
+            SerialPrintf("USB_SEAL_SELFTEST name=%s result=read-failed\n",t.name);continue;
+        }
+        if(t.pattern) {
+            constexpr char tag[]="BROOK-P4-SEAL-SELFTEST ";
+            for(uint32_t i=0;i<bytes;++i)sector[i]=0;
+            for(uint32_t i=0;i<sizeof(tag)-1;++i)sector[i]=uint8_t(tag[i]);
+            for(uint32_t i=0;t.name[i] && i<32;++i)sector[sizeof(tag)-1+i]=uint8_t(t.name[i]);
+        }
+        const auto result=DeviceWriteWithAdmission(t.device,t.offset,sector,bytes);
+        SerialPrintf("USB_SEAL_SELFTEST name=%s device=%s offset=%lu result=%d admission=%s\n",t.name,t.device->name,
+            (unsigned long)t.offset,result.count,
+            result.admission==DeviceWriteAdmission::Admitted?"admitted":
+            result.admission==DeviceWriteAdmission::ExtentLease?"sealed":"other");
+    }
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // Phase 2: the BRKVOL lane admits P4 (its own lease and xHCI window), as
+    // `bridge hardware brkvol` does. Only the leased owner may then write P4;
+    // the seals still refuse P3 even for that owner, and the ordinary alias
+    // loses P4 to the lease.
+    if(map.targetEntry) {
+        const uint8_t* entryBytes=nullptr;
+        StrictGptHeader gpt{};
+        uint8_t* entries=nullptr;
+        uint64_t diskSectors=0;
+        if(ReadLiveGpt(parent,gpt,entries,diskSectors))entryBytes=entries+uint64_t(map.targetEntry-1)*gpt.entrySize;
+        UsbEncryptedTarget target{};
+        target.partitionNumber=map.targetEntry;
+        target.firstLba=map.target.start/512;target.sectors=map.target.length/512;
+        target.requireBasicData=true;
+        if(entryBytes)memcpy(target.partitionGuid,entryBytes+16,16);
+        if(entries)kfree(entries);
+        const auto admission=UsbSystemAdmitBrkvolTarget(target);
+        SerialPrintf("USB_SEAL_BRKVOL admit stage=%s error=%d view=%s\n",admission.stage,admission.error,
+                     admission.view?admission.view->name:"none");
+        if(admission.view) {
+            struct Leased{const char* name;uint64_t offset;bool pattern;};
+            const Leased leased[]={{"brkvol-p4",map.target.start+12288,true},
+                {"brkvol-p3",map.system.start+map.system.length+(1ull<<20),false},
+                {"brkvol-straddle",map.target.start-512,false}};
+            for(const auto& t:leased) {
+                const uint32_t bytes=t.offset<map.target.start?1024:512;
+                if(parent->ops->read(parent,t.offset,sector,bytes)!=int(bytes))continue;
+                if(t.pattern) {
+                    constexpr char tag[]="BROOK-P4-SEAL-SELFTEST brkvol-p4";
+                    for(uint32_t i=0;i<bytes;++i)sector[i]=0;
+                    for(uint32_t i=0;i<sizeof(tag)-1;++i)sector[i]=uint8_t(tag[i]);
+                }
+                const int result=DeviceWriteLeased(parent,admission.view,t.offset,sector,bytes);
+                SerialPrintf("USB_SEAL_SELFTEST name=%s device=%s offset=%lu result=%d admission=leased\n",t.name,
+                             admission.view->name,(unsigned long)t.offset,result);
+            }
+            // The ordinary P4 alias after the lease: refused by the lease.
+            if(p4 && p4->ops->read(p4,16384,sector,512)==512) {
+                const auto result=DeviceWriteWithAdmission(p4,16384,sector,512);
+                SerialPrintf("USB_SEAL_SELFTEST name=p4-alias-leased device=%s offset=16384 result=%d admission=%s\n",
+                             p4->name,result.count,result.admission==DeviceWriteAdmission::Admitted?"admitted":
+                             result.admission==DeviceWriteAdmission::ExtentLease?"sealed":"other");
+            }
+        }
+    }
+#endif
+    if(parent->ops->ioctl)(void)parent->ops->ioctl(parent,DEVICE_IOCTL_FLUSH,nullptr);
+    // Content check through the read-only automount.
+    static const char* const files[]={"/media/usb0p3/big/frag.bin","/media/usb0p3/sparse/striped.bin",
+        "/media/usb0p3/compressed/text.txt","/media/usb0p3/small/one"};
+    static uint8_t chunk[65536];
+    for(const char* path:files) {
+        Vnode* node=VfsOpen(path,VFS_O_STREAM);
+        if(!node){SerialPrintf("USB_SEAL_FILE %s missing\n",path);continue;}
+        BrookSha256 hash;BrookShaInit(&hash);
+        uint64_t offset=0,total=0;int got;
+        while((got=VfsRead(node,chunk,sizeof(chunk),&offset))>0){BrookShaAdd(&hash,chunk,uint32_t(got));total+=uint64_t(got);}
+        VfsRelease(node);
+        uint8_t digest[32];BrookShaFinish(&hash,digest);
+        char hex[65];constexpr char digits[]="0123456789abcdef";
+        for(int i=0;i<32;++i){hex[2*i]=digits[digest[i]>>4];hex[2*i+1]=digits[digest[i]&15];}
+        hex[64]=0;
+        SerialPrintf("USB_SEAL_FILE %s %lu %s result=%d\n",path,(unsigned long)total,hex,got);
+    }
+    SerialPrintf("USB_SEAL_SELFTEST done\n");
+}
+#endif
+
+void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
+    if(!boot.configured || !nextDrive)return;
+    int refusal=0;
+    auto* bootPartition=BootStickPartition(&refusal);
+    uint8_t bootGuid[16];
+    uint32_t bootEntry=0;
+    uint64_t bootFirst=0,bootSectors=0;
+    Device* parent=bootPartition?PartitionParentDevice(bootPartition):nullptr;
+    if(!parent || !PartitionGptIdentity(bootPartition,bootGuid,&bootEntry,&bootFirst,&bootSectors) ||
+       !ValidateGpt(parent,bootGuid,bootEntry,bootFirst,bootSectors)) {
+        KPrintf("usb-system: data partitions not exposed (boot disk GPT not identified)\n");
+        return;
+    }
+    uint8_t sector[512];
+    StrictGptHeader header{};
+    const uint64_t sectors=DeviceBlockCount(parent);
+    if(!ReadExact(parent,512,sector,sizeof(sector)) ||
+       StrictGptCheckHeader(sector,512,sectors,false,header)!=StrictGptResult::Ok)return;
+    const uint32_t bytes=header.count*header.entrySize;
+    auto* entries=static_cast<uint8_t*>(kmalloc(bytes));
+    if(!entries)return;
+    if(!ReadExact(parent,header.entriesLba*512,entries,bytes)) {kfree(entries);return;}
+    const auto map=UsbDiskPlanSeals(header,entries,sectors,kRtxEncryptionTargetStartByte);
+    // Seal the whole disk outside P1, P2 and the identified P4 before any
+    // partition alias exists; P3 can then never be written through any path.
+    DeviceWriteWindow ranges[UsbDiskSealMap::MaxSealed];
+    for(uint32_t i=0;i<map.sealedCount;++i)ranges[i]={map.sealed[i].start,map.sealed[i].length};
+    if(!map.valid || !map.sealedCount || !DeviceSealRanges(parent,ranges,map.sealedCount)) {
+        KPrintf("usb-system: %s data partitions not exposed (seal map unavailable)\n",parent->name);
+        kfree(entries);
+        return;
+    }
+    for(uint32_t i=0;i<map.sealedCount;++i)
+        KPrintf("usb-system: %s sealed bytes %lu..%lu\n",parent->name,(unsigned long)map.sealed[i].start,
+                (unsigned long)(map.sealed[i].start+map.sealed[i].length));
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // The BRKVOL lane admits its target by the boot key; it must be this P4,
+    // or its writes meet the seal (fail closed, never the other way round).
+    if(encryptedBacking.Writable()) {
+        const auto keyedExtent=encryptedBacking.Extent();
+        if(!map.targetEntry || keyedExtent.start!=map.target.start || keyedExtent.length!=map.target.length)
+            KPrintf("usb-system: WARNING admitted encrypted extent %lu+%lu is not the sealed-map P4; its writes stay refused\n",
+                    (unsigned long)keyedExtent.start,(unsigned long)keyedExtent.length);
+    }
+#endif
+    if(map.targetEntry)
+        KPrintf("usb-system: %sp%u is the encryption target at byte %lu (unsealed; writes still need a USB write window)\n",
+                parent->name,map.targetEntry,(unsigned long)map.target.start);
+    else KPrintf("usb-system: no encryption target at byte %lu; every data partition is sealed\n",
+                 (unsigned long)kRtxEncryptionTargetStartByte);
+    // Entries 1 (boot) and 2 (BROOK_SYSTEM, private adapter) are never aliased here.
+    for(uint32_t i=2;i<header.count;++i) {
+        const uint8_t* entry=entries+uint64_t(i)*header.entrySize;
+        if(StrictAllZero(entry,16))continue;
+        Device* partition=GptRegisterEntry(parent,i+1,entry);
+        if(!partition) {
+            KPrintf("usb-system: %s entry %u not registered\n",parent->name,i+1);
+            continue;
+        }
+        if(i+1==map.targetEntry)continue;
+        if(!DeviceSealReadOnly(partition)) {
+            KPrintf("usb-system: %s alias seal failed (the disk range stays sealed)\n",partition->name);
+            continue;
+        }
+        char label[32]="usb-system: ";
+        for(uint32_t j=0;partition->name[j] && j<16;++j){label[12+j]=partition->name[j];label[13+j]=0;}
+        if(NtfsProbeDevice(partition)!=NtfsProbeResult::None)(void)NtfsAutomount(label,partition,(*nextDrive)++);
+        else KPrintf("%s sealed read-only, not mounted (not NTFS)\n",label);
+    }
+    kfree(entries);
+#if defined(BROOK_USB_SEAL_TEST_HOOKS)
+    UsbSealSelfTest(parent,map,sectors);
+#endif
+}
+
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    UsbEncryptedBootKeyGuard clearBootKey{KernelBootVolumeKey()};
+#endif
     auto phase=MountClockNs();
     if(!boot.parsed || !nextDrive)return Fail("record",-22);
     if(!scanComplete)return Fail("boot-volume-scan",-19);
@@ -663,8 +893,18 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
     // BROOK_SYSTEM access, so a forced hang and power cycle cannot leave the ext2 store dirty.
     if(auto* nm=VfsOpen("/etc/usb-system-no-mount",VFS_O_STREAM)){
         VfsRelease(nm);boot.stage="not-mounted-by-request";boot.error=0;
+        // The MSC driver lets only a device that held the system window open a
+        // boot-update window; mark the identified disk instead (P2 stays closed).
+        if(const int identified=disk->ops->ioctl?disk->ops->ioctl(disk,DEVICE_IOCTL_USB_BOOT_IDENTIFIED,nullptr):-95)
+            KPrintf("usb-system: boot disk identification for updates failed (%d); boot updates will be refused\n",identified);
         SerialPrintf("USB_SYSTEM_MAINTENANCE stage=not-mounted-by-request error=0\n");
         KPrintf("usb-system: /nix not mounted by request (/etc/usb-system-no-mount); desktop stopped, boot updates allowed\n");
+#if defined(BROOK_VOLUME_ENCRYPTION)
+        // BROOK_SYSTEM stays unopened: the encrypted volume (its own window
+        // and lease) is the only writable extent on this disk for the boot.
+        brkvolNoMount=true;
+        MountKeyedVolume(nextDrive);
+#endif
         return false;
     }
     uint8_t sb[1024];
@@ -722,8 +962,137 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
         boot.stage="filesystem-check";boot.fsck="pending";
         return false;
     }
-    return Activate(drive);
+    const bool activated = Activate(drive);
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    if (activated && !needsCheck) MountKeyedVolume(nextDrive);
+#endif
+    return activated;
 }
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+namespace {
+// Both GPT copies, validated and compared. entries is kmalloc'd (caller frees).
+bool ReadLiveGpt(Device* parent,StrictGptHeader& primary,uint8_t*& entries,uint64_t& sectors) {
+    entries=nullptr;
+    if(!parent || DeviceBlockSize(parent)!=512)return false;
+    sectors=DeviceBlockCount(parent);
+    if(sectors<68 || sectors>uint64_t(0xffffffffu)+1)return false;
+    uint8_t sector[512];
+    StrictGptHeader backup{};
+    if(!ReadExact(parent,0,sector,sizeof(sector)) ||
+       StrictGptProtectiveMbr(sector,sectors)!=StrictMbrResult::Protective ||
+       !ReadExact(parent,512,sector,sizeof(sector)) ||
+       StrictGptCheckHeader(sector,512,sectors,false,primary)!=StrictGptResult::Ok ||
+       !ReadExact(parent,(sectors-1)*512,sector,sizeof(sector)) ||
+       StrictGptCheckHeader(sector,512,sectors,true,backup)!=StrictGptResult::Ok ||
+       primary.count!=backup.count || primary.entrySize!=backup.entrySize)return false;
+    const uint32_t bytes=primary.count*primary.entrySize;
+    entries=static_cast<uint8_t*>(kmalloc(2*bytes));
+    if(!entries)return false;
+    if(ReadExact(parent,primary.entriesLba*512,entries,bytes) &&
+       ReadExact(parent,backup.entriesLba*512,entries+bytes,bytes) &&
+       StrictGptCheckCopies(primary,entries,backup,entries+bytes,bytes)==StrictGptResult::Ok)return true;
+    kfree(entries);
+    entries=nullptr;
+    return false;
+}
+KMutex brkvolAdmissionLock;
+bool brkvolAdmissionLockReady;
+}
+
+UsbBrkvolAdmission UsbSystemAdmitBrkvolTarget(const UsbEncryptedTarget& target) {
+    UsbBrkvolAdmission out{};
+    if(!__atomic_exchange_n(&brkvolAdmissionLockReady,true,__ATOMIC_ACQ_REL))KMutexInit(&brkvolAdmissionLock);
+    KMutexLock(&brkvolAdmissionLock);
+    auto finish=[&](const char* stage,int error){out.stage=stage;out.error=error;KMutexUnlock(&brkvolAdmissionLock);return out;};
+    // A managed /nix boot (ready) or a no-mount boot that left BROOK_SYSTEM
+    // unopened (/etc/usb-system-no-mount): both have the checked boot GPT.
+    if(!disk || !(ready || brkvolNoMount) || IsUncertain())return finish("system-not-ready",-19);
+    if(auto* view=encryptedBacking.View()) {
+        const auto extent=encryptedBacking.Extent();
+        if(extent.start!=target.firstLba*512 || extent.length!=target.sectors*512)return finish("other-target-admitted",-16);
+    }
+    StrictGptHeader gpt{};
+    uint8_t* entries=nullptr;
+    uint64_t sectors=0;
+    if(!ReadLiveGpt(disk,gpt,entries,sectors))return finish("gpt",-22);
+    const DeviceWriteWindow protect[]={systemWindow,bootWindow};
+    out.check=UsbEncryptedCheckTarget(gpt,entries,sectors,target,protect,2);
+    kfree(entries);
+    if(out.check!=UsbEncryptedTargetCheck::Ok)return finish("target",-22);
+    if(encryptedBacking.Writable()) {out.view=encryptedBacking.View();return finish("already-admitted",0);}
+    BootVolumeKeyIdentity id{};
+    id.partitionNumber=target.partitionNumber;id.firstLba=target.firstLba;id.sectors=target.sectors;
+    Device* view=encryptedBacking.View();
+    if(!view)view=encryptedBacking.Bind(disk,id,true);
+    if(!view)return finish("bind",-22);
+    if(!DeviceIsRegistered(view) && !DeviceRegister(view))return finish("register",-16);
+    // Lease first: from here no ordinary alias (e.g. a probed usbNpM device)
+    // may write the extent. Then open the driver window for the leased owner.
+    const auto extent=encryptedBacking.Extent();
+    const BlockWriteLease lease{reinterpret_cast<uintptr_t>(disk),reinterpret_cast<uintptr_t>(view),
+        extent.start,extent.length};
+    bool leased=false;
+    for(int attempt=0;attempt<200 && !leased;++attempt) {
+        leased=DeviceInstallBootWriteLeases(&lease,1);
+        if(!leased && SchedulerIsRunning())SchedulerSleepMs(5);
+        else if(!leased)break;
+    }
+    if(!leased)return finish("lease",-16);
+    DeviceWriteWindow window=extent;
+    const int opened=disk->ops->ioctl(disk,DEVICE_IOCTL_USB_ENCRYPTED_WINDOW,&window);
+    if(opened)return finish("window",opened);
+    const UsbEncryptedWriteOps writeOps{DeviceWriteLeased,DeviceUsbUnmapLeased,DeviceFlush};
+    if(!encryptedBacking.EnableWrites(writeOps))return finish("enable",-22);
+    KPrintf("usb-system: encrypted volume target admitted: entry %u lba %lu sectors %lu\n",target.partitionNumber,
+            static_cast<unsigned long>(target.firstLba),static_cast<unsigned long>(target.sectors));
+    out.view=view;
+    return finish("admitted",0);
+}
+
+void UsbSystemBrkvolReceipt(UsbBrkvolReceipt& out) {
+    out={};
+    if(!disk || !(ready || brkvolNoMount)){out.stage="system-not-ready";out.error=-19;return;}
+    out.identityError=disk->ops->ioctl(disk,DEVICE_IOCTL_USB_IDENTITY,&out.identity);
+    out.blockSize=DeviceBlockSize(disk);
+    StrictGptHeader gpt{};
+    uint8_t* entries=nullptr;
+    if(!ReadLiveGpt(disk,gpt,entries,out.sectors)){out.stage="gpt";out.error=-22;return;}
+    out.bothCopiesValid=true;
+    memcpy(out.diskGuid,gpt.diskGuid,16);
+    uint8_t* probe=static_cast<uint8_t*>(kmalloc(4096));
+    for(uint32_t i=0;i<gpt.count && out.entryCount<16;++i) {
+        const uint8_t* e=entries+uint64_t(i)*gpt.entrySize;
+        if(StrictAllZero(e,16))continue;
+        auto& r=out.entries[out.entryCount++];
+        r.number=i+1;
+        memcpy(r.type,e,16);memcpy(r.guid,e+16,16);
+        r.first=StrictLe64(e+32);r.last=StrictLe64(e+40);
+        for(unsigned c=0;c<36;++c){const uint16_t u=uint16_t(e[56+2*c]|(e[57+2*c]<<8));r.name[c]=u>=0x20&&u<0x7f?char(u):(u?'?':0);if(!u)break;}
+        r.system=r.first*512==systemWindow.start;
+        r.boot=r.first*512==bootWindow.start;
+        r.basicData=UsbSystemBytesMatch(e,UsbBasicDataType,16);
+        const char* sig="unread";
+        if(probe && r.last>=r.first+8 && ReadExact(disk,r.first*512,probe,4096)) {
+            sig="other";
+            if(StrictAllZero(probe,4096))sig="zero";
+            else if(!memcmp(probe,"BRKVOL1",7))sig="brkvol1";
+            else if(!memcmp(probe+3,"NTFS    ",8))sig="ntfs";
+            else if(probe[1080]==0x53 && probe[1081]==0xef)sig="ext2";
+            else if(!memcmp(probe+82,"FAT32   ",8) || !memcmp(probe+54,"FAT",3))sig="fat";
+            else if(!memcmp(probe+3,"-FVE-FS-",8))sig="bitlocker";
+        }
+        unsigned n=0;while(sig[n] && n<15){r.signature[n]=sig[n];++n;}
+    }
+    if(probe)kfree(probe);
+    kfree(entries);
+    if(encryptedBacking.Writable()) {
+        const auto x=encryptedBacking.Extent();
+        out.targetAdmitted=true;out.targetFirst=x.start/512;out.targetSectors=x.length/512;
+    }
+    out.stage="ok";
+}
+#endif
 
 bool UsbSystemRepairPending() {return fsckPending;}
 

@@ -15,4 +15,7 @@ static constexpr char KernelCapabilities[] =
     // Compiled support only. The target's hardware must still be admitted.
     ",\"broadwell-video-engine\":1"
 #endif
+#if defined(BROOK_VOLUME_ENCRYPTION) && !defined(BROOK_CRYPTVOL_QEMU_TEST) && !defined(BROOK_SSD_GUARD_CHECK)
+    ",\"brkvol-key-handoff\":1"
+#endif
     "}";

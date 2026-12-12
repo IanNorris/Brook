@@ -73,6 +73,20 @@ static constexpr uint32_t DEVICE_IOCTL_USB_READ_DMA = 0x4246000a;
 static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT = 0x4246000b;
 // Versioned kernel/module request on the attested USB system device.
 static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY = 0x4246000e;
+// USB system boot only (usb_system.cpp). Opens the single BRKVOL target
+// extent on the attested system disk; arg DeviceWriteWindow* with nonzero
+// length. Permanent for the boot. Requires the held system window.
+static constexpr uint32_t DEVICE_IOCTL_USB_ENCRYPTED_WINDOW = 0x4246000f;
+// Read-only identity of a USB mass-storage device: standard INQUIRY vendor and
+// product, and the unit serial number VPD page (0x80) when the bridge has one.
+// Arg UsbStorageIdentity*. Issued on request only; never during boot.
+struct UsbStorageIdentity { char vendor[9], product[17], serial[41]; };
+static constexpr uint32_t DEVICE_IOCTL_USB_IDENTITY = 0x42460010;
+// USB system boot with /etc/usb-system-no-mount only (usb_system.cpp): the
+// kernel has identified this device as the boot disk (GPT + boot partition)
+// but never opens the system window. Lets this one device open a boot-stick
+// update window, as a held system window would. No arg; permanent for the boot.
+static constexpr uint32_t DEVICE_IOCTL_USB_BOOT_IDENTIFIED = 0x42460011;
 enum class UsbSystemTransport : uint8_t { Unknown, Bot, Uas };
 struct UsbSystemTransportPolicy {
     uint32_t version = 1;
@@ -169,6 +183,17 @@ bool DeviceReopenWrites();
 // Only the thread which closed and drained normal write admission may publish
 // clean-session completion, after its successful final filesystem sync.
 bool DeviceFinalSyncOwner();
+
+// Permanently refuse writes (including leased writes and USB unmap) to this
+// device's whole range, through the device and through every parent disk
+// alias at the partition's physical offset, until reboot. Used before a
+// read-only filesystem (NTFS) first reads the device. False if the seal table
+// is full or the device is invalid; callers must then refuse to mount.
+bool DeviceSealReadOnly(Device* dev);
+bool DeviceSealedReadOnly(Device* dev);
+// Seal byte ranges of this device only (no ancestry walk), all or none.
+// Used for a whole disk whose partitions are exposed (usb_system.cpp).
+bool DeviceSealRanges(Device* dev, const DeviceWriteWindow* ranges, uint32_t count);
 
 // Verify device registry integrity (canaries + checksum).  Returns true if OK.
 // Logs diagnostic details on corruption.  Safe to call from timer tick context.

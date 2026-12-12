@@ -23,6 +23,8 @@ struct State {
     bool gop = false, setmode_tried = false, setmode_failed = false;
     uint64_t setmode_status = 0, halt_status = 0;
     const char* halt = nullptr;     // ASCII message (converted from the UTF-16 Halt text)
+    const char* volume = nullptr;   // encrypted-volume outcome (ASCII), RTX boot encryption
+    const char* tpm = nullptr;      // TPM unlock/reseal diagnostic (ASCII), after volume=
 };
 
 namespace detail {
@@ -50,6 +52,16 @@ inline void Format(const State& st, char out[kRecordBytes]) {
     if (st.halt) {
         o.s("halt="); o.x(st.halt_status); o.c(' ');
         for (const char* m = st.halt; *m && o.n + 2 < kRecordBytes; ++m) o.c((*m >= 32 && *m < 127) ? *m : '?');
+        o.c('\n');
+    }
+    if (st.volume) {
+        o.s("volume=");
+        for (const char* m = st.volume; *m && o.n + 2 < kRecordBytes; ++m) o.c((*m >= 32 && *m < 127) ? *m : '?');
+        o.c('\n');
+    }
+    if (st.tpm && o.n + 6 < kRecordBytes) {
+        o.s("tpm=");
+        for (const char* m = st.tpm; *m && o.n + 2 < kRecordBytes; ++m) o.c((*m >= 32 && *m < 127) ? *m : '?');
         o.c('\n');
     }
     while (o.n < kRecordBytes - 1) out[o.n++] = ' ';

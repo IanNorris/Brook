@@ -3547,8 +3547,9 @@ struct MscIoGuard {
     ~MscIoGuard(){KMutexUnlock(&g_mscIoLock);}
 };
 static void UsbMscFenceSystem(UsbMscState& state) {
-    if(state.windows.system.length) {
+    if(state.windows.system.length || state.windows.encrypted.length) {
         state.windows.system={};
+        state.windows.encrypted={};
         __atomic_store_n(&state.systemFailed,true,__ATOMIC_RELEASE);
     }
 }
@@ -3558,7 +3559,8 @@ static int UsbMscRead(Device* dev,uint64_t offset,void* buf,uint64_t len) {
     UsbMscByteTransport io{state};
     const int result=UsbBlockReadBytes(io,offset,buf,len);
     if(result==-5 || (result>=0 && uint64_t(result)!=len &&
-        UsbWriteWindows::Contains(state->windows.system,offset,len)))UsbMscFenceSystem(*state);
+        (UsbWriteWindows::Contains(state->windows.system,offset,len) ||
+         UsbWriteWindows::Contains(state->windows.encrypted,offset,len))))UsbMscFenceSystem(*state);
     return result;
 }
 static int UsbMscWrite(Device* dev,uint64_t offset,const void* buf,uint64_t len) {
@@ -3608,7 +3610,10 @@ static int UsbMscUnmap(UsbMscState& state,XhciDevice& dev,uint32_t request,void*
     if(!arg)return -22;
     MscIoGuard ioGuard;
     UsbMscByteTransport io{&state};
-    if(!state.windows.system.length || !g_storageReadOnly || io.blockSize()!=512)return -30;
+    // UNMAP needs a persistent window: BROOK_SYSTEM's, or the BRKVOL target's
+    // (a no-mount boot opens only the latter). CheckUnmap bounds each range.
+    if(!(state.windows.system.length || state.windows.encrypted.length) || !g_storageReadOnly ||
+       io.blockSize()!=512)return -30;
     if(!io.usable() || __atomic_load_n(&state.systemFailed,__ATOMIC_ACQUIRE))return -5;
     MscCommandGuard commandGuard;
     if(request==DEVICE_IOCTL_USB_UNMAP_LIMITS) {
@@ -3628,6 +3633,36 @@ static int UsbMscUnmap(UsbMscState& state,XhciDevice& dev,uint32_t request,void*
     if(result.success())return 0;
     UsbMscFenceSystem(state);
     return -5;
+}
+
+static int UsbMscIdentity(UsbMscState& state,XhciDevice& dev,UsbStorageIdentity& out) {
+    MscIoGuard ioGuard;
+    UsbMscByteTransport io{&state};
+    if(!io.usable() || __atomic_load_n(&state.systemFailed,__ATOMIC_ACQUIRE))return -5;
+    MscCommandGuard commandGuard;
+    auto* data=state.bounce;
+    memset(&out,0,sizeof out);
+    memset(data,0,64);
+    uint8_t standard[6]={SCSI_INQUIRY,0,0,0,36,0};
+    auto result=XhciMscExecuteLocked(*state.ctrl,dev,standard,sizeof standard,data,state.bouncePhys,36,true,true);
+    if(!result.success())return io.usable()?-95:-5;
+    auto text=[](char* to,const uint8_t* from,unsigned n) {
+        for(unsigned i=0;i<n;++i)to[i]=(from[i]>=0x20 && from[i]<0x7f)?char(from[i]):'?';
+        for(int i=int(n)-1;i>=0 && to[i]==' ';--i)to[i]=0;
+    };
+    text(out.vendor,data+8,8);
+    text(out.product,data+16,16);
+    memset(data,0,64);
+    uint8_t serial[6]={SCSI_INQUIRY,1,0x80,0,64,0};
+    result=XhciMscExecuteLocked(*state.ctrl,dev,serial,sizeof serial,data,state.bouncePhys,64,true,true);
+    if(result.success() && data[1]==0x80) {
+        unsigned n=data[3];
+        if(n>40)n=40;
+        unsigned skip=0;
+        while(skip<n && data[4+skip]==' ')++skip;
+        text(out.serial,data+4+skip,n-skip);
+    } else if(!io.usable())return -5;
+    return 0;
 }
 
 static int XhciPromoteSystemStorage(UsbMscState& state, bool allowUas,
@@ -3650,6 +3685,8 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
         if (request.version != 1 || request.observed != UsbSystemTransport::Unknown) return -22;
         return XhciPromoteSystemStorage(*st, request.allowUas, &request.observed);
     }
+    if(cmd==DEVICE_IOCTL_USB_IDENTITY)
+        return arg?UsbMscIdentity(*st,g_devices[st->devIndex],*static_cast<UsbStorageIdentity*>(arg)):-22;
     if(cmd==DEVICE_IOCTL_USB_READ_DMA)
         return arg?UsbMscReadDma(*st,g_devices[st->devIndex],*static_cast<UsbDmaRead*>(arg)):-22;
     if(cmd==DEVICE_IOCTL_USB_UNMAP_LIMITS || cmd==DEVICE_IOCTL_USB_UNMAP)
@@ -3660,6 +3697,26 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
         return __atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE) ||
             __atomic_load_n(&device.gone,__ATOMIC_ACQUIRE) ||
             __atomic_load_n(&device.mscQuarantined,__ATOMIC_ACQUIRE);
+    }
+    if (cmd == DEVICE_IOCTL_USB_ENCRYPTED_WINDOW) {
+        const auto* window=static_cast<const DeviceWriteWindow*>(arg);
+        if(!g_storageReadOnly || !window || !UsbSystemRequested())return -22;
+        MscIoGuard guard;
+        UsbMscByteTransport io{st};
+        const auto block=io.blockSize();
+        if(!io.usable() || __atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
+        if(!st->windows.SetEncrypted(*window,io.blockCount()*block,block))return -22;
+        KPrintf("xhci: %s encrypted-volume write window open (lba %lu, %lu sectors)\n",st->name,
+            static_cast<unsigned long>(window->start/512),static_cast<unsigned long>(window->length/512));
+        return 0;
+    }
+    if (cmd == DEVICE_IOCTL_USB_BOOT_IDENTIFIED) {
+        if(!g_storageReadOnly || arg || !UsbSystemRequested())return -22;
+        MscIoGuard guard;
+        if(__atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
+        st->windows.identifiedBoot=true;
+        KPrintf("xhci: %s identified as the no-mount boot disk (boot-stick updates allowed)\n",st->name);
+        return 0;
     }
     if (cmd == DEVICE_IOCTL_WRITE_WINDOW || cmd == DEVICE_IOCTL_USB_SYSTEM_WINDOW) {
         const auto* window=static_cast<const DeviceWriteWindow*>(arg);
@@ -3679,7 +3736,7 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
     if (cmd != DEVICE_IOCTL_FLUSH) return -95;
     MscIoGuard ioGuard;
     if(__atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
-    const bool system=st->windows.system.length!=0;
+    const bool system=st->windows.system.length!=0 || st->windows.encrypted.length!=0;
     if(g_storageReadOnly && !system && !st->windows.update.length)return 0;
     UsbMscByteTransport io{st};
     if(!io.usable()){UsbMscFenceSystem(*st);return -5;}

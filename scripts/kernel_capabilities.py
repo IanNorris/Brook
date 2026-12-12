@@ -72,7 +72,10 @@ def _validate_versions(versions):
 
 def read_kernel_capabilities(kernel):
     """Extract declarations and hash the same bytes of the built kernel."""
-    elf = Path(kernel).read_bytes()
+    return kernel_capabilities_from_bytes(Path(kernel).read_bytes())
+
+
+def kernel_capabilities_from_bytes(elf):
     capabilities = json.loads(_declaration(elf), object_pairs_hook=_unique_object)
     _validate_versions(capabilities)
     return {

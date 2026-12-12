@@ -195,6 +195,14 @@ inline constexpr Flag kFlags[] = {
     // starts; Settings can only switch it off.
     {"ia32-entry", "Run 32-bit programs (Steam); off closes the compat entry",
      Phase::Boot, Platform::Any, Kind::Choice, "auto", nullptr, "auto|off", 0},
+    // 11 Dec, BRKVOL1 (docs/brkvol1-format.md). Both inert unless the kernel was
+    // built with BROOK_VOLUME_ENCRYPTION=ON, which no hardware set enables.
+    {"volume-encryption", "Unlock and mount BRKVOL1 encrypted data partitions (experimental kernels only)",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    {"tpm-seal", "Measure the update authority into PCR 12 and unlock data volumes with the TPM",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

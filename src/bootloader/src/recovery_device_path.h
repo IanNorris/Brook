@@ -7,6 +7,7 @@ struct RecoveryEspPath {
     uint64_t first = 0, sectors = 0;
     uint8_t guid[16]{};
     uint32_t parentPrefixBytes = 0;
+    bool usb = false;
 };
 
 // EFI device-path protocol storage is firmware-owned and NUL-independent.
@@ -28,6 +29,7 @@ inline bool RecoveryParseEspPath(const uint8_t* path, uint32_t bytes, RecoveryEs
     out = {};
     if (!path || bytes<46 || bytes>4096) return false;
     uint32_t offset=0,nodes=0;
+    bool usb=false;
     while (offset+4<=bytes && ++nodes<=128) {
         const uint32_t length=uint32_t(path[offset+2])|(uint32_t(path[offset+3])<<8);
         if (length<4 || length>bytes-offset) return false;
@@ -45,12 +47,14 @@ inline bool RecoveryParseEspPath(const uint8_t* path, uint32_t bytes, RecoveryEs
             uint8_t present=0;for(unsigned i=0;i<16;++i)present|=path[offset+24+i];
             if(!number || !first || !count || !present || count-1>~uint64_t{0}-first) return false;
             out.partitionNumber=number;out.first=first;out.sectors=count;out.parentPrefixBytes=offset;
+            out.usb=usb;
             for(unsigned i=0;i<16;++i)out.guid[i]=path[offset+24+i];
             return true;
         }
         // Nested media, file paths and earlier partition nodes are not a
         // supported way to identify this initial physical-disk profile.
         if (type==4) return false;
+        if (type==3 && subtype==5 && length==6) usb=true; // EFI USB messaging node
         offset+=length;
     }
     return false;

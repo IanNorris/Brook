@@ -17,6 +17,7 @@ int64_t sys_mount(uint64_t sourceAddr,uint64_t targetAddr,uint64_t fsAddr,
     bool memoryMount=false;
     bool ptyMount=false;
     bool queueMount=false;
+    bool ntfsMount=false;
     uint16_t ptmxMode=0;
     TmpfsMountOptions memoryOptions{};
     if(newMount) {
@@ -27,6 +28,11 @@ int64_t sys_mount(uint64_t sourceAddr,uint64_t targetAddr,uint64_t fsAddr,
         memoryMount=StrEq(fsType,"tmpfs");
         ptyMount=StrEq(fsType,"devpts");
         queueMount=StrEq(fsType,"mqueue");
+        // Read-only NTFS: a writable request fails with EROFS (busybox and
+        // util-linux mount then retry read-only), never a silent downgrade.
+        ntfsMount=StrEq(fsType,"ntfs") || StrEq(fsType,"ntfs3");
+        if(ntfsMount && !(flags&MountReadOnly))return -30; // EROFS
+        if(ntfsMount && data[0] && !StrEq(data,"ro"))return -EINVAL;
         if((procMount || queueMount) && data[0])return -EINVAL;
         if(memoryMount) {
             if((flags&~Silent)!=(MountNoDev|MountNoSuid))return -EINVAL;
@@ -35,7 +41,7 @@ int64_t sys_mount(uint64_t sourceAddr,uint64_t targetAddr,uint64_t fsAddr,
         if(ptyMount) {
             if(int error=ParseDevptsOptions(data,&ptmxMode))return error;
         }
-        if(!procMount && !memoryMount && !ptyMount && !queueMount)return -ENODEV;
+        if(!procMount && !memoryMount && !ptyMount && !queueMount && !ntfsMount)return -ENODEV;
     }
     auto* process=ProcessCurrent();if(!process)return -EPERM;
     PathBuffer source, target;
@@ -81,6 +87,23 @@ int64_t sys_mount(uint64_t sourceAddr,uint64_t targetAddr,uint64_t fsAddr,
                     ptyMount ? "devpts" : "tmpfs",TmpfsOperations(),instance,0,attributes);
                 if(error)TmpfsDestroy(instance);
             }
+        }
+        VfsPathRelease(targetPath);return error;
+    }
+    if(ntfsMount) {
+        // Source names a kernel block device: "usb0p3" or "/dev/usb0p3".
+        const char* name=source;
+        if(name[0]=='/' && name[1]=='d' && name[2]=='e' && name[3]=='v' && name[4]=='/')name+=5;
+        Device* device=name[0]?DeviceFind(name):nullptr;
+        if(!device)return -ENOENT;
+        if(device->type!=DeviceType::Block)return -15; // ENOTBLK
+        VfsPath targetPath{};int error=VfsPathResolve(lookup.fs.root,lookup.fs.cwd,target,&targetPath);
+        void* instance=nullptr;
+        if(!error)error=NtfsCreateInstance(device,&instance);
+        if(!error) {
+            error=VfsMountNamespaceMountFresh(lookup.fs.mountNamespace,targetPath,"ntfs",NtfsVfsOperations(),
+                instance,0,(flags&MountRestrictionMask)|MountReadOnly|MountNoSuid|MountNoDev);
+            if(error)NtfsDestroyInstance(instance);
         }
         VfsPathRelease(targetPath);return error;
     }

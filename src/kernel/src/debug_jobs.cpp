@@ -213,7 +213,9 @@ void Worker(void* argument) {
         }
         job.helperAction=action;
     } else if(update && !PairedHelperStatusLaunch(request.argv[0],request.argc,request.argv[1]) &&
-              !(job.pairedGrant.generation && request.argc==3 && Id(request.argv[1]) && Id(request.argv[2]))) {
+              !(job.pairedGrant.generation && (request.argc==3 ||
+                (request.argc==4 && HelperArgumentEquals(request.argv[3],"--loader"))) &&
+                Id(request.argv[1]) && Id(request.argv[2]))) {
         Fail(job,"Paired updater accepts signed STICK transactions or status");return;
     }
     const uint8_t requiredImage=scoped?uint8_t(image):0;

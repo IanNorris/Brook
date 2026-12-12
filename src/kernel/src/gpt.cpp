@@ -4,6 +4,10 @@
 #include "strict_gpt_inventory.h"
 #include "kprintf.h"
 #include "serial.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "boot_volume_key.h"
+#include "memory/heap.h"
+#endif
 
 // GPT on-disk structures (LBA 1 = primary header, LBA 2+ = entries).
 
@@ -172,6 +176,13 @@ Device* PartitionParentDevice(Device* partition) {
     return nullptr;
 }
 
+bool PartitionExtent(Device* partition, uint64_t* startByte, uint64_t* lengthBytes) {
+    if(!PartitionParentDevice(partition))return false;
+    auto* pp=static_cast<PartitionPriv*>(partition->priv);
+    *startByte=pp->startByte;*lengthBytes=pp->lengthBytes;
+    return true;
+}
+
 bool PartitionGptName(Device* partition, char out[37]) {
     if(!PartitionParentDevice(partition))return false;
     auto* pp=static_cast<PartitionPriv*>(partition->priv);
@@ -320,6 +331,48 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
     return registered;
 }
 
+Device* GptRegisterEntry(Device* parentDev, uint32_t entryNumber, const uint8_t* entry) {
+    if (!parentDev || !parentDev->name || !entry || !entryNumber || entryNumber > 99 || s_partPoolNext >= PART_POOL_SIZE)
+        return nullptr;
+    GptEntry e;
+    __builtin_memcpy(&e, entry, sizeof(e));
+    const uint64_t sectors = DeviceBlockCount(parentDev) * (DeviceBlockSize(parentDev) / 512);
+    if (GuidIsZero(e.typeGuid) || e.startLba > e.endLba || e.endLba >= sectors) return nullptr;
+    char name[16];
+    uint32_t ni = 0;
+    while (parentDev->name[ni] && ni < 10) { name[ni] = parentDev->name[ni]; ++ni; }
+    name[ni++] = 'p';
+    if (entryNumber >= 10) name[ni++] = char('0' + entryNumber / 10);
+    name[ni++] = char('0' + entryNumber % 10);
+    name[ni] = 0;
+    const uint32_t slot = s_partPoolNext++;
+    PartitionPriv& pp = s_partPool[slot];
+    pp.parent = parentDev;
+    pp.startByte = e.startLba * 512;
+    pp.lengthBytes = (e.endLba + 1 - e.startLba) * 512;
+    __builtin_memcpy(pp.uniqueGuid, &e.uniqueGuid, 16);
+    pp.entryNumber = entryNumber;
+    for (uint32_t c = 0; c < 36; ++c) {
+        const uint16_t u = e.name[c];
+        pp.gptName[c] = u == 0 ? 0 : (u >= 0x20 && u < 0x7f) ? char(u) : '?';
+        if (!u) break;
+    }
+    pp.gptName[36] = 0;
+    __builtin_memcpy(pp.name, name, ni + 1);
+    Device& d = s_partDevices[slot];
+    d.ops = reinterpret_cast<const DeviceOps*>(&s_partOps);
+    d.name = pp.name;
+    d.type = DeviceType::Block;
+    d.priv = &pp;
+    if (!DeviceRegister(&d)) {   // duplicate name or full table: return the slot (boot is single-threaded)
+        if (s_partPoolNext == slot + 1) --s_partPoolNext;
+        return nullptr;
+    }
+    SerialPrintf("gpt:   %s — LBA %lu..%lu (%lu MB)\n", pp.name, (unsigned long)e.startLba,
+                 (unsigned long)e.endLba, (unsigned long)(pp.lengthBytes / (1024 * 1024)));
+    return &d;
+}
+
 uint32_t GptProbeDevice(Device* parentDev,bool includeEsp) {
     return ProbeGpt(parentDev,includeEsp,false);
 }
@@ -349,5 +402,44 @@ uint32_t MbrProbeDevice(Device* parentDev) {
     }
     return registered;
 }
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+bool PartitionVerifiedVolumeIdentity(Device* partition, BootVolumeKeyIdentity& identity)
+{
+    auto* parent = PartitionParentDevice(partition);
+    if (!parent || DeviceBlockSize(parent) != 512 ||
+        !PartitionGptIdentity(partition, identity.partitionGuid, &identity.partitionNumber,
+                              &identity.firstLba, &identity.sectors)) return false;
+    const uint64_t sectors = DeviceBlockCount(parent);
+    if (sectors < 68 || sectors > ~uint64_t{0} / 512) return false;
+    const auto read = [&](uint64_t lba, uint8_t* bytes, uint32_t count) {
+        return parent->ops->read(parent, lba * 512, bytes, count) == int(count);
+    };
+    alignas(16) uint8_t sector[512];
+    StrictGptHeader primary{}, backup{};
+    if (!read(0, sector, sizeof sector) || StrictGptProtectiveMbr(sector, sectors) != StrictMbrResult::Protective ||
+        !read(1, sector, sizeof sector) ||
+        StrictGptCheckHeader(sector, 512, sectors, false, primary) != StrictGptResult::Ok ||
+        !read(sectors - 1, sector, sizeof sector) ||
+        StrictGptCheckHeader(sector, 512, sectors, true, backup) != StrictGptResult::Ok ||
+        primary.count != backup.count || primary.entrySize != backup.entrySize ||
+        identity.partitionNumber > primary.count) return false;
+
+    const uint32_t bytes = primary.count * primary.entrySize;
+    auto* entries = static_cast<uint8_t*>(kmalloc(2 * bytes));
+    if (!entries) return false;
+    const auto* entry = entries + (identity.partitionNumber - 1) * primary.entrySize;
+    const bool valid = read(primary.entriesLba, entries, bytes) && read(backup.entriesLba, entries + bytes, bytes) &&
+                       StrictGptCheckCopies(primary, entries, backup, entries + bytes, bytes) == StrictGptResult::Ok &&
+                       !StrictAllZero(entry, 16) &&
+                       !BootVolumeEqual(entry, reinterpret_cast<const uint8_t*>(&GPT_TYPE_EFI_SYSTEM), 16) &&
+                       BootVolumeEqual(entry + 16, identity.partitionGuid, 16) &&
+                       StrictLe64(entry + 32) == identity.firstLba &&
+                       StrictLe64(entry + 40) - identity.firstLba + 1 == identity.sectors;
+    kfree(entries);
+    if (valid) __builtin_memcpy(identity.diskGuid, primary.diskGuid, sizeof identity.diskGuid);
+    return valid;
+}
+#endif
 
 } // namespace brook

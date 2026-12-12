@@ -160,7 +160,7 @@ static void TestBootProtocol() {
                              BootTimingGuardSlot, BootTimingGuardEmergency, BootTimingBootStick, BootTimingHeadless,
                              BootTimingFeatureFiles, BootTimingTrialKeep, BootTimingCatalog, BootTimingInstallVolumes,
                              BootTimingInstallPolicy, BootTimingInstallAccess, BootTimingInstallStorage,
-                             BootTimingInstallRecoveryLog, BootTimingVerifiedKernel, BootTimingVolumeKeyReserved,
+                             BootTimingInstallRecoveryLog, BootTimingVerifiedKernel, BootTimingVolumeKey,
                              BootTimingSmbios};
     uint32_t seen = 0;
     for (uint32_t b : bits) {
@@ -169,7 +169,7 @@ static void TestBootProtocol() {
         seen |= b;
     }
     assert(BootTimingFeatureSafe == BootTimingInstallPolicy);
-    static_assert(BootTimingVolumeKeyReserved == 1u << 17 && BootTimingSmbios == 1u << 18);
+    static_assert(BootTimingVolumeKey == 1u << 17 && BootTimingSmbios == 1u << 18);
     // The SMBIOS record is appended after every older extension.
     static_assert(offsetof(BootProtocol, smbios) > offsetof(BootProtocol, verifiedKernel));
     static_assert(offsetof(BootProtocol, smbios) >= offsetof(BootProtocol, verifiedKernel) + sizeof(BootVerifiedKernel));

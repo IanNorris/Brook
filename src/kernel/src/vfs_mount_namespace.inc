@@ -385,7 +385,10 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
                        attributes!=MountRestrictionMask))return -95;
     if(bootMetadata && (!ns->initial || !StrEq(fsName,"tmpfs") ||
                           attributes!=MountRestrictionMask))return -95;
-    if(!guardProfile && !bootMetadata && attributes && ((attributes&~MountRestrictionMask) ||
+    // Read-only NTFS takes any restriction set that includes MountReadOnly.
+    const bool ntfs=StrEq(fsName,"ntfs");
+    if(ntfs && (!(attributes&MountReadOnly) || (attributes&~MountRestrictionMask)))return -95;
+    if(!ntfs && !guardProfile && !bootMetadata && attributes && ((attributes&~MountRestrictionMask) ||
        (!proc && !devpts && !mqueue && ((attributes!=6 && attributes!=2) || !StrEq(fsName,"tmpfs")))))return -95;
     // Registered tables/callbacks are permanently provider-pinned. Unregistered
     // or mismatched tables cannot become a backing through this entry point.
@@ -429,6 +432,7 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
     if(devpts)mount->lockedAttributes=MountReadOnly|MountNoSuid|MountNoExec;
     if(guardProfile || bootMetadata)mount->lockedAttributes=MountRestrictionMask;
     if(storageReadOnly)mount->lockedAttributes |= MountReadOnly;
+    if(ntfs)mount->lockedAttributes|=MountReadOnly; // remount can never make NTFS writable
     mount->lockedAttributes |= inheritedRestrictions;
     StrCopy(mount->physicalRoot,"/",sizeof(mount->physicalRoot));
     mount->covered=target;VfsPathRetain(target);mount->used=true;mount->linked=true;

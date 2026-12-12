@@ -69,6 +69,7 @@ option(BROOK_GPU_BLOCKED_RECOVERY_TEST "Allow synthetic pending GPU fences (test
 option(BROOK_EFI_SHUTDOWN_TEST "Enable disposable QEMU-only early UEFI shutdown experiment" OFF)
 option(BROOK_DELL_ACPI_MONITOR "Include the opt-in Dell XPS 9343 AC monitor" OFF)
 option(BROOK_AHCI_WRITE_TEST_HOOKS "Enable disposable QEMU SATA write test (never use on hardware)" OFF)
+option(BROOK_USB_SEAL_TEST_HOOKS "Disposable QEMU USB-system seal write test (never use on hardware)" OFF)
 option(BROOK_AHCI_PANIC_TEST "Enable disposable QEMU-only panic disk capture test" OFF)
 option(BROOK_AHCI_PANIC_CONTENTION_TEST "Enable disposable guarded QEMU AHCI contention test" OFF)
 option(BROOK_SSD_INSTALLER "Enable the boot-pinned, one-shot physical SSD installer" OFF)
@@ -81,6 +82,26 @@ option(BROOK_VM_PERSISTENT_AHCI "Admit a configured, identity-checked AHCI disk 
 option(BROOK_SSD_GUARDED_DESKTOP "Enable checked desktop handoff from the automatic guard kernel" OFF)
 option(BROOK_SSD_GUARDED_DESKTOP_RESET "Arm panic reset after checked guarded desktop handoff" OFF)
 option(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST "Enable disposable QEMU guarded desktop panic reset test" OFF)
+# BRKVOL1 encrypted data volumes + TPM sealing (docs/brkvol1-format.md). Off for
+# every hardware set; even when compiled in, the `volume-encryption` and
+# `tpm-seal` boot flags default off. The QEMU test option defaults both flags
+# on and reads test secrets from initrd files: disposable QEMU kernels only.
+option(BROOK_VOLUME_ENCRYPTION "Compile BRKVOL1 volume encryption and the TPM seal path" OFF)
+option(BROOK_CRYPTVOL_QEMU_TEST "Disposable QEMU proof kernel: flags on, secrets from initrd files" OFF)
+option(BROOK_BRKVOL_QEMU_SCRIPT "Disposable QEMU proof kernel: volume-encryption on, run /nix/var/brkvol-script" OFF)
+set(BROOK_CRYPTVOL_ROLE "dev" CACHE STRING "Role string measured into PCR 12 with the update authority")
+if(BROOK_CRYPTVOL_QEMU_TEST AND NOT BROOK_VOLUME_ENCRYPTION)
+    message(FATAL_ERROR "The cryptvol QEMU test requires BROOK_VOLUME_ENCRYPTION")
+endif()
+if(BROOK_BRKVOL_QEMU_SCRIPT AND (NOT BROOK_VOLUME_ENCRYPTION OR BROOK_CRYPTVOL_QEMU_TEST))
+    message(FATAL_ERROR "The BRKVOL QEMU script needs BROOK_VOLUME_ENCRYPTION without the legacy cryptvol test")
+endif()
+if(BROOK_BRKVOL_QEMU_SCRIPT AND (BROOK_SSD_INSTALLER OR BROOK_SSD_AUTO_RECOVERY OR BROOK_RTX_PAIRING_RUNTIME OR BROOK_BRIDGE_V3))
+    message(FATAL_ERROR "The BRKVOL QEMU script kernel cannot be a hardware image")
+endif()
+if(BROOK_CRYPTVOL_QEMU_TEST AND (BROOK_SSD_INSTALLER OR BROOK_SSD_AUTO_RECOVERY OR BROOK_RTX_PAIRING_RUNTIME))
+    message(FATAL_ERROR "The cryptvol QEMU test kernel cannot be a hardware image")
+endif()
 if(BROOK_VM_PERSISTENT_AHCI AND NOT BROOK_SSD_AUTO_RECOVERY)
     message(FATAL_ERROR "Persistent VM AHCI requires isolated automatic recovery")
 endif()
@@ -298,6 +319,7 @@ add_executable(kernel
     src/volume_pop.cpp
     "${BOOT_LOGO_HEADER}"
     src/kernel.cpp
+    src/boot_volume_key.cpp
     src/cpu.cpp
     src/device.cpp
     src/fatfs_glue.cpp
@@ -388,6 +410,8 @@ add_executable(kernel
     src/memory/address_space.cpp
     src/fs/compressed_vfs.cpp
     src/fs/compressed_image.cpp
+    src/fs/ntfs_volume.cpp
+    src/fs/ntfs_vfs.cpp
     src/memory/compressed_page_pool.cpp
     src/memory/page_store.cpp
     src/memory/page_store_probe.cpp
@@ -597,6 +621,30 @@ endif()
 if(BROOK_GENERIC_FSCK_STALL_TEST)
     target_compile_definitions(kernel PRIVATE BROOK_GENERIC_FSCK_STALL_TEST=1)
 endif()
+if(BROOK_VOLUME_ENCRYPTION)
+    set(brook_crypt_sources
+        "${BROOK_ROOT}/src/shared/crypt/crypt_prims.c"
+        "${BROOK_ROOT}/src/shared/crypt/brkvol.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_enc.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
+        "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c")
+    target_sources(kernel PRIVATE ${brook_crypt_sources}
+        src/cryptvol.cpp src/debug_brkvol.cpp)
+    # Integer-only constant-time code; keep it off the SIMD state like other
+    # third-party C in the kernel.
+    set_source_files_properties(${brook_crypt_sources} PROPERTIES COMPILE_OPTIONS
+        "-mgeneral-regs-only;-mno-sse;-mno-sse2;-mfpmath=;-Wno-unused-parameter;-Wno-sign-compare")
+    target_compile_definitions(kernel PRIVATE BROOK_VOLUME_ENCRYPTION=1
+        "BROOK_CRYPTVOL_ROLE=\"${BROOK_CRYPTVOL_ROLE}\"")
+    if(BROOK_CRYPTVOL_QEMU_TEST)
+        target_sources(kernel PRIVATE src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
+        target_compile_definitions(kernel PRIVATE BROOK_CRYPTVOL_QEMU_TEST=1)
+    endif()
+    if(BROOK_BRKVOL_QEMU_SCRIPT)
+        target_compile_definitions(kernel PRIVATE BROOK_BRKVOL_QEMU_SCRIPT=1)
+    endif()
+endif()
 
 if(BROOK_BRIDGE_V3)
     set(operator_keys "")
@@ -705,6 +753,9 @@ if(BROOK_EPOLL_TARGET_DIAGNOSTICS)
 endif()
 if(BROOK_AHCI_WRITE_TEST_HOOKS)
     target_compile_definitions(kernel PRIVATE BROOK_AHCI_WRITE_TEST_HOOKS=1)
+endif()
+if(BROOK_USB_SEAL_TEST_HOOKS)
+    target_compile_definitions(kernel PRIVATE BROOK_USB_SEAL_TEST_HOOKS=1)
 endif()
 if(BROOK_AHCI_PANIC_TEST)
     target_compile_definitions(kernel PRIVATE BROOK_AHCI_PANIC_TEST=1)
