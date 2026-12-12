@@ -350,6 +350,10 @@ struct Ext2DirentCacheEntry {
 };
 
 static uint32_t g_ext2AutoSyncOps = 256;
+// Optional override for stacked stream mounts (cryptvol /mnt/crypt) only:
+// boot feature ext2-crypt-auto-sync-ops or /etc/ext2-crypt-auto-sync-ops.
+// 0 = use g_ext2AutoSyncOps. A durability choice, off by default (12 Dec).
+static uint32_t g_ext2StackedAutoSyncOps = 0;
 #ifdef BROOK_HOST_TEST
 static constexpr bool g_ext2Reclaimable = true;
 #else
@@ -956,12 +960,36 @@ static bool Ext2WriteInode(Ext2Mount* mnt, uint32_t ino, const Ext2Inode* data)
 }
 
 // Flush the BGDT back to disk.
+static void Ext2MarkGroupDirty(Ext2Mount* mnt, uint32_t group)
+{
+    const uint32_t from = group * uint32_t(sizeof(Ext2BlockGroupDesc));
+    const uint32_t to = from + uint32_t(sizeof(Ext2BlockGroupDesc));
+    if (mnt->bgdtDirtyFrom >= mnt->bgdtDirtyTo) {
+        mnt->bgdtDirtyFrom = from;
+        mnt->bgdtDirtyTo = to;
+    } else {
+        if (from < mnt->bgdtDirtyFrom) mnt->bgdtDirtyFrom = from;
+        if (to > mnt->bgdtDirtyTo) mnt->bgdtDirtyTo = to;
+    }
+    mnt->bgdtDirty = true;
+}
+
+// Write the dirty descriptor blocks (12 Dec: the whole table was rewritten on
+// every sync; on the 511 GB BRKVOL volume that is 128 KiB per MiB written).
+// Whole filesystem blocks of the table are written, so the image on disk is
+// exactly what a full-table write would leave. The range is cleared by
+// Ext2Sync only after the write and its flush succeed.
 static bool Ext2WriteBGDT(Ext2Mount* mnt)
 {
-    uint32_t bgdtSize = mnt->groupCount * sizeof(Ext2BlockGroupDesc);
-    bool ok = Ext2DevWrite(mnt, mnt->bgdtDiskOff, mnt->bgdt, bgdtSize);
-    if (ok) mnt->bgdtDirty = false;
-    return ok;
+    const uint32_t bgdtSize = mnt->groupCount * sizeof(Ext2BlockGroupDesc);
+    uint32_t from = 0, to = bgdtSize;
+    if (mnt->bgdtDirtyFrom < mnt->bgdtDirtyTo && mnt->bgdtDirtyTo <= bgdtSize) {
+        from = mnt->bgdtDirtyFrom & ~(mnt->blockSize - 1);
+        to = (mnt->bgdtDirtyTo + mnt->blockSize - 1) & ~(mnt->blockSize - 1);
+        if (to > bgdtSize) to = bgdtSize;
+    }
+    return Ext2DevWrite(mnt, mnt->bgdtDiskOff + from, reinterpret_cast<const uint8_t*>(mnt->bgdt) + from,
+                        to - from);
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,6 +1093,7 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
     // acknowledges the already submitted bytes before releasing this state.
     mnt->bgdtDirty = result ? bgdtWasDirty : false;
     if (!result) {
+        mnt->bgdtDirtyFrom = mnt->bgdtDirtyTo = 0;
         for (uint32_t g = 0; g < mnt->groupCount; ++g) {
             mnt->blockBitmapDirty[g] = false;
             mnt->inodeBitmapDirty[g] = false;
