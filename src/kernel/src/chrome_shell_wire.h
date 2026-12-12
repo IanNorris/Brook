@@ -321,13 +321,13 @@ bool DecodeShellSnapshot(const uint8_t* data, uint64_t bytes, ShellSnapshot& out
     for (uint32_t i = 0; i < header.sectionCount; ++i)
         if (uint64_t(writer[i].offset) + writer[i].size > header.payloadBytes) return false;
     if (header.schemaHash == ShellSchemaHash && header.payloadBytes == sizeof(ShellSnapshot)) {
-        __builtin_memcpy(&out, payload, sizeof(out));
+        __builtin_memcpy(static_cast<void*>(&out), payload, sizeof(out));
         return true;
     }
     const auto report = CompareShellSchema(ShellLocalSections.entries, ShellSnapshotSectionCount,
                                            writer, header.sectionCount, note);
     if (!report.Compatible()) return false;
-    __builtin_memset(&out, 0, sizeof(out));
+    __builtin_memset(static_cast<void*>(&out), 0, sizeof(out));
     auto* target = reinterpret_cast<uint8_t*>(&out);
     for (const auto& local : ShellLocalSections.entries) {
         const auto* w = FindShellSection(local, writer, header.sectionCount);
