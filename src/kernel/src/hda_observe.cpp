@@ -474,7 +474,7 @@ void HdaObserveConfigure(const BootProtocol* boot) {
     auto* marker=VfsOpen("/etc/dell-hda-observe");
     if(!marker){
 #if defined(BROOK_GENERIC_DELL_MEDIA)
-        SerialPuts("HDA_OBSERVE skipped: no /etc/dell-hda-observe marker\n");
+        KLog("HDA_OBSERVE skipped: no /etc/dell-hda-observe marker");
 #endif
         return;}
     VfsClose(marker);
@@ -503,7 +503,7 @@ void HdaObserveConfigure(const BootProtocol* boot) {
         if(muted || audible || mixerProbe || Marker("/etc/dell-hda-stream-probe"))observation.runtimeReason="conflicting markers";
         else if(observation.session.result!=HdaSessionResult::Complete || observation.session.after!=0 || !observation.mapped)observation.runtimeReason="observation incomplete";
         else PrepareRuntime(io);
-        if(!observation.runtimePrepared)SerialPrintf("HDA_RUNTIME not prepared: %s\n",observation.runtimeReason);
+        if(!observation.runtimePrepared)KLog("HDA_RUNTIME not prepared: %s",observation.runtimeReason);
         return;
     }
     if(Marker("/etc/dell-hda-stream-probe")){

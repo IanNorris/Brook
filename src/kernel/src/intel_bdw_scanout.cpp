@@ -1161,8 +1161,14 @@ static bool BdwTestRenderRunImpl(BdwForcewakeAdapterResult& out,BdwRenderRunResu
         PciBootEntry entry{};if(!PciBootInventoryRead(i,&entry))return false;
         const auto& d=entry.device;if(d.bus!=0 || d.dev!=2 || d.fn!=0)continue;
         BdwGgttReservation reservation{};
-        if(!LiveGpuMatches(entry) || !PowerD0(d) || !(PciConfigRead16(d.bus,d.dev,d.fn,4)&4) ||
-           (!rebased && (!BdwRetainedRenderReservation(reservation) || reservation.first!=65544 || reservation.count!=29)))return false;
+        const bool live=LiveGpuMatches(entry),d0=live && PowerD0(d);
+        const bool busMaster=d0 && (PciConfigRead16(d.bus,d.dev,d.fn,4)&4);
+        const bool reserved=rebased || (busMaster && BdwRetainedRenderReservation(reservation));
+        if(!busMaster || !reserved || (!rebased && (reservation.first!=65544 || reservation.count!=29))){
+            KPrintf("gpu-rcs: render preflight stage 10 refused live=%u d0=%u bus_master=%u reserved=%u first=%u count=%u (want 65544/29)\n",
+                unsigned(live),unsigned(d0),unsigned(busMaster),unsigned(reserved),reservation.first,reservation.count);
+            return false;
+        }
         if(!repeat){uint32_t expected=0;if(!__atomic_compare_exchange_n(gate,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;}
         render.admitted=true;
         render.preflightStage=11;
@@ -1557,22 +1563,33 @@ static BdwNodeCache g_intelNodeCache{};
 BdwNodeCache& BdwIntelNodeCache(){return g_intelNodeCache;}
 #if defined(BROOK_GENERIC_DELL_MEDIA)
 bool BdwArmCheckedGenericDesktop() {
-    const bool ready = observation.inventory && observation.planned && observation.renderRetainBuilt &&
+    // The validated RCS image/tables sit at GGTT 65544/29 (render preflight,
+    // worker and critical path all check it), which holds only when the
+    // 8-entry BCS slot was retained first at 65536.
+    const bool ready = observation.inventory && observation.planned && observation.retainBuilt &&
+        observation.renderRetainBuilt &&
         observation.patRequested && runtimeBootOptions.intelNode && runtimeBootOptions.autoBootstrap &&
         runtimeBootOptions.renderExperiment && runtimeBootOptions.execStore && runtimeBootOptions.contextWorker;
     const bool armed = ready && PanicRecoveryResetArm();
     if (!armed)
-        SerialPrintf("generic-startup: Broadwell reset route refused: inventory=%u planned=%u rcs_retained=%u pat=%u "
+        KPrintf("generic-startup: Broadwell reset route refused: inventory=%u planned=%u bcs_retained=%u rcs_retained=%u pat=%u "
              "intel_node=%u auto_bootstrap=%u render=%u exec_store=%u context_worker=%u reset_arm=%u\n",
-             unsigned(observation.inventory), unsigned(observation.planned), unsigned(observation.renderRetainBuilt),
+             unsigned(observation.inventory), unsigned(observation.planned), unsigned(observation.retainBuilt),
+             unsigned(observation.renderRetainBuilt),
              unsigned(observation.patRequested), unsigned(runtimeBootOptions.intelNode),
              unsigned(runtimeBootOptions.autoBootstrap), unsigned(runtimeBootOptions.renderExperiment),
              unsigned(runtimeBootOptions.execStore), unsigned(runtimeBootOptions.contextWorker), unsigned(armed));
     return armed;
 }
 #endif
+static bool g_intelBootstrapFailed=false;
+void BdwMarkAutoBootstrapFailed(){__atomic_store_n(&g_intelBootstrapFailed,true,__ATOMIC_RELEASE);}
 bool BdwIntelUserNodeEnabled(){
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
+    // After a definite first-use bootstrap failure the i915 uAPI cannot become
+    // ready this boot. Hide the node so new clients take the no-GPU path that
+    // confirmed B uses instead of a node whose GETPARAM/QUERY fail.
+    if(__atomic_load_n(&g_intelBootstrapFailed,__ATOMIC_ACQUIRE))return false;
     if(!PanicRecoveryResetArmed() || !observation.inventory || !observation.planned || !runtimeBootOptions.intelNode)return false;
     return BdwNodeCachedCheck(g_intelNodeCache,ApicTickCount(),[]{
         for(uint32_t i=0;i<PciBootInventoryCount();++i){PciBootEntry entry{};if(!PciBootInventoryRead(i,&entry))return false;

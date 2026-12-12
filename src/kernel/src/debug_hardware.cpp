@@ -541,6 +541,10 @@ bool DebugHardwareAutoInitializeIntel(){
         const bool sampled=DellGpuVtdObserveRead().sampled;
         KPrintf("INTEL_AUTO_BOOTSTRAP sampled=%u ready=%u pending=%u stage=%u dma=%u\n",
                 unsigned(sampled),unsigned(ok),unsigned(pending),render.preflightStage,render.dmaStatus);
+        if(!ok && !pending){
+            BdwMarkAutoBootstrapFailed();
+            KPrintf("INTEL_AUTO_BOOTSTRAP failed; /dev/dri/renderD129 hidden for new opens this boot\n");
+        }
         gate.Finish(ok);
         return ok;
     }

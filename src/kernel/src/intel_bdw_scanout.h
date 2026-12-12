@@ -228,6 +228,8 @@ bool BdwTestRebasedRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& 
 #if defined(BROOK_GENERIC_DELL_MEDIA)
 bool BdwArmCheckedGenericDesktop();
 #endif
+// After a definite first-use bootstrap failure, hide the Intel render node.
+void BdwMarkAutoBootstrapFailed();
 bool BdwIntelUserNodeEnabled();
 bool BdwCopyRetainedRenderContext(BdwRenderExecutionBackend& backend,uint32_t (&out)[20*1024]);
 bool BdwRetainRebasedRenderImages(const uint32_t (&saved)[20*1024]);
