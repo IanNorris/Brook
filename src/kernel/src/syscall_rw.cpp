@@ -1428,8 +1428,16 @@ int64_t sys_sendfile(uint64_t out_fd, uint64_t in_fd, uint64_t offsetAddr,
     }
     if(offset>0x7fffffffffffffffULL)return -EINVAL;
     if(!count)return 0;
-    if(count>256*1024)count=256*1024;
-    uint32_t chunk=count>4096?4096:static_cast<uint32_t>(count);
+    // File-to-file copies (busybox cp uses sendfile) move up to 1 MiB per
+    // call in one write, so the target filesystem sees whole append
+    // transactions instead of 4 KiB writes.
+    // Other outputs (sockets, pipes, devices) keep 4 KiB staging.
+    const bool fileOutput=out_fde->type==FdType::Vnode && out_fde->handle &&
+        static_cast<Vnode*>(out_fde->handle)->type==VnodeType::File && in_fde->type==FdType::Vnode;
+    const uint64_t callLimit=fileOutput?1024*1024:256*1024;
+    if(count>callLimit)count=callLimit;
+    const uint64_t staging=fileOutput?callLimit:4096;
+    uint32_t chunk=count>staging?static_cast<uint32_t>(staging):static_cast<uint32_t>(count);
     auto* bounce=static_cast<uint8_t*>(kmalloc(chunk));if(!bounce)return -ENOMEM;
     int64_t total=0,error=0;
     while(static_cast<uint64_t>(total)<count) {
@@ -1669,7 +1677,8 @@ int64_t sys_copy_file_range(uint64_t inFd, uint64_t inOffsetAddr, uint64_t outFd
         inOffset < outOffset + length && outOffset < inOffset + length) return -EINVAL;
     if (!length) return 0;
     // Bound one call; callers loop on short counts.
-    constexpr uint64_t CallLimit = 64ULL << 20, Chunk = 64 * 1024;
+    // 1 MiB chunks: one ext2 append transaction per chunk on cryptvol.
+    constexpr uint64_t CallLimit = 64ULL << 20, Chunk = 1024 * 1024;
     if (length > CallLimit) length = CallLimit;
     auto* bounce = static_cast<uint8_t*>(kmalloc(Chunk));
     if (!bounce) return -ENOMEM;

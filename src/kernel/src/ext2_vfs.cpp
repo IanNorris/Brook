@@ -441,6 +441,7 @@ static int Ext2FileReadKernel(Vnode* vn,void* buf,uint64_t len,uint64_t* offset,
                               uint64_t physical=0,bool* retain=nullptr,UsbReadSource source=UsbReadSource::File);
 
 // Called with the filesystem lock held, before publishing a vnode.
+static uint32_t Ext2AppendBlocks(const Ext2Mount* mnt);
 static Ext2OpenInode* Ext2HoldInode(Ext2Mount* mnt, uint32_t inode)
 {
     uint64_t flags=IrqSpinLockAcquire(&g_ext2OpenLock);
@@ -456,6 +457,9 @@ static Ext2OpenInode* Ext2HoldInode(Ext2Mount* mnt, uint32_t inode)
         candidate->file.readBurst=mnt->readBurst;
         candidate->file.readOwned=Ext2FileReadKernel;
     }
+    // Stage whole append transactions from user writes (1 MiB on cryptvol).
+    if(Ext2AppendBlocks(mnt)<<mnt->blockShift > 65536)
+        candidate->file.writeBurst=Ext2AppendBlocks(mnt)<<mnt->blockShift;
     // Strict growth never prunes blocks or touches bytes below old EOF,
     // including a failed inode write. Only an invalid old tail can be zeroed.
     candidate->file.growMappedBacking=Ext2FileTruncate;
