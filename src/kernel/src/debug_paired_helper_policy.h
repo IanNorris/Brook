@@ -83,6 +83,10 @@ inline ScopedHelperAction HelperLaunchAction(PairedHelperImage image,unsigned su
         if(argc==2 && HelperArgumentEquals(argv[1],"--status"))return A::Status;
         // Read-only: prints the boot ESP partition GUID from the gate status.
         if(argc==2 && HelperArgumentEquals(argv[1],"--loader-identity"))return A::Status;
+        // Read-only: the loader's own breadcrumb (volume outcome), exact path only.
+        if(argc==3 && HelperArgumentEquals(argv[1],"--read") &&
+           (HelperArgumentEquals(argv[2],"LOADER.TXT") || HelperArgumentEquals(argv[2],"/LOADER.TXT")))
+            return A::Status;
         if(argc==4 && suite==BrookBridgeV3OperatorSuite && HelperArgumentEquals(argv[1],"--promote-loader-hex") &&
            HelperPromotionChunk(argv[2]) && HelperPromotionChunk(argv[3]))
             return A::LoaderPromote;

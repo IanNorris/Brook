@@ -72,6 +72,15 @@ int main()
         static char chunk[209], other[209];
         for(unsigned i=0;i<208;++i){chunk[i]="0123456789abcdef"[i%16];other[i]='a';}
         const char* identity[]={"receiver","--loader-identity",nullptr};
+        const char* readLog[]={"receiver","--read","LOADER.TXT",nullptr};
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,3,readLog,false)==Action::Status);
+        assert(HelperLaunchAction(pairedUpdate,paired,true,3,readLog,false)==Action::Status);
+        for(const char* path : {"HALT.TXT","loader.txt","LOADER.TXT/..","/EFI/BOOT/BOOTX64.EFI","SET.BIN"}) {
+            readLog[2]=path;
+            assert(HelperLaunchAction(legacyUpdate,legacy,true,3,readLog,false)==Action::Denied);
+        }
+        const char* list[]={"receiver","--list","/",nullptr};
+        assert(HelperLaunchAction(legacyUpdate,legacy,true,3,list,false)==Action::Denied);
         assert(HelperLaunchAction(legacyUpdate,legacy,true,2,identity,false)==Action::Status);
         assert(HelperLaunchAction(pairedUpdate,paired,true,2,identity,false)==Action::Status);
         assert(HelperLaunchAction(legacyBulk,legacy,true,2,identity,false)==Action::Denied);
