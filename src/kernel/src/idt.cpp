@@ -42,6 +42,7 @@
 #ifdef BROOK_IA32_ENTRY
 #include "seccomp.h"
 #endif
+#include "ia32_policy.h"
 
 using brook::SerialPrintf;
 using brook::IoApicUnmaskIrq;
@@ -1010,6 +1011,15 @@ struct UserExceptionAffinityExit {
 }
 #ifdef BROOK_IA32_ENTRY
 extern "C" void ExceptionStub128();
+
+// One-way (ia32_policy.h): present the compat CS on every CPU, then open
+// user int 0x80 to HandleIa32Int80.
+bool brook::Ia32EntryArm()
+{
+    GdtEnableCompatCode();
+    __atomic_store_n(&g_idt[0x80].typeAttr, uint8_t(0x8E | (3u << 5)), __ATOMIC_RELEASE);
+    return true;
+}
 
 extern "C" void HandleIa32Int80(FullExceptionFrame* frame)
 {
@@ -2434,7 +2444,8 @@ void IdtInit(brook::Framebuffer* fb)
     SetIdtEntry(47, reinterpret_cast<void*>(IrqHandler47));
 
 #ifdef BROOK_IA32_ENTRY
-    SetIdtEntry(0x80, reinterpret_cast<void*>(ExceptionStub128), 0, /*dpl=*/3);
+    // DPL 0 until Ia32EntryEnable(): a user int 0x80 raises #GP (SIGSEGV).
+    SetIdtEntry(0x80, reinterpret_cast<void*>(ExceptionStub128), 0, /*dpl=*/0);
 #endif
 
     g_idtDesc.limit = static_cast<uint16_t>(sizeof(g_idt) - 1);

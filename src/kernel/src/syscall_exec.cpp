@@ -15,6 +15,7 @@
 #include "syscall.h"
 #include "busybox_applets.h"
 #include "desktop_steam_environment.h"
+#include "ia32_policy.h"
 #include "cpu.h"
 #include "exec_limits.h"
 #include "exec_image.h"
@@ -299,8 +300,11 @@ resolve_path:
 
     // Keep the original lookup spelling for script argv, but record the final
     // ELF's resolved location (including a shebang interpreter's symlinks).
-    if (BrookSteamLaunchPath(lookupPath) || BrookSteamLaunchPath(newExePath))
+    if (BrookSteamLaunchPath(lookupPath) || BrookSteamLaunchPath(newExePath)) {
         envc = DropBrookSteamSystemBus(kEnvp, envc);
+        // 32-bit userland is starting: open the IA-32 entry unless switched off.
+        Ia32EntryRequest("steam launch");
+    }
     uint32_t newExeLen = strlen(newExePath);
 
     ExecutableImage image{};

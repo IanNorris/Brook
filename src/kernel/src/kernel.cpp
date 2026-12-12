@@ -1,4 +1,5 @@
 #include "platform/identity.h"
+#include "ia32_policy.h"
 #include "platform/quirks.h"
 #include "cpu_idle_policy.h"
 #include "flight_recorder_runtime.h"
@@ -1061,6 +1062,8 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // Runtime platform quirks (platform/quirks.h): match the identity, apply
     // signed-initrd and Settings overrides, log each matched quirk.
     brook::QuirksApply();
+    // IA-32 compat entry: closed until 32-bit userland starts (ia32_policy.h).
+    brook::Ia32EntryBootPolicy();
 #if defined(BROOK_GENERIC_DELL_MEDIA)
     // The frozen generic Dell loader (c0ce6cda) authenticates the signed pair
     // before it emits the install storage/volumes/access/policy records, but

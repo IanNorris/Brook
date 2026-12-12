@@ -121,7 +121,8 @@ void GdtInit()
     entries[GDT_KERNEL_DATA >> 3] = GdtSegment(0, 0xffff, 0x92, 0x00);
     entries[3] = {};                                         // reserved
 #ifdef BROOK_IA32_ENTRY
-    entries[BROOK_SEL_USER32_CODE >> 3] = GdtUser32Segment;
+    // Absent until Ia32EntryEnable(); APs copy this slot from CPU 0.
+    entries[BROOK_SEL_USER32_CODE >> 3] = GdtUser32SegmentAbsent;
 #endif
     entries[GDT_USER_DATA >> 3] = GdtUserDataSegment;
     entries[GDT_USER_CODE >> 3] = GdtUser64Segment;
@@ -227,6 +228,19 @@ Tss64* GdtGetTss(uint32_t cpuIndex)
 }
 
 #ifdef BROOK_IA32_ENTRY
+void GdtEnableCompatCode()
+{
+    // One 8-byte store per table: a CPU sees the absent or the present
+    // descriptor, never a mix. Tables not yet copied by an AP get it from
+    // CPU 0's slot.
+    static_assert(sizeof(GdtEntry) == sizeof(uint64_t));
+    uint64_t value;
+    __builtin_memcpy(&value, &GdtUser32Segment, sizeof(value));
+    for (uint32_t cpu = 0; cpu < GDT_MAX_CPUS; ++cpu)
+        __atomic_store_n(reinterpret_cast<uint64_t*>(&GdtTable(cpu)[BROOK_SEL_USER32_CODE >> 3]), value,
+                         __ATOMIC_RELEASE);
+}
+
 void GdtInstallTls(const brook::Ia32TlsState& state)
 {
     // Called on the CPU that owns the table, with interrupts disabled.

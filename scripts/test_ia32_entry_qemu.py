@@ -57,6 +57,12 @@ def main():
         "--output", probe, "--display-width", "800", "--display-height", "600")
     initrd = probe / "payload/INITRD.IMG"
     run("mcopy", "-i", initrd, executable, "::BOOT/IA32TEST.ELF")
+    # The IA-32 entry is a runtime flag closed until 32-bit userland starts
+    # (ia32_policy.h); this test runs a 32-bit program directly, so open it.
+    marker = out / "ia32-entry-on"
+    marker.write_text("1\n")
+    subprocess.run(["mmd", "-i", str(initrd), "::ETC"], check=False, capture_output=True)  # may exist
+    run("mcopy", "-o", "-i", initrd, marker, "::ETC/ia32-entry-on")
     rc = out / "INIT.RC"
     role = "--native" if args.native else "--mixed"
     rc.write_text("set wm\nset vfb none\nkconsole\n"

@@ -1,4 +1,5 @@
 #include "gdt.h"
+#include "platform/quirks.h"
 #include "kernel_constinit.h"
 #include "ioapic_route_policy.h"
 #include "apic.h"
@@ -465,8 +466,11 @@ bool CanChangeHighresMode(uint64_t epoch)
 bool CanEnableHighresMode()
 {
     uint64_t now;
-    // RTC rate correction owns TIMER_INIT_CNT in IRQ-count clock mode.
+    // RTC rate correction owns TIMER_INIT_CNT in IRQ-count clock mode. Where
+    // the LAPIC timer interrupt is lost in deep C-states (platform quirk,
+    // the Dell XPS 13 9343) one-shot deadlines are not offered at all.
     return __atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE) != TickIrqs &&
+           !platform::QuirkActive(platform::Quirk::LapicTimerLostDeepCState) &&
            ReadStableElapsedClockNs(&now);
 }
 

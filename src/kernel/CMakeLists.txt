@@ -43,7 +43,7 @@ if(BROOK_BRIDGE_V3 AND BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
 endif()
 option(BROOK_MAPPING_TEST_HOOKS "Enable guest-controlled mapping fault barriers (test kernels only)" OFF)
 option(BROOK_EPOLL_TARGET_DIAGNOSTICS "Record epoll target representations for opt-in investigation" OFF)
-option(BROOK_IA32_ENTRY "Enable the mixed-mode IA-32 entry checkpoint" OFF)
+option(BROOK_IA32_ENTRY "Compile the mixed-mode IA-32 entry (runtime flag, ia32_policy.h; off until 32-bit userland starts)" ON)
 option(BROOK_REGISTER_TEST_HOOKS "Enable controlled kernel register probes (test kernels only)" OFF)
 option(BROOK_GPU_CAPTURE_FAULT_TEST "Enable exact-signature GPU capture panic test (test kernels only)" OFF)
 # Generic Dell media builds take the coherent path by default: same Dell GT2,
@@ -64,7 +64,7 @@ option(BROOK_BDW_SCANOUT_FLIP "Build the runtime-gated Broadwell primary-plane p
 option(BROOK_BDW_ZERO_COPY_SCANOUT "Build runtime-gated zero-copy scanout of renderer images (requires BROOK_BDW_SCANOUT_FLIP)" OFF)
 option(BROOK_BDW_VIDEO_ENGINE "Build runtime-gated Broadwell VCS0 video engine bring-up (VA-API phase 1)" OFF)
 option(BROOK_GPU_SUBMISSION_TIMING "Record bounded GPU submission timing (diagnostic kernels only)" OFF)
-option(BROOK_HIGHRES_TRANSIENT "Offer experimental same-boot highres timer control" OFF)
+option(BROOK_HIGHRES_TRANSIENT "Offer same-boot highres timer control (refused where the lapic-timer-lost-deep-cstate quirk is active)" ON)
 option(BROOK_GPU_BLOCKED_RECOVERY_TEST "Allow synthetic pending GPU fences (test kernels only)" OFF)
 option(BROOK_EFI_SHUTDOWN_TEST "Enable disposable QEMU-only early UEFI shutdown experiment" OFF)
 option(BROOK_DELL_ACPI_MONITOR "Include the opt-in Dell XPS 9343 AC monitor" OFF)
@@ -440,6 +440,7 @@ add_executable(kernel
     src/hw_inventory.cpp
     src/platform/identity.cpp
     src/platform/quirks.cpp
+    src/ia32_policy.cpp
     src/debug_bridge_v3_absent.cpp
     src/boot_status.cpp
     src/boot_stick.cpp

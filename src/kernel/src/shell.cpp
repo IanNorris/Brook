@@ -54,6 +54,7 @@
 #include "gpu_app.h"
 #include "desktop_gpu_environment.h"
 #include "desktop_steam_environment.h"
+#include "ia32_policy.h"
 #include "boot_features.h"
 #include "tpm.h"
 #include "gpu_presentation_policy.h"
@@ -746,6 +747,7 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
         if (defaults[i] && StrEq(defaults[i], "XCURSOR_SIZE=24")) launchEnv[i] = cursorSize;
     }
     if (BrookSteamLaunchPath(initialPath ? initialPath : path)) {
+        Ia32EntryRequest("steam launch");
         envc = DropBrookSteamSystemBus(launchEnv, envc);
         launchEnv[envc] = nullptr;
     }
@@ -2194,7 +2196,10 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
         if (!replaced) launchEnv[n++]=value;
     }
     for (int i=0;i<envc;++i) launchEnv[n++]=env[i];
-    if (BrookSteamLaunchPath(argv[0])) n = DropBrookSteamSystemBus(launchEnv, n);
+    if (BrookSteamLaunchPath(argv[0])) {
+        Ia32EntryRequest("steam launch");
+        n = DropBrookSteamSystemBus(launchEnv, n);
+    }
     ExecutableImage image{};Vnode* vnode=nullptr;char executable[256];
     int result=VfsOpenExecutable(paths[depth],&vnode,executable,sizeof(executable));
     if (!result) result=ReadExecutableImage(vnode,&image);

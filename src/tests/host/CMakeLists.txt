@@ -87,6 +87,8 @@ foreach(map native compat)
     add_test(NAME test_ia32_entry_${map} COMMAND test_ia32_entry_${map})
 endforeach()
 target_compile_definitions(test_ia32_entry_compat PRIVATE BROOK_IA32_ENTRY=1)
+add_host_test(test_ia32_policy)
+target_compile_options(test_ia32_policy PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_capture_policy)
 add_host_test(test_drm_discovery)

@@ -56,6 +56,9 @@ constexpr GdtEntry GdtSegment(uint32_t base, uint32_t limit, uint8_t access, uin
 // Set the accessed bits before write-protecting the table. Compat CS and
 // user data cover the 32-bit address range, with D/B=1 and 4 KiB granularity.
 inline constexpr GdtEntry GdtUser32Segment = GdtSegment(0, 0xfffff, 0xfb, 0xc0);
+// The same descriptor not present: compat CS until the IA-32 entry runtime
+// flag enables it (ia32_policy.h). A far transfer to it raises #NP in ring 3.
+inline constexpr GdtEntry GdtUser32SegmentAbsent = GdtSegment(0, 0xfffff, 0x7b, 0xc0);
 inline constexpr GdtEntry GdtUserDataSegment = GdtSegment(0, 0xfffff, 0xf3, 0xc0);
 inline constexpr GdtEntry GdtUser64Segment = GdtSegment(0, 0xffff, 0xfb, 0x20);
 #else
@@ -108,6 +111,8 @@ void GdtLoadOnAp(uint32_t cpuIndex, uint16_t tssSelector);
 #ifdef BROOK_IA32_ENTRY
 namespace brook { struct Ia32TlsState; }
 void GdtInstallTls(const brook::Ia32TlsState& state);
+// Make the compat CS descriptor present in every CPU's table (one-way).
+void GdtEnableCompatCode();
 #endif
 
 // Set TSS.RSP0 — the kernel stack loaded by the CPU on ring 3 → ring 0
