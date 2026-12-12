@@ -8,6 +8,7 @@ extern "C" void SerialPuts(const char*) {}
 extern "C" void SerialPrintf(const char*, ...) {}
 void BootTimingPointerMark(BootPointerEvent, uint32_t) {}
 void SchedulerUnblock(Process*) {}
+void MouseAuxSeatDelivered(const InputDevice*) {}
 bool g_flightRecorderEnabled = false;
 unsigned flightSaves = 0;
 void FlightRecorderRequestSave() { ++flightSaves; }

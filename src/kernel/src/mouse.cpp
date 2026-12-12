@@ -187,14 +187,13 @@ static bool g_auxDiagnosticsEnabled;
 static IrqSpinLock g_auxInitLock;
 static uint64_t g_auxInitRevision;
 
+// Aux-port counters are compiled into every image; they count only while
+// the runtime diagnostic is enabled (DellNormalInputDiagnostics: a normal
+// generic-install boot), so other boots pay one relaxed load per event.
 inline static void AuxCount(uint64_t& count)
 {
-#if defined(BROOK_GENERIC_INSTALL)
     if(__atomic_load_n(&g_auxDiagnosticsEnabled,__ATOMIC_RELAXED))
         __atomic_add_fetch(&count,1,__ATOMIC_RELAXED);
-#else
-    (void)count;
-#endif
 }
 
 void MouseAuxSeatDelivered(const InputDevice* device)

@@ -206,9 +206,7 @@ bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
         if (InputDevicePop(source.device, out))
         {
             out->origin = source.origin;
-#if defined(BROOK_GENERIC_INSTALL)
             MouseAuxSeatDelivered(source.device);
-#endif
 #if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
             if (source.origin == InputOrigin::LocalDevice)
                 __atomic_add_fetch(&g_localInputSequence, 1, __ATOMIC_RELEASE);
