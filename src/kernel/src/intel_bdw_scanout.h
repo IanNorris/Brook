@@ -228,6 +228,9 @@ bool BdwTestRebasedRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& 
 #if defined(BROOK_GENERIC_DELL_MEDIA)
 bool BdwArmCheckedGenericDesktop();
 #endif
+#if defined(BROOK_GENERIC_DELL_GLASS)
+bool BdwRenderExperimentEnabled(); // also declared for kernel builds above; generic startup tests use this one
+#endif
 // After a definite first-use bootstrap failure, hide the Intel render node.
 void BdwMarkAutoBootstrapFailed();
 bool BdwIntelUserNodeEnabled();

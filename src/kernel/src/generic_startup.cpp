@@ -108,6 +108,29 @@ void ConfigureLateNetwork(void*) {
     }
 }
 
+#if defined(BROOK_GENERIC_DELL_GLASS)
+bool CapsuleExecutable(const char* path) {
+    VnodeStat info{};
+    return !VfsLstatPath(path, &info) && CapsuleRegularFile(info) && info.size;
+}
+
+void StartCapsuleGlass() {
+    // Every outcome goes to KLog: the Dell bridge log does not carry serial output.
+    VnodeStat optOut{};
+    const bool optedOut = VfsLstatPath(GenericGlassOptOutPath, &optOut) == 0;
+    const bool intel = BdwRenderExperimentEnabled();
+    const bool supervisor = CapsuleExecutable(GenericGlassSupervisorPath);
+    const bool renderer = CapsuleExecutable(GenericGlassRendererPath);
+    const auto decision = GenericChooseGlass(optedOut, intel, supervisor, renderer);
+    KLog("glass: generic Dell renderer %s (opt_out=%u intel_render=%u vksup=%u vkrender=%u)",
+         GenericGlassStartName(decision), unsigned(optedOut), unsigned(intel),
+         unsigned(supervisor), unsigned(renderer));
+    if (decision != GenericGlassStart::Start || !ShutdownLaunchAllowed()) return;
+    const int status = ShellExecString(GenericGlassStartLine);
+    KLog("glass: generic Dell renderer start status=%d (%s)", status, GenericGlassStartLine);
+}
+#endif
+
 void StartLateXhci() {
     // A diagnostic INITRD carries its kernel's matched full xHCI so the shared
     // /nix module, which the confirmed slot's kernel also loads, stays unchanged.
@@ -199,19 +222,26 @@ void GenericStartupAfterCheckedStore() {
         VnodeStat supervisor{};
         const bool installed = !VfsLstatPath(GenericInstalledSupervisorPath, &supervisor) &&
                                !supervisor.isDir && !supervisor.isSymlink;
-#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY) || defined(BROOK_GENERIC_DELL_GLASS)
         constexpr unsigned support = 1;
 #else
         constexpr unsigned support = 0;
 #endif
+#if defined(BROOK_GENERIC_DELL_GLASS)
+        constexpr const char* plan = "Glass comes from the capsule renderer after INIT.RC";
+#else
+        const char* plan = support && installed ? "Glass depends on INIT.RC starting it"
+                                                : "Glass resolves to the Opaque stand-in (software composition)";
+#endif
         KLog("generic-startup: Glass renderer kernel_support=%u %s %s; %s", support,
-             GenericInstalledSupervisorPath, installed ? "present" : "absent",
-             support && installed ? "Glass depends on INIT.RC starting it"
-                                  : "Glass resolves to the Opaque stand-in (software composition)");
+             GenericInstalledSupervisorPath, installed ? "present" : "absent", plan);
     }
     const int result = ShellExecCheckedDesktop();
     KLog("generic-startup: checked desktop script completed status=%d", result);
     if (result < 0) BootLogoStatus(92, "Installed desktop startup failed");
+#if defined(BROOK_GENERIC_DELL_GLASS)
+    StartCapsuleGlass();
+#endif
 }
 
 bool GenericDesktopReady() { return __atomic_load_n(&desktopReady, __ATOMIC_ACQUIRE); }

@@ -32,7 +32,7 @@ namespace brook {
 WmChromeCaptureStats g_chromeCaptureStats{}; // window.h / wm_chrome_key.h
 DesktopCaptureCounters g_desktopCaptureStats{}; // desktop_layers_export.h
 uint32_t g_desktopPresentPolicy=BROOK_DESKTOP_POLICY_APP_CADENCE|BROOK_DESKTOP_POLICY_DIRECT_SHADOW,g_desktopPresentDeferUs=0; // desktop_present_policy.h
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
 static bool DesktopNvCaptureOwner(Process* proc, uint64_t owner)
 {
 #if defined(BROOK_NV_DISPLAY)
@@ -44,7 +44,7 @@ static bool DesktopNvCaptureOwner(Process* proc, uint64_t owner)
 
 static bool DesktopIntelCaptureOwner(Process* proc, uint64_t owner)
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
     return DesktopBootRendererAuthorized(proc) && BdwOffscreenRendererOwnedBy(owner);
 #else
     (void)proc;(void)owner;return false;
@@ -53,7 +53,7 @@ static bool DesktopIntelCaptureOwner(Process* proc, uint64_t owner)
 
 static bool DesktopIntelRendererEnabled()
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
     return BdwRenderExperimentEnabled();
 #else
     return false;
@@ -62,7 +62,7 @@ static bool DesktopIntelRendererEnabled()
 
 static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,uint64_t size,bool nv)
 {
-#if !defined(BROOK_SSD_AUTO_RECOVERY)
+#if !defined(BROOK_BDW_OFFSCREEN_RENDERER)
     (void)owner;(void)nv;
 #endif
     auto* wire=static_cast<BrookDesktopLayers*>(kmalloc(sizeof(BrookDesktopLayers)));
@@ -144,7 +144,7 @@ static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,
                     }
                 }
                 kfree(pixels);
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
                 if(!nv && !result && (op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE || keyed || keep))
                     result=brook::BdwOffscreenRegisterChrome(owner,source);
 #endif
@@ -165,7 +165,7 @@ static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,
 }
 static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t address,uint64_t size,bool nv)
 {
-#if !defined(BROOK_SSD_AUTO_RECOVERY)
+#if !defined(BROOK_BDW_OFFSCREEN_RENDERER)
     (void)owner;(void)nv;
 #endif
     auto* wire=static_cast<BrookDesktopLayers*>(kmalloc(sizeof(BrookDesktopLayers)));
@@ -183,7 +183,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
             const bool capture=op==BROOK_DESKTOP_BACKDROP_CAPTURE ||
                 op==BROOK_DESKTOP_BACKDROP_TRACKED_CAPTURE;
             result=0;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
             if(!nv && op==BROOK_DESKTOP_BACKDROP_TRACKED_BIND)result=brook::BdwOffscreenRegisterBackdrop(owner,info);
 #endif
             if(capture && (wire->count!=1 || layer.incarnation!=info.display || layer.generation!=info.generation ||
@@ -200,7 +200,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
                 brook::CompositorBackdropInfo after{};
                 if(!result && (!brook::CompositorGetBackdropInfo(&after) || after.display!=info.display ||
                    after.generation!=info.generation || after.width!=info.width || after.height!=info.height))result=-EAGAIN;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
                 if(!nv && !result && op==BROOK_DESKTOP_BACKDROP_TRACKED_CAPTURE)
                     result=brook::BdwOffscreenRegisterBackdrop(owner,info);
 #endif
@@ -219,7 +219,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
 int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint64_t a,uint64_t b,uint64_t c)
 {
     if (brook::SessionLocked()) return -13;
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);
     const uint64_t owner=proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation;
@@ -346,7 +346,7 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
                 __atomic_add_fetch(&brook::g_desktopCaptureStats.writerRaced,1,__ATOMIC_RELAXED);result=-EAGAIN;
             }
             bool adopted=false;
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER)
             if(!nv && !result && tracked){
                 result=brook::BdwOffscreenRegisterScene(owner,layers,&wire->reserved);adopted=!result;
             }
@@ -595,7 +595,7 @@ int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,ui
 int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
     if (brook::SessionLocked()) return -13;
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);
     const uint64_t owner=proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation;

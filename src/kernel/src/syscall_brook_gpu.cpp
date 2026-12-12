@@ -62,7 +62,7 @@ static_assert(BROOK_SYS_GPU_OUTPUT_ALLOC!=BROOK_SYS_WM_APPEARANCE &&
               "GPU output syscall must not overlap existing Brook extensions");
 int64_t sys_brook_gpu_output_alloc(uint64_t bytes,uint64_t flags,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;
     KernelOperationGuard operation(proc);
     if(!bytes || bytes>BROOK_GPU_OUTPUT_MAX_BYTES || flags || a || b || c || d)return -EINVAL;
@@ -84,7 +84,7 @@ static_assert(BROOK_SYS_GPU_BUFFER_TRY_CPU_READ==0xB1B && BROOK_SYS_GPU_BUFFER_T
               "GPU shared-buffer syscall must be distinct");
 int64_t sys_brook_gpu_buffer_try_cpu_read(uint64_t fd,uint64_t flags,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;
     KernelOperationGuard operation(proc);
     if(flags || a || b || c || d)return -EINVAL;
@@ -104,7 +104,7 @@ int64_t sys_brook_gpu_buffer_try_cpu_read(uint64_t fd,uint64_t flags,uint64_t a,
 
 int64_t sys_brook_gpu_buffer_snapshot_fence(uint64_t fd,uint64_t flags,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;
     KernelOperationGuard operation(proc);
     if(flags || a || b || c || d)return -EINVAL;
@@ -141,7 +141,7 @@ static int64_t ValidateGpuWindowProvider(Process* proc,uint64_t fdValue,uint64_t
                                              static_cast<uint32_t>(peer.pid),peerIncarnation)?0:-EPERM;
 }
 
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
 static bool DesktopBootGpuServiceAuthorized(Process* proc, bool bootExecutable)
 {
     const bool service = proc->lifecycleRole == ProcessLifecycleRole::Service;
@@ -343,7 +343,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;
     KernelOperationGuard operation(proc);
     if((a && op!=BROOK_GPU_HANDOFF_RESERVE_DEPENDENT) || b || c || d)return -EINVAL;
@@ -534,7 +534,7 @@ int64_t sys_brook_gpu_window_peer_recovery(uint64_t fdValue,uint64_t op,uint64_t
         if(authenticated)return 0;
     }
 #endif
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;
     KernelOperationGuard operation(proc);
     if(fdValue>=MAX_FDS || a || b || c || op>BROOK_GPU_WINDOW_PEER_RESTART ||

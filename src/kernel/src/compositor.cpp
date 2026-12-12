@@ -1296,7 +1296,7 @@ static void CompositorLogGlassPath(bool blur,CompositorBlurReason why){
     const uint32_t key=(uint32_t(why)<<1)|(blur?1u:0u);
     if(key==lastKey || logged>=32)return;
     lastKey=key;++logged;
-#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     constexpr unsigned rendererSupport=1;
 #else
     constexpr unsigned rendererSupport=0; // desktop-layer/renderer syscalls compiled out

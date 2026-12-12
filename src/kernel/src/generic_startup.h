@@ -16,6 +16,35 @@ inline constexpr char GenericInstalledBashPath[] = "/nix/profile/bin/bash";
 inline constexpr char GenericInstalledMachineId[] = "/nix/etc/machine-id";
 inline constexpr char GenericRuntimeMachineId[] = "/etc/machine-id";
 inline constexpr size_t GenericMachineIdBytes = 33;
+// Glass on the generic Dell: the signed capsule carries the Vulkan desktop
+// supervisor and renderer, the kernel authorizes only /boot/VKRENDER.ELF, and
+// the startup worker starts them after the installed INIT.RC (which is shared
+// with kernels that lack the renderer syscalls). A file at the persistent
+// opt-out path keeps the software desktop.
+inline constexpr char GenericGlassSupervisorPath[] = "/boot/VKSUP.ELF";
+inline constexpr char GenericGlassRendererPath[] = "/boot/VKRENDER.ELF";
+inline constexpr char GenericGlassOptOutPath[] = "/nix/var/brook/no-glass";
+inline constexpr char GenericGlassStartLine[] =
+    "run --service --once --console --uid 1000 /boot/VKSUP.ELF --async-partial /boot/VKRENDER.ELF";
+
+enum class GenericGlassStart : uint8_t { Start, OptedOut, IntelRenderOff, CapsuleIncomplete };
+
+inline constexpr GenericGlassStart GenericChooseGlass(bool optedOut, bool intelRender, bool supervisor,
+                                                      bool renderer) {
+    if (optedOut) return GenericGlassStart::OptedOut;
+    if (!intelRender) return GenericGlassStart::IntelRenderOff;
+    return supervisor && renderer ? GenericGlassStart::Start : GenericGlassStart::CapsuleIncomplete;
+}
+
+inline constexpr const char* GenericGlassStartName(GenericGlassStart decision) {
+    switch (decision) {
+    case GenericGlassStart::Start: return "starting the capsule renderer";
+    case GenericGlassStart::OptedOut: return "skipped: /nix/var/brook/no-glass present";
+    case GenericGlassStart::IntelRenderOff: return "skipped: Intel render path not enabled this boot";
+    case GenericGlassStart::CapsuleIncomplete: return "skipped: capsule lacks /boot/VKSUP.ELF or /boot/VKRENDER.ELF";
+    }
+    return "?";
+}
 
 inline constexpr bool GenericMachineIdValid(const char* bytes, size_t count) {
     if (!bytes || count != GenericMachineIdBytes || bytes[count - 1] != '\n') return false;

@@ -36,7 +36,7 @@ static void DestroyProcessResources(Process* proc, bool published)
     // This finalizer runs on the cleanup worker, outside scheduler IRQ context.
     if (published && !isThread)
     {
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if defined(BROOK_BDW_OFFSCREEN_RENDERER) && !defined(BROOK_HOST_TEST)
         BdwOffscreenHandoffOwnerExit(proc->incarnation);
 #endif
         CompositorUnregisterProcess(proc);
