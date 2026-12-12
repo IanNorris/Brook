@@ -2063,8 +2063,9 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
 static bool WmTrayTooltip(uint32_t screenW, uint32_t screenH, int32_t mx, int32_t my,
                           char (&text)[48], const char*& detail, DesktopRect& box)
 {
+    // A held taskbar button suppresses tooltips: the drag is the feedback.
     if (!g_wmActive || g_launcherOpen || g_volumePopupOpen || WmTrayFlyoutVisible() || WmTaskbarHidden() ||
-        WmInteractiveHudLayout(screenW, screenH).w > 0) return false;
+        g_taskbarGesture.Held() || WmInteractiveHudLayout(screenW, screenH).w > 0) return false;
     const TaskbarLayout l = GetTaskbarLayout(screenW, screenH);
     const WmRect* anchor = nullptr;
     if (l.metrics[2].contains(mx, my)) {
