@@ -753,6 +753,7 @@ CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* chosenUuid, boo
     out.dataBytes = dataBytes;
     out.ext2Blocks = layout.blocks;
     out.ext2Groups = layout.groups;
+    static_assert(sizeof out.recovery >= BRKVOL_RECOVERY_TEXT, "recovery key text buffer");
     brkvol_recovery_encode(secrets.recovery, out.recovery);
 
     // 4. Mount it now with the key in hand (no reboot needed for the trial).

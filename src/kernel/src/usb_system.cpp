@@ -871,7 +871,7 @@ UsbBrkvolAdmission UsbSystemAdmitBrkvolTarget(const UsbEncryptedTarget& target) 
 
 void UsbSystemBrkvolReceipt(UsbBrkvolReceipt& out) {
     out={};
-    if(!disk || !ready){out.stage="system-not-ready";out.error=-19;return;}
+    if(!disk || !(ready || brkvolNoMount)){out.stage="system-not-ready";out.error=-19;return;}
     out.identityError=disk->ops->ioctl(disk,DEVICE_IOCTL_USB_IDENTITY,&out.identity);
     out.blockSize=DeviceBlockSize(disk);
     StrictGptHeader gpt{};
