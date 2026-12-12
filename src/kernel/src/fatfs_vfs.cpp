@@ -1,4 +1,5 @@
 #include "../../shared/update/stick_set.h"
+#include "../../shared/update/rtx_loader_promotion.h"
 #include "../../shared/update/boot_catalog_desktop_policy.h"
 #include "../../shared/update/boot_catalog_approval.h"
 #include "path_buffer.h"
@@ -1281,18 +1282,8 @@ static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, U
 
 namespace {
 
-void RtxLoaderFilename(char (&name)[70], const uint8_t hash[32])
-{
-    static constexpr char hex[] = "0123456789ABCDEF";
-    name[0] = 'B';
-    for (unsigned i = 0; i < 32; ++i) {
-        name[1 + 2 * i] = hex[hash[i] >> 4];
-        name[2 + 2 * i] = hex[hash[i] & 15];
-    }
-    memcpy(name + 65, ".EFI", 5);
-}
-
-int CheckRtxLoader(const FF_OBJECT& entry, const uint8_t expected[32], FIL* copy = nullptr)
+// Hash an EFI image (MZ, 512 B..4 MiB), optionally copying it into `copy`.
+int HashRtxLoader(const FF_OBJECT& entry, uint8_t digest[32], FIL* copy = nullptr)
 {
     if (entry.object.objsize < 512 || entry.object.objsize > (4u << 20) ||
         entry.object.attr & AM_DIR)
@@ -1325,71 +1316,65 @@ int CheckRtxLoader(const FF_OBJECT& entry, const uint8_t expected[32], FIL* copy
         remaining -= count;
     }
     if (f_close(&file) != FR_OK) return -FVFS_EIO;
-    uint8_t digest[32];
     BrookShaFinish(&hash, digest);
-    return result ? result : BrookUpdateEqual(expected, digest, sizeof(digest)) ? 0 : -116;
+    return result;
 }
+
+// rtx_loader_promotion::Promote over EFI/BOOT on the private FAT mount.
+struct RtxLoaderEsp {
+    FeatureFatJournal& files;
+    FF_OBJECT parent{};
+
+    int Lookup(const char* name, FF_OBJECT& out) const {
+        const auto found = f_object_lookup(&parent, name, &out);
+        return found == FR_OK ? 0 : found == FR_NO_FILE ? -2 : -FVFS_EIO;
+    }
+    int Hash(const char* name, uint8_t out[32]) const {
+        FF_OBJECT entry{};
+        if (const int found = Lookup(name, entry)) return found;
+        return HashRtxLoader(entry, out);
+    }
+    int Copy(const char* from, const char* to, const uint8_t expected[32]) {
+        FF_OBJECT source{}, existing{};
+        if (const int found = Lookup(from, source)) return found;
+        if (Lookup(to, existing) != -2) return -16;
+        FIL file{};
+        const auto created = f_object_create(&parent, to, &file, FA_WRITE);
+        if (created != FR_OK) return FrToErrno(created);
+        uint8_t digest[32];
+        const int copied = HashRtxLoader(source, digest, &file);
+        const auto finished = f_close(&file);
+        if (copied) return copied;
+        if (finished != FR_OK) return -FVFS_EIO;
+        return BrookUpdateEqual(digest, expected, 32) ? 0 : -116;
+    }
+    int Exchange(const char* a, const char* b) {
+        FF_OBJECT first{}, second{};
+        if (Lookup(a, first) || Lookup(b, second) || first.object.sclust == second.object.sclust)
+            return -FVFS_EIO;
+        return f_object_exchange_file_data(&first, &second) == FR_OK ? 0 : -FVFS_EIO;
+    }
+    int Unlink(const char* name) { return f_object_unlink(&parent, name) == FR_OK ? 0 : -FVFS_EIO; }
+    bool Flush() { return FeatureFatJournal::Flush(&files); }
+};
 
 } // namespace
 
-int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t expected[32],
-                          const uint8_t candidate[32])
+int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t candidate[32], uint8_t previous[32])
 {
-    if (pdrv >= FF_VOLUMES || pdrv > 9 || BrookUpdateEqual(expected, candidate, 32))
-        return -FVFS_EINVAL;
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
     return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
         char folder[] = "0:/EFI/BOOT";
         folder[0] += pdrv;
         DIR directory{};
         if (f_opendir(&directory, folder) != FR_OK) return -FVFS_EIO;
-        FF_OBJECT parent{}, current{}, backup{}, staged{}, temporary{};
-        const auto opened = f_object_from_directory(&directory, &parent);
+        RtxLoaderEsp esp{files};
+        const auto opened = f_object_from_directory(&directory, &esp.parent);
         const auto closed = f_closedir(&directory);
         if (opened != FR_OK || closed != FR_OK) return -FVFS_EIO;
-
-        char backupName[70], stagedName[70];
-        RtxLoaderFilename(backupName, expected);
-        RtxLoaderFilename(stagedName, candidate);
-        constexpr char defaultName[] = "BOOTX64.EFI";
-        constexpr char temporaryName[] = "PROMOTE.TMP";
-        if (f_object_lookup(&parent, defaultName, &current) != FR_OK ||
-            f_object_lookup(&parent, backupName, &backup) != FR_OK ||
-            f_object_lookup(&parent, stagedName, &staged) != FR_OK)
-            return -2;
-        if (current.object.sclust == backup.object.sclust ||
-            current.object.sclust == staged.object.sclust ||
-            staged.object.sclust == backup.object.sclust)
-            return -FVFS_EINVAL;
-        if (const int valid = CheckRtxLoader(current, expected)) return valid;
-        if (const int valid = CheckRtxLoader(backup, expected)) return valid;
-        if (const int valid = CheckRtxLoader(staged, candidate)) return valid;
-        const auto occupied = f_object_lookup(&parent, temporaryName, &temporary);
-        if (occupied != FR_NO_FILE) return occupied == FR_OK ? -16 : -FVFS_EIO;
-
-        FIL file{};
-        const auto created = f_object_create(&parent, temporaryName, &file, FA_WRITE);
-        if (created != FR_OK) return FrToErrno(created);
-        const int copied = CheckRtxLoader(staged, candidate, &file);
-        const auto finished = f_close(&file);
-        if (copied || finished != FR_OK || !FeatureFatJournal::Flush(&files)) {
-            (void)f_object_unlink(&parent, temporaryName);
-            return copied ? copied : -FVFS_EIO;
-        }
-        if (f_object_lookup(&parent, temporaryName, &temporary) != FR_OK ||
-            CheckRtxLoader(temporary, candidate)) {
-            (void)f_object_unlink(&parent, temporaryName);
-            return -FVFS_EIO;
-        }
-
-        // A failed publication may already have changed the default. Leave
-        // both independent copies and the temporary for read-only inspection.
-        if (f_object_exchange_file_data(&current, &temporary) != FR_OK) return -FVFS_EIO;
-        if (f_object_lookup(&parent, defaultName, &current) != FR_OK ||
-            CheckRtxLoader(current, candidate) || CheckRtxLoader(backup, expected))
-            return -FVFS_EIO;
-        if (f_object_unlink(&parent, temporaryName) != FR_OK || !FeatureFatJournal::Flush(&files))
-            return -FVFS_EIO;
-        return 0;
+        const auto result = rtx_loader_promotion::Promote(esp, candidate);
+        if (result.previousKnown) memcpy(previous, result.previous, 32);
+        return result.error;
     });
 }
 

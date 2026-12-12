@@ -602,29 +602,37 @@ static int promote_loader_hex(int count, char** chunks) {
     BrookRtxLoaderPromotion request;
     if (decode_hex_chunks(count, chunks, (uint8_t*)&request, sizeof(request)) != sizeof(request))
         return 28;
+    /* The kernel backs up the current default and writes its SHA-256 back. */
     const int promoted = ioctl(gate, BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE, &request);
     const int promotion_error = promoted ? errno : 0;
     if (promotion_error) fprintf(stderr, "HWRTXUP_LOADER_PROMOTION_ERROR errno=%d\n", promotion_error);
+    static const uint8_t none[32];
+    const int previous_known = !BrookUpdateEqual(request.previous_sha256, none, 32);
+    char previous[65] = "unknown";
+    if (previous_known) print_digest(request.previous_sha256, previous);
+    printf("HWRTXUP_LOADER_PROMOTION_PREVIOUS %s\n", previous);
 
     char backupName[RTX_LOADER_PATH_BYTES], candidateName[RTX_LOADER_PATH_BYTES];
-    RtxLoaderCandidateHash(request.current_sha256, backupName);
+    RtxLoaderCandidateHash(request.previous_sha256, backupName);
     RtxLoaderCandidateHash(request.candidate_sha256, candidateName);
     if (arm(BROOK_BOOT_STICK_RO)) {
         puts("HWRTXUP_LOADER_PROMOTION_READBACK unavailable");
         return 29;
     }
+    /* Fresh read-only mount: every byte comes back from the stick. */
     uint8_t actual[32], copy[32];
     const int read = loader_file_digest(RTX_NAMES[RTX_LOADER], actual);
     const char* selected = read ? "unreadable" :
         BrookUpdateEqual(actual, request.candidate_sha256, 32) ? "candidate" :
-        BrookUpdateEqual(actual, request.current_sha256, 32) ? "original" : "unexpected";
-    const int backup = !loader_file_digest(backupName, copy) &&
-        BrookUpdateEqual(copy, request.current_sha256, 32);
+        previous_known && BrookUpdateEqual(actual, request.previous_sha256, 32) ? "original" : "unexpected";
+    const int backup = previous_known && !loader_file_digest(backupName, copy) &&
+        BrookUpdateEqual(copy, request.previous_sha256, 32);
     const int staged = !loader_file_digest(candidateName, copy) &&
         BrookUpdateEqual(copy, request.candidate_sha256, 32);
     const int disarmed = disarm();
     printf("HWRTXUP_LOADER_PROMOTION_READBACK default=%s backup=%d staged=%d disarmed=%d\n",
            selected, backup, staged, !disarmed);
+    if (backup) printf("HWRTXUP_LOADER_BACKUP %s %s\n", backupName, previous);
     if (promoted || disarmed || strcmp(selected, "candidate") || !backup || !staged)
         return 29;
     puts("HWRTXUP_LOADER_PROMOTED verified=1 restart_required=1");
