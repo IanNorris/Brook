@@ -93,7 +93,14 @@ void ReadFlags() {
 #if defined(BROOK_CRYPTVOL_QEMU_TEST) || defined(BROOK_BRKVOL_QEMU_SCRIPT)
         const bool value = !request.data || features::Matches(request, "on"); // disposable QEMU kernels only
 #else
-        const bool value = request.data && features::Matches(request, "on");
+        // Image default from the signed INITRD (/etc/<name>, builder
+        // --volume-encryption): a trial set needs no boot-partition staging.
+        // An explicit boot override still wins either way.
+        char marker[48] = "/etc/";
+        for (unsigned i = 0; name[i] && i < 40; ++i) marker[5 + i] = name[i];
+        VnodeStat stat{};
+        const bool imageDefault = VfsStatPath(marker, &stat) == 0 && !stat.isDir;
+        const bool value = request.data ? features::Matches(request, "on") : imageDefault;
 #endif
         if (request.data) BootFeatureApplied(name);
         return value;

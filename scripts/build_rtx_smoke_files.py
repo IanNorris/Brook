@@ -81,7 +81,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds', 'session-lock', 'session-lock.argon2',
                # --session desktop only
-               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
+               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volume-encryption', 'brkvol-trim', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
@@ -586,6 +586,10 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/usb-system-no-mount', b'1\n')
         if args.usb_system_trim:
             fat_write(initrd, 'ETC/usb-system-trim', (args.usb_system_trim + '\n').encode())
+        if args.volume_encryption:  # signed image default; needs a BROOK_VOLUME_ENCRYPTION kernel
+            fat_write(initrd, 'ETC/volume-encryption', b'1\n')
+        if args.brkvol_trim:
+            fat_write(initrd, 'ETC/brkvol-trim', (args.brkvol_trim + '\n').encode())
         fsck = embed_usb_system_fsck(args, initrd, roots)
     else:
         fat_write(initrd, 'ETC/live-store', store['record'].encode())
@@ -1034,6 +1038,10 @@ def parse_args(argv=None):
     p.add_argument('--ext2-stream-io', action='store_true',
                    help='enable sequential readahead and cache retention on BROOK_SYSTEM')
     p.add_argument('--usb-uas', action='store_true', help='try tagged USB Attached SCSI in SuperSpeed')
+    p.add_argument('--volume-encryption', action='store_true',
+                   help='image default volume-encryption=on (/etc/volume-encryption; no boot-partition staging)')
+    p.add_argument('--brkvol-trim', metavar="'dry-run|run [MIN_MIB [MAX_MIB]]'",
+                   help='discard free space of the loader-unlocked BRKVOL volume before it mounts')
     p.add_argument('--usb-uas-fixture', action='store_true', help='permit QEMU UAS-only boot fixture discovery')
     p.add_argument('--usb-bot', choices=('default', 'legacy', 'pipeline'), default='default',
                    help='USB system BOT test mode: legacy 64 KiB or experimental read data/status pipelining')
@@ -1239,6 +1247,10 @@ def parse_args(argv=None):
         p.error("--usb-bot needs --usb-system")
     if args.usb_system_no_fsck and not args.usb_system:
         p.error("--usb-system-no-fsck needs --usb-system")
+    if (args.volume_encryption or args.brkvol_trim) and not args.usb_system:
+        p.error("--volume-encryption and --brkvol-trim need --usb-system")
+    if args.brkvol_trim and not re.fullmatch(r'(dry-run|run)( [0-9]+){0,2}', args.brkvol_trim):
+        p.error("--brkvol-trim needs 'dry-run' or 'run' with optional MiB limits")
     if args.usb_system_trim and (not args.usb_system or not re.fullmatch(
             r'(dry-run|run)( [0-9]+){0,2}', args.usb_system_trim)):
         p.error("--usb-system-trim needs --usb-system and 'dry-run' or 'run' with optional MiB limits")
