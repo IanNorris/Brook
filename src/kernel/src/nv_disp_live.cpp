@@ -2753,6 +2753,9 @@ bool NvDispStandbyHandle(const char* command)
         return true;
     }
     if (word("wake")) {
+        // Deliberate wake is an authenticated operator action (as the
+        // generic `display wake` in debug_hardware.cpp); input never is.
+        if (!DebugChannelReplyAuthenticated()) { reply("wake", "authenticated operator required", false); return true; }
         if (!heads(mask)) { reply("wake", "expected [0|1|all]", false); return true; }
         if (!ready) { reply("wake", "unavailable: nv-dp-watch recovery is not running", false); return true; }
         __atomic_or_fetch(&g_standbyRequestWake, mask, __ATOMIC_ACQ_REL);
