@@ -794,10 +794,10 @@ void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
     // The BRKVOL lane admits its target by the boot key; it must be this P4,
     // or its writes meet the seal (fail closed, never the other way round).
     if(encryptedBacking.Writable()) {
-        const auto admitted=encryptedBacking.Extent();
-        if(!map.targetEntry || admitted.start!=map.target.start || admitted.length!=map.target.length)
+        const auto keyedExtent=encryptedBacking.Extent();
+        if(!map.targetEntry || keyedExtent.start!=map.target.start || keyedExtent.length!=map.target.length)
             KPrintf("usb-system: WARNING admitted encrypted extent %lu+%lu is not the sealed-map P4; its writes stay refused\n",
-                    (unsigned long)admitted.start,(unsigned long)admitted.length);
+                    (unsigned long)keyedExtent.start,(unsigned long)keyedExtent.length);
     }
 #endif
     if(map.targetEntry)

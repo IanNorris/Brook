@@ -124,6 +124,12 @@ def boot(name, args, fixtures, manifest):
         path.write_text(text)
         run("mcopy", "-o", "-i", initrd, path, f"::{target}")
     run("mcopy", "-o", "-i", f"{disk}@@{P1[0] * SECTOR}", initrd, "::INITRD.IMG")
+    # STICK_SETS=1: the loader reports the boot volume's GPT identity (entry,
+    # extent, GUID), which the USB-system path needs to find the boot disk.
+    config = folder / "BROOK.CFG"
+    config.write_bytes(subprocess.check_output(["mtype", "-i", f"{disk}@@{P1[0] * SECTOR}", "::BROOK.CFG"])
+                       .rstrip(b"\r\n") + b"\nSTICK_SETS=1\n")
+    run("mcopy", "-o", "-i", f"{disk}@@{P1[0] * SECTOR}", config, "::BROOK.CFG")
     ntfs_bytes = (fixtures / "main.img").stat().st_size
     areas = regions(ntfs_bytes)
     before = {key: region_hash(disk, *span) for key, span in areas.items()}
