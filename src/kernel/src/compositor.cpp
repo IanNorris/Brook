@@ -1,5 +1,6 @@
 #include "session_lock.h"
 #include "platform/quirks.h"
+#include "nv_dark_capture.h"
 #include "rtc.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
@@ -577,6 +578,9 @@ static DebugFrameSnapshot g_debugFrame{};
 static uint32_t g_debugFrameNextToken;
 static uint64_t g_debugFrameDeadline;
 static uint64_t g_debugFrameOwner;
+// Set by TryCaptureNvFrameLocked: this capture composes while the display is
+// dark (nv_dark_capture.h); cleared with every new request.
+static bool g_debugFrameComposeDark;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static uint64_t g_nvCaptureNeedsCompositeUntil;
 #endif
@@ -676,7 +680,7 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     g_debugFrameWindowId=windowId;
     g_debugFrameWindowIncarnation=windowIncarnation;
     g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
-    g_debugFrameOverlay=overlay;g_debugFrameOverlayCursor=overlayCursor;g_debugFrameFlags=flags;
+    g_debugFrameOverlay=overlay;g_debugFrameOverlayCursor=overlayCursor;g_debugFrameFlags=flags;g_debugFrameComposeDark=false;
     g_debugFrame.state=DebugFrameState::Pending;
     g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
@@ -748,7 +752,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
         g_debugFrameOwner=owner;
         g_debugFrameWindowId=windowId;g_debugFrameWindowIncarnation=windowIncarnation;
         g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
-        g_debugFrameOverlay=false;g_debugFrameOverlayCursor=false;g_debugFrameFlags=flags;
+        g_debugFrameOverlay=false;g_debugFrameOverlayCursor=false;g_debugFrameFlags=flags;g_debugFrameComposeDark=false;
         g_debugFrame.state=DebugFrameState::Pending;g_debugFrameWindowFill=true;
         g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
         g_debugFrameCleanAddress=0; // overlay must clear fully next time
@@ -895,6 +899,22 @@ static bool TryCaptureNvFrameLocked(bool allowLiveFallback,bool noFramebuffer)
 {
     const bool explicitHead=(g_debugFrameFlags & BROOK_DEBUG_FRAME_FLAG_HEAD)!=0;
     const uint32_t head=explicitHead ? g_debugFrameRequestedHead : 0;
+    // A deliberately dark head (standby/idle) holds a stale retained slot:
+    // compose the frame in software instead, without waking the panel.
+    const bool pairingExact=g_debugFramePairingCapture.exact;
+    const auto dark=DarkCaptureDecision(explicitHead ? (head<NvGlassHeads ? 1u<<head : 0u) : (1u<<NvGlassHeads)-1u,
+                                        NvGlassBlankedHeadMask(),explicitHead,pairingExact);
+    g_debugFrameComposeDark=dark==DarkCapture::Compose;
+    if (dark==DarkCapture::Refuse) {
+        g_debugFrame.state=DebugFrameState::Failed;
+        return true;
+    }
+    if (dark==DarkCapture::Compose) {
+        // Declines client direct scanout so the compositor's own frame is current.
+        if (allowLiveFallback)
+            __atomic_store_n(&g_nvCaptureNeedsCompositeUntil,g_debugFrameDeadline,__ATOMIC_RELEASE);
+        return false;
+    }
     NvGlassCaptureView retained{};
     auto read=[&](uint32_t* pixels) {
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
@@ -1054,7 +1074,9 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
     g_debugFrameCleanAddress=0; // full-image copy: overlay must clear fully next time
     uint64_t glassEpoch=0;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-    if (g_nvGlassPrimaryPresented &&
+    if (g_debugFrameComposeDark && !gpuFrame) sourceKind=BROOK_DEBUG_FRAME_SOURCE_COMPOSED_DARK;
+    // The Glass front is not updated while the display is dark; use the composed frame.
+    if (g_nvGlassPrimaryPresented && !g_debugFrameComposeDark &&
         (!NvGlassReadFront(protectedScene?nullptr:destination,width,height,&glassEpoch) ||
          (protectedScene && glassEpoch))) {
         // Glass does not yet publish protected-scene provenance.

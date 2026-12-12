@@ -5,6 +5,7 @@
 #include <mutex>
 #include <chrono>
 #include <atomic>
+#include <initializer_list>
 #define BROOK_TEST_LIVE_CAPTURE 1
 #include "../../kernel/src/compositor.cpp"
 #include "../../kernel/src/desktop_frame_scenes.h"
@@ -44,6 +45,7 @@ void CheckOverlayAt(uint64_t now, int32_t mx, int32_t my) {
 }
 }
 namespace brook {
+namespace platform { bool QuirkActive(Quirk) { return false; } }
 AgentStatusView agentStatus;
 AgentStatusView AgentStatusSnapshot() { return agentStatus; }
 bool WmAgentStatusRect(const AgentStatusView& view, uint32_t, uint32_t,

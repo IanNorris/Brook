@@ -328,10 +328,11 @@ inline uint32_t FormatQuirks(const QuirkEntry* table, const QuirkState* states, 
     return t.size;
 }
 
-#if !defined(BROOK_HOST_TEST)
 // Kernel state (quirks.cpp). QuirkActive is a lock-free read, valid after
-// QuirksApply(); before it every quirk reads inactive.
+// QuirksApply(); before it every quirk reads inactive. Host tests that
+// compile kernel callers define their own.
 bool QuirkActive(Quirk q);
+#if !defined(BROOK_HOST_TEST)
 const QuirkState& QuirkStateOf(Quirk q);
 bool QuirksApplied();
 #endif

@@ -58,7 +58,10 @@ struct BrookDebugFrameRequest {
 };
 enum { BROOK_DEBUG_FRAME_SOURCE_FLIP=4, BROOK_DEBUG_FRAME_SOURCE_ZERO_COPY=5,
        BROOK_DEBUG_FRAME_SOURCE_DIRECT_CLIENT=6, BROOK_DEBUG_FRAME_SOURCE_WINDOW_BUFFER=7,
-       BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED=8 };
+       BROOK_DEBUG_FRAME_SOURCE_NV_RETAINED=8,
+       /* Composed in software while the display was dark (standby/idle);
+        * not the visible scanout (kernel nv_dark_capture.h). */
+       BROOK_DEBUG_FRAME_SOURCE_COMPOSED_DARK=9 };
 /* What primary plane A was fetching when the pixels were copied. UNREAD:
  * no plane readback on this build/device (the GOP or VM framebuffer is the
  * display). UNKNOWN: an unrecognised surface; the GOP was copied instead. */
