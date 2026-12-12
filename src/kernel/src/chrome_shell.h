@@ -95,13 +95,20 @@ inline bool ChromeTaskbarBackgroundContains(const ChromeTaskbarLayout& layout, i
     return true;
 }
 
-inline bool ChromeTaskbarOpensTaskManager(const ChromeTaskbarLayout& layout, int x, int y,
-                                           bool pressed, int button, bool popupModal)
+// A secondary press on empty taskbar space opens the taskbar's own menu
+// (ChromeTaskbarMenuRows), the same menu the stats chips open.
+inline bool ChromeTaskbarOpensBlankMenu(const ChromeTaskbarLayout& layout, int x, int y,
+                                        bool pressed, int button, bool popupModal)
 {
     return pressed && button == 1 && !popupModal && ChromeTaskbarBackgroundContains(layout, x, y);
 }
 
 inline constexpr ChromeTrayMenuRow ChromeTaskManagerMenuRow{1, "Task Manager", true, false, false};
+// The taskbar's own menu, top to bottom. Row ids are unique; append later
+// entries here (the menu sizes itself from the count).
+enum class ChromeTaskbarMenuAction : int32_t { TaskManager = 1 };
+inline constexpr ChromeTrayMenuRow ChromeTaskbarMenuRows[] = {ChromeTaskManagerMenuRow};
+inline constexpr uint32_t ChromeTaskbarMenuRowCount = sizeof(ChromeTaskbarMenuRows) / sizeof(ChromeTaskbarMenuRows[0]);
 
 // ids: the taskbar entries in order (WM window indices, or -10 - launch
 // slot); focused selects the page. agent: the agent indicator is shown.

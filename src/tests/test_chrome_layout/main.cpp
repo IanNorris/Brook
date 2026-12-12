@@ -106,15 +106,15 @@ static void TaskbarBackground()
     layout.notifications = {1064, 760, 40, 40};
     int launches = 0;
     for (bool pressed : {true, false})
-        if (ChromeTaskbarOpensTaskManager(layout, 350, 782, pressed, 1, false)) ++launches;
+        if (ChromeTaskbarOpensBlankMenu(layout, 350, 782, pressed, 1, false)) ++launches;
     CHECK(launches == 1);
-    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 782, true, 1, true));
-    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 782, true, 0, false));
-    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 782, true, 2, false));
-    CHECK(!ChromeTaskbarOpensTaskManager(layout, 350, 750, true, 1, false));
-    CHECK(!ChromeTaskbarOpensTaskManager(layout, 1280, 782, true, 1, false));
+    CHECK(!ChromeTaskbarOpensBlankMenu(layout, 350, 782, true, 1, true));
+    CHECK(!ChromeTaskbarOpensBlankMenu(layout, 350, 782, true, 0, false));
+    CHECK(!ChromeTaskbarOpensBlankMenu(layout, 350, 782, true, 2, false));
+    CHECK(!ChromeTaskbarOpensBlankMenu(layout, 350, 750, true, 1, false));
+    CHECK(!ChromeTaskbarOpensBlankMenu(layout, 1280, 782, true, 1, false));
     for (int x : {30, 130, 220, 870, 950, 1000, 1050, 1080})
-        CHECK(!ChromeTaskbarOpensTaskManager(layout, x, 782, true, 1, false));
+        CHECK(!ChromeTaskbarOpensBlankMenu(layout, x, 782, true, 1, false));
     CHECK(ChromeTaskbarButtonAt(layout, 130, 782) == 0);
     CHECK(ChromeTaskbarButtonAt(layout, 220, 782) == -1);
 }

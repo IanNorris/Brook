@@ -78,33 +78,46 @@ void TaskbarDrag()
     CHECK(!input.Press({}, page, 100, 880));
     CHECK(input.Press(a, page, 100, 880));
     CHECK(!input.Press(c, page, 120, 880));
-    CHECK(input.Release(a, page, 105, 880, 6).action == Action::Activate);
+    CHECK(input.Release(a, page, 105, 880, 6, true).action == Action::Activate);
     CHECK(!input.Held());
     CHECK(input.Press(c, page, 120, 880));
     input.Motion(page, 128, 880, 6);
-    CHECK(input.Release(c, page, 120, 880, 6).action == Action::None);
+    // A drag never turns back into a click; over the bar it commits whatever
+    // the insertion point is (its own slot here: no change).
+    CHECK(input.Release(c, page, 120, 880, 6, true).action == Action::Move);
 
     CHECK(input.Press(a, page, 100, 880));
-    const auto cross = input.Release(d, page, 180, 880, 6);
+    const auto cross = input.Release(d, page, 180, 880, 6, true);
     CHECK(cross.action == Action::Move && cross.source == a);
     CHECK(input.Press(c, page, 120, 880));
-    const auto recycledSlot = input.Release(reused, page, 120, 880, 6);
+    const auto recycledSlot = input.Release(reused, page, 120, 880, 6, true);
     CHECK(recycledSlot.action == Action::None);
     CHECK(input.Press(c, page, 120, 880));
-    CHECK(input.Release({}, page, 170, 840, 6).action == Action::None);
+    CHECK(input.Release({}, page, 170, 840, 6, false).action == Action::None); // off the bar: reverts
+    CHECK(input.Press(c, page, 120, 880));
+    CHECK(input.Release({}, page, 170, 880, 6, true).action == Action::Move);  // blank bar space: commits
+    CHECK(input.Press(c, page, 120, 880));
+    CHECK(!input.Dragging());
+    input.Motion(page, 140, 880, 6);
+    CHECK(input.Dragging() && input.Source() == c);
+    input.Cancel(); // Escape
+    CHECK(!input.Dragging() && input.Held());
+    CHECK(input.Release(c, page, 140, 880, 6, true).action == Action::None);
+    CHECK(input.Press(a, page, 100, 880));
+    CHECK(input.Release({}, page, 102, 880, 6, true).action == Action::None); // a click on no button
 
     CHECK(input.Press(b, page, 100, 880));
     auto secondHead = page;
     secondHead.output = 1;
     input.Motion(secondHead, 180, 880, 6);
-    CHECK(input.Release(a, page, 100, 880, 6).action == Action::None);
+    CHECK(input.Release(a, page, 100, 880, 6, true).action == Action::None);
     CHECK(input.Press(b, page, 100, 880));
     auto paged = page;
     paged.first = c;
-    CHECK(input.Release(a, paged, 100, 880, 6).action == Action::None);
+    CHECK(input.Release(a, paged, 100, 880, 6, true).action == Action::None);
     CHECK(input.Press(b, page, 100, 880));
     input.Cancel(); // A modal opens before release.
-    CHECK(input.Release(b, page, 100, 880, 6).action == Action::None);
+    CHECK(input.Release(b, page, 100, 880, 6, true).action == Action::None);
 
     struct Entry { TaskbarItemIdentity id; unsigned marker; };
     Entry list[]{{a, 1}, {b, 2}, {c, 3}, {d, 4}};
@@ -119,6 +132,42 @@ void TaskbarDrag()
     order.Apply(refreshed, 4);
     CHECK(refreshed[0].id == d && refreshed[1].id == b && refreshed[2].id == a && refreshed[3].id == reused);
     CHECK(refreshed[3].marker == 5 && !order.Move(refreshed, 4, c, a));
+
+    // Insertion follows the committed centres, skipping the source and
+    // identity-less launch feedback.
+    {
+        const TaskbarItemIdentity ids[]{a, b, {}, c, d};
+        const int32_t centres[]{100, 200, 300, 400, 500};
+        CHECK((TaskbarInsertionAt(ids, centres, 5, b, 50) == TaskbarInsertion{a, false}));
+        CHECK((TaskbarInsertionAt(ids, centres, 5, b, 150) == TaskbarInsertion{c, false}));
+        CHECK((TaskbarInsertionAt(ids, centres, 5, b, 250) == TaskbarInsertion{c, false}));
+        CHECK((TaskbarInsertionAt(ids, centres, 5, a, 450) == TaskbarInsertion{d, false}));
+        CHECK((TaskbarInsertionAt(ids, centres, 5, a, 900) == TaskbarInsertion{d, true}));
+        CHECK(!TaskbarInsertionAt(ids, centres, 1, a, 900).anchor); // alone on the bar
+    }
+    {
+        Entry live[]{{a, 1}, {b, 2}, {c, 3}, {d, 4}};
+        CHECK(!TaskbarPlaceEntry(live, 4, b, {c, false})); // already before c
+        CHECK(!TaskbarPlaceEntry(live, 4, b, {a, true}));  // already after a
+        CHECK(TaskbarPlaceEntry(live, 4, a, {d, true}));
+        CHECK(live[0].id == b && live[1].id == c && live[2].id == d && live[3].id == a);
+        CHECK(TaskbarPlaceEntry(live, 4, a, {b, false}));
+        CHECK(live[0].id == a && live[1].id == b && live[2].id == c && live[3].id == d);
+        CHECK(TaskbarPlaceEntry(live, 4, b, {d, false}));
+        CHECK(live[0].id == a && live[1].id == c && live[2].id == b && live[3].id == d);
+        CHECK(!TaskbarPlaceEntry(live, 4, reused, {a, false}));
+        // A preview applied over the committed order changes nothing stored.
+        TaskbarOrder<4> committed;
+        Entry shown[]{{a, 1}, {b, 2}, {c, 3}, {d, 4}};
+        CHECK(committed.Place(shown, 4, d, {a, false}));
+        Entry again[]{{a, 1}, {b, 2}, {c, 3}, {d, 4}};
+        committed.Apply(again, 4);
+        CHECK(again[0].id == d && again[1].id == a && again[3].id == c);
+        CHECK(TaskbarPlaceEntry(again, 4, c, {d, false})); // preview only
+        Entry reread[]{{a, 1}, {b, 2}, {c, 3}, {d, 4}};
+        committed.Apply(reread, 4);
+        CHECK(reread[0].id == d && reread[3].id == c);
+    }
 
     TaskbarPins pins{};
     CHECK(pins.Parse("[Taskbar]\nversion=1\npinned=browser,offline,files\n"));

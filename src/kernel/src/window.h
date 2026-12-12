@@ -674,6 +674,23 @@ void WmTaskbarPendingClick(int target);
 void WmTaskbarLaunchAnother(int32_t x, int32_t y, uint32_t screenW, uint32_t screenH);
 bool WmTaskbarGestureHeld();
 void WmTaskbarResetGesture();
+bool WmTaskbarCancelGesture();
+// Read-only debug view of the primary output's taskbar ("taskbar layout").
+struct WmTaskbarButtonInfo {
+    int32_t x, y, w, h;  // screen pixels
+    uint32_t window;     // WM id (slot + 1) of a window button, else 0
+    char pin[48];        // pinned app key, else empty
+    bool highlighted;    // the dragged button
+};
+struct WmTaskbarDebugState {
+    uint32_t count;
+    int32_t barY;
+    bool held, dragging, previewActive, menuOpen, menuTaskbar;
+    uint32_t menuRows;
+    int32_t menuRow[4];  // first row x, y, w, h (screen pixels) while the menu is open
+    WmTaskbarButtonInfo buttons[16];
+};
+void WmTaskbarDebugSnapshot(WmTaskbarDebugState& out);
 bool WmTaskbarStartGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output);
 bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output, bool released);
 bool WmLaunchBusy();

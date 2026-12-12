@@ -147,9 +147,30 @@ static TaskbarOrder<TaskbarItemLimit> g_taskbarOrder;
 static SpinLock g_taskbarOrderLock;
 static TaskbarGesture g_taskbarGesture;
 
+// The live drag preview: while a button is dragged over its bar it sits,
+// highlighted, at the insertion point under the pointer and the other
+// buttons shift to make room. Written by the input path, read by every layout and capture
+// (guarded by g_taskbarOrderLock). Changing it only marks the bar dirty.
+struct TaskbarDragPreview {
+    TaskbarItemIdentity source{};
+    TaskbarInsertion at{};
+    bool active = false;
+};
+static TaskbarDragPreview g_taskbarPreview;
+static TaskbarItemIdentity TaskbarIdentity(int target);
+
+static TaskbarDragPreview TaskbarPreviewSnapshot()
+{
+    SpinLockAcquire(&g_taskbarOrderLock);
+    const auto preview = g_taskbarPreview;
+    SpinLockRelease(&g_taskbarOrderLock);
+    return preview;
+}
+
 static unsigned TaskbarEntries(const LauncherSnapshot& catalog,
                                TaskbarEntry (&entries)[TaskbarItemLimit],
-                               const LauncherItem* (&shownPins)[TaskbarPins::Capacity])
+                               const LauncherItem* (&shownPins)[TaskbarPins::Capacity],
+                               bool preview = true)
 {
     unsigned count = 0;
     bool primary[WM_MAX_WINDOWS]{};
@@ -170,12 +191,16 @@ static unsigned TaskbarEntries(const LauncherSnapshot& catalog,
     }
     SpinLockAcquire(&g_taskbarOrderLock);
     const auto order = g_taskbarOrder;
+    const auto drag = g_taskbarPreview;
     SpinLockRelease(&g_taskbarOrderLock);
     order.Apply(entries, count);
+    if (preview && drag.active) TaskbarPlaceEntry(entries, count, drag.source, drag.at);
     return count;
 }
 
-static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
+// preview=false: the committed order, without a drag in progress. Gesture
+// hit testing and insertion use it so they never chase their own preview.
+static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH, bool preview = true)
 {
     const auto clock = RtcReadTaskbarClock();
     // Build label: the payload name (e.g. "dell-int51-20261119") when the
@@ -194,7 +219,7 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
     const LauncherItem* shownPins[TaskbarPins::Capacity]{};
     LauncherReadGuard reader;
     const auto& catalog = reader.get();
-    const unsigned count = TaskbarEntries(catalog, entries, shownPins);
+    const unsigned count = TaskbarEntries(catalog, entries, shownPins, preview);
     for (unsigned i = 0; i < count; ++i) {
         const auto& entry = entries[i];
         if (entry.focused) focused = total;
@@ -1918,6 +1943,12 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
     snapshot.taskbar = GetTaskbarLayout(screenW, screenH);
     auto& layout = snapshot.taskbar;
     bool busy = false;
+    // A dragged button is drawn highlighted (the active pill) in its preview
+    // slot; hover pills are off for the drag so only it stands out.
+    const auto drag = TaskbarPreviewSnapshot();
+    int dragged = -1;
+    for (int i = 0; drag.active && dragged < 0 && i < layout.count; ++i)
+        if (TaskbarIdentity(layout.indices[i]) == drag.source) dragged = i;
     for (int i = 0; i < layout.count; ++i) {
         const int index = layout.indices[i];
         layout.indices[i] = 0; // only the WM hit test needs these identities
@@ -1994,9 +2025,14 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
     }
     snapshot.uptimeMs = ShellCadenceTick + (busy ? (uptimeMs / 100 % 8) * 100 : 0);
     const DesktopRect bounds{0, layout.y, layout.screenW, layout.screenH - layout.y};
-    const bool hovered = bounds.contains(mouseX, mouseY);
+    const bool hovered = dragged < 0 && bounds.contains(mouseX, mouseY);
     snapshot.mouseX = hovered ? mouseX : -1;
     snapshot.mouseY = hovered ? mouseY : -1;
+    // The dragged button carries the only active pill; the focused window's
+    // pill and wide indicator return when the drag ends.
+    if (dragged >= 0) {
+        for (int i = 0; i < layout.count; ++i) snapshot.entries[i].active = i == dragged;
+    }
     WmCaptureShellIcon(snapshot.icons[ChromeShellModel::AppsIcon], icons.get().appsIcon);
     const bool comp = layout.metrics[4].w != 0, app = layout.metrics[5].w != 0;
     const auto source = WmTelemetryModel(app, layout.metrics[6].w != 0, false);
@@ -2208,25 +2244,120 @@ static bool TaskbarGestureBlocked()
 }
 
 bool WmTaskbarGestureHeld() { return g_taskbarGesture.Held(); }
-void WmTaskbarResetGesture() { g_taskbarGesture = {}; }
+
+// Publish the preview. Only a change of slot marks the bar dirty, so pointer
+// motion within one slot costs no relayout or repaint.
+static void TaskbarSetPreview(const TaskbarDragPreview& next)
+{
+    SpinLockAcquire(&g_taskbarOrderLock);
+    const auto previous = g_taskbarPreview;
+    g_taskbarPreview = next;
+    SpinLockRelease(&g_taskbarOrderLock);
+    const bool slot = previous.active != next.active || !(previous.at == next.at) || !(previous.source == next.source);
+    if (!slot) return;
+    if (next.active) {
+        const auto& a = next.at.anchor;
+        if (a.kind == TaskbarItemIdentity::Kind::Pin)
+            SerialPrintf("WM: taskbar drag preview %s pin=%s\n", next.at.after ? "after" : "before", a.pin);
+        else SerialPrintf("WM: taskbar drag preview %s window=%llu\n", next.at.after ? "after" : "before",
+                          (unsigned long long)a.window);
+    } else if (previous.active) SerialPuts("WM: taskbar drag preview off\n");
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+void WmTaskbarResetGesture()
+{
+    g_taskbarGesture = {};
+    TaskbarSetPreview({});
+}
+
+// Escape while a taskbar button is held: the drag is cancelled (the release
+// then does nothing) and the preview reverts at once.
+bool WmTaskbarCancelGesture()
+{
+    if (!g_taskbarGesture.Held()) return false;
+    const bool dragging = g_taskbarGesture.Dragging();
+    g_taskbarGesture.Cancel();
+    TaskbarSetPreview({});
+    if (dragging) SerialPuts("WM: taskbar drag cancelled (Escape)\n");
+    return true;
+}
 
 bool WmTaskbarStartGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint32_t output)
 {
     if (TaskbarGestureBlocked()) return false;
     VfbGuard guard;
-    const auto layout = GetTaskbarLayout(sw, sh);
+    const auto layout = GetTaskbarLayout(sw, sh, false);
     const int button = ChromeTaskbarButtonAt(layout, x, y);
-    return button >= 0 && g_taskbarGesture.Press(TaskbarIdentity(layout.indices[button]),
-                                               TaskbarGesturePage(layout, output), x, y);
+    if (button < 0 || !g_taskbarGesture.Press(TaskbarIdentity(layout.indices[button]),
+                                              TaskbarGesturePage(layout, output), x, y)) return false;
+    TaskbarDragPreview preview{};
+    preview.source = g_taskbarGesture.Source();
+    TaskbarSetPreview(preview);
+    return true;
 }
 
-static void TaskbarMoveItem(const LauncherSnapshot& catalog, TaskbarItemIdentity source, TaskbarItemIdentity target)
+static uint32_t TaskbarContextMenuRowCount();
+static DesktopRect TaskbarContextMenuRect(uint32_t sw, uint32_t sh);
+
+void WmTaskbarDebugSnapshot(WmTaskbarDebugState& out)
+{
+    out = {};
+    OutputRect output{};
+    if (!g_wmActive || !CompositorGetOutputRect(0, &output)) return;
+    const auto drag = TaskbarPreviewSnapshot();
+    VfbGuard guard;
+    const auto layout = GetTaskbarLayout(output.w, output.h);
+    out.barY = output.y + layout.y;
+    out.held = g_taskbarGesture.Held();
+    out.dragging = g_taskbarGesture.Dragging();
+    out.previewActive = drag.active;
+    out.menuOpen = g_taskbarContextMenu.open;
+    out.menuTaskbar = g_taskbarContextMenu.open && g_taskbarContextMenu.taskManager;
+    if (out.menuOpen) {
+        // The menu is placed on the shell output; report it on the primary only.
+        out.menuRows = TaskbarContextMenuRowCount();
+        const auto row = ChromeTrayMenuRowRect(WmChromeStyle(), TaskbarContextMenuRect(output.w, output.h), 0);
+        out.menuRow[0] = output.x + row.x; out.menuRow[1] = output.y + row.y;
+        out.menuRow[2] = row.w; out.menuRow[3] = row.h;
+    }
+    for (int i = 0; i < layout.count && out.count < sizeof(out.buttons) / sizeof(out.buttons[0]); ++i) {
+        auto& row = out.buttons[out.count++];
+        const auto& r = layout.buttons[i];
+        row.x = output.x + r.x; row.y = output.y + r.y; row.w = r.w; row.h = r.h;
+        const auto id = TaskbarIdentity(layout.indices[i]);
+        if (id.kind == TaskbarItemIdentity::Kind::Pin) WmStrCopy(row.pin, id.pin, sizeof(row.pin));
+        if (id.kind == TaskbarItemIdentity::Kind::Window) row.window = uint32_t(layout.indices[i]) + 1;
+        row.highlighted = drag.active && id == drag.source;
+    }
+}
+
+static bool TaskbarOverBar(const TaskbarLayout& layout, int32_t x, int32_t y)
+{
+    return x >= 0 && x < layout.screenW && y >= layout.y && y < layout.screenH;
+}
+
+// The insertion point under x on the committed (unpreviewed) layout.
+static TaskbarInsertion TaskbarInsertionFor(const TaskbarLayout& layout, TaskbarItemIdentity source, int32_t x)
+{
+    TaskbarItemIdentity ids[ChromeTaskbarButtonLimit];
+    int32_t centres[ChromeTaskbarButtonLimit];
+    const unsigned count = unsigned(layout.count);
+    for (unsigned i = 0; i < count; ++i) {
+        ids[i] = TaskbarIdentity(layout.indices[i]);
+        centres[i] = layout.buttons[i].x + layout.buttons[i].w / 2;
+    }
+    return TaskbarInsertionAt(ids, centres, count, source, x);
+}
+
+static void TaskbarPlaceItem(const LauncherSnapshot& catalog, TaskbarItemIdentity source, TaskbarInsertion at)
 {
     TaskbarEntry entries[TaskbarItemLimit];
     const LauncherItem* shownPins[TaskbarPins::Capacity]{};
-    const unsigned count = TaskbarEntries(catalog, entries, shownPins);
+    const unsigned count = TaskbarEntries(catalog, entries, shownPins, false);
     SpinLockAcquire(&g_taskbarOrderLock);
-    const bool moved = g_taskbarOrder.Move(entries, count, source, target);
+    const bool moved = g_taskbarOrder.Place(entries, count, source, at);
     SpinLockRelease(&g_taskbarOrderLock);
     if (!moved) return;
     const char* pins[TaskbarPins::Capacity];
@@ -2234,6 +2365,7 @@ static void TaskbarMoveItem(const LauncherSnapshot& catalog, TaskbarItemIdentity
     for (unsigned i = 0; i < count; ++i)
         if (entries[i].id.kind == TaskbarItemIdentity::Kind::Pin) pins[pinCount++] = entries[i].id.pin;
     if (g_launcherModel.DesktopPins().ReorderVisible(pins, pinCount)) TaskbarNotePins();
+    SerialPrintf("WM: taskbar order committed count=%u\n", count);
     CompositorMarkDirty();
     CompositorWake();
 }
@@ -2248,17 +2380,33 @@ bool WmTaskbarUpdateGesture(int32_t x, int32_t y, uint32_t sw, uint32_t sh, uint
     {
         LauncherReadGuard reader;
         VfbGuard guard;
-        const auto layout = GetTaskbarLayout(sw, sh);
+        const auto layout = GetTaskbarLayout(sw, sh, false);
         const auto page = TaskbarGesturePage(layout, output);
+        const bool overBar = TaskbarOverBar(layout, x, y);
         if (!released) {
             g_taskbarGesture.Motion(page, x, y, WmMetric(6));
+            auto preview = TaskbarPreviewSnapshot();
+            preview.at = {};
+            preview.active = false;
+            // Off the bar the order shows as it would be after a release
+            // there: unchanged.
+            if (g_taskbarGesture.Dragging() && overBar) {
+                preview.at = TaskbarInsertionFor(layout, g_taskbarGesture.Source(), x);
+                preview.active = bool(preview.at.anchor);
+            }
+            TaskbarSetPreview(preview);
             return true;
         }
         const int button = ChromeTaskbarButtonAt(layout, x, y);
         const int target = button >= 0 ? layout.indices[button] : -1;
         const auto id = TaskbarIdentity(target);
-        const auto result = g_taskbarGesture.Release(id, page, x, y, WmMetric(6));
-        if (result.action == TaskbarGesture::Action::Move) TaskbarMoveItem(reader.get(), result.source, id);
+        const auto source = g_taskbarGesture.Source();
+        const auto result = g_taskbarGesture.Release(id, page, x, y, WmMetric(6), overBar);
+        TaskbarSetPreview({});
+        if (result.action == TaskbarGesture::Action::None && !(id == source))
+            SerialPrintf("WM: taskbar drag released without move over_bar=%u\n", overBar ? 1u : 0u);
+        if (result.action == TaskbarGesture::Action::Move)
+            TaskbarPlaceItem(reader.get(), result.source, TaskbarInsertionFor(layout, result.source, x));
         if (result.action == TaskbarGesture::Action::Activate) {
             if (id.kind == TaskbarItemIdentity::Kind::Pin) {
                 pinToActivate = target;
@@ -2313,10 +2461,17 @@ bool WmTaskbarStatsContains(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
     return !WmTaskbarHidden() && ChromeTaskbarStatsContains(GetTaskbarLayout(sw, sh), x, y);
 }
 
+// An app button's menu has one row (pin or unpin); the taskbar's own menu
+// (blank space, stats) has ChromeTaskbarMenuRows.
+static uint32_t TaskbarContextMenuRowCount()
+{
+    return g_taskbarContextMenu.taskManager ? ChromeTaskbarMenuRowCount : 1;
+}
+
 static DesktopRect TaskbarContextMenuRect(uint32_t sw, uint32_t sh)
 {
-    return ChromeWindowMenuRect(WmChromeStyle(), g_taskbarContextMenu.x, g_taskbarContextMenu.y, 1,
-                                int(sw), int(WmDesktopHeight(sh)));
+    return ChromeWindowMenuRect(WmChromeStyle(), g_taskbarContextMenu.x, g_taskbarContextMenu.y,
+                                TaskbarContextMenuRowCount(), int(sw), int(WmDesktopHeight(sh)));
 }
 
 static bool TaskbarContextMenuValid(const LauncherSnapshot& catalog)
@@ -2344,10 +2499,14 @@ static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32
             if (!pressed) return true;
             auto& menu = g_taskbarContextMenu;
             const auto rect = TaskbarContextMenuRect(sw, sh);
-            if (!button && ChromeTrayMenuRowRect(WmChromeStyle(), rect, 0).contains(x, y)) {
-                if (menu.taskManager) openTaskManager = true;
-                else if (g_launcherModel.DesktopPins().Toggle(menu.key)) TaskbarNotePins();
-            }
+            int row = -1;
+            for (uint32_t i = 0; !button && row < 0 && i < TaskbarContextMenuRowCount(); ++i)
+                if (ChromeTrayMenuRowRect(WmChromeStyle(), rect, i).contains(x, y)) row = int(i);
+            if (row >= 0 && menu.taskManager) {
+                const auto& chosen = ChromeTaskbarMenuRows[row];
+                if (chosen.enabled && chosen.id == int32_t(ChromeTaskbarMenuAction::TaskManager)) openTaskManager = true;
+            } else if (row == 0 && g_launcherModel.DesktopPins().Toggle(menu.key)) TaskbarNotePins();
+            if (row >= 0) SerialPrintf("WM: taskbar menu row=%d %s\n", row, menu.taskManager ? "taskbar" : "app");
             TaskbarContextMenuCloseLocked();
         }
         if (openTaskManager) WmOpenTaskManager();
@@ -2356,11 +2515,10 @@ static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32
     if (!pressed || button != 1 || WmWindowMenuOpen() || WmLauncherVisible() || WmTaskbarHidden() ||
         WmRestartPromptModal() || y < int32_t(WmTaskbarTop(sh))) return false;
     const auto layout = GetTaskbarLayout(sw, sh);
-    if (ChromeTaskbarOpensTaskManager(layout, x, y, pressed, button, WmTaskbarPopupDismissible())) {
-        WmOpenTaskManager();
-        return true;
-    }
-    const bool taskManager = ChromeTaskbarStatsContains(layout, x, y);
+    // Empty bar space and the stats chips open the taskbar's own menu.
+    const bool blank = ChromeTaskbarOpensBlankMenu(layout, x, y, pressed, button, WmTaskbarPopupDismissible());
+    const bool taskManager = blank || ChromeTaskbarStatsContains(layout, x, y);
+    if (blank) SerialPrintf("WM: taskbar menu open blank x=%d y=%d\n", x, y);
     {
         LauncherReadGuard reader;
         VfbGuard guard;
@@ -2689,9 +2847,13 @@ static void WmCaptureAppTray(const WmShellSurface& surface, uint32_t sw, uint32_
             LauncherReadGuard reader;
             VfbGuard guard;
             if (!TaskbarContextMenuValid(reader.get())) { model.kind = ChromeShellKind::None; return; }
+            if (g_taskbarContextMenu.taskManager) {
+                model.tray.menuCount = ChromeTaskbarMenuRowCount;
+                for (uint32_t i = 0; i < ChromeTaskbarMenuRowCount; ++i) model.tray.menu[i] = ChromeTaskbarMenuRows[i];
+                return;
+            }
             model.tray.menuCount = 1;
             auto& row = model.tray.menu[0];
-            if (g_taskbarContextMenu.taskManager) { row = ChromeTaskManagerMenuRow; return; }
             row.id = 1;
             row.enabled = g_taskbarContextMenu.pinned || g_launcherModel.DesktopPins().Count() < TaskbarPins::Capacity;
             WmStrCopy(row.label, g_taskbarContextMenu.pinned ? "Unpin from taskbar" : "Pin to taskbar", sizeof(row.label));

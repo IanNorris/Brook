@@ -5919,6 +5919,43 @@ static void DebugAudioDiagnostics()
     DebugChannelSend("]}\n");
 }
 
+static void DebugTaskbarLayout()
+{
+    WmTaskbarDebugState state;
+    WmTaskbarDebugSnapshot(state);
+    BridgeReply r;
+    r.text("{"); r.field("count", state.count);
+    r.text(",\"bar_y\":"); r.number(uint64_t(state.barY < 0 ? 0 : state.barY));
+    r.text(state.held ? ",\"held\":true" : ",\"held\":false");
+    r.text(state.dragging ? ",\"dragging\":true" : ",\"dragging\":false");
+    r.text(state.previewActive ? ",\"preview\":true" : ",\"preview\":false");
+    r.text(state.menuOpen ? ",\"menu\":" : ",\"menu\":null");
+    if (state.menuOpen) {
+        r.quoted(state.menuTaskbar ? "taskbar" : "app");
+        r.text(","); r.field("menu_rows", state.menuRows);
+        r.text(",\"menu_row0\":[");
+        for (int i = 0; i < 4; ++i) {
+            if (i) r.text(",");
+            r.number(uint64_t(state.menuRow[i] < 0 ? 0 : state.menuRow[i]));
+        }
+        r.text("]");
+    }
+    r.text(",\"buttons\":[");
+    for (uint32_t i = 0; i < state.count; ++i) {
+        const auto& b = state.buttons[i];
+        if (i) r.text(",");
+        r.text("{\"x\":"); r.number(uint64_t(b.x < 0 ? 0 : b.x));
+        r.text(",\"y\":"); r.number(uint64_t(b.y < 0 ? 0 : b.y));
+        r.text(","); r.field("w", uint64_t(b.w < 0 ? 0 : b.w));
+        r.text(","); r.field("h", uint64_t(b.h < 0 ? 0 : b.h));
+        r.text(","); r.field("window", b.window);
+        r.text(",\"pin\":"); r.quoted(b.pin);
+        r.text(b.highlighted ? ",\"highlighted\":true}" : ",\"highlighted\":false}");
+    }
+    r.text("]}\n");
+    r.send();
+}
+
 static void DebugLauncherStatus()
 {
     LauncherPersistenceStatus state;
@@ -9151,6 +9188,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.text("}\n");r.send();
     }
     else if (NetStrEq(cmd, "launcher status")) { DebugLauncherStatus(); }
+    else if (NetStrEq(cmd, "taskbar layout")) { DebugTaskbarLayout(); }
     else if (NetStrEq(cmd, "mem breakdown")) { DebugMemoryBreakdown(); }
     else if (NetStrEq(cmd, "mem census")) { DebugMemoryCensus(); }
     else if (NetStrEq(cmd, "mem pids")) {

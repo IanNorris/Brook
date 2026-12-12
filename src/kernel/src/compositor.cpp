@@ -3983,6 +3983,8 @@ static void CompositorInputWM()
 #endif
         if (!localSeat && AgentStatusBlocksRemoteInput() &&
             ev.type != InputEventType::KeyRelease && ev.type != InputEventType::MouseButtonUp) continue;
+        // Escape while a taskbar button is held cancels its drag.
+        if (ev.type == InputEventType::KeyPress && ev.scanCode == 1 && WmTaskbarCancelGesture()) continue;
         // An admitted drag follows global hit testing, independent of the
         // ordinary per-window queues. Shell surfaces are never drop targets.
         const bool dragPrimary=ev.scanCode==0 &&
