@@ -16,6 +16,7 @@
 #include "desktop_pointer_route.h"
 #include "global_shortcuts.h"
 #include "compositor.h"
+#include "kernel_constinit.h"
 #include "rtx_pairing_capture_fence.h"
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 #include "nv_disp_live.h"

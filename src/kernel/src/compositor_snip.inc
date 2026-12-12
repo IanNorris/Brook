@@ -70,7 +70,7 @@ struct SnipRuntime {
     DesktopRect toastPanel{};  // in primary-view coordinates, as last placed
     ChromeSnipToastLayout toastLayout{};
 };
-SnipRuntime g_snip;
+BROOK_CONSTINIT SnipRuntime g_snip{};
 bool g_snipQuiet = false; // requests from the test file get no channel reply
 bool g_snipScreen = false; // Open or Outro, read by renderer present paths on other threads
 

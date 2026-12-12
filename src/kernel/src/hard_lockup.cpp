@@ -1,5 +1,6 @@
 #include "hard_lockup.h"
 #include "hard_lockup_model.h"
+#include "kernel_constinit.h"
 #include "apic.h"
 #include "boot_features.h"
 #include "kprintf.h"
@@ -64,7 +65,7 @@ struct alignas(64) State {
     Heartbeat heartbeat;
     HardLockupSnapshot record;
 };
-State g_watchdog[MAX_CPUS];
+BROOK_CONSTINIT State g_watchdog[MAX_CPUS]{};
 bool g_admissionFailed, g_allArmed;
 #if defined(BROOK_REGISTER_TEST_HOOKS)
 bool g_testPending;
