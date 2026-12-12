@@ -39,6 +39,8 @@ struct CryptVolFormatResult {
 CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* uuid, bool overwrite);
 bool CryptVolEnabled();
 void CryptVolWipeKeys();
+// /proc/brook_cryptvol: per-volume adapter counters (io-perf, 12 Dec).
+uint32_t CryptVolStatsText(char* out, uint32_t capacity);
 #endif
 
 } // namespace brook

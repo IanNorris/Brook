@@ -37,6 +37,10 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "module.h"
 #include "virtio_blk.h"
 #include "storage_io_stats.h"
+#include "usb_system.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "cryptvol.h"
+#endif
 #include "ext2_vfs.h"
 #include "fs/compressed_vfs.h"
 #include "string.h"
@@ -2317,6 +2321,38 @@ static Vnode* GenExt2writeback() {
     *p=0;return MakeProcVnode(buf,static_cast<uint32_t>(p-buf));
 }
 
+// /proc/brook_usb_storage — the USB system disk's SCSI command counters
+// (io-perf, 12 Dec). Diff two reads around a workload: data bytes per command
+// shows the request size reaching the transport, and the phase totals the
+// per-command latency (cbw = command, data, csw = status).
+static Vnode* GenUsbStorage() {
+    auto* buf=static_cast<char*>(kmalloc(2048));if(!buf)return nullptr;
+    char* p=buf;
+    UsbStorageTiming t{};
+    const auto io=StorageIoRead(StorageIoSource::Usb);
+    p=AppendStr(p,"readOps writeOps flushOps readBytes writeBytes\n");
+    const uint64_t totals[]={io.readOps,io.writeOps,io.flushOps,io.readBytes,io.writeBytes};
+    for(unsigned i=0;i<5;++i){if(i)*p++=' ';p=AppendU64(p,totals[i]);}
+    *p++='\n';
+    if(UsbSystemTiming(&t)) {
+        p=AppendStr(p,"commands errors dataBytes avgBytesPerCommand cbwNs dataNs cswNs cbwMaxNs dataMaxNs cswMaxNs directBytes\n");
+        const uint64_t values[]={t.commands,t.errors,t.dataBytes,t.commands?t.dataBytes/t.commands:0,
+            t.command.totalNs,t.data.totalNs,t.status.totalNs,t.command.maxNs,t.data.maxNs,t.status.maxNs,t.directBytes};
+        for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i){if(i)*p++=' ';p=AppendU64(p,values[i]);}
+        *p++='\n';
+    } else p=AppendStr(p,"usb-system timing unavailable\n");
+    *p=0;return MakeProcVnode(buf,static_cast<uint32_t>(p-buf));
+}
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+static Vnode* GenCryptvol() {
+    constexpr uint32_t size=2048;
+    auto* buf=static_cast<char*>(kmalloc(size));if(!buf)return nullptr;
+    const uint32_t used=CryptVolStatsText(buf,size);
+    return MakeProcVnode(buf,used);
+}
+#endif
+
 struct ProcGlobalEntry {
     const char* name;
     Vnode* (*gen)();
@@ -2374,6 +2410,10 @@ static ProcGlobalEntry g_globalEntries[] = {
     { "ext2probe", GenExt2probe },
     { "ext2writeback", GenExt2writeback },
     { "filesystems", GenFilesystems },
+    { "brook_usb_storage", GenUsbStorage },
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    { "brook_cryptvol", GenCryptvol },
+#endif
 };
 static constexpr uint32_t NUM_GLOBAL = sizeof(g_globalEntries) / sizeof(g_globalEntries[0]);
 

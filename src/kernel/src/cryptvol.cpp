@@ -1010,6 +1010,45 @@ int CryptVolCommand(int argc, const char* const* argv) {
     return -1;
 }
 
+uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
+    if (!out || !capacity) return 0;
+    uint32_t used = 0;
+    auto put = [&](const char* text) {
+        while (*text && used + 1 < capacity) out[used++] = *text++;
+    };
+    auto num = [&](uint64_t value) {
+        char digits[24];
+        int n = 0;
+        do { digits[n++] = char('0' + value % 10); value /= 10; } while (value);
+        while (n && used + 1 < capacity) out[used++] = digits[--n];
+    };
+    put("batch ");
+    put(g_batchFlag ? "on" : "off");
+    put(" stream-io ");
+    put(g_streamFlag ? "on" : "off");
+    put("\nvol dev reads writes readBytes writeBytes lowerReads lowerReadUnits lowerWrites lowerWriteUnits "
+        "rmwUnits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB\n");
+    for (unsigned n = 0; n < g_volumeCount; ++n) {
+        const auto& v = g_volumes[n];
+        if (!v.unlocked) continue;
+        const auto s = v.stats; // racy snapshot of plain counters is fine here
+        num(n);
+        put(" ");
+        put(v.crypt.name);
+        const uint64_t values[] = {s.reads, s.writes, s.readBytes, s.writeBytes, s.lowerReads, s.lowerReadUnits,
+                                   s.lowerWrites, s.lowerWriteUnits, s.rmwUnits, s.errors, v.bounceUnits,
+                                   s.lowerReads ? s.lowerReadUnits * 4 / s.lowerReads : 0,
+                                   s.lowerWrites ? s.lowerWriteUnits * 4 / s.lowerWrites : 0};
+        for (auto value : values) {
+            put(" ");
+            num(value);
+        }
+        put("\n");
+    }
+    out[used] = 0;
+    return used;
+}
+
 void CryptVolWipeKeys() {
     KernelBootVolumeKey().Discard();
     for (unsigned n = 0; n < g_volumeCount; ++n) {
