@@ -1235,7 +1235,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #if !defined(BROOK_SSD_GUARD_CHECK)
     const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
-    if(usbSystemReady)brook::BrkvolRunQemuScript();
+    brook::BrkvolRunQemuScript();
 #endif
     if(!usbSystemRequested)(void)brook::LiveStoreBoot(&nextPdrv);
 #else

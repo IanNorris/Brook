@@ -666,6 +666,30 @@ void RepairWorker(void*) {
 }
 }
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+namespace {
+bool brkvolNoMount;
+// 12 Dec: the loader's BVK1 key names one partition. Admit exactly that
+// extent (BOT or UAS; its own window and lease, never P2's), then unlock and
+// mount it. Any refusal leaves the volume locked and the key wiped by
+// UsbSystemBoot's guard when it returns.
+void MountKeyedVolume(uint8_t* nextDrive) {
+    BootVolumeKeyIdentity keyed{};
+    if (IsUncertain() || !KernelBootVolumeKey().PendingIdentity(keyed)) return;
+    UsbEncryptedTarget keyedTarget{};
+    keyedTarget.partitionNumber = keyed.partitionNumber;
+    keyedTarget.firstLba = keyed.firstLba;
+    keyedTarget.sectors = keyed.sectors;
+    memcpy(keyedTarget.diskGuid, keyed.diskGuid, 16);
+    memcpy(keyedTarget.partitionGuid, keyed.partitionGuid, 16);
+    const auto keyedAdmission = UsbSystemAdmitBrkvolTarget(keyedTarget);
+    if (keyedAdmission.view) CryptVolMountUsbBacking(keyedAdmission.view, keyed, nextDrive);
+    else KPrintf("usb-system: encrypted volume not admitted: %s (%s, %d)\n", keyedAdmission.stage,
+                 UsbEncryptedTargetCheckName(keyedAdmission.check), keyedAdmission.error);
+}
+}
+#endif
+
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
 #if defined(BROOK_VOLUME_ENCRYPTION)
     UsbEncryptedBootKeyGuard clearBootKey{KernelBootVolumeKey()};
@@ -694,6 +718,12 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
         VfsRelease(nm);boot.stage="not-mounted-by-request";boot.error=0;
         SerialPrintf("USB_SYSTEM_MAINTENANCE stage=not-mounted-by-request error=0\n");
         KPrintf("usb-system: /nix not mounted by request (/etc/usb-system-no-mount); desktop stopped, boot updates allowed\n");
+#if defined(BROOK_VOLUME_ENCRYPTION)
+        // BROOK_SYSTEM stays unopened: the encrypted volume (its own window
+        // and lease) is the only writable extent on this disk for the boot.
+        brkvolNoMount=true;
+        MountKeyedVolume(nextDrive);
+#endif
         return false;
     }
     uint8_t sb[1024];
@@ -753,23 +783,7 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
     }
     const bool activated = Activate(drive);
 #if defined(BROOK_VOLUME_ENCRYPTION)
-    // 12 Dec: the loader's BVK1 key names one partition. Admit exactly that
-    // extent (BOT or UAS; its own window and lease, never P2's), then unlock
-    // and mount it. Any refusal leaves the volume locked and the key wiped by
-    // clearBootKey when this function returns.
-    BootVolumeKeyIdentity keyed{};
-    if (activated && !needsCheck && !IsUncertain() && KernelBootVolumeKey().PendingIdentity(keyed)) {
-        UsbEncryptedTarget keyedTarget{};
-        keyedTarget.partitionNumber = keyed.partitionNumber;
-        keyedTarget.firstLba = keyed.firstLba;
-        keyedTarget.sectors = keyed.sectors;
-        memcpy(keyedTarget.diskGuid, keyed.diskGuid, 16);
-        memcpy(keyedTarget.partitionGuid, keyed.partitionGuid, 16);
-        const auto keyedAdmission = UsbSystemAdmitBrkvolTarget(keyedTarget);
-        if (keyedAdmission.view) CryptVolMountUsbBacking(keyedAdmission.view, keyed, nextDrive);
-        else KPrintf("usb-system: encrypted volume not admitted: %s (%s, %d)\n", keyedAdmission.stage,
-                     UsbEncryptedTargetCheckName(keyedAdmission.check), keyedAdmission.error);
-    }
+    if (activated && !needsCheck) MountKeyedVolume(nextDrive);
 #endif
     return activated;
 }
@@ -810,7 +824,9 @@ UsbBrkvolAdmission UsbSystemAdmitBrkvolTarget(const UsbEncryptedTarget& target) 
     if(!__atomic_exchange_n(&brkvolAdmissionLockReady,true,__ATOMIC_ACQ_REL))KMutexInit(&brkvolAdmissionLock);
     KMutexLock(&brkvolAdmissionLock);
     auto finish=[&](const char* stage,int error){out.stage=stage;out.error=error;KMutexUnlock(&brkvolAdmissionLock);return out;};
-    if(!disk || !ready || IsUncertain())return finish("system-not-ready",-19);
+    // A managed /nix boot (ready) or a no-mount boot that left BROOK_SYSTEM
+    // unopened (/etc/usb-system-no-mount): both have the checked boot GPT.
+    if(!disk || !(ready || brkvolNoMount) || IsUncertain())return finish("system-not-ready",-19);
     if(auto* view=encryptedBacking.View()) {
         const auto extent=encryptedBacking.Extent();
         if(extent.start!=target.firstLba*512 || extent.length!=target.sectors*512)return finish("other-target-admitted",-16);

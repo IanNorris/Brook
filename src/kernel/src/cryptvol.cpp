@@ -296,11 +296,13 @@ int CommitHeader(Volume& v) {
 #endif
 
 // ---- Discard (TRIM) before mount ----
-// Marker /nix/var/brkvol-trim uses the /etc/usb-system-trim grammar: empty
-// = dry run; "run [minMiB [maxMiB]]". The filesystem is not mounted yet, so
-// the clean on-disk bitmaps are authoritative (Ext2TrimScanClean).
+// Marker /etc/brkvol-trim (signed INITRD) or /nix/var/brkvol-trim uses the
+// /etc/usb-system-trim grammar: empty = dry run; "run [minMiB [maxMiB]]".
+// The filesystem is not mounted yet, so the clean on-disk bitmaps are
+// authoritative (Ext2TrimScanClean).
 void TrimBeforeMount(Volume& v, unsigned index) {
-    auto* marker = VfsOpen("/nix/var/brkvol-trim", VFS_O_STREAM);
+    auto* marker = VfsOpen("/etc/brkvol-trim", VFS_O_STREAM);
+    if (!marker) marker = VfsOpen("/nix/var/brkvol-trim", VFS_O_STREAM);
     if (!marker) return;
     VnodeStat stat{};
     char mode[32]{};

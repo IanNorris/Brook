@@ -24,6 +24,9 @@
 #include "usb_encrypted_backing.h"
 #include "usb_system.h"
 #include "vfs.h"
+#if defined(BROOK_BRKVOL_QEMU_SCRIPT)
+#include "tpm.h"
+#endif
 extern "C" {
 #include "../../shared/crypt/crypt_prims.h"
 }
@@ -258,7 +261,8 @@ bool DebugBrkvolCommand(const char* command)
 // the system store, plus a few VFS steps the proof needs, reporting on serial.
 void BrkvolRunQemuScript()
 {
-    auto* file = VfsOpen("/nix/var/brkvol-script", VFS_O_STREAM);
+    auto* file = VfsOpen("/etc/brkvol-script", VFS_O_STREAM);
+    if (!file) file = VfsOpen("/nix/var/brkvol-script", VFS_O_STREAM);
     if (!file) return;
     static char text[2048];
     uint64_t offset = 0;
@@ -330,6 +334,24 @@ void BrkvolRunQemuScript()
             BridgeReplyBuffer<SerialSend> r;
             r.text("{\"delete\":"); r.quoted(rest); r.text(","); Signed(r, "error", error);
             r.text(","); Signed(r, "sync", synced); r.text("}\n"); r.send();
+        } else if (!strcmp(line, "tpm")) {
+            const auto info = TpmReadInfo();
+            BridgeReplyBuffer<SerialSend> r;
+            r.text("{\"tpm\":"); r.quoted(TpmResultName(info.result));
+            auto property = [&](const char* name, TpmProperty value) {
+                r.text(",\""); r.text(name); r.text("\":");
+                if (value.valid) r.number(value.value); else r.text("null");
+            };
+            property("permanent", info.permanent);
+            property("lockout_counter", info.lockoutCounter);
+            property("max_auth_fail", info.maxAuthFail);
+            r.text("}\n"); r.send();
+        } else if (!strcmp(line, "unmount")) {
+            BridgeReplyBuffer<SerialSend> r;
+            const int synced = VfsSync(nullptr);
+            const bool unmounted = VfsUnmount("/mnt/crypt");
+            r.text("{"); Signed(r, "sync", synced);
+            r.text(",\"unmounted\":"); r.text(unmounted ? "true" : "false"); r.text("}\n"); r.send();
         } else if (!strcmp(line, "sync")) {
             BridgeReplyBuffer<SerialSend> r;
             r.text("{"); Signed(r, "sync", VfsSync(nullptr)); r.text("}\n"); r.send();

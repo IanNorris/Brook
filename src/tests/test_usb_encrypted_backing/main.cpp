@@ -224,10 +224,109 @@ void TestEncryptedRead()
     assert(device->ops->read(device, 0, found, sizeof found) == -5);
     assert(disk.reads == 2 && !disk.writes && !disk.controls);
 }
+// 12 Dec owner receipt path: exact entry, unique GUID, extent and type.
+void TestTargetCheck()
+{
+    Fixture f;
+    auto* row = f.entries + 2 * 128;
+    std::memcpy(row, UsbBasicDataType, 16);
+    UsbEncryptedTarget t{};
+    t.partitionNumber = 3;
+    t.firstLba = First;
+    t.sectors = Sectors;
+    t.partitionGuid[0] = 2;
+    t.requireBasicData = true;
+    const DeviceWriteWindow protect[] = {{0, First * 512}, {(First + Sectors) * 512, 4096}};
+    using C = UsbEncryptedTargetCheck;
+    auto check = [&](const UsbEncryptedTarget& target, uint64_t disk = 4096) {
+        return UsbEncryptedCheckTarget(f.gpt, f.entries, disk, target, protect, 2);
+    };
+    assert(check(t) == C::Ok);
+    auto u = t; u.partitionNumber = 2; assert(check(u) == C::BadRequest);   // never P1/P2
+    u = t; u.partitionNumber = 5; assert(check(u) == C::BadRequest);        // past gpt.count
+    u = t; u.partitionNumber = 4; assert(check(u) == C::NoEntry);
+    u = t; std::memset(u.partitionGuid, 0, 16); assert(check(u) == C::BadRequest); // GUID is mandatory
+    u = t; u.partitionGuid[0] = 7; assert(check(u) == C::Guid);
+    u = t; u.diskGuid[0] = 9; assert(check(u) == C::Disk);
+    u = t; u.diskGuid[0] = 1; assert(check(u) == C::Ok);
+    u = t; ++u.firstLba; assert(check(u) == C::Extent);
+    u = t; --u.sectors; assert(check(u) == C::Extent);
+    u = t; ++u.sectors; assert(check(u) == C::Extent);
+    assert(check(t, First + Sectors - 1) == C::Bounds);
+    const DeviceWriteWindow overlapping[] = {{(First + Sectors - 1) * 512, 512}};
+    assert(UsbEncryptedCheckTarget(f.gpt, f.entries, 4096, t, overlapping, 1) == C::Overlap);
+    std::memcpy(row, UsbLinuxDataType, 16);
+    assert(check(t) == C::Type);                     // owner path: Basic Data only
+    u = t; u.requireBasicData = false; assert(check(u) == C::Ok);
+    const uint8_t efi[] = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0,0xa0,0xc9,0x3e,0xc9,0x3b};
+    std::memcpy(row, efi, 16);
+    assert(check(u) == C::Type);                     // never an ESP
+}
+
+struct Recorder {
+    static inline std::vector<std::pair<uint64_t, uint64_t>> writes, unmaps;
+    static inline Device* owner = nullptr;
+    static inline unsigned flushes = 0;
+    static int Write(Device*, Device* o, uint64_t at, const void*, uint64_t n)
+    {
+        assert(o == owner);
+        writes.push_back({at, n});
+        return int(n);
+    }
+    static int Unmap(Device*, Device* o, UsbUnmapBatch& batch)
+    {
+        assert(o == owner);
+        for (uint32_t i = 0; i < batch.count; ++i) unmaps.push_back({batch.ranges[i].start, batch.ranges[i].length});
+        return 0;
+    }
+    static int Flush(Device*) { ++flushes; return 0; }
+};
+
+void TestWritableView()
+{
+    Fixture f;
+    Disk disk;
+    UsbEncryptedBacking backing;
+    Device* view = backing.Bind(&disk.dev, f.Find(), true);
+    assert(view);
+    uint8_t data[1024]{};
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_READ_ONLY, nullptr) == 1);
+    assert(view->ops->write(view, 0, data, 512) == -30);
+    DeviceWriteWindow range{0, 4096};
+    UsbUnmapBatch batch{&range, 1};
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_UNMAP, &batch) == -95);
+    assert(!backing.EnableWrites({nullptr, nullptr, Recorder::Flush}));
+    Recorder::owner = view;
+    assert(backing.EnableWrites({Recorder::Write, Recorder::Unmap, Recorder::Flush}));
+    assert(!backing.EnableWrites({Recorder::Write, Recorder::Unmap, Recorder::Flush})); // once
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_READ_ONLY, nullptr) == 0);
+    assert(view->ops->write(view, 512, data, 1024) == 1024);
+    assert(view->ops->write(view, Sectors * 512 - 512, data, 1024) == -22); // past the extent end
+    assert(view->ops->write(view, ~uint64_t{0} - 10, data, 512) == -22);
+    assert(Recorder::writes.size() == 1 && Recorder::writes[0].first == (First + 1) * 512);
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_UNMAP, &batch) == 0);
+    assert(Recorder::unmaps.size() == 1 && Recorder::unmaps[0].first == First * 512 &&
+           Recorder::unmaps[0].second == 4096);
+    range = {Sectors * 512 - 512, 1024};
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_UNMAP, &batch) == -22);
+    range = {100, 512};
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_UNMAP, &batch) == -22);  // unaligned
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_FLUSH, nullptr) == 0 && Recorder::flushes == 1);
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_SYSTEM_WINDOW, nullptr) == -95);
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_ENCRYPTED_WINDOW, nullptr) == -95);
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_READ_DMA, nullptr) == -95);
+    disk.fenced = 1;
+    assert(view->ops->write(view, 0, data, 512) == -5);
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_FLUSH, nullptr) == -5);
+    assert(view->ops->ioctl(view, DEVICE_IOCTL_USB_UNMAP, &batch) == -22);
+    assert(Recorder::writes.size() == 1 && Recorder::unmaps.size() == 1 && !disk.writes);
+}
 } // namespace
 
 int main()
 {
     TestSelection();
     TestEncryptedRead();
+    TestTargetCheck();
+    TestWritableView();
 }

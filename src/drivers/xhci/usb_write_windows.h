@@ -6,9 +6,10 @@ namespace brook {
 // Serialized by the MSC I/O lock, including all byte-to-block writes.
 struct UsbWriteWindows {
     DeviceWriteWindow update{}, system{};
-    // BRKVOL target extent (one partition, e.g. the owner's P4). Opened only
-    // while the system window is held, never overlaps it, and never closes
-    // for the rest of the boot. Writes, flushes and UNMAP are admitted here
+    // BRKVOL target extent (one partition, e.g. the owner's P4). The kernel
+    // opens it only after checking the live GPT (usb_system.cpp); it never
+    // overlaps another window and never closes for the rest of the boot. It
+    // does not need the system window: a no-mount boot leaves P2 read-only. Writes, flushes and UNMAP are admitted here
     // exactly as for the system window; everything else stays read-only.
     DeviceWriteWindow encrypted{};
     bool heldSystem=false;
@@ -38,10 +39,10 @@ struct UsbWriteWindows {
     static bool Overlaps(const DeviceWriteWindow& a,const DeviceWriteWindow& b) {
         return a.length && b.length && a.start<b.start+b.length && b.start<a.start+a.length;
     }
-    // Open once: the exact extent, 512-byte sectors, held system window, no
-    // overlap with any other window. A repeat with identical bounds is a no-op.
+    // Open once: the exact extent, 512-byte sectors, no overlap with any
+    // other window. A repeat with identical bounds is a no-op.
     bool SetEncrypted(DeviceWriteWindow requested,uint64_t bytes,uint32_t block) {
-        if(!heldSystem || !system.length || block!=512 || !requested.length ||
+        if(block!=512 || !requested.length ||
            requested.start%block || requested.length%block ||
            requested.start>bytes || requested.length>bytes-requested.start)return false;
         if(encrypted.length)return encrypted.start==requested.start && encrypted.length==requested.length;
