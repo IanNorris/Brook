@@ -130,6 +130,14 @@ bool BdwExecSnapshotUseCoherentRender(BdwExecSnapshot* snapshot);
 #endif
 bool BdwExecSnapshotSyncForDevice(BdwExecSnapshot* snapshot);
 bool BdwExecSnapshotSyncForCpu(BdwExecSnapshot* snapshot,bool safelyStopped);
+uint64_t BdwExecSnapshotFlushedPagesTotal();
+constexpr bool BdwExecSnapshotCoherentRenderBuilt(){
+#ifdef BROOK_BDW_COHERENT_RENDER
+    return true;
+#else
+    return false;
+#endif
+}
 // Mark every retained buffer unusable after a failed/uncertain GPU request or
 // an aborted queued request. Reserved and armed snapshots are accepted.
 // This does not retire the snapshot or release its pages.

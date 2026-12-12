@@ -46,7 +46,17 @@ option(BROOK_EPOLL_TARGET_DIAGNOSTICS "Record epoll target representations for o
 option(BROOK_IA32_ENTRY "Enable the mixed-mode IA-32 entry checkpoint" OFF)
 option(BROOK_REGISTER_TEST_HOOKS "Enable controlled kernel register probes (test kernels only)" OFF)
 option(BROOK_GPU_CAPTURE_FAULT_TEST "Enable exact-signature GPU capture panic test (test kernels only)" OFF)
-option(BROOK_BDW_COHERENT_RENDER "Qualify coherent Broadwell LLC render data" OFF)
+# Generic Dell media builds take the coherent path by default: same Dell GT2,
+# same RCS worker and WB LLC/eLLC PPGTT policy as the guarded gen-4xx images,
+# where it has been on since gen 347. Without it every job clflushes every
+# page of every user buffer twice (12 Dec: gpu-submit 20-56% of a CPU under
+# Glass at 3200x1800). Pass -DBROOK_BDW_COHERENT_RENDER=OFF to keep flushes.
+if(BROOK_GENERIC_DELL_MEDIA)
+    set(BROOK_BDW_COHERENT_RENDER_DEFAULT ON)
+else()
+    set(BROOK_BDW_COHERENT_RENDER_DEFAULT OFF)
+endif()
+option(BROOK_BDW_COHERENT_RENDER "Qualify coherent Broadwell LLC render data" ${BROOK_BDW_COHERENT_RENDER_DEFAULT})
 option(BROOK_BDW_RPS_TRIAL "Enable the bounded Broadwell 500 MHz render-clock trial" OFF)
 option(BROOK_BDW_CACHE_PROBE "Enable a root-only disposable Broadwell cache-coherency probe" OFF)
 option(BROOK_BDW_PERSISTENT_SCANOUT_MAP "Build the runtime-gated persistent GOP map for Broadwell BCS presents" OFF)
@@ -748,8 +758,8 @@ if(BROOK_SSD_AUTO_RECOVERY OR BROOK_GENERIC_DELL_GLASS)
     target_compile_definitions(kernel PRIVATE BROOK_BDW_OFFSCREEN_RENDERER=1)
 endif()
 if(BROOK_BDW_COHERENT_RENDER)
-    if(NOT BROOK_SSD_GUARDED_DESKTOP_RESET)
-        message(FATAL_ERROR "Broadwell coherent-render trial requires guarded recovery")
+    if(NOT BROOK_SSD_GUARDED_DESKTOP_RESET AND NOT BROOK_GENERIC_DELL_MEDIA)
+        message(FATAL_ERROR "Broadwell coherent render requires guarded recovery or the generic Dell media path")
     endif()
     target_compile_definitions(kernel PRIVATE BROOK_BDW_COHERENT_RENDER=1)
 endif()

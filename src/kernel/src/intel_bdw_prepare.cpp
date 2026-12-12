@@ -34,6 +34,8 @@
 #include "memory/physical_memory.h"
 #include "memory/virtual_memory.h"
 #include "intel_bdw_critical.h"
+#include "intel_bdw_page_pool.h"
+#include "spinlock.h"
 #include "memory/heap.h"
 #include "intel_vtd_observe.h"
 #include "smp.h"
@@ -55,12 +57,34 @@ namespace {
 // Preparation only: the addresses below are placeholders for a future DMA
 // mapping. No GGTT reservation, hardware access or GPU submission occurs.
 struct PrivatePages {
+    // Optional per-job page reuse (intel_bdw_page_pool.h). Off until
+    // EnablePool: the submission worker enables it for its render
+    // allocator; preparation-only and diagnostic users keep plain PMM pages.
+    static constexpr unsigned PoolPages=256; // 1 MiB: render image + a 100k-page job's tables
+    BdwPagePool<PoolPages> pool;IrqSpinLock poolLock{};bool pooled=false;
+    void EnablePool(){__atomic_store_n(&pooled,true,__ATOMIC_RELEASE);}
+    BdwPagePoolStats PoolStats(unsigned& count){
+        const auto flags=IrqSpinLockAcquire(&poolLock);count=pool.Count();const auto s=pool.Stats();
+        IrqSpinLockRelease(&poolLock,flags);return s;
+    }
     bool alloc(BdwOwnedPage& out) {
+        if(__atomic_load_n(&pooled,__ATOMIC_ACQUIRE)){
+            const auto flags=IrqSpinLockAcquire(&poolLock);const bool hit=pool.Take(out);
+            IrqSpinLockRelease(&poolLock,flags);
+            if(hit)return true;
+        }
         auto p=PmmAllocPage(MemTag::KernelData,KernelPid);
         if(!p.raw())return false;
         out={p.raw(),reinterpret_cast<uint8_t*>(PhysToVirt(p).raw())};return true;
     }
-    void free(BdwOwnedPage p){PmmFreePage(PhysicalAddress(p.dma));}
+    void free(BdwOwnedPage p){
+        if(__atomic_load_n(&pooled,__ATOMIC_ACQUIRE)){
+            const auto flags=IrqSpinLockAcquire(&poolLock);const bool kept=pool.Give(p);
+            IrqSpinLockRelease(&poolLock,flags);
+            if(kept)return;
+        }
+        PmmFreePage(PhysicalAddress(p.dma));
+    }
     uint32_t inspectDma(const BdwOwnedPage* pages,unsigned count) {
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
         const auto& prior=DellGpuVtdObserveRead();
@@ -1685,6 +1709,11 @@ bool BdwReleaseRetainedGemProbe() {
     return true;
 }
 void BdwFailRetainedGemProbe(){if(gemProbeSnapshot)BdwExecSnapshotMarkFailed(gemProbeSnapshot);}
+void BdwRetainedRenderPagePoolEnable(){retainedRenderAllocator.EnablePool();}
+void BdwRetainedRenderPagePoolStats(uint32_t& pooled,uint64_t& hits,uint64_t& misses,uint64_t& overflow){
+    unsigned count=0;const auto s=retainedRenderAllocator.PoolStats(count);
+    pooled=count;hits=s.hits;misses=s.misses;overflow=s.overflow;
+}
 bool BdwReprepareRetainedSubmission(const uint32_t (*saved)[20*1024],uint32_t nonce) {
     if(!nonce || !retainedRenderScratchValid || retainedRenderScratchAmbiguous ||
        !__atomic_load_n(&retainedRenderScratchPinned,__ATOMIC_ACQUIRE) ||
