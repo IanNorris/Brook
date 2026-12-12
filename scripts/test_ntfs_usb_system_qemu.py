@@ -13,10 +13,15 @@ never touched). The kernel is built with BROOK_USB_SEAL_TEST_HOOKS, whose
 self-test tries one write at each region and hashes NTFS files through the
 automount (/media/usb0p3).
 
-Two boots: `--usb-read-only` (as on the RTX: the USB driver also refuses every
-write outside its boot/system windows) and without it (so only the seals
-refuse; P4 must then really be written). The host checks every region's
-bytes before and after.
+One boot with /etc/usb-read-only, as on the RTX. Phase 1 tries a write at every
+region: seals refuse the GPT, gaps and P3 (also through usb0p3), and the xHCI
+driver's windows refuse P1, P2 and P4. Phase 2 admits P4 through the BRKVOL
+lane (UsbSystemAdmitBrkvolTarget: its own lease and window) and writes one
+sector of P4 through that owner; the same owner is still refused on P3 and
+across the P4 boundary, and the ordinary usb0p4 alias loses P4 to the lease.
+The host checks every region's bytes before and after: only that one P4
+sector may change. The hook kernel also needs BROOK_VOLUME_ENCRYPTION=ON
+(cmake build/usbseal/kernel -DBROOK_VOLUME_ENCRYPTION=ON).
 
 Run in the dev shell after building the hook kernel (cmake -S . -B
 build/usbseal -DBROOK_USB_SEAL_TEST_HOOKS=ON) and scripts/make_ntfs_fixtures.py.
@@ -186,32 +191,38 @@ def boot(name, args, fixtures, manifest):
         got = results.get(target)
         if not got or got.group("result") != "-30" or got.group("admission") != "sealed":
             problems.append(f"{target}: expected sealed EROFS, got {got.groupdict() if got else None}")
-    driver_ro = name == "usb-read-only"
+    # Not sealed, but refused by the xHCI driver's windows (USB-system disks
+    # are read-only outside the boot, system and BRKVOL windows).
     for target in ("p1", "p2", "p4", "p4-alias"):
         got = results.get(target)
-        want = "-30" if driver_ro else "512"
-        if not got or got.group("admission") != "admitted" or got.group("result") != want:
-            problems.append(f"{target}: expected not sealed and result {want}, got {got.groupdict() if got else None}")
+        if not got or got.group("admission") != "admitted" or got.group("result") != "-30":
+            problems.append(f"{target}: expected unsealed + driver EROFS, got {got.groupdict() if got else None}")
+    # Phase 2, the BRKVOL lane's own lease and window on P4.
+    if "USB_SEAL_BRKVOL admit stage=admitted error=0" not in text:
+        problems.append("BRKVOL lane could not admit P4 under the seals")
+    want = {"brkvol-p4": ("512", "leased"), "brkvol-p3": ("-30", "leased"),
+            "brkvol-straddle": ("-30", "leased"), "p4-alias-leased": ("-30", "sealed")}
+    for target, (result, admission) in want.items():
+        got = results.get(target)
+        if not got or (got.group("result"), got.group("admission")) != (result, admission):
+            problems.append(f"{target}: expected {result}/{admission}, got {got.groupdict() if got else None}")
     for path, rel in FILES.items():
         entry = manifest[rel]
         if files_seen.get(path) != (entry["size"], entry["sha256"]):
             problems.append(f"{path}: {files_seen.get(path)} != ntfs-3g {entry['size']} {entry['sha256'][:12]}")
     # P1 is the boot ESP: the firmware loader may leave its breadcrumb files there.
     changed = sorted(k for k in areas if before[k] != after[k] and k != "p1")
-    expected_changes = [] if driver_ro else ["p4-head"]
+    expected_changes = ["p4-head"]
     if changed != expected_changes:
         problems.append(f"changed regions {changed}, expected {expected_changes}")
-    if not driver_ro:
-        with disk.open("rb") as stream:
-            stream.seek(P4[0] * SECTOR)
-            head = stream.read(16 * MIB)
-        for offset, tag in ((4096, b"p4"), (8192, b"p4-alias")):
-            want = b"BROOK-P4-SEAL-SELFTEST " + tag
-            if head[offset:offset + len(want)] != want or any(head[offset + len(want):offset + 512]):
-                problems.append(f"P4 pattern missing at +{offset}")
-        rest = head[:4096] + head[4608:8192] + head[8704:]
-        if any(rest):
-            problems.append("P4 changed outside the two self-test sectors")
+    with disk.open("rb") as stream:
+        stream.seek(P4[0] * SECTOR)
+        head = stream.read(16 * MIB)
+    tag = b"BROOK-P4-SEAL-SELFTEST brkvol-p4"
+    if head[12288:12288 + len(tag)] != tag or any(head[12288 + len(tag):12800]):
+        problems.append("P4 pattern missing at +12288")
+    if any(head[:12288]) or any(head[12800:]):
+        problems.append("P4 changed outside the leased self-test sector")
     summary = {"boot": name, "result": "PASS" if not problems else "FAIL", "regions_before": before,
                "regions_after": after, "changed": changed, "p1_changed": before["p1"] != after["p1"],
                "writes": {k: {"device": v.group("device"), "result": int(v.group("result")),
@@ -236,7 +247,7 @@ def main():
     args.output.mkdir(parents=True)
     fixtures = args.fixtures.resolve()
     manifest = json.loads((fixtures / "manifest.json").read_text())
-    results = [boot(name, args, fixtures, manifest) for name in ("usb-read-only", "seals-only")]
+    results = [boot("usb-read-only", args, fixtures, manifest)]
     for result in results:
         print(json.dumps({k: result[k] for k in ("boot", "result", "changed", "writes", "files", "problems")}, indent=1))
     return 0 if all(r["result"] == "PASS" for r in results) else 1

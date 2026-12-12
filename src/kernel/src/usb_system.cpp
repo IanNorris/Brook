@@ -696,6 +696,9 @@ void MountKeyedVolume(uint8_t* nextDrive) {
 // each interesting place on the boot disk and report the admission result.
 // Refused targets rewrite the bytes just read, so a wrongly admitted write
 // would still leave the image unchanged; the host also hashes every region.
+#if defined(BROOK_VOLUME_ENCRYPTION)
+namespace { bool ReadLiveGpt(Device* parent,StrictGptHeader& primary,uint8_t*& entries,uint64_t& sectors); }
+#endif
 static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t sectors) {
     if(auto* marker=VfsOpen("/etc/usb-seal-selftest",VFS_O_STREAM))VfsRelease(marker);
     else return;
@@ -733,6 +736,53 @@ static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t se
             result.admission==DeviceWriteAdmission::Admitted?"admitted":
             result.admission==DeviceWriteAdmission::ExtentLease?"sealed":"other");
     }
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // Phase 2: the BRKVOL lane admits P4 (its own lease and xHCI window), as
+    // `bridge hardware brkvol` does. Only the leased owner may then write P4;
+    // the seals still refuse P3 even for that owner, and the ordinary alias
+    // loses P4 to the lease.
+    if(map.targetEntry) {
+        const uint8_t* entryBytes=nullptr;
+        StrictGptHeader gpt{};
+        uint8_t* entries=nullptr;
+        uint64_t diskSectors=0;
+        if(ReadLiveGpt(parent,gpt,entries,diskSectors))entryBytes=entries+uint64_t(map.targetEntry-1)*gpt.entrySize;
+        UsbEncryptedTarget target{};
+        target.partitionNumber=map.targetEntry;
+        target.firstLba=map.target.start/512;target.sectors=map.target.length/512;
+        target.requireBasicData=true;
+        if(entryBytes)memcpy(target.partitionGuid,entryBytes+16,16);
+        if(entries)kfree(entries);
+        const auto admission=UsbSystemAdmitBrkvolTarget(target);
+        SerialPrintf("USB_SEAL_BRKVOL admit stage=%s error=%d view=%s\n",admission.stage,admission.error,
+                     admission.view?admission.view->name:"none");
+        if(admission.view) {
+            struct Leased{const char* name;uint64_t offset;bool pattern;};
+            const Leased leased[]={{"brkvol-p4",map.target.start+12288,true},
+                {"brkvol-p3",map.system.start+map.system.length+(1ull<<20),false},
+                {"brkvol-straddle",map.target.start-512,false}};
+            for(const auto& t:leased) {
+                const uint32_t bytes=t.offset<map.target.start?1024:512;
+                if(parent->ops->read(parent,t.offset,sector,bytes)!=int(bytes))continue;
+                if(t.pattern) {
+                    constexpr char tag[]="BROOK-P4-SEAL-SELFTEST brkvol-p4";
+                    for(uint32_t i=0;i<bytes;++i)sector[i]=0;
+                    for(uint32_t i=0;i<sizeof(tag)-1;++i)sector[i]=uint8_t(tag[i]);
+                }
+                const int result=DeviceWriteLeased(parent,admission.view,t.offset,sector,bytes);
+                SerialPrintf("USB_SEAL_SELFTEST name=%s device=%s offset=%lu result=%d admission=leased\n",t.name,
+                             admission.view->name,(unsigned long)t.offset,result);
+            }
+            // The ordinary P4 alias after the lease: refused by the lease.
+            if(p4 && p4->ops->read(p4,16384,sector,512)==512) {
+                const auto result=DeviceWriteWithAdmission(p4,16384,sector,512);
+                SerialPrintf("USB_SEAL_SELFTEST name=p4-alias-leased device=%s offset=16384 result=%d admission=%s\n",
+                             p4->name,result.count,result.admission==DeviceWriteAdmission::Admitted?"admitted":
+                             result.admission==DeviceWriteAdmission::ExtentLease?"sealed":"other");
+            }
+        }
+    }
+#endif
     if(parent->ops->ioctl)(void)parent->ops->ioctl(parent,DEVICE_IOCTL_FLUSH,nullptr);
     // Content check through the read-only automount.
     static const char* const files[]={"/media/usb0p3/big/frag.bin","/media/usb0p3/sparse/striped.bin",
