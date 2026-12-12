@@ -939,8 +939,10 @@ bool ReadGenericEspAnchor(EspAnchor& out)
 Device* GenericEspAliasLocked(const EspAnchor& anchor, uint64_t epoch)
 {
     const auto* esp = g_genericNormal.Esp();
+    // Hotplug can advance the inventory epoch while the boot parent stays pinned.
+    // A new transaction uses the current epoch and must still match the boot ESP.
     if (g_genericMode != GenericMode::Normal || !epoch || epoch != g_genericInventory ||
-        epoch != g_genericPinnedBootEpoch || anchor.parent != g_genericPinnedBootParent ||
+        anchor.parent != g_genericPinnedBootParent ||
         !esp || esp->mode != VolumeMode::ReadOnly || esp->alias.entry != anchor.entry ||
         !(esp->uuid == anchor.uuid) || !(esp->bytes == anchor.bytes))
         return nullptr;

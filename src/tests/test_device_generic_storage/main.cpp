@@ -264,12 +264,39 @@ static void TestEspWriter(uint64_t epoch, const BootInstallVolumes& boot)
     assert(next && next != writer);
     assert(DeviceFlushGenericEsp(&esp, writer) == -30);
     assert(DeviceEndGenericEspWriter(&esp, next));
+    Device usb{AsOps(PhysicalOps), "hotplug-usb", DeviceType::Block, nullptr};
+    Device usbEsp{AsOps(AliasOps), "hotplug-usb-esp", DeviceType::Block, nullptr};
+    assert(DeviceRegister(&usb));
+    // A foreign disk with an identical ESP layout cannot replace the boot ESP.
+    assert(DeviceRegisterGptAlias(&usbEsp, {&usb, 1, Id(1), {EspStart, EspBytes}}));
+    const auto plugged = DeviceGenericInventoryEpoch();
+    assert(plugged != epoch);
+    assert(!DeviceGenericEspAlias(epoch) && !DeviceBeginGenericEspWriter(&esp, epoch));
+    assert(DeviceGenericEspAlias(plugged) == &esp);
+    assert(!DeviceBeginGenericEspWriter(&usbEsp, plugged));
+    activeEspEpoch = plugged;
+    activeEspWriter = DeviceBeginGenericEspWriter(&esp, plugged);
+    assert(activeEspWriter && DeviceOwnsGenericEspWriter(&esp, activeEspWriter));
+    assert(!DeviceUnregister(&usbEsp) && !DeviceUnregister(&usb));
+    assert(DeviceWriteGenericEsp(&usbEsp, activeEspWriter, 0, buffer, Sector) == -30);
+    assert(DeviceWriteGenericEsp(&esp, activeEspWriter, 0, buffer, Sector) == Sector);
+    assert(DeviceFlushGenericEsp(&esp, activeEspWriter) == 0);
+    assert(DeviceEndGenericEspWriter(&esp, activeEspWriter));
+
+    assert(DeviceUnregister(&usbEsp) && DeviceUnregister(&usb));
+    const auto unplugged = DeviceGenericInventoryEpoch();
+    assert(unplugged != plugged);
+    assert(!DeviceGenericEspAlias(plugged) && !DeviceBeginGenericEspWriter(&esp, plugged));
+    assert(DeviceGenericEspAlias(unplugged) == &esp);
+    const auto afterUnplug = DeviceBeginGenericEspWriter(&esp, unplugged);
+    assert(afterUnplug && DeviceEndGenericEspWriter(&esp, afterUnplug));
+
     const BlockWriteLease competing{reinterpret_cast<uintptr_t>(&parent),
                                     reinterpret_cast<uintptr_t>(&esp), EspStart, Sector};
     assert(DeviceInstallBootWriteLeases(&competing, 1));
-    assert(!DeviceBeginGenericEspWriter(&esp, epoch));
+    assert(!DeviceBeginGenericEspWriter(&esp, unplugged));
     assert(DeviceCloseWrites() && DeviceReopenWrites());
-    assert(espWrites == 1 && espFlushes == 2 && !writes && !markerWrites && !markerFlushes);
+    assert(espWrites == 2 && espFlushes == 3 && !writes && !markerWrites && !markerFlushes);
     std::puts("generic ESP writer gate: ok");
 }
 
