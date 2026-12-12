@@ -3789,13 +3789,17 @@ NvGlassCaptureResult NvGlassReadRetained(uint32_t head,NvGlassCaptureView& view,
                 return NvGlassCaptureResult::Ready;
             }
         }
-        if (live && !exactHead) return NvGlassCaptureResult::Live;
-        if (pixels && view.direct) return NvGlassCaptureResult::Busy;
         const uint64_t protection=WmCaptureProtectionEpoch();
-        const int8_t slot=exactHead ?
+        const int8_t glassFront=
             p.capture.Front(front,p.nbuf,front>=0 && front<int8_t(p.nbuf) ? p.glassEpoch[front] : 0,
-                            session,protection) :
-            p.capture.Newest(p.nbuf,session,protection);
+                            session,protection);
+        // A live head whose front is a stamped Glass slot is read from that
+        // slot: it holds exactly what the panel shows, Glass material and
+        // rain included. Anything else on a live head (a client, a stale or
+        // private slot) still asks for the software composite.
+        if (live && !exactHead && glassFront<0) return NvGlassCaptureResult::Live;
+        if (pixels && view.direct) return NvGlassCaptureResult::Busy;
+        const int8_t slot=exactHead || live ? glassFront : p.capture.Newest(p.nbuf,session,protection);
         if (slot<0) return exactHead && !protection ? NvGlassCaptureResult::Busy : NvGlassCaptureResult::Missing;
         const auto stamp=p.capture.slots[slot];
         NvGlassPrivateRegion region;
