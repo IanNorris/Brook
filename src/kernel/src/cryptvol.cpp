@@ -410,7 +410,7 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
         v.bounce = static_cast<uint8_t*>(PageAlloc(Unit));
     }
     v.edge = {};
-    v.edge.plain = static_cast<uint8_t*>(PageAlloc(Unit)); // optional: null disables the edge cache
+    v.edge.plain = static_cast<uint8_t*>(PageAlloc(CryptVolEdgeCache::Slots * Unit)); // optional: null disables it
     if (!v.bounce) {
         KPrintf("cryptvol: volume %u bounce allocation failed\n", index);
         return false;
@@ -853,8 +853,8 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
         v.bounce = nullptr;
         v.bounceUnits = 0;
         if (v.edge.plain) {
-            brook_crypt_wipe(v.edge.plain, Unit);
-            PageFree(v.edge.plain, Unit);
+            brook_crypt_wipe(v.edge.plain, CryptVolEdgeCache::Slots * Unit);
+            PageFree(v.edge.plain, CryptVolEdgeCache::Slots * Unit);
         }
         v.edge = {};
         brook_crypt_wipe(&v.xts, sizeof v.xts);
