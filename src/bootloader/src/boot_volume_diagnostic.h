@@ -9,7 +9,8 @@
 
 namespace brook::bootloader {
 
-enum class EntropySource : uint8_t { None, Efi, RdRand };
+// Entropy sources XOR-mixed into a random request (bit set).
+enum : uint8_t { EntropyEfi = 1, EntropyRdRand = 2, EntropyTpm = 4 };
 // Why MeasuredTransport returned "no reliable response".
 enum class TransportFault : uint8_t { None, Allowlist, NoProtocol, Submit, Size };
 
@@ -26,8 +27,12 @@ struct TpmDiagnostic {
     bool p384Listed = false;
     tpm2::Result p384{};         // P-384 CreatePrimary result (Ok: not tried or worked)
 
-    EntropySource entropy = EntropySource::None; // source of the last random bytes
-    bool entropyFailed = false;
+    uint8_t entropySources = 0;  // sources mixed into the last successful request
+    bool entropyFailed = false;  // some request had too few sources
+    bool efiRngLocated = false;  // EFI_RNG_PROTOCOL found
+    uint64_t efiRngStatus = 0;   // last GetRNG status (when located)
+    bool tpmRngTried = false;
+    tpm2::Result tpmRng{};       // last TPM2_GetRandom result
     uint32_t retries = 0;        // TPM RETRY/YIELDED/TESTING resends
     TransportFault fault = TransportFault::None;
     uint32_t faultCommand = 0;
@@ -90,7 +95,7 @@ struct Out {
 
 // NUL-terminated ASCII; returns the length (truncated to cap - 1). Kept short
 // for the 256-byte LOADER.TXT record, e.g.
-//   reseal=Tpm err=-10 tpm-error/CreatePrimary rc=0x2c7 p384=0x2c7 rng=efi
+//   reseal=Complete p384=unlisted rng=rdrand+tpm efirng=absent retry=0
 inline uint32_t FormatTpmDiagnostic(const TpmDiagnostic& d, char* out, uint32_t cap) {
     if (!out || !cap) return 0;
     diagnostic_detail::Out o{out, cap};
@@ -112,9 +117,24 @@ inline uint32_t FormatTpmDiagnostic(const TpmDiagnostic& d, char* out, uint32_t 
         o.c(' ');
     }
     o.s("rng=");
-    o.s(d.entropyFailed ? "failed" : d.entropy == EntropySource::Efi ? "efi"
-                        : d.entropy == EntropySource::RdRand ? "rdrand" : "unused");
-    if (d.retries) { o.s(" retry="); o.d(int(d.retries)); }
+    if (d.entropySources) {
+        const char* names[3] = {"efi", "rdrand", "tpm"};
+        bool first = true;
+        for (unsigned i = 0; i < 3; ++i)
+            if (d.entropySources & (1u << i)) { if (!first) o.c('+'); o.s(names[i]); first = false; }
+        if (d.entropyFailed) o.s(",failed");
+    } else {
+        o.s(d.entropyFailed ? "failed" : "unused");
+    }
+    o.s(" efirng=");
+    if (d.efiRngLocated) o.x(d.efiRngStatus);
+    else o.s("absent");
+    // A working TPM2_GetRandom shows as "+tpm" in rng=; only a failure is spelled out.
+    if (d.tpmRngTried && !d.tpmRng.Ok()) {
+        o.s(" tpmrng="); o.s(tpm2::StatusName(d.tpmRng.status));
+        if (d.tpmRng.status == tpm2::Status::Tpm) { o.s(" rc="); o.x(d.tpmRng.rc); }
+    }
+    o.s(" retry="); o.d(int(d.retries));
     if (d.fault != TransportFault::None) {
         o.s(" xport=");
         o.s(d.fault == TransportFault::Allowlist ? "allowlist" : d.fault == TransportFault::NoProtocol ? "no-tcg2"

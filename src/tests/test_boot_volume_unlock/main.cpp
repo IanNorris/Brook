@@ -258,7 +258,7 @@ int main()
         assert(d.efiStatus == EFI_DEVICE_ERROR);
         char text[160];
         FormatTpmDiagnostic(d, text, sizeof(text));
-        assert(std::string(text) == "reseal=Tpm err=-10 transport/GetCapability p384=unlisted rng=unused "
+        assert(std::string(text) == "reseal=Tpm err=-10 transport/GetCapability p384=unlisted rng=unused efirng=absent retry=0 "
                                     "xport=submit/GetCapability efi=0x8000000000000007");
         alignas(brook::BootVolumeKeyRecord) uint8_t page[brook::BootVolumeKeyPageBytes];
         assert(WriteBootVolumeKeyRecord(page, volume));

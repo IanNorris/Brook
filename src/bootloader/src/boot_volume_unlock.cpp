@@ -3,6 +3,7 @@
 #include "boot_encryption_measurement.h"
 #include "boot_tcg2.h"
 #include "boot_volume_console.h"
+#include "boot_entropy_mix.h"
 #include "crypt/crypt_prims.h"
 #include "recovery_firmware_discovery.h"
 #include "recovery_firmware_reader.h"
@@ -151,12 +152,21 @@ EFI_RNG_PROTOCOL* GetRng(EFI_BOOT_SERVICES* bs)
 }
 
 // Entropy for TPM enrolment secrets, slot nonces and policy-session nonces.
-// EFI_RNG_PROTOCOL first; firmware without it (or with a failing one) falls
-// back to the CPU's RDRAND, checked through CPUID and retried per word.
+// Every available source is XOR-mixed: EFI_RNG_PROTOCOL, the CPU's RDRAND
+// (CPUID-checked, retried per word) and TPM2_GetRandom (read-only, no
+// session, through the measured transport with its own buffers). XOR of
+// independent sources is at least as unpredictable as the best of them, so
+// no single source is trusted alone: secrets (the enrolment secret and slot
+// nonces) need two sources, policy-session nonces one.
 struct LoaderEntropy {
     EFI_RNG_PROTOCOL* rng = nullptr;
-    EntropySource last = EntropySource::None;
+    tpm2::Transport* tpm = nullptr;
+    bool tpmBroken = false;          // stop asking after a failed GetRandom
+    uint8_t sources = 0;             // sources of the last successful request
     bool failed = false;
+    uint64_t rngStatus = 0;          // last GetRNG status
+    bool tpmTried = false;
+    tpm2::Result tpmResult{};
 };
 
 #if defined(__x86_64__)
@@ -192,22 +202,51 @@ bool RdRandBytes(uint8_t* out, uint32_t bytes)
 bool RdRandBytes(uint8_t*, uint32_t) { return false; }
 #endif
 
-bool Random(void* context, uint8_t* out, uint32_t bytes)
+bool ReadEfiRng(void* context, uint8_t* out, uint16_t bytes)
 {
-    auto* entropy = static_cast<LoaderEntropy*>(context);
-    if (!entropy || !out) return false;
-    auto* rng = entropy->rng;
-    if (rng && rng->GetRNG && rng->GetRNG(rng, nullptr, bytes, out) == EFI_SUCCESS) {
-        entropy->last = EntropySource::Efi;
-        return true;
+    auto& entropy = *static_cast<LoaderEntropy*>(context);
+    auto* rng = entropy.rng;
+    if (!rng || !rng->GetRNG) return false;
+    entropy.rngStatus = rng->GetRNG(rng, nullptr, bytes, out);
+    return entropy.rngStatus == EFI_SUCCESS;
+}
+
+bool ReadRdRand(void*, uint8_t* out, uint16_t bytes) { return RdRandBytes(out, bytes); }
+
+bool ReadTpmRandom(void* context, uint8_t* out, uint16_t bytes)
+{
+    auto& entropy = *static_cast<LoaderEntropy*>(context);
+    if (!entropy.tpm || entropy.tpmBroken) return false;
+    entropy.tpmTried = true;
+    entropy.tpmResult = tpm2::GetRandom(*entropy.tpm, out, bytes);
+    entropy.tpmBroken = !entropy.tpmResult.Ok();   // do not keep asking a failing TPM
+    return entropy.tpmResult.Ok();
+}
+
+bool MixEntropy(LoaderEntropy* entropy, uint8_t* out, uint32_t bytes, unsigned minimumSources)
+{
+    if (!entropy) return false;
+    const EntropySourceFn sources[3] = {
+        {EntropyEfi, ReadEfiRng, entropy}, {EntropyRdRand, ReadRdRand, nullptr}, {EntropyTpm, ReadTpmRandom, entropy}};
+    uint8_t mixed = 0;
+    if (!MixEntropySources(sources, 3, out, bytes, minimumSources, mixed)) {
+        entropy->failed = true;
+        return false;
     }
-    if (RdRandBytes(out, bytes)) {
-        entropy->last = EntropySource::RdRand;
-        return true;
-    }
-    brook_crypt_wipe(out, bytes);
-    entropy->failed = true;
-    return false;
+    entropy->sources = mixed;
+    return true;
+}
+
+// Policy-session nonces (not secret): any one source.
+bool RandomNonce(void* context, uint8_t* out, uint32_t bytes)
+{
+    return MixEntropy(static_cast<LoaderEntropy*>(context), out, bytes, 1);
+}
+
+// Enrolment secrets and slot nonces: at least two independent sources.
+bool RandomSecret(void* context, uint8_t* out, uint32_t bytes)
+{
+    return MixEntropy(static_cast<LoaderEntropy*>(context), out, bytes, 2);
 }
 
 class MeasuredTransport final : public tpm2::Transport {
@@ -247,6 +286,7 @@ public:
 
 private:
     bool Fault(TransportFault why, uint32_t code) {
+        if (code == tpm2::cc::GetRandom) return false;   // reported as tpmrng=
         fault = why;
         faultCommand = code;
         return false;
@@ -449,7 +489,8 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
     MeasuredTransport transport(measurement, bs);
     LoaderEntropy entropy;
     entropy.rng = GetRng(bs);
-    WipedTpmClient session{{transport, Random, &entropy}};
+    entropy.tpm = &transport;
+    WipedTpmClient session{{transport, RandomNonce, &entropy}};
     auto& client = session.client;
     uint8_t pcrs[3][tpm2::DigestBytes];
     if (!client.PcrRead(tpm2::DefaultPcrMask, pcrs).Ok())
@@ -462,8 +503,12 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
     BootVolumeAttempt result{BootVolumeStatus::Ready};
     const auto report = [&] {
         transport.Report(result.tpm);
-        result.tpm.entropy = entropy.last;
+        result.tpm.entropySources = entropy.sources;
         result.tpm.entropyFailed = entropy.failed;
+        result.tpm.efiRngLocated = entropy.rng != nullptr;
+        result.tpm.efiRngStatus = entropy.rngStatus;
+        result.tpm.tpmRngTried = entropy.tpmTried;
+        result.tpm.tpmRng = entropy.tpmResult;
         result.tpm.retries = client.Retries();
     };
     if (TpmUnlock(client, scratch.header, key.bytes, result.tpm)) {
@@ -486,7 +531,7 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
             result.recoveryKey = recovered.slot >= 0 &&
                 brkvol_slot_factors(&scratch.header, unsigned(recovered.slot)) == BRKVOL_F_RECOVERY;
             const auto resealed = tpm2::ResealTpmOnly(client, scratch.header, recovered, key.bytes,
-                                                      Random, &entropy, writes, BootEnrollTpmOnly);
+                                                      RandomSecret, &entropy, writes, BootEnrollTpmOnly);
             result.reseal = resealed.step;
             result.enrolled = resealed.enrolled;
             result.tpm.resealRan = true;
