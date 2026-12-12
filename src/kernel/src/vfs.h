@@ -315,7 +315,7 @@ bool VfsRootMountNameAt(uint32_t index, char* out, uint32_t outSize);
 struct VfsMountSnapshot {
     char mountPoint[512];
     char fsType[16];
-    bool used, systemInternal;
+    bool used, systemInternal, readOnly;
     uint64_t publication;
     uint8_t drive;
 };

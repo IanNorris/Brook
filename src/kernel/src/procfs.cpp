@@ -2126,7 +2126,7 @@ static Vnode* GenMounts()
         p = AppendStr(p, snap.mountPoint);
         *p++ = ' ';
         p = AppendStr(p, snap.fsType);
-        p = AppendStr(p, " rw 0 0\n");
+        p = AppendStr(p, snap.readOnly ? " ro 0 0\n" : " rw 0 0\n");
     }
     *p = '\0';
     VfsMountNamespaceRelease(ns);

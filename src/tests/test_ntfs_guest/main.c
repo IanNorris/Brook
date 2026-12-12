@@ -151,12 +151,14 @@ static void copy_tree(const char* source, const char* target, const char* rel, b
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         char from[4096], to[4096], name[4096];
         snprintf(from, sizeof(from), "%s/%s", source, entry->d_name);
-        snprintf(to, sizeof(to), "%s/%s", target, entry->d_name);
+        // An empty target means "read and hash only" all the way down.
+        if (target[0]) snprintf(to, sizeof(to), "%s/%s", target, entry->d_name);
+        else to[0] = 0;
         snprintf(name, sizeof(name), "%s%s%s", rel, *rel ? "/" : "", entry->d_name);
         struct stat st;
         if (lstat(from, &st) != 0) { fail("lstat", from, errno); continue; }
         if (S_ISDIR(st.st_mode)) {
-            if (target[0] && mkdir(to, 0755) != 0) { fail("mkdir-copy", to, errno); continue; }
+            if (to[0] && mkdir(to, 0755) != 0) { fail("mkdir-copy", to, errno); continue; }
             copy_tree(from, to, name, hash);
             continue;
         }
@@ -215,7 +217,11 @@ int main(void)
     FILE* mounts = fopen("/proc/mounts", "r");
     if (mounts) {
         char line[512];
-        while (fgets(line, sizeof(line), mounts)) if (strstr(line, "ntfs")) out(true, "NTFS_PROC_MOUNTS %s", line);
+        while (fgets(line, sizeof(line), mounts)) {
+            if (!strstr(line, "ntfs")) continue;
+            out(true, "NTFS_PROC_MOUNTS %s", line);
+            if (!strstr(line, " ro ")) fail("proc-mounts-not-ro", line, 0);
+        }
         fclose(mounts);
     }
     if (!find_ntfs_mount("virtio0p1", gpt, sizeof(gpt))) { fail("automount-gpt", gpt, errno); }
