@@ -361,6 +361,20 @@ when the Intel render path is enabled, both capsule binaries exist and
 desktop layers. The decision, the renderer's capabilities, handoff
 attach/detach and the compositor's `glass: path=` result all go to KLog.
 
+The renderer also needs a Vulkan driver that runs on Broadwell: the Brook
+HasVK ICD at `/nix/system/graphics/intel-vulkan-26.0.6-brook1`, which the
+hardware store builder seeds and the kernel selects with `VK_DRIVER_FILES`.
+Without it the loader finds only the profile's stock Mesa. ANV has no
+Broadwell support, and stock HasVK refuses to create a device while
+`I915_PARAM_HAS_EXEC_CAPTURE` is 0. So Glass is skipped by default
+(`brook_icd=0` in the KLog decision line). A file at
+`/nix/var/brook/glass-stock-hasvk` opts in to stock HasVK. The i915 shim
+then reports exec capture to the authorized boot renderer only, and accepts
+the flag as a bounded hint, as it already does. As a fail-safe, the renderer
+exits with status 79 after three failed Vulkan device creations without a
+success (`DESKTOP_RENDERER_NO_VULKAN`). After three such exits in a row the
+supervisor stops restarting it (`DESKTOP_SUPERVISOR_GIVE_UP`).
+
 ### One-shot primary trial
 
 In the local `[slots]` section, `trial=B` (or `A`) names the slot other

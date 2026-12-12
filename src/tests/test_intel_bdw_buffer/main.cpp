@@ -2463,6 +2463,9 @@ int main(){
     user.submit=UserSubmit;assert(BdwIntelRenderIoctl(f,getCmd,getArg,user)==0 && parameter==1);
     get.param=55;assert(BdwIntelRenderIoctl(f,getCmd,getArg,user)==0 && parameter==1);
     get.param=45;assert(BdwIntelRenderIoctl(f,getCmd,getArg,user)==0 && parameter==0);
+    // Exec capture is reported only on the explicit hint (generic Dell stock HasVK).
+    user.execCaptureHint=true;parameter=-1;assert(BdwIntelRenderIoctl(f,getCmd,getArg,user)==0 && parameter==1);
+    user.execCaptureHint=false;
     assert(BdwIntelRenderIoctl(f,capCmd,capArg,user)==0 && capability.value==3);
     capability.id=0x13;assert(BdwIntelRenderIoctl(f,capCmd,capArg,user)==0 && capability.value==1);
     capability.id=0x14;assert(BdwIntelRenderIoctl(f,capCmd,capArg,user)==0 && capability.value==0);

@@ -112,7 +112,7 @@ target_compile_options(test_generic_startup_glass PRIVATE -Wall -Wextra -Werror 
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_include_directories(test_generic_startup_glass PRIVATE "${BROOK_ROOT}/src/shared")
-foreach(mode default recovery headless desktop-failed glass-opt-out glass-no-intel glass-no-renderer glass-late-bootstrap)
+foreach(mode default recovery headless desktop-failed glass-opt-out glass-no-intel glass-no-renderer glass-late-bootstrap glass-no-icd glass-stock-hasvk)
     add_test(NAME test_generic_startup_glass_${mode} COMMAND test_generic_startup_glass ${mode})
 endforeach()
 add_host_test(test_generic_storage_boot)

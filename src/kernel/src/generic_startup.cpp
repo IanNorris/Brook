@@ -112,6 +112,8 @@ void ConfigureLateNetwork(void*) {
 }
 
 #if defined(BROOK_GENERIC_DELL_GLASS)
+bool glassExecCaptureHint = false;
+
 bool CapsuleExecutable(const char* path) {
     VnodeStat info{};
     return !VfsLstatPath(path, &info) && CapsuleRegularFile(info) && info.size;
@@ -133,11 +135,17 @@ void StartCapsuleGlass() {
     }
     const bool supervisor = CapsuleExecutable(GenericGlassSupervisorPath);
     const bool renderer = CapsuleExecutable(GenericGlassRendererPath);
-    const auto decision = GenericChooseGlass(optedOut, intel, supervisor, renderer);
-    KLog("glass: generic Dell renderer %s (opt_out=%u intel_render=%u vksup=%u vkrender=%u)",
+    // The same check that puts VK_DRIVER_FILES in the launch environment.
+    const bool brookIcd = ShellDellVulkanAvailable();
+    VnodeStat stockMarker{};
+    const bool stockHasvk = VfsLstatPath(GenericGlassStockHasvkPath, &stockMarker) == 0;
+    const auto decision = GenericChooseGlass(optedOut, intel, supervisor, renderer, brookIcd, stockHasvk);
+    KLog("glass: generic Dell renderer %s (opt_out=%u intel_render=%u vksup=%u vkrender=%u brook_icd=%u stock_hasvk=%u)",
          GenericGlassStartName(decision), unsigned(optedOut), unsigned(intel),
-         unsigned(supervisor), unsigned(renderer));
-    if (decision != GenericGlassStart::Start || !ShutdownLaunchAllowed()) return;
+         unsigned(supervisor), unsigned(renderer), unsigned(brookIcd), unsigned(stockHasvk));
+    if (!GenericGlassStarts(decision) || !ShutdownLaunchAllowed()) return;
+    if (decision == GenericGlassStart::StartStockHasvk)
+        __atomic_store_n(&glassExecCaptureHint, true, __ATOMIC_RELEASE);
     const int status = ShellExecString(GenericGlassStartLine);
     KLog("glass: generic Dell renderer start status=%d (%s)", status, GenericGlassStartLine);
 }
@@ -257,6 +265,9 @@ void GenericStartupAfterCheckedStore() {
 }
 
 bool GenericDesktopReady() { return __atomic_load_n(&desktopReady, __ATOMIC_ACQUIRE); }
+#if defined(BROOK_GENERIC_DELL_GLASS)
+bool GenericGlassExecCaptureHint() { return __atomic_load_n(&glassExecCaptureHint, __ATOMIC_ACQUIRE); }
+#endif
 
 } // namespace brook
 #endif

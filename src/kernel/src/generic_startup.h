@@ -24,27 +24,51 @@ inline constexpr size_t GenericMachineIdBytes = 33;
 inline constexpr char GenericGlassSupervisorPath[] = "/boot/VKSUP.ELF";
 inline constexpr char GenericGlassRendererPath[] = "/boot/VKRENDER.ELF";
 inline constexpr char GenericGlassOptOutPath[] = "/nix/var/brook/no-glass";
+// The renderer needs the Brook HasVK ICD (/nix/system/graphics/...-brook1,
+// seeded by the hardware store builder; the kernel then sets VK_DRIVER_FILES).
+// Without it the Vulkan loader finds only the profile's stock Mesa: ANV has no
+// Broadwell, and stock HasVK refuses to start while I915_PARAM_HAS_EXEC_CAPTURE
+// is 0, so the renderer would retry device creation forever. This opt-in marker
+// starts Glass anyway and reports HAS_EXEC_CAPTURE=1 to the boot renderer only
+// (the kernel already accepts EXEC_OBJECT_CAPTURE as a bounded hint).
+inline constexpr char GenericGlassStockHasvkPath[] = "/nix/var/brook/glass-stock-hasvk";
 inline constexpr char GenericGlassStartLine[] =
     "run --service --once --console --uid 1000 /boot/VKSUP.ELF --async-partial /boot/VKRENDER.ELF";
 
-enum class GenericGlassStart : uint8_t { Start, OptedOut, IntelRenderOff, CapsuleIncomplete };
+enum class GenericGlassStart : uint8_t { Start, StartStockHasvk, OptedOut, IntelRenderOff, CapsuleIncomplete, NoVulkanIcd };
 
 inline constexpr GenericGlassStart GenericChooseGlass(bool optedOut, bool intelRender, bool supervisor,
-                                                      bool renderer) {
+                                                      bool renderer, bool brookIcd, bool stockHasvk) {
     if (optedOut) return GenericGlassStart::OptedOut;
     if (!intelRender) return GenericGlassStart::IntelRenderOff;
-    return supervisor && renderer ? GenericGlassStart::Start : GenericGlassStart::CapsuleIncomplete;
+    if (!supervisor || !renderer) return GenericGlassStart::CapsuleIncomplete;
+    if (brookIcd) return GenericGlassStart::Start;
+    return stockHasvk ? GenericGlassStart::StartStockHasvk : GenericGlassStart::NoVulkanIcd;
+}
+inline constexpr bool GenericGlassStarts(GenericGlassStart decision) {
+    return decision == GenericGlassStart::Start || decision == GenericGlassStart::StartStockHasvk;
 }
 
 inline constexpr const char* GenericGlassStartName(GenericGlassStart decision) {
     switch (decision) {
     case GenericGlassStart::Start: return "starting the capsule renderer";
+    case GenericGlassStart::StartStockHasvk:
+        return "starting the capsule renderer on stock HasVK (/nix/var/brook/glass-stock-hasvk; exec capture reported)";
+    case GenericGlassStart::NoVulkanIcd:
+        return "skipped: no Brook HasVK ICD at /nix/system/graphics/intel-vulkan-26.0.6-brook1 "
+               "(stage it, or opt in with /nix/var/brook/glass-stock-hasvk)";
     case GenericGlassStart::OptedOut: return "skipped: /nix/var/brook/no-glass present";
     case GenericGlassStart::IntelRenderOff: return "skipped: Intel render path not enabled this boot";
     case GenericGlassStart::CapsuleIncomplete: return "skipped: capsule lacks /boot/VKSUP.ELF or /boot/VKRENDER.ELF";
     }
     return "?";
 }
+
+#if defined(BROOK_GENERIC_DELL_GLASS)
+// True once the startup worker chose StartStockHasvk: the i915 shim then
+// reports HAS_EXEC_CAPTURE to the authorized boot renderer.
+bool GenericGlassExecCaptureHint();
+#endif
 
 inline constexpr bool GenericMachineIdValid(const char* bytes, size_t count) {
     if (!bytes || count != GenericMachineIdBytes || bytes[count - 1] != '\n') return false;

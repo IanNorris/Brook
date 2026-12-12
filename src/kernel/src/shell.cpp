@@ -358,6 +358,7 @@ static bool DellVulkanAvailable() {
     }
     return true;
 }
+bool ShellDellVulkanAvailable() { return DellVulkanAvailable(); }
 static bool DellMesaAvailable() {
     const char* paths[]={
         "/nix/store/9kypdl7xqn01sis0ly591wmnsa7hm509-mesa-26.0.6/lib/dri/iris_dri.so",

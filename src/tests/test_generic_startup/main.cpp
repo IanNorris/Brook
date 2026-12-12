@@ -39,6 +39,7 @@ NetIf network{};
 Process thread{};
 // Generic Dell Glass (BROOK_GENERIC_DELL_GLASS builds only).
 bool glassOptOut = false, glassIntel = true, glassSupervisor = true, glassRenderer = true;
+bool glassIcd = true, glassStock = false;
 
 unsigned Count(const char* event) {
     unsigned total = 0;
@@ -100,6 +101,10 @@ int VfsLstatPath(const char* path, VnodeStat* out) {
     if (!std::strcmp(path, GenericGlassOptOutPath)) {
         events.emplace_back("glass-opt-out-stat");
         return glassOptOut ? 0 : -2;
+    }
+    if (!std::strcmp(path, GenericGlassStockHasvkPath)) {
+        events.emplace_back("glass-stock-stat");
+        return glassStock ? 0 : -2;
     }
     if (!std::strcmp(path, GenericGlassSupervisorPath) || !std::strcmp(path, GenericGlassRendererPath)) {
         const bool present = !std::strcmp(path, GenericGlassSupervisorPath) ? glassSupervisor : glassRenderer;
@@ -193,6 +198,7 @@ int ShellExecCheckedDesktop() {
     return desktopResult;
 }
 bool BdwRenderExperimentEnabled() { return glassIntel; }
+bool ShellDellVulkanAvailable() { events.emplace_back("glass-icd-check"); return glassIcd; }
 // Late bootstrap: the render path is configured but not yet ready at startup.
 bool glassLate = false;
 bool BdwAutomaticRenderRequested() { return glassLate; }
@@ -234,11 +240,18 @@ int main(int argc, char** argv) {
     glassLate = profile == "glass-late-bootstrap";
     glassIntel = profile != "glass-no-intel" && !glassLate;
     glassRenderer = profile != "glass-no-renderer";
-    static_assert(GenericChooseGlass(false, true, true, true) == GenericGlassStart::Start);
-    static_assert(GenericChooseGlass(true, true, true, true) == GenericGlassStart::OptedOut);
-    static_assert(GenericChooseGlass(false, false, true, true) == GenericGlassStart::IntelRenderOff);
-    static_assert(GenericChooseGlass(false, true, false, true) == GenericGlassStart::CapsuleIncomplete);
-    static_assert(GenericChooseGlass(false, true, true, false) == GenericGlassStart::CapsuleIncomplete);
+    glassIcd = profile != "glass-no-icd" && profile != "glass-stock-hasvk";
+    glassStock = profile == "glass-stock-hasvk";
+    static_assert(GenericChooseGlass(false, true, true, true, true, false) == GenericGlassStart::Start);
+    static_assert(GenericChooseGlass(false, true, true, true, true, true) == GenericGlassStart::Start);
+    static_assert(GenericChooseGlass(true, true, true, true, true, true) == GenericGlassStart::OptedOut);
+    static_assert(GenericChooseGlass(false, false, true, true, true, true) == GenericGlassStart::IntelRenderOff);
+    static_assert(GenericChooseGlass(false, true, false, true, true, true) == GenericGlassStart::CapsuleIncomplete);
+    static_assert(GenericChooseGlass(false, true, true, false, true, true) == GenericGlassStart::CapsuleIncomplete);
+    static_assert(GenericChooseGlass(false, true, true, true, false, false) == GenericGlassStart::NoVulkanIcd);
+    static_assert(GenericChooseGlass(false, true, true, true, false, true) == GenericGlassStart::StartStockHasvk);
+    static_assert(GenericGlassStarts(GenericGlassStart::Start) && GenericGlassStarts(GenericGlassStart::StartStockHasvk));
+    static_assert(!GenericGlassStarts(GenericGlassStart::NoVulkanIcd));
     const bool recovery = profile == "recovery" || profile == "recovery-invalid" ||
                           profile == "recovery-early" || profile == "recovery-keyless" ||
                           profile == "identity-recovery";
@@ -339,9 +352,12 @@ int main(int argc, char** argv) {
     assert(Count("identity-unavailable") == unsigned(desktop && !publishesIdentity));
 #if defined(BROOK_GENERIC_DELL_GLASS)
     assert(Count("glass-bootstrap") == unsigned(glassLate && desktop));
-    const bool glass = desktop && !glassOptOut && glassIntel && glassSupervisor && glassRenderer;
+    const bool reached = desktop && !glassOptOut && glassIntel && glassSupervisor && glassRenderer;
+    const bool glass = reached && (glassIcd || glassStock);
     assert(Count("glass-opt-out-stat") == unsigned(desktop));
+    assert(Count("glass-icd-check") == unsigned(desktop));
     assert(Count("glass-start") == unsigned(glass));
+    assert(GenericGlassExecCaptureHint() == (glass && !glassIcd));
 #else
     assert(!Count("glass-opt-out-stat") && !Count("glass-start"));
 #endif

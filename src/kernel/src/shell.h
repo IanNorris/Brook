@@ -61,6 +61,9 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
 //
 // Returns a NULL-terminated array of "KEY=VALUE" strings.
 const char* const* ShellGetDefaultEnvp();
+// The Dell's Brook HasVK ICD passes its ownership checks; with the Intel render
+// path on, ShellGetDefaultEnvp() then selects it through VK_DRIVER_FILES.
+bool ShellDellVulkanAvailable();
 // Set (for the rest of the boot) once `nv-xwayland-dri3` is on and the selected
 // profile's marker is a trusted store file; read with an atomic load.
 const bool* ShellXwaylandDri3Admission();
