@@ -7,6 +7,8 @@
 #include "intel_bdw_submission_timing.h"
 #include "intel_bdw_worker_stats.h"
 #include "intel_bdw_poll_pacer.h"
+#include "intel_bdw_worker_summary.h"
+#include "intel_bdw_exec_snapshot.h"
 #include "hda_dell_inventory.h"
 #include "boot_protocol/boot_protocol.h"
 #include "boot_features.h"
@@ -1261,6 +1263,26 @@ static BdwRenderAttemptView BdwRenderAttemptViewOf(const BdwForcewakeAdapterResu
     v.executeAttempted=run.attempted;v.pollYieldFailed=run.pollYieldFailed;
     return v;
 }
+#if !defined(BROOK_HOST_TEST)
+// One KLog line per minute while RCS jobs run (release kernels have no
+// diagnostic bridge commands): job rate, size, prepare cost, pages still
+// clflushed by cache syncs (0 with coherent render) and render page reuse.
+static void NoteWorkerSummary(uint64_t khz,uint32_t pages,uint64_t prepareTicks){
+    static BdwWorkerSummary summary;static BdwWorkerSummarySample totals{};
+    ++totals.jobs;totals.pages+=pages;totals.prepareUs+=khz?prepareTicks*1000/khz:0;
+    totals.flushedPages=BdwExecSnapshotFlushedPagesTotal();
+    uint32_t pooled=0;uint64_t hits=0,misses=0,overflow=0;BdwRetainedRenderPagePoolStats(pooled,hits,misses,overflow);
+    totals.poolHits=hits;totals.poolMisses=misses;
+    BdwWorkerSummarySample d{};uint64_t elapsed=0;
+    if(!summary.Due(ApicTickCount(),totals,60000,d,elapsed))return;
+    KPrintf("gpu-submit: summary %lus jobs=%lu jobs_per_s=%lu pages_per_job=%lu prepare_us_per_job=%lu\n",
+        elapsed/1000,d.jobs,elapsed?d.jobs*1000/elapsed:0,BdwWorkerSummaryPerJob(d.pages,d.jobs),
+        BdwWorkerSummaryPerJob(d.prepareUs,d.jobs));
+    KPrintf("gpu-submit:  coherent=%u flushed_pages=%lu flushed_per_job=%lu pool=%u pool_hits=%lu pool_misses=%lu pool_overflow=%lu\n",
+        unsigned(BdwExecSnapshotCoherentRenderBuilt()),d.flushedPages,BdwWorkerSummaryPerJob(d.flushedPages,d.jobs),
+        pooled,d.poolHits,d.poolMisses,overflow);
+}
+#endif
 static BdwSubmissionOutcome ExecuteRetainedWorker(BdwExecSnapshot* snapshot,bool contextTest){
 #if defined(BROOK_BDW_VIDEO_ENGINE) && defined(BROOK_SSD_AUTO_RECOVERY)
     // I915_EXEC_BSD jobs never reach the render path. (Without the build
@@ -1296,6 +1318,11 @@ static BdwSubmissionOutcome ExecuteRetainedWorker(BdwExecSnapshot* snapshot,bool
     if(nonce==~uint32_t{0})return {false,true};
     const uint64_t hangPrepareTsc=BdwHangTsc(); // hang breadcrumb time base
     ohStep(BdwOhEntry);
+#if !defined(BROOK_HOST_TEST)
+    // Recycle the render image and table pages between jobs (idempotent).
+    BdwRetainedRenderPagePoolEnable();
+#endif
+    const uint64_t summaryPrepareStart=BdwOverheadTicks();
     auto* memory=static_cast<uint32_t*>(kmalloc(20*4096));if(!memory)return {false,true};
     auto& context=*reinterpret_cast<uint32_t (*)[20*1024]>(memory);
     struct ContextGuard {BdwGpuContext* owner;bool active=false;
@@ -1357,6 +1384,7 @@ static BdwSubmissionOutcome ExecuteRetainedWorker(BdwExecSnapshot* snapshot,bool
         if(prepared!=BdwPrepareOutcome::Ready){kfree(memory);PanicWorkerStage(reason?reason:"prepare",snapshot);}
     }
     ohStep(BdwOhPrepare);
+    const uint64_t summaryPrepareTicks=BdwOverheadTicks()-summaryPrepareStart;
 #if defined(BROOK_GPU_SUBMISSION_TIMING)
     const uint64_t preparedTicks=tick();
 #endif
@@ -1541,6 +1569,11 @@ static BdwSubmissionOutcome ExecuteRetainedWorker(BdwExecSnapshot* snapshot,bool
     BdwWorkerStatsRender(run.pollYields,run.completionPollYields,run.pollYieldTicks,
         run.pollSpins,run.completionPollSpins,run.pollSpinTicks,
         run.statsFrequencySamples!=0,run.statsIssueStatus,run.statsEndStatus);
+#endif
+#if !defined(BROOK_HOST_TEST)
+    NoteWorkerSummary(tsc.khz,BdwExecSnapshotPageCount(snapshot),summaryPrepareTicks);
+#else
+    (void)summaryPrepareTicks;
 #endif
     if(owner){
         if(!BdwGpuContextFinish(owner,&context,true)){kfree(memory);PanicWorkerStage("context-finish",snapshot);}

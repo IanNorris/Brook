@@ -446,6 +446,10 @@ bool BdwExecSnapshotUseCoherentRender(BdwExecSnapshot* snapshot) {
     return true;
 }
 #endif
+// Pages clflushed by job cache syncs since boot (device and retirement
+// directions); read relaxed by the gpu-submit summary.
+static uint64_t g_flushedPages=0;
+uint64_t BdwExecSnapshotFlushedPagesTotal(){return __atomic_load_n(&g_flushedPages,__ATOMIC_RELAXED);}
 static bool SyncSnapshotCpuCache(const BdwExecSnapshot& snapshot,uint64_t& flushedPages,
                                  [[maybe_unused]] bool forDevice) {
     flushedPages=0;
@@ -472,6 +476,7 @@ static bool SyncSnapshotCpuCache(const BdwExecSnapshot& snapshot,uint64_t& flush
         (void)BdwGpuBufferPages(buffer,pages);
         flushedPages+=pages;
     }
+    __atomic_fetch_add(&g_flushedPages,flushedPages,__ATOMIC_RELAXED);
 #ifdef BROOK_BDW_COHERENT_RENDER
     // Preserve CPU ordering across the submission and retirement boundaries
     // independently of whether a particular object needed a cache flush.

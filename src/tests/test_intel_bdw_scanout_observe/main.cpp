@@ -71,6 +71,11 @@ bool BdwGpuContextFinish(BdwGpuContext* context,const uint32_t (*saved)[20*1024]
     contextActive[n-1]=false;if(!stopped)contextPoisoned[n-1]=true;
     if(stopped && saved)contextValues[n-1]=(*saved)[0];return stopped;
 }
+static unsigned poolEnables=0;
+void BdwRetainedRenderPagePoolEnable(){++poolEnables;}
+void BdwRetainedRenderPagePoolStats(uint32_t& pooled,uint64_t& hits,uint64_t& misses,uint64_t& overflow){
+    pooled=0;hits=misses=overflow=0;}
+uint64_t BdwExecSnapshotFlushedPagesTotal(){return 0;}
 bool BdwReprepareRetainedSubmission(const uint32_t (*saved)[20*1024],uint32_t nonce){
     if(reprepareFail)return false;
     if(scenario>=84 && saved && reprepareCount<3)reprepareValues[reprepareCount++]=(*saved)[0];
@@ -370,6 +375,7 @@ int main(){
         assert(BdwExecuteRetainedContextWorkerSnapshot(nullptr,b).success);
         assert(BdwExecuteRetainedContextWorkerSnapshot(nullptr,a).success);
         assert(reprepareCount==3 && reprepareValues[0]==0x1235 && reprepareValues[1]==0x1235 && reprepareValues[2]==0x1236);
+        assert(poolEnables==3); // each worker job keeps the render page pool enabled
         assert(contextValues[0]==0x1238 && contextValues[1]==0x1237 && !contextActive[0] && !contextActive[1]);
         _exit(0);}
         int status=0;assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);}

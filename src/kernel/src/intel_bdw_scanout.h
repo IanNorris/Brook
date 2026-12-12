@@ -134,6 +134,11 @@ bool BdwReleaseRetainedGemProbe();
 void BdwFailRetainedGemProbe();
 bool BdwReprepareRetainedGemProbe();
 bool BdwReprepareRetainedSubmission(const uint32_t (*saved)[20*1024],uint32_t nonce);
+// Per-job render image and PPGTT table pages are reused by the render
+// allocator instead of cycling through the PMM quarantine (worker only;
+// idempotent). Stats: pooled page count and hit/miss/return/overflow totals.
+void BdwRetainedRenderPagePoolEnable();
+void BdwRetainedRenderPagePoolStats(uint32_t& pooled,uint64_t& hits,uint64_t& misses,uint64_t& overflow);
 bool BdwReuseRetainedRenderScratch(BdwOwnedPage& out,BdwGgttReservation& reservation);
 #endif
 struct BdwRenderExecutionBackend;
