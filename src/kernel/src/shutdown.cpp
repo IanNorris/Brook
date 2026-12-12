@@ -1,4 +1,5 @@
 #include "shutdown.h"
+#include "platform/hardware_ids.h"
 #include "boot_stick.h"
 #include "system_notification.h"
 #include "hda_observe.h"
@@ -895,7 +896,7 @@ void ShutdownConfigure() {
 #if defined(BROOK_EFI_SHUTDOWN_TEST)
     char injection[2]{};
     if(FwCfgReadFile("opt/brook/usb-reset-inject",injection,sizeof(injection))==1 && injection[0]=='1') {
-        UsbBootReportReset(0x8086,0x9cb1,static_cast<uint32_t>(XhciResetPhase::ExistingReset),
+        UsbBootReportReset(platform::IntelVendor,platform::LynxPointLpXhciDevice,static_cast<uint32_t>(XhciResetPhase::ExistingReset),
             static_cast<uint32_t>(XhciResetError::Timeout),2,0x11,0x11,true,10002);
         SerialPuts("USB_BOOT_RESET_TEST_INJECTED\n");
     }

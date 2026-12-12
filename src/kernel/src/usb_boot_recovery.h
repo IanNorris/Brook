@@ -1,5 +1,6 @@
 #pragma once
 #include "usb_boot_health.h"
+#include "platform/hardware_ids.h"
 #include "../../drivers/xhci/xhci_controller_reset.h"
 
 namespace brook {
@@ -11,7 +12,7 @@ struct UsbBootRecoveryPolicy {
                         const UsbBootResetReport& report) {
         if (!enabled || decided || bootMs<60000) return false;
         decided=true;
-        return powerOffAvailable && reportAvailable && report.vendor==0x8086 && report.device==0x9cb1 &&
+        return powerOffAvailable && reportAvailable && platform::LynxPointLpXhciIds(report.vendor,report.device) &&
             report.phase==static_cast<uint32_t>(XhciResetPhase::ExistingReset) &&
             report.error==static_cast<uint32_t>(XhciResetError::Timeout) &&
             (report.command&2) && report.statusNowValid && report.elapsedMs>=10000;

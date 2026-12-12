@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "smbios_dmi.h"
+#include "hardware_ids.h"
 
 namespace brook::platform {
 
@@ -119,32 +120,7 @@ inline bool PciExact(const PlatformIdentity& id, uint16_t vendor, uint16_t devic
     return false;
 }
 
-// ---- named hardware tuples ---------------------------------------------
-// The exact identities Brook's hardware-specific code was written against.
-// Call sites use these instead of inline vendor/device constants.
-
-// Dell XPS 13 9343 Broadwell GT2 iGPU: 00:02.0 8086:1616 rev 9, 1028:0665.
-constexpr uint16_t BdwGt2Vendor = 0x8086, BdwGt2Device = 0x1616;
-constexpr uint8_t BdwGt2DellRevision = 9;
-constexpr uint16_t DellSubVendor = 0x1028, Xps9343SubDevice = 0x0665;
-constexpr bool BdwGt2DellIds(uint16_t vendor, uint16_t device, uint8_t revision, uint16_t subVendor,
-                             uint16_t subDevice) {
-    return vendor == BdwGt2Vendor && device == BdwGt2Device && revision == BdwGt2DellRevision &&
-           subVendor == DellSubVendor && subDevice == Xps9343SubDevice;
-}
-// The same GPU, any revision (callers that also check class and header).
-constexpr bool BdwGt2DellBoardIds(uint16_t vendor, uint16_t device, uint16_t subVendor, uint16_t subDevice) {
-    return vendor == BdwGt2Vendor && device == BdwGt2Device && subVendor == DellSubVendor &&
-           subDevice == Xps9343SubDevice;
-}
-// NVIDIA TU104 (RTX 2080 desktop): 10de:1e87.
-constexpr uint16_t NvidiaVendor = 0x10de, Tu104Device = 0x1e87;
-constexpr bool Tu104Ids(uint16_t vendor, uint16_t device) { return vendor == NvidiaVendor && device == Tu104Device; }
-// Lynx Point-LP xHCI (the Dell's USB controller): 8086:9cb1.
-constexpr uint16_t IntelVendor = 0x8086, LynxPointLpXhciDevice = 0x9cb1;
-constexpr bool LynxPointLpXhciIds(uint16_t vendor, uint16_t device) {
-    return vendor == IntelVendor && device == LynxPointLpXhciDevice;
-}
+// Named hardware tuples (BdwGt2DellIds, Tu104Ids, ...): hardware_ids.h.
 
 // ---- named platform predicates -----------------------------------------
 

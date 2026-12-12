@@ -72,6 +72,29 @@ static void TestPciHelpers() {
     static_assert(BdwGt2DellBoardIds(0x8086, 0x1616, 0x1028, 0x0665));
     static_assert(Tu104Ids(0x10de, 0x1e87) && !Tu104Ids(0x10de, 0x1e84));
     static_assert(LynxPointLpXhciIds(0x8086, 0x9cb1) && !LynxPointLpXhciIds(0x8086, 0x9c31));
+    // Step 3 call-site tuples (intel_vtd_observe, display_power, dell_i2c_probe, hda_observe).
+    static_assert(LynxPointLpLpcIds(0x8086, 0x9cc3) && !LynxPointLpLpcIds(0x8086, 0x9cc1));
+    static_assert(BdwHostBridgeDellIds(0x8086, 0x1604, 9, 0x1028, 0x0665));
+    static_assert(!BdwHostBridgeDellIds(0x8086, 0x1604, 8, 0x1028, 0x0665));
+    static_assert(!BdwHostBridgeDellIds(0x8086, 0x1616, 9, 0x1028, 0x0665));
+    static_assert(Xps9343SubsystemDword == 0x06651028);
+    static_assert(PciIdDword(IntelVendor, LynxPointLpHdaDevice) == 0x9ca08086);
+    static_assert(PciIdDword(NvidiaVendor, Tu104Device) == 0x1e8710de);
+    static_assert(BdwGt2Device == 0x1616 && BdwGt2DellRevision == 9);
+    // The device ids agree with the real Dell PCI inventory fixture (the
+    // fixture carries revision and subsystem ids only for the GPU).
+    {
+        const auto dell = fixtures::Dell(false);
+        bool bridge = false, lpc = false, hda = false;
+        for (uint32_t i = 0; i < dell.pciCount; ++i) {
+            const auto& q = dell.pci[i];
+            if (q.bus == 0 && q.dev == 0 && q.fn == 0 && q.vendor == IntelVendor && q.device == BdwHostBridgeDevice)
+                bridge = true;
+            if (q.bus == 0 && q.dev == 31 && q.fn == 0 && LynxPointLpLpcIds(q.vendor, q.device)) lpc = true;
+            if (q.vendor == IntelVendor && q.device == LynxPointLpHdaDevice) hda = true;
+        }
+        assert(bridge && lpc && hda);
+    }
 }
 
 static void TestAcpiOem() {

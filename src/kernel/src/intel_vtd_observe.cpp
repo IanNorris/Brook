@@ -1,4 +1,5 @@
 #include "intel_vtd_observe.h"
+#include "platform/hardware_ids.h"
 #include "intel_dmar_gpu.h"
 #include "hda_dell_inventory.h"
 #include "acpi.h"
@@ -25,10 +26,10 @@ bool ExactIdentity() {
     bool gpu=false,bridge=false;
     for(uint32_t i=0;i<PciBootInventoryCount();++i){PciBootEntry e{};if(!PciBootInventoryRead(i,&e))return false;
         const auto& d=e.device;
-        if(d.bus==0 && d.dev==2 && d.fn==0 && d.vendorId==0x8086 && d.deviceId==0x1616 &&
-           e.revision==9 && e.subsystemVendor==0x1028 && e.subsystemDevice==0x0665)gpu=true;
-        if(d.bus==0 && d.dev==0 && d.fn==0 && d.vendorId==0x8086 && d.deviceId==0x1604 &&
-           e.revision==9 && e.subsystemVendor==0x1028 && e.subsystemDevice==0x0665)bridge=true;
+        if(d.bus==0 && d.dev==2 && d.fn==0 &&
+           platform::BdwGt2DellIds(d.vendorId,d.deviceId,e.revision,e.subsystemVendor,e.subsystemDevice))gpu=true;
+        if(d.bus==0 && d.dev==0 && d.fn==0 &&
+           platform::BdwHostBridgeDellIds(d.vendorId,d.deviceId,e.revision,e.subsystemVendor,e.subsystemDevice))bridge=true;
     }
     return gpu && bridge;
 }

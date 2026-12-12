@@ -4,6 +4,7 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "kprintf.h"
+#include "platform/hardware_ids.h"
 #include "profiler.h"
 #include "pci.h"
 #if __has_include("nv_drm.h")
@@ -93,7 +94,7 @@ void DrmDiscoveryInitialize()
             index = 0; name = "renderD128"; driver = "virtio_gpu";
         } else if (pci.vendorId == 0x8086 && !pci.bus && pci.dev == 2 && !pci.fn && pci.classCode == 3) {
             index = 1; name = "renderD129"; driver = "i915";
-        } else if (pci.vendorId == 0x10de && pci.deviceId == 0x1e87 && pci.classCode == 3) {
+        } else if (platform::Tu104Ids(pci.vendorId, pci.deviceId) && pci.classCode == 3) {
             index = 2; name = "renderD130"; driver = "nouveau";
         } else {
             continue;

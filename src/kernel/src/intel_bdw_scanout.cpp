@@ -1,4 +1,5 @@
 #include "scheduler.h"
+#include "platform/hardware_ids.h"
 #include "intel_bdw_render_refusal.h"
 #include "intel_bdw_worker_overhead.h"
 #include "intel_bdw_scanout.h"
@@ -1971,7 +1972,8 @@ void BdwGopObserveConfigure(const BootProtocol* boot) {
         PciBootEntry e{};if(!PciBootInventoryRead(i,&e))return;
         const auto& d=e.device;
         if(d.bus!=0 || d.dev!=2 || d.fn!=0 || !e.bdwGraphics.captured || !(e.command&2))continue;
-        if(e.revision!=9 || e.subsystemVendor!=0x1028 || e.subsystemDevice!=0x0665 ||
+        if(e.revision!=platform::BdwGt2DellRevision || e.subsystemVendor!=platform::DellSubVendor ||
+           e.subsystemDevice!=platform::Xps9343SubDevice ||
            PciBarIsIo(d.bar[0]) || !PciBarIs64(d.bar[0]) || PciBarIsIo(d.bar[2]) || !PciBarIs64(d.bar[2]))return;
         const uint64_t bar0=PciBarMemBase32(d.bar[0])|(uint64_t(d.bar[1])<<32);
         const uint64_t bar2=PciBarMemBase32(d.bar[2])|(uint64_t(d.bar[3])<<32);

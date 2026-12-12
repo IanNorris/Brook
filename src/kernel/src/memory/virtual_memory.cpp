@@ -1,5 +1,6 @@
 #if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
 #include "../nv_bar1_pool.h"
+#include "platform/hardware_ids.h"
 #include "../pci.h"
 #endif
 #include "direct_map_limit.h"
@@ -455,7 +456,7 @@ static void PrepareNvBar1Wc(const BootProtocol* boot, EarlyFramebufferRange fb)
     if (!nvbar1::DisplayFits(boot->framebuffer.stride, boot->framebuffer.height, 0,
                              nvbar1::kWcEnd, nvbar1::kApertureBytes)) return;
     PciDevice gpu{};
-    if (!PciFindDevice(0x10de, 0x1e87, gpu) || gpu.classCode != 3 ||
+    if (!PciFindDevice(platform::NvidiaVendor, platform::Tu104Device, gpu) || gpu.classCode != 3 ||
         !(PciConfigRead16(gpu.bus, gpu.dev, gpu.fn, 4) & 2) ||
         (gpu.bar[1] & 15) != 12 || (gpu.bar[3] & 7) != 4) return;
     const uint64_t bar1 = uint64_t(gpu.bar[2]) << 32 | (gpu.bar[1] & ~15u);

@@ -1,4 +1,5 @@
 #include "display_power.h"
+#include "platform/hardware_ids.h"
 #include "intel_bdw_scanout_target.h"
 #include "pci.h"
 #include "memory/virtual_memory.h"
@@ -68,9 +69,9 @@ void DisplayPowerConfigure(const BootProtocol* boot) {
     bool lpt=false;PciBootEntry gpu{};bool found=false;
     for(uint32_t i=0;i<PciBootInventoryCount();++i){
         PciBootEntry e{};PciBootInventoryRead(i,&e);const auto& d=e.device;
-        if(d.vendorId==0x8086 && d.deviceId==0x9cc3 && d.classCode==6 && d.subclass==1)lpt=true;
-        if(d.vendorId==0x8086 && d.deviceId==0x1616 && d.classCode==3 &&
-           e.subsystemVendor==0x1028 && e.subsystemDevice==0x0665 && !(e.headerType&0x7f)){
+        if(platform::LynxPointLpLpcIds(d.vendorId,d.deviceId) && d.classCode==6 && d.subclass==1)lpt=true;
+        if(platform::BdwGt2DellBoardIds(d.vendorId,d.deviceId,e.subsystemVendor,e.subsystemDevice) &&
+           d.classCode==3 && !(e.headerType&0x7f)){
             gpu=e;found=true;
         }
     }

@@ -1,4 +1,5 @@
 #include "intel_bdw_refusal.h"
+#include "platform/hardware_ids.h"
 #include "intel_bdw_ioctl_trace.h"
 #include "intel_bdw_video.h"
 #if !defined(BROOK_HOST_TEST)
@@ -273,8 +274,8 @@ static int64_t RenderIoctl(BdwGpuFile* file,uint64_t cmd,uint64_t arg,const BdwI
         int32_t value=0;
         switch(p.param){
         // Publication is restricted to the matching live Dell PCI function.
-        case 4: value=0x1616;break; // CHIPSET_ID
-        case 32: value=9;break;     // REVISION
+        case 4: value=platform::BdwGt2Device;break;       // CHIPSET_ID
+        case 32: value=platform::BdwGt2DellRevision;break; // REVISION
         // HAS_BSD (10): 1 only while the VCS0 user-job executor is ready (VA-API
         // phase 1c: gate on and a self-test passed this boot). Otherwise 0, so
         // libva/i965 treat the engine as absent instead of seeing an error.

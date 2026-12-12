@@ -40,6 +40,7 @@
 // retried in the same boot. The direct nv-disp path and the GOP are not
 // touched: only GSP/SEC2 falcon registers are written.
 #include "nv_gsp_live.h"
+#include "platform/hardware_ids.h"
 #include "kernel_constinit.h"
 #include "nv_dp_rm.h"
 #include "nv_disp_underflow.h"
@@ -2056,7 +2057,7 @@ void AutostartRun(bool display, bool dispRm) {
         // TODO read them from RM (GR info) once a safe control is chosen.
         nvdrm::DeviceInfo d;
         const uint32_t boot0 = g_bus.rd32(0);
-        d.chipset = uint16_t((boot0 >> 20) & 0x1ff); d.revision = uint8_t(boot0 & 0xff); d.pci_device = 0x1e87;
+        d.chipset = uint16_t((boot0 >> 20) & 0x1ff); d.revision = uint8_t(boot0 & 0xff); d.pci_device = platform::Tu104Device;
         d.vram_bytes = g_static.fb_length;
         // GR geometry from RM, as nouveau r570 does (GPU_GET_FERMI_GPC_INFO / _TPC_INFO on the internal
         // subdevice): GRAPH_UNITS = gpcs | tpcs << 8. 27 Nov: we hard-coded 46 "TPCs"; the RTX 2080 has

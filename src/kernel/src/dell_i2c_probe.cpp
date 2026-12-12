@@ -1,4 +1,5 @@
 #include "dell_i2c_probe.h"
+#include "platform/hardware_ids.h"
 #include "dell_audio_probe.h"
 #include "acpi.h"
 #include "pci.h"
@@ -21,9 +22,9 @@ bool PciEvidence(bool& complete,bool& noBase) {
     for(uint32_t i=0;i<count;++i) {
         PciBootEntry e{};if(!PciBootInventoryRead(i,&e)){complete=false;noBase=false;return false;}
         const auto& d=e.device;
-        if(d.vendorId==0x8086 && d.deviceId==0x1616 && e.subsystemVendor==0x1028 && e.subsystemDevice==0x0665 &&
+        if(platform::BdwGt2DellBoardIds(d.vendorId,d.deviceId,e.subsystemVendor,e.subsystemDevice) &&
            d.bus==0 && d.dev==2 && d.fn==0)gpu=true;
-        if(d.vendorId==0x8086 && d.deviceId==0x9cc3 && d.bus==0 && d.dev==31 && d.fn==0)lpc=true;
+        if(platform::LynxPointLpLpcIds(d.vendorId,d.deviceId) && d.bus==0 && d.dev==31 && d.fn==0)lpc=true;
         const uint8_t header=e.headerType&0x7f;const unsigned limit=header==0?6:header==1?2:0;
         if(!limit){complete=false;noBase=false;return false;}
         for(unsigned bar=0;bar<limit;++bar) {

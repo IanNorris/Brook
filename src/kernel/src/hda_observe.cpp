@@ -1,4 +1,5 @@
 #include "hda_observe.h"
+#include "platform/hardware_ids.h"
 #include "hda_dell_inventory.h"
 #include "hda_dell_tone_ram.h"
 #include "hda_cache_mapping.h"
@@ -129,8 +130,8 @@ struct Io {
     bool liveIdentity() {
         const auto& d=entry.device;
         const uint32_t classRevision=PciConfigRead32(d.bus,d.dev,d.fn,8);
-        if(PciConfigRead32(d.bus,d.dev,d.fn,0)!=0x9ca08086 ||
-           PciConfigRead32(d.bus,d.dev,d.fn,0x2c)!=0x06651028 ||
+        if(PciConfigRead32(d.bus,d.dev,d.fn,0)!=platform::PciIdDword(platform::IntelVendor,platform::LynxPointLpHdaDevice) ||
+           PciConfigRead32(d.bus,d.dev,d.fn,0x2c)!=platform::Xps9343SubsystemDword ||
            (classRevision>>16)!=0x0403 ||
            (PciConfigRead8(d.bus,d.dev,d.fn,0x0e)&0x7f)!=0 ||
            PciConfigRead32(d.bus,d.dev,d.fn,0x10)!=d.bar[0] ||
