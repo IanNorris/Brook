@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from bridge_operator_policy import validate_operator_policy
+from kernel_profiles import options as kernel_options
 from prepare_hardware_kernel_pair import INITRD_MAX, kernel_capacity
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,15 +35,7 @@ SOURCE_INITRD_SHA = '1d08775083ce3ef2df8d4990d1c45f5ef463f1eba4048320149f7afd1b8
 MODULE_ABI_HEADER = ROOT / 'src/kernel/src/module_abi.h'
 
 # Kernel options matching the accepted gen 338/355 Dell baseline.
-KERNEL_OPTIONS = {
-    'BROOK_SSD_GUARD_CHECK': 'ON', 'BROOK_SSD_AUTO_RECOVERY': 'ON',
-    'BROOK_SSD_GUARDED_DESKTOP': 'ON', 'BROOK_SSD_GUARDED_DESKTOP_RESET': 'ON',
-    'BROOK_DELL_ACPI_MONITOR': 'ON', 'BROOK_BDW_COHERENT_RENDER': 'ON',
-    'BROOK_BDW_RPS_TRIAL': 'ON', 'BROOK_GPU_SUBMISSION_TIMING': 'ON',
-    # The Dell has one panel: leave the multi-output desktop paths out.
-    'BROOK_MULTI_OUTPUT': 'OFF',
-    'BROOK_KERNEL_OPTIMIZE_SIZE': 'ON',
-}
+KERNEL_OPTIONS = kernel_options('guarded-ssd')  # scripts/kernel_profiles.py
 # Options accepted by --kernel-option, mapped to the verifier flag each needs (None = none needed).
 VERIFY_ALLOW = {
     'BROOK_GPU_SUBMISSION_TIMING': '--allow-gpu-submission-timing',

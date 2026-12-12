@@ -179,6 +179,10 @@ add_host_test(test_guard_fat_profile "${BROOK_ROOT}/src/kernel/src/guard_fat_pro
 add_test(NAME test_analyze_gpu_wait_profile COMMAND python3 "${BROOK_ROOT}/scripts/test_analyze_gpu_wait_profile.py")
 add_test(NAME test_kernel_capabilities COMMAND python3 "${BROOK_ROOT}/scripts/test_kernel_capabilities.py")
 add_test(NAME test_brook_features COMMAND python3 "${BROOK_ROOT}/scripts/test_brook_features.py")
+# Kernel option sets per image profile, and the ratchet on machine #if gates
+# (PLAN quirks-12dec step 0).
+add_test(NAME test_kernel_profiles COMMAND python3 -B "${BROOK_ROOT}/scripts/test_kernel_profiles.py")
+add_test(NAME test_machine_gates COMMAND python3 -B "${BROOK_ROOT}/scripts/check_machine_gates.py" --root "${BROOK_ROOT}")
 add_test(NAME test_selected_qemu COMMAND python3 "${BROOK_ROOT}/scripts/test_selected_qemu.py")
 add_test(NAME test_vmware_network COMMAND python3 "${BROOK_ROOT}/scripts/test_vmware_network.py")
 add_test(NAME test_rtx_release_notes COMMAND python3 "${BROOK_ROOT}/scripts/test_rtx_release_notes.py")

@@ -972,6 +972,14 @@ endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "" FORCE)
 
+# Size guard: one kernel must fit the smallest hardware slot. The generic Dell
+# loader caps the ELF at 16 MiB (BROOK_UPDATE_KERNEL_MAX); 15 MiB keeps 1 MiB of
+# headroom. Release builds only (debug kernels are QEMU-only). 0 disables it.
+set(BROOK_KERNEL_SIZE_LIMIT "15728640" CACHE STRING "Fail Release kernel links above this many bytes (0: no limit)")
+if(NOT BROOK_KERNEL_SIZE_LIMIT MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "BROOK_KERNEL_SIZE_LIMIT must be a byte count")
+endif()
+
 # ---------------------------------------------------------------------------
 # POST_BUILD: generate kernel symbol address table from the linked ELF.
 # The generated .cpp replaces the stub so the NEXT build links the real table.
@@ -993,6 +1001,9 @@ add_custom_command(TARGET kernel POST_BUILD
             "$<TARGET_FILE:kernel>" "${KSYM_TABLE_CPP}.tmp"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KSYM_TABLE_CPP}.tmp" "${KSYM_TABLE_CPP}"
     COMMAND ${CMAKE_COMMAND} -E rm "${KSYM_TABLE_CPP}.tmp"
+    COMMAND ${CMAKE_COMMAND} -DKERNEL_ELF=$<TARGET_FILE:kernel>
+            -DLIMIT=$<IF:$<CONFIG:Release>,${BROOK_KERNEL_SIZE_LIMIT},0>
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/kernel_size.cmake"
     COMMENT "Generating kernel symbol address table (rebuild to link it in)"
     VERBATIM
 )

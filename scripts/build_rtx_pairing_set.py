@@ -44,6 +44,9 @@ import uuid
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_profiles import options as kernel_options  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKER_LIMIT = 2 * 1024 * 1024
 WORKER_FAT_PATH = 'BOOT/BRKPAIR.ELF'
@@ -61,12 +64,7 @@ DEFAULT_TOOLS = {
 }
 
 # Matches the RTX fixture/unified kernel options, with the inert fixture off.
-KERNEL_OPTIONS = {
-    'BROOK_NV_GSP': 'ON', 'BROOK_NV_DISPLAY': 'ON', 'BROOK_BRIDGE_V3': 'ON',
-    'BROOK_IA32_ENTRY': 'ON', 'BROOK_MULTI_OUTPUT': 'ON', 'BROOK_HIGHRES_TRANSIENT': 'ON',
-    'BROOK_RTX_PAIRING_RUNTIME': 'ON', 'BROOK_RTX_PAIRING_INERT_FIXTURE': 'OFF',
-    'BROOK_REGISTER_TEST_HOOKS': 'OFF', 'BROOK_QEMU_LEGACY_OUTBOUND_DEBUG': 'OFF',
-}
+KERNEL_OPTIONS = kernel_options('rtx-pairing')  # scripts/kernel_profiles.py
 
 
 def die(message):
