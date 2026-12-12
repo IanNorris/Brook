@@ -145,6 +145,14 @@ def main():
     check(volume == {"kind": "mount", "error": -95} and not entries, f"bitlocker: not refused: {volume}")
     summary["bitlocker.img"] = {"sha256": digest, "mount": volume}
 
+    # Corrupted-sector walk: must not crash or hang (ASan builds catch more).
+    image = directory / "main.img"
+    before = sha256(image)
+    fuzz = subprocess.run([binary, "--fuzz", str(image), "1", "60"], capture_output=True, text=True, timeout=600)
+    check(fuzz.returncode == 0 and "mounted" in fuzz.stdout, f"fuzz failed: {fuzz.returncode} {fuzz.stderr[-500:]}")
+    check(sha256(image) == before, "fuzz changed main.img")
+    summary["fuzz"] = fuzz.stdout.strip()
+
     print(json.dumps(summary, indent=1))
     if failures:
         for failure in failures[:40]:

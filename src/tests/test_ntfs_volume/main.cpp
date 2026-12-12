@@ -227,8 +227,89 @@ static int Dump(const char* image) {
     return 0;
 }
 
+// ---------------------------------------------------------------- fuzz mode
+// Corrupt a deterministic subset of sectors as they are read (the image file
+// itself is opened read-only) and walk the whole volume. Run under
+// ASan/UBSan: any crash, sanitizer report or hang is a parser bug.
+struct FuzzDisk {
+    int fd;
+    uint64_t seed;
+    static uint64_t Mix(uint64_t x) {
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; return x ^ (x >> 33);
+    }
+    static int Read(void* context, uint64_t offset, void* out, uint64_t length) {
+        auto* disk = static_cast<FuzzDisk*>(context);
+        const int n = FileDisk::Read(&disk->fd, offset, out, length);
+        if (n < 0) return n;
+        for (uint64_t sector = 0; sector < length / 512; ++sector) {
+            const uint64_t h = Mix(disk->seed ^ Mix(offset / 512 + sector));
+            if (h % (24ull << (disk->seed % 5))) continue; // 1/24 .. 1/384 of sectors
+            uint8_t* bytes = static_cast<uint8_t*>(out) + sector * 512;
+            const unsigned flips = 1 + (h >> 8) % 4;
+            for (unsigned i = 0; i < flips; ++i) {
+                const uint64_t r = Mix(h + i);
+                bytes[r % 512] = (r >> 16) & 1 ? uint8_t(r >> 24) : uint8_t(bytes[r % 512] ^ (1u << ((r >> 9) % 8)));
+            }
+        }
+        return n;
+    }
+};
+
+static void FuzzWalk(NtfsVolume& volume, uint64_t directory, unsigned depth, std::vector<uint8_t>& buffer, unsigned& budget) {
+    if (depth > 48 || !budget) return;
+    std::vector<Child> children;
+    if (volume.ReadDirectory(directory, Collect, &children)) return;
+    for (const Child& child : children) {
+        if (!budget) return;
+        --budget;
+        uint64_t looked;
+        volume.Lookup(directory, child.name.data(), uint32_t(child.name.size()), &looked);
+        NtfsStat st{};
+        if (volume.Stat(child.record, &st)) continue;
+        if (st.isDir) { FuzzWalk(volume, child.record, depth + 1, buffer, budget); continue; }
+        NtfsStream stream{};
+        if (volume.OpenData(child.record, &stream)) continue;
+        for (uint64_t offset = 0; offset < (64ull << 20);) {
+            const int n = volume.ReadStream(&stream, offset, buffer.data(), buffer.size());
+            if (n <= 0) break;
+            offset += uint64_t(n);
+        }
+        volume.CloseStream(&stream);
+    }
+}
+
+static int Fuzz(const char* image, uint64_t first, uint64_t count) {
+    const int fd = open(image, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { std::perror(image); return 2; }
+    struct stat st{};
+    fstat(fd, &st);
+    std::vector<uint8_t> buffer(1 << 20);
+    unsigned mounted = 0;
+    uint64_t visited = 0;
+    for (uint64_t seed = first; seed < first + count; ++seed) {
+        FuzzDisk disk{fd, seed};
+        NtfsVolume volume;
+        if (volume.Mount({&disk, FuzzDisk::Read}, uint64_t(st.st_size)) == 0) {
+            ++mounted;
+            unsigned budget = 4000;
+            FuzzWalk(volume, NtfsVolume::RootRecord, 0, buffer, budget);
+            visited += 4000 - budget;
+            uint64_t freeClusters;
+            volume.FreeClusters(&freeClusters);
+            uint64_t record;
+            volume.LookupPath("/deep/level00/level01/../level01", &record);
+        }
+    }
+    std::printf("fuzz: %llu seeds, %u mounted, %llu entries visited\n", (unsigned long long)count, mounted,
+                (unsigned long long)visited);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--dump") == 0) return Dump(argv[2]);
+    if (argc == 5 && std::strcmp(argv[1], "--fuzz") == 0)
+        return Fuzz(argv[2], std::strtoull(argv[3], nullptr, 0), std::strtoull(argv[4], nullptr, 0));
     TestUtf();
     TestLznt1();
     TestProbeAndRefusal();
