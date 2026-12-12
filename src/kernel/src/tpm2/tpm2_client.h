@@ -28,7 +28,7 @@ constexpr uint32_t MaxPublicBytes = 256, MaxPrivateBytes = 512;
 constexpr uint32_t SealedBlobVersion = 1;
 constexpr uint32_t SealedBlobMax = 2 + 2 + MaxPublicBytes + 2 + MaxPrivateBytes;
 
-enum class Status : uint8_t { Ok, Transport, Malformed, Tpm, Refused, Unsupported, PolicyMismatch, Argument };
+enum class Status : uint8_t { Ok, Transport, Malformed, Tpm, Refused, Unsupported, PolicyMismatch, Argument, Entropy };
 struct Result {
     Status status = Status::Ok;
     uint32_t rc = 0;      // TPM response code when status == Tpm
@@ -36,12 +36,20 @@ struct Result {
     bool Ok() const { return status == Status::Ok; }
 };
 const char* StatusName(Status status);
+// Short TPM command name for diagnostics ("CreatePrimary"), or nullptr.
+const char* CommandName(uint32_t command);
+// TPM warnings that mean "not executed, send it again" (RETRY, YIELDED, TESTING).
+inline bool RetryableRc(uint32_t rc) { return rc == 0x922 || rc == 0x908 || rc == 0x90a; }
+constexpr unsigned MaxRetries = 8;
 
 class Transport {
 public:
     // One command in, one complete response out. False: no reliable response.
     virtual bool Transact(const uint8_t* command, uint32_t commandBytes, uint8_t* response, uint32_t capacity,
                           uint32_t& responseBytes) = 0;
+    // Back-off before resending a command the TPM answered with a retryable
+    // warning (RetryableRc). Default: no delay.
+    virtual void Pause(uint32_t microseconds) { (void)microseconds; }
 
 protected:
     ~Transport() = default;
@@ -99,6 +107,11 @@ public:
     Result FlushContext(uint32_t handle);
 
     uint32_t CommandsSent() const { return commands_; }
+    // Diagnostics for the last OpenSrk: whether P-384 was listed and the
+    // result of the P-384 CreatePrimary (Ok when it was not attempted).
+    bool SrkP384Listed() const { return p384Listed_; }
+    const Result& SrkP384Attempt() const { return p384Attempt_; }
+    uint32_t Retries() const { return retries_; }
 
 private:
     Result Execute(uint32_t code, const uint32_t* handles, uint32_t handleCount, uint32_t authSession,
@@ -114,6 +127,9 @@ private:
     uint8_t response_[MaxCommandBytes]{};
     uint8_t parameters_[MaxCommandBytes]{};
     uint32_t commands_ = 0;
+    uint32_t retries_ = 0;
+    bool p384Listed_ = false;
+    Result p384Attempt_{};
 };
 
 } // namespace brook::tpm2

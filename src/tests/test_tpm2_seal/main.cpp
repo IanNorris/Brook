@@ -480,6 +480,10 @@ void TestAllowlist() {
 // Exercise the fallback with TPM status responses while recording the requested template.
 struct SrkProbe : Transport {
     uint32_t firstError = 0;
+    uint32_t laterError = 0x101; // TPM_RC_FAILURE
+    uint32_t finalError = 0;     // non-zero: the P-256 attempt's error
+    std::vector<uint32_t> pauses;
+    void Pause(uint32_t microseconds) override { pauses.push_back(microseconds); }
     uint32_t permanent = 0;
     bool malformed = false;
     bool timeout = false;
@@ -511,7 +515,8 @@ struct SrkProbe : Transport {
             templates.push_back(n - (params - cmd) == expected && std::memcmp(params, p384, expected) == 0
                                     ? SrkP384 : SrkP256);
             if (timeout) return false;
-            w.U32(templates.size() == 1 ? firstError : 0x922 /* TPM_RC_RETRY */);
+            w.U32(templates.size() == 1 ? firstError
+                  : (finalError && templates.back() == SrkP256) ? finalError : laterError);
         }
         w.PatchU32(2, w.size + (malformed && Code(cmd) == cc::CreatePrimary ? 1 : 0));
         got = w.size;
@@ -521,7 +526,7 @@ struct SrkProbe : Transport {
 
 void TestSrkFallback() {
     uint64_t random = 1;
-    for (const uint32_t refusal : {0x9a2, 0x98e, 0x0a2, 0x08e, 0x921, 0x922, 0x128, 0x1c7}) {
+    for (const uint32_t refusal : {0x9a2, 0x98e, 0x0a2, 0x08e, 0x921, 0x128, 0x1c7, 0x101}) {
         SrkProbe t;
         t.firstError = refusal;
         Client c(t, DetRandom, &random);
@@ -530,15 +535,48 @@ void TestSrkFallback() {
         CHECK(result.status == Status::Tpm && result.rc == refusal);
         CHECK(t.templates == std::vector<uint8_t>{SrkP384});
     }
-    for (const uint32_t templateError : {0x2c7, 0x2d6, 0x2e6}) {
+    // Any format-one error on inPublic (parameter 2) falls back to P-256:
+    // KEY_SIZE, SYMMETRIC, CURVE, VALUE, SCHEME, ATTRIBUTES.
+    for (const uint32_t templateError : {0x2c7, 0x2d6, 0x2e6, 0x2c4, 0x2d2, 0x2c2}) {
         SrkProbe t;
         t.firstError = templateError;
         Client c(t, DetRandom, &random);
         Srk srk{};
         const auto result = c.OpenSrk(srk);
-        CHECK(result.status == Status::Tpm && result.rc == 0x922);
+        CHECK(result.status == Status::Tpm && result.rc == 0x101);
         const std::vector<uint8_t> expected{SrkP384, SrkP256};
         CHECK(t.templates == expected);
+        CHECK(c.SrkP384Listed());
+        CHECK(c.SrkP384Attempt().status == Status::Tpm && c.SrkP384Attempt().rc == templateError);
+    }
+    // Retryable warnings (RETRY, YIELDED, TESTING) resend the same template a
+    // bounded number of times with a back-off, never falling back.
+    for (const uint32_t warning : {0x922, 0x908, 0x90a}) {
+        SrkProbe t;
+        t.firstError = warning;
+        t.laterError = warning;
+        Client c(t, DetRandom, &random);
+        Srk srk{};
+        const auto result = c.OpenSrk(srk);
+        CHECK(result.status == Status::Tpm && result.rc == warning);
+        CHECK(t.templates == std::vector<uint8_t>(MaxRetries, SrkP384));
+        CHECK(t.pauses.size() == MaxRetries - 1);
+        CHECK(c.Retries() == MaxRetries - 1);
+    }
+    {
+        // RETRY once, then a template error: the resend is the same P-384
+        // template, then P-256.
+        SrkProbe t;
+        t.firstError = 0x922;
+        t.laterError = 0x2c7;
+        t.finalError = 0x101;
+        Client c(t, DetRandom, &random);
+        Srk srk{};
+        const auto result = c.OpenSrk(srk);
+        CHECK(result.status == Status::Tpm && result.rc == 0x101);
+        const std::vector<uint8_t> expected{SrkP384, SrkP384, SrkP256};
+        CHECK(t.templates == expected);
+        CHECK(t.pauses == std::vector<uint32_t>{20000});
     }
     {
         SrkProbe t;
@@ -785,11 +823,13 @@ void TestRecoveryReseal() {
         const auto opened = unlock(older, selected, recovery);
         Replay t(BROOK_TPM2_TRANSCRIPT);
         SelectResealCommands(t);
-        if (!entropyFailure) t.script[9] = "R 80010000000a00000922"; // TPM_RC_RETRY on Create
+        if (!entropyFailure) t.script[9] = "R 80010000000a00000101"; // TPM_RC_FAILURE on Create
         FailingRandom rng;
         Client c(t, FailingRandom::Read, &rng);
         const auto result = ResealTpmOnly(c, *started.h, opened, started.vmk, FailingRandom::Read, &rng, disk.Writer());
         CHECK(result.step == (entropyFailure ? ResealStep::BuildSlot : ResealStep::Tpm));
+        if (!entropyFailure)
+            CHECK(result.tpm.status == Status::Tpm && result.tpm.rc == 0x101 && result.tpm.command == cc::Create);
         CHECK(t.at == t.script.size() && t.allowlistOk);
         CHECK(disk.operation == 0 && HeaderBytes(*started.h) == selected);
         CHECK(std::memcmp(started.vmk, v.vmk, sizeof v.vmk) == 0);
@@ -811,18 +851,28 @@ void TestRecoveryReseal() {
 
     // 12 Dec: the loader's first recovery-key boot enrolls a fresh TPM-only
     // slot in the first free slot. Human slots are untouched and both copies
-    // are written with a flush after each.
-    {
+    // are written with a flush after each. The second pass answers the first
+    // CreatePrimary and the first Create with TPM_RC_RETRY (Intel PTT may):
+    // each is resent byte-for-byte and the enrollment completes.
+    for (const bool retry : {false, true}) {
+        CHECK(brkvol_parse(disk.durable[1].data(), started.h) == BRKVOL_OK);
         InterruptedHeaders fresh;
         fresh.durable = disk.durable;
         const auto human = unlock(fresh.durable[0], fresh.durable[1], recovery);
         Replay replay(BROOK_TPM2_TRANSCRIPT);
         SelectResealCommands(replay);
+        if (retry) {
+            for (const size_t at : {size_t(8), size_t(4)}) {
+                const std::string command = replay.script[at];
+                replay.script.insert(replay.script.begin() + at, {command, "R 80010000000a00000922"});
+            }
+        }
         uint64_t rng = 1;
         Client client(replay, DetRandom, &rng);
         const auto result = ResealTpmOnly(client, *started.h, human, started.vmk, DetRandom, &rng, fresh.Writer(), true);
         CHECK(result.step == ResealStep::Complete && result.enrolled && result.slot == 2);
         CHECK(replay.at == replay.script.size() && replay.allowlistOk);
+        CHECK(client.Retries() == (retry ? 2u : 0u));
         CHECK(fresh.operation == 4 && fresh.writeOrder.size() == 2);
         const auto cold = unlock(fresh.durable[0], fresh.durable[1], recovery);
         CHECK(cold.error == BRKVOL_OK && cold.slot == 1);

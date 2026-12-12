@@ -32,8 +32,28 @@ const char* StatusName(Status status) {
     case Status::Unsupported: return "unsupported";
     case Status::PolicyMismatch: return "pcr-policy-mismatch";
     case Status::Argument: return "argument";
+    case Status::Entropy: return "no-entropy";
     }
     return "unknown";
+}
+
+const char* CommandName(uint32_t command) {
+    switch (command) {
+    case cc::Startup: return "Startup";
+    case cc::Shutdown: return "Shutdown";
+    case cc::GetCapability: return "GetCapability";
+    case cc::PcrRead: return "PCR_Read";
+    case cc::PcrEvent: return "PCR_Event";
+    case cc::CreatePrimary: return "CreatePrimary";
+    case cc::Create: return "Create";
+    case cc::Load: return "Load";
+    case cc::Unseal: return "Unseal";
+    case cc::FlushContext: return "FlushContext";
+    case cc::StartAuthSession: return "StartAuthSession";
+    case cc::PolicyPcr: return "PolicyPCR";
+    case cc::PolicyGetDigest: return "PolicyGetDigest";
+    }
+    return nullptr;
 }
 
 uint32_t PopCount(uint32_t v) {
@@ -99,7 +119,7 @@ Result Client::Execute(uint32_t code, const uint32_t* handles, uint32_t handleCo
     if (authSession) {
         uint8_t nonce[DigestBytes]{};
         const bool policy = authSession != RsPassword;
-        if (policy && !random_(randomContext_, nonce, sizeof nonce)) return Fail(Status::Transport, code);
+        if (policy && !random_(randomContext_, nonce, sizeof nonce)) return Fail(Status::Entropy, code);
         const uint32_t at = w.size;
         w.U32(0);
         w.U32(authSession);
@@ -112,13 +132,26 @@ Result Client::Execute(uint32_t code, const uint32_t* handles, uint32_t handleCo
     w.PatchU32(2, w.size);
     if (!w.ok) return Fail(Status::Argument, code);
     uint32_t got = 0;
-    ++commands_;
-    if (!transport_.Transact(command_, w.size, response_, sizeof response_, got)) return Fail(Status::Transport, code);
-    if (got > sizeof response_) return Fail(Status::Malformed, code);
-    Reader r{response_, got};
-    const uint16_t tag = r.U16();
-    const uint32_t size = r.U32(), rc = r.U32();
-    if (!r.ok || size != got) return Fail(Status::Malformed, code);
+    uint32_t rc = 0;
+    uint16_t tag = 0;
+    Reader r{response_, 0};
+    // A retryable warning means the TPM did not execute the command (no
+    // authorization was checked), so resending the same bytes is safe.
+    for (unsigned attempt = 0;; ++attempt) {
+        got = 0;
+        ++commands_;
+        if (!transport_.Transact(command_, w.size, response_, sizeof response_, got))
+            return Fail(Status::Transport, code);
+        if (got > sizeof response_) return Fail(Status::Malformed, code);
+        r = Reader{response_, got};
+        tag = r.U16();
+        const uint32_t size = r.U32();
+        rc = r.U32();
+        if (!r.ok || size != got) return Fail(Status::Malformed, code);
+        if (!RetryableRc(rc) || attempt + 1 >= MaxRetries) break;
+        ++retries_;
+        transport_.Pause(20000u << (attempt < 5 ? attempt : 5)); // 20 ms doubling, capped at 640 ms
+    }
     if (rc) return Fail(Status::Tpm, code, rc);
     if (tag != (authSession ? TagSessions : TagNoSessions)) return Fail(Status::Malformed, code);
     Reader handlesReader = r;
@@ -265,6 +298,8 @@ Result Client::CreateSrk(uint8_t templateId, Srk& srk) {
 }
 
 Result Client::OpenSrk(Srk& srk) {
+    p384Listed_ = false;
+    p384Attempt_ = {};
     uint32_t permanent = 0;
     Result r = GetProperty(PtPermanent, permanent);
     if (!r.Ok()) return r;
@@ -272,20 +307,16 @@ Result Client::OpenSrk(Srk& srk) {
     bool p384 = false;
     r = HasEccCurve(CurveP384, p384);
     if (!r.Ok()) return r;
+    p384Listed_ = p384;
     if (p384) {
         r = CreateSrk(SrkP384, srk);
-        // Only accept format-one errors attributed to inPublic (parameter 2)
-        // and naming a field that differs between the two templates.
-        constexpr uint32_t InPublic = 0x240; // TPM_RC_P | TPM_RC_2
-        if (r.status != Status::Tpm) return r;
-        switch (r.rc) {
-        case InPublic | 0x087: // TPM_RC_KEY_SIZE
-        case InPublic | 0x096: // TPM_RC_SYMMETRIC
-        case InPublic | 0x0a6: // TPM_RC_CURVE
-            break;
-        default:
-            return r;
-        }
+        p384Attempt_ = r;
+        // Fall back only on a format-one error attributed to inPublic
+        // (parameter 2: TPM_RC_P | TPM_RC_2), e.g. KEY_SIZE, SYMMETRIC, CURVE,
+        // VALUE or SCHEME. Those reject the template before any authorization
+        // is evaluated, so the retry cannot count against dictionary-attack
+        // protection; session- or handle-attributed errors are returned.
+        if (r.status != Status::Tpm || (r.rc & 0xfc0) != 0x2c0) return r;
     }
     return CreateSrk(SrkP256, srk);
 }
@@ -332,7 +363,7 @@ Result Client::Seal(const Srk& srk, uint32_t pcrMask, const uint8_t (&policy)[Di
 
 Result Client::StartPolicySession(uint32_t& session) {
     uint8_t nonce[DigestBytes];
-    if (!random_(randomContext_, nonce, sizeof nonce)) return Fail(Status::Transport, cc::StartAuthSession);
+    if (!random_(randomContext_, nonce, sizeof nonce)) return Fail(Status::Entropy, cc::StartAuthSession);
     Writer w{parameters_, sizeof parameters_};
     w.Sized(nonce, DigestBytes);
     w.U16(0);           // encryptedSalt: none (unsalted)

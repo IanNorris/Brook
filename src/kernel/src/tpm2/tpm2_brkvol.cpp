@@ -38,7 +38,7 @@ Result EnrollSecret(Client& client, const Srk& srk, uint32_t mask, const uint8_t
     if (mask != DefaultPcrMask) return Result{Status::Unsupported, 0, cc::Create};
     if (!random || !random(randomContext, out.secret, sizeof out.secret)) {
         brook_crypt_wipe(out.secret, sizeof out.secret);
-        return Result{Status::Transport, 0, 0};
+        return Result{Status::Entropy, 0, cc::Create};
     }
     PolicyPcrDigest(mask, pcrValues, out.policy);
     SealedObject object;
