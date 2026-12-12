@@ -26,6 +26,7 @@
 extern "C" {
 #include "../../shared/crypt/brkvol.h"
 #include "../../shared/crypt/crypt_prims.h"
+#include "../../shared/crypt/xts_aesni.h"
 }
 
 #ifndef BROOK_CRYPTVOL_ROLE
@@ -65,6 +66,8 @@ struct Volume {
     bool unlocked = false, mounted = false, readOnly = false;
     uint8_t vmk[32]{};
     brook_xts xts{};
+    brook_xts_aesni aesni{};
+    bool useAesni = false;
     uint64_t units = 0;
     uint8_t* bounce = nullptr; // staging: bounceUnits units (one when a large buffer is unavailable)
     uint32_t bounceUnits = 0;
@@ -80,7 +83,7 @@ bool g_volumeFlag, g_flagsRead;
 // io-perf (12 Dec): batched unit runs and ext2 readahead, both default on.
 // Boot overrides cryptvol-batch=off / cryptvol-stream-io=off restore the
 // per-unit adapter and the unbuffered 64 KiB ext2 read path for A/B runs.
-bool g_batchFlag = true, g_streamFlag = true;
+bool g_batchFlag = true, g_streamFlag = true, g_aesniFlag = true;
 
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
 bool g_sealFlag;
@@ -121,7 +124,9 @@ void ReadFlags() {
     };
     g_batchFlag = defaultOn("cryptvol-batch");
     g_streamFlag = defaultOn("cryptvol-stream-io");
-    KPrintf("cryptvol: batch=%s stream-io=%s\n", g_batchFlag ? "on" : "off", g_streamFlag ? "on" : "off");
+    g_aesniFlag = defaultOn("cryptvol-aesni") && brook_aesni_available();
+    KPrintf("cryptvol: batch=%s stream-io=%s aesni=%s\n", g_batchFlag ? "on" : "off", g_streamFlag ? "on" : "off",
+            g_aesniFlag ? "on" : "off");
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
     g_sealFlag = on("tpm-seal") && !KernelBootVolumeKey().Managed();
     KPrintf("cryptvol: volume-encryption=%s tpm-seal=%s role=%s\n", g_volumeFlag ? "on" : "off",
@@ -197,8 +202,14 @@ struct VolumeLower {
         const int n = DeviceWrite(v.partition, v.header->data_offset + unit * Unit, cipher, bytes);
         return n == int(bytes) ? 0 : (n < 0 ? n : -5);
     }
-    void decrypt(uint64_t unit, uint8_t* data) { brook_xts_decrypt(&v.xts, unit, data, Unit); }
-    void encrypt(uint64_t unit, uint8_t* data) { brook_xts_encrypt(&v.xts, unit, data, Unit); }
+    void decrypt(uint64_t unit, uint8_t* data) {
+        if (v.useAesni) brook_xts_aesni_decrypt(&v.aesni, unit, data, Unit);
+        else brook_xts_decrypt(&v.xts, unit, data, Unit);
+    }
+    void encrypt(uint64_t unit, uint8_t* data) {
+        if (v.useAesni) brook_xts_aesni_encrypt(&v.aesni, unit, data, Unit);
+        else brook_xts_encrypt(&v.xts, unit, data, Unit);
+    }
     void wipe(void* data, size_t bytes) { brook_crypt_wipe(data, bytes); }
 };
 
@@ -379,6 +390,8 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
     uint8_t key[64];
     const int keyed = brkvol_xts_key(v.vmk, v.header, v.header->epoch, key);
     const bool keyedOk = keyed == BRKVOL_OK && brook_xts_init(&v.xts, key) == 1; // 1 = initialised
+    // Same key, same unit tweak: the AES-NI path is byte-identical (test_xts_aesni).
+    v.useAesni = keyedOk && g_aesniFlag && brook_xts_aesni_init(&v.aesni, key) == 1;
     brook_crypt_wipe(key, sizeof(key));
     if (!keyedOk) {
         KPrintf("cryptvol: volume %u XTS key setup failed\n", index);
@@ -835,6 +848,8 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
         v.bounce = nullptr;
         v.bounceUnits = 0;
         brook_crypt_wipe(&v.xts, sizeof v.xts);
+        brook_crypt_wipe(&v.aesni, sizeof v.aesni);
+        v.useAesni = false;
     }
 }
 
@@ -1026,6 +1041,8 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
     put(g_batchFlag ? "on" : "off");
     put(" stream-io ");
     put(g_streamFlag ? "on" : "off");
+    put(" aesni ");
+    put(g_aesniFlag ? "on" : "off");
     put("\nvol dev reads writes readBytes writeBytes lowerReads lowerReadUnits lowerWrites lowerWriteUnits "
         "rmwUnits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB\n");
     for (unsigned n = 0; n < g_volumeCount; ++n) {
