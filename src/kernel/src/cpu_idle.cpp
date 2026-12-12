@@ -200,6 +200,17 @@ void CpuIdleEnter(uint32_t cpu) {
     if (!pc) return;
     const uint64_t dt = Rdtsc() - t0;
     pc->idleTsc += dt;
+    {
+        const uint32_t khz = Khz();
+        const uint64_t us = khz ? dt * 1000 / khz : 0;
+        if (us >= 100000) {
+            const uint8_t used = uint8_t(choice < 0 ? uint32_t(CpuIdleState::Hlt) : state);
+            __atomic_store_n(&pc->lastLongIdleUs, us, __ATOMIC_RELAXED);
+            __atomic_store_n(&pc->lastLongIdleEndNs, TscClockAvailable() ? TscClockReadNs() : 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&pc->lastLongIdleState, used, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&pc->longIdles, 1, __ATOMIC_RELEASE);
+        }
+    }
     if (govern) {
         const uint32_t khz = Khz();
         const uint64_t us64 = khz ? dt * 1000 / khz : 0;
@@ -468,6 +479,18 @@ void CpuIdleResetCounters() {
         g_cpu[i].idleTsc = 0;
         g_cpu[i].hits = g_cpu[i].tooDeep = g_cpu[i].tooShallow = g_cpu[i].holds = 0;
     }
+}
+
+bool CpuIdleReadLongIdle(uint32_t cpu, CpuIdleLongIdle& out) {
+    if (cpu >= CpuIdleMaxCpus) return false;
+    const CpuIdlePerCpu& pc = g_cpu[cpu];
+    out.count = __atomic_load_n(&pc.longIdles, __ATOMIC_ACQUIRE);
+    if (!out.count) return false;
+    out.us = __atomic_load_n(&pc.lastLongIdleUs, __ATOMIC_RELAXED);
+    out.endNs = __atomic_load_n(&pc.lastLongIdleEndNs, __ATOMIC_RELAXED);
+    const uint8_t state = __atomic_load_n(&pc.lastLongIdleState, __ATOMIC_RELAXED);
+    out.state = state < uint8_t(CpuIdleState::Count) ? CpuIdleState(state) : CpuIdleState::Hlt;
+    return true;
 }
 
 } // namespace brook
