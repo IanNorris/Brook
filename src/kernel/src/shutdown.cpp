@@ -34,9 +34,7 @@
 #include "debug_epoch.h"
 #include "guard_checker_runner.h"
 #endif
-#if defined(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP_RESET)
 #include "panic_test_reset.h"
-#endif
 
 namespace brook {
 // Strong definition of vfs.cpp's weak sync failure hook: bridge-visible.
@@ -492,7 +490,8 @@ void Worker(void*) {
             const auto cleanup=ProcessGetCleanupStatus();uint32_t apps=0;
             FormatCleanupStatus(cleanup,closed,births);
             if(closed&&!births&&!Census(&apps)&&!cleanup.liveUserAddressSpaces&&!cleanup.queuedProcesses&&!cleanup.queuedAddressSpaces&&!cleanup.activeFinalizers) {
-#if defined(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP_RESET)
+#if defined(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP_RESET) || \
+    defined(BROOK_GENERIC_DELL_MEDIA)
                 // The clean-marker transaction may fail after an uncertain
                 // write. Do not force a reset across shutdown's final sync.
                 PanicRecoveryResetDisarm();
