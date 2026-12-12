@@ -3,7 +3,9 @@
 
 Every kernel<->userland wire that is checked here prints a fixed marker from
 both sides, compiled from the same header (for the Clearwater shell:
-"BROOK_SHELL_SCHEMA wire=N hash=<16 hex> sections=N", chrome_shell_wire.h).
+"BROOK_SHELL_SCHEMA wire=N hash=<16 hex> sections=N aux=<16 hex>",
+chrome_shell_wire.h; for the Glass renderer: "BROOK_DESKTOP_WIRE layers=.. ...",
+brook_desktop_wire.h).
 A build that puts a kernel and a userland binary in one image calls
 require_matching_wires(kernel, {name: path}); a binary that carries an older
 or different marker than the kernel (a reused prebuilt) fails the build.
@@ -21,11 +23,15 @@ import sys
 
 # name -> marker regex; group 0 is compared byte for byte.
 WIRES = {
-    'clearwater-shell': re.compile(rb'BROOK_SHELL_SCHEMA wire=\d+ hash=[0-9a-f]{16} sections=\d+'),
+    'clearwater-shell': re.compile(rb'BROOK_SHELL_SCHEMA wire=\d+ hash=[0-9a-f]{16} sections=\d+(?: aux=[0-9a-f]{16})?'),
+    # brook_desktop_wire.h: desktop layer/focus/surface/caps/body versions and sizes.
+    'desktop': re.compile(rb'BROOK_DESKTOP_WIRE(?: [a-z_]+=[0-9u.]+)+'),
 }
 # Userland files that must carry each wire's marker.
 WIRE_BINARIES = {
     'CWSHELL.ELF': ('clearwater-shell',),
+    'VKRENDER.ELF': ('desktop',),
+    'BROOK-DESKTOP-RENDERER': ('desktop',),
 }
 
 
@@ -48,7 +54,7 @@ def check(kernel, binaries):
             if len(want) != 1:
                 problems.append(f'{wire}: kernel {kernel} carries {len(want)} schema markers (want 1)')
             elif have != want:
-                shown = b', '.join(have).decode() or 'none (built before wire 33)'
+                shown = b', '.join(have).decode() or 'none (built before this wire marker)'
                 problems.append(f'{wire}: {name} ({path}) has {shown}; kernel has {want[0].decode()}. '
                                 f'Rebuild {name} from the kernel commit.')
     return problems

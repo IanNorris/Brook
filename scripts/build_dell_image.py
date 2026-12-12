@@ -304,6 +304,8 @@ def main():
     provider = waylandd / 'bin/waylandd'
     packages = {'vulkan_compositor': str(compositor), 'waylandd_vulkan': str(waylandd)}
     boot_services = {'VKSUP.ELF': supervisor, 'VKRENDER.ELF': renderer, 'INTLWL.ELF': provider}
+    from check_wire_schema import require_matching_wires
+    require_matching_wires(kernel, {'VKRENDER.ELF': renderer})  # desktop wire, same tree as the kernel
     clearwater_stage = []
     clearwater_verify = []
     if a.clearwater_shell:

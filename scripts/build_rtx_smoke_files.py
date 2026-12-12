@@ -385,6 +385,8 @@ def embed_nv_glass(args, initrd, rc):
                        stdout=subprocess.PIPE, text=True).stdout.strip())
     gc_root(mesa, roots / 'nv-glass-mesa')
     services = {}
+    from check_wire_schema import require_matching_wires
+    require_matching_wires(args.kernel_elf, {'VKRENDER.ELF': package / 'bin/brook-desktop-renderer'})
     for name, binary in (('VKSUP.ELF', 'brook-desktop-supervisor'),
                          ('VKRENDER.ELF', 'brook-desktop-renderer')):
         payload = (package / 'bin' / binary).read_bytes()

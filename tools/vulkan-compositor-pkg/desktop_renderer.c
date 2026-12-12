@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "desktop_layers_abi.h"
+#include "brook_desktop_wire.h"
 #include "brook_glass_body.h"
 #include "gpu_output_abi.h"
 #include "brook_outputs.h"
@@ -4050,6 +4051,7 @@ int main(int argc,char **argv){
         limit=(unsigned)n;crash=!strcmp(argv[1],"--crash-after");
     }
     else {fprintf(stderr,"usage: brook-desktop-renderer --watch | --frames N | --crash-after N\n");return 2;}
+    fprintf(stderr,"%s\n",BROOK_DESKTOP_WIRE_MARKER);
     g_nvGlass=getenv("BROOK_RENDER_NV_GLASS")!=NULL;
     const char *snow=getenv("BROOK_RENDER_SNOW");
     g_snowRequested=snow && !strcmp(snow,"1");

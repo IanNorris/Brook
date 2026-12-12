@@ -634,6 +634,10 @@ def phase_components(config):
             shutil.copyfile(binary, renderer)
             assert sha(renderer) == MATCHED_OCCLUSION_SHA[binary.name]
         log("VKRENDER.ELF", sha(renderer), "VKSUP.ELF", sha(p["renderer"] / "VKSUP.ELF"))
+        # A pinned renderer (matched_occlusion_bin) built before the desktop
+        # wire marker is refused here: rebuild it from this commit.
+        from check_wire_schema import require_matching_wires
+        log("VKRENDER.ELF wire", require_matching_wires(kernel, {"VKRENDER.ELF": renderer})["VKRENDER.ELF"])
         package_tests = renderer_tests(p, e)
         log("renderer package tests", package_tests)
         with open(p["proof"] / "cwshell.log", "w") as logf:

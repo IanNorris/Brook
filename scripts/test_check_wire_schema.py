@@ -41,15 +41,32 @@ class CheckWireSchemaTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             wires.require_matching_wires(kernel, {'CWSHELL.ELF': shell})
 
+    def test_aux_difference_fails(self):
+        kernel = self.file('BROOK.elf', GOOD + b' aux=00000000000000aa')
+        shell = self.file('CWSHELL.ELF', GOOD + b' aux=00000000000000bb')
+        self.assertEqual(len(wires.check(kernel, {'CWSHELL.ELF': shell})), 1)
+        shell = self.file('CWSHELL.ELF', GOOD)  # 8cdb084ba-era shell without aux
+        self.assertEqual(len(wires.check(kernel, {'CWSHELL.ELF': shell})), 1)
+
     def test_pre_wire33_shell_fails(self):
         kernel = self.file('BROOK.elf', GOOD)
         shell = self.file('CWSHELL.ELF', b'CLEARWATER_SHELL_HANDSHAKE_REJECT wire=%lu')
-        self.assertIn('none (built before wire 33)', wires.check(kernel, {'CWSHELL.ELF': shell})[0])
+        self.assertIn('none (built before this wire marker)', wires.check(kernel, {'CWSHELL.ELF': shell})[0])
 
     def test_kernel_without_marker_fails(self):
         kernel = self.file('BROOK.elf', b'old kernel')
         shell = self.file('CWSHELL.ELF', GOOD)
         self.assertIn('carries 0 schema markers', wires.check(kernel, {'CWSHELL.ELF': shell})[0])
+
+    def test_desktop_renderer(self):
+        desktop = b'BROOK_DESKTOP_WIRE layers=1 focus=2 surfaces=3 caps=1 bodies=1u glass_body=1u sizes=80.2576.48'
+        kernel = self.file('BROOK.elf', GOOD, desktop)
+        renderer = self.file('VKRENDER.ELF', desktop)
+        self.assertEqual(wires.check(kernel, {'VKRENDER.ELF': renderer}), [])
+        old = self.file('brook-desktop-renderer', b'no marker')
+        self.assertIn('none', wires.check(kernel, {'brook-desktop-renderer': old})[0])
+        bumped = self.file('VKRENDER.ELF', desktop.replace(b'surfaces=3', b'surfaces=4'))
+        self.assertEqual(len(wires.check(kernel, {'VKRENDER.ELF': bumped})), 1)
 
     def test_unknown_binary_fails(self):
         kernel = self.file('BROOK.elf', GOOD)

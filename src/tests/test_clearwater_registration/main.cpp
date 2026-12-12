@@ -63,6 +63,8 @@ int main()
     const std::string marker = ShellSchemaMarker.text;
     assert(marker.rfind("BROOK_SHELL_SCHEMA wire=33 hash=", 0) == 0);
     assert(marker.find(" sections=" + std::to_string(ShellSnapshotSectionCount)) != std::string::npos);
+    assert(marker.size() == marker.find(" aux=") + 5 + 16); // aux hash closes the marker
+    static_assert(sizeof(ShellAuxStructs) / sizeof(ShellAuxStructs[0]) == 6);
 
     // Adding a feature flag does not change the snapshot: rows have a fixed
     // capacity and carry the kernel's flag name.

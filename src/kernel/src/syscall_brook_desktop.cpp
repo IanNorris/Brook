@@ -14,6 +14,7 @@
 #include "syscall.h"
 #include "desktop_layers_export.h"
 #include "../../shared/brook_glass_body.h"
+#include "../../shared/brook_desktop_wire.h"
 #include "desktop_capture_access.h"
 #include "fs_context.h"
 #include "mount_namespace.h"
@@ -271,6 +272,9 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         // Stage 1.5: the renderer's backdrop-blur capability, used while it
         // holds the present lease (owner as in the capture ops).
         if(address || size || a!=BROOK_DESKTOP_CAPS_VERSION || b>0xffffffffULL || c)return -EINVAL;
+        // The renderer prints the same marker at start (scripts/check_wire_schema.py).
+        static bool wireLogged=false;
+        if(!__atomic_exchange_n(&wireLogged,true,__ATOMIC_RELAXED))KLog("desktop: %s",BROOK_DESKTOP_WIRE_MARKER);
         if ((b & (BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY | BROOK_DESKTOP_CAP_SNOW)) &&
             !nv && !DesktopIntelCaptureOwner(proc,owner))
             return -EPERM;

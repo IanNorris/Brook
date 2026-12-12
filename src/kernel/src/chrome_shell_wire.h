@@ -209,32 +209,6 @@ inline constexpr ShellSnapshotHeader ShellLocalSnapshotHeader{
 inline constexpr uint64_t ShellSnapshotWireBytes = uint64_t(ShellLocalSnapshotHeader.headerBytes) + sizeof(ShellSnapshot);
 static_assert(ShellSnapshotWireBytes <= ShellReceiveCapacity);
 
-// "BROOK_SHELL_SCHEMA wire=33 hash=<16 hex> sections=<n>": printed by both the
-// kernel (Register) and the shell (startup), so builds can compare the two
-// binaries (scripts/check_wire_schema.py) without running them.
-struct ShellSchemaMarkerText {
-    char text[80];
-};
-constexpr ShellSchemaMarkerText MakeShellSchemaMarker()
-{
-    ShellSchemaMarkerText m{};
-    uint32_t n = 0;
-    const auto add = [&](const char* s) { while (*s && n + 1 < sizeof(m.text)) m.text[n++] = *s++; };
-    const auto number = [&](uint64_t v) {
-        char digits[24]{};
-        uint32_t d = 0;
-        do { digits[d++] = char('0' + v % 10); v /= 10; } while (v);
-        while (d && n + 1 < sizeof(m.text)) m.text[n++] = digits[--d];
-    };
-    add("BROOK_SHELL_SCHEMA wire=");
-    number(ShellServiceVersion);
-    add(" hash=");
-    for (int shift = 60; shift >= 0; shift -= 4) m.text[n++] = "0123456789abcdef"[(ShellSchemaHash >> shift) & 15];
-    add(" sections=");
-    number(ShellSnapshotSectionCount);
-    return m;
-}
-inline constexpr ShellSchemaMarkerText ShellSchemaMarker = MakeShellSchemaMarker();
 
 enum class ShellSectionDiff : uint8_t { Missing, Changed, Extra };
 
@@ -434,5 +408,61 @@ inline bool DecodeShellCommand(const ShellWireCommand& c,
     out = {c.op, c.x, c.y, c.w, c.h, c.color, c.arg, c.dx, c.dy, c.clip, data};
     return true;
 }
+
+// The shell process's other fixed-size kernel structs (tray child, Present
+// list, system notices). They are not snapshot sections: the kernel checks
+// their exact size per op. Their sizes go into the marker's aux hash so a
+// build refuses a shell whose tray/present/notice layout differs.
+struct ShellAuxStruct {
+    const char* name;
+    uint64_t size;
+};
+inline constexpr ShellAuxStruct ShellAuxStructs[] = {
+    {"ChromeTrayState", sizeof(ChromeTrayState)},
+    {"TrayInput", sizeof(TrayInput)},
+    {"ShellWireList", sizeof(ShellWireList)},
+    {"ShellExchange", sizeof(ShellExchange)},
+    {"ShellSystemNotice", sizeof(ShellSystemNotice)},
+    {"ShellSystemNoticeResult", sizeof(ShellSystemNoticeResult)},
+};
+constexpr uint64_t MakeShellAuxHash()
+{
+    uint64_t h = 14695981039346656037ull;
+    for (const auto& s : ShellAuxStructs) {
+        h = ShellHashWord(h, ShellNameHash(s.name));
+        h = ShellHashWord(h, s.size);
+    }
+    return h;
+}
+inline constexpr uint64_t ShellAuxHash = MakeShellAuxHash();
+
+// "BROOK_SHELL_SCHEMA wire=33 hash=<16 hex> sections=<n> aux=<16 hex>": printed by both the
+// kernel (Register) and the shell (startup), so builds can compare the two
+// binaries (scripts/check_wire_schema.py) without running them.
+struct ShellSchemaMarkerText {
+    char text[104];
+};
+constexpr ShellSchemaMarkerText MakeShellSchemaMarker()
+{
+    ShellSchemaMarkerText m{};
+    uint32_t n = 0;
+    const auto add = [&](const char* s) { while (*s && n + 1 < sizeof(m.text)) m.text[n++] = *s++; };
+    const auto number = [&](uint64_t v) {
+        char digits[24]{};
+        uint32_t d = 0;
+        do { digits[d++] = char('0' + v % 10); v /= 10; } while (v);
+        while (d && n + 1 < sizeof(m.text)) m.text[n++] = digits[--d];
+    };
+    add("BROOK_SHELL_SCHEMA wire=");
+    number(ShellServiceVersion);
+    add(" hash=");
+    for (int shift = 60; shift >= 0; shift -= 4) m.text[n++] = "0123456789abcdef"[(ShellSchemaHash >> shift) & 15];
+    add(" sections=");
+    number(ShellSnapshotSectionCount);
+    add(" aux=");
+    for (int shift = 60; shift >= 0; shift -= 4) m.text[n++] = "0123456789abcdef"[(ShellAuxHash >> shift) & 15];
+    return m;
+}
+inline constexpr ShellSchemaMarkerText ShellSchemaMarker = MakeShellSchemaMarker();
 
 } // namespace brook
