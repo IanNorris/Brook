@@ -3595,6 +3595,36 @@ static int UsbMscUnmap(UsbMscState& state,XhciDevice& dev,uint32_t request,void*
     return -5;
 }
 
+static int UsbMscIdentity(UsbMscState& state,XhciDevice& dev,UsbStorageIdentity& out) {
+    MscIoGuard ioGuard;
+    UsbMscByteTransport io{&state};
+    if(!io.usable() || __atomic_load_n(&state.systemFailed,__ATOMIC_ACQUIRE))return -5;
+    MscCommandGuard commandGuard;
+    auto* data=state.bounce;
+    memset(&out,0,sizeof out);
+    memset(data,0,64);
+    uint8_t standard[6]={SCSI_INQUIRY,0,0,0,36,0};
+    auto result=XhciMscExecuteLocked(*state.ctrl,dev,standard,sizeof standard,data,state.bouncePhys,36,true,true);
+    if(!result.success())return io.usable()?-95:-5;
+    auto text=[](char* to,const uint8_t* from,unsigned n) {
+        for(unsigned i=0;i<n;++i)to[i]=(from[i]>=0x20 && from[i]<0x7f)?char(from[i]):'?';
+        for(int i=int(n)-1;i>=0 && to[i]==' ';--i)to[i]=0;
+    };
+    text(out.vendor,data+8,8);
+    text(out.product,data+16,16);
+    memset(data,0,64);
+    uint8_t serial[6]={SCSI_INQUIRY,1,0x80,0,64,0};
+    result=XhciMscExecuteLocked(*state.ctrl,dev,serial,sizeof serial,data,state.bouncePhys,64,true,true);
+    if(result.success() && data[1]==0x80) {
+        unsigned n=data[3];
+        if(n>40)n=40;
+        unsigned skip=0;
+        while(skip<n && data[4+skip]==' ')++skip;
+        text(out.serial,data+4+skip,n-skip);
+    } else if(!io.usable())return -5;
+    return 0;
+}
+
 static int XhciPromoteSystemStorage(UsbMscState& state, bool allowUas,
                                     UsbSystemTransport* observed = nullptr);
 
@@ -3615,6 +3645,8 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
         if (request.version != 1 || request.observed != UsbSystemTransport::Unknown) return -22;
         return XhciPromoteSystemStorage(*st, request.allowUas, &request.observed);
     }
+    if(cmd==DEVICE_IOCTL_USB_IDENTITY)
+        return arg?UsbMscIdentity(*st,g_devices[st->devIndex],*static_cast<UsbStorageIdentity*>(arg)):-22;
     if(cmd==DEVICE_IOCTL_USB_READ_DMA)
         return arg?UsbMscReadDma(*st,g_devices[st->devIndex],*static_cast<UsbDmaRead*>(arg)):-22;
     if(cmd==DEVICE_IOCTL_USB_UNMAP_LIMITS || cmd==DEVICE_IOCTL_USB_UNMAP)

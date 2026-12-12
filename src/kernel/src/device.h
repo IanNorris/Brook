@@ -77,6 +77,11 @@ static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY = 0x4246000e;
 // extent on the attested system disk; arg DeviceWriteWindow* with nonzero
 // length. Permanent for the boot. Requires the held system window.
 static constexpr uint32_t DEVICE_IOCTL_USB_ENCRYPTED_WINDOW = 0x4246000f;
+// Read-only identity of a USB mass-storage device: standard INQUIRY vendor and
+// product, and the unit serial number VPD page (0x80) when the bridge has one.
+// Arg UsbStorageIdentity*. Issued on request only; never during boot.
+struct UsbStorageIdentity { char vendor[9], product[17], serial[41]; };
+static constexpr uint32_t DEVICE_IOCTL_USB_IDENTITY = 0x42460010;
 enum class UsbSystemTransport : uint8_t { Unknown, Bot, Uas };
 struct UsbSystemTransportPolicy {
     uint32_t version = 1;

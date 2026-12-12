@@ -46,9 +46,13 @@ option(BROOK_SSD_GUARDED_DESKTOP_RESET_TEST "Enable disposable QEMU guarded desk
 # on and reads test secrets from initrd files: disposable QEMU kernels only.
 option(BROOK_VOLUME_ENCRYPTION "Compile BRKVOL1 volume encryption and the TPM seal path" OFF)
 option(BROOK_CRYPTVOL_QEMU_TEST "Disposable QEMU proof kernel: flags on, secrets from initrd files" OFF)
+option(BROOK_BRKVOL_QEMU_SCRIPT "Disposable QEMU proof kernel: volume-encryption on, run /nix/var/brkvol-script" OFF)
 set(BROOK_CRYPTVOL_ROLE "dev" CACHE STRING "Role string measured into PCR 12 with the update authority")
 if(BROOK_CRYPTVOL_QEMU_TEST AND NOT BROOK_VOLUME_ENCRYPTION)
     message(FATAL_ERROR "The cryptvol QEMU test requires BROOK_VOLUME_ENCRYPTION")
+endif()
+if(BROOK_BRKVOL_QEMU_SCRIPT AND (NOT BROOK_VOLUME_ENCRYPTION OR BROOK_CRYPTVOL_QEMU_TEST))
+    message(FATAL_ERROR "The BRKVOL QEMU script needs BROOK_VOLUME_ENCRYPTION without the legacy cryptvol test")
 endif()
 if(BROOK_CRYPTVOL_QEMU_TEST AND (BROOK_SSD_INSTALLER OR BROOK_SSD_AUTO_RECOVERY OR BROOK_RTX_PAIRING_RUNTIME))
     message(FATAL_ERROR "The cryptvol QEMU test kernel cannot be a hardware image")
@@ -553,7 +557,7 @@ if(BROOK_VOLUME_ENCRYPTION)
         "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
         "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c")
     target_sources(kernel PRIVATE ${brook_crypt_sources}
-        src/cryptvol.cpp)
+        src/cryptvol.cpp src/debug_brkvol.cpp)
     # Integer-only constant-time code; keep it off the SIMD state like other
     # third-party C in the kernel.
     set_source_files_properties(${brook_crypt_sources} PROPERTIES COMPILE_OPTIONS
@@ -563,6 +567,9 @@ if(BROOK_VOLUME_ENCRYPTION)
     if(BROOK_CRYPTVOL_QEMU_TEST)
         target_sources(kernel PRIVATE src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
         target_compile_definitions(kernel PRIVATE BROOK_CRYPTVOL_QEMU_TEST=1)
+    endif()
+    if(BROOK_BRKVOL_QEMU_SCRIPT)
+        target_compile_definitions(kernel PRIVATE BROOK_BRKVOL_QEMU_SCRIPT=1)
     endif()
 endif()
 

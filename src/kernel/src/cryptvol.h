@@ -18,6 +18,26 @@ void CryptVolMountUsbBacking(Device* view, const BootVolumeKeyIdentity& scope, u
 void CryptVolBootDisposableTest();
 #endif
 int CryptVolCommand(int argc, const char* const* argv);
+
+// Format an admitted, writable BRKVOL target view (12 Dec, owner receipt
+// path). Writes the data area's ext2 metadata through the cipher, then both
+// header copies last, reads them back, and mounts the volume read-write at
+// /mnt/crypt. The only key slot is a recovery-key slot; the loader enrolls
+// the TPM-only slot on the first boot that is unlocked with that key.
+// recovery receives the 56-character key text (NUL-terminated); the caller
+// shows it once and wipes it. uuid may be null (random) or 16 bytes chosen
+// in advance so a loader descriptor can be built before formatting.
+struct CryptVolFormatResult {
+    int error = 0;
+    const char* stage = "";
+    uint8_t uuid[16]{};
+    uint64_t dataOffset = 0, dataBytes = 0, ext2Blocks = 0;
+    uint32_t ext2Groups = 0;
+    bool mounted = false;
+    char recovery[64]{};
+};
+CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* uuid, bool overwrite);
+bool CryptVolEnabled();
 void CryptVolWipeKeys();
 #endif
 

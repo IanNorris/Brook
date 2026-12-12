@@ -13,8 +13,11 @@
 #include "mount_namespace.h"
 #include "sync/kmutex.h"
 #include "vfs.h"
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#include "brkvol_ext2_format.h"
+#include "ext2_trim_plan.h"
+#include "usb_trim_batch.h"
 #include "strong_random.h"
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 #include "tpm.h"
 #include "tpm2/tpm2_brkvol.h"
 #endif
@@ -87,7 +90,7 @@ void ReadFlags() {
     g_flagsRead = true;
     const auto on = [](const char* name) {
         const auto request = BootFeatureOverride(name);
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_CRYPTVOL_QEMU_TEST) || defined(BROOK_BRKVOL_QEMU_SCRIPT)
         const bool value = !request.data || features::Matches(request, "on"); // disposable QEMU kernels only
 #else
         const bool value = request.data && features::Matches(request, "on");
@@ -218,9 +221,33 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
     return error ? error : int(len);
 }
 
-int CryptIoctl(Device* dev, uint32_t cmd, void*) {
+int CryptIoctl(Device* dev, uint32_t cmd, void* arg) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
     if (cmd == DEVICE_IOCTL_FLUSH) return v.readOnly ? 0 : DeviceFlush(v.partition);
+    // Discard passthrough (12 Dec). Plaintext unit N is ciphertext unit N at
+    // data_offset, so whole 4 KiB units map 1:1 onto the backing extent. The
+    // device learns which units are free; that is what TRIM is for.
+    if (cmd == DEVICE_IOCTL_USB_UNMAP_LIMITS)
+        return v.readOnly || !v.unlocked ? -95 : v.partition->ops->ioctl(v.partition, cmd, arg);
+    if (cmd == DEVICE_IOCTL_USB_UNMAP) {
+        if (v.readOnly || !v.unlocked) return -30;
+        if (!arg) return -22;
+        const auto& plain = *static_cast<const UsbUnmapBatch*>(arg);
+        if (!plain.ranges || !plain.count || plain.count > UsbUnmapMaxRanges) return -22;
+        DeviceWriteWindow mapped[UsbUnmapMaxRanges];
+        const uint64_t size = v.units * Unit;
+        for (uint32_t i = 0; i < plain.count; ++i) {
+            const auto& r = plain.ranges[i];
+            if (!r.length || r.start % Unit || r.length % Unit || r.start > size || r.length > size - r.start)
+                return -22;
+            mapped[i] = {v.header->data_offset + r.start, r.length};
+        }
+        UsbUnmapBatch batch{mapped, plain.count};
+        KMutexLock(&v.lock);
+        const int result = v.partition->ops->ioctl(v.partition, cmd, &batch);
+        KMutexUnlock(&v.lock);
+        return result;
+    }
     if (cmd == DEVICE_IOCTL_READ_ONLY && v.readOnly) return 1;
     if (cmd == DEVICE_IOCTL_READ_ONLY && v.partition->ops->ioctl)
         return v.partition->ops->ioctl(v.partition, cmd, nullptr);
@@ -268,6 +295,64 @@ int CommitHeader(Volume& v) {
 
 #endif
 
+// ---- Discard (TRIM) before mount ----
+// Marker /nix/var/brkvol-trim uses the /etc/usb-system-trim grammar: empty
+// = dry run; "run [minMiB [maxMiB]]". The filesystem is not mounted yet, so
+// the clean on-disk bitmaps are authoritative (Ext2TrimScanClean).
+void TrimBeforeMount(Volume& v, unsigned index) {
+    auto* marker = VfsOpen("/nix/var/brkvol-trim", VFS_O_STREAM);
+    if (!marker) return;
+    VnodeStat stat{};
+    char mode[32]{};
+    uint64_t offset = 0;
+    const bool valid = !VfsStat(marker, &stat) && !stat.isDir && !stat.isSymlink && stat.size <= sizeof(mode) &&
+                       VfsRead(marker, mode, stat.size, &offset) == int(stat.size);
+    VfsRelease(marker);
+    SsdTrimRequest request{};
+    if (!valid || !SsdTrimParseRequest(mode, uint32_t(stat.size), request)) {
+        KPrintf("BRKVOL_TRIM {\"volume\":%u,\"state\":\"invalid-marker\"}\n", index);
+        return;
+    }
+    Device* dev = &v.crypt.device;
+    UsbUnmapLimits limits{};
+    int result = CryptIoctl(dev, DEVICE_IOCTL_USB_UNMAP_LIMITS, &limits);
+    if (result) {
+        KPrintf("BRKVOL_TRIM {\"volume\":%u,\"state\":\"probe\",\"error\":%d}\n", index, result);
+        return;
+    }
+    UsbTrimBatchPlan plan(limits, uint64_t(request.maximumMiB) * 2048);
+    auto* scan = static_cast<Ext2TrimScan*>(PageAlloc(sizeof(Ext2TrimScan)));
+    if (!scan) return;
+    uint8_t sb[1024];
+    if (CryptRead(dev, 1024, sb, sizeof sb) != int(sizeof sb)) {
+        PageFree(scan, sizeof(Ext2TrimScan));
+        return;
+    }
+    uint32_t batches = 0;
+    auto submit = [&](const DeviceWriteWindow* ranges, uint32_t count) {
+        if (request.run) {
+            UsbUnmapBatch batch{ranges, count};
+            result = CryptIoctl(dev, DEVICE_IOCTL_USB_UNMAP, &batch);
+            if (result) return false;
+        }
+        ++batches;
+        return true;
+    };
+    const TrimRange bounds{0, v.units * (Unit / 512)};
+    const auto scanned = Ext2TrimScanClean(bounds, sb + 104, request.minimumMiB * 256, *scan,
+        [&](uint64_t at, void* data, uint32_t size) { return CryptRead(dev, at, data, size) == int(size); },
+        [&](TrimRange range) { return plan.Add(range, submit); });
+    PageFree(scan, sizeof(Ext2TrimScan));
+    if (scanned == Ext2TrimScanResult::Ok) {
+        if (plan.Drain(submit) && request.run && batches) result = DeviceFlush(v.partition);
+    } else if (scanned != Ext2TrimScanResult::Cancelled) {
+        result = scanned == Ext2TrimScanResult::IoError ? -5 : scanned == Ext2TrimScanResult::Dirty ? -117 : -22;
+    }
+    KPrintf("BRKVOL_TRIM {\"volume\":%u,\"state\":\"done\",\"mode\":\"%s\",\"batches\":%u,"
+            "\"sectors\":%lu,\"error\":%d}\n", index, request.run ? "run" : "dry-run", batches,
+            static_cast<unsigned long>(plan.total), result);
+}
+
 // ---- Unlock and mount ----
 
 bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
@@ -302,6 +387,7 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
         KPrintf("cryptvol: volume %u device registration failed\n", index);
         return false;
     }
+    if (!v.readOnly) TrimBeforeMount(v, index);
     for (uint8_t slot = nextDrive ? *nextDrive : 1; slot < 16; ++slot) {
         if (!Ext2DriveAvailable(slot) || !Ext2BindDevice(slot, &c.device)) continue;
         if (nextDrive) *nextDrive = slot + 1;
@@ -547,6 +633,135 @@ void Status() {
 
 } // namespace
 
+bool CryptVolEnabled() {
+    ReadFlags();
+    return g_volumeFlag;
+}
+
+namespace {
+struct FormatRng { bool failed = false; };
+void FormatRandom(void* ctx, uint8_t* out, size_t len) {
+    if (len > 0xffffffffu || !StrongRandomBytes(out, uint32_t(len))) {
+        static_cast<FormatRng*>(ctx)->failed = true;
+        brook_crypt_wipe(out, len);
+    }
+}
+} // namespace
+
+CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* chosenUuid, bool overwrite) {
+    CryptVolFormatResult out{};
+    auto fail = [&](const char* stage, int error) { out.stage = stage; out.error = error; return out; };
+    ReadFlags();
+    if (!g_volumeFlag) return fail("volume-encryption-off", -1);
+    if (!view || !view->ops || !view->ops->ioctl || view->ops->ioctl(view, DEVICE_IOCTL_READ_ONLY, nullptr) != 0)
+        return fail("target-not-writable", -30);
+    for (unsigned i = 0; i < g_volumeCount; ++i)
+        if (g_volumes[i].partition == view && g_volumes[i].unlocked) return fail("target-in-use", -16);
+    const uint64_t partBytes = DeviceBlockCount(view) * 512;
+    char magic[8]{};
+    if (view->ops->read(view, 0, magic, sizeof magic) != int(sizeof magic)) return fail("read", -5);
+    if (brook_crypt_equal(magic, BRKVOL_MAGIC, 8) && !overwrite) return fail("already-brkvol", -17);
+
+    // Geometry: header area, then an ext2 sized exactly to the data area.
+    const uint64_t dataOffset = BRKVOL_DEFAULT_DATA_OFFSET;
+    if (partBytes <= dataOffset) return fail("too-small", -28);
+    BrkvolExt2Layout layout{};
+    if (!BrkvolExt2Plan(partBytes - dataOffset, 256, layout)) return fail("ext2-geometry", -22);
+    const uint64_t dataBytes = uint64_t(layout.blocks) * BrkvolExt2Block;
+
+    auto* header = static_cast<brkvol_header*>(PageAlloc(sizeof(brkvol_header)));
+    const uint32_t scratchBlocks = 16 + layout.descriptorBlocks;
+    auto* scratch = static_cast<uint8_t*>(PageAlloc(uint64_t(scratchBlocks) * Unit));
+    auto* cipher = static_cast<uint8_t*>(PageAlloc(16 * Unit));
+    auto* zero = static_cast<uint8_t*>(PageAlloc(BRKVOL_COPY_BYTES));
+    struct Secrets { uint8_t vmk[32], recovery[32], xtsKey[64]; brook_xts xts; } secrets{};
+    auto cleanup = [&]() {
+        brook_crypt_wipe(&secrets, sizeof secrets);
+        PageFree(header, sizeof(brkvol_header));
+        PageFree(scratch, uint64_t(scratchBlocks) * Unit);
+        PageFree(cipher, 16 * Unit);
+        PageFree(zero, BRKVOL_COPY_BYTES);
+    };
+    if (!header || !scratch || !cipher || !zero) { cleanup(); return fail("memory", -12); }
+    brook_crypt_wipe(zero, BRKVOL_COPY_BYTES);
+
+    FormatRng rng{};
+    if (chosenUuid) __builtin_memcpy(out.uuid, chosenUuid, 16);
+    else FormatRandom(&rng, out.uuid, 16);
+    FormatRandom(&rng, secrets.vmk, 32);
+    FormatRandom(&rng, secrets.recovery, 32);
+    int r = rng.failed ? BRKVOL_E_RESOURCE : brkvol_init_header(header, out.uuid, dataOffset, dataBytes);
+    if (r == BRKVOL_OK) {
+        brkvol_slot_spec spec{};
+        spec.factors = BRKVOL_F_RECOVERY;
+        spec.label = "recovery";
+        spec.recovery = secrets.recovery;
+        r = brkvol_build_slot(header, 0, secrets.vmk, &spec, FormatRandom, &rng, nullptr);
+        if (rng.failed) r = BRKVOL_E_RESOURCE;
+    }
+    if (r == BRKVOL_OK) r = brkvol_xts_key(secrets.vmk, header, header->epoch, secrets.xtsKey);
+    if (r == BRKVOL_OK && brook_xts_init(&secrets.xts, secrets.xtsKey) != 1) r = BRKVOL_E_RESOURCE;
+    if (r != BRKVOL_OK) { cleanup(); return fail("header", r); }
+
+    // 1. Invalidate any previous header first: a crash from here on leaves
+    //    "no volume", never a stale volume over new data.
+    for (unsigned copy = 0; copy < 2; ++copy)
+        if (DeviceWrite(view, copy * BRKVOL_COPY_BYTES, zero, BRKVOL_COPY_BYTES) != int(BRKVOL_COPY_BYTES)) {
+            cleanup();
+            return fail("clear-header", -5);
+        }
+    if (DeviceFlush(view)) { cleanup(); return fail("flush", -5); }
+
+    // 2. ext2 metadata through the cipher (unit N at dataOffset + N*4096).
+    const int formatted = BrkvolExt2Format(layout, out.uuid, 0, scratch, scratchBlocks,
+        [&](uint64_t block, uint32_t count, const uint8_t* data) {
+            if (count > 16 || block + count > layout.blocks) return false;
+            __builtin_memcpy(cipher, data, uint64_t(count) * Unit);
+            for (uint32_t i = 0; i < count; ++i)
+                brook_xts_encrypt(&secrets.xts, block + i, cipher + uint64_t(i) * Unit, Unit);
+            const uint64_t bytes = uint64_t(count) * Unit;
+            return DeviceWrite(view, dataOffset + block * Unit, cipher, bytes) == int(bytes);
+        });
+    if (formatted || DeviceFlush(view)) { cleanup(); return fail("ext2", formatted ? formatted : -5); }
+
+    // 3. Header last: seqno 1, copy 0, flush, copy 1, flush; then read back.
+    header->seqno = 1;
+    brkvol_seal_copy(header, secrets.vmk);
+    for (unsigned copy = 0; copy < 2; ++copy)
+        if (DeviceWrite(view, copy * BRKVOL_COPY_BYTES, header->raw, BRKVOL_COPY_BYTES) != int(BRKVOL_COPY_BYTES) ||
+            DeviceFlush(view)) {
+            cleanup();
+            return fail("write-header", -5);
+        }
+    auto* check = static_cast<brkvol_header*>(PageAlloc(sizeof(brkvol_header)));
+    int which = -1;
+    const bool readBack = check && ReadHeader(view, check, which) &&
+                          brook_crypt_equal(check->uuid, out.uuid, 16) && brkvol_mac_ok(check, secrets.vmk);
+    PageFree(check, sizeof(brkvol_header));
+    if (!readBack) { cleanup(); return fail("read-back", -5); }
+
+    out.dataOffset = dataOffset;
+    out.dataBytes = dataBytes;
+    out.ext2Blocks = layout.blocks;
+    out.ext2Groups = layout.groups;
+    brkvol_recovery_encode(secrets.recovery, out.recovery);
+
+    // 4. Mount it now with the key in hand (no reboot needed for the trial).
+    const unsigned index = g_volumeCount;
+    if (CryptVolClaimPartition(view) && g_volumeCount == index + 1) {
+        auto& v = g_volumes[index];
+        __builtin_memcpy(v.vmk, secrets.vmk, 32);
+        v.readOnly = false;
+        v.unlocked = true;
+        out.mounted = Activate(v, index, nullptr);
+        brook_crypt_wipe(v.vmk, sizeof v.vmk);
+        if (!out.mounted) v.unlocked = false;
+    }
+    cleanup();
+    out.stage = "formatted";
+    return out;
+}
+
 bool CryptVolClaimPartition(Device* partition) {
     ReadFlags();
     if (!partition || (!g_volumeFlag && !KernelBootVolumeKey().Managed())) return false;
@@ -583,9 +798,9 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
         return;
     }
 
-    // This admission has no system-disk write window. Both the device and the
-    // mount stay read-only until the guarded storage integration owns writes.
-    v.readOnly = true;
+    // Writable only when usb_system admitted the extent with its own lease and
+    // driver window (UsbSystemAdmitBrkvolTarget); otherwise read-only.
+    v.readOnly = !v.partition->ops->ioctl || v.partition->ops->ioctl(v.partition, DEVICE_IOCTL_READ_ONLY, nullptr) != 0;
     v.unlocked = true;
     const bool mounted = Activate(v, index, nextDrive);
     brook_crypt_wipe(v.vmk, sizeof v.vmk);
@@ -601,8 +816,7 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
 void CryptVolMountUsbBacking(Device* view, const BootVolumeKeyIdentity& scope, uint8_t* nextDrive) {
     ReadFlags();
     auto& inbox = KernelBootVolumeKey();
-    if (!g_volumeFlag || !view || !nextDrive || !inbox.MatchesPartition(scope) ||
-        view->ops->ioctl(view, DEVICE_IOCTL_READ_ONLY, nullptr) != 1) return;
+    if (!g_volumeFlag || !view || !nextDrive || !inbox.MatchesPartition(scope)) return;
     const unsigned index = g_volumeCount;
     if (!CryptVolClaimPartition(view) || g_volumeCount == index) {
         KPrintf("cryptvol: admitted USB extent does not contain a readable BRKVOL header\n");

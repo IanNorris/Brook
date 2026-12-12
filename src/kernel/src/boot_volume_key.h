@@ -122,6 +122,22 @@ public:
                BootVolumeEqual(id.partitionGuid, record_.partitionGuid, sizeof id.partitionGuid);
     }
 
+    // Identity only (never the key), for the caller's live-GPT admission.
+    bool PendingIdentity(BootVolumeKeyIdentity& out) const
+    {
+        if (!pending_) return false;
+        out = {};
+        out.partitionNumber = record_.partitionNumber;
+        out.firstLba = record_.firstLba;
+        out.sectors = record_.sectors;
+        for (uint32_t i = 0; i < 16; ++i) {
+            out.diskGuid[i] = record_.diskGuid[i];
+            out.partitionGuid[i] = record_.partitionGuid[i];
+            out.volumeUuid[i] = record_.volumeUuid[i];
+        }
+        return true;
+    }
+
     bool Matches(const BootVolumeKeyIdentity& id) const
     {
         return MatchesPartition(id) && BootVolumeEqual(id.volumeUuid, record_.volumeUuid, sizeof id.volumeUuid);

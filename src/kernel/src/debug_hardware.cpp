@@ -47,6 +47,7 @@
 #include "native_tsc_observe.h"
 #include "tsc_clock.h"
 #include "kprintf.h"
+#include "debug_brkvol.h"
 #include "spinlock.h"
 #include "platform_power.h"
 #include "nv_gpu_reset.h"
@@ -2840,6 +2841,9 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text(",\"accepted\":");r.text(accepted?"true":"false");
         r.text("}\n");r.send();return true;
     }
+#endif
+#if defined(BROOK_VOLUME_ENCRYPTION) && !defined(BROOK_HOST_TEST)
+    if (DebugBrkvolCommand(command)) return true;
 #endif
 #if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
     if (!strcmp(command, "bridge hardware tpm info")) {

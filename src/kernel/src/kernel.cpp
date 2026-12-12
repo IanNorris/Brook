@@ -123,6 +123,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "string.h"
 #include "stall_watch.h"
 #include "cryptvol.h"
+#include "debug_brkvol.h"
 #include "boot_volume_key.h"
 #if defined(BROOK_VOLUME_ENCRYPTION)
 #include "usb_encrypted_backing.h"
@@ -1233,6 +1234,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KLog("BOOT stage: application image mount begin");
 #if !defined(BROOK_SSD_GUARD_CHECK)
     const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
+#if defined(BROOK_BRKVOL_QEMU_SCRIPT)
+    if(usbSystemReady)brook::BrkvolRunQemuScript();
+#endif
     if(!usbSystemRequested)(void)brook::LiveStoreBoot(&nextPdrv);
 #else
     const bool usbSystemReady=false;

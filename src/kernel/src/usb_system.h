@@ -50,6 +50,47 @@ struct UsbSystemStatus {
     char partitionGuid[33]{}, fsUuid[33]{};
 };
 UsbSystemStatus UsbSystemRead();
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+struct UsbEncryptedTarget;
+enum class UsbEncryptedTargetCheck : uint8_t;
+// Admit one BRKVOL target partition on the attested system disk: validate both
+// live GPT copies and the exact entry, register the private view, install its
+// write lease, then open the driver window. Permanent for this boot; a second
+// call must name the same extent. Returns the view or nullptr with a reason.
+struct UsbBrkvolAdmission {
+    Device* view = nullptr;
+    const char* stage = "";
+    int error = 0;
+    UsbEncryptedTargetCheck check{};
+};
+UsbBrkvolAdmission UsbSystemAdmitBrkvolTarget(const UsbEncryptedTarget& target);
+
+// Read-only owner receipt of the system disk (no writes, no window changes).
+struct UsbBrkvolReceiptEntry {
+    uint32_t number;
+    uint8_t type[16], guid[16];
+    uint64_t first, last;
+    char name[37];
+    bool system, boot, basicData;
+    char signature[16];   // what the first sectors look like (read-only probe)
+};
+struct UsbBrkvolReceipt {
+    int error = 0;
+    const char* stage = "";
+    UsbStorageIdentity identity{};
+    int identityError = 0;
+    uint32_t blockSize = 0;
+    uint64_t sectors = 0;
+    uint8_t diskGuid[16]{};
+    bool bothCopiesValid = false;
+    uint32_t entryCount = 0;
+    UsbBrkvolReceiptEntry entries[16]{};
+    bool targetAdmitted = false;
+    uint64_t targetFirst = 0, targetSectors = 0;
+};
+void UsbSystemBrkvolReceipt(UsbBrkvolReceipt& out);
+#endif
 bool UsbSystemTiming(UsbStorageTiming* out);
 int UsbSystemBenchRead(uint64_t at,void* data,uint32_t bytes);
 }
