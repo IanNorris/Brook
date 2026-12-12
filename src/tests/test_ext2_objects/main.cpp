@@ -169,6 +169,88 @@ struct BackendProvider {
     int Parent(brook::VfsObject* o,brook::VfsObject*,brook::VfsObject*& out){return o->ops->parent(o,&out,false);}
     int Readlink(brook::VfsObject* o,char* out,uint32_t cap){return o->ops->readlink(o,out,cap);}
 };
+// A stacked device (cryptvol) that is not USB-tagged but opts into stream IO
+// gets ext2 readahead: sequential 64 KiB reads become large device reads,
+// sized by DEVICE_IOCTL_PREFERRED_READ_BYTES. Without the opt-in, reads stay
+// at the 64 KiB syscall chunk.
+static void TestStackedReadahead(const char* fixturePath, bool stream)
+{
+    using namespace brook;
+    std::ifstream input(fixturePath, std::ios::binary);
+    assert(input);
+    struct Stacked {
+        std::vector<unsigned char> image;
+        std::vector<uint64_t> reads;
+        bool stream;
+    } stacked{{std::istreambuf_iterator<char>(input), {}}, {}, stream};
+    const DeviceOps ops = {
+        [](Device* device, uint64_t at, void* data, uint64_t len) {
+            auto& fixture = *static_cast<Stacked*>(device->priv);
+            fixture.reads.push_back(len);
+            Device raw = *device;
+            raw.priv = &fixture.image;
+            return readDisk(&raw, at, data, len);
+        },
+        [](Device* device, uint64_t at, const void* data, uint64_t len) {
+            Device raw = *device;
+            raw.priv = &static_cast<Stacked*>(device->priv)->image;
+            return writeDisk(&raw, at, data, len);
+        },
+        [](Device* device, uint32_t cmd, void*) {
+            const auto& fixture = *static_cast<Stacked*>(device->priv);
+            if (cmd == DEVICE_IOCTL_EXT2_STREAM_IO) return fixture.stream ? 1 : 0;
+            if (cmd == DEVICE_IOCTL_PREFERRED_READ_BYTES) return 1 << 20;
+            if (cmd == DEVICE_IOCTL_FLUSH) return 0;
+            return -95; // not USB-tagged, no write fence, no DMA reads
+        }, nullptr,
+    };
+    constexpr uint8_t drive = 2;
+    Device device{&ops, "stacked-stream", DeviceType::Block, &stacked};
+    auto* savedDevice = g_ext2Devices[drive];
+    g_ext2Devices[drive] = &device;
+    void* priv = nullptr;
+    assert(Ext2FsMount(drive, &priv));
+    auto* mnt = static_cast<Ext2Mount*>(priv);
+    mnt->skipPermChecks = true;
+    assert(!mnt->taggedReads && mnt->sequentialReads == stream && mnt->readBurst == (1u << 20));
+    VfsObject* root = nullptr;
+    assert(!Ext2RootObject(mnt, drive, &root));
+    int error = 0;
+    Vnode* node = Ext2ObjectCreate(root, "stream", VFS_O_WRITE, 0600, &error);
+    assert(node && !error);
+    constexpr uint64_t bytes = 6u << 20;
+    std::vector<unsigned char> data(bytes);
+    for (uint64_t i = 0; i < bytes; ++i) data[i] = static_cast<unsigned char>(i * 131 + (i >> 16));
+    uint64_t offset = 0;
+    assert(node->ops->write(node, data.data(), bytes, &offset) == int(bytes));
+    closeNode(node);
+    // Drop cached data blocks so the reads below reach the device.
+    for (uint32_t i = 0; i < mnt->blockCacheSlots; ++i) mnt->blockCacheBlockNum[i] = 0;
+    VfsObject* object = nullptr;
+    assert(!Ext2ObjectChild(root, "stream", &object));
+    node = Ext2ObjectOpen(object, VFS_O_READ, &error);
+    assert(node && !error);
+    stacked.reads.clear();
+    std::vector<unsigned char> back(bytes);
+    offset = 0;
+    for (uint64_t at = 0; at < bytes; at += 65536)
+        assert(Ext2FileReadKernel(node, back.data() + at, 65536, &offset) == 65536);
+    assert(back == data);
+    uint64_t largest = 0;
+    for (auto n : stacked.reads) largest = n > largest ? n : largest;
+    if (stream) {
+        assert(largest >= (512u << 10));
+        assert(stacked.reads.size() < bytes / 65536 / 2);
+    } else {
+        assert(largest <= 65536);
+    }
+    closeNode(node);
+    VfsObjectRelease(object);
+    VfsObjectRelease(root);
+    assert(!Ext2FsUnmount(mnt));
+    g_ext2Devices[drive] = savedDevice;
+}
+
 static void TestTaggedInodeTable(const char* fixturePath, bool writeBehind)
 {
     using namespace brook;
@@ -951,6 +1033,8 @@ int main(int argc,char** argv){
     TestBatchedIndirectReads(true);
     TestTaggedInodeTable(argv[2], false);
     TestTaggedInodeTable(argv[2], true);
+    TestStackedReadahead(argv[2], true);
+    TestStackedReadahead(argv[2], false);
     TestFailedIndirectReads();
     TestLargeFiles(argv[3], false);
     TestLargeFiles(argv[4], true);

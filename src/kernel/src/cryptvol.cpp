@@ -77,6 +77,10 @@ struct Volume {
 Volume g_volumes[MaxVolumes];
 unsigned g_volumeCount;
 bool g_volumeFlag, g_flagsRead;
+// io-perf (12 Dec): batched unit runs and ext2 readahead, both default on.
+// Boot overrides cryptvol-batch=off / cryptvol-stream-io=off restore the
+// per-unit adapter and the unbuffered 64 KiB ext2 read path for A/B runs.
+bool g_batchFlag = true, g_streamFlag = true;
 
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
 bool g_sealFlag;
@@ -109,6 +113,15 @@ void ReadFlags() {
         return value;
     };
     g_volumeFlag = on("volume-encryption");
+    const auto defaultOn = [](const char* name) {
+        const auto request = BootFeatureOverride(name);
+        if (!request.data) return true;
+        BootFeatureApplied(name);
+        return !features::Matches(request, "off");
+    };
+    g_batchFlag = defaultOn("cryptvol-batch");
+    g_streamFlag = defaultOn("cryptvol-stream-io");
+    KPrintf("cryptvol: batch=%s stream-io=%s\n", g_batchFlag ? "on" : "off", g_streamFlag ? "on" : "off");
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
     g_sealFlag = on("tpm-seal") && !KernelBootVolumeKey().Managed();
     KPrintf("cryptvol: volume-encryption=%s tpm-seal=%s role=%s\n", g_volumeFlag ? "on" : "off",
@@ -200,8 +213,8 @@ int CryptRead(Device* dev, uint64_t offset, void* buf, uint64_t len) {
     if (offset > size || len > size - offset || len > 0x7fffffffu) return -22;
     KMutexLock(&v.lock);
     VolumeLower lower{v};
-    const int error = CryptVolReadSpan(lower, offset, static_cast<uint8_t*>(buf), len, v.bounce, StagingUnits,
-                                       &v.stats);
+    const int error = CryptVolReadSpan(lower, offset, static_cast<uint8_t*>(buf), len, v.bounce,
+                                       g_batchFlag ? StagingUnits : 1, &v.stats);
     KMutexUnlock(&v.lock);
     return error ? error : int(len);
 }
@@ -214,7 +227,7 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
     KMutexLock(&v.lock);
     VolumeLower lower{v};
     const int error = CryptVolWriteSpan(lower, offset, static_cast<const uint8_t*>(buf), len, v.bounce,
-                                        v.bounceUnits, &v.stats);
+                                        g_batchFlag ? v.bounceUnits : 1, &v.stats);
     KMutexUnlock(&v.lock);
     return error ? error : int(len);
 }
@@ -222,6 +235,9 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
 int CryptIoctl(Device* dev, uint32_t cmd, void* arg) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
     if (cmd == DEVICE_IOCTL_FLUSH) return v.readOnly ? 0 : DeviceFlush(v.partition);
+    // ext2 sizes its coalesced reads and readahead window from these.
+    if (cmd == DEVICE_IOCTL_PREFERRED_READ_BYTES) return g_batchFlag ? int(StagingUnits * Unit) : -95;
+    if (cmd == DEVICE_IOCTL_EXT2_STREAM_IO) return g_streamFlag ? 1 : 0;
     // Discard passthrough (12 Dec). Plaintext unit N is ciphertext unit N at
     // data_offset, so whole 4 KiB units map 1:1 onto the backing extent. The
     // device learns which units are free; that is what TRIM is for.

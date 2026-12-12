@@ -3458,7 +3458,10 @@ static bool Ext2FsMount(uint8_t pdrv, void** mountPriv)
     const bool directUsb=mnt->hasWriteFence && mnt->taggedReads;
     const bool streamIo=dev->ops->ioctl &&
         dev->ops->ioctl(dev,DEVICE_IOCTL_EXT2_STREAM_IO,nullptr)==1;
-    mnt->sequentialReads=g_ext2SequentialReads==1 || (g_ext2SequentialReads==2 && directUsb && streamIo);
+    // Opt-in readahead: the direct USB system device, or a stacked device that
+    // is not itself USB-tagged (cryptvol over the BRKVOL extent, 12 Dec).
+    mnt->sequentialReads=g_ext2SequentialReads==1 ||
+        (g_ext2SequentialReads==2 && streamIo && (directUsb || !mnt->taggedReads));
     mnt->readBurst=preferred>=int(blockSize) && preferred<=(1<<20)?uint32_t(preferred):
         (mnt->sequentialReads?256*1024:65536);
     mnt->blockCacheSlots=Ext2Mount::BLOCK_CACHE_SLOTS;
