@@ -9,6 +9,9 @@
 #if defined(BROOK_GENERIC_DELL_MEDIA)
 #include "intel_bdw_scanout.h"
 #endif
+#if defined(BROOK_GENERIC_DELL_GLASS)
+#include "debug_hardware.h"
+#endif
 #include "klog.h"
 #include "module.h"
 #include "net.h"
@@ -118,7 +121,16 @@ void StartCapsuleGlass() {
     // Every outcome goes to KLog: the Dell bridge log does not carry serial output.
     VnodeStat optOut{};
     const bool optedOut = VfsLstatPath(GenericGlassOptOutPath, &optOut) == 0;
-    const bool intel = BdwRenderExperimentEnabled();
+    // The render path becomes ready only after the one-shot Intel bootstrap,
+    // which otherwise runs lazily at the first i915 client ioctl (often
+    // Xwayland, seconds after INIT.RC). Run or join that same bootstrap here;
+    // it is bounded (5 s) and shared, so a concurrent client never replays it.
+    bool intel = BdwRenderExperimentEnabled();
+    const bool waited = !intel && BdwAutomaticRenderRequested();
+    if (waited) {
+        intel = DebugHardwareAutoInitializeIntel();
+        KLog("glass: Intel bootstrap for the renderer ready=%u", unsigned(intel));
+    }
     const bool supervisor = CapsuleExecutable(GenericGlassSupervisorPath);
     const bool renderer = CapsuleExecutable(GenericGlassRendererPath);
     const auto decision = GenericChooseGlass(optedOut, intel, supervisor, renderer);

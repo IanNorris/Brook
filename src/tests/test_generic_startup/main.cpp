@@ -193,6 +193,15 @@ int ShellExecCheckedDesktop() {
     return desktopResult;
 }
 bool BdwRenderExperimentEnabled() { return glassIntel; }
+// Late bootstrap: the render path is configured but not yet ready at startup.
+bool glassLate = false;
+bool BdwAutomaticRenderRequested() { return glassLate; }
+bool DebugHardwareAutoInitializeIntel() {
+    assert(glassLate && !glassIntel);
+    events.emplace_back("glass-bootstrap");
+    glassIntel = true;
+    return true;
+}
 int ShellExecString(const char* script) {
     assert(!std::strcmp(script, GenericGlassStartLine));
     // After the installed script: the renderer must not race INIT.RC's services.
@@ -222,7 +231,8 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     const std::string profile(argv[1]);
     glassOptOut = profile == "glass-opt-out";
-    glassIntel = profile != "glass-no-intel";
+    glassLate = profile == "glass-late-bootstrap";
+    glassIntel = profile != "glass-no-intel" && !glassLate;
     glassRenderer = profile != "glass-no-renderer";
     static_assert(GenericChooseGlass(false, true, true, true) == GenericGlassStart::Start);
     static_assert(GenericChooseGlass(true, true, true, true) == GenericGlassStart::OptedOut);
@@ -328,6 +338,7 @@ int main(int argc, char** argv) {
     assert(Count("identity-ready") == unsigned(publishesIdentity));
     assert(Count("identity-unavailable") == unsigned(desktop && !publishesIdentity));
 #if defined(BROOK_GENERIC_DELL_GLASS)
+    assert(Count("glass-bootstrap") == unsigned(glassLate && desktop));
     const bool glass = desktop && !glassOptOut && glassIntel && glassSupervisor && glassRenderer;
     assert(Count("glass-opt-out-stat") == unsigned(desktop));
     assert(Count("glass-start") == unsigned(glass));
