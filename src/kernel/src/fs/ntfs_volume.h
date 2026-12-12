@@ -154,6 +154,7 @@ private:
     uint32_t upcaseLength_ = 0;
     uint8_t* bounce_ = nullptr;           // device read buffer
     static constexpr uint32_t BounceBytes = 256 * 1024;
+    static constexpr uint64_t DirectBytes = 4ull << 20;   // per direct device read
     // Direct-mapped MFT record cache.
     static constexpr uint32_t RecordCacheSlots = 64;
     uint8_t* recordCache_ = nullptr;

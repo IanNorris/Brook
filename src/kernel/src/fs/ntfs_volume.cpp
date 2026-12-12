@@ -332,14 +332,24 @@ int NtfsVolume::ReadNonResident(NtfsStream* stream, uint64_t offset, uint8_t* ou
         if (!run) return EIo;
         uint64_t n = (run->vcn + run->length - vcn) * cs - within;
         if (n > limit - pos) n = limit - pos;
-        if (n > BounceBytes - 512) n = BounceBytes - 512;
-        if (run->lcn == NtfsSparse) Zero(out + (pos - offset), n);
-        else {
+        if (run->lcn == NtfsSparse) {
+            if (n > DirectBytes) n = DirectBytes;
+            Zero(out + (pos - offset), n);
+        } else {
             const uint64_t device = (run->lcn + (vcn - run->vcn)) * cs + within;
             const uint64_t aligned = device & ~uint64_t(511), head = device - aligned;
-            const uint64_t span = (head + n + 511) & ~uint64_t(511);
-            if (int e = ReadDevice(aligned, bounce_, span)) return e;
-            Copy(out + (pos - offset), bounce_ + head, n);
+            if (!head && n >= 512) {
+                // Sector-aligned run: read straight into the caller's buffer,
+                // up to DirectBytes per device request (large sequential copies).
+                n &= ~uint64_t(511);
+                if (n > DirectBytes) n = DirectBytes;
+                if (int e = ReadDevice(device, out + (pos - offset), n)) return e;
+            } else {
+                if (n > BounceBytes - 512) n = BounceBytes - 512;
+                const uint64_t span = (head + n + 511) & ~uint64_t(511);
+                if (int e = ReadDevice(aligned, bounce_, span)) return e;
+                Copy(out + (pos - offset), bounce_ + head, n);
+            }
         }
         pos += n;
     }
