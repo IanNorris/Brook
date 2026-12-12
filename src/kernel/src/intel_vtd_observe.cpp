@@ -62,7 +62,7 @@ void DellGpuVtdObserveConfigure() {
     Sample();
 }
 bool DellGpuVtdObserveDeferred() {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     // The VMM critical read pins execution with interrupts disabled and
     // validates the current CPU's MTRR/PAT state and active aliases. It need
     // not run on the BSP; debug workers are deliberately free to migrate.

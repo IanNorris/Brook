@@ -58,6 +58,8 @@ struct DiagnosticLease {
 };
 #if defined(BROOK_SSD_AUTO_RECOVERY)
 uint32_t scratchMappingReady=0;
+#endif
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)
 uint32_t firstReleased=0;
 // Read from the boot filesystem before the scheduler starts. Device identity,
 // D0 and recovery admission are still checked at the existing call sites.
@@ -105,7 +107,7 @@ bool LiveGpuMatches(const PciBootEntry& e){const auto& d=e.device;
 }
 }
 bool BdwObserveDisplayLive(BdwDisplaySnapshot& out) {
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     if(!PanicRecoveryResetArmed() || !observation.inventory || !observation.planned)return false;
     for(unsigned i=0;i<3;++i)if(!PageAdmitted(0xf6070000ull+i*4096))return false;
     for(uint32_t i=0;i<PciBootInventoryCount();++i) {
@@ -1124,7 +1126,7 @@ bool BdwTestRenderGtInit(BdwForcewakeAdapterResult& out,BdwRenderGtInitResult& i
 }
 static bool BdwTestRenderRunImpl(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render,bool rebased,bool repeat=false) {
     out={};render={};
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     DiagnosticLease lease;if(!lease.held)return false;
     static uint32_t attempted[3]{};auto* gate=&attempted[repeat?2:rebased?1:0];
     render.preflightStage=1;if(__atomic_load_n(gate,__ATOMIC_ACQUIRE))return false;
@@ -1228,7 +1230,7 @@ static bool BdwTestRenderRunImpl(BdwForcewakeAdapterResult& out,BdwRenderRunResu
 bool BdwTestRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render){return BdwTestRenderRunImpl(out,render,false);}
 bool BdwTestRenderRepeat(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render){return BdwTestRenderRunImpl(out,render,false,true);}
 bool BdwTestRebasedRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& render){return BdwTestRenderRunImpl(out,render,true);}
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 static void CaptureWorkerObjects(const BdwExecSnapshot* snapshot){
     static BdwGpuCapture capture{};BdwExecSnapshotCapture(snapshot,capture);
     if(capture.requested)PanicSetGpuCapture(capture);
@@ -1553,8 +1555,16 @@ bool BdwRenderExperimentEnabled(){
 #endif
 static BdwNodeCache g_intelNodeCache{};
 BdwNodeCache& BdwIntelNodeCache(){return g_intelNodeCache;}
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+bool BdwArmCheckedGenericDesktop() {
+    return observation.inventory && observation.planned && observation.renderRetainBuilt &&
+        observation.patRequested && runtimeBootOptions.intelNode && runtimeBootOptions.autoBootstrap &&
+        runtimeBootOptions.renderExperiment && runtimeBootOptions.execStore &&
+        runtimeBootOptions.contextWorker && PanicRecoveryResetArm();
+}
+#endif
 bool BdwIntelUserNodeEnabled(){
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     if(!PanicRecoveryResetArmed() || !observation.inventory || !observation.planned || !runtimeBootOptions.intelNode)return false;
     return BdwNodeCachedCheck(g_intelNodeCache,ApicTickCount(),[]{
         for(uint32_t i=0;i<PciBootInventoryCount();++i){PciBootEntry entry{};if(!PciBootInventoryRead(i,&entry))return false;
@@ -1565,7 +1575,7 @@ bool BdwIntelUserNodeEnabled(){
 #endif
 }
 bool BdwAutomaticRenderRequested(){
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
     return BdwIntelUserNodeEnabled() && runtimeBootOptions.autoBootstrap &&
         runtimeBootOptions.renderExperiment;
 #else
@@ -1893,7 +1903,7 @@ BdwScanoutStatus BdwExecuteBcsScanout(BdwGpuBuffer* source,uint64_t token,const 
 void BdwGopObserveConfigure(const BootProtocol* boot) {
     if(probeAttempted)return;
     observation={};
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     runtimeBootOptions={};
 #endif
     if(!boot)return;
@@ -1910,7 +1920,7 @@ void BdwGopObserveConfigure(const BootProtocol* boot) {
         const auto& f=boot->framebuffer;
         observation.planned=BdwPlanGopPtes(bar0,16ull<<20,bar2,256ull<<20,e.bdwGraphics.apertureControl,
             e.bdwGraphics.graphicsControl,f.physicalBase,f.width,f.height,f.stride,observation.plan);
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
         runtimeBootOptions={
             OptedIn("/etc/dell-gpu-exec-store-test"),
             OptedIn("/etc/dell-gpu-rcs-context-test"),

@@ -976,12 +976,18 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::DrmDiscoveryInitialize();
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
-    brook::DellGpuVtdObserveConfigure();
-    // One-shot HDA observation executes on the BSP before AP scheduler entry
-    // and before audio modules can claim the controller.
-    brook::NativeTscObserveConfigure();
-    brook::BdwGopObserveConfigure(bootProtocol);
-    brook::HdaObserveConfigure(bootProtocol);
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+    if (!genericRecovery && genericHasPolicy &&
+        brook::BootTimingHandoffVerifiedKernel(nullptr)) {
+#endif
+        brook::DellGpuVtdObserveConfigure();
+        // Observe HDA on the BSP before scheduling and before audio modules.
+        brook::NativeTscObserveConfigure();
+        brook::BdwGopObserveConfigure(bootProtocol);
+        brook::HdaObserveConfigure(bootProtocol);
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+    }
+#endif
 #if defined(BROOK_GENERIC_INSTALL)
     if (genericHasStorage) {
         brook::AhciObserveConfigure(bootProtocol);

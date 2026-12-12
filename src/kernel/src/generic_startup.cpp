@@ -6,6 +6,9 @@
 #include "compositor.h"
 #include "debug_bridge_v3.h"
 #include "dell_input_diagnostics.h"
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+#include "intel_bdw_scanout.h"
+#endif
 #include "klog.h"
 #include "module.h"
 #include "net.h"
@@ -170,6 +173,10 @@ void GenericStartupAfterCheckedStore() {
     if (!normal || continued || !ShutdownLaunchAllowed())
         return;
     continued = true;
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+    if (BdwArmCheckedGenericDesktop())
+        KLog("generic-startup: Broadwell reset route armed after checked /nix");
+#endif
     const bool displayReady = CompositorInitCheckedStore();
     if (displayReady) {
         __atomic_store_n(&desktopReady, true, __ATOMIC_RELEASE);

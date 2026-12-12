@@ -159,7 +159,13 @@ bool SchedulerSwitchPolicy(const char* requested) {
 const char* SchedulerPolicyName() { return selectedScheduler; }
 void BootModuleRequiredFailure(const char*, const char*) { events.emplace_back("degraded"); }
 bool ShutdownLaunchAllowed() { return ready; }
+bool BdwArmCheckedGenericDesktop() {
+    assert(ready);
+    events.emplace_back("arm-intel-graphics");
+    return true;
+}
 bool CompositorInitCheckedStore() {
+    assert(Count("arm-intel-graphics") == 1);
     events.emplace_back("compositor-init");
     return initFramebuffer;
 }
@@ -252,6 +258,7 @@ int main(int argc, char** argv) {
     const bool earlyXhci = keyedEarly || profile == "recovery" || profile == "identity-recovery";
     assert(Count("/drivers/XHCI.MOD") == unsigned(earlyXhci));
     assert(Count(GenericInstalledXhciPath) == 0 && Count("compositor-init") == 0);
+    assert(!Count("arm-intel-graphics"));
     assert(!GenericDesktopReady() && !Count(GenericInstalledInitPath));
     assert(markerReads == unsigned(requestEarly && !deniedMarker));
     assert(Count("/drivers/E1000.MOD") == unsigned(keyedEarly && !optionalTypes));
@@ -264,6 +271,7 @@ int main(int argc, char** argv) {
     ready = false;
     GenericStartupAfterCheckedStore();
     assert(Count("compositor-init") == 0 && Count(GenericInstalledXhciPath) == 0);
+    assert(!Count("arm-intel-graphics"));
     assert(!GenericDesktopReady() && !Count(GenericInstalledInitPath));
     ready = true;
     GenericStartupAfterCheckedStore();
@@ -274,6 +282,7 @@ int main(int argc, char** argv) {
     assert(Count(GenericInstalledXhciPath) == lateXhci - diagnosticXhci);
     assert(Count("diagnostic-stat") == unsigned(lateXhci && dellDiagnostics));
     assert(Count("net-poll") == lateXhci && Count("generic_late_dhcp") == lateXhci);
+    assert(Count("arm-intel-graphics") == unsigned(!recovery));
     assert(Count("compositor-init") == unsigned(!recovery));
     assert(Count("compositor-start") == unsigned(!recovery && initFramebuffer));
     const bool desktop = !recovery && initFramebuffer;

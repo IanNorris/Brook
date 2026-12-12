@@ -6,7 +6,7 @@ void PanicTestResetConfigure();
 bool PanicTestResetEnabled();
 bool PanicTestHeadlessEnabled();
 void PanicTestResetAfterDump();
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
 bool PanicRecoveryResetArm();
 bool PanicRecoveryResetArmed();
 void PanicRecoveryResetDisarm();

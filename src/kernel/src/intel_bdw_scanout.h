@@ -225,6 +225,9 @@ bool BdwTestRenderRepeat(BdwForcewakeAdapterResult& out,BdwRenderRunResult& resu
 bool BdwTestRebasedRenderRun(BdwForcewakeAdapterResult& out,BdwRenderRunResult& result);
 // Explicitly opted-in Intel file-interface testing; no rendering readiness is
 // implied. The node must remain unavailable without exact Dell admission.
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+bool BdwArmCheckedGenericDesktop();
+#endif
 bool BdwIntelUserNodeEnabled();
 bool BdwCopyRetainedRenderContext(BdwRenderExecutionBackend& backend,uint32_t (&out)[20*1024]);
 bool BdwRetainRebasedRenderImages(const uint32_t (&saved)[20*1024]);

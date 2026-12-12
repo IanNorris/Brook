@@ -64,7 +64,7 @@ extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU res
 #include "intel_bdw_pat.h"
 #include "intel_bdw_render_gt_init.h"
 #include "intel_bdw_oneshot.h"
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 #include "process.h"
 #include "scheduler.h"
 #include "apic.h"
@@ -416,7 +416,7 @@ void HardwarePayloadId(Reply& reply) {
     reply.text(",\"payload_id\":");
     if(valid)reply.quoted(id);else reply.text("null");
 }
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
 // One persistent receipt per test variant. A timed-out bridge observation
 // must never start another worker while the original may still be running.
 struct RcsDebugJob {
@@ -452,6 +452,8 @@ bool RcsDebugRun(unsigned mode,BdwForcewakeAdapterResult& forcewake,BdwRenderRun
     if(__atomic_load_n(&job.state,__ATOMIC_ACQUIRE)!=2){pending=true;return false;}
     forcewake=job.forcewake;render=job.render;return job.ok;
 }
+#endif
+#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
 struct SubmissionDebugJob {uint32_t state=0;bool ok=false,contexts=false;BdwWorkerProbeResult result{};};
 SubmissionDebugJob submissionDebugJobs[2];
 void SubmissionDebugWorker(void* opaque){
@@ -526,7 +528,7 @@ const char* I2cProbeResult(DellI2cIdResult result) {
 
 }
 bool DebugHardwareAutoInitializeIntel(){
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
     if(BdwRenderExperimentEnabled())return true;
     if(!BdwAutomaticRenderRequested())return false;
     // A single boot-lifetime owner performs the deferred observation and

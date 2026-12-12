@@ -95,7 +95,7 @@ target_compile_options(test_generic_running_pair PRIVATE -UNDEBUG)
 add_host_test(test_install_volume_resolver)
 add_executable(test_generic_startup "${BROOK_ROOT}/src/tests/test_generic_startup/main.cpp"
     "${BROOK_ROOT}/src/kernel/src/generic_startup.cpp")
-target_compile_options(test_generic_startup PRIVATE -Wall -Wextra -Werror -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL
+target_compile_options(test_generic_startup PRIVATE -Wall -Wextra -Werror -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL -DBROOK_GENERIC_DELL_MEDIA
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_include_directories(test_generic_startup PRIVATE "${BROOK_ROOT}/src/shared")

@@ -1017,7 +1017,7 @@ int64_t IntelRenderIoctl(brook::BdwGpuFile* file,uint64_t cmd,uint64_t arg,uint6
         user.submitterTgid=current->tgid?current->tgid:current->pid;
         user.submitterIncarnation=current->leaderIncarnation?current->leaderIncarnation:current->incarnation;
     }
-#if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA)) && !defined(BROOK_HOST_TEST)
     if(brook::BdwRenderExperimentEnabled() || brook::DebugHardwareAutoInitializeIntel()){
         user.submit=brook::BdwSubmitRenderExperiment;user.renderExperiment=true;
         user.handoffSubmit=brook::BdwOffscreenHandoffSubmit;

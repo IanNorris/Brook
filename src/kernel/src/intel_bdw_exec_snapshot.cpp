@@ -567,7 +567,7 @@ bool BdwExecSnapshotScopeFailureToWritten(BdwExecSnapshot* s){
     s->failureWrittenOnly=true;return true;
 }
 uint32_t BdwExecSnapshotInspectDma(BdwExecSnapshot* s){
-#if defined(BROOK_SSD_AUTO_RECOVERY)
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_DELL_MEDIA))
     if(!Preparing(s))return BdwDmaNotPrepared;
     s->preparedFlags&=~4u;
     if(!PanicRecoveryResetArmed())return BdwDmaResetUnarmed;
