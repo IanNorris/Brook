@@ -691,6 +691,70 @@ void MountKeyedVolume(uint8_t* nextDrive) {
 }
 }
 #endif
+#if defined(BROOK_USB_SEAL_TEST_HOOKS)
+// Disposable QEMU fixture only (never on hardware): try one sector write at
+// each interesting place on the boot disk and report the admission result.
+// Refused targets rewrite the bytes just read, so a wrongly admitted write
+// would still leave the image unchanged; the host also hashes every region.
+static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t sectors) {
+    if(auto* marker=VfsOpen("/etc/usb-seal-selftest",VFS_O_STREAM))VfsRelease(marker);
+    else return;
+    char p3Name[16],p4Name[16];
+    uint32_t n=0;while(parent->name[n] && n<10){p3Name[n]=p4Name[n]=parent->name[n];++n;}
+    p3Name[n]=p4Name[n]='p';p3Name[n+1]='3';p4Name[n+1]=char('0'+(map.targetEntry%10));p3Name[n+2]=p4Name[n+2]=0;
+    Device* p3=DeviceFind(p3Name);
+    Device* p4=map.targetEntry?DeviceFind(p4Name):nullptr;
+    struct Target{const char* name;Device* device;uint64_t offset;bool pattern;};
+    const Target targets[]={
+        {"mbr",parent,0,false},{"gpt-primary",parent,512,false},{"gpt-entries",parent,1024,false},
+        {"p1",parent,map.boot.start+512*64,false},{"p2",parent,map.system.start+512*64,false},
+        {"p3",parent,map.system.start+map.system.length+(1ull<<20),false},
+        {"p3-alias",p3,1ull<<20,false},{"gpt-backup",parent,(sectors-1)*512,false},
+        {"p4",parent,map.target.start+4096,true},{"p4-alias",p4,8192,true},
+        {"p4-straddle",parent,map.target.start-512,false},
+    };
+    static uint8_t sector[1024];
+    for(const auto& t:targets) {
+        if(!t.device){SerialPrintf("USB_SEAL_SELFTEST name=%s result=nodev\n",t.name);continue;}
+        const bool straddle=t.name[1]=='4' && t.name[2]=='-' && t.name[3]=='s';
+        const uint32_t bytes=straddle?1024:512;
+        if(t.device->ops->read(t.device,t.offset,sector,bytes)!=int(bytes)) {
+            SerialPrintf("USB_SEAL_SELFTEST name=%s result=read-failed\n",t.name);continue;
+        }
+        if(t.pattern) {
+            constexpr char tag[]="BROOK-P4-SEAL-SELFTEST ";
+            for(uint32_t i=0;i<bytes;++i)sector[i]=0;
+            for(uint32_t i=0;i<sizeof(tag)-1;++i)sector[i]=uint8_t(tag[i]);
+            for(uint32_t i=0;t.name[i] && i<32;++i)sector[sizeof(tag)-1+i]=uint8_t(t.name[i]);
+        }
+        const auto result=DeviceWriteWithAdmission(t.device,t.offset,sector,bytes);
+        SerialPrintf("USB_SEAL_SELFTEST name=%s device=%s offset=%lu result=%d admission=%s\n",t.name,t.device->name,
+            (unsigned long)t.offset,result.count,
+            result.admission==DeviceWriteAdmission::Admitted?"admitted":
+            result.admission==DeviceWriteAdmission::ExtentLease?"sealed":"other");
+    }
+    if(parent->ops->ioctl)(void)parent->ops->ioctl(parent,DEVICE_IOCTL_FLUSH,nullptr);
+    // Content check through the read-only automount.
+    static const char* const files[]={"/media/usb0p3/big/frag.bin","/media/usb0p3/sparse/striped.bin",
+        "/media/usb0p3/compressed/text.txt","/media/usb0p3/small/one"};
+    static uint8_t chunk[65536];
+    for(const char* path:files) {
+        Vnode* node=VfsOpen(path,VFS_O_STREAM);
+        if(!node){SerialPrintf("USB_SEAL_FILE %s missing\n",path);continue;}
+        BrookSha256 hash;BrookShaInit(&hash);
+        uint64_t offset=0,total=0;int got;
+        while((got=VfsRead(node,chunk,sizeof(chunk),&offset))>0){BrookShaAdd(&hash,chunk,uint32_t(got));total+=uint64_t(got);}
+        VfsRelease(node);
+        uint8_t digest[32];BrookShaFinish(&hash,digest);
+        char hex[65];constexpr char digits[]="0123456789abcdef";
+        for(int i=0;i<32;++i){hex[2*i]=digits[digest[i]>>4];hex[2*i+1]=digits[digest[i]&15];}
+        hex[64]=0;
+        SerialPrintf("USB_SEAL_FILE %s %lu %s result=%d\n",path,(unsigned long)total,hex,got);
+    }
+    SerialPrintf("USB_SEAL_SELFTEST done\n");
+}
+#endif
+
 void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
     if(!boot.configured || !nextDrive)return;
     int refusal=0;
@@ -761,6 +825,9 @@ void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
         else KPrintf("%s sealed read-only, not mounted (not NTFS)\n",label);
     }
     kfree(entries);
+#if defined(BROOK_USB_SEAL_TEST_HOOKS)
+    UsbSealSelfTest(parent,map,sectors);
+#endif
 }
 
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
