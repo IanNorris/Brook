@@ -471,7 +471,13 @@ void RunStreamProbe(Io& io){
 }
 void HdaObserveConfigure(const BootProtocol* boot) {
     if(observation.attempted)return;
-    auto* marker=VfsOpen("/etc/dell-hda-observe");if(!marker)return;VfsClose(marker);
+    auto* marker=VfsOpen("/etc/dell-hda-observe");
+    if(!marker){
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+        SerialPuts("HDA_OBSERVE skipped: no /etc/dell-hda-observe marker\n");
+#endif
+        return;}
+    VfsClose(marker);
     observation.requested=true;observation.attempted=true;observation.reason="prepared";
     static Io io{nullptr};io.boot=boot;observation.session=HdaProbeDellSession(io);
     if(observation.session.result!=HdaSessionResult::Unprepared)observation.reason="transaction attempted";
@@ -494,9 +500,11 @@ void HdaObserveConfigure(const BootProtocol* boot) {
     if(Marker("/etc/dell-hda-dma-cache-observe"))ObserveCachePages(io);
     if(runtimeRequested){
         observation.runtimeRequested=true;
-        if(muted || audible || mixerProbe || Marker("/etc/dell-hda-stream-probe")){observation.runtimeReason="conflicting markers";return;}
-        if(observation.session.result!=HdaSessionResult::Complete || observation.session.after!=0 || !observation.mapped){observation.runtimeReason="observation incomplete";return;}
-        PrepareRuntime(io);return;
+        if(muted || audible || mixerProbe || Marker("/etc/dell-hda-stream-probe"))observation.runtimeReason="conflicting markers";
+        else if(observation.session.result!=HdaSessionResult::Complete || observation.session.after!=0 || !observation.mapped)observation.runtimeReason="observation incomplete";
+        else PrepareRuntime(io);
+        if(!observation.runtimePrepared)SerialPrintf("HDA_RUNTIME not prepared: %s\n",observation.runtimeReason);
+        return;
     }
     if(Marker("/etc/dell-hda-stream-probe")){
         observation.streamRequested=true;

@@ -977,8 +977,25 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
 #if defined(BROOK_GENERIC_DELL_MEDIA)
-    if (!genericRecovery && genericHasPolicy &&
-        brook::BootTimingHandoffVerifiedKernel(nullptr)) {
+    // The frozen generic Dell loader (c0ce6cda) authenticates the signed pair
+    // before it emits the install storage/volumes/access/policy records, but
+    // it predates BootTimingVerifiedKernel. Accept either proof of a verified
+    // normal boot; refusing on the missing flag alone disabled HDA and i915.
+    constexpr uint32_t genericNormalRecords = brook::BootTimingValid | brook::BootTimingInstallStorage |
+        brook::BootTimingInstallVolumes | brook::BootTimingInstallAccess | brook::BootTimingInstallPolicy;
+    const bool mediaVerifiedKernel = brook::BootTimingHandoffVerifiedKernel(nullptr);
+    const bool mediaInstallRecords =
+        (brook::BootTimingHandoffFlags() & genericNormalRecords) == genericNormalRecords && genericHasStorage;
+    const char* mediaRefusal = genericRecovery ? "Recovery boot" :
+        !genericHasPolicy ? "no generic install policy record" :
+        !mediaVerifiedKernel && !mediaInstallRecords ? "no verified-kernel or authenticated install records" : nullptr;
+    if (mediaRefusal)
+        brook::KLog("generic-startup: Dell media observers refused: %s (flags=0x%x)", mediaRefusal,
+                    brook::BootTimingHandoffFlags());
+    else
+        brook::KLog("generic-startup: Dell media observers admitted verified_kernel=%u install_records=%u",
+                    unsigned(mediaVerifiedKernel), unsigned(mediaInstallRecords));
+    if (!mediaRefusal) {
 #endif
         brook::DellGpuVtdObserveConfigure();
         // Observe HDA on the BSP before scheduling and before audio modules.

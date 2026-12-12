@@ -1557,10 +1557,18 @@ static BdwNodeCache g_intelNodeCache{};
 BdwNodeCache& BdwIntelNodeCache(){return g_intelNodeCache;}
 #if defined(BROOK_GENERIC_DELL_MEDIA)
 bool BdwArmCheckedGenericDesktop() {
-    return observation.inventory && observation.planned && observation.renderRetainBuilt &&
+    const bool ready = observation.inventory && observation.planned && observation.renderRetainBuilt &&
         observation.patRequested && runtimeBootOptions.intelNode && runtimeBootOptions.autoBootstrap &&
-        runtimeBootOptions.renderExperiment && runtimeBootOptions.execStore &&
-        runtimeBootOptions.contextWorker && PanicRecoveryResetArm();
+        runtimeBootOptions.renderExperiment && runtimeBootOptions.execStore && runtimeBootOptions.contextWorker;
+    const bool armed = ready && PanicRecoveryResetArm();
+    if (!armed)
+        SerialPrintf("generic-startup: Broadwell reset route refused: inventory=%u planned=%u rcs_retained=%u pat=%u "
+             "intel_node=%u auto_bootstrap=%u render=%u exec_store=%u context_worker=%u reset_arm=%u\n",
+             unsigned(observation.inventory), unsigned(observation.planned), unsigned(observation.renderRetainBuilt),
+             unsigned(observation.patRequested), unsigned(runtimeBootOptions.intelNode),
+             unsigned(runtimeBootOptions.autoBootstrap), unsigned(runtimeBootOptions.renderExperiment),
+             unsigned(runtimeBootOptions.execStore), unsigned(runtimeBootOptions.contextWorker), unsigned(armed));
+    return armed;
 }
 #endif
 bool BdwIntelUserNodeEnabled(){
