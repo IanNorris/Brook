@@ -126,6 +126,46 @@ void TestBatching() {
     for (auto n : disk.writeSizes) assert(n == 1);
 }
 
+void TestEdgeCache() {
+    Disk disk;
+    std::vector<uint8_t> model(Units * U, 0x33);
+    disk.Load(model);
+    std::vector<uint8_t> plain(U);
+    CryptVolEdgeCache edge{plain.data()};
+    uint8_t inode[128];
+    // An append loop rewrites one inode per chunk: one read, then hits.
+    for (int i = 0; i < 20; ++i) {
+        memset(inode, i, sizeof inode);
+        assert(!CryptVolWriteSpan(disk, 40 * U + 512, inode, sizeof inode, g_staging.data(), StagingUnits,
+                                  nullptr, &edge));
+        memcpy(model.data() + 40 * U + 512, inode, sizeof inode);
+    }
+    assert(disk.readSizes.size() == 1 && disk.writeSizes.size() == 20 && edge.hits == 19);
+    assert(disk.Plain() == model);
+    // A full-unit write over the cached unit replaces the remembered image.
+    std::vector<uint8_t> full(2 * U, 0x99);
+    assert(!CryptVolWriteSpan(disk, 39 * U, full.data(), full.size(), g_staging.data(), StagingUnits, nullptr, &edge));
+    memcpy(model.data() + 39 * U, full.data(), full.size());
+    assert(!edge.valid);
+    disk.Clear();
+    assert(!CryptVolWriteSpan(disk, 40 * U + 512, inode, sizeof inode, g_staging.data(), StagingUnits, nullptr, &edge));
+    memcpy(model.data() + 40 * U + 512, inode, sizeof inode);
+    assert(disk.readSizes.size() == 1);
+    assert(disk.Plain() == model);
+    // A failed lower write forgets the unit: the next merge reads the device.
+    disk.Clear();
+    disk.failWriteAt = 0;
+    memset(inode, 0xee, sizeof inode);
+    assert(CryptVolWriteSpan(disk, 40 * U + 512, inode, sizeof inode, g_staging.data(), StagingUnits, nullptr,
+                             &edge) == -5);
+    assert(!edge.valid && disk.readSizes.empty());
+    disk.Clear();
+    assert(!CryptVolWriteSpan(disk, 40 * U + 640, inode, 16, g_staging.data(), StagingUnits, nullptr, &edge));
+    memcpy(model.data() + 40 * U + 640, inode, 16);
+    assert(disk.readSizes.size() == 1);
+    assert(disk.Plain() == model);
+}
+
 void TestRandomEquivalence() {
     Disk disk;
     std::vector<uint8_t> model(Units * U);
@@ -133,6 +173,8 @@ void TestRandomEquivalence() {
     for (auto& b : model) b = uint8_t(rng());
     disk.Load(model);
     std::vector<uint8_t> buf(3 << 20);
+    std::vector<uint8_t> edgePlain(U);
+    CryptVolEdgeCache edge{edgePlain.data()};
     for (int round = 0; round < 400; ++round) {
         const uint64_t offset = rng() % (Units * U);
         uint64_t len = (rng() % 4 == 0) ? rng() % (2 * 1024 * 1024) : rng() % (3 * U);
@@ -141,7 +183,9 @@ void TestRandomEquivalence() {
         disk.Clear();
         if (rng() & 1) {
             for (uint64_t i = 0; i < len; ++i) buf[i] = uint8_t(rng());
-            assert(!CryptVolWriteSpan(disk, offset, buf.data(), len, g_staging.data(), staging));
+            assert(!CryptVolWriteSpan(disk, offset, buf.data(), len, g_staging.data(), staging, nullptr,
+                                      (round & 2) ? &edge : nullptr));
+            if (!(round & 2)) edge.Drop(); // a write that bypasses the cache must drop it
             memcpy(model.data() + offset, buf.data(), len);
             // Each staged pass reads at most its two edge units.
             assert(disk.readSizes.size() <= 2 * disk.writeSizes.size());
@@ -200,6 +244,7 @@ void TestFailures() {
 
 int main() {
     TestBatching();
+    TestEdgeCache();
     TestRandomEquivalence();
     TestFailures();
     std::puts("test_cryptvol_io: ok");

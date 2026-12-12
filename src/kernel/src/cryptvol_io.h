@@ -34,6 +34,20 @@ struct CryptVolIoStats {
     uint64_t errors = 0;
 };
 
+// One plaintext unit remembered from the last partial (read-modify-write)
+// write, so repeated small metadata writes to one unit (the file's inode on
+// every append chunk, the superblock counters) skip the read. Every write
+// pass that covers the cached unit replaces or drops it, and a failed lower
+// write drops it; the caller drops it on discard (UNMAP). Only cryptvol
+// writes the data area while the volume is mounted.
+struct CryptVolEdgeCache {
+    uint8_t* plain = nullptr; // one unit, or null to disable
+    uint64_t unit = 0;
+    bool valid = false;
+    uint64_t hits = 0;
+    void Drop() { valid = false; }
+};
+
 template<class Lower>
 int CryptVolReadSpan(Lower& io, uint64_t offset, uint8_t* out, uint64_t len,
                      uint8_t* staging, uint32_t maxUnits, CryptVolIoStats* stats = nullptr)
@@ -71,7 +85,8 @@ int CryptVolReadSpan(Lower& io, uint64_t offset, uint8_t* out, uint64_t len,
 
 template<class Lower>
 int CryptVolWriteSpan(Lower& io, uint64_t offset, const uint8_t* in, uint64_t len,
-                      uint8_t* staging, uint32_t stagingUnits, CryptVolIoStats* stats = nullptr)
+                      uint8_t* staging, uint32_t stagingUnits, CryptVolIoStats* stats = nullptr,
+                      CryptVolEdgeCache* edge = nullptr)
 {
     constexpr uint64_t U = CryptVolUnitBytes;
     if (!stagingUnits) stagingUnits = 1;
@@ -88,23 +103,44 @@ int CryptVolWriteSpan(Lower& io, uint64_t offset, const uint8_t* in, uint64_t le
             io.wipe(staging, uint64_t(units) * U);
             return error;
         };
-        if (within) {
-            if (stats) { ++stats->lowerReads; ++stats->lowerReadUnits; ++stats->rmwUnits; }
-            if (const int error = io.read(unit, 1, staging)) return fail(error);
-            io.decrypt(unit, staging);
-        }
-        if ((end % U) && !(units == 1 && within)) {
-            uint8_t* tail = staging + uint64_t(units - 1) * U;
-            if (stats) { ++stats->lowerReads; ++stats->lowerReadUnits; ++stats->rmwUnits; }
-            if (const int error = io.read(unit + units - 1, 1, tail)) return fail(error);
-            io.decrypt(unit + units - 1, tail);
-        }
+        const bool cacheable = edge && edge->plain;
+        auto loadEdge = [&](uint64_t at, uint8_t* into) {
+            if (stats) ++stats->rmwUnits;
+            if (cacheable && edge->valid && edge->unit == at) {
+                __builtin_memcpy(into, edge->plain, U);
+                ++edge->hits;
+                return 0;
+            }
+            if (stats) { ++stats->lowerReads; ++stats->lowerReadUnits; }
+            if (const int error = io.read(at, 1, into)) return error;
+            io.decrypt(at, into);
+            return 0;
+        };
+        const bool head = within != 0;
+        const bool tailPartial = (end % U) && !(units == 1 && within);
+        if (head)
+            if (const int error = loadEdge(unit, staging)) return fail(error);
+        if (tailPartial)
+            if (const int error = loadEdge(unit + units - 1, staging + uint64_t(units - 1) * U))
+                return fail(error);
         __builtin_memcpy(staging + within, in + done, chunk);
+        if (cacheable) {
+            // The pass rewrites every unit in [unit, unit + units): keep the
+            // new plaintext of a partial edge, drop anything older.
+            if (edge->valid && edge->unit >= unit && edge->unit < unit + units) edge->Drop();
+            if (head || tailPartial) {
+                const uint64_t keep = tailPartial ? unit + units - 1 : unit;
+                __builtin_memcpy(edge->plain, staging + (keep - unit) * U, U);
+                edge->unit = keep;
+                edge->valid = true;
+            }
+        }
         for (uint32_t i = 0; i < units; ++i) io.encrypt(unit + i, staging + uint64_t(i) * U);
         // Staging now holds only ciphertext.
         if (stats) { ++stats->lowerWrites; stats->lowerWriteUnits += units; }
         if (const int error = io.write(unit, units, staging)) {
             if (stats) ++stats->errors;
+            if (cacheable) edge->Drop(); // the device may hold either image
             return error;
         }
         done += chunk;

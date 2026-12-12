@@ -72,6 +72,7 @@ struct Volume {
     uint8_t* bounce = nullptr; // staging: bounceUnits units (one when a large buffer is unavailable)
     uint32_t bounceUnits = 0;
     CryptVolIoStats stats{};
+    CryptVolEdgeCache edge{}; // plaintext of the last partially written unit
     KMutex lock{};
     CryptDevice crypt{};
     uint8_t pdrv = 0;
@@ -238,7 +239,8 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
     KMutexLock(&v.lock);
     VolumeLower lower{v};
     const int error = CryptVolWriteSpan(lower, offset, static_cast<const uint8_t*>(buf), len, v.bounce,
-                                        g_batchFlag ? v.bounceUnits : 1, &v.stats);
+                                        g_batchFlag ? v.bounceUnits : 1, &v.stats,
+                                        g_batchFlag ? &v.edge : nullptr);
     KMutexUnlock(&v.lock);
     return error ? error : int(len);
 }
@@ -269,6 +271,7 @@ int CryptIoctl(Device* dev, uint32_t cmd, void* arg) {
         }
         UsbUnmapBatch batch{mapped, plain.count};
         KMutexLock(&v.lock);
+        v.edge.Drop(); // discarded units no longer hold the remembered image
         const int result = v.partition->ops->ioctl(v.partition, cmd, &batch);
         KMutexUnlock(&v.lock);
         return result;
@@ -406,6 +409,8 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
         v.bounceUnits = 1;
         v.bounce = static_cast<uint8_t*>(PageAlloc(Unit));
     }
+    v.edge = {};
+    v.edge.plain = static_cast<uint8_t*>(PageAlloc(Unit)); // optional: null disables the edge cache
     if (!v.bounce) {
         KPrintf("cryptvol: volume %u bounce allocation failed\n", index);
         return false;
@@ -847,6 +852,11 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
         PageFree(v.bounce, uint64_t(v.bounceUnits) * Unit);
         v.bounce = nullptr;
         v.bounceUnits = 0;
+        if (v.edge.plain) {
+            brook_crypt_wipe(v.edge.plain, Unit);
+            PageFree(v.edge.plain, Unit);
+        }
+        v.edge = {};
         brook_crypt_wipe(&v.xts, sizeof v.xts);
         brook_crypt_wipe(&v.aesni, sizeof v.aesni);
         v.useAesni = false;
@@ -1044,7 +1054,7 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
     put(" aesni ");
     put(g_aesniFlag ? "on" : "off");
     put("\nvol dev reads writes readBytes writeBytes lowerReads lowerReadUnits lowerWrites lowerWriteUnits "
-        "rmwUnits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB\n");
+        "rmwUnits edgeHits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB\n");
     for (unsigned n = 0; n < g_volumeCount; ++n) {
         const auto& v = g_volumes[n];
         if (!v.unlocked) continue;
@@ -1053,7 +1063,7 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
         put(" ");
         put(v.crypt.name);
         const uint64_t values[] = {s.reads, s.writes, s.readBytes, s.writeBytes, s.lowerReads, s.lowerReadUnits,
-                                   s.lowerWrites, s.lowerWriteUnits, s.rmwUnits, s.errors, v.bounceUnits,
+                                   s.lowerWrites, s.lowerWriteUnits, s.rmwUnits, v.edge.hits, s.errors, v.bounceUnits,
                                    s.lowerReads ? s.lowerReadUnits * 4 / s.lowerReads : 0,
                                    s.lowerWrites ? s.lowerWriteUnits * 4 / s.lowerWrites : 0};
         for (auto value : values) {
