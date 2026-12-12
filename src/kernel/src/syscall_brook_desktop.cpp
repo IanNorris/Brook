@@ -605,7 +605,7 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
     // Keep this restriction armed for the boot once any pairing code is drawn.
     const bool trustedOverlay = nv || DesktopIntelCaptureOwner(proc,owner);
     if (WmPairingPrivacyArmed() && !trustedOverlay)
-        return -EACCES;
+        return -13; // EACCES
     if(token>0xffffffffULL || (reserved &&
        (op!=BROOK_DESKTOP_OVERLAY_CURSOR ||
         (reserved!=BROOK_DESKTOP_CURSOR_PLANE_V1 && reserved!=BROOK_DESKTOP_CURSOR_PLANE_V2 &&

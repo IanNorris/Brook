@@ -37,6 +37,8 @@ const char* installedIdentity = nullptr;
 bool identitySymlink = false, identityWriteFailure = false;
 NetIf network{};
 Process thread{};
+// Generic Dell Glass (BROOK_GENERIC_DELL_GLASS builds only).
+bool glassOptOut = false, glassIntel = true, glassSupervisor = true, glassRenderer = true;
 
 unsigned Count(const char* event) {
     unsigned total = 0;
@@ -94,6 +96,16 @@ int VfsLstatPath(const char* path, VnodeStat* out) {
     if (!std::strcmp(path, GenericDiagnosticXhciPath)) {
         events.emplace_back("diagnostic-stat");
         return diagnosticModule ? 0 : -2;
+    }
+    if (!std::strcmp(path, GenericGlassOptOutPath)) {
+        events.emplace_back("glass-opt-out-stat");
+        return glassOptOut ? 0 : -2;
+    }
+    if (!std::strcmp(path, GenericGlassSupervisorPath) || !std::strcmp(path, GenericGlassRendererPath)) {
+        const bool present = !std::strcmp(path, GenericGlassSupervisorPath) ? glassSupervisor : glassRenderer;
+        if (!present) return -2;
+        out->size = 4096;
+        return 0;
     }
     if (!std::strcmp(path, "/drivers/E1000.MOD"))
         out->isDir = optionalTypes;
@@ -180,6 +192,14 @@ int ShellExecCheckedDesktop() {
     events.emplace_back(GenericInstalledInitPath);
     return desktopResult;
 }
+bool BdwRenderExperimentEnabled() { return glassIntel; }
+int ShellExecString(const char* script) {
+    assert(!std::strcmp(script, GenericGlassStartLine));
+    // After the installed script: the renderer must not race INIT.RC's services.
+    assert(Count(GenericInstalledInitPath) == 1);
+    events.emplace_back("glass-start");
+    return 0;
+}
 void BootLogoStatus(uint8_t, const char* status) {
     assert(!std::strcmp(status, "Installed desktop startup failed"));
     events.emplace_back("desktop-failed");
@@ -201,6 +221,14 @@ extern "C" void SchedulerSleepMs(uint32_t) {}
 int main(int argc, char** argv) {
     assert(argc == 2);
     const std::string profile(argv[1]);
+    glassOptOut = profile == "glass-opt-out";
+    glassIntel = profile != "glass-no-intel";
+    glassRenderer = profile != "glass-no-renderer";
+    static_assert(GenericChooseGlass(false, true, true, true) == GenericGlassStart::Start);
+    static_assert(GenericChooseGlass(true, true, true, true) == GenericGlassStart::OptedOut);
+    static_assert(GenericChooseGlass(false, false, true, true) == GenericGlassStart::IntelRenderOff);
+    static_assert(GenericChooseGlass(false, true, false, true) == GenericGlassStart::CapsuleIncomplete);
+    static_assert(GenericChooseGlass(false, true, true, false) == GenericGlassStart::CapsuleIncomplete);
     const bool recovery = profile == "recovery" || profile == "recovery-invalid" ||
                           profile == "recovery-early" || profile == "recovery-keyless" ||
                           profile == "identity-recovery";
@@ -299,4 +327,11 @@ int main(int argc, char** argv) {
     assert(Count("identity-cleanup") == unsigned(identityWriteFailure));
     assert(Count("identity-ready") == unsigned(publishesIdentity));
     assert(Count("identity-unavailable") == unsigned(desktop && !publishesIdentity));
+#if defined(BROOK_GENERIC_DELL_GLASS)
+    const bool glass = desktop && !glassOptOut && glassIntel && glassSupervisor && glassRenderer;
+    assert(Count("glass-opt-out-stat") == unsigned(desktop));
+    assert(Count("glass-start") == unsigned(glass));
+#else
+    assert(!Count("glass-opt-out-stat") && !Count("glass-start"));
+#endif
 }

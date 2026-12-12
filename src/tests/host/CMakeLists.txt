@@ -105,6 +105,16 @@ foreach(mode default early keyless recovery recovery-invalid recovery-early reco
              identity-sync-fail identity-recovery diagnostic-xhci diagnostic-absent diagnostic-off)
     add_test(NAME test_generic_startup_${mode} COMMAND test_generic_startup ${mode})
 endforeach()
+add_executable(test_generic_startup_glass "${BROOK_ROOT}/src/tests/test_generic_startup/main.cpp"
+    "${BROOK_ROOT}/src/kernel/src/generic_startup.cpp")
+target_compile_options(test_generic_startup_glass PRIVATE -Wall -Wextra -Werror -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL
+    -DBROOK_GENERIC_DELL_MEDIA -DBROOK_GENERIC_DELL_GLASS
+    "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+target_include_directories(test_generic_startup_glass PRIVATE "${BROOK_ROOT}/src/shared")
+foreach(mode default recovery headless desktop-failed glass-opt-out glass-no-intel glass-no-renderer)
+    add_test(NAME test_generic_startup_glass_${mode} COMMAND test_generic_startup_glass ${mode})
+endforeach()
 add_host_test(test_generic_storage_boot)
 target_include_directories(test_generic_storage_boot PRIVATE "${BROOK_ROOT}/src/shared")
 target_compile_options(test_install_volume_resolver PRIVATE -UNDEBUG)
