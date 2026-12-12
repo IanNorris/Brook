@@ -1717,3 +1717,14 @@ target_compile_options(test_inject_parse PRIVATE "-iquote${BROOK_ROOT}/src/kerne
 # ext2 write-behind options (fw_cfg / /etc/ext2-writeback-mib).
 add_host_test(test_ext2_options)
 target_compile_options(test_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+
+# Read-only NTFS parser: unit checks, ntfs-3g oracle comparison on fixture
+# images (generated under build/ntfs-fixtures, skipped without ntfs3g), and a
+# structural check that the NTFS sources contain no block write path.
+add_host_test(test_ntfs_volume "${BROOK_ROOT}/src/kernel/src/fs/ntfs_volume.cpp")
+add_test(NAME test_ntfs_images
+    COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/run.py"
+            "$<TARGET_FILE:test_ntfs_volume>" "${BROOK_ROOT}/build/ntfs-fixtures")
+set_tests_properties(test_ntfs_images PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+add_test(NAME test_ntfs_no_write_paths
+    COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/check_no_write_paths.py")

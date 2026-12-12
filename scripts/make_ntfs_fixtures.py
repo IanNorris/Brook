@@ -28,7 +28,7 @@ import sys
 import time
 
 IMAGE_MIB = 384
-FRAG_CHUNK = 16 * 1024
+FRAG_CHUNK = 64 * 1024
 
 
 def run(*args, **kwargs):
@@ -133,20 +133,34 @@ def populate(root: Path):
     tag = struct.pack("<IHH", 0x80000013, 8, 0) + b"\0" * 8
     os.setxattr(reparse, "system.ntfs_reparse_data", tag)
 
-    # Fragmentation: write 16 KiB blocks of a pre-sized sparse file in a
-    # shuffled order, so consecutive VCNs land on scattered LCNs. frag.bin
-    # needs far more runs than fit in one MFT record, so it gets an
-    # $ATTRIBUTE_LIST with several extent records.
+    # Fragmentation: fill most of the free space with 64 KiB files (keeping a
+    # margin, ntfs-3g misbehaves at ENOSPC), delete every other one, then
+    # write large files that must use the holes.
+    filler = root / "filler"
+    filler.mkdir()
+    block = b"\0" * FRAG_CHUNK
+    count = 0
+    while True:
+        st = os.statvfs(root)
+        if st.f_bavail * st.f_frsize < (8 << 20):
+            break
+        (filler / f"{count:06d}").write_bytes(block)
+        count += 1
+    for index in range(0, count, 2):
+        (filler / f"{index:06d}").unlink()
     for name, mib in (("frag.bin", 40), ("frag2.bin", 6)):
-        blocks = (mib << 20) // FRAG_CHUNK
-        order = list(range(blocks))
-        rng.shuffle(order)
-        data = rng.randbytes(mib << 20)
         with open(big / name, "wb") as stream:
-            stream.truncate(mib << 20)
-            for index in order:
-                stream.seek(index * FRAG_CHUNK)
-                stream.write(data[index * FRAG_CHUNK:(index + 1) * FRAG_CHUNK])
+            for _ in range(mib):
+                stream.write(rng.randbytes(1 << 20))
+    for index in range(1, count, 2):
+        (filler / f"{index:06d}").unlink()
+    filler.rmdir()
+    # Thousands of alternating data/hole runs: far more mapping pairs than
+    # fit in one MFT record, so $DATA is split over $ATTRIBUTE_LIST extents.
+    with open(sparse / "striped.bin", "wb") as stream:
+        for index in range(3000):
+            stream.seek(index * 8192)
+            stream.write(rng.randbytes(4096))
     return special
 
 
