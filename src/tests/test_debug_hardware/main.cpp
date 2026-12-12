@@ -189,7 +189,8 @@ bool ShutdownCanForceRestart(const char*){return powerVerb=="force_restart";}
 ShutdownRequestInfo ShutdownRequestOrigin(const char*){return {true,ShutdownOrigin::Bridge,15};}
 const char* ShutdownOriginName(ShutdownOrigin){return "bridge";}
 bool ShutdownActiveRequest(char id[33],bool* restart){if(activeId.empty()){id[0]=0;return false;}std::memcpy(id,activeId.c_str(),33);if(restart)*restart=true;return true;}
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error,bool authenticated){assert(!authenticated);++powerCalls;powerVerb=verb;powerId=id;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
+RestartTrialChoice powerTrial=RestartTrialChoice::Default;
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error,bool authenticated,RestartTrialChoice trial){assert(!authenticated);powerTrial=trial;++powerCalls;powerVerb=verb;powerId=id;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
 uint32_t SmpGetCpuCount(){return 4;}
 uint32_t PciBootInventoryCount(){return 2;}
 uint32_t PciBootInventorySeen(){return 2;}
@@ -470,6 +471,13 @@ int main(){
     assert(handle("bridge hardware power "+request+" retry "+boot) && powerCalls==4 && powerVerb=="retry");
     assert(handle("bridge hardware power "+request+" force_power_off "+boot) && powerCalls==5 && powerVerb=="force_power_off");
     assert(handle("bridge hardware power "+request+" force_restart "+boot) && powerCalls==6 && powerVerb=="force_restart");
+    // A restart may carry its trial choice; anything else after the boot id is refused.
+    assert(handle("bridge hardware power "+request+" force_restart "+boot+" trial=fallback") && powerCalls==7 &&
+           brook::powerTrial==brook::RestartTrialChoice::Fallback);
+    assert(handle("bridge hardware power "+request+" force_restart "+boot+" trial=later") && powerCalls==7 &&
+           reply.find("power_error")!=std::string::npos);
+    assert(handle("bridge hardware power "+request+" force_restart "+boot+" extra") && powerCalls==7);
+    powerCalls=6;
     {   // int30j: act on a stuck request whose ID was lost
         const std::string fresh(32,'7');
         assert(handle("bridge hardware power "+fresh+" active "+boot) && powerCalls==6 && reply.find("\"state\":\"none\"")!=std::string::npos);

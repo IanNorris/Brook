@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "restart_prompt.h"
+#include "restart_trial_policy.h"
 #include "../../shared/shutdown_inhibit_abi.h"
 namespace brook {
 // One coordinator for the desktop and opted-in VM lifecycle channel.
@@ -24,7 +25,9 @@ ShutdownAcStatus ShutdownGetAcStatus();
 // Request/result identities are retained until reboot. Caller binds the boot.
 // The VM lifecycle channel's verbs (origin "lifecycle" for a request they start).
 void ShutdownCommand(const char* id,const char* verb,char state[24],int* error);
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated=false);
+// trial: what a restart does to a running trial build (restart_trial_policy.h).
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated=false,
+                           RestartTrialChoice trial=RestartTrialChoice::Default);
 // Where a request came from (2 Dec, Ian). Interactive origins (the desktop power menu,
 // the "Restart now" notice and the Build popup) hold in Closing until the user presses
 // "Close anyway" (force close) or Cancel: there is no automatic force close. Every other origin
@@ -57,6 +60,7 @@ struct ShutdownRestartStatus {
     bool pending, automatic;
     bool trialChoice;
     char previousBuild[48];
+    RestartTrialChoice trial;  // the request's resolved trial choice
 };
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId = nullptr);
 void ShutdownRestartPromptChoose(uint32_t token, bool restart, bool keepTrial = false);

@@ -71,6 +71,13 @@ void command(const char* id,const char* verb,const char* expected,int expectedEr
 [[maybe_unused]] void AuthenticatedBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
     brook::ShutdownBridgeCommand(id,verb,state,error,true);
 }
+brook::RestartTrialChoice trialRequest=brook::RestartTrialChoice::Default;
+[[maybe_unused]] void TrialBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
+    brook::ShutdownBridgeCommand(id,verb,state,error,false,trialRequest);
+}
+[[maybe_unused]] void AuthenticatedTrialBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
+    brook::ShutdownBridgeCommand(id,verb,state,error,true,trialRequest);
+}
 const char* id="11111111111111111111111111111111";
 const char* second="22222222222222222222222222222222";
 }
@@ -104,6 +111,8 @@ bool BootStickReadTrialPrevious(char (&label)[48]){
     strcpy(label,"verified-build");
     return true;
 }
+int confirmResult=0;unsigned confirmCalls=0;
+int BootStickConfirmRunningTrial(){assert(!gate && !writebackStopped);++confirmCalls;return confirmResult;}
 int BootStickSetTrialKeep(bool rearm){
     assert(writebackStopped && gate && operations[current].phase==Phase::Committing);
     if(rearm)++trialArms;else ++trialWithdrawals;
@@ -146,9 +155,6 @@ int AhciSystemQemuLargeDataFinalSync(){assert(writebackStopped && canFreeze && !
 #endif
 int UsbSystemFinalSync(int error){return error;}
 int WritableDesktopFinalSync(){assert(writebackStopped && canFreeze && !syncError);++finalCalls;return finalError;}
-#if defined(BROOK_GENERIC_INSTALL)
-int VfsFinishCheckedGenericBacking(){return 0;}
-#endif
 static bool promptDesktop;
 bool WmIsActive(){return true;}
 bool ShellServiceHasSession(){return promptDesktop;}
@@ -707,83 +713,36 @@ static void TestPowerMenuTrial() {
     trialBoot=false;
 }
 
-#if !defined(BROOK_GENERIC_INSTALL)
-// RTX semantics: every fresh force restart auto-commits.
-static void TestFreshBridgeForcedRestart()
+// One rule on every machine (restart_trial_policy.h): only an authenticated
+// bridge force restart auto-commits; a restart keeps a running trial unless
+// the requester chose otherwise; only an authenticated operator confirms.
+static void FreshBoot()
 {
-    auto freshBoot=[] {
-        current=-1;irreversible=false;acRecovery={};
-        powerRestart=true;powerOff=true;cleanup={};births=0;gate=false;
-        jobsBusy=false;dispatching=false;visible=false;censusCount=0;
-        canFreeze=true;writebackStopped=false;syncError=0;finalError=0;directFinalError=0;
-        closeForceMs=CloseForceDefaultMs;
-    };
-    freshBoot();
-    promptDesktop=true;
-    trialBoot=true;
-    const auto before=powerWrites, beforeSync=syncs, beforeFinal=finalCalls;
-    const auto beforeTrialArms=trialArms, beforeTrialWithdrawals=trialWithdrawals;
-    const char* forced="c1d1c1d1c1d1c1d1c1d1c1d1c1d1c1d1";
-    command(forced,"restart_force","closing",0,BridgeCommand);
-    const auto forcedStatus=ShutdownRestartPromptStatus(forced);
-    assert(forcedStatus.automatic && forcedStatus.decision==RestartDecision::Bypassed);
-    assert(!forcedStatus.trialChoice && !operations[current].forced);
-    App(0,70,"application");censusCount=1;
-    ShutdownCompositorPoll();step();
-    assert(powerWrites==before && syncs==beforeSync);
-    censusCount=0;
-    cleanup.activeFinalizers=1;
-    for(unsigned i=0;i<5;++i)step();
-    command(forced,"power_status","cleanup");
-    assert(powerWrites==before && syncs==beforeSync);
-    cleanup.activeFinalizers=0;
-    step();
-    command(forced,"power_status","ready");
-    assert(powerWrites==before && syncs==beforeSync+1 && finalCalls==beforeFinal+1);
-    assert(!operations[current].commit);
-    terminalSleeps=true;step();terminalSleeps=false;
-    assert(powerWrites==before+1 && lastRestart);
-    assert(trialArms==beforeTrialArms && trialWithdrawals==beforeTrialWithdrawals);
-    trialBoot=false;
-
-    freshBoot();
-    const char* failed="c2d2c2d2c2d2c2d2c2d2c2d2c2d2c2d2";
-    finalError=-5;
-    command(failed,"restart_force","closing",0,BridgeCommand);
-    ShutdownCompositorPoll();
-    for(unsigned i=0;i<5;++i)step();
-    command(failed,"power_status","failed",-5);
-    assert(powerWrites==before+1);
-
-    // RTX already auto-commits the fresh force path. An ordinary headless
-    // bridge restart still awaits an explicit commit.
-    promptDesktop=false;
-    freshBoot();
-    const char* ordinary="c3d3c3d3c3d3c3d3c3d3c3d3c3d3c3d3";
-    command(ordinary,"restart","closing",0,BridgeCommand);
-    assert(!ShutdownRestartPromptStatus(ordinary).automatic);
-    ShutdownCompositorPoll();
-    for(unsigned i=0;i<5;++i)step();
-    command(ordinary,"power_status","ready");
-    assert(powerWrites==before+1);
-    freshBoot();
-    powerRestart=false;
-    command("c6d6c6d6c6d6c6d6c6d6c6d6c6d6c6d6","restart_force","unsupported",-95,
-            BridgeCommand);
+    current=-1;irreversible=false;acRecovery={};
+    powerRestart=true;powerOff=true;cleanup={};births=0;gate=false;
+    jobsBusy=false;dispatching=false;visible=false;censusCount=0;
+    canFreeze=true;writebackStopped=false;syncError=0;finalError=0;directFinalError=0;
+    closeForceMs=CloseForceDefaultMs;trialRequest=RestartTrialChoice::Default;confirmResult=0;
 }
 
-#else
-// Generic (Dell) semantics: only an authenticated bridge force restart auto-commits.
+static void TestPolicyHelpers()
+{
+    RestartTrialChoice c{};
+    assert(ParseRestartTrialChoice("keep",c) && c==RestartTrialChoice::Keep);
+    assert(ParseRestartTrialChoice("confirm",c) && c==RestartTrialChoice::Confirm);
+    assert(ParseRestartTrialChoice("fallback",c) && c==RestartTrialChoice::Fallback);
+    assert(!ParseRestartTrialChoice("keepx",c) && !ParseRestartTrialChoice("",c) && !ParseRestartTrialChoice(nullptr,c));
+    assert(!ResolveRestartTrialChoice(RestartTrialChoice::Default,false,c) && c==RestartTrialChoice::Keep);
+    assert(!ResolveRestartTrialChoice(RestartTrialChoice::Fallback,false,c) && c==RestartTrialChoice::Fallback);
+    assert(ResolveRestartTrialChoice(RestartTrialChoice::Confirm,false,c)==-1);
+    assert(!ResolveRestartTrialChoice(RestartTrialChoice::Confirm,true,c) && c==RestartTrialChoice::Confirm);
+    assert(RestartAutoCommits(true,true,true));
+    assert(!RestartAutoCommits(true,true,false) && !RestartAutoCommits(true,false,false) && !RestartAutoCommits(false,true,true));
+}
+
 static void TestAuthenticatedForceRestart()
 {
-    auto freshBoot=[] {
-        current=-1;irreversible=false;acRecovery={};
-        powerRestart=true;powerOff=true;cleanup={};births=0;gate=false;
-        jobsBusy=false;dispatching=false;visible=false;censusCount=0;
-        canFreeze=true;writebackStopped=false;syncError=0;finalError=0;directFinalError=0;
-        closeForceMs=CloseForceDefaultMs;
-    };
-    freshBoot();
+    FreshBoot();
     promptDesktop=true;
     trialBoot=true;
     const auto before=powerWrites, beforeSync=syncs, beforeFinal=finalCalls;
@@ -792,7 +751,8 @@ static void TestAuthenticatedForceRestart()
     command(forced,"restart_force","closing",0,AuthenticatedBridgeCommand);
     const auto forcedStatus=ShutdownRestartPromptStatus(forced);
     assert(forcedStatus.automatic && forcedStatus.decision==RestartDecision::Bypassed);
-    assert(!forcedStatus.trialChoice && !operations[current].forced);
+    assert(!forcedStatus.trialChoice && !operations[current].forced && operations[current].forceRequested);
+    assert(forcedStatus.trial==RestartTrialChoice::Keep);
     App(0,70,"application");censusCount=1;
     ShutdownCompositorPoll();step();
     assert(powerWrites==before && syncs==beforeSync);
@@ -808,10 +768,11 @@ static void TestAuthenticatedForceRestart()
     assert(!operations[current].commit);
     terminalSleeps=true;step();terminalSleeps=false;
     assert(powerWrites==before+1 && lastRestart);
-    assert(trialArms==beforeTrialArms && trialWithdrawals==beforeTrialWithdrawals);
+    // Default trial choice: the same trial boots again, still unconfirmed.
+    assert(trialArms==beforeTrialArms+1 && trialWithdrawals==beforeTrialWithdrawals+1 && !confirmCalls);
     trialBoot=false;
 
-    freshBoot();
+    FreshBoot();
     const char* failed="e2d2e2d2e2d2e2d2e2d2e2d2e2d2e2d2";
     finalError=-5;
     command(failed,"restart_force","closing",0,AuthenticatedBridgeCommand);
@@ -820,8 +781,8 @@ static void TestAuthenticatedForceRestart()
     command(failed,"power_status","failed",-5);
     assert(powerWrites==before+1);
 
-    // A normal headless bridge restart, a legacy forced restart, and a
-    // lifecycle forced restart still stop at Ready pending explicit commit.
+    // A normal headless bridge restart, an unauthenticated forced restart,
+    // and a lifecycle forced restart stop at Ready pending explicit commit.
     struct ExplicitCommitCase {
         const char* request;
         const char* verb;
@@ -834,21 +795,89 @@ static void TestAuthenticatedForceRestart()
     };
     promptDesktop=false;
     for(const auto& test:cases) {
-        freshBoot();
+        FreshBoot();
         command(test.request,test.verb,"closing",0,test.dispatch);
-        assert(!ShutdownRestartPromptStatus(test.request).automatic);
+        assert(!ShutdownRestartPromptStatus(test.request).automatic && !operations[current].forceRequested);
+        assert(ShutdownRestartPromptStatus(test.request).trial==RestartTrialChoice::Keep);
         ShutdownCompositorPoll();
         for(unsigned i=0;i<5;++i)step();
         command(test.request,"power_status","ready");
         assert(powerWrites==before+1);
     }
-    freshBoot();
+    FreshBoot();
     powerRestart=false;
     command("e6d6e6d6e6d6e6d6e6d6e6d6e6d6e6d6","restart_force","unsupported",-95,
             AuthenticatedBridgeCommand);
     assert(powerWrites==before+1);
 }
-#endif
+
+// Runs a restart to its power write and returns whether the trial was re-armed.
+static bool RestartRearmsTrial(const char* id,RestartTrialChoice choice)
+{
+    FreshBoot();
+    trialRequest=choice;
+    const auto arms=trialArms,writes=powerWrites;
+    const bool confirm=choice==RestartTrialChoice::Confirm;
+    command(id,"restart",confirm?"checking_trial":"closing",0,AuthenticatedTrialBridgeCommand);
+    if(confirm){assert(ShutdownLaunchAllowed());step();}
+    ShutdownCompositorPoll();
+    for(unsigned i=0;i<10 && operations[current].phase!=Phase::Ready;++i)step();
+    command(id,"commit","ready");
+    terminalSleeps=true;step();terminalSleeps=false;
+    assert(powerWrites==writes+1 && lastRestart);
+    return trialArms==arms+1;
+}
+
+static void TestRestartTrialChoice()
+{
+    promptDesktop=false;
+    trialBoot=true;
+    assert(RestartRearmsTrial("f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",RestartTrialChoice::Default));
+    assert(RestartRearmsTrial("f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",RestartTrialChoice::Keep));
+    // Fallback: no keep record, the loader returns to the confirmed build.
+    assert(!RestartRearmsTrial("f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",RestartTrialChoice::Fallback));
+    // A confirmed build has nothing to keep.
+    trialBoot=false;
+    assert(!RestartRearmsTrial("f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",RestartTrialChoice::Keep));
+    trialBoot=true;
+
+    // Confirm: accepted before anything closes, then an ordinary restart.
+    const auto confirms=confirmCalls;
+    assert(!RestartRearmsTrial("f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5",RestartTrialChoice::Confirm));
+    assert(confirmCalls==confirms+1);
+
+    // Only an authenticated operator may confirm (bridge or lifecycle).
+    FreshBoot();
+    trialRequest=RestartTrialChoice::Confirm;
+    command("f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6","restart","forbidden",-1,TrialBridgeCommand);
+    assert(current<0 && confirmCalls==confirms+1 && ShutdownLaunchAllowed());
+
+    // A refused confirmation rejects the restart with nothing closed.
+    FreshBoot();
+    trialRequest=RestartTrialChoice::Confirm;confirmResult=-11;
+    const char* refused="f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7";
+    command(refused,"restart_force","checking_trial",0,AuthenticatedTrialBridgeCommand);
+    assert(ShutdownLaunchAllowed());
+    step();
+    assert(confirmCalls==confirms+2 && operations[current].phase==Phase::Rejected && operations[current].error==-11);
+    assert(!gate && !writebackStopped && ShutdownLaunchAllowed());
+
+    // Confirm on a forced restart escalates once the trial is accepted.
+    FreshBoot();
+    trialRequest=RestartTrialChoice::Confirm;
+    const char* forced="f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8";
+    command(forced,"restart_force","checking_trial",0,AuthenticatedTrialBridgeCommand);
+    step();
+    assert(operations[current].phase==Phase::Closing && operations[current].forceRequested && operations[current].automatic);
+    // Not on a trial (-2): nothing to confirm, the restart proceeds.
+    FreshBoot();
+    trialRequest=RestartTrialChoice::Confirm;confirmResult=-2;
+    command("f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9","restart","checking_trial",0,AuthenticatedTrialBridgeCommand);
+    step();
+    assert(operations[current].phase!=Phase::Rejected && operations[current].phase!=Phase::CheckingTrial);
+    FreshBoot();
+    trialBoot=false;
+}
 
 int main(){
     TestAcShutdownRecord();
@@ -980,11 +1009,9 @@ step();assert(!signals&&!syncs&&!gate);
     TestShutdownInhibitors();
     TestXsmpShutdownHandoff();
     TestOriginPolicy();
-#if defined(BROOK_GENERIC_INSTALL)
+    TestPolicyHelpers();
     TestAuthenticatedForceRestart();
-#else
-    TestFreshBridgeForcedRestart();
-#endif
+    TestRestartTrialChoice();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");
 }

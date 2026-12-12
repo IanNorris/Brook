@@ -1,6 +1,7 @@
 #include "shutdown.h"
 #include "platform/hardware_ids.h"
 #include "boot_stick.h"
+#include "boot_catalog_desktop.h"
 #include "system_notification.h"
 #include "hda_observe.h"
 #include "window.h"
@@ -65,6 +66,9 @@ struct Operation {
     RestartPrompt prompt;
     RestartReason reason;
     bool forceRestart,trialChoice,keepTrial;
+    // Bridge/lifecycle restarts: the resolved trial choice; confirmTrial asks
+    // the worker to accept the running trial before anything closes.
+    RestartTrialChoice trial;bool confirmTrial;
     char previousBuild[48];
     // Who asked (2 Dec, Ian): interactive requests never force close by themselves.
     ShutdownOrigin origin;
@@ -198,6 +202,13 @@ bool CloseTimedOutLocked(int selected,uint64_t now) {
         !op.forceRequested && now-op.closingSince>=closeForceMs;
 }
 bool Active(Phase phase) {return phase!=Phase::Empty&&phase!=Phase::Failed&&phase!=Phase::Cancelled&&phase!=Phase::Rejected;}
+// Escalate a forced restart that reached Closing (and a stuck request it took over).
+void ArmForcedRestart(Operation& op,bool stuckClosing,uint64_t stuckSince) {
+    if(stuckClosing)op.closingSince=stuckSince;
+    op.forceRequested=true;op.forceClosingRestart=true;op.automatic=true;
+    const uint64_t graceEnd=op.closingSince+ForceAppsGraceMs,now=ApicTickCount();
+    op.nextForceSignal=graceEnd>now?graceEnd:now;
+}
 void SetPhase(int index,Phase phase,int error=0) {
     SpinLockAcquire(&lock);operations[index].phase=phase;operations[index].error=error;
     if(phase==Phase::Failed)++failureGeneration;SpinLockRelease(&lock);
@@ -537,7 +548,35 @@ void Worker(void*) {
         }
         int selected;Operation op{};bool captured,ready,polling;uint32_t windows;
         SpinLockAcquire(&lock);selected=current;if(selected>=0)op=operations[selected];captured=closeCaptured;ready=admissionReady;polling=closePolling;windows=guiRemaining;SpinLockRelease(&lock);
-        if(selected>=0 && op.phase==Phase::CheckingTrial) {
+        if(selected>=0 && op.phase==Phase::CheckingTrial && op.confirmTrial) {
+            // Accept the running trial before anything closes: a refusal
+            // leaves the desktop untouched and the request rejected.
+            const int confirmed=BootStickConfirmRunningTrial();
+            KLog(confirmed==-2?"restart: trial=confirm: the running build is not a trial":
+                 confirmed?"restart: trial=confirm refused (%d); nothing closed":"restart: trial confirmed by the requester",
+                 confirmed);
+            bool admit=false;
+            SpinLockAcquire(&lock);
+            if(current==selected && operations[selected].phase==Phase::CheckingTrial) {
+                auto& currentOp=operations[selected];
+                currentOp.confirmTrial=false;
+                if(confirmed && confirmed!=-2) {
+                    currentOp.phase=Phase::Rejected;currentOp.error=confirmed;
+                    currentOp.prompt.Choose(RestartDecision::Rejected);
+                } else if(currentOp.prompt.decision==RestartDecision::Prompting) currentOp.phase=Phase::Prompting;
+                else {
+                    BeginClosing(currentOp);
+                    if(currentOp.forceRestart&&currentOp.automatic)ArmForcedRestart(currentOp,false,0);
+                    admit=true;
+                }
+            }
+            SpinLockRelease(&lock);
+            if(admit) {
+                WmSetLaunchInhibited(true);DebugJobsSetLaunchInhibited(true);
+                SpinLockAcquire(&lock);admissionReady=true;SpinLockRelease(&lock);
+            }
+            CompositorMarkDirty();CompositorWake();
+        } else if(selected>=0 && op.phase==Phase::CheckingTrial) {
             char previous[48]{};
             const bool trial = BootStickReadTrialPrevious(previous);
             bool admit = false;
@@ -686,7 +725,10 @@ void Worker(void*) {
             // All fallible sync/cleanup precedes this single selected write.
             // Keep the quiesced kernel available for diagnostics if it returns;
             // the panic-only SMP halt API cannot provide recoverable failure.
-            if(op.keepTrial) {
+            // keepTrial needs a trial boot to re-arm (a confirmed build has
+            // nothing to keep; machines without a trial loader ignore it).
+            const bool keepTrial=op.keepTrial && BootStickBootedTrial();
+            if(keepTrial) {
                 const int kept=BootStickSetTrialKeep(true);
                 if(kept) {
                     KLog("shutdown: could not save one more trial boot (%d)",kept);
@@ -695,7 +737,7 @@ void Worker(void*) {
                 }
             }
             if(PlatformPowerIssueOrderly(op.restart))SchedulerSleepMs(1000);
-            if(op.keepTrial && BootStickSetTrialKeep(false))
+            if(keepTrial && BootStickSetTrialKeep(false))
                 KLog("shutdown: could not withdraw one more trial boot after reset returned");
             SetPhase(selected,Phase::Failed,-5);
         }
@@ -955,7 +997,8 @@ bool ShutdownLaunchAllowed() {
 }
 namespace {
 void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* error,
-                           bool automatic,bool acLoss,ShutdownOrigin origin) {
+                           bool automatic,bool acLoss,ShutdownOrigin origin,bool authenticated=false,
+                           RestartTrialChoice trialRequest=RestartTrialChoice::Default) {
     const bool fromBridge=origin==ShutdownOrigin::Bridge,powerMenu=origin==ShutdownOrigin::PowerMenu;
     bool started=false;
     *error=0;bool admitted=false;int found=-1,empty=-1;char supersededId[33]{};
@@ -974,7 +1017,13 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
     for(int i=0;i<64;++i){if(operations[i].id[0]&&!strcmp(operations[i].id,id))found=i;else if(!operations[i].id[0]&&empty<0)empty=i;}
     const bool forceApps=!strcmp(verb,"force_apps");
     const char* result=nullptr;
-    if(start&&found>=0&&(operations[found].restart!=restart ||
+    // One rule on every machine (restart_trial_policy.h): bridge and lifecycle
+    // restarts carry a trial choice; only an authenticated operator confirms.
+    RestartTrialChoice trial=RestartTrialChoice::Fallback;
+    if(restart && (fromBridge || origin==ShutdownOrigin::Lifecycle) &&
+       ResolveRestartTrialChoice(trialRequest,fromBridge&&authenticated,trial)){result="forbidden";*error=-1;}
+    if(result){}
+    else if(start&&found>=0&&(operations[found].restart!=restart ||
         (restart && (operations[found].reason!=reason || operations[found].forceRestart!=forceRestart)))){result="conflict";*error=-22;}
     else if(start&&found<0) {
         // A forced restart takes over a request that is still reversible (prompting or
@@ -1001,27 +1050,22 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             found=empty;auto& op=operations[found];memcpy(op.id,id,33);op.restart=restart;
             op.reason=restart ? reason : RestartReason::None;
             op.forceRestart=forceRestart;
+            op.trial=restart?trial:RestartTrialChoice::Fallback;
+            op.keepTrial=op.trial==RestartTrialChoice::Keep;
+            op.confirmTrial=op.trial==RestartTrialChoice::Confirm;
             op.prompt.Begin(ApicTickCount(),restartTimeout,desktop,forceRestart);
-            if(probeTrial)op.phase=Phase::CheckingTrial;
+            if(probeTrial||op.confirmTrial)op.phase=Phase::CheckingTrial;
             else if(op.prompt.decision==RestartDecision::Prompting)op.phase=Phase::Prompting;
             else BeginClosing(op);
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
             op.automatic=automatic;op.acLoss=acLoss;op.origin=origin;started=true;
-#if defined(BROOK_GENERIC_INSTALL)
-            // Dell: only a stuck request escalates here; a fresh force restart
-            // auto-commits only when the bridge request was authenticated.
-            if(stuck&&op.phase==Phase::Closing) {
-#else
-            // RTX: every fresh force restart that reaches Closing auto-commits.
-            if(forceRestart&&op.phase==Phase::Closing) {
-#endif
-                // Escalate at once when the stuck request already spent the close grace.
-                if(stuckClosing)op.closingSince=stuckSince;
-                op.forceRequested=true;op.forceClosingRestart=true;op.automatic=true;
-                const uint64_t graceEnd=op.closingSince+ForceAppsGraceMs,now=ApicTickCount();
-                op.nextForceSignal=graceEnd>now?graceEnd:now;
-            }
+            // A takeover of a stuck request, and a fresh authenticated force
+            // restart (the only one that auto-commits), escalate at once; the
+            // stuck request's spent close grace carries over. A confirm request
+            // escalates after the worker accepted the trial.
+            if((stuck || (forceRestart&&automatic))&&op.phase==Phase::Closing)
+                ArmForcedRestart(op,stuckClosing,stuckSince);
             // Admission closes under the launch/job locks before the worker can
             // observe this operation. Already dispatched work is awaited.
             current=found;closeCaptured=false;guiRemaining=0;windowOwnerCount=0;admissionReady=false;admitted=op.phase==Phase::Closing;
@@ -1110,21 +1154,18 @@ const char* ShutdownOriginName(ShutdownOrigin origin) {
     }return "system";
 }
 void ShutdownCommand(const char* id,const char* verb,char state[24],int* error) {
+    // Lifecycle: unauthenticated, never auto-commits, keeps a running trial.
     HandleShutdownCommand(id,verb,state,error,false,false,ShutdownOrigin::Lifecycle);
 }
 void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin) {
     HandleShutdownCommand(id,verb,state,error,false,false,origin);
 }
-void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated) {
-    // This is a fresh restart request. Automatic commit still requires the
-    // worker to reach Ready through app drain, service stop and final sync.
-#if defined(BROOK_GENERIC_INSTALL)
-    const bool automatic=authenticated && !strcmp(verb,"restart_force");
-#else
-    (void)authenticated; // RTX: HandleShutdownCommand escalates every fresh force restart.
-    const bool automatic=false;
-#endif
-    HandleShutdownCommand(id,verb,state,error,automatic,false,ShutdownOrigin::Bridge);
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error, bool authenticated,
+                           RestartTrialChoice trial) {
+    // Automatic commit still requires the worker to reach Ready through app
+    // drain, service stop and final sync (restart_trial_policy.h).
+    const bool automatic=RestartAutoCommits(!strcmp(verb,"restart_force"),true,authenticated);
+    HandleShutdownCommand(id,verb,state,error,automatic,false,ShutdownOrigin::Bridge,authenticated,trial);
 }
 void ShutdownDesktopRequest(bool restart,ShutdownOrigin origin) {RequestDesktopPower(restart,false,origin);}
 void ShutdownRestartFromPowerMenu() {RequestDesktopPower(true,false,ShutdownOrigin::PowerMenu);}
@@ -1138,7 +1179,7 @@ ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
             if (operations[i].id[0] && !strcmp(operations[i].id,requestId)) {slot=i;break;}
     }
     ShutdownRestartStatus status{restartPending,RestartDecision::Bypassed,0,0,
-        restartPending!=RestartReason::None,false,false,{}};
+        restartPending!=RestartReason::None,false,false,{},RestartTrialChoice::Default};
     if (slot>=0 && operations[slot].restart && (requestId || operations[slot].phase==Phase::Prompting)) {
         const auto& op=operations[slot];
         status.reason=op.reason;
@@ -1147,6 +1188,7 @@ ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
         status.token=uint32_t(slot)+1;
         status.automatic=op.automatic;
         status.trialChoice=op.trialChoice;
+        status.trial=op.trial;
         memcpy(status.previousBuild,op.previousBuild,sizeof(status.previousBuild));
     }
     SpinLockRelease(&lock);

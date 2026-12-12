@@ -242,6 +242,29 @@ the desktop or the lost ID.
   active). `force_active` is `force_restart` while a restart is closing apps
   (or after an irreversible failure), otherwise `force_apps`.
 
+### One restart rule; restarts on a trial (12 December, quirks-12dec step 5)
+
+The RTX and Dell rules are now one rule (`restart_trial_policy.h`):
+
+- Only an authenticated bridge `restart_force` commits by itself after the
+  checked sync (and escalates the app drain at once). An unauthenticated
+  bridge or lifecycle `restart_force`, and every plain `restart`, stop at
+  `ready` until an explicit `commit`. A forced takeover of a stuck request
+  still escalates at once.
+- A bridge or lifecycle restart carries a trial choice:
+  `bridge hardware power <id> <verb> <boot> trial=keep|confirm|fallback`
+  (`hw_power ... trial=`). `keep` (the default) re-arms the running trial
+  for one more boot, still unconfirmed. `fallback` lets the loader return to
+  the last confirmed build. `confirm` (authenticated operators only;
+  otherwise `forbidden`, -1) accepts the running trial exactly as the desktop
+  Accept does, in `checking_trial` before anything closes; a refusal leaves
+  the request `rejected` with the writer's error and the desktop untouched.
+  Nothing auto-confirms a trial, and a crash still falls back.
+- Desktop restarts are unchanged: the power menu asks on a trial, and the
+  other desktop and system origins do not re-arm the trial.
+- Machines whose loader has no trial state (the v5 Dell loader) ignore
+  `keep` and `fallback`.
+
 ### Interactive restarts hold; X11 windows are window owners (2 December, int30l)
 
 Ian's policy: a restart or shutdown started from the desktop (the power menu,

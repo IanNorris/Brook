@@ -1505,14 +1505,8 @@ target_compile_options(test_shutdown_large_data PRIVATE -UNDEBUG -DBROOK_HOST_TE
 target_link_options(test_shutdown_large_data PRIVATE -Wl,--gc-sections)
 add_test(NAME test_shutdown_large_data COMMAND test_shutdown_large_data)
 set_tests_properties(test_shutdown_large_data PROPERTIES TIMEOUT 15)
-# The same suite with the generic (Dell) shutdown semantics.
-add_executable(test_shutdown_generic "${BROOK_ROOT}/src/tests/test_shutdown/main.cpp")
-target_compile_options(test_shutdown_generic PRIVATE -Wall -Wextra -Werror -O2 -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL
-    -ffunction-sections -fdata-sections "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
-target_link_options(test_shutdown_generic PRIVATE -Wl,--gc-sections)
-target_link_libraries(test_shutdown_generic PRIVATE Threads::Threads)
-add_test(NAME test_shutdown_generic COMMAND test_shutdown_generic)
-set_tests_properties(test_shutdown_generic PROPERTIES TIMEOUT 15)
+# test_shutdown_generic was merged into test_shutdown (quirks-12dec step 5):
+# the restart and trial rule is the same on every machine.
 
 add_host_test(test_gpu_scene)
 target_sources(test_gpu_scene PRIVATE ../test_gpu_scene/versions.cpp)

@@ -61,7 +61,8 @@ class Endpoint:
                                         'offset':offset,'hex':payload[offset:offset+count].hex()}
                                 if getattr(self,'corrupt_panic',False) and count:result['hex']='00'*count
                         elif command.startswith('bridge hardware power '):
-                            _,_,_,request,verb,boot=command.split()
+                            _,_,_,request,verb,boot,*extra=command.split()
+                            self.power_trial=extra[0] if extra else None
                             if boot!=self.epoch:result={'boot_error':'Guest boot changed'}
                             else:
                                 if verb in ('shutdown','restart') and request not in self.power_requests:
@@ -338,6 +339,13 @@ class HardwareTests(unittest.TestCase):
             self.assertEqual((result['request_id'],result['operation'],result['active_request_id']),(probe,op,lost))
         self.assertEqual(self.endpoint.power_effects,1)
         with self.assertRaises(ValueError):self.hardware.power(session,probe,'cancel_active',force=True)
+        # The trial choice rides on a restart only.
+        self.hardware.power(session,'ab'*16,'restart',trial='confirm')
+        self.assertEqual(self.endpoint.power_trial,'trial=confirm')
+        self.hardware.power(session,'cd'*16,'restart')
+        self.assertIsNone(self.endpoint.power_trial)
+        with self.assertRaises(ValueError):self.hardware.power(session,probe,'shutdown',trial='keep')
+        with self.assertRaises(ValueError):self.hardware.power(session,probe,'restart',trial='later')
     def test_hardware_power_unknown_delivery_is_recovered_without_replay(self):
         session=self.attach();request='2'*32;self.endpoint.power_drop=True
         with self.assertRaises(TimeoutError):self.hardware.power(session,request,'shutdown')

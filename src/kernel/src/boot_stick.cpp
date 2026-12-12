@@ -860,6 +860,16 @@ static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
     return WithPrivateBootWriteWindow(operation, finalSync);
 }
 
+int BootStickConfirmRunningTrial() {
+    BootCatalogDesktopSnapshot snapshot{};
+    if (const int read = BootStickReadCatalogDesktop(snapshot)) return read == -19 ? -2 : read;
+    if (!snapshot.revision || snapshot.running != snapshot.active || !snapshot.trial) return -2;
+    const BootCatalogDesktopRequest request{BootCatalogDesktopAction::Accept, snapshot.revision, snapshot.running,
+                                            snapshot.running, snapshot.trial};
+    bool restart = false;
+    return BootStickChangeCatalogDesktop(request, restart);
+}
+
 int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool& restart) {
     if (request.action == BootCatalogDesktopAction::Accept && BootModuleFailed()) return -5;
     restart = false;

@@ -3269,8 +3269,12 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         bool valid=ReadId(p,id) && *p++==' ';
         unsigned bytes=0;
         if(valid){while(*p && *p!=' ' && bytes<sizeof(verb)-1)verb[bytes++]=*p++;}
-        valid=valid && bytes && *p++==' ' && ReadId(p,boot) && !*p;
-        if(!valid){DebugChannelSend("{\"power_error\":\"Expected request_id verb boot_id\"}\n");return true;}
+        valid=valid && bytes && *p++==' ' && ReadId(p,boot);
+        // Optional " trial=keep|confirm|fallback" on a restart (restart_trial_policy.h).
+        RestartTrialChoice trial=RestartTrialChoice::Default;
+        if(valid && Prefix(p," trial=")) valid=ParseRestartTrialChoice(p+7,trial);
+        else valid=valid && !*p;
+        if(!valid){DebugChannelSend("{\"power_error\":\"Expected request_id verb boot_id [trial=keep|confirm|fallback]\"}\n");return true;}
         if(!DebugEpochMatches(boot)){DebugChannelSend("{\"boot_error\":\"Guest boot changed; attach explicitly again\"}\n");return true;}
         // These recovery actions apply to the current irreversible failure.
         // A forced transition requires the corresponding platform capability.
@@ -3307,7 +3311,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         } else if (pendingBoot || pendingSoftware) {
             ShutdownRestartPending(pendingBoot?RestartReason::BootUpdate:RestartReason::SoftwareUpdate);
             memcpy(state,"pending",8);
-        } else ShutdownBridgeCommand(id,verb,state,&error,DebugChannelReplyAuthenticated());
+        } else ShutdownBridgeCommand(id,verb,state,&error,DebugChannelReplyAuthenticated(),trial);
         const auto prompt=ShutdownRestartPromptStatus(target);
         Reply r;r.text("{\"power_api\":1,\"request_id\":");r.quoted(id);r.text(",\"operation\":");r.quoted(verb);
         if(activeOnly || cancelActive || forceActive){r.text(",\"active_request_id\":");if(haveActive)r.quoted(target);else r.text("null");}
@@ -3318,6 +3322,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text(",");r.field("prompt_seconds",prompt.remainingSeconds);
         r.text(",\"restart_pending\":");r.text(prompt.pending?"true":"false");
         r.text(",\"restart_automatic\":");r.text(prompt.automatic?"true":"false");
+        r.text(",\"trial\":");r.quoted(RestartTrialChoiceName(prompt.trial));
         r.text(",\"status\":");r.quoted(blockers.status);
         r.text(",\"stage\":");r.quoted(blockers.stage);
         r.text(",\"force_apps_available\":");r.text(ShutdownCanForceApps(target)?"true":"false");

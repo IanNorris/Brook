@@ -540,7 +540,7 @@ class Hardware:
 
     @tracked("Power request")
     @agent_presence.operation('Power request')
-    def power(self,session,request_id,operation,force=False,reason=None,**_):
+    def power(self,session,request_id,operation,force=False,reason=None,trial=None,**_):
         validate_id(request_id)
         # active / cancel_active / force_active act on the guest's current request without its
         # ID (a stuck request whose ID was lost); request_id only labels this call and the reply
@@ -557,6 +557,11 @@ class Hardware:
             raise ValueError('Expected shutdown, restart, status, cancel, commit, force_apps, retry, force_power_off, force_restart, active, cancel_active, force_active or pending')
         if operation=='pending' and reason is None:
             raise ValueError('pending needs an update reason')
+        # What a restart does to a running trial build: keep (default: boot it
+        # again, unconfirmed), confirm (accept it first; authenticated only) or
+        # fallback (return to the last confirmed build).
+        if trial is not None and (trial not in ('keep','confirm','fallback') or operation!='restart'):
+            raise ValueError('trial is keep, confirm or fallback on a restart')
         with self.session_lock(session) as data:
             supported=data.get('guest_capabilities',{}).get('restart_prompt_api')==1
             verb=verbs.get(operation)
@@ -567,7 +572,8 @@ class Hardware:
                 verb=operation+'_'+reasons[reason]
             elif operation=='pending':
                 return {'session':session,'guest_boot_id':data['guest_boot_id'],'state':'unsupported'}
-            result=self.guest(data,f"bridge hardware power {request_id} {verb} {data['guest_boot_id']}")
+            suffix=f" trial={trial}" if trial is not None else ''
+            result=self.guest(data,f"bridge hardware power {request_id} {verb} {data['guest_boot_id']}{suffix}")
         if 'power_error' in result:raise GuestJobError(result['power_error'])
         if result.get('power_api')!=1 or result.get('request_id')!=request_id or result.get('operation')!=verb:
             raise GuestJobError('Missing or mismatched power response; inspect this request ID before considering another mutation')
