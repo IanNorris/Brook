@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -549,16 +551,6 @@ static int stage_feature_hex(int count, char** chunks) {
     return offset ? stage_feature_bytes(bytes, offset, 0) : 28;
 }
 
-static int loader_identity(void) {
-    BrookBootStickStatus status;
-    if (gate_status(&status)) return 3;
-    fputs("HWRTXUP_ESP_GUID ", stdout);
-    for (unsigned i = 0; i < sizeof(status.partition_guid); ++i)
-        printf("%02x", status.partition_guid[i]);
-    putchar('\n');
-    return 0;
-}
-
 static int loader_file_digest(const char* name, uint8_t out[32]) {
     char path[256];
     RtxPath(path, sizeof(path), BROOK_BOOT_STICK_MOUNT, name, NULL);
@@ -569,6 +561,41 @@ static int loader_file_digest(const char* name, uint8_t out[32]) {
     if (valid) BrookUpdateHash(file, (BrookUpdateSize)bytes, out);
     free(file);
     return valid ? 0 : -1;
+}
+
+/* ESP GUID, then (read-only arm) the default loader's SHA-256 and every
+ * EFI/BOOT/\*.EFI with its SHA-256: what promote-loader --current must name. */
+static int loader_identity(void) {
+    BrookBootStickStatus status;
+    if (gate_status(&status)) return 3;
+    fputs("HWRTXUP_ESP_GUID ", stdout);
+    for (unsigned i = 0; i < sizeof(status.partition_guid); ++i)
+        printf("%02x", status.partition_guid[i]);
+    putchar('\n');
+    if (arm(BROOK_BOOT_STICK_RO)) {
+        printf("HWRTXUP_DEFAULT_LOADER_UNAVAILABLE errno=%d\n", errno);
+        return 0;
+    }
+    uint8_t digest[32];
+    char hex[65];
+    if (!loader_file_digest(RTX_NAMES[RTX_LOADER], digest)) {
+        print_digest(digest, hex);
+        printf("HWRTXUP_DEFAULT_LOADER_SHA256 %s\n", hex);
+    } else puts("HWRTXUP_DEFAULT_LOADER_SHA256 unreadable");
+    DIR* dir = opendir(BROOK_BOOT_STICK_MOUNT "/EFI/BOOT");
+    struct dirent* entry;
+    while (dir && (entry = readdir(dir))) {
+        const size_t n = strlen(entry->d_name);
+        if (n < 5 || n > 100 || strcasecmp(entry->d_name + n - 4, ".EFI")) continue;
+        char name[128];
+        snprintf(name, sizeof(name), "EFI/BOOT/%s", entry->d_name);
+        if (loader_file_digest(name, digest)) { printf("HWRTXUP_EFI_FILE %s unreadable\n", name); continue; }
+        print_digest(digest, hex);
+        printf("HWRTXUP_EFI_FILE %s %s\n", name, hex);
+    }
+    if (dir) closedir(dir);
+    if (disarm()) puts("HWRTXUP_DEFAULT_LOADER_DISARM failed");
+    return 0;
 }
 
 static int promote_loader_hex(int count, char** chunks) {
