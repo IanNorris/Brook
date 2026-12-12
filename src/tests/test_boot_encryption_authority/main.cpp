@@ -38,9 +38,9 @@ int main()
     BrookUpdateHash(initrd, sizeof(initrd), initrdSha);
     BrookUpdateHash(otherKernel, sizeof(otherKernel), otherKernelSha);
     BrookUpdateHash(otherInitrd, sizeof(otherInitrd), otherInitrdSha);
-    constexpr unsigned proofBytes = 152;
+    static constexpr unsigned proofBytes = 152;
     uint8_t proof[proofBytes + 1]{};
-    auto check = [&](unsigned bytes = proofBytes) {
+    auto check = [&](unsigned bytes = 152) { // proofBytes (GCC: no local in a default argument)
         return Verify(proof, bytes, release.pub, 5, kernelSha, initrdSha);
     };
 

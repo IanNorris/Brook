@@ -1246,6 +1246,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::DiscardUnmanagedStickVolumeKey(brook::KernelBootVolumeKey(),
                                          brook::BootHasBootStick(bootProtocol), usbSystemRequested);
 #endif
+#endif
     brook::SerialPuts("module: Phase 1 — loading from /drivers (ramdisk)\n");
     brook::KLog("BOOT stage: early modules begin");
 #if defined(BROOK_GENERIC_INSTALL)
