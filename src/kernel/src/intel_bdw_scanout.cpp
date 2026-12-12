@@ -1979,6 +1979,11 @@ void BdwGopObserveConfigure(const BootProtocol* boot) {
             if(staging){observation.renderPrepareBuilt=BdwPreparePrivateRenderImages(*staging);kfree(staging);}
             SerialPrintf("gpu-rcs: private preparation %s; no hardware submission\n",observation.renderPrepareBuilt?"ok":"failed");
         }
+#if defined(BROOK_GENERIC_DELL_MEDIA)
+        // First-use render bootstrap samples hardware after the checked store
+        // has armed the reset route. Early boot only reserves its private pages.
+        return;
+#endif
         if(!observation.probeRequested && !observation.ackRequested && !observation.wakeRequested)return;
         observation.powerD0=LiveGpuMatches(e) && PowerD0(d);
         if(observation.probeRequested)observation.pagesAdmitted=PageAdmitted(observation.plan.firstAddress&~4095ull) &&
