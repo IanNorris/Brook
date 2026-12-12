@@ -15,6 +15,15 @@ struct RecoveryDiskIdentity {
 };
 struct RecoveryDataPartition { uint64_t first = 0, sectors = 0; uint32_t number = 0; };
 
+// Partition type admission. Recovery callers keep the default (ESP + Linux
+// filesystem). Only the encrypted-volume unlock widens it: the BRKVOL target
+// may be Microsoft Basic Data (the owner's Lexar P4 keeps that type, and Brook
+// never rewrites a GPT), and the loaded ESP may carry the Basic Data type that
+// Windows tools leave on some FAT ESPs. Every other identity check (disk GUID,
+// unique partition GUIDs, entry number, exact extent) is unchanged.
+struct RecoveryTypePolicy { bool dataBasic = false, espBasic = false; };
+inline constexpr uint8_t RecoveryBasicDataType[16]={0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7};
+
 inline bool RecoveryGuidEqual(const uint8_t* a, const uint8_t* b) {
     if (!a || !b) return false;
     for (unsigned i=0;i<16;++i) if (a[i]!=b[i]) return false;
@@ -26,7 +35,8 @@ inline bool RecoveryGuidEqual(const uint8_t* a, const uint8_t* b) {
 inline bool RecoveryLocateData(const uint8_t* mbr, const uint8_t* primary,
         const uint8_t* backup, const uint8_t* primaryEntries,
         const uint8_t* backupEntries, uint32_t entryBytes, uint64_t sectors,
-        const RecoveryDiskIdentity& id, RecoveryDataPartition& result) {
+        const RecoveryDiskIdentity& id, RecoveryDataPartition& result,
+        RecoveryTypePolicy types = {}) {
     result = {};
     if (StrictGptProtectiveMbr(mbr,sectors)!=StrictMbrResult::Protective ||
         StrictAllZero(id.diskGuid,16) || StrictAllZero(id.espGuid,16) ||
@@ -44,12 +54,14 @@ inline bool RecoveryLocateData(const uint8_t* mbr, const uint8_t* primary,
     for (uint32_t i=0;i<a.count;++i) {
         const uint8_t* e=primaryEntries+uint64_t(i)*a.entrySize;
         if (RecoveryGuidEqual(e+16,id.espGuid)) {
-            if (esp || i+1!=id.espPartitionNumber || !RecoveryGuidEqual(e,espType) || StrictLe64(e+32)!=id.espFirst ||
+            if (esp || i+1!=id.espPartitionNumber ||
+                !(RecoveryGuidEqual(e,espType) || (types.espBasic && RecoveryGuidEqual(e,RecoveryBasicDataType))) || StrictLe64(e+32)!=id.espFirst ||
                 StrictLe64(e+40)!=id.espLast) return false;
             esp=true;
         }
         if (RecoveryGuidEqual(e+16,id.dataGuid)) {
-            if (data || !RecoveryGuidEqual(e,dataType)) return false;
+            if (data || !(RecoveryGuidEqual(e,dataType) ||
+                         (types.dataBasic && RecoveryGuidEqual(e,RecoveryBasicDataType)))) return false;
             const uint64_t first=StrictLe64(e+32),last=StrictLe64(e+40);
             if (last<first || last-first==~uint64_t{0} || first!=id.dataFirst ||
                 last-first+1!=id.dataSectors) return false;

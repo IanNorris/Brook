@@ -19,6 +19,7 @@ enum class BootVolumeStatus {
 struct BootVolumeAttempt {
     BootVolumeStatus status;
     bool humanAuthenticated = false;
+    bool enrolled = false;
     tpm2::ResealStep reseal = tpm2::ResealStep::NoLocalSlot;
 };
 

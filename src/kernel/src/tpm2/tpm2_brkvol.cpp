@@ -126,7 +126,7 @@ int ReadSlotRandom(void* context, uint8_t* out, size_t count) {
 
 ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const RecoveryUnlock& unlock,
                            const uint8_t (&vmk)[DigestBytes], RandomFn random, void* randomContext,
-                           const HeaderWrites& writes) {
+                           const HeaderWrites& writes, bool enrollFree) {
     if (unlock.error != BRKVOL_OK || unlock.copy < 0 || unlock.copy > 1 || unlock.slot < 0 ||
         !brkvol_slot_active(&header, unsigned(unlock.slot)) ||
         brkvol_slot_epoch(&header, unsigned(unlock.slot)) != header.epoch || !random || !writes.writeCopy ||
@@ -142,7 +142,8 @@ ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const Recovery
 
     unsigned slot = 0;
     while (slot < BRKVOL_SLOT_COUNT && !IsCurrentTpmOnly(header, slot)) ++slot;
-    if (slot == BRKVOL_SLOT_COUNT) return {ResealStep::NoLocalSlot};
+    const int freeSlot = enrollFree ? brkvol_free_slot(&header) : BRKVOL_E_FULL;
+    if (slot == BRKVOL_SLOT_COUNT && freeSlot < 0) return {ResealStep::NoLocalSlot};
 
     Srk srk;
     Result result = client.OpenSrk(srk);
@@ -152,6 +153,11 @@ ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const Recovery
         if (IsCurrentTpmOnly(header, slot) &&
             brook_crypt_equal(brkvol_slot(&header, slot) + BRKVOL_S_TPM_BIND, srk.binding, sizeof srk.binding))
             break;
+    }
+    bool enrolling = false;
+    if (slot == BRKVOL_SLOT_COUNT && freeSlot >= 0 && unsigned(freeSlot) < BRKVOL_SLOT_COUNT) {
+        slot = unsigned(freeSlot);
+        enrolling = true;
     }
     Enrolment enrolment{};
     if (slot != BRKVOL_SLOT_COUNT) {
@@ -168,8 +174,13 @@ ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const Recovery
         resealed = {ResealStep::Tpm, BRKVOL_E_TPM, result};
     } else if (slot != BRKVOL_SLOT_COUNT) {
         char label[33]{};
-        const auto* saved = brkvol_slot(&header, slot);
-        for (unsigned i = 0; i < sizeof label - 1; ++i) label[i] = char(saved[BRKVOL_S_LABEL + i]);
+        if (enrolling) {
+            constexpr char fresh[] = "tpm-local";
+            for (unsigned i = 0; i < sizeof fresh; ++i) label[i] = fresh[i];
+        } else {
+            const auto* saved = brkvol_slot(&header, slot);
+            for (unsigned i = 0; i < sizeof label - 1; ++i) label[i] = char(saved[BRKVOL_S_LABEL + i]);
+        }
         brkvol_slot_spec spec{};
         spec.factors = BRKVOL_F_TPM;
         spec.label = label;
@@ -190,7 +201,10 @@ ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const Recovery
     if (!writes.flush(writes.context)) return {ResealStep::OtherCopyFlush};
     if (!writes.writeCopy(writes.context, selected, header.raw)) return {ResealStep::SelectedCopyWrite};
     if (!writes.flush(writes.context)) return {ResealStep::SelectedCopyFlush};
-    return {ResealStep::Complete};
+    ResealResult done{ResealStep::Complete};
+    done.enrolled = enrolling;
+    done.slot = int(slot);
+    return done;
 }
 
 } // namespace brook::tpm2

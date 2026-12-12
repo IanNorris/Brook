@@ -91,6 +91,14 @@ static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE*
         return 0;
     }
 
+    if (!result.humanAuthenticated) {
+        ConsolePrintLine(u"Brook boot encryption: unlocked by TPM");
+    } else if (result.reseal == tpm2::ResealStep::Complete) {
+        ConsolePrintLine(result.enrolled ? u"Brook boot encryption: unlocked by credential, TPM-only slot enrolled"
+                                         : u"Brook boot encryption: unlocked by credential, TPM-only slot resealed");
+    } else {
+        ConsolePrintLine(u"Brook boot encryption: unlocked by credential, no TPM-only slot written");
+    }
     volume.Clear();
     return page;
 }

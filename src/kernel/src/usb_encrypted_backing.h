@@ -13,6 +13,73 @@ inline bool UsbEncryptedTransportAllowed(int result, const UsbSystemTransportPol
            policy.observed == UsbSystemTransport::Uas;
 }
 
+// ---- BRKVOL target admission (12 Dec) ----
+// One partition on the attested USB system disk may be opened for writes
+// as an encrypted volume. It is named either by the loader's BVK1 record or
+// by an owner receipt (bridge format command). The live GPT, with both copies
+// already validated by the caller, must agree on every field. Brook never
+// writes a GPT: the type stays what the owner made it.
+inline constexpr uint8_t UsbBasicDataType[16] = {
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
+inline constexpr uint8_t UsbLinuxDataType[16] = {
+    0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4};
+
+struct UsbEncryptedTarget {
+    uint32_t partitionNumber = 0;   // 1-based GPT entry; entries 1 and 2 are never eligible
+    uint64_t firstLba = 0, sectors = 0;
+    uint8_t diskGuid[16]{};         // all-zero = not supplied (owner receipt path)
+    uint8_t partitionGuid[16]{};    // unique partition GUID, always required
+    bool requireBasicData = false;  // owner receipt: the type must be Microsoft Basic Data
+};
+
+enum class UsbEncryptedTargetCheck : uint8_t {
+    Ok, BadRequest, NoEntry, Disk, Guid, Extent, Type, Overlap, Bounds
+};
+
+inline const char* UsbEncryptedTargetCheckName(UsbEncryptedTargetCheck c)
+{
+    switch (c) {
+    case UsbEncryptedTargetCheck::Ok: return "ok";
+    case UsbEncryptedTargetCheck::BadRequest: return "bad-request";
+    case UsbEncryptedTargetCheck::NoEntry: return "no-entry";
+    case UsbEncryptedTargetCheck::Disk: return "disk-guid-mismatch";
+    case UsbEncryptedTargetCheck::Guid: return "partition-guid-mismatch";
+    case UsbEncryptedTargetCheck::Extent: return "extent-mismatch";
+    case UsbEncryptedTargetCheck::Type: return "type-mismatch";
+    case UsbEncryptedTargetCheck::Overlap: return "overlaps-system-or-boot";
+    case UsbEncryptedTargetCheck::Bounds: return "outside-disk";
+    }
+    return "unknown";
+}
+
+// `protect` lists byte windows that must stay outside the target (the system
+// and boot extents). diskSectors is the parent's 512-byte sector count.
+inline UsbEncryptedTargetCheck UsbEncryptedCheckTarget(const StrictGptHeader& gpt, const uint8_t* entries,
+    uint64_t diskSectors, const UsbEncryptedTarget& t, const DeviceWriteWindow* protect, uint32_t protectCount)
+{
+    constexpr uint8_t zero[16] = {};
+    if (!entries || t.partitionNumber < 3 || t.partitionNumber > gpt.count || !t.firstLba || !t.sectors ||
+        t.sectors > ~uint64_t{0} / 512 - t.firstLba || UsbSystemBytesMatch(t.partitionGuid, zero, 16))
+        return UsbEncryptedTargetCheck::BadRequest;
+    if (!UsbSystemBytesMatch(t.diskGuid, zero, 16) && !UsbSystemBytesMatch(t.diskGuid, gpt.diskGuid, 16))
+        return UsbEncryptedTargetCheck::Disk;
+    const uint8_t* e = entries + uint64_t(t.partitionNumber - 1) * gpt.entrySize;
+    if (StrictAllZero(e, 16)) return UsbEncryptedTargetCheck::NoEntry;
+    if (!UsbSystemBytesMatch(e + 16, t.partitionGuid, 16)) return UsbEncryptedTargetCheck::Guid;
+    const uint64_t first = StrictLe64(e + 32), last = StrictLe64(e + 40);
+    if (last < first || first != t.firstLba || last - first + 1 != t.sectors) return UsbEncryptedTargetCheck::Extent;
+    const bool basic = UsbSystemBytesMatch(e, UsbBasicDataType, 16);
+    if (!(basic || (!t.requireBasicData && UsbSystemBytesMatch(e, UsbLinuxDataType, 16))))
+        return UsbEncryptedTargetCheck::Type;
+    if (first >= diskSectors || t.sectors > diskSectors - first) return UsbEncryptedTargetCheck::Bounds;
+    const uint64_t start = first * 512, bytes = t.sectors * 512;
+    for (uint32_t i = 0; i < protectCount; ++i) {
+        const auto& w = protect[i];
+        if (w.length && start < w.start + w.length && w.start < start + bytes) return UsbEncryptedTargetCheck::Overlap;
+    }
+    return UsbEncryptedTargetCheck::Ok;
+}
+
 inline void DiscardUnmanagedStickVolumeKey(BootVolumeKeyInbox& inbox, bool bootStick, bool configured)
 {
     if (bootStick && !configured) inbox.Discard();
@@ -49,8 +116,18 @@ inline BootVolumeKeyIdentity UsbEncryptedPartition(const StrictGptHeader& gpt, c
     return {};
 }
 
-// Private read-only view. Never registers the raw extent or forwards writes,
-// flushes, device ioctls, or DMA requests to the parent.
+// Kernel write paths for an admitted target; host tests substitute fakes.
+// Every write and UNMAP names the view as the lease owner, so the block layer
+// refuses anything outside the leased P4 extent even if this class were wrong.
+struct UsbEncryptedWriteOps {
+    int (*write)(Device* parent, Device* owner, uint64_t offset, const void* data, uint64_t bytes);
+    int (*unmap)(Device* parent, Device* owner, UsbUnmapBatch& batch);
+    int (*flush)(Device* parent);
+};
+
+// Private view of one partition. Read-only until EnableWrites() after the
+// caller has opened the driver window and installed the lease for exactly
+// this extent. Never forwards DMA, window or transport controls.
 class UsbEncryptedBacking {
 public:
     UsbEncryptedBacking() = default;
@@ -72,8 +149,20 @@ public:
         parentBlocks_ = blocks;
         start_ = identity.firstLba * 512;
         length_ = identity.sectors * 512;
-        view_ = {reinterpret_cast<const DeviceOps*>(&ops_), "usb-brkvol-ro", DeviceType::Block, this};
+        view_ = {reinterpret_cast<const DeviceOps*>(&ops_), "usb-brkvol", DeviceType::Block, this};
         return &view_;
+    }
+
+    // The absolute byte extent the caller must window and lease.
+    DeviceWriteWindow Extent() const { return {start_, length_}; }
+    Device* View() { return parent_ ? &view_ : nullptr; }
+    bool Writable() const { return writes_.write != nullptr; }
+
+    bool EnableWrites(const UsbEncryptedWriteOps& ops)
+    {
+        if (!parent_ || writes_.write || !ops.write || !ops.flush) return false;
+        writes_ = ops;
+        return true;
     }
 
 private:
@@ -89,12 +178,54 @@ private:
         return parent->ops->read(parent, self.start_ + offset, data, bytes);
     }
 
-    static int DenyWrite(Device*, uint64_t, const void*, uint64_t) { return -30; }
-
-    static int Control(Device*, uint32_t op, void*)
+    bool Fenced() const
     {
-        if (op == DEVICE_IOCTL_READ_ONLY) return 1;
-        if (op == DEVICE_IOCTL_FLUSH) return 0;
+        return DeviceBlockSize(parent_) != 512 || DeviceBlockCount(parent_) != parentBlocks_ ||
+               parent_->ops->ioctl(parent_, DEVICE_IOCTL_WRITE_FENCED, nullptr) != 0;
+    }
+
+    static int Write(Device* view, uint64_t offset, const void* data, uint64_t bytes)
+    {
+        auto& self = *static_cast<UsbEncryptedBacking*>(view->priv);
+        if (!self.writes_.write) return -30;
+        if (offset > self.length_ || bytes > self.length_ - offset || bytes > 0x7fffffffu || (bytes && !data))
+            return -22;
+        if (!bytes) return 0;
+        if (self.Fenced()) return -5;
+        return self.writes_.write(self.parent_, view, self.start_ + offset, data, bytes);
+    }
+
+    static int Unmap(UsbEncryptedBacking& self, Device* view, const UsbUnmapBatch& relative)
+    {
+        if (!self.writes_.unmap) return -95;
+        if (!relative.ranges || !relative.count || relative.count > UsbUnmapMaxRanges) return -22;
+        DeviceWriteWindow absolute[UsbUnmapMaxRanges];
+        for (uint32_t i = 0; i < relative.count; ++i) {
+            const auto& r = relative.ranges[i];
+            if (!r.length || r.start % 512 || r.length % 512 || r.start > self.length_ ||
+                r.length > self.length_ - r.start) return -22;
+            absolute[i] = {self.start_ + r.start, r.length};
+        }
+        if (self.Fenced()) return -5;
+        UsbUnmapBatch batch{absolute, relative.count};
+        return self.writes_.unmap(self.parent_, view, batch);
+    }
+
+    static int Control(Device* view, uint32_t op, void* argument)
+    {
+        auto& self = *static_cast<UsbEncryptedBacking*>(view->priv);
+        if (op == DEVICE_IOCTL_READ_ONLY) return self.writes_.write ? 0 : 1;
+        if (op == DEVICE_IOCTL_WRITE_FENCED) return self.Fenced() ? 1 : 0;
+        if (op == DEVICE_IOCTL_FLUSH) {
+            if (!self.writes_.write) return 0;
+            return self.Fenced() ? -5 : self.writes_.flush(self.parent_);
+        }
+        if (op == DEVICE_IOCTL_USB_UNMAP_LIMITS) {
+            if (!self.writes_.unmap || !argument) return -95;
+            return self.Fenced() ? -5 : self.parent_->ops->ioctl(self.parent_, op, argument);
+        }
+        if (op == DEVICE_IOCTL_USB_UNMAP)
+            return argument ? Unmap(self, view, *static_cast<const UsbUnmapBatch*>(argument)) : -22;
         return -95;
     }
 
@@ -105,7 +236,8 @@ private:
 
     static uint32_t BlockSize(Device*) { return 512; }
 
-    inline static const BlockDeviceOps ops_{Read, DenyWrite, Control, nullptr, Blocks, BlockSize};
+    inline static const BlockDeviceOps ops_{Read, Write, Control, nullptr, Blocks, BlockSize};
+    UsbEncryptedWriteOps writes_{};
     Device* parent_ = nullptr;
     uint64_t parentBlocks_ = 0, start_ = 0, length_ = 0;
     Device view_{};

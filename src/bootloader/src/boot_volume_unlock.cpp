@@ -13,6 +13,11 @@ namespace {
 constexpr uint32_t GptArea = 1024u * 1024;
 constexpr uint32_t MaxArgonKib = 1u << 20;
 constexpr uint32_t HeaderSectors = BRKVOL_COPY_BYTES / 512;
+#if defined(BROOK_BOOT_ENCRYPTION_NO_ENROLL)
+constexpr bool BootEnrollTpmOnly = false;
+#else
+constexpr bool BootEnrollTpmOnly = true;
+#endif
 
 struct Scratch {
     uint8_t primary[GptArea], backup[GptArea], bounce[GptArea];
@@ -84,7 +89,8 @@ struct Disk {
         return trusted.partition && !StrictAllZero(trusted.uuid, sizeof(trusted.uuid)) &&
             trusted.sectors >= 2 * HeaderSectors && Stable() &&
             RecoveryReadDataPartition(reader, reader.Sectors(), gpt, scratch.primary, scratch.backup,
-                                      GptArea, data) && data.number == trusted.partition && Stable();
+                                      GptArea, data, RecoveryTypePolicy{true, true}) &&
+            data.number == trusted.partition && Stable();
     }
 
     bool ReadCopy(unsigned copy, uint8_t* out) {
@@ -315,8 +321,15 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
             result.status = BootVolumeStatus::MediumChanged;
         } else {
             const tpm2::HeaderWrites writes{&disk, Disk::WriteCopy, Disk::Flush};
-            result.reseal = tpm2::ResealTpmOnly(client, scratch.header, recovered, key.bytes,
-                                               Random, rng, writes).step;
+            // Ian, 11 Dec: TPM-only is the dev default. A human unlock with no
+            // local TPM-only slot enrolls one in a free slot (first enrollment);
+            // otherwise the existing slot is resealed to the new measurements.
+            // Either way only the two BRKVOL header copies are written, and
+            // only transient TPM objects are used.
+            const auto resealed = tpm2::ResealTpmOnly(client, scratch.header, recovered, key.bytes,
+                                                      Random, rng, writes, BootEnrollTpmOnly);
+            result.reseal = resealed.step;
+            result.enrolled = resealed.enrolled;
             if (result.reseal != tpm2::ResealStep::Complete && result.reseal != tpm2::ResealStep::NoLocalSlot)
                 result.status = BootVolumeStatus::ResealFailed;
         }

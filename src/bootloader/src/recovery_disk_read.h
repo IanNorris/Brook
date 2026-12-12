@@ -19,7 +19,8 @@ inline bool RecoveryRangesOverlap(uintptr_t a,uintptr_t as,uintptr_t b,uintptr_t
 template<class Reader>
 bool RecoveryReadDataPartition(Reader& io, uint64_t sectors,
         const RecoveryDiskIdentity& id, uint8_t* firstEntries,
-        uint8_t* lastEntries, uint32_t capacity, RecoveryDataPartition& data) {
+        uint8_t* lastEntries, uint32_t capacity, RecoveryDataPartition& data,
+        RecoveryTypePolicy types = {}) {
     data = {};
     const uintptr_t first=reinterpret_cast<uintptr_t>(firstEntries);
     const uintptr_t last=reinterpret_cast<uintptr_t>(lastEntries);
@@ -45,7 +46,7 @@ bool RecoveryReadDataPartition(Reader& io, uint64_t sectors,
         !io.Read(a.entriesLba,uint32_t(blocks),firstEntries) ||
         !io.Read(b.entriesLba,uint32_t(blocks),lastEntries))
         return false;
-    return RecoveryLocateData(mbr,primary,backup,firstEntries,lastEntries,uint32_t(bytes),sectors,id,data)
+    return RecoveryLocateData(mbr,primary,backup,firstEntries,lastEntries,uint32_t(bytes),sectors,id,data,types)
         && io.Stable();
 }
 

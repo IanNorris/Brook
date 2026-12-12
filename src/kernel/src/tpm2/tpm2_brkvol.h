@@ -62,16 +62,21 @@ struct ResealResult {
     ResealStep step;
     int volumeError = BRKVOL_OK;
     Result tpm{};
+    bool enrolled = false; // Complete created a new slot rather than replacing one
+    int slot = -1;
 };
 
 // The trusted loader must have verified and measured its selected authority
 // before calling and hold exclusive header access and PCR12 ownership until
-// capping. This replaces only an existing local TPM-only slot.
+// capping. This replaces only an existing local TPM-only slot, unless
+// enrollFree is set: then, when no current TPM-only slot is bound to this TPM,
+// the first free slot receives a new TPM-only slot (first enrollment after a
+// human unlock). Other slots keep their exact bytes either way.
 // A successful human unlock remains valid for every result. After any copy
 // write is attempted, header holds the candidate. Reread on any write/flush
 // failure before retrying, since even a failed I/O may have reached storage.
 ResealResult ResealTpmOnly(Client& client, brkvol_header& header, const RecoveryUnlock& unlock,
                            const uint8_t (&vmk)[DigestBytes], RandomFn random, void* randomContext,
-                           const HeaderWrites& writes);
+                           const HeaderWrites& writes, bool enrollFree = false);
 
 } // namespace brook::tpm2

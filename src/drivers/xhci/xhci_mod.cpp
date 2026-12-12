@@ -3510,8 +3510,9 @@ struct MscIoGuard {
     ~MscIoGuard(){KMutexUnlock(&g_mscIoLock);}
 };
 static void UsbMscFenceSystem(UsbMscState& state) {
-    if(state.windows.system.length) {
+    if(state.windows.system.length || state.windows.encrypted.length) {
         state.windows.system={};
+        state.windows.encrypted={};
         __atomic_store_n(&state.systemFailed,true,__ATOMIC_RELEASE);
     }
 }
@@ -3521,7 +3522,8 @@ static int UsbMscRead(Device* dev,uint64_t offset,void* buf,uint64_t len) {
     UsbMscByteTransport io{state};
     const int result=UsbBlockReadBytes(io,offset,buf,len);
     if(result==-5 || (result>=0 && uint64_t(result)!=len &&
-        UsbWriteWindows::Contains(state->windows.system,offset,len)))UsbMscFenceSystem(*state);
+        (UsbWriteWindows::Contains(state->windows.system,offset,len) ||
+         UsbWriteWindows::Contains(state->windows.encrypted,offset,len))))UsbMscFenceSystem(*state);
     return result;
 }
 static int UsbMscWrite(Device* dev,uint64_t offset,const void* buf,uint64_t len) {
@@ -3624,6 +3626,18 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
             __atomic_load_n(&device.gone,__ATOMIC_ACQUIRE) ||
             __atomic_load_n(&device.mscQuarantined,__ATOMIC_ACQUIRE);
     }
+    if (cmd == DEVICE_IOCTL_USB_ENCRYPTED_WINDOW) {
+        const auto* window=static_cast<const DeviceWriteWindow*>(arg);
+        if(!g_storageReadOnly || !window || !UsbSystemRequested())return -22;
+        MscIoGuard guard;
+        UsbMscByteTransport io{st};
+        const auto block=io.blockSize();
+        if(!io.usable() || __atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
+        if(!st->windows.SetEncrypted(*window,io.blockCount()*block,block))return -22;
+        KPrintf("xhci: %s encrypted-volume write window open (lba %lu, %lu sectors)\n",st->name,
+            static_cast<unsigned long>(window->start/512),static_cast<unsigned long>(window->length/512));
+        return 0;
+    }
     if (cmd == DEVICE_IOCTL_WRITE_WINDOW || cmd == DEVICE_IOCTL_USB_SYSTEM_WINDOW) {
         const auto* window=static_cast<const DeviceWriteWindow*>(arg);
         const bool persistent=cmd==DEVICE_IOCTL_USB_SYSTEM_WINDOW;
@@ -3642,7 +3656,7 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
     if (cmd != DEVICE_IOCTL_FLUSH) return -95;
     MscIoGuard ioGuard;
     if(__atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
-    const bool system=st->windows.system.length!=0;
+    const bool system=st->windows.system.length!=0 || st->windows.encrypted.length!=0;
     if(g_storageReadOnly && !system && !st->windows.update.length)return 0;
     UsbMscByteTransport io{st};
     if(!io.usable()){UsbMscFenceSystem(*st);return -5;}

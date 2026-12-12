@@ -73,6 +73,10 @@ static constexpr uint32_t DEVICE_IOCTL_USB_READ_DMA = 0x4246000a;
 static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT = 0x4246000b;
 // Versioned kernel/module request on the attested USB system device.
 static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY = 0x4246000e;
+// USB system boot only (usb_system.cpp). Opens the single BRKVOL target
+// extent on the attested system disk; arg DeviceWriteWindow* with nonzero
+// length. Permanent for the boot. Requires the held system window.
+static constexpr uint32_t DEVICE_IOCTL_USB_ENCRYPTED_WINDOW = 0x4246000f;
 enum class UsbSystemTransport : uint8_t { Unknown, Bot, Uas };
 struct UsbSystemTransportPolicy {
     uint32_t version = 1;
