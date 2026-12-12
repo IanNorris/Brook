@@ -189,6 +189,8 @@ inline constexpr Flag kFlags[] = {
     // auto follows the hardware match, on/off force it.
     {"quirk-lapic-timer-lost-deep-cstate", "Idle with HLT where the LAPIC timer stops in deep C-states",
      Phase::Boot, Platform::Any, Kind::Choice, "auto", nullptr, "auto|on|off", 0},
+    {"quirk-ctrl-alt-del-shutdown-prompt", "Ctrl+Alt+Del opens the shutdown prompt (auto: on the Dell)",
+     Phase::Boot, Platform::Any, Kind::Choice, "auto", nullptr, "auto|on|off", 0},
     // IA-32 compat entry (ia32_policy.h): auto enables it when 32-bit userland
     // starts; Settings can only switch it off.
     {"ia32-entry", "Run 32-bit programs (Steam); off closes the compat entry",

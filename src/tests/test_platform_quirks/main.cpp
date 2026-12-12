@@ -40,6 +40,23 @@ static void TestTableShape() {
     assert(!strcmp(Lapic().aliasMarker, "/etc/cpu-idle-deep"));
 }
 
+static void TestCtrlAltDelPolicy() {
+    const auto& e = QuirkTable[uint32_t(Quirk::CtrlAltDelShutdownPrompt)];
+    assert(!strcmp(e.name, "ctrl-alt-del-shutdown-prompt") && e.kind == QuirkKind::Policy);
+    assert(e.override == QuirkOverride::Settings && !e.aliasMarker);
+    // On for the Dell (with or without SMBIOS), off for the RTX and QEMU.
+    assert(QuirkMatches(e, fixtures::Dell(false)) == MatchSource::Acpi);
+    assert(QuirkMatches(e, fixtures::Dell(true)) == MatchSource::Dmi);
+    assert(QuirkMatches(e, fixtures::Rtx(true)) == MatchSource::None);
+    assert(QuirkMatches(e, fixtures::Qemu()) == MatchSource::None);
+    // Settings can turn it on for the RTX or off for the Dell.
+    QuirkOverrides o{};
+    o.settings = SettingsRequest("on", 2);
+    assert(EvaluateQuirk(e, fixtures::Rtx(true), o).active);
+    o.settings = SettingsRequest("off", 3);
+    assert(!EvaluateQuirk(e, fixtures::Dell(false), o).active);
+}
+
 static void TestLapicMatch() {
     // The real Dell today: frozen loader, no SMBIOS -> ACPI.
     assert(QuirkMatches(Lapic(), fixtures::Dell(false)) == MatchSource::Acpi);
@@ -199,6 +216,7 @@ static void TestFormat() {
 int main() {
     TestTableShape();
     TestLapicMatch();
+    TestCtrlAltDelPolicy();
     TestEvaluate();
     TestParse();
     TestSettings();

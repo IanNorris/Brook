@@ -1,4 +1,5 @@
 #include "session_lock.h"
+#include "platform/quirks.h"
 #include "rtc.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
@@ -4097,10 +4098,10 @@ static void CompositorInputWM()
             context.windowMenuOpen=WmWindowMenuOpen();
             context.agentChatAvailable = localSeat && ev.scanCode == GlobalShortcuts::ScA && AgentStatusAvailable();
             context.agentChatFocused = AgentStatusChatFocused();
-#if defined(BROOK_GENERIC_INSTALL)
-    // Ctrl+Alt+Del checked shutdown is the generic Dell keyboard path only.
-            context.localDesktopShutdown = localSeat && WmIsActive() && !SessionLocked();
-#endif
+            // Ctrl+Alt+Del checked shutdown: a runtime policy, on for the
+            // Dell and off elsewhere (platform/quirks.h, Settings override).
+            context.localDesktopShutdown = localSeat && WmIsActive() && !SessionLocked() &&
+                platform::QuirkActive(platform::Quirk::CtrlAltDelShutdownPrompt);
             GlobalShortcutResult shortcut=g_globalShortcuts.Key(
                 ev.type==InputEventType::KeyPress,ev.scanCode,ev.modifiers,context);
             shortcut.ascii=ev.ascii;shortcut.modifiers=ev.modifiers;

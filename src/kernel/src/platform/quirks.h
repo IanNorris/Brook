@@ -30,6 +30,7 @@ namespace brook::platform {
 
 enum class Quirk : uint16_t {
     LapicTimerLostDeepCState,
+    CtrlAltDelShutdownPrompt,
     Count,
 };
 constexpr uint32_t QuirkCount = uint32_t(Quirk::Count);
@@ -116,6 +117,13 @@ inline constexpr QuirkMatch LapicTimerMatches[] = {
     {nullptr, nullptr, "DELL", "CBX3"},
     {nullptr, nullptr, nullptr, nullptr, nullptr, 0x8086, 0x1616, 0x1028, 0x0665, 9, "GenuineIntel", 6, 0x3d, 0x3d},
 };
+// Policy, not an erratum: the machines whose keyboard path offers the checked
+// Ctrl+Alt+Del shutdown prompt (Ian, 12 Dec answer 1: the Dell only). Same
+// identity as the Dell above; QEMU never matches (force it with fw_cfg).
+inline constexpr QuirkMatch CtrlAltDelPromptMatches[] = {
+    {"Dell Inc.", "XPS 13 9343"},
+    {nullptr, nullptr, "DELL", "CBX3"},
+};
 } // namespace quirk_table
 
 inline constexpr QuirkEntry QuirkTable[] = {
@@ -124,6 +132,11 @@ inline constexpr QuirkEntry QuirkTable[] = {
      "CPU0 LAPIC timer interrupt lost in MWAIT C3/C6 (1.4 s stalls) despite ARAT; idle default HLT",
      "journal 9 Dec stall-watch, gen 396 A/B; Dell generic line cpu_idle.cpp",
      "/etc/cpu-idle-deep", "quirk-lapic-timer-lost-deep-cstate"},
+    {Quirk::CtrlAltDelShutdownPrompt, "ctrl-alt-del-shutdown-prompt", QuirkKind::Policy, QuirkOverride::Settings,
+     quirk_table::CtrlAltDelPromptMatches, 2, true,
+     "Ctrl+Alt+Del opens the checked shutdown prompt on the local desktop",
+     "PLAN quirks-12dec answer 1 (Dell only); was #if BROOK_GENERIC_INSTALL in compositor.cpp",
+     nullptr, "quirk-ctrl-alt-del-shutdown-prompt"},
 };
 static_assert(sizeof(QuirkTable) / sizeof(QuirkTable[0]) == QuirkCount, "one table entry per Quirk");
 
