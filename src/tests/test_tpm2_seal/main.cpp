@@ -808,6 +808,30 @@ void TestRecoveryReseal() {
     CHECK(ResealTpmOnly(c, *started.h, opened, started.vmk, DetRandom, &random, disk.Writer()).step ==
           ResealStep::NoLocalSlot);
     CHECK(t.at == 0 && disk.operation == 0);
+
+    // 12 Dec: the loader's first recovery-key boot enrolls a fresh TPM-only
+    // slot in the first free slot. Human slots are untouched and both copies
+    // are written with a flush after each.
+    {
+        InterruptedHeaders fresh;
+        fresh.durable = disk.durable;
+        const auto human = unlock(fresh.durable[0], fresh.durable[1], recovery);
+        Replay replay(BROOK_TPM2_TRANSCRIPT);
+        SelectResealCommands(replay);
+        uint64_t rng = 1;
+        Client client(replay, DetRandom, &rng);
+        const auto result = ResealTpmOnly(client, *started.h, human, started.vmk, DetRandom, &rng, fresh.Writer(), true);
+        CHECK(result.step == ResealStep::Complete && result.enrolled && result.slot == 2);
+        CHECK(replay.at == replay.script.size() && replay.allowlistOk);
+        CHECK(fresh.operation == 4 && fresh.writeOrder.size() == 2);
+        const auto cold = unlock(fresh.durable[0], fresh.durable[1], recovery);
+        CHECK(cold.error == BRKVOL_OK && cold.slot == 1);
+        CHECK(brkvol_slot_factors(started.h, 2) == BRKVOL_F_TPM);
+        CHECK(std::memcmp(brkvol_slot(started.h, 2) + BRKVOL_S_LABEL, "tpm-local", 10) == 0);
+        for (const unsigned preserved : {0u, 1u, 3u})
+            CHECK(std::memcmp(brkvol_slot(started.h, preserved), brkvol_slot(v.h, preserved), BRKVOL_SLOT_BYTES) == 0);
+        CHECK(std::memcmp(started.vmk, v.vmk, sizeof v.vmk) == 0);
+    }
 }
 
 } // namespace
