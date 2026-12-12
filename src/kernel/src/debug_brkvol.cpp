@@ -195,6 +195,21 @@ template<void (*Send)(const char*)> void Admission(const char* rest, bool format
         Send("{\"brkvol_error\":\"volume-encryption flag is off on this boot\"}\n");
         return;
     }
+    // Never open a recognised filesystem (e.g. the owner's NTFS P3) for
+    // writing: the first 4 KiB must be zero, unrecognised or BRKVOL1.
+    static UsbBrkvolReceipt receipt;
+    receipt = {};
+    UsbSystemBrkvolReceipt(receipt);
+    const char* signature = nullptr;
+    for (uint32_t i = 0; i < receipt.entryCount; ++i)
+        if (receipt.entries[i].number == target.partitionNumber) signature = receipt.entries[i].signature;
+    if (!signature || (strcmp(signature, "zero") && strcmp(signature, "other") && strcmp(signature, "brkvol1"))) {
+        r.text("{\"brkvol_admit_api\":1,\"stage\":\"existing-filesystem\",\"first_4k\":");
+        r.quoted(signature ? signature : "unreadable");
+        r.text(",\"admitted\":false}\n");
+        r.send();
+        return;
+    }
     const auto admitted = UsbSystemAdmitBrkvolTarget(target);
     r.text("{\"brkvol_admit_api\":1,\"stage\":"); r.quoted(admitted.stage);
     r.text(",\"check\":"); r.quoted(UsbEncryptedTargetCheckName(admitted.check));
@@ -234,10 +249,14 @@ template<void (*Send)(const char*)> bool Dispatch(const char* command)
 }
 
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
+// Long replies arrive in several chunks; prefix only the start of a line.
+bool g_scriptLineStart = true;
 void SerialSend(const char* text)
 {
-    SerialPuts("BRKVOL_SCRIPT ");
+    if (!*text) return;
+    if (g_scriptLineStart) SerialPuts("BRKVOL_SCRIPT ");
     SerialPuts(text);
+    g_scriptLineStart = text[strlen(text) - 1] == '\n';
 }
 #endif
 
@@ -279,7 +298,7 @@ void BrkvolRunQemuScript()
         *end = 0;
         const char* rest = nullptr;
         if (!*line || *line == '#') {
-        } else if (Dispatch<SerialSend>(line)) {
+        } else if (Prefixed(line, "brkvol ", rest) && Dispatch<SerialSend>(rest)) {
         } else if (Prefixed(line, "write ", rest)) {
             // write <path> <MiB> <seed>: deterministic pattern, report sha-ish sum
             char path[128]{};
