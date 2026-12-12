@@ -71,6 +71,14 @@ def region_hash(disk, start, length):
     return digest.hexdigest()
 
 
+def p1_files(disk):
+    """Every file on P1 (the ESP) by path and SHA-256."""
+    volume = f"{disk}@@{P1[0] * SECTOR}"
+    names = subprocess.check_output(["mdir", "-/", "-b", "-i", volume, "::/"], text=True).split()
+    return {name: hashlib.sha256(subprocess.check_output(["mtype", "-i", volume, name])).hexdigest()
+            for name in sorted(names) if not name.endswith("/")}
+
+
 def regions(ntfs_bytes):
     return {
         "gpt-primary": (0, P1[0] * SECTOR),
@@ -138,6 +146,7 @@ def boot(name, args, fixtures, manifest):
     ntfs_bytes = (fixtures / "main.img").stat().st_size
     areas = regions(ntfs_bytes)
     before = {key: region_hash(disk, *span) for key, span in areas.items()}
+    files_before = p1_files(disk)
 
     variables = folder / "VARS.fd"
     shutil.copyfile(os.environ["OVMF_VARS"], variables)
@@ -171,6 +180,9 @@ def boot(name, args, fixtures, manifest):
                     vm.wait()
     text = serial.read_text(errors="replace") if serial.exists() else ""
     after = {key: region_hash(disk, *span) for key, span in areas.items()}
+    files_after = p1_files(disk)
+    p1_diff = {name: [files_before.get(name), files_after.get(name)] for name in sorted(set(files_before) | set(files_after))
+               if files_before.get(name) != files_after.get(name)}
     results = {m["name"]: m for m in (re.match(
         r"USB_SEAL_SELFTEST name=(?P<name>\S+) device=(?P<device>\S+) offset=(?P<offset>\d+) "
         r"result=(?P<result>-?\d+) admission=(?P<admission>\S+)", line) for line in text.splitlines()) if m}
@@ -210,7 +222,11 @@ def boot(name, args, fixtures, manifest):
         entry = manifest[rel]
         if files_seen.get(path) != (entry["size"], entry["sha256"]):
             problems.append(f"{path}: {files_seen.get(path)} != ntfs-3g {entry['size']} {entry['sha256'][:12]}")
-    # P1 is the boot ESP: the firmware loader may leave its breadcrumb files there.
+    # P1 is the boot ESP: only the loader's own breadcrumb files may change
+    # (LOADER.TXT / HALT.TXT, loader_breadcrumb.h); Brook's P1 write was refused.
+    unexpected = [n for n in p1_diff if n.rsplit("/", 1)[-1].upper() not in ("LOADER.TXT", "HALT.TXT")]
+    if unexpected:
+        problems.append(f"P1 files changed beyond the loader breadcrumbs: {unexpected}")
     changed = sorted(k for k in areas if before[k] != after[k] and k != "p1")
     expected_changes = ["p4-head"]
     if changed != expected_changes:
@@ -224,7 +240,7 @@ def boot(name, args, fixtures, manifest):
     if any(head[:12288]) or any(head[12800:]):
         problems.append("P4 changed outside the leased self-test sector")
     summary = {"boot": name, "result": "PASS" if not problems else "FAIL", "regions_before": before,
-               "regions_after": after, "changed": changed, "p1_changed": before["p1"] != after["p1"],
+               "regions_after": after, "changed": changed, "p1_changed": before["p1"] != after["p1"], "p1_file_changes": p1_diff,
                "writes": {k: {"device": v.group("device"), "result": int(v.group("result")),
                               "admission": v.group("admission")} for k, v in results.items()},
                "files": {k: v[1][:16] for k, v in files_seen.items()},

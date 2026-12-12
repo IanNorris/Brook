@@ -49,7 +49,7 @@ static void FormatOne(uint64_t bytes, uint32_t ipg, bool fsck)
         if (status != 0) {
             std::fprintf(stderr, "e2fsck failed for %llu bytes ipg %u: %s\n",
                          (unsigned long long)bytes, ipg, path);
-            std::system((std::string("e2fsck -fn ") + path).c_str());
+            (void)!std::system((std::string("e2fsck -fn ") + path).c_str());
             assert(false);
         }
     }
