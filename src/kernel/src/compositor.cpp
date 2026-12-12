@@ -60,6 +60,7 @@
 #include "terminal.h"
 #include "input.h"
 #include "net.h"
+#include "klog.h"
 #include "display.h"
 #include "display_power.h"
 #include "display_output.h"
@@ -1281,6 +1282,32 @@ static bool CompositorBackendBlur(uint64_t now,CompositorBlurReason* reason=null
     return blur;
 }
 bool CompositorBackendBlurActive(){return __atomic_load_n(&g_backendBlurLatched,__ATOMIC_ACQUIRE);}
+// Say which Glass path the desktop is on, and why: once at the first frame,
+// then on each change of path or reason (capped, so a flapping lease cannot
+// flood the log). Glass needs backdrop blur from a renderer that holds the
+// present lease (the Vulkan desktop renderer) or from the kernel GPU (virgl)
+// compositor; otherwise the Glass theme resolves to its Opaque stand-in
+// (square, opaque chrome).
+static void CompositorLogGlassPath(bool blur,CompositorBlurReason why){
+    static const char* const reasons[uint32_t(CompositorBlurReason::Count)]={
+        "renderer-reported-blur","kernel-gpu","gop-writer-unleased","gop-writer-revoked","foreign-gop-writer",
+        "caps-owner-mismatch","renderer-caps-without-blur","renderer-lease-lapsed","no-renderer","renderer-grace"};
+    static uint32_t lastKey=~0u,logged=0;
+    const uint32_t key=(uint32_t(why)<<1)|(blur?1u:0u);
+    if(key==lastKey || logged>=32)return;
+    lastKey=key;++logged;
+#if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
+    constexpr unsigned rendererSupport=1;
+#else
+    constexpr unsigned rendererSupport=0; // desktop-layer/renderer syscalls compiled out
+#endif
+    const auto* gpu=GpuCompositorGet();
+    const char* path=blur?(why==CompositorBlurReason::Gpu?"kernel-gpu":"renderer"):"software-opaque-stand-in";
+    KLog("glass: path=%s reason=%s requested=%u renderer_support=%u kernel_gpu=%u gpu_blur=%u",
+         path,uint32_t(why)<uint32_t(CompositorBlurReason::Count)?reasons[uint32_t(why)]:"?",
+         CompositorGlassRequested()?1u:0u,rendererSupport,CompositorGpuActive()?1u:0u,
+         (gpu && gpu->BlurSupported && gpu->BlurSupported())?1u:0u);
+}
 // Latch transitions with the branch that decided each, newest last
 // (compositor thread writes; the debug reader tolerates a torn entry).
 static CompositorBlurChange g_blurChangeRing[COMPOSITOR_BLUR_CHANGE_RING]{};
@@ -5851,6 +5878,7 @@ static void CompositorLoop()
         if(blur!=__atomic_load_n(&g_backendBlurLatched,__ATOMIC_ACQUIRE))CompositorNoteBlurChange(blur,why,tick);
         __atomic_store_n(&g_backendBlurLatched,blur,__ATOMIC_RELEASE);
         WmSetBackendBlur(blur);
+        CompositorLogGlassPath(blur,why);
     }
     const auto material=WmResolvedAppearance();
     const auto previousMaterial=__atomic_load_n(&g_materialFrame,__ATOMIC_ACQUIRE);

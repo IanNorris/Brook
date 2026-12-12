@@ -159,14 +159,27 @@ static void ConfigureResolverFile()
     // event. Change the size on every rewrite with one extra newline.
     static uint32_t lastLength=0;
     if(length==lastLength)text[length++]='\n';
+    // Normally the initrd seeds the file. An image without the seed (the
+    // generic Dell capsule template had none) must still get one: create it
+    // on the initrd rather than leave every glibc resolver on 127.0.0.1.
+    bool created=false;
     auto* file=brook::VfsOpen("/etc/resolv.conf",brook::VFS_O_WRITE|brook::VFS_O_TRUNC);
+    if(!file){
+        file=brook::VfsOpen("/etc/resolv.conf",brook::VFS_O_WRITE|brook::VFS_O_TRUNC|brook::VFS_O_CREATE);
+        created=file!=nullptr;
+    }
     uint64_t offset=0;
     const int written=file?brook::VfsWrite(file,text,length,&offset):-2;
     if(file)brook::VfsClose(file);
     if(written==static_cast<int>(length))lastLength=length;
-    if(written!=static_cast<int>(length))
-        brook::SerialPrintf("net: resolver file update failed (%d); rebuild initrd if missing\n",written);
-    else brook::SerialPrintf("net: retained resolver configuration ready (%u bytes)\n",length);
+    else g_resolverDns=0; // let the refresh worker retry
+    const uint32_t shown=address;
+    static unsigned failures=0;
+    if(written!=static_cast<int>(length)){
+        if(failures++<3)brook::KLog("net: resolver file update failed (%d) nameserver=%u.%u.%u.%u; retrying",written,
+                    shown>>24,(shown>>16)&255,(shown>>8)&255,shown&255);
+    } else brook::KLog("net: resolver configuration %s nameserver=%u.%u.%u.%u (%u bytes)",
+                     created?"created (initrd had no seed)":"ready",shown>>24,(shown>>16)&255,(shown>>8)&255,shown&255,length);
 }
 
 // DHCP may bind after the boot-time write (background DHCP on hardware):

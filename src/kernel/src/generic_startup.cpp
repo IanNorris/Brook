@@ -192,6 +192,23 @@ void GenericStartupAfterCheckedStore() {
         KLog("generic-startup: session D-Bus machine ID unavailable (%s)", reason);
     else
         KLog("generic-startup: installed machine ID ready for session D-Bus");
+    {
+        // Glass blur comes from the supervised Vulkan desktop renderer. The
+        // generic kernel omits its desktop-layer syscalls, and the installed
+        // image would start it from INIT.RC; say which half is missing.
+        VnodeStat supervisor{};
+        const bool installed = !VfsLstatPath(GenericInstalledSupervisorPath, &supervisor) &&
+                               !supervisor.isDir && !supervisor.isSymlink;
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)
+        constexpr unsigned support = 1;
+#else
+        constexpr unsigned support = 0;
+#endif
+        KLog("generic-startup: Glass renderer kernel_support=%u %s %s; %s", support,
+             GenericInstalledSupervisorPath, installed ? "present" : "absent",
+             support && installed ? "Glass depends on INIT.RC starting it"
+                                  : "Glass resolves to the Opaque stand-in (software composition)");
+    }
     const int result = ShellExecCheckedDesktop();
     KLog("generic-startup: checked desktop script completed status=%d", result);
     if (result < 0) BootLogoStatus(92, "Installed desktop startup failed");

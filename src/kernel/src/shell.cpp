@@ -862,12 +862,34 @@ static void WallpaperLoaderThread(void* /*arg*/)
 {
     using namespace brook;
     struct FinishAssets { ~FinishAssets(){CompositorBootAssetsPending(false);} } finish;
-    VnodeStat st;
-    if (VfsStatPath("/boot/WALLPAPER.RAW", &st) != 0 || st.size <= 8)
+    // A generic install keeps its full-resolution wallpaper in the checked
+    // store; the 8 MiB capsule INITRD only has room for a reduced copy.
+    static const char* const candidates[] = {
+#if defined(BROOK_GENERIC_INSTALL)
+        "/nix/boot/WALLPAPER.RAW",
+#endif
+        "/boot/WALLPAPER.RAW",
+    };
+    VnodeStat st{};
+    const char* path = nullptr;
+    for (const char* candidate : candidates)
     {
-        KLog("wallpaper: file not found or too small");
+        VnodeStat info{};
+        if (VfsLstatPath(candidate, &info) == 0 && !info.isDir && !info.isSymlink && info.size > 8 &&
+            info.size <= 8 + 3840ull * 2160 * 4)
+        {
+            st = info;
+            path = candidate;
+            break;
+        }
+    }
+    if (!path)
+    {
+        KLog("wallpaper: no usable WALLPAPER.RAW (%u location%s checked)",
+             unsigned(sizeof(candidates) / sizeof(candidates[0])), sizeof(candidates) > sizeof(candidates[0]) ? "s" : "");
         return;
     }
+    KLog("wallpaper: loading %s (%llu bytes)", path, st.size);
 
     auto* pixels = static_cast<uint32_t*>(kmalloc(st.size));
     if (!pixels)
@@ -876,7 +898,7 @@ static void WallpaperLoaderThread(void* /*arg*/)
         return;
     }
 
-    Vnode* vn = VfsOpen("/boot/WALLPAPER.RAW", 0);
+    Vnode* vn = VfsOpen(path, 0);
     if (!vn)
     {
         kfree(pixels);
