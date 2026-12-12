@@ -19,9 +19,12 @@ struct BootCredential {
     UINTN length = 0;
 };
 
-// A single, no-echo attempt, with a two-minute total timeout. On any failure
-// or cancellation no credential bytes remain in out.
+// A single attempt with a ten-minute total timeout. A recovery key echoes in
+// groups of four with hyphens added and a [n/56] count; a passphrase echoes
+// '*'. On any failure or cancellation no credential bytes remain in out.
 BootCredentialStatus ReadBootCredential(EFI_SYSTEM_TABLE* system, BootCredential& out);
 void BootVolumeMessage(EFI_SYSTEM_TABLE* system, const char16_t* text);
+// Wait for any key, at most `seconds`.
+void BootVolumeWaitKey(EFI_SYSTEM_TABLE* system, unsigned seconds);
 
 } // namespace brook::bootloader

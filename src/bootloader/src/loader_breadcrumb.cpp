@@ -10,8 +10,10 @@ namespace {
 EFI_HANDLE g_image = nullptr;
 EFI_BOOT_SERVICES* g_bs = nullptr;
 bool g_enabled = false;
+bool g_volumeWritable = false;   // until the loader exits boot services
 breadcrumb::State g_state;
 char g_halt[96];
+char g_volume[128];
 
 EFI_FILE_PROTOCOL* OpenRoot() {
     EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID, fsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
@@ -59,7 +61,7 @@ void Commit() {
 }  // namespace
 
 void BreadcrumbEntry(EFI_HANDLE image, EFI_BOOT_SERVICES* bs) {
-    g_image = image; g_bs = bs; g_enabled = image && bs;
+    g_image = image; g_bs = bs; g_enabled = g_volumeWritable = image && bs;
     if (!g_enabled) return;
     g_state = breadcrumb::State{};
     g_state.entries = ReadEntries() + 1;
@@ -82,6 +84,17 @@ void BreadcrumbKernel() {
     g_state.stage = "kernel";
     Commit();
     g_enabled = false;   // nothing after this point: ExitBootServices follows
+}
+void BreadcrumbVolume(const char16_t* outcome) {
+    if (!g_volumeWritable) return;
+    breadcrumb::Ascii(outcome, g_volume, sizeof(g_volume));
+    // Drop the trailing CR/LF the console text carries.
+    unsigned n = 0;
+    while (g_volume[n]) ++n;
+    while (n && g_volume[n - 1] == '?') g_volume[--n] = 0;
+    g_state.volume = g_volume;
+    g_state.stage = "volume";
+    Commit();
 }
 void BreadcrumbHalt(uint64_t status, const char16_t* message) {
     if (!g_enabled) return;

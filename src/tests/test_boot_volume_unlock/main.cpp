@@ -14,6 +14,8 @@
 
 using namespace brook::bootloader;
 
+namespace brook::bootloader { void BreadcrumbVolume(const char16_t*) {} }
+
 namespace {
 constexpr uint64_t Sectors = 100000, DataFirst = 4096, DataSectors = 4096;
 constexpr UINT16 Escape = SCAN_ESC;
@@ -89,6 +91,7 @@ struct Fixture {
         Type(u'R');
         for (const char* p = text; *p; ++p) Type(static_cast<char16_t>(*p));
         Type(u'\r');
+        if (typo) Type(u' ');   // dismiss the 60 s failure pause
     }
     void Cancel() { keys.push_back(EFI_INPUT_KEY{Escape, 0}); }
 
@@ -132,7 +135,7 @@ struct Fixture {
         return EFI_SUCCESS;
     }
     static EFI_STATUS EFIAPI SetTimer(EFI_EVENT event, EFI_TIMER_DELAY mode, UINT64 time) {
-        assert(event == TimerEvent && mode == TimerRelative && time == 1200000000ull);
+        assert(event == TimerEvent && mode == TimerRelative && (time == 6000000000ull || time == 600000000ull));
         return EFI_SUCCESS;
     }
     static EFI_STATUS EFIAPI WaitForEvent(UINTN count, EFI_EVENT* events, UINTN* out) {
@@ -247,7 +250,9 @@ int main()
         assert(result.status == BootVolumeStatus::Ready && result.humanAuthenticated);
         assert(result.reseal == brook::tpm2::ResealStep::NoLocalSlot);
         assert(f.printed.find(u"checksum mismatch") != std::u16string::npos);
-        assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.timers == 2);
+        assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.timers == 3);   // 2 prompts + 1 pause
+        assert(f.printed.find(u"Press any key to try again") != std::u16string::npos);
+        assert(f.printed.find(u"Recovery key: ") != std::u16string::npos);
         assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
         assert(volume.Identity().partition == 2 && volume.Identity().first == DataFirst);
         alignas(brook::BootVolumeKeyRecord) uint8_t page[brook::BootVolumeKeyPageBytes];

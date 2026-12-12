@@ -21,6 +21,7 @@ struct BootVolumeAttempt {
     bool humanAuthenticated = false;
     bool enrolled = false;
     tpm2::ResealStep reseal = tpm2::ResealStep::NoLocalSlot;
+    const char16_t* reason = nullptr;   // operator text (CRLF) when status != Ready
 };
 
 // Internal EFI result. Only the negotiated handoff producer may copy the

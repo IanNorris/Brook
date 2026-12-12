@@ -87,17 +87,31 @@ static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE*
         } else {
             ConsolePrintLine(u"Brook boot encryption: volume locked");
         }
+        // Say why, keep it in LOADER.TXT (volume=...), and give the operator
+        // time to read it unless they skipped the prompt themselves.
+        const char16_t* why = result.reason ? result.reason : u"Encrypted volume stays locked.\r\n";
+        BootVolumeMessage(system, u"Volume locked: ");
+        BootVolumeMessage(system, why);
+        BreadcrumbVolume(why);
+        if (result.status != BootVolumeStatus::Cancelled) {
+            BootVolumeMessage(system, u"Press any key to continue booting without the volume (60 s).\r\n");
+            BootVolumeWaitKey(system, 60);
+        }
         bs->FreePages(page, 1);
         return 0;
     }
 
     if (!result.humanAuthenticated) {
         ConsolePrintLine(u"Brook boot encryption: unlocked by TPM");
+        BreadcrumbVolume(u"unlocked by TPM");
     } else if (result.reseal == tpm2::ResealStep::Complete) {
         ConsolePrintLine(result.enrolled ? u"Brook boot encryption: unlocked by credential, TPM-only slot enrolled"
                                          : u"Brook boot encryption: unlocked by credential, TPM-only slot resealed");
+        BreadcrumbVolume(result.enrolled ? u"unlocked by credential, TPM-only slot enrolled"
+                                         : u"unlocked by credential, TPM-only slot resealed");
     } else {
         ConsolePrintLine(u"Brook boot encryption: unlocked by credential, no TPM-only slot written");
+        BreadcrumbVolume(u"unlocked by credential, no TPM-only slot written");
     }
     volume.Clear();
     return page;

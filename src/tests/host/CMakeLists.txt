@@ -1532,6 +1532,9 @@ target_compile_options(test_boot_volume_unlock PRIVATE "-iquote${BROOK_ROOT}/src
 target_compile_definitions(test_boot_volume_unlock PRIVATE BROOK_BOOT_ENCRYPTION_NO_ENROLL=1
     BROOK_BOOT_ENCRYPTION_VOLUME_V1="1100000000000000000000000000000022000000000000000000000000000000330000000000000000000000000000000200000000100000000000000010000000000000")
 target_link_libraries(test_boot_volume_unlock PRIVATE brook_crypt_host)
+add_host_test(test_recovery_key_input)
+target_compile_options(test_recovery_key_input PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/shared")
+target_link_libraries(test_recovery_key_input PRIVATE brook_crypt_host)
 add_host_test(test_brkvol)
 target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
 target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")

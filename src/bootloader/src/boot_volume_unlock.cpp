@@ -1,4 +1,5 @@
 #include "boot_volume_unlock.h"
+#include "loader_breadcrumb_efi.h"
 #include "boot_encryption_measurement.h"
 #include "boot_tcg2.h"
 #include "boot_volume_console.h"
@@ -202,8 +203,44 @@ bool TpmUnlock(tpm2::Client& client, const brkvol_header& header, uint8_t (&vmk)
     return unlocked && flushed;
 }
 
+// Precise, operator-facing reason for a refused credential (CRLF included).
+const char16_t* CredentialReason(bool recoveryKey, UINTN typed, int error)
+{
+    switch (error) {
+    case BRKVOL_E_CHECKSUM:
+        return u"Recovery key checksum mismatch: a typing error (no key slot was tried).\r\n";
+    case BRKVOL_E_FORMAT:
+        if (recoveryKey && typed != 56)
+            return u"Recovery key needs exactly 56 characters (0-9 A-Z without I L O U); fewer were typed.\r\n";
+        return recoveryKey ? u"Recovery key text is not a Brook recovery key (format or version).\r\n"
+                           : u"Volume header copies did not validate (format).\r\n";
+    case BRKVOL_E_NOMATCH:
+        return recoveryKey ? u"This volume has no recovery-key slot.\r\n"
+                           : u"This volume has no passphrase slot.\r\n";
+    case BRKVOL_E_AUTH:
+        return recoveryKey ? u"Recovery key is valid but does not open this volume (wrong key for this header).\r\n"
+                           : u"Passphrase does not open this volume.\r\n";
+    case BRKVOL_E_TAMPER:
+        return u"A key slot opened but the header MAC failed: the volume header is damaged.\r\n";
+    case BRKVOL_E_RESOURCE:
+        return u"Not enough loader memory for the passphrase check.\r\n";
+    case BRKVOL_E_UNSUPPORTED:
+        return u"Volume header uses an unsupported version or cipher.\r\n";
+    default:
+        return u"Encrypted volume credential refused (internal error).\r\n";
+    }
+}
+
+void Refused(EFI_SYSTEM_TABLE* system, const char16_t* reason, const char16_t* next)
+{
+    BootVolumeMessage(system, reason);
+    BreadcrumbVolume(reason);
+    BootVolumeMessage(system, next);
+    BootVolumeWaitKey(system, 60);
+}
+
 BootVolumeStatus Prompt(EFI_SYSTEM_TABLE* system, Disk& disk,
-                        uint8_t (&vmk)[32], tpm2::RecoveryUnlock& recovered)
+                        uint8_t (&vmk)[32], tpm2::RecoveryUnlock& recovered, const char16_t*& reason)
 {
     brkvol_factors memory{};
     memory.argon_alloc = ArgonAllocate;
@@ -213,22 +250,32 @@ BootVolumeStatus Prompt(EFI_SYSTEM_TABLE* system, Disk& disk,
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         BootCredential input;
         const auto status = ReadBootCredential(system, input);
-        if (status == BootCredentialStatus::Cancelled || status == BootCredentialStatus::Unavailable)
+        const char16_t* again = attempt < 2 ? u"Press any key to try again (60 s).\r\n"
+                                            : u"No tries left. Press any key to continue booting (60 s).\r\n";
+        if (status == BootCredentialStatus::Cancelled || status == BootCredentialStatus::Unavailable) {
+            reason = status == BootCredentialStatus::Unavailable ? u"No console input for the volume prompt.\r\n"
+                                                                 : u"Volume prompt skipped (Esc) or timed out.\r\n";
             return BootVolumeStatus::Cancelled;
+        }
         if (status == BootCredentialStatus::TooLong || status == BootCredentialStatus::InvalidCharacter) {
-            BootVolumeMessage(system, u"Credential contains an unsupported character or is too long.\r\n");
+            reason = u"Credential contains an unsupported character or is too long.\r\n";
+            Refused(system, reason, again);
             continue;
         }
-        if (!disk.Current()) return BootVolumeStatus::MediumChanged;
+        if (!disk.Current()) {
+            reason = u"The boot disk changed while the prompt was open.\r\n";
+            return BootVolumeStatus::MediumChanged;
+        }
+        const bool recoveryKey = input.kind == BootCredentialKind::RecoveryKey;
+        const UINTN typed = input.length;
         const auto kind = input.kind == BootCredentialKind::RecoveryKey
             ? tpm2::RecoveryCredential::RecoveryKey : tpm2::RecoveryCredential::Passphrase;
         recovered = tpm2::UnlockWithCredential(disk.scratch.copy[0], disk.scratch.copy[1], disk.scratch.header,
                                                kind, input.bytes, input.length, memory, vmk);
         input.Clear();
         if (recovered.error == BRKVOL_OK) return BootVolumeStatus::Ready;
-        BootVolumeMessage(system, recovered.error == BRKVOL_E_CHECKSUM
-            ? u"Recovery key checksum mismatch. Check for a typing error.\r\n"
-            : u"Encrypted volume credential refused.\r\n");
+        reason = CredentialReason(recoveryKey, typed, recovered.error);
+        Refused(system, reason, again);
     }
     return BootVolumeStatus::CredentialFailed;
 }
@@ -274,36 +321,50 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
     output.Clear();
     if (output.attempted) return {BootVolumeStatus::AlreadyAttempted};
     output.attempted = true;
+    BootVolumeAttempt refused{BootVolumeStatus::Unqualified};
+    const auto fail = [&](BootVolumeStatus status, const char16_t* why) {
+        refused.status = status;
+        refused.reason = why;
+        return refused;
+    };
     if (!authority.AllowsVolumeKeyHandoff() || !system || !system->BootServices)
-        return {BootVolumeStatus::Unqualified};
+        return fail(BootVolumeStatus::Unqualified, u"This boot pair is not authorized for a volume key.\r\n");
 
     auto* bs = system->BootServices;
     const auto trusted = ConfiguredIdentity();
     RecoveryFirmwareDisk found{};
     if (!bs->AllocatePages || !bs->FreePages || !RecoveryFindFirmwareDisk(image, bs, found) || !found.espPath.usb)
-        return {BootVolumeStatus::Unqualified};
+        return fail(BootVolumeStatus::Unqualified, u"Boot disk not found as a USB firmware disk.\r\n");
     EFI_PHYSICAL_ADDRESS address = 0;
     if (bs->AllocatePages(AllocateAnyPages, EfiLoaderData, ScratchAllocation::Pages, &address) != EFI_SUCCESS ||
-        !address) return {BootVolumeStatus::Unqualified};
+        !address) return fail(BootVolumeStatus::Unqualified, u"No loader memory for the volume header.\r\n");
     ScratchAllocation storage{bs, address};
     auto& scratch = *reinterpret_cast<Scratch*>(storage.address);
     Disk disk{found, trusted, scratch, {found.whole, scratch.bounce, GptArea}};
     int selected = -1;
-    if (!disk.Qualified() || !disk.ReadCopy(0, scratch.copy[0]) || !disk.ReadCopy(1, scratch.copy[1]) ||
-        brkvol_select(scratch.copy[0], scratch.copy[1], &scratch.header, &selected) != BRKVOL_OK ||
-        !brook_crypt_equal(scratch.header.uuid, trusted.uuid, sizeof(trusted.uuid)) ||
-        !brkvol_writable(&scratch.header) || (scratch.header.flags & BRKVOL_FLAG_REENCRYPT) ||
+    if (!disk.Qualified())
+        return fail(BootVolumeStatus::Unqualified,
+                    u"Disk GPT or partition does not match the loader's pinned descriptor.\r\n");
+    if (!disk.ReadCopy(0, scratch.copy[0]) || !disk.ReadCopy(1, scratch.copy[1]))
+        return fail(BootVolumeStatus::Unqualified, u"Could not read the volume header copies.\r\n");
+    if (brkvol_select(scratch.copy[0], scratch.copy[1], &scratch.header, &selected) != BRKVOL_OK)
+        return fail(BootVolumeStatus::Unqualified, u"No valid BRKVOL1 header on the pinned partition.\r\n");
+    if (!brook_crypt_equal(scratch.header.uuid, trusted.uuid, sizeof(trusted.uuid)))
+        return fail(BootVolumeStatus::Unqualified, u"Volume UUID differs from the loader's pinned descriptor.\r\n");
+    if (!brkvol_writable(&scratch.header) || (scratch.header.flags & BRKVOL_FLAG_REENCRYPT) ||
         !scratch.header.data_bytes || scratch.header.data_offset + scratch.header.data_bytes > trusted.sectors * 512)
-        return {BootVolumeStatus::Unqualified};
+        return fail(BootVolumeStatus::Unqualified, u"Volume header flags or geometry are not usable.\r\n");
 
     BootEncryptionMeasurement measurement;
-    if (!measurement.Measure(bs, authority)) return {BootVolumeStatus::MeasurementFailed};
+    if (!measurement.Measure(bs, authority))
+        return fail(BootVolumeStatus::MeasurementFailed, u"TPM measurement of the boot authority failed.\r\n");
     MeasuredTransport transport(measurement);
     auto* rng = GetRng(bs);
     WipedTpmClient session{{transport, Random, rng}};
     auto& client = session.client;
     uint8_t pcrs[3][tpm2::DigestBytes];
-    if (!client.PcrRead(tpm2::DefaultPcrMask, pcrs).Ok()) return {BootVolumeStatus::MeasurementFailed};
+    if (!client.PcrRead(tpm2::DefaultPcrMask, pcrs).Ok())
+        return fail(BootVolumeStatus::MeasurementFailed, u"TPM PCR read failed.\r\n");
 
     struct TemporaryVmk {
         uint8_t bytes[32]{};
@@ -314,8 +375,9 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
         if (!disk.Current()) result.status = BootVolumeStatus::MediumChanged;
     } else {
         tpm2::RecoveryUnlock recovered{};
-        const auto prompted = Prompt(system, disk, key.bytes, recovered);
-        if (prompted != BootVolumeStatus::Ready) return {prompted};
+        const char16_t* why = u"Encrypted volume credential refused.\r\n";
+        const auto prompted = Prompt(system, disk, key.bytes, recovered, why);
+        if (prompted != BootVolumeStatus::Ready) return fail(prompted, why);
         result.humanAuthenticated = true;
         if (!disk.Current()) {
             result.status = BootVolumeStatus::MediumChanged;
@@ -330,12 +392,15 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
                                                       Random, rng, writes, BootEnrollTpmOnly);
             result.reseal = resealed.step;
             result.enrolled = resealed.enrolled;
-            if (result.reseal != tpm2::ResealStep::Complete && result.reseal != tpm2::ResealStep::NoLocalSlot)
+            if (result.reseal != tpm2::ResealStep::Complete && result.reseal != tpm2::ResealStep::NoLocalSlot) {
                 result.status = BootVolumeStatus::ResealFailed;
+                result.reason = u"Unlocked, but writing the TPM-only slot failed.\r\n";
+            }
         }
     }
     if (!measurement.CapAfterUnlock() || !measurement.CanHandoff()) {
         result.status = BootVolumeStatus::CapFailed;
+        result.reason = u"TPM PCR cap after unlock could not be confirmed.\r\n";
         return result;
     }
     if (!disk.Stable() && result.status == BootVolumeStatus::Ready)
