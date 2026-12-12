@@ -38,6 +38,7 @@
 #include "memory/physical_memory.h"
 #include "hw_inventory.h"
 #include "platform/identity.h"
+#include "platform/quirks.h"
 #include "dell_audio_probe.h"
 #include "dell_i2c_probe.h"
 #include "intel_vtd_observe.h"
@@ -1608,6 +1609,24 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             if(pass==0)r.text("]");
         }
         r.text("}\n");r.send();kfree(text);return true;
+    }
+    if(!strcmp(command,"bridge hardware quirks")){
+        // Read-only quirk table state (/proc/brook_quirks as JSON). No write
+        // verb: overrides come only from the signed initrd or Settings.
+        Reply r;r.text("{\"quirks_api\":1,\"applied\":");r.text(platform::QuirksApplied()?"true":"false");
+        r.text(",\"quirks\":[");
+        for(uint32_t i=0;i<platform::QuirkCount;++i){
+            const auto& e=platform::QuirkTable[i];const auto& q=platform::QuirkStateOf(e.id);
+            if(i)r.text(",");
+            r.text("{\"name\":");r.quoted(e.name);r.text(",\"kind\":");r.quoted(platform::QuirkKindName(e.kind));
+            r.text(",\"matched\":");r.text(q.matched?"true":"false");
+            r.text(",\"active\":");r.text(q.active?"true":"false");
+            r.text(",\"matched_by\":");r.quoted(platform::MatchSourceName(q.matchedBy));
+            r.text(",\"override\":");r.quoted(platform::QuirkOverrideName(e.override));
+            r.text(",\"overridden_by\":");r.quoted(q.overrideIgnored?"ignored":platform::OverrideSourceName(q.overriddenBy));
+            r.text(",\"reason\":");r.quoted(e.reason);r.text(",\"evidence\":");r.quoted(e.evidence);r.text("}");
+        }
+        r.text("]}\n");r.send();return true;
     }
 #endif
     if(!strcmp(command,"bridge hardware caps")){

@@ -439,6 +439,7 @@ add_executable(kernel
     src/ahci_observe.cpp
     src/hw_inventory.cpp
     src/platform/identity.cpp
+    src/platform/quirks.cpp
     src/boot_status.cpp
     src/boot_stick.cpp
     src/boot_modules.cpp

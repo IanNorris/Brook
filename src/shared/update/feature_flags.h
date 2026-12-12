@@ -185,6 +185,10 @@ inline constexpr Flag kFlags[] = {
      Kind::Choice, "10", nullptr, "1|5|10|15|30", 0, ApplyKind::Live, LiveControl::NvidiaDisplayStandbyMinutes},
     {"nv-glass-occluded-throttle", "Slow frame callbacks for fully covered or minimized windows",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    // Settings override of a non-security platform quirk (platform/quirks.h):
+    // auto follows the hardware match, on/off force it.
+    {"quirk-lapic-timer-lost-deep-cstate", "Idle with HLT where the LAPIC timer stops in deep C-states",
+     Phase::Boot, Platform::Any, Kind::Choice, "auto", nullptr, "auto|on|off", 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

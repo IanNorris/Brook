@@ -1,4 +1,5 @@
 #include "platform/identity.h"
+#include "platform/quirks.h"
 #include "path_buffer.h"
 #include "process_user_namespace.h"
 #include "process_fs.h"
@@ -2363,6 +2364,13 @@ static Vnode* GenBrookPlatform() {
     return MakeProcVnode(buf, PlatformIdentityFormat(buf, capacity));
 }
 
+static Vnode* GenBrookQuirks() {
+    constexpr uint32_t capacity = 4096;
+    auto* buf = static_cast<char*>(kmalloc(capacity));
+    if (!buf) return nullptr;
+    return MakeProcVnode(buf, QuirksFormat(buf, capacity));
+}
+
 static ProcGlobalEntry g_globalEntries[] = {
     { "stat",    GenStat },
     { "meminfo", GenMeminfo },
@@ -2383,6 +2391,7 @@ static ProcGlobalEntry g_globalEntries[] = {
     { "ext2writeback", GenExt2writeback },
     { "filesystems", GenFilesystems },
     { "brook_platform", GenBrookPlatform },
+    { "brook_quirks", GenBrookQuirks },
 };
 static constexpr uint32_t NUM_GLOBAL = sizeof(g_globalEntries) / sizeof(g_globalEntries[0]);
 

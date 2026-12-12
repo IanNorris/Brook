@@ -1,4 +1,6 @@
 #include "platform/identity.h"
+#include "platform/quirks.h"
+#include "cpu_idle_policy.h"
 #include "flight_recorder_runtime.h"
 #include "session_lock.h"
 #include "syscall_drm.h"
@@ -1056,6 +1058,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // Read-only platform identity (DMI, ACPI OEM ids, CPU, PCI) for quirks and
     // vendor code; logged once and exposed as /proc/brook_platform.
     brook::PlatformIdentityCapture(bootProtocol);
+    // Runtime platform quirks (platform/quirks.h): match the identity, apply
+    // signed-initrd and Settings overrides, log each matched quirk.
+    brook::QuirksApply();
 #if defined(BROOK_GENERIC_DELL_MEDIA)
     // The frozen generic Dell loader (c0ce6cda) authenticates the signed pair
     // before it emits the install storage/volumes/access/policy records, but
@@ -1186,6 +1191,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     // Initialise kernel file logger now that the boot volume is available.
     brook::KLogInit();
+    brook::QuirksLogBoot();
     brook::KLog("PMM: %lu MB free of %lu MB total",
                  (unsigned long)(brook::PmmGetFreePageCount() * 4 / 1024),
                  (unsigned long)(brook::PmmGetTotalPageCount() * 4 / 1024));
@@ -1597,22 +1603,28 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #if defined(BROOK_REGISTER_TEST_HOOKS)
         brook::HardLockupQemuSelfTestStart();
 #endif
-#if defined(BROOK_GENERIC_DELL_MEDIA)
         {
-            // Idle C-states: HLT by default (see CpuIdleEnter); the marker
-            // /etc/cpu-idle-deep opts back into the MWAIT C1E/C3/C6 governor.
-            brook::Vnode* marker = brook::VfsOpen("/etc/cpu-idle-deep", brook::VFS_O_STREAM);
-            const bool deep = marker != nullptr;
-            if (marker) brook::VfsRelease(marker);
-            const bool governed = brook::CpuIdleApplyBootPolicy(deep);
-            if (deep)
-                brook::KLog("cpu-idle: /etc/cpu-idle-deep present: MWAIT governor %s (LAPIC tick loss "
-                            "in C3/C6 was measured on this Dell)", governed ? "active" : "unavailable");
-            else
-                brook::KLog("cpu-idle: HLT by default: LAPIC timer interrupts were lost in MWAIT C3/C6 "
-                            "(1.4 s stalls); add /etc/cpu-idle-deep for deep C-states");
+            // Idle C-states: platform quirk lapic-timer-lost-deep-cstate
+            // (cpu_idle_policy.h). Where it matched, HLT by default; an
+            // override (/etc/cpu-idle-deep, /etc/quirks, Settings) opts back
+            // into the MWAIT C1E/C3/C6 governor.
+            namespace pf = brook::platform;
+            const auto& quirk = pf::QuirkStateOf(pf::Quirk::LapicTimerLostDeepCState);
+            const auto decision = brook::CpuIdleBootPolicyFor(quirk.matched, quirk.active);
+            if (decision.explicitPolicy) {
+                const bool governed = brook::CpuIdleApplyBootPolicy(decision.governor);
+                if (decision.governor)
+                    brook::KLog("cpu-idle: quirk lapic-timer-lost-deep-cstate overridden off by %s: MWAIT governor %s "
+                                "(LAPIC tick loss in C3/C6 was measured on this machine)",
+                                pf::OverrideSourceName(quirk.overriddenBy), governed ? "active" : "unavailable");
+                else
+                    brook::KLog("cpu-idle: HLT by default (quirk lapic-timer-lost-deep-cstate, %s %s): LAPIC "
+                                "timer interrupts were lost in MWAIT C3/C6 (1.4 s stalls); add /etc/cpu-idle-deep "
+                                "for deep C-states", quirk.matched ? "matched by" : "forced on by",
+                                quirk.matched ? pf::MatchSourceName(quirk.matchedBy)
+                                              : pf::OverrideSourceName(quirk.overriddenBy));
+            }
         }
-#endif
 #if defined(BROOK_NV_DISPLAY)
         // RTX head-0 flip presentation (gated by /etc/nv-display). Not on a headless boot:
         // with no GOP nothing is lit and the display engine is left alone (no GSP autostart).

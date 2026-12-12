@@ -1597,6 +1597,12 @@ target_compile_options(test_smbios_dmi PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/sr
 add_host_test(test_platform_identity)
 target_compile_options(test_platform_identity PRIVATE -UNDEBUG -DBROOK_HOST_TEST
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+# Platform quirk table, overrides and the idle-state quirk (step 2).
+add_host_test(test_platform_quirks)
+target_compile_options(test_platform_quirks PRIVATE -UNDEBUG -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+add_host_test(test_cpu_idle_policy)
+target_compile_options(test_cpu_idle_policy PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_platform_power "${BROOK_ROOT}/src/kernel/src/platform_power.cpp")
 target_compile_options(test_platform_power PRIVATE -UNDEBUG -DBROOK_HOST_TEST -ffunction-sections -fdata-sections

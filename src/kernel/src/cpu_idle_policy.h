@@ -157,4 +157,32 @@ inline CpuIdleOutcome CpuIdleJudge(CpuIdleState chosen, uint32_t actualUs, bool 
     return CpuIdleOutcome::Hit;
 }
 
+// ---- boot default and the lapic-timer-lost-deep-cstate quirk --------------
+// Where the platform quirk is active (platform/quirks.h; the Dell XPS 13 9343:
+// CPU0's LAPIC timer interrupt is lost in MWAIT C3/C6 despite ARAT, 1.4 s
+// stalls), idle stays on HLT. Everywhere else the MWAIT governor is the boot
+// default (gen 396 A/B: -22% idle package power). An override that clears the
+// quirk (the /etc/cpu-idle-deep alias, "-lapic-timer-lost-deep-cstate" in
+// /etc/quirks, or Settings "off") restores the governor. Host-tested in
+// src/tests/test_cpu_idle_policy.
+
+// CPU 0's first idle entry starts the governor once the quirk table has been
+// evaluated and the quirk is not active. Before QuirksApply() it waits, so a
+// matching machine never runs a deep state first.
+constexpr bool CpuIdleFirstIdleStartsGovernor(bool quirksApplied, bool lapicQuirkActive) {
+    return quirksApplied && !lapicQuirkActive;
+}
+
+struct CpuIdleBootDecision {
+    bool explicitPolicy; // kernel boot applies CpuIdleApplyBootPolicy and logs it
+    bool governor;       // the governor is requested (else HLT)
+};
+
+// The explicit boot step runs when the quirk matched the hardware or was
+// forced on; otherwise CPU 0's first idle entry picks the governor.
+constexpr CpuIdleBootDecision CpuIdleBootPolicyFor(bool quirkMatched, bool quirkActive) {
+    if (!quirkMatched && !quirkActive) return {false, true};
+    return {true, !quirkActive};
+}
+
 } // namespace brook

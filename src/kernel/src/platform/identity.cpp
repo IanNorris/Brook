@@ -6,6 +6,7 @@
 #include "../acpi_tables.h"
 #include "../cpu.h"
 #include "../klog.h"
+#include "serial.h"
 #include "../memory/heap.h"
 #include "../memory/virtual_memory.h"
 #include "../pci.h"
@@ -77,7 +78,7 @@ void ReadDmi(const BootProtocol* boot, platform::PlatformIdentity& id) {
             id.dmiSource = platform::DmiSource::Loader;
             return;
         }
-        KLog("platform: loader SMBIOS entry at 0x%lx rejected", (unsigned long)g_handoffSmbios.entryPhysical);
+        SerialPrintf("platform: loader SMBIOS entry at 0x%lx rejected\n", (unsigned long)g_handoffSmbios.entryPhysical);
         id.dmi = {};
     }
     // Legacy scan: anchors on 16-byte boundaries in 0xF0000-0xFFFFF, 3.0 first.
@@ -227,9 +228,11 @@ void PlatformIdentityCapture(const BootProtocol* boot) {
     ReadCpu(id.cpu);
     ReadPci(id);
     __atomic_store_n(&id.captured, true, __ATOMIC_RELEASE);
+    // Before KLogInit() the file log drops lines: serial now, and
+    // QuirksLogBoot() repeats the summary into BROOK.LOG.
     char line[256];
     platform::FormatIdentitySummary(id, line, sizeof(line));
-    KLog("%s", line);
+    SerialPrintf("%s\n", line);
 }
 
 uint32_t PlatformIdentityFormat(char* out, uint32_t capacity) {
