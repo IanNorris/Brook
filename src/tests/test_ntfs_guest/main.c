@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -19,11 +20,22 @@
 #include <unistd.h>
 
 static int failures;
+static int logfd = -1;
+
+// Everything goes to /copy/ntfs-guest.log (read by the host with debugfs);
+// the serial console only gets non-per-file lines and the first failures,
+// because a burst of thousands of lines overruns the console.
+static void out(bool console, const char* format, ...)
+{
+    va_list args;
+    if (logfd >= 0) { va_start(args, format); vdprintf(logfd, format, args); va_end(args); }
+    if (console || logfd < 0) { va_start(args, format); vprintf(format, args); va_end(args); }
+}
 static unsigned long long files, bytes, refused;
 
 static void fail(const char* what, const char* path, int error)
 {
-    printf("NTFS_FAIL %s %s errno=%d\n", what, path ? path : "-", error);
+    out(failures < 20, "NTFS_FAIL %s %s errno=%d\n", what, path ? path : "-", error);
     ++failures;
 }
 
@@ -83,7 +95,7 @@ static void expect_erofs(const char* what, const char* path, int result)
 {
     if (result == 0) { fail(what, path, 0); return; }
     if (errno != EROFS) { fail(what, path, errno); return; }
-    printf("NTFS_RO_OK %s\n", what);
+    out(true, "NTFS_RO_OK %s\n", what);
 }
 
 static void mutation_checks(const char* root)
@@ -122,7 +134,7 @@ static void mutation_checks(const char* root)
     struct statfs fs;
     if (statfs(root, &fs) != 0) fail("statfs", root, errno);
     else {
-        printf("NTFS_STATFS %s type=%#lx bsize=%ld blocks=%llu free=%llu flags=%#lx\n", root, (unsigned long)fs.f_type,
+        out(true, "NTFS_STATFS %s type=%#lx bsize=%ld blocks=%llu free=%llu flags=%#lx\n", root, (unsigned long)fs.f_type,
                (long)fs.f_bsize, (unsigned long long)fs.f_blocks, (unsigned long long)fs.f_bfree, (unsigned long)fs.f_flags);
         if ((unsigned long)fs.f_type != 0x5346544eul || !(fs.f_flags & ST_RDONLY)) fail("statfs-type-or-rdonly", root, 0);
     }
@@ -150,12 +162,12 @@ static void copy_tree(const char* source, const char* target, const char* rel, b
         }
         int in = open(from, O_RDONLY);
         if (in < 0) {
-            if (errno == EOPNOTSUPP) { printf("NTFS_REFUSED %s errno=%d\n", name, errno); ++refused; }
+            if (errno == EOPNOTSUPP) { out(true, "NTFS_REFUSED %s errno=%d\n", name, errno); ++refused; }
             else fail("open-source", from, errno);
             continue;
         }
-        int out = target[0] ? open(to, O_CREAT | O_EXCL | O_WRONLY, 0644) : -1;
-        if (target[0] && out < 0) { fail("open-target", to, errno); close(in); continue; }
+        int target_fd = target[0] ? open(to, O_CREAT | O_EXCL | O_WRONLY, 0644) : -1;
+        if (target[0] && target_fd < 0) { fail("open-target", to, errno); close(in); continue; }
         static char buffer[1 << 20];
         Sha256 sha; ShaInit(&sha);
         unsigned long long size = 0;
@@ -165,21 +177,21 @@ static void copy_tree(const char* source, const char* target, const char* rel, b
             if (!n) break;
             ShaAdd(&sha, (uint8_t*)buffer, (size_t)n);
             size += (unsigned long long)n;
-            for (ssize_t done = 0; out >= 0 && done < n;) {
-                ssize_t w = write(out, buffer + done, (size_t)(n - done));
+            for (ssize_t done = 0; target_fd >= 0 && done < n;) {
+                ssize_t w = write(target_fd, buffer + done, (size_t)(n - done));
                 if (w <= 0) { fail("write-target", to, errno); break; }
                 done += w;
             }
         }
         close(in);
-        if (out >= 0) {
+        if (target_fd >= 0) {
             struct timespec times[2] = {st.st_atim, st.st_mtim};
-            if (futimens(out, times) != 0) fail("futimens", to, errno);
-            if (close(out) != 0) fail("close-target", to, errno);
+            if (futimens(target_fd, times) != 0) fail("futimens", to, errno);
+            if (close(target_fd) != 0) fail("close-target", to, errno);
         }
         if (size != (unsigned long long)st.st_size) fail("size-mismatch", from, 0);
         char hex[65]; ShaHex(&sha, hex);
-        if (hash) printf("NTFS_FILE %s %llu %lld.%09ld %s\n", hex, size, (long long)st.st_mtim.tv_sec,
+        if (hash) out(false, "NTFS_FILE %s %llu %lld.%09ld %s\n", hex, size, (long long)st.st_mtim.tv_sec,
                          st.st_mtim.tv_nsec, name);
         ++files; bytes += size;
     }
@@ -196,32 +208,34 @@ static bool find_ntfs_mount(const char* device, char* out, size_t capacity)
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    logfd = open("/copy/ntfs-guest.log", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    if (logfd < 0) printf("NTFS_LOG_OPEN_FAILED errno=%d\n", errno);
     char gpt[256], dirty[256];
-    printf("NTFS_GUEST_START\n");
+    out(true, "NTFS_GUEST_START\n");
     FILE* mounts = fopen("/proc/mounts", "r");
     if (mounts) {
         char line[512];
-        while (fgets(line, sizeof(line), mounts)) if (strstr(line, "ntfs")) printf("NTFS_PROC_MOUNTS %s", line);
+        while (fgets(line, sizeof(line), mounts)) if (strstr(line, "ntfs")) out(true, "NTFS_PROC_MOUNTS %s", line);
         fclose(mounts);
     }
     if (!find_ntfs_mount("virtio0p1", gpt, sizeof(gpt))) { fail("automount-gpt", gpt, errno); }
     if (!find_ntfs_mount("virtio2", dirty, sizeof(dirty))) { fail("automount-dirty", dirty, errno); }
     struct stat st;
     if (stat("/media/virtio3", &st) == 0) fail("bitlocker-mounted", "/media/virtio3", 0);
-    else printf("NTFS_BITLOCKER_NOT_MOUNTED errno=%d\n", errno);
+    else out(true, "NTFS_BITLOCKER_NOT_MOUNTED errno=%d\n", errno);
 
     mutation_checks(gpt);
 
     // Second, explicit mount of the same partition through mount(2).
-    const char* second = "/copy/second";
+    const char* second = "/tmp/ntfs-second";
     if (mkdir(second, 0755) != 0) fail("mkdir-second", second, errno);
     errno = 0;
     if (mount("/dev/virtio0p1", second, "ntfs", 0, NULL) == 0) fail("mount-rw-accepted", second, 0);
     else if (errno != EROFS) fail("mount-rw-errno", second, errno);
-    else printf("NTFS_RO_OK mount-rw\n");
+    else out(true, "NTFS_RO_OK mount-rw\n");
     if (mount("/dev/virtio0p1", second, "ntfs", MS_RDONLY, NULL) != 0) fail("mount-ro", second, errno);
     else {
-        printf("NTFS_MOUNT_SYSCALL_OK %s\n", second);
+        out(true, "NTFS_MOUNT_SYSCALL_OK %s\n", second);
         mutation_checks(second);
         copy_tree(second, "", "", false); // read everything through the second mount too
         if (umount2(second, MNT_DETACH) != 0) fail("umount", second, errno);
@@ -233,14 +247,16 @@ int main(void)
     errno = 0;
     int fd = open(efs, O_RDONLY);
     if (fd >= 0 || errno != EOPNOTSUPP) fail("efs-open", efs, errno);
-    else printf("NTFS_EFS_REFUSED errno=%d\n", errno);
+    else out(true, "NTFS_EFS_REFUSED errno=%d\n", errno);
     if (fd >= 0) close(fd);
 
     files = bytes = refused = 0;
     if (mkdir("/copy/tree", 0755) != 0) fail("mkdir-tree", "/copy/tree", errno);
     copy_tree(gpt, "/copy/tree", "", true);
     sync();
-    printf("NTFS_COPY_DONE files=%llu bytes=%llu refused=%llu\n", files, bytes, refused);
+    out(true, "NTFS_COPY_DONE files=%llu bytes=%llu refused=%llu\n", files, bytes, refused);
+    if (logfd >= 0) { fsync(logfd); close(logfd); logfd = -1; }
+    sync();
     printf(failures ? "NTFS_QEMU_FAIL failures=%d\n" : "NTFS_QEMU_PASS failures=%d\n", failures);
     return failures ? 1 : 0;
 }

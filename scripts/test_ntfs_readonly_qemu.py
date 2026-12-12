@@ -144,7 +144,14 @@ def main():
     lines = serial.read_text(errors="replace").splitlines() if serial.exists() else []
     after = {name: sha256(path) for name, path in guarded.items()}
     (output / "hashes-after.json").write_text(json.dumps(after, indent=1))
+    guest_log = output / "ntfs-guest.log"
+    subprocess.run(["debugfs", "-R", f"dump /ntfs-guest.log {guest_log}", str(ext2)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if guest_log.exists():
+        lines = guest_log.read_text(errors="replace").splitlines()
     problems = []
+    if not guest_log.exists():
+        problems.append("guest log missing from the ext2 disk")
     if result != "PASS":
         problems.append(f"guest result {result}; see {serial}")
     problems += [line for line in lines if line.startswith("NTFS_FAIL")]
@@ -155,8 +162,9 @@ def main():
     # Guest hashes of every file read through Brook against the ntfs-3g oracle.
     guest_files = {}
     for line in lines:
-        if line.startswith("NTFS_FILE "):
-            _, digest, size, mtime, path = line.split(" ", 4)
+        fields = line.split(" ", 4)
+        if line.startswith("NTFS_FILE ") and len(fields) == 5:
+            _, digest, size, mtime, path = fields
             guest_files[path] = (digest, int(size), mtime)
     refused = {line.split()[1] for line in lines if line.startswith("NTFS_REFUSED ")}
     expected_files = {p: e for p, e in manifest.items() if e["type"] == "file"}
@@ -195,7 +203,7 @@ def main():
         "hashes_before": before, "hashes_after": after,
         "files_expected": len(expected_files), "files_read_in_guest": len(guest_files),
         "files_copied_and_matched": compared, "directories": copied_dirs, "refused": sorted(refused),
-        "serial_highlights": [l for l in lines if l.startswith(("NTFS_", "ntfs:", "device:")) and not l.startswith("NTFS_FILE")
+        "serial_highlights": [l for l in (serial.read_text(errors="replace").splitlines() if serial.exists() else []) if l.startswith(("NTFS_", "ntfs:", "device:")) and not l.startswith("NTFS_FILE")
                               or "BitLocker" in l or "mounted read-only" in l][:80],
         "problems": problems[:50],
     }
