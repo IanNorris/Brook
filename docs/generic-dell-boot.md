@@ -345,6 +345,22 @@ duty. If the probe refuses, record its reason. Host verification establishes
 register and input behavior, and physical panel darkness and wake latency remain
 unverified until this check.
 
+### Glass renderer
+
+Kernels built with `-DBROOK_GENERIC_DELL_GLASS=ON` (requires
+`BROOK_GENERIC_DELL_MEDIA`) compile the Broadwell offscreen renderer's user
+surface: desktop-layer capture, renderer capabilities, GPU output buffers and
+the present handoff. Presents use the CPU copy into the GOP; the blitter and
+zero-copy scanout paths stay guarded-kernel only. The signed capsule carries
+`BOOT/VKSUP.ELF`, `BOOT/VKRENDER.ELF` and `ETC/BROOK-RENDER-BLUR`. The
+installed `/nix/boot/INIT.RC` is shared with kernels that lack these
+syscalls, so it is not changed. After it runs, the startup worker starts
+`/boot/VKSUP.ELF --async-partial /boot/VKRENDER.ELF` as a uid 1000 service
+when the Intel render path is enabled, both capsule binaries exist and
+`/nix/var/brook/no-glass` is absent. Only `/boot/VKRENDER.ELF` can capture
+desktop layers. The decision, the renderer's capabilities, handoff
+attach/detach and the compositor's `glass: path=` result all go to KLog.
+
 ### One-shot primary trial
 
 In the local `[slots]` section, `trial=B` (or `A`) names the slot other
