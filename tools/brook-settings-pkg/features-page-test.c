@@ -52,6 +52,16 @@ static BrookFeatureHighresStatus highres_state = {
 };
 static BrookFeatureHighresRequest highres_request;
 static uint64_t highres_admitted_epoch;
+/* FALSE: an older kernel without name ops (-EINVAL). TRUE: names resolve. */
+static gboolean named_kernel;
+static unsigned named_requests;
+
+static long fixture_lookup(const char *name)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(rows); ++i)
+        if (!strcmp(rows[i].name, name)) return rows[i].index;
+    return -ENOENT;
+}
 
 static long fixture(unsigned op, uint64_t index, void *data, size_t size)
 {
@@ -134,6 +144,23 @@ static long fixture(unsigned op, uint64_t index, void *data, size_t size)
         *history = (BrookFeatureHistory){.index = index == UINT64_MAX ? 4 : index, .count = 5,
             .text = "Gen 4 kept\nBy operator\nFrom off\nTo on"};
         return 0;
+    }
+    case BROOK_FEATURE_LOOKUP:
+        g_assert_cmpuint(index, ==, 0);
+        g_assert_cmpuint(size, ==, sizeof(BrookFeatureName));
+        if (!named_kernel) return -EINVAL;
+        return fixture_lookup(((BrookFeatureName *)data)->name);
+    case BROOK_FEATURE_REQUEST_NAMED: {
+        g_assert_true(named_kernel);
+        g_assert_cmpuint(size, ==, sizeof(BrookFeatureNamedEdit));
+        g_assert_cmpuint(index, <=, 1);
+        const BrookFeatureNamedEdit *named = data;
+        const long found = fixture_lookup(named->name);
+        if (found < 0) return found;
+        BrookFeatureEdit edit = {.revision = named->revision, .index = (uint32_t)found, .reset = named->reset};
+        memcpy(edit.value, named->value, sizeof(edit.value));
+        ++named_requests;
+        return fixture(index ? BROOK_FEATURE_GLASS_KEEP_REQUEST : BROOK_FEATURE_REQUEST, 0, &edit, sizeof(edit));
     }
     default: g_assert_not_reached();
     }
@@ -488,6 +515,22 @@ int main(int argc, char **argv)
     g_object_unref(owner);
     g_assert_cmpuint(cancellations, ==, 1);
     test_glass();
+
+    /* A kernel that resolves names: edits go by name, and the index the
+     * kernel uses comes from the name, not from this build's row order. */
+    named_kernel = TRUE;
+    page = features_page_new(fixture, FALSE);
+    owner = G_OBJECT(g_object_ref_sink(page->page));
+    features_reload(page);
+    g_assert_true(page->named);
+    const unsigned before = requests;
+    gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Apply")));
+    g_assert_cmpuint(named_requests, ==, 1);
+    g_assert_cmpuint(requests, ==, before + 1);
+    g_assert_cmpuint(request.index, ==, 0);
+    finish(page, 0);
+    g_object_unref(owner);
+    puts("FEATURES_PAGE_NAMED_PASS edits by flag name");
     puts("FEATURES_PAGE_PASS reboot and runtime edits, guarded Glass identity, supersession and reconciliation");
     return 0;
 }

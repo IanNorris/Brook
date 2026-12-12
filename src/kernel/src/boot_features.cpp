@@ -90,8 +90,10 @@ void KeepHealthyBoot(void*) {
         }
         const auto applied = BootFeaturesStatus().applied;
         if (!TrialReadyToKeep(requested, applied, health)) {
-            KPrintf("features: trial not kept; pending consumer admissions=0x%lx\n",
-                    static_cast<unsigned long>(requested & ~applied));
+            KPrintf("features: trial not kept; pending consumer admissions:");
+            for (BrookUpdateSize i = 0; i < features::kFlagCount; ++i)
+                if (requested.Test(i) && !applied.Test(i)) KPrintf(" %s", features::kFlags[i].name);
+            KPrintf("\n");
             return;
         }
         auto kept = g_attempt.trial;
@@ -314,7 +316,7 @@ void BootFeatureApplied(const char* name) {
     if (!g_effective.generation) return;
     const auto index = features::Lookup({name, features::Length(name)});
     if (index != features::kFlagCount && g_effective.saved[index].data)
-        __atomic_fetch_or(&g_applied, features::AdmissionMask{1} << index, __ATOMIC_RELEASE);
+        g_applied.AtomicSet(index);
 }
 
 void BootFeaturesStartKeepWorker() {
@@ -328,10 +330,10 @@ BootFeatureStatus BootFeaturesStatus() {
     SpinLockAcquire(&g_statusLock);
     auto status = g_status;
     SpinLockRelease(&g_statusLock);
-    status.applied = __atomic_load_n(&g_applied, __ATOMIC_ACQUIRE);
+    status.applied = g_applied.AtomicLoad();
     if (BootFeatureOverride("ext2-writeback-mib").data && Ext2BootWritebackAdmitted()) {
         const auto i = features::Lookup({"ext2-writeback-mib", sizeof("ext2-writeback-mib") - 1});
-        status.applied |= features::AdmissionMask{1} << i;
+        status.applied.Set(i);
     }
     return status;
 }
@@ -429,7 +431,7 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     }
     SpinLockRelease(&g_statusLock);
     const auto bootValue = status.selected.saved[index];
-    if (status.applied & (AdmissionMask{1} << index)) row.flags |= BROOK_FEATURE_ADMITTED;
+    if (status.applied.Test(index)) row.flags |= BROOK_FEATURE_ADMITTED;
     if (flag.application == ApplyKind::Live) {
         char current[NvRuntimeFeatureValueSize]{};
         if (supported && !NvGspRuntimeFeatureRead(index, current)) {
@@ -437,7 +439,7 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
             CopyText(row.applied, current);
         }
     } else if (bootValue.data && (row.flags & BROOK_FEATURE_ADMITTED) &&
-               !((status.unverifiedGlass | status.acknowledgedGlassOverlay) & (AdmissionMask{1} << index))) {
+               !(status.unverifiedGlass | status.acknowledgedGlassOverlay).Test(index)) {
         row.flags |= BROOK_FEATURE_APPLIED;
         CopyText(row.applied, bootValue);
     }
@@ -451,10 +453,9 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
 }
 
 void BootFeatureGlassAppliedUnverified(unsigned index, bool unverified) {
-    const auto mask = features::AdmissionMask{1} << index;
     SpinLockAcquire(&g_statusLock);
-    if (unverified) g_status.unverifiedGlass |= mask;
-    else g_status.unverifiedGlass &= ~mask;
+    if (unverified) g_status.unverifiedGlass.Set(index);
+    else g_status.unverifiedGlass.Clear(index);
     SpinLockRelease(&g_statusLock);
 }
 
@@ -467,7 +468,7 @@ void BootFeaturesPublishJournal(const features::Journal& journal, const features
         if (journal.trial.attempt == features::kRuntimeCommit) {
             g_status.runtimeOverlay = true;
             if (acknowledgedGlassIndex < features::kFlagCount)
-                g_status.acknowledgedGlassOverlay |= features::AdmissionMask{1} << acknowledgedGlassIndex;
+                g_status.acknowledgedGlassOverlay.Set(acknowledgedGlassIndex);
             for (unsigned i = 0; i < features::kFlagCount; ++i) {
                 const auto value = proposal->saved[i];
                 auto& stored = g_status.savedRuntime[i];

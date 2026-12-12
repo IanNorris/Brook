@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include "../../shared/update/feature_flag_history.h"
+#include "../../shared/update/feature_flag_mask.h"
 #include "../../shared/brook_feature_control.h"
 namespace brook {
 struct BootProtocol;
@@ -11,9 +12,9 @@ struct BootFeatureStatus {
     // next runtime commit. Boot Config pointers still refer to the handoff.
     bool runtimeOverlay = false;
     char savedRuntime[features::kFlagCount][8]{};
-    uint64_t applied = 0;
-    uint64_t acknowledgedGlassOverlay = 0;
-    uint64_t unverifiedGlass = 0;
+    features::AdmissionMask applied;
+    features::AdmissionMask acknowledgedGlassOverlay;
+    features::AdmissionMask unverifiedGlass;
     uint64_t proposalRequestedAt = 0;
     char proposalActor[features::kActorBytes]{};
     features::Origin proposalOrigin = features::Origin::Image;

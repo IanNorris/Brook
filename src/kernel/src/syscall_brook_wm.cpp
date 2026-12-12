@@ -100,6 +100,31 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
         return WmRequestFeatureEdit(proc->incarnation, request, op == BROOK_FEATURE_GLASS_KEEP_REQUEST ?
             FeatureEditKind::GlassKeep : FeatureEditKind::Ordinary);
     }
+    case BROOK_FEATURE_LOOKUP: {
+        if (index || size != sizeof(BrookFeatureName)) return -EINVAL;
+        BrookFeatureName request{};
+        if (!CopyFromUser(&request, address, size)) return -EFAULT;
+        request.name[sizeof(request.name) - 1] = 0;
+        const auto found = features::Lookup({request.name, features::Length(request.name)});
+        return found < features::kFlagCount ? int64_t(found) : -ENOENT;
+    }
+    case BROOK_FEATURE_REQUEST_NAMED: {
+        if (index > 1 || size != sizeof(BrookFeatureNamedEdit)) return -EINVAL;
+        BrookFeatureNamedEdit named{};
+        if (!CopyFromUser(&named, address, size)) return -EFAULT;
+        if (named.reserved) return -EINVAL;
+        named.name[sizeof(named.name) - 1] = 0;
+        const auto found = features::Lookup({named.name, features::Length(named.name)});
+        if (found >= features::kFlagCount) return -ENOENT;
+        BrookFeatureEdit request{};
+        request.revision = named.revision;
+        request.index = uint32_t(found);
+        request.reset = named.reset;
+        static_assert(sizeof(request.value) == sizeof(named.value));
+        memcpy(request.value, named.value, sizeof(request.value));
+        return WmRequestFeatureEdit(proc->incarnation, request, index ? FeatureEditKind::GlassKeep :
+            FeatureEditKind::Ordinary);
+    }
     case BROOK_FEATURE_GLASS_KEEP_STATUS: {
         // Compatibility with callers that only display the latest receipt.
         if (index || size != sizeof(BrookGlassFeatureReceipt)) return -EINVAL;

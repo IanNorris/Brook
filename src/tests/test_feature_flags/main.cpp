@@ -75,7 +75,7 @@ void Trial2cDefaults()
     assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot, Trial2cPreset::All, false), "2m"));
     assert(Matches(Trial2cBootValue(empty, "sched-wake-idle", Platform::Any, Phase::Boot, Trial2cPreset::All, false), "off"));
     assert(Matches(Trial2cBootValue(empty, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime, Trial2cPreset::All, false), "on"));
-    assert(RequestedAdmissions(empty) == 0);
+    assert(!RequestedAdmissions(empty));
 
     constexpr char throttle[] = "nv-glass-occluded-throttle";
     const auto& throttleFlag = kFlags[Index(throttle)];
@@ -308,8 +308,8 @@ void Defaults() {
         Config requested{};
         requested.saved[index] = {"on", 2};
         const auto needed = RequestedAdmissions(requested);
-        assert(needed == AdmissionMask(1) << index);
-        assert(!TrialReadyToKeep(needed, 0, {kKeepAfterMs, true, false}));
+        assert(needed == AdmissionMask::Only(index));
+        assert(!TrialReadyToKeep(needed, AdmissionMask{}, {kKeepAfterMs, true, false}));
         assert(TrialReadyToKeep(needed, needed, {kKeepAfterMs, true, false}));
     }
     const auto& uas = kFlags[Index("usb-uas")];
@@ -424,8 +424,8 @@ void TrialAdmission() {
     const auto encoded = Sign(20, "ext2-writeback-mib=0\next2-stream-io=off\n");
     Config config;
     assert(ParseRecord(View(encoded), esp, Check, signer, config) == Error::None);
-    const auto writeback = AdmissionMask{1} << Index("ext2-writeback-mib");
-    const auto streaming = AdmissionMask{1} << Index("ext2-stream-io");
+    const auto writeback = AdmissionMask::Only(Index("ext2-writeback-mib"));
+    const auto streaming = AdmissionMask::Only(Index("ext2-stream-io"));
     const auto both = RequestedAdmissions(config);
     assert(both == (writeback | streaming));
     assert(!TrialReadyToKeep(both, writeback, {120000, true, false}));
@@ -433,7 +433,7 @@ void TrialAdmission() {
     assert(!TrialReadyToKeep(both, both, {120000, false, false}));
     assert(!TrialReadyToKeep(both, both, {120000, true, true}));
     assert(TrialReadyToKeep(both, both, {120000, true, false}));
-    assert(TrialReadyToKeep(0, 0, {120000, true, false})); // reset
+    assert(TrialReadyToKeep(AdmissionMask{}, AdmissionMask{}, {120000, true, false})); // reset
 }
 
 void LocalAndRemoteLanes() {
@@ -975,8 +975,8 @@ static void LegacyAuxJournalMigration() {
     constexpr char unlock[] = "nv-aux-frame-unlock";
     constexpr char cache[] = "nv-glass-import-cache";
     constexpr char boot[] = "highres-deadline";
-    const auto auxMask = (AdmissionMask{1} << Index(unlock)) | (AdmissionMask{1} << Index(cache));
-    const auto bootMask = AdmissionMask{1} << Index(boot);
+    const auto auxMask = (AdmissionMask::Only(Index(unlock))) | (AdmissionMask::Only(Index(cache)));
+    const auto bootMask = AdmissionMask::Only(Index(boot));
     // BRKFEAT2 stores textual names and values, not their former apply kind.
     const auto kept = Sign(30, "nv-aux-frame-unlock=off\nnv-glass-import-cache=on\nhighres-deadline=off\n");
     const auto pending = Sign(31, "nv-aux-frame-unlock=on\nnv-glass-import-cache=off\nhighres-deadline=on\n");
@@ -1046,11 +1046,11 @@ static void SignedFeatureRouting() {
     proposal.saved[stats] = {}; // reset to the image value
     proposal.saved[hold] = {"busy", 4};
     changes = CompareFeatures(saved, proposal);
-    assert(!changes.boot && changes.runtime == ((AdmissionMask{1} << stats) | (AdmissionMask{1} << hold)));
+    assert(!changes.boot && changes.runtime == ((AdmissionMask::Only(stats)) | (AdmissionMask::Only(hold))));
 
     proposal.saved[bar] = {}; // removing an explicit empty list is a boot edit
     changes = CompareFeatures(saved, proposal);
-    assert(changes.boot == (AdmissionMask{1} << bar) && changes.runtime);
+    assert(changes.boot == (AdmissionMask::Only(bar)) && changes.runtime);
 }
 
 static void DurableRuntimeCommit() {
@@ -1106,7 +1106,28 @@ static void DurableRuntimeCommit() {
     assert(!PlanBoot(pending, secondRef, kRuntimeCommit, BootMode::Normal).provisional);
 }
 
+// The admission set has no 64-flag ceiling: a registry of 130 flags works.
+static void FlagSetBeyond64() {
+    using Big = FlagSet<130>;
+    static_assert(Big::Words == 3);
+    Big a = Big::Only(0) | Big::Only(64) | Big::Only(129);
+    assert(a.Test(0) && a.Test(64) && a.Test(129) && !a.Test(63) && !a.Test(128));
+    assert(a.Count() == 3 && a.First() == 0);
+    a.Set(130);  // out of range: ignored
+    assert(a.Count() == 3 && !a.Test(130));
+    a.Clear(0);
+    assert(a.First() == 64);
+    assert(a.Contains(Big::Only(129)) && !a.Contains(Big::Only(1)));
+    assert((a & Big::Only(64)) == Big::Only(64) && !(a & Big::Only(1)));
+    Big b;
+    b.AtomicSet(100);
+    assert(b.AtomicLoad() == Big::Only(100) && b);
+    assert(!Big{} && Big{}.First() == 130);
+    static_assert(AdmissionMask::Words == (kFlagCount + 63) / 64);
+}
+
 int main() {
+    FlagSetBeyond64();
     uint8_t seed[32]{};
     seed[0] = 7;
     crypto_ed25519_key_pair(secret, signer, seed);

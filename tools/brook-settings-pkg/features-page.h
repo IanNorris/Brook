@@ -19,6 +19,9 @@ typedef struct {
     unsigned poll, highres_poll, highres_index;
     int64_t error;
     gboolean submitted, highres_confirmation, highres_tracking, highres_editable;
+    /* The kernel resolves flag names (BROOK_FEATURE_LOOKUP). Edits are then
+     * sent by name; an older kernel keeps the index requests. */
+    gboolean named;
     FeatureCall call;
 } FeaturesPage;
 
@@ -299,8 +302,16 @@ static void feature_submit(GtkButton *button, gpointer data)
             g_strlcpy(request.value, value, sizeof(request.value));
         }
     }
-    long token = page->call(glass ? BROOK_FEATURE_GLASS_KEEP_REQUEST : BROOK_FEATURE_REQUEST,
-                            0, &request, sizeof(request));
+    long token;
+    if (page->named) {
+        BrookFeatureNamedEdit named = {.revision = request.revision, .reset = request.reset};
+        g_strlcpy(named.name, state->name, sizeof(named.name));
+        memcpy(named.value, request.value, sizeof(named.value));
+        token = page->call(BROOK_FEATURE_REQUEST_NAMED, glass ? 1 : 0, &named, sizeof(named));
+    } else {
+        token = page->call(glass ? BROOK_FEATURE_GLASS_KEEP_REQUEST : BROOK_FEATURE_REQUEST,
+                           0, &request, sizeof(request));
+    }
     if (token <= 0) {
         page->error = token;
         page->submitted = FALSE;
@@ -461,7 +472,9 @@ static void features_reload(FeaturesPage *page)
     BrookFeatureStatus status = {0};
     long result = page->call(BROOK_FEATURE_STATUS, 0, &status, sizeof(status));
     gtk_widget_set_sensitive(page->history, result == 0 && status.has_history);
-    if (result || status.count > 64) {
+    /* No fixed flag ceiling: rows carry their names. The bound only stops a
+     * corrupt count from looping. */
+    if (result || status.count > 4096) {
         gtk_label_set_text(GTK_LABEL(page->status), "Feature controls need a matching Brook kernel.");
         return;
     }
@@ -493,6 +506,11 @@ static void features_reload(FeaturesPage *page)
             gtk_label_set_text(GTK_LABEL(page->activity), "Feature list changed. Refresh to see the latest values.");
             gtk_widget_set_sensitive(page->rows, FALSE);
             return;
+        }
+        if (index == 0) {
+            BrookFeatureName name = {{0}};
+            g_strlcpy(name.name, row.name, sizeof(name.name));
+            page->named = page->call(BROOK_FEATURE_LOOKUP, 0, &name, sizeof(name)) == (long)row.index;
         }
         if (row.flags & BROOK_FEATURE_SUPPORTED) feature_add_row(page, &row);
     }

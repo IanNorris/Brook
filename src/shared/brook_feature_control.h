@@ -13,6 +13,13 @@ enum {
     BROOK_FEATURE_GLASS_KEEP_RECONCILE,
     BROOK_FEATURE_HIGHRES_STATUS = 16, BROOK_FEATURE_HIGHRES_REQUEST,
     BROOK_FEATURE_HIGHRES_RESULT,
+    /* Name addressing (12 Dec). Row indices are this kernel's registry
+     * positions and differ between builds; names do not. LOOKUP takes index 0
+     * and a BrookFeatureName and returns the row index (-ENOENT when this
+     * kernel has no such flag). REQUEST_NAMED takes index 0 (ordinary) or 1
+     * (Glass keep) and a BrookFeatureNamedEdit; it returns the confirmation
+     * token like REQUEST. A kernel without these returns -EINVAL. */
+    BROOK_FEATURE_LOOKUP = 19, BROOK_FEATURE_REQUEST_NAMED,
 };
 enum { BROOK_FEATURE_BOOT, BROOK_FEATURE_RUNTIME };
 enum { BROOK_FEATURE_REBOOT, BROOK_FEATURE_LIVE, BROOK_FEATURE_RESTART, BROOK_FEATURE_UNAVAILABLE };
@@ -45,6 +52,17 @@ typedef struct {
     uint32_t index, reset;
     char value[BROOK_FEATURE_VALUE];
 } BrookFeatureEdit;
+
+typedef struct {
+    char name[BROOK_FEATURE_NAME];
+} BrookFeatureName;
+
+typedef struct {
+    uint64_t revision;
+    uint32_t reset, reserved;
+    char name[BROOK_FEATURE_NAME];
+    char value[BROOK_FEATURE_VALUE];
+} BrookFeatureNamedEdit;
 
 enum {
     BROOK_GLASS_KEEP_IDLE, BROOK_GLASS_KEEP_PENDING, BROOK_GLASS_KEEP_KEPT,

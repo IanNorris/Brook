@@ -264,7 +264,7 @@ void FeatureStatusReply() {
             for (BrookUpdateSize j = 0; j < value.size; ++j) r.append(value.data[j]);
             r.append('"');
         } else r.text("null");
-        r.text(",\"admitted\":"); r.text(status.applied & (uint64_t{1} << i) ? "true" : "false");
+        r.text(",\"admitted\":"); r.text(status.applied.Test(i) ? "true" : "false");
         if (flag.phase == Phase::Runtime || BootFeatureGlassControl(i)) {
             const auto saved = BootFeatureSaved(status, i);
             r.text(",\"saved_override\":");

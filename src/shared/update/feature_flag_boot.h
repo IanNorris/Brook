@@ -1,6 +1,7 @@
 #pragma once
 #include "../boot_protocol/boot_feature_files.h"
 #include "feature_flag_trial.h"
+#include "feature_flag_mask.h"
 
 namespace brook::features {
 static_assert(BootFeatureRecordMax == kRecordMax);
@@ -12,12 +13,9 @@ Record View(const BootFeatureFile<Capacity>& file) {
     return file.size <= Capacity ? Record{file.bytes, file.size} : Record{};
 }
 
-static_assert(kFlagCount <= 64);
-using AdmissionMask = uint64_t;
-
 struct FeatureChanges {
-    AdmissionMask boot = 0;
-    AdmissionMask runtime = 0;
+    AdmissionMask boot;
+    AdmissionMask runtime;
 };
 
 inline FeatureChanges CompareFeatures(const Config& before, const Config& after) {
@@ -26,20 +24,20 @@ inline FeatureChanges CompareFeatures(const Config& before, const Config& after)
         const auto old = before.saved[i], proposed = after.saved[i];
         if (bool(old.data) == bool(proposed.data) && Matches(old, proposed)) continue;
         auto& mask = kFlags[i].phase == Phase::Runtime ? changed.runtime : changed.boot;
-        mask |= AdmissionMask{1} << i;
+        mask.Set(i);
     }
     return changed;
 }
 
 inline AdmissionMask RequestedAdmissions(const Config& config) {
-    AdmissionMask mask = 0;
+    AdmissionMask mask;
     for (BrookUpdateSize i = 0; i < kFlagCount; ++i)
-        if (config.saved[i].data) mask |= AdmissionMask{1} << i;
+        if (config.saved[i].data) mask.Set(i);
     return mask;
 }
 
 inline bool TrialReadyToKeep(AdmissionMask requested, AdmissionMask applied, BootHealth health) {
-    return (applied & requested) == requested && health.uptimeMs >= kKeepAfterMs &&
+    return applied.Contains(requested) && health.uptimeMs >= kKeepAfterMs &&
         health.desktopReady && !health.failed;
 }
 

@@ -1414,16 +1414,14 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
         for (unsigned i = 0; i < kFlagCount; ++i) saved.saved[i] = BootFeatureSaved(status, i);
         const auto changed = CompareFeatures(saved, proposal);
         if(glassId){
-            if(changed.runtime || !changed.boot || (changed.boot&(changed.boot-1)))return -22;
-            for(unsigned i=0;i<kFlagCount;++i)if(changed.boot==(AdmissionMask{1}<<i))
-                return PrepareGlassKeepLocked(proposal,status,i,*glassId);
-            return -22;
+            if(changed.runtime || changed.boot.Count()!=1)return -22;
+            return PrepareGlassKeepLocked(proposal,status,unsigned(changed.boot.First()),*glassId);
         }
         NvRuntimeFeatureEdit edits[kFlagCount]{};
         unsigned count = 0;
         if (status.localChanges && !changed.boot) {
             for (unsigned i = 0; i < kFlagCount; ++i) {
-                if (!(changed.runtime & (AdmissionMask{1} << i))) continue;
+                if (!changed.runtime.Test(i)) continue;
                 const auto value = proposal.saved[i];
                 edits[count++] = {i, value.data, unsigned(value.size), nullptr};
             }
