@@ -1590,6 +1590,14 @@ target_compile_options(test_tpm_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
+# Platform identity (PLAN quirks-12dec step 1): SMBIOS/DMI parsing, named
+# platform predicates and the boot-protocol SMBIOS handoff.
+add_host_test(test_smbios_dmi)
+target_compile_options(test_smbios_dmi PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_platform_identity)
+target_compile_options(test_platform_identity PRIVATE -UNDEBUG -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+
 add_host_test(test_platform_power "${BROOK_ROOT}/src/kernel/src/platform_power.cpp")
 target_compile_options(test_platform_power PRIVATE -UNDEBUG -DBROOK_HOST_TEST -ffunction-sections -fdata-sections
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")

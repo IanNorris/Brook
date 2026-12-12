@@ -116,7 +116,7 @@ constexpr uint32_t BootTimingCatalog = 1u << 10; // bootCatalog follows featureF
 // handoffs (BootTimingBootStick set, see BootFeatureSafeRequested), and
 // BootTimingInstallPolicy only on generic install handoffs, which never set
 // BootTimingBootStick. The encrypted-volume key handoff that main reserved
-// bit 11 for must take a free bit (17 or later) instead.
+// bit 11 for takes bit 17 instead (BootTimingVolumeKeyReserved, Ian 12 Dec).
 constexpr uint32_t BootTimingFeatureSafe = 1u << 12; // F8 even on slots without journal files (boot stick only)
 constexpr uint32_t BootTimingInstallVolumes = 1u << 11; // installVolumes follows bootCatalog
 constexpr uint32_t BootTimingInstallPolicy = 1u << 12; // installPolicy follows installVolumes (generic only)
@@ -124,6 +124,9 @@ constexpr uint32_t BootTimingInstallAccess = 1u << 13; // installAccess follows 
 constexpr uint32_t BootTimingInstallStorage = 1u << 14; // installStorage follows installAccess
 constexpr uint32_t BootTimingInstallRecoveryLog = 1u << 15; // follows installStorage
 constexpr uint32_t BootTimingVerifiedKernel = 1u << 16; // follows installRecoveryLog
+// Bit 17 is reserved for the encrypted-volume key handoff; nothing emits it yet.
+constexpr uint32_t BootTimingVolumeKeyReserved = 1u << 17;
+constexpr uint32_t BootTimingSmbios = 1u << 18; // smbios (after verifiedKernel) names the SMBIOS entry point
 
 struct BootTiming
 {
@@ -182,6 +185,17 @@ inline bool BootVerifiedKernelValid(const BootVerifiedKernel& kernel)
     for (const auto byte : kernel.sha256) nonzero |= byte;
     return nonzero != 0;
 }
+
+// Physical address of the SMBIOS entry point the loader found in the UEFI
+// configuration table: major 3 for the 64-bit "_SM3_" entry, 2 for "_SM_".
+// The kernel validates anchors and checksums itself (platform identity).
+struct BootSmbios
+{
+    uint64_t entryPhysical;
+    uint32_t major;
+    uint32_t reserved;
+};
+static_assert(sizeof(BootSmbios) == 16, "SMBIOS handoff layout changed");
 
 struct BootProtocol
 {
@@ -244,6 +258,9 @@ struct BootProtocol
     BootInstallRecoveryLog installRecoveryLog;
     // Read only when timing.flags advertises BootTimingVerifiedKernel.
     alignas(8) BootVerifiedKernel verifiedKernel;
+    // Read only when timing.flags advertises BootTimingSmbios (loaders built
+    // from main since 12 Dec; the frozen generic Dell loader never sets it).
+    BootSmbios smbios;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -260,6 +277,11 @@ inline bool BootHasVerifiedKernel(const BootProtocol* p)
     constexpr uint32_t flags = BootTimingValid | BootTimingVerifiedKernel;
     return BootHasTiming(p) && p->magic == BootProtocolMagic &&
            (p->timing.flags & flags) == flags && BootVerifiedKernelValid(p->verifiedKernel);
+}
+inline bool BootHasSmbios(const BootProtocol* p)
+{
+    return BootHasTiming(p) && (p->timing.flags & BootTimingSmbios) && p->smbios.entryPhysical &&
+           (p->smbios.major == 2 || p->smbios.major == 3) && !p->smbios.reserved;
 }
 inline bool BootIsHeadless(const BootProtocol* p)
 {

@@ -123,6 +123,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     {
         Halt(EFI_NOT_FOUND, u"ACPI 2.0 not found");
     }
+    // SMBIOS is optional (DMI identity for the kernel's platform quirks).
+    brook::BootSmbios smbios{};
+    const bool haveSmbios = SmbiosInit(systemTable, smbios);
     splash(2);
     ConsolePrintLine(u"Brook UEFI: ACPI located; reading kernel");
 #if BROOK_UPDATE_KERNEL_MAX > BROOK_UPDATE_LEGACY_KERNEL_MAX
@@ -445,6 +448,10 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         bootProtocol.bootCatalog = selectedCatalog;
     }
 #endif
+    if (haveSmbios) {
+        timing.flags |= brook::BootTimingSmbios;
+        bootProtocol.smbios = smbios;
+    }
     timing.kernelJumpTsc = ReadTsc();
     bootProtocol.timing = timing;
     bootProtocol.extensions = brook::BootExtensionTimingMagic;

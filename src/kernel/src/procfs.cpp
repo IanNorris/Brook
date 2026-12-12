@@ -1,3 +1,4 @@
+#include "platform/identity.h"
 #include "path_buffer.h"
 #include "process_user_namespace.h"
 #include "process_fs.h"
@@ -2355,6 +2356,13 @@ static Vnode* GenBrookBootPartitions()
     return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
 }
 
+static Vnode* GenBrookPlatform() {
+    constexpr uint32_t capacity = 8192;
+    auto* buf = static_cast<char*>(kmalloc(capacity));
+    if (!buf) return nullptr;
+    return MakeProcVnode(buf, PlatformIdentityFormat(buf, capacity));
+}
+
 static ProcGlobalEntry g_globalEntries[] = {
     { "stat",    GenStat },
     { "meminfo", GenMeminfo },
@@ -2374,6 +2382,7 @@ static ProcGlobalEntry g_globalEntries[] = {
     { "ext2probe", GenExt2probe },
     { "ext2writeback", GenExt2writeback },
     { "filesystems", GenFilesystems },
+    { "brook_platform", GenBrookPlatform },
 };
 static constexpr uint32_t NUM_GLOBAL = sizeof(g_globalEntries) / sizeof(g_globalEntries[0]);
 

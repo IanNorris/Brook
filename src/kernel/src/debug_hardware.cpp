@@ -37,6 +37,7 @@
 #include "boot_resource_map.h"
 #include "memory/physical_memory.h"
 #include "hw_inventory.h"
+#include "platform/identity.h"
 #include "dell_audio_probe.h"
 #include "dell_i2c_probe.h"
 #include "intel_vtd_observe.h"
@@ -1578,6 +1579,35 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         if (DebugChannelReplyAuthenticated()) FeatureStatusReply();
         else DebugChannelSend("{\"feature_error\":\"Authentication required\"}\n");
         return true;
+    }
+#endif
+#if !defined(BROOK_HOST_TEST)
+    if(!strcmp(command,"bridge hardware platform")){
+        // Read-only platform identity (/proc/brook_platform as JSON): each
+        // key=value line becomes a string field; repeated pci lines an array.
+        constexpr uint32_t capacity=8192;
+        auto* text=static_cast<char*>(kmalloc(capacity));
+        if(!text){DebugChannelSend("{\"platform_error\":\"Out of memory\"}\n");return true;}
+        const uint32_t n=PlatformIdentityFormat(text,capacity);
+        char summary[256];platform::FormatIdentitySummary(platform::Identity(),summary,sizeof(summary));
+        Reply r;r.text("{\"platform_api\":1,\"summary\":");r.quoted(summary);r.text(",\"pci\":[");
+        bool firstPci=true;
+        for(uint32_t pass=0;pass<2;++pass){
+            for(uint32_t at=0;at<n;){
+                uint32_t end=at;while(end<n && text[end]!='\n')++end;
+                uint32_t eq=at;while(eq<end && text[eq]!='=')++eq;
+                if(eq<end){
+                    text[eq]=0;const char saved=text[end];text[end]=0;
+                    const bool pci=!strcmp(text+at,"pci");
+                    if(pass==0 && pci){if(!firstPci)r.text(",");firstPci=false;r.quoted(text+eq+1);}
+                    else if(pass==1 && !pci){r.text(",");r.quoted(text+at);r.text(":");r.quoted(text+eq+1);}
+                    text[eq]='=';text[end]=saved;
+                }
+                at=end+1;
+            }
+            if(pass==0)r.text("]");
+        }
+        r.text("}\n");r.send();kfree(text);return true;
     }
 #endif
     if(!strcmp(command,"bridge hardware caps")){

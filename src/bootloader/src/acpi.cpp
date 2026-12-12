@@ -1,5 +1,6 @@
 #include "acpi.h"
 #include "Guid/Acpi.h"
+#include "Guid/SmBios.h"
 
 namespace brook
 {
@@ -39,6 +40,27 @@ bool AcpiInit(EFI_SYSTEM_TABLE* systemTable, brook::AcpiInfo& outAcpi)
         }
     }
 
+    return false;
+}
+
+bool SmbiosInit(EFI_SYSTEM_TABLE* systemTable, brook::BootSmbios& outSmbios)
+{
+    EFI_GUID smbios3Guid = SMBIOS3_TABLE_GUID;
+    EFI_GUID smbiosGuid = SMBIOS_TABLE_GUID;
+    outSmbios = {};
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (UINTN i = 0; i < systemTable->NumberOfTableEntries; i++)
+        {
+            EFI_CONFIGURATION_TABLE& entry = systemTable->ConfigurationTable[i];
+            if (CompareGuid(entry.VendorGuid, pass == 0 ? smbios3Guid : smbiosGuid) && entry.VendorTable)
+            {
+                outSmbios.entryPhysical = (UINT64)entry.VendorTable;
+                outSmbios.major = pass == 0 ? 3 : 2;
+                return true;
+            }
+        }
+    }
     return false;
 }
 

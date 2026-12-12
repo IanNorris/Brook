@@ -1,3 +1,4 @@
+#include "platform/identity.h"
 #include "flight_recorder_runtime.h"
 #include "session_lock.h"
 #include "syscall_drm.h"
@@ -507,6 +508,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     static_cast<unsigned long>(brook::BootProtocolMagic));
     }
     brook::BootTimingCaptureHandoff(bootProtocol);
+    brook::PlatformIdentityCaptureHandoff(bootProtocol);
     brook::BootFeaturesCapture(bootProtocol);
 
     GdtInit();
@@ -1051,6 +1053,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::DrmDiscoveryInitialize();
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
+    // Read-only platform identity (DMI, ACPI OEM ids, CPU, PCI) for quirks and
+    // vendor code; logged once and exposed as /proc/brook_platform.
+    brook::PlatformIdentityCapture(bootProtocol);
 #if defined(BROOK_GENERIC_DELL_MEDIA)
     // The frozen generic Dell loader (c0ce6cda) authenticates the signed pair
     // before it emits the install storage/volumes/access/policy records, but
