@@ -20,13 +20,20 @@ static BrookWmDragSample test_drag_sample;
 static uint32_t test_press_token,test_drag_origin;
 static unsigned test_drag_ends;
 static int test_drag_held;
+static long test_drag_cursor=-1;
+static unsigned test_drag_cursor_reports;
 static long test_syscall(long number,...) {
     va_list args;
     va_start(args,number);
     long result=0;
     if (number==BROOK_SYS_WM_POINTER_CAPTURE) {
         long wm=va_arg(args,long), op=va_arg(args,long), token=va_arg(args,long);
-        if (op==BROOK_WM_DRAG_BEGIN || op==BROOK_WM_DRAG_SAMPLE || op==BROOK_WM_DRAG_END) {
+        if (op==BROOK_WM_DRAG_FEEDBACK) {
+            long bits=va_arg(args,long);
+            if (wm!=test_drag_origin || token!=test_press_token || !test_drag_held ||
+                bits>BROOK_WM_DRAG_CURSOR_MASK) result=-1;
+            else { test_drag_cursor=bits;++test_drag_cursor_reports; }
+        } else if (op==BROOK_WM_DRAG_BEGIN || op==BROOK_WM_DRAG_SAMPLE || op==BROOK_WM_DRAG_END) {
             if (wm!=test_drag_origin || !token || token!=test_press_token) result=-1;
             else if (op==BROOK_WM_DRAG_BEGIN) {
                 if (test_drag_held) result=-1;
@@ -249,6 +256,8 @@ static void test_wayland_inbound(struct peer *a,struct peer *b,struct peer **bot
     wl_data_offer_set_actions(b->drag_offer,copy,copy);
     pump(both,2);
     do packet=read_drag_packet(proxy[1],XDND_IN_ACCEPT,&fd);while (!packet.accepted);
+    /* An X file drag over an accepting native target: the copy hand. */
+    assert(test_drag_cursor==(BROOK_WM_DRAG_CURSOR_KNOWN|BROOK_WM_DRAG_CURSOR_FILE|BROOK_WM_DRAG_CURSOR_COPY));
     const unsigned drops=b->drag_drops;
     assert(xdnd_send(proxy[1],XDND_IN_DROP,46,owner,0,0,0,0,-1));pump(both,2);
     assert(b->drag_drops==drops && !x_test_releases);
@@ -460,6 +469,8 @@ int main(void) {
             continue;
         }
         assert(dnd_active() && test_drag_held && a.drag_offer);
+        /* Over its own source, which has not accepted: a file hand, no drop. */
+        assert(test_drag_cursor==(BROOK_WM_DRAG_CURSOR_KNOWN|BROOK_WM_DRAG_CURSOR_FILE));
         test_drag_sample.target=2;
         test_drag_sample.target_incarnation=arm==5?2002:1002;
         ++test_drag_sample.revision;
@@ -472,6 +483,11 @@ int main(void) {
             wl_data_offer_set_actions(b.drag_offer,action,action);
             pump(both,2);
             if (arm==1) assert(b.drag_action==copy);
+            /* Copy accepted (arm 1); a refused MIME (3) or an unsupported move (4) stays no-drop. */
+            const long accepted=BROOK_WM_DRAG_CURSOR_KNOWN|BROOK_WM_DRAG_CURSOR_FILE|BROOK_WM_DRAG_CURSOR_COPY;
+            if (arm==1) assert(test_drag_cursor==accepted);
+            if (arm==3 || arm==4)
+                assert(test_drag_cursor==(BROOK_WM_DRAG_CURSOR_KNOWN|BROOK_WM_DRAG_CURSOR_FILE));
         }
         if (arm==2) test_drag_sample.target=0; /* Release in shell or other provider. */
         if (arm==6) {

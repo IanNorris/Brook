@@ -117,5 +117,33 @@ int main()
     FillCursorArtwork(CursorShape::ResizeV,24,first);
     CHECK(source.pixels[12*CursorCapacity+2] && !source.pixels[2*CursorCapacity+12]);
     CHECK(first.pixels[2*CursorCapacity+12] && !first.pixels[12*CursorCapacity+2]);
+    // Drag cursors: feedback bits to shapes, then the artwork itself.
+    CHECK(CursorShapeForDrag(0)==CursorShape::DragMove && CursorShapeForDrag(1)==CursorShape::DragFileMove);
+    CHECK(CursorShapeForDrag(8)==CursorShape::DragNone && CursorShapeForDrag(9)==CursorShape::DragFileNone);
+    CHECK(CursorShapeForDrag(8|2)==CursorShape::DragMove && CursorShapeForDrag(8|2|1)==CursorShape::DragFileMove);
+    CHECK(CursorShapeForDrag(8|4)==CursorShape::DragCopy && CursorShapeForDrag(8|4|1)==CursorShape::DragFileCopy);
+    CHECK(CursorShapeForDrag(8|4|2|1)==CursorShape::DragFileCopy);
+    CHECK(!CursorShapeIsDrag(CursorShape::Crosshair) && CursorShapeIsDrag(CursorShape::DragNone));
+    for (uint32_t size : {24u,32u,48u,64u,74u,96u,128u}) {
+        static CursorImage hand, file, copy, none;
+        FillCursorArtwork(CursorShape::DragMove,size,hand);
+        FillCursorArtwork(CursorShape::DragFileMove,size,file);
+        FillCursorArtwork(CursorShape::DragFileCopy,size,copy);
+        FillCursorArtwork(CursorShape::DragFileNone,size,none);
+        CHECK(hand.width==size && hand.hotX>0 && hand.hotX<int(size/3) && hand.hotY<int(size/3));
+        CHECK(CursorPixelsHaveAlpha(hand.pixels,size,size) && !hand.pixels[0]);
+        // The sheet adds white ink right of the hand; the hand alone has none there.
+        const uint32_t sheet=(size*33/48)*CursorCapacity+size*16/24;
+        CHECK(!(hand.pixels[sheet]>>24) && (file.pixels[sheet]>>24)==255 && (file.pixels[sheet]&255)>=192);
+        // The badge centre: white glyph over a coloured disc; copy green, none red.
+        const uint32_t centre=(size*37/48)*CursorCapacity+size*37/48;
+        CHECK((copy.pixels[centre]>>24)==255 && (copy.pixels[centre]&0xffffffu)==0xffffffu);
+        const uint32_t ring=(size*37/48)*CursorCapacity+size*37/48+size*3/24-1;
+        CHECK(((copy.pixels[ring]>>8)&255)>((copy.pixels[ring]>>16)&255));
+        CHECK(((none.pixels[ring]>>16)&255)>((none.pixels[ring]>>8)&255));
+        const uint32_t above=(size*37/48-size/16)*CursorCapacity+size*37/48; // plus arm, not the bar
+        CHECK((copy.pixels[above]&0xffffffu)==0xffffffu && (none.pixels[above]&0xffffffu)!=0xffffffu);
+        CHECK(!(file.pixels[(size-1)*CursorCapacity+size-1]>>24) && (copy.pixels[centre]>>24));
+    }
     std::puts("cursor composition: native sizes, artwork, animation, hotspot, bounds and ownership PASS");
 }

@@ -28,6 +28,15 @@
 #define BROOK_WM_DRAG_BEGIN 5u
 #define BROOK_WM_DRAG_SAMPLE 6u
 #define BROOK_WM_DRAG_END 7u
+// The drag provider reports what the pointer is carrying and whether the
+// target under it accepts, for the drag cursor: output = these bits, size 0.
+// A kernel without it returns -EINVAL; the provider carries on.
+#define BROOK_WM_DRAG_FEEDBACK 8u
+#define BROOK_WM_DRAG_CURSOR_FILE 1u   /* the drag offers text/uri-list */
+#define BROOK_WM_DRAG_CURSOR_MOVE 2u   /* the target accepts a move */
+#define BROOK_WM_DRAG_CURSOR_COPY 4u   /* the target accepts a copy */
+#define BROOK_WM_DRAG_CURSOR_KNOWN 8u  /* reported; without it the plain hand shows */
+#define BROOK_WM_DRAG_CURSOR_MASK 15u
 #define BROOK_WM_DRAG_HELD 1u
 #define BROOK_WM_DRAG_RELEASED 2u
 #include <stdint.h>

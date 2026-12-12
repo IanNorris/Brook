@@ -24,6 +24,7 @@ static struct {
     wl_fixed_t in_x,in_y;
     int in_released,in_native;
     int dropped;
+    uint32_t cursor_sent; /* last BROOK_WM_DRAG_CURSOR_* reported; 0 none yet */
 } g_dnd;
 
 static uint64_t g_dnd_x_generation;
@@ -37,6 +38,24 @@ static int dnd_in_send(uint32_t op,uint32_t formats,int32_t x,int32_t y,int acce
 {
     return xdnd_send(g_clip.xwm_fd,op,g_dnd.in_generation,g_dnd.in_owner,formats,x,y,accepted,fd);
 }
+/* The kernel draws the drag cursor: a hand, holding a sheet for files, with
+ * a copy badge when the target accepts a copy and a no-drop badge when
+ * nothing under the pointer accepts. Reported only on change. */
+static void dnd_publish_cursor(void)
+{
+    if (!g_dnd.source || g_dnd.dropped || !g_dnd.route_window || !g_dnd.route_token) return;
+    uint32_t bits=BROOK_WM_DRAG_CURSOR_KNOWN;
+    if (clip_mimes_has(&g_dnd.source->mimes,"text/uri-list")) bits|=BROOK_WM_DRAG_CURSOR_FILE;
+    if (g_dnd.mime && g_dnd.action==WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) bits|=BROOK_WM_DRAG_CURSOR_COPY;
+    else if (g_dnd.mime && g_dnd.action==WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) bits|=BROOK_WM_DRAG_CURSOR_MOVE;
+    if (bits==g_dnd.cursor_sent) return;
+    g_dnd.cursor_sent=bits;
+    const int ok=wm_drag_feedback(g_dnd.route_window,g_dnd.route_token,bits);
+    if (g_input_trace) fprintf(stderr,"[waylandd] dnd cursor wm=%u file=%u copy=%u move=%u ok=%d\n",
+        g_dnd.route_window,!!(bits&BROOK_WM_DRAG_CURSOR_FILE),!!(bits&BROOK_WM_DRAG_CURSOR_COPY),
+        !!(bits&BROOK_WM_DRAG_CURSOR_MOVE),ok);
+}
+
 static void dnd_source_target(const char *mime)
 {
     if (g_dnd.in_generation) {
@@ -49,6 +68,7 @@ static void dnd_source_target(const char *mime)
                 (unsigned long long)g_dnd.in_generation,g_dnd.enter_serial,accepted);
         (void)dnd_in_send(XDND_IN_ACCEPT,0,0,0,accepted,-1);
     } else wl_data_source_send_target(g_dnd.source->resource,mime);
+    dnd_publish_cursor();
 }
 static void dnd_source_action(void)
 {
@@ -153,6 +173,7 @@ static void dnd_update_action(void)
     if (wl_resource_get_version(g_dnd.offer_resource) >= WL_DATA_OFFER_ACTION_SINCE_VERSION)
         wl_data_offer_send_action(g_dnd.offer_resource,next);
     dnd_source_action();
+    dnd_publish_cursor();
 }
 
 static void dnd_offer_accept(struct wl_resource *resource,uint32_t serial,const char *mt)
@@ -300,6 +321,7 @@ static void dnd_in_motion(struct brook_surface *target,const BrookWindowState *g
     if (g_dnd_in_source.mimes.count)
         dnd_motion(g_dnd.in_hover,now,g_dnd.in_x,g_dnd.in_y);
     else g_dnd.last_ms=now;
+    dnd_publish_cursor();
     if (sample->state!=BROOK_WM_DRAG_RELEASED) return;
     g_dnd.in_released=1;
     const int accepted=g_dnd.in_native && g_dnd.target==g_dnd.in_hover &&
@@ -390,6 +412,7 @@ static int dnd_xwm_message(const char *message,size_t length,int fd)
             wl_data_source_send_target(g_dnd.source->resource,g_dnd.mime);
             if (wl_resource_get_version(g_dnd.source->resource)>=WL_DATA_SOURCE_ACTION_SINCE_VERSION)
                 wl_data_source_send_action(g_dnd.source->resource,g_dnd.action);
+            dnd_publish_cursor();
         } else if (packet.operation==XDND_FINISH) {
             if (g_dnd.dropped) dnd_end(packet.accepted,1);
             else dnd_invalidate_offer(0);
@@ -454,6 +477,7 @@ static void dnd_pump_route(uint32_t now)
         }
         g_dnd.route_revision=sample.revision;
     }
+    dnd_publish_cursor();
     if (sample.state==BROOK_WM_DRAG_RELEASED) {
         if (g_input_trace) fprintf(stderr,"[waylandd] dnd release target_wm=%u accepted=%u\n",
                                    sample.target,!!(g_dnd.mime && g_dnd.action));

@@ -2286,9 +2286,16 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
     // Away from client areas the built-in cursor takes the WM's shape: the
     // resize arrows over frame edges and the dock's grip.
     const CursorShape shape = CompositorCursorShape();
+    // A client drag shows the drag cursor everywhere, over any client's own.
+    const bool drag = CursorShapeIsDrag(shape);
+    static CursorShape traced = CursorShape::Arrow;
+    if (shape != traced && (drag || CursorShapeIsDrag(traced))) {
+        SerialPrintf("WM: drag cursor %s\n", drag ? CursorShapeName(shape) : "off");
+        traced = shape;
+    }
     SpinLockAcquire(&g_cursorSourceLock);
     const bool showClient = g_cursorOwnership.Update(hover, buttons);
-    const bool builtin = !g_cursorSource.width || !showClient;
+    const bool builtin = drag || !g_cursorSource.width || !showClient;
     const uint32_t side=CursorArtworkPixels(WmCursorSize(), WmGetAppliedScale());
     if (builtin && (g_cursorShapeLoaded!=shape || g_cursorArtwork.height!=side)) {
         FillCursorArtwork(shape,side,g_cursorArtwork);
@@ -2303,7 +2310,7 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
         }
         g_cursorFrame=g_cursorScaledSource;
     }
-    if (busy && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
+    if (busy && !drag && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
         PaintCursorBusy(g_cursorFrame,side,now,WmCurrentPalette().borderActive);
     if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
         AddCursorLocator(g_cursorFrame,locatorPhase,side);
@@ -4487,6 +4494,7 @@ static void CompositorReconcilePointerCapture() {
 static CursorShape CompositorCursorShape()
 {
     if (SnipOwnsScreen()) return SnipCursorShape();
+    if (WmPointerDragActive()) return CursorShapeForDrag(WmPointerDragCursor());
     if (WmDockDragActive()) return CursorShape::DockGrip;
     if (g_wmResizing)
         return CursorShapeForEdges(uint8_t((g_wmResizeLeft ? 1 : 0) | (g_wmResizeTop ? 2 : 0) |

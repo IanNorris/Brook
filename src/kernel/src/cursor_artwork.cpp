@@ -4,7 +4,9 @@ namespace brook {
 namespace {
 struct CursorArtwork {
     uint32_t side;
-    const uint8_t* shapes[7];
+    // 0-5 CursorShape outlines, 6 busy spinner (side/3), 7 grabbing hand,
+    // 8 hand holding a sheet, 9 badge disc, 10 plus glyph, 11 bar glyph.
+    const uint8_t* shapes[12];
 };
 #include "cursor_artwork_data.inc"
 static_assert(artwork[sizeof(artwork)/sizeof(artwork[0])-1].side == CursorCapacity);
@@ -44,12 +46,66 @@ uint32_t ArtPixel(const uint8_t* samples, uint32_t source, uint32_t dest,
 
 uint32_t CursorArtworkVariant(uint32_t pixels) { return FindArtwork(pixels).side; }
 
+namespace {
+constexpr uint32_t DragBadgeRim = 0x101318u, DragCopyFill = 0x2ea44fu, DragNoneFill = 0xd73a49u;
+
+uint32_t Mix(uint32_t from, uint32_t to, uint32_t amount) // amount 0-255, RGB only
+{
+    uint32_t out = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        const uint32_t a = (from >> shift) & 255, b = (to >> shift) & 255;
+        out |= ((a * (255 - amount) + b * amount + 127) / 255) << shift;
+    }
+    return out;
+}
+
+// The hand (with its sheet for files), then a copy or no-drop badge over
+// its lower right: a coloured disc with a dark rim and a white glyph.
+void FillDragArtwork(const CursorArtwork& variant, CursorShape shape, uint32_t pixels, CursorImage& image)
+{
+    const bool file = shape >= CursorShape::DragFileMove;
+    const bool copy = shape == CursorShape::DragCopy || shape == CursorShape::DragFileCopy;
+    const bool none = shape == CursorShape::DragNone || shape == CursorShape::DragFileNone;
+    const uint8_t* hand = variant.shapes[file ? 8 : 7];
+    image.hotX = (pixels * 5 + 12) / 24;
+    image.hotY = (pixels * 4 + 12) / 24;
+    for (uint32_t y = 0; y < pixels; ++y)
+        for (uint32_t x = 0; x < pixels; ++x) {
+            uint32_t base = ArtPixel(hand, variant.side, pixels, x, y);
+            if (copy || none) {
+                const uint32_t disc = ArtPixel(variant.shapes[9], variant.side, pixels, x, y);
+                const uint32_t discAlpha = disc >> 24;
+                if (discAlpha) {
+                    const uint32_t mark = ArtPixel(variant.shapes[copy ? 10 : 11], variant.side, pixels, x, y) >> 24;
+                    uint32_t color = Mix(DragBadgeRim, copy ? DragCopyFill : DragNoneFill, disc & 255);
+                    color = Mix(color, 0xffffffu, mark);
+                    // Badge over hand, straight alpha.
+                    const uint32_t baseAlpha = base >> 24;
+                    const uint32_t outAlpha = discAlpha + baseAlpha * (255 - discAlpha) / 255;
+                    uint32_t rgb = 0;
+                    for (unsigned shift = 0; shift < 24; shift += 8) {
+                        const uint32_t top = (color >> shift) & 255, under = (base >> shift) & 255;
+                        const uint32_t premul = top * discAlpha + under * baseAlpha * (255 - discAlpha) / 255;
+                        rgb |= ((premul + outAlpha / 2) / outAlpha) << shift;
+                    }
+                    base = outAlpha << 24 | rgb;
+                }
+            }
+            image.pixels[y * CursorCapacity + x] = base;
+        }
+}
+}
+
 void FillCursorArtwork(CursorShape shape, uint32_t pixels, CursorImage& image)
 {
     const auto& variant=FindArtwork(pixels);
     if (pixels>variant.side) pixels=variant.side;
     image={};
     image.width=image.height=pixels;
+    if (CursorShapeIsDrag(shape)) {
+        FillDragArtwork(variant,shape,pixels,image);
+        return;
+    }
     if (shape==CursorShape::Arrow) {
         image.hotX=(2*pixels+12)/24;
         image.hotY=(pixels+12)/24;

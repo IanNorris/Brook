@@ -142,7 +142,40 @@ inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32
 
 // Built-in shapes the compositor shows away from client areas: the arrow,
 // and the resize arrows over WM frame edges and the side dock's grip.
-enum class CursorShape : uint8_t { Arrow, ResizeH, ResizeV, ResizeNwse, ResizeNesw, DockGrip, Crosshair };
+enum class CursorShape : uint8_t { Arrow, ResizeH, ResizeV, ResizeNwse, ResizeNesw, DockGrip, Crosshair,
+                                   // A client drag in progress (wm_input_abi.h BROOK_WM_DRAG_CURSOR_*):
+                                   // the grabbing hand, holding a sheet for files, with a
+                                   // copy (+) or no-drop (-) badge.
+                                   DragMove, DragCopy, DragNone, DragFileMove, DragFileCopy, DragFileNone };
+
+inline constexpr bool CursorShapeIsDrag(CursorShape shape) { return shape >= CursorShape::DragMove; }
+
+// The drag cursor for the provider's feedback bits: 1 files, 2 move accepted,
+// 4 copy accepted, 8 reported. Before the first report the plain hand shows.
+inline constexpr CursorShape CursorShapeForDrag(uint32_t feedback)
+{
+    const bool file = feedback & 1u, known = feedback & 8u;
+    if (known && (feedback & 4u)) return file ? CursorShape::DragFileCopy : CursorShape::DragCopy;
+    if (known && !(feedback & 2u)) return file ? CursorShape::DragFileNone : CursorShape::DragNone;
+    return file ? CursorShape::DragFileMove : CursorShape::DragMove;
+}
+
+// Theme-style names, for traces.
+inline constexpr const char* CursorShapeName(CursorShape shape)
+{
+    switch (shape) {
+    case CursorShape::DragMove: return "grabbing";
+    case CursorShape::DragCopy: return "dnd-copy";
+    case CursorShape::DragNone: return "dnd-none";
+    case CursorShape::DragFileMove: return "dnd-move-file";
+    case CursorShape::DragFileCopy: return "dnd-copy-file";
+    case CursorShape::DragFileNone: return "dnd-none-file";
+    case CursorShape::Crosshair: return "crosshair";
+    case CursorShape::DockGrip: return "grip";
+    case CursorShape::Arrow: return "default";
+    default: return "resize";
+    }
+}
 
 // The shape for resize edges (chrome_layout.h ChromeEdge* bits: 1 left,
 // 2 top, 4 right, 8 bottom).

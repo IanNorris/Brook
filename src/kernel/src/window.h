@@ -887,6 +887,10 @@ uint32_t WmPointerEngage(int idx,const InputEvent* press=nullptr);
 int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_t token,
                       BrookWmDragSample* out);
 bool WmPointerDragActive();
+// The provider's BROOK_WM_DRAG_CURSOR_* bits for the drag in progress.
+int64_t WmPointerDragFeedback(Process* provider,uint32_t wmId,uint32_t token,uint32_t feedback);
+// Feedback for the drag cursor; 0 when no drag is published.
+uint32_t WmPointerDragCursor();
 bool WmRoutePointerDrag(const InputEvent& event,int target,int32_t x,int32_t y);
 // Window `idx` was just deliberately activated (Alt+Tab, taskbar button) and
 // is focused. Call after the focus change, never for click-to-focus.

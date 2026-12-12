@@ -263,6 +263,10 @@ static int wm_drag_route(uint32_t id,uint32_t op,uint32_t token,BrookWmDragSampl
     return syscall(BROOK_SYS_WM_POINTER_CAPTURE,(long)id,(long)op,(long)token,(long)sample,
                    sample?(long)sizeof(*sample):0L,0L)==0;
 }
+/* Drag cursor feedback (BROOK_WM_DRAG_CURSOR_*); an older kernel refuses it. */
+static int wm_drag_feedback(uint32_t id,uint32_t token,uint32_t bits) {
+    return syscall(BROOK_SYS_WM_POINTER_CAPTURE,(long)id,(long)BROOK_WM_DRAG_FEEDBACK,(long)token,(long)bits,0L,0L)==0;
+}
 static long wm_pop_input(uint32_t id, struct brook_wm_event* buf, long max) {
     return syscall(BROOK_SYS_WM_POP_INPUT, (long)id, (long)buf, max);
 }

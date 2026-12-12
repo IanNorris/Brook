@@ -548,8 +548,13 @@ int64_t sys_brook_wm_pointer_capture(uint64_t wmId,uint64_t operation,uint64_t t
                                     uint64_t output,uint64_t size,uint64_t reserved) {
     Process* proc=ProcessCurrent();
     if(!proc)return -ESRCH;
-    if(!wmId || wmId>WM_MAX_WINDOWS || operation==4 || operation>BROOK_WM_DRAG_END || token>0xffffffffu)return -EINVAL;
+    if(!wmId || wmId>WM_MAX_WINDOWS || operation==4 || operation>BROOK_WM_DRAG_FEEDBACK || token>0xffffffffu)return -EINVAL;
     KernelOperationGuard operationGuard(proc);
+    if(operation==BROOK_WM_DRAG_FEEDBACK) {
+        if(reserved || size || output>BROOK_WM_DRAG_CURSOR_MASK)return -EINVAL;
+        return brook::WmPointerDragFeedback(proc,static_cast<uint32_t>(wmId),static_cast<uint32_t>(token),
+                                            static_cast<uint32_t>(output));
+    }
     if(operation>=BROOK_WM_DRAG_BEGIN) {
         BrookWmDragSample sample{};
         const bool read=operation==BROOK_WM_DRAG_SAMPLE;

@@ -639,12 +639,14 @@ static uint64_t g_dragOwnerIdentity=0;
 static uint32_t g_dragToken=0;
 static InputOrigin g_dragOwnerOrigin=InputOrigin::Unknown;
 static BrookWmDragSample g_dragSample{};
+static uint32_t g_dragCursor=0; // BROOK_WM_DRAG_CURSOR_* from the provider
 
 static void PointerDragEndLocked() {
     if(g_dragSample.state==BROOK_WM_DRAG_HELD)
         g_dragSuppressRelease=true;
     g_dragOwner=-1;g_dragOwnerIdentity=0;g_dragToken=0;g_dragSample={};
     g_dragOwnerOrigin=InputOrigin::Unknown;
+    __atomic_store_n(&g_dragCursor,0u,__ATOMIC_RELAXED);
     __atomic_store_n(&g_dragPublished,0u,__ATOMIC_RELEASE);
 }
 static void PointerDragValidateLocked() {
@@ -810,7 +812,9 @@ int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_
         g_dragSample.state=BROOK_WM_DRAG_HELD;
         int32_t x=0,y=0;MouseGetPosition(&x,&y);
         PointerDragSampleLocked(WmPointerHoverIdentity()==g_pointerEnteredIdentity?g_pointerEnteredIdx:-1,x,y);
+        __atomic_store_n(&g_dragCursor,0u,__ATOMIC_RELAXED);
         __atomic_store_n(&g_dragPublished,1u,__ATOMIC_RELEASE);
+        CompositorMarkDirty();CompositorWake();
         return 0;
     }
     if(g_dragOwner!=owner || g_dragOwnerIdentity!=w->creationIdentity || g_dragToken!=token)return -116;
@@ -818,6 +822,23 @@ int64_t WmPointerDrag(Process* provider,uint32_t wmId,uint32_t operation,uint32_
     if(operation!=BROOK_WM_DRAG_SAMPLE || !out)return -22;
     *out=g_dragSample;
     return 0;
+}
+
+int64_t WmPointerDragFeedback(Process* provider,uint32_t wmId,uint32_t token,uint32_t feedback) {
+    if(!provider || !wmId || wmId>WM_MAX_WINDOWS || !token || feedback>BROOK_WM_DRAG_CURSOR_MASK)return -22;
+    VfbGuard guard;PointerDragValidateLocked();
+    Window* w=WmFindWindowById(provider,wmId);
+    if(!w || !w->dragRoute)return -2;
+    if(g_dragOwner!=static_cast<int>(wmId)-1 || g_dragOwnerIdentity!=w->creationIdentity || g_dragToken!=token ||
+       g_dragSample.state!=BROOK_WM_DRAG_HELD)return -116;
+    if(__atomic_exchange_n(&g_dragCursor,feedback,__ATOMIC_RELAXED)!=feedback) {
+        CompositorMarkDirty();CompositorWake();
+    }
+    return 0;
+}
+
+uint32_t WmPointerDragCursor() {
+    return WmPointerDragActive()?__atomic_load_n(&g_dragCursor,__ATOMIC_RELAXED):0u;
 }
 
 bool WmRoutePointerDrag(const InputEvent& event,int target,int32_t x,int32_t y) {
