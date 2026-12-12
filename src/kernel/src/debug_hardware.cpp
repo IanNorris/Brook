@@ -1633,14 +1633,10 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         char boot[33];DebugEpochCopy(boot);
         Reply r;r.text("{\"hardware_api\":1,\"boot_guard\":true,\"logs_api\":1,\"boot_id\":");r.quoted(boot);
 #if defined(BROOK_BRIDGE_V3)
-#if defined(BROOK_GENERIC_INSTALL)
-        r.text(",\"auth_version\":3,");
-        r.field("auth_suite",DebugBridgeV3ActiveSuite());
-        r.text(",\"agent_status_api\":1,\"auth_ready\":");
-#else
+        // One report on both bridges: the generic ReplySuite is its active
+        // policy suite; named presence (debug_presence.cpp) is on every image.
         r.text(",\"auth_version\":3,");r.field("auth_suite",DebugBridgeV3ReplySuite());
         r.text(",\"agent_status_api\":1,\"presence_named_api\":1,\"auth_ready\":");
-#endif
         r.text(DebugBridgeV3Available()?"true":"false");
         r.text(",");r.field("operator_keys",DebugBridgeV3OperatorKeyCount());
         if(DebugChannelReplyAuthenticated()) {
@@ -3321,15 +3317,11 @@ void DebugHardwareLogsReply(uint32_t cursor,uint32_t limit,bool nonblocking)
     if(!limit || limit>64){DebugChannelSend("{\"logs_error\":\"Invalid log count\"}\n");return;}
     char lines[64][161]{};uint32_t total=0,dropped=0;
     const auto requested=cursor;
-    const int count=
-#if defined(BROOK_GENERIC_INSTALL)
-        nonblocking ?
+    // Non-blocking callers (the generic bridge's binary logs request) get
+    // "busy; retry" instead of waiting on the ring lock, on every image.
+    const int count=nonblocking ?
         DebugOverlayTryReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped) :
-#endif
         DebugOverlayReadRange(&cursor,&lines[0][0],limit,sizeof(lines[0]),&total,&dropped);
-#if !defined(BROOK_GENERIC_INSTALL)
-    (void)nonblocking;
-#endif
     if(count==-16){DebugChannelSend("{\"logs_error\":\"Kernel log ring busy; retry\"}\n");return;}
     if(count<0){DebugChannelSend("{\"logs_error\":\"Future or invalid log cursor\"}\n");return;}
     Reply r;r.text("{\"logs_api\":1,");r.field("requested_cursor",requested);

@@ -208,6 +208,10 @@ int DebugOverlayReadRange(uint32_t* cursor,char* out,uint32_t limit,uint32_t str
     for(unsigned i=0;i<count;++i)std::strcpy(out+i*stride,i?"next":"quote\" slash\\ newline\n");
     *cursor+=count;return count;
 }
+// Non-blocking reader (generic bridge binary logs): never busy here.
+int DebugOverlayTryReadRange(uint32_t* cursor,char* out,uint32_t limit,uint32_t stride,uint32_t* total,uint32_t* dropped){
+    return DebugOverlayReadRange(cursor,out,limit,stride,total,dropped);
+}
 }
 bool handle(const std::string& command){reply.clear();dispatched.clear();return brook::DebugHardwareHandleCommand(command.c_str(),command.size());}
 int main(){
