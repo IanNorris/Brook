@@ -76,6 +76,19 @@ if(NOT BROOK_BOOT_ENCRYPTION_KEY STREQUAL "" OR NOT BROOK_BOOT_ENCRYPTION_MIN_VE
         BROOK_BOOT_ENCRYPTION_MIN_VERSION=${BROOK_BOOT_ENCRYPTION_MIN_VERSION}u)
 endif()
 
+# Optional ENCBOOT.BIN v2 proof compiled into the loader (12 Dec): the RTX
+# stick updater carries only its seven set files, so a root set has no way to
+# ship ENCBOOT.BIN. The loader uses this proof only for the root set and only
+# when no ENCBOOT.BIN file exists; it is verified exactly like the file.
+set(BROOK_BOOT_ENCRYPTION_PROOF "" CACHE STRING "312 hex digits: one signed ENCBOOT.BIN v2 for the root set")
+if(NOT BROOK_BOOT_ENCRYPTION_PROOF STREQUAL "")
+    string(LENGTH "${BROOK_BOOT_ENCRYPTION_PROOF}" PROOF_LENGTH)
+    if(NOT BROOK_BOOT_ENCRYPTION_KEY OR NOT PROOF_LENGTH EQUAL 312 OR
+       BROOK_BOOT_ENCRYPTION_PROOF MATCHES "[^0-9a-f]")
+        message(FATAL_ERROR "BROOK_BOOT_ENCRYPTION_PROOF needs the encryption key and 312 lowercase hex digits")
+    endif()
+    add_compile_definitions(BROOK_BOOT_ENCRYPTION_PROOF="${BROOK_BOOT_ENCRYPTION_PROOF}")
+endif()
 if(NOT BROOK_BOOT_ENCRYPTION_VOLUME_V1 STREQUAL "")
     string(LENGTH "${BROOK_BOOT_ENCRYPTION_VOLUME_V1}" VOLUME_PIN_LENGTH)
     if(NOT BROOK_BOOT_ENCRYPTION_KEY OR NOT VOLUME_PIN_LENGTH EQUAL 136 OR
