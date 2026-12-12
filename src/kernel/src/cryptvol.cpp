@@ -14,6 +14,7 @@
 #include "sync/kmutex.h"
 #include "vfs.h"
 #include "brkvol_ext2_format.h"
+#include "cryptvol_io.h"
 #include "ext2_trim_plan.h"
 #include "usb_trim_batch.h"
 #include "strong_random.h"
@@ -25,6 +26,7 @@
 extern "C" {
 #include "../../shared/crypt/brkvol.h"
 #include "../../shared/crypt/crypt_prims.h"
+#include "../../shared/crypt/xts_aesni.h"
 }
 
 #ifndef BROOK_CRYPTVOL_ROLE
@@ -64,8 +66,13 @@ struct Volume {
     bool unlocked = false, mounted = false, readOnly = false;
     uint8_t vmk[32]{};
     brook_xts xts{};
+    brook_xts_aesni aesni{};
+    bool useAesni = false;
     uint64_t units = 0;
-    uint8_t* bounce = nullptr; // one unit
+    uint8_t* bounce = nullptr; // staging: bounceUnits units (one when a large buffer is unavailable)
+    uint32_t bounceUnits = 0;
+    CryptVolIoStats stats{};
+    CryptVolEdgeCache edge{}; // plaintext of the last partially written unit
     KMutex lock{};
     CryptDevice crypt{};
     uint8_t pdrv = 0;
@@ -74,6 +81,10 @@ struct Volume {
 Volume g_volumes[MaxVolumes];
 unsigned g_volumeCount;
 bool g_volumeFlag, g_flagsRead;
+// io-perf (12 Dec): batched unit runs and ext2 readahead, both default on.
+// Boot overrides cryptvol-batch=off / cryptvol-stream-io=off restore the
+// per-unit adapter and the unbuffered 64 KiB ext2 read path for A/B runs.
+bool g_batchFlag = true, g_streamFlag = true, g_aesniFlag = true;
 
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
 bool g_sealFlag;
@@ -106,6 +117,17 @@ void ReadFlags() {
         return value;
     };
     g_volumeFlag = on("volume-encryption");
+    const auto defaultOn = [](const char* name) {
+        const auto request = BootFeatureOverride(name);
+        if (!request.data) return true;
+        BootFeatureApplied(name);
+        return !features::Matches(request, "off");
+    };
+    g_batchFlag = defaultOn("cryptvol-batch");
+    g_streamFlag = defaultOn("cryptvol-stream-io");
+    g_aesniFlag = defaultOn("cryptvol-aesni") && brook_aesni_available();
+    KPrintf("cryptvol: batch=%s stream-io=%s aesni=%s\n", g_batchFlag ? "on" : "off", g_streamFlag ? "on" : "off",
+            g_aesniFlag ? "on" : "off");
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
     g_sealFlag = on("tpm-seal") && !KernelBootVolumeKey().Managed();
     KPrintf("cryptvol: volume-encryption=%s tpm-seal=%s role=%s\n", g_volumeFlag ? "on" : "off",
@@ -168,38 +190,43 @@ void LogResult(const char* what, const tpm2::Result& r) {
 
 // ---- Block adapter ----
 
-int RawRead(Volume& v, uint64_t unit, uint8_t* out) {
-    const int n = v.partition->ops->read(v.partition, v.header->data_offset + unit * Unit, out, Unit);
-    if (n != int(Unit)) return n < 0 ? n : -5;
-    brook_xts_decrypt(&v.xts, unit, out, Unit);
-    return 0;
-}
-int RawWrite(Volume& v, uint64_t unit, uint8_t* plain) {
-    brook_xts_encrypt(&v.xts, unit, plain, Unit);
-    const int n = DeviceWrite(v.partition, v.header->data_offset + unit * Unit, plain, Unit);
-    return n == int(Unit) ? 0 : (n < 0 ? n : -5);
-}
+// Lower adapter for cryptvol_io.h: a run of units is one partition request.
+struct VolumeLower {
+    Volume& v;
+    int read(uint64_t unit, uint32_t count, uint8_t* out) {
+        const uint64_t bytes = uint64_t(count) * Unit;
+        const int n = v.partition->ops->read(v.partition, v.header->data_offset + unit * Unit, out, bytes);
+        return n == int(bytes) ? 0 : (n < 0 ? n : -5);
+    }
+    int write(uint64_t unit, uint32_t count, uint8_t* cipher) {
+        const uint64_t bytes = uint64_t(count) * Unit;
+        const int n = DeviceWrite(v.partition, v.header->data_offset + unit * Unit, cipher, bytes);
+        return n == int(bytes) ? 0 : (n < 0 ? n : -5);
+    }
+    void decrypt(uint64_t unit, uint8_t* data) {
+        if (v.useAesni) brook_xts_aesni_decrypt(&v.aesni, unit, data, Unit);
+        else brook_xts_decrypt(&v.xts, unit, data, Unit);
+    }
+    void encrypt(uint64_t unit, uint8_t* data) {
+        if (v.useAesni) brook_xts_aesni_encrypt(&v.aesni, unit, data, Unit);
+        else brook_xts_encrypt(&v.xts, unit, data, Unit);
+    }
+    void wipe(void* data, size_t bytes) { brook_crypt_wipe(data, bytes); }
+};
+
+// Largest lower request: the USB system transport moves at most 1 MiB per
+// SCSI command, so larger runs gain nothing.
+constexpr uint32_t StagingUnits = (1u << 20) / Unit;
 
 int CryptRead(Device* dev, uint64_t offset, void* buf, uint64_t len) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
     if (!v.unlocked) return -5;
     const uint64_t size = v.units * Unit;
-    if (offset > size || len > size - offset) return -22;
-    auto* out = static_cast<uint8_t*>(buf);
+    if (offset > size || len > size - offset || len > 0x7fffffffu) return -22;
     KMutexLock(&v.lock);
-    uint64_t done = 0;
-    int error = 0;
-    while (done < len && !error) {
-        const uint64_t at = offset + done, unit = at / Unit, within = at % Unit;
-        const uint64_t chunk = (Unit - within) < (len - done) ? (Unit - within) : (len - done);
-        if (!within && chunk == Unit) {
-            error = RawRead(v, unit, out + done);
-        } else if (!(error = RawRead(v, unit, v.bounce))) {
-            __builtin_memcpy(out + done, v.bounce + within, chunk);
-        }
-        done += chunk;
-    }
-    brook_crypt_wipe(v.bounce, Unit);
+    VolumeLower lower{v};
+    const int error = CryptVolReadSpan(lower, offset, static_cast<uint8_t*>(buf), len, v.bounce,
+                                       g_batchFlag ? StagingUnits : 1, &v.stats);
     KMutexUnlock(&v.lock);
     return error ? error : int(len);
 }
@@ -208,22 +235,12 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
     if (!v.unlocked || v.readOnly) return -30;
     const uint64_t size = v.units * Unit;
-    if (offset > size || len > size - offset) return -22;
-    const auto* in = static_cast<const uint8_t*>(buf);
+    if (offset > size || len > size - offset || len > 0x7fffffffu) return -22;
     KMutexLock(&v.lock);
-    uint64_t done = 0;
-    int error = 0;
-    while (done < len && !error) {
-        const uint64_t at = offset + done, unit = at / Unit, within = at % Unit;
-        const uint64_t chunk = (Unit - within) < (len - done) ? (Unit - within) : (len - done);
-        if (chunk != Unit) error = RawRead(v, unit, v.bounce); // read-modify-write
-        if (!error) {
-            __builtin_memcpy(v.bounce + within, in + done, chunk);
-            error = RawWrite(v, unit, v.bounce);
-        }
-        done += chunk;
-    }
-    brook_crypt_wipe(v.bounce, Unit);
+    VolumeLower lower{v};
+    const int error = CryptVolWriteSpan(lower, offset, static_cast<const uint8_t*>(buf), len, v.bounce,
+                                        g_batchFlag ? v.bounceUnits : 1, &v.stats,
+                                        g_batchFlag ? &v.edge : nullptr);
     KMutexUnlock(&v.lock);
     return error ? error : int(len);
 }
@@ -231,6 +248,9 @@ int CryptWrite(Device* dev, uint64_t offset, const void* buf, uint64_t len) {
 int CryptIoctl(Device* dev, uint32_t cmd, void* arg) {
     auto& v = *static_cast<CryptDevice*>(dev->priv)->volume;
     if (cmd == DEVICE_IOCTL_FLUSH) return v.readOnly ? 0 : DeviceFlush(v.partition);
+    // ext2 sizes its coalesced reads and readahead window from these.
+    if (cmd == DEVICE_IOCTL_PREFERRED_READ_BYTES) return g_batchFlag ? int(StagingUnits * Unit) : -95;
+    if (cmd == DEVICE_IOCTL_EXT2_STREAM_IO) return g_streamFlag ? 1 : 0;
     // Discard passthrough (12 Dec). Plaintext unit N is ciphertext unit N at
     // data_offset, so whole 4 KiB units map 1:1 onto the backing extent. The
     // device learns which units are free; that is what TRIM is for.
@@ -251,6 +271,7 @@ int CryptIoctl(Device* dev, uint32_t cmd, void* arg) {
         }
         UsbUnmapBatch batch{mapped, plain.count};
         KMutexLock(&v.lock);
+        v.edge.Drop(); // discarded units no longer hold the remembered image
         const int result = v.partition->ops->ioctl(v.partition, cmd, &batch);
         KMutexUnlock(&v.lock);
         return result;
@@ -372,13 +393,24 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
     uint8_t key[64];
     const int keyed = brkvol_xts_key(v.vmk, v.header, v.header->epoch, key);
     const bool keyedOk = keyed == BRKVOL_OK && brook_xts_init(&v.xts, key) == 1; // 1 = initialised
+    // Same key, same unit tweak: the AES-NI path is byte-identical (test_xts_aesni).
+    v.useAesni = keyedOk && g_aesniFlag && brook_xts_aesni_init(&v.aesni, key) == 1;
     brook_crypt_wipe(key, sizeof(key));
     if (!keyedOk) {
         KPrintf("cryptvol: volume %u XTS key setup failed\n", index);
         return false;
     }
     v.units = brkvol_units(v.header);
-    v.bounce = static_cast<uint8_t*>(PageAlloc(Unit));
+    // A 1 MiB staging buffer lets a write run go down as one request; fall
+    // back to one unit (the old per-unit behaviour) if it is unavailable.
+    v.bounceUnits = StagingUnits;
+    v.bounce = static_cast<uint8_t*>(PageAlloc(uint64_t(StagingUnits) * Unit));
+    if (!v.bounce) {
+        v.bounceUnits = 1;
+        v.bounce = static_cast<uint8_t*>(PageAlloc(Unit));
+    }
+    v.edge = {};
+    v.edge.plain = static_cast<uint8_t*>(PageAlloc(Unit)); // optional: null disables the edge cache
     if (!v.bounce) {
         KPrintf("cryptvol: volume %u bounce allocation failed\n", index);
         return false;
@@ -817,9 +849,17 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
     if (!mounted) {
         v.unlocked = false;
         if (DeviceIsRegistered(&v.crypt.device)) DeviceUnregister(&v.crypt.device);
-        PageFree(v.bounce, Unit);
+        PageFree(v.bounce, uint64_t(v.bounceUnits) * Unit);
         v.bounce = nullptr;
+        v.bounceUnits = 0;
+        if (v.edge.plain) {
+            brook_crypt_wipe(v.edge.plain, Unit);
+            PageFree(v.edge.plain, Unit);
+        }
+        v.edge = {};
         brook_crypt_wipe(&v.xts, sizeof v.xts);
+        brook_crypt_wipe(&v.aesni, sizeof v.aesni);
+        v.useAesni = false;
     }
 }
 
@@ -993,6 +1033,47 @@ int CryptVolCommand(int argc, const char* const* argv) {
     KPrintf("cryptvol: unlock and enrolment are handled by the boot loader\n");
 #endif
     return -1;
+}
+
+uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
+    if (!out || !capacity) return 0;
+    uint32_t used = 0;
+    auto put = [&](const char* text) {
+        while (*text && used + 1 < capacity) out[used++] = *text++;
+    };
+    auto num = [&](uint64_t value) {
+        char digits[24];
+        int n = 0;
+        do { digits[n++] = char('0' + value % 10); value /= 10; } while (value);
+        while (n && used + 1 < capacity) out[used++] = digits[--n];
+    };
+    put("batch ");
+    put(g_batchFlag ? "on" : "off");
+    put(" stream-io ");
+    put(g_streamFlag ? "on" : "off");
+    put(" aesni ");
+    put(g_aesniFlag ? "on" : "off");
+    put("\nvol dev reads writes readBytes writeBytes lowerReads lowerReadUnits lowerWrites lowerWriteUnits "
+        "rmwUnits edgeHits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB\n");
+    for (unsigned n = 0; n < g_volumeCount; ++n) {
+        const auto& v = g_volumes[n];
+        if (!v.unlocked) continue;
+        const auto s = v.stats; // racy snapshot of plain counters is fine here
+        num(n);
+        put(" ");
+        put(v.crypt.name);
+        const uint64_t values[] = {s.reads, s.writes, s.readBytes, s.writeBytes, s.lowerReads, s.lowerReadUnits,
+                                   s.lowerWrites, s.lowerWriteUnits, s.rmwUnits, v.edge.hits, s.errors, v.bounceUnits,
+                                   s.lowerReads ? s.lowerReadUnits * 4 / s.lowerReads : 0,
+                                   s.lowerWrites ? s.lowerWriteUnits * 4 / s.lowerWrites : 0};
+        for (auto value : values) {
+            put(" ");
+            num(value);
+        }
+        put("\n");
+    }
+    out[used] = 0;
+    return used;
 }
 
 void CryptVolWipeKeys() {

@@ -630,7 +630,11 @@ if(BROOK_VOLUME_ENCRYPTION)
         "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
         "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c")
     target_sources(kernel PRIVATE ${brook_crypt_sources}
-        src/cryptvol.cpp src/debug_brkvol.cpp)
+        src/cryptvol.cpp src/debug_brkvol.cpp "${BROOK_ROOT}/src/shared/crypt/xts_aesni.c")
+    # AES-NI XTS for cryptvol data units (io-perf, 12 Dec). Kernel threads
+    # already use SSE (per-thread FPU state); this file adds the AES opcodes
+    # and is called only after a CPUID check.
+    set_source_files_properties("${BROOK_ROOT}/src/shared/crypt/xts_aesni.c" PROPERTIES COMPILE_OPTIONS "-maes")
     # Integer-only constant-time code; keep it off the SIMD state like other
     # third-party C in the kernel.
     set_source_files_properties(${brook_crypt_sources} PROPERTIES COMPILE_OPTIONS
