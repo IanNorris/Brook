@@ -55,6 +55,7 @@
 #include "desktop_gpu_environment.h"
 #include "desktop_steam_environment.h"
 #include "ia32_policy.h"
+#include "boot_paths.h"
 #include "boot_features.h"
 #include "tpm.h"
 #include "gpu_presentation_policy.h"
@@ -238,11 +239,7 @@ static constexpr const char* g_defaultEnvp[] = {
           "/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin:"
           "/boot/BIN:/boot/bin:/data/bin:/usr/bin:/bin",
     "TERM=linux",
-#if defined(BROOK_GENERIC_INSTALL)
-    "SHELL=/nix/profile/bin/bash",
-#else
-    "SHELL=/boot/BIN/BASH",
-#endif
+    ImageBootPaths.shellEnv, // boot_paths.h
     "USER=root",
     "LOGNAME=root",
     "SSL_CERT_FILE=/nix/etc/ssl/certs/ca-bundle.crt",
@@ -950,16 +947,13 @@ static void WallpaperLoaderThread(void* /*arg*/)
     struct FinishAssets { ~FinishAssets(){CompositorBootAssetsPending(false);} } finish;
     // A generic install keeps its full-resolution wallpaper in the checked
     // store; the 8 MiB capsule INITRD only has room for a reduced copy.
-    static const char* const candidates[] = {
-#if defined(BROOK_GENERIC_INSTALL)
-        "/nix/boot/WALLPAPER.RAW",
-#endif
-        "/boot/WALLPAPER.RAW",
-    };
+    // boot_paths.h: the store copy first on a generic install, then the initrd.
+    const auto& candidates = ImageBootPaths.wallpaper;
     VnodeStat st{};
     const char* path = nullptr;
-    for (const char* candidate : candidates)
+    for (uint32_t c = 0; c < ImageBootPaths.wallpaperCount; ++c)
     {
+        const char* candidate = candidates[c];
         VnodeStat info{};
         if (VfsLstatPath(candidate, &info) == 0 && !info.isDir && !info.isSymlink && info.size > 8 &&
             info.size <= 8 + 3840ull * 2160 * 4)

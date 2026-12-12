@@ -1,6 +1,7 @@
 #include "apic.h"
 #include "terminal.h"
 #include "generic_startup.h"
+#include "boot_paths.h"
 #include "desktop_identity.h"
 #include "pipe.h"
 #include "process.h"
@@ -1033,16 +1034,11 @@ int TerminalCreate(uint32_t clientW, uint32_t clientH)
 
     // Load bash ELF — try multiple known paths
     VnodeStat st;
-    const char* bashPaths[] = {
-#if defined(BROOK_GENERIC_INSTALL)
-        GenericInstalledBashPath
-#else
-        "/boot/BIN/BASH", "/boot/BIN/bash", "/boot/bin/bash", "/bin/bash"
-#endif
-    };
+    // boot_paths.h: the flavour's bash, first existing wins.
     const char* bashPath = nullptr;
-    for (const char* path : bashPaths)
+    for (uint32_t b = 0; b < ImageBootPaths.bashCount; ++b)
     {
+        const char* path = ImageBootPaths.bash[b];
         if (VfsStatPath(path, &st) == 0)
         {
             bashPath = path;

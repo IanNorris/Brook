@@ -7,6 +7,7 @@
 #include "audio.h"
 #include "audio_settings_runtime.h"
 #include "display_idle.h"
+#include "boot_paths.h"
 // Brook window manager — z-ordered windows with chrome.
 //
 // Each process gets a Window that wraps its VFB with a title bar, border,
@@ -104,15 +105,10 @@
 
 namespace brook {
 
-#if defined(BROOK_GENERIC_INSTALL)
-static constexpr char DesktopShortcutsRoot[] = "/nix/boot/SHORTCUTS";
-static constexpr char DesktopShortcutsPrefix[] = "/nix/boot/SHORTCUTS/";
-static constexpr char DesktopTerminalShortcut[] = "/nix/boot/SHORTCUTS/TERMINAL.RC";
-#else
-static constexpr char DesktopShortcutsRoot[] = "/boot/SHORTCUTS";
-static constexpr char DesktopShortcutsPrefix[] = "/boot/SHORTCUTS/";
-static constexpr char DesktopTerminalShortcut[] = "/boot/SHORTCUTS/TERMINAL.RC";
-#endif
+// Shortcut paths per flavour: boot_paths.h.
+static constexpr const char* DesktopShortcutsRoot = ImageBootPaths.shortcutsRoot;
+static constexpr const char* DesktopShortcutsPrefix = ImageBootPaths.shortcutsPrefix;
+static constexpr const char* DesktopTerminalShortcut = ImageBootPaths.terminalShortcut;
 
 // ---------------------------------------------------------------------------
 // State
@@ -3064,11 +3060,8 @@ static LauncherSnapshot* BuildLauncherSnapshot(uint32_t generation)
     snapshot->terminalIcon = LoadIconFile("terminal.rgba");
     snapshot->appsIcon = LoadIconFile("applications.rgba");
     bool ok = true;
-#if defined(BROOK_GENERIC_INSTALL)
-    Vnode* dir = GenericDesktopReady() ? VfsOpen(DesktopShortcutsRoot, 0) : nullptr;
-#else
-    Vnode* dir = VfsOpen(DesktopShortcutsRoot, 0);
-#endif
+    Vnode* dir = !ImageBootPaths.shortcutsAfterDesktopReady || GenericDesktopReady()
+        ? VfsOpen(DesktopShortcutsRoot, 0) : nullptr;
     if (dir)
     {
         DirEntry de; uint32_t cookie = 0; int rd;
