@@ -429,6 +429,7 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
     if(proc || mqueue)mount->lockedAttributes=MountNoSuid|MountNoDev|MountNoExec;
     if(devpts)mount->lockedAttributes=MountReadOnly|MountNoSuid|MountNoExec;
     if(guardProfile || bootMetadata)mount->lockedAttributes=MountRestrictionMask;
+    if(ntfs)mount->lockedAttributes=MountReadOnly; // remount can never make NTFS writable
     mount->lockedAttributes |= inheritedRestrictions;
     StrCopy(mount->physicalRoot,"/",sizeof(mount->physicalRoot));
     mount->covered=target;VfsPathRetain(target);mount->used=true;mount->linked=true;
