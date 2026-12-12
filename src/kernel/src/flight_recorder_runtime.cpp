@@ -46,13 +46,9 @@ uint64_t Load(const uint64_t& value) { return __atomic_load_n(&value, __ATOMIC_R
 bool ClockUs(uint64_t& us)
 {
     uint64_t ns{};
-#if defined(BROOK_GENERIC_INSTALL)
-    // This branch has the calibrated native clock but no IRQ-safe stable
-    // pvclock reader. The unreviewed generic recorder remains unavailable.
-    const bool clock = !KvmClockAvailable() && TscClockAvailable() && (ns = TscClockReadNs()) != 0;
-#else
+    // One clock on every image: the IRQ-safe stable reader (pvclock on KVM,
+    // invariant TSC on bare metal).
     const bool clock = ReadStableElapsedClockNs(&ns);
-#endif
     if (!clock) {
         Count(g_badClock);
         return false;
@@ -278,10 +274,6 @@ void ReleaseStorage()
 
 void FlightRecorderInit()
 {
-#if defined(BROOK_GENERIC_INSTALL)
-    g_admission = "generic-boot-option-unavailable";
-    return;
-#endif
     const auto requested = BootFeatureOverride(Feature);
     if (!features::Matches(requested, "on")) {
         if (requested.data && features::Matches(requested, "off")) BootFeatureApplied(Feature);
