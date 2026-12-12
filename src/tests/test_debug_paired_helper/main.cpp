@@ -63,11 +63,18 @@ int main()
     assert(HelperLaunchAction(legacyUpdate,legacy,true,2,args,false)==Action::Confirm);
     assert(HelperLaunchAction(pairedUpdate,paired,true,2,args,false)==Action::Denied);
     assert(HelperLaunchAction(legacyUpdate,0,true,2,args,false)==Action::Denied);
-    for(const char* alternate : {"--store","--loader","--pin","--feature-stage"}) {
+    for(const char* alternate : {"--store","--pin","--feature-stage","--loaderx","--promote-loader-hex"}) {
         args[3]=alternate;
         assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,true)==Action::Denied);
         assert(HelperLaunchAction(pairedUpdate,paired,true,4,args,true)==Action::Denied);
     }
+    // A signed EFI candidate staged beside the default loader (stage-loader).
+    args[3]="--loader";
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,true)==Action::Update);
+    assert(HelperLaunchAction(pairedUpdate,paired,true,4,args,true)==Action::Update);
+    assert(HelperLaunchAction(legacyUpdate,legacy,true,4,args,false)==Action::Denied);
+    assert(HelperLaunchAction(legacyUpdate,paired,true,4,args,true)==Action::Denied);
+    assert(HelperLaunchAction(legacyBulk,legacy,true,4,args,true)==Action::Denied);
     for(const char* action : {"put","frame","framez"}) {
         args[3]=action;
         assert(HelperLaunchAction(legacyBulk,legacy,true,4,args,true)==Action::Bulk);

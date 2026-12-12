@@ -71,7 +71,10 @@ inline ScopedHelperAction HelperLaunchAction(PairedHelperImage image,unsigned su
         if(argc==2 && HelperArgumentEquals(argv[1],"--status"))return A::Status;
         if(argc==2 && suite==BrookBridgeV3OperatorSuite && HelperArgumentEquals(argv[1],"--confirm"))
             return A::Confirm;
-        return argc==3 && transactionMatches ? A::Update : A::Denied;
+        // BOOT TRANSACTION [--loader]: a signed set, or a signed EFI candidate
+        // staged beside the default loader (same RW + readback arms).
+        if(argc==4 && !HelperArgumentEquals(argv[3],"--loader"))return A::Denied;
+        return (argc==3 || argc==4) && transactionMatches ? A::Update : A::Denied;
     }
     if((argc!=4 && argc!=5) || !transactionMatches)return A::Denied;
     if(HelperArgumentEquals(argv[3],"put"))return argc==4 ? A::Bulk : A::Denied;
