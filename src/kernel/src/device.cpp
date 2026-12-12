@@ -111,6 +111,19 @@ bool DeviceSealReadOnly(Device* dev) {
     if(installed)SerialPrintf("device: %s sealed read-only until reboot (%u alias ranges)\n",dev->name,count);
     return installed;
 }
+bool DeviceSealRanges(Device* dev, const DeviceWriteWindow* ranges, uint32_t count) {
+    if(!dev || !DeviceIsRegistered(dev) || dev->type!=DeviceType::Block || !ranges || !count || count>16)return false;
+    BlockReadOnlySeal seals[16];
+    for(uint32_t i=0;i<count;++i) {
+        if(!ranges[i].length)return false;
+        seals[i]={reinterpret_cast<uintptr_t>(dev),ranges[i].start,ranges[i].length};
+    }
+    SpinLockAcquire(&g_writeLock);
+    const bool installed=g_readOnlySeals.Install(seals,count);
+    SpinLockRelease(&g_writeLock);
+    if(installed)SerialPrintf("device: %s %u range(s) sealed read-only until reboot\n",dev->name,count);
+    return installed;
+}
 bool DeviceSealedReadOnly(Device* dev) {
     if(!dev || dev->type!=DeviceType::Block || !dev->ops)return false;
     const uint64_t length=DeviceBlockCount(dev)*DeviceBlockSize(dev);

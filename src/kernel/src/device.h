@@ -186,6 +186,9 @@ bool DeviceFinalSyncOwner();
 // is full or the device is invalid; callers must then refuse to mount.
 bool DeviceSealReadOnly(Device* dev);
 bool DeviceSealedReadOnly(Device* dev);
+// Seal byte ranges of this device only (no ancestry walk), all or none.
+// Used for a whole disk whose partitions are exposed (usb_system.cpp).
+bool DeviceSealRanges(Device* dev, const DeviceWriteWindow* ranges, uint32_t count);
 
 // Verify device registry integrity (canaries + checksum).  Returns true if OK.
 // Logs diagnostic details on corruption.  Safe to call from timer tick context.

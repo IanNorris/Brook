@@ -1240,6 +1240,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KLog("BOOT stage: application image mount begin");
 #if !defined(BROOK_SSD_GUARD_CHECK)
     const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
+    // Seal the boot disk outside P1/P2/P4 and expose P3 read-only before
+    // anything else (including the BRKVOL QEMU script) touches it.
+    if(usbSystemRequested)brook::UsbSystemExposeDataPartitions(&nextPdrv);
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
     brook::BrkvolRunQemuScript();
 #endif

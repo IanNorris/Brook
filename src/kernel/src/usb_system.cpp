@@ -4,6 +4,8 @@
 #include "cryptvol.h"
 #include "usb_encrypted_backing.h"
 #endif
+#include "usb_disk_seal_map.h"
+#include "fs/ntfs_vfs.h"
 #include "apic.h"
 #include "audio.h"
 
@@ -689,6 +691,77 @@ void MountKeyedVolume(uint8_t* nextDrive) {
 }
 }
 #endif
+void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
+    if(!boot.configured || !nextDrive)return;
+    int refusal=0;
+    auto* bootPartition=BootStickPartition(&refusal);
+    uint8_t bootGuid[16];
+    uint32_t bootEntry=0;
+    uint64_t bootFirst=0,bootSectors=0;
+    Device* parent=bootPartition?PartitionParentDevice(bootPartition):nullptr;
+    if(!parent || !PartitionGptIdentity(bootPartition,bootGuid,&bootEntry,&bootFirst,&bootSectors) ||
+       !ValidateGpt(parent,bootGuid,bootEntry,bootFirst,bootSectors)) {
+        KPrintf("usb-system: data partitions not exposed (boot disk GPT not identified)\n");
+        return;
+    }
+    uint8_t sector[512];
+    StrictGptHeader header{};
+    const uint64_t sectors=DeviceBlockCount(parent);
+    if(!ReadExact(parent,512,sector,sizeof(sector)) ||
+       StrictGptCheckHeader(sector,512,sectors,false,header)!=StrictGptResult::Ok)return;
+    const uint32_t bytes=header.count*header.entrySize;
+    auto* entries=static_cast<uint8_t*>(kmalloc(bytes));
+    if(!entries)return;
+    if(!ReadExact(parent,header.entriesLba*512,entries,bytes)) {kfree(entries);return;}
+    const auto map=UsbDiskPlanSeals(header,entries,sectors,kRtxEncryptionTargetStartByte);
+    // Seal the whole disk outside P1, P2 and the identified P4 before any
+    // partition alias exists; P3 can then never be written through any path.
+    DeviceWriteWindow ranges[UsbDiskSealMap::MaxSealed];
+    for(uint32_t i=0;i<map.sealedCount;++i)ranges[i]={map.sealed[i].start,map.sealed[i].length};
+    if(!map.valid || !map.sealedCount || !DeviceSealRanges(parent,ranges,map.sealedCount)) {
+        KPrintf("usb-system: %s data partitions not exposed (seal map unavailable)\n",parent->name);
+        kfree(entries);
+        return;
+    }
+    for(uint32_t i=0;i<map.sealedCount;++i)
+        KPrintf("usb-system: %s sealed bytes %lu..%lu\n",parent->name,(unsigned long)map.sealed[i].start,
+                (unsigned long)(map.sealed[i].start+map.sealed[i].length));
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    // The BRKVOL lane admits its target by the boot key; it must be this P4,
+    // or its writes meet the seal (fail closed, never the other way round).
+    if(encryptedBacking.Writable()) {
+        const auto admitted=encryptedBacking.Extent();
+        if(!map.targetEntry || admitted.start!=map.target.start || admitted.length!=map.target.length)
+            KPrintf("usb-system: WARNING admitted encrypted extent %lu+%lu is not the sealed-map P4; its writes stay refused\n",
+                    (unsigned long)admitted.start,(unsigned long)admitted.length);
+    }
+#endif
+    if(map.targetEntry)
+        KPrintf("usb-system: %sp%u is the encryption target at byte %lu (unsealed; writes still need a USB write window)\n",
+                parent->name,map.targetEntry,(unsigned long)map.target.start);
+    else KPrintf("usb-system: no encryption target at byte %lu; every data partition is sealed\n",
+                 (unsigned long)kRtxEncryptionTargetStartByte);
+    // Entries 1 (boot) and 2 (BROOK_SYSTEM, private adapter) are never aliased here.
+    for(uint32_t i=2;i<header.count;++i) {
+        const uint8_t* entry=entries+uint64_t(i)*header.entrySize;
+        if(StrictAllZero(entry,16))continue;
+        Device* partition=GptRegisterEntry(parent,i+1,entry);
+        if(!partition) {
+            KPrintf("usb-system: %s entry %u not registered\n",parent->name,i+1);
+            continue;
+        }
+        if(i+1==map.targetEntry)continue;
+        if(!DeviceSealReadOnly(partition)) {
+            KPrintf("usb-system: %s alias seal failed (the disk range stays sealed)\n",partition->name);
+            continue;
+        }
+        char label[32]="usb-system: ";
+        for(uint32_t j=0;partition->name[j] && j<16;++j){label[12+j]=partition->name[j];label[13+j]=0;}
+        if(NtfsProbeDevice(partition)!=NtfsProbeResult::None)(void)NtfsAutomount(label,partition,(*nextDrive)++);
+        else KPrintf("%s sealed read-only, not mounted (not NTFS)\n",label);
+    }
+    kfree(entries);
+}
 
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
 #if defined(BROOK_VOLUME_ENCRYPTION)

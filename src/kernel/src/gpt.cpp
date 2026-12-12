@@ -286,6 +286,48 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
     return registered;
 }
 
+Device* GptRegisterEntry(Device* parentDev, uint32_t entryNumber, const uint8_t* entry) {
+    if (!parentDev || !parentDev->name || !entry || !entryNumber || entryNumber > 99 || s_partPoolNext >= PART_POOL_SIZE)
+        return nullptr;
+    GptEntry e;
+    __builtin_memcpy(&e, entry, sizeof(e));
+    const uint64_t sectors = DeviceBlockCount(parentDev) * (DeviceBlockSize(parentDev) / 512);
+    if (GuidIsZero(e.typeGuid) || e.startLba > e.endLba || e.endLba >= sectors) return nullptr;
+    char name[16];
+    uint32_t ni = 0;
+    while (parentDev->name[ni] && ni < 10) { name[ni] = parentDev->name[ni]; ++ni; }
+    name[ni++] = 'p';
+    if (entryNumber >= 10) name[ni++] = char('0' + entryNumber / 10);
+    name[ni++] = char('0' + entryNumber % 10);
+    name[ni] = 0;
+    const uint32_t slot = s_partPoolNext++;
+    PartitionPriv& pp = s_partPool[slot];
+    pp.parent = parentDev;
+    pp.startByte = e.startLba * 512;
+    pp.lengthBytes = (e.endLba + 1 - e.startLba) * 512;
+    __builtin_memcpy(pp.uniqueGuid, &e.uniqueGuid, 16);
+    pp.entryNumber = entryNumber;
+    for (uint32_t c = 0; c < 36; ++c) {
+        const uint16_t u = e.name[c];
+        pp.gptName[c] = u == 0 ? 0 : (u >= 0x20 && u < 0x7f) ? char(u) : '?';
+        if (!u) break;
+    }
+    pp.gptName[36] = 0;
+    __builtin_memcpy(pp.name, name, ni + 1);
+    Device& d = s_partDevices[slot];
+    d.ops = reinterpret_cast<const DeviceOps*>(&s_partOps);
+    d.name = pp.name;
+    d.type = DeviceType::Block;
+    d.priv = &pp;
+    if (!DeviceRegister(&d)) {   // duplicate name or full table: return the slot (boot is single-threaded)
+        if (s_partPoolNext == slot + 1) --s_partPoolNext;
+        return nullptr;
+    }
+    SerialPrintf("gpt:   %s — LBA %lu..%lu (%lu MB)\n", pp.name, (unsigned long)e.startLba,
+                 (unsigned long)e.endLba, (unsigned long)(pp.lengthBytes / (1024 * 1024)));
+    return &d;
+}
+
 uint32_t GptProbeDevice(Device* parentDev,bool includeEsp) {
     return ProbeGpt(parentDev,includeEsp,false);
 }

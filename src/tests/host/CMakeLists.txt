@@ -1374,6 +1374,8 @@ set_tests_properties(test_process_ids PROPERTIES TIMEOUT 15)
 add_host_test(test_write_admission "${BROOK_ROOT}/src/kernel/src/device.cpp"
     "${BROOK_ROOT}/src/kernel/src/gpt.cpp")
 add_host_test(test_block_write_leases)
+add_host_test(test_usb_disk_seal_map)
+target_compile_options(test_usb_disk_seal_map PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)
 target_compile_options(test_seek_position PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")

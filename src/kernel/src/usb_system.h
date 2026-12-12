@@ -9,6 +9,10 @@ struct Vnode;
 extern "C" bool UsbSystemRequested();
 void UsbSystemConfigure();
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete);
+// After UsbSystemBoot: seal the boot disk outside P1, BROOK_SYSTEM and the
+// identified encryption target (usb_disk_seal_map.h), then register entries
+// 3.. as <disk>p<N>, seal each one except the target and mount NTFS read-only.
+void UsbSystemExposeDataPartitions(uint8_t* nextDrive);
 bool UsbSystemAllowsBootUpdates(Device* disk,uint64_t start,uint64_t length);
 bool UsbSystemUasImageDefault(bool& enabled);
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
