@@ -514,6 +514,7 @@ int main()
 #else
 #include "debug_bridge_v3.h"
 #include "net.h"
+#include "boot_protocol/boot_protocol.h"
 #include "update/bridge_v3.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "rtx_pairing_worker_lease.h"
@@ -582,6 +583,9 @@ bool RdrandU64(uint64_t* out)
 }
 
 namespace brook {
+// The RTX bridge publishes the panic boot identity from this handoff; the
+// listener test has no loader-verified kernel.
+bool BootTimingHandoffVerifiedKernel(BootVerifiedKernel*) { return false; }
 uint64_t ApicTickCount(){return now;}
 extern "C" void SchedulerSleepMs(uint32_t ms){now+=ms;}
 int SockRecv(int,void* out,uint32_t len,bool)

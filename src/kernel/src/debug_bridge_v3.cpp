@@ -29,6 +29,8 @@
 #include "usb_system.h"
 #include "update/debug_pairing_state.h"
 #endif
+#include "boot_timing_runtime.h"
+#include "panic_boot_identity.h"
 
 namespace brook {
 namespace {
@@ -53,6 +55,8 @@ uint8_t bootId[16]{};
 char policySha[65]{};
 char initrdSha[65]{};
 bool authAvailable = false;
+// Panic-QR boot identity, the same record the generic bridge publishes.
+PanicBootIdentity panicIdentity;
 // Suite of the authenticated session that owns the reply writer. Read by
 // `bridge hardware caps` so a paired (suite 2) session reports suite 2.
 unsigned replySuite = BrookBridgeV3OperatorSuite;
@@ -453,6 +457,9 @@ void DebugBridgeV3Initialize()
         pairingBootReady = identityReady;
 #endif
     }
+    BootVerifiedKernel verified{};
+    if (authAvailable && BootTimingHandoffVerifiedKernel(&verified))
+        panicIdentity.Publish(verified, bootId, true);
 }
 
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
@@ -734,6 +741,7 @@ void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length)
 unsigned DebugBridgeV3OperatorKeyCount() { return OperatorCount; }
 unsigned DebugBridgeV3ReplySuite() { return __atomic_load_n(&replySuite, __ATOMIC_ACQUIRE); }
 bool DebugBridgeV3Available() { return authAvailable; }
+uint32_t DebugBridgeV3AppendBootIdentity(uint8_t* out, uint32_t capacity) { return panicIdentity.Append(out, capacity); }
 const char* DebugBridgeV3PolicySha256() { return policySha; }
 const char* DebugBridgeV3InitrdSha256() { return initrdSha; }
 

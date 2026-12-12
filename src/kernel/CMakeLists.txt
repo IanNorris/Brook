@@ -439,6 +439,7 @@ add_executable(kernel
     src/hw_inventory.cpp
     src/platform/identity.cpp
     src/platform/quirks.cpp
+    src/debug_bridge_v3_absent.cpp
     src/boot_status.cpp
     src/boot_stick.cpp
     src/boot_modules.cpp
@@ -627,7 +628,7 @@ if(BROOK_BRIDGE_V3)
     endforeach()
     string(REPLACE "\n" "\\n" operator_keys_literal "${operator_keys}")
     configure_file(src/debug_bridge_v3_keys.h.in debug_bridge_v3_keys.h @ONLY)
-    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp src/debug_bridge_v3_generic.cpp src/debug_bridge_ro.cpp "${BROOK_ROOT}/src/shared/update/bridge_v3.c")
+    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp src/debug_bridge_v3_generic.cpp src/debug_bridge_v3_status.cpp src/debug_bridge_ro.cpp "${BROOK_ROOT}/src/shared/update/bridge_v3.c")
     target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(kernel PRIVATE BROOK_BRIDGE_V3=1)
 endif()

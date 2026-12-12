@@ -41,11 +41,17 @@ void DebugBridgeV3Initialize(const BootInstallPolicy* policy);
 void DebugBridgeV3InitializeRecovery(const BootInstallRecoveryLog* policy);
 // Normal-boot identity for local pairing. It does not imply bridge admission.
 bool DebugBridgeV3ReadPairingBootId(uint8_t (&out)[16]);
-uint32_t DebugBridgeV3AppendBootIdentity(uint8_t* out, uint32_t capacity);
 #else
 void DebugBridgeV3Initialize();
 #endif
 void DebugBridgeV3MeasureInitrd(const uint8_t* bytes, uint64_t length);
+// Panic-QR boot identity record (bridge boot id + verified kernel SHA-256),
+// once the bridge is ready on a loader-verified kernel; else 0 bytes. Both
+// bridge builds publish it.
+uint32_t DebugBridgeV3AppendBootIdentity(uint8_t* out, uint32_t capacity);
+// The boot_status reason the bridge endpoint is not listening, or nullptr
+// when it is (and on bridge-less kernels, whose legacy listener is).
+const char* DebugBridgeV3StatusRefusal();
 #if defined(BROOK_GENERIC_INSTALL)
 // Immutable, raw initrd evidence measured before the writable ramdisk mounts.
 bool DebugBridgeV3MeasuredInitrd(uint8_t (&sha)[32], uint64_t& bytes);

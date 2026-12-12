@@ -9,9 +9,7 @@
 #include "spinlock.h"
 #include "string.h"
 #include "vfs.h"
-#if defined(BROOK_BRIDGE_V3)
 #include "debug_bridge_v3.h"
-#endif
 
 namespace brook {
 namespace {
@@ -244,11 +242,9 @@ extern "C" void BootStatusPrint(const char* reason)
         }
         KPrintf("\n");
     }
-#if defined(BROOK_GENERIC_INSTALL)
-    if (!DebugBridgeV3Available()) {
-        KPrintf("BRIDGE disabled by boot operator policy or unavailable boot identity\n");
+    if (const char* refusal = DebugBridgeV3StatusRefusal()) {
+        KPrintf("BRIDGE %s\n", refusal);
     } else
-#endif
     {
         // The listener binds every interface: print one endpoint per address.
         for (uint32_t i = 0; i < count; ++i) {
