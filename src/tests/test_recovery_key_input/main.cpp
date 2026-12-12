@@ -69,5 +69,44 @@ int main() {
     // Glyphs exist for every display character.
     for (const char* p = "0123456789ABCDEFGHJKMNPQRSTVWXYZ-"; *p; ++p) assert(Glyph(*p));
     assert(!Glyph('I') && !Glyph('L') && !Glyph('O') && !Glyph('U'));
+    // T2f: the text echo never reaches the console width, so a CR redraw
+    // stays on one line; the caret column points at the cursor.
+    {
+        State k;
+        char line[State::LineMax + 1];
+        unsigned caret = 0;
+        for (const unsigned columns : {20u, 40u, 80u, 100u, 128u, 200u})
+            for (const bool large : {false, true}) {
+                State e;
+                for (unsigned typed = 0; typed <= Chars; ++typed) {
+                    const unsigned n = e.TextLine(columns, large, line, caret);
+                    const unsigned width = (columns > State::LineMax ? State::LineMax + 1 : columns) - 1;
+                    assert(n == width && std::strlen(line) == n && caret < width);
+                    const std::string t(line);
+                    const std::string count = "[" + std::to_string(typed) + "/56]";
+                    assert(t.find(count) != std::string::npos);
+                    if (typed < Chars) e.Key(0, u'A');
+                }
+            }
+        Type(k, "0754");
+        // 100 columns: the whole key plus the count fits.
+        k.TextLine(100, false, line, caret);
+        assert(std::string(line).rfind("Recovery key: 0754  [4/56]", 0) == 0 && caret == 14 + 4);
+        // 80 columns without it: a window that follows the cursor.
+        for (unsigned i = 4; i < Chars; ++i) k.Key(0, u'B');
+        // 80 columns with the large rendering: count only.
+        k.TextLine(80, true, line, caret);
+        assert(std::string(line).rfind("Recovery key (see large text): [56/56]", 0) == 0);
+        k.TextLine(80, false, line, caret);
+        std::string t(line);
+        assert(t.rfind("Recovery key: <", 0) == 0 && t.find("[56/56]") != std::string::npos);
+        assert(t[caret] == ' ' || t[caret] == '>');   // cursor at the end, after the last character
+        assert(t[caret - 1] == 'B');
+        k.Key(ScanHome, 0);
+        k.TextLine(80, false, line, caret);
+        t = line;
+        assert(t.rfind("Recovery key:  0754-", 0) == 0 && caret == 15 && t[caret] == '0');
+        assert(t.find('>') != std::string::npos);
+    }
     return 0;
 }

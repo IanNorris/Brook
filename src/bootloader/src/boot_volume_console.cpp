@@ -71,29 +71,41 @@ constexpr UINT64 CredentialTimeout = 6000000000ull;   // 100 ns units
 
 using recovery_key::State;
 
-// Text line: "Recovery key: XXXX-XXXX-...  [n/56]"; the cursor is shown by the
-// large rendering (and by a caret line here when GOP is unavailable).
-void ShowRecoveryText(EFI_SYSTEM_TABLE* system, const State& key, bool caret)
-{
-    char display[recovery_key::DisplayChars + 1];
-    const unsigned column = key.Display(display);
-    char16_t line[160];
-    unsigned n = 0;
-    for (const char16_t* p = u"\rRecovery key: "; *p; ++p) line[n++] = *p;
-    for (unsigned i = 0; display[i]; ++i) line[n++] = char16_t(display[i]);
-    line[n++] = u' '; line[n++] = u' '; line[n++] = u'[';
-    if (key.length >= 10) line[n++] = char16_t(u'0' + key.length / 10);
-    line[n++] = char16_t(u'0' + key.length % 10);
-    for (const char16_t* p = u"/56]    "; *p; ++p) line[n++] = *p;
-    line[n] = 0;
-    BootVolumeMessage(system, line);
-    if (caret && system->ConOut->SetCursorPosition && system->ConOut->Mode) {
-        const INT32 row = system->ConOut->Mode->CursorRow;
-        system->ConOut->SetCursorPosition(system->ConOut, 14 + column, UINTN(row));
+// One text line, redrawn in place: at the row where it started when the
+// console can position the cursor, else after a bare CR. State::TextLine keeps
+// it narrower than the console, so it never wraps (T2e: an 80-column console
+// wrapped the 96-character line and every key press scrolled a new line).
+struct RecoveryEcho {
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL* out = nullptr;
+    unsigned columns = 80;
+    INT32 row = -1;
+
+    void Open(EFI_SYSTEM_TABLE* system)
+    {
+        out = system->ConOut;
+        UINTN cols = 0, rows = 0;
+        if (out->QueryMode && out->Mode && out->QueryMode(out, UINTN(out->Mode->Mode), &cols, &rows) == EFI_SUCCESS &&
+            cols >= 20)
+            columns = cols > State::LineMax + 1 ? State::LineMax + 1 : unsigned(cols);
+        if (out->SetCursorPosition && out->Mode && out->Mode->CursorRow >= 0) row = out->Mode->CursorRow;
     }
-    brook_crypt_wipe(display, sizeof(display));
-    brook_crypt_wipe(line, sizeof(line));
-}
+    void Show(const State& key, bool large)
+    {
+        char text[State::LineMax + 1];
+        unsigned caret = 0;
+        const unsigned n = key.TextLine(columns, large, text, caret);
+        char16_t line[State::LineMax + 2];
+        unsigned w = 0;
+        const bool placed = row >= 0 && out->SetCursorPosition(out, 0, UINTN(row)) == EFI_SUCCESS;
+        if (!placed) line[w++] = u'\r';
+        for (unsigned i = 0; i < n; ++i) line[w++] = char16_t(text[i]);
+        line[w] = 0;
+        if (out->OutputString) out->OutputString(out, reinterpret_cast<CHAR16*>(line));
+        if (!large && placed) out->SetCursorPosition(out, caret, UINTN(row));
+        brook_crypt_wipe(text, sizeof(text));
+        brook_crypt_wipe(line, sizeof(line));
+    }
+};
 
 struct LargeKey {
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = nullptr;
@@ -179,7 +191,9 @@ BootCredentialStatus ReadRecoveryKey(EFI_SYSTEM_TABLE* system, const ConsoleTime
     struct WipedState : State { ~WipedState() { Clear(); } } key;
     LargeKey large;
     const bool big = large.Open(system);
-    ShowRecoveryText(system, key, !big);
+    RecoveryEcho echo;
+    echo.Open(system);
+    echo.Show(key, big);
     large.Draw(key, true);
     ClearedKey input;
     auto result = BootCredentialStatus::Cancelled;
@@ -188,7 +202,7 @@ BootCredentialStatus ReadRecoveryKey(EFI_SYSTEM_TABLE* system, const ConsoleTime
         if (action == recovery_key::Action::Cancel) break;
         if (action == recovery_key::Action::Submit) { result = BootCredentialStatus::Ready; break; }
         if (action == recovery_key::Action::Changed || action == recovery_key::Action::Moved) {
-            ShowRecoveryText(system, key, !big);
+            echo.Show(key, big);
             large.Draw(key, true);
         }
     }

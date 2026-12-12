@@ -80,6 +80,61 @@ struct State {
         return column;
     }
 
+    // The one-line text echo, never wider than columns - 1 so the console
+    // never wraps (a wrapped line makes "\r" redraws scroll: T2e on the RTX).
+    // Full form: "Recovery key: XXXX-...-XXXX  [n/56]". When it does not fit:
+    // with the large GOP rendering only the count is shown; otherwise a
+    // window of the key that keeps the cursor visible, marked with '<'/'>'.
+    // The line is padded with spaces to clear the previous one. Returns the
+    // line length; caret receives the cursor's column in the line.
+    static constexpr unsigned LineMax = 160;
+    unsigned TextLine(unsigned columns, bool large, char (&out)[LineMax + 1], unsigned& caret) const
+    {
+        char display[DisplayChars + 1];
+        const unsigned column = Display(display);
+        unsigned shown = 0;
+        while (display[shown]) ++shown;
+        unsigned width = columns > 1 ? columns - 1 : 0;
+        if (width > LineMax) width = LineMax;
+        unsigned n = 0;
+        const auto put = [&](char c) { if (n < width) out[n++] = c; };
+        const auto puts = [&](const char* t) { while (*t) put(*t++); };
+        char count[10];
+        unsigned k = 0;
+        count[k++] = ' '; count[k++] = '[';
+        if (length >= 10) count[k++] = char('0' + length / 10);
+        count[k++] = char('0' + length % 10);
+        for (const char* t = "/56]"; *t; ++t) count[k++] = *t;
+        count[k] = 0;
+        constexpr char prefix[] = "Recovery key: ";
+        constexpr unsigned prefixChars = sizeof(prefix) - 1;
+        caret = 0;
+        if (prefixChars + shown + 1 + k <= width) {
+            puts(prefix);
+            for (unsigned i = 0; i < shown; ++i) put(display[i]);
+            caret = prefixChars + column;
+            put(' ');
+            puts(count);
+        } else if (large || width < prefixChars + k + 8) {
+            puts(large && width >= 40 ? "Recovery key (see large text):" : "Key:");
+            puts(count);
+            caret = n;
+        } else {
+            puts(prefix);
+            const unsigned room = width - prefixChars - k - 2;   // key window, '<' and '>' markers
+            const unsigned first = column + 1 > room ? column + 1 - room : 0;
+            put(first ? '<' : ' ');
+            for (unsigned i = first; i < first + room; ++i) put(i < shown ? display[i] : ' ');
+            put(first + room < shown ? '>' : ' ');
+            caret = prefixChars + 1 + (column - first);
+            puts(count);
+        }
+        while (n < width) out[n++] = ' ';
+        out[n] = 0;
+        for (auto& c : display) c = 0;
+        return n;
+    }
+
 private:
     void Remove(unsigned at)
     {
