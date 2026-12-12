@@ -9,6 +9,8 @@ namespace brook {
 // a snapshot at most once per second for the taskbar indicator.
 void DebugPresenceRequestBegin(uint32_t peer);
 void DebugPresenceRequestEnd();
+// IPv4 peer of the bridge request being dispatched (0 outside one).
+uint32_t DebugPresenceCurrentPeer();
 BridgePresenceView DebugPresenceSnapshot(uint64_t now);
 void DebugNamedPresenceSnapshot(uint64_t now, NamedPresenceSnapshot& view);
 // "bridge presence", "bridge presence beat SECONDS", "bridge presence detach".

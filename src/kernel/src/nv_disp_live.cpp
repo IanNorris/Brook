@@ -2284,6 +2284,7 @@ bool g_standbyWant = false;
 uint32_t g_standbySeconds = 600;
 uint32_t g_standbyMinutes = 10;
 uint32_t g_standbyRequestStandby = 0, g_standbyRequestWake = 0;
+bool g_standbyRequestActivity = false; // explicit wake: restart the idle timer
 
 void PublishStandbyMasksLocked()
 {
@@ -2306,6 +2307,7 @@ bool StandbyTickLocked(uint64_t now, uint64_t inputSequence, bool inhibited)
     g_standby.SetEnabled(ops, want, now);
     g_standby.requestStandby |= __atomic_exchange_n(&g_standbyRequestStandby, 0u, __ATOMIC_ACQ_REL);
     g_standby.requestWake |= __atomic_exchange_n(&g_standbyRequestWake, 0u, __ATOMIC_ACQ_REL);
+    if (__atomic_exchange_n(&g_standbyRequestActivity, false, __ATOMIC_ACQ_REL)) g_standby.idle.Reset(now);
     g_standby.Tick(ops, now, inputSequence, inhibited);
     PublishStandbyMasksLocked();
     return ops.repaint;
@@ -2645,6 +2647,12 @@ void DesktopStartThread(void*){
 } // namespace
 
 bool NvDispStandbySupported() { return __atomic_load_n(&g_standbyReady, __ATOMIC_SEQ_CST); }
+void NvDispStandbyRequestWakeAll()
+{
+    __atomic_store_n(&g_standbyRequestActivity, true, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&g_standbyRequestWake, 3u, __ATOMIC_ACQ_REL);
+}
+uint32_t NvDispStandbyBlankedHeads() { return __atomic_load_n(&g_standbyBlanked, __ATOMIC_ACQUIRE); }
 uint32_t NvDispStandbySeconds() { return __atomic_load_n(&g_standbySeconds, __ATOMIC_ACQUIRE); }
 void NvDispStandbySetSeconds(uint32_t seconds)
 {

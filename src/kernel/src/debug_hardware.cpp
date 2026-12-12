@@ -24,6 +24,9 @@
 #include "pci.h"
 #include "portio.h"
 #include "display_power.h"
+#include "display_idle.h"
+#include "klog.h"
+#include "debug_presence.h"
 #include "idle_inhibit.h"
 #include "ahci_observe.h"
 #include "ahci_readonly.h"
@@ -2384,6 +2387,39 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         if(n>=sizeof(text))n=sizeof(text)-1;
         text[n]=0;
         Reply r;r.text("{\"nic_api\":1,\"text\":");r.quoted(text);r.text("}\n");r.send();return true;
+    }
+    // Deliberate display wake/status on either backend (display_idle.h). An
+    // authenticated operator only: incidental bridge input never wakes the
+    // display, this explicit request does, and it is logged with the peer.
+    // Other `bridge hardware display ...` verbs fall through to the RTX
+    // standby handler below.
+    if(!strcmp(command,"bridge hardware display wake") || !strcmp(command,"bridge hardware display status")){
+        const bool wake=command[24]=='w';
+        if(wake && !DebugChannelReplyAuthenticated()){
+            DebugChannelSend("{\"display_error\":\"Authenticated operator required\"}\n");return true;
+        }
+        bool ok=true;
+        if(wake){
+            const uint32_t peer=DebugPresenceCurrentPeer();
+            char who[40]="bridge peer ";uint32_t n=12;
+            const auto* o=reinterpret_cast<const uint8_t*>(&peer);
+            for(unsigned i=0;i<4;++i){
+                const unsigned v=o[i];
+                if(v>=100)who[n++]=char('0'+v/100);
+                if(v>=10)who[n++]=char('0'+v/10%10);
+                who[n++]=char('0'+v%10);
+                if(i<3)who[n++]='.';
+            }
+            who[n]=0;
+            ok=DisplayIdleWake(who);
+            KLog("display: explicit wake by %s (%s)",who,ok?"ok":"failed");
+        }
+        Reply r;r.text("{\"display_api\":1,\"ok\":");r.text(ok?"true":"false");
+        r.text(",\"backend\":");r.quoted(DisplayIdleBackend());
+        const int32_t idle=DisplayIdleGet();
+        r.text(",\"idle_seconds\":");if(idle<0)r.text("null");else r.number(uint64_t(idle));
+        r.text(",\"lit\":");r.text(DisplayIdleLit()?"true":"false");
+        r.text(",\"wake_source\":\"local_input_or_explicit_bridge_wake\"}\n");r.send();return true;
     }
 #if !defined(BROOK_HOST_TEST)
     // RTX display step 2: DP AUX (nouveau auxgm200/padgm200). Only the AUX

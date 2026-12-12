@@ -77,6 +77,14 @@ void DebugPresenceRequestBegin(uint32_t peer)
     SpinLockRelease(&g_presenceLock);
 }
 
+uint32_t DebugPresenceCurrentPeer()
+{
+    SpinLockAcquire(&g_presenceLock);
+    const uint32_t peer = g_currentPeer;
+    SpinLockRelease(&g_presenceLock);
+    return peer;
+}
+
 void DebugPresenceRequestEnd()
 {
     const uint64_t now = ApicTickCount();

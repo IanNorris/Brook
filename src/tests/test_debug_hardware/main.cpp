@@ -171,6 +171,12 @@ void WmIdleInhibitRead(IdleInhibitSnapshot* out){
     out->clients[1].wmId=5;out->clients[1].pid=78;out->clients[1].count=1;std::strcpy(out->clients[1].appId,"chromium");}
 bool DisplayPowerSetOn(bool on,uint32_t seconds){++backlightCalls;backlightSeconds=seconds;backlightOn=on;return false;}
 bool DisplayPowerSetIdle(uint32_t seconds){++backlightCalls;backlightSeconds=seconds;return false;}
+unsigned displayWakes=0;
+int32_t DisplayIdleGet(){return 600;}
+const char* DisplayIdleBackend(){return "backlight";}
+bool DisplayIdleLit(){return true;}
+bool DisplayIdleWake(const char*){++displayWakes;return true;}
+uint32_t DebugPresenceCurrentPeer(){return 0;}
 ShutdownPowerCapabilities ShutdownGetPowerCapabilities(){return {true,true,false,"acpi-io8","manual","firmware","S5 unavailable"};}
 ShutdownAcStatus ShutdownGetAcStatus(){return {AcPowerSource::Unknown,false,false,false,~uint64_t{0}};}
 const char* ShutdownRequestStatus(const char*){return "Safe to power off manually";}
@@ -312,6 +318,12 @@ int main(){
     assert(handle("bridge hardware ahci-sector 3") && reply.find("5a5a5a5a")!=std::string::npos);
     assert(handle("bridge hardware ahci-sector 4") && reply.find("ahci_ro_error")!=std::string::npos);
     assert(handle("bridge hardware ahci") && reply.find("ahci_observe_api")!=std::string::npos);
+    // Explicit display wake needs an authenticated operator (none here);
+    // status is read-only and names the backend.
+    assert(handle("bridge hardware display wake") && !brook::displayWakes &&
+           reply.find("Authenticated operator required")!=std::string::npos);
+    assert(handle("bridge hardware display status") && !brook::displayWakes &&
+           reply.find("\"backend\":\"backlight\"")!=std::string::npos && reply.find("\"idle_seconds\":600")!=std::string::npos);
     assert(handle("bridge hardware backlight status") && !backlightCalls && reply.find("\"available\":false")!=std::string::npos);
     assert(reply.find("\"idle_inhibit\":{\"inhibited\":false,\"checked_ms\":0,\"windows\":1,\"inhibitors\":2,\"hidden_windows\":1,\"hidden_inhibitors\":1,\"clients\":[{\"wm\":3,\"pid\":77,\"count\":2,\"visible\":true,\"app_id\":\"firefox\",\"title\":\"Netflix \\\"x\\\"\"},{\"wm\":5,\"pid\":78,\"count\":1,\"visible\":false,\"app_id\":\"chromium\",\"title\":\"\"}]}")!=std::string::npos);
     assert(handle("bridge hardware backlight off 10") && backlightCalls==1 && backlightSeconds==10 && !backlightOn);

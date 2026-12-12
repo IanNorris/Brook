@@ -2,6 +2,7 @@
 #include "display_idle.h"
 #include "display_power.h"
 #include "../../shared/brook_display_idle.h"
+#include "serial.h"
 
 namespace brook {
 
@@ -11,6 +12,8 @@ __attribute__((weak)) bool NvDispStandbyEnabled() { return false; }
 __attribute__((weak)) void NvDispStandbySetEnabled(bool) {}
 __attribute__((weak)) uint32_t NvDispStandbySeconds() { return 0; }
 __attribute__((weak)) void NvDispStandbySetSeconds(uint32_t) {}
+__attribute__((weak)) void NvDispStandbyRequestWakeAll() {}
+__attribute__((weak)) uint32_t NvDispStandbyBlankedHeads() { return 0; }
 
 namespace {
 // UINT32_MAX = no preference this boot. Sequentially consistent with the
@@ -50,6 +53,25 @@ bool DisplayIdleSet(uint32_t seconds) {
         return true;
     }
     return false;
+}
+
+bool DisplayIdleWake(const char* who) {
+    const char* backend = DisplayIdleBackend();
+    bool ok = false;
+    if (DisplayPowerGetIdle() >= 0) ok = DisplayPowerSetOn(true); // also restarts the idle timer
+    else if (NvDispStandbySupported()) {
+        NvDispStandbyRequestWakeAll();
+        ok = true;
+    }
+    SerialPrintf("display: explicit wake by %s via %s: %s\n", who ? who : "unknown", backend,
+                 ok ? "ok" : "failed");
+    return ok;
+}
+
+bool DisplayIdleLit() {
+    if (DisplayPowerGetIdle() >= 0) return DisplayPowerRead().on;
+    if (NvDispStandbySupported()) return NvDispStandbyBlankedHeads() == 0;
+    return true;
 }
 
 } // namespace brook

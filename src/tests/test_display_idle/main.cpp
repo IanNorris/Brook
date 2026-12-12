@@ -1,6 +1,7 @@
 // One display-idle preference over two backends (display_idle.h): the Intel
 // backlight (Dell) and DisplayPort monitor standby (RTX), with fakes.
 #include "display_idle.h"
+#include "display_power.h"
 #include "../../shared/brook_display_idle.h"
 #include <cassert>
 #include <cstdio>
@@ -9,8 +10,8 @@
 namespace {
 bool backlightReady = false;
 uint32_t backlightSeconds = 0;
-bool standbyReady = false, standbyOn = false;
-uint32_t standbySeconds = 600;
+bool standbyReady = false, standbyOn = false, backlightOn = true;
+uint32_t standbySeconds = 600, standbyBlanked = 0, standbyWakes = 0;
 } // namespace
 
 namespace brook {
@@ -21,6 +22,11 @@ bool NvDispStandbyEnabled() { return standbyOn; }
 void NvDispStandbySetEnabled(bool on) { standbyOn = on; }
 uint32_t NvDispStandbySeconds() { return standbySeconds; }
 void NvDispStandbySetSeconds(uint32_t seconds) { standbySeconds = seconds; }
+void NvDispStandbyRequestWakeAll() { ++standbyWakes; standbyBlanked = 0; }
+uint32_t NvDispStandbyBlankedHeads() { return standbyBlanked; }
+bool DisplayPowerSetOn(bool on, uint32_t) { backlightOn = on; return true; }
+DisplayPowerStatus DisplayPowerRead() { DisplayPowerStatus s{}; s.on = backlightOn; return s; }
+extern "C" void SerialPrintf(const char*, ...) {}
 } // namespace brook
 
 using namespace brook;
@@ -55,5 +61,17 @@ int main() {
     assert(DisplayIdleSet(0) && !standbyOn && standbySeconds == 1800 && DisplayIdleGet() == 0);
     assert(DisplayIdleSet(300) && standbyOn && DisplayIdleGet() == 300);
     assert(DisplayIdlePreference(pref) && pref == 300);
+    // Explicit (authenticated bridge) wake: standby heads wake, timer restarts.
+    standbyBlanked = 3;
+    assert(!DisplayIdleLit());
+    assert(DisplayIdleWake("test") && standbyWakes == 1 && DisplayIdleLit());
+    // On the Dell the backlight is lit again.
+    backlightReady = true;
+    backlightOn = false;
+    assert(!DisplayIdleLit() && DisplayIdleWake("test") && backlightOn && DisplayIdleLit());
+    assert(standbyWakes == 1);
+    // No backend: nothing to wake.
+    backlightReady = standbyReady = false;
+    assert(!DisplayIdleWake("test") && DisplayIdleLit());
     std::puts("test_display_idle: ok");
 }

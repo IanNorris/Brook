@@ -22,6 +22,12 @@ bool DisplayIdleSet(uint32_t seconds);
 bool DisplayIdlePreference(uint32_t& seconds);
 // "backlight", "dp-standby" or "none".
 const char* DisplayIdleBackend();
+// Deliberate wake (authenticated `bridge hardware display wake`): light the
+// panel or wake every standby head and restart the idle timer, logging
+// `who`. Incidental bridge input never wakes the display; this does.
+bool DisplayIdleWake(const char* who);
+// Whether the display is currently lit (false while blanked / in standby).
+bool DisplayIdleLit();
 
 // Monitor-standby backend hooks (nv_disp_live.cpp on NVIDIA display kernels;
 // weak "unsupported" defaults in display_idle.cpp elsewhere).
@@ -30,5 +36,7 @@ bool NvDispStandbyEnabled();
 void NvDispStandbySetEnabled(bool on);
 uint32_t NvDispStandbySeconds();
 void NvDispStandbySetSeconds(uint32_t seconds);
+void NvDispStandbyRequestWakeAll(); // wake every head, restart the idle timer
+uint32_t NvDispStandbyBlankedHeads();
 
 } // namespace brook
