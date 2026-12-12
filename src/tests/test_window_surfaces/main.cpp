@@ -237,6 +237,7 @@ bool CompositorGetOutputRect(uint32_t index,OutputRect* rect) {
     OutputLayout l;CompositorGetOutputs(l);if(!l.enabled(index))return false;if(rect)*rect=l.rect(index);return true;
 }
 OutputRect CompositorPrimaryOutputRect() { OutputLayout l;CompositorGetOutputs(l);return l.rect(0); }
+bool DisplayIdleSet(uint32_t) { return true; }
 }
 extern "C" void KernelPanic(const char*,...) { std::abort(); }
 

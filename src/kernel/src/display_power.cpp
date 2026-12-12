@@ -32,13 +32,8 @@ void Write(void*,uint32_t offset,uint32_t value) {
 }
 BacklightIo io{nullptr,Read,Write};
 
-uint64_t ActivitySequence() {
-#if defined(BROOK_GENERIC_INSTALL)
-    return InputLatestLocalSequence();
-#else
-    return InputLatestSequence();
-#endif
-}
+// Only local input counts as activity (display_idle.h).
+uint64_t ActivitySequence() { return InputLatestLocalSequence(); }
 
 bool DeviceRange(const BootProtocol* boot,uint64_t base) {
     if(!base || (base&4095) || base>~uint64_t{0}-4096)return false;
@@ -88,10 +83,10 @@ void DisplayPowerConfigure(const BootProtocol* boot) {
     if(!cpuPage || !pchPage){backlight.reason="Backlight register mapping failed";return;}
     backlight.Probe(io);
     policy.Reset(ApicTickCount(),ActivitySequence());
-#if defined(BROOK_GENERIC_INSTALL)
+    // Display idle is on by default wherever the backlight backend qualifies
+    // (Ian, 12 Dec, answer 4), except Recovery and headless boots.
     if(backlight.ready && BootHasTiming(boot) && !(boot->timing.flags & BootTimingRecovery) &&
        !BootIsHeadless(boot)) policy.timeoutSeconds=BROOK_DISPLAY_IDLE_DEFAULT;
-#endif
     // The existing explicit boot marker still overrides the platform default.
     if(backlight.ready)if(auto* file=VfsOpen("/etc/display-idle-seconds",VFS_O_STREAM)){
         char data[8]{};uint64_t offset=0;VnodeStat st{};uint32_t seconds=0;
@@ -122,14 +117,12 @@ bool DisplayPowerSetIdle(uint32_t seconds) {
     const bool result=controller.SetIdle(io,seconds,ApicTickCount(),ActivitySequence());
     SpinLockRelease(&lock);return result;
 }
-#if defined(BROOK_GENERIC_INSTALL)
 int32_t DisplayPowerGetIdle() {
     SpinLockAcquire(&lock);
     const int32_t seconds=backlight.ready?static_cast<int32_t>(policy.timeoutSeconds):-1;
     SpinLockRelease(&lock);
     return seconds;
 }
-#endif
 void DisplayPowerTick(uint64_t now,uint64_t inputSequence) {
     if(!backlight.ready)return;
     // Only the compositor thread ticks. The WM mutex is taken here, outside

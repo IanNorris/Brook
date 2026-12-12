@@ -175,9 +175,8 @@ extern "C" void InputWakeWaiters();
 extern "C" uint64_t InputNextSequence(bool dropped);
 extern "C" void InputMarkPointerIngress(uint8_t type);
 uint64_t InputLatestSequence();
-#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
+// Events from local devices only (not the bridge): display-idle activity.
 uint64_t InputLatestLocalSequence();
-#endif
 uint64_t InputDroppedEvents();
 // Only the authenticated bridge's button ingress records this latch. Its
 // publication precedes the input event becoming readable by the compositor.

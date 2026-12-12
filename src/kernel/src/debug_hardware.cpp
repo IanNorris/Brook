@@ -1121,7 +1121,7 @@ void DpIdleWorker(void*){
     SpinLockAcquire(&g_dpIdleLock);
     if(!g_dpIdle.seconds){
         g_dpIdle.seconds=configured;
-        g_dpIdle.seq=InputLatestSequence();
+        g_dpIdle.seq=InputLatestLocalSequence();
         g_dpIdle.lastActivityMs=ApicTickCount();
     }
     SpinLockRelease(&g_dpIdleLock);
@@ -1130,7 +1130,7 @@ void DpIdleWorker(void*){
     for(;;){
         SchedulerSleepMs(DpIdleBlankedAux()!=~0u?20:250);
         SpinLockAcquire(&g_dpIdleLock);
-        const uint64_t now=ApicTickCount(),seq=InputLatestSequence();
+        const uint64_t now=ApicTickCount(),seq=InputLatestLocalSequence(); // local input only
         if(seq!=g_dpIdle.seq){g_dpIdle.seq=seq;g_dpIdle.lastActivityMs=now;if(g_dpIdle.blanked)g_dpIdle.wakeRequested=true;
             else if(g_dpIdle.watch)g_dpIdle.linkCheckPending=true;}
         const bool managed=NvDispDpWatchOwnsAux(g_dpIdle.ch);
@@ -1254,7 +1254,7 @@ void DpIdleCommand(const char* p){
         ok=ok&&Decimal(p,link)&&(link==1||link==2)&&!*p;
         if(ok){if(DpIdleBlankedAux()!=~0u&&ch!=g_dpIdle.ch)ok=false;
             else{g_dpIdle.seconds=secs;g_dpIdle.ch=ch;g_dpIdle.sor=sor;g_dpIdle.link=link;g_dpIdle.watch=true;
-                g_dpIdle.seq=InputLatestSequence();g_dpIdle.lastActivityMs=ApicTickCount();}}
+                g_dpIdle.seq=InputLatestLocalSequence();g_dpIdle.lastActivityMs=ApicTickCount();}}
     }
     else ok=false;
     const bool started=g_dpIdle.threadStarted;

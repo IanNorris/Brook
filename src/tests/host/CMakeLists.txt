@@ -1602,6 +1602,8 @@ target_compile_options(test_platform_identity PRIVATE -UNDEBUG -DBROOK_HOST_TEST
 add_host_test(test_platform_quirks)
 target_compile_options(test_platform_quirks PRIVATE -UNDEBUG -DBROOK_HOST_TEST
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
+add_host_test(test_display_idle "${BROOK_ROOT}/src/kernel/src/display_idle.cpp")
+target_compile_options(test_display_idle PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_cpu_idle_policy)
 target_compile_options(test_cpu_idle_policy PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 

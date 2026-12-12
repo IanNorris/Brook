@@ -36,6 +36,7 @@ bool CompositorGetOutputRect(uint32_t index,OutputRect* rect) {
     OutputLayout l;CompositorGetOutputs(l);if(!l.enabled(index))return false;if(rect)*rect=l.rect(index);return true;
 }
 OutputRect CompositorPrimaryOutputRect() { OutputLayout l;CompositorGetOutputs(l);return l.rect(0); }
+bool DisplayIdleSet(uint32_t) { return true; }
 TerminalResizeResult TerminalResizeForProcess(uint16_t,uint64_t,uint32_t,uint32_t) { return TerminalResizeResult::NotOwned; }
 extern "C" void MouseGetPosition(int32_t* x,int32_t* y) { *x=mouseX;*y=mouseY; }
 extern "C" void MouseSetPosition(int32_t x,int32_t y) { mouseX=x;mouseY=y; }

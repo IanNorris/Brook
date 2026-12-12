@@ -17,6 +17,7 @@
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
 #include "nv_disp_live.h"
+#include "display_idle.h"
 #include "input.h"
 #include "nv_glass_capture.h"
 #include "session_lock.h"
@@ -2412,7 +2413,8 @@ void DpWatchThread(void*)
         if (!ShutdownLaunchAllowed()) return;
         // Idle inhibitors take the WM mutex: sample them outside the nv-aux
         // lock, at most once a second.
-        const uint64_t inputSequence = InputLatestSequence();
+        // Only local input wakes the monitors (display_idle.h).
+        const uint64_t inputSequence = InputLatestLocalSequence();
         static uint64_t inhibitAt = 0;
         static bool inhibited = false;
         const bool standby = __atomic_load_n(&g_standbyReady, __ATOMIC_ACQUIRE);
@@ -2500,7 +2502,15 @@ void StandbyBootPolicy()
     }
     NvDispStandbySetMinutes(value);
     NvDispStandbySetEnabled(on);
-    __atomic_store_n(&g_standbyReady, true, __ATOMIC_RELEASE);
+    // Ready before reading the Settings display-idle preference (seq-cst
+    // pairs with DisplayIdleSet: one of the two applies a racing preference).
+    __atomic_store_n(&g_standbyReady, true, __ATOMIC_SEQ_CST);
+    uint32_t preference = 0;
+    if (DisplayIdlePreference(preference)) {
+        if (preference) NvDispStandbySetSeconds(preference);
+        NvDispStandbySetEnabled(preference != 0);
+        KPrintf("nv-standby: Settings display idle %u s overrides the boot policy\n", preference);
+    }
     if (request.data) BootFeatureApplied(flag);
     if (minutes.data) BootFeatureApplied(minutesFlag);
     KPrintf("nv-standby: boot policy %s after %u min (%s)\n", on ? "on" : "off", value,
@@ -2634,7 +2644,14 @@ void DesktopStartThread(void*){
 
 } // namespace
 
-bool NvDispStandbySupported() { return __atomic_load_n(&g_standbyReady, __ATOMIC_ACQUIRE); }
+bool NvDispStandbySupported() { return __atomic_load_n(&g_standbyReady, __ATOMIC_SEQ_CST); }
+uint32_t NvDispStandbySeconds() { return __atomic_load_n(&g_standbySeconds, __ATOMIC_ACQUIRE); }
+void NvDispStandbySetSeconds(uint32_t seconds)
+{
+    if (!seconds || seconds > 86400) return;
+    __atomic_store_n(&g_standbySeconds, seconds, __ATOMIC_RELEASE);
+    if (seconds % 60 == 0) __atomic_store_n(&g_standbyMinutes, seconds / 60, __ATOMIC_RELEASE);
+}
 bool NvDispStandbyEnabled() { return __atomic_load_n(&g_standbyWant, __ATOMIC_ACQUIRE); }
 void NvDispStandbySetEnabled(bool on) { __atomic_store_n(&g_standbyWant, on, __ATOMIC_RELEASE); }
 unsigned NvDispStandbyMinutes() { return __atomic_load_n(&g_standbyMinutes, __ATOMIC_ACQUIRE); }
