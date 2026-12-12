@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check artifact binding and app requirement handling for a kernel manifest."""
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
+from boot_encryption_signing_bytes import signing_bytes
 from kernel_capabilities import (
     ELF_HEADER,
     SECTION_HEADER,
@@ -36,6 +38,25 @@ def fake_kernel(declaration, *, section_flags=0):
 
 
 class KernelCapabilitiesTest(unittest.TestCase):
+    def test_boot_encryption_signing_bytes_require_real_consumer_marker(self):
+        elf = fake_kernel(b'{"brkvol-key-handoff":1}\0')
+        initrd = b"exact raw initrd"
+        payload = signing_bytes(elf, initrd, 5)
+        self.assertEqual(len(payload), 92)
+        self.assertEqual(payload[:16], b"BROOK-ENC-BOOT2\0")
+        self.assertEqual(payload[16:28], b"\x01\0\0\0\x05\0\0\0\x01\0\0\0")
+        self.assertEqual(payload[28:60], hashlib.sha256(elf).digest())
+        self.assertEqual(payload[60:92], hashlib.sha256(initrd).digest())
+        self.assertNotEqual(payload, signing_bytes(elf, initrd + b"\0", 5))
+        self.assertNotEqual(payload, signing_bytes(elf + b"\0", initrd, 5))
+        for absent in (None, b'{"other":1}\0', b'{"brkvol-key-handoff":2}\0'):
+            with self.assertRaises(ValueError):
+                signing_bytes(fake_kernel(absent), initrd, 5)
+        with self.assertRaises(ValueError):
+            signing_bytes(b"BRKCMP01" + elf, initrd, 5)
+        with self.assertRaises(ValueError):
+            signing_bytes(elf, b"BRKCMP01" + initrd, 5)
+
     def test_version_requirement_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             kernel = Path(folder) / "BROOK.elf"

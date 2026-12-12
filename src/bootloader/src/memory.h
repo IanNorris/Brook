@@ -20,7 +20,9 @@ void FreePages(EFI_BOOT_SERVICES* bootServices, EFI_PHYSICAL_ADDRESS address, UI
 UINTN BuildMemoryMap(
     EFI_BOOT_SERVICES*         bootServices,
     brook::MemoryDescriptor**  outMap,
-    UINT32*                    outCount);
+    UINT32*                    outCount,
+    EFI_PHYSICAL_ADDRESS       volumeKeyPage = 0,
+    bool*                      volumeKeyMarked = nullptr);
 
 } // namespace bootloader
 } // namespace brook

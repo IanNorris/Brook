@@ -3,6 +3,10 @@
 #include "strict_gpt_inventory.h"
 #include "kprintf.h"
 #include "serial.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "boot_volume_key.h"
+#include "memory/heap.h"
+#endif
 
 // GPT on-disk structures (LBA 1 = primary header, LBA 2+ = entries).
 
@@ -303,5 +307,44 @@ uint32_t MbrProbeDevice(Device* parentDev) {
     }
     return registered;
 }
+
+#if defined(BROOK_VOLUME_ENCRYPTION)
+bool PartitionVerifiedVolumeIdentity(Device* partition, BootVolumeKeyIdentity& identity)
+{
+    auto* parent = PartitionParentDevice(partition);
+    if (!parent || DeviceBlockSize(parent) != 512 ||
+        !PartitionGptIdentity(partition, identity.partitionGuid, &identity.partitionNumber,
+                              &identity.firstLba, &identity.sectors)) return false;
+    const uint64_t sectors = DeviceBlockCount(parent);
+    if (sectors < 68 || sectors > ~uint64_t{0} / 512) return false;
+    const auto read = [&](uint64_t lba, uint8_t* bytes, uint32_t count) {
+        return parent->ops->read(parent, lba * 512, bytes, count) == int(count);
+    };
+    alignas(16) uint8_t sector[512];
+    StrictGptHeader primary{}, backup{};
+    if (!read(0, sector, sizeof sector) || StrictGptProtectiveMbr(sector, sectors) != StrictMbrResult::Protective ||
+        !read(1, sector, sizeof sector) ||
+        StrictGptCheckHeader(sector, 512, sectors, false, primary) != StrictGptResult::Ok ||
+        !read(sectors - 1, sector, sizeof sector) ||
+        StrictGptCheckHeader(sector, 512, sectors, true, backup) != StrictGptResult::Ok ||
+        primary.count != backup.count || primary.entrySize != backup.entrySize ||
+        identity.partitionNumber > primary.count) return false;
+
+    const uint32_t bytes = primary.count * primary.entrySize;
+    auto* entries = static_cast<uint8_t*>(kmalloc(2 * bytes));
+    if (!entries) return false;
+    const auto* entry = entries + (identity.partitionNumber - 1) * primary.entrySize;
+    const bool valid = read(primary.entriesLba, entries, bytes) && read(backup.entriesLba, entries + bytes, bytes) &&
+                       StrictGptCheckCopies(primary, entries, backup, entries + bytes, bytes) == StrictGptResult::Ok &&
+                       !StrictAllZero(entry, 16) &&
+                       !BootVolumeEqual(entry, reinterpret_cast<const uint8_t*>(&GPT_TYPE_EFI_SYSTEM), 16) &&
+                       BootVolumeEqual(entry + 16, identity.partitionGuid, 16) &&
+                       StrictLe64(entry + 32) == identity.firstLba &&
+                       StrictLe64(entry + 40) - identity.firstLba + 1 == identity.sectors;
+    kfree(entries);
+    if (valid) __builtin_memcpy(identity.diskGuid, primary.diskGuid, sizeof identity.diskGuid);
+    return valid;
+}
+#endif
 
 } // namespace brook

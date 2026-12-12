@@ -1478,8 +1478,70 @@ target_compile_options(test_acpi_tables PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/s
     "-iquote${BROOK_ROOT}/src/shared/boot_protocol" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
 
+add_host_test(test_boot_volume_key)
+target_compile_options(test_boot_volume_key PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_boot_volume_descriptor)
+target_compile_options(test_boot_volume_descriptor PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+
 add_host_test(test_tpm_wire)
 target_compile_options(test_tpm_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
+
+# BRKVOL1 encrypted volumes and the TPM 2.0 seal library (claude/tpm-encryption-11dec).
+set(BROOK_CRYPT_SOURCES
+    "${BROOK_ROOT}/src/shared/crypt/crypt_prims.c"
+    "${BROOK_ROOT}/src/shared/crypt/brkvol.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_enc.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/aes_ct64_dec.c"
+    "${BROOK_ROOT}/src/third_party/bearssl/ghash_ctmul64.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+add_library(brook_crypt_host STATIC ${BROOK_CRYPT_SOURCES})
+target_compile_options(brook_crypt_host PRIVATE -Wall -Wextra -Werror -O2)
+add_host_test(test_boot_encryption_authority "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp")
+target_link_libraries(test_boot_encryption_authority PRIVATE brook_crypt_host)
+add_host_test(test_boot_encryption_measurement "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_encryption_measurement.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_tcg2.c"
+    "${BROOK_ROOT}/src/tests/test_boot_encryption_measurement/fixture.c")
+target_include_directories(test_boot_encryption_measurement PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
+    "${BROOK_ROOT}/src/bootloader/src")
+target_compile_options(test_boot_encryption_measurement PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+target_link_libraries(test_boot_encryption_measurement PRIVATE brook_crypt_host)
+add_host_test(test_boot_volume_unlock
+    "${BROOK_ROOT}/src/shared/update/boot_encryption_authority.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_encryption_measurement.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_tcg2.c"
+    "${BROOK_ROOT}/src/bootloader/src/boot_volume_console.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_volume_unlock.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp"
+    "${BROOK_ROOT}/src/tests/test_boot_encryption_measurement/fixture.c")
+target_include_directories(test_boot_volume_unlock PRIVATE
+    "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
+    "${BROOK_ROOT}/src/bootloader/src")
+target_compile_options(test_boot_volume_unlock PRIVATE "-iquote${BROOK_ROOT}/src/shared")
+target_compile_definitions(test_boot_volume_unlock PRIVATE
+    BROOK_BOOT_ENCRYPTION_VOLUME_V1="1100000000000000000000000000000022000000000000000000000000000000330000000000000000000000000000000200000000100000000000000010000000000000")
+target_link_libraries(test_boot_volume_unlock PRIVATE brook_crypt_host)
+add_host_test(test_brkvol)
+target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
+target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")
+add_host_test(test_usb_encrypted_backing)
+target_link_libraries(test_usb_encrypted_backing PRIVATE brook_crypt_host)
+target_compile_options(test_usb_encrypted_backing PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_executable(brkvolctl "${BROOK_ROOT}/tools/brookvol/brkvolctl.cpp")
+target_link_libraries(brkvolctl PRIVATE brook_crypt_host)
+target_compile_options(brkvolctl PRIVATE -Wall -Wextra -Werror -O2)
+add_test(NAME test_brkvolctl COMMAND bash "${BROOK_ROOT}/tools/brookvol/test_brkvolctl.sh" $<TARGET_FILE:brkvolctl>)
+add_host_test(test_tpm2_seal
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_client.cpp"
+    "${BROOK_ROOT}/src/kernel/src/tpm2/tpm2_brkvol.cpp")
+target_link_libraries(test_tpm2_seal PRIVATE brook_crypt_host)
+target_compile_options(test_tpm2_seal PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+target_compile_definitions(test_tpm2_seal PRIVATE
+    "BROOK_TPM2_TRANSCRIPT=\"${BROOK_ROOT}/src/tests/test_tpm2_seal/transcript.txt\"")
 
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")

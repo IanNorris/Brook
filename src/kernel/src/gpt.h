@@ -53,4 +53,11 @@ bool PartitionGptIdentity(Device* partition, uint8_t guid[16], uint32_t* entryNu
 // GPT partition name (printable ASCII; other UTF-16 units become '?').
 bool PartitionGptName(Device* partition, char out[37]);
 
+#if defined(BROOK_VOLUME_ENCRYPTION)
+struct BootVolumeKeyIdentity;
+// Verify the live parent GPT, including the backup, then compare the exact
+// registered partition to its entry. Caller obtains the volume UUID itself.
+bool PartitionVerifiedVolumeIdentity(Device* partition, BootVolumeKeyIdentity& identity);
+#endif
+
 } // namespace brook

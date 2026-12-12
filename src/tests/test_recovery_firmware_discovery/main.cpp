@@ -67,7 +67,7 @@ int main() {
     std::memcpy(otherPath,diskPath,10);otherPath[4]=1;
     RecoveryFirmwareDisk result{};
     assert(RecoveryFindFirmwareDisk(image,&bs,result) && result.handle==parent && result.whole==&disk && result.esp==&esp);
-    assert(result.espPath.first==2048 && result.espPath.sectors==2048 && freed==1);
+    assert(result.espPath.first==2048 && result.espPath.sectors==2048 && !result.espPath.usb && freed==1);
     nested=true;assert(RecoveryFindFirmwareDisk(image,&bs,result));nested=false;
     duplicate=true;if(duplicate)std::memcpy(otherPath,diskPath,10);
     assert(!RecoveryFindFirmwareDisk(image,&bs,result) && !result.handle && freed==3);
@@ -101,4 +101,7 @@ int main() {
     changeRead=false;diskMedia.MediaId--;
     assert(pagesFreed==4);
     espPath[49]=1;assert(!RecoveryFindFirmwareDisk(image,&bs,result));
+    espPath[49]=0xff;
+    espPath[0]=diskPath[0]=3;espPath[1]=diskPath[1]=5;
+    assert(RecoveryFindFirmwareDisk(image,&bs,result) && result.espPath.usb);
 }

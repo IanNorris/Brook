@@ -13,7 +13,7 @@ struct RecoveryDiskIdentity {
     uint64_t espFirst, espLast, dataFirst, dataSectors;
     uint32_t espPartitionNumber;
 };
-struct RecoveryDataPartition { uint64_t first = 0, sectors = 0; };
+struct RecoveryDataPartition { uint64_t first = 0, sectors = 0; uint32_t number = 0; };
 
 inline bool RecoveryGuidEqual(const uint8_t* a, const uint8_t* b) {
     if (!a || !b) return false;
@@ -53,7 +53,7 @@ inline bool RecoveryLocateData(const uint8_t* mbr, const uint8_t* primary,
             const uint64_t first=StrictLe64(e+32),last=StrictLe64(e+40);
             if (last<first || last-first==~uint64_t{0} || first!=id.dataFirst ||
                 last-first+1!=id.dataSectors) return false;
-            found={first,last-first+1};data=true;
+            found={first,last-first+1,i+1};data=true;
         }
     }
     if (!esp || !data || found.sectors>~uint64_t{0}/512) return false;

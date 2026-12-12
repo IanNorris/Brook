@@ -2,25 +2,13 @@
 #include "memory.h"
 
 #if defined(BROOK_BOOT_COMPRESSION_KEY)
+#include "boot_public_key.h"
 #include "monocypher-ed25519.h"
 
 extern "C" int LZ4_decompress_safe(const char*, char*, int, int);
 
 namespace {
-constexpr uint8_t HexNibble(char ch)
-{
-    return ch <= '9' ? uint8_t(ch - '0') : uint8_t(ch - 'a' + 10);
-}
-
-struct BootPublicKey {
-    uint8_t bytes[32];
-    constexpr BootPublicKey(const char (&hex)[65]) : bytes{}
-    {
-        for (unsigned i = 0; i < 32; ++i)
-            bytes[i] = uint8_t(HexNibble(hex[i * 2]) * 16 + HexNibble(hex[i * 2 + 1]));
-    }
-};
-constexpr BootPublicKey PublicKey(BROOK_BOOT_COMPRESSION_KEY);
+constexpr brook::bootloader::BootPublicKey PublicKey(BROOK_BOOT_COMPRESSION_KEY);
 }
 #endif
 

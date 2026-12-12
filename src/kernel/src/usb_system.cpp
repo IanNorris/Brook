@@ -1,5 +1,9 @@
 #include "usb_system.h"
 #include "usb_system_layout.h"
+#if defined(BROOK_VOLUME_ENCRYPTION)
+#include "cryptvol.h"
+#include "usb_encrypted_backing.h"
+#endif
 #include "apic.h"
 #include "audio.h"
 
@@ -36,11 +40,15 @@
 #endif
 
 namespace brook {
+struct BootVolumeKeyIdentity;
 namespace {
 UsbSystemStatus boot;
 UsbSystemRecord record;
 LargeDataSession session;
 Device* disk;
+#if defined(BROOK_VOLUME_ENCRYPTION)
+UsbEncryptedBacking encryptedBacking;
+#endif
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 UsbSystemPairingBacking pairingBacking;
 #endif
@@ -229,7 +237,8 @@ bool Fail(const char* stage,int error) {
     return false;
 }
 
-bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint64_t first,uint64_t count) {
+bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint64_t first,uint64_t count,
+                 BootVolumeKeyIdentity* encrypted=nullptr) {
     if(!parent || DeviceBlockSize(parent)!=512)return false;
     const uint64_t sectors=DeviceBlockCount(parent);
     if(sectors<68 || sectors>uint64_t(0xffffffffu)+1)return false;
@@ -249,6 +258,9 @@ bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint6
         ReadExact(parent,backup.entriesLba*512,entries+bytes,bytes) &&
         StrictGptCheckCopies(primary,entries,backup,entries+bytes,bytes)==StrictGptResult::Ok &&
         UsbSystemEntriesMatch(primary,entries,bootEntry,bootGuid,first,count,record);
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    if (ok && encrypted) *encrypted = UsbEncryptedPartition(primary, entries, KernelBootVolumeKey());
+#endif
     kfree(entries);
     return ok;
 }
@@ -654,6 +666,9 @@ void RepairWorker(void*) {
 }
 
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    UsbEncryptedBootKeyGuard clearBootKey{KernelBootVolumeKey()};
+#endif
     auto phase=MountClockNs();
     if(!boot.parsed || !nextDrive)return Fail("record",-22);
     if(!scanComplete)return Fail("boot-volume-scan",-19);
@@ -713,8 +728,16 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
     const auto identifyStart=MountClockNs();
     if(transport && transport!=-95) {ReleaseChecker();return Fail("storage-transport",transport);}
     // The extent must classify exactly as it did before the transport change.
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    BootVolumeKeyIdentity encrypted{};
+    const bool explicitlyEnabled = requestedUas.data && features::Matches(requestedUas, "on");
+    auto* encryptedCandidate = UsbEncryptedTransportAllowed(transport, selected, explicitlyEnabled, needsCheck)
+        ? &encrypted : nullptr;
+#else
+    BootVolumeKeyIdentity* encryptedCandidate = nullptr;
+#endif
     if((!transport || selected.observed != UsbSystemTransport::Unknown) &&
-       (!ValidateGpt(disk,bootGuid,bootEntry,bootFirst,bootSectors) || ReadState()!=state)) {
+       (!ValidateGpt(disk,bootGuid,bootEntry,bootFirst,bootSectors,encryptedCandidate) || ReadState()!=state)) {
         ReleaseChecker();
         return Fail("storage-transport-identity",-22);
     }
@@ -735,7 +758,13 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
         boot.stage="filesystem-check";boot.fsck="pending";
         return false;
     }
-    return Activate(drive);
+    const bool activated = Activate(drive);
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    if (activated && encrypted.partitionNumber && !IsUncertain())
+        if (auto* view = encryptedBacking.Bind(disk, encrypted, ready))
+            CryptVolMountUsbBacking(view, encrypted, nextDrive);
+#endif
+    return activated;
 }
 
 bool UsbSystemRepairPending() {return fsckPending;}

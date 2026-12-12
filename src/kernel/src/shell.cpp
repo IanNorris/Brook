@@ -57,6 +57,7 @@
 #include "tpm.h"
 #include "gpu_presentation_policy.h"
 #include "intel_bdw_scanout.h"
+#include "cryptvol.h"
 
 // Strace control (defined in syscall.cpp)
 bool StraceEnablePid(uint32_t pid, bool enable, uint32_t filter = 0);
@@ -1524,6 +1525,9 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
 
     // TPM GetCapability sample (lockout counter); never any other TPM command.
     if(StrEq(cmd,"tpminfo")) {TpmLogInfo("console");return 0;}
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    if(StrEq(cmd,"cryptvol")) return CryptVolCommand(argc,argv);
+#endif
 
     // Cooperative desktop lifecycle; never discard unsaved application work.
     if(StrEq(cmd,"shutdown")||StrEq(cmd,"halt")||StrEq(cmd,"reboot")) {

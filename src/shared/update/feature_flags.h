@@ -185,6 +185,14 @@ inline constexpr Flag kFlags[] = {
      Kind::Choice, "10", nullptr, "1|5|10|15|30", 0, ApplyKind::Live, LiveControl::NvidiaDisplayStandbyMinutes},
     {"nv-glass-occluded-throttle", "Slow frame callbacks for fully covered or minimized windows",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    // 11 Dec, BRKVOL1 (docs/brkvol1-format.md). Both inert unless the kernel was
+    // built with BROOK_VOLUME_ENCRYPTION=ON, which no hardware set enables.
+    {"volume-encryption", "Unlock and mount BRKVOL1 encrypted data partitions (experimental kernels only)",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    {"tpm-seal", "Measure the update authority into PCR 12 and unlock data volumes with the TPM",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
