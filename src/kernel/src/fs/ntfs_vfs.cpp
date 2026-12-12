@@ -425,10 +425,18 @@ int CreateMount(Device* dev, Mount** out) {
         return -19;
     const uint64_t blocks = DeviceBlockCount(dev), blockSize = DeviceBlockSize(dev);
     if (!blocks || !blockSize || blocks > ~uint64_t{0} / blockSize) return EInval;
-    // Seal before the first read: from here on, no write can reach this range.
+    // Only the boot sector is read before sealing, so a mistaken
+    // `mount -t ntfs` of another filesystem never fences that device.
+    const NtfsProbeResult kind = NtfsProbeDevice(dev);
+    if (kind == NtfsProbeResult::None) return EInval;
+    // Seal before the parser reads anything: no write can reach this range.
     if (!DeviceSealReadOnly(dev)) {
         SerialPrintf("ntfs: %s could not be sealed read-only; refusing to mount\n", dev->name);
         return -16;
+    }
+    if (kind == NtfsProbeResult::BitLocker) {
+        KPrintf("ntfs: %s is a BitLocker volume; not mounted (device sealed read-only)\n", dev->name);
+        return -95;
     }
     auto* m = static_cast<Mount*>(kmalloc(sizeof(Mount)));
     if (!m) return ENoMem;
