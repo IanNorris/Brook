@@ -52,8 +52,47 @@ const char* CommandName(uint32_t command) {
     case cc::StartAuthSession: return "StartAuthSession";
     case cc::PolicyPcr: return "PolicyPCR";
     case cc::PolicyGetDigest: return "PolicyGetDigest";
+    case cc::GetRandom: return "GetRandom";
     }
     return nullptr;
+}
+
+Result GetRandom(Transport& transport, uint8_t* out, uint16_t bytes) {
+    if (!out || !bytes || bytes > MaxGetRandomBytes) return Fail(Status::Argument, cc::GetRandom);
+    uint8_t command[12], response[16 + MaxGetRandomBytes];
+    Writer w{command, sizeof command};
+    w.U16(TagNoSessions);
+    w.U32(sizeof command);
+    w.U32(cc::GetRandom);
+    w.U16(bytes);
+    Result result = Fail(Status::Transport, cc::GetRandom);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        uint32_t got = 0;
+        if (!transport.Transact(command, w.size, response, sizeof response, got) || got > sizeof response) {
+            result = Fail(Status::Transport, cc::GetRandom);
+            break;
+        }
+        Reader r{response, got};
+        const uint16_t tag = r.U16();
+        const uint32_t size = r.U32(), rc = r.U32();
+        if (!r.ok || size != got) { result = Fail(Status::Malformed, cc::GetRandom); break; }
+        if (rc) {
+            result = Fail(Status::Tpm, cc::GetRandom, rc);
+            if (RetryableRc(rc)) continue;
+            break;
+        }
+        uint16_t n = 0;
+        const uint8_t* random = r.Sized(n);
+        if (tag != TagNoSessions || !random || n != bytes || !r.Done()) {
+            result = Fail(Status::Malformed, cc::GetRandom);
+            break;
+        }
+        Copy(out, random, n);
+        result = {};
+        break;
+    }
+    Wipe(response, sizeof response);
+    return result;
 }
 
 uint32_t PopCount(uint32_t v) {

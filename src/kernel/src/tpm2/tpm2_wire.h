@@ -4,7 +4,8 @@
 //
 // SealCommandAllowed() is the ONLY gate for the BROOK_TPM_SEAL kernel path. It
 // admits exactly the command shapes the BRKVOL1 TPM slot needs (design 5.4):
-//   GetCapability (read-only), PCR_Read, PCR_Event on PCR 12 only,
+//   GetCapability (read-only), GetRandom (at most 32 bytes, no sessions; mixed
+//   into loader entropy), PCR_Read, PCR_Event on PCR 12 only,
 //   CreatePrimary under the owner hierarchy with one of Brook's two fixed SRK
 //   templates (byte-exact), Create/Load/Unseal against transient objects,
 //   StartAuthSession (policy, unsalted, unbound), PolicyPCR, PolicyGetDigest,
@@ -21,7 +22,8 @@ namespace brook::tpm2 {
 namespace cc {
 constexpr uint32_t Startup = 0x144, Shutdown = 0x145, GetCapability = 0x17a, PcrRead = 0x17e,
                    PcrEvent = 0x13c, CreatePrimary = 0x131, Create = 0x153, Load = 0x157, Unseal = 0x15e,
-                   FlushContext = 0x165, StartAuthSession = 0x176, PolicyPcr = 0x17f, PolicyGetDigest = 0x189;
+                   FlushContext = 0x165, StartAuthSession = 0x176, PolicyPcr = 0x17f, PolicyGetDigest = 0x189,
+                   GetRandom = 0x17b;
 }
 
 constexpr uint16_t TagNoSessions = 0x8001, TagSessions = 0x8002;
@@ -43,6 +45,7 @@ constexpr uint32_t BrookPcr = 12;
 constexpr uint32_t DefaultPcrMask = (1u << 4) | (1u << 7) | (1u << BrookPcr);
 constexpr uint32_t DigestBytes = 32;
 constexpr uint32_t MaxCommandBytes = 2048;
+constexpr uint16_t MaxGetRandomBytes = 32;
 
 // SRK templates (design 5.4). Id 1: ECC P-384 + AES-256-CFB; id 2: ECC P-256 +
 // AES-128-CFB (TCG default SRK shape). Both nameAlg SHA-256, empty auth, noDA.
@@ -177,7 +180,7 @@ inline bool PolicySessionHandle(uint32_t h) { return (h >> 24) == 0x03; }
 // Number of handles in the handle area of each admitted command.
 inline int SealHandleCount(uint32_t code) {
     switch (code) {
-    case cc::GetCapability: case cc::PcrRead: return 0;
+    case cc::GetCapability: case cc::PcrRead: case cc::GetRandom: return 0;
     case cc::PcrEvent: case cc::CreatePrimary: case cc::Create: case cc::Load: case cc::Unseal:
     case cc::PolicyPcr: case cc::PolicyGetDigest: return 1;
     case cc::StartAuthSession: return 2;
@@ -232,6 +235,11 @@ inline bool SealCommandAllowed(const uint8_t* bytes, uint32_t size) {
     case cc::PcrRead: {
         Reader p{params, paramBytes};
         return IsBrkvolPcrSelection(p, false);
+    }
+    case cc::GetRandom: {
+        Reader p{params, paramBytes};
+        const uint16_t asked = p.U16();
+        return p.Done() && asked && asked <= MaxGetRandomBytes;
     }
     case cc::PcrEvent: {
         Reader p{params, paramBytes};

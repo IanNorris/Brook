@@ -390,6 +390,13 @@ void TestAllowlist() {
         CHECK(!allowed(Cmd(TagSessions, code, {RhOwner}, true, {0, 0})));
     }
     // PCR_Event outside PCR 12.
+    // GetRandom: no handles, no sessions, 1..32 bytes.
+    CHECK(allowed(Cmd(TagNoSessions, cc::GetRandom, {}, false, {0, 32})));
+    CHECK(allowed(Cmd(TagNoSessions, cc::GetRandom, {}, false, {0, 1})));
+    CHECK(!allowed(Cmd(TagNoSessions, cc::GetRandom, {}, false, {0, 0})));
+    CHECK(!allowed(Cmd(TagNoSessions, cc::GetRandom, {}, false, {0, 33})));
+    CHECK(!allowed(Cmd(TagNoSessions, cc::GetRandom, {}, false, {0, 8, 0})));
+    CHECK(!allowed(Cmd(TagSessions, cc::GetRandom, {}, true, {0, 8})));
     CHECK(allowed(Cmd(TagSessions, cc::PcrEvent, {12}, true, {0, 1, 'x'})));
     CHECK(!allowed(Cmd(TagSessions, cc::PcrEvent, {0}, true, {0, 1, 'x'})));
     CHECK(!allowed(Cmd(TagSessions, cc::PcrEvent, {7}, true, {0, 1, 'x'})));
@@ -523,6 +530,65 @@ struct SrkProbe : Transport {
         return w.ok;
     }
 };
+
+// TPM2_GetRandom through a bare transport (loader entropy mixing).
+struct RandomProbe : Transport {
+    std::vector<uint32_t> rcs;   // per call; 0 = success
+    int shortBy = 0;             // return fewer bytes than asked
+    unsigned calls = 0;
+    bool Transact(const uint8_t* cmd, uint32_t n, uint8_t* rsp, uint32_t cap, uint32_t& got) override {
+        CHECK(SealCommandAllowed(cmd, n) && Code(cmd) == cc::GetRandom && n == 12);
+        const uint16_t asked = uint16_t(cmd[10] << 8 | cmd[11]);
+        const uint32_t rc = calls < rcs.size() ? rcs[calls] : 0;
+        ++calls;
+        Writer w{rsp, cap};
+        w.U16(TagNoSessions);
+        w.U32(0);
+        w.U32(rc);
+        if (!rc) {
+            const uint16_t give = uint16_t(asked - shortBy);
+            w.U16(give);
+            for (uint16_t i = 0; i < give; ++i) w.U8(uint8_t(0xa0 + i));
+        }
+        w.PatchU32(2, w.size);
+        got = w.size;
+        return w.ok;
+    }
+};
+
+void TestGetRandom() {
+    uint8_t out[32]{};
+    {
+        RandomProbe t;
+        CHECK(GetRandom(t, out, 32).Ok() && out[0] == 0xa0 && out[31] == 0xa0 + 31 && t.calls == 1);
+    }
+    {
+        RandomProbe t;
+        t.rcs = {0x922, 0x908};
+        CHECK(GetRandom(t, out, 8).Ok() && t.calls == 3);
+    }
+    {
+        RandomProbe t;
+        t.rcs = {0x922, 0x922, 0x922, 0};
+        const auto r = GetRandom(t, out, 8);
+        CHECK(r.status == Status::Tpm && r.rc == 0x922 && r.command == cc::GetRandom && t.calls == 3);
+    }
+    {
+        RandomProbe t;
+        t.rcs = {0x101};
+        CHECK(GetRandom(t, out, 8).rc == 0x101 && t.calls == 1);
+    }
+    {
+        RandomProbe t;
+        t.shortBy = 1;
+        CHECK(GetRandom(t, out, 8).status == Status::Malformed);
+    }
+    {
+        RandomProbe t;
+        CHECK(GetRandom(t, out, 33).status == Status::Argument && GetRandom(t, out, 0).status == Status::Argument);
+        CHECK(t.calls == 0);
+    }
+}
 
 void TestSrkFallback() {
     uint64_t random = 1;
@@ -889,6 +955,7 @@ void TestRecoveryReseal() {
 int main(int argc, char** argv) {
     TestAllowlist();
     TestSrkFallback();
+    TestGetRandom();
     TestRecoveryReseal();
     if (argc == 5 && std::string(argv[1]) == "--record") {
         Live live(argv[2], argv[3]);

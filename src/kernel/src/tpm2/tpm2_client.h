@@ -57,6 +57,12 @@ protected:
 
 using RandomFn = bool (*)(void* context, uint8_t* out, uint32_t count);
 
+// TPM2_GetRandom (1..MaxGetRandomBytes, no session) straight through a
+// transport with its own buffers, so it may run while a Client command is
+// being built (entropy for that command's nonce). Retryable warnings are
+// resent up to 3 times. Read-only: nothing in the TPM changes.
+Result GetRandom(Transport& transport, uint8_t* out, uint16_t bytes);
+
 struct Srk {
     uint32_t handle = 0;
     uint8_t templateId = 0;
