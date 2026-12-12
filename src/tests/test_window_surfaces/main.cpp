@@ -1679,7 +1679,7 @@ int main() {
 
     // Maximize a seam-spanning window whose centre is on the shorter
     // secondary head while most of its pixels are on the primary.
-    if constexpr (OutputMultiSupported) {
+    {
         testScreenW=3840;testScreenH=2160;testSecondary={3840,0,3840,900};
         auto* client=static_cast<Process*>(std::calloc(1,sizeof(Process)));CHECK(client);
         client->pid=client->tgid=9;client->incarnation=99;

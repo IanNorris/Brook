@@ -2927,7 +2927,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
 static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t* pixels, uint32_t stride)
 {
     const auto& surface = frame.surfaces[i];
-    const ShellView view = OutputMultiSupported ? frame.views[i] : ShellView{0, 0, 0, frame.width, frame.height};
+    const ShellView view = frame.views[i];
     if (view.x < 0 || view.y < 0 || uint64_t(view.x) + view.w > frame.width || uint64_t(view.y) + view.h > frame.height)
         return;
     uint32_t* base = pixels + uint64_t(view.y) * stride + uint32_t(view.x);
@@ -2993,8 +2993,7 @@ static DesktopOverlaySurfacePlan RasterShellLayer(uint32_t* pixels, uint32_t str
         const auto& placed = frame.slots[i].rect;
         const auto& own = frame.surfaces[i];
         struct SurfaceRect { int32_t x, y; uint32_t w, h; };
-        const SurfaceRect s = OutputMultiSupported ? SurfaceRect{placed.x, placed.y, placed.width, placed.height}
-                                                   : SurfaceRect{own.x, own.y, own.w, own.h};
+        const SurfaceRect s{placed.x, placed.y, placed.width, placed.height};
         DrawShellFrameSurface(frame, i, pixels, stride);
         const auto& record = frame.records[i];
         const ChromeAlphaRect rect{s.x, s.y, s.w, s.h};
@@ -5949,14 +5948,6 @@ static void CompositorSyncPointerOutputs()
 
 __attribute__((noinline)) bool CompositorGetOutputRect(uint32_t index, OutputRect* rect)
 {
-    if constexpr (!OutputMultiSupported) {
-        // The registry keeps one output: the framebuffer at 0,0.
-        uint32_t w=0,h=0;
-        CompositorSnapshotPhysDims(&w,&h);
-        if(index || !w || !h)return false;
-        if(rect)*rect={0,0,w,h};
-        return true;
-    }
     OutputLayout layout;
     CompositorGetOutputs(layout);
     if(!layout.enabled(index))return false;
@@ -6109,11 +6100,6 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         (all || rects.empty()) ? DamageRects::Rows(minY,maxY,g_deskWidth) : rects;
     NoteFrameDamage(damage,full,all);
     bool flushed=false;
-    if constexpr (!OutputMultiSupported) {
-        // The one output is the GOP adapter at 0,0: the damage needs no clip.
-        OutputBuffer buffer{};
-        if(GopOutputAcquire(0,&buffer))flushed=GopOutputPresent(0,buffer,damage)>0;
-    } else {
     OutputLayout outputs;
     CompositorGetOutputs(outputs);
     bool presentedAny=false, everyOutput=true;
@@ -6144,8 +6130,6 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         if(GopOutputAcquire(0,&buffer))flushed=GopOutputPresent(0,buffer,damage)>0;
     }
     if(allOutputs)*allOutputs=flushed && everyOutput;
-    }
-    if constexpr (!OutputMultiSupported) if(allOutputs)*allOutputs=flushed;
     // Cursor, chrome and kernel-console redraws cannot establish app health.
     if (flushed && clientFrame) CompositorRecordDesktopPresent();
     if(g_scanoutContainsLeasedFrame){
@@ -6792,7 +6776,7 @@ static void CompositorThreadFn(void* /*arg*/)
             // A mode hint may lock the compositor frame and replace its
             // geometry. Poll only between completed frame transactions.
             DisplayPollModeHints();
-            if constexpr (OutputMultiSupported) CompositorApplyOutputExtent();
+            CompositorApplyOutputExtent();
 #if !defined(BROOK_GENERIC_INSTALL)
             DisplayPowerTick(ApicTickCount(),InputLatestSequence());
 #endif

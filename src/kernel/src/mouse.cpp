@@ -125,7 +125,6 @@ static uint32_t g_pointerOutputCount;
 static bool g_pointerPlaced;
 static void ClampPointerToOutputsLocked()
 {
-    if (!brook::OutputMultiSupported) return; // one rect: the extent clamp is the clamp
     int32_t x = g_mouseX, y = g_mouseY;
     const uint32_t moved = brook::DesktopClampToOutputs(g_pointerOutputs, g_pointerOutputCount, x, y);
     if (moved & 1u) g_fractionX = 0;
@@ -295,8 +294,7 @@ static bool SetNormalizedPosition(uint32_t x, uint32_t y)
     const auto flags = IrqSpinLockAcquire(&g_pointerPositionLock);
     int32_t newX = vmmouse::Pixel(x, g_maxX);
     int32_t newY = vmmouse::Pixel(y, g_maxY);
-    if (brook::OutputMultiSupported)
-        brook::DesktopClampToOutputs(g_pointerOutputs, g_pointerOutputCount, newX, newY);
+    brook::DesktopClampToOutputs(g_pointerOutputs, g_pointerOutputCount, newX, newY);
     const bool changed = newX != g_mouseX || newY != g_mouseY;
     if (changed) g_cursorMotion = {};
     g_mouseX = newX;

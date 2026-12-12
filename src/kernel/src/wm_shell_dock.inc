@@ -123,7 +123,7 @@ static bool DockDropZoneLocked(const DesktopMetrics& m, int32_t mx, int32_t my, 
 static bool DockKeepOutLocked(Window& w)
 {
     if (!DockReserves() || w.docked || !w.focusable || w.fullscreen || w.state != WindowState::Normal) return false;
-    if constexpr (OutputMultiSupported) {
+    {
         // The dock is on the primary output; windows elsewhere are not under it.
         OutputLayout layout;
         CompositorGetOutputs(layout);

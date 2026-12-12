@@ -593,7 +593,6 @@ static uint32_t WindowOutputIndex(const OutputLayout& layout, const Window& w)
 }
 static OutputRect WindowOutputRect(const Window& w)
 {
-    if constexpr (!OutputMultiSupported) return CompositorPrimaryOutputRect();
     OutputLayout layout;
     CompositorGetOutputs(layout);
     return OutputRectOrPrimary(layout, WindowOutputIndex(layout, w));
@@ -601,7 +600,6 @@ static OutputRect WindowOutputRect(const Window& w)
 // The output holding a client rect's outer frame (saved/restore geometry).
 static OutputRect GeometryOutputRect(int x, int y, int clientW, int clientH, bool noChrome, const DesktopMetrics& m)
 {
-    if constexpr (!OutputMultiSupported) return CompositorPrimaryOutputRect();
     OutputLayout layout;
     CompositorGetOutputs(layout);
     const int border = noChrome ? 0 : m.border(), title = noChrome ? 0 : m.title();
@@ -611,7 +609,6 @@ static OutputRect GeometryOutputRect(int x, int y, int clientW, int clientH, boo
 }
 static WmRect WorkAreaForWindow(const Window& w, bool preferLargestOverlap = false)
 {
-    if constexpr (!OutputMultiSupported) return WorkAreaForOutput(w.desktopMetrics(), CompositorPrimaryOutputRect(), true);
     OutputLayout layout;
     CompositorGetOutputs(layout);
     const uint32_t index = preferLargestOverlap ? OutputIndexForLargestOverlap(layout, WindowOuterRect(w))
@@ -621,7 +618,6 @@ static WmRect WorkAreaForWindow(const Window& w, bool preferLargestOverlap = fal
 
 static bool SavedCaptionReachable(const Window& w)
 {
-    if constexpr (!OutputMultiSupported) return false;
     OutputLayout layout;
     CompositorGetOutputs(layout);
     if (!layout.multi()) return false;
@@ -2026,16 +2022,11 @@ bool WmTaskbarHiddenOn(uint32_t output)
     const Window& w = g_windows[idx];
     if (!w.proc || !w.visible || w.minimized) return false;
     OutputRect out{};
-    if constexpr (!OutputMultiSupported) {
-        if (w.fullscreen) return true;
-        out = CompositorPrimaryOutputRect();
-    } else {
-        OutputLayout layout;
-        CompositorGetOutputs(layout);
-        if (layout.multi() && WindowOutputIndex(layout, w) != output) return false;
-        if (w.fullscreen) return true;
-        out = OutputRectOrPrimary(layout, output);
-    }
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    if (layout.multi() && WindowOutputIndex(layout, w) != output) return false;
+    if (w.fullscreen) return true;
+    out = OutputRectOrPrimary(layout, output);
     // A chrome-less window placed over the whole output is fullscreen too:
     // the Xwayland WM shipped before WM_SET_FULLSCREEN sizes EWMH fullscreen
     // windows this way. Maximized windows stop at the taskbar, so never match.

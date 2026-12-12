@@ -18,9 +18,6 @@
 
 namespace brook {
 
-// Every kernel builds the multi-output paths (the BROOK_MULTI_OUTPUT option
-// was removed 12 Dec); one output behaves the same as a single-output build.
-inline constexpr bool OutputMultiSupported = true;
 inline constexpr uint32_t OutputMax = 4;
 inline constexpr uint32_t OutputBackendMax = 4;
 // DRM fourcc 'XR24': the only format the compositor produces.
@@ -216,7 +213,7 @@ struct OutputLayout {
     }
     constexpr OutputRect rect(uint32_t i) const { return enabled(i) ? outputs[i].rect() : OutputRect{}; }
     // More than one output: the multi-output paths apply.
-    constexpr bool multi() const { return OutputMultiSupported && count > 1; }
+    constexpr bool multi() const { return count > 1; }
 };
 
 // Backend list with a generation counter. Readers may enumerate without a
@@ -258,7 +255,7 @@ public:
     void Enumerate(OutputLayout& out) const {
         out = OutputLayout{};
         out.generation = Generation();
-        const uint32_t n = BackendCount(), limit = OutputMultiSupported ? OutputMax : 1;
+        const uint32_t n = BackendCount(), limit = OutputMax;
         for (uint32_t b = 0; b < n && out.count < limit; ++b) {
             const OutputBackendOps* ops = backends_[b];
             const uint32_t outputs = ops->Count();
