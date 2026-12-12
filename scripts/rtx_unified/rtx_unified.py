@@ -639,6 +639,8 @@ def phase_components(config):
         with open(p["proof"] / "cwshell.log", "w") as logf:
             cwshell, shell_tests = build_cwshell(p, e, logf)
         log("CWSHELL.ELF", sha(cwshell), "shell ctest rc", shell_tests)
+        from check_wire_schema import require_matching_wires
+        log("CWSHELL.ELF wire", require_matching_wires(kernel, {"CWSHELL.ELF": cwshell})["CWSHELL.ELF"])
         settings, settings_tests = build_settings(p, e)
         log("brook-settings", sha(settings), settings_tests)
     state = {"head": head, "config": config, "kernel_options": options,

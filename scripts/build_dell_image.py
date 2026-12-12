@@ -319,6 +319,10 @@ def main():
             boot_services[filename] = executable
             clearwater_stage.extend(['--' + option, executable])
             clearwater_verify.extend(['--expected-' + option, sha(executable)])
+        # The shell talks to this kernel over a versioned wire: both come from
+        # this tree, and the build refuses a mismatched pair.
+        from check_wire_schema import require_matching_wires
+        require_matching_wires(kernel, {'CWSHELL.ELF': boot_services['CWSHELL.ELF']})
 
     # 3. Prepare the pair
     abi = module_abi()

@@ -189,6 +189,7 @@ add_test(NAME test_brook_features COMMAND python3 "${BROOK_ROOT}/scripts/test_br
 # Kernel option sets per image profile, and the ratchet on machine #if gates
 # (PLAN quirks-12dec step 0).
 add_test(NAME test_kernel_profiles COMMAND python3 -B "${BROOK_ROOT}/scripts/test_kernel_profiles.py")
+add_test(NAME test_check_wire_schema COMMAND python3 -B "${BROOK_ROOT}/scripts/test_check_wire_schema.py")
 add_test(NAME test_machine_gates COMMAND python3 -B "${BROOK_ROOT}/scripts/check_machine_gates.py" --root "${BROOK_ROOT}")
 add_test(NAME test_selected_qemu COMMAND python3 "${BROOK_ROOT}/scripts/test_selected_qemu.py")
 add_test(NAME test_vmware_network COMMAND python3 "${BROOK_ROOT}/scripts/test_vmware_network.py")

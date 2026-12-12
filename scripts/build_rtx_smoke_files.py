@@ -454,6 +454,8 @@ def desktop_payload(args, initrd):
         str(ROOT / 'tools/vulkan-compositor-pkg/clearwater-supervisor.nix')], text=True).strip())
     shell = Path(subprocess.check_output(['nix-build', '-o', str(roots / 'clearwater-shell'),
         str(ROOT / 'tools/clearwater-shell-pkg/default.nix')], text=True).strip())
+    from check_wire_schema import require_matching_wires
+    require_matching_wires(args.kernel_elf, {'CWSHELL.ELF': shell / 'bin/CWSHELL.ELF'})
     embed_clearwater_executables(initrd, supervisor / 'bin/CWSUP.ELF', shell / 'bin/CWSHELL.ELF')
     if getattr(args, 'brook_notifications', False):
         fat_write(initrd, 'ETC/brook-notifications', b'1\n')
@@ -726,6 +728,7 @@ def build(args):
     run(['cmake', '--build', loader_build, '--target', 'bootloader'])
     kernel = kernel_build / 'BROOK.elf'
     loader = loader_build / 'BOOTX64.efi'
+    args.kernel_elf = kernel  # desktop_payload checks the shell's wire schema against it
 
     # Initrd: only the selected modules, through the standard initrd script.
     stage = args.build_root / 'initrd'
