@@ -112,8 +112,6 @@ void ConfigureLateNetwork(void*) {
 }
 
 #if defined(BROOK_GENERIC_DELL_GLASS)
-bool glassExecCaptureHint = false;
-
 bool CapsuleExecutable(const char* path) {
     VnodeStat info{};
     return !VfsLstatPath(path, &info) && CapsuleRegularFile(info) && info.size;
@@ -144,8 +142,6 @@ void StartCapsuleGlass() {
          GenericGlassStartName(decision), unsigned(optedOut), unsigned(intel),
          unsigned(supervisor), unsigned(renderer), unsigned(brookIcd), unsigned(stockHasvk));
     if (!GenericGlassStarts(decision) || !ShutdownLaunchAllowed()) return;
-    if (decision == GenericGlassStart::StartStockHasvk)
-        __atomic_store_n(&glassExecCaptureHint, true, __ATOMIC_RELEASE);
     const int status = ShellExecString(GenericGlassStartLine);
     KLog("glass: generic Dell renderer start status=%d (%s)", status, GenericGlassStartLine);
 }
@@ -265,9 +261,6 @@ void GenericStartupAfterCheckedStore() {
 }
 
 bool GenericDesktopReady() { return __atomic_load_n(&desktopReady, __ATOMIC_ACQUIRE); }
-#if defined(BROOK_GENERIC_DELL_GLASS)
-bool GenericGlassExecCaptureHint() { return __atomic_load_n(&glassExecCaptureHint, __ATOMIC_ACQUIRE); }
-#endif
 
 } // namespace brook
 #endif

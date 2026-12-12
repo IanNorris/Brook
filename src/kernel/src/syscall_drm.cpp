@@ -34,7 +34,6 @@
 #include "syscall_handlers.h"
 #if defined(BROOK_GENERIC_DELL_GLASS) && !defined(BROOK_HOST_TEST)
 #include "desktop_capture_access.h"
-#include "generic_startup.h"
 #endif
 
 namespace brook {
@@ -1029,8 +1028,10 @@ int64_t IntelRenderIoctl(brook::BdwGpuFile* file,uint64_t cmd,uint64_t arg,uint6
     if(user.submit){user.beginExec=brook::BdwBeginRenderPreparation;user.endExec=brook::BdwEndRenderPreparation;}
 #endif
 #if defined(BROOK_GENERIC_DELL_GLASS) && !defined(BROOK_HOST_TEST)
-    // Stock HasVK opt-in (generic_startup.h): only the authorized boot renderer.
-    if(user.renderExperiment && brook::GenericGlassExecCaptureHint() && (cmd&0xffff)==0x6446)
+    // Stock HasVK (the Dell's /nix/system/graphics copy is stock Mesa 26.0.6)
+    // refuses to create a device without HAS_EXEC_CAPTURE. Report it to the
+    // authorized boot renderer only; the flag is accepted as a bounded hint.
+    if(user.renderExperiment && (cmd&0xffff)==0x6446)
         if(auto* current=ProcessCurrent())user.execCaptureHint=brook::DesktopBootRendererAuthorized(current);
 #endif
 #ifdef BROOK_BDW_CACHE_PROBE

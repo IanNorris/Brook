@@ -357,7 +357,6 @@ int main(int argc, char** argv) {
     assert(Count("glass-opt-out-stat") == unsigned(desktop));
     assert(Count("glass-icd-check") == unsigned(desktop));
     assert(Count("glass-start") == unsigned(glass));
-    assert(GenericGlassExecCaptureHint() == (glass && !glassIcd));
 #else
     assert(!Count("glass-opt-out-stat") && !Count("glass-start"));
 #endif
