@@ -7,6 +7,7 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "mouse.h"
+#include "klog.h"
 
 #include "syscall.h"
 #include "desktop_layers_export.h"
@@ -243,8 +244,14 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         // Stage 1.5: the renderer's backdrop-blur capability, used while it
         // holds the present lease (owner as in the capture ops).
         if(address || size || a!=BROOK_DESKTOP_CAPS_VERSION || b>0xffffffffULL || c)return -EINVAL;
-        return CompositorSetRendererCapabilities(proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation,
-                                                 static_cast<uint32_t>(b));
+        const int64_t accepted=CompositorSetRendererCapabilities(proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation,
+                                                                 static_cast<uint32_t>(b));
+#if defined(BROOK_GENERIC_DELL_GLASS)
+        // The renderer reports only on change; the Dell bridge log carries KLog, not serial.
+        KLog("glass: renderer caps pid=%u requested=0x%lx accepted=%ld capture_owner=%u",
+             proc->pid,b,accepted,unsigned(!nv && DesktopIntelCaptureOwner(proc,owner)));
+#endif
+        return accepted;
     }
     if(op==BROOK_DESKTOP_CLIENT_FRAME){
         if(address || size || !a || a>BROOK_DESKTOP_LAYER_LIMIT || !b || !c)return -EINVAL;

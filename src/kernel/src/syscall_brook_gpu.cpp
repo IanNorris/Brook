@@ -495,7 +495,14 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         if(result>0)(void)CompositorRenewLiveRendererLease(owner);
         return result;
     }
-    return brook::BdwOffscreenHandoffControl(owner,op,arg,nullptr);
+    const int64_t handoff=brook::BdwOffscreenHandoffControl(owner,op,arg,nullptr);
+#if defined(BROOK_GENERIC_DELL_GLASS)
+    if(op==BROOK_GPU_HANDOFF_ATTACH || op==BROOK_GPU_HANDOFF_DETACH)
+        KLog("glass: renderer handoff %s pid=%u exe=%s result=%ld boot_renderer=%u",
+             op==BROOK_GPU_HANDOFF_ATTACH?"attach":"detach",proc->pid,proc->exePath,handoff,
+             unsigned(DesktopBootRendererAuthorized(proc)));
+#endif
+    return handoff;
 #else
     (void)op;(void)arg;(void)a;(void)b;(void)c;(void)d;return -ENODEV;
 #endif
