@@ -266,7 +266,7 @@ def stage_set(state, raw, stage_dir, loader, script, trim, floor):
     shutil.copyfile(state["initrd"], initrd)
     fat_write(initrd, "ETC/brkvol-script", script.encode())
     if trim:
-        fat_write(initrd, "ETC/brkvol-trim", trim.encode())
+        fat_write(initrd, "ETC/brkvol-trim", (trim + "\n").encode())
     initrd_bytes = initrd.read_bytes()
     kernel_bytes = state["kernel"].read_bytes()
     prefix_path = stage_dir / "encboot.prefix"
@@ -449,13 +449,12 @@ def host_lockout(args, state, out):
         stop(tpm)
     (out / "host-tpm-properties-variable.txt").write_text(text)
     fields = {}
-    current = None
     for line in text.splitlines():
-        if line and not line.startswith(" "):
-            current = line.rstrip(":")
-        elif current and "raw:" in line:
-            fields[current] = int(line.split("raw:")[1].strip(), 16)
-    return {k: fields.get(k) for k in ("TPM2_PT_LOCKOUT_COUNTER", "TPM2_PT_MAX_AUTH_FAIL", "TPM2_PT_PERMANENT")}
+        name, _, value = line.partition(":")
+        if name.startswith("TPM2_PT_") and value.strip().startswith("0x"):
+            fields[name] = int(value.strip(), 16)
+    return {k: fields.get(k) for k in ("TPM2_PT_LOCKOUT_COUNTER", "TPM2_PT_MAX_AUTH_FAIL", "TPM2_PT_HR_PERSISTENT",
+                                       "TPM2_PT_HR_NV_INDEX", "TPM2_PT_NV_COUNTERS")}
 
 
 def main():

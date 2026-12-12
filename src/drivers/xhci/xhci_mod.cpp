@@ -3573,7 +3573,10 @@ static int UsbMscUnmap(UsbMscState& state,XhciDevice& dev,uint32_t request,void*
     if(!arg)return -22;
     MscIoGuard ioGuard;
     UsbMscByteTransport io{&state};
-    if(!state.windows.system.length || !g_storageReadOnly || io.blockSize()!=512)return -30;
+    // UNMAP needs a persistent window: BROOK_SYSTEM's, or the BRKVOL target's
+    // (a no-mount boot opens only the latter). CheckUnmap bounds each range.
+    if(!(state.windows.system.length || state.windows.encrypted.length) || !g_storageReadOnly ||
+       io.blockSize()!=512)return -30;
     if(!io.usable() || __atomic_load_n(&state.systemFailed,__ATOMIC_ACQUIRE))return -5;
     MscCommandGuard commandGuard;
     if(request==DEVICE_IOCTL_USB_UNMAP_LIMITS) {
