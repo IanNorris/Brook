@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -233,6 +234,38 @@ bool RecoveryFindFirmwareDisk(EFI_HANDLE, EFI_BOOT_SERVICES*, RecoveryFirmwareDi
 int main()
 {
     const auto authority = Authority();
+#if !defined(BROOK_BOOT_ENCRYPTION_NO_ENROLL)
+    // T2f (test_boot_volume_unlock_enroll): first enrollment after a
+    // recovery-key unlock fails at the TPM before any header write (here the
+    // firmware refuses the first non-PCR_Read command). The human unlock
+    // stands: the key is handed off, the cap is extended, nothing is written,
+    // and the diagnostic names the step, command and EFI status.
+    {
+        Fixture f;
+        f.tpm.otherResult = EFI_DEVICE_ERROR;
+        f.TypeRecovery(false);
+        BootUnlockedVolume volume;
+        const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
+        assert(result.status == BootVolumeStatus::Ready && result.humanAuthenticated && result.recoveryKey);
+        assert(result.reseal == brook::tpm2::ResealStep::Tpm && !result.enrolled);
+        assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
+        assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.tpm.refused == 1);
+        const auto& d = result.tpm;
+        assert(!d.unlockRan && d.resealRan && d.step == brook::tpm2::ResealStep::Tpm);
+        assert(d.volumeError == BRKVOL_E_TPM && d.tpm.status == brook::tpm2::Status::Transport);
+        assert(d.tpm.command == brook::tpm2::cc::GetCapability);
+        assert(d.fault == TransportFault::Submit && d.faultCommand == brook::tpm2::cc::GetCapability);
+        assert(d.efiStatus == EFI_DEVICE_ERROR);
+        char text[160];
+        FormatTpmDiagnostic(d, text, sizeof(text));
+        assert(std::string(text) == "reseal=Tpm err=-10 transport/GetCapability p384=unlisted rng=unused "
+                                    "xport=submit/GetCapability efi=0x8000000000000007");
+        alignas(brook::BootVolumeKeyRecord) uint8_t page[brook::BootVolumeKeyPageBytes];
+        assert(WriteBootVolumeKeyRecord(page, volume));
+    }
+    std::printf("test_boot_volume_unlock_enroll: OK\n");
+    return 0;
+#endif
     {
         Fixture f;
         BootUnlockedVolume volume;

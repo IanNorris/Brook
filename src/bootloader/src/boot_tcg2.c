@@ -56,9 +56,15 @@ int BootTcg2ExtendPcr12(EFI_TCG2_PROTOCOL* tpm, const UINT8* payload, UINTN byte
     return tpm->HashLogExtendEvent(tpm, 0, (EFI_PHYSICAL_ADDRESS)payload, bytes, event) == EFI_SUCCESS;
 }
 
+EFI_STATUS BootTcg2SubmitStatus(EFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32 commandBytes,
+                                UINT8* response, UINT32 capacity)
+{
+    if (!tpm || !tpm->SubmitCommand) return EFI_NOT_READY;
+    return tpm->SubmitCommand(tpm, commandBytes, (UINT8*)command, capacity, response);
+}
+
 int BootTcg2Submit(EFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32 commandBytes,
                    UINT8* response, UINT32 capacity)
 {
-    return tpm && tpm->SubmitCommand &&
-           tpm->SubmitCommand(tpm, commandBytes, (UINT8*)command, capacity, response) == EFI_SUCCESS;
+    return BootTcg2SubmitStatus(tpm, command, commandBytes, response, capacity) == EFI_SUCCESS;
 }

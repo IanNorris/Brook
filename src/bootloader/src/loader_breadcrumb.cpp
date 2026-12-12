@@ -14,6 +14,7 @@ bool g_volumeWritable = false;   // until the loader exits boot services
 breadcrumb::State g_state;
 char g_halt[96];
 char g_volume[128];
+char g_tpm[200];
 
 EFI_FILE_PROTOCOL* OpenRoot() {
     EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID, fsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
@@ -84,6 +85,12 @@ void BreadcrumbKernel() {
     g_state.stage = "kernel";
     Commit();
     g_enabled = false;   // nothing after this point: ExitBootServices follows
+}
+void BreadcrumbTpm(const char* detail) {
+    unsigned n = 0;
+    while (detail && detail[n] && n + 1 < sizeof(g_tpm)) { g_tpm[n] = detail[n]; ++n; }
+    g_tpm[n] = 0;
+    g_state.tpm = n ? g_tpm : nullptr;
 }
 void BreadcrumbVolume(const char16_t* outcome) {
     if (!g_volumeWritable) return;

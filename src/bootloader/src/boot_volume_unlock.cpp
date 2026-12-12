@@ -150,31 +150,113 @@ EFI_RNG_PROTOCOL* GetRng(EFI_BOOT_SERVICES* bs)
          ? static_cast<EFI_RNG_PROTOCOL*>(rng) : nullptr;
 }
 
+// Entropy for TPM enrolment secrets, slot nonces and policy-session nonces.
+// EFI_RNG_PROTOCOL first; firmware without it (or with a failing one) falls
+// back to the CPU's RDRAND, checked through CPUID and retried per word.
+struct LoaderEntropy {
+    EFI_RNG_PROTOCOL* rng = nullptr;
+    EntropySource last = EntropySource::None;
+    bool failed = false;
+};
+
+#if defined(__x86_64__)
+bool HasRdRand()
+{
+    uint32_t a = 1, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d) : "c"(0));
+    return (c >> 30) & 1;
+}
+
+bool RdRand64(uint64_t& value)
+{
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        unsigned char ok = 0;
+        __asm__ volatile("rdrand %0; setc %1" : "=r"(value), "=qm"(ok) :: "cc");
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool RdRandBytes(uint8_t* out, uint32_t bytes)
+{
+    if (!HasRdRand()) return false;
+    for (uint32_t at = 0; at < bytes;) {
+        uint64_t word = 0;
+        if (!RdRand64(word)) return false;
+        for (unsigned i = 0; i < 8 && at < bytes; ++i, ++at) out[at] = uint8_t(word >> (8 * i));
+        word = 0;
+    }
+    return true;
+}
+#else
+bool RdRandBytes(uint8_t*, uint32_t) { return false; }
+#endif
+
 bool Random(void* context, uint8_t* out, uint32_t bytes)
 {
-    auto* rng = static_cast<EFI_RNG_PROTOCOL*>(context);
-    return rng && rng->GetRNG && rng->GetRNG(rng, nullptr, bytes, out) == EFI_SUCCESS;
+    auto* entropy = static_cast<LoaderEntropy*>(context);
+    if (!entropy || !out) return false;
+    auto* rng = entropy->rng;
+    if (rng && rng->GetRNG && rng->GetRNG(rng, nullptr, bytes, out) == EFI_SUCCESS) {
+        entropy->last = EntropySource::Efi;
+        return true;
+    }
+    if (RdRandBytes(out, bytes)) {
+        entropy->last = EntropySource::RdRand;
+        return true;
+    }
+    brook_crypt_wipe(out, bytes);
+    entropy->failed = true;
+    return false;
 }
 
 class MeasuredTransport final : public tpm2::Transport {
 public:
-    explicit MeasuredTransport(BootEncryptionMeasurement& measurement) : measurement(measurement) {}
+    MeasuredTransport(BootEncryptionMeasurement& measurement, EFI_BOOT_SERVICES* bs)
+        : measurement(measurement), bs(bs) {}
 
     bool Transact(const uint8_t* command, uint32_t commandBytes, uint8_t* response, uint32_t capacity,
                   uint32_t& responseBytes) override {
         responseBytes = 0;
-        if (capacity < 10 || !tpm2::SealCommandAllowed(command, commandBytes)) return false;
+        const uint32_t code = commandBytes >= 10 ? tpm2::GetBe32(command + 6) : 0;
+        if (capacity < 10 || !tpm2::SealCommandAllowed(command, commandBytes) || code == tpm2::cc::Shutdown ||
+            code == tpm2::cc::PcrEvent)
+            return Fault(TransportFault::Allowlist, code);
         brook_crypt_wipe(response, capacity);
-        const uint32_t code = tpm2::GetBe32(command + 6);
-        if (code == tpm2::cc::Shutdown || code == tpm2::cc::PcrEvent ||
-            !BootTcg2Submit(measurement.UnlockProtocol(), command, commandBytes, response, capacity))
-            return false;
+        auto* protocol = measurement.UnlockProtocol();
+        if (!protocol) return Fault(TransportFault::NoProtocol, code);
+        const EFI_STATUS status = BootTcg2SubmitStatus(protocol, command, commandBytes, response, capacity);
+        if (status != EFI_SUCCESS) {
+            efiStatus = status;
+            return Fault(TransportFault::Submit, code);
+        }
         responseBytes = tpm2::GetBe32(response + 2);
-        return responseBytes >= 10 && responseBytes <= capacity;
+        if (responseBytes < 10 || responseBytes > capacity) return Fault(TransportFault::Size, code);
+        return true;
+    }
+
+    void Pause(uint32_t microseconds) override {
+        if (bs && bs->Stall) bs->Stall(microseconds);
+    }
+
+    void Report(TpmDiagnostic& out) const {
+        out.fault = fault;
+        out.faultCommand = faultCommand;
+        out.efiStatus = efiStatus;
     }
 
 private:
+    bool Fault(TransportFault why, uint32_t code) {
+        fault = why;
+        faultCommand = code;
+        return false;
+    }
+
     BootEncryptionMeasurement& measurement;
+    EFI_BOOT_SERVICES* bs;
+    TransportFault fault = TransportFault::None;
+    uint32_t faultCommand = 0;
+    uint64_t efiStatus = 0;
 };
 
 struct WipedTpmClient {
@@ -182,25 +264,31 @@ struct WipedTpmClient {
     ~WipedTpmClient() { brook_crypt_wipe(&client, sizeof(client)); }
 };
 
-bool TpmUnlock(tpm2::Client& client, const brkvol_header& header, uint8_t (&vmk)[32])
+bool TpmUnlock(tpm2::Client& client, const brkvol_header& header, uint8_t (&vmk)[32], TpmDiagnostic& diagnostic)
 {
     bool tpmSlot = false;
     for (unsigned i = 0; i < BRKVOL_SLOT_COUNT; ++i)
         tpmSlot |= brkvol_slot_active(&header, i) && brkvol_slot_epoch(&header, i) == header.epoch &&
                    brkvol_slot_factors(&header, i) == BRKVOL_F_TPM;
     if (!tpmSlot) return false;
+    diagnostic.unlockRan = true;
     tpm2::Srk srk;
-    if (!client.OpenSrk(srk).Ok()) return false;
+    diagnostic.unlock = client.OpenSrk(srk);
+    if (!diagnostic.unlock.Ok()) return false;
     tpm2::UnsealContext context(&client, &srk);
     brkvol_factors factors{};
     factors.exact_factors = BRKVOL_F_TPM;
     factors.tpm_binding = srk.binding;
     factors.tpm_unseal = tpm2::BrkvolTpmUnseal;
     factors.tpm_ctx = &context;
-    const bool unlocked = brkvol_unlock(&header, &factors, vmk, nullptr) == BRKVOL_OK;
-    const bool flushed = client.FlushContext(srk.handle).Ok();
-    if (!unlocked || !flushed) brook_crypt_wipe(vmk, sizeof(vmk));
-    return unlocked && flushed;
+    diagnostic.unlockError = brkvol_unlock(&header, &factors, vmk, nullptr);
+    diagnostic.unlockAttempts = context.attempts;
+    diagnostic.unlock = context.last;
+    const bool unlocked = diagnostic.unlockError == BRKVOL_OK;
+    const auto flushed = client.FlushContext(srk.handle);
+    if (unlocked && !flushed.Ok()) diagnostic.unlock = flushed;
+    if (!unlocked || !flushed.Ok()) brook_crypt_wipe(vmk, sizeof(vmk));
+    return unlocked && flushed.Ok();
 }
 
 // Precise, operator-facing reason for a refused credential (CRLF included).
@@ -358,9 +446,10 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
     BootEncryptionMeasurement measurement;
     if (!measurement.Measure(bs, authority))
         return fail(BootVolumeStatus::MeasurementFailed, u"TPM measurement of the boot authority failed.\r\n");
-    MeasuredTransport transport(measurement);
-    auto* rng = GetRng(bs);
-    WipedTpmClient session{{transport, Random, rng}};
+    MeasuredTransport transport(measurement, bs);
+    LoaderEntropy entropy;
+    entropy.rng = GetRng(bs);
+    WipedTpmClient session{{transport, Random, &entropy}};
     auto& client = session.client;
     uint8_t pcrs[3][tpm2::DigestBytes];
     if (!client.PcrRead(tpm2::DefaultPcrMask, pcrs).Ok())
@@ -371,7 +460,13 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
         ~TemporaryVmk() { brook_crypt_wipe(bytes, sizeof(bytes)); }
     } key;
     BootVolumeAttempt result{BootVolumeStatus::Ready};
-    if (TpmUnlock(client, scratch.header, key.bytes)) {
+    const auto report = [&] {
+        transport.Report(result.tpm);
+        result.tpm.entropy = entropy.last;
+        result.tpm.entropyFailed = entropy.failed;
+        result.tpm.retries = client.Retries();
+    };
+    if (TpmUnlock(client, scratch.header, key.bytes, result.tpm)) {
         if (!disk.Current()) result.status = BootVolumeStatus::MediumChanged;
     } else {
         tpm2::RecoveryUnlock recovered{};
@@ -388,16 +483,30 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
             // otherwise the existing slot is resealed to the new measurements.
             // Either way only the two BRKVOL header copies are written, and
             // only transient TPM objects are used.
+            result.recoveryKey = recovered.slot >= 0 &&
+                brkvol_slot_factors(&scratch.header, unsigned(recovered.slot)) == BRKVOL_F_RECOVERY;
             const auto resealed = tpm2::ResealTpmOnly(client, scratch.header, recovered, key.bytes,
-                                                      Random, rng, writes, BootEnrollTpmOnly);
+                                                      Random, &entropy, writes, BootEnrollTpmOnly);
             result.reseal = resealed.step;
             result.enrolled = resealed.enrolled;
-            if (result.reseal != tpm2::ResealStep::Complete && result.reseal != tpm2::ResealStep::NoLocalSlot) {
+            result.tpm.resealRan = true;
+            result.tpm.step = resealed.step;
+            result.tpm.volumeError = resealed.volumeError;
+            result.tpm.tpm = resealed.tpm;
+            result.tpm.p384Listed = client.SrkP384Listed();
+            result.tpm.p384 = client.SrkP384Attempt();
+            // T2f: Preconditions, Tpm and BuildSlot fail before any header
+            // byte is written, so the human unlock stands and the key is
+            // handed off (no TPM-only slot this boot). Only a write or flush
+            // that may have half-landed keeps the volume locked.
+            if (result.reseal != tpm2::ResealStep::Complete && result.reseal != tpm2::ResealStep::NoLocalSlot &&
+                !ResealFailedBeforeWrite(result.reseal)) {
                 result.status = BootVolumeStatus::ResealFailed;
                 result.reason = u"Unlocked, but writing the TPM-only slot failed.\r\n";
             }
         }
     }
+    report();
     if (!measurement.CapAfterUnlock() || !measurement.CanHandoff()) {
         result.status = BootVolumeStatus::CapFailed;
         result.reason = u"TPM PCR cap after unlock could not be confirmed.\r\n";

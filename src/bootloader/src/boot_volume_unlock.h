@@ -1,6 +1,7 @@
 #pragma once
 
 #include "boot_encryption.h"
+#include "boot_volume_diagnostic.h"
 #include "../../kernel/src/tpm2/tpm2_brkvol.h"
 
 namespace brook::bootloader {
@@ -20,8 +21,13 @@ struct BootVolumeAttempt {
     BootVolumeStatus status;
     bool humanAuthenticated = false;
     bool enrolled = false;
+    bool recoveryKey = false;          // the human unlock used the recovery key
     tpm2::ResealStep reseal = tpm2::ResealStep::NoLocalSlot;
     const char16_t* reason = nullptr;   // operator text (CRLF) when status != Ready
+    // TPM unlock and reseal details (T2f). A reseal that fails before any
+    // header write (ResealFailedBeforeWrite) leaves status Ready: the human
+    // unlock stands and the volume key is handed off without a TPM-only slot.
+    TpmDiagnostic tpm{};
 };
 
 // Internal EFI result. Only the negotiated handoff producer may copy the

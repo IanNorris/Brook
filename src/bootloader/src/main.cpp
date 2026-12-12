@@ -52,6 +52,25 @@ static inline uint64_t ReadTsc()
 }
 
 #if defined(BROOK_BOOT_ENCRYPTION_VOLUME_V1)
+// TPM diagnostic for the operator and LOADER.TXT (tpm=...). Returns false when
+// no TPM step ran (nothing to report).
+static bool ReportTpmDiagnostic(EFI_SYSTEM_TABLE* system, const brook::bootloader::TpmDiagnostic& tpm,
+                                const char16_t* before = u"TPM: ", const char16_t* after = u"")
+{
+    using namespace brook::bootloader;
+    if (!tpm.unlockRan && !tpm.resealRan) return false;
+    char ascii[200];
+    const uint32_t n = FormatTpmDiagnostic(tpm, ascii, sizeof(ascii));
+    BreadcrumbTpm(ascii);
+    char16_t wide[sizeof(ascii)];
+    for (uint32_t i = 0; i <= n; ++i) wide[i] = char16_t(ascii[i]);
+    BootVolumeMessage(system, before);
+    BootVolumeMessage(system, wide);
+    BootVolumeMessage(system, after);
+    BootVolumeMessage(system, u"\r\n");
+    return true;
+}
+
 static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE* system,
     const brook::boot_encryption::Authorization& authorization, uint64_t kernel, UINTN kernelPages,
     uint64_t initrd, UINTN initrdBytes, const brook::Framebuffer& framebuffer)
@@ -92,6 +111,7 @@ static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE*
         const char16_t* why = result.reason ? result.reason : u"Encrypted volume stays locked.\r\n";
         BootVolumeMessage(system, u"Volume locked: ");
         BootVolumeMessage(system, why);
+        ReportTpmDiagnostic(system, result.tpm);
         BreadcrumbVolume(why);
         if (result.status != BootVolumeStatus::Cancelled) {
             BootVolumeMessage(system, u"Press any key to continue booting without the volume (60 s).\r\n");
@@ -103,13 +123,27 @@ static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE*
 
     if (!result.humanAuthenticated) {
         ConsolePrintLine(u"Brook boot encryption: unlocked by TPM");
+        ReportTpmDiagnostic(system, result.tpm);
         BreadcrumbVolume(u"unlocked by TPM");
+    } else if (ResealFailedBeforeWrite(result.reseal)) {
+        // T2f: nothing was written; the human unlock stands. Say exactly why
+        // the TPM-only slot is missing and give the operator time to read it.
+        ReportTpmDiagnostic(system, result.tpm,
+                            result.tpm.unlockRan ? u"TPM-only slot not resealed (" : u"TPM-only slot not enrolled (",
+                            result.recoveryKey ? u"); volume unlocked by recovery key"
+                                               : u"); volume unlocked by passphrase");
+        BreadcrumbVolume(result.recoveryKey ? u"unlocked by recovery key; TPM-only slot not written"
+                                            : u"unlocked by passphrase; TPM-only slot not written");
+        BootVolumeMessage(system, u"Press any key to continue booting (30 s).\r\n");
+        BootVolumeWaitKey(system, 30);
     } else if (result.reseal == tpm2::ResealStep::Complete) {
+        ReportTpmDiagnostic(system, result.tpm);
         ConsolePrintLine(result.enrolled ? u"Brook boot encryption: unlocked by credential, TPM-only slot enrolled"
                                          : u"Brook boot encryption: unlocked by credential, TPM-only slot resealed");
         BreadcrumbVolume(result.enrolled ? u"unlocked by credential, TPM-only slot enrolled"
                                          : u"unlocked by credential, TPM-only slot resealed");
     } else {
+        ReportTpmDiagnostic(system, result.tpm);
         ConsolePrintLine(u"Brook boot encryption: unlocked by credential, no TPM-only slot written");
         BreadcrumbVolume(u"unlocked by credential, no TPM-only slot written");
     }

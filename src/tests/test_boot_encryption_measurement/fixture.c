@@ -60,6 +60,11 @@ static EFI_STATUS EFIAPI Submit(EFI_TCG2_PROTOCOL* self, UINT32 bytes, UINT8* in
         0x80, 1, 0, 0, 0, 130, 0, 0, 0, 0, // successful TPM_ST_NO_SESSIONS
         0, 0, 0, 1, 0, 0, 0, 1, 0, 11, 3, 0x90, 0x10, 0, 0, 0, 0, 3,
     };
+    if (active->otherResult && !(bytes == 20 && input[8] == 1 && input[9] == 0x7e)) {
+        assert(self == &tpm);
+        ++active->refused;
+        return active->otherResult;
+    }
     assert(self == &tpm && bytes == 20 && input[8] == 1 && input[9] == 0x7e);
     assert(active->extended == 1 && capacity >= 130);
     memset(response, 0, 130);

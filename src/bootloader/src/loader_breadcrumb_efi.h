@@ -12,5 +12,7 @@ void BreadcrumbHalt(uint64_t status, const char16_t* message);
 // Encrypted-volume outcome into LOADER.TXT (volume=...); allowed after
 // BreadcrumbKernel, until ExitBootServices.
 void BreadcrumbVolume(const char16_t* outcome);
+// TPM diagnostic (ASCII, tpm=...) written with the next BreadcrumbVolume.
+void BreadcrumbTpm(const char* detail);
 }
 }
