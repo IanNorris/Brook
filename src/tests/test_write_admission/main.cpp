@@ -176,4 +176,18 @@ int main() {
     assert(DeviceWrite(&dev,512,&data,1)==-30);
     assert(DeviceWrite(&dev,1024,&data,1)==1);
     assert(DeviceReopenWrites());
+    // Read-only seals (NTFS): a sealed partition refuses writes through
+    // itself and through its parent disk at the translated offset, until reboot.
+    old=writes;
+    assert(!DeviceSealReadOnly(nullptr) && !DeviceSealedReadOnly(sub));
+    assert(DeviceSealReadOnly(sub) && DeviceSealedReadOnly(sub) && !DeviceSealedReadOnly(&table));
+    const auto sealed=DeviceWriteWithAdmission(sub,0,&data,1);
+    assert(sealed.count==-30 && sealed.admission==DeviceWriteAdmission::ExtentLease);
+    assert(DeviceWrite(sub,1023,&data,1)==-30);
+    assert(DeviceWrite(&table,512,&data,1)==-30 && DeviceWrite(&table,1535,&data,1)==-30);
+    assert(DeviceWrite(&table,0,&data,1000)==-30);
+    assert(writes==old);
+    assert(DeviceWrite(&table,0,&data,1)==1 && DeviceWrite(&table,1536,&data,1)==1 && writes==old+2);
+    assert(DeviceSealReadOnly(sub)); // idempotent, still sealed
+    assert(DeviceCloseWrites() && DeviceReopenWrites() && DeviceWrite(sub,0,&data,1)==-30);
 }

@@ -50,6 +50,8 @@ bool PartitionWriteWithAdmission(Device* dev, uint64_t offset, const void* buf,
 // extent in 512-byte LBAs. False for MBR or non-partition devices.
 bool PartitionGptIdentity(Device* partition, uint8_t guid[16], uint32_t* entryNumber,
                           uint64_t* firstLba, uint64_t* sectors);
+// Byte offset and length of a GPT or MBR partition within its parent device.
+bool PartitionExtent(Device* partition, uint64_t* startByte, uint64_t* lengthBytes);
 // GPT partition name (printable ASCII; other UTF-16 units become '?').
 bool PartitionGptName(Device* partition, char out[37]);
 

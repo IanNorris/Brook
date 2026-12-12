@@ -366,6 +366,8 @@ add_executable(kernel
     src/memory/address_space.cpp
     src/fs/compressed_vfs.cpp
     src/fs/compressed_image.cpp
+    src/fs/ntfs_volume.cpp
+    src/fs/ntfs_vfs.cpp
     src/memory/compressed_page_pool.cpp
     src/memory/page_store.cpp
     src/memory/page_store_probe.cpp

@@ -134,6 +134,13 @@ Device* PartitionParentDevice(Device* partition) {
     return nullptr;
 }
 
+bool PartitionExtent(Device* partition, uint64_t* startByte, uint64_t* lengthBytes) {
+    if(!PartitionParentDevice(partition))return false;
+    auto* pp=static_cast<PartitionPriv*>(partition->priv);
+    *startByte=pp->startByte;*lengthBytes=pp->lengthBytes;
+    return true;
+}
+
 bool PartitionGptName(Device* partition, char out[37]) {
     if(!PartitionParentDevice(partition))return false;
     auto* pp=static_cast<PartitionPriv*>(partition->priv);

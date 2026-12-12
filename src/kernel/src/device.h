@@ -179,6 +179,14 @@ bool DeviceReopenWrites();
 // clean-session completion, after its successful final filesystem sync.
 bool DeviceFinalSyncOwner();
 
+// Permanently refuse writes (including leased writes and USB unmap) to this
+// device's whole range, through the device and through every parent disk
+// alias at the partition's physical offset, until reboot. Used before a
+// read-only filesystem (NTFS) first reads the device. False if the seal table
+// is full or the device is invalid; callers must then refuse to mount.
+bool DeviceSealReadOnly(Device* dev);
+bool DeviceSealedReadOnly(Device* dev);
+
 // Verify device registry integrity (canaries + checksum).  Returns true if OK.
 // Logs diagnostic details on corruption.  Safe to call from timer tick context.
 extern "C" bool DeviceCheckIntegrity();

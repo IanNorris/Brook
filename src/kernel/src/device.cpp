@@ -3,6 +3,7 @@
 #include "spinlock.h"
 #include "write_admission.h"
 #include "block_write_leases.h"
+#include "block_read_only_seals.h"
 #include "gpt.h"
 #include "process.h"
 #include "module.h"
@@ -14,6 +15,8 @@ namespace brook {
 static SpinLock g_writeLock;
 static WriteAdmission g_writes;
 static BlockWriteLeases g_blockLeases;
+// Permanent read-only seals (e.g. a mounted NTFS partition). Never removed.
+static BlockReadOnlySeals g_readOnlySeals;
 static uintptr_t WriteCaller() {return ProcessCurrent?reinterpret_cast<uintptr_t>(ProcessCurrent()):0;}
 // Temporary, thread-bound reservation for a private boot ESP operation. The
 // driver window must be closed before relinquishing this reservation.
@@ -36,7 +39,8 @@ DeviceWriteResult DeviceWriteWithAdmission(Device* dev, uint64_t offset, const v
     SpinLockAcquire(&g_writeLock);
     const auto identity = reinterpret_cast<uintptr_t>(dev);
     const bool rangeAllowed = g_blockLeases.AllowOrdinary(identity, offset, len) &&
-        PrivateBootWriteAllows(identity, caller, offset, len);
+        PrivateBootWriteAllows(identity, caller, offset, len) &&
+        g_readOnlySeals.AllowWrite(identity, offset, len);
     const bool admitted = rangeAllowed && g_writes.Enter(caller);
     SpinLockRelease(&g_writeLock);
     if (!admitted)
@@ -58,7 +62,8 @@ int DeviceWriteLeased(Device* parent,Device* owner,uint64_t offset,const void* d
     if(!parent || parent->type!=DeviceType::Block || !parent->ops || !parent->ops->write)return -19;
     const auto caller=WriteCaller();
     SpinLockAcquire(&g_writeLock);
-    const bool admitted=g_blockLeases.AllowOwner(reinterpret_cast<uintptr_t>(parent),reinterpret_cast<uintptr_t>(owner),offset,len) && g_writes.Enter(caller);
+    const bool admitted=g_blockLeases.AllowOwner(reinterpret_cast<uintptr_t>(parent),reinterpret_cast<uintptr_t>(owner),offset,len) &&
+        g_readOnlySeals.AllowWrite(reinterpret_cast<uintptr_t>(parent),offset,len) && g_writes.Enter(caller);
     SpinLockRelease(&g_writeLock);
     if(!admitted)return -30;
     const int result=parent->ops->write(parent,offset,data,len);
@@ -73,7 +78,8 @@ int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch) {
     for(uint32_t i=0;i<batch.count && admitted;++i) {
         const auto& range=batch.ranges[i];
         admitted=g_blockLeases.AllowOwner(reinterpret_cast<uintptr_t>(parent),
-            reinterpret_cast<uintptr_t>(owner),range.start,range.length);
+            reinterpret_cast<uintptr_t>(owner),range.start,range.length) &&
+            g_readOnlySeals.AllowWrite(reinterpret_cast<uintptr_t>(parent),range.start,range.length);
     }
     admitted=admitted && g_writes.Enter(caller);
     SpinLockRelease(&g_writeLock);
@@ -81,6 +87,37 @@ int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch) {
     const int result=parent->ops->ioctl(parent,DEVICE_IOCTL_USB_UNMAP,&batch);
     SpinLockAcquire(&g_writeLock);g_writes.Leave();SpinLockRelease(&g_writeLock);
     return result;
+}
+bool DeviceSealReadOnly(Device* dev) {
+    if(!dev || !DeviceIsRegistered(dev) || dev->type!=DeviceType::Block || !dev->ops)return false;
+    const uint64_t blocks=DeviceBlockCount(dev),blockSize=DeviceBlockSize(dev);
+    if(!blocks || !blockSize || blocks>~uint64_t{0}/blockSize)return false;
+    // The device itself, then every ancestor disk at the physical offset.
+    BlockReadOnlySeal seals[8];uint32_t count=0;
+    uint64_t start=0,length=blocks*blockSize;
+    seals[count++]={reinterpret_cast<uintptr_t>(dev),0,length};
+    for(Device* current=dev;;) {
+        uint64_t offset=0,bytes=0;
+        Device* parent=PartitionParentDevice(current);
+        if(!parent)break;
+        if(count==8 || !PartitionExtent(current,&offset,&bytes) || offset>~uint64_t{0}-start)return false;
+        start+=offset;
+        seals[count++]={reinterpret_cast<uintptr_t>(parent),start,length};
+        current=parent;
+    }
+    SpinLockAcquire(&g_writeLock);
+    const bool installed=g_readOnlySeals.Install(seals,count);
+    SpinLockRelease(&g_writeLock);
+    if(installed)SerialPrintf("device: %s sealed read-only until reboot (%u alias ranges)\n",dev->name,count);
+    return installed;
+}
+bool DeviceSealedReadOnly(Device* dev) {
+    if(!dev || dev->type!=DeviceType::Block || !dev->ops)return false;
+    const uint64_t length=DeviceBlockCount(dev)*DeviceBlockSize(dev);
+    SpinLockAcquire(&g_writeLock);
+    const bool sealed=length && g_readOnlySeals.Contains({reinterpret_cast<uintptr_t>(dev),0,length});
+    SpinLockRelease(&g_writeLock);
+    return sealed;
 }
 bool DeviceCloseWrites() {
     const auto caller=WriteCaller();SpinLockAcquire(&g_writeLock);

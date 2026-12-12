@@ -87,6 +87,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ext2_vfs.h"
 #include "usb_system.h"
 #include "fs/compressed_vfs.h"
+#include "fs/ntfs_vfs.h"
 #include "memory/file_page_cache.h"
 #include "ext4_vfs.h"
 #include "procfs_vfs.h"
@@ -337,6 +338,10 @@ namespace brook { void UsbSystemPrepareDesktopHome() { PrepareDesktopHome(); } }
 [[maybe_unused]] static bool ProbeAndMountDevice(const char* label, brook::Device* dev, uint8_t pdrv,
                                 bool allowDefer = true)
 {
+    // NTFS (and BitLocker) volumes never reach a writable driver: they are
+    // sealed read-only in the block layer and mounted at /media/<device>.
+    if (brook::NtfsProbeDevice(dev) != brook::NtfsProbeResult::None)
+        return brook::NtfsAutomount(label, dev, pdrv);
     uint32_t mountFlags=0;
     if(dev->name && dev->name[0]=='u' && dev->name[1]=='s' && dev->name[2]=='b') {
         if(auto* marker=brook::VfsOpen("/etc/usb-read-only")) {
@@ -698,6 +703,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::FatFsVfsRegister();   // register "fatfs" filesystem driver
     brook::Ext2VfsRegister();    // register "ext2" filesystem driver
     brook::CompressedVfsRegister();
+    brook::NtfsVfsRegister();    // register read-only "ntfs" driver
     brook::ProcFsInit();
     brook::ProcFsVfsRegister();  // register "procfs" filesystem driver
     brook::NetInit();
