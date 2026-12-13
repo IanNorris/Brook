@@ -1625,7 +1625,7 @@ static const VfsVirtualDirectory* VfsDirectVirtualChildLocked(const MountEntry& 
 {
     if(!VfsMountPublished(mount))return nullptr;
     VfsPath current=mount.covered;
-    for(uint32_t depth=0;VfsVirtual(current) && depth<256;++depth) {
+    for(uint32_t depth=0;VfsVirtualLink(current) && depth<256;++depth) {
         auto* directory=static_cast<VfsVirtualDirectory*>(current.object->priv);
         if(VfsPathSame(directory->parent,parent))return directory;
         current=directory->parent;

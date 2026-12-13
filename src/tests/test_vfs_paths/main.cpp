@@ -553,6 +553,90 @@ static void testMountInfo(brook::MountNamespace* initial,const brook::VfsPath& s
     mounts[6].root.children.erase(sourceName);mounts[6].root.children.erase(targetName);
     assert(allocations.size()==before&&g_mounts.count==records);
 }
+// bubblewrap --bind /media /media on a synthetic mount ancestor: open the
+// source, MS_BIND|MS_REC onto the sandbox directory, read mountinfo, then
+// MS_REMOUNT|MS_BIND with nosuid/nodev/rdonly on each mount and MS_SLAVE.
+// The bind used to fail with EOPNOTSUPP and abort every --filesystem=host
+// Flatpak once statfs made /media eligible for sharing.
+static void testSyntheticBinds(brook::MountNamespace* initial,const brook::VfsPath& stableRoot) {
+    using namespace brook;
+    const auto allocated=allocations.size();const auto records=g_mounts.count;
+    MountNamespace* ns=nullptr;VfsPath root{},cwd{};
+    assert(!VfsMountNamespaceCopy(initial,stableRoot,stableRoot,&ns,&root,&cwd));assert(VfsMountNamespaceActivate(ns));
+    auto synthetic=resolve(root,root,"/synthetic");
+    auto nested=resolve(root,root,"/synthetic/deep/mount");
+    auto target=resolve(root,root,"/ns-target");
+    // Plain MS_BIND: an empty directory, as on Linux.
+    assert(!VfsMountNamespaceBind(ns,synthetic,target));
+    {
+        auto bound=resolve(root,root,"/ns-target");
+        assert(bound.attachment!=target.attachment && bound.object==synthetic.object);
+        assert(directoryEntries(bound).empty());
+        VfsPath missing{};assert(VfsPathResolve(root,bound,"deep",&missing)==-2 && !missing.object);
+        assert(!VfsMountNamespaceDetach(ns,bound));VfsPathRelease(bound);VfsDrainMountCleanup();
+    }
+    // MS_BIND|MS_REC carries the nested mount below the synthetic chain.
+    assert(!VfsMountNamespaceBind(ns,synthetic,target,true));
+    auto bound=resolve(root,root,"/ns-target");
+    auto* graft=static_cast<MountEntry*>(bound.attachment);
+    assert(graft!=target.attachment && graft!=synthetic.attachment && bound.object==synthetic.object);
+    assert(directoryEntries(bound)==(std::map<std::string,unsigned>{{"deep",1}}));
+    auto boundDeep=resolve(root,root,"/ns-target/deep");assert(boundDeep.attachment==graft);
+    assert(directoryEntries(boundDeep)==(std::map<std::string,unsigned>{{"mount",1}}));
+    auto boundNested=resolve(root,root,"/ns-target/deep/mount");
+    assert(boundNested.attachment!=nested.attachment && boundNested.attachment!=graft);
+    assert(boundNested.object->identity==nested.object->identity);
+    assert(static_cast<MountEntry*>(boundNested.attachment)->covered.attachment==graft);
+    expect(root,boundNested,"..",boundDeep);expect(root,boundNested,"../..",bound);
+    expect(root,bound,"..",root);
+    // The source keeps resolving inside its own attachment.
+    auto again=resolve(root,root,"/synthetic/deep/mount");assert(VfsPathSame(again,nested));VfsPathRelease(again);
+    auto sourceAgain=resolve(root,root,"/synthetic");assert(VfsPathSame(sourceAgain,synthetic));VfsPathRelease(sourceAgain);
+    // bubblewrap locates the bind and its submounts through mountinfo.
+    {
+        bool top=false,child=false;
+        for(const auto& row:infoRows(ns,root)) {
+            if(!std::strcmp(row.mountPoint,"/ns-target")) {top=true;assert(!std::strcmp(row.root,"/synthetic"));}
+            if(!std::strcmp(row.mountPoint,"/ns-target/deep/mount"))child=true;
+        }
+        assert(top && child);
+        char label[512];assert(!VfsPathDirectoryPath(boundDeep,label,sizeof(label)) && !std::strcmp(label,"/ns-target/deep"));
+        assert(!VfsPathDirectoryPath(bound,label,sizeof(label)) && !std::strcmp(label,"/ns-target"));
+    }
+    // statfs on the bound synthetic root still reports the parent filesystem.
+    {
+        int error=0;VfsSpace rootSpace{},boundSpace{};
+        Vnode* rootNode=VfsPathOpen(root,VFS_O_METADATA,&error);assert(rootNode);
+        Vnode* boundNode=VfsPathOpen(bound,VFS_O_METADATA,&error);assert(boundNode);
+        assert(!VfsSpaceInfo(rootNode,&rootSpace) && !VfsSpaceInfo(boundNode,&boundSpace) && boundSpace.type==rootSpace.type);
+        VfsClose(boundNode);VfsClose(rootNode);
+    }
+    // MS_SLAVE/MS_PRIVATE on the bind, then per-mount read-only remounts.
+    assert(!VfsMountNamespacePrivatePropagation(ns,bound));
+    const uint64_t sandbox=MountReadOnly|MountNoSuid|MountNoDev;
+    assert(!VfsMountNamespaceRemount(ns,bound,sandbox));
+    assert(!VfsMountNamespaceRemount(ns,boundNested,sandbox));
+    assert(graft->attributes==sandbox && static_cast<MountEntry*>(boundNested.attachment)->attributes==sandbox);
+    assert(!static_cast<MountEntry*>(nested.attachment)->attributes);
+    // A nested unshare clones the bound synthetic tree.
+    {
+        MountNamespace* copied=nullptr;VfsPath copyRoot{},copyCwd{};
+        assert(!VfsMountNamespaceCopy(ns,root,root,&copied,&copyRoot,&copyCwd));assert(VfsMountNamespaceActivate(copied));
+        auto copiedBound=resolve(copyRoot,copyRoot,"/ns-target");
+        auto copiedNested=resolve(copyRoot,copyRoot,"/ns-target/deep/mount");
+        assert(copiedNested.object->identity==nested.object->identity);
+        expect(copyRoot,copiedNested,"../..",copiedBound);
+        assert(directoryEntries(copiedBound)==(std::map<std::string,unsigned>{{"deep",1}}));
+        auto copiedSource=resolve(copyRoot,copyRoot,"/synthetic");assert(copiedSource.attachment!=copiedBound.attachment);VfsPathRelease(copiedSource);
+        VfsPathRelease(copiedNested);VfsPathRelease(copiedBound);
+        VfsMountNamespaceLeave(copied);VfsPathRelease(copyRoot);VfsPathRelease(copyCwd);VfsMountNamespaceRelease(copied);VfsDrainMountCleanup();
+    }
+    VfsPathRelease(boundNested);VfsPathRelease(boundDeep);
+    assert(!VfsMountNamespaceDetach(ns,bound));VfsPathRelease(bound);VfsDrainMountCleanup();
+    VfsPathRelease(target);VfsPathRelease(nested);VfsPathRelease(synthetic);
+    VfsMountNamespaceLeave(ns);VfsDrainMountCleanup();VfsPathRelease(root);VfsPathRelease(cwd);VfsMountNamespaceRelease(ns);VfsDrainMountCleanup();
+    assert(allocations.size()==allocated && g_mounts.count==records);
+}
 static void testMountRestrictions(brook::MountNamespace* initial,const brook::VfsPath& stableRoot) {
     using namespace brook;
     auto allocated=allocations.size();auto records=g_mounts.count;
@@ -1655,6 +1739,7 @@ int main(){
     testPivotRoots(initial,stableRoot);
     testMountInfo(initial,stableRoot);
     testMountRestrictions(initial,stableRoot);
+    testSyntheticBinds(initial,stableRoot);
     testRecursiveRemount(initial,stableRoot);
     testReadOnlyMount(initial,stableRoot);
     testFileBinds(initial,stableRoot);
