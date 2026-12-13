@@ -39,6 +39,13 @@ struct CryptVolFormatResult {
 CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* uuid, bool overwrite);
 bool CryptVolEnabled();
 void CryptVolWipeKeys();
+// Shutdown, after the VFS sync: mark tracked writable volumes' ext2 clean
+// (13 Dec). Never fails the shutdown; a volume left unclean is reported at
+// the next mount.
+int CryptVolFinalSync(int syncError);
+// After SchedulerInit: start the XTS helper threads (volumes unlock earlier,
+// so until then every transform runs on the calling thread).
+void CryptVolStartWorkers();
 // /proc/brook_cryptvol: per-volume adapter counters (io-perf, 12 Dec).
 uint32_t CryptVolStatsText(char* out, uint32_t capacity);
 #endif

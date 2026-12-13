@@ -57,6 +57,10 @@ struct FileObject {
     // Optional kernel-only path into exclusive contiguous pages. The backend
     // may retain an allocation on uncertain DMA; the caller must abandon it.
     uint32_t readBurst;
+    // Largest user write staged per backend call (64 KiB default). A backend
+    // with larger write transactions (ext2 on cryptvol: 1 MiB) raises it so
+    // a 1 MiB write(2) reaches it as one call.
+    uint32_t writeBurst;
     int (*readOwned)(Vnode*,void*,uint64_t,uint64_t*,uint64_t,bool*,UsbReadSource source);
 };
 void FileObjectInit(FileObject* object);

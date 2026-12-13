@@ -221,6 +221,9 @@ struct Ext2Mount {
     bool taggedReads;
     uint32_t readBurst;      // maximum coalesced data read in bytes
     uint32_t appendBlocks;   // file blocks per append transaction (Ext2AppendInodeData)
+    // Per-file log durability (13 Dec, cryptvol mounts): every O_APPEND write
+    // call ends with a sync, so a log loses at most its last write call.
+    bool logAppendSync;
     bool sequentialReads;
     uint32_t blockSize;      // bytes per block
     uint32_t blockShift;     // log2(blockSize)
@@ -249,6 +252,10 @@ struct Ext2Mount {
     // safety flush, or sys_sync).  Crash window is bounded by
     // Ext2FsSync being called at the configured allocation/free threshold.
     bool      bgdtDirty;
+    // Byte range [bgdtDirtyFrom, bgdtDirtyTo) of descriptors changed since the
+    // last successful sync. Ext2Sync writes only the table blocks it covers;
+    // the others already match the disk. Empty with bgdtDirty = whole table.
+    uint32_t  bgdtDirtyFrom, bgdtDirtyTo;
     uint8_t** blockBitmapCache;   // [groupCount] — lazy-alloced
     bool*     blockBitmapDirty;   // [groupCount]
     uint8_t** inodeBitmapCache;   // [groupCount]
@@ -346,6 +353,13 @@ struct Ext2DirentCacheEntry {
 };
 
 static uint32_t g_ext2AutoSyncOps = 256;
+// Sync interval for stacked stream mounts (cryptvol /mnt/crypt) only. 13 Dec
+// (Ian): default 4096 operations, about 16 MiB of appended data; O_SYNC,
+// O_APPEND logs, fsync, sync and unmount still sync at once. Override with
+// boot feature ext2-crypt-auto-sync-ops or /etc/ext2-crypt-auto-sync-ops
+// (1..65536; 256 restores the general interval).
+static constexpr uint32_t EXT2_STACKED_AUTO_SYNC_DEFAULT = 4096;
+static uint32_t g_ext2StackedAutoSyncOps = EXT2_STACKED_AUTO_SYNC_DEFAULT;
 #ifdef BROOK_HOST_TEST
 static constexpr bool g_ext2Reclaimable = true;
 #else
@@ -367,7 +381,7 @@ static uint32_t Ext2ParseAutoSyncOps(const char* value, uint32_t length) {
     }
     return result && result<=65536 ? result : 256;
 }
-enum class Ext2SyncReason { Mount, Auto, Fsync, Background };
+enum class Ext2SyncReason { Mount, Auto, Fsync, Background, OSync, LogAppend };
 
 struct Ext2OpenInode {
     Ext2Mount* mnt;
@@ -441,6 +455,7 @@ static int Ext2FileReadKernel(Vnode* vn,void* buf,uint64_t len,uint64_t* offset,
                               uint64_t physical=0,bool* retain=nullptr,UsbReadSource source=UsbReadSource::File);
 
 // Called with the filesystem lock held, before publishing a vnode.
+static uint32_t Ext2AppendBlocks(const Ext2Mount* mnt);
 static Ext2OpenInode* Ext2HoldInode(Ext2Mount* mnt, uint32_t inode)
 {
     uint64_t flags=IrqSpinLockAcquire(&g_ext2OpenLock);
@@ -456,6 +471,9 @@ static Ext2OpenInode* Ext2HoldInode(Ext2Mount* mnt, uint32_t inode)
         candidate->file.readBurst=mnt->readBurst;
         candidate->file.readOwned=Ext2FileReadKernel;
     }
+    // Stage whole append transactions from user writes (1 MiB on cryptvol).
+    if(Ext2AppendBlocks(mnt)<<mnt->blockShift > 65536)
+        candidate->file.writeBurst=Ext2AppendBlocks(mnt)<<mnt->blockShift;
     // Strict growth never prunes blocks or touches bytes below old EOF,
     // including a failed inode write. Only an invalid old tail can be zeroed.
     candidate->file.growMappedBacking=Ext2FileTruncate;
@@ -948,12 +966,36 @@ static bool Ext2WriteInode(Ext2Mount* mnt, uint32_t ino, const Ext2Inode* data)
 }
 
 // Flush the BGDT back to disk.
+static void Ext2MarkGroupDirty(Ext2Mount* mnt, uint32_t group)
+{
+    const uint32_t from = group * uint32_t(sizeof(Ext2BlockGroupDesc));
+    const uint32_t to = from + uint32_t(sizeof(Ext2BlockGroupDesc));
+    if (mnt->bgdtDirtyFrom >= mnt->bgdtDirtyTo) {
+        mnt->bgdtDirtyFrom = from;
+        mnt->bgdtDirtyTo = to;
+    } else {
+        if (from < mnt->bgdtDirtyFrom) mnt->bgdtDirtyFrom = from;
+        if (to > mnt->bgdtDirtyTo) mnt->bgdtDirtyTo = to;
+    }
+    mnt->bgdtDirty = true;
+}
+
+// Write the dirty descriptor blocks (12 Dec: the whole table was rewritten on
+// every sync; on the 511 GB BRKVOL volume that is 128 KiB per MiB written).
+// Whole filesystem blocks of the table are written, so the image on disk is
+// exactly what a full-table write would leave. The range is cleared by
+// Ext2Sync only after the write and its flush succeed.
 static bool Ext2WriteBGDT(Ext2Mount* mnt)
 {
-    uint32_t bgdtSize = mnt->groupCount * sizeof(Ext2BlockGroupDesc);
-    bool ok = Ext2DevWrite(mnt, mnt->bgdtDiskOff, mnt->bgdt, bgdtSize);
-    if (ok) mnt->bgdtDirty = false;
-    return ok;
+    const uint32_t bgdtSize = mnt->groupCount * sizeof(Ext2BlockGroupDesc);
+    uint32_t from = 0, to = bgdtSize;
+    if (mnt->bgdtDirtyFrom < mnt->bgdtDirtyTo && mnt->bgdtDirtyTo <= bgdtSize) {
+        from = mnt->bgdtDirtyFrom & ~(mnt->blockSize - 1);
+        to = (mnt->bgdtDirtyTo + mnt->blockSize - 1) & ~(mnt->blockSize - 1);
+        if (to > bgdtSize) to = bgdtSize;
+    }
+    return Ext2DevWrite(mnt, mnt->bgdtDiskOff + from, reinterpret_cast<const uint8_t*>(mnt->bgdt) + from,
+                        to - from);
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,6 +1044,8 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
     if(reason==Ext2SyncReason::Auto)++mnt->syncProbe.autoCount;
     else if(reason==Ext2SyncReason::Fsync)++mnt->syncProbe.fsyncCount;
     else if(reason==Ext2SyncReason::Background)++mnt->syncProbe.backgroundCount;
+    else if(reason==Ext2SyncReason::OSync)++mnt->syncProbe.osyncCount;
+    else if(reason==Ext2SyncReason::LogAppend)++mnt->syncProbe.logCount;
     else ++mnt->syncProbe.mountCount;
     Ext2RawBackend io{mnt};
     const bool bgdtWasDirty = mnt->bgdtDirty;
@@ -1057,6 +1101,7 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
     // acknowledges the already submitted bytes before releasing this state.
     mnt->bgdtDirty = result ? bgdtWasDirty : false;
     if (!result) {
+        mnt->bgdtDirtyFrom = mnt->bgdtDirtyTo = 0;
         for (uint32_t g = 0; g < mnt->groupCount; ++g) {
             mnt->blockBitmapDirty[g] = false;
             mnt->inodeBitmapDirty[g] = false;
@@ -1071,6 +1116,8 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
         if(reason==Ext2SyncReason::Auto)mnt->syncProbe.autoNs+=elapsed;
         else if(reason==Ext2SyncReason::Fsync)mnt->syncProbe.fsyncNs+=elapsed;
         else if(reason==Ext2SyncReason::Background)mnt->syncProbe.backgroundNs+=elapsed;
+        else if(reason==Ext2SyncReason::OSync)mnt->syncProbe.osyncNs+=elapsed;
+        else if(reason==Ext2SyncReason::LogAppend)mnt->syncProbe.logNs+=elapsed;
         else mnt->syncProbe.mountNs+=elapsed;
     }
     return result;
@@ -1152,7 +1199,7 @@ static uint32_t Ext2AllocBlock(Ext2Mount* mnt)
                     bitmap[byteIdx] = byte | (uint8_t)(1u << bitInByte);
                     mnt->blockBitmapDirty[g] = true;
                     mnt->bgdt[g].bg_free_blocks_count--;
-                    mnt->bgdtDirty = true;
+                    Ext2MarkGroupDirty(mnt, g);
                     Ext2BumpMetaOps(mnt);
                     if (mnt->nextFreeBlockHint) mnt->nextFreeBlockHint[g] = bit + 1;
                     return g * mnt->blocksPerGroup + bit + mnt->firstDataBlock;
@@ -1183,7 +1230,7 @@ static bool Ext2FreeBlock(Ext2Mount* mnt, uint32_t blockNum)
     bitmap[bit / 8] &= ~(1 << (bit % 8));
     mnt->blockBitmapDirty[g] = true;
     mnt->bgdt[g].bg_free_blocks_count++;
-    mnt->bgdtDirty = true;
+    Ext2MarkGroupDirty(mnt, g);
     Ext2BumpMetaOps(mnt);
     if (mnt->nextFreeBlockHint && bit < mnt->nextFreeBlockHint[g])
         mnt->nextFreeBlockHint[g] = bit;
@@ -1229,7 +1276,7 @@ static uint32_t Ext2AllocInode(Ext2Mount* mnt, bool isDir)
                     mnt->inodeBitmapDirty[g] = true;
                     mnt->bgdt[g].bg_free_inodes_count--;
                     if (isDir) mnt->bgdt[g].bg_used_dirs_count++;
-                    mnt->bgdtDirty = true;
+                    Ext2MarkGroupDirty(mnt, g);
                     Ext2BumpMetaOps(mnt);
                     if (mnt->nextFreeInodeHint) mnt->nextFreeInodeHint[g] = bit + 1;
                     return g * mnt->inodesPerGroup + bit + 1;
@@ -1258,7 +1305,7 @@ static bool Ext2FreeInode(Ext2Mount* mnt, uint32_t ino, bool isDir)
     mnt->inodeBitmapDirty[g] = true;
     mnt->bgdt[g].bg_free_inodes_count++;
     if (isDir) mnt->bgdt[g].bg_used_dirs_count--;
-    mnt->bgdtDirty = true;
+    Ext2MarkGroupDirty(mnt, g);
     Ext2BumpMetaOps(mnt);
     if (mnt->nextFreeInodeHint && bit < mnt->nextFreeInodeHint[g])
         mnt->nextFreeInodeHint[g] = bit;
@@ -3295,6 +3342,19 @@ static int Ext2VnodeFsync(Vnode* vn)
     return Ext2FsSyncReason(mnt,Ext2SyncReason::Fsync);
 }
 
+// O_SYNC/O_DSYNC: ext2 writes reach the device inside the write call, so a
+// full mount sync (bitmaps, descriptors, queued writes, FLUSH) makes the
+// data and the metadata needed to reach it durable. O_APPEND on a mount
+// with logAppendSync does the same once per write call; elsewhere it is a
+// no-op and the mount's automatic cadence applies.
+static int Ext2VnodeWriteSync(Vnode* vn, VfsWriteSyncMode mode)
+{
+    auto* mnt = static_cast<Ext2FilePriv*>(vn->priv)->mnt;
+    if (mode == VfsWriteSyncMode::Sync) return Ext2FsSyncReason(mnt, Ext2SyncReason::OSync);
+    if (!mnt->logAppendSync) return 0;
+    return Ext2FsSyncReason(mnt, Ext2SyncReason::LogAppend);
+}
+
 static FileObject* Ext2FileObject(Vnode* vn) {
     return &static_cast<Ext2FilePriv*>(vn->priv)->hold->file;
 }
@@ -3410,6 +3470,7 @@ static const VnodeOps g_ext2FileOps = {
     .space   = Ext2Space,
     .access  = Ext2VnodeAccess,
     .fallocate = Ext2FileFallocate,
+    .write_sync = Ext2VnodeWriteSync,
 };
 
 // Socket pins expose metadata and permissions, never file data or mappings.
@@ -3559,6 +3620,11 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
     // 64 KiB. Other devices, including BROOK_SYSTEM, keep 64 KiB for now.
     mnt->appendBlocks=(streamIo && !mnt->taggedReads && preferred>=(1<<20))?(1u<<20)>>blockShift:
         (64u*1024)>>blockShift;
+    // Stacked stream mounts (cryptvol): own sync cadence and log policy.
+    const bool stacked = mnt->appendBlocks > (64u*1024)>>blockShift;
+    mnt->logAppendSync = stacked;
+    if(stacked && g_ext2StackedAutoSyncOps && !g_ext2SynchronousFallback)
+        mnt->syncProbe.autoOps=g_ext2StackedAutoSyncOps;
     mnt->blockCacheSlots=Ext2Mount::BLOCK_CACHE_SLOTS;
 #ifndef BROOK_HOST_TEST
     if (mnt->sequentialReads && blockSize==4096) {
@@ -3771,6 +3837,15 @@ static int Ext2FsSyncReason(void* mountPriv,Ext2SyncReason reason)
 
 static int Ext2FsSync(void* mountPriv) {
     return Ext2FsSyncReason(mountPriv,Ext2SyncReason::Mount);
+}
+
+bool Ext2SetAutoSyncOps(uint8_t pdrv, uint32_t ops) {
+    if (pdrv >= EXT2_MAX_MOUNTS || !ops) return false;
+    KRwLockWriteLock(&g_ext2Lock);
+    auto* mnt = g_ext2Mounts[pdrv];
+    if (mnt && !g_ext2SynchronousFallback) mnt->syncProbe.autoOps = ops;
+    KRwLockWriteUnlock(&g_ext2Lock);
+    return mnt != nullptr;
 }
 
 bool Ext2GetSyncProbe(uint8_t pdrv,Ext2SyncProbe& out) {
@@ -5366,6 +5441,16 @@ void Ext2ConfigureAutoSync() {
         const auto size = option_from("opt/ext2-writeback-mib", "/etc/ext2-writeback-mib");
         g_ext2WritebackMiB = Ext2ParseBounded(option, size, 0, 16, 0);
     }
+    const auto stacked = BootFeatureOverride("ext2-crypt-auto-sync-ops");
+    if (stacked.data) {
+        g_ext2StackedAutoSyncOps = Ext2ParseBounded(stacked.data, stacked.size, 1, 65536, EXT2_STACKED_AUTO_SYNC_DEFAULT);
+        BootFeatureApplied("ext2-crypt-auto-sync-ops");
+    } else {
+        const auto size = option_from("opt/ext2-crypt-auto-sync-ops", "/etc/ext2-crypt-auto-sync-ops");
+        g_ext2StackedAutoSyncOps = Ext2ParseBounded(option, size, 1, 65536, EXT2_STACKED_AUTO_SYNC_DEFAULT);
+    }
+    SerialPrintf("ext2: stacked (cryptvol) mounts sync every %u operations; O_APPEND writes sync per call\n",
+                 g_ext2StackedAutoSyncOps);
     const auto stream=FwCfgReadFile("opt/ext2-sequential-reads",option,sizeof(option));
     g_ext2SequentialReads=Ext2ParseBounded(option,stream,0,2,2);
     const auto age=option_from("opt/ext2-writeback-ms","/etc/ext2-writeback-ms");

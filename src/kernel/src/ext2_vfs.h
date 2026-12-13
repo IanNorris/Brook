@@ -26,8 +26,13 @@ struct Ext2SyncProbe {
     uint32_t autoOps, pendingOps;
     uint64_t backgroundCount, backgroundNs;
     bool backingDirty, writeFailed, syncErrorPending;
+    // 13 Dec: syncs for O_SYNC/O_DSYNC writes and for O_APPEND log writes.
+    uint64_t osyncCount, osyncNs, logCount, logNs;
 };
 bool Ext2GetSyncProbe(uint8_t pdrv, Ext2SyncProbe& out);
+// Set a mounted drive's automatic sync interval (alloc/free operations).
+// Used by cryptvol to fall back to 256 when no boot checker is available.
+bool Ext2SetAutoSyncOps(uint8_t pdrv, uint32_t ops);
 struct Ext2WritebackProbe {
     uint64_t capacity, queued, records, inputs, merges, writes, bytes;
     uint64_t drains, capacityDrains, syncDrains, backgroundDrains, errors;

@@ -14,6 +14,8 @@
 //   int  write(uint64_t unit, uint32_t count, uint8_t* cipher); // 0 or -errno
 //   void decrypt(uint64_t unit, uint8_t* data);                 // one unit in place
 //   void encrypt(uint64_t unit, uint8_t* data);                 // one unit in place
+//   void transform(uint64_t unit, uint32_t count, uint8_t* data, bool encrypt);
+//                                    // a run of units in place (may run in parallel)
 //   void wipe(void* data, size_t bytes);
 //
 // Semantics match the per-unit adapter: a write is issued in ascending unit
@@ -34,18 +36,47 @@ struct CryptVolIoStats {
     uint64_t errors = 0;
 };
 
-// One plaintext unit remembered from the last partial (read-modify-write)
-// write, so repeated small metadata writes to one unit (the file's inode on
-// every append chunk, the superblock counters) skip the read. Every write
-// pass that covers the cached unit replaces or drops it, and a failed lower
-// write drops it; the caller drops it on discard (UNMAP). Only cryptvol
-// writes the data area while the volume is mounted.
+// Plaintext of the last partially written units (two slots, least recently
+// used replaced), so repeated small metadata writes skip the read: the file's
+// inode after every append transaction and the superblock counters on every
+// sync alternate between two units. Every write pass that covers a cached
+// unit replaces or drops it, and a failed lower write drops everything; the
+// caller drops everything on discard (UNMAP). Only cryptvol writes the data
+// area while the volume is mounted.
 struct CryptVolEdgeCache {
-    uint8_t* plain = nullptr; // one unit, or null to disable
-    uint64_t unit = 0;
-    bool valid = false;
-    uint64_t hits = 0;
-    void Drop() { valid = false; }
+    static constexpr unsigned Slots = 2;
+    uint8_t* plain = nullptr; // Slots units, or null to disable
+    uint64_t unit[Slots]{};
+    bool valid[Slots]{};
+    uint64_t used[Slots]{};
+    uint64_t clock = 0, hits = 0;
+    void Drop() { for (auto& v : valid) v = false; }
+    bool Holds(uint64_t at) const { return Find(at) >= 0; }
+    int Find(uint64_t at) const {
+        for (unsigned i = 0; i < Slots; ++i) if (valid[i] && unit[i] == at) return int(i);
+        return -1;
+    }
+    void DropRange(uint64_t first, uint64_t count) {
+        for (unsigned i = 0; i < Slots; ++i) if (valid[i] && unit[i] >= first && unit[i] - first < count) valid[i] = false;
+    }
+    bool Load(uint64_t at, uint8_t* into) {
+        const int i = Find(at);
+        if (i < 0) return false;
+        __builtin_memcpy(into, plain + uint64_t(i) * CryptVolUnitBytesForCache, CryptVolUnitBytesForCache);
+        used[i] = ++clock;
+        ++hits;
+        return true;
+    }
+    void Keep(uint64_t at, const uint8_t* from) {
+        int slot = Find(at);
+        for (unsigned i = 0; slot < 0 && i < Slots; ++i) if (!valid[i]) slot = int(i);
+        if (slot < 0) slot = used[0] <= used[1] ? 0 : 1;
+        __builtin_memcpy(plain + uint64_t(slot) * CryptVolUnitBytesForCache, from, CryptVolUnitBytesForCache);
+        unit[slot] = at;
+        valid[slot] = true;
+        used[slot] = ++clock;
+    }
+    static constexpr uint64_t CryptVolUnitBytesForCache = 4096;
 };
 
 template<class Lower>
@@ -77,7 +108,7 @@ int CryptVolReadSpan(Lower& io, uint64_t offset, uint8_t* out, uint64_t len,
         const int error = io.read(unit, static_cast<uint32_t>(units), out + done);
         if (stats) { ++stats->lowerReads; stats->lowerReadUnits += units; }
         if (error) { if (stats) ++stats->errors; return error; }
-        for (uint64_t i = 0; i < units; ++i) io.decrypt(unit + i, out + done + i * U);
+        io.transform(unit, static_cast<uint32_t>(units), out + done, false);
         done += units * U;
     }
     return 0;
@@ -106,11 +137,7 @@ int CryptVolWriteSpan(Lower& io, uint64_t offset, const uint8_t* in, uint64_t le
         const bool cacheable = edge && edge->plain;
         auto loadEdge = [&](uint64_t at, uint8_t* into) {
             if (stats) ++stats->rmwUnits;
-            if (cacheable && edge->valid && edge->unit == at) {
-                __builtin_memcpy(into, edge->plain, U);
-                ++edge->hits;
-                return 0;
-            }
+            if (cacheable && edge->Load(at, into)) return 0;
             if (stats) { ++stats->lowerReads; ++stats->lowerReadUnits; }
             if (const int error = io.read(at, 1, into)) return error;
             io.decrypt(at, into);
@@ -126,16 +153,12 @@ int CryptVolWriteSpan(Lower& io, uint64_t offset, const uint8_t* in, uint64_t le
         __builtin_memcpy(staging + within, in + done, chunk);
         if (cacheable) {
             // The pass rewrites every unit in [unit, unit + units): keep the
-            // new plaintext of a partial edge, drop anything older.
-            if (edge->valid && edge->unit >= unit && edge->unit < unit + units) edge->Drop();
-            if (head || tailPartial) {
-                const uint64_t keep = tailPartial ? unit + units - 1 : unit;
-                __builtin_memcpy(edge->plain, staging + (keep - unit) * U, U);
-                edge->unit = keep;
-                edge->valid = true;
-            }
+            // new plaintext of its partial edges, drop anything older.
+            edge->DropRange(unit, units);
+            if (head) edge->Keep(unit, staging);
+            if (tailPartial) edge->Keep(unit + units - 1, staging + uint64_t(units - 1) * U);
         }
-        for (uint32_t i = 0; i < units; ++i) io.encrypt(unit + i, staging + uint64_t(i) * U);
+        io.transform(unit, units, staging, true);
         // Staging now holds only ciphertext.
         if (stats) { ++stats->lowerWrites; stats->lowerWriteUnits += units; }
         if (const int error = io.write(unit, units, staging)) {

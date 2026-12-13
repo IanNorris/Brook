@@ -225,6 +225,40 @@ struct BackendProvider {
 // gets ext2 readahead: sequential 64 KiB reads become large device reads,
 // sized by DEVICE_IOCTL_PREFERRED_READ_BYTES. Without the opt-in, reads stay
 // at the 64 KiB syscall chunk.
+// Sync writes only the descriptor-table blocks that changed (whole blocks, so
+// the disk image matches a full-table write); an unknown range writes it all.
+static void TestPartialBgdtWrite()
+{
+    using namespace brook;
+    struct Recorder { std::vector<std::pair<uint64_t, uint64_t>> writes; } recorder;
+    const DeviceOps ops = {nullptr,
+        [](Device* device, uint64_t at, const void*, uint64_t len) {
+            static_cast<Recorder*>(device->priv)->writes.push_back({at, len});
+            return int(len);
+        }, nullptr, nullptr};
+    Device device{&ops, "bgdt-range", DeviceType::Block, &recorder};
+    Ext2Mount mount{};
+    mount.dev = &device;
+    mount.blockSize = 1024;
+    mount.blockShift = 10;
+    mount.groupCount = 300;
+    mount.bgdtDiskOff = 2048;
+    std::vector<Ext2BlockGroupDesc> table(300);
+    mount.bgdt = table.data();
+    const uint64_t size = 300 * sizeof(Ext2BlockGroupDesc);
+    assert(Ext2WriteBGDT(&mount));
+    assert(recorder.writes.size() == 1 && recorder.writes[0] == std::make_pair(uint64_t(2048), size));
+    recorder.writes.clear();
+    Ext2MarkGroupDirty(&mount, 100);
+    assert(mount.bgdtDirty && Ext2WriteBGDT(&mount));
+    assert(recorder.writes.size() == 1 && recorder.writes[0] == std::make_pair(uint64_t(2048 + 3072), uint64_t(1024)));
+    recorder.writes.clear();
+    Ext2MarkGroupDirty(&mount, 299); // range now spans blocks 3..9; the last is partial
+    assert(Ext2WriteBGDT(&mount));
+    assert(recorder.writes.size() == 1 &&
+           recorder.writes[0] == std::make_pair(uint64_t(2048 + 3072), size - 3072));
+}
+
 static void TestStackedReadahead(const char* fixturePath, bool stream)
 {
     using namespace brook;
@@ -319,6 +353,108 @@ static void TestStackedReadahead(const char* fixturePath, bool stream)
     g_ext2Devices[drive] = savedDevice;
     // run.py checks every child image with e2fsck -fn.
     std::ofstream result(std::string(fixturePath) + (stream ? ".child-stacked" : ".child-stacked-64k"),
+                         std::ios::binary);
+    result.write(reinterpret_cast<const char*>(stacked.image.data()), stacked.image.size());
+    assert(result);
+}
+
+// 13 Dec durability policy on a stacked stream (cryptvol) mount: bulk writes
+// sync on the 16 MiB cadence; O_SYNC syncs and flushes per write call;
+// O_APPEND syncs per write call, leaving no metadata pending. A plain stacked
+// mount without the cryptvol stream opt-in keeps the old behaviour.
+static void TestCryptDurability(const char* fixturePath, bool stream)
+{
+    using namespace brook;
+    std::ifstream input(fixturePath, std::ios::binary);
+    assert(input);
+    struct Stacked { std::vector<unsigned char> image; bool stream; } stacked{{std::istreambuf_iterator<char>(input), {}}, stream};
+    const DeviceOps ops = {
+        [](Device* device, uint64_t at, void* data, uint64_t len) {
+            Device raw = *device; raw.priv = &static_cast<Stacked*>(device->priv)->image;
+            return readDisk(&raw, at, data, len);
+        },
+        [](Device* device, uint64_t at, const void* data, uint64_t len) {
+            Device raw = *device; raw.priv = &static_cast<Stacked*>(device->priv)->image;
+            return writeDisk(&raw, at, data, len);
+        },
+        [](Device* device, uint32_t cmd, void*) {
+            const auto& fixture = *static_cast<Stacked*>(device->priv);
+            if (cmd == DEVICE_IOCTL_EXT2_STREAM_IO) return fixture.stream ? 1 : 0;
+            if (cmd == DEVICE_IOCTL_PREFERRED_READ_BYTES) return 1 << 20;
+            if (cmd == DEVICE_IOCTL_FLUSH) return 0;
+            return -95;
+        }, nullptr,
+    };
+    constexpr uint8_t drive = 2;
+    Device device{&ops, "stacked-durability", DeviceType::Block, &stacked};
+    auto* savedDevice = g_ext2Devices[drive];
+    g_ext2Devices[drive] = &device;
+    void* priv = nullptr;
+    assert(Ext2FsMount(drive, &priv));
+    auto* mnt = static_cast<Ext2Mount*>(priv);
+    mnt->skipPermChecks = true;
+    assert(mnt->logAppendSync == stream);
+    assert(mnt->syncProbe.autoOps == (stream ? 4096u : 256u));
+    VfsObject* root = nullptr;
+    assert(!Ext2RootObject(mnt, drive, &root));
+    int error = 0;
+
+    // Bulk: 20 MiB in 1 MiB calls, no sync flags. About 5125 allocations:
+    // one automatic sync at 4096 (was one per 256, i.e. about 20).
+    Vnode* bulk = Ext2ObjectCreate(root, "bulk", VFS_O_WRITE, 0600, &error);
+    assert(bulk && !error);
+    std::vector<unsigned char> mib(1u << 20, 0x5a);
+    uint64_t offset = 0;
+    const auto autoBefore = mnt->syncProbe.autoCount;
+    const unsigned flushBefore = flushCalls;
+    for (int i = 0; i < 20; ++i) {
+        assert(bulk->ops->write(bulk, mib.data(), mib.size(), &offset) == int(mib.size()));
+        assert(!VfsWriteDurability(bulk, 0)); // plain write: nothing extra
+    }
+    const auto autoSyncs = mnt->syncProbe.autoCount - autoBefore;
+    if (stream) assert(autoSyncs == 1 && flushCalls - flushBefore == 1);
+    else assert(autoSyncs >= 19 && autoSyncs <= 21);
+    if (stream) assert(mnt->pendingMetaOps > 1000); // the tail stays inside the 16 MiB window
+    closeNode(bulk);
+
+    // O_APPEND log: each call syncs (cryptvol only) and leaves nothing pending.
+    Vnode* log = Ext2ObjectCreate(root, "log", VFS_O_WRITE, 0600, &error);
+    assert(log && !error);
+    const char line[] = "2026-12-13 brook: log line\n";
+    offset = 0;
+    for (int i = 0; i < 300; ++i) { // crosses block boundaries: allocations each ~150 calls
+        const unsigned flushes = flushCalls;
+        const auto logs = mnt->syncProbe.logCount;
+        assert(log->ops->write(log, line, sizeof line - 1, &offset) == int(sizeof line - 1));
+        assert(!VfsWriteDurability(log, 0x400));
+        if (stream) {
+            assert(mnt->syncProbe.logCount == logs + 1 && flushCalls == flushes + 1);
+            assert(mnt->pendingMetaOps == 0 && !mnt->bgdtDirty);
+        } else {
+            assert(mnt->syncProbe.logCount == logs && flushCalls == flushes);
+        }
+    }
+
+    // O_SYNC / O_DSYNC (and RWF_[D]SYNC): every mount, every call.
+    for (int i = 0; i < 5; ++i) {
+        const unsigned flushes = flushCalls;
+        const auto osyncs = mnt->syncProbe.osyncCount;
+        assert(log->ops->write(log, line, sizeof line - 1, &offset) == int(sizeof line - 1));
+        assert(!VfsWriteDurability(log, 0x1000));
+        assert(mnt->syncProbe.osyncCount == osyncs + 1 && flushCalls == flushes + 1);
+        assert(mnt->pendingMetaOps == 0 && !mnt->bgdtDirty);
+    }
+    // Both flags: one sync, counted as O_SYNC.
+    {
+        const unsigned flushes = flushCalls;
+        assert(log->ops->write(log, line, sizeof line - 1, &offset) == int(sizeof line - 1));
+        assert(!VfsWriteDurability(log, 0x1000 | 0x400) && flushCalls == flushes + 1);
+    }
+    closeNode(log);
+    VfsObjectRelease(root);
+    assert(!Ext2FsUnmount(mnt));
+    g_ext2Devices[drive] = savedDevice;
+    std::ofstream result(std::string(fixturePath) + (stream ? ".child-durable" : ".child-durable-64k"),
                          std::ios::binary);
     result.write(reinterpret_cast<const char*>(stacked.image.data()), stacked.image.size());
     assert(result);
@@ -1106,8 +1242,11 @@ int main(int argc,char** argv){
     TestBatchedIndirectReads(true);
     TestTaggedInodeTable(argv[2], false);
     TestTaggedInodeTable(argv[2], true);
+    TestPartialBgdtWrite();
     TestStackedReadahead(argv[2], true);
     TestStackedReadahead(argv[2], false);
+    TestCryptDurability(argv[2], true);
+    TestCryptDurability(argv[2], false);
     TestFailedIndirectReads();
     TestLargeFiles(argv[3], false);
     TestLargeFiles(argv[4], true);

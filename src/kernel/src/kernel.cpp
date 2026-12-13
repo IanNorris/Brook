@@ -1540,6 +1540,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::FilePageCacheStartReclaimWorker();
         brook::FileObjectStartWriteback();
         brook::Ext2StartWriteback();
+#if defined(BROOK_VOLUME_ENCRYPTION)
+        brook::CryptVolStartWorkers();
+#endif
         brook::OomRecoveryStartWorker();
 
         // BRO-179 forensic: arm PID/seq-encoded heap poison now that the per-CPU

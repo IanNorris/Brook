@@ -198,6 +198,7 @@ Process* SchedulerCurrentProcess() { return ProcessCurrent(); }
 void SerialWriterEnqueue(const char*,uint32_t) {}
 int SockSend(int,const void*,uint32_t) { return -EIO; }
 int VfsFsync(Vnode*) { return 0; }
+int VfsWriteDurability(Vnode*, uint32_t) { return 0; }
 
 // Clocks and system counters (for syscall_time.cpp / syscall_sysinfo.cpp).
 bool KvmClockAvailable() { return false; }

@@ -538,6 +538,25 @@ static void PartialUserCopies() {
     userBegin=userEnd=0;FileObjectDispose(&backend.object);CHECK(refs.empty()&&heapBlocks==0);
 }
 
+// A user write is staged in writeBurst pieces: 64 KiB by default, one call
+// per 1 MiB when the backend (ext2 on cryptvol) raises it.
+static void UserWriteBurst() {
+    CHECK(refs.empty()&&heapBlocks==0);
+    std::vector<unsigned char> buffer(1024*1024,0x6d);
+    userBegin=reinterpret_cast<uint64_t>(buffer.data());userEnd=userBegin+buffer.size();
+    for(uint32_t burst:{0u,1024u*1024u}) {
+        Backend backend{};FileObjectInit(&backend.object);
+        if(burst)backend.object.writeBurst=burst;
+        Vnode vnode{&operations,VnodeType::File,&backend,1,0};
+        uint64_t offset=0;
+        CHECK(FileObjectWrite(&backend.object,&vnode,buffer.data(),buffer.size(),&offset)==int(buffer.size()));
+        CHECK(offset==buffer.size()&&backend.bytes.size()==buffer.size());
+        CHECK(backend.writes==(burst?1u:16u));
+        FileObjectDispose(&backend.object);
+    }
+    userBegin=userEnd=0;CHECK(refs.empty()&&heapBlocks==0);
+}
+
 static void QuarantinedPages() {
     CHECK(refs.empty()&&heapBlocks==0);
     Backend backend{};FileObjectInit(&backend.object);backend.bytes.resize(8192,0x57);
@@ -742,6 +761,7 @@ int main() {
     FaultPages();
     QuarantinedPages();
     PartialUserCopies();
+    UserWriteBurst();
     MappedGrowth();
     PartialMappedGrowth();
     std::puts("FILE_OBJECT PASS batch/sparse-pins/one-gate/failure-cleanup/concurrent-load/io-coherence/partial-error/truncate/zero-tail/lifetime/writeback-range/snapshot/redirty/error-retry");

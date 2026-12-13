@@ -216,7 +216,7 @@ void FileObjectInit(FileObject* object) {
     object->mappingRegistrations=0;object->writebackVnode=nullptr;object->writebackNext=nullptr;
     object->pageBudgetContext=nullptr;object->reservePageBytes=nullptr;object->releasePageBytes=nullptr;
     object->prepareBackingPage=nullptr;object->pinCoherentPage=nullptr;
-    object->readBurst=64*1024;object->readOwned=nullptr;
+    object->readBurst=64*1024;object->writeBurst=64*1024;object->readOwned=nullptr;
     object->releaseCoherentPage=nullptr;object->flushCoherent=nullptr;
     object->growMappedBacking=nullptr;
     object->pages=object->inlinePages;
@@ -456,9 +456,26 @@ int FileObjectWrite(FileObject* object,Vnode* vnode,const void* buffer,uint64_t 
     [[maybe_unused]] Operation operation;
     OffsetGate offsetHeld(object);
     if(!length || !UserPointer(buffer))return WriteResident(object,vnode,buffer,length,offset);
-    constexpr uint64_t maximum=64*1024;
-    uint64_t capacity=length<maximum?length:maximum;
-    auto* bounce=static_cast<uint8_t*>(kmalloc(capacity));if(!bounce)return -12;
+    // Stage writeBurst bytes per backend call (1 MiB for ext2 on cryptvol, so
+    // one append transaction per call). Bursts above 64 KiB come from the
+    // PMM like FileObjectRead's; if that fails, 64 KiB heap staging is used.
+    constexpr uint64_t usualBurst=64*1024;
+    const uint64_t burst=object->writeBurst>usualBurst && object->writeBurst<=1024*1024?object->writeBurst:usualBurst;
+    uint64_t capacity=length<usualBurst?length:usualBurst;
+    uint8_t* bounce=nullptr;
+#ifndef BROOK_HOST_TEST
+    PhysicalAddress physical{};uint32_t pages=0;
+    if(length>usualBurst && burst>usualBurst) {
+        const uint64_t requested=length<burst?length:burst;
+        pages=static_cast<uint32_t>((requested+4095)/4096);
+        physical=PmmAllocPagesAccounted(pages,MemTag::KernelData,KernelPid,PmmOwner::FsBuffers);
+        if(physical) { capacity=requested;bounce=reinterpret_cast<uint8_t*>(PhysToVirt(physical).raw()); }
+    }
+#else
+    if(length>usualBurst && burst>usualBurst)capacity=length<burst?length:burst;
+#endif
+    if(!bounce)bounce=static_cast<uint8_t*>(kmalloc(capacity));
+    if(!bounce)return -12;
     uint64_t done=0;int result=0;
     while(done<length) {
         uint64_t count=length-done;if(count>capacity)count=capacity;
@@ -469,7 +486,12 @@ int FileObjectWrite(FileObject* object,Vnode* vnode,const void* buffer,uint64_t 
         if(result<=0)break;
         done+=static_cast<uint64_t>(result);if(static_cast<uint64_t>(result)<count)break;
     }
-    kfree(bounce);return done?static_cast<int>(done):result;
+#ifndef BROOK_HOST_TEST
+    if(physical)for(uint32_t i=0;i<pages;++i)PmmUnrefPage(physical+uint64_t(i)*4096);
+    else
+#endif
+        kfree(bounce);
+    return done?static_cast<int>(done):result;
 }
 int FileObjectAppend(FileObject* object,Vnode* vnode,const void* buffer,uint64_t length,uint64_t* offset) {
     [[maybe_unused]] Operation operation;

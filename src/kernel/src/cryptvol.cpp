@@ -15,6 +15,19 @@
 #include "vfs.h"
 #include "brkvol_ext2_format.h"
 #include "cryptvol_io.h"
+#include "cryptvol_parallel.h"
+#include "large_data_session.h"
+#include "exec_image.h"
+#include "panic.h"
+#include "usb_system_fsck.h"
+#include "usb_system_fsck_policy.h"
+#include "process.h"
+#include "scheduler.h"
+#include "audio.h"
+#include "apic.h"
+#include "shutdown.h"
+#include "smp.h"
+#include "sync/ksemaphore.h"
 #include "ext2_trim_plan.h"
 #include "usb_trim_batch.h"
 #include "strong_random.h"
@@ -68,6 +81,7 @@ struct Volume {
     brook_xts xts{};
     brook_xts_aesni aesni{};
     bool useAesni = false;
+    uint64_t encryptNs = 0, decryptNs = 0; // wall time of whole-run transforms
     uint64_t units = 0;
     uint8_t* bounce = nullptr; // staging: bounceUnits units (one when a large buffer is unavailable)
     uint32_t bounceUnits = 0;
@@ -76,6 +90,21 @@ struct Volume {
     KMutex lock{};
     CryptDevice crypt{};
     uint8_t pdrv = 0;
+    // ext2 clean flag (13 Dec): s_state is set to "not clean" (with a flush
+    // and read-back) before a writable mount and back to clean only by the
+    // final shutdown sync. A volume found not clean stays marked so until
+    // it is checked; it is never re-marked clean over stale bitmaps.
+    LargeDataSession cleanSession{};
+    bool cleanTracked = false, foundUnclean = false;
+    int cleanError = 0; // last tracking error (0 = none)
+    // Boot check (13 Dec): a volume found not clean is checked with the
+    // pinned e2fsck -p -f before /mnt/crypt is mounted (after the scheduler
+    // starts); a refusal mounts it read-only. checkState: none, pending,
+    // running, repaired, refused, unavailable.
+    const char* checkState = "none";
+    int checkExit = -1;
+    uint64_t checkMs = 0;
+    bool mountedReadOnly = false, checkPending = false;
 };
 
 Volume g_volumes[MaxVolumes];
@@ -85,6 +114,57 @@ bool g_volumeFlag, g_flagsRead;
 // Boot overrides cryptvol-batch=off / cryptvol-stream-io=off restore the
 // per-unit adapter and the unbuffered 64 KiB ext2 read path for A/B runs.
 bool g_batchFlag = true, g_streamFlag = true, g_aesniFlag = true;
+// cryptvol-parallel=off keeps every XTS transform on the calling thread.
+bool g_parallelFlag = true;
+
+// Cipher helper threads (13 Dec): a 1 MiB run is split between the caller and
+// up to three helpers, cutting the time between ext2's write call and the
+// USB command. Shared by all volumes; a span that finds it busy runs serially.
+CryptVolParallel g_parallel;
+KMutex g_parallelLock;
+KSemaphore g_parallelWake[CryptVolParallel::MaxHelpers];
+bool g_parallelStarted;
+
+// Same clock as the USB phase timings (/proc/brook_usb_storage).
+uint64_t CipherClockNs() {
+    const auto precise = AudioClockNowNs();
+    return precise ? precise : ApicTickCount() * 1000000;
+}
+
+void ParallelHelper(void* arg) {
+    const uint32_t helper = uint32_t(reinterpret_cast<uintptr_t>(arg));
+    for (;;) {
+        KSemaphoreWait(&g_parallelWake[helper]);
+        g_parallel.Work(helper);
+    }
+}
+
+void ReadFlags();
+
+void StartParallelHelpers() {
+    ReadFlags();
+    bool any = false;
+    for (unsigned n = 0; n < g_volumeCount; ++n) any = any || g_volumes[n].unlocked;
+    if (g_parallelStarted || !g_parallelFlag || !any) return;
+    g_parallelStarted = true;
+    KMutexInit(&g_parallelLock);
+    const uint32_t cpus = SmpGetCpuCount();
+    uint32_t wanted = cpus > 1 ? cpus - 1 : 0;
+    if (wanted > CryptVolParallel::MaxHelpers) wanted = CryptVolParallel::MaxHelpers;
+    static const char* const names[CryptVolParallel::MaxHelpers] = {"cryptvol-xts0", "cryptvol-xts1", "cryptvol-xts2"};
+    uint32_t started = 0;
+    for (; started < wanted; ++started) {
+        KSemaphoreInit(&g_parallelWake[started], 0);
+        Process* thread = KernelThreadCreate(names[started], ParallelHelper,
+                                             reinterpret_cast<void*>(uintptr_t(started)), 1);
+        if (!thread) break;
+        SchedulerAddProcess(thread);
+    }
+    g_parallel.wake = [](uint32_t helper) { KSemaphoreSignal(&g_parallelWake[helper]); };
+    g_parallel.relax = [] { SchedulerYield(); };
+    __atomic_store_n(&g_parallel.helpers, started, __ATOMIC_RELEASE);
+    KPrintf("cryptvol: %u XTS helper threads (%u CPUs)\n", started, cpus);
+}
 
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
 bool g_sealFlag;
@@ -126,8 +206,9 @@ void ReadFlags() {
     g_batchFlag = defaultOn("cryptvol-batch");
     g_streamFlag = defaultOn("cryptvol-stream-io");
     g_aesniFlag = defaultOn("cryptvol-aesni") && brook_aesni_available();
-    KPrintf("cryptvol: batch=%s stream-io=%s aesni=%s\n", g_batchFlag ? "on" : "off", g_streamFlag ? "on" : "off",
-            g_aesniFlag ? "on" : "off");
+    g_parallelFlag = defaultOn("cryptvol-parallel");
+    KPrintf("cryptvol: batch=%s stream-io=%s aesni=%s parallel=%s\n", g_batchFlag ? "on" : "off",
+            g_streamFlag ? "on" : "off", g_aesniFlag ? "on" : "off", g_parallelFlag ? "on" : "off");
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
     g_sealFlag = on("tpm-seal") && !KernelBootVolumeKey().Managed();
     KPrintf("cryptvol: volume-encryption=%s tpm-seal=%s role=%s\n", g_volumeFlag ? "on" : "off",
@@ -212,6 +293,36 @@ struct VolumeLower {
         else brook_xts_encrypt(&v.xts, unit, data, Unit);
     }
     void wipe(void* data, size_t bytes) { brook_crypt_wipe(data, bytes); }
+    static void RunUnits(void* ctx, uint64_t unit, uint32_t count, uint8_t* data, bool encrypt) {
+        auto& volume = *static_cast<Volume*>(ctx);
+        for (uint32_t i = 0; i < count; ++i, data += Unit) {
+            if (volume.useAesni) {
+                if (encrypt) brook_xts_aesni_encrypt(&volume.aesni, unit + i, data, Unit);
+                else brook_xts_aesni_decrypt(&volume.aesni, unit + i, data, Unit);
+            } else {
+                if (encrypt) brook_xts_encrypt(&volume.xts, unit + i, data, Unit);
+                else brook_xts_decrypt(&volume.xts, unit + i, data, Unit);
+            }
+        }
+    }
+    void transform(uint64_t unit, uint32_t count, uint8_t* data, bool encrypt) {
+        const uint64_t began = CipherClockNs();
+        struct Timed {
+            Volume& v; uint64_t began; bool encrypt;
+            ~Timed() {
+                const uint64_t ended = CipherClockNs();
+                if (ended >= began) (encrypt ? v.encryptNs : v.decryptNs) += ended - began;
+            }
+        } timed{v, began, encrypt};
+        // Helpers only ever touch this volume while the caller waits in Run().
+        if (__atomic_load_n(&g_parallel.helpers, __ATOMIC_ACQUIRE) &&
+            count >= 2 * g_parallel.minPartUnits && KMutexTryLock(&g_parallelLock)) {
+            g_parallel.Run(RunUnits, &v, unit, count, data, encrypt);
+            KMutexUnlock(&g_parallelLock);
+            return;
+        }
+        RunUnits(&v, unit, count, data, encrypt);
+    }
 };
 
 // Largest lower request: the USB system transport moves at most 1 MiB per
@@ -383,6 +494,193 @@ void TrimBeforeMount(Volume& v, unsigned index) {
             static_cast<unsigned long>(plan.total), result);
 }
 
+// ---- Clean-state tracking ----
+int CleanRead(void* ctx, uint64_t at, void* data, uint32_t bytes) {
+    return CryptRead(&static_cast<Volume*>(ctx)->crypt.device, at, data, bytes);
+}
+int CleanWrite(void* ctx, uint64_t at, const void* data, uint32_t bytes) {
+    return CryptWrite(&static_cast<Volume*>(ctx)->crypt.device, at, data, bytes);
+}
+int CleanFlush(void* ctx) { return DeviceFlush(&static_cast<Volume*>(ctx)->crypt.device); }
+WritableDesktopIo CleanIo(Volume& v) { return {&v, CleanRead, CleanWrite, CleanFlush}; }
+
+// Before a writable mount: mark the filesystem not clean, durably. Volumes
+// whose superblock is not the kernel's BRKVOL ext2 layout are left alone
+// (tracking off), and the mount proceeds in every case, as before.
+void MarkMountedUnclean(Volume& v, unsigned index) {
+    uint8_t sb[1024];
+    if (CryptRead(&v.crypt.device, 1024, sb, sizeof sb) != int(sizeof sb)) {
+        v.cleanError = -5;
+        KPrintf("cryptvol: volume %u clean-state read failed\n", index);
+        return;
+    }
+    uint8_t uuid[16];
+    __builtin_memcpy(uuid, sb + 104, sizeof uuid);
+    LargeExt2Geometry geometry{};
+    const uint64_t bytes = v.units * Unit;
+    const auto state = LargeExt2ClassifyHeader(sb, sizeof sb, bytes, uuid, geometry);
+    if (state == LargeExt2HeaderState::Invalid) {
+        KPrintf("cryptvol: volume %u ext2 layout not tracked for clean state\n", index);
+        return;
+    }
+    if (state == LargeExt2HeaderState::NeedsCheck) {
+        // Only reachable if the check was skipped; never mark clean here.
+        v.foundUnclean = true;
+        KPrintf("cryptvol: volume %u is not clean and was not checked; it stays marked not clean\n", index);
+        return;
+    }
+    const uint32_t capacity = (geometry.descriptorBytes + Unit - 1) / Unit * Unit;
+    auto* gdt = static_cast<uint8_t*>(PageAlloc(capacity));
+    if (!gdt) { v.cleanError = -12; return; }
+    const int begun = v.cleanSession.Begin(CleanIo(v), bytes, uuid, gdt, capacity);
+    PageFree(gdt, capacity);
+    if (begun || !v.cleanSession.Arm()) {
+        v.cleanError = begun ? begun : -5;
+        KPrintf("cryptvol: volume %u could not mark ext2 in use (%d)\n", index, v.cleanError);
+        return;
+    }
+    v.cleanTracked = true;
+}
+
+LargeExt2HeaderState ReadCleanState(Volume& v) {
+    uint8_t sb[1024];
+    if (CryptRead(&v.crypt.device, 1024, sb, sizeof sb) != int(sizeof sb)) return LargeExt2HeaderState::Invalid;
+    LargeExt2Geometry geometry{};
+    return LargeExt2ClassifyHeader(sb, sizeof sb, v.units * Unit, sb + 104, geometry);
+}
+
+bool CheckerPresent() {
+    VnodeStat stat{};
+    return VfsLstatPath(UsbSystemFsckPath, &stat) == 0 && !stat.isDir && !stat.isSymlink && stat.size;
+}
+
+// Mount the bound drive. Writable mounts are marked not clean first.
+bool MountBound(Volume& v, unsigned index, bool readOnly) {
+    if (!readOnly) MarkMountedUnclean(v, index);
+    if (!VfsMountConfigured("/mnt/crypt", "ext2", v.pdrv, readOnly ? MountReadOnly : 0)) {
+        KPrintf("cryptvol: volume %u unlocked but ext2 mount failed (drive %u)\n", index, v.pdrv);
+        return false;
+    }
+    v.mounted = true;
+    v.mountedReadOnly = readOnly;
+    // The 16 MiB cadence relies on a boot check after a crash; without a
+    // checker in this image, keep the general 256-operation interval.
+    if (!readOnly && !CheckerPresent() && Ext2SetAutoSyncOps(v.pdrv, 256))
+        KPrintf("cryptvol: volume %u: no %s, automatic sync every 256 operations\n", index, UsbSystemFsckPath);
+    KPrintf("cryptvol: volume %u mounted at /mnt/crypt%s (%s, %lu units)\n", index, readOnly ? " read-only" : "",
+            v.crypt.name, static_cast<unsigned long>(v.units));
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+    if (auto* proof = readOnly ? nullptr : VfsOpen("/mnt/crypt/proof.txt", VFS_O_STREAM)) {
+        char text[80]{};
+        uint64_t offset = 0;
+        const auto bytes = VfsRead(proof, text, sizeof(text) - 1, &offset);
+        VfsRelease(proof);
+        if (bytes > 0) {
+            for (auto& ch : text) if (ch == '\n') ch = ' ';
+            KPrintf("cryptvol: proof.txt: %s\n", text);
+        }
+    }
+#endif
+    return true;
+}
+
+// ---- Boot check of a volume found not clean ----
+bool g_workersStarted;
+void CheckThread(void* arg);
+
+void StartCheck(unsigned index) {
+    Process* thread = KernelThreadCreate("cryptvol-fsck", CheckThread, reinterpret_cast<void*>(uintptr_t(index)));
+    if (!thread) {
+        auto& v = g_volumes[index];
+        v.checkPending = false;
+        v.checkState = "refused";
+        KPrintf("cryptvol: volume %u: cannot start the check thread; mounting read-only\n", index);
+        (void)MountBound(v, index, true);
+        return;
+    }
+    SchedulerAddProcess(thread);
+}
+
+void CheckThread(void* arg) {
+    const unsigned index = unsigned(reinterpret_cast<uintptr_t>(arg));
+    auto& v = g_volumes[index];
+    const uint64_t began = CipherClockNs();
+    v.checkState = "running";
+    auto finish = [&](const char* state, bool readOnly, const char* why, int code) {
+        const uint64_t ended = CipherClockNs();
+        v.checkMs = ended >= began ? (ended - began) / 1000000 : 0;
+        v.checkState = state;
+        v.checkPending = false;
+        if (readOnly)
+            KPrintf("cryptvol: volume %u NOT repaired: %s (%d); mounting /mnt/crypt READ-ONLY. "
+                    "Run e2fsck -f on the volume (brkvolctl decrypt, or a later boot) to restore writes\n",
+                    index, why, code);
+        (void)MountBound(v, index, readOnly);
+        for (;;) SchedulerSleepMs(60000);
+    };
+    ExecutableImage checker{};
+    const char* problem = nullptr;
+    if (const int error = ReadPinnedBootFsck(&checker, &problem)) {
+        finish("unavailable", true, problem, error);
+    }
+    KPrintf("cryptvol: volume %u was not cleanly unmounted; running %s -p -f before mounting /mnt/crypt\n", index,
+            UsbSystemFsckPath);
+    const char* argv[] = {UsbSystemFsckPath, "-p", "-f", CryptFsckDevice, nullptr};
+    const char* env[] = {"PATH=/boot", "LANG=C", nullptr};
+    FdEntry fds[3]{};
+    fds[0].type = FdType::DevNull;
+    fds[1].type = fds[2].type = FdType::DebugConsole;
+    Process* child = ProcessCreateExecutable(checker, 4, argv, 2, env, fds, 0, 0);
+    FreeExecutableImage(&checker);
+    if (!child) finish("refused", true, "cannot start e2fsck", -12);
+    child->parentPid = ProcessCurrent()->tgid;
+    FdReleaseOwnedEntry(child->fds[3]);
+    child->fds[3] = {};
+    const uint16_t pid = child->pid;
+    const uint64_t incarnation = child->incarnation;
+    if (!UsbSystemFsckSessionBegin(&v.crypt.device, child, BootFsckAccess::CryptRepair)) {
+        ProcessDiscardUnpublished(child);
+        finish("refused", true, "device session", -13);
+    }
+    SchedulerAddProcess(child);
+    constexpr unsigned limitMs = 15 * 60 * 1000, pollMs = 100;
+    ChildWaitSnapshot result{};
+    int waited = 0;
+    for (unsigned elapsed = 0; elapsed < limitMs && !waited; elapsed += pollMs) {
+        waited = SchedulerWaitChild(ProcessCurrent(), 1, pid, 4, &result);
+        if (!waited) SchedulerSleepMs(pollMs);
+    }
+    if (waited == 1 && result.incarnation != incarnation) waited = -3;
+    if (waited != 1) {
+        const int failure = waited;
+        if (auto* process = SchedulerFindProcessReference(pid)) {
+            if (process->incarnation == incarnation) SchedulerRequestFatalSignal(process, 9);
+            ProcessUnref(process);
+        }
+        for (unsigned i = 0; i < 3000 && waited == 0; ++i) {
+            SchedulerSleepMs(10);
+            waited = SchedulerWaitChild(ProcessCurrent(), 1, pid, 4, &result);
+        }
+        UsbSystemFsckSessionEnd(BootFsckAccess::CryptRepair);
+        finish("refused", true, failure ? "e2fsck wait failed" : "e2fsck timed out", failure);
+    }
+    if (!UsbSystemFsckSessionEnd(BootFsckAccess::CryptRepair)) finish("refused", true, "device view still open", -16);
+    const bool exited = result.code == 1;
+    v.checkExit = exited ? (result.status >> 8) & 0xff : -1;
+    // The volume is not mounted, so e2fsck's "reboot" bit (2) needs no reboot.
+    const auto action = UsbSystemFsckClassify(exited, v.checkExit);
+    KPrintf("CRYPTVOL_FSCK volume=%u exit=%d signal=%d action=%s\n", index, v.checkExit,
+            exited ? 0 : result.status & 0x7f, action == UsbSystemFsckAction::Refuse ? "read-only" : "mount");
+    if (action == UsbSystemFsckAction::Refuse)
+        finish("refused", true, exited ? "e2fsck left errors uncorrected" : "e2fsck did not exit normally",
+               exited ? v.checkExit : -(result.status & 0x7f));
+    if (const int flushed = DeviceFlush(&v.crypt.device)) finish("refused", true, "flush after e2fsck", flushed);
+    if (ReadCleanState(v) != LargeExt2HeaderState::Clean)
+        finish("refused", true, "e2fsck left the filesystem marked not clean", v.checkExit);
+    KPrintf("cryptvol: volume %u checked (e2fsck exit %d)\n", index, v.checkExit);
+    finish("repaired", false, "", 0);
+}
+
 // ---- Unlock and mount ----
 
 bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
@@ -410,7 +708,7 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
         v.bounce = static_cast<uint8_t*>(PageAlloc(Unit));
     }
     v.edge = {};
-    v.edge.plain = static_cast<uint8_t*>(PageAlloc(Unit)); // optional: null disables the edge cache
+    v.edge.plain = static_cast<uint8_t*>(PageAlloc(CryptVolEdgeCache::Slots * Unit)); // optional: null disables it
     if (!v.bounce) {
         KPrintf("cryptvol: volume %u bounce allocation failed\n", index);
         return false;
@@ -432,27 +730,23 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
     for (uint8_t slot = nextDrive ? *nextDrive : 1; slot < 16; ++slot) {
         if (!Ext2DriveAvailable(slot) || !Ext2BindDevice(slot, &c.device)) continue;
         if (nextDrive) *nextDrive = slot + 1;
-        if (!VfsMountConfigured("/mnt/crypt", "ext2", slot, v.readOnly ? MountReadOnly : 0)) {
-            KPrintf("cryptvol: volume %u unlocked but ext2 mount failed (drive %u)\n", index, slot);
-            return false;
-        }
         v.pdrv = slot;
-        v.mounted = true;
-        KPrintf("cryptvol: volume %u mounted at /mnt/crypt (%s, %lu units)\n", index, c.name,
-                static_cast<unsigned long>(v.units));
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
-        if (auto* proof = v.readOnly ? nullptr : VfsOpen("/mnt/crypt/proof.txt", VFS_O_STREAM)) {
-            char text[80]{};
-            uint64_t offset = 0;
-            const auto bytes = VfsRead(proof, text, sizeof(text) - 1, &offset);
-            VfsRelease(proof);
-            if (bytes > 0) {
-                for (auto& ch : text) if (ch == '\n') ch = ' ';
-                KPrintf("cryptvol: proof.txt: %s\n", text);
+        if (!v.readOnly && ReadCleanState(v) == LargeExt2HeaderState::NeedsCheck) {
+            v.foundUnclean = true;
+            if (!CheckerPresent()) {
+                v.checkState = "unavailable";
+                KPrintf("cryptvol: volume %u NOT clean and %s is missing; mounting /mnt/crypt READ-ONLY\n", index,
+                        UsbSystemFsckPath);
+                return MountBound(v, index, true);
             }
+            // e2fsck needs the scheduler: the drive stays bound, the mount waits.
+            v.checkState = "pending";
+            v.checkPending = true;
+            KPrintf("cryptvol: volume %u not clean; e2fsck before mounting /mnt/crypt\n", index);
+            if (g_workersStarted) StartCheck(index);
+            return true;
         }
-#endif
-        return true;
+        return MountBound(v, index, v.readOnly);
     }
     KPrintf("cryptvol: no free ext2 drive slot\n");
     return false;
@@ -853,8 +1147,8 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
         v.bounce = nullptr;
         v.bounceUnits = 0;
         if (v.edge.plain) {
-            brook_crypt_wipe(v.edge.plain, Unit);
-            PageFree(v.edge.plain, Unit);
+            brook_crypt_wipe(v.edge.plain, CryptVolEdgeCache::Slots * Unit);
+            PageFree(v.edge.plain, CryptVolEdgeCache::Slots * Unit);
         }
         v.edge = {};
         brook_crypt_wipe(&v.xts, sizeof v.xts);
@@ -969,6 +1263,62 @@ void CryptVolBootDisposableTest() {
 
 #endif
 
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+uint32_t g_iotestMiB;
+bool g_iotestReboot, g_iotestPanic;
+void IoTestThread(void*) {
+    const uint32_t mib = g_iotestMiB;
+    // A volume under its boot check mounts later: wait for it (10 min cap).
+    for (unsigned waited = 0; g_volumes[0].checkPending && waited < 6000; ++waited) SchedulerSleepMs(100);
+    if (g_iotestPanic) {
+        // Crash fixture: allocate and write without any sync, then panic
+        // before the 16 MiB / 5 s cadence persists the bitmaps.
+        auto* chunk = static_cast<uint8_t*>(PageAlloc(1u << 20));
+        Vnode* crash = chunk ? VfsOpen("/mnt/crypt/crash.bin", VFS_O_WRITE | VFS_O_CREATE | VFS_O_TRUNC) : nullptr;
+        uint64_t at = 0;
+        for (uint32_t m = 0; crash && m < mib; ++m) {
+            for (uint32_t i = 0; i < (1u << 20); ++i) chunk[i] = uint8_t(i ^ m);
+            if (VfsWrite(crash, chunk, 1u << 20, &at) != int(1u << 20)) break;
+        }
+        Ext2SyncProbe probe{};
+        (void)Ext2GetSyncProbe(g_volumes[0].pdrv, probe);
+        KPrintf("cryptvol: crash fixture wrote %lu bytes, %u allocations pending; panicking\n",
+                static_cast<unsigned long>(at), probe.pendingOps);
+        KernelPanic("cryptvol crash fixture\n");
+    }
+    auto* buffer = static_cast<uint8_t*>(PageAlloc(1u << 20));
+    auto pattern = [](uint64_t at) { return uint8_t((at * 7) ^ (at >> 12) ^ (at >> 20)); };
+    int result = buffer ? 0 : -12;
+    Vnode* file = result ? nullptr : VfsOpen("/mnt/crypt/iotest.bin", VFS_O_WRITE | VFS_O_CREATE | VFS_O_TRUNC);
+    if (!file && !result) result = -2;
+    uint64_t offset = 0;
+    const auto began = CipherClockNs();
+    for (uint32_t m = 0; !result && m < mib; ++m) {
+        for (uint32_t i = 0; i < (1u << 20); ++i) buffer[i] = pattern(offset + i);
+        if (VfsWrite(file, buffer, 1u << 20, &offset) != int(1u << 20)) result = -5;
+    }
+    if (!result) result = VfsSync(file);
+    const auto wrote = CipherClockNs();
+    if (file) VfsClose(file);
+    file = result ? nullptr : VfsOpen("/mnt/crypt/iotest.bin", VFS_O_READ);
+    offset = 0;
+    for (uint32_t m = 0; file && !result && m < mib; ++m) {
+        const uint64_t base = offset;
+        if (VfsRead(file, buffer, 1u << 20, &offset) != int(1u << 20)) { result = -5; break; }
+        for (uint32_t i = 0; i < (1u << 20); ++i)
+            if (buffer[i] != pattern(base + i)) { result = -74; break; }
+    }
+    if (file) VfsClose(file);
+    if (buffer) PageFree(buffer, 1u << 20);
+    const auto& p = g_parallel.stats;
+    KPrintf("cryptvol: iotest %u MiB result=%d writeMs=%lu spans=%lu helperUnits=%lu claimedUnits=%lu\n", mib,
+            result, static_cast<unsigned long>((wrote - began) / 1000000), static_cast<unsigned long>(p.spans),
+            static_cast<unsigned long>(p.helperUnits), static_cast<unsigned long>(p.claimedUnits));
+    if (g_iotestReboot) ShutdownDesktopRequest(true, ShutdownOrigin::Console);
+    for (;;) SchedulerSleepMs(1000);
+}
+#endif
+
 int CryptVolCommand(int argc, const char* const* argv) {
     if (argc < 2 || StrEq(argv[1], "status")) {
         Status();
@@ -980,6 +1330,22 @@ int CryptVolCommand(int argc, const char* const* argv) {
     if (index >= g_volumeCount || !g_volumes[index].header) {
         KPrintf("cryptvol: no volume\n");
         return -1;
+    }
+    // iotest <MiB> [reboot]: on a kernel thread (process context, so the XTS
+    // helpers take part), write a patterned file in 1 MiB VFS writes, fsync
+    // it and read it back (13 Dec); then optionally reboot. The harness
+    // checks the decrypted image on the host.
+    if (StrEq(argv[1], "iotest") && argc >= 3) {
+        uint32_t mib = 0;
+        for (const char* p = argv[2]; *p >= '0' && *p <= '9'; ++p) mib = mib * 10 + uint32_t(*p - '0');
+        if (!mib || mib > 64) return -1;
+        g_iotestMiB = mib;
+        g_iotestReboot = argc >= 4 && StrEq(argv[3], "reboot");
+        g_iotestPanic = argc >= 4 && StrEq(argv[3], "panic");
+        Process* thread = KernelThreadCreate("cryptvol-iotest", IoTestThread, nullptr);
+        if (!thread) return -1;
+        SchedulerAddProcess(thread);
+        return 0;
     }
     if (StrEq(argv[1], "enroll")) {
         // Ian, 11 Dec: TPM-only is the default enrolment on dev/test machines.
@@ -1053,8 +1419,33 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
     put(g_streamFlag ? "on" : "off");
     put(" aesni ");
     put(g_aesniFlag ? "on" : "off");
-    put("\nvol dev reads writes readBytes writeBytes lowerReads lowerReadUnits lowerWrites lowerWriteUnits "
-        "rmwUnits edgeHits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB\n");
+    put(" parallel ");
+    put(g_parallelFlag ? "on" : "off");
+    put("\nhelpers spans helperUnits claimedUnits inlineUnits\n");
+    {
+        const auto p = g_parallel.stats;
+        const uint64_t values[] = {g_parallel.helpers, p.spans, p.helperUnits, p.claimedUnits, p.inlineUnits};
+        for (unsigned i = 0; i < 5; ++i) {
+            if (i) put(" ");
+            num(values[i]);
+        }
+    }
+    put("\nvol check exit checkMs mountedReadOnly\n");
+    for (unsigned n = 0; n < g_volumeCount; ++n) {
+        const auto& v = g_volumes[n];
+        if (!v.unlocked) continue;
+        num(n);
+        put(" ");
+        put(v.checkState);
+        put(" ");
+        if (v.checkExit < 0) put("-"); else num(uint64_t(v.checkExit));
+        put(" ");
+        num(v.checkMs);
+        put(v.mountedReadOnly ? " 1\n" : " 0\n");
+    }
+    put("vol dev reads writes readBytes writeBytes lowerReads lowerReadUnits lowerWrites lowerWriteUnits "
+        "rmwUnits edgeHits errors stagingUnits avgLowerReadKiB avgLowerWriteKiB encryptMs decryptMs "
+        "cleanTracked foundUnclean cleanError\n");
     for (unsigned n = 0; n < g_volumeCount; ++n) {
         const auto& v = g_volumes[n];
         if (!v.unlocked) continue;
@@ -1065,7 +1456,9 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
         const uint64_t values[] = {s.reads, s.writes, s.readBytes, s.writeBytes, s.lowerReads, s.lowerReadUnits,
                                    s.lowerWrites, s.lowerWriteUnits, s.rmwUnits, v.edge.hits, s.errors, v.bounceUnits,
                                    s.lowerReads ? s.lowerReadUnits * 4 / s.lowerReads : 0,
-                                   s.lowerWrites ? s.lowerWriteUnits * 4 / s.lowerWrites : 0};
+                                   s.lowerWrites ? s.lowerWriteUnits * 4 / s.lowerWrites : 0,
+                                   v.encryptNs / 1000000, v.decryptNs / 1000000, v.cleanTracked ? 1u : 0u,
+                                   v.foundUnclean ? 1u : 0u, uint64_t(int64_t(-v.cleanError))};
         for (auto value : values) {
             put(" ");
             num(value);
@@ -1074,6 +1467,25 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
     }
     out[used] = 0;
     return used;
+}
+
+void CryptVolStartWorkers() {
+    StartParallelHelpers();
+    g_workersStarted = true;
+    for (unsigned n = 0; n < g_volumeCount; ++n)
+        if (g_volumes[n].checkPending) StartCheck(n);
+}
+
+int CryptVolFinalSync(int syncError) {
+    for (unsigned n = 0; n < g_volumeCount; ++n) {
+        auto& v = g_volumes[n];
+        if (!v.mounted || !v.cleanTracked) continue;
+        // A failed VFS sync leaves the volume marked not clean for a check.
+        const int error = syncError ? syncError : v.cleanSession.Finish(CleanIo(v), DeviceFinalSyncOwner());
+        if (error) v.cleanError = error;
+        KPrintf("cryptvol: volume %u final sync clean=%u (%d)\n", n, error ? 0u : 1u, error);
+    }
+    return 0; // the volume's own state records the outcome; never fails the shutdown
 }
 
 void CryptVolWipeKeys() {

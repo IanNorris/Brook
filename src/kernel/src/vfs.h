@@ -18,6 +18,7 @@ enum class VnodeType : uint8_t { File, Dir, Device, Namespace };
 
 struct Vnode;
 struct PipeBuffer;
+enum class VfsWriteSyncMode : uint8_t { Sync, Append };
 struct FileObject;
 struct DirEntry;
 struct VnodeStat;
@@ -78,6 +79,12 @@ struct VnodeOps {
     // the current size. VfsFallocate grows the size for mode 0. *reached is
     // the end of the allocated prefix when an error is returned.
     int (*fallocate)(Vnode* vn, uint64_t offset, uint64_t length, uint64_t* reached) = nullptr;
+    // Optional durability after a completed write call (13 Dec). Sync: the
+    // descriptor has O_SYNC/O_DSYNC (or RWF_[D]SYNC); must make the written
+    // data and the metadata to reach it durable. Append: an O_APPEND
+    // write, the log signal; a backend may sync the file or do nothing.
+    // Without the op, Sync falls back to fsync and Append is a no-op.
+    int (*write_sync)(Vnode* vn, VfsWriteSyncMode mode) = nullptr;
 };
 
 struct Vnode {
@@ -432,6 +439,10 @@ int VfsSync(Vnode* vn);
 // Flush dirty mapped files and storage for the filesystem pinned by vn.
 int VfsSyncFs(Vnode* vn);
 // Final shutdown sync ignores failures from explicitly RAM-only mount backings.
+// After a completed write call on vn with the descriptor's status flags:
+// O_SYNC/O_DSYNC (0x1000) -> durable data + metadata before returning;
+// O_APPEND (0x400) -> the backend's log policy (write_sync Append).
+int VfsWriteDurability(Vnode* vn, uint32_t statusFlags);
 int VfsSyncForShutdown();
 
 // Flush a single open file's data + directory entry to the backing device.

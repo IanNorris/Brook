@@ -176,10 +176,13 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
     if(StrEq(path,"/dev/brook-usb-system") && !hasSyntheticName)return -13;
     const bool genericCheck = StrEq(syntheticPath, GenericDataFsckDevice);
     if (StrEq(path, GenericDataFsckDevice) && !hasSyntheticName) return -13;
-    if(StrEq(syntheticPath,"/dev/brook-usb-system") || genericCheck) {
+    const bool cryptCheck = StrEq(syntheticPath, CryptFsckDevice);
+    if (StrEq(path, CryptFsckDevice) && !hasSyntheticName) return -13;
+    if(StrEq(syntheticPath,"/dev/brook-usb-system") || genericCheck || cryptCheck) {
         int error=0;
         Vnode* node=UsbSystemFsckOpenLinux(flags,&error,
-            genericCheck ? BootFsckAccess::GenericReadOnly : BootFsckAccess::UsbRepair);
+            genericCheck ? BootFsckAccess::GenericReadOnly :
+            cryptCheck ? BootFsckAccess::CryptRepair : BootFsckAccess::UsbRepair);
         if(!node)return error?error:-13;
         FdEntry entry{};entry.type=FdType::Vnode;entry.handle=node;
         entry.fdFlags=(flags&0x80000)?1:0;
