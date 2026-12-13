@@ -31,9 +31,11 @@
 #include "ext2_trim_plan.h"
 #include "usb_trim_batch.h"
 #include "strong_random.h"
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_TPM_SEAL)
 #include "tpm.h"
 #include "tpm2/tpm2_brkvol.h"
+#include "boot_stick.h"
+#include "../../shared/update/pcr4_prediction.h"
 #endif
 
 extern "C" {
@@ -46,7 +48,7 @@ extern "C" {
 #define BROOK_CRYPTVOL_ROLE "dev"
 #endif
 
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_TPM_SEAL)
 inline void* operator new(__SIZE_TYPE__, void* storage) noexcept { return storage; }
 #endif
 
@@ -55,9 +57,11 @@ namespace {
 
 constexpr unsigned MaxVolumes = 4;
 constexpr uint32_t Unit = 4096;
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_TPM_SEAL)
 using tpm2::Status;
 constexpr uint32_t ArgonMaxKib = 1u << 20; // kernel cap: 1 GiB per attempt
+#endif
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 constexpr char CapEvent[] = "brook: volume unlocked";
 #endif
 
@@ -227,7 +231,7 @@ void PageFree(void* p, uint64_t bytes) {
     brook_crypt_wipe(p, bytes);
     VmmFreePages(VirtualAddress(reinterpret_cast<uint64_t>(p)), (bytes + 4095) / 4096);
 }
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_TPM_SEAL)
 extern "C" void* ArgonAlloc(void*, size_t bytes) { return PageAlloc(bytes); }
 extern "C" void ArgonFree(void*, void* p, size_t bytes) { PageFree(p, bytes); }
 
@@ -416,7 +420,7 @@ bool ReadHeader(Device* partition, brkvol_header* h, int& which) {
     return ok;
 }
 
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_TPM_SEAL)
 // Spec 4.2 commit order: seqno+1, write one copy, flush, write the other, flush.
 int CommitHeader(Volume& v) {
     if (!brkvol_writable(v.header)) return BRKVOL_E_READONLY;
@@ -754,12 +758,15 @@ bool Activate(Volume& v, unsigned index, uint8_t* nextDrive = nullptr) {
     return false;
 }
 
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
+#if defined(BROOK_TPM_SEAL)
 void FillMemory(brkvol_factors& f) {
     f.argon_alloc = ArgonAlloc;
     f.argon_free = ArgonFree;
     f.argon_max_kib = ArgonMaxKib;
 }
+#endif
+
+#if defined(BROOK_CRYPTVOL_QEMU_TEST)
 
 // One unlock attempt with the given factors; mounts on success.
 int TryUnlock(unsigned index, brkvol_factors& f, const char* via) {
@@ -1123,6 +1130,219 @@ bool CryptVolClaimPartition(Device* partition) {
     return true;
 }
 
+#if defined(BROOK_TPM_SEAL)
+// ---- Reseal option C (13 Dec): TPM-only slots across loader updates ----
+//
+// The loader hands over, beside the key, the PCR 4/7/12 values it read
+// before its cap and this boot's PCR 4 event digests (BootTpmContext). With
+// them the kernel can:
+//   * pre-seal: before an authorized loader promotion, seal a new TPM-only
+//     slot ("tpm-next") to PCR 4 as the candidate loader will measure it,
+//     keeping PCR 7 and 12 (same Secure Boot state and loader authority);
+//   * prune: on a confirmed root/catalog boot unlocked by a TPM-only slot,
+//     remove other TPM-only slots bound to this TPM whose policy no longer
+//     matches (an old loader's), keeping any slot sealed this boot.
+// The VMK of the boot volume stays in kernel memory only on such boots
+// (the XTS keys it derives are resident anyway) so the header can be
+// re-MACed. The TPM path is armed only for the pre-seal's commands:
+// CreatePrimary, Create, FlushContext (tpm2::SealCommandAllowed); no NV,
+// persistent handles, hierarchy, DA or auth changes. Prune sends nothing.
+namespace {
+int g_bootVolume = -1;
+int g_presealSlot = -1;   // slot sealed this boot (never pruned this boot)
+struct TpmResealLog {
+    char preseal[160] = "none";
+    char prune[120] = "none";
+};
+TpmResealLog g_resealLog;
+
+void SetLog(char* out, unsigned capacity, const char* a, const char* b = nullptr, const char* c = nullptr) {
+    unsigned n = 0;
+    const char* parts[] = {a, b, c};
+    for (const char* part : parts) {
+        for (; part && *part && n + 1 < capacity; ++part) out[n++] = *part;
+    }
+    out[n] = 0;
+}
+
+void HexText(char* out, const uint8_t* bytes, unsigned count) {
+    static constexpr char digits[] = "0123456789abcdef";
+    for (unsigned i = 0; i < count; ++i) {
+        out[2 * i] = digits[bytes[i] >> 4];
+        out[2 * i + 1] = digits[bytes[i] & 15];
+    }
+    out[2 * count] = 0;
+}
+
+void ContextPolicy(const BootTpmContext& c, const uint8_t* pcr4, uint8_t (&policy)[tpm2::DigestBytes]) {
+    uint8_t values[3][tpm2::DigestBytes];
+    for (unsigned i = 0; i < 32; ++i) {
+        values[0][i] = pcr4[i];
+        values[1][i] = c.pcr7[i];
+        values[2][i] = c.pcr12[i];
+    }
+    tpm2::PolicyPcrDigest(tpm2::DefaultPcrMask, values, policy);
+}
+
+bool TpmOnlySlot(const brkvol_header* h, unsigned i) {
+    return brkvol_slot_active(h, i) && brkvol_slot_factors(h, i) == BRKVOL_F_TPM &&
+           brkvol_slot_epoch(h, i) == h->epoch;
+}
+
+Volume* ResealVolume() {
+    if (g_bootVolume < 0) return nullptr;
+    auto& v = g_volumes[g_bootVolume];
+    if (!v.unlocked || v.readOnly || !v.header || !brkvol_writable(v.header) || !brkvol_mac_ok(v.header, v.vmk))
+        return nullptr;
+    return &v;
+}
+
+// At mount of the loader-keyed volume on a confirmed boot.
+void PruneTpmSlots() {
+    const auto* c = KernelBootTpmContext();
+    auto* v = ResealVolume();
+    if (!c || !v) return;
+    if (!(c->flags & (BootTpmUnlockedByTpm | BootTpmResealed)) || c->unlockSlot < 0 ||
+        unsigned(c->unlockSlot) >= BRKVOL_SLOT_COUNT) {
+        SetLog(g_resealLog.prune, sizeof g_resealLog.prune, "skipped reason=not-tpm-unlocked");
+        return;
+    }
+    if (!BootStickRunningConfirmed()) {
+        SetLog(g_resealLog.prune, sizeof g_resealLog.prune, "deferred reason=unconfirmed-or-fallback-boot");
+        return;
+    }
+    const unsigned keep = unsigned(c->unlockSlot);
+    uint8_t policy[tpm2::DigestBytes];
+    ContextPolicy(*c, c->pcr4, policy);
+    const uint8_t* kept = brkvol_slot(v->header, keep);
+    // The slot that opened (or was resealed in) this boot must carry exactly
+    // the current policy; otherwise nothing here is trusted enough to prune by.
+    if (!TpmOnlySlot(v->header, keep) || !brook_crypt_equal(kept + BRKVOL_S_TPM_POLICY, policy, sizeof policy)) {
+        SetLog(g_resealLog.prune, sizeof g_resealLog.prune, "skipped reason=unlock-slot-policy-mismatch");
+        return;
+    }
+    unsigned removed = 0;
+    for (unsigned i = 0; i < BRKVOL_SLOT_COUNT; ++i) {
+        if (i == keep || int(i) == g_presealSlot || !TpmOnlySlot(v->header, i)) continue;
+        const uint8_t* s = brkvol_slot(v->header, i);
+        if (!brook_crypt_equal(s + BRKVOL_S_TPM_BIND, kept + BRKVOL_S_TPM_BIND, 16)) continue;  // other TPM
+        if (brook_crypt_equal(s + BRKVOL_S_TPM_POLICY, policy, sizeof policy)) continue;       // current twin
+        if (brkvol_remove_slot(v->header, i) == BRKVOL_OK) ++removed;
+    }
+    if (!removed) {
+        SetLog(g_resealLog.prune, sizeof g_resealLog.prune, "ok removed=0");
+        return;
+    }
+    const int committed = CommitHeader(*v);
+    char text[48];
+    unsigned n = 0;
+    const char* head = committed == BRKVOL_OK ? "ok removed=" : "failed commit removed=";
+    for (; head[n]; ++n) text[n] = head[n];
+    text[n++] = char('0' + removed);
+    text[n] = 0;
+    SetLog(g_resealLog.prune, sizeof g_resealLog.prune, text, committed == BRKVOL_OK ? nullptr : " ",
+           committed == BRKVOL_OK ? nullptr : brkvol_error_name(committed));
+    KPrintf("cryptvol: tpm prune %s (kept slot %u)\n", g_resealLog.prune, keep);
+}
+
+} // namespace
+
+int CryptVolPresealLoader(const uint8_t* current, uint32_t currentBytes, const uint8_t* staged, uint32_t stagedBytes) {
+    auto& log = g_resealLog.preseal;
+    const auto refuse = [&](const char* reason, int code) {
+        SetLog(log, sizeof log, code ? "refused reason=" : "skipped reason=", reason);
+        KPrintf("cryptvol: tpm pre-seal %s\n", log);
+        return code;
+    };
+    const auto* c = KernelBootTpmContext();
+    if (!c) return refuse("no-tpm-context", -19);
+    if (!(c->flags & BootTpmEventsValid)) return refuse("no-event-log", -19);
+    auto* v = ResealVolume();
+    if (!v) return refuse("volume-not-writable", -30);
+    uint8_t currentHash[32], candidateHash[32];
+    if (pcr4::Authenticode(current, currentBytes, currentHash) != pcr4::PeError::None)
+        return refuse("current-loader-not-pe", -22);
+    if (pcr4::Authenticode(staged, stagedBytes, candidateHash) != pcr4::PeError::None)
+        return refuse("candidate-not-pe", -22);
+    pcr4::Event events[BootTpmContextEvents];
+    for (unsigned e = 0; e < c->eventCount; ++e) {
+        events[e].type = c->events[e].type;
+        events[e].reserved = 0;
+        for (unsigned i = 0; i < 32; ++i) events[e].sha256[i] = c->events[e].sha256[i];
+    }
+    uint8_t predicted[32];
+    const auto prediction = pcr4::Predict(events, c->eventCount, c->pcr4, currentHash, candidateHash, predicted);
+    if (prediction == pcr4::Prediction::Unchanged) return refuse("candidate-is-current", 0);
+    if (prediction != pcr4::Prediction::Ok) return refuse(pcr4::PredictionName(prediction), -22);
+    uint8_t policy[tpm2::DigestBytes];
+    ContextPolicy(*c, predicted, policy);
+    char predictedHex[65];
+    HexText(predictedHex, predicted, 32);
+
+    TpmSealArm();
+    tpm2::Srk srk;
+    auto r = g_client.OpenSrk(srk);
+    if (!r.Ok()) {
+        TpmSealDisarm();
+        LogResult("pre-seal srk", r);
+        return refuse("tpm-srk", -5);
+    }
+    for (unsigned i = 0; i < BRKVOL_SLOT_COUNT; ++i) {
+        const uint8_t* s = brkvol_slot(v->header, i);
+        if (TpmOnlySlot(v->header, i) && brook_crypt_equal(s + BRKVOL_S_TPM_BIND, srk.binding, 16) &&
+            brook_crypt_equal(s + BRKVOL_S_TPM_POLICY, policy, sizeof policy)) {
+            g_client.FlushContext(srk.handle);
+            TpmSealDisarm();
+            g_presealSlot = int(i);
+            SetLog(log, sizeof log, "ok already-sealed pcr4=", predictedHex);
+            KPrintf("cryptvol: tpm pre-seal slot %u already matches pcr4 %s\n", i, predictedHex);
+            return 0;
+        }
+    }
+    const int free = brkvol_free_slot(v->header);
+    auto* e = free < 0 ? nullptr : static_cast<tpm2::Enrolment*>(PageAlloc(sizeof(tpm2::Enrolment)));
+    if (e) {
+        uint8_t values[3][tpm2::DigestBytes];
+        for (unsigned i = 0; i < 32; ++i) {
+            values[0][i] = predicted[i];
+            values[1][i] = c->pcr7[i];
+            values[2][i] = c->pcr12[i];
+        }
+        r = tpm2::EnrollSecret(g_client, srk, tpm2::DefaultPcrMask, values, TpmRandom, nullptr, *e);
+    }
+    const auto flushed = g_client.FlushContext(srk.handle);
+    TpmSealDisarm();
+    if (free < 0) return refuse("no-free-slot", -28);
+    if (!e) return refuse("memory", -12);
+    if (!r.Ok() || !flushed.Ok()) {
+        LogResult("pre-seal", r.Ok() ? flushed : r);
+        PageFree(e, sizeof(tpm2::Enrolment));
+        return refuse("tpm-seal", -5);
+    }
+    brkvol_slot_spec spec{};
+    spec.factors = BRKVOL_F_TPM;
+    spec.label = "tpm-next";
+    tpm2::FillSlotSpec(srk, *e, spec);
+    RngState rng;
+    brkvol_factors mem{};
+    FillMemory(mem);
+    int result = brkvol_build_slot(v->header, unsigned(free), v->vmk, &spec, KernelRng, &rng, &mem);
+    PageFree(e, sizeof(tpm2::Enrolment));
+    if (result == BRKVOL_OK && rng.failed) result = BRKVOL_E_RESOURCE;
+    if (result == BRKVOL_OK) result = CommitHeader(*v);
+    if (result != BRKVOL_OK) return refuse(brkvol_error_name(result), -5);
+    g_presealSlot = free;
+    char slotText[] = "ok slot=0 pcr4=";
+    slotText[8] = char('0' + free);
+    SetLog(log, sizeof log, slotText, predictedHex);
+    KPrintf("cryptvol: tpm pre-seal sealed slot %d for the staged loader (pcr4 %s, seqno %lu)\n", free,
+            predictedHex, static_cast<unsigned long>(v->header->seqno));
+    return 0;
+}
+
+const char* CryptVolPresealStatus() { return g_resealLog.preseal; }
+#endif
+
 static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& identity, uint8_t* nextDrive) {
     auto& inbox = KernelBootVolumeKey();
     auto& v = g_volumes[index];
@@ -1141,7 +1361,18 @@ static void MountBootVolumeKey(unsigned index, const BootVolumeKeyIdentity& iden
     v.readOnly = !v.partition->ops->ioctl || v.partition->ops->ioctl(v.partition, DEVICE_IOCTL_READ_ONLY, nullptr) != 0;
     v.unlocked = true;
     const bool mounted = Activate(v, index, nextDrive);
+#if defined(BROOK_TPM_SEAL)
+    // Keep the VMK only where the loader's TPM context allows a later
+    // pre-seal or prune of this volume's header.
+    if (mounted && !v.readOnly && KernelBootTpmContext() && g_bootVolume < 0) {
+        g_bootVolume = int(index);
+        PruneTpmSlots();
+    } else {
+        brook_crypt_wipe(v.vmk, sizeof v.vmk);
+    }
+#else
     brook_crypt_wipe(v.vmk, sizeof v.vmk);
+#endif
     if (!mounted) {
         v.unlocked = false;
         if (DeviceIsRegistered(&v.crypt.device)) DeviceUnregister(&v.crypt.device);
@@ -1467,6 +1698,48 @@ uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
         }
         put("\n");
     }
+#if defined(BROOK_TPM_SEAL)
+    if (const auto* c = KernelBootTpmContext()) {
+        put("tpm context flags ");
+        num(c->flags);
+        put(" events ");
+        num(c->eventCount);
+        put(" unlock-slot ");
+        if (c->unlockSlot < 0) put("-"); else num(uint64_t(c->unlockSlot));
+        put("\n");
+    } else {
+        put("tpm context none\n");
+    }
+    if (g_bootVolume >= 0 && g_volumes[g_bootVolume].header) {
+        const auto* h = g_volumes[g_bootVolume].header;
+        put("tpm slots");
+        for (unsigned i = 0; i < BRKVOL_SLOT_COUNT; ++i) {
+            if (!brkvol_slot_active(h, i)) continue;
+            const uint8_t* s = brkvol_slot(h, i);
+            put(" ");
+            num(i);
+            put(":");
+            const uint16_t f = brkvol_slot_factors(h, i);
+            put(f == BRKVOL_F_TPM ? "tpm" : f == BRKVOL_F_RECOVERY ? "recovery" : f == BRKVOL_F_PASSPHRASE ? "pass" : "other");
+            put(":");
+            char label[33]{};
+            for (unsigned k = 0; k < 32; ++k) label[k] = char(s[BRKVOL_S_LABEL + k]);
+            put(label);
+            if (f == BRKVOL_F_TPM) {
+                char policy[9];
+                HexText(policy, s + BRKVOL_S_TPM_POLICY, 4);
+                put(":");
+                put(policy);
+            }
+        }
+        put("\n");
+    }
+    put("tpm pre-seal ");
+    put(g_resealLog.preseal);
+    put("\ntpm prune ");
+    put(g_resealLog.prune);
+    put("\n");
+#endif
     out[used] = 0;
     return used;
 }

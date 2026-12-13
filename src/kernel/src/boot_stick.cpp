@@ -44,6 +44,9 @@
 #include "../../shared/brook_boot_stick.h"
 #include "../../shared/brook_system_esp.h"
 #include "../../shared/update/payload.h"
+#if defined(BROOK_TPM_SEAL)
+#include "cryptvol.h"
+#endif
 #include "../../shared/update/stick_set.h"
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_history.h"
@@ -1009,6 +1012,12 @@ bool BootStickBootedTrial() {
          (g_stick.set == 4 && g_catalog.platform == BROOK_BOOT_CATALOG_RTX && g_catalog.trial));
 }
 
+bool BootStickRunningConfirmed() {
+    if (!g_stickPresent || !(BootTimingHandoffFlags() & BootTimingBootStick)) return false;
+    if (g_stick.set == BROOK_STICK_ROOT) return g_stick.trial == BROOK_STICK_TRIAL_NONE;
+    return g_stick.set == 4 && g_catalog.platform == BROOK_BOOT_CATALOG_RTX && g_catalog.id && !g_catalog.trial;
+}
+
 bool BootStickModuleFailureReadable() {
     return g_enabled && g_stickPresent && g_stick.volumeValid &&
         (g_stick.set == BROOK_STICK_PREV || (g_stick.set == 4 && !g_catalog.trial));
@@ -1432,6 +1441,49 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
     return result;
 }
 
+// Reseal option C (13 Dec): before an authorized promotion, seal a TPM-only
+// slot for the staged loader. Advisory: any failure leaves the promotion to
+// proceed (the next boot then asks for the recovery key once and reseals).
+static int PresealStagedLoaderLocked(const uint8_t candidate[32]) {
+#if defined(BROOK_TPM_SEAL)
+    constexpr uint32_t capacity = 4u << 20;
+    const uint64_t pages = capacity / 4096;
+    auto* current = reinterpret_cast<uint8_t*>(VmmAllocPages(pages).raw());
+    auto* staged = reinterpret_cast<uint8_t*>(VmmAllocPages(pages).raw());
+    int result = -12;
+    if (current && staged) {
+        uint32_t currentBytes = 0, stagedBytes = 0;
+        result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsReadRtxLoaders(drive, partition, candidate, current, currentBytes, staged, stagedBytes,
+                                       capacity);
+        });
+        if (!result) result = CryptVolPresealLoader(current, currentBytes, staged, stagedBytes);
+        else KPrintf("STICK: loader pre-seal could not read the loaders (%d)\n", result);
+    }
+    if (current) VmmFreePages(VirtualAddress(reinterpret_cast<uint64_t>(current)), pages);
+    if (staged) VmmFreePages(VirtualAddress(reinterpret_cast<uint64_t>(staged)), pages);
+    return result;
+#else
+    (void)candidate;
+    return 0;
+#endif
+}
+
+#if defined(BROOK_BRKVOL_QEMU_SCRIPT)
+// Disposable QEMU proof kernels: the promotion path after its signature
+// check (pre-seal, then the same FAT promotion), from /etc/brkvol-script.
+int BootStickQemuPresealPromote(const uint8_t candidate[32], bool promote, int& preseal) {
+    KMutexLock(&g_lock);
+    preseal = PresealStagedLoaderLocked(candidate);
+    uint8_t previous[32]{};
+    const int result = !promote ? 0 : WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsPromoteRtxLoader(drive, partition, candidate, previous);
+    });
+    KMutexUnlock(&g_lock);
+    return result;
+}
+#endif
+
 // Called under the transaction lock. Signature and boot binding are checked
 // before asking the disk gate for write access.
 static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t),
@@ -1454,6 +1506,7 @@ static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64
     uint8_t zero = 0;
     for (uint8_t byte : request.previous_sha256) zero |= byte;
     if (zero) return -22;   // input names only the candidate
+    PresealStagedLoaderLocked(request.candidate_sha256);
     uint8_t previous[32]{};
     const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
         return FatFsPromoteRtxLoader(drive, partition, request.candidate_sha256, previous);

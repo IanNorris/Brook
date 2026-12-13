@@ -160,5 +160,8 @@ public:
 
 BootVolumeKeyInbox& KernelBootVolumeKey();
 void CaptureBootVolumeKey(const BootProtocol* boot);
+// Option C (13 Dec): the loader's pre-cap PCRs and PCR 4 events, copied at
+// boot when the loader handed off a volume key with them; null otherwise.
+const BootTpmContext* KernelBootTpmContext();
 
 } // namespace brook

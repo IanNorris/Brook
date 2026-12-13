@@ -31,6 +31,10 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
 // identical copy), then make the staged B<candidate>.EFI the default.
 // previous receives the old default's SHA-256 whenever it could be read.
 int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t candidate[32], uint8_t previous[32]);
+// Read EFI/BOOT/BOOTX64.EFI and the staged B<candidate>.EFI (each 512 B to
+// capacity bytes) for the TPM pre-seal; the staged copy must hash to candidate.
+int FatFsReadRtxLoaders(uint8_t pdrv, Device* device, const uint8_t candidate[32], uint8_t* current,
+                        uint32_t& currentBytes, uint8_t* staged, uint32_t& stagedBytes, uint32_t capacity);
 int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision);
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
 struct BootModuleFailureRecord;

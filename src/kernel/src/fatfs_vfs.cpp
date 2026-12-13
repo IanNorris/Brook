@@ -1426,6 +1426,39 @@ int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t candidate[
     });
 }
 
+int FatFsReadRtxLoaders(uint8_t pdrv, Device* device, const uint8_t candidate[32], uint8_t* current,
+                        uint32_t& currentBytes, uint8_t* staged, uint32_t& stagedBytes, uint32_t capacity)
+{
+    currentBytes = stagedBytes = 0;
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !current || !staged) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal&) {
+        char name[rtx_loader_promotion::NameBytes];
+        rtx_loader_promotion::Name(name, candidate);
+        const auto read = [&](const char* file, uint8_t* out, uint32_t& bytes) {
+            char path[16 + rtx_loader_promotion::NameBytes] = "0:/EFI/BOOT/";
+            path[0] = char('0' + pdrv);
+            unsigned at = 12;
+            for (unsigned i = 0; file[i] && at < sizeof path - 1; ++i) path[at++] = file[i];
+            path[at] = 0;
+            FIL f{};
+            if (f_open(&f, path, FA_READ) != FR_OK) return -2;
+            const FSIZE_t size = f_size(&f);
+            UINT count = 0;
+            const bool ok = size >= 512 && size <= capacity && f_read(&f, out, UINT(size), &count) == FR_OK &&
+                            count == size;
+            const bool closed = f_close(&f) == FR_OK;
+            if (!ok || !closed) return -FVFS_EIO;
+            bytes = uint32_t(size);
+            return 0;
+        };
+        if (const int r = read(rtx_loader_promotion::DefaultName, current, currentBytes)) return r;
+        if (const int r = read(name, staged, stagedBytes)) return r;
+        uint8_t digest[32];
+        BrookUpdateHash(staged, stagedBytes, digest);
+        return BrookUpdateEqual(digest, candidate, 32) ? 0 : -116;
+    });
+}
+
 int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision) {
     if (pdrv >= FF_VOLUMES || pdrv > 9 || !revision) return -FVFS_EINVAL;
     return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {

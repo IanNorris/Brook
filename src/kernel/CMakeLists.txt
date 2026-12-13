@@ -641,8 +641,12 @@ if(BROOK_VOLUME_ENCRYPTION)
         "-mgeneral-regs-only;-mno-sse;-mno-sse2;-mfpmath=;-Wno-unused-parameter;-Wno-sign-compare")
     target_compile_definitions(kernel PRIVATE BROOK_VOLUME_ENCRYPTION=1
         "BROOK_CRYPTVOL_ROLE=\"${BROOK_CRYPTVOL_ROLE}\"")
+    # TPM seal path (13 Dec, reseal option C): production volume-encryption
+    # kernels pre-seal a TPM-only slot for a staged loader and prune stale
+    # ones. Transient objects only, behind tpm2::SealCommandAllowed.
+    target_sources(kernel PRIVATE src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
+    target_compile_definitions(kernel PRIVATE BROOK_TPM_SEAL=1)
     if(BROOK_CRYPTVOL_QEMU_TEST)
-        target_sources(kernel PRIVATE src/tpm2/tpm2_client.cpp src/tpm2/tpm2_brkvol.cpp)
         target_compile_definitions(kernel PRIVATE BROOK_CRYPTVOL_QEMU_TEST=1)
     endif()
     if(BROOK_BRKVOL_QEMU_SCRIPT)

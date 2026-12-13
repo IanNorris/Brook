@@ -26,6 +26,7 @@
 #include "vfs.h"
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
 #include "tpm.h"
+#include "boot_stick.h"
 #endif
 extern "C" {
 #include "../../shared/crypt/brkvol.h"
@@ -382,6 +383,39 @@ void BrkvolRunQemuScript()
             const bool unmounted = VfsUnmount("/mnt/crypt");
             r.text("{"); Signed(r, "sync", synced);
             r.text(",\"unmounted\":"); r.text(unmounted ? "true" : "false"); r.text("}\n"); r.send();
+        } else if (Prefixed(line, "preseal ", rest)) {
+            // preseal <candidate sha256 hex> [promote]: the promotion path
+            // after its signature check (reseal option C proof).
+            uint8_t candidate[32];
+            bool ok = true;
+            for (unsigned i = 0; i < 32 && ok; ++i) {
+                const int hi = HexDigit(rest[2 * i]), lo = hi < 0 ? -1 : HexDigit(rest[2 * i + 1]);
+                ok = hi >= 0 && lo >= 0;
+                if (ok) candidate[i] = uint8_t(hi * 16 + lo);
+            }
+            const bool promote = ok && !strcmp(rest + 64, " promote");
+            ok = ok && (promote || !rest[64]);
+            int preseal = -22;
+            const int promoted = ok ? BootStickQemuPresealPromote(candidate, promote, preseal) : -22;
+            BridgeReplyBuffer<SerialSend> r;
+            r.text("{"); Signed(r, "preseal", preseal); r.text(","); Signed(r, "promote", promote ? promoted : 1);
+            r.text(",\"status\":"); r.quoted(CryptVolPresealStatus()); r.text("}\n"); r.send();
+        } else if (!strcmp(line, "cryptvol")) {
+            // The /proc/brook_cryptvol TPM lines (context, pre-seal, prune, slots).
+            static char stats[2048];
+            CryptVolStatsText(stats, sizeof stats);
+            for (char* at = stats; *at;) {
+                char* stop = at;
+                while (*stop && *stop != '\n') ++stop;
+                const bool more = *stop != 0;
+                *stop = 0;
+                if (at[0] == 't' && at[1] == 'p' && at[2] == 'm' && at[3] == ' ') {
+                    BridgeReplyBuffer<SerialSend> r;
+                    r.text("{\"cryptvol\":"); r.quoted(at); r.text("}\n"); r.send();
+                }
+                if (!more) break;
+                at = stop + 1;
+            }
         } else if (!strcmp(line, "sync")) {
             BridgeReplyBuffer<SerialSend> r;
             r.text("{"); Signed(r, "sync", VfsSync(nullptr)); r.text("}\n"); r.send();

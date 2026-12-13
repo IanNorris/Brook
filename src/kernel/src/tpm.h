@@ -52,10 +52,13 @@ TpmInfo TpmReadInfo();
 void TpmLogInfo(const char* reason);
 TpmShutdownResult TpmShutdownClear();
 TpmTransport TpmDiscoveredTransport();
-#if defined(BROOK_CRYPTVOL_QEMU_TEST)
-// Seal path (BRKVOL1 TPM slots). TpmSealArm is called once, only when the
-// `tpm-seal` boot flag is on; until then TpmSealTransact refuses everything.
+#if defined(BROOK_TPM_SEAL)
+// Seal path (BRKVOL1 TPM slots). QEMU test kernels arm it once with the
+// `tpm-seal` boot flag; production kernels arm it only around a loader
+// pre-seal or slot prune and disarm it after. Unarmed, TpmSealTransact
+// refuses everything.
 void TpmSealArm();
+void TpmSealDisarm();
 TpmResult TpmSealTransact(const uint8_t* command, uint32_t count, uint8_t* response, uint32_t capacity,
                           uint32_t& responseBytes);
 #endif

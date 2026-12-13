@@ -48,6 +48,15 @@ int CryptVolFinalSync(int syncError);
 void CryptVolStartWorkers();
 // /proc/brook_cryptvol: per-volume adapter counters (io-perf, 12 Dec).
 uint32_t CryptVolStatsText(char* out, uint32_t capacity);
+#if defined(BROOK_TPM_SEAL)
+// Reseal option C (13 Dec): seal a TPM-only slot for a staged loader to the
+// PCR 4 it will measure (predicted from this boot's event log and the two
+// images). Called by the boot-stick promotion after its signature check;
+// returns 0 when sealed, already sealed or not needed. Never blocks the
+// promotion: on failure the next boot asks for the recovery key once.
+int CryptVolPresealLoader(const uint8_t* current, uint32_t currentBytes, const uint8_t* staged, uint32_t stagedBytes);
+const char* CryptVolPresealStatus();
+#endif
 #endif
 
 } // namespace brook

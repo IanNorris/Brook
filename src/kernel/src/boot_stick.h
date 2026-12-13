@@ -9,6 +9,12 @@ void BootStickConfigure();
 // One status-block line (only when the marker is present).
 void BootStickStatusLine();
 bool BootStickBootedTrial();
+// The running set is the confirmed root set or a confirmed catalog entry
+// (no trial in progress, not a fallback). Used to prune stale TPM slots.
+bool BootStickRunningConfirmed();
+#if defined(BROOK_BRKVOL_QEMU_SCRIPT)
+int BootStickQemuPresealPromote(const uint8_t candidate[32], bool promote, int& preseal);
+#endif
 bool BootStickModuleFailureReadable();
 struct BootModuleFailureRecord;
 int BootStickRecordModuleFailure(const BootModuleFailureRecord& record);
