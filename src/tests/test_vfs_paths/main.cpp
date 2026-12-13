@@ -65,7 +65,8 @@ int nodeReaddir(brook::Vnode* vn,brook::DirEntry* out,uint32_t* cookie) {
     if(it==directory.children.end())return 0;
     *out={};std::strncpy(out->name,it->first.c_str(),sizeof(out->name)-1);out->isDir=it->second->dir;++*cookie;return 1;
 }
-const brook::VnodeOps nodeOps={.open=nullptr,.read=nullptr,.write=nullptr,.readdir=nodeReaddir,.close=nodeClose,.stat=nodeStat,.fsync=nullptr,.truncate=nodeTruncate,.access=nodeAccess};
+int nodeSpace(brook::Vnode* vn,brook::VfsSpace* out){*out={};out->type=0x5000+node(vn->backendObject).mount->identity;out->blockSize=4096;return 0;}
+const brook::VnodeOps nodeOps={.open=nullptr,.read=nullptr,.write=nullptr,.readdir=nodeReaddir,.close=nodeClose,.stat=nodeStat,.fsync=nullptr,.truncate=nodeTruncate,.space=nodeSpace,.access=nodeAccess};
 bool omitMetadataReference=false;
 brook::Vnode* objectOpen(brook::VfsObject* object,int flags,int* error){
     if((node(object).mode&0170000)==0020000 && !(flags&brook::VFS_O_METADATA))++deviceActivations;
@@ -1473,6 +1474,18 @@ int main(){
     assert(VfsMkdir("/mnt",0755)==-16);assert(VfsSymlink("/dir","/mnt")==-16);
     assert(VfsRename("/dir","/mnt")==-16);assert(VfsRemovePath("/mnt",true)==-16);
     auto synthetic=resolve(root,root,"/mnt");auto probe=resolve(root,root,"/mnt/probe");expect(root,probe,"..",synthetic);expect(root,probe,"../..",root);
+    {
+        // statfs on a synthetic ancestor reports the parent filesystem, as a
+        // real /mnt directory would; Flatpak's --filesystem=host needs it.
+        int spaceError=0;VfsSpace rootSpace{},virtualSpace{},probeSpace{};
+        Vnode* rootNode=VfsPathOpen(root,VFS_O_METADATA,&spaceError);assert(rootNode);
+        Vnode* virtualMeta=VfsPathOpen(synthetic,VFS_O_METADATA,&spaceError);assert(virtualMeta);
+        Vnode* probeNode=VfsPathOpen(probe,VFS_O_METADATA,&spaceError);assert(probeNode);
+        assert(!VfsSpaceInfo(rootNode,&rootSpace) && !VfsSpaceInfo(virtualMeta,&virtualSpace) &&
+               !VfsSpaceInfo(probeNode,&probeSpace));
+        assert(virtualSpace.type==rootSpace.type && probeSpace.type!=rootSpace.type);
+        VfsClose(probeNode);VfsClose(virtualMeta);VfsClose(rootNode);
+    }
     // Unmount removes the name link; a held synthetic directory remains alive.
     VfsPathRelease(probe);assert(VfsUnmount("/mnt/probe"));
     VfsPath missing{};assert(VfsPathResolve(root,root,"/mnt",&missing)==-2 && !missing.object);
