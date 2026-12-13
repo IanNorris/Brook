@@ -23,6 +23,10 @@ struct TpmShutdownLog;
 bool BootStickReadTpmShutdown(TpmShutdownLog& record);
 int BootStickRecordTpmShutdown(const TpmShutdownLog& record);
 int BootStickSetTrialKeep(bool rearm);
+// Whether a trial keep marker could be saved for the running trial now:
+// 1 yes; 0 no (not a trial boot, or confirmed/replaced since boot: a keep
+// would be refused as stale); negative when the boot volume could not be read.
+int BootStickTrialKeepState();
 namespace features { struct Journal; struct TrialState; enum class Origin; }
 int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
                                features::Origin origin);

@@ -113,8 +113,17 @@ bool BootStickReadTrialPrevious(char (&label)[48]){
 }
 int confirmResult=0;unsigned confirmCalls=0;
 int BootStickConfirmRunningTrial(){assert(!gate && !writebackStopped);++confirmCalls;return confirmResult;}
+// trialKeepState: what the live boot volume says (1 keepable, 0 confirmed or
+// replaced since boot, <0 unreadable). keepSaveError: the final-sync write.
+int trialKeepState=1,keepSaveError=0;unsigned keepStateCalls=0,keepSaveFailures=0;
+int BootStickTrialKeepState(){
+    // Checked while storage is live: before services stop or writeback ends.
+    assert(!irreversible && operations[current].phase==Phase::Closing);
+    ++keepStateCalls;return trialBoot?trialKeepState:0;
+}
 int BootStickSetTrialKeep(bool rearm){
     assert(writebackStopped && gate && operations[current].phase==Phase::Committing);
+    if(rearm && keepSaveError){++keepSaveFailures;return keepSaveError;}
     if(rearm)++trialArms;else ++trialWithdrawals;
     return 0;
 }
@@ -840,6 +849,52 @@ static void TestRestartTrialChoice()
     trialBoot=false;
     assert(!RestartRearmsTrial("f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",RestartTrialChoice::Keep));
     trialBoot=true;
+
+    // RTX 13 Dec: the trial was confirmed (and a loader promoted) after boot,
+    // then a bridge restart_force with the default trial=keep failed after the
+    // final sync with -116 and stranded the machine. The live state says there
+    // is nothing to keep: a plain restart, decided before storage quiesces.
+    {
+        const auto checks=keepStateCalls,failures=keepSaveFailures;
+        trialKeepState=0;
+        assert(!RestartRearmsTrial("91919191919191919191919191919191",RestartTrialChoice::Keep));
+        assert(keepStateCalls==checks+1 && keepSaveFailures==failures && !operations[current].keepTrial);
+        // An active trial still gets its marker.
+        trialKeepState=1;
+        assert(RestartRearmsTrial("92929292929292929292929292929292",RestartTrialChoice::Keep));
+        assert(keepStateCalls==checks+2);
+        // Unreadable before the sync: keep is attempted at the commit as before.
+        trialKeepState=-5;
+        assert(RestartRearmsTrial("93939393939393939393939393939393",RestartTrialChoice::Keep));
+        // The marker write fails after the final sync (stale or I/O): the
+        // restart still happens, with no keep (falls back to the confirmed build).
+        const struct { int error; const char* id; } saves[]{
+            {-116,"94949494949494949494949494949494"},{-5,"95959595959595959595959595959595"}};
+        trialKeepState=1;
+        for(const auto& save:saves) {
+            keepSaveError=save.error;
+            const auto withdrawals=trialWithdrawals;
+            assert(!RestartRearmsTrial(save.id,RestartTrialChoice::Keep));
+            assert(trialWithdrawals==withdrawals);
+        }
+        assert(keepSaveFailures==failures+2);
+        keepSaveError=0;
+
+        // The field sequence itself: authenticated bridge restart_force with
+        // the default trial choice (keep) after a confirm. It auto-commits.
+        FreshBoot();
+        trialKeepState=0;
+        const auto writes=powerWrites,arms=trialArms;
+        const char* field="96969696969696969696969696969696";
+        command(field,"restart_force","closing",0,AuthenticatedBridgeCommand);
+        assert(ShutdownRestartPromptStatus(field).automatic);
+        ShutdownCompositorPoll();
+        for(unsigned i=0;i<10 && operations[current].phase!=Phase::Ready;++i)step();
+        assert(operations[current].phase==Phase::Ready && !operations[current].keepTrial);
+        terminalSleeps=true;step();terminalSleeps=false;
+        assert(powerWrites==writes+1 && lastRestart && trialArms==arms && keepSaveFailures==failures+2);
+        trialKeepState=1;
+    }
 
     // Confirm: accepted before anything closes, then an ordinary restart.
     const auto confirms=confirmCalls;

@@ -1126,6 +1126,49 @@ int BootStickSetTrialKeep(bool rearm) {
     return result;
 }
 
+int BootStickTrialKeepState() {
+    if (!BootStickBootedTrial()) return 0;
+    KMutexLock(&g_lock);
+    if (g_armed || g_storeDisk) {
+        KMutexUnlock(&g_lock);
+        return -16;
+    }
+    int state = ArmLocked(BROOK_BOOT_STICK_RO);
+    if (!state) {
+        // The same conditions BootStickSetTrialKeep's final-sync write checks.
+        if (g_stick.set == 4) {
+            state = g_runningLocation != 4 ? 0 : WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
+                return view.active == g_catalog.id && view.trial == g_catalog.trial ? 1 : 0;
+            });
+        } else if (g_runningLocation != BROOK_STICK_ROOT) {
+            state = 0;
+        } else {
+            const auto read = [](const char* path, void* data, unsigned bytes) {
+                auto* file = VfsOpen(path, VFS_O_STREAM);
+                if (!file) return -2;
+                uint64_t offset = 0;
+                const int count = VfsRead(file, data, bytes, &offset);
+                VfsRelease(file);
+                return count;
+            };
+            uint8_t current[BROOK_STICK_SET_BYTES + 1]{};
+            char payload[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+            if (read(BROOK_BOOT_STICK_MOUNT "/SET.BIN", current, sizeof(current)) != int(BROOK_STICK_SET_BYTES) ||
+                !BrookStickSetValid(current)) {
+                state = -5;
+            } else {
+                const int count = read(BROOK_BOOT_STICK_MOUNT "/TRIAL.RUN", payload, sizeof(payload));
+                const bool running = count > 0 && count == int(strlen(BrookStickSetPayloadId(current))) &&
+                    !memcmp(payload, BrookStickSetPayloadId(current), count);
+                state = running && read(BROOK_BOOT_STICK_MOUNT "/TRIAL.BIN", payload, sizeof(payload)) == -2 ? 1 : 0;
+            }
+        }
+        if (const int disarmed = DisarmLocked(); disarmed && state > 0) state = disarmed;
+    }
+    KMutexUnlock(&g_lock);
+    return state;
+}
+
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static struct {
     BrookGlassFeatureReceipt receipt{};

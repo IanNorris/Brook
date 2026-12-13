@@ -67,6 +67,9 @@ struct Operation {
     RestartPrompt prompt;
     RestartReason reason;
     bool forceRestart,trialChoice,keepTrial;
+    // keepChecked: keepTrial was re-validated against the live boot state
+    // before anything irreversible (a confirm since boot leaves nothing to keep).
+    bool keepChecked;
     // Bridge/lifecycle restarts: the resolved trial choice; confirmTrial asks
     // the worker to accept the running trial before anything closes.
     RestartTrialChoice trial;bool confirmTrial;
@@ -649,6 +652,18 @@ void Worker(void*) {
                 bool closed=false;uint32_t births=0;SchedulerUserBirthStatus(&closed,&births);
                 Census(&apps);
                 if(apps&&!op.forceDispatched)SchedulerSetUserBirthClosed(false);
+                if(closed&&!births&&!apps&&op.keepTrial&&!op.keepChecked) {
+                    // Resolve trial=keep while storage is still live. The trial
+                    // may have been confirmed (or the catalog changed) since
+                    // boot: then there is nothing to keep and this is a plain
+                    // restart. An unknown answer leaves keep to the commit,
+                    // which falls back to a plain restart if it cannot save.
+                    const int live=BootStickTrialKeepState();
+                    if(!live)KLog("restart: trial=keep has no running trial to keep; plain restart");
+                    SpinLockAcquire(&lock);
+                    if(current==selected){operations[selected].keepChecked=true;if(!live)operations[selected].keepTrial=false;}
+                    SpinLockRelease(&lock);
+                }
                 if(closed&&!births&&!apps) {
                     // Cancellation and irreversible service stop share this lock.
                     SpinLockAcquire(&lock);
@@ -731,13 +746,16 @@ void Worker(void*) {
             // the panic-only SMP halt API cannot provide recoverable failure.
             // keepTrial needs a trial boot to re-arm (a confirmed build has
             // nothing to keep; machines without a trial loader ignore it).
-            const bool keepTrial=op.keepTrial && BootStickBootedTrial();
+            // Storage is already final-synced here, so a failed keep must not
+            // strand the machine half shut down: restart plainly instead. An
+            // unconfirmed trial then falls back to the last confirmed build
+            // (the documented safe outcome); a confirmed set boots itself.
+            bool keepTrial=op.keepTrial && BootStickBootedTrial();
             if(keepTrial) {
                 const int kept=BootStickSetTrialKeep(true);
                 if(kept) {
-                    KLog("shutdown: could not save one more trial boot (%d)",kept);
-                    SetPhase(selected,Phase::Failed,kept);
-                    continue;
+                    KLog("shutdown: could not save one more trial boot (%d); restarting without it",kept);
+                    keepTrial=false;
                 }
             }
             if(PlatformPowerIssueOrderly(op.restart))SchedulerSleepMs(1000);
@@ -1056,6 +1074,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             op.forceRestart=forceRestart;
             op.trial=restart?trial:RestartTrialChoice::Fallback;
             op.keepTrial=op.trial==RestartTrialChoice::Keep;
+            op.keepChecked=false;
             op.confirmTrial=op.trial==RestartTrialChoice::Confirm;
             op.prompt.Begin(ApicTickCount(),restartTimeout,desktop,forceRestart);
             if(probeTrial||op.confirmTrial)op.phase=Phase::CheckingTrial;
