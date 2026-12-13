@@ -49,8 +49,8 @@ int main() {
     // A real key typed with or without hyphens, any case, decodes; 57th char is refused.
     uint8_t secret[32], decoded[32];
     for (unsigned i = 0; i < 32; ++i) secret[i] = uint8_t(i * 37 + 11);
-    char text[BRKVOL_RECOVERY_TEXT];
-    brkvol_recovery_encode(secret, text);
+    char text[BRKVOL_RECOVERY_V1_TEXT];
+    brkvol_recovery_encode_v1(secret, text);
     assert(std::strlen(text) == DisplayChars);
     for (const char* p = text; *p; ++p) assert(*p == '-' || Normalize(uint16_t(*p)) == *p);   // encoder alphabet
     for (int form = 0; form < 3; ++form) {

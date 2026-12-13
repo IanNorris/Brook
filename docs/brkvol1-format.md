@@ -214,8 +214,32 @@ repair must keep /mnt/crypt unmounted.
 ## 6. Recovery key
 
 `0x01 ‖ secret (32) ‖ first 2 bytes of SHA-512("BRKVOL1 recovery-check" ‖ 0x01 ‖ secret)`
-= 35 bytes = 56 Crockford base32 characters, shown as 14 groups of 4 joined by
-hyphens. Input ignores case, hyphens and spaces; O reads as 0, I and L as 1.
+= 35 bytes = 56 Crockford base32 characters (the key material). Input ignores
+case, hyphens, spaces and line breaks; O reads as 0, I and L as 1.
+
+Two presentations of the same material; the header does not record which, and
+any key can be shown in either (`brkvolctl recovery-v2` converts):
+
+- **v1** (keys made before 13 Dec 2026): the 56 characters as 14 groups of 4.
+  Always starts with `0` (the top bits of 0x01).
+- **v2** (written by `brkvol format` and `brkvolctl` since then): 71
+  characters, 14 groups of 5 plus one trailing check character. Character 0 of
+  group g (g = 0..13) and the trailing check (g = 14) are check characters:
+  Damm over GF(32) (x^5 + x^2 + 1; interim i ← x·(i XOR d)) of the symbols
+  g, then the 4 data characters of group g−1. Group 0 uses the tag symbol 2
+  in place of data, so its lead is always `4`.
+
+The first character tells the formats apart (`0` v1, `4` v2) and the length
+confirms it. A v2 decoder verifies every check character (any mismatch is a
+checksum error), drops them, and decodes the 56 material characters as v1,
+including the whole-key check. Each Damm check catches every single
+substitution and every adjacent transposition in its group, including one with
+the check character, so the loader refuses a typo when the next group's first
+character is typed. A dropped or repeated group fails the next check with
+probability 31/32 and always fails the one after (only the position symbol
+differs). Swapped groups fail a check with probability 31/32 each, and
+otherwise the whole-key check. Keys are displayed on three lines of about
+equal group counts (5 + 5 + 4 groups; v2's trailing check ends the last).
 
 ## 7. Rekey (VMK rotation)
 

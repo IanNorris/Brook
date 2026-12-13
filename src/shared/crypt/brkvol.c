@@ -1,5 +1,6 @@
 /* BRKVOL1 v1.0 reference implementation. See brkvol.h and docs/brkvol1-format.md. */
 #include "brkvol.h"
+#include "brkvol_recovery_v2.h"
 
 #include "crypt_prims.h"
 #include "../../third_party/monocypher/monocypher.h"
@@ -608,58 +609,160 @@ static void recovery_check(const uint8_t secret[32], uint8_t out[2])
     brook_crypt_wipe(d, sizeof d);
 }
 
-void brkvol_recovery_encode(const uint8_t secret[32], char out[BRKVOL_RECOVERY_TEXT])
+/* Normalised characters of a key text (layout skipped), at most cap. Returns
+ * the count, or -1 for a character outside the alphabet or too many. */
+static int recovery_chars(const char *text, size_t len, char *out, unsigned cap)
 {
-    uint8_t raw[35];
-    raw[0] = 1;
-    bcopy_(raw + 1, secret, 32);
-    recovery_check(secret, raw + 33);
-    size_t o = 0;
-    for (unsigned k = 0; k < BRKVOL_RECOVERY_CHARS; ++k) {
-        unsigned v = 0;
-        for (unsigned b = 0; b < 5; ++b) {
-            const unsigned bit = k * 5 + b; /* from the most significant bit */
-            v = (v << 1) | ((raw[bit / 8] >> (7 - bit % 8)) & 1u);
-        }
-        if (k && k % 4 == 0) out[o++] = '-';
-        out[o++] = kCrockford[v];
+    unsigned n = 0;
+    for (size_t i = 0; i < len && text[i]; ++i) {
+        const int c = brkvol_rv_normalize((unsigned char)text[i]);
+        if (c == 0) continue;
+        if (c < 0 || n >= cap) return -1;
+        out[n++] = (char)c;
     }
-    out[o] = 0;
-    brook_crypt_wipe(raw, sizeof raw);
+    return (int)n;
 }
 
-int brkvol_recovery_decode(const char *text, size_t len, uint8_t secret[32])
+/* 56 v1 material characters -> 35 raw bytes and the checked secret. */
+static int recovery_material(const char *chars, uint8_t secret[32])
 {
     uint8_t raw[35];
-    unsigned count = 0;
     bzero_(raw, sizeof raw);
-    for (size_t i = 0; i < len && text[i]; ++i) {
-        char c = text[i];
-        if (c == '-' || c == ' ') continue;
-        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-        if (c == 'O') c = '0';
-        if (c == 'I' || c == 'L') c = '1';
-        int v = -1;
-        for (int j = 0; j < 32; ++j)
-            if (kCrockford[j] == c) v = j;
-        if (v < 0 || count >= BRKVOL_RECOVERY_CHARS) {
-            brook_crypt_wipe(raw, sizeof raw);
-            return BRKVOL_E_FORMAT;
-        }
+    for (unsigned count = 0; count < BRKVOL_RECOVERY_CHARS; ++count) {
+        const int v = brkvol_rv_value(chars[count]);
+        if (v < 0) { brook_crypt_wipe(raw, sizeof raw); return BRKVOL_E_FORMAT; }
         for (unsigned b = 0; b < 5; ++b) {
             const unsigned bit = count * 5 + b;
             if ((v >> (4 - b)) & 1) raw[bit / 8] |= (uint8_t)(1u << (7 - bit % 8));
         }
-        ++count;
     }
-    if (count != BRKVOL_RECOVERY_CHARS || raw[0] != 1) {
+    if (raw[0] != 1) {
         brook_crypt_wipe(raw, sizeof raw);
         return BRKVOL_E_FORMAT;
     }
     uint8_t check[2];
     recovery_check(raw + 1, check);
     const int ok = brook_crypt_equal(check, raw + 33, 2);
-    if (ok) bcopy_(secret, raw + 1, 32);
+    if (ok && secret) bcopy_(secret, raw + 1, 32);
     brook_crypt_wipe(raw, sizeof raw);
     return ok ? BRKVOL_OK : BRKVOL_E_CHECKSUM;
+}
+
+/* v1 or v2 characters -> the 56 material characters (v2 checks verified). */
+static int recovery_strip(const char *chars, int n, char material[BRKVOL_RECOVERY_CHARS])
+{
+    if (n == (int)BRKVOL_RECOVERY_CHARS) {
+        bcopy_(material, chars, BRKVOL_RECOVERY_CHARS);
+        return BRKVOL_OK;
+    }
+    if (n != (int)BRKVOL_RV2_CHARS || chars[0] != BRKVOL_RV2_LEAD0) return BRKVOL_E_FORMAT;
+    int result = BRKVOL_OK;
+    unsigned m = 0;
+    for (unsigned g = 1; g <= BRKVOL_RV_GROUPS; ++g)
+        if (brkvol_rv2_check(g, chars + BRKVOL_RV2_GROUP * g - 4) !=
+            (unsigned)brkvol_rv_value(chars[BRKVOL_RV2_GROUP * g]))
+            result = BRKVOL_E_CHECKSUM;
+    for (unsigned i = 0; i < BRKVOL_RV2_CHARS; ++i)
+        if (!brkvol_rv2_is_check(i)) material[m++] = chars[i];
+    return result;
+}
+
+static void recovery_material_chars(const uint8_t secret[32], char chars[BRKVOL_RECOVERY_CHARS])
+{
+    uint8_t raw[35];
+    raw[0] = 1;
+    bcopy_(raw + 1, secret, 32);
+    recovery_check(secret, raw + 33);
+    for (unsigned k = 0; k < BRKVOL_RECOVERY_CHARS; ++k) {
+        unsigned v = 0;
+        for (unsigned b = 0; b < 5; ++b) {
+            const unsigned bit = k * 5 + b; /* from the most significant bit */
+            v = (v << 1) | ((raw[bit / 8] >> (7 - bit % 8)) & 1u);
+        }
+        chars[k] = kCrockford[v];
+    }
+    brook_crypt_wipe(raw, sizeof raw);
+}
+
+/* 56 material characters -> hyphenated v2 text. */
+static void recovery_v2_text(const char material[BRKVOL_RECOVERY_CHARS], char out[BRKVOL_RECOVERY_TEXT])
+{
+    size_t o = 0;
+    for (unsigned g = 0; g <= BRKVOL_RV_GROUPS; ++g) {
+        if (g) out[o++] = '-';
+        const unsigned check = brkvol_rv2_check(g, g ? material + 4 * (g - 1) : material);
+        out[o++] = kCrockford[check & 31u];
+        if (g == BRKVOL_RV_GROUPS) break;
+        for (unsigned k = 0; k < 4; ++k) out[o++] = material[4 * g + k];
+    }
+    out[o] = 0;
+}
+
+void brkvol_recovery_encode_v1(const uint8_t secret[32], char out[BRKVOL_RECOVERY_V1_TEXT])
+{
+    char chars[BRKVOL_RECOVERY_CHARS];
+    recovery_material_chars(secret, chars);
+    size_t o = 0;
+    for (unsigned k = 0; k < BRKVOL_RECOVERY_CHARS; ++k) {
+        if (k && k % 4 == 0) out[o++] = '-';
+        out[o++] = chars[k];
+    }
+    out[o] = 0;
+    brook_crypt_wipe(chars, sizeof chars);
+}
+
+void brkvol_recovery_encode(const uint8_t secret[32], char out[BRKVOL_RECOVERY_TEXT])
+{
+    char chars[BRKVOL_RECOVERY_CHARS];
+    recovery_material_chars(secret, chars);
+    recovery_v2_text(chars, out);
+    brook_crypt_wipe(chars, sizeof chars);
+}
+
+int brkvol_recovery_decode(const char *text, size_t len, uint8_t secret[32])
+{
+    char chars[BRKVOL_RV2_CHARS], material[BRKVOL_RECOVERY_CHARS];
+    const int n = text ? recovery_chars(text, len, chars, BRKVOL_RV2_CHARS) : -1;
+    int r = n < 0 ? BRKVOL_E_FORMAT : recovery_strip(chars, n, material);
+    if (r == BRKVOL_OK) r = recovery_material(material, secret);
+    brook_crypt_wipe(chars, sizeof chars);
+    brook_crypt_wipe(material, sizeof material);
+    return r;
+}
+
+int brkvol_recovery_present_v2(const char *text, size_t len, char out[BRKVOL_RECOVERY_TEXT])
+{
+    char chars[BRKVOL_RV2_CHARS], material[BRKVOL_RECOVERY_CHARS];
+    out[0] = 0;
+    const int n = text ? recovery_chars(text, len, chars, BRKVOL_RV2_CHARS) : -1;
+    int r = n < 0 ? BRKVOL_E_FORMAT : recovery_strip(chars, n, material);
+    if (r == BRKVOL_OK) r = recovery_material(material, 0);
+    if (r == BRKVOL_OK) recovery_v2_text(material, out);
+    brook_crypt_wipe(chars, sizeof chars);
+    brook_crypt_wipe(material, sizeof material);
+    return r;
+}
+
+int brkvol_recovery_line(const char *text, size_t len, unsigned line, char out[BRKVOL_RECOVERY_LINE])
+{
+    char chars[BRKVOL_RV2_CHARS];
+    out[0] = 0;
+    const int n = text ? recovery_chars(text, len, chars, BRKVOL_RV2_CHARS) : -1;
+    if (line >= BRKVOL_RV_LINES || (n != (int)BRKVOL_RECOVERY_CHARS && n != (int)BRKVOL_RV2_CHARS)) {
+        brook_crypt_wipe(chars, sizeof chars);
+        return BRKVOL_E_FORMAT;
+    }
+    const int v2 = n == (int)BRKVOL_RV2_CHARS;
+    unsigned o = 0;
+    int previous = -1;
+    for (int i = 0; i < n; ++i) {
+        const unsigned g = brkvol_rv_group(v2, (unsigned)i);
+        if (brkvol_rv_line(g, BRKVOL_RV_GROUPS) != line) continue;
+        if (previous >= 0 && (unsigned)previous != g) out[o++] = '-';
+        previous = (int)g;
+        out[o++] = chars[i];
+    }
+    out[o] = 0;
+    brook_crypt_wipe(chars, sizeof chars);
+    return (int)o;
 }

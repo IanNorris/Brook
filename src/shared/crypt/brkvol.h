@@ -86,8 +86,10 @@ extern "C" {
 #define BRKVOL_S_WRAP_CT 2956    /* 32-byte VMK + 16-byte tag */
 #define BRKVOL_S_AAD_END 2944
 
-#define BRKVOL_RECOVERY_CHARS 56u
-#define BRKVOL_RECOVERY_TEXT 70u /* 14 groups of 4 + 13 hyphens + NUL */
+#define BRKVOL_RECOVERY_CHARS 56u     /* key material (v1 characters) */
+#define BRKVOL_RECOVERY_V1_TEXT 70u   /* v1: 14 groups of 4 + 13 hyphens + NUL */
+#define BRKVOL_RECOVERY_TEXT 86u      /* v2: 14 groups of 5 + trailing check + 14 hyphens + NUL */
+#define BRKVOL_RECOVERY_LINE 32u      /* one of three display lines + NUL */
 
 /* Results. */
 enum {
@@ -246,9 +248,19 @@ int brkvol_rekey_begin(brkvol_header *h, const uint8_t old_vmk[32], const uint8_
 int brkvol_prev_vmk(const brkvol_header *h, const uint8_t vmk[32], uint8_t prev[32]);
 void brkvol_rekey_finish(brkvol_header *h);
 
-/* ---- Recovery key (Crockford base32, 56 chars in 14 groups of 4) ---- */
-void brkvol_recovery_encode(const uint8_t secret[32], char out[BRKVOL_RECOVERY_TEXT]);
+/* ---- Recovery key (Crockford base32; see brkvol_recovery_v2.h) ----
+ * The material is the v1 key (56 chars). New keys are written in the v2
+ * presentation (71 chars: chained leading checks plus a trailing check);
+ * decode accepts both, with or without hyphens, spaces or line breaks. */
+void brkvol_recovery_encode(const uint8_t secret[32], char out[BRKVOL_RECOVERY_TEXT]);       /* v2 */
+void brkvol_recovery_encode_v1(const uint8_t secret[32], char out[BRKVOL_RECOVERY_V1_TEXT]);
 int brkvol_recovery_decode(const char *text, size_t len, uint8_t secret[32]);
+/* Any valid key text (v1 or v2) -> its v2 form. BRKVOL_E_FORMAT or
+ * BRKVOL_E_CHECKSUM when the input is not a valid key; out is then empty. */
+int brkvol_recovery_present_v2(const char *text, size_t len, char out[BRKVOL_RECOVERY_TEXT]);
+/* Line 0..2 of the three-line display of a key text (v1 or v2, any layout).
+ * Returns the line length or BRKVOL_E_FORMAT. */
+int brkvol_recovery_line(const char *text, size_t len, unsigned line, char out[BRKVOL_RECOVERY_LINE]);
 
 /* ---- Data units ---- */
 uint64_t brkvol_units(const brkvol_header *h);

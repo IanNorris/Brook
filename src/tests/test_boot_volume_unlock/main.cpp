@@ -86,8 +86,8 @@ struct Fixture {
 
     void Type(char16_t ch) { keys.push_back(EFI_INPUT_KEY{0, static_cast<CHAR16>(ch)}); }
     void TypeRecovery(bool typo) {
-        char text[BRKVOL_RECOVERY_TEXT];
-        brkvol_recovery_encode(Recovery, text);
+        char text[BRKVOL_RECOVERY_V1_TEXT];
+        brkvol_recovery_encode_v1(Recovery, text);
         if (typo) text[2] = text[2] == '0' ? '1' : '0';
         Type(u'R');
         for (const char* p = text; *p; ++p) Type(static_cast<char16_t>(*p));

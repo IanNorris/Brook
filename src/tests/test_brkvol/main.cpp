@@ -8,6 +8,7 @@
 // - Behaviour mirrors tools/brookvol/test_brookvol.py: downgrade and tamper
 //   detection, newest-copy selection, last-slot refusal, rekey, recovery typos,
 //   and zero TPM unseal attempts on a foreign binding id.
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "../../shared/crypt/brkvol.h"
+#include "../../shared/crypt/brkvol_recovery_v2.h"
 #include "../../shared/crypt/crypt_prims.h"
 
 #ifndef BROOK_ROOT_DIR
@@ -238,9 +240,9 @@ void TestPrototypeVectors() {
     const std::string rtext = v["recovery_key"];
     CHECK(brkvol_recovery_decode(rtext.data(), rtext.size(), rec) == BRKVOL_OK);
     CHECK(ToHex(rec, 32) == soft["recovery_secret"]);
-    char enc[BRKVOL_RECOVERY_TEXT];
-    brkvol_recovery_encode(rec, enc);
-    CHECK(rtext == enc);
+    char enc[BRKVOL_RECOVERY_V1_TEXT];
+    brkvol_recovery_encode_v1(rec, enc);
+    CHECK(rtext == enc);   // the vectors hold the v1 presentation
     brkvol_factors fr = Mem();
     fr.recovery = rec;
     CHECK(brkvol_unlock(h, &fr, vmk, &slot) == BRKVOL_OK && slot == 1);
@@ -562,6 +564,121 @@ void TestRecoveryCodec() {
     std::printf("recovery codec: %d/%d single-character typos caught\n", caught, tried);
 }
 
+// v2 presentation (brkvol_recovery_v2.h): the same material with chained
+// leading checks and a trailing check.
+void TestRecoveryV2() {
+    const std::string v1 = "055X-VY8G-5DA7-7KFE-YVRE-2PS1-JG2D-Q526-BT7K-488N-BH22-B018-8YMQ-SYTG";
+    uint8_t a[32], b[32];
+    CHECK(brkvol_recovery_decode(v1.data(), v1.size(), a) == BRKVOL_OK);
+    char v2[BRKVOL_RECOVERY_TEXT], again[BRKVOL_RECOVERY_TEXT];
+    CHECK(brkvol_recovery_present_v2(v1.data(), v1.size(), v2) == BRKVOL_OK);
+    CHECK(std::strlen(v2) == BRKVOL_RECOVERY_TEXT - 1 && v2[0] == BRKVOL_RV2_LEAD0);
+    brkvol_recovery_encode(a, again);
+    CHECK(std::string(v2) == again);                                    // deterministic, same as a fresh encode
+    CHECK(brkvol_recovery_present_v2(v2, std::strlen(v2), again) == BRKVOL_OK && std::string(v2) == again);
+    CHECK(brkvol_recovery_decode(v2, std::strlen(v2), b) == BRKVOL_OK && std::memcmp(a, b, 32) == 0);
+    // Stripping the checks gives back the v1 material exactly.
+    std::string stripped;
+    unsigned at = 0;
+    for (const char* p = v2; *p; ++p) {
+        if (*p == '-') continue;
+        if (!brkvol_rv2_is_check(at++)) stripped += *p;
+    }
+    std::string plain = v1;
+    plain.erase(std::remove(plain.begin(), plain.end(), '-'), plain.end());
+    CHECK(stripped == plain);
+    // Layout: 14 groups of 5 plus the trailing check, hyphenated.
+    for (unsigned g = 1; g <= BRKVOL_RV_GROUPS; ++g) CHECK(v2[6 * g - 1] == '-');
+    // Loose typing: any case, spaces, line breaks, O/I/L.
+    std::string loose;
+    for (const char* p = v2; *p; ++p) {
+        char c = *p;
+        if (c == '-') { loose += (p - v2) % 30 == 29 ? '\n' : ' '; continue; }
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        if (c == '0') c = 'o';
+        if (c == '1') c = 'l';
+        loose += c;
+    }
+    CHECK(brkvol_recovery_decode(loose.data(), loose.size(), b) == BRKVOL_OK && std::memcmp(a, b, 32) == 0);
+
+    // Every single substitution and adjacent transposition of the v2
+    // characters is refused (CHECKSUM), over many keys.
+    static const char alphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    const auto next = [&]() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    unsigned substitutions = 0, transpositions = 0, drops = 0, swaps = 0;
+    for (int key = 0; key < 64; ++key) {
+        uint8_t secret[32];
+        for (auto& x : secret) x = uint8_t(next());
+        char text[BRKVOL_RECOVERY_TEXT], v1text[BRKVOL_RECOVERY_V1_TEXT], fromv1[BRKVOL_RECOVERY_TEXT];
+        brkvol_recovery_encode(secret, text);
+        brkvol_recovery_encode_v1(secret, v1text);
+        CHECK(v1text[0] == '0');
+        CHECK(brkvol_recovery_present_v2(v1text, std::strlen(v1text), fromv1) == BRKVOL_OK &&
+              std::string(fromv1) == text);
+        std::string c;
+        for (const char* p = text; *p; ++p) if (*p != '-') c += *p;
+        CHECK(c.size() == BRKVOL_RV2_CHARS);
+        for (unsigned i = 0; i < c.size(); ++i)
+            for (int j = 0; j < 32; ++j) {
+                if (alphabet[j] == c[i]) continue;
+                std::string t = c;
+                t[i] = alphabet[j];
+                CHECK(brkvol_recovery_decode(t.data(), t.size(), b) != BRKVOL_OK);
+                ++substitutions;
+            }
+        for (unsigned i = 0; i + 1 < c.size(); ++i) {
+            if (c[i] == c[i + 1]) continue;
+            std::string t = c;
+            std::swap(t[i], t[i + 1]);
+            // Swapping the format lead away is a format error; the rest are checksum errors.
+            CHECK(brkvol_recovery_decode(t.data(), t.size(), b) == (i ? BRKVOL_E_CHECKSUM : BRKVOL_E_FORMAT));
+            ++transpositions;
+        }
+        // A dropped group (with its lead) is short: FORMAT. Swapped groups
+        // (with their leads) fail a check.
+        for (unsigned g = 0; g < BRKVOL_RV_GROUPS; ++g) {
+            std::string t = c;
+            t.erase(5 * g, 5);
+            CHECK(brkvol_recovery_decode(t.data(), t.size(), b) == BRKVOL_E_FORMAT);
+            ++drops;
+            for (unsigned h = g + 1; h < BRKVOL_RV_GROUPS; ++h) {
+                std::string u = c;
+                if (u.compare(5 * g, 5, u, 5 * h, 5) == 0) continue;
+                for (unsigned k = 0; k < 5; ++k) std::swap(u[5 * g + k], u[5 * h + k]);
+                CHECK(brkvol_recovery_decode(u.data(), u.size(), b) != BRKVOL_OK);
+                ++swaps;
+            }
+        }
+        // Display lines: 5 + 5 + 4 groups; the trailing check on line 3.
+        char line[BRKVOL_RECOVERY_LINE];
+        std::string joined;
+        for (unsigned l = 0; l < 3; ++l) {
+            const int n = brkvol_recovery_line(text, std::strlen(text), l, line);
+            CHECK(n == int(std::strlen(line)) && n < int(BRKVOL_RECOVERY_LINE));
+            CHECK(n == (l < 2 ? 29 : 25));
+            joined += (l ? "-" : "") + std::string(line);
+        }
+        CHECK(joined == text);
+        joined.clear();
+        for (unsigned l = 0; l < 3; ++l) {
+            const int n = brkvol_recovery_line(v1text, std::strlen(v1text), l, line);
+            CHECK(n == (l < 2 ? 24 : 19));
+            joined += (l ? "-" : "") + std::string(line);
+        }
+        CHECK(joined == v1text);
+    }
+    CHECK(brkvol_recovery_line(v2, 10, 0, again) == BRKVOL_E_FORMAT);
+    // Wrong lead for group 0 (a v2-length text that is not v2) and v1 with a
+    // leading '4' are both format errors.
+    std::string bad = v2;
+    bad[0] = '0';
+    CHECK(brkvol_recovery_decode(bad.data(), bad.size(), b) == BRKVOL_E_FORMAT);
+    CHECK(brkvol_recovery_present_v2(bad.data(), bad.size(), again) == BRKVOL_E_FORMAT && !again[0]);
+    std::printf("recovery v2: %u substitutions, %u transpositions, %u drops, %u swaps refused\n",
+                substitutions, transpositions, drops, swaps);
+}
+
 } // namespace
 
 int main() {
@@ -569,6 +686,7 @@ int main() {
     TestPrototypeVectors();
     TestBehaviour();
     TestRecoveryCodec();
+    TestRecoveryV2();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

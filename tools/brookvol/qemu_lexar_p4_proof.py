@@ -421,12 +421,21 @@ def boot(args, state, raw, stage_dir, recovery=None, expect_prompt=False):
             if "recovery_key" in item:
                 state["recovery"] = item["recovery_key"]
                 item["recovery_key"] = "<captured, withheld from evidence>"
+            if "recovery_key_lines" in item:
+                item["recovery_key_lines"] = ["<withheld>"] * 3
             events["script"].append(item)
     if expect_prompt != events["prompted"]:
         raise RuntimeError(f"prompt expected={expect_prompt} seen={events['prompted']}")
     # The recovery key appears on the disposable guest's serial log; scrub it.
     if state.get("recovery"):
-        serial.write_text(text.replace(state["recovery"], "<recovery key withheld>"))
+        scrubbed = text.replace(state["recovery"], "<recovery key withheld>")
+        # The kernel also prints the key on three display lines (5 + 5 + 4
+        # groups, v2's trailing check on the last); scrub each line.
+        groups = state["recovery"].split("-")
+        for part in (groups[0:5], groups[5:10], groups[10:]):
+            if part:
+                scrubbed = scrubbed.replace("-".join(part), "<recovery key line withheld>")
+        serial.write_text(scrubbed)
     return events
 
 

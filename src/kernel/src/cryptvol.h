@@ -34,7 +34,7 @@ struct CryptVolFormatResult {
     uint64_t dataOffset = 0, dataBytes = 0, ext2Blocks = 0;
     uint32_t ext2Groups = 0;
     bool mounted = false;
-    char recovery[72]{};  // BRKVOL_RECOVERY_TEXT (70): 14 groups of 4, 13 hyphens, NUL
+    char recovery[88]{};  // BRKVOL_RECOVERY_TEXT (86): v2, 14 groups of 5 + trailing check, NUL
 };
 CryptVolFormatResult CryptVolFormat(Device* view, const uint8_t* uuid, bool overwrite);
 bool CryptVolEnabled();

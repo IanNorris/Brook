@@ -28,6 +28,7 @@
 #include "tpm.h"
 #endif
 extern "C" {
+#include "../../shared/crypt/brkvol.h"
 #include "../../shared/crypt/crypt_prims.h"
 }
 
@@ -232,6 +233,16 @@ template<void (*Send)(const char*)> void Admission(const char* rest, bool format
         r.text(",\"mounted\":"); r.text(result.mounted ? "true" : "false");
         // Shown once, only on this authenticated reply; never logged.
         r.text(",\"recovery_key\":"); r.quoted(result.recovery);
+        // The same key on three lines of about equal group counts (display).
+        r.text(",\"recovery_key_lines\":[");
+        for (unsigned line = 0; line < 3; ++line) {
+            char text[BRKVOL_RECOVERY_LINE];
+            brkvol_recovery_line(result.recovery, sizeof result.recovery, line, text);
+            if (line) r.text(",");
+            r.quoted(text);
+            brook_crypt_wipe(text, sizeof text);
+        }
+        r.text("]");
     }
     r.text("}\n");
     r.send();
