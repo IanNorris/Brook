@@ -371,6 +371,7 @@ def boot(args, state, raw, stage_dir, recovery=None, expect_prompt=False):
                                     "--ctrl", f"type=unixio,path={tpm_path}", "--flags", "not-need-init",
                                     "--log", f"file={stage_dir / 'swtpm.log'},level=1"])
             until(tpm, time.monotonic() + 10, tpm_path.exists, "swtpm socket")
+            time.sleep(1)  # let swtpm finish loading its state before firmware probes it
             qemu = [args.qemu, "-machine", "q35", "-accel", "kvm" if args.kvm else "tcg", "-cpu",
                     "host" if args.kvm else "max", "-smp", "2", "-m", "2048",
                     "-nodefaults", "-no-reboot", "-display", "none", "-net", "none", "-monitor", "none",

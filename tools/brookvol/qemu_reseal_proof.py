@@ -12,8 +12,11 @@ proof), and loaders are set-independent builds. Stages, one QEMU at a time:
   recover   L1: no TPM slot yet: prompt, recovery key, loader enrolls TPM-only
   kernel    (1) kernel-only update: new kernel/INITRD pair, same L1: TPM, no prompt
   preseal   L1 boots by TPM; L2 staged as EFI/BOOT/B<sha>.EFI; the kernel's
-            promotion path pre-seals a TPM-only slot to the predicted PCR 4
-            and promotes L2 to BOOTX64.EFI
+            promotion pre-seal reads both loaders from the ESP and seals a
+            TPM-only slot to the predicted PCR 4. The host then promotes as
+            rtx_loader_promotion does (backup B<sha L1>.EFI, L2 as default):
+            the script kernel runs before any process exists, so it cannot
+            open the private ESP write window the production ioctl uses
   loader    (2) L2 boots: TPM, no prompt; measured PCR 4 equals the
             prediction; stale L1 slot pruned (confirmed root boot)
   fallback  (3) root set invalid, PREV set (previous pair, its own CFG proof)
@@ -106,6 +109,7 @@ def boot_prompt_only(args, state, raw, stage_dir):
                                     "--ctrl", f"type=unixio,path={tpm_path}", "--flags", "not-need-init",
                                     "--log", f"file={stage_dir / 'swtpm.log'},level=1"])
             until(tpm, time.monotonic() + 10, tpm_path.exists, "swtpm socket")
+            time.sleep(1)  # let swtpm finish loading its state before firmware probes it
             qemu = [args.qemu, "-machine", "q35", "-accel", "kvm" if args.kvm else "tcg", "-cpu",
                     "host" if args.kvm else "max", "-smp", "2", "-m", "2048",
                     "-nodefaults", "-no-reboot", "-display", "none", "-net", "none", "-monitor", "none",
@@ -256,7 +260,7 @@ def main():
     tampered = bytearray(loaders["L2"])
     marker = tampered.find("Brook boot encryption: locked".encode("utf-16-le"))
     assert marker > 0
-    tampered[marker + 2 * len("Brook ")] = ord("b")  # "brook" instead of "Brook"; same length, still runs
+    tampered[marker] = ord("b")  # "brook boot encryption: locked"; same length, still runs
     loaders["tampered"] = bytes(tampered)
     hashes = {name: {"sha256": sha_bytes(data), "authenticode": authenticode(data)} for name, data in loaders.items()}
     tpm_state = out / "swtpm-state"
@@ -286,8 +290,8 @@ def main():
             recovery=False, prompt=False),
         "preseal": dict(loader="L1", stage_loader="L2", script=script(
             "tpm", "read /mnt/crypt/first.bin", "cryptvol",
-            f"preseal {hashes['L2']['sha256']} promote", "cryptvol", "unmount", "tpm"),
-            recovery=False, prompt=False),
+            f"preseal {hashes['L2']['sha256']}", "cryptvol", "unmount", "tpm"),
+            recovery=False, prompt=False, promote="L2"),
         "loader": dict(loader=None, script=script(
             "tpm", "read /mnt/crypt/first.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
         "fallback": dict(loader=None, fallback=True, script=script(
@@ -335,6 +339,14 @@ def main():
                             events = boot(args, state, raw, stage_dir,
                                           recovery=state["recovery"] if plan["recovery"] else None,
                                           expect_prompt=plan["prompt"])
+                        text = (stage_dir / "serial.log").read_bytes()
+                        if b"boot authority failed (step 2," in text and attempt < 2:
+                            # OVMF reported no usable TCG2 protocol: the loader sent
+                            # nothing to the TPM and the volume stayed locked. Count it
+                            # (evidence) and boot again.
+                            shutil.copyfile(stage_dir / "serial.log", stage_dir / f"serial-tcg2-absent-{attempt}.log")
+                            staged["tcg2_absent_retries"] = staged.get("tcg2_absent_retries", 0) + 1
+                            continue
                         break
                     except FirmwareNoBoot:
                         # Never reached the loader: nothing on disk or in the TPM changed.
@@ -344,6 +356,12 @@ def main():
                             raise
                 if plan.get("prompt_only") and (not events["prompted"] or events["script_ran"]):
                     raise RuntimeError(f"tampered loader: expected the recovery prompt, got {events}")
+                if plan.get("promote"):
+                    current = esp_read(raw, "EFI/BOOT/BOOTX64.EFI")
+                    fat_write(esp(raw), "EFI/BOOT/B" + sha_bytes(current).upper() + ".EFI", current)
+                    fat_write(esp(raw), "EFI/BOOT/BOOTX64.EFI", loaders[plan["promote"]])
+                    run("mdel", "-i", esp(raw), "::/" + l2_staged)
+                    staged["host_promoted"] = plan["promote"]
                 after = snapshot(raw)
                 result = {"staged": staged, "events": events, "cryptvol": cryptvol_lines(events),
                           "context": context(events),

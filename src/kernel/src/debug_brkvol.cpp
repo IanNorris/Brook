@@ -384,21 +384,18 @@ void BrkvolRunQemuScript()
             r.text("{"); Signed(r, "sync", synced);
             r.text(",\"unmounted\":"); r.text(unmounted ? "true" : "false"); r.text("}\n"); r.send();
         } else if (Prefixed(line, "preseal ", rest)) {
-            // preseal <candidate sha256 hex> [promote]: the promotion path
-            // after its signature check (reseal option C proof).
+            // preseal <candidate sha256 hex>: the promotion path's pre-seal
+            // (reseal option C proof); the host then promotes the file.
             uint8_t candidate[32];
-            bool ok = true;
+            bool ok = rest[64] == 0;
             for (unsigned i = 0; i < 32 && ok; ++i) {
                 const int hi = HexDigit(rest[2 * i]), lo = hi < 0 ? -1 : HexDigit(rest[2 * i + 1]);
                 ok = hi >= 0 && lo >= 0;
                 if (ok) candidate[i] = uint8_t(hi * 16 + lo);
             }
-            const bool promote = ok && !strcmp(rest + 64, " promote");
-            ok = ok && (promote || !rest[64]);
-            int preseal = -22;
-            const int promoted = ok ? BootStickQemuPresealPromote(candidate, promote, preseal) : -22;
+            const int preseal = ok ? BootStickQemuPreseal(candidate) : -22;
             BridgeReplyBuffer<SerialSend> r;
-            r.text("{"); Signed(r, "preseal", preseal); r.text(","); Signed(r, "promote", promote ? promoted : 1);
+            r.text("{"); Signed(r, "preseal", preseal);
             r.text(",\"status\":"); r.quoted(CryptVolPresealStatus()); r.text("}\n"); r.send();
         } else if (!strcmp(line, "cryptvol")) {
             // The /proc/brook_cryptvol TPM lines (context, pre-seal, prune, slots).

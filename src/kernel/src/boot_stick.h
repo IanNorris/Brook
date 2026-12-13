@@ -13,7 +13,7 @@ bool BootStickBootedTrial();
 // (no trial in progress, not a fallback). Used to prune stale TPM slots.
 bool BootStickRunningConfirmed();
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
-int BootStickQemuPresealPromote(const uint8_t candidate[32], bool promote, int& preseal);
+int BootStickQemuPreseal(const uint8_t candidate[32]);
 #endif
 bool BootStickModuleFailureReadable();
 struct BootModuleFailureRecord;

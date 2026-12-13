@@ -1472,32 +1472,23 @@ static int PresealStagedLoaderLocked(const uint8_t candidate[32], EspRunner with
 }
 
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
-// Disposable QEMU proof kernels have no bridge, so the running-set check of
-// ArmLocked (bridge-measured INITRD) cannot pass: open the same private ESP
-// write window directly on the loader-reported boot partition.
-template<typename Operation>
-static int WithScriptEsp(Operation operation) {
-    if (g_armed || !g_stickPresent || !g_stick.volumeValid) return -16;
-    int code = 0;
-    Device* part = FindPartition(&code);
-    if (!part) return -19;
-    const uint8_t pdrv = BoundDrive(part);
-    if (pdrv == 0xff) return -24;
-    g_partition = part;
-    g_pdrv = pdrv;
-    return WithPrivateBootWriteWindow(operation, false);
-}
-
-// The promotion path after its signature check (pre-seal, then the same FAT
-// promotion), from /etc/brkvol-script.
-int BootStickQemuPresealPromote(const uint8_t candidate[32], bool promote, int& preseal) {
+// Disposable QEMU proof kernels: the script runs at boot with no bridge (so
+// ArmLocked's running-set check cannot pass) and no process (so no private
+// write reservation). Read the loaders through the private FAT mount of the
+// loader-reported boot partition with no write window open (writes would be
+// refused by the device gate); the host performs the promotion itself.
+int BootStickQemuPreseal(const uint8_t candidate[32]) {
     KMutexLock(&g_lock);
-    const auto withEsp = [](auto operation) { return WithScriptEsp(operation); };
-    preseal = PresealStagedLoaderLocked(candidate, withEsp);
-    uint8_t previous[32]{};
-    const int result = !promote ? 0 : WithScriptEsp([&](uint8_t drive, Device* partition) {
-        return FatFsPromoteRtxLoader(drive, partition, candidate, previous);
-    });
+    const auto withEsp = [](auto operation) {
+        if (g_armed || !g_stickPresent || !g_stick.volumeValid) return -16;
+        int code = 0;
+        Device* part = FindPartition(&code);
+        if (!part) return -19;
+        const uint8_t pdrv = BoundDrive(part);
+        if (pdrv == 0xff) return -24;
+        return operation(pdrv, part);
+    };
+    const int result = PresealStagedLoaderLocked(candidate, withEsp);
     KMutexUnlock(&g_lock);
     return result;
 }
