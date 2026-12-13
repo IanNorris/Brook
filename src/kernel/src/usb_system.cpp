@@ -776,18 +776,13 @@ static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t se
     // P3's /media path follows its NTFS label (volumes.cpp).
     static const char* const files[]={"big/frag.bin","sparse/striped.bin","compressed/text.txt","small/one"};
     static uint8_t chunk[65536];
-    char root[80]{};
-    char p3name[24];
-    {
-        uint32_t n=0;for(;parent->name[n] && n<16;++n)p3name[n]=parent->name[n];
-        p3name[n++]='p';p3name[n++]='3';p3name[n]=0;
-    }
-    if(!VolumesMountPath(DeviceFind(p3name),root,sizeof(root)))SerialPrintf("USB_SEAL_FILE %s not mounted\n",p3name);
-    SerialPrintf("USB_SEAL_MOUNT %s %s\n",p3name,root);
+    char mediaRoot[80]{};
+    if(!VolumesMountPath(DeviceFind(p3Name),mediaRoot,sizeof(mediaRoot)))SerialPrintf("USB_SEAL_FILE %s not mounted\n",p3Name);
+    SerialPrintf("USB_SEAL_MOUNT %s %s\n",p3Name,mediaRoot);
     for(const char* relative:files) {
         char path[160];
         uint32_t at=0;
-        for(uint32_t i=0;root[i] && at+1<sizeof(path);++i)path[at++]=root[i];
+        for(uint32_t i=0;mediaRoot[i] && at+1<sizeof(path);++i)path[at++]=mediaRoot[i];
         if(at+1<sizeof(path))path[at++]='/';
         for(uint32_t i=0;relative[i] && at+1<sizeof(path);++i)path[at++]=relative[i];
         path[at]=0;
