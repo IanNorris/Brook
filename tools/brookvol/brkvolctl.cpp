@@ -15,6 +15,7 @@
 //   remove-slot    IMG [--offset B] [--recovery] --slot N
 //   rekey          IMG [--offset B] [--recovery] [--argon m,t,p]
 //   decrypt        IMG [--offset B] [--recovery] --out FILE
+//   recovery-v2                                 (v1 or v2 key in, v2 on three lines out)
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -173,11 +174,47 @@ struct Volume {
     }
 };
 
+// The key on three lines of about equal group counts (stdout only).
+void PrintKeyLines(const char* text) {
+    char line[BRKVOL_RECOVERY_LINE];
+    for (unsigned l = 0; l < 3; ++l) {
+        if (brkvol_recovery_line(text, std::strlen(text), l, line) < 0) Die("recovery key layout");
+        std::printf("%s\n", line);
+    }
+    brook_crypt_wipe(line, sizeof line);
+    std::fflush(stdout);
+}
+
 void PrintRecovery(const uint8_t secret[32]) {
     char text[BRKVOL_RECOVERY_TEXT];
     brkvol_recovery_encode(secret, text);
-    std::printf("Recovery key (write it down; shown once):\n%s\n", text);
+    std::printf("Recovery key (write it down; shown once):\n");
+    PrintKeyLines(text);
     brook_crypt_wipe(text, sizeof text);
+}
+
+// recovery-v2: any valid recovery key (v1 or v2) -> its v2 form, printed to
+// stdout only. The key comes from BROOKVOL_RECOVERY, a pipe on stdin, or a
+// hidden prompt; never from argv, and it is never written to a file or log.
+int RecoveryV2() {
+    std::string text;
+    if (const char* v = std::getenv("BROOKVOL_RECOVERY")) {
+        text = v;
+    } else if (!isatty(STDIN_FILENO)) {
+        char buf[256];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, stdin)) > 0 && text.size() < 4096) text.append(buf, n);
+        brook_crypt_wipe(buf, sizeof buf);
+    } else {
+        text = Secret("BROOKVOL_RECOVERY", "Recovery key (v1 or v2): ");
+    }
+    char out[BRKVOL_RECOVERY_TEXT];
+    const int r = brkvol_recovery_present_v2(text.data(), text.size(), out);
+    WipeString(text);
+    if (r) Die("recovery key", r);
+    PrintKeyLines(out);
+    brook_crypt_wipe(out, sizeof out);
+    return 0;
 }
 
 brkvol_slot_spec PassSpec(const Args& a, const std::string& pw) {
@@ -473,13 +510,15 @@ void Usage() {
     std::fprintf(stderr,
                  "usage: brkvolctl {format|inspect|check|add-passphrase|add-recovery|remove-slot|rekey|decrypt} IMG\n"
                  "       [--offset B] [--size-mib N] [--data-offset-kib K] [--argon m,t,p] [--ext2 FILE]\n"
-                 "       [--recovery] [--slot N] [--label L] [--out FILE]\n");
+                 "       [--recovery] [--slot N] [--label L] [--out FILE]\n"
+                 "       brkvolctl recovery-v2   (key from BROOKVOL_RECOVERY, stdin or prompt)\n");
     std::exit(2);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "recovery-v2") return RecoveryV2();
     if (argc < 3) Usage();
     Args a;
     a.cmd = argv[1];
