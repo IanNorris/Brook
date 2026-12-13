@@ -510,6 +510,14 @@ static int VfsMountNamespaceRecursiveBindLocked(MountNamespace* ns,const VfsPath
     if(!sourceLabel.allocate())return -12;
     if(int error=VfsGlobalDirectoryLocked(source,sourceLabel,sourceLabel.capacity()))return error;
     VfsNamespaceCloneMap map;
+    if(VfsVirtual(source)) {
+        // The bound synthetic directory is the graft root itself. Child edges
+        // below it must hang from that root, not from a fresh copy of it.
+        auto* memo=static_cast<VfsNamespaceCloneMap::Object*>(kmalloc(sizeof(VfsNamespaceCloneMap::Object)));
+        if(!memo)return -12;
+        memo->oldObject=source.object;memo->newObject=source.object;VfsObjectRetain(source.object);
+        memo->next=map.objects;map.objects=memo;
+    }
     auto prepare=[&](MountEntry* original,MountEntry** out)->int {
         *out=nullptr;
         auto* memo=static_cast<VfsNamespaceCloneMap::Attachment*>(kmalloc(sizeof(VfsNamespaceCloneMap::Attachment)));
@@ -626,7 +634,9 @@ static int VfsMountNamespaceBindLocked(MountNamespace* ns,const VfsPath& source,
     const auto& target=lease.value;
     if(VfsSystemMountDenied(static_cast<MountEntry*>(source.attachment)) ||
        VfsSystemMountDenied(static_cast<MountEntry*>(target.attachment)))return -13;
-    if(VfsVirtual(source))return -95; // synthetic source roots need explicit legacy reporting support
+    // A synthetic directory (/media, /mnt) binds like the empty parent-fs
+    // directory Linux would have; MS_REC also carries the mounts below it.
+    // The initial namespace still requires backend directory reporting.
     if(ns->initial && !source.object->ops->directory_path)return -95;
     auto* parent=static_cast<MountEntry*>(target.attachment);
     if(parent->owner!=ns || !VfsMountPublished(*parent))return -22;

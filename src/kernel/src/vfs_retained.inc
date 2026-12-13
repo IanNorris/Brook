@@ -10,6 +10,17 @@ static VfsPath g_canonicalDeviceAnchor;
 static VfsPath g_canonicalDrmDeviceAnchor;
 static VfsPath g_canonicalDrmSysAnchor;
 static bool VfsVirtual(const VfsPath& p) { return p.object && p.object->ops==&g_virtualDirectoryOps; }
+// A bind of a synthetic directory (bubblewrap --bind /media) makes that
+// virtual object the root of the new attachment. Ancestor chains stop there:
+// the bound tree is reached through its covered edge, never through the
+// source's name link, so the source's own name keeps resolving to its origin.
+static bool VfsVirtualMountRoot(const VfsPath& p)
+{
+    if(!VfsVirtual(p) || !p.attachment)return false;
+    auto* mount=static_cast<MountEntry*>(p.attachment);
+    return mount->rootIdentityKnown && p.object->identity==mount->rootIdentity && p.object->ops==mount->rootObjectOps;
+}
+static bool VfsVirtualLink(const VfsPath& p) { return VfsVirtual(p) && !VfsVirtualMountRoot(p); }
 static void VfsNoteMountLookupEdgesLocked(const VfsPath& covered)
 {
     if(!covered.object)return;
@@ -17,7 +28,7 @@ static void VfsNoteMountLookupEdgesLocked(const VfsPath& covered)
     // Virtual ancestor chains can cross attachments. Mark every actual parent,
     // not just the attachment at the final covered entry.
     VfsPath current=covered;
-    while(VfsVirtual(current)) {
+    while(VfsVirtualLink(current)) {
         auto* directory=static_cast<VfsVirtualDirectory*>(current.object->priv);
         static_cast<MountEntry*>(directory->parent.attachment)->mayHaveVirtualMountAncestors=true;
         current=directory->parent;
@@ -147,7 +158,7 @@ static bool VfsReservedVirtualLocked(const VfsPath& parent,const char* name,VfsP
     for(const auto& mount:g_mounts) {
         if(!VfsMountPublished(mount))continue;
         VfsPath current=mount.covered;
-        while(VfsVirtual(current)) {
+        while(VfsVirtualLink(current)) {
             auto* directory=static_cast<VfsVirtualDirectory*>(current.object->priv);
             if(VfsPathSame(directory->parent,parent) && StrEq(directory->name,name)) {
                 *out=current;VfsPathRetain(current);return true;
@@ -316,7 +327,7 @@ static int VfsBackendDirectoryLocked(const VfsPath& path,char* out,uint32_t capa
         suffix[position]=0;
     }
     VfsPath current=path;
-    for(uint32_t depth=0;VfsVirtual(current);++depth) {
+    for(uint32_t depth=0;VfsVirtualLink(current);++depth) {
         if(depth>=PathMax/2)return -40;
         auto* directory=static_cast<VfsVirtualDirectory*>(current.object->priv);
         VfsPath visible{};
@@ -327,15 +338,24 @@ static int VfsBackendDirectoryLocked(const VfsPath& path,char* out,uint32_t capa
         position-=length;for(uint32_t i=0;i<length;++i)suffix[position+i]=directory->name[i];
         suffix[--position]='/';current=directory->parent;
     }
-    auto report=current.object->ops->directory_path;
-    if(anyObject) {
-        VnodeStat stat{};if(int error=current.object->ops->stat(current.object,&stat))return error;
-        if(current.object->ops->object_path)report=current.object->ops->object_path;
-        else if(!stat.isDir)return -95;
+    if(VfsVirtualMountRoot(current)) {
+        // A bound synthetic directory has no backend name; its bind recorded
+        // the source's backend label when it was created.
+        const char* base=static_cast<MountEntry*>(current.attachment)->physicalRoot;
+        if(base[0]!='/')return -95;
+        if(StrLen(base)>=capacity)return -36;
+        StrCopy(out,base,capacity);
+    } else {
+        auto report=current.object->ops->directory_path;
+        if(anyObject) {
+            VnodeStat stat{};if(int error=current.object->ops->stat(current.object,&stat))return error;
+            if(current.object->ops->object_path)report=current.object->ops->object_path;
+            else if(!stat.isDir)return -95;
+        }
+        if(!report)return -95;
+        const int error=report(current.object,out,capacity);
+        if(error)return error;
     }
-    if(!report)return -95;
-    const int error=report(current.object,out,capacity);
-    if(error)return error;
     if(out[0]!='/')return -5;
     if(!suffix.data())return 0;
     uint32_t written=StrLen(out);
@@ -371,8 +391,13 @@ static int VfsGlobalDirectoryLocked(const VfsPath& path,char* out,uint32_t capac
     if(mount->rootObject) {
         PathBuffer boundRoot; if (!boundRoot.allocate()) return -12;
         auto* rootObject=mount->rootObject;
-        if(!rootObject->ops->directory_path)return -95;
-        if((error=rootObject->ops->directory_path(rootObject,boundRoot,boundRoot.capacity())))return error;
+        if(VfsVirtualMountRoot({mount,rootObject})) {
+            if(StrLen(mount->physicalRoot)>=boundRoot.capacity())return -36;
+            StrCopy(boundRoot,mount->physicalRoot,boundRoot.capacity());
+        } else {
+            if(!rootObject->ops->directory_path)return -95;
+            if((error=rootObject->ops->directory_path(rootObject,boundRoot,boundRoot.capacity())))return error;
+        }
         uint32_t prefixLength=StrLen(boundRoot);
         if(prefixLength>1) {
             for(uint32_t i=0;i<prefixLength;++i)if(relative[i]!=boundRoot[i])return -2;
@@ -826,7 +851,7 @@ static int VfsReservedMutationLocked(const char* text,bool rejectVirtualChildren
             if(match<0)failure=match;else if(match)failure=-16;
             if(rejectVirtualChildren && !failure) {
                 VfsPath current=mount.covered;
-                while(VfsVirtual(current)) {
+                while(VfsVirtualLink(current)) {
                     auto* directory=static_cast<VfsVirtualDirectory*>(current.object->priv);
                     if(VfsPathSame(directory->parent,identity)) { failure=-39;break; }
                     current=directory->parent;

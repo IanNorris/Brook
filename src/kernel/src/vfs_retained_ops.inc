@@ -57,7 +57,7 @@ static bool VfsVirtualChildrenLocked(const VfsPath& path)
     for(const auto& mount:g_mounts) {
         if(!VfsMountPublished(mount))continue;
         VfsPath current=mount.covered;
-        while(VfsVirtual(current)) {
+        while(VfsVirtualLink(current)) {
             auto* directory=static_cast<VfsVirtualDirectory*>(current.object->priv);
             if(VfsPathSame(directory->parent,path))return true;
             current=directory->parent;
