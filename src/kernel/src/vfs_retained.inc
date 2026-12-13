@@ -100,9 +100,22 @@ static int VfsVirtualParent(VfsObject* object,VfsObject** out,bool)
 }
 static int VfsVirtualReadlink(VfsObject*,char*,uint32_t) { return -22; }
 static int VfsVirtualNodeStat(Vnode* node,VnodeStat* out) { return VfsVirtualStat(node->backendObject,out); }
+// A virtual ancestor stands in for a directory that Linux would hold on the
+// parent filesystem, so statfs/fstatfs report that filesystem. Flatpak's
+// --filesystem=host skips any top-level directory whose fstatfs fails, which
+// hid every /media and /mnt volume from sandboxed apps.
+static int VfsVirtualNodeSpace(Vnode* node,VfsSpace* out)
+{
+    if(!node || !node->backendObject || node->backendObject->ops!=&g_virtualDirectoryOps)return -22;
+    const VfsPath parent=static_cast<VfsVirtualDirectory*>(node->backendObject->priv)->parent;
+    int error=0;Vnode* parentNode=VfsPathOpen(parent,VFS_O_METADATA,&error);
+    if(!parentNode)return error?error:-5;
+    error=VfsSpaceInfo(parentNode,out);
+    VfsClose(parentNode);return error;
+}
 static const VnodeOps g_virtualNodeOps={
     .open=nullptr,.read=nullptr,.write=nullptr,.readdir=nullptr,.close=nullptr,
-    .stat=VfsVirtualNodeStat,.fsync=nullptr,
+    .stat=VfsVirtualNodeStat,.fsync=nullptr,.space=VfsVirtualNodeSpace,
 };
 static Vnode* VfsVirtualOpen(VfsObject* object,int flags,int* error)
 {
