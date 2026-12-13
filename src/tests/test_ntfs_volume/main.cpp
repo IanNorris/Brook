@@ -103,10 +103,18 @@ static void TestProbeAndRefusal() {
 
 // ---------------------------------------------------------------- dump mode
 
+// Caller memory that must never reach NtfsIo::read (a stand-in for a user
+// buffer in the kernel, 13 Dec): device reads into it are counted.
+static const uint8_t* g_guardBegin;
+static const uint8_t* g_guardEnd;
+static uint64_t g_guardViolations;
+
 struct FileDisk {
     int fd;
     static int Read(void* context, uint64_t offset, void* out, uint64_t length) {
         auto* disk = static_cast<FileDisk*>(context);
+        const auto* at = static_cast<const uint8_t*>(out);
+        if (g_guardBegin && at < g_guardEnd && at + length > g_guardBegin) ++g_guardViolations;
         if (offset % 512 || length % 512) return -22;
         uint64_t done = 0;
         while (done < length) {
@@ -168,24 +176,34 @@ static int DumpTree(NtfsVolume& volume, uint64_t directory, const std::string& p
         NtfsStream stream{};
         const int open = volume.OpenData(child.record, &stream);
         if (open) { std::printf(",\"kind\":\"file\",\"open\":%d}\n", open); continue; }
-        BrookSha256 hash;
-        BrookShaInit(&hash);
+        // Read twice: as the kernel reads for a user buffer (the parser must
+        // stage, never handing `buffer` to the device), then direct.
         uint64_t offset = 0;
         int readError = 0;
-        static const uint64_t chunks[] = {1000, 65536, 333333, 4096, 1 << 20};
-        for (unsigned i = 0;; ++i) {
-            const int n = volume.ReadStream(&stream, offset, buffer.data(), chunks[i % 5]);
-            if (n < 0) { readError = n; break; }
-            if (!n) break;
-            BrookShaAdd(&hash, buffer.data(), uint64_t(n));
-            offset += uint64_t(n);
+        uint8_t digest[32], direct[32];
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool deviceSafe = pass == 1;
+            if (!deviceSafe) { g_guardBegin = buffer.data(); g_guardEnd = buffer.data() + buffer.size(); }
+            BrookSha256 hash;
+            BrookShaInit(&hash);
+            offset = 0;
+            readError = 0;
+            static const uint64_t chunks[] = {1000, 65536, 333333, 4096, 1 << 20};
+            for (unsigned i = 0;; ++i) {
+                const int n = volume.ReadStream(&stream, offset, buffer.data(), chunks[i % 5], deviceSafe);
+                if (n < 0) { readError = n; break; }
+                if (!n) break;
+                BrookShaAdd(&hash, buffer.data(), uint64_t(n));
+                offset += uint64_t(n);
+            }
+            g_guardBegin = g_guardEnd = nullptr;
+            BrookShaFinish(&hash, deviceSafe ? direct : digest);
+            if (readError) break;
         }
-        uint8_t digest[32];
-        BrookShaFinish(&hash, digest);
         std::printf(",\"kind\":\"file\",\"open\":0,\"read\":%d,\"bytes\":%llu,\"runs\":%u,\"resident\":%d,"
-                    "\"stream_compressed\":%d,\"sha256\":\"%s\"}\n",
+                    "\"stream_compressed\":%d,\"sha256\":\"%s\",\"sha256_direct\":\"%s\"}\n",
                     readError, (unsigned long long)offset, stream.runCount, stream.resident ? 1 : 0,
-                    stream.compressed ? 1 : 0, Hex(digest).c_str());
+                    stream.compressed ? 1 : 0, Hex(digest).c_str(), readError ? "" : Hex(direct).c_str());
         volume.CloseStream(&stream);
     }
     return 0;
@@ -220,9 +238,11 @@ static int Dump(const char* image) {
                     (unsigned long long)record);
     }
     const auto stats = volume.GetStats();
-    std::printf("{\"kind\":\"stats\",\"reads\":%llu,\"bytes\":%llu,\"record_reads\":%llu,\"record_hits\":%llu}\n",
+    std::printf("{\"kind\":\"stats\",\"reads\":%llu,\"bytes\":%llu,\"record_reads\":%llu,\"record_hits\":%llu,"
+                "\"guard_violations\":%llu}\n",
                 (unsigned long long)stats.deviceReads, (unsigned long long)stats.deviceBytes,
-                (unsigned long long)stats.recordReads, (unsigned long long)stats.recordCacheHits);
+                (unsigned long long)stats.recordReads, (unsigned long long)stats.recordCacheHits,
+                (unsigned long long)g_guardViolations);
     close(fd);
     return 0;
 }

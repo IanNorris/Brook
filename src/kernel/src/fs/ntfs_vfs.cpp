@@ -265,7 +265,13 @@ int VnodeRead(Vnode* vn, void* out, uint64_t length, uint64_t* offset) {
     if (length > 0x7fffffffu) length = 0x7fffffffu;
     Mount* m = state->object->mount;
     Lock lock(m);
-    const int result = m->volume.ReadStream(&state->stream, *offset, out, length);
+    // A user destination must never reach the block driver: virtio-blk's
+    // scatter-gather path resolves its destination through the kernel page
+    // table, where a user address is the low identity map, so DMA would land
+    // in the physical frame numbered like the user address (13 Dec: wrong file
+    // contents and stray writes to unrelated memory).
+    const bool kernelBuffer = reinterpret_cast<uint64_t>(out) >= 0xffff800000000000ull;
+    const int result = m->volume.ReadStream(&state->stream, *offset, out, length, kernelBuffer);
     if (result > 0) *offset += uint64_t(result);
     return result;
 }

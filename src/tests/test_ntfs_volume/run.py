@@ -55,6 +55,11 @@ def dump(binary, image):
     after = sha256(image)
     check(before == after, f"{image.name}: image bytes changed ({before} -> {after})")
     records = [json.loads(line) for line in output.splitlines()]
+    # A staged (user-buffer) read must never pass the caller's buffer to the
+    # device read: in the kernel that address reached virtio-blk DMA (13 Dec).
+    for stats in (r for r in records if r.get("kind") == "stats"):
+        check(stats.get("guard_violations") == 0,
+              f"{image.name}: {stats.get('guard_violations')} device read(s) into caller memory")
     volume = next((r for r in records if r.get("kind") in ("volume", "mount")), None)
     entries = {r["path"]: r for r in records if "path" in r and r.get("kind") in ("dir", "file", "error")}
     lookups = {r["path"]: r for r in records if r.get("kind") == "lookup"}
@@ -93,7 +98,8 @@ def compare_tree(name, entries, manifest, skip=()):
         check(got.get("open") == 0 and got.get("read") == 0, f"{name}: {path} open/read failed: {got}")
         check(got.get("size") == expected["size"] and got.get("bytes") == expected["size"],
               f"{name}: {path} size {got.get('size')}/{got.get('bytes')} != {expected['size']}")
-        check(got.get("sha256") == expected["sha256"], f"{name}: {path} content differs")
+        check(got.get("sha256") == expected["sha256"], f"{name}: {path} content differs (staged read)")
+        check(got.get("sha256_direct") == expected["sha256"], f"{name}: {path} content differs (direct read)")
         check(got.get("links") == expected["nlink"], f"{name}: {path} links {got.get('links')} != {expected['nlink']}")
     extra = set(entries) - set(manifest)
     return extra

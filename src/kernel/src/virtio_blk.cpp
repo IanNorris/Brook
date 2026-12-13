@@ -705,6 +705,13 @@ static bool WaitAllSlots(VirtioBlkState& s, uint32_t count)
 static constexpr uint32_t SG_DESC_BASE  = LEGACY_DESC_BASE + DESCS_PER_SLOT; // first SG descriptor
 static constexpr uint32_t SG_MAX_DATA   = MAX_QUEUE_SIZE - SG_DESC_BASE - 2; // -2 for header+status
 
+// Scatter-gather translates buffers through KernelPageTable, which is only
+// meaningful for higher-half kernel addresses.
+static inline bool SgKernelBuffer(const void* buffer)
+{
+    return reinterpret_cast<uint64_t>(buffer) >= 0xffff800000000000ull;
+}
+
 static int SubmitScatterGatherRead(VirtioBlkState& s, uint64_t startSector,
                                     uint32_t sectorCount, uint8_t* dst,
                                     uint64_t dstOffset, uint64_t copyLen)
@@ -721,6 +728,12 @@ static int SubmitScatterGatherRead(VirtioBlkState& s, uint64_t startSector,
     // The DMA chain writes entire sectors. A byte-granular head/tail must
     // use the bounded bounce-copy path rather than overwrite caller memory.
     if ((dstOffset & 511) || copyLen < totalBytes) return -1;
+    // Only kernel (higher-half) destinations can be translated here. A user
+    // address resolves through the kernel page table's low identity map to
+    // the physical frame numbered like the address, not the user's page: the
+    // device would overwrite unrelated memory and the caller keep stale bytes
+    // (13 Dec NTFS regression). The bounce path copies through the user map.
+    if (!SgKernelBuffer(dst)) return -1;
     uint8_t* readDst     = dst; // start of destination for this chunk
 
     // Determine page-granularity segments.
@@ -889,6 +902,9 @@ sg_done:
 static int SubmitScatterGatherWrite(VirtioBlkState& s, uint64_t startSector,
                                     uint32_t sectorCount, const uint8_t* src)
 {
+    // As for reads: a user source would be read from the identity-mapped
+    // frame numbered like the user address, writing unrelated memory to disk.
+    if (!SgKernelBuffer(src)) return -1;
     uint64_t  totalBytes = static_cast<uint64_t>(sectorCount) * 512;
     uintptr_t srcAddr    = reinterpret_cast<uintptr_t>(src);
     uint64_t  headBytes  = 0;
