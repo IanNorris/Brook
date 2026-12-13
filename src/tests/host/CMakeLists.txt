@@ -1487,6 +1487,11 @@ set_tests_properties(test_device_generic_storage test_device_generic_checked_mou
     test_device_generic_checked_stale_epoch test_device_generic_checked_ro_publication PROPERTIES TIMEOUT 15)
 add_host_test(test_block_write_leases)
 add_host_test(test_usb_disk_seal_map)
+add_host_test(test_volume_probe)
+target_compile_options(test_volume_probe PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_test(NAME test_volume_probe_blkid
+    COMMAND python3 "${BROOK_ROOT}/src/tests/test_volume_probe/run.py"
+            "$<TARGET_FILE:test_volume_probe>" "${BROOK_ROOT}/build/ntfs-fixtures")
 target_compile_options(test_usb_disk_seal_map PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_block_write_leases PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_seek_position)

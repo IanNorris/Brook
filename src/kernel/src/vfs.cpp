@@ -306,6 +306,9 @@ static bool VfsNodevDenied(const MountEntry* mount,const VnodeStat& stat,int fla
 // readers (including procfs callbacks already in that transaction) use viewLock
 // so they never recursively acquire the sleeping lock or observe freed nodes.
 static IrqSpinLock g_mountViewLock;
+static uint64_t g_mountTableGeneration;
+static void VfsMountTableChanged() { __atomic_add_fetch(&g_mountTableGeneration,1,__ATOMIC_RELEASE); }
+uint64_t VfsMountTableGeneration() { return __atomic_load_n(&g_mountTableGeneration,__ATOMIC_ACQUIRE); }
 static void VfsNoteMountLookupEdgesLocked(const VfsPath& covered);
 struct MountRegistry {
     MountEntry* head=nullptr;
@@ -327,6 +330,7 @@ struct MountRegistry {
         node->next=head;head=node;++count;
         if(isRoot)node->owner->root=node;
         IrqSpinLockRelease(&g_mountViewLock,flags);
+        VfsMountTableChanged();
     }
 #if defined(BROOK_GENERIC_INSTALL)
     void PublishPair(MountEntry* first, MountEntry* second) {
@@ -338,6 +342,7 @@ struct MountRegistry {
         head = first;
         count += 2;
         IrqSpinLockRelease(&g_mountViewLock, flags);
+        VfsMountTableChanged();
     }
 #endif
     void Remove(MountEntry* node) {
@@ -347,6 +352,7 @@ struct MountRegistry {
         *entry=node->next;node->next=nullptr;node->used=false;--count;
         if(node->owner && node->owner->root==node)node->owner->root=nullptr;
         IrqSpinLockRelease(&g_mountViewLock,flags);
+        VfsMountTableChanged();
     }
 };
 static MountRegistry g_mounts;
@@ -2177,5 +2183,18 @@ int VfsFinishCheckedGenericBacking()
 #endif
 
 #include "vfs_mount_namespace.inc"
+
+int VfsDetachPath(const char* path)
+{
+    if(!path || path[0]!='/')return -22;
+    VfsPath root{};
+    if(int error=VfsPathRoot(&root))return error;
+    VfsPath target{};
+    int error=VfsPathResolve(root,root,path,&target);
+    VfsPathRelease(root);
+    if(!error)error=VfsMountNamespaceDetach(&g_initialNamespace,target);
+    VfsPathRelease(target);
+    return error;
+}
 
 } // namespace brook

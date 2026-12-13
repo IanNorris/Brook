@@ -13,6 +13,9 @@ int ProcFsVnodeObject(Vnode*,VfsObject**);
 // ProcFS VnodeOps — used by the VFS layer when a path falls under /proc.
 // Open a procfs path.  relPath is relative to /proc (e.g. "meminfo", "1/stat").
 Vnode* ProcFsOpen(const char* relPath, int flags);
+// /proc/mounts and /proc/<pid>/mountinfo files: true once per mount-table
+// change since this open file was generated or last polled (POLLERR|POLLPRI).
+bool ProcMountTableChanged(Vnode* vn);
 
 // Stat a procfs path without opening it.
 int ProcFsStatPath(const char* relPath, VnodeStat* st);

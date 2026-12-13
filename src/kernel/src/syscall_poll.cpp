@@ -11,6 +11,7 @@
 #include "sync_file.h"
 #include "net.h"
 #include "syscall_internal.h"
+#include "procfs.h"
 #include "syscall_signal.h"
 #include "syscall_eventfd.h"
 #include "syscall_timerfd.h"
@@ -162,6 +163,9 @@ retry_poll:
         {
             if (fds[i].events & POLLIN)  fds[i].revents |= POLLIN;
             if (fds[i].events & POLLOUT) fds[i].revents |= POLLOUT;
+            // Mount-table change on /proc/mounts or mountinfo (GLib's GUnixMountMonitor).
+            if (ProcMountTableChanged(static_cast<Vnode*>(fde->handle)))
+                fds[i].revents |= POLLERR | (fds[i].events & POLLPRI);
             if (fds[i].revents) ready++;
             continue;
         }

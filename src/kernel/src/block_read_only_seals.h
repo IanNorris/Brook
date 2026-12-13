@@ -11,7 +11,9 @@ namespace brook {
 struct BlockReadOnlySeal { uintptr_t device = 0; uint64_t start = 0, length = 0; };
 class BlockReadOnlySeals {
 public:
-    static constexpr uint32_t Capacity = 64;
+    // Removable volumes seal each disk and partition (volumes.cpp); hot-plug
+    // adds a few entries per insertion and seals are never removed.
+    static constexpr uint32_t Capacity = 256;
 private:
     BlockReadOnlySeal seals_[Capacity]{};
     uint32_t count_ = 0;

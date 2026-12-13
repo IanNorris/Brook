@@ -28,5 +28,9 @@ bool NtfsAutomount(const char* label, Device* device, uint8_t drive);
 // Negative errno on failure. The VFS owns the instance once it is published;
 // otherwise release it with NtfsDestroyInstance.
 int NtfsCreateInstance(Device* device, void** instance);
+// Point an unused legacy drive number at a device for VfsMountConfigured("ntfs").
+bool NtfsBindDrive(uint8_t drive, Device* device);
 void NtfsDestroyInstance(void* instance);
+// UTF-8 volume label of an unpublished or published instance; false if empty.
+bool NtfsInstanceLabel(void* instance, char* out, uint32_t capacity);
 } // namespace brook

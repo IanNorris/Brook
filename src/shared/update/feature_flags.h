@@ -203,6 +203,11 @@ inline constexpr Flag kFlags[] = {
     {"tpm-seal", "Measure the update authority into PCR 12 and unlock data volumes with the TPM",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    // 13 Dec: removable volumes (volumes.cpp). Read-only /media/<label> mounts
+    // and USB hotplug; read-write only for UUIDs in /etc/brook-volumes-rw.
+    {"volume-automount", "Mount USB sticks and other removable volumes read-only in /media",
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

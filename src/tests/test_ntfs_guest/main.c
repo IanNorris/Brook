@@ -200,9 +200,36 @@ static void copy_tree(const char* source, const char* target, const char* rel, b
     closedir(dir);
 }
 
+// The automounter publishes /media/<label> (the device name without a
+// label); /proc/brook_volumes maps the device to its path.
+static bool volume_path(const char* device, char* out, size_t capacity)
+{
+    FILE* table = fopen("/proc/brook_volumes", "r");
+    if (!table) return false;
+    char line[512];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), table)) {
+        char* fields[11] = {0};
+        int count = 0;
+        for (char* p = line; count < 11; ) {
+            fields[count++] = p;
+            char* tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab = 0;
+            p = tab + 1;
+        }
+        if (count >= 9 && !strcmp(fields[0], device) && !strcmp(fields[7], "mounted")) {
+            snprintf(out, capacity, "%s", fields[8]);
+            found = true;
+        }
+    }
+    fclose(table);
+    return found;
+}
+
 static bool find_ntfs_mount(const char* device, char* out, size_t capacity)
 {
-    snprintf(out, capacity, "/media/%s", device);
+    if (!volume_path(device, out, capacity)) snprintf(out, capacity, "/media/%s", device);
     struct statfs fs;
     return statfs(out, &fs) == 0 && (unsigned long)fs.f_type == 0x5346544eul;
 }
@@ -226,9 +253,9 @@ int main(void)
     }
     if (!find_ntfs_mount("virtio0p1", gpt, sizeof(gpt))) { fail("automount-gpt", gpt, errno); }
     if (!find_ntfs_mount("virtio2", dirty, sizeof(dirty))) { fail("automount-dirty", dirty, errno); }
-    struct stat st;
-    if (stat("/media/virtio3", &st) == 0) fail("bitlocker-mounted", "/media/virtio3", 0);
-    else out(true, "NTFS_BITLOCKER_NOT_MOUNTED errno=%d\n", errno);
+    char bitlocker[256];
+    if (volume_path("virtio3", bitlocker, sizeof(bitlocker))) fail("bitlocker-mounted", bitlocker, 0);
+    else out(true, "NTFS_BITLOCKER_NOT_MOUNTED\n");
 
     mutation_checks(gpt);
 

@@ -872,6 +872,7 @@ int VfsMountNamespaceRemount(MountNamespace* ns,const VfsPath& target,uint64_t a
     MountViewGuard view;
     for(auto& mount:g_mounts)if(inScope(mount))
         __atomic_store_n(&mount.attributes,attributes,__ATOMIC_RELEASE);
+    VfsMountTableChanged();
     return 0;
 }
 int VfsMountNamespaceDetach(MountNamespace* ns,const VfsPath& target)
@@ -922,6 +923,7 @@ int VfsMountNamespaceDetach(MountNamespace* ns,const VfsPath& target)
             mount->next=removed;removed=mount;
         }
     }
+    VfsMountTableChanged();
     while(removed) {
         auto* mount=removed;removed=mount->next;
         VfsPath covered=mount->covered;mount->covered={};
