@@ -13,6 +13,14 @@ fi
 
 export XDG_SESSION_TYPE=wayland
 
+# Desktop apps start in HOME, as on other desktops: GTK's Save As opens at the
+# working directory. Launches that inherited / or the boot volume (older
+# kernels, D-Bus activation) move to HOME; a deliberate directory is kept.
+case "$PWD" in
+    / | /boot | /BOOT)
+        if [[ -n "${HOME:-}" && -d "$HOME" ]]; then cd -- "$HOME" || :; fi ;;
+esac
+
 if [[ -z "${SESSION_MANAGER:-}" && -f /etc/brook-xsmp && -x /nix/profile/bin/brook-xsmp ]]; then
     if brook_xsmp_address=$(/nix/profile/bin/brook-xsmp --print-address); then
         export SESSION_MANAGER="$brook_xsmp_address"

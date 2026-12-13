@@ -9,6 +9,13 @@ inline constexpr uint32_t DesktopGid = 100;
 inline constexpr char DesktopPasswd[] =
     "root:x:0:0:root:/data/home:/boot/BIN/BASH\n"
     "brook:x:1000:100:Brook:/data/home:/boot/BIN/BASH\n";
+// Desktop launches start in the desktop home, as on other desktops: GTK
+// Save As dialogs open at the working directory, and the boot volume
+// (the process default) is no place for user files. Matches HOME.
+inline constexpr char DesktopHome[] = "/data/home";
+// `run --home` is `run --cwd /data/home`, short enough that open-with lines
+// still fit the shell's 256-byte line with a 160-byte path.
+inline constexpr char DesktopLaunchRun[] = "run --home ";
 inline constexpr char DesktopGroup[] = "root:x:0:\nusers:x:100:brook\n";
 
 inline bool ParseLaunchId(const char* text, uint32_t* result) {

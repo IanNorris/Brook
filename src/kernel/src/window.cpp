@@ -3260,7 +3260,7 @@ static void LauncherWorker(void*)
                     ShellExecString("set wm\nset vfb none\n");
                 else
                     ShellExecString("set wm\nset vfb none\nrun --service --once waylandd\n");
-                const char* hdr = "run ";
+                const char* hdr = DesktopLaunchRun; // cwd = HOME, not the boot volume
                 uint32_t si = 0;
                 while (*hdr && si < sizeof(script) - 2) script[si++] = *hdr++;
                 const char* exec = command;
@@ -3932,7 +3932,8 @@ static int WmOpenWith(const char* program, bool brookRun, const char* option, co
     char script[256];
     uint32_t n = 0;
     auto add = [&](const char* text) { while (*text && n + 1 < sizeof(script)) script[n++] = *text++; };
-    add("run --uid 1000 ");
+    add(DesktopLaunchRun);
+    add("--uid 1000 ");
     if (brookRun) add("/nix/profile/bin/brook-run ");
     add(program);
     if (option) { add(" "); add(option); }
