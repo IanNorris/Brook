@@ -234,6 +234,34 @@ void CheckWindows() {
     noMount.identifiedBoot=true;
     assert(noMount.CanOpenUpdate(true) && !noMount.heldSystem);
     assert(noMount.Set(false,{512,3584},bytes,512) && noMount.Allows(1024,1) && !noMount.Allows(4096,512));
+    // Removable-stick volume windows: never on the boot/system disk.
+    assert(!noMount.OpenVolume({4096,4096},bytes,512));
+    assert(!windows.OpenVolume({8192,4096},bytes,512));     // held the system window earlier
+    UsbWriteWindows lexar;
+    assert(lexar.SetEncrypted({8192,4096},bytes,512) && !lexar.OpenVolume({0,4096},bytes,512));
+    UsbWriteWindows stick;
+    assert(!stick.HasVolume() && !stick.Allows(1024,512));
+    assert(!stick.OpenVolume({1000,4096},bytes,512));        // unaligned
+    assert(!stick.OpenVolume({4096,bytes},bytes,512));       // past the end
+    assert(!stick.OpenVolume({4096,0},bytes,512));
+    assert(stick.OpenVolume({1024,2048},bytes,512) && stick.HasVolume());
+    assert(stick.OpenVolume({1024,2048},bytes,512));         // same bounds: no-op
+    assert(!stick.OpenVolume({2048,2048},bytes,512));        // overlap
+    assert(stick.OpenVolume({4096,4096},bytes,512));
+    assert(stick.Allows(1024,2048) && stick.Allows(4096,4096) && !stick.Allows(3072,1024) &&
+           !stick.Allows(0,512) && !stick.Allows(2560,1024) && !stick.Allows(8192,512));
+    // A stick never becomes a boot disk while a volume window is open.
+    assert(!stick.CanOpenUpdate(false) && !stick.CanOpenUpdate(true));
+    assert(!stick.Set(true,{12288,512},bytes,512) && !stick.Set(false,{12288,512},bytes,512));
+    assert(!stick.SetEncrypted({12288,512},bytes,512));
+    assert(!stick.CloseVolume({1024,1024}) && stick.CloseVolume({1024,2048}));
+    assert(!stick.Allows(1024,512) && stick.Allows(4096,512) && stick.HasVolume());
+    for(unsigned i=1;i<UsbWriteWindows::MaxVolumes;++i)
+        assert(stick.OpenVolume({8192+512*i,512},bytes,512));
+    assert(!stick.OpenVolume({1024,512},bytes,512));         // table full
+    assert(stick.CloseVolume({4096,4096}));
+    for(unsigned i=1;i<UsbWriteWindows::MaxVolumes;++i) assert(stick.CloseVolume({8192+512*i,512}));
+    assert(!stick.HasVolume() && stick.CanOpenUpdate(false));
 }
 
 void CheckRecordBounds() {
@@ -263,6 +291,7 @@ void CheckRecordBounds() {
 
 namespace brook {
 bool DeviceGenericStorageEnabled() { return false; }
+bool DeviceGenericRemovable(const Device*) { return false; }
 bool DeviceIsRegisteredGptAlias(Device*) { return false; }
 bool DeviceRegisterGptAlias(Device* device, const DeviceGptAlias&) { return DeviceRegister(device); }
 

@@ -30,6 +30,8 @@ bool NtfsAutomount(const char* label, Device* device, uint8_t drive);
 int NtfsCreateInstance(Device* device, void** instance);
 // Point an unused legacy drive number at a device for VfsMountConfigured("ntfs").
 bool NtfsBindDrive(uint8_t drive, Device* device);
+// The device bound to a legacy drive number (storage policy lookups).
+Device* NtfsBoundDevice(uint8_t drive);
 void NtfsDestroyInstance(void* instance);
 // UTF-8 volume label of an unpublished or published instance; false if empty.
 bool NtfsInstanceLabel(void* instance, char* out, uint32_t capacity);

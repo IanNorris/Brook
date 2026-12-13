@@ -3670,8 +3670,32 @@ static int XhciPromoteSystemStorage(UsbMscState& state, bool allowUas,
 
 static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
 {
-    if (cmd == DEVICE_IOCTL_READ_ONLY) return g_storageReadOnly ? 1 : 0;
     auto* st=static_cast<UsbMscState*>(dev->priv);
+    if (cmd == DEVICE_IOCTL_READ_ONLY) {
+        if(!g_storageReadOnly)return 0;
+        // No lock: callers may already hold the MSC I/O lock. Windows open
+        // before any filesystem binds and close after it is unmounted.
+        return st->windows.HasVolume() ? 0 : 1;
+    }
+    if (cmd == DEVICE_IOCTL_USB_VOLUME_WINDOW_OPEN || cmd == DEVICE_IOCTL_USB_VOLUME_WINDOW_CLOSE) {
+        const auto* window=static_cast<const DeviceWriteWindow*>(arg);
+        if(!g_storageReadOnly || !window || !UsbSystemRequested())return -22;
+        MscIoGuard guard;
+        const bool open=cmd==DEVICE_IOCTL_USB_VOLUME_WINDOW_OPEN;
+        if(!open) {
+            if(!st->windows.CloseVolume(*window))return -22;
+        } else {
+            UsbMscByteTransport io{st};
+            const auto block=io.blockSize();
+            if(!io.usable() || __atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
+            if(st->windows.BootRole())return -1; // EPERM: never the boot/system disk
+            if(!st->windows.OpenVolume(*window,io.blockCount()*block,block))return -22;
+        }
+        KPrintf("xhci: %s removable volume write window %s (lba %lu, %lu sectors)\n",st->name,
+            open?"open":"closed",static_cast<unsigned long>(window->start/512),
+            static_cast<unsigned long>(window->length/512));
+        return 0;
+    }
     if (cmd == DEVICE_IOCTL_USB_STORAGE_TIMING) {
         if(!arg)return -22;
         MscCommandGuard commandGuard;
@@ -3714,6 +3738,7 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
         if(!g_storageReadOnly || arg || !UsbSystemRequested())return -22;
         MscIoGuard guard;
         if(__atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
+        if(st->windows.HasVolume())return -30;
         st->windows.identifiedBoot=true;
         KPrintf("xhci: %s identified as the no-mount boot disk (boot-stick updates allowed)\n",st->name);
         return 0;
@@ -3737,7 +3762,7 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
     MscIoGuard ioGuard;
     if(__atomic_load_n(&st->systemFailed,__ATOMIC_ACQUIRE))return -5;
     const bool system=st->windows.system.length!=0 || st->windows.encrypted.length!=0;
-    if(g_storageReadOnly && !system && !st->windows.update.length)return 0;
+    if(g_storageReadOnly && !system && !st->windows.update.length && !st->windows.HasVolume())return 0;
     UsbMscByteTransport io{st};
     if(!io.usable()){UsbMscFenceSystem(*st);return -5;}
     MscCommandGuard commandGuard;

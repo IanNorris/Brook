@@ -63,6 +63,31 @@ GenericCheckedData g_genericCheckedData{};
 constexpr uint64_t GenericDirtyOffset = 1082, GenericDirtyBytes = 2;
 #endif
 
+// Whole USB disks released by DeviceGenericReleaseRemovable. Written under
+// the registry lock; read lock-free (entries are only added on release and
+// removed when that device unregisters).
+constexpr size_t GenericRemovableMax = 16;
+Device* g_genericRemovable[GenericRemovableMax]{};
+
+bool GenericRemovableMatch(const Device* device)
+{
+    if (!device)
+        return false;
+    const Device* parent = PartitionPoolParent(device);
+    for (auto& slot : g_genericRemovable) {
+        const Device* released = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        if (released && (released == device || released == parent))
+            return true;
+    }
+    return false;
+}
+
+// Outside the generic dispatcher: trusted RAM disks and released sticks.
+bool GenericExempt(const Device* device)
+{
+    return TrustedVolatileBlock(device) || GenericRemovableMatch(device);
+}
+
 int GenericBlockRead(Device*, uint64_t, void*, uint64_t);
 int GenericBlockWrite(Device*, uint64_t, const void*, uint64_t);
 int GenericBlockIoctl(Device*, uint32_t, void*);
@@ -115,6 +140,9 @@ GenericRegistration RegisterGenericBinding(Device* device, const DeviceGptAlias*
 {
     if (!g_genericStorage || device->type != DeviceType::Block || TrustedVolatileBlock(device))
         return GenericRegistration::Bound;
+    // Partitions of a released removable disk keep their own ops.
+    if (alias ? GenericRemovableMatch(alias->parent) : GenericRemovableMatch(device))
+        return GenericRegistration::Bound;
     if (device->ops == reinterpret_cast<const DeviceOps*>(&GenericBlockOps))
         return GenericRegistration::GenericOps;
     GenericBinding binding{};
@@ -156,6 +184,9 @@ bool UnregisterGenericBinding(size_t index)
 {
     if (!g_genericStorage)
         return true;
+    for (auto& slot : g_genericRemovable)
+        if (slot == g_devices[index])
+            __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
     if (g_devices[index] == g_genericPinnedBootData || g_devices[index] == g_genericPinnedBootParent)
         return false;
     const auto& existing = g_genericBindings[index];
@@ -508,6 +539,66 @@ bool DeviceEnableGenericStorage()
 }
 
 bool DeviceGenericStorageEnabled() { return __atomic_load_n(&g_genericStorage, __ATOMIC_ACQUIRE); }
+
+bool DeviceGenericRemovable(const Device* device) { return GenericRemovableMatch(device); }
+
+bool DeviceGenericReleaseRemovable(Device* disk)
+{
+    if (!DeviceGenericStorageEnabled() || !disk || !disk->name || disk->type != DeviceType::Block ||
+        disk->name[0] != 'u' || disk->name[1] != 's' || disk->name[2] != 'b')
+        return false;
+    const char* reason = "not a registered generic whole disk";
+    bool released = false;
+    SpinLockAcquire(&g_deviceLock);
+    for (size_t i = 0; i < g_deviceCount; ++i) {
+        if (g_devices[i] != disk)
+            continue;
+        if (GenericRemovableMatch(disk)) { released = true; reason = nullptr; break; }
+        auto& binding = g_genericBindings[i];
+        if (!binding.driver || binding.partition.entry || binding.parent != disk)
+            break;
+        // The boot disk must be identified and pinned first, and is never released.
+        if (!g_genericPinnedBootParent || g_genericMode == GenericMode::Unresolved) {
+            reason = "boot disk not pinned yet";
+            break;
+        }
+        if (disk == g_genericPinnedBootParent || disk == g_genericPinnedBootData) {
+            reason = "the pinned boot disk";
+            break;
+        }
+        bool referenced = false;
+        for (size_t v = 0; v < g_genericNormal.PartitionCount() && !referenced; ++v)
+            referenced = g_genericNormal.Partition(v)->alias.parent == binding.cookie;
+        for (size_t v = 0; v < g_genericRecovery.PartitionCount() && !referenced; ++v)
+            referenced = g_genericRecovery.Partition(v)->alias.parent == binding.cookie;
+        for (size_t j = 0; j < g_deviceCount && !referenced; ++j)
+            referenced = g_genericBindings[j].driver && g_genericBindings[j].partition.entry &&
+                         g_genericBindings[j].parent == disk;
+        if (referenced) {
+            reason = "holds a checked generic volume or alias";
+            break;
+        }
+        Device** slot = nullptr;
+        for (auto& candidate : g_genericRemovable)
+            if (!candidate) { slot = &candidate; break; }
+        if (!slot) {
+            reason = "removable table full";
+            break;
+        }
+        disk->ops = reinterpret_cast<const DeviceOps*>(binding.driver);
+        binding = {};
+        __atomic_store_n(slot, disk, __ATOMIC_RELEASE);
+        released = true;
+        reason = nullptr;
+        break;
+    }
+    SpinLockRelease(&g_deviceLock);
+    if (reason)
+        SerialPrintf("device: %s stays under generic storage policy: %s\n", disk->name, reason);
+    else
+        SerialPrintf("device: %s released from generic storage as a removable disk\n", disk->name);
+    return released;
+}
 
 bool DeviceIsRegisteredGptAlias(Device* device)
 {
@@ -1177,7 +1268,7 @@ bool DeviceAdmitStorageMount(Device* device, bool& readOnly)
 {
     if (!DeviceGenericStorageEnabled())
         return true;
-    if (TrustedVolatileBlock(device))
+    if (GenericExempt(device))
         return true;
     SpinLockAcquire(&g_deviceLock);
     const auto* binding = BindingLocked(device);

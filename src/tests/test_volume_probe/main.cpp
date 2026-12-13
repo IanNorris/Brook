@@ -133,6 +133,91 @@ static void Signatures() {
     CHECK(!VolumeFatRootIsBrookBoot(dir.data(), 128)); // after end-of-directory
 }
 
+static void Put16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
+static void Put32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i)); }
+
+static void WritePolicy() {
+    // Multi-boot markers in a FAT root and in labels.
+    std::vector<uint8_t> dir(128, 0);
+    std::memcpy(dir.data(), "DATA       ", 11); dir[11] = 0x20;
+    CHECK(!VolumeFatRootIsMultiboot(dir.data(), 128));
+    std::memcpy(dir.data() + 32, "_ISO       ", 11); dir[32 + 11] = 0x10;  // E2B
+    CHECK(VolumeFatRootIsMultiboot(dir.data(), 128));
+    std::memcpy(dir.data() + 32, "VENTOY     ", 11);
+    CHECK(VolumeFatRootIsMultiboot(dir.data(), 128));
+    std::memcpy(dir.data() + 32, "GRLDR      ", 11); dir[32 + 11] = 0x20;
+    CHECK(VolumeFatRootIsMultiboot(dir.data(), 128));
+    dir[32] = 0xe5;
+    CHECK(!VolumeFatRootIsMultiboot(dir.data(), 128));
+    CHECK(VolumeLabelIsMultiboot("Ventoy") && VolumeLabelIsMultiboot("VTOYEFI") && VolumeLabelIsMultiboot("e2b"));
+    CHECK(!VolumeLabelIsMultiboot("Ventoy2") && !VolumeLabelIsMultiboot("") && !VolumeLabelIsMultiboot("STICK"));
+
+    // Microsoft GPT types: basic data (EBD0A0A2-...) in the second entry.
+    std::vector<uint8_t> header(512, 0), entries(4 * 128, 0);
+    std::memcpy(header.data(), "EFI PART", 8);
+    Put32(header.data() + 80, 4); Put32(header.data() + 84, 128);
+    const uint8_t linuxType[16] = {0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4};
+    const uint8_t basic[16] = {0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7};
+    std::memcpy(entries.data(), linuxType, 16);
+    CHECK(!VolumeGptHasMicrosoftType(header.data(), entries.data(), uint32_t(entries.size())));
+    std::memcpy(entries.data() + 128, basic, 16);
+    CHECK(VolumeGptHasMicrosoftType(header.data(), entries.data(), uint32_t(entries.size())));
+    CHECK(!VolumeGptHasMicrosoftType(header.data(), entries.data(), 128)); // outside the bytes read
+    Put32(header.data() + 80, 1);
+    CHECK(!VolumeGptHasMicrosoftType(header.data(), entries.data(), uint32_t(entries.size()))); // outside the count
+    header[0] = 'X';
+    CHECK(!VolumeGptHasMicrosoftType(header.data(), entries.data(), uint32_t(entries.size())));
+
+    // ext write blocks: state and ro_compat features.
+    std::vector<uint8_t> head(4096, 0);
+    uint8_t* sb = head.data() + 1024;
+    Put16(sb + 56, 0xef53); Put32(sb + 76, 1); Put32(sb + 96, 0x2); Put16(sb + 58, 1);
+    Put32(sb + 100, 0x3);
+    auto ext = VolumeProbe(head.data(), 4096);
+    CHECK(ext.fs == VolumeFs::Ext2 && !ext.unsupported && !ext.writeBlocked);
+    Put16(sb + 58, 0);
+    CHECK(VolumeProbe(head.data(), 4096).writeBlocked);              // not clean
+    Put16(sb + 58, 3);
+    CHECK(VolumeProbe(head.data(), 4096).writeBlocked);              // errors
+    Put16(sb + 58, 1); Put32(sb + 100, 0x3 | 0x400);
+    CHECK(VolumeProbe(head.data(), 4096).writeBlocked);              // metadata_csum
+
+    // Decisions.
+    VolumeWriteInput in{};
+    in.fs = VolumeFs::Fat32;
+    CHECK(VolumeDecideWrite(in).readWrite);                          // removable FAT default
+    in.optedOut = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in.allowlisted = true;                                           // opt-out wins
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in = {}; in.fs = VolumeFs::Fat16; in.multibootDisk = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in.allowlisted = true;
+    CHECK(VolumeDecideWrite(in).readWrite);                          // explicit allowlist
+    in.windowsDisk = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);                         // never on a Windows disk
+    in = {}; in.fs = VolumeFs::Ntfs;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in.allowlisted = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in = {}; in.fs = VolumeFs::ExFat; in.unsupported = "x"; in.allowlisted = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in = {}; in.fs = VolumeFs::Ext4; in.allowlisted = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in = {}; in.fs = VolumeFs::Ext2;
+    CHECK(VolumeDecideWrite(in).readWrite);
+    in.writeBlocked = "unclean"; in.allowlisted = true;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in = {}; in.fs = VolumeFs::Ext3;
+    CHECK(!VolumeDecideWrite(in).readWrite);
+    in.allowlisted = true;
+    CHECK(VolumeDecideWrite(in).readWrite);
+    const char list[] = "# all\n*\n";
+    CHECK(VolumeOptedOut(list, sizeof(list) - 1, "ABCD-1234"));
+    const char one[] = "ABCD-1234\n";
+    CHECK(VolumeOptedOut(one, sizeof(one) - 1, "abcd-1234") && !VolumeOptedOut(one, sizeof(one) - 1, "1111-2222"));
+}
+
 static int Images(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         FILE* f = std::fopen(argv[i], "rb");
@@ -164,6 +249,7 @@ int main(int argc, char** argv) {
     Allowlist();
     SealPlan();
     Signatures();
+    WritePolicy();
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     std::printf("test_volume_probe: ok\n");
     return 0;

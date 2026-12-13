@@ -30,6 +30,8 @@ struct Device;
 static constexpr uint32_t DEVICE_IOCTL_FLUSH = 0x42460001;
 // Stable for the lifetime of this registered device: 1 means all aliases reject
 // writes, 0 means writable, negative errno means the guarantee is unavailable.
+// Exception: a USB-system stick reports 0 only while a volume window is open
+// (DEVICE_IOCTL_USB_VOLUME_WINDOW_OPEN); bind filesystems after opening it.
 static constexpr uint32_t DEVICE_IOCTL_READ_ONLY = 0x42460002;
 // Boot-stick update gate only (boot_stick.cpp): on a read-only USB storage
 // device, admit writes and flushes inside one byte range of the whole device
@@ -87,6 +89,16 @@ static constexpr uint32_t DEVICE_IOCTL_USB_IDENTITY = 0x42460010;
 // but never opens the system window. Lets this one device open a boot-stick
 // update window, as a held system window would. No arg; permanent for the boot.
 static constexpr uint32_t DEVICE_IOCTL_USB_BOOT_IDENTIFIED = 0x42460011;
+// USB system boot only (volumes.cpp): a removable stick's read-write volume.
+// Opens (OPEN) or closes (CLOSE, exact bounds) one 512-byte-aligned extent of
+// the whole device; at most UsbWriteWindows::MaxVolumes at once, never
+// overlapping. Refused on a device that holds or ever held a boot, system,
+// update or BRKVOL window or was identified as the boot disk, and such windows
+// are refused while a volume window is open. Arg: DeviceWriteWindow*. While
+// one is open, READ_ONLY reports 0 for this device (writes outside the open
+// extents are still refused by the driver and by the block-layer seals).
+static constexpr uint32_t DEVICE_IOCTL_USB_VOLUME_WINDOW_OPEN = 0x42460012;
+static constexpr uint32_t DEVICE_IOCTL_USB_VOLUME_WINDOW_CLOSE = 0x42460013;
 enum class UsbSystemTransport : uint8_t { Unknown, Bot, Uas };
 struct UsbSystemTransportPolicy {
     uint32_t version = 1;

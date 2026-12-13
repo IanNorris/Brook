@@ -163,12 +163,22 @@ Device* GptRegisterCheckedPartition(Device* parent, const uint8_t guid[16],
     return &device;
 }
 
+Device* PartitionPoolParent(const Device* partition) {
+    const uint32_t used=__atomic_load_n(&s_partPoolNext,__ATOMIC_ACQUIRE);
+    for(uint32_t i=0;i<used && i<PART_POOL_SIZE;++i)
+        if(partition==&s_partDevices[i])return s_partPool[i].parent;
+    return nullptr;
+}
+
 Device* PartitionParentDevice(Device* partition) {
     if(!partition || !DeviceIsRegistered(partition))return nullptr;
     for(uint32_t i=0;i<s_partPoolNext;++i) {
         if(partition!=&s_partDevices[i])continue;
-        const bool registered = DeviceGenericStorageEnabled() ? DeviceIsRegisteredGptAlias(partition) :
-            partition->ops == reinterpret_cast<const DeviceOps*>(&s_partOps);
+        const bool ownOps = partition->ops == reinterpret_cast<const DeviceOps*>(&s_partOps);
+        // Generic storage: checked aliases, or partitions of a removable disk
+        // the volume manager released from the generic policy.
+        const bool registered = DeviceGenericStorageEnabled() ?
+            (DeviceIsRegisteredGptAlias(partition) || (ownOps && DeviceGenericRemovable(partition))) : ownOps;
         if(!registered || partition->priv!=&s_partPool[i])return nullptr;
         Device* parent=s_partPool[i].parent;
         return parent && DeviceIsRegistered(parent)?parent:nullptr;
@@ -382,7 +392,7 @@ int GptProbeBootPartition(Device* parentDev) {
 }
 
 uint32_t MbrProbeDevice(Device* parentDev) {
-    if(DeviceGenericStorageEnabled())return 0;
+    if(DeviceGenericStorageEnabled() && !DeviceGenericRemovable(parentDev))return 0;
     if(!parentDev || parentDev->type!=DeviceType::Block || !parentDev->ops || !parentDev->ops->read)return 0;
     const uint64_t blocks=DeviceBlockCount(parentDev);const uint32_t blockSize=DeviceBlockSize(parentDev);
     if(blockSize<512 || blocks>~uint64_t{0}/blockSize)return 0;

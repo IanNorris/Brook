@@ -119,13 +119,30 @@ int64_t sys_mount(uint64_t sourceAddr,uint64_t targetAddr,uint64_t fsAddr,
 int64_t sys_umount2(uint64_t targetAddr,uint64_t flags,uint64_t,
                     uint64_t,uint64_t,uint64_t)
 {
-    if(flags!=2)return -EINVAL;
+    constexpr uint64_t Detach=2;
     auto* process=ProcessCurrent();if(!process)return -EPERM;
     PathBuffer target;if (int error = CopyUserPath(targetAddr, target)) return error;
     AtLookup lookup;if(int error=lookup.Init(-100,target))return error;
     auto* owner=VfsMountNamespaceUserOwnerAcquire(lookup.fs.mountNamespace);
     bool authorized=ProcessCapable(process,owner,CapSysAdmin);UserNamespaceRelease(owner);
+    // Eject from Files: an automounted /media volume, named by its exact
+    // absolute path in the initial namespace, by root or the desktop user
+    // (umount2(path, 0) or MNT_DETACH; both unmount non-lazily, see volumes.h).
+    auto* initial=VfsMountNamespaceInitial();
+    const bool initialNamespace=lookup.fs.mountNamespace==initial;
+    VfsMountNamespaceRelease(initial);
+    if((flags==0 || flags==Detach) && initialNamespace) {
+        auto authority=ProcessUserAuthorityAcquire(process);
+        const bool desktopUser=!authorized && !authority.ns && !ProcessPidView(process) &&
+            authority.uid==DesktopUid;
+        UserNamespaceRelease(authority.ns);
+        if(authorized || desktopUser) {
+            const int result=VolumesUnmount(target,authorized);
+            if(result<=0)return result;
+        }
+    }
     if(!authorized)return -EPERM;
+    if(flags!=Detach)return -EINVAL;
     VfsPath path{};int error=VfsPathResolve(lookup.fs.root,lookup.fs.cwd,target,&path);
     if(!error)error=VfsMountNamespaceDetach(lookup.fs.mountNamespace,path);
     VfsPathRelease(path);return error;

@@ -63,6 +63,9 @@ int Ext2Chown(const char* path, uint32_t uid, uint32_t gid);
 // Mark an ext2 mount (by pdrv) as skipping permission checks.
 // Used for /nix — packages must remain world-accessible regardless of user.
 void Ext2SetSkipPermChecks(uint8_t pdrv, bool skip);
+// Mounts of this drive made after the call never update access times, so a
+// read never writes the device (removable automounts).
+void Ext2SetDriveNoAtime(uint8_t pdrv, bool noAtime);
 
 } // namespace brook
 
