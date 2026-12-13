@@ -1444,7 +1444,8 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
 // Reseal option C (13 Dec): before an authorized promotion, seal a TPM-only
 // slot for the staged loader. Advisory: any failure leaves the promotion to
 // proceed (the next boot then asks for the recovery key once and reseals).
-static int PresealStagedLoaderLocked(const uint8_t candidate[32]) {
+template<typename EspRunner>
+static int PresealStagedLoaderLocked(const uint8_t candidate[32], EspRunner withEsp) {
 #if defined(BROOK_TPM_SEAL)
     constexpr uint32_t capacity = 4u << 20;
     const uint64_t pages = capacity / 4096;
@@ -1453,7 +1454,7 @@ static int PresealStagedLoaderLocked(const uint8_t candidate[32]) {
     int result = -12;
     if (current && staged) {
         uint32_t currentBytes = 0, stagedBytes = 0;
-        result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        result = withEsp([&](uint8_t drive, Device* partition) {
             return FatFsReadRtxLoaders(drive, partition, candidate, current, currentBytes, staged, stagedBytes,
                                        capacity);
         });
@@ -1465,18 +1466,36 @@ static int PresealStagedLoaderLocked(const uint8_t candidate[32]) {
     return result;
 #else
     (void)candidate;
+    (void)withEsp;
     return 0;
 #endif
 }
 
 #if defined(BROOK_BRKVOL_QEMU_SCRIPT)
-// Disposable QEMU proof kernels: the promotion path after its signature
-// check (pre-seal, then the same FAT promotion), from /etc/brkvol-script.
+// Disposable QEMU proof kernels have no bridge, so the running-set check of
+// ArmLocked (bridge-measured INITRD) cannot pass: open the same private ESP
+// write window directly on the loader-reported boot partition.
+template<typename Operation>
+static int WithScriptEsp(Operation operation) {
+    if (g_armed || !g_stickPresent || !g_stick.volumeValid) return -16;
+    int code = 0;
+    Device* part = FindPartition(&code);
+    if (!part) return -19;
+    const uint8_t pdrv = BoundDrive(part);
+    if (pdrv == 0xff) return -24;
+    g_partition = part;
+    g_pdrv = pdrv;
+    return WithPrivateBootWriteWindow(operation, false);
+}
+
+// The promotion path after its signature check (pre-seal, then the same FAT
+// promotion), from /etc/brkvol-script.
 int BootStickQemuPresealPromote(const uint8_t candidate[32], bool promote, int& preseal) {
     KMutexLock(&g_lock);
-    preseal = PresealStagedLoaderLocked(candidate);
+    const auto withEsp = [](auto operation) { return WithScriptEsp(operation); };
+    preseal = PresealStagedLoaderLocked(candidate, withEsp);
     uint8_t previous[32]{};
-    const int result = !promote ? 0 : WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+    const int result = !promote ? 0 : WithScriptEsp([&](uint8_t drive, Device* partition) {
         return FatFsPromoteRtxLoader(drive, partition, candidate, previous);
     });
     KMutexUnlock(&g_lock);
@@ -1506,7 +1525,8 @@ static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64
     uint8_t zero = 0;
     for (uint8_t byte : request.previous_sha256) zero |= byte;
     if (zero) return -22;   // input names only the candidate
-    PresealStagedLoaderLocked(request.candidate_sha256);
+    PresealStagedLoaderLocked(request.candidate_sha256,
+                              [](auto operation) { return WithPrivateFeatureEsp(operation); });
     uint8_t previous[32]{};
     const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
         return FatFsPromoteRtxLoader(drive, partition, request.candidate_sha256, previous);

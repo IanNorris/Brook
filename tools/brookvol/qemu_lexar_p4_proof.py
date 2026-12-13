@@ -62,6 +62,13 @@ PROMPT = b"Encrypted volume: P for passphrase"
 RECOVERY_PROMPT = b"Recovery key:"
 DONE = b'BRKVOL_SCRIPT {"script":"done"}'
 STAGES = ("format", "recover", "tpm", "trim", "pcr", "resealed")
+# OVMF occasionally fails to enumerate the USB disk under host load; such a
+# boot never reached the loader, so a caller may retry it.
+NO_BOOT = b"No bootable option or device was found"
+
+
+class FirmwareNoBoot(RuntimeError):
+    pass
 
 
 def run(*args, **kwargs):
@@ -383,14 +390,19 @@ def boot(args, state, raw, stage_dir, recovery=None, expect_prompt=False):
             monitor = Qmp(qmp_path)
             log = lambda: serial.read_bytes() if serial.exists() else b""
             if recovery:
-                until(guest, deadline, lambda: PROMPT in log(), "credential prompt")
+                until(guest, deadline, lambda: PROMPT in log() or NO_BOOT in log(), "credential prompt")
+                if PROMPT not in log():
+                    raise FirmwareNoBoot("firmware found no bootable device")
                 events["prompted"] = True
                 monitor.key("r")
                 until(guest, deadline, lambda: RECOVERY_PROMPT in log(), "recovery key entry")
                 monitor.type_text(recovery)
-            until(guest, deadline, lambda: DONE in log() or b"KERNEL PANIC" in log(), "script completion")
+            until(guest, deadline, lambda: DONE in log() or b"KERNEL PANIC" in log() or NO_BOOT in log(),
+                  "script completion")
             if b"KERNEL PANIC" in log():
                 raise RuntimeError("kernel panic")
+            if NO_BOOT in log():
+                raise FirmwareNoBoot("firmware found no bootable device")
         finally:
             if monitor:
                 try:

@@ -7,6 +7,8 @@ proof rides in each set's BROOK.CFG (option B: no ENCBOOT.BIN, no compiled
 proof), and loaders are set-independent builds. Stages, one QEMU at a time:
 
   format    loader L1: format P4 (recovery key), write a file
+            (QEMU is powered off without a shutdown sync, so later boots
+            mount the ext2 read-only as not clean; the proof only reads)
   recover   L1: no TPM slot yet: prompt, recovery key, loader enrolls TPM-only
   kernel    (1) kernel-only update: new kernel/INITRD pair, same L1: TPM, no prompt
   preseal   L1 boots by TPM; L2 staged as EFI/BOOT/B<sha>.EFI; the kernel's
@@ -40,7 +42,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qemu_lexar_p4_proof as lexar  # noqa: E402
-from qemu_lexar_p4_proof import (MIB, PARTS, SECTOR, P4_OFFSET, PROMPT, DONE, Qmp, base_initrd,  # noqa: E402
+from qemu_lexar_p4_proof import (MIB, PARTS, SECTOR, P4_OFFSET, PROMPT, DONE, NO_BOOT, FirmwareNoBoot,  # noqa: E402
+                                 Qmp, base_initrd,
                                  boot, crc_appended, fat_write, make_signer, prepare_disk, run, sha_bytes,
                                  snapshot, stop, until)
 
@@ -121,7 +124,9 @@ def boot_prompt_only(args, state, raw, stage_dir):
             until(guest, deadline, qmp_path.exists, "QMP socket")
             monitor = Qmp(qmp_path)
             log = lambda: serial.read_bytes() if serial.exists() else b""
-            until(guest, deadline, lambda: PROMPT in log() or DONE in log(), "credential prompt")
+            until(guest, deadline, lambda: PROMPT in log() or DONE in log() or NO_BOOT in log(), "credential prompt")
+            if NO_BOOT in log() and PROMPT not in log():
+                raise FirmwareNoBoot("firmware found no bootable device")
         finally:
             if monitor:
                 try:
@@ -277,20 +282,20 @@ def main():
                         recovery=True, prompt=True),
         "kernel": dict(loader="L1", script=script(
             "tpm", "# kernel-only update: a new INITRD (and so a new pair) under the same loader",
-            "read /mnt/crypt/first.bin", "write /mnt/crypt/second.bin 4 2", "cryptvol", "unmount", "tpm"),
+            "read /mnt/crypt/first.bin", "cryptvol", "unmount", "tpm"),
             recovery=False, prompt=False),
         "preseal": dict(loader="L1", stage_loader="L2", script=script(
-            "tpm", "read /mnt/crypt/second.bin", "cryptvol",
+            "tpm", "read /mnt/crypt/first.bin", "cryptvol",
             f"preseal {hashes['L2']['sha256']} promote", "cryptvol", "unmount", "tpm"),
             recovery=False, prompt=False),
         "loader": dict(loader=None, script=script(
-            "tpm", "read /mnt/crypt/second.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
+            "tpm", "read /mnt/crypt/first.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
         "fallback": dict(loader=None, fallback=True, script=script(
-            "tpm", "read /mnt/crypt/second.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
+            "tpm", "read /mnt/crypt/first.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
         "tampered": dict(loader="tampered", script=script("tpm", "cryptvol", "unmount", "tpm"),
                          recovery=False, prompt=True, prompt_only=True),
         "restored": dict(loader="L2", script=script(
-            "tpm", "read /mnt/crypt/second.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
+            "tpm", "read /mnt/crypt/first.bin", "cryptvol", "unmount", "tpm"), recovery=False, prompt=False),
     }
     with open("/tmp/brook-qemu.lock", "a") as lock:
         for stage in args.stage or STAGES:
@@ -322,14 +327,23 @@ def main():
                 before = snapshot(raw)
                 if plan["recovery"] and not state.get("recovery"):
                     raise RuntimeError("no recovery key captured from the format stage")
-                if plan.get("prompt_only"):
-                    events = boot_prompt_only(args, state, raw, stage_dir)
-                    if not events["prompted"] or events["script_ran"]:
-                        raise RuntimeError(f"tampered loader: expected the recovery prompt, got {events}")
-                else:
-                    events = boot(args, state, raw, stage_dir,
-                                  recovery=state["recovery"] if plan["recovery"] else None,
-                                  expect_prompt=plan["prompt"])
+                for attempt in range(3):
+                    try:
+                        if plan.get("prompt_only"):
+                            events = boot_prompt_only(args, state, raw, stage_dir)
+                        else:
+                            events = boot(args, state, raw, stage_dir,
+                                          recovery=state["recovery"] if plan["recovery"] else None,
+                                          expect_prompt=plan["prompt"])
+                        break
+                    except FirmwareNoBoot:
+                        # Never reached the loader: nothing on disk or in the TPM changed.
+                        staged.setdefault("firmware_no_boot_retries", 0)
+                        staged["firmware_no_boot_retries"] += 1
+                        if attempt == 2:
+                            raise
+                if plan.get("prompt_only") and (not events["prompted"] or events["script_ran"]):
+                    raise RuntimeError(f"tampered loader: expected the recovery prompt, got {events}")
                 after = snapshot(raw)
                 result = {"staged": staged, "events": events, "cryptvol": cryptvol_lines(events),
                           "context": context(events),
