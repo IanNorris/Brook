@@ -1643,6 +1643,7 @@ target_compile_options(test_boot_volume_unlock PRIVATE "-iquote${BROOK_ROOT}/src
 # The TCG2 fixture answers PCR reads only: keep the pre-12 Dec "no TPM-only
 # slot means no TPM writes" path here; test_tpm2_seal covers enrollment.
 target_compile_definitions(test_boot_volume_unlock PRIVATE BROOK_BOOT_ENCRYPTION_NO_ENROLL=1
+    BROOK_BOOT_CONSOLE_NO_PORT_IO=1
     BROOK_BOOT_ENCRYPTION_VOLUME_V1="1100000000000000000000000000000022000000000000000000000000000000330000000000000000000000000000000200000000100000000000000010000000000000")
 target_link_libraries(test_boot_volume_unlock PRIVATE brook_crypt_host)
 # T2f: the same producer with first enrollment on (the RTX default); the
@@ -1662,7 +1663,7 @@ target_include_directories(test_boot_volume_unlock_enroll PRIVATE
     "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
     "${BROOK_ROOT}/src/bootloader/src")
 target_compile_options(test_boot_volume_unlock_enroll PRIVATE -Wall -Wextra -Werror -O2 "-iquote${BROOK_ROOT}/src/shared")
-target_compile_definitions(test_boot_volume_unlock_enroll PRIVATE
+target_compile_definitions(test_boot_volume_unlock_enroll PRIVATE BROOK_BOOT_CONSOLE_NO_PORT_IO=1
     BROOK_BOOT_ENCRYPTION_VOLUME_V1="1100000000000000000000000000000022000000000000000000000000000000330000000000000000000000000000000200000000100000000000000010000000000000")
 target_link_libraries(test_boot_volume_unlock_enroll PRIVATE brook_crypt_host Threads::Threads)
 add_test(NAME test_boot_volume_unlock_enroll COMMAND test_boot_volume_unlock_enroll)

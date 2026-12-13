@@ -4,19 +4,27 @@
 // and I/L->1; spaces and hyphens are layout and ignored; any other character
 // is rejected as it is typed.
 //
-// Two presentations of the same key material (brkvol_recovery_v2.h): v1
-// (56 characters, groups of 4, always starting with '0') and v2 (71
+// Three presentations of the same key material (brkvol_recovery_v2.h): v1
+// (56 characters, groups of 4, always starting with '0'), v2 (71
 // characters, groups of 5 led by a check character, plus a trailing check;
-// always starting with '4'). The first character picks the format.
+// always starting with '4') and v3 (70 characters, 14 groups of 5, each
+// checked on its own; always starting with '3'; what keys are issued in from
+// 13 Dec 2026). The first character picks the format.
 //
+// v3 live checks: when the last character of a group is typed, the group
+// (its check, its data and its position) must be consistent, or that
+// character is refused (Action::Rejected, `flash` = that group, `shake`
+// set). An edit inside a complete group that breaks it is refused the same
+// way. A typo is therefore caught at the end of its own group.
 // v2 live checks: a check character that does not match the group it covers
-// is refused as it is typed (Action::Rejected, `flash` = the covered group,
-// `shake` set), and so is a data edit that contradicts an existing check.
+// is refused as it is typed (`flash` = the covered group), and so is a data
+// edit that contradicts an existing check. A typo is caught at the first
+// character of the next group.
 // Enter is refused while any group is wrong or the key is short.
 //
 // Editing: v1 inserts at the cursor (Backspace/Delete remove and close up;
 // the leading '0' goes only when it is the last character left).
-// v2 overwrites at the cursor, since every character has a fixed place:
+// v2 and v3 overwrite at the cursor, since every character has a fixed place:
 // Backspace deletes at the end and otherwise moves left; Delete removes only
 // the last character. Lines are display-only: the key is shown on three lines
 // of about equal group counts and the cursor flows across them.
@@ -28,7 +36,8 @@ extern "C" {
 
 namespace brook::bootloader::recovery_key {
 
-inline constexpr unsigned V1Chars = BRKVOL_RV1_CHARS, V2Chars = BRKVOL_RV2_CHARS;
+inline constexpr unsigned V1Chars = BRKVOL_RV1_CHARS, V2Chars = BRKVOL_RV2_CHARS,
+                          V3Chars = BRKVOL_RV3_CHARS;
 inline constexpr unsigned Chars = V2Chars;                                  // buffer size
 inline constexpr unsigned DisplayChars = V2Chars + BRKVOL_RV_GROUPS;        // 85: v2 on one line
 inline constexpr unsigned Lines = BRKVOL_RV_LINES;
@@ -39,7 +48,7 @@ enum : uint16_t { ScanRight = 0x03, ScanLeft = 0x04, ScanHome = 0x05, ScanEnd = 
                   ScanDelete = 0x08, ScanEsc = 0x17 };
 
 enum class Action : uint8_t { None, Changed, Moved, Rejected, Ignored, Submit, Cancel };
-enum class Format : uint8_t { Unknown, V1, V2 };
+enum class Format : uint8_t { Unknown, V1, V2, V3 };
 
 // Typed character -> alphabet character, 0 for layout (space/hyphen), -1 to reject.
 inline int Normalize(uint16_t ch)
@@ -70,27 +79,34 @@ struct State {
     Format Kind() const
     {
         if (!length) return Format::Unknown;
+        if (text[0] == BRKVOL_RV3_LEAD0) return Format::V3;
         return text[0] == BRKVOL_RV2_LEAD0 ? Format::V2 : Format::V1;
     }
-    bool V2() const { return Kind() != Format::V1; }   // new keys are v2
-    unsigned Total() const { return V2() ? V2Chars : V1Chars; }
-    unsigned GroupOf(unsigned i) const { return brkvol_rv_group(V2(), i); }
+    bool V2() const { return Kind() == Format::V2; }
+    // Groups of 5 with checks (v2 or v3; an empty key is shown as v3, the
+    // format keys are issued in).
+    bool Checked() const { return Kind() != Format::V1; }
+    unsigned Total() const { return V2() ? V2Chars : Checked() ? V3Chars : V1Chars; }
+    unsigned GroupOf(unsigned i) const { return brkvol_rv_group(Checked(), i); }
     unsigned Groups() const { return V2() ? BRKVOL_RV_GROUPS + 1 : BRKVOL_RV_GROUPS; }
 
     // v2: does the check at position 5g match its group (true when either is
-    // not typed yet)?
+    // not typed yet)? v3: is group g consistent (true while it is not
+    // complete)?
     bool CheckOk(unsigned g) const
     {
         const unsigned at = BRKVOL_RV2_GROUP * g;
-        if (!V2() || at >= length) return true;
+        if (!Checked() || at >= length) return true;
+        if (!V2()) return at + BRKVOL_RV2_GROUP > length || brkvol_rv3_run(g, text + at) == 0;
         const unsigned want = brkvol_rv2_check(g, g ? text + at - 4 : text);
         return want < 32 && brkvol_rv_alphabet[want] == text[at];
     }
-    // Display group g is wrong: its data contradicts the next check, or (g 0)
-    // the format lead is wrong.
+    // Display group g is wrong. v3: the group itself fails. v2: its data
+    // contradicts the next check, or (g 0) the format lead is wrong.
     bool GroupBad(unsigned g) const
     {
-        if (!V2()) return false;
+        if (!Checked()) return false;
+        if (!V2()) return g < BRKVOL_RV_GROUPS && !CheckOk(g);
         if (g == 0 && !CheckOk(0)) return true;
         return g < BRKVOL_RV_GROUPS && !CheckOk(g + 1);
     }
@@ -111,7 +127,7 @@ struct State {
         case ScanEnd: cursor = length; return Action::Moved;
         case ScanDelete:
             if (cursor == length) return Action::Ignored;
-            if (V2() ? cursor + 1 != length : cursor == 0 && length > 1) return Action::Ignored;
+            if (Checked() ? cursor + 1 != length : cursor == 0 && length > 1) return Action::Ignored;
             Remove(cursor);
             return Action::Changed;
         case ScanEsc: return Action::Cancel;
@@ -120,8 +136,8 @@ struct State {
         if (ch == u'\r' || ch == u'\n') return Submit();
         if (ch == u'\b') {
             if (!cursor) return Action::Ignored;
-            if (V2() && cursor != length) { --cursor; return Action::Moved; }
-            if (!V2() && cursor == 1 && length > 1) return Action::Ignored;   // the format character stays
+            if (Checked() && cursor != length) { --cursor; return Action::Moved; }
+            if (!Checked() && cursor == 1 && length > 1) return Action::Ignored;   // the format character stays
             Remove(--cursor);
             return Action::Changed;
         }
@@ -129,7 +145,8 @@ struct State {
         const int c = Normalize(ch);
         if (c == 0) return Action::Ignored;
         if (c < 0) return Refuse(-1);
-        return V2() && (length || c == BRKVOL_RV2_LEAD0) ? PutV2(char(c)) : PutV1(char(c));
+        const bool checked = length ? Checked() : c == BRKVOL_RV2_LEAD0 || c == BRKVOL_RV3_LEAD0;
+        return checked ? PutChecked(char(c)) : PutV1(char(c));
     }
 
     // "XXXX-XXXX-..." on one line (NUL-terminated) and the cursor's column.
@@ -151,8 +168,7 @@ struct State {
     // the last character (the start of the next group when one is due).
     Cell Place(unsigned i) const
     {
-        const bool v2 = V2();
-        const unsigned per = v2 ? BRKVOL_RV2_GROUP : BRKVOL_RV1_GROUP;
+        const unsigned per = Checked() ? BRKVOL_RV2_GROUP : BRKVOL_RV1_GROUP;
         if (i >= Total()) {
             Cell last = Place(Total() - 1);
             ++last.column;
@@ -182,7 +198,7 @@ struct State {
     }
 
     // The fallback text echo on three console rows, each narrower than
-    // `columns` (80 fits): "Recovery key: <line 0>  [n/71]" and two indented
+    // `columns` (80 fits): "Recovery key: <line 0>  [n/70]" and two indented
     // rows. Rows are padded with spaces to clear the previous text. caretRow
     // and caretColumn locate the cursor. Returns false when the console is too
     // narrow (use TextLine).
@@ -264,7 +280,7 @@ struct State {
     }
 
 private:
-    // "  [n/71]" plus " group G?" while a group is wrong (1-based for people).
+    // "  [n/70]" plus " group G?" while a group is wrong (1-based for people).
     unsigned Count(char (&out)[24]) const
     {
         unsigned k = 0;
@@ -299,10 +315,10 @@ private:
     Action Submit()
     {
         if (!length) return Action::Ignored;
-        if (V2()) {
+        if (Checked()) {
             for (unsigned g = 0; g < Groups(); ++g)
                 if (GroupBad(g)) return Refuse(int(g));
-            if (length != V2Chars) return Refuse(int(GroupOf(length)));
+            if (length != Total()) return Refuse(int(GroupOf(length)));
         } else if (length != V1Chars) {
             return Refuse(int(GroupOf(length < V1Chars ? length : V1Chars - 1)));
         }
@@ -312,7 +328,7 @@ private:
 
     Action PutV1(char c)
     {
-        // The first character picks the format: '0' (v1) or the v2 lead.
+        // The first character picks the format: '0' (v1), the v2 or v3 lead.
         if (cursor == 0 && c != '0') return Refuse(0);
         if (length >= V1Chars) return Refuse(-1);
         for (unsigned i = length; i > cursor; --i) text[i] = text[i - 1];
@@ -322,24 +338,34 @@ private:
         return Action::Changed;
     }
 
-    Action PutV2(char c)
+    // v2 / v3: overwrite (or append) at the cursor.
+    Action PutChecked(char c)
     {
         const unsigned at = cursor;
-        if (at == 0 && c != BRKVOL_RV2_LEAD0) return Refuse(0);
-        if (at >= V2Chars) return Refuse(-1);
+        if (at == 0 && (length ? c != text[0] : c != BRKVOL_RV2_LEAD0 && c != BRKVOL_RV3_LEAD0))
+            return Refuse(0);   // the format character is fixed once typed
+        if (at >= Total()) return Refuse(-1);
         const char before = text[at];
         const bool append = at == length;
         text[at] = c;
         if (append) text[++length] = 0;
-        // A check character must match the group it covers; a data edit must
-        // not contradict a check already typed.
         const unsigned g = at / BRKVOL_RV2_GROUP;
-        const bool isCheck = brkvol_rv2_is_check(at);
-        const unsigned checked = isCheck ? g : g + 1;
-        if (!CheckOk(checked)) {
+        int bad = -1;
+        if (!V2()) {
+            // v3: a group is checked as a whole once complete, so the
+            // character that completes it, or an edit inside a complete
+            // group, must leave it consistent.
+            if (!CheckOk(g)) bad = int(g);
+        } else {
+            // v2: a check character must match the group it covers; a data
+            // edit must not contradict a check already typed.
+            const bool isCheck = brkvol_rv2_is_check(at);
+            if (!CheckOk(isCheck ? g : g + 1)) bad = isCheck ? (g ? int(g) - 1 : 0) : int(g);
+        }
+        if (bad >= 0) {
             if (append) text[--length] = 0;
             else text[at] = before;
-            return Refuse(isCheck ? (g ? int(g) - 1 : 0) : int(g));
+            return Refuse(bad);
         }
         ++cursor;
         flash = -1;

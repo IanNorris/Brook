@@ -1,5 +1,5 @@
 // Recovery-key editor: normalisation, rejection as typed, editing, display,
-// v2 live checks (detection keystroke for every single error) and the
+// v3 and v2 live checks (detection keystroke for every single error) and the
 // three-line layout.
 #include "../../bootloader/src/recovery_key_input.h"
 #include "../../shared/crypt/brkvol.h"
@@ -73,17 +73,22 @@ int main() {
     assert(s.Key(0, u'\r') == Action::Rejected);                       // short: Enter refused
     assert(s.Key(ScanEsc, 0) == Action::Cancel);
 
-    // Real keys typed with or without hyphens, any case, decode: v2 (new
-    // keys), v1 (older keys) and v1 re-presented as v2.
+    // Real keys typed with or without hyphens, any case, decode: v3 (new
+    // keys), v2 and v1 (older keys), and v1 re-presented as v2 and v3.
     uint8_t secret[32], decoded[32];
     for (unsigned i = 0; i < 32; ++i) secret[i] = uint8_t(i * 37 + 11);
-    char text[BRKVOL_RECOVERY_TEXT], v1[BRKVOL_RECOVERY_V1_TEXT], fromv1[BRKVOL_RECOVERY_TEXT];
+    char text[BRKVOL_RECOVERY_TEXT], v1[BRKVOL_RECOVERY_V1_TEXT], v2[BRKVOL_RECOVERY_TEXT];
+    char fromv1[BRKVOL_RECOVERY_TEXT];
     brkvol_recovery_encode(secret, text);
     brkvol_recovery_encode_v1(secret, v1);
-    assert(brkvol_recovery_present_v2(v1, std::strlen(v1), fromv1) == BRKVOL_OK && !std::strcmp(fromv1, text));
-    assert(std::strlen(text) == DisplayChars && text[0] == '4' && v1[0] == '0');
+    assert(brkvol_recovery_present_v2(v1, std::strlen(v1), v2) == BRKVOL_OK);
+    assert(brkvol_recovery_present_v3(v1, std::strlen(v1), fromv1) == BRKVOL_OK && !std::strcmp(fromv1, text));
+    assert(brkvol_recovery_present_v3(v2, std::strlen(v2), fromv1) == BRKVOL_OK && !std::strcmp(fromv1, text));
+    assert(std::strlen(text) == V3Chars + 13 && text[0] == '3' && v1[0] == '0');
+    assert(std::strlen(v2) == DisplayChars && v2[0] == '4');
     for (const char* p = text; *p; ++p) assert(*p == '-' || Normalize(uint16_t(*p)) == *p);   // encoder alphabet
-    for (const char* key : {static_cast<const char*>(text), static_cast<const char*>(v1)})
+    for (const char* key : {static_cast<const char*>(text), static_cast<const char*>(v2),
+                            static_cast<const char*>(v1)})
         for (int form = 0; form < 3; ++form) {
             State k;
             for (const char* p = key; *p; ++p) {
@@ -92,9 +97,10 @@ int main() {
                 if (form == 2 && c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
                 assert(k.Key(0, uint16_t(c)) == (c == '-' ? Action::Ignored : Action::Changed));
             }
-            const bool isV2 = key == text;
-            assert(k.Kind() == (isV2 ? Format::V2 : Format::V1) && k.length == k.Total());
-            assert(k.length == (isV2 ? V2Chars : V1Chars) && Shown(k) == key && !k.AnyBad());
+            const Format want = key == text ? Format::V3 : key == v2 ? Format::V2 : Format::V1;
+            const unsigned chars = key == text ? V3Chars : key == v2 ? V2Chars : V1Chars;
+            assert(k.Kind() == want && k.length == k.Total());
+            assert(k.length == chars && Shown(k) == key && !k.AnyBad());
             assert(k.Key(0, u'7') == Action::Rejected && k.length == k.Total());
             assert(k.Key(0, u'\r') == Action::Submit);
             assert(brkvol_recovery_decode(k.text, k.length, decoded) == BRKVOL_OK && !std::memcmp(decoded, secret, 32));
@@ -112,8 +118,9 @@ int main() {
     for (int n = 0; n < 48; ++n) {
         uint8_t key[32];
         for (auto& x : key) x = uint8_t(next());
-        char encoded[BRKVOL_RECOVERY_TEXT];
-        brkvol_recovery_encode(key, encoded);
+        char encoded[BRKVOL_RECOVERY_TEXT], encoded3[BRKVOL_RECOVERY_TEXT];
+        brkvol_recovery_encode(key, encoded3);
+        assert(brkvol_recovery_present_v2(encoded3, std::strlen(encoded3), encoded) == BRKVOL_OK);
         const std::string c = Compact(encoded);
         assert(FirstRefusal(c) == -1);
         const auto expectedFor = [](unsigned p) { return brkvol_rv2_is_check(p) ? int(p) : int(5 * (p / 5 + 1)); };
@@ -127,6 +134,8 @@ int main() {
                 if (p == 0 && t[0] == '0') {
                     // '0' starts a v1 key: 71 characters are refused at the 57th.
                     assert(at == int(V1Chars));
+                } else if (p == 0 && t[0] == '3') {
+                    assert(at != -1);   // reads as v3: refused somewhere
                 } else {
                     assert(at == expectedFor(p));
                     // The red group: the one holding the typo (a wrong check
@@ -186,12 +195,144 @@ int main() {
                 "(%u at the first keystroke), rest by the whole-key check\n",
                 subs, trans, dropsFirst, drops, swapsLive, swaps, swapsFirst);
 
+    // v3 live checks: every single error is refused at the end of its own
+    // group (the group's fifth character), and that group flashes. A dropped,
+    // repeated or swapped group is refused at the end of the group it lands
+    // in (only the position symbol differs).
+    unsigned subs3 = 0, trans3 = 0, drops3 = 0, repeats3 = 0, swaps3 = 0;
+    for (int n = 0; n < 48; ++n) {
+        uint8_t key[32];
+        for (auto& x : key) x = uint8_t(next());
+        char encoded[BRKVOL_RECOVERY_TEXT];
+        brkvol_recovery_encode(key, encoded);
+        const std::string c = Compact(encoded);
+        assert(c.size() == V3Chars && c[0] == '3' && FirstRefusal(c) == -1);
+        const auto end = [](unsigned g) { return int(5 * g + 4); };
+        for (unsigned p = 0; p < c.size(); ++p)
+            for (int j = 0; j < 32; ++j) {
+                if (alphabet[j] == c[p]) continue;
+                std::string t = c;
+                t[p] = alphabet[j];
+                int flash = -2;
+                const int at = FirstRefusal(t, &flash);
+                if (p == 0) {
+                    // Another first character is another format: '0' (v1)
+                    // refuses the 57th character, '4' (v2) somewhere, the
+                    // rest at once.
+                    if (t[0] == '0') assert(at == int(V1Chars));
+                    else if (t[0] == '4') assert(at != -1);
+                    else assert(at == 0 && flash == 0);
+                } else {
+                    assert(at == end(p / 5) && flash == int(p / 5));
+                }
+                ++subs3;
+            }
+        for (unsigned p = 0; p + 1 < c.size(); ++p) {
+            if (c[p] == c[p + 1]) continue;
+            std::string t = c;
+            std::swap(t[p], t[p + 1]);
+            int flash = -2;
+            const int at = FirstRefusal(t, &flash);
+            if (p == 0) {
+                if (t[0] == '0') assert(at == int(V1Chars));
+                else if (t[0] == '4') assert(at != -1);
+                else assert(at == 0);
+            } else {
+                // Inside a group, or across a boundary (the earlier group's
+                // last character changed): refused at that group's end.
+                assert(at == end(p / 5) && flash == int(p / 5));
+            }
+            ++trans3;
+        }
+        for (unsigned g = 0; g < BRKVOL_RV_GROUPS; ++g) {
+            // Dropped group g: the next group lands in g's place.
+            std::string t = c;
+            t.erase(5 * g, 5);
+            int flash = -2;
+            const int at = FirstRefusal(t, &flash);
+            if (g == 0) assert(at != -1);
+            else if (g + 1 < BRKVOL_RV_GROUPS) assert(at == end(g) && flash == int(g));
+            else assert(at == int(t.size()) && flash == int(g));   // last group missing: Enter refused
+            ++drops3;
+            // Repeated group g: the copy lands in g + 1's place.
+            if (g + 1 < BRKVOL_RV_GROUPS) {
+                std::string r = c;
+                r.insert(5 * (g + 1), c, 5 * g, 5);
+                assert(FirstRefusal(r, &flash) == end(g + 1) && flash == int(g + 1));
+                ++repeats3;
+            }
+        }
+        for (unsigned g = 1; g < BRKVOL_RV_GROUPS; ++g)
+            for (unsigned h = g + 1; h < BRKVOL_RV_GROUPS; ++h) {
+                std::string t = c;
+                for (unsigned k = 0; k < 5; ++k) std::swap(t[5 * g + k], t[5 * h + k]);
+                assert(FirstRefusal(t) == end(g));
+                ++swaps3;
+            }
+    }
+    std::printf("v3 entry: %u substitutions, %u transpositions, %u dropped, %u repeated and %u swapped "
+                "groups, all refused at the end of their group\n",
+                subs3, trans3, drops3, repeats3, swaps3);
+
+    // v3 editing: overwrite in place; inside a complete group an edit that
+    // breaks it is refused and flashes that group; inside an incomplete
+    // group edits are free and the group is checked when it is completed.
+    {
+        State k;
+        Type(k, text);
+        const std::string good = k.text;
+        assert(k.Kind() == Format::V3 && k.Total() == V3Chars && k.Groups() == 14);
+        k.cursor = 6;   // group 1, first data character
+        const char other = good[6] == 'A' ? 'B' : 'A';
+        assert(k.Key(0, uint16_t(other)) == Action::Rejected && k.flash == 1 && k.text == good && k.shake);
+        assert(k.Key(0, uint16_t(good[6])) == Action::Changed && k.cursor == 7 && k.flash == -1);
+        k.cursor = 5;   // group 1's check
+        const char wrong = good[5] == 'A' ? 'B' : 'A';
+        assert(k.Key(0, uint16_t(wrong)) == Action::Rejected && k.flash == 1 && k.text == good);
+        k.cursor = 1;   // group 0's check (after the format character)
+        assert(k.Key(0, uint16_t(good[1] == 'A' ? 'B' : 'A')) == Action::Rejected && k.flash == 0);
+        k.cursor = 0;   // the format character is fixed
+        assert(k.Key(0, u'4') == Action::Rejected && k.flash == 0 && k.text == good);
+        assert(k.Key(0, u'3') == Action::Changed && k.cursor == 1);
+        k.cursor = 10;
+        assert(k.Key(0, u'\b') == Action::Moved && k.cursor == 9);
+        assert(k.Key(ScanDelete, 0) == Action::Ignored);
+        assert(k.Key(ScanEnd, 0) == Action::Moved && k.Key(0, u'\b') == Action::Changed && k.length == V3Chars - 1);
+        assert(k.Key(0, u'\r') == Action::Rejected && k.flash == 13);   // last group incomplete
+        char line[State::LineMax + 1];
+        unsigned caret = 0;
+        k.TextLine(200, false, line, caret);
+        assert(std::string(line).find("[69/70] group 14?") != std::string::npos);
+        assert(k.Key(0, uint16_t(good[69])) == Action::Changed && k.Key(0, u'\r') == Action::Submit);
+
+        // An incomplete group: a wrong data character is accepted until the
+        // group's last character, which is refused; fixing it lets it in.
+        State m;
+        for (unsigned i = 0; i < 18; ++i) m.Key(0, uint16_t(good[i]));   // group 3: check + 2 data
+        const char bad = good[16] == 'A' ? 'B' : 'A';
+        m.cursor = 16;
+        assert(m.Key(0, uint16_t(bad)) == Action::Changed && !m.AnyBad());
+        assert(m.Key(ScanEnd, 0) == Action::Moved && m.Key(0, uint16_t(good[18])) == Action::Changed);
+        assert(m.Key(0, uint16_t(good[19])) == Action::Rejected && m.flash == 3 && m.length == 19);
+        m.cursor = 16;
+        assert(m.Key(0, uint16_t(good[16])) == Action::Changed);
+        assert(m.Key(ScanEnd, 0) == Action::Moved && m.Key(0, uint16_t(good[19])) == Action::Changed);
+        assert(m.length == 20 && !m.AnyBad());
+
+        // Only a format lead or v1's '0' may start a key.
+        State e;
+        assert(e.Key(0, u'7') == Action::Rejected && e.flash == 0 && e.length == 0);
+        assert(e.Key(0, u'3') == Action::Changed && e.Kind() == Format::V3 && e.Total() == V3Chars);
+        assert(e.Key(0, u'\b') == Action::Changed && e.length == 0 && e.Kind() == Format::Unknown);
+        assert(e.Total() == V3Chars);   // an empty key is shown as v3
+    }
+
     // v2 editing: overwrite in place; a data edit that contradicts an
     // existing check is refused and flashes its group; Backspace in the
     // middle moves left, at the end deletes; Delete only at the last.
     {
         State k;
-        Type(k, text);
+        Type(k, v2);
         const std::string good = k.text;
         assert(k.Key(ScanHome, 0) == Action::Moved);
         assert(k.Key(ScanRight, 0) == Action::Moved && k.cursor == 1);
@@ -236,20 +377,25 @@ int main() {
         assert(brkvol_rv_line(groups, groups) == 2);   // v2's trailing check: last line
     }
     {
-        // 14 groups: 5 + 5 + 4 on both formats; v2's trailing check ends line 3.
-        State k2, k1;
-        Type(k2, text);
+        // 14 groups: 5 + 5 + 4 on all formats; v2's trailing check ends line 3.
+        State k3, k2, k1;
+        Type(k3, text);
+        Type(k2, v2);
         Type(k1, v1);
         for (unsigned g = 0; g < 15; ++g) {
             const unsigned want = g < 5 ? 0 : g < 10 ? 1 : 2;
             assert(k2.Place(5 * g).line == want && k2.Place(5 * g).column == (g % 5) * 6);
             if (g < 14) assert(k1.Place(4 * g).line == want && k1.Place(4 * g).column == (g % 5) * 5);
+            if (g < 14) assert(k3.Place(5 * g).line == want && k3.Place(5 * g).column == (g % 5) * 6);
         }
         char row[LineChars + 1];
-        const std::string all = text;
+        const std::string all = v2, all3 = text;
         assert(k2.LineText(0, row) == 29 && all.substr(0, 29) == row);
         assert(k2.LineText(1, row) == 29 && all.substr(30, 29) == row);
         assert(k2.LineText(2, row) == 25 && all.substr(60) == row);
+        assert(k3.LineText(0, row) == 29 && all3.substr(0, 29) == row);
+        assert(k3.LineText(1, row) == 29 && all3.substr(30, 29) == row);
+        assert(k3.LineText(2, row) == 23 && all3.substr(60) == row);
         assert(k1.LineText(2, row) == 19 && std::string(v1).substr(50) == row);
         // Typing flows across lines; Backspace crosses back.
         State t;
@@ -262,7 +408,8 @@ int main() {
         assert(t.Key(ScanRight, 0) == Action::Moved && t.Place(t.cursor).line == 1);
         // Text rows fit 80 columns at every length, for both formats; the
         // caret sits on the line of the cursor.
-        for (const char* key : {static_cast<const char*>(text), static_cast<const char*>(v1)}) {
+        for (const char* key : {static_cast<const char*>(text), static_cast<const char*>(v2),
+                                static_cast<const char*>(v1)}) {
             const std::string chars = Compact(key);
             State r;
             char rows[Lines][State::LineMax + 1];
@@ -303,7 +450,8 @@ int main() {
         unsigned caret = 0;
         for (const unsigned columns : {20u, 40u, 80u, 100u, 128u, 200u})
             for (const bool large : {false, true})
-                for (const char* key : {static_cast<const char*>(text), static_cast<const char*>(v1)}) {
+                for (const char* key : {static_cast<const char*>(text), static_cast<const char*>(v2),
+                                        static_cast<const char*>(v1)}) {
                     State e;
                     const std::string chars = Compact(key);
                     for (unsigned typed = 0; typed <= chars.size(); ++typed) {

@@ -148,13 +148,19 @@ struct RecoveryEcho {
 };
 
 // PC speaker beep through PIT channel 2 (x86_64 only; no-op elsewhere). Port
-// I/O cannot hang; port 0x61 is restored as it was found.
+// I/O cannot hang; port 0x61 is restored as it was found. Host tests define
+// BROOK_BOOT_CONSOLE_NO_PORT_IO (a user process may not touch ports).
+#if defined(__x86_64__) && !defined(BROOK_BOOT_CONSOLE_NO_PORT_IO)
+#define BROOK_BOOT_CONSOLE_PORT_IO 1
+#else
+#define BROOK_BOOT_CONSOLE_PORT_IO 0
+#endif
 struct Beeper {
     uint8_t saved = 0;
     bool on = false;
     void Start()
     {
-#if defined(__x86_64__)
+#if BROOK_BOOT_CONSOLE_PORT_IO
         constexpr unsigned divisor = 1193182u / 880u;
         Out(0x43, 0xb6);
         Out(0x42, uint8_t(divisor & 0xff));
@@ -166,12 +172,12 @@ struct Beeper {
     }
     void Stop()
     {
-#if defined(__x86_64__)
+#if BROOK_BOOT_CONSOLE_PORT_IO
         if (on) Out(0x61, saved);   // exactly as found
         on = false;
 #endif
     }
-#if defined(__x86_64__)
+#if BROOK_BOOT_CONSOLE_PORT_IO
     static void Out(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
     static uint8_t In(uint16_t port)
     {

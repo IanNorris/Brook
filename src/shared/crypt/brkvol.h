@@ -88,7 +88,8 @@ extern "C" {
 
 #define BRKVOL_RECOVERY_CHARS 56u     /* key material (v1 characters) */
 #define BRKVOL_RECOVERY_V1_TEXT 70u   /* v1: 14 groups of 4 + 13 hyphens + NUL */
-#define BRKVOL_RECOVERY_TEXT 86u      /* v2: 14 groups of 5 + trailing check + 14 hyphens + NUL */
+#define BRKVOL_RECOVERY_TEXT 86u      /* v2 (largest): 14 groups of 5 + trailing check + 14 hyphens
+                                         + NUL; v3 uses 70 + 13 hyphens + NUL */
 #define BRKVOL_RECOVERY_LINE 32u      /* one of three display lines + NUL */
 
 /* Results. */
@@ -249,16 +250,18 @@ int brkvol_prev_vmk(const brkvol_header *h, const uint8_t vmk[32], uint8_t prev[
 void brkvol_rekey_finish(brkvol_header *h);
 
 /* ---- Recovery key (Crockford base32; see brkvol_recovery_v2.h) ----
- * The material is the v1 key (56 chars). New keys are written in the v2
- * presentation (71 chars: chained leading checks plus a trailing check);
- * decode accepts both, with or without hyphens, spaces or line breaks. */
-void brkvol_recovery_encode(const uint8_t secret[32], char out[BRKVOL_RECOVERY_TEXT]);       /* v2 */
+ * The material is the v1 key (56 chars). New keys are written in the v3
+ * presentation (70 chars: 14 groups of 5, each with its own check, starting
+ * '3'); decode accepts v1, v2 and v3, with or without hyphens, spaces or line
+ * breaks. */
+void brkvol_recovery_encode(const uint8_t secret[32], char out[BRKVOL_RECOVERY_TEXT]);       /* v3 */
 void brkvol_recovery_encode_v1(const uint8_t secret[32], char out[BRKVOL_RECOVERY_V1_TEXT]);
 int brkvol_recovery_decode(const char *text, size_t len, uint8_t secret[32]);
-/* Any valid key text (v1 or v2) -> its v2 form. BRKVOL_E_FORMAT or
+/* Any valid key text (v1, v2 or v3) -> its v2 / v3 form. BRKVOL_E_FORMAT or
  * BRKVOL_E_CHECKSUM when the input is not a valid key; out is then empty. */
 int brkvol_recovery_present_v2(const char *text, size_t len, char out[BRKVOL_RECOVERY_TEXT]);
-/* Line 0..2 of the three-line display of a key text (v1 or v2, any layout).
+int brkvol_recovery_present_v3(const char *text, size_t len, char out[BRKVOL_RECOVERY_TEXT]);
+/* Line 0..2 of the three-line display of a key text (v1, v2 or v3, any layout).
  * Returns the line length or BRKVOL_E_FORMAT. */
 int brkvol_recovery_line(const char *text, size_t len, unsigned line, char out[BRKVOL_RECOVERY_LINE]);
 

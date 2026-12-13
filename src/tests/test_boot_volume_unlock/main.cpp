@@ -85,28 +85,57 @@ struct Fixture {
     }
 
     void Type(char16_t ch) { keys.push_back(EFI_INPUT_KEY{0, static_cast<CHAR16>(ch)}); }
-    // The fixture's key as typed: v2 (new keys), v1 (older keys), or the v1
-    // key re-presented as v2 by the converter. A typo goes in a v1 key, which
-    // has no live checks, so it reaches the whole-key check (a v2 typo is
-    // refused as typed: test_recovery_key_input).
-    enum class Form { V2, V1, V2FromV1 };
-    void TypeRecovery(bool typo, Form form = Form::V2) {
-        char text[BRKVOL_RECOVERY_TEXT];
-        if (typo) form = Form::V1;
-        if (form == Form::V2) {
+    // The fixture's key as typed: v3 (new keys), v2 or v1 (older keys), or
+    // the v1 key re-presented as v2 / v3 by the converter. A typo goes in a v1
+    // key, which has no live checks, so it reaches the whole-key check (a v2
+    // or v3 typo is refused as typed: test_recovery_key_input, and
+    // TypeV3Corrected below).
+    enum class Form { V3, V2, V1, V2FromV1, V3FromV1 };
+    void KeyText(Form form, char (&text)[BRKVOL_RECOVERY_TEXT]) {
+        if (form == Form::V3) {
             brkvol_recovery_encode(Recovery, text);
+        } else if (form == Form::V2) {
+            char v3[BRKVOL_RECOVERY_TEXT];
+            brkvol_recovery_encode(Recovery, v3);
+            assert(brkvol_recovery_present_v2(v3, std::strlen(v3), text) == BRKVOL_OK);
+            std::memset(v3, 0, sizeof(v3));
         } else {
             char v1[BRKVOL_RECOVERY_V1_TEXT];
             brkvol_recovery_encode_v1(Recovery, v1);
             if (form == Form::V1) std::memcpy(text, v1, sizeof(v1));
-            else assert(brkvol_recovery_present_v2(v1, std::strlen(v1), text) == BRKVOL_OK);
+            else if (form == Form::V2FromV1) assert(brkvol_recovery_present_v2(v1, std::strlen(v1), text) == BRKVOL_OK);
+            else assert(brkvol_recovery_present_v3(v1, std::strlen(v1), text) == BRKVOL_OK);
             std::memset(v1, 0, sizeof(v1));
         }
+    }
+    void TypeRecovery(bool typo, Form form = Form::V3) {
+        char text[BRKVOL_RECOVERY_TEXT];
+        if (typo) form = Form::V1;
+        KeyText(form, text);
         if (typo) text[2] = text[2] == '0' ? '1' : '0';
         Type(u'R');
         for (const char* p = text; *p; ++p) Type(static_cast<char16_t>(*p));
         Type(u'\r');
         if (typo) Type(u' ');   // dismiss the 60 s failure pause
+    }
+    // A v3 key typed with a typo in data character `bad` (any data position
+    // of group g): the group's last character is refused, the person moves
+    // back, fixes the typo, goes to the end and finishes the key.
+    void TypeV3Corrected(unsigned bad) {
+        char text[BRKVOL_RECOVERY_TEXT];
+        KeyText(Form::V3, text);
+        std::string c;
+        for (const char* p = text; *p; ++p) if (*p != '-') c += *p;
+        std::memset(text, 0, sizeof(text));
+        const unsigned last = bad / 5 * 5 + 4;
+        Type(u'R');
+        for (unsigned i = 0; i <= last; ++i)
+            Type(static_cast<char16_t>(i == bad ? (c[i] == 'A' ? 'B' : 'A') : c[i]));   // [last] refused
+        for (unsigned i = bad; i < last; ++i) keys.push_back(EFI_INPUT_KEY{0x04, 0});   // Left
+        Type(static_cast<char16_t>(c[bad]));
+        keys.push_back(EFI_INPUT_KEY{0x06, 0});                                        // End
+        for (unsigned i = bad == last ? last + 1 : last; i < c.size(); ++i) Type(static_cast<char16_t>(c[i]));
+        Type(u'\r');
     }
     void Cancel() { keys.push_back(EFI_INPUT_KEY{Escape, 0}); }
 
@@ -334,9 +363,11 @@ int main()
         assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::AlreadyAttempted);
         assert(f.tpm.extended == 2);
     }
-    // The fixture key's v2 form (converted from v1) unlocks exactly like the
-    // v1 form and a freshly encoded v2 key: same status, VMK and reseal path.
-    for (const auto form : {Fixture::Form::V1, Fixture::Form::V2FromV1, Fixture::Form::V2}) {
+    // The fixture key's v2 and v3 forms (converted from v1) unlock exactly
+    // like the v1 form and freshly encoded v2 / v3 keys: same status, VMK and
+    // reseal path.
+    for (const auto form : {Fixture::Form::V1, Fixture::Form::V2FromV1, Fixture::Form::V2,
+                            Fixture::Form::V3FromV1, Fixture::Form::V3}) {
         Fixture f;
         f.TypeRecovery(false, form);
         BootUnlockedVolume volume;
@@ -346,6 +377,18 @@ int main()
         assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
         assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.timers == 1);
         assert(f.printed.find(u"checksum") == std::u16string::npos);
+    }
+    // v3: a typo in any data position is refused at the end of its own
+    // group, live in the prompt (no submit, no failure pause); fixed in place,
+    // the key unlocks.
+    for (const unsigned bad : {2u, 4u, 6u, 9u, 18u, 31u, 47u, 66u, 69u}) {
+        Fixture f;
+        f.TypeV3Corrected(bad);
+        BootUnlockedVolume volume;
+        const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
+        assert(result.status == BootVolumeStatus::Ready && result.humanAuthenticated && result.recoveryKey);
+        assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
+        assert(f.timers == 1 && f.printed.find(u"checksum") == std::u16string::npos);
     }
     {
         Fixture f;

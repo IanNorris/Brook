@@ -53,23 +53,33 @@ dd if=stale.hdr of=rolled.img bs=1024 seek=1024 conv=notrunc status=none
 BROOKVOL_PASSPHRASE=first-pass "$tool" decrypt rolled.img --offset $off --out out3
 if cmp -s -n 3000000 plain out3; then echo "stale header still decrypts after rekey"; exit 1; fi
 BROOKVOL_RECOVERY="$(tail -3 rekey.txt)" "$tool" check v.img --offset $off --recovery | grep -q "via slot 1"
-# v2 presentation: the format output is v2 on three lines (5 + 5 + 4 groups).
+# v3 presentation: the format output is v3 on three lines (5 + 5 + 4 groups),
+# starting with '3'.
 key=$(tail -3 rekey.txt)
 test "$(echo "$key" | wc -l)" = 3
 test "$(echo "$key" | head -1 | tr -cd '0-9A-Z' | wc -c)" = 25
-test "$(echo "$key" | tail -1 | tr -cd '0-9A-Z' | wc -c)" = 21
-# Strip the check characters (every fifth, from the first): the v1 material.
+test "$(echo "$key" | tail -1 | tr -cd '0-9A-Z' | wc -c)" = 20
 compact=$(echo "$key" | tr -cd '0-9A-Z')
-v1=$(echo "$compact" | sed -E 's/(.)(....)/\2/g; s/.$//' | sed -E 's/(....)/\1-/g; s/-$//')
-test "${v1:0:1}" = 0 && test "$(echo "$v1" | tr -cd '0-9A-Z' | wc -c)" = 56
+test "${compact:0:1}" = 3
+# Strip the format character and the checks (group 0: its second character;
+# other groups: the first), restore the implied leading '0': the v1 material.
+v1="0${compact:2:3}$(echo "${compact:5}" | sed -E 's/.(....)/\1/g')"
+v1=$(echo "$v1" | sed -E 's/(....)/\1-/g; s/-$//')
+test "$(echo "$v1" | tr -cd '0-9A-Z' | wc -c)" = 56
 BROOKVOL_RECOVERY="$v1" "$tool" check v.img --offset $off --recovery | grep -q "via slot 1"
-# The converter: stdout only, from a pipe or the environment, no files.
+# The converters: stdout only, from a pipe or the environment, no files.
 mkdir conv && cd conv
-test "$(echo "$v1" | "$tool" recovery-v2)" = "$key"
-test "$(BROOKVOL_RECOVERY="$v1" "$tool" recovery-v2 < /dev/null)" = "$key"
-test "$(echo "$key" | "$tool" recovery-v2)" = "$key"
+test "$(echo "$v1" | "$tool" recovery-v3)" = "$key"
+test "$(BROOKVOL_RECOVERY="$v1" "$tool" recovery-v3 < /dev/null)" = "$key"
+test "$(echo "$key" | "$tool" recovery-v3)" = "$key"
+v2=$(echo "$v1" | "$tool" recovery-v2)
+test "$(echo "$v2" | head -c 1)" = 4
+test "$(echo "$v2" | tr -cd '0-9A-Z' | wc -c)" = 71
+test "$(echo "$key" | "$tool" recovery-v2)" = "$v2"
+test "$(echo "$v2" | "$tool" recovery-v3)" = "$key"
+test "$(echo "$v2" | "$tool" recovery-v2)" = "$v2"
 test -z "$(ls -A)"
-if echo "${v1/0/1}" | "$tool" recovery-v2 > out.txt 2>/dev/null; then exit 1; fi
+if echo "${v1/0/1}" | "$tool" recovery-v3 > out.txt 2>/dev/null; then exit 1; fi
 test ! -s out.txt && rm out.txt
 cd ..
 echo "test_brkvolctl: PASS"

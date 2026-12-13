@@ -443,7 +443,7 @@ def boot(args, state, raw, stage_dir, recovery=None, expect_prompt=False):
     if state.get("recovery"):
         scrubbed = text.replace(state["recovery"], "<recovery key withheld>")
         # The kernel also prints the key on three display lines (5 + 5 + 4
-        # groups, v2's trailing check on the last); scrub each line.
+        # groups; v2's trailing check on the last, v3 has none); scrub each line.
         groups = state["recovery"].split("-")
         for part in (groups[0:5], groups[5:10], groups[10:]):
             if part:

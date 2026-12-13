@@ -1,40 +1,49 @@
 #pragma once
 /*
- * BRKVOL recovery key, v2 presentation (Ian's design, 12 Dec). Freestanding,
- * header-only, C and C++; shared by brkvol.c, the loader's key entry and the
- * host tools.
+ * BRKVOL recovery key presentations v2 (12 Dec) and v3 (13 Dec, Ian's
+ * decision). Freestanding, header-only, C and C++; shared by brkvol.c, the
+ * loader's key entry and the host tools.
  *
  * The key MATERIAL is unchanged from v1: 56 Crockford base32 characters
- * (version byte 1, 32-byte secret, 2-byte whole-key check). v2 is only a way of
- * writing it, so every existing v1 key has exactly one v2 form and the header
- * needs no change:
+ * (version byte 1, 32-byte secret, 2-byte whole-key check). v2 and v3 are only
+ * ways of writing it, so every existing key has exactly one form in each and
+ * the header needs no change:
  *
  *   v1:  DDDD-DDDD-...-DDDD                 14 groups of 4 (56 chars)
  *   v2:  CDDDD-CDDDD-...-CDDDD-T            14 groups of lead check + 4 data,
  *                                           then one trailing check (71 chars)
+ *   v3:  3CDDD-CDDDD-...-CDDDD              14 groups of 5 (70 chars), issued
+ *                                           from 13 Dec 2026
  *
- * Check characters. Position 5g (g = 0..14) holds the check of group g: the
- * lead of data group g, or for g = 14 the trailing check. It covers the symbol
- * g (the group's position) followed by the 4 data symbols of the PREVIOUS group
- * (group 0: the format tag BRKVOL_RV2_TAG instead). So a typo in group N is
- * caught when the first character of group N+1 is typed, and the trailing
- * check covers the last group.
- *
- * The check is Damm's algorithm over GF(32) (x^5 + x^2 + 1): interim
+ * The check step is Damm's algorithm over GF(32) (x^5 + x^2 + 1): interim
  * i <- a*(i XOR d) with a = x. Because a is neither 0 nor 1 this operation is
  * a totally anti-symmetric quasigroup with a zero diagonal, so a check detects
- * EVERY single substitution and EVERY adjacent transposition in its sequence,
- * including a transposition with the check character itself (the last data
- * character of group N swapped with the lead of group N+1). The position
- * symbol makes a dropped or repeated group fail: a check computed for
- * position g+1 differs from one for position g over the same data (single
- * substitution of the position symbol). Swapped groups fail each lead with
- * probability 31/32; the v1 whole-key check backs that up.
+ * EVERY single substitution and EVERY adjacent transposition in its sequence.
  *
- * Format identification: v1 material always starts with '0' (the version
- * byte is 0x01, whose top five bits are zero); the v2 group-0 lead is the
- * constant BRKVOL_RV2_LEAD0 ('4'). The first character therefore identifies
- * the format, and the length confirms it (56 or 71 characters).
+ * v3 (current). Group g (g = 0..13) is valid when the Damm run over the
+ * position symbol g followed by the group's 5 characters ends at 0. The check
+ * character is the group's lead (character 0) for g >= 1; it covers the
+ * group's OWN 4 data characters, so a typo is caught when the group's last
+ * character is typed, never later. The v1 material always starts with '0'
+ * (the top bits of the version byte), so v3 does not write that character:
+ * group 0 is the format character BRKVOL_RV3_LEAD0 ('3'), then its check,
+ * then material characters 1..3. Groups 1..13 carry material 4g..4g+3. Every
+ * single substitution and adjacent transposition within a group (the check
+ * included) fails that group; because the position symbol is part of the
+ * run, a dropped, repeated or shifted group always fails at the end of the
+ * group where it lands (one substitution: the position). Swapped groups
+ * therefore fail too; the v1 whole-key check backs everything up.
+ *
+ * v2 (accepted on input). Position 5g (g = 0..14) holds the check of group
+ * g: the lead of data group g, or for g = 14 the trailing check. It covers g
+ * followed by the 4 data symbols of the PREVIOUS group (group 0: the format
+ * tag BRKVOL_RV2_TAG instead), so a typo in group N is caught only when the
+ * first character of group N+1 is typed.
+ *
+ * Format identification: v1 material always starts with '0'; the v2 group-0
+ * lead is the constant BRKVOL_RV2_LEAD0 ('4'); v3 starts with
+ * BRKVOL_RV3_LEAD0 ('3'). The first character therefore identifies the
+ * format, and the length confirms it (56, 71 or 70 characters).
  *
  * Display: groups are shown on three lines of about equal group counts
  * (14 groups: 5 + 5 + 4; v2's trailing check sits at the end of line 3).
@@ -49,6 +58,8 @@
 #define BRKVOL_RV_GROUPS 14u          /* data groups in both formats */
 #define BRKVOL_RV2_TAG 2u
 #define BRKVOL_RV2_LEAD0 '4'
+#define BRKVOL_RV3_CHARS 70u
+#define BRKVOL_RV3_LEAD0 '3'
 #define BRKVOL_RV_LINES 3u
 
 static const char brkvol_rv_alphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -97,8 +108,44 @@ static inline unsigned brkvol_rv2_check(unsigned g, const char *prev)
 
 static inline int brkvol_rv2_is_check(unsigned position) { return position % BRKVOL_RV2_GROUP == 0; }
 
-/* Display group of character index i: v1 groups of 4; v2 groups of 5 with the
- * trailing check as group 14. */
+/* v3: Damm run over the position symbol g and the 5 characters of group g.
+ * 0 when the group is consistent; 32 for a character outside the alphabet. */
+static inline unsigned brkvol_rv3_run(unsigned g, const char *group)
+{
+    unsigned i = brkvol_rv2_step(0, g);
+    for (unsigned k = 0; k < BRKVOL_RV2_GROUP; ++k) {
+        const int v = brkvol_rv_value(group[k]);
+        if (v < 0) return 32u;
+        i = brkvol_rv2_step(i, (unsigned)v);
+    }
+    return i;
+}
+
+/* v3: index of the check character within group g (group 0: after the
+ * format character). */
+static inline unsigned brkvol_rv3_check_slot(unsigned g) { return g ? 0u : 1u; }
+static inline int brkvol_rv3_is_check(unsigned position)
+{
+    return position % BRKVOL_RV2_GROUP == brkvol_rv3_check_slot(position / BRKVOL_RV2_GROUP);
+}
+
+/* v3: the check symbol that makes group g valid; the check slot of `group`
+ * is ignored. Each Damm step is a bijection in its symbol, so exactly one
+ * symbol fits. 32 when another character is outside the alphabet. */
+static inline unsigned brkvol_rv3_check(unsigned g, const char *group)
+{
+    char trial[BRKVOL_RV2_GROUP];
+    const unsigned slot = brkvol_rv3_check_slot(g);
+    for (unsigned k = 0; k < BRKVOL_RV2_GROUP; ++k) trial[k] = group[k];
+    for (unsigned c = 0; c < 32; ++c) {
+        trial[slot] = brkvol_rv_alphabet[c];
+        if (brkvol_rv3_run(g, trial) == 0) return c;
+    }
+    return 32u;
+}
+
+/* Display group of character index i: v1 groups of 4; v2 and v3 (`v2` set)
+ * groups of 5, v2's trailing check as group 14. */
 static inline unsigned brkvol_rv_group(int v2, unsigned i)
 {
     return v2 ? i / BRKVOL_RV2_GROUP : i / BRKVOL_RV1_GROUP;

@@ -799,7 +799,8 @@ void TestRecoveryReseal() {
     brkvol_recovery_encode(HumanKey, recovery);
     brkvol_recovery_encode(OtherHumanKey, wrong);
     std::memcpy(typo, recovery, sizeof typo);
-    typo[sizeof typo - 2] = typo[sizeof typo - 2] == '0' ? '1' : '0';
+    const size_t last = std::strlen(typo) - 1;   // the last character, any presentation
+    typo[last] = typo[last] == '0' ? '1' : '0';
     Volume started;
     auto unlock = [&](const Copy& a, const Copy& b, const char* credential) {
         return UnlockWithCredential(a.data(), b.data(), *started.h, RecoveryCredential::RecoveryKey,

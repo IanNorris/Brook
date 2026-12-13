@@ -217,29 +217,47 @@ repair must keep /mnt/crypt unmounted.
 = 35 bytes = 56 Crockford base32 characters (the key material). Input ignores
 case, hyphens, spaces and line breaks; O reads as 0, I and L as 1.
 
-Two presentations of the same material; the header does not record which, and
-any key can be shown in either (`brkvolctl recovery-v2` converts):
+Three presentations of the same material; the header does not record which,
+and any key can be shown in any of them (`brkvolctl recovery-v3` and
+`brkvolctl recovery-v2` convert, reading the key from stdin or
+`BROOKVOL_RECOVERY`, never argv):
 
 - **v1** (keys made before 13 Dec 2026): the 56 characters as 14 groups of 4.
   Always starts with `0` (the top bits of 0x01).
-- **v2** (written by `brkvol format` and `brkvolctl` since then): 71
-  characters, 14 groups of 5 plus one trailing check character. Character 0 of
-  group g (g = 0..13) and the trailing check (g = 14) are check characters:
-  Damm over GF(32) (x^5 + x^2 + 1; interim i ← x·(i XOR d)) of the symbols
-  g, then the 4 data characters of group g−1. Group 0 uses the tag symbol 2
-  in place of data, so its lead is always `4`.
+- **v2** (written 12–13 Dec 2026; still accepted): 71 characters, 14 groups of
+  5 plus one trailing check character. Character 0 of group g (g = 0..13) and
+  the trailing check (g = 14) are check characters: Damm over GF(32)
+  (x^5 + x^2 + 1; interim i ← x·(i XOR d)) of the symbols g, then the 4 data
+  characters of group g−1. Group 0 uses the tag symbol 2 in place of data, so
+  its lead is always `4`. A typo is caught only at the next group's first
+  character.
+- **v3** (written by `brkvol format` and `brkvolctl` from 13 Dec 2026): 70
+  characters, 14 groups of 5, no trailing check. Group g (g = 0..13) is valid
+  when the Damm run (same step) over the symbol g followed by the group's 5
+  characters ends at 0; each group carries one check character chosen to make
+  that so. Groups 1..13 are a leading check plus material characters
+  4g..4g+3. The material's first character is always `0`, so v3 does not
+  write it: group 0 is the format character `3`, its check, then material
+  characters 1..3.
 
-The first character tells the formats apart (`0` v1, `4` v2) and the length
-confirms it. A v2 decoder verifies every check character (any mismatch is a
-checksum error), drops them, and decodes the 56 material characters as v1,
-including the whole-key check. Each Damm check catches every single
-substitution and every adjacent transposition in its group, including one with
-the check character, so the loader refuses a typo when the next group's first
-character is typed. A dropped or repeated group fails the next check with
-probability 31/32 and always fails the one after (only the position symbol
-differs). Swapped groups fail a check with probability 31/32 each, and
-otherwise the whole-key check. Keys are displayed on three lines of about
-equal group counts (5 + 5 + 4 groups; v2's trailing check ends the last).
+The first character tells the formats apart (`0` v1, `4` v2, `3` v3) and the
+length confirms it (56, 71, 70). A v2 or v3 decoder verifies every check (any
+mismatch is a checksum error), drops the check characters (v3: and the format
+character, restoring the leading `0`), and decodes the 56 material characters
+as v1, including the whole-key check.
+
+Each Damm run catches every single substitution and every adjacent
+transposition in its sequence. In v3 the sequence is the group's own position
+and characters, so the loader refuses a typo when the group's last character
+is typed (the group flashes red), never later; a transposition across a group
+boundary changes the earlier group's last character and is refused there. A
+dropped, repeated or moved group lands at another position, which differs
+only in the position symbol, so it is always refused at the end of the group
+where it lands. (v2: refused at the next group's first character; a dropped
+group fails the next check with probability 31/32 and always the one after.)
+An edit inside a complete group that breaks it is refused. Keys are displayed
+on three lines of about equal group counts (5 + 5 + 4 groups; v2's trailing
+check ends the last).
 
 ## 7. Rekey (VMK rotation)
 

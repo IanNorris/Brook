@@ -573,8 +573,10 @@ void TestRecoveryV2() {
     char v2[BRKVOL_RECOVERY_TEXT], again[BRKVOL_RECOVERY_TEXT];
     CHECK(brkvol_recovery_present_v2(v1.data(), v1.size(), v2) == BRKVOL_OK);
     CHECK(std::strlen(v2) == BRKVOL_RECOVERY_TEXT - 1 && v2[0] == BRKVOL_RV2_LEAD0);
-    brkvol_recovery_encode(a, again);
-    CHECK(std::string(v2) == again);                                    // deterministic, same as a fresh encode
+    char fresh[BRKVOL_RECOVERY_TEXT];
+    brkvol_recovery_encode(a, fresh);                                   // v3
+    CHECK(brkvol_recovery_present_v2(fresh, std::strlen(fresh), again) == BRKVOL_OK);
+    CHECK(std::string(v2) == again);                                    // deterministic, same from v3
     CHECK(brkvol_recovery_present_v2(v2, std::strlen(v2), again) == BRKVOL_OK && std::string(v2) == again);
     CHECK(brkvol_recovery_decode(v2, std::strlen(v2), b) == BRKVOL_OK && std::memcmp(a, b, 32) == 0);
     // Stripping the checks gives back the v1 material exactly.
@@ -611,7 +613,9 @@ void TestRecoveryV2() {
         uint8_t secret[32];
         for (auto& x : secret) x = uint8_t(next());
         char text[BRKVOL_RECOVERY_TEXT], v1text[BRKVOL_RECOVERY_V1_TEXT], fromv1[BRKVOL_RECOVERY_TEXT];
-        brkvol_recovery_encode(secret, text);
+        char v3text[BRKVOL_RECOVERY_TEXT];
+        brkvol_recovery_encode(secret, v3text);
+        CHECK(brkvol_recovery_present_v2(v3text, std::strlen(v3text), text) == BRKVOL_OK);
         brkvol_recovery_encode_v1(secret, v1text);
         CHECK(v1text[0] == '0');
         CHECK(brkvol_recovery_present_v2(v1text, std::strlen(v1text), fromv1) == BRKVOL_OK &&
@@ -679,6 +683,118 @@ void TestRecoveryV2() {
                 substitutions, transpositions, drops, swaps);
 }
 
+// v3 presentation (brkvol_recovery_v2.h): '3', then 14 groups of 5 that each
+// check themselves (position + own data); the material's leading '0' is
+// implied by the format character.
+void TestRecoveryV3() {
+    const std::string v1 = "055X-VY8G-5DA7-7KFE-YVRE-2PS1-JG2D-Q526-BT7K-488N-BH22-B018-8YMQ-SYTG";
+    uint8_t a[32], b[32];
+    CHECK(brkvol_recovery_decode(v1.data(), v1.size(), a) == BRKVOL_OK);
+    char v3[BRKVOL_RECOVERY_TEXT], v2[BRKVOL_RECOVERY_TEXT], again[BRKVOL_RECOVERY_TEXT];
+    CHECK(brkvol_recovery_present_v3(v1.data(), v1.size(), v3) == BRKVOL_OK);
+    CHECK(std::strlen(v3) == BRKVOL_RV3_CHARS + 13 && v3[0] == BRKVOL_RV3_LEAD0);
+    brkvol_recovery_encode(a, again);
+    CHECK(std::string(v3) == again);                                    // a fresh encode is v3
+    CHECK(brkvol_recovery_present_v3(v3, std::strlen(v3), again) == BRKVOL_OK && std::string(v3) == again);
+    CHECK(brkvol_recovery_present_v2(v3, std::strlen(v3), v2) == BRKVOL_OK);
+    CHECK(brkvol_recovery_present_v3(v2, std::strlen(v2), again) == BRKVOL_OK && std::string(v3) == again);
+    CHECK(brkvol_recovery_decode(v3, std::strlen(v3), b) == BRKVOL_OK && std::memcmp(a, b, 32) == 0);
+    // Stripping the format character and the checks gives back the v1
+    // material without its leading '0'.
+    std::string stripped;
+    unsigned at = 0;
+    for (const char* p = v3; *p; ++p) {
+        if (*p == '-') continue;
+        const unsigned i = at++;
+        if (i && !brkvol_rv3_is_check(i)) stripped += *p;
+    }
+    std::string plain = v1;
+    plain.erase(std::remove(plain.begin(), plain.end(), '-'), plain.end());
+    CHECK("0" + stripped == plain);
+    for (unsigned g = 1; g < BRKVOL_RV_GROUPS; ++g) CHECK(v3[6 * g - 1] == '-');
+    // Each group's check is its own: every group's Damm run is 0.
+    std::string compact;
+    for (const char* p = v3; *p; ++p) if (*p != '-') compact += *p;
+    for (unsigned g = 0; g < BRKVOL_RV_GROUPS; ++g) CHECK(brkvol_rv3_run(g, compact.data() + 5 * g) == 0);
+    std::string loose;
+    for (const char* p = v3; *p; ++p) {
+        char c = *p;
+        if (c == '-') { loose += (p - v3) % 30 == 29 ? '\n' : ' '; continue; }
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        if (c == '0') c = 'o';
+        if (c == '1') c = 'l';
+        loose += c;
+    }
+    CHECK(brkvol_recovery_decode(loose.data(), loose.size(), b) == BRKVOL_OK && std::memcmp(a, b, 32) == 0);
+
+    static const char alphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    uint64_t seed = 0x7f4a7c159e3779b9ull;
+    const auto next = [&]() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    unsigned substitutions = 0, transpositions = 0, drops = 0, swaps = 0;
+    for (int key = 0; key < 64; ++key) {
+        uint8_t secret[32];
+        for (auto& x : secret) x = uint8_t(next());
+        char text[BRKVOL_RECOVERY_TEXT], v1text[BRKVOL_RECOVERY_V1_TEXT], conv[BRKVOL_RECOVERY_TEXT];
+        brkvol_recovery_encode(secret, text);
+        brkvol_recovery_encode_v1(secret, v1text);
+        // Round trips: v1 -> v3, v2 -> v3.
+        CHECK(brkvol_recovery_present_v3(v1text, std::strlen(v1text), conv) == BRKVOL_OK && std::string(conv) == text);
+        char v2text[BRKVOL_RECOVERY_TEXT];
+        CHECK(brkvol_recovery_present_v2(v1text, std::strlen(v1text), v2text) == BRKVOL_OK);
+        CHECK(brkvol_recovery_present_v3(v2text, std::strlen(v2text), conv) == BRKVOL_OK && std::string(conv) == text);
+        std::string c;
+        for (const char* p = text; *p; ++p) if (*p != '-') c += *p;
+        CHECK(c.size() == BRKVOL_RV3_CHARS && c[0] == '3');
+        for (unsigned i = 0; i < c.size(); ++i)
+            for (int j = 0; j < 32; ++j) {
+                if (alphabet[j] == c[i]) continue;
+                std::string t = c;
+                t[i] = alphabet[j];
+                // The format character changed: not v3 (wrong length for v1/v2).
+                CHECK(brkvol_recovery_decode(t.data(), t.size(), b) == (i ? BRKVOL_E_CHECKSUM : BRKVOL_E_FORMAT));
+                ++substitutions;
+            }
+        for (unsigned i = 0; i + 1 < c.size(); ++i) {
+            if (c[i] == c[i + 1]) continue;
+            std::string t = c;
+            std::swap(t[i], t[i + 1]);
+            CHECK(brkvol_recovery_decode(t.data(), t.size(), b) == (i ? BRKVOL_E_CHECKSUM : BRKVOL_E_FORMAT));
+            ++transpositions;
+        }
+        for (unsigned g = 0; g < BRKVOL_RV_GROUPS; ++g) {
+            std::string t = c;
+            t.erase(5 * g, 5);
+            CHECK(brkvol_recovery_decode(t.data(), t.size(), b) == BRKVOL_E_FORMAT);
+            ++drops;
+            for (unsigned h = g + 1; h < BRKVOL_RV_GROUPS; ++h) {
+                std::string u = c;
+                for (unsigned k = 0; k < 5; ++k) std::swap(u[5 * g + k], u[5 * h + k]);
+                // Group 0 moved: no format character (or, 1 in 32, a '3'
+                // check in front that then fails).
+                const int r = brkvol_recovery_decode(u.data(), u.size(), b);
+                CHECK(g ? r == BRKVOL_E_CHECKSUM : r != BRKVOL_OK);
+                ++swaps;
+            }
+        }
+        // Display lines: 5 + 5 + 4 groups.
+        char line[BRKVOL_RECOVERY_LINE];
+        std::string joined;
+        for (unsigned l = 0; l < 3; ++l) {
+            const int n = brkvol_recovery_line(text, std::strlen(text), l, line);
+            CHECK(n == int(std::strlen(line)) && n == (l < 2 ? 29 : 23));
+            joined += (l ? "-" : "") + std::string(line);
+        }
+        CHECK(joined == text);
+    }
+    // A v3-length text with another lead is a format error.
+    std::string bad = v3;
+    bad[0] = '4';
+    CHECK(brkvol_recovery_decode(bad.data(), bad.size(), b) == BRKVOL_E_FORMAT);
+    CHECK(brkvol_recovery_present_v3(bad.data(), bad.size(), again) == BRKVOL_E_FORMAT && !again[0]);
+    std::printf("recovery v3: %u substitutions, %u transpositions, %u drops, %u swaps refused\n",
+                substitutions, transpositions, drops, swaps);
+}
+
 } // namespace
 
 int main() {
@@ -687,6 +803,7 @@ int main() {
     TestBehaviour();
     TestRecoveryCodec();
     TestRecoveryV2();
+    TestRecoveryV3();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
