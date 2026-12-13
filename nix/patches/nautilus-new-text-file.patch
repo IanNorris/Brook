@@ -1,0 +1,272 @@
+diff -ru a/src/nautilus-files-view.c b/src/nautilus-files-view.c
+--- a/src/nautilus-files-view.c
++++ b/src/nautilus-files-view.c
+@@ -2260,6 +2260,142 @@
+                        data);
+ }
+ 
++/* Brook: New Text File creates an empty file exclusively in the current
++ * folder and opens it in the default text editor. */
++#define BROOK_NEW_TEXT_FILE_NAME _("New Text File")
++#define BROOK_NEW_TEXT_FILE_SUFFIX ".txt"
++
++static void
++new_text_file_open (NautilusFilesView *view,
++                    GFile             *location)
++{
++    GtkWindow *window = nautilus_files_view_get_containing_window (view);
++    g_autoptr (GAppInfo) editor = g_app_info_get_default_for_type ("text/plain", FALSE);
++    g_autoptr (NautilusFile) file = nautilus_file_get (location);
++    GList *files;
++
++    if (editor == NULL)
++    {
++        nautilus_files_view_activate_file (view, file, 0);
++        return;
++    }
++
++    files = g_list_prepend (NULL, file);
++    nautilus_launch_application (editor, files, window);
++    g_list_free (files);
++}
++
++static void
++new_text_file_created (GObject      *source,
++                       GAsyncResult *result,
++                       gpointer      user_data)
++{
++    g_autoptr (NautilusFilesView) view = user_data;
++    g_autoptr (GError) error = NULL;
++    g_autoptr (GFileOutputStream) stream = NULL;
++    GFile *location = G_FILE (source);
++
++    stream = g_file_create_finish (location, result, &error);
++    if (stream == NULL)
++    {
++        GtkWindow *window = nautilus_files_view_get_containing_window (view);
++        g_autofree char *name = g_file_get_basename (location);
++        g_autofree char *primary = g_strdup_printf (_("Could not create “%s”"), name);
++
++        if (window != NULL)
++        {
++            show_dialog (primary, error->message, window, GTK_MESSAGE_ERROR);
++        }
++        return;
++    }
++
++    g_output_stream_close (G_OUTPUT_STREAM (stream), NULL, NULL);
++    new_text_file_open (view, location);
++}
++
++static void
++create_new_text_file_callback (const char *file_name,
++                               gboolean    with_selection,
++                               gpointer    user_data)
++{
++    NautilusFilesView *view = NAUTILUS_FILES_VIEW (user_data);
++    g_autofree char *parent_uri = nautilus_files_view_get_backing_uri (view);
++    g_autoptr (GFile) parent = NULL;
++    g_autoptr (GFile) location = NULL;
++
++    if (parent_uri == NULL)
++    {
++        return;
++    }
++
++    parent = g_file_new_for_uri (parent_uri);
++    location = g_file_get_child_for_display_name (parent, file_name, NULL);
++    if (location == NULL)
++    {
++        return;
++    }
++
++    /* G_FILE_CREATE_NONE fails with G_IO_ERROR_EXISTS rather than replacing a
++     * file that appeared after the dialog validated the name (O_EXCL). */
++    g_file_create_async (location, G_FILE_CREATE_NONE, G_PRIORITY_DEFAULT, NULL,
++                         new_text_file_created, g_object_ref (view));
++    gtk_widget_grab_focus (GTK_WIDGET (view));
++}
++
++static char *
++new_text_file_initial_name (const char *parent_uri)
++{
++    g_autoptr (GFile) parent = g_file_new_for_uri (parent_uri);
++
++    for (guint i = 1; i < 100; i++)
++    {
++        g_autofree char *name = i == 1 ?
++                                g_strconcat (BROOK_NEW_TEXT_FILE_NAME, BROOK_NEW_TEXT_FILE_SUFFIX, NULL) :
++                                g_strdup_printf ("%s %u%s", BROOK_NEW_TEXT_FILE_NAME, i,
++                                                 BROOK_NEW_TEXT_FILE_SUFFIX);
++        g_autoptr (GFile) child = g_file_get_child (parent, name);
++
++        if (!g_file_query_exists (child, NULL))
++        {
++            return g_steal_pointer (&name);
++        }
++    }
++
++    return g_strconcat (BROOK_NEW_TEXT_FILE_NAME, BROOK_NEW_TEXT_FILE_SUFFIX, NULL);
++}
++
++static void
++nautilus_files_view_new_text_file (NautilusFilesView *view)
++{
++    g_autoptr (NautilusDirectory) containing_directory = NULL;
++    g_autofree char *uri = nautilus_files_view_get_backing_uri (view);
++    g_autofree char *initial_name = NULL;
++
++    if (uri == NULL)
++    {
++        return;
++    }
++
++    containing_directory = nautilus_directory_get_by_uri (uri);
++    initial_name = new_text_file_initial_name (uri);
++    (void) nautilus_new_folder_dialog_new_for_file (GTK_WIDGET (view),
++                                                    containing_directory,
++                                                    _("New Text File"),
++                                                    initial_name,
++                                                    create_new_text_file_callback,
++                                                    view);
++}
++
++static void
++action_new_text_file (GSimpleAction *action,
++                      GVariant      *state,
++                      gpointer       user_data)
++{
++    g_assert (NAUTILUS_IS_FILES_VIEW (user_data));
++
++    nautilus_files_view_new_text_file (NAUTILUS_FILES_VIEW (user_data));
++}
++
+ static void
+ nautilus_files_view_new_folder (NautilusFilesView *directory_view,
+                                 gboolean           with_selection)
+@@ -6798,6 +6934,7 @@
+     /* Background menu */
+     { .name = "empty-trash", .activate = action_empty_trash },
+     { .name = "new-folder", .activate = action_new_folder },
++    { .name = "new-text-file", .activate = action_new_text_file },
+     { .name = "select-all", .activate = action_select_all },
+     { .name = "paste", .activate = action_paste_files },
+     { .name = "copy-current-location", .activate = action_copy_current_location },
+@@ -7569,6 +7706,10 @@
+                                   mode == NAUTILUS_MODE_OPEN_FOLDER ||
+                                   mode == NAUTILUS_MODE_OPEN_FOLDERS) &&
+                                  can_create_files);
++    action = g_action_map_lookup_action (G_ACTION_MAP (view_action_group),
++                                         "new-text-file");
++    g_simple_action_set_enabled (G_SIMPLE_ACTION (action),
++                                 mode == NAUTILUS_MODE_BROWSE && can_create_files);
+ 
+     action = g_action_map_lookup_action (G_ACTION_MAP (view_action_group),
+                                          "empty-trash");
+diff -ru a/src/nautilus-new-folder-dialog.c b/src/nautilus-new-folder-dialog.c
+--- a/src/nautilus-new-folder-dialog.c
++++ b/src/nautilus-new-folder-dialog.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <glib/gi18n.h>
++#include <string.h>
+ 
+ #include "nautilus-new-folder-dialog.h"
+ 
+@@ -78,6 +79,49 @@
+ 
+     return self;
+ }
++
++NautilusNewFolderDialog *
++nautilus_new_folder_dialog_new_for_file (GtkWidget         *parent,
++                                         NautilusDirectory *destination_directory,
++                                         const char        *title,
++                                         const char        *initial_name,
++                                         NewFolderCallback  callback,
++                                         gpointer           callback_data)
++{
++    NautilusNewFolderDialog *self = g_object_new (NAUTILUS_TYPE_NEW_FOLDER_DIALOG,
++                                                  NULL);
++    const char *dot;
++
++    nautilus_filename_validator_set_containing_directory (self->validator,
++                                                          destination_directory);
++    nautilus_filename_validator_set_target_is_folder (self->validator, FALSE);
++
++    self->with_selection = FALSE;
++    self->callback = callback;
++    self->callback_data = callback_data;
++
++    adw_dialog_set_title (ADW_DIALOG (self), title);
++    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (self->name_entry), _("_File Name"));
++
++    if (initial_name != NULL)
++    {
++        gtk_editable_set_text (GTK_EDITABLE (self->name_entry), initial_name);
++    }
++
++    adw_dialog_present (ADW_DIALOG (self), parent);
++
++    gtk_widget_grab_focus (self->name_entry);
++
++    if (initial_name != NULL)
++    {
++        dot = strrchr (initial_name, '.');
++        gtk_editable_select_region (GTK_EDITABLE (self->name_entry), 0,
++                                    dot != NULL && dot != initial_name ?
++                                    (int) g_utf8_strlen (initial_name, dot - initial_name) : -1);
++    }
++
++    return self;
++}
+ 
+ static void
+ nautilus_new_folder_dialog_init (NautilusNewFolderDialog *self)
+diff -ru a/src/nautilus-new-folder-dialog.h b/src/nautilus-new-folder-dialog.h
+--- a/src/nautilus-new-folder-dialog.h
++++ b/src/nautilus-new-folder-dialog.h
+@@ -25,3 +25,12 @@
+                                                           gchar             *initial_name,
+                                                           NewFolderCallback  callback,
+                                                           gpointer           callback_data);
++
++/* Brook: the same name dialog, titled for a new empty file. The initial name's
++ * stem (before the last dot) starts selected. */
++NautilusNewFolderDialog * nautilus_new_folder_dialog_new_for_file (GtkWidget         *parent,
++                                                                   NautilusDirectory *destination_directory,
++                                                                   const char        *title,
++                                                                   const char        *initial_name,
++                                                                   NewFolderCallback  callback,
++                                                                   gpointer           callback_data);
+diff -ru a/src/resources/ui/nautilus-files-view-context-menus.ui b/src/resources/ui/nautilus-files-view-context-menus.ui
+--- a/src/resources/ui/nautilus-files-view-context-menus.ui
++++ b/src/resources/ui/nautilus-files-view-context-menus.ui
+@@ -7,6 +7,11 @@
+       <attribute name="action">view.new-folder</attribute>
+     </item>
+     <item>
++      <attribute name="label" translatable="yes">New _Text File…</attribute>
++      <attribute name="action">view.new-text-file</attribute>
++      <attribute name="hidden-when">action-disabled</attribute>
++    </item>
++    <item>
+       <attribute name="label" translatable="yes">New _Document</attribute>
+       <attribute name="nautilus-menu-item">templates-submenu</attribute>
+       <attribute name="show-in-mode">browse</attribute>
+diff -ru a/src/resources/ui/nautilus-pathbar-context-menu.ui b/src/resources/ui/nautilus-pathbar-context-menu.ui
+--- a/src/resources/ui/nautilus-pathbar-context-menu.ui
++++ b/src/resources/ui/nautilus-pathbar-context-menu.ui
+@@ -22,6 +22,11 @@
+       <attribute name="accel">&lt;shift&gt;&lt;control&gt;n</attribute>
+     </item>
+     <item>
++      <attribute name="label" translatable="yes">New _Text File…</attribute>
++      <attribute name="action">view.new-text-file</attribute>
++      <attribute name="hidden-when">action-disabled</attribute>
++    </item>
++    <item>
+       <attribute name="label" translatable="yes">New _Document</attribute>
+       <attribute name="nautilus-menu-item">templates-submenu</attribute>
+       <link name="submenu" id="templates-submenu"/>

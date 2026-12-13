@@ -1,7 +1,13 @@
-# Brook's Files integration keeps the pinned upstream application intact.
-# When the Brook fork carries patches, override nautilus here with a pinned
-# source revision and hash. Keep its desktop ID and About metadata upstream.
-{ pkgs ? import ./nixpkgs.nix {}, nautilus ? pkgs.nautilus }:
+# Brook's Files integration builds the pinned upstream application with a
+# small Brook patch set. Keep its desktop ID and About metadata upstream.
+#   nautilus-new-text-file.patch: "New Text File…" in the background and
+#   current-folder menus; creates the file with O_EXCL and opens it in the
+#   default text/plain editor.
+{ pkgs ? import ./nixpkgs.nix {}
+, nautilus ? pkgs.nautilus.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./patches/nautilus-new-text-file.patch ];
+  })
+}:
 let
   # Local mounts use GIO's Unix monitor. Trash needs GVfs but neither feature
   # needs a host udisks, udev or systemd session.
@@ -35,6 +41,7 @@ in {
     cat > "$out/etc/xdg/mimeapps.list" <<'MIME'
     [Default Applications]
     inode/directory=org.gnome.Nautilus.desktop;
+    text/plain=org.xfce.mousepad.desktop;
     image/png=org.brook.Photos.desktop;
     image/jpeg=org.brook.Photos.desktop;
     image/webp=org.brook.Photos.desktop;

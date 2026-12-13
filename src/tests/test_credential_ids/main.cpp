@@ -25,6 +25,9 @@ int main() {
     const char* invalidIds[] = {"", "-1", "+1", "1000oops", "4294967295", "4294967296", "99999999999999999999"};
     for (const char* invalid : invalidIds)
         assert(!ParseLaunchId(invalid, &parsed));
+    // Desktop launches start in the same home that passwd and HOME name.
+    assert(strstr(DesktopPasswd, ":1000:100:Brook:/data/home:") && !strcmp(DesktopHome, "/data/home"));
+    assert(!strcmp(DesktopLaunchRun, "run --home "));
     assert(LaunchPrimaryGroup(DesktopUid) == DesktopGid);
     assert(LaunchPrimaryGroup(0) == 0 && LaunchPrimaryGroup(1234) == 1234);
     char env[32];

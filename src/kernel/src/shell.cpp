@@ -694,7 +694,7 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
                              bool strace = false, bool straceErrors = false,
                              bool quiet = false, bool trackLaunch = true, bool service = false,
                              bool consoleOutput = false, BootScriptOrigin boot = BootScriptOrigin::None,
-                             const char* initialPath = nullptr)
+                             const char* initialPath = nullptr, const char* initialCwd = nullptr)
 {
     if(!ShutdownLaunchAllowed()) {
         KPrintf("shell: shutdown in progress\n");return -108;
@@ -790,7 +790,13 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
 
     // Configure the unpublished child completely. Once SchedulerAddProcess
     // makes it runnable, even the next instruction may race its final reaping.
-    if (g_shellCwd[0] && ProcessFsSetInitialCwd(proc,g_shellCwd)) {
+    // An explicit --cwd that cannot be entered (e.g. /data not mounted yet)
+    // falls back to the shell's directory rather than failing the launch.
+    if (initialCwd && ProcessFsSetInitialCwd(proc,initialCwd)) {
+        SerialPrintf("shell: cwd '%s' unavailable for %s\n", initialCwd, path);
+        initialCwd = nullptr;
+    }
+    if (!initialCwd && g_shellCwd[0] && ProcessFsSetInitialCwd(proc,g_shellCwd)) {
         ProcessDiscardUnpublished(proc);return -1;
     }
     proc->straceEnabled = strace || straceErrors;
@@ -1377,6 +1383,7 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
         bool quiet = false;
         bool service = false;
         bool consoleOutput = false;
+        const char* cwd = nullptr;
 
         // Parse flags before the path
         while (pathIdx < argc) {
@@ -1392,6 +1399,16 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
                 if (StrEq(argv[pathIdx], "--uid")) uidOverride = id;
                 else gidOverride = id;
                 pathIdx += 2;
+            } else if (StrEq(argv[pathIdx], "--cwd") && pathIdx + 1 < argc) {
+                cwd = argv[pathIdx + 1];
+                if (cwd[0] != '/') {
+                    KPrintf("run: --cwd needs an absolute path\n");
+                    return -1;
+                }
+                pathIdx += 2;
+            } else if (StrEq(argv[pathIdx], "--home")) {
+                cwd = DesktopHome;
+                pathIdx++;
             } else if (StrEq(argv[pathIdx], "--strace")) {
                 strace = true;
                 pathIdx++;
@@ -1425,7 +1442,7 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
 
         if (pathIdx >= argc)
         {
-            KPrintf("usage: run [--as <name>] [--uid <uid>] [--gid <gid>] [--strace|--strace-klog] [--quiet|--console] [--once] [--service] <path> [args...]\n");
+            KPrintf("usage: run [--as <name>] [--uid <uid>] [--gid <gid>] [--cwd <dir>|--home] [--strace|--strace-klog] [--quiet|--console] [--once] [--service] <path> [args...]\n");
             return -1;
         }
 
@@ -1518,12 +1535,12 @@ static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot 
                 newArgv[i] = effArgv[i];
             return SpawnProcess(shebangPath, effArgc, newArgv, uidOverride, gidOverride,
                                 strace, straceErrors, quiet, !runOnce, service, consoleOutput,
-                                BootScriptOrigin::None, resolved);
+                                BootScriptOrigin::None, resolved, cwd);
         }
         return SpawnProcess(shebangPath, effArgc, effArgv, uidOverride, gidOverride,
                             strace, straceErrors, quiet, !runOnce, service, consoleOutput,
                             (StrEq(argv[pathIdx], "/boot/INTLWL.ELF") || VblankBootExecutable(argv[pathIdx]))
-                                ? boot : BootScriptOrigin::None, resolved);
+                                ? boot : BootScriptOrigin::None, resolved, cwd);
     }
 
     // Built-in: wait — block until all user processes finish

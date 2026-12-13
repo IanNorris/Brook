@@ -9,16 +9,17 @@ from tempfile import TemporaryDirectory
 SESSION_ENV = Path(__file__).resolve().parents[1] / "data/nix-wrappers/brook-session-env.sh"
 
 
-def launch(root, **overrides):
+def launch(root, cwd=None, script="exec env", **overrides):
     # NixOS wraps the host bash with desktop search paths. Inject the input
     # after startup so the test observes only the Brook wrapper.
     data_dirs = overrides.pop("XDG_DATA_DIRS", "")
     return subprocess.run(
-        ["bash", "-c", 'export XDG_DATA_DIRS="$4"; source "$1" "$2" "$3" || exit; exec env', "brook-run",
+        ["bash", "-c", 'export XDG_DATA_DIRS="$4"; source "$1" "$2" "$3" || exit; ' + script, "brook-run",
          str(SESSION_ENV), str(root), str(root / "run/user"), data_dirs],
         env={"PATH": os.environ["PATH"], "HOME": "/data/home", **overrides},
         capture_output=True,
         text=True,
+        cwd=cwd,
     )
 
 
@@ -76,3 +77,17 @@ with TemporaryDirectory(prefix="brook-session-test-") as temporary:
     legacy = root / f"brook-{os.geteuid()}"
     assert env["XDG_RUNTIME_DIR"] == str(legacy)
     assert stat.S_IMODE(legacy.stat().st_mode) == 0o700
+
+    # Apps launched from / (or the boot volume) start in HOME, so GTK Save As
+    # opens there; any other working directory is the caller's choice.
+    home = root / "home"
+    home.mkdir()
+    result = launch(root, cwd="/", script="pwd", HOME=str(home))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(home)
+    result = launch(root, cwd=str(root), script="pwd", HOME=str(home))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(root)
+    result = launch(root, cwd="/", script="pwd", HOME=str(root / "missing"))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "/"
