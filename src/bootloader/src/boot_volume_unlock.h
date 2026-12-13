@@ -40,12 +40,15 @@ public:
     ~BootUnlockedVolume();
 
     const uint8_t* Key() const { return ready ? vmk : nullptr; }
+    // Pre-cap PCRs and PCR 4 events for the kernel's pre-seal (no secrets).
+    const BootTpmContext& TpmContext() const { return tpmContext; }
     const BootEncryptedVolumeIdentity& Identity() const { return identity; }
     void Clear();
 
 private:
     uint8_t vmk[32]{};
     BootEncryptedVolumeIdentity identity{};
+    BootTpmContext tpmContext{};
     bool attempted = false, ready = false;
 
     friend BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE, EFI_SYSTEM_TABLE*,

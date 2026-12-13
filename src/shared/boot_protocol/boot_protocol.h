@@ -129,6 +129,9 @@ constexpr uint32_t BootTimingVerifiedKernel = 1u << 16; // follows installRecove
 // Bit 17: the encrypted-volume key handoff (volumeKey, after smbios).
 constexpr uint32_t BootTimingVolumeKey = 1u << 17;
 constexpr uint32_t BootTimingSmbios = 1u << 18; // smbios (after verifiedKernel) names the SMBIOS entry point
+// tpmContext (after volumeKey): pre-cap PCRs and PCR 4 event digests for the
+// kernel's reseal pre-seal (option C, 13 Dec). No secrets.
+constexpr uint32_t BootTimingTpmContext = 1u << 19;
 
 struct BootTiming
 {
@@ -226,6 +229,36 @@ static_assert(sizeof(BootVolumeKeyRef) == 16);
 static_assert(sizeof(BootVolumeKeyRecord) == 112);
 static_assert(__builtin_offsetof(BootVolumeKeyRecord, vmk) == 80);
 
+// Option C (13 Dec): what the kernel needs to seal a TPM-only slot for a staged
+// loader. PCR values are SHA-256, read after the authority extend of PCR 12
+// and before the cap; events are this boot's PCR 4 events in log order.
+constexpr uint32_t BootTpmContextVersion = 1;
+constexpr unsigned BootTpmContextEvents = 16;
+constexpr uint32_t BootTpmPcrsValid = 1u << 0;
+constexpr uint32_t BootTpmEventsValid = 1u << 1;
+constexpr uint32_t BootTpmUnlockedByTpm = 1u << 2;
+constexpr uint32_t BootTpmResealed = 1u << 3;   // the loader wrote a TPM-only slot this boot
+
+struct BootTpmEvent
+{
+    uint32_t type;
+    uint32_t reserved;
+    uint8_t sha256[32];
+};
+
+struct BootTpmContext
+{
+    uint32_t version, bytes;
+    uint32_t flags;
+    int32_t unlockSlot;            // BRKVOL slot that opened the volume, -1 when unknown
+    uint8_t pcr4[32], pcr7[32], pcr12[32];
+    uint32_t eventCount;
+    uint32_t logStatus;            // pcr4::LogError of the loader's parse (0 ok)
+    BootTpmEvent events[BootTpmContextEvents];
+};
+static_assert(sizeof(BootTpmEvent) == 40);
+static_assert(sizeof(BootTpmContext) == 760);
+
 struct BootProtocol
 {
     uint32_t magic;              // Must equal BootProtocolMagic
@@ -292,6 +325,8 @@ struct BootProtocol
     BootSmbios smbios;
     // Read only with BootTimingVolumeKey. No key bytes in this handoff.
     BootVolumeKeyRef volumeKey;
+    // Read only with BootTimingTpmContext (appended 13 Dec).
+    alignas(8) BootTpmContext tpmContext;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -323,6 +358,12 @@ inline bool BootHasSmbios(const BootProtocol* p)
 inline bool BootHasVolumeKey(const BootProtocol* p)
 {
     return BootHasTiming(p) && (p->timing.flags & BootTimingVolumeKey);
+}
+inline bool BootHasTpmContext(const BootProtocol* p)
+{
+    return BootHasTiming(p) && (p->timing.flags & BootTimingTpmContext) &&
+           p->tpmContext.version == BootTpmContextVersion && p->tpmContext.bytes == sizeof(BootTpmContext) &&
+           p->tpmContext.eventCount <= BootTpmContextEvents;
 }
 inline bool BootIsHeadless(const BootProtocol* p)
 {

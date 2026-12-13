@@ -68,3 +68,20 @@ int BootTcg2Submit(EFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32 commandB
 {
     return BootTcg2SubmitStatus(tpm, command, commandBytes, response, capacity) == EFI_SUCCESS;
 }
+
+int BootTcg2EventLog(EFI_TCG2_PROTOCOL* tpm, const UINT8** log, UINT64* lastEntryOffset, int* truncated)
+{
+    *log = NULL;
+    *lastEntryOffset = 0;
+    *truncated = 0;
+    if (!tpm || !tpm->GetEventLog) return 0;
+    EFI_PHYSICAL_ADDRESS location = 0, last = 0;
+    BOOLEAN cut = FALSE;
+    if (tpm->GetEventLog(tpm, EFI_TCG2_EVENT_LOG_FORMAT_TCG_2, &location, &last, &cut) != EFI_SUCCESS ||
+        !location || last < location)
+        return 0;
+    *log = (const UINT8*)(UINTN)location;
+    *lastEntryOffset = last - location;
+    *truncated = cut ? 1 : 0;
+    return 1;
+}

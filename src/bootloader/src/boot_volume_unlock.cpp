@@ -2,6 +2,7 @@
 #include "loader_breadcrumb_efi.h"
 #include "boot_encryption_measurement.h"
 #include "boot_tcg2.h"
+#include "update/pcr4_prediction.h"
 #include "boot_volume_console.h"
 #include "boot_entropy_mix.h"
 #include "crypt/crypt_prims.h"
@@ -304,8 +305,10 @@ struct WipedTpmClient {
     ~WipedTpmClient() { brook_crypt_wipe(&client, sizeof(client)); }
 };
 
-bool TpmUnlock(tpm2::Client& client, const brkvol_header& header, uint8_t (&vmk)[32], TpmDiagnostic& diagnostic)
+bool TpmUnlock(tpm2::Client& client, const brkvol_header& header, uint8_t (&vmk)[32], TpmDiagnostic& diagnostic,
+               int& slot)
 {
+    slot = -1;
     bool tpmSlot = false;
     for (unsigned i = 0; i < BRKVOL_SLOT_COUNT; ++i)
         tpmSlot |= brkvol_slot_active(&header, i) && brkvol_slot_epoch(&header, i) == header.epoch &&
@@ -321,7 +324,7 @@ bool TpmUnlock(tpm2::Client& client, const brkvol_header& header, uint8_t (&vmk)
     factors.tpm_binding = srk.binding;
     factors.tpm_unseal = tpm2::BrkvolTpmUnseal;
     factors.tpm_ctx = &context;
-    diagnostic.unlockError = brkvol_unlock(&header, &factors, vmk, nullptr);
+    diagnostic.unlockError = brkvol_unlock(&header, &factors, vmk, &slot);
     diagnostic.unlockAttempts = context.attempts;
     diagnostic.unlock = context.last;
     const bool unlocked = diagnostic.unlockError == BRKVOL_OK;
@@ -414,6 +417,7 @@ void BootUnlockedVolume::Clear()
 {
     brook_crypt_wipe(vmk, sizeof(vmk));
     identity = {};
+    tpmContext = {};
     ready = false;
 }
 
@@ -495,6 +499,40 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
     uint8_t pcrs[3][tpm2::DigestBytes];
     if (!client.PcrRead(tpm2::DefaultPcrMask, pcrs).Ok())
         return fail(BootVolumeStatus::MeasurementFailed, u"TPM PCR read failed.\r\n");
+    // Option C: the pre-cap PCRs (4, 7, 12 ascending) and this boot's PCR 4
+    // events, for a kernel pre-seal to a staged loader. No secrets.
+    BootTpmContext context{};
+    context.version = BootTpmContextVersion;
+    context.bytes = sizeof(context);
+    context.unlockSlot = -1;
+    for (unsigned i = 0; i < 32; ++i) {
+        context.pcr4[i] = pcrs[0][i];
+        context.pcr7[i] = pcrs[1][i];
+        context.pcr12[i] = pcrs[2][i];
+    }
+    context.flags = BootTpmPcrsValid;
+    {
+        const UINT8* log = nullptr;
+        UINT64 last = 0;
+        int truncated = 0;
+        if (BootTcg2EventLog(BootTcg2Find(bs), &log, &last, &truncated) && !truncated) {
+            pcr4::Event events[BootTpmContextEvents];
+            unsigned count = 0;
+            // Bound: the last entry starts at `last`; no entry here exceeds 64 KiB.
+            const auto status = pcr4::ReadPcrEvents(log, last + 65536, 4, events, BootTpmContextEvents, count, last);
+            context.logStatus = uint32_t(status);
+            if (status == pcr4::LogError::None) {
+                context.eventCount = count;
+                for (unsigned e = 0; e < count; ++e) {
+                    context.events[e].type = events[e].type;
+                    for (unsigned i = 0; i < 32; ++i) context.events[e].sha256[i] = events[e].sha256[i];
+                }
+                context.flags |= BootTpmEventsValid;
+            }
+        } else {
+            context.logStatus = truncated ? 100 : 101;
+        }
+    }
 
     struct TemporaryVmk {
         uint8_t bytes[32]{};
@@ -511,7 +549,10 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
         result.tpm.tpmRng = entropy.tpmResult;
         result.tpm.retries = client.Retries();
     };
-    if (TpmUnlock(client, scratch.header, key.bytes, result.tpm)) {
+    int tpmSlot = -1;
+    if (TpmUnlock(client, scratch.header, key.bytes, result.tpm, tpmSlot)) {
+        context.flags |= BootTpmUnlockedByTpm;
+        context.unlockSlot = tpmSlot;
         if (!disk.Current()) result.status = BootVolumeStatus::MediumChanged;
     } else {
         tpm2::RecoveryUnlock recovered{};
@@ -534,6 +575,10 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
                                                       RandomSecret, &entropy, writes, BootEnrollTpmOnly);
             result.reseal = resealed.step;
             result.enrolled = resealed.enrolled;
+            if (resealed.step == tpm2::ResealStep::Complete) {
+                context.flags |= BootTpmResealed;
+                context.unlockSlot = resealed.slot;
+            }
             result.tpm.resealRan = true;
             result.tpm.step = resealed.step;
             result.tpm.volumeError = resealed.volumeError;
@@ -562,6 +607,7 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
     if (result.status == BootVolumeStatus::Ready) {
         for (unsigned i = 0; i < sizeof(output.vmk); ++i) output.vmk[i] = key.bytes[i];
         output.identity = trusted;
+        output.tpmContext = context;
         output.ready = true;
     }
     return result;

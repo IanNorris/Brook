@@ -16,6 +16,9 @@ int BootTcg2Submit(struct tdEFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32
 EFI_STATUS BootTcg2SubmitStatus(struct tdEFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32 commandBytes,
                                 UINT8* response, UINT32 capacity);
 
+// The TCG_2 event log: start, offset of the last entry, truncation flag.
+int BootTcg2EventLog(struct tdEFI_TCG2_PROTOCOL* tpm, const UINT8** log, UINT64* lastEntryOffset, int* truncated);
+
 #ifdef __cplusplus
 }
 #endif

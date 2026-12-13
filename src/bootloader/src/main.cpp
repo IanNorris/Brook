@@ -75,6 +75,10 @@ static bool ReportTpmDiagnostic(EFI_SYSTEM_TABLE* system, const brook::bootloade
     return true;
 }
 
+// Option C context of the unlocked volume (handed off with the key only).
+static brook::BootTpmContext g_tpmContext{};
+static bool g_tpmContextValid = false;
+
 static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE* system,
     const brook::boot_encryption::Authorization& authorization, uint64_t kernel, UINTN kernelPages,
     uint64_t initrd, UINTN initrdBytes, const brook::Framebuffer& framebuffer)
@@ -125,6 +129,8 @@ static EFI_PHYSICAL_ADDRESS PrepareVolumeKey(EFI_HANDLE image, EFI_SYSTEM_TABLE*
         return 0;
     }
 
+    g_tpmContext = volume.TpmContext();
+    g_tpmContextValid = (g_tpmContext.flags & BootTpmPcrsValid) != 0;
     if (!result.humanAuthenticated) {
         ConsolePrintLine(u"Brook boot encryption: unlocked by TPM");
         ReportTpmDiagnostic(system, result.tpm);
@@ -495,8 +501,12 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     EFI_PHYSICAL_ADDRESS volumeKeyPage = 0;
     bool volumeKeyMarked = false;
 #if defined(BROOK_BOOT_ENCRYPTION_VOLUME_V1)
+    // Option B (13 Dec): a verified PREV/PREV2 fallback set carries its own
+    // signed proof in its BROOK.CFG, so a fallback unlocks like the root set
+    // (same loader, same PCR 4). Recovery and configured files never do.
+    const unsigned stickSlot = bootStick.set & ~BROOK_STICK_MANAGED;
     const bool volumeKeyPrimary = selectedCatalog.id ? catalogActive
-        : (bootStick.set & ~BROOK_STICK_MANAGED) == BROOK_STICK_ROOT;
+        : stickSlot == BROOK_STICK_ROOT || stickSlot == BROOK_STICK_PREV || stickSlot == BROOK_STICK_PREV2;
     if (volumeKeyPrimary) {
         volumeKeyPage = PrepareVolumeKey(imageHandle, systemTable, encryption,
             kernelPhysBase, kernelPhysPages, reinterpret_cast<uint64_t>(initrdData), initrdFileSize, framebuffer);
@@ -586,6 +596,12 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     if (volumeKeyMarked) {
         timing.flags |= brook::BootTimingVolumeKey;
         bootProtocol.volumeKey = {volumeKeyPage, brook::BootVolumeKeyPageBytes, 0};
+#if defined(BROOK_BOOT_ENCRYPTION_VOLUME_V1)
+        if (g_tpmContextValid) {
+            timing.flags |= brook::BootTimingTpmContext;
+            bootProtocol.tpmContext = g_tpmContext;
+        }
+#endif
     }
 #endif
     if (haveSmbios) {
