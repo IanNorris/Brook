@@ -960,6 +960,12 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
         // mounts and starts the boot script, or keeps the refusal.
         reservedDrive=drive;fsckPending=true;
         boot.stage="filesystem-check";boot.fsck="pending";
+#if defined(BROOK_VOLUME_ENCRYPTION)
+        // 13 Dec: the encrypted volume has its own extent, lease and check;
+        // mount (or schedule its check) now, while the boot key is pending.
+        // Previously a BROOK_SYSTEM repair boot never mounted /mnt/crypt.
+        MountKeyedVolume(nextDrive);
+#endif
         return false;
     }
     const bool activated = Activate(drive);
@@ -1005,9 +1011,10 @@ UsbBrkvolAdmission UsbSystemAdmitBrkvolTarget(const UsbEncryptedTarget& target) 
     if(!__atomic_exchange_n(&brkvolAdmissionLockReady,true,__ATOMIC_ACQ_REL))KMutexInit(&brkvolAdmissionLock);
     KMutexLock(&brkvolAdmissionLock);
     auto finish=[&](const char* stage,int error){out.stage=stage;out.error=error;KMutexUnlock(&brkvolAdmissionLock);return out;};
-    // A managed /nix boot (ready) or a no-mount boot that left BROOK_SYSTEM
-    // unopened (/etc/usb-system-no-mount): both have the checked boot GPT.
-    if(!disk || !(ready || brkvolNoMount) || IsUncertain())return finish("system-not-ready",-19);
+    // A managed /nix boot (ready), a no-mount boot that left BROOK_SYSTEM
+    // unopened (/etc/usb-system-no-mount), or a boot whose BROOK_SYSTEM waits
+    // for its own e2fsck (fsckPending, 13 Dec): all have the checked boot GPT.
+    if(!disk || !(ready || brkvolNoMount || fsckPending) || IsUncertain())return finish("system-not-ready",-19);
     if(auto* view=encryptedBacking.View()) {
         const auto extent=encryptedBacking.Extent();
         if(extent.start!=target.firstLba*512 || extent.length!=target.sectors*512)return finish("other-target-admitted",-16);

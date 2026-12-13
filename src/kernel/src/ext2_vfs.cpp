@@ -3839,6 +3839,15 @@ static int Ext2FsSync(void* mountPriv) {
     return Ext2FsSyncReason(mountPriv,Ext2SyncReason::Mount);
 }
 
+bool Ext2SetAutoSyncOps(uint8_t pdrv, uint32_t ops) {
+    if (pdrv >= EXT2_MAX_MOUNTS || !ops) return false;
+    KRwLockWriteLock(&g_ext2Lock);
+    auto* mnt = g_ext2Mounts[pdrv];
+    if (mnt && !g_ext2SynchronousFallback) mnt->syncProbe.autoOps = ops;
+    KRwLockWriteUnlock(&g_ext2Lock);
+    return mnt != nullptr;
+}
+
 bool Ext2GetSyncProbe(uint8_t pdrv,Ext2SyncProbe& out) {
     if(pdrv>=EXT2_MAX_MOUNTS)return false;
     KRwLockReadLock(&g_ext2Lock);
