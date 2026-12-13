@@ -40,6 +40,9 @@ static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
 static uint64_t g_driveGenericEspWriter[FATFS_MAX_DRIVES]{};
 #if defined(BROOK_GENERIC_INSTALL)
 static bool g_driveGenericEspReader[FATFS_MAX_DRIVES]{};
+static bool GenericEspReaderLocked(uint8_t pdrv) { return g_driveGenericEspReader[pdrv]; }
+#else
+static bool GenericEspReaderLocked(uint8_t) { return false; }
 #endif
 static uint64_t GenericEspWriter(uint8_t pdrv)
 {
@@ -48,6 +51,13 @@ static uint64_t GenericEspWriter(uint8_t pdrv)
     IrqSpinLockRelease(&g_driveLock, flags);
     return writer;
 }
+// A generic ESP writer or reader holds this binding (g_driveLock held).
+static bool GenericEspHeldLocked(uint8_t pdrv)
+{
+    return g_driveGenericEspWriter[pdrv] || GenericEspReaderLocked(pdrv);
+}
+#else
+static bool GenericEspHeldLocked(uint8_t) { return false; }
 #endif
 
 // FatFS ignores some secondary-FAT/FSInfo write results. Report any such
@@ -286,13 +296,7 @@ void FatFsReleaseIdleBinding(Device* dev)
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
     for (uint8_t i = 1; i < FATFS_MAX_DRIVES; ++i) {
         if (g_fatfsDrives[i] != dev || g_driveMounted[i] || g_driveExclusive[i] || g_drivePrivateBootWriter[i] ||
-            g_driveBootUpdate[i] || g_driveBootOwner[i]) continue;
-#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
-        if (g_driveGenericEspWriter[i]) continue;
-#endif
-#if defined(BROOK_GENERIC_INSTALL)
-        if (g_driveGenericEspReader[i]) continue;
-#endif
+            g_driveBootUpdate[i] || g_driveBootOwner[i] || GenericEspHeldLocked(i)) continue;
         g_fatfsDrives[i] = nullptr;
         g_driveReadOnly[i] = false;
     }

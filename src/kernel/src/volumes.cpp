@@ -2,6 +2,7 @@
 #include "volume_probe.h"
 
 #include "boot_features.h"
+#include "boot_paths.h"
 #include "boot_status.h"
 #include "boot_stick.h"
 #include "device.h"
@@ -573,11 +574,18 @@ bool VolumesMountNtfs(Device* device, VolumeOrigin origin) {
 }
 
 void VolumesBootScan() {
-#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_SSD_GUARD_CHECK)
-    g_enabled = false;
-    g_enabledSource = "generic install / guard build";
-    return;
+    // The image flavour (boot_paths.h) rather than a new BROOK_GENERIC_INSTALL
+    // gate (scripts/check_machine_gates.py ratchet).
+#if defined(BROOK_SSD_GUARD_CHECK)
+    constexpr bool kNoAutomount = true;
 #else
+    constexpr bool kNoAutomount = ImageBootFlavour == BootFlavour::GenericInstall;
+#endif
+    if (kNoAutomount) {
+        g_enabled = false;
+        g_enabledSource = "generic install / guard build";
+        return;
+    }
     Guard guard;
     ReadPolicy();
     if (DeviceGenericStorageEnabled && DeviceGenericStorageEnabled()) {
@@ -593,7 +601,6 @@ void VolumesBootScan() {
         g_workerStarted = KernelWorkerStart("volumes", HotplugWorker, nullptr);
         if (!g_workerStarted) KPrintf("volumes: hotplug worker unavailable\n");
     }
-#endif
 }
 
 bool VolumesMountPath(Device* device, char* out, uint32_t capacity) {
