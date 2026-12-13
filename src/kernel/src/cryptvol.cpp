@@ -563,10 +563,12 @@ bool MountBound(Volume& v, unsigned index, bool readOnly) {
     }
     v.mounted = true;
     v.mountedReadOnly = readOnly;
-    // The 16 MiB cadence relies on a boot check after a crash; without a
-    // checker in this image, keep the general 256-operation interval.
-    if (!readOnly && !CheckerPresent() && Ext2SetAutoSyncOps(v.pdrv, 256))
-        KPrintf("cryptvol: volume %u: no %s, automatic sync every 256 operations\n", index, UsbSystemFsckPath);
+    // The 16 MiB cadence relies on a boot check after a crash. Without a
+    // checker in this image, or on a layout whose clean state is not tracked
+    // (so a crash would go unnoticed), keep the general 256-operation interval.
+    if (!readOnly && (!v.cleanTracked || !CheckerPresent()) && Ext2SetAutoSyncOps(v.pdrv, 256))
+        KPrintf("cryptvol: volume %u: %s, automatic sync every 256 operations\n", index,
+                v.cleanTracked ? "no checker" : "clean state not tracked");
     KPrintf("cryptvol: volume %u mounted at /mnt/crypt%s (%s, %lu units)\n", index, readOnly ? " read-only" : "",
             v.crypt.name, static_cast<unsigned long>(v.units));
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
