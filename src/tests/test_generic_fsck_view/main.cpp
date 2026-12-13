@@ -18,13 +18,18 @@ int Read(Device*, uint64_t offset, void* out, uint64_t bytes) {
     std::memset(out, 7, bytes);
     return int(bytes);
 }
-int Write(Device*, uint64_t, const void*, uint64_t) { ++writes; return -5; }
+Device* cryptDevice = nullptr;
+unsigned cryptWrites = 0;
+int Write(Device* device, uint64_t, const void*, uint64_t bytes) {
+    if (device == cryptDevice) { ++cryptWrites; return int(bytes); }
+    ++writes; return -5;
+}
 }
 
 namespace brook {
 Process* ProcessCurrent() { return current; }
 CredentialIds ProcessReadIds(Process* process, bool) { return {process->uid, process->euid, process->suid}; }
-bool DeviceIsRegistered(Device* device) { return target == device; }
+bool DeviceIsRegistered(Device* device) { return target == device || (cryptDevice && device == cryptDevice); }
 bool DeviceGenericBootCheckView(Device* device) { return pinned && device == target; }
 int DeviceWrite(Device* dev, uint64_t offset, const void* data, uint64_t size) {
     return Write(dev, offset, data, size);
@@ -74,4 +79,36 @@ int main() {
     kfree(view);
     assert(UsbSystemFsckSessionEnd());
     assert(!UsbSystemFsckSessionBegin(&data, &owner, readOnly));
+
+    // 13 Dec: the encrypted volume's check is a second, independent one-shot
+    // session (writable, flushes), usable after the first has ended.
+    constexpr auto crypt = BootFsckAccess::CryptRepair;
+    Device cryptData{reinterpret_cast<const DeviceOps*>(&callbacks), "crypt0", DeviceType::Block, nullptr};
+    cryptDevice = &cryptData;
+    Process checker{};
+    checker.pid = checker.tgid = 77;
+    checker.incarnation = 3;
+    current = &checker;
+    assert(!UsbSystemFsckOpenLinux(2, &error, crypt));
+    assert(UsbSystemFsckSessionBegin(&cryptData, &checker, crypt));
+    assert(!UsbSystemFsckOpenLinux(2, &error, readOnly));           // the ended session stays closed
+    assert(!UsbSystemFsckOpenLinux(2, &error));                     // BROOK_SYSTEM view never opens here
+    auto* writable = UsbSystemFsckOpenLinux(2, &error, crypt);
+    assert(writable && !error);
+    assert(!UsbSystemFsckOpenLinux(2, &error, crypt));              // one writer
+    offset = 0;
+    assert(writable->ops->write(writable, buffer, sizeof(buffer), &offset) == 2 && cryptWrites == 1 && !writes);
+    const unsigned before = flushes;
+    assert(writable->ops->fsync(writable) == 0 && flushes == before + 1);
+    UsbSystemFsckCapture(&checker, "crypt", 5);
+    uint32_t length = 0;
+    bool truncated = true;
+    assert(!std::strcmp(UsbSystemFsckTranscriptText(&length, &truncated, crypt), "crypt") && length == 5 && !truncated);
+    current = &owner;
+    assert(writable->ops->read(writable, buffer, sizeof(buffer), &offset) == -13);
+    current = &checker;
+    writable->ops->close(writable);
+    kfree(writable);
+    assert(UsbSystemFsckSessionEnd(crypt));
+    assert(!UsbSystemFsckSessionBegin(&cryptData, &checker, crypt));
 }

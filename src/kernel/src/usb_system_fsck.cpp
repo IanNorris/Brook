@@ -13,37 +13,51 @@
 namespace brook {
 namespace {
 enum class Phase : uint8_t { Unused, Active, Ended };
-SpinLock lock{};
-Phase phase = Phase::Unused;
-BootFsckAccess targetAccess = BootFsckAccess::UsbRepair;
-Device* target = nullptr;
-uint16_t group = 0;
-uint64_t incarnation = 0, bytes = 0;
-uint32_t views = 0, operations = 0, writers = 0;
-UsbSystemFsckTranscript<8192> transcript;
-SpinLock transcriptLock{};
-
-struct View { bool writable; };
-
-bool Match(const Process* p) {
-    if (!p || p->tgid != group) return false;
-    return (p->pid == group ? p->incarnation : p->leaderIncarnation) == incarnation;
+// Two independent one-shot sessions (13 Dec): the BROOK_SYSTEM / generic
+// data check, and the encrypted volume's check (BootFsckAccess::CryptRepair).
+// Each is used at most once per boot; each view checks its own session.
+struct Session {
+    SpinLock lock{};
+    Phase phase = Phase::Unused;
+    BootFsckAccess targetAccess = BootFsckAccess::UsbRepair;
+    Device* target = nullptr;
+    uint16_t group = 0;
+    uint64_t incarnation = 0, bytes = 0;
+    uint32_t views = 0, operations = 0, writers = 0;
+    UsbSystemFsckTranscript<8192> transcript;
+    SpinLock transcriptLock{};
+};
+Session sessions[2];
+Session& For(BootFsckAccess access) { return sessions[access == BootFsckAccess::CryptRepair ? 1 : 0]; }
+bool Writable(BootFsckAccess access) {
+    return access == BootFsckAccess::UsbRepair || access == BootFsckAccess::CryptRepair;
 }
-bool Admit() {
-    SpinLockAcquire(&lock);
-    const bool ok = phase == Phase::Active && Match(ProcessCurrent()) && operations != ~uint32_t{0};
-    if (ok) ++operations;
-    SpinLockRelease(&lock);
+
+struct View { bool writable; Session* session; };
+
+bool Match(const Session& c, const Process* p) {
+    if (!p || p->tgid != c.group) return false;
+    return (p->pid == c.group ? p->incarnation : p->leaderIncarnation) == c.incarnation;
+}
+bool Admit(Session& c) {
+    SpinLockAcquire(&c.lock);
+    const bool ok = c.phase == Phase::Active && Match(c, ProcessCurrent()) && c.operations != ~uint32_t{0};
+    if (ok) ++c.operations;
+    SpinLockRelease(&c.lock);
     return ok;
 }
-void Done() { SpinLockAcquire(&lock); --operations; SpinLockRelease(&lock); }
+void Done(Session& c) { SpinLockAcquire(&c.lock); --c.operations; SpinLockRelease(&c.lock); }
+Session* SessionOf(Vnode* node) { return node && node->priv ? static_cast<View*>(node->priv)->session : nullptr; }
 
 int Open(Vnode*, int) { return -13; }  // never reachable through another path
 int Transfer(Vnode* node, void* data, uint64_t length, uint64_t* offset, bool write) {
     if (!node || !node->priv || !offset || (!data && length)) return -22;
     if (write && !static_cast<View*>(node->priv)->writable) return -9;
-    if (!Admit()) return -13;
+    Session& c = *SessionOf(node);
+    if (!Admit(c)) return -13;
     int result = 0;
+    const uint64_t bytes = c.bytes;
+    Device* target = c.target;
     if (*offset >= bytes) result = write && length ? -28 : 0;
     else if (length) {
         if (length > bytes - *offset) length = bytes - *offset;
@@ -55,33 +69,36 @@ int Transfer(Vnode* node, void* data, uint64_t length, uint64_t* offset, bool wr
         if (result >= 0 && (!result || uint64_t(result) > length)) result = -5;
         if (result > 0) *offset += uint64_t(result);
     }
-    Done();
+    Done(c);
     return result;
 }
 int Read(Vnode* n, void* p, uint64_t size, uint64_t* pos) { return Transfer(n, p, size, pos, false); }
 int Write(Vnode* n, const void* p, uint64_t size, uint64_t* pos) {
     return Transfer(n, const_cast<void*>(p), size, pos, true);
 }
-int Fsync(Vnode*) {
-    if (!Admit()) return -13;
-    const int result = targetAccess == BootFsckAccess::UsbRepair ? DeviceFlush(target) : 0;
-    Done();
+int Fsync(Vnode* n) {
+    Session* c = SessionOf(n);
+    if (!c || !Admit(*c)) return -13;
+    const int result = Writable(c->targetAccess) ? DeviceFlush(c->target) : 0;
+    Done(*c);
     return result;
 }
 int Stat(Vnode* n, VnodeStat* out) {
     if (!n || !n->priv || !out) return -22;
-    if (!Admit()) return -13;
+    Session& c = *SessionOf(n);
+    if (!Admit(c)) return -13;
     *out = {};
-    out->size = bytes;
+    out->size = c.bytes;
     out->mode = 0100600;
     out->ino = 1;
-    Done();
+    Done(c);
     return 0;
 }
-int Access(Vnode*, uint8_t required, bool) {
+int Access(Vnode* n, uint8_t required, bool) {
     if (required & 1) return -13;
-    if (!Admit()) return -13;
-    Done();
+    Session* c = SessionOf(n);
+    if (!c || !Admit(*c)) return -13;
+    Done(*c);
     return 0;
 }
 int Truncate(Vnode*, uint64_t) { return -30; }
@@ -93,11 +110,12 @@ void Close(Vnode* node) {
     if (!node || !node->priv) return;
     auto* view = static_cast<View*>(node->priv);
     const bool writable = view->writable;
+    Session& c = *view->session;
     kfree(view);
-    SpinLockAcquire(&lock);
-    --views;
-    if (writable) --writers;
-    SpinLockRelease(&lock);
+    SpinLockAcquire(&c.lock);
+    --c.views;
+    if (writable) --c.writers;
+    SpinLockRelease(&c.lock);
 }
 const VnodeOps ops = {.open = Open, .read = Read, .write = Write, .readdir = nullptr, .close = Close,
     .stat = Stat, .fsync = Fsync, .set_times = Times, .chmod = Chmod, .truncate = Truncate,
@@ -144,17 +162,18 @@ bool UsbSystemFsckSessionBegin(Device* adapter, const Process* child, BootFsckAc
         return false;
     const uint64_t blocks = DeviceBlockCount(adapter);
     if (!blocks || blocks > ~uint64_t{0} / 512) return false;
-    SpinLockAcquire(&lock);
-    const bool ok = phase == Phase::Unused && !views && !operations;
+    Session& c = For(access);
+    SpinLockAcquire(&c.lock);
+    const bool ok = c.phase == Phase::Unused && !c.views && !c.operations;
     if (ok) {
-        target = adapter;
-        targetAccess = access;
-        group = child->tgid;
-        incarnation = child->incarnation;
-        bytes = blocks * 512;
-        phase = Phase::Active;
+        c.target = adapter;
+        c.targetAccess = access;
+        c.group = child->tgid;
+        c.incarnation = child->incarnation;
+        c.bytes = blocks * 512;
+        c.phase = Phase::Active;
     }
-    SpinLockRelease(&lock);
+    SpinLockRelease(&c.lock);
     return ok;
 }
 
@@ -164,28 +183,29 @@ Vnode* UsbSystemFsckOpenLinux(uint64_t flags, int* error, BootFsckAccess access)
     constexpr uint64_t allowed = 3u | 0x80u | 0x800u | 0x8000u | 0x20000u | 0x80000u;
     if ((flags & ~allowed) || (flags & 3) == 3) { if (error) *error = -22; return nullptr; }
     const bool writable = (flags & 3) != 0;
-    SpinLockAcquire(&lock);
-    const bool admitted = phase == Phase::Active && targetAccess == access && Match(ProcessCurrent()) &&
-        views != ~uint32_t{0} && (!writable || (access == BootFsckAccess::UsbRepair && !writers));
-    if (admitted) { ++views; if (writable) ++writers; }
-    SpinLockRelease(&lock);
+    Session& c = For(access);
+    SpinLockAcquire(&c.lock);
+    const bool admitted = c.phase == Phase::Active && c.targetAccess == access && Match(c, ProcessCurrent()) &&
+        c.views != ~uint32_t{0} && (!writable || (Writable(access) && !c.writers));
+    if (admitted) { ++c.views; if (writable) ++c.writers; }
+    SpinLockRelease(&c.lock);
     if (!admitted) return nullptr;
     auto* view = static_cast<View*>(kmalloc(sizeof(View)));
     auto* node = view ? static_cast<Vnode*>(kmalloc(sizeof(Vnode))) : nullptr;
-    SpinLockAcquire(&lock);
-    const bool commit = node && phase == Phase::Active && Match(ProcessCurrent());
-    SpinLockRelease(&lock);
+    SpinLockAcquire(&c.lock);
+    const bool commit = node && c.phase == Phase::Active && Match(c, ProcessCurrent());
+    SpinLockRelease(&c.lock);
     if (!commit) {
         if (node) kfree(node);
         if (view) kfree(view);
-        SpinLockAcquire(&lock);
-        --views;
-        if (writable) --writers;
-        SpinLockRelease(&lock);
+        SpinLockAcquire(&c.lock);
+        --c.views;
+        if (writable) --c.writers;
+        SpinLockRelease(&c.lock);
         if (error) *error = node ? -13 : -12;
         return nullptr;
     }
-    *view = {writable};
+    *view = {writable, &c};
     *node = {};
     node->ops = &ops;
     node->type = VnodeType::File;
@@ -195,37 +215,41 @@ Vnode* UsbSystemFsckOpenLinux(uint64_t flags, int* error, BootFsckAccess access)
     return node;
 }
 
-bool UsbSystemFsckSessionEnd() {
-    SpinLockAcquire(&lock);
-    phase = Phase::Ended;
-    const bool quiet = !views && !operations;
-    SpinLockRelease(&lock);
+bool UsbSystemFsckSessionEnd(BootFsckAccess access) {
+    Session& c = For(access);
+    SpinLockAcquire(&c.lock);
+    c.phase = Phase::Ended;
+    const bool quiet = !c.views && !c.operations;
+    SpinLockRelease(&c.lock);
     return quiet;
 }
 
 void UsbSystemFsckCapture(const Process* writer, const char* text, uint32_t length) {
     if (!text || !length) return;
-    SpinLockAcquire(&lock);
-    const bool ours = phase == Phase::Active && Match(writer);
-    const bool log = targetAccess == BootFsckAccess::GenericReadOnly;
-    SpinLockRelease(&lock);
-    if (!ours) return;
-    SpinLockAcquire(&transcriptLock);
-    transcript.Append(text, length);
-    SpinLockRelease(&transcriptLock);
+    for (auto& c : sessions) {
+    SpinLockAcquire(&c.lock);
+    const bool ours = c.phase == Phase::Active && Match(c, writer);
+    const bool log = c.targetAccess == BootFsckAccess::GenericReadOnly;
+    SpinLockRelease(&c.lock);
+    if (!ours) continue;
+    SpinLockAcquire(&c.transcriptLock);
+    c.transcript.Append(text, length);
+    SpinLockRelease(&c.transcriptLock);
     if (log) {
         char line[161]{};
         const uint32_t count = length < sizeof(line) ? length : sizeof(line) - 1;
         __builtin_memcpy(line, text, count);
         KLog("generic-storage checker: %s", line);
     }
+    }
 }
 
-const char* UsbSystemFsckTranscriptText(uint32_t* length, bool* truncated) {
-    SpinLockAcquire(&transcriptLock);
-    if (length) *length = transcript.length;
-    if (truncated) *truncated = transcript.truncated;
-    SpinLockRelease(&transcriptLock);
-    return transcript.text;
+const char* UsbSystemFsckTranscriptText(uint32_t* length, bool* truncated, BootFsckAccess access) {
+    Session& c = For(access);
+    SpinLockAcquire(&c.transcriptLock);
+    if (length) *length = c.transcript.length;
+    if (truncated) *truncated = c.transcript.truncated;
+    SpinLockRelease(&c.transcriptLock);
+    return c.transcript.text;
 }
 }
