@@ -37,13 +37,18 @@ EFI_TCG2_PROTOCOL* BootTcg2Find(EFI_BOOT_SERVICES* bs)
 
 int BootTcg2ExtendPcr12(EFI_TCG2_PROTOCOL* tpm, const UINT8* payload, UINTN bytes)
 {
+    return BootTcg2ExtendPcr12Status(tpm, payload, bytes) == EFI_SUCCESS;
+}
+
+EFI_STATUS BootTcg2ExtendPcr12Status(EFI_TCG2_PROTOCOL* tpm, const UINT8* payload, UINTN bytes)
+{
     struct {
         EFI_TCG2_EVENT event;
         UINT8 tail[BROOK_SHA384_BYTES - 1];
     } packet = {0};
     const UINTN prefix = __builtin_offsetof(EFI_TCG2_EVENT, Event);
     if (!bytes || bytes > sizeof(packet) - prefix)
-        return 0;
+        return EFI_INVALID_PARAMETER;
     EFI_TCG2_EVENT* event = &packet.event;
     event->Size = (UINT32)(prefix + bytes);
     event->Header.HeaderSize = sizeof(event->Header);
@@ -53,7 +58,7 @@ int BootTcg2ExtendPcr12(EFI_TCG2_PROTOCOL* tpm, const UINT8* payload, UINTN byte
     UINT8* log = (UINT8*)&packet + prefix;
     for (UINTN i = 0; i < bytes; ++i) log[i] = payload[i];
     // EFI_VOLUME_FULL can mean the PCR changed while the event was discarded.
-    return tpm->HashLogExtendEvent(tpm, 0, (EFI_PHYSICAL_ADDRESS)payload, bytes, event) == EFI_SUCCESS;
+    return tpm->HashLogExtendEvent(tpm, 0, (EFI_PHYSICAL_ADDRESS)payload, bytes, event);
 }
 
 EFI_STATUS BootTcg2SubmitStatus(EFI_TCG2_PROTOCOL* tpm, const UINT8* command, UINT32 commandBytes,

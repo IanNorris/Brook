@@ -64,9 +64,30 @@ the production kernel's boot feature settings and leave the kernel's
 disposable `tpm-seal` path disabled. The owner signs the prefix and appends the 64-byte detached
 Ed25519 signature. The helper never handles a key.
 
-The loader considers version 2 for key delivery on a verified RTX root set
-or active RTX catalog entry. PREV, PREV2, catalog fallback, F5 recovery,
-Dell slots and the configured-file fallback boot with encrypted storage locked.
+The loader considers version 2 for key delivery on a verified RTX root,
+PREV or PREV2 stick set, or the active RTX catalog entry. Catalog fallback,
+F5 recovery, Dell slots and the configured-file fallback boot with encrypted
+storage locked. (Until 13 Dec, PREV and PREV2 were locked too; they unlock now
+because each set carries its own proof, below, under the same loader.)
+
+### Where the proof lives (13 Dec, reseal option B)
+
+For the selected stick set the loader reads, in order:
+
+1. the sidecar `ENCBOOT.BIN` (`PREV\ENCBOOT.BIN`, `PREV2\ENCBOOT.BIN`, or
+   `SETS/<id>/ENCBOOT.BIN` for a catalog entry);
+2. for a stick set, one line `ENCBOOT=<312 lowercase hex digits>` in that
+   set's `BROOK.CFG` (`PREV\BROOK.CFG`, `PREV2\BROOK.CFG`);
+3. a compiled `BROOK_BOOT_ENCRYPTION_PROOF`, root set only (transition
+   builds; no longer used by the RTX set builder).
+
+The RTX updater installs, archives and verifies `BROOK.CFG` with its pair,
+so the proof follows the pair into `PREV` and `PREV2` with no manifest change,
+and the loader binary is the same for every set. A kernel or INITRD push
+therefore leaves PCR 4 unchanged, and the TPM-only slot keeps unlocking. The
+line only transports bytes: it is verified exactly like a sidecar (compiled
+key, floor, this exact pair), and two `ENCBOOT=` lines, upper-case hex or a
+wrong length are rejected. The loader's configuration parser ignores the key.
 
 Before automated rollout, the updater must publish and verify the proof with
 its selected pair, preserving it when a slot moves. Before an authorized pair
@@ -100,6 +121,39 @@ Only a confirmed cap allows the caller to publish a key handoff.
 
 The normal loader calls the primitive through the volume provider only for
 an eligible version 2 pair with a configured volume identity.
+
+## Loader updates: TPM pre-seal (13 Dec, reseal option C)
+
+PCR 4 includes the firmware's Authenticode hash of the loader, so a new
+loader would normally need the recovery key once. Before an authorized
+promotion (`BOOT_STICK_LOADER_PROMOTE`, signed by the update signer) the
+production kernel seals an extra TPM-only slot for the staged loader:
+
+- The loader hands over, beside the key (timing bit 19, `BootTpmContext`, no
+  secrets), the PCR 4, 7 and 12 values it read after the authority event and
+  before the cap, and the SHA-256 digests of this boot's PCR 4 events from the
+  TCG2 log.
+- The kernel replays those digests and requires the result to equal PCR 4,
+  requires exactly one `EV_EFI_BOOT_SERVICES_APPLICATION` event whose digest
+  equals its own Authenticode hash of `EFI/BOOT/BOOTX64.EFI`, then replaces
+  that digest with the staged loader's hash (`src/shared/update/pcr4_prediction.h`).
+- It seals a new slot labelled `tpm-next` to {predicted PCR 4, PCR 7, PCR 12}
+  with transient TPM objects only (CreatePrimary, Create, FlushContext through
+  `tpm2::SealCommandAllowed`), writes it to a free header slot and commits the
+  header. The old slot stays, so the old loader still unlocks.
+- A refusal (no context, replay mismatch, no free slot, TPM error) is logged in
+  `/proc/brook_cryptvol` and never blocks the promotion; the next boot then
+  asks for the recovery key once and the loader reseals as before.
+
+PCR 7 and 12 are carried over, so the prediction holds only when the staged
+loader keeps the Secure Boot state, authority key, role and floor. A floor
+change still needs the recovery key once.
+
+On a confirmed root or catalog boot unlocked by a TPM-only slot whose policy
+matches the boot's PCRs, the kernel removes other TPM-only slots bound to the
+same TPM whose policy differs (an old loader's). It sends no TPM command and
+skips trial and fallback boots. The boot volume's VMK stays in kernel memory
+only when the loader supplied this context, so the header can be re-MACed.
 
 ## Bound volume and EFI credential provider
 

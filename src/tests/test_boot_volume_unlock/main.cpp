@@ -263,6 +263,10 @@ int main()
         assert(result.status == BootVolumeStatus::Ready && result.humanAuthenticated && result.recoveryKey);
         assert(result.reseal == brook::tpm2::ResealStep::Tpm && !result.enrolled);
         assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
+        // Option C context: PCRs read; not TPM-unlocked, not resealed; no log here.
+        const auto& context = volume.TpmContext();
+        assert(context.version == brook::BootTpmContextVersion && context.bytes == sizeof context);
+        assert(context.flags == brook::BootTpmPcrsValid && context.unlockSlot == -1 && !context.eventCount);
         assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.tpm.refused == 1);
         const auto& d = result.tpm;
         assert(!d.unlockRan && d.resealRan && d.step == brook::tpm2::ResealStep::Tpm);
@@ -359,8 +363,17 @@ int main()
         Fixture f;
         f.tpm.extendResult = EFI_VOLUME_FULL;
         BootUnlockedVolume volume;
-        assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::MeasurementFailed);
+        const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
+        assert(result.status == BootVolumeStatus::MeasurementFailed);
         assert(f.tpm.extended == 1 && !f.tpm.submitted && !f.timers && !volume.Key());
+        // The reason names the step and the firmware status (13 Dec).
+        const std::u16string why(result.reason);
+        assert(why.find(u"(step 3, status 0x") != std::u16string::npos);
+        char16_t expected[17];
+        for (unsigned i = 0; i < 16; ++i)
+            expected[i] = u"0123456789abcdef"[(uint64_t(EFI_VOLUME_FULL) >> (60 - 4 * i)) & 15];
+        expected[16] = 0;
+        assert(why.find(expected) != std::u16string::npos);
     }
     {
         Fixture f;

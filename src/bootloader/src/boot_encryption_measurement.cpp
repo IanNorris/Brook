@@ -13,9 +13,9 @@ bool BootEncryptionMeasurement::Measure(EFI_BOOT_SERVICES* bs, const boot_encryp
 {
     const bool fresh = state == State::New;
     state = State::Failed;
-    if (!fresh || !authority.Authorized()) return false;
+    if (!fresh || !authority.Authorized()) { failStep = 1; return false; }
     tpm = BootTcg2Find(bs);
-    if (!tpm) return false;
+    if (!tpm) { failStep = 2; return false; }
 
     uint8_t policy[sizeof(AuthorityDomain) + 32 + 8];
     for (unsigned i = 0; i < sizeof(AuthorityDomain); ++i) policy[i] = AuthorityDomain[i];
@@ -24,7 +24,12 @@ bool BootEncryptionMeasurement::Measure(EFI_BOOT_SERVICES* bs, const boot_encryp
     BrookUpdatePut32(policy + sizeof(AuthorityDomain) + 36, authority.MinimumVersion());
     uint8_t digest[BROOK_SHA384_BYTES];
     brook_sha384(digest, policy, sizeof(policy));
-    if (!BootTcg2ExtendPcr12(tpm, digest, sizeof(digest))) return false;
+    const EFI_STATUS extended = BootTcg2ExtendPcr12Status(tpm, digest, sizeof(digest));
+    if (extended != EFI_SUCCESS) {
+        failStep = 3;
+        failStatus = extended;
+        return false;
+    }
     state = State::Measured;
     return true;
 }

@@ -488,8 +488,17 @@ BootVolumeAttempt UnlockRtxBootVolume(EFI_HANDLE image, EFI_SYSTEM_TABLE* system
         return fail(BootVolumeStatus::Unqualified, u"Volume header flags or geometry are not usable.\r\n");
 
     BootEncryptionMeasurement measurement;
-    if (!measurement.Measure(bs, authority))
-        return fail(BootVolumeStatus::MeasurementFailed, u"TPM measurement of the boot authority failed.\r\n");
+    if (!measurement.Measure(bs, authority)) {
+        // "... failed (step S, status 0xNNNNNNNNNNNNNNNN)." for the screen and LOADER.TXT.
+        static char16_t why[] = u"TPM measurement of the boot authority failed (step 0, status 0x0000000000000000).\r\n";
+        constexpr unsigned stepAt = 51, statusAt = 63;
+        static_assert(statusAt + 16 < sizeof why / sizeof why[0]);
+        why[stepAt] = char16_t(u'0' + measurement.FailStep() % 10);
+        const uint64_t status = measurement.FailStatus();
+        for (unsigned i = 0; i < 16; ++i)
+            why[statusAt + i] = u"0123456789abcdef"[(status >> (60 - 4 * i)) & 15];
+        return fail(BootVolumeStatus::MeasurementFailed, why);
+    }
     MeasuredTransport transport(measurement, bs);
     LoaderEntropy entropy;
     entropy.rng = GetRng(bs);
