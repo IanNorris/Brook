@@ -481,6 +481,10 @@ void WmMinimizeWindow(int idx);
 
 // Restore a minimized window.
 void WmRestoreWindow(int idx);
+// Taskbar "Bring window here": move window idx (still `identity`), or the
+// dialog it is waiting on, fully into the work area of the output under the
+// global point (px, py); restore and focus it. Returns the moved slot or -1.
+int WmBringWindowHere(int idx, uint64_t identity, int32_t px, int32_t py);
 // Same cooperative close path for chrome, keyboard and semantic controls.
 bool WmRequestCloseWindow(int idx);
 

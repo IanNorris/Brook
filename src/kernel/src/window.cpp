@@ -2069,6 +2069,19 @@ bool WmMoveWindowRelativeToParent(Process* proc, uint32_t wmId,
     if (x > kMaxI16) x = kMaxI16;
     if (y < kMinI16) y = kMinI16;
     if (y > kMaxI16) y = kMaxI16;
+    // A transient dialog (focusable, unlike popups) opens fully inside the
+    // work area of its parent's output. Centring a dialog larger than its
+    // parent otherwise put it above and left of the screen (13 Dec, Save As).
+    if (child->focusable && !child->fullscreen && child->state == WindowState::Normal) {
+        OutputLayout layout;
+        CompositorGetOutputs(layout);
+        const uint32_t out = WindowOutputIndex(layout, *parent);
+        const WmRect area = WorkAreaForOutput(child->desktopMetrics(), OutputRectOrPrimary(layout, out),
+                                              out == 0 || !layout.enabled(out));
+        const DesktopRect fit = DesktopFitRect({x, y, child->outerWidth(), child->outerHeight()}, area);
+        x = fit.x;
+        y = fit.y;
+    }
 
     MoveWindowLocked(static_cast<int>(wmId) - 1, static_cast<int16_t>(x), static_cast<int16_t>(y));
     return true;
@@ -2297,6 +2310,84 @@ static void RestoreWindowLocked(int idx)
 
 void WmMinimizeWindow(int idx) { VfbGuard guard;MinimizeWindowLocked(idx); }
 void WmRestoreWindow(int idx) { VfbGuard guard;RestoreWindowLocked(idx); }
+
+// The dialog a window is waiting on: the topmost shown, focusable window
+// placed relative to it (WM_MOVE_RELATIVE latches captureParent), or -1.
+static int ActiveTransientLocked(int parent)
+{
+    const uint64_t identity = g_windows[parent].creationIdentity;
+    int best = -1;
+    for (unsigned i = 0; identity && i < WM_MAX_WINDOWS; ++i) {
+        const Window& w = g_windows[i];
+        if (int(i) == parent || !w.proc || !w.visible || !w.focusable || w.docked || w.captureParent != identity) continue;
+        if (best < 0 || w.zOrder > g_windows[best].zOrder) best = int(i);
+    }
+    return best;
+}
+
+// Taskbar "Bring window here": move the window, or the dialog it is waiting
+// on, fully into the work area of the output under (px, py) (global desktop
+// pixels), restore it if minimised and give it keyboard focus. Parent and
+// dialog stay paired: only their positions change. A window larger than the
+// work area keeps its top edge and right side in view.
+static int BringWindowHereLocked(int idx, int32_t px, int32_t py)
+{
+    if (idx < 0 || idx >= static_cast<int>(WM_MAX_WINDOWS)) return -1;
+    const Window& owner = g_windows[idx];
+    if (!owner.proc || !owner.visible || owner.docked) return -1;
+    int target = idx;
+    for (unsigned depth = 0; depth < WM_MAX_WINDOWS; ++depth) {
+        const int dialog = ActiveTransientLocked(target);
+        if (dialog < 0) break;
+        target = dialog;
+    }
+    Window& w = g_windows[target];
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    const int under = OutputIndexForPoint(layout, px, py);
+    const uint32_t out = under >= 0 ? uint32_t(under) : 0;
+    const OutputRect output = OutputRectOrPrimary(layout, out);
+    const WmRect area = WorkAreaForOutput(w.desktopMetrics(), output, out == 0 || !layout.enabled(out));
+    if (area.w <= 0 || area.h <= 0) return -1;
+    if (w.fullscreen) {
+        // Fullscreen covers its output: follow the pointer to the new one.
+        if (output.w >= WM_MIN_WIDTH && output.h >= WM_MIN_HEIGHT && output.w <= 32767 && output.h <= 32767 &&
+            ResizeWindowLocked(target, uint16_t(output.w), uint16_t(output.h))) {
+            w.x = static_cast<int16_t>(output.x);
+            w.y = static_cast<int16_t>(output.y);
+        }
+    } else if (w.state == WindowState::Maximized) {
+        const int border = w.noChrome ? 0 : int(w.metric(WM_BORDER_WIDTH));
+        const int title = w.noChrome ? 0 : int(w.metric(WM_TITLE_BAR_HEIGHT));
+        const int width = area.w - 2 * border, height = area.h - title - 2 * border;
+        if (width >= int(WM_MIN_WIDTH) && height >= int(WM_MIN_HEIGHT) && width <= 65535 && height <= 65535 &&
+            ResizeWindowLocked(target, uint16_t(width), uint16_t(height))) {
+            w.x = static_cast<int16_t>(area.x);
+            w.y = static_cast<int16_t>(area.y);
+        }
+    } else {
+        const DesktopRect fit = DesktopFitRect({w.x, w.y, w.outerWidth(), w.outerHeight()}, area);
+        MoveWindowLocked(target, static_cast<int16_t>(fit.x), static_cast<int16_t>(fit.y));
+    }
+    w.proc->fbDestX = w.clientX();
+    w.proc->fbDestY = w.clientY();
+    if (w.minimized) RestoreWindowLocked(target);
+    else FocusWindowLocked(target);
+    PointerActivateLocked(target);
+    SerialPrintf("WM: bring window here %d -> %d '%s' at (%d,%d) output=%u\n", idx, target, w.title, w.x, w.y, out);
+    CompositorMarkSceneChanged();
+    return target;
+}
+
+int WmBringWindowHere(int idx, uint64_t identity, int32_t px, int32_t py)
+{
+    if (idx < 0 || idx >= static_cast<int>(WM_MAX_WINDOWS)) return -1;
+    VfbGuard guard;
+    if (!identity || g_windows[idx].creationIdentity != identity) return -1;
+    const int moved = BringWindowHereLocked(idx, px, py);
+    if (moved >= 0) CompositorWake();
+    return moved;
+}
 
 #include "wm_request_close.inc"
 

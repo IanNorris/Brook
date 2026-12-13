@@ -105,6 +105,61 @@ static void LauncherSyncModel(const LauncherSnapshot& catalog)
     LauncherNoteLayout(firstCatalog);
 }
 
+// Search's "Switch to window" group: the taskbar's task list (visible,
+// focusable, undocked windows), most recently raised first. Private windows
+// are left out, so their titles never reach the shell. Read without the
+// window lock, as the taskbar capture does; activation revalidates.
+static void LauncherSyncWindows(const LauncherSnapshot& catalog)
+{
+    LauncherWindow windows[LauncherLimits::Windows];
+    uint32_t order[LauncherLimits::Windows];
+    uint32_t count = 0;
+    const bool mapped = catalog.generation == g_launcherModelGeneration;
+    for (unsigned i = 0; i < WM_MAX_WINDOWS; ++i) {
+        const Window& w = g_windows[i];
+        if (!w.proc || !w.visible || !w.focusable || w.docked || w.captureExcluded) continue;
+        const char* title = WindowDisplayTitle(w);
+        if (!title[0]) continue;
+        uint32_t at = count < LauncherLimits::Windows ? count : LauncherLimits::Windows;
+        while (at > 0 && order[at - 1] < w.zOrder) {
+            if (at < LauncherLimits::Windows) { windows[at] = windows[at - 1]; order[at] = order[at - 1]; }
+            --at;
+        }
+        if (at >= LauncherLimits::Windows) continue;
+        if (count < LauncherLimits::Windows) ++count;
+        LauncherWindow& entry = windows[at];
+        entry = {};
+        WmStrCopy(entry.title, title, sizeof(entry.title));
+        entry.identity = w.creationIdentity;
+        entry.slot = uint16_t(i);
+        entry.minimized = w.minimized;
+        entry.app = -1;
+        const auto* item = mapped ? FindLauncherWindowItem(catalog.items, catalog.count, w.taskbarCatalogId, w.appId) : nullptr;
+        for (uint32_t app = 0; item && app < g_launcherModel.AppCount() && entry.app < 0; ++app)
+            if (&catalog.items[g_launcherModelItem[app]] == item) entry.app = int16_t(app);
+        order[at] = w.zOrder;
+    }
+    g_launcherModel.SetWindows(windows, count);
+}
+
+// Restore (if minimised) and focus the window search offered, if it is
+// still the same task. Brook has one desktop per output and no virtual
+// workspaces, so there is nothing to switch first.
+static bool LauncherSwitchWindow(const LauncherWindow& target)
+{
+    if (target.slot >= WM_MAX_WINDOWS) return false;
+    VfbGuard guard;
+    const int idx = target.slot;
+    Window& w = g_windows[idx];
+    if (!w.proc || !w.visible || !w.focusable || w.docked || w.creationIdentity != target.identity) return false;
+    if (w.minimized) RestoreWindowLocked(idx);
+    else FocusWindowLocked(idx);
+    PointerActivateLocked(idx);
+    SerialPrintf("WM: launcher switch to window %d '%s'\n", idx, w.title);
+    CompositorMarkDirty();
+    return true;
+}
+
 // Read a regular config file of under `limit` bytes into text (terminated).
 // Shell context: the VFS may sleep.
 static LauncherPersistenceResult ConfigReadText(const char* configPath, char* text, uint32_t limit)
@@ -440,6 +495,13 @@ static void LauncherRun(const LauncherResult& r, const LauncherSnapshot& catalog
     }
     case LauncherCommand::Launch: LauncherLaunch(r.app, catalog); break;
     case LauncherCommand::Close: if (g_launcherOpen) WmLauncherToggle(); break;
+    case LauncherCommand::SwitchWindow: {
+        if (r.app < 0 || r.app >= int(g_launcherModel.OpenWindowCount())) return;
+        const LauncherWindow target = g_launcherModel.OpenWindow(uint32_t(r.app));
+        if (g_launcherOpen) WmLauncherToggle();
+        LauncherSwitchWindow(target);
+        break;
+    }
     case LauncherCommand::OpenSettings: {
         int settings = -1;
         for (uint32_t i = 0; i < g_launcherModel.AppCount() && settings < 0; ++i)
@@ -639,5 +701,8 @@ void WmLauncherKey(uint8_t scan, char ascii, uint8_t modifiers)
     LauncherReadGuard guard;
     if (guard.get().generation != g_launcherModelGeneration) LauncherSyncModel(guard.get());
     if (g_launcherPower.prompt() && key != LauncherKey::Escape) g_launcherPower.Reset();
+    // Typing searches the task list as it is now (the input path is the
+    // only writer of the model's windows; activation revalidates them).
+    LauncherSyncWindows(guard.get());
     LauncherRun(g_launcherModel.Key(key, ascii, mods), guard.get());
 }

@@ -198,7 +198,7 @@ uint32_t TaskbarPins::Serialize(char* out, uint32_t capacity) const
 }
 
 void LauncherModel::Init() {
-    appCount_ = keyCount_ = 0;
+    appCount_ = keyCount_ = windowCount_ = 0;
     taskbarPins_ = {};
     layoutEpoch_ = editEpoch_ = 0;
     undoVisible_ = false;
@@ -1088,6 +1088,45 @@ uint32_t LauncherModel::SearchCategories(uint16_t* out, uint32_t capacity) const
     return n;
 }
 
+void LauncherModel::SetWindows(const LauncherWindow* windows, uint32_t count) {
+    const bool selectedWindow = selected_ >= LauncherWindowItem;
+    const uint64_t kept = selectedWindow && uint32_t(selected_ - LauncherWindowItem) < windowCount_
+        ? windows_[selected_ - LauncherWindowItem].identity : 0;
+    windowCount_ = 0;
+    for (uint32_t i = 0; windows && i < count && windowCount_ < LL::Windows; ++i) {
+        LauncherWindow& w = windows_[windowCount_];
+        w = windows[i];
+        w.title[LL::WindowTitle - 1] = 0;
+        if (w.app >= int(appCount_)) w.app = -1;
+        if (w.title[0]) ++windowCount_;
+    }
+    if (!selectedWindow) return;
+    const int before = selected_;
+    selected_ = -1;
+    uint16_t matches[LL::Windows];
+    const uint32_t n = WindowResults(matches, LL::Windows);
+    for (uint32_t i = 0; i < n && selected_ < 0; ++i)
+        if (kept && windows_[matches[i]].identity == kept) selected_ = LauncherWindowItem + matches[i];
+    if (selected_ < 0 && query_[0]) {
+        uint16_t first[LL::Apps + LL::Windows];
+        if (ItemOrder(first, LL::Apps + LL::Windows)) selected_ = first[0];
+    }
+    // The owner refreshes every frame: scroll only when the selection moved.
+    if (selected_ >= 0 && selected_ != before) EnsureVisible();
+}
+
+uint32_t LauncherModel::WindowResults(uint16_t* out, uint32_t capacity) const {
+    if (!query_[0]) return 0;
+    uint32_t n = 0;
+    // Title prefix matches first; both groups keep the owner's order.
+    for (int pass = 0; pass < 2; ++pass)
+        for (uint32_t w = 0; w < windowCount_ && n < capacity; ++w) {
+            const int at = Find(windows_[w].title, query_);
+            if (at >= 0 && (at == 0) == (pass == 0)) out[n++] = uint16_t(w);
+        }
+    return n;
+}
+
 // --- lines --------------------------------------------------------------------
 
 uint32_t LauncherModel::Lines(LauncherLine* out, uint32_t capacity) const {
@@ -1129,8 +1168,18 @@ uint32_t LauncherModel::Lines(LauncherLine* out, uint32_t capacity) const {
         const uint32_t catN = SearchCategories(cats, LL::Categories);
         if (catN) { push(LauncherLineKind::Heading, -4, uint16_t(catN)); push(LauncherLineKind::Chips, -4, uint16_t(catN)); }
         const uint32_t hits = SearchResults(list, LL::Apps);
+        uint16_t windows[LL::Windows];
+        const uint32_t windowHits = WindowResults(windows, LL::Windows);
         if (hits) { push(LauncherLineKind::Heading, -3, uint16_t(hits)); rows(list, hits, 1); }
-        else if (!catN) push(LauncherLineKind::Empty, -3, 0);
+        else if (!catN && !windowHits) push(LauncherLineKind::Empty, -3, 0);
+        if (windowHits) {
+            push(LauncherLineKind::Heading, LauncherWindowsHeading, uint16_t(windowHits));
+            for (uint32_t i = 0; i < windowHits; ++i) {
+                LauncherLine* line = push(LauncherLineKind::Windows, LauncherWindowsHeading, 1, 1);
+                if (!line) break;
+                line->apps[0] = uint16_t(LauncherWindowItem + windows[i]);
+            }
+        }
         return n;
     }
     auto section = [&](int c, bool always) {
@@ -1153,7 +1202,7 @@ uint32_t LauncherModel::ItemOrder(uint16_t* out, uint32_t capacity) const {
     const uint32_t n = Lines(lines, LL::Lines);
     uint32_t count = 0;
     for (uint32_t i = 0; i < n; ++i)
-        if (lines[i].kind == LauncherLineKind::Apps)
+        if (lines[i].kind == LauncherLineKind::Apps || lines[i].kind == LauncherLineKind::Windows)
             for (uint32_t j = 0; j < lines[i].count && count < capacity; ++j) out[count++] = lines[i].apps[j];
     return count;
 }
@@ -1161,7 +1210,7 @@ uint32_t LauncherModel::ItemOrder(uint16_t* out, uint32_t capacity) const {
 int LauncherModel::LineHeight(const LauncherLine& line) const {
     switch (line.kind) {
     case LauncherLineKind::Heading: return viewport_.heading;
-    case LauncherLineKind::Apps: return viewport_.row;
+    case LauncherLineKind::Apps: case LauncherLineKind::Windows: return viewport_.row;
     case LauncherLineKind::Chips: return viewport_.chips;
     case LauncherLineKind::Empty: return viewport_.empty;
     }
@@ -1223,7 +1272,7 @@ int LauncherModel::SelectedLine() const {
     LauncherLine lines[LL::Lines];
     const uint32_t n = Lines(lines, LL::Lines);
     for (uint32_t i = 0; i < n; ++i)
-        if (lines[i].kind == LauncherLineKind::Apps)
+        if (lines[i].kind == LauncherLineKind::Apps || lines[i].kind == LauncherLineKind::Windows)
             for (uint32_t j = 0; j < lines[i].count; ++j) if (lines[i].apps[j] == selected_) return int(i);
     return -1;
 }
@@ -1284,6 +1333,10 @@ void LauncherModel::OpenMenu(uint32_t app, int32_t x, int32_t y, bool keyboard) 
 }
 
 LauncherResult LauncherModel::Activate(int app) {
+    if (app >= LauncherWindowItem) {
+        const int window = app - LauncherWindowItem;
+        return window < int(windowCount_) ? LauncherResult{LauncherCommand::SwitchWindow, window} : LauncherResult{};
+    }
     if (app < 0 || app >= int(appCount_)) return {};
     if (organising_) {
         selected_ = app;
@@ -1324,14 +1377,15 @@ LauncherResult LauncherModel::Key(LauncherKey key, char ch, uint8_t mods) {
     }
     if (key == LauncherKey::Char && (ch == 'z' || ch == 'Z') && (mods & LauncherModCtrl))
         return {LauncherCommand::Undo, -1};
-    if (key == LauncherKey::Char && ch == ' ' && (mods & LauncherModCtrl) && organising_ && selected_ >= 0) {
+    const bool selectedApp = selected_ >= 0 && selected_ < LauncherWindowItem;
+    if (key == LauncherKey::Char && ch == ' ' && (mods & LauncherModCtrl) && organising_ && selectedApp) {
         ToggleMarked(uint32_t(selected_));
         return changed;
     }
     if (key == LauncherKey::Rename) {
         const int category = RailView(uint32_t(rail_));
         if (section_ == LauncherSection::Rail && category >= 0) BeginEditor(uint32_t(category), false);
-        else if (section_ == LauncherSection::List && selected_ >= 0) BeginEditor(uint32_t(selected_), true);
+        else if (section_ == LauncherSection::List && selectedApp) BeginEditor(uint32_t(selected_), true);
         else return {};
         return changed;
     }
@@ -1353,8 +1407,8 @@ LauncherResult LauncherModel::Key(LauncherKey key, char ch, uint8_t mods) {
         default: return {};
         }
     }
-    uint16_t order[LL::Apps];
-    const uint32_t items = ItemOrder(order, LL::Apps);
+    uint16_t order[LL::Apps + LL::Windows];
+    const uint32_t items = ItemOrder(order, LL::Apps + LL::Windows);
     uint16_t tiles[LL::Pins];
     const uint32_t tileCount = query_[0] ? 0 : TopTiles(tiles, LL::Pins);
     auto requery = [&]() {
@@ -1362,8 +1416,8 @@ LauncherResult LauncherModel::Key(LauncherKey key, char ch, uint8_t mods) {
         section_ = LauncherSection::List;
         // The best match is selected (Enter opens it); a cleared query
         // starts the list afresh.
-        uint16_t first[LL::Apps];
-        selected_ = query_[0] && ItemOrder(first, LL::Apps) ? first[0] : -1;
+        uint16_t first[LL::Apps + LL::Windows];
+        selected_ = query_[0] && ItemOrder(first, LL::Apps + LL::Windows) ? first[0] : -1;
         keyboard_ = query_[0] != 0;
         return changed;
     };
@@ -1444,7 +1498,7 @@ LauncherResult LauncherModel::Key(LauncherKey key, char ch, uint8_t mods) {
             return {};
         }
         if (alt) {
-            if (query_[0] || selected_ < 0) return {};
+            if (query_[0] || !selectedApp) return {};
             return Step(uint32_t(selected_), d) ? changed : LauncherResult{};
         }
         const int at = position();
@@ -1495,7 +1549,7 @@ LauncherResult LauncherModel::Key(LauncherKey key, char ch, uint8_t mods) {
     }
     case LauncherKey::Menu:
         if (section_ == LauncherSection::Tiles && tileCount) { OpenMenu(tiles[tile_ % tileCount], -1, -1, true); return changed; }
-        if (section_ == LauncherSection::List && selected_ >= 0) { OpenMenu(uint32_t(selected_), -1, -1, true); return changed; }
+        if (section_ == LauncherSection::List && selectedApp) { OpenMenu(uint32_t(selected_), -1, -1, true); return changed; }
         return {};
     case LauncherKey::Enter:
         if (alt) return Key(LauncherKey::Menu);
@@ -1577,6 +1631,10 @@ LauncherResult LauncherModel::Press(const LauncherTarget& t, bool secondary, int
         if (t.index >= appCount_) return {};
         if (secondary) { selected_ = t.index; OpenMenu(t.index, x, y, false); return changed; }
         return Activate(t.index);
+    case LauncherTargetKind::Window:
+        if (secondary || t.index >= windowCount_) return {};
+        selected_ = LauncherWindowItem + t.index;
+        return Activate(selected_);
     case LauncherTargetKind::Rail:
         if (t.index >= RailRows()) return {};
         if (secondary) {

@@ -151,6 +151,8 @@ int VfsRenameAt(const VfsPath&, const VfsPath&, const char* source, const VfsPat
 }
 extern "C" void MouseSetPosition(int32_t,int32_t) {}
 extern "C" uint8_t MouseGetButtons() { return 0; }
+int32_t testMouseX=0,testMouseY=0;
+extern "C" void MouseGetPosition(int32_t* x,int32_t* y) { if(x)*x=testMouseX;if(y)*y=testMouseY; }
 uint64_t InputLatestSequence() { return 0; }
 Process* ProcessCurrent() { std::abort(); }
 int64_t UserMappingRemoveBacking(Process*,AddressSpaceState*,MappingBacking*) { std::abort(); }
@@ -1205,7 +1207,7 @@ int main() {
         const auto metrics = WmGetTaskbarMetrics();
         CHECK(WmSetTaskbarMetrics(metrics | BROOK_TASKBAR_DISK));
         const auto disk = GetTaskbarLayout(sw, sh).metrics[2];
-        CHECK(disk.w == WmMetric(44));
+        CHECK(disk.w == int(WmMetric(44)));
         fixtureDiskVolumes = 23;
         CHECK(WmTrayFlyoutPress(disk.x + 1, disk.y + 1, sw, sh) && WmDiskFlyoutSelected());
         const auto diskPopup = WmDiskPopupLayout(sw, sh);
@@ -1577,6 +1579,84 @@ int main() {
         g_launcherActive = &g_emptyLauncher;
     }
 
+    // Start search "Switch to window" (13 Dec walkthrough: "jot" found nothing
+    // while Mousepad had jot.txt open). Typing searches the live task list;
+    // Enter restores and focuses the window and closes the launcher. Private
+    // windows never reach the shell snapshot.
+    {
+        constexpr uint32_t sw = 1024, sh = 768;
+        testScreenW = sw; testScreenH = sh;
+        static LauncherSnapshot catalog{};
+        catalog = {};
+        catalog.generation = 3;
+        catalog.count = 1;
+        catalog.items[0].valid = catalog.items[0].isDesktopEntry = true;
+        WmStrCopy(catalog.items[0].title, "Mousepad", sizeof(catalog.items[0].title));
+        WmStrCopy(catalog.items[0].appId, "org.xfce.mousepad", sizeof(catalog.items[0].appId));
+        g_launcherActive = &catalog;
+        g_launcherModel.Init();
+        LauncherSyncModel(catalog);
+        auto* editor = static_cast<Process*>(std::calloc(1, sizeof(Process)));
+        CHECK(editor);
+        editor->pid = editor->tgid = 31; editor->incarnation = 310;
+        const int jot = WmCreateWindow(editor, 40, 40, 400, 300, "jot.txt - Mousepad");
+        const int secret = WmCreateWindow(editor, 60, 60, 400, 300, "jot vault");
+        const int other = WmCreateWindow(editor, 80, 80, 400, 300, "Terminal");
+        CHECK(jot >= 0 && secret >= 0 && other >= 0);
+        CHECK(WmSetAppIdById(editor, g_windows[jot].wmId, "org.xfce.mousepad"));
+        g_windows[secret].captureExcluded = true;
+        WmMinimizeWindow(jot);
+        WmSetFocus(other);
+        g_launcherLoaded = true;
+        WmLauncherToggle();
+        CHECK(g_launcherOpen);
+        WmLauncherKey(0x24, 'j', 0);
+        WmLauncherKey(0x18, 'o', 0);
+        WmLauncherKey(0x14, 't', 0);
+        bool sawJot = false; // earlier fixtures' windows may still be open
+        for (uint32_t i = 0; i < g_launcherModel.OpenWindowCount(); ++i) {
+            CHECK(g_launcherModel.OpenWindow(i).slot != secret); // the private window is left out
+            sawJot |= g_launcherModel.OpenWindow(i).slot == jot;
+        }
+        CHECK(sawJot);
+        uint16_t found[LauncherLimits::Windows];
+        CHECK(g_launcherModel.WindowResults(found, LauncherLimits::Windows) == 1);
+        const auto& offered = g_launcherModel.OpenWindow(found[0]);
+        CHECK(offered.slot == jot && offered.minimized && offered.app == 0);
+        CHECK(g_launcherModel.Selected() == LauncherWindowItem + found[0]);
+        static ChromeShellModel snapshot{};
+        WmCaptureLauncher(sw, sh, -1, -1, snapshot);
+        CHECK(snapshot.launcherModel.OpenWindowCount() == g_launcherModel.OpenWindowCount());
+        for (uint32_t i = 0; i < snapshot.launcherModel.OpenWindowCount(); ++i)
+            CHECK(strcmp(snapshot.launcherModel.OpenWindow(i).title, "jot vault"));
+        // The row is drawn and hit-tested where the frame lays it out.
+        const auto& frame = LauncherFrame(sw, sh, -1, -1);
+        DesktopRect row{};
+        for (uint32_t i = 0; i < frame.targetCount; ++i)
+            if (frame.targets[i].target.kind == LauncherTargetKind::Window) row = frame.targets[i].rect;
+        CHECK(row.w > 0 && ChromeLauncherHitTest(frame, row.x + 2, row.y + 2).kind == LauncherTargetKind::Window);
+        WmLauncherKey(0x1C, '\n', 0); // Enter
+        CHECK(!g_launcherOpen && !g_windows[jot].minimized && g_windows[jot].focused && g_focusedIdx == jot);
+        // A window that closed after it was offered is not activated.
+        WmLauncherToggle();
+        WmLauncherKey(0x14, 'T', 0);
+        WmLauncherKey(0x12, 'e', 0);
+        WmLauncherKey(0x13, 'r', 0);
+        CHECK(g_launcherModel.Selected() >= LauncherWindowItem);
+        LauncherWindow stale = g_launcherModel.OpenWindow(uint32_t(g_launcherModel.Selected() - LauncherWindowItem));
+        CHECK(stale.slot == other);
+        WmDestroyWindow(other);
+        CHECK(!LauncherSwitchWindow(stale));
+        WmLauncherKey(0x1C, '\n', 0); // re-searched: nothing left to switch to
+        CHECK(g_launcherOpen && g_launcherModel.Selected() < 0);
+        WmLauncherToggle();
+        WmDestroyWindow(jot); WmDestroyWindow(secret);
+        std::free(editor);
+        g_launcherOpen = g_launcherLoaded = false;
+        g_launcherActive = &g_emptyLauncher;
+        g_launcherModel.Init();
+    }
+
     // Taskbar actions use stable catalog IDs, not the identical window titles
     // or an old window slot whose incarnation has changed.
     {
@@ -1702,6 +1782,100 @@ int main() {
         WmSetMaximized(idx,false);
         CHECK(w.x==3700 && w.y==200 && w.clientW==900 && w.clientH==480);
         w.vfb=nullptr;WmDestroyWindow(idx);std::free(client);testSecondary={};
+    }
+
+    // 13 Dec walkthrough: a Save As dialog opened partly above and left of the
+    // work area. Transient dialogs (focusable windows placed relative to a
+    // parent) now open fully inside the work area of the parent's output;
+    // popups keep the client's position. "Bring window here" on the taskbar
+    // button rescues a dialog stranded on a display that went away.
+    {
+        constexpr uint32_t sw=1024,sh=768;testScreenW=sw;testScreenH=sh;testSecondary={};
+        auto* host=static_cast<Process*>(std::calloc(1,sizeof(Process)));CHECK(host);
+        host->pid=host->tgid=12;host->incarnation=120;
+        const int parent=WmCreateWindow(host,20,30,300,200,"jot.txt - Mousepad");
+        const int dialog=WmCreateWindow(host,0,0,700,500,"Save As");
+        const int popup=WmCreateWindow(host,0,0,120,80,"menu",1,false,false);
+        CHECK(parent>=0 && dialog>=0 && popup>=0);
+        auto& p=g_windows[parent];auto& d=g_windows[dialog];auto& m=g_windows[popup];
+        d.noChrome=m.noChrome=true;
+        const auto area=WorkAreaForOutput(d.desktopMetrics(),{0,0,sw,sh},true);
+        const auto inside=[&](const Window& w,const DesktopRect& a){
+            return w.x>=a.x && w.y>=a.y && w.x+int(w.outerWidth())<=a.x+a.w && w.y+int(w.outerHeight())<=a.y+a.h;
+        };
+        // waylandd centres the dialog on its parent: (300-700)/2, (200-500)/2.
+        CHECK(WmMoveWindowRelativeToParent(host,d.wmId,p.wmId,-200,-150));
+        CHECK(d.captureParent==p.creationIdentity && inside(d,area));
+        CHECK(d.x==area.x && d.y==area.y); // the least move: pinned to the top-left corner
+        // Fully inside already: the client's placement is kept exactly.
+        const int16_t px=p.clientX(),py=p.clientY();
+        CHECK(WmMoveWindowRelativeToParent(host,d.wmId,p.wmId,100,40));
+        CHECK(d.x==px+100 && d.y==py+40);
+        // Off the right and bottom edges: pulled back in.
+        CHECK(WmMoveWindowRelativeToParent(host,d.wmId,p.wmId,900,700) && inside(d,area));
+        CHECK(d.x+int(d.outerWidth())==area.x+area.w && d.y+int(d.outerHeight())==area.y+area.h);
+        // A popup (not focusable) is positioned exactly as asked.
+        CHECK(WmMoveWindowRelativeToParent(host,m.wmId,p.wmId,-50,-60));
+        CHECK(m.x==px-50 && m.y==py-60 && m.captureParent==p.creationIdentity);
+        CHECK(ActiveTransientLocked(parent)==dialog && ActiveTransientLocked(dialog)==-1);
+
+        // Stranded: the dialog was on a second display that went away. Client
+        // decorated windows are not clamped by the display change.
+        testSecondary={int32_t(sw),0,sw,sh};
+        WmMoveWindow(dialog,int16_t(sw+300),100);
+        CHECK(d.x==int(sw)+300);
+        testSecondary={};
+        WmApplyDisplaySize(sw,sh);
+        CHECK(d.x>=int(sw) && !inside(d,area));
+        // Its parent's taskbar button: "Bring window here" moves the dialog
+        // (not the parent) onto the display under the pointer, focused.
+        WmSetFocus(parent);
+        const auto layout=GetTaskbarLayout(sw,sh);
+        DesktopRect button{};
+        for(int i=0;i<layout.count;++i) if(layout.indices[i]==parent) button=layout.buttons[i];
+        CHECK(button.w>0);
+        CHECK(WmShellTrayPointer(sw,sh,button.x+2,button.y+2,true,1,0));
+        CHECK(g_taskbarContextMenu.open && g_taskbarContextMenu.window==parent && !g_taskbarContextMenu.key[0]);
+        CHECK(TaskbarContextMenuRowCount()==2);
+        {
+            static ChromeShellModel menuModel{};menuModel={};
+            WmShellSurface placed{};placed.kind=WmShellSurfaceKind::AppTrayMenu;
+            WmCaptureShellModel(placed,sw,sh,0,-1,-1,menuModel);
+            CHECK(menuModel.kind==ChromeShellKind::AppTrayMenu && menuModel.tray.menuCount==2);
+            CHECK(!menuModel.tray.menu[0].enabled); // no catalog entry: nothing to pin
+            CHECK(menuModel.tray.menu[1].enabled && !strcmp(menuModel.tray.menu[1].label,"Bring window here"));
+        }
+        const auto menu=TaskbarContextMenuRect(sw,sh);
+        const auto bringRow=ChromeTrayMenuRowRect(WmChromeStyle(),menu,1);
+        const int16_t parentX=p.x,parentY=p.y;
+        testMouseX=bringRow.x+4;testMouseY=bringRow.y+4;
+        CHECK(WmShellTrayPointer(sw,sh,bringRow.x+4,bringRow.y+4,true,0,0));
+        CHECK(!g_taskbarContextMenu.open);
+        CHECK(inside(d,area) && d.focused && g_focusedIdx==dialog);
+        CHECK(p.x==parentX && p.y==parentY && d.captureParent==p.creationIdentity);
+
+        // Minimised and on the other display: restored, focused, moved to the
+        // display under the pointer (the secondary here).
+        testSecondary={int32_t(sw),0,sw,sh};
+        const auto second=WorkAreaForOutput(p.desktopMetrics(),testSecondary,false);
+        WmMinimizeWindow(dialog);
+        WmMoveWindow(dialog,-900,-400);
+        CHECK(WmBringWindowHere(parent,p.creationIdentity,int32_t(sw)+50,50)==dialog);
+        CHECK(!d.minimized && d.focused && inside(d,second));
+        // A stale identity does nothing.
+        CHECK(WmBringWindowHere(parent,p.creationIdentity+1,10,10)==-1);
+        // Without a dialog the window itself moves; a maximized one fills the
+        // work area of the output under the pointer.
+        WmDestroyWindow(dialog);
+        p.vfb=reinterpret_cast<uint32_t*>(0x1000);
+        WmSetMaximized(parent,true);
+        CHECK(p.state==WindowState::Maximized && p.x==area.x);
+        CHECK(WmBringWindowHere(parent,p.creationIdentity,int32_t(sw)+50,50)==parent);
+        CHECK(p.state==WindowState::Maximized && p.x==second.x && p.y==second.y && p.outerWidth()==uint32_t(second.w));
+        Window::WmInputEvent drain[256]{};WmInputPop(&p,drain,256);
+        p.vfb=nullptr;
+        WmDestroyWindow(popup);WmDestroyWindow(parent);
+        std::free(host);testSecondary={};testMouseX=testMouseY=0;
     }
 
     // Fullscreen: the client covers the whole output without chrome, and while

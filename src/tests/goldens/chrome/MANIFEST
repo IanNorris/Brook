@@ -28,6 +28,7 @@ amber-glass-100-launcher-prompt af47da965e215f45
 amber-glass-100-launcher-rename-app 1c017ce4fef8d708
 amber-glass-100-launcher-search 44f1faaf5089b75b
 amber-glass-100-launcher-unsorted fa7f7937e1d3b3de
+amber-glass-100-launcher-windows 2ba611a463c57b97
 amber-glass-100-network-flyout 4334db7911e32307
 amber-glass-100-taskbar 8f833b5898fbfd15
 amber-glass-100-taskbar-default 4a383e15394248f9
@@ -84,6 +85,7 @@ glass-100-launcher-prompt 1b37a1d4f49828fd
 glass-100-launcher-rename-app 0702440cadd59341
 glass-100-launcher-search 28abedabd840eb5a
 glass-100-launcher-unsorted c53917eb02781c39
+glass-100-launcher-windows fe47a8c4f7abf14f
 glass-100-network-flyout a3a73f4a383ad764
 glass-100-snip-label 79b59fbb13840605
 glass-100-snip-toast 33e01fbf70f10275
@@ -144,6 +146,7 @@ glass-150-launcher-prompt e0ac435ebf73d2c9
 glass-150-launcher-rename-app 7081b7d071baca59
 glass-150-launcher-search 0ee93d77618a5894
 glass-150-launcher-unsorted f7856e7c9bbc0b02
+glass-150-launcher-windows 7a1cd63670782a52
 glass-150-network-flyout 91a8b68b5b759dc7
 glass-150-taskbar ab5ad7dbd3d1de15
 glass-150-taskbar-default 8167f69a6df3ccee
@@ -192,6 +195,7 @@ glass-200-launcher-prompt 89244732f896b315
 glass-200-launcher-rename-app 7b47f9a6db2b254b
 glass-200-launcher-search 9f6c14322c53d88c
 glass-200-launcher-unsorted 30f676357db8da64
+glass-200-launcher-windows e164d39a6530be21
 glass-200-network-flyout 610a49a903de44dd
 glass-200-snip-label 04ad239f78e84c70
 glass-200-snip-toast 4528d95ad9879075
@@ -235,6 +239,7 @@ glass-dark-100-launcher-prompt 1b37a1d4f49828fd
 glass-dark-100-launcher-rename-app 0702440cadd59341
 glass-dark-100-launcher-search 28abedabd840eb5a
 glass-dark-100-launcher-unsorted c53917eb02781c39
+glass-dark-100-launcher-windows fe47a8c4f7abf14f
 glass-dark-100-network-flyout a3a73f4a383ad764
 glass-dark-100-snip-label 79b59fbb13840605
 glass-dark-100-snip-toast 33e01fbf70f10275
@@ -278,6 +283,7 @@ glass-dark-150-launcher-prompt e0ac435ebf73d2c9
 glass-dark-150-launcher-rename-app 7081b7d071baca59
 glass-dark-150-launcher-search 0ee93d77618a5894
 glass-dark-150-launcher-unsorted f7856e7c9bbc0b02
+glass-dark-150-launcher-windows 7a1cd63670782a52
 glass-dark-150-network-flyout 91a8b68b5b759dc7
 glass-dark-150-taskbar ab5ad7dbd3d1de15
 glass-dark-150-taskbar-default 8167f69a6df3ccee
@@ -316,6 +322,7 @@ glass-dark-200-launcher-prompt 89244732f896b315
 glass-dark-200-launcher-rename-app 7b47f9a6db2b254b
 glass-dark-200-launcher-search 9f6c14322c53d88c
 glass-dark-200-launcher-unsorted 30f676357db8da64
+glass-dark-200-launcher-windows e164d39a6530be21
 glass-dark-200-network-flyout 610a49a903de44dd
 glass-dark-200-taskbar bdcaefc35cd232e8
 glass-dark-200-taskbar-default 284881c67392654a
@@ -354,6 +361,7 @@ glass-light-100-launcher-prompt bfbecc3997df8fe0
 glass-light-100-launcher-rename-app 65db3fc96cad19ae
 glass-light-100-launcher-search 6179ad05a71fd509
 glass-light-100-launcher-unsorted 0c4951d628f4ce3c
+glass-light-100-launcher-windows 49abfcaf46be6fae
 glass-light-100-network-flyout 3c58be6286a9967d
 glass-light-100-snip-label 9811508cb2e7e43e
 glass-light-100-snip-toast cdd7dce4ff15236c
@@ -397,6 +405,7 @@ glass-light-150-launcher-prompt afcfec51e96dc661
 glass-light-150-launcher-rename-app bf4831d667349b30
 glass-light-150-launcher-search 4099d6cc643856c3
 glass-light-150-launcher-unsorted 42bfaa0354363647
+glass-light-150-launcher-windows f7d6c8d85f372e8a
 glass-light-150-network-flyout 5b4d4468de034d88
 glass-light-150-taskbar 73c32c70c25c5958
 glass-light-150-taskbar-default eef3dfc27ed3eff9
@@ -436,6 +445,7 @@ glass-light-200-launcher-prompt 8a3194ede63cb11b
 glass-light-200-launcher-rename-app ebc022faee508ac1
 glass-light-200-launcher-search c9d9ba48d39990da
 glass-light-200-launcher-unsorted a5fe285e43371806
+glass-light-200-launcher-windows c2db8cd2948b4e2d
 glass-light-200-network-flyout 432c7b3b55ed8c63
 glass-light-200-taskbar 9826c780ed04d56c
 glass-light-200-taskbar-default faa584cbf84c7db5
@@ -474,6 +484,7 @@ magenta-glass-dark-100-launcher-prompt 2c1884dc717bc8a7
 magenta-glass-dark-100-launcher-rename-app b5c27aebb10a9b11
 magenta-glass-dark-100-launcher-search b9251f6c3b87e978
 magenta-glass-dark-100-launcher-unsorted c99ec41f77de376e
+magenta-glass-dark-100-launcher-windows 9fe2b85272f2ec18
 magenta-glass-dark-100-network-flyout 95101d7e31c34301
 magenta-glass-dark-100-taskbar 87f15721905d9e0f
 magenta-glass-dark-100-taskbar-default 41ea877554252a97
@@ -512,6 +523,7 @@ magenta-glass-light-100-launcher-prompt abef2a325eb119b9
 magenta-glass-light-100-launcher-rename-app d0a0e9ea0af3abe1
 magenta-glass-light-100-launcher-search 2c1071dc91a5f7b3
 magenta-glass-light-100-launcher-unsorted afe8560a78a9f91a
+magenta-glass-light-100-launcher-windows c9d451220240b290
 magenta-glass-light-100-network-flyout 4a1b7274b8ac1b4e
 magenta-glass-light-100-taskbar 4de326b4f9e18a65
 magenta-glass-light-100-taskbar-default c4d854cad266adbb
@@ -550,6 +562,7 @@ magenta-glass-mixed-100-launcher-prompt 2c1884dc717bc8a7
 magenta-glass-mixed-100-launcher-rename-app b5c27aebb10a9b11
 magenta-glass-mixed-100-launcher-search b9251f6c3b87e978
 magenta-glass-mixed-100-launcher-unsorted c99ec41f77de376e
+magenta-glass-mixed-100-launcher-windows 9fe2b85272f2ec18
 magenta-glass-mixed-100-network-flyout 95101d7e31c34301
 magenta-glass-mixed-100-taskbar 87f15721905d9e0f
 magenta-glass-mixed-100-taskbar-default 41ea877554252a97
@@ -588,6 +601,7 @@ magenta-opaque-dark-100-launcher-prompt 471759de763d141d
 magenta-opaque-dark-100-launcher-rename-app aa6a816f9d494e35
 magenta-opaque-dark-100-launcher-search 26fb49d473eeed78
 magenta-opaque-dark-100-launcher-unsorted 8ac59f52fb36783b
+magenta-opaque-dark-100-launcher-windows 11103ce8cce06218
 magenta-opaque-dark-100-network-flyout add4124169cca0cd
 magenta-opaque-dark-100-taskbar f31d6fabd8cc44bc
 magenta-opaque-dark-100-taskbar-default 7034afe9111f9da3
@@ -626,6 +640,7 @@ magenta-opaque-light-100-launcher-prompt 39df89f23eec94ad
 magenta-opaque-light-100-launcher-rename-app 00af28a88f8cad63
 magenta-opaque-light-100-launcher-search f79f381b5272bda9
 magenta-opaque-light-100-launcher-unsorted b3328e6b06f0b122
+magenta-opaque-light-100-launcher-windows 01251e8f7dafeb6a
 magenta-opaque-light-100-network-flyout 7249f85c5db56a95
 magenta-opaque-light-100-taskbar dfafb411831cd70f
 magenta-opaque-light-100-taskbar-default 74d66643c0f4117d
@@ -664,6 +679,7 @@ magenta-opaque-mixed-100-launcher-prompt 471759de763d141d
 magenta-opaque-mixed-100-launcher-rename-app aa6a816f9d494e35
 magenta-opaque-mixed-100-launcher-search 26fb49d473eeed78
 magenta-opaque-mixed-100-launcher-unsorted 8ac59f52fb36783b
+magenta-opaque-mixed-100-launcher-windows 11103ce8cce06218
 magenta-opaque-mixed-100-network-flyout add4124169cca0cd
 magenta-opaque-mixed-100-taskbar f31d6fabd8cc44bc
 magenta-opaque-mixed-100-taskbar-default 7034afe9111f9da3
@@ -712,6 +728,7 @@ opaque-dark-100-launcher-prompt 9dcda003de589702
 opaque-dark-100-launcher-rename-app b3a7ea0a5f9183ca
 opaque-dark-100-launcher-search 35e183a9763e79e5
 opaque-dark-100-launcher-unsorted 22bcfdff08315286
+opaque-dark-100-launcher-windows 6d5ad3f6393b3e94
 opaque-dark-100-network-flyout 562936a849197a51
 opaque-dark-100-snip-label ffeab454d81cd1a9
 opaque-dark-100-snip-toast 406be44cbc1e19f7
@@ -756,6 +773,7 @@ opaque-dark-150-launcher-prompt 9fe988bbe6820e60
 opaque-dark-150-launcher-rename-app 4d20469785eb1c0f
 opaque-dark-150-launcher-search 7daec088d2184946
 opaque-dark-150-launcher-unsorted 222749d3f296aa24
+opaque-dark-150-launcher-windows 7ed95a5d5138ddda
 opaque-dark-150-network-flyout edeebb76a3e207ce
 opaque-dark-150-taskbar cd936cf9d41e47ab
 opaque-dark-150-taskbar-default de099cc6ea41f654
@@ -797,6 +815,7 @@ opaque-dark-200-launcher-prompt 9f3a42fb1d7be864
 opaque-dark-200-launcher-rename-app 6d55b1b4bd6b60de
 opaque-dark-200-launcher-search c5b5ebd0e9c0ba7c
 opaque-dark-200-launcher-unsorted af4d78260a430168
+opaque-dark-200-launcher-windows b15c3d3281e2ad26
 opaque-dark-200-network-flyout 9abb7b11dd340a67
 opaque-dark-200-stats-app b074e8bb14f5c295
 opaque-dark-200-stats-compositor 744a538b022f9555
@@ -846,6 +865,7 @@ opaque-light-100-launcher-prompt 5fc25df727bec9f0
 opaque-light-100-launcher-rename-app b87c329bc2b78619
 opaque-light-100-launcher-search 7f579b84c70cde5c
 opaque-light-100-launcher-unsorted ce92f5bb427f5682
+opaque-light-100-launcher-windows 20bd6427f86ec167
 opaque-light-100-network-flyout a97d88e697cd1a2b
 opaque-light-100-snip-label f727df9caf0c2273
 opaque-light-100-snip-toast a94f98db6d87baba
@@ -892,6 +912,7 @@ opaque-light-150-launcher-prompt 2cf8c8c149eaaeb5
 opaque-light-150-launcher-rename-app 10c00337204c9977
 opaque-light-150-launcher-search 200af7c116ea2914
 opaque-light-150-launcher-unsorted 3085b272b4e9255b
+opaque-light-150-launcher-windows 20b885cbb89b717e
 opaque-light-150-network-flyout 883c5eb621edab5d
 opaque-light-150-stats-app 8e05b8b21bb74374
 opaque-light-150-stats-compositor 8087297a3e3c8fc5
@@ -941,6 +962,7 @@ opaque-light-200-launcher-prompt 0827555c2080be84
 opaque-light-200-launcher-rename-app 72a478373efb2f46
 opaque-light-200-launcher-search e10910543658d8bd
 opaque-light-200-launcher-unsorted 450fbffad666ab6d
+opaque-light-200-launcher-windows 6882ab1f5ec9240c
 opaque-light-200-network-flyout c645253dd94ab62b
 opaque-light-200-taskbar e1fe22bc243a0f69
 opaque-light-200-taskbar-default 9ca6ded45f82c977
@@ -979,6 +1001,7 @@ opaque-mixed-100-launcher-prompt 9dcda003de589702
 opaque-mixed-100-launcher-rename-app b3a7ea0a5f9183ca
 opaque-mixed-100-launcher-search 35e183a9763e79e5
 opaque-mixed-100-launcher-unsorted 22bcfdff08315286
+opaque-mixed-100-launcher-windows 6d5ad3f6393b3e94
 opaque-mixed-100-network-flyout 562936a849197a51
 opaque-mixed-100-snip-label ffeab454d81cd1a9
 opaque-mixed-100-snip-toast 406be44cbc1e19f7
@@ -1025,6 +1048,7 @@ opaque-mixed-150-launcher-prompt 9fe988bbe6820e60
 opaque-mixed-150-launcher-rename-app 4d20469785eb1c0f
 opaque-mixed-150-launcher-search 7daec088d2184946
 opaque-mixed-150-launcher-unsorted 222749d3f296aa24
+opaque-mixed-150-launcher-windows 7ed95a5d5138ddda
 opaque-mixed-150-network-flyout edeebb76a3e207ce
 opaque-mixed-150-taskbar cd936cf9d41e47ab
 opaque-mixed-150-taskbar-default de099cc6ea41f654
@@ -1063,6 +1087,7 @@ opaque-mixed-200-launcher-prompt 9f3a42fb1d7be864
 opaque-mixed-200-launcher-rename-app 6d55b1b4bd6b60de
 opaque-mixed-200-launcher-search c5b5ebd0e9c0ba7c
 opaque-mixed-200-launcher-unsorted af4d78260a430168
+opaque-mixed-200-launcher-windows b15c3d3281e2ad26
 opaque-mixed-200-network-flyout 9abb7b11dd340a67
 opaque-mixed-200-taskbar dcec7292e295933e
 opaque-mixed-200-taskbar-default 027807cf619e188d
@@ -1101,6 +1126,7 @@ teal-opaque-light-100-launcher-prompt 0acf1bbfd2e9daf7
 teal-opaque-light-100-launcher-rename-app 23387b9610af68ed
 teal-opaque-light-100-launcher-search 4f2ed4271c761db5
 teal-opaque-light-100-launcher-unsorted 270a14a131789830
+teal-opaque-light-100-launcher-windows 3fd35a801dd45e60
 teal-opaque-light-100-network-flyout dc9cac7a21d1a8af
 teal-opaque-light-100-taskbar deb711a0734fde25
 teal-opaque-light-100-taskbar-default 1b230bcdd3df1013

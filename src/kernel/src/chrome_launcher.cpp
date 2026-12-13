@@ -257,7 +257,7 @@ struct Builder {
         const char* q = m.Query();
         const int at = q[0] ? FindI(name, q) : -1;
         if (at < 0 || s.TextWidth(name, CF::Strong) > width) { ChromeElidedText(dl, s, CF::Body, x, y, name, ink, width); return; }
-        char part[LauncherLimits::NameLength];
+        char part[LauncherLimits::WindowTitle]; // app names and window titles
         int i = 0;
         for (; i < at && i + 1 < int(sizeof(part)); ++i) part[i] = name[i];
         part[i] = 0;
@@ -330,6 +330,30 @@ struct Builder {
         } else Name(tx, Center(r, CF::Body), m.Name(app), nameInk, width);
     }
 
+    // An open window (search): its app's icon, the title with the match, and
+    // the app's name (and whether it is minimised) below.
+    void WindowRow(const ChromeLauncherHit& h) {
+        const DesktopRect& r = h.rect;
+        const uint32_t index = h.target.index;
+        if (index >= m.OpenWindowCount()) return;
+        const LauncherWindow& w = m.OpenWindow(index);
+        const bool kb = m.KeyboardActive() && m.Section() == LauncherSection::List &&
+                        m.Selected() == LauncherWindowItem + int(index);
+        const bool hover = Hover(r) && Hover(ChromeLauncherListClip(f)) && !m.MenuOpen();
+        if (kb) { Rect(r, t.press, 6); Outline(r, t.hairline, 6); }
+        else if (hover) Rect(r, t.hover, 6);
+        const int icon = LPx(s, LM::RowIcon), x = r.x + LPx(s, 8), iy = r.y + (r.h - icon) / 2;
+        if (w.app >= 0) AppIcon(uint32_t(w.app), x, iy, icon, w.minimized);
+        else ChromeLauncherInitial(dl, s, x, iy, icon, LauncherColor::Slate, w.title);
+        char detail[LauncherLimits::NameLength + 16] = {};
+        Append(detail, sizeof(detail), w.app >= 0 ? m.Name(uint32_t(w.app)) : "Window");
+        if (w.minimized) Append(detail, sizeof(detail), " - minimised");
+        const int tx = x + icon + LPx(s, 10), width = Right(r) - LPx(s, 8) - tx;
+        const int nameH = s.Line(CF::Body), descH = s.Line(CF::Small), top = r.y + (r.h - nameH - descH) / 2;
+        Name(tx, top, w.title, t.ink, width);
+        ChromeElidedText(dl, s, CF::Small, tx, top + nameH, detail, t.ink3, width);
+    }
+
     void Heading(const LauncherLine& line, const DesktopRect& r) {
         int x = r.x + LPx(s, 8);
         const int dot = LPx(s, 8);
@@ -340,6 +364,7 @@ struct Builder {
             x += dot + LPx(s, 8);
             Upper(text, line.category >= 0 ? m.CategoryName(uint32_t(line.category)) : "Unsorted", sizeof(text));
         } else if (line.category == -4) Upper(text, "Categories", sizeof(text));
+        else if (line.category == LauncherWindowsHeading) Upper(text, "Switch to window", sizeof(text));
         else {
             Number(text, line.count);
             Append(text, sizeof(text), line.count == 1 ? " APP" : " APPS");
@@ -633,8 +658,10 @@ struct Builder {
             if (line.kind == LauncherLineKind::Heading) Heading(line, f.lineRects[i]);
             else if (line.kind == LauncherLineKind::Empty) EmptyLine(line, f.lineRects[i]);
         }
-        for (uint32_t i = 0; i < f.targetCount; ++i)
+        for (uint32_t i = 0; i < f.targetCount; ++i) {
             if (f.targets[i].target.kind == TK::Row) Row(f.targets[i]);
+            else if (f.targets[i].target.kind == TK::Window) WindowRow(f.targets[i]);
+        }
         for (uint32_t i = 0; i < f.targetCount; ++i) {
             const auto& h = f.targets[i];
             switch (h.target.kind) {
@@ -850,7 +877,8 @@ void ChromeLauncherFrameFor(const LauncherModel& m, const ChromeLauncherChrome& 
     const int colGap = LPx(s, 4);
     for (uint32_t i = 0; i < f.totalLines && f.lineCount < ChromeLauncherFrame::LineLimit; ++i) {
         const LauncherLine& line = all[i];
-        const int h = line.kind == LauncherLineKind::Heading ? f.viewport.heading : line.kind == LauncherLineKind::Apps ? f.viewport.row
+        const int h = line.kind == LauncherLineKind::Heading ? f.viewport.heading
+                    : line.kind == LauncherLineKind::Apps || line.kind == LauncherLineKind::Windows ? f.viewport.row
                     : line.kind == LauncherLineKind::Chips ? f.viewport.chips : f.viewport.empty;
         const DesktopRect shown = ChromeLauncherListClip(f);
         if (ly >= Bottom(shown)) break;
@@ -882,6 +910,8 @@ void ChromeLauncherFrameFor(const LauncherModel& m, const ChromeLauncherChrome& 
                 }
                 add({r.x + int(j) * (colW + colGap), r.y, colW, r.h}, TK::Row, app);
             }
+        } else if (line.kind == LauncherLineKind::Windows) {
+            add(r, TK::Window, uint32_t(line.apps[0] - LauncherWindowItem));
         } else if (line.kind == LauncherLineKind::Chips) {
             uint16_t cats[LauncherLimits::Categories];
             const uint32_t count = m.SearchCategories(cats, LauncherLimits::Categories);
@@ -1006,7 +1036,8 @@ LauncherTarget ChromeLauncherHitTest(const ChromeLauncherFrame& f, int32_t x, in
     for (uint32_t i = 0; i < f.targetCount; ++i) {
         const ChromeLauncherHit& h = f.targets[i];
         // List targets scroll: only their part inside the list is live.
-        if ((h.target.kind == TK::Row || h.target.kind == TK::Chip || h.target.kind == TK::MoveSuggested || h.target.kind == TK::SortSuggested ||
+        if ((h.target.kind == TK::Row || h.target.kind == TK::Window || h.target.kind == TK::Chip ||
+             h.target.kind == TK::MoveSuggested || h.target.kind == TK::SortSuggested ||
              h.target.kind == TK::CategorySection) && !ChromeLauncherListClip(f).contains(x, y)) continue;
         if (!h.rect.contains(x, y)) continue;
         if (after) *after = h.target.kind == TK::Tile ? x >= h.rect.x + h.rect.w / 2 : y >= h.rect.y + h.rect.h / 2;

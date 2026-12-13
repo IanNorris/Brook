@@ -621,6 +621,12 @@ alone, and can itself be undone.
 - Each result shows its category as a chip.
 - Results are ranked, so they cannot be reordered by drag. The right-click menu
   still works on them.
+- **Switch to window** (13 Dec) follows the app results: open windows from the
+  taskbar's task list whose title contains the query (title prefix first, then
+  most recently raised). Enter or a click restores a minimised window, focuses
+  it and closes the launcher. When no app matches, the best window is selected,
+  so typing “jot” and Enter returns to jot.txt. Private windows (capture
+  excluded) are never offered. Files and document contents are not indexed.
 
 ### Empty states
 

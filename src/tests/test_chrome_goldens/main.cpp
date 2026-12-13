@@ -349,6 +349,17 @@ void Launcher(const std::string& prefix, const ChromeStyle& s, uint32_t screenW,
         // Typed "ga": the Games category chip and ranked results with category chips.
         {"launcher-search", [](LauncherModel& m, const ChromeLauncherFrame&, ChromeLauncherChrome&) {
             m.Key(LauncherKey::Char, 'g'); m.Key(LauncherKey::Char, 'a'); }},
+        // Search finds open windows: "Switch to window" from the task list.
+        {"launcher-windows", [](LauncherModel& m, const ChromeLauncherFrame&, ChromeLauncherChrome&) {
+            LauncherWindow open[3]{};
+            std::strcpy(open[0].title, "jot.txt - Mousepad");
+            open[0].identity = 1; open[0].app = int16_t(m.FindApp("mousepad")); open[0].minimized = true;
+            std::strcpy(open[1].title, "Project jot - Text Editor");
+            open[1].identity = 2; open[1].app = int16_t(m.FindApp("edit"));
+            std::strcpy(open[2].title, "Downloads");
+            open[2].identity = 3; open[2].app = int16_t(m.FindApp(LauncherFilesAppId));
+            m.SetWindows(open, 3);
+            for (const char* q = "jot"; *q; ++q) m.Key(LauncherKey::Char, *q); }},
         // Nothing matches.
         {"launcher-nomatch", [](LauncherModel& m, const ChromeLauncherFrame&, ChromeLauncherChrome&) {
             for (const char* q = "zork"; *q; ++q) m.Key(LauncherKey::Char, *q); }},

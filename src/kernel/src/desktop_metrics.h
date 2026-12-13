@@ -140,6 +140,17 @@ inline DesktopWindowGeometry ReframeDesktopWindowOn(DesktopWindowGeometry g,
     }
     return g;
 }
+// Move an outer window rectangle the least distance that puts it fully
+// inside `area` (a work area). One larger than the area keeps its top edge
+// and its right side, where native caption controls are, in view.
+inline DesktopRect DesktopFitRect(DesktopRect r,const DesktopRect& area) {
+    if(area.w<=0 || area.h<=0) return r;
+    if(r.w>area.w || r.x+r.w>area.x+area.w) r.x=area.x+area.w-r.w;
+    if(r.w<=area.w && r.x<area.x) r.x=area.x;
+    if(r.h>area.h || r.y<area.y) r.y=area.y;
+    else if(r.y+r.h>area.y+area.h) r.y=area.y+area.h-r.h;
+    return r;
+}
 inline DesktopWindowGeometry ReframeDesktopWindow(DesktopWindowGeometry g,
         const DesktopMetrics& before,const DesktopMetrics& after,int screenW,int desktopH,bool clamp=true) {
     return ReframeDesktopWindowOn(g,before,after,0,0,screenW,desktopH,clamp);

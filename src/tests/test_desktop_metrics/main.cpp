@@ -104,6 +104,18 @@ static void checkSceneDamage() {
 int main() {
     checkSceneDamage();
     checkDesktopPointerRouting();
+    {
+        // Fit a window's outer rect into a work area with the least move.
+        const DesktopRect area{100,0,800,560};
+        auto same=[](DesktopRect a,DesktopRect b){return a.x==b.x&&a.y==b.y&&a.w==b.w&&a.h==b.h;};
+        CHECK(same(DesktopFitRect({200,50,300,200},area),{200,50,300,200}));   // inside: unchanged
+        CHECK(same(DesktopFitRect({-200,-150,700,500},area),{100,0,700,500})); // above and left
+        CHECK(same(DesktopFitRect({850,500,300,200},area),{600,360,300,200})); // right and below
+        CHECK(same(DesktopFitRect({2900,100,300,200},area),{600,100,300,200}));// on a removed display
+        // Larger than the area: top edge and right side stay in view.
+        CHECK(same(DesktopFitRect({0,-40,1000,700},area),{-100,0,1000,700}));
+        CHECK(same(DesktopFitRect({5,5,10,10},{0,0,0,0}),{5,5,10,10}));        // no area: unchanged
+    }
     CHECK(!DesktopMetricsFor(0)&&!DesktopMetricsFor(123)&&!DesktopMetricsFor(201));
     for (unsigned scale=100;scale<=200;scale+=5) {
         const auto* metrics=DesktopMetricsFor(scale);

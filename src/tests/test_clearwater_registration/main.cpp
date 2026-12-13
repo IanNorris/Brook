@@ -72,7 +72,7 @@ int main()
                   "raise DesktopBuildFeatures::RowCapacity (an optional-section change, no wire bump)");
 
     auto snapshot = std::make_unique<ShellSnapshot>();
-    std::memset(snapshot.get(), 0, sizeof(*snapshot));
+    std::memset(static_cast<void*>(snapshot.get()), 0, sizeof(*snapshot));
     snapshot->model.kind = ChromeShellKind::Taskbar;
     snapshot->model.mouseX = 17;
     snapshot->model.uptimeMs = 1234;

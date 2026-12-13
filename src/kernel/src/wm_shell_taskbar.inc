@@ -2476,11 +2476,14 @@ bool WmTaskbarStatsContains(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
     return !WmTaskbarHidden() && ChromeTaskbarStatsContains(GetTaskbarLayout(sw, sh), x, y);
 }
 
-// An app button's menu has one row (pin or unpin); the taskbar's own menu
-// (blank space, stats) has ChromeTaskbarMenuRows.
+// An app button's menu has pin or unpin, then "Bring window here" while the
+// button has a window; the taskbar's own menu (blank space, stats) has
+// ChromeTaskbarMenuRows.
+static constexpr int32_t TaskbarMenuPinRow = 0, TaskbarMenuBringRow = 1;
 static uint32_t TaskbarContextMenuRowCount()
 {
-    return g_taskbarContextMenu.taskManager ? ChromeTaskbarMenuRowCount : 1;
+    if (g_taskbarContextMenu.taskManager) return ChromeTaskbarMenuRowCount;
+    return g_taskbarContextMenu.window >= 0 ? 2 : 1;
 }
 
 static DesktopRect TaskbarContextMenuRect(uint32_t sw, uint32_t sh)
@@ -2494,19 +2497,22 @@ static bool TaskbarContextMenuValid(const LauncherSnapshot& catalog)
     const auto& menu = g_taskbarContextMenu;
     if (!menu.open || WmTaskbarHidden() || WmRestartPromptModal()) return false;
     if (menu.taskManager) return true;
-    if ((g_launcherModel.DesktopPins().Find(menu.key) >= 0) != menu.pinned) return false;
-    const auto* item = TaskbarCatalogItem(catalog, menu.key);
-    if (!item) return false;
+    if (menu.key[0] && (g_launcherModel.DesktopPins().Find(menu.key) >= 0) != menu.pinned) return false;
+    const auto* item = menu.key[0] ? TaskbarCatalogItem(catalog, menu.key) : nullptr;
+    if (!item && menu.key[0]) return false;
     if (menu.window < 0) return menu.pinned;
     if (menu.window >= int(WM_MAX_WINDOWS)) return false;
     const auto& w = g_windows[menu.window];
-    return w.proc && w.visible && w.creationIdentity == menu.identity && TaskbarWindowItem(w, catalog) == item;
+    return w.proc && w.visible && w.creationIdentity == menu.identity &&
+           (!menu.key[0] || TaskbarWindowItem(w, catalog) == item);
 }
 
 static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y, bool pressed, int button)
 {
     if (g_taskbarContextMenu.open) {
         bool openTaskManager = false;
+        int bring = -1;
+        uint64_t bringIdentity = 0;
         {
             LauncherReadGuard reader;
             VfbGuard guard;
@@ -2520,11 +2526,19 @@ static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32
             if (row >= 0 && menu.taskManager) {
                 const auto& chosen = ChromeTaskbarMenuRows[row];
                 if (chosen.enabled && chosen.id == int32_t(ChromeTaskbarMenuAction::TaskManager)) openTaskManager = true;
-            } else if (row == 0 && g_launcherModel.DesktopPins().Toggle(menu.key)) TaskbarNotePins();
+            } else if (row == TaskbarMenuPinRow && menu.key[0] && g_launcherModel.DesktopPins().Toggle(menu.key)) TaskbarNotePins();
+            else if (row == TaskbarMenuBringRow && menu.window >= 0) { bring = menu.window; bringIdentity = menu.identity; }
             if (row >= 0) SerialPrintf("WM: taskbar menu row=%d %s\n", row, menu.taskManager ? "taskbar" : "app");
             TaskbarContextMenuCloseLocked();
         }
         if (openTaskManager) WmOpenTaskManager();
+        if (bring >= 0) {
+            // The display under the pointer: the menu sits on it (global pixels).
+            int32_t px = 0, py = 0;
+            MouseGetPosition(&px, &py);
+            WmBringWindowHere(bring, bringIdentity, px, py);
+            CompositorMarkDirty();
+        }
         return true;
     }
     if (!pressed || button != 1 || WmWindowMenuOpen() || WmLauncherVisible() || WmTaskbarHidden() ||
@@ -2549,11 +2563,16 @@ static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32
             if (w && (!w->proc || !w->visible)) return false;
             const auto* item = w ? TaskbarWindowItem(*w, catalog) : TaskbarPinItem(catalog, unsigned(pin));
             const char* key = item ? TaskbarKeyForItem(catalog, item) : nullptr;
-            if (!key) return false;
-            WmStrCopy(menu.key, key, sizeof(menu.key));
-            menu.window = w ? target : -1;
-            menu.identity = w ? w->creationIdentity : 0;
-            menu.pinned = g_launcherModel.DesktopPins().Find(key) >= 0;
+            // A window with no catalog entry still offers "Bring window here".
+            if (!key && !w) return false;
+            WmStrCopy(menu.key, key ? key : "", sizeof(menu.key));
+            // A pin's button stands for its app's primary window while one runs.
+            int window = w ? target : -1;
+            if (!w && item) window = TaskbarPrimaryWindow(catalog, *item);
+            if (window >= 0 && g_windows[window].docked) window = -1; // the dock places it
+            menu.window = window;
+            menu.identity = window >= 0 ? g_windows[window].creationIdentity : 0;
+            menu.pinned = key && g_launcherModel.DesktopPins().Find(key) >= 0;
         }
         menu.x = x;
         menu.y = y;
@@ -2867,11 +2886,19 @@ static void WmCaptureAppTray(const WmShellSurface& surface, uint32_t sw, uint32_
                 for (uint32_t i = 0; i < ChromeTaskbarMenuRowCount; ++i) model.tray.menu[i] = ChromeTaskbarMenuRows[i];
                 return;
             }
-            model.tray.menuCount = 1;
-            auto& row = model.tray.menu[0];
+            model.tray.menuCount = TaskbarContextMenuRowCount();
+            auto& row = model.tray.menu[TaskbarMenuPinRow];
             row.id = 1;
-            row.enabled = g_taskbarContextMenu.pinned || g_launcherModel.DesktopPins().Count() < TaskbarPins::Capacity;
+            row.enabled = g_taskbarContextMenu.key[0] &&
+                (g_taskbarContextMenu.pinned || g_launcherModel.DesktopPins().Count() < TaskbarPins::Capacity);
             WmStrCopy(row.label, g_taskbarContextMenu.pinned ? "Unpin from taskbar" : "Pin to taskbar", sizeof(row.label));
+            if (model.tray.menuCount > uint32_t(TaskbarMenuBringRow)) {
+                auto& bring = model.tray.menu[TaskbarMenuBringRow];
+                bring = {};
+                bring.id = 2;
+                bring.enabled = true;
+                WmStrCopy(bring.label, "Bring window here", sizeof(bring.label));
+            }
             return;
         }
         model.popupPinnable = true;

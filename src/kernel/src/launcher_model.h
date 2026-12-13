@@ -27,6 +27,8 @@ struct LauncherLimits {
     static constexpr uint32_t Query = 40;
     static constexpr uint32_t Lines = 192;
     static constexpr uint32_t Results = Apps;
+    static constexpr uint32_t Windows = 16;     // open windows offered by search
+    static constexpr uint32_t WindowTitle = 64;
 };
 
 inline constexpr char TerminalAppKey[] = "terminal";
@@ -62,17 +64,29 @@ struct LauncherApp {
     char taskbarKey[LauncherLimits::KeyLength]; // exact catalog identity; empty when unavailable
 };
 
+// An open window search can switch to: the taskbar's live task list as the
+// owner fed it (SetWindows). The model matches titles only; identity is the
+// owner's, returned unchanged with SwitchWindow.
+struct LauncherWindow {
+    char title[LauncherLimits::WindowTitle];
+    uint64_t identity; // owner's window identity (creation identity)
+    uint16_t slot;     // owner's window slot
+    int16_t app;       // catalog index for the icon and app name, or -1
+    bool minimized;
+};
+
 // Lines of the app list, in display order.
 enum class LauncherLineKind : uint8_t {
     Heading,  // category (or Unsorted / results) caption with a count
     Apps,     // one or two app rows side by side
     Chips,    // matching categories, during search
     Empty,    // an empty-state message
+    Windows,  // one open window (apps[0]: LauncherWindowItem + window index), during search
 };
 struct LauncherLine {
     LauncherLineKind kind;
     uint8_t columns;     // Apps: 1 (search results, Unsorted) or 2
-    int16_t category;    // Heading/Empty: category index, -2 Unsorted, -3 results, -4 chip caption
+    int16_t category;    // Heading/Empty: category index, -2 Unsorted, -3 results, -4 chip caption, -5 windows
     uint16_t apps[2];    // catalog indices (Apps)
     uint16_t count;      // Heading: apps in it; Apps: apps on the line; Chips: chips
 };
@@ -89,11 +103,15 @@ enum class LauncherKey : uint8_t {
 static constexpr uint8_t LauncherModAlt = 1, LauncherModCtrl = 2, LauncherModShift = 4;
 
 // What a press or a key asks the owner to do. Redraw is implied by Changed.
-enum class LauncherCommand : uint8_t { None, Changed, Launch, Close, OpenSettings, Undo, TaskbarChanged };
+enum class LauncherCommand : uint8_t { None, Changed, Launch, Close, OpenSettings, Undo, TaskbarChanged, SwitchWindow };
 struct LauncherResult {
     LauncherCommand command = LauncherCommand::None;
-    int app = -1;  // Launch: catalog index
+    int app = -1;  // Launch: catalog index; SwitchWindow: window index (OpenWindow)
 };
+// List items (selection, ItemOrder) at or above this are open windows:
+// LauncherWindowItem + window index. Below it they are catalog indices.
+inline constexpr int LauncherWindowItem = int(LauncherLimits::Apps);
+static constexpr int LauncherWindowsHeading = -5;
 
 // What a pointer press landed on (from the builder's layout).
 enum class LauncherTargetKind : uint8_t {
@@ -101,12 +119,12 @@ enum class LauncherTargetKind : uint8_t {
     Settings, Restart, Shutdown, Confirm, Dismiss, CancelShutdown, Footer, ForceApps,
     Organise, NewCategory, EditCategory, RenameApp, MoveSuggested, SortSuggested,
     Editor, EditorSave, EditorCancel, EditorDelete, EditorColor, EditorIcon, Undo, ResetOrganisation, ClearSelection, CategorySection,
-    RetryShutdown, ForcePowerOff, ForceRestart, BootGenerations,
+    RetryShutdown, ForcePowerOff, ForceRestart, BootGenerations, Window,
 };
 struct LauncherTarget {
     LauncherTargetKind kind;
     bool operator==(const LauncherTarget& other) const { return kind == other.kind && index == other.index; }
-    uint16_t index; // TopTab: LauncherTop; Tile: tile slot; Rail: rail row; Row: catalog index; Chip: category; MenuItem: item
+    uint16_t index; // TopTab: LauncherTop; Tile: tile slot; Rail: rail row; Row: catalog index; Chip: category; MenuItem: item; Window: window index
 };
 
 // Heights the list is laid out with (device pixels), from the builder.
@@ -132,6 +150,16 @@ public:
     uint32_t AppCount() const { return appCount_; }
     const LauncherApp& App(uint32_t i) const { return apps_[i]; }
     int FindApp(const char* key) const;
+
+    // --- open windows (search "Switch to window") ---------------------------
+    // Replace the open windows. The keyboard selection follows its window by
+    // identity; a selected window that closed falls back to the best match.
+    void SetWindows(const LauncherWindow* windows, uint32_t count);
+    uint32_t OpenWindowCount() const { return windowCount_; }
+    const LauncherWindow& OpenWindow(uint32_t i) const { return windows_[i]; }
+    // Windows whose title contains the query (case-insensitive): title
+    // prefix first, then the owner's order. None without a query.
+    uint32_t WindowResults(uint16_t* out, uint32_t capacity) const;
 
     // --- layout ------------------------------------------------------------
     void ResetLayout();                // the seven default categories, default pins
@@ -213,7 +241,7 @@ public:
     const char* Query() const { return query_; }
     int View() const { return view_; }
     LauncherSection Section() const { return section_; }
-    int Selected() const { return selected_; }       // List: catalog index, or -1
+    int Selected() const { return selected_; }       // List: catalog index, LauncherWindowItem + window, or -1
     int SelectedTile() const { return tile_; }       // Tiles: slot
     int SelectedRail() const { return rail_; }       // Rail: row (0 All, 1.. categories, last Unsorted)
     bool KeyboardActive() const { return keyboard_; } // draw the keyboard selection
@@ -288,6 +316,8 @@ private:
     void NoticeMove(const char* name, int category);
 
     LauncherApp apps_[LauncherLimits::Apps];
+    LauncherWindow windows_[LauncherLimits::Windows];
+    uint32_t windowCount_;
     uint16_t appKey_[LauncherLimits::Apps];
     int16_t appCategory_[LauncherLimits::Apps];
     uint32_t appCount_;

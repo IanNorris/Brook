@@ -655,6 +655,81 @@ void WindowIdentity() {
     CHECK(FindLauncherWindowItem(legacy, 1, "", "example") == &legacy[0]);
 }
 
+
+LauncherWindow OpenWin(const char* title, uint64_t identity, uint16_t slot, int app, bool minimized = false) {
+    LauncherWindow w{};
+    std::snprintf(w.title, sizeof(w.title), "%s", title);
+    w.identity = identity;
+    w.slot = slot;
+    w.app = int16_t(app);
+    w.minimized = minimized;
+    return w;
+}
+
+// 13 Dec walkthrough: "jot" found nothing while an editor had jot.txt open.
+// Search offers a "Switch to window" group built from the live task list.
+void WindowSearch() {
+    auto m = Fresh();
+    const int edit = Idx(*m, "edit");
+    const LauncherWindow open[] = {
+        OpenWin("jot.txt - Text Editor", 41, 3, edit, true),
+        OpenWin("Downloads", 42, 5, Idx(*m, LauncherFilesAppId)),
+        OpenWin("Project JOT notes", 43, 7, -1),
+        OpenWin("", 44, 8, -1),               // untitled: never offered
+        OpenWin("Stale", 45, 9, 999),         // app beyond the catalog: no icon
+    };
+    m->SetWindows(open, 5);
+    CHECK(m->OpenWindowCount() == 4 && m->OpenWindow(3).app == -1);
+    uint16_t w[LauncherLimits::Windows];
+    CHECK(m->WindowResults(w, LauncherLimits::Windows) == 0); // no query, no windows
+
+    // No app matches; the title prefix ranks first, the rest keep their order.
+    Type(*m, "JOT");
+    CHECK(Results(*m).empty());
+    CHECK(m->WindowResults(w, LauncherLimits::Windows) == 2 && w[0] == 0 && w[1] == 2);
+    LauncherLine lines[LauncherLimits::Lines];
+    uint32_t n = m->Lines(lines, LauncherLimits::Lines);
+    CHECK(n == 3 && lines[0].kind == LauncherLineKind::Heading && lines[0].category == LauncherWindowsHeading &&
+          lines[0].count == 2);
+    CHECK(lines[1].kind == LauncherLineKind::Windows && lines[1].apps[0] == LauncherWindowItem + 0);
+    CHECK(lines[2].kind == LauncherLineKind::Windows && lines[2].apps[0] == LauncherWindowItem + 2);
+    // The best match is selected: Enter switches to it (minimised: the owner restores).
+    CHECK(m->Selected() == LauncherWindowItem);
+    auto r = m->Key(LauncherKey::Enter);
+    CHECK(r.command == LauncherCommand::SwitchWindow && r.app == 0 && m->OpenWindow(0).identity == 41);
+    // Down moves within the group; app-only keys ignore a window selection.
+    CHECK(m->Key(LauncherKey::Down).command == LauncherCommand::Changed && m->Selected() == LauncherWindowItem + 2);
+    CHECK(m->Key(LauncherKey::Menu).command == LauncherCommand::None && !m->MenuOpen());
+    CHECK(m->Key(LauncherKey::Rename).command == LauncherCommand::None && !m->EditorOpen());
+    // The task list changes under the selection: it follows its window.
+    const LauncherWindow reordered[] = {open[2], open[0]};
+    m->SetWindows(reordered, 2);
+    CHECK(m->Selected() == LauncherWindowItem + 0 && m->OpenWindow(0).identity == 43);
+    // The selected window closed: the best match is selected instead.
+    m->SetWindows(open, 1);
+    CHECK(m->Selected() == LauncherWindowItem + 0 && m->OpenWindow(0).identity == 41);
+    m->SetWindows(nullptr, 0);
+    CHECK(m->Selected() < 0 && m->Key(LauncherKey::Enter).command == LauncherCommand::None);
+    n = m->Lines(lines, LauncherLimits::Lines);
+    CHECK(n == 1 && lines[0].kind == LauncherLineKind::Empty);
+
+    // Apps rank above windows; a click on a window row switches.
+    m->SetWindows(open, 5);
+    m->Key(LauncherKey::Escape);
+    Type(*m, "text");
+    CHECK(Results(*m) == "Text Editor");
+    CHECK(m->Selected() == edit);
+    CHECK(m->Key(LauncherKey::Down).command == LauncherCommand::Changed && m->Selected() == LauncherWindowItem);
+    CHECK(m->Key(LauncherKey::Up).command == LauncherCommand::Changed && m->Selected() == edit);
+    r = m->Press({LauncherTargetKind::Window, 0}, false, 10, 10);
+    CHECK(r.command == LauncherCommand::SwitchWindow && r.app == 0);
+    CHECK(m->Press({LauncherTargetKind::Window, 0}, true, 10, 10).command == LauncherCommand::None);
+    CHECK(m->Press({LauncherTargetKind::Window, 9}, false, 10, 10).command == LauncherCommand::None);
+    CHECK(!m->BeginPointer({LauncherTargetKind::Window, 0}, 10, 10));
+    // A cleared query hides the group again.
+    m->Key(LauncherKey::Escape);
+    CHECK(m->WindowResults(w, LauncherLimits::Windows) == 0);
+}
 } // namespace
 
 int main() {
@@ -663,6 +738,7 @@ int main() {
     TaskbarDrag();
     Defaults();
     Search();
+    WindowSearch();
     Navigation();
     PinsAndRecent();
     Reorder();
