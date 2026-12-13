@@ -26,6 +26,8 @@ struct Ext2SyncProbe {
     uint32_t autoOps, pendingOps;
     uint64_t backgroundCount, backgroundNs;
     bool backingDirty, writeFailed, syncErrorPending;
+    // 13 Dec: syncs for O_SYNC/O_DSYNC writes and for O_APPEND log writes.
+    uint64_t osyncCount, osyncNs, logCount, logNs;
 };
 bool Ext2GetSyncProbe(uint8_t pdrv, Ext2SyncProbe& out);
 struct Ext2WritebackProbe {

@@ -1825,6 +1825,21 @@ static int SyncAll(bool shutdown)
 int VfsSync(Vnode* vn) { return vn ? VfsFsync(vn) : SyncAll(false); }
 int VfsSyncForShutdown() { return SyncAll(true); }
 
+int VfsWriteDurability(Vnode* vn, uint32_t statusFlags)
+{
+    if (!vn || !vn->ops || !(statusFlags & (0x1000u | 0x400u))) return 0;
+    if (!(statusFlags & 0x1000u))
+        return vn->ops->write_sync ? vn->ops->write_sync(vn, VfsWriteSyncMode::Append) : 0;
+    if (!vn->ops->write_sync) return VfsFsync(vn);
+    // As VfsFsync: shared-mapping pages first, then the backend's sync.
+    int result = 0;
+    if (vn->ops->file_object) {
+        if (auto* object = vn->ops->file_object(vn)) result = FileObjectWriteback(object, vn, 0, ~uint64_t{0});
+    }
+    const int synced = vn->ops->write_sync(vn, VfsWriteSyncMode::Sync);
+    return result ? result : synced;
+}
+
 int VfsFsync(Vnode* vn)
 {
     // Per-file durability: persist this file's data + on-disk directory

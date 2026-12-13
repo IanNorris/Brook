@@ -221,6 +221,9 @@ struct Ext2Mount {
     bool taggedReads;
     uint32_t readBurst;      // maximum coalesced data read in bytes
     uint32_t appendBlocks;   // file blocks per append transaction (Ext2AppendInodeData)
+    // Per-file log durability (13 Dec, cryptvol mounts): every O_APPEND write
+    // call ends with a sync, so a log loses at most its last write call.
+    bool logAppendSync;
     bool sequentialReads;
     uint32_t blockSize;      // bytes per block
     uint32_t blockShift;     // log2(blockSize)
@@ -350,10 +353,13 @@ struct Ext2DirentCacheEntry {
 };
 
 static uint32_t g_ext2AutoSyncOps = 256;
-// Optional override for stacked stream mounts (cryptvol /mnt/crypt) only:
-// boot feature ext2-crypt-auto-sync-ops or /etc/ext2-crypt-auto-sync-ops.
-// 0 = use g_ext2AutoSyncOps. A durability choice, off by default (12 Dec).
-static uint32_t g_ext2StackedAutoSyncOps = 0;
+// Sync interval for stacked stream mounts (cryptvol /mnt/crypt) only. 13 Dec
+// (Ian): default 4096 operations, about 16 MiB of appended data; O_SYNC,
+// O_APPEND logs, fsync, sync and unmount still sync at once. Override with
+// boot feature ext2-crypt-auto-sync-ops or /etc/ext2-crypt-auto-sync-ops
+// (1..65536; 256 restores the general interval).
+static constexpr uint32_t EXT2_STACKED_AUTO_SYNC_DEFAULT = 4096;
+static uint32_t g_ext2StackedAutoSyncOps = EXT2_STACKED_AUTO_SYNC_DEFAULT;
 #ifdef BROOK_HOST_TEST
 static constexpr bool g_ext2Reclaimable = true;
 #else
@@ -375,7 +381,7 @@ static uint32_t Ext2ParseAutoSyncOps(const char* value, uint32_t length) {
     }
     return result && result<=65536 ? result : 256;
 }
-enum class Ext2SyncReason { Mount, Auto, Fsync, Background };
+enum class Ext2SyncReason { Mount, Auto, Fsync, Background, OSync, LogAppend };
 
 struct Ext2OpenInode {
     Ext2Mount* mnt;
@@ -1038,6 +1044,8 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
     if(reason==Ext2SyncReason::Auto)++mnt->syncProbe.autoCount;
     else if(reason==Ext2SyncReason::Fsync)++mnt->syncProbe.fsyncCount;
     else if(reason==Ext2SyncReason::Background)++mnt->syncProbe.backgroundCount;
+    else if(reason==Ext2SyncReason::OSync)++mnt->syncProbe.osyncCount;
+    else if(reason==Ext2SyncReason::LogAppend)++mnt->syncProbe.logCount;
     else ++mnt->syncProbe.mountCount;
     Ext2RawBackend io{mnt};
     const bool bgdtWasDirty = mnt->bgdtDirty;
@@ -1108,6 +1116,8 @@ static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
         if(reason==Ext2SyncReason::Auto)mnt->syncProbe.autoNs+=elapsed;
         else if(reason==Ext2SyncReason::Fsync)mnt->syncProbe.fsyncNs+=elapsed;
         else if(reason==Ext2SyncReason::Background)mnt->syncProbe.backgroundNs+=elapsed;
+        else if(reason==Ext2SyncReason::OSync)mnt->syncProbe.osyncNs+=elapsed;
+        else if(reason==Ext2SyncReason::LogAppend)mnt->syncProbe.logNs+=elapsed;
         else mnt->syncProbe.mountNs+=elapsed;
     }
     return result;
@@ -3332,6 +3342,19 @@ static int Ext2VnodeFsync(Vnode* vn)
     return Ext2FsSyncReason(mnt,Ext2SyncReason::Fsync);
 }
 
+// O_SYNC/O_DSYNC: ext2 writes reach the device inside the write call, so a
+// full mount sync (bitmaps, descriptors, queued writes, FLUSH) makes the
+// data and the metadata needed to reach it durable. O_APPEND on a mount
+// with logAppendSync does the same once per write call; elsewhere it is a
+// no-op and the mount's automatic cadence applies.
+static int Ext2VnodeWriteSync(Vnode* vn, VfsWriteSyncMode mode)
+{
+    auto* mnt = static_cast<Ext2FilePriv*>(vn->priv)->mnt;
+    if (mode == VfsWriteSyncMode::Sync) return Ext2FsSyncReason(mnt, Ext2SyncReason::OSync);
+    if (!mnt->logAppendSync) return 0;
+    return Ext2FsSyncReason(mnt, Ext2SyncReason::LogAppend);
+}
+
 static FileObject* Ext2FileObject(Vnode* vn) {
     return &static_cast<Ext2FilePriv*>(vn->priv)->hold->file;
 }
@@ -3447,6 +3470,7 @@ static const VnodeOps g_ext2FileOps = {
     .space   = Ext2Space,
     .access  = Ext2VnodeAccess,
     .fallocate = Ext2FileFallocate,
+    .write_sync = Ext2VnodeWriteSync,
 };
 
 // Socket pins expose metadata and permissions, never file data or mappings.
@@ -3596,7 +3620,10 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
     // 64 KiB. Other devices, including BROOK_SYSTEM, keep 64 KiB for now.
     mnt->appendBlocks=(streamIo && !mnt->taggedReads && preferred>=(1<<20))?(1u<<20)>>blockShift:
         (64u*1024)>>blockShift;
-    if(mnt->appendBlocks>(64u*1024)>>blockShift && g_ext2StackedAutoSyncOps && !g_ext2SynchronousFallback)
+    // Stacked stream mounts (cryptvol): own sync cadence and log policy.
+    const bool stacked = mnt->appendBlocks > (64u*1024)>>blockShift;
+    mnt->logAppendSync = stacked;
+    if(stacked && g_ext2StackedAutoSyncOps && !g_ext2SynchronousFallback)
         mnt->syncProbe.autoOps=g_ext2StackedAutoSyncOps;
     mnt->blockCacheSlots=Ext2Mount::BLOCK_CACHE_SLOTS;
 #ifndef BROOK_HOST_TEST
@@ -5407,14 +5434,14 @@ void Ext2ConfigureAutoSync() {
     }
     const auto stacked = BootFeatureOverride("ext2-crypt-auto-sync-ops");
     if (stacked.data) {
-        g_ext2StackedAutoSyncOps = Ext2ParseBounded(stacked.data, stacked.size, 0, 65536, 0);
+        g_ext2StackedAutoSyncOps = Ext2ParseBounded(stacked.data, stacked.size, 1, 65536, EXT2_STACKED_AUTO_SYNC_DEFAULT);
         BootFeatureApplied("ext2-crypt-auto-sync-ops");
     } else {
         const auto size = option_from("opt/ext2-crypt-auto-sync-ops", "/etc/ext2-crypt-auto-sync-ops");
-        g_ext2StackedAutoSyncOps = Ext2ParseBounded(option, size, 0, 65536, 0);
+        g_ext2StackedAutoSyncOps = Ext2ParseBounded(option, size, 1, 65536, EXT2_STACKED_AUTO_SYNC_DEFAULT);
     }
-    if(g_ext2StackedAutoSyncOps)
-        SerialPrintf("ext2: stacked (cryptvol) mounts sync every %u operations\n",g_ext2StackedAutoSyncOps);
+    SerialPrintf("ext2: stacked (cryptvol) mounts sync every %u operations; O_APPEND writes sync per call\n",
+                 g_ext2StackedAutoSyncOps);
     const auto stream=FwCfgReadFile("opt/ext2-sequential-reads",option,sizeof(option));
     g_ext2SequentialReads=Ext2ParseBounded(option,stream,0,2,2);
     const auto age=option_from("opt/ext2-writeback-ms","/etc/ext2-writeback-ms");
