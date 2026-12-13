@@ -17,6 +17,7 @@
 #include "mount_namespace.h"
 #include "scheduler.h"
 #include "serial.h"
+#include "spinlock.h"
 #include "sync/kmutex.h"
 #include "usb_system.h"
 #include "vfs.h"
@@ -88,6 +89,19 @@ struct Guard {
     Guard() { if (!g_lockReady) { KMutexInit(&g_lock); g_lockReady = true; } KMutexLock(&g_lock); }
     ~Guard() { KMutexUnlock(&g_lock); }
 };
+
+// /proc/brook_volumes is generated inside open(), which holds VFS locks that a
+// mount in progress (holding g_lock) may be waiting for. The reader therefore
+// never waits for g_lock: when it is busy it gets the last complete table.
+struct TryGuard {
+    bool held;
+    TryGuard() { if (!g_lockReady) { KMutexInit(&g_lock); g_lockReady = true; } held = KMutexTryLock(&g_lock); }
+    ~TryGuard() { if (held) KMutexUnlock(&g_lock); }
+};
+constexpr uint32_t kSnapshotBytes = 16384;
+SpinLock g_snapshotLock;
+char g_snapshot[kSnapshotBytes];
+uint32_t g_snapshotUsed;
 
 void Copy(char* out, uint32_t capacity, const char* in) {
     uint32_t i = 0;
@@ -746,7 +760,15 @@ uint32_t VolumesFormat(char* out, uint32_t capacity) {
     uint32_t used = 0;
     auto put = [&](const char* text) { while (text && *text && used + 1 < capacity) out[used++] = *text++; };
     auto num = [&](uint64_t v) { char d[21]; int n = 0; do { d[n++] = char('0' + v % 10); v /= 10; } while (v); while (n) { char c[2] = {d[--n], 0}; put(c); } };
-    Guard guard;
+    TryGuard guard;
+    if (!guard.held) {
+        SpinLockAcquire(&g_snapshotLock);
+        used = g_snapshotUsed < capacity - 1 ? g_snapshotUsed : capacity - 1;
+        __builtin_memcpy(out, g_snapshot, used);
+        SpinLockRelease(&g_snapshotLock);
+        out[used] = 0;
+        return used;
+    }
     put("automount "); put(g_enabled ? "on" : "off"); put(" ("); put(g_enabledSource); put(")");
     put(" hotplug "); put(g_workerStarted ? "on" : "off");
     put(" mounts "); num(g_mounts); put(" removals "); num(g_removals);
@@ -761,6 +783,10 @@ uint32_t VolumesFormat(char* out, uint32_t capacity) {
         put(r.reason ? r.reason : "-"); put("\n");
     }
     out[used] = 0;
+    SpinLockAcquire(&g_snapshotLock);
+    g_snapshotUsed = used < kSnapshotBytes ? used : kSnapshotBytes;
+    __builtin_memcpy(g_snapshot, out, g_snapshotUsed);
+    SpinLockRelease(&g_snapshotLock);
     return used;
 }
 

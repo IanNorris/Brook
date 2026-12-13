@@ -800,6 +800,18 @@ static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t se
     }
     SerialPrintf("USB_SEAL_SELFTEST done\n");
 }
+
+// Disposable QEMU fixture only: a no-mount boot normally runs just the inline
+// console script; /etc/usb-seal-selftest-init runs /boot/INIT.RC instead so a
+// guest test can follow the self-test.
+bool UsbSealTestRunsBootInit() {
+    auto* marker=VfsOpen("/etc/usb-seal-selftest-init",VFS_O_STREAM);
+    if(!marker)return false;
+    VfsRelease(marker);
+    return true;
+}
+#else
+bool UsbSealTestRunsBootInit() { return false; }
 #endif
 
 void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {

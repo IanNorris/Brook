@@ -39,6 +39,8 @@ int UsbSystemFinalSync(int syncError);
 // refusal and starts the kernel console.
 bool UsbSystemRepairPending();
 bool UsbSystemStartRepair();
+// QEMU seal fixture builds only (BROOK_USB_SEAL_TEST_HOOKS); false otherwise.
+bool UsbSealTestRunsBootInit();
 // kernel.cpp: home preparation, repeated once the persistent home is bound.
 void UsbSystemPrepareDesktopHome();
 

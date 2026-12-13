@@ -1624,8 +1624,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #else
         if(usbSystemRequested && !usbSystemReady) {
             // A repair thread runs e2fsck, then the boot script or console.
-            if(!brook::UsbSystemRepairPending() || !brook::UsbSystemStartRepair())
-                brook::ShellExecString("set wm\nset vfb none\nkconsole\n");
+            if(!brook::UsbSystemRepairPending() || !brook::UsbSystemStartRepair()) {
+                if(brook::UsbSealTestRunsBootInit())brook::ShellExecBootInit();
+                else brook::ShellExecString("set wm\nset vfb none\nkconsole\n");
+            }
         } else brook::ShellExecBootInit();
 #endif
 #endif

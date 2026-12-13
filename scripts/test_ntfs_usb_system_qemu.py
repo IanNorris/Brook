@@ -131,19 +131,6 @@ def make_disk(output, probe_raw, ntfs_image):
     return disk, record
 
 
-QCODES = {" ": "spc", "-": "minus", "/": "slash", ".": "dot", "\n": "ret"}
-
-
-def type_text(qmp, text):
-    for char in text:
-        if char.isupper():
-            keys = ["shift", char.lower()]
-        else:
-            keys = [QCODES.get(char, char)]
-        qmp.call("send-key", keys=[{"type": "qcode", "data": k} for k in keys])
-        time.sleep(0.05)
-
-
 def make_sticks(folder):
     """RWSTICK: MBR with one 32 MiB FAT16 at 1 MiB. READSTICK: FAT32 superfloppy."""
     rw_part, rw = folder / "rwstick-part.img", folder / "rw-stick.raw"
@@ -180,17 +167,20 @@ def boot(name, args, fixtures, manifest):
     initrd = probe / "payload/INITRD.IMG"
     disk, record = make_disk(folder, probe / "probe.raw", fixtures / "main.img")
     files = {"ETC/usb-system": record, "ETC/usb-system-no-mount": "1\n", "ETC/usb-seal-selftest": "1\n",
-             "ETC/usb-hotplug": "1\n"}
+             "ETC/usb-hotplug": "1\n", "ETC/usb-seal-selftest-init": "1\n"}
     for target, text in files.items():
         path = folder / target.replace("/", "_")
         path.write_text(text)
         run("mcopy", "-o", "-i", initrd, path, f"::{target}")
-    # A no-mount USB-system boot runs no INIT.RC (only the inline kconsole
-    # script), so the host types the launch into the Kernel Console.
+    # A no-mount USB-system boot runs only the inline console script unless
+    # the fixture-only /etc/usb-seal-selftest-init asks for /boot/INIT.RC.
     guest = folder / "VOLRW.ELF"
     run(os.environ["MUSL_CC"], "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
         ROOT / "src/tests/test_volume_rw_guest/main.c", "-o", guest)
-    run("mcopy", "-o", "-i", initrd, guest, "::BOOT/VOLRW.ELF")
+    startup = folder / "INIT.RC"
+    startup.write_text("set wm\nset vfb none\nkconsole\nrun --console --uid 0 /boot/VOLRW.ELF\n")
+    for path, target in ((startup, "BOOT/INIT.RC"), (guest, "BOOT/VOLRW.ELF")):
+        run("mcopy", "-o", "-i", initrd, path, f"::{target}")
     run("mcopy", "-o", "-i", f"{disk}@@{P1[0] * SECTOR}", initrd, "::INITRD.IMG")
     sticks = make_sticks(folder)
     stick_before = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in sticks.items()}
@@ -229,20 +219,11 @@ def boot(name, args, fixtures, manifest):
         try:
             deadline = time.monotonic() + 420
             inserted = removed = False
-            typed_at = None
             while time.monotonic() < deadline and vm.poll() is None:
                 text = serial.read_text(errors="replace") if serial.exists() else ""
                 if qmp is None and sock.exists():
                     qmp = Qmp(sock)
                 ready = "USB_SEAL_SELFTEST done" in text
-                if ready and qmp and "BOOT: desktop presented" in text and "VOLRW_START" not in text and (
-                        typed_at is None or time.monotonic() - typed_at > 30):
-                    time.sleep(3)
-                    type_text(qmp, "run --console --uid 0 /boot/VOLRW.ELF\n")
-                    typed_at = time.monotonic()
-                    time.sleep(2)
-                    qmp.call("screendump", filename=str(folder / f"typed-{len(events)}.ppm"))
-                    events.append(("typed", round(typed_at - started, 1)))
                 if ready and not inserted and "VOLRW_INSERT_NOW" in text and qmp:
                     qmp.call("device_add", driver="usb-storage", bus="usb.0", port="2", drive="rwstick", id="rw-stick")
                     qmp.call("device_add", driver="usb-storage", bus="usb.0", port="3", drive="readstick", id="read-stick")
@@ -253,7 +234,13 @@ def boot(name, args, fixtures, manifest):
                     qmp.call("device_del", id="read-stick")
                     removed = True
                     events.append(("removed", round(time.monotonic() - started, 1)))
-                if "VOLRW_QEMU_PASS" in text or "VOLRW_QEMU_FAIL" in text or len(events) > 4:
+                if inserted and "VOLRW_MOUNTED" not in text and time.monotonic() - started - events[0][1] > 60:
+                    # Stuck: ask for the kernel's non-destructive hang dump (Ctrl+Shift+ScrollLock).
+                    qmp.call("send-key", keys=[{"type": "qcode", "data": k} for k in ("ctrl", "shift", "scroll_lock")])
+                    events.append(("hang-dump", round(time.monotonic() - started, 1)))
+                    time.sleep(8)
+                    break
+                if "VOLRW_QEMU_PASS" in text or "VOLRW_QEMU_FAIL" in text:
                     time.sleep(3)
                     break
                 time.sleep(0.3)
