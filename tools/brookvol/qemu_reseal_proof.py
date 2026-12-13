@@ -399,7 +399,7 @@ def checks(verdict, hashes):
     def cryptvol(stage, prefix):
         return [line for line in verdict.get(stage, {}).get("cryptvol", []) if line.startswith(prefix)]
 
-    preseal = " ".join(cryptvol("preseal", "tpm pre-seal"))
+    preseal = (cryptvol("preseal", "tpm pre-seal") or [""])[-1]  # after the preseal command
     predicted = preseal.split("pcr4=")[-1].split()[0] if "pcr4=" in preseal else None
     c = {}
     c["authenticode_L1_matches_firmware"] = ctx("kernel").get("app") == hashes["L1"]["authenticode"]
