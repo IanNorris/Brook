@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
@@ -168,6 +169,31 @@ static void expect_user_readable(const char* dir, const char* name)
     } else printf("VOLQA_UID1000_OK %s\n", dir);
 }
 
+// umount2(path, 0) as the desktop user (uid 1000), as Files' eject runs it.
+static int user_umount(const char* path)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(200);
+        _exit(umount2(path, 0) == 0 ? 0 : errno);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 255;
+}
+
+static void expect_writable(const char* dir, const char* name, const char* text)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) { fail("rw-create", path, errno); return; }
+    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) fail("rw-write", path, errno);
+    if (fsync(fd)) fail("rw-fsync", path, errno);
+    close(fd);
+    expect_file(dir, name, text);
+}
+
 static bool contains(const char* path, const char* needle)
 {
     char* text = slurp(path, NULL);
@@ -183,13 +209,16 @@ static double now(void)
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-static bool wait_labels(const char* a, const char* b, bool mounted, double seconds)
+static bool wait_labels(const char* const* labels, int count, bool mounted, double seconds)
 {
     const double end = now() + seconds;
     while (now() < end) {
-        struct Row row;
-        const bool hasA = find_row(NULL, a, &row), hasB = find_row(NULL, b, &row);
-        if (mounted ? (hasA && hasB) : (!hasA && !hasB)) return true;
+        int matched = 0;
+        for (int i = 0; i < count; ++i) {
+            struct Row row;
+            if (find_row(NULL, labels[i], &row) == mounted) ++matched;
+        }
+        if (matched == count) return true;
         usleep(200 * 1000);
     }
     return false;
@@ -202,16 +231,21 @@ int main(void)
     dump("/proc/brook_volumes");
     dump("/proc/self/mountinfo");
 
-    // Boot-time volumes.
+    // Boot-time volumes. virtio0 carries NTFS and Microsoft basic-data GPT
+    // types: everything on it is read-only, even the allowlisted FAT32.
     expect_mount("virtio0p1", "/media/BrookNTFS", "ro");
-    expect_mount("virtio0p2", "/media/DATA FAT", "rw");
+    expect_mount("virtio0p2", "/media/DATA FAT", "ro");
     expect_mount("virtio0p3", "/media/FLOPPY", "ro");    // ext2, labelled like virtio1
     expect_skipped("virtio0p4", "ext4");
-    expect_mount("virtio1", "/media/FLOPPY-2", "ro");    // FAT superfloppy, de-duplicated
+    expect_mount("virtio1", "/media/FLOPPY-2", "ro");    // FAT superfloppy, opted out (/etc/brook-volumes-ro)
     expect_skipped("usb0", "Brook boot medium");          // the UEFI probe stick (no loader stick record)
+    struct Row row = {0};
+    if (find_row("virtio0p2", NULL, &row) && !strstr(row.reason, "Windows disk")) fail("windows-reason", row.reason, 0);
+    if (find_row("virtio1", NULL, &row) && !strstr(row.reason, "brook-volumes-ro")) fail("optout-reason", row.reason, 0);
+    // A plain MBR FAT stick is read-write by default; this boot only reads it.
     struct Row usb = {0};
     if (!find_row(NULL, "USBSTICK", &usb)) fail("usb-mbr-missing", "USBSTICK", 0);
-    else expect_mount(usb.device, "/media/USBSTICK", "ro");
+    else expect_mount(usb.device, "/media/USBSTICK", "rw");
     struct statfs fs;
     if (statfs("/media/BrookNTFS", &fs) || (unsigned long)fs.f_type != 0x5346544eul) fail("ntfs-statfs", "/media/BrookNTFS", errno);
     expect_file("/media/BrookNTFS", "small/one", "1");
@@ -220,29 +254,24 @@ int main(void)
     expect_file("/media/FLOPPY-2", "floppy.txt", "superfloppy\n");
     expect_file("/media/USBSTICK", "usb.txt", "usb mbr stick\n");
     expect_read_only("/media/BrookNTFS");
+    expect_read_only("/media/DATA FAT");
     expect_read_only("/media/FLOPPY");
     expect_read_only("/media/FLOPPY-2");
-    expect_read_only("/media/USBSTICK");
     expect_user_readable("/media/BrookNTFS", "small/one");
     expect_user_readable("/media/DATA FAT", "data.txt");
     expect_user_readable("/media/FLOPPY", "hello.txt");
     expect_user_readable("/media/FLOPPY-2", "floppy.txt");
 
-    // The allowlisted FAT32 partition is writable.
-    int fd = open("/media/DATA FAT/rw-proof.txt", O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    const char proof[] = "written by brook automount\n";
-    if (fd < 0) fail("rw-create", "/media/DATA FAT/rw-proof.txt", errno);
-    else {
-        if (write(fd, proof, sizeof(proof) - 1) != (ssize_t)(sizeof(proof) - 1)) fail("rw-write", "rw-proof.txt", errno);
-        if (fsync(fd)) fail("rw-fsync", "rw-proof.txt", errno);
-        close(fd);
-        expect_file("/media/DATA FAT", "rw-proof.txt", proof);
-    }
-
-    // mountinfo/mounts escape the space; the GIO-visible rows are read-only.
-    if (!contains("/proc/self/mountinfo", " /media/DATA\\040FAT rw")) fail("mountinfo-escape", "DATA FAT", 0);
-    if (!contains("/proc/mounts", " /media/DATA\\040FAT fatfs rw")) fail("mounts-escape", "DATA FAT", 0);
+    // mountinfo/mounts escape the space.
+    if (!contains("/proc/self/mountinfo", " /media/DATA\\040FAT ro")) fail("mountinfo-escape", "DATA FAT", 0);
+    if (!contains("/proc/mounts", " /media/DATA\\040FAT fatfs ro")) fail("mounts-escape", "DATA FAT", 0);
     if (!contains("/proc/self/mountinfo", " /media/FLOPPY-2 ro")) fail("mountinfo-ro", "FLOPPY-2", 0);
+    if (!contains("/proc/self/mountinfo", " /media/USBSTICK rw")) fail("mountinfo-rw", "USBSTICK", 0);
+    // The desktop user may unmount only automounted volumes: never boot-probe NTFS or /proc.
+    int error = user_umount("/media/BrookNTFS");
+    if (error != EPERM) fail("user-umount-ntfs", "/media/BrookNTFS", error);
+    error = user_umount("/proc");
+    if (error != EPERM) fail("user-umount-proc", "/proc", error);
 
     // Hot-plug: GLib's GUnixMountMonitor polls /proc/self/mountinfo for POLLERR.
     int watch = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
@@ -254,21 +283,42 @@ int main(void)
     int ready = poll(&p, 1, 90000);
     if (ready != 1 || !(p.revents & POLLERR)) fail("poll-insert", "mountinfo", p.revents);
     else printf("VOLQA_POLL_INSERT revents=0x%x after %.2fs\n", p.revents, now() - inserted);
-    if (!wait_labels("HOTFAT", "HOTEXT", true, 30)) fail("hotplug-mount", "HOTFAT/HOTEXT", 0);
+    static const char* const hotLabels[] = {"HOTFAT", "HOTEXT", "E2BSTICK", "HOTREAD"};
+    if (!wait_labels(hotLabels, 4, true, 30)) fail("hotplug-mount", "HOTFAT/HOTEXT/E2BSTICK/HOTREAD", 0);
     printf("VOLQA_HOTPLUG_MOUNTED after %.2fs\n", now() - inserted);
     dump("/proc/brook_volumes");
-    struct Row hotfat = {0}, hotext = {0};
+    struct Row hotfat = {0}, hotext = {0}, e2b = {0}, hotread = {0};
     find_row(NULL, "HOTFAT", &hotfat);
     find_row(NULL, "HOTEXT", &hotext);
-    if (strcmp(hotfat.mode, "ro") || strcmp(hotext.mode, "ro")) fail("hotplug-mode", hotfat.mode, 0);
-    expect_file(hotfat.path, "hot.txt", "hot fat\n");
+    find_row(NULL, "E2BSTICK", &e2b);
+    find_row(NULL, "HOTREAD", &hotread);
+    if (strcmp(hotfat.mode, "rw") || strcmp(hotext.mode, "rw") || strcmp(hotread.mode, "rw"))
+        fail("hotplug-mode-rw", hotfat.mode, 0);
+    if (strcmp(e2b.mode, "ro") || !strstr(e2b.reason, "multi-boot")) fail("hotplug-e2b", e2b.reason, 0);
+    // Mounted read-write but only read: the host checks these images are unchanged.
     expect_file(hotext.path, "hotext.txt", "hot ext2\n");
-    expect_read_only(hotfat.path);
-    expect_read_only(hotext.path);
+    expect_file(hotread.path, "read.txt", "read only please\n");
+    expect_file(e2b.path, "_ISO/e2b/readme.txt", "e2b payload\n");
+    expect_read_only(e2b.path);
     expect_user_readable(hotfat.path, "hot.txt");
+    // HOTFAT takes a write, then Files' eject (uid 1000): busy while a file is
+    // open, then a real unmount.
+    expect_file(hotfat.path, "hot.txt", "hot fat\n");
+    expect_writable(hotfat.path, "hot-proof.txt", "written by brook automount\n");
+    char busy[256];
+    snprintf(busy, sizeof(busy), "%s/hot.txt", hotfat.path);
+    int busyFd = open(busy, O_RDONLY);
+    error = user_umount(hotfat.path);
+    if (error != EBUSY) fail("eject-busy", hotfat.path, error);
+    if (busyFd >= 0) close(busyFd);
+    error = user_umount(hotfat.path);
+    if (error) fail("eject", hotfat.path, error);
+    else printf("VOLQA_EJECT_OK %s\n", hotfat.path);
+    if (contains("/proc/mounts", hotfat.path)) fail("eject-still-mounted", hotfat.path, 0);
+    if (!find_row(hotfat.device, NULL, &row) || strcmp(row.state, "unmounted")) fail("eject-state", row.state, 0);
     // Keep a file open across removal: the unmount must be lazy.
     char held[256];
-    snprintf(held, sizeof(held), "%s/hot.txt", hotfat.path);
+    snprintf(held, sizeof(held), "%s/hotext.txt", hotext.path);
     int heldFd = open(held, O_RDONLY);
     if (heldFd < 0) fail("hold-open", held, errno);
 
@@ -280,9 +330,9 @@ int main(void)
     ready = poll(&p, 1, 90000);
     if (ready != 1 || !(p.revents & POLLPRI) || !(p.revents & POLLERR)) fail("poll-remove", "mountinfo", p.revents);
     else printf("VOLQA_POLL_REMOVE revents=0x%x after %.2fs\n", p.revents, now() - removed);
-    if (!wait_labels("HOTFAT", "HOTEXT", false, 30)) fail("hotplug-unmount", "HOTFAT/HOTEXT", 0);
+    if (!wait_labels(hotLabels, 4, false, 30)) fail("hotplug-unmount", "HOTEXT/E2BSTICK/HOTREAD", 0);
     printf("VOLQA_HOTPLUG_DETACHED after %.2fs\n", now() - removed);
-    if (contains("/proc/self/mountinfo", hotfat.path)) fail("mountinfo-stale", hotfat.path, 0);
+    if (contains("/proc/self/mountinfo", hotext.path)) fail("mountinfo-stale", hotext.path, 0);
     if (heldFd >= 0) {
         char buffer[16];
         const ssize_t got = pread(heldFd, buffer, sizeof(buffer), 0);

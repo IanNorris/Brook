@@ -56,7 +56,7 @@ DeviceWriteResult DeviceWriteWithAdmission(Device* dev, uint64_t offset, const v
     using Admission = DeviceWriteAdmission;
     if (!dev || dev->type != DeviceType::Block || !dev->ops || !dev->ops->write)
         return {-19, Admission::NoDevice};
-    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(dev))
+    if (DeviceGenericStorageEnabled() && !GenericExempt(dev))
         return GenericWrite(dev, nullptr, offset, data, len, {}, nullptr);
     const auto caller = WriteCaller();
     SpinLockAcquire(&g_writeLock);
@@ -83,7 +83,7 @@ int DeviceWrite(Device* dev, uint64_t offset, const void* data, uint64_t len)
 }
 int DeviceWriteLeased(Device* parent,Device* owner,uint64_t offset,const void* data,uint64_t len) {
     if(!parent || parent->type!=DeviceType::Block || !parent->ops || !parent->ops->write)return -19;
-    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(parent))
+    if (DeviceGenericStorageEnabled() && !GenericExempt(parent))
         return owner ? GenericWrite(parent, owner, offset, data, len, {}, nullptr).count : -30;
     const auto caller=WriteCaller();
     SpinLockAcquire(&g_writeLock);
@@ -97,7 +97,7 @@ int DeviceWriteLeased(Device* parent,Device* owner,uint64_t offset,const void* d
 int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch) {
     if(!parent || parent->type!=DeviceType::Block || !parent->ops || !parent->ops->ioctl ||
        !batch.count || batch.count>UsbUnmapMaxRanges || !batch.ranges)return -22;
-    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(parent))
+    if (DeviceGenericStorageEnabled() && !GenericExempt(parent))
         return GenericUnmapLeased(parent, owner, batch);
     const auto caller=WriteCaller();
     SpinLockAcquire(&g_writeLock);
@@ -289,7 +289,7 @@ static bool StrEq(const char* a, const char* b)
 int DeviceFlush(Device* dev)
 {
     if (!dev || dev->type != DeviceType::Block) return -19; // ENODEV
-    if (DeviceGenericStorageEnabled() && !TrustedVolatileBlock(dev) &&
+    if (DeviceGenericStorageEnabled() && !GenericExempt(dev) &&
         dev->ops != reinterpret_cast<const DeviceOps*>(&GenericBlockOps)) return -13;
     if (!dev->ops || !dev->ops->ioctl) return -95; // EOPNOTSUPP
     int result = dev->ops->ioctl(dev, DEVICE_IOCTL_FLUSH, nullptr);

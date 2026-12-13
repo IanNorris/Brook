@@ -786,6 +786,7 @@ __attribute__((weak)) bool DeviceGenericStorageEnabled();
 __attribute__((weak)) bool DeviceAdmitStorageMount(Device*, bool&);
 __attribute__((weak)) Device* FatFsBoundDevice(uint8_t);
 extern "C" __attribute__((weak)) Device* Ext2BoundDevice(uint8_t);
+__attribute__((weak)) Device* NtfsBoundDevice(uint8_t);
 
 static bool VfsApplyStoragePolicy(const char* fsName, uint8_t pdrv, uint64_t& attributes,
                                   bool* forcedReadOnly = nullptr)
@@ -800,6 +801,8 @@ static bool VfsApplyStoragePolicy(const char* fsName, uint8_t pdrv, uint64_t& at
         device = FatFsBoundDevice(pdrv);
     if (StrEq(fsName, "ext2") && Ext2BoundDevice)
         device = Ext2BoundDevice(pdrv);
+    if (StrEq(fsName, "ntfs") && NtfsBoundDevice)
+        device = NtfsBoundDevice(pdrv);
     bool readOnly = false;
     if (!device || !DeviceAdmitStorageMount || !DeviceAdmitStorageMount(device, readOnly))
         return false;

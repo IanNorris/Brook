@@ -592,6 +592,7 @@ bool NtfsBindDrive(uint8_t drive, Device* dev) {
     g_drives[drive] = dev;
     return true;
 }
+Device* NtfsBoundDevice(uint8_t drive) { return g_drives[drive]; }
 
 int NtfsCreateInstance(Device* dev, void** instance) {
     if (!instance) return EInval;

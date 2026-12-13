@@ -355,6 +355,53 @@ static void TestEspWriter(uint64_t epoch, const BootInstallVolumes& boot)
     std::puts("generic ESP writer gate: ok");
 }
 
+// Removable USB disks leave the generic dispatcher only after the boot pin,
+// only by USB name and only when no checked alias refers to them.
+Device stick{AsOps(PhysicalOps), "usb1", DeviceType::Block, nullptr};
+Device stick2{AsOps(PhysicalOps), "usb2", DeviceType::Block, nullptr};
+Device stickAlias{AsOps(AliasOps), "usb2p1", DeviceType::Block, nullptr};
+Device stickPart{AsOps(AliasOps), "usb1p1", DeviceType::Block, nullptr};
+Device internal{AsOps(PhysicalOps), "ahci1", DeviceType::Block, nullptr};
+static void TestRemovable() {
+    using namespace brook;
+    char byte = 0x5a;
+    // The pinned boot parent is never released, whatever its name.
+    const char* name = parent.name;
+    parent.name = "usb0";
+    assert(!DeviceGenericReleaseRemovable(&parent) && parent.ops != AsOps(PhysicalOps));
+    parent.name = name;
+    assert(!DeviceGenericReleaseRemovable(&data) && !DeviceGenericReleaseRemovable(&esp));
+    assert(DeviceRegister(&internal) && !DeviceGenericReleaseRemovable(&internal));
+    assert(internal.ops->read(&internal, 0, &byte, 1) == -13);
+    // A hotplugged stick starts behind the dispatcher.
+    assert(DeviceRegister(&stick) && stick.ops != AsOps(PhysicalOps));
+    assert(stick.ops->read(&stick, 0, &byte, 1) == -13 && !DeviceGenericRemovable(&stick));
+    assert(DeviceGenericReleaseRemovable(&stick) && DeviceGenericReleaseRemovable(&stick));
+    assert(stick.ops == AsOps(PhysicalOps) && DeviceGenericRemovable(&stick));
+    // Ordinary admission: driver I/O, block seals, flush.
+    const auto before = writes;
+    assert(DeviceWrite(&stick, 4096, &byte, 1) == 1 && writes == before + 1);
+    const DeviceWriteWindow head{0, 2048};
+    assert(DeviceSealRanges(&stick, &head, 1));
+    assert(DeviceWrite(&stick, 1024, &byte, 1) == -30 && writes == before + 1);
+    assert(DeviceWrite(&stick, 2048, &byte, 1) == 1);
+    assert(DeviceFlush(&stick) == 0);
+    bool readOnly = false;
+    assert(DeviceAdmitStorageMount(&stick, readOnly) && !readOnly);
+    // Its partitions keep their own ops (not the dispatcher).
+    assert(DeviceRegisterGptAlias(&stickPart, {&stick, 1, Id(9), {2048, 4096}}));
+    assert(stickPart.ops == AsOps(AliasOps));
+    // A disk that already carries a generic alias is never released.
+    assert(DeviceRegister(&stick2));
+    assert(DeviceRegisterGptAlias(&stickAlias, {&stick2, 1, Id(8), {2048, 4096}}));
+    assert(!DeviceGenericReleaseRemovable(&stick2) && stick2.ops != AsOps(PhysicalOps));
+    // The pinned boot volumes are unaffected.
+    assert(DeviceGenericBootCheckView(&data));
+    assert(data.ops->write(&data, 0, &byte, 1) == -30);
+    // Unregistering forgets the release.
+    assert(DeviceUnregister(&stickPart) && DeviceUnregister(&stick) && !DeviceGenericRemovable(&stick));
+}
+
 static void TestPinnedMount(const char* arm) {
     using namespace brook;
     using namespace brook::install_boot;
@@ -400,6 +447,10 @@ static void TestPinnedMount(const char* arm) {
     assert(DeviceWriteCheckedGenericDataDirty(&data, filesystemUuid) == -30);
     assert(!DeviceAdmitCheckedGenericBootMount(&data, true));
     assert(DevicePinGenericBootReadOnly(&data, epoch));
+    if (!strcmp(arm, "removable")) {
+        TestRemovable();
+        return;
+    }
     if (!strcmp(arm, "esp")) {
         TestEspWriter(epoch, boot);
         return;
@@ -558,7 +609,7 @@ int main(int argc, char** argv)
 {
     brook::checker.isKernelThread = true;
     brook::checker.incarnation = 41;
-    if (argc == 2 && (!strncmp(argv[1], "live", 4) || !strcmp(argv[1], "pin") || !strcmp(argv[1], "esp") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
+    if (argc == 2 && (!strncmp(argv[1], "live", 4) || !strcmp(argv[1], "pin") || !strcmp(argv[1], "esp") || !strcmp(argv[1], "removable") || !strncmp(argv[1], "marker", 6) || !strcmp(argv[1], "reserve") ||
                       !strcmp(argv[1], "reserve-conflict") || !strcmp(argv[1], "reserve-stale") ||
                       !strcmp(argv[1], "reserve-mounted"))) {
         TestPinnedMount(argv[1]);

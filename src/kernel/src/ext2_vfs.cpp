@@ -337,6 +337,8 @@ struct Ext2Mount {
     // When true, Unix permission checks are skipped for this mount.
     // Used for /nix (packages must remain world-readable/executable).
     bool skipPermChecks;
+    // No access-time updates (removable automounts: reading never writes).
+    bool noAtime;
 };
 static constexpr uint32_t EXT2_INODE_CACHE_SIZE = 1024;
 static constexpr uint32_t EXT2_DIRENT_CACHE_SIZE = 1024;
@@ -2799,7 +2801,7 @@ static int Ext2FileReadKernel(Vnode* vn,void* buf,uint64_t len,uint64_t* offset,
     // Relatime: avoid a metadata write for every read. Re-read under the
     // exclusive lock so a concurrent write/utimens cannot be overwritten.
     uint32_t now = Ext2Now();
-    if (r > 0 && !VfsMountReadOnly(vn) && data.i_atime != now &&
+    if (r > 0 && !mount->noAtime && !VfsMountReadOnly(vn) && data.i_atime != now &&
         (data.i_atime <= data.i_mtime || data.i_atime <= data.i_ctime ||
          (now > data.i_atime && now - data.i_atime >= 86400))) {
         KRwLockWriteLock(&g_ext2Lock);
@@ -3505,6 +3507,8 @@ static const VnodeOps g_ext2DirOps = {
 static constexpr uint8_t EXT2_MAX_MOUNTS = 16;
 static Device* g_ext2Devices[EXT2_MAX_MOUNTS] = {};
 static Ext2Mount* g_ext2Mounts[EXT2_MAX_MOUNTS] = {};
+// Ext2SetDriveNoAtime: applied to the next mount of the drive.
+static bool g_ext2NoAtime[EXT2_MAX_MOUNTS] = {};
 // The global mmap page cache outlives an individual mount. Never reuse its
 // namespace on remount; physical drive numbers and raw inode numbers alone
 // would let cached pages from another filesystem satisfy this file's faults.
@@ -3741,6 +3745,7 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
     mnt->checkedBacking = !publish;
 #endif
     mnt->skipPermChecks = false;  // Caller can override for nix mount
+    mnt->noAtime = __atomic_load_n(&g_ext2NoAtime[pdrv], __ATOMIC_ACQUIRE);
     SerialPrintf("ext2: pdrv %u page-cache namespace %u (writable files uncached)\n",
                  pdrv, mnt->cacheNamespace);
     if (publish) DbgPrintf("ext2: mounted successfully\n");
@@ -5594,6 +5599,11 @@ void Ext2DiscardUnpublishedCheckedBacking(void* instance)
     Ext2FreeBacking(mount);
 }
 #endif
+
+void Ext2SetDriveNoAtime(uint8_t pdrv, bool noAtime)
+{
+    if (pdrv < EXT2_MAX_MOUNTS) __atomic_store_n(&g_ext2NoAtime[pdrv], noAtime, __ATOMIC_RELEASE);
+}
 
 void Ext2SetSkipPermChecks(uint8_t pdrv, bool skip)
 {

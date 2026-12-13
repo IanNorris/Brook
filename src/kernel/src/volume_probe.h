@@ -2,7 +2,8 @@
 // volume_probe.h -- pure helpers for the removable-volume automounter
 // (volumes.cpp): filesystem identification from the first sectors, label and
 // UUID extraction, /media name sanitizing and de-duplication, the per-volume
-// read-write allowlist, and the parent-disk seal plan.
+// read-write policy (defaults, allowlist, opt-out, Windows and multi-boot
+// disks), and the parent-disk seal plan.
 //
 // Nothing here performs I/O. The caller reads the sectors (reads only) and
 // passes them in, so every rule is covered by host tests
@@ -52,6 +53,13 @@ struct VolumeIdentity {
     uint32_t fatRootBytes = 0;
     // Set by the caller after reading the root directory (VolumeFatRootIsBrookBoot).
     bool brookBoot = false;
+    // Set by the caller: a multi-boot stick marker in the FAT root
+    // (VolumeFatRootIsMultiboot) or label (VolumeLabelIsMultiboot).
+    bool multiboot = false;
+    // Why the driver must not write this volume even when allowlisted
+    // (ext: not cleanly unmounted or features the ext2 writer does not
+    // maintain), or null.
+    const char* writeBlocked = nullptr;
 };
 
 namespace volume_probe {
@@ -126,6 +134,13 @@ inline VolumeIdentity VolumeProbe(const uint8_t* head, uint32_t bytes) {
             }
             id.uuid[at] = 0;
         }
+        // Writes need a clean ext2/ext3 with only the classic read-only
+        // compatible features (sparse_super, large_file).
+        constexpr uint32_t RoCompatKnown = 0x1 | 0x2;
+        const uint32_t roCompat = Le32(sb + 100);
+        const uint16_t state = Le16(sb + 58);
+        if (!(state & 1) || (state & 2)) id.writeBlocked = "not cleanly unmounted (check it on Linux)";
+        else if (revision >= 1 && (roCompat & ~RoCompatKnown)) id.writeBlocked = "ext read-only-compatible features the writer does not maintain";
         if (incompat & IncompatJournalDev) id.unsupported = "external journal device";
         else if (incompat & IncompatRecover) id.unsupported = "journal needs recovery (replay it on Linux first)";
         else if (id.fs == VolumeFs::Ext4) id.unsupported = "ext4 features (extents/64bit/flex_bg) not supported read-only yet";
@@ -197,6 +212,52 @@ inline bool VolumeFatRootHas(const uint8_t* dir, uint32_t bytes, const char* nam
 // ESP root. The automounter leaves such disks to the boot/update code.
 inline bool VolumeFatRootIsBrookBoot(const uint8_t* dir, uint32_t bytes) {
     return VolumeFatRootHas(dir, bytes, "BROOK   CFG") || VolumeFatRootHas(dir, bytes, "KERNEL     ");
+}
+
+// Multi-boot sticks (Easy2Boot, Ventoy, YUMI, grub4dos) carry ISO payloads
+// their owners do not want touched. Root markers: E2B's \_ISO, Ventoy's
+// \ventoy, YUMI's \multiboot and grub4dos' grldr.
+inline bool VolumeFatRootIsMultiboot(const uint8_t* dir, uint32_t bytes) {
+    return VolumeFatRootHas(dir, bytes, "_ISO       ") || VolumeFatRootHas(dir, bytes, "VENTOY     ") ||
+           VolumeFatRootHas(dir, bytes, "MULTIBOOT  ") || VolumeFatRootHas(dir, bytes, "GRLDR      ");
+}
+
+// Labels of multi-boot sticks: Ventoy's data ("Ventoy") and EFI ("VTOYEFI")
+// partitions, E2B and YUMI defaults. Case-insensitive, exact.
+inline bool VolumeLabelIsMultiboot(const char* label) {
+    static const char* const names[] = {"VENTOY", "VTOYEFI", "E2B", "MULTIBOOT"};
+    if (!label || !label[0]) return false;
+    for (const char* name : names) {
+        unsigned i = 0;
+        while (label[i] && name[i] && (label[i] == name[i] || label[i] - 'a' + 'A' == name[i])) ++i;
+        if (!label[i] && !name[i]) return true;
+    }
+    return false;
+}
+
+// Microsoft GPT partition types (Windows disks): basic data (also used by
+// BitLocker volumes), reserved, recovery, LDM metadata/data, Storage Spaces.
+// header is LBA 1; entries holds `bytes` of the entry array from its start.
+inline bool VolumeGptHasMicrosoftType(const uint8_t* header, const uint8_t* entries, uint32_t bytes) {
+    using namespace volume_probe;
+    if (!header || !entries || !Same(header, "EFI PART", 8)) return false;
+    const uint32_t count = Le32(header + 80), size = Le32(header + 84);
+    if (size < 128 || size > 4096 || (size & 7)) return false;
+    static const uint8_t types[][16] = {
+        {0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7}, // basic data
+        {0x16,0xe3,0xc9,0xe3,0x5c,0x0b,0xb8,0x4d,0x81,0x7d,0xf9,0x2d,0xf0,0x02,0x15,0xae}, // reserved
+        {0xa4,0xbb,0x94,0xde,0xd1,0x06,0x40,0x4d,0xa1,0x6a,0xbf,0xd5,0x01,0x79,0xd6,0xac}, // recovery
+        {0xaa,0xc8,0x08,0x58,0x8f,0x7e,0xe0,0x42,0x85,0xd2,0xe1,0xe9,0x04,0x34,0xcf,0xb3}, // LDM metadata
+        {0xa0,0x60,0x9b,0xaf,0x31,0x14,0x62,0x4f,0xbc,0x68,0x33,0x11,0x71,0x4a,0x69,0xad}, // LDM data
+        {0x8f,0xaf,0x5c,0xe7,0x80,0xf6,0xee,0x4c,0xaf,0xa3,0xb0,0x01,0xe5,0x6e,0xfc,0x2d}, // Storage Spaces
+    };
+    for (uint64_t at = 0, n = 0; n < count && at + size <= bytes; ++n, at += size)
+        for (const auto& type : types) {
+            bool match = true;
+            for (unsigned i = 0; i < 16 && match; ++i) match = entries[at + i] == type[i];
+            if (match) return true;
+        }
+    return false;
 }
 
 inline bool VolumeFatRootLabel(const uint8_t* dir, uint32_t bytes, char* out, unsigned capacity) {
@@ -282,6 +343,40 @@ inline bool VolumeAllowlisted(const char* list, uint32_t bytes, const char* uuid
         at = end + 1;
     }
     return false;
+}
+
+// /etc/brook-volumes-ro: the same format; a line "*" opts out every volume.
+inline bool VolumeOptedOut(const char* list, uint32_t bytes, const char* uuid) {
+    return VolumeAllowlisted(list, bytes, "*") || VolumeAllowlisted(list, bytes, uuid);
+}
+
+// Read-write policy for one automounted volume, before the driver gate.
+// Removable FAT and clean ext2 are read-write by default; NTFS, exFAT and
+// ext4 are never written; ext3 only when allowlisted (its journal is neither
+// replayed nor updated). A disk that carries anything of Windows (NTFS,
+// BitLocker, a Microsoft GPT type) stays read-only even when allowlisted.
+// Multi-boot sticks (E2B, Ventoy) are read-only unless allowlisted.
+struct VolumeWriteInput {
+    VolumeFs fs = VolumeFs::Unknown;
+    const char* unsupported = nullptr;
+    const char* writeBlocked = nullptr;
+    bool allowlisted = false;   // /etc/brook-volumes-rw
+    bool optedOut = false;      // /etc/brook-volumes-ro
+    bool windowsDisk = false;
+    bool multibootDisk = false;
+};
+struct VolumeWriteDecision { bool readWrite; const char* reason; };
+inline VolumeWriteDecision VolumeDecideWrite(const VolumeWriteInput& in) {
+    const bool writableFs = VolumeFsIsFat(in.fs) || in.fs == VolumeFs::Ext2 || in.fs == VolumeFs::Ext3;
+    if (in.unsupported || !writableFs)
+        return {false, in.fs == VolumeFs::Ntfs ? "NTFS is read-only" : "filesystem is read-only in Brook"};
+    if (in.windowsDisk) return {false, "Windows disk (NTFS, BitLocker or Microsoft GPT type): read-only"};
+    if (in.writeBlocked) return {false, in.writeBlocked};
+    if (in.optedOut) return {false, "read-only (/etc/brook-volumes-ro)"};
+    if (in.allowlisted) return {true, "read-write (allowlisted)"};
+    if (in.multibootDisk) return {false, "multi-boot stick (E2B/Ventoy): read-only unless allowlisted"};
+    if (in.fs == VolumeFs::Ext3) return {false, "ext3: read-only unless allowlisted (journal not maintained)"};
+    return {true, "read-write (removable default)"};
 }
 
 // Parent-disk seal plan: everything outside the read-write extents. With no

@@ -17,15 +17,51 @@ struct UsbWriteWindows {
     // disk without opening the system window (DEVICE_IOCTL_USB_BOOT_IDENTIFIED).
     bool identifiedBoot=false;
 
-    bool CanOpenUpdate(bool systemBoot) const { return !systemBoot || heldSystem || identifiedBoot; }
+    // Removable-stick volumes on a USB-system machine (volumes.cpp): one
+    // window per read-write partition, opened at mount and closed at unmount
+    // or removal. A device is either the boot disk or a stick, never both.
+    static constexpr unsigned MaxVolumes = 4;
+    DeviceWriteWindow volume[MaxVolumes]{};
+
+    bool CanOpenUpdate(bool systemBoot) const {
+        return !HasVolume() && (!systemBoot || heldSystem || identifiedBoot);
+    }
+    bool HasVolume() const {
+        for (const auto& v : volume) if (v.length) return true;
+        return false;
+    }
+    // Any sign that this is (or was) the boot/system disk.
+    bool BootRole() const {
+        return heldSystem || identifiedBoot || system.length || update.length || encrypted.length;
+    }
+    bool OpenVolume(DeviceWriteWindow requested,uint64_t bytes,uint32_t block) {
+        if(BootRole() || !block || !requested.length || requested.start%block || requested.length%block ||
+           requested.start>bytes || requested.length>bytes-requested.start)return false;
+        DeviceWriteWindow* slot=nullptr;
+        for(auto& v:volume) {
+            if(v.length && v.start==requested.start && v.length==requested.length)return true;
+            if(Overlaps(v,requested))return false;
+            if(!v.length && !slot)slot=&v;
+        }
+        if(!slot)return false;
+        *slot=requested;
+        return true;
+    }
+    bool CloseVolume(DeviceWriteWindow requested) {
+        for(auto& v:volume)
+            if(v.length && v.start==requested.start && v.length==requested.length) {v={};return true;}
+        return false;
+    }
 
     static bool Contains(const DeviceWriteWindow& window,uint64_t start,uint64_t length) {
         return window.length && length && start>=window.start && length<=window.length &&
             start-window.start<=window.length-length;
     }
     bool Allows(uint64_t start,uint64_t length) const {
-        return Contains(update,start,length) || Contains(system,start,length) ||
-            Contains(encrypted,start,length);
+        if(Contains(update,start,length) || Contains(system,start,length) ||
+           Contains(encrypted,start,length))return true;
+        for(const auto& v:volume) if(Contains(v,start,length)) return true;
+        return false;
     }
     int CheckUnmap(const UsbUnmapBatch& batch) const {
         if(!batch.ranges || !batch.count || batch.count>UsbUnmapMaxRanges)return -22;
@@ -49,6 +85,7 @@ struct UsbWriteWindows {
            requested.start%block || requested.length%block ||
            requested.start>bytes || requested.length>bytes-requested.start)return false;
         if(encrypted.length)return encrypted.start==requested.start && encrypted.length==requested.length;
+        if(HasVolume())return false;
         if(Overlaps(requested,system) || Overlaps(requested,update))return false;
         encrypted=requested;
         return true;
@@ -57,6 +94,7 @@ struct UsbWriteWindows {
         auto& selected=persistent?system:update;
         const auto& other=persistent?update:system;
         if(requested.length) {
+            if(HasVolume())return false;
             if(!block || requested.start%block || requested.length%block ||
                requested.start>bytes || requested.length>bytes-requested.start)return false;
             if(other.length && requested.start<other.start+other.length &&

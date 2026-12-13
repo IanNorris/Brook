@@ -16,6 +16,14 @@ struct DeviceGptAlias {
 // filesystems. A failure is fatal for that generic storage path.
 bool DeviceEnableGenericStorage();
 bool DeviceGenericStorageEnabled();
+// Removable USB disks (volumes.cpp automount). After the boot disk is pinned,
+// a whole USB disk that no checked volume, alias or the boot pin refers to
+// may leave the generic dispatcher: its driver ops are restored and it, and
+// partitions registered on it later, use the ordinary admission path (block
+// seals, extent leases, shutdown barrier). Never the pinned boot parent.
+bool DeviceGenericReleaseRemovable(Device* disk);
+// True for a released disk or a partition of one. Lock-free.
+bool DeviceGenericRemovable(const Device* device);
 bool DeviceRegisterGptAlias(Device*, const DeviceGptAlias&);
 bool DeviceIsRegisteredGptAlias(Device*);
 

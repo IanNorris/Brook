@@ -2,10 +2,10 @@
 #include "volume_probe.h"
 
 #include "boot_features.h"
-#include "boot_paths.h"
 #include "boot_status.h"
 #include "boot_stick.h"
 #include "device.h"
+#include "device_storage_policy.h"
 #include "ext2_vfs.h"
 #include "ext4_vfs.h"
 #include "fatfs_glue.h"
@@ -25,20 +25,20 @@
 #endif
 
 namespace brook {
-__attribute__((weak)) bool DeviceGenericStorageEnabled();
-
 namespace {
 constexpr char kFlag[] = "volume-automount";
 constexpr char kAllowlist[] = "/etc/brook-volumes-rw";
+constexpr char kOptOut[] = "/etc/brook-volumes-ro";
 constexpr char kDisabledMarker[] = "/etc/volume-automount-off";
 constexpr uint32_t kMaxRecords = 48, kMaxDisks = 48, kMaxParts = 16;
 constexpr uint64_t kReadOnlyAttributes = MountReadOnly | MountNoSuid | MountNoDev;
 constexpr uint64_t kWritableAttributes = MountNoSuid | MountNoDev;
 
-enum class State : uint8_t { Mounted, Skipped, Failed, Removed };
+enum class State : uint8_t { Mounted, Skipped, Failed, Removed, Unmounted };
 const char* StateName(State s) {
     switch (s) {
     case State::Mounted: return "mounted";
+    case State::Unmounted: return "unmounted";
     case State::Skipped: return "skipped";
     case State::Failed: return "failed";
     case State::Removed: return "removed";
@@ -64,6 +64,9 @@ struct Record {
     char label[48], uuid[40];
     char path[72];
     bool readWrite;
+    // USB-system machines: the xHCI volume write window opened for this
+    // partition's extent on its disk (length 0 when none is open).
+    DeviceWriteWindow window;
     State state;
     VolumeOrigin origin;
     const char* reason;   // static text
@@ -198,34 +201,92 @@ VolumeIdentity Probe(Device* device) {
             if (VolumeFatRootLabel(head, id.fatRootBytes, root, sizeof(root)) && !Equal(root, "NO NAME"))
                 Copy(id.label, sizeof(id.label), root);
             id.brookBoot = VolumeFatRootIsBrookBoot(head, id.fatRootBytes);
+            id.multiboot = VolumeFatRootIsMultiboot(head, id.fatRootBytes);
         }
     }
+    if (VolumeLabelIsMultiboot(id.label)) id.multiboot = true;
     kfree(head);
     return id;
 }
 
-bool AllowlistedReadWrite(const char* uuid) {
-    auto* file = VfsOpen(kAllowlist, 0);
-    if (!file) return false;
-    VnodeStat stat{};
-    bool allowed = false;
-    if (!VfsStat(file, &stat) && !stat.isDir && stat.size && stat.size <= 4096) {
-        auto* text = static_cast<char*>(kmalloc(stat.size));
-        uint64_t offset = 0;
-        if (text && VfsRead(file, text, stat.size, &offset) == int(stat.size))
-            allowed = VolumeAllowlisted(text, uint32_t(stat.size), uuid);
-        kfree(text);
+// A small UUID list file (/etc/brook-volumes-rw, /etc/brook-volumes-ro).
+struct ListFile {
+    char* text = nullptr;
+    uint32_t bytes = 0;
+    explicit ListFile(const char* path) {
+        auto* file = VfsOpen(path, 0);
+        if (!file) return;
+        VnodeStat stat{};
+        if (!VfsStat(file, &stat) && !stat.isDir && stat.size && stat.size <= 4096) {
+            text = static_cast<char*>(kmalloc(stat.size));
+            uint64_t offset = 0;
+            if (text && VfsRead(file, text, stat.size, &offset) == int(stat.size)) bytes = uint32_t(stat.size);
+        }
+        VfsClose(file);
     }
-    VfsClose(file);
-    return allowed;
-}
+    ~ListFile() { kfree(text); }
+    ListFile(const ListFile&) = delete;
+    ListFile& operator=(const ListFile&) = delete;
+};
 
-// The disk driver itself admits writes: never on USB-system machines, where
-// every USB mass-storage device is read-only outside the system windows.
+// USB-system machines (the RTX): the xHCI driver refuses every write to USB
+// storage outside its own windows, so a read-write stick volume needs a
+// per-device volume window over exactly its extent.
+bool NeedsVolumeWindow(Device* disk) {
+    return UsbSystemRequested() && disk->name && Prefix(disk->name, "usb");
+}
+// Elsewhere the disk driver itself must admit writes.
 bool DriverWritable(Device* disk) {
-    if (UsbSystemRequested() && disk->name && Prefix(disk->name, "usb")) return false;
     const int ro = disk->ops->ioctl ? disk->ops->ioctl(disk, DEVICE_IOCTL_READ_ONLY, nullptr) : -95;
     return ro != 1;
+}
+bool OpenWindow(Record& r) {
+    if (!r.disk || !r.disk->ops->ioctl) return false;
+    const int error = r.disk->ops->ioctl(r.disk, DEVICE_IOCTL_USB_VOLUME_WINDOW_OPEN, &r.window);
+    if (error) {
+        KPrintf("volumes: %s write window refused by %s (%d)\n", r.deviceName, r.diskName, error);
+        r.window = {};
+        return false;
+    }
+    return true;
+}
+void CloseWindow(Record& r) {
+    if (!r.window.length) return;
+    if (r.disk && r.disk->ops->ioctl) {
+        const int error = r.disk->ops->ioctl(r.disk, DEVICE_IOCTL_USB_VOLUME_WINDOW_CLOSE, &r.window);
+        if (error) KPrintf("volumes: %s write window close failed (%d)\n", r.deviceName, error);
+    }
+    r.window = {};
+}
+
+// Microsoft GPT partition types anywhere on the disk (reads LBA 1 and the
+// entry array; at most 128 entries).
+bool DiskHasMicrosoftGpt(Device* disk) {
+    if (DeviceBlockSize(disk) != 512 || DeviceBlockCount(disk) < 68) return false;
+    auto* header = static_cast<uint8_t*>(kmalloc(512));
+    if (!header) return true; // fail closed: treat as Windows
+    bool windows = false;
+    if (ReadExact(disk, 512, header, 512) && volume_probe::Same(header, "EFI PART", 8)) {
+        const uint64_t entriesLba = uint64_t(volume_probe::Le32(header + 72)) |
+                                    (uint64_t(volume_probe::Le32(header + 76)) << 32);
+        uint32_t count = volume_probe::Le32(header + 80);
+        const uint32_t size = volume_probe::Le32(header + 84);
+        if (count > 128) count = 128;
+        const uint64_t bytes = uint64_t(count) * size;
+        if (size >= 128 && size <= 4096 && bytes && bytes <= 128 * 1024 &&
+            entriesLba < DeviceBlockCount(disk) && (bytes + 511) / 512 <= DeviceBlockCount(disk) - entriesLba) {
+            const uint32_t rounded = uint32_t((bytes + 511) & ~uint64_t(511));
+            auto* entries = static_cast<uint8_t*>(kmalloc(rounded));
+            if (!entries) windows = true;
+            else {
+                windows = !ReadExact(disk, entriesLba * 512, entries, rounded) ||
+                          VolumeGptHasMicrosoftType(header, entries, uint32_t(bytes));
+                kfree(entries);
+            }
+        }
+    }
+    kfree(header);
+    return windows;
 }
 
 bool PathTaken(const char* path) {
@@ -302,6 +363,8 @@ bool MountExt2Record(Record& r) {
     for (uint8_t i = 1; i < 16 && slot < 0; ++i) if (Ext2BoundDevice(i) == r.device) slot = i;
     for (uint8_t i = 1; i < 16 && slot < 0; ++i) if (Ext2DriveAvailable(i) && Ext2BindDevice(i, r.device)) slot = i;
     if (slot < 0) { r.state = State::Failed; r.reason = "no free ext2 drive slot"; return false; }
+    // Reading a removable volume never writes it (no access-time updates).
+    Ext2SetDriveNoAtime(uint8_t(slot), true);
     ChoosePath(r);
     if (!VfsMountConfigured(r.path, "ext2", uint8_t(slot), r.readWrite ? kWritableAttributes : kReadOnlyAttributes)) {
         r.state = State::Failed;
@@ -318,7 +381,7 @@ bool MountRecord(Record& r) {
     else if (r.fs == VolumeFs::Ext2 || r.fs == VolumeFs::Ext3) ok = MountExt2Record(r);
     if (ok) {
         r.state = State::Mounted;
-        r.reason = r.readWrite ? "read-write (allowlisted)" : r.fs == VolumeFs::Ntfs ? "NTFS is read-only" : "read-only default";
+        if (!r.reason || r.reason[0] == '-') r.reason = r.readWrite ? "read-write" : "read-only";
         ++g_mounts;
         KPrintf("volumes: %s (%s \"%s\" %s) mounted %s at %s [%s]\n", r.deviceName, VolumeFsName(r.fs), r.label,
                 r.uuid[0] ? r.uuid : "-", r.readWrite ? "read-write" : "read-only", r.path, OriginName(r.origin));
@@ -367,6 +430,13 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
     };
     if (BootDisk(disk)) { skipDisk("boot disk (managed by the boot/USB-system code)"); return; }
     if (DiskHasForeignMount(disk)) { skipDisk("holds a system mount (BROOK.MNT, /boot, /nix)"); return; }
+    // Generic installs (the Dell): every physical disk starts behind the
+    // generic storage dispatcher, which admits only the checked boot
+    // volumes. Only a USB disk unrelated to the pinned boot disk can leave it.
+    if (DeviceGenericStorageEnabled() && !DeviceGenericReleaseRemovable(disk)) {
+        skipDisk("generic storage: not a removable USB disk");
+        return;
+    }
     if (!DeviceBlockCount(disk) || DeviceBlockSize(disk) < 512) { skipDisk("no media"); return; }
 
     // Heap scratch: per-partition identities are too large for a kernel stack.
@@ -374,7 +444,9 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
         Device* parts[kMaxParts];
         VolumeIdentity ids[kMaxParts];
         bool writable[kMaxParts];
+        const char* reasons[kMaxParts];
         VolumeExtent extents[kMaxParts];
+        VolumeExtent partExtents[kMaxParts];
     };
     auto* scratch = static_cast<Scratch*>(kmalloc(sizeof(Scratch)));
     if (!scratch) { known->scanned = false; return; }
@@ -383,7 +455,10 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
     auto& ids = scratch->ids;
     auto& writable = scratch->writable;
     auto& extents = scratch->extents;
+    auto& reasons = scratch->reasons;
+    auto& partExtents = scratch->partExtents;
     for (auto& w : writable) w = false;
+    for (auto& reason : reasons) reason = nullptr;
     const uint32_t count = Candidates(disk, parts, kMaxParts);
     KPrintf("volumes: %s: %u volume(s) [%s]\n", disk->name, count, OriginName(origin));
     for (uint32_t i = 0; i < count; ++i) {
@@ -404,28 +479,47 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
         (void)DeviceSealRanges(disk, &all, 1);
         return;
     }
-    // Read-write candidates: allowlisted FAT/ext2/ext3 on a writable driver.
-    const bool driverWritable = DriverWritable(disk);
+    // Disk-wide facts: anything of Windows keeps the whole disk read-only;
+    // a multi-boot marker on any volume makes the stick read-only by default.
+    bool windowsDisk = DiskHasMicrosoftGpt(disk), multibootDisk = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ids[i].fs == VolumeFs::Ntfs || ids[i].fs == VolumeFs::BitLocker) windowsDisk = true;
+        if (ids[i].multiboot) multibootDisk = true;
+    }
+    const ListFile allowlist(kAllowlist), optOut(kOptOut);
+    const bool windowed = NeedsVolumeWindow(disk);
+    const bool driverWritable = windowed || DriverWritable(disk);
+    const uint64_t diskBytes = DeviceBlockCount(disk) * DeviceBlockSize(disk);
     uint32_t extentCount = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        const auto fs = ids[i].fs;
-        if (ids[i].unsupported || !(VolumeFsIsFat(fs) || fs == VolumeFs::Ext2 || fs == VolumeFs::Ext3)) continue;
-        if (!AllowlistedReadWrite(ids[i].uuid)) continue;
-        if (!driverWritable) {
-            KPrintf("volumes: %s %s is allowlisted read-write but the disk driver is read-only\n", parts[i]->name, ids[i].uuid);
+        VolumeWriteInput input{};
+        input.fs = ids[i].fs;
+        input.unsupported = ids[i].unsupported;
+        input.writeBlocked = ids[i].writeBlocked;
+        input.allowlisted = VolumeAllowlisted(allowlist.text, allowlist.bytes, ids[i].uuid);
+        input.optedOut = VolumeOptedOut(optOut.text, optOut.bytes, ids[i].uuid);
+        input.windowsDisk = windowsDisk;
+        input.multibootDisk = multibootDisk;
+        const auto decision = VolumeDecideWrite(input);
+        reasons[i] = decision.reason;
+        partExtents[i] = {0, diskBytes};
+        if (parts[i] != disk && !PartitionExtent(parts[i], &partExtents[i].start, &partExtents[i].length)) {
+            reasons[i] = "partition extent unavailable: read-only";
             continue;
         }
-        uint64_t start = 0, length = DeviceBlockCount(disk) * DeviceBlockSize(disk);
-        if (parts[i] != disk && !PartitionExtent(parts[i], &start, &length)) continue;
+        if (!decision.readWrite) continue;
+        if (!driverWritable) {
+            reasons[i] = "the disk driver is read-only";
+            continue;
+        }
         writable[i] = true;
-        extents[extentCount++] = {start, length};
+        extents[extentCount++] = partExtents[i];
     }
     // Sort the writable extents (partition tables need not be ordered).
     for (uint32_t i = 1; i < extentCount; ++i)
         for (uint32_t j = i; j && extents[j].start < extents[j - 1].start; --j) {
             const auto t = extents[j]; extents[j] = extents[j - 1]; extents[j - 1] = t;
         }
-    const uint64_t diskBytes = DeviceBlockCount(disk) * DeviceBlockSize(disk);
     auto plan = VolumePlanDiskSeal(diskBytes, extents, extentCount);
     bool sealed = false;
     if (plan.valid && plan.count) {
@@ -451,6 +545,12 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
         if (ids[i].fs == VolumeFs::Unknown) { r->reason = "no recognized filesystem"; continue; }
         if (ids[i].unsupported && ids[i].fs != VolumeFs::BitLocker) { r->reason = ids[i].unsupported; continue; }
         r->readWrite = writable[i];
+        r->reason = reasons[i];
+        // USB-system stick: the driver admits writes only inside the window.
+        if (r->readWrite && windowed) {
+            r->window = {partExtents[i].start, partExtents[i].length};
+            if (!OpenWindow(*r)) { r->readWrite = false; r->reason = "xHCI volume window refused: read-only"; }
+        }
         // Each read-only volume is also sealed itself (and through every alias).
         if (!r->readWrite && !DeviceSealReadOnly(parts[i])) {
             r->state = State::Failed;
@@ -458,6 +558,13 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
             continue;
         }
         MountRecord(*r);
+        // Failed, or downgraded by the filesystem driver: no window, and the
+        // extent left open by the disk seal plan is sealed after all.
+        if (writable[i] && (r->state != State::Mounted || !r->readWrite)) {
+            CloseWindow(*r);
+            r->readWrite = false;
+            (void)DeviceSealReadOnly(parts[i]);
+        }
     }
 }
 
@@ -523,6 +630,7 @@ void CheckRemovals() {
                         error ? " FAILED" : "", error);
                 ++g_removals;
             }
+            CloseWindow(r);
             r.state = State::Removed;
             r.reason = "device removed";
         }
@@ -574,24 +682,16 @@ bool VolumesMountNtfs(Device* device, VolumeOrigin origin) {
 }
 
 void VolumesBootScan() {
-    // The image flavour (boot_paths.h) rather than a new BROOK_GENERIC_INSTALL
-    // gate (scripts/check_machine_gates.py ratchet).
+    // Generic installs (ImageBootFlavour == GenericInstall, the Dell) run the
+    // automounter too: ProcessDisk releases only removable USB disks from the
+    // generic storage dispatcher; the internal system disk is never touched.
 #if defined(BROOK_SSD_GUARD_CHECK)
-    constexpr bool kNoAutomount = true;
-#else
-    constexpr bool kNoAutomount = ImageBootFlavour == BootFlavour::GenericInstall;
+    g_enabled = false;
+    g_enabledSource = "guard build";
+    return;
 #endif
-    if (kNoAutomount) {
-        g_enabled = false;
-        g_enabledSource = "generic install / guard build";
-        return;
-    }
     Guard guard;
     ReadPolicy();
-    if (DeviceGenericStorageEnabled && DeviceGenericStorageEnabled()) {
-        g_enabled = false;
-        g_enabledSource = "generic storage policy";
-    }
     KPrintf("volumes: automount %s (%s)\n", g_enabled ? "on" : "off", g_enabledSource);
     for (auto& r : g_records)
         if (r.used && r.state == State::Skipped && r.reason == kPendingNtfs) MountRecord(r);
@@ -601,6 +701,35 @@ void VolumesBootScan() {
         g_workerStarted = KernelWorkerStart("volumes", HotplugWorker, nullptr);
         if (!g_workerStarted) KPrintf("volumes: hotplug worker unavailable\n");
     }
+}
+
+int VolumesUnmount(const char* path, bool privileged) {
+    if (!path || !Prefix(path, "/media/")) return 1;
+    Guard guard;
+    Record* found = nullptr;
+    for (auto& r : g_records)
+        if (r.used && r.state == State::Mounted && Equal(r.path, path)) { found = &r; break; }
+    // Only volumes this manager mounted from a scan or a hotplug; the RTX boot
+    // disk's NTFS (usb-system origin) and boot probes stay root business.
+    if (!found || (found->origin != VolumeOrigin::Scan && found->origin != VolumeOrigin::Hotplug))
+        return privileged ? 1 : -1;
+    Record& r = *found;
+    // Not lazy: busy filesystems stay mounted (EBUSY), so no write can still
+    // be pending when the window closes. The unmount flushes the filesystem.
+    if (!VfsUnmount(r.path)) {
+        KPrintf("volumes: %s unmount of %s refused (busy or flush failed)\n", r.deviceName, r.path);
+        return -16;
+    }
+    if (r.window.length) {
+        (void)DeviceFlush(r.disk);
+        CloseWindow(r);
+    }
+    // Nothing writes this volume again until it is plugged in again.
+    if (r.readWrite) (void)DeviceSealReadOnly(r.device);
+    r.state = State::Unmounted;
+    r.reason = privileged ? "unmounted" : "unmounted by the desktop user";
+    KPrintf("volumes: %s unmounted %s (%s)\n", r.deviceName, r.path, privileged ? "root" : "desktop user");
+    return 0;
 }
 
 bool VolumesMountPath(Device* device, char* out, uint32_t capacity) {
@@ -621,7 +750,7 @@ uint32_t VolumesFormat(char* out, uint32_t capacity) {
     put("automount "); put(g_enabled ? "on" : "off"); put(" ("); put(g_enabledSource); put(")");
     put(" hotplug "); put(g_workerStarted ? "on" : "off");
     put(" mounts "); num(g_mounts); put(" removals "); num(g_removals);
-    put(" rw-allowlist "); put(kAllowlist); put("\n");
+    put(" rw-allowlist "); put(kAllowlist); put(" ro-optout "); put(kOptOut); put("\n");
     put("device\tdisk\tfs\tlabel\tuuid\tsize_mib\tmode\tstate\tpath\torigin\treason\n");
     for (auto& r : g_records) {
         if (!r.used) continue;

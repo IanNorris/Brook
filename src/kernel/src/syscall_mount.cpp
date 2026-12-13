@@ -11,6 +11,9 @@
 #include "device.h"
 #include "fs/ntfs_vfs.h"
 #include "process_user_namespace.h"
+#include "pid_namespace.h"
+#include "desktop_identity.h"
+#include "volumes.h"
 
 #include "user_copy.h"
 #include "syscall_internal.h"

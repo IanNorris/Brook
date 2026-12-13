@@ -1474,6 +1474,8 @@ target_compile_options(test_device_generic_storage PRIVATE -UNDEBUG -DBROOK_HOST
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_test(NAME test_device_generic_esp_writer COMMAND test_device_generic_storage esp)
 add_test(NAME test_device_generic_checked_mount COMMAND test_device_generic_storage pin)
+add_test(NAME test_device_generic_removable COMMAND test_device_generic_storage removable)
+set_tests_properties(test_device_generic_removable PROPERTIES TIMEOUT 15)
 add_test(NAME test_device_generic_checked_reservation COMMAND test_device_generic_storage reserve)
 add_test(NAME test_device_generic_checked_lease_conflict COMMAND test_device_generic_storage reserve-conflict)
 add_test(NAME test_device_generic_checked_stale_epoch COMMAND test_device_generic_storage reserve-stale)

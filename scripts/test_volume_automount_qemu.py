@@ -2,19 +2,27 @@
 """Boot Brook with mixed volumes attached and prove /media automount end to end.
 
 Disks (all attached WRITABLE, so any write by Brook would really land):
-  virtio0  GPT: p1 NTFS (fixture main.img, "BrookNTFS"), p2 FAT32 "DATA FAT"
-           (UUID 1234-ABCD, listed in /etc/brook-volumes-rw), p3 ext2
+  virtio0  GPT (Microsoft basic-data types): p1 NTFS (fixture main.img,
+           "BrookNTFS"), p2 FAT32 "DATA FAT" (UUID 1234-ABCD, listed in
+           /etc/brook-volumes-rw, still read-only: a Windows disk), p3 ext2
            "FLOPPY", p4 ext4 (unsupported: skipped)
-  virtio1  whole-disk FAT16 "FLOPPY" (superfloppy; de-duplicated to FLOPPY-2)
-  usb      MBR stick, p1 FAT16 "USBSTICK" (present at boot)
-  hotplug  QMP device_add at VOLQA_INSERT_NOW: FAT16 "HOTFAT" and ext2
-           "HOTEXT" sticks; device_del at VOLQA_REMOVE_NOW.
+  virtio1  whole-disk FAT16 "FLOPPY" (superfloppy; de-duplicated to FLOPPY-2;
+           UUID BEEF-0001 opted out in /etc/brook-volumes-ro)
+  usb      MBR stick, p1 FAT16 "USBSTICK" (present at boot; read-write by
+           default, only read)
+  hotplug  QMP device_add at VOLQA_INSERT_NOW, device_del at VOLQA_REMOVE_NOW:
+           FAT16 "HOTFAT" (read-write: takes a write, then uid-1000 eject),
+           ext2 "HOTEXT" (read-write, only read, a file held open across
+           removal), FAT32 "E2BSTICK" with _ISO/e2b (multi-boot: read-only),
+           FAT32 "HOTREAD" (read-write, only read).
 The guest (src/tests/test_volume_automount_guest) checks /proc/brook_volumes,
-mountinfo escaping, EROFS on read-only volumes, a write to the allowlisted
-FAT, uid-1000 reads, and poll(POLLERR|POLLPRI) on /proc/self/mountinfo for
-insert and removal (what GLib's GUnixMountMonitor waits for). The host then
-checks that every read-only region hashes the same as before boot and that
-the read-write file landed in the FAT partition.
+mountinfo escaping, EROFS on read-only volumes, uid-1000 reads, the eject
+rules (EBUSY with an open file, EPERM for non-automount mounts) and
+poll(POLLERR|POLLPRI) on /proc/self/mountinfo for insert and removal (what
+GLib's GUnixMountMonitor waits for). The host then checks that every region
+but HOTFAT hashes the same as before boot (mounting and reading never write,
+not even on read-write mounts) and that HOTFAT holds the written file and
+passes fsck.vfat.
 
 Run inside the Brook dev shell after scripts/make_ntfs_fixtures.py (or with
 --fixtures pointing at an existing build/ntfs-fixtures). Serialize QEMU runs
@@ -123,7 +131,8 @@ def main():
         env=dict(os.environ, BROOK_INITRD_KIB="8192"))
     initrd = probe / "payload/INITRD.IMG"
     etc = {"volatile-desktop": "1\n", "usb-hotplug": "1\n",
-           "brook-volumes-rw": "# FAT32 \"DATA FAT\" on virtio0p2\n1234-ABCD\n"}
+           "brook-volumes-rw": "# FAT32 \"DATA FAT\" on virtio0p2\n1234-ABCD\n",
+           "brook-volumes-ro": "# the FLOPPY superfloppy\nBEEF-0001\n"}
     for name, text in etc.items():
         (output / name).write_text(text)
         run("mcopy", "-o", "-i", initrd, output / name, f"::ETC/{name}")
@@ -147,7 +156,7 @@ def main():
     gpt = output / "gpt.raw"
     layout = partitioned(gpt, "gpt", [(ntfs, BASIC_DATA), (data_fat, BASIC_DATA), (linux, LINUX_DATA), (modern, LINUX_DATA)])
     floppy = output / "floppy.raw"
-    fat_image(floppy, 16, "FLOPPY", {"floppy.txt": "superfloppy\n"})
+    fat_image(floppy, 16, "FLOPPY", {"floppy.txt": "superfloppy\n"}, volume_id="BEEF0001")
     usb_part = parts / "usb.img"
     fat_image(usb_part, 16, "USBSTICK", {"usb.txt": "usb mbr stick\n"})
     usb = output / "usb-mbr.raw"
@@ -156,18 +165,30 @@ def main():
     fat_image(hot_fat, 16, "HOTFAT", {"hot.txt": "hot fat\n"})
     hot_ext = output / "hot-ext2.raw"
     ext_image(hot_ext, 16, "HOTEXT", {"hotext.txt": "hot ext2\n"})
+    e2b_part = parts / "e2b.img"
+    fat_image(e2b_part, 40, "E2BSTICK", {}, fat_bits="32")
+    run("mmd", "-i", e2b_part, "::_ISO", "::_ISO/e2b")
+    readme = parts / "readme.txt"
+    readme.write_text("e2b payload\n")
+    run("mcopy", "-i", e2b_part, readme, "::_ISO/e2b/readme.txt")
+    hot_e2b = output / "hot-e2b.raw"
+    partitioned(hot_e2b, "dos", [(e2b_part, "c")])
+    hot_read = output / "hot-read.raw"
+    fat_image(hot_read, 40, "HOTREAD", {"read.txt": "read only please\n"}, fat_bits="32")
     shutil.rmtree(parts)
 
     gpt_size = gpt.stat().st_size
     (p1, p1n), (p2, p2n), (p3, p3n), (p4, p4n) = layout
     regions = {
-        "gpt:primary": (gpt, 0, p1), "gpt:p1-ntfs": (gpt, p1, p1n), "gpt:p3-ext2": (gpt, p3, p3n),
+        "gpt:primary": (gpt, 0, p1), "gpt:p1-ntfs": (gpt, p1, p1n), "gpt:p2-fat-allowlisted": (gpt, p2, p2n),
+        "gpt:p3-ext2": (gpt, p3, p3n),
         "gpt:p4-ext4": (gpt, p4, p4n), "gpt:backup": (gpt, p4 + p4n, gpt_size - p4 - p4n),
-        "floppy": (floppy, 0, None), "usb-mbr": (usb, 0, None),
-        "hot-fat": (hot_fat, 0, None), "hot-ext2": (hot_ext, 0, None),
+        "floppy": (floppy, 0, None), "usb-mbr-rw-read-only": (usb, 0, None),
+        "hot-ext2-rw-read-only": (hot_ext, 0, None), "hot-e2b": (hot_e2b, 0, None),
+        "hot-read-fat32-rw-read-only": (hot_read, 0, None),
     }
     before = {name: sha256_range(*spec) for name, spec in regions.items()}
-    p2_before = sha256_range(gpt, p2, p2n)
+    hot_fat_before = sha256_range(hot_fat)
 
     variables = output / "VARS.fd"
     shutil.copyfile(os.environ["OVMF_VARS"], variables)
@@ -187,6 +208,8 @@ def main():
         "-drive", f"if=none,id=floppy,format=raw,file={floppy}", "-device", "virtio-blk-pci,drive=floppy",
         "-drive", f"if=none,id=hotfat,format=raw,file={hot_fat}",
         "-drive", f"if=none,id=hotext,format=raw,file={hot_ext}",
+        "-drive", f"if=none,id=hote2b,format=raw,file={hot_e2b}",
+        "-drive", f"if=none,id=hotread,format=raw,file={hot_read}",
         "-serial", f"file:{serial}", "-qmp", f"unix:{sock},server=on,wait=off",
         # Second monitor for diagnosis (info registers) while the test holds the first.
         "-qmp", f"unix:{output / 'qmp-debug.sock'},server=on,wait=off",
@@ -208,11 +231,15 @@ def main():
                 if not inserted and "VOLQA_INSERT_NOW" in text and qmp:
                     qmp.call("device_add", driver="usb-storage", bus="usb.0", port="2.1", drive="hotfat", id="hot-fat")
                     qmp.call("device_add", driver="usb-storage", bus="usb.0", port="2.2", drive="hotext", id="hot-ext")
+                    qmp.call("device_add", driver="usb-storage", bus="usb.0", port="2.3", drive="hote2b", id="hot-e2b")
+                    qmp.call("device_add", driver="usb-storage", bus="usb.0", port="2.4", drive="hotread", id="hot-read")
                     inserted = True
                     events.append(("inserted", round(time.monotonic() - started, 1)))
                 if not removed and "VOLQA_REMOVE_NOW" in text and qmp:
                     qmp.call("device_del", id="hot-fat")
                     qmp.call("device_del", id="hot-ext")
+                    qmp.call("device_del", id="hot-e2b")
+                    qmp.call("device_del", id="hot-read")
                     removed = True
                     events.append(("removed", round(time.monotonic() - started, 1)))
                 if "VOLQA_QEMU_PASS" in text or "VOLQA_QEMU_FAIL" in text:
@@ -238,23 +265,20 @@ def main():
     problems += [line for line in lines if line.startswith("VOLQA_FAIL")]
     for name in regions:
         if before[name] != after[name]:
-            problems.append(f"read-only region {name} changed")
-    # The allowlisted FAT32 partition took the guest's write.
-    p2_image = output / "p2-after.img"
-    run("dd", f"if={gpt}", f"of={p2_image}", "bs=1M", f"skip={p2 // MIB}", f"count={p2n // MIB}", "status=none")
-    proof = subprocess.run(["mtype", "-i", str(p2_image), "::rw-proof.txt"], capture_output=True, text=True).stdout
+            problems.append(f"unwritten region {name} changed")
+    # The read-write HOTFAT stick took the guest's write before the eject.
+    proof = subprocess.run(["mtype", "-i", str(hot_fat), "::hot-proof.txt"], capture_output=True, text=True).stdout
     if proof != "written by brook automount\n":
-        problems.append(f"rw-proof.txt not on the FAT32 partition ({proof!r})")
-    fsck = subprocess.run(["fsck.vfat", "-n", str(p2_image)], capture_output=True, text=True)
+        problems.append(f"hot-proof.txt not on HOTFAT ({proof!r})")
+    fsck = subprocess.run(["fsck.vfat", "-n", str(hot_fat)], capture_output=True, text=True)
     if fsck.returncode != 0:
-        problems.append(f"fsck.vfat on the written partition: {fsck.stdout[-300:]}")
-    p2_image.unlink()
+        problems.append(f"fsck.vfat on HOTFAT: {fsck.stdout[-300:]}")
 
     summary = {
         "result": "PASS" if not problems else "FAIL",
         "elapsed_seconds": round(elapsed, 1),
         "events": events,
-        "rw_partition_changed": p2_before != sha256_range(gpt, p2, p2n),
+        "hot_fat_changed": hot_fat_before != sha256_range(hot_fat),
         "regions_unchanged": sorted(n for n in regions if before[n] == after[n]),
         "serial_highlights": [l for l in lines if l.startswith(("VOLQA_", "volumes:", "xhci: hotplug", "usb-storage"))
                               and not l.startswith("VOLQA_DUMP /proc/self")][:160],
