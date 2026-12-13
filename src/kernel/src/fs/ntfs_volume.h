@@ -113,7 +113,14 @@ public:
 
     // Data streams. OpenData refuses encrypted files and reparse points.
     int OpenData(uint64_t record, NtfsStream* stream);
-    int ReadStream(NtfsStream* stream, uint64_t offset, void* out, uint64_t length);
+    // outIsDeviceSafe: `out` may be handed to NtfsIo::read (a kernel buffer).
+    // Pass false for caller memory a block driver must never see, such as a
+    // user-space address: some drivers translate their destination through
+    // the kernel page table for DMA, and a user address resolves through the
+    // low identity map to an unrelated physical frame (13 Dec). Sector-aligned
+    // runs are then staged through stage_ (1 MiB) and copied out.
+    int ReadStream(NtfsStream* stream, uint64_t offset, void* out, uint64_t length,
+                   bool outIsDeviceSafe = true);
     void CloseStream(NtfsStream* stream);
 
     // Count free clusters from $Bitmap (computed once, then cached).
@@ -128,7 +135,8 @@ private:
     int LoadRecord(uint64_t record, const uint8_t** out);
     int CollectAttribute(uint64_t record, uint32_t type, const char16_t* name, uint8_t nameLength,
                          NtfsStream* stream, uint16_t* flagsOut);
-    int ReadNonResident(NtfsStream* stream, uint64_t offset, uint8_t* out, uint64_t length);
+    int ReadNonResident(NtfsStream* stream, uint64_t offset, uint8_t* out, uint64_t length,
+                        bool outIsDeviceSafe = true);
     int ReadCompressed(NtfsStream* stream, uint64_t offset, uint8_t* out, uint64_t length);
     int ReadClusters(const NtfsStream* stream, uint64_t vcn, uint64_t count, uint8_t* out);
     int LoadMftRuns();
@@ -155,6 +163,8 @@ private:
     uint8_t* bounce_ = nullptr;           // device read buffer
     static constexpr uint32_t BounceBytes = 256 * 1024;
     static constexpr uint64_t DirectBytes = 4ull << 20;   // per direct device read
+    uint8_t* stage_ = nullptr;            // lazily allocated staging for caller memory
+    static constexpr uint64_t StageBytes = 1ull << 20;
     // Direct-mapped MFT record cache.
     static constexpr uint32_t RecordCacheSlots = 64;
     uint8_t* recordCache_ = nullptr;

@@ -318,9 +318,12 @@ int NtfsVolume::ReadClusters(const NtfsStream* stream, uint64_t vcn, uint64_t co
     return 0;
 }
 
-// Bytes [offset, offset+length) of a non-resident uncompressed stream, through
-// the bounce buffer. Zero beyond initialized size. offset+length <= dataSize.
-int NtfsVolume::ReadNonResident(NtfsStream* stream, uint64_t offset, uint8_t* out, uint64_t length) {
+// Bytes [offset, offset+length) of a non-resident uncompressed stream. Zero
+// beyond initialized size. offset+length <= dataSize. Sector-aligned runs go
+// straight to `out` only when outIsDeviceSafe; otherwise through stage_ or the
+// bounce buffer, so a block driver never receives caller (user) memory.
+int NtfsVolume::ReadNonResident(NtfsStream* stream, uint64_t offset, uint8_t* out, uint64_t length,
+                                bool outIsDeviceSafe) {
     const uint64_t cs = info_.clusterSize;
     const uint64_t end = offset + length;
     uint64_t pos = offset;
@@ -338,12 +341,18 @@ int NtfsVolume::ReadNonResident(NtfsStream* stream, uint64_t offset, uint8_t* ou
         } else {
             const uint64_t device = (run->lcn + (vcn - run->vcn)) * cs + within;
             const uint64_t aligned = device & ~uint64_t(511), head = device - aligned;
-            if (!head && n >= 512) {
+            if (!head && n >= 512 && outIsDeviceSafe) {
                 // Sector-aligned run: read straight into the caller's buffer,
                 // up to DirectBytes per device request (large sequential copies).
                 n &= ~uint64_t(511);
                 if (n > DirectBytes) n = DirectBytes;
                 if (int e = ReadDevice(device, out + (pos - offset), n)) return e;
+            } else if (!head && n >= 512 && stage_) {
+                // Caller memory the device must not see: stage, then copy.
+                n &= ~uint64_t(511);
+                if (n > StageBytes) n = StageBytes;
+                if (int e = ReadDevice(device, stage_, n)) return e;
+                Copy(out + (pos - offset), stage_, n);
             } else {
                 if (n > BounceBytes - 512) n = BounceBytes - 512;
                 const uint64_t span = (head + n + 511) & ~uint64_t(511);
@@ -723,6 +732,7 @@ int NtfsVolume::Mount(NtfsIo io, uint64_t deviceBytes) {
 
 void NtfsVolume::Unmount() {
     NtfsFree(bounce_); bounce_ = nullptr;
+    NtfsFree(stage_); stage_ = nullptr;
     NtfsFree(recordCache_); recordCache_ = nullptr;
     NtfsFree(indexBlocks_); indexBlocks_ = nullptr;
     NtfsFree(mftRuns_); mftRuns_ = nullptr; mftRunCount_ = 0; mftRecords_ = 0;
@@ -802,14 +812,19 @@ int NtfsVolume::OpenData(uint64_t record, NtfsStream* stream) {
     return 0;
 }
 
-int NtfsVolume::ReadStream(NtfsStream* stream, uint64_t offset, void* out, uint64_t length) {
+int NtfsVolume::ReadStream(NtfsStream* stream, uint64_t offset, void* out, uint64_t length,
+                           bool outIsDeviceSafe) {
     if (offset >= stream->dataSize || !length) return 0;
     if (length > stream->dataSize - offset) length = stream->dataSize - offset;
     if (length > 0x7FFFFFFF) length = 0x7FFFFFFF;
     auto* bytes = static_cast<uint8_t*>(out);
     if (stream->resident) { Copy(bytes, stream->residentData + offset, length); return int(length); }
+    // Large staged reads keep 1 MiB device requests; without the buffer they
+    // fall back to the 256 KiB bounce path (still never into `out`).
+    if (!outIsDeviceSafe && !stream->compressed && !stage_ && length >= BounceBytes)
+        stage_ = static_cast<uint8_t*>(NtfsAllocate(StageBytes));
     const int e = stream->compressed ? ReadCompressed(stream, offset, bytes, length)
-                                     : ReadNonResident(stream, offset, bytes, length);
+                                     : ReadNonResident(stream, offset, bytes, length, outIsDeviceSafe);
     return e ? e : int(length);
 }
 
