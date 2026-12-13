@@ -19,6 +19,7 @@
 #endif
 #include "writable_desktop.h"
 #include "usb_system.h"
+#include "cryptvol.h"
 #include "ahci_system_volume.h"
 #include "ahci_readonly.h"
 #include "fw_cfg.h"
@@ -230,6 +231,9 @@ int FinalSync() {
     if(!error){error=AhciSystemQemuLargeDataFinalSync();KPrintf("shutdown: final sync qemu-large=%d\n",error);}
 #endif
     if(!error){error=WritableDesktopFinalSync();KPrintf("shutdown: final sync writable-desktop=%d\n",error);}
+#if defined(BROOK_VOLUME_ENCRYPTION)
+    (void)CryptVolFinalSync(error);
+#endif
     error=UsbSystemFinalSync(error);
 #if defined(BROOK_GENERIC_INSTALL)
     if (!error) {

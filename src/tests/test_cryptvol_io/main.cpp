@@ -2,6 +2,7 @@
 // per-unit XTS layout, request batching, read-modify-write of partial units
 // and plaintext hygiene of the staging buffer on failures.
 #include "cryptvol_io.h"
+#include "cryptvol_parallel.h"
 extern "C" {
 #include "../../shared/crypt/crypt_prims.h"
 }
@@ -9,7 +10,11 @@ extern "C" {
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace brook;
@@ -47,6 +52,18 @@ struct Disk {
     void decrypt(uint64_t unit, uint8_t* data) { brook_xts_decrypt(&xts, unit, data, U); }
     void encrypt(uint64_t unit, uint8_t* data) { brook_xts_encrypt(&xts, unit, data, U); }
     void wipe(void* data, size_t bytes) { brook_crypt_wipe(data, bytes); }
+    CryptVolParallel* parallel = nullptr;
+    static void RunXts(void* ctx, uint64_t unit, uint32_t count, uint8_t* data, bool encrypt) {
+        auto* disk = static_cast<Disk*>(ctx);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (encrypt) brook_xts_encrypt(&disk->xts, unit + i, data + uint64_t(i) * U, U);
+            else brook_xts_decrypt(&disk->xts, unit + i, data + uint64_t(i) * U, U);
+        }
+    }
+    void transform(uint64_t unit, uint32_t count, uint8_t* data, bool encrypt) {
+        if (parallel) parallel->Run(RunXts, this, unit, count, data, encrypt);
+        else RunXts(this, unit, count, data, encrypt);
+    }
 
     // Reference: per-unit decrypt of the whole image.
     std::vector<uint8_t> Plain() {
@@ -188,8 +205,9 @@ void TestEdgeAlternation() {
     assert(disk.Plain() == model);
 }
 
-void TestRandomEquivalence() {
+void TestRandomEquivalence(CryptVolParallel* parallel = nullptr) {
     Disk disk;
+    disk.parallel = parallel;
     std::vector<uint8_t> model(Units * U);
     std::mt19937_64 rng(12);
     for (auto& b : model) b = uint8_t(rng());
@@ -217,6 +235,88 @@ void TestRandomEquivalence() {
         }
     }
     assert(disk.Plain() == model);
+}
+
+// Helper threads for CryptVolParallel: one wake counter per helper.
+struct Helpers {
+    CryptVolParallel& par;
+    std::mutex m;
+    std::condition_variable cv;
+    unsigned pending[CryptVolParallel::MaxHelpers]{};
+    bool stop = false, sleepy = false;
+    std::vector<std::thread> threads;
+    static Helpers* self;
+    explicit Helpers(CryptVolParallel& p, uint32_t n, bool slow) : par(p), sleepy(slow) {
+        self = this;
+        par.helpers = n;
+        par.wake = [](uint32_t h) {
+            std::lock_guard<std::mutex> lock(self->m);
+            ++self->pending[h];
+            self->cv.notify_all();
+        };
+        par.relax = [] { std::this_thread::yield(); };
+        for (uint32_t h = 0; h < n; ++h)
+            threads.emplace_back([this, h] {
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lock(m);
+                        cv.wait(lock, [&] { return stop || pending[h]; });
+                        if (stop) return;
+                        --pending[h];
+                    }
+                    if (sleepy) std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    par.Work(h);
+                }
+            });
+    }
+    ~Helpers() {
+        { std::lock_guard<std::mutex> lock(m); stop = true; cv.notify_all(); }
+        for (auto& t : threads) t.join();
+    }
+};
+Helpers* Helpers::self;
+
+// Parallel transform: byte-identical to the serial path whether the helpers
+// run the parts, arrive late (the caller claims them) or never run at all.
+void TestParallel() {
+    {
+        CryptVolParallel par;
+        Helpers helpers(par, 3, false);
+        TestRandomEquivalence(&par);
+        assert(par.stats.spans && par.stats.helperUnits + par.stats.claimedUnits > 0);
+        std::printf("parallel: spans %llu helperUnits %llu claimedUnits %llu inlineUnits %llu\n",
+                    (unsigned long long)par.stats.spans, (unsigned long long)par.stats.helperUnits,
+                    (unsigned long long)par.stats.claimedUnits, (unsigned long long)par.stats.inlineUnits);
+    }
+    {
+        CryptVolParallel par;
+        Helpers helpers(par, 2, true);
+        TestRandomEquivalence(&par);
+        assert(par.stats.spans && par.stats.helperUnits + par.stats.claimedUnits > 0);
+    }
+    {
+        // Helpers announced but never woken: the caller claims every part.
+        CryptVolParallel par;
+        par.helpers = 3;
+        par.wake = [](uint32_t) {};
+        TestRandomEquivalence(&par);
+        assert(par.stats.spans && !par.stats.helperUnits && par.stats.claimedUnits);
+        for (auto& job : par.jobs) assert(job.state == CryptVolCipherJob::Idle);
+    }
+    {
+        // Split geometry: 256 units over 4 parts of 64; 40 units stay inline.
+        CryptVolParallel par;
+        par.helpers = 3;
+        par.wake = [](uint32_t) {};
+        Disk disk;
+        std::vector<uint8_t> a(256 * U), b(256 * U);
+        for (size_t i = 0; i < a.size(); ++i) a[i] = b[i] = uint8_t(i * 13);
+        par.Run(Disk::RunXts, &disk, 77, 256, a.data(), true);
+        Disk::RunXts(&disk, 77, 256, b.data(), true);
+        assert(a == b && par.stats.claimedUnits == 192);
+        par.Run(Disk::RunXts, &disk, 5, 40, a.data(), false);
+        assert(par.stats.inlineUnits == 40 && par.stats.spans == 1);
+    }
 }
 
 void TestFailures() {
@@ -270,6 +370,7 @@ int main() {
     TestEdgeAlternation();
     TestRandomEquivalence();
     TestFailures();
+    TestParallel();
     std::puts("test_cryptvol_io: ok");
     return 0;
 }

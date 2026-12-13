@@ -14,6 +14,8 @@
 //   int  write(uint64_t unit, uint32_t count, uint8_t* cipher); // 0 or -errno
 //   void decrypt(uint64_t unit, uint8_t* data);                 // one unit in place
 //   void encrypt(uint64_t unit, uint8_t* data);                 // one unit in place
+//   void transform(uint64_t unit, uint32_t count, uint8_t* data, bool encrypt);
+//                                    // a run of units in place (may run in parallel)
 //   void wipe(void* data, size_t bytes);
 //
 // Semantics match the per-unit adapter: a write is issued in ascending unit
@@ -106,7 +108,7 @@ int CryptVolReadSpan(Lower& io, uint64_t offset, uint8_t* out, uint64_t len,
         const int error = io.read(unit, static_cast<uint32_t>(units), out + done);
         if (stats) { ++stats->lowerReads; stats->lowerReadUnits += units; }
         if (error) { if (stats) ++stats->errors; return error; }
-        for (uint64_t i = 0; i < units; ++i) io.decrypt(unit + i, out + done + i * U);
+        io.transform(unit, static_cast<uint32_t>(units), out + done, false);
         done += units * U;
     }
     return 0;
@@ -156,7 +158,7 @@ int CryptVolWriteSpan(Lower& io, uint64_t offset, const uint8_t* in, uint64_t le
             if (head) edge->Keep(unit, staging);
             if (tailPartial) edge->Keep(unit + units - 1, staging + uint64_t(units - 1) * U);
         }
-        for (uint32_t i = 0; i < units; ++i) io.encrypt(unit + i, staging + uint64_t(i) * U);
+        io.transform(unit, units, staging, true);
         // Staging now holds only ciphertext.
         if (stats) { ++stats->lowerWrites; stats->lowerWriteUnits += units; }
         if (const int error = io.write(unit, units, staging)) {
