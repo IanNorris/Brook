@@ -85,9 +85,23 @@ struct Fixture {
     }
 
     void Type(char16_t ch) { keys.push_back(EFI_INPUT_KEY{0, static_cast<CHAR16>(ch)}); }
-    void TypeRecovery(bool typo) {
-        char text[BRKVOL_RECOVERY_V1_TEXT];
-        brkvol_recovery_encode_v1(Recovery, text);
+    // The fixture's key as typed: v2 (new keys), v1 (older keys), or the v1
+    // key re-presented as v2 by the converter. A typo goes in a v1 key, which
+    // has no live checks, so it reaches the whole-key check (a v2 typo is
+    // refused as typed: test_recovery_key_input).
+    enum class Form { V2, V1, V2FromV1 };
+    void TypeRecovery(bool typo, Form form = Form::V2) {
+        char text[BRKVOL_RECOVERY_TEXT];
+        if (typo) form = Form::V1;
+        if (form == Form::V2) {
+            brkvol_recovery_encode(Recovery, text);
+        } else {
+            char v1[BRKVOL_RECOVERY_V1_TEXT];
+            brkvol_recovery_encode_v1(Recovery, v1);
+            if (form == Form::V1) std::memcpy(text, v1, sizeof(v1));
+            else assert(brkvol_recovery_present_v2(v1, std::strlen(v1), text) == BRKVOL_OK);
+            std::memset(v1, 0, sizeof(v1));
+        }
         if (typo) text[2] = text[2] == '0' ? '1' : '0';
         Type(u'R');
         for (const char* p = text; *p; ++p) Type(static_cast<char16_t>(*p));
@@ -315,6 +329,19 @@ int main()
         assert(!volume.Key());
         assert(UnlockRtxBootVolume(nullptr, &f.system, authority, volume).status == BootVolumeStatus::AlreadyAttempted);
         assert(f.tpm.extended == 2);
+    }
+    // The fixture key's v2 form (converted from v1) unlocks exactly like the
+    // v1 form and a freshly encoded v2 key: same status, VMK and reseal path.
+    for (const auto form : {Fixture::Form::V1, Fixture::Form::V2FromV1, Fixture::Form::V2}) {
+        Fixture f;
+        f.TypeRecovery(false, form);
+        BootUnlockedVolume volume;
+        const auto result = UnlockRtxBootVolume(nullptr, &f.system, authority, volume);
+        assert(result.status == BootVolumeStatus::Ready && result.humanAuthenticated && result.recoveryKey);
+        assert(result.reseal == brook::tpm2::ResealStep::NoLocalSlot);
+        assert(volume.Key() && std::memcmp(volume.Key(), Vmk, sizeof(Vmk)) == 0);
+        assert(f.tpm.extended == 2 && f.tpm.submitted == 1 && f.timers == 1);
+        assert(f.printed.find(u"checksum") == std::u16string::npos);
     }
     {
         Fixture f;

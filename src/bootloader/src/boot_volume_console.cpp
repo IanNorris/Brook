@@ -71,46 +71,125 @@ constexpr UINT64 CredentialTimeout = 6000000000ull;   // 100 ns units
 
 using recovery_key::State;
 
-// One text line, redrawn in place: at the row where it started when the
-// console can position the cursor, else after a bare CR. State::TextLine keeps
-// it narrower than the console, so it never wraps (T2e: an 80-column console
-// wrapped the 96-character line and every key press scrolled a new line).
+// The text echo, redrawn in place. With cursor positioning: three rows (the
+// key's three display lines, State::TextRows, narrower than 80 columns), at
+// the rows reserved when the prompt opened. Without it, or on a console too
+// narrow for the rows: one line after a bare CR (State::TextLine keeps it
+// narrower than the console, so it never wraps: T2e).
 struct RecoveryEcho {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL* out = nullptr;
     unsigned columns = 80;
     INT32 row = -1;
+    bool rows = false;
 
     void Open(EFI_SYSTEM_TABLE* system)
     {
         out = system->ConOut;
-        UINTN cols = 0, rows = 0;
-        if (out->QueryMode && out->Mode && out->QueryMode(out, UINTN(out->Mode->Mode), &cols, &rows) == EFI_SUCCESS &&
+        UINTN cols = 0, lines = 0;
+        if (out->QueryMode && out->Mode && out->QueryMode(out, UINTN(out->Mode->Mode), &cols, &lines) == EFI_SUCCESS &&
             cols >= 20)
             columns = cols > State::LineMax + 1 ? State::LineMax + 1 : unsigned(cols);
-        if (out->SetCursorPosition && out->Mode && out->Mode->CursorRow >= 0) row = out->Mode->CursorRow;
+        if (!out->SetCursorPosition || !out->Mode || out->Mode->CursorRow < 0) return;
+        char probe[recovery_key::Lines][State::LineMax + 1];
+        unsigned r = 0, c = 0;
+        State empty;
+        rows = empty.TextRows(columns, probe, r, c);
+        brook_crypt_wipe(probe, sizeof(probe));
+        // Reserve the rows below the prompt (scrolling if at the bottom).
+        if (rows && out->OutputString) {
+            CHAR16 down[] = {u'\r', u'\n', u'\r', u'\n', 0};
+            out->OutputString(out, down);
+            row = out->Mode->CursorRow - INT32(recovery_key::Lines - 1);
+            if (row < 0) rows = false;
+        }
+        if (!rows) row = out->Mode->CursorRow;
+    }
+    void Put(const char* text, unsigned n, bool cr)
+    {
+        char16_t line[State::LineMax + 2];
+        unsigned w = 0;
+        if (cr) line[w++] = u'\r';
+        for (unsigned i = 0; i < n && i < State::LineMax; ++i) line[w++] = char16_t(text[i]);
+        line[w] = 0;
+        if (out->OutputString) out->OutputString(out, reinterpret_cast<CHAR16*>(line));
+        brook_crypt_wipe(line, sizeof(line));
     }
     void Show(const State& key, bool large)
     {
+        if (rows) {
+            char text[recovery_key::Lines][State::LineMax + 1];
+            unsigned caretRow = 0, caretColumn = 0;
+            if (key.TextRows(columns, text, caretRow, caretColumn)) {
+                for (unsigned l = 0; l < recovery_key::Lines; ++l) {
+                    out->SetCursorPosition(out, 0, UINTN(row) + l);
+                    unsigned n = 0;
+                    while (text[l][n]) ++n;
+                    Put(text[l], n, false);
+                }
+                out->SetCursorPosition(out, caretColumn, UINTN(row) + caretRow);
+                brook_crypt_wipe(text, sizeof(text));
+                return;
+            }
+            brook_crypt_wipe(text, sizeof(text));
+        }
         char text[State::LineMax + 1];
         unsigned caret = 0;
         const unsigned n = key.TextLine(columns, large, text, caret);
-        char16_t line[State::LineMax + 2];
-        unsigned w = 0;
-        const bool placed = row >= 0 && out->SetCursorPosition(out, 0, UINTN(row)) == EFI_SUCCESS;
-        if (!placed) line[w++] = u'\r';
-        for (unsigned i = 0; i < n; ++i) line[w++] = char16_t(text[i]);
-        line[w] = 0;
-        if (out->OutputString) out->OutputString(out, reinterpret_cast<CHAR16*>(line));
+        const bool placed = row >= 0 && out->SetCursorPosition && out->SetCursorPosition(out, 0, UINTN(row)) == EFI_SUCCESS;
+        Put(text, n, !placed);
         if (!large && placed) out->SetCursorPosition(out, caret, UINTN(row));
         brook_crypt_wipe(text, sizeof(text));
-        brook_crypt_wipe(line, sizeof(line));
+    }
+    // Leave the cursor below the echo.
+    void Close()
+    {
+        if (rows && row >= 0) out->SetCursorPosition(out, 0, UINTN(row) + recovery_key::Lines - 1);
     }
 };
 
+// PC speaker beep through PIT channel 2 (x86_64 only; no-op elsewhere). Port
+// I/O cannot hang; port 0x61 is restored as it was found.
+struct Beeper {
+    uint8_t saved = 0;
+    bool on = false;
+    void Start()
+    {
+#if defined(__x86_64__)
+        constexpr unsigned divisor = 1193182u / 880u;
+        Out(0x43, 0xb6);
+        Out(0x42, uint8_t(divisor & 0xff));
+        Out(0x42, uint8_t(divisor >> 8));
+        saved = In(0x61);
+        Out(0x61, uint8_t(saved | 3));
+        on = true;
+#endif
+    }
+    void Stop()
+    {
+#if defined(__x86_64__)
+        if (on) Out(0x61, saved);   // exactly as found
+        on = false;
+#endif
+    }
+#if defined(__x86_64__)
+    static void Out(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
+    static uint8_t In(uint16_t port)
+    {
+        uint8_t v;
+        __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+        return v;
+    }
+#endif
+};
+
+// The key in large 5x7 glyphs on three lines (the same layout as the text
+// rows). Groups that fail their check, or the group named by a refusal, are
+// red. A refusal shakes the box sideways for about 300 ms.
 struct LargeKey {
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = nullptr;
     EFI_BOOT_SERVICES* bs = nullptr;
     UINTN x = 0, y = 0, width = 0, height = 0, scale = 0;
+    static constexpr UINTN Margin = 2;   // cells each side, room for the shake
 
     bool Open(EFI_SYSTEM_TABLE* system)
     {
@@ -120,17 +199,18 @@ struct LargeKey {
             bs->LocateProtocol(&guid, nullptr, reinterpret_cast<void**>(&gop)) != EFI_SUCCESS || !gop ||
             !gop->Mode || !gop->Mode->Info || !gop->Blt) { gop = nullptr; return false; }
         const UINTN w = gop->Mode->Info->HorizontalResolution, h = gop->Mode->Info->VerticalResolution;
-        const UINTN cells = recovery_key::DisplayChars + 1;
+        const UINTN cells = recovery_key::LineChars + 2 * Margin;
         scale = w / (cells * 6);
         if (scale > 8) scale = 8;
+        while (scale >= 2 && recovery_key::Lines * 11 * scale * 3 > h) --scale;
         if (scale < 2) { gop = nullptr; return false; }
         width = cells * 6 * scale;
-        height = 11 * scale;
+        height = recovery_key::Lines * 11 * scale + 2 * scale;
         x = (w - width) / 2;
         y = h > 3 * height ? h / 2 - height : 0;
         return true;
     }
-    void Draw(const State& key, bool cursor)
+    void Draw(const State& key, bool cursor, INTN shift = 0)
     {
         if (!gop) return;
         EFI_GRAPHICS_OUTPUT_BLT_PIXEL* pixels = nullptr;
@@ -138,26 +218,51 @@ struct LargeKey {
         if (bs->AllocatePool(EfiLoaderData, bytes, reinterpret_cast<void**>(&pixels)) != EFI_SUCCESS || !pixels)
             return;
         for (UINTN i = 0; i < width * height; ++i) pixels[i] = {0x20, 0x10, 0x10, 0};   // dark backdrop
-        char display[recovery_key::DisplayChars + 1];
-        const unsigned column = key.Display(display);
-        const EFI_GRAPHICS_OUTPUT_BLT_PIXEL ink{0xff, 0xff, 0xff, 0}, caret{0x00, 0xd0, 0xff, 0};
-        const auto fill = [&](UINTN px, UINTN py, UINTN w, UINTN h, EFI_GRAPHICS_OUTPUT_BLT_PIXEL color) {
+        const EFI_GRAPHICS_OUTPUT_BLT_PIXEL ink{0xff, 0xff, 0xff, 0}, red{0x30, 0x30, 0xff, 0},
+            caret{0x00, 0xd0, 0xff, 0};
+        const INTN left = INTN(Margin * 6 * scale) + shift;
+        const auto fill = [&](INTN px, UINTN py, UINTN w, UINTN h, EFI_GRAPHICS_OUTPUT_BLT_PIXEL color) {
             for (UINTN r = py; r < py + h && r < height; ++r)
-                for (UINTN c = px; c < px + w && c < width; ++c) pixels[r * width + c] = color;
+                for (INTN c = px; c < px + INTN(w); ++c)
+                    if (c >= 0 && UINTN(c) < width) pixels[r * width + UINTN(c)] = color;
         };
-        for (unsigned i = 0; display[i]; ++i) {
-            const uint8_t* glyph = recovery_key::Glyph(display[i]);
-            if (!glyph) continue;
+        const auto glyphAt = [&](char ch, recovery_key::Cell cell, EFI_GRAPHICS_OUTPUT_BLT_PIXEL color) {
+            const uint8_t* glyph = recovery_key::Glyph(ch);
+            if (!glyph) return;
+            const UINTN top = (cell.line * 11 + 2) * scale;
             for (unsigned row = 0; row < 7; ++row)
                 for (unsigned bit = 0; bit < 5; ++bit)
                     if (glyph[row] & (0x10 >> bit))
-                        fill((i * 6 + bit) * scale, (2 + row) * scale, scale, scale, ink);
+                        fill(left + INTN((cell.column * 6 + bit) * scale), top + row * scale, scale, scale, color);
+        };
+        for (unsigned i = 0; i < key.length; ++i) {
+            const unsigned g = key.GroupOf(i);
+            const bool bad = int(g) == key.flash || key.GroupBad(g);
+            const recovery_key::Cell cell = key.Place(i);
+            glyphAt(key.text[i], cell, bad ? red : ink);
+            if (i + 1 < key.length && key.GroupOf(i + 1) != g && key.Place(i + 1).line == cell.line) {
+                recovery_key::Cell dash = cell;
+                ++dash.column;
+                glyphAt('-', dash, ink);
+            }
         }
-        if (cursor) fill(column * 6 * scale, 9 * scale + scale / 2, 5 * scale, scale, caret);
+        if (cursor) {
+            const recovery_key::Cell at = key.Place(key.cursor);
+            fill(left + INTN(at.column * 6 * scale), (at.line * 11 + 9) * scale + scale / 2, 5 * scale, scale, caret);
+        }
         gop->Blt(gop, pixels, EfiBltBufferToVideo, 0, 0, x, y, width, height, 0);
-        brook_crypt_wipe(display, sizeof(display));
         brook_crypt_wipe(pixels, bytes);
         bs->FreePool(pixels);
+    }
+    // About 300 ms: offsets in cells/3 decaying to rest, 40 ms per frame.
+    void Shake(const State& key)
+    {
+        if (!gop || !bs->Stall) return;
+        static constexpr int offsets[] = {3, -3, 2, -2, 2, -1, 1, 0};
+        for (const int o : offsets) {
+            Draw(key, true, INTN(o) * INTN(2 * scale));
+            bs->Stall(38000);
+        }
     }
     void Erase()
     {
@@ -186,8 +291,9 @@ void BootVolumeWaitKey(EFI_SYSTEM_TABLE* system, unsigned seconds)
 namespace {
 BootCredentialStatus ReadRecoveryKey(EFI_SYSTEM_TABLE* system, const ConsoleTimer& timer, BootCredential& out)
 {
-    BootVolumeMessage(system, u"Recovery key: type 56 characters; hyphens are added for you. "
-                              u"Left/Right/Home/End move, Backspace/Delete edit, Enter submits.\r\n");
+    BootVolumeMessage(system, u"Recovery key: type all of it, including the first character of each group; "
+                              u"hyphens and line breaks are added for you. A wrong group is refused as you "
+                              u"type and shown in red. Arrows/Home/End move, Backspace edits, Enter submits.\r\n");
     struct WipedState : State { ~WipedState() { Clear(); } } key;
     LargeKey large;
     const bool big = large.Open(system);
@@ -204,8 +310,18 @@ BootCredentialStatus ReadRecoveryKey(EFI_SYSTEM_TABLE* system, const ConsoleTime
         if (action == recovery_key::Action::Changed || action == recovery_key::Action::Moved) {
             echo.Show(key, big);
             large.Draw(key, true);
+        } else if (action == recovery_key::Action::Rejected && key.shake) {
+            key.shake = false;
+            echo.Show(key, big);
+            Beeper beep;
+            beep.Start();
+            if (big) large.Shake(key);
+            else if (system->BootServices->Stall) system->BootServices->Stall(120000);
+            beep.Stop();
+            large.Draw(key, true);
         }
     }
+    echo.Close();
     large.Erase();
     BootVolumeMessage(system, u"\r\n");
     if (result == BootCredentialStatus::Ready) {

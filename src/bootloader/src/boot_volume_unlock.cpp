@@ -338,8 +338,8 @@ const char16_t* CredentialReason(bool recoveryKey, UINTN typed, int error)
     case BRKVOL_E_CHECKSUM:
         return u"Recovery key checksum mismatch: a typing error (no key slot was tried).\r\n";
     case BRKVOL_E_FORMAT:
-        if (recoveryKey && typed != 56)
-            return u"Recovery key needs exactly 56 characters (0-9 A-Z without I L O U); fewer were typed.\r\n";
+        if (recoveryKey && typed != 56 && typed != 71)
+            return u"Recovery key needs exactly 71 characters (or 56 for an older key; 0-9 A-Z without I L O U).\r\n";
         return recoveryKey ? u"Recovery key text is not a Brook recovery key (format or version).\r\n"
                            : u"Volume header copies did not validate (format).\r\n";
     case BRKVOL_E_NOMATCH:
