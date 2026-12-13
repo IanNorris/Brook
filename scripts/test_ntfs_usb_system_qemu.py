@@ -11,7 +11,7 @@ It is attached as USB mass storage and booted through the USB-system path
 (/etc/usb-system record; /etc/usb-system-no-mount, so BROOK_SYSTEM itself is
 never touched). The kernel is built with BROOK_USB_SEAL_TEST_HOOKS, whose
 self-test tries one write at each region and hashes NTFS files through the
-automount (/media/usb0p3).
+automount (/media/<label>, USB_SEAL_MOUNT).
 
 One boot with /etc/usb-read-only, as on the RTX. Phase 1 tries a write at every
 region: seals refuse the GPT, gaps and P3 (also through usb0p3), and the xHCI
@@ -51,8 +51,9 @@ P4 = (1498652082176 // SECTOR, DISK_SECTORS - 34 - 2048 - 1498652082176 // SECTO
 ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 BASIC_TYPE = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
-FILES = {"/media/usb0p3/big/frag.bin": "big/frag.bin", "/media/usb0p3/sparse/striped.bin": "sparse/striped.bin",
-         "/media/usb0p3/compressed/text.txt": "compressed/text.txt", "/media/usb0p3/small/one": "small/one"}
+# P3 mounts at /media/<NTFS label> (the fixture's "BrookNTFS"); the self-test
+# prints the path it used (USB_SEAL_MOUNT) and hashes these files below it.
+FILES = ("big/frag.bin", "sparse/striped.bin", "compressed/text.txt", "small/one")
 
 
 def run(*args, **kwargs):
@@ -195,8 +196,10 @@ def boot(name, args, fixtures, manifest):
     problems = []
     if "USB_SEAL_SELFTEST done" not in text:
         problems.append("self-test did not finish")
-    if "mounted read-only (ntfs) at /media/usb0p3" not in text:
-        problems.append("usb0p3 was not automounted read-only")
+    mount = re.search(r"^USB_SEAL_MOUNT usb0p3 (/media/\S.*)$", text, re.M)
+    root = mount.group(1) if mount else None
+    if not root or not re.search(r"volumes: usb0p3 \(ntfs .*\) mounted read-only at " + re.escape(root), text):
+        problems.append(f"usb0p3 was not automounted read-only (path {root})")
     if "usb0p4 is the encryption target" not in text:
         problems.append("P4 not identified")
     for target in ("mbr", "gpt-primary", "gpt-entries", "p3", "p3-alias", "gpt-backup", "p4-straddle"):
@@ -218,7 +221,8 @@ def boot(name, args, fixtures, manifest):
         got = results.get(target)
         if not got or (got.group("result"), got.group("admission")) != (result, admission):
             problems.append(f"{target}: expected {result}/{admission}, got {got.groupdict() if got else None}")
-    for path, rel in FILES.items():
+    for rel in FILES:
+        path = f"{root}/{rel}"
         entry = manifest[rel]
         if files_seen.get(path) != (entry["size"], entry["sha256"]):
             problems.append(f"{path}: {files_seen.get(path)} != ntfs-3g {entry['size']} {entry['sha256'][:12]}")

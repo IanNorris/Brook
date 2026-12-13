@@ -99,6 +99,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "writable_desktop.h"
 #include "ext2_vfs.h"
 #include "usb_system.h"
+#include "volumes.h"
 #include "fs/compressed_vfs.h"
 #include "fs/ntfs_vfs.h"
 #include "memory/file_page_cache.h"
@@ -365,9 +366,10 @@ namespace brook { void UsbSystemPrepareDesktopHome() { PrepareDesktopHome(); } }
                                 bool allowDefer = true)
 {
     // NTFS (and BitLocker) volumes never reach a writable driver: they are
-    // sealed read-only in the block layer and mounted at /media/<device>.
+    // sealed read-only in the block layer and mounted at /media/<label>
+    // (the device name without a label) by the volume manager.
     if (brook::NtfsProbeDevice(dev) != brook::NtfsProbeResult::None)
-        return brook::NtfsAutomount(label, dev, pdrv);
+        return brook::VolumesMountNtfs(dev, brook::VolumeOrigin::BootProbe);
     uint32_t mountFlags=0;
     if(dev->name && dev->name[0]=='u' && dev->name[1]=='s' && dev->name[2]=='b') {
         if(auto* marker=brook::VfsOpen("/etc/usb-read-only")) {
@@ -1406,6 +1408,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::CompressedVfsBootMount();
 #endif
     brook::KLog("BOOT stage: application image mount complete");
+    // Removable volumes after every boot storage owner has claimed its disks:
+    // seal and mount the rest at /media/<label>, then watch USB hotplug.
+    brook::VolumesBootScan();
     // Provision with boot-time kernel authority after every storage mount is
     // available, before scheduler kernel threads acquire ordinary credentials.
     PrepareDesktopHome();

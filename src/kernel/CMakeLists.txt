@@ -471,6 +471,7 @@ add_executable(kernel
     src/boot_modules.cpp
     src/boot_features.cpp
     src/usb_system.cpp
+    src/volumes.cpp
     src/usb_system_fsck.cpp
     src/live_store.cpp
     src/hda_observe.cpp

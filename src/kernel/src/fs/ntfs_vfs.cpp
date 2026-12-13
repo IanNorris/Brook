@@ -587,6 +587,12 @@ bool NtfsAutomount(const char* label, Device* dev, uint8_t drive) {
     return true;
 }
 
+bool NtfsBindDrive(uint8_t drive, Device* dev) {
+    if (!dev || g_drives[drive]) return false;
+    g_drives[drive] = dev;
+    return true;
+}
+
 int NtfsCreateInstance(Device* dev, void** instance) {
     if (!instance) return EInval;
     *instance = nullptr;
@@ -596,5 +602,15 @@ int NtfsCreateInstance(Device* dev, void** instance) {
     return 0;
 }
 void NtfsDestroyInstance(void* instance) { if (instance) Drop(static_cast<Mount*>(instance)); }
+bool NtfsInstanceLabel(void* instance, char* out, uint32_t capacity) {
+    if (!instance || !out || !capacity) return false;
+    auto* m = static_cast<Mount*>(instance);
+    Lock lock(m);
+    const char* label = m->volume.Info().label;
+    uint32_t i = 0;
+    for (; label[i] && i + 1 < capacity; ++i) out[i] = label[i];
+    out[i] = 0;
+    return i != 0;
+}
 
 } // namespace brook

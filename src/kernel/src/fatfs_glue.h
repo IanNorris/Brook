@@ -41,6 +41,10 @@ void FatFsReleaseGenericEspReader(uint8_t pdrv, Device* esp);
 // Ordinary FatFsAcquireDrive cannot acquire this slot. Exclusive acquisition
 // is one-shot until reboot, including on mount/setup failure.
 bool FatFsBindExclusiveDrive(uint8_t pdrv, Device* dev);
+// Removable volumes: forget every unmounted, unreserved binding of dev (for
+// example the boot probe's writable binding of a partition without BROOK.MNT)
+// so it can be bound read-only. Slot 0 (the boot ramdisk) is never touched.
+void FatFsReleaseIdleBinding(Device* dev);
 bool FatFsAcquireExclusiveDrive(uint8_t pdrv, Device* expected, bool* readOnly);
 int FatFsFlushDrive(uint8_t pdrv);
 // Borrow a pathname for one synchronous FatFS operation under the filesystem

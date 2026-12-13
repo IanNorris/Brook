@@ -82,6 +82,7 @@ Vnode* VfsOpenAt(const VfsPath&,const VfsPath&,const char*,int,uint16_t,uint16_t
 Vnode* VfsCreateSocketAt(const VfsPath&,const VfsPath&,const char*,uint16_t,uint16_t,int* error) { if(error)*error=-ENOENT;return nullptr; }
 void VfsRelease(Vnode*) {}
 int VfsStat(Vnode*,VnodeStat*) { return -ENOENT; }
+bool ProcMountTableChanged(Vnode*) { return false; }
 Vnode* GuardCheckerOpenLinux(uint64_t,int* error) { *error=-13;return nullptr; }
 Vnode* UsbSystemFsckOpenLinux(uint64_t,int* error,BootFsckAccess) { *error=-13;return nullptr; }
 void UsbSystemFsckCapture(const Process*,const char*,uint32_t) {}

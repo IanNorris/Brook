@@ -3,6 +3,7 @@
 #include "path_buffer.h"
 #include "process_user_namespace.h"
 #include "process_fs.h"
+#include "volumes.h"
 #include "mount_namespace.h"
 #include "mount_info_format.h"
 #include "spinlock.h"
@@ -238,6 +239,10 @@ struct ProcPriv {
     bool residentStatusPending;
     KMutex residentStatusLock;
     uint64_t reportedOwner;
+    // /proc/mounts and /proc/<pid>/mountinfo: the mount-table generation this
+    // open file last reported, for Linux's POLLERR|POLLPRI change event.
+    bool mountWatch;
+    uint64_t mountSeen;
 };
 
 static int ProcReportedInode(VfsObject*,uint64_t*);
@@ -498,6 +503,27 @@ static Vnode* MakeProcVnode(char* data, uint32_t size, bool isDir = false, Vnode
     return vn;
 }
 
+
+static Vnode* MakeMountWatchVnode(char* data, uint32_t size, uint64_t generation)
+{
+    Vnode* vn = MakeProcVnode(data, size);
+    if (vn) {
+        auto* pp = static_cast<ProcPriv*>(vn->priv);
+        pp->mountWatch = true;
+        pp->mountSeen = generation;
+    }
+    return vn;
+}
+
+// Linux mounts_poll(): once per mount-table change, per open file.
+bool ProcMountTableChanged(Vnode* vn)
+{
+    if (!vn || vn->ops != &g_procFileOps || !vn->priv) return false;
+    auto* pp = static_cast<ProcPriv*>(vn->priv);
+    if (!pp->mountWatch) return false;
+    const uint64_t current = VfsMountTableGeneration();
+    return __atomic_exchange_n(&pp->mountSeen, current, __ATOMIC_ACQ_REL) != current;
+}
 
 static int ProcMapRead(Vnode* vn,void* data,uint64_t length,uint64_t* offset) {
     auto* pp=static_cast<ProcPriv*>(vn->priv);char text[80];
@@ -1702,6 +1728,8 @@ static Vnode* GenPidRoot(const ProcessSnapshot& proc)
 // retained proc-root handles. No backend callbacks or nested VFS transaction.
 static Vnode* GenPidMountInfo(const ProcessSnapshot& proc)
 {
+    // Read before the table: a change after this point is reported by poll.
+    const uint64_t generation=VfsMountTableGeneration();
     VfsMountInfo* rows=nullptr;uint32_t count=0;int error=-11;
     for(unsigned attempt=0;attempt<4 && error==-11;++attempt) {
         FsSnapshot fs{};error=ProcAcquireFsTarget(proc.pid,proc.incarnation,proc.tgid,proc.groupIncarnation,&fs);
@@ -1717,7 +1745,7 @@ static Vnode* GenPidMountInfo(const ProcessSnapshot& proc)
     if(!buffer) {VfsMountInfoFree(rows);return nullptr;}
     uint32_t bytes=0;error=FormatMountInfo(rows,count,buffer,capacity,&bytes);VfsMountInfoFree(rows);
     if(error) {kfree(buffer);return nullptr;}
-    return MakeProcVnode(buffer,bytes);
+    return MakeMountWatchVnode(buffer,bytes,generation);
 }
 
 // /proc/[pid]/cgroup — every task is in the cgroup v2 root.
@@ -2106,15 +2134,28 @@ static Vnode* GenModules()
 
 // ---- /proc/mounts — mounted filesystems ----
 
+// /proc/mounts fields are space separated: escape like Linux (\040 etc.).
+static char* AppendMountField(char* p, const char* text)
+{
+    for (; *text; ++text) {
+        const unsigned char c = static_cast<unsigned char>(*text);
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+            *p++ = '\\'; *p++ = char('0' + (c >> 6)); *p++ = char('0' + ((c >> 3) & 7)); *p++ = char('0' + (c & 7));
+        } else *p++ = char(c);
+    }
+    return p;
+}
+
 static Vnode* GenMounts()
 {
+    const uint64_t generation=VfsMountTableGeneration();
     FsSnapshot fs{};auto* process=ProcessCurrent();
     int error=ProcessFsSnapshot(process,&fs);
     if(error && process && !process->isKernelThread)return nullptr;
     auto* ns=error?VfsMountNamespaceInitial():fs.mountNamespace;
     fs.mountNamespace=nullptr;FsSnapshotRelease(&fs);
     uint32_t maxSlots = VfsMountNamespaceCount(ns);
-    constexpr uint32_t PerRow=sizeof(VfsMountSnapshot::mountPoint)+2*sizeof(VfsMountSnapshot::fsType)+32;
+    constexpr uint32_t PerRow=4*sizeof(VfsMountSnapshot::mountPoint)+2*sizeof(VfsMountSnapshot::fsType)+32;
     if(maxSlots>(~uint32_t{0}-128)/PerRow) {VfsMountNamespaceRelease(ns);return nullptr;}
     uint32_t bufSize = 128 + maxSlots * PerRow;
     auto* buf = static_cast<char*>(kmalloc(bufSize));
@@ -2129,14 +2170,14 @@ static Vnode* GenMounts()
         // Linux format: device mountpoint type options dump pass
         p = AppendStr(p, snap.systemInternal ? "none" : snap.fsType);
         *p++ = ' ';
-        p = AppendStr(p, snap.mountPoint);
+        p = AppendMountField(p, snap.mountPoint);
         *p++ = ' ';
         p = AppendStr(p, snap.fsType);
         p = AppendStr(p, snap.readOnly ? " ro 0 0\n" : " rw 0 0\n");
     }
     *p = '\0';
     VfsMountNamespaceRelease(ns);
-    return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+    return MakeMountWatchVnode(buf, static_cast<uint32_t>(p - buf), generation);
 }
 
 // ---- /proc/filesystems — registered filesystem types ----
@@ -2408,6 +2449,14 @@ static Vnode* GenBrookQuirks() {
     return MakeProcVnode(buf, QuirksFormat(buf, capacity));
 }
 
+// /proc/brook_volumes: removable-volume discovery (volumes.cpp).
+static Vnode* GenBrookVolumes() {
+    constexpr uint32_t capacity = 16384;
+    auto* buf = static_cast<char*>(kmalloc(capacity));
+    if (!buf) return nullptr;
+    return MakeProcVnode(buf, VolumesFormat(buf, capacity));
+}
+
 static ProcGlobalEntry g_globalEntries[] = {
     { "stat",    GenStat },
     { "meminfo", GenMeminfo },
@@ -2430,6 +2479,7 @@ static ProcGlobalEntry g_globalEntries[] = {
     { "brook_platform", GenBrookPlatform },
     { "brook_quirks", GenBrookQuirks },
     { "brook_usb_storage", GenUsbStorage },
+    { "brook_volumes", GenBrookVolumes },
 #if defined(BROOK_VOLUME_ENCRYPTION)
     { "brook_cryptvol", GenCryptvol },
 #endif

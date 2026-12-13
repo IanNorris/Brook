@@ -280,6 +280,24 @@ void FatFsReleaseGenericEspReader(uint8_t pdrv, Device* esp)
 
 bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,false,true);}
 bool FatFsBindExclusiveDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,true);}
+void FatFsReleaseIdleBinding(Device* dev)
+{
+    if (!dev) return;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    for (uint8_t i = 1; i < FATFS_MAX_DRIVES; ++i) {
+        if (g_fatfsDrives[i] != dev || g_driveMounted[i] || g_driveExclusive[i] || g_drivePrivateBootWriter[i] ||
+            g_driveBootUpdate[i] || g_driveBootOwner[i]) continue;
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_GENERIC_ESP_TEST)
+        if (g_driveGenericEspWriter[i]) continue;
+#endif
+#if defined(BROOK_GENERIC_INSTALL)
+        if (g_driveGenericEspReader[i]) continue;
+#endif
+        g_fatfsDrives[i] = nullptr;
+        g_driveReadOnly[i] = false;
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+}
 
 bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly, bool* bootUpdate)
 {

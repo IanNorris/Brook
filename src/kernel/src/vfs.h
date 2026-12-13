@@ -307,6 +307,12 @@ bool VfsMountConfiguredWithPublication(const char* mountPoint,const char* fsName
 // Unmount the filesystem at mountPoint. Returns true after successful detach;
 // a busy mount or failed filesystem/device flush leaves the mount attached.
 extern "C" bool VfsUnmount(const char* mountPoint);
+// Lazy (MNT_DETACH) unmount of the mount at an absolute path in the initial
+// namespace: unpublished now, released when its last open file closes.
+int VfsDetachPath(const char* path);
+// Increments on every mount table change in any namespace (publish, unmount,
+// detach, remount). procfs mount files report POLLERR|POLLPRI after a change.
+uint64_t VfsMountTableGeneration();
 // Checked disarm after closing the write window of an owner-bound mount.
 // Retain the teardown error if the backing cannot be released.
 bool VfsUnmountClosingOwner(const char* mountPoint,uint64_t ownerIncarnation,int closeError);

@@ -1,0 +1,170 @@
+// Removable-volume probe rules (volume_probe.h).
+//   test_volume_probe               unit checks (names, allowlist, seal plan, BPBs)
+//   test_volume_probe IMAGE...      print "IMAGE<TAB>fs<TAB>label<TAB>uuid<TAB>unsupported"
+//                                   for run.py, which compares with blkid.
+#include "volume_probe.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace brook;
+
+static int failures = 0;
+#define CHECK(x) do { if (!(x)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
+
+static std::string Name(const char* label, const char* fallback) {
+    char out[48];
+    VolumeMediaName(label, fallback, out, sizeof(out));
+    return out;
+}
+
+static void Names() {
+    CHECK(Name("MY STICK", "usb1p1") == "MY STICK");
+    CHECK(Name("", "usb1p1") == "usb1p1");
+    CHECK(Name(nullptr, "usb0p3") == "usb0p3");
+    CHECK(Name("   ", "usb2") == "usb2");
+    CHECK(Name("a/b\\c", "x") == "a_b_c");
+    CHECK(Name(".hidden", "x") == "_hidden");          // GIO hides "/." paths
+    CHECK(Name("..", "x") == "_.");
+    CHECK(Name("  padded  ", "x") == "padded");
+    CHECK(Name("tab\there", "x") == "tab_here");
+    CHECK(Name("caf\xc3\xa9", "x") == "caf__");
+    std::string longLabel(100, 'L');
+    CHECK(Name(longLabel.c_str(), "x").size() == 40);
+}
+
+static void Unique() {
+    std::vector<std::string> taken = {"STICK", "STICK-2"};
+    auto isTaken = [&](const char* n) { for (auto& t : taken) if (t == n) return true; return false; };
+    char name[48] = "STICK";
+    CHECK(VolumeUniqueName(name, sizeof(name), isTaken) && std::string(name) == "STICK-3");
+    char free[48] = "OTHER";
+    CHECK(VolumeUniqueName(free, sizeof(free), isTaken) && std::string(free) == "OTHER");
+    char tight[8] = "ABCDEFG"; // capacity 8: suffix replaces the tail
+    taken = {"ABCDEFG"};
+    CHECK(VolumeUniqueName(tight, sizeof(tight), isTaken) && std::string(tight) == "ABCDE-2");
+    char never[48] = "X";
+    CHECK(!VolumeUniqueName(never, sizeof(never), [](const char*) { return true; }));
+}
+
+static void Allowlist() {
+    const char list[] = "# comment\n  1234-ABCD  \r\n0f0e0d0c-0b0a-0908-0706-050403020100 # ext\n\nlabel:STICK\n";
+    const uint32_t n = sizeof(list) - 1;
+    CHECK(VolumeAllowlisted(list, n, "1234-ABCD"));
+    CHECK(VolumeAllowlisted(list, n, "1234-abcd"));
+    CHECK(VolumeAllowlisted(list, n, "0F0E0D0C-0B0A-0908-0706-050403020100"));
+    CHECK(!VolumeAllowlisted(list, n, "1234-ABC"));
+    CHECK(!VolumeAllowlisted(list, n, "1234-ABCDE"));
+    CHECK(!VolumeAllowlisted(list, n, "STICK"));
+    CHECK(!VolumeAllowlisted(list, n, ""));
+    CHECK(!VolumeAllowlisted(list, n, "comment"));
+    CHECK(!VolumeAllowlisted(nullptr, 0, "1234-ABCD"));
+}
+
+static void SealPlan() {
+    const uint64_t disk = 1000;
+    auto none = VolumePlanDiskSeal(disk, nullptr, 0);
+    CHECK(none.valid && none.count == 1 && none.ranges[0].start == 0 && none.ranges[0].length == disk);
+    VolumeExtent one[] = {{100, 200}};
+    auto p1 = VolumePlanDiskSeal(disk, one, 1);
+    CHECK(p1.valid && p1.count == 2 && p1.ranges[0].start == 0 && p1.ranges[0].length == 100 &&
+          p1.ranges[1].start == 300 && p1.ranges[1].length == 700);
+    VolumeExtent whole[] = {{0, disk}};
+    auto p2 = VolumePlanDiskSeal(disk, whole, 1);
+    CHECK(p2.valid && p2.count == 0);
+    VolumeExtent adjacent[] = {{0, 10}, {10, 10}, {500, 500}};
+    auto p3 = VolumePlanDiskSeal(disk, adjacent, 3);
+    CHECK(p3.valid && p3.count == 1 && p3.ranges[0].start == 20 && p3.ranges[0].length == 480);
+    VolumeExtent overlap[] = {{0, 20}, {10, 10}};
+    CHECK(!VolumePlanDiskSeal(disk, overlap, 2).valid);
+    VolumeExtent unsorted[] = {{500, 10}, {100, 10}};
+    CHECK(!VolumePlanDiskSeal(disk, unsorted, 2).valid);
+    VolumeExtent outside[] = {{990, 20}};
+    CHECK(!VolumePlanDiskSeal(disk, outside, 1).valid);
+    VolumeExtent empty[] = {{10, 0}};
+    CHECK(!VolumePlanDiskSeal(disk, empty, 1).valid);
+    CHECK(!VolumePlanDiskSeal(0, nullptr, 0).valid);
+    // 16 gaps fit, a 17th does not (fail closed: caller seals everything).
+    VolumeExtent many[16];
+    for (unsigned i = 0; i < 16; ++i) many[i] = {10 + i * 20ull, 10};
+    auto p4 = VolumePlanDiskSeal(disk, many, 15);
+    CHECK(p4.valid && p4.count == 16);
+    CHECK(!VolumePlanDiskSeal(disk, many, 16).valid);
+}
+
+static void Signatures() {
+    std::vector<uint8_t> head(4096, 0);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::Unknown);
+    CHECK(VolumeProbe(head.data(), 1024).fs == VolumeFs::Unknown);
+    std::memcpy(head.data(), "BRKVOL1\0", 8);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::Brkvol);
+    std::fill(head.begin(), head.end(), 0);
+    std::memcpy(head.data(), "LUKS\xba\xbe", 6);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::Luks);
+    std::fill(head.begin(), head.end(), 0);
+    std::memcpy(head.data() + 3, "-FVE-FS-", 8);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::BitLocker);
+    std::fill(head.begin(), head.end(), 0);
+    std::memcpy(head.data() + 3, "EXFAT   ", 8);
+    auto exfat = VolumeProbe(head.data(), 4096);
+    CHECK(exfat.fs == VolumeFs::ExFat && exfat.unsupported);
+    // An MBR (boot code, no BPB) is not FAT.
+    std::fill(head.begin(), head.end(), 0);
+    head[0] = 0x33; head[1] = 0xc0; head[510] = 0x55; head[511] = 0xaa;
+    head[446 + 4] = 0x0c;
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::Unknown);
+    // A FAT root directory with an LFN entry, a deleted label and the label.
+    std::vector<uint8_t> dir(128, 0);
+    dir[0] = 0x41; dir[11] = 0x0f;
+    dir[32] = 0xe5; dir[32 + 11] = 0x08;
+    std::memcpy(dir.data() + 64, "ROOT LABEL ", 11); dir[64 + 11] = 0x08;
+    char label[48];
+    CHECK(VolumeFatRootLabel(dir.data(), 128, label, sizeof(label)) && std::string(label) == "ROOT LABEL");
+    CHECK(!VolumeFatRootIsBrookBoot(dir.data(), 128));
+    std::memcpy(dir.data() + 96, "BROOK   CFG", 11); dir[96 + 11] = 0x20;
+    CHECK(VolumeFatRootIsBrookBoot(dir.data(), 128));
+    dir[96] = 0xe5; // deleted BROOK.CFG does not count
+    CHECK(!VolumeFatRootIsBrookBoot(dir.data(), 128));
+    std::memcpy(dir.data() + 96, "KERNEL     ", 11); dir[96 + 11] = 0x10;
+    CHECK(VolumeFatRootIsBrookBoot(dir.data(), 128));
+    dir[64] = 0;
+    CHECK(!VolumeFatRootLabel(dir.data(), 128, label, sizeof(label)));
+    CHECK(!VolumeFatRootIsBrookBoot(dir.data(), 128)); // after end-of-directory
+}
+
+static int Images(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        FILE* f = std::fopen(argv[i], "rb");
+        if (!f) { std::printf("%s\tERROR\n", argv[i]); continue; }
+        std::vector<uint8_t> head(4096, 0);
+        const size_t got = std::fread(head.data(), 1, head.size(), f);
+        VolumeIdentity id = VolumeProbe(head.data(), uint32_t(got));
+        if (VolumeFsIsFat(id.fs) && id.fatRootBytes) {
+            std::vector<uint8_t> dir(id.fatRootBytes);
+            if (!std::fseek(f, long(id.fatRootSector * 512), SEEK_SET) &&
+                std::fread(dir.data(), 1, dir.size(), f) == dir.size()) {
+                char root[48];
+                if (VolumeFatRootLabel(dir.data(), uint32_t(dir.size()), root, sizeof(root)) &&
+                    std::strcmp(root, "NO NAME") != 0)
+                    std::snprintf(id.label, sizeof(id.label), "%s", root);
+            }
+        }
+        std::fclose(f);
+        std::printf("%s\t%s\t%s\t%s\t%s\n", argv[i], VolumeFsName(id.fs), id.label, id.uuid,
+                    id.unsupported ? id.unsupported : "");
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) return Images(argc, argv);
+    Names();
+    Unique();
+    Allowlist();
+    SealPlan();
+    Signatures();
+    if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
+    std::printf("test_volume_probe: ok\n");
+    return 0;
+}

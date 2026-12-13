@@ -5,6 +5,7 @@
 #include "usb_encrypted_backing.h"
 #endif
 #include "usb_disk_seal_map.h"
+#include "volumes.h"
 #include "fs/ntfs_vfs.h"
 #include "apic.h"
 #include "audio.h"
@@ -772,10 +773,19 @@ static void UsbSealSelfTest(Device* parent,const UsbDiskSealMap& map,uint64_t se
 #endif
     if(parent->ops->ioctl)(void)parent->ops->ioctl(parent,DEVICE_IOCTL_FLUSH,nullptr);
     // Content check through the read-only automount.
-    static const char* const files[]={"/media/usb0p3/big/frag.bin","/media/usb0p3/sparse/striped.bin",
-        "/media/usb0p3/compressed/text.txt","/media/usb0p3/small/one"};
+    // P3's /media path follows its NTFS label (volumes.cpp).
+    static const char* const files[]={"big/frag.bin","sparse/striped.bin","compressed/text.txt","small/one"};
     static uint8_t chunk[65536];
-    for(const char* path:files) {
+    char mediaRoot[80]{};
+    if(!VolumesMountPath(DeviceFind(p3Name),mediaRoot,sizeof(mediaRoot)))SerialPrintf("USB_SEAL_FILE %s not mounted\n",p3Name);
+    SerialPrintf("USB_SEAL_MOUNT %s %s\n",p3Name,mediaRoot);
+    for(const char* relative:files) {
+        char path[160];
+        uint32_t at=0;
+        for(uint32_t i=0;mediaRoot[i] && at+1<sizeof(path);++i)path[at++]=mediaRoot[i];
+        if(at+1<sizeof(path))path[at++]='/';
+        for(uint32_t i=0;relative[i] && at+1<sizeof(path);++i)path[at++]=relative[i];
+        path[at]=0;
         Vnode* node=VfsOpen(path,VFS_O_STREAM);
         if(!node){SerialPrintf("USB_SEAL_FILE %s missing\n",path);continue;}
         BrookSha256 hash;BrookShaInit(&hash);
@@ -856,10 +866,9 @@ void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
             KPrintf("usb-system: %s alias seal failed (the disk range stays sealed)\n",partition->name);
             continue;
         }
-        char label[32]="usb-system: ";
-        for(uint32_t j=0;partition->name[j] && j<16;++j){label[12+j]=partition->name[j];label[13+j]=0;}
-        if(NtfsProbeDevice(partition)!=NtfsProbeResult::None)(void)NtfsAutomount(label,partition,(*nextDrive)++);
-        else KPrintf("%s sealed read-only, not mounted (not NTFS)\n",label);
+        // Mounted at /media/<NTFS label>, or /media/<device> (usb0p3) without one.
+        if(NtfsProbeDevice(partition)!=NtfsProbeResult::None)(void)VolumesMountNtfs(partition,VolumeOrigin::UsbSystem);
+        else KPrintf("usb-system: %s sealed read-only, not mounted (not NTFS)\n",partition->name);
     }
     kfree(entries);
 #if defined(BROOK_USB_SEAL_TEST_HOOKS)
