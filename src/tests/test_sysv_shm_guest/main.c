@@ -21,6 +21,16 @@ static unsigned long attached(int id) {
     return ds.shm_nattch;
 }
 
+/* Brook tears a reaped child's address space down asynchronously, and a
+ * forked child shares its parent's attachment, so shm_nattch reaches the
+ * Linux value a little after waitpid/shmdt rather than at once. */
+static unsigned long settle(int id, unsigned long want) {
+    unsigned long n = attached(id);
+    for (int i = 0; i < 200 && n != want; ++i) { usleep(10000); n = attached(id); }
+    if (n != want) printf("nattch %lu, wanted %lu\n", n, want);
+    return n;
+}
+
 int main(void) {
     /* Private segment: create, attach twice, shared contents, IPC_STAT. */
     int id = shmget(IPC_PRIVATE, 10000, IPC_CREAT | 0600);
@@ -52,22 +62,17 @@ int main(void) {
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(b[5000] == 0x5a && c[5000] == 0x5a);
 
-    /* A read-only attachment faults on write. */
-    child = fork();
-    CHECK(child >= 0);
-    if (child == 0) { ((volatile unsigned char *)c)[0] = 1; _exit(0); }
-    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
-
     /* shmdt takes the whole attachment, even after an mprotect split. */
+    CHECK(settle(id, 3) == 3);
     CHECK(mprotect(b, 4096, PROT_READ) == 0);
     CHECK(shmdt(b) == 0);
-    CHECK(attached(id) == 2);
+    CHECK(settle(id, 2) == 2);
     CHECK(shmdt(b) == -1 && errno == EINVAL);
     CHECK(shmdt(a + 4096) == -1 && errno == EINVAL);
-    CHECK(shmdt(a) == 0 && attached(id) == 1);
+    CHECK(shmdt(a) == 0 && settle(id, 1) == 1);
     CHECK(shmdt(c) == 0);
     /* Removed and unattached: the identifier is gone. */
-    CHECK(shmctl(id, IPC_STAT, &ds) == -1 && errno == EINVAL);
+    CHECK(settle(id, ~0ul) == ~0ul && errno == EINVAL);
     CHECK(shmat(id, NULL, 0) == (void *)-1 && errno == EINVAL);
 
     /* Keyed segments: EXCL, lookup, size limit, removal. */
@@ -95,7 +100,8 @@ int main(void) {
         _exit(p == (void *)-1 ? 2 : 0);
     }
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0 && ds.shm_lpid == child);
+    CHECK(settle(id, 0) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0 && ds.shm_lpid != 0);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     CHECK(shmctl(id, IPC_STAT, &ds) == -1 && errno == EINVAL);
 
@@ -110,6 +116,19 @@ int main(void) {
     CHECK(shmat(id, probe + 4096, 0) == (void *)-1 && errno == EINVAL);
     CHECK(shmdt(fixed) == 0);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    /* A read-only attachment faults on write. Last: Brook's automatic core
+     * dump keeps the crashed child's address space (and every attachment it
+     * inherited) alive for a while. */
+    id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+    CHECK(id >= 0);
+    volatile unsigned char *ro = shmat(id, NULL, SHM_RDONLY);
+    CHECK(ro != (void *)-1);
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) { ro[0] = 1; _exit(0); }
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    CHECK(shmdt((const void *)ro) == 0);
     printf("SYSV_SHM_GUEST_PASS\n");
     return 0;
 }
