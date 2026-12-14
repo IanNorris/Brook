@@ -207,6 +207,8 @@ void EnsureRunners(){
     new(g_headStorage) HeadT{};
     new(g_driverStorage) DriverT{};
     reinterpret_cast<DriverT*>(g_driverStorage)->onFailDiag=SnapOnFail;
+    for (auto& f : reinterpret_cast<DriverT*>(g_driverStorage)->f)
+        f.armObservationMode = CursorTimingMode;
 #if defined(BROOK_NV_GSP)
     if (g_dpTrace.enabled) reinterpret_cast<DriverT*>(g_driverStorage)->onRetire=DpTraceRetired;
 #endif
@@ -3729,7 +3731,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        f.retiredLoadv,f.armLoadv,f.front,f.armed,f.retired,f.queued,excluded,
                        f.armed>=0 && f.ArmMatches(),f.armLoadvSure,
                        f.kickLoadv,f.armLine,f.vtotal,f.vblankStart,f.frameUs,
-                       f.st.completes,f.st.lastLatchLine,f.st.lastLatUs};
+                       f.st.completes,f.st.lastLatchLine,f.st.lastLatUs,f.armObservation};
             }
             if(bb>=0)frames.Reset(); // Back may have reclaimed the queued frame.
             refusal=NvGlassRefusal::SlotBusy;
