@@ -150,13 +150,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 // Keep resolver reads, metadata and container binds on the same real initrd
 // file. The initrd seeds it so this only needs an existing-file write.
 static uint32_t g_resolverDns=0; // network-order DNS last written (0: fallback)
-static void ConfigureResolverFile()
+static void ConfigureResolverFile(uint32_t dns)
 {
     char text[128];unsigned length=0;
     auto append=[&](const char* value){while(*value)text[length++]=*value++;};
-    const auto* network=brook::NetGetIf();
-    g_resolverDns=network?network->dns:0;
-    const uint32_t address=network && network->dns?brook::ntohl(network->dns):0x0a000203u;
+    const uint32_t address=dns?brook::ntohl(dns):0x0a000203u;
     append("nameserver ");
     for(int shift=24;shift>=0;shift-=8) {
         const unsigned octet=(address>>shift)&255;
@@ -186,7 +184,10 @@ static void ConfigureResolverFile()
     uint64_t offset=0;
     const int written=file?brook::VfsWrite(file,text,length,&offset):-2;
     if(file)brook::VfsClose(file);
-    if(written==static_cast<int>(length))lastLength=length;
+    if(written==static_cast<int>(length)) {
+        lastLength=length;
+        g_resolverDns=dns;
+    }
     else g_resolverDns=0; // let the refresh worker retry
     const uint32_t shown=address;
     static unsigned failures=0;
@@ -202,9 +203,8 @@ static void ConfigureResolverFile()
 static void ResolverRefreshWorker(void*)
 {
     for(;;) {
-        const auto* network=brook::NetGetIf();
-        const uint32_t dns=network?network->dns:0;
-        if(dns && dns!=g_resolverDns)ConfigureResolverFile();
+        const uint32_t dns=brook::NetPrimaryDns();
+        if(dns && dns!=g_resolverDns)ConfigureResolverFile(dns);
         brook::SchedulerSleepMs(1000);
     }
 }
@@ -1457,10 +1457,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::KLog("BOOT stage: network configuration complete");
     brook::HwInventoryAnnounce();
-    ConfigureResolverFile();
-    if(!KernelWorkerStart("resolver",ResolverRefreshWorker,nullptr))
-        brook::SerialPuts("net: resolver refresh worker unavailable\n");
-    brook::NetlinkRouteMonitorStart();
+    ConfigureResolverFile(brook::NetPrimaryDns());
 
     // ---- Syscall table ----
     brook::BootLogoProgress(80, "Syscalls");
@@ -1518,6 +1515,12 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
         // Module workers (xHCI hotplug) and the opt-in status/DHCP thread.
         brook::BootStatusStartThreads();
+        // USB audio, xHCI hotplug, I219 and volumes can fill the four early
+        // worker slots. Start network observers after the queue drains.
+        // The resolver samples immediately, including leases acquired above.
+        if(!KernelWorkerStart("resolver",ResolverRefreshWorker,nullptr))
+            brook::SerialPuts("net: resolver refresh worker unavailable\n");
+        brook::NetlinkRouteMonitorStart();
 #if defined(BROOK_GENERIC_INSTALL)
         // The listener binds the wildcard address and can be queued before
         // DHCP finishes. Generic media need no INIT.RC to start it.

@@ -1898,6 +1898,14 @@ NetIf* NetGetIf()
     return g_netIf;
 }
 
+uint32_t NetPrimaryDns()
+{
+    const uint64_t flags = IrqSpinLockAcquire(&g_interfaceViewLock);
+    const uint32_t dns = g_netIf ? g_netIf->dns : 0;
+    IrqSpinLockRelease(&g_interfaceViewLock, flags);
+    return dns;
+}
+
 // ---------------------------------------------------------------------------
 // DHCP boot-time address acquisition
 // ---------------------------------------------------------------------------

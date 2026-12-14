@@ -223,6 +223,8 @@ void NetReceive(NetIf* nif, const void* frame, uint32_t len);
 
 // Get the primary (first-registered) network interface.
 NetIf* NetGetIf();
+// DNS of the primary interface in network byte order, or zero until configured.
+uint32_t NetPrimaryDns();
 
 // Total registered interface count and accessor.
 uint32_t NetIfCount();
