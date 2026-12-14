@@ -171,6 +171,7 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
     ./brook-desktop-renderer-host-test --nv-direct-scanout-qa
+    ./brook-desktop-renderer-host-test --nv-flip-trace-qa
     ./brook-desktop-renderer-host-test --nv-cursor-retry-qa
     ./brook-desktop-renderer-host-test --nv-regional-retry-qa
     ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"

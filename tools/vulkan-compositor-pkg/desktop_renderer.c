@@ -612,6 +612,8 @@ static const char kNvPresentStage[]="nv_present";
  * delay in milliseconds (1 to 200); the /tmp file is re-read every second so
  * the delay can be changed on a running desktop. Off when neither exists. */
 static uint64_t monotonic_ns(void);
+#include "desktop_flip_trace.h"
+static struct DesktopFlipTrace g_flipTrace;
 static unsigned desktop_nv_settle_read(const char *path){
     FILE *f=fopen(path,"r");unsigned ms=0;
     if(!f)return 0;
@@ -639,6 +641,12 @@ static void desktop_nv_settle(void){
             g_nvRegionalRetry=regionalRetry;
             fprintf(stderr,"DESKTOP_NV_GLASS_REGIONAL_RETRY enabled=%d fast_release=%d\n",regionalRetry,g_nvFastRelease);
         }
+        const int saved=errno;
+        const int trace=lstat("/tmp/brook-glass-flip-trace",&marker);
+        const int active=g_flipTrace.start!=0;
+        desktop_flip_marker(&g_flipTrace,trace && errno==ENOENT,!trace && nv_retry_marker(&marker),now);
+        if(active && !g_flipTrace.start)fprintf(stderr,"DESKTOP_NV_FLIP_TRACE marker off\n");
+        errno=saved;
         ms=desktop_nv_settle_read("/tmp/brook-nv-glass-settle-ms");
         if(!ms)ms=desktop_nv_settle_read("/etc/nv-glass-settle-ms");
         if((int)ms!=announced){announced=(int)ms;fprintf(stderr,"DESKTOP_NV_GLASS_SETTLE ms=%u\n",ms);}
@@ -4262,6 +4270,8 @@ int main(int argc,char **argv){
         }
         const int rendered=render_frame(drm,&ctx,&visible,&presented,NULL,0,0,1,NULL);
         if(g_nvGlass && rendered>=0)nv_trim_window_sources(drm,&ctx,monotonic_ns());
+        if(g_nvGlass && g_flipTrace.start && !rendered)
+            desktop_flip_poll(&g_flipTrace,presented,g_nvPresentedSequence?ctx.damage.display:0);
         if(!rendered || (g_nvGlass && rendered>0)){failures=0;failureStart=0;}
         if(rendered==2){
             (void)desktop_channel_wait_latch(&g_gpuChannel,idle_until());

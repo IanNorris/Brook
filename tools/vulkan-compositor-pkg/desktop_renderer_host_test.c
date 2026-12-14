@@ -644,8 +644,20 @@ int fake_ioctl(int fd,unsigned long request,...){
     }
     return ioctl(fd,request,arg);
 }
+static struct {
+    unsigned calls,generation,heads;
+    int error;
+    struct BrookGpuNvFlipLog log[2];
+} flipQa;
 static long client_scanout_qa_syscall(long op,long arg){
     switch(op){
+    case BROOK_GPU_HANDOFF_NV_FLIP_LOG:{
+        struct BrookGpuNvFlipLog *page=(void*)arg;
+        assert(page->head<2 && page->capacity==BROOK_GPU_NV_FLIP_LOG_MAX);
+        ++flipQa.calls;
+        if(flipQa.error)return fail(-flipQa.error);
+        *page=flipQa.log[page->head];
+        return 0;}
     case BROOK_GPU_HANDOFF_NV_GLASS_POLICY:
         if(clientQa.policyError)return fail(-clientQa.policyError);
         *(struct BrookGpuGlassPolicy *)arg=clientQa.policy;
@@ -686,6 +698,15 @@ long fake_syscall(long number,...){
     va_list ap;va_start(ap,number);long a[6];for(int i=0;i<6;++i)a[i]=va_arg(ap,long);va_end(ap);
     queue_progress();
     switch(number){
+    case BROOK_SYS_WM_GET_OUTPUTS:{
+        if(!flipQa.heads)return fail(-ENOSYS);
+        struct brook_outputs_header *header=(void*)a[0];
+        struct brook_output_desc *outputs=(void*)a[1];
+        assert(a[2]==2);
+        header->generation=flipQa.generation;header->count=flipQa.heads;
+        for(unsigned h=0;h<flipQa.heads;++h)
+            outputs[h]=(struct brook_output_desc){.id=h,.flags=BROOK_OUTPUT_CONNECTED|BROOK_OUTPUT_ENABLED};
+        return flipQa.heads;}
     case BROOK_SYS_GPU_WINDOW_VALIDATE:{const struct FakeWindow *w=window_by_id((uint32_t)a[1]);
         return w && w->incarnation==(uint64_t)a[2]?0:fail(-ESRCH);}
     case BROOK_SYS_WM_QUERY_SOURCE_COMMIT:if(a[3])*(uint64_t*)a[3]=0;return 0;
@@ -907,6 +928,86 @@ static unsigned nv_slot_ready_us(unsigned release,enum DesktopNvSlotRetry mode){
     }
     return elapsed;
 }
+static int nv_flip_trace_qa(void)
+{
+    struct DesktopFlipTrace t={0};
+    clientQa.enabled=1;
+    flipQa.generation=3;flipQa.heads=2;
+    const uint64_t start=1000000;
+    desktop_flip_marker(&t,0,1,start); /* stale at process startup */
+    desktop_flip_poll(&t,start,2);
+    assert(!t.start && !flipQa.calls);
+    desktop_flip_marker(&t,1,0,start);
+    desktop_flip_marker(&t,0,0,start);
+    assert(!t.start);
+    desktop_flip_marker(&t,1,0,start);
+    desktop_flip_marker(&t,0,1,start);
+    for(unsigned i=0;i<2;++i)
+        flipQa.log[i]=(struct BrookGpuNvFlipLog){.cursor=100+i,.head=i};
+    desktop_flip_poll(&t,start,2);
+    desktop_flip_poll(&t,start+FLIP_TRACE_SAMPLE_NS-1,2);
+    assert(flipQa.calls==2 && t.head[0].cursor==100 && t.head[1].cursor==101);
+    for(unsigned i=0;i<2;++i){
+        struct BrookGpuNvFlipLog *log=&flipQa.log[i];
+        log->cursor+=2;log->count=2;
+        log->events[0]=(struct BrookGpuNvFlipEvent){
+            .armNs=start-5000,.completeNs=start+1000,.completes=111+i,.slot=1,.serial=345};
+        log->events[1]=(struct BrookGpuNvFlipEvent){
+            .armNs=start+5000,.completeNs=start+14000,.completes=112+i,.slot=3,.serial=347};
+    }
+    desktop_flip_poll(&t,start+FLIP_TRACE_SAMPLE_NS,2);
+    assert(flipQa.calls==4);
+    for(unsigned i=0;i<2;++i){
+        struct DesktopFlipHead *h=&t.head[i];
+        assert(h->count==2 && h->seq==112+i && h->maxKickUs==9 && h->maxGapUs==4 && h->mask==10);
+        assert(!desktop_flip_page(h,&flipQa.log[i],0,start,start+15000)); /* same page again */
+        flipQa.log[i].count=0;
+    }
+    struct DesktopFlipTrace saved=t;
+    const uint64_t next=start+FLIP_TRACE_REPORT_NS;
+    desktop_flip_poll(&t,next,2);
+    assert(!t.head[0].count && !t.head[1].count && t.report==next);
+    desktop_flip_poll(&t,next+FLIP_TRACE_REPORT_NS,2);
+    assert(!t.head[0].count && !t.head[1].count);
+    desktop_flip_poll(&t,start+FLIP_TRACE_LIMIT_NS,2);
+    desktop_flip_marker(&t,0,1,start+FLIP_TRACE_LIMIT_NS);
+    assert(!t.start);
+    t=saved;desktop_flip_marker(&t,1,0,next);assert(!t.start && t.ready);
+    t=saved;desktop_flip_poll(&t,next,3);assert(!t.start);
+    t=saved;desktop_flip_poll(&t,start-1,2);assert(!t.start);
+    t=saved;flipQa.heads=1;desktop_flip_poll(&t,next,2);assert(!t.start);
+    t=saved;flipQa.heads=2;++flipQa.generation;desktop_flip_poll(&t,next,2);assert(!t.start);
+    --flipQa.generation;
+    for(int e=0;e<2;++e){
+        t=saved;flipQa.error=e?EPERM:EAGAIN;
+        const unsigned calls=flipQa.calls;
+        errno=E2BIG;desktop_flip_poll(&t,next,2);
+        assert(!t.start && errno==E2BIG && flipQa.calls==calls+1);
+    }
+    for(unsigned test=0;test<11;++test){
+        struct DesktopFlipHead h=saved.head[0];
+        struct BrookGpuNvFlipLog log={.cursor=h.cursor+1,.count=1};
+        struct BrookGpuNvFlipEvent *e=&log.events[0];
+        *e=(struct BrookGpuNvFlipEvent){.armNs=start+15000,.completeNs=start+25000,.completes=h.seq+1,.slot=2,.serial=350};
+        switch(test){
+        case 0:log.dropped=1;break;
+        case 1:log.count=BROOK_GPU_NV_FLIP_LOG_MAX;break;
+        case 2:log.cursor=0;break;
+        case 3:e->completes=1;break;
+        case 4:e->completeNs=next+1;break;
+        case 5:e->armNs=h.observed-1;break;
+        case 6:e->serial=h.serial;break;
+        case 7:e->slot=0;break;
+        case 8:e->slot=4;break;
+        case 9:h.seq=UINT32_MAX;e->completes=0;break;
+        case 10:h.cursor=UINT64_MAX;log.cursor=0;break;
+        }
+        assert(!desktop_flip_page(&h,&log,0,start,next));
+    }
+    puts("NV flip trace QA passed");
+    return 0;
+}
+
 static int nv_cursor_retry_qa(void)
 {
     struct stat marker={.st_mode=S_IFREG|0600};
@@ -1130,6 +1231,7 @@ static int glass_policy_stats_qa(const char *prefix)
 }
 
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"--nv-flip-trace-qa"))return nv_flip_trace_qa();
     if(argc==2 && !strcmp(argv[1],"--nv-cursor-retry-qa"))return nv_cursor_retry_qa();
     if(argc==2 && !strcmp(argv[1],"--nv-regional-retry-qa"))return nv_regional_retry_qa();
     if(argc==2 && !strcmp(argv[1],"--glass-policy-latch-qa"))return glass_policy_latch_qa();
