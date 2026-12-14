@@ -70,7 +70,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds', 'session-lock', 'session-lock.argon2',
                # --session desktop only
-               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volume-encryption', 'brkvol-trim', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
+               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volume-encryption', 'brkvol-trim', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'nv-dp-cold-start', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
@@ -427,6 +427,15 @@ def embed_nv_glass(args, initrd, rc):
     }
 
 
+def write_dp_markers(args, initrd):
+    if getattr(args, 'nv_dp_link_watch', False):
+        fat_write(initrd, 'ETC/nv-dp-link-watch', b'1\n')
+    if getattr(args, 'nv_dp_reconnect', False):
+        fat_write(initrd, 'ETC/nv-dp-reconnect', b'1\n')
+    if getattr(args, 'nv_dp_cold_start', False):
+        fat_write(initrd, 'ETC/nv-dp-cold-start', b'1\n')
+
+
 def desktop_payload(args, initrd):
     """Embed desktop boot assets from a signed plan or the fallback RAM store."""
     from stage_clearwater_shell import add_clearwater_start, embed_clearwater_executables, embed_terminal_shortcut
@@ -474,10 +483,7 @@ def desktop_payload(args, initrd):
     fat_write(initrd, 'ETC/keyboard-layout', (args.keyboard_layout + '\n').encode())
     fat_write(initrd, 'ETC/hardware-bulk', b'1\n')
     fat_write(initrd, 'ETC/usb-audio-mixer', b'1\n')
-    if getattr(args, 'nv_dp_link_watch', False):
-        fat_write(initrd, 'ETC/nv-dp-link-watch', b'1\n')
-    if getattr(args, 'nv_dp_reconnect', False):
-        fat_write(initrd, 'ETC/nv-dp-reconnect', b'1\n')
+    write_dp_markers(args, initrd)
     if args.nv_gsp:  # GSP-RM: bridge verbs, and at desktop start p4 keep-display + CE present
         fat_write(initrd, 'ETC/nv-gsp', b'1\n')
         if args.nv_gsp_no_autostart:  # opt out of the boot-time GSP-RM + CE present
@@ -802,6 +808,8 @@ def build(args):
         raise SystemExit('Initrd DP link watch must match the trial setting')
     if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
         raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
+    if ('nv-dp-cold-start' in etc) != getattr(args, 'nv_dp_cold_start', False):
+        raise SystemExit('Initrd DP cold-start marker differs from the requested trial setting')
     disp_rm = getattr(args, 'nv_disp_rm', False)
     if ('nv-drm-completion-irq' in etc) != getattr(args, 'nv_drm_completion_irq', False):
         raise SystemExit('Initrd completion IRQ marker differs from the requested trial setting')
@@ -1001,6 +1009,8 @@ def parse_args(argv=None):
                    help='observe both DP links and EDID on the qualified RTX board; disable experimental dp-idle')
     p.add_argument('--nv-dp-reconnect', action='store_true',
                    help='trial RM-assisted recovery of both previously trained RTX DP links')
+    p.add_argument('--nv-dp-cold-start', action='store_true',
+                   help='trial TU104 DisplayPort modeset after a no-GOP boot (signed initrd opt-in)')
     p.add_argument('--session-lock', action='store_true',
                    help='enable the opt-in kernel session lock and its display fences')
     p.add_argument('--session-lock-record', type=Path, metavar='VERIFIER',
@@ -1125,6 +1135,11 @@ def parse_args(argv=None):
         p.error('--brook-notifications requires --session desktop')
     if args.brook_xsmp and args.session != 'desktop':
         p.error('--brook-xsmp requires --session desktop')
+    if args.nv_dp_cold_start:
+        if not (args.nv_display and args.nv_gsp and args.session == 'desktop'):
+            p.error('--nv-dp-cold-start requires --nv-display --nv-gsp --session desktop')
+        if args.nv_disp_rm or args.nv_gsp_no_autostart or args.nv_gsp_headless_p4 or args.nv_gsp_no_ce_present:
+            p.error('--nv-dp-cold-start requires direct display, GSP-RM autostart and CE present')
     if args.nv_dp_reconnect:
         if not args.nv_gsp or args.nv_gsp_no_autostart:
             p.error('--nv-dp-reconnect requires GSP-RM autostart')

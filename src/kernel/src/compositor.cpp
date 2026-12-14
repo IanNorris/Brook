@@ -8278,7 +8278,7 @@ static bool ReplaceCompositorFramebuffer(uint64_t fbPhys, uint32_t w, uint32_t h
     GopShadowInvalidate();
     g_backBuffer=buffer;g_backBufStride=stridePixels;
     if (replaceTty) {
-        // A resident NV primary becomes the desktop's new base, with
+        // A resident primary becomes the desktop's new base, with
         // normal multi-output expansion and a boot-lifetime TTY buffer.
         g_managedBackBufferPages = residentAlias ? 0 : pages;
         g_cursorVisible = false;
@@ -8314,14 +8314,12 @@ bool CompositorRemapLinearDisplay(uint64_t fbPhys, uint32_t w, uint32_t h, uint3
     return ReplaceCompositorFramebuffer(fbPhys, w, h, stridePixels, true);
 }
 
-#if defined(BROOK_NV_DP_COLD_START)
-bool CompositorInstallNvPrimary(uint64_t physical, volatile uint32_t* pixels,
-                                uint32_t width, uint32_t height, uint32_t stridePixels)
+bool CompositorInstallResidentPrimary(uint64_t physical, volatile uint32_t* pixels,
+                                      uint32_t width, uint32_t height, uint32_t stridePixels)
 {
     if (!pixels || g_managedBackBufferPages || g_deskOutputCount) return false;
     return ReplaceCompositorFramebuffer(physical, width, height, stridePixels, true, pixels);
 }
-#endif
 
 void CompositorLockScanoutForDisplayChange()
 {

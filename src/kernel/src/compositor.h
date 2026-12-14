@@ -396,12 +396,10 @@ void CompositorReleaseAddressSpaceBuffers(AddressSpaceState* space);
 // Only supports a physical framebuffer with an existing direct mapping.
 extern "C" void CompositorLockLinearDisplayFrame();
 void CompositorUnlockLinearDisplayFrame();
-#if defined(BROOK_NV_DP_COLD_START)
 // Caller holds DisplayBeginFramebufferChange(true, nullptr). The presenter
 // owns this alias for the lifetime of the boot, including software fallback.
-bool CompositorInstallNvPrimary(uint64_t physical, volatile uint32_t* pixels,
-                                uint32_t width, uint32_t height, uint32_t stridePixels);
-#endif
+bool CompositorInstallResidentPrimary(uint64_t physical, volatile uint32_t* pixels,
+                                      uint32_t width, uint32_t height, uint32_t stridePixels);
 // Caller owns the managed display transaction, including the frame lock
 // and the closed TTY reader gate, from device programming through rollback.
 bool CompositorRemapLinearDisplay(uint64_t fbPhys, uint32_t w, uint32_t h,

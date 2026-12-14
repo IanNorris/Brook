@@ -193,6 +193,7 @@ add_test(NAME test_check_wire_schema COMMAND python3 -B "${BROOK_ROOT}/scripts/t
 add_test(NAME test_machine_gates COMMAND python3 -B "${BROOK_ROOT}/scripts/check_machine_gates.py" --root "${BROOK_ROOT}")
 add_test(NAME test_selected_qemu COMMAND python3 "${BROOK_ROOT}/scripts/test_selected_qemu.py")
 add_test(NAME test_vmware_network COMMAND python3 "${BROOK_ROOT}/scripts/test_vmware_network.py")
+add_test(NAME test_rtx_dp_image COMMAND python3 -B "${BROOK_ROOT}/scripts/test_rtx_dp_image.py")
 add_test(NAME test_rtx_release_notes COMMAND python3 "${BROOK_ROOT}/scripts/test_rtx_release_notes.py")
 add_test(NAME test_stage_selected_launchers
     COMMAND python3 "${BROOK_ROOT}/tools/nix-install/test_stage_selected_launchers.py")

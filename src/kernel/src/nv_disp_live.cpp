@@ -30,9 +30,7 @@
 #include "desktop_capture_access.h"
 #include "apic.h"
 #include "nv_dp_edid.h"
-#if defined(BROOK_NV_DP_COLD_START) && defined(BROOK_NV_GSP)
 #include "nv_disp_cold.h"
-#endif
 #include "nv_dp_link_watch.h"
 #include "nv_display_standby.h"
 #include "nv_dp_rm.h"
@@ -198,6 +196,7 @@ bool g_bootPolicyReady = false;
 #if defined(BROOK_NV_GSP)
 nvdisp::DpRecoveryTrace g_dpTrace;
 bool g_dpTraceBoot = false;
+bool g_coldStartImage = false;
 void DpTraceRetired(unsigned head, uint64_t sequence);
 #endif
 void SnapOnFail(uint32_t o);
@@ -2125,7 +2124,6 @@ bool TryDpReadmissionLocked(unsigned head, uint64_t now, bool hpdEvent)
         ReadDpExact(aux, nvdisp::kDpcdLaneStatus, status, 3) &&
         nvdisp::DpLinkTrained(status, config[1] & 0x1f);
     auto& recovery = g_dpReconnect[head];
-#if defined(BROOK_NV_DP_COLD_START)
     if (g_backend.coldBoot && head && qualified) {
         uint8_t base[128]{};
         const auto edid = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); }, base);
@@ -2136,9 +2134,7 @@ bool TryDpReadmissionLocked(unsigned head, uint64_t now, bool hpdEvent)
             return false;
         }
         g_dpWatch[head].Edid(edid.hash);
-    } else
-#endif
-    if (qualified && recovery.edidKnown) {
+    } else if (qualified && recovery.edidKnown) {
         const auto edid = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); });
         if (edid.Valid()) {
             g_dpWatch[head].Edid(edid.hash);
@@ -2615,7 +2611,7 @@ void DpWatchStatus()
     }
 }
 
-#if defined(BROOK_NV_DP_COLD_START) && defined(BROOK_NV_GSP)
+#if defined(BROOK_NV_GSP)
 // A headless boot has neither a trained stream nor a scanout surface.
 // Keep the original RAM desktop until the first real flip. No warm-relink
 // code runs on the unprogrammed primary.
@@ -2792,8 +2788,8 @@ void ColdStartThread(void*)
         DisplayFramebufferChange change(true);
         if (change) {
             const auto& p = g_presenter[0];
-            installed = CompositorInstallNvPrimary(g_backend.bar1+p.vram[0],p.px[0],
-                                                   p.width,p.height,p.pitchPx);
+            installed = CompositorInstallResidentPrimary(g_backend.bar1 + p.vram[0], p.px[0],
+                                                          p.width, p.height, p.pitchPx);
             break;
         }
         SchedulerSleepMs(25);
@@ -3144,6 +3140,9 @@ void NvDispConfigureBootPolicy() {
     g_usageBoundsRequested = features::ResolveBootSwitch(
         BootFeatureOverride(kUsageBoundsFeature, features::Platform::Nvidia), g_usageBoundsImage);
 #if defined(BROOK_NV_GSP)
+    // Latch the image opt-in from the initrd before mounting any writable overlay.
+    // A reconnect override may veto cold start, but cannot authorize it.
+    g_coldStartImage = MarkerSet("/etc/nv-dp-cold-start");
     g_dpTraceBoot = features::Matches(BootFeatureOverride("nv-dp-trace", features::Platform::Nvidia), "on");
     if (g_dpTraceBoot) {
         g_dpTrace.Enable(true);
@@ -5027,9 +5026,8 @@ NvHead0Arm NvDispHead0Fence(bool on,const char* why){
 }
 void NvDisplayHeadlessStart(){
 #if defined(BROOK_NV_GSP)
-#if defined(BROOK_NV_DP_COLD_START)
     const auto flag = BootFeatureOverride("nv-dp-reconnect",features::Platform::Nvidia);
-    if ((!flag.data || features::Matches(flag,"on")) && MarkerSet("/etc/nv-display") &&
+    if (g_coldStartImage && (!flag.data || features::Matches(flag,"on")) && MarkerSet("/etc/nv-display") &&
         !NvDispRmRequested() && MarkerSet("/etc/nv-gsp") &&
         !FileExists("/etc/nv-gsp-no-autostart") && !FileExists("/etc/nv-gsp-headless-p4") &&
         !FileExists("/etc/nv-gsp-no-ce-present")) {
@@ -5040,7 +5038,6 @@ void NvDisplayHeadlessStart(){
         }
         KPrintf("nv-dp-cold: thread start failed\n");
     }
-#endif
     if (g_dpTraceBoot) KPrintf("nv-dp-trace: boot gop=absent discovery=0 reason=no-firmware-mode\n");
     NvGspAutostartHeadless();
 #endif

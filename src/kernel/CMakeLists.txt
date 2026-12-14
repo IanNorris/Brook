@@ -892,9 +892,9 @@ endif()
 # head 1 / resident driver, dp-idle and link watch, the pre-reset GPU reset.
 # Off by default so other kernels (the Dell pair) carry none of it.
 option(BROOK_NV_DISPLAY "Build the NVIDIA desktop display code (RTX desktop images)" OFF)
-option(BROOK_NV_DP_COLD_START "Trial TU104 DisplayPort modeset after a no-GOP boot" OFF)
 if(BROOK_NV_DP_COLD_START)
-    target_compile_definitions(kernel PRIVATE BROOK_NV_DP_COLD_START=1)
+    message(FATAL_ERROR "Remove -DBROOK_NV_DP_COLD_START=ON. Use scripts/build_rtx_smoke_files.py "
+        "--session desktop --nv-display --nv-gsp --nv-dp-cold-start to opt in via the signed initrd.")
 endif()
 if(BROOK_RTX_PAIRING_RUNTIME AND NOT BROOK_NV_DISPLAY)
     message(FATAL_ERROR "RTX local pairing requires the protected NVIDIA presentation path")
