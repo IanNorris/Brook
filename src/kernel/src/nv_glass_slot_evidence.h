@@ -1,10 +1,11 @@
 #pragma once
 #include <stdint.h>
+#include "nv_arm_observation.h"
 
 namespace brook {
 
 // Captured only at the existing per-head no-back marker, while AUX is held.
-// Emit after unlock. Join the two rows by (boot, h, g, e, t), never by position.
+// Emit after unlock. Join rows by (boot, h, g, e, t), never by position.
 struct NvGlassSlotEvidence {
     uint64_t ns=0;
     uint32_t nbuf, loadv, lastLoadv, retiredLoadv, armLoadv;
@@ -12,6 +13,7 @@ struct NvGlassSlotEvidence {
     bool armMatch, armLoadvSure;
     uint32_t kickLoadv, armLine, vtotal, vblankStart, frameUs;
     uint32_t completes, lastLatchLine, lastLatUs;
+    NvArmObservation proof{};
 
     template<class Print>
     void Emit(Print print, uint32_t head, uint32_t generation, uint64_t epoch) const
@@ -35,6 +37,13 @@ struct NvGlassSlotEvidence {
         print("ND_PHASE h=%u g=%u e=%lu t=%lu k=%u a=%u v=%u b=%u u=%u c=%u l=%u d=%u\n",
               head,generation,epoch,ns,kickLoadv,armLine,vtotal,vblankStart,frameUs,
               completes,lastLatchLine,lastLatUs);
+        // p = pre-PUT clock. u,x,m = probe end, last failed proof and first
+        // matching proof offsets from p in us. l = counter at m. d = gap
+        // entering the completion poll. Missing x/m/d = UINT32_MAX.
+        if (proof.Current(generation,armed>=0,retired>=0,completes))
+            print("ND_ARM h=%u g=%u e=%lu t=%lu p=%lu u=%u x=%u m=%u l=%u d=%u\n",
+                  head,generation,epoch,ns,proof.putUs,proof.probeUs,proof.missUs,
+                  proof.matchUs,proof.matchLoadv,proof.completionGapUs);
     }
 };
 

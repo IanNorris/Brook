@@ -11,6 +11,7 @@
 // register and its head's EVT_STAT_HEAD_TIMING (W1C of VBLANK), and VRAM inside its
 // own ring. Anything else is refused and fails the flipper.
 #include "nv_disp_plan.h"
+#include "nv_arm_observation.h"
 #include "display_output.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "rtx_pairing_ce_present.h"
@@ -96,6 +97,8 @@ template<typename B> struct NvWindowFlipper{
     static constexpr uint32_t kFlipLog=256;
     FlipRecord flipLog[kFlipLog]{};uint64_t flipLogN=0,flipRasterUs=0;uint64_t tag[kMaxBuffers]{};
     bool sampleVblankPhase=false;
+    uint32_t (*armObservationMode)() = nullptr;
+    NvArmObservation armObservation{};
 
     void SetThird(const Surface& c){surf[2]=c;nbuf=3;}
     void SetFourth(const Surface& d){surf[3]=d;nbuf=4;}
@@ -107,6 +110,7 @@ template<typename B> struct NvWindowFlipper{
         for (auto& marker : replacementTag) marker=0;
         confirmedReplacement=0;
         clientStopped=false;
+        armObservation.generation=0;
         kickLoadv=armLoadv=0;armLoadvSure=false;loadvLive=true;
         lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;flipRasterUs=0;
         vtotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))>>16;
@@ -174,6 +178,9 @@ template<typename B> struct NvWindowFlipper{
         if(!flushed){Fail(FlipFail::Flush);return false;}
         if(kickMode>=2){Wr(kRegL2FlushDirty,1);flushed=false;for(uint32_t t=0;t<20000;++t)if(!(b->rd(kRegL2FlushDirty)&0x3)){flushed=true;break;}
             if(!flushed){Fail(FlipFail::Flush);return false;}}
+        // Only the existing cursor diagnostic requests a pre-PUT timestamp.
+        // No clock read while off. No register reads added in either mode.
+        if (armObservation.generation) armObservation.putUs = b->nowUs();
         put+=bytes;Wr(RegPut(chid),put);
         return state!=FlipState::Failed;
     }
@@ -211,6 +218,9 @@ template<typename B> struct NvWindowFlipper{
                (b->rd(RegChnStatus(chid))&(kWinMethodExecBusy|0xf00))==0x100;
     }
     bool ArmWords(const uint32_t* w,uint32_t n,uint32_t iso,uint32_t offset){
+        const uint32_t generation = armObservationMode ? armObservationMode() : 0;
+        if (generation) armObservation = {0,generation,st.completes+1};
+        else armObservation.generation = 0;
         kickLoadv=b->rd(RegLoadvCounter(head));
         if(!Kick(w,n))return false;
         armedIso=iso;armedTarget=offset;
@@ -222,6 +232,8 @@ template<typename B> struct NvWindowFlipper{
         if(!armLoadvSure)++armLoadvUnsure;
         armLine=b->rd(RegRgPos(head))&0xffff;
         armedAtUs=b->nowUs();
+        if (armObservation.generation)
+            armObservation.Probed(armedAtUs,armLoadvSure,armLoadv);
         lastPollUs=armedAtUs;latchGraceUntilUs=0;
         state=FlipState::Armed;return true;}
     void Arm(int8_t buf){
@@ -434,11 +446,15 @@ template<typename B> struct NvWindowFlipper{
             {FlipRecord& r=flipLog[flipLogN%kFlipLog];
              r=FlipRecord{now,armedAtUs,front>=0&&front<int8_t(kMaxBuffers)?tag[front]:0,line,st.completes,front};++flipLogN;}
             armed=-1;state=FlipState::Idle;
+            if (armObservation.generation)
+                armObservation.Polled(now,armLoadvSure,armLoadv,true,pollGap);
             st.lastLatchLine=line;
             if(InBlank(line))++st.latchBlank;else ++st.latchActive;
             latchFrame=st.frames;
             if(queued>=0&&(!paced||loadvLive)){const int8_t q=queued;queued=-1;Arm(q);} // newest frame -> next vblank
             return state;}
+        if (armObservation.generation)
+            armObservation.Polled(now,armLoadvSure,armLoadv,false,pollGap);
         // A paused link may be the reason LOADV stopped. Preserve ARM
         // ownership so that a real LOADV can finish the update after relink.
         if(linkPaused)return state;
