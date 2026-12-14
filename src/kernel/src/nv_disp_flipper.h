@@ -503,12 +503,16 @@ template<typename B> struct NvWindowFlipper{
     // Back buffer for the compositor: the one neither on screen nor armed.
     // Mailbox: a buffer neither on screen nor armed nor queued; with all taken, the queued
     // (not yet kicked) one is reclaimed for the newer frame.
-    int8_t Back(int8_t excluded=-1){
+    int8_t Back(int8_t excluded=-1,bool limitExtra=false){
         if(!Live())return -1;
         if(retired>=0)ReleaseRetired(b->rd(RegLoadvCounter(head)));
-        for(int8_t i=0;i<int8_t(nbuf);++i)
+        // An admitted extra-slot trial can stop writing the extra
+        // surface. Keep any pre-existing queued flip until normal Poll.
+        if(limitExtra && queued>=0)return -1;
+        const int8_t end=limitExtra && nbuf==4 ? 3 : int8_t(nbuf);
+        for(int8_t i=0;i<end;++i)
             if(!ScanoutOwns(i)&&i!=queued&&i!=excluded)return i;
-        if(queued>=0&&queued<int8_t(nbuf)&&queued!=excluded&&!ScanoutOwns(queued)){
+        if(queued>=0&&queued<end&&queued!=excluded&&!ScanoutOwns(queued)){
             const int8_t q=queued;queued=-1;++st.replaced;return q;
         }
         return -1;}
