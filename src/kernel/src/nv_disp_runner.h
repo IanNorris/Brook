@@ -121,7 +121,7 @@ template<typename B> struct Runner{
     // ---- building
     bool Build(Stage stage,uint32_t nflips,uint32_t holdMs,bool observer){
         cfg=base;cfg.dumpAfterConnect=st.dump;cfg.coreChannel=stage==Stage::B;cfg.feEnable=stage==Stage::A2;cfg.capsCopy=false;cfg.pauseForObserver=observer;
-        if(b)ReadReplay(cfg,[&](uint32_t r){return b->rd(r);}); // GOP window state from ARM
+        if(b&&!cfg.coldWindow)ReadReplay(cfg,[&](uint32_t r){return b->rd(r);}); // GOP window state from ARM
         pushes=Pushes{};plan=Plan{};
         const Err e=BuildPlan(cfg,img,pushes,plan,nflips,holdMs);
         if(e!=Err::Ok){Msg("error","plan build failed (layout/bounds)");return false;}

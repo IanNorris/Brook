@@ -318,7 +318,7 @@ inline void AddRoute(Plan& p,const DcbOutp& o,uint32_t value,const char* what){
     p.Add(Op::Mask,RegRoute(o.orMask,o.link),0x1f,value&0x1f,0,what);
 }
 // VBIOS dpout[4] BeforeLinkTraining 0x611f (subs 0x5afd PHY, 0x42e4 pad cal, 0x5b65 lanes).
-inline void AddBeforeLt(Plan& p,const DpLink& l){
+inline void AddBeforeLt(Plan& p,const DpLink& l,bool primary=false){
     const uint32_t s=l.Soff(),lo=l.Loff();
     p.Add(Op::Mask,0x61c200+s,0x2000,0x2000,0,"BeforeLT PHY: 0x61c200 |= 0x2000");
     p.Add(Op::Mask,0x61c1b0+s,0x00800000,0,0,"BeforeLT PHY");
@@ -332,14 +332,18 @@ inline void AddBeforeLt(Plan& p,const DpLink& l){
     p.Add(Op::Write,0x61c138+s,~0u,0x38000440,0,"BeforeLT PHY");
     p.Add(Op::Delay,0,0,1000,0,"1 ms");
     // pad calibration (0x42e4): fixed macro-2 registers, successive approximation on [11:8]
-    p.Add(Op::Mask,0x612588,0x20,0,0,"pad cal: 0x612588 &= ~0x20");
-    p.Add(Op::Mask,0x612508,0xf00,0x800,0,"pad cal: [11:8] = 8");
+    // DCB[0] uses 0x426e, the separate macro-1 link-B comparator.
+    // 0x52 CR8A[1] is VGA scratch bookkeeping. Leave VGA ports alone.
+    const uint32_t pad=primary?0x612488:0x612508;
+    if(primary)p.Add(Op::Mask,pad,0x20,0x20,0,"pad cal: macro 1 link B");
+    else p.Add(Op::Mask,0x612588,0x20,0,0,"pad cal: 0x612588 &= ~0x20");
+    p.Add(Op::Mask,pad,0xf00,0x800,0,"pad cal: [11:8] = 8");
     for(uint32_t bit=0x800;bit>=0x100;bit>>=1){
-        if(bit!=0x800)p.Add(Op::Mask,0x612508,bit,bit,0,"pad cal: set next bit");
+        if(bit!=0x800)p.Add(Op::Mask,pad,bit,bit,0,"pad cal: set next bit");
         p.Add(Op::Delay,0,0,100,0,"100 us");
-        p.Add(Op::AndNotIf,0x612508,bit,0,0,"pad cal: clear bit if comparator (bit7) high",0,0x80);
+        p.Add(Op::AndNotIf,pad,bit,0,0,"pad cal: clear bit if comparator (bit7) high",0,0x80);
     }
-    p.Add(Op::CopyMask,0x612508,0xf00,0x612588,0,"pad cal: copy [11:8] to 0x612588 if (0x625488 & 0x40000)==0",0,0xfffff0ff,0x625488,0x40000);
+    if(!primary)p.Add(Op::CopyMask,0x612508,0xf00,0x612588,0,"pad cal: copy [11:8] to 0x612588 if (0x625488 & 0x40000)==0",0,0xfffff0ff,0x625488,0x40000);
     p.Add(Op::Mask,0x61c10c+lo,0x4000,0x4000,0,"lanes: 0x61c10c |= 0x4000");
     p.Add(Op::Mask,0x61c130+s,0x004000ff,0x004000ff,0,"lanes");
     p.Add(Op::Mask,0x61c1b0+s,0x00c000ff,0x00c000ff,0,"lanes");
@@ -438,6 +442,8 @@ inline uint32_t CoreReplayMthd(uint32_t i){
 inline bool CoreHeadCtxDma(uint32_t m){const uint32_t o=(m-0x2000)%0x400;return m>=0x2000&&m<0x3000&&(o==0x180||o==0x288);}
 
 struct HeadConfig{
+    bool coldPrimary=false;        // new head 0 on DCB[0], with all heads idle
+    bool afterColdPrimary=false;   // head 1 after releasing the primary core channel
     Config base{};                 // step-3 layout (instmem, core pushbuffer, sync) and GOP state; coreChannel forced on
     uint32_t head=1, sor=2, window=2;
     DcbOutp dcb{};                 // DCB[4]: or-mask 4, link A, heads 0xf, CCB 7, hasht 0x0006, hashm 0x0f44
@@ -506,6 +512,7 @@ inline void BuildHeadPushes(const HeadConfig& c,HeadPushes& out){
         p.Mthd(c57d::HeadM(c.head,0x218),minIdle);
     p.Mthd(c57d::WindowSetControl(c.window),c.head);                 // window -> head
     p.Mthd(c57d::WindowFormatUsage(c.window),c.windowFmtUsage,0u);
+    if(c.coldPrimary)p.Mthd(c57d::WindowMaxInputScale(c.window),c.base.gop.coreMaxScale);
     p.Mthd(c57d::WindowUsage(c.window),c.usageBoundsTrial?TrialWindowUsage(c.windowUsage,c.mode):c.windowUsage);
     PushCoreUpdate(p,0,0,true);                                       // corec37d_update, notifier at 0
     out.enableEnd=p.count*4;
@@ -556,28 +563,30 @@ inline void AddStage2Work(Plan& p,const HeadConfig& c){
 // One stage (gv100_disp_super 835-891, intr_ctrl_disp 942-947): pending in CTRL_DISP
 // 0x611c30 or the event status 0x611860; a core exception (0x611854 bit0) fails the
 // wait at once. Head 0 flagged is a sticky warning: the stage still finishes.
-template<typename F> inline void AddSuper(Plan& p,uint32_t stage,const char* name,F work){
+template<typename F> inline void AddSuper(Plan& p,uint32_t stage,const char* name,F work,bool primary=false){
     const uint32_t bit=1u<<(stage-1);
     p.Add(Op::PollOr,kRegCtrlDisp,bit,bit,kTimeoutMs,name,0,kRegSuperAck,kRegExcOther,1);
     p.Add(Op::Write,kRegSuperAck,~0u,bit,0,"ack supervisor (0x611860)");
     p.Add(Op::Log,kRegSuperStat,0,0,0,"supervisor status 0x6107a8");
     p.Add(Op::Log,RegSuperHead(1),0,0,0,"head 1 supervisor mask");
-    p.Add(Op::ExpectSoft,RegSuperHead(0),0x00011000,0,0,"HEAD 0 FLAGGED by supervisor (sticky warning; stage still completes)");
+    if(primary){
+        for(unsigned h=1;h<4;++h)p.Add(Op::ExpectSoft,RegSuperHead(h),0x00011000,0,0,"unexpected secondary supervisor work");
+    }else p.Add(Op::ExpectSoft,RegSuperHead(0),0x00011000,0,0,"HEAD 0 FLAGGED by supervisor (sticky warning; stage still completes)");
     work();
     for(uint32_t h=0;h<4;++h)p.Add(Op::Write,RegSuperHead(h),~0u,0,0,"clear head mask");
     p.Add(Op::Write,kRegSuperStat,~0u,kSuperRelease,0,"release supervisor");
 }
 inline void AddSupervisorsEnable(Plan& p,const HeadConfig& c){
-    AddSuper(p,1,"supervisor 1",[&]{ /* 1.0 OffInt1: nothing ARMed on head 1 */ });
-    AddSuper(p,2,"supervisor 2",[&]{AddStage2Work(p,c);});
-    AddSuper(p,3,"supervisor 3",[&]{ /* 3.0 OnInt3: empty for IEDT[11] */ });
+    AddSuper(p,1,"supervisor 1",[]{},c.coldPrimary);
+    AddSuper(p,2,"supervisor 2",[&]{AddStage2Work(p,c);},c.coldPrimary);
+    AddSuper(p,3,"supervisor 3",[]{},c.coldPrimary);
 }
 inline void AddSupervisorsDisable(Plan& p,const HeadConfig& c){
     const uint32_t hoff=c.head*0x800;
-    AddSuper(p,1,"supervisor 1 (disable)",[&]{});
+    AddSuper(p,1,"supervisor 1 (disable)",[]{},c.coldPrimary);
     AddSuper(p,2,"supervisor 2 (disable)",[&]{
-        p.Add(Op::Mask,0x616540+hoff,0x1,0,0,"2.0 OffInt2: head SF enable off (IEDT[11])");});
-    AddSuper(p,3,"supervisor 3 (disable)",[&]{});
+        p.Add(Op::Mask,0x616540+hoff,0x1,0,0,"2.0 OffInt2: head SF enable off");},c.coldPrimary);
+    AddSuper(p,3,"supervisor 3 (disable)",[]{},c.coldPrimary);
 }
 // Abort flush (dynamic; called through Op::Call): up to 3 rounds, each waits for
 // any stage pending in 0x611c30 | 0x611860, then acks and releases only the stages
@@ -643,27 +652,76 @@ constexpr Range kHeadAllow[]={
 };
 inline bool HeadAllowed(uint32_t a){for(const auto& r:kHeadAllow)if(a>=r.lo&&a<r.hi)return true;return false;}
 
+// Deliberately disjoint from the secondary link, window and clock ranges.
+// The trial releases the core after enabling head 0. Window 0 belongs to
+// the ordinary resident runner and cannot be written by this plan.
+inline bool ColdHeadAllowed(uint32_t a){
+    constexpr Range ranges[]={
+        {0x001700,0x001704},{0x070000,0x070004},{0x610010,0x610018},
+        {0x6104e0,0x6104e4},{0x610b20,0x610b30},{0x680000,0x680004},
+        {0x611020,0x611024},{0x611854,0x611858},{0x611860,0x611864},{0x6107a8,0x6107bc},
+        {0x00ef00,0x00ef20},{0x612200,0x612204},{0x616540,0x616544},{0x616550,0x616554},
+        {0x616568,0x616570},{0x612488,0x61248c},{0x612b00,0x612b04},
+        {0x61c800,0x61ca04},{0x00da20,0x00da70}
+    };
+    for(const auto& r:ranges)if(a>=r.lo&&a<r.hi)return true;
+    return false;
+}
+
+inline bool ColdRoute(const HeadConfig& c){
+    return c.head==0 && c.sor==1 && c.window==0 && c.dp.sor==1 && c.dp.link==2 &&
+        c.dp.nr==4 && c.dp.bw==0x14 && c.dp.ef && c.dcb.type==6 && c.dcb.orMask==2 &&
+        c.dcb.link==2 && c.dcb.ccb==6 && c.dcb.connector==0 && c.dcb.hashm==0x0f82 &&
+        c.mode.pclkHz==533250000 && c.mode.rasterSize==0x08ae0fa0 && c.mode.viewport==0x08700f00;
+}
+
 inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p){
-    c.base.coreChannel=true;c.base.extraWindowChid=ChidWndw(c.window); // head-1 window: sync + ISO bound up front
-    if(c.head==0||c.head>3||c.sor>3||c.window>7||c.dp.nr<1||c.dp.nr>4)return Err::Bounds;
+    c.base.coreChannel=true;c.base.extraWindowChid=ChidWndw(c.coldPrimary?2:c.window);
+    if(c.coldPrimary){
+        if(!ColdRoute(c)||!c.base.coldWindow||c.afterColdPrimary||c.base.allowSharedInstmem||c.base.feEnable)
+            return Err::Bounds;
+    }else if(c.head==0||c.head>3||c.sor>3||c.window>7||c.dp.nr<1||c.dp.nr>4)return Err::Bounds;
     if(Err e=Validate(c.base);e!=Err::Ok)return e;
     // Trial bounds below the fetched width would be a window exception (HeadSurface = surf[1]'s width).
     if(c.usageBoundsTrial&&c.base.surf[1].width>(TrialWindowUsage(c.windowUsage,c.mode)&0x7fff))return Err::Usage;
     if(Err e=BuildInstImage(c.base,img);e!=Err::Ok)return e;
     BuildHeadPushes(c,pushes);if(pushes.core.overflow)return Err::PushFull;
-    if(!PushHead0MatchesArm(c,pushes.core))return Err::Usage;
+    if(!c.coldPrimary&&!PushHead0MatchesArm(c,pushes.core))return Err::Usage;
     p.MarkRewritten(pushes.core.words,pushes.enableEnd/4);
     for(uint32_t i=0;i<kCoreReplayCount;++i)Plan::Set(p.known,CoreReplayMthd(i));
     Plan::Set(p.known,0x208);Plan::Set(p.ours,0x208);Plan::Set(p.known,0x20c);Plan::Set(p.ours,0x20c);
     Plan::Set(p.ours,0x218);Plan::Set(p.ours,0x21c); // interlock flags: the rung UPDATE sets them (third review)
     const auto& g=c.base.gop;const uint32_t h=c.head;
+    const uint32_t beforeRaster=c.coldPrimary?CoreReplayValue(c,c57d::HeadRasterSize(0)):g.headRaster;
+    const uint32_t beforeClock=c.coldPrimary?CoreReplayValue(c,c57d::HeadPixelClock(0)):g.headPclk;
+    const uint32_t beforeSor=c.coldPrimary?CoreReplayValue(c,c57d::SorSetControl(1)):g.sorCtl;
     auto B=[&](HPhase x){p.BeginN(uint32_t(x));};
     B(HPhase::Preflight);
     p.Add(Op::Expect,kRegDispOwner,0x2,0,0,"VBIOS ownership bit clear");
     if(c.base.allowSharedInstmem)p.Add(Op::ExpectOr,kRegInstTarget,~0u,g.instTarget,0,"instmem GOP (none) or ours (shared with step 3)",0,0x9);
     else p.Add(Op::Expect,kRegInstTarget,~0u,g.instTarget,0,"no display instmem (GOP)");
-    p.Add(Op::Expect,RegChnCtl(kChidCore),0xffff,g.ctlCore,0,"core CHNCTL as left by GOP");
-    p.Add(Op::Expect,RegChnStatus(kChidCore),kCoreStateMask,kCoreEfiOperation,0,"core STATE EFI_OPERATION (7)");
+    if(c.coldPrimary){
+        p.Add(Op::Expect,kRegInstAddr,~0u,0,0,"no pre-existing display instance");
+        p.Add(Op::Expect,kRegFeEnable,~0u,0,0,"direct display engine front end idle");
+        p.Add(Op::Expect,0x611db0,7,0,0,"no competing supervisor interrupts");
+        for(unsigned w=0;w<8;++w){
+            p.Add(Op::Expect,RegArm(kChidCore,c57d::WindowSetControl(w)),0xf,c57d::OWNER_NONE,0,"no live window owner");
+            p.Add(Op::Expect,RegChnCtl(ChidWndw(w)),kCtlConnect|kCtlPutptrWrite,0,0,"no other window channel");
+        }
+        p.Add(Op::Expect,RegArm(1,c57e::SET_CONTEXT_DMA_ISO0),~0u,0,0,"no window 0 scanout");
+        p.Add(Op::Expect,RegAssy(1,c57e::SET_CONTEXT_DMA_ISO0),~0u,0,0,"no window 0 submission");
+        p.Add(Op::ExpectOr,RegRoute(2,2),0x1f,0,0,"macro 1B free or routed to SOR1-B",0,0x12);
+        for(unsigned s=0;s<4;++s)
+            p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(s)),0xff,0,0,"all SORs idle");
+        p.Add(Op::ExpectOr,RegChnCtl(0),0xffff,0x21,0,"idle primary core channel",0,1);
+        p.Add(Op::ExpectOr,RegChnStatus(0),kCoreStateMask,kCoreEfiOperation,0,"idle primary core state",0,0x080000);
+    }else if(c.afterColdPrimary){
+        p.Add(Op::Expect,RegChnCtl(0),0xffff,1,0,"primary released core");
+        p.Add(Op::Expect,RegChnStatus(0),kCoreStateMask,0x080000,0,"core UNCONNECTED");
+    }else{
+        p.Add(Op::Expect,RegChnCtl(kChidCore),0xffff,g.ctlCore,0,"core CHNCTL as left by GOP");
+        p.Add(Op::Expect,RegChnStatus(kChidCore),kCoreStateMask,kCoreEfiOperation,0,"core STATE EFI_OPERATION (7)");
+    }
     p.Add(Op::Expect,kRegCtrlDisp,0x187,0,0,"no supervisor/error/awaken pending");
     p.Add(Op::Expect,kRegSuperAck,0x7,0,0,"no supervisor event pending (0x611860)");
     // RM_INTR_STAT latches with EN=0 when MSK routes the bit (survey: 0x611c00 = 7 with
@@ -673,13 +731,13 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
     p.Add(Op::Expect,kRegExcOther,1,0,0,"no core exception latched");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(c.sor)),0xff,0,0,"SOR2 owns no head");
     for(uint32_t s=0;s<4;++s)p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(s)),1u<<h,0,0,"no SOR drives head 1");
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(g.sor)),~0u,g.sorCtl,0,"SOR1 still DP-B on head 0");
+    p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(g.sor)),~0u,beforeSor,0,"SOR1 matches preflight");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::WindowSetControl(c.window)),0xf,c57d::OWNER_NONE,0,"window owned by no head");
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,g.headRaster,0,"head 0 raster (GOP)");
+    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,beforeRaster,0,"head 0 raster baseline");
     for(uint32_t hh=0;hh<4;++hh){
         p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadM(hh,0x180)),~0u,0,0,"head CRC ctxdma 0 (replayed as 0)");
         p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadM(hh,0x288)),~0u,0,0,"head OLUT ctxdma 0 (replayed as 0)");}
-    if(c.vpll0.refclk)p.Add(Op::ExpectVpll,RegVpll(0,0),1,c.mode.pclkHz/1000,0,"VPLL0 runs head 0's pclk (our PLL encoding)",0,c.vpll0.refclk);
+    if(!c.coldPrimary&&c.vpll0.refclk)p.Add(Op::ExpectVpll,RegVpll(0,0),1,c.mode.pclkHz/1000,0,"VPLL0 runs head 0's pclk (our PLL encoding)",0,c.vpll0.refclk);
     p.Add(Op::Log,RegRoute(c.dcb.orMask,c.dcb.link),0,0,0,"route register before");
     {const uint32_t regs[]={RegVpll(h,0),RegVpll(h,4),RegVpll(h,0x10),0x610078u,0x625488u,0x61d004u,0x612a00u,0x612200u,0x612b00u,0x613300u,0x00ea80u};
      for(uint32_t r:regs)p.Add(Op::Log,r,0,0,0,"baseline");}
@@ -707,7 +765,7 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
     B(HPhase::Core);
     AddChannelInit(p,kChidCore,c.base.corePushVram);
     B(HPhase::CoreCheck);
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,g.headRaster,0,"head 0 ARM survived connect");
+    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,beforeRaster,0,"head 0 ARM survived connect");
     AddCoreDiff(p,"after core connect (log only; reset methods are replayed next)",2);
     // Third review: when the connect reset nothing (live bc9cbf9e), JUMP over the replay so
     // no head-0 method is re-pushed at all; otherwise the replay runs as before.
@@ -728,14 +786,14 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
     p.Add(Op::Expect,kRegCtrlDisp,0x7,0,0,"rung raised no supervisor");
     p.Add(Op::Expect,kRegSuperAck,0x7,0,0,"rung raised no supervisor event");
     p.Add(Op::Expect,kRegExcOther,1,0,0,"rung raised no core exception");
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,g.headRaster,0,"head 0 raster unchanged by the rung");
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadPixelClock(0)),~0u,g.headPclk,0,"head 0 pclk unchanged by the rung");
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(g.sor)),~0u,g.sorCtl,0,"SOR1 unchanged by the rung");
+    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,beforeRaster,0,"head 0 raster unchanged by the rung");
+    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadPixelClock(0)),~0u,beforeClock,0,"head 0 pclk unchanged by the rung");
+    p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(g.sor)),~0u,beforeSor,0,"SOR1 unchanged by the rung");
     B(HPhase::Sor);
     AddSorPower(p,c.sor);
-    AddRoute(p,c.dcb,RouteValue(c.sor),"route macro -> SOR (gm200_sor_route_set)");
+    AddRoute(p,c.dcb,RouteValue(c.sor)|(c.dp.link==2?0x10u:0u),"route macro -> SOR (gm200_sor_route_set)");
     B(HPhase::DpPre);
-    AddBeforeLt(p,c.dp);
+    AddBeforeLt(p,c.dp,c.coldPrimary);
     AddDpLinks(p,c.dp);
     B(HPhase::DpTrain);
     p.Add(Op::Call,kCallDpTrain,0,0,0,"DP link training on SOR2-A (CR TPS1, EQ TPS3, VBIOS drive table)");
@@ -754,6 +812,11 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
     for(uint32_t hh=0;hh<4;++hh)if(hh!=h)p.Add(Op::Log,RegAssy(kChidCore,0x240+hh*4),0,0,0,"after modeset: SET_GET_BLANKING_CTRL(head) read-back (2 unblanked, 1 blanked)");
     p.Add(Op::Log,RegAssy(kChidCore,0x240+h*4),0,0,0,"HEAD 1 BLANKING (0x680244): 2 = unblanked, 1 = blanked -> if 1, run `head1 unblank`");
     B(HPhase::Verify);
+    if(c.coldPrimary){
+        p.Add(Op::ExpectVpll,RegVpll(0,0),1,c.mode.pclkHz/1000,0,"VPLL0 running at native pclk",0,c.vpll0.refclk);
+        p.Add(Op::Expect,RegRoute(2,2),0x1f,0x12,0,"macro 1B points to SOR1-B");
+        p.Add(Op::Expect,0x616540,0x001f4001,0x000f4001,0,"stream formatter active");
+    }
     p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,g.headRaster,0,"head 0 raster unchanged");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadPixelClock(0)),~0u,g.headPclk,0,"head 0 pclk unchanged");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(g.sor)),~0u,g.sorCtl,0,"SOR1 unchanged");
@@ -773,10 +836,11 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
     AddRoute(p,c.dcb,c.routeRestore,"route restored to the VBIOS value");
     B(HPhase::CoreOff);
     AddChannelFini(p,kChidCore,kTimeoutMs);
+    if(c.coldPrimary)p.Add(Op::Poll,RegChnStatus(0),kCoreStateMask,0x080000,kTimeoutMs,"core returned to UNCONNECTED");
     AddPbRestore(p,kChidCore,g);
     if(c.base.feEnable)p.Add(Op::Write,kRegFeEnable,~0u,g.feEnable,0,"0x610078 = GOP value");
     AddHeadInstmemOff(p,c);
-    p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,g.headRaster,0,"head 0 still the GOP mode");
+    if(!c.coldPrimary)p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(0)),~0u,g.headRaster,0,"head 0 still the GOP mode");
     p.EndN(uint32_t(HPhase::Count));
     return p.overflow?Err::TooManyOps:Err::Ok;
 }
@@ -921,12 +985,18 @@ inline bool ResolveHeadConfig(const Vbios& v,uint32_t dcbIndex,HeadConfig& c,DpO
     if(expectedHash&&VbiosHash(v)!=expectedHash)return false;
     if(!ParseDcb(v,dcbIndex,c.dcb)||c.dcb.type!=6||!(c.dcb.orMask&(1u<<c.sor)))return false;
     if(!FindDpOut(v,c.dcb.hasht,c.dcb.hashm,dpout))return false;
-    if(dpout.beforeLt!=0x611f||dpout.afterLt!=0x5bec||dpout.disableLt!=0x5c55)return false;
-    if(LnkcmpScript(v,dpout.lnkcmp,c.dp.bw)!=0x617b)return false;
+    if(c.coldPrimary){
+        if(dcbIndex!=0||dpout.beforeLt!=0x5f55||dpout.afterLt!=0x5bec||dpout.disableLt!=0x606b||
+           dpout.cfgIdx!=1||LnkcmpScript(v,dpout.lnkcmp,c.dp.bw)!=0x5ff4)return false;
+    }else{
+        if(dpout.beforeLt!=0x611f||dpout.afterLt!=0x5bec||dpout.disableLt!=0x5c55)return false;
+        if(LnkcmpScript(v,dpout.lnkcmp,c.dp.bw)!=0x617b)return false;
+    }
     PllLimits lim{};if(!ParsePll(v,uint8_t(kPllVpll0+c.head),lim))return false;
     if(!ParsePll(v,kPllVpll0,c.vpll0))return false;
     if(!Gt215PllCalc(lim,c.mode.pclkHz/1000,c.vpll))return false;
     c.dp.sor=c.sor;c.dp.link=c.dcb.link==2?2:1;
+    if(c.coldPrimary&&!ColdRoute(c))return false;
     if(!DpSymbols(c.mode,c.dp.bw,c.dp.nr,c.dp.ef,c.sf))return false;
     if(c.watermarkOverride>=0)c.sf.watermark=uint32_t(c.watermarkOverride)&0x3f;
     return true;

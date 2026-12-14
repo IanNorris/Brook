@@ -5205,6 +5205,14 @@ bool NvGspDispRmCallLocked(uint32_t kind, uint32_t client, uint32_t parent, uint
     return ok;
 }
 
+bool NvGspColdDisplayRangeLocked(uint64_t bar1, uint64_t begin, uint64_t end)
+{
+    return NvGspDispRmInfoGet().rmUp && g_bar1Phys == bar1 && g_bar1Mapped &&
+           g_bar1.ok() && g_bar1.invalidated && g_bar1.probes_equal == 3 &&
+           g_vramLayoutReady && begin < end && end <= kDisplayVramEnd &&
+           VramRangeIsClient(g_static, begin, end);
+}
+
 NvGspDispRmInfo NvGspDispRmInfoGet()
 {
     NvGspDispRmInfo i{};

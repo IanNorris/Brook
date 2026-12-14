@@ -147,7 +147,7 @@ struct Core{
             if((hdr>>29)==1){cur=hdr&0xffc;continue;}
             const uint32_t n=(hdr>>18)&0x3ff,m=hdr&0x3ffc;
             for(uint32_t i=0;i<n;++i){const uint32_t d=vrd(pb+cur);cur+=4;const uint32_t mm=m+i*4;
-                if(mm>=0x2000&&mm<0x2400)assert(d==R(0x688000+mm));  // head-0 methods only as their ARM value (replay)
+                if(!cfg.coldPrimary&&mm>=0x2000&&mm<0x2400)assert(d==R(0x688000+mm));  // head-0 methods only as their ARM value (replay)
                 R(0x680000+mm)=d;
                 if(mm==c57d::SET_NOTIFIER_CONTROL&&(d&0x1000))ntfyOff=d&0xff0;
                 if(mm==c57d::UPDATE){++updates;pendingPut=put;

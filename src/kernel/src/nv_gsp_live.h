@@ -72,6 +72,7 @@ struct NvGspDispRmInfo {
     uint32_t internalClient, internalDevice, internalSubdevice;
 };
 NvGspDispRmInfo NvGspDispRmInfoGet();
+bool NvGspColdDisplayRangeLocked(uint64_t bar1, uint64_t begin, uint64_t end);
 // Allocates (once) the internal client's NV04_DISPLAY_COMMON 0x00730000 the DP retrain uses.
 bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status);
 // Called about once a second from the RM event drainer, nv-aux lock held, no RPC in flight

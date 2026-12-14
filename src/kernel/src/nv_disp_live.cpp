@@ -30,6 +30,9 @@
 #include "desktop_capture_access.h"
 #include "apic.h"
 #include "nv_dp_edid.h"
+#if defined(BROOK_NV_DP_COLD_START) && defined(BROOK_NV_GSP)
+#include "nv_disp_cold.h"
+#endif
 #include "nv_dp_link_watch.h"
 #include "nv_display_standby.h"
 #include "nv_dp_rm.h"
@@ -108,6 +111,7 @@ using PageCache=PageCacheT<24,true>;
 
 struct LiveBackend{
     uint64_t bar0=0,bar1=0,bar1Size=0;bool ok=false,toSerial=false;
+    bool coldBoot=false;
     uint64_t blockedBar1Fills=0;
     bool StaticBar1() const {
 #ifdef BROOK_NV_GSP
@@ -156,7 +160,8 @@ struct LiveBackend{
         // Driver failures also go to the kernel log (hw_logs): the debug channel copy is lost
         // when nobody is attached (26 Nov head-0 freeze).
         auto pre=[line](const char* p){return strncmp(line,p,strlen(p))==0;};
-        if(!toSerial&&(pre("{\"nv_driver\":\"flip-failed")||pre("{\"nv_driver\":\"up")||pre("{\"nv_disp\":\"aborted\"")||
+        if(!toSerial&&((coldBoot&&(pre("{\"nv_head1_step\"")||pre("{\"nv_disp_step\"")||pre("{\"nv_head1\":\"failed\"")))||
+                       pre("{\"nv_driver\":\"flip-failed")||pre("{\"nv_driver\":\"up")||pre("{\"nv_disp\":\"aborted\"")||
                        pre("{\"nv_driver\":\"fence")))KPuts(line);
     }
     void hookQuiesce();
@@ -296,6 +301,7 @@ bool MarkerSet(const char* path);
 bool ConfigureHead(){
     if(!ReadVbios())return false;
     nvdisp::HeadConfig c{};c.base=g_runner.base;
+    c.afterColdPrimary=g_backend.coldBoot;
     // Usage-bounds trial (nv_disp_head.h TrialWindowUsage/MinFrameIdle), off unless the marker is set.
     c.usageBoundsTrial=g_usageBoundsRequested;
     nvdisp::HeadMode& m=c.mode;
@@ -488,7 +494,8 @@ uint32_t* MapBar1Surface(uint64_t vram,uint64_t bytes){
 #ifdef BROOK_NV_GSP
     if (!VmmNvBar1DisplayAlias(g_backend.bar1, vram, bytes)) return nullptr;
 #endif
-    const uint64_t cache=VmmFramebufferWriteCombining()?VMM_LEAF_PAT:(VMM_CACHE_DISABLE|VMM_WRITE_THRU);
+    // No-GOP WC, if present, describes an unrelated loader RAM surface.
+    const uint64_t cache=!g_backend.coldBoot&&VmmFramebufferWriteCombining()?VMM_LEAF_PAT:(VMM_CACHE_DISABLE|VMM_WRITE_THRU);
     const VirtualAddress va=VmmAllocPages(pages,VMM_WRITABLE|VMM_NO_EXEC,MemTag::Device,KernelPid);
     if(!va)return nullptr;
     for(uint64_t i=0;i<pages;++i){
@@ -1091,7 +1098,7 @@ bool PresenterOnLocked(){
     g_dpTrace.AwaitFrame(0, f.flipLogN);
 #endif
     DisplaySetPanicHook(NvPanicHook);
-    KPrintf("nv-display: head 0 presents by flipping (%u buffers), WC=%d\n",p.nbuf,VmmFramebufferWriteCombining()?1:0);
+    KPrintf("nv-display: head 0 presents by flipping (%u buffers), WC=%d\n",p.nbuf,!g_backend.coldBoot&&VmmFramebufferWriteCombining()?1:0);
     return true;
 }
 // D3, nv-aux lock held: head 1 (enable + window 2, the D1 sequence) joins the desktop as
@@ -2115,6 +2122,19 @@ bool TryDpReadmissionLocked(unsigned head, uint64_t now, bool hpdEvent)
         ReadDpExact(aux, nvdisp::kDpcdLaneStatus, status, 3) &&
         nvdisp::DpLinkTrained(status, config[1] & 0x1f);
     auto& recovery = g_dpReconnect[head];
+#if defined(BROOK_NV_DP_COLD_START)
+    if (g_backend.coldBoot && head && qualified) {
+        uint8_t base[128]{};
+        const auto edid = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); }, base);
+        if (!edid.Valid() || !nvdisp::ColdNativeMode(base) || !nvdisp::ColdLinkCapable(caps) ||
+            !recovery.SinkMatches(true, edid.hash)) {
+            aux.Release();
+            report("cold-secondary-mode", -22);
+            return false;
+        }
+        g_dpWatch[head].Edid(edid.hash);
+    } else
+#endif
     if (qualified && recovery.edidKnown) {
         const auto edid = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); });
         if (edid.Valid()) {
@@ -2591,6 +2611,210 @@ void DpWatchStatus()
         line.text("}\n"); line.send();
     }
 }
+
+#if defined(BROOK_NV_DP_COLD_START) && defined(BROOK_NV_GSP)
+namespace {
+// A headless boot has neither a trained stream nor a scanout surface.
+// Keep the original RAM desktop until the first real flip. No warm-relink
+// code runs on the unprogrammed primary.
+bool ColdBoardLocked()
+{
+    EnsureRunners();
+    if (g_driver.AnyLive() || g_runner.st.live || g_head.st.live ||
+        !Configure() || g_backend.rd(0) != 0x164000a1 ||
+        g_backend.bar1Size != nvdisp::kColdEnd || g_backend.StaticBar1() ||
+        !ReadVbios() || nvdisp::VbiosHash({g_vbios,sizeof(g_vbios)}) != kVbiosHash)
+        return false;
+    g_backend.coldBoot = true;
+    g_runner.base = nvdisp::ColdWindowConfig();
+    g_driver.b = &g_backend;
+    g_driver.r0 = &g_runner;
+    g_driver.r1 = &g_head;
+    return true;
+}
+
+bool ColdSinkLocked(uint64_t& hash, const char*& stage)
+{
+    stage = "hpd-low";
+    if (!DpHpd(0)) return false;
+    DpWatchIo io;
+    NvAux<DpWatchIo> aux{io,kDpWatchRoutes[0].aux};
+    stage = "aux-busy";
+    const int rc = aux.Acquire();
+    if (rc) {
+        if (rc == -17) aux.Release();
+        return false;
+    }
+    uint8_t caps[4]{}, base[128]{};
+    stage = "dpcd";
+    bool ok = ReadDpExact(aux, 0, caps, sizeof(caps)) &&
+              nvdisp::ColdLinkCapable(caps) && DpFixedSst(aux);
+    if (ok) {
+        auto& edid = g_dpEdidRead[0];
+        edid = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); }, base);
+        stage = edid.Valid() ? "preferred-mode" : edid.stage;
+        ok = edid.Valid() && nvdisp::ColdNativeMode(base);
+        if (ok) { hash = edid.hash; stage = "debounce"; }
+    }
+    aux.Release();
+    return ok && DpHpd(0);
+}
+
+bool ColdPrimaryLocked(const char*& stage)
+{
+    using namespace nvdisp;
+    stage = "ownership";
+    if (!NvGspColdDisplayRangeLocked(g_backend.bar1, kColdStart, kColdEnd) ||
+        !g_ceOps || g_driver.AnyLive() || g_runner.st.live || g_head.st.live)
+        return false;
+    auto& c = g_head.cfg;
+    c = ColdPrimaryConfig(g_runner.base);
+    c.routeRestore = g_backend.rd(RegRoute(2,2)) & 0x1f;
+    c.base.praminRestore = g_runner.base.praminRestore = g_backend.rd(kRegPraminBase);
+    g_head.b = &g_backend;
+    g_head.quiet = true;
+    g_head.auxCh = 3;
+    g_head.vb = Vbios{g_vbios,sizeof(g_vbios)};
+    stage = "vbios";
+    g_head.resolved = ResolveHeadConfig(g_head.vb,0,c,g_head.dpout,kVbiosHash);
+    if (!g_head.resolved) return false;
+    stage = "preflight";
+    g_head.Preflight();
+    if (!g_head.st.preflightOk) return false;
+
+    // Clear the first scanout *before* it can be armed. Use the same
+    // boot-lifetime mapping as MapPresenter, and order posted BAR1 writes.
+    stage = "scanout-map";
+    auto& p = g_presenter[0];
+    const uint64_t bytes = SurfBytes(c.base.surf[0]);
+    if (p.px[0] || !(p.px[0] = MapBar1Surface(kColdStart,bytes))) return false;
+    p.bar1Offset[0] = kColdStart;
+    p.bar1Extent[0] = bytes;
+    memset(p.px[0],0,bytes);
+    g_backend.fence();
+    if (static_cast<volatile uint32_t*>(p.px[0])[bytes/4-1] || !DpHpd(0)) return false;
+
+    stage = "modeset";
+    g_head.Enable(true,~0u,false);
+    if (!g_head.st.enabled) return false;
+    stage = "release-core";
+    if (!g_head.ReleaseColdCore()) return false;
+    stage = "post-train";
+    if (!DpRouteAttached(0) || !g_driver.Head0Intact() || !DpHpd(0)) return false;
+    DpWatchIo io;
+    NvAux<DpWatchIo> aux{io,3};
+    const int rc = aux.Acquire();
+    if (rc) {
+        if (rc == -17) aux.Release();
+        return false;
+    }
+    uint8_t lanes[6]{}, config[2]{};
+    const bool trained = ReadDpExact(aux,0x100,config,2) && config[0]==0x14 && config[1]==0x84 &&
+        ReadDpExact(aux,kDpcdLaneStatus,lanes,3) && DpLinkTrained(lanes,4);
+    aux.Release();
+    if (!trained) return false;
+
+    // The primary no longer owns the head runner. Keep Glass detached
+    // between the first hardware flip and publishing matching geometry.
+    stage = "first-flip";
+    __atomic_or_fetch(&g_dpPausedHeads,1u,__ATOMIC_RELEASE);
+    if (!PresenterOnLocked()) return false;
+    g_runner.base.coldWindow = false;
+    p.age.Stale(0);
+    g_dpReconnect[0].RememberEdid(g_dpEdidRead[0].hash);
+    g_dpWatch[0].Edid(g_dpEdidRead[0].hash);
+    RememberDpStream(0);
+    return true;
+}
+
+void ColdStartThread(void*)
+{
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const bool board = ColdBoardLocked();
+    NvAuxRelease(lock);
+    if (!board) {
+        KPrintf("nv-dp-cold: refused stage=board, keeping RAM desktop\n");
+        NvGspAutostartHeadless();
+        return;
+    }
+    // Preserve the headless boot's USB/network startup window (the
+    // ordinary display autostart includes the last three seconds).
+    SchedulerSleepMs(7000);
+    if (!ShutdownLaunchAllowed()) return;
+    NvGspAutostart();
+    NvAuxAcquire(lock);
+    const bool ready = NvGspColdDisplayRangeLocked(g_backend.bar1,nvdisp::kColdStart,nvdisp::kColdEnd);
+    const bool ce = g_ceOps != nullptr;
+    KPrintf("nv-dp-cold: RM ready=%u CE=%u core=%x/%x inst=%x/%x sor1=%x win0=%x raster=%x\n",
+        unsigned(ready), unsigned(ce), g_backend.rd(0x6104e0), g_backend.rd(0x610630),
+        g_backend.rd(0x610010), g_backend.rd(0x610014), g_backend.rd(0x688320),
+        g_backend.rd(0x689000), g_backend.rd(0x68a064));
+    NvAuxRelease(lock);
+    if (!ready || !ce) return;
+    const bool second = !FileExists("/etc/nv-no-second-head");
+    nvdisp::ColdAdmission admission;
+    const char* lastStage = nullptr;
+    for (;;) {
+        SchedulerSleepMs(500);
+        if (!ShutdownLaunchAllowed()) return;
+        if (!NvAuxTryAcquire(lock)) continue;
+        uint64_t hash = 0;
+        const char* stage = nullptr;
+        const bool sink = ColdSinkLocked(hash,stage);
+        if (!admission.Ready(sink,hash)) {
+            NvAuxRelease(lock);
+            if (stage != lastStage) KPrintf("nv-dp-cold: waiting aux=3 stage=%s\n",stage);
+            lastStage = stage;
+            continue;
+        }
+        KPrintf("nv-dp-cold: stable native sink, starting head=0 SOR1-B HBR2x4\n");
+        const bool ok = ColdPrimaryLocked(stage);
+        // Never leave the debug head-1 runner armed with a primary plan.
+        g_head.resolved = false;
+        g_head.st.preflightOk = false;
+        g_head.cfg.coldPrimary = false;
+        if (!ok)
+            KPrintf("nv-dp-cold: failed stage=%s step=%u cr=%u eq=%u guard=%u warnings=%u\n",
+                stage,g_head.st.failAt,unsigned(g_head.tr.cr),unsigned(g_head.tr.eq),
+                g_head.st.guardHits,g_head.st.softWarnings);
+        NvAuxRelease(lock);
+        if (!ok) return;
+        break;
+    }
+
+    // Drain TTY readers and serialize with frame production. Never take
+    // the compositor lock from inside the shared display/RM lock.
+    bool installed = false;
+    for (unsigned i=0; i<20 && ShutdownLaunchAllowed(); ++i) {
+        DisplayFramebufferChange change(true);
+        if (change) {
+            const auto& p = g_presenter[0];
+            installed = CompositorInstallNvPrimary(g_backend.bar1+p.vram[0],p.px[0],
+                                                   p.width,p.height,p.pitchPx);
+            break;
+        }
+        SchedulerSleepMs(25);
+    }
+    if (!installed) {
+        KPrintf("nv-dp-cold: failed stage=desktop-handoff, retaining RAM desktop\n");
+        return;
+    }
+    NvLayerSetRetireHook(NvLayerRetireLocked);
+    CompositorSetPrimaryPresenter(&g_presenterOps);
+    NvAuxAcquire(lock);
+    g_dpDisplayAutostarted = true;
+    g_dpRecoverEnabled = true;
+    g_dpDesiredHeads = second ? 3u : 1u;
+    __atomic_and_fetch(&g_dpPausedHeads,~1u,__ATOMIC_RELEASE);
+    NvAuxRelease(lock);
+    KPrintf("nv-dp-cold: primary presented 3840x2160, secondary_requested=%u\n",unsigned(second));
+    CompositorMarkDirty();
+    CompositorWake();
+    StartDpWatch(); // ordinary delayed head-1 admission and standby/relink
+}
+} // namespace
+#endif
 
 void DesktopStartThread(void*){
 #if defined(BROOK_NV_GSP)
@@ -4691,6 +4915,13 @@ bool NvDispHandle(const char* command){
         return true;}
     NvAuxLock* lock=NvAuxSharedLock();
     NvAuxAcquire(lock);
+    if (g_backend.coldBoot && strcmp(rest,"status") && strcmp(rest,"snap") &&
+        strcmp(rest,"head1 status") && strcmp(rest,"driver desktop status") &&
+        status!=nvdisp::DriverStatusRequest::Live) {
+        NvAuxRelease(lock);
+        DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"cold desktop owns display channels\"}\n");
+        return true;
+    }
     if ((g_glassCopyHead < NvGlassHeads || g_glassCaptureSlot >= 0) &&
         strcmp(rest, "status") != 0 && strcmp(rest, "driver desktop status") != 0 &&
         strcmp(rest, "driver desktop stats") != 0) {
@@ -4701,7 +4932,7 @@ bool NvDispHandle(const char* command){
     EnsureRunners();
     // Configure lazily (PCI config reads + a few window-state reads) unless a run is live.
     const bool headLive=g_head.st.live||g_head.st.paused;
-    if(!g_configured||(!g_runner.st.live&&!g_runner.st.paused&&!headLive)){if(!Configure()){NvAuxRelease(lock);return true;}}
+    if(!g_configured||(!g_backend.coldBoot&&!g_runner.st.live&&!g_runner.st.paused&&!headLive)){if(!Configure()){NvAuxRelease(lock);return true;}}
     if(strncmp(rest,"driver",6)==0&&(rest[6]==0||rest[6]==' ')){
         g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;
         const char* v=rest+6;while(*v==' ')++v;
@@ -4801,9 +5032,24 @@ NvHead0Arm NvDispHead0Fence(bool on,const char* why){
     if(!on)__atomic_store_n(&g_head0Fence,false,__ATOMIC_RELEASE);
     return a;
 }
-void NvDispTraceHeadless(){
+void NvDisplayHeadlessStart(){
 #if defined(BROOK_NV_GSP)
+#if defined(BROOK_NV_DP_COLD_START)
+    const auto flag = BootFeatureOverride("nv-dp-reconnect",features::Platform::Nvidia);
+    if ((!flag.data || features::Matches(flag,"on")) && MarkerSet("/etc/nv-display") &&
+        !NvDispRmRequested() && MarkerSet("/etc/nv-gsp") &&
+        !FileExists("/etc/nv-gsp-no-autostart") && !FileExists("/etc/nv-gsp-headless-p4") &&
+        !FileExists("/etc/nv-gsp-no-ce-present")) {
+        if (auto* t=KernelThreadCreate("nv_dp_cold",ColdStartThread,nullptr,3)) {
+            KPrintf("nv-dp-cold: armed gop=absent\n");
+            SchedulerAddProcess(t);
+            return;
+        }
+        KPrintf("nv-dp-cold: thread start failed\n");
+    }
+#endif
     if (g_dpTraceBoot) KPrintf("nv-dp-trace: boot gop=absent discovery=0 reason=no-firmware-mode\n");
+    NvGspAutostartHeadless();
 #endif
 }
 void NvDisplayDesktopStart(){

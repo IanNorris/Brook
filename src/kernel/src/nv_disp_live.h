@@ -42,7 +42,7 @@ bool NvDispFeatureImageDefault(const char* name, bool& enabled);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();
-void NvDispTraceHeadless();
+void NvDisplayHeadlessStart();
 // True after selecting the RM-owned desktop boot (phase 0): the direct path stays off, the
 // desktop draws on the GOP framebuffer and there is no NV presenter for Glass.
 bool NvDispRmBoot();
