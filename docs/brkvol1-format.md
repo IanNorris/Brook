@@ -211,6 +211,19 @@ Once the checked /nix mount is ready, verify that /mnt/crypt contains the
 test file and is read-only. A missing policy, BOT fallback, or pending
 repair must keep /mnt/crypt unmounted.
 
+Files lists the volume as "Encrypted" through a second attachment of the same
+filesystem at /media/Encrypted (`/media/Encrypted-2` if a removable volume
+already uses the name). GIO lists local mounts only under /media,
+/run/media/$USER and $HOME. It names each mount after its directory and does
+not read x-gvfs-show or x-gvfs-name, so mount options cannot expose
+/mnt/crypt. The view keeps the volume's read-only state and adds nosuid and
+nodev. The desktop user cannot unmount it: Files' Unmount button gets EPERM
+from the kernel, and util-linux then refuses with "must be superuser to
+unmount". If a
+writable mount finds the volume root still root:root 0755, as the formatter
+and mkfs leave it, the kernel gives the root to uid 1000 (gid 100). Any other
+owner or mode is left alone. See `src/kernel/src/cryptvol_desktop.h`.
+
 ## 6. Recovery key
 
 `0x01 ‖ secret (32) ‖ first 2 bytes of SHA-512("BRKVOL1 recovery-check" ‖ 0x01 ‖ secret)`

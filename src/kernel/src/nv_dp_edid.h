@@ -14,7 +14,7 @@ struct DpEdidRead {
 // AUX is shared with scanout. Give a slow EDID several times the normal
 // transfer time, while capping how long it can occupy the shared lock.
 template<typename Aux, typename Clock>
-DpEdidRead ReadDpEdid(Aux& aux, Clock nowUs)
+DpEdidRead ReadDpEdid(Aux& aux, Clock nowUs, uint8_t* baseBlock = nullptr)
 {
     constexpr uint32_t i2cWriteMot = 4, i2cReadMot = 5, i2cReadStop = 1;
     constexpr uint32_t edidAddress = 0x50, segmentAddress = 0x30;
@@ -62,6 +62,8 @@ DpEdidRead ReadDpEdid(Aux& aux, Clock nowUs)
         }
         if (!result.Valid()) return result;
         if (!block) {
+            if (baseBlock)
+                for (unsigned i = 0; i < sizeof(data); ++i) baseBlock[i] = data[i];
             blocks += data[126];
             if (blocks > maxBlocks) return {"extension-limit", block, 0, 0};
         }

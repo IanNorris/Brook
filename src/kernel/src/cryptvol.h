@@ -46,6 +46,9 @@ int CryptVolFinalSync(int syncError);
 // After SchedulerInit: start the XTS helper threads (volumes unlock earlier,
 // so until then every transform runs on the calling thread).
 void CryptVolStartWorkers();
+// Drop the /media views Files lists (cryptvol_desktop.h) so a following
+// unmount of /mnt/crypt releases the filesystem. False if one stayed busy.
+bool CryptVolWithdrawDesktopViews();
 // /proc/brook_cryptvol: per-volume adapter counters (io-perf, 12 Dec).
 uint32_t CryptVolStatsText(char* out, uint32_t capacity);
 #if defined(BROOK_TPM_SEAL)

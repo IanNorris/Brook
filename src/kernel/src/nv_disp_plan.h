@@ -238,6 +238,7 @@ struct Config{
     // Resident driver (nv_disp_driver.h): step 3 and the head-1 plan share one instmem image.
     bool bindCore=false;           // bind the core sync ctxdma even when the core is not connected
     bool allowSharedInstmem=false; // preflight accepts instmem already valid at instVram (the other output's)
+    bool coldWindow=false;         // one first flip on a freshly modeset, unbound window 0
     uint32_t replayVal[kReplayCount]{};
     uint32_t restoreVal[kRestoreCount]={0,0,0x08700f00,0x10,0xcf,0x100,kHandleGop,0,0,0x08700f00,0x08700f00,0,1,1};
     GopState gop{};
@@ -650,6 +651,9 @@ inline void AddKickAndWait(Plan& p,const Config& c,uint32_t putBytes,uint32_t ha
 // (review 23 Nov, flip_4_1000). When the restore did not land, instmem stays valid and
 // a log line says so; the VRAM image at instVram is never overwritten by Brook.
 inline void AddInstmemOff(Plan& p,const Config& c,const char* w1,const char* w2){
+    // There is no firmware context to restore on a cold boot. The
+    // fallback scanout still references our ISO object until reset.
+    if(!c.gopHandle)return;
     const uint32_t arm=RegArm(ChidWndw(c.window),c57e::SET_CONTEXT_DMA_ISO0);
     // Second condition: the core is not connected (a live head-1 run shares this instmem).
     const uint64_t core=(uint64_t(kCtlConnect)<<32)|RegChnCtl(kChidCore);
@@ -712,21 +716,32 @@ inline Err BuildPlan(const Config& c,InstImage& img,Pushes& pushes,Plan& p,uint3
     }else{
     p.Add(Op::ExpectOr,RegChnCtl(kChidCore),0xffff,g.ctlCore,0,"core CHNCTL as left by GOP (0x21) or by a head-1 run (0x01)",0,0x01);
     p.Add(Op::ExpectOr,RegChnStatus(kChidCore),kCoreStateMask,kCoreEfiOperation,0,"core STATE EFI_OPERATION (7) or UNCONNECTED (8)",0,0x080000);}
-    p.Add(Op::Expect,RegChnCtl(ch),0xffff,g.ctlWndw,0,"window CHNCTL ALLOCATE only");
-    p.Add(Op::Expect,RegChnStatus(ch),kWinStateMask,kWinUnconnected,0,"window STATE UNCONNECTED (1)");
+    if(c.coldWindow){
+        if(w||h||c.gopHandle||c.coreChannel)return Err::Usage;
+        p.Add(Op::ExpectOr,RegChnCtl(ch),0xffff,0,0,"cold window unallocated or unconnected",0,1);
+        p.Add(Op::ExpectOr,RegChnStatus(ch),kWinStateMask,0,0,"cold window inactive",0,kWinUnconnected);
+    }else{
+        p.Add(Op::Expect,RegChnCtl(ch),0xffff,g.ctlWndw,0,"window CHNCTL ALLOCATE only");
+        p.Add(Op::Expect,RegChnStatus(ch),kWinStateMask,kWinUnconnected,0,"window STATE UNCONNECTED (1)");
+    }
     p.Add(Op::Expect,RegArm(kChidCore,c57d::WindowSetControl(w)),0xf,g.coreWinCtl,0,"ARM window owner = head 0");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::WindowFormatUsage(w)),~0u,g.coreFmtUsage,0,"ARM format usage bounds");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::WindowUsage(w)),~0u,g.coreUsage,0,"ARM window usage bounds");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadRasterSize(h)),~0u,g.headRaster,0,"ARM head raster (mode unchanged)");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::HeadPixelClock(h)),~0u,g.headPclk,0,"ARM pixel clock");
     p.Add(Op::Expect,RegArm(kChidCore,c57d::SorSetControl(g.sor)),~0u,g.sorCtl,0,"ARM SOR control (DP-B, head 0)");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_SIZE),~0u,g.winSize,0,"window size");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_STORAGE),~0u,g.winStorage,0,"window storage (pitch)");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_PARAMS),~0u,g.winParams,0,"window format");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_PLANAR_STORAGE0),~0u,g.winPlanar,0,"window pitch");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ISO handle");
-    p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ARM ISO handle");
-    p.Add(Op::Expect,RegArm(ch,c57e::SET_OFFSET0),~0u,g.winOffset,0,"window ARM offset");
+    if(c.coldWindow){
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,0,0,"cold window ASSY unbound");
+        p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,0,0,"cold window ARM unbound");
+    }else{
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_SIZE),~0u,g.winSize,0,"window size");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_STORAGE),~0u,g.winStorage,0,"window storage (pitch)");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_PARAMS),~0u,g.winParams,0,"window format");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_PLANAR_STORAGE0),~0u,g.winPlanar,0,"window pitch");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ISO handle");
+        p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ARM ISO handle");
+        p.Add(Op::Expect,RegArm(ch,c57e::SET_OFFSET0),~0u,g.winOffset,0,"window ARM offset");
+    }
     p.MarkRewritten(pushes.wndw.words,pushes.end[0]/4);
     p.Add(Op::AssyArmDiff,ch,0x200,0x800,0,"window ASSY 0x200-0x7fc == ARM, or rewritten by submission 1");
     p.Add(Op::Log,RegArm(kChidCore,0x2288+h*0x400),0,0,0,"head OLUT ctxdma (non-zero: firmware LUT in VRAM)");
@@ -771,7 +786,7 @@ inline Err BuildPlan(const Config& c,InstImage& img,Pushes& pushes,Plan& p,uint3
         p.Add(Op::Dump,RegAssy(ch,0x200),0,0x180,0,"window ASSY 0x200-0x7fc after connect");
         p.Add(Op::Dump,RegArm(ch,0x200),0,0x180,0,"window ARM 0x200-0x7fc after connect");}
     p.Add(Op::AssyArmDiff,ch,0x200,0x800,0,"after connect: ASSY == ARM, or rewritten by submission 1");
-    p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"ARM unchanged by connect");
+    p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,c.coldWindow?0:g.winIso,0,"ARM unchanged by connect");
     AddExceptionCheck(p,w);
     p.Begin(Phase::FirstFlip);
     AddPushReadback(p,c,pushes.wndw,0,pushes.end[0]);

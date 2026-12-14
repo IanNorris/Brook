@@ -53,7 +53,7 @@ template<typename B> struct HeadRunner{
     // Register Io with the head-0 write guard.
     struct RegIo{HeadRunner& r;bool violation=false;
         uint32_t rd(uint32_t a){return r.b->rd(a);}
-        void wr(uint32_t a,uint32_t v){if(!HeadAllowed(a)){violation=true;++r.st.guardHits;r.Guard(a,v);return;}r.b->wr(a,v);
+        void wr(uint32_t a,uint32_t v){if(!(r.cfg.coldPrimary?ColdHeadAllowed(a):HeadAllowed(a))){violation=true;++r.st.guardHits;r.Guard(a,v);return;}r.b->wr(a,v);
             if(a==kRegSuperAck)r.st.openStage=v&7;                       // stage acked
             if(a==kRegSuperStat&&v==kSuperRelease)r.st.openStage=0;}     // stage released
         void udelay(uint32_t us){const uint64_t end=r.b->nowUs()+us;while(r.b->nowUs()<end)r.b->relax();}
@@ -121,7 +121,7 @@ template<typename B> struct HeadRunner{
                     int aux(bool read,uint32_t a,uint8_t* d,uint32_t n){return ax.Dpcd(read,a,d,n);}
                     bool drive(uint32_t,uint8_t pc,uint8_t vs,uint8_t pe,DpCfg& o){return DpDrive(r.vb,r.dpout,pc,vs,pe,o);}
                 } t{reg,aux,*this};
-                ok=DpTrain(t,l,tr)&&!reg.violation;
+                ok=(cfg.coldPrimary?DpTrain<true>(t,l,tr):DpTrain(t,l,tr))&&!reg.violation;
             }
         }else Msg("dp","DPCD caps read failed");
         aux.Release();
@@ -158,6 +158,7 @@ template<typename B> struct HeadRunner{
     bool Busy(){if(st.live||st.paused){Msg("refused","a head-1 run is live");return true;}
         if(!coexist&&b->step3Busy()){Msg("refused","a step-3 run is live");return true;}return false;}
     void Preflight(){
+        st.preflightOk=false;
         if(Busy()||!Build())return;
         const uint32_t end=plan.phaseBegin[uint32_t(HPhase::Vram)];
         for(uint32_t i=0;i<end;++i)if(!ReadOnly(plan.steps[i].op)){Msg("error","preflight contains a write op");return;}
@@ -187,6 +188,17 @@ template<typename B> struct HeadRunner{
         if(st.windowLive&&!Hide())return;                // window off before the core drops its owner
         st.enabled=false;RunTo(plan.count,true);
     }
+    // Primary remains lit. Return the shared core to UNCONNECTED before
+    // bringing up window 0 and admitting the secondary through its own plan.
+    bool ReleaseColdCore(){
+        if(!cfg.coldPrimary||!st.live||!st.enabled||st.windowLive)return false;
+        if(st.softWarnings){Disable();return false;}
+        st.enabled=false;
+        st.kicked=Kicked::None;
+        st.cursor=plan.phaseBegin[uint32_t(HPhase::CoreOff)];
+        RunTo(plan.count,true);
+        return st.failAt==~0u&&!st.live&&!st.paused;
+    }
     void Continue(){
         if(!st.paused){Msg("refused","nothing paused");return;}
         RunTo(st.cursor<plan.phaseBegin[uint32_t(HPhase::Disable)]?plan.phaseBegin[uint32_t(HPhase::Disable)]:plan.count,false);
@@ -214,8 +226,8 @@ template<typename B> struct HeadRunner{
                 Msg("failed",io.reg.violation?"write outside the head-1 allow-list":"auto-abort");
                 RunAbort(PhaseOf(i),2000);return;}
         }
-        if(end==plan.count){st.live=false;DpIdle(false);Msg("done","head 1 detached (VPLL1 left running and head-1 raster ARMed until reset); run head1 preflight again before the next enable");}
-        else{st.enabled=true;Msg("enabled","head 1 lit on conn2; head1 disable when done");}
+        if(end==plan.count){st.live=false;DpIdle(false);Msg("done",cfg.coldPrimary?"primary core disconnected":"head 1 detached (VPLL1 left running and head-1 raster ARMed until reset); run head1 preflight again before the next enable");}
+        else{st.enabled=true;Msg("enabled",cfg.coldPrimary?"primary mode armed":"head 1 lit on conn2; head1 disable when done");}
         Status();
     }
     // Separate UNBLANK of head 1 while it runs (only if the post-modeset read-back says 1).

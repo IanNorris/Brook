@@ -8242,19 +8242,20 @@ void CompositorWaitFrame()
 }
 
 static bool ReplaceCompositorFramebuffer(uint64_t fbPhys, uint32_t w, uint32_t h,
-                                         uint32_t stridePixels, bool replaceTty)
+                                         uint32_t stridePixels, bool replaceTty,
+                                         volatile uint32_t* residentAlias = nullptr)
 {
     if (!w || !h || stridePixels<w) return false;
     uint64_t bytes=static_cast<uint64_t>(stridePixels)*h*4;
     const uint64_t mapping = VmmFramebufferMapping(fbPhys, bytes);
-    if (replaceTty && !mapping) return false;
+    if (replaceTty && !mapping && !residentAlias) return false;
     uint64_t pages=(bytes+4095)/4096;
     VirtualAddress replacement=VmmAllocPages(pages,VMM_WRITABLE,MemTag::Device,0);
     if (!replacement) {
         SerialPuts("COMPOSITOR: remap backbuffer allocation failed; retaining previous geometry\n");
         return false;
     }
-    auto* physical=reinterpret_cast<volatile uint32_t*>(
+    auto* physical=residentAlias ? residentAlias : reinterpret_cast<volatile uint32_t*>(
         mapping ? mapping : PhysToVirt(PhysicalAddress(fbPhys)).raw());
     auto* buffer=reinterpret_cast<uint32_t*>(replacement.raw());
     CompositorLockScanoutForDisplayChange();
@@ -8277,7 +8278,9 @@ static bool ReplaceCompositorFramebuffer(uint64_t fbPhys, uint32_t w, uint32_t h
     GopShadowInvalidate();
     g_backBuffer=buffer;g_backBufStride=stridePixels;
     if (replaceTty) {
-        g_managedBackBufferPages = pages;
+        // A resident NV primary becomes the desktop's new base, with
+        // normal multi-output expansion and a boot-lifetime TTY buffer.
+        g_managedBackBufferPages = residentAlias ? 0 : pages;
         g_cursorVisible = false;
     } else {
         TtyRedirectToBackbuffer(buffer);
@@ -8310,6 +8313,15 @@ bool CompositorRemapLinearDisplay(uint64_t fbPhys, uint32_t w, uint32_t h, uint3
 {
     return ReplaceCompositorFramebuffer(fbPhys, w, h, stridePixels, true);
 }
+
+#if defined(BROOK_NV_DP_COLD_START)
+bool CompositorInstallNvPrimary(uint64_t physical, volatile uint32_t* pixels,
+                                uint32_t width, uint32_t height, uint32_t stridePixels)
+{
+    if (!pixels || g_managedBackBufferPages || g_deskOutputCount) return false;
+    return ReplaceCompositorFramebuffer(physical, width, height, stridePixels, true, pixels);
+}
+#endif
 
 void CompositorLockScanoutForDisplayChange()
 {

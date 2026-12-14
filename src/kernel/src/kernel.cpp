@@ -1676,14 +1676,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             }
         }
 #if defined(BROOK_NV_DISPLAY)
-        // RTX head-0 flip presentation (gated by /etc/nv-display). Not on a headless boot:
-        // with no GOP nothing is lit and the display engine is left alone (no GSP autostart).
+        // The no-GOP path starts on the loader's RAM surface and cannot
+        // adopt a firmware window. Its optional cold start owns GSP startup.
         if (brook::BootIsHeadless(bootProtocol)) {
-            brook::KPuts("BOOT: headless (no GOP at boot); display bring-up skipped\n");
-            brook::NvDispTraceHeadless();
-#if defined(BROOK_NV_GSP)
-            brook::NvGspAutostartHeadless();   // GSP-RM still comes up (plain p4); no CE present
-#endif
+            brook::KPuts("BOOT: headless (no GOP at boot)\n");
+            brook::NvDisplayHeadlessStart();
         } else brook::NvDisplayDesktopStart();
 #endif
 

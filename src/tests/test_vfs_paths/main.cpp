@@ -14,6 +14,7 @@
 #include "process_fs.h"
 #include "syscall_handlers.h"
 #include "mount_info_format.h"
+#include "cryptvol_desktop.h"
 #include "../../kernel/src/vfs.cpp"
 
 namespace {
@@ -463,6 +464,58 @@ static std::vector<brook::VfsMountInfo> infoRows(brook::MountNamespace* ns,const
         assert(found);
     }
     return result;
+}
+// Files lists the unlocked encrypted volume through its /media view
+// (cryptvol_desktop.h): a second row of the /mnt/crypt filesystem in
+// mountinfo, at /media/Encrypted with the /media volumes' restrictions.
+static void testCryptVolDesktopView(brook::MountNamespace* initial,const brook::VfsPath& stableRoot) {
+    using namespace brook;
+    auto before=allocations.size();auto records=g_mounts.count;
+    uint8_t drive=0,other=0;
+    for(uint8_t d=0;d<8;++d)if(!mounts[d].alive) {if(!drive)drive=d;else if(!other) {other=d;break;}}
+    assert(drive && other);
+    VnodeStat root{};root.isDir=true;root.mode=040755;
+    assert(CryptVolRootNeedsDesktopOwner(root));
+    root.uid=1000;assert(!CryptVolRootNeedsDesktopOwner(root));
+    root.uid=0;root.mode=040700;assert(!CryptVolRootNeedsDesktopOwner(root));
+    root.mode=040755;root.isDir=false;assert(!CryptVolRootNeedsDesktopOwner(root));
+    auto text=[&] {
+        auto rows=infoRows(initial,stableRoot);std::string out(rows.size()*4600+1,'\0');uint32_t written=0;
+        assert(!FormatMountInfo(rows.data(),rows.size(),out.data(),out.size(),&written));out.resize(written);return out;
+    };
+    // Exact rows as GIO's libmount parser reads them: same device, root "/"
+    // (a whole-filesystem attachment, not a system-internal subtree bind).
+    auto row=[&](const std::string& info,const char* tail)->std::string {
+        auto at=info.find(tail);assert(at!=std::string::npos);
+        auto start=info.rfind('\n',at);start=start==std::string::npos?0:start+1;
+        auto fields=info.substr(start,at-start);
+        auto space=fields.find(' ',fields.find(' ')+1);return fields.substr(space+1); // "major:minor /"
+    };
+    assert(VfsMountConfigured(CryptVolMountPoint,"objects",drive,0));
+    const unsigned unmountsBefore=unmountCalls[drive];
+    char view[32]="stale";
+    assert(CryptVolPublishDesktopView("objects",drive,false,view,sizeof view));
+    assert(!std::strcmp(view,"/media/Encrypted"));
+    auto info=text();
+    assert(row(info," /mnt/crypt rw - objects objects rw\n")==row(info," /media/Encrypted rw,nosuid,nodev - objects objects rw\n"));
+    assert(row(info," /media/Encrypted rw,nosuid,nodev - ").substr(row(info," /media/Encrypted rw,nosuid,nodev - ").find(' '))==" /");
+    // Withdrawing the view leaves /mnt/crypt mounted and the backend live.
+    assert(CryptVolWithdrawDesktopView(view) && !view[0] && unmountCalls[drive]==unmountsBefore);
+    assert(text().find("/media/Encrypted")==std::string::npos && mounts[drive].alive);
+    assert(CryptVolWithdrawDesktopView(view)); // nothing published: no-op
+    // A removable volume already named Encrypted keeps its name.
+    assert(VfsMount("/media/Encrypted","objects",other));
+    assert(CryptVolPublishDesktopView("objects",drive,true,view,sizeof view));
+    assert(!std::strcmp(view,"/media/Encrypted-2"));
+    info=text();
+    assert(info.find(" /media/Encrypted-2 ro,nosuid,nodev - objects objects rw\n")!=std::string::npos);
+    assert(info.find(" /media/Encrypted rw - objects objects rw\n")!=std::string::npos);
+    // Debug "unmount" order: view first, then /mnt/crypt releases the backend.
+    assert(CryptVolWithdrawDesktopView(view) && VfsUnmount(CryptVolMountPoint));
+    assert(unmountCalls[drive]==unmountsBefore+1 && !mounts[drive].alive);
+    assert(VfsUnmount("/media/Encrypted") && !mounts[other].alive);
+    assert(g_mounts.count==records);(void)before;
+    std::puts("CRYPTVOL_DESKTOP_VIEW_PASS");
 }
 static void testMountInfo(brook::MountNamespace* initial,const brook::VfsPath& stableRoot) {
     using namespace brook;
@@ -1738,6 +1791,7 @@ int main(){
     testRecursiveBinds(initial,stableRoot);
     testPivotRoots(initial,stableRoot);
     testMountInfo(initial,stableRoot);
+    testCryptVolDesktopView(initial,stableRoot);
     testMountRestrictions(initial,stableRoot);
     testSyntheticBinds(initial,stableRoot);
     testRecursiveRemount(initial,stableRoot);
