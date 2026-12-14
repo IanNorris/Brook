@@ -40,6 +40,7 @@ int ProcessFsIsolateMounts(Process*) { return 0; }
 int SysvSemClone(Process*,Process*,bool) { return 0; }
 void SysvSemExit(Process*) {}
 void SysvSemRetireNamespace(const IpcNamespace*) {}
+void SysvShmRetireNamespace(const IpcNamespace*) {}
 struct MqueueDomain {};
 MqueueDomain* MqueueInitialDomain() { static MqueueDomain domain; return &domain; }
 MqueueDomain* MqueueDomainCreate(UserNamespace*) { return MqueueInitialDomain(); }

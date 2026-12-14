@@ -493,6 +493,10 @@ int64_t sys_semget(uint64_t key,uint64_t count,uint64_t flags,uint64_t,uint64_t,
 int64_t sys_semop(uint64_t id,uint64_t address,uint64_t count,uint64_t,uint64_t,uint64_t);
 int64_t sys_semtimedop(uint64_t id,uint64_t address,uint64_t count,uint64_t timeout,uint64_t,uint64_t);
 int64_t sys_semctl(uint64_t id,uint64_t number,uint64_t command,uint64_t arg,uint64_t,uint64_t);
+int64_t sys_shmget(uint64_t key,uint64_t size,uint64_t flags,uint64_t,uint64_t,uint64_t);
+int64_t sys_shmat(uint64_t id,uint64_t address,uint64_t flags,uint64_t,uint64_t,uint64_t);
+int64_t sys_shmdt(uint64_t address,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+int64_t sys_shmctl(uint64_t id,uint64_t command,uint64_t buffer,uint64_t,uint64_t,uint64_t);
 
 // syscall_brook_system.cpp
 int64_t sys_brook_system_message(uint64_t after,uint64_t output,uint64_t size,
