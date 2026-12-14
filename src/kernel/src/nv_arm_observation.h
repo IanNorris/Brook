@@ -11,6 +11,9 @@ struct NvArmObservation {
     uint32_t generation = 0, sequence = 0;
     uint32_t probeUs = 0, missUs = Missing, matchUs = Missing;
     uint32_t matchLoadv = 0, completionGapUs = Missing;
+    // First failing check in execution order, separately for the final
+    // unsuccessful immediate probe and the most recent failed Poll.
+    uint8_t probeMiss = 0, pollMiss = 0;
 
     bool ValidTime(uint64_t now) const {
         return now >= putUs && now - putUs < Missing;

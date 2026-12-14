@@ -529,14 +529,17 @@ static void TestLateWindowUpdateKeepsFront(){
         auto& flipper=g.d->f[head];
         auto& loadv=g.c.loadvManual[head];
         loadv=head?~uint32_t{0}-3:7;
+        flipper.armObservationMode=[](){return 3u;};
         g.c.wstall.insert(flipper.chid);
         const int8_t oldFront=flipper.front;
         const int8_t target=flipper.Back();
         assert(flipper.Present(target)==0);
+        assert(flipper.armObservation.probeMiss==1 && !flipper.armObservation.pollMiss);
         // Windows can consume the kick after multiple LOADVs. A change in
         // the head counter alone does not mean this window update latched.
         loadv+=3;
         assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        assert(flipper.armObservation.pollMiss==1);
         g.c.wstall.erase(flipper.chid);
         g.c.ExecuteW(flipper.chid,flipper.put);
         // A delayed compositor first observes matching ARM after the main
@@ -548,6 +551,7 @@ static void TestLateWindowUpdateKeepsFront(){
         assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
         ++loadv;
         assert(flipper.Poll()==FlipState::Idle&&flipper.front==target);
+        assert(flipper.armObservation.probeMiss==1 && flipper.armObservation.pollMiss==1);
         assert(flipper.retired==oldFront && flipper.Back()!=oldFront);
         ++loadv;
         assert(flipper.Back()==oldFront);

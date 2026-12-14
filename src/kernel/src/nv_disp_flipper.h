@@ -212,11 +212,18 @@ template<typename B> struct NvWindowFlipper{
         return PresentDrained() ||
             (state == FlipState::Armed && armed >= 0 && queued < 0 && ArmMatches());
     }
-    bool ArmMatches() const {
-        return b->rd(RegGet(chid))==put&&b->rd(RegArm(chid,c57e::SET_OFFSET0))==armedTarget&&
-               b->rd(RegArm(chid,c57e::SET_CONTEXT_DMA_ISO0))==armedIso&&
-               (b->rd(RegChnStatus(chid))&(kWinMethodExecBusy|0xf00))==0x100;
+    // Preserve the short-circuit register order. Never read later fields
+    // after a mismatch. Status packs METHOD_EXEC (bit 4) and UPD_STATE (3:0)
+    // from the same read, with bit 5 marking a channel-status failure.
+    uint8_t ArmMismatch() const {
+        if (b->rd(RegGet(chid))!=put) return 1;
+        if (b->rd(RegArm(chid,c57e::SET_OFFSET0))!=armedTarget) return 2;
+        if (b->rd(RegArm(chid,c57e::SET_CONTEXT_DMA_ISO0))!=armedIso) return 3;
+        const uint32_t status=b->rd(RegChnStatus(chid));
+        if ((status&(kWinMethodExecBusy|0xf00))==0x100) return 0;
+        return uint8_t(0x20 | ((status&kWinMethodExecBusy)?0x10:0) | ((status>>8)&0xf));
     }
+    bool ArmMatches() const {return ArmMismatch()==0;}
     bool ArmWords(const uint32_t* w,uint32_t n,uint32_t iso,uint32_t offset){
         const uint32_t generation = armObservationMode ? armObservationMode() : 0;
         if (generation) armObservation = {0,generation,st.completes+1};
@@ -225,15 +232,19 @@ template<typename B> struct NvWindowFlipper{
         if(!Kick(w,n))return false;
         armedIso=iso;armedTarget=offset;
         armLoadvSure=false;
+        uint8_t miss=0;
         for(uint32_t i=0;i<64;++i){
-            if(ArmMatches()){
+            miss=ArmMismatch();
+            if(!miss){
                 armLoadv=b->rd(RegLoadvCounter(head));armLoadvSure=true;break;}
         }
         if(!armLoadvSure)++armLoadvUnsure;
         armLine=b->rd(RegRgPos(head))&0xffff;
         armedAtUs=b->nowUs();
-        if (armObservation.generation)
+        if (armObservation.generation) {
+            armObservation.probeMiss=miss;
             armObservation.Probed(armedAtUs,armLoadvSure,armLoadv);
+        }
         lastPollUs=armedAtUs;latchGraceUntilUs=0;
         state=FlipState::Armed;return true;}
     void Arm(int8_t buf){
@@ -404,7 +415,11 @@ template<typename B> struct NvWindowFlipper{
     }
     bool Armed()const{return true;}
     bool Complete(){
-        if(!ArmMatches()){armLoadvSure=false;return false;}
+        const uint8_t miss=ArmMismatch();
+        if (miss) {
+            if (armObservation.generation) armObservation.pollMiss=miss;
+            armLoadvSure=false;return false;
+        }
         const uint32_t loadv=b->rd(RegLoadvCounter(head));
         ReleaseRetired(loadv);
         if(!armLoadvSure){

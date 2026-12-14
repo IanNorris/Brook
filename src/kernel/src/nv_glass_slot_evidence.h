@@ -40,10 +40,15 @@ struct NvGlassSlotEvidence {
         // p = pre-PUT clock. u,x,m = probe end, last failed proof and first
         // matching proof offsets from p in us. l = counter at m. d = gap
         // entering the completion poll. Missing x/m/d = UINT32_MAX.
-        if (proof.Current(generation,armed>=0,retired>=0,completes))
+        if (proof.Current(generation,armed>=0,retired>=0,completes)) {
             print("ND_ARM h=%u g=%u e=%lu t=%lu p=%lu u=%u x=%u m=%u l=%u d=%u\n",
                   head,generation,epoch,ns,proof.putUs,proof.probeUs,proof.missUs,
                   proof.matchUs,proof.matchLoadv,proof.completionGapUs);
+            if (proof.probeMiss)
+                print("ND_MISS h=%u g=%u e=%lu t=%lu p=%lu j=%u i=%u f=%u\n",
+                      head,generation,epoch,ns,proof.putUs,proof.sequence,
+                      unsigned(proof.probeMiss),unsigned(proof.pollMiss));
+        }
     }
 };
 
