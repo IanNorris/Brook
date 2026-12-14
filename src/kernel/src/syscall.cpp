@@ -584,7 +584,10 @@ void SyscallTableInit()
     g_syscallTable[SYS_STATX]           = sys_statx;
     g_syscallTable[SYS_MINCORE]         = sys_mincore;
     g_syscallTable[SYS_MADVISE]         = sys_madvise;
-    g_syscallTable[SYS_SHMGET]          = sys_enosys_quiet;
+    g_syscallTable[SYS_SHMGET]          = sys_shmget;
+    g_syscallTable[SYS_SHMAT]           = sys_shmat;
+    g_syscallTable[SYS_SHMCTL]          = sys_shmctl;
+    g_syscallTable[SYS_SHMDT]           = sys_shmdt;
     g_syscallTable[SYS_GETPRIORITY]     = sys_getpriority;
     g_syscallTable[SYS_SETPRIORITY]     = sys_setpriority;
     g_syscallTable[SYS_PIDFD_OPEN]      = sys_enosys_quiet;

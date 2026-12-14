@@ -71,6 +71,10 @@ int64_t UserMappingBufferAlias(Process* actor,AddressSpaceState* space,MappingBa
 // Removes only ranges carrying this retained descriptor, including protection
 // splits/remaps, while preserving newer MAP_FIXED replacements. Retires after ACK.
 int64_t UserMappingRemoveBacking(Process* actor,AddressSpaceState* space,MappingBacking* backing);
+// SysV shmdt: the range starting exactly at address must carry a backing whose
+// final callback is release; every range of that one descriptor in this space
+// is removed (protection splits included). -EINVAL when nothing matches.
+int64_t UserMappingDetachAt(Process* actor,AddressSpaceState* space,uint64_t address,void (*release)(void*));
 // Copies a kernel-owned argument buffer into prepared NX stack frames before
 // any user leaf is published. Returns stack base and the optional argument VA.
 int64_t UserMappingStack(Process* actor, AddressSpaceState* space, uint64_t size,

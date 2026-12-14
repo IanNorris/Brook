@@ -363,6 +363,23 @@ int64_t UserMappingRemoveBacking(Process* actor,AddressSpaceState* space,Mapping
         return 0;
     }
 }
+int64_t UserMappingDetachAt(Process* actor,AddressSpaceState* space,uint64_t address,void (*release)(void*)) {
+    if (!actor || !space || !release || (address & 4095)) return -22;
+    MappingBacking* backing=nullptr;
+    {
+        MappingTransaction operation(actor,space);
+        if (!operation.LockFaultRange(address,true)) return -22;
+        const auto* range=MappingRangeFind(space->ranges,address);
+        if (range && range->begin==address && range->backing && range->backing->release==release) {
+            backing=range->backing;MappingBackingRef(backing);
+        }
+        operation.Unlock();
+    }
+    if (!backing) return -22;
+    const int64_t result=UserMappingRemoveBacking(actor,space,backing);
+    MappingBackingUnref(backing);
+    return result;
+}
 struct StackPreparation { const uint8_t* arguments; uint64_t length,offset; };
 static int PrepareStack(MappingTransaction& operation,const UserMappingRequest& request,void* opaque) {
     if (!operation.PrepareZeroed(MemTag::User,operation.Space()->allocationPid)) return -12;

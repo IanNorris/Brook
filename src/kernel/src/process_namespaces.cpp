@@ -7,6 +7,7 @@
 #include "spinlock.h"
 #include "string.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 
 namespace brook {
 struct UtsNamespace {
@@ -60,6 +61,7 @@ static void DestroyIpc(IpcNamespace* state)
 {
     if(!state)return;
     SysvSemRetireNamespace(state);
+    SysvShmRetireNamespace(state);
     MqueueDomainRetire(state->queues);
     UserNamespaceRelease(state->owner);
     kfree(state);

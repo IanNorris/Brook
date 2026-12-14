@@ -1,4 +1,4 @@
-// syscall_sysv_ipc.cpp -- System V semaphore syscalls.
+// syscall_sysv_ipc.cpp -- System V semaphore and shared memory syscalls.
 //
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
@@ -7,6 +7,7 @@
 
 #include "posix_timer.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "timeout_value.h"
 #include "user_copy.h"
 #include "syscall_internal.h"
@@ -71,6 +72,47 @@ int64_t sys_semctl(uint64_t id,uint64_t number,uint64_t command,uint64_t arg,uin
     if(result>=0 && ((cmd==2 && !CopyToUser(arg,&ds,sizeof(ds))) ||
         (cmd==13 && !CopyToUser(arg,values,unsigned(count)*sizeof(uint16_t)))))result=-EFAULT;
     kfree(values);return result;
+}
+
+// SysV shared memory: user memory is staged here; the segment table never
+// touches user memory.
+int64_t sys_shmget(uint64_t key,uint64_t size,uint64_t flags,uint64_t,uint64_t,uint64_t)
+{
+    return SysvShmGet(ProcessCurrent(),int32_t(key),size,int(flags));
+}
+int64_t sys_shmat(uint64_t id,uint64_t address,uint64_t flags,uint64_t,uint64_t,uint64_t)
+{
+    return SysvShmAttach(ProcessCurrent(),int(id),address,int(flags));
+}
+int64_t sys_shmdt(uint64_t address,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)
+{
+    return SysvShmDetach(ProcessCurrent(),address);
+}
+int64_t sys_shmctl(uint64_t id,uint64_t command,uint64_t arg,uint64_t,uint64_t,uint64_t)
+{
+    KernelOperationGuard guard(ProcessCurrent());
+    const int cmd=int(command)&~0x100;
+    SysvShmDs ds{};SysvShmInfo info{};SysvShmUsage usage{};
+    if(cmd==1) {
+        if(!CopyFromUser(&ds,arg,sizeof(ds)))return -EFAULT;
+        ds.permission.uid=ProcessResolveId(ProcessCurrent(),false,ds.permission.uid);
+        ds.permission.gid=ProcessResolveId(ProcessCurrent(),true,ds.permission.gid);
+        if(ds.permission.uid==UserIdInvalid || ds.permission.gid==UserIdInvalid)return -EINVAL;
+    }
+    int result=SysvShmControl(ProcessCurrent(),int(id),int(command),&ds,&info,&usage);
+    if(result<0)return result;
+    if(cmd==2 || cmd==13 || cmd==15) {
+        ds.permission.uid=ProcessReportId(ProcessCurrent(),false,ds.permission.uid);
+        ds.permission.cuid=ProcessReportId(ProcessCurrent(),false,ds.permission.cuid);
+        ds.permission.gid=ProcessReportId(ProcessCurrent(),true,ds.permission.gid);
+        ds.permission.cgid=ProcessReportId(ProcessCurrent(),true,ds.permission.cgid);
+        if(!CopyToUser(arg,&ds,sizeof(ds)))return -EFAULT;
+    } else if(cmd==3) {
+        if(!CopyToUser(arg,&info,sizeof(info)))return -EFAULT;
+    } else if(cmd==14) {
+        if(!CopyToUser(arg,&usage,sizeof(usage)))return -EFAULT;
+    }
+    return result;
 }
 
 } // namespace brook
