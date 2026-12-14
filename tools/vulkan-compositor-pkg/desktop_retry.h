@@ -45,12 +45,14 @@ static inline unsigned desktop_nv_present_retry_delay_us(int error,int handoff,i
 /* The kernel refused a Glass present with EAGAIN (a scanout slot still on
  * screen, armed or retired, or the shared CE busy). The output BO is already
  * complete, so only the handoff is retried. Default: 1, 2, 4, 8, 16, 16 ... ms.
- * A slot frees at the next LOADV (< one refresh away), which that backoff can
- * overshoot by most of a refresh; nv-glass-fast-release polls every 1 ms. */
-static inline unsigned desktop_nv_slot_retry_next_us(unsigned current,int fast){
-    if(fast)return 1000u;
-    if(!current)return 1000u;
-    return current<16000u?current*2u:current;
+ * A retired slot can take another LOADV to free. With a moving cursor,
+ * limit the requested sleep so we notice the free slot sooner. This only
+ * affects polling, never the point at which client buffers are released. */
+enum DesktopNvSlotRetry { DESKTOP_NV_SLOT_NORMAL, DESKTOP_NV_SLOT_FAST, DESKTOP_NV_SLOT_CURSOR };
+static inline unsigned desktop_nv_slot_retry_next_us(unsigned current,enum DesktopNvSlotRetry mode){
+    if(!current || mode==DESKTOP_NV_SLOT_FAST)return 1000u;
+    const unsigned cap=mode==DESKTOP_NV_SLOT_CURSOR?2000u:16000u;
+    return current<cap?current*2u:cap;
 }
 /* Time a frame spent in that retry loop, in refresh-sized bins:
  * none, <2, <5, <10, <17, <34, <67, >=67 ms. */
