@@ -895,6 +895,76 @@ static int nv_direct_scanout_qa(void){
     puts("HOST_NV_DIRECT_SCANOUT_PASS");
     return 0;
 }
+/* Synthetic readiness sampled at every microsecond of the next 60 Hz
+ * interval, and one interval later (a retired buffer). Count requested
+ * sleeps only. A real scheduler can wake the renderer later. */
+static unsigned nv_slot_ready_us(unsigned release,enum DesktopNvSlotRetry mode){
+    unsigned elapsed=0,delay=0;
+    while(elapsed<release){
+        delay=desktop_nv_slot_retry_next_us(delay,mode);
+        assert(delay>=1000 && delay<=16000);
+        elapsed+=delay;
+    }
+    return elapsed;
+}
+static int nv_cursor_retry_qa(void)
+{
+    struct stat marker={.st_mode=S_IFREG|0600};
+    assert(nv_cursor_retry_marker(&marker));
+    marker.st_mode=S_IFLNK|0600;assert(!nv_cursor_retry_marker(&marker));
+    marker.st_mode=S_IFIFO|0600;assert(!nv_cursor_retry_marker(&marker));
+    marker.st_mode=S_IFREG|0666;assert(!nv_cursor_retry_marker(&marker));
+    marker.st_mode=S_IFREG|0600;marker.st_uid=1000;assert(!nv_cursor_retry_marker(&marker));
+    marker.st_uid=0;marker.st_size=1;assert(!nv_cursor_retry_marker(&marker));
+
+    struct DesktopOverlayFrameState base={.valid=1,.width=7680,.height=2160,.cursor={.visible=1}};
+    struct DesktopOverlayFrameState next=base;
+    const int regional=BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL;
+    next.cursor.serial++;
+    assert(!nv_cursor_motion(regional,&base,&next));
+    next.cursor.x=1;
+    assert(nv_cursor_motion(regional,&base,&next));
+    next.cursor.x=0;next.cursor.y=12;next.generation++;
+    assert(nv_cursor_motion(BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS,&base,&next));
+    assert(!nv_cursor_motion(BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME,&base,&next));
+    assert(!nv_cursor_motion(BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING,&base,&next));
+    assert(!nv_cursor_motion(BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL,&base,&next));
+    assert(!nv_cursor_motion(BROOK_GPU_HANDOFF_NV_PRESENT,&base,&next));
+    next.cursor.visible=0;assert(!nv_cursor_motion(regional,&base,&next));
+    next.cursor.visible=1;base.valid=0;assert(!nv_cursor_motion(regional,&base,&next));
+
+    assert(nv_slot_retry_mode(1)==DESKTOP_NV_SLOT_NORMAL);
+    g_nvCursorRetry=1;
+    assert(nv_slot_retry_mode(0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(1)==DESKTOP_NV_SLOT_CURSOR && !g_nvFastRelease);
+    g_nvFastRelease=1;
+    assert(nv_slot_retry_mode(1)==DESKTOP_NV_SLOT_FAST);
+    g_nvFastRelease=g_nvCursorRetry=0;
+    for(unsigned cycle=0;cycle<2;++cycle){
+        unsigned maxNormal=0,maxCursor=0;
+        uint64_t normal=0,cursor=0;
+        for(unsigned phase=1;phase<=16667;++phase){
+            const unsigned release=cycle*16667+phase;
+            const unsigned a=nv_slot_ready_us(release,DESKTOP_NV_SLOT_NORMAL)-release;
+            const unsigned b=nv_slot_ready_us(release,DESKTOP_NV_SLOT_CURSOR)-release;
+            assert(b<=a && b<2000);
+            normal+=a;cursor+=b;
+            if(a>maxNormal)maxNormal=a;
+            if(b>maxCursor)maxCursor=b;
+        }
+        assert(cursor<normal && maxNormal==15999 && maxCursor==1999);
+        printf("HOST_NV_CURSOR_RETRY extra_refresh=%u mean_oversleep_us=%llu/%llu max_us=%u/%u\n",
+               cycle,(unsigned long long)(normal/16667),(unsigned long long)(cursor/16667),maxNormal,maxCursor);
+    }
+
+    nv_cursor_timing(0,0,DESKTOP_NV_SLOT_NORMAL);
+    nv_cursor_timing(4,33999999,DESKTOP_NV_SLOT_NORMAL);
+    nv_cursor_timing(17,34000000,DESKTOP_NV_SLOT_CURSOR);
+    assert(g_nvTiming.cursorFrames==3 && g_nvTiming.cursorCapped==1 && g_nvTiming.cursorRetries==21);
+    assert(g_nvTiming.cursorLate==1 && g_nvTiming.cursorWaitMaxNs==34000000 && g_nvTiming.cursorWaitNs==67999999);
+    assert(!g_nvTiming.earlyReleases);
+    return 0;
+}
 static int nv_timing_rate_qa(void)
 {
     // At 60 Hz a five-second report retains all 300 samples.
@@ -1017,6 +1087,7 @@ static int glass_policy_stats_qa(const char *prefix)
 }
 
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"--nv-cursor-retry-qa"))return nv_cursor_retry_qa();
     if(argc==2 && !strcmp(argv[1],"--glass-policy-latch-qa"))return glass_policy_latch_qa();
     if(argc==3 && !strcmp(argv[1],"--glass-policy-stats-qa"))return glass_policy_stats_qa(argv[2]);
     if(argc==3 && !strcmp(argv[1],"--rain-stats-qa"))return rain_stats_qa(argv[2]);

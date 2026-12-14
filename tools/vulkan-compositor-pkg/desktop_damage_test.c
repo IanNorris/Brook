@@ -106,11 +106,11 @@ int main(void){
     /* Slot-busy handoff retry: default backoff 1, 2, 4, 8, 16, 16 ms; with
      * nv-glass-fast-release a flat 1 ms poll, so a slot freed at the next
      * LOADV is taken within a millisecond, and 100 ms still bounds the loop. */
-    {unsigned d=desktop_nv_slot_retry_next_us(0,0),total=0;const unsigned want[]={1000,2000,4000,8000,16000,16000};
-     for(unsigned i=0;i<6;++i){assert(d==want[i]);total+=d;d=desktop_nv_slot_retry_next_us(d,0);}
+    {unsigned d=desktop_nv_slot_retry_next_us(0,DESKTOP_NV_SLOT_NORMAL),total=0;const unsigned want[]={1000,2000,4000,8000,16000,16000};
+     for(unsigned i=0;i<6;++i){assert(d==want[i]);total+=d;d=desktop_nv_slot_retry_next_us(d,DESKTOP_NV_SLOT_NORMAL);}
      assert(total==47000);
-     d=desktop_nv_slot_retry_next_us(0,1);
-     for(unsigned i=0;i<100;++i){assert(d==1000);d=desktop_nv_slot_retry_next_us(d,1);}}
+     d=desktop_nv_slot_retry_next_us(0,DESKTOP_NV_SLOT_FAST);
+     for(unsigned i=0;i<100;++i){assert(d==1000);d=desktop_nv_slot_retry_next_us(d,DESKTOP_NV_SLOT_FAST);}}
     assert(desktop_nv_retry_bin(0)==0 && desktop_nv_retry_bin(1)==1 && desktop_nv_retry_bin(1999999)==1);
     assert(desktop_nv_retry_bin(2000000)==2 && desktop_nv_retry_bin(16999999)==4 && desktop_nv_retry_bin(17000000)==5);
     assert(desktop_nv_retry_bin(33999999)==5 && desktop_nv_retry_bin(66999999)==6 && desktop_nv_retry_bin(67000000)==7);
