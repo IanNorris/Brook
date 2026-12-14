@@ -172,6 +172,7 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-renderer-host-test --client-scanout-qa
     ./brook-desktop-renderer-host-test --nv-direct-scanout-qa
     ./brook-desktop-renderer-host-test --nv-cursor-retry-qa
+    ./brook-desktop-renderer-host-test --nv-regional-retry-qa
     ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"
     ./brook-desktop-renderer-host-test --glass-policy-latch-qa
     ./brook-desktop-renderer-host-test --glass-policy-stats-qa "$PWD/glass-policy"

@@ -46,13 +46,20 @@ static inline unsigned desktop_nv_present_retry_delay_us(int error,int handoff,i
  * screen, armed or retired, or the shared CE busy). The output BO is already
  * complete, so only the handoff is retried. Default: 1, 2, 4, 8, 16, 16 ... ms.
  * A retired slot can take another LOADV to free. With a moving cursor,
- * limit the requested sleep so we notice the free slot sooner. This only
+ * limit the requested sleep to 2 ms. The independent regional experiment
+ * caps ordinary handoffs at 4 ms. This only
  * affects polling, never the point at which client buffers are released. */
-enum DesktopNvSlotRetry { DESKTOP_NV_SLOT_NORMAL, DESKTOP_NV_SLOT_FAST, DESKTOP_NV_SLOT_CURSOR };
+enum DesktopNvSlotRetry { DESKTOP_NV_SLOT_NORMAL, DESKTOP_NV_SLOT_FAST,
+                          DESKTOP_NV_SLOT_CURSOR, DESKTOP_NV_SLOT_REGIONAL };
+/* Check the existing 100 ms deadline after each refused handoff. */
+static inline int desktop_nv_slot_retry_allowed(int error,uint64_t start,uint64_t now){
+    return error==EAGAIN && now && now>=start && now-start<100000000ull;
+}
 static inline unsigned desktop_nv_slot_retry_next_us(unsigned current,enum DesktopNvSlotRetry mode){
     if(!current || mode==DESKTOP_NV_SLOT_FAST)return 1000u;
-    const unsigned cap=mode==DESKTOP_NV_SLOT_CURSOR?2000u:16000u;
-    return current<cap?current*2u:cap;
+    const unsigned cap=mode==DESKTOP_NV_SLOT_CURSOR?2000u:
+        mode==DESKTOP_NV_SLOT_REGIONAL?4000u:16000u;
+    return current<cap/2?current*2u:cap;
 }
 /* Time a frame spent in that retry loop, in refresh-sized bins:
  * none, <2, <5, <10, <17, <34, <67, >=67 ms. */

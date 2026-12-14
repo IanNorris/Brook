@@ -910,12 +910,12 @@ static unsigned nv_slot_ready_us(unsigned release,enum DesktopNvSlotRetry mode){
 static int nv_cursor_retry_qa(void)
 {
     struct stat marker={.st_mode=S_IFREG|0600};
-    assert(nv_cursor_retry_marker(&marker));
-    marker.st_mode=S_IFLNK|0600;assert(!nv_cursor_retry_marker(&marker));
-    marker.st_mode=S_IFIFO|0600;assert(!nv_cursor_retry_marker(&marker));
-    marker.st_mode=S_IFREG|0666;assert(!nv_cursor_retry_marker(&marker));
-    marker.st_mode=S_IFREG|0600;marker.st_uid=1000;assert(!nv_cursor_retry_marker(&marker));
-    marker.st_uid=0;marker.st_size=1;assert(!nv_cursor_retry_marker(&marker));
+    assert(nv_retry_marker(&marker));
+    marker.st_mode=S_IFLNK|0600;assert(!nv_retry_marker(&marker));
+    marker.st_mode=S_IFIFO|0600;assert(!nv_retry_marker(&marker));
+    marker.st_mode=S_IFREG|0666;assert(!nv_retry_marker(&marker));
+    marker.st_mode=S_IFREG|0600;marker.st_uid=1000;assert(!nv_retry_marker(&marker));
+    marker.st_uid=0;marker.st_size=1;assert(!nv_retry_marker(&marker));
 
     struct DesktopOverlayFrameState base={.valid=1,.width=7680,.height=2160,.cursor={.visible=1}};
     struct DesktopOverlayFrameState next=base;
@@ -933,12 +933,12 @@ static int nv_cursor_retry_qa(void)
     next.cursor.visible=0;assert(!nv_cursor_motion(regional,&base,&next));
     next.cursor.visible=1;base.valid=0;assert(!nv_cursor_motion(regional,&base,&next));
 
-    assert(nv_slot_retry_mode(1)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_NORMAL);
     g_nvCursorRetry=1;
-    assert(nv_slot_retry_mode(0)==DESKTOP_NV_SLOT_NORMAL);
-    assert(nv_slot_retry_mode(1)==DESKTOP_NV_SLOT_CURSOR && !g_nvFastRelease);
+    assert(nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_CURSOR && !g_nvFastRelease);
     g_nvFastRelease=1;
-    assert(nv_slot_retry_mode(1)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_FAST);
     g_nvFastRelease=g_nvCursorRetry=0;
     for(unsigned cycle=0;cycle<2;++cycle){
         unsigned maxNormal=0,maxCursor=0;
@@ -963,6 +963,49 @@ static int nv_cursor_retry_qa(void)
     assert(g_nvTiming.cursorFrames==3 && g_nvTiming.cursorCapped==1 && g_nvTiming.cursorRetries==21);
     assert(g_nvTiming.cursorLate==1 && g_nvTiming.cursorWaitMaxNs==34000000 && g_nvTiming.cursorWaitNs==67999999);
     assert(!g_nvTiming.earlyReleases);
+    return 0;
+}
+static int nv_regional_retry_qa(void)
+{
+    const int regional=BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL;
+    const int rects=BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS;
+    const int other[]={BROOK_GPU_HANDOFF_NV_PRESENT,BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME,
+        BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT,BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING,
+        BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME,BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL};
+    assert(!g_nvRegionalRetry && nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(rects,1,0)==DESKTOP_NV_SLOT_NORMAL);
+    g_nvRegionalRetry=1;
+    for(unsigned i=0;i<sizeof(other)/sizeof(other[0]);++i)
+        assert(nv_slot_retry_mode(other[i],0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,0,1)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(rects,0,1)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_REGIONAL);
+    assert(nv_slot_retry_mode(rects,1,0)==DESKTOP_NV_SLOT_REGIONAL);
+    g_nvCursorRetry=1;
+    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_CURSOR);
+    assert(nv_slot_retry_mode(rects,0,0)==DESKTOP_NV_SLOT_REGIONAL);
+    g_nvFastRelease=1;
+    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(rects,0,0)==DESKTOP_NV_SLOT_FAST);
+    g_nvFastRelease=g_nvCursorRetry=g_nvRegionalRetry=0;
+    assert(nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_NORMAL);
+
+    const uint64_t start=9000000000ull;
+    assert(!desktop_nv_slot_retry_allowed(ESTALE,start,start));
+    assert(!desktop_nv_slot_retry_allowed(EBUSY,start,start));
+    assert(!desktop_nv_slot_retry_allowed(EAGAIN,start,0));
+    assert(!desktop_nv_slot_retry_allowed(EAGAIN,start,start-1));
+    assert(desktop_nv_slot_retry_allowed(EAGAIN,start,start+99999999));
+    assert(!desktop_nv_slot_retry_allowed(EAGAIN,start,start+100000000));
+    unsigned us=0,delay=0,n=0;
+    while(desktop_nv_slot_retry_allowed(EAGAIN,start,start+us*1000ull)){
+        delay=desktop_nv_slot_retry_next_us(delay,DESKTOP_NV_SLOT_REGIONAL);
+        assert(delay==(n==0?1000u:n==1?2000u:4000u));
+        us+=delay;
+        ++n;assert(n<=27);
+    }
+    assert(us==103000 && n==27);
+    printf("HOST_NV_REGIONAL_RETRY cap_us=4000 sleeps=%u elapsed_us=%u\n",n,us);
     return 0;
 }
 static int nv_timing_rate_qa(void)
@@ -1088,6 +1131,7 @@ static int glass_policy_stats_qa(const char *prefix)
 
 int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"--nv-cursor-retry-qa"))return nv_cursor_retry_qa();
+    if(argc==2 && !strcmp(argv[1],"--nv-regional-retry-qa"))return nv_regional_retry_qa();
     if(argc==2 && !strcmp(argv[1],"--glass-policy-latch-qa"))return glass_policy_latch_qa();
     if(argc==3 && !strcmp(argv[1],"--glass-policy-stats-qa"))return glass_policy_stats_qa(argv[2]);
     if(argc==3 && !strcmp(argv[1],"--rain-stats-qa"))return rain_stats_qa(argv[2]);

@@ -85,7 +85,7 @@ static struct {
 /* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
 static int g_nvOccludedThrottle;
 static uint64_t g_nvOccludedOffers;
-static int g_nvFastRelease,g_nvImportCache,g_nvCursorRetry;
+static int g_nvFastRelease,g_nvImportCache,g_nvCursorRetry,g_nvRegionalRetry;
 /* nv-glass-latch-ready (int30n, desktop_gpu_channel.h): the boot setting
  * (BROOK_NV_GLASS_LATCH_READY, "0" = off, default on) and the run-time
  * override /tmp/brook-glass-latch-ready ("0"/"1", polled with the blur file). */
@@ -105,6 +105,7 @@ static struct {
      * and frames whose sources were released at composite completion. */
     uint64_t retryWaitNs,retryWaitMaxNs;unsigned retryHist[DESKTOP_NV_RETRY_BINS],earlyReleases;
     unsigned cursorFrames,cursorCapped,cursorRetries,cursorLate;
+    unsigned regionalRetryFrames,regionalRetrySleeps;
     uint64_t cursorWaitNs,cursorWaitMaxNs;
 } g_nvTiming;
 struct map_offset {uint32_t handle,pad;uint64_t offset,flags,extensions;};
@@ -619,7 +620,7 @@ static unsigned desktop_nv_settle_read(const char *path){
 }
 /* One-second A/B control alongside the existing Glass diagnostic. Inspect
  * the marker itself, never open it or follow a link from a shared directory. */
-static int nv_cursor_retry_marker(const struct stat *st){
+static int nv_retry_marker(const struct stat *st){
     return S_ISREG(st->st_mode) && !st->st_uid && !(st->st_mode&022) && !st->st_size;
 }
 static void desktop_nv_settle(void){
@@ -628,10 +629,15 @@ static void desktop_nv_settle(void){
     if(!checked || now-checked>=1000000000ull){
         checked=now?now:1;
         struct stat marker;
-        const int cursorRetry=!lstat("/tmp/brook-glass-cursor-retry",&marker) && nv_cursor_retry_marker(&marker);
+        const int cursorRetry=!lstat("/tmp/brook-glass-cursor-retry",&marker) && nv_retry_marker(&marker);
         if(announced<0 || cursorRetry!=g_nvCursorRetry){
             g_nvCursorRetry=cursorRetry;
             fprintf(stderr,"DESKTOP_NV_GLASS_CURSOR_RETRY enabled=%d fast_release=%d\n",cursorRetry,g_nvFastRelease);
+        }
+        const int regionalRetry=!lstat("/tmp/brook-glass-regional-retry",&marker) && nv_retry_marker(&marker);
+        if(announced<0 || regionalRetry!=g_nvRegionalRetry){
+            g_nvRegionalRetry=regionalRetry;
+            fprintf(stderr,"DESKTOP_NV_GLASS_REGIONAL_RETRY enabled=%d fast_release=%d\n",regionalRetry,g_nvFastRelease);
         }
         ms=desktop_nv_settle_read("/tmp/brook-nv-glass-settle-ms");
         if(!ms)ms=desktop_nv_settle_read("/etc/nv-glass-settle-ms");
@@ -745,16 +751,23 @@ static int scanout_pick(void){
  * The boot default is cadence on, direct scanout shadow (counters only). */
 /* Use movement relative to the accepted desktop, including mixed app and
  * cursor damage. Exclude protected, direct, and policy transactions. */
+static int nv_regional_present(int op){
+    return op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS;
+}
 static int nv_cursor_motion(int op,const struct DesktopOverlayFrameState *base,
                             const struct DesktopOverlayFrameState *next){
-    return (op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS) &&
+    return nv_regional_present(op) &&
         base->valid && next->valid && base->width==next->width && base->height==next->height &&
         base->cursor.visible && next->cursor.visible &&
         (base->cursor.x!=next->cursor.x || base->cursor.y!=next->cursor.y);
 }
-static enum DesktopNvSlotRetry nv_slot_retry_mode(int moving){
+static enum DesktopNvSlotRetry nv_slot_retry_mode(int op,int moving,int special){
     if(g_nvFastRelease)return DESKTOP_NV_SLOT_FAST;
-    return moving && g_nvCursorRetry?DESKTOP_NV_SLOT_CURSOR:DESKTOP_NV_SLOT_NORMAL;
+    if(moving && g_nvCursorRetry)return DESKTOP_NV_SLOT_CURSOR;
+    // EAGAIN also covers transient CE, fence and lock contention. Only
+    // shorten sleeps for ordinary regional presents, never other requests.
+    if(g_nvRegionalRetry && !special && nv_regional_present(op))return DESKTOP_NV_SLOT_REGIONAL;
+    return DESKTOP_NV_SLOT_NORMAL;
 }
 static void nv_cursor_timing(unsigned retries,uint64_t ns,enum DesktopNvSlotRetry mode){
     ++g_nvTiming.cursorFrames;
@@ -796,6 +809,9 @@ static void nv_timing_report(uint32_t width,uint32_t height,uint64_t now){
             id,gpu,(unsigned long long)(g_nvTiming.gpu.uploadNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.atlasNs/gpuDiv),
             (unsigned long long)(g_nvTiming.gpu.drawNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.outputNs/gpuDiv),
             (unsigned long long)(g_nvTiming.cpu.uploadBytes/n));
+    if(g_nvTiming.regionalRetryFrames)
+        fprintf(stderr,"DESKTOP_NV_GLASS_TIMING regional_retry id=%llu frames=%u sleeps=%u\n",
+                id,g_nvTiming.regionalRetryFrames,g_nvTiming.regionalRetrySleeps);
     if(g_nvTiming.cursorFrames)
         fprintf(stderr,"DESKTOP_NV_GLASS_TIMING cursor id=%llu n=%u capped=%u retries=%u wait_us=%llu max_us=%llu ge34ms=%u\n",
                 id,g_nvTiming.cursorFrames,g_nvTiming.cursorCapped,g_nvTiming.cursorRetries,
@@ -2884,7 +2900,8 @@ nv_quad_replan:
         /* One head may already have accepted this regional serial. Retry
          * exactly the same pixels and request for the remaining heads. */
         const int moving=nv_cursor_motion(presentOp,overlayBase,&frameOverlay);
-        const enum DesktopNvSlotRetry retryMode=nv_slot_retry_mode(moving);
+        const enum DesktopNvSlotRetry retryMode=nv_slot_retry_mode(presentOp,moving,
+            neutral || protectedRefresh || policyAwaiting || policyContinuing || policyFull);
         unsigned presentDelayUs=0;
         int presentError=0;uint64_t retryStartNs=0;unsigned frameRetries=0;
         for(;;){
@@ -2900,7 +2917,7 @@ nv_quad_replan:
                 result=2;stage="nv_glass_policy_changed";goto done;
             }
             const uint64_t now=monotonic_ns();
-            if(presentError!=EAGAIN || !now || now<presentStartNs || now-presentStartNs>=100000000ull)break;
+            if(!desktop_nv_slot_retry_allowed(presentError,presentStartNs,now))break;
             ++g_nvTiming.retries;++frameRetries;
             if(!retryStartNs)retryStartNs=now;
             // The output BO is already complete. Retry the handoff without
@@ -2916,6 +2933,10 @@ nv_quad_replan:
         }
         {const uint64_t end=monotonic_ns(),retryNs=retryStartNs && end>retryStartNs?end-retryStartNs:0;
          g_nvTiming.retryWaitNs+=retryNs;if(retryNs>g_nvTiming.retryWaitMaxNs)g_nvTiming.retryWaitMaxNs=retryNs;
+         if(retryMode==DESKTOP_NV_SLOT_REGIONAL){
+             ++g_nvTiming.regionalRetryFrames;
+             g_nvTiming.regionalRetrySleeps+=frameRetries;
+         }
          if(moving)nv_cursor_timing(frameRetries,retryNs,retryMode);
          ++g_nvTiming.retryHist[desktop_nv_retry_bin(retryNs)];}
         if(!g_nvTiming.frames)g_nvTiming.firstNs=timing[0];
