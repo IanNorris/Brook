@@ -380,7 +380,7 @@ void BrkvolRunQemuScript()
         } else if (!strcmp(line, "unmount")) {
             BridgeReplyBuffer<SerialSend> r;
             const int synced = VfsSync(nullptr);
-            const bool unmounted = VfsUnmount("/mnt/crypt");
+            const bool unmounted = CryptVolWithdrawDesktopViews() && VfsUnmount("/mnt/crypt");
             r.text("{"); Signed(r, "sync", synced);
             r.text(",\"unmounted\":"); r.text(unmounted ? "true" : "false"); r.text("}\n"); r.send();
         } else if (Prefixed(line, "preseal ", rest)) {

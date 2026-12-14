@@ -1,6 +1,8 @@
 // BRKVOL1 encrypted data volumes, kernel side. See cryptvol.h and
 // docs/brkvol1-format.md. Compiled only with BROOK_VOLUME_ENCRYPTION.
 #include "cryptvol.h"
+#include "cryptvol_desktop.h"
+#include "desktop_identity.h"
 
 #if defined(BROOK_VOLUME_ENCRYPTION)
 #include "boot_features.h"
@@ -94,6 +96,7 @@ struct Volume {
     KMutex lock{};
     CryptDevice crypt{};
     uint8_t pdrv = 0;
+    char desktopView[32]{}; // /media/Encrypted while published (cryptvol_desktop.h)
     // ext2 clean flag (13 Dec): s_state is set to "not clean" (with a flush
     // and read-back) before a writable mount and back to clean only by the
     // final shutdown sync. A volume found not clean stays marked so until
@@ -558,6 +561,22 @@ bool CheckerPresent() {
     return VfsLstatPath(UsbSystemFsckPath, &stat) == 0 && !stat.isDir && !stat.isSymlink && stat.size;
 }
 
+// Files access (14 Dec, cryptvol_desktop.h): hand a freshly formatted root
+// to the desktop user, then publish the /media view Files lists.
+void ShowOnDesktop(Volume& v, unsigned index, bool readOnly) {
+    VnodeStat root{};
+    if (!readOnly && VfsLstatPath(CryptVolMountPoint, &root) == 0 && CryptVolRootNeedsDesktopOwner(root)) {
+        const int error = VfsChownPath(CryptVolMountPoint, DesktopUid, DesktopGid);
+        if (error) KPrintf("cryptvol: volume %u root stays root-owned (chown %d)\n", index, error);
+        else KPrintf("cryptvol: volume %u root given to uid %u (desktop)\n", index, DesktopUid);
+    }
+    if (v.desktopView[0]) return;
+    if (CryptVolPublishDesktopView("ext2", v.pdrv, readOnly, v.desktopView, sizeof v.desktopView))
+        KPrintf("cryptvol: volume %u shown in Files at %s\n", index, v.desktopView);
+    else
+        KPrintf("cryptvol: volume %u: no /media view (Files will not list it)\n", index);
+}
+
 // Mount the bound drive. Writable mounts are marked not clean first.
 bool MountBound(Volume& v, unsigned index, bool readOnly) {
     if (!readOnly) MarkMountedUnclean(v, index);
@@ -575,6 +594,7 @@ bool MountBound(Volume& v, unsigned index, bool readOnly) {
                 v.cleanTracked ? "no checker" : "clean state not tracked");
     KPrintf("cryptvol: volume %u mounted at /mnt/crypt%s (%s, %lu units)\n", index, readOnly ? " read-only" : "",
             v.crypt.name, static_cast<unsigned long>(v.units));
+    ShowOnDesktop(v, index, readOnly);
 #if defined(BROOK_CRYPTVOL_QEMU_TEST)
     if (auto* proof = readOnly ? nullptr : VfsOpen("/mnt/crypt/proof.txt", VFS_O_STREAM)) {
         char text[80]{};
@@ -1632,6 +1652,12 @@ int CryptVolCommand(int argc, const char* const* argv) {
     KPrintf("cryptvol: unlock and enrolment are handled by the boot loader\n");
 #endif
     return -1;
+}
+
+bool CryptVolWithdrawDesktopViews() {
+    bool all = true;
+    for (unsigned n = 0; n < g_volumeCount; ++n) all = CryptVolWithdrawDesktopView(g_volumes[n].desktopView) && all;
+    return all;
 }
 
 uint32_t CryptVolStatsText(char* out, uint32_t capacity) {
