@@ -333,7 +333,7 @@ inline void AddBeforeLt(Plan& p,const DpLink& l,bool primary=false){
     p.Add(Op::Delay,0,0,1000,0,"1 ms");
     // pad calibration (0x42e4): fixed macro-2 registers, successive approximation on [11:8]
     // DCB[0] uses 0x426e, the separate macro-1 link-B comparator.
-    // 0x52 CR8A[1] is VGA scratch bookkeeping. Leave VGA ports alone.
+    // The trial leaves the indexed VGA operation (0x52 CR8A[1]) alone.
     const uint32_t pad=primary?0x612488:0x612508;
     if(primary)p.Add(Op::Mask,pad,0x20,0x20,0,"pad cal: macro 1 link B");
     else p.Add(Op::Mask,0x612588,0x20,0,0,"pad cal: 0x612588 &= ~0x20");

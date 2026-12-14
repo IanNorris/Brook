@@ -114,6 +114,8 @@ static void TestDual(Vbios bios) {
     }
     r.driver.Quiesce();
     assert(!r.driver.AnyLive() && !hw.openStage && !r.io.dpIdle);
+    assert(hw.R(0x690a40)==kHandleIsoPitch && hw.R(0x690a60)==kColdStart/256);
+    assert(hw.R(kRegInstTarget)==9 && hw.R(kRegInstAddr)==w.base.instVram>>16);
 }
 
 static void TestRefusal(Vbios bios) {

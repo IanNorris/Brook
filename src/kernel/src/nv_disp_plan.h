@@ -651,6 +651,9 @@ inline void AddKickAndWait(Plan& p,const Config& c,uint32_t putBytes,uint32_t ha
 // (review 23 Nov, flip_4_1000). When the restore did not land, instmem stays valid and
 // a log line says so; the VRAM image at instVram is never overwritten by Brook.
 inline void AddInstmemOff(Plan& p,const Config& c,const char* w1,const char* w2){
+    // There is no firmware context to restore on a cold boot. The
+    // fallback scanout still references our ISO object until reset.
+    if(!c.gopHandle)return;
     const uint32_t arm=RegArm(ChidWndw(c.window),c57e::SET_CONTEXT_DMA_ISO0);
     // Second condition: the core is not connected (a live head-1 run shares this instmem).
     const uint64_t core=(uint64_t(kCtlConnect)<<32)|RegChnCtl(kChidCore);
@@ -731,13 +734,13 @@ inline Err BuildPlan(const Config& c,InstImage& img,Pushes& pushes,Plan& p,uint3
         p.Add(Op::Expect,RegAssy(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,0,0,"cold window ASSY unbound");
         p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,0,0,"cold window ARM unbound");
     }else{
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_SIZE),~0u,g.winSize,0,"window size");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_STORAGE),~0u,g.winStorage,0,"window storage (pitch)");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_PARAMS),~0u,g.winParams,0,"window format");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_PLANAR_STORAGE0),~0u,g.winPlanar,0,"window pitch");
-    p.Add(Op::Expect,RegAssy(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ISO handle");
-    p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ARM ISO handle");
-    p.Add(Op::Expect,RegArm(ch,c57e::SET_OFFSET0),~0u,g.winOffset,0,"window ARM offset");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_SIZE),~0u,g.winSize,0,"window size");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_STORAGE),~0u,g.winStorage,0,"window storage (pitch)");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_PARAMS),~0u,g.winParams,0,"window format");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_PLANAR_STORAGE0),~0u,g.winPlanar,0,"window pitch");
+        p.Add(Op::Expect,RegAssy(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ISO handle");
+        p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"window ARM ISO handle");
+        p.Add(Op::Expect,RegArm(ch,c57e::SET_OFFSET0),~0u,g.winOffset,0,"window ARM offset");
     }
     p.MarkRewritten(pushes.wndw.words,pushes.end[0]/4);
     p.Add(Op::AssyArmDiff,ch,0x200,0x800,0,"window ASSY 0x200-0x7fc == ARM, or rewritten by submission 1");
@@ -783,7 +786,7 @@ inline Err BuildPlan(const Config& c,InstImage& img,Pushes& pushes,Plan& p,uint3
         p.Add(Op::Dump,RegAssy(ch,0x200),0,0x180,0,"window ASSY 0x200-0x7fc after connect");
         p.Add(Op::Dump,RegArm(ch,0x200),0,0x180,0,"window ARM 0x200-0x7fc after connect");}
     p.Add(Op::AssyArmDiff,ch,0x200,0x800,0,"after connect: ASSY == ARM, or rewritten by submission 1");
-    p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,g.winIso,0,"ARM unchanged by connect");
+    p.Add(Op::Expect,RegArm(ch,c57e::SET_CONTEXT_DMA_ISO0),~0u,c.coldWindow?0:g.winIso,0,"ARM unchanged by connect");
     AddExceptionCheck(p,w);
     p.Begin(Phase::FirstFlip);
     AddPushReadback(p,c,pushes.wndw,0,pushes.end[0]);

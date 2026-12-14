@@ -2613,7 +2613,6 @@ void DpWatchStatus()
 }
 
 #if defined(BROOK_NV_DP_COLD_START) && defined(BROOK_NV_GSP)
-namespace {
 // A headless boot has neither a trained stream nor a scanout surface.
 // Keep the original RAM desktop until the first real flip. No warm-relink
 // code runs on the unprogrammed primary.
@@ -2813,7 +2812,6 @@ void ColdStartThread(void*)
     CompositorWake();
     StartDpWatch(); // ordinary delayed head-1 admission and standby/relink
 }
-} // namespace
 #endif
 
 void DesktopStartThread(void*){
