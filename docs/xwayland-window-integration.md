@@ -6,6 +6,35 @@ Store and Library render in a native window, and Friends opens and moves as a
 separate window. Longer Steam acceptance, broader transient policy and
 shaped-window rendering remain open.
 
+## Software GL video cropped after maximize: MIT-SHM (14 Dec 2026, `claude/vlc-maximize-14dec`)
+
+**Symptom (RTX).** Flatpak VLC on Xwayland with the runtime's llvmpipe:
+after maximize only the window's original height of video was drawn (a
+full-width strip); Qt's own drawing (album art) was fine.
+
+**Cause.** `shmget` was ENOSYS, so Mesa's `x11_xcb_display_supports_xshm`
+failed and EGL/X11 swrast used plain `xcb_put_image`
+(`platform_x11.c` `swrastPutImage2`). That path clamps every put to
+`dri2_surf->base.Height`, the height captured at `eglCreateWindowSurface`
+and refreshed only by `eglQuerySurface`, which VLC's `egl_x11` output never
+calls. The MIT-SHM path (`swrastPutImageShm`) has no clamp, which is why Linux
+never shows it. GLX drisw has no clamp either. Brook's compositor, XWM and
+Xwayland were not involved: in QEMU a core-`XPutImage` child window filled
+all 2028 maximized rows (`scripts/workloads/x11_child_resize_probe.c`).
+
+**Proof without Brook.** `scripts/workloads/x11_egl_child_resize.c` on a
+headless Xvfb with `LIBGL_ALWAYS_SOFTWARE=1`, Mesa 26.0.6: with MIT-SHM 960 of
+960 rows green after a 360 -> 960 resize; with `-extension MIT-SHM` 360 of
+960.
+
+**Fix.** The kernel implements System V shared memory
+(`src/kernel/src/sysv_shm.cpp`): memfd-backed segments, per-attach mapping
+backings counting `shm_nattch`, Linux IPC_RMID semantics (still attachable by
+id until the last detach, which MIT-SHM needs), IPC_STAT/SET/INFO, SHM_STAT,
+SHM_INFO and per-IPC-namespace tables. A Flatpak needs `--share=ipc` (VLC
+has it) for the X server to attach its segments. Guest semantics test:
+`src/tests/test_sysv_shm_guest` (passes on Linux).
+
 ## GPU presentation of X11 windows (18 Nov 2026, `work/xwl-dmabuf`)
 
 **Cause of `src cpu` for every X11 window (Dell gen 423, Torchlight II ~10
