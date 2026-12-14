@@ -8,6 +8,9 @@
 #include "nv_bar1_pool.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
+#include "nv_glass_slot_evidence.h"
+#include <cstring>
+#include <cstdio>
 #include "nv_glass_policy_transaction.h"
 #include "nv_direct_admission.h"
 #include "nv_ce_present_api.h"
@@ -1677,7 +1680,37 @@ static void TestKernelPairingLeaseAdoption() {
     g.d->Quiesce();
 }
 
+static void TestGlassSlotEvidence()
+{
+    // Maximum widths on the two-head backend. Slot IDs are -1 or 0..7
+    // (including clients), raster fields are 16 bits, counters can wrap.
+    const brook::NvGlassSlotEvidence e{UINT64_MAX,4,UINT32_MAX,UINT32_MAX,
+        UINT32_MAX,UINT32_MAX,-1,-1,-1,-1,-1,true,true,
+        UINT32_MAX,65535,65535,65535,UINT32_MAX,UINT32_MAX,65535,UINT32_MAX};
+    char rows[3][384]{};
+    unsigned n=0;
+    e.Emit([&](const char* format,auto... args){
+        assert(n<3);
+        const int bytes=snprintf(rows[n],sizeof(rows[n]),format,args...);
+        assert(bytes>0 && bytes<int(sizeof(rows[n])));
+        ++n;
+    },1,UINT32_MAX,UINT64_MAX);
+    assert(n==3 && strlen(rows[0])>=256);
+    assert(rows[1][0]=='\n'); // the legacy staging buffer can lose its final newline
+    for(unsigned i=1;i<=2;++i){
+        const char* line=rows[i]+(i==1);
+        const size_t count=strlen(line);
+        assert(count && count-1<=160 && line[count-1]=='\n');
+        assert(strstr(line," h=1 g=4294967295 e=18446744073709551615 t=18446744073709551615 "));
+    }
+    assert(strstr(rows[1],"ND_SLOT ") && strstr(rows[1]," n=4 f=-1 a=-1 r=-1 q=-1 x=-1 "));
+    assert(strstr(rows[1]," l=4294967295,4294967295,4294967295,4294967295 m=1 s=1\n"));
+    assert(strstr(rows[2],"ND_PHASE ") && strstr(rows[2]," k=4294967295 a=65535 v=65535 b=65535 "));
+    assert(strstr(rows[2]," u=4294967295 c=4294967295 l=65535 d=4294967295\n"));
+}
+
 int main(){
+    TestGlassSlotEvidence();
     TestKvmReadmission();
     TestPairingRetirement();
     TestKernelPairingLeaseAdoption();
