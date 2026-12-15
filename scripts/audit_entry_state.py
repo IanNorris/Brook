@@ -307,6 +307,8 @@ def check_closure(root, body_of):
             if m not in CLOSURE_SCALAR:
                 raise Invalid(f"TLB closure unclassified instruction in {name} at {at:#x}: {m} {x.op_str}")
             if m == "ret":
+                if x.op_str:  # RET imm16 would pop extra bytes and shift the interrupted caller's stack
+                    raise Invalid(f"TLB closure return with stack adjustment in {name} at {at:#x}")
                 has_return = True
                 continue
             work.append(x.address + x.size)
@@ -380,6 +382,8 @@ CLOSURE_CONTROLS = (
     ("fpu-in-callee", {0x1000: b"\xe8\xfb\x0f\x00\x00\xc3", 0x2000: CLOSURE_FNINIT + b"\xc3"}, False),
     ("call-to-mid-function", {0x1000: b"\xe8\xfc\x0f\x00\x00\xc3", 0x2000: b"\x90\x90\xc3"}, False),
     ("indirect-call", {0x1000: b"\xff\xd0\xc3"}, False),
+    ("ret-with-stack-adjustment-root", {0x1000: b"\xc2\x08\x00"}, False),
+    ("ret-with-stack-adjustment-callee", {0x1000: b"\xe8\xfb\x0f\x00\x00\xc3", 0x2000: b"\xc2\x08\x00"}, False),
     ("scalar-callee-accepted", {0x1000: b"\xe8\xfb\x0f\x00\x00\xc3", 0x2000: b"\x90\xc3"}, True),
 )
 
