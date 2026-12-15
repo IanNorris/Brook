@@ -9,6 +9,17 @@ license = "MIT"
 [workspace.lints.rust]
 # Constants are TitleCase by house rule (CODE-RULES section 8).
 non_upper_case_globals = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+large_stack_arrays = "deny"
+todo = "deny"
+dbg_macro = "deny"
 
 # Kernel profiles. Panic is abort everywhere: the kernel has no unwinder.
 [profile.kernel-dev]
