@@ -4,25 +4,29 @@
 Rules and the reasons for them: docs/brook/rust-objects-audit.md. In short:
 
 On libbrook_kernel.a
-  * our crates' objects (brook_*): no x87/SSE/AVX/MMX instructions and no
-    references to soft-float intrinsics; no .init_array/.ctors/.tdata/.tbss/
-    .got/.eh_frame; global symbols are brook_rust_* (brook_rust_test_* only
-    with --test-hooks), Rust-mangled, LLVM-private anon.* or the panic
-    handler; every function's frame fits RustFrameBudgetBytes;
+  * our crates' objects (brook_*): every instruction on the scalar allowlist
+    (no x87/MMX/SSE/AVX or FPU state handling) and no soft-float calls; no
+    .init_array/.ctors/.tdata/.tbss/.got/.eh_frame; global symbols are
+    brook_rust_* (brook_rust_test_* only with --test-hooks), Rust-mangled,
+    LLVM-private anon.* or the panic handler; imports limited to
+    brook_runtime_*, kmalloc/kfree/krealloc, the mem* routines, Rust symbols
+    and listed intrinsics; every function's frame fits RustFrameBudgetBytes
+    and the panic handler's PanicHandlerFrameBudgetBytes;
   * every object: relocations in allocated sections come from the allowlist
     for a -mcmodel=kernel static link; no .init_array/.ctors/.tdata/.tbss/.got.
     Prebuilt core and compiler_builtins may carry .eh_frame; the kernel
     check below keeps it out of BROOK.elf.
 
 On BROOK.elf (with the -Map file, which names each symbol's input object)
-  * Rust-origin functions: no FP/vector instructions, frames within budget
-    (the panic handler's frame is reported);
+  * Rust-origin functions: the same instruction and frame rules (the panic
+    handler's frame is reported);
   * no Rust input in .init_array/.ctors/.tdata/.tbss/.eh_frame;
   * globals provided by the Rust archive: brook_rust_*, Rust-mangled, anon.*,
     or the reviewed compiler_builtins list rust/policy/compiler-builtins-symbols.txt;
-  * memcpy, memset, memmove, memcmp, bcmp, strlen: provided by runtime.cpp
-    (reported; memcmp, bcmp and strlen may also be absent);
-  * no direct call path from the NMI and #DF handlers reaches Rust code;
+  * memcpy, memset, memmove, memcmp, bcmp, strlen: provided by the object
+    named exactly runtime.cpp.obj (memcmp, bcmp and strlen may be absent);
+  * no direct call path from the NMI and #DF handlers reaches Rust code
+    (functions keyed by address range; indirect calls are not followed);
   * reports Rust text and data size.
 
 Exit codes: 0 pass, 1 violations, 2 usage or unreadable input.
@@ -39,7 +43,6 @@ import time
 from pathlib import Path
 
 import capstone
-from capstone import x86_const
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
@@ -53,8 +56,6 @@ RustFrameBudgetBytes = 4096
 # docs/brook/unsafe-policy.md section 11: the panic handler's frame stays within 1 KiB.
 PanicHandlerFrameBudgetBytes = 1024
 
-# Function prologues are short; frame setup never comes later than this.
-PrologueInstructionLimit = 32
 RegisterBytes = 8
 
 # Relocation types a static -mcmodel=kernel link handles (x86-64 psABI numbers).
@@ -73,10 +74,14 @@ ForbiddenSectionPrefixes = (".init_array", ".ctors", ".tdata", ".tbss", ".got")
 UnwindSections = (".eh_frame", ".eh_frame_hdr")
 MemoryRoutines = ("memcpy", "memset", "memmove", "memcmp", "bcmp", "strlen")
 RequiredMemoryRoutines = ("memcpy", "memset", "memmove")
+# Exact object basename: a suffix match would also accept flight_recorder_runtime.cpp.obj.
 MemoryRoutineProvider = "runtime.cpp.obj"
 # IST entry points (idt.cpp: SetIdtEntry(2, ..., IST_NMI), SetIdtEntry(8, ..., IST_DOUBLE_FAULT)).
 IstHandlerEntries = ("ExceptionHandler2", "ExceptionHandler8")
-PanicHandlerSymbol = "rust_begin_unwind"
+# rustc emits the #[panic_handler] as rust_begin_unwind, v0-mangled into the
+# private ___rustc crate: _RNvCs<hash>_7___rustc17rust_begin_unwind.
+PanicHandlerPattern = re.compile(r"^(rust_begin_unwind|_RNvCs[0-9A-Za-z_]+_7___rustc17rust_begin_unwind)$")
+ProbestackSymbol = "__rust_probestack"
 # docs/brook/unsafe-policy.md section 2: what Brook Rust may import from C++.
 KernelImportPattern = re.compile(r"^(brook_runtime_[a-z0-9_]+|kmalloc|kfree|krealloc)$")
 
@@ -90,14 +95,22 @@ SoftFloatPattern = re.compile(
     r"|^__(float|fix|extend|trunc)[a-z]*[sdtx]f[a-z0-9]*$"
     r"|^(f?mod|fmod|sqrt|floor|ceil|trunc|round|exp|log|pow|sin|cos|tan)f?$"
 )
-FloatingPointGroups = {
-    x86_const.X86_GRP_FPU, x86_const.X86_GRP_MMX, x86_const.X86_GRP_3DNOW,
-    x86_const.X86_GRP_SSE1, x86_const.X86_GRP_SSE2, x86_const.X86_GRP_SSE3,
-    x86_const.X86_GRP_SSSE3, x86_const.X86_GRP_SSE41, x86_const.X86_GRP_SSE42,
-    x86_const.X86_GRP_SSE4A, x86_const.X86_GRP_AVX, x86_const.X86_GRP_AVX2,
-    x86_const.X86_GRP_AVX512, x86_const.X86_GRP_FMA, x86_const.X86_GRP_F16C,
-}
-VectorRegisterPattern = re.compile(r"\b([xyz]mm\d+|mm\d|st\(\d\)|st)\b")
+VectorRegisterPattern = re.compile(r"\b([xyz]mm\d+|k[0-7]|mm\d|st\(\d\)|st)\b")
+# General-purpose-register instructions kernel Rust may contain. Anything else
+# (x87, MMX, SSE, AVX, FXSAVE/XRSTOR state handling, unclassified) fails. A new
+# entry needs a reviewer: it must not touch FPU/vector state.
+ScalarMnemonics = frozenset("""
+    mov movabs movzx movsx movsxd movbe lea push pop xchg xadd cmpxchg cmpxchg8b cmpxchg16b
+    add sub adc sbb and or xor not neg inc dec cmp test imul mul idiv div
+    shl shr sar sal rol ror rcl rcr shld shrd bt bts btr btc bsf bsr bswap tzcnt lzcnt popcnt
+    cbw cwd cwde cdq cdqe cqo clc stc cmc cld std lahf sahf
+    jmp call ret leave nop int3 ud2 ud1 pause lfence mfence hlt cli sti endbr64
+    movsb movsw movsd movsq stosb stosw stosd stosq lodsb lodsq scasb cmpsb
+    cpuid rdtsc rdtscp rdmsr wrmsr in out invlpg swapgs
+""".split())
+# Condition-code families: jcc, setcc and cmovcc.
+ScalarMnemonicFamilies = re.compile(r"^(j[a-z]{1,4}|set[a-z]{1,3}|cmov[a-z]{1,3})$")
+InstructionPrefixes = frozenset({"rep", "repe", "repne", "repz", "repnz", "lock", "notrack", "bnd"})
 
 
 @dataclasses.dataclass
@@ -153,8 +166,20 @@ def undefined_references(elf: ELFFile) -> list[str]:
     return [s.name for s in table.iter_symbols() if s["st_shndx"] == "SHN_UNDEF" and s.name]
 
 
+def relocation_targets(elf: ELFFile) -> dict[int, dict[int, str]]:
+    """Section index -> {offset: symbol name} for every relocation in the object."""
+    symbols = elf.get_section_by_name(".symtab")
+    targets: dict[int, dict[int, str]] = {}
+    for section in elf.iter_sections():
+        if isinstance(section, RelocationSection):
+            names = targets.setdefault(section["sh_info"], {})
+            for relocation in section.iter_relocations():
+                names[relocation["r_offset"]] = symbols.get_symbol(relocation["r_info_sym"]).name
+    return targets
+
+
 def object_functions(elf: ELFFile):
-    """(name, bytes) of every function symbol defined in a relocatable object."""
+    """(name, bytes, start, section index) of every function defined in a relocatable object."""
     table = elf.get_section_by_name(".symtab")
     if not isinstance(table, SymbolTableSection):
         return
@@ -163,7 +188,7 @@ def object_functions(elf: ELFFile):
             continue
         section = elf.get_section(symbol["st_shndx"])
         start = symbol["st_value"]
-        yield symbol.name, section.data()[start:start + symbol["st_size"]], start
+        yield symbol.name, section.data()[start:start + symbol["st_size"]], start, symbol["st_shndx"]
 
 
 # ---------------------------------------------------------------------------
@@ -177,38 +202,89 @@ def make_disassembler(detail: bool) -> capstone.Cs:
     return disassembler
 
 
-def floating_point_instruction(disassembler: capstone.Cs, code: bytes, address: int) -> str | None:
+def instruction_text(instruction) -> str:
+    return f"{instruction.mnemonic} {instruction.op_str}".strip()
+
+
+def unscalar_instruction(disassembler: capstone.Cs, code: bytes, address: int) -> str | None:
+    """First instruction that is not on the scalar allowlist, or None.
+
+    An allowlist rather than a list of FP/vector groups: capstone leaves some
+    state instructions (fnstsw ax, fxrstor, xrstor) outside its FPU/SSE groups,
+    and an unclassified instruction must fail rather than pass. Every byte of
+    the function must decode.
+    """
+    decoded = 0
     for instruction in disassembler.disasm(code, address):
-        if instruction.id == 0:  # skipped data
-            continue
-        if FloatingPointGroups.intersection(instruction.groups) or VectorRegisterPattern.search(instruction.op_str):
-            return f"{instruction.mnemonic} {instruction.op_str}".strip()
+        if instruction.id == 0:
+            return f"undecodable bytes at {instruction.address:#x}"
+        decoded += instruction.size
+        mnemonic = instruction.mnemonic
+        while True:
+            prefix, _, rest = mnemonic.partition(" ")
+            if not rest or prefix not in InstructionPrefixes:
+                break
+            mnemonic = rest
+        if VectorRegisterPattern.search(instruction.op_str):
+            return instruction_text(instruction)
+        if mnemonic not in ScalarMnemonics and not ScalarMnemonicFamilies.match(mnemonic):
+            return instruction_text(instruction)
+    if decoded != len(code):
+        return f"undecodable bytes at {address + decoded:#x}"
     return None
 
 
-def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int) -> int:
-    """Stack the prologue reserves: pushes plus the largest rsp/probe adjustment."""
-    pushed, reserved, pending_probe = 0, 0, 0
-    for count, instruction in enumerate(disassembler.disasm(code, address)):
-        if count >= PrologueInstructionLimit or instruction.mnemonic in ("ret", "call") and pending_probe == 0:
-            break
+ImmediatePattern = r"(0x[0-9a-f]+|\d+)"
+
+
+def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probestack_call) -> int | None:
+    """Deepest stack the function reserves below its return address.
+
+    Walks the whole function in address order and keeps a running depth:
+    push/pop, sub/add rsp with an immediate, rustc's inline probe loop
+    (mov r11, rsp; sub r11, N; loop of sub rsp, 0x1000 until rsp == r11), and
+    the __rust_probestack call (mov eax, N; call __rust_probestack; sub rsp, rax).
+    is_probestack_call(instruction) says whether a call goes to __rust_probestack,
+    so mov eax, N before any other call counts nothing. Returns None for a stack
+    adjustment the walk cannot size (a dynamic allocation).
+    """
+    depth = deepest = 0
+    probe_loop_base: int | None = None  # r11 holds rsp at loop start
+    in_probe_loop = False
+    pending_eax = probed = None
+    for instruction in disassembler.disasm(code, address):
+        mnemonic = instruction.mnemonic
         operands = instruction.op_str.replace(" ", "")
-        if instruction.mnemonic == "push":
-            pushed += RegisterBytes
-        elif instruction.mnemonic == "sub":
-            # rsp directly, or r11 for rustc's inline stack-probe loop.
-            match = re.fullmatch(r"(rsp|r11),(0x[0-9a-f]+|\d+)", operands)
-            if match:
-                reserved = max(reserved, int(match.group(2), 0))
-        elif instruction.mnemonic == "mov":
-            # __rust_probestack convention: mov eax, size; call __rust_probestack.
-            match = re.fullmatch(r"(eax|rax),(0x[0-9a-f]+|\d+)", operands)
-            if match:
-                pending_probe = int(match.group(2), 0)
-        elif instruction.mnemonic == "call" and pending_probe:
-            reserved = max(reserved, pending_probe)
-            pending_probe = 0
-    return pushed + reserved
+        if mnemonic == "push":
+            depth += RegisterBytes
+        elif mnemonic == "pop":
+            depth -= RegisterBytes
+        elif mnemonic == "mov" and operands == "r11,rsp":
+            probe_loop_base = depth
+        elif mnemonic == "sub" and probe_loop_base is not None and (match := re.fullmatch(rf"r11,{ImmediatePattern}", operands)):
+            depth = probe_loop_base + int(match.group(1), 0)
+            probe_loop_base, in_probe_loop = None, True
+        elif mnemonic == "sub" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
+            if not in_probe_loop:
+                depth += int(match.group(1), 0)
+        elif mnemonic == "add" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
+            depth -= int(match.group(1), 0)
+        elif mnemonic == "sub" and operands.startswith("rsp,"):
+            if operands == "rsp,rax" and probed is not None:
+                depth += probed
+                probed = None
+            else:
+                return None
+        elif mnemonic == "mov" and (match := re.fullmatch(rf"(eax|rax),{ImmediatePattern}", operands)):
+            pending_eax = int(match.group(2), 0)
+        elif mnemonic == "call":
+            probed = pending_eax if pending_eax is not None and is_probestack_call(instruction) else None
+            pending_eax = None
+        elif in_probe_loop and mnemonic.startswith("j") and (match := re.fullmatch(r"0x([0-9a-f]+)", operands)):
+            if int(match.group(1), 16) < instruction.address:
+                in_probe_loop = False  # back edge: the loop is done
+        deepest = max(deepest, depth)
+    return deepest
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +292,6 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int) -> int:
 # ---------------------------------------------------------------------------
 
 def audit_archive(audit: Audit, archive: Path, intrinsics: frozenset[str]) -> None:
-    detail = make_disassembler(True)
     plain = make_disassembler(False)
     for member, body in archive_members(archive):
         try:
@@ -251,20 +326,36 @@ def audit_archive(audit: Audit, archive: Path, intrinsics: frozenset[str]) -> No
                 audit.fail(f"{where}: references soft-float routine {reference} (floating point in kernel Rust)")
             elif not (KernelImportPattern.match(reference) or reference in MemoryRoutines
                       or RustMangledPattern.match(reference) or LlvmPrivatePattern.match(reference)
-                      or reference in intrinsics or reference == PanicHandlerSymbol):
+                      or reference in intrinsics or PanicHandlerPattern.match(reference)):
                 audit.fail(f"{where}: imports {reference}; Brook Rust may import only brook_runtime_*, "
                            "kmalloc/kfree/krealloc, the mem* routines and listed intrinsics")
-        for name, code, start in object_functions(elf):
-            instruction = floating_point_instruction(detail, code, start)
-            if instruction:
-                audit.fail(f"{where}: {name} uses floating-point/vector instruction '{instruction}'")
-            frame = frame_bytes(plain, code, start)
-            if frame > RustFrameBudgetBytes:
-                audit.fail(f"{where}: {name} reserves {frame} bytes of stack (budget {RustFrameBudgetBytes})")
-            if name == PanicHandlerSymbol:
-                audit.notes.append(f"panic handler {name}: frame {frame} bytes (archive)")
-                if frame > PanicHandlerFrameBudgetBytes:
-                    audit.fail(f"{where}: panic handler frame {frame} bytes exceeds {PanicHandlerFrameBudgetBytes}")
+        relocations = relocation_targets(elf)
+        for name, code, start, section_index in object_functions(elf):
+            called = relocations.get(section_index, {})
+
+            def is_probestack_call(instruction, called=called) -> bool:
+                # The call's rel32 field (one byte after the E8 opcode) is relocated to the callee.
+                return called.get(instruction.address + 1) == ProbestackSymbol
+
+            check_rust_function(audit, where, name, code, start, is_probestack_call, plain)
+
+
+def check_rust_function(audit: Audit, where: str, name: str, code: bytes, start: int,
+                        is_probestack_call, disassembler: capstone.Cs) -> None:
+    """Instruction allowlist and stack frame budget for one Rust function."""
+    instruction = unscalar_instruction(disassembler, code, start)
+    if instruction:
+        audit.fail(f"{where}: {name} uses a non-scalar or unclassified instruction '{instruction}'")
+    frame = frame_bytes(disassembler, code, start, is_probestack_call)
+    if frame is None:
+        audit.fail(f"{where}: {name} adjusts the stack by an amount the audit cannot size")
+        return
+    if frame > RustFrameBudgetBytes:
+        audit.fail(f"{where}: {name} reserves {frame} bytes of stack (budget {RustFrameBudgetBytes})")
+    if PanicHandlerPattern.match(name):
+        audit.notes.append(f"panic handler {name}: frame {frame} bytes ({where})")
+        if frame > PanicHandlerFrameBudgetBytes:
+            audit.fail(f"{where}: panic handler {name} frame {frame} bytes exceeds {PanicHandlerFrameBudgetBytes}")
 
 
 def check_rust_global(audit: Audit, where: str, name: str, allow_intrinsics: bool,
@@ -275,7 +366,7 @@ def check_rust_global(audit: Audit, where: str, name: str, allow_intrinsics: boo
         return
     if ExportPattern.match(name) or RustMangledPattern.match(name) or LlvmPrivatePattern.match(name):
         return
-    if name == PanicHandlerSymbol:
+    if PanicHandlerPattern.match(name):
         return
     if allow_intrinsics and name in intrinsics:
         return
@@ -341,6 +432,41 @@ def read_intrinsics(path: Path) -> frozenset[str]:
     return frozenset(name for name in names if name)
 
 
+@dataclasses.dataclass(frozen=True, order=True)
+class Function:
+    """A function in BROOK.elf, identified by its address range, never its name:
+    static functions from different translation units share names."""
+    start: int
+    size: int
+    name: str = dataclasses.field(compare=False)
+
+
+class FunctionIndex:
+    def __init__(self, functions: list[Function]):
+        unique: dict[tuple[int, int], Function] = {}
+        for function in functions:
+            unique.setdefault((function.start, function.size), function)  # aliases share a range
+        self.functions = sorted(unique.values())
+        self.starts = [function.start for function in self.functions]
+
+    def containing(self, address: int) -> Function | None:
+        """The function whose range holds address (the narrowest, if ranges nest)."""
+        import bisect
+        best = None
+        index = bisect.bisect_right(self.starts, address) - 1
+        while index >= 0 and self.starts[index] > address - MaximumFunctionSearchBytes:
+            function = self.functions[index]
+            if function.start <= address < function.start + function.size and (best is None or function.size < best.size):
+                best = function
+            index -= 1
+        return best
+
+
+# How far back containing() looks for a function start; no kernel function is
+# larger than this (the largest today is about 40 KiB).
+MaximumFunctionSearchBytes = 1 << 20
+
+
 def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, intrinsics: frozenset[str]) -> None:
     sections = parse_map(link_map)
     index = AddressIndex(sections)
@@ -349,72 +475,76 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
         if section.output.startswith(ForbiddenSectionPrefixes) or section.output in UnwindSections:
             audit.fail(f"BROOK.elf: Rust input {section.name} from {section.origin} placed in {section.output}")
 
+    def rust_address(address: int) -> bool:
+        origin = index.find(address)
+        return bool(origin and is_rust_origin(origin, archive_name))
+
     with kernel.open("rb") as stream:
         elf = ELFFile(stream)
         table = elf.get_section_by_name(".symtab")
         text = elf.get_section_by_name(".text")
         text_base, text_data = text["sh_addr"], text.data()
-        functions = {}
-        by_address = {}
+        functions: list[Function] = []
+        global_functions: dict[str, Function] = {}
+        probestack_addresses: set[int] = set()
         for symbol in table.iter_symbols():
-            if symbol["st_info"]["type"] == "STT_FUNC" and symbol["st_size"]:
-                functions[symbol.name] = (symbol["st_value"], symbol["st_size"])
-                by_address.setdefault(symbol["st_value"], symbol.name)
-            if symbol["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK") and symbol["st_shndx"] != "SHN_UNDEF":
-                origin = index.find(symbol["st_value"])
-                if origin and is_rust_origin(origin, archive_name):
-                    check_rust_global(audit, "BROOK.elf", symbol.name, True, intrinsics)
+            defined = symbol["st_shndx"] != "SHN_UNDEF"
+            if symbol["st_info"]["type"] == "STT_FUNC" and symbol["st_size"] and defined:
+                function = Function(symbol["st_value"], symbol["st_size"], symbol.name)
+                functions.append(function)
+                if symbol["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK"):
+                    global_functions[symbol.name] = function
+            if symbol.name == ProbestackSymbol and defined:
+                probestack_addresses.add(symbol["st_value"])
+            if symbol["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK") and defined and rust_address(symbol["st_value"]):
+                check_rust_global(audit, "BROOK.elf", symbol.name, True, intrinsics)
+        function_index = FunctionIndex(functions)
 
-        def code_of(address: int, size: int) -> bytes:
-            return text_data[address - text_base:address - text_base + size]
+        def code_of(function: Function) -> bytes:
+            offset = function.start - text_base
+            return text_data[offset:offset + function.size]
 
-        # Providers of the mem* routines.
+        # Providers of the mem* routines: exactly the object runtime.cpp.obj.
         for routine in MemoryRoutines:
-            if routine not in functions:
+            function = global_functions.get(routine)
+            if function is None:
                 if routine in RequiredMemoryRoutines:
                     audit.fail(f"BROOK.elf: {routine} is not defined")
                 audit.notes.append(f"provider {routine}: absent (no caller)")
                 continue
-            origin = index.find(functions[routine][0])
+            origin = index.find(function.start)
             provider = origin.origin if origin else "unknown"
             audit.notes.append(f"provider {routine}: {provider}")
-            if not provider.endswith(MemoryRoutineProvider):
+            if Path(provider).name != MemoryRoutineProvider:
                 audit.fail(f"BROOK.elf: {routine} comes from {provider}, must be {MemoryRoutineProvider}")
 
         # Rust-origin functions: instructions and frames.
-        detail, plain = make_disassembler(True), make_disassembler(False)
-        rust_functions = {}
-        for name, (address, size) in functions.items():
-            origin = index.find(address)
-            if origin and is_rust_origin(origin, archive_name):
-                rust_functions[name] = (address, size)
-        for name, (address, size) in sorted(rust_functions.items()):
-            code = code_of(address, size)
-            instruction = floating_point_instruction(detail, code, address)
-            if instruction:
-                audit.fail(f"BROOK.elf: Rust function {name} uses floating-point/vector instruction '{instruction}'")
-            frame = frame_bytes(plain, code, address)
-            if frame > RustFrameBudgetBytes:
-                audit.fail(f"BROOK.elf: Rust function {name} reserves {frame} bytes of stack (budget {RustFrameBudgetBytes})")
-            if name == PanicHandlerSymbol:
-                audit.notes.append(f"panic handler {name}: frame {frame} bytes (BROOK.elf)")
-                if frame > PanicHandlerFrameBudgetBytes:
-                    audit.fail(f"BROOK.elf: panic handler frame {frame} bytes exceeds {PanicHandlerFrameBudgetBytes}")
+        disassembler = make_disassembler(False)
+
+        def is_probestack_call(instruction) -> bool:
+            match = CallTargetPattern.match(instruction.op_str)
+            return bool(match) and int(match.group(1), 16) in probestack_addresses
+
+        rust_functions = [function for function in function_index.functions if rust_address(function.start)]
+        for function in rust_functions:
+            check_rust_function(audit, "BROOK.elf", function.name, code_of(function), function.start,
+                                is_probestack_call, disassembler)
 
         # No direct call path from the NMI/#DF handlers into Rust.
-        rust_addresses = {address for address, _ in rust_functions.values()}
         for root in IstHandlerEntries:
             # idt.cpp defines them static, so the symbol is _ZL<len><name>P14InterruptFrame...
             pattern = re.compile(rf"^(?:_ZL\d+)?{root}(?:P.*)?$")
-            symbol = next((name for name in functions if pattern.match(name)), None)
-            if symbol is None:
+            roots = [function for function in function_index.functions if pattern.match(function.name)]
+            if not roots:
                 audit.fail(f"BROOK.elf: IST handler entry {root} not found")
                 continue
-            path, visited = reaches(plain, functions, by_address, code_of, symbol, rust_addresses)
-            audit.notes.append(f"{root}: {visited} functions reachable by direct calls, none in Rust" if not path
-                               else f"{root}: reaches Rust")
+            path, visited, unresolved = reaches(disassembler, function_index, code_of, roots, rust_address)
             if path:
+                audit.notes.append(f"{root}: reaches Rust")
                 audit.fail(f"BROOK.elf: {root} reaches Rust code: {' -> '.join(path)}")
+            else:
+                audit.notes.append(f"{root}: {visited} functions reachable by direct calls, none in Rust"
+                                   + (f" ({unresolved} direct targets outside any sized function)" if unresolved else ""))
 
     text_bytes = sum(s.size for s in rust_sections if s.output.startswith(".text"))
     data_bytes = sum(s.size for s in rust_sections if not s.output.startswith(".text"))
@@ -425,36 +555,48 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
 CallTargetPattern = re.compile(r"^0x([0-9a-f]+)$")
 
 
-def reaches(disassembler, functions, by_address, code_of, root, targets) -> tuple[list[str] | None, int]:
-    """Breadth-first search over direct call/jmp edges; returns a path into targets."""
-    start = functions[root][0]
-    parents = {start: None}
-    queue = [start]
-    ranges = {address: size for address, size in functions.values()}
+def reaches(disassembler, function_index: FunctionIndex, code_of, roots: list[Function],
+            rust_address) -> tuple[list[str] | None, int, int]:
+    """Breadth-first search over direct call/jmp edges between address ranges.
+
+    Returns (path into Rust or None, functions visited, direct targets that lie
+    in no sized function). A target counts as Rust when the link map places its
+    address in a Rust input section, so a jump into the middle of a Rust
+    function is caught too. Indirect calls are not followed (documented limit).
+    """
+    def label(function: Function) -> str:
+        return f"{function.name}@{function.start:#x}"
+
+    parents: dict[Function, Function | None] = {root: None for root in roots}
+    queue = list(roots)
+    unresolved = 0
     while queue:
-        address = queue.pop(0)
-        if address in targets:
-            chain, cursor = [], address
-            while cursor is not None:
-                chain.append(by_address.get(cursor, hex(cursor)))
-                cursor = parents[cursor]
-            return list(reversed(chain)), len(parents)
-        size = ranges.get(address)
-        if not size:
-            continue
-        for instruction in disassembler.disasm(code_of(address, size), address):
+        function = queue.pop(0)
+        for instruction in disassembler.disasm(code_of(function), function.start):
             if instruction.mnemonic != "call" and not instruction.mnemonic.startswith("j"):
                 continue
             match = CallTargetPattern.match(instruction.op_str)
             if not match:
-                continue  # indirect: not followed (see the audit doc)
+                continue
             target = int(match.group(1), 16)
-            if address <= target < address + size:
+            if function.start <= target < function.start + function.size:
                 continue  # branch inside the function
-            if target in ranges and target not in parents:
-                parents[target] = address
-                queue.append(target)
-    return None, len(parents)
+            if rust_address(target):
+                chain, cursor = [f"{target:#x} (Rust)"], function
+                target_function = function_index.containing(target)
+                if target_function:
+                    chain = [label(target_function)]
+                while cursor is not None:
+                    chain.append(label(cursor))
+                    cursor = parents[cursor]
+                return list(reversed(chain)), len(parents), unresolved
+            callee = function_index.containing(target)
+            if callee is None:
+                unresolved += 1
+            elif callee not in parents:
+                parents[callee] = function
+                queue.append(callee)
+    return None, len(parents), unresolved
 
 
 def main(argv: list[str]) -> int:

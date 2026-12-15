@@ -11,7 +11,7 @@ the audit tells Rust code apart from C++ in the final image. It takes about
 
 | Rule | Why |
 |------|-----|
-| No x87/SSE/AVX/MMX instructions, no soft-float calls in Brook crates | The kernel does not save FPU/vector state on kernel entry. A kernel FP instruction corrupts the user thread's registers. `x86_64-unknown-none` is soft-float, so an `f64` shows up as a call to `__adddf3` and the like, and the audit looks for those calls too. |
+| Every instruction of a Rust function on a scalar allowlist (`ScalarMnemonics`), every byte decoded; no soft-float calls in Brook crates | The kernel does not save FPU/vector state on kernel entry. A kernel FP instruction corrupts the user thread's registers. An allowlist instead of capstone's FPU/SSE groups, because some state instructions (`fnstsw ax`, `fxrstor`, `xrstor`) are in no group, and an unknown instruction must fail rather than pass. `x86_64-unknown-none` is soft-float, so an `f64` shows up as a call to `__adddf3` and the like, and the audit looks for those calls too. |
 | Relocations from an allowlist (64, PC32, PC64, PLT32, GOTPCREL\*, 32S) | The kernel is linked at -2 GiB with `-mcmodel=kernel`. A 32-bit zero-extended (`R_X86_64_32`) or TLS relocation cannot be resolved there. |
 | No `.init_array`/`.ctors`/`.tdata`/`.tbss`/`.got` | The kernel runs no constructors (also `check_kernel_init_array.py`) and has no thread-local storage. `.got` would mean code that is not a static link. |
 | No `.eh_frame` from Brook crates, no Rust `.eh_frame` in `BROOK.elf` | See the decision below. |
@@ -19,13 +19,14 @@ the audit tells Rust code apart from C++ in the final image. It takes about
 | `brook_rust_test_*` only with `--test-hooks` | Test entry points must not ship in a normal kernel. CMake passes the flag when any `BROOK_*_TEST_HOOKS` option is on. |
 | Imports: `brook_runtime_*`, `kmalloc`/`kfree`/`krealloc`, mem\* routines, listed intrinsics | The same unsafe-policy section 2 contract, enforced on the object. |
 | compiler_builtins globals in `BROOK.elf` from `rust/policy/compiler-builtins-symbols.txt` | Integer and stack-probe helpers only. A new entry needs a reviewer. |
-| Frame of every Rust function at most `RustFrameBudgetBytes` (4096); panic handler at most 1024 and reported | Kernel stacks are small (32 KiB boot and thread stacks, 4 KiB NMI IST). The frame is read from the prologue: pushes plus `sub rsp`, the inline probe loop's `sub r11`, or `mov eax, N; call __rust_probestack`. |
-| No direct call path from `ExceptionHandler2` (NMI, IST2) or `ExceptionHandler8` (#DF, IST1) to Rust | Those handlers run on tiny or last-chance stacks while kernel state may be broken. The search follows direct `call`/`jmp` only. An indirect call through a function pointer is not followed, so handlers must not reach Rust that way either (review rule). |
+| Frame of every Rust function at most `RustFrameBudgetBytes` (4096); panic handler at most 1024 and reported | Kernel stacks are small (32 KiB boot and thread stacks, 4 KiB NMI IST). The frame is the deepest running total over the function: pushes and every `sub rsp, imm` (so `sub rsp, 4096`, a probe, `sub rsp, 24` is 4120), the inline probe loop's `sub r11, N`, and `mov eax, N; call __rust_probestack; sub rsp, rax`. The last counts only when the call really goes to `__rust_probestack` (relocation in the archive, address in `BROOK.elf`). A stack adjustment it cannot size fails. The panic handler is the v0-mangled `_RNvCs…_7___rustc17rust_begin_unwind`. |
+| No direct call path from `ExceptionHandler2` (NMI, IST2) or `ExceptionHandler8` (#DF, IST1) to Rust | Those handlers run on tiny or last-chance stacks while kernel state may be broken. Functions are keyed by address range, never by name: the kernel has dozens of same-named static functions from different translation units. A direct target counts as Rust when the link map puts its address in a Rust input section. The search follows direct `call`/`jmp` only. An indirect call through a function pointer is not followed, so handlers must not reach Rust that way either (review rule, documented limit). |
 
 ## Decision: memory routine providers
 
 `memcpy`, `memset`, `memmove`, `memcmp`, `bcmp` and `strlen` in `BROOK.elf`
-must all come from `src/kernel/src/runtime.cpp`, or (for the last three) be
+must all come from `src/kernel/src/runtime.cpp` (the map's object basename must
+be exactly `runtime.cpp.obj`; `flight_recorder_runtime.cpp.obj` is not it), or (for the last three) be
 absent because nothing calls them. `runtime.cpp` now defines `extern "C"`
 `memcmp`, `bcmp` and `strlen` next to the existing three. It does not include
 `string.h`, whose `static inline` versions C++ keeps using.
@@ -63,15 +64,21 @@ code reads unwind tables. That change goes with an update to this section.
 crate once clean and once per Cargo feature, each adding one violation:
 
 - an `f64` computation;
-- an x87 instruction;
+- an x87 instruction, plus byte-level controls for `fnstsw ax`, `fnstsw` and
+  `fnstcw` to memory, `fxrstor`, `xrstor` (and their 64-bit forms), SSE and
+  undecodable bytes;
 - a thread-local `.tbss` section (`#[thread_local]` is nightly-only, so the
   section is written directly);
 - unwind tables (`-C force-unwind-tables=yes`);
 - an export not named `brook_rust_*`;
 - a `brook_rust_test_*` export without `--test-hooks`;
-- a 16 KiB stack frame;
+- a 16 KiB stack frame, a 2 KiB panic handler frame, and byte-level frame
+  controls (split allocations, the probe loop, `__rust_probestack` versus an
+  ordinary call after `mov eax, N`, an unsized adjustment);
 - an `R_X86_64_32` relocation.
 
-A stand-in kernel linked from small C files covers a wrong `memcpy` provider
-and an NMI handler that calls Rust. The test asserts the clean case passes and
+A stand-in kernel linked from small C files covers a wrong `memcpy` provider,
+a provider named `flight_recorder_runtime.cpp.obj`, an NMI handler that calls
+Rust, and an NMI path through one of two same-named static functions from
+different files, where only that one calls Rust. The test asserts the clean case passes and
 every control fails with its own message.

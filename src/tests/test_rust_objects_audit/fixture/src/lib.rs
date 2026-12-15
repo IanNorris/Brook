@@ -3,8 +3,19 @@
 
 use core::hint::black_box;
 
+#[cfg(not(feature = "big_panic"))]
 #[panic_handler]
 fn panic(_information: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+
+/// A panic handler whose frame is over the 1 KiB panic budget but under the
+/// general budget, so only the panic-handler rule can catch it.
+#[cfg(feature = "big_panic")]
+#[panic_handler]
+fn panic(_information: &core::panic::PanicInfo) -> ! {
+    let mut message = [0u8; 2048];
+    black_box(&mut message);
     loop {}
 }
 

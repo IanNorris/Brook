@@ -16,6 +16,7 @@ foreign_export = []
 test_export = []
 big_frame = []
 absolute32 = []
+big_panic = []
 
 [profile.release]
 panic = "abort"
