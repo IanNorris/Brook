@@ -1,0 +1,3 @@
+# Fixture exemption list.
+rust/kernel/src/exports/ | fixture: exports are covered elsewhere
+rust/kernel/src/runtime/mod.rs::listed_untested | fixture: exempt by function name
