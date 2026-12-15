@@ -179,7 +179,7 @@ impl ForeignBoundary {
     /// written during the call).
     pub unsafe fn exclusive_state<'call, T: ForeignStateType>(storage: &'call mut ForeignStateBlock)
         -> Result<&'call mut T, ForeignBoundaryError>;
-    pub unsafe fn shared_state<'call, T: ForeignStateType>(storage: &'call ForeignStateBlock)
+    pub unsafe fn shared_state<'call, T: ForeignStateType>(storage: &'call ForeignStateView)
         -> Result<&'call T, ForeignBoundaryError>;
 }
 
@@ -375,16 +375,19 @@ For ArpNeighborTable and RouteReply (and later any stateful module):
   stay `forbid(unsafe_code)`.
 - **Sealed:** `ForeignStateType` has a private supertrait, so only
   `runtime/ForeignStates.rs` can implement it.
-- **Dedicated opaque state type:** the block crosses as
-  `ForeignStateBlock { pointer: *mut u8, length: usize }`, not as
-  `ForeignBytesMut`, and Rust never forms a byte slice over it (after Rust
+- **Dedicated opaque state types:** the block crosses as
+  `ForeignStateBlock { pointer: *mut u8, length: usize }` (mutating methods)
+  or `ForeignStateView { pointer: *const u8, length: usize }` (C++ `const`
+  methods, so no `const_cast` is needed), never as `ForeignBytes`, and Rust never forms a byte slice over it (after Rust
   writes `T`, its padding bytes may be uninitialized).
 - **Tagged state:** Rust stores `#[repr(C)] ForeignState<T> { tag: u64, value: T }`.
-  `StateTag` is non-zero and unique per type **and layout revision**: a
-  const hashing the type name, `size_of`, `align_of` and an explicit
-  `const LayoutRevision: u32` on the trait. Size and alignment cannot see a
-  same-size field reorder, so any incompatible layout change **must bump
-  `LayoutRevision`**; a unit test per type pins every field's `offset_of!`
+  The tag is built from two explicit per-type constants on the trait (no
+  hashing: `core::any::type_name` is not `const` on stable):
+  `const StateTypeLiteral: u32` (a literal chosen once per type, e.g.
+  `0x4152_5031`, "ARP1") and `const LayoutRevision: u32`;
+  `StateTag = (StateTypeLiteral as u64) << 32 | LayoutRevision as u64`, never
+  zero. Size and alignment cannot see a same-size field reorder, so any
+  incompatible layout change **must bump `LayoutRevision`**; a unit test per type pins every field's `offset_of!`
   and the revision together, so a reorder without a bump fails the test. A
   test over all impls checks the tags are unique.
   - The tag is read **raw** (`ptr::read` of the aligned `u64` at offset 0)
@@ -414,6 +417,13 @@ For ArpNeighborTable and RouteReply (and later any stateful module):
   contract includes "the caller holds the lock that serializes this object"
   (for ArpNeighborTable, `g_arpLock`, net.cpp:201). m1-design-sync (#39)
   decides how Rust later takes that lock itself.
+- **Construction parameters stay in C++.** ArpNeighborTable also has
+  `constexpr explicit ArpNeighborTable(ArpNeighborTiming)` (arp_neighbor.h:67,
+  used by the host test). C++ cannot write the Rust-owned block, so the
+  facade keeps `ArpNeighborTiming timing_` as an ordinary constexpr C++
+  member (zero fields still mean "default", as today) and passes it **by
+  value on every call** that needs it (`Resolve`, `NextProbe`). Both
+  constructors stay constexpr and the global stays in `.bss`.
 - **Opaque C++ pointers stored in state** (ArpNeighborTable's per-frame
   `void* context`) are kept as `OpaqueContext(usize)`: Rust stores and returns
   them and never dereferences them, so the "no pointers" rule holds and no
@@ -445,14 +455,19 @@ Common rules for every capability here:
 - **Constructors check ranges:** a range whose end wraps, or which exceeds
   `isize::MAX` bytes, is refused (`None`), not assumed away.
 - **Anything that changes device or memory state takes `&mut self`.**
-- **Device writes are raw and `unsafe`.** A write to a register can program
-  DMA to arbitrary RAM, so no general safe "write any value at any in-range
-  offset" exists. Reads can have side effects (read-to-clear) but cannot by
-  themselves break memory safety, so bounded reads are safe on `&mut self`.
-  Safe, typed register access (a register table plus the values each
-  register may take) is designed by the first driver port (M6, with
-  m1-design-modules #40); its writes call these raw functions from one
-  reviewed site per register class. No M0-M2 code touches MMIO or ports.
+- **Raw device access is `unsafe`, reads and writes alike** (coordinator
+  decision on the Fable/Astra difference). A register write can program DMA
+  to arbitrary RAM, and a read can have side effects (read-to-clear,
+  FIFO pops), so no general safe "access any in-range offset" exists.
+- **Drivers use typed register wrappers.** Each device gets one wrapper
+  type in `memory/RawMemoryAccess/DeviceRegisters/<Device>Registers.rs`
+  (central, so driver category code stays `forbid(unsafe_code)`). Its
+  `unsafe` constructor takes the `MmioRegion` / `IoPortRange` and carries
+  the DMA and side-effect contract for the whole register set; its safe
+  methods expose only a reviewed register/value subset (named registers,
+  typed values, required sequences), each calling the raw functions from one
+  SAFETY-commented site. The wrapper design is part of the first driver
+  port (M6, with m1-design-modules #40). No M0-M2 code touches MMIO or ports.
 
 ```rust
 /// A mapped MMIO window belonging to one device.
@@ -467,8 +482,11 @@ impl<'mapping> MmioRegion<'mapping> {
     /// MMIO or as normal memory.
     pub unsafe fn from_mapping(base: VirtualAddress, length: ByteCount,
                                owner: &'mapping DeviceMapping) -> Option<Self>;
-    /// Bounds- and alignment-checked volatile read.
-    pub fn read32(&mut self, offset: ByteOffset) -> Option<u32>;
+    /// # Safety
+    /// Reading `offset` has only the side effects the device documents and
+    /// the caller's register wrapper accounts for. Bounds- and
+    /// alignment-checked, volatile.
+    pub unsafe fn read32(&mut self, offset: ByteOffset) -> Option<u32>;
     /// # Safety
     /// Writing `value` at `offset` has only effects the driver owns: in
     /// particular it cannot direct DMA at, or otherwise change, memory the
@@ -487,7 +505,8 @@ impl<'owner> IoPortRange<'owner> {
     /// The ports belong to this device and no other driver uses them while
     /// the range exists.
     pub unsafe fn claim(first: IoPort, count: IoPortCount, owner: &'owner DeviceClaim) -> Option<Self>;
-    pub fn read8(&mut self, port: IoPort) -> Option<u8>;       // range-checked
+    /// # Safety: as MmioRegion::read32. Range-checked.
+    pub unsafe fn read8(&mut self, port: IoPort) -> Option<u8>;
     /// # Safety
     /// As MmioRegion::write32: the write has only effects the driver owns
     /// (no DMA programming outside its buffers, no machine reset, no other
