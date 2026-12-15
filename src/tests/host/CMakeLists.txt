@@ -1338,6 +1338,7 @@ target_compile_options(test_intel_pch_watchdog_inventory PRIVATE -UNDEBUG "-iquo
 add_host_test(test_pci_config_access)
 add_host_test(test_loader_breadcrumb)
 target_compile_options(test_loader_breadcrumb PRIVATE "-iquote${BROOK_ROOT}/src/bootloader/src")
+add_test(NAME test_loader_closure COMMAND python3 "${BROOK_ROOT}/scripts/test_loader_closure.py")
 add_host_test(test_intel_bdw_blitter)
 target_compile_options(test_intel_bdw_blitter PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_intel_bdw_forcewake)
