@@ -3376,23 +3376,10 @@ int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::Brook
         const uint64_t now=ApicTickCount();
         using nvdisp::DirectAdmissionPhase;
         static_assert(unsigned(DirectAdmissionPhase::Uncertain)==BROOK_GPU_NV_DIRECT_UNCERTAIN);
-        // A zero usable mask also describes unplug, CE failure and recovery.
-        // Only the DP standby owner may account for both unavailable heads.
-        // During wake, wait through staggered D0 and link confirmation.
-        bool standbyOnly=false;
-        if(g_directAdmission.standbyPending ||
-           (!usable && g_directAdmission.phase==DirectAdmissionPhase::On && !g_directAdmission.everUsed)) {
-            constexpr uint32_t allHeads=(1u<<NvGlassHeads)-1u;
-            const uint32_t blanked=g_standby.BlankedMask();
-            bool healthy=unavailable==blanked && !NvGlassPausedHeadMask() &&
-                         DpIdleBlankedAux()==~0u && (usable|blanked)==allHeads;
-            for(uint32_t h=0;healthy && h<NvGlassHeads;++h)
-                healthy=NvGlassUsableLocked(h) && StandbyOps{}.Eligible(h) &&
-                        g_standby.heads[h].state!=nvdisp::StandbyState::Failed;
-            standbyOnly=healthy && g_standby.OwnedMask()!=0;
-            if(!healthy)usable=0; // a different failure during wake is terminal
-        }
-        g_directAdmission.Refresh(owner,display,usable,held,uncertain,replacements,now,standbyOnly);
+        static_assert(NvGlassHeads==decltype(g_standby)::kHeads);
+        g_directAdmission.RefreshDisplay(owner,display,usable,held,uncertain,replacements,now,
+            g_standby,unavailable,NvGlassPausedHeadMask(),DpIdleBlankedAux()!=~0u,
+            [](unsigned h){return NvGlassUsableLocked(h) && StandbyOps{}.Eligible(h);});
         if(observer && observer!=owner)return -116;
         int64_t rc=0;
         if(observer && provisioned) {
