@@ -69,6 +69,7 @@ function(add_golden_test)
     set_tests_properties(${GOLDEN_NAME} PROPERTIES TIMEOUT 120 LABELS golden)
 endfunction()
 
+add_golden_test(NAME golden_brkvol_ext2_format MODULE brkvol_ext2_format)
 add_golden_test(NAME golden_ext2_extended_time MODULE ext2_extended_time)
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
