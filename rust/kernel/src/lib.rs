@@ -6,6 +6,7 @@ extern crate alloc;
 
 #[allow(non_snake_case)]
 pub mod exports;
+pub mod file_systems;
 #[allow(non_snake_case)]
 pub mod memory;
 #[allow(non_snake_case)]

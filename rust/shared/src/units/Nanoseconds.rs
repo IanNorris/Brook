@@ -9,6 +9,9 @@ pub const NanosecondsPerMicrosecond: u64 = 1000;
 /// Nanoseconds in one millisecond.
 pub const NanosecondsPerMillisecond: u64 = 1_000_000;
 
+/// Nanoseconds in one second.
+pub const NanosecondsPerSecond: u64 = 1_000_000_000;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nanoseconds(u64);

@@ -2210,6 +2210,15 @@ if(TARGET brook_rust_host)
     # A malformed case count is refused, not read as 0 or as a prefix.
     add_parity_control(parity_control_case_count "BROOK_PARITY_CASES must be a decimal count"
         --env BROOK_PARITY_CASES=20k -- $<TARGET_FILE:parity_selftest>)
+
+    # Ported modules, one block each (rust/README.md, "Porting playbook").
+    # ext2 extended timestamps (task #33): C++ against Rust, and Rust against the C++ golden.
+    add_parity_test(NAME parity_ext2_extended_time
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_extended_time/main.cpp"
+        GOLDEN ext2_extended_time)
+    target_compile_options(parity_ext2_extended_time PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_extended_time"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.

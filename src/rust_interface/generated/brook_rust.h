@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 /*
  Version of the generated interface header; returned by `brook_rust_runtime_abi_version`.
@@ -43,6 +44,30 @@
  */
 #define BrookRustPanicMessageBytes 512
 
+typedef int64_t BrookRustSecondsSinceEpoch;
+
+typedef uint64_t BrookRustNanoseconds;
+
+/*
+ A decoded timestamp. When `succeeded` is false the other fields are zero and the caller keeps
+ its previous value.
+ */
+typedef struct {
+  BrookRustSecondsSinceEpoch seconds;
+  BrookRustNanoseconds nanoseconds;
+  bool succeeded;
+} BrookRustExt2DecodedTimestamp;
+
+/*
+ The on-disk fields of an encoded timestamp. When `succeeded` is false the fields are zero and
+ the caller keeps its previous values.
+ */
+typedef struct {
+  uint32_t base;
+  uint32_t extra;
+  bool succeeded;
+} BrookRustExt2EncodedTimestamp;
+
 /*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
  */
@@ -73,8 +98,6 @@ typedef uint64_t BrookRustSectorCount;
 
 typedef uint32_t BrookRustExt2BlockNumber;
 
-typedef uint64_t BrookRustNanoseconds;
-
 typedef uint64_t BrookRustMicroseconds;
 
 typedef uint64_t BrookRustMilliseconds;
@@ -84,6 +107,12 @@ typedef uint64_t BrookRustTscTicks;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(uint32_t base,
+                                                                                uint32_t extra);
+
+BrookRustExt2EncodedTimestamp brook_rust_file_systems_ext2_extended_time_encode(BrookRustSecondsSinceEpoch seconds,
+                                                                                BrookRustNanoseconds nanoseconds);
 
 uint32_t brook_rust_runtime_abi_version(void);
 

@@ -21,6 +21,8 @@ pub mod PageCount;
 #[allow(non_snake_case)]
 pub mod PhysicalAddress;
 #[allow(non_snake_case)]
+pub mod SecondsSinceEpoch;
+#[allow(non_snake_case)]
 pub mod SectorCount;
 #[allow(non_snake_case)]
 pub mod TscTicks;
