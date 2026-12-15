@@ -2,7 +2,11 @@
 # as an IMPORTED STATIC target that C/C++ targets link like any other library.
 #
 #   brook_rust_staticlib(<target> CRATE <crate> TRIPLE <triple> PROFILE <profile>
-#                        [ENVIRONMENT NAME=VALUE ...])
+#                        [WORKSPACE <directory>] [ENVIRONMENT NAME=VALUE ...])
+#
+# WORKSPACE defaults to rust/. Test-only crates (for example the parity
+# harness self-test twin) pass their own workspace so they never join the
+# kernel workspace, its policy checks or its Cargo.lock.
 #
 # Cargo owns the Rust dependency graph; CMake only reruns it when a file in
 # Cargo's dep-info (.d) or a workspace manifest changed, so a no-change build
@@ -69,12 +73,23 @@ file(GLOB _brook_rust_crate_manifests "${BROOK_RUST_WORKSPACE}/*/Cargo.toml")
 list(APPEND BROOK_RUST_MANIFESTS ${_brook_rust_crate_manifests})
 
 function(brook_rust_staticlib target)
-    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "CRATE;TRIPLE;PROFILE" "ENVIRONMENT")
+    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "CRATE;TRIPLE;PROFILE;WORKSPACE" "ENVIRONMENT")
     foreach(required CRATE TRIPLE PROFILE)
         if(NOT ARG_${required})
             message(FATAL_ERROR "brook_rust_staticlib(${target}): ${required} is required")
         endif()
     endforeach()
+
+    if(ARG_WORKSPACE)
+        set(workspace "${ARG_WORKSPACE}")
+        set(manifests "${workspace}/Cargo.toml" "${workspace}/Cargo.lock")
+        if(EXISTS "${workspace}/.cargo/config.toml")
+            list(APPEND manifests "${workspace}/.cargo/config.toml")
+        endif()
+    else()
+        set(workspace "${BROOK_RUST_WORKSPACE}")
+        set(manifests ${BROOK_RUST_MANIFESTS})
+    endif()
 
     set(output_directory "${BROOK_RUST_TARGET_DIRECTORY}/${ARG_TRIPLE}/${ARG_PROFILE}")
     set(archive "${output_directory}/lib${ARG_CRATE}.a")
@@ -90,7 +105,7 @@ function(brook_rust_staticlib target)
         COMMAND ${CMAKE_COMMAND}
                 "-DCARGO=${BROOK_CARGO}"
                 "-DRUSTC=${BROOK_RUSTC}"
-                "-DWORKSPACE=${BROOK_RUST_WORKSPACE}"
+                "-DWORKSPACE=${workspace}"
                 "-DTARGET_DIRECTORY=${BROOK_RUST_TARGET_DIRECTORY}"
                 "-DCRATE=${ARG_CRATE}"
                 "-DTRIPLE=${ARG_TRIPLE}"
@@ -99,8 +114,8 @@ function(brook_rust_staticlib target)
                 "-DARCHIVE=${archive}"
                 -P "${BROOK_RUST_CARGO_DRIVER}"
         DEPFILE "${dep_info}"
-        DEPENDS ${BROOK_RUST_MANIFESTS} "${BROOK_RUST_CARGO_DRIVER}"
-        WORKING_DIRECTORY "${BROOK_RUST_WORKSPACE}"
+        DEPENDS ${manifests} "${BROOK_RUST_CARGO_DRIVER}"
+        WORKING_DIRECTORY "${workspace}"
         COMMENT "Rust: cargo build ${ARG_CRATE} (${ARG_TRIPLE}, ${ARG_PROFILE})"
         USES_TERMINAL
         VERBATIM)

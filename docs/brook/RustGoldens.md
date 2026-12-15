@@ -10,3 +10,31 @@ A golden is a byte-exact record of what a C++ function did for a fixed corpus of
 - `add_golden_test(NAME ... MODULE ...)` in `src/tests/host/CMakeLists.txt` registers the ctest (label `golden`).
 - Run inside `nix-shell`, which supplies the host compiler (`HOST_CXX`).
 - Capture programs must draw each random value in its own statement. Two RNG calls in one argument list are evaluated in compiler-dependent order, so clang and GCC would capture different corpora.
+
+## Parity tests
+
+While a module has both a C++ and a Rust implementation, a parity test runs both on the same inputs and compares the outputs byte for byte. After the C++ is deleted, the same test replays the frozen golden against Rust instead.
+
+- Layout: `src/tests/rust_parity/<Module>/main.cpp`. The harness is `src/tests/rust_parity/common/Parity.h`.
+- Encode each case with `golden::Record` (GoldenWriter.h), using one encoder function shared by the capture program and the parity test (see `selftest/ParitySelfTestCorpus.h`). Then a compare case and a golden record are the same bytes, and replay compares whole records.
+- `CHECK_PARITY(run, inputs, cppOutput, rustOutput)` compares two records. On the run's first difference it prints the case number, the source line, the inputs, and both outputs in hex from a few bytes before the first differing byte. The run fails if any case differs, and it reports how many did.
+- Case count: edge cases always run, followed by `BROOK_PARITY_CASES` random cases (default 20000). A value that is not a decimal count from 1 to 100000000 is refused, so a typo cannot silently run zero cases or run for hours.
+- `main` returns `brook::parity::Main(argc, argv, {name, Compare, Replay})`. With no arguments it compares C++ against Rust. `--golden <file>` decodes each golden record's inputs with `RecordReader`, runs Rust, and requires the re-encoded record to equal the golden one. A truncated or damaged golden, or one with extra bytes at the end, fails with a message rather than replaying a short file.
+- `add_parity_test(NAME ... SOURCES ... [RUST_LIBRARY ...] [GOLDEN <module>])` in `src/tests/host/CMakeLists.txt` registers `<name>` (labels `rust;parity`), `<name>_stress` (1000000 cases, label `stress`) and, with `GOLDEN`, `<name>_golden`. `RUST_LIBRARY` defaults to `brook_rust_host`.
+
+### Self-test
+
+`src/tests/rust_parity/selftest/` proves the harness before any real port depends on it. Its pair is the C++ `ScaleAndShift` and a Rust twin in a test-only crate with its own workspace, built by `brook_rust_staticlib(... WORKSPACE ...)`. The crate also exports a deliberately wrong twin that rejects shift 63. Tests:
+
+| Test | Shows |
+|------|-------|
+| `parity_selftest`, `_stress` | the matching pair agrees on 20720 cases (1000720 under stress) |
+| `golden_parity_selftest` | the C++ still reproduces `goldens/rust/parity_selftest.bin` |
+| `parity_selftest_golden` | Rust reproduces that C++-captured golden |
+| `parity_selftest_case_count` | `BROOK_PARITY_CASES=5` gives 725 cases |
+| `parity_control_wrong_twin` | the wrong twin fails, naming case 5 and output byte 12 with both outputs in hex |
+| `parity_control_wrong_twin_golden` | the wrong twin fails golden replay at the first record with shift 63 |
+| `parity_control_golden_truncate`, `_badmagic`, `_trailing` | damaged goldens are refused with a framing message |
+| `parity_control_case_count` | `BROOK_PARITY_CASES=20k` is refused |
+
+Each control runs through `src/tests/rust_parity/common/expect_failure.py`. A control passes only when the command exits non-zero, does not crash, and prints the expected message.

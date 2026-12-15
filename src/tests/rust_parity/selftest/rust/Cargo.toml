@@ -1,0 +1,15 @@
+# Rust twin of ../ParitySelfTest.h for the parity harness self-test. Its own
+# workspace: test-only code stays out of the kernel workspace and its policy.
+[package]
+name = "brook_parity_selftest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+
+[workspace]

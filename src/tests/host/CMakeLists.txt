@@ -2014,6 +2014,114 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     add_host_test_rust(test_rust_units_header)
 endif()
 
+# Differential parity tests (src/tests/rust_parity/, docs/brook/RustGoldens.md):
+#
+#   add_parity_test(NAME <name> SOURCES <file>... [RUST_LIBRARY <target>]
+#                   [GOLDEN <module>] [DEFINITIONS <definition>...] [EXECUTABLE_ONLY])
+#
+# Builds <name> from SOURCES with the harness headers, linked to RUST_LIBRARY
+# (default brook_rust_host), and registers:
+#   <name>          compare mode, BROOK_PARITY_CASES random cases (default 20000);
+#   <name>_stress   the same with 1000000 cases (label stress);
+#   <name>_golden   with GOLDEN: Rust replayed against src/tests/goldens/rust/<module>.bin,
+#                   the golden-freeze check that outlives the C++ implementation.
+# EXECUTABLE_ONLY builds the program without registering tests (for controls).
+if(TARGET brook_rust_host)
+    set(BROOK_PARITY_STRESS_CASES 1000000)
+    function(add_parity_test)
+        cmake_parse_arguments(PARITY "EXECUTABLE_ONLY" "NAME;RUST_LIBRARY;GOLDEN" "SOURCES;DEFINITIONS" ${ARGN})
+        if(NOT PARITY_NAME OR NOT PARITY_SOURCES)
+            message(FATAL_ERROR "add_parity_test needs NAME and SOURCES")
+        endif()
+        if(NOT PARITY_RUST_LIBRARY)
+            set(PARITY_RUST_LIBRARY brook_rust_host)
+        endif()
+        add_executable(${PARITY_NAME} ${PARITY_SOURCES})
+        target_compile_options(${PARITY_NAME} PRIVATE -Wall -Wextra -Werror -O2)
+        # -iquote: kernel source directories hold freestanding headers that would shadow libc++.
+        target_compile_options(${PARITY_NAME} PRIVATE
+            "-iquote${BROOK_ROOT}/src/tests/rust_parity/common"
+            "-iquote${BROOK_ROOT}/src/tests/goldens/common")
+        target_compile_definitions(${PARITY_NAME} PRIVATE ${PARITY_DEFINITIONS})
+        target_link_libraries(${PARITY_NAME} PRIVATE ${PARITY_RUST_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
+        if(PARITY_EXECUTABLE_ONLY)
+            return()
+        endif()
+        add_test(NAME ${PARITY_NAME} COMMAND ${PARITY_NAME})
+        set_tests_properties(${PARITY_NAME} PROPERTIES LABELS "rust;parity" TIMEOUT 300)
+        add_test(NAME ${PARITY_NAME}_stress COMMAND ${PARITY_NAME})
+        set_tests_properties(${PARITY_NAME}_stress PROPERTIES LABELS "rust;parity;stress" TIMEOUT 1800
+            ENVIRONMENT "BROOK_PARITY_CASES=${BROOK_PARITY_STRESS_CASES}")
+        if(PARITY_GOLDEN)
+            add_test(NAME ${PARITY_NAME}_golden COMMAND ${PARITY_NAME}
+                --golden "${BROOK_ROOT}/src/tests/goldens/rust/${PARITY_GOLDEN}.bin")
+            set_tests_properties(${PARITY_NAME}_golden PROPERTIES LABELS "rust;parity;golden" TIMEOUT 300)
+        endif()
+    endfunction()
+
+    # The harness's own twin pair (a test-only Rust crate with its own workspace) and its controls.
+    set(BROOK_PARITY_SELFTEST "${BROOK_ROOT}/src/tests/rust_parity/selftest")
+    brook_rust_staticlib(brook_parity_selftest_rust
+        CRATE brook_parity_selftest
+        TRIPLE x86_64-unknown-linux-gnu
+        PROFILE release
+        WORKSPACE "${BROOK_PARITY_SELFTEST}/rust")
+    set_target_properties(brook_parity_selftest_rust PROPERTIES INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS};m")
+    add_parity_test(NAME parity_selftest
+        SOURCES "${BROOK_PARITY_SELFTEST}/main.cpp"
+        RUST_LIBRARY brook_parity_selftest_rust
+        GOLDEN parity_selftest)
+    target_compile_options(parity_selftest PRIVATE "-iquote${BROOK_PARITY_SELFTEST}")
+    add_golden_test(NAME golden_parity_selftest MODULE parity_selftest)
+    # The twin crate's own unit tests, cleaned like rust_cargo_test.
+    add_test(NAME parity_selftest_cargo_test
+        COMMAND "${CMAKE_COMMAND}" -E env --unset=RUSTFLAGS --unset=CARGO_ENCODED_RUSTFLAGS
+            "RUSTC=${BROOK_RUSTC}" "CARGO_TARGET_DIR=${BROOK_RUST_TARGET_DIRECTORY}/parity-selftest-test"
+            "${BROOK_CARGO}" test --offline --locked
+        WORKING_DIRECTORY "${BROOK_PARITY_SELFTEST}/rust")
+    set_tests_properties(parity_selftest_cargo_test PROPERTIES LABELS "rust;parity" TIMEOUT 600)
+
+    add_parity_test(NAME parity_selftest_wrong_twin EXECUTABLE_ONLY
+        SOURCES "${BROOK_PARITY_SELFTEST}/main.cpp"
+        RUST_LIBRARY brook_parity_selftest_rust
+        DEFINITIONS BROOK_PARITY_SELFTEST_WRONG_TWIN)
+    target_compile_options(parity_selftest_wrong_twin PRIVATE "-iquote${BROOK_PARITY_SELFTEST}")
+
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(BROOK_PARITY_EXPECT_FAILURE "${BROOK_ROOT}/src/tests/rust_parity/common/expect_failure.py")
+    set(BROOK_PARITY_SELFTEST_GOLDEN "${BROOK_ROOT}/src/tests/goldens/rust/parity_selftest.bin")
+    # name | expected message | expect_failure.py options and command
+    function(add_parity_control CONTROL_NAME EXPECT)
+        add_test(NAME ${CONTROL_NAME}
+            COMMAND "${Python3_EXECUTABLE}" -B "${BROOK_PARITY_EXPECT_FAILURE}" --expect "${EXPECT}" ${ARGN})
+        set_tests_properties(${CONTROL_NAME} PROPERTIES LABELS "rust;parity" TIMEOUT 300)
+    endfunction()
+    # A wrong Rust twin: compare mode names the first differing case and shows both outputs.
+    add_parity_control(parity_control_wrong_twin
+        "first difference at case [0-9]+ [^\n]*output byte 12\n  inputs: 00 00 00 00 00 00 00 00 3f 00 00 00\n  cpp +[(]21 bytes[)]: [.][.][.] 00 00 00 00 3f 00 00 00 01 00 00 00 00 00 00 00 00\n  rust +[(]21 bytes[)]: [.][.][.] 00 00 00 00 3f 00 00 00 00 5a 5a 5a 5a 5a 5a 5a 5a"
+        -- $<TARGET_FILE:parity_selftest_wrong_twin>)
+    # The same wrong twin against the frozen golden.
+    add_parity_control(parity_control_wrong_twin_golden
+        "parity_selftest golden: first difference at record [0-9]+ [^\n]*output byte 12\n[^\n]*\n  golden [(]21 bytes[)]: [^\n]* 01 [0-9a-f ]+\n  rust +[(]21 bytes[)]: [^\n]* 00 5a 5a"
+        -- $<TARGET_FILE:parity_selftest_wrong_twin> --golden "${BROOK_PARITY_SELFTEST_GOLDEN}")
+    # Damaged goldens fail with a framing message, never a short or silent replay.
+    foreach(damage truncate badmagic trailing)
+        set(expected_truncate "truncated (length|body) of record")
+        set(expected_badmagic "not a golden file")
+        set(expected_trailing "bytes after the last record")
+        add_parity_control(parity_control_golden_${damage} "${expected_${damage}}"
+            --damage "${BROOK_PARITY_SELFTEST_GOLDEN}" "${CMAKE_CURRENT_BINARY_DIR}/parity_selftest_${damage}.bin" ${damage}
+            -- $<TARGET_FILE:parity_selftest> --golden "${CMAKE_CURRENT_BINARY_DIR}/parity_selftest_${damage}.bin")
+    endforeach()
+    # BROOK_PARITY_CASES sets the random-case count: 720 edge cases plus 5 random ones.
+    add_test(NAME parity_selftest_case_count COMMAND parity_selftest)
+    set_tests_properties(parity_selftest_case_count PROPERTIES LABELS "rust;parity"
+        ENVIRONMENT "BROOK_PARITY_CASES=5" PASS_REGULAR_EXPRESSION "parity parity_selftest: OK, 725 cases")
+    # A malformed case count is refused, not read as 0 or as a prefix.
+    add_parity_control(parity_control_case_count "BROOK_PARITY_CASES must be a decimal count"
+        --env BROOK_PARITY_CASES=20k -- $<TARGET_FILE:parity_selftest>)
+endif()
+
 # Add the Rust policy to the host suite when the Rust host library is available.
 # Live registry checks belong to the uncached gate only.
 if(TARGET brook_rust_host)
