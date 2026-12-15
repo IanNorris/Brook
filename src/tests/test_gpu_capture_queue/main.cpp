@@ -88,6 +88,13 @@ bool TscClockAvailable(){return false;}
 uint64_t TscClockReadNs(){return 0;}
 bool protectedWindows;
 uint64_t WmCaptureProtectionEpoch() { return protectedWindows; }
+// The compositor reads these for the cursor overlay and the pairing sheet; this
+// test has no pointer motion and no pairing session.
+bool WmPairingPrivacyArmed() { return false; }
+void MouseGetPositionTimed(int32_t* x, int32_t* y, CursorMotionBatch*) { *x = 0; *y = 0; }
+PairingSheetLayout DebugPairingFrame(uint32_t, uint32_t, int32_t, int32_t, const DesktopMetrics&, uint64_t) { return {}; }
+uint64_t DebugPairingPaintKey() { return 0; }
+void DebugPairingPaint(const PairingSheetLayout&, const ChromeStyle&, const ChromeTarget&) {}
 bool fakeLivePlane = false;
 BdwScanoutCaptureKind BdwScanoutCaptureLive(uint32_t* dest, uint32_t width, uint32_t height,
                                          BdwScanoutCaptureInfo& info, uint64_t)
