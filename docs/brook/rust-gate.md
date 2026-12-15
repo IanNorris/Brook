@@ -25,12 +25,14 @@ minutes cold. The full gate goes on to the following steps, stopping at the
 first failure:
 
 1. the PCR4 loader closure and loader hash checks, against the base;
-2. the Release build (`build.sh Release`, at most `-j8`, under
+2. the host-test name check: every test registered at the base must still
+   be registered (see below);
+3. the Release build (`build.sh Release`, at most `-j8`, under
    `/tmp/brook-build.lock`), whose objects audit runs after the kernel link;
-3. a Debug kernel link, so Debug-only link breaks are caught (it never boots);
-4. a `BROOK_RUST_PANIC_TEST_HOOK=ON` kernel build;
-5. the host tests (`ctest -LE stress -j8`, see below);
-6. the QEMU boot smoke, plus the `net` scenario when networking files
+4. a Debug kernel link, so Debug-only link breaks are caught (it never boots);
+5. a `BROOK_RUST_PANIC_TEST_HOOK=ON` kernel build;
+6. the host tests (`ctest -LE stress -j8`, see below);
+7. the QEMU boot smoke, plus the `net` scenario when networking files
    changed, and the `rust-panic` scenario on the hook kernel. QEMU runs one
    guest at a time (`/tmp/brook-qemu.lock`) with 8 GB of memory.
 
@@ -57,6 +59,19 @@ The verbose output of every failing test is saved as
 `gate-logs/<run>.test.<name>.first.log` (and `.rerun.log`), with the ctest
 logs beside it, so nothing lives only in a scratch build directory.
 
+**Tests that disappear.** The rerun rule cannot see a test that is no longer
+registered, for example one lost to a build option, a glob or an `if()`
+block. `scripts/check_test_names.py` configures `src/tests/host` from fresh
+archives of the base and the candidate, and compares their `ctest -N`
+lists. A name missing from the candidate fails the gate unless the change
+removes it explicitly, in one of two ways:
+
+- it deletes a CMake line containing the name, usually the `add_test` line;
+- a commit in the range carries a `Removes-Test: <name>` trailer. Use this
+  for names generated in loops.
+
+The lists are cached per tree next to the step cache.
+
 **The merge queue.** `scripts/rust_merge_queue.sh <branch> <task>` is the only
 way a task branch merges. Under `/tmp/brook-rust-merge.lock`, held from the
 first git operation to the end, it:
@@ -77,9 +92,9 @@ first git operation to the end, it:
 7. runs `portdb unsafe mark-merged`. If that fails, the queue writes the halt
    file, adds a coordinator blocker, posts an MC alert and exits 3. Nothing
    merges until the coordinator clears the halt file;
-8. moves the branch to the merged sha. It resets the author's worktree with
-   `reset --keep`, and only when that worktree is clean and still at the
-   tested tip.
+8. prints the new `rust/integration` sha. It never moves the author's
+   branch or worktree, because agents share worktrees; the author rebases
+   onto that sha.
 
 Requests wait on the lock, so a merge never invalidates a gate that is
 running. A stray `brook_tmp_disk.img` at a checkout root is old run-qemu
@@ -100,6 +115,7 @@ coordinator's merge of the C++ mainline. It works like the queue, but:
 | The gate | `scripts/rust_gate.sh` |
 | Merge queue / mainline sync | `scripts/rust_merge_queue.sh`, `scripts/rust_mainline_sync.sh` |
 | Host-test run with one rerun (FLAKY / REGRESSION) | `scripts/rust_gate_ctest.sh` |
+| Disappeared-test check | `scripts/check_test_names.py` (controls: `src/tests/test_check_scripts/test_check_test_names.py`, ctest `check_test_names_controls`) |
 | Shared steps (lock, halt, identity, gate-check, ff, mark-merged) | `scripts/rust_gate_lib.sh` |
 | Controls (stubbed gate, scratch repo and DB) | `src/tests/test_check_scripts/test_rust_merge_queue.py` (ctest `rust_merge_queue_controls`) |
 | Controls (scratch CTest project) | `src/tests/test_check_scripts/test_rust_gate_ctest.py` (ctest `rust_gate_ctest_controls`) |

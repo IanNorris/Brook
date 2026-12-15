@@ -24,6 +24,9 @@
 # Host tests run once in full; failing tests are rerun once. A test that passes
 # on the rerun is reported as FLAKY and does not fail the gate; one that fails
 # twice does. The verbose output of every failing test goes to the log dir.
+# Every host test registered at the base must still be registered, unless the
+# change deletes its CMake line or names it in a Removes-Test: trailer
+# (scripts/check_test_names.py).
 #
 # Exit codes: 0 pass, 1 a step failed, 2 usage.
 # Environment: GATE_LOG_DIR, GATE_RUN_ID, GATE_STATE_DIR, GATE_MIN_AVAILABLE_GB
@@ -189,6 +192,11 @@ step_loader_hash() {
     return "${rc}"
 }
 
+# --- Host-test names: the rerun rule cannot see a test that stopped being registered ---
+step_test_names() {
+    python3 scripts/check_test_names.py --root "${ROOT}" --base "${BASE}" --sha "${SHA}" --names-dir "${STATE_DIR}"
+}
+
 # --- Builds; each leaves a stamp naming the tree it built ---
 stamp_of() { cat "${ROOT}/build/$1/${BUILD_STAMP_NAME}" 2>/dev/null; }
 write_stamp() { mkdir -p "${ROOT}/build/$1" && echo "${TREE}" > "${ROOT}/build/$1/${BUILD_STAMP_NAME}"; }
@@ -268,6 +276,7 @@ if [ "${MAINLINE_MERGE}" -eq 0 ]; then
 else
     echo "  loader-closure, loader-hash: not applied to a mainline merge"
 fi
+run_step test-names "test-names@${BASE}" step_test_names || finish
 run_step release-build release-build step_release_build || finish
 run_step debug-link debug-link step_debug_link || finish
 run_step panic-hook-build panic-hook-build step_panic_hook_build || finish

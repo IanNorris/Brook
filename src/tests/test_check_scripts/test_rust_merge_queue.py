@@ -173,11 +173,14 @@ class MergeQueueControls(unittest.TestCase):
 
     def test_merge_lands_and_marks_sites(self) -> None:
         branch, task, worktree = self.task_branch("one", {"rust/One.rs": unsafe_rust("one")})
+        tip = self.git(worktree, "rev-parse", "HEAD")
         site = self.register_unsafe(worktree, "rust/One.rs")
         result = self.queue(branch, task)
         self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
         head = self.integration_head()
-        self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), head)  # the branch moved to what merged
+        # The author's branch and worktree are never moved; the queue prints the sha to rebase onto.
+        self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), tip)
+        self.assertIn(f"rust/integration is now {head}", result.stdout)
         self.assertEqual(self.sql("SELECT merged_commit FROM unsafe_uses WHERE id=?", (site,)), [(head,)])
         self.assertIn(f"--base {self.git(self.integration, 'rev-parse', 'HEAD~1')}", self.trace.read_text())
 

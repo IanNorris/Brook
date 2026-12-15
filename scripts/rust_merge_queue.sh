@@ -17,7 +17,7 @@
 #   6. portdb gate-check on the candidate, immediately before the fast-forward
 #   7. git merge --ff-only of the tested sha
 #   8. portdb unsafe mark-merged; on failure alert and halt further merges
-#   9. move the branch to the merged sha (the author's worktree too, when it is clean)
+#   9. print the new integration sha; the author rebases (branches and worktrees are never moved)
 #
 # Environment: PORTDB_AGENT (required: the task's owner), PORTDB_PATH (scratch
 # DB for controls), PORTDB_TOOL, GATE_INTEG_WORKTREE, GATE_QUEUE_WORKTREE,
@@ -145,19 +145,10 @@ esac
 # --- 6-8. gate-check, fast-forward, mark-merged ---
 gate_check_merge_and_mark "${CANDIDATE_SHA}" "${BASE_SHA}" "task #${TASK_ID} ${BRANCH}" "${TASK_ID}"
 
-# --- 9. Move the branch to what merged ---
-gate_step "moving ${BRANCH} to the merged sha"
-if [ -n "${BRANCH_WORKTREE}" ] && gate_is_clean "${BRANCH_WORKTREE}" \
-   && [ "$(git -C "${BRANCH_WORKTREE}" rev-parse HEAD)" = "${BRANCH_TIP}" ]; then
-    # reset --keep never discards local changes; the tree was clean a moment ago.
-    git -C "${BRANCH_WORKTREE}" reset -q --keep "${CANDIDATE_SHA}" 9>&- \
-        || echo "(could not move ${BRANCH_WORKTREE} to ${CANDIDATE_SHA}; the merge stands)" >&2
-elif [ -z "${BRANCH_WORKTREE}" ]; then
-    git -C "${INTEG}" update-ref "refs/heads/${BRANCH}" "${CANDIDATE_SHA}" "${BRANCH_TIP}" 9>&- \
-        || echo "(${BRANCH} moved during the gate; left as is, the merge stands)" >&2
-else
-    echo "(${BRANCH_WORKTREE} changed during the gate; ${BRANCH} left at its own tip, the merge stands)" >&2
-fi
+# --- 9. Tell the author; never move their branch or worktree ---
+# Agents share worktrees, so a silent move would surprise whoever is in one.
+gate_step "the author rebases"
+echo "${INTEG_BRANCH} is now ${CANDIDATE_SHA}; rebase ${BRANCH} onto it (its own tip ${BRANCH_TIP:0:12} is left as is)"
 
 gate_step "summary"
 SUMMARY="merge queue ${RUN_ID}: merged ${BRANCH} -> ${INTEG_BRANCH} at ${CANDIDATE_SHA} (from ${BASE_SHA}); run log ${RUN_LOG}"
