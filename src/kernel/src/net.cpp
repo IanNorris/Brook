@@ -5533,9 +5533,9 @@ static const char* PtePhaseName(PteTimingPhase phase) {
     return phases[static_cast<unsigned>(phase)];
 }
 
-#if defined(BROOK_BRIDGE_V3)
 // Called only after authentication. Keep the AS, scheduler and user-PT locks
 // disjoint. A concurrent writer or exec invalidates the observation.
+template<typename Space>
 static void DebugMappingGrowth(const char* args) {
     uint64_t pid=0,incarnation=0;
     if (*args=='0' || !ParseCoreLiveDecimal(args,pid) || pid>65535 || *args!=' ' ||
@@ -5547,7 +5547,7 @@ static void DebugMappingGrowth(const char* args) {
         DebugChannelSend("{\"error\":\"pte timing reserved\"}\n");return;
     }
     bool exists=false;
-    auto* space=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    Space* space=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
     if (!space) { DebugChannelSend("{\"error\":\"no matching address space\"}\n");return; }
     const auto before=ApicTickCount();
     if (!KRwLockTryReadLock(&space->mutation)) {
@@ -5600,7 +5600,6 @@ static void DebugMappingGrowth(const char* args) {
     r.text(",\"remove_sizes\":");array(snapshot.removeSizes,value);
     r.text("}\n");r.send();
 }
-#endif
 
 static void DebugPteHashCommand(const char* cmd,uint32_t len) {
     if(!DebugChannelReplyAuthenticated()){
@@ -5609,12 +5608,12 @@ static void DebugPteHashCommand(const char* cmd,uint32_t len) {
     PteHashCommand op=PteHashCommand::Status;
     bool valid=true;
     for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
-#if defined(BROOK_BRIDGE_V3)
-    constexpr char growth[]="pte hash growth ";
-    if(valid && StrStartsWith(cmd,growth)) {
-        DebugMappingGrowth(cmd+sizeof(growth)-1);return;
+    if constexpr (DebugChannelSupportsAuthentication) {
+        constexpr char growth[]="pte hash growth ";
+        if(valid && StrStartsWith(cmd,growth)) {
+            DebugMappingGrowth<AddressSpaceState>(cmd+sizeof(growth)-1);return;
+        }
     }
-#endif
     if(NetStrEq(cmd,"pte hash legacy"))op=PteHashCommand::Legacy;
     else if(NetStrEq(cmd,"pte hash mixed"))op=PteHashCommand::Mixed;
     else if(NetStrEq(cmd,"pte hash occupancy"))op=PteHashCommand::Occupancy;

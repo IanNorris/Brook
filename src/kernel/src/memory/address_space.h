@@ -55,9 +55,7 @@ struct AddressSpaceState {
     // Irreversible for this AS identity. Registry guard serializes publication
     // of every user sharing task with OOM selection, including non-thread clones.
     bool oomTerminating;
-#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
-    MappingGrowth growth; // zero on create/exec/fork; do not copy the parent's history
-#endif
+    [[no_unique_address]] ActiveMappingGrowth growth; // zero on create/exec/fork; do not copy the parent's history
 };
 
 // Single bounded recovery observer. The caller pins the AS while registering;

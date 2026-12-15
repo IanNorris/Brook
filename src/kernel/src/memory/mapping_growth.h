@@ -1,6 +1,6 @@
 #pragma once
-#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
 #include "mapping_ranges.h"
+#include "debug_reply.h"
 
 namespace brook {
 // Lifetime counts in 4 KiB pages, shared by CLONE_VM. No virtual addresses,
@@ -45,11 +45,29 @@ struct MappingGrowth {
         if (kind==MappingKind::Device && method!=Method::Other)
             nv[method==Method::NvPrime].Add(pages);
     }
+    void Move(uint64_t length,uint64_t advance) {
+        advancing[2].Add(length>>12,advance>>12);
+    }
     void Remove(uint64_t pages) {
         removes.Add(pages);
         ++removeSizes[SizeBin(pages)];
     }
 };
 static_assert(sizeof(MappingGrowth)<=512);
-}
+
+// The two empty objects occupy no storage in uninstrumented builds.
+template<bool Enabled> struct MappingGrowthPolicy : MappingGrowth {
+    using Source = Method;
+};
+template<> struct MappingGrowthPolicy<false> {
+    struct Source { void operator=(MappingGrowth::Method) {} };
+    void Create(uint64_t,uint64_t,uint64_t,MappingKind,Source,bool,bool,bool) {}
+    void Move(uint64_t,uint64_t) {}
+    void Remove(uint64_t) {}
+};
+#ifdef BROOK_HOST_TEST
+using ActiveMappingGrowth = MappingGrowthPolicy<true>;
+#else
+using ActiveMappingGrowth = MappingGrowthPolicy<DebugChannelSupportsAuthentication>;
 #endif
+}
