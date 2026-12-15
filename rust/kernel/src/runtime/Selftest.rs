@@ -57,6 +57,24 @@ fn pattern_byte(index: usize) -> u8 {
     (index % PatternPeriod) as u8
 }
 
+/// Bytes in the buffer the panic test indexes one past its end.
+#[cfg(feature = "test-panic-hook")]
+const PanicTestBufferBytes: usize = 4;
+
+/// Indexes one byte past a buffer, so Rust's bounds check panics with
+/// "index out of bounds: the len is 4 but the index is 4". `black_box` hides
+/// the index from the optimizer, which would otherwise reject the code.
+#[cfg(feature = "test-panic-hook")]
+pub fn panic_through_bounds_check() -> ! {
+    let buffer = [0_u8; PanicTestBufferBytes];
+    let index = core::hint::black_box(PanicTestBufferBytes);
+    let byte = buffer[index];
+    // Unreachable: the line above panics. Looping keeps the `!` type honest.
+    loop {
+        core::hint::black_box(byte);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SelftestOutcome, pattern_byte, run_selftest};
@@ -72,5 +90,13 @@ mod tests {
         assert_eq!(pattern_byte(super::PatternPeriod), pattern_byte(0));
         assert_eq!(SelftestOutcome::ContentMismatch as i32, 2);
         assert_eq!(SelftestOutcome::AllocationFailed as i32, 1);
+    }
+
+    /// The test kernel's serial marker depends on this exact message.
+    #[cfg(feature = "test-panic-hook")]
+    #[test]
+    #[should_panic(expected = "index out of bounds: the len is 4 but the index is 4")]
+    fn panic_test_panics_with_the_bounds_message() {
+        super::panic_through_bounds_check();
     }
 }

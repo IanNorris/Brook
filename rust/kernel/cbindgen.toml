@@ -25,7 +25,9 @@ include = [
 ]
 # Imports from C++ (runtime/KernelImports.rs, runtime/Allocator.rs) are declared by
 # their own C++ headers; repeating them here would clash with those declarations.
-exclude = ["kmalloc", "kfree", "krealloc", "brook_runtime_log", "brook_runtime_panic"]
+exclude = ["kmalloc", "kfree", "krealloc", "brook_runtime_log", "brook_runtime_panic",
+           # Feature-gated test export, declared by kernel.cpp under BROOK_RUST_PANIC_TEST_HOOK.
+           "brook_rust_test_runtime_panic"]
 
 [parse]
 # The unit types live in brook_shared; nothing else of the dependency is exported.

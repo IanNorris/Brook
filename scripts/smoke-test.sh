@@ -20,6 +20,10 @@
 # Scenarios:
 #   boot  — boot to the scheduler/shell cleanly (no script).
 #   net   — boot + curltest.rc: DHCP, net_poll thread, HTTPS fetch exits 0.
+#   rust-panic — a kernel built with -DBROOK_RUST_PANIC_TEST_HOOK=ON panics in
+#           Rust right after the self test; the Rust message must reach
+#           KernelPanic and the panic report must complete. Point
+#           BROOK_BUILD_DIR at that build (it is never the default build).
 #
 # Requires a prior build (scripts/build.sh <type>) and a nix-shell providing
 # qemu + OVMF + mtools (the same environment run-qemu.sh expects).
@@ -60,8 +64,17 @@ case "${SCENARIO}" in
         # "sys_exit_group: 'curl...' ... status N"; Release compiles that log out (DbgPrintf), so
         # the --strace line "[strace:PID] exit_group(N)" is the marker both build types share.
         ;;
+    rust-panic)
+        REQUIRED=(
+            "rust: selftest ok"
+            "rust: panic test hook armed"
+            "*** KERNEL PANIC ***"
+            "rust panic: index out of bounds: the len is 4 but the index is 4 at kernel/src/runtime/Selftest.rs:"
+            "System halted."
+        )
+        ;;
     *)
-        echo "Unknown scenario: ${SCENARIO} (valid: boot, net)" >&2
+        echo "Unknown scenario: ${SCENARIO} (valid: boot, net, rust-panic)" >&2
         exit 2
         ;;
 esac
@@ -73,8 +86,18 @@ FORBIDDEN=(
     "TRIPLE FAULT"
     "ASSERTION FAILED"
 )
+if [ "${SCENARIO}" = "rust-panic" ]; then
+    # The panic is the point; a fault, a double panic or a triple fault is not.
+    FORBIDDEN=(
+        "=== KERNEL FAULT ==="
+        "*** DOUBLE PANIC"
+        "TRIPLE FAULT"
+        "ASSERTION FAILED"
+    )
+fi
 
-BUILD_DIR="${ROOT_DIR}/build/${BUILD_TYPE}"
+# BROOK_BUILD_DIR selects another build tree (run-qemu.sh honours it too).
+BUILD_DIR="${BROOK_BUILD_DIR:-${ROOT_DIR}/build/${BUILD_TYPE}}"
 if [ ! -d "${BUILD_DIR}" ]; then
     echo "FAIL: ${BUILD_DIR} not found — run scripts/build.sh ${BUILD_TYPE} first" >&2
     exit 1

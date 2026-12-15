@@ -2,9 +2,11 @@
 # as an IMPORTED STATIC target that C/C++ targets link like any other library.
 #
 #   brook_rust_staticlib(<target> CRATE <crate> TRIPLE <triple> PROFILE <profile>
-#                        [WORKSPACE <directory>] [ENVIRONMENT NAME=VALUE ...])
+#                        [WORKSPACE <directory>] [ENVIRONMENT NAME=VALUE ...]
+#                        [FEATURES <feature> ...])
 #
-# WORKSPACE defaults to rust/. Test-only crates (for example the parity
+# FEATURES are crate features passed to cargo --features (test hooks only;
+# default kernels build with none). WORKSPACE defaults to rust/. Test-only crates (for example the parity
 # harness self-test twin) pass their own workspace so they never join the
 # kernel workspace, its policy checks or its Cargo.lock.
 #
@@ -73,7 +75,7 @@ file(GLOB _brook_rust_crate_manifests "${BROOK_RUST_WORKSPACE}/*/Cargo.toml")
 list(APPEND BROOK_RUST_MANIFESTS ${_brook_rust_crate_manifests})
 
 function(brook_rust_staticlib target)
-    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "CRATE;TRIPLE;PROFILE;WORKSPACE" "ENVIRONMENT")
+    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "CRATE;TRIPLE;PROFILE;WORKSPACE" "ENVIRONMENT;FEATURES")
     foreach(required CRATE TRIPLE PROFILE)
         if(NOT ARG_${required})
             message(FATAL_ERROR "brook_rust_staticlib(${target}): ${required} is required")
@@ -97,6 +99,8 @@ function(brook_rust_staticlib target)
     set(dep_info "${output_directory}/lib${ARG_CRATE}.d")
     # "|" joins the entries so the list survives as one -D argument.
     list(JOIN ARG_ENVIRONMENT "|" chosen_environment)
+    # Cargo features of the crate, comma-separated as cargo --features takes them.
+    list(JOIN ARG_FEATURES "," chosen_features)
 
     add_custom_command(
         OUTPUT "${archive}"
@@ -111,6 +115,7 @@ function(brook_rust_staticlib target)
                 "-DTRIPLE=${ARG_TRIPLE}"
                 "-DPROFILE=${ARG_PROFILE}"
                 "-DENVIRONMENT=${chosen_environment}"
+                "-DFEATURES=${chosen_features}"
                 "-DARCHIVE=${archive}"
                 -P "${BROOK_RUST_CARGO_DRIVER}"
         DEPFILE "${dep_info}"

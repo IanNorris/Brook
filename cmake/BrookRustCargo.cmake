@@ -2,7 +2,8 @@
 # isolation. Build is the default action for brook_rust_staticlib().
 #
 # Required for every ACTION: CARGO, RUSTC, WORKSPACE and TARGET_DIRECTORY.
-# build: CRATE, TRIPLE, PROFILE, ARCHIVE, optional ENVIRONMENT entries joined by "|".
+# build: CRATE, TRIPLE, PROFILE, ARCHIVE, optional ENVIRONMENT entries joined by "|",
+#        optional FEATURES (comma-separated crate features, empty for none).
 # test: no additional arguments.
 # cbindgen: CBINDGEN and GENERATED_HEADER.
 
@@ -84,6 +85,9 @@ endif()
 if(ACTION STREQUAL "build")
     set(command "${CARGO}" build --offline --locked
         --package "${CRATE}" --target "${TRIPLE}" --profile "${PROFILE}")
+    if(DEFINED FEATURES AND NOT FEATURES STREQUAL "")
+        list(APPEND command --features "${FEATURES}")
+    endif()
 elseif(ACTION STREQUAL "test")
     set(command "${CARGO}" test --offline --locked --workspace)
 else()

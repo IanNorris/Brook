@@ -45,6 +45,7 @@ option(BROOK_MAPPING_TEST_HOOKS "Enable guest-controlled mapping fault barriers 
 option(BROOK_EPOLL_TARGET_DIAGNOSTICS "Record epoll target representations for opt-in investigation" OFF)
 option(BROOK_IA32_ENTRY "Compile the mixed-mode IA-32 entry (runtime flag, ia32_policy.h; off until 32-bit userland starts)" ON)
 option(BROOK_REGISTER_TEST_HOOKS "Enable controlled kernel register probes (test kernels only)" OFF)
+option(BROOK_RUST_PANIC_TEST_HOOK "Call a Rust export that panics right after the Rust self test (QEMU test kernels only)" OFF)
 option(BROOK_GPU_CAPTURE_FAULT_TEST "Enable exact-signature GPU capture panic test (test kernels only)" OFF)
 # Generic Dell media builds take the coherent path by default: same Dell GT2,
 # same RCS worker and WB LLC/eLLC PPGTT policy as the guarded gen-4xx images,
@@ -925,6 +926,9 @@ endif()
 if(BROOK_IA32_ENTRY)
     target_compile_definitions(kernel PRIVATE BROOK_IA32_ENTRY=1)
 endif()
+if(BROOK_RUST_PANIC_TEST_HOOK)
+    target_compile_definitions(kernel PRIVATE BROOK_RUST_PANIC_TEST_HOOK=1)
+endif()
 if(BROOK_REGISTER_TEST_HOOKS)
     target_sources(kernel PRIVATE src/register_test.cpp src/register_test.S)
     target_compile_definitions(kernel PRIVATE BROOK_REGISTER_TEST_HOOKS=1)
@@ -1049,8 +1053,16 @@ set(BROOK_KERNEL_RUST_ENVIRONMENT "")
 if(BROOK_KERNEL_OPTIMIZE_SIZE)
     list(APPEND BROOK_KERNEL_RUST_ENVIRONMENT "CARGO_PROFILE_KERNEL_RELEASE_OPT_LEVEL=s")
 endif()
+# The test hook's export exists only with the crate feature, so default
+# kernels cannot contain it (the objects audit also rejects brook_rust_test_*
+# exports unless a test hook is on).
+set(BROOK_KERNEL_RUST_FEATURES "")
+if(BROOK_RUST_PANIC_TEST_HOOK)
+    list(APPEND BROOK_KERNEL_RUST_FEATURES "test-panic-hook")
+endif()
 brook_rust_staticlib(brook_rust_kernel
     CRATE brook_kernel
+    FEATURES ${BROOK_KERNEL_RUST_FEATURES}
     TRIPLE x86_64-unknown-none
     PROFILE "${BROOK_KERNEL_RUST_PROFILE}"
     ENVIRONMENT ${BROOK_KERNEL_RUST_ENVIRONMENT})
@@ -1063,7 +1075,7 @@ target_link_options(kernel PRIVATE "-Map=${BROOK_KERNEL_LINK_MAP}")
 # brook_rust_test_* exports are allowed only in kernels built with a test hook.
 set(BROOK_KERNEL_RUST_AUDIT_TEST_HOOKS "")
 foreach(test_hook BROOK_MAPPING_TEST_HOOKS BROOK_REGISTER_TEST_HOOKS BROOK_SCHED_START_TEST_HOOKS
-                  BROOK_AHCI_WRITE_TEST_HOOKS BROOK_USB_SEAL_TEST_HOOKS)
+                  BROOK_AHCI_WRITE_TEST_HOOKS BROOK_USB_SEAL_TEST_HOOKS BROOK_RUST_PANIC_TEST_HOOK)
     if(${test_hook})
         set(BROOK_KERNEL_RUST_AUDIT_TEST_HOOKS "--test-hooks")
     endif()

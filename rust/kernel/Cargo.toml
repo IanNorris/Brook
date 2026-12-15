@@ -10,5 +10,10 @@ crate-type = ["staticlib", "rlib"]
 [lints]
 workspace = true
 
+[features]
+# Test kernels only (CMake BROOK_RUST_PANIC_TEST_HOOK): adds
+# brook_rust_test_runtime_panic, which the kernel calls to prove the panic path.
+test-panic-hook = []
+
 [dependencies]
 brook_shared = { path = "../shared" }

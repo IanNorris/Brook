@@ -4,6 +4,7 @@ option(BROOK_MAPPING_TEST_HOOKS "Enable mapping fault barriers in test kernels o
 option(BROOK_IA32_ENTRY "Enable the mixed-mode IA-32 entry checkpoint" OFF)
 option(BROOK_REGISTER_TEST_HOOKS "Enable controlled kernel register probes in test kernels only" OFF)
 option(BROOK_USB_SEAL_TEST_HOOKS "Disposable QEMU USB-system seal write test (never use on hardware)" OFF)
+option(BROOK_RUST_PANIC_TEST_HOOK "Kernel calls a Rust export that panics, to prove the Rust panic path (QEMU test kernels only)" OFF)
 option(BROOK_SCHED_START_TEST_HOOKS "Force delayed-AP first-dispatch regression cases (test kernels only)" OFF)
 set(BROOK_SMP_BOOT_TEST_STAGE "0" CACHE STRING "Test-only AP3 delay: 0 disabled, 1 trampoline, 2 private stack")
 if(NOT BROOK_SMP_BOOT_TEST_STAGE MATCHES "^[012]$")
@@ -68,6 +69,7 @@ ExternalProject_Add(kernel
         -DBROOK_USB_SEAL_TEST_HOOKS=${BROOK_USB_SEAL_TEST_HOOKS}
         -DBROOK_IA32_ENTRY=${BROOK_IA32_ENTRY}
         -DBROOK_SCHED_START_TEST_HOOKS=${BROOK_SCHED_START_TEST_HOOKS}
+        -DBROOK_RUST_PANIC_TEST_HOOK=${BROOK_RUST_PANIC_TEST_HOOK}
         -DBROOK_SMP_BOOT_TEST_STAGE=${BROOK_SMP_BOOT_TEST_STAGE}
         -DBROOK_EEVDF_NORMAL_REQUEST_NS=${BROOK_EEVDF_NORMAL_REQUEST_NS}
     BUILD_ALWAYS  TRUE

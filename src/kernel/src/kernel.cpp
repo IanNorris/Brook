@@ -1,5 +1,9 @@
 #include "platform/identity.h"
 #include "brook_rust.h"
+#if defined(BROOK_RUST_PANIC_TEST_HOOK)
+// Feature-gated Rust export, kept out of the generated header.
+extern "C" [[noreturn]] void brook_rust_test_runtime_panic(void);
+#endif
 #include "ia32_policy.h"
 #include "platform/quirks.h"
 #include "cpu_idle_policy.h"
@@ -603,6 +607,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         const int32_t rustSelftest = brook_rust_runtime_selftest();
         if (rustSelftest != 0)
             KernelPanic("rust: selftest failed (%d)\n", rustSelftest);
+#if defined(BROOK_RUST_PANIC_TEST_HOOK)
+        // Test kernels only: prove the Rust panic path (smoke scenario rust-panic).
+        brook::SerialPrintf("rust: panic test hook armed\n");
+        brook_rust_test_runtime_panic();
+#endif
     }
 
     // Set up per-CPU kernel environment for SWAPGS.

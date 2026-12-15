@@ -22,3 +22,17 @@ pub extern "C" fn brook_rust_runtime_abi_version() -> u32 {
 pub extern "C" fn brook_rust_runtime_selftest() -> i32 {
     run_selftest() as i32
 }
+
+/// Test kernels only: panics through a real bounds check, so the boot proves
+/// that a Rust panic reaches the panic handler, brook_runtime_panic and
+/// KernelPanic with its message and location (scenario rust-panic).
+#[cfg(feature = "test-panic-hook")]
+// SAFETY: the only unsafe here is the `no_mangle` attribute, which publishes this symbol under an
+// unmangled name. The function takes no arguments and never returns, so there is no caller
+// contract; the brook_rust_test_ prefix keeps it out of kernels without a test hook (objects
+// audit), and the crate feature keeps it out of the archive entirely.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub extern "C" fn brook_rust_test_runtime_panic() -> ! {
+    crate::runtime::Selftest::panic_through_bounds_check()
+}
