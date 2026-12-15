@@ -151,7 +151,8 @@ add_executable(test_generic_startup "${BROOK_ROOT}/src/tests/test_generic_startu
 target_compile_options(test_generic_startup PRIVATE -Wall -Wextra -Werror -UNDEBUG -DBROOK_HOST_TEST -DBROOK_GENERIC_INSTALL -DBROOK_GENERIC_DELL_MEDIA
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
-target_include_directories(test_generic_startup PRIVATE "${BROOK_ROOT}/src/shared")
+# -iquote, not -I: src/shared/stdint.h would shadow libc++'s <stdint.h> for <cstdint>.
+target_compile_options(test_generic_startup PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 foreach(mode default early keyless recovery recovery-invalid recovery-early recovery-keyless
              failed-early degraded headless desktop-failed early-posix marker-directory marker-symlink
              marker-special marker-vnode-device optional-types identity identity-zero identity-symlink
@@ -164,7 +165,8 @@ target_compile_options(test_generic_startup_glass PRIVATE -Wall -Wextra -Werror 
     -DBROOK_GENERIC_DELL_MEDIA -DBROOK_GENERIC_DELL_GLASS
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-class-memaccess>"
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
-target_include_directories(test_generic_startup_glass PRIVATE "${BROOK_ROOT}/src/shared")
+# -iquote, not -I: src/shared/stdint.h would shadow libc++'s <stdint.h> for <cstdint>.
+target_compile_options(test_generic_startup_glass PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 foreach(mode default recovery headless desktop-failed glass-opt-out glass-no-intel glass-no-renderer glass-late-bootstrap glass-no-icd glass-stock-hasvk)
     add_test(NAME test_generic_startup_glass_${mode} COMMAND test_generic_startup_glass ${mode})
 endforeach()
@@ -182,7 +184,9 @@ add_host_test(test_signed_boot_pair
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
 target_include_directories(test_signed_boot_pair PRIVATE
-    "${BROOK_ROOT}/src/third_party/monocypher" "${BROOK_ROOT}/src/third_party/lz4" "${BROOK_ROOT}/src/shared")
+    "${BROOK_ROOT}/src/third_party/monocypher" "${BROOK_ROOT}/src/third_party/lz4")
+# -iquote, not -I: src/shared/stdint.h would shadow libc++'s <stdint.h> for <cstdint>.
+target_compile_options(test_signed_boot_pair PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 target_include_directories(test_signed_boot_pair SYSTEM PRIVATE
     "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64")
 # Public test fixture key derived from the deterministic seed in the paired test.
@@ -1916,7 +1920,8 @@ target_compile_options(test_dell_update_transport PRIVATE -UNDEBUG -Wall -Wextra
 target_link_libraries(test_dell_update_transport PRIVATE bridge_v3_interop)
 add_test(NAME test_dell_update_transport COMMAND test_dell_update_transport)
 add_host_test(test_dell_receiver_scope)
-target_include_directories(test_dell_receiver_scope PRIVATE "${BROOK_ROOT}/src/shared")
+# -iquote, not -I: src/shared/stdint.h would shadow libc++'s <stdint.h> for <cstdint>.
+target_compile_options(test_dell_receiver_scope PRIVATE "-iquote${BROOK_ROOT}/src/shared")
 target_compile_options(test_dell_receiver_scope PRIVATE -UNDEBUG)
 
 # Boot-stick self-update core (tools/rtx_stick_update.h) and loader set choice.
