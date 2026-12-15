@@ -50,6 +50,12 @@ KERNEL_ELF="${BUILD_DIR}/kernel/BROOK.elf"
 ENTRY_AUDIT="${BUILD_DIR}/entry-state-audit.json"
 SCHED_AUDIT="${BUILD_DIR}/scheduler-start-audit.json"
 AUDIT_STAMP="${BUILD_DIR}/kernel-audits.sha256"
+# -O0 code does not inline the TLB IPI callee into a leaf, so the entry audit models it by call-graph
+# closure there. Release keeps the strict leaf model.
+ENTRY_AUDIT_MODE=()
+if [[ "${BUILD_TYPE_LOWER}" == "debug" ]]; then
+    ENTRY_AUDIT_MODE=(--unoptimized)
+fi
 PYTHON=$(command -v python3)
 AUDIT_PYTHON=("${PYTHON}")
 
@@ -82,7 +88,7 @@ else
     rm -f "${AUDIT_STAMP}"
     echo "Auditing compiled entry/return templates..."
     "${AUDIT_PYTHON[@]}" "${SCRIPT_DIR}/audit_entry_state.py" \
-        "${KERNEL_ELF}" --mutations \
+        "${KERNEL_ELF}" --mutations "${ENTRY_AUDIT_MODE[@]}" \
         --output "${ENTRY_AUDIT}" >"${BUILD_DIR}/entry-state-audit.log"
     echo "Entry audit passed for supported templates (coverage: ${ENTRY_AUDIT})."
     "${AUDIT_PYTHON[@]}" "${SCRIPT_DIR}/audit_scheduler_start.py" \

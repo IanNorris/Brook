@@ -10,7 +10,10 @@ import json
 from pathlib import Path
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
-from capstone.x86 import X86_OP_IMM
+from capstone.x86 import (
+    X86_GRP_3DNOW, X86_GRP_AVX, X86_GRP_AVX2, X86_GRP_AVX512, X86_GRP_FPU, X86_GRP_MMX, X86_GRP_SSE1,
+    X86_GRP_SSE2, X86_GRP_SSE3, X86_GRP_SSE41, X86_GRP_SSE42, X86_GRP_SSE4A, X86_GRP_SSSE3,
+    X86_GRP_XOP, X86_OP_IMM)
 from elftools.elf.elffile import ELFFile
 
 REGS = "rax rbx rcx rdx rsi rdi rbp r8 r9 r10 r11 r12 r13 r14 r15".split()
@@ -239,6 +242,90 @@ def scalar_leaf(path, address, mutation=None):
         return {"function": symbol.name, "instructions": len(ins),
                 "proof": "bounded scalar leaf; no calls, external branches or FPU/vector instructions"}
 
+VECTOR_GROUPS = {X86_GRP_3DNOW, X86_GRP_AVX, X86_GRP_AVX2, X86_GRP_AVX512, X86_GRP_FPU, X86_GRP_MMX,
+                 X86_GRP_SSE1, X86_GRP_SSE2, X86_GRP_SSE3, X86_GRP_SSE41, X86_GRP_SSE42, X86_GRP_SSE4A,
+                 X86_GRP_SSSE3, X86_GRP_XOP}
+# Scalar fences are classified as SSE by Capstone but preserve registers and FPU state.
+SCALAR_FENCES = {"mfence", "lfence", "sfence"}
+CLOSURE_FUNCTION_LIMIT = 64  # a handler that fans out further needs an explicit review
+
+
+def scalar_closure(path, address, mutation=None):
+    """Unoptimized (-O0) form of scalar_leaf: the non-XSAVE TLB callee is not a leaf there.
+
+    At -O0 the callee keeps a frame and calls its helpers instead of inlining them, so the
+    leaf model's "no calls, only these mnemonics" rule cannot hold. The property the leaf
+    model protects is that nothing reachable runs vector/FPU instructions without an XSAVE
+    image. So follow every direct call or tail jump out of the callee and require that each
+    reached function is a bounded ELF symbol that decodes completely, has no vector/FPU/MMX
+    instruction, and makes no indirect call or jump. Release builds keep the stricter leaf
+    model; build.sh selects this one only for unoptimized kernels.
+    """
+    with path.open("rb") as stream:
+        elf = ELFFile(stream)
+        symbols = elf.get_section_by_name(".symtab")
+        by_address = {s["st_value"]: s for s in symbols.iter_symbols()
+                      if s["st_info"]["type"] == "STT_FUNC" and s["st_size"]}
+
+        def body(target):
+            symbol = by_address.get(target)
+            if symbol is None:
+                raise Invalid(f"TLB closure callee {target:#x} lacks a bounded ELF function")
+            section = elf.get_section(symbol["st_shndx"])
+            offset = target - section["sh_addr"]
+            return symbol, bytearray(section.data()[offset:offset + symbol["st_size"]])
+
+        pending, reached, root_name = [address], {}, None
+        while pending:
+            target = pending.pop()
+            if target in reached:
+                continue
+            if len(reached) >= CLOSURE_FUNCTION_LIMIT:
+                raise Invalid("TLB closure exceeds the reviewed function limit")
+            symbol, data = body(target)
+            if target == address:
+                root_name = symbol.name
+                if mutation:
+                    data = bytearray(_mutate_closure_root(data, target, mutation))
+            ins = list(DECODER.disasm(bytes(data), target))
+            if sum(x.size for x in ins) != len(data):
+                raise Invalid(f"incomplete decode in TLB closure: {symbol.name}")
+            for x in ins:
+                if x.mnemonic not in SCALAR_FENCES and VECTOR_GROUPS & set(x.groups):
+                    raise Invalid(f"TLB closure vector/FPU instruction in {symbol.name}: {x.mnemonic} {x.op_str}")
+                if x.mnemonic == "call" or x.mnemonic == "jmp":
+                    if len(x.operands) != 1 or x.operands[0].type != X86_OP_IMM:
+                        raise Invalid(f"TLB closure indirect {x.mnemonic} in {symbol.name}")
+                    destination = x.operands[0].imm & ((1 << 64) - 1)
+                    inside = target <= destination < target + len(data)
+                    if x.mnemonic == "call" or not inside:
+                        pending.append(destination)
+            if target == address and not any(x.mnemonic == "ret" for x in ins):
+                raise Invalid("TLB closure root has no return")
+            reached[target] = symbol.name
+    return {"function": root_name, "functions_reached": len(reached),
+            "proof": "unoptimized: every function reachable by direct call has no vector/FPU instruction "
+                     "and no indirect branch"}
+
+
+def _mutate_closure_root(data, address, mutation):
+    original = list(DECODER.disasm(bytes(data), address))
+    if mutation == "vector-clobber":
+        if bytes(data[:4]) != b"\x55\x48\x89\xe5":
+            raise RuntimeError("scalar mutation prologue fixture changed")
+        return b"\x66\x0f\xef\xc0" + bytes(data[4:])  # PXOR XMM0,XMM0
+    if mutation == "missing-return":
+        target = next(x for x in original if x.mnemonic == "ret")
+        replacement = b"\x90" * target.size
+    else:
+        # callee-call: a call to an address that is no bounded function; external-branch: a tail jump there.
+        target = next(x for x in original if x.mnemonic == "call")
+        opcode = b"\xe8" if mutation == "callee-call" else b"\xe9"
+        displacement = (address + len(data) + 1) - (target.address + 5)
+        replacement = opcode + displacement.to_bytes(4, "little", signed=True)
+    position = target.address - address
+    return bytes(data[:position]) + replacement + bytes(data[position + target.size:])
+
 
 def mutation_checks(name, data, instructions, vector, profile="irq", probe_target=None, targets=None):
     """Decode mutated machine bytes and require the audit to reject them."""
@@ -333,6 +420,8 @@ def main():
     parser.add_argument("elf", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--unoptimized", action="store_true",
+                        help="-O0 kernel: model the TLB callee by call-graph closure instead of as a scalar leaf")
     parser.add_argument("--require-all", action="store_true", help="Fail if any return path is unsupported")
     args = parser.parse_args()
     report = {"elf": str(args.elf.resolve()), "sha256": hashlib.sha256(args.elf.read_bytes()).hexdigest(),
@@ -390,14 +479,15 @@ def main():
             if name == "ExceptionStub128" and int(result["call_target"], 16) != symbols.get("HandleIa32Int80"):
                 raise Invalid("int80 dispatch target changed")
             if profile == "tlb":
-                result["scalar_callee"] = scalar_leaf(args.elf, int(result["call_target"], 16))
+                scalar_check = scalar_closure if args.unoptimized else scalar_leaf
+                result["scalar_callee"] = scalar_check(args.elf, int(result["call_target"], 16))
             report["checked"].append({"function": name, **result})
             if args.mutations:
                 report["mutations"].extend(mutation_checks(name, data, ins, vector, profile, irq_signal_probe, targets))
                 if profile == "tlb":
                     for mutation in ("vector-clobber", "callee-call", "external-branch", "missing-return"):
                         try:
-                            scalar_leaf(args.elf, int(result["call_target"], 16), mutation)
+                            scalar_check(args.elf, int(result["call_target"], 16), mutation)
                         except Invalid:
                             report["mutations"].append({"function": result["scalar_callee"]["function"],
                                                         "mutation": mutation, "rejected": True})
