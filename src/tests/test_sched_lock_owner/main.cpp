@@ -18,7 +18,13 @@ constexpr unsigned SpinsBeforeSleep = 64;
 // wraps exactly once, early in the run. Contention is forced by the first-ticket hold
 // below, so the count only sets how long the run keeps hammering; a floor on the waiter
 // counts guards that the contended path really ran.
-constexpr unsigned CpuCount = 8, AcquisitionsPerCpu = 1000, TotalAcquisitions = CpuCount * AcquisitionsPerCpu;
+// Phase one keeps the queue full (forced contention, 8 x 40 handoffs, which crosses the
+// ticket wrap in its first 50). Phase two runs on one thread after all others have finished,
+// so the queue is empty and every TicketTryClaim must succeed: spacing acquisitions out with
+// sleeps does not do this under load, where sleeping threads wake together. Both phases are
+// short because under heavy host load every contended handoff costs a scheduler wake-up.
+constexpr unsigned CpuCount = 8, ContendedPerCpu = 40, UncontendedTryClaims = 30;
+constexpr unsigned TotalAcquisitions = CpuCount * ContendedPerCpu + UncontendedTryClaims;
 // Every thread but the first-ticket holder must wait at least once.
 constexpr unsigned MinimumContendedWaits = CpuCount - 1;
 constexpr auto WaitSleep = std::chrono::microseconds(50);
@@ -98,7 +104,7 @@ int main(){
     // thread has started waiting for it. A plain start barrier is not enough: on an
     // oversubscribed host the first thread to be scheduled finishes all its acquisitions
     // before the others run, and the contended path this test exists for never executes.
-    std::atomic<unsigned> arrived{0},waitersReady{0};
+    std::atomic<unsigned> arrived{0},waitersReady{0},tryClaimSuccesses{0},othersFinished{0};
     const uint32_t firstTicketValue=next;
     uint32_t firstTickets[CpuCount];
     for(unsigned cpu=0;cpu<CpuCount;++cpu)threads.emplace_back([&,cpu]{
@@ -106,10 +112,13 @@ int main(){
         arrived.fetch_add(1);
         // Yield only (no sleep): a sleeping thread would wake after the others finished.
         while(arrived.load()<CpuCount)std::this_thread::yield();
-        for(unsigned i=0;i<AcquisitionsPerCpu;++i){
+        const unsigned acquisitions=ContendedPerCpu+(cpu==0?UncontendedTryClaims:0);
+        for(unsigned i=0;i<acquisitions;++i){
+            if(i==ContendedPerCpu){unsigned idleSpins=0;while(othersFinished.load()<CpuCount-1)BackOff(idleSpins);}
             uint32_t ticket=0;bool claimed=false;
             if(i==0)ticket=firstTickets[cpu];
-            else if(i%3==0)claimed=TicketTryClaim(&next,&head,[&](uint32_t t){unsigned spins=0;while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=t)BackOff(spins);},TicketNoHook{},[&](uint32_t t){ticket=t;});
+            else if(i%3==0||i>=ContendedPerCpu){claimed=TicketTryClaim(&next,&head,[&](uint32_t t){unsigned spins=0;while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=t)BackOff(spins);},TicketNoHook{},[&](uint32_t t){ticket=t;});
+                if(claimed)tryClaimSuccesses.fetch_add(1);}
             if(!claimed){if(i!=0)ticket=__atomic_fetch_add(&next,1,__ATOMIC_RELAXED);bool waiting=false;unsigned spins=0;
                 while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=ticket){
                     if(!waiting){concurrent.Waiting(cpu);waiting=true;if(i==0)waitersReady.fetch_add(1);}
@@ -123,6 +132,7 @@ int main(){
             CHECK(active.fetch_sub(1)==1);concurrent.Releasing(cpu,ticket);
             __atomic_fetch_add(&head,1,__ATOMIC_RELEASE);
         }
+        if(cpu!=0)othersFinished.fetch_add(1);
     });
     for(auto& thread:threads)thread.join();concurrent.Mode(false);concurrent.Read(8,&snap);
     CHECK(protectedValue==TotalAcquisitions && !snap.owner && !snap.enabled && !snap.saturated && next==head);
@@ -135,5 +145,7 @@ int main(){
     for(unsigned c=0;c<CpuCount;++c){waits+=snap.cpu[c].waits;observations+=snap.cpu[c].observations;}
     std::printf("contention: waits=%llu observations=%llu\n",(unsigned long long)waits,(unsigned long long)observations);
     CHECK(waits>=MinimumContendedWaits && observations>=MinimumContendedWaits);
+    std::printf("try-claim successes=%u\n",tryClaimSuccesses.load());
+    CHECK(tryClaimSuccesses.load()>=UncontendedTryClaims); // the solo phase cannot fail a claim
     std::printf("READY_LOCK_OWNER %s\n",failures.load()?"FAIL":"PASS");return failures?1:0;
 }
