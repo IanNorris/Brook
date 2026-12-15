@@ -151,14 +151,21 @@ ExpectedArtifacts=(
 # Coordinator-accepted exception B1 (port DB blocker B1): at c7b6f08d1 the
 # generic Dell loader does not build because src/bootloader/src/main.cpp:540
 # and :545 use WipeVolumeKeyPage, undeclared in that build. It is accepted
-# only for the 'generic' configuration and only when the build's errors are
-# exactly that signature. Any other generic failure fails. Once BROOKGEN
+# only for the 'generic' configuration, only when configure succeeded, and
+# only when the build (run with ninja -k 0, so every failing target is
+# reported) failed exactly one target, the generic main.cpp object, with
+# exactly these compiler diagnostics: every error, fatal error and error
+# count line is compared, in order, with paths reduced to file names. Any
+# other generic failure fails. Once BROOKGEN
 # builds on a side, that side's manifest carries its hash, so a one-sided fix
 # differs from the other side and fails; when it builds on both, the
 # exception simply stops applying.
 AcceptedExceptionConfiguration=generic
 AcceptedExceptionId=B1
-AcceptedExceptionSignature=$'main.cpp:540:13: error: use of undeclared identifier \'WipeVolumeKeyPage\'\nmain.cpp:545:9: error: use of undeclared identifier \'WipeVolumeKeyPage\''
+AcceptedExceptionSignature=$'FAILED: CMakeFiles/bootloader_generic_dell.dir/src/main.cpp.obj\nmain.cpp:540:13: error: use of undeclared identifier \'WipeVolumeKeyPage\'\nmain.cpp:545:9: error: use of undeclared identifier \'WipeVolumeKeyPage\'\n2 errors generated.'
+# Bumped whenever the build or comparison rules change, so old cache
+# entries are not reused.
+GateRevision=2
 LoaderBuildFailedExit=5
 
 # Cache entries are keyed by commit and by everything else that shapes the
@@ -166,7 +173,7 @@ LoaderBuildFailedExit=5
 ToolchainIdentity="$(clang --version | head -1; lld-link --version | head -1; cmake --version | head -1)"
 ConfigurationKey="$( { declare -f configuration_options configuration_targets
     printf '%s\n' "${CommonOptions[@]}" "${ProtectedOptions[@]}" "${GenericOptions[@]}" "$ToolchainIdentity" \
-        "${ExpectedArtifacts[@]}" "$AcceptedExceptionId" "$AcceptedExceptionSignature"
+        "${ExpectedArtifacts[@]}" "$AcceptedExceptionId" "$AcceptedExceptionSignature" "$GateRevision"
     } | sha256sum | cut -c1-16)"
 
 exec 9>"$GateDirectory/lock"
@@ -183,9 +190,15 @@ prepare_source() {
 }
 
 
-# The build log's distinct error lines, with paths reduced to file names.
+# The build log's failure signature: every failed ninja target and every
+# compiler or linker diagnostic of error severity (error, fatal error, the
+# "N errors generated." count), in log order, with paths reduced to file
+# names. Anything not exactly the accepted signature fails.
 error_signature() {
-    grep -o '[^/ ]*: error: .*' "$1" | sort -u
+    grep -E '^FAILED: |(^|[: ])(fatal )?error: |^[0-9]+ errors? generated\.' "$1" |
+        sed -E -e 's/^FAILED: (\[code=[0-9]+\] )?/FAILED: /' -e 's/ +$//' \
+               -e '/^FAILED: /!s#^[^ :]*/##' \
+               -e '/^FAILED: /!s#^.*[ ]([^ /]*/)*([^ /]+:[0-9]+:[0-9]+: )#\2#'
 }
 
 # Builds every configuration at the checked-out commit into $1 as
@@ -202,13 +215,17 @@ build_loaders() {
         log="$output/$configuration.log"
         mkdir -p "$output/$configuration"
         # shellcheck disable=SC2046 # options are single words by construction
-        if cmake -S "$SourceTree/src/bootloader" -B "$BuildTree" -G Ninja \
+        if ! cmake -S "$SourceTree/src/bootloader" -B "$BuildTree" -G Ninja \
                 -DCMAKE_TOOLCHAIN_FILE="$SourceTree/cmake/toolchains/uefi-x86_64-clang.cmake" \
                 -DCMAKE_BUILD_TYPE=Release -DBROOK_ROOT="$SourceTree" \
-                "${CommonOptions[@]}" $(configuration_options "$configuration") > "$log" 2>&1 &&
-            cmake --build "$BuildTree" --parallel "$BuildJobs" \
+                "${CommonOptions[@]}" $(configuration_options "$configuration") > "$log" 2>&1; then
+            echo "loader-hash: FAIL: configuration '$configuration' does not configure; see $log" >&2
+            exit "$LoaderBuildFailedExit"
+        fi
+        # shellcheck disable=SC2046
+        if cmake --build "$BuildTree" --parallel "$BuildJobs" \
                 $(for target in $(configuration_targets "$configuration"); do echo --target "$target"; done) \
-                >> "$log" 2>&1; then
+                -- -k 0 >> "$log" 2>&1; then
             find "$BuildTree" -maxdepth 1 -name '*.efi' -exec cp {} "$output/$configuration/" \;
         elif [[ "$configuration" == "$AcceptedExceptionConfiguration" &&
                 "$(error_signature "$log")" == "$AcceptedExceptionSignature" ]]; then
@@ -239,6 +256,11 @@ validate_manifest() {
         echo "$artifact"
     done)"
     present="$(awk '$2 ~ /\.efi$/ {print $2}' "$manifest")"
+    # Zero or one exception marker, never more, and nothing else.
+    if (( $(grep -c '^ACCEPTED-EXCEPTION' "$manifest") > 1 )); then
+        echo "loader-hash: FAIL: $manifest holds more than one exception marker" >&2
+        exit "$LoaderBuildFailedExit"
+    fi
     if [[ "$present" != "$expected" ]] ||
        grep -v -E '^[0-9a-f]{64}  \./[a-z]+/[A-Z0-9]+\.efi$' "$manifest" |
            grep -vqx "ACCEPTED-EXCEPTION $AcceptedExceptionId $AcceptedExceptionConfiguration"; then
