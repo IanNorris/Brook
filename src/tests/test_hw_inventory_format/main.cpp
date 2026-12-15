@@ -17,7 +17,123 @@ static std::string Format(Space& s,bool extended,uint8_t bus=1,uint8_t dev=0,uin
 }
 static bool Has(const std::string& text,const char* needle){return text.find(needle)!=std::string::npos;}
 
+static void TestPciHeaderAndIdentity() {
+    using namespace hw_inventory_detail;
+    Space space;
+    space.d[0] = 0x220610de;
+    space.d[1] = 0x00100007;
+    space.d[2] = 0x030000a1;
+    space.d[3] = 0x00800000;
+    space.d[0x2c / 4] = 0x147e1043;
+    space.d[0x3c / 4] = 0x01ff;
+    const auto header = ReadPciFunctionHeader(space);
+    assert(header.vendorDevice == 0x220610de && header.commandStatus == 0x00100007);
+    assert(header.classRevision == 0x030000a1 && header.headerType == 0x80 && space.reads == 4);
+
+    char buffer[256];
+    HwText text(buffer, sizeof(buffer));
+    FormatPciIdentity(text, 0x2a, 0x1f, 7, header, PciEndpointHeader, space);
+    assert(std::string(buffer) == "pci 2a:1f.7 10de:2206 rev a1 class 030000 vga hdr 80 "
+                                  "subsys 1043:147e cmd 0007 sts 0010 intpin 1 intline 255\n");
+    assert(space.reads == 6);
+}
+
+static void TestPciBarsAndBridgeWindows() {
+    using namespace hw_inventory_detail;
+    Space space;
+    space.d[0x10 / 4] = 0xe000000c;
+    space.d[0x14 / 4] = 1;
+    space.d[0x24 / 4] = 4;
+    space.d[0x30 / 4] = 0xfff80001;
+    char buffer[512];
+    HwText bars(buffer, sizeof(buffer));
+    FormatPciBars(bars, PciEndpointHeader, space);
+    assert(std::string(buffer) == "  bar0 mem64 pref base 0x00000001e0000000 align_max 512MB\n"
+                                  "  bar5 mem64 nonpref base 0x0000000000000000 unassigned\n"
+                                  "  rom base 0xfff80000 enabled\n");
+    assert(space.reads == 7);
+
+    HwText window(buffer, sizeof(buffer));
+    FormatPciMemoryWindow(window, 0x1000, 0x1fff, 8);
+    FormatPciMemoryWindow(window, 0x2000, 0x1fff, 8);
+    assert(std::string(buffer) == "0x00001000-0x00001fff (4KB)\ndisabled\n");
+
+    space = {};
+    space.d[0x18 / 4] = 0x00030100;
+    space.d[0x1c / 4] = 0x0000f101;
+    space.d[0x20 / 4] = 0xf700f600;
+    space.d[0x24 / 4] = 0xf1f1e001;
+    space.d[0x28 / 4] = 1;
+    space.d[0x2c / 4] = 1;
+    space.d[0x30 / 4] = 0x00010001;
+    space.d[0x3c / 4] = 0x00180000;
+    HwText bridge(buffer, sizeof(buffer));
+    FormatPciBridgeWindows(bridge, space);
+    assert(std::string(buffer) == "  bridge pri 00 sec 01 sub 03\n"
+                                  "  window io 0x10000-0x1ffff\n"
+                                  "  window mem 0xf6000000-0xf70fffff (17MB)\n"
+                                  "  window pref64 0x00000001e0000000-0x00000001f1ffffff (288MB)\n"
+                                  "  bridge control 0018\n");
+    assert(space.reads == 8);
+}
+
+static void TestPciConventionalCapabilities() {
+    using namespace hw_inventory_detail;
+    Space space;
+    char buffer[512];
+    HwText express(buffer, sizeof(buffer));
+    space.d[0x44 / 4] = 1;
+    space.d[0x48 / 4] = 0x2020;
+    FormatPciExpressCapability(express, 0x40, 0x0192, space);
+    assert(std::string(buffer) == " v2 rc-endpoint mps_cap 256 mps 256 mrrs 512 slot");
+    assert(space.reads == 2);
+
+    HwText msiX(buffer, sizeof(buffer));
+    space.d[0x44 / 4] = 0x2003;
+    space.d[0x48 / 4] = 0x3005;
+    FormatPciMsiXCapability(msiX, 0x40, 0xc007, space);
+    assert(std::string(buffer) == " table_size 8 table bar3+0x2000 pba bar5+0x3000 enabled fn_masked");
+
+    space.reads = 0;
+    space.d[0x14 / 4] = 0x43;
+    space.d[0x40 / 4] = 0xc0070011;
+    HwText capabilities(buffer, sizeof(buffer));
+    FormatPciCapabilities(capabilities, PciCardBusHeader, 0, space);
+    assert(space.reads == 0 && capabilities.length() == 0);
+    FormatPciCapabilities(capabilities, PciCardBusHeader, PciStatusHasCapabilities, space);
+    assert(space.reads == 4);
+    assert(std::string(buffer) ==
+           "  cap 40 msix id 11 table_size 8 table bar3+0x2000 pba bar5+0x3000 enabled fn_masked\n");
+}
+
+static void TestPciExtendedCapabilities() {
+    using namespace hw_inventory_detail;
+    Space space;
+    space.d[0x104 / 4] = 0x3ff0;
+    space.d[0x108 / 4] = 0x0821;
+    char buffer[512];
+    HwText resizableBar(buffer, sizeof(buffer));
+    FormatResizableBarCapability(resizableBar, 0x100, space);
+    const char* payload = " bars 1\n    rebar bar1 current 256MB supported_mask 0x3ff range 1MB..512MB\n";
+    assert(std::string(buffer) == payload && space.reads == 3);
+
+    space.reads = 0;
+    space.d[0x100 / 4] = 0x11010015;
+    space.d[0x110 / 4] = 0x1002000d;
+    space.d[0x114 / 4] = 0x1234abcd;
+    HwText extended(buffer, sizeof(buffer));
+    FormatPciExtendedCapabilities(extended, space);
+    assert(std::string(buffer) == std::string("  ecap 100 rebar id 0015 v1") + payload +
+                                  "  ecap 110 acs id 000d v2 cap abcd ctl 1234\n");
+    assert(space.reads == 6);
+}
+
 int main() {
+    TestPciHeaderAndIdentity();
+    TestPciBarsAndBridgeWindows();
+    TestPciConventionalCapabilities();
+    TestPciExtendedCapabilities();
+
     // RTX 3080-like endpoint: 32-bit BAR0, 64-bit prefetchable BAR1 and BAR3, I/O BAR5.
     Space gpu;
     gpu.d[0]=0x220610de;gpu.d[1]=0x00100007;gpu.d[2]=0x030000a1;gpu.d[3]=0x00800000;

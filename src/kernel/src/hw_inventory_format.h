@@ -84,144 +84,495 @@ inline const char* HwCapName(unsigned id) {
         case 0x12:return "sata";case 0x13:return "af";case 0x14:return "ea";default:return "cap";}
 }
 
-// Read must provide uint32_t operator()(uint16_t dwordAlignedOffset). Offsets
-// at or above 0x100 are requested only when extended is true.
-template<class Read>
-void HwFormatPciFunction(HwText& t,uint8_t bus,uint8_t dev,uint8_t fn,Read read,bool extended) {
-    const uint32_t id=read(0x00),cmdsts=read(0x04),cls=read(0x08),misc=read(0x0c);
-    const uint8_t header=uint8_t(misc>>16)&0x7f;
-    t.str("pci ");t.hex(bus,2);t.ch(':');t.hex(dev,2);t.ch('.');t.hex(fn,1);
-    t.ch(' ');t.hex(id&0xffff,4);t.ch(':');t.hex(id>>16,4);
-    t.str(" rev ");t.hex(cls&0xff,2);t.str(" class ");t.hex(cls>>8,6);
-    t.ch(' ');t.str(HwPciClassName(uint8_t(cls>>24),uint8_t(cls>>16)));
-    t.str(" hdr ");t.hex(uint8_t(misc>>16),2);
-    if(header==0){const uint32_t s=read(0x2c);t.str(" subsys ");t.hex(s&0xffff,4);t.ch(':');t.hex(s>>16,4);}
-    t.str(" cmd ");t.hex(cmdsts&0xffff,4);t.str(" sts ");t.hex(cmdsts>>16,4);
-    const uint32_t irq=read(0x3c);
-    t.str(" intpin ");t.dec((irq>>8)&0xff);t.str(" intline ");t.dec(irq&0xff);
+namespace hw_inventory_detail {
+
+constexpr uint16_t PciVendorDeviceOffset = 0x00;
+constexpr uint16_t PciCommandStatusOffset = 0x04;
+constexpr uint16_t PciClassRevisionOffset = 0x08;
+constexpr uint16_t PciHeaderTypeRegisterOffset = 0x0c;
+constexpr uint16_t PciBarOffset = 0x10;
+constexpr uint16_t PciCardBusCapabilityOffset = 0x14;
+constexpr uint16_t PciBridgeBusNumbersOffset = 0x18;
+constexpr uint16_t PciBridgeIoWindowOffset = 0x1c;
+constexpr uint16_t PciBridgeMemoryWindowOffset = 0x20;
+constexpr uint16_t PciBridgePrefetchWindowOffset = 0x24;
+constexpr uint16_t PciBridgePrefetchBaseUpperOffset = 0x28;
+constexpr uint16_t PciBridgePrefetchLimitUpperOffset = 0x2c;
+constexpr uint16_t PciSubsystemOffset = 0x2c;
+constexpr uint16_t PciBridgeIoUpperOffset = 0x30;
+constexpr uint16_t PciExpansionRomOffset = 0x30;
+constexpr uint16_t PciCapabilityOffset = 0x34;
+constexpr uint16_t PciBridgeControlOffset = 0x3c;
+constexpr uint16_t PciInterruptOffset = 0x3c;
+
+constexpr unsigned PciByteBits = 8;
+constexpr unsigned PciWordBits = 16;
+constexpr unsigned PciRegisterBits = 32;
+constexpr unsigned PciRegisterBytes = 4;
+constexpr uint32_t PciByteMask = 0xff;
+constexpr uint32_t PciWordMask = 0xffff;
+constexpr unsigned PciClassShift = 24;
+constexpr unsigned PciSubclassShift = 16;
+constexpr unsigned PciHeaderTypeShift = 16;
+constexpr uint8_t PciHeaderKindMask = 0x7f;
+constexpr uint8_t PciEndpointHeader = 0;
+constexpr uint8_t PciBridgeHeader = 1;
+constexpr uint8_t PciCardBusHeader = 2;
+constexpr unsigned PciEndpointBarCount = 6;
+constexpr unsigned PciBridgeBarCount = 2;
+constexpr uint32_t PciBarIo = 1;
+constexpr uint32_t PciBarIoAddressMask = ~3u;
+constexpr unsigned PciBarMemoryTypeShift = 1;
+constexpr uint32_t PciBarMemoryTypeMask = 3;
+constexpr unsigned PciBarMemory20 = 1;
+constexpr unsigned PciBarMemory64 = 2;
+constexpr uint32_t PciBarPrefetchable = 8;
+constexpr uint32_t PciBarMemoryAddressMask = ~0xfu;
+constexpr uint32_t PciRomAddressMask = ~0x7ffu;
+constexpr uint32_t PciRomEnabled = 1;
+
+constexpr uint32_t PciIoWindowAddressMask = 0xf0;
+constexpr uint32_t PciIoWindowLimitLowBits = 0xfff;
+constexpr uint32_t PciMemoryWindowAddressMask = 0xfff0;
+constexpr uint32_t PciMemoryWindowLimitLowBits = 0xfffff;
+constexpr uint32_t PciWindowTypeMask = 0xf;
+constexpr uint32_t PciIoWindow32 = 1;
+constexpr uint32_t PciPrefetchWindow64 = 1;
+
+constexpr uint32_t PciStatusHasCapabilities = 1u << 20;
+constexpr uint8_t PciCapabilityStart = 0x40;
+constexpr uint8_t PciCapabilityPointerMask = 0xfc;
+constexpr unsigned PciCapabilityVisitLimit = 48;
+constexpr unsigned PciCapabilityFirstPayloadOffset = 4;
+constexpr unsigned PciCapabilitySecondPayloadOffset = 8;
+constexpr unsigned PciPowerManagementCapability = 0x01;
+constexpr unsigned PciMsiCapability = 0x05;
+constexpr unsigned PciBridgeSubsystemIdCapability = 0x0d;
+constexpr unsigned PciExpressCapability = 0x10;
+constexpr unsigned PciMsiXCapability = 0x11;
+constexpr uint16_t PciPowerManagementVersionMask = 7;
+constexpr uint32_t PciPowerStateMask = 3;
+constexpr uint16_t PciMsi64Bit = 1u << 7;
+constexpr uint16_t PciMsiMaskable = 1u << 8;
+constexpr uint16_t PciMsiEnabled = 1;
+constexpr unsigned PciMsiVectorsEnabledShift = 4;
+constexpr unsigned PciMsiVectorsCapableShift = 1;
+constexpr uint16_t PciMsiVectorExponentMask = 7;
+constexpr uint16_t PciMsiXTableSizeMask = 0x7ff;
+constexpr uint32_t PciMsiXBarIndexMask = 7;
+constexpr uint16_t PciMsiXEnabled = 1u << 15;
+constexpr uint16_t PciMsiXFunctionMasked = 1u << 14;
+constexpr unsigned PciExpressTypeShift = 4;
+constexpr uint16_t PciExpressTypeMask = 0xf;
+constexpr uint16_t PciExpressVersionMask = 0xf;
+constexpr uint16_t PciExpressSlotImplemented = 1u << 8;
+constexpr unsigned PciExpressRootComplexEndpoint = 9;
+constexpr unsigned PciExpressRootComplexEventCollector = 10;
+constexpr unsigned PciExpressMinimumPayloadBytes = 128;
+constexpr uint32_t PciExpressPayloadExponentMask = 7;
+constexpr unsigned PciExpressPayloadSizeShift = 5;
+constexpr unsigned PciExpressReadRequestSizeShift = 12;
+constexpr uint32_t PciExpressLinkSpeedMask = 0xf;
+constexpr unsigned PciExpressLinkWidthShift = 4;
+constexpr uint32_t PciExpressLinkWidthMask = 0x3f;
+constexpr unsigned PciExpressAspmSupportShift = 10;
+constexpr uint32_t PciExpressAspmSupportMask = 3;
+constexpr unsigned PciExpressLinkCapabilitiesOffset = 0x0c;
+constexpr unsigned PciExpressLinkStatusRegisterOffset = 0x10;
+
+constexpr uint16_t PciExtendedCapabilityStart = 0x100;
+constexpr uint16_t PciExtendedConfigBytes = 0x1000;
+constexpr unsigned PciExtendedCapabilityVisitLimit = 96;
+constexpr uint32_t PciUnreadableRegister = 0xffffffffu;
+constexpr unsigned PciExtendedCapabilityVersionMask = 0xf;
+constexpr unsigned PciExtendedCapabilityNextShift = 20;
+constexpr uint16_t PciExtendedCapabilityPointerMask = 0xffc;
+constexpr unsigned PciVendorSpecificCapability = 0x0b;
+constexpr unsigned PciAccessControlServicesCapability = 0x0d;
+constexpr unsigned PciSingleRootIoVirtualizationCapability = 0x10;
+constexpr unsigned PciResizableBarCapability = 0x15;
+constexpr unsigned PciDesignatedVendorSpecificCapability = 0x23;
+constexpr unsigned PciVirtualFunctionResizableBarCapability = 0x24;
+constexpr unsigned PciSriovVfCountsOffset = 0x0c;
+constexpr uint32_t PciVendorSpecificRevisionMask = 0xf;
+constexpr unsigned PciVendorSpecificLengthShift = 20;
+constexpr unsigned PciResizableBarCapabilityOffset = 4;
+constexpr unsigned PciResizableBarControlOffset = 8;
+constexpr unsigned PciResizableBarEntryBytes = 8;
+constexpr unsigned PciResizableBarCountShift = 5;
+constexpr uint32_t PciResizableBarCountMask = 7;
+constexpr unsigned PciResizableBarSupportedSizeShift = 4;
+constexpr unsigned PciResizableBarLowSizeBitCount = 28;
+constexpr int PciResizableBarSizeBitCount = 44;
+constexpr uint32_t PciResizableBarIndexMask = 7;
+constexpr unsigned PciResizableBarMinimumSizeShift = 20;
+constexpr uint32_t PciResizableBarCurrentSizeMask = 0x3f;
+
+struct PciFunctionHeader {
+    uint32_t vendorDevice;
+    uint32_t commandStatus;
+    uint32_t classRevision;
+    uint8_t headerType;
+};
+
+template <class Read>
+PciFunctionHeader ReadPciFunctionHeader(Read& read) {
+    return {read(PciVendorDeviceOffset), read(PciCommandStatusOffset), read(PciClassRevisionOffset),
+            uint8_t(read(PciHeaderTypeRegisterOffset) >> PciHeaderTypeShift)};
+}
+
+template <class Read>
+void FormatPciIdentity(HwText& t, uint8_t bus, uint8_t dev, uint8_t fn, const PciFunctionHeader& registers,
+                       uint8_t header, Read& read) {
+    t.str("pci ");
+    t.hex(bus, 2);
+    t.ch(':');
+    t.hex(dev, 2);
+    t.ch('.');
+    t.hex(fn, 1);
+    t.ch(' ');
+    t.hex(registers.vendorDevice & PciWordMask, 4);
+    t.ch(':');
+    t.hex(registers.vendorDevice >> PciWordBits, 4);
+    t.str(" rev ");
+    t.hex(registers.classRevision & PciByteMask, 2);
+    t.str(" class ");
+    t.hex(registers.classRevision >> PciByteBits, 6);
+    t.ch(' ');
+    t.str(HwPciClassName(uint8_t(registers.classRevision >> PciClassShift),
+                         uint8_t(registers.classRevision >> PciSubclassShift)));
+    t.str(" hdr ");
+    t.hex(registers.headerType, 2);
+    if (header == PciEndpointHeader) {
+        const uint32_t subsystem = read(PciSubsystemOffset);
+        t.str(" subsys ");
+        t.hex(subsystem & PciWordMask, 4);
+        t.ch(':');
+        t.hex(subsystem >> PciWordBits, 4);
+    }
+    t.str(" cmd ");
+    t.hex(registers.commandStatus & PciWordMask, 4);
+    t.str(" sts ");
+    t.hex(registers.commandStatus >> PciWordBits, 4);
+    const uint32_t irq = read(PciInterruptOffset);
+    t.str(" intpin ");
+    t.dec((irq >> PciByteBits) & PciByteMask);
+    t.str(" intline ");
+    t.dec(irq & PciByteMask);
     t.end();
+}
 
-    const unsigned bars=header==0?6:header==1?2:0;
-    for(unsigned i=0;i<bars;++i) {
-        const uint32_t lo=read(uint16_t(0x10+i*4));
-        if(!lo)continue; // unimplemented or unassigned 32-bit BAR
-        t.str("  bar");t.dec(i);t.ch(' ');
-        if(lo&1) {t.str("io base ");t.hx(lo&~3u,4);t.end();continue;}
-        const unsigned type=(lo>>1)&3;const bool pref=(lo&8)!=0;
-        uint64_t base=lo&~0xfull;
-        if(type==2 && i+1<bars){base|=uint64_t(read(uint16_t(0x10+(i+1)*4)))<<32;}
-        t.str(type==2?"mem64":type==1?"mem20":"mem32");t.str(pref?" pref":" nonpref");
-        t.str(" base ");t.hx(base,type==2?16:8);
-        if(base) {
-            // Alignment bounds the size from above (BARs are naturally aligned).
-            uint64_t align=base&(~base+1);t.str(" align_max ");t.size(align);
-        } else t.str(" unassigned");
-        t.end();
-        if(type==2)++i;
-    }
-    if(header==0) {
-        const uint32_t rom=read(0x30);
-        if(rom&~0x7ffu){t.str("  rom base ");t.hx(rom&~0x7ffu,8);t.str(rom&1?" enabled":" disabled");t.end();}
-    }
-    if(header==1) {
-        const uint32_t busses=read(0x18);
-        t.str("  bridge pri ");t.hex(busses&0xff,2);t.str(" sec ");t.hex((busses>>8)&0xff,2);
-        t.str(" sub ");t.hex((busses>>16)&0xff,2);t.end();
-        const uint32_t io=read(0x1c),ioUpper=read(0x30);
-        uint32_t ioBase=(io&0xf0)<<8,ioLimit=((io>>8)&0xf0)<<8|0xfff;
-        if((io&0xf)==1){ioBase|=(ioUpper&0xffff)<<16;ioLimit|=(ioUpper>>16)<<16;}
-        t.str("  window io ");
-        if(ioBase<=ioLimit){t.hx(ioBase,4);t.ch('-');t.hx(ioLimit,4);}else t.str("disabled");
-        t.end();
-        const uint32_t mem=read(0x20);
-        const uint32_t memBase=(mem&0xfff0)<<16,memLimit=((mem>>16)&0xfff0)<<16|0xfffff;
-        t.str("  window mem ");
-        if(memBase<=memLimit){t.hx(memBase,8);t.ch('-');t.hx(memLimit,8);t.str(" (");t.size(uint64_t(memLimit)-memBase+1);t.ch(')');}
-        else t.str("disabled");
-        t.end();
-        const uint32_t pref=read(0x24);
-        uint64_t prefBase=uint64_t(pref&0xfff0)<<16,prefLimit=uint64_t((pref>>16)&0xfff0)<<16|0xfffff;
-        const bool pref64=(pref&0xf)==1;
-        if(pref64){prefBase|=uint64_t(read(0x28))<<32;prefLimit|=uint64_t(read(0x2c))<<32;}
-        t.str("  window pref");t.str(pref64?"64 ":"32 ");
-        if(prefBase<=prefLimit){t.hx(prefBase,16);t.ch('-');t.hx(prefLimit,16);t.str(" (");t.size(prefLimit-prefBase+1);t.ch(')');}
-        else t.str("disabled");
-        t.end();
-        t.str("  bridge control ");t.hex(read(0x3c)>>16,4);t.end();
-    }
-
-    if(cmdsts&(1u<<20)) {
-        uint8_t ptr=uint8_t(read(header==2?0x14:0x34)&0xfc);
-        for(unsigned n=0;ptr>=0x40 && n<48;++n) {
-            const uint32_t h=read(ptr);const unsigned capId=h&0xff;const uint16_t control=uint16_t(h>>16);
-            t.str("  cap ");t.hex(ptr,2);t.ch(' ');t.str(HwCapName(capId));t.str(" id ");t.hex(capId,2);
-            if(capId==0x01){t.str(" ver ");t.dec(control&7);t.str(" state D");t.dec(read(uint16_t(ptr+4))&3);}
-            else if(capId==0x05) {
-                t.str(control&(1u<<7)?" 64bit":" 32bit");t.str(control&(1u<<8)?" maskable":"");
-                t.str(" vectors ");t.dec(1u<<((control>>4)&7));t.ch('/');t.dec(1u<<((control>>1)&7));
-                t.str(control&1?" enabled":" disabled");
-            } else if(capId==0x11) {
-                const uint32_t table=read(uint16_t(ptr+4)),pba=read(uint16_t(ptr+8));
-                t.str(" table_size ");t.dec((control&0x7ff)+1u);
-                t.str(" table bar");t.dec(table&7);t.str("+");t.hx(table&~7u);
-                t.str(" pba bar");t.dec(pba&7);t.str("+");t.hx(pba&~7u);
-                t.str(control&(1u<<15)?" enabled":" disabled");if(control&(1u<<14))t.str(" fn_masked");
-            } else if(capId==0x10) {
-                const unsigned type=(control>>4)&15;
-                t.str(" v");t.dec(control&15);t.ch(' ');t.str(HwPcieTypeName(type));
-                const uint32_t devCap=read(uint16_t(ptr+4)),devCtl=read(uint16_t(ptr+8));
-                t.str(" mps_cap ");t.dec(128u<<(devCap&7));t.str(" mps ");t.dec(128u<<((devCtl>>5)&7));
-                t.str(" mrrs ");t.dec(128u<<((devCtl>>12)&7));
-                if(type!=9 && type!=10) {
-                    const uint32_t linkCap=read(uint16_t(ptr+0x0c)),linkSta=read(uint16_t(ptr+0x10))>>16;
-                    t.str(" link_cap gen");t.dec(linkCap&15);t.str(" x");t.dec((linkCap>>4)&63);
-                    t.str(" link_sta gen");t.dec(linkSta&15);t.str(" x");t.dec((linkSta>>4)&63);
-                    t.str(" aspm_cap ");t.dec((linkCap>>10)&3);
-                }
-                if(control&(1u<<8))t.str(" slot");
-            } else if(capId==0x0d) {
-                const uint32_t s=read(uint16_t(ptr+4));t.str(" subsys ");t.hex(s&0xffff,4);t.ch(':');t.hex(s>>16,4);
-            }
+template <class Read>
+void FormatPciBars(HwText& t, uint8_t header, Read& read) {
+    const unsigned bars = header == PciEndpointHeader ? PciEndpointBarCount
+                          : header == PciBridgeHeader ? PciBridgeBarCount
+                                                      : 0;
+    for (unsigned i = 0; i < bars; ++i) {
+        const uint32_t lo = read(uint16_t(PciBarOffset + i * PciRegisterBytes));
+        if (!lo) continue; // unimplemented or unassigned 32-bit BAR
+        t.str("  bar");
+        t.dec(i);
+        t.ch(' ');
+        if (lo & PciBarIo) {
+            t.str("io base ");
+            t.hx(lo & PciBarIoAddressMask, 4);
             t.end();
-            ptr=uint8_t((h>>8)&0xfc);
+            continue;
+        }
+        const unsigned type = (lo >> PciBarMemoryTypeShift) & PciBarMemoryTypeMask;
+        const bool pref = (lo & PciBarPrefetchable) != 0;
+        uint64_t base = lo & PciBarMemoryAddressMask;
+        if (type == PciBarMemory64 && i + 1 < bars) {
+            base |= uint64_t(read(uint16_t(PciBarOffset + (i + 1) * PciRegisterBytes))) << PciRegisterBits;
+        }
+        t.str(type == PciBarMemory64 ? "mem64" : type == PciBarMemory20 ? "mem20" : "mem32");
+        t.str(pref ? " pref" : " nonpref");
+        t.str(" base ");
+        t.hx(base, type == PciBarMemory64 ? 16 : 8);
+        if (base) {
+            // Alignment bounds the size from above (BARs are naturally aligned).
+            uint64_t align = base & (~base + 1);
+            t.str(" align_max ");
+            t.size(align);
+        } else
+            t.str(" unassigned");
+        t.end();
+        if (type == PciBarMemory64) ++i;
+    }
+    if (header == PciEndpointHeader) {
+        const uint32_t rom = read(PciExpansionRomOffset);
+        if (rom & PciRomAddressMask) {
+            t.str("  rom base ");
+            t.hx(rom & PciRomAddressMask, 8);
+            t.str(rom & PciRomEnabled ? " enabled" : " disabled");
+            t.end();
         }
     }
+}
 
-    if(!extended)return;
-    uint16_t off=0x100;
-    for(unsigned n=0;off>=0x100 && off<0x1000 && n<96;++n) {
-        const uint32_t h=read(off);
-        if(!h || h==0xffffffffu)break;
-        const unsigned capId=h&0xffff;
-        t.str("  ecap ");t.hex(off,3);t.ch(' ');t.str(HwExtCapName(capId));t.str(" id ");t.hex(capId,4);
-        t.str(" v");t.dec((h>>16)&15);
-        if(capId==0x15 || capId==0x24) {
-            const unsigned count=(read(uint16_t(off+8))>>5)&7;
-            t.str(" bars ");t.dec(count);t.end();
-            for(unsigned i=0;i<count && i<6;++i) {
-                const uint32_t cap=read(uint16_t(off+4+i*8)),ctl=read(uint16_t(off+8+i*8));
-                // Supported sizes: cap bits 4..31 => 1MB..256TB; ctl bits 16..31 extend beyond.
-                const uint64_t supported=uint64_t(cap>>4)|(uint64_t(ctl>>16)<<28);
-                t.str("    rebar bar");t.dec(ctl&7);t.str(" current ");t.size(uint64_t(1)<<(20+((ctl>>8)&0x3f)));
-                t.str(" supported_mask ");t.hx(supported);
-                int lowBit=-1,highBit=-1;
-                for(int b=0;b<44;++b)if(supported&(uint64_t(1)<<b)){if(lowBit<0)lowBit=b;highBit=b;}
-                if(lowBit>=0){t.str(" range ");t.size(uint64_t(1)<<(20+lowBit));t.str("..");t.size(uint64_t(1)<<(20+highBit));}
-                t.end();
-            }
-        } else if(capId==0x0d) {
-            const uint32_t v=read(uint16_t(off+4));t.str(" cap ");t.hex(v&0xffff,4);t.str(" ctl ");t.hex(v>>16,4);t.end();
-        } else if(capId==0x0b || capId==0x23) {
-            const uint32_t v=read(uint16_t(off+4));t.str(" vsec_id ");t.hex(v&0xffff,4);t.str(" rev ");t.dec((v>>16)&15);
-            t.str(" len ");t.dec(v>>20);t.end();
-        } else if(capId==0x10) {
-            const uint32_t total=read(uint16_t(off+0x0c));t.str(" initial_vfs ");t.dec(total&0xffff);
-            t.str(" total_vfs ");t.dec(total>>16);t.end();
-        } else t.end();
-        const uint16_t next=uint16_t((h>>20)&0xffc);
-        if(next<=off)break;
-        off=next;
+inline void FormatPciMemoryWindow(HwText& t, uint64_t base, uint64_t limit, unsigned digits) {
+    if (base > limit) {
+        t.str("disabled");
+    } else {
+        t.hx(base, digits);
+        t.ch('-');
+        t.hx(limit, digits);
+        t.str(" (");
+        t.size(limit - base + 1);
+        t.ch(')');
     }
+    t.end();
+}
+
+template <class Read>
+void FormatPciBridgeWindows(HwText& t, Read& read) {
+    const uint32_t buses = read(PciBridgeBusNumbersOffset);
+    t.str("  bridge pri ");
+    t.hex(buses & PciByteMask, 2);
+    t.str(" sec ");
+    t.hex((buses >> PciByteBits) & PciByteMask, 2);
+    t.str(" sub ");
+    t.hex((buses >> PciWordBits) & PciByteMask, 2);
+    t.end();
+    const uint32_t io = read(PciBridgeIoWindowOffset);
+    const uint32_t ioUpper = read(PciBridgeIoUpperOffset);
+    uint32_t ioBase = (io & PciIoWindowAddressMask) << PciByteBits;
+    uint32_t ioLimit = (((io >> PciByteBits) & PciIoWindowAddressMask) << PciByteBits) |
+                       PciIoWindowLimitLowBits;
+    if ((io & PciWindowTypeMask) == PciIoWindow32) {
+        ioBase |= (ioUpper & PciWordMask) << PciWordBits;
+        ioLimit |= (ioUpper >> PciWordBits) << PciWordBits;
+    }
+    t.str("  window io ");
+    if (ioBase <= ioLimit) {
+        t.hx(ioBase, 4);
+        t.ch('-');
+        t.hx(ioLimit, 4);
+    } else
+        t.str("disabled");
+    t.end();
+    const uint32_t mem = read(PciBridgeMemoryWindowOffset);
+    const uint32_t memBase = (mem & PciMemoryWindowAddressMask) << PciWordBits;
+    const uint32_t memLimit = (((mem >> PciWordBits) & PciMemoryWindowAddressMask) << PciWordBits) |
+                              PciMemoryWindowLimitLowBits;
+    t.str("  window mem ");
+    FormatPciMemoryWindow(t, memBase, memLimit, 8);
+    const uint32_t pref = read(PciBridgePrefetchWindowOffset);
+    uint64_t prefBase = uint64_t(pref & PciMemoryWindowAddressMask) << PciWordBits;
+    uint64_t prefLimit = (uint64_t((pref >> PciWordBits) & PciMemoryWindowAddressMask) << PciWordBits) |
+                         PciMemoryWindowLimitLowBits;
+    const bool pref64 = (pref & PciWindowTypeMask) == PciPrefetchWindow64;
+    if (pref64) {
+        prefBase |= uint64_t(read(PciBridgePrefetchBaseUpperOffset)) << PciRegisterBits;
+        prefLimit |= uint64_t(read(PciBridgePrefetchLimitUpperOffset)) << PciRegisterBits;
+    }
+    t.str("  window pref");
+    t.str(pref64 ? "64 " : "32 ");
+    FormatPciMemoryWindow(t, prefBase, prefLimit, 16);
+    t.str("  bridge control ");
+    t.hex(read(PciBridgeControlOffset) >> PciWordBits, 4);
+    t.end();
+}
+
+template <class Read>
+void FormatPciExpressCapability(HwText& t, uint8_t ptr, uint16_t control, Read& read) {
+    const unsigned type = (control >> PciExpressTypeShift) & PciExpressTypeMask;
+    t.str(" v");
+    t.dec(control & PciExpressVersionMask);
+    t.ch(' ');
+    t.str(HwPcieTypeName(type));
+    const uint32_t deviceCapabilities = read(uint16_t(ptr + PciCapabilityFirstPayloadOffset));
+    const uint32_t deviceControl = read(uint16_t(ptr + PciCapabilitySecondPayloadOffset));
+    t.str(" mps_cap ");
+    t.dec(PciExpressMinimumPayloadBytes << (deviceCapabilities & PciExpressPayloadExponentMask));
+    t.str(" mps ");
+    t.dec(PciExpressMinimumPayloadBytes
+          << ((deviceControl >> PciExpressPayloadSizeShift) & PciExpressPayloadExponentMask));
+    t.str(" mrrs ");
+    t.dec(PciExpressMinimumPayloadBytes
+          << ((deviceControl >> PciExpressReadRequestSizeShift) & PciExpressPayloadExponentMask));
+    if (type != PciExpressRootComplexEndpoint && type != PciExpressRootComplexEventCollector) {
+        const uint32_t linkCapabilities = read(uint16_t(ptr + PciExpressLinkCapabilitiesOffset));
+        const uint32_t linkStatus = read(uint16_t(ptr + PciExpressLinkStatusRegisterOffset)) >> PciWordBits;
+        t.str(" link_cap gen");
+        t.dec(linkCapabilities & PciExpressLinkSpeedMask);
+        t.str(" x");
+        t.dec((linkCapabilities >> PciExpressLinkWidthShift) & PciExpressLinkWidthMask);
+        t.str(" link_sta gen");
+        t.dec(linkStatus & PciExpressLinkSpeedMask);
+        t.str(" x");
+        t.dec((linkStatus >> PciExpressLinkWidthShift) & PciExpressLinkWidthMask);
+        t.str(" aspm_cap ");
+        t.dec((linkCapabilities >> PciExpressAspmSupportShift) & PciExpressAspmSupportMask);
+    }
+    if (control & PciExpressSlotImplemented) t.str(" slot");
+}
+
+template <class Read>
+void FormatPciMsiXCapability(HwText& t, uint8_t ptr, uint16_t control, Read& read) {
+    const uint32_t table = read(uint16_t(ptr + PciCapabilityFirstPayloadOffset));
+    const uint32_t pendingBits = read(uint16_t(ptr + PciCapabilitySecondPayloadOffset));
+    t.str(" table_size ");
+    t.dec((control & PciMsiXTableSizeMask) + 1u);
+    t.str(" table bar");
+    t.dec(table & PciMsiXBarIndexMask);
+    t.str("+");
+    t.hx(table & ~PciMsiXBarIndexMask);
+    t.str(" pba bar");
+    t.dec(pendingBits & PciMsiXBarIndexMask);
+    t.str("+");
+    t.hx(pendingBits & ~PciMsiXBarIndexMask);
+    t.str(control & PciMsiXEnabled ? " enabled" : " disabled");
+    if (control & PciMsiXFunctionMasked) t.str(" fn_masked");
+}
+
+template <class Read>
+void FormatPciCapabilities(HwText& t, uint8_t header, uint32_t commandStatus, Read& read) {
+    if (!(commandStatus & PciStatusHasCapabilities)) return;
+    uint8_t ptr =
+        uint8_t(read(header == PciCardBusHeader ? PciCardBusCapabilityOffset : PciCapabilityOffset) &
+                PciCapabilityPointerMask);
+    for (unsigned n = 0; ptr >= PciCapabilityStart && n < PciCapabilityVisitLimit; ++n) {
+        const uint32_t h = read(ptr);
+        const unsigned capId = h & PciByteMask;
+        const uint16_t control = uint16_t(h >> PciWordBits);
+        t.str("  cap ");
+        t.hex(ptr, 2);
+        t.ch(' ');
+        t.str(HwCapName(capId));
+        t.str(" id ");
+        t.hex(capId, 2);
+        if (capId == PciPowerManagementCapability) {
+            t.str(" ver ");
+            t.dec(control & PciPowerManagementVersionMask);
+            t.str(" state D");
+            t.dec(read(uint16_t(ptr + PciCapabilityFirstPayloadOffset)) & PciPowerStateMask);
+        } else if (capId == PciMsiCapability) {
+            t.str(control & PciMsi64Bit ? " 64bit" : " 32bit");
+            t.str(control & PciMsiMaskable ? " maskable" : "");
+            t.str(" vectors ");
+            t.dec(1u << ((control >> PciMsiVectorsEnabledShift) & PciMsiVectorExponentMask));
+            t.ch('/');
+            t.dec(1u << ((control >> PciMsiVectorsCapableShift) & PciMsiVectorExponentMask));
+            t.str(control & PciMsiEnabled ? " enabled" : " disabled");
+        } else if (capId == PciMsiXCapability) {
+            FormatPciMsiXCapability(t, ptr, control, read);
+        } else if (capId == PciExpressCapability) {
+            FormatPciExpressCapability(t, ptr, control, read);
+        } else if (capId == PciBridgeSubsystemIdCapability) {
+            const uint32_t s = read(uint16_t(ptr + PciCapabilityFirstPayloadOffset));
+            t.str(" subsys ");
+            t.hex(s & PciWordMask, 4);
+            t.ch(':');
+            t.hex(s >> PciWordBits, 4);
+        }
+        t.end();
+        ptr = uint8_t((h >> PciByteBits) & PciCapabilityPointerMask);
+    }
+}
+
+template <class Read>
+void FormatResizableBarCapability(HwText& t, uint16_t off, Read& read) {
+    const unsigned count = (read(uint16_t(off + PciResizableBarControlOffset)) >> PciResizableBarCountShift) &
+                           PciResizableBarCountMask;
+    t.str(" bars ");
+    t.dec(count);
+    t.end();
+    for (unsigned i = 0; i < count && i < PciEndpointBarCount; ++i) {
+        const uint16_t entry = uint16_t(off + i * PciResizableBarEntryBytes);
+        const uint32_t capability = read(uint16_t(entry + PciResizableBarCapabilityOffset));
+        const uint32_t control = read(uint16_t(entry + PciResizableBarControlOffset));
+        // Supported sizes: cap bits 4..31 => 1MB..256TB; ctl bits 16..31 extend beyond.
+        const uint64_t supported = uint64_t(capability >> PciResizableBarSupportedSizeShift) |
+                                   (uint64_t(control >> PciWordBits) << PciResizableBarLowSizeBitCount);
+        t.str("    rebar bar");
+        t.dec(control & PciResizableBarIndexMask);
+        t.str(" current ");
+        t.size(uint64_t(1) << (PciResizableBarMinimumSizeShift +
+                               ((control >> PciByteBits) & PciResizableBarCurrentSizeMask)));
+        t.str(" supported_mask ");
+        t.hx(supported);
+        int lowBit = -1, highBit = -1;
+        for (int b = 0; b < PciResizableBarSizeBitCount; ++b)
+            if (supported & (uint64_t(1) << b)) {
+                if (lowBit < 0) lowBit = b;
+                highBit = b;
+            }
+        if (lowBit >= 0) {
+            t.str(" range ");
+            t.size(uint64_t(1) << (PciResizableBarMinimumSizeShift + lowBit));
+            t.str("..");
+            t.size(uint64_t(1) << (PciResizableBarMinimumSizeShift + highBit));
+        }
+        t.end();
+    }
+}
+
+template <class Read>
+void FormatPciExtendedCapabilities(HwText& t, Read& read) {
+    uint16_t off = PciExtendedCapabilityStart;
+    for (unsigned n = 0; off >= PciExtendedCapabilityStart && off < PciExtendedConfigBytes &&
+                         n < PciExtendedCapabilityVisitLimit;
+         ++n) {
+        const uint32_t h = read(off);
+        if (!h || h == PciUnreadableRegister) break;
+        const unsigned capId = h & PciWordMask;
+        t.str("  ecap ");
+        t.hex(off, 3);
+        t.ch(' ');
+        t.str(HwExtCapName(capId));
+        t.str(" id ");
+        t.hex(capId, 4);
+        t.str(" v");
+        t.dec((h >> PciWordBits) & PciExtendedCapabilityVersionMask);
+        if (capId == PciResizableBarCapability || capId == PciVirtualFunctionResizableBarCapability) {
+            FormatResizableBarCapability(t, off, read);
+        } else if (capId == PciAccessControlServicesCapability) {
+            const uint32_t v = read(uint16_t(off + PciCapabilityFirstPayloadOffset));
+            t.str(" cap ");
+            t.hex(v & PciWordMask, 4);
+            t.str(" ctl ");
+            t.hex(v >> PciWordBits, 4);
+            t.end();
+        } else if (capId == PciVendorSpecificCapability || capId == PciDesignatedVendorSpecificCapability) {
+            const uint32_t v = read(uint16_t(off + PciCapabilityFirstPayloadOffset));
+            t.str(" vsec_id ");
+            t.hex(v & PciWordMask, 4);
+            t.str(" rev ");
+            t.dec((v >> PciWordBits) & PciVendorSpecificRevisionMask);
+            t.str(" len ");
+            t.dec(v >> PciVendorSpecificLengthShift);
+            t.end();
+        } else if (capId == PciSingleRootIoVirtualizationCapability) {
+            const uint32_t total = read(uint16_t(off + PciSriovVfCountsOffset));
+            t.str(" initial_vfs ");
+            t.dec(total & PciWordMask);
+            t.str(" total_vfs ");
+            t.dec(total >> PciWordBits);
+            t.end();
+        } else
+            t.end();
+        const uint16_t next =
+            uint16_t((h >> PciExtendedCapabilityNextShift) & PciExtendedCapabilityPointerMask);
+        if (next <= off) break;
+        off = next;
+    }
+}
+
+} // namespace hw_inventory_detail
+
+// Read must provide uint32_t operator()(uint16_t dwordAlignedOffset).
+// Walk the extended capability list only when extended is true.
+template <class Read>
+void HwFormatPciFunction(HwText& t, uint8_t bus, uint8_t dev, uint8_t fn, Read read, bool extended) {
+    using namespace hw_inventory_detail;
+    const auto registers = ReadPciFunctionHeader(read);
+    const uint8_t header = registers.headerType & PciHeaderKindMask;
+    FormatPciIdentity(t, bus, dev, fn, registers, header, read);
+    FormatPciBars(t, header, read);
+    if (header == PciBridgeHeader) FormatPciBridgeWindows(t, read);
+    FormatPciCapabilities(t, header, registers.commandStatus, read);
+    if (extended) FormatPciExtendedCapabilities(t, read);
 }
 
 struct HwMcfgEntry {uint64_t base;uint16_t segment;uint8_t startBus,endBus;};
@@ -258,7 +609,9 @@ inline void HwFormatDmar(HwText& t,const uint8_t* table,uint32_t bytes) {
     if(!table || bytes<48){t.str("dmar absent\n");return;}
     t.str("dmar len ");t.dec(bytes);t.str(" host_addr_width ");t.dec(table[36]+1u);
     t.str(" flags ");t.hx(table[37],2);
-    if(table[37]&1)t.str(" intr_remap");if(table[37]&2)t.str(" x2apic_opt_out");if(table[37]&4)t.str(" dma_ctrl_opt_in");
+    if(table[37]&1)t.str(" intr_remap");
+    if(table[37]&2)t.str(" x2apic_opt_out");
+    if(table[37]&4)t.str(" dma_ctrl_opt_in");
     t.end();
     for(uint32_t o=48;o+4<=bytes;) {
         const uint16_t type=uint16_t(HwLe(table+o,2)),length=uint16_t(HwLe(table+o+2,2));
