@@ -300,10 +300,13 @@ fi
 
 # Pathname IPC needs a filesystem with Unix inode ownership and modes. Keep
 # this separate from the optional media drive and from persistent user data.
-TMP_DISK="${BROOK_TMP_DISK:-${ROOT_DIR}/brook_tmp_disk.img}"
+# It lives under build/ (ignored by git), not the source tree, so a smoke run never leaves the
+# worktree dirty for the merge gate.
+TMP_DISK="${BROOK_TMP_DISK:-${ROOT_DIR}/build/brook_tmp_disk.img}"
 TMP_DRIVE=()
 if [ "${TMP_DISK}" != none ]; then
     if [ ! -f "${TMP_DISK}" ]; then
+        mkdir -p "$(dirname "${TMP_DISK}")"
         python3 "${SCRIPT_DIR}/create_tmp_disk.py" --output "${TMP_DISK}"
     fi
     TMP_DRIVE=(-drive "if=virtio,format=raw,file=${TMP_DISK},file.locking=off")

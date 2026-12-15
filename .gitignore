@@ -104,3 +104,5 @@ symbols/
 # Rust policy lists (abbreviation denylist, coverage exemptions) are reviewed sources.
 !rust/policy/*.txt
 !src/tests/test_rust_coverage/fixture/rust/policy/*.txt
+# Backstop for older run-qemu.sh defaults
+brook_tmp_disk.img
