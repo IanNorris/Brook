@@ -1489,9 +1489,13 @@ static void sparseLiveRemap() {
     auto displaced=VmmLeafPhysical(VmmReadLeaf(space->pageTable,VirtualAddress(target)));
     failFrameAfter=0;
     CHECK(UserMappingResize(&actor,space,begin,length,length,3,target,nullptr,nullptr)==-12);
+    CHECK(!space->growth.advancing[2].extents.calls);
     CHECK(VmmLeafPhysical(VmmReadLeaf(space->pageTable,VirtualAddress(target)))==displaced);
     CHECK(VmmLeafPhysical(VmmReadLeaf(space->pageTable,VirtualAddress(begin)))==first);
     CHECK(UserMappingResize(&actor,space,begin,length,length,3,target,nullptr,nullptr)==static_cast<int64_t>(target));
+    CHECK(space->growth.advancing[2].extents.calls==1 &&
+          space->growth.advancing[2].extents.pages==length/pageSize &&
+          space->growth.advancing[2].cursorPages==(target+length)/pageSize);
     CHECK(!MappingRangeFind(space->ranges,begin));
     CHECK(!VmmReadLeaf(space->pageTable,VirtualAddress(begin)));
     CHECK(!VmmReadLeaf(space->pageTable,VirtualAddress(begin+length-pageSize)));
@@ -1565,6 +1569,9 @@ static void low32Mappings() {
     CHECK(UserMappingRemove(&actor,space,USER_MMAP_BASE,limit-USER_MMAP_BASE)==0);
     request.low32=true;
     CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(USER_MMAP_BASE));
+    const auto& growth=space->growth;
+    CHECK(growth.creates[MappingGrowth::Low32].calls==4 && growth.creates[MappingGrowth::Fixed].calls==2);
+    CHECK(growth.advancing[0].cursorPages==1 && growth.advancing[1].cursorPages==0);
     AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
     PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
     std::puts("MAP32 PASS high-cursor/hints/exhaustion/fixed/NOREPLACE/reuse");
@@ -3135,6 +3142,65 @@ static PteOwnerSidecars::Occupancy userOccupancy(uint64_t live,uint64_t empty) {
     CHECK(counts.installs==counts.removals+counts.live);
     return counts;
 }
+// Same 128 create/remove pairs. Reusing the last address as an ordinary
+// hint changes the cursor delta even when the successful byte totals match.
+static void mappingGrowth() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    constexpr uint64_t size=512*pageSize;
+    for(unsigned run=0;run<4;++run) {
+        const bool reuse=run==1,touch=run!=2;
+        const uint16_t owner=run==3?1022:4096;
+        auto* space=AddressSpaceCreate(owner);CHECK(space);space->mmapNext=USER_MMAP_BASE;
+        Process actor{};actor.addressSpace=space;
+        UserMappingRequest request{};request.length=size;request.range=rangeRecord(0,size,nullptr);
+        for(unsigned i=0;i<128;++i) {
+            const auto address=USER_MMAP_BASE+(reuse?0:i*size);
+            if(reuse && i) request.hint=address;
+            CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(address));
+            if(touch) {
+                auto frame=PmmAllocPage();CHECK(frame);
+                CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(address),frame,flags,MemTag::User,owner)==VmmMapResult::Mapped);
+            }
+            CHECK(UserMappingRemove(&actor,space,address,size)==0);
+        }
+        const auto& g=space->growth;
+        const uint64_t advanced=reuse?1:128;
+        CHECK(g.creates[0].calls+g.creates[1].calls==128 && g.creates[1].calls==128-advanced);
+        CHECK(g.advancing[0].extents.calls==advanced && !g.advancing[1].extents.calls);
+        CHECK(g.advancing[0].cursorPages==512*advanced && g.createSizes[3]==advanced);
+        CHECK(g.kinds[0].exact512==advanced && g.removes.pages==128*512 && g.removeSizes[3]==128);
+        const uint64_t emptyRecords=touch && owner==4096 ? advanced : 0;
+        userOccupancy(emptyRecords,emptyRecords);
+        auto* child=AddressSpaceCreate(41);CHECK(child && UserMappingClone(&actor,space,child,41));
+        CHECK(child->mmapNext==space->mmapNext && !child->growth.advancing[0].cursorPages && !child->growth.removes.calls);
+        AddressSpaceUnref(child);CHECK(ProcessCleanupStep());
+        AddressSpaceUnref(space);CHECK(ProcessCleanupStep());userOccupancy(0,0);
+    }
+    auto* space=AddressSpaceCreate(41);CHECK(space);space->mmapNext=USER_MMAP_BASE;
+    Process actor{};actor.addressSpace=space;
+    unsigned released=0;
+    auto* backing=MappingBackingCreate(&released,rangeBackingReleased);CHECK(backing);
+    backing->deviceFault=[](Process*,AddressSpaceState*,const MappingFaultSnapshot&,uint64_t,uint32_t) {
+        return MappingFaultResult::IoError;
+    };
+    UserMappingRequest request{};
+    request.length=size;request.range=rangeRecord(0,size,backing);request.range.kind=MappingKind::Device;
+    request.method=MappingGrowth::Method::NvDri;
+    const auto& g=space->growth;
+    failHeapAfter=0;
+    CHECK(UserMappingCreate(&actor,space,request)==-12 && !g.creates[0].calls);
+    CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(USER_MMAP_BASE));
+    request.hint=USER_MMAP_BASE+3*size;request.method=MappingGrowth::Method::NvPrime;
+    CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(request.hint));
+    CHECK(g.kinds[3].exact512==2 && g.nv[0].exact512==1 && g.nv[1].exact512==1 && g.hinted512==1);
+    CHECK(g.advancing[1].extents.pages==512 && g.advancing[1].cursorPages==3*512);
+    CHECK(UserMappingRemove(&actor,space,USER_MMAP_BASE+1,1)==-22 && !g.removes.calls);
+    CHECK(UserMappingRemove(&actor,space,USER_MMAP_BASE+size,1)==0 && g.removeSizes[0]==1);
+    MappingBackingUnref(backing);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());CHECK(released==1);
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
+    std::puts("MAPPING GROWTH PASS 128/1/0/0 empty records, cursor delta, hints, fork and NV classes");
+}
 static void ownerSidecarLifetime() {
     const auto initial=userOccupancy(0,0);
     auto root=table();VmmHostSetKernelRoot(root);auto pt=VmmCreateUserPageTable();CHECK(pt);
@@ -3680,7 +3746,7 @@ static void pageableOwnerRoundTrip() {
 int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
-    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();
+    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();
     accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();rangeDetachLocalTlb();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
     addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeDetachWaitsForAck();rangeTableEdits();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();

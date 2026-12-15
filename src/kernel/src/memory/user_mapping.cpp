@@ -479,6 +479,10 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
         auto range=request.range;
         range.begin=address;range.end=address+request.length;range.identity=0;
         if (!operation.InsertRange(range))return failure.Fail("range-insert",-12);
+#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
+        space->growth.Create(request.length,space->mmapNext,range.end,range.kind,
+                             request.method,false,request.low32,request.hint!=0);
+#endif
         if (!request.low32 && range.end>space->mmapNext)space->mmapNext=range.end;
         return static_cast<int64_t>(address);
     }
@@ -557,6 +561,10 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
             if (operation.Publish(i,VirtualAddress(address+i*4096),flags,tag,space->allocationPid,
                                   range.protection != 0) != VmmMapResult::Mapped)
                 KernelPanic("mapping: preflighted page publication failed");
+#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
+        space->growth.Create(request.length,space->mmapNext,end,range.kind,
+                             request.method,request.fixed,request.low32,request.hint!=0);
+#endif
         if (!request.fixed && !request.low32 && end > space->mmapNext) space->mmapNext = end;
         return static_cast<int64_t>(address);
     }
@@ -572,7 +580,12 @@ int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t add
         PmmThrottleForDrain();
         if(operation.Prepare(pages,0) && operation.PrepareRanges(0) &&
            operation.LockSingleRemoval(address,end) &&
-           operation.ReplaceMapping(address,end))return 0;
+           operation.ReplaceMapping(address,end)) {
+#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
+            space->growth.Remove(pages);
+#endif
+            return 0;
+        }
     }
     for (;;) {
         PageableMemoryRetirement paging(actor);
@@ -592,6 +605,9 @@ int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t add
         if(!paging.Capture(space,address,end))return -16;
         if (!operation.ReplaceMapping(address,end,nullptr,true)) continue;
         paging.Commit();
+#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
+        space->growth.Remove(pages);
+#endif
         return 0;
     }
 }
@@ -1011,7 +1027,12 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
         if(growing)growth.TransferLocked(snapshot.range);
         destinationPaging.Commit();tailPaging.Commit();
         operation.RequireShootdown();
-        if (target+newLength>space->mmapNext) space->mmapNext=target+newLength;
+        if (target+newLength>space->mmapNext) {
+#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
+            space->growth.advancing[2].Add(newLength>>12,(target+newLength-space->mmapNext)>>12);
+#endif
+            space->mmapNext=target+newLength;
+        }
         return static_cast<int64_t>(target);
     }
 }

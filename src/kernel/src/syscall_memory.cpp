@@ -439,6 +439,10 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
                 ? NvPrimeMapBo(entry->handle, offset, request.length, &physical, &life, &wc)
                 : NvDrmMapBo(static_cast<NvDrmFile*>(entry->handle), offset, request.length, &physical, &life, &wc);
             if (!mapped) return -EINVAL;
+#if defined(BROOK_BRIDGE_V3) || defined(BROOK_HOST_TEST)
+            request.method = entry->type == FdType::NvPrime
+                ? MappingGrowth::Method::NvPrime : MappingGrowth::Method::NvDri;
+#endif
             source->borrowedPhysical = true;
             source->physicalBase = physical;
             source->resourceLifetime = life;

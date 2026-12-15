@@ -5533,6 +5533,75 @@ static const char* PtePhaseName(PteTimingPhase phase) {
     return phases[static_cast<unsigned>(phase)];
 }
 
+#if defined(BROOK_BRIDGE_V3)
+// Called only after authentication. Keep the AS, scheduler and user-PT locks
+// disjoint. A concurrent writer or exec invalidates the observation.
+static void DebugMappingGrowth(const char* args) {
+    uint64_t pid=0,incarnation=0;
+    if (*args=='0' || !ParseCoreLiveDecimal(args,pid) || pid>65535 || *args!=' ' ||
+        *++args=='0' || !ParseCoreLiveDecimal(args,incarnation) || *args) {
+        DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;
+    }
+    PteHashSnapshot mode{};
+    if (!VmmPteHash(PteHashCommand::Status,mode) || mode.timingPhase!=PteTimingPhase::Idle) {
+        DebugChannelSend("{\"error\":\"pte timing reserved\"}\n");return;
+    }
+    bool exists=false;
+    auto* space=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    if (!space) { DebugChannelSend("{\"error\":\"no matching address space\"}\n");return; }
+    const auto before=ApicTickCount();
+    if (!KRwLockTryReadLock(&space->mutation)) {
+        AddressSpaceUnref(space);
+        DebugChannelSend("{\"error\":\"address space busy\"}\n");return;
+    }
+    const auto id=space->identity;
+    const auto snapshot=space->growth;
+    KRwLockReadUnlock(&space->mutation);
+    const auto after=ApicTickCount();
+    auto* current=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    const bool same=current==space;
+    AddressSpaceUnref(current);
+    AddressSpaceUnref(space);
+    PteHashSnapshot end{};
+    if (!same || !VmmPteHash(PteHashCommand::Status,end) || end.generation!=mode.generation ||
+        end.timingPhase!=PteTimingPhase::Idle) {
+        DebugChannelSend("{\"error\":\"mapping observation changed\"}\n");return;
+    }
+    BridgeReply r;
+    r.text("{\"pte_growth_api\":1,");r.field("as_id",id);
+    r.text(",");r.field("generation",mode.generation);
+    r.text(",");r.field("begin_ms",before);r.text(",");r.field("end_ms",after);
+    const auto array=[&](const auto& rows,auto write) {
+        r.append('[');
+        bool first=true;
+        for(const auto& row:rows) {
+            if(!first) r.append(',');
+            first=false;
+            write(row);
+        }
+        r.append(']');
+    };
+    const auto extent=[&](const auto& e) { r.number(e.calls);r.append(',');r.number(e.pages); };
+    const auto cause=[&](const auto& c) {
+        r.append('[');extent(c.extents);r.append(',');r.number(c.exact512);r.append(']');
+    };
+    const auto value=[&](uint64_t n){r.number(n);};
+    r.text(",\"creates\":");
+    array(snapshot.creates,[&](const auto& e){r.append('[');extent(e);r.append(']');});
+    r.text(",\"advancing\":");
+    array(snapshot.advancing,[&](const auto& a){
+        r.append('[');extent(a.extents);r.append(',');r.number(a.cursorPages);r.append(']');
+    });
+    r.text(",\"kinds\":");array(snapshot.kinds,cause);
+    r.text(",\"nv\":");array(snapshot.nv,cause);
+    r.text(",\"advance_sizes\":");array(snapshot.createSizes,value);
+    r.text(",");r.field("hinted512",snapshot.hinted512);
+    r.text(",\"removes\":[");extent(snapshot.removes);r.append(']');
+    r.text(",\"remove_sizes\":");array(snapshot.removeSizes,value);
+    r.text("}\n");r.send();
+}
+#endif
+
 static void DebugPteHashCommand(const char* cmd,uint32_t len) {
     if(!DebugChannelReplyAuthenticated()){
         DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
@@ -5540,6 +5609,12 @@ static void DebugPteHashCommand(const char* cmd,uint32_t len) {
     PteHashCommand op=PteHashCommand::Status;
     bool valid=true;
     for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+#if defined(BROOK_BRIDGE_V3)
+    constexpr char growth[]="pte hash growth ";
+    if(valid && StrStartsWith(cmd,growth)) {
+        DebugMappingGrowth(cmd+sizeof(growth)-1);return;
+    }
+#endif
     if(NetStrEq(cmd,"pte hash legacy"))op=PteHashCommand::Legacy;
     else if(NetStrEq(cmd,"pte hash mixed"))op=PteHashCommand::Mixed;
     else if(NetStrEq(cmd,"pte hash occupancy"))op=PteHashCommand::Occupancy;
