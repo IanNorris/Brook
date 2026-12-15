@@ -7,6 +7,58 @@ enum class AcpiS5Result { Absent, Found, Unsupported };
 
 namespace acpi_s5 {
 
+constexpr uint8_t ZeroOp = 0x00;
+constexpr uint8_t OneOp = 0x01;
+constexpr uint8_t AliasOp = 0x06;
+constexpr uint8_t NameOp = 0x08;
+constexpr uint8_t BytePrefix = 0x0a;
+constexpr uint8_t WordPrefix = 0x0b;
+constexpr uint8_t DWordPrefix = 0x0c;
+constexpr uint8_t StringPrefix = 0x0d;
+constexpr uint8_t QWordPrefix = 0x0e;
+constexpr uint8_t ScopeOp = 0x10;
+constexpr uint8_t BufferOp = 0x11;
+constexpr uint8_t PackageOp = 0x12;
+constexpr uint8_t VarPackageOp = 0x13;
+constexpr uint8_t MethodOp = 0x14;
+constexpr uint8_t ExternalOp = 0x15;
+constexpr uint8_t DualNamePrefix = 0x2e;
+constexpr uint8_t MultiNamePrefix = 0x2f;
+constexpr uint8_t ExtOpPrefix = 0x5b;
+constexpr uint8_t RootChar = 0x5c;
+constexpr uint8_t ParentPrefixChar = 0x5e;
+constexpr uint8_t AddOp = 0x72;
+constexpr uint8_t NoopOp = 0xa3;
+constexpr uint8_t OnesOp = 0xff;
+constexpr uint8_t NullName = 0x00;
+
+constexpr uint8_t MutexOp = 0x01;
+constexpr uint8_t EventOp = 0x02;
+constexpr uint8_t OperationRegionOp = 0x80;
+constexpr uint8_t FieldOp = 0x81;
+constexpr uint8_t DeviceOp = 0x82;
+constexpr uint8_t ProcessorOp = 0x83;
+constexpr uint8_t PowerResourceOp = 0x84;
+constexpr uint8_t ThermalZoneOp = 0x85;
+constexpr uint8_t IndexFieldOp = 0x86;
+constexpr uint8_t BankFieldOp = 0x87;
+
+constexpr uint8_t ReservedField = 0;
+constexpr uint8_t AccessField = 1;
+constexpr uint8_t ConnectField = 2;
+constexpr uint8_t ExtendedAccessField = 3;
+constexpr unsigned AccessFieldBytes = 3;
+constexpr unsigned ExtendedAccessFieldBytes = 4;
+constexpr unsigned ProcessorFixedBytes = 6; // ProcID, PblkAddr, PblkLen.
+constexpr unsigned PowerResourceFixedBytes = 3; // SystemLevel, ResourceOrder.
+constexpr unsigned ExternalTypeBytes = 2; // ObjectType and ArgumentCount.
+constexpr unsigned MethodFlagsBytes = 1;
+constexpr unsigned FieldFlagsBytes = 1;
+constexpr unsigned MutexFlagsBytes = 1;
+constexpr unsigned RegionSpaceBytes = 1;
+constexpr unsigned MaxNamespaceDepth = 24;
+constexpr unsigned MaxRegionOperandDepth = 8;
+
 class AmlReader {
 public:
     AmlReader(const uint8_t* bytes,uint32_t length) : cursor_(bytes),left_(length) {}
@@ -56,16 +108,16 @@ public:
     {
         uint8_t opcode=0;
         if (!Byte(opcode)) return false;
-        if (opcode==0 || opcode==1 || opcode==0xff) {
-            value=opcode==0xff?~uint64_t{0}:opcode;
+        if (opcode == ZeroOp || opcode == OneOp || opcode == OnesOp) {
+            value=opcode==OnesOp?~uint64_t{0}:opcode;
             return true;
         }
         unsigned width=0;
         switch (opcode) {
-        case 0x0a: width=1; break;
-        case 0x0b: width=2; break;
-        case 0x0c: width=4; break;
-        case 0x0e: width=8; break;
+        case BytePrefix: width=1; break;
+        case WordPrefix: width=2; break;
+        case DWordPrefix: width=4; break;
+        case QWordPrefix: width=8; break;
         default: return false;
         }
         value=0;
@@ -106,12 +158,12 @@ inline bool Segment(AmlReader& aml,bool& s5,uint32_t* packed=nullptr)
 inline bool NamePath(AmlReader& aml,AmlPath scope,AmlPath& path,bool scopeLookup=false)
 {
     bool anchored=false;
-    if (aml.Peek()==0x5c) {
+    if (aml.Peek()==RootChar) {
         if (!aml.Skip(1)) return false;
         scope={};
         anchored=true;
     } else {
-        while (aml.Peek()==0x5e) {
+        while (aml.Peek()==ParentPrefixChar) {
             if (!scope.minDepth || !aml.Skip(1)) return false;
             --scope.minDepth;
             --scope.maxDepth;
@@ -121,15 +173,15 @@ inline bool NamePath(AmlReader& aml,AmlPath scope,AmlPath& path,bool scopeLookup
     }
     uint8_t segments=1;
     switch (aml.Peek()) {
-    case 0:
+    case NullName:
         if (!scopeLookup || !anchored || !aml.Skip(1)) return false;
         path=scope;
         return true;
-    case 0x2e:
+    case DualNamePrefix:
         if (!aml.Skip(1)) return false;
         segments=2;
         break;
-    case 0x2f:
+    case MultiNamePrefix:
         if (!aml.Skip(1) || !aml.Byte(segments) || !segments) return false;
         break;
     default: break;
@@ -148,20 +200,20 @@ inline bool NamePath(AmlReader& aml,AmlPath scope,AmlPath& path,bool scopeLookup
 inline bool DataObject(AmlReader& aml)
 {
     const auto opcode=aml.Peek();
-    if (opcode==0x0d) { // String
+    if (opcode==StringPrefix) {
         if (!aml.Skip(1)) return false;
         uint8_t ch=0;
         while (aml.Byte(ch)) if (!ch) return true;
         return false;
     }
-    if (opcode==0x11 || opcode==0x12 || opcode==0x13) {
+    if (opcode==BufferOp || opcode==PackageOp || opcode==VarPackageOp) {
         AmlReader body(nullptr,0);
         if (!aml.Skip(1) || !aml.Package(body)) return false;
         // Skip payload at its structural boundary. Require a static buffer
         // size or element count so this loader never follows an invocation.
         uint64_t size=0;
         uint8_t count=0;
-        return opcode==0x12?body.Byte(count):body.Integer(size);
+        return opcode==PackageOp?body.Byte(count):body.Integer(size);
     }
     uint64_t unused=0;
     return aml.Integer(unused);
@@ -172,7 +224,7 @@ inline bool S5Package(AmlReader& aml,uint8_t& typeA,uint8_t& typeB)
     uint8_t op=0,count=0;
     AmlReader body(nullptr,0);
     uint64_t a=0,b=0;
-    if (!aml.Byte(op) || op!=0x12 || !aml.Package(body) || !body.Byte(count) || count<2 ||
+    if (!aml.Byte(op) || op!=PackageOp || !aml.Package(body) || !body.Byte(count) || count<2 ||
         !body.Integer(a) || !body.Integer(b) || a>7 || b>7) return false;
 
     // Historical firmware emits reserved trailing integer slots. Trailing
@@ -227,14 +279,14 @@ struct RegionReferences {
 
 inline bool RegionOperand(AmlReader& aml,RegionReferences* refs,unsigned depth=0)
 {
-    if (depth>8) return false;
+    if (depth>MaxRegionOperandDepth) return false;
     AmlReader literal=aml;
     uint64_t value=0;
     if (literal.Integer(value)) {aml=literal;return true;}
     if (!refs) return false;
-    if (aml.Peek()==0x72) { // Add with a discarded result, no assignment.
+    if (aml.Peek()==AddOp) { // Add with a discarded result, no assignment.
         return aml.Skip(1) && RegionOperand(aml,refs,depth+1) &&
-               RegionOperand(aml,refs,depth+1) && aml.Peek()==0 && aml.Skip(1);
+               RegionOperand(aml,refs,depth+1) && aml.Peek()==NullName && aml.Skip(1);
     }
     bool isS5=false;
     uint32_t segment=0;
@@ -247,20 +299,20 @@ inline bool FieldList(AmlReader& field,AmlPath scope,RegionReferences* refs)
     while (field.Remaining()) {
         uint32_t width=0;
         switch (field.Peek()) {
-        case 0: // ReservedField
+        case ReservedField:
             if (!field.Skip(1) || !field.PackageLength(width)) return false;
             break;
-        case 1: // AccessField
-            if (!field.Skip(3)) return false;
+        case AccessField:
+            if (!field.Skip(AccessFieldBytes)) return false;
             break;
-        case 2: { // ConnectField
+        case ConnectField: {
             if (!field.Skip(1)) return false;
             AmlPath resource{};
-            if (!(field.Peek()==0x11?DataObject(field):NamePath(field,scope,resource))) return false;
+            if (!(field.Peek()==BufferOp?DataObject(field):NamePath(field,scope,resource))) return false;
             break;
         }
-        case 3: // ExtendedAccessField
-            if (!field.Skip(4)) return false;
+        case ExtendedAccessField:
+            if (!field.Skip(ExtendedAccessFieldBytes)) return false;
             break;
         default: {
             bool s5=false;
@@ -280,74 +332,114 @@ struct S5State {
     uint8_t typeA=0,typeB=0;
 };
 
+inline bool NamespaceNameTerm(AmlReader& aml,AmlPath scope,S5State& s5)
+{
+    AmlPath name{};
+    if (!NamePath(aml,scope,name)) return false;
+    if (!name.rootS5) return DataObject(aml);
+    if (name.minDepth!=name.maxDepth || s5.found || !S5Package(aml,s5.typeA,s5.typeB))
+        return false;
+    s5.found=true;
+    return true;
+}
+
+inline bool NamespaceDeclaration(AmlReader& aml,AmlPath scope,uint8_t op,RegionReferences* refs)
+{
+    AmlPath name{};
+    switch (op) {
+    case AliasOp: {
+        AmlPath source{};
+        if (!NamePath(aml,scope,source) || !NamePath(aml,scope,name) || name.rootS5)
+            return false;
+        break;
+    }
+    case MethodOp: {
+        // A method body is executable bytecode and is skipped as a package.
+        AmlReader body(nullptr,0);
+        if (!aml.Package(body) || !NamePath(body,scope,name) || name.rootS5 || !body.Skip(MethodFlagsBytes))
+            return false;
+        break;
+    }
+    case ExternalOp:
+        if (!NamePath(aml,scope,name) || !aml.Skip(ExternalTypeBytes)) return false;
+        break;
+    default: return false;
+    }
+    return !refs || !refs->MayInvoke(name.lastSegment);
+}
+
+inline bool ReadNamespaceContainer(AmlReader& aml,AmlPath scope,uint8_t op,
+                                   AmlReader& body,AmlPath& name)
+{
+    if (!aml.Package(body) || !NamePath(body,scope,name,op==ScopeOp) || name.rootS5) return false;
+    const unsigned fixedBytes=op==ProcessorOp?ProcessorFixedBytes:
+                              op==PowerResourceOp?PowerResourceFixedBytes:0;
+    return !fixedBytes || body.Skip(fixedBytes);
+}
+
+inline bool NamespaceFieldTerm(AmlReader& aml,AmlPath scope,uint8_t op,RegionReferences* refs)
+{
+    AmlReader body(nullptr,0);
+    AmlPath source{};
+    uint64_t bank=0;
+    return aml.Package(body) && NamePath(body,scope,source) &&
+           (op==FieldOp || NamePath(body,scope,source)) &&
+           (op!=BankFieldOp || body.Integer(bank)) &&
+           body.Skip(FieldFlagsBytes) && FieldList(body,scope,refs);
+}
+
+inline bool NamespaceExtendedTerm(AmlReader& aml,AmlPath scope,uint8_t op,RegionReferences* refs)
+{
+    AmlPath name{};
+    switch (op) {
+    case MutexOp:
+    case EventOp:
+        return NamePath(aml,scope,name) && !name.rootS5 && (op!=MutexOp || aml.Skip(MutexFlagsBytes));
+    case OperationRegionOp:
+        return NamePath(aml,scope,name) && !name.rootS5 && aml.Skip(RegionSpaceBytes) &&
+               RegionOperand(aml,refs) && RegionOperand(aml,refs);
+    case FieldOp:
+    case IndexFieldOp:
+    case BankFieldOp:
+        return NamespaceFieldTerm(aml,scope,op,refs);
+    default: return false;
+    }
+}
+
 inline bool NamespaceTerms(AmlReader aml,AmlPath scope,unsigned level,S5State& s5,RegionReferences* refs)
 {
-    if (level>24) return false;
-    uint8_t op=0;
+    if (level>MaxNamespaceDepth) return false;
     while (aml.Remaining()) {
         s5.term=aml.Cursor();
+        uint8_t op=0;
         aml.Byte(op);
-        AmlPath name{},source{};
-        AmlReader body(nullptr,0);
-        uint64_t value=0;
         switch (op) {
-        case 0x06: // Alias
-            if (!NamePath(aml,scope,source) || !NamePath(aml,scope,name) || name.rootS5 ||
-                (refs && refs->MayInvoke(name.lastSegment))) return false;
+        case AliasOp:
+        case MethodOp:
+        case ExternalOp:
+            if (!NamespaceDeclaration(aml,scope,op,refs)) return false;
             break;
-        case 0x08: // Name
-            if (!NamePath(aml,scope,name)) return false;
-            if (name.rootS5) {
-                if (name.minDepth!=name.maxDepth || s5.found ||
-                    !S5Package(aml,s5.typeA,s5.typeB)) return false;
-                s5.found=true;
-            } else if (!DataObject(aml)) return false;
+        case NameOp:
+            if (!NamespaceNameTerm(aml,scope,s5)) return false;
             break;
-        case 0x10: // Scope
-            if (!aml.Package(body) || !NamePath(body,scope,name,true) || name.rootS5 ||
+        case ScopeOp:
+        case ExtOpPrefix: {
+            if (op==ExtOpPrefix) {
+                if (!aml.Byte(op)) return false;
+                if (op!=DeviceOp && op!=ProcessorOp && op!=PowerResourceOp && op!=ThermalZoneOp) {
+                    if (!NamespaceExtendedTerm(aml,scope,op,refs)) return false;
+                    break;
+                }
+            }
+            AmlReader body(nullptr,0);
+            AmlPath name{};
+            // Finish parsing the container before recursing so a helper
+            // frame does not accumulate at each namespace level.
+            if (!ReadNamespaceContainer(aml,scope,op,body,name) ||
                 !NamespaceTerms(body,name,level+1,s5,refs)) return false;
             break;
-        case 0x14: // Method. Its bytecode is never loaded as a TermList.
-            if (!aml.Package(body) || !NamePath(body,scope,name) || name.rootS5 || !body.Skip(1) ||
-                (refs && refs->MayInvoke(name.lastSegment))) return false;
-            break;
-        case 0x15: // External
-            if (!NamePath(aml,scope,name) || !aml.Skip(2) ||
-                (refs && refs->MayInvoke(name.lastSegment))) return false;
-            break;
-        case 0x5b: { // Extended named objects
-            uint8_t ext=0;
-            if (!aml.Byte(ext)) return false;
-            switch (ext) {
-            case 0x01: // Mutex
-            case 0x02: // Event
-                if (!NamePath(aml,scope,name) || name.rootS5 || (ext==1 && !aml.Skip(1))) return false;
-                break;
-            case 0x80: // OperationRegion with bounded address operands
-                if (!NamePath(aml,scope,name) || name.rootS5 || !aml.Skip(1) ||
-                    !RegionOperand(aml,refs) || !RegionOperand(aml,refs)) return false;
-                break;
-            case 0x81: // Field
-            case 0x86: // IndexField
-            case 0x87: // BankField
-                if (!aml.Package(body) || !NamePath(body,scope,source) ||
-                    (ext!=0x81 && !NamePath(body,scope,source)) ||
-                    (ext==0x87 && !body.Integer(value)) ||
-                    !body.Skip(1) || !FieldList(body,scope,refs)) return false;
-                break;
-            case 0x82: // Device
-            case 0x83: // Processor
-            case 0x84: // PowerResource
-            case 0x85: // ThermalZone
-                if (!aml.Package(body) || !NamePath(body,scope,name) || name.rootS5 ||
-                    !body.Skip(ext==0x83?6:ext==0x84?3:0) ||
-                    !NamespaceTerms(body,name,level+1,s5,refs)) return false;
-                break;
-            default: return false;
-            }
-            break;
         }
-        case 0xa3: // Noop
+        case NoopOp:
             break;
         default:
             // Unknown load-time terms can create or change namespace objects.
