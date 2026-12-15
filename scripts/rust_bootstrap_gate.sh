@@ -312,7 +312,13 @@ NEW_BUILD_FAILURES="$(comm -13 "${BASELINE_PREFIX}.builds.txt" "${CANDIDATE_PREF
 NEW_FAILURES="$(comm -13 "${BASELINE_FILE}" "${CANDIDATE_PREFIX}.fails")" || fail "comm failed on test failure sets"
 [ -z "${NEW_FAILURES}" ] || { echo "NEW host test failures versus the baseline:" >&2; echo "${NEW_FAILURES}" >&2; fail "host tests regressed against the baseline"; }
 MISSING_TESTS="$(comm -23 "${BASELINE_PREFIX}.tests.txt" "${CANDIDATE_PREFIX}.tests")" || fail "comm failed on test lists"
-[ -z "${MISSING_TESTS}" ] || { echo "baseline tests missing from the candidate:" >&2; echo "${MISSING_TESTS}" >&2; fail "tests disappeared"; }
+# A test may vanish only when a commit in the candidate names it in a "Removes-Test: <name>" trailer
+# (for example a golden capture deleted at cutover); any other disappearance is a silent loss.
+DECLARED_REMOVALS="$(git -C "${SCRATCH}" log --format='%(trailers:key=Removes-Test,valueonly)' "${BASE_SHA}..${CANDIDATE_SHA}" | sed '/^$/d' | sort -u)"
+UNDECLARED_MISSING="$(comm -23 <(printf '%s\n' "${MISSING_TESTS}" | sed '/^$/d' | sort -u) <(printf '%s\n' "${DECLARED_REMOVALS}"))"
+[ -z "${MISSING_TESTS}" ] || echo "baseline tests missing from the candidate (declared removals: ${DECLARED_REMOVALS:-none}):" >&2
+[ -z "${MISSING_TESTS}" ] || echo "${MISSING_TESTS}" >&2
+[ -z "${UNDECLARED_MISSING}" ] || fail "tests disappeared without a Removes-Test trailer"
 echo "host tests: no new build or test failures (${TEST_SUMMARY}; $(grep -c . "${CANDIDATE_PREFIX}.fails") baseline test failures remain)"
 
 # --- 5c. QEMU boot smoke, one guest at a time, 8 GB ---
