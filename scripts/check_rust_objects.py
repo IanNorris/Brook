@@ -75,10 +75,12 @@ AllowedRelocationTypes = {
     42: "R_X86_64_REX_GOTPCRELX",
 }
 
-# Symbols of rustc's #[global_allocator] shim object, v0-mangled into the
-# private ___rustc crate (_RNvCs<hash>_7___rustc<length><name>).
-AllocatorShimSymbols = ("7___rustc26___rust_alloc_error_handler",
-                        "7___rustc35___rust_no_alloc_shim_is_unstable_v2")
+# The two functions of rustc's #[global_allocator] shim object, v0-mangled
+# into the private ___rustc crate (_RNvCs<hash>_7___rustc<length><name>).
+AllocatorShimSymbolPatterns = (
+    re.compile(r"_RNvCs[0-9A-Za-z_]+_7___rustc26___rust_alloc_error_handler"),
+    re.compile(r"_RNvCs[0-9A-Za-z_]+_7___rustc35___rust_no_alloc_shim_is_unstable_v2"),
+)
 ForbiddenSectionPrefixes = (".init_array", ".ctors", ".tdata", ".tbss", ".got")
 UnwindSections = (".eh_frame", ".eh_frame_hdr")
 MemoryRoutines = ("memcpy", "memset", "memmove", "memcmp", "bcmp", "strlen")
@@ -466,20 +468,20 @@ def successors(instruction, state: StackState, fallthrough: int | None, start: i
 # ---------------------------------------------------------------------------
 
 def is_allocator_shim(elf: ELFFile) -> bool:
-    """True for the object rustc generates for #[global_allocator]: it defines
-    exactly the allocator-shim symbols and nothing else. rustc does not mark
-    those two functions nounwind, so LLVM gives them .eh_frame entries even
-    with panic=abort and -C force-unwind-tables=no; linker.ld discards them.
-    Identified by the defined-symbol set, never by file name, so crate code
-    with unwind tables still fails."""
-    names = {symbol.name for symbol in global_definitions(elf)}
-    remaining = set(AllocatorShimSymbols)
-    for name in names:
-        matched = [shim for shim in remaining if name.endswith(shim) and RustMangledPattern.match(name)]
-        if len(matched) != 1:
-            return False
-        remaining.discard(matched[0])
-    return not remaining
+    """True for the object rustc generates for #[global_allocator]: its
+    defined function and object symbols, global or local, are exactly the two
+    allocator-shim names, fully matched. rustc does not mark those functions
+    nounwind, so LLVM gives them .eh_frame entries even with panic=abort and
+    -C force-unwind-tables=no; linker.ld discards them. Identified by content,
+    never by file name, so crate code with unwind tables still fails."""
+    table = elf.get_section_by_name(".symtab")
+    if not isinstance(table, SymbolTableSection):
+        return False
+    names = [symbol.name for symbol in table.iter_symbols()
+             if symbol["st_shndx"] != "SHN_UNDEF" and symbol["st_info"]["type"] in ("STT_FUNC", "STT_OBJECT")]
+    if len(names) != len(AllocatorShimSymbolPatterns):
+        return False
+    return all(any(pattern.fullmatch(name) for name in names) for pattern in AllocatorShimSymbolPatterns)
 
 
 def audit_archive(audit: Audit, archive: Path, intrinsics: frozenset[str]) -> None:

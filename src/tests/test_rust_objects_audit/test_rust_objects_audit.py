@@ -95,10 +95,11 @@ class RustObjectsAuditTest(unittest.TestCase):
             objects.append(str(output))
         roots = []
         if unwind_object:
-            output = directory / "unwind_probe.c.obj"
+            output = directory / "unwind_probe.cpp.obj"
             flags = [flag for flag in CFlags if flag != "-fno-asynchronous-unwind-tables"]
-            subprocess.run(["clang", *flags, "-fasynchronous-unwind-tables",
-                            str(KernelSources / "unwind_probe.c"), "-o", str(output)], check=True)
+            subprocess.run(["clang", "-x", "c++", "-fno-exceptions", "-fno-rtti", *flags,
+                            "-fasynchronous-unwind-tables",
+                            str(KernelSources / "unwind_probe.cpp"), "-o", str(output)], check=True)
             objects.append(str(output))
             roots.append("--undefined=fixture_unwind_probe")
         elf, link_map = directory / "BROOK.elf", directory / "BROOK.map"
@@ -191,7 +192,7 @@ class RustObjectsAuditTest(unittest.TestCase):
         archive = self.archive(None)
         elf, link_map = self.kernel(archive, "unwind-object", unwind_object=True)
         self.assert_fails(self.audit("--archive", str(archive), "--kernel", str(elf), "--map", str(link_map)),
-                          "unwind_probe.c.obj: .eh_frame")
+                          "unwind_probe.cpp.obj: .eh_frame")
 
     def test_nmi_path_into_rust_fails(self) -> None:
         archive = self.archive(None)
@@ -206,6 +207,51 @@ def load_audit_module():
     sys.modules[specification.name] = module  # dataclasses look their module up here
     specification.loader.exec_module(module)
     return module
+
+
+ShimErrorHandler = "_RNvCs1Y7DaGC1cwg_7___rustc26___rust_alloc_error_handler"
+ShimNoAllocShim = "_RNvCs1Y7DaGC1cwg_7___rustc35___rust_no_alloc_shim_is_unstable_v2"
+
+
+class AllocatorShimIdentificationTest(unittest.TestCase):
+    """The .eh_frame exception applies only to an object whose function and
+    object symbols are exactly rustc's two allocator-shim symbols."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.audit = load_audit_module()
+        cls.directory = Path(tempfile.mkdtemp(prefix="brook-shim-"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.directory, ignore_errors=True)
+
+    def identified(self, source: str) -> bool:
+        from elftools.elf.elffile import ELFFile
+        source_path, output = self.directory / "shim.c", self.directory / "shim.o"
+        source_path.write_text(source)
+        subprocess.run(["clang", *CFlags, str(source_path), "-o", str(output)], check=True)
+        with output.open("rb") as stream:
+            return self.audit.is_allocator_shim(ELFFile(stream))
+
+    def test_exact_shim_is_identified(self) -> None:
+        self.assertTrue(self.identified(f"void {ShimErrorHandler}(void) {{}}\nint {ShimNoAllocShim};\n"))
+
+    def test_extra_local_function_is_not_the_shim(self) -> None:
+        self.assertFalse(self.identified(
+            f"void {ShimErrorHandler}(void) {{}}\nint {ShimNoAllocShim};\n"
+            "__attribute__((used)) static void extra(void) {}\n"))
+
+    def test_extra_global_function_is_not_the_shim(self) -> None:
+        self.assertFalse(self.identified(
+            f"void {ShimErrorHandler}(void) {{}}\nint {ShimNoAllocShim};\nvoid brook_rust_extra(void) {{}}\n"))
+
+    def test_suffix_only_match_is_not_the_shim(self) -> None:
+        self.assertFalse(self.identified(
+            f"void x{ShimErrorHandler}(void) {{}}\nint {ShimNoAllocShim}_tail;\n"))
+
+    def test_one_shim_symbol_is_not_the_shim(self) -> None:
+        self.assertFalse(self.identified(f"void {ShimErrorHandler}(void) {{}}\n"))
 
 
 class InstructionAndFrameRulesTest(unittest.TestCase):

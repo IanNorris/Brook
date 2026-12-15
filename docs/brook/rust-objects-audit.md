@@ -42,20 +42,38 @@ clang from turning the byte loops back into `memcmp`).
 
 ## Decision: allocated `.eh_frame`
 
-No `/DISCARD/` rule for `.eh_frame` in `src/kernel/linker.ld`. The audit fails
-instead:
+Since task #27, `src/kernel/linker.ld` has `/DISCARD/ : { *(.eh_frame
+.eh_frame_hdr) }`. The kernel has no unwinder (Rust is `panic = "abort"`,
+backtraces walk frame pointers) and nothing reads unwind tables. The rule
+covers every input because ld.lld ignores file patterns for `.eh_frame` in
+`/DISCARD/`: archive-qualified rules and `EXCLUDE_FILE` were tested and do
+nothing. Because the image can no longer show unwind tables, the audit
+checks the inputs instead:
 
-- **in the archive**, when a Brook crate object has `.eh_frame`. The kernel
-  profile is `panic = "abort"` with `-C force-unwind-tables=no`. Unwind tables
-  appearing means those flags regressed, and a discard rule would hide that.
-- **in `BROOK.elf`**, when any Rust input section lands in `.eh_frame`.
+- **Brook crate objects in the archive** must have no `.eh_frame`. The kernel
+  profile is `panic = "abort"` with `-C force-unwind-tables=no`; unwind tables
+  appearing means those flags regressed. The one exception is rustc's
+  `#[global_allocator]` shim object, which rustc emits without `nounwind`, so
+  LLVM gives its two functions FDEs. It is recognised by content, not file
+  name: its defined symbols must be exactly the two v0-mangled shim names
+  (`_RNvCs<hash>_7___rustc26___rust_alloc_error_handler` and
+  `..._7___rustc35___rust_no_alloc_shim_is_unstable_v2`), and it may contain
+  no other function or object symbol, global or local.
+- **Every other linked input** (C, C++, assembly objects and members of other
+  archives, as named in the link map) must have no `.eh_frame`. C and C++ are
+  built with `-fno-asynchronous-unwind-tables`; this check is what catches an
+  object that is not, now that the discard hides it from
+  `scripts/check_kernel_segments.py`.
+- **In `BROOK.elf`**, any Rust input section in `.eh_frame` still fails, and
+  `check_kernel_segments.py` still fails on any allocated `.eh_frame`: either
+  means the discard rule is gone.
 
-Today there are zero `.eh_frame` bytes from Rust in the kernel. Prebuilt
-`core` and `compiler_builtins` objects do carry `.eh_frame`, but their FDEs
-point only at functions that `--gc-sections` removes, so nothing survives.
-If a prebuilt object's FDE does survive one day, adding a reviewed
-`/DISCARD/ : { *(.eh_frame) }` is safe: the kernel has no unwinder, and no
-code reads unwind tables. That change goes with an update to this section.
+Prebuilt `core`, `alloc` and `compiler_builtins` objects carry `.eh_frame`
+too. Before the discard, their FDEs pointed only at functions
+`--gc-sections` removed, so nothing reached the image; with the discard that
+is no longer observable in `BROOK.elf`, and the audit does not check those
+prebuilt objects for unwind tables (they are not Brook crates). Their
+unwind tables are harmless for the same reason as above.
 
 ## Controls
 
@@ -69,7 +87,11 @@ crate once clean and once per Cargo feature, each adding one violation:
   undecodable bytes;
 - a thread-local `.tbss` section (`#[thread_local]` is nightly-only, so the
   section is written directly);
-- unwind tables (`-C force-unwind-tables=yes`);
+- unwind tables (`-C force-unwind-tables=yes`), alone and next to a
+  `#[global_allocator]` (whose shim object alone is accepted);
+- a `#[global_allocator]` with clean crate code (passes: the shim is noted);
+- a stand-in kernel linking a C object built with
+  `-fasynchronous-unwind-tables` (fails; the clean stand-in kernel passes);
 - an export not named `brook_rust_*`;
 - a `brook_rust_test_*` export without `--test-hooks`;
 - a 16 KiB stack frame, a 2 KiB panic handler frame, and byte-level frame
