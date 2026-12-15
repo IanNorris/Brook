@@ -89,6 +89,19 @@ impl<T: Send> IrqSpinLock<T> {
   tokens cannot be stored (`!Send`, no `'static`), and there is no guard to
   forget. A panic aborts the kernel, so there is no unwinding past a held
   lock.
+- **One unique token per call chain, across FFI callbacks.** A chain holds
+  at most one live `&mut IrqsOff` (and one `&mut ProcessContext`); tokens are
+  never minted again inside it. An export entered from C++ creates its token
+  in its conversion block from the `ExportFrame`, so if a Rust section calls
+  C++ which calls back into **any** Rust export (the same or a different one),
+  that inner export would mint a second token while the outer `&mut` borrow
+  is live: two `PerCpuLocal::get_mut` borrows of the same slot, or a second
+  IRQ restore. That is forbidden: Rust sections that hold a token or a data
+  borrow call only C++ shims whose facade line says `// REENTRY: none`, and
+  `kernel-dev` keeps a per-CPU "Rust token live" depth counter that the
+  conversion block checks, panicking on nested minting. A callback that
+  needs to run Rust is given the outer token explicitly through a reborrow
+  (`&mut *irqs`), never by re-entering an export.
 - A plain `SpinLock` shared with ISR context offers only
   `try_with_irqs_off` (`spinlock.h:52-60`).
 - **Sleeping locks keep guards**, because sleeping while holding them is

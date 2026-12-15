@@ -3,7 +3,8 @@
 //   ... --cfg feature_bad1 (sleep inside a spinlock section)  -> E0502
 //   ... --cfg feature_bad2 (two live PerCpuLocal::get_mut)    -> E0499
 //   ... --cfg feature_bad3 (data escapes the section)         -> lifetime error
-// The real compile-fail tests land with runtime/ExecutionContext.rs.
+// Only the signatures matter; the bodies are unimplemented!() and the file
+// has no unsafe code. The real compile-fail tests land with runtime/ExecutionContext.rs.
 #![allow(dead_code)]
 use std::marker::PhantomData;
 pub struct ProcessContext(PhantomData<*mut ()>);
@@ -11,14 +12,14 @@ pub struct AtomicContext(PhantomData<*mut ()>);
 pub struct IrqsOff(PhantomData<*mut ()>);
 pub struct SpinLock<T>(std::cell::UnsafeCell<T>);
 impl<T> SpinLock<T> {
-    pub fn with<R>(&self, _p: &mut ProcessContext, f: impl FnOnce(&mut T, &mut AtomicContext) -> R) -> R {
-        let mut a = AtomicContext(PhantomData);
-        f(unsafe { &mut *self.0.get() }, &mut a)
+    pub fn with<R>(&self, _process: &mut ProcessContext,
+                   _section: impl FnOnce(&mut T, &mut AtomicContext) -> R) -> R {
+        unimplemented!()
     }
 }
 pub struct PerCpuLocal<T>(std::cell::UnsafeCell<T>);
 impl<T> PerCpuLocal<T> {
-    pub fn get_mut<'a>(&'a self, _i: &'a mut IrqsOff) -> &'a mut T { unsafe { &mut *self.0.get() } }
+    pub fn get_mut<'a>(&'a self, _irqs: &'a mut IrqsOff) -> &'a mut T { unimplemented!() }
 }
 pub fn sleep(_p: &ProcessContext) {}
 pub fn ok(s: &SpinLock<u32>, p: &mut ProcessContext) { s.with(p, |v, _a| *v += 1); sleep(p); }
