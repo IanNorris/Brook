@@ -25,6 +25,7 @@ U = "src/kernel/src/scheduler_unblock.inc"
 M = "src/kernel/src/sync/kmutex.cpp"
 B = "src/kernel/src/scheduler_block.inc"
 R = "src/kernel/src/sync/krwlock.cpp"
+S = "src/kernel/src/sync/ksemaphore.cpp"
 Output = "/tmp/brook-lock-wake-latch-mutant"
 RunSeconds = 20
 
@@ -87,6 +88,9 @@ mutants={
     }
 
     RwGuardRelease(rw, flags);'''),
+ 'S1 ksemaphore never clears grant latch':(S,'if (__atomic_exchange_n(&self->syncGrantWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;',''),
+ 'S2 ksemaphore ignores leftover grant latch':(S,'if (__atomic_exchange_n(&self->syncGrantWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;','__atomic_store_n(&self->syncGrantWakeup, 0, __ATOMIC_RELEASE);'),
+ 'S3 ksemaphore grants via pendingWakeup':(S,'__atomic_store_n(&waiter->syncGrantWakeup, 1, __ATOMIC_RELEASE);','__atomic_store_n(&waiter->pendingWakeup, 1, __ATOMIC_RELEASE);'),
 }
 
 
@@ -95,7 +99,7 @@ def build_and_run():
         "-std=gnu++17", "-O2", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-DBROOK_HOST_TEST",
         "-iquote" + Root + "/src/tests/test_lock_wake_latch/shim", "-iquote" + Kernel,
         Root + "/src/tests/test_lock_wake_latch/main.cpp", Kernel + "/sync/kmutex.cpp",
-        Kernel + "/sync/krwlock.cpp", "-o", Output]
+        Kernel + "/sync/krwlock.cpp", Kernel + "/sync/ksemaphore.cpp", "-o", Output]
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:
         return None, "BUILD ERROR " + built.stderr[:150]
