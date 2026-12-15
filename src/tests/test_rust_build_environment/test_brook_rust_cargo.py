@@ -56,7 +56,11 @@ class CargoDriverEnvironmentTest(unittest.TestCase):
         hostile_home = self.scratch / "hostile-cargo-home"
         hostile_home.mkdir()
         (hostile_home / "config.toml").write_text(f'[build]\nrustflags = ["{DisplacingFlag}"]\n')
-        self.hostile = dict(os.environ)
+        # An unmatched "[" in an unrelated value (a terminal escape) must not
+        # hide the variables listed after it (Astra N246), so these come first.
+        bracket_values = {"LESS_TERMCAP_md": "\x1b[1m", "BROOK_UNBALANCED_BRACKET": "a[b;c"}
+        self.hostile = dict(bracket_values)
+        self.hostile.update((k, v) for k, v in os.environ.items() if k not in bracket_values)
         self.hostile.update({
             "RUSTC": str(self.stub),
             "RUSTC_WRAPPER": str(self.stub),

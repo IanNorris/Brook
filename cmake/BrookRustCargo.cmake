@@ -32,9 +32,13 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E environment
 if(NOT listing_result EQUAL 0)
     message(FATAL_ERROR "BrookRustCargo.cmake: cannot list the environment")
 endif()
-string(REPLACE "\n" ";" environment_lines "${environment_listing}")
+# Take only the names: turning whole NAME=VALUE lines into a CMake list lets an
+# unmatched "[" in some value (ESC[1m in LESS_TERMCAP_md) swallow the lines
+# after it, RUSTFLAGS included (Astra N246).
+string(REGEX MATCHALL "(^|\n)[A-Za-z_][A-Za-z0-9_]*=" environment_lines "${environment_listing}")
 set(scrubbed_names "")
 foreach(line IN LISTS environment_lines)
+    string(STRIP "${line}" line)
     string(FIND "${line}" "=" separator)
     if(separator LESS 1)
         continue()
