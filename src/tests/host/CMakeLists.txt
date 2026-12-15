@@ -2009,6 +2009,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
         "${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c")
     set_source_files_properties("${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c"
         PROPERTIES COMPILE_OPTIONS "-std=c11;-Wall;-Wextra;-Werror")
+
+    # The unit types of brook_shared::units arrive in C++ as same-width integer typedefs.
+    add_host_test_rust(test_rust_units_header)
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.

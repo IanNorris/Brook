@@ -17,10 +17,17 @@ documentation_style = "c"
 # Types and constants carry this prefix so they cannot collide with C++ names (policy section 2).
 prefix = "BrookRust"
 # cbindgen drops types no export mentions; these exist to be seen by C++ (src/rust_interface proof test).
-include = ["AbiProofRecord", "AbiProofCallback"]
+include = [
+    "AbiProofRecord", "AbiProofCallback",
+    "VirtualAddress", "PhysicalAddress", "VideoMemoryPhysicalAddress", "PageCount", "ByteCount",
+    "LogicalBlockAddress", "SectorCount", "Ext2BlockNumber", "Nanoseconds", "Microseconds",
+    "Milliseconds", "TscTicks",
+]
 
 [parse]
-parse_deps = false
+# The unit types live in brook_shared; nothing else of the dependency is exported.
+parse_deps = true
+include = ["brook_shared"]
 expand = {}
 
 [fn]

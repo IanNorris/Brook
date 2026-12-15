@@ -40,6 +40,30 @@ typedef struct {
  */
 typedef int32_t (*BrookRustAbiProofCallback)(void *context, uint32_t value);
 
+typedef uint64_t BrookRustVirtualAddress;
+
+typedef uint64_t BrookRustPhysicalAddress;
+
+typedef uint64_t BrookRustVideoMemoryPhysicalAddress;
+
+typedef uint64_t BrookRustPageCount;
+
+typedef uint64_t BrookRustByteCount;
+
+typedef uint64_t BrookRustLogicalBlockAddress;
+
+typedef uint64_t BrookRustSectorCount;
+
+typedef uint32_t BrookRustExt2BlockNumber;
+
+typedef uint64_t BrookRustNanoseconds;
+
+typedef uint64_t BrookRustMicroseconds;
+
+typedef uint64_t BrookRustMilliseconds;
+
+typedef uint64_t BrookRustTscTicks;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
