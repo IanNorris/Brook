@@ -104,6 +104,12 @@ echo "    build    : ${BUILD_TYPE}"
 echo "    timeout  : ${TIMEOUT}s"
 echo "    serial   : ${SERIAL_LOG}"
 
+# Every smoke boots with a fresh /tmp disk. The default disk lives under build/ (ignored by git), so it
+# would otherwise persist between runs. A caller-chosen BROOK_TMP_DISK is the caller's to manage.
+if [ -z "${BROOK_TMP_DISK:-}" ]; then
+    rm -f "${ROOT_DIR}/build/brook_tmp_disk.img"
+fi
+
 # Launch in its own session/process-group so cleanup can reap the whole tree.
 setsid "${SCRIPT_DIR}/run-qemu.sh" "--${BUILD_TYPE}" --headless ${QEMU_SCRIPT_ARG} \
     >"${SERIAL_LOG}" 2>&1 &
