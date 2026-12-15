@@ -139,12 +139,15 @@ static void SchedulerYield() {
 
 namespace {
 
-enum class LockKind { Mutex, RwRead, RwWrite, Semaphore };
+// RwWriteAfterReader: the owner holds a read lock, the waiter is a writer, and the grant is
+// KRwLockReadUnlock handing the lock to it (the other writer grant path).
+enum class LockKind { Mutex, RwRead, RwWrite, RwWriteAfterReader, Semaphore };
 const char* Name(LockKind kind) {
     switch (kind) {
     case LockKind::Mutex: return "KMutex";
     case LockKind::RwRead: return "KRwLock read";
     case LockKind::RwWrite: return "KRwLock write";
+    case LockKind::RwWriteAfterReader: return "KRwLock wr/rd";
     case LockKind::Semaphore: return "KSemaphore";
     }
     return "?";
@@ -168,6 +171,7 @@ struct Fixture {
         g_waiter = &waiter;
         g_current = &owner;
         if (kind == LockKind::Mutex) KMutexLock(&mutex);
+        else if (kind == LockKind::RwWriteAfterReader) KRwLockReadLock(&rw);
         else if (kind != LockKind::Semaphore) KRwLockWriteLock(&rw);
         g_current = &waiter;
     }
@@ -177,6 +181,7 @@ struct Fixture {
         g_current = &owner;
         if (kind == LockKind::Mutex) KMutexUnlock(&mutex);
         else if (kind == LockKind::Semaphore) KSemaphoreSignal(&semaphore);
+        else if (kind == LockKind::RwWriteAfterReader) KRwLockReadUnlock(&rw);
         else KRwLockWriteUnlock(&rw);
         g_current = previous;
     }
@@ -189,13 +194,13 @@ struct Fixture {
         if (kind == LockKind::Mutex) KMutexLock(&mutex);
         else if (kind == LockKind::RwRead) KRwLockReadLock(&rw);
         else if (kind == LockKind::Semaphore) KSemaphoreWait(&semaphore);
-        else KRwLockWriteLock(&rw);
+        else KRwLockWriteLock(&rw);   // RwWrite and RwWriteAfterReader
     }
     void Unlock() {
         if (kind == LockKind::Mutex) KMutexUnlock(&mutex);
         else if (kind == LockKind::RwRead) KRwLockReadUnlock(&rw);
         else if (kind == LockKind::Semaphore) KSemaphoreSignal(&semaphore);
-        else KRwLockWriteUnlock(&rw);
+        else KRwLockWriteUnlock(&rw);   // RwWrite and RwWriteAfterReader
     }
     bool Holds() const {
         if (kind == LockKind::Mutex) return mutex.owner == &waiter && mutex.ownerIncarnation == waiter.incarnation;
@@ -205,6 +210,7 @@ struct Fixture {
         // linked behind itself by its next wait).
         if (kind == LockKind::Semaphore)
             return semaphore.count == 0 && !semaphore.waitHead && !semaphore.waitTail;
+        // RwWrite and RwWriteAfterReader: the waiter ended up the exclusive writer.
         return rw.writerActive == 1 && rw.readerCount == 0;
     }
 };
@@ -237,7 +243,8 @@ void Scenario(LockKind kind, const std::string& name, bool outerBeforeLock, bool
 }  // namespace
 
 int main() {
-    for (LockKind kind : {LockKind::Mutex, LockKind::RwRead, LockKind::RwWrite, LockKind::Semaphore}) {
+    for (LockKind kind : {LockKind::Mutex, LockKind::RwRead, LockKind::RwWrite, LockKind::RwWriteAfterReader,
+                          LockKind::Semaphore}) {
         auto grant = [](Fixture& f) { return [&f] { f.Grant(); }; };
         auto outer = [](Fixture& f) { return [&f] { f.OuterWake(); }; };
 
@@ -281,6 +288,37 @@ int main() {
         Scenario(kind, "grant only, still on CPU", false, false, [&](Fixture& f) {
             g_steps.push_back({Point::OnCpu, grant(f)});
         });
+        Scenario(kind, "grant only, off CPU", false, false, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, grant(f)});
+        });
+
+        // Scenarios that separate the two latches: a raw pendingWakeup with no unblock, a grant
+        // latched without delivery, a deferred or scanned wake, a due timer. They fail a lock
+        // or scheduler that lets a grant clear the outer latch, or treats any wake as a grant
+        // just because the grant latch is set.
+        auto rawLatch = [](Fixture& f) { return [&f] { __atomic_store_n(&f.waiter.pendingWakeup, 1, __ATOMIC_RELEASE); }; };
+        auto scan = [](Fixture& f) { return [&f] { SchedulerConsumeDeferredWake(&f.waiter, ApicTickCount(), false); }; };
+        auto grantNoUnblock = [](Fixture& f) { return [&f] { auto m=f.waiter.magic; f.waiter.magic=0; f.Grant(); f.waiter.magic=m; }; };
+        Scenario(kind, "outer on CPU, grant off CPU", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OnCpu, outer(f)}); g_steps.push_back({Point::OffCpu, grant(f)}); });
+        Scenario(kind, "grant on CPU, outer off CPU", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OnCpu, grant(f)}); g_steps.push_back({Point::OffCpu, outer(f)}); });
+        Scenario(kind, "outer before adm, reblock, grant on CPU", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::BeforeAdmission, outer(f)}); g_steps.push_back({Point::OnCpu, grant(f)}); });
+        Scenario(kind, "raw latch off CPU then grant off CPU", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, rawLatch(f)}); g_steps.push_back({Point::OffCpu, grant(f)}); });
+        Scenario(kind, "raw latch on CPU then grant on CPU", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OnCpu, rawLatch(f)}); g_steps.push_back({Point::OnCpu, grant(f)}); });
+        Scenario(kind, "grant latch only, scan delivers", false, false, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, grantNoUnblock(f)}); g_steps.push_back({Point::OffCpu, scan(f)}); });
+        Scenario(kind, "grant latch + raw latch, scan delivers", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, grantNoUnblock(f)}); g_steps.push_back({Point::OffCpu, rawLatch(f)}); g_steps.push_back({Point::OffCpu, scan(f)}); });
+        Scenario(kind, "raw latch, scan, then grant (Ready)", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, rawLatch(f)}); g_steps.push_back({Point::OffCpu, scan(f)}); g_steps.push_back({Point::OffCpu, grant(f)}); });
+        Scenario(kind, "grant latch, timer due, scan", false, true, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, grantNoUnblock(f)}); g_steps.push_back({Point::OffCpu, [&f]{ f.waiter.wakeupTick=1; }}); g_steps.push_back({Point::OffCpu, scan(f)}); });
+        Scenario(kind, "grant twice-delivered (unblock after scan)", false, false, [&](Fixture& f) {
+            g_steps.push_back({Point::OffCpu, grantNoUnblock(f)}); g_steps.push_back({Point::OffCpu, scan(f)}); g_steps.push_back({Point::OffCpu, [&f]{ SchedulerUnblockGrant(&f.waiter); }}); });
         Scenario(kind, "grant only, off CPU", false, false, [&](Fixture& f) {
             g_steps.push_back({Point::OffCpu, grant(f)});
         });
