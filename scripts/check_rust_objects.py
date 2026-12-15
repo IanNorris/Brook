@@ -23,6 +23,9 @@ On BROOK.elf (with the -Map file, which names each symbol's input object)
   * Rust-origin functions: the same instruction and frame rules (the panic
     handler's frame is reported);
   * no Rust input in .init_array/.ctors/.tdata/.tbss/.eh_frame;
+  * no other linked input object (C, C++, assembly, other archives) carries
+    .eh_frame: linker.ld discards unwind tables globally, so this is where a
+    C++ object built with unwind tables is caught;
   * globals provided by the Rust archive: brook_rust_*, Rust-mangled, anon.*,
     or the reviewed compiler_builtins list rust/policy/compiler-builtins-symbols.txt;
   * memcpy, memset, memmove, memcmp, bcmp, strlen: provided by the object
@@ -662,6 +665,44 @@ class FunctionIndex:
 MaximumFunctionSearchBytes = 1 << 20
 
 
+ArchiveMemberOrigin = re.compile(r"^(.+\.a)\((.+)\)$")
+
+
+def check_linked_objects_have_no_unwind_tables(audit: Audit, sections: list[InputSection],
+                                               link_directory: Path, archive_name: str) -> None:
+    """linker.ld discards every .eh_frame (ld.lld cannot scope that rule to
+    the Rust archive), so the image can no longer show one. Check the inputs
+    instead: every non-Rust object the link used must carry no unwind tables
+    (C/C++ is built with -fno-asynchronous-unwind-tables; assembly must not
+    emit CFI into .eh_frame). The Rust archive is checked by audit_archive."""
+    origins = sorted({section.origin for section in sections if not is_rust_origin(section, archive_name)})
+    archives: dict[Path, dict[str, bytes]] = {}
+    for origin in origins:
+        member = ArchiveMemberOrigin.match(origin)
+        try:
+            if member:
+                path = link_directory / member.group(1)
+                if path not in archives:
+                    archives[path] = dict(archive_members(path))
+                body = archives[path].get(member.group(2))
+                if body is None:
+                    audit.fail(f"linked input {origin}: member not found in its archive")
+                    continue
+            else:
+                path = link_directory / origin
+                if not path.is_file():
+                    continue  # linker-synthesised input such as <internal>
+                body = path.read_bytes()
+            elf = ELFFile(io.BytesIO(body))
+        except Exception as error:  # noqa: BLE001 - an unreadable input is itself the finding
+            audit.fail(f"linked input {origin}: cannot read ({error})")
+            continue
+        for section in elf.iter_sections():
+            if section.name in UnwindSections and section["sh_size"]:
+                audit.fail(f"linked input {origin}: {section.name} ({section['sh_size']} bytes); "
+                           "kernel C/C++/assembly must be built without unwind tables")
+
+
 def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, intrinsics: frozenset[str]) -> None:
     sections = parse_map(link_map)
     index = AddressIndex(sections)
@@ -669,6 +710,8 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
     for section in rust_sections:
         if section.output.startswith(ForbiddenSectionPrefixes) or section.output in UnwindSections:
             audit.fail(f"BROOK.elf: Rust input {section.name} from {section.origin} placed in {section.output}")
+
+    check_linked_objects_have_no_unwind_tables(audit, sections, link_map.parent, archive_name)
 
     def rust_address(address: int) -> bool:
         origin = index.find(address)

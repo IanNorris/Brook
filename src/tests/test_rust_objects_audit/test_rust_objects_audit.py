@@ -76,7 +76,7 @@ class RustObjectsAuditTest(unittest.TestCase):
         self.assertIn(expected, result.stderr)
 
     def kernel(self, archive: Path, name: str, defines: tuple[str, ...] = (),
-               wrong_provider: str | None = None) -> tuple[Path, Path]:
+               wrong_provider: str | None = None, unwind_object: bool = False) -> tuple[Path, Path]:
         """Link a stand-in kernel. nmi_helper.c goes first so its static SharedName
         precedes the harmless one in the symbol table, as a name-keyed index would
         then lose the Rust-calling copy. wrong_provider names the object built
@@ -93,8 +93,16 @@ class RustObjectsAuditTest(unittest.TestCase):
             output = directory / wrong_provider
             subprocess.run(["clang", *CFlags, str(KernelSources / "wrong_provider.c"), "-o", str(output)], check=True)
             objects.append(str(output))
+        roots = []
+        if unwind_object:
+            output = directory / "unwind_probe.c.obj"
+            flags = [flag for flag in CFlags if flag != "-fno-asynchronous-unwind-tables"]
+            subprocess.run(["clang", *flags, "-fasynchronous-unwind-tables",
+                            str(KernelSources / "unwind_probe.c"), "-o", str(output)], check=True)
+            objects.append(str(output))
+            roots.append("--undefined=fixture_unwind_probe")
         elf, link_map = directory / "BROOK.elf", directory / "BROOK.map"
-        subprocess.run(["ld.lld", "-nostdlib", "-static", "--gc-sections", "-e", "kernel_entry",
+        subprocess.run(["ld.lld", "-nostdlib", "-static", "--gc-sections", "-e", "kernel_entry", *roots,
                         f"-Map={link_map}", *objects, str(archive), "-o", str(elf)], check=True)
         return elf, link_map
 
@@ -178,6 +186,12 @@ class RustObjectsAuditTest(unittest.TestCase):
         self.assert_fails(result, "ExceptionHandler2 reaches Rust code: ExceptionHandler2@")
         self.assertIn("-> NmiHelper@", result.stderr)
         self.assertIn("-> SharedName@", result.stderr)
+
+    def test_cpp_object_with_unwind_tables_fails(self) -> None:
+        archive = self.archive(None)
+        elf, link_map = self.kernel(archive, "unwind-object", unwind_object=True)
+        self.assert_fails(self.audit("--archive", str(archive), "--kernel", str(elf), "--map", str(link_map)),
+                          "unwind_probe.c.obj: .eh_frame")
 
     def test_nmi_path_into_rust_fails(self) -> None:
         archive = self.archive(None)
