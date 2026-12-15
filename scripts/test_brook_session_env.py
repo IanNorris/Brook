@@ -11,11 +11,13 @@ SESSION_ENV = Path(__file__).resolve().parents[1] / "data/nix-wrappers/brook-ses
 
 def launch(root, cwd=None, script="exec env", **overrides):
     # NixOS wraps the host bash with desktop search paths. Inject the input
-    # after startup so the test observes only the Brook wrapper.
+    # after startup so the test observes only the Brook wrapper. The Nix bash
+    # wrapper also injects XDG_CONFIG_DIRS, so clear it the same way.
     data_dirs = overrides.pop("XDG_DATA_DIRS", "")
+    config_dirs = overrides.pop("XDG_CONFIG_DIRS", "")
     return subprocess.run(
-        ["bash", "-c", 'export XDG_DATA_DIRS="$4"; source "$1" "$2" "$3" || exit; ' + script, "brook-run",
-         str(SESSION_ENV), str(root), str(root / "run/user"), data_dirs],
+        ["bash", "-c", 'unset XDG_CONFIG_DIRS; [ -z "$5" ] || export XDG_CONFIG_DIRS="$5"; export XDG_DATA_DIRS="$4"; source "$1" "$2" "$3" || exit; ' + script, "brook-run",
+         str(SESSION_ENV), str(root), str(root / "run/user"), data_dirs, config_dirs],
         env={"PATH": os.environ["PATH"], "HOME": "/data/home", **overrides},
         capture_output=True,
         text=True,
