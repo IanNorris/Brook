@@ -36,7 +36,13 @@ int main(int argc, char** argv) {
     // Nanosecond limit is 999999999, which is extra >> 2; probe both sides of it.
     for (uint32_t nanos : {0u, 1u, 999999999u, 1000000000u, 1073741823u})
         for (uint32_t epoch = 0; epoch < 4; epoch++) CaptureDecode(w, 0x12345678u, (nanos << 2) | epoch);
-    for (int i = 0; i < RandomCasesPerKind; i++) CaptureDecode(w, rng.NextU32(), rng.NextU32());
+    for (int i = 0; i < RandomCasesPerKind; i++) {
+        // Separate statements: argument evaluation order is unspecified, so two RNG calls
+        // in one argument list would give different corpora under clang and GCC.
+        const uint32_t base = rng.NextU32();
+        const uint32_t extra = rng.NextU32();
+        CaptureDecode(w, base, extra);
+    }
     for (int64_t s : EdgeI64) for (uint32_t n : {0u, 1u, 999999999u, 1000000000u, 0xffffffffu}) CaptureEncode(w, s, n);
     for (int64_t s : {-2147483648LL, -2147483649LL, 15032385535LL, 15032385536LL}) CaptureEncode(w, s, 0);
     for (int i = 0; i < RandomCasesPerKind; i++) {

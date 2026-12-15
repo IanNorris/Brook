@@ -9,3 +9,4 @@ A golden is a byte-exact record of what a C++ function did for a fixed corpus of
 - The golden header holds the sha256 of the C++ sources as provenance only. Verification ignores it, so a behaviour-preserving split does not invalidate goldens.
 - `add_golden_test(NAME ... MODULE ...)` in `src/tests/host/CMakeLists.txt` registers the ctest (label `golden`).
 - Run inside `nix-shell`, which supplies the host compiler (`HOST_CXX`).
+- Capture programs must draw each random value in its own statement. Two RNG calls in one argument list are evaluated in compiler-dependent order, so clang and GCC would capture different corpora.

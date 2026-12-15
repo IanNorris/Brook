@@ -20,6 +20,8 @@ constexpr char GoldenMagic[8] = {'B', 'R', 'K', 'G', 'O', 'L', 'D', '1'};
 constexpr size_t SourceDigestBytes = 32;
 
 // Fixed-seed generator so a capture is reproducible across hosts and compilers.
+// Never call it twice within one expression or argument list: evaluation order is
+// unspecified, and clang and GCC differ. Draw each value in its own statement.
 class SplitMix64 {
 public:
     explicit SplitMix64(uint64_t seed) : state_(seed) {}
