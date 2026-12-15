@@ -265,6 +265,22 @@ class InstructionAndFrameRulesTest(unittest.TestCase):
         # mov rsp, rdi; ret
         self.assertIsNone(self.frame(bytes.fromhex("4889fcc3"), False))
 
+    def test_r11_setup_without_a_loop_suppresses_nothing(self) -> None:
+        # mov r11, rsp; sub r11, 16; sub rsp, 8192; add rsp, 8192; ret   (Astra N375)
+        code = bytes.fromhex("4989e34983eb104881ec002000004881c400200000c3")
+        self.assertEqual(self.frame(code, False), 8192)
+
+    def test_loop_without_the_r11_compare_is_not_a_probe_loop(self) -> None:
+        # mov r11, rsp; sub r11, 0x2000; step: sub rsp, 0x1000; mov [rsp], 0; cmp rsp, rax;
+        # jne step; ...  -- the stack grows in an unverified loop: fail closed
+        code = bytes.fromhex("4989e34981eb00200000" "4881ec00100000" "48c7042400000000"
+                             "4839c4" "75ec" "c3")
+        self.assertIsNone(self.frame(code, False))
+
+    def test_non_mask_and_on_rsp_fails(self) -> None:
+        # and rsp, -24 (not a power-of-two alignment mask); ret
+        self.assertIsNone(self.frame(bytes.fromhex("4883e4e8c3"), False))
+
     def test_jump_table_block_counts(self) -> None:
         # sub rsp, 8; jmp rax; sub rsp, 16; ud2  (only the jump table reaches the second block)
         self.assertEqual(self.frame(bytes.fromhex("4883ec08ffe04883ec100f0b"), False), 24)

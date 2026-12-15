@@ -243,8 +243,7 @@ class StackState:
     """Stack bookkeeping at one instruction on one control-flow path."""
     depth: int                   # bytes below the return address
     frame_base: int | None       # depth when rbp was set from rsp
-    probe_loop_base: int | None  # depth when r11 was set from rsp (probe loop setup)
-    in_probe_loop: bool          # inside rustc's page-probe loop: its sub rsp is already counted
+    probe_loop_step: int | None  # inside a verified probe loop: address of its page step
     pending_eax: int | None      # mov eax, N waiting for a call
     probed: int | None           # size __rust_probestack just probed, waiting for sub rsp, rax
 
@@ -264,8 +263,8 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
     path, so an epilogue on one branch cannot hide a later allocation on another.
     Modelled stack writes: push/pop, sub/add rsp with an immediate, lea rsp from
     rsp or rbp, and rsp with an alignment mask (counted as its worst case),
-    mov rsp, rbp, leave, rustc's inline probe loop (mov r11, rsp; sub r11, N;
-    sub rsp, 0x1000 loop) and mov eax, N; call __rust_probestack; sub rsp, rax,
+    mov rsp, rbp, leave, rustc's inline probe loop (only the exact sequence
+    verified_probe_loops accepts; its page step is not counted twice) and mov eax, N; call __rust_probestack; sub rsp, rax,
     counted only when is_probestack_call(instruction) is true. Any other write
     to rsp, a stack-adjusting instruction no path reaches, a jump into the
     middle of an instruction or a stack that grows in a loop returns None:
@@ -292,7 +291,8 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
     deepest = 0
     seen: dict[int, set[StackState]] = {}
     reached: set[int] = set()
-    work = [(address, StackState(0, None, None, False, None, None))]
+    probe_loops = verified_probe_loops(order, instructions)
+    work = [(address, StackState(0, None, None, None, None))]
     while work:
         current, state = work.pop()
         if current not in instructions:
@@ -305,7 +305,7 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
             return None
         reached.add(current)
         instruction = instructions[current]
-        next_state = stack_effect(instruction, state, is_probestack_call)
+        next_state = stack_effect(instruction, state, is_probestack_call, probe_loops)
         if next_state is None:
             return None
         if next_state.depth < 0 and instruction.mnemonic != "ret":
@@ -334,7 +334,45 @@ def writes_stack_pointer(instruction) -> bool:
     return False
 
 
-def stack_effect(instruction, state: StackState, is_probestack_call) -> StackState | None:
+# rustc's inline stack probe touches one page per step (x86-64 4 KiB pages).
+ProbePageBytes = 0x1000
+
+
+def verified_probe_loops(order: list[int], instructions: dict) -> dict[int, tuple[int, int]]:
+    """Inline probe loops, as LLVM emits them for a frame of N bytes:
+
+        mov r11, rsp
+        sub r11, N                  ; N a whole number of pages
+    step:
+        sub rsp, 0x1000
+        mov qword ptr [rsp], 0
+        cmp rsp, r11
+        jne step
+
+    Returns {address of sub r11: (step address, N)}. Only these exact,
+    consecutive sequences are treated as a loop; anything else is sized as
+    ordinary instructions.
+    """
+    expected = ["mov r11,rsp", "sub r11,{size}", f"sub rsp,{ProbePageBytes:#x}", "mov qword ptr[rsp],0",
+                "cmp rsp,r11", "jne {step}"]
+    loops = {}
+    texts = [f"{instructions[a].mnemonic} " + instructions[a].op_str.replace(", ", ",").replace(" [", "[")
+             for a in order]
+    for index in range(len(order) - len(expected) + 1):
+        window = texts[index:index + len(expected)]
+        size_match = re.fullmatch(rf"sub r11,{ImmediatePattern}", window[1])
+        step = order[index + 2]
+        if not (window[0] == expected[0] and size_match and window[2] == expected[2] and window[3] == expected[3]
+                and window[4] == expected[4] and window[5] in (f"jne {step:#x}", f"jne {step}")):
+            continue
+        size = int(size_match.group(1), 0)
+        if size > 0 and size % ProbePageBytes == 0:
+            loops[order[index + 1]] = (step, size)
+    return loops
+
+
+def stack_effect(instruction, state: StackState, is_probestack_call,
+                 probe_loops: dict[int, tuple[int, int]]) -> StackState | None:
     """State after instruction, or None for a stack write the audit does not model."""
     mnemonic = instruction.mnemonic
     operands = instruction.op_str.replace(" ", "")
@@ -345,11 +383,10 @@ def stack_effect(instruction, state: StackState, is_probestack_call) -> StackSta
         return replace(state, depth=state.depth - RegisterBytes)
     if mnemonic == "mov" and operands == "rbp,rsp":
         return replace(state, frame_base=state.depth)
-    if mnemonic == "mov" and operands == "r11,rsp":
-        return replace(state, probe_loop_base=state.depth)
-    if mnemonic == "sub" and state.probe_loop_base is not None and (match := re.fullmatch(rf"r11,{ImmediatePattern}", operands)):
-        return replace(state, depth=state.probe_loop_base + int(match.group(1), 0), probe_loop_base=None,
-                       in_probe_loop=True)
+    if instruction.address in probe_loops:
+        # sub r11, N of a verified loop: the loop takes rsp down by exactly N.
+        step, size = probe_loops[instruction.address]
+        return replace(state, depth=state.depth + size, probe_loop_step=step)
     if mnemonic == "cmp" and operands in ("rsp,r11", "r11,rsp"):
         return state
     if mnemonic == "call":
@@ -360,8 +397,8 @@ def stack_effect(instruction, state: StackState, is_probestack_call) -> StackSta
     if not writes_stack_pointer(instruction):
         return state
     if mnemonic == "sub" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
-        if state.in_probe_loop:
-            return state  # the loop's pages are already in depth (from sub r11, N)
+        if instruction.address == state.probe_loop_step:
+            return state  # the verified loop's page step: already in depth (from sub r11, N)
         return replace(state, depth=state.depth + int(match.group(1), 0))
     if mnemonic == "add" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
         return replace(state, depth=state.depth - int(match.group(1), 0))
@@ -407,8 +444,9 @@ def successors(instruction, state: StackState, fallthrough: int | None, start: i
         if target is not None and start <= target < end:
             result.append((target, state))
         if fallthrough is not None:
-            # Leaving the probe loop by its not-taken edge ends the loop.
-            exit_state = dataclasses.replace(state, in_probe_loop=False) if state.in_probe_loop else state
+            # The not-taken edge of the verified loop's back edge leaves the loop.
+            leaving = state.probe_loop_step is not None and target == state.probe_loop_step
+            exit_state = dataclasses.replace(state, probe_loop_step=None) if leaving else state
             result.append((fallthrough, exit_state))
         return result
     return [(fallthrough, state)] if fallthrough is not None else []
