@@ -62,7 +62,7 @@ static_assert(PteOwnerSidecars::Escape==PTE_OWNER_ESCAPE);
 bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out) {
     static uint64_t generation=0;
     const auto irq=IrqSpinLockAcquire(&g_userPtLock);
-    bool ok=command==PteHashCommand::Status;
+    bool ok=command==PteHashCommand::Status || command==PteHashCommand::Occupancy;
     if((command==PteHashCommand::Legacy || command==PteHashCommand::Mixed) &&
        g_ptTiming.phase==PteTimingPhase::Idle){
         // Both lists remain populated. Never walk or reorder them on a switch.
@@ -73,7 +73,8 @@ bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out) {
             ok=true;
         }
     }
-    out={generation,g_ptTiming.generation,g_ptTiming.phase,g_userOwnerSidecars.Mixed()};
+    out={generation,g_ptTiming.generation,g_ptTiming.phase,g_userOwnerSidecars.Mixed(),
+         g_userOwnerSidecars.UserOccupancy()};
     IrqSpinLockRelease(&g_userPtLock,irq);
     return ok;
 }

@@ -3127,7 +3127,16 @@ static void kernelAliasLocking() {
     VmmDestroyUserPageTable(a);VmmDestroyUserPageTable(b);
     freeEmptyKernelTables(root.pml4,4);VmmHostSetKernelRoot({});empty();
 }
+static PteOwnerSidecars::Occupancy userOccupancy(uint64_t live,uint64_t empty) {
+    PteHashSnapshot hash{};
+    CHECK(VmmPteHash(PteHashCommand::Occupancy,hash));
+    const auto counts=hash.occupancy;
+    CHECK(counts.live==live && counts.empty==empty && counts.peak>=counts.live);
+    CHECK(counts.installs==counts.removals+counts.live);
+    return counts;
+}
 static void ownerSidecarLifetime() {
+    const auto initial=userOccupancy(0,0);
     auto root=table();VmmHostSetKernelRoot(root);auto pt=VmmCreateUserPageTable();CHECK(pt);
     auto frame=PmmAllocPage();CHECK(frame);
     CHECK(VmmTryMapPage(pt,va,frame,flags,MemTag::User,777)==VmmMapResult::Mapped);
@@ -3138,6 +3147,7 @@ static void ownerSidecarLifetime() {
     CHECK(VmmReadLeaf(pt,va)==before && maps(frame)==1 && live()==baseline);
     CHECK(!VmmPrepareOwnerSidecar(root,va));
     CHECK(!VmmPrepareOwnerSidecar(pt,VirtualAddress(0xffff800000000000ULL)));
+    CHECK(userOccupancy(0,0).installs==initial.installs);
     // Concurrent first reservations of the same L1 cannot duplicate it.
     Gate start;bool first=false,second=false;
     std::thread t1([&]{start.park();first=VmmPrepareOwnerSidecar(pt,va+pageSize);});
@@ -3145,12 +3155,15 @@ static void ownerSidecarLifetime() {
     start.wait(2);start.release();t1.join();t2.join();
     CHECK(first && second && live()==baseline+1);
     CHECK(VmmPrepareOwnerSidecar(pt,va) && live()==baseline+1);
+    CHECK(userOccupancy(1,1).installs==initial.installs+1);
     VmmDestroyUserPageTable(pt);CHECK(!PmmGetRefCount(frame));
+    CHECK(userOccupancy(0,0).removals==initial.removals+1);
     auto next=VmmCreateUserPageTable();CHECK(next);
     auto replacement=PmmAllocPage();CHECK(replacement);
     CHECK(VmmTryMapPage(next,va,replacement,flags)==VmmMapResult::Mapped);
     const auto fresh=live();CHECK(VmmPrepareOwnerSidecar(next,va) && live()==fresh+1);
     VmmDestroyUserPageTable(next);PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();
+    CHECK(userOccupancy(0,0).removals==initial.removals+2);
 }
 static void wideOwnerRoundTrip() {
     auto kernel=table();VmmHostSetKernelRoot(kernel);
@@ -3192,6 +3205,7 @@ static void wideOwnerRoundTrip() {
         const auto id=obs.generation;CHECK(id);
         CHECK(!VmmPteHash(PteHashCommand::Mixed,hash) && !hash.mixed && !hash.generation);
         CHECK(VmmPteHash(PteHashCommand::Status,hash) && hash.timingPhase==PteTimingPhase::Running && hash.timingGeneration==id);
+        userOccupancy(2,0); // shared kernel sidecar excluded
         CHECK(!VmmPteTiming(PteTimingCommand::Arm,0,obs));
         CHECK(!VmmPteTiming(PteTimingCommand::Clear,id,obs));
         CHECK(!VmmPteTiming(PteTimingCommand::Stop,id+1,obs));
@@ -3246,12 +3260,15 @@ static void wideOwnerRoundTrip() {
     const uint16_t expected[]={1022,1023,19,4096};CHECK(count==4 && captured.n==4);
     for(unsigned i=0;i<4;++i)CHECK(captured.leaf[i].owner==expected[i] && !maps(pages[i]));
     // Detach retains the sidecar: restoring to the same L1 needs no allocator.
+    const auto detached=userOccupancy(2,1);
     failFrameAfter=0;
     CHECK(VmmTryMapPage(experiment,va,pages[0],flags,MemTag::User,4096)==VmmMapResult::Mapped);
     CHECK(failFrameAfter.load()==0 && VmmReadOwnedLeaf(experiment,va).owner==4096);
+    CHECK(userOccupancy(2,0).installs==detached.installs);
     failFrameAfter=-1;CHECK(VmmDetachOwnedPage(experiment,va).owner==4096);
     for(auto page:pages)PmmUnrefPage(page);
     const auto oldRoot=experiment.pml4;VmmDestroyUserPageTable(experiment);
+    userOccupancy(1,0);
     CHECK(VmmPteHash(PteHashCommand::Legacy,hash) && !hash.mixed && hash.generation==2);
     auto reused=VmmCreateUserPageTable();CHECK(reused && reused.pml4==oldRoot);
     auto reusedPage=PmmAllocPage();CHECK(reusedPage);
@@ -3269,6 +3286,7 @@ static void wideOwnerRoundTrip() {
     }
     running=false;reader.join();CHECK(reads.load());
     VmmDestroyUserPageTable(ordinary);
+    userOccupancy(0,0);
     CHECK(VmmLeafPhysical(VmmDetachPage(kernel,high))==shared);PmmUnrefPage(shared);
     freeEmptyKernelTables(kernel.pml4,4);VmmHostSetKernelRoot({});empty();
 }

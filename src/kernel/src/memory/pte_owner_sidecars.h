@@ -11,6 +11,9 @@ class PteOwnerSidecars {
 public:
     static constexpr uint16_t Escape=1023, Empty=0xffff;
     static constexpr unsigned Slots=512, Buckets=256;
+    struct Occupancy {
+        uint64_t live,empty,peak,installs,removals;
+    };
     struct Page {
         Page* next;
         uint64_t tablePhysical;
@@ -24,6 +27,8 @@ public:
     class MixedIndex {
         friend class PteOwnerSidecars;
         Page* buckets[Buckets]{};
+        // Count published user records regardless of lookup selection.
+        Occupancy counts{};
     public:
         constexpr MixedIndex()=default;
         MixedIndex(const MixedIndex&)=delete;
@@ -57,6 +62,7 @@ public:
     constexpr explicit PteOwnerSidecars(MixedIndex& index):mixedIndex_(&index){}
     PteOwnerSidecars(const PteOwnerSidecars&)=delete;
     PteOwnerSidecars& operator=(const PteOwnerSidecars&)=delete;
+    Occupancy UserOccupancy() const {return mixedIndex_?mixedIndex_->counts:Occupancy{};}
     bool Mixed() const {return mixed_;}
     bool SetMixed(bool enabled) {
         if(enabled && !mixedIndex_)return false;
@@ -83,6 +89,10 @@ public:
             auto& head=mixedIndex_->buckets[MixedHash(table)];
             spare->mixedNext=head;
             head=spare;
+            auto& counts=mixedIndex_->counts;
+            ++counts.installs;
+            ++counts.empty;
+            if(++counts.live>counts.peak)counts.peak=counts.live;
         }
         return true;
     }
@@ -91,7 +101,10 @@ public:
     bool Set(uint64_t table,unsigned slot,uint16_t owner) {
         if(slot>=Slots || owner<Escape || owner==Empty)return false;
         auto* p=Find(table);if(!p)return false;
-        if(p->owner[slot]==Empty)++p->used;
+        if(p->owner[slot]==Empty){
+            if(!p->used && mixedIndex_)--mixedIndex_->counts.empty;
+            ++p->used;
+        }
         p->owner[slot]=owner;return true;
     }
     bool Read(uint64_t table,unsigned slot,uint16_t& owner,unsigned* probes=nullptr) const {
@@ -105,6 +118,7 @@ public:
         if(p && p->owner[slot]!=Empty) {
             p->owner[slot]=Empty;
             --p->used;
+            if(!p->used && mixedIndex_)++mixedIndex_->counts.empty;
         }
     }
     // The kernel's shared tables have no transactional restore contract.
@@ -131,6 +145,10 @@ public:
         if(other){
             *other=p->mixedNext;
             p->mixedNext=nullptr;
+            auto& counts=mixedIndex_->counts;
+            ++counts.removals;
+            --counts.live;
+            if(!p->used)--counts.empty;
         }
         *link=p->next;
         p->next=nullptr;

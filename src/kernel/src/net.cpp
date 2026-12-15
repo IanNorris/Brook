@@ -5542,6 +5542,7 @@ static void DebugPteHashCommand(const char* cmd,uint32_t len) {
     for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
     if(NetStrEq(cmd,"pte hash legacy"))op=PteHashCommand::Legacy;
     else if(NetStrEq(cmd,"pte hash mixed"))op=PteHashCommand::Mixed;
+    else if(NetStrEq(cmd,"pte hash occupancy"))op=PteHashCommand::Occupancy;
     else if(!NetStrEq(cmd,"pte hash status"))valid=false;
     if(!valid){DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;}
     PteHashSnapshot s{};
@@ -5552,6 +5553,13 @@ static void DebugPteHashCommand(const char* cmd,uint32_t len) {
     r.text(",");r.field("generation",s.generation);
     r.text(",\"timing_phase\":");r.quoted(PtePhaseName(s.timingPhase));
     r.text(",");r.field("timing_generation",s.timingGeneration);
+    if(op==PteHashCommand::Occupancy){
+        r.text(",");r.field("live",s.occupancy.live);
+        r.text(",");r.field("empty",s.occupancy.empty);
+        r.text(",");r.field("peak",s.occupancy.peak);
+        r.text(",");r.field("installs",s.occupancy.installs);
+        r.text(",");r.field("removals",s.occupancy.removals);
+    }
     r.text("}\n");r.send();
 }
 

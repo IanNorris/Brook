@@ -2,6 +2,34 @@
 #include <cassert>
 #include <initializer_list>
 using namespace brook;
+static void occupancy() {
+    PteOwnerSidecars::Page first{},second{};
+    PteOwnerSidecars::MixedIndex index;
+    PteOwnerSidecars dir(index);
+    const auto check=[&](unsigned live,unsigned empty,unsigned peak,unsigned installs,unsigned removals){
+        const auto s=dir.UserOccupancy();
+        assert(s.live==live && s.empty==empty && s.peak==peak);
+        assert(s.installs==installs && s.removals==removals);
+    };
+    assert(!dir.Install(0,&first) && !dir.Install(1,&first) && !dir.Install(4096,nullptr));
+    check(0,0,0,0,0);
+    assert(dir.Install(4096,&first) && !dir.Install(4096,&second));
+    assert(!dir.Set(4096,0,1022) && !dir.Set(4096,512,1023));
+    check(1,1,1,1,0);
+    assert(dir.Set(4096,1,1023) && dir.Set(4096,1,4096) && dir.Set(4096,2,1024));
+    assert(dir.SetMixed(true) && dir.Install(8192,&second));
+    dir.Clear(4096,1);
+    dir.Clear(4096,1);
+    assert(!dir.RemoveEmpty(4096));
+    check(2,1,2,2,0);
+    dir.Clear(4096,2);
+    check(2,2,2,2,0);
+    assert(dir.RemoveEmpty(8192)==&second && !dir.Remove(8192));
+    assert(dir.Set(4096,2,1024) && dir.SetMixed(false));
+    check(1,0,2,2,1);
+    assert(dir.Remove(4096)==&first);
+    check(0,0,2,2,2);
+}
 static void dualIndex() {
     // Every PFN's low byte cancels the two bytes above it in the legacy
     // hash. The multiply-high distribution is independently enumerated.
@@ -60,6 +88,7 @@ static void dualIndex() {
 int main(){
     PteOwnerSidecars store;PteOwnerSidecars::Page a{},b{},spare{};uint16_t value=42;
     assert(!store.SetMixed(true) && !store.Mixed() && store.SetMixed(false));
+    occupancy();
     dualIndex();
     assert(!store.Install(0,&a) && !store.Install(1,&a) && !store.Set(0x1000,0,1023));
     assert(store.Install(0x1000,&a) && !store.Install(0x1000,&spare));

@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "pte_owner_sidecars.h"
 
 namespace brook {
 // One aggregate, user-half-only window. Acquire intervals include preemption
@@ -24,11 +25,12 @@ bool VmmPteTiming(PteTimingCommand command,uint64_t expected,PteTimingSnapshot& 
 
 // Selection applies only to the user directory. A timing window reserves
 // its selection from Arm through Clear, including every frozen phase.
-enum class PteHashCommand { Status, Legacy, Mixed };
+enum class PteHashCommand { Status, Legacy, Mixed, Occupancy };
 struct PteHashSnapshot {
     uint64_t generation,timingGeneration;
     PteTimingPhase timingPhase;
     bool mixed;
+    PteOwnerSidecars::Occupancy occupancy;
 };
 bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out);
 }
