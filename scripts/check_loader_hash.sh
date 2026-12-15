@@ -165,7 +165,8 @@ AcceptedExceptionId=B1
 AcceptedExceptionSignature=$'FAILED: CMakeFiles/bootloader_generic_dell.dir/src/main.cpp.obj\nmain.cpp:540:13: error: use of undeclared identifier \'WipeVolumeKeyPage\'\nmain.cpp:545:9: error: use of undeclared identifier \'WipeVolumeKeyPage\'\n2 errors generated.'
 # Bumped whenever the build or comparison rules change, so old cache
 # entries are not reused.
-GateRevision=2
+AcceptedExceptionBuildStatus=1
+GateRevision=3
 LoaderBuildFailedExit=5
 
 # Cache entries are keyed by commit and by everything else that shapes the
@@ -173,7 +174,7 @@ LoaderBuildFailedExit=5
 ToolchainIdentity="$(clang --version | head -1; lld-link --version | head -1; cmake --version | head -1)"
 ConfigurationKey="$( { declare -f configuration_options configuration_targets
     printf '%s\n' "${CommonOptions[@]}" "${ProtectedOptions[@]}" "${GenericOptions[@]}" "$ToolchainIdentity" \
-        "${ExpectedArtifacts[@]}" "$AcceptedExceptionId" "$AcceptedExceptionSignature" "$GateRevision"
+        "${ExpectedArtifacts[@]}" "$AcceptedExceptionId" "$AcceptedExceptionSignature" "$AcceptedExceptionBuildStatus" "$GateRevision"
     } | sha256sum | cut -c1-16)"
 
 exec 9>"$GateDirectory/lock"
@@ -206,7 +207,7 @@ error_signature() {
 # configuration is recorded as "ACCEPTED-EXCEPTION <id> <configuration>"
 # when it matches the accepted exception, and fails the check otherwise.
 build_loaders() {
-    local output="$1" configuration target log
+    local output="$1" configuration target log build_status
     rm -rf "$output"
     mkdir -p "$output"
     : > "$output/exceptions.txt"
@@ -223,17 +224,25 @@ build_loaders() {
             exit "$LoaderBuildFailedExit"
         fi
         # shellcheck disable=SC2046
-        if cmake --build "$BuildTree" --parallel "$BuildJobs" \
-                $(for target in $(configuration_targets "$configuration"); do echo --target "$target"; done) \
-                -- -k 0 >> "$log" 2>&1; then
+        build_status=0
+        cmake --build "$BuildTree" --parallel "$BuildJobs" \
+            $(for target in $(configuration_targets "$configuration"); do echo --target "$target"; done) \
+            -- -k 0 >> "$log" 2>&1 || build_status=$?
+        if (( build_status == 0 )); then
             find "$BuildTree" -maxdepth 1 -name '*.efi' -exec cp {} "$output/$configuration/" \;
-        elif [[ "$configuration" == "$AcceptedExceptionConfiguration" &&
-                "$(error_signature "$log")" == "$AcceptedExceptionSignature" ]]; then
+        # B1 needs the ordinary compile-failure exit (1) as well as the exact
+        # signature: an interrupted or killed build (e.g. 143) can leave a log
+        # holding exactly the B1 errors while other targets never ran.
+        elif (( build_status == AcceptedExceptionBuildStatus )) &&
+             [[ "$configuration" == "$AcceptedExceptionConfiguration" &&
+                "$(error_signature "$log" || true)" == "$AcceptedExceptionSignature" ]]; then
             echo "ACCEPTED-EXCEPTION $AcceptedExceptionId $configuration" >> "$output/exceptions.txt"
             echo "loader-hash: ACCEPTED-EXCEPTION $AcceptedExceptionId: '$configuration' fails with the known WipeVolumeKeyPage signature" >&2
         else
-            echo "loader-hash: FAIL: configuration '$configuration' does not build; see $log" >&2
-            error_signature "$log" | head -5 >&2
+            # Nothing is cached: the caller's output directory is only moved
+            # into the cache after every configuration has passed.
+            echo "loader-hash: FAIL: configuration '$configuration' does not build (exit $build_status); see $log" >&2
+            { error_signature "$log" || true; } | head -5 >&2 || true
             exit "$LoaderBuildFailedExit"
         fi
     done
