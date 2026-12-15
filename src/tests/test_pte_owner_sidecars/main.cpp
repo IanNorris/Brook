@@ -30,6 +30,63 @@ static void occupancy() {
     assert(dir.Remove(4096)==&first);
     check(0,0,2,2,2);
 }
+static void promotion() {
+    // Successive synthetic frame numbers share the first 1..6 bytes of
+    // PFN 1's product, 9e 37 79 b9 7f 4a 7c 15. The final branch starts
+    // with 9e 37 dd and must survive relocation of its common ancestor.
+    constexpr uint64_t keys[]={
+        0xaa8c46d989b4d000ULL,0xee53f722272000ULL,0x5e02ab8a4cebc000ULL,
+        0x8e86b63d8e927000ULL,0xb52bbce8339ae000ULL,0x6074477faeb71000ULL,
+        0x1000,0x12512000,
+    };
+    unsigned depth[]={1,2,3,4,5,6,7,3};
+    static PteOwnerSidecars::Page pages[8];
+    PteOwnerSidecars::MixedIndex index;
+    PteOwnerSidecars dir(index);
+    for(unsigned i=0;i<8;++i){
+        for(auto& child:pages[i].children)child=&pages[i]; // dirty spare
+        assert(dir.Install(keys[i],&pages[i]));
+        assert(dir.Set(keys[i],0,1023+i) && dir.Set(keys[i],511,65534-i));
+    }
+    const auto verify=[&]{
+        for(bool mixed: {false,true}){
+            assert(dir.SetMixed(mixed));
+            for(unsigned i=0;i<8;++i){
+                unsigned probes=99;
+                auto* page=dir.Find(keys[i],&probes);
+                assert(!mixed || probes<=8);
+                if(!depth[i]){assert(!page);continue;}
+                assert(page==&pages[i] && page->used==2);
+                assert(!mixed || probes==depth[i]);
+                uint16_t owner=0;
+                assert(dir.Read(keys[i],0,owner) && owner==1023+i);
+                assert(dir.Read(keys[i],511,owner) && owner==65534-i);
+            }
+        }
+    };
+    verify();
+    unsigned probes=0;
+    assert(!dir.Find(0xea12881e490b2000ULL,&probes) && probes==6);
+    assert(!dir.Find(0x1001,&probes) && !probes && !dir.Remove(0x1001));
+    // Remove an internal node, then the root. The direct-child case
+    // exercises detaching the replacement before copying the child links.
+    const auto remove=[&](unsigned i,unsigned promoted){
+        assert(dir.SetMixed(i&1) && dir.Remove(keys[i])==&pages[i]);
+        for(auto* child:pages[i].children)assert(!child);
+        depth[promoted]=depth[i];
+        depth[i]=0;
+        verify();
+    };
+    remove(1,6);
+    remove(0,5);
+    remove(3,4);
+    remove(2,4);
+    remove(6,4);
+    remove(5,7);
+    remove(7,4);
+    remove(4,4);
+    assert(!dir.UserOccupancy().live && dir.UserOccupancy().removals==8);
+}
 static void dualIndex() {
     // Every PFN's low byte cancels the two bytes above it in the legacy
     // hash. The multiply-high distribution is independently enumerated.
@@ -58,16 +115,17 @@ static void dualIndex() {
             total+=probes;
             if(maxDepth<probes)maxDepth=probes;
         }
-        assert(total==(mixed?833:131328) && maxDepth==(mixed?4:512));
+        assert(total==(mixed?772:131328) && maxDepth==(mixed?2:512));
     }
-    // Remove in a permutation, alternating the selected chain. Reuse each
-    // physical frame and sidecar, and search both lists after every recycle.
+    // Remove in a permutation, alternating the selected index. Reuse each
+    // physical frame and sidecar, and search both indexes after every recycle.
     for(unsigned k=0;k<count;++k){
         const unsigned i=1+(k*157)%count;
         const uint64_t key=table(i);
         assert(dir.SetMixed(k&1) && !dir.RemoveEmpty(key));
         auto* p=dir.Remove(key);
-        assert(p==&pages[i-1] && !p->next && !p->mixedNext && !p->tablePhysical);
+        assert(p==&pages[i-1] && !p->next && !p->tablePhysical);
+        for(auto* child:p->children)assert(!child);
         assert(!dir.Find(key) && dir.SetMixed(!dir.Mixed()) && !dir.Find(key));
         assert(dir.Install(key,p) && !p->used);
         uint16_t owner=99;
@@ -89,6 +147,7 @@ int main(){
     PteOwnerSidecars store;PteOwnerSidecars::Page a{},b{},spare{};uint16_t value=42;
     assert(!store.SetMixed(true) && !store.Mixed() && store.SetMixed(false));
     occupancy();
+    promotion();
     dualIndex();
     assert(!store.Install(0,&a) && !store.Install(1,&a) && !store.Set(0x1000,0,1023));
     assert(store.Install(0x1000,&a) && !store.Install(0x1000,&spare));

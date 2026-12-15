@@ -65,7 +65,7 @@ bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out) {
     bool ok=command==PteHashCommand::Status || command==PteHashCommand::Occupancy;
     if((command==PteHashCommand::Legacy || command==PteHashCommand::Mixed) &&
        g_ptTiming.phase==PteTimingPhase::Idle){
-        // Both lists remain populated. Never walk or reorder them on a switch.
+        // Both indexes remain populated. Never walk or reorder them on a switch.
         const bool mixed=command==PteHashCommand::Mixed;
         if(mixed==g_userOwnerSidecars.Mixed())ok=true;
         else if(generation!=~uint64_t(0) && g_userOwnerSidecars.SetMixed(mixed)){

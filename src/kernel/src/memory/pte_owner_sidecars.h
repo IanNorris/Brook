@@ -17,16 +17,17 @@ public:
     struct Page {
         Page* next;
         uint64_t tablePhysical;
-        Page* mixedNext;
         unsigned used;
         uint16_t owner[Slots];
+        // User directory only. Every prefix node is itself a live sidecar.
+        Page* children[Buckets];
     };
     static_assert(sizeof(Page)<=4096,"owner sidecar must fit one page");
     // Optional, private to one directory for its entire lifetime. Both
     // indexes point at the same owner slots and use the same domain lock.
     class MixedIndex {
         friend class PteOwnerSidecars;
-        Page* buckets[Buckets]{};
+        Page* roots[Buckets]{};
         // Count published user records regardless of lookup selection.
         Occupancy counts{};
     public:
@@ -41,21 +42,44 @@ private:
     static unsigned Hash(uint64_t table) {
         auto page=table>>12;return unsigned((page^(page>>8)^(page>>16))&(Buckets-1));
     }
-    static unsigned MixedHash(uint64_t table) {
-        static_assert(Buckets==256);
-        // Keep the high byte of the wrapping 64-bit PFN product.
-        return unsigned(((table>>12)*0x9e3779b97f4a7c15ULL)>>56);
-    }
     static bool ValidTable(uint64_t table) {return table && !(table&4095);}
-    template<Page* Page::*Link>
-    static Page* Search(Page* p,uint64_t table,unsigned* probes) {
+    // Return the exact record's link or the vacant link for insertion.
+    // Multiplication by an odd number permutes 64-bit keys. After eight
+    // matching bytes there can be no different table at that link.
+    Page** MixedLink(uint64_t table,unsigned* probes=nullptr) const {
+        static_assert(Buckets==256);
+        uint64_t key=(table>>12)*0x9e3779b97f4a7c15ULL;
+        auto** link=&mixedIndex_->roots[key>>56];
         unsigned visits=0;
-        for(;p;p=p->*Link){
+        while(auto* page=*link){
             ++visits;
-            if(p->tablePhysical==table)break;
+            if(page->tablePhysical==table)break;
+            if(visits==8)__builtin_trap();
+            key<<=8;
+            link=&page->children[key>>56];
         }
         if(probes)*probes=visits;
-        return p;
+        return link;
+    }
+    static Page** FirstChild(Page* page) {
+        for(auto& child:page->children)if(child)return &child;
+        return nullptr;
+    }
+    static void UnlinkMixed(Page** link) {
+        auto* old=*link;
+        auto** leaf=FirstChild(old);
+        if(!leaf){*link=nullptr;return;}
+        while(auto** next=FirstChild(*leaf))leaf=next;
+        // Every descendant shares this prefix. Detach the leaf first so
+        // copying even a direct child's parent links cannot form a cycle.
+        // Its table, owners and position in the legacy list never move.
+        auto* replacement=*leaf;
+        *leaf=nullptr;
+        for(unsigned i=0;i<Buckets;++i){
+            replacement->children[i]=old->children[i];
+            old->children[i]=nullptr;
+        }
+        *link=replacement;
     }
 public:
     constexpr PteOwnerSidecars()=default;
@@ -71,24 +95,31 @@ public:
     }
     Page* Find(uint64_t table,unsigned* probes=nullptr) const {
         if(!ValidTable(table)){if(probes)*probes=0;return nullptr;}
-        if(mixed_)return Search<&Page::mixedNext>(mixedIndex_->buckets[MixedHash(table)],table,probes);
-        return Search<&Page::next>(buckets_[Hash(table)],table,probes);
+        if(mixed_)return *MixedLink(table,probes);
+        auto* page=buckets_[Hash(table)];
+        unsigned visits=0;
+        for(;page;page=page->next){
+            ++visits;
+            if(page->tablePhysical==table)break;
+        }
+        if(probes)*probes=visits;
+        return page;
     }
     // Spare is an exclusively owned page. Returns false on invalid input or a
     // duplicate key without consuming/changing the supplied page.
     bool Install(uint64_t table,Page* spare) {
-        if(!spare || !ValidTable(table) || Find(table))return false;
+        if(!spare || !ValidTable(table))return false;
+        auto** other=mixedIndex_?MixedLink(table):nullptr;
+        if(other?*other:Find(table))return false;
         const auto bucket=Hash(table);
         spare->tablePhysical=table;
         spare->used=0;
         for(auto& owner:spare->owner)owner=Empty;
         spare->next=buckets_[bucket];
         buckets_[bucket]=spare;
-        spare->mixedNext=nullptr;
-        if(mixedIndex_){
-            auto& head=mixedIndex_->buckets[MixedHash(table)];
-            spare->mixedNext=head;
-            head=spare;
+        if(other){
+            for(auto& child:spare->children)child=nullptr;
+            *other=spare;
             auto& counts=mixedIndex_->counts;
             ++counts.installs;
             ++counts.empty;
@@ -135,16 +166,14 @@ public:
         while(*link && (*link)->tablePhysical!=table)link=&(*link)->next;
         Page** other=nullptr;
         if(mixedIndex_){
-            other=&mixedIndex_->buckets[MixedHash(table)];
-            while(*other && (*other)->tablePhysical!=table)other=&(*other)->mixedNext;
+            other=MixedLink(table);
             // Retirement must never recycle a frame still in either index.
             if(*other!=*link)__builtin_trap();
         }
         if(!*link)return nullptr;
         auto* p=*link;
         if(other){
-            *other=p->mixedNext;
-            p->mixedNext=nullptr;
+            UnlinkMixed(other);
             auto& counts=mixedIndex_->counts;
             ++counts.removals;
             --counts.live;
