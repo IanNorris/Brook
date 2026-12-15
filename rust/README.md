@@ -11,6 +11,8 @@ Build inside `nix-shell`, offline and locked:
 
 Conventions: no external dependencies; TitleCase module files need `#[allow(non_snake_case)]` on their `mod` line; category directories are created by the first task that uses them (see the taxonomy task).
 
+Background pages: [docs/brook/](../docs/brook/README.md) (the port, strong types, code map, categories) and [docs/os-concepts/](../docs/os-concepts/README.md).
+
 ## Unsafe and FFI
 
 Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/brook/unsafe-policy.md).
