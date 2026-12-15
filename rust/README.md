@@ -88,6 +88,9 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
   out-parameter to a sentinel and marks the record when a failed call
   changed one. Prove it once by hand with a facade mutant that writes each
   out-parameter before checking for failure.
+- Declare every test the cutover deletes with a `Removes-Test: <ctest name>`
+  trailer on the commit that deletes it (#33: `golden_ext2_extended_time`);
+  the gate refuses a candidate whose tests disappear undeclared.
 - `python3 scripts/check_loader_closure.py` must pass.
 - Code map, for each C++ symbol:
   `portdb sym map --id S... --rust brook_kernel::<path> --rust-file <file> --test <test> --desc "..." --aliases "..." --status replaced`
