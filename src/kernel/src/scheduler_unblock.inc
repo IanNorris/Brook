@@ -1,7 +1,7 @@
 // What a wake delivers, so the two wake latches stay apart (task #90).
 enum class WakeKind : uint8_t {
     General,    // any ordinary wake: delivered by clearing pendingWakeup
-    LockGrant,  // a KMutex/KRwLock grant: delivered by clearing syncGrantWakeup only
+    LockGrant,  // a KMutex/KRwLock grant or KSemaphore permit: delivered by clearing syncGrantWakeup only
 };
 
 static void SchedulerMakeReadyLockedAs(Process* proc, WakeKind kind)

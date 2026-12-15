@@ -90,7 +90,7 @@ struct KMutex {
 | `KMutexTryLock` | `(KMutex*) → bool` | Non-blocking attempt. Returns true if acquired. |
 
 ### Wake latches (lost-wakeup prevention)
-A KMutex or KRwLock waiter can itself be inside an outer wait: a futex, poll
+A KMutex, KRwLock or KSemaphore waiter can itself be inside an outer wait: a futex, poll
 or pipe waiter that published itself on a wait queue and then takes a
 contended lock before blocking. Two latches on `Process` keep the lock grant
 and that outer wake apart (task #90):
@@ -105,6 +105,9 @@ and that outer wake apart (task #90):
    sleep, so another wake did; with any consumed `pendingWakeup` or non-grant
    wake, it re-asserts `pendingWakeup = 1` on return. At worst the outer wait
    returns once spuriously, which its callers tolerate.
+4. A waiter never returns ungranted: after every wake it re-checks its grant
+   under the guard (mutex owner, `blockedOnRwLock`, or semaphore queue
+   membership) and re-blocks, still queued, if there is none (task #91).
 
 With one shared latch, a grant and an outer wake landing before the waiter's
 `SchedulerBlock`, or while it was Blocked but its CPU had not yet switched
@@ -216,17 +219,23 @@ struct KSemaphore {
 | Function | Signature | Contract |
 |----------|-----------|----------|
 | `KSemaphoreInit` | `(KSemaphore*, int32_t initialCount)` | Set count, null queue. |
-| `KSemaphoreWait` | `(KSemaphore*)` | Decrement if count > 0. Otherwise enqueue and block. |
-| `KSemaphoreSignal` | `(KSemaphore*)` | If waiters: wake first waiter (count unchanged). Otherwise: increment count. |
+| `KSemaphoreWait` | `(KSemaphore*)` | Decrement if count > 0. Otherwise enqueue once and block until a Signal dequeues us; re-blocks (still queued) on any other wake; keeps any outer wake latched (see Wake latches). |
+| `KSemaphoreSignal` | `(KSemaphore*)` | If waiters: dequeue the first, hand it the permit (count unchanged), set `syncGrantWakeup=1`, call `SchedulerUnblockGrant`. Otherwise: increment count. |
 | `KSemaphoreTryWait` | `(KSemaphore*) → bool` | Non-blocking. Returns true if decremented. |
 
 ### Known Issues
-- **BRO-077**: Missing `pendingWakeup` pattern — same lost-wakeup race as KRwLock.
-  KSemaphoreWait can block forever if Signal fires between GuardRelease and
-  SchedulerBlock.
+- ~~**BRO-077**~~: Fixed — the grant latch closes the GuardRelease-to-block window.
+- ~~Task #91~~: Fixed — Wait used to block once and return on any wake while
+  still queued (the next Signal then went to a task no longer waiting, and its
+  next Wait linked it behind itself), and zeroed `pendingWakeup` on enqueue.
+  It now follows the KMutex protocol; `test_lock_wake_latch` covers it.
 
 ### Current Users
-Only used in tests (`test_ksemaphore`). No kernel subsystem uses KSemaphore yet.
+Dedicated kernel threads: Intel BDW scanout (`clientObserverWake`,
+`clientPublicationWake`) and prepare (`presentWake`), core dump (`g_liveReady`),
+cryptvol parallel helpers (`g_parallelWake`), and the desktop disk and stats
+popups (`g_open`). `test_ksemaphore` models the API; `test_lock_wake_latch` runs
+the real implementation.
 
 ---
 
@@ -243,10 +252,10 @@ All three depend on:
 - `SchedulerCurrentProcess()` — get the calling thread
 - `SchedulerBlock(Process*)` — put thread to sleep
 - `SchedulerUnblock(Process*)` — wake a sleeping thread
-- `SchedulerUnblockGrant(Process*)` — wake a lock waiter for its grant (KMutex/KRwLock)
+- `SchedulerUnblockGrant(Process*)` — wake a lock waiter for its grant (KMutex/KRwLock/KSemaphore)
 - `Process::syncNext` — linked-list linkage for wait queues
-- `Process::pendingWakeup` — general wake latch (KSemaphore, outer waits)
-- `Process::syncGrantWakeup` — KMutex/KRwLock grant latch
+- `Process::pendingWakeup` — general wake latch (outer waits)
+- `Process::syncGrantWakeup` — KMutex/KRwLock/KSemaphore grant latch
 
 ### No Deadlock Detection
 No lock ordering is enforced. No cycle detection. Deadlocks are silent hangs.

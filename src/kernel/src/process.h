@@ -430,7 +430,7 @@ struct Process
     Process* syncNext;          // Next process in sync wait queue (mutex/rwlock/semaphore)
     volatile uint32_t pendingWakeup; // Wake latch: set by a waker that may arrive before
                                      // SchedulerBlock; SchedulerBlock consumes it instead of sleeping.
-    // Lock-grant latch, kept apart from pendingWakeup so a KMutex/KRwLock grant
+    // Lock-grant latch, kept apart from pendingWakeup so a KMutex/KRwLock/KSemaphore grant
     // never merges with an outer wake (futex, poll, pipe) that lands during the
     // same lock wait. Set by the granter under the lock's guard; consumed by
     // SchedulerBlock or a grant wake (SchedulerUnblockGrant); a lock waiter that

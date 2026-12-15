@@ -33,6 +33,16 @@ static inline void SemGuardRelease(KSemaphore* sem, uint64_t savedFlags)
 
 extern Process* SchedulerCurrentProcess();
 
+// True while `waiter` is still on the semaphore's queue, i.e. no Signal has
+// handed it a permit yet. Caller holds the guard. Queues here are a handful of
+// dedicated kernel threads, so a walk is cheaper than a per-process field.
+static bool SemaphoreQueued(const KSemaphore* sem, const Process* waiter)
+{
+    for (const Process* queued = sem->waitHead; queued; queued = queued->syncNext)
+        if (queued == waiter) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // KSemaphore API
 // ---------------------------------------------------------------------------
@@ -60,17 +70,42 @@ void KSemaphoreWait(KSemaphore* sem)
         return;
     }
 
-    // Block — enqueue on wait list.
+    // Enqueue once; KSemaphoreSignal dequeues us when it hands us its permit.
     self->syncNext = nullptr;
-    __atomic_store_n(&self->pendingWakeup, 0, __ATOMIC_RELEASE);
     if (sem->waitTail)
         sem->waitTail->syncNext = self;
     else
         sem->waitHead = self;
     sem->waitTail = self;
 
+    // Block until granted (task #91, same protocol as KMutexLock). Any other
+    // wake (signal delivery, SIGCONT, a stale or outer wake latch) returns from
+    // SchedulerBlock while we are still queued; returning then would let the
+    // caller run without a permit, the next Signal would hand its permit to a
+    // task no longer waiting, and our next Wait would link us behind ourselves.
+    // So re-check under the guard and stay queued across re-blocks.
+    //
+    // The grant has its own latch (syncGrantWakeup), and the general latch is
+    // preserved rather than zeroed: a caller inside an outer wait keeps its
+    // outer wake. An unconsumed grant latch next to our grant, a consumed
+    // general latch, or a non-grant wake all mean another wake happened, so
+    // pendingWakeup is re-asserted on return (at worst one spurious return of
+    // the caller's next wait, which waits on SchedulerBlock already tolerate).
+    bool outerWake = false;
+    for (;;)
+    {
+        if (__atomic_exchange_n(&self->pendingWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;
+        SemGuardRelease(sem, flags);
+        SchedulerBlock(self);
+        flags = SemGuardAcquire(sem);
+        if (!SemaphoreQueued(sem, self)) {
+            if (__atomic_exchange_n(&self->syncGrantWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;
+            break;
+        }
+        outerWake = true;
+    }
     SemGuardRelease(sem, flags);
-    SchedulerBlock(self);
+    if (outerWake) __atomic_store_n(&self->pendingWakeup, 1, __ATOMIC_RELEASE);
 }
 
 void KSemaphoreSignal(KSemaphore* sem)
@@ -86,9 +121,15 @@ void KSemaphoreSignal(KSemaphore* sem)
             sem->waitTail = nullptr;
         waiter->syncNext = nullptr;
 
-        __atomic_store_n(&waiter->pendingWakeup, 1, __ATOMIC_RELEASE);
+        // Grant latch before the guard drops, as KMutexUnlock: a waiter not yet
+        // in SchedulerBlock skips the block; pendingWakeup is left to outer waits.
+        // The reference keeps the waiter alive from the guard release until
+        // the wake lands, as in KMutexUnlock.
+        ProcessRef(waiter);
+        __atomic_store_n(&waiter->syncGrantWakeup, 1, __ATOMIC_RELEASE);
         SemGuardRelease(sem, flags);
-        SchedulerUnblock(waiter);
+        SchedulerUnblockGrant(waiter);
+        ProcessUnref(waiter);
     }
     else
     {

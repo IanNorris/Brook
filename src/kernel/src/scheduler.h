@@ -66,7 +66,7 @@ void SchedulerBlockKillable(Process* proc);
 
 // Unblock a process — move it from Blocked back to Ready queue.
 void SchedulerUnblock(Process* proc);
-// Wake for a KMutex/KRwLock grant. The granter sets proc->syncGrantWakeup under
+// Wake for a KMutex/KRwLock grant or KSemaphore permit. The granter sets proc->syncGrantWakeup under
 // the lock's guard first. Unlike SchedulerUnblock it never touches pendingWakeup,
 // so an outer wake latched on the same task survives the lock wait.
 void SchedulerUnblockGrant(Process* proc);
