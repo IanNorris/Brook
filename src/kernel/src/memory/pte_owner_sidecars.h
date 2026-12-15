@@ -28,10 +28,15 @@ public:
     PteOwnerSidecars()=default;
     PteOwnerSidecars(const PteOwnerSidecars&)=delete;
     PteOwnerSidecars& operator=(const PteOwnerSidecars&)=delete;
-    Page* Find(uint64_t table) const {
-        if(!ValidTable(table))return nullptr;
-        for(auto* p=buckets_[Hash(table)];p;p=p->next)if(p->tablePhysical==table)return p;
-        return nullptr;
+    Page* Find(uint64_t table,unsigned* probes=nullptr) const {
+        unsigned visits=0;
+        Page* p=ValidTable(table)?buckets_[Hash(table)]:nullptr;
+        for(;p;p=p->next){
+            ++visits;
+            if(p->tablePhysical==table)break;
+        }
+        if(probes)*probes=visits;
+        return p;
     }
     // Spare is an exclusively owned page. Returns false on invalid input or a
     // duplicate key without consuming/changing the supplied page.
@@ -51,9 +56,9 @@ public:
         if(p->owner[slot]==Empty)++p->used;
         p->owner[slot]=owner;return true;
     }
-    bool Read(uint64_t table,unsigned slot,uint16_t& owner) const {
+    bool Read(uint64_t table,unsigned slot,uint16_t& owner,unsigned* probes=nullptr) const {
         if(slot>=Slots)return false;
-        const auto* p=Find(table);if(!p || p->owner[slot]==Empty)return false;
+        const auto* p=Find(table,probes);if(!p || p->owner[slot]==Empty)return false;
         owner=p->owner[slot];return true;
     }
     void Clear(uint64_t table,unsigned slot) {

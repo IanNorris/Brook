@@ -19,6 +19,7 @@
 #include "memory/mapping_transaction.h"
 #include "memory/user_mapping.h"
 #include "memory/mapping_access_timing.h"
+#include "memory/pte_owner_timing.h"
 #include "memory/file_object.h"
 #include "memory/file_mapping_registry.h"
 #include "memory/virtual_memory.h"
@@ -3180,6 +3181,33 @@ static void wideOwnerRoundTrip() {
     auto ordinaryPage=PmmAllocPage();CHECK(ordinaryPage);
     CHECK(VmmTryMapPage(ordinary,va,ordinaryPage,flags,MemTag::User,1023)==VmmMapResult::Mapped);
     CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);
+    {
+        PteTimingSnapshot obs{};
+        CHECK(VmmPteTiming(PteTimingCommand::Status,0,obs) && obs.phase==PteTimingPhase::Idle);
+        CHECK(VmmPteTiming(PteTimingCommand::Arm,0,obs) && obs.phase==PteTimingPhase::Running);
+        const auto id=obs.generation;CHECK(id);
+        CHECK(!VmmPteTiming(PteTimingCommand::Arm,0,obs));
+        CHECK(!VmmPteTiming(PteTimingCommand::Clear,id,obs));
+        CHECK(!VmmPteTiming(PteTimingCommand::Stop,id+1,obs));
+        CHECK(VmmReadOwnedLeaf(experiment,high).owner==4096); // kernel directory excluded
+        CHECK(VmmReadOwnedLeaf(experiment,va).owner==1022);
+        CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);
+        CHECK(VmmReadLeaf(experiment,va+3*pageSize)&PTE_HIDDEN_BIT);
+        uint64_t seen=0;
+        CHECK(VmmCountRangeLeaves(experiment,va.raw(),va.raw()+4*pageSize,&seen) && seen==4);
+        CHECK(VmmPteTiming(PteTimingCommand::Stop,id,obs) && obs.phase==PteTimingPhase::Stopped);
+        CHECK(obs.plain.locks==1 && !obs.plain.lookups);
+        CHECK(obs.escaped.locks==2 && obs.escaped.lookups==2 && obs.escaped.probes>=2);
+        CHECK(obs.range.locks==1 && obs.range.lookups==3 && obs.range.probes>=3);
+        CHECK(obs.range.holdNs>=obs.range.lookupNs && obs.escaped.holdNs>=obs.escaped.lookupNs);
+        CHECK(!obs.partialRange && !obs.droppedInterval);
+        CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);
+        CHECK(VmmPteTiming(PteTimingCommand::Status,0,obs) && obs.escaped.locks==2);
+        CHECK(!VmmPteTiming(PteTimingCommand::Arm,0,obs));
+        CHECK(!VmmPteTiming(PteTimingCommand::Clear,id+1,obs));
+        CHECK(VmmPteTiming(PteTimingCommand::Clear,id,obs) && obs.phase==PteTimingPhase::Idle);
+        CHECK(!obs.generation && !obs.range.lookups && !obs.escaped.locks);
+    }
     CHECK(((VmmReadLeaf(experiment,va+3*pageSize)&PTE_PID_MASK)>>PTE_PID_SHIFT)==1023);
     CHECK(VmmTryMapPage(experiment,va+4*pageSize,pages[0],flags,MemTag::User,4097)==VmmMapResult::InvalidAddress);
     CHECK(VmmTryMapPage(experiment,va,pages[1],flags,MemTag::User,4096)==VmmMapResult::Occupied);

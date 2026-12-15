@@ -86,6 +86,7 @@
 #include "memory/exec_page_cache.h"
 #include "memory/address_space.h"
 #include "memory/mapping_access_timing.h"
+#include "memory/pte_owner_timing.h"
 #include "memory/virtual_memory.h"
 #include "klog.h"
 #include "profiler.h"
@@ -5527,6 +5528,54 @@ static bool MatchLogLevel(const char* name, LogLevel* out)
 // Fixed-buffer replies: no dependency on a userspace printf implementation.
 using BridgeReply = BridgeReplyBuffer<DebugChannelSend>;
 
+static void DebugPteTimingCommand(const char* cmd,uint32_t len) {
+    if(!DebugChannelReplyAuthenticated()){
+        DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
+    }
+    PteTimingCommand op=PteTimingCommand::Status;
+    uint64_t expected=0;
+    bool valid=true;
+    for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+    if(NetStrEq(cmd,"pte timing arm"))op=PteTimingCommand::Arm;
+    else if(!NetStrEq(cmd,"pte timing status")){
+        constexpr char stop[]="pte timing stop ",clear[]="pte timing clear ";
+        const char* arg=nullptr;
+        if(StrStartsWith(cmd,stop)){op=PteTimingCommand::Stop;arg=cmd+sizeof(stop)-1;}
+        else if(StrStartsWith(cmd,clear)){op=PteTimingCommand::Clear;arg=cmd+sizeof(clear)-1;}
+        if(!arg || *arg=='0' || !ParseCoreLiveDecimal(arg,expected) || *arg)valid=false;
+    }
+    if(!valid){DebugChannelSend("{\"error\":\"invalid pte timing command\"}\n");return;}
+    PteTimingSnapshot s{};
+    const bool ok=VmmPteTiming(op,expected,s);
+    // The snapshot was copied before formatting. No bridge work under the lock.
+    const char* phases[]={"idle","running","stopped","expired","limit","clock_error"};
+    BridgeReply r;
+    r.text("{\"pte_timing_api\":1,\"ok\":");r.text(ok?"true":"false");
+    r.text(",\"phase\":");r.quoted(phases[static_cast<unsigned>(s.phase)]);
+    r.text(",");r.field("generation",s.generation);
+    r.text(",");r.field("duration_limit_ns",PteTimingDurationNs);
+    r.text(",");r.field("read_limit",PteTimingReads);
+    r.text(",");r.field("range_limit",PteTimingRanges);
+    r.text(",");r.field("range_lookup_limit",PteTimingRangeLookups);
+    r.text(",");r.field("start_ns",s.startNs);
+    r.text(",");r.field("finished_ns",s.finishedNs);
+    r.text(",");r.field("reads_closed_ns",s.readsClosedNs);
+    r.text(",");r.field("ranges_closed_ns",s.rangesClosedNs);
+    r.text(",\"dropped_interval\":");r.text(s.droppedInterval?"true":"false");
+    r.text(",\"partial_range\":");r.text(s.partialRange?"true":"false");
+    const auto row=[&](const char* name,const PteTimingRow& d){
+        r.text(",");r.quoted(name);r.text(":{");r.field("locks",d.locks);
+        r.text(",");r.field("acquire_ns",d.acquireNs);r.text(",");r.field("max_acquire_ns",d.maxAcquireNs);
+        r.text(",");r.field("hold_ns",d.holdNs);r.text(",");r.field("max_hold_ns",d.maxHoldNs);
+        r.text(",");r.field("lookups",d.lookups);r.text(",");r.field("lookup_ns",d.lookupNs);
+        r.text(",");r.field("max_lookup_ns",d.maxLookupNs);r.text(",");r.field("probes",d.probes);
+        r.text(",");r.field("max_probes",d.maxProbes);r.text(",");r.field("ge16",d.ge16);
+        r.text(",");r.field("ge64",d.ge64);r.text(",");r.field("ge256",d.ge256);r.text("}");
+    };
+    row("read_no_escape",s.plain);row("read_escape",s.escaped);row("range",s.range);
+    r.text("}\n");r.send();
+}
+
 static void DebugRuntimeHistory(unsigned cpu,bool rows)
 {
     RuntimeHistorySnapshot s{};
@@ -7055,6 +7104,9 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         char report[768];
         HeapTimingFormat(report, sizeof(report));
         DebugChannelSend(report);
+    }
+    else if (StrStartsWith(cmd,"pte timing ")) {
+        DebugPteTimingCommand(cmd,len);
     }
     else if (NetStrEq(cmd, "mapping timing on") || NetStrEq(cmd, "mapping timing off") ||
              NetStrEq(cmd, "mapping timing reset") || NetStrEq(cmd, "mapping timing status")) {

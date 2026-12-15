@@ -14,6 +14,11 @@ int main(){
     // Both frame keys hash to the same bucket. Removing either must not affect
     // the other's owner; the detached record may be recycled for a new frame.
     assert(store.Install(0x100000ull,&b));assert(store.Set(0x100000ull,0,5119));
+    unsigned probes=99;
+    assert(store.Read(0x100000ull,0,value,&probes) && value==5119 && probes==1);
+    assert(store.Read(0x1000,1,value,&probes) && value==1024 && probes==2);
+    assert(!store.Find(0x10000000ull,&probes) && probes==2);
+    assert(!store.Find(0,&probes) && probes==0);
     assert(store.Remove(0x1000)==&a && !store.Find(0x1000));
     assert(store.Read(0x100000ull,0,value) && value==5119);
     assert(store.Install(0x2000,&a) && !store.Read(0x2000,1,value));
