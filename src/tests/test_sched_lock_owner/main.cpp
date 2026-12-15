@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <thread>
 #include <vector>
@@ -6,6 +7,20 @@
 #include "../../kernel/src/irq_accounting.h"
 using namespace brook;
 static std::atomic<unsigned> failures{0};
+// A ticket lock is strictly FIFO, so if the next ticket's thread is descheduled every
+// other waiter spins until it runs again. With more runnable threads than CPUs (a loaded
+// build host) a pure yield loop pays a scheduler time slice per handoff and the test took
+// a minute instead of milliseconds. Waiters therefore yield briefly, then sleep, which
+// hands the CPU to the thread that must make progress. The kernel has no such problem:
+// its waiters are real CPUs, and the hypervisor yield hint covers a preempted holder.
+constexpr unsigned SpinsBeforeSleep = 64;
+// Acquisitions per thread. 500 x 8 threads still crosses the uint32 ticket wrap (the
+// counters start 50 below it) many times over; the earlier 3000 only added run time.
+constexpr unsigned CpuCount = 8, AcquisitionsPerCpu = 500, TotalAcquisitions = CpuCount * AcquisitionsPerCpu;
+constexpr auto WaitSleep = std::chrono::microseconds(50);
+static void BackOff(unsigned& spins){
+    if(++spins<SpinsBeforeSleep)std::this_thread::yield();else std::this_thread::sleep_for(WaitSleep);
+}
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"owner line %d: %s\n",__LINE__,#x);++failures;}}while(0)
 int main(){
     ReadyLockOwnerObservation owner;ReadyLockOwnerSnapshot snap{};
@@ -74,15 +89,15 @@ int main(){
     volatile uint32_t next=UINT32_MAX-50,head=UINT32_MAX-50;
     std::atomic<unsigned> active{0};uint64_t protectedValue=0;
     std::vector<std::thread> threads;
-    for(unsigned cpu=0;cpu<8;++cpu)threads.emplace_back([&,cpu]{
-        for(unsigned i=0;i<3000;++i){
+    for(unsigned cpu=0;cpu<CpuCount;++cpu)threads.emplace_back([&,cpu]{
+        for(unsigned i=0;i<AcquisitionsPerCpu;++i){
             uint32_t ticket=0;bool claimed=false;
-            if(i%3==0)claimed=TicketTryClaim(&next,&head,[&](uint32_t t){while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=t)std::this_thread::yield();},TicketNoHook{},[&](uint32_t t){ticket=t;});
-            if(!claimed){ticket=__atomic_fetch_add(&next,1,__ATOMIC_RELAXED);bool waiting=false;
+            if(i%3==0)claimed=TicketTryClaim(&next,&head,[&](uint32_t t){unsigned spins=0;while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=t)BackOff(spins);},TicketNoHook{},[&](uint32_t t){ticket=t;});
+            if(!claimed){ticket=__atomic_fetch_add(&next,1,__ATOMIC_RELAXED);bool waiting=false;unsigned spins=0;
                 while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=ticket){
                     if(!waiting){concurrent.Waiting(cpu);waiting=true;}
                     concurrent.Observe(cpu,[&]{return __atomic_load_n(&head,__ATOMIC_ACQUIRE);},[](unsigned,uint8_t* out){*out=1;return true;});
-                    std::this_thread::yield();
+                    BackOff(spins);
                 }
             }
             concurrent.Acquired(cpu,ticket);CHECK(active.fetch_add(1)==0);
@@ -92,11 +107,11 @@ int main(){
         }
     });
     for(auto& thread:threads)thread.join();concurrent.Mode(false);concurrent.Read(8,&snap);
-    CHECK(protectedValue==24000 && !snap.owner && !snap.enabled && !snap.saturated && next==head);
+    CHECK(protectedValue==TotalAcquisitions && !snap.owner && !snap.enabled && !snap.saturated && next==head);
     uint64_t published=0,cleared=0;
-    for(unsigned c=0;c<8;++c){published+=snap.cpu[c].published;cleared+=snap.cpu[c].cleared;CHECK(!snap.cpu[c].errors && !snap.cpu[c].kind[unsigned(OwnerWaitObservation::Self)]);
+    for(unsigned c=0;c<CpuCount;++c){published+=snap.cpu[c].published;cleared+=snap.cpu[c].cleared;CHECK(!snap.cpu[c].errors && !snap.cpu[c].kind[unsigned(OwnerWaitObservation::Self)]);
         uint64_t sum=0;for(auto count:snap.cpu[c].kind)sum+=count;CHECK(sum==snap.cpu[c].observations);
     }
-    CHECK(published==24000 && cleared==published);
+    CHECK(published==TotalAcquisitions && cleared==published);
     std::printf("READY_LOCK_OWNER %s\n",failures.load()?"FAIL":"PASS");return failures?1:0;
 }

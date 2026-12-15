@@ -21,6 +21,9 @@ static std::mutex ready;
 static std::condition_variable changed;
 static thread_local Process* current;
 static bool holdWake = false, wakeEntered = false, allowWake = false;
+// Counts returns from SchedulerBlock, so a test can wait until a sleeper has actually
+// consumed a wake instead of guessing how long that takes.
+static unsigned blockReturns = 0;
 namespace brook {
 Process* SchedulerCurrentProcess() { return current; }
 void SchedulerKernelRegionEnter(Process* p) {
@@ -38,7 +41,7 @@ void SchedulerBlock(Process* p) {
     changed.wait(lock, [&] { return __atomic_load_n(&p->pendingWakeup, __ATOMIC_ACQUIRE); });
     // Like the real scheduler, a wake (or a latch seen on entry) is consumed.
     __atomic_store_n(&p->pendingWakeup, 0, __ATOMIC_RELEASE);
-    p->blocked = false;
+    p->blocked = false; ++blockReturns;
 }
 void SchedulerUnblock(Process* p) {
     std::unique_lock<std::mutex> lock(ready);
@@ -245,9 +248,13 @@ static void testOuterLatch(bool rw, bool whileBlocked) {
     });
     waitFor([&] { return waiter.blocked; });
     if (whileBlocked) {
-        { std::lock_guard<std::mutex> g(ready); __atomic_store_n(&waiter.pendingWakeup, 1, __ATOMIC_RELEASE); changed.notify_all(); }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        waitFor([&] { return waiter.blocked; }); // re-blocked: no grant yet
+        unsigned returnsBefore;
+        { std::lock_guard<std::mutex> g(ready); returnsBefore = blockReturns;
+          __atomic_store_n(&waiter.pendingWakeup, 1, __ATOMIC_RELEASE); changed.notify_all(); }
+        // The waiter must consume the stray wake and go back to sleep before the grant:
+        // a stray wake still pending when the grant arrives is indistinguishable from it
+        // (one shared flag), so the unlock below would swallow the outer latch.
+        waitFor([&] { return blockReturns > returnsBefore && waiter.blocked; });
     }
     current = &owner; if (rw) KRwLockWriteUnlock(&lock); else KMutexUnlock(&mutex);
     boundary(owner); t.join();
