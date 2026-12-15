@@ -483,20 +483,29 @@ Full design: [docs/brook/locking.md](../docs/brook/locking.md).
 
 - C++ locks stay the implementation until M8. `SpinLock<T>`,
   `IrqSpinLock<T>`, `KernelMutex<T>` and `KernelReadWriteLock<T>`
-  (`runtime/Locks.rs`) wrap the C++ lock words (all-zero = unlocked, so
-  `const fn new`) through `brook_runtime_*` shims; LockWatch and
-  `g_lockDiag` see every acquisition. Use `irq_spin_lock!(lock)` to record
-  the real file and line.
-- Execution-context tokens (`runtime/ExecutionContext.rs`): sleeping needs
-  `&ProcessContext`; a spinlock taken in process context borrows it `&mut`
-  for the guard's life, so sleeping under a spinlock does not compile.
-  `IrqsOff` comes from an `IrqSpinLock` guard or an ISR-context export.
+  (`runtime/Locks.rs`) are field-for-field mirrors of the C++ locks
+  (const-initialized as the C++ init functions do, offsets asserted both
+  sides) driven through `brook_runtime_*` shims.
+- Tokens (`runtime/ExecutionContext.rs`): `ProcessContext` exists only with
+  a live scheduled process and no spinlock held; sleeping needs
+  `&ProcessContext`. Spinlocks are scoped closures,
+  `lock.with(&mut process, |data, atomic| ...)`, so sleeping inside does not
+  compile, nesting is LIFO (IRQ state restored only after the closure) and
+  nothing escapes. `irq_spin_lock!(lock, process, |data, irqs| ...)` records
+  the real file and line. Sleeping locks keep guards. Compile-fail tests
+  cover the rules.
+- `Sync`: `T: Send` for spin and mutex locks, `T: Send + Sync` for the
+  read-write lock; guards are `!Send`.
 - Locks stay with their C++ data until the whole module is cut over; facade
   exports run under the caller's lock (stated in a `// LOCK CONTEXT:` line,
-  part of the fingerprint) and never take it.
-- Allocation is fallible-only (`runtime/Allocation.rs`: `try_box`,
-  `try_push`, ...); infallible constructors are denied in kernel category
-  code. Allocating with IF=0 or under an IRQ lock panics in `kernel-dev`.
-- Per-CPU data: `PerCpu<T>`, own slot under `IrqsOff`; remote slots only for
-  atomic-only types. C++ objects are `ForeignHandle<Tag>` or counted
-  references, never state.
+  part of the fingerprint) and never take it. LockWatch and `g_lockDiag` are
+  diagnostics, never proof of ownership.
+- Allocation is fallible-only and bounded (`runtime/Allocation.rs`:
+  `try_box` incl. zero-sized types, `try_push`, `try_extend_from_slice` for
+  `T: Copy`, ...). Allocating or freeing with IF=0 or under an IRQ lock
+  panics in `kernel-dev`; owned values leave IRQ sections before they drop.
+  User copies take `&ProcessContext`.
+- Per-CPU data: `PerCpuLocal<T>` (own slot, `&mut` under a unique
+  `&mut IrqsOff`) or `PerCpuShared<T: AtomicOnly>` (shared, remote allowed),
+  never both. C++ objects are `ForeignHandle<Tag>` or counted references,
+  never state.

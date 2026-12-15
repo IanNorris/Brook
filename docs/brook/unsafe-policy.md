@@ -573,8 +573,12 @@ impl<'owner> PhysicalMemoryRange<'owner> {
 /// User copies call the C++ CopyFromUserBytes / CopyToUserBytes
 /// (user_copy.h) through runtime shims; they validate and fault-handle, so
 /// the Rust API is safe and reports the copied prefix length.
-pub fn copy_from_user(source: UserVirtualAddress, destination: &mut [u8]) -> UserCopyOutcome;
-pub fn copy_to_user(destination: UserVirtualAddress, source: &[u8]) -> UserCopyOutcome;
+/// They may sleep (prefault, retry), so they take the ProcessContext token
+/// (docs/brook/locking.md section 2).
+pub fn copy_from_user(source: UserVirtualAddress, destination: &mut [u8],
+                      process: &ProcessContext) -> UserCopyOutcome;
+pub fn copy_to_user(destination: UserVirtualAddress, source: &[u8],
+                    process: &ProcessContext) -> UserCopyOutcome;
 ```
 
 - `DeviceMapping`, `DeviceClaim` and `PhysicalAllocation` are the owners
