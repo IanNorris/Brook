@@ -667,6 +667,8 @@ class FunctionIndex:
 MaximumFunctionSearchBytes = 1 << 20
 
 
+# Map origins ld.lld invents, such as <internal>; they name no file.
+LinkerSynthesisedOrigin = re.compile(r"^<[^<>]+>$")
 ArchiveMemberOrigin = re.compile(r"^(.+\.a)\((.+)\)$")
 
 
@@ -679,7 +681,11 @@ def check_linked_objects_have_no_unwind_tables(audit: Audit, sections: list[Inpu
     emit CFI into .eh_frame). The Rust archive is checked by audit_archive."""
     origins = sorted({section.origin for section in sections if not is_rust_origin(section, archive_name)})
     archives: dict[Path, dict[str, bytes]] = {}
+    synthesised = 0
     for origin in origins:
+        if LinkerSynthesisedOrigin.match(origin):
+            synthesised += 1  # such as <internal>: the linker made it, there is no file to read
+            continue
         member = ArchiveMemberOrigin.match(origin)
         try:
             if member:
@@ -693,7 +699,10 @@ def check_linked_objects_have_no_unwind_tables(audit: Audit, sections: list[Inpu
             else:
                 path = link_directory / origin
                 if not path.is_file():
-                    continue  # linker-synthesised input such as <internal>
+                    # Every real input must be checked; a map path the audit cannot
+                    # resolve would otherwise hide an object with unwind tables.
+                    audit.fail(f"linked input {origin}: no such file under {link_directory}")
+                    continue
                 body = path.read_bytes()
             elf = ELFFile(io.BytesIO(body))
         except Exception as error:  # noqa: BLE001 - an unreadable input is itself the finding
@@ -703,6 +712,8 @@ def check_linked_objects_have_no_unwind_tables(audit: Audit, sections: list[Inpu
             if section.name in UnwindSections and section["sh_size"]:
                 audit.fail(f"linked input {origin}: {section.name} ({section['sh_size']} bytes); "
                            "kernel C/C++/assembly must be built without unwind tables")
+    audit.notes.append(f"unwind-table check: {len(origins) - synthesised} linked inputs read, "
+                       f"{synthesised} linker-synthesised (<...>) skipped")
 
 
 def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, intrinsics: frozenset[str]) -> None:

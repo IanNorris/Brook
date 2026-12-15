@@ -2269,8 +2269,14 @@ if(DEFINED ENV{BROOK_CARGO})
         "${BROOK_ROOT}/src/tests/test_rust_coverage/test_check_rust_coverage.py")
     set_tests_properties(rust_coverage_controls PROPERTIES
         ENVIRONMENT "BROOK_CARGO_LLVM_COV=$ENV{BROOK_CARGO};PATH=$ENV{PATH}" TIMEOUT 300)
+    # The merge queue and mainline sync against a scratch repository and DB, with the gate stubbed
+    # (task #32): serialization, refusals during the gate, mark-merged halts, identity, stray disk.
+    add_test(NAME rust_merge_queue_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_merge_queue.py")
+    set_tests_properties(rust_merge_queue_controls PROPERTIES
+        ENVIRONMENT "PORTDB_TOOL=${BROOK_PORTDB_TOOL}" TIMEOUT 300)
     set_tests_properties(rust_policy_controls rust_registry_controls rust_coverage_controls
-        PROPERTIES LABELS rust)
+        rust_merge_queue_controls PROPERTIES LABELS rust)
 endif()
 
 # Known-bad controls for the gate scripts: each makes its check fail on purpose and expects the

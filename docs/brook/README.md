@@ -21,3 +21,4 @@ Each page uses these sections, in this order:
 | [code-map.md](code-map.md) | The symbol database: finding existing code before writing new code |
 | [categories.md](categories.md) | The category taxonomy, module layout and naming rules |
 | [RustGoldens.md](RustGoldens.md) | Golden files that pin C++ behaviour for the port |
+| [rust-gate.md](rust-gate.md) | The gate every port change passes, and the serialized merge queue |

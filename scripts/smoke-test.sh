@@ -143,6 +143,9 @@ QEMU_PID=$!
 # --- Poll the serial log -----------------------------------------------------
 result=""
 ELAPSED=0
+# rust-panic: "System halted." is the last marker, but a fault in the halt path
+# would print after it. Pass only on a second poll that still sees no forbidden marker.
+LATE_FAULT_POLLS_LEFT=1
 while [ "${ELAPSED}" -lt "${TIMEOUT}" ]; do
     # Fail fast on any forbidden marker.
     for pat in "${FORBIDDEN[@]}"; do
@@ -170,6 +173,8 @@ while [ "${ELAPSED}" -lt "${TIMEOUT}" ]; do
                     break
                 fi
             fi
+        elif [ "${SCENARIO}" = "rust-panic" ] && [ "${LATE_FAULT_POLLS_LEFT}" -gt 0 ]; then
+            LATE_FAULT_POLLS_LEFT=$((LATE_FAULT_POLLS_LEFT - 1))
         else
             result="pass"
         fi

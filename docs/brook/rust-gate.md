@@ -1,0 +1,114 @@
+# The Rust gate and the merge queue
+
+## Purpose
+
+How a Rust-port change gets into `rust/integration`: what the gate checks,
+how the merge queue serializes merges, and what to do when either refuses.
+Read it before your first merge request, or when a gate run fails.
+
+## Concept
+
+**One gate, one sha.** `scripts/rust_gate.sh <sha>` runs every check on one
+committed, clean checkout. It runs the Cargo and policy steps first. All of
+them run, so one pass reports every finding:
+
+- `cargo fmt --check`;
+- clippy with `-D warnings` for the host workspace (all targets), for
+  `brook_kernel` on `x86_64-unknown-none` (`kernel-release`), and for
+  `brook_loader` on `x86_64-unknown-uefi`;
+- `cargo test`;
+- the policy, coverage and interface-header checks;
+- the unsafe registry check.
+
+`--quick` stops there; it takes seconds when warm and is well under two
+minutes cold. The full gate goes on to the following steps, stopping at the
+first failure:
+
+1. the PCR4 loader closure and loader hash checks, against the base;
+2. the Release build (`build.sh Release`, at most `-j8`, under
+   `/tmp/brook-build.lock`), whose objects audit runs after the kernel link;
+3. a Debug kernel link, so Debug-only link breaks are caught (it never boots);
+4. a `BROOK_RUST_PANIC_TEST_HOOK=ON` kernel build;
+5. the host tests (`ctest -LE stress -j8`, see below);
+6. the QEMU boot smoke, plus the `net` scenario when networking files
+   changed, and the `rust-panic` scenario on the hook kernel. QEMU runs one
+   guest at a time (`/tmp/brook-qemu.lock`) with 8 GB of memory.
+
+The gate waits while `free -g` shows less than 8 GB available.
+
+**Caching.** Each step that passes is recorded in
+`build/rust-gate/<tree sha>.txt` (under the shared build root). A rerun on
+an identical tree skips those steps. The unsafe-registry step is the
+exception and always runs, because the port DB can change while the tree
+does not.
+
+Build directories carry a stamp naming the tree they hold. A step that needs
+build output rebuilds whenever the stamp names another tree, even if the
+build step itself is cached. The warm queue worktree builds many trees.
+
+**Flakes and regressions.** The host tests run once in full. Any failures
+are rerun once:
+
+- a test that passes on the rerun is reported as `FLAKY` and does not fail
+  the gate;
+- a test that fails twice is a regression.
+
+The verbose output of every failing test is saved as
+`gate-logs/<run>.test.<name>.first.log` (and `.rerun.log`), with the ctest
+logs beside it, so nothing lives only in a scratch build directory.
+
+**The merge queue.** `scripts/rust_merge_queue.sh <branch> <task>` is the only
+way a task branch merges. Under `/tmp/brook-rust-merge.lock`, held from the
+first git operation to the end, it:
+
+1. refuses while merging is halted, on dirty trees, and on any commit not
+   authored and committed as `Brook Agent <noreply@brook.invalid>`. The
+   refusal prints the fix: export the identity in the same command as the
+   rebase or commit;
+2. rebases the branch in the warm worktree `build/rust-gate-queue` and
+   checks the rebased commits' identity again;
+3. runs the full gate on that exact rebased sha;
+4. re-reads the task. It must still be the caller's, in progress or in
+   review, with an other-vendor APPROVE receipt at the branch tip, and an
+   M(n+1) task needs tag `rust-mN`;
+5. runs `portdb gate-check` immediately before the fast-forward. It exits 3
+   on an ABORT or an unapproved or changed unsafe site;
+6. fast-forwards `rust/integration`;
+7. runs `portdb unsafe mark-merged`. If that fails, the queue writes the halt
+   file, adds a coordinator blocker, posts an MC alert and exits 3. Nothing
+   merges until the coordinator clears the halt file;
+8. moves the branch to the merged sha. It resets the author's worktree with
+   `reset --keep`, and only when that worktree is clean and still at the
+   tested tip.
+
+Requests wait on the lock, so a merge never invalidates a gate that is
+running. A stray `brook_tmp_disk.img` at a checkout root is old run-qemu
+scratch (#83), and never counts as a change.
+
+**Mainline sync.** `scripts/rust_mainline_sync.sh <ref>` is the
+coordinator's merge of the C++ mainline. It works like the queue, but:
+
+- it makes a merge commit;
+- it runs the gate with `--mainline-merge`, so the loader closure and hash
+  rules, which do not apply to mainline, are skipped;
+- it has no task to re-read.
+
+## Where in the code
+
+| What | Where |
+|---|---|
+| The gate | `scripts/rust_gate.sh` |
+| Merge queue / mainline sync | `scripts/rust_merge_queue.sh`, `scripts/rust_mainline_sync.sh` |
+| Shared steps (lock, halt, identity, gate-check, ff, mark-merged) | `scripts/rust_gate_lib.sh` |
+| Controls (stubbed gate, scratch repo and DB) | `src/tests/test_check_scripts/test_rust_merge_queue.py` (ctest `rust_merge_queue_controls`) |
+| Logs | `notes/rust-port/gate-logs/<run>.*` |
+| Halt and pending files | `/tmp/brook-rust-gate-halted`, `/tmp/brook-rust-gate-pending` |
+
+`scripts/rust_bootstrap_gate.sh` is retired and forwards to the queue.
+
+## Links
+
+- [unsafe-policy.md](unsafe-policy.md): the registry that gate-check and
+  mark-merged enforce.
+- [rust-port.md](rust-port.md): the port as a whole.
+- Task #32 (m0-gate) owns this page.

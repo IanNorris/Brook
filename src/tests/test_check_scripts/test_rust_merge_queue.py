@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Controls for scripts/rust_merge_queue.sh and scripts/rust_mainline_sync.sh (task #32).
+
+Each case builds a scratch repository (an integration worktree on
+rust/integration plus task worktrees), a scratch port DB, and a stub in place
+of scripts/rust_gate.sh, then drives the real queue script. The stub can run a
+hook in the middle of the "gate" (raise an ABORT, requeue the task, revise an
+unsafe entry), which is how the races the queue must catch are made
+deterministic. Needs git, flock and the real portdb tool (PORTDB_TOOL); it
+fails rather than skips when they are missing.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import unittest
+from pathlib import Path
+
+RepositoryRoot = Path(__file__).resolve().parents[3]
+QueueScript = RepositoryRoot / "scripts" / "rust_merge_queue.sh"
+MainlineScript = RepositoryRoot / "scripts" / "rust_mainline_sync.sh"
+PortDbTool = Path(os.environ.get("PORTDB_TOOL", "/data/Programming/Brook/notes/rust-port/portdb.py"))
+Author = "codex-sol"
+AgreedIdentity = {"GIT_AUTHOR_NAME": "Brook Agent", "GIT_COMMITTER_NAME": "Brook Agent",
+                  "GIT_AUTHOR_EMAIL": "noreply@brook.invalid", "GIT_COMMITTER_EMAIL": "noreply@brook.invalid"}
+OtherIdentity = {"GIT_AUTHOR_NAME": "Brook Agent", "GIT_COMMITTER_NAME": "Someone Else",
+                 "GIT_AUTHOR_EMAIL": "noreply@brook.invalid", "GIT_COMMITTER_EMAIL": "someone@example.invalid"}
+# A "gate" long enough for a second request to start while the first holds the lock.
+OverlapSeconds = "2"
+MergedExit, RefusedExit, HaltedExit = 0, 1, 3
+
+
+def unsafe_rust(name: str) -> str:
+    """One registrable unsafe site at line 3 of the file."""
+    return (f"pub fn {name}() {{\n    // SAFETY: {name} is only reached after the check.\n"
+            f"    unsafe {{ core::hint::unreachable_unchecked() }}\n}}\n")
+
+
+StubGate = textwrap.dedent("""\
+    #!/usr/bin/env bash
+    # Stand-in for scripts/rust_gate.sh: records when it ran and what it was given,
+    # optionally runs a hook mid-gate, then passes or fails as told.
+    sha="${!#}"
+    echo "start $(date +%s.%N) ${sha} $*" >> "${STUB_TRACE}"
+    if [ -n "${STUB_GATE_HOOK:-}" ]; then bash -c "${STUB_GATE_HOOK}" || exit 9; fi
+    sleep "${STUB_GATE_SECONDS:-0}"
+    echo "end $(date +%s.%N) ${sha}" >> "${STUB_TRACE}"
+    exit "${STUB_GATE_EXIT:-0}"
+""")
+
+# portdb wrapper that makes `unsafe mark-merged` report a DB/integration disagreement.
+FailingMarkMerged = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import os, sys
+    if "mark-merged" in sys.argv:
+        print("stub: the unsafe registry disagrees with integration", file=sys.stderr)
+        sys.exit(3)
+    os.execv(sys.executable, [sys.executable, os.environ["REAL_PORTDB_TOOL"], *sys.argv[1:]])
+""")
+
+
+class MergeQueueControls(unittest.TestCase):
+    def setUp(self) -> None:
+        for tool in ("git", "flock", "bash"):
+            self.assertIsNotNone(shutil.which(tool), f"{tool} is required")
+        self.assertTrue(PortDbTool.is_file(), f"portdb tool not found at {PortDbTool} (set PORTDB_TOOL)")
+        self.directory = Path(tempfile.mkdtemp(prefix="brook-merge-queue-"))
+        self.integration = self.directory / "integ"
+        self.trace = self.directory / "gate-trace.txt"
+        self.mc_calls = self.directory / "mc-calls.txt"
+        stub = self.write_executable("stub_gate.sh", StubGate)
+        mc = self.write_executable("mc", f'#!/usr/bin/env bash\necho "$*" >> {self.mc_calls}\n')
+        self.environment = {
+            **os.environ, **AgreedIdentity,
+            "PORTDB_PATH": str(self.directory / "port.db"), "PORTDB_TOOL": str(PortDbTool),
+            "GATE_NO_NIX": "1", "GATE_INTEG_WORKTREE": str(self.integration),
+            "GATE_QUEUE_WORKTREE": str(self.directory / "queue"), "GATE_LOG_DIR": str(self.directory / "logs"),
+            "GATE_MERGE_LOCK": str(self.directory / "merge.lock"),
+            "GATE_HALT_FILE": str(self.directory / "halted"), "GATE_PENDING_FILE": str(self.directory / "pending"),
+            "GATE_RUST_GATE_CMD": str(stub), "GATE_MC_BIN": str(mc), "GATE_LOCK_WAIT_SECONDS": "120",
+            "STUB_TRACE": str(self.trace),
+        }
+        for name in ("PORTDB_AGENT", "IN_NIX_SHELL"):
+            self.environment.pop(name, None)
+        self.portdb("coord", "init")
+        self.integration.mkdir()
+        self.git(self.integration, "init", "-q", "-b", "rust/integration")
+        self.commit(self.integration, {"README": "integration\n", "rust/Base.rs": "pub fn base() {}\n"}, "base")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    # --- helpers ---------------------------------------------------------------
+
+    def write_executable(self, name: str, text: str) -> Path:
+        path = self.directory / name
+        path.write_text(text)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def git(self, worktree: Path, *arguments: str, identity: dict[str, str] | None = None) -> str:
+        result = subprocess.run(["git", "-C", str(worktree), *arguments], capture_output=True, text=True,
+                                env={**self.environment, **(identity or AgreedIdentity)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def commit(self, worktree: Path, files: dict[str, str], message: str,
+               identity: dict[str, str] | None = None) -> str:
+        for relative, text in files.items():
+            (worktree / relative).parent.mkdir(parents=True, exist_ok=True)
+            (worktree / relative).write_text(text)
+        self.git(worktree, "add", "-A")
+        self.git(worktree, "commit", "-q", "-m", message, identity=identity)
+        return self.git(worktree, "rev-parse", "HEAD")
+
+    def portdb(self, agent: str, *arguments: str) -> str:
+        result = subprocess.run([sys.executable, str(PortDbTool), "--agent", agent, *arguments],
+                                capture_output=True, text=True, env=self.environment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def task_branch(self, name: str, files: dict[str, str], identity: dict[str, str] | None = None,
+                    approve: bool = True) -> tuple[str, int, Path]:
+        """A branch with one commit, its in-progress task, and (by default) an APPROVE receipt at its tip."""
+        branch = f"rust/{Author}/{name}"
+        worktree = self.directory / f"wt-{name}"
+        self.git(self.integration, "worktree", "add", "-q", "-b", branch, str(worktree), "rust/integration")
+        tip = self.commit(worktree, files, f"{name}\n\nPort-Task: #x", identity)
+        task = int(self.portdb("coord", "--json", "task", "add", name, "--kind", "infra", "--milestone", "M0")
+                   .split('"id":')[1].split("}")[0])
+        self.portdb(Author, "task", "claim", str(task))
+        self.portdb(Author, "task", "start", str(task))
+        if approve:
+            self.portdb("claude-fable", "note", "add", "--task", str(task),
+                        f"review-receipt: #{task} author={Author} reviewer=claude-fable verdict=APPROVE sha={tip}")
+        return branch, task, worktree
+
+    def register_unsafe(self, worktree: Path, relative: str) -> int:
+        """Register the site at line 3 of the file and approve it with both votes."""
+        output = self.portdb("codex-proposer", "--json", "unsafe", "add", "--file", relative, "--line", "3",
+                             "-j", "test site", "--fingerprint", "auto", "--root", str(worktree))
+        site = int(output.split('"id":')[1].split(",")[0].split("}")[0])
+        fingerprint = self.sql("SELECT fingerprint FROM unsafe_uses WHERE id=?", (site,))[0][0]
+        for agent, role in (("codex-astra", "astra"), ("claude-fable", "fable")):
+            self.portdb(agent, "unsafe", "vote", str(site), "--reviewer", role, "--approve",
+                        "--fingerprint", fingerprint)
+        return site
+
+    def sql(self, query: str, parameters: tuple = ()) -> list[tuple]:
+        with sqlite3.connect(self.environment["PORTDB_PATH"]) as connection:
+            return connection.execute(query, parameters).fetchall()
+
+    def queue(self, branch: str, task: int, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(QueueScript), branch, str(task)], capture_output=True, text=True,
+                              env={**self.environment, "PORTDB_AGENT": Author, **extra})
+
+    def integration_head(self) -> str:
+        return self.git(self.integration, "rev-parse", "HEAD")
+
+    def assert_refused(self, result: subprocess.CompletedProcess[str], message: str) -> None:
+        self.assertEqual(result.returncode, RefusedExit, result.stdout + result.stderr)
+        self.assertIn(message, result.stdout + result.stderr)
+
+    # --- merges ------------------------------------------------------------------
+
+    def test_merge_lands_and_marks_sites(self) -> None:
+        branch, task, worktree = self.task_branch("one", {"rust/One.rs": unsafe_rust("one")})
+        site = self.register_unsafe(worktree, "rust/One.rs")
+        result = self.queue(branch, task)
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        head = self.integration_head()
+        self.assertEqual(self.git(worktree, "rev-parse", "HEAD"), head)  # the branch moved to what merged
+        self.assertEqual(self.sql("SELECT merged_commit FROM unsafe_uses WHERE id=?", (site,)), [(head,)])
+        self.assertIn(f"--base {self.git(self.integration, 'rev-parse', 'HEAD~1')}", self.trace.read_text())
+
+    def test_concurrent_requests_serialize_and_both_land(self) -> None:
+        # Two branches with different unsafe sites: each passes gate-check and each is marked merged.
+        first = self.task_branch("first", {"rust/First.rs": unsafe_rust("first")})
+        second = self.task_branch("second", {"rust/Second.rs": unsafe_rust("second")})
+        sites = [self.register_unsafe(first[2], "rust/First.rs"), self.register_unsafe(second[2], "rust/Second.rs")]
+        results: dict[str, subprocess.CompletedProcess[str]] = {}
+        threads = [threading.Thread(target=lambda b=b, t=t: results.__setitem__(b, self.queue(b, t,
+                                    STUB_GATE_SECONDS=OverlapSeconds))) for b, t, _ in (first, second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for result in results.values():
+            self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        events = [line.split() for line in self.trace.read_text().splitlines()]
+        self.assertEqual([event[0] for event in events], ["start", "end", "start", "end"])  # never overlapping
+        self.assertTrue((self.integration / "rust/First.rs").exists() and (self.integration / "rust/Second.rs").exists())
+        merged = self.sql("SELECT merged_commit FROM unsafe_uses WHERE id IN (?, ?)", tuple(sites))
+        self.assertTrue(all(commit for (commit,) in merged), merged)
+
+    # --- refusals during the gate --------------------------------------------------
+
+    def test_task_requeued_during_gate_is_refused(self) -> None:
+        branch, task, _ = self.task_branch("requeued", {"rust/R.rs": "pub fn r() {}\n"})
+        before = self.integration_head()
+        hook = f"{sys.executable} {PortDbTool} --agent {Author} task requeue {task} -r test"
+        self.assert_refused(self.queue(branch, task, STUB_GATE_HOOK=hook), "not in_progress or review")
+        self.assertEqual(self.integration_head(), before)
+
+    def test_abort_raised_during_gate_refuses_the_fast_forward(self) -> None:
+        branch, task, _ = self.task_branch("aborted", {"rust/A.rs": "pub fn a() {}\n"})
+        before = self.integration_head()
+        hook = f"{sys.executable} {PortDbTool} --agent coord abort raise -r test"
+        self.assert_refused(self.queue(branch, task, STUB_GATE_HOOK=hook), "gate-check refused the merge")
+        self.assertEqual(self.integration_head(), before)
+
+    def test_unsafe_entry_revised_during_gate_refuses_the_fast_forward(self) -> None:
+        branch, task, worktree = self.task_branch("revised", {"rust/V.rs": unsafe_rust("revised")})
+        site = self.register_unsafe(worktree, "rust/V.rs")
+        before = self.integration_head()
+        hook = (f"{sys.executable} {PortDbTool} --agent codex-proposer unsafe revise {site} "
+                f"--fingerprint {'ab' * 32}")
+        self.assert_refused(self.queue(branch, task, STUB_GATE_HOOK=hook), "gate-check refused the merge")
+        self.assertEqual(self.integration_head(), before)
+
+    def test_mark_merged_failure_alerts_and_halts_the_next_request(self) -> None:
+        branch, task, _ = self.task_branch("halting", {"rust/H.rs": "pub fn h() {}\n"})
+        wrapper = self.write_executable("portdb_failing_mark.py", FailingMarkMerged)
+        result = self.queue(branch, task, PORTDB_TOOL=str(wrapper), REAL_PORTDB_TOOL=str(PortDbTool))
+        self.assertEqual(result.returncode, HaltedExit, result.stdout + result.stderr)
+        self.assertTrue(Path(self.environment["GATE_HALT_FILE"]).exists())
+        self.assertIn("ALERT: mark-merged failed", self.mc_calls.read_text())
+        self.assertEqual(len(self.sql("SELECT id FROM blockers")), 1)
+        later = self.task_branch("later", {"rust/L.rs": "pub fn l() {}\n"})
+        self.assert_refused(self.queue(later[0], later[1]), "GATE HALTED")
+
+    # --- refusals before the gate ------------------------------------------------------
+
+    def test_failing_gate_merges_nothing(self) -> None:
+        branch, task, _ = self.task_branch("failing", {"rust/F.rs": "pub fn f() {}\n"})
+        before = self.integration_head()
+        self.assert_refused(self.queue(branch, task, STUB_GATE_EXIT="1"), "the gate failed")
+        self.assertEqual(self.integration_head(), before)
+
+    def test_non_brook_agent_committer_is_refused_with_the_fix(self) -> None:
+        branch, task, _ = self.task_branch("identity", {"rust/I.rs": "pub fn i() {}\n"}, identity=OtherIdentity)
+        result = self.queue(branch, task)
+        self.assert_refused(result, "committer=Someone Else")
+        self.assertIn("in the SAME command as the rebase or commit", result.stdout + result.stderr)
+        self.assertFalse(self.trace.exists())  # refused before the gate ran
+
+    def test_missing_receipt_is_refused(self) -> None:
+        branch, task, _ = self.task_branch("unreviewed", {"rust/U.rs": "pub fn u() {}\n"}, approve=False)
+        self.assert_refused(self.queue(branch, task), "no other-vendor APPROVE review receipt")
+
+    def test_dirty_author_worktree_is_refused(self) -> None:
+        branch, task, worktree = self.task_branch("dirty", {"rust/D.rs": "pub fn d() {}\n"})
+        (worktree / "rust/D.rs").write_text("pub fn d() { changed(); }\n")
+        self.assert_refused(self.queue(branch, task), "has uncommitted changes")
+
+    def test_stray_disk_image_is_ignored(self) -> None:
+        branch, task, worktree = self.task_branch("stray", {"rust/S.rs": "pub fn s() {}\n"})
+        (worktree / "brook_tmp_disk.img").write_bytes(b"\0" * 512)
+        (self.integration / "brook_tmp_disk.img").write_bytes(b"\0" * 512)
+        result = self.queue(branch, task)
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        self.assertIn("ignoring stray brook_tmp_disk.img", result.stdout)
+
+    # --- mainline sync -------------------------------------------------------------------
+
+    def test_mainline_sync_merges_a_merge_commit_through_the_gate(self) -> None:
+        self.git(self.integration, "branch", "mainline", "HEAD~0")
+        mainline = self.directory / "wt-mainline"
+        self.git(self.integration, "worktree", "add", "-q", str(mainline), "mainline")
+        # Mainline's own commits keep their (non-agent) identities.
+        self.commit(mainline, {"src/kernel/Cpp.cpp": "int f();\n"}, "C++ change", identity=OtherIdentity)
+        self.commit(self.integration, {"rust/Port.rs": "pub fn port() {}\n"}, "port work")
+        result = subprocess.run(["bash", str(MainlineScript), "mainline"], capture_output=True, text=True,
+                                env={**self.environment, "PORTDB_AGENT": "claude-coordinator"})
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        parents = self.git(self.integration, "rev-list", "--parents", "-n", "1", "HEAD").split()
+        self.assertEqual(len(parents), 3)  # a merge commit
+        self.assertIn("--mainline-merge", self.trace.read_text())
+        again = subprocess.run(["bash", str(MainlineScript), "mainline"], capture_output=True, text=True,
+                               env={**self.environment, "PORTDB_AGENT": "claude-coordinator"})
+        self.assertEqual(again.returncode, MergedExit, again.stdout + again.stderr)
+        self.assertIn("nothing to do", again.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

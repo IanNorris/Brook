@@ -232,6 +232,33 @@ def load_audit_module():
     return module
 
 
+class LinkedInputResolutionTest(unittest.TestCase):
+    """The unwind-table check skips only linker-synthesised <...> origins;
+    any other map origin it cannot read is a finding, not a silent skip."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.audit = load_audit_module()
+
+    def check(self, origins: list[str]) -> object:
+        audit = self.audit.Audit(allow_test_exports=False)
+        sections = [self.audit.InputSection(0, 1, ".text", origin, ".text") for origin in origins]
+        with tempfile.TemporaryDirectory(prefix="brook-origins-") as directory:
+            self.audit.check_linked_objects_have_no_unwind_tables(audit, sections, Path(directory),
+                                                                   ArchiveName)
+        return audit
+
+    def test_synthesised_origin_is_skipped_and_counted(self) -> None:
+        audit = self.check(["<internal>"])
+        self.assertEqual(audit.problems, [])
+        self.assertIn("0 linked inputs read, 1 linker-synthesised (<...>) skipped", audit.notes[-1])
+
+    def test_unresolvable_origin_fails(self) -> None:
+        audit = self.check(["kernel/missing.cpp.obj"])
+        self.assertEqual(len(audit.problems), 1)
+        self.assertIn("linked input kernel/missing.cpp.obj: no such file", audit.problems[0])
+
+
 class AllocatorShimIdentificationTest(unittest.TestCase):
     """The .eh_frame exception applies only to an object whose function and
     object symbols are exactly rustc's two allocator-shim symbols."""
