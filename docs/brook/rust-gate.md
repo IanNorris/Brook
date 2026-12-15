@@ -63,12 +63,11 @@ logs beside it, so nothing lives only in a scratch build directory.
 registered, for example one lost to a build option, a glob or an `if()`
 block. `scripts/check_test_names.py` configures `src/tests/host` from fresh
 archives of the base and the candidate, and compares their `ctest -N`
-lists. A name missing from the candidate fails the gate unless the change
-removes it explicitly, in one of two ways:
-
-- it deletes a CMake line containing the name, usually the `add_test` line;
-- a commit in the range carries a `Removes-Test: <name>` trailer. Use this
-  for names generated in loops.
+lists. A name missing from the candidate fails the gate unless a commit in
+base..candidate carries a `Removes-Test: <name>` trailer naming it. Several
+names may share one trailer, separated by commas. A deliberate deletion, such
+as a golden capture removed at its cutover (#33), declares itself this way;
+deleting the `add_test` line alone is not enough.
 
 The lists are cached per tree next to the step cache.
 

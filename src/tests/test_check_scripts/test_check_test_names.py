@@ -4,7 +4,7 @@
 Each case builds a scratch repository whose src/tests/host/CMakeLists.txt
 registers a few tests. A base commit registers the tests, a second commit
 drops one in some way, and the check must fail when the drop is silent and
-pass only when the drop is explicit. Needs git, cmake, ctest and ninja; it
+pass only when a commit in the range declares it with a Removes-Test trailer. Needs git, cmake, ctest and ninja; it
 fails rather than skips without them.
 """
 
@@ -64,7 +64,7 @@ class CheckTestNamesControls(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(Script), "--root", str(self.repository), "--base", self.base,
                                "--sha", sha, "--names-dir", str(self.names)], capture_output=True, text=True)
 
-    def test_silently_dropped_test_fails(self) -> None:
+    def test_undeclared_silent_loss_fails(self) -> None:
         # The registration is still in the file but no longer reached, the way a build option loses a test.
         silent = BaseHostCMake.replace(registration("dropped"), "if(FALSE)\n" + registration("dropped") + "endif()\n")
         result = self.check(self.commit(silent, "reshuffle"))
@@ -72,24 +72,30 @@ class CheckTestNamesControls(unittest.TestCase):
         self.assertIn("MISSING: dropped", result.stdout)
         self.assertNotIn("MISSING: kept", result.stdout)
 
-    def test_deleted_registration_line_passes(self) -> None:
+    def test_deleted_registration_line_without_a_trailer_fails(self) -> None:
+        # Deleting the add_test line is not a declaration: the trailer is the only escape.
         result = self.check(self.commit(BaseHostCMake.replace(registration("dropped"), ""), "drop the test"))
-        self.assertEqual(result.returncode, Passed, result.stdout)
-        self.assertIn("removed explicitly: dropped", result.stdout)
+        self.assertEqual(result.returncode, Failed, result.stdout)
+        self.assertIn("MISSING: dropped", result.stdout)
 
-    def test_removal_trailer_passes(self) -> None:
-        silent = BaseHostCMake.replace(registration("dropped"), "if(FALSE)\n" + registration("dropped") + "endif()\n")
-        result = self.check(self.commit(silent, "retire it\n\nRemoves-Test: dropped"))
+    def test_declared_removal_passes(self) -> None:
+        result = self.check(self.commit(BaseHostCMake.replace(registration("dropped"), ""),
+                                        "cut over\n\nRemoves-Test: dropped"))
+        self.assertEqual(result.returncode, Passed, result.stdout)
+        self.assertIn("declared removal: dropped", result.stdout)
+
+    def test_declaration_in_an_earlier_commit_of_the_range_counts(self) -> None:
+        self.commit(BaseHostCMake, "announce\n\nRemoves-Test: dropped, dropped_sibling")
+        edited = BaseHostCMake.replace(registration("dropped"), "").replace(registration("dropped_sibling"), "")
+        result = self.check(self.commit(edited, "drop both"))
         self.assertEqual(result.returncode, Passed, result.stdout)
 
-    def test_deleted_line_naming_a_longer_test_does_not_explain(self) -> None:
-        # Deleting dropped_sibling's line must not excuse a silent loss of "dropped".
-        edited = BaseHostCMake.replace(registration("dropped_sibling"), "")
-        edited = edited.replace(registration("dropped"), "if(FALSE)\n" + registration("dropped") + "endif()\n")
-        result = self.check(self.commit(edited, "two changes"))
+    def test_declaring_another_name_does_not_excuse(self) -> None:
+        # A trailer for dropped_sibling must not excuse "dropped".
+        edited = BaseHostCMake.replace(registration("dropped"), "")
+        result = self.check(self.commit(edited, "drop\n\nRemoves-Test: dropped_sibling"))
         self.assertEqual(result.returncode, Failed, result.stdout)
         self.assertIn("MISSING: dropped\n", result.stdout)
-        self.assertIn("removed explicitly: dropped_sibling", result.stdout)
 
     def test_added_test_passes_and_lists_are_cached_per_tree(self) -> None:
         sha = self.commit(BaseHostCMake + registration("new_one"), "add a test")
