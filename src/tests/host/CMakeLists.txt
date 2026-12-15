@@ -2154,3 +2154,29 @@ if(DEFINED ENV{BROOK_CARGO})
         "${BROOK_ROOT}/src/tests/test_rust_objects_audit/test_rust_objects_audit.py")
     set_tests_properties(rust_objects_audit PROPERTIES LABELS rust TIMEOUT 300)
 endif()
+
+# Known-bad controls for the policy, unsafe-registry and coverage checkers. Each edits a scratch
+# copy the way a careless change would and expects the checker to fail, so a checker that can no
+# longer fail is caught here. The pinned tools are passed explicitly, and a missing tool fails the
+# suite (it never skips): cargo-llvm-cov for the coverage gate, the portdb tool for the registry.
+if(DEFINED ENV{BROOK_CARGO})
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_program(BROOK_CARGO_LLVM_COV_TOOL cargo-llvm-cov REQUIRED)
+    if(DEFINED ENV{PORTDB_TOOL})
+        set(BROOK_PORTDB_TOOL "$ENV{PORTDB_TOOL}")
+    else()
+        set(BROOK_PORTDB_TOOL "/data/Programming/Brook/notes/rust-port/portdb.py")
+    endif()
+    add_test(NAME rust_policy_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_rust_policy/test_policy.py")
+    add_test(NAME rust_registry_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_rust_policy/test_registry.py")
+    set_tests_properties(rust_registry_controls PROPERTIES
+        ENVIRONMENT "PORTDB_TOOL=${BROOK_PORTDB_TOOL}")
+    add_test(NAME rust_coverage_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_rust_coverage/test_check_rust_coverage.py")
+    set_tests_properties(rust_coverage_controls PROPERTIES
+        ENVIRONMENT "BROOK_CARGO_LLVM_COV=$ENV{BROOK_CARGO};PATH=$ENV{PATH}" TIMEOUT 300)
+    set_tests_properties(rust_policy_controls rust_registry_controls rust_coverage_controls
+        PROPERTIES LABELS rust)
+endif()
