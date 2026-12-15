@@ -56,9 +56,13 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
     `docs/os-concepts/<page>.md`, linked from the module doc comment.
   - A `#[cfg(test)]` test for every function (`scripts/check_rust_coverage.sh`).
 - Exports: `rust/kernel/src/exports/<Module>Exports.rs`, value exports named
-  `brook_rust_<top>_<module>_<verb>`: scalars or unit types in, a `repr(C)`
-  result with `succeeded: bool` out, a Rust test for each. Regenerate the
+  `brook_rust_<top>_<module>_<verb>`, a Rust test for each. Regenerate the
   header: `scripts/check_rust_interface_header.sh --update`.
+  - Result convention: a `repr(C)` struct returned by value with the status
+    field last: `succeeded: bool` for plain success or failure, or a
+    `repr(i32)` `outcome` enum when the caller acts on the reason. Never both.
+  - `bool` and enums cross only from Rust to C++. Values coming from C++ are
+    taken as `u8`/`i32` (or unit types) and validated in Rust.
 - Register each export, pointing `--line` at the `#[unsafe(no_mangle)]` line
   (not its SAFETY comment):
   `portdb unsafe add --file rust/kernel/src/exports/<Module>Exports.rs --line L --symbol <export> --task N --fingerprint auto --root . -j "why no caller contract"`.
@@ -73,11 +77,17 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
 - The original header keeps its types and comments, loses the bodies, and
   includes the facade. Its host test stays unchanged and moves to
   `add_host_test_rust`.
+- Find every other builder of the header and its host test:
+  `git grep -n '<header>\|test_<module>' -- scripts '*CMakeLists.txt' '*.cmake'`.
+  Each must now link Rust, or drop the step (#33 missed
+  `scripts/test_large_ext2_helpers.sh`, which compiled the test by hand).
 - Freeze the golden: delete the capture program, the corpus header and its
   `add_golden_test`; the parity test keeps only `Replay`, now calling the
   facade, with `add_parity_test(... GOLDEN <module> GOLDEN_ONLY)`
-  (docs/brook/RustGoldens.md, "After the cutover"). Check that it catches a
-  broken facade once, by hand.
+  (docs/brook/RustGoldens.md, "After the cutover"). Replay presets every
+  out-parameter to a sentinel and marks the record when a failed call
+  changed one. Prove it once by hand with a facade mutant that writes each
+  out-parameter before checking for failure.
 - `python3 scripts/check_loader_closure.py` must pass.
 - Code map, for each C++ symbol:
   `portdb sym map --id S... --rust brook_kernel::<path> --rust-file <file> --test <test> --desc "..." --aliases "..." --status replaced`

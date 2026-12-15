@@ -5,7 +5,8 @@
   rust_golden.py verify  <Module>   re-run it and compare byte for byte with the stored golden
   rust_golden.py digests            check every golden against src/tests/goldens/rust/GoldenDigests.sha256
 
-The capture program is src/tests/goldens/capture/<Module>.cpp. Its
+The capture program is src/tests/goldens/capture/<Module>.cpp. After a module's
+cutover the program is gone and the golden is frozen: verify says so, capture refuses. Its
 `// golden-source: <path>` comment lines name the C++ files under test; those
 are hashed into the golden header (provenance only, so refactors that keep the
 behaviour do not invalidate goldens) and any .cpp among them is compiled in.
@@ -165,6 +166,14 @@ def main():
     if not args.module:
         die("%s needs a module name" % args.action)
     golden_path = os.path.join(GOLDEN_DIR, args.module + ".bin")
+    capture_cpp = os.path.join(CAPTURE_DIR, args.module + ".cpp")
+    if not os.path.isfile(capture_cpp) and os.path.isfile(golden_path):
+        # The cutover deletes the C++ and its capture program; the golden is then frozen and only
+        # parity replay (<name>_golden) checks it.
+        if args.action == "capture":
+            die("%s is frozen at cutover (its C++ was deleted); it can no longer be recaptured" % args.module)
+        print("golden frozen at cutover: %s (checked by its parity replay, not by capture)" % args.module)
+        return 0
     if args.action == "capture":
         os.makedirs(GOLDEN_DIR, exist_ok=True)
         run_capture(args.module, golden_path)

@@ -27,8 +27,9 @@ While a module has both a C++ and a Rust implementation, a parity test runs both
 
 When the C++ bodies are deleted (a facade in `src/kernel/src/rust_facade/` forwards to Rust), the golden is frozen:
 
-- The capture program and its `add_golden_test` go: without the C++ the capture cannot be built, and the stored golden must never be recaptured. Its digest line stays in `GoldenDigests.sha256`.
-- The parity test keeps only `Replay`, which calls the original C++ API (now the facade), so the facade's out-parameter handling is checked too. Its `Suite` has no compare function, and `add_parity_test(... GOLDEN <module> GOLDEN_ONLY)` registers only `<name>_golden`.
+- The capture program and its `add_golden_test` go: without the C++ the capture cannot be built, and the stored golden must never be recaptured. Its digest line stays in `GoldenDigests.sha256`. `rust_golden.py verify <module>` then reports "frozen at cutover", and `capture` refuses.
+- The parity test keeps only `Replay`, which calls the original C++ API (now the facade). Its `Suite` has no compare function, and `add_parity_test(... GOLDEN <module> GOLDEN_ONLY)` registers only `<name>_golden`.
+- Replay presets every out-parameter to a sentinel. A golden that records zeros after a failure cannot show that a failed call wrote an out-parameter, so Replay checks the sentinels itself and appends a marker byte to the record when one changed; the record then differs from the golden. Only then does replay check the facade's out-parameter handling (shown in #33 with a facade that wrote `out` before checking `succeeded`: 335 of 8314 records differ).
 - Worked example: `src/tests/rust_parity/ext2_extended_time/main.cpp` (task #33).
 
 ### Self-test

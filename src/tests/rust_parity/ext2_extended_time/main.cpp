@@ -14,27 +14,38 @@ namespace {
 
 // Record layout of the golden (fields little-endian, as golden::Record writes them):
 //   decode: kind 0, base u32, extra u32, succeeded u8, seconds i64, nanoseconds u32
-//           (time fields zero after a failure)
+//           (time fields zero after a failure; the C++ left its out-parameter alone)
 //   encode: kind 1, seconds i64, nanoseconds u32, succeeded u8, base u32, extra u32
 //           (sentinel fields after a failure)
 constexpr uint8_t KindDecode = 0;
 constexpr uint8_t KindEncode = 1;
-// Pre-set encode outputs; a failed encode must leave them as they were.
+// Every out-parameter is pre-set to a sentinel; a failed call must leave it as it was.
 constexpr uint32_t BaseSentinel = 0xdeadbeefu;
 constexpr uint32_t ExtraSentinel = 0xcafef00du;
+constexpr int64_t SecondsSentinel = 0x5a5a5a5a5a5a5a5aLL;
+constexpr uint32_t NanosecondsSentinel = 0xa5a5a5a5u;
+
+// Appended to a replayed record when a failed call wrote an out-parameter. The golden never has
+// it, so the replay fails on that case and shows its bytes.
+constexpr uint8_t WrittenOnFailureMarker = 0xee;
 
 Record ReplayDecode(uint32_t base, uint32_t extra) {
-    brook::Ext2ExtendedTime time{};
+    brook::Ext2ExtendedTime time{SecondsSentinel, NanosecondsSentinel};
     const bool succeeded = brook::Ext2ExtendedTimeDecode(base, extra, time);
-    return Record()
-        .U8(KindDecode)
-        .U32(base)
-        .U32(extra)
-        .Bool(succeeded)
-        .I64(succeeded ? time.seconds : 0)
-        .U32(succeeded ? time.nanoseconds : 0);
+    Record record = Record()
+                        .U8(KindDecode)
+                        .U32(base)
+                        .U32(extra)
+                        .Bool(succeeded)
+                        .I64(succeeded ? time.seconds : 0)
+                        .U32(succeeded ? time.nanoseconds : 0);
+    const bool untouched = time.seconds == SecondsSentinel && time.nanoseconds == NanosecondsSentinel;
+    if (!succeeded && !untouched) record.U8(WrittenOnFailureMarker);
+    return record;
 }
 
+// The golden records the encode outputs after the call, sentinels included, so an output written
+// on failure already differs from it.
 Record ReplayEncode(int64_t seconds, uint32_t nanoseconds) {
     uint32_t base = BaseSentinel;
     uint32_t extra = ExtraSentinel;

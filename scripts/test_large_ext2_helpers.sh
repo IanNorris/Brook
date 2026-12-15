@@ -13,10 +13,9 @@ mke2fs -q -t ext2 -F -b 4096 -I 128 -N 8192 -m 0 \
 "$tmp/geometry"
 "$tmp/geometry" "$image"
 e2fsck -fn "$image" > "$tmp/fsck.log" 2>&1
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -iquote "$root/src/kernel/src" \
-    "$root/src/tests/test_ext2_extended_time/main.cpp" -o "$tmp/time"
-"$tmp/time"
+# test_ext2_extended_time is not built here any more: since task #33 its header forwards to Rust,
+# so it needs brook_rust.h and the Rust host library; ctest runs it (add_host_test_rust).
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -Wno-misleading-indentation -iquote "$root/src/kernel/src" \
     "$root/src/tests/test_large_data_session/main.cpp" -o "$tmp/session"
 "$tmp/session"
-echo 'Large ext2 geometry, header, session and extended time host checks passed'
+echo 'Large ext2 geometry, header and session host checks passed'
