@@ -729,13 +729,13 @@ same facade function.
 pub unsafe extern "C" fn brook_rust_storage_trim_visit_common_free_runs(
     disk: ForeignBytes, memory: ForeignBytes, blocks: u32, minimum_blocks: u32,
     emit_function: Option<TrimEmitFunction>, emit_context: *mut c_void) -> bool {
+    let frame = ExportFrame::new();
     // SAFETY: the conversions are sound because:
     // - disk and memory are readable for ceil(blocks / 8) bytes and frozen
     //   while allocation is excluded (facade contract, ssd_trim_plan.h);
     // - emit_function is the facade's trampoline and emit_context points at
     //   the facade's Emit object, alive for this whole call.
     // FACADE: src/kernel/src/rust_facade/SsdTrimPlan.h#TrimVisitCommonFreeRuns
-    let frame = ExportFrame::new();
     let converted = unsafe { (
         ForeignBoundary::readable_bytes(&disk),
         ForeignBoundary::readable_bytes(&memory),
