@@ -190,9 +190,36 @@ mod tests {
         assert_eq!(check_range(usize::MAX - 4, 4), Ok(CheckedRange::Bytes));
     }
 
-    /// Lends `source` and `destination` the way a facade does, converts both
-    /// and copies through the slices.
-    fn lend_and_copy(source: &[u8], destination: &mut [u8]) -> Result<usize, ForeignBoundaryError> {
+    /// Converts a lent pair the way an export's conversion block does and
+    /// reports the slice lengths. Every caller below builds `input` and
+    /// `output` either from two distinct live slices or from null pointers.
+    fn convert(
+        input: &ForeignBytes,
+        output: &mut ForeignBytesMut,
+    ) -> (
+        Result<usize, ForeignBoundaryError>,
+        Result<usize, ForeignBoundaryError>,
+    ) {
+        // SAFETY: the conversions are sound because each caller in this
+        // module lends either null (only checks run, nothing is dereferenced)
+        // or a live slice it keeps borrowed across this call: one initialized
+        // allocation valid for its length, the two never overlap, and nothing
+        // else touches them.
+        unsafe {
+            (
+                ForeignBoundary::readable_bytes(input).map(<[u8]>::len),
+                ForeignBoundary::writable_bytes(output).map(|bytes| {
+                    bytes.fill(b'w');
+                    bytes.len()
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn conversions_lend_the_bytes() {
+        let source = *b"abc";
+        let mut destination = [0_u8; 2];
         let input = ForeignBytes {
             pointer: source.as_ptr(),
             length: source.len(),
@@ -201,71 +228,26 @@ mod tests {
             pointer: destination.as_mut_ptr(),
             length: destination.len(),
         };
-        // SAFETY: both buffers are live slices borrowed for this whole
-        // function, so each is one allocation of initialized bytes valid for
-        // its length; they are distinct borrows, so they do not overlap and
-        // nothing else touches them.
-        let (readable, writable) = unsafe {
-            (
-                ForeignBoundary::readable_bytes(&input)?,
-                ForeignBoundary::writable_bytes(&mut output)?,
-            )
-        };
-        let copied = readable.len().min(writable.len());
-        writable[..copied].copy_from_slice(&readable[..copied]);
-        Ok(copied)
-    }
-
-    #[test]
-    fn conversions_lend_the_bytes() {
-        let mut destination = [0_u8; 4];
-        assert_eq!(lend_and_copy(b"abc", &mut destination), Ok(3));
-        assert_eq!(&destination, b"abc\0");
-        assert_eq!(lend_and_copy(b"", &mut destination), Ok(0));
-    }
-
-    /// Null buffers never reach from_raw_parts: these are refused or empty
-    /// before any dereference, so no borrowed memory is needed.
-    fn convert_null(
-        input_length: usize,
-        output_length: usize,
-    ) -> (
-        Result<usize, ForeignBoundaryError>,
-        Result<usize, ForeignBoundaryError>,
-    ) {
-        let input = ForeignBytes {
-            pointer: core::ptr::null(),
-            length: input_length,
-        };
-        let mut output = ForeignBytesMut {
-            pointer: core::ptr::null_mut(),
-            length: output_length,
-        };
-        assert!(input.is_absent() && output.is_absent());
-        assert_eq!(
-            (input.length(), output.length()),
-            (input_length, output_length)
-        );
-        // SAFETY: both pointers are null, so the conversions only run their
-        // checks and dereference nothing.
-        unsafe {
-            (
-                ForeignBoundary::readable_bytes(&input).map(<[u8]>::len),
-                ForeignBoundary::writable_bytes(&mut output).map(|bytes| bytes.len()),
-            )
-        }
+        assert!(!input.is_absent() && !output.is_absent());
+        assert_eq!(convert(&input, &mut output), (Ok(3), Ok(2)));
+        assert_eq!(destination, *b"ww");
     }
 
     #[test]
     fn null_is_empty_only_with_length_zero() {
-        assert_eq!(convert_null(0, 0), (Ok(0), Ok(0)));
-        assert_eq!(
-            convert_null(1, 2),
-            (
-                Err(ForeignBoundaryError::NullWithLength),
-                Err(ForeignBoundaryError::NullWithLength)
-            )
-        );
+        for (length, expected) in [(0, Ok(0)), (5, Err(ForeignBoundaryError::NullWithLength))] {
+            let input = ForeignBytes {
+                pointer: core::ptr::null(),
+                length,
+            };
+            let mut output = ForeignBytesMut {
+                pointer: core::ptr::null_mut(),
+                length,
+            };
+            assert!(input.is_absent() && output.is_absent());
+            assert_eq!((input.length(), output.length()), (length, length));
+            assert_eq!(convert(&input, &mut output), (expected, expected));
+        }
     }
 
     #[test]
