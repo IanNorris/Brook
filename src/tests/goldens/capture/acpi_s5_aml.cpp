@@ -159,5 +159,17 @@ int main(int argc, char** argv)
         mutated[position] ^= uint8_t(1u << random.NextBelow(8));
         observe(mutated.data(), static_cast<uint32_t>(mutated.size()));
     }
+
+    // Follow-up to #74: references used, with a Method, an External and an Alias that do NOT name a
+    // referenced region operand. RegionReferences::MayInvoke is false for them in the checking pass,
+    // so _S5 is still Found and usedRegionReferences is set. Appended last so earlier records keep
+    // their positions.
+    const Bytes unrelatedMethod = WithPackage({0x14}, Append(name('M', 'T', 'H', '1'), {0}));
+    const Bytes unrelatedExternal = Append({0x15}, Append(name('E', 'X', 'T', '1'), {0, 0}));
+    const Bytes unrelatedAlias = Append({0x06}, Append(name('S', 'R', 'C', '1'), name('A', 'L', 'S', '1')));
+    const Bytes unrelatedTable = Append(Append(Append(Append(region1, bothFields), unrelatedMethod),
+                                               Append(unrelatedExternal, unrelatedAlias)), s5);
+    observe(unrelatedTable.data(), static_cast<uint32_t>(unrelatedTable.size()));
+    for (uint32_t length = 0; length <= unrelatedTable.size(); ++length) observe(unrelatedTable.data(), length);
     writer.WriteTo(argv[2]);
 }
