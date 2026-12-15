@@ -14,7 +14,19 @@ Rules:
 - No floating point crosses the boundary.
 
 ## Where in the code
-The `units` module of crate `brook_shared` (`rust/shared`, no `unsafe`), so the kernel and the loader share one definition. It is created by the strong-unit-types task; until it lands this page describes the rule, not yet the code.
+`rust/shared/src/units/` in crate `brook_shared` (no `unsafe`), so the kernel and the loader share one definition. One TitleCase file per type, plus `AddressArithmetic.rs` for the alignment arithmetic every address type shares.
+
+| Type | Raw | Notes |
+|---|---|---|
+| `VirtualAddress`, `PhysicalAddress`, `VideoMemoryPhysicalAddress` | `u64` | offset by `ByteCount`; `distance_from`; `align_down`, `align_up`, `is_aligned` |
+| `ByteCount` | `u64` | `PageSize`, `SectorSize`; whole and rounded-up conversion to `PageCount` and `SectorCount` |
+| `PageCount`, `SectorCount` | `u64` | `to_byte_count` |
+| `LogicalBlockAddress` | `u64` | offset by `SectorCount` |
+| `Ext2BlockNumber` | `u32` | the on-disk field is 32 bits, so the type is too |
+| `Nanoseconds`, `Microseconds`, `Milliseconds` | `u64` | explicit scaling; coarser conversions drop the remainder |
+| `TscTicks` | `u64` | no conversion to time: that needs the measured TSC frequency |
+
+Every type has `new`, `get` and checked arithmetic that returns `None` on overflow or underflow. An alignment that is not a power of two is a `None`/`false`, never a silent wrong answer. In the generated header each type is `typedef uint64_t BrookRust<Type>` (`uint32_t` for `Ext2BlockNumber`); `test_rust_units_header` checks the widths from C++17.
 
 ## Links
 [rust-port.md](rust-port.md), [unsafe-policy.md](unsafe-policy.md) (boundary types), [categories.md](categories.md).
