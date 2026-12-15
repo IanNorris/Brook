@@ -20,8 +20,10 @@ if(NOT DEFINED BROOK_ROOT)
 endif()
 set(BROOK_RUST_WORKSPACE "${BROOK_ROOT}/rust")
 
-if(NOT BROOK_CARGO AND DEFINED ENV{BROOK_CARGO})
-    set(BROOK_CARGO "$ENV{BROOK_CARGO}")
+# The dev shell's BROOK_CARGO wins over a cached value, so re-entering a newer
+# shell picks up its toolchain without a fresh build directory.
+if(DEFINED ENV{BROOK_CARGO} AND NOT "$ENV{BROOK_CARGO}" STREQUAL "")
+    set(BROOK_CARGO "$ENV{BROOK_CARGO}" CACHE FILEPATH "Pinned cargo used for the Rust static libraries" FORCE)
 endif()
 if(NOT BROOK_CARGO)
     find_program(BROOK_CARGO cargo)
@@ -31,9 +33,14 @@ if(NOT BROOK_CARGO OR NOT EXISTS "${BROOK_CARGO}")
 endif()
 set(BROOK_CARGO "${BROOK_CARGO}" CACHE FILEPATH "Pinned cargo used for the Rust static libraries")
 
-# rustc sits next to the pinned cargo; asking cargo would honour rustup overrides.
+# rustc sits next to the pinned cargo; asking cargo would honour rustup
+# overrides. Looked up (not cached) and version-checked on every configure, so
+# it always belongs to the current BROOK_CARGO. The cargo driver passes it as
+# RUSTC, so the checked compiler is the one that runs.
 get_filename_component(_brook_cargo_directory "${BROOK_CARGO}" DIRECTORY)
-find_program(BROOK_RUSTC rustc HINTS "${_brook_cargo_directory}" NO_DEFAULT_PATH)
+unset(BROOK_RUSTC)
+unset(BROOK_RUSTC CACHE)
+find_program(BROOK_RUSTC rustc HINTS "${_brook_cargo_directory}" NO_DEFAULT_PATH NO_CACHE)
 if(NOT BROOK_RUSTC)
     message(FATAL_ERROR "Rust: no rustc next to ${BROOK_CARGO}")
 endif()
@@ -47,6 +54,8 @@ if(NOT _brook_rustc_result EQUAL 0 OR NOT _brook_rustc_version MATCHES "^rustc $
         "Build inside nix-shell.")
 endif()
 message(STATUS "Rust: ${_brook_rustc_version} (${BROOK_CARGO})")
+
+set(BROOK_RUST_CARGO_DRIVER "${CMAKE_CURRENT_LIST_DIR}/BrookRustCargo.cmake")
 
 # Shared by every Rust library of this build tree so crates compile once.
 set(BROOK_RUST_TARGET_DIRECTORY "${CMAKE_BINARY_DIR}/rust")
@@ -71,21 +80,27 @@ function(brook_rust_staticlib target)
     set(archive "${output_directory}/lib${ARG_CRATE}.a")
     # Cargo writes this next to the archive; it lists every source rustc read.
     set(dep_info "${output_directory}/lib${ARG_CRATE}.d")
+    # "|" joins the entries so the list survives as one -D argument.
+    list(JOIN ARG_ENVIRONMENT "|" chosen_environment)
 
     add_custom_command(
         OUTPUT "${archive}"
-        COMMAND ${CMAKE_COMMAND} -E env
-                "CARGO_TARGET_DIR=${BROOK_RUST_TARGET_DIRECTORY}"
-                ${ARG_ENVIRONMENT}
-                "${BROOK_CARGO}" build --offline --locked
-                    --package "${ARG_CRATE}"
-                    --target "${ARG_TRIPLE}"
-                    --profile "${ARG_PROFILE}"
-        # Cargo leaves a fresh archive untouched; touch it so the build tool
-        # does not rerun the step for an input that did not change the output.
-        COMMAND ${CMAKE_COMMAND} -E touch "${archive}"
+        # The driver scrubs inherited RUSTC*, RUSTFLAGS, CARGO_BUILD_*,
+        # CARGO_TARGET_*, CARGO_PROFILE_* and friends at build time, then runs
+        # the pinned cargo with RUSTC set to the checked rustc.
+        COMMAND ${CMAKE_COMMAND}
+                "-DCARGO=${BROOK_CARGO}"
+                "-DRUSTC=${BROOK_RUSTC}"
+                "-DWORKSPACE=${BROOK_RUST_WORKSPACE}"
+                "-DTARGET_DIRECTORY=${BROOK_RUST_TARGET_DIRECTORY}"
+                "-DCRATE=${ARG_CRATE}"
+                "-DTRIPLE=${ARG_TRIPLE}"
+                "-DPROFILE=${ARG_PROFILE}"
+                "-DENVIRONMENT=${chosen_environment}"
+                "-DARCHIVE=${archive}"
+                -P "${BROOK_RUST_CARGO_DRIVER}"
         DEPFILE "${dep_info}"
-        DEPENDS ${BROOK_RUST_MANIFESTS}
+        DEPENDS ${BROOK_RUST_MANIFESTS} "${BROOK_RUST_CARGO_DRIVER}"
         WORKING_DIRECTORY "${BROOK_RUST_WORKSPACE}"
         COMMENT "Rust: cargo build ${ARG_CRATE} (${ARG_TRIPLE}, ${ARG_PROFILE})"
         USES_TERMINAL
