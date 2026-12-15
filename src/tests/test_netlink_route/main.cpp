@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <type_traits>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/if_link.h>
@@ -13,7 +14,68 @@
 #include "../../kernel/src/netlink_route.h"
 using brook::InterfaceView;
 struct Buffer {uint64_t before=0xabcdeffedcba1234;alignas(8) uint8_t bytes[8192]{};uint64_t after=0xabcdeffedcba1234;};
+using brook::RouteReply;
+static_assert(std::is_same_v<decltype(&RouteReply::build),
+              int (RouteReply::*)(const void*, uint32_t, uint32_t, const InterfaceView*, uint32_t, bool)>);
+static_assert(std::is_same_v<decltype(&RouteReply::link),
+              void (RouteReply::*)(uint16_t, uint16_t, uint32_t, uint32_t, const InterfaceView&, uint32_t)>);
+static_assert(std::is_same_v<decltype(&RouteReply::address),
+              void (RouteReply::*)(uint16_t, uint16_t, uint32_t, uint32_t, const InterfaceView&)>);
+static_assert(std::is_same_v<decltype(&RouteReply::routes),
+              void (RouteReply::*)(uint16_t, uint16_t, uint32_t, uint32_t, const InterfaceView&, bool, bool)>);
+
+static void CheckReplyErrorsAndPadding()
+{
+    const InterfaceView view{2, IFF_UP, 1500, 0x0f02000a, 0x00ffffff, 1, {1,2,3,4,5,6}, "eth0"};
+    Buffer output;
+    std::memset(output.bytes, 0xa5, sizeof(output.bytes));
+
+    // A malformed trailing fragment invalidates the request after the first
+    // reply is built. ENOBUFS takes precedence if that reply could not fit.
+    const nlmsghdr get{NLMSG_LENGTH(sizeof(rtgenmsg)), RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 5, 0};
+    uint8_t fragmented[sizeof(nlmsghdr) + 2]{};
+    std::memcpy(fragmented, &get, sizeof(get));
+    RouteReply trailing(output.bytes, sizeof(output.bytes));
+    assert(trailing.build(fragmented, sizeof(fragmented), 24, &view, 1) == -EINVAL);
+    assert(trailing.ok() && trailing.size() > sizeof(nlmsghdr));
+    RouteReply tooShort(output.bytes, sizeof(nlmsghdr));
+    assert(tooShort.build(fragmented, sizeof(fragmented), 24, &view, 1) == -ENOBUFS);
+    assert(!tooShort.ok() && !tooShort.size() && !tooShort.datagramCount());
+
+    // The pre-sized NLMSG_ERROR header is visible in the internal buffer
+    // even when only the header fits. No bytes are published in that case.
+    const nlmsghdr unsupported{sizeof(nlmsghdr), RTM_NEWROUTE, NLM_F_REQUEST, 6, 0};
+    RouteReply shortError(output.bytes, sizeof(nlmsghdr));
+    assert(shortError.build(&unsupported, sizeof(unsupported), 24, &view, 1) == -ENOBUFS);
+    const auto* header = reinterpret_cast<const nlmsghdr*>(output.bytes);
+    assert(!shortError.size() && header->nlmsg_len == NLMSG_LENGTH(sizeof(nlmsgerr)) &&
+           header->nlmsg_type == NLMSG_ERROR && header->nlmsg_flags == NLM_F_CAPPED);
+
+    const struct { nlmsghdr header; ifinfomsg link; } setup{
+        {NLMSG_LENGTH(sizeof(ifinfomsg)), RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, 7, 0},
+        {AF_UNSPEC, 0, 0, 1, IFF_UP, IFF_UP},
+    };
+    for (bool permitted : {false, true}) {
+        RouteReply ack(output.bytes, sizeof(output.bytes));
+        assert(ack.build(&setup, sizeof(setup), 24, &view, 1, permitted) == 0);
+        const auto* error = static_cast<const nlmsgerr*>(NLMSG_DATA(header));
+        assert(ack.size() == NLMSG_LENGTH(sizeof(nlmsgerr)) && header->nlmsg_type == NLMSG_ERROR);
+        assert(error->error == (permitted ? 0 : -EOPNOTSUPP) && error->msg.nlmsg_seq == 7);
+    }
+
+    std::memset(output.bytes, 0xa5, sizeof(output.bytes));
+    RouteReply notification(output.bytes, sizeof(output.bytes));
+    notification.link(RTM_NEWLINK, 0, 0, 0, view);
+    const auto* link = static_cast<const ifinfomsg*>(NLMSG_DATA(header));
+    const auto* name = IFLA_RTA(link);
+    assert(name->rta_type == IFLA_IFNAME && name->rta_len == RTA_LENGTH(5));
+    const auto* serialized = reinterpret_cast<const uint8_t*>(name);
+    for (unsigned i = name->rta_len; i < RTA_ALIGN(name->rta_len); ++i)
+        assert(serialized[i] == 0);
+}
+
 int main(){
+ CheckReplyErrorsAndPadding();
  InterfaceView views[2]={{1,0x49,65536,0x0100007f,0xff,772,{},"lo"},{2,3,1500,0x0f02000a,0x00ffffff,1,{1,2,3,4,5,6},"eth0"}};
  struct Request {nlmsghdr h;rtgenmsg g;} req{{NLMSG_LENGTH(sizeof(rtgenmsg)),RTM_GETLINK,NLM_F_REQUEST|NLM_F_DUMP,900,0},{AF_UNSPEC}};
  Buffer buffer;
@@ -33,7 +95,8 @@ int main(){
  }assert(remaining==0 && links==2 && done==1);
  req.h.nlmsg_type=RTM_GETADDR;length=run();remaining=length;unsigned addresses=0;
  for(auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);NLMSG_OK(h,remaining);h=NLMSG_NEXT(h,remaining)){
-  if(h->nlmsg_type==NLMSG_DONE)continue;assert(h->nlmsg_type==RTM_NEWADDR);
+  if (h->nlmsg_type == NLMSG_DONE) continue;
+  assert(h->nlmsg_type == RTM_NEWADDR);
   auto* a=static_cast<ifaddrmsg*>(NLMSG_DATA(h));assert(a->ifa_index==++addresses && a->ifa_family==AF_INET);
   assert(a->ifa_prefixlen==(addresses==1?8:24));assert(a->ifa_scope==(addresses==1?254:0));
  }assert(addresses==2 && !remaining);

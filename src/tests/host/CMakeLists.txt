@@ -71,6 +71,7 @@ endfunction()
 
 add_golden_test(NAME golden_brkvol_ext2_format MODULE brkvol_ext2_format)
 add_golden_test(NAME golden_ext2_extended_time MODULE ext2_extended_time)
+add_golden_test(NAME golden_netlink_route MODULE netlink_route)
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     set(GLASS_STRESS_SOURCES "${BROOK_ROOT}/tools/brook-glass-stress-pkg")
