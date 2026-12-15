@@ -476,3 +476,27 @@ netlink, virtio, lz4, epoll, futex, memfd) are allowed. The m0-policy check
 
 A file mixing areas (`syscall_brook_system.cpp`, `syscall_common.cpp`) is
 split by area when it is ported, never placed whole in one category.
+
+## Locking, IRQs and allocation
+
+Full design: [docs/brook/locking.md](../docs/brook/locking.md).
+
+- C++ locks stay the implementation until M8. `SpinLock<T>`,
+  `IrqSpinLock<T>`, `KernelMutex<T>` and `KernelReadWriteLock<T>`
+  (`runtime/Locks.rs`) wrap the C++ lock words (all-zero = unlocked, so
+  `const fn new`) through `brook_runtime_*` shims; LockWatch and
+  `g_lockDiag` see every acquisition. Use `irq_spin_lock!(lock)` to record
+  the real file and line.
+- Execution-context tokens (`runtime/ExecutionContext.rs`): sleeping needs
+  `&ProcessContext`; a spinlock taken in process context borrows it `&mut`
+  for the guard's life, so sleeping under a spinlock does not compile.
+  `IrqsOff` comes from an `IrqSpinLock` guard or an ISR-context export.
+- Locks stay with their C++ data until the whole module is cut over; facade
+  exports run under the caller's lock (stated in a `// LOCK CONTEXT:` line,
+  part of the fingerprint) and never take it.
+- Allocation is fallible-only (`runtime/Allocation.rs`: `try_box`,
+  `try_push`, ...); infallible constructors are denied in kernel category
+  code. Allocating with IF=0 or under an IRQ lock panics in `kernel-dev`.
+- Per-CPU data: `PerCpu<T>`, own slot under `IrqsOff`; remote slots only for
+  atomic-only types. C++ objects are `ForeignHandle<Tag>` or counted
+  references, never state.
