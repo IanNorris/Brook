@@ -997,6 +997,18 @@ target_compile_options(test_krwlock_cleanup PRIVATE
     "-iquote${BROOK_ROOT}/src/tests/test_krwlock_cleanup/shim"
     "-iquote${BROOK_ROOT}/src/kernel/src"
 )
+# Lost-wakeup regression (task #90): the real scheduler block/unblock bodies and
+# the real KMutex/KRwLock code, driven single-threaded through every order of an
+# outer wake and a lock grant around a contended wait.
+add_host_test(test_lock_wake_latch
+    "${BROOK_ROOT}/src/kernel/src/sync/kmutex.cpp"
+    "${BROOK_ROOT}/src/kernel/src/sync/krwlock.cpp"
+)
+target_compile_options(test_lock_wake_latch PRIVATE
+    -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/tests/test_lock_wake_latch/shim"
+    "-iquote${BROOK_ROOT}/src/kernel/src"
+)
 add_host_test(test_futex_pool)
 add_host_test(test_pi_wait_graph)
 target_compile_options(test_pi_wait_graph PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
