@@ -27,6 +27,23 @@
 #define BrookRustAbiProofRecordAlignment 8
 
 /*
+ Every kmalloc block is aligned to this many bytes (heap.h).
+ */
+#define BrookRustKernelHeapAlignment 64
+
+/*
+ Bytes formatted on the stack before they are written out; longer messages
+ are written in several pieces, never truncated.
+ */
+#define BrookRustKernelLogLineBytes 256
+
+/*
+ Bytes of panic message kept (docs/brook/unsafe-policy.md section 11: at
+ most 1 KiB, so the handler's frame stays small on a 32 KiB kernel stack).
+ */
+#define BrookRustPanicMessageBytes 512
+
+/*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
  */
 typedef struct {
