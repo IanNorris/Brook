@@ -1,0 +1,7 @@
+# Fixture workspace for scripts/check_rust_coverage.py; mirrors the rust/ layout.
+[workspace]
+resolver = "3"
+members = ["shared", "kernel"]
+
+[workspace.package]
+edition = "2024"

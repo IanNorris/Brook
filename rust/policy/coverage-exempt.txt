@@ -1,0 +1,8 @@
+# Reviewed exemptions from the function-coverage gate (scripts/check_rust_coverage.sh).
+# Format: PATH[::function] | reason
+#   PATH is repository-relative: a file, or a directory ending in "/".
+#   ::function narrows the entry to one function by its source name.
+# Every entry needs a reason and a reviewer; never add one ad hoc to get a merge through.
+# Code under cfg(target_os = "none") is not compiled on the host and needs no entry.
+
+rust/kernel/src/exports/ | C ABI exports are covered by the ctest FFI tests that call them from C++
