@@ -1,2 +1,5 @@
-//! Placeholder: filled in by the first task that needs the exports module.
+//! One file per ported module; each export is an explicit item (no macro, see docs/brook/unsafe-policy.md section 5).
 #![deny(unsafe_code)]
+
+#[allow(non_snake_case)]
+pub mod RuntimeExports;

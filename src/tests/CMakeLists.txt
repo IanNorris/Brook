@@ -9,6 +9,7 @@ set(SHARED_INCLUDE_DIRS
     "${BROOK_ROOT}/src/shared"
     "${BROOK_ROOT}/src/shared/inc_km"
     "${BROOK_ROOT}/src/tests/common"
+    "${BROOK_ROOT}/src/rust_interface/generated"
 )
 
 # Helper function to add a test binary.

@@ -167,6 +167,7 @@ include("${BROOK_ROOT}/cmake/EevdfExperiment.cmake")
 set(SHARED_INCLUDE_DIRS
     "${BROOK_ROOT}/src/shared"
     "${BROOK_ROOT}/src/shared/inc_km"
+    "${BROOK_ROOT}/src/rust_interface/generated"
 )
 
 # ---------------------------------------------------------------------------

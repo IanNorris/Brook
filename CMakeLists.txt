@@ -20,6 +20,15 @@ if(NOT BROOK_BUILD_TYPE)
     set(BROOK_BUILD_TYPE "Debug")
 endif()
 
+# The checked-in C header for the Rust kernel crate must match its exports (task #22). Skipped
+# outside nix-shell, where cbindgen is absent.
+find_program(BROOK_CBINDGEN cbindgen)
+if(BROOK_CBINDGEN)
+    add_custom_target(rust_interface_header_check ALL
+        COMMAND "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
+        COMMENT "Checking src/rust_interface/generated/brook_rust.h")
+endif()
+
 # Bootloader - UEFI PE/COFF target
 ExternalProject_Add(bootloader
     SOURCE_DIR  ${BROOK_ROOT}/src/bootloader

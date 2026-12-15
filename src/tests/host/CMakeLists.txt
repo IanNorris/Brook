@@ -1961,6 +1961,44 @@ set_tests_properties(test_ntfs_images PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77
 add_test(NAME test_ntfs_no_write_paths
     COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/check_no_write_paths.py")
 
+# Rust kernel crate, built for the host with the host-ffi profile (panic=abort), so tests can link
+# the real Rust exports. Skipped when cargo is absent (outside nix-shell).
+find_program(BROOK_CARGO cargo)
+find_program(BROOK_CBINDGEN cbindgen)
+if(BROOK_CARGO AND BROOK_CBINDGEN)
+    set(BROOK_RUST_HOST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-host")
+    set(BROOK_RUST_HOST_LIBRARY "${BROOK_RUST_HOST_TARGET_DIR}/host-ffi/libbrook_kernel.a")
+    # Always runs; cargo's own fingerprinting makes an unchanged crate a no-op.
+    add_custom_target(brook_rust_host_build
+        COMMAND "${CMAKE_COMMAND}" -E env CARGO_NET_OFFLINE=true
+            "${BROOK_CARGO}" build --offline --locked -p brook_kernel --profile host-ffi
+            --manifest-path "${BROOK_ROOT}/rust/Cargo.toml" --target-dir "${BROOK_RUST_HOST_TARGET_DIR}"
+        BYPRODUCTS "${BROOK_RUST_HOST_LIBRARY}"
+        COMMENT "Building the Rust kernel crate for host tests")
+    add_library(brook_rust_host STATIC IMPORTED)
+    set_target_properties(brook_rust_host PROPERTIES IMPORTED_LOCATION "${BROOK_RUST_HOST_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${BROOK_ROOT}/src/rust_interface/generated"
+        INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS};m")
+    add_dependencies(brook_rust_host brook_rust_host_build)
+
+    # Fails the build when the checked-in header is stale (changed export, not regenerated).
+    add_custom_target(rust_interface_header_check ALL
+        COMMAND "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
+        COMMENT "Checking src/rust_interface/generated/brook_rust.h")
+
+    # C++17 calls a real Rust export through the generated header; the same header also compiles as C11.
+    add_executable(test_rust_abi_roundtrip
+        "${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/main.cpp"
+        "${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c")
+    set_source_files_properties("${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c"
+        PROPERTIES COMPILE_OPTIONS "-std=c11;-Wall;-Wextra;-Werror")
+    target_compile_options(test_rust_abi_roundtrip PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror;-std=c++17>)
+    target_link_libraries(test_rust_abi_roundtrip PRIVATE brook_rust_host)
+    add_dependencies(test_rust_abi_roundtrip rust_interface_header_check)
+    add_test(NAME test_rust_abi_roundtrip COMMAND test_rust_abi_roundtrip)
+    set_tests_properties(test_rust_abi_roundtrip PROPERTIES LABELS rust)
+endif()
+
 # Add the Rust policy to the host suite when the Rust host library is available.
 # Live registry checks belong to the uncached gate only.
 if(TARGET brook_rust_host)
