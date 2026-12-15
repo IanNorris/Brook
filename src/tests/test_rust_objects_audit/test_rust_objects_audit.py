@@ -232,7 +232,7 @@ class InstructionAndFrameRulesTest(unittest.TestCase):
         # cmp rsp, r11; jne loop; sub rsp, 8
         code = (b"\x55\x49\x89\xe3\x49\x81\xeb\x00\x00\x10\x00"
                 b"\x48\x81\xec\x00\x10\x00\x00\x48\xc7\x04\x24\x00\x00\x00\x00"
-                b"\x4c\x39\xdc\x75\xea\x48\x83\xec\x08\xc3")
+                b"\x4c\x39\xdc\x75\xec\x48\x83\xec\x08\xc3")
         self.assertEqual(self.frame(code, False), 8 + 0x100000 + 8)
 
     def test_eax_before_an_ordinary_call_is_not_a_frame(self) -> None:
@@ -244,6 +244,39 @@ class InstructionAndFrameRulesTest(unittest.TestCase):
         # mov eax, 8192; call __rust_probestack; sub rsp, rax; ret
         code = b"\xb8\x00\x20\x00\x00\xe8\x00\x00\x00\x00\x48\x29\xc4\xc3"
         self.assertEqual(self.frame(code, True), 8192)
+
+    def test_lea_allocation_counts(self) -> None:
+        # lea rsp, [rsp - 8192]; lea rsp, [rsp + 8192]; ret   (Astra N365)
+        code = bytes.fromhex("488da42400e0ffff488da42400200000c3")
+        self.assertEqual(self.frame(code, False), 8192)
+
+    def test_alignment_mask_counts_its_worst_case(self) -> None:
+        # push rbp; mov rbp, rsp; and rsp, -8192; mov rsp, rbp; pop rbp; ret   (Astra N365)
+        code = bytes.fromhex("554889e54881e400e0ffff4889ec5dc3")
+        self.assertEqual(self.frame(code, False), 8 + 8191)
+
+    def test_allocation_after_an_early_epilogue_counts(self) -> None:
+        # sub rsp, 0xff8; test eax, eax; jne taken; add rsp, 0xff8; ret;
+        # taken: sub rsp, 16; call; ud2   (Astra N365: the taken path is 4104)
+        code = bytes.fromhex("4881ecf80f000085c075084881c4f80f0000c34883ec10e8000000000f0b")
+        self.assertEqual(self.frame(code, False), 4104)
+
+    def test_unmodelled_stack_write_fails(self) -> None:
+        # mov rsp, rdi; ret
+        self.assertIsNone(self.frame(bytes.fromhex("4889fcc3"), False))
+
+    def test_jump_table_block_counts(self) -> None:
+        # sub rsp, 8; jmp rax; sub rsp, 16; ud2  (only the jump table reaches the second block)
+        self.assertEqual(self.frame(bytes.fromhex("4883ec08ffe04883ec100f0b"), False), 24)
+
+    def test_small_decimal_branch_target_is_followed(self) -> None:
+        # dec edi; jo 7; mov eax, edi; ret; 7: push rbp; mov rbp, rsp; sub rsp, 32; ud2
+        # (capstone prints the target as "7", not "0x7")
+        self.assertEqual(self.frame(bytes.fromhex("ffcf700389f8c3554889e54883ec200f0b"), False), 40)
+
+    def test_branch_into_an_instruction_fails(self) -> None:
+        # jne 1 (inside itself); ret
+        self.assertIsNone(self.frame(bytes.fromhex("75ffc3"), False))
 
     def test_unsized_stack_adjustment_fails(self) -> None:
         # sub rsp, rcx; ret

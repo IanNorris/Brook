@@ -82,6 +82,7 @@ IstHandlerEntries = ("ExceptionHandler2", "ExceptionHandler8")
 # private ___rustc crate: _RNvCs<hash>_7___rustc17rust_begin_unwind.
 PanicHandlerPattern = re.compile(r"^(rust_begin_unwind|_RNvCs[0-9A-Za-z_]+_7___rustc17rust_begin_unwind)$")
 ProbestackSymbol = "__rust_probestack"
+ProbestackFunctionPattern = re.compile(r"^(__rust_probestack|_RNvCs[0-9A-Za-z_]+_7___rustc17___rust_probestack)$")
 # docs/brook/unsafe-policy.md section 2: what Brook Rust may import from C++.
 KernelImportPattern = re.compile(r"^(brook_runtime_[a-z0-9_]+|kmalloc|kfree|krealloc)$")
 
@@ -237,54 +238,180 @@ def unscalar_instruction(disassembler: capstone.Cs, code: bytes, address: int) -
 ImmediatePattern = r"(0x[0-9a-f]+|\d+)"
 
 
-def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probestack_call) -> int | None:
-    """Deepest stack the function reserves below its return address.
+@dataclasses.dataclass(frozen=True)
+class StackState:
+    """Stack bookkeeping at one instruction on one control-flow path."""
+    depth: int                   # bytes below the return address
+    frame_base: int | None       # depth when rbp was set from rsp
+    probe_loop_base: int | None  # depth when r11 was set from rsp (probe loop setup)
+    in_probe_loop: bool          # inside rustc's page-probe loop: its sub rsp is already counted
+    pending_eax: int | None      # mov eax, N waiting for a call
+    probed: int | None           # size __rust_probestack just probed, waiting for sub rsp, rax
 
-    Walks the whole function in address order and keeps a running depth:
-    push/pop, sub/add rsp with an immediate, rustc's inline probe loop
-    (mov r11, rsp; sub r11, N; loop of sub rsp, 0x1000 until rsp == r11), and
-    the __rust_probestack call (mov eax, N; call __rust_probestack; sub rsp, rax).
-    is_probestack_call(instruction) says whether a call goes to __rust_probestack,
-    so mov eax, N before any other call counts nothing. Returns None for a stack
-    adjustment the walk cannot size (a dynamic allocation).
+
+# A function whose blocks reach one instruction with more distinct stack states
+# than this grows the stack in a loop; the audit cannot size it.
+MaximumStatesPerInstruction = 64
+BlockEndMnemonics = frozenset({"jmp", "ret", "ud2", "int3", "hlt"})
+StackPointerNames = ("rsp", "esp", "sp", "spl")
+
+
+def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probestack_call) -> int | None:
+    """Deepest stack the function reserves below its return address, or None.
+
+    Follows control flow (fallthrough, both sides of every conditional jump,
+    direct jumps inside the function) and keeps the deepest stack seen on any
+    path, so an epilogue on one branch cannot hide a later allocation on another.
+    Modelled stack writes: push/pop, sub/add rsp with an immediate, lea rsp from
+    rsp or rbp, and rsp with an alignment mask (counted as its worst case),
+    mov rsp, rbp, leave, rustc's inline probe loop (mov r11, rsp; sub r11, N;
+    sub rsp, 0x1000 loop) and mov eax, N; call __rust_probestack; sub rsp, rax,
+    counted only when is_probestack_call(instruction) is true. Any other write
+    to rsp, a stack-adjusting instruction no path reaches, a jump into the
+    middle of an instruction or a stack that grows in a loop returns None:
+    the audit fails closed. An indirect jump (jump table) is assumed to reach
+    every block nothing falls into, carrying its stack state there; paths that
+    then pop below the return address are infeasible and dropped.
     """
-    depth = deepest = 0
-    probe_loop_base: int | None = None  # r11 holds rsp at loop start
-    in_probe_loop = False
-    pending_eax = probed = None
+    instructions = {}
+    order = []
     for instruction in disassembler.disasm(code, address):
-        mnemonic = instruction.mnemonic
-        operands = instruction.op_str.replace(" ", "")
-        if mnemonic == "push":
-            depth += RegisterBytes
-        elif mnemonic == "pop":
-            depth -= RegisterBytes
-        elif mnemonic == "mov" and operands == "r11,rsp":
-            probe_loop_base = depth
-        elif mnemonic == "sub" and probe_loop_base is not None and (match := re.fullmatch(rf"r11,{ImmediatePattern}", operands)):
-            depth = probe_loop_base + int(match.group(1), 0)
-            probe_loop_base, in_probe_loop = None, True
-        elif mnemonic == "sub" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
-            if not in_probe_loop:
-                depth += int(match.group(1), 0)
-        elif mnemonic == "add" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
-            depth -= int(match.group(1), 0)
-        elif mnemonic == "sub" and operands.startswith("rsp,"):
-            if operands == "rsp,rax" and probed is not None:
-                depth += probed
-                probed = None
-            else:
-                return None
-        elif mnemonic == "mov" and (match := re.fullmatch(rf"(eax|rax),{ImmediatePattern}", operands)):
-            pending_eax = int(match.group(2), 0)
-        elif mnemonic == "call":
-            probed = pending_eax if pending_eax is not None and is_probestack_call(instruction) else None
-            pending_eax = None
-        elif in_probe_loop and mnemonic.startswith("j") and (match := re.fullmatch(r"0x([0-9a-f]+)", operands)):
-            if int(match.group(1), 16) < instruction.address:
-                in_probe_loop = False  # back edge: the loop is done
-        deepest = max(deepest, depth)
+        if instruction.id == 0:
+            return None
+        instructions[instruction.address] = instruction
+        order.append(instruction.address)
+    if not order:
+        return 0
+    end = address + len(code)
+    following = {current: order[i + 1] if i + 1 < len(order) else None for i, current in enumerate(order)}
+    # Instructions nothing falls into: the only places a jump table can send control
+    # that a direct edge might not.
+    block_leaders = [following[current] for current in order
+                     if following[current] is not None and instructions[current].mnemonic in BlockEndMnemonics]
+
+    deepest = 0
+    seen: dict[int, set[StackState]] = {}
+    reached: set[int] = set()
+    work = [(address, StackState(0, None, None, False, None, None))]
+    while work:
+        current, state = work.pop()
+        if current not in instructions:
+            return None  # jump into the middle of an instruction
+        states = seen.setdefault(current, set())
+        if state in states:
+            continue
+        states.add(state)
+        if len(states) > MaximumStatesPerInstruction:
+            return None
+        reached.add(current)
+        instruction = instructions[current]
+        next_state = stack_effect(instruction, state, is_probestack_call)
+        if next_state is None:
+            return None
+        if next_state.depth < 0 and instruction.mnemonic != "ret":
+            # Popping past the return address before ret happens on no real path; only
+            # the jump-table over-approximation creates such paths, so drop them.
+            continue
+        deepest = max(deepest, state.depth, next_state.depth)
+        for successor, successor_state in successors(instruction, next_state, following[current], address, end,
+                                                     block_leaders):
+            work.append((successor, successor_state))
+
+    for current in order:
+        if current not in reached and writes_stack_pointer(instructions[current]):
+            return None  # e.g. a block only a jump table reaches; cannot be sized
     return deepest
+
+
+def writes_stack_pointer(instruction) -> bool:
+    if instruction.mnemonic in ("push", "pop", "leave", "enter", "pushfq", "popfq"):
+        return True
+    destination = instruction.op_str.split(",", 1)[0].strip()
+    if destination in StackPointerNames:
+        return instruction.mnemonic not in ("cmp", "test")
+    if instruction.mnemonic == "xchg":
+        return any(operand.strip() in StackPointerNames for operand in instruction.op_str.split(","))
+    return False
+
+
+def stack_effect(instruction, state: StackState, is_probestack_call) -> StackState | None:
+    """State after instruction, or None for a stack write the audit does not model."""
+    mnemonic = instruction.mnemonic
+    operands = instruction.op_str.replace(" ", "")
+    replace = dataclasses.replace
+    if mnemonic == "push":
+        return replace(state, depth=state.depth + RegisterBytes)
+    if mnemonic == "pop":
+        return replace(state, depth=state.depth - RegisterBytes)
+    if mnemonic == "mov" and operands == "rbp,rsp":
+        return replace(state, frame_base=state.depth)
+    if mnemonic == "mov" and operands == "r11,rsp":
+        return replace(state, probe_loop_base=state.depth)
+    if mnemonic == "sub" and state.probe_loop_base is not None and (match := re.fullmatch(rf"r11,{ImmediatePattern}", operands)):
+        return replace(state, depth=state.probe_loop_base + int(match.group(1), 0), probe_loop_base=None,
+                       in_probe_loop=True)
+    if mnemonic == "cmp" and operands in ("rsp,r11", "r11,rsp"):
+        return state
+    if mnemonic == "call":
+        probed = state.pending_eax if state.pending_eax is not None and is_probestack_call(instruction) else None
+        return replace(state, pending_eax=None, probed=probed)
+    if (match := re.fullmatch(rf"(eax|rax),{ImmediatePattern}", operands)) and mnemonic == "mov":
+        return replace(state, pending_eax=int(match.group(2), 0))
+    if not writes_stack_pointer(instruction):
+        return state
+    if mnemonic == "sub" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
+        if state.in_probe_loop:
+            return state  # the loop's pages are already in depth (from sub r11, N)
+        return replace(state, depth=state.depth + int(match.group(1), 0))
+    if mnemonic == "add" and (match := re.fullmatch(rf"rsp,{ImmediatePattern}", operands)):
+        return replace(state, depth=state.depth - int(match.group(1), 0))
+    if mnemonic == "sub" and operands == "rsp,rax" and state.probed is not None:
+        return replace(state, depth=state.depth + state.probed, probed=None)
+    if mnemonic == "lea" and (match := re.fullmatch(r"rsp,\[(rsp|rbp)([+-])(0x[0-9a-f]+|\d+)\]", operands)):
+        offset = int(match.group(3), 0) * (1 if match.group(2) == "+" else -1)
+        base = state.depth if match.group(1) == "rsp" else state.frame_base
+        if base is None:
+            return None
+        return replace(state, depth=base - offset)
+    if mnemonic == "and" and (match := re.fullmatch(r"rsp,(0x[0-9a-f]+|-?\d+)", operands)):
+        mask = int(match.group(1), 0)
+        mask = mask - (1 << 64) if mask >= 1 << 63 else mask
+        if mask >= 0 or (-mask) & (-mask - 1):
+            return None  # not an alignment mask
+        return replace(state, depth=state.depth + (-mask) - 1)  # worst case, never negative
+    if mnemonic == "mov" and operands == "rsp,rbp" and state.frame_base is not None:
+        return replace(state, depth=state.frame_base)
+    if mnemonic == "leave" and state.frame_base is not None:
+        return replace(state, depth=state.frame_base - RegisterBytes)
+    return None
+
+
+def successors(instruction, state: StackState, fallthrough: int | None, start: int, end: int,
+               block_leaders: list[int]):
+    """Control-flow successors inside the function, with the probe-loop flag handled."""
+    mnemonic = instruction.mnemonic
+    if mnemonic in BlockEndMnemonics and mnemonic != "jmp":
+        return []
+    target = None
+    if match := CallTargetPattern.match(instruction.op_str):
+        target = int(match.group(1), 0)
+    if mnemonic == "jmp" and target is None:
+        # Indirect jump (a jump table): its targets are not decoded, so assume it may
+        # reach any block nothing falls into, with this stack state.
+        return [(leader, state) for leader in block_leaders]
+    if mnemonic == "jmp":
+        # A direct jump outside the function is a tail call.
+        return [(target, state)] if start <= target < end else []
+    if mnemonic.startswith("j"):
+        result = []
+        if target is not None and start <= target < end:
+            result.append((target, state))
+        if fallthrough is not None:
+            # Leaving the probe loop by its not-taken edge ends the loop.
+            exit_state = dataclasses.replace(state, in_probe_loop=False) if state.in_probe_loop else state
+            result.append((fallthrough, exit_state))
+        return result
+    return [(fallthrough, state)] if fallthrough is not None else []
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +462,7 @@ def audit_archive(audit: Audit, archive: Path, intrinsics: frozenset[str]) -> No
 
             def is_probestack_call(instruction, called=called) -> bool:
                 # The call's rel32 field (one byte after the E8 opcode) is relocated to the callee.
-                return called.get(instruction.address + 1) == ProbestackSymbol
+                return bool(ProbestackFunctionPattern.match(called.get(instruction.address + 1, "")))
 
             check_rust_function(audit, where, name, code, start, is_probestack_call, plain)
 
@@ -346,6 +473,10 @@ def check_rust_function(audit: Audit, where: str, name: str, code: bytes, start:
     instruction = unscalar_instruction(disassembler, code, start)
     if instruction:
         audit.fail(f"{where}: {name} uses a non-scalar or unclassified instruction '{instruction}'")
+    if ProbestackFunctionPattern.match(name):
+        # The probe routine itself walks rsp down page by page and restores it
+        # (sub rsp, r11 / add rsp, rax): it reserves nothing for itself.
+        return
     frame = frame_bytes(disassembler, code, start, is_probestack_call)
     if frame is None:
         audit.fail(f"{where}: {name} adjusts the stack by an amount the audit cannot size")
@@ -494,7 +625,7 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
                 functions.append(function)
                 if symbol["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK"):
                     global_functions[symbol.name] = function
-            if symbol.name == ProbestackSymbol and defined:
+            if ProbestackFunctionPattern.match(symbol.name) and defined:
                 probestack_addresses.add(symbol["st_value"])
             if symbol["st_info"]["bind"] in ("STB_GLOBAL", "STB_WEAK") and defined and rust_address(symbol["st_value"]):
                 check_rust_global(audit, "BROOK.elf", symbol.name, True, intrinsics)
@@ -523,7 +654,7 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
 
         def is_probestack_call(instruction) -> bool:
             match = CallTargetPattern.match(instruction.op_str)
-            return bool(match) and int(match.group(1), 16) in probestack_addresses
+            return bool(match) and int(match.group(1), 0) in probestack_addresses
 
         rust_functions = [function for function in function_index.functions if rust_address(function.start)]
         for function in rust_functions:
@@ -552,7 +683,8 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
                        f"{len(rust_functions)} functions")
 
 
-CallTargetPattern = re.compile(r"^0x([0-9a-f]+)$")
+# Capstone prints direct targets in hex, or in decimal when they are small.
+CallTargetPattern = re.compile(r"^(0x[0-9a-f]+|\d+)$")
 
 
 def reaches(disassembler, function_index: FunctionIndex, code_of, roots: list[Function],
@@ -578,7 +710,7 @@ def reaches(disassembler, function_index: FunctionIndex, code_of, roots: list[Fu
             match = CallTargetPattern.match(instruction.op_str)
             if not match:
                 continue
-            target = int(match.group(1), 16)
+            target = int(match.group(1), 0)
             if function.start <= target < function.start + function.size:
                 continue  # branch inside the function
             if rust_address(target):
