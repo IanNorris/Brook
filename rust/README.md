@@ -109,3 +109,77 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   unwinding.
 - Never allocate in an ISR, NMI or #DF context; use `try_reserve` on syscall
   and driver paths. `GlobalAlloc` alignment above 64 returns null.
+
+## Categories and naming
+
+The category taxonomy is the DB (`portdb category list`); task #9 seeded the
+children of the 23 top-level categories. Check it, and `portdb map search`,
+before naming anything. A new child is added with
+`portdb category add <Name> --parent <Top> --desc "..."`, which refuses
+near-duplicates (prefix, abbreviation, small edit distance); override only
+with `--force --reason`, which is logged. Category names are global: one
+`Tests` or `Design` serves every parent.
+
+**Layout**
+- Directories are the snake_case form of the categories, two levels:
+  `rust/kernel/src/<top_level>/<child>/`, e.g. `file_systems/ext2/`,
+  `storage/trim/`, `networking/address_resolution/`. A `mod.rs` per
+  directory lists one module per line, sorted.
+- Files and modules are TitleCase full words naming the concept, usually the
+  C++ concept name: `file_systems/ext2/Ext2ExtendedTime.rs`
+  (`brook_kernel::file_systems::ext2::Ext2ExtendedTime::decode_extended_time`).
+  `#[allow(non_snake_case)]` goes on each `mod` line.
+- Exports: `brook_rust_<top_level>_<module>_<verb>` in snake_case, e.g.
+  `brook_rust_storage_trim_visit_common_free_runs`; their file is
+  `exports/<Module>Exports.rs`. Facades: `src/<area>/rust_facade/<Module>.h`.
+- Task `area` fields are `Top/Child` (`Storage/Trim`).
+- Functions and variables are snake_case full words; types TitleCase;
+  constants TitleCase with a purpose name (CODE-RULES 8).
+
+**Full words.** No abbreviations from `rust/policy/abbreviations.txt` as a
+whole word or as a snake_case / TitleCase component (`vmem`, `ctx`,
+`buf_len`, `MsgQueue` all fail). Standard acronyms are words and are allowed,
+written as words in TitleCase (`Acpi`, `PciConfig`) and lower case in
+snake_case: ACPI, AHCI, AML, APIC, ARP, ATA, CPU, DMA, DRM, EFI, ELF, ESP,
+FAT, GPT, GPU, HDA, HID, I/O (`io`), IP, IPC, IRQ, LBA, MAC, MMIO, MSI, NTFS,
+NVMe, OSS, PCI, PCR, RAM, SMBIOS, SSD, TCP, TLB, TPM, TRIM, TSC, UDP, UEFI,
+USB, UUID, VFS, xHCI. Protocol and format names that are proper nouns (ext2,
+netlink, virtio, lz4, epoll, futex, memfd) are allowed. The m0-policy check
+(#19) enforces the denylist; the acronym list here is its allowlist.
+
+**Syscall grouping.** `Syscalls` holds only the ABI: entry and dispatch
+(`Syscalls/Dispatch`), errno (`Syscalls/ErrorNumbers`), Linux ABI helpers
+(`Syscalls/LinuxCompatibility`) and the Brook number space
+(`Syscalls/BrookExtensions`). Each handler lives in its area's category:
+
+| Group | `src/kernel/src/syscall_*.cpp` | Category |
+|---|---|---|
+| Files and paths | open, rw, fd, file_ops, ioctl | FileSystems/FileDescriptors |
+| | path | FileSystems/PathResolution |
+| | stat, dir, xattr | FileSystems/FileMetadata |
+| | mount | FileSystems/VirtualFileSystem |
+| Event waiting | epoll, poll, eventfd, timerfd | Synchronization/EventWaiting |
+| Memory | memory | Memory/VirtualMemory |
+| | memfd | Memory/AnonymousFiles |
+| Processes and signals | process, kcmp | Processes/ProcessLifecycle |
+| | exec | Processes/ProgramLoading |
+| | cred | Processes/Credentials |
+| | ptrace, strace | Processes/ProcessTracing |
+| | signal | Processes/Signals |
+| Scheduling | sched | Scheduling/ThreadPolicies |
+| | futex | Synchronization/Futexes |
+| Timing | time | Timing/WallClock |
+| | timing | Timing/Timers |
+| Sockets | socket | Networking/Sockets |
+| | unix_socket | Networking/UnixDomainSockets |
+| IPC | pipe, sysv_ipc | Processes/InterprocessCommunication |
+| System | sysinfo | Diagnostics/SystemInformation |
+| | maintenance_block | Storage/MaintenanceBlockDevices |
+| Brook-specific | brook_desktop, brook_wm | Display/WindowManagement |
+| | brook_gpu, drm | Graphics/DirectRenderingManager |
+| | dsp | Audio/OpenSoundSystem |
+| | brook_system | split by area at port time (profiler, crash entry, input, system messages, paging, audio, AHCI) |
+| Shared helpers | common | Syscalls/ErrorNumbers (errno), the rest to Utilities or the owning area |
+
+A file mixing areas (`syscall_brook_system.cpp`, `syscall_common.cpp`) is
+split by area when it is ported, never placed whole in one category.

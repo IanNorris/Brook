@@ -1,0 +1,69 @@
+# Abbreviations denied in Rust identifiers, file and module names (CODE-RULES 3).
+# One per line, lower case. Matched as a whole identifier or as one
+# snake_case / TitleCase component, case-insensitively. Standard acronyms
+# (rust/README.md "Categories and naming") are allowed and are not listed.
+# Owner: task #9 (m0-design-taxonomy). Enforced by scripts/check_rust_policy.py (#19).
+# Format: <abbreviation>  <full word to use instead>
+addr      address
+alloc     allocation (the `alloc` crate itself is exempt)
+arg       argument
+args      arguments
+attr      attribute
+buf       buffer
+calc      calculate
+cb        callback
+cfg       configuration (the `#[cfg]` attribute is exempt)
+cmd       command
+cnt       count
+ctl       control
+ctrl      control
+ctx       context
+cur       current
+desc      description / descriptor
+dest      destination
+dev       device
+dir       directory
+drv       driver
+dst       destination
+err       error
+fn        function (the keyword is exempt)
+freq      frequency
+hdr       header
+idx       index
+init      initialize
+len       length
+lim       limit
+mem       memory
+mgr       manager
+msg       message
+num       number
+obj       object
+pkt       packet
+pos       position
+prev      previous
+proc      process / procedure
+ptr       pointer
+recv      receive
+ref       reference
+req       request
+res       result / resource
+resp      response
+ret       return
+sched     scheduling / scheduler
+sec       second / sector
+seq       sequence
+src       source (Cargo's src/ directory is exempt)
+stat      status / statistic (the stat syscall name is exempt in handler names)
+str       string (the `str` type is exempt)
+sync      synchronization (core::sync is exempt)
+sys       system
+temp      temporary
+tmp       temporary
+ts        timestamp
+util      utility
+utils     utilities
+val       value
+virt      virtual
+virtmem   virtual memory
+vmem      virtual memory
+vm        virtual memory / virtual machine
