@@ -1169,13 +1169,84 @@ void ExtraScanoutTrialMarker()
     assert(!Trial2cBootValue(empty, kExtraScanoutTrialFlag, Platform::Intel, Phase::Boot,
                              Trial2cPreset::None, false, true).data);
     Config journalOff{};
-    assert(ParseRecord(View(Sign(43, "nv-glass-extra-scanout=off\n")), esp, Check, signer, journalOff) == Error::None);
+    const auto record = Sign(43, "nv-glass-extra-scanout=off\n");
+    assert(ParseRecord(View(record), esp, Check, signer, journalOff) == Error::None);
     assert(Matches(Trial2cBootValue(journalOff, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
                                     Trial2cPreset::AttendedFour, false, true), "off"));
     assert(!Trial2cBootValue(empty, "nv-glass-fullscreen-copy", Platform::Nvidia, Phase::Boot,
                              Trial2cPreset::AttendedFour, false, true).data);
     assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
                                     Trial2cPreset::AttendedFour, false, true), "2m"));
+}
+
+void DirectScanoutTrialMarker()
+{
+    brook::BootProtocol boot{};
+    assert(!Trial2cManagedRootScope(nullptr) && !Trial2cManagedRootScope(&boot));
+    boot.version = 5;
+    boot.extensions = brook::BootExtensionTimingMagic;
+    boot.bootStick.volumeValid = 1;
+    for (unsigned trial : {BROOK_STICK_TRIAL_STARTED, BROOK_STICK_TRIAL_NONE}) {
+        boot.bootStick.trial = trial;
+        boot.timing.flags = brook::BootTimingBootStick;
+        for (uint32_t set : {uint32_t(BROOK_STICK_ROOT), BROOK_STICK_PREV | BROOK_STICK_MANAGED, 4u}) {
+            boot.bootStick.set = set;
+            assert(!Trial2cManagedRootScope(&boot));
+        }
+        boot.bootStick.set = BROOK_STICK_ROOT | BROOK_STICK_MANAGED;
+        assert(Trial2cManagedRootScope(&boot));
+        for (uint32_t route : {brook::BootTimingCatalog, brook::BootTimingRecovery,
+                               brook::BootTimingGuardSlot, brook::BootTimingGuardEmergency}) {
+            boot.timing.flags = brook::BootTimingBootStick | route;
+            assert(!Trial2cManagedRootScope(&boot));
+        }
+    }
+    boot.timing.flags = brook::BootTimingBootStick;
+    boot.bootStick.volumeValid = 0;
+    assert(!Trial2cManagedRootScope(&boot));
+    boot.bootStick.volumeValid = 1;
+    for (unsigned trial : {BROOK_STICK_TRIAL_UNCONFIRMED, BROOK_STICK_TRIAL_MARK_FAILED}) {
+        boot.bootStick.trial = trial;
+        assert(!Trial2cManagedRootScope(&boot));
+    }
+
+    const auto direct = Index(kDirectScanoutTrialFlag);
+    assert(!strcmp(kFlags[direct].currentDefault, "off"));
+    const auto attended = Trial2cPreset::AttendedFour;
+    const Config empty{};
+    assert(!DirectScanoutTrialEligible(empty, attended, true, true, true, true));
+    assert(!DirectScanoutTrialEligible(empty, attended, false, false, true, true));
+    assert(!DirectScanoutTrialEligible(empty, attended, false, true, false, true));
+    assert(!DirectScanoutTrialEligible(empty, attended, false, true, true, UnitMarkerBytes("1\nX", 3)));
+    for (char marker : {'?', '1', '4', 'a', 'b', 'c'}) {
+        const auto preset = DecodeTrial2cPreset(marker);
+        assert(DirectScanoutTrialEligible(empty, preset, false, true, true, UnitMarkerBytes("1\n", 2)) ==
+               (preset == attended));
+        for (const auto& flag : kFlags)
+            for (auto phase : {Phase::Boot, Phase::Runtime})
+                for (auto platform : {Platform::Nvidia, Platform::Intel, Platform::Any}) {
+                    const auto base = Trial2cImageDefault(flag.name, platform, phase, preset, true);
+                    const auto marked = Trial2cImageDefault(flag.name, platform, phase, preset, true, true);
+                    if (&flag == &kFlags[direct] && preset == attended && phase == Phase::Boot &&
+                        platform == Platform::Nvidia)
+                        assert(!base.data && Matches(marked, "on"));
+                    else
+                        assert(bool(base.data) == bool(marked.data) && (!base.data || Matches(base, marked)));
+                }
+    }
+    Config extraOff{}, directOff{};
+    const auto first = Sign(44, "nv-glass-extra-scanout=off\n");
+    const auto second = Sign(45, "nv-glass-direct-scanout=off\n");
+    assert(ParseRecord(View(first), esp, Check, signer, extraOff) == Error::None);
+    assert(ParseRecord(View(second), esp, Check, signer, directOff) == Error::None);
+    const auto value = [&](const Config& config, bool safe) {
+        const bool eligible = DirectScanoutTrialEligible(config, attended, safe, true, true, true);
+        return Trial2cBootValue(config, kDirectScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                                attended, safe, true, eligible);
+    };
+    assert(Matches(value(empty, false), "on"));
+    assert(!value(extraOff, false).data && !value(empty, true).data);
+    assert(Matches(value(directOff, false), "off") && !value(directOff, true).data);
 }
 
 int main() {
@@ -1185,6 +1256,7 @@ int main() {
     crypto_ed25519_key_pair(secret, signer, seed);
     Trial2cDefaults();
     ExtraScanoutTrialMarker();
+    DirectScanoutTrialMarker();
     Defaults();
     assert(ResolveBootSwitch({}, false) == false);
     assert(ResolveBootSwitch({}, true) == true);
