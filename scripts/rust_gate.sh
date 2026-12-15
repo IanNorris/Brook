@@ -215,47 +215,13 @@ ensure_built() {  # <build dir name> <step name> <step function>
     run_step "$2" - "$3"
 }
 
-# --- Host tests: one full run, then one rerun of the failures ---
+# --- Host tests: build, then one full run and one rerun of the failures ---
 HOST_TESTS_DIR="build/release/host_tests"
-# Copy the LastTest.log section of each named test into its own log file.
-save_test_output() {  # <LastTest.log> <suffix> <names...>
-    local source="$1" suffix="$2" name; shift 2
-    for name in "$@"; do
-        awk -v name="${name}" '
-            /^[0-9]+\/[0-9]+ Testing: / { keep = ($0 ~ (" Testing: " name "$")) }
-            keep' "${source}" > "${LOG_DIR}/${RUN_ID}.test.${name}.${suffix}.log"
-    done
-}
-failed_test_names() { sed -n '/^The following tests FAILED:/,$p' "$1" | sed -nE 's/^[[:space:]]*[0-9]+ - (.+) \(([^)]*)\).*$/\1/p' | sort -u; }
 step_host_tests() {
-    local first="${LOG_DIR}/${RUN_ID}.ctest-first.log" rerun="${LOG_DIR}/${RUN_ID}.ctest-rerun.log" rc failures again flaky
     flock "${BUILD_LOCK}" bash -c "cmake -S src/tests/host -B ${HOST_TESTS_DIR} -G Ninja -DCMAKE_CXX_COMPILER=\"\${HOST_CXX:-c++}\" -DCMAKE_C_COMPILER=\"\${HOST_CC:-cc}\" -DCMAKE_BUILD_TYPE=Release -DBROOK_ROOT=\"\$PWD\" >/dev/null && ninja -C ${HOST_TESTS_DIR} -j${JOBS}" \
         || { echo "host test build failed"; return 1; }
-    flock "${BUILD_LOCK}" ctest --test-dir "${HOST_TESTS_DIR}" -LE stress -j"${JOBS}" --timeout "${CTEST_TIMEOUT_SECONDS}" > "${first}" 2>&1
-    rc=$?
-    tail -30 "${first}"
-    grep -qE '^[0-9]+% tests passed, [0-9]+ tests failed out of [0-9]+$' "${first}" \
-        || { echo "ctest printed no summary (exit ${rc}); see ${first}"; return 1; }
-    [ "${rc}" -eq 0 ] && return 0
-    failures="$(failed_test_names "${first}")"
-    [ -n "${failures}" ] || { echo "ctest exited ${rc} but named no failing test; see ${first}"; return 1; }
-    # shellcheck disable=SC2086 # one test name per word
-    save_test_output "${HOST_TESTS_DIR}/Testing/Temporary/LastTest.log" first ${failures}
-    echo "rerunning the failures once: $(echo ${failures})"
-    flock "${BUILD_LOCK}" ctest --test-dir "${HOST_TESTS_DIR}" --rerun-failed --output-on-failure \
-        -j"${JOBS}" --timeout "${CTEST_TIMEOUT_SECONDS}" > "${rerun}" 2>&1
-    rc=$?
-    again="$(failed_test_names "${rerun}")"
-    # shellcheck disable=SC2086
-    [ -z "${again}" ] || save_test_output "${HOST_TESTS_DIR}/Testing/Temporary/LastTest.log" rerun ${again}
-    flaky="$(comm -23 <(echo "${failures}") <(echo "${again}"))"
-    [ -z "${flaky}" ] || echo "FLAKY (failed once, passed on the rerun): $(echo ${flaky})"
-    echo "${flaky}" > "${LOG_DIR}/${RUN_ID}.flaky.txt"
-    if [ "${rc}" -ne 0 ]; then
-        echo "REGRESSION (failed twice): $(echo ${again:-<ctest failed without naming a test>})"
-        echo "verbose output: ${LOG_DIR}/${RUN_ID}.test.<name>.{first,rerun}.log and ${rerun}"
-        return 1
-    fi
+    GATE_JOBS="${JOBS}" GATE_CTEST_TIMEOUT_SECONDS="${CTEST_TIMEOUT_SECONDS}" GATE_BUILD_LOCK="${BUILD_LOCK}" \
+        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" -LE stress
 }
 
 # --- QEMU smokes: one guest at a time, 8 GB ---

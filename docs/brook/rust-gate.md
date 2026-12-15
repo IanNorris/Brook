@@ -99,8 +99,10 @@ coordinator's merge of the C++ mainline. It works like the queue, but:
 |---|---|
 | The gate | `scripts/rust_gate.sh` |
 | Merge queue / mainline sync | `scripts/rust_merge_queue.sh`, `scripts/rust_mainline_sync.sh` |
+| Host-test run with one rerun (FLAKY / REGRESSION) | `scripts/rust_gate_ctest.sh` |
 | Shared steps (lock, halt, identity, gate-check, ff, mark-merged) | `scripts/rust_gate_lib.sh` |
 | Controls (stubbed gate, scratch repo and DB) | `src/tests/test_check_scripts/test_rust_merge_queue.py` (ctest `rust_merge_queue_controls`) |
+| Controls (scratch CTest project) | `src/tests/test_check_scripts/test_rust_gate_ctest.py` (ctest `rust_gate_ctest_controls`) |
 | Logs | `notes/rust-port/gate-logs/<run>.*` |
 | Halt and pending files | `/tmp/brook-rust-gate-halted`, `/tmp/brook-rust-gate-pending` |
 

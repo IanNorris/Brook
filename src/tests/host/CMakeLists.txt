@@ -2275,8 +2275,11 @@ if(DEFINED ENV{BROOK_CARGO})
         "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_merge_queue.py")
     set_tests_properties(rust_merge_queue_controls PROPERTIES
         ENVIRONMENT "PORTDB_TOOL=${BROOK_PORTDB_TOOL}" TIMEOUT 300)
+    # The gate's host-test rule: one rerun of failures, FLAKY versus REGRESSION, verbose logs kept.
+    add_test(NAME rust_gate_ctest_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_gate_ctest.py")
     set_tests_properties(rust_policy_controls rust_registry_controls rust_coverage_controls
-        rust_merge_queue_controls PROPERTIES LABELS rust)
+        rust_merge_queue_controls rust_gate_ctest_controls PROPERTIES LABELS rust)
 endif()
 
 # Known-bad controls for the gate scripts: each makes its check fail on purpose and expects the
