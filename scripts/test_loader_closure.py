@@ -18,11 +18,21 @@ class LoaderClosureTests(unittest.TestCase):
         self.git("config", "user.name", "Loader Closure Fixture")
         self.git("config", "user.email", "loader-closure@brook.invalid")
         self.git("config", "commit.gpgsign", "false")
+        self.git("commit", "-qm", "submodule fixture commit", "--allow-empty")
+        self.uefi_headers = self.git("rev-parse", "HEAD").stdout.strip()
         self.put(
             "src/bootloader/CMakeLists.txt",
             'set(OPTIONAL_CRYPTO "${BROOK_ROOT}/src/third_party/monocypher")\n'
+            'set(RUST_ROOT "${BROOK_ROOT}/rust")\n'
+            'set(RUST_LOADER "${RUST_ROOT}/loader")\n'
+            'set(LOGO "${CMAKE_CURRENT_BINARY_DIR}/generated.h")\n'
+            'include_directories("${BROOK_ROOT}/vendor/uefi-headers/Include")\n'
             'target_sources(bootloader PRIVATE "${BROOK_ROOT}/src/kernel/a.cpp"\n'
-            '    "${OPTIONAL_CRYPTO}/optional.c")\n',
+            '    "${OPTIONAL_CRYPTO}/optional.c")\n'
+            'add_custom_command(OUTPUT "${LOGO}"\n'
+            '    COMMAND "${BROOK_ROOT}/scripts/bake_logo.py"\n'
+            '    DEPENDS "${BROOK_ROOT}/data/branding/brook-mark.png"\n'
+            '            ${RUST_LOADER}/lib.rs)\n',
         )
         self.put(
             "src/bootloader/src/main.cpp",
@@ -30,16 +40,24 @@ class LoaderClosureTests(unittest.TestCase):
         )
         self.put("src/bootloader/src/local.h", "#pragma once\n")
         self.put("src/bootloader/src/DOCS.md", "# Loader\n")
-        self.put("src/shared/local.h", "// Lookup should prefer the including file's directory.\n")
+        self.put("src/shared/local.h", "// Both project-local matches are protected.\n")
         self.put("src/shared/shared.h", '#include "protocol.h"\n')
         self.put("src/shared/inc_km/protocol.h", '#include "../shared.h"\n')
+        self.put("src/shared/inc_km/system.h", "// A second match for the angle include.\n")
         self.put("src/shared/system.h", "// This is included using angle brackets.\n")
-        self.put("src/kernel/a.cpp", '#include "tpm_wire.h"\n')
+        self.put("src/kernel/a.cpp", '#include "tpm_wire.h"\n#include <local_angle.h>\n')
+        self.put("src/kernel/local_angle.h", "// Angle lookup skips the including file's directory.\n")
         self.put("src/kernel/tpm_wire.h", "#pragma once\n")
         self.put("src/kernel/ext2_options.h", "#pragma once\n")
         self.put("src/third_party/monocypher/optional.c", '#include "primitive.h"\n')
         self.put("src/third_party/monocypher/primitive.h", "#pragma once\n")
-        self.commit("fixture")
+        self.put("data/branding/brook-mark.png", "logo pixels\n")
+        self.put("scripts/bake_logo.py", "# Logo generator\n")
+        self.put("rust/loader/lib.rs", "// Loader source\n")
+        (self.root / "vendor/uefi-headers").mkdir(parents=True)
+        self.git("add", "-A")
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.uefi_headers},vendor/uefi-headers")
+        self.git("commit", "-qm", "fixture")
         self.base = self.git("rev-parse", "HEAD").stdout.strip()
 
     def git(self, *args):
@@ -67,6 +85,9 @@ class LoaderClosureTests(unittest.TestCase):
         result = self.check("--list")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [
+            "data/branding/brook-mark.png",
+            "rust/loader/lib.rs",
+            "scripts/bake_logo.py",
             "src/bootloader/CMakeLists.txt",
             "src/bootloader/src/DOCS.md",
             "src/bootloader/src/local.h",
@@ -74,9 +95,13 @@ class LoaderClosureTests(unittest.TestCase):
             "src/kernel/a.cpp",
             "src/kernel/tpm_wire.h",
             "src/shared/inc_km/protocol.h",
+            "src/shared/inc_km/system.h",
+            "src/shared/local.h",
             "src/shared/shared.h",
+            "src/shared/system.h",
             "src/third_party/monocypher/optional.c",
             "src/third_party/monocypher/primitive.h",
+            "vendor/uefi-headers",
         ])
 
     def test_unrelated_edits_pass(self):
@@ -93,6 +118,34 @@ class LoaderClosureTests(unittest.TestCase):
         result = self.check("--diff", self.base, "--allow-merge-commits")
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/kernel/tpm_wire.h", result.stderr)
+
+    def test_modified_generator_inputs_fail(self):
+        for path in ("data/branding/brook-mark.png", "scripts/bake_logo.py"):
+            with self.subTest(path=path):
+                self.put(path, "changed generator input\n")
+                result = self.check("--diff", self.base)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(path, result.stderr)
+                self.git("restore", "--", path)
+
+    def test_gitlink_update_fails(self):
+        self.git("config", "diff.ignoreSubmodules", "all")
+        self.git("update-index", "--cacheinfo", f"160000,{self.base},vendor/uefi-headers")
+        result = self.check("--diff", self.base)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("vendor/uefi-headers", result.stderr)
+
+    def test_unresolved_cmake_variable_is_an_error(self):
+        self.put("src/bootloader/CMakeLists.txt", 'target_sources(bootloader PRIVATE "${MISSING}/foo.c")\n')
+        result = self.check("--list")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("${MISSING}/foo.c", result.stderr)
+
+    def test_missing_cmake_path_is_an_error(self):
+        self.git("rm", "data/branding/brook-mark.png")
+        result = self.check("--diff", self.base)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("data/branding/brook-mark.png", result.stderr)
 
     def test_baseline_closure_protects_deleted_header(self):
         self.git("rm", "src/kernel/tpm_wire.h")

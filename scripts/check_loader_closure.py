@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Guard the shipping loader's project-local source and include closure.
 
-The scan includes conditional source lists and quoted includes in all paths.
-System headers, generated files, and loader binary identity are covered by
-the separate loader hash gate.
+The scan covers loader files, CMake-named project inputs such as generators
+and their assets, quoted and angle includes, and source submodule pins.
+The separate loader hash gate covers compiler flags, the toolchain, build
+options, and the resulting binary identity.
 """
 import argparse
 import os
@@ -22,9 +23,9 @@ INCLUDE_DIRS = (
     "src/shared/inc_km",
     "src/third_party/monocypher",
 )
-QUOTED_INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*"([^"\r\n]+)"', re.MULTILINE)
-CMAKE_DIR = re.compile(rb'\bset\(\s*(\w+)\s+"\$\{BROOK_ROOT\}/(src/[\w./-]+)"\s*\)')
-CMAKE_PATH = re.compile(rb'"\$\{(\w+)\}/([\w./-]+)"')
+INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*(?:"([^"\r\n]+)"|<([^>\r\n]+)>)', re.MULTILINE)
+CMAKE_ALIAS = re.compile(rb'\bset\(\s*(\w+)\s+"\$\{(\w+)\}/([^"\r\n]+)"\s*\)')
+CMAKE_PATH = re.compile(rb'"\$\{(\w+)\}/([^"\r\n]+)"|\$\{(\w+)\}/([^\s"();]+)')
 
 
 def git(root, *args):
@@ -43,10 +44,16 @@ class Snapshot:
         self.root = root
         self.revision = revision
         if revision is None:
+            entries = git(root, "ls-files", "--stage", "-z").split(b"\0")
             names = git_paths(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
             self.paths = {path for path in names if (root / path).is_file()}
         else:
-            self.paths = git_paths(root, "ls-tree", "-r", "--name-only", "-z", revision)
+            entries = git(root, "ls-tree", "-r", "-z", revision).split(b"\0")
+            self.paths = {os.fsdecode(entry.split(b"\t", 1)[1]) for entry in entries if entry}
+        self.gitlinks = {
+            os.fsdecode(entry.split(b"\t", 1)[1]) for entry in entries if entry.startswith(b"160000 ")
+        }
+        self.paths.difference_update(self.gitlinks)
 
     def read(self, path):
         if self.revision is not None:
@@ -59,33 +66,59 @@ class Snapshot:
 
 def cmake_inputs(snapshot):
     text = snapshot.read(CMAKE)
-    # Both optional compression/encryption and Generic Dell source lists
-    # use directory variables for monocypher.
-    directories = {b"BROOK_ROOT": b""}
-    directories.update({name: directory + b"/" for name, directory in CMAKE_DIR.findall(text)})
-    paths = {
-        os.fsdecode(directories[name] + tail)
-        for name, tail in CMAKE_PATH.findall(text)
-        if name in directories
-    }
-    return {path for path in paths if path.startswith("src/") and path in snapshot.paths}
+    aliases = {}
+    for name, parent, tail in CMAKE_ALIAS.findall(text):
+        aliases.setdefault(name, set()).add((parent, tail))
+
+    def resolve(name, tail, seen):
+        if name == b"CMAKE_CURRENT_BINARY_DIR":
+            # Generated output is represented by its project-local build inputs.
+            return None
+        if name == b"BROOK_ROOT":
+            return posixpath.normpath(os.fsdecode(tail))
+        if name == b"CMAKE_SOURCE_DIR":
+            return posixpath.normpath(posixpath.join(LOADER, os.fsdecode(tail)))
+        definitions = aliases.get(name, ())
+        if len(definitions) != 1 or name in seen:
+            raise ValueError(f"cannot resolve loader CMake path: ${{{os.fsdecode(name)}}}/{os.fsdecode(tail)}")
+        parent, relative = next(iter(definitions))
+        return resolve(parent, relative + b"/" + tail, seen | {name})
+
+    entries = snapshot.paths | snapshot.gitlinks
+    paths = set()
+    for quoted_var, quoted_path, bare_var, bare_path in CMAKE_PATH.findall(text):
+        path = resolve(quoted_var or bare_var, quoted_path or bare_path, set())
+        if path is None or path == ".":
+            continue
+        if path in snapshot.paths:
+            paths.add(path)
+            continue
+        gitlink = next(
+            (link for link in snapshot.gitlinks if path == link or path.startswith(link + "/")), None,
+        )
+        if gitlink is not None:
+            paths.add(gitlink)
+            continue
+        if not any(entry.startswith(path + "/") for entry in entries):
+            raise ValueError(f"missing loader CMake path: {path}")
+    return paths
 
 
 def loader_closure(snapshot):
     paths = {path for path in snapshot.paths if path.startswith(LOADER)}
     paths.update(cmake_inputs(snapshot))
-    remaining = list(paths)
+    remaining = list(paths - snapshot.gitlinks)
     while remaining:
         path = remaining.pop()
-        directories = (posixpath.dirname(path), *INCLUDE_DIRS)
-        for include in QUOTED_INCLUDE.findall(snapshot.read(path)):
+        for quoted, angle in INCLUDE.findall(snapshot.read(path)):
+            directories = (posixpath.dirname(path), *INCLUDE_DIRS) if quoted else INCLUDE_DIRS
+            include = os.fsdecode(quoted or angle)
+            # Protect every local match across the loader profiles' search orders.
             for directory in directories:
-                candidate = posixpath.normpath(posixpath.join(directory, os.fsdecode(include)))
-                if candidate in snapshot.paths:
-                    if candidate not in paths:
-                        paths.add(candidate)
-                        remaining.append(candidate)
-                    break
+                candidate = posixpath.normpath(posixpath.join(directory, include))
+                if candidate in snapshot.paths and candidate not in paths:
+                    paths.add(candidate)
+                    remaining.append(candidate)
     return paths
 
 
@@ -102,7 +135,7 @@ def check_diff(root, candidate, base_name, allow_merge):
     base_ref = git(root, "rev-parse", "--verify", "--end-of-options", f"{base_name}^{{commit}}").decode().strip()
     base = git(root, "merge-base", "HEAD", base_ref).decode().strip()
     protected = loader_closure(Snapshot(root, base)) | candidate
-    changed = git_paths(root, "diff", "--name-only", "-z", "--no-renames", base, "--")
+    changed = git_paths(root, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, "--")
     changed.update(git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
     touched = sorted(protected & changed)
     if not touched:
