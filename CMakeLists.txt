@@ -25,10 +25,15 @@ endif()
 find_program(BROOK_CBINDGEN cbindgen)
 # The pinned cargo from the dev shell wins over whatever is first on PATH, as in cmake/BrookRust.cmake;
 # the header check runs cargo to read the crate metadata.
+# Cached with FORCE like cmake/BrookRust.cmake: a build directory configured in the dev shell and
+# reconfigured outside it must not quietly fall back to whichever cargo is on PATH.
 if(DEFINED ENV{BROOK_CARGO} AND NOT "$ENV{BROOK_CARGO}" STREQUAL "")
-    set(BROOK_CARGO "$ENV{BROOK_CARGO}")
-else()
+    set(BROOK_CARGO "$ENV{BROOK_CARGO}" CACHE FILEPATH "Pinned cargo for the Rust header check" FORCE)
+elseif(NOT BROOK_CARGO)
     find_program(BROOK_CARGO cargo)
+endif()
+if(BROOK_CARGO)
+    message(STATUS "Rust header check cargo: ${BROOK_CARGO}")
 endif()
 if(BROOK_CBINDGEN AND BROOK_CARGO)
     add_custom_target(rust_interface_header_check ALL
