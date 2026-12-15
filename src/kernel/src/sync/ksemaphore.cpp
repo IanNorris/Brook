@@ -10,8 +10,10 @@ namespace brook {
 
 static inline uint64_t SemGuardAcquire(KSemaphore* sem)
 {
-    uint64_t flags;
+    uint64_t flags = 0;
+#ifndef BROOK_HOST_TEST
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+#endif
     uint32_t ticket = __atomic_fetch_add(&sem->guardNext, 1, __ATOMIC_RELAXED);
     while (__atomic_load_n(&sem->guardServing, __ATOMIC_ACQUIRE) != ticket)
         __asm__ volatile("pause" ::: "memory");
@@ -21,8 +23,12 @@ static inline uint64_t SemGuardAcquire(KSemaphore* sem)
 static inline void SemGuardRelease(KSemaphore* sem, uint64_t savedFlags)
 {
     __atomic_fetch_add(&sem->guardServing, 1, __ATOMIC_RELEASE);
+#ifndef BROOK_HOST_TEST
     if (savedFlags & 0x200)
         __asm__ volatile("sti" ::: "memory");
+#else
+    (void)savedFlags;
+#endif
 }
 
 extern Process* SchedulerCurrentProcess();

@@ -1,4 +1,5 @@
-// Lost-wakeup regression test for KMutex and KRwLock waiters (task #90).
+// Lost-wakeup regression test for KMutex, KRwLock (task #90) and KSemaphore
+// (task #91) waiters.
 //
 // A task that has already published itself on another wait queue (futex, poll,
 // pipe) may take a contended kernel lock before it blocks for that outer wait.
@@ -14,7 +15,10 @@
 // but its CPU has not finished switching it out (wakes are deferred), and
 // after it has left the CPU (wakes make it Ready). Every order of "outer wake"
 // and "grant" at those points is checked, and so is "grant only", which must
-// leave no latch behind.
+// leave no latch behind. A wait must also never return before its grant: a
+// semaphore waiter that returned on an unrelated wake stayed queued, so the
+// next Signal went to a task no longer waiting and its next Wait linked it
+// behind itself.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -29,6 +33,7 @@
 #include "scheduler.h"
 #include "sync/kmutex.h"
 #include "sync/krwlock.h"
+#include "sync/ksemaphore.h"
 
 namespace brook {
 
@@ -134,34 +139,45 @@ static void SchedulerYield() {
 
 namespace {
 
-enum class LockKind { Mutex, RwRead, RwWrite };
+enum class LockKind { Mutex, RwRead, RwWrite, Semaphore };
 const char* Name(LockKind kind) {
-    return kind == LockKind::Mutex ? "KMutex" : kind == LockKind::RwRead ? "KRwLock read" : "KRwLock write";
+    switch (kind) {
+    case LockKind::Mutex: return "KMutex";
+    case LockKind::RwRead: return "KRwLock read";
+    case LockKind::RwWrite: return "KRwLock write";
+    case LockKind::Semaphore: return "KSemaphore";
+    }
+    return "?";
 }
 
 struct Fixture {
     KMutex mutex{};
     KRwLock rw{};
+    KSemaphore semaphore{};
     Process owner{}, waiter{};
     LockKind kind;
 
     explicit Fixture(LockKind lockKind) : kind(lockKind) {
         KMutexInit(&mutex);
         KRwLockInit(&rw);
+        KSemaphoreInit(&semaphore, 0);  // no permits: the waiter must wait for a Signal
         owner.pid = 10; owner.incarnation = 100;
         waiter.pid = 11; waiter.incarnation = 101;
         waiter.runningOnCpu = 0;
         g_perCpu[0].currentProcess = &waiter;
         g_waiter = &waiter;
         g_current = &owner;
-        if (kind == LockKind::Mutex) KMutexLock(&mutex); else KRwLockWriteLock(&rw);
+        if (kind == LockKind::Mutex) KMutexLock(&mutex);
+        else if (kind != LockKind::Semaphore) KRwLockWriteLock(&rw);
         g_current = &waiter;
     }
     // The owner releases from "another CPU" while the waiter is inside SchedulerBlock.
     void Grant() {
         Process* previous = g_current;
         g_current = &owner;
-        if (kind == LockKind::Mutex) KMutexUnlock(&mutex); else KRwLockWriteUnlock(&rw);
+        if (kind == LockKind::Mutex) KMutexUnlock(&mutex);
+        else if (kind == LockKind::Semaphore) KSemaphoreSignal(&semaphore);
+        else KRwLockWriteUnlock(&rw);
         g_current = previous;
     }
     // An outer waker (futex/poll/pipe) wakes the waiter the usual way: latch, then unblock.
@@ -172,16 +188,23 @@ struct Fixture {
     void Lock() {
         if (kind == LockKind::Mutex) KMutexLock(&mutex);
         else if (kind == LockKind::RwRead) KRwLockReadLock(&rw);
+        else if (kind == LockKind::Semaphore) KSemaphoreWait(&semaphore);
         else KRwLockWriteLock(&rw);
     }
     void Unlock() {
         if (kind == LockKind::Mutex) KMutexUnlock(&mutex);
         else if (kind == LockKind::RwRead) KRwLockReadUnlock(&rw);
+        else if (kind == LockKind::Semaphore) KSemaphoreSignal(&semaphore);
         else KRwLockWriteUnlock(&rw);
     }
     bool Holds() const {
         if (kind == LockKind::Mutex) return mutex.owner == &waiter && mutex.ownerIncarnation == waiter.incarnation;
         if (kind == LockKind::RwRead) return rw.readerCount == 1 && !rw.writerActive;
+        // The Signal's permit was handed to the waiter: none left over, and the
+        // waiter is off the queue (a waiter returning while still queued would be
+        // linked behind itself by its next wait).
+        if (kind == LockKind::Semaphore)
+            return semaphore.count == 0 && !semaphore.waitHead && !semaphore.waitTail;
         return rw.writerActive == 1 && rw.readerCount == 0;
     }
 };
@@ -200,7 +223,7 @@ void Scenario(LockKind kind, const std::string& name, bool outerBeforeLock, bool
     const uint32_t grantLatch = __atomic_load_n(&fixture.waiter.syncGrantWakeup, __ATOMIC_ACQUIRE);
     const bool ok = held && g_steps.empty() && latch == (outer ? 1u : 0u) && grantLatch == 0;
     std::printf("%s %-13s %-44s latch=%u grantLatch=%u%s\n", ok ? "ok  " : "FAIL", Name(kind), name.c_str(), latch,
-                grantLatch, held ? "" : " (lock not held)");
+                grantLatch, held ? "" : " (not granted: returned without the lock/permit, or still queued)");
     if (!ok) {
         g_failed = true;
         if (outer && latch == 0)
@@ -214,7 +237,7 @@ void Scenario(LockKind kind, const std::string& name, bool outerBeforeLock, bool
 }  // namespace
 
 int main() {
-    for (LockKind kind : {LockKind::Mutex, LockKind::RwRead, LockKind::RwWrite}) {
+    for (LockKind kind : {LockKind::Mutex, LockKind::RwRead, LockKind::RwWrite, LockKind::Semaphore}) {
         auto grant = [](Fixture& f) { return [&f] { f.Grant(); }; };
         auto outer = [](Fixture& f) { return [&f] { f.OuterWake(); }; };
 
@@ -266,6 +289,6 @@ int main() {
         std::puts("LOCK WAKE LATCH FAIL");
         return 1;
     }
-    std::puts("LOCK WAKE LATCH PASS outer wakes survive a contended KMutex/KRwLock wait; grants leave no latch");
+    std::puts("LOCK WAKE LATCH PASS outer wakes survive a contended KMutex/KRwLock/KSemaphore wait; grants leave no latch");
     return 0;
 }

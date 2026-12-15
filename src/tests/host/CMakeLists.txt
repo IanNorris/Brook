@@ -1003,6 +1003,7 @@ target_compile_options(test_krwlock_cleanup PRIVATE
 add_host_test(test_lock_wake_latch
     "${BROOK_ROOT}/src/kernel/src/sync/kmutex.cpp"
     "${BROOK_ROOT}/src/kernel/src/sync/krwlock.cpp"
+    "${BROOK_ROOT}/src/kernel/src/sync/ksemaphore.cpp"
 )
 target_compile_options(test_lock_wake_latch PRIVATE
     -DBROOK_HOST_TEST
