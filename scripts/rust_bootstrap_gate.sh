@@ -173,7 +173,8 @@ AVAILABLE_GB="$(free -g | awk '/^Mem:/{print $7}')"
 # The candidate must have no build failure and no test failure outside those
 # sets, must still contain every baseline test, and ctest output must be a
 # complete, self-consistent run.
-BUILD_CMD="${GATE_BUILD_CMD:-scripts/build.sh Release}"
+# build.sh skips its own host-test step: the gate builds and compares them itself (see build.sh).
+BUILD_CMD="${GATE_BUILD_CMD:-BROOK_SKIP_HOST_TESTS=1 scripts/build.sh Release}"
 HOST_CONFIGURE_EXIT=100
 DEFAULT_HOST_BUILD_CMD='rm -rf build/release/host_tests && cmake -S src/tests/host -B build/release/host_tests -G Ninja -DCMAKE_CXX_COMPILER="${HOST_CXX:-c++}" -DCMAKE_C_COMPILER="${HOST_CC:-cc}" -DCMAKE_BUILD_TYPE=Release -DBROOK_ROOT="$PWD" || exit 100; ninja -C build/release/host_tests -k 0 -j8'
 HOST_BUILD_CMD="${GATE_HOST_BUILD_CMD:-${DEFAULT_HOST_BUILD_CMD}}"

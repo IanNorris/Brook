@@ -97,6 +97,18 @@ else
     fi
 fi
 
+# The Rust port merge gate (scripts/rust_bootstrap_gate.sh) builds and compares
+# the host tests itself, in a fresh directory, against a recorded baseline. This
+# step would build them a second time, and while baseline host-test targets
+# still fail it exits 1 with no "FAILED:" line, which hides whether the core
+# targets are fixed. BROOK_SKIP_HOST_TESTS=1 lets the gate skip it; interactive
+# builds leave it unset and are unchanged.
+if [ "${BROOK_SKIP_HOST_TESTS:-0}" = "1" ]; then
+    echo "Skipping host tests (BROOK_SKIP_HOST_TESTS=1)."
+    echo "Done. Artifacts in ${BUILD_DIR}/"
+    exit 0
+fi
+
 # Build host-native tests (uses nix-wrapped clang++ with standard host libs).
 # HOST_CXX is set by shell.nix to the wrapped Clang+libc++ toolchain;
 # CC/CXX remain the unwrapped Clang used for kernel cross-compilation.
