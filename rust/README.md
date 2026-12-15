@@ -21,7 +21,10 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe), `ForeignBoundary.rs`,
   `ForeignCallbacks.rs`, `ForeignStates.rs` (the sealed `unsafe impl`s).
 - `brook_kernel::memory::RawMemoryAccess`: volatile/MMIO (`MmioRegion`), port
-  I/O (`IoPortRange`), physical and user copies.
+  I/O (`IoPortRange`), physical (`PhysicalMemoryRange`) and user copies. The
+  capabilities are `!Send`/`!Sync`, owner-lifetime-bound and range-checked;
+  mutation takes `&mut self`; raw device writes are `unsafe fn` (a register
+  write can program DMA), wrapped later by typed register tables (M6).
 - `brook_loader::runtime`.
 - These central modules carry no `unsafe_code` lint; every site in them is
   registered, and `unsafe_op_in_unsafe_fn` and
@@ -76,7 +79,8 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   deleted. The all-zero block is the valid empty state (sealed
   `unsafe trait ForeignStateType`). Rust owns the contents as a tagged
   `ForeignState<T>`: the tag is read raw first, published last on first
-  mutable use, unique per type and layout, never reset. The block crosses as
+  mutable use, unique per type and explicit `LayoutRevision` (bumped on any
+  incompatible change; offsets pinned by a test), never reset. The block crosses as
   `ForeignStateBlock`, never as a byte slice. The facade holds the
   serializing lock. Caller buffers (RouteReply) are lent per call, never
   stored.

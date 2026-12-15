@@ -380,9 +380,13 @@ For ArpNeighborTable and RouteReply (and later any stateful module):
   `ForeignBytesMut`, and Rust never forms a byte slice over it (after Rust
   writes `T`, its padding bytes may be uninitialized).
 - **Tagged state:** Rust stores `#[repr(C)] ForeignState<T> { tag: u64, value: T }`.
-  `StateTag` is non-zero and unique per type **and layout version** (a const
-  hashing the type name, `size_of` and `align_of`, checked unique by a test
-  over the impls).
+  `StateTag` is non-zero and unique per type **and layout revision**: a
+  const hashing the type name, `size_of`, `align_of` and an explicit
+  `const LayoutRevision: u32` on the trait. Size and alignment cannot see a
+  same-size field reorder, so any incompatible layout change **must bump
+  `LayoutRevision`**; a unit test per type pins every field's `offset_of!`
+  and the revision together, so a reorder without a bump fails the test. A
+  test over all impls checks the tags are unique.
   - The tag is read **raw** (`ptr::read` of the aligned `u64` at offset 0)
     before any typed access.
   - `exclusive_state`, after the length and alignment checks: tag 0 is the
@@ -427,60 +431,88 @@ For ArpNeighborTable and RouteReply (and later any stateful module):
 
 ## 8. `memory/RawMemoryAccess.rs` (skeleton API)
 
-This is the agreed API shape. The M0 file holds only the module doc and
-`#![deny(unsafe_code)]` (`todo!` bodies are denied, so no stub functions);
-each function below is added, with its registry entries, by its first user,
-and M8 completes it when `memory/` is ported. All addresses are
-`brook_shared::units` types.
+This is the agreed API shape. The M0 file holds only the module doc (no
+stub functions: `todo!` bodies are denied); each function below is added,
+with its registry entries, by its first user, and M8 completes it when
+`memory/` is ported. All addresses are `brook_shared::units` types.
+
+Common rules for every capability here:
+- **Not `Send`, not `Sync`**, explicitly (`PhantomData<*mut ()>`), so two
+  CPUs can never use one capability; any sharing goes through a lock
+  designed in m1-design-sync (#39).
+- **Bounded by an owner lifetime** (`'mapping`, `'owner`), so the
+  capability cannot outlive the mapping, port claim or allocation behind it.
+- **Constructors check ranges:** a range whose end wraps, or which exceeds
+  `isize::MAX` bytes, is refused (`None`), not assumed away.
+- **Anything that changes device or memory state takes `&mut self`.**
+- **Device writes are raw and `unsafe`.** A write to a register can program
+  DMA to arbitrary RAM, so no general safe "write any value at any in-range
+  offset" exists. Reads can have side effects (read-to-clear) but cannot by
+  themselves break memory safety, so bounded reads are safe on `&mut self`.
+  Safe, typed register access (a register table plus the values each
+  register may take) is designed by the first driver port (M6, with
+  m1-design-modules #40); its writes call these raw functions from one
+  reviewed site per register class. No M0-M2 code touches MMIO or ports.
 
 ```rust
-/// A mapped MMIO window. Constructing one is the only unsafe step. The
-/// lifetime ties it to the mapping's owner, so it cannot outlive the unmap.
-/// Neither Send nor Sync: register access is serialized by the owning
-/// driver, and reads can have side effects (read-to-clear), so even a read
-/// is an operation on the device, not an observation of memory.
-pub struct MmioRegion<'mapping> { base: VirtualAddress, length: ByteCount, .. }
+/// A mapped MMIO window belonging to one device.
+pub struct MmioRegion<'mapping> {
+    base: VirtualAddress, length: ByteCount,
+    owner: PhantomData<&'mapping DeviceMapping>, not_thread_safe: PhantomData<*mut ()>,
+}
 impl<'mapping> MmioRegion<'mapping> {
     /// # Safety
     /// `base..base+length` is mapped uncached (or as the device requires)
-    /// for 'mapping, belongs to one device, is used by no other code as
-    /// MMIO or as normal memory, and any access the driver makes through it
-    /// at the device's documented register offsets and widths has only the
-    /// side effects that device documents.
+    /// for 'mapping, belongs to one device, and is used by no other code as
+    /// MMIO or as normal memory.
     pub unsafe fn from_mapping(base: VirtualAddress, length: ByteCount,
-                               owner: &'mapping DeviceMapping) -> Self;
-    pub fn read32(&mut self, offset: ByteOffset) -> Option<u32>;   // bounds- and alignment-checked, volatile
-    pub fn write32(&mut self, offset: ByteOffset, value: u32) -> Option<()>;
+                               owner: &'mapping DeviceMapping) -> Option<Self>;
+    /// Bounds- and alignment-checked volatile read.
+    pub fn read32(&mut self, offset: ByteOffset) -> Option<u32>;
+    /// # Safety
+    /// Writing `value` at `offset` has only effects the driver owns: in
+    /// particular it cannot direct DMA at, or otherwise change, memory the
+    /// driver has not handed to the device (see the driver's register table).
+    pub unsafe fn write32(&mut self, offset: ByteOffset, value: u32) -> Option<()>;
     // read8/16/64 and write8/16/64 as their users arrive
 }
 
 /// The right to touch one range of I/O ports, owned by one driver.
-pub struct IoPortRange { first: IoPort, count: IoPortCount }
-impl IoPortRange {
+pub struct IoPortRange<'owner> {
+    first: IoPort, count: IoPortCount,
+    owner: PhantomData<&'owner DeviceClaim>, not_thread_safe: PhantomData<*mut ()>,
+}
+impl<'owner> IoPortRange<'owner> {
     /// # Safety
-    /// The ports belong to this device, no other driver uses them while the
-    /// range exists, and accesses within it have only the device's
-    /// documented side effects (no port that resets the machine or reaches
-    /// another device's registers).
-    pub unsafe fn claim(first: IoPort, count: IoPortCount) -> Self;
-    pub fn read8(&mut self, port: IoPort) -> Option<u8>;       // range-checked; &mut: serialized, side effects
-    pub fn write8(&mut self, port: IoPort, value: u8) -> Option<()>;
+    /// The ports belong to this device and no other driver uses them while
+    /// the range exists.
+    pub unsafe fn claim(first: IoPort, count: IoPortCount, owner: &'owner DeviceClaim) -> Option<Self>;
+    pub fn read8(&mut self, port: IoPort) -> Option<u8>;       // range-checked
+    /// # Safety
+    /// As MmioRegion::write32: the write has only effects the driver owns
+    /// (no DMA programming outside its buffers, no machine reset, no other
+    /// device's registers).
+    pub unsafe fn write8(&mut self, port: IoPort, value: u8) -> Option<()>;
 }
 
-/// A physical RAM range the kernel owns, reachable through the direct map
-/// (memory/direct_map_limit.h). The capability, not the copy, carries the
-/// unsafe contract, as with MmioRegion.
-pub struct PhysicalMemoryRange { base: PhysicalAddress, length: ByteCount }
-impl PhysicalMemoryRange {
+/// A physical RAM range the holder exclusively owns, reached through the
+/// direct map (memory/direct_map_limit.h).
+pub struct PhysicalMemoryRange<'owner> {
+    base: PhysicalAddress, length: ByteCount,
+    owner: PhantomData<&'owner mut ()>, not_thread_safe: PhantomData<*mut ()>,
+}
+impl<'owner> PhysicalMemoryRange<'owner> {
     /// # Safety
     /// `base..base+length` is ordinary RAM (not MMIO or a firmware hole),
     /// lies inside the direct map, is initialized, stays allocated to the
-    /// holder and stable (no DMA or other CPU writes it) for the range's
-    /// lifetime, is disjoint from every other live range, and no Rust
-    /// reference to it exists meanwhile.
-    pub unsafe fn from_owned_ram(base: PhysicalAddress, length: ByteCount) -> Self;
-    pub fn copy_out(&self, offset: ByteOffset, destination: &mut [u8]) -> Result<(), PhysicalCopyError>; // bounds-checked
-    pub fn copy_in(&self, offset: ByteOffset, source: &[u8]) -> Result<(), PhysicalCopyError>;
+    /// holder and stable (no DMA or other CPU writes it) for 'owner, is
+    /// disjoint from every other live range, and no Rust reference to it
+    /// exists meanwhile.
+    pub unsafe fn from_owned_ram(base: PhysicalAddress, length: ByteCount,
+                                 owner: &'owner mut PhysicalAllocation) -> Option<Self>;
+    pub fn copy_out(&self, offset: ByteOffset, destination: &mut [u8]) -> Result<(), PhysicalCopyError>;
+    pub fn copy_in(&mut self, offset: ByteOffset, source: &[u8]) -> Result<(), PhysicalCopyError>;
+    // both bounds-checked with non-wrapping offset + length arithmetic
 }
 
 /// User copies call the C++ CopyFromUserBytes / CopyToUserBytes
@@ -490,6 +522,10 @@ pub fn copy_from_user(source: UserVirtualAddress, destination: &mut [u8]) -> Use
 pub fn copy_to_user(destination: UserVirtualAddress, source: &[u8]) -> UserCopyOutcome;
 ```
 
+- `DeviceMapping`, `DeviceClaim` and `PhysicalAllocation` are the owners
+  that M6 and M8 define (the mapping, the port claim, the frame
+  allocation); the skeleton names them so the lifetimes are part of the
+  agreed shape.
 - Volatile access is only through `MmioRegion`; nothing else calls
   `read_volatile` / `write_volatile`.
 - Port I/O uses `core::arch::asm!` inside `IoPortRange`, one block per width.
