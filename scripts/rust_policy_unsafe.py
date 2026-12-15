@@ -39,6 +39,10 @@ def check_export(root, source, match, permitted):
     permitted.add(code.index("unsafe", start))
     opening = match.end() - 1
     arguments_end = source.pairs.get(opening, opening)
+    # Inbound flags use u8. Rust bool has an invalid bit pattern for any
+    # input other than 0 or 1, before the export could validate it.
+    for flag in re.compile(r"\bbool\b").finditer(code, opening, arguments_end):
+        source.error(flag.start(), "inbound bool is invalid in the C ABI, use u8")
     body = code.find("{", arguments_end)
     if body not in source.pairs or ";" in code[arguments_end:body]:
         source.error(start, "export requires a body")

@@ -30,6 +30,42 @@ DECLARATION = re.compile(r"\b(fn|struct|trait|type|enum|union|mod|let|static|con
 ALLOCATION = re.compile(r"\b(?:Box\s*::\s*new|String\s*::\s*from|vec\s*!|format\s*!|"
                         r"Vec\s*::\s*push)\s*[\[({]")
 
+LINTS = {
+    "rust": ("unsafe_op_in_unsafe_fn",),
+    "clippy": ("undocumented_unsafe_blocks", "missing_safety_doc", "unwrap_used",
+               "expect_used", "panic", "large_stack_arrays", "todo", "dbg_macro"),
+}
+PROTECTED = {"warnings", "clippy::all", *LINTS["rust"],
+             *("clippy::" + name for name in LINTS["clippy"])}
+# Rust traits prescribe the spelling of these items. An unrelated local
+# binding or a longer name containing the same abbreviation is still checked.
+STANDARD_ITEMS = {
+    "type": {"Err"},
+    "fn": {"write_str", "from_str", "as_ref", "len", "alloc", "alloc_zeroed"},
+}
+
+
+def variants(source):
+    """Yield top-level variant identifiers without entering payloads."""
+    for declaration in re.finditer(r"\benum\s+\w+[^{;]*\{", source.code):
+        opening = declaration.end() - 1
+        end = source.pairs.get(opening, opening)
+        pos = opening + 1
+        while pos < end:
+            if source.code[pos] == "#":
+                pos = source.code.find("[", pos, end)
+                if pos < 0:
+                    break
+                pos = source.pairs.get(pos, pos) + 1
+            elif source.code[pos].isspace():
+                pos += 1
+            else:
+                if match := re.compile(r"\w+").match(source.code, pos):
+                    yield match
+                while pos < end and source.code[pos] != ",":
+                    pos = source.pairs.get(pos, pos) + 1
+                pos += 1
+
 
 def check_names(source, abbreviations):
     def name_at(name, offset):
@@ -38,13 +74,19 @@ def check_names(source, abbreviations):
                 source.error(offset, f"{name}: use {abbreviations[word.lower()]} instead of {word}")
 
     path = Path(source.path)
+    if path.parts[2:3] == ("src",):
+        for directory in path.parts[3:-1]:
+            name_at(directory, 0)
     if path.name not in ("mod.rs", "lib.rs", "main.rs", "build.rs"):
         if not TITLE.fullmatch(path.stem):
             source.error(0, "Rust files must use TitleCase")
         name_at(path.stem, 0)
     for match in DECLARATION.finditer(source.code):
         kind, name = match.groups()
-        if name == "_":
+        if name == "_" or name in STANDARD_ITEMS.get(kind, ()):
+            continue
+        # A let pattern may name a constructor or a qualified path first.
+        if kind == "let" and re.match(r"\s*(?:\(|\{|::)", source.code[match.end():]):
             continue
         # Exclude *const T pointers and const fn qualifiers.
         if kind == "const" and not re.match(r"\s*:(?!:)", source.code[match.end():]):
@@ -53,10 +95,26 @@ def check_names(source, abbreviations):
             source.error(match.start(), f"{kind} {name} must use TitleCase")
         name_at(name, match.start(2))
 
+    for variant in variants(source):
+        name_at(variant[0], variant.start())
+    # Named fields and parameters, excluding paths with a double colon.
+    for item in re.finditer(r"[(,{]\s*(?:pub(?:\([^)]*\))?\s+)?(?:mut\s+)?"
+                            r"(?:r#)?([a-z_]\w*)\s*:(?!:)", source.code):
+        name_at(item[1], item.start(1))
+    for pattern in re.finditer(r"\blet\s+[\w:]+\s*\(([^()]*)\)|"
+                               r"(?:[=(,]|\bmove)\s*\|([^|{};]*)\|", source.code):
+        group = 1 if pattern[1] is not None else 2
+        for binding in re.finditer(r"(?:^|,)\s*(?:mut\s+)?([a-z_]\w*)\b", pattern[group]):
+            name_at(binding[1], pattern.start(group) + binding.start(1))
+
 
 def outside_tests(source):
     code = list(source.code)
     for start, end, attr in source.attributes():
+        for lint in re.finditer(r"\b(?:warn|allow|expect)\(([^)]*)\)", attr):
+            for name in lint[1].split(","):
+                if name in PROTECTED:
+                    source.error(start, f"cannot weaken workspace lint {name}")
         if attr in ("#[cfg(test)]", "#[test]"):
             stop = source.item_end(end)
             code[start:stop] = blank(source.code[start:stop])
@@ -70,12 +128,23 @@ def outside_tests(source):
 
 
 def check_numbers(source, code):
-    # Only a named const item can justify an otherwise unexplained value.
+    # Enum discriminants are named constants. Layout attributes require
+    # literals. Generic arguments and static initializers can use named consts.
     values = list(code)
     for match in re.finditer(r"\bconst\s+\w+\s*:(?!:)", code):
         end = source.item_end(match.end())
         values[match.start():end] = blank(code[match.start():end])
+    for variant in variants(source):
+        if assignment := re.compile(r"\s*=\s*-?\s*").match(code, variant.end()):
+            if number := NUMBER.match(code, assignment.end()):
+                values[number.start():number.end()] = blank(number[0])
+    for start, end, attr in source.attributes():
+        if attr.startswith("#[repr("):
+            values[start:end] = blank(code[start:end])
     for match in NUMBER.finditer("".join(values)):
+        prefix = code[max(0, match.start() - 2):match.start()]
+        if prefix.endswith(".") and prefix != "..":
+            continue  # tuple field, e.g. pair.3
         literal = match[1].replace("_", "")
         try:
             number = int(literal, 0 if literal.startswith(("0x", "0b", "0o")) else 10)
@@ -114,11 +183,7 @@ def check_manifest(path, root, errors):
     data = tomllib.loads(text)
     if "workspace" in data:
         lints = data["workspace"].get("lints", {})
-        for group, names in {
-            "rust": ("unsafe_op_in_unsafe_fn",),
-            "clippy": ("undocumented_unsafe_blocks", "missing_safety_doc", "unwrap_used",
-                       "expect_used", "panic", "large_stack_arrays", "todo", "dbg_macro"),
-        }.items():
+        for group, names in LINTS.items():
             for name in names:
                 if lints.get(group, {}).get(name) != "deny":
                     errors.append(f"{path.relative_to(root)}:1: workspace must deny {name}")

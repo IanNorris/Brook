@@ -128,6 +128,93 @@ fn example() { std::println!("{}", 17); }
         self.reject("rust/shared/src/runtime/Read.rs", SAFE + site, 3, "unsafe outside")
         self.reject("rust/kernel/src/lib.rs", "unsafe { read() }", 1, "unsafe outside")
 
+    def test_patterns_and_trait_items(self):
+        self.put(MODULE, SAFE + """
+fn example(result: Result<u8, ()>) {
+    if let Err(error) = result {}
+    let Err(problem) = result else { return };
+    let Err { problem } = value;
+    let core::result::Result::Err(problem) = result else { return };
+}
+impl core::str::FromStr for Packet {
+    type Err = ();
+    fn from_str(input: &str) -> Result<Self, Self::Err> { Err(()) }
+}
+impl core::fmt::Write for KernelLog {
+    fn write_str(&mut self, input: &str) -> core::fmt::Result { Ok(()) }
+}
+impl AsRef<Packet> for Packet {
+    fn as_ref(&self) -> &Packet { self }
+}
+impl Queue {
+    fn len(&self) -> usize { 0 }
+    fn is_empty(&self) -> bool { true }
+}
+""")
+        self.put("rust/kernel/src/runtime/Allocator.rs", """
+// SAFETY: the allocator uses kernel storage.
+unsafe impl GlobalAlloc for Allocator {
+    // SAFETY: the layout was checked by the caller.
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 { core::ptr::null_mut() }
+    // SAFETY: the caller guarantees ownership.
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {}
+    // SAFETY: the caller checked the new layout.
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 { pointer }
+}
+""")
+        self.assertEqual(check_tree(self.root), [])
+        self.reject(MODULE, SAFE + "if let Some(buf) = input {}", 2, "instead of buf")
+
+        self.reject(MODULE, SAFE + "let len = value;", 2, "instead of len")
+        self.reject(MODULE, SAFE + "fn send_buf() {}", 2, "instead of buf")
+
+    def test_boolean_direction(self):
+        self.put(EXPORTS, VALUE.replace("-> u32 { 0 }", "-> bool { false }"))
+        self.assertEqual(check_tree(self.root), [])
+        self.reject(EXPORTS, VALUE.replace("size()", "size(\n create: bool)"), 6, "inbound bool")
+        self.reject(EXPORTS, POINTER.replace("input: ForeignBytes", "input: ForeignBytes, flag: bool"),
+                    8, "inbound bool")
+
+    def test_directory_names(self):
+        self.reject("rust/kernel/src/sched/mod.rs", SAFE, 1, "instead of sched")
+        self.reject("rust/kernel/src/vmem/Table.rs", SAFE, 1, "instead of vmem")
+        self.reject("rust/shared/src/storage/transfer_buf/Block.rs", SAFE, 1, "instead of buf")
+
+    def test_member_names(self):
+        for text, word in (
+            ("struct Packet { buf: u8, pointer: u8 }", "buf"),
+            ("struct Packet { pub(crate) ptr: u8 }", "ptr"),
+            ("fn send(ctx: u8, length: u8) {}", "ctx"),
+            ("fn send(context: u8, mut len: u8) {}", "len"),
+            ("enum Kind { Msg, Header }", "Msg"),
+            ("enum Kind { Message(u8), Hdr }", "Hdr"),
+            ("let send = |ctx, value| value;", "ctx"),
+            ("let read = move |value, ptr: u8| value;", "ptr"),
+        ):
+            with self.subTest(text=text):
+                self.reject(MODULE, SAFE + text, 2, "instead of " + word)
+
+    def test_workspace_lint_override(self):
+        for attr in ("#[allow(clippy::unwrap_used, clippy::panic)]",
+                     "#![allow(warnings)]", "#[expect(clippy::all)]",
+                     "#[cfg_attr(test, allow(unsafe_op_in_unsafe_fn))]",
+                     "#[warn(clippy::dbg_macro)]"):
+            with self.subTest(attr=attr):
+                self.reject(MODULE, SAFE + attr, 2, "workspace lint")
+
+    def test_layout_literals(self):
+        self.put(MODULE, SAFE + """
+#[repr(C, align(64))]
+struct Block { marker: u8 }
+#[repr(u8)]
+enum Status { Fresh = 0, Stale = 3, Invalid = 0xff }
+fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
+""")
+        self.assertEqual(check_tree(self.root), [])
+        for text in ("let range = 0..5;", "type Row = Table<4>;", "static Value: u8 = 3;",
+                     "enum Payload { Data([u8; 4]) }"):
+            self.reject(MODULE, SAFE + text, 2, "named const")
+
     def test_exports(self):
         for export in (VALUE, POINTER, POINTER.replace("readable_bytes", "exclusive_state::<Volume>"),
                        POINTER.replace("ForeignBoundary::readable_bytes(&input)",
