@@ -18,6 +18,17 @@ let
 
   # Musl cross-compiler for building static userspace binaries (DOOM, etc.).
   muslCC = pkgs.pkgsCross.musl64.stdenv.cc;
+
+  # Pinned Rust 1.94.1 with the kernel, loader and host targets (nix/rust-toolchain.nix).
+  rustToolchain = import ./nix/rust-toolchain.nix { inherit pkgs; };
+  # Only the toolchain's own binaries go on PATH. The overlay's derivation
+  # propagates gcc-wrapper and binutils (its default host linker), which
+  # would otherwise shadow cc, c++, ld, ar and friends for the C++ build.
+  # Host Rust links with hostCC instead (CARGO_TARGET_..._LINKER below).
+  rustToolchainBin = pkgs.runCommandLocal "brook-rust-toolchain-bin" { } ''
+    mkdir -p $out/bin
+    for tool in ${rustToolchain}/bin/*; do ln -s "$tool" $out/bin/; done
+  '';
 in
 pkgs.mkShellNoCC {
   name = "brook-dev";
@@ -36,6 +47,11 @@ pkgs.mkShellNoCC {
 
     pkgs.cmake
     pkgs.ninja
+
+    # Rust port: pinned toolchain, header generator and coverage driver.
+    rustToolchainBin
+    pkgs.rust-cbindgen
+    pkgs.cargo-llvm-cov
 
     # Runtime / testing
     pkgs.qemu
@@ -90,6 +106,15 @@ pkgs.mkShellNoCC {
     # Python ctypes does not discover Nix store libraries through ldconfig.
     export BROOK_IMAGE_LZ4_LIBRARY="${pkgs.lib.getLib pkgs.lz4}/lib/liblz4.so.1"
     export BROOK_EXT2_LIBRARY="${pkgs.lib.getLib pkgs.e2fsprogs}/lib/libext2fs.so.2"
+
+    # Rust port (PLAN.md 1.2): CMake uses these exact binaries, never a
+    # rustup rustc from /run/current-system/sw/bin; Cargo never fetches.
+    export BROOK_CARGO="${rustToolchain}/bin/cargo"
+    export BROOK_RUSTC="${rustToolchain}/bin/rustc"
+    export CARGO_NET_OFFLINE=true
+    # Host-target Rust (cargo test, brook_rust_host) links with the same
+    # wrapped Clang+libc++ as the C++ host tests.
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${hostCC}/bin/cc"
 
     echo "Brook dev shell ready (Clang $(clang --version | head -1))"
   '';
