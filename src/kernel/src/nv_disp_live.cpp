@@ -3487,7 +3487,7 @@ int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const 
         if (free<0) return -11;
         NvPrimeRef(prime);
         g_directScanout[head][free]={prime,client,address,
-            WmCaptureProtectionEpoch()?0:epoch,SessionLockCaptureEpoch(),f.flipLogN,stride,uint8_t(blockHeight)};
+            WmCaptureProtectionEpoch()?0:epoch,SessionLockCaptureEpoch(),f.flipLogN,stride,NvCeVideoBlockHeight(block,blockHeight)};
         g_directAdmission.NoteClient(head);
         if (f.PresentClient(LiveFlipper::kFirstClient+free,image)<0) {
             // A channel failure may have reached scanout. Confirm fallback
@@ -3684,7 +3684,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             NvGlassLogRefusal(NvGlassRefusal::SourceModifier,NvGlassStage::Present,-22,head);
             return -22;
         }
-        blockHeight=heightLog2+1;
+        blockHeight=NvCeVideoBlockHeight(true,heightLog2);
     }else{
         const uint64_t extent=uint64_t(height-1)*stride+width*4;
         if(!NvPrimeLinearVram(prime,extent,&video) || !video ||

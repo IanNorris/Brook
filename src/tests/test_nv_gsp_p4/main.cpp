@@ -981,28 +981,39 @@ int main(int argc, char** argv) {
         readback.video_src = video;
         assert(r.CePresentOnce(cp, readback, {}, &bytes) == 0 && !cp.broken); // pitch required
         readback.video_pitch = pitch;
+        readback.video_block_height = brook::NvCeVideoBlockHeight(false, 0);
         assert(r.CePresentOnce(cp, readback, {}, &bytes) == 1 && bytes == uint64_t(width)*height*4);
         for (uint32_t y = 0; y < height; ++y)
             for (uint32_t x = 0; x < width; ++x)
                 assert(pixels[y*width+x] == 0xffab0000u+y*(2*width)+x);
-        // One 64-byte GOB per column, three visible GOB rows within two block rows.
-        // Write each tiled input pixel at the fake GPU's independently checked byte offset.
+        // Cross into the second GOB column. Within a single column the
+        // offsets can agree even when the retained frame's height is wrong.
+        constexpr uint32_t tiledWidth = 17, blockPitch = 128;
         const uint64_t blockVideo = video - 0x8000;
-        const uint32_t blockPitch = 64;
-        for (uint32_t y = 0; y < height; ++y)
-            for (uint32_t x = 0; x < width; ++x) {
-                const uint32_t xb=x*4, rowInGob=y%8;
-                const uint32_t offset=(y/16)*1024+((y%16)/8)*512+
-                    (xb/32)*256+(rowInGob/2)*64+((xb%32)/16)*32+(rowInGob%2)*16+xb%16;
-                r.gpu.SetVram32(blockVideo+offset,0x00cd0000u+y*width+x);
-            }
-        readback.video_src=blockVideo;
-        readback.video_pitch=blockPitch;
-        readback.video_block_height=2;
-        assert(r.CePresentOnce(cp, readback, {}, &bytes) == 1 && bytes == uint64_t(width)*height*4);
-        for (uint32_t y = 0; y < height; ++y)
-            for (uint32_t x = 0; x < width; ++x)
-                assert(pixels[y*width+x] == 0xffcd0000u+y*width+x);
+        DmaRegion tiledCapture{};
+        assert(r.arena(tiledWidth * height * 4, &tiledCapture));
+        readback.readback_phys = tiledCapture.bus;
+        readback.width = tiledWidth;
+        readback.video_src = blockVideo;
+        readback.video_pitch = blockPitch;
+        const auto* tiledPixels = reinterpret_cast<const uint32_t*>(tiledCapture.cpu);
+        for (uint32_t log2 = 0; log2 <= 5; ++log2) {
+            const uint32_t rows = 8u << log2;
+            const uint32_t pattern = 0x00cd0000u + (log2 << 12);
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < tiledWidth; ++x) {
+                    const uint32_t xb = x * 4, rowInGob = y % 8;
+                    const uint32_t offset = (y / rows) * rows * blockPitch + (xb / 64) * rows * 64 +
+                        ((y % rows) / 8) * 512 + ((xb % 64) / 32) * 256 + (rowInGob / 2) * 64 +
+                        ((xb % 32) / 16) * 32 + (rowInGob % 2) * 16 + xb % 16;
+                    r.gpu.SetVram32(blockVideo + offset, pattern + y * tiledWidth + x);
+                }
+            readback.video_block_height = brook::NvCeVideoBlockHeight(true, log2);
+            assert(r.CePresentOnce(cp, readback, {}, &bytes) == 1 && bytes == uint64_t(tiledWidth)*height*4);
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < tiledWidth; ++x)
+                    assert(tiledPixels[y*tiledWidth+x] == 0xff000000u + pattern + y*tiledWidth+x);
+        }
         readback.video_src=cp.in.si.usable_hi-4;
         assert(r.CePresentOnce(cp, readback, {}, &bytes) == 0 && !cp.broken);
 
