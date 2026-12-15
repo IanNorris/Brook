@@ -5528,6 +5528,33 @@ static bool MatchLogLevel(const char* name, LogLevel* out)
 // Fixed-buffer replies: no dependency on a userspace printf implementation.
 using BridgeReply = BridgeReplyBuffer<DebugChannelSend>;
 
+static const char* PtePhaseName(PteTimingPhase phase) {
+    const char* phases[]={"idle","running","stopped","expired","limit","clock_error"};
+    return phases[static_cast<unsigned>(phase)];
+}
+
+static void DebugPteHashCommand(const char* cmd,uint32_t len) {
+    if(!DebugChannelReplyAuthenticated()){
+        DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
+    }
+    PteHashCommand op=PteHashCommand::Status;
+    bool valid=true;
+    for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+    if(NetStrEq(cmd,"pte hash legacy"))op=PteHashCommand::Legacy;
+    else if(NetStrEq(cmd,"pte hash mixed"))op=PteHashCommand::Mixed;
+    else if(!NetStrEq(cmd,"pte hash status"))valid=false;
+    if(!valid){DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;}
+    PteHashSnapshot s{};
+    const bool ok=VmmPteHash(op,s);
+    BridgeReply r;
+    r.text("{\"pte_hash_api\":1,\"ok\":");r.text(ok?"true":"false");
+    r.text(",\"mode\":");r.quoted(s.mixed?"mixed":"legacy");
+    r.text(",");r.field("generation",s.generation);
+    r.text(",\"timing_phase\":");r.quoted(PtePhaseName(s.timingPhase));
+    r.text(",");r.field("timing_generation",s.timingGeneration);
+    r.text("}\n");r.send();
+}
+
 static void DebugPteTimingCommand(const char* cmd,uint32_t len) {
     if(!DebugChannelReplyAuthenticated()){
         DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
@@ -5548,10 +5575,9 @@ static void DebugPteTimingCommand(const char* cmd,uint32_t len) {
     PteTimingSnapshot s{};
     const bool ok=VmmPteTiming(op,expected,s);
     // The snapshot was copied before formatting. No bridge work under the lock.
-    const char* phases[]={"idle","running","stopped","expired","limit","clock_error"};
     BridgeReply r;
     r.text("{\"pte_timing_api\":1,\"ok\":");r.text(ok?"true":"false");
-    r.text(",\"phase\":");r.quoted(phases[static_cast<unsigned>(s.phase)]);
+    r.text(",\"phase\":");r.quoted(PtePhaseName(s.phase));
     r.text(",");r.field("generation",s.generation);
     r.text(",");r.field("duration_limit_ns",PteTimingDurationNs);
     r.text(",");r.field("read_limit",PteTimingReads);
@@ -7107,6 +7133,9 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     }
     else if (StrStartsWith(cmd,"pte timing ")) {
         DebugPteTimingCommand(cmd,len);
+    }
+    else if (StrStartsWith(cmd,"pte hash ")) {
+        DebugPteHashCommand(cmd,len);
     }
     else if (NetStrEq(cmd, "mapping timing on") || NetStrEq(cmd, "mapping timing off") ||
              NetStrEq(cmd, "mapping timing reset") || NetStrEq(cmd, "mapping timing status")) {

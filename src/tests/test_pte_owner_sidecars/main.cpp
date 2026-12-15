@@ -1,8 +1,66 @@
 #include "memory/pte_owner_sidecars.h"
 #include <cassert>
+#include <initializer_list>
 using namespace brook;
+static void dualIndex() {
+    // Every PFN's low byte cancels the two bytes above it in the legacy
+    // hash. The multiply-high distribution is independently enumerated.
+    constexpr unsigned count=512;
+    const auto table=[](uint64_t i){return ((i<<8)|((i^(i>>8))&255))<<12;};
+    static PteOwnerSidecars::Page pages[count];
+    PteOwnerSidecars::MixedIndex index;
+    PteOwnerSidecars dir(index);
+    assert(!dir.Mixed());
+    for(unsigned i=1;i<=count;++i){
+        assert(dir.SetMixed(i&1));
+        assert(dir.Install(table(i),&pages[i-1]));
+        assert(dir.Set(table(i),511,uint16_t(1023+i)));
+    }
+    PteOwnerSidecars::Page spare{};
+    spare.used=7;
+    for(bool mixed: {false,true,false}){
+        assert(dir.SetMixed(mixed) && dir.Mixed()==mixed);
+        unsigned total=0,maxDepth=0;
+        for(unsigned i=1;i<=count;++i){
+            unsigned probes=0;uint16_t owner=0;
+            assert(dir.Read(table(i),511,owner,&probes) && owner==1023+i);
+            assert(mixed || probes==count+1-i);
+            assert(dir.Find(table(i))==&pages[i-1]);
+            assert(!dir.Install(table(i),&spare) && spare.used==7);
+            total+=probes;
+            if(maxDepth<probes)maxDepth=probes;
+        }
+        assert(total==(mixed?833:131328) && maxDepth==(mixed?4:512));
+    }
+    // Remove in a permutation, alternating the selected chain. Reuse each
+    // physical frame and sidecar, and search both lists after every recycle.
+    for(unsigned k=0;k<count;++k){
+        const unsigned i=1+(k*157)%count;
+        const uint64_t key=table(i);
+        assert(dir.SetMixed(k&1) && !dir.RemoveEmpty(key));
+        auto* p=dir.Remove(key);
+        assert(p==&pages[i-1] && !p->next && !p->mixedNext && !p->tablePhysical);
+        assert(!dir.Find(key) && dir.SetMixed(!dir.Mixed()) && !dir.Find(key));
+        assert(dir.Install(key,p) && !p->used);
+        uint16_t owner=99;
+        assert(!dir.Read(key,511,owner) && owner==99);
+        assert(dir.Set(key,0,65534) && dir.SetMixed(!dir.Mixed()));
+        assert(dir.Read(key,0,owner) && owner==65534);
+        dir.Clear(key,0);
+        assert(dir.RemoveEmpty(key)==p && !dir.Remove(key));
+    }
+    for(bool mixed: {true,false}){
+        assert(dir.SetMixed(mixed));
+        for(unsigned i=1;i<=count;++i){
+            unsigned probes=1;
+            assert(!dir.Find(table(i),&probes) && probes==0);
+        }
+    }
+}
 int main(){
     PteOwnerSidecars store;PteOwnerSidecars::Page a{},b{},spare{};uint16_t value=42;
+    assert(!store.SetMixed(true) && !store.Mixed() && store.SetMixed(false));
+    dualIndex();
     assert(!store.Install(0,&a) && !store.Install(1,&a) && !store.Set(0x1000,0,1023));
     assert(store.Install(0x1000,&a) && !store.Install(0x1000,&spare));
     assert(!store.Read(0x1000,0,value) && value==42);

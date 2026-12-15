@@ -21,4 +21,14 @@ struct PteTimingSnapshot {
 // Stop and Clear require a matching generation. Clear only consumes a frozen
 // window. Neither Status nor Arm overwrites outstanding observations.
 bool VmmPteTiming(PteTimingCommand command,uint64_t expected,PteTimingSnapshot& out);
+
+// Selection applies only to the user directory. A timing window reserves
+// its selection from Arm through Clear, including every frozen phase.
+enum class PteHashCommand { Status, Legacy, Mixed };
+struct PteHashSnapshot {
+    uint64_t generation,timingGeneration;
+    PteTimingPhase timingPhase;
+    bool mixed;
+};
+bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out);
 }

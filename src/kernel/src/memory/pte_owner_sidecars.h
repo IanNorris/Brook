@@ -14,29 +14,59 @@ public:
     struct Page {
         Page* next;
         uint64_t tablePhysical;
+        Page* mixedNext;
         unsigned used;
         uint16_t owner[Slots];
     };
     static_assert(sizeof(Page)<=4096,"owner sidecar must fit one page");
+    // Optional, private to one directory for its entire lifetime. Both
+    // indexes point at the same owner slots and use the same domain lock.
+    class MixedIndex {
+        friend class PteOwnerSidecars;
+        Page* buckets[Buckets]{};
+    public:
+        constexpr MixedIndex()=default;
+        MixedIndex(const MixedIndex&)=delete;
+        MixedIndex& operator=(const MixedIndex&)=delete;
+    };
 private:
     Page* buckets_[Buckets]{};
+    MixedIndex* const mixedIndex_=nullptr;
+    bool mixed_=false;
     static unsigned Hash(uint64_t table) {
         auto page=table>>12;return unsigned((page^(page>>8)^(page>>16))&(Buckets-1));
     }
+    static unsigned MixedHash(uint64_t table) {
+        static_assert(Buckets==256);
+        // Keep the high byte of the wrapping 64-bit PFN product.
+        return unsigned(((table>>12)*0x9e3779b97f4a7c15ULL)>>56);
+    }
     static bool ValidTable(uint64_t table) {return table && !(table&4095);}
-public:
-    PteOwnerSidecars()=default;
-    PteOwnerSidecars(const PteOwnerSidecars&)=delete;
-    PteOwnerSidecars& operator=(const PteOwnerSidecars&)=delete;
-    Page* Find(uint64_t table,unsigned* probes=nullptr) const {
+    template<Page* Page::*Link>
+    static Page* Search(Page* p,uint64_t table,unsigned* probes) {
         unsigned visits=0;
-        Page* p=ValidTable(table)?buckets_[Hash(table)]:nullptr;
-        for(;p;p=p->next){
+        for(;p;p=p->*Link){
             ++visits;
             if(p->tablePhysical==table)break;
         }
         if(probes)*probes=visits;
         return p;
+    }
+public:
+    constexpr PteOwnerSidecars()=default;
+    constexpr explicit PteOwnerSidecars(MixedIndex& index):mixedIndex_(&index){}
+    PteOwnerSidecars(const PteOwnerSidecars&)=delete;
+    PteOwnerSidecars& operator=(const PteOwnerSidecars&)=delete;
+    bool Mixed() const {return mixed_;}
+    bool SetMixed(bool enabled) {
+        if(enabled && !mixedIndex_)return false;
+        mixed_=enabled;
+        return true;
+    }
+    Page* Find(uint64_t table,unsigned* probes=nullptr) const {
+        if(!ValidTable(table)){if(probes)*probes=0;return nullptr;}
+        if(mixed_)return Search<&Page::mixedNext>(mixedIndex_->buckets[MixedHash(table)],table,probes);
+        return Search<&Page::next>(buckets_[Hash(table)],table,probes);
     }
     // Spare is an exclusively owned page. Returns false on invalid input or a
     // duplicate key without consuming/changing the supplied page.
@@ -46,7 +76,15 @@ public:
         spare->tablePhysical=table;
         spare->used=0;
         for(auto& owner:spare->owner)owner=Empty;
-        spare->next=buckets_[bucket];buckets_[bucket]=spare;return true;
+        spare->next=buckets_[bucket];
+        buckets_[bucket]=spare;
+        spare->mixedNext=nullptr;
+        if(mixedIndex_){
+            auto& head=mixedIndex_->buckets[MixedHash(table)];
+            spare->mixedNext=head;
+            head=spare;
+        }
+        return true;
     }
     // A high-owner publication is allowed only after successful preflight.
     // Set rejects invalid input without changing existing owner metadata.
@@ -81,8 +119,23 @@ public:
         if(!ValidTable(table))return nullptr;
         auto** link=&buckets_[Hash(table)];
         while(*link && (*link)->tablePhysical!=table)link=&(*link)->next;
+        Page** other=nullptr;
+        if(mixedIndex_){
+            other=&mixedIndex_->buckets[MixedHash(table)];
+            while(*other && (*other)->tablePhysical!=table)other=&(*other)->mixedNext;
+            // Retirement must never recycle a frame still in either index.
+            if(*other!=*link)__builtin_trap();
+        }
         if(!*link)return nullptr;
-        auto* p=*link;*link=p->next;p->next=nullptr;p->tablePhysical=0;return p;
+        auto* p=*link;
+        if(other){
+            *other=p->mixedNext;
+            p->mixedNext=nullptr;
+        }
+        *link=p->next;
+        p->next=nullptr;
+        p->tablePhysical=0;
+        return p;
     }
 };
 }

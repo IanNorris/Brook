@@ -3181,11 +3181,17 @@ static void wideOwnerRoundTrip() {
     auto ordinaryPage=PmmAllocPage();CHECK(ordinaryPage);
     CHECK(VmmTryMapPage(ordinary,va,ordinaryPage,flags,MemTag::User,1023)==VmmMapResult::Mapped);
     CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);
+    PteHashSnapshot hash{};
+    CHECK(VmmPteHash(PteHashCommand::Status,hash) && !hash.mixed && !hash.generation);
+    CHECK(VmmPteHash(PteHashCommand::Legacy,hash) && !hash.generation);
+    CHECK(!VmmPteHash(static_cast<PteHashCommand>(99),hash) && !hash.generation);
     {
         PteTimingSnapshot obs{};
         CHECK(VmmPteTiming(PteTimingCommand::Status,0,obs) && obs.phase==PteTimingPhase::Idle);
         CHECK(VmmPteTiming(PteTimingCommand::Arm,0,obs) && obs.phase==PteTimingPhase::Running);
         const auto id=obs.generation;CHECK(id);
+        CHECK(!VmmPteHash(PteHashCommand::Mixed,hash) && !hash.mixed && !hash.generation);
+        CHECK(VmmPteHash(PteHashCommand::Status,hash) && hash.timingPhase==PteTimingPhase::Running && hash.timingGeneration==id);
         CHECK(!VmmPteTiming(PteTimingCommand::Arm,0,obs));
         CHECK(!VmmPteTiming(PteTimingCommand::Clear,id,obs));
         CHECK(!VmmPteTiming(PteTimingCommand::Stop,id+1,obs));
@@ -3196,6 +3202,7 @@ static void wideOwnerRoundTrip() {
         uint64_t seen=0;
         CHECK(VmmCountRangeLeaves(experiment,va.raw(),va.raw()+4*pageSize,&seen) && seen==4);
         CHECK(VmmPteTiming(PteTimingCommand::Stop,id,obs) && obs.phase==PteTimingPhase::Stopped);
+        CHECK(!VmmPteHash(PteHashCommand::Mixed,hash) && hash.timingPhase==PteTimingPhase::Stopped && hash.timingGeneration==id);
         CHECK(obs.plain.locks==1 && !obs.plain.lookups);
         CHECK(obs.escaped.locks==2 && obs.escaped.lookups==2 && obs.escaped.probes>=2);
         CHECK(obs.range.locks==1 && obs.range.lookups==3 && obs.range.probes>=3);
@@ -3207,6 +3214,17 @@ static void wideOwnerRoundTrip() {
         CHECK(!VmmPteTiming(PteTimingCommand::Clear,id+1,obs));
         CHECK(VmmPteTiming(PteTimingCommand::Clear,id,obs) && obs.phase==PteTimingPhase::Idle);
         CHECK(!obs.generation && !obs.range.lookups && !obs.escaped.locks);
+        CHECK(VmmPteHash(PteHashCommand::Mixed,hash) && hash.mixed && hash.generation==1);
+        CHECK(VmmPteHash(PteHashCommand::Mixed,hash) && hash.generation==1 && !hash.timingGeneration);
+        CHECK(VmmPteTiming(PteTimingCommand::Arm,0,obs));
+        CHECK(!VmmPteHash(PteHashCommand::Legacy,hash) && hash.mixed && hash.generation==1);
+        CHECK(VmmReadOwnedLeaf(experiment,high).owner==4096); // kernel still excluded
+        CHECK(VmmReadOwnedLeaf(experiment,va+3*pageSize).owner==4096);
+        CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);
+        CHECK(VmmPteTiming(PteTimingCommand::Stop,obs.generation,obs));
+        CHECK(obs.escaped.locks==2 && obs.escaped.lookups==2 && obs.escaped.probes>=2);
+        CHECK(!VmmPteHash(PteHashCommand::Legacy,hash) && hash.mixed && hash.generation==1);
+        CHECK(VmmPteTiming(PteTimingCommand::Clear,obs.generation,obs));
     }
     CHECK(((VmmReadLeaf(experiment,va+3*pageSize)&PTE_PID_MASK)>>PTE_PID_SHIFT)==1023);
     CHECK(VmmTryMapPage(experiment,va+4*pageSize,pages[0],flags,MemTag::User,4097)==VmmMapResult::InvalidAddress);
@@ -3234,6 +3252,7 @@ static void wideOwnerRoundTrip() {
     failFrameAfter=-1;CHECK(VmmDetachOwnedPage(experiment,va).owner==4096);
     for(auto page:pages)PmmUnrefPage(page);
     const auto oldRoot=experiment.pml4;VmmDestroyUserPageTable(experiment);
+    CHECK(VmmPteHash(PteHashCommand::Legacy,hash) && !hash.mixed && hash.generation==2);
     auto reused=VmmCreateUserPageTable();CHECK(reused && reused.pml4==oldRoot);
     auto reusedPage=PmmAllocPage();CHECK(reusedPage);
     CHECK(VmmTryMapPage(reused,va,reusedPage,flags,MemTag::User,1023)==VmmMapResult::Mapped);
@@ -3244,7 +3263,10 @@ static void wideOwnerRoundTrip() {
         CHECK(VmmReadOwnedLeaf(ordinary,va).owner==1023);++reads;
     }});
     while(!reads.load())std::this_thread::yield();
-    for(unsigned i=0;i<32;++i){auto transient=VmmCreateUserPageTable();CHECK(transient);VmmDestroyUserPageTable(transient);}
+    for(unsigned i=0;i<32;++i){
+        CHECK(VmmPteHash((i&1)?PteHashCommand::Legacy:PteHashCommand::Mixed,hash) && hash.generation==3+i);
+        auto transient=VmmCreateUserPageTable();CHECK(transient);VmmDestroyUserPageTable(transient);
+    }
     running=false;reader.join();CHECK(reads.load());
     VmmDestroyUserPageTable(ordinary);
     CHECK(VmmLeafPhysical(VmmDetachPage(kernel,high))==shared);PmmUnrefPage(shared);
@@ -3651,5 +3673,9 @@ int main(int argc,char** argv) {
     const auto cleanup=ProcessGetCleanupStatus();
     CHECK(!cleanup.liveUserAddressSpaces&&!cleanup.queuedProcesses&&!cleanup.queuedAddressSpaces&&!cleanup.activeFinalizers);
     pageableOwnerRoundTrip();moduleAllocationRollback();kernelAliasLocking();ownerSidecarLifetime();wideOwnerRoundTrip();wideOwnerCow();wideOwnerMove();protectPreservesConcurrentHardwareBits(false);protectPreservesConcurrentHardwareBits(true);wideOwnerProtection();vmallocIntegration();
+    PteHashSnapshot hash{};
+    CHECK(VmmPteHash(PteHashCommand::Mixed,hash) && hash.mixed);
+    ownerSidecarLifetime();wideOwnerCow();wideOwnerMove();wideOwnerProtection();
+    CHECK(VmmPteHash(PteHashCommand::Legacy,hash) && !hash.mixed);
     std::puts("VMM LEAF PASS install/detach races=64 concurrent-cow=32 retirement/OOM/in-place/reuse");
 }

@@ -53,9 +53,31 @@ static IrqSpinLock g_userPtLock;
 // Exact owners are keyed by L1 frame and slot. The kernel's shared upper
 // tables use a separate directory so the two page-table lock domains cannot
 // race. Kernel tables persist, while a user L1's sidecar retires with its frame.
-static PteOwnerSidecars g_userOwnerSidecars, g_kernelOwnerSidecars;
+static PteOwnerSidecars::MixedIndex g_userMixedIndex;
+static PteOwnerSidecars g_userOwnerSidecars(g_userMixedIndex);
+static PteOwnerSidecars g_kernelOwnerSidecars;
 static_assert(PteOwnerSidecars::Escape==PTE_OWNER_ESCAPE);
 #include "pte_owner_timing.inc"
+
+bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out) {
+    static uint64_t generation=0;
+    const auto irq=IrqSpinLockAcquire(&g_userPtLock);
+    bool ok=command==PteHashCommand::Status;
+    if((command==PteHashCommand::Legacy || command==PteHashCommand::Mixed) &&
+       g_ptTiming.phase==PteTimingPhase::Idle){
+        // Both lists remain populated. Never walk or reorder them on a switch.
+        const bool mixed=command==PteHashCommand::Mixed;
+        if(mixed==g_userOwnerSidecars.Mixed())ok=true;
+        else if(generation!=~uint64_t(0) && g_userOwnerSidecars.SetMixed(mixed)){
+            ++generation;
+            ok=true;
+        }
+    }
+    out={generation,g_ptTiming.generation,g_ptTiming.phase,g_userOwnerSidecars.Mixed()};
+    IrqSpinLockRelease(&g_userPtLock,irq);
+    return ok;
+}
+
 // The kernel's PML4 physical address, captured at init time.
 static PhysicalAddress g_kernelCR3{};
 static uint64_t g_directMapEnd;
