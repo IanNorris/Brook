@@ -9,6 +9,7 @@
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
 #include "nv_glass_slot_evidence.h"
+#include "nv_glass_extra_fallback.h"
 #include <cstring>
 #include <cstdio>
 #include "nv_glass_policy_transaction.h"
@@ -514,6 +515,99 @@ static void TestStaticBar1Cadence(bool extra)
         const auto ceTarget=f.Back(0);
         assert(!f.ScanoutOwns(0)&&StaticDisplayAlias(f.surf[0].vram,SurfBytes(f.surf[0])));
         assert(ceTarget!=0&&f.Present(0)==0);
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
+static void TestExtraFallback()
+{
+    using namespace brook::nvbar1;
+    using Guard=brook::NvGlassExtraFallback;
+    DRig g;
+    g.r0->base.isoLimit=kGlassExtraLimit-1;
+    g.r1->cfg.base.isoLimit=kGlassExtraLimit-1;
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    struct Provider {
+        bool active=true,ceInflight=false;
+        unsigned nbuf=4;
+        uint64_t vram[4]{},linkEpoch=8;
+    } p[2];
+    for(unsigned h=0;h<2;++h) {
+        auto& f=g.d->f[h];auto fourth=f.surf[0];
+        fourth.vram=kApertureBytes+h*kScanoutSlot;
+        f.SetFourth(fourth);
+        p[h].vram[3]=fourth.vram;
+    }
+
+    // An idle gap, stale raster, failed link, ownership change, in-flight
+    // transfer or uncertain provider must never be treated as progress.
+    static_assert(!Guard::Admitted(false,0) && !Guard::Admitted(true,0));
+    static_assert(!Guard::Admitted(false,1) && Guard::Admitted(true,1));
+    enum Fault { None, Copy, Capture, Link, Raster, Idle, Owner, Epoch, Route,
+                 Rollback, Success, Detached, Layout, Clock, Uncertain, Slot, Count };
+    for(unsigned fault=0;fault<Count;++fault) {
+        Guard guard{};
+        unsigned checked=0;
+        for(unsigned n=0;n<=5;++n) {
+            Guard::Sample s{};
+            s.owner=1;s.display=2;s.serial=9;s.nowUs=1000+25000*n;
+            for(unsigned h=0;h<2;++h) {
+                auto& f=g.d->f[h];
+                f.st.frames=n;
+                p[h].ceInflight=fault==Copy && h==1;
+                const bool capture=fault==Capture && h==0;
+                f.clientUncertain=fault==Uncertain;
+                const auto saved=p[h].vram[3];
+                if(fault==Slot)p[h].vram[3]=0;
+                s.heads[h]=Guard::Observe(f,p[h],fault!=Link,capture);
+                assert(p[h].vram[3]==(fault==Slot?0:saved));
+                p[h].vram[3]=saved;
+                f.clientUncertain=false;
+            }
+            if(fault==Raster)s.heads[0].rasterWraps=0;
+            if(fault==Idle && n>2)s.nowUs+=1000000;
+            if(fault==Owner && n>2)s.owner=4;
+            if(fault==Epoch && n>2)s.heads[0].link++;
+            if(fault==Route && n>2)s.heads[1].route++;
+            if(fault==Layout && n>2)s.display++;
+            if(fault==Clock && n==3)s.nowUs=0;
+            if(fault==Rollback && n>2)s.serial=8;
+            if(fault==Success && n==3)guard.Cancel(0);
+            const bool changed=guard.Refused(0,s,[&](){++checked;return fault!=Detached;});
+            assert(changed==(fault==None && n==5));
+        }
+        assert(guard.limited==(fault==None) && checked==(fault==None || fault==Detached));
+    }
+    for(unsigned h=0;h<2;++h) {
+        auto& f=g.d->f[h];auto& loadv=g.c.loadvManual[h];loadv=100;
+        const auto fourth=f.surf[3].vram;
+        assert(f.Present(1)==0 && f.Present(3)==1);
+        const auto replaced=f.st.replaced;
+        assert(f.Back(0,true)<0 && f.queued==3 && f.st.replaced==replaced);
+        ++loadv;assert(f.Poll()==FlipState::Armed && f.armed==3 && f.front==1);
+        assert(f.Back(0,true)==2 && f.armed==3);
+        ++loadv;assert(f.Poll()==FlipState::Idle && f.front==3 && f.retired==1);
+        assert(f.Back(0,true)==2 && f.front==3);
+        assert(f.Present(2)==0);
+        ++loadv;assert(f.Poll()==FlipState::Idle && f.front==2 && f.retired==3);
+        assert(f.Back(0,true)==1 && f.retired==3);
+        ++loadv;assert(f.Back(0,true)==1 && f.retired==-1);
+        assert(f.Present(1)==0);
+        assert(f.Back(0)==3 && f.Back(0,true)<0);
+        assert(f.Present(3)==1);
+        assert(f.Back(0,true)<0 && f.queued==3);
+        ++loadv;assert(f.Poll()==FlipState::Armed && f.armed==3);
+        ++loadv;assert(f.Poll()==FlipState::Idle && f.front==3);
+        ++loadv;assert(f.Back(0,true)==1);
+        assert(f.Present(1)==0 && f.Present(2)==1);
+        assert(f.Back(0,true)<0 && f.queued==2 && f.st.replaced==replaced);
+        ++loadv;assert(f.Poll()==FlipState::Armed && f.armed==2);
+        assert(f.nbuf==4 && p[h].nbuf==4 && f.surf[3].vram==fourth && p[h].vram[3]==fourth);
+        ++loadv;assert(f.Poll()==FlipState::Idle);
     }
     g.c.manualLoadv=false;
     g.d->Quiesce();
@@ -1735,6 +1829,7 @@ int main(){
     TestGlassPerHeadDamageExtraSlots(true);
     TestGlassRegionalAcknowledgement();
     TestLateWindowUpdateKeepsFront();
+    TestExtraFallback();
     TestStaticBar1Fallback();
     TestStaticBar1Cadence(false);TestStaticBar1Cadence(true);
     TestCaptureTimeoutDoesNotInterruptPresent();

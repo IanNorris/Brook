@@ -40,6 +40,8 @@
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
 #include "nv_glass_slot_evidence.h"
+#include "nv_glass_extra_fallback.h"
+#include "boot_stick.h"
 #include "../../shared/gpu_output_abi.h"
 #include "../../shared/nv_block_linear.h"
 #include "nv_drm.h"
@@ -331,6 +333,7 @@ bool ConfigureHead(){
 // Any failure: the driver has already put A/"DAVE" back on screen (head 0) or taken head 1
 // down, so returning <0 lets the GOP copy take over / removes output 1.
 using LiveFlipper=nvdisp::NvWindowFlipper<LiveBackend>;
+NvGlassExtraFallback g_extraFallback;  // AUX owned, one-way for this boot
 uint64_t g_glassExtraVram=0;  // boot-lifetime, under nv-aux; never CPU mapped
 
 struct NvPresenterState{
@@ -3616,6 +3619,34 @@ RtxPairingVisiblePrompt NvGlassReadPairingPrompt(const RtxPairingNvLease& lease)
 
 #endif
 
+// Only a returning, changed regional handoff can provide stall evidence.
+// No lock acquisition or disk I/O here. The caller holds AUX. A hard stop,
+// unknown provider ownership or a stopped raster needs attended recovery.
+static bool NoteExtraRefusalLocked(uint32_t head, const NvGlassDamageUpdate& damage) {
+    NvGlassExtraFallback::Sample s{};
+    s.owner=damage.owner;s.display=damage.display;s.serial=damage.serial;
+    // Handoff only. The attended trial must remain unconfirmed. Never
+    // query disk or take the boot-stick mutex from a presentation.
+    if(!NvGlassExtraFallback::Admitted(BootStickBootedTrial(),g_glassExtraVram) ||
+       !DesktopNvRendererOwnedBy(s.owner) ||
+       !g_backend.StaticBar1() || !__atomic_load_n(&g_dpWatchEnabled,__ATOMIC_ACQUIRE) ||
+       !TscClockAvailable()){
+        g_extraFallback.Cancel(head);return false;
+    }
+    s.nowUs=g_backend.nowUs();
+    const bool busy=g_glassCopyHead<NvGlassHeads || g_glassCaptureSlot>=0 ||
+        g_ceStopPending || g_glassUncertainHead<NvGlassHeads || g_softwareUncertainDestination>=0;
+    for(unsigned h=0;h<NvGlassHeads;++h) {
+        const bool trained=NvGlassReadyLocked(h) && !g_dpReconnect[h].paused &&
+            !DpHeadHeld(h) && g_dpWatch[h].state==nvdisp::DpLinkState::Trained;
+        s.heads[h]=NvGlassExtraFallback::Observe(g_driver.f[h],g_presenter[h],trained,busy);
+    }
+    return g_extraFallback.Refused(head,s,[&](){
+        return DpRouteAttached(0) && DpHpd(0) && DpRouteAttached(1) && DpHpd(1) &&
+               DesktopNvRendererOwnedBy(s.owner);
+    });
+}
+
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
                        const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,
@@ -3669,6 +3700,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
     NvGlassStage stage=NvGlassStage::Present;
     uint32_t detail=0;
     NvGlassSlotEvidence slots;
+    bool extraRefused=false;
     const auto refuseHead=[&](NvGlassStage where){
         refusal=NvGlassHeadRefusalLocked(head);
         stage=where;
@@ -3720,8 +3752,9 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         preserveGop=preserveGop || (head==0 && pairingRaster);
 #endif
         const int8_t excluded=preserveGop?0:-1;
-        const int8_t bb=f.Back(excluded);
+        const int8_t bb=f.Back(excluded,g_extraFallback.limited);
         if(bb<0||!SlotWritableLocked(head,bb,true)){
+            extraRefused=bb==3 || (bb<0 && f.ScanoutOwns(3));
             static uint64_t lastSlotMarker[NvGlassHeads]{};
             uint64_t now;
             if(bb<0 && timing.generation && ReadStableElapsedClockNs(&now) &&
@@ -3802,6 +3835,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             // but is still healthy. Keep the Glass lease and let the renderer retry:
             // EOPNOTSUPP here handed the head to the software presenter, which then
             // flipped an older kernel scene between Glass frames (int30e arms b/c/c').
+            extraRefused=bb==3 && !ticket;
             if(++p.glassCeRefused<=4)
                 KPrintf("nv-display: Glass CE copy declined head=%u slot=%d vram=%lx\n",
                         head,int(bb),(unsigned long)p.vram[bb]);
@@ -3910,7 +3944,16 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         NoteFrame(p);
         return 0;
     }();
+    bool reduced=false;
+    if(g_glassExtraVram && !g_extraFallback.limited) {
+        if(extraRefused && result==-11 && damage && damage->owner==owner &&
+           damage->display==display && !fullscreenCopy && !policyMarker && !replacementGeneration)
+            reduced=NoteExtraRefusalLocked(head,*damage);
+        else g_extraFallback.Cancel(head);
+    }
     NvAuxRelease(lock);
+    if(reduced)
+        KPrintf("nv-glass: trial fallback head=%u frame=%lu eligible=1,2 slot3=reserved\n",head,epoch);
     if (slots.ns && timing.generation==CursorTimingMode())
         slots.Emit(KPrintf,head,timing.generation,epoch);
     if (timing.generation) CursorTimingEndStall(timing,CursorStallStage::PresentHandoff,int(head),epoch,result);
