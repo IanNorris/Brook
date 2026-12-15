@@ -59,6 +59,8 @@ const brook::GpuAppOps* g_gpuApp;
 using harness::g_net;
 
 namespace brook {
+// wait_stats.cpp formats bridge replies through this; neither test reads them, so drop them (Debug builds keep the reference).
+void DebugChannelSend(const char*) {}
 // Filesystem: every lookup fails, so open stops at the first one, unless a
 // test opts in to brokered synthetic paths (/dev/tty and friends).
 int ProcessFsSnapshot(Process*,FsSnapshot*) { ++harness::g_snapshots;return harness::g_syntheticPathsOnly?0:-ENOENT; }

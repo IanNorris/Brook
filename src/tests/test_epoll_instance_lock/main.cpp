@@ -75,6 +75,8 @@ static unsigned g_epollFrees;
 extern "C" void* kmalloc(uint64_t size) { return calloc(1, size ? size : 1); }
 extern "C" void kfree(void* p) { free(p); }
 namespace brook {
+// wait_stats.cpp formats bridge replies through this; neither test reads them, so drop them (Debug builds keep the reference).
+void DebugChannelSend(const char*) {}
 uint32_t HidrawReady(HidrawFile*, uint32_t, HidrawObserve) { return 0; }
 void HidrawTraceFallback(HidrawFile*, uint32_t, HidrawObserve) {}
 extern "C" void SerialPrintf(const char*, ...) {}
