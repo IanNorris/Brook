@@ -127,6 +127,8 @@ add_host_test(test_agent_status_wait "${BROOK_ROOT}/src/kernel/src/agent_status.
 target_compile_definitions(test_agent_status_wait PRIVATE BROOK_HOST_TEST)
 target_compile_options(test_agent_status_wait PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_ssd_trim_plan)
+add_host_test(test_ext2_trim_split)
+target_compile_options(test_ext2_trim_split PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_ssd_trim_plan PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 # BROOK_SYSTEM admission geometry (usb_system.cpp), up to the grown 3759 groups.
 add_host_test(test_large_ext2_geometry)

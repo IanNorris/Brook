@@ -129,6 +129,30 @@ inline bool AtaEncodeTrimEntry(uint8_t* entry, TrimRange range)
     return true;
 }
 
+// The plan must be sorted, non-overlapping and every range allowed, so a
+// rejected plan never reaches the device.
+inline bool TrimPlanOrderedAndAllowed(const TrimRange* ranges, uint32_t count,
+                                      TrimRange partition, const TrimRange* reserved,
+                                      uint32_t reservedCount)
+{
+    uint64_t previousEnd = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ranges[i].lba < previousEnd ||
+            !TrimRangeAllowed(ranges[i], partition, reserved, reservedCount))
+            return false;
+        previousEnd = ranges[i].lba + ranges[i].sectors;
+    }
+    return true;
+}
+
+// Zero-fills the tail of the last payload block so stale entries from an
+// earlier submission are never read as ranges.
+inline void TrimPadPayload(uint8_t* scratch, uint32_t usedEntries, uint32_t blocks)
+{
+    for (uint32_t i = usedEntries * TrimEntryBytes; i < blocks * TrimPayloadBlockBytes; ++i)
+        scratch[i] = 0;
+}
+
 // Validate the complete immutable plan before handing any payload to the
 // caller. The scratch space is reusable DMA storage owned by the caller.
 template<class Submit>
@@ -142,14 +166,8 @@ bool TrimVisitPayloads(const TrimRange* ranges, uint32_t count,
         payloadBlocks = identifyLimit;
     if (!scratch || !payloadBlocks || (count && !ranges))
         return false;
-
-    uint64_t previousEnd = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (ranges[i].lba < previousEnd ||
-            !TrimRangeAllowed(ranges[i], partition, reserved, reservedCount))
-            return false;
-        previousEnd = ranges[i].lba + ranges[i].sectors;
-    }
+    if (!TrimPlanOrderedAndAllowed(ranges, count, partition, reserved, reservedCount))
+        return false;
 
     constexpr uint32_t entriesPerBlock = TrimPayloadBlockBytes / TrimEntryBytes;
     const uint32_t capacity = payloadBlocks * entriesPerBlock;
@@ -173,8 +191,7 @@ bool TrimVisitPayloads(const TrimRange* ranges, uint32_t count,
     if (!used)
         return true;
     const uint32_t blocks = (used + entriesPerBlock - 1) / entriesPerBlock;
-    for (uint32_t i = used * TrimEntryBytes; i < blocks * TrimPayloadBlockBytes; ++i)
-        scratch[i] = 0;
+    TrimPadPayload(scratch, used, blocks);
     return submit(uint16_t(blocks));
 }
 
