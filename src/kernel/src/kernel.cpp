@@ -484,6 +484,20 @@ namespace brook { void UsbSystemPrepareDesktopHome() { PrepareDesktopHome(); } }
 // Non-static so the scheduler can update syscallStack on context switch.
 KernelCpuEnv* g_kernelEnv = nullptr;
 
+// BSP boot stack, in 4 KB pages (the stack switch in KernelMainBody). It
+// carries the whole boot chain, including the VFS mounts. Debug (-O0) builds
+// give every local and every temporary its own slot: VfsMountConfigureAs
+// reserves about 26 KB (three value-initialised MountEntry temporaries) and
+// Ext2OpenBacking about 6 KB, so 32 KB overflowed into the guard page while
+// mounting ext2 (task #69). Measured Debug high-water mark at "BOOT: complete"
+// in QEMU: about 38 KB, so 128 KB leaves over 3x headroom. Release frames
+// share slots and keep 32 KB.
+#if defined(BROOK_DEBUG)
+static constexpr uint64_t BOOT_STACK_PAGES = 32; // 128 KB
+#else
+static constexpr uint64_t BOOT_STACK_PAGES = 8;  // 32 KB
+#endif
+
 // TSC at the first kernel instruction; read by boot_timing.cpp.
 extern "C" { uint64_t g_kernelEntryTsc = 0; }
 
@@ -557,7 +571,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // is contiguous with other kernel data, so we can't safely unmap below it.
     // VmmAllocPages gives us fresh pages; we skip mapping the first page (guard).
     {
-        constexpr uint64_t STACK_PAGES = 8;   // 32 KB
+        constexpr uint64_t STACK_PAGES = BOOT_STACK_PAGES; // size and why: see BOOT_STACK_PAGES
         constexpr uint64_t GUARD_PAGES = 1;   // 4 KB unmapped guard
         constexpr uint64_t TOTAL_PAGES = STACK_PAGES + GUARD_PAGES;
 
