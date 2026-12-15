@@ -1,0 +1,99 @@
+# Build a crate of the rust/ Cargo workspace as a static library and expose it
+# as an IMPORTED STATIC target that C/C++ targets link like any other library.
+#
+#   brook_rust_staticlib(<target> CRATE <crate> TRIPLE <triple> PROFILE <profile>
+#                        [ENVIRONMENT NAME=VALUE ...])
+#
+# Cargo owns the Rust dependency graph; CMake only reruns it when a file in
+# Cargo's dep-info (.d) or a workspace manifest changed, so a no-change build
+# does nothing. The toolchain is the pinned nix-shell one (BROOK_CARGO, see
+# shell.nix); a different rustc fails configure rather than producing objects
+# the reviewed unsafe and link audits never saw.
+
+include_guard(GLOBAL)
+
+# The one Rust version the build accepts. Bump together with shell.nix.
+set(BROOK_RUST_VERSION "1.94.1")
+
+if(NOT DEFINED BROOK_ROOT)
+    message(FATAL_ERROR "BrookRust.cmake needs BROOK_ROOT")
+endif()
+set(BROOK_RUST_WORKSPACE "${BROOK_ROOT}/rust")
+
+if(NOT BROOK_CARGO AND DEFINED ENV{BROOK_CARGO})
+    set(BROOK_CARGO "$ENV{BROOK_CARGO}")
+endif()
+if(NOT BROOK_CARGO)
+    find_program(BROOK_CARGO cargo)
+endif()
+if(NOT BROOK_CARGO OR NOT EXISTS "${BROOK_CARGO}")
+    message(FATAL_ERROR "Rust: cargo not found. Build inside nix-shell (shell.nix sets BROOK_CARGO).")
+endif()
+set(BROOK_CARGO "${BROOK_CARGO}" CACHE FILEPATH "Pinned cargo used for the Rust static libraries")
+
+# rustc sits next to the pinned cargo; asking cargo would honour rustup overrides.
+get_filename_component(_brook_cargo_directory "${BROOK_CARGO}" DIRECTORY)
+find_program(BROOK_RUSTC rustc HINTS "${_brook_cargo_directory}" NO_DEFAULT_PATH)
+if(NOT BROOK_RUSTC)
+    message(FATAL_ERROR "Rust: no rustc next to ${BROOK_CARGO}")
+endif()
+execute_process(COMMAND "${BROOK_RUSTC}" -V
+    OUTPUT_VARIABLE _brook_rustc_version
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _brook_rustc_result)
+if(NOT _brook_rustc_result EQUAL 0 OR NOT _brook_rustc_version MATCHES "^rustc ${BROOK_RUST_VERSION} ")
+    message(FATAL_ERROR
+        "Rust: ${BROOK_RUSTC} reports '${_brook_rustc_version}', need rustc ${BROOK_RUST_VERSION}. "
+        "Build inside nix-shell.")
+endif()
+message(STATUS "Rust: ${_brook_rustc_version} (${BROOK_CARGO})")
+
+# Shared by every Rust library of this build tree so crates compile once.
+set(BROOK_RUST_TARGET_DIRECTORY "${CMAKE_BINARY_DIR}/rust")
+
+# Inputs Cargo reads that its dep-info does not list.
+set(BROOK_RUST_MANIFESTS
+    "${BROOK_RUST_WORKSPACE}/Cargo.toml"
+    "${BROOK_RUST_WORKSPACE}/Cargo.lock"
+    "${BROOK_RUST_WORKSPACE}/.cargo/config.toml")
+file(GLOB _brook_rust_crate_manifests "${BROOK_RUST_WORKSPACE}/*/Cargo.toml")
+list(APPEND BROOK_RUST_MANIFESTS ${_brook_rust_crate_manifests})
+
+function(brook_rust_staticlib target)
+    cmake_parse_arguments(PARSE_ARGV 1 ARG "" "CRATE;TRIPLE;PROFILE" "ENVIRONMENT")
+    foreach(required CRATE TRIPLE PROFILE)
+        if(NOT ARG_${required})
+            message(FATAL_ERROR "brook_rust_staticlib(${target}): ${required} is required")
+        endif()
+    endforeach()
+
+    set(output_directory "${BROOK_RUST_TARGET_DIRECTORY}/${ARG_TRIPLE}/${ARG_PROFILE}")
+    set(archive "${output_directory}/lib${ARG_CRATE}.a")
+    # Cargo writes this next to the archive; it lists every source rustc read.
+    set(dep_info "${output_directory}/lib${ARG_CRATE}.d")
+
+    add_custom_command(
+        OUTPUT "${archive}"
+        COMMAND ${CMAKE_COMMAND} -E env
+                "CARGO_TARGET_DIR=${BROOK_RUST_TARGET_DIRECTORY}"
+                ${ARG_ENVIRONMENT}
+                "${BROOK_CARGO}" build --offline --locked
+                    --package "${ARG_CRATE}"
+                    --target "${ARG_TRIPLE}"
+                    --profile "${ARG_PROFILE}"
+        # Cargo leaves a fresh archive untouched; touch it so the build tool
+        # does not rerun the step for an input that did not change the output.
+        COMMAND ${CMAKE_COMMAND} -E touch "${archive}"
+        DEPFILE "${dep_info}"
+        DEPENDS ${BROOK_RUST_MANIFESTS}
+        WORKING_DIRECTORY "${BROOK_RUST_WORKSPACE}"
+        COMMENT "Rust: cargo build ${ARG_CRATE} (${ARG_TRIPLE}, ${ARG_PROFILE})"
+        USES_TERMINAL
+        VERBATIM)
+    add_custom_target(${target}_cargo DEPENDS "${archive}")
+
+    add_library(${target} STATIC IMPORTED GLOBAL)
+    set_target_properties(${target} PROPERTIES IMPORTED_LOCATION "${archive}")
+    add_dependencies(${target} ${target}_cargo)
+    set_property(GLOBAL APPEND PROPERTY BROOK_RUST_ARCHIVES "${archive}")
+endfunction()

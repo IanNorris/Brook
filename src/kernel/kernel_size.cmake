@@ -15,3 +15,11 @@ if(LIMIT GREATER 0)
 else()
     message(STATUS "kernel size: ${size} B (${whole}.${frac} MiB), no limit")
 endif()
+
+# The Rust archive's size is not the kernel's share (the link pulls only the
+# referenced members, and --gc-sections trims those); it is printed so a jump
+# in what Cargo produces is visible next to the guard.
+if(RUST_ARCHIVE AND EXISTS "${RUST_ARCHIVE}")
+    file(SIZE "${RUST_ARCHIVE}" rust_size)
+    message(STATUS "rust archive: ${rust_size} B (${RUST_ARCHIVE})")
+endif()

@@ -1034,6 +1034,27 @@ if(BROOK_KERNEL_OPTIMIZE_SIZE)
     target_compile_options(kernel PRIVATE "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-Os>")
 endif()
 
+# Rust: brook_kernel as a static library. CMake puts <LINK_LIBRARIES> after the
+# objects (kernel toolchain), so only archive members the C++ references are
+# pulled in, and --gc-sections drops the rest.
+include("${BROOK_ROOT}/cmake/BrookRust.cmake")
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(BROOK_KERNEL_RUST_PROFILE "kernel-dev")
+else()
+    set(BROOK_KERNEL_RUST_PROFILE "kernel-release")
+endif()
+set(BROOK_KERNEL_RUST_ENVIRONMENT "")
+if(BROOK_KERNEL_OPTIMIZE_SIZE)
+    list(APPEND BROOK_KERNEL_RUST_ENVIRONMENT "CARGO_PROFILE_KERNEL_RELEASE_OPT_LEVEL=s")
+endif()
+brook_rust_staticlib(brook_rust_kernel
+    CRATE brook_kernel
+    TRIPLE x86_64-unknown-none
+    PROFILE "${BROOK_KERNEL_RUST_PROFILE}"
+    ENVIRONMENT ${BROOK_KERNEL_RUST_ENVIRONMENT})
+target_link_libraries(kernel PRIVATE brook_rust_kernel)
+get_target_property(BROOK_KERNEL_RUST_ARCHIVE brook_rust_kernel IMPORTED_LOCATION)
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "" FORCE)
 
 # Size guard: one kernel must fit the smallest hardware slot. The generic Dell
@@ -1052,13 +1073,17 @@ endif()
 set(KERNEL_CAPABILITIES_SCRIPT "${BROOK_ROOT}/scripts/kernel_capabilities.py")
 set(KERNEL_CAPABILITIES_JSON "${CMAKE_CURRENT_BINARY_DIR}/kernel-capabilities.json")
 set(KERNEL_INIT_ARRAY_SCRIPT "${BROOK_ROOT}/scripts/check_kernel_init_array.py")
+set(KERNEL_SEGMENTS_SCRIPT "${BROOK_ROOT}/scripts/check_kernel_segments.py")
 set_property(TARGET kernel APPEND PROPERTY LINK_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/linker.ld" "${KERNEL_CAPABILITIES_SCRIPT}" "${KERNEL_INIT_ARRAY_SCRIPT}")
+    "${CMAKE_CURRENT_SOURCE_DIR}/linker.ld" "${KERNEL_CAPABILITIES_SCRIPT}" "${KERNEL_INIT_ARRAY_SCRIPT}"
+    "${KERNEL_SEGMENTS_SCRIPT}")
 add_custom_command(TARGET kernel POST_BUILD
     BYPRODUCTS "${KERNEL_CAPABILITIES_JSON}"
     # The kernel never runs .init_array: dynamically initialized globals
     # would stay zero (see kernel_constinit.h). Fail the link instead.
     COMMAND ${BROOK_PYTHON3} "${KERNEL_INIT_ARRAY_SCRIPT}" "$<TARGET_FILE:kernel>"
+    # The GOT Rust brings stays read-only; no orphan or unwind sections slip in.
+    COMMAND ${BROOK_PYTHON3} "${KERNEL_SEGMENTS_SCRIPT}" "$<TARGET_FILE:kernel>"
     COMMAND ${BROOK_PYTHON3} "${KERNEL_CAPABILITIES_SCRIPT}"
             "$<TARGET_FILE:kernel>" --output "${KERNEL_CAPABILITIES_JSON}"
     COMMAND ${BROOK_PYTHON3} "${BROOK_ROOT}/scripts/gen_ksym_table.py"
@@ -1067,6 +1092,7 @@ add_custom_command(TARGET kernel POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E rm "${KSYM_TABLE_CPP}.tmp"
     COMMAND ${CMAKE_COMMAND} -DKERNEL_ELF=$<TARGET_FILE:kernel>
             -DLIMIT=$<IF:$<CONFIG:Release>,${BROOK_KERNEL_SIZE_LIMIT},0>
+            -DRUST_ARCHIVE=${BROOK_KERNEL_RUST_ARCHIVE}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/kernel_size.cmake"
     COMMENT "Generating kernel symbol address table (rebuild to link it in)"
     VERBATIM
