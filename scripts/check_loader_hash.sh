@@ -12,6 +12,10 @@
 # Usage: scripts/check_loader_hash.sh [--base REF] [--control] <candidate>
 #   --base REF   compare against REF instead of merge-base(candidate, rust/integration)
 #   --control    rebuild the base twice even when it is cached (determinism control)
+#   --check-manifests BASE_MANIFEST CANDIDATE_MANIFEST
+#                validate two recorded manifests and compare them exactly as the
+#                real check does, without building anything (known-bad controls:
+#                src/tests/test_check_scripts/test_loader_hash.py)
 #
 # Both sides are built in one fixed scratch worktree path and one fixed build
 # path, so path-dependent output (__FILE__, debug paths) is identical by
@@ -55,16 +59,24 @@ usage() {
 BaseReference=""
 ForceControl=0
 Candidate=""
+ManifestsOnly=0
+BaseManifest=""
+CandidateManifest=""
 while (($#)); do
     case "$1" in
         --base) BaseReference="${2:?--base needs a ref}"; shift 2 ;;
         --control) ForceControl=1; shift ;;
+        --check-manifests)
+            ManifestsOnly=1
+            BaseManifest="${2:?--check-manifests needs two manifests}"
+            CandidateManifest="${3:?--check-manifests needs two manifests}"
+            shift 3 ;;
         -h|--help) usage ;;
         -*) echo "unknown option $1" >&2; usage ;;
         *) [[ -z "$Candidate" ]] || usage; Candidate="$1"; shift ;;
     esac
 done
-[[ -n "$Candidate" ]] || usage
+(( ManifestsOnly )) || [[ -n "$Candidate" ]] || usage
 
 if [[ -n "${BROOK_LOADER_GATE_DIR:-}" ]]; then
     GateDirectory="$BROOK_LOADER_GATE_DIR"
@@ -80,13 +92,16 @@ mkdir -p "$GateDirectory" "$CacheDirectory"
 
 git_repo() { git -C "$CheckoutRoot" "$@"; }
 
-CandidateSha="$(git_repo rev-parse --verify "$Candidate^{commit}")" || {
-    echo "cannot resolve candidate $Candidate" >&2; exit "$UsageExit"; }
-if [[ -n "$BaseReference" ]]; then
-    BaseSha="$(git_repo rev-parse --verify "$BaseReference^{commit}")"
-else
-    BaseSha="$(git_repo merge-base "$CandidateSha" "$IntegrationBranch")" || {
-        echo "no merge-base between $CandidateSha and $IntegrationBranch" >&2; exit "$UsageExit"; }
+CandidateSha="" BaseSha=""
+if (( ! ManifestsOnly )); then
+    CandidateSha="$(git_repo rev-parse --verify "$Candidate^{commit}")" || {
+        echo "cannot resolve candidate $Candidate" >&2; exit "$UsageExit"; }
+    if [[ -n "$BaseReference" ]]; then
+        BaseSha="$(git_repo rev-parse --verify "$BaseReference^{commit}")"
+    else
+        BaseSha="$(git_repo merge-base "$CandidateSha" "$IntegrationBranch")" || {
+            echo "no merge-base between $CandidateSha and $IntegrationBranch" >&2; exit "$UsageExit"; }
+    fi
 fi
 
 # --- Shipping loader configurations -----------------------------------------
@@ -279,6 +294,22 @@ validate_manifest() {
     fi
 }
 
+# The comparison the real check ends with, shared with --check-manifests.
+compare_manifests() {
+    diff -u "$1" "$2"
+}
+
+if (( ManifestsOnly )); then
+    validate_manifest "$BaseManifest"
+    validate_manifest "$CandidateManifest"
+    if compare_manifests "$BaseManifest" "$CandidateManifest"; then
+        echo "loader-hash: OK: manifests identical"
+        exit 0
+    fi
+    echo "loader-hash: FAIL: a shipping loader differs between the manifests" >&2
+    exit "$DifferExit"
+fi
+
 base_cache="$CacheDirectory/$BaseSha-$ConfigurationKey"
 if [[ ! -f "$base_cache/manifest.txt" || "$ForceControl" == 1 ]]; then
     echo "loader-hash: building merge-base ${BaseSha:0:12} twice (determinism control)"
@@ -308,7 +339,7 @@ echo "loader-hash: building candidate ${CandidateSha:0:12}"
 prepare_source "$CandidateSha"
 candidate_output="$GateDirectory/candidate"
 build_loaders "$candidate_output"
-if diff -u "$base_cache/manifest.txt" "$candidate_output/manifest.txt"; then
+if compare_manifests "$base_cache/manifest.txt" "$candidate_output/manifest.txt"; then
     echo "loader-hash: OK: $(grep -c "\.efi$" "$candidate_output/manifest.txt") shipping loaders identical to ${BaseSha:0:12}"
     exit 0
 fi

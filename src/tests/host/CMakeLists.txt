@@ -2218,3 +2218,16 @@ if(DEFINED ENV{BROOK_CARGO})
     set_tests_properties(rust_policy_controls rust_registry_controls rust_coverage_controls
         PROPERTIES LABELS rust)
 endif()
+
+# Known-bad controls for the gate scripts: each makes its check fail on purpose and expects the
+# exit status and message of that failure class (kernel segment check, stale interface header,
+# golden verify, loader-hash comparison on synthetic manifests). They need the dev shell's
+# clang, ld.lld, cbindgen and cargo, and fail rather than skip when a tool is missing.
+if(DEFINED ENV{BROOK_CARGO})
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    foreach(CONTROL kernel_segments interface_header golden_verify loader_hash)
+        add_test(NAME check_${CONTROL}_controls COMMAND "${Python3_EXECUTABLE}" -B
+            "${BROOK_ROOT}/src/tests/test_check_scripts/test_${CONTROL}.py")
+        set_tests_properties(check_${CONTROL}_controls PROPERTIES LABELS "rust;loader" TIMEOUT 300)
+    endforeach()
+endif()
