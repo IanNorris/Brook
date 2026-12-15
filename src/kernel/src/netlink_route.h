@@ -335,11 +335,11 @@ public:
     }
     // Complete framing must validate before any socket queue publication.
     int build(const void* input,uint32_t length,uint32_t port,const InterfaceView* interfaces,uint32_t count,bool privateSetup=false) {
-        const auto* bytes = static_cast<const uint8_t*>(input);
+        const auto* requestBytes = static_cast<const uint8_t*>(input);
         for (uint32_t pos = 0; pos < length;) {
             const uint32_t remaining = length - pos;
             RequestView request{};
-            if (!readRequest(bytes + pos, remaining, request)) return InvalidRequest;
+            if (!readRequest(requestBytes + pos, remaining, request)) return InvalidRequest;
             replyToRequest(request, port, interfaces, count, privateSetup);
             if (failed) return NoBufferSpace; // Never report a truncated or missing DONE as success.
             if (request.header.length == remaining) return 0;
