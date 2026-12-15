@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["shared", "kernel", "loader"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+# Constants are TitleCase by house rule (CODE-RULES section 8).
+non_upper_case_globals = "allow"
+
+# Kernel profiles. Panic is abort everywhere: the kernel has no unwinder.
+[profile.kernel-dev]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+overflow-checks = true
+panic = "abort"
+
+[profile.kernel-release]
+inherits = "release"
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Host builds of the FFI layer for tests that link against C++.
+[profile.host-ffi]
+inherits = "dev"
+panic = "abort"
