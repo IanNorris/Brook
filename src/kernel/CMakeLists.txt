@@ -336,6 +336,7 @@ add_executable(kernel
     src/panic.cpp
     src/panic_test_reset.cpp
     src/panic_qr.cpp
+    src/rust_runtime.cpp
     src/debug_pairing_sheet.cpp
     src/debug_pairing_desktop.cpp
     src/base45.cpp

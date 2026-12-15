@@ -8,10 +8,3 @@ pub mod exports;
 pub mod memory;
 #[allow(non_snake_case)]
 pub mod runtime;
-
-// Placeholder so the staticlib links; the runtime task replaces it.
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
-}
