@@ -10,10 +10,13 @@
 //   no arguments        compare mode: the suite's Compare function draws cases
 //                       (edge values first, then CaseCount() random cases) and
 //                       calls CHECK_PARITY on each;
-//   --golden <file>     replay mode: every record of a golden captured from C++
-//                       (scripts/rust_golden.py) is handed to the suite's Replay
-//                       function, which decodes the inputs, runs Rust and
-//                       re-encodes the record; it must equal the golden record.
+//   --golden <file> --sha256 <hex>
+//                       replay mode: the file's sha256 must equal the digest recorded in
+//                       goldens/rust/GoldenDigests.sha256 (add_parity_test passes it), then every record of
+//                       a golden captured from C++ (scripts/rust_golden.py) is handed to the suite's Replay
+//                       function, which decodes the inputs, runs Rust and re-encodes the record; it must
+//                       equal the golden record. The digest is what makes a frozen golden tamper-evident
+//                       once the C++ that produced it is gone.
 //
 // Outputs are encoded with brook::golden::Record (GoldenWriter.h), the same
 // encoder the golden captures use, so a parity case and a golden record are the
@@ -28,6 +31,7 @@
 #include <vector>
 
 #include "GoldenWriter.h"
+#include "Sha256.h"
 
 namespace brook::parity {
 
@@ -60,7 +64,9 @@ inline uint64_t CaseCount() {
     char* end = nullptr;
     errno = 0;
     const unsigned long long value = std::strtoull(text, &end, 10);
-    if (errno != 0 || *end != '\0' || text[0] == '-' || text[0] == '+' || value == 0 || value > MaximumCaseCount) {
+    // strtoull skips leading whitespace and accepts a sign; only plain digits are a count.
+    const bool startsWithDigit = text[0] >= '0' && text[0] <= '9';
+    if (errno != 0 || *end != '\0' || !startsWithDigit || value == 0 || value > MaximumCaseCount) {
         Fail(std::string("BROOK_PARITY_CASES must be a decimal count from 1 to ") +
              std::to_string(MaximumCaseCount) + ", got '" + text + "'");
     }
@@ -187,9 +193,13 @@ struct GoldenFile {
     std::vector<Bytes> records;
 };
 
-constexpr size_t GoldenHeaderBytes = sizeof golden::GoldenMagic + golden::SourceDigestBytes + 8 + 8;
+// Widths of the header fields after the source digest, and of each record's length prefix.
+constexpr size_t GoldenSeedBytes = sizeof(uint64_t);
+constexpr size_t GoldenCountBytes = sizeof(uint64_t);
+constexpr size_t RecordLengthBytes = sizeof(uint32_t);
 constexpr size_t GoldenSeedOffset = sizeof golden::GoldenMagic + golden::SourceDigestBytes;
-constexpr size_t GoldenCountOffset = GoldenSeedOffset + 8;
+constexpr size_t GoldenCountOffset = GoldenSeedOffset + GoldenSeedBytes;
+constexpr size_t GoldenHeaderBytes = GoldenCountOffset + GoldenCountBytes;
 
 inline uint64_t LittleAt(const Bytes& bytes, size_t offset, size_t count) {
     uint64_t value = 0;
@@ -197,9 +207,10 @@ inline uint64_t LittleAt(const Bytes& bytes, size_t offset, size_t count) {
     return value;
 }
 
-// Loads and validates a golden; any framing problem is a usage failure with a
-// message, never a silent short replay.
-inline GoldenFile LoadGolden(const std::string& path) {
+// Loads and validates a golden; any framing problem or digest mismatch is a usage
+// failure with a message, never a silent short replay. expectedDigest is the
+// lower-case hex sha256 of the whole file.
+inline GoldenFile LoadGolden(const std::string& path, const std::string& expectedDigest) {
     FILE* file = std::fopen(path.c_str(), "rb");
     if (file == nullptr) Fail("cannot open golden " + path);
     Bytes data;
@@ -211,19 +222,25 @@ inline GoldenFile LoadGolden(const std::string& path) {
         Fail(path + ": not a golden file (bad magic or shorter than the header)");
     }
     GoldenFile golden;
-    golden.seed = LittleAt(data, GoldenSeedOffset, 8);
-    const uint64_t count = LittleAt(data, GoldenCountOffset, 8);
+    golden.seed = LittleAt(data, GoldenSeedOffset, GoldenSeedBytes);
+    const uint64_t count = LittleAt(data, GoldenCountOffset, GoldenCountBytes);
     size_t position = GoldenHeaderBytes;
     for (uint64_t index = 0; index < count; index++) {
-        if (data.size() - position < 4) Fail(path + ": truncated length of record " + std::to_string(index));
-        const uint64_t length = LittleAt(data, position, 4);
-        position += 4;
+        if (data.size() - position < RecordLengthBytes) Fail(path + ": truncated length of record " + std::to_string(index));
+        const uint64_t length = LittleAt(data, position, RecordLengthBytes);
+        position += RecordLengthBytes;
         if (data.size() - position < length) Fail(path + ": truncated body of record " + std::to_string(index));
         golden.records.emplace_back(data.begin() + position, data.begin() + position + length);
         position += length;
     }
     if (position != data.size()) Fail(path + ": " + std::to_string(data.size() - position) + " bytes after the last record");
     if (golden.records.empty()) Fail(path + ": golden has no records");
+    // Framing first: a flipped byte inside a record keeps the framing valid, so only the digest sees it.
+    const std::string actualDigest = Sha256Hex(data.data(), data.size());
+    if (actualDigest != expectedDigest) {
+        Fail(path + ": sha256 mismatch: recorded " + expectedDigest + ", file is " + actualDigest +
+             " (the golden changed; if that is intended, recapture and commit goldens/rust/GoldenDigests.sha256)");
+    }
     return golden;
 }
 
@@ -235,9 +252,9 @@ struct Suite {
     std::function<Record(const Bytes& goldenRecord)> replay;
 };
 
-inline int Replay(const Suite& suite, const std::string& path) {
+inline int Replay(const Suite& suite, const std::string& path, const std::string& expectedDigest) {
     if (!suite.replay) Fail("suite " + suite.name + " has no golden replay");
-    const GoldenFile golden = LoadGolden(path);
+    const GoldenFile golden = LoadGolden(path, expectedDigest);
     ParityRun run(suite.name + " golden", "golden", "rust", "record");
     for (const Bytes& record : golden.records) {
         Record goldenRecord;
@@ -249,8 +266,10 @@ inline int Replay(const Suite& suite, const std::string& path) {
 }
 
 inline int Main(int argc, char** argv, const Suite& suite) {
-    if (argc == 3 && std::strcmp(argv[1], "--golden") == 0) return Replay(suite, argv[2]);
-    if (argc != 1) Fail("usage: " + std::string(argv[0]) + " [--golden <file.bin>]");
+    if (argc == 5 && std::strcmp(argv[1], "--golden") == 0 && std::strcmp(argv[3], "--sha256") == 0) {
+        return Replay(suite, argv[2], argv[4]);
+    }
+    if (argc != 1) Fail("usage: " + std::string(argv[0]) + " [--golden <file.bin> --sha256 <hex digest>]");
     ParityRun run(suite.name, "cpp", "rust");
     suite.compare(run);
     return run.Finish();

@@ -3,6 +3,7 @@
 
   rust_golden.py capture <Module>   run the C++ capture program, write src/tests/goldens/rust/<Module>.bin
   rust_golden.py verify  <Module>   re-run it and compare byte for byte with the stored golden
+  rust_golden.py digests            check every golden against src/tests/goldens/rust/GoldenDigests.sha256
 
 The capture program is src/tests/goldens/capture/<Module>.cpp. Its
 `// golden-source: <path>` comment lines name the C++ files under test; those
@@ -22,6 +23,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CAPTURE_DIR = os.path.join(ROOT, "src/tests/goldens/capture")
 COMMON_DIR = os.path.join(ROOT, "src/tests/goldens/common")
 GOLDEN_DIR = os.path.join(ROOT, "src/tests/goldens/rust")
+# sha256sum format, one line per golden file. Parity replay checks a golden against it, so a frozen
+# golden cannot change without this file changing in the same commit.
+DIGEST_MANIFEST = os.path.join(GOLDEN_DIR, "GoldenDigests.sha256")
 
 HEADER_BYTES = 8 + 32 + 8 + 8
 MAGIC = b"BRKGOLD1"
@@ -114,16 +118,60 @@ def compare(golden, fresh):
     return None
 
 
+def file_sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def read_manifest():
+    entries = {}
+    if os.path.isfile(DIGEST_MANIFEST):
+        for line in open(DIGEST_MANIFEST).read().splitlines():
+            digest, _, name = line.partition("  ")
+            entries[name] = digest
+    return entries
+
+
+def write_manifest(entries):
+    with open(DIGEST_MANIFEST, "w") as stream:
+        for name in sorted(entries):
+            stream.write("%s  %s\n" % (entries[name], name))
+
+
+def check_digests():
+    entries = read_manifest()
+    names = sorted(n for n in os.listdir(GOLDEN_DIR) if n.endswith(".bin"))
+    problems = []
+    for name in names:
+        if name not in entries:
+            problems.append("%s has no digest in %s" % (name, os.path.basename(DIGEST_MANIFEST)))
+        elif entries[name] != file_sha256(os.path.join(GOLDEN_DIR, name)):
+            problems.append("%s: sha256 differs from the manifest (recapture, or revert the golden)" % name)
+    for name in sorted(set(entries) - set(names)):
+        problems.append("manifest lists %s, which does not exist" % name)
+    if problems:
+        print("golden digests MISMATCH:\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 1
+    print("golden digests OK: %d files" % len(names))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=["capture", "verify"])
-    ap.add_argument("module")
+    ap.add_argument("action", choices=["capture", "verify", "digests"])
+    ap.add_argument("module", nargs="?")
     args = ap.parse_args()
+    if args.action == "digests":
+        return check_digests()
+    if not args.module:
+        die("%s needs a module name" % args.action)
     golden_path = os.path.join(GOLDEN_DIR, args.module + ".bin")
     if args.action == "capture":
         os.makedirs(GOLDEN_DIR, exist_ok=True)
         run_capture(args.module, golden_path)
         _, records = parse(open(golden_path, "rb").read(), "capture")
+        entries = read_manifest()
+        entries[args.module + ".bin"] = file_sha256(golden_path)
+        write_manifest(entries)
         print("captured %d records to %s" % (len(records), os.path.relpath(golden_path, ROOT)))
         return 0
     if not os.path.isfile(golden_path):

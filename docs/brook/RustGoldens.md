@@ -7,6 +7,7 @@ A golden is a byte-exact record of what a C++ function did for a fixed corpus of
 - Stored golden: `src/tests/goldens/rust/<Module>.bin`.
 - `scripts/rust_golden.py capture <Module>` writes the golden. `verify <Module>` re-runs the capture and compares record by record, printing the first differing record in hex.
 - The golden header holds the sha256 of the C++ sources as provenance only. Verification ignores it, so a behaviour-preserving split does not invalidate goldens.
+- `src/tests/goldens/rust/GoldenDigests.sha256` records the sha256 of every stored golden (`sha256sum` format). `capture` updates it, so a changed golden shows up in the same commit; the `golden_digests` ctest (`rust_golden.py digests`) fails when a file and its line disagree. Parity replay checks the digest too, because once the C++ is deleted nothing else would notice a flipped input byte that leaves the record self-consistent.
 - `add_golden_test(NAME ... MODULE ...)` in `src/tests/host/CMakeLists.txt` registers the ctest (label `golden`).
 - Run inside `nix-shell`, which supplies the host compiler (`HOST_CXX`).
 - Capture programs must draw each random value in its own statement. Two RNG calls in one argument list are evaluated in compiler-dependent order, so clang and GCC would capture different corpora.
@@ -19,7 +20,7 @@ While a module has both a C++ and a Rust implementation, a parity test runs both
 - Encode each case with `golden::Record` (GoldenWriter.h), using one encoder function shared by the capture program and the parity test (see `selftest/ParitySelfTestCorpus.h`). Then a compare case and a golden record are the same bytes, and replay compares whole records.
 - `CHECK_PARITY(run, inputs, cppOutput, rustOutput)` compares two records. On the run's first difference it prints the case number, the source line, the inputs, and both outputs in hex from a few bytes before the first differing byte. The run fails if any case differs, and it reports how many did.
 - Case count: edge cases always run, followed by `BROOK_PARITY_CASES` random cases (default 20000). A value that is not a decimal count from 1 to 100000000 is refused, so a typo cannot silently run zero cases or run for hours.
-- `main` returns `brook::parity::Main(argc, argv, {name, Compare, Replay})`. With no arguments it compares C++ against Rust. `--golden <file>` decodes each golden record's inputs with `RecordReader`, runs Rust, and requires the re-encoded record to equal the golden one. A truncated or damaged golden, or one with extra bytes at the end, fails with a message rather than replaying a short file.
+- `main` returns `brook::parity::Main(argc, argv, {name, Compare, Replay})`. With no arguments it compares C++ against Rust. `--golden <file> --sha256 <digest>` (add_parity_test passes the digest from the manifest; replay is refused without one) checks the digest, decodes each golden record's inputs with `RecordReader`, runs Rust, and requires the re-encoded record to equal the golden one. A truncated or damaged golden, or one with extra bytes at the end, fails with a message rather than replaying a short file.
 - `add_parity_test(NAME ... SOURCES ... [RUST_LIBRARY ...] [GOLDEN <module>])` in `src/tests/host/CMakeLists.txt` registers `<name>` (labels `rust;parity`), `<name>_stress` (1000000 cases, label `stress`) and, with `GOLDEN`, `<name>_golden`. `RUST_LIBRARY` defaults to `brook_rust_host`.
 
 ### Self-test
@@ -35,6 +36,10 @@ While a module has both a C++ and a Rust implementation, a parity test runs both
 | `parity_control_wrong_twin` | the wrong twin fails, naming case 5 and output byte 12 with both outputs in hex |
 | `parity_control_wrong_twin_golden` | the wrong twin fails golden replay at the first record with shift 63 |
 | `parity_control_golden_truncate`, `_badmagic`, `_trailing` | damaged goldens are refused with a framing message |
+| `parity_control_golden_flipbyte` | a golden with one input byte flipped (framing intact) is refused with a sha256 mismatch |
+| `parity_control_golden_without_digest` | `--golden` without `--sha256` is refused |
+| `test_parity_sha256` | Sha256.h against the FIPS vectors, including the padding boundaries |
+| `golden_digests` | every golden matches GoldenDigests.sha256 |
 | `parity_control_case_count` | `BROOK_PARITY_CASES=20k` is refused |
 
 Each control runs through `src/tests/rust_parity/common/expect_failure.py`. A control passes only when the command exits non-zero, does not crash, and prints the expected message.

@@ -7,8 +7,8 @@ case count) are registered through this script:
   expect_failure.py --expect REGEX [--env NAME=VALUE ...]
                     [--damage SOURCE OUTPUT KIND] -- COMMAND ...
 
---damage writes a damaged copy of a golden first (KIND: truncate, badmagic or
-trailing). The control passes only when COMMAND exits non-zero AND its output
+--damage writes a damaged copy of a golden first (KIND: truncate, badmagic, trailing
+or flipbyte). The control passes only when COMMAND exits non-zero AND its output
 matches REGEX, so a crash or an unrelated error does not count.
 """
 import argparse
@@ -20,6 +20,8 @@ import sys
 # Bytes kept by "truncate": inside the first record of any golden (header is 56 bytes).
 TruncatedGoldenBytes = 60
 TrailingGarbage = b"\x00\x01"
+# A byte inside the first record: framing stays valid, only the digest can notice.
+FlippedByteOffset = 60
 
 
 def damage(source, output, kind):
@@ -30,6 +32,8 @@ def damage(source, output, kind):
         data = b"NOTGOLD!" + data[8:]
     elif kind == "trailing":
         data = data + TrailingGarbage
+    elif kind == "flipbyte":
+        data = data[:FlippedByteOffset] + bytes([data[FlippedByteOffset] ^ 1]) + data[FlippedByteOffset + 1:]
     else:
         sys.exit("expect_failure: unknown damage kind " + kind)
     with open(output, "wb") as stream:

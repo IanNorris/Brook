@@ -69,6 +69,11 @@ function(add_golden_test)
     set_tests_properties(${GOLDEN_NAME} PROPERTIES TIMEOUT 120 LABELS golden)
 endfunction()
 
+# Every golden's sha256 must match GoldenDigests.sha256, so a golden cannot change without the manifest.
+add_test(NAME golden_digests
+    COMMAND python3 "${BROOK_ROOT}/scripts/rust_golden.py" digests)
+set_tests_properties(golden_digests PROPERTIES LABELS golden)
+
 add_golden_test(NAME golden_brkvol_ext2_format MODULE brkvol_ext2_format)
 add_golden_test(NAME golden_ext2_extended_time MODULE ext2_extended_time)
 add_golden_test(NAME golden_netlink_route MODULE netlink_route)
@@ -2043,6 +2048,20 @@ endif()
 # EXECUTABLE_ONLY builds the program without registering tests (for controls).
 if(TARGET brook_rust_host)
     set(BROOK_PARITY_STRESS_CASES 1000000)
+    # The recorded sha256 of goldens/rust/<module>.bin, read at configure time; a changed manifest
+    # re-runs configure.
+    set(BROOK_GOLDEN_DIGESTS "${BROOK_ROOT}/src/tests/goldens/rust/GoldenDigests.sha256")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BROOK_GOLDEN_DIGESTS}")
+    function(brook_golden_digest MODULE OUTPUT_VARIABLE)
+        file(STRINGS "${BROOK_GOLDEN_DIGESTS}" lines REGEX "  ${MODULE}[.]bin$")
+        list(LENGTH lines count)
+        if(NOT count EQUAL 1)
+            message(FATAL_ERROR "GoldenDigests.sha256 needs exactly one entry for ${MODULE}.bin (run scripts/rust_golden.py capture ${MODULE})")
+        endif()
+        string(SUBSTRING "${lines}" 0 64 digest)
+        set(${OUTPUT_VARIABLE} "${digest}" PARENT_SCOPE)
+    endfunction()
+
     function(add_parity_test)
         cmake_parse_arguments(PARITY "EXECUTABLE_ONLY" "NAME;RUST_LIBRARY;GOLDEN" "SOURCES;DEFINITIONS" ${ARGN})
         if(NOT PARITY_NAME OR NOT PARITY_SOURCES)
@@ -2068,8 +2087,10 @@ if(TARGET brook_rust_host)
         set_tests_properties(${PARITY_NAME}_stress PROPERTIES LABELS "rust;parity;stress" TIMEOUT 1800
             ENVIRONMENT "BROOK_PARITY_CASES=${BROOK_PARITY_STRESS_CASES}")
         if(PARITY_GOLDEN)
+            brook_golden_digest(${PARITY_GOLDEN} PARITY_GOLDEN_DIGEST)
             add_test(NAME ${PARITY_NAME}_golden COMMAND ${PARITY_NAME}
-                --golden "${BROOK_ROOT}/src/tests/goldens/rust/${PARITY_GOLDEN}.bin")
+                --golden "${BROOK_ROOT}/src/tests/goldens/rust/${PARITY_GOLDEN}.bin"
+                --sha256 "${PARITY_GOLDEN_DIGEST}")
             set_tests_properties(${PARITY_NAME}_golden PROPERTIES LABELS "rust;parity;golden" TIMEOUT 300)
         endif()
     endfunction()
@@ -2105,6 +2126,7 @@ if(TARGET brook_rust_host)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(BROOK_PARITY_EXPECT_FAILURE "${BROOK_ROOT}/src/tests/rust_parity/common/expect_failure.py")
     set(BROOK_PARITY_SELFTEST_GOLDEN "${BROOK_ROOT}/src/tests/goldens/rust/parity_selftest.bin")
+    brook_golden_digest(parity_selftest BROOK_PARITY_SELFTEST_DIGEST)
     # name | expected message | expect_failure.py options and command
     function(add_parity_control CONTROL_NAME EXPECT)
         add_test(NAME ${CONTROL_NAME}
@@ -2118,20 +2140,33 @@ if(TARGET brook_rust_host)
     # The same wrong twin against the frozen golden.
     add_parity_control(parity_control_wrong_twin_golden
         "parity_selftest golden: first difference at record [0-9]+ [^\n]*output byte 12\n[^\n]*\n  golden [(]21 bytes[)]: [^\n]* 01 [0-9a-f ]+\n  rust +[(]21 bytes[)]: [^\n]* 00 5a 5a"
-        -- $<TARGET_FILE:parity_selftest_wrong_twin> --golden "${BROOK_PARITY_SELFTEST_GOLDEN}")
+        -- $<TARGET_FILE:parity_selftest_wrong_twin> --golden "${BROOK_PARITY_SELFTEST_GOLDEN}"
+        --sha256 "${BROOK_PARITY_SELFTEST_DIGEST}")
     # Damaged goldens fail with a framing message, never a short or silent replay.
-    foreach(damage truncate badmagic trailing)
+    foreach(damage truncate badmagic trailing flipbyte)
+        set(expected_flipbyte "sha256 mismatch")
         set(expected_truncate "truncated (length|body) of record")
         set(expected_badmagic "not a golden file")
         set(expected_trailing "bytes after the last record")
         add_parity_control(parity_control_golden_${damage} "${expected_${damage}}"
             --damage "${BROOK_PARITY_SELFTEST_GOLDEN}" "${CMAKE_CURRENT_BINARY_DIR}/parity_selftest_${damage}.bin" ${damage}
-            -- $<TARGET_FILE:parity_selftest> --golden "${CMAKE_CURRENT_BINARY_DIR}/parity_selftest_${damage}.bin")
+            -- $<TARGET_FILE:parity_selftest> --golden "${CMAKE_CURRENT_BINARY_DIR}/parity_selftest_${damage}.bin"
+            --sha256 "${BROOK_PARITY_SELFTEST_DIGEST}")
     endforeach()
+    # --golden without a digest is refused, not replayed unchecked.
+    add_parity_control(parity_control_golden_without_digest "usage:"
+        -- $<TARGET_FILE:parity_selftest> --golden "${BROOK_PARITY_SELFTEST_GOLDEN}")
+    # A leading space or sign is not a decimal count.
+    add_parity_control(parity_control_case_count_space "BROOK_PARITY_CASES must be a decimal count"
+        --env "BROOK_PARITY_CASES= 5" -- $<TARGET_FILE:parity_selftest>)
     # BROOK_PARITY_CASES sets the random-case count: 720 edge cases plus 5 random ones.
     add_test(NAME parity_selftest_case_count COMMAND parity_selftest)
     set_tests_properties(parity_selftest_case_count PROPERTIES LABELS "rust;parity"
         ENVIRONMENT "BROOK_PARITY_CASES=5" PASS_REGULAR_EXPRESSION "parity parity_selftest: OK, 725 cases")
+    # Sha256.h against the FIPS vectors.
+    add_host_test(test_parity_sha256)
+    target_compile_options(test_parity_sha256 PRIVATE "-iquote${BROOK_ROOT}/src/tests/rust_parity/common")
+    set_tests_properties(test_parity_sha256 PROPERTIES LABELS "rust;parity")
     # A malformed case count is refused, not read as 0 or as a prefix.
     add_parity_control(parity_control_case_count "BROOK_PARITY_CASES must be a decimal count"
         --env BROOK_PARITY_CASES=20k -- $<TARGET_FILE:parity_selftest>)
