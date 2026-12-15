@@ -20,11 +20,15 @@ import tomllib
 
 from rust_policy_source import Source
 
-SKIPPED_DIRECTORIES = {".git", "build", "target", "node_modules", "__pycache__", "third_party", "vendor"}
+# Skipped only at the top of the repository (build output, vendored code, the rust/ workspace). Below
+# src/ a directory with one of these names is an ordinary place for a crate to hide.
+SKIPPED_TOP_LEVEL = {".git", "build", "target", "node_modules", "third_party", "vendor", "rust"}
+SKIPPED_ANYWHERE = {".git", "__pycache__"}
+CARGO_OUTPUT = "target"
 TEST_ROOT = "src/tests/"
-# Export prefixes a test-only staticlib may use; none of them can collide with a kernel export,
-# whose names are brook_rust_<category>_<module>_<verb> with a category from docs/brook/categories.md.
-TEST_SYMBOL_PREFIXES = ("brook_rust_parity_", "brook_rust_fixture_", "brook_rust_test_")
+# Export prefixes a test-only staticlib may use. brook_rust_test_ is the kernel's own test-hook
+# namespace (for example brook_rust_test_runtime_panic), so a twin may not use it.
+TEST_SYMBOL_PREFIXES = ("brook_rust_parity_", "brook_rust_fixture_")
 # Known-bad controls for a scanner of the compiled objects. Each deliberately breaks a rule
 # above (an unprefixed export, hand-written assembly) so the scanner can be shown to catch it.
 KNOWN_BAD_FIXTURES = {"src/tests/test_rust_objects_audit/fixture"}
@@ -44,8 +48,9 @@ NON_VALUE = re.compile(r"\*\s*(?:const|mut)\b|&|\bfn\s*\(|\bdyn\b|\bimpl\b|\buns
 
 def crate_manifests(root):
     for directory, subdirs, names in os.walk(root):
-        subdirs[:] = [name for name in subdirs if name not in SKIPPED_DIRECTORIES
-                      and not (Path(directory) == root and name == "rust")]
+        top = Path(directory) == root
+        subdirs[:] = [name for name in subdirs
+                      if name not in SKIPPED_ANYWHERE and not (top and name in SKIPPED_TOP_LEVEL)]
         if "Cargo.toml" in names:
             yield Path(directory) / "Cargo.toml"
 
@@ -115,6 +120,49 @@ def check_source(source, relative_crate):
         source.error(0, "symbol attributes are allowed only as #[unsafe(no_mangle)] on pub extern \"C\" fn")
 
 
+def is_linkable(data):
+    return "package" in data and bool({"staticlib", "cdylib"} & set(data.get("lib", {}).get("crate-type", [])))
+
+
+def path_dependency_manifests(manifest, data, error):
+    """Manifests of the path dependencies; any other kind of dependency cannot be inspected."""
+    tables = [data] + list(data.get("target", {}).values())
+    for table in tables:
+        for name in DEPENDENCY_TABLES:
+            for dependency_name, dependency in table.get(name, {}).items():
+                if not (isinstance(dependency, dict) and "path" in dependency):
+                    error(f"test staticlib dependency {dependency_name} must be a path dependency; "
+                          "other sources cannot be checked against this policy")
+                    continue
+                yield (manifest.parent / dependency["path"]).resolve() / "Cargo.toml"
+
+
+def crate_closure(root, manifest, data, error):
+    """The crate and every path dependency outside rust/ (rust/ crates have their own policy)."""
+    seen = {manifest.resolve()}
+    pending = [(manifest, data)]
+    while pending:
+        current, current_data = pending.pop()
+        yield current, current_data
+        for dependency in path_dependency_manifests(current, current_data, error):
+            if dependency in seen or inside(dependency, (root / "rust").resolve()):
+                continue
+            if not inside(dependency, root.resolve()) or not dependency.exists():
+                error(f"path dependency {dependency} is missing or outside the repository")
+                continue
+            seen.add(dependency)
+            pending.append((dependency, tomllib.loads(dependency.read_text())))
+
+
+def source_files(directory):
+    for walked, subdirs, names in os.walk(directory):
+        subdirs[:] = [name for name in subdirs if name not in SKIPPED_ANYWHERE
+                      and not (Path(walked) == directory and name == CARGO_OUTPUT)]
+        for name in names:
+            if name.endswith(".rs"):
+                yield Path(walked) / name
+
+
 def check_crate(root, manifest, data, errors):
     relative = manifest.parent.relative_to(root).as_posix()
     label = f"{manifest.relative_to(root).as_posix()}:1: "
@@ -125,18 +173,15 @@ def check_crate(root, manifest, data, errors):
     if not relative.startswith(TEST_ROOT):
         error(f"crates outside rust/ must live under {TEST_ROOT}")
     check_dependencies(root, manifest, data, error)
-    crate_types = data.get("lib", {}).get("crate-type", [])
-    if "package" not in data or not {"staticlib", "cdylib"} & set(crate_types):
+    if not is_linkable(data):
         return
     if "workspace" not in data:
         error("a test-only staticlib needs its own [workspace]")
-    for directory, subdirs, names in os.walk(manifest.parent):
-        subdirs[:] = [name for name in subdirs if name not in SKIPPED_DIRECTORIES]
-        for name in names:
-            if name.endswith(".rs"):
-                path = Path(directory) / name
-                source = Source(path.relative_to(root).as_posix(), path.read_text(), errors)
-                check_source(source, relative)
+    # The staticlib links its path dependencies, so their sources answer to the same rules.
+    for member, _ in crate_closure(root, manifest, data, error):
+        for path in source_files(member.parent):
+            source = Source(path.relative_to(root).as_posix(), path.read_text(), errors)
+            check_source(source, member.parent.relative_to(root).as_posix())
 
 
 def check_test_crates(root):
@@ -155,21 +200,33 @@ def rustfmt_path():
 
 
 def check_formatting(root):
-    """rustfmt --check over each test-only staticlib crate; None when rustfmt is unavailable."""
-    rustfmt = rustfmt_path()
-    if rustfmt is None:
-        return None
+    """rustfmt --check over each test-only staticlib crate and its path dependencies.
+
+    A missing rustfmt is an error when there is a crate to check: a skipped check that still
+    prints success would hide unformatted code.
+    """
     configuration = root / "rust" / "rustfmt.toml"
     errors = []
+    entries = []
     for manifest in crate_manifests(root):
         data = tomllib.loads(manifest.read_text())
-        if "package" not in data or not {"staticlib", "cdylib"} & set(data.get("lib", {}).get("crate-type", [])):
+        if not is_linkable(data):
             continue
-        entry = manifest.parent / data.get("lib", {}).get("path", "src/lib.rs")
-        command = [rustfmt, "--check", "--edition", data["package"].get("edition", "2021")]
+        for member, member_data in crate_closure(root, manifest, data, errors.append):
+            entries.append((member, member_data))
+    if not entries:
+        return errors
+    rustfmt = rustfmt_path()
+    if rustfmt is None:
+        return errors + ["rust policy: rustfmt not found; run inside nix-shell (the formatting check cannot be skipped)"]
+    for member, member_data in entries:
+        entry = member.parent / member_data.get("lib", {}).get("path", "src/lib.rs")
+        command = [rustfmt, "--check", "--edition", member_data["package"].get("edition", "2021")]
         if configuration.exists():
             command += ["--config-path", str(configuration)]
+        if not entry.exists():
+            continue
         result = subprocess.run(command + [str(entry)], capture_output=True, text=True)
         if result.returncode != 0:
-            errors.append(f"{manifest.parent.relative_to(root)}:1: rustfmt differences (run rustfmt with rust/rustfmt.toml)")
+            errors.append(f"{member.parent.relative_to(root)}:1: rustfmt differences (run rustfmt with rust/rustfmt.toml)")
     return errors

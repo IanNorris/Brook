@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.dont_write_bytecode = True
+import rust_policy_test_crates
 from check_rust_policy import check_tree
 
 SAFE = "#![forbid(unsafe_code)]\n"
@@ -278,6 +279,38 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
         self.put("rust/kernel/Cargo.toml", '[package]\nname = "k"\n[lints]\nworkspace = true\n'
                  '[dependencies]\ntwin = { path = "../../src/tests/example/twin" }\n')
         self.assertTrue(any("outside rust/" in e for e in check_tree(self.root)))
+
+    def test_test_crate_review_findings(self):
+        package = '[package]\nname = "twin"\n[lib]\ncrate-type = ["staticlib"]\n[workspace]\n'
+        good = ('#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_parity_twin_add(a: u32, b: u32) -> u32 { a + b }\n')
+        self.put("src/tests/example/twin/Cargo.toml", package)
+        self.put("src/tests/example/twin/src/lib.rs", good)
+        # A missing rustfmt fails the formatting check instead of skipping it.
+        original = rust_policy_test_crates.rustfmt_path
+        rust_policy_test_crates.rustfmt_path = lambda: None
+        self.addCleanup(setattr, rust_policy_test_crates, "rustfmt_path", original)
+        self.assertTrue(any("rustfmt not found" in e for e in rust_policy_test_crates.check_formatting(self.root)))
+        # A path dependency is part of the crate: its unsafe is checked, a registry dependency is refused.
+        self.put("src/tests/example/twin/Cargo.toml", package + '[dependencies]\nhelper = { path = "../helper" }\n')
+        self.put("src/tests/example/helper/Cargo.toml", '[package]\nname = "helper"\n')
+        self.put("src/tests/example/helper/src/lib.rs", "pub unsafe fn read() {}\n")
+        errors = check_tree(self.root)
+        self.assertTrue(any(e.startswith("src/tests/example/helper/src/lib.rs:1:") and "unsafe" in e for e in errors), errors)
+        self.put("src/tests/example/twin/Cargo.toml", package + '[dependencies]\nserde = "1"\n')
+        self.assertTrue(any("must be a path dependency" in e for e in check_tree(self.root)))
+        self.put("src/tests/example/twin/Cargo.toml", package)
+        # Directories named like build output are still crates below src/tests.
+        for hidden in ("vendor", "third_party", "build", "target"):
+            with self.subTest(hidden=hidden):
+                self.put(f"src/tests/example/{hidden}/Cargo.toml", package)
+                self.put(f"src/tests/example/{hidden}/src/lib.rs", "pub unsafe fn read() {}\n")
+                errors = check_tree(self.root)
+                self.assertTrue(any(e.startswith(f"src/tests/example/{hidden}/src/lib.rs:1:") for e in errors), errors)
+                shutil.rmtree(self.root / "src/tests/example" / hidden)
+        # The kernel's own test-hook namespace is not available to a twin.
+        self.put("src/tests/example/twin/src/lib.rs",
+                 '#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_test_runtime_panic() {}\n')
+        self.assertTrue(any("test prefix" in e for e in check_tree(self.root)))
 
 
 if __name__ == "__main__":

@@ -227,11 +227,7 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
     # rustfmt is a toolchain check, so it runs here and not in check_tree, whose callers use fixture trees.
-    formatting = check_formatting(args.root.resolve())
-    if formatting is None:
-        print("rust policy: rustfmt not found, test-crate formatting not checked", file=sys.stderr)
-    else:
-        errors += formatting
+    errors += check_formatting(args.root.resolve())
     if errors:
         print(*errors, sep="\n", file=sys.stderr)
         return 1

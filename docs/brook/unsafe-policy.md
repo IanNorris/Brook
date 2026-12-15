@@ -822,7 +822,8 @@ initialization.
 Fixture and twin crates for tests live under `src/tests/`, never in the kernel workspace. `scripts/rust_policy_test_crates.py` (run by `check_rust_policy.py`) enforces:
 
 - Every Cargo crate outside `rust/` is under `src/tests/`. No `rust/` crate depends by path on a crate outside `rust/`, and no test crate depends on `rust/kernel` or `rust/loader`.
-- A crate that builds a `staticlib` has its own `[workspace]` and contains no `unsafe` except `#[unsafe(no_mangle)]`. Its exports are safe `pub extern "C" fn`s taking and returning plain values (no pointers, references, callbacks), named with a test prefix (`brook_rust_parity_`, `brook_rust_fixture_`, `brook_rust_test_`). It may not declare `extern` imports, use assembly or name symbols any other way.
-- `rustfmt --check` with `rust/rustfmt.toml` is clean on those crates (skipped with a notice when rustfmt is not installed).
+- A crate that builds a `staticlib` has its own `[workspace]` and contains no `unsafe` except `#[unsafe(no_mangle)]`. Its exports are safe `pub extern "C" fn`s taking and returning plain values (no pointers, references, callbacks), named with a test prefix (`brook_rust_parity_` or `brook_rust_fixture_`; `brook_rust_test_` is the kernel's own test-hook namespace and is refused). It may not declare `extern` imports, use assembly or name symbols any other way.
+- The rules apply to the crate's path dependencies too, and a test staticlib may have no other kind of dependency. Crates are found everywhere below `src/`, including directories named `vendor`, `build` or `target`; only the repository's own top-level `build/`, `vendor/`, `third_party/` and `rust/` are skipped.
+- `rustfmt --check` with `rust/rustfmt.toml` is clean on those crates and their path dependencies. A missing rustfmt fails the check.
 
 `src/tests/test_rust_objects_audit/fixture` is a known-bad control for the object scanner and is exempt from the prefix and assembly rules (`KNOWN_BAD_FIXTURES`). Controls for each rule are in `src/tests/test_rust_policy/test_policy.py`.
