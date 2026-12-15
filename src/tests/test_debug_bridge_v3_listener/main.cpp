@@ -518,6 +518,12 @@ int main()
 #include "update/bridge_v3.h"
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
 #include "rtx_pairing_worker_lease.h"
+#include "boot_stick.h"
+#include "debug_jobs.h"
+#include "exec_image.h"
+#include "process.h"
+#include "scheduler.h"
+#include "vfs.h"
 #include "update/debug_pairing_state.h"
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
@@ -612,6 +618,29 @@ int SockSendUntil(int sock,const void* source,uint32_t len,uint64_t deadline)
 bool DebugEpochInitialize(const char* proposal){std::memcpy(bootEpoch,proposal,sizeof(bootEpoch));return true;}
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
+// The paired-helper launch path is linked in but never reached by this host
+// test: there is no helper process, executable, file or socket. Every kernel
+// service it names fails closed.
+Process* ProcessCurrent(){return nullptr;}
+uint64_t CopyFromUserBytes(void*,uint64_t,uint64_t){return 0;}
+uint64_t CopyToUserBytes(uint64_t,const void*,uint64_t){return 0;}
+void SchedulerKernelRegionEnter(Process*){}
+void SchedulerKernelRegionLeave(Process*){}
+FdEntry* FdGetRef(Process*,int){return nullptr;}
+void FdPut(Process*,int){}
+extern "C" Vnode* VfsOpen(const char*,int){return nullptr;}
+extern "C" void VfsClose(Vnode*){}
+int VfsOpenExecutable(const char*,Vnode**,char*,uint32_t){return -2;}
+int VfsStat(Vnode*,VnodeStat*){return -2;}
+int ReadExecutableImage(Vnode*,ExecutableImage*){return -2;}
+void FreeExecutableImage(ExecutableImage*){}
+bool ElfIsIa32Executable(const uint8_t*,uint64_t){return false;}
+bool ElfValidateMainImage(const uint8_t*,uint64_t){return false;}
+bool ElfMainInterpreter(const uint8_t*,uint64_t,char*,uint32_t){return false;}
+void SockGetLocal(int,uint32_t*,uint16_t*){}
+int BootStickReadPairedStatus(BrookPairedStickStatus&){return -2;}
+bool DebugJobPairedStickStatusGrant(const Process&,DebugPairedGrant&){return false;}
+bool DebugJobPairedReceiver(Process&,const BrookPairedHelperRequest&,DebugPairedGrant&,uint32_t,bool){return false;}
 bool UsbSystemPairingBackingAvailable(){return pairingBacking;}
 uint64_t UsbSystemPairingCheckedVolume(){return pairingBacking?checkedVolume:0;}
 void RtxPairingReportConnection(uint64_t generation,const uint8_t (&key)[32])

@@ -1900,6 +1900,8 @@ foreach(listener test_debug_bridge_v3_listener test_rtx_paired_command test_gene
     add_test(NAME ${listener} COMMAND ${listener})
 endforeach()
 target_compile_definitions(test_rtx_paired_command PRIVATE BROOK_RTX_PAIRING_RUNTIME=1)
+# The pairing runtime pulls in syscall_internal.h, which includes the kernel serial.h.
+target_compile_options(test_rtx_paired_command PRIVATE "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_compile_definitions(test_generic_debug_bridge_v3_listener PRIVATE BROOK_GENERIC_INSTALL=1)
 
 add_executable(test_pairing_local_prompt
