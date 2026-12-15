@@ -87,6 +87,8 @@ extern "C" {
 
 uint32_t brook_rust_runtime_abi_version(void);
 
+int32_t brook_rust_runtime_selftest(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

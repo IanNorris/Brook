@@ -19,3 +19,5 @@ pub mod KernelLog;
 #[cfg(target_os = "none")]
 #[allow(non_snake_case)]
 mod Panic;
+#[allow(non_snake_case)]
+pub mod Selftest;

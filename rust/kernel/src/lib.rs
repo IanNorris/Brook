@@ -2,6 +2,8 @@
 // Host builds keep std so tests get its panic handler and allocator.
 #![cfg_attr(target_os = "none", no_std)]
 
+extern crate alloc;
+
 #[allow(non_snake_case)]
 pub mod exports;
 #[allow(non_snake_case)]

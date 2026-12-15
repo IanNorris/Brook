@@ -1,4 +1,5 @@
 #include "platform/identity.h"
+#include "brook_rust.h"
 #include "ia32_policy.h"
 #include "platform/quirks.h"
 #include "cpu_idle_policy.h"
@@ -589,6 +590,19 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             // important lives on the old BSS stack anymore.
             __asm__ volatile("movq %0, %%rsp" :: "r"(newTop) : "memory");
         }
+    }
+
+    // First Rust call: the runtime self test allocates, grows and frees through
+    // the kernel heap and logs "rust: selftest ok abi=<n>". It runs here, on the
+    // guarded stack, because everything it needs is ready: HeapInit and
+    // PmmEnableTracking are done (and C++ kmalloc runs just below), the log goes
+    // through KPrintf, and it uses no per-CPU state (the GS setup below) and no
+    // LockWatch record (off at boot; the heap's IrqSpinLock only consults it).
+    // Interrupts are still off here (IF=0, checked when this call was added).
+    {
+        const int32_t rustSelftest = brook_rust_runtime_selftest();
+        if (rustSelftest != 0)
+            KernelPanic("rust: selftest failed (%d)\n", rustSelftest);
     }
 
     // Set up per-CPU kernel environment for SWAPGS.

@@ -47,11 +47,12 @@ done
 QEMU_SCRIPT_ARG=""
 case "${SCENARIO}" in
     boot)
-        REQUIRED=("BOOT: complete")
+        REQUIRED=("BOOT: complete" "rust: selftest ok")
         ;;
     net)
         QEMU_SCRIPT_ARG="--script=curltest"
         REQUIRED=(
+            "rust: selftest ok"
             "net: DHCP ACK"
             "net: net_poll thread started"
         )
