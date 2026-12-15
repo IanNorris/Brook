@@ -10,10 +10,7 @@ import json
 from pathlib import Path
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
-from capstone.x86 import (
-    X86_GRP_3DNOW, X86_GRP_AVX, X86_GRP_AVX2, X86_GRP_AVX512, X86_GRP_FPU, X86_GRP_MMX, X86_GRP_SSE1,
-    X86_GRP_SSE2, X86_GRP_SSE3, X86_GRP_SSE41, X86_GRP_SSE42, X86_GRP_SSE4A, X86_GRP_SSSE3,
-    X86_GRP_XOP, X86_OP_IMM)
+from capstone.x86 import X86_OP_IMM
 from elftools.elf.elffile import ELFFile
 
 REGS = "rax rbx rcx rdx rsi rdi rbp r8 r9 r10 r11 r12 r13 r14 r15".split()
@@ -242,70 +239,108 @@ def scalar_leaf(path, address, mutation=None):
         return {"function": symbol.name, "instructions": len(ins),
                 "proof": "bounded scalar leaf; no calls, external branches or FPU/vector instructions"}
 
-VECTOR_GROUPS = {X86_GRP_3DNOW, X86_GRP_AVX, X86_GRP_AVX2, X86_GRP_AVX512, X86_GRP_FPU, X86_GRP_MMX,
-                 X86_GRP_SSE1, X86_GRP_SSE2, X86_GRP_SSE3, X86_GRP_SSE41, X86_GRP_SSE42, X86_GRP_SSE4A,
-                 X86_GRP_SSSE3, X86_GRP_XOP}
-# Scalar fences are classified as SSE by Capstone but preserve registers and FPU state.
-SCALAR_FENCES = {"mfence", "lfence", "sfence"}
+# Unoptimized (-O0) TLB callee model. An explicit ALLOWLIST: anything not listed here, including
+# every FPU, MMX, SSE, AVX and state-restore instruction (FXRSTOR64, XRSTOR64, ...), is rejected as
+# unclassified, so a new instruction needs a deliberate review rather than slipping past a denylist.
+CLOSURE_SCALAR = {"push", "pop", "mov", "movzx", "movsx", "movsxd", "lea", "add", "sub", "and", "or", "xor",
+                  "shl", "shr", "sar", "neg", "not", "inc", "dec", "cmp", "test", "bt", "nop", "mfence",
+                  "invlpg", "ret"}
+CLOSURE_CONDITIONAL_JUMPS = {"ja", "jae", "jb", "jbe", "je", "jne", "jg", "jge", "jl", "jle", "js", "jns"}
 CLOSURE_FUNCTION_LIMIT = 64  # a handler that fans out further needs an explicit review
+ADDRESS_MASK = (1 << 64) - 1
+
+
+def check_closure(root, body_of):
+    """Prove everything reachable from `root` is scalar, following every control-flow edge.
+
+    At -O0 the non-XSAVE TLB callee is not a leaf: it keeps a frame and calls helpers, so the leaf
+    model's "no calls" rule cannot hold. The property both models protect is that nothing reachable
+    runs vector/FPU code without an XSAVE image.
+
+    `body_of(address)` returns (name, bytes) for a bounded function that STARTS at `address`, or
+    raises Invalid. Per function the walk is over instructions, not bytes, from the entry:
+      * every executed instruction must be on the allowlist (unclassified is rejected);
+      * conditional jumps follow both the taken and the not-taken edge;
+      * direct jumps and calls must land on a decoded instruction boundary of their own function,
+        or on the start of another bounded function (tail call or call); never mid-instruction;
+      * falling off the end of a function is rejected; indirect call or jump is rejected;
+      * the number of functions is capped.
+    Release builds keep the stricter leaf model; build.sh selects this one only for unoptimized kernels.
+    """
+    functions, pending = {}, [root]
+    while pending:
+        entry = pending.pop()
+        if entry in functions:
+            continue
+        if len(functions) >= CLOSURE_FUNCTION_LIMIT:
+            raise Invalid("TLB closure exceeds the reviewed function limit")
+        name, data = body_of(entry)
+        decoded = {x.address: x for x in DECODER.disasm(bytes(data), entry)}
+        if sum(x.size for x in decoded.values()) != len(data):
+            raise Invalid(f"incomplete decode in TLB closure: {name}")
+        functions[entry] = name
+        end = entry + len(data)
+        has_return, walked, work = False, set(), [entry]
+        while work:
+            at = work.pop()
+            if at in walked:
+                continue
+            walked.add(at)
+            x = decoded.get(at)
+            if x is None:
+                raise Invalid(f"TLB closure edge into {at:#x} is not a decoded instruction boundary of {name}")
+            m = x.mnemonic
+            direct = len(x.operands) == 1 and x.operands[0].type == X86_OP_IMM
+            destination = x.operands[0].imm & ADDRESS_MASK if direct else None
+            if m == "call" or m == "jmp" or m in CLOSURE_CONDITIONAL_JUMPS:
+                if not direct:
+                    raise Invalid(f"TLB closure indirect {m} in {name} at {at:#x}")
+                if m == "call" or not entry <= destination < end:
+                    if m != "call" and m in CLOSURE_CONDITIONAL_JUMPS:
+                        raise Invalid(f"TLB closure conditional jump leaves {name} at {at:#x}")
+                    pending.append(destination)  # must be a bounded function start; checked when popped
+                else:
+                    work.append(destination)
+                if m != "jmp":
+                    work.append(x.address + x.size)
+                continue
+            if m not in CLOSURE_SCALAR:
+                raise Invalid(f"TLB closure unclassified instruction in {name} at {at:#x}: {m} {x.op_str}")
+            if m == "ret":
+                has_return = True
+                continue
+            work.append(x.address + x.size)
+        for at in walked:
+            if at >= end:
+                raise Invalid(f"TLB closure falls off the end of {name}")
+        if entry == root and not has_return:
+            raise Invalid("TLB closure root has no return")
+    return {"functions": functions}
 
 
 def scalar_closure(path, address, mutation=None):
-    """Unoptimized (-O0) form of scalar_leaf: the non-XSAVE TLB callee is not a leaf there.
-
-    At -O0 the callee keeps a frame and calls its helpers instead of inlining them, so the
-    leaf model's "no calls, only these mnemonics" rule cannot hold. The property the leaf
-    model protects is that nothing reachable runs vector/FPU instructions without an XSAVE
-    image. So follow every direct call or tail jump out of the callee and require that each
-    reached function is a bounded ELF symbol that decodes completely, has no vector/FPU/MMX
-    instruction, and makes no indirect call or jump. Release builds keep the stricter leaf
-    model; build.sh selects this one only for unoptimized kernels.
-    """
+    """check_closure over the kernel ELF, optionally with a mutation applied to the root function."""
     with path.open("rb") as stream:
         elf = ELFFile(stream)
         symbols = elf.get_section_by_name(".symtab")
         by_address = {s["st_value"]: s for s in symbols.iter_symbols()
                       if s["st_info"]["type"] == "STT_FUNC" and s["st_size"]}
 
-        def body(target):
+        def body_of(target):
             symbol = by_address.get(target)
             if symbol is None:
-                raise Invalid(f"TLB closure callee {target:#x} lacks a bounded ELF function")
+                raise Invalid(f"TLB closure target {target:#x} is not the start of a bounded ELF function")
             section = elf.get_section(symbol["st_shndx"])
             offset = target - section["sh_addr"]
-            return symbol, bytearray(section.data()[offset:offset + symbol["st_size"]])
+            data = section.data()[offset:offset + symbol["st_size"]]
+            if mutation and target == address:
+                data = _mutate_closure_root(data, target, mutation)
+            return symbol.name, data
 
-        pending, reached, root_name = [address], {}, None
-        while pending:
-            target = pending.pop()
-            if target in reached:
-                continue
-            if len(reached) >= CLOSURE_FUNCTION_LIMIT:
-                raise Invalid("TLB closure exceeds the reviewed function limit")
-            symbol, data = body(target)
-            if target == address:
-                root_name = symbol.name
-                if mutation:
-                    data = bytearray(_mutate_closure_root(data, target, mutation))
-            ins = list(DECODER.disasm(bytes(data), target))
-            if sum(x.size for x in ins) != len(data):
-                raise Invalid(f"incomplete decode in TLB closure: {symbol.name}")
-            for x in ins:
-                if x.mnemonic not in SCALAR_FENCES and VECTOR_GROUPS & set(x.groups):
-                    raise Invalid(f"TLB closure vector/FPU instruction in {symbol.name}: {x.mnemonic} {x.op_str}")
-                if x.mnemonic == "call" or x.mnemonic == "jmp":
-                    if len(x.operands) != 1 or x.operands[0].type != X86_OP_IMM:
-                        raise Invalid(f"TLB closure indirect {x.mnemonic} in {symbol.name}")
-                    destination = x.operands[0].imm & ((1 << 64) - 1)
-                    inside = target <= destination < target + len(data)
-                    if x.mnemonic == "call" or not inside:
-                        pending.append(destination)
-            if target == address and not any(x.mnemonic == "ret" for x in ins):
-                raise Invalid("TLB closure root has no return")
-            reached[target] = symbol.name
-    return {"function": root_name, "functions_reached": len(reached),
-            "proof": "unoptimized: every function reachable by direct call has no vector/FPU instruction "
-                     "and no indirect branch"}
+        result = check_closure(address, body_of)
+    return {"function": by_address[address].name, "functions_reached": len(result["functions"]),
+            "proof": "unoptimized: every reachable instruction is on the scalar allowlist; all conditional, "
+                     "fallthrough, call and jump edges followed to decoded boundaries; no indirect branch"}
 
 
 def _mutate_closure_root(data, address, mutation):
@@ -325,6 +360,47 @@ def _mutate_closure_root(data, address, mutation):
         replacement = opcode + displacement.to_bytes(4, "little", signed=True)
     position = target.address - address
     return bytes(data[:position]) + replacement + bytes(data[position + target.size:])
+
+
+# Synthetic regression controls for check_closure: (name, {address: bytes}, accepted?). Function A at
+# 0x1000 is the root. Encodings: 74 xx je, 75 xx jne, eb xx jmp, e8 call, c3 ret, 90 nop.
+CLOSURE_FNINIT = b"\xdb\xe3"                  # x87 FNINIT
+CLOSURE_FXRSTOR64 = b"\x48\x0f\xae\x0c\x24"   # FXRSTOR64 [rsp]
+CLOSURE_XRSTOR64 = b"\x48\x0f\xae\x2c\x24"    # XRSTOR64 [rsp]
+CLOSURE_CONTROLS = (
+    ("scalar-branchy-accepted", {0x1000: b"\x85\xff\x74\x02\x90\x90\xc3"}, True),
+    ("fpu-on-taken-edge", {0x1000: b"\x85\xff\x75\x01\xc3" + CLOSURE_FNINIT + b"\xc3"}, False),
+    ("fpu-on-not-taken-edge", {0x1000: b"\x85\xff\x74\x03" + CLOSURE_FNINIT + b"\xc3\xc3"}, False),
+    ("fallthrough-into-fpu", {0x1000: b"\x90" + CLOSURE_FNINIT + b"\xc3"}, False),
+    ("fallthrough-off-function-end", {0x1000: b"\x85\xff\x74\x00\x90"}, False),
+    ("jump-into-instruction-middle", {0x1000: b"\xeb\x01\xb8\xc3\x90\x90\x90\xc3"}, False),
+    ("conditional-jump-into-instruction-middle", {0x1000: b"\x85\xff\x74\x01\xb8\xc3\x90\x90\x90\xc3"}, False),
+    ("fxrstor64", {0x1000: CLOSURE_FXRSTOR64 + b"\xc3"}, False),
+    ("xrstor64", {0x1000: CLOSURE_XRSTOR64 + b"\xc3"}, False),
+    ("fpu-in-callee", {0x1000: b"\xe8\xfb\x0f\x00\x00\xc3", 0x2000: CLOSURE_FNINIT + b"\xc3"}, False),
+    ("call-to-mid-function", {0x1000: b"\xe8\xfc\x0f\x00\x00\xc3", 0x2000: b"\x90\x90\xc3"}, False),
+    ("indirect-call", {0x1000: b"\xff\xd0\xc3"}, False),
+    ("scalar-callee-accepted", {0x1000: b"\xe8\xfb\x0f\x00\x00\xc3", 0x2000: b"\x90\xc3"}, True),
+)
+
+
+def closure_controls():
+    """Run CLOSURE_CONTROLS; a wrong verdict raises, so the audit cannot silently lose a case."""
+    results = []
+    for name, memory, accepted in CLOSURE_CONTROLS:
+        def body_of(target, memory=memory):
+            if target not in memory:
+                raise Invalid(f"{target:#x} is not the start of a bounded function")
+            return f"synthetic{target:#x}", memory[target]
+        try:
+            check_closure(0x1000, body_of)
+            verdict = True
+        except Invalid:
+            verdict = False
+        if verdict != accepted:
+            raise Invalid(f"closure control {name}: expected {'accept' if accepted else 'reject'}")
+        results.append({"function": "synthetic", "mutation": name, "rejected": not accepted})
+    return results
 
 
 def mutation_checks(name, data, instructions, vector, profile="irq", probe_target=None, targets=None):
@@ -495,6 +571,11 @@ def main():
                             raise Invalid(f"scalar callee mutation accepted: {mutation}")
         except Invalid as error:
             report["failed"].append({"function": name, "reason": str(error)})
+    if args.unoptimized and args.mutations:
+        try:
+            report["mutations"].extend(closure_controls())
+        except Invalid as error:
+            report["failed"].append({"function": "closure-controls", "reason": str(error)})
     for name in (mandatory.keys() | UNMODELED_ENTRIES | SPECIAL_ENTRIES.keys()) - seen:
         report["failed"].append({"function": name, "reason": "required entry symbol missing"})
     for family, count in (("SharedIrqStub", 4), ("KbdIrqHandler", 1), ("MouseIrqHandler", 1)):
