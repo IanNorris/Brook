@@ -23,6 +23,14 @@ While a module has both a C++ and a Rust implementation, a parity test runs both
 - `main` returns `brook::parity::Main(argc, argv, {name, Compare, Replay})`. With no arguments it compares C++ against Rust. `--golden <file> --sha256 <digest>` (add_parity_test passes the digest from the manifest; replay is refused without one) checks the digest, decodes each golden record's inputs with `RecordReader`, runs Rust, and requires the re-encoded record to equal the golden one. A truncated or damaged golden, or one with extra bytes at the end, fails with a message rather than replaying a short file.
 - `add_parity_test(NAME ... SOURCES ... [RUST_LIBRARY ...] [GOLDEN <module>])` in `src/tests/host/CMakeLists.txt` registers `<name>` (labels `rust;parity`), `<name>_stress` (1000000 cases, label `stress`) and, with `GOLDEN`, `<name>_golden`. `RUST_LIBRARY` defaults to `brook_rust_host`.
 
+### After the cutover
+
+When the C++ bodies are deleted (a facade in `src/kernel/src/rust_facade/` forwards to Rust), the golden is frozen:
+
+- The capture program and its `add_golden_test` go: without the C++ the capture cannot be built, and the stored golden must never be recaptured. Its digest line stays in `GoldenDigests.sha256`.
+- The parity test keeps only `Replay`, which calls the original C++ API (now the facade), so the facade's out-parameter handling is checked too. Its `Suite` has no compare function, and `add_parity_test(... GOLDEN <module> GOLDEN_ONLY)` registers only `<name>_golden`.
+- Worked example: `src/tests/rust_parity/ext2_extended_time/main.cpp` (task #33).
+
 ### Self-test
 
 `src/tests/rust_parity/selftest/` proves the harness before any real port depends on it. Its pair is the C++ `ScaleAndShift` and a Rust twin in a test-only crate with its own workspace, built by `brook_rust_staticlib(... WORKSPACE ...)`. The crate also exports a deliberately wrong twin that rejects shift 63. Tests:

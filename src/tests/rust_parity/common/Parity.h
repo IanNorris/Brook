@@ -246,7 +246,7 @@ inline GoldenFile LoadGolden(const std::string& path, const std::string& expecte
 
 struct Suite {
     std::string name;
-    // Compare mode: draw cases and CHECK_PARITY each one.
+    // Compare mode: draw cases and CHECK_PARITY each one. Empty once the C++ is deleted.
     std::function<void(ParityRun&)> compare;
     // Replay mode (optional): the record Rust produces for the inputs in a golden record.
     std::function<Record(const Bytes& goldenRecord)> replay;
@@ -270,6 +270,8 @@ inline int Main(int argc, char** argv, const Suite& suite) {
         return Replay(suite, argv[2], argv[4]);
     }
     if (argc != 1) Fail("usage: " + std::string(argv[0]) + " [--golden <file.bin> --sha256 <hex digest>]");
+    // After a cutover the C++ is gone and only golden replay remains (add_parity_test GOLDEN_ONLY).
+    if (!suite.compare) Fail("suite " + suite.name + " has no compare mode (its C++ was deleted); use --golden");
     ParityRun run(suite.name, "cpp", "rust");
     suite.compare(run);
     return run.Finish();

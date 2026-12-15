@@ -1,73 +1,63 @@
-// Parity for ext2 extended timestamps: the C++ ext2_extended_time.h against the Rust port
-// (rust/kernel/src/file_systems/ext2/Ext2ExtendedTime.rs, through its exports), and the Rust
-// port against the golden captured from C++.
+// Golden replay for ext2 extended timestamps. The C++ implementation was deleted at the cutover
+// (task #33), so there is no compare mode: each record of goldens/rust/ext2_extended_time.bin,
+// captured from the C++ before it went, is replayed through the C++ facade
+// (src/kernel/src/rust_facade/Ext2ExtendedTime.h) into Rust, and must come back byte for byte.
 #include <cstdint>
 
-#include "Ext2ExtendedTimeCorpus.h"
 #include "Parity.h"
-#include "brook_rust.h"
 #include "ext2_extended_time.h"
 
-using namespace brook::ext2_extended_time_parity;
 using brook::parity::Bytes;
 using brook::parity::Record;
 
 namespace {
 
-Record RustDecode(const DecodeInputs& inputs) {
-    const BrookRustExt2DecodedTimestamp decoded =
-        brook_rust_file_systems_ext2_extended_time_decode(inputs.base, inputs.extra);
-    return DecodeOutcomeRecord(inputs, decoded.succeeded, decoded.seconds, static_cast<uint32_t>(decoded.nanoseconds));
-}
+// Record layout of the golden (fields little-endian, as golden::Record writes them):
+//   decode: kind 0, base u32, extra u32, succeeded u8, seconds i64, nanoseconds u32
+//           (time fields zero after a failure)
+//   encode: kind 1, seconds i64, nanoseconds u32, succeeded u8, base u32, extra u32
+//           (sentinel fields after a failure)
+constexpr uint8_t KindDecode = 0;
+constexpr uint8_t KindEncode = 1;
+// Pre-set encode outputs; a failed encode must leave them as they were.
+constexpr uint32_t BaseSentinel = 0xdeadbeefu;
+constexpr uint32_t ExtraSentinel = 0xcafef00du;
 
-Record CppDecode(const DecodeInputs& inputs) {
+Record ReplayDecode(uint32_t base, uint32_t extra) {
     brook::Ext2ExtendedTime time{};
-    const bool succeeded = brook::Ext2ExtendedTimeDecode(inputs.base, inputs.extra, time);
-    return DecodeOutcomeRecord(inputs, succeeded, time.seconds, time.nanoseconds);
+    const bool succeeded = brook::Ext2ExtendedTimeDecode(base, extra, time);
+    return Record()
+        .U8(KindDecode)
+        .U32(base)
+        .U32(extra)
+        .Bool(succeeded)
+        .I64(succeeded ? time.seconds : 0)
+        .U32(succeeded ? time.nanoseconds : 0);
 }
 
-Record RustEncode(const EncodeInputs& inputs) {
-    const BrookRustExt2EncodedTimestamp encoded =
-        brook_rust_file_systems_ext2_extended_time_encode(inputs.seconds, inputs.nanoseconds);
-    // As the C++ API does, a failure leaves the caller's fields alone.
-    return encoded.succeeded ? EncodeOutcomeRecord(inputs, true, encoded.base, encoded.extra)
-                             : EncodeOutcomeRecord(inputs, false, BaseSentinel, ExtraSentinel);
-}
-
-Record CppEncode(const EncodeInputs& inputs) {
+Record ReplayEncode(int64_t seconds, uint32_t nanoseconds) {
     uint32_t base = BaseSentinel;
     uint32_t extra = ExtraSentinel;
-    const bool succeeded = brook::Ext2ExtendedTimeEncode({inputs.seconds, inputs.nanoseconds}, base, extra);
-    return EncodeOutcomeRecord(inputs, succeeded, base, extra);
-}
-
-void Compare(brook::parity::ParityRun& run) {
-    ForEachCase(
-        brook::parity::CaseCount(),
-        [&](const DecodeInputs& inputs) {
-            CHECK_PARITY(run, DecodeInputsRecord(inputs), CppDecode(inputs), RustDecode(inputs));
-        },
-        [&](const EncodeInputs& inputs) {
-            CHECK_PARITY(run, EncodeInputsRecord(inputs), CppEncode(inputs), RustEncode(inputs));
-        });
+    const bool succeeded = brook::Ext2ExtendedTimeEncode({seconds, nanoseconds}, base, extra);
+    return Record().U8(KindEncode).I64(seconds).U32(nanoseconds).Bool(succeeded).U32(base).U32(extra);
 }
 
 Record Replay(const Bytes& goldenRecord) {
     brook::parity::RecordReader reader(goldenRecord);
-    if (reader.U8() == KindDecode) {
-        DecodeInputs inputs{};
-        inputs.base = reader.U32();
-        inputs.extra = reader.U32();
-        return RustDecode(inputs);
+    const uint8_t kind = reader.U8();
+    if (kind == KindDecode) {
+        const uint32_t base = reader.U32();
+        const uint32_t extra = reader.U32();
+        return ReplayDecode(base, extra);
     }
-    EncodeInputs inputs{};
-    inputs.seconds = reader.I64();
-    inputs.nanoseconds = reader.U32();
-    return RustEncode(inputs);
+    if (kind != KindEncode) brook::parity::Fail("unknown record kind in the ext2_extended_time golden");
+    const int64_t seconds = reader.I64();
+    const uint32_t nanoseconds = reader.U32();
+    return ReplayEncode(seconds, nanoseconds);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    return brook::parity::Main(argc, argv, {"ext2_extended_time", Compare, Replay});
+    return brook::parity::Main(argc, argv, {"ext2_extended_time", nullptr, Replay});
 }

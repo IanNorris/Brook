@@ -13,6 +13,91 @@ Conventions: no external dependencies; TitleCase module files need `#[allow(non_
 
 Background pages: [docs/brook/](../docs/brook/README.md) (the port, strong types, code map, categories) and [docs/os-concepts/](../docs/os-concepts/README.md).
 
+## Porting playbook
+
+One module per task, two commits: port with parity, then cutover. The worked
+example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
+`portdb` is the coordination CLI from the worker prompt
+(`portdb.py --agent <you>`).
+
+**DB commands per status**
+
+| Status | Command |
+|---|---|
+| queued to claimed | `portdb task claim N` (refused while deps are unmet; `task show N` lists them) |
+| working | `portdb task checkin N --branch rust/<you>/<N>-<slug> --worktree <path>` at least hourly |
+| stuck | `portdb task block N --reason "why"`, then `portdb next` |
+| review | `portdb task review N`, then `portdb note add "sha, evidence" --task N --to <reviewer>` |
+| owning a task already in review (the gate needs an owner) | `task requeue N`, `task claim N`, `task checkin N --branch ... --worktree ...`, `task review N` |
+| done | only the merge queue (`scripts/rust_merge_queue.sh`) closes a task |
+
+**0. Before writing anything**
+- `portdb map search <words>` and `portdb category list`; note what you found
+  on the task. Reuse what exists; never create a second name for a category.
+- Read the C++ and its host test. A function over about 60 lines, or doing
+  two jobs, with no `[split]` task: add one, depend on it, requeue.
+- `scripts/rust_golden.py verify <module>` must pass on the untouched C++.
+
+**1. Port (commit 1: "Port X to Rust, with parity against the C++")**
+- Corpus: move the capture program's inputs and record layout into
+  `src/tests/rust_parity/<module>/<Module>Corpus.h`, include it from the capture
+  program, and re-run `verify`: the golden must stay byte-identical.
+- Rust: `rust/kernel/src/<top>/<child>/<Module>.rs`, one `mod` line per
+  directory `mod.rs` (`file_systems/ext2/Ext2ExtendedTime.rs`).
+  - Fix bare numerals and short names here, not in the C++ first: the golden
+    pins the bytes. Every number becomes a TitleCase const with a purpose name.
+  - Unit types from `brook_shared::units`. A missing one is added there (file,
+    tests, a row in docs/brook/strong-types.md, the cbindgen `include` list,
+    a width check in `test_rust_units_header`); #33 added `SecondsSinceEpoch`.
+  - Keep the C++ validation order. Return `Result` with a module error enum;
+    never panic: no `unwrap`, no unchecked indexing, checked arithmetic or a
+    comment saying why it cannot overflow (`kernel-dev` traps on overflow).
+  - Small single-job functions, why-comments, and the concept written up in
+    `docs/os-concepts/<page>.md`, linked from the module doc comment.
+  - A `#[cfg(test)]` test for every function (`scripts/check_rust_coverage.sh`).
+- Exports: `rust/kernel/src/exports/<Module>Exports.rs`, value exports named
+  `brook_rust_<top>_<module>_<verb>`: scalars or unit types in, a `repr(C)`
+  result with `succeeded: bool` out, a Rust test for each. Regenerate the
+  header: `scripts/check_rust_interface_header.sh --update`.
+- Register each export, pointing `--line` at the `#[unsafe(no_mangle)]` line
+  (not its SAFETY comment):
+  `portdb unsafe add --file rust/kernel/src/exports/<Module>Exports.rs --line L --symbol <export> --task N --fingerprint auto --root . -j "why no caller contract"`.
+- Parity: `src/tests/rust_parity/<module>/main.cpp` with `Compare` (C++
+  against the export) and `Replay` (export against the golden), registered by
+  `add_parity_test(NAME parity_<module> SOURCES ... GOLDEN <module>)`. Run it
+  once with `BROOK_PARITY_CASES=1000000`.
+
+**2. Cutover (commit 2: "Cut X over to Rust: facade, C++ bodies deleted")**
+- `src/kernel/src/rust_facade/<Module>.h`: the original signatures, each
+  forwarding to its export and writing out-parameters only on success.
+- The original header keeps its types and comments, loses the bodies, and
+  includes the facade. Its host test stays unchanged and moves to
+  `add_host_test_rust`.
+- Freeze the golden: delete the capture program, the corpus header and its
+  `add_golden_test`; the parity test keeps only `Replay`, now calling the
+  facade, with `add_parity_test(... GOLDEN <module> GOLDEN_ONLY)`
+  (docs/brook/RustGoldens.md, "After the cutover"). Check that it catches a
+  broken facade once, by hand.
+- `python3 scripts/check_loader_closure.py` must pass.
+- Code map, for each C++ symbol:
+  `portdb sym map --id S... --rust brook_kernel::<path> --rust-file <file> --test <test> --desc "..." --aliases "..." --status replaced`
+  (aliases split on commas and spaces: write `i_mtime_extra`, not "mtime extra").
+  New Rust-only items (helpers, exports, unit types):
+  `portdb sym add-rust --rust <path> --rust-file <file> --desc "..." --aliases "..." --status tested --test <test> --task N`.
+
+**3. Verify, then review**
+- `cd rust && cargo fmt --check && cargo test --workspace --offline` and
+  `cargo clippy --offline --workspace --all-targets -- -D warnings`, plus the
+  kernel target (`-p brook_kernel --target x86_64-unknown-none --profile kernel-release`).
+- `scripts/check_rust_policy.py`, `scripts/check_rust_coverage.sh`,
+  `scripts/check_rust_interface_header.sh`,
+  `PORTDB_AGENT=<you> scripts/check_rust_unsafe_registry.py --root .`.
+- `scripts/build.sh Release` (the objects audit runs on the kernel link),
+  `ctest -L rust` and `ctest -L golden` in `build/release/host_tests`, and
+  `scripts/smoke-test.sh --release --scenario=boot` with `BROOK_INITRD_KIB=8192`.
+- Commit with the Brook Agent identity exported in the same command, then
+  `task review` and a note to the reviewer with the sha.
+
 ## Unsafe and FFI
 
 Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/brook/unsafe-policy.md).

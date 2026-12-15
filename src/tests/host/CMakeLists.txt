@@ -75,7 +75,6 @@ add_test(NAME golden_digests
 set_tests_properties(golden_digests PROPERTIES LABELS golden)
 
 add_golden_test(NAME golden_brkvol_ext2_format MODULE brkvol_ext2_format)
-add_golden_test(NAME golden_ext2_extended_time MODULE ext2_extended_time)
 add_golden_test(NAME golden_netlink_route MODULE netlink_route)
 add_golden_test(NAME golden_ext2_trim_plan MODULE ext2_trim_plan)
 
@@ -133,8 +132,6 @@ target_compile_options(test_ssd_trim_plan PRIVATE "-iquote${BROOK_ROOT}/src/kern
 # BROOK_SYSTEM admission geometry (usb_system.cpp), up to the grown 3759 groups.
 add_host_test(test_large_ext2_geometry)
 target_compile_options(test_large_ext2_geometry PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-add_host_test(test_ext2_extended_time)
-target_compile_options(test_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_large_data_session)
 target_compile_options(test_large_data_session PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_ssd_trim_log)
@@ -2072,12 +2069,17 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
 
     # The unit types of brook_shared::units arrive in C++ as same-width integer typedefs.
     add_host_test_rust(test_rust_units_header)
+
+    # Host tests of modules whose C++ bodies were replaced by a Rust facade (rust_facade/*.h).
+    # ext2 extended timestamps (task #33); the test itself is unchanged from the C++ era.
+    add_host_test_rust(test_ext2_extended_time)
+    target_compile_options(test_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Differential parity tests (src/tests/rust_parity/, docs/brook/RustGoldens.md):
 #
 #   add_parity_test(NAME <name> SOURCES <file>... [RUST_LIBRARY <target>]
-#                   [GOLDEN <module>] [DEFINITIONS <definition>...] [EXECUTABLE_ONLY])
+#                   [GOLDEN <module>] [DEFINITIONS <definition>...] [EXECUTABLE_ONLY] [GOLDEN_ONLY])
 #
 # Builds <name> from SOURCES with the harness headers, linked to RUST_LIBRARY
 # (default brook_rust_host), and registers:
@@ -2085,7 +2087,8 @@ endif()
 #   <name>_stress   the same with 1000000 cases (label stress);
 #   <name>_golden   with GOLDEN: Rust replayed against src/tests/goldens/rust/<module>.bin,
 #                   the golden-freeze check that outlives the C++ implementation.
-# EXECUTABLE_ONLY builds the program without registering tests (for controls).
+# EXECUTABLE_ONLY builds the program without registering tests (for controls). GOLDEN_ONLY
+# registers only <name>_golden, for modules whose C++ was deleted at cutover.
 if(TARGET brook_rust_host)
     set(BROOK_PARITY_STRESS_CASES 1000000)
     # The recorded sha256 of goldens/rust/<module>.bin, read at configure time; a changed manifest
@@ -2103,7 +2106,10 @@ if(TARGET brook_rust_host)
     endfunction()
 
     function(add_parity_test)
-        cmake_parse_arguments(PARITY "EXECUTABLE_ONLY" "NAME;RUST_LIBRARY;GOLDEN" "SOURCES;DEFINITIONS" ${ARGN})
+        cmake_parse_arguments(PARITY "EXECUTABLE_ONLY;GOLDEN_ONLY" "NAME;RUST_LIBRARY;GOLDEN" "SOURCES;DEFINITIONS" ${ARGN})
+        if(PARITY_GOLDEN_ONLY AND NOT PARITY_GOLDEN)
+            message(FATAL_ERROR "add_parity_test(${PARITY_NAME}): GOLDEN_ONLY needs GOLDEN")
+        endif()
         if(NOT PARITY_NAME OR NOT PARITY_SOURCES)
             message(FATAL_ERROR "add_parity_test needs NAME and SOURCES")
         endif()
@@ -2121,11 +2127,14 @@ if(TARGET brook_rust_host)
         if(PARITY_EXECUTABLE_ONLY)
             return()
         endif()
-        add_test(NAME ${PARITY_NAME} COMMAND ${PARITY_NAME})
-        set_tests_properties(${PARITY_NAME} PROPERTIES LABELS "rust;parity" TIMEOUT 300)
-        add_test(NAME ${PARITY_NAME}_stress COMMAND ${PARITY_NAME})
-        set_tests_properties(${PARITY_NAME}_stress PROPERTIES LABELS "rust;parity;stress" TIMEOUT 1800
-            ENVIRONMENT "BROOK_PARITY_CASES=${BROOK_PARITY_STRESS_CASES}")
+        # GOLDEN_ONLY: the C++ was deleted at cutover, so there is nothing to compare against.
+        if(NOT PARITY_GOLDEN_ONLY)
+            add_test(NAME ${PARITY_NAME} COMMAND ${PARITY_NAME})
+            set_tests_properties(${PARITY_NAME} PROPERTIES LABELS "rust;parity" TIMEOUT 300)
+            add_test(NAME ${PARITY_NAME}_stress COMMAND ${PARITY_NAME})
+            set_tests_properties(${PARITY_NAME}_stress PROPERTIES LABELS "rust;parity;stress" TIMEOUT 1800
+                ENVIRONMENT "BROOK_PARITY_CASES=${BROOK_PARITY_STRESS_CASES}")
+        endif()
         if(PARITY_GOLDEN)
             brook_golden_digest(${PARITY_GOLDEN} PARITY_GOLDEN_DIGEST)
             add_test(NAME ${PARITY_NAME}_golden COMMAND ${PARITY_NAME}
@@ -2212,13 +2221,12 @@ if(TARGET brook_rust_host)
         --env BROOK_PARITY_CASES=20k -- $<TARGET_FILE:parity_selftest>)
 
     # Ported modules, one block each (rust/README.md, "Porting playbook").
-    # ext2 extended timestamps (task #33): C++ against Rust, and Rust against the C++ golden.
-    add_parity_test(NAME parity_ext2_extended_time
+    # ext2 extended timestamps (task #33): C++ deleted, so Rust (through the facade) against the
+    # golden captured from the C++.
+    add_parity_test(NAME parity_ext2_extended_time GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_extended_time/main.cpp"
         GOLDEN ext2_extended_time)
-    target_compile_options(parity_ext2_extended_time PRIVATE
-        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_extended_time"
-        "-iquote${BROOK_ROOT}/src/kernel/src")
+    target_compile_options(parity_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.
