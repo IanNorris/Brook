@@ -14,9 +14,13 @@ static std::atomic<unsigned> failures{0};
 // hands the CPU to the thread that must make progress. The kernel has no such problem:
 // its waiters are real CPUs, and the hypervisor yield hint covers a preempted holder.
 constexpr unsigned SpinsBeforeSleep = 64;
-// Acquisitions per thread. 500 x 8 threads still crosses the uint32 ticket wrap (the
-// counters start 50 below it) many times over; the earlier 3000 only added run time.
-constexpr unsigned CpuCount = 8, AcquisitionsPerCpu = 500, TotalAcquisitions = CpuCount * AcquisitionsPerCpu;
+// Acquisitions per thread. The counters start 50 below UINT32_MAX, so the ticket counter
+// wraps exactly once, early in the run. Contention is forced by the first-ticket hold
+// below, so the count only sets how long the run keeps hammering; a floor on the waiter
+// counts guards that the contended path really ran.
+constexpr unsigned CpuCount = 8, AcquisitionsPerCpu = 1000, TotalAcquisitions = CpuCount * AcquisitionsPerCpu;
+// Every thread but the first-ticket holder must wait at least once.
+constexpr unsigned MinimumContendedWaits = CpuCount - 1;
 constexpr auto WaitSleep = std::chrono::microseconds(50);
 static void BackOff(unsigned& spins){
     if(++spins<SpinsBeforeSleep)std::this_thread::yield();else std::this_thread::sleep_for(WaitSleep);
@@ -89,18 +93,32 @@ int main(){
     volatile uint32_t next=UINT32_MAX-50,head=UINT32_MAX-50;
     std::atomic<unsigned> active{0};uint64_t protectedValue=0;
     std::vector<std::thread> threads;
+    // Contention is forced, not hoped for. Every thread takes its first ticket, then all
+    // wait at a barrier; whoever holds the first ticket keeps the lock until every other
+    // thread has started waiting for it. A plain start barrier is not enough: on an
+    // oversubscribed host the first thread to be scheduled finishes all its acquisitions
+    // before the others run, and the contended path this test exists for never executes.
+    std::atomic<unsigned> arrived{0},waitersReady{0};
+    const uint32_t firstTicketValue=next;
+    uint32_t firstTickets[CpuCount];
     for(unsigned cpu=0;cpu<CpuCount;++cpu)threads.emplace_back([&,cpu]{
+        firstTickets[cpu]=__atomic_fetch_add(&next,1,__ATOMIC_RELAXED);
+        arrived.fetch_add(1);
+        // Yield only (no sleep): a sleeping thread would wake after the others finished.
+        while(arrived.load()<CpuCount)std::this_thread::yield();
         for(unsigned i=0;i<AcquisitionsPerCpu;++i){
             uint32_t ticket=0;bool claimed=false;
-            if(i%3==0)claimed=TicketTryClaim(&next,&head,[&](uint32_t t){unsigned spins=0;while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=t)BackOff(spins);},TicketNoHook{},[&](uint32_t t){ticket=t;});
-            if(!claimed){ticket=__atomic_fetch_add(&next,1,__ATOMIC_RELAXED);bool waiting=false;unsigned spins=0;
+            if(i==0)ticket=firstTickets[cpu];
+            else if(i%3==0)claimed=TicketTryClaim(&next,&head,[&](uint32_t t){unsigned spins=0;while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=t)BackOff(spins);},TicketNoHook{},[&](uint32_t t){ticket=t;});
+            if(!claimed){if(i!=0)ticket=__atomic_fetch_add(&next,1,__ATOMIC_RELAXED);bool waiting=false;unsigned spins=0;
                 while(__atomic_load_n(&head,__ATOMIC_ACQUIRE)!=ticket){
-                    if(!waiting){concurrent.Waiting(cpu);waiting=true;}
+                    if(!waiting){concurrent.Waiting(cpu);waiting=true;if(i==0)waitersReady.fetch_add(1);}
                     concurrent.Observe(cpu,[&]{return __atomic_load_n(&head,__ATOMIC_ACQUIRE);},[](unsigned,uint8_t* out){*out=1;return true;});
                     BackOff(spins);
                 }
             }
             concurrent.Acquired(cpu,ticket);CHECK(active.fetch_add(1)==0);
+            if(i==0&&ticket==firstTicketValue){unsigned holdSpins=0;while(waitersReady.load()<CpuCount-1)BackOff(holdSpins);}
             CHECK(concurrent.Owner()==concurrent.Pack(cpu,ticket));++protectedValue;
             CHECK(active.fetch_sub(1)==1);concurrent.Releasing(cpu,ticket);
             __atomic_fetch_add(&head,1,__ATOMIC_RELEASE);
@@ -113,5 +131,9 @@ int main(){
         uint64_t sum=0;for(auto count:snap.cpu[c].kind)sum+=count;CHECK(sum==snap.cpu[c].observations);
     }
     CHECK(published==TotalAcquisitions && cleared==published);
+    uint64_t waits=0,observations=0;
+    for(unsigned c=0;c<CpuCount;++c){waits+=snap.cpu[c].waits;observations+=snap.cpu[c].observations;}
+    std::printf("contention: waits=%llu observations=%llu\n",(unsigned long long)waits,(unsigned long long)observations);
+    CHECK(waits>=MinimumContendedWaits && observations>=MinimumContendedWaits);
     std::printf("READY_LOCK_OWNER %s\n",failures.load()?"FAIL":"PASS");return failures?1:0;
 }
