@@ -123,12 +123,21 @@ void KMutexLock(KMutex* m)
     // (an untimed futex has no safety tick). Re-assert it on return instead;
     // at worst the outer wait returns once spuriously, which every caller
     // already tolerates (signals do the same).
+    //
+    // The grant has its own latch (syncGrantWakeup, task #90) so it never merges
+    // with such an outer wake: with one shared latch, an outer wake and the grant
+    // landing before our SchedulerBlock (or while our CPU is still switching us
+    // out) were consumed as one, and the outer wait then slept forever. The
+    // scheduler consumes the grant latch only when the grant is what ends our
+    // sleep, so finding it still set next to our grant means another wake did
+    // (and the scheduler cleared that wake's pendingWakeup when it readied us).
     bool outerWake = false;
     for (;;)
     {
         if (m->owner == self && m->ownerIncarnation == self->incarnation)
         {
             // Granted — KMutexUnlock has already dequeued us and set m->locked.
+            if (__atomic_exchange_n(&self->syncGrantWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;
             GuardRelease(m, flags);
             LockWatchAcquire(m,LockWatchKind::Mutex);
             if (outerWake) __atomic_store_n(&self->pendingWakeup, 1, __ATOMIC_RELEASE);
@@ -180,17 +189,18 @@ void KMutexUnlock(KMutex* m)
         ProcessRef(waiter);
         // m->locked remains 1 — ownership transferred, not released.
 
-        // Signal the waiter BEFORE releasing the guard.  If the waiter
+        // Latch the grant BEFORE releasing the guard.  If the waiter
         // hasn't called SchedulerBlock yet (still between GuardRelease
-        // and SchedulerBlock in KMutexLock), SchedulerUnblock would bail
-        // because the process is still Running.  pendingWakeup lets
-        // SchedulerBlock detect the missed wake and skip blocking.
-        __atomic_store_n(&waiter->pendingWakeup, 1, __ATOMIC_RELEASE);
+        // and SchedulerBlock in KMutexLock), the unblock below finds it
+        // still Running.  syncGrantWakeup lets SchedulerBlock detect the
+        // grant and skip blocking; it is separate from pendingWakeup so an
+        // outer wake latched on the waiter is not merged with the grant.
+        __atomic_store_n(&waiter->syncGrantWakeup, 1, __ATOMIC_RELEASE);
 
         GuardRelease(m, flags);
 
         // Wake the waiter. It will resume in KMutexLock after SchedulerBlock.
-        SchedulerUnblock(waiter);
+        SchedulerUnblockGrant(waiter);
         ProcessUnref(waiter);
     }
     else

@@ -11,7 +11,7 @@ namespace brook {
 enum class ProcessState{Running,Ready,Blocked,Stopped,Terminated};
 constexpr uint64_t PROCESS_MAGIC=0x12345;
 struct PidNamespace { const PidNamespace* parent; };
-struct Process{const PidNamespace* view=nullptr;bool pidNamespaceInit=false;uint64_t magic=PROCESS_MAGIC;uint16_t pid=1,tgid=1;ProcessState state=ProcessState::Running;bool wakeAfterSwitch=false;bool waitingForBlockIo=false;bool interruptibleWait=false,terminalPending=false,resumePending=false,continuedPending=false,stopReported=false;int runningOnCpu=-1;uint32_t pendingWakeup=0;uint64_t sigPending=0,sigMask=0,wakeupTick=0,incarnation=1;unsigned depth=0;};
+struct Process{const PidNamespace* view=nullptr;bool pidNamespaceInit=false;uint64_t magic=PROCESS_MAGIC;uint16_t pid=1,tgid=1;ProcessState state=ProcessState::Running;bool wakeAfterSwitch=false;bool waitingForBlockIo=false;bool interruptibleWait=false,terminalPending=false,resumePending=false,continuedPending=false,stopReported=false;int runningOnCpu=-1;uint32_t pendingWakeup=0,syncGrantWakeup=0;uint64_t sigPending=0,sigMask=0,wakeupTick=0,incarnation=1;unsigned depth=0;};
 struct SchedLock{};static SchedLock g_readyLock,g_allProcLock;static std::mutex ready,allProc;
 static std::function<void()> afterReadyRelease;
 static std::vector<int>* lockTrace = nullptr;

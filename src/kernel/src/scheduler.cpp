@@ -1212,7 +1212,7 @@ enum SchedTraceSite : uint8_t {
     STR_UNBLOCK_DEFER_RR,  // SchedulerUnblock: state already Running/Ready → pendingWakeup
     STR_UNBLOCK_DEFER_CPU, // SchedulerUnblock: Blocked but runningOnCpu!=-1 → pendingWakeup
     STR_BLOCK,             // SchedulerBlock set state=Blocked
-    STR_BLOCK_SKIP,        // SchedulerBlock early-return on pendingWakeup
+    STR_BLOCK_SKIP,        // SchedulerBlock early-return on syncGrantWakeup or pendingWakeup
     STR_READY_PREEMPT,     // SchedulerPreempt set state=Ready (requeueOld)
     STR_READY_YIELD,       // SchedulerYield set state=Ready (requeue)
     STR_REQUEUE_ENQ,       // DrainPostSwitch requeued (state==Ready → enqueue)
@@ -2068,7 +2068,8 @@ static uint32_t CheckBlockedWakeups()
 
         // Timed wakeup OR deferred wakeup from SchedulerUnblock race
         bool timedWake = (p->wakeupTick != 0 && now >= p->wakeupTick);
-        bool pendingWake = __atomic_load_n(&p->pendingWakeup, __ATOMIC_ACQUIRE) != 0;
+        bool pendingWake = __atomic_load_n(&p->pendingWakeup, __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&p->syncGrantWakeup, __ATOMIC_ACQUIRE) != 0;
 
         if (resume || timedWake || pendingWake)
         {
@@ -4402,6 +4403,7 @@ extern "C" void SchedulerDumpHang()
         HangPuts(" rip="); HangHex(p->savedCtx.rip);
         HangPuts(" syscall="); HangDec((int64_t)p->currentSyscallNum);
         HangPuts(" pendWake="); HangDec((int64_t)__atomic_load_n(&p->pendingWakeup, __ATOMIC_RELAXED));
+        HangPuts(" grantWake="); HangDec((int64_t)__atomic_load_n(&p->syncGrantWakeup, __ATOMIC_RELAXED));
         if (p->blockedOnRwLock) { HangPuts(" rwlock="); HangHex((uint64_t)p->blockedOnRwLock); }
         if (p->wakeupTick) { HangPuts(" wakeupTick="); HangDec((int64_t)p->wakeupTick); }
         HangPuts(" name='"); 

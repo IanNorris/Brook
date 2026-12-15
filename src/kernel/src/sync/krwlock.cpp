@@ -92,7 +92,8 @@ static uint32_t GrantReadBatch(KRwLock* rw, Process** readers) {
         ProcessRef(reader);
         if (rw->trackOwnership) reader->heldReadLock = rw;
         reader->blockedOnRwLock = nullptr;
-        __atomic_store_n(&reader->pendingWakeup,1,__ATOMIC_RELEASE);
+        // Grant latch, kept apart from pendingWakeup (see KMutexLock, task #90).
+        __atomic_store_n(&reader->syncGrantWakeup,1,__ATOMIC_RELEASE);
         readers[count++] = reader;
         ++rw->readerCount;
     }
@@ -100,7 +101,7 @@ static uint32_t GrantReadBatch(KRwLock* rw, Process** readers) {
 }
 static void WakeReadBatch(Process** readers,uint32_t count) {
     for (uint32_t i=0;i<count;++i) {
-        SchedulerUnblock(readers[i]);
+        SchedulerUnblockGrant(readers[i]);
         ProcessUnref(readers[i]);
     }
 }
@@ -190,8 +191,11 @@ void KRwLockReadLock(KRwLock* rw)
         RwGuardRelease(rw, flags);
         SchedulerBlock(self);
         flags = RwGuardAcquire(rw);
-        if (self->blockedOnRwLock != rw)   // granted (waker cleared it)
+        if (self->blockedOnRwLock != rw) { // granted (waker cleared it)
+            // An unconsumed grant latch: another wake ended our sleep (see KMutexLock).
+            if (__atomic_exchange_n(&self->syncGrantWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;
             break;
+        }
         outerWake = true;
     }
     RwGuardRelease(rw, flags);
@@ -219,9 +223,9 @@ void KRwLockReadUnlock(KRwLock* rw)
         ProcessRef(writer);
         if (rw->trackOwnership) writer->heldWriteLock = rw;
         writer->blockedOnRwLock = nullptr;
-        __atomic_store_n(&writer->pendingWakeup, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&writer->syncGrantWakeup, 1, __ATOMIC_RELEASE);
         RwGuardRelease(rw, flags);
-        SchedulerUnblock(writer);
+        SchedulerUnblockGrant(writer);
         ProcessUnref(writer);
         if (self) SchedulerKernelRegionLeave(self);
         return;
@@ -290,8 +294,11 @@ void KRwLockWriteLock(KRwLock* rw)
         RwGuardRelease(rw, flags);
         SchedulerBlock(self);
         flags = RwGuardAcquire(rw);
-        if (self->blockedOnRwLock != rw)   // granted (waker cleared it)
+        if (self->blockedOnRwLock != rw) { // granted (waker cleared it)
+            // An unconsumed grant latch: another wake ended our sleep (see KMutexLock).
+            if (__atomic_exchange_n(&self->syncGrantWakeup, 0, __ATOMIC_ACQ_REL)) outerWake = true;
             break;
+        }
         outerWake = true;
     }
     RwGuardRelease(rw, flags);
@@ -347,9 +354,9 @@ void KRwLockWriteUnlock(KRwLock* rw)
         ProcessRef(writer);
         if (rw->trackOwnership) writer->heldWriteLock = rw;
         writer->blockedOnRwLock = nullptr;
-        __atomic_store_n(&writer->pendingWakeup, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&writer->syncGrantWakeup, 1, __ATOMIC_RELEASE);
         RwGuardRelease(rw, flags);
-        SchedulerUnblock(writer);
+        SchedulerUnblockGrant(writer);
         ProcessUnref(writer);
         if (self) SchedulerKernelRegionLeave(self);
         return;

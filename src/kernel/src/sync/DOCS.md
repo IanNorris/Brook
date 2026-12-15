@@ -85,19 +85,32 @@ struct KMutex {
 | Function | Signature | Contract |
 |----------|-----------|----------|
 | `KMutexInit` | `(KMutex*)` | Zero all fields. |
-| `KMutexLock` | `(KMutex*)` | Fast path: if unlocked, set locked=1 + ownerPid. Slow path: enqueue on wait queue, set `pendingWakeup=0`, release guard, call `SchedulerBlock`. |
-| `KMutexUnlock` | `(KMutex*)` | If waiters: transfer ownership to first waiter (locked stays 1), set `pendingWakeup=1`, call `SchedulerUnblock`. If no waiters: set locked=0. |
+| `KMutexLock` | `(KMutex*)` | Fast path: if unlocked, set locked=1 + ownerPid. Slow path: enqueue on wait queue, release guard, call `SchedulerBlock` until granted; keeps any outer wake latched (see Wake latches). |
+| `KMutexUnlock` | `(KMutex*)` | If waiters: transfer ownership to first waiter (locked stays 1), set `syncGrantWakeup=1`, call `SchedulerUnblockGrant`. If no waiters: set locked=0. |
 | `KMutexTryLock` | `(KMutex*) → bool` | Non-blocking attempt. Returns true if acquired. |
 
-### Lost-Wakeup Prevention
-KMutex correctly handles the race between GuardRelease and SchedulerBlock
-using `Process::pendingWakeup`:
-1. Locker sets `pendingWakeup = 0` before enqueuing
-2. Unlocker sets `pendingWakeup = 1` before calling `SchedulerUnblock`
-3. `SchedulerBlock` checks `pendingWakeup` — if set, skips the actual block
+### Wake latches (lost-wakeup prevention)
+A KMutex or KRwLock waiter can itself be inside an outer wait: a futex, poll
+or pipe waiter that published itself on a wait queue and then takes a
+contended lock before blocking. Two latches on `Process` keep the lock grant
+and that outer wake apart (task #90):
+1. `pendingWakeup` — the general latch. Any waker that may arrive before the
+   target's `SchedulerBlock` sets it; `SchedulerBlock` consumes it instead of
+   sleeping; an ordinary wake that readies the task clears it.
+2. `syncGrantWakeup` — the lock-grant latch. The granter sets it under the
+   lock's guard, then calls `SchedulerUnblockGrant`. `SchedulerBlock` consumes
+   it first (leaving `pendingWakeup` alone); a grant wake clears only it.
+3. The lock waiter, on seeing its grant under the guard, takes
+   `syncGrantWakeup`. If it was still set, the grant did not end the last
+   sleep, so another wake did; with any consumed `pendingWakeup` or non-grant
+   wake, it re-asserts `pendingWakeup = 1` on return. At worst the outer wait
+   returns once spuriously, which its callers tolerate.
 
-This prevents the scenario where Unblock fires between GuardRelease and
-SchedulerBlock and the wake is lost.
+With one shared latch, a grant and an outer wake landing before the waiter's
+`SchedulerBlock`, or while it was Blocked but its CPU had not yet switched
+away, merged and were consumed as one; the outer wait then slept until its
+safety tick, or forever. `test_lock_wake_latch` drives every order of the two
+wakes at each point of the wait.
 
 ### Cooperative cancellation and lifetime
 
@@ -169,8 +182,8 @@ struct KRwLock {
 | `KRwLockWriteUnlock` | `(KRwLock*)` | Prefer waking ALL queued readers (batch, up to 128). If no readers, wake next writer. |
 
 ### Known Issues
-- Read/write waiters recheck their grant after unrelated wakes; `pendingWakeup`
-  closes the guard-release-to-block window.
+- Read/write waiters recheck their grant after unrelated wakes; `syncGrantWakeup`
+  closes the guard-release-to-block window (see Wake latches above).
 - **~~BRO-078~~**: Fixed — `KRwLockReadLock` now checks both `writerActive` and
   `writersWaiting`. Writers cannot be starved by new readers.
 - Batch reader wakeup caps at 128 (stack array). More than 128 queued readers
@@ -230,8 +243,10 @@ All three depend on:
 - `SchedulerCurrentProcess()` — get the calling thread
 - `SchedulerBlock(Process*)` — put thread to sleep
 - `SchedulerUnblock(Process*)` — wake a sleeping thread
+- `SchedulerUnblockGrant(Process*)` — wake a lock waiter for its grant (KMutex/KRwLock)
 - `Process::syncNext` — linked-list linkage for wait queues
-- `Process::pendingWakeup` — lost-wakeup flag (only used by KMutex currently)
+- `Process::pendingWakeup` — general wake latch (KSemaphore, outer waits)
+- `Process::syncGrantWakeup` — KMutex/KRwLock grant latch
 
 ### No Deadlock Detection
 No lock ordering is enforced. No cycle detection. Deadlocks are silent hangs.

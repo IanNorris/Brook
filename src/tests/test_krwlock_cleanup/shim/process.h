@@ -7,6 +7,7 @@ struct Process {
     uint64_t incarnation;
     Process* syncNext = nullptr;
     volatile uint32_t pendingWakeup = 0;
+    volatile uint32_t syncGrantWakeup = 0;
     KRwLock *blockedOnRwLock = nullptr, *heldWriteLock = nullptr, *heldReadLock = nullptr;
     bool blockedAsWriter = false;
     int refCount = 0;

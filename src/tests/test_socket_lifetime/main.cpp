@@ -173,7 +173,9 @@ void SchedulerBlock(Process* p) {
     if(earlySchedulerBlock.exchange(false))return;
     if(p && p==wakeOnlyProcess.load()){
         // Block until an explicit wake, without advancing time.
-        while(!__atomic_exchange_n(&p->pendingWakeup,0,__ATOMIC_ACQ_REL))std::this_thread::yield();
+        // A lock grant has its own latch and, as in SchedulerBlock, is consumed first.
+        while(!__atomic_exchange_n(&p->syncGrantWakeup,0,__ATOMIC_ACQ_REL) &&
+              !__atomic_exchange_n(&p->pendingWakeup,0,__ATOMIC_ACQ_REL))std::this_thread::yield();
         return;
     }
     ticks = p ? p->wakeupTick : ticks.load() + 50;
@@ -207,6 +209,7 @@ void SchedulerBlockInterruptible(Process* p) {
 }
 void SchedulerBlockKillable(Process* p) { SchedulerBlock(p); }
 void SchedulerUnblock(Process*) { ++wakes; }
+void SchedulerUnblockGrant(Process*) { ++wakes; }
 extern "C" void SchedulerYield() { std::this_thread::yield(); }
 void SerialPuts(const char*) {}
 void SerialPrintf(const char*, ...) {}

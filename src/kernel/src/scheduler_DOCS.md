@@ -93,8 +93,9 @@ Max CPUs: 64 (SCHED_MAX_CPUS).
 |----------|-------------|
 | `SchedulerTimerTick(allowPreempt)` | Timer ISR handler. BSP: wakeups, alarms, reap, policy tick. All CPUs: idle dispatch, timeslice preemption (user-mode only) |
 | `SchedulerYield()` | Voluntary yield — pick next, switch |
-| `SchedulerBlock(proc)` | Mark Blocked, remove from queue, yield. Checks `pendingWakeup` to prevent lost wakeups |
+| `SchedulerBlock(proc)` | Mark Blocked, remove from queue, yield. Consumes `syncGrantWakeup` (lock grant), else `pendingWakeup`, instead of sleeping |
 | `SchedulerUnblock(proc)` | Mark Ready, insert into queue. Handles races with mid-context-switch processes |
+| `SchedulerUnblockGrant(proc)` | KMutex/KRwLock grant wake: like `SchedulerUnblock` but never sets or clears `pendingWakeup`; the granter has set `syncGrantWakeup` |
 | `SchedulerStop(proc)` | Like Block but sets Stopped (for SIGTSTP) |
 | `SchedulerSleepMs(ms)` | Set wakeup tick, block. Falls back to busy-spin pre-scheduler |
 | `SchedulerExitCurrentProcess(status)` | Terminate, SIGCHLD to parent, reparent children, switch away. `[[noreturn]]` |

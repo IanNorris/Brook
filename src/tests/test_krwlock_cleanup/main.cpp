@@ -38,9 +38,14 @@ void SchedulerKernelRegionLeave(Process* p) {
 void SchedulerBlock(Process* p) {
     std::unique_lock<std::mutex> lock(ready);
     p->blocked = true; changed.notify_all();
-    changed.wait(lock, [&] { return __atomic_load_n(&p->pendingWakeup, __ATOMIC_ACQUIRE); });
-    // Like the real scheduler, a wake (or a latch seen on entry) is consumed.
-    __atomic_store_n(&p->pendingWakeup, 0, __ATOMIC_RELEASE);
+    changed.wait(lock, [&] { return __atomic_load_n(&p->syncGrantWakeup, __ATOMIC_ACQUIRE) ||
+                                    __atomic_load_n(&p->pendingWakeup, __ATOMIC_ACQUIRE); });
+    // Like the real scheduler, a wake (or a latch seen on entry) is consumed: a
+    // lock grant's own latch first, leaving any outer wake latched.
+    if (__atomic_load_n(&p->syncGrantWakeup, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&p->syncGrantWakeup, 0, __ATOMIC_RELEASE);
+    else
+        __atomic_store_n(&p->pendingWakeup, 0, __ATOMIC_RELEASE);
     p->blocked = false; ++blockReturns;
 }
 void SchedulerUnblock(Process* p) {
@@ -53,6 +58,7 @@ void SchedulerUnblock(Process* p) {
         assert(p->refCount > 0); // Recipient may already be terminal.
     }
 }
+void SchedulerUnblockGrant(Process* p) { SchedulerUnblock(p); }
 }
 static void kill(Process& p) {
     std::lock_guard<std::mutex> lock(ready);
@@ -251,9 +257,9 @@ static void testOuterLatch(bool rw, bool whileBlocked) {
         unsigned returnsBefore;
         { std::lock_guard<std::mutex> g(ready); returnsBefore = blockReturns;
           __atomic_store_n(&waiter.pendingWakeup, 1, __ATOMIC_RELEASE); changed.notify_all(); }
-        // The waiter must consume the stray wake and go back to sleep before the grant:
-        // a stray wake still pending when the grant arrives is indistinguishable from it
-        // (one shared flag), so the unlock below would swallow the outer latch.
+        // Let the waiter consume the stray wake and go back to sleep before the
+        // grant, so this case tests a wake while blocked. Merged stray/grant
+        // orders are covered deterministically by test_lock_wake_latch (#90).
         waitFor([&] { return blockReturns > returnsBefore && waiter.blocked; });
     }
     current = &owner; if (rw) KRwLockWriteUnlock(&lock); else KMutexUnlock(&mutex);

@@ -146,9 +146,22 @@ static void SchedulerBlockImpl(Process* proc, BlockMode mode, const BlockDeadlin
         }
     }
 
-    // Check for a pending wakeup that raced with us (e.g. KMutexUnlock
-    // calling SchedulerUnblock before we got here).  If set, the waker
-    // already transferred mutex ownership; we should NOT block.
+    // A lock grant that raced with us (KMutexUnlock/KRwLock before we got
+    // here): ownership is already ours, so do not block. Consume only the
+    // grant latch; an outer wake latched in pendingWakeup stays for the
+    // caller's outer wait (task #90).
+    if (__atomic_load_n(&proc->syncGrantWakeup, __ATOMIC_ACQUIRE))
+    {
+        __atomic_store_n(&proc->syncGrantWakeup, 0, __ATOMIC_RELEASE);
+        SchedTrace(proc, STR_BLOCK_SKIP);
+        SchedLockRelease(g_readyLock, rlf3);
+        BlockRestoreIrq(flags);
+        return;
+    }
+
+    // Check for a pending wakeup that raced with us (a waker that found us
+    // still Running or Ready).  If set, the wake already happened; we should
+    // NOT block.
     if (__atomic_load_n(&proc->pendingWakeup, __ATOMIC_ACQUIRE))
     {
         __atomic_store_n(&proc->pendingWakeup, 0, __ATOMIC_RELEASE);

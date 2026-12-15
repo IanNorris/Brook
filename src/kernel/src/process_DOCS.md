@@ -35,6 +35,7 @@ Uses `PROCESS_MAGIC` sentinel for use-after-free detection.
 - `cpuAffinity`: Pinned CPU (-1 = unset, required because no TLB shootdown)
 - `wakeupTick`: Timer-based wakeup
 - `syncNext`, `pendingWakeup`: Mutex/sync wait queue linkage
+- `syncGrantWakeup`: KMutex/KRwLock grant latch, kept apart from `pendingWakeup` (sync/DOCS.md, Wake latches)
 
 **Memory:**
 - `pageTable` (PageTable): Per-process PML4

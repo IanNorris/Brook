@@ -1403,6 +1403,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     child->pendingWaitStatus = 0;
     child->syncNext = nullptr;
     child->pendingWakeup = 0;
+    child->syncGrantWakeup = 0;
     child->wakeAfterSwitch = false;
 
     // Set fork-child trampoline state
@@ -1632,6 +1633,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     thread->pendingWaitStatus = 0;
     thread->syncNext = nullptr;
     thread->pendingWakeup = 0;
+    thread->syncGrantWakeup = 0;
     thread->wakeAfterSwitch = false;
     thread->vforkParent = nullptr;
     thread->vforkWaiting = 0;

@@ -22,6 +22,7 @@ namespace brook {
     void SchedulerKernelRegionEnter(Process*) {}
     void SchedulerKernelRegionLeave(Process*) {}
     void SchedulerUnblock(Process*) {}
+    void SchedulerUnblockGrant(Process*) {}
 
     // Procfs stubs — test_vfs doesn't test procfs.
     void ProcFsInit() {}

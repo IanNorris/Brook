@@ -1,4 +1,10 @@
-static void SchedulerMakeReadyLocked(Process* proc)
+// What a wake delivers, so the two wake latches stay apart (task #90).
+enum class WakeKind : uint8_t {
+    General,    // any ordinary wake: delivered by clearing pendingWakeup
+    LockGrant,  // a KMutex/KRwLock grant: delivered by clearing syncGrantWakeup only
+};
+
+static void SchedulerMakeReadyLockedAs(Process* proc, WakeKind kind)
 {
     __atomic_store_n(&proc->resumePending, false, __ATOMIC_RELEASE);
     __atomic_store_n(&proc->wakeAfterSwitch, false, __ATOMIC_RELEASE);
@@ -7,7 +13,14 @@ static void SchedulerMakeReadyLocked(Process* proc)
     proc->state = ProcessState::Ready;
     const uint64_t wakeDeadline=proc->wakeupTick;
     proc->wakeupTick = 0;
-    __atomic_store_n(&proc->pendingWakeup, 0, __ATOMIC_RELEASE);
+    // Deliver only this wake's latch. A grant leaves pendingWakeup (an outer wake
+    // may be latched there, its own unblock still to come); an ordinary wake
+    // leaves syncGrantWakeup, which tells the lock waiter that something other
+    // than its grant woke it, so it re-asserts pendingWakeup for its outer wait.
+    if (kind == WakeKind::LockGrant)
+        __atomic_store_n(&proc->syncGrantWakeup, 0, __ATOMIC_RELEASE);
+    else
+        __atomic_store_n(&proc->pendingWakeup, 0, __ATOMIC_RELEASE);
     SchedTrace(proc, STR_READY_UNBLOCK);
 #if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_SCHED_BLOCK_HOST_TEST)
     ProfilerTraceReady(proc);
@@ -23,6 +36,8 @@ static void SchedulerMakeReadyLocked(Process* proc)
         g_readyLatency.Deadline(proc->pid,proc->incarnation,wakeDeadline,ApicTickCount());
 }
 
+[[maybe_unused]] static void SchedulerMakeReadyLocked(Process* proc) { SchedulerMakeReadyLockedAs(proc, WakeKind::General); }
+
 // Recheck the wake reason while holding the ready lock. A timer scan can
 // retain a task across dispatch and must not wake its next unrelated wait.
 [[maybe_unused]] static bool SchedulerConsumeDeferredWake(Process* proc, uint64_t now, bool afterSwitch)
@@ -30,17 +45,27 @@ static void SchedulerMakeReadyLocked(Process* proc)
     const uint64_t flags = SchedLockAcquire(g_readyLock);
     bool ready = false;
     if (__atomic_load_n(&proc->runningOnCpu, __ATOMIC_ACQUIRE) == -1) {
+        WakeKind kind = WakeKind::General;
         if (proc->state == ProcessState::Blocked) {
+            // Every ordinary deferred wake also latches pendingWakeup (timers by
+            // their deadline); a lock grant latches only syncGrantWakeup. When
+            // the grant is the sole reason, deliver it as a grant. Otherwise
+            // deliver an ordinary wake and leave the grant latch as evidence of
+            // it for the lock waiter (task #90).
+            const bool generalWake = __atomic_load_n(&proc->pendingWakeup, __ATOMIC_ACQUIRE);
+            const bool grantWake = __atomic_load_n(&proc->syncGrantWakeup, __ATOMIC_ACQUIRE);
+            const bool timerWake = !afterSwitch && proc->wakeupTick && now >= proc->wakeupTick;
             if (afterSwitch)
                 ready = __atomic_load_n(&proc->wakeAfterSwitch, __ATOMIC_ACQUIRE);
             else
-                ready = __atomic_load_n(&proc->pendingWakeup, __ATOMIC_ACQUIRE) ||
-                    (proc->wakeupTick && now >= proc->wakeupTick);
+                ready = generalWake || grantWake || timerWake;
+            if (grantWake && !generalWake && !timerWake)
+                kind = WakeKind::LockGrant;
         } else if (proc->state == ProcessState::Stopped) {
             ready = __atomic_load_n(&proc->resumePending, __ATOMIC_ACQUIRE);
         }
         if (ready)
-            SchedulerMakeReadyLocked(proc);
+            SchedulerMakeReadyLockedAs(proc, kind);
     }
     // Copy placement hints while the ready lock still orders this wake.
     const auto wakeHint = SchedulerWakeHint(proc);
@@ -51,7 +76,7 @@ static void SchedulerMakeReadyLocked(Process* proc)
 }
 
 // Production unblock/continue body shared with deterministic ownership tests.
-static void SchedulerUnblockInternal(Process* proc, bool continued)
+static void SchedulerUnblockInternal(Process* proc, bool continued, WakeKind kind = WakeKind::General)
 {
 #ifdef BROOK_SCHED_BLOCK_HOST_TEST
     if (!proc) return;
@@ -92,10 +117,11 @@ static void SchedulerUnblockInternal(Process* proc, bool continued)
         //          but before reaching SchedulerBlock; when it next runs it
         //          will call SchedulerBlock and must not block.
         //
-        // This mirrors the KMutexUnlock pattern which sets pendingWakeup
-        // directly before calling SchedulerUnblock.
-        if (proc->state == ProcessState::Running ||
-            proc->state == ProcessState::Ready)
+        // A grant needs no latch here: the granter set syncGrantWakeup under
+        // the lock's guard, and SchedulerBlock honours it.
+        if (kind == WakeKind::General &&
+            (proc->state == ProcessState::Running ||
+             proc->state == ProcessState::Ready))
             __atomic_store_n(&proc->pendingWakeup, 1, __ATOMIC_RELEASE);
         SchedTrace(proc, STR_UNBLOCK_DEFER_RR);
         SchedLockRelease(g_readyLock, rlf4);
@@ -119,14 +145,17 @@ static void SchedulerUnblockInternal(Process* proc, bool continued)
         if (proc->state == ProcessState::Stopped)
             __atomic_store_n(&proc->resumePending, true, __ATOMIC_RELEASE);
         else {
-            __atomic_store_n(&proc->pendingWakeup, 1, __ATOMIC_RELEASE);
+            // A deferred grant is recognised after the switch by its latch
+            // alone (see SchedulerConsumeDeferredWake).
+            if (kind == WakeKind::General)
+                __atomic_store_n(&proc->pendingWakeup, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&proc->wakeAfterSwitch, true, __ATOMIC_RELEASE);
         }
         SchedTrace(proc, STR_UNBLOCK_DEFER_CPU);
         SchedLockRelease(g_readyLock, rlf4);
         return;
     }
-    SchedulerMakeReadyLocked(proc);
+    SchedulerMakeReadyLockedAs(proc, kind);
     const auto wakeHint = SchedulerWakeHint(proc);
     SchedLockRelease(g_readyLock, rlf4);
 
@@ -134,4 +163,5 @@ static void SchedulerUnblockInternal(Process* proc, bool continued)
 }
 
 void SchedulerUnblock(Process* proc) { SchedulerUnblockInternal(proc, false); }
+void SchedulerUnblockGrant(Process* proc) { SchedulerUnblockInternal(proc, false, WakeKind::LockGrant); }
 void SchedulerContinue(Process* proc) { SchedulerUnblockInternal(proc, true); }
