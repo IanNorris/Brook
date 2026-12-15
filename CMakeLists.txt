@@ -23,9 +23,16 @@ endif()
 # The checked-in C header for the Rust kernel crate must match its exports (task #22). Skipped
 # outside nix-shell, where cbindgen is absent.
 find_program(BROOK_CBINDGEN cbindgen)
-if(BROOK_CBINDGEN)
+# The pinned cargo from the dev shell wins over whatever is first on PATH, as in cmake/BrookRust.cmake;
+# the header check runs cargo to read the crate metadata.
+if(DEFINED ENV{BROOK_CARGO} AND NOT "$ENV{BROOK_CARGO}" STREQUAL "")
+    set(BROOK_CARGO "$ENV{BROOK_CARGO}")
+else()
+    find_program(BROOK_CARGO cargo)
+endif()
+if(BROOK_CBINDGEN AND BROOK_CARGO)
     add_custom_target(rust_interface_header_check ALL
-        COMMAND "${CMAKE_COMMAND}" -E env "BROOK_CBINDGEN=${BROOK_CBINDGEN}"
+        COMMAND "${CMAKE_COMMAND}" -E env "BROOK_CARGO=${BROOK_CARGO}" "BROOK_CBINDGEN=${BROOK_CBINDGEN}"
             "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
         COMMENT "Checking src/rust_interface/generated/brook_rust.h"
         VERBATIM)

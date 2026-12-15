@@ -2004,6 +2004,20 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
             -P "${BROOK_RUST_CARGO_DRIVER}")
     set_tests_properties(rust_cargo_test PROPERTIES LABELS rust TIMEOUT 600)
 
+    # The shared Rust driver under a deliberately hostile environment (inherited RUSTFLAGS, runners,
+    # cargo home, unbalanced brackets): kernel flags must survive and the pinned toolchain must run. It
+    # builds fixture crates with the pinned cargo, so it is slow; it is passed the tools explicitly
+    # so it can never silently skip itself for a missing BROOK_CARGO.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME rust_cargo_environment
+        COMMAND "${CMAKE_COMMAND}" -E env "BROOK_CARGO=${BROOK_CARGO}" "BROOK_CBINDGEN=${BROOK_CBINDGEN}"
+            "${Python3_EXECUTABLE}" -B
+            "${BROOK_ROOT}/src/tests/test_rust_build_environment/test_brook_rust_cargo.py"
+        # A skipped unittest still exits 0; "OK" without "skipped" proves the cases really ran.
+        )
+    set_tests_properties(rust_cargo_environment PROPERTIES LABELS rust TIMEOUT 600
+        FAIL_REGULAR_EXPRESSION "skipped")
+
     # C++17 calls a real Rust export through the generated header; the same header also compiles as C11.
     add_host_test_rust(test_rust_abi_roundtrip
         "${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c")
