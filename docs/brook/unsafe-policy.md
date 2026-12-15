@@ -23,11 +23,16 @@ Contents:
 
 | Place | What is allowed | Lint on the file |
 |---|---|---|
-| `brook_kernel::runtime` | imports from C++, panic handler, `GlobalAlloc`, `ForeignBoundary`, `ForeignCallbacks` | `#![deny(unsafe_code)]` with item-level `#[allow(unsafe_code)]` on each reviewed item |
+| `brook_kernel::runtime` | imports from C++, panic handler, `GlobalAlloc`, `ForeignBoundary`, `ForeignCallbacks`, `ForeignStates` | no `unsafe_code` lint (unsafe permitted); every site registered; `unsafe_op_in_unsafe_fn` and `undocumented_unsafe_blocks` deny |
 | `brook_kernel::memory::RawMemoryAccess` | volatile, MMIO, port I/O, physical and user copies | same as runtime |
 | `brook_loader::runtime` | the loader's equivalents (M1 BROOKINV.efi only, M3 shipping) | same as runtime |
 | `brook_kernel::exports` | one `#[unsafe(no_mangle)]` per export; for pointer-bearing exports also `unsafe extern "C" fn` and **one** conversion block | `#![deny(unsafe_code)]`, per-item `#[allow(unsafe_code)]` |
 | everything else | nothing | `#![forbid(unsafe_code)]` |
+
+`#[allow(unsafe_code)]` appears **only** directly on an export item in
+`exports/` (PLAN 1.3, #19); the central modules need no allow because they
+carry no `unsafe_code` lint at all, and the policy check confines them to
+their listed paths.
 
 Why: the goal (CODE-RULES 1) is that once `memory/` is ported only a small set
 of central functions contain `unsafe`. Category code (`file_systems/`,
@@ -48,7 +53,10 @@ still needs its own block and its own SAFETY argument.
 - **Imports (C++ shims, called by Rust):** `brook_runtime_<verb>` in
   `src/kernel/src/rust_runtime.cpp`, `extern "C"`, no variadics, no C++ types.
   Rust never calls a C++ variadic (`KernelPanic`, `SerialPrintf`) directly:
-  the shim does, with a fixed format such as `"%.*s"`.
+  the shim does. `KernelPanic`'s formatter (panic.cpp, kprintf.cpp) has no
+  `%.*s`, so each shim copies the `(pointer, length)` text into a bounded,
+  NUL-terminated scratch buffer of named size (truncating) and passes it with
+  `"%s"`. (Task #24's description says `%.*s`; this supersedes it.)
   `kmalloc`, `kfree` and `krealloc` are already `extern "C"` and are imported
   as they are.
 - **Types and constants in the generated header:** cbindgen
@@ -65,17 +73,27 @@ still needs its own block and its own SAFETY argument.
 
 Files (TitleCase, `#[allow(non_snake_case)]` on each `mod` line):
 
-- `runtime/KernelImports.rs`: the only `unsafe extern "C"` blocks, one block
-  per C++ header they mirror, each wrapped by a safe Rust function in the same
-  file. Example:
+- `runtime/KernelImports.rs`: the only `unsafe extern "C"` blocks, **one
+  block per imported function**, each with a `// FACADE: <file>#<function>`
+  line naming that one C++ definition, and each wrapped by a safe Rust
+  function in the same file. One function per block keeps each fingerprint
+  local: adding a shim adds an entry instead of re-opening the votes on every
+  existing import (a whole-file FACADE reference would). Example:
 
   ```rust
-  // SAFETY: these declarations match src/kernel/src/rust_runtime.cpp
-  // exactly (checked by the host link test). Neither function retains the
-  // pointer after returning.
-  // FACADE: src/kernel/src/rust_runtime.cpp
+  // SAFETY: this declaration matches the definition in rust_runtime.cpp
+  // (reviewed: the FACADE line hashes that definition, so a changed C++
+  // signature re-opens the vote; a host round-trip test checks argument
+  // values, since a link alone cannot prove a signature); it reads `length`
+  // bytes at `text` and does not retain the pointer.
+  // FACADE: src/kernel/src/rust_runtime.cpp#brook_runtime_log
   unsafe extern "C" {
       fn brook_runtime_log(text: *const u8, length: usize);
+  }
+
+  // SAFETY: as above; never returns, so no borrow outlives the call.
+  // FACADE: src/kernel/src/rust_runtime.cpp#brook_runtime_panic
+  unsafe extern "C" {
       fn brook_runtime_panic(message: *const u8, message_length: usize,
                              file: *const u8, file_length: usize, line: u32) -> !;
   }
@@ -155,16 +173,20 @@ impl ForeignBoundary {
     pub unsafe fn writable_bytes<'call>(bytes: &'call mut ForeignBytesMut)
         -> Result<&'call mut [u8], ForeignBoundaryError>;
 
-    /// Section 7. Each has the matching `# Safety` contract: the block is the
-    /// facade's own state storage, exclusively borrowed (or, for
-    /// shared_state, not written) for the call.
-    pub unsafe fn initialize_state<T: ForeignStateType>(storage: &mut ForeignBytesMut, value: T)
-        -> Result<(), ForeignBoundaryError>;
-    pub unsafe fn exclusive_state<'call, T: ForeignStateType>(storage: &'call mut ForeignBytesMut)
+    /// Section 7. # Safety: the block is the facade's own state storage for
+    /// this T (zero-initialized by its constexpr constructor or written only
+    /// by Rust since), exclusively borrowed for the call (shared_state: not
+    /// written during the call).
+    pub unsafe fn exclusive_state<'call, T: ForeignStateType>(storage: &'call mut ForeignStateBlock)
         -> Result<&'call mut T, ForeignBoundaryError>;
-    pub unsafe fn shared_state<'call, T: ForeignStateType>(storage: &'call ForeignBytes)
+    pub unsafe fn shared_state<'call, T: ForeignStateType>(storage: &'call ForeignStateBlock)
         -> Result<&'call T, ForeignBoundaryError>;
 }
+
+/// A zero-sized value created at the top of each pointer-bearing export.
+/// Borrowing it bounds every converted reference and callback to the
+/// export's own stack frame (section 6).
+pub struct ExportFrame { not_send: PhantomData<*mut ()> }
 ```
 
 Rules:
@@ -173,16 +195,29 @@ Rules:
   slice (`&[]`, because `slice::from_raw_parts` needs a non-null pointer even
   for length 0). `is_absent()` keeps null distinct from empty, so a port can
   reproduce a C++ `if (!ptr) return false;` exactly.
-- **What is assumed** (and stated by the facade): validity for the length,
-  no concurrent writes for `ForeignBytes`, exclusivity for `ForeignBytesMut`,
-  and that the borrow does not outlive the export call (the `'call` lifetime
-  is tied to the by-value argument on the export's stack, so it cannot).
+- **Checked too:** `length <= isize::MAX` and `pointer + length` does not
+  wrap (`LengthTooLarge`).
+- **What is assumed** (and stated by the facade):
+  - the range lies in **one allocation** and is valid for the length;
+  - every byte is **initialized**, padding included: only padding-free
+    records cross as bytes (the facade `static_assert`s
+    `std::has_unique_object_representations_v<Record>`), and a padded C++
+    array is first serialized by the facade into initialized records;
+  - for `ForeignBytes`, nothing writes the bytes while Rust borrows them, not
+    a callback, another CPU or DMA; for `ForeignBytesMut`, nothing else reads
+    or writes them;
+  - inputs and outputs of one call do not overlap (a write-only output is
+    its own `ForeignBytesMut`, never an alias of an input);
+  - the borrow does not outlive the export call (the `'call` lifetime is tied
+    to the by-value argument on the export's stack, so it cannot).
 - **Typed arrays** (`TrimRange[]`, `iovec[]`, on-disk records) cross as
   `ForeignBytes` and are decoded safely field by field
   (`u64::from_ne_bytes`, or `from_le_bytes` for on-disk formats). There is no
   `slice::from_raw_parts::<TrimRange>`: decoding avoids alignment and
   bit-validity hazards (a C++ `bool` or enum field) and needs no `unsafe
-  impl` per record type. If decoding is ever a measured bottleneck, a typed
+  impl` per record type. Decoding never produces a pointer: a pointer value
+  found in bytes is not dereferenceable (it carries no provenance), so
+  pointers only ever arrive as their own typed parameters. If decoding is ever a measured bottleneck, a typed
   view gets its own design task (CODE-RULES 9).
 - **Out-parameters:** results come back **by value** as a `repr(C)` struct
   (`Ext2ExtendedTimeDecodeResult { decoded: bool, time: Ext2ExtendedTime }`),
@@ -191,7 +226,13 @@ Rules:
 - No floats in any FFI type (PLAN 1.2). Enums cross as `u32` with explicit
   values and are decoded with `TryFrom` (an unknown value is an error, never
   a transmute). Unit types are `repr(transparent)` and appear in the header as
-  integer typedefs. `bool` may cross: C++ `bool` is always 0 or 1.
+  integer typedefs.
+- **Inbound flags are `u8`, never `bool`.** A C++ `bool` that is
+  uninitialised or came through `memcpy` or a union can hold 2..255, which is
+  instant undefined behaviour in a Rust `bool` parameter, even in a safe
+  value export. Export parameters and inbound `repr(C)` struct fields use
+  `u8`, decoded as `flag != 0`; the facade passes `create ? 1 : 0`. Returned
+  `bool` is fine (Rust always produces 0 or 1).
 - Mirrors of a C++ or on-disk layout get `const _: () = assert!(size_of ...)`
   in Rust and `static_assert(sizeof ...)` in the facade, against the same
   constants. The side that allocates frees.
@@ -222,10 +263,14 @@ callers.
   naming the C++ function that upholds the contract.
 - Exactly **one** conversion block in the body, converting every pointer and
   callback through `ForeignBoundary` / `ForeignCallbacks`, with its own
-  SAFETY comment and the same `// FACADE:` line.
+  SAFETY comment and the same `// FACADE:` line. The per-item
+  `#[allow(unsafe_code)]` would let the compiler accept any number of unsafe
+  blocks, so "exactly one, and only conversions" is enforced by the m0-policy
+  check (`scripts/check_rust_policy.py`, #19), not by the lint.
 - Registry: **three** sites, so three entries, reviewed together: the
-  attribute (covers the signature), the `unsafe extern "C" fn` item (covers
-  the whole body) and the conversion block. That is what portdb's site parser
+  attribute (its fingerprint covers the attribute and the signature only),
+  the `unsafe extern "C" fn` item (covers the whole body) and the conversion
+  block. That is what portdb's site parser
   finds (section 10); the comment block above the attributes is the SAFETY
   section of both the attribute and the item, because attribute lines are
   skipped when collecting it.
@@ -258,15 +303,19 @@ For the C++ templates that take a callable (`TrimVisitPayloads<Submit>`,
       /// # Safety
       /// `function` may be called with `context` any number of times until
       /// the export returns, from this thread, with no lock held by Rust.
-      pub unsafe fn from_foreign(function: Option<TrimEmitFunction>, context: *mut c_void)
-          -> Result<Self, ForeignBoundaryError>;
+      pub unsafe fn from_foreign(function: Option<TrimEmitFunction>, context: *mut c_void,
+                                 frame: &'call ExportFrame) -> Result<Self, ForeignBoundaryError>;
       /// Safe: the contract was established at construction.
       pub fn invoke(&mut self, start: Ext2BlockNumber, length: BlockCount) -> CallbackOutcome;
   }
   ```
 
-  The type is neither `Clone`, `Send` nor `'static`, so it cannot escape the
-  export call. `invoke` holds the one unsafe block per signature.
+  The lifetime is not free: it is the borrow of the export's local
+  `ExportFrame`, so the compiler rejects any attempt to keep the callback
+  past the export's return (in state, in a static). The type is neither
+  `Clone` nor `Send`. The unsafe contract covers what the type cannot (the
+  context really is the trampoline's callable). `invoke` holds the one
+  unsafe block per signature.
 - **Category code** never sees the callback type: it takes
   `impl FnMut(Ext2BlockNumber, BlockCount) -> CallbackOutcome`, and the export
   passes `|start, length| emit.invoke(start, length)`. Host tests pass plain
@@ -277,46 +326,104 @@ For the C++ templates that take a callable (`TrimVisitPayloads<Submit>`,
   share the calling convention.
 - **No unwinding** either way: Rust is panic=abort and the kernel C++ is
   built without exceptions.
-- **Re-entrancy:** a callback must not call back into the same export's state
-  (section 7). The facade documents this where it matters (ForEach).
+- **Re-entrancy and live borrows:** while a callback runs, Rust still holds
+  the call's borrows. The callable must not re-enter the same export or any
+  export on the same state block, and must not write any buffer lent to the
+  call (or read a `ForeignBytesMut` one). This is part of every
+  callback-bearing facade's contract (ForEach is the case that matters).
 
 ## 7. Stateful C++ classes: the state-block facade
 
 For ArpNeighborTable and RouteReply (and later any stateful module):
 
 - **C++ owns the storage, Rust owns the contents.** The facade class keeps
-  its public C++ surface and holds a zero-initialized, aligned byte block:
+  its public C++ surface and holds an aligned byte block, zeroed by a
+  **`constexpr`** constructor:
 
   ```cpp
+  constexpr ArpNeighborTable() = default;
+  ArpNeighborTable(const ArpNeighborTable&) = delete;
+  ArpNeighborTable& operator=(const ArpNeighborTable&) = delete;
+  ...
   alignas(BrookRustArpNeighborTableStateAlignment)
   unsigned char state_[BrookRustArpNeighborTableStateBytes] {};
   ```
 
   `StateBytes` and `StateAlignment` are Rust `pub const`s emitted by cbindgen.
-  Rust asserts `size_of::<ForeignState<T>>() <= StateBytes` and the
-  alignment at compile time. C++ never reads or writes the fields.
-- **Why not a mirrored struct:** cbindgen would expose the fields, and C++
-  could write a value Rust considers invalid (an enum discriminant). Why not a
-  heap handle: these objects are globals or members with a static lifetime,
-  so a handle adds an allocation failure path for nothing. A heap handle
-  (`brook_rust_<...>_create` / `_destroy`, Rust allocates and frees) is used
-  only when C++ cannot know the size or the object is heap-lived anyway.
+  Rust asserts `size_of::<ForeignState<T>>() <= StateBytes` and the alignment
+  at compile time. C++ never reads or writes the bytes after construction.
+- **The all-zero block is the valid empty state** (Fable N100 item 1, Astra
+  N104 item 1). This is the "lazy, under the lock" option: the
+  initialization is the zeroed BSS itself, and the first mutable access
+  under the caller's lock publishes the tag. Why: `g_arpTable` (net.cpp:200) is
+  `[[clang::require_constant_initialization]]` with a constexpr constructor,
+  so the facade constructor cannot call Rust (it would stop being constant
+  initialization, or become a dynamic initializer running Rust before
+  HeapInit, against section 11). And an explicit or lazy `T::new()` would
+  build the value on the stack first: the ARP table holds 16 frame slots of
+  ETH_FRAME_MAX, far over the 1 KiB stack rule. So every state type is
+  designed so that all-zero bytes mean "empty" (integers and indices zero,
+  `bool` false, every enum with an explicit zero variant such as `Free`,
+  `Option<NonZero...>` as `None`), and Rust never constructs it in one piece.
+- **`unsafe trait ForeignStateType`** asserts exactly that: every field is
+  valid when zero, all-zero is the empty state, there are no pointers or
+  references (into itself or elsewhere: positions are indices), and no
+  `Drop` (also checked by a const assertion on `needs_drop`). Its impls live
+  in `runtime/ForeignStates.rs`, **one `unsafe impl` per state type**, each a
+  registry entry whose SAFETY comment walks the fields; a unit test per type
+  checks that the zero value behaves as the empty table. Category modules
+  stay `forbid(unsafe_code)`.
+- **Sealed:** `ForeignStateType` has a private supertrait, so only
+  `runtime/ForeignStates.rs` can implement it.
+- **Dedicated opaque state type:** the block crosses as
+  `ForeignStateBlock { pointer: *mut u8, length: usize }`, not as
+  `ForeignBytesMut`, and Rust never forms a byte slice over it (after Rust
+  writes `T`, its padding bytes may be uninitialized).
 - **Tagged state:** Rust stores `#[repr(C)] ForeignState<T> { tag: u64, value: T }`.
-  `ForeignStateType` (a safe trait) gives each state type a
-  `const StateTag: u64` and requires `!needs_drop::<T>()` (checked at compile
-  time), so C++ can destroy the block without calling Rust.
-  `initialize_state` (called from the facade constructor) checks length and
-  alignment and writes tag and value. `exclusive_state` / `shared_state` check
-  length, alignment and the tag. A zeroed or foreign block is reported as
-  `StateNotInitialized` instead of being reinterpreted. The tag is defence in
-  depth; the contract is still that the facade passes its own block.
+  `StateTag` is non-zero and unique per type **and layout version** (a const
+  hashing the type name, `size_of` and `align_of`, checked unique by a test
+  over the impls).
+  - The tag is read **raw** (`ptr::read` of the aligned `u64` at offset 0)
+    before any typed access.
+  - `exclusive_state`, after the length and alignment checks: tag 0 is the
+    untouched zero block, which is already the initialized empty `T` in
+    place (by the trait), so Rust publishes `StateTag` **last** (after any
+    in-place initialization a future type might need) and returns `&mut T`;
+    `StateTag` is accepted; anything else is `StateNotInitialized`.
+  - `shared_state` accepts 0 or `StateTag` and never writes.
+  - **No reinitialization:** no export resets the tag or rewrites a tagged
+    block wholesale; `Flush`-style operations are ordinary methods on `&mut T`.
+  - The tag is defence in depth against passing another type's block (or
+    garbage); the contract is still that the facade passes its own block.
+- **Threads:** state types are neither `Send` nor `Sync` in Rust's eyes for
+  this purpose: a borrow lives only for one export call, on the calling CPU,
+  under the facade's lock. Rust never stores a reference to the block.
+- **Size and alignment both sides:** Rust `const _: () = assert!(...)` that
+  `ForeignState<T>` fits `StateBytes` / `StateAlignment`, and the facade
+  `static_assert(sizeof(state_) == BrookRust...StateBytes && alignof(...) >= ...)`.
+- **No copies:** every state-block facade **deletes copy and move**
+  (construction and assignment), so the block is never duplicated or
+  relocated while Rust may hold a borrow, and no two C++ objects share
+  "unique" state. Since state types contain no pointers, a future decision
+  to allow moves would need only this rule revisited, not the trait.
 - **Exclusivity:** `exclusive_state` returns `&'call mut T`, so the facade
   contract includes "the caller holds the lock that serializes this object"
-  (for ArpNeighborTable, the caller-held lock at net.cpp:196). m1-design-sync
-  (#39) decides how Rust later takes that lock itself.
+  (for ArpNeighborTable, `g_arpLock`, net.cpp:201). m1-design-sync (#39)
+  decides how Rust later takes that lock itself.
 - **Opaque C++ pointers stored in state** (ArpNeighborTable's per-frame
   `void* context`) are kept as `OpaqueContext(usize)`: Rust stores and returns
-  them, never dereferences them, so no unsafe is involved.
+  them and never dereferences them, so the "no pointers" rule holds and no
+  unsafe is involved.
+- **Caller buffers are never state.** RouteReply writes into a caller buffer
+  (`uint8_t* bytes`, netlink_route.h:40-51; stack-lived, e.g.
+  syscall_netlink.inc:111 and syscall_socket.cpp:57). The buffer travels
+  as `ForeignBytesMut` on **every** call; the state block holds only the
+  offsets and flags (`used`, the message boundaries, `failed`), whose zero
+  value is the empty reply. The same rule applies to any class holding a
+  pointer into memory it does not own.
+- **Heap handles** (`brook_rust_<...>_create` / `_destroy`, Rust allocates
+  and frees) are used only when C++ cannot know the size or the object is
+  heap-lived anyway; never for constant-initialized globals.
 
 ## 8. `memory/RawMemoryAccess.rs` (skeleton API)
 
@@ -327,15 +434,23 @@ and M8 completes it when `memory/` is ported. All addresses are
 `brook_shared::units` types.
 
 ```rust
-/// A mapped MMIO window. Constructing one is the only unsafe step.
-pub struct MmioRegion { base: VirtualAddress, length: ByteCount }
-impl MmioRegion {
+/// A mapped MMIO window. Constructing one is the only unsafe step. The
+/// lifetime ties it to the mapping's owner, so it cannot outlive the unmap.
+/// Neither Send nor Sync: register access is serialized by the owning
+/// driver, and reads can have side effects (read-to-clear), so even a read
+/// is an operation on the device, not an observation of memory.
+pub struct MmioRegion<'mapping> { base: VirtualAddress, length: ByteCount, .. }
+impl<'mapping> MmioRegion<'mapping> {
     /// # Safety
-    /// `base..base+length` is mapped uncached for the region's lifetime,
-    /// belongs to one device, and no other code treats it as normal memory.
-    pub unsafe fn from_mapping(base: VirtualAddress, length: ByteCount) -> Self;
-    pub fn read32(&self, offset: ByteOffset) -> Option<u32>;   // bounds- and alignment-checked, volatile
-    pub fn write32(&self, offset: ByteOffset, value: u32) -> Option<()>;
+    /// `base..base+length` is mapped uncached (or as the device requires)
+    /// for 'mapping, belongs to one device, is used by no other code as
+    /// MMIO or as normal memory, and any access the driver makes through it
+    /// at the device's documented register offsets and widths has only the
+    /// side effects that device documents.
+    pub unsafe fn from_mapping(base: VirtualAddress, length: ByteCount,
+                               owner: &'mapping DeviceMapping) -> Self;
+    pub fn read32(&mut self, offset: ByteOffset) -> Option<u32>;   // bounds- and alignment-checked, volatile
+    pub fn write32(&mut self, offset: ByteOffset, value: u32) -> Option<()>;
     // read8/16/64 and write8/16/64 as their users arrive
 }
 
@@ -343,14 +458,30 @@ impl MmioRegion {
 pub struct IoPortRange { first: IoPort, count: IoPortCount }
 impl IoPortRange {
     /// # Safety
-    /// The ports belong to this device and no other driver uses them.
+    /// The ports belong to this device, no other driver uses them while the
+    /// range exists, and accesses within it have only the device's
+    /// documented side effects (no port that resets the machine or reaches
+    /// another device's registers).
     pub unsafe fn claim(first: IoPort, count: IoPortCount) -> Self;
-    pub fn read8(&self, port: IoPort) -> Option<u8>;           // range-checked
-    pub fn write8(&self, port: IoPort, value: u8) -> Option<()>;
+    pub fn read8(&mut self, port: IoPort) -> Option<u8>;       // range-checked; &mut: serialized, side effects
+    pub fn write8(&mut self, port: IoPort, value: u8) -> Option<()>;
 }
 
-/// Copies through the kernel direct map (memory/direct_map_limit.h).
-pub fn copy_from_physical(source: PhysicalAddress, destination: &mut [u8]) -> Result<(), PhysicalCopyError>;
+/// A physical RAM range the kernel owns, reachable through the direct map
+/// (memory/direct_map_limit.h). The capability, not the copy, carries the
+/// unsafe contract, as with MmioRegion.
+pub struct PhysicalMemoryRange { base: PhysicalAddress, length: ByteCount }
+impl PhysicalMemoryRange {
+    /// # Safety
+    /// `base..base+length` is ordinary RAM (not MMIO or a firmware hole),
+    /// lies inside the direct map, is initialized, stays allocated to the
+    /// holder and stable (no DMA or other CPU writes it) for the range's
+    /// lifetime, is disjoint from every other live range, and no Rust
+    /// reference to it exists meanwhile.
+    pub unsafe fn from_owned_ram(base: PhysicalAddress, length: ByteCount) -> Self;
+    pub fn copy_out(&self, offset: ByteOffset, destination: &mut [u8]) -> Result<(), PhysicalCopyError>; // bounds-checked
+    pub fn copy_in(&self, offset: ByteOffset, source: &[u8]) -> Result<(), PhysicalCopyError>;
+}
 
 /// User copies call the C++ CopyFromUserBytes / CopyToUserBytes
 /// (user_copy.h) through runtime shims; they validate and fault-handle, so
@@ -407,8 +538,12 @@ pub fn copy_to_user(destination: UserVirtualAddress, source: &[u8]) -> UserCopyO
 
   Consequences for authors: reformatting is free; any token change in the
   site, its comment, the facade reference or the facade's C++ needs a revise
-  and two new votes. An export's item site covers its whole body, which is
-  why export bodies stay small (section 5).
+  and two new votes. A **pointer-bearing** export's item site covers its
+  whole body, which is why those bodies stay small (section 5). A **value**
+  export has only the attribute site, which covers the signature but not
+  the body: its body is safe code (swapping two `u32` arguments is a logic
+  bug, not a safety one), reviewed by ordinary task review and tests, not by
+  the unsafe votes.
 - **Staging:** the entry is added when the code is proposed, before any vote:
   `portdb unsafe add --file F --symbol S --line N --task ID --fingerprint auto --root <worktree> -j "..." [--central]`.
   `--central` marks a use that should later move into a central function.
@@ -502,7 +637,7 @@ pub unsafe extern "C" fn brook_rust_storage_trim_parse_request(input: ForeignByt
     // - null with a non-zero length is checked by readable_bytes, not assumed.
     // FACADE: src/kernel/src/rust_facade/SsdTrimPlan.h#SsdTrimParseRequest
     let Ok(input) = (unsafe { ForeignBoundary::readable_bytes(&input) }) else {
-        return SsdTrimParseResult::Rejected;
+        return SsdTrimParseResult::rejected(); // repr(C) struct: parsed = false
     };
     SsdTrimParseResult::from(parse_trim_request(input))
 }
@@ -545,10 +680,11 @@ pub unsafe extern "C" fn brook_rust_storage_trim_visit_common_free_runs(
     // - emit_function is the facade's trampoline and emit_context points at
     //   the facade's Emit object, alive for this whole call.
     // FACADE: src/kernel/src/rust_facade/SsdTrimPlan.h#TrimVisitCommonFreeRuns
+    let frame = ExportFrame::new();
     let converted = unsafe { (
         ForeignBoundary::readable_bytes(&disk),
         ForeignBoundary::readable_bytes(&memory),
-        TrimEmitCallback::from_foreign(emit_function, emit_context),
+        TrimEmitCallback::from_foreign(emit_function, emit_context, &frame),
     ) };
     let (Ok(disk), Ok(memory), Ok(mut emit)) = converted else { return false };
     visit_common_free_runs(disk, memory, BlockCount::new(blocks),
@@ -571,34 +707,50 @@ inline bool TrimVisitCommonFreeRuns(const uint8_t* disk, const uint8_t* memory,
 }
 ```
 
-Registry: three entries here, plus the one `TrimEmitCallback::invoke` block
-and the `from_foreign` item in `runtime/ForeignCallbacks.rs`, registered once
-for all users of that signature.
+Registry: three entries here, plus the `TrimEmitCallback::invoke` block and
+the `from_foreign` item in `runtime/ForeignCallbacks.rs`, registered once for
+all users of that signature.
 
 ### 12.4 Stateful class: `ArpNeighborTable`
 
+A sketch: the attributes, doc and `# Safety` section are as in 12.2 and are
+omitted here only for length; copy 12.2, not this, as the template.
+
 ```rust
-// exports/ArpNeighborExports.rs (sketch; m1-port-arp-neighbor fills it in)
+// runtime/ForeignStates.rs
+// SAFETY: ArpNeighborTableState is valid and empty when all-zero: entries are
+// integers and MAC byte arrays, state is the zero variant Free, slots hold
+// integers and OpaqueContext(usize), and there are no pointers or Drop.
+unsafe impl ForeignStateType for ArpNeighborTableState {
+    const StateTag: u64 = ArpNeighborTableStateTag;
+}
+
+// exports/ArpNeighborExports.rs (m1-port-arp-neighbor fills it in)
 pub unsafe extern "C" fn brook_rust_networking_arp_table_resolve(
-    storage: ForeignBytesMut, ip: Ipv4Address, now: Nanoseconds, create: bool) -> ArpLookup {
+    storage: ForeignStateBlock, ip: Ipv4Address, now: Milliseconds, create: u8) -> ArpLookup {
     let mut storage = storage;
     // SAFETY: exclusive_state is sound because the facade passes its own
-    // state_ block (initialized in its constructor, tag-checked here) and its
-    // caller holds the lock that serializes the table (net.cpp:196).
+    // state_ block (zeroed by its constexpr constructor, never copied, written
+    // only by Rust since; tag-checked here) and its caller holds g_arpLock,
+    // which serializes the table (net.cpp:201).
     // FACADE: src/kernel/src/rust_facade/ArpNeighbor.h#Resolve
-    let Ok(table) = (unsafe { ForeignBoundary::exclusive_state::<ArpNeighborTable>(&mut storage) })
+    let Ok(table) = (unsafe { ForeignBoundary::exclusive_state::<ArpNeighborTableState>(&mut storage) })
         else { return ArpLookup::failed() };
-    table.resolve(ip, now, create)
+    table.resolve(ip, now, create != 0)
 }
 ```
 
 ```cpp
+// src/kernel/src/rust_facade/ArpNeighbor.h
 class ArpNeighborTable {
 public:
-    ArpNeighborTable() { brook_rust_networking_arp_table_initialize({state_, sizeof state_}); }
-    // Caller holds the table lock (net.cpp:196).
+    constexpr ArpNeighborTable() = default;    // keeps g_arpTable constant-initialized
+    ArpNeighborTable(const ArpNeighborTable&) = delete;
+    ArpNeighborTable& operator=(const ArpNeighborTable&) = delete;
+    // Caller holds g_arpLock (net.cpp:201).
     Lookup Resolve(uint32_t ip, uint64_t now, bool create) {
-        return FromRust(brook_rust_networking_arp_table_resolve({state_, sizeof state_}, ip, now, create));
+        return FromRust(brook_rust_networking_arp_table_resolve(
+            {state_, sizeof state_}, ip, now, create ? 1 : 0));
     }
 private:
     alignas(BrookRustArpNeighborTableStateAlignment)
@@ -606,7 +758,6 @@ private:
 };
 ```
 
-`initialize` is a pointer-bearing export of the same shape: its one
-conversion block is the call to `ForeignBoundary::initialize_state`, whose
-internal `ptr::write` block is the central site, registered once for every
-state type.
+There is no initialize export: the zero block is the empty table, so the
+first `exclusive_state` stamps the tag and no Rust runs during static
+initialization.

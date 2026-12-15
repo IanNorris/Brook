@@ -17,11 +17,15 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
 
 **Where unsafe may live**
 - `brook_kernel::runtime`: `KernelImports.rs` (the only `unsafe extern "C"`
-  blocks), `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe),
-  `ForeignBoundary.rs`, `ForeignCallbacks.rs`.
+  blocks, one per imported function, each with its own `#fn` FACADE line),
+  `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe), `ForeignBoundary.rs`,
+  `ForeignCallbacks.rs`, `ForeignStates.rs` (the sealed `unsafe impl`s).
 - `brook_kernel::memory::RawMemoryAccess`: volatile/MMIO (`MmioRegion`), port
   I/O (`IoPortRange`), physical and user copies.
 - `brook_loader::runtime`.
+- These central modules carry no `unsafe_code` lint; every site in them is
+  registered, and `unsafe_op_in_unsafe_fn` and
+  `clippy::undocumented_unsafe_blocks` are denied.
 - `brook_kernel::exports`: `#![deny(unsafe_code)]`; each export item carries
   its own `#[allow(unsafe_code)]`, the only place that attribute is allowed.
 - Every other module: `#![forbid(unsafe_code)]`.
@@ -29,7 +33,9 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
 **Names across the boundary**
 - Exports: `brook_rust_<category>_<module>_<verb>`.
 - C++ shims Rust calls: `brook_runtime_<verb>` in `src/kernel/src/rust_runtime.cpp`
-  (no variadics; Rust never calls `KernelPanic` or `SerialPrintf` directly).
+  (no variadics; Rust never calls `KernelPanic` or `SerialPrintf` directly;
+  the shim copies text into a bounded NUL-terminated buffer and uses `%s`,
+  because the kernel formatter has no `%.*s`).
 - Generated header types and constants are prefixed `BrookRust`
   (cbindgen `[export] prefix`).
 
@@ -40,25 +46,40 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   `# Safety` section, a `// SAFETY:` paragraph and a
   `// FACADE: src/<area>/rust_facade/<Module>.h#<Function>` line above the
   attributes, and exactly one conversion block (same FACADE line) through
-  `ForeignBoundary` / `ForeignCallbacks`. Three registry entries: attribute,
-  item, block.
+  `ForeignBoundary` / `ForeignCallbacks` (enforced by the policy check, #19,
+  not by the lint). Three registry entries: attribute, item, block.
 - Bodies stay small: convert, call the safe category function, map the result.
-  Any edit to an export body re-opens its votes.
+  A pointer-bearing export's item fingerprint covers its body, so any edit
+  re-opens its votes. A value export's only site (the attribute) covers the
+  signature, not the body; that body is safe code under ordinary review.
 
 **Boundary types**
 - `ForeignBytes` / `ForeignBytesMut`: pointer + explicit length, borrowed for
-  one call. Null with length 0 is the empty slice; null with a length is an
-  error (checked); `is_absent()` keeps null distinct from empty.
-- Typed arrays cross as bytes and are decoded safely field by field.
+  one call. Null with length 0 is the empty slice; null with a length, and a
+  length over `isize::MAX` or wrapping, are errors (checked); `is_absent()`
+  keeps null distinct from empty. Assumed (facade contract): one allocation,
+  every byte initialized (padding-free records only), no concurrent or
+  callback or DMA mutation, no overlap between inputs and outputs.
+- Typed arrays cross as bytes and are decoded safely field by field; decoding
+  never yields a pointer.
+- Inbound flags are `u8` (`!= 0`), never `bool`; returned `bool` is fine.
 - Results return by value as `repr(C)` structs; the facade fills C++
   out-parameters.
 - Callbacks: `Option<unsafe extern "C" fn(context: *mut c_void, ...) -> i32>`
   + opaque context; `CallbackContinue = 0`, `CallbackStop = 1`; one wrapper
-  type per signature in `ForeignCallbacks.rs`; category code takes closures.
-- Stateful classes: C++ owns a zeroed, aligned byte block of
-  `<Type>StateBytes` / `<Type>StateAlignment`; Rust owns its contents as a
-  tagged `ForeignState<T>` (`initialize_state`, `exclusive_state`,
-  `shared_state`). The facade holds the serializing lock.
+  type per signature in `ForeignCallbacks.rs`, its lifetime bound to the
+  export's local `ExportFrame`; category code takes closures; no re-entry and
+  no mutation of lent buffers from inside a callback.
+- Stateful classes: C++ owns an aligned byte block of `<Type>StateBytes` /
+  `<Type>StateAlignment`, zeroed by a `constexpr` constructor (constant
+  initialization kept, no Rust during static init), with copy and move
+  deleted. The all-zero block is the valid empty state (sealed
+  `unsafe trait ForeignStateType`). Rust owns the contents as a tagged
+  `ForeignState<T>`: the tag is read raw first, published last on first
+  mutable use, unique per type and layout, never reset. The block crosses as
+  `ForeignStateBlock`, never as a byte slice. The facade holds the
+  serializing lock. Caller buffers (RouteReply) are lent per call, never
+  stored.
 - No floats in FFI. Enums as `u32` with explicit values, decoded by
   `TryFrom`. Unit types are `repr(transparent)`. Mirrored layouts are size-
   and offset-asserted on both sides.
