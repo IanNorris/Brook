@@ -20,7 +20,8 @@
 # the loaders are reproducible.
 #
 # Exit codes: 0 identical; 3 a loader differs; 4 the determinism control
-# failed (raise a blocker for the coordinator); 2 usage or build error.
+# failed (raise a blocker for the coordinator); 5 a loader failed to build or
+# an expected loader is missing (except accepted exception B1); 2 usage.
 #
 # Environment:
 #   BROOK_LOADER_GATE_DIR  work and cache directory
@@ -138,11 +139,34 @@ configuration_targets() {
     esac
 }
 
+# Every shipping loader the configurations must produce. A missing or extra
+# artifact, or a configuration that fails to build, fails the check (exit 5);
+# the only exception is listed below.
+ExpectedArtifacts=(
+    ./default/BOOTX64.efi
+    ./generic/BROOKGEN.efi
+    ./protected/BOOTX64.efi
+    ./protected/BROOKGUARD.efi
+)
+# Coordinator-accepted exception B1 (port DB blocker B1): at c7b6f08d1 the
+# generic Dell loader does not build because src/bootloader/src/main.cpp:540
+# and :545 use WipeVolumeKeyPage, undeclared in that build. It is accepted
+# only for the 'generic' configuration and only when the build's errors are
+# exactly that signature. Any other generic failure fails. Once BROOKGEN
+# builds on a side, that side's manifest carries its hash, so a one-sided fix
+# differs from the other side and fails; when it builds on both, the
+# exception simply stops applying.
+AcceptedExceptionConfiguration=generic
+AcceptedExceptionId=B1
+AcceptedExceptionSignature=$'main.cpp:540:13: error: use of undeclared identifier \'WipeVolumeKeyPage\'\nmain.cpp:545:9: error: use of undeclared identifier \'WipeVolumeKeyPage\''
+LoaderBuildFailedExit=5
+
 # Cache entries are keyed by commit and by everything else that shapes the
 # output: these configurations and the toolchain versions.
 ToolchainIdentity="$(clang --version | head -1; lld-link --version | head -1; cmake --version | head -1)"
 ConfigurationKey="$( { declare -f configuration_options configuration_targets
-    printf '%s\n' "${CommonOptions[@]}" "${ProtectedOptions[@]}" "${GenericOptions[@]}" "$ToolchainIdentity"
+    printf '%s\n' "${CommonOptions[@]}" "${ProtectedOptions[@]}" "${GenericOptions[@]}" "$ToolchainIdentity" \
+        "${ExpectedArtifacts[@]}" "$AcceptedExceptionId" "$AcceptedExceptionSignature"
     } | sha256sum | cut -c1-16)"
 
 exec 9>"$GateDirectory/lock"
@@ -158,17 +182,21 @@ prepare_source() {
     git -C "$SourceTree" submodule update --quiet --init -- vendor/uefi-headers
 }
 
+
+# The build log's distinct error lines, with paths reduced to file names.
+error_signature() {
+    grep -o '[^/ ]*: error: .*' "$1" | sort -u
+}
+
 # Builds every configuration at the checked-out commit into $1 as
-# <configuration>/<loader>.efi plus a sorted sha256 manifest. A configuration
-# that does not build is recorded in the manifest as BUILD-FAILED, so a
-# candidate passes only if it fails in exactly the same way: a Rust-port
-# branch may not touch the loader, so it can neither fix nor be blamed for a
-# loader that was already broken at the base.
+# <configuration>/<loader>.efi plus a sorted sha256 manifest. A failed
+# configuration is recorded as "ACCEPTED-EXCEPTION <id> <configuration>"
+# when it matches the accepted exception, and fails the check otherwise.
 build_loaders() {
     local output="$1" configuration target log
     rm -rf "$output"
     mkdir -p "$output"
-    : > "$output/failures.txt"
+    : > "$output/exceptions.txt"
     for configuration in "${Configurations[@]}"; do
         rm -rf "$BuildTree"
         log="$output/$configuration.log"
@@ -182,15 +210,42 @@ build_loaders() {
                 $(for target in $(configuration_targets "$configuration"); do echo --target "$target"; done) \
                 >> "$log" 2>&1; then
             find "$BuildTree" -maxdepth 1 -name '*.efi' -exec cp {} "$output/$configuration/" \;
+        elif [[ "$configuration" == "$AcceptedExceptionConfiguration" &&
+                "$(error_signature "$log")" == "$AcceptedExceptionSignature" ]]; then
+            echo "ACCEPTED-EXCEPTION $AcceptedExceptionId $configuration" >> "$output/exceptions.txt"
+            echo "loader-hash: ACCEPTED-EXCEPTION $AcceptedExceptionId: '$configuration' fails with the known WipeVolumeKeyPage signature" >&2
         else
-            echo "BUILD-FAILED $configuration" >> "$output/failures.txt"
-            echo "loader-hash: warning: configuration '$configuration' does not build; see $log" >&2
-            grep -m3 -o 'error: .*' "$log" >&2 || true
+            echo "loader-hash: FAIL: configuration '$configuration' does not build; see $log" >&2
+            error_signature "$log" | head -5 >&2
+            exit "$LoaderBuildFailedExit"
         fi
     done
-    { (cd "$output" && find . -name '*.efi' | sort | xargs -r sha256sum); cat "$output/failures.txt"; } \
+    { (cd "$output" && find . -name '*.efi' | sort | xargs -r sha256sum); cat "$output/exceptions.txt"; } \
         > "$output/manifest.txt"
     rm -rf "$BuildTree"
+    validate_manifest "$output/manifest.txt"
+}
+
+# The manifest must list exactly the expected artifacts, except a generic
+# loader replaced by its accepted-exception line. Run on fresh builds and on
+# cache hits, so a stale or truncated cache entry cannot pass.
+validate_manifest() {
+    local manifest="$1" expected present artifact
+    expected="$(for artifact in "${ExpectedArtifacts[@]}"; do
+        if [[ "$artifact" == "./$AcceptedExceptionConfiguration/"* ]] &&
+           grep -qx "ACCEPTED-EXCEPTION $AcceptedExceptionId $AcceptedExceptionConfiguration" "$manifest"; then
+            continue
+        fi
+        echo "$artifact"
+    done)"
+    present="$(awk '$2 ~ /\.efi$/ {print $2}' "$manifest")"
+    if [[ "$present" != "$expected" ]] ||
+       grep -v -E '^[0-9a-f]{64}  \./[a-z]+/[A-Z0-9]+\.efi$' "$manifest" |
+           grep -vqx "ACCEPTED-EXCEPTION $AcceptedExceptionId $AcceptedExceptionConfiguration"; then
+        echo "loader-hash: FAIL: $manifest does not hold exactly the expected loaders" >&2
+        diff <(echo "$expected") <(echo "$present") >&2 || true
+        exit "$LoaderBuildFailedExit"
+    fi
 }
 
 base_cache="$CacheDirectory/$BaseSha-$ConfigurationKey"
@@ -208,6 +263,10 @@ if [[ ! -f "$base_cache/manifest.txt" || "$ForceControl" == 1 ]]; then
     mv "$GateDirectory/control-first" "$base_cache"
 else
     echo "loader-hash: merge-base ${BaseSha:0:12} cached"
+    validate_manifest "$base_cache/manifest.txt"
+fi
+if grep -q '^ACCEPTED-EXCEPTION' "$base_cache/manifest.txt"; then
+    echo "loader-hash: base carries ACCEPTED-EXCEPTION $AcceptedExceptionId (BROOKGEN does not build)"
 fi
 
 if [[ "$CandidateSha" == "$BaseSha" ]]; then
