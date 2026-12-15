@@ -73,8 +73,9 @@ still needs its own block and its own SAFETY argument.
 
 Files (TitleCase, `#[allow(non_snake_case)]` on each `mod` line):
 
-- `runtime/KernelImports.rs`: the only `unsafe extern "C"` blocks, **one
-  block per imported function**, each with a `// FACADE: <file>#<function>`
+- `runtime/KernelImports.rs`: the `unsafe extern "C"` blocks for the
+  `brook_runtime_*` shims (the heap imports live in `runtime/Allocator.rs`,
+  their only user), **one block per imported function**, each with a `// FACADE: <file>#<function>`
   line naming that one C++ definition, and each wrapped by a safe Rust
   function in the same file. One function per block keeps each fingerprint
   local: adding a shim adds an entry instead of re-opening the votes on every
@@ -108,8 +109,11 @@ Files (TitleCase, `#[allow(non_snake_case)]` on each `mod` line):
   formats the message into `PanicMessageBytes` (512, at most 1 KiB by rule)
   and calls `panic_with`. It never allocates and never unwinds (panic=abort).
   On the host, `std`'s handler is used.
-- `runtime/Allocator.rs` (`cfg(target_os = "none")` only): one
-  `unsafe impl GlobalAlloc` over `kmalloc`/`krealloc`/`kfree`.
+- `runtime/Allocator.rs` (the `GlobalAlloc` part `cfg(target_os = "none")`
+  only): the one allocator boundary module. It declares `kmalloc`, `kfree`
+  and `krealloc` (FACADE `heap.h`; `kmalloc` as `safe fn`, since it takes no
+  pointer and accepts every size) and has one `unsafe impl GlobalAlloc`
+  calling them directly.
   `KernelHeapAlignment = 64` (heap.h). A layout with a larger alignment
   returns null rather than over-allocating, because the C++ heap has no
   aligned entry point and silently mis-aligned memory is worse than a clean
