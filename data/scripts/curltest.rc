@@ -1,3 +1,5 @@
 # Brook OS — curl HTTPS test
-# Fetches nix-cache-info from cache.nixos.org via HTTPS (IPv4, using IP directly)
-run --strace /nix/store/sm2nq18jjqp4x0sxpl6lrvwl9rx6mvj2-curl-8.19.0-bin/bin/curl -4 -v --resolve cache.nixos.org:443:151.101.61.91 https://cache.nixos.org/nix-cache-info
+# Fetches nix-cache-info from cache.nixos.org via HTTPS (IPv4, using IP directly).
+# Uses the stable /nix/bin/curl that create_nix_disk.sh and update_nix_disk.sh --tools copy onto the
+# Nix disk, not a store path: the store hash changes with every curl bump and the disk then lacks it.
+run --strace /nix/bin/curl -4 -v --resolve cache.nixos.org:443:151.101.61.91 https://cache.nixos.org/nix-cache-info
