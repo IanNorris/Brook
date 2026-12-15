@@ -369,7 +369,10 @@ if needs_receipt:
         if note.get("task_id") != task["id"]:
             continue
         reviewer = note.get("author")
-        if reviewer == agent or vendor(reviewer) == vendor(agent):
+        # Cross-vendor review, except that Fable may review other Claude authors: Ian, 15 Dec 10:45Z,
+        # while Codex is on fps-only work for quota.
+        fable_review = reviewer == "claude-fable" and agent != "claude-fable"
+        if reviewer == agent or (vendor(reviewer) == vendor(agent) and not fable_review):
             continue
         for line in (note.get("body") or "").splitlines():
             m = line_re.match(line.strip())
