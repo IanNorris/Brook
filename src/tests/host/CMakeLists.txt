@@ -54,6 +54,23 @@ endfunction()
 
 enable_testing()
 
+# Registers a ctest that re-runs the C++ capture program for MODULE and compares
+# it byte for byte with src/tests/goldens/rust/<MODULE>.bin (scripts/rust_golden.py).
+# The test passes the host compiler through, because the script builds the capture
+# program itself.
+function(add_golden_test)
+    cmake_parse_arguments(GOLDEN "" "NAME;MODULE" "" ${ARGN})
+    if(NOT GOLDEN_NAME OR NOT GOLDEN_MODULE)
+        message(FATAL_ERROR "add_golden_test needs NAME and MODULE")
+    endif()
+    add_test(NAME ${GOLDEN_NAME}
+        COMMAND ${CMAKE_COMMAND} -E env "HOST_CXX=${CMAKE_CXX_COMPILER}"
+            python3 "${BROOK_ROOT}/scripts/rust_golden.py" verify ${GOLDEN_MODULE})
+    set_tests_properties(${GOLDEN_NAME} PROPERTIES TIMEOUT 120 LABELS golden)
+endfunction()
+
+add_golden_test(NAME golden_ext2_extended_time MODULE ext2_extended_time)
+
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     set(GLASS_STRESS_SOURCES "${BROOK_ROOT}/tools/brook-glass-stress-pkg")
     set(GLASS_STRESS_ABI "${CMAKE_CURRENT_BINARY_DIR}/stress-abi")
