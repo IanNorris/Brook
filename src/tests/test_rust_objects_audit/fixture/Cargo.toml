@@ -17,7 +17,6 @@ test_export = []
 big_frame = []
 absolute32 = []
 big_panic = []
-global_allocator = []
 
 [profile.release]
 panic = "abort"

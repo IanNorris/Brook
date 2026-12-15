@@ -31,6 +31,10 @@ UnwindRustflags = ("-Ccode-model=kernel -Crelocation-model=static "
 CFlags = ["--target=x86_64-elf", "-ffreestanding", "-fno-builtin", "-mcmodel=kernel", "-O1",
           "-ffunction-sections", "-fno-asynchronous-unwind-tables", "-mno-sse", "-c"]
 
+# v0-mangled symbols of rustc's #[global_allocator] shim object (as in BROOK.elf).
+ShimErrorHandler = "_RNvCs1Y7DaGC1cwg_7___rustc26___rust_alloc_error_handler"
+ShimNoAllocShim = "_RNvCs1Y7DaGC1cwg_7___rustc35___rust_no_alloc_shim_is_unstable_v2"
+
 
 class RustObjectsAuditTest(unittest.TestCase):
     scratch: Path
@@ -133,14 +137,33 @@ class RustObjectsAuditTest(unittest.TestCase):
         self.assert_fails(self.audit("--archive", str(self.archive(None, UnwindRustflags))),
                           ".eh_frame in a Brook crate")
 
+    def with_allocator_shim(self, archive: Path, name: str) -> Path:
+        """A copy of the archive plus a stand-in for rustc's #[global_allocator]
+        shim object: the two shim symbols, compiled with unwind tables, as a
+        member named like a Brook crate object. (The fixture crate cannot
+        build a real one: a GlobalAlloc needs unsafe, which the test-crate
+        policy forbids. The kernel link audits the real shim every build.)"""
+        directory = self.scratch / f"shim-{name}"
+        directory.mkdir(exist_ok=True)
+        source = directory / "shim.c"
+        source.write_text(f"void {ShimErrorHandler}(void) {{}}\nvoid {ShimNoAllocShim}(void) {{}}\n")
+        member = directory / "brook_audit_fixture-0123456789abcdef.allocator_shim.rcgu.o"
+        flags = [flag for flag in CFlags if flag != "-fno-asynchronous-unwind-tables"]
+        subprocess.run(["clang", *flags, "-fasynchronous-unwind-tables", str(source), "-o", str(member)],
+                       check=True)
+        combined = directory / ArchiveName
+        shutil.copyfile(archive, combined)
+        subprocess.run(["ar", "rS", str(combined), str(member)], check=True)
+        return combined
+
     def test_allocator_shim_unwind_tables_pass(self) -> None:
-        result = self.audit("--archive", str(self.archive("global_allocator")))
+        result = self.audit("--archive", str(self.with_allocator_shim(self.archive(None), "clean")))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("rustc allocator shim", result.stdout)
+        self.assertIn("allocator_shim.rcgu.o): rustc allocator shim", result.stdout)
 
     def test_crate_unwind_tables_fail_next_to_the_allocator_shim(self) -> None:
-        self.assert_fails(self.audit("--archive", str(self.archive("global_allocator", UnwindRustflags))),
-                          ".eh_frame in a Brook crate")
+        archive = self.with_allocator_shim(self.archive(None, UnwindRustflags), "unwind")
+        self.assert_fails(self.audit("--archive", str(archive)), ".eh_frame in a Brook crate")
 
     def test_export_outside_namespace_fails(self) -> None:
         self.assert_fails(self.audit("--archive", str(self.archive("foreign_export"))),
@@ -207,10 +230,6 @@ def load_audit_module():
     sys.modules[specification.name] = module  # dataclasses look their module up here
     specification.loader.exec_module(module)
     return module
-
-
-ShimErrorHandler = "_RNvCs1Y7DaGC1cwg_7___rustc26___rust_alloc_error_handler"
-ShimNoAllocShim = "_RNvCs1Y7DaGC1cwg_7___rustc35___rust_no_alloc_shim_is_unstable_v2"
 
 
 class AllocatorShimIdentificationTest(unittest.TestCase):

@@ -87,9 +87,14 @@ crate once clean and once per Cargo feature, each adding one violation:
   undecodable bytes;
 - a thread-local `.tbss` section (`#[thread_local]` is nightly-only, so the
   section is written directly);
-- unwind tables (`-C force-unwind-tables=yes`), alone and next to a
-  `#[global_allocator]` (whose shim object alone is accepted);
-- a `#[global_allocator]` with clean crate code (passes: the shim is noted);
+- unwind tables (`-C force-unwind-tables=yes`), alone and next to an
+  allocator-shim stand-in (whose own `.eh_frame` is accepted);
+- an allocator-shim stand-in next to clean crate code (passes: the shim is
+  noted). The stand-in is a C object with the two shim symbols and unwind
+  tables, added to the archive under a Brook crate member name: the fixture
+  crate cannot define a `#[global_allocator]`, because `GlobalAlloc` needs
+  `unsafe` and the test-crate policy forbids it. The real shim is audited on
+  every kernel link;
 - a stand-in kernel linking a C object built with
   `-fasynchronous-unwind-tables` (fails; the clean stand-in kernel passes);
 - an export not named `brook_rust_*`;
