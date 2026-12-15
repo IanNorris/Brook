@@ -2046,6 +2046,30 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     set_source_files_properties("${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c"
         PROPERTIES COMPILE_OPTIONS "-std=c11;-Wall;-Wextra;-Werror")
 
+    # Each runtime export through the generated header and the real Rust library, plus controls: the
+    # same program with one expectation made wrong must fail with a readable message.
+    add_host_test_rust(test_rust_runtime_selftest)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(BROOK_RUNTIME_CONTROLS
+        "stale_header|BROOK_CONTROL_STALE_HEADER|differs from the generated header"
+        "wrong_selftest_outcome|BROOK_CONTROL_WRONG_SELFTEST_OUTCOME|selftest outcome is not the expected one")
+    foreach(control ${BROOK_RUNTIME_CONTROLS})
+        string(REPLACE "|" ";" control_parts "${control}")
+        list(GET control_parts 0 control_name)
+        list(GET control_parts 1 control_definition)
+        list(GET control_parts 2 control_message)
+        add_executable(test_rust_runtime_control_${control_name}
+            "${BROOK_ROOT}/src/tests/test_rust_runtime_selftest/main.cpp")
+        target_compile_options(test_rust_runtime_control_${control_name} PRIVATE -Wall -Wextra -Werror -O2)
+        target_compile_definitions(test_rust_runtime_control_${control_name} PRIVATE ${control_definition})
+        target_link_libraries(test_rust_runtime_control_${control_name} PRIVATE brook_rust_host Threads::Threads)
+        add_dependencies(test_rust_runtime_control_${control_name} rust_interface_header_check)
+        add_test(NAME test_rust_runtime_control_${control_name}
+            COMMAND "${Python3_EXECUTABLE}" -B "${BROOK_ROOT}/src/tests/rust_parity/common/expect_failure.py"
+                --expect "${control_message}" -- $<TARGET_FILE:test_rust_runtime_control_${control_name}>)
+        set_tests_properties(test_rust_runtime_control_${control_name} PROPERTIES LABELS rust)
+    endforeach()
+
     # The unit types of brook_shared::units arrive in C++ as same-width integer typedefs.
     add_host_test_rust(test_rust_units_header)
 endif()
