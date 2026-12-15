@@ -21,7 +21,7 @@ namespace brook {
 namespace {
 constexpr uint32_t Capacity=192*1024;
 char g_text[Capacity];
-HwText g_out(g_text,Capacity);
+HwText g_out(g_text,Capacity,HwText::BufferIsZeroed{});
 bool g_captured=false,g_attempted=false;
 uint32_t g_lines=0;
 

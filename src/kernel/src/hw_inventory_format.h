@@ -12,6 +12,10 @@ class HwText {
     char* buffer_;uint32_t capacity_;uint32_t length_=0;bool overflow_=false;
 public:
     HwText(char* buffer,uint32_t capacity):buffer_(buffer),capacity_(capacity){if(capacity_)buffer_[0]=0;}
+    // For a global whose buffer is already zero (static storage): constant-initialized, so
+    // no static constructor runs, which the kernel never executes (check_kernel_init_array.py).
+    struct BufferIsZeroed{};
+    constexpr HwText(char* buffer,uint32_t capacity,BufferIsZeroed):buffer_(buffer),capacity_(capacity){}
     void ch(char c) {
         if(!capacity_ || length_+1>=capacity_){overflow_=true;return;}
         buffer_[length_++]=c;buffer_[length_]=0;

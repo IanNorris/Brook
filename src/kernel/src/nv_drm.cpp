@@ -28,7 +28,7 @@ const nvdrm::Backend* g_be = nullptr;
 // reference, so allocations and frees from different files must not interleave in the
 // backend's allocator. Files see this wrapper; it serialises alloc/free under one lock.
 const nvdrm::Backend* g_raw = nullptr;
-nvdrm::Backend g_locked;
+nvdrm::Backend g_locked{};
 KMutex g_allocLock;
 struct AllocGuard { AllocGuard() { KMutexLock(&g_allocLock); } ~AllocGuard() { KMutexUnlock(&g_allocLock); } };
 const nvdrm::Backend* LockedBackend(const nvdrm::Backend* raw) {

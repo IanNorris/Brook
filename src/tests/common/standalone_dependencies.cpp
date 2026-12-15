@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "module.h"
 #include "gpt.h"
+#include "device_storage_policy.h"
 
 extern "C" uint8_t __text_start[], __kernel_end[];
 
@@ -20,6 +21,12 @@ bool ModuleRetainAddresses(const uintptr_t* addresses, uint32_t count)
 // No partition scanner in standalone ELFs: no device is ever a partition.
 __attribute__((weak)) bool PartitionWriteWithAdmission(Device*, uint64_t, const void*, uint64_t, DeviceWriteResult&) { return false; }
 __attribute__((weak)) Device* PartitionParentDevice(Device*) { return nullptr; }
+__attribute__((weak)) Device* PartitionPoolParent(const Device*) { return nullptr; }
+// No AHCI controller in standalone ELFs: generic storage writes fail closed.
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
+__attribute__((weak)) int AhciGenericDataWrite(const GenericAhciWriteScope&, uint64_t, const void*, uint64_t) { return -1; }
+__attribute__((weak)) int AhciGenericDataFlush(const GenericAhciWriteScope&) { return -1; }
+#endif
 __attribute__((weak)) bool PartitionExtent(Device*, uint64_t*, uint64_t*) { return false; }
 
 bool AcpiClassifyBootRange(uint64_t, uint32_t, BootResourceClassification& result)

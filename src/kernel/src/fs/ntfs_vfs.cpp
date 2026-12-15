@@ -347,7 +347,7 @@ int VnodeSpace(Vnode* vn, VfsSpace* out) {
     out->flags = 1; // ST_RDONLY
     return 0;
 }
-VnodeOps MakeVnodeOps() {
+constexpr VnodeOps MakeVnodeOps() {
     VnodeOps ops{};
     ops.open = nullptr; ops.read = VnodeRead; ops.write = VnodeWrite; ops.readdir = VnodeReadDir;
     ops.close = VnodeClose; ops.stat = VnodeStatFn; ops.fsync = VnodeSync; ops.set_times = VnodeTimes;
@@ -410,7 +410,7 @@ int ObjectTimes(VfsObject*, const VnodeTime*) { return ERofs; }
 int ObjectChmod(VfsObject*, uint16_t) { return ERofs; }
 int ObjectChown(VfsObject*, uint32_t, uint32_t) { return ERofs; }
 int ObjectLink(VfsObject*, VfsObject*, const char*) { return ERofs; }
-VfsObjectOps MakeObjectOps() {
+constexpr VfsObjectOps MakeObjectOps() {
     VfsObjectOps ops{};
     ops.destroy = ObjectDestroy; ops.stat = ObjectStat; ops.access = ObjectAccess; ops.lookup = ObjectLookup;
     ops.parent = ObjectParent; ops.readlink = ObjectReadlink; ops.open = ObjectOpen; ops.create = ObjectCreate;
@@ -531,7 +531,7 @@ int FromVnode(Vnode* vn, VfsObject** out) {
 // enforces MountReadOnly on each attachment, whatever its attributes.
 bool AlwaysFenced(void*) { return true; }
 
-VfsFsOps MakeFsOps() {
+constexpr VfsFsOps MakeFsOps() {
     VfsFsOps ops{};
     ops.mount = MountDrive; ops.unmount = UnmountDrive; ops.open = OpenLegacy; ops.stat_path = StatPath;
     ops.lstat_path = StatPath; ops.unlink = FsUnlink; ops.mkdir = FsMkdir; ops.rename = FsRename;
