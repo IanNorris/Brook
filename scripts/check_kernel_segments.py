@@ -12,9 +12,9 @@ This post-link check fails when:
   * a loadable segment is both writable and executable;
   * the image has dynamic linking structures (PT_DYNAMIC, PT_INTERP, .dynamic,
     .rela.dyn): the loader applies no relocations;
-  * an allocated .eh_frame appears. The kernel has no unwinder; whether Rust
-    unwind tables may be discarded is the objects audit's decision (#25), so
-    until then their arrival must stop the build, not be thrown away.
+  * an allocated .eh_frame appears. The kernel has no unwinder and linker.ld
+    discards unwind tables (task #27, after the objects audit (#25) has
+    checked the Rust archive), so one in the image means that rule is gone.
 """
 
 import struct
@@ -89,7 +89,7 @@ def problems(elf):
         if name in DYNAMIC_SECTIONS:
             found.append(f"{name}: dynamic linking section in a static kernel")
         elif name in UNWIND_SECTIONS:
-            found.append(f"{name}: {size} bytes of unwind tables; the objects audit (#25) decides before any discard")
+            found.append(f"{name}: {size} bytes of unwind tables; linker.ld must discard them (see its /DISCARD/ rule)")
         elif name not in PLACED_SECTIONS:
             found.append(f"{name}: allocated orphan section ({size} bytes at {address:#x}); give it a linker.ld rule")
         if name in GLOBAL_OFFSET_TABLES and size:

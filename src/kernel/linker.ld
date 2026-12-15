@@ -69,6 +69,22 @@ SECTIONS
     . = ALIGN(4096);
     __kernel_end = .;
 
+    /* Unwind tables are dropped. The kernel never unwinds: Rust is built
+       with panic=abort, nothing in the kernel reads .eh_frame, and kernel
+       backtraces walk frame pointers. C++ is compiled without unwind tables
+       (-fno-asynchronous-unwind-tables, -fno-exceptions) and Rust code with
+       -C force-unwind-tables=no; the one source left is rustc's
+       #[global_allocator] shim, whose functions rustc does not mark nounwind.
+       The objects audit (scripts/check_rust_objects.py) checks the Rust
+       archive before this discard and accepts .eh_frame only in that shim
+       object. The rule is not limited to libbrook_kernel.a because ld.lld
+       ignores file patterns for .eh_frame in /DISCARD/ (an archive-qualified
+       pattern kept the shim's tables, and EXCLUDE_FILE did not keep a C
+       object's), so a narrower rule would silently do nothing. */
+    /DISCARD/ : {
+        *(.eh_frame .eh_frame_hdr)
+    }
+
     /* Host build metadata. Keep it outside the loaded kernel image. */
     .brook_capabilities 0 (INFO) : {
         KEEP(*(.brook_capabilities))

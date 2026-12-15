@@ -124,6 +124,15 @@ class RustObjectsAuditTest(unittest.TestCase):
         self.assert_fails(self.audit("--archive", str(self.archive(None, UnwindRustflags))),
                           ".eh_frame in a Brook crate")
 
+    def test_allocator_shim_unwind_tables_pass(self) -> None:
+        result = self.audit("--archive", str(self.archive("global_allocator")))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rustc allocator shim", result.stdout)
+
+    def test_crate_unwind_tables_fail_next_to_the_allocator_shim(self) -> None:
+        self.assert_fails(self.audit("--archive", str(self.archive("global_allocator", UnwindRustflags))),
+                          ".eh_frame in a Brook crate")
+
     def test_export_outside_namespace_fails(self) -> None:
         self.assert_fails(self.audit("--archive", str(self.archive("foreign_export"))),
                           "global symbol fixture_unprefixed_export is not brook_rust_*")

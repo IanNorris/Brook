@@ -6,7 +6,9 @@ Rules and the reasons for them: docs/brook/rust-objects-audit.md. In short:
 On libbrook_kernel.a
   * our crates' objects (brook_*): every instruction on the scalar allowlist
     (no x87/MMX/SSE/AVX or FPU state handling) and no soft-float calls; no
-    .init_array/.ctors/.tdata/.tbss/.got/.eh_frame; global symbols are
+    .init_array/.ctors/.tdata/.tbss/.got/.eh_frame (except in rustc's
+    allocator shim, recognised by its exact symbol set, whose .eh_frame
+    linker.ld discards); global symbols are
     brook_rust_* (brook_rust_test_* only with --test-hooks), Rust-mangled,
     LLVM-private anon.* or the panic handler; imports limited to
     brook_runtime_*, kmalloc/kfree/krealloc, the mem* routines, Rust symbols
@@ -70,6 +72,10 @@ AllowedRelocationTypes = {
     42: "R_X86_64_REX_GOTPCRELX",
 }
 
+# Symbols of rustc's #[global_allocator] shim object, v0-mangled into the
+# private ___rustc crate (_RNvCs<hash>_7___rustc<length><name>).
+AllocatorShimSymbols = ("7___rustc26___rust_alloc_error_handler",
+                        "7___rustc35___rust_no_alloc_shim_is_unstable_v2")
 ForbiddenSectionPrefixes = (".init_array", ".ctors", ".tdata", ".tbss", ".got")
 UnwindSections = (".eh_frame", ".eh_frame_hdr")
 MemoryRoutines = ("memcpy", "memset", "memmove", "memcmp", "bcmp", "strlen")
@@ -456,6 +462,23 @@ def successors(instruction, state: StackState, fallthrough: int | None, start: i
 # Archive audit
 # ---------------------------------------------------------------------------
 
+def is_allocator_shim(elf: ELFFile) -> bool:
+    """True for the object rustc generates for #[global_allocator]: it defines
+    exactly the allocator-shim symbols and nothing else. rustc does not mark
+    those two functions nounwind, so LLVM gives them .eh_frame entries even
+    with panic=abort and -C force-unwind-tables=no; linker.ld discards them.
+    Identified by the defined-symbol set, never by file name, so crate code
+    with unwind tables still fails."""
+    names = {symbol.name for symbol in global_definitions(elf)}
+    remaining = set(AllocatorShimSymbols)
+    for name in names:
+        matched = [shim for shim in remaining if name.endswith(shim) and RustMangledPattern.match(name)]
+        if len(matched) != 1:
+            return False
+        remaining.discard(matched[0])
+    return not remaining
+
+
 def audit_archive(audit: Audit, archive: Path, intrinsics: frozenset[str]) -> None:
     plain = make_disassembler(False)
     for member, body in archive_members(archive):
@@ -466,11 +489,14 @@ def audit_archive(audit: Audit, archive: Path, intrinsics: frozenset[str]) -> No
             continue
         ours = bool(OurCratePattern.match(member))
         where = f"{archive.name}({member})"
+        allocator_shim = ours and is_allocator_shim(elf)
+        if allocator_shim:
+            audit.notes.append(f"{where}: rustc allocator shim; its .eh_frame is discarded by linker.ld")
         for section in elf.iter_sections():
             name = section.name
             if name.startswith(ForbiddenSectionPrefixes):
                 audit.fail(f"{where}: forbidden section {name}")
-            if ours and name in UnwindSections:
+            if ours and name in UnwindSections and not allocator_shim:
                 audit.fail(f"{where}: {name} in a Brook crate (needs panic=abort and force-unwind-tables=no)")
             if isinstance(section, RelocationSection):
                 target = elf.get_section(section["sh_info"])
