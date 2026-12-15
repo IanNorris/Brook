@@ -1953,3 +1953,12 @@ add_test(NAME test_ntfs_images
 set_tests_properties(test_ntfs_images PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
 add_test(NAME test_ntfs_no_write_paths
     COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/check_no_write_paths.py")
+
+# Add the Rust policy to the host suite when the Rust host library is available.
+# Live registry checks belong to the uncached gate only.
+if(TARGET brook_rust_host)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME rust_policy COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/scripts/check_rust_policy.py" --root "${BROOK_ROOT}")
+    set_tests_properties(rust_policy PROPERTIES LABELS rust)
+endif()
