@@ -9,6 +9,7 @@ import tomllib
 sys.dont_write_bytecode = True
 from check_rust_unsafe_registry import candidate_files
 from rust_policy_source import Source, blank
+from rust_policy_test_crates import check_formatting, check_test_crates
 from rust_policy_unsafe import check_unsafe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -208,6 +209,7 @@ def check_tree(root):
     for manifest in (root / "rust").rglob("Cargo.toml"):
         if "target" not in manifest.relative_to(root).parts:
             check_manifest(manifest, root, errors)
+    errors += check_test_crates(root)
     header = Path("src/rust_interface/generated/brook_rust.h")
     if (root / header).exists():
         source = Source(header, (root / header).read_text(), errors)
@@ -224,6 +226,12 @@ def main():
         errors = check_tree(args.root.resolve())
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    # rustfmt is a toolchain check, so it runs here and not in check_tree, whose callers use fixture trees.
+    formatting = check_formatting(args.root.resolve())
+    if formatting is None:
+        print("rust policy: rustfmt not found, test-crate formatting not checked", file=sys.stderr)
+    else:
+        errors += formatting
     if errors:
         print(*errors, sep="\n", file=sys.stderr)
         return 1

@@ -238,6 +238,47 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
         self.reject(EXPORTS, POINTER.replace(HEADER, "src/kernel/rust_facade/Gone.h"), 6, "FACADE")
         self.reject(EXPORTS, VALUE.replace("{ 0 }", "{ unsafe { 0 } }"), 5, "unsafe outside")
 
+    def test_test_only_crates(self):
+        manifest = 'src/tests/example/twin/Cargo.toml'
+        library = 'src/tests/example/twin/src/lib.rs'
+        package = '[package]\nname = "twin"\n[lib]\ncrate-type = ["staticlib"]\n[workspace]\n'
+        good = ('#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_parity_twin_add(a: u32, b: u32) -> u32 { a + b }\n')
+        self.put(manifest, package)
+        self.put(library, good)
+        self.assertEqual(check_tree(self.root), [])
+        # Source rules: the line is where the rule fires.
+        for source, reason in (
+            ("unsafe fn read() {}", "unsafe except"),
+            ('#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_parity_twin_read(p: *const u8) {}', "plain values"),
+            ('#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_parity_twin_ref(p: &u32) {}', "plain values"),
+            ('#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_parity_twin_call(f: fn(u32)) {}', "plain values"),
+            ('#[unsafe(no_mangle)]\npub extern "C" fn twin_unprefixed() {}', "test prefix"),
+            ('#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_storage_volume_size() {}', "test prefix"),
+            ('#[no_mangle]\npub extern "C" fn brook_rust_parity_twin_old() {}', "symbol attributes"),
+            ('#[unsafe(export_name = "x")]\npub extern "C" fn brook_rust_parity_twin_named() {}', "symbol attributes"),
+            ('extern "C" { fn malloc(size: usize); }', "foreign symbols"),
+            ('core::arch::global_asm!("nop");', "assembly"),
+        ):
+            with self.subTest(source=source):
+                self.put(library, good + source + "\n")
+                errors = check_tree(self.root)
+                self.assertTrue(any(e.startswith(f"{library}:") and reason in e for e in errors), errors)
+        self.put(library, good)
+        # Manifest and placement rules.
+        self.put(manifest, package.replace("[workspace]\n", ""))
+        self.assertTrue(any("own [workspace]" in e for e in check_tree(self.root)))
+        self.put(manifest, package + '[dependencies]\nbrook_kernel = { path = "../../../../rust/kernel" }\n')
+        self.assertTrue(any("must not depend on rust/kernel" in e for e in check_tree(self.root)))
+        self.put(manifest, package)
+        self.put("tools/twin/Cargo.toml", package)
+        self.put("tools/twin/src/lib.rs", good)
+        self.assertTrue(any(e.startswith("tools/twin/Cargo.toml:1:") and "must live under" in e
+                            for e in check_tree(self.root)))
+        (self.root / "tools/twin/Cargo.toml").unlink()
+        self.put("rust/kernel/Cargo.toml", '[package]\nname = "k"\n[lints]\nworkspace = true\n'
+                 '[dependencies]\ntwin = { path = "../../src/tests/example/twin" }\n')
+        self.assertTrue(any("outside rust/" in e for e in check_tree(self.root)))
+
 
 if __name__ == "__main__":
     unittest.main()

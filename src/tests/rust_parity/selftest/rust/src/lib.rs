@@ -17,12 +17,24 @@ pub struct ScaleOutcome {
 }
 
 /// `(value * multiplier) >> shift` in 64 bits; fails for shifts over 63.
-fn scale_and_shift(value: u32, multiplier: u32, shift: u32, previous: u64, maximum_shift: u32) -> ScaleOutcome {
+fn scale_and_shift(
+    value: u32,
+    multiplier: u32,
+    shift: u32,
+    previous: u64,
+    maximum_shift: u32,
+) -> ScaleOutcome {
     if shift > maximum_shift {
-        return ScaleOutcome { result: previous, succeeded: 0 };
+        return ScaleOutcome {
+            result: previous,
+            succeeded: 0,
+        };
     }
     let product = u64::from(value) * u64::from(multiplier);
-    ScaleOutcome { result: product >> shift, succeeded: 1 }
+    ScaleOutcome {
+        result: product >> shift,
+        succeeded: 1,
+    }
 }
 
 /// The correct twin.
