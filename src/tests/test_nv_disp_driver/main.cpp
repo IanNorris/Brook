@@ -305,6 +305,42 @@ static void TestDirectLiveAdmission(){
     g.d->Quiesce();
 }
 
+static void TestDirectStandbyBeforeFirstClient() {
+    DirectAdmission initial;
+    initial.Observe(7,8);
+    assert(initial.Enable(7,8,3,0,0));
+    const auto generation=initial.generation;
+    auto policy=initial;
+    // Both heads in D3, then staggered D0 and link confirmation.
+    for(unsigned usable : {0u,0u,1u,3u}) {
+        policy.Refresh(7,8,usable,0,0,0,600000,true);
+        assert(policy.phase==DirectAdmissionPhase::On && !policy.Admit(7,8));
+        assert(!policy.Enable(7,8,usable,0,0));
+    }
+    auto disabled=policy;
+    disabled.Disable(600010);
+    disabled.Refresh(7,8,3,0,0,0,601000);
+    assert(disabled.phase==DirectAdmissionPhase::Off && !disabled.Admit(7,8));
+    policy.Refresh(7,8,3,0,0,0,601000);
+    assert(policy.Admit(7,8) && policy.generation==generation && !policy.affected);
+
+    for(unsigned failure=0; failure<9; ++failure) {
+        auto p=initial;
+        if(failure==5 || failure==6 || failure==7)p.NoteClient(0);
+        if(failure==6 || failure==7)p.Disable(10);
+        if(failure==7) {
+            p.Refresh(7,8,3,0,0,1,11);
+            assert(p.Enable(7,8,3,0,0)); // a completed drain does not erase prior use
+        }
+        if(failure==8)p.Refresh(7,8,0,0,0,0,12,true);
+        p.Refresh(failure==0?9:7,failure==1?9:8,0,failure==2?1:0,failure==3?2:0,0,13,
+                  failure!=4 && failure!=8);
+        assert(p.phase==DirectAdmissionPhase::Uncertain);
+        p.Refresh(7,8,3,0,0,0,14);
+        assert(!p.Admit(7,8) && !p.Enable(7,8,3,0,0));
+    }
+}
+
 static void TestDirectLiveUncertainty() {
     for(unsigned failure=0;failure<5;++failure){
         DirectAdmission policy;
@@ -1849,7 +1885,7 @@ int main(){
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
     TestOutput0();TestBothOutputs();TestDirectClientAndSibling(false);TestDirectClientAndSibling(true);
-    TestDirectLiveAdmission();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
+    TestDirectLiveAdmission();TestDirectStandbyBeforeFirstClient();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();
     puts("test_nv_disp_driver: ok");return 0;
 }
