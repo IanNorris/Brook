@@ -1,30 +1,33 @@
-# Build-time driver for brook_rust_staticlib(): runs the pinned cargo in a
-# scrubbed environment (cmake -P, so the scrub happens when the build runs,
-# not when it was configured).
+# Run a Brook Rust tool from the workspace with build-time environment
+# isolation. Build is the default action for brook_rust_staticlib().
 #
-# Cargo and rustc read many variables that would silently change what the
-# kernel gets: RUSTC/RUSTC_WRAPPER swap the compiler, RUSTFLAGS and
-# CARGO_ENCODED_RUSTFLAGS replace (not extend) the target rustflags in
-# rust/.cargo/config.toml (code-model=kernel and the rest), CARGO_BUILD_* and
-# CARGO_PROFILE_* override the workspace, and CARGO_HOME brings a user config.
-# Every such variable is removed by name pattern; then only what this build chose is
-# set. Inputs (all -D):
-#   CARGO       pinned cargo           RUSTC        pinned rustc (version-checked at configure)
-#   WORKSPACE   rust/ directory        TARGET_DIRECTORY  CARGO_TARGET_DIR
-#   CRATE TRIPLE PROFILE               ENVIRONMENT  NAME=VALUE entries joined by "|"
-#   ARCHIVE     the archive to touch after a successful build
+# Required for every ACTION: CARGO, RUSTC, WORKSPACE and TARGET_DIRECTORY.
+# build: CRATE, TRIPLE, PROFILE, ARCHIVE, optional ENVIRONMENT entries joined by "|".
+# test: no additional arguments.
+# cbindgen: CBINDGEN and GENERATED_HEADER.
 
-foreach(required CARGO RUSTC WORKSPACE TARGET_DIRECTORY CRATE TRIPLE PROFILE ARCHIVE)
+if(NOT DEFINED ACTION)
+    set(ACTION build)
+endif()
+set(required_arguments CARGO RUSTC WORKSPACE TARGET_DIRECTORY)
+if(ACTION STREQUAL "build")
+    list(APPEND required_arguments CRATE TRIPLE PROFILE ARCHIVE)
+elseif(ACTION STREQUAL "cbindgen")
+    list(APPEND required_arguments CBINDGEN GENERATED_HEADER)
+elseif(NOT ACTION STREQUAL "test")
+    message(FATAL_ERROR "BrookRustCargo.cmake: unknown ACTION '${ACTION}'")
+endif()
+foreach(required IN LISTS required_arguments)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "BrookRustCargo.cmake: -D${required}= is required")
     endif()
 endforeach()
 
-# Prefixes (and exact names) of variables Cargo or rustc act on. Per-target
-# linker and runner variables stay: a staticlib is never linked by Cargo, and
-# host builds need the dev shell's linker.
+# Rust flags can replace the checked-in target settings. Build/profile
+# overrides can change the target, and runners can replace the CTest process.
+# Keep per-target linker settings: the dev shell supplies the host linker.
 set(ScrubbedVariablePattern
-    "^(RUSTC|RUSTFLAGS$|RUSTDOCFLAGS$|RUSTUP_TOOLCHAIN$|CARGO_ENCODED_RUSTFLAGS$|CARGO_BUILD_|CARGO_TARGET_.*_RUSTFLAGS$|CARGO_TARGET_DIR$|CARGO_PROFILE_|CARGO_INCREMENTAL$|CARGO_HOME$|CARGO_UNSTABLE_|__CARGO)")
+    "^(RUSTC|RUSTDOC|RUSTFLAGS$|RUSTUP_TOOLCHAIN$|CARGO_ENCODED_RUST(DOC)?FLAGS$|CARGO_BUILD_|CARGO_TARGET_.*_(RUSTFLAGS|RUSTDOCFLAGS|RUNNER)$|CARGO_TARGET_DIR$|CARGO_PROFILE_|CARGO_INCREMENTAL$|CARGO_HOME$|CARGO_UNSTABLE_|__CARGO)")
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -E environment
     OUTPUT_VARIABLE environment_listing
@@ -54,10 +57,16 @@ if(scrubbed_names)
     message(STATUS "Rust: ignoring inherited ${scrubbed_text}")
 endif()
 
+# cbindgen starts Cargo itself. Use the same toolchain for its subprocess
+# and for rustdoc when cargo test runs documentation tests.
+get_filename_component(toolchain_bin "${CARGO}" DIRECTORY)
+set(ENV{CARGO} "${CARGO}")
 set(ENV{RUSTC} "${RUSTC}")
+set(ENV{RUSTDOC} "${toolchain_bin}/rustdoc")
 set(ENV{CARGO_TARGET_DIR} "${TARGET_DIRECTORY}")
-# A private CARGO_HOME keeps ~/.cargo/config.toml out of the kernel build.
+# Keep configuration from the inherited Cargo home out of these actions.
 set(ENV{CARGO_HOME} "${TARGET_DIRECTORY}/cargo-home")
+set(ENV{CARGO_NET_OFFLINE} "true")
 if(DEFINED ENVIRONMENT AND NOT ENVIRONMENT STREQUAL "")
     string(REPLACE "|" ";" chosen_entries "${ENVIRONMENT}")
     foreach(entry IN LISTS chosen_entries)
@@ -72,14 +81,24 @@ if(DEFINED ENVIRONMENT AND NOT ENVIRONMENT STREQUAL "")
     endforeach()
 endif()
 
-execute_process(
-    COMMAND "${CARGO}" build --offline --locked
-        --package "${CRATE}" --target "${TRIPLE}" --profile "${PROFILE}"
-    WORKING_DIRECTORY "${WORKSPACE}"
-    RESULT_VARIABLE cargo_result)
-if(NOT cargo_result EQUAL 0)
-    message(FATAL_ERROR "Rust: cargo build ${CRATE} failed (exit ${cargo_result})")
+if(ACTION STREQUAL "build")
+    set(command "${CARGO}" build --offline --locked
+        --package "${CRATE}" --target "${TRIPLE}" --profile "${PROFILE}")
+elseif(ACTION STREQUAL "test")
+    set(command "${CARGO}" test --offline --locked --workspace)
+else()
+    set(command "${CBINDGEN}" --config kernel/cbindgen.toml
+        --crate brook_kernel --lockfile Cargo.lock --quiet --output "${GENERATED_HEADER}")
 endif()
-# Cargo leaves a fresh archive untouched; touch it so the build tool does not
-# rerun the step for an input that did not change the output.
-file(TOUCH "${ARCHIVE}")
+
+execute_process(COMMAND ${command}
+    WORKING_DIRECTORY "${WORKSPACE}"
+    RESULT_VARIABLE tool_result)
+if(NOT tool_result STREQUAL "0")
+    message(FATAL_ERROR "Rust: ${ACTION} failed (exit ${tool_result})")
+endif()
+if(ACTION STREQUAL "build")
+    # Cargo leaves a fresh archive untouched. Touch it so the build tool does
+    # not rerun the step for an input that did not change the output.
+    file(TOUCH "${ARCHIVE}")
+endif()

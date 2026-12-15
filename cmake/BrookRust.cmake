@@ -85,9 +85,8 @@ function(brook_rust_staticlib target)
 
     add_custom_command(
         OUTPUT "${archive}"
-        # The driver scrubs inherited RUSTC*, RUSTFLAGS, CARGO_BUILD_*,
-        # CARGO_TARGET_*, CARGO_PROFILE_* and friends at build time, then runs
-        # the pinned cargo with RUSTC set to the checked rustc.
+        # The shared driver removes inherited compiler, flag and Cargo overrides
+        # at build time, then runs the checked toolchain.
         COMMAND ${CMAKE_COMMAND}
                 "-DCARGO=${BROOK_CARGO}"
                 "-DRUSTC=${BROOK_RUSTC}"

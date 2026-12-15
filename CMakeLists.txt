@@ -25,8 +25,10 @@ endif()
 find_program(BROOK_CBINDGEN cbindgen)
 if(BROOK_CBINDGEN)
     add_custom_target(rust_interface_header_check ALL
-        COMMAND "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
-        COMMENT "Checking src/rust_interface/generated/brook_rust.h")
+        COMMAND "${CMAKE_COMMAND}" -E env "BROOK_CBINDGEN=${BROOK_CBINDGEN}"
+            "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
+        COMMENT "Checking src/rust_interface/generated/brook_rust.h"
+        VERBATIM)
 endif()
 
 # Bootloader - UEFI PE/COFF target

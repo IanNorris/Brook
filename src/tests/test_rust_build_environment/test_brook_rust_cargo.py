@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Controls for cmake/BrookRustCargo.cmake (the kernel's cargo driver).
+"""Exercise the shared Rust driver with a hostile environment.
 
-A hostile environment (stub RUSTC and wrappers, RUSTFLAGS that would replace
-the kernel target flags, CARGO_BUILD_TARGET, profile overrides, a CARGO_HOME
-with its own rustflags) must still yield an archive built by the pinned rustc
-with the four kernel flags from rust/.cargo/config.toml. The negative control
-shows the fingerprint check notices displaced flags. Run inside nix-shell
-(needs BROOK_CARGO).
+Check the kernel flags, run the workspace tests and regenerate the C header
+with the pinned toolchain. The negative control shows that the fingerprint
+check detects displaced flags. Run inside nix-shell (needs BROOK_CARGO).
 """
 
 from __future__ import annotations
@@ -14,6 +11,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -62,16 +60,23 @@ class CargoDriverEnvironmentTest(unittest.TestCase):
         self.hostile = dict(bracket_values)
         self.hostile.update((k, v) for k, v in os.environ.items() if k not in bracket_values)
         self.hostile.update({
+            "CARGO": str(self.stub),
             "RUSTC": str(self.stub),
+            "RUSTDOC": str(self.stub),
             "RUSTC_WRAPPER": str(self.stub),
             "RUSTC_WORKSPACE_WRAPPER": str(self.stub),
             "CARGO_BUILD_RUSTC": str(self.stub),
             "CARGO_BUILD_RUSTC_WRAPPER": str(self.stub),
+            "CARGO_BUILD_RUSTDOC": str(self.stub),
             "RUSTFLAGS": DisplacingFlag,
             "CARGO_ENCODED_RUSTFLAGS": DisplacingFlag,
             "CARGO_BUILD_RUSTFLAGS": DisplacingFlag,
-            "CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu",
+            "CARGO_BUILD_TARGET": "invalid-brook-target",
             "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS": DisplacingFlag,
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "--invalid-brook-rustflags",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": str(self.stub),
+            "RUSTDOCFLAGS": "--invalid-brook-rustdocflags",
+            "CARGO_ENCODED_RUSTDOCFLAGS": "--invalid-brook-encoded-rustdocflags",
             "CARGO_PROFILE_KERNEL_RELEASE_PANIC": "unwind",
             "CARGO_HOME": str(hostile_home),
         })
@@ -79,8 +84,7 @@ class CargoDriverEnvironmentTest(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.scratch, ignore_errors=True)
 
-    def run_driver(self, target_directory: Path) -> subprocess.CompletedProcess:
-        archive = target_directory / Triple / Profile / f"lib{Crate}.a"
+    def run_driver(self, target_directory: Path, *arguments: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
                 "cmake",
@@ -88,11 +92,7 @@ class CargoDriverEnvironmentTest(unittest.TestCase):
                 f"-DRUSTC={self.rustc}",
                 f"-DWORKSPACE={Workspace}",
                 f"-DTARGET_DIRECTORY={target_directory}",
-                f"-DCRATE={Crate}",
-                f"-DTRIPLE={Triple}",
-                f"-DPROFILE={Profile}",
-                "-DENVIRONMENT=",
-                f"-DARCHIVE={archive}",
+                *arguments,
                 "-P", str(Driver),
             ],
             env=self.hostile,
@@ -102,19 +102,59 @@ class CargoDriverEnvironmentTest(unittest.TestCase):
 
     def test_hostile_environment_keeps_pinned_rustc_and_kernel_flags(self) -> None:
         target_directory = self.scratch / "target"
-        result = self.run_driver(target_directory)
+        archive = target_directory / Triple / Profile / f"lib{Crate}.a"
+        result = self.run_driver(
+            target_directory, f"-DCRATE={Crate}", f"-DTRIPLE={Triple}", f"-DPROFILE={Profile}",
+            "-DENVIRONMENT=", f"-DARCHIVE={archive}",
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(list(self.markers.iterdir()), [], "a stub compiler or wrapper ran")
-        self.assertTrue((target_directory / Triple / Profile / f"lib{Crate}.a").exists())
+        self.assertTrue(archive.exists())
         self.assertEqual(kernel_rustflags(target_directory), [KernelRustflags])
         self.assertIn("ignoring inherited", result.stdout + result.stderr)
+
+    def test_hostile_environment_runs_host_and_doc_tests_with_the_host_linker(self) -> None:
+        linker_variable = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"
+        linker = os.environ.get(linker_variable) or shutil.which("cc")
+        self.assertIsNotNone(linker, "cannot find the host linker")
+        linker_marker = self.scratch / "host-linker-ran"
+        linker_wrapper = self.scratch / "host-linker"
+        linker_wrapper.write_text(
+            f'#!/bin/sh\ntouch {shlex.quote(str(linker_marker))}\n'
+            f'exec {shlex.quote(linker)} "$@"\n'
+        )
+        linker_wrapper.chmod(0o755)
+        self.hostile[linker_variable] = str(linker_wrapper)
+        result = self.run_driver(self.scratch / "cargo-test", "-DACTION=test")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(list(self.markers.iterdir()), [], "a stub compiler, rustdoc or runner ran")
+        self.assertTrue(linker_marker.is_file(), "the configured host linker was ignored")
+        self.assertIn("Doc-tests", output)
+
+    def test_hostile_environment_checks_generated_header(self) -> None:
+        if not (self.hostile.get("BROOK_CBINDGEN") or shutil.which("cbindgen")):
+            self.skipTest("cbindgen not found: run inside nix-shell")
+        result = subprocess.run(
+            [str(RepositoryRoot / "scripts" / "check_rust_interface_header.sh")],
+            env=self.hostile, capture_output=True, text=True,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(list(self.markers.iterdir()), [], "a stub compiler or Cargo ran")
+        self.assertIn("ignoring inherited", output)
+        self.assertIn("brook_rust.h is up to date.", output)
 
     def test_without_the_driver_the_flags_are_displaced(self) -> None:
         # Negative control: plain cargo under the same RUSTFLAGS loses the
         # kernel flags, which is what the fingerprint check must catch.
         target_directory = self.scratch / "plain"
         environment = dict(os.environ)
-        environment.update({"RUSTFLAGS": DisplacingFlag, "CARGO_TARGET_DIR": str(target_directory)})
+        environment.update({
+            "RUSTC": self.rustc,
+            "RUSTFLAGS": DisplacingFlag,
+            "CARGO_TARGET_DIR": str(target_directory),
+        })
         environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
         result = subprocess.run(
             [self.cargo, "build", "--offline", "--locked", "--package", Crate, "--target", Triple, "--profile", Profile],

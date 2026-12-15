@@ -1977,8 +1977,10 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
 
     # Fails the build when the checked-in header is stale (changed export, not regenerated).
     add_custom_target(rust_interface_header_check ALL
-        COMMAND "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
-        COMMENT "Checking src/rust_interface/generated/brook_rust.h")
+        COMMAND "${CMAKE_COMMAND}" -E env "BROOK_CARGO=${BROOK_CARGO}" "BROOK_CBINDGEN=${BROOK_CBINDGEN}"
+            "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
+        COMMENT "Checking src/rust_interface/generated/brook_rust.h"
+        VERBATIM)
 
     # add_host_test for tests that call the Rust exports: links brook_rust_host (which also brings the
     # generated header's include directory) and labels the test "rust" so `ctest -L rust` selects it.
@@ -1989,13 +1991,14 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
         set_tests_properties(${TEST_NAME} PROPERTIES LABELS rust)
     endfunction()
 
-    # The workspace's own unit tests. The environment is cleaned like the library build so an inherited
-    # RUSTFLAGS cannot change what is tested; the target directory is kept apart from the library's.
+    # Share the library's environment isolation, with a separate test target directory.
     add_test(NAME rust_cargo_test
-        COMMAND "${CMAKE_COMMAND}" -E env --unset=RUSTFLAGS --unset=CARGO_ENCODED_RUSTFLAGS
-            "RUSTC=${BROOK_RUSTC}" "CARGO_TARGET_DIR=${BROOK_RUST_TARGET_DIRECTORY}/cargo-test"
-            "${BROOK_CARGO}" test --offline --locked --workspace
-        WORKING_DIRECTORY "${BROOK_ROOT}/rust")
+        COMMAND "${CMAKE_COMMAND}" -DACTION=test
+            "-DCARGO=${BROOK_CARGO}"
+            "-DRUSTC=${BROOK_RUSTC}"
+            "-DWORKSPACE=${BROOK_RUST_WORKSPACE}"
+            "-DTARGET_DIRECTORY=${BROOK_RUST_TARGET_DIRECTORY}/cargo-test"
+            -P "${BROOK_RUST_CARGO_DRIVER}")
     set_tests_properties(rust_cargo_test PROPERTIES LABELS rust TIMEOUT 600)
 
     # C++17 calls a real Rust export through the generated header; the same header also compiles as C11.

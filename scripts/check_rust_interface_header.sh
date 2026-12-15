@@ -9,17 +9,24 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUST_DIR="${ROOT_DIR}/rust"
 HEADER="${ROOT_DIR}/src/rust_interface/generated/brook_rust.h"
 
-if ! command -v cbindgen >/dev/null 2>&1; then
+if ! cbindgen_path="$(command -v "${BROOK_CBINDGEN:-cbindgen}")"; then
     echo "check_rust_interface_header: cbindgen not found; run inside nix-shell" >&2
     exit 2
 fi
+if ! cargo_path="$(command -v "${BROOK_CARGO:-cargo}")"; then
+    echo "check_rust_interface_header: cargo not found; run inside nix-shell" >&2
+    exit 2
+fi
 
-generated="$(mktemp)"
-difference="$(mktemp)"
-trap 'rm -f "${generated}" "${difference}"' EXIT
+scratch="$(mktemp -d)"
+trap 'rm -rf "${scratch}"' EXIT
+generated="${scratch}/brook_rust.h"
+difference="${scratch}/header.diff"
 
-(cd "${RUST_DIR}" && CARGO_NET_OFFLINE=true cbindgen --config kernel/cbindgen.toml \
-    --crate brook_kernel --lockfile Cargo.lock --quiet --output "${generated}")
+cmake -DACTION=cbindgen "-DCARGO=${cargo_path}" "-DRUSTC=${cargo_path%/*}/rustc" \
+    "-DWORKSPACE=${RUST_DIR}" "-DTARGET_DIRECTORY=${scratch}/cargo-target" \
+    "-DCBINDGEN=${cbindgen_path}" "-DGENERATED_HEADER=${generated}" \
+    -P "${ROOT_DIR}/cmake/BrookRustCargo.cmake"
 
 if [[ "${1:-}" == "--update" ]]; then
     mkdir -p "$(dirname "${HEADER}")"
