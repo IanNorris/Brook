@@ -1,0 +1,21 @@
+# compiler_builtins globals the kernel may link from libbrook_kernel.a
+# (scripts/check_rust_objects.py). Integer and stack-probe helpers only:
+# floating point is not allowed in kernel Rust, and memcpy, memset, memmove,
+# memcmp, bcmp and strlen must come from src/kernel/src/runtime.cpp.
+# Add a name only with a reviewer, and say what needs it.
+__rust_probestack
+__udivti3
+__umodti3
+__divti3
+__modti3
+__udivmodti4
+__multi3
+__muloti4
+__ashlti3
+__ashrti3
+__lshrti3
+__popcountdi2
+__popcountti2
+__ffsti2
+__clzti2
+__ctzti2

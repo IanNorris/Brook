@@ -2013,3 +2013,12 @@ if(TARGET brook_rust_host)
         "${BROOK_ROOT}/scripts/check_rust_policy.py" --root "${BROOK_ROOT}")
     set_tests_properties(rust_policy PROPERTIES LABELS rust)
 endif()
+
+# Known-bad controls for the Rust objects audit (scripts/check_rust_objects.py).
+# They build fixture crates with the pinned cargo, so they run in the dev shell.
+if(DEFINED ENV{BROOK_CARGO})
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME rust_objects_audit COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_rust_objects_audit/test_rust_objects_audit.py")
+    set_tests_properties(rust_objects_audit PROPERTIES LABELS rust TIMEOUT 300)
+endif()

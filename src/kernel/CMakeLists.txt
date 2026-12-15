@@ -1055,6 +1055,18 @@ brook_rust_staticlib(brook_rust_kernel
     ENVIRONMENT ${BROOK_KERNEL_RUST_ENVIRONMENT})
 target_link_libraries(kernel PRIVATE brook_rust_kernel)
 get_target_property(BROOK_KERNEL_RUST_ARCHIVE brook_rust_kernel IMPORTED_LOCATION)
+# The link map tells the objects audit which input object provides each
+# symbol in BROOK.elf (Rust-origin code, mem* providers).
+set(BROOK_KERNEL_LINK_MAP "${CMAKE_CURRENT_BINARY_DIR}/BROOK.map")
+target_link_options(kernel PRIVATE "-Map=${BROOK_KERNEL_LINK_MAP}")
+# brook_rust_test_* exports are allowed only in kernels built with a test hook.
+set(BROOK_KERNEL_RUST_AUDIT_TEST_HOOKS "")
+foreach(test_hook BROOK_MAPPING_TEST_HOOKS BROOK_REGISTER_TEST_HOOKS BROOK_SCHED_START_TEST_HOOKS
+                  BROOK_AHCI_WRITE_TEST_HOOKS BROOK_USB_SEAL_TEST_HOOKS)
+    if(${test_hook})
+        set(BROOK_KERNEL_RUST_AUDIT_TEST_HOOKS "--test-hooks")
+    endif()
+endforeach()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "" FORCE)
 
@@ -1075,9 +1087,10 @@ set(KERNEL_CAPABILITIES_SCRIPT "${BROOK_ROOT}/scripts/kernel_capabilities.py")
 set(KERNEL_CAPABILITIES_JSON "${CMAKE_CURRENT_BINARY_DIR}/kernel-capabilities.json")
 set(KERNEL_INIT_ARRAY_SCRIPT "${BROOK_ROOT}/scripts/check_kernel_init_array.py")
 set(KERNEL_SEGMENTS_SCRIPT "${BROOK_ROOT}/scripts/check_kernel_segments.py")
+set(KERNEL_RUST_OBJECTS_SCRIPT "${BROOK_ROOT}/scripts/check_rust_objects.py")
 set_property(TARGET kernel APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/linker.ld" "${KERNEL_CAPABILITIES_SCRIPT}" "${KERNEL_INIT_ARRAY_SCRIPT}"
-    "${KERNEL_SEGMENTS_SCRIPT}")
+    "${KERNEL_SEGMENTS_SCRIPT}" "${KERNEL_RUST_OBJECTS_SCRIPT}")
 add_custom_command(TARGET kernel POST_BUILD
     BYPRODUCTS "${KERNEL_CAPABILITIES_JSON}"
     # The kernel never runs .init_array: dynamically initialized globals
@@ -1085,6 +1098,11 @@ add_custom_command(TARGET kernel POST_BUILD
     COMMAND ${BROOK_PYTHON3} "${KERNEL_INIT_ARRAY_SCRIPT}" "$<TARGET_FILE:kernel>"
     # The GOT Rust brings stays read-only; no orphan or unwind sections slip in.
     COMMAND ${BROOK_PYTHON3} "${KERNEL_SEGMENTS_SCRIPT}" "$<TARGET_FILE:kernel>"
+    # Rust objects and their share of the kernel: see docs/brook/rust-objects-audit.md.
+    COMMAND ${BROOK_PYTHON3} "${KERNEL_RUST_OBJECTS_SCRIPT}"
+            --archive "${BROOK_KERNEL_RUST_ARCHIVE}"
+            --kernel "$<TARGET_FILE:kernel>" --map "${BROOK_KERNEL_LINK_MAP}"
+            ${BROOK_KERNEL_RUST_AUDIT_TEST_HOOKS}
     COMMAND ${BROOK_PYTHON3} "${KERNEL_CAPABILITIES_SCRIPT}"
             "$<TARGET_FILE:kernel>" --output "${KERNEL_CAPABILITIES_JSON}"
     COMMAND ${BROOK_PYTHON3} "${BROOK_ROOT}/scripts/gen_ksym_table.py"

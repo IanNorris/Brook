@@ -54,3 +54,33 @@ extern "C" void* memmove(void* dst, const void* src, size_t n)
     }
     return dst;
 }
+
+// Linkable memcmp, bcmp and strlen for code that calls them by symbol: Rust
+// slice comparison lowers to memcmp/bcmp, and compiler_builtins would
+// otherwise provide them. One kernel provider for every mem* symbol keeps the
+// behaviour and the audit simple (scripts/check_rust_objects.py enforces it).
+// C++ keeps using the static inline versions in string.h, which this file
+// must not include: they would clash with these definitions.
+extern "C" int memcmp(const void* a, const void* b, size_t n)
+{
+    const auto* pa = static_cast<const unsigned char*>(a);
+    const auto* pb = static_cast<const unsigned char*>(b);
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i])
+            return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+// bcmp only reports equal (0) or different (non-zero); memcmp satisfies that.
+extern "C" int bcmp(const void* a, const void* b, size_t n)
+{
+    return memcmp(a, b, n);
+}
+
+extern "C" size_t strlen(const char* s)
+{
+    const char* p = s;
+    while (*p) ++p;
+    return static_cast<size_t>(p - s);
+}

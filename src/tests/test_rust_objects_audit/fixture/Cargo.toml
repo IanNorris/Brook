@@ -1,0 +1,24 @@
+# Known-bad (and one clean) Rust objects for scripts/check_rust_objects.py.
+# Each feature adds one violation; test_rust_objects_audit.py builds them.
+[package]
+name = "brook_audit_fixture"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+float = []
+x87 = []
+tls = []
+foreign_export = []
+test_export = []
+big_frame = []
+absolute32 = []
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+
+[workspace]

@@ -1,0 +1,8 @@
+# Same target flags as rust/.cargo/config.toml, so the clean case matches the kernel.
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "code-model=kernel",
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    "-C", "force-unwind-tables=no",
+]
