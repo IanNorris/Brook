@@ -30,6 +30,7 @@ bool g_present = false;
 uint8_t g_signer[32]{};
 bool g_hasSigner = false;
 bool g_trialXwaylandDri3 = false;
+bool g_extraScanoutTrial = false;
 features::Trial2cPreset g_trial2c = features::Trial2cPreset::None;
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 bool g_trial2cBoot = false;
@@ -150,8 +151,9 @@ ImageMarker ReadImageMarker(const char* path, char* selector = nullptr)
     uint64_t offset = 0;
     const auto count = VfsRead(marker, bytes, sizeof(bytes), &offset);
     VfsClose(marker);
+    if (!selector) return features::UnitMarkerBytes(bytes, count) ? ImageMarker::Unit : ImageMarker::Invalid;
     if (count != 2 || bytes[1] != '\n') return ImageMarker::Invalid;
-    if (selector) *selector = bytes[0];
+    *selector = bytes[0];
     return selector || bytes[0] == '1' ? ImageMarker::Unit : ImageMarker::Invalid;
 }
 #endif
@@ -210,6 +212,10 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
 void BootFeaturesInspect() {
 #if defined(BROOK_NV_GSP)
     g_trialXwaylandDri3 = ReadImageMarker("/etc/rtx-trial-xwayland-dri3") == ImageMarker::Unit;
+    const auto extraScanout = ReadImageMarker(features::kExtraScanoutTrialMarker);
+    g_extraScanoutTrial = extraScanout == ImageMarker::Unit;
+    if (extraScanout != ImageMarker::Missing)
+        KPrintf("features: extra scanout trial marker %s\n", g_extraScanoutTrial ? "admitted" : "ignored (invalid)");
 #endif
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
     const auto coexistence = ReadImageMarker("/etc/paired-helper-coexistence");
@@ -272,10 +278,12 @@ bool BootFeatureXwaylandDri3Requested()
 }
 
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
-    return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Boot, g_trial2c, g_status.safe);
+    return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Boot, g_trial2c, g_status.safe,
+                                      g_extraScanoutTrial);
 }
 features::Text BootFeatureRuntimeInitial(const char* name, features::Platform platform) {
-    return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Runtime, g_trial2c, g_status.safe);
+    return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Runtime, g_trial2c, g_status.safe,
+                                      g_extraScanoutTrial);
 }
 features::Text BootFeatureTrial2cRuntimeDefault(const char* name)
 {
@@ -394,7 +402,8 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     if (supported && BootFeatureGlassControl(index)) row.flags |= BROOK_FEATURE_GLASS_KEEP_CAPABLE;
 #endif
     const auto trialImage = Trial2cImageDefault(flag.name, nvidia ? Platform::Nvidia : Platform::Any,
-                                               flag.phase, supported && !status.safe ? g_trial2c : Trial2cPreset::None);
+                                               flag.phase, supported && !status.safe ? g_trial2c : Trial2cPreset::None,
+                                               supported && !status.safe && g_extraScanoutTrial);
     if (trialImage.data) {
         CopyText(row.image_default, trialImage);
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;

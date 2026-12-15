@@ -88,10 +88,36 @@ inline bool Trial2cBootScope(const BootProtocol* protocol)
         protocol->bootCatalog.platform == BROOK_BOOT_CATALOG_RTX;
 }
 
-inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase, Trial2cPreset preset)
+// Attended third-slot trial: the signed image marker /etc/nv-glass-extra-scanout-trial
+// (exactly "1\n") makes "on" the image default of this one flag. Absent or malformed
+// marker: no change. A journal value and safe boot still win (Trial2cBootValue).
+inline constexpr char kExtraScanoutTrialMarker[] = "/etc/nv-glass-extra-scanout-trial";
+inline constexpr char kExtraScanoutTrialFlag[] = "nv-glass-extra-scanout";
+
+inline bool UnitMarkerBytes(const char* bytes, uint64_t count)
 {
-    if (preset == Trial2cPreset::None) return {};
+    return count == 2 && bytes[0] == '1' && bytes[1] == '\n';
+}
+
+inline Text ExtraScanoutTrialDefault(const Text& key, Platform platform, Phase phase)
+{
+    if (!Matches(key, kExtraScanoutTrialFlag)) return {};
+    const auto index = Lookup(key);
+    if (index == kFlagCount) return {};
+    const auto& flag = kFlags[index];
+    if (flag.phase != phase || (flag.platform != Platform::Any && flag.platform != platform)) return {};
+    return {"on", 2};
+}
+
+inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase, Trial2cPreset preset,
+                                bool extraScanoutTrial = false)
+{
     const Text key{name, Length(name)};
+    if (extraScanoutTrial) {
+        const auto extra = ExtraScanoutTrialDefault(key, platform, phase);
+        if (extra.data) return extra;
+    }
+    if (preset == Trial2cPreset::None) return {};
     if (preset == Trial2cPreset::AttendedFour &&
         !Matches(key, "nv-drm-pages") && !Matches(key, "nv-drm-compression") &&
         !Matches(key, "nv-xwayland-dri3") && !Matches(key, "nv-glass-regional-draw")) return {};
@@ -105,11 +131,11 @@ inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase
 }
 
 inline Text Trial2cBootValue(const Config& journal, const char* name, Platform platform,
-                             Phase phase, Trial2cPreset preset, bool safe)
+                             Phase phase, Trial2cPreset preset, bool safe, bool extraScanoutTrial = false)
 {
     if (safe) return {};
     const auto saved = BootOverride(journal, name, platform, phase);
-    return saved.data ? saved : Trial2cImageDefault(name, platform, phase, preset);
+    return saved.data ? saved : Trial2cImageDefault(name, platform, phase, preset, extraScanoutTrial);
 }
 
 } // namespace brook::features

@@ -1126,12 +1126,65 @@ static void FlagSetBeyond64() {
     static_assert(AdmissionMask::Words == (kFlagCount + 63) / 64);
 }
 
+// /etc/nv-glass-extra-scanout-trial admits only nv-glass-extra-scanout=on as an image
+// default; absent marker leaves every flag and arm unchanged; bad bytes are ignored.
+void ExtraScanoutTrialMarker()
+{
+    assert(UnitMarkerBytes("1\n", 2));
+    assert(!UnitMarkerBytes("0\n", 2) && !UnitMarkerBytes("1", 1) && !UnitMarkerBytes("1\n\n", 3));
+    assert(!UnitMarkerBytes("1\r", 2) && !UnitMarkerBytes("on", 2) && !UnitMarkerBytes("", 0));
+    assert(!UnitMarkerBytes("1\n", uint64_t(-1)));
+    const auto extra = Index(kExtraScanoutTrialFlag);
+    assert(kFlags[extra].phase == Phase::Boot && kFlags[extra].platform == Platform::Nvidia);
+    constexpr Trial2cPreset presets[] = {Trial2cPreset::None, Trial2cPreset::All, Trial2cPreset::AttendedFour,
+                                         Trial2cPreset::WithoutScheduler, Trial2cPreset::WithoutGlass,
+                                         Trial2cPreset::WithoutDrm};
+    for (const auto preset : presets) {
+        for (unsigned i = 0; i < kFlagCount; ++i) {
+            const auto& flag = kFlags[i];
+            for (const auto phase : {Phase::Boot, Phase::Runtime})
+                for (const auto platform : {Platform::Nvidia, Platform::Intel, Platform::Any}) {
+                    const auto base = Trial2cImageDefault(flag.name, platform, phase, preset);
+                    const auto absent = Trial2cImageDefault(flag.name, platform, phase, preset, false);
+                    const auto marked = Trial2cImageDefault(flag.name, platform, phase, preset, true);
+                    assert(bool(base.data) == bool(absent.data) && (!base.data || Matches(base, absent)));
+                    if (i == extra && phase == Phase::Boot && platform == Platform::Nvidia)
+                        assert(Matches(marked, "on"));
+                    else if (i == extra)
+                        assert(!marked.data);
+                    else
+                        assert(bool(base.data) == bool(marked.data) && (!base.data || Matches(base, marked)));
+                }
+        }
+    }
+    const Config empty{};
+    assert(!Trial2cBootValue(empty, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                             Trial2cPreset::AttendedFour, false).data);
+    assert(Matches(Trial2cBootValue(empty, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                                    Trial2cPreset::AttendedFour, false, true), "on"));
+    assert(Matches(Trial2cBootValue(empty, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                                    Trial2cPreset::None, false, true), "on"));
+    assert(!Trial2cBootValue(empty, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                             Trial2cPreset::AttendedFour, true, true).data);
+    assert(!Trial2cBootValue(empty, kExtraScanoutTrialFlag, Platform::Intel, Phase::Boot,
+                             Trial2cPreset::None, false, true).data);
+    Config journalOff{};
+    assert(ParseRecord(View(Sign(43, "nv-glass-extra-scanout=off\n")), esp, Check, signer, journalOff) == Error::None);
+    assert(Matches(Trial2cBootValue(journalOff, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                                    Trial2cPreset::AttendedFour, false, true), "off"));
+    assert(!Trial2cBootValue(empty, "nv-glass-fullscreen-copy", Platform::Nvidia, Phase::Boot,
+                             Trial2cPreset::AttendedFour, false, true).data);
+    assert(Matches(Trial2cBootValue(empty, "nv-drm-pages", Platform::Nvidia, Phase::Boot,
+                                    Trial2cPreset::AttendedFour, false, true), "2m"));
+}
+
 int main() {
     FlagSetBeyond64();
     uint8_t seed[32]{};
     seed[0] = 7;
     crypto_ed25519_key_pair(secret, signer, seed);
     Trial2cDefaults();
+    ExtraScanoutTrialMarker();
     Defaults();
     assert(ResolveBootSwitch({}, false) == false);
     assert(ResolveBootSwitch({}, true) == true);
