@@ -1962,41 +1962,47 @@ add_test(NAME test_ntfs_no_write_paths
     COMMAND python3 "${BROOK_ROOT}/src/tests/test_ntfs_volume/check_no_write_paths.py")
 
 # Rust kernel crate, built for the host with the host-ffi profile (panic=abort), so tests can link
-# the real Rust exports. Skipped when cargo is absent (outside nix-shell).
+# the real Rust exports. Skipped when cargo or cbindgen is absent (outside nix-shell).
 find_program(BROOK_CARGO cargo)
 find_program(BROOK_CBINDGEN cbindgen)
 if(BROOK_CARGO AND BROOK_CBINDGEN)
-    set(BROOK_RUST_HOST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-host")
-    set(BROOK_RUST_HOST_LIBRARY "${BROOK_RUST_HOST_TARGET_DIR}/host-ffi/libbrook_kernel.a")
-    # Always runs; cargo's own fingerprinting makes an unchanged crate a no-op.
-    add_custom_target(brook_rust_host_build
-        COMMAND "${CMAKE_COMMAND}" -E env CARGO_NET_OFFLINE=true
-            "${BROOK_CARGO}" build --offline --locked -p brook_kernel --profile host-ffi
-            --manifest-path "${BROOK_ROOT}/rust/Cargo.toml" --target-dir "${BROOK_RUST_HOST_TARGET_DIR}"
-        BYPRODUCTS "${BROOK_RUST_HOST_LIBRARY}"
-        COMMENT "Building the Rust kernel crate for host tests")
-    add_library(brook_rust_host STATIC IMPORTED)
-    set_target_properties(brook_rust_host PROPERTIES IMPORTED_LOCATION "${BROOK_RUST_HOST_LIBRARY}"
+    include("${BROOK_ROOT}/cmake/BrookRust.cmake")
+    brook_rust_staticlib(brook_rust_host
+        CRATE brook_kernel
+        TRIPLE x86_64-unknown-linux-gnu
+        PROFILE host-ffi)
+    set_target_properties(brook_rust_host PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES "${BROOK_ROOT}/src/rust_interface/generated"
         INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS};m")
-    add_dependencies(brook_rust_host brook_rust_host_build)
 
     # Fails the build when the checked-in header is stale (changed export, not regenerated).
     add_custom_target(rust_interface_header_check ALL
         COMMAND "${BROOK_ROOT}/scripts/check_rust_interface_header.sh"
         COMMENT "Checking src/rust_interface/generated/brook_rust.h")
 
+    # add_host_test for tests that call the Rust exports: links brook_rust_host (which also brings the
+    # generated header's include directory) and labels the test "rust" so `ctest -L rust` selects it.
+    function(add_host_test_rust TEST_NAME)
+        add_host_test(${TEST_NAME} ${ARGN})
+        target_link_libraries(${TEST_NAME} PRIVATE brook_rust_host)
+        add_dependencies(${TEST_NAME} rust_interface_header_check)
+        set_tests_properties(${TEST_NAME} PROPERTIES LABELS rust)
+    endfunction()
+
+    # The workspace's own unit tests. The environment is cleaned like the library build so an inherited
+    # RUSTFLAGS cannot change what is tested; the target directory is kept apart from the library's.
+    add_test(NAME rust_cargo_test
+        COMMAND "${CMAKE_COMMAND}" -E env --unset=RUSTFLAGS --unset=CARGO_ENCODED_RUSTFLAGS
+            "RUSTC=${BROOK_RUSTC}" "CARGO_TARGET_DIR=${BROOK_RUST_TARGET_DIRECTORY}/cargo-test"
+            "${BROOK_CARGO}" test --offline --locked --workspace
+        WORKING_DIRECTORY "${BROOK_ROOT}/rust")
+    set_tests_properties(rust_cargo_test PROPERTIES LABELS rust TIMEOUT 600)
+
     # C++17 calls a real Rust export through the generated header; the same header also compiles as C11.
-    add_executable(test_rust_abi_roundtrip
-        "${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/main.cpp"
+    add_host_test_rust(test_rust_abi_roundtrip
         "${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c")
     set_source_files_properties("${BROOK_ROOT}/src/tests/test_rust_abi_roundtrip/header_c11.c"
         PROPERTIES COMPILE_OPTIONS "-std=c11;-Wall;-Wextra;-Werror")
-    target_compile_options(test_rust_abi_roundtrip PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror;-std=c++17>)
-    target_link_libraries(test_rust_abi_roundtrip PRIVATE brook_rust_host)
-    add_dependencies(test_rust_abi_roundtrip rust_interface_header_check)
-    add_test(NAME test_rust_abi_roundtrip COMMAND test_rust_abi_roundtrip)
-    set_tests_properties(test_rust_abi_roundtrip PROPERTIES LABELS rust)
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.
