@@ -51,40 +51,147 @@ inline golden::Record& PutBytes(golden::Record& record, const Bytes& data) {
     return record;
 }
 
-inline golden::Record Run(const Case& c) {
-    using namespace brook::tpm;
+// The functions the Rust port covers (task #55). PutBe, Header, MakeGet and MakeShutdown write into the
+// caller's buffer and follow in task #109; their records stay in the golden for it.
+inline bool IsReadOnly(Function function) {
+    switch (function) {
+    case Function::PutBe: case Function::Header: case Function::MakeGet: case Function::MakeShutdown: return false;
+    default: return true;
+    }
+}
+
+// A buffer lent to one call: its own heap copy, exactly the case's bytes, with an optional guard byte
+// after them so a caller that lends one byte too many reads a value the case did not contain. An empty
+// buffer still has a non-null address.
+class LentBytes {
+public:
+    LentBytes(const Bytes& source, uint8_t guardByte, bool guard) : storage_(source) {
+        if (guard) storage_.push_back(guardByte);
+    }
+    const uint8_t* Pointer() const {
+        static const uint8_t EmptyButPresent = 0;
+        return storage_.empty() ? &EmptyButPresent : storage_.data();
+    }
+private:
+    Bytes storage_;
+};
+constexpr uint8_t GuardByte = 0xa5;
+
+// The record's input part: function tag, then every input of the call.
+inline golden::Record InputsRecord(const Case& c) {
     golden::Record record;
     record.U8(uint8_t(c.function));
-    Bytes a = c.a, b = c.b;  // exact-size allocations
     switch (c.function) {
-    case Function::GetBe:
-        PutBytes(record, c.a).U32(c.count);
-        return record.U32(GetBe(a.data(), c.count));
-    case Function::GetLe:
-        PutBytes(record, c.a).U32(c.count);
-        return record.U64(GetLe(a.data(), c.count));
+    case Function::GetBe: case Function::GetLe: PutBytes(record, c.a).U32(c.count); break;
+    case Function::AllowedProperty: record.U32(c.value); break;
+    case Function::AllowedCommand: case Function::ParseTpm2Prefix: PutBytes(record, c.a).U32(c.size); break;
+    case Function::ResponseSize: PutBytes(record, c.a); break;
+    case Function::ParseResponse: PutBytes(record, c.a); PutBytes(record, c.b).U32(c.size); break;
+    case Function::FixedLocalityZero: record.U32(c.method).U64(c.control); break;
+    case Function::PutBe: record.U32(c.count).U32(c.value); break;
+    case Function::Header: record.U32(c.size).U32(c.code); break;
+    case Function::MakeGet: record.U32(c.value); break;
+    case Function::MakeShutdown: break;
+    }
+    return record;
+}
+
+// The C++ original, called the way the Implementation interface of RunWith wants.
+struct CppImplementation {
+    static uint32_t GetBe(const uint8_t* bytes, uint32_t count) { return tpm::GetBe(bytes, count); }
+    static uint64_t GetLe(const uint8_t* bytes, uint32_t count) { return tpm::GetLe(bytes, count); }
+    static bool AllowedProperty(uint32_t value) { return tpm::AllowedProperty(value); }
+    static bool AllowedCommand(const uint8_t* bytes, uint32_t size) { return tpm::AllowedCommand(bytes, size); }
+    static bool ResponseSize(const uint8_t* bytes, uint32_t& size) { return tpm::ResponseSize(bytes, size); }
+    // The original takes no command length; the facade does, and the buffers are always complete commands.
+    static TpmResult ParseResponse(const uint8_t* bytes, uint32_t size, const uint8_t* command, uint32_t,
+                                   uint32_t& tpmRc, uint32_t& value) {
+        return tpm::ParseResponse(bytes, size, command, tpmRc, value);
+    }
+    static bool FixedLocalityZero(const tpm::Table& table) { return tpm::FixedLocalityZero(table); }
+    static bool ParseTpm2Prefix(const uint8_t* bytes, uint32_t length, tpm::Table& table) {
+        return tpm::ParseTpm2Prefix(bytes, length, table);
+    }
+};
+
+// One read-only call through `Implementation`, recorded. With `guard`, every buffer gets its own heap
+// copy followed by a guard byte; without, the copy is exact (what the golden capture ran).
+template <class Implementation>
+golden::Record RunWith(const Case& c, bool guard) {
+    golden::Record record = InputsRecord(c);
+    const LentBytes a(c.a, GuardByte, guard), b(c.b, GuardByte, guard);
+    switch (c.function) {
+    case Function::GetBe: return record.U32(Implementation::GetBe(a.Pointer(), c.count));
+    case Function::GetLe: return record.U64(Implementation::GetLe(a.Pointer(), c.count));
+    case Function::AllowedProperty: return record.Bool(Implementation::AllowedProperty(c.value));
+    case Function::AllowedCommand: return record.Bool(Implementation::AllowedCommand(a.Pointer(), c.size));
+    case Function::ResponseSize: {
+        uint32_t size = SentinelU32;
+        const bool ok = Implementation::ResponseSize(a.Pointer(), size);
+        return record.Bool(ok).U32(size);
+    }
+    case Function::ParseResponse: {
+        uint32_t tpmRc = SentinelU32, value = SentinelU32;
+        const TpmResult result = Implementation::ParseResponse(a.Pointer(), c.size, b.Pointer(), uint32_t(c.b.size()), tpmRc, value);
+        return record.U8(uint8_t(result)).U32(tpmRc).U32(value);
+    }
+    case Function::FixedLocalityZero: return record.Bool(Implementation::FixedLocalityZero(tpm::Table{c.method, c.control}));
+    case Function::ParseTpm2Prefix: {
+        tpm::Table table{uint32_t(SentinelU32), SentinelU64};
+        const bool ok = Implementation::ParseTpm2Prefix(a.Pointer(), c.size, table);
+        return record.Bool(ok).U32(table.method).U64(table.control);
+    }
+    default: return record;  // the writers: not run here
+    }
+}
+
+// Readers of a record's inputs (the outputs after them are ignored), for golden replay.
+template <class Reader>
+Bytes ReadBytes(Reader& reader) {
+    const uint32_t length = reader.U32();
+    Bytes data;
+    for (uint32_t i = 0; i < length; i++) data.push_back(reader.U8());
+    return data;
+}
+
+template <class Reader>
+Case DecodeCase(Reader& reader) {
+    Case c;
+    c.function = Function(reader.U8());
+    switch (c.function) {
+    case Function::GetBe: case Function::GetLe: c.a = ReadBytes(reader); c.count = reader.U32(); break;
+    case Function::AllowedProperty: c.value = reader.U32(); break;
+    case Function::AllowedCommand: case Function::ParseTpm2Prefix: c.a = ReadBytes(reader); c.size = reader.U32(); break;
+    case Function::ResponseSize: c.a = ReadBytes(reader); break;
+    case Function::ParseResponse: c.a = ReadBytes(reader); c.b = ReadBytes(reader); c.size = reader.U32(); break;
+    case Function::FixedLocalityZero: c.method = reader.U32(); c.control = reader.U64(); break;
+    case Function::PutBe: c.count = reader.U32(); c.value = reader.U32(); break;
+    case Function::Header: c.size = reader.U32(); c.code = reader.U32(); break;
+    case Function::MakeGet: c.value = reader.U32(); break;
+    case Function::MakeShutdown: break;
+    }
+    return c;
+}
+
+// The golden capture: every function, run on the C++ with exact-size buffers.
+inline golden::Record Run(const Case& c) {
+    using namespace brook::tpm;
+    if (IsReadOnly(c.function)) return RunWith<CppImplementation>(c, false);
+    golden::Record record = InputsRecord(c);
+    switch (c.function) {
     case Function::PutBe: {
         Bytes out(c.count, SentinelByte);
-        record.U32(c.count).U32(c.value);
         PutBe(out.data(), c.count, c.value);
         return PutBytes(record, out);
     }
-    case Function::AllowedProperty:
-        record.U32(c.value);
-        return record.Bool(AllowedProperty(c.value));
-    case Function::AllowedCommand:
-        PutBytes(record, c.a).U32(c.size);
-        return record.Bool(AllowedCommand(a.data(), c.size));
     case Function::Header: {
         Bytes out(HeaderBytes, SentinelByte);
-        record.U32(c.size).U32(c.code);
         Header(out.data(), c.size, c.code);
         return PutBytes(record, out);
     }
     case Function::MakeGet: {
         uint8_t out[GetBytes];
         for (auto& byte : out) byte = SentinelByte;
-        record.U32(c.value);
         MakeGet(out, Property(c.value));
         return PutBytes(record, Bytes(out, out + GetBytes));
     }
@@ -94,31 +201,8 @@ inline golden::Record Run(const Case& c) {
         MakeShutdown(out);
         return PutBytes(record, Bytes(out, out + ShutdownBytes));
     }
-    case Function::ResponseSize: {
-        uint32_t size = SentinelU32;
-        PutBytes(record, c.a);
-        const bool ok = ResponseSize(a.data(), size);
-        return record.Bool(ok).U32(size);
+    default: return record;
     }
-    case Function::ParseResponse: {
-        PutBytes(record, c.a);
-        PutBytes(record, c.b).U32(c.size);
-        uint32_t tpmRc = SentinelU32, value = SentinelU32;
-        const TpmResult result = ParseResponse(a.data(), c.size, b.data(), tpmRc, value);
-        return record.U8(uint8_t(result)).U32(tpmRc).U32(value);
-    }
-    case Function::FixedLocalityZero: {
-        record.U32(c.method).U64(c.control);
-        return record.Bool(FixedLocalityZero(Table{c.method, c.control}));
-    }
-    case Function::ParseTpm2Prefix: {
-        PutBytes(record, c.a).U32(c.size);
-        Table table{uint32_t(SentinelU32), SentinelU64};
-        const bool ok = ParseTpm2Prefix(a.data(), c.size, table);
-        return record.Bool(ok).U32(table.method).U64(table.control);
-    }
-    }
-    return record;
 }
 
 // ---- builders ----

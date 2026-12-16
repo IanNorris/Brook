@@ -11,3 +11,5 @@ pub mod Ext2OptionsExports;
 pub mod RuntimeExports;
 #[allow(non_snake_case)]
 pub mod StrictGptInventoryExports;
+#[allow(non_snake_case)]
+pub mod TpmWireExports;

@@ -55,6 +55,36 @@
 #define BrookRustMissLimit 8
 
 /*
+ Bytes of the header every command and response starts with: tag (2), size (4), code (4).
+ */
+#define BrookRustHeaderBytes 10
+
+/*
+ A GetCapability(properties) command: header, capability, property, count.
+ */
+#define BrookRustGetBytes 22
+
+/*
+ A Shutdown command: header and the shutdown type.
+ */
+#define BrookRustShutdownBytes 12
+
+/*
+ A GetCapability response carrying one property: header, more-data flag, capability, count, tag, value.
+ */
+#define BrookRustPropertyBytes 27
+
+/*
+ The first six bytes of a response (tag and advertised size) say how long it is.
+ */
+#define BrookRustSizePrefixBytes 6
+
+/*
+ An ACPI TPM2 table up to and including its start method.
+ */
+#define BrookRustTpm2PrefixBytes 52
+
+/*
  Classification of the protective MBR; the numbers match the C++ `StrictMbrResult`.
  */
 enum BrookRustStrictMbrResult
@@ -91,6 +121,22 @@ enum BrookRustStrictGptResult
 };
 #ifndef __cplusplus
 typedef int32_t BrookRustStrictGptResult;
+#endif // __cplusplus
+
+/*
+ Outcome of checking a response; the numbers match the C++ `TpmResult` enumerators this code uses.
+ */
+enum BrookRustTpmResult
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustTpmResult_Success = 0,
+  BrookRustTpmResult_InvalidResponse = 9,
+  BrookRustTpmResult_DeviceError = 10,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustTpmResult;
 #endif // __cplusplus
 
 /*
@@ -221,6 +267,37 @@ typedef struct {
   bool header_decoded;
   BrookRustStrictGptResult result;
 } BrookRustStrictGptHeaderOutcome;
+
+/*
+ A response's advertised size and whether it is acceptable. `size` is zero when the buffer was
+ refused; the C++ wrote its size out-parameter on every call.
+ */
+typedef struct {
+  uint32_t size;
+  bool acceptable;
+} BrookRustTpmResponseSizeOutcome;
+
+/*
+ What `ParseResponse` delivers. `tpm_rc` is meaningful only when `tpm_rc_written`, `value` only
+ when `value_written`; the C++ left the caller's variables alone otherwise.
+ */
+typedef struct {
+  uint32_t tpm_rc;
+  uint32_t value;
+  bool tpm_rc_written;
+  bool value_written;
+  BrookRustTpmResult result;
+} BrookRustTpmParseOutcome;
+
+/*
+ The start method and control area of an ACPI TPM2 table prefix; `parsed` is false when the
+ prefix was refused (the C++ left its table alone then).
+ */
+typedef struct {
+  uint64_t control;
+  uint32_t method;
+  bool parsed;
+} BrookRustTpmTablePrefixOutcome;
 
 /*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
@@ -368,6 +445,72 @@ BrookRustStrictGptResult brook_rust_storage_strict_gpt_check_copies(BrookRustStr
                                                                     BrookRustForeignBytes first_entries,
                                                                     BrookRustStrictGptHeader second,
                                                                     BrookRustForeignBytes second_entries);
+
+bool brook_rust_security_tpm_wire_allowed_property(uint32_t value);
+
+bool brook_rust_security_tpm_wire_fixed_locality_zero(uint32_t method, uint64_t control);
+
+/*
+ Big-endian value of the lent bytes (the last four count, as in C++ `uint32_t`).
+
+ # Safety
+ `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `bytes.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+uint32_t brook_rust_security_tpm_wire_get_be(BrookRustForeignBytes bytes);
+
+/*
+ Little-endian value of the lent bytes (at most eight can count).
+
+ # Safety
+ `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `bytes.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+uint64_t brook_rust_security_tpm_wire_get_le(BrookRustForeignBytes bytes);
+
+/*
+ Whether the lent bytes are exactly one of the two commands Brook may send (its length is the
+ command's size).
+
+ # Safety
+ `command` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `command.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+bool brook_rust_security_tpm_wire_allowed_command(BrookRustForeignBytes command);
+
+/*
+ Reads the advertised size from the first six bytes of a response (exactly those six are lent).
+
+ # Safety
+ `prefix` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `prefix.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustTpmResponseSizeOutcome brook_rust_security_tpm_wire_response_size(BrookRustForeignBytes prefix);
+
+/*
+ Checks a complete response against the command that asked for it.
+
+ # Safety
+ `response` and `command` each satisfy the `ForeignBytes` contract for this call: if the pointer
+ is non-null, it points into one live allocation readable for its `length` initialized bytes, and
+ nothing writes those bytes until this function returns.
+ */
+BrookRustTpmParseOutcome brook_rust_security_tpm_wire_parse_response(BrookRustForeignBytes response,
+                                                                     BrookRustForeignBytes command);
+
+/*
+ Reads the start method and control area from an ACPI TPM2 table prefix (exactly 52 bytes lent).
+
+ # Safety
+ `prefix` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `prefix.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustTpmTablePrefixOutcome brook_rust_security_tpm_wire_parse_tpm2_prefix(BrookRustForeignBytes prefix);
 
 #ifdef __cplusplus
 }  // extern "C"

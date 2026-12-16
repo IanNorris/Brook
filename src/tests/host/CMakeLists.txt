@@ -2254,6 +2254,14 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_strict_gpt_inventory PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/strict_gpt_inventory"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # Read-only half of tpm_wire.h (task #55): C++ against Rust through the facade, then the golden.
+    add_parity_test(NAME parity_tpm_wire
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/tpm_wire/main.cpp"
+        GOLDEN tpm_wire)
+    target_compile_options(parity_tpm_wire PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/tpm_wire"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.
