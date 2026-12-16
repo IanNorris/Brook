@@ -1,10 +1,12 @@
-// Parity for the read-only half of tpm_wire.h: the C++ original against the Rust port through the
-// facade (src/kernel/src/rust_facade/TpmWire.h), and the facade against the golden captured from the
-// C++. The four writers (PutBe, Header, MakeGet, MakeShutdown) are task #109: their golden records are
-// replayed through the C++ original here so the file stays fully checked until they are ported.
+// Parity for tpm_wire.h: the C++ original against the Rust port through the facade
+// (src/kernel/src/rust_facade/TpmWire.h), and the facade against the golden captured from the C++.
+// Readers (task #55) and the four writers (PutBe, Header, MakeGet, MakeShutdown; task #109).
 //
 // Every call gets its own heap copy of each buffer with a guard byte after the lent length, so a
-// facade that lends one byte too many or too few changes the result instead of going unnoticed.
+// facade that lends one byte too many or too few changes the result instead of going unnoticed. A
+// writer's buffer starts at a sentinel and is recorded after the call; a refused call or an overrun
+// of its guard byte adds a marker byte the golden never has. The facade's refusals (null buffer) are
+// in test_tpm_wire_boundary, as the C++ original never fails and parity has no failing case.
 #include <cstdint>
 
 #include "Parity.h"
@@ -17,7 +19,7 @@ using brook::parity::Record;
 
 namespace {
 
-// The same read-only calls through the Rust facade.
+// The same calls through the Rust facade.
 struct FacadeImplementation {
     static uint32_t GetBe(const uint8_t* bytes, uint32_t count) { return brook::rust_facade::tpm::GetBe(bytes, count); }
     static uint64_t GetLe(const uint8_t* bytes, uint32_t count) { return brook::rust_facade::tpm::GetLe(bytes, count); }
@@ -32,11 +34,18 @@ struct FacadeImplementation {
     static bool ParseTpm2Prefix(const uint8_t* bytes, uint32_t length, brook::tpm::Table& table) {
         return brook::rust_facade::tpm::ParseTpm2Prefix(bytes, length, table);
     }
+    static bool PutBe(uint8_t* bytes, uint32_t count, uint32_t value) { return brook::rust_facade::tpm::PutBe(bytes, count, value); }
+    static bool Header(uint8_t* bytes, uint32_t size, uint32_t code) { return brook::rust_facade::tpm::Header(bytes, size, code); }
+    static bool MakeGet(uint8_t* bytes, brook::tpm::Property property) {
+        return brook::rust_facade::tpm::MakeGet(*reinterpret_cast<uint8_t (*)[brook::tpm::GetBytes]>(bytes), property);
+    }
+    static bool MakeShutdown(uint8_t* bytes) {
+        return brook::rust_facade::tpm::MakeShutdown(*reinterpret_cast<uint8_t (*)[brook::tpm::ShutdownBytes]>(bytes));
+    }
 };
 
 void Compare(brook::parity::ParityRun& run) {
     ForEachCase([&](const Case& c) {
-        if (!IsReadOnly(c.function)) return;
         CHECK_PARITY(run, InputsRecord(c), RunWith<CppImplementation>(c, true), RunWith<FacadeImplementation>(c, true));
     });
 }
@@ -44,7 +53,7 @@ void Compare(brook::parity::ParityRun& run) {
 Record Replay(const Bytes& goldenRecord) {
     brook::parity::RecordReader reader(goldenRecord);
     const Case c = DecodeCase(reader);
-    return IsReadOnly(c.function) ? RunWith<FacadeImplementation>(c, true) : Run(c);
+    return RunWith<FacadeImplementation>(c, true);
 }
 
 }  // namespace

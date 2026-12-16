@@ -1,6 +1,6 @@
 # TPM command format
 
-Status: filled by port task #55 (the read-only half of tpm_wire.h); the four command writers follow in #109. Cutover is deferred to M2.
+Status: filled by port tasks #55 (the readers in tpm_wire.h) and #109 (the four command writers). Cutover is deferred to M2.
 
 ## What it is
 A TPM 2.0 chip is driven by sending it a command buffer and reading back a response buffer. Both are plain byte strings with every number in big-endian order (the opposite of x86). The OS never calls a function on the chip; it marshals bytes, hands them over through a register interface (CRB or FIFO), and checks what comes back.
@@ -21,6 +21,7 @@ A TPM guards its secrets with a dictionary-attack counter: too many failed autho
 - The advertised size field is attacker-influenced by a misbehaving device: it is compared with the received length before anything else is read.
 - The original C++ took bare pointers and read only as much as the checks allowed. The Rust version takes slices of an exact length, so the facade lends only the bytes the original read (nothing for an undersized response) and the parity test fills each buffer's tail with a guard byte.
 - The response parser also needs the command that asked, because a Shutdown reply and a property reply have different shapes. The Rust version requires that command to be the whole 12 or 22 bytes; the C++ trusted the caller.
+- The writers build a command in two steps. A plan computes every byte of the command (the Rust types `CommandPlan` and `CommandOutput`); only then are the planned bytes copied into the caller's buffer, which must be exactly the command's size. A wrong size or a null buffer is refused before the first byte is written, so a refused call never leaves a half-built command that could reach the chip. The caller's buffer may be uninitialized memory; the writers only write it.
 
 ## References
 - Brook code that implements it: src/kernel/src/tpm_wire.h (C++), rust/kernel/src/security/trusted_platform_module/TpmWire.rs, rust/kernel/src/exports/TpmWireExports.rs and src/kernel/src/rust_facade/TpmWire.h (the pointer boundary). Consumers: tpm_crb.h, tpm_fifo.h and tpm.cpp.

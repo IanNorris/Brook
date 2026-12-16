@@ -1,15 +1,17 @@
 #pragma once
-// C++ facade for the read-only half of the TPM wire format, implemented in Rust
+// C++ facade for the TPM wire format, implemented in Rust
 // (rust/kernel/src/security/trusted_platform_module/TpmWire.rs, exports in
-// rust/kernel/src/exports/TpmWireExports.rs). PutBe, Header, MakeGet and MakeShutdown write into the
-// caller's buffer and follow in task #109.
+// rust/kernel/src/exports/TpmWireExports.rs). The readers are task #55, the four writers (PutBe,
+// Header, MakeGet, MakeShutdown) task #109.
 //
 // Until the cutover (M2, with tpm_crb.h and tpm_fifo.h) the C++ original in tpm_wire.h stays, so the
 // facade lives in brook::rust_facade::tpm; the cutover deletes the original bodies and re-exports these.
 //
 // Contract of every function (each export's # Safety): each buffer is readable for exactly the length
 // lent here and nobody writes it during the call; the caller owns it and is blocked here. Lengths are
-// always passed explicitly. Where the original read only part of a buffer, or none of it for some
+// always passed explicitly. The writers lend the caller's buffer as an output-only buffer (it may be
+// uninitialized) of exactly the length the original wrote, and are written only after Rust has checked
+// the size, so a refused call leaves the buffer untouched. Where the original read only part of a buffer, or none of it for some
 // sizes, the facade lends only what the original read, and lends nothing when it read nothing.
 #include <stddef.h>
 #include <stdint.h>
@@ -76,6 +78,32 @@ inline TpmResult ParseResponse(const uint8_t* bytes, uint32_t size, const uint8_
     if (outcome.tpm_rc_written) tpmRc = outcome.tpm_rc;
     if (outcome.value_written) value = outcome.value;
     return static_cast<TpmResult>(outcome.result);
+}
+
+// The four writers returned void; the Rust port can refuse a buffer the original would have crashed
+// on (a null pointer with a length), so they return [[nodiscard]] bool, true for every valid call
+// (Fable ruling N788, #104). The callers' change to check it is a cut-task commit.
+
+// Writes `value` big-endian over exactly `count` bytes at `bytes`, zero above the fourth byte.
+[[nodiscard]] inline bool PutBe(uint8_t* bytes, uint32_t count, uint32_t value) {
+    return brook_rust_security_tpm_wire_put_be(BrookRustForeignBytesMut{bytes, size_t{count}}, value).succeeded;
+}
+
+// Writes the ten header bytes of a command at `bytes`.
+[[nodiscard]] inline bool Header(uint8_t* bytes, uint32_t size, uint32_t code) {
+    return brook_rust_security_tpm_wire_header(BrookRustForeignBytesMut{bytes, size_t{brook::tpm::HeaderBytes}}, size, code)
+        .succeeded;
+}
+
+[[nodiscard]] inline bool MakeGet(uint8_t (&bytes)[brook::tpm::GetBytes], brook::tpm::Property property) {
+    return brook_rust_security_tpm_wire_make_get(BrookRustForeignBytesMut{bytes, size_t{brook::tpm::GetBytes}},
+                                                 static_cast<uint32_t>(property))
+        .succeeded;
+}
+
+[[nodiscard]] inline bool MakeShutdown(uint8_t (&bytes)[brook::tpm::ShutdownBytes]) {
+    return brook_rust_security_tpm_wire_make_shutdown(BrookRustForeignBytesMut{bytes, size_t{brook::tpm::ShutdownBytes}})
+        .succeeded;
 }
 
 inline bool FixedLocalityZero(const brook::tpm::Table& table) {

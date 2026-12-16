@@ -435,6 +435,13 @@ typedef struct {
 } BrookRustTpmTablePrefixOutcome;
 
 /*
+ Whether a command writer wrote its buffer. When it did not, not one byte was written.
+ */
+typedef struct {
+  bool succeeded;
+} BrookRustTpmWriteOutcome;
+
+/*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
  */
 typedef struct {
@@ -749,6 +756,54 @@ BrookRustTpmParseOutcome brook_rust_security_tpm_wire_parse_response(BrookRustFo
  writes those bytes until this function returns.
  */
 BrookRustTpmTablePrefixOutcome brook_rust_security_tpm_wire_parse_tpm2_prefix(BrookRustForeignBytes prefix);
+
+/*
+ Writes the low bytes of `value` big-endian over the whole of `output` (`PutBe`; its length is the C++ `count`). Refuses only a buffer the boundary refuses (null with a length).
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_put_be(BrookRustForeignBytesMut output,
+                                                             uint32_t value);
+
+/*
+ Writes the ten-byte command header (`Header`) into exactly `HeaderBytes` of `output`; any other length is refused and nothing is written.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_header(BrookRustForeignBytesMut output,
+                                                             uint32_t size,
+                                                             uint32_t code);
+
+/*
+ Writes a GetCapability(properties) command for `property` (`MakeGet`) into exactly `GetBytes` of `output`; any other length is refused and nothing is written.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_make_get(BrookRustForeignBytesMut output,
+                                                               uint32_t property);
+
+/*
+ Writes a Shutdown command (`MakeShutdown`) into exactly `ShutdownBytes` of `output`; any other length is refused and nothing is written.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_make_shutdown(BrookRustForeignBytesMut output);
 
 #ifdef __cplusplus
 }  // extern "C"

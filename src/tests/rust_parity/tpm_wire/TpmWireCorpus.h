@@ -51,12 +51,20 @@ inline golden::Record& PutBytes(golden::Record& record, const Bytes& data) {
     return record;
 }
 
-// The functions the Rust port covers (task #55). PutBe, Header, MakeGet and MakeShutdown write into the
-// caller's buffer and follow in task #109; their records stay in the golden for it.
-inline bool IsReadOnly(Function function) {
+inline bool IsWriter(Function function) {
     switch (function) {
-    case Function::PutBe: case Function::Header: case Function::MakeGet: case Function::MakeShutdown: return false;
-    default: return true;
+    case Function::PutBe: case Function::Header: case Function::MakeGet: case Function::MakeShutdown: return true;
+    default: return false;
+    }
+}
+
+// The bytes a writer is lent: PutBe takes its count, the others a whole command.
+inline uint32_t WriterBytes(const Case& c) {
+    switch (c.function) {
+    case Function::PutBe: return c.count;
+    case Function::Header: return tpm::HeaderBytes;
+    case Function::MakeGet: return tpm::GetBytes;
+    default: return tpm::ShutdownBytes;
     }
 }
 
@@ -112,12 +120,50 @@ struct CppImplementation {
     static bool ParseTpm2Prefix(const uint8_t* bytes, uint32_t length, tpm::Table& table) {
         return tpm::ParseTpm2Prefix(bytes, length, table);
     }
+    // The C++ writers cannot fail; the facade's bool is true for every valid call.
+    static bool PutBe(uint8_t* bytes, uint32_t count, uint32_t value) { tpm::PutBe(bytes, count, value); return true; }
+    static bool Header(uint8_t* bytes, uint32_t size, uint32_t code) { tpm::Header(bytes, size, code); return true; }
+    static bool MakeGet(uint8_t* bytes, tpm::Property property) {
+        tpm::MakeGet(*reinterpret_cast<uint8_t (*)[tpm::GetBytes]>(bytes), property);
+        return true;
+    }
+    static bool MakeShutdown(uint8_t* bytes) {
+        tpm::MakeShutdown(*reinterpret_cast<uint8_t (*)[tpm::ShutdownBytes]>(bytes));
+        return true;
+    }
 };
 
-// One read-only call through `Implementation`, recorded. With `guard`, every buffer gets its own heap
+// A writer call through `Implementation`: the buffer starts at a sentinel, so a byte not written shows
+// as one, and (with `guard`) one more byte after it holds a value the writers never produce.
+// The record is the inputs and the buffer after the call. A refused call (false) or an overrun of the
+// guard byte appends a marker byte the golden never has, so either fails parity.
+constexpr uint8_t WriterGuardByte = 0x3c;
+constexpr uint8_t WriterFailedMarker = 0xee;
+
+template <class Implementation>
+golden::Record RunWriter(const Case& c, bool guard) {
+    golden::Record record = InputsRecord(c);
+    const uint32_t size = WriterBytes(c);
+    Bytes out(size + (guard ? 1 : 0), SentinelByte);
+    if (guard) out[size] = WriterGuardByte;
+    bool wrote = false;
+    switch (c.function) {
+    case Function::PutBe: wrote = Implementation::PutBe(out.data(), c.count, c.value); break;
+    case Function::Header: wrote = Implementation::Header(out.data(), c.size, c.code); break;
+    case Function::MakeGet: wrote = Implementation::MakeGet(out.data(), Property(c.value)); break;
+    default: wrote = Implementation::MakeShutdown(out.data()); break;
+    }
+    const bool intact = !guard || out[size] == WriterGuardByte;
+    PutBytes(record, Bytes(out.begin(), out.begin() + size));
+    if (!wrote || !intact) record.U8(WriterFailedMarker);
+    return record;
+}
+
+// One call through `Implementation`, recorded. With `guard`, every buffer gets its own heap
 // copy followed by a guard byte; without, the copy is exact (what the golden capture ran).
 template <class Implementation>
 golden::Record RunWith(const Case& c, bool guard) {
+    if (IsWriter(c.function)) return RunWriter<Implementation>(c, guard);
     golden::Record record = InputsRecord(c);
     const LentBytes a(c.a, GuardByte, guard), b(c.b, GuardByte, guard);
     switch (c.function) {
@@ -141,7 +187,7 @@ golden::Record RunWith(const Case& c, bool guard) {
         const bool ok = Implementation::ParseTpm2Prefix(a.Pointer(), c.size, table);
         return record.Bool(ok).U32(table.method).U64(table.control);
     }
-    default: return record;  // the writers: not run here
+    default: return record;  // the writers returned above
     }
 }
 
@@ -174,36 +220,7 @@ Case DecodeCase(Reader& reader) {
 }
 
 // The golden capture: every function, run on the C++ with exact-size buffers.
-inline golden::Record Run(const Case& c) {
-    using namespace brook::tpm;
-    if (IsReadOnly(c.function)) return RunWith<CppImplementation>(c, false);
-    golden::Record record = InputsRecord(c);
-    switch (c.function) {
-    case Function::PutBe: {
-        Bytes out(c.count, SentinelByte);
-        PutBe(out.data(), c.count, c.value);
-        return PutBytes(record, out);
-    }
-    case Function::Header: {
-        Bytes out(HeaderBytes, SentinelByte);
-        Header(out.data(), c.size, c.code);
-        return PutBytes(record, out);
-    }
-    case Function::MakeGet: {
-        uint8_t out[GetBytes];
-        for (auto& byte : out) byte = SentinelByte;
-        MakeGet(out, Property(c.value));
-        return PutBytes(record, Bytes(out, out + GetBytes));
-    }
-    case Function::MakeShutdown: {
-        uint8_t out[ShutdownBytes];
-        for (auto& byte : out) byte = SentinelByte;
-        MakeShutdown(out);
-        return PutBytes(record, Bytes(out, out + ShutdownBytes));
-    }
-    default: return record;
-    }
-}
+inline golden::Record Run(const Case& c) { return RunWith<CppImplementation>(c, false); }
 
 // ---- builders ----
 

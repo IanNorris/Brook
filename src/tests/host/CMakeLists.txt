@@ -2084,6 +2084,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # example #104), called directly; valid inputs are covered by parity_lastlog_format.
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The TPM command writers' refusals and uninitialized output (task #109), called directly.
+    add_host_test_rust(test_tpm_wire_boundary)
+    target_compile_options(test_tpm_wire_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Differential parity tests (src/tests/rust_parity/, docs/brook/RustGoldens.md):
@@ -2274,7 +2277,7 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/strict_gpt_inventory"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
-    # Read-only half of tpm_wire.h (task #55): C++ against Rust through the facade, then the golden.
+    # tpm_wire.h readers (task #55) and writers (task #109): C++ against Rust through the facade, then the golden.
     add_parity_test(NAME parity_tpm_wire
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/tpm_wire/main.cpp"
         GOLDEN tpm_wire)

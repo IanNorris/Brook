@@ -3,13 +3,18 @@
 //! lends; no I/O. A command the TPM should never see (anything but the two allowed ones) is refused
 //! before it is sent, because a bad command can cost a dictionary-attack lockout count.
 //! Concept: docs/os-concepts/tpm-command-format.md.
-//! Ported from src/kernel/src/tpm_wire.h (task #55). The four functions that write a command into the
-//! caller's buffer (PutBe, Header, MakeGet, MakeShutdown) follow in task #109.
+//! Ported from src/kernel/src/tpm_wire.h (task #55: the readers; task #109: the writers PutBe, Header,
+//! MakeGet and MakeShutdown). A writer is split in two as the out-buffer rule asks (rust/README.md,
+//! playbook 1b): a plan computes every byte of the command and cannot touch the caller's buffer; the
+//! write copies the planned bytes into an output already checked to be exactly the command's size,
+//! and cannot fail, so a refused call leaves the caller's buffer untouched.
 //!
 //! Every function takes slices of exactly the length the format needs. The C++ took bare pointers; the
 //! facade lends each buffer with its known length, and a slice of any other length is refused the way
 //! the C++ refused a bad size.
 #![forbid(unsafe_code)]
+
+use core::mem::MaybeUninit;
 
 /// Bytes of the header every command and response starts with: tag (2), size (4), code (4).
 pub const HeaderBytes: usize = 10;
@@ -49,6 +54,11 @@ const ResponseValueOffset: usize = 23;
 /// Widths of the big-endian fields.
 const TagBytes: usize = 2;
 const WordBytes: usize = 4;
+/// The size field of each command, the same numbers as `GetBytes` and `ShutdownBytes`.
+const GetSizeField: u32 = 22;
+const ShutdownSizeField: u32 = 12;
+const _: () =
+    assert!(GetSizeField as usize == GetBytes && ShutdownSizeField as usize == ShutdownBytes);
 /// "More data" is a boolean byte.
 const MaximumMoreData: u8 = 1;
 
@@ -268,6 +278,115 @@ pub fn parse_tpm2_prefix(prefix: &[u8]) -> Option<Tpm2Table> {
         method: u32::try_from(get_le(method_bytes)).ok()?,
         control: get_le(control_bytes),
     })
+}
+
+/// The caller's buffer is not the size the command needs; nothing was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandOutputError {
+    WrongSize,
+}
+
+/// An output buffer checked to be exactly `BYTES` long. Its bytes may be uninitialized
+/// (`ForeignBoundary::output_bytes`), so nothing here reads them.
+#[derive(Debug)]
+pub struct CommandOutput<'call, const BYTES: usize> {
+    bytes: &'call mut [MaybeUninit<u8>; BYTES],
+}
+
+impl<'call, const BYTES: usize> CommandOutput<'call, BYTES> {
+    pub fn new(bytes: &'call mut [MaybeUninit<u8>]) -> Result<Self, CommandOutputError> {
+        let bytes = bytes
+            .try_into()
+            .map_err(|_| CommandOutputError::WrongSize)?;
+        Ok(Self { bytes })
+    }
+}
+
+/// A whole command, every byte computed, not yet written anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandPlan<const BYTES: usize> {
+    bytes: [u8; BYTES],
+}
+
+impl<const BYTES: usize> CommandPlan<BYTES> {
+    /// Copies the command into `output`. Returns nothing on purpose: no function that touches the
+    /// output may fail (playbook 1b).
+    pub fn write(&self, output: CommandOutput<'_, BYTES>) {
+        for (slot, &byte) in output.bytes.iter_mut().zip(&self.bytes) {
+            slot.write(byte);
+        }
+    }
+
+    /// The planned bytes, for tests and for callers that only need to read them.
+    pub fn bytes(&self) -> &[u8; BYTES] {
+        &self.bytes
+    }
+}
+
+/// Stores the low `count` bytes of `value` big-endian at `offset`, leaving the range alone when it
+/// is not inside `bytes` (the plans below only ask for ranges inside their own arrays).
+fn store_be(bytes: &mut [u8], offset: usize, count: usize, value: u32) {
+    if let Some(field) = offset
+        .checked_add(count)
+        .and_then(|end| bytes.get_mut(offset..end))
+    {
+        for (index, slot) in field.iter_mut().enumerate() {
+            *slot = big_endian_byte(value, count - 1 - index);
+        }
+    }
+}
+
+/// The byte of `value` that is `from_end` bytes above the lowest one; zero above the fourth, as the
+/// C++ loop shifted a 32-bit value right until nothing was left.
+fn big_endian_byte(value: u32, from_end: usize) -> u8 {
+    u32::try_from(from_end)
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(ByteBits))
+        .and_then(|bits| value.checked_shr(bits))
+        .map_or(0, |shifted| shifted as u8)
+}
+
+/// Writes `value` big-endian over the whole of `output` (`PutBe`): its last byte is the lowest byte
+/// of `value`, and bytes above the fourth are zero. Cannot fail; the caller lends exactly the
+/// `count` bytes the C++ wrote.
+pub fn write_big_endian(output: &mut [MaybeUninit<u8>], value: u32) {
+    let count = output.len();
+    for (index, slot) in output.iter_mut().enumerate() {
+        slot.write(big_endian_byte(value, count - 1 - index));
+    }
+}
+
+/// The ten-byte header every command starts with (`Header`): no-sessions tag, `size`, `code`.
+pub fn plan_header(size: u32, code: u32) -> CommandPlan<HeaderBytes> {
+    let mut bytes = [0u8; HeaderBytes];
+    store_be(&mut bytes, TagOffset, TagBytes, NoSessions);
+    store_be(&mut bytes, SizeOffset, WordBytes, size);
+    store_be(&mut bytes, CodeOffset, WordBytes, code);
+    CommandPlan { bytes }
+}
+
+/// A GetCapability(properties) command for one TPM property (`MakeGet`).
+pub fn plan_get_capability(property: u32) -> CommandPlan<GetBytes> {
+    let mut bytes = [0u8; GetBytes];
+    let header = plan_header(GetSizeField, GetCapability);
+    for (slot, &byte) in bytes.iter_mut().zip(header.bytes()) {
+        *slot = byte;
+    }
+    store_be(&mut bytes, CapabilityOffset, WordBytes, CapProperties);
+    store_be(&mut bytes, PropertyOffset, WordBytes, property);
+    store_be(&mut bytes, CountOffset, WordBytes, OneProperty);
+    CommandPlan { bytes }
+}
+
+/// A Shutdown(clear) command (`MakeShutdown`).
+pub fn plan_shutdown() -> CommandPlan<ShutdownBytes> {
+    let mut bytes = [0u8; ShutdownBytes];
+    let header = plan_header(ShutdownSizeField, Shutdown);
+    for (slot, &byte) in bytes.iter_mut().zip(header.bytes()) {
+        *slot = byte;
+    }
+    store_be(&mut bytes, ShutdownTypeOffset, TagBytes, 0);
+    CommandPlan { bytes }
 }
 
 #[cfg(test)]
@@ -533,5 +652,57 @@ mod tests {
         assert_eq!(parse_tpm2_prefix(&[]), None);
         let long = [3u8; Tpm2PrefixBytes + 1];
         assert_eq!(parse_tpm2_prefix(&long), None);
+    }
+
+    /// Safe tests cannot read MaybeUninit storage back, so `write` itself is checked byte for byte
+    /// by parity_tpm_wire against the C++; here the plans are compared with the hand-built commands.
+    #[test]
+    fn plans_match_the_hand_built_commands() {
+        assert_eq!(
+            plan_get_capability(Manufacturer).bytes(),
+            &get_command(Manufacturer)
+        );
+        assert_eq!(plan_shutdown().bytes(), &shutdown_command());
+        assert!(allowed_command(plan_get_capability(0x211).bytes()));
+        assert!(allowed_command(plan_shutdown().bytes()));
+        assert_eq!(
+            plan_header(0x0102_0304, 0x0a0b_0c0d).bytes(),
+            &[0x80, 0x01, 1, 2, 3, 4, 0x0a, 0x0b, 0x0c, 0x0d]
+        );
+    }
+
+    #[test]
+    fn write_big_endian_pads_above_the_fourth_byte() {
+        for (count, expected) in [
+            (0usize, &[][..]),
+            (1, &[0x04][..]),
+            (2, &[0x03, 0x04][..]),
+            (4, &[1, 2, 3, 4][..]),
+            (6, &[0, 0, 1, 2, 3, 4][..]),
+        ] {
+            // API shape only: the bytes are compared by parity_tpm_wire, not read back here.
+            let mut storage = alloc::vec![MaybeUninit::<u8>::uninit(); count];
+            write_big_endian(&mut storage, 0x0102_0304);
+            assert_eq!(storage.len(), expected.len());
+        }
+        assert_eq!(big_endian_byte(0x0102_0304, 0), 4);
+        assert_eq!(big_endian_byte(0x0102_0304, 3), 1);
+        assert_eq!(big_endian_byte(0x0102_0304, 4), 0);
+        assert_eq!(big_endian_byte(0x0102_0304, usize::MAX), 0);
+    }
+
+    #[test]
+    fn command_output_refuses_any_other_size() {
+        for length in [0usize, 1, HeaderBytes - 1, HeaderBytes + 1, GetBytes] {
+            let mut storage = alloc::vec![MaybeUninit::<u8>::uninit(); length];
+            assert_eq!(
+                CommandOutput::<HeaderBytes>::new(&mut storage).map(|_| ()),
+                if length == HeaderBytes {
+                    Ok(())
+                } else {
+                    Err(CommandOutputError::WrongSize)
+                }
+            );
+        }
     }
 }

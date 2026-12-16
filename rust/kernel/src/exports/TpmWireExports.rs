@@ -1,5 +1,8 @@
-//! Exports of the read-only half of the TPM 2.0 wire format, for the C++ facade
-//! src/kernel/src/rust_facade/TpmWire.h. Buffers are lent by C++ as `ForeignBytes`, read only, with
+//! Exports of the TPM 2.0 wire format, for the C++ facade src/kernel/src/rust_facade/TpmWire.h. The
+//! command writers (`PutBe`, `Header`, `MakeGet`, `MakeShutdown`, task #109) take the caller's buffer
+//! as `ForeignBytesMut`, converted with `ForeignBoundary::output_bytes` (it may be uninitialized), and
+//! write it only after the size is checked; a refused call leaves it untouched. The readers' buffers
+//! are lent by C++ as `ForeignBytes`, read only, with
 //! the exact length the format needs; results come back by value, and every number the C++ wrote
 //! through an out-parameter comes with a flag that says whether the C++ wrote it.
 //!
@@ -7,11 +10,11 @@
 //! of the wrong size: false, zero, or `InvalidResponse`.
 #![deny(unsafe_code)]
 
-use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes};
+use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes, ForeignBytesMut};
 use crate::security::trusted_platform_module::TpmWire::{
-    ParsedResponse, ResponseSizeCheck, SizePrefixBytes, TpmResult, allowed_command,
+    CommandOutput, ParsedResponse, ResponseSizeCheck, SizePrefixBytes, TpmResult, allowed_command,
     allowed_property, fixed_locality_zero, get_be, get_le, parse_response, parse_tpm2_prefix,
-    response_size,
+    plan_get_capability, plan_header, plan_shutdown, response_size, write_big_endian,
 };
 
 /// A response's advertised size and whether it is acceptable. `size` is zero when the buffer was
@@ -43,6 +46,13 @@ pub struct TpmTablePrefixOutcome {
     pub control: u64,
     pub method: u32,
     pub parsed: bool,
+}
+
+/// Whether a command writer wrote its buffer. When it did not, not one byte was written.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TpmWriteOutcome {
+    pub succeeded: bool,
 }
 
 // SAFETY: the only unsafe here is the `no_mangle` attribute, which publishes this symbol under an
@@ -272,4 +282,141 @@ pub unsafe extern "C" fn brook_rust_security_tpm_wire_parse_tpm2_prefix(
         method: table.map_or(0, |parsed| parsed.method),
         parsed: table.is_some(),
     }
+}
+
+/// Writes the low bytes of `value` big-endian over the whole of `output` (`PutBe`; its length is the C++ `count`). Refuses only a buffer the boundary refuses (null with a length).
+///
+/// # Safety
+/// `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+/// call: if its pointer is non-null, it points into one live allocation valid for writes of
+/// `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+/// until this function returns.
+// SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit). The
+// function is unsafe only for the `# Safety` contract above, which its one caller, the facade
+// named below, upholds: it lends the caller's own buffer with the length the C++ wrote.
+// FACADE: src/kernel/src/rust_facade/TpmWire.h#PutBe
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn brook_rust_security_tpm_wire_put_be(
+    mut output: ForeignBytesMut,
+    value: u32,
+) -> TpmWriteOutcome {
+    // SAFETY: output_bytes is sound here because:
+    // - `output` is valid for writes of its length in one allocation and exclusively ours for the
+    //   call: this function's # Safety contract, upheld by the facade below;
+    // - it yields MaybeUninit bytes, so the buffer need not be initialized;
+    // - null with a length, a length above isize::MAX and address wrap are checked by output_bytes,
+    //   not assumed;
+    // - the slice borrows `output`, a by-value parameter, so it cannot outlive this call.
+    // FACADE: src/kernel/src/rust_facade/TpmWire.h#PutBe
+    let Ok(bytes) = (unsafe { ForeignBoundary::output_bytes(&mut output) }) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    write_big_endian(bytes, value);
+    TpmWriteOutcome { succeeded: true }
+}
+
+/// Writes the ten-byte command header (`Header`) into exactly `HeaderBytes` of `output`; any other length is refused and nothing is written.
+///
+/// # Safety
+/// `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+/// call: if its pointer is non-null, it points into one live allocation valid for writes of
+/// `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+/// until this function returns.
+// SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit). The
+// function is unsafe only for the `# Safety` contract above, which its one caller, the facade
+// named below, upholds: it lends the caller's own buffer with the length the C++ wrote.
+// FACADE: src/kernel/src/rust_facade/TpmWire.h#Header
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn brook_rust_security_tpm_wire_header(
+    mut output: ForeignBytesMut,
+    size: u32,
+    code: u32,
+) -> TpmWriteOutcome {
+    // SAFETY: output_bytes is sound here because:
+    // - `output` is valid for writes of its length in one allocation and exclusively ours for the
+    //   call: this function's # Safety contract, upheld by the facade below;
+    // - it yields MaybeUninit bytes, so the buffer need not be initialized;
+    // - null with a length, a length above isize::MAX and address wrap are checked by output_bytes,
+    //   not assumed;
+    // - the slice borrows `output`, a by-value parameter, so it cannot outlive this call.
+    // FACADE: src/kernel/src/rust_facade/TpmWire.h#Header
+    let Ok(bytes) = (unsafe { ForeignBoundary::output_bytes(&mut output) }) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    let Ok(output) = CommandOutput::new(bytes) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    plan_header(size, code).write(output);
+    TpmWriteOutcome { succeeded: true }
+}
+
+/// Writes a GetCapability(properties) command for `property` (`MakeGet`) into exactly `GetBytes` of `output`; any other length is refused and nothing is written.
+///
+/// # Safety
+/// `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+/// call: if its pointer is non-null, it points into one live allocation valid for writes of
+/// `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+/// until this function returns.
+// SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit). The
+// function is unsafe only for the `# Safety` contract above, which its one caller, the facade
+// named below, upholds: it lends the caller's own buffer with the length the C++ wrote.
+// FACADE: src/kernel/src/rust_facade/TpmWire.h#MakeGet
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn brook_rust_security_tpm_wire_make_get(
+    mut output: ForeignBytesMut,
+    property: u32,
+) -> TpmWriteOutcome {
+    // SAFETY: output_bytes is sound here because:
+    // - `output` is valid for writes of its length in one allocation and exclusively ours for the
+    //   call: this function's # Safety contract, upheld by the facade below;
+    // - it yields MaybeUninit bytes, so the buffer need not be initialized;
+    // - null with a length, a length above isize::MAX and address wrap are checked by output_bytes,
+    //   not assumed;
+    // - the slice borrows `output`, a by-value parameter, so it cannot outlive this call.
+    // FACADE: src/kernel/src/rust_facade/TpmWire.h#MakeGet
+    let Ok(bytes) = (unsafe { ForeignBoundary::output_bytes(&mut output) }) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    let Ok(output) = CommandOutput::new(bytes) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    plan_get_capability(property).write(output);
+    TpmWriteOutcome { succeeded: true }
+}
+
+/// Writes a Shutdown command (`MakeShutdown`) into exactly `ShutdownBytes` of `output`; any other length is refused and nothing is written.
+///
+/// # Safety
+/// `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+/// call: if its pointer is non-null, it points into one live allocation valid for writes of
+/// `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+/// until this function returns.
+// SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit). The
+// function is unsafe only for the `# Safety` contract above, which its one caller, the facade
+// named below, upholds: it lends the caller's own buffer with the length the C++ wrote.
+// FACADE: src/kernel/src/rust_facade/TpmWire.h#MakeShutdown
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn brook_rust_security_tpm_wire_make_shutdown(
+    mut output: ForeignBytesMut,
+) -> TpmWriteOutcome {
+    // SAFETY: output_bytes is sound here because:
+    // - `output` is valid for writes of its length in one allocation and exclusively ours for the
+    //   call: this function's # Safety contract, upheld by the facade below;
+    // - it yields MaybeUninit bytes, so the buffer need not be initialized;
+    // - null with a length, a length above isize::MAX and address wrap are checked by output_bytes,
+    //   not assumed;
+    // - the slice borrows `output`, a by-value parameter, so it cannot outlive this call.
+    // FACADE: src/kernel/src/rust_facade/TpmWire.h#MakeShutdown
+    let Ok(bytes) = (unsafe { ForeignBoundary::output_bytes(&mut output) }) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    let Ok(output) = CommandOutput::new(bytes) else {
+        return TpmWriteOutcome { succeeded: false };
+    };
+    plan_shutdown().write(output);
+    TpmWriteOutcome { succeeded: true }
 }
