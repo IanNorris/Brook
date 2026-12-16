@@ -73,7 +73,7 @@ const AllowedProperties: [u32; 9] = [
 ];
 
 /// Outcome of checking a response; the numbers match the C++ `TpmResult` enumerators this code uses.
-#[repr(u8)]
+#[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TpmResult {
     Success = 0,

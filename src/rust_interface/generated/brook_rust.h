@@ -128,7 +128,7 @@ typedef int32_t BrookRustStrictGptResult;
  */
 enum BrookRustTpmResult
 #ifdef __cplusplus
-  : uint8_t
+  : int32_t
 #endif // __cplusplus
  {
   BrookRustTpmResult_Success = 0,
@@ -136,7 +136,7 @@ enum BrookRustTpmResult
   BrookRustTpmResult_DeviceError = 10,
 };
 #ifndef __cplusplus
-typedef uint8_t BrookRustTpmResult;
+typedef int32_t BrookRustTpmResult;
 #endif // __cplusplus
 
 /*

@@ -29,6 +29,17 @@ inline BrookRustForeignBytes Lend(const uint8_t* bytes, size_t length) { return 
 inline BrookRustForeignBytes Nothing() { return BrookRustForeignBytes{nullptr, 0}; }
 }  // namespace detail
 
+// The Rust outcome enum carries the C++ TpmResult numbers; a renumbering on either side fails the build.
+static_assert(static_cast<int32_t>(BrookRustTpmResult_Success) == static_cast<int32_t>(brook::TpmResult::Success),
+              "TpmResult::Success must stay 0");
+static_assert(static_cast<int32_t>(BrookRustTpmResult_InvalidResponse) == static_cast<int32_t>(brook::TpmResult::InvalidResponse),
+              "TpmResult::InvalidResponse must stay 9");
+static_assert(static_cast<int32_t>(BrookRustTpmResult_DeviceError) == static_cast<int32_t>(brook::TpmResult::DeviceError),
+              "TpmResult::DeviceError must stay 10");
+static_assert(static_cast<int32_t>(brook::TpmResult::Success) == 0 &&
+              static_cast<int32_t>(brook::TpmResult::InvalidResponse) == 9 &&
+              static_cast<int32_t>(brook::TpmResult::DeviceError) == 10, "the C++ numbers the Rust enum mirrors");
+
 inline uint32_t GetBe(const uint8_t* bytes, uint32_t count) {
     return brook_rust_security_tpm_wire_get_be(detail::Lend(bytes, count));
 }
