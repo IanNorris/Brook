@@ -2262,6 +2262,15 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_tpm_wire PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/tpm_wire"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # Static _S5 reader (task #46): C++ against Rust through the facade, fixtures and random mutations
+    # of the golden corpus's tables, then the golden itself.
+    add_parity_test(NAME parity_acpi_s5_aml
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/acpi_s5_aml/main.cpp"
+        GOLDEN acpi_s5_aml)
+    target_compile_options(parity_acpi_s5_aml PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/acpi_s5_aml"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.

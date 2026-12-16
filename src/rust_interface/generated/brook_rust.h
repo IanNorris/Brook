@@ -8,6 +8,11 @@
 #include <stdbool.h>
 
 /*
+ Longest AML body accepted (1 MiB); a DSDT is a few hundred KiB at most.
+ */
+#define BrookRustMaximumTableBytes (1024 * 1024)
+
+/*
  Version of the generated interface header; returned by `brook_rust_runtime_abi_version`.
  */
 #define BrookRustAbiVersion 1
@@ -85,6 +90,22 @@
 #define BrookRustMissLimit 8
 
 /*
+ Outcome of the static `_S5` search; the numbers match the C++ `AcpiS5Result`.
+ */
+enum BrookRustAcpiS5Result
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BrookRustAcpiS5Result_Absent = 0,
+  BrookRustAcpiS5Result_Found = 1,
+  BrookRustAcpiS5Result_Unsupported = 2,
+};
+#ifndef __cplusplus
+typedef int32_t BrookRustAcpiS5Result;
+#endif // __cplusplus
+
+/*
  Classification of the protective MBR; the numbers match the C++ `StrictMbrResult`.
  */
 enum BrookRustStrictMbrResult
@@ -138,6 +159,27 @@ enum BrookRustTpmResult
 #ifndef __cplusplus
 typedef int32_t BrookRustTpmResult;
 #endif // __cplusplus
+
+/*
+ The search result. `type_a` and `type_b` are meaningful only when `result` is `Found`;
+ `failure_offset` and `used_region_references` are always set (zero and false when not
+ applicable), as the C++ wrote them on every call that asked for them.
+ */
+typedef struct {
+  uint32_t failure_offset;
+  bool used_region_references;
+  uint8_t type_a;
+  uint8_t type_b;
+  BrookRustAcpiS5Result result;
+} BrookRustAcpiStaticS5Outcome;
+
+/*
+ Read-only bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  const uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytes;
 
 /*
  The plan. Layout matches the C++ `AhciReadPlan` (36 bytes), so the facade can pass it by value.
@@ -225,14 +267,6 @@ typedef struct {
   uint32_t extra;
   bool succeeded;
 } BrookRustExt2EncodedTimestamp;
-
-/*
- Read-only bytes lent by C++ for the duration of one call.
- */
-typedef struct {
-  const uint8_t *pointer;
-  size_t length;
-} BrookRustForeignBytes;
 
 /*
  A checksum and whether it was computed (false: the buffer was refused, `value` is 0).
@@ -330,6 +364,18 @@ typedef uint64_t BrookRustTscTicks;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/*
+ Finds the static `_S5` sleep types in the AML body `aml`. `use_region_references` non-zero
+ lets region operands name fields (the C++ passed a `usedRegionReferences` pointer).
+
+ # Safety
+ `aml` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it points
+ into one live allocation readable for `aml.length` initialized bytes, and nothing writes those
+ bytes until this function returns. A null pointer is a missing table.
+ */
+BrookRustAcpiStaticS5Outcome brook_rust_firmware_acpi_s5_aml_read_static_s5(BrookRustForeignBytes aml,
+                                                                            uint8_t use_region_references);
 
 BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_dma(BrookRustAhciCommandPlan plan,
                                                                    BrookRustPhysicalAddress dma,
