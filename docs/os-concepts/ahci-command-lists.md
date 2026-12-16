@@ -15,7 +15,9 @@ Everything on the Dell's SATA disk, including boot, goes through this path. A wr
 
 **PRDT entry**: a 64-bit data address and a byte count stored as "count minus one". Brook uses one entry per command, so a transfer is at most 64 KiB, which is 128 sectors of 512 bytes. Addresses and lengths must be even. Without 64-bit DMA support in the controller, the whole buffer must lie below 4 GiB.
 
-**Planning rules** (`AhciCommandPlan.rs`): a read or write needs 1 to 128 sectors, a start LBA inside the 48-bit space, and the whole range inside the disk. A flush is planned only if the disk advertises FLUSH CACHE EXT. Any failed plan is all zero, so it cannot be submitted by mistake.
+**Planning rules** (`AhciCommandPlan.rs`): a read or write needs 1 to 128 sectors, a start LBA inside the 48-bit space, and the whole range inside the disk. A flush is planned only if the disk advertises FLUSH CACHE EXT.
+
+**Flush capability** (`AtaFlushCapability.rs`): the IDENTIFY DEVICE answer is 256 little-endian 16-bit words in a 512-byte sector. Word 83 lists the supported command sets: bit 15 clear and bit 14 set mean the word is valid, and bit 13 means FLUSH CACHE EXT is supported. Brook requires all three (the top three bits equal 011) before it admits durable writes. A missing buffer or one shorter than 512 bytes counts as not capable. Any failed plan is all zero, so it cannot be submitted by mistake.
 
 **Write admission** (`AhciWriteAdmission.rs`): a private write may only touch an extent that is whole sectors, not empty and does not wrap the address space. The planned WRITE DMA EXT must carry exactly the requested byte count, start at or after the extent start, and end inside it. This is what stops a caller that was given one partition from writing outside it.
 
@@ -30,5 +32,5 @@ Everything on the Dell's SATA disk, including boot, goes through this path. A wr
 - The enabled message-control value keeps bits the device reported (64-bit, masking); clearing them would change the layout it uses.
 
 ## References
-- Brook code that implements it: `rust/kernel/src/storage/ahci_commands/` (exports in `rust/kernel/src/exports/AhciCommandPlansExports.rs`). The wait loop (`AhciWaitCommand`) and the flush-support check from IDENTIFY data (`AtaSupportsFlushExt`) follow in #106.
+- Brook code that implements it: `rust/kernel/src/storage/ahci_commands/` (exports in `rust/kernel/src/exports/AhciCommandPlansExports.rs` and `AtaFlushCapabilityExports.rs`). The wait loop (`AhciWaitCommand`) follows in #114.
 - Specification: Serial ATA AHCI 1.3.1 Specification (Intel), sections 4 (host memory structures) and 5 (HBA registers); ATA8-ACS for the commands.

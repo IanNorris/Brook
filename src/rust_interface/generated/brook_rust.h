@@ -90,6 +90,11 @@
 #define BrookRustMissLimit 8
 
 /*
+ Bytes of one IDENTIFY DEVICE answer; a shorter buffer cannot be trusted to hold word 83.
+ */
+#define BrookRustIdentifyBytes 512
+
+/*
  Outcome of the static `_S5` search; the numbers match the C++ `AcpiS5Result`.
  */
 enum BrookRustAcpiS5Result
@@ -417,6 +422,16 @@ BrookRustAhciHealthOutcome brook_rust_storage_ahci_commands_irq_health_record(ui
                                                                               uint8_t interrupted,
                                                                               uint8_t timed_out,
                                                                               uint8_t completed);
+
+/*
+ Whether the identify answer `identify` advertises a valid FLUSH CACHE EXT.
+
+ # Safety
+ `identify` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `identify.length` initialized bytes, and nothing
+ writes those bytes until this function returns. A null pointer is a missing buffer.
+ */
+bool brook_rust_storage_ata_flush_capability_supports_flush_ext(BrookRustForeignBytes identify);
 
 BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(uint32_t base,
                                                                                 uint32_t extra);

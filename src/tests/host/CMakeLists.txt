@@ -2272,6 +2272,15 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_acpi_s5_aml PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/acpi_s5_aml"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # FLUSH CACHE EXT capability (task #106): C++ against Rust through the facade, random identify
+    # buffers, then the golden itself.
+    add_parity_test(NAME parity_ata_flush_ext
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ata_flush_ext/main.cpp"
+        GOLDEN ata_flush_ext)
+    target_compile_options(parity_ata_flush_ext PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ata_flush_ext"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.

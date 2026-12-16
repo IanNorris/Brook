@@ -8,4 +8,6 @@ pub mod AhciInterruptHealth;
 #[allow(non_snake_case)]
 pub mod AhciWriteAdmission;
 #[allow(non_snake_case)]
+pub mod AtaFlushCapability;
+#[allow(non_snake_case)]
 pub mod PciMessageSignalledInterrupts;

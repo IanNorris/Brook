@@ -6,6 +6,8 @@ pub mod AcpiS5AmlExports;
 #[allow(non_snake_case)]
 pub mod AhciCommandPlansExports;
 #[allow(non_snake_case)]
+pub mod AtaFlushCapabilityExports;
+#[allow(non_snake_case)]
 pub mod Ext2ExtendedTimeExports;
 #[allow(non_snake_case)]
 pub mod Ext2OptionsExports;
