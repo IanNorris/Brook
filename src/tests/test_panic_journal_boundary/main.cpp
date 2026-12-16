@@ -54,15 +54,15 @@ int main() {
     CHECK(!brook_rust_diagnostics_panic_journal_put_u32(LendMutable(nullptr, 4), Value32).succeeded);
     CHECK(!brook_rust_diagnostics_panic_journal_put_u64(LendMutable(nullptr, 8), Value64).succeeded);
 
-    // The readers answer zero for a buffer shorter than the field or a null pointer with a length.
+    // The readers answer zero for any length but the field's width, or a null pointer with a length.
     const uint8_t ones[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     CHECK(brook_rust_diagnostics_panic_journal_get_u32(Lend(ones, 3)) == 0);
-    // A longer buffer is read at its start, as the original read through a pointer.
-    CHECK(brook_rust_diagnostics_panic_journal_get_u32(Lend(ones, 5)) == 0x01010101u);
+    // Exactly the field's width: a longer lend would claim readable bytes the original never read.
+    CHECK(brook_rust_diagnostics_panic_journal_get_u32(Lend(ones, 5)) == 0);
     CHECK(brook_rust_diagnostics_panic_journal_get_u32(Lend(ones, 4)) == 0x01010101u);
     CHECK(brook_rust_diagnostics_panic_journal_get_u32(Lend(nullptr, 4)) == 0);
     CHECK(brook_rust_diagnostics_panic_journal_get_u64(Lend(ones, 7)) == 0);
-    CHECK(brook_rust_diagnostics_panic_journal_get_u64(Lend(ones, 9)) == 0x0101010101010101ull);
+    CHECK(brook_rust_diagnostics_panic_journal_get_u64(Lend(ones, 9)) == 0);
     CHECK(brook_rust_diagnostics_panic_journal_get_u64(Lend(ones, 8)) == 0x0101010101010101ull);
     CHECK(brook_rust_diagnostics_panic_journal_get_u64(Lend(nullptr, 8)) == 0);
 

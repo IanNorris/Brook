@@ -96,19 +96,20 @@ pub fn plan_put_64(value: u64) -> FieldPlan<Word64Bytes> {
     }
 }
 
-/// The 32-bit little-endian value at the start of `bytes`; `None` when fewer than four bytes are
-/// there (the C++ read exactly four through a raw pointer).
+/// The 32-bit little-endian value in `bytes`, which must be exactly four bytes: the C++ read exactly
+/// four through a raw pointer, so a buffer of any other length is refused (`None`), never read past.
 pub fn get_32(bytes: &[u8]) -> Option<u32> {
-    bytes
-        .first_chunk::<Word32Bytes>()
-        .map(|field| u32::from_le_bytes(*field))
+    <[u8; Word32Bytes]>::try_from(bytes)
+        .ok()
+        .map(u32::from_le_bytes)
 }
 
-/// The 64-bit little-endian value at the start of `bytes`; `None` when fewer than eight are there.
+/// The 64-bit little-endian value in `bytes`, which must be exactly eight bytes; any other length is
+/// refused.
 pub fn get_64(bytes: &[u8]) -> Option<u64> {
-    bytes
-        .first_chunk::<Word64Bytes>()
-        .map(|field| u64::from_le_bytes(*field))
+    <[u8; Word64Bytes]>::try_from(bytes)
+        .ok()
+        .map(u64::from_le_bytes)
 }
 
 #[cfg(test)]
@@ -165,13 +166,15 @@ mod tests {
             plan_put_64(0x0807_0605_0403_0201).bytes(),
             &[1, 2, 3, 4, 5, 6, 7, 8]
         );
-        assert_eq!(get_32(&[1, 2, 3, 4, 99]), Some(0x0403_0201));
+        assert_eq!(get_32(&[1, 2, 3, 4]), Some(0x0403_0201));
+        assert_eq!(get_32(&[1, 2, 3, 4, 99]), None);
         assert_eq!(
             get_64(&[1, 2, 3, 4, 5, 6, 7, 8]),
             Some(0x0807_0605_0403_0201)
         );
         assert_eq!(get_32(&[1, 2, 3]), None);
         assert_eq!(get_64(&[0; 7]), None);
+        assert_eq!(get_64(&[0; 9]), None);
     }
 
     #[test]

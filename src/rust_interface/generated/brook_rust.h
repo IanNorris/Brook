@@ -845,7 +845,7 @@ bool brook_rust_diagnostics_panic_journal_writable(BrookRustPanicSlotIn first,
                                                    BrookRustPanicSlotIn second);
 
 /*
- The little-endian 32-bit value in the four lent bytes; zero for a shorter buffer (the facade lends exactly the width).
+ The little-endian 32-bit value in the four lent bytes; zero for any other length (the facade lends exactly the width).
 
  # Safety
  `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
@@ -855,7 +855,7 @@ bool brook_rust_diagnostics_panic_journal_writable(BrookRustPanicSlotIn first,
 uint32_t brook_rust_diagnostics_panic_journal_get_u32(BrookRustForeignBytes bytes);
 
 /*
- The little-endian 64-bit value in the eight lent bytes; zero for a shorter buffer (the facade lends exactly the width).
+ The little-endian 64-bit value in the eight lent bytes; zero for any other length (the facade lends exactly the width).
 
  # Safety
  `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
