@@ -385,6 +385,9 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    /// Length of the text the C++ `HwFormatDmar` writes for `full_dmar`.
+    const ExpectedFullLength: usize = 669;
+
     fn mcfg(entries: &[(u64, u16, u8, u8)]) -> Vec<u8> {
         let mut table = vec![0u8; McfgHeaderBytes];
         for &(base, segment, start, end) in entries {
@@ -474,5 +477,62 @@ mod tests {
             dmar_text(Some(&table)).len(),
             68 + "dmar malformed at 48\n".len()
         );
+    }
+
+    /// The corpus's all-structure DMAR body (hw_inventory_tables): two DRHDs, an RMRR, two ATSRs, an RHSA,
+    /// an ANDD with unprintable name bytes, an unknown type and a DRHD with three scopes.
+    fn full_dmar() -> Vec<u8> {
+        let mut table = vec![0u8; DmarHeaderBytes];
+        table[DmarHostAddressWidthOffset] = 38;
+        table[DmarFlagsOffset] = 0x07;
+        let body: [&[u8]; 9] = [
+            &[
+                0, 0, 24, 0, 0, 0, 0, 0, 0x00, 0x00, 0xd9, 0xfe, 0, 0, 0, 0, 1, 8, 0, 0, 0, 0, 2, 0,
+            ],
+            &[0, 0, 16, 0, 1, 0, 0, 0, 0x00, 0x10, 0xd9, 0xfe, 0, 0, 0, 0],
+            &[
+                1, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3e, 0, 0, 0, 0, 0xff, 0xff, 0x9f, 0x3e, 0,
+                0, 0, 0, 1, 8, 0, 0, 0, 0, 0x14, 0,
+            ],
+            &[2, 0, 8, 0, 1, 0, 3, 0],
+            &[
+                2, 0, 20, 0, 1, 0, 3, 0, 2, 12, 0, 0, 5, 7, 0x1c, 3, 0x1d, 4, 0, 0,
+            ],
+            &[
+                3, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0xd9, 0xfe, 0, 0, 0, 0, 7, 0, 0, 0,
+            ],
+            &[
+                4, 0, 16, 0, 0, 0, 0, 5, b'A', b'C', b'P', b'I', 1, b'x', 0xff, b'z',
+            ],
+            &[5, 0, 12, 0, 0, 0, 0, 0, 1, 2, 3, 4],
+            &[
+                0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0xda, 0xfe, 0, 0, 0, 0, 3, 8, 0, 0, 1, 0, 0x1f, 7,
+                4, 8, 0, 0, 2, 0, 0x1e, 6, 9, 6, 0, 0, 0, 0, 0, 0,
+            ],
+        ];
+        for structure in body {
+            table.extend_from_slice(structure);
+        }
+        table
+    }
+
+    #[test]
+    fn every_structure_type_has_its_line() {
+        // The text the C++ writes for this table is 669 bytes (the C++ original's, printed once); the walk visits all
+        // nine structures and the scopes of four of them.
+        assert_eq!(dmar_text(Some(&full_dmar())).len(), ExpectedFullLength);
+    }
+
+    #[test]
+    fn scope_walk_stops_at_a_short_or_overrunning_scope() {
+        let mut table = vec![0u8; DmarHeaderBytes];
+        // A DRHD whose only scope claims 200 bytes: the line is printed without a scope.
+        table.extend_from_slice(&[
+            0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 200, 0, 0, 0, 0, 2, 0,
+        ]);
+        let with_bad_scope = dmar_text(Some(&table)).len();
+        table.truncate(DmarHeaderBytes);
+        table.extend_from_slice(&[0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(with_bad_scope, dmar_text(Some(&table)).len());
     }
 }

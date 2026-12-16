@@ -272,6 +272,18 @@ mod tests {
     }
 
     #[test]
+    fn raw_shows_unprintable_bytes_as_dots_and_overflow_reads_back() {
+        let mut storage = vec![MaybeUninit::<u8>::uninit(); 8];
+        let mut text = HwText::begin(&mut storage);
+        text.raw(&[b'a', 0x01, b'z', 0xff]);
+        assert_eq!(text.length(), 4);
+        assert!(!text.overflow());
+        text.raw(b"0123456789");
+        assert_eq!(text.length(), 7);
+        assert!(text.overflow());
+    }
+
+    #[test]
     fn numbers_take_the_lengths_the_cpp_gave() {
         let length_of = |build: fn(&mut HwText<'_>)| state_of(64, build).length;
         assert_eq!(length_of(|t| t.hex(0, 0)), 1);
