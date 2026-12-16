@@ -44,6 +44,79 @@
  */
 #define BrookRustPanicMessageBytes 512
 
+/*
+ Bytes of a register host-to-device FIS.
+ */
+#define BrookRustFisBytes 20
+
+/*
+ Consecutive misses after which interrupt mode is abandoned.
+ */
+#define BrookRustMissLimit 8
+
+/*
+ The plan. Layout matches the C++ `AhciReadPlan` (36 bytes), so the facade can pass it by value.
+ */
+typedef struct {
+  uint8_t fis[BrookRustFisBytes];
+  uint16_t command_flags;
+  uint16_t prdt_entries;
+  uint32_t dma_low;
+  uint32_t dma_high;
+  uint32_t byte_count_minus_one;
+} BrookRustAhciCommandPlan;
+
+/*
+ A plan and whether it was built. Zero plan when `succeeded` is false (see the module comment
+ for `plan_dma`, whose caller keeps its own plan instead).
+ */
+typedef struct {
+  BrookRustAhciCommandPlan plan;
+  bool succeeded;
+} BrookRustAhciPlanOutcome;
+
+typedef uint64_t BrookRustPhysicalAddress;
+
+typedef uint64_t BrookRustByteCount;
+
+typedef uint64_t BrookRustLogicalBlockAddress;
+
+typedef uint64_t BrookRustSectorCount;
+
+/*
+ Where the optional and mandatory registers sit; zero means the register does not exist.
+ */
+typedef struct {
+  uint8_t upper;
+  uint8_t data;
+  uint8_t mask;
+  uint16_t enabled;
+} BrookRustMsiLayout;
+
+/*
+ The MSI register layout, valid only when `succeeded`.
+ */
+typedef struct {
+  BrookRustMsiLayout layout;
+  bool succeeded;
+} BrookRustMsiLayoutOutcome;
+
+/*
+ The state the C++ keeps per controller; layout matches `AhciIrqHealth` (u32, bool).
+ */
+typedef struct {
+  uint32_t consecutive_misses;
+  bool disabled;
+} BrookRustAhciInterruptHealth;
+
+/*
+ The interrupt health after one wait, and whether interrupt mode remains usable.
+ */
+typedef struct {
+  BrookRustAhciInterruptHealth health;
+  bool interrupts_usable;
+} BrookRustAhciHealthOutcome;
+
 typedef int64_t BrookRustSecondsSinceEpoch;
 
 typedef uint64_t BrookRustNanoseconds;
@@ -84,17 +157,9 @@ typedef int32_t (*BrookRustAbiProofCallback)(void *context, uint32_t value);
 
 typedef uint64_t BrookRustVirtualAddress;
 
-typedef uint64_t BrookRustPhysicalAddress;
-
 typedef uint64_t BrookRustVideoMemoryPhysicalAddress;
 
 typedef uint64_t BrookRustPageCount;
-
-typedef uint64_t BrookRustByteCount;
-
-typedef uint64_t BrookRustLogicalBlockAddress;
-
-typedef uint64_t BrookRustSectorCount;
 
 typedef uint32_t BrookRustExt2BlockNumber;
 
@@ -107,6 +172,46 @@ typedef uint64_t BrookRustTscTicks;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_dma(BrookRustAhciCommandPlan plan,
+                                                                   BrookRustPhysicalAddress dma,
+                                                                   BrookRustByteCount bytes,
+                                                                   uint8_t dma64);
+
+BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_identify(BrookRustPhysicalAddress dma,
+                                                                        uint8_t dma64);
+
+BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_read(BrookRustLogicalBlockAddress lba,
+                                                                    BrookRustSectorCount sectors,
+                                                                    BrookRustSectorCount disk_sectors,
+                                                                    BrookRustPhysicalAddress dma,
+                                                                    uint8_t dma64);
+
+BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_write(BrookRustLogicalBlockAddress lba,
+                                                                     BrookRustSectorCount sectors,
+                                                                     BrookRustSectorCount disk_sectors,
+                                                                     BrookRustPhysicalAddress dma,
+                                                                     uint8_t dma64);
+
+BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_flush(uint8_t flush_ext_supported);
+
+bool brook_rust_storage_ahci_commands_data_contains(BrookRustByteCount start,
+                                                    BrookRustByteCount extent,
+                                                    BrookRustByteCount offset,
+                                                    BrookRustByteCount bytes);
+
+bool brook_rust_storage_ahci_commands_data_write_plan(BrookRustAhciCommandPlan plan,
+                                                      BrookRustByteCount bytes,
+                                                      BrookRustByteCount start,
+                                                      BrookRustByteCount extent);
+
+BrookRustMsiLayoutOutcome brook_rust_storage_ahci_commands_msi_registers(uint32_t offset,
+                                                                         uint16_t control);
+
+BrookRustAhciHealthOutcome brook_rust_storage_ahci_commands_irq_health_record(BrookRustAhciInterruptHealth health,
+                                                                              uint8_t interrupted,
+                                                                              uint8_t timed_out,
+                                                                              uint8_t completed);
 
 BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(uint32_t base,
                                                                                 uint32_t extra);

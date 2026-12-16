@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 
 #[allow(non_snake_case)]
+pub mod AhciCommandPlansExports;
+#[allow(non_snake_case)]
 pub mod Ext2ExtendedTimeExports;
 #[allow(non_snake_case)]
 pub mod RuntimeExports;

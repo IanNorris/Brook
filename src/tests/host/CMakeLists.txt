@@ -2223,6 +2223,13 @@ if(TARGET brook_rust_host)
     # Ported modules, one block each (rust/README.md, "Porting playbook").
     # ext2 extended timestamps (task #33): C++ deleted, so Rust (through the facade) against the
     # golden captured from the C++.
+    # C++ against Rust for the AHCI command plans (port task #47); the golden replays the same cases.
+    add_parity_test(NAME parity_ahci_command_plans
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ahci_command_plans/main.cpp"
+        GOLDEN ahci_command_plans)
+    target_compile_options(parity_ahci_command_plans PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ahci_command_plans")
+    add_golden_test(NAME golden_ahci_command_plans MODULE ahci_command_plans)
     add_parity_test(NAME parity_ext2_extended_time GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_extended_time/main.cpp"
         GOLDEN ext2_extended_time)

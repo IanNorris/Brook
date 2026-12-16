@@ -1,0 +1,4 @@
+//! Storage: block devices, partitions, AHCI and TRIM (docs/brook/categories.md).
+#![forbid(unsafe_code)]
+
+pub mod ahci_commands;

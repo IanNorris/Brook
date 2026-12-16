@@ -1,19 +1,34 @@
 # AHCI command lists
 
-Status: outline. Filled in by port task(s): #47 (ahci_read_plan.h, ahci_write_plan.h, ahci_completion.h), #63 (cutover).
+Status: partly written by port task #47 (command plans, write admission, interrupt health, MSI registers). The command list and table layout, command issue and the wait loop are filled in by #63 (cutover) and #106.
 
 ## What it is
-To write: how the OS submits ATA commands to a SATA controller through per-port command lists and tables.
+AHCI (Advanced Host Controller Interface) is how an OS talks to a SATA controller. The OS never pokes the disk directly. For each port it keeps a **command list** of up to 32 **command headers** in memory. Each header points at a **command table** that holds the command itself, a **FIS** (Frame Information Structure: the bytes sent to the disk), and a **PRDT** (Physical Region Descriptor Table: where in memory the data goes). The OS sets a bit in the port's command-issue register, the controller fetches the table by DMA, runs the command, and signals completion (a bit clearing, and optionally an interrupt).
 
 ## Why an OS cares
-To write.
+Everything on the Dell's SATA disk, including boot, goes through this path. A wrong LBA, a transfer that crosses its buffer, or a write outside the area the caller owns turns into a corrupted disk, so Brook builds each command as a plain value first (a "plan") and checks the plan before anything is submitted.
 
 ## Data layout or protocol
-To cover: Command header and command table layout; PRDT entries; command issue and completion bits; error and timeout handling; the Dell boot path's dependence on this code.
+**Register host-to-device FIS** (20 bytes, the only kind Brook sends): byte 0 is 0x27, byte 1 has bit 7 set ("this is a command"), byte 2 the ATA command, bytes 4 to 6 and 8 to 10 the 48-bit LBA (low and high halves), byte 7 the device register (0x40 selects LBA mode), bytes 12 and 13 the sector count. Brook uses the 48-bit commands: IDENTIFY DEVICE (0xEC), READ DMA EXT (0x25), WRITE DMA EXT (0x35) and FLUSH CACHE EXT (0xEA).
+
+**Command header flags**: the low five bits are the FIS length in 32-bit words (5 for a 20-byte FIS); bit 6 means the data moves from memory to disk (a write).
+
+**PRDT entry**: a 64-bit data address and a byte count stored as "count minus one". Brook uses one entry per command, so a transfer is at most 64 KiB, which is 128 sectors of 512 bytes. Addresses and lengths must be even. Without 64-bit DMA support in the controller, the whole buffer must lie below 4 GiB.
+
+**Planning rules** (`AhciCommandPlan.rs`): a read or write needs 1 to 128 sectors, a start LBA inside the 48-bit space, and the whole range inside the disk. A flush is planned only if the disk advertises FLUSH CACHE EXT. Any failed plan is all zero, so it cannot be submitted by mistake.
+
+**Write admission** (`AhciWriteAdmission.rs`): a private write may only touch an extent that is whole sectors, not empty and does not wrap the address space. The planned WRITE DMA EXT must carry exactly the requested byte count, start at or after the extent start, and end inside it. This is what stops a caller that was given one partition from writing outside it.
+
+**Interrupt health** (`AhciInterruptHealth.rs`): interrupts can silently stop working on some machines. A wait that timed out after a safety tick but whose command had already completed counts as a miss; eight misses in a row switch the controller to polling for good, and any real interrupt resets the count. A timeout while the command is still busy (a long flush) is not a miss.
+
+**MSI** (`PciMessageSignalledInterrupts.rs`): the message-signalled interrupt capability sits in PCI config space after the 64-byte header. Its data register is at offset 8 from the capability start, or 12 when the device supports 64-bit message addresses (an upper-address register then takes offset 8); an optional mask register follows the data. Brook enables one message only, so the multiple-message-enable bits (4 to 6) of the message control register are cleared and the enable bit (0) set. See also pci-configuration-space.md.
 
 ## Pitfalls
-To write.
+- A plan that fits the PRDT can still run past the disk; the extent check, not the PRDT, protects the end of the disk.
+- Compare addresses without adding first: `address + length` can wrap, so the checks subtract instead.
+- A failed plan must not leave half a plan in the caller's variable. The reference C++ was inconsistent here (the DMA helper left the caller's plan alone on failure, the others zeroed it); the Rust exports return the plan together with a success flag so the facade copies exactly what the C++ did.
+- The enabled message-control value keeps bits the device reported (64-bit, masking); clearing them would change the layout it uses.
 
 ## References
-- Brook code that implements it: to be linked when the port task lands.
-- Specification: to be added by the filling task.
+- Brook code that implements it: `rust/kernel/src/storage/ahci_commands/` (exports in `rust/kernel/src/exports/AhciCommandPlansExports.rs`). The wait loop (`AhciWaitCommand`) and the flush-support check from IDENTIFY data (`AtaSupportsFlushExt`) follow in #106.
+- Specification: Serial ATA AHCI 1.3.1 Specification (Intel), sections 4 (host memory structures) and 5 (HBA registers); ATA8-ACS for the commands.
