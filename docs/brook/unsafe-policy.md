@@ -152,6 +152,7 @@ pub struct ForeignBytesMut { pointer: *mut u8, length: usize }
 pub enum ForeignBoundaryError {
     NullWithLength,      // pointer null but length non-zero
     LengthTooLarge,      // length above isize::MAX
+    Overlapping,         // an output shares bytes with an input
     Misaligned,          // state block not aligned for its type
     TooShort,            // state block smaller than its type
     StateNotInitialized, // state tag missing or for another type
@@ -177,6 +178,17 @@ impl ForeignBoundary {
     pub unsafe fn writable_bytes<'call>(bytes: &'call mut ForeignBytesMut)
         -> Result<&'call mut [u8], ForeignBoundaryError>;
 
+    /// # Safety
+    /// If non-null, one live allocation valid for writes of `length` bytes,
+    /// and nothing else reads or writes them until the borrow ends. The
+    /// bytes need not be initialized.
+    pub unsafe fn output_bytes<'call>(bytes: &'call mut ForeignBytesMut)
+        -> Result<&'call mut [MaybeUninit<u8>], ForeignBoundaryError>;
+
+    /// Safe: compares the two address ranges only (Overlapping).
+    pub fn disjoint(input: &ForeignBytes, output: &ForeignBytesMut)
+        -> Result<(), ForeignBoundaryError>;
+
     /// Section 7. # Safety: the block is the facade's own state storage for
     /// this T (zero-initialized by its constexpr constructor or written only
     /// by Rust since), exclusively borrowed for the call (shared_state: not
@@ -201,9 +213,24 @@ Rules:
   reproduce a C++ `if (!ptr) return false;` exactly.
 - **Checked too:** `length <= isize::MAX` and `pointer + length` does not
   wrap (`LengthTooLarge`).
+- **Output-only or read-modify-write.** A buffer the export only writes is
+  converted with `output_bytes`: a `&mut [MaybeUninit<u8>]`, which is sound
+  over uninitialized memory because `MaybeUninit<u8>` has no validity
+  invariant, and which safe code can write (`MaybeUninit::write`) but never
+  read. C++ callers may therefore lend uninitialized stack or heap buffers.
+  `writable_bytes` (a `&mut [u8]`) is only for buffers the export also
+  reads; their facade states that every byte is initialized. Code that
+  writes through `output_bytes` never reads its output back: a checksum over
+  written bytes is computed from the sources, over exactly the bytes the C++
+  covered, zero fill included (#104, `LastLogEncode`).
+- **Overlap is checked where it can be:** an export with both an input and
+  an output calls `ForeignBoundary::disjoint` before converting them and
+  returns its refusal. It compares addresses only; it cannot see another
+  CPU, a callback or DMA, so the facade's exclusivity contract stays.
 - **What is assumed** (and stated by the facade):
   - the range lies in **one allocation** and is valid for the length;
-  - every byte is **initialized**, padding included: only padding-free
+  - every byte of a `ForeignBytes` or `writable_bytes` range is
+    **initialized**, padding included: only padding-free
     records cross as bytes (the facade `static_assert`s
     `std::has_unique_object_representations_v<Record>`), and a padded C++
     array is first serialized by the facade into initialized records;
@@ -211,7 +238,8 @@ Rules:
     a callback, another CPU or DMA; for `ForeignBytesMut`, nothing else reads
     or writes them;
   - inputs and outputs of one call do not overlap (a write-only output is
-    its own `ForeignBytesMut`, never an alias of an input);
+    its own `ForeignBytesMut`, never an alias of an input; `disjoint`
+    checks the ranges, the facade vouches for everything else);
   - the borrow does not outlive the export call (the `'call` lifetime is tied
     to the by-value argument on the export's stack, so it cannot).
 - **Typed arrays** (`TrimRange[]`, `iovec[]`, on-disk records) cross as

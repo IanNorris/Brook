@@ -2,11 +2,13 @@
 //! raw pointers to Rust slices (docs/brook/unsafe-policy.md section 4).
 //!
 //! What is checked here: null only with length 0, length within isize::MAX,
-//! no address wrap. What the facade states and review checks: the range is one
-//! live allocation, fully initialized, not written by anyone else during the
-//! borrow, and not overlapping another buffer of the same call.
+//! no address wrap, and (when the export asks) that an output does not
+//! overlap an input. What the facade states and review checks: the range is
+//! one live allocation, initialized unless it is lent as an output only, and
+//! not touched by anyone else during the borrow.
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 
 /// Read-only bytes lent by C++ for the duration of one call.
 #[repr(C)]
@@ -31,6 +33,8 @@ pub enum ForeignBoundaryError {
     NullWithLength,
     /// The length is above isize::MAX, or pointer + length wraps.
     LengthTooLarge,
+    /// An output buffer shares bytes with an input buffer of the same call.
+    Overlapping,
 }
 
 impl ForeignBytes {
@@ -79,6 +83,27 @@ fn check_range(address: usize, length: usize) -> Result<CheckedRange, ForeignBou
         return Err(ForeignBoundaryError::LengthTooLarge);
     }
     Ok(CheckedRange::Bytes)
+}
+
+/// True when the non-empty ranges [first, first + first_length) and
+/// [second, second + second_length) share at least one byte. Empty ranges
+/// overlap nothing. Pure: looks at the addresses only.
+fn ranges_overlap(
+    first: usize,
+    first_length: usize,
+    second: usize,
+    second_length: usize,
+) -> Result<bool, ForeignBoundaryError> {
+    if first_length == 0 || second_length == 0 {
+        return Ok(false);
+    }
+    let first_end = first
+        .checked_add(first_length)
+        .ok_or(ForeignBoundaryError::LengthTooLarge)?;
+    let second_end = second
+        .checked_add(second_length)
+        .ok_or(ForeignBoundaryError::LengthTooLarge)?;
+    Ok(first < second_end && second < first_end)
 }
 
 /// The central pointer-to-slice conversions. All unsafe use of lent buffers
@@ -144,6 +169,65 @@ impl ForeignBoundary {
         // - the slice lives no longer than the exclusive borrow of `bytes`.
         Ok(unsafe { core::slice::from_raw_parts_mut(bytes.pointer, bytes.length) })
     }
+
+    /// Borrows a lent output-only buffer for the rest of the call, as bytes
+    /// that may be uninitialized. Safe code can write each byte with
+    /// `MaybeUninit::write` but can never read one back, so a C++ caller may
+    /// lend an uninitialized stack or heap buffer. Use `writable_bytes`
+    /// instead when the export also reads the buffer (read-modify-write).
+    ///
+    /// # Safety
+    /// If `bytes.pointer` is non-null, it points into one live allocation
+    /// valid for writes of `bytes.length` bytes, and nothing else (Rust or
+    /// C++, another CPU, a callback, DMA) reads or writes them until the
+    /// returned borrow ends. The bytes need not be initialized.
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the named lifetime documents that the slice lives only for the call"
+    )]
+    // SAFETY: unsafe because only the caller can vouch for the memory behind
+    // the pointer and its exclusivity (# Safety above); the body checks
+    // everything else.
+    pub unsafe fn output_bytes<'call>(
+        bytes: &'call mut ForeignBytesMut,
+    ) -> Result<&'call mut [MaybeUninit<u8>], ForeignBoundaryError> {
+        if check_range(bytes.pointer.addr(), bytes.length)? == CheckedRange::Empty {
+            return Ok(&mut []);
+        }
+        // SAFETY: from_raw_parts_mut is sound here because:
+        // - non-null, length within isize::MAX, no wrap: check_range just above;
+        // - MaybeUninit<u8> has the size and alignment of u8 (alignment 1), so
+        //   the cast pointer is aligned and covers the same bytes;
+        // - MaybeUninit<u8> has no validity invariant, so uninitialized bytes
+        //   are valid values of it;
+        // - one live allocation valid for writes, with no other access while
+        //   borrowed: the caller's contract (# Safety above), stated by the
+        //   facade;
+        // - the slice lives no longer than the exclusive borrow of `bytes`.
+        Ok(unsafe {
+            core::slice::from_raw_parts_mut(bytes.pointer.cast::<MaybeUninit<u8>>(), bytes.length)
+        })
+    }
+
+    /// Refuses an output that shares bytes with an input of the same call,
+    /// before either is converted (a `&[u8]` and a `&mut` over the same byte
+    /// is undefined behaviour). This sees only the two ranges: it cannot see
+    /// another CPU, a callback or DMA touching them, so the facade's
+    /// exclusivity contract still stands.
+    pub fn disjoint(
+        input: &ForeignBytes,
+        output: &ForeignBytesMut,
+    ) -> Result<(), ForeignBoundaryError> {
+        if ranges_overlap(
+            input.pointer.addr(),
+            input.length,
+            output.pointer.addr(),
+            output.length,
+        )? {
+            return Err(ForeignBoundaryError::Overlapping);
+        }
+        Ok(())
+    }
 }
 
 /// A zero-sized value created at the top of each pointer-bearing export.
@@ -171,8 +255,9 @@ impl Default for ExportFrame {
 mod tests {
     use super::{
         CheckedRange, ExportFrame, ForeignBoundary, ForeignBoundaryError, ForeignBytes,
-        ForeignBytesMut, check_range,
+        ForeignBytesMut, check_range, ranges_overlap,
     };
+    use core::mem::MaybeUninit;
 
     #[test]
     fn range_checks() {
@@ -248,6 +333,95 @@ mod tests {
             assert_eq!((input.length(), output.length()), (length, length));
             assert_eq!(convert(&input, &mut output), (expected, expected));
         }
+    }
+
+    /// Lends `storage` as an output-only buffer the way an export's
+    /// conversion block does, writes `fill` into every byte and returns what
+    /// each write produced. Every caller passes either a live slice it keeps
+    /// borrowed across this call or (`lend_null`) no buffer at all.
+    fn write_output(
+        storage: &mut [MaybeUninit<u8>],
+        lend_null: bool,
+        fill: u8,
+    ) -> Result<[u8; OutputTestBytes], ForeignBoundaryError> {
+        let mut output = ForeignBytesMut {
+            pointer: if lend_null {
+                core::ptr::null_mut()
+            } else {
+                storage.as_mut_ptr().cast::<u8>()
+            },
+            length: storage.len(),
+        };
+        // SAFETY: the conversion is sound because `output` is either null
+        // (only the checks run, nothing is dereferenced) or covers exactly
+        // `storage`, one live allocation exclusively borrowed by this
+        // function, valid for writes of its length; output_bytes does not
+        // need the bytes initialized.
+        let bytes = unsafe { ForeignBoundary::output_bytes(&mut output) }?;
+        let mut written = [0_u8; OutputTestBytes];
+        for (byte, record) in bytes.iter_mut().zip(written.iter_mut()) {
+            *record = *byte.write(fill);
+        }
+        Ok(written)
+    }
+
+    /// Size of the never-initialized storage in the output-only tests.
+    const OutputTestBytes: usize = 4;
+
+    /// API shape only: storage that was never initialized is lent, written
+    /// and each write observed through the reference `MaybeUninit::write`
+    /// returns. Without Miri this does not prove the absence of undefined
+    /// behaviour; the soundness argument is the SAFETY comment in
+    /// output_bytes.
+    #[test]
+    fn output_bytes_writes_uninitialized_storage() {
+        let mut storage = [MaybeUninit::<u8>::uninit(); OutputTestBytes];
+        assert_eq!(write_output(&mut storage, false, b'o'), Ok(*b"oooo"));
+        assert_eq!(
+            write_output(&mut storage, true, b'o'),
+            Err(ForeignBoundaryError::NullWithLength)
+        );
+        assert_eq!(
+            write_output(&mut [], true, b'o'),
+            Ok([0_u8; OutputTestBytes])
+        );
+    }
+
+    #[test]
+    fn overlap_checks() {
+        assert_eq!(ranges_overlap(0x1000, 4, 0x1004, 4), Ok(false));
+        assert_eq!(ranges_overlap(0x1004, 4, 0x1000, 4), Ok(false));
+        assert_eq!(ranges_overlap(0x1000, 5, 0x1004, 4), Ok(true));
+        assert_eq!(ranges_overlap(0x1002, 1, 0x1000, 8), Ok(true));
+        assert_eq!(ranges_overlap(0x1000, 0, 0x1000, 8), Ok(false));
+        assert_eq!(ranges_overlap(0, 0, 0, 0), Ok(false));
+        assert_eq!(
+            ranges_overlap(usize::MAX, 2, 0x1000, 1),
+            Err(ForeignBoundaryError::LengthTooLarge)
+        );
+    }
+
+    #[test]
+    fn disjoint_refuses_shared_bytes() {
+        let mut storage = [0_u8; 8];
+        let base = storage.as_mut_ptr();
+        let input = ForeignBytes {
+            pointer: base.cast_const(),
+            length: 4,
+        };
+        let separate = ForeignBytesMut {
+            pointer: base.wrapping_add(4),
+            length: 4,
+        };
+        let shared = ForeignBytesMut {
+            pointer: base.wrapping_add(3),
+            length: 4,
+        };
+        assert_eq!(ForeignBoundary::disjoint(&input, &separate), Ok(()));
+        assert_eq!(
+            ForeignBoundary::disjoint(&input, &shared),
+            Err(ForeignBoundaryError::Overlapping)
+        );
     }
 
     #[test]
