@@ -176,6 +176,7 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_text_char(
 // named below, upholds: it lends the caller's own buffers with the lengths the C++ used.
 // FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#HwTextStr
 // FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#HwTextRaw
+// FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#LendText
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_text_string(
@@ -200,6 +201,7 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_text_string(
     // - every slice borrows a by-value parameter, so none outlives this call.
     // FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#HwTextStr
     // FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#HwTextRaw
+    // FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#LendText
     let (Ok(bytes), Ok(text_bytes)) = (unsafe {
         (
             ForeignBoundary::output_bytes(&mut output),
