@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "GoldenWriter.h"
 #include "ext2_trim_plan.h"
@@ -26,7 +27,8 @@ constexpr uint64_t CorpusSeed = 0x65787432'7472696dULL;  // "ext2trim"
 constexpr uint32_t BlockBytes = 4096;
 constexpr uint32_t GroupBlocks = 32768;
 constexpr uint32_t InodesPerGroup = 32;
-constexpr uint8_t KindScan = 0, KindValidate = 1, KindPayloads = 2, KindPayloadsWide = 3;
+constexpr uint8_t KindScan = 0, KindValidate = 1, KindPayloads = 2, KindPayloadsWide = 3,
+                       KindParse = 4, KindPayloadLimit = 5, KindPlanTrim = 6;
 constexpr int RandomScanCasesPerConfig = 3000;
 constexpr int RandomValidateCases = 3000;
 constexpr int RandomPayloadCases = 3000;
@@ -40,6 +42,13 @@ constexpr uint64_t WidePartitionLba = 2048;
 constexpr uint64_t WidePartitionSectors = 1ull << 33;
 // Entries a single large range may need, so a few ranges fill several payloads and records stay small.
 constexpr uint32_t WideLargestRangeEntries = 40;
+// Request parsing, payload limits and command planning (task #93).
+constexpr int RandomParseCases = 3000;
+constexpr int RandomPlanCases = 3000;
+constexpr int RandomPayloadLimitCases = 100;
+constexpr uint64_t RequestCorpusSeed = 0x7265717472696d31ULL;  // "reqtrim1"
+constexpr uint32_t IdentifyBytes = 512;
+constexpr uint32_t SupportWord = 169, LimitWord = 105;
 constexpr uint32_t WideEntriesPerBlock = TrimPayloadBlockBytes / TrimEntryBytes;
 
 struct Image {
@@ -276,6 +285,127 @@ void CaptureWidePayloads(GoldenWriter& w, SplitMix64& rng, int index) {
     r.Bool(ok).U32(submits).U64(submitHash);
     w.Add(r);
 }
+// One call of SsdTrimParseRequest on a heap copy of exactly the request's bytes (so a sanitizer sees a
+// read past the end). `absent` passes a null pointer with the same length. The record holds the whole
+// input and the result; the output is reset by the function, and the record shows what it left.
+void CaptureParse(GoldenWriter& w, const std::string& request, bool absent) {
+    std::vector<char> bytes(request.begin(), request.end());
+    SsdTrimRequest out;
+    out.run = true;  // sentinels: the function must reset all three
+    out.minimumMiB = 0xdeadbeef;
+    out.maximumMiB = 0xfeedface;
+    const bool ok = SsdTrimParseRequest(absent ? nullptr : (bytes.empty() ? "" : bytes.data()), uint32_t(bytes.size()), out);
+    Record r;
+    r.U8(KindParse).Bool(absent).U32(uint32_t(bytes.size()));
+    for (char c : request) r.U8(uint8_t(c));
+    r.Bool(ok).Bool(out.run).U32(out.minimumMiB).U32(out.maximumMiB);
+    w.Add(r);
+}
+
+// A request built from `valid` with a few random edits: replaced, inserted or deleted bytes.
+std::string MutateRequest(const std::string& valid, SplitMix64& rng) {
+    static const char Alphabet[] = "run-dy 0123456789\n\t x";
+    std::string text = valid;
+    const uint32_t edits = 1 + uint32_t(rng.NextBelow(3));
+    for (uint32_t i = 0; i < edits; ++i) {
+        const char c = Alphabet[rng.NextBelow(sizeof Alphabet - 1)];
+        const uint64_t at = text.empty() ? 0 : rng.NextBelow(text.size());
+        switch (rng.NextBelow(3)) {
+        case 0: if (!text.empty()) text[at] = c; break;
+        case 1: text.insert(text.begin() + at, c); break;
+        default: if (!text.empty()) text.erase(text.begin() + at); break;
+        }
+    }
+    return text;
+}
+
+void CaptureParseCorpus(GoldenWriter& w, SplitMix64& rng) {
+    const char* fixed[] = {
+        "", "\n", "run\n", "dry-run\n", "run 1\n", "run 1 2\n", "dry-run 1\n", "dry-run 5 10\n",
+        "run 524288\n", "run 524289\n", "run 1 524288\n", "run 1 524289\n", "run 0\n", "run 0 0\n",
+        "run 5 3\n", "run 5 5\n", "run 5 0\n", "run  1\n", "run 1  2\n", "run 1 2 3\n", "run 1 \n", "run \n",
+        "run1\n", "runx\n", "run", "run 1", "dry-run", "dry-run 1 2", "r\n", "ru\n", "dry\n", "dry-ru\n",
+        "run 1a\n", "run -1\n", "run 1 2a\n", "run 00000001\n", "run 4294967296\n", "RUN\n", " run\n",
+        "run\r\n", "run\n\n", "run 1\n2\n", "dry-run 1 2\n", "dry-run 1 2 3\n", "dry-runs\n", "runrun\n",
+        "run 99999999999999999999\n", "run 1 99999999999999999999\n", "run 524288 524288\n",
+    };
+    for (const char* text : fixed) CaptureParse(w, text, false);
+    // A null pointer with a length: refused (a missing newline), and the empty request with a null is dry-run.
+    CaptureParse(w, "run\n", true);
+    CaptureParse(w, "", true);
+    for (int i = 0; i < RandomParseCases; ++i) {
+        const char* base = fixed[rng.NextBelow(sizeof fixed / sizeof fixed[0])];
+        CaptureParse(w, MutateRequest(base, rng), false);
+    }
+}
+
+// AtaTrimPayloadLimit over an identify buffer that is zero but for words 169 and 105 and, sometimes, the
+// bytes around them. Sizes straddle the 512 bytes the function needs.
+void CapturePayloadLimit(GoldenWriter& w, SplitMix64& rng, uint16_t support, uint16_t limit, uint32_t size, bool absent,
+                         bool noise) {
+    std::vector<uint8_t> identify(size, 0);
+    if (noise) for (auto& b : identify) { const uint32_t draw = rng.NextU32(); b = uint8_t(draw); }
+    if (size >= IdentifyBytes) {
+        identify[SupportWord * 2] = uint8_t(support);
+        identify[SupportWord * 2 + 1] = uint8_t(support >> 8);
+        identify[LimitWord * 2] = uint8_t(limit);
+        identify[LimitWord * 2 + 1] = uint8_t(limit >> 8);
+    }
+    const uint16_t result = AtaTrimPayloadLimit(absent ? nullptr : (identify.empty() ? reinterpret_cast<const uint8_t*>("") : identify.data()), size);
+    Record r;
+    r.U8(KindPayloadLimit).Bool(absent).U32(size).U32(support).U32(limit).Bool(noise);
+    if (noise) for (uint8_t b : identify) r.U8(b);  // otherwise: zero but for the two words above
+    r.U32(result);
+    w.Add(r);
+}
+
+void CapturePayloadLimits(GoldenWriter& w, SplitMix64& rng) {
+    const uint16_t supports[] = {0, 1, 0x0001, 0x0003, 0x8001, 0x4000, 0xfffe, 0xffff, 0x0100, 0x0101};
+    const uint16_t limits[] = {0, 1, 2, 8, 0x00ff, 0x7fff, 0x8000, 0xfffe, 0xffff};
+    const uint32_t sizes[] = {0, 1, 511, 512, 513, 1024};
+    for (uint16_t support : supports)
+        for (uint16_t limit : limits)
+            for (uint32_t size : sizes) CapturePayloadLimit(w, rng, support, limit, size, false, false);
+    for (uint32_t size : sizes) CapturePayloadLimit(w, rng, 1, 8, size, true, false);
+    for (int i = 0; i < RandomPayloadLimitCases; ++i) {
+        const uint16_t support = uint16_t(rng.NextBelow(2) ? rng.NextU32() : supports[rng.NextBelow(10)]);
+        const uint16_t limit = uint16_t(rng.NextBelow(2) ? rng.NextU32() : limits[rng.NextBelow(9)]);
+        CapturePayloadLimit(w, rng, support, limit, sizes[3 + rng.NextBelow(3)], false, true);
+    }
+}
+
+// AhciPlanTrim: the plan, field by field. The function resets `out`, so a refused call leaves it zero.
+void CapturePlanTrim(GoldenWriter& w, uint16_t payloadBlocks, uint16_t identifyLimit, uint64_t dma, bool dma64) {
+    AhciReadPlan plan{};
+    plan.commandFlags = 0xffff;  // sentinels: a refused call must leave the plan reset, not these
+    plan.dmaLow = 0xdeadbeef;
+    plan.fis[0] = 0xee;
+    const bool ok = AhciPlanTrim(plan, payloadBlocks, identifyLimit, dma, dma64);
+    Record r;
+    r.U8(KindPlanTrim).U32(payloadBlocks).U32(identifyLimit).U64(dma).Bool(dma64);
+    r.Bool(ok);
+    for (uint8_t b : plan.fis) r.U8(b);
+    r.U32(plan.commandFlags).U32(plan.prdtEntries).U32(plan.dmaLow).U32(plan.dmaHigh).U32(plan.byteCountMinusOne);
+    w.Add(r);
+}
+
+void CapturePlanTrimCorpus(GoldenWriter& w, SplitMix64& rng) {
+    const uint16_t blocks[] = {0, 1, 2, 8, 127, 128, 129, 0xff, 0x100, 0x101, 0xffff};
+    const uint16_t limits[] = {0, 1, 2, 8, 128, 0x100, 0xffff};
+    const uint64_t dmas[] = {0, 1, 2, 0x1000, 0xfffff000ull, 0xfffffffeull, 0x100000000ull, 0x100001000ull,
+                             ~uint64_t(0), ~uint64_t(0) - 1, ~uint64_t(0) - 0xfff};
+    for (uint16_t b : blocks)
+        for (uint16_t limit : limits)
+            for (uint64_t dma : dmas)
+                for (bool dma64 : {false, true}) CapturePlanTrim(w, b, limit, dma, dma64);
+    for (int i = 0; i < RandomPlanCases; ++i) {
+        const uint16_t b = uint16_t(rng.NextBelow(3) ? 1 + rng.NextBelow(130) : rng.NextU32());
+        const uint16_t limit = uint16_t(rng.NextBelow(3) ? 1 + rng.NextBelow(130) : rng.NextU32());
+        uint64_t dma = rng.Next();
+        switch (rng.NextBelow(3)) { case 0: dma &= 0xffffffffull; break; case 1: dma &= ~uint64_t(1); break; default: break; }
+        CapturePlanTrim(w, b, limit, dma, rng.NextBelow(2) != 0);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -307,6 +437,10 @@ int main(int argc, char** argv) {
     for (int i = 0; i < RandomPayloadCases; ++i) CapturePayloads(w, rng);
     SplitMix64 wideRng(WideCorpusSeed);  // separate stream: the records above stay byte for byte as captured
     for (int i = 0; i < WidePayloadCases; ++i) CaptureWidePayloads(w, wideRng, i);
+    SplitMix64 requestRng(RequestCorpusSeed);  // a third stream, so the records above stay as captured
+    CaptureParseCorpus(w, requestRng);
+    CapturePayloadLimits(w, requestRng);
+    CapturePlanTrimCorpus(w, requestRng);
     w.WriteTo(argv[2]);
     return 0;
 }
