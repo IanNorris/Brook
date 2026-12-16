@@ -449,6 +449,29 @@ class InstructionAndFrameRulesTest(unittest.TestCase):
         # sub rsp, 8; jmp rax; sub rsp, 16; ud2  (only the jump table reaches the second block)
         self.assertEqual(self.frame(bytes.fromhex("4883ec08ffe04883ec100f0b"), False), 24)
 
+    def test_jump_table_does_not_reenter_a_shrink_wrapped_prologue(self) -> None:
+        # #115: AmlReader::integer from rust/kernel at 06b617033, kernel-dev (opt-level 1). The
+        # early path ends in "jmp 0x22", which makes the prologue (push rbp; mov rbp, rsp;
+        # push r14; push rbx) a block leader; the jump table "jmp [rdx*8]" was assumed to reach
+        # it at depth 24, pushed again, and grew until the state cap. Decoded edges enter the
+        # prologue only at depth 0, so the table edge there is dropped; the frame is the 24 bytes.
+        code = bytes.fromhex(
+        "488b47084885c07419488b17488d70ff0fb60a48ffc248891748897708ff4710eb00554889e54156534885c00f842202"
+        "00000fb6d131c080fa0e7711ff24d500000000b801000000e90902000081faff0000000f85fd010000b80100000048c7"
+        "c2ffffffffe9ec01000041b201eb034531d24531c9eb0641b1014531d24531c0eb0941b0014531d24531c9488b37488b"
+        "5f088b4f104885db74184c8d5bff0fb61648ffc64889374c895f08ffc1894f10eb054531db31d231c04885db0f95c341"
+        "0f94c64508f24180fa01750788d8e9830100004d85db74234d8d53ff0fb60648ffc64889374c895708ffc1894f10c1e0"
+        "084d85db7513e9590100004531d231c04d85db0f844b0100004809c2b8010000004584c90f853c0100004d85d2742549"
+        "8d5aff440fb61e48ffc648893748895f08ffc1894f1041c1e3104d85d27513e91001000031db4531db4d85d20f840201"
+        "00004885db741d4c8d4bff440fb61648ffc64889374c894f08ffc1894f1041c1e218eb064531c94531d24885db0f84d1"
+        "0000004d09d34c09da4584c00f85c40000004d85c9741d4d8d51ff440fb60648ffc64889374c895708ffc1894f1049c1"
+        "e020eb064531d24531c04d85c90f84910000004d85d2741d4d8d5aff440fb60e48ffc64889374c895f08ffc1894f1049"
+        "c1e128eb064531db4531c94d85d274644d85db741d498d5bff440fb61648ffc648893748895f08ffc1894f1049c1e230"
+        "eb0531db4531d24d85db74384885db741d4c8d73ff440fb61e48ffc64889374c897708ffc1894f1049c1e338eb034531"
+        "db4885db740e4d09c84d09da4d09c24c09d2eb0231c05b415e5dc3")
+        self.assertEqual(len(code), 603)
+        self.assertEqual(self.frame(code, False), 24)
+
     def test_small_decimal_branch_target_is_followed(self) -> None:
         # dec edi; jo 7; mov eax, edi; ret; 7: push rbp; mov rbp, rsp; sub rsp, 32; ud2
         # (capstone prints the target as "7", not "0x7")

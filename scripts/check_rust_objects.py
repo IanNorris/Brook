@@ -286,7 +286,11 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
     middle of an instruction or a stack that grows in a loop returns None:
     the audit fails closed. An indirect jump (jump table) is assumed to reach
     every block nothing falls into, carrying its stack state there; paths that
-    then pop below the return address are infeasible and dropped.
+    then pop below the return address are infeasible and dropped. Jump-table
+    edges are followed only after every decoded edge, and not into an
+    instruction that decoded edges enter at other depths only: compiled code
+    enters a block at one stack depth, so such an edge (#115: back into a
+    shrink-wrapped prologue that a direct jmp precedes) is not a real target.
     """
     instructions = {}
     order = []
@@ -307,9 +311,22 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
     deepest = 0
     seen: dict[int, set[StackState]] = {}
     reached: set[int] = set()
+    # Stack depths each instruction was entered with along decoded edges (fallthrough and
+    # direct jumps). Compiled code enters a block at one depth, so a jump-table edge that
+    # would enter a block at a depth its decoded edges never use is not a real target (#115).
+    decoded_depths: dict[int, set[int]] = {}
     probe_loops = verified_probe_loops(order, instructions)
     work = [(address, StackState(0, None, None, None, None))]
-    while work:
+    # Jump-table edges wait until every decoded edge has been followed.
+    table_edges: list[tuple[int, StackState]] = []
+    while work or table_edges:
+        if not work:
+            for leader, table_state in table_edges:
+                known = decoded_depths.get(leader)
+                if known is None or table_state.depth in known:
+                    work.append((leader, table_state))
+            table_edges = []
+            continue
         current, state = work.pop()
         if current not in instructions:
             return None  # jump into the middle of an instruction
@@ -320,6 +337,7 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
         if len(states) > MaximumStatesPerInstruction:
             return None
         reached.add(current)
+        decoded_depths.setdefault(current, set()).add(state.depth)
         instruction = instructions[current]
         next_state = stack_effect(instruction, state, is_probestack_call, probe_loops)
         if next_state is None:
@@ -329,9 +347,11 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
             # the jump-table over-approximation creates such paths, so drop them.
             continue
         deepest = max(deepest, state.depth, next_state.depth)
-        for successor, successor_state in successors(instruction, next_state, following[current], address, end,
-                                                     block_leaders):
-            work.append((successor, successor_state))
+        edges = successors(instruction, next_state, following[current], address, end, block_leaders)
+        if is_indirect_jump(instruction):
+            table_edges.extend(edges)
+        else:
+            work.extend(edges)
 
     for current in order:
         if current not in reached and writes_stack_pointer(instructions[current]):
@@ -437,6 +457,11 @@ def stack_effect(instruction, state: StackState, is_probestack_call,
     if mnemonic == "leave" and state.frame_base is not None:
         return replace(state, depth=state.frame_base - RegisterBytes)
     return None
+
+
+def is_indirect_jump(instruction) -> bool:
+    """A jmp whose target is not an immediate: a jump table (or a computed tail call)."""
+    return instruction.mnemonic == "jmp" and not CallTargetPattern.match(instruction.op_str)
 
 
 def successors(instruction, state: StackState, fallthrough: int | None, start: int, end: int,
