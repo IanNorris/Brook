@@ -81,6 +81,7 @@ add_golden_test(NAME golden_ext2_options MODULE ext2_options)
 add_golden_test(NAME golden_strict_gpt_inventory MODULE strict_gpt_inventory)
 add_golden_test(NAME golden_tpm_wire MODULE tpm_wire)
 add_golden_test(NAME golden_ata_flush_ext MODULE ata_flush_ext)
+add_golden_test(NAME golden_inject_parse MODULE inject_parse)
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     set(GLASS_STRESS_SOURCES "${BROOK_ROOT}/tools/brook-glass-stress-pkg")
