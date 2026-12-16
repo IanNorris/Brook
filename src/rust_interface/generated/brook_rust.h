@@ -45,16 +45,6 @@
 #define BrookRustPanicMessageBytes 512
 
 /*
- Bytes of a register host-to-device FIS.
- */
-#define BrookRustFisBytes 20
-
-/*
- Consecutive misses after which interrupt mode is abandoned.
- */
-#define BrookRustMissLimit 8
-
-/*
  Bytes of the header every command and response starts with: tag (2), size (4), code (4).
  */
 #define BrookRustHeaderBytes 10
@@ -83,6 +73,16 @@
  An ACPI TPM2 table up to and including its start method.
  */
 #define BrookRustTpm2PrefixBytes 52
+
+/*
+ Bytes of a register host-to-device FIS.
+ */
+#define BrookRustFisBytes 20
+
+/*
+ Consecutive misses after which interrupt mode is abandoned.
+ */
+#define BrookRustMissLimit 8
 
 /*
  Classification of the protective MBR; the numbers match the C++ `StrictMbrResult`.
