@@ -54,7 +54,9 @@ static IrqSpinLock g_userPtLock;
 // tables use a separate directory so the two page-table lock domains cannot
 // race. Kernel tables persist, while a user L1's sidecar retires with its frame.
 static PteOwnerSidecars::MixedIndex g_userMixedIndex;
-static PteOwnerSidecars g_userOwnerSidecars(g_userMixedIndex);
+// Why: radix is the default since T27 measured 46 vs 3.6 updates/s at Withers once sidecars accumulate.
+// `pte hash legacy` (authenticated) still selects the old hash at runtime.
+static PteOwnerSidecars g_userOwnerSidecars(g_userMixedIndex,true);
 static PteOwnerSidecars g_kernelOwnerSidecars;
 static_assert(PteOwnerSidecars::Escape==PTE_OWNER_ESCAPE);
 #include "pte_owner_timing.inc"

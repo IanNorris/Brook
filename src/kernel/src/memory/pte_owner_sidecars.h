@@ -83,7 +83,9 @@ private:
     }
 public:
     constexpr PteOwnerSidecars()=default;
-    constexpr explicit PteOwnerSidecars(MixedIndex& index):mixedIndex_(&index){}
+    // initiallyMixed only picks the boot-time lookup; SetMixed() still switches both ways.
+    constexpr explicit PteOwnerSidecars(MixedIndex& index,bool initiallyMixed=false)
+        :mixedIndex_(&index),mixed_(initiallyMixed){}
     PteOwnerSidecars(const PteOwnerSidecars&)=delete;
     PteOwnerSidecars& operator=(const PteOwnerSidecars&)=delete;
     Occupancy UserOccupancy() const {return mixedIndex_?mixedIndex_->counts:Occupancy{};}
