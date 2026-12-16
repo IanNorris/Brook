@@ -11,6 +11,7 @@
 // shows up as a difference. The never-trim-allocated-blocks invariant is
 // covered by the bitmap mutations: a flipped allocated bit must turn a result
 // into Invalid, never into an emitted range over that block.
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -25,11 +26,21 @@ constexpr uint64_t CorpusSeed = 0x65787432'7472696dULL;  // "ext2trim"
 constexpr uint32_t BlockBytes = 4096;
 constexpr uint32_t GroupBlocks = 32768;
 constexpr uint32_t InodesPerGroup = 32;
-constexpr uint8_t KindScan = 0, KindValidate = 1, KindPayloads = 2;
+constexpr uint8_t KindScan = 0, KindValidate = 1, KindPayloads = 2, KindPayloadsWide = 3;
 constexpr int RandomScanCasesPerConfig = 3000;
 constexpr int RandomValidateCases = 3000;
 constexpr int RandomPayloadCases = 3000;
 constexpr uint32_t MaxRecordedRanges = 8;
+// Payloads that fill more than one device payload (task #88). The earlier payload corpus never needs a
+// second submit: it plans at most a dozen ranges of at most three entries each, and a payload holds 64
+// entries per 512-byte block.
+constexpr int WidePayloadCases = 1000;
+constexpr uint64_t WideCorpusSeed = 0x7769646574726d31ULL;  // "widetrm1"
+constexpr uint64_t WidePartitionLba = 2048;
+constexpr uint64_t WidePartitionSectors = 1ull << 33;
+// Entries a single large range may need, so a few ranges fill several payloads and records stay small.
+constexpr uint32_t WideLargestRangeEntries = 40;
+constexpr uint32_t WideEntriesPerBlock = TrimPayloadBlockBytes / TrimEntryBytes;
 
 struct Image {
     uint32_t blocks = 0;
@@ -213,6 +224,58 @@ void CapturePayloads(GoldenWriter& w, SplitMix64& rng) {
     r.Bool(ok).U32(submits).U64(submitHash);
     w.Add(r);
 }
+// A plan whose entries span several payloads: the number of ranges and their sizes are chosen so that the
+// entry count lands below, on and above multiples of the payload capacity, with and without a submit that
+// fails. The record carries every input (the partition included), so it can be replayed.
+void CaptureWidePayloads(GoldenWriter& w, SplitMix64& rng, int index) {
+    const TrimRange partition{WidePartitionLba, WidePartitionSectors};
+    const uint32_t scratchChoices[] = {512, 1024, 1536, 4096};
+    const uint32_t scratchBytes = scratchChoices[rng.NextBelow(4)];
+    const uint16_t identifyLimit = uint16_t(1 + rng.NextBelow(3));
+    const uint32_t payloadBlocks = std::min<uint32_t>(scratchBytes / TrimPayloadBlockBytes, identifyLimit);
+    const uint32_t capacity = payloadBlocks * WideEntriesPerBlock;
+    // Aim at a total entry count around k * capacity + {-1, 0, 1, anything}.
+    const uint32_t payloads = 1 + uint32_t(rng.NextBelow(3));
+    const int64_t nudge = int64_t(rng.NextBelow(4)) - 1;
+    const int64_t wanted = int64_t(payloads) * capacity + (nudge == 2 ? int64_t(rng.NextBelow(capacity)) : nudge);
+    std::vector<TrimRange> ranges;
+    uint64_t cursor = WidePartitionLba + rng.NextBelow(64);
+    int64_t entries = 0;
+    while (entries < wanted && ranges.size() < 600) {
+        cursor += 1 + rng.NextBelow(16);
+        // One entry covers at most TrimEntryMaxSectors; larger ranges take several.
+        const uint64_t sectors = rng.NextBelow(4) == 0 ? 1 + rng.NextBelow(TrimEntryMaxSectors)
+                                                  : 1 + rng.NextBelow(WideLargestRangeEntries * uint64_t(TrimEntryMaxSectors));
+        ranges.push_back({cursor, sectors});
+        cursor += sectors;
+        entries += int64_t((sectors + TrimEntryMaxSectors - 1) / TrimEntryMaxSectors);
+    }
+    // Sometimes a range the device cannot take, so the failure comes after earlier payloads went out.
+    if (index % 7 == 0 && !ranges.empty()) ranges.back().sectors = 0;
+    const uint32_t reservedCount = uint32_t(rng.NextBelow(3));
+    TrimRange reserved[3]{};
+    for (uint32_t i = 0; i < reservedCount; ++i) reserved[i] = {1 + rng.NextBelow(WidePartitionLba - 1), 1 + rng.NextBelow(256)};
+    const uint32_t failSubmitAt = rng.NextBelow(3) == 0 ? uint32_t(1 + rng.NextBelow(5)) : 0;
+    std::vector<uint8_t> scratch(4096, 0xAA);
+    uint32_t submits = 0;
+    uint64_t submitHash = 0xcbf29ce484222325ULL;
+    const bool ok = TrimVisitPayloads(ranges.empty() ? nullptr : ranges.data(), uint32_t(ranges.size()), partition,
+                                      reserved, reservedCount, scratch.data(), scratchBytes, identifyLimit,
+                                      [&](uint16_t blocks) {
+        ++submits;
+        submitHash = Fnv(submitHash, blocks);
+        for (uint32_t i = 0; i < uint32_t(blocks) * TrimPayloadBlockBytes && i < scratch.size(); ++i)
+            submitHash = Fnv(submitHash, scratch[i]);
+        return !(failSubmitAt && submits == failSubmitAt);
+    });
+    Record r;
+    r.U8(KindPayloadsWide).U64(partition.lba).U64(partition.sectors).U32(uint32_t(ranges.size())).U32(reservedCount);
+    r.U32(scratchBytes).U32(identifyLimit).U32(failSubmitAt);
+    for (const auto& range : ranges) r.U64(range.lba).U64(range.sectors);
+    for (uint32_t i = 0; i < reservedCount; ++i) r.U64(reserved[i].lba).U64(reserved[i].sectors);
+    r.Bool(ok).U32(submits).U64(submitHash);
+    w.Add(r);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -242,6 +305,8 @@ int main(int argc, char** argv) {
     }
     for (int i = 0; i < RandomValidateCases; ++i) CaptureValidate(w, rng);
     for (int i = 0; i < RandomPayloadCases; ++i) CapturePayloads(w, rng);
+    SplitMix64 wideRng(WideCorpusSeed);  // separate stream: the records above stay byte for byte as captured
+    for (int i = 0; i < WidePayloadCases; ++i) CaptureWidePayloads(w, wideRng, i);
     w.WriteTo(argv[2]);
     return 0;
 }
