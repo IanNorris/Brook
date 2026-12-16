@@ -71,17 +71,23 @@ directory.
 registered, for example one lost to a build option, a glob or an `if()`
 block. `scripts/check_test_names.py` configures `src/tests/host` from fresh
 archives of the base and the candidate, and compares their `ctest -N`
-lists. A name missing from the candidate fails the gate unless a commit in
+lists. Both lists use the gate's own selection (`HOST_TEST_SELECTION`,
+`-LE stress`), so a test relabelled `stress` counts as gone. A name missing from the candidate fails the gate unless a commit in
 base..candidate carries a `Removes-Test: <name>` trailer naming it. Several
 names may share one trailer, separated by commas. A deliberate deletion, such
 as a golden capture removed at its cutover (#33), declares itself this way;
 deleting the `add_test` line alone is not enough.
 
-The lists are cached per tree next to the step cache.
+The name lists are cached per tree and selection, next to the step cache.
+The trailers live in commit messages, not in the tree, so they are read
+fresh on every run, and the step is cached per base..candidate range.
 
 **The merge queue.** `scripts/rust_merge_queue.sh <branch> <task>` is the only
-way a task branch merges. Under `/tmp/brook-rust-merge.lock`, held from the
-first git operation to the end, it:
+way a task branch merges. Run it from the integration worktree
+(`build/rust-integ/scripts/rust_merge_queue.sh`), so the merge rules are the
+merged ones and not the copy on the branch being merged. Under
+`/tmp/brook-rust-merge.lock`, held from the first git operation to the end,
+it:
 
 1. refuses while merging is halted, on dirty trees, and on any commit not
    authored and committed as `Brook Agent <noreply@brook.invalid>`. The

@@ -220,6 +220,7 @@ gate_check_merge_and_mark() {
         fi
         "${MC_BIN}" event --who "rust-merge-queue" "ALERT: ${message}; merges halted" 9>&- \
             || echo "(mc alert could not be posted; the blocker and ${HALT_FILE} are the record)" >&2
+        gate_report_flaky_tests "${integ_head}" "${task}"  # the merge stands, so its flakes still need a record
         exit 3
     fi
     rm -f "${PENDING_FILE}"

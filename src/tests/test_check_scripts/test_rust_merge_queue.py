@@ -240,11 +240,15 @@ class MergeQueueControls(unittest.TestCase):
     def test_mark_merged_failure_alerts_and_halts_the_next_request(self) -> None:
         branch, task, _ = self.task_branch("halting", {"rust/H.rs": "pub fn h() {}\n"})
         wrapper = self.write_executable("portdb_failing_mark.py", FailingMarkMerged)
-        result = self.queue(branch, task, PORTDB_TOOL=str(wrapper), REAL_PORTDB_TOOL=str(PortDbTool))
+        result = self.queue(branch, task, PORTDB_TOOL=str(wrapper), REAL_PORTDB_TOOL=str(PortDbTool),
+                            STUB_FLAKY="test_socket_lifetime")
         self.assertEqual(result.returncode, HaltedExit, result.stdout + result.stderr)
         self.assertTrue(Path(self.environment["GATE_HALT_FILE"]).exists())
         self.assertIn("ALERT: mark-merged failed", self.mc_calls.read_text())
-        self.assertEqual(len(self.sql("SELECT id FROM blockers")), 1)
+        # The mark-merged alert, and the flaky test of the merge that stands.
+        blockers = [description for (description,) in self.sql("SELECT description FROM blockers")]
+        self.assertEqual(len(blockers), 2, blockers)
+        self.assertEqual(sum("test_socket_lifetime" in description for description in blockers), 1)
         later = self.task_branch("later", {"rust/L.rs": "pub fn l() {}\n"})
         self.assert_refused(self.queue(later[0], later[1]), "GATE HALTED")
 

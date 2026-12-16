@@ -49,6 +49,9 @@ MIN_AVAILABLE_GB="${GATE_MIN_AVAILABLE_GB:-8}"
 MEMORY_WAIT_SECONDS="${GATE_MEMORY_WAIT_SECONDS:-3600}"
 MEMORY_POLL_SECONDS=30
 CTEST_TIMEOUT_SECONDS=600
+# The host tests the gate runs. The disappeared-test check compares exactly this
+# selection, so a test relabelled `stress` counts as gone.
+HOST_TEST_SELECTION=(-LE stress)
 STATE_DIR="${GATE_STATE_DIR:-${BUILD_ROOT}/rust-gate}"
 LOG_DIR="${GATE_LOG_DIR:-/data/Programming/Brook/notes/rust-port/gate-logs}"
 PORTDB_TOOL="${PORTDB_TOOL:-/data/Programming/Brook/notes/rust-port/portdb.py}"
@@ -201,7 +204,8 @@ step_loader_hash() {
 
 # --- Host-test names: the rerun rule cannot see a test that stopped being registered ---
 step_test_names() {
-    python3 scripts/check_test_names.py --root "${ROOT}" --base "${BASE}" --sha "${SHA}" --names-dir "${STATE_DIR}"
+    python3 scripts/check_test_names.py --root "${ROOT}" --base "${BASE}" --sha "${SHA}" --names-dir "${STATE_DIR}" \
+        --selection "${HOST_TEST_SELECTION[*]}"
 }
 
 # --- Builds; each leaves a stamp naming the tree it built ---
@@ -236,7 +240,7 @@ step_host_tests() {
     flock "${BUILD_LOCK}" bash -c "cmake -S src/tests/host -B ${HOST_TESTS_DIR} -G Ninja -DCMAKE_CXX_COMPILER=\"\${HOST_CXX:-c++}\" -DCMAKE_C_COMPILER=\"\${HOST_CC:-cc}\" -DCMAKE_BUILD_TYPE=Release -DBROOK_ROOT=\"\$PWD\" >/dev/null && ninja -C ${HOST_TESTS_DIR} -j${JOBS}" \
         || { echo "host test build failed"; return 1; }
     GATE_JOBS="${JOBS}" GATE_CTEST_TIMEOUT_SECONDS="${CTEST_TIMEOUT_SECONDS}" GATE_BUILD_LOCK="${BUILD_LOCK}" \
-        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" -LE stress
+        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" "${HOST_TEST_SELECTION[@]}"
 }
 
 # --- QEMU smokes: one guest at a time, 8 GB ---
@@ -283,7 +287,8 @@ if [ "${MAINLINE_MERGE}" -eq 0 ]; then
 else
     echo "  loader-closure, loader-hash: not applied to a mainline merge"
 fi
-run_step test-names "test-names@${BASE}" step_test_names || finish
+# Keyed by the commit range too: the Removes-Test trailers are in the commit messages, not the tree.
+run_step test-names "test-names@${BASE}..${SHA}" step_test_names || finish
 run_step release-build release-build step_release_build || finish
 run_step debug-link debug-link step_debug_link || finish
 run_step panic-hook-build panic-hook-build step_panic_hook_build || finish

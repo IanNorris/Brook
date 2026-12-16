@@ -62,7 +62,7 @@ class CheckTestNamesControls(unittest.TestCase):
 
     def check(self, sha: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-B", str(Script), "--root", str(self.repository), "--base", self.base,
-                               "--sha", sha, "--names-dir", str(self.names)], capture_output=True, text=True)
+                               "--sha", sha, "--names-dir", str(self.names), "--selection", "-LE stress"], capture_output=True, text=True)
 
     def test_undeclared_silent_loss_fails(self) -> None:
         # The registration is still in the file but no longer reached, the way a build option loses a test.
@@ -103,7 +103,26 @@ class CheckTestNamesControls(unittest.TestCase):
         self.assertEqual(result.returncode, Passed, result.stdout)
         self.assertIn("1 added", result.stdout)
         tree = self.git("rev-parse", f"{sha}^{{tree}}")
-        self.assertIn("new_one", (self.names / f"{tree}.test-names.txt").read_text().split())
+        cached = list(self.names.glob(f"{tree}.*.test-names.txt"))  # <tree>.<selection digest>
+        self.assertEqual(len(cached), 1, cached)
+        self.assertIn("new_one", cached[0].read_text().split())
+
+    def test_test_relabelled_stress_fails(self) -> None:
+        # Still registered, but it leaves the gate's -LE stress run: as good as gone.
+        relabelled = BaseHostCMake + "set_tests_properties(dropped PROPERTIES LABELS stress)\n"
+        result = self.check(self.commit(relabelled, "move to stress"))
+        self.assertEqual(result.returncode, Failed, result.stdout)
+        self.assertIn("MISSING: dropped", result.stdout)
+
+    def test_trailer_is_read_fresh_for_an_identical_tree(self) -> None:
+        # Two commits with the same tree, one declaring the removal: the name-list cache must not reuse the verdict.
+        edited = BaseHostCMake.replace(registration("dropped"), "")
+        undeclared = self.commit(edited, "drop")
+        self.assertEqual(self.check(undeclared).returncode, Failed)
+        self.git("commit", "-q", "--amend", "-m", "drop\n\nRemoves-Test: dropped")
+        declared = self.git("rev-parse", "HEAD")
+        result = self.check(declared)
+        self.assertEqual(result.returncode, Passed, result.stdout)
 
     def test_configure_failure_fails(self) -> None:
         result = self.check(self.commit(Header + "add_test(\n", "broken cmake"))
