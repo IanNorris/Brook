@@ -126,7 +126,7 @@ scratch (#83), and never counts as a change.
 On 15 and 16 Dec, every bug review caught was in concurrency, memory,
 gate tooling or new conventions. Routine ports are covered mechanically by
 goldens, parity and the gate. A per-task receipt is therefore needed only
-when either:
+when one of these holds:
 
 - the task's tier is hard, design or coordinator, or is unknown or missing
   (the queue fails closed);
@@ -136,7 +136,20 @@ when either:
   - the central unsafe runtime, `rust/kernel/src/runtime/`;
   - the gate, check, build and smoke tooling, and the Rust build glue;
   - the conventions: `rust/README.md`, and the Rust, unsafe-policy and
-    strong-types pages in `docs/brook/`.
+    strong-types pages in `docs/brook/`;
+  - the shared parity and golden harness: `src/tests/rust_parity/common/`,
+    `src/tests/goldens/common/`, and shared headers and scripts in
+    `src/tests/goldens/capture/`.
+- the change touches a parity test that declares deviations from the C++
+  at the base or at the candidate, whatever the tier (#118). A deviation
+  is a decision to differ from the C++ that golden replay then accepts.
+  `scripts/check_parity_deviations.py` finds these tests: any source in
+  the test's directory that names `DeclaredDeviations`, or calls `Main` or
+  `Replay` with a fourth argument. Comments and strings do not count, and
+  a call it cannot parse counts as a declaration. Every changed file in
+  such a directory then needs a receipt, so adding, editing or dropping a
+  deviation is reviewed. The queue runs the detector from its own scripts
+  directory, and a tree it cannot scan refuses the merge.
 
 The changed files are listed with `--no-renames`, so a file moved out of a
 listed directory still matches by its old path. The queue reads the list
@@ -169,6 +182,7 @@ coordinator's merge of the C++ mainline. It works like the queue, but:
 | Merge queue / mainline sync | `scripts/rust_merge_queue.sh`, `scripts/rust_mainline_sync.sh` |
 | Host-test run with one rerun (FLAKY / REGRESSION) | `scripts/rust_gate_ctest.sh` |
 | Review path list (needs a per-task receipt) | `scripts/rust_review_paths.list` |
+| Parity tests that declare deviations (need a per-task receipt) | `scripts/check_parity_deviations.py` |
 | Disappeared-test check | `scripts/check_test_names.py` (controls: `src/tests/test_check_scripts/test_check_test_names.py`, ctest `check_test_names_controls`) |
 | Shared steps (lock, halt, identity, gate-check, ff, mark-merged) | `scripts/rust_gate_lib.sh` |
 | Controls (stubbed gate, scratch repo and DB) | `src/tests/test_check_scripts/test_rust_merge_queue.py` (ctest `rust_merge_queue_controls`) |

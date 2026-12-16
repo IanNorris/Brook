@@ -26,6 +26,9 @@ import unittest
 from pathlib import Path
 
 RepositoryRoot = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(RepositoryRoot / "scripts"))
+sys.dont_write_bytecode = True
+import check_parity_deviations  # noqa: E402  (the detector the queue runs, task #118)
 QueueScript = RepositoryRoot / "scripts" / "rust_merge_queue.sh"
 MainlineScript = RepositoryRoot / "scripts" / "rust_mainline_sync.sh"
 PortDbTool = Path(os.environ.get("PORTDB_TOOL", "/data/Programming/Brook/notes/rust-port/portdb.py"))
@@ -388,11 +391,58 @@ class MergeQueueControls(unittest.TestCase):
                      "rust/Cargo.lock", "shell.nix", "nix/rust-toolchain.nix", "scripts/check-module-symbols.sh",
                      "docs/brook/RustGoldens.md", "docs/brook/rust-gate.md", "docs/brook/rust-port.md",
                      "docs/brook/rust-objects-audit.md", "docs/brook/unsafe-policy.md", "docs/brook/strong-types.md",
-                     "src/tests/test_check_scripts/test_rust_merge_queue.py", "scripts/rust_review_paths.list"]
+                     "src/tests/test_check_scripts/test_rust_merge_queue.py", "scripts/rust_review_paths.list",
+                     "src/tests/rust_parity/common/Parity.h", "src/tests/goldens/common/GoldenWriter.h",
+                     "src/tests/goldens/capture/CaptureHelpers.h", "scripts/check_parity_deviations.py"]
         routine = ["rust/kernel/src/file_systems/Ext2Time.rs", "src/kernel/src/fs/ext2_time.cpp",
-                   "src/tests/test_ext2_time/main.cpp", "src/kernel/src/clock_overlay.cpp", "docs/brook/code-map.md"]
+                   "src/tests/test_ext2_time/main.cpp", "src/kernel/src/clock_overlay.cpp", "docs/brook/code-map.md",
+                   "src/tests/rust_parity/tpm_wire/main.cpp", "src/tests/goldens/capture/tpm_wire.cpp",
+                   "src/tests/goldens/rust/tpm_wire.bin"]
         self.assertEqual([path for path in sensitive if not listed(path)], [])
         self.assertEqual([path for path in routine if listed(path)], [])
+
+    # --- declared parity deviations (#118) ---------------------------------------------
+
+    ParityTest = "src/tests/rust_parity/sample_port"
+    PlainMain = 'int main(int argc, char** argv) {\n    return brook::parity::Main(argc, argv, {"sample", Compare, Replay});\n}\n'
+    DeviatingMain = ('int main(int argc, char** argv) {\n    return brook::parity::Main(argc, argv, {"sample", Compare, Replay},'
+                     ' GoldenWithDeclaredDeviations);\n}\n')
+
+    def test_rote_task_adding_a_declared_deviation_needs_a_receipt(self) -> None:
+        self.commit(self.integration, {f"{self.ParityTest}/main.cpp": self.PlainMain}, "parity test without deviations")
+        branch, task, worktree = self.task_branch("deviate", {f"{self.ParityTest}/main.cpp": self.DeviatingMain},
+                                                  approve=False, tier="rote")
+        result = self.queue(branch, task)
+        self.assert_refused(result, "needed: declared parity deviations: 1 path(s) in a test that declares them, "
+                                    f"e.g. {self.ParityTest}/main.cpp")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
+        merged = self.queue(branch, task)
+        self.assertEqual(merged.returncode, MergedExit, merged.stdout + merged.stderr)
+        self.assertEqual(self.ledger_lines(), [])
+
+    def test_rote_task_editing_a_declaring_test_needs_a_receipt(self) -> None:
+        # The deviation itself may live in any file of the test: editing the corpus header of a test that
+        # declares deviations is refused too, and so is dropping the declaration.
+        self.commit(self.integration, {f"{self.ParityTest}/main.cpp": self.DeviatingMain,
+                                       f"{self.ParityTest}/Corpus.h": "int corpus;\n"}, "parity test with deviations")
+        branch, task, _ = self.task_branch("edit-deviating", {f"{self.ParityTest}/Corpus.h": "int corpus = 1;\n"},
+                                           approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task), f"e.g. {self.ParityTest}/Corpus.h")
+        branch, task, _ = self.task_branch("drop-deviation", {f"{self.ParityTest}/main.cpp": self.PlainMain},
+                                           approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task), "needed: declared parity deviations")
+
+    def test_rote_task_on_a_parity_test_without_deviations_merges(self) -> None:
+        # The data control: a deviation-free parity test stays routine, even beside a declaring test whose name
+        # is a prefix of its own, and a comment naming the hook is no declaration.
+        plain = f"{self.ParityTest}_two/main.cpp"
+        self.commit(self.integration, {plain: self.PlainMain, f"{self.ParityTest}/main.cpp": self.DeviatingMain},
+                    "parity tests with and without deviations")
+        edited = "// No DeclaredDeviations: Main(argc, argv, suite, hook) is not used here.\n" + self.PlainMain
+        branch, task, _ = self.task_branch("plain", {plain: edited}, approve=False, tier="rote")
+        result = self.queue(branch, task)
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        self.assertEqual(len(self.ledger_lines()), 1, self.ledger_lines())
 
     # --- several tasks on one branch ---------------------------------------------------
 
@@ -612,6 +662,37 @@ class MergeQueueControls(unittest.TestCase):
         again = self.mainline_sync("mainline")
         self.assertEqual(again.returncode, MergedExit, again.stdout + again.stderr)
         self.assertIn("nothing to do", again.stdout)
+
+
+class ParityDeviationDetector(unittest.TestCase):
+    """scripts/check_parity_deviations.py, the detector the queue runs (#118)."""
+
+    def test_the_real_tree_declares_deviations_only_in_inject_parse(self) -> None:
+        # Data control: a new declaring test changes this list, and that change is reviewed with this file.
+        self.assertEqual(check_parity_deviations.declaring_in_checkout(RepositoryRoot),
+                         {"src/tests/rust_parity/inject_parse"})
+
+    def test_a_fourth_harness_argument_or_the_hook_type_declares(self) -> None:
+        declares = check_parity_deviations.declares_deviations
+        self.assertTrue(declares('Main(argc, argv, {"s", Compare, Replay}, Hook);'))
+        self.assertTrue(declares("using namespace brook::parity;\nreturn Main(argc,\n argv, suite, [](const Bytes& b) { return f(b, 1); });"))
+        self.assertTrue(declares("return brook::parity::Replay(suite, path, digest, hook);"))
+        self.assertTrue(declares("const brook::parity::DeclaredDeviations hook = Golden;"))
+        self.assertTrue(declares("return Main(argc, argv, suite, "))  # unterminated: fails closed
+
+    def test_three_arguments_comments_and_strings_do_not_declare(self) -> None:
+        declares = check_parity_deviations.declares_deviations
+        self.assertFalse(declares('return brook::parity::Main(argc, argv, {"s,t", Compare, Replay});'))
+        self.assertFalse(declares("Record Replay(const Bytes& goldenRecord) { return Main(a, b, c); }"))
+        self.assertFalse(declares("// Main(argc, argv, suite, DeclaredDeviations)\n/* Replay(a, b, c, d) */"))
+        self.assertFalse(declares('Fail("Main(a, b, c, d) DeclaredDeviations");'))
+
+    def test_the_shared_harness_and_other_files_are_not_scanned(self) -> None:
+        directory = check_parity_deviations.test_directory
+        self.assertIsNone(directory("src/tests/rust_parity/common/Parity.h"))
+        self.assertIsNone(directory("src/tests/rust_parity/inject_parse/README.md"))
+        self.assertIsNone(directory("src/tests/goldens/capture/inject_parse.cpp"))
+        self.assertEqual(directory("src/tests/rust_parity/inject_parse/sub/Corpus.h"), "src/tests/rust_parity/inject_parse")
 
 
 if __name__ == "__main__":

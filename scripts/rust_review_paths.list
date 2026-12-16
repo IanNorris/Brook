@@ -32,6 +32,14 @@
 ^src/tests/test_check_scripts/
 ^src/tests/test_rust_objects_audit/
 ^rust/policy/
+# The shared parity and golden harness every port's evidence runs through: a
+# change to Compare, Replay, the digest check or the golden writer changes what
+# "matches the C++" means for every test (#118). Per-module capture programs
+# (capture/<module>.cpp) stay off the list. Parity tests that declare deviations
+# from the C++ are found by scripts/check_parity_deviations.py, not listed here.
+^src/tests/rust_parity/common/
+^src/tests/goldens/common/
+^src/tests/goldens/capture/[^/]*\.(h|hpp|py)$
 # Build and smoke tooling the gate runs, and the Rust build glue.
 ^scripts/(smoke-test\.sh|build\.sh|rust_golden\.py)$
 ^cmake/BrookRust

@@ -39,6 +39,9 @@ RECEIPT_TIERS="hard design coordinator"
 # Tiers that may merge on the gate alone. An unknown or missing tier needs a receipt.
 BULK_REVIEW_TIERS="rote split review"
 REVIEW_PATHS_FILE="${GATE_REVIEW_PATHS:-${SCRIPT_DIR}/rust_review_paths.list}"
+# Finds the parity tests that declare deviations from the C++ (#118). Like the
+# list, it runs from the queue's own scripts directory.
+PARITY_DEVIATIONS_TOOL="${SCRIPT_DIR}/check_parity_deviations.py"
 # Merges that went in without a per-task receipt, one line each, for the bulk reviewer.
 REVIEW_LEDGER="${GATE_REVIEW_LEDGER:-/data/Programming/Brook/notes/rust-port/bulk-review-ledger.txt}"
 # Only the coordinator merges mainline, and only commits that are on it.
@@ -284,10 +287,39 @@ gate_sensitive_paths() {
     [ "$?" -le 1 ] || gate_fail "the review path list ${REVIEW_PATHS_FILE} has an invalid pattern"
 }
 
+# Print the files changed between $1 and $2 that lie in a parity test which
+# declares deviations from the C++ at either end (#118). A declared deviation is
+# a decision to differ from the C++ that golden replay then accepts, so adding,
+# editing or dropping one always needs a receipt. Fails the run if a tree cannot
+# be scanned.
+gate_deviation_paths() {
+    local base="$1" candidate="$2" declaring changed
+    declaring="$( { python3 "${PARITY_DEVIATIONS_TOOL}" --git "${QUEUE}" --rev "${base}" \
+                    && python3 "${PARITY_DEVIATIONS_TOOL}" --git "${QUEUE}" --rev "${candidate}"; } 9>&-)" \
+        || gate_fail "cannot scan ${base} and ${candidate} for declared parity deviations"
+    [ -n "${declaring}" ] || return 0
+    changed="$(git -C "${QUEUE}" diff --no-renames --name-only "${base}" "${candidate}" 9>&-)" || gate_fail "cannot list the files changed in ${base}..${candidate}"
+    # Directory names are fixed strings, so compare prefixes rather than build patterns.
+    local path directory
+    while IFS= read -r path; do
+        while IFS= read -r directory; do
+            case "${path}" in "${directory}"/*) echo "${path}"; break ;; esac
+        done <<< "${declaring}"
+    done <<< "${changed}"
+    return 0
+}
+
 # Why a change needs a per-task receipt, or nothing when it may merge on the
-# gate alone. $1 = task tier, $2 = newline-separated sensitive paths.
+# gate alone. $1 = task tier, $2 = newline-separated sensitive paths, $3 =
+# newline-separated paths in parity tests that declare deviations. A declared
+# deviation needs a receipt whatever the tier.
 gate_receipt_reason() {
-    local tier="$1" sensitive="$2" count
+    local tier="$1" sensitive="$2" deviating="${3:-}" count
+    if [ -n "${deviating}" ]; then
+        count="$(printf '%s\n' "${deviating}" | wc -l)"
+        echo "declared parity deviations: ${count} path(s) in a test that declares them, e.g. $(printf '%s\n' "${deviating}" | head -1)"
+        return
+    fi
     case " ${RECEIPT_TIERS} " in *" ${tier} "*) echo "tier ${tier}"; return ;; esac
     case " ${BULK_REVIEW_TIERS} " in
         *" ${tier} "*) ;;

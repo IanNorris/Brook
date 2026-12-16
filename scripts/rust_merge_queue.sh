@@ -17,7 +17,9 @@
 #   5. re-read the task in the port DB: still the caller's, in progress or in
 #      review, and an M(n+1) task only once tag rust-mN exists. An APPROVE
 #      receipt at the branch tip is needed for tiers hard, design and
-#      coordinator, and for any change touching scripts/rust_review_paths.list;
+#      coordinator, for any change touching a path in
+#      scripts/rust_review_paths.list, and for any change inside a parity test
+#      that declares deviations (scripts/check_parity_deviations.py, #118);
 #      other changes merge on the gate alone and go to the bulk-review ledger
 #   6. portdb gate-check on the candidate, immediately before the fast-forward
 #   7. git merge --ff-only of the tested sha
@@ -110,13 +112,14 @@ gate_run_full "${CANDIDATE_SHA}" "${BASE_SHA}"
 # --- 5. Re-read each task under the lock ---
 # gate_fail inside $(...) only ends the subshell, so an unreadable list must stop us here.
 SENSITIVE_PATHS="$(gate_sensitive_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
+DEVIATION_PATHS="$(gate_deviation_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
 declare -A TASK_TIER_OF TASK_NEEDS_RECEIPT_OF
 recheck_task() {
 local TASK_ID="$1" TASK_JSON TASK_TIER RECEIPT_REASON NEEDS_RECEIPT TASK_CHECK
 gate_step "re-reading task #${TASK_ID}"
 TASK_JSON="$(portdb --json task show "${TASK_ID}" 9>&-)" || gate_fail "cannot read task #${TASK_ID}"
 TASK_TIER="$(printf '%s' "${TASK_JSON}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("tier") or "")')"
-RECEIPT_REASON="$(gate_receipt_reason "${TASK_TIER}" "${SENSITIVE_PATHS}")"
+RECEIPT_REASON="$(gate_receipt_reason "${TASK_TIER}" "${SENSITIVE_PATHS}" "${DEVIATION_PATHS}")"
 NEEDS_RECEIPT=0
 if [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ] && [ -n "${RECEIPT_REASON}" ]; then
     NEEDS_RECEIPT=1

@@ -213,6 +213,10 @@ Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   replay (`brook::parity::Main(argc, argv, suite, deviations)`). That
   function first decodes and re-encodes the golden record and fails unless
   it is byte-identical, so a decoding mistake cannot hide behind a deviation.
+  A declared deviation always needs a per-task review receipt, whatever the
+  task's tier: the merge queue refuses any change inside a parity test that
+  declares deviations, before or after the change, until a receipt is in
+  (#118).
 - Facade mutants, by hand, each failing compare and replay, with the counts in
   the commit message: length + 1, length - 1, buffer dropped (null, 0), and
   for out-buffers a write on failure and a wrong capacity. For C strings
