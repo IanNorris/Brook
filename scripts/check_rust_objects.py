@@ -9,8 +9,9 @@ On libbrook_kernel.a
     .init_array/.ctors/.tdata/.tbss/.got/.eh_frame (except in rustc's
     allocator shim, recognised by its exact symbol set, whose .eh_frame
     linker.ld discards); global symbols are
-    brook_rust_* (brook_rust_test_* only with --test-hooks), Rust-mangled,
-    LLVM-private anon.* or the panic handler; imports limited to
+    brook_rust_* (brook_rust_test_* only with --test-hooks), Rust-mangled
+    (with or without ThinLTO's .llvm.<n> promotion suffix), LLVM-private
+    anon.* or the panic handler; imports limited to
     brook_runtime_*, kmalloc/kfree/krealloc, the mem* routines, Rust symbols
     and listed intrinsics; every function's frame fits RustFrameBudgetBytes
     and the panic handler's PanicHandlerFrameBudgetBytes;
@@ -98,7 +99,11 @@ ProbestackFunctionPattern = re.compile(r"^(__rust_probestack|_RNvCs[0-9A-Za-z_]+
 KernelImportPattern = re.compile(r"^(brook_runtime_[a-z0-9_]+|kmalloc|kfree|krealloc)$")
 
 OurCratePattern = re.compile(r"^brook_[a-z_]+-[0-9a-f]+\.")
-RustMangledPattern = re.compile(r"^(_R[A-Za-z0-9_]+|_ZN.*17h[0-9a-f]{16}E)$")
+# A Rust-mangled name, optionally with the `.llvm.<decimal>` suffix ThinLTO adds when it promotes a
+# private function or static to a global so another codegen unit of the same crate can reach it
+# (kernel-dev builds many units at opt-level 1, #116). The suffix changes the linkage, not what the
+# symbol is: it is still the crate's own Rust item and cannot match a C++ name.
+RustMangledPattern = re.compile(r"^(_R[A-Za-z0-9_]+|_ZN.*17h[0-9a-f]{16}E)(\.llvm\.\d+)?$")
 LlvmPrivatePattern = re.compile(r"^anon\.[0-9a-f]+\.\d+(\.llvm\.\d+)?$")
 ExportPattern = re.compile(r"^brook_rust_[a-z0-9_]+$")
 TestExportPattern = re.compile(r"^brook_rust_test_")

@@ -10,6 +10,7 @@ dev shell: the pinned cargo (BROOK_CARGO), clang and ld.lld.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import importlib.util
@@ -28,6 +29,12 @@ ArchiveName = "libbrook_audit_fixture.a"
 # The fixture's flags plus unwind tables: the only way to get .eh_frame from rustc here.
 UnwindRustflags = ("-Ccode-model=kernel -Crelocation-model=static "
                    "-Cforce-frame-pointers=yes -Cforce-unwind-tables=yes")
+# kernel-dev's code generation (rust/Cargo.toml: opt-level 1, the default 16 codegen units for a
+# non-incremental build), on top of the fixture's target flags; RUSTFLAGS replaces the config's.
+KernelDevRustflags = ("-Ccode-model=kernel -Crelocation-model=static "
+                      "-Cforce-frame-pointers=yes -Cforce-unwind-tables=no -Copt-level=1 -Ccodegen-units=16")
+# ThinLTO's name for a private item it promoted to a global: the mangled name, then .llvm.<n>.
+PromotedInnerPattern = r"^_ZN19brook_audit_fixture8promoted5inner17h[0-9a-f]{16}E\.llvm\.\d+$"
 CFlags = ["--target=x86_64-elf", "-ffreestanding", "-fno-builtin", "-mcmodel=kernel", "-O1",
           "-ffunction-sections", "-fno-asynchronous-unwind-tables", "-mno-sse", "-c"]
 
@@ -169,6 +176,20 @@ class RustObjectsAuditTest(unittest.TestCase):
         self.assert_fails(self.audit("--archive", str(self.archive("foreign_export"))),
                           "global symbol fixture_unprefixed_export is not brook_rust_*")
 
+    def test_thinlto_promoted_private_function_passes(self) -> None:
+        # #116: the archive really holds the promoted global and its imports, or this proves nothing.
+        archive = self.archive("promoted_local", KernelDevRustflags)
+        audit = load_audit_module()
+        defined, imported = [], []
+        for _, body in audit.archive_members(archive):
+            elf = audit.ELFFile(audit.io.BytesIO(body))
+            defined += [symbol.name for symbol in audit.global_definitions(elf)]
+            imported += audit.undefined_references(elf)
+        self.assertTrue(any(re.match(PromotedInnerPattern, name) for name in defined), defined)
+        self.assertTrue(any(re.match(PromotedInnerPattern, name) for name in imported), imported)
+        result = self.audit("--archive", str(archive))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_test_export_needs_a_test_hook(self) -> None:
         archive = str(self.archive("test_export"))
         self.assert_fails(self.audit("--archive", archive), "test export brook_rust_test_fixture_hook")
@@ -230,6 +251,34 @@ def load_audit_module():
     sys.modules[specification.name] = module  # dataclasses look their module up here
     specification.loader.exec_module(module)
     return module
+
+
+class GlobalNameRulesTest(unittest.TestCase):
+    """The .llvm.<n> promotion suffix is accepted on Rust-mangled names only (#116)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.audit = load_audit_module()
+
+    def problems(self, name: str) -> list[str]:
+        audit = self.audit.Audit(allow_test_exports=False)
+        self.audit.check_rust_global(audit, "object", name, allow_intrinsics=False)
+        return audit.problems
+
+    def test_promoted_rust_names_pass(self) -> None:
+        for name in ("_ZN12brook_kernel5input4read17h1db006b765941c3bE.llvm.1340820205045277811",
+                     "_RNvCs1Y7DaGC1cwg_12brook_kernel4read.llvm.42",
+                     "_ZN12brook_kernel5input4read17h1db006b765941c3bE"):
+            with self.subTest(name=name):
+                self.assertEqual(self.problems(name), [])
+
+    def test_suffix_does_not_admit_other_names(self) -> None:
+        for name in ("fixture_unprefixed_export.llvm.123", "memcpy.llvm.7",
+                     "_ZN12brook_kernel4read17h1db006b765941c3bE.llvm.",
+                     "_ZN12brook_kernel4read17h1db006b765941c3bE.llvm.12x",
+                     "_ZN12brook_kernel4read17h1db006b765941c3bE.lto.12"):
+            with self.subTest(name=name):
+                self.assertTrue(self.problems(name))
 
 
 class LinkedInputResolutionTest(unittest.TestCase):

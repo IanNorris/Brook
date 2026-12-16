@@ -85,3 +85,36 @@ core::arch::global_asm!(
     ".section .data.brook_fixture_absolute,\"aw\",@progbits",
     ".long brook_rust_fixture_probe",
 );
+
+// A private function ThinLTO promotes to a global `<mangled>.llvm.<n>` symbol: `outer` is inlined
+// into two exports in other codegen units, and the `inner` it calls stays behind in its own unit
+// (#116; built at opt-level 1 with 16 units, like kernel-dev). Clean: the audit must accept it.
+#[cfg(feature = "promoted_local")]
+mod promoted {
+    use core::hint::black_box;
+
+    #[inline(never)]
+    fn inner(value: u32) -> u32 {
+        black_box(value).rotate_left(5) ^ 0x5a5a
+    }
+
+    pub(crate) fn outer(value: u32) -> u32 {
+        inner(value).wrapping_add(1)
+    }
+}
+
+#[cfg(feature = "promoted_local")]
+mod first_caller {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn brook_rust_fixture_first(seed: u32) -> u32 {
+        super::promoted::outer(seed)
+    }
+}
+
+#[cfg(feature = "promoted_local")]
+mod second_caller {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn brook_rust_fixture_second(seed: u32) -> u32 {
+        super::promoted::outer(seed ^ 7)
+    }
+}

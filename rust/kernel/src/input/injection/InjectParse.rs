@@ -145,12 +145,6 @@ fn read_magnitude(digits: &[u8]) -> Result<(u32, usize), InjectParseError> {
 
 /// Reads an optionally signed decimal from the start of `text`, which may go on after it.
 /// The length bound is the caller's to check.
-// inline(always): two exports reach this helper, and the kernel-dev profile puts them in different
-// codegen units, so rustc promoted it to a global `...read_leading_number...llvm.<hash>` symbol
-// shared between them, which the objects audit (scripts/check_rust_objects.py) refuses as a
-// non-brook_rust_ global. Plain #[inline] still left the shared copy; inlining it at both callers
-// leaves nothing to share.
-#[inline(always)]
 fn read_leading_number(text: &[u8]) -> Result<LeadingNumber, InjectParseError> {
     let (negative, digits) = split_sign(text);
     let (magnitude, digit_count) = read_magnitude(digits)?;
