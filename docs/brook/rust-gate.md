@@ -143,13 +143,24 @@ when one of these holds:
 - the change touches a parity test that declares deviations from the C++
   at the base or at the candidate, whatever the tier (#118). A deviation
   is a decision to differ from the C++ that golden replay then accepts.
-  `scripts/check_parity_deviations.py` finds these tests: any source in
-  the test's directory that names `DeclaredDeviations`, or calls `Main` or
-  `Replay` with a fourth argument. Comments and strings do not count, and
-  a call it cannot parse counts as a declaration. Every changed file in
-  such a directory then needs a receipt, so adding, editing or dropping a
-  deviation is reviewed. The queue runs the detector from its own scripts
-  directory, and a tree it cannot scan refuses the merge.
+  `scripts/check_parity_deviations.py` finds these tests: any file in the
+  test's directory, whatever its suffix, that names `DeclaredDeviations`,
+  or calls `Main` or `Replay` with a fourth argument. Comments and strings
+  do not count, and a call it cannot parse counts as a declaration. A file
+  directly in `src/tests/rust_parity/`, outside any test directory, always
+  counts. Every changed file in such a directory then needs a receipt, so
+  adding, editing or dropping a deviation is reviewed; the changed files
+  are listed with `--no-renames`, so moving a declaring test elsewhere
+  still matches by its old paths. The queue runs the detector from its own
+  scripts directory, and a tree it cannot scan refuses the merge.
+
+  The detector cannot see, and bulk review covers instead:
+  - a macro or alias that forwards to `Main`, such as
+    `RUN(argc, argv, suite, hook)` or `auto run = &Main`;
+  - a parity main outside `src/tests/rust_parity/`;
+  - a deviation applied only to the C++ side in compare mode, with no hook
+    passed to `Main`. Golden replay against the unchanged golden still
+    fails for it.
 
 The changed files are listed with `--no-renames`, so a file moved out of a
 listed directory still matches by its old path. The queue reads the list

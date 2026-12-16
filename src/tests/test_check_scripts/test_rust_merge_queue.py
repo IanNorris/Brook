@@ -444,6 +444,28 @@ class MergeQueueControls(unittest.TestCase):
         self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
         self.assertEqual(len(self.ledger_lines()), 1, self.ledger_lines())
 
+    def test_moving_a_declaring_test_and_dropping_the_declaration_needs_a_receipt(self) -> None:
+        # With rename detection only the new, now deviation-free directory would be listed.
+        self.commit(self.integration, {f"{self.ParityTest}/main.cpp": self.DeviatingMain}, "parity test with deviations")
+        branch, task, worktree = self.task_branch("move-deviating", {"rust/Moved.rs": "pub fn m() {}\n"},
+                                                  approve=False, tier="rote")
+        self.git(worktree, "mv", self.ParityTest, f"{self.ParityTest}_moved")
+        self.commit(worktree, {f"{self.ParityTest}_moved/main.cpp": self.PlainMain}, f"move\n\nPort-Task: #{task}")
+        self.assert_refused(self.queue(branch, task), f"e.g. {self.ParityTest}/main.cpp")
+
+    def test_a_file_directly_in_the_parity_directory_needs_a_receipt(self) -> None:
+        branch, task, _ = self.task_branch("loose", {"src/tests/rust_parity/Hooks.hh": "int hooks;\n"},
+                                           approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task), "e.g. src/tests/rust_parity/Hooks.hh")
+
+    def test_a_detector_failure_refuses_the_merge(self) -> None:
+        failing = self.write_executable("failing_detector.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n")
+        branch, task, _ = self.task_branch("no-scan", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                           approve=False, tier="rote")
+        result = self.queue(branch, task, GATE_PARITY_DEVIATIONS_TOOL=str(failing))
+        self.assert_refused(result, "cannot scan")
+        self.assertEqual(self.ledger_lines(), [])
+
     # --- several tasks on one branch ---------------------------------------------------
 
     def two_task_branch(self) -> tuple[str, int, int, Path]:
@@ -716,12 +738,23 @@ class ParityDeviationDetector(unittest.TestCase):
         self.assertFalse(declares("// Main(argc, argv, suite, DeclaredDeviations)\n/* Replay(a, b, c, d) */"))
         self.assertFalse(declares('Fail("Main(a, b, c, d) DeclaredDeviations");'))
 
-    def test_the_shared_harness_and_other_files_are_not_scanned(self) -> None:
+    def test_the_shared_harness_and_files_elsewhere_are_not_scanned(self) -> None:
         directory = check_parity_deviations.test_directory
         self.assertIsNone(directory("src/tests/rust_parity/common/Parity.h"))
-        self.assertIsNone(directory("src/tests/rust_parity/inject_parse/README.md"))
         self.assertIsNone(directory("src/tests/goldens/capture/inject_parse.cpp"))
         self.assertEqual(directory("src/tests/rust_parity/inject_parse/sub/Corpus.h"), "src/tests/rust_parity/inject_parse")
+
+    def test_every_file_is_scanned_whatever_its_suffix(self) -> None:
+        hook = "return brook::parity::Main(argc, argv, suite, Hook);\n"
+        reported = check_parity_deviations.reported
+        for name in ("main.cc", "Hook.hh", "deviations.def", "README.md", "noext"):
+            self.assertEqual(reported(f"src/tests/rust_parity/sample/{name}", lambda _: hook),
+                             "src/tests/rust_parity/sample", name)
+        self.assertIsNone(reported("src/tests/rust_parity/sample/main.cc", lambda _: "int main() {}\n"))
+
+    def test_a_loose_file_is_reported_whatever_it_holds(self) -> None:
+        self.assertEqual(check_parity_deviations.reported("src/tests/rust_parity/Hooks.hh", lambda _: ""),
+                         "src/tests/rust_parity/Hooks.hh")
 
 
 if __name__ == "__main__":
