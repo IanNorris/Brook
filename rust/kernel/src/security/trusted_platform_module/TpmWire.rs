@@ -692,6 +692,17 @@ mod tests {
     }
 
     #[test]
+    fn write_fills_uninitialized_storage() {
+        // API shape only: never-initialized storage is written through MaybeUninit::write. The
+        // bytes themselves are compared by parity_tpm_wire against the C++.
+        let mut storage = [MaybeUninit::<u8>::uninit(); ShutdownBytes];
+        let Ok(output) = CommandOutput::new(&mut storage) else {
+            unreachable!("the storage is exactly one shutdown command long");
+        };
+        plan_shutdown().write(output);
+    }
+
+    #[test]
     fn command_output_refuses_any_other_size() {
         for length in [0usize, 1, HeaderBytes - 1, HeaderBytes + 1, GetBytes] {
             let mut storage = alloc::vec![MaybeUninit::<u8>::uninit(); length];
