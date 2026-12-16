@@ -8,6 +8,21 @@
 #include <stdbool.h>
 
 /*
+ Largest request accepted, in bytes (`DebugJobMaxRequest`): the upload buffer's size.
+ */
+#define BrookRustDebugJobMaximumRequestBytes 32768
+
+/*
+ Largest task limit a BJ02 request may ask for (`DebugJobMaxTaskLimit`).
+ */
+#define BrookRustDebugJobMaximumTaskLimit 1023
+
+/*
+ Slots in each of the argv and environment tables (`DebugJobRequest::argv`, `::env`).
+ */
+#define BrookRustDebugJobTableSlots 64
+
+/*
  Size of one entry in the output array, the C++ `sizeof(HwMcfgEntry)`.
  */
 #define BrookRustMcfgOutputEntryBytes 16
@@ -655,6 +670,46 @@ typedef struct {
   size_t length;
 } BrookRustForeignBytesMut;
 
+/*
+ A string's offset in the request. Every string starts before the request's end, and a request
+ is at most `DebugJobMaximumRequestBytes`, so every offset fits (Fable, N911: u16 halves the
+ result the export returns by value).
+ */
+typedef uint16_t BrookRustDebugJobStringOffset;
+
+/*
+ A request, with each string named by the offset of its first byte in the request. After a
+ successful decode every offset below the counts is inside the request and so is its string's
+ NUL; every slot past the counts is 0. `repr(C)` because the export returns it, in place,
+ inside its result.
+ */
+typedef struct {
+  uint32_t uid;
+  uint32_t argument_count;
+  uint32_t environment_count;
+  /*
+   0 for BJ01 (no limit requested).
+   */
+  uint32_t task_limit;
+  BrookRustDebugJobStringOffset cwd_offset;
+  BrookRustDebugJobStringOffset argument_offsets[BrookRustDebugJobTableSlots];
+  BrookRustDebugJobStringOffset environment_offsets[BrookRustDebugJobTableSlots];
+} BrookRustDebugJobRequestLayout;
+
+/*
+ A decoded request; `layout` is meaningful only when `succeeded`, and is all zeros otherwise.
+ Each offset names the first byte of a NUL-terminated string inside the lent request; offsets
+ past the counts are 0.
+
+ Returned by value, 280 bytes: a stated exception to the 256-byte stack guidance (Fable,
+ N911), because the table is bounded and this replaces an out-buffer of offsets and a second
+ unsafe site. The layout is decoded in place, inside this result.
+ */
+typedef struct {
+  BrookRustDebugJobRequestLayout layout;
+  bool succeeded;
+} BrookRustDebugJobDecoded;
+
 typedef int64_t BrookRustSecondsSinceEpoch;
 
 typedef uint64_t BrookRustNanoseconds;
@@ -1197,6 +1252,17 @@ BrookRustBrkvolExt2FormatStep brook_rust_file_systems_brkvol_ext2_format_advance
                                                                                  uint32_t scratch_blocks,
                                                                                  BrookRustBrkvolExt2FormatCursor cursor,
                                                                                  BrookRustForeignBytesMut scratch);
+
+/*
+ Validates one whole BJ01/BJ02 request and returns where its strings are. A buffer the
+ boundary refuses is refused, as is every request the C++ `DebugJobDecode` refused.
+
+ # Safety
+ `request` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `request.length` initialized bytes, and nothing
+ writes them until this function returns.
+ */
+BrookRustDebugJobDecoded brook_rust_diagnostics_debug_job_wire_decode(BrookRustForeignBytes request);
 
 BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(uint32_t base,
                                                                                 uint32_t extra);

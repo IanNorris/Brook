@@ -2296,6 +2296,19 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_inject_parse PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/inject_parse"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The debug bridge's job request (task #113, the pointer-table example): Rust returns offsets
+    # and the facade rebuilds pointers into the request; each request is read from the end of
+    # readable memory followed by a guard page, and the facade is checked against the golden.
+    add_parity_test(NAME parity_debug_job_wire
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/debug_job_wire/main.cpp"
+        GOLDEN debug_job_wire)
+    target_compile_options(parity_debug_job_wire PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/debug_job_wire"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+    # DebugJobRebuildRequest's own checks, with forged Rust results (#113, Fable N911).
+    add_host_test(test_rust_facade_debug_job_wire)
+    target_compile_options(test_rust_facade_debug_job_wire PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    target_include_directories(test_rust_facade_debug_job_wire PRIVATE "${BROOK_ROOT}/src/rust_interface/generated")
     # The bounded C-string measurement the facades share (#103); needs only the generated header.
     add_host_test(test_rust_facade_foreign_text)
     target_compile_options(test_rust_facade_foreign_text PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")

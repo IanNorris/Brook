@@ -101,7 +101,10 @@ int32_t* dx, int32_t* dy)` (`exports/InjectParseExports.rs`,
 `src/tests/rust_parity/inject_parse/main.cpp`); and for an out-buffer task
 #53 (#104), `LastLogEncode(uint8_t* file, ...)` (`exports/LastLogFormatExports.rs`,
 `src/kernel/src/rust_facade/LastLogFormat.h`,
-`src/tests/rust_parity/lastlog_format/`, `src/tests/test_lastlog_format_boundary/`).
+`src/tests/rust_parity/lastlog_format/`, `src/tests/test_lastlog_format_boundary/`);
+and for pointers into an input buffer task #113, `DebugJobDecode(const uint8_t*
+bytes, uint32_t size, DebugJobRequest* out)` (`exports/DebugJobWireExports.rs`,
+`src/kernel/src/rust_facade/DebugJobWire.h`, `src/tests/rust_parity/debug_job_wire/`).
 Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
 
 - Export shape (copy the example): `pub unsafe extern "C" fn` taking
@@ -195,6 +198,23 @@ Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   when `succeeded` is true. If the original wrote some before it failed
   (#49: `InjectParseRel` wrote dx), that is a declared deviation: check that
   no caller reads an output after a failure, and say so in the facade.
+- Pointers into an input (#113, `DebugJobDecode`'s argv/env/cwd). Rust never
+  returns a pointer: it returns the offset of each string in the lent
+  buffer, and the facade rebuilds `bytes + offset` into the caller's struct,
+  so the pointers keep the original's lifetime (the caller's buffer) and
+  Rust keeps nothing. A bounded table (64 + 64 + 1 there) comes back by value
+  in the `repr(C)` result, decoded in place: one conversion block, no
+  out-buffer of offsets and no second pass. Use the narrowest offset type
+  the input's maximum allows, with a const assertion (`u16` for a 32 KiB
+  request; the result is 280 bytes, a stated exception to the 256-byte
+  stack guidance, Fable N911). Rust zeroes every slot, past the counts and
+  after a refusal. The facade rebuilds the pointers in a helper of its own
+  (`DebugJobRebuildRequest`) that refuses a count above its array and an
+  offset at or past the length it lent, so a Rust bug cannot write past the
+  C++ table or point outside the caller's buffer. A correct export never
+  trips those checks, so test the helper directly with forged results
+  (`src/tests/test_rust_facade_debug_job_wire/`). Golden records hold
+  offsets, not addresses, so they replay against any placement.
 - Parity through real buffers: every call gets its own heap buffer of exactly
   the lent length plus a guard byte chosen to change the result if read (#43:
   the digit '7'). Out-buffers and out-parameters start at a sentinel and go
