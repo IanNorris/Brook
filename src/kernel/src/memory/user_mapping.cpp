@@ -424,14 +424,19 @@ static uint64_t PickMappingAddress(AddressSpaceState* space, const UserMappingRe
         request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapFloor;
     if (start < USER_MMAP_BASE || start >= limit) start = USER_MMAP_BASE;
     // Holes whose unmap shootdown is still in flight are skipped, so a new
-    // mapping never shares an address with a stale remote translation.
+    // mapping never shares an address with a stale remote translation. If
+    // every fitting hole is pending (possible for the small MAP_32BIT band),
+    // this fails with ENOMEM for the few milliseconds the flush takes, as an
+    // mmap racing a concurrent munmap could on Linux; callers may retry.
     auto found = AddressSpaceFindSettledGap(space,start,request.length,USER_MMAP_BASE,limit);
     return found ? found : AddressSpaceFindSettledGap(space,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
 }
 // Some mappings, such as the initial user image, can have leaves without a
-// MappingRange. Call under the address-space mutation lock.
+// MappingRange. A hole whose unmap shootdown is pending is also occupied:
+// another CPU may still reach the old frames there. Call under AS mutation.
 static bool ExactMappingOccupied(AddressSpaceState* space,uint64_t begin,uint64_t end) {
     if (MappingRangeFindGap(space->ranges,begin,end-begin,begin,end)!=begin) return true;
+    if (AddressSpaceFlushPending(space,begin,end)) return true;
     uint64_t leaves=0;
     return !VmmCountRangeLeaves(space->pageTable,begin,end,&leaves) || leaves!=0;
 }
@@ -1019,6 +1024,9 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
         if(!destinationPaging.Capture(space,target,target+newLength) ||
            (newLength<oldLength && !tailPaging.Capture(space,source+newLength,oldEnd)))return -16;
         if (!operation.ReplaceMapping(target,target+newLength,&replacement,true)) continue;
+        // Other CPUs may still translate the source to frames now live at
+        // the target. The later source removal detaches nothing, so record it.
+        operation.CoverMovedLeaves(source,oldEnd);
         if (!VmmMoveRange(space->pageTable,source,source+movedLength,target)) KernelPanic("mapping: preflighted move failed");
         if (!operation.ReplaceMapping(source,oldEnd,nullptr,true)) KernelPanic("mapping: source retirement changed under lock");
         if(growing)growth.TransferLocked(snapshot.range);

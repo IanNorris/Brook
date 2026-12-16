@@ -58,6 +58,9 @@ public:
     bool RetireBacking(void* backing, void (*release)(void*));
     bool RetireFrame(PhysicalAddress physical); // adopts an already detached managed ref
     void RequireShootdown();
+    // Leaves leave [begin,end) without being retired here (mremap moves them).
+    // Keeps the source out of non-fixed placement until this operation's ACK.
+    void CoverMovedLeaves(uint64_t begin, uint64_t end);
     // Range storage is prepared outside the lock. These APIs become the sole
     // source of range metadata as each legacy writer is migrated.
     bool PrepareRanges(uint64_t nodes);

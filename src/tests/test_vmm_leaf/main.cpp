@@ -1444,6 +1444,26 @@ static void bar1DeviceFaults() {
     CHECK(heapAllocations == beforeOOM && fixture.stats.retargets == 3 && fixture.drains == 1);
     CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(base)));
 
+    // A revoke detaches the alias, unlocks and then shoots down. A munmap in
+    // that window removes a range with no leaves left, so only the revoke's
+    // pending record keeps NOREPLACE (and placement) off the address.
+    {
+        Gate ack;pendingAcknowledgement=&ack;
+        std::thread revoker([&] {
+            KMutexLock(&fixture.aperture.lock);CHECK(fixture.Revoke(0));KMutexUnlock(&fixture.aperture.lock);
+        });
+        ack.wait(1);
+        CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(thirdSlot)));
+        CHECK(UserMappingRemove(&actor, space, thirdSlot, pageSize) == 0);
+        UserMappingRequest probe{};
+        probe.range = rangeRecord(0, pageSize, nullptr);
+        probe.length = pageSize;probe.hint = thirdSlot;probe.fixed = true;probe.noReplace = true;
+        CHECK(UserMappingCreate(&actor, space, probe) == -17);
+        pendingAcknowledgement = nullptr;ack.release();revoker.join();
+        CHECK(!space->pendingFlushes);
+        CHECK(UserMappingCreate(&actor, space, probe) == static_cast<int64_t>(thirdSlot));
+        CHECK(UserMappingRemove(&actor, space, thirdSlot, pageSize) == 0);
+    }
     KMutexLock(&fixture.aperture.lock);
     for (size_t slot = 0; slot < Bar1FaultFixture::Slots; ++slot) {
         CHECK(fixture.Revoke(slot));
@@ -1463,7 +1483,7 @@ static void bar1DeviceFaults() {
     VmmHostSetKernelRoot({});
     empty();
     CHECK(heapAllocations == 0);
-    std::puts("BAR1 FAULT PASS old-order panic/WC publication/hit/eviction/busy/stale/OOM");
+    std::puts("BAR1 FAULT PASS old-order panic/WC publication/hit/eviction/busy/stale/OOM/revoke-pending-hole");
 }
 
 static void failedCloneAcknowledgement() {
@@ -3261,10 +3281,13 @@ static void pendingFlushPlacement() {
     request.hint=freed;
     const auto hinted=UserMappingCreate(&actor,space,request);
     CHECK(unhinted==freed+static_cast<int64_t>(length) && hinted==unhinted+static_cast<int64_t>(length));
-    // MAP_FIXED is the caller's explicit choice and is still honoured.
+    // MAP_FIXED_NOREPLACE treats the pending hole as occupied; plain
+    // MAP_FIXED is the caller's explicit replacement and is still honoured.
     request.fixed=true;request.noReplace=true;
+    CHECK(UserMappingCreate(&actor,space,request)==-17);
+    request.noReplace=false;
     CHECK(UserMappingCreate(&actor,space,request)==freed);
-    request.fixed=request.noReplace=false;request.hint=0;
+    request.fixed=false;request.hint=0;
     pendingAcknowledgement=nullptr;
     ack.release();remover.join();
     CHECK(!PmmGetRefCount(frame) && !space->pendingFlushes);
@@ -3273,7 +3296,42 @@ static void pendingFlushPlacement() {
     CHECK(UserMappingCreate(&actor,space,request)==freed);
     AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
     PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
-    std::puts("PENDING FLUSH PLACEMENT PASS unhinted/hinted skip unacknowledged hole, fixed honoured, reuse after ACK");
+    std::puts("PENDING FLUSH PLACEMENT PASS unhinted/hinted skip unacknowledged hole, NOREPLACE -EEXIST, fixed honoured, reuse after ACK");
+}
+// mremap moves the source leaves to the target before the source range is
+// removed, so that removal detaches nothing. Until the move's ACK, other CPUs
+// may still translate the source to frames now live at the target, so the
+// source hole must stay out of non-fixed placement.
+static void pendingFlushRemap() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(4096);CHECK(space);space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
+    Process actor{};actor.addressSpace=space;
+    constexpr uint64_t length=2*pageSize,grown=4*pageSize;
+    constexpr uint64_t MayMove=1;
+    UserMappingRequest request{};request.length=length;request.range=rangeRecord(0,length,nullptr);
+    const auto source=UserMappingCreate(&actor,space,request);
+    CHECK(source==static_cast<int64_t>(USER_MMAP_BASE));
+    auto frame=PmmAllocPage();CHECK(frame);
+    CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(source),frame,flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    UserMappingRequest blocker{};blocker.length=pageSize;blocker.range=rangeRecord(0,pageSize,nullptr);
+    const auto blocked=UserMappingCreate(&actor,space,blocker);
+    CHECK(blocked==source+static_cast<int64_t>(length));
+    const int64_t target=blocked+static_cast<int64_t>(pageSize);
+    Gate ack;pendingAcknowledgement=&ack;
+    std::atomic<int64_t> moved{0};
+    std::thread mover([&]{moved=UserMappingResize(&actor,space,source,length,grown,MayMove,0,nullptr,nullptr);});
+    ack.wait(1);
+    CHECK(VmmLeafPhysical(VmmReadLeaf(space->pageTable,VirtualAddress(target)))==frame);
+    CHECK(!MappingRangeFind(space->ranges,source));
+    CHECK(UserMappingCreate(&actor,space,request)==target+static_cast<int64_t>(grown));
+    request.hint=source;request.fixed=true;request.noReplace=true;
+    CHECK(UserMappingCreate(&actor,space,request)==-17);
+    pendingAcknowledgement=nullptr;ack.release();mover.join();
+    CHECK(moved==target && !space->pendingFlushes);
+    CHECK(UserMappingCreate(&actor,space,request)==source);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    std::puts("PENDING FLUSH REMAP PASS moved-from source skipped by unhinted and NOREPLACE until ACK");
 }
 static void mappingGrowth() {
     auto root=table();VmmHostSetKernelRoot(root);
@@ -3976,7 +4034,7 @@ int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
     if (argc == 3 && !std::strcmp(argv[1], "--mapping-churn")) { mappingChurn(static_cast<unsigned>(std::strtoul(argv[2],nullptr,10))); return 0; }
-    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();mappingChurn(2000);pendingFlushPlacement();
+    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();mappingChurn(2000);pendingFlushPlacement();pendingFlushRemap();
     accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();rangeDetachLocalTlb();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
     addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeDetachWaitsForAck();rangeTableEdits();rangeGapIndex();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();

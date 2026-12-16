@@ -259,6 +259,11 @@ void MappingTransaction::RequireShootdown() {
     if (!locked_) KernelPanic("mapping: shootdown requested without lock");
     shootdown_ = true;shootdownAddress_=0;
 }
+void MappingTransaction::CoverMovedLeaves(uint64_t begin, uint64_t end) {
+    if (!locked_ || faultScoped_) KernelPanic("mapping: moved leaves without exclusive lock");
+    pendingFlush_.Cover(space_,begin,end);
+    shootdown_ = true;shootdownAddress_=0;
+}
 bool MappingTransaction::PrepareRanges(uint64_t nodes) {
     if (locked_) KernelPanic("mapping: range preparation under lock");
     return ranges_.Prepare(nodes);
