@@ -113,6 +113,7 @@ bool UserMappingClone(Process* actor, AddressSpaceState* source, AddressSpaceSta
         destination->programBreak=source->programBreak;
         destination->programBreakLow=source->programBreakLow;
         destination->programBreakHigh=source->programBreakHigh;
+        destination->mmapFloor=source->mmapFloor;
         destination->mmapNext=source->mmapNext;
         memcpy(destination->savedAuxv,source->savedAuxv,sizeof(source->savedAuxv));
         destination->savedAuxvWords=source->savedAuxvWords;
@@ -420,7 +421,7 @@ static uint64_t PickMappingAddress(AddressSpaceState* space, const UserMappingRe
     const uint64_t limit=request.low32?0x80000000ULL:USER_MMAP_END;
     if(request.length>limit-USER_MMAP_BASE)return 0;
     uint64_t start = request.hint >= USER_MMAP_BASE && request.hint < limit ?
-        request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapNext;
+        request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapFloor;
     if (start < USER_MMAP_BASE || start >= limit) start = USER_MMAP_BASE;
     auto found = MappingRangeFindGap(space->ranges,start,request.length,USER_MMAP_BASE,limit);
     return found ? found : MappingRangeFindGap(space->ranges,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);

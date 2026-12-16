@@ -39,6 +39,10 @@ struct AddressSpaceState {
     // Shared by CLONE_VM; copied on fork, reset by a fresh exec address space.
     volatile uint32_t membarrierPrivateRegistered;
     uint64_t programBreak;
+    // Unhinted mmap takes the lowest fitting hole at or above mmapFloor, so
+    // released ranges and their page tables are reused (Linux reuses holes
+    // too). mmapNext only records the high-water end for diagnostics.
+    uint64_t mmapFloor;
     uint64_t mmapNext;
     CompositorVfbAllocation* fbAllocations; // legacy graphics backing owned by this AS
     AddressSpaceState* cleanupNext;
