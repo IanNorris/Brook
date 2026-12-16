@@ -383,7 +383,10 @@ fn partition_is_legal(entry: &[u8], header: &StrictGptHeader) -> bool {
 /// Compares the primary and backup copies and validates the partitions. Both headers must already
 /// have passed `check_header` and each array must be the complete declared array (`entries` is
 /// exactly `count * entry_size` bytes). A header that could not have passed (an entry size under
-/// 128 with entries) is refused as `CopiesDiffer`; the C++ read out of bounds there.
+/// 128 with entries) is refused as `CopiesDiffer`. That is a deliberate deviation in two cases:
+/// the C++ read out of bounds when such an entry is non-empty, and it returned `Ok` when every
+/// entry is empty (all zero), where Rust still returns `CopiesDiffer`. Both are unreachable after
+/// `check_header`, which refuses an entry size under 128.
 pub fn check_copies(
     first: &StrictGptHeader,
     first_entries: Option<&[u8]>,
