@@ -51,6 +51,9 @@ bool RevokeBarSlot(FaultAperture<Capacity>& aperture, FaultCounters& stats,
         }
         KRwLockWriteLock(&space->mutation);
         bool busy = false, detached = false;
+        // A detached alias can still be translated until the ACK below; a
+        // concurrent munmap must not let mmap hand its address out before.
+        PendingUnmapFlush pending;
         do {
             const auto va = VirtualAddress(a->va);
             const auto pa = PhysicalAddress(bar1 + SlotBarOffset(slot) + a->inSlot);
@@ -59,6 +62,7 @@ bool RevokeBarSlot(FaultAperture<Capacity>& aperture, FaultCounters& stats,
                 if (space->userAccess.CoversPage(a->va)) busy = true;
                 else {
                     (void)VmmDetachOwnedPageIfMatches(space->pageTable, va, pa);
+                    pending.Cover(space, a->va, a->va + 4096);
                     detached = true;
                 }
             }
@@ -69,6 +73,7 @@ bool RevokeBarSlot(FaultAperture<Capacity>& aperture, FaultCounters& stats,
         const uint64_t cr3 = space->pageTable.pml4.raw();
         KRwLockWriteUnlock(&space->mutation);
         if (!busy || detached) TlbShootdownUser(cr3, 0, ~uint64_t{0});
+        pending.Complete();
         AddressSpaceUnref(space);
         if (busy) {
             __atomic_fetch_add(&stats.busy, 1, __ATOMIC_RELAXED);

@@ -439,6 +439,8 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
                 ? NvPrimeMapBo(entry->handle, offset, request.length, &physical, &life, &wc)
                 : NvDrmMapBo(static_cast<NvDrmFile*>(entry->handle), offset, request.length, &physical, &life, &wc);
             if (!mapped) return -EINVAL;
+            request.method = entry->type == FdType::NvPrime
+                ? MappingGrowth::Method::NvPrime : MappingGrowth::Method::NvDri;
             source->borrowedPhysical = true;
             source->physicalBase = physical;
             source->resourceLifetime = life;
@@ -576,7 +578,7 @@ static int64_t sys_munmapImpl(uint64_t addr,uint64_t length,uint64_t,uint64_t,ui
 //   - grow:   if MREMAP_MAYMOVE, allocate a new region, copy the old contents
 //             page-by-page, unmap the old range, return new address.  Otherwise
 //             return -ENOMEM (we don't try to extend in place — the next pages
-//             are usually already taken by mmapNext bumping).
+//             are usually already taken by adjacent first-fit placement).
 // Flags values from <sys/mman.h>: MREMAP_MAYMOVE=1, MREMAP_FIXED=2.
 // We don't honour MREMAP_FIXED; if userspace passes new_addr we ignore it.
 // ---------------------------------------------------------------------------

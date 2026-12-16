@@ -9,6 +9,31 @@
 #include "file_object.h"
 
 namespace brook {
+// Defined with the operations that own the records, so units that link
+// only the transaction code need no address-space unit.
+void PendingUnmapFlush::Cover(AddressSpaceState* owner, uint64_t intervalBegin, uint64_t intervalEnd) {
+    if (!owner || intervalBegin >= intervalEnd || (space && space != owner))
+        KernelPanic("AS: invalid pending flush interval");
+    const auto flags = IrqSpinLockAcquire(&owner->pendingFlushLock);
+    if (!space) {
+        space = owner; begin = intervalBegin; end = intervalEnd;
+        next = owner->pendingFlushes; owner->pendingFlushes = this;
+    } else {
+        if (intervalBegin < begin) begin = intervalBegin;
+        if (intervalEnd > end) end = intervalEnd;
+    }
+    IrqSpinLockRelease(&owner->pendingFlushLock, flags);
+}
+void PendingUnmapFlush::Complete() {
+    if (!space) return;
+    const auto flags = IrqSpinLockAcquire(&space->pendingFlushLock);
+    auto** link = &space->pendingFlushes;
+    while (*link && *link != this) link = &(*link)->next;
+    if (!*link) KernelPanic("AS: pending flush not linked");
+    *link = next;
+    IrqSpinLockRelease(&space->pendingFlushLock, flags);
+    space = nullptr; next = nullptr;
+}
 MappingTransaction::MappingTransaction(Process* actor, AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking)
     : actor_(actor), space_(space),incoming_(incoming),onlyBacking_(onlyBacking) {
     if (!actor_ || !space_ || space_->kernel)
@@ -25,6 +50,8 @@ MappingTransaction::~MappingTransaction() {
     Unlock();
     if (shootdown_) TlbShootdownUser(space_->pageTable.pml4.raw(),shootdownAddress_,
         __atomic_load_n(&space_->tlbCpuMask,__ATOMIC_ACQUIRE));
+    // Only now can no CPU reach a retired frame through these addresses.
+    pendingFlush_.Complete();
     for (uint64_t i = 0; i < retiredCount_; ++i)
         if (retired_[i].managed) PmmUnrefPage(VmmLeafPhysical(retired_[i].raw));
     for (uint64_t i = 0; i < backingCount_; ++i)
@@ -161,6 +188,7 @@ bool MappingTransaction::Detach(VirtualAddress address,VmmOwnedLeaf* captured) {
     if(captured)*captured=owned;
     if (old) {
         retired_[retiredCount_++] = {old, !Borrowed(address, old)};
+        pendingFlush_.Cover(space_,address.raw(),address.raw()+4096);
         Changed();
     }
     return true;
@@ -206,6 +234,7 @@ void MappingTransaction::RollbackPublished() {
         auto old = VmmDetachOwnedPageIfMatches(space_->pageTable, fresh_[i].publishedAt, fresh_[i].physical).raw;
         if (old) {
             retired_[retiredCount_++] = {old, fresh_[i].managed};
+            pendingFlush_.Cover(space_,fresh_[i].publishedAt.raw(),fresh_[i].publishedAt.raw()+4096);
             Changed();
         }
         fresh_[i].settled = true;
@@ -230,6 +259,11 @@ void MappingTransaction::RequireShootdown() {
     if (!locked_) KernelPanic("mapping: shootdown requested without lock");
     shootdown_ = true;shootdownAddress_=0;
 }
+void MappingTransaction::CoverMovedLeaves(uint64_t begin, uint64_t end) {
+    if (!locked_ || faultScoped_) KernelPanic("mapping: moved leaves without exclusive lock");
+    pendingFlush_.Cover(space_,begin,end);
+    shootdown_ = true;shootdownAddress_=0;
+}
 bool MappingTransaction::PrepareRanges(uint64_t nodes) {
     if (locked_) KernelPanic("mapping: range preparation under lock");
     return ranges_.Prepare(nodes);
@@ -240,6 +274,7 @@ bool MappingTransaction::RemoveMappingWithRetirer(uint64_t begin,uint64_t end,Vm
     uint64_t detached=0;
     if (!VmmDetachRange(space_->pageTable,begin,end,~uint64_t{0},retire,context,&detached)) return false;
     if (!ranges_.Replace(space_->ranges,begin,end)) KernelPanic("mapping: external retirement preflight changed");
+    if(detached)pendingFlush_.Cover(space_,begin,end);
     Changed(detached!=0);return true;
 }
 bool MappingTransaction::ReplaceMapping(uint64_t begin, uint64_t end, const MappingRange* replacement,bool pageableRetirementPrepared) {
@@ -253,6 +288,7 @@ bool MappingTransaction::ReplaceMapping(uint64_t begin, uint64_t end, const Mapp
     const uint64_t singlePage=detached==1 && !alreadyPending ? shootdownAddress_ : 0;
     if (!ranges_.Replace(space_->ranges,begin,end,replacement))
         KernelPanic("mapping: range preflight changed under lock");
+    if(detached)pendingFlush_.Cover(space_,begin,end);
     Changed(detached != 0);
     if(detached)shootdownAddress_=singlePage;
     return true;
@@ -483,6 +519,7 @@ void FileMappingInvalidation::Acknowledge() {
         TlbShootdownFull(space_->pageTable.pml4.raw(),space_->tlbCpuMask);
         shootdown_=false;
     }
+    pendingFlush_.Complete();
     acknowledged_=true;
 }
 void FileMappingInvalidation::LockTargetFileAlreadyHeld() {
@@ -539,6 +576,7 @@ bool FileMappingInvalidation::Detach(uint64_t begin,uint64_t end) {
         if (!FileInterval(node->range,backing_->file,begin,end,first,last)) continue;
         if (!VmmDetachRange(space_->pageTable,first,last,capacity_-count_,Capture,this,&detached))
             KernelPanic("mapping: target detach changed after preflight");
+        if(detached)pendingFlush_.Cover(space_,first,last);
     }
     ++space_->generation;shootdown_=true;return true;
 }

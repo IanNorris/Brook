@@ -54,6 +54,10 @@ struct MappingRangeNode {
     MappingRangeNode* left = nullptr;
     MappingRangeNode* right = nullptr;
     uint32_t height = 1;
+    // Subtree summary for the free-gap search, maintained with the height.
+    // The largest gap counts only holes between ranges inside this subtree,
+    // so a rebalance never needs a node outside the subtree it rebuilds.
+    uint64_t subtreeBegin = 0, subtreeEnd = 0, subtreeLargestGap = 0;
 };
 struct MappingRangeTable {
     MappingRangeNode* head;
@@ -140,6 +144,10 @@ private:
 const MappingRange* MappingRangeFind(const MappingRangeTable& table, uint64_t address);
 // Containing range, or the next range after a hole. AS mutation required.
 const MappingRange* MappingRangeAtOrAfter(const MappingRangeTable& table,uint64_t address);
+// Lowest free page-aligned start at or above the hint (or floor when the hint
+// is outside [floor,ceiling)) whose whole length fits below ceiling, else 0.
+// The subtree gap summaries keep this O(log n) with thousands of ranges, so
+// unhinted mmap can search from its floor rather than a forward-only cursor.
 uint64_t MappingRangeFindGap(const MappingRangeTable& table, uint64_t hint,
                              uint64_t length, uint64_t floor, uint64_t ceiling);
 void MappingRangeDestroy(MappingRangeTable& table); // unlocked, no live users

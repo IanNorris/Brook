@@ -8,6 +8,12 @@
 #include <stdint.h>
 
 namespace brook {
+// C57E uses the effective GOB height log2 directly. The copy engine
+// job reserves zero for pitch, even when a tiled block is one GOB high.
+constexpr uint8_t NvCeVideoBlockHeight(bool tiled, uint32_t heightLog2) {
+    return tiled ? uint8_t(heightLog2 + 1) : 0;
+}
+
 struct NvCeRect { int32_t x0, y0, x1, y1; };
 struct NvCeJob {
     const uint32_t* src;           // the head-0 shadow (or any kernel-mapped source)
@@ -22,7 +28,7 @@ struct NvCeJob {
     uint64_t layer_phys = 0;       // the pixel at layer_dst's top-left
     uint32_t layer_stride = 0;     // bytes
     NvCeRect layer_dst{};
-    // Full-frame Glass output. A nonzero address selects a pitch-linear
+    // Full-frame Glass output. A nonzero address selects a
     // video-memory source instead of the system-memory shadow and layer.
     uint8_t video_block_height = 0; // GOB height log2 + 1 for a tiled source, 0 for pitch
     uint64_t video_src = 0;        // byte address in the NVK VRAM heap

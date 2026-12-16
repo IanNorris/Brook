@@ -86,6 +86,7 @@
 #include "memory/exec_page_cache.h"
 #include "memory/address_space.h"
 #include "memory/mapping_access_timing.h"
+#include "memory/pte_owner_timing.h"
 #include "memory/virtual_memory.h"
 #include "klog.h"
 #include "profiler.h"
@@ -5527,6 +5528,162 @@ static bool MatchLogLevel(const char* name, LogLevel* out)
 // Fixed-buffer replies: no dependency on a userspace printf implementation.
 using BridgeReply = BridgeReplyBuffer<DebugChannelSend>;
 
+static const char* PtePhaseName(PteTimingPhase phase) {
+    const char* phases[]={"idle","running","stopped","expired","limit","clock_error"};
+    return phases[static_cast<unsigned>(phase)];
+}
+
+// Called only after authentication. Keep the AS, scheduler and user-PT locks
+// disjoint. A concurrent writer or exec invalidates the observation.
+template<typename Space>
+static void DebugMappingGrowth(const char* args) {
+    uint64_t pid=0,incarnation=0;
+    if (*args=='0' || !ParseCoreLiveDecimal(args,pid) || pid>65535 || *args!=' ' ||
+        *++args=='0' || !ParseCoreLiveDecimal(args,incarnation) || *args) {
+        DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;
+    }
+    PteHashSnapshot mode{};
+    if (!VmmPteHash(PteHashCommand::Status,mode) || mode.timingPhase!=PteTimingPhase::Idle) {
+        DebugChannelSend("{\"error\":\"pte timing reserved\"}\n");return;
+    }
+    bool exists=false;
+    Space* space=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    if (!space) { DebugChannelSend("{\"error\":\"no matching address space\"}\n");return; }
+    const auto before=ApicTickCount();
+    if (!KRwLockTryReadLock(&space->mutation)) {
+        AddressSpaceUnref(space);
+        DebugChannelSend("{\"error\":\"address space busy\"}\n");return;
+    }
+    const auto id=space->identity;
+    const auto snapshot=space->growth;
+    KRwLockReadUnlock(&space->mutation);
+    const auto after=ApicTickCount();
+    auto* current=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    const bool same=current==space;
+    AddressSpaceUnref(current);
+    AddressSpaceUnref(space);
+    PteHashSnapshot end{};
+    if (!same || !VmmPteHash(PteHashCommand::Status,end) || end.generation!=mode.generation ||
+        end.timingPhase!=PteTimingPhase::Idle) {
+        DebugChannelSend("{\"error\":\"mapping observation changed\"}\n");return;
+    }
+    BridgeReply r;
+    r.text("{\"pte_growth_api\":1,");r.field("as_id",id);
+    r.text(",");r.field("generation",mode.generation);
+    r.text(",");r.field("begin_ms",before);r.text(",");r.field("end_ms",after);
+    const auto array=[&](const auto& rows,auto write) {
+        r.append('[');
+        bool first=true;
+        for(const auto& row:rows) {
+            if(!first) r.append(',');
+            first=false;
+            write(row);
+        }
+        r.append(']');
+    };
+    const auto extent=[&](const auto& e) { r.number(e.calls);r.append(',');r.number(e.pages); };
+    const auto cause=[&](const auto& c) {
+        r.append('[');extent(c.extents);r.append(',');r.number(c.exact512);r.append(']');
+    };
+    const auto value=[&](uint64_t n){r.number(n);};
+    r.text(",\"creates\":");
+    array(snapshot.creates,[&](const auto& e){r.append('[');extent(e);r.append(']');});
+    r.text(",\"advancing\":");
+    array(snapshot.advancing,[&](const auto& a){
+        r.append('[');extent(a.extents);r.append(',');r.number(a.cursorPages);r.append(']');
+    });
+    r.text(",\"kinds\":");array(snapshot.kinds,cause);
+    r.text(",\"nv\":");array(snapshot.nv,cause);
+    r.text(",\"advance_sizes\":");array(snapshot.createSizes,value);
+    r.text(",");r.field("hinted512",snapshot.hinted512);
+    r.text(",\"removes\":[");extent(snapshot.removes);r.append(']');
+    r.text(",\"remove_sizes\":");array(snapshot.removeSizes,value);
+    r.text("}\n");r.send();
+}
+
+static void DebugPteHashCommand(const char* cmd,uint32_t len) {
+    if(!DebugChannelReplyAuthenticated()){
+        DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
+    }
+    PteHashCommand op=PteHashCommand::Status;
+    bool valid=true;
+    for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+    if constexpr (DebugChannelSupportsAuthentication) {
+        constexpr char growth[]="pte hash growth ";
+        if(valid && StrStartsWith(cmd,growth)) {
+            DebugMappingGrowth<AddressSpaceState>(cmd+sizeof(growth)-1);return;
+        }
+    }
+    if(NetStrEq(cmd,"pte hash legacy"))op=PteHashCommand::Legacy;
+    else if(NetStrEq(cmd,"pte hash mixed"))op=PteHashCommand::Mixed;
+    else if(NetStrEq(cmd,"pte hash occupancy"))op=PteHashCommand::Occupancy;
+    else if(!NetStrEq(cmd,"pte hash status"))valid=false;
+    if(!valid){DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;}
+    PteHashSnapshot s{};
+    const bool ok=VmmPteHash(op,s);
+    BridgeReply r;
+    r.text("{\"pte_hash_api\":1,\"ok\":");r.text(ok?"true":"false");
+    r.text(",\"mode\":");r.quoted(s.mixed?"mixed":"legacy");
+    r.text(",");r.field("generation",s.generation);
+    r.text(",\"timing_phase\":");r.quoted(PtePhaseName(s.timingPhase));
+    r.text(",");r.field("timing_generation",s.timingGeneration);
+    if(op==PteHashCommand::Occupancy){
+        r.text(",");r.field("live",s.occupancy.live);
+        r.text(",");r.field("empty",s.occupancy.empty);
+        r.text(",");r.field("peak",s.occupancy.peak);
+        r.text(",");r.field("installs",s.occupancy.installs);
+        r.text(",");r.field("removals",s.occupancy.removals);
+    }
+    r.text("}\n");r.send();
+}
+
+static void DebugPteTimingCommand(const char* cmd,uint32_t len) {
+    if(!DebugChannelReplyAuthenticated()){
+        DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
+    }
+    PteTimingCommand op=PteTimingCommand::Status;
+    uint64_t expected=0;
+    bool valid=true;
+    for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+    if(NetStrEq(cmd,"pte timing arm"))op=PteTimingCommand::Arm;
+    else if(!NetStrEq(cmd,"pte timing status")){
+        constexpr char stop[]="pte timing stop ",clear[]="pte timing clear ";
+        const char* arg=nullptr;
+        if(StrStartsWith(cmd,stop)){op=PteTimingCommand::Stop;arg=cmd+sizeof(stop)-1;}
+        else if(StrStartsWith(cmd,clear)){op=PteTimingCommand::Clear;arg=cmd+sizeof(clear)-1;}
+        if(!arg || *arg=='0' || !ParseCoreLiveDecimal(arg,expected) || *arg)valid=false;
+    }
+    if(!valid){DebugChannelSend("{\"error\":\"invalid pte timing command\"}\n");return;}
+    PteTimingSnapshot s{};
+    const bool ok=VmmPteTiming(op,expected,s);
+    // The snapshot was copied before formatting. No bridge work under the lock.
+    BridgeReply r;
+    r.text("{\"pte_timing_api\":1,\"ok\":");r.text(ok?"true":"false");
+    r.text(",\"phase\":");r.quoted(PtePhaseName(s.phase));
+    r.text(",");r.field("generation",s.generation);
+    r.text(",");r.field("duration_limit_ns",PteTimingDurationNs);
+    r.text(",");r.field("read_limit",PteTimingReads);
+    r.text(",");r.field("range_limit",PteTimingRanges);
+    r.text(",");r.field("range_lookup_limit",PteTimingRangeLookups);
+    r.text(",");r.field("start_ns",s.startNs);
+    r.text(",");r.field("finished_ns",s.finishedNs);
+    r.text(",");r.field("reads_closed_ns",s.readsClosedNs);
+    r.text(",");r.field("ranges_closed_ns",s.rangesClosedNs);
+    r.text(",\"dropped_interval\":");r.text(s.droppedInterval?"true":"false");
+    r.text(",\"partial_range\":");r.text(s.partialRange?"true":"false");
+    const auto row=[&](const char* name,const PteTimingRow& d){
+        r.text(",");r.quoted(name);r.text(":{");r.field("locks",d.locks);
+        r.text(",");r.field("acquire_ns",d.acquireNs);r.text(",");r.field("max_acquire_ns",d.maxAcquireNs);
+        r.text(",");r.field("hold_ns",d.holdNs);r.text(",");r.field("max_hold_ns",d.maxHoldNs);
+        r.text(",");r.field("lookups",d.lookups);r.text(",");r.field("lookup_ns",d.lookupNs);
+        r.text(",");r.field("max_lookup_ns",d.maxLookupNs);r.text(",");r.field("probes",d.probes);
+        r.text(",");r.field("max_probes",d.maxProbes);r.text(",");r.field("ge16",d.ge16);
+        r.text(",");r.field("ge64",d.ge64);r.text(",");r.field("ge256",d.ge256);r.text("}");
+    };
+    row("read_no_escape",s.plain);row("read_escape",s.escaped);row("range",s.range);
+    r.text("}\n");r.send();
+}
+
 static void DebugRuntimeHistory(unsigned cpu,bool rows)
 {
     RuntimeHistorySnapshot s{};
@@ -7055,6 +7212,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         char report[768];
         HeapTimingFormat(report, sizeof(report));
         DebugChannelSend(report);
+    }
+    else if (StrStartsWith(cmd,"pte timing ")) {
+        DebugPteTimingCommand(cmd,len);
+    }
+    else if (StrStartsWith(cmd,"pte hash ")) {
+        DebugPteHashCommand(cmd,len);
     }
     else if (NetStrEq(cmd, "mapping timing on") || NetStrEq(cmd, "mapping timing off") ||
              NetStrEq(cmd, "mapping timing reset") || NetStrEq(cmd, "mapping timing status")) {

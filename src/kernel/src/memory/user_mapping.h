@@ -20,6 +20,7 @@ struct UserMappingRequest {
     // x86-64 MAP_32BIT placement constraint, ignored for exact-address requests.
     // This constrains the gap search rather than moving the ordinary cursor.
     bool low32 = false;
+    [[no_unique_address]] ActiveMappingGrowth::Source method{};
 };
 int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMappingRequest& request);
 int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length);

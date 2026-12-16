@@ -1,6 +1,7 @@
 // Host tests for the RTX monitor standby state machine (nv_display_standby.h)
 // against a mock DP sink (AUX/DPCD power + lane status) and retrain tiers.
 #include "nv_display_standby.h"
+#include "nv_direct_admission.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +86,55 @@ using Machine = DisplayStandby<MockOps>;
 static void Run(Machine& m, MockOps& ops, uint64_t& now, uint64_t ms, uint64_t seq, bool inhibited = false)
 {
     for (uint64_t end = now + ms; now < end; now += 100) m.Tick(ops, now, seq, inhibited);
+}
+
+static void DirectPolicyAcrossStandby()
+{
+    Machine m; MockOps ops;
+    uint64_t now=1000;
+    DirectAdmission policy;
+    policy.Observe(7,8);
+    CHECK(policy.Enable(7,8,3,0,0));
+    unsigned probes=0;
+    auto refresh=[&](DirectAdmission& p,uint32_t paused=0,bool idle=false) {
+        const uint32_t unavailable=m.BlankedMask()|paused;
+        p.RefreshDisplay(7,8,3u&~unavailable,0,0,0,now,m,unavailable,paused,idle,
+            [&](unsigned h){
+                ++probes;
+                // Standby pauses the sink, not the underlying presenter or HPD.
+                return ops.sink[h].eligible && ops.sink[h].hpd;
+            });
+    };
+    m.SetTimeout(ops,600,now);
+    m.SetEnabled(ops,true,now);
+    Run(m,ops,now,601000,1);
+    CHECK(m.BlankedMask()==3 && m.OwnedMask()==3);
+    refresh(policy);
+    CHECK(policy.standbyPending && !policy.Admit(7,8));
+    for(unsigned fault=0;fault<4;++fault) {
+        auto failed=policy;
+        ops.sink[0].hpd=fault!=0;
+        ops.sink[1].eligible=fault!=1;
+        refresh(failed,fault==2?1:0,fault==3);
+        CHECK(failed.phase==DirectAdmissionPhase::Uncertain && !failed.standbyPending);
+        const unsigned before=probes;
+        refresh(failed);
+        CHECK(before==probes);
+    }
+    m.requestWake=1;
+    Run(m,ops,now,1000,1);
+    CHECK(m.BlankedMask()==2 && m.OwnedMask()==3);
+    refresh(policy);
+    CHECK(policy.standbyPending && !policy.Admit(7,8));
+    m.requestWake=2;
+    Run(m,ops,now,1000,1);
+    CHECK(!m.BlankedMask() && m.OwnedMask()==3);
+    refresh(policy);
+    CHECK(policy.standbyPending && !policy.Admit(7,8));
+    Run(m,ops,now,7000,1);
+    CHECK(!m.OwnedMask() && m.heads[0].wakes==1 && m.heads[1].wakes==1);
+    refresh(policy);
+    CHECK(policy.Admit(7,8) && policy.generation==1 && !policy.affected);
 }
 
 static void IdleTimeoutAndInputWake()
@@ -265,6 +315,7 @@ static void LinkGood()
 int main()
 {
     LinkGood();
+    DirectPolicyAcrossStandby();
     IdleTimeoutAndInputWake();
     LinkKeptNeedsNoRetrain();
     InhibitHoldsIdle();

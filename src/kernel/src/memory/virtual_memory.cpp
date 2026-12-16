@@ -7,6 +7,8 @@
 #include "virtual_memory.h"
 #include "physical_memory.h"
 #include "pte_owner_sidecars.h"
+#include "pte_owner_timing.h"
+#include "tsc_clock.h"
 #include "serial.h"
 #include "spinlock.h"
 #include "vmalloc_arena.h"
@@ -51,8 +53,34 @@ static IrqSpinLock g_userPtLock;
 // Exact owners are keyed by L1 frame and slot. The kernel's shared upper
 // tables use a separate directory so the two page-table lock domains cannot
 // race. Kernel tables persist, while a user L1's sidecar retires with its frame.
-static PteOwnerSidecars g_userOwnerSidecars, g_kernelOwnerSidecars;
+static PteOwnerSidecars::MixedIndex g_userMixedIndex;
+// Why: radix is the default since T27 measured 46 vs 3.6 updates/s at Withers once sidecars accumulate.
+// `pte hash legacy` (authenticated) still selects the old hash at runtime.
+static PteOwnerSidecars g_userOwnerSidecars(g_userMixedIndex,true);
+static PteOwnerSidecars g_kernelOwnerSidecars;
 static_assert(PteOwnerSidecars::Escape==PTE_OWNER_ESCAPE);
+#include "pte_owner_timing.inc"
+
+bool VmmPteHash(PteHashCommand command,PteHashSnapshot& out) {
+    static uint64_t generation=0;
+    const auto irq=IrqSpinLockAcquire(&g_userPtLock);
+    bool ok=command==PteHashCommand::Status || command==PteHashCommand::Occupancy;
+    if((command==PteHashCommand::Legacy || command==PteHashCommand::Mixed) &&
+       g_ptTiming.phase==PteTimingPhase::Idle){
+        // Both indexes remain populated. Never walk or reorder them on a switch.
+        const bool mixed=command==PteHashCommand::Mixed;
+        if(mixed==g_userOwnerSidecars.Mixed())ok=true;
+        else if(generation!=~uint64_t(0) && g_userOwnerSidecars.SetMixed(mixed)){
+            ++generation;
+            ok=true;
+        }
+    }
+    out={generation,g_ptTiming.generation,g_ptTiming.phase,g_userOwnerSidecars.Mixed(),
+         g_userOwnerSidecars.UserOccupancy()};
+    IrqSpinLockRelease(&g_userPtLock,irq);
+    return ok;
+}
+
 // The kernel's PML4 physical address, captured at init time.
 static PhysicalAddress g_kernelCR3{};
 static uint64_t g_directMapEnd;
@@ -274,10 +302,15 @@ bool VmmHostOwnerSlotPresent(PageTable pt,VirtualAddress address) {
 }
 #endif
 static VmmOwnedLeaf CaptureOwnedLeaf(const uint64_t* entry,uint64_t raw,
-                                    PteOwnerSidecars& sidecars=g_userOwnerSidecars) {
+                                    PteOwnerSidecars& sidecars=g_userOwnerSidecars,bool observe=false) {
     auto owner=static_cast<uint16_t>((raw&PTE_PID_MASK)>>PTE_PID_SHIFT);
-    if(VmmLeafBacked(raw) && owner==PteOwnerSidecars::Escape &&
-       !sidecars.Read(OwnerTable(entry),OwnerSlot(entry),owner))__builtin_trap();
+    if(VmmLeafBacked(raw) && owner==PteOwnerSidecars::Escape) {
+        // Test the directory first. The kernel lock does not guard g_ptInterval.
+        const bool timed=observe && &sidecars==&g_userOwnerSidecars && g_ptInterval.acquired && !g_ptInterval.partial;
+        const auto table=OwnerTable(entry);
+        const auto slot=OwnerSlot(entry);
+        if(!(__builtin_expect(timed,0)?PteRead(sidecars,table,slot,owner):sidecars.Read(table,slot,owner)))__builtin_trap();
+    }
     return {raw,owner};
 }
 // Caller holds the corresponding page-table lock. Empty sidecars survive
@@ -627,13 +660,22 @@ VmmMapResult VmmTryMapPage(PageTable pt, VirtualAddress virtAddr,
 }
 
 PhysicalAddress VmmLeafPhysical(uint64_t leaf) { return PhysicalAddress(leaf & PHYS_MASK); }
-VmmOwnedLeaf VmmReadOwnedLeaf(PageTable pt, VirtualAddress address) {
-    IrqSpinLock& lock = PageTableLock(pt,address);
+// Keep the ordinary hot path free of the clock, probe and reducer calls.
+template<bool Observe>
+static VmmOwnedLeaf ReadOwnedLeafCore(PageTable pt,VirtualAddress address,IrqSpinLock& lock,PteStart timing) {
     uint64_t irq = IrqSpinLockAcquire(&lock);
+    if constexpr(Observe)PteEnter(timing,false);
     bool large = false;
     auto* entry = WalkToPtr(pt,address,false,0,&large);
-    auto leaf = !large && entry ? CaptureOwnedLeaf(entry,*entry,OwnerDirectory(lock)) : VmmOwnedLeaf{};
+    auto leaf = !large && entry ? CaptureOwnedLeaf(entry,*entry,OwnerDirectory(lock),Observe) : VmmOwnedLeaf{};
+    if constexpr(Observe)PteLeave(timing,false);
     IrqSpinLockRelease(&lock,irq); return leaf;
+}
+VmmOwnedLeaf VmmReadOwnedLeaf(PageTable pt, VirtualAddress address) {
+    IrqSpinLock& lock = PageTableLock(pt,address);
+    const auto timing=&lock==&g_userPtLock?PteBegin(false):PteStart{};
+    if(__builtin_expect(timing.ticket!=0,0))return ReadOwnedLeafCore<true>(pt,address,lock,timing);
+    return ReadOwnedLeafCore<false>(pt,address,lock,{});
 }
 uint64_t VmmReadLeaf(PageTable pt, VirtualAddress address) {return VmmReadOwnedLeaf(pt,address).raw;}
 
@@ -795,7 +837,7 @@ static bool WalkLeafRange(uint64_t* table, unsigned level, uint64_t base,
             if (!WalkLeafRange(child,level-1,address,low,high,detach,context,count,update,atomicUpdate,updateOwnsStore)) return false;
         } else {
             ++count;
-            const auto captured=CaptureOwnedLeaf(&table[i],leaf);
+            const auto captured=CaptureOwnedLeaf(&table[i],leaf,g_userOwnerSidecars,true);
             if (detach) {
                 detach->retire(VirtualAddress(address),captured,context);
                 if (leaf & VMM_USER) PmmMapDec(VmmLeafPhysical(leaf));
@@ -809,7 +851,7 @@ static bool WalkLeafRange(uint64_t* table, unsigned level, uint64_t base,
                     uint64_t expected=leaf;
                     for (;;) {
                         if (((expected^leaf)&~(VMM_ACCESSED|VMM_DIRTY))!=0) __builtin_trap();
-                        const auto current=CaptureOwnedLeaf(&table[i],expected);
+                        const auto current=CaptureOwnedLeaf(&table[i],expected,g_userOwnerSidecars,true);
                         const uint64_t updated=update(VirtualAddress(address),current,context);
                         if (updated==expected) break;
                         if (__atomic_compare_exchange_n(&table[i],&expected,updated,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
@@ -1029,9 +1071,12 @@ bool VmmCountRangeLeaves(PageTable pt, uint64_t begin, uint64_t end, uint64_t* c
 {
     if (!count || !ValidLeafRange(pt,begin,end)) return false;
     *count = 0;
+    const auto timing=PteBegin(true);
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
+    if(timing.ticket)PteEnter(timing,true);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,*count);
+    if(timing.ticket)PteLeave(timing,true);
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
 }
@@ -1045,7 +1090,9 @@ bool VmmCollectRangeAddresses(PageTable pt, uint64_t begin, uint64_t end,
                               uint64_t* addresses, uint64_t capacity, uint64_t* count) {
     if (!count || (capacity && !addresses) || !ValidLeafRange(pt,begin,end)) return false;
     *count = 0;
+    const auto timing=PteBegin(true);
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
+    if(timing.ticket)PteEnter(timing,true);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t required = 0;
     bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,required,nullptr) && required <= capacity;
@@ -1053,6 +1100,7 @@ bool VmmCollectRangeAddresses(PageTable pt, uint64_t begin, uint64_t end,
         CollectAddresses collected{addresses,0};
         result = WalkLeafRange(table,4,0,begin,end,nullptr,&collected,*count,CollectAddress);
     }
+    if(timing.ticket)PteLeave(timing,true);
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
 }
@@ -1061,7 +1109,9 @@ bool VmmDetachRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t capacit
 {
     if (!retire || !count || !ValidLeafRange(pt,begin,end)) return false;
     *count = 0;
+    const auto timing=PteBegin(true);
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
+    if(timing.ticket)PteEnter(timing,true);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t required = 0;
     bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,required,nullptr) && required <= capacity;
@@ -1076,6 +1126,7 @@ bool VmmDetachRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t capacit
         // retired references and the existing remote shootdown obligation.
         if(detach.reloadCr3)DetachInvalidateRoot(detach.reloadCr3);
     }
+    if(timing.ticket)PteLeave(timing,true);
     IrqSpinLockRelease(&g_userPtLock,irq);
     return result;
 }
@@ -1098,7 +1149,9 @@ bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protec
                      VmmPrivateLeafQuery query, void* context, uint64_t* touched) {
     if (touched) *touched=0;
     if ((protection & ~7u) || !ValidLeafRange(pt,begin,end)) return false;
+    const auto timing=PteBegin(true);
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
+    if(timing.ticket)PteEnter(timing,true);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t count = 0; ProtectLeaves update{protection,query,context};
     bool result = WalkLeafRange(table,4,0,begin,end,nullptr,nullptr,count,nullptr);
@@ -1107,6 +1160,7 @@ bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protec
         if (!WalkLeafRange(table,4,0,begin,end,nullptr,&update,count,ProtectLeaf,true)) __builtin_trap();
         if (touched) *touched=count;
     }
+    if(timing.ticket)PteLeave(timing,true);
     IrqSpinLockRelease(&g_userPtLock,irq); return result;
 }
 

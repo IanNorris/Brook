@@ -3376,7 +3376,10 @@ int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::Brook
         const uint64_t now=ApicTickCount();
         using nvdisp::DirectAdmissionPhase;
         static_assert(unsigned(DirectAdmissionPhase::Uncertain)==BROOK_GPU_NV_DIRECT_UNCERTAIN);
-        g_directAdmission.Refresh(owner,display,usable,held,uncertain,replacements,now);
+        static_assert(NvGlassHeads==decltype(g_standby)::kHeads);
+        g_directAdmission.RefreshDisplay(owner,display,usable,held,uncertain,replacements,now,
+            g_standby,unavailable,NvGlassPausedHeadMask(),DpIdleBlankedAux()!=~0u,
+            [](unsigned h){return NvGlassUsableLocked(h) && StandbyOps{}.Eligible(h);});
         if(observer && observer!=owner)return -116;
         int64_t rc=0;
         if(observer && provisioned) {
@@ -3484,7 +3487,7 @@ int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const 
         if (free<0) return -11;
         NvPrimeRef(prime);
         g_directScanout[head][free]={prime,client,address,
-            WmCaptureProtectionEpoch()?0:epoch,SessionLockCaptureEpoch(),f.flipLogN,stride,uint8_t(blockHeight)};
+            WmCaptureProtectionEpoch()?0:epoch,SessionLockCaptureEpoch(),f.flipLogN,stride,NvCeVideoBlockHeight(block,blockHeight)};
         g_directAdmission.NoteClient(head);
         if (f.PresentClient(LiveFlipper::kFirstClient+free,image)<0) {
             // A channel failure may have reached scanout. Confirm fallback
@@ -3681,7 +3684,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             NvGlassLogRefusal(NvGlassRefusal::SourceModifier,NvGlassStage::Present,-22,head);
             return -22;
         }
-        blockHeight=heightLog2+1;
+        blockHeight=NvCeVideoBlockHeight(true,heightLog2);
     }else{
         const uint64_t extent=uint64_t(height-1)*stride+width*4;
         if(!NvPrimeLinearVram(prime,extent,&video) || !video ||

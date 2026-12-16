@@ -31,10 +31,12 @@ uint8_t g_signer[32]{};
 bool g_hasSigner = false;
 bool g_trialXwaylandDri3 = false;
 bool g_extraScanoutTrial = false;
+bool g_directScanoutTrial = false;
 features::Trial2cPreset g_trial2c = features::Trial2cPreset::None;
 #if defined(BROOK_NV_GSP) && defined(BROOK_RTX_PAIRING_RUNTIME) && !defined(BROOK_RTX_PAIRING_INERT_FIXTURE)
 bool g_trial2cBoot = false;
 bool g_trial2cConfirmedAttended = false;
+bool g_trial2cManagedRoot = false;
 uint32_t g_trial2cRawSet = 0;
 uint32_t g_trial2cRawTrial = 0;
 bool g_trial2cLoaderFeatures = false;
@@ -190,6 +192,7 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
         g_trial2cLoaderFeatures = (protocol->timing.flags & BootTimingFeatureFiles) != 0;
     }
     g_trial2cBoot = features::Trial2cBootScope(protocol);
+    g_trial2cManagedRoot = features::Trial2cManagedRootScope(protocol);
     g_trial2cConfirmedAttended = features::Trial2cConfirmedAttendedScope(protocol,
         features::Trial2cPreset::AttendedFour);
 #endif
@@ -226,19 +229,30 @@ void BootFeaturesInspect() {
     g_trial2cBoot |= g_trial2cConfirmedAttended && arm == features::Trial2cPreset::AttendedFour;
     g_trial2c = g_trial2cBoot && coexistence == ImageMarker::Unit && preset == ImageMarker::Unit
         ? arm : features::Trial2cPreset::None;
-    const auto logTrial = [&] { LogTrial2cGate(preset, coexistence); };
+    const auto direct = ReadImageMarker(features::kDirectScanoutTrialMarker);
+    const auto finishTrial = [&] {
+        LogTrial2cGate(preset, coexistence);
+        g_directScanoutTrial = features::DirectScanoutTrialEligible(g_effective, g_trial2c, g_status.safe,
+            g_trial2cManagedRoot, g_extraScanoutTrial, direct == ImageMarker::Unit);
+        if (direct != ImageMarker::Missing) {
+            const auto value = BootFeatureOverride(features::kDirectScanoutTrialFlag, features::Platform::Nvidia);
+            KPrintf("features: direct scanout trial marker=%s managed_root=%u image_default=%u effective=%u\n",
+                    MarkerLabel(direct), unsigned(g_trial2cManagedRoot), unsigned(g_directScanoutTrial),
+                    unsigned(features::Matches(value, "on")));
+        }
+    };
 #else
-    const auto logTrial = [] {};
+    const auto finishTrial = [] {};
 #endif
     g_hasSigner = ReadSigner(g_signer);
     g_status.signedRequests = g_hasSigner;
     if (!g_present) {
-        logTrial();
+        finishTrial();
         return;
     }
     g_status.safe = g_status.safe || g_files.safe != 0;
     if (g_status.safe) {
-        logTrial();
+        finishTrial();
         KPrintf("features: safe boot requested; using image defaults\n");
         return;
     }
@@ -268,7 +282,7 @@ void BootFeaturesInspect() {
         inspected.proposal.generation && g_effective.generation == inspected.proposal.generation)
         g_attempt = inspected.journal;
     KPrintf("features: selected=%lu\n", static_cast<unsigned long>(g_effective.generation));
-    logTrial();
+    finishTrial();
 }
 bool BootFeatureXwaylandDri3Requested()
 {
@@ -279,7 +293,7 @@ bool BootFeatureXwaylandDri3Requested()
 
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
     return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Boot, g_trial2c, g_status.safe,
-                                      g_extraScanoutTrial);
+                                      g_extraScanoutTrial, g_directScanoutTrial);
 }
 features::Text BootFeatureRuntimeInitial(const char* name, features::Platform platform) {
     return features::Trial2cBootValue(g_effective, name, platform, features::Phase::Runtime, g_trial2c, g_status.safe,
@@ -403,7 +417,8 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
 #endif
     const auto trialImage = Trial2cImageDefault(flag.name, nvidia ? Platform::Nvidia : Platform::Any,
                                                flag.phase, supported && !status.safe ? g_trial2c : Trial2cPreset::None,
-                                               supported && !status.safe && g_extraScanoutTrial);
+                                               supported && !status.safe && g_extraScanoutTrial,
+                                               supported && !status.safe && g_directScanoutTrial);
     if (trialImage.data) {
         CopyText(row.image_default, trialImage);
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;

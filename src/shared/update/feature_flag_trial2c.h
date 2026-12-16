@@ -55,16 +55,23 @@ inline constexpr Trial2cSetting kTrial2cSettings[] = {
     {"nv-glass-import-cache", "on", Trial2cPreset::None},
 };
 
-// An attended four-feature trial keeps its baseline when the exact managed
-// ROOT is later confirmed. Other legacy selectors keep their prior scope.
-inline bool Trial2cConfirmedAttendedScope(const BootProtocol* protocol, Trial2cPreset preset)
+inline bool Trial2cManagedRootScope(const BootProtocol* protocol)
 {
-    if (preset != Trial2cPreset::AttendedFour || !BootHasBootStick(protocol)) return false;
+    if (!BootHasBootStick(protocol)) return false;
     const auto& stick = protocol->bootStick;
     constexpr uint32_t otherRoutes = BootTimingCatalog | BootTimingRecovery |
                                      BootTimingGuardSlot | BootTimingGuardEmergency;
     return stick.volumeValid == 1 && stick.set == (BROOK_STICK_ROOT | BROOK_STICK_MANAGED) &&
-           stick.trial == BROOK_STICK_TRIAL_NONE && !(protocol->timing.flags & otherRoutes);
+           (stick.trial == BROOK_STICK_TRIAL_NONE || stick.trial == BROOK_STICK_TRIAL_STARTED) &&
+           !(protocol->timing.flags & otherRoutes);
+}
+
+// An attended four-feature trial keeps its baseline when the exact managed
+// ROOT is later confirmed. Other legacy selectors keep their prior scope.
+inline bool Trial2cConfirmedAttendedScope(const BootProtocol* protocol, Trial2cPreset preset)
+{
+    return preset == Trial2cPreset::AttendedFour && Trial2cManagedRootScope(protocol) &&
+           protocol->bootStick.trial == BROOK_STICK_TRIAL_NONE;
 }
 
 inline bool Trial2cBootScope(const BootProtocol* protocol)
@@ -93,15 +100,17 @@ inline bool Trial2cBootScope(const BootProtocol* protocol)
 // marker: no change. A journal value and safe boot still win (Trial2cBootValue).
 inline constexpr char kExtraScanoutTrialMarker[] = "/etc/nv-glass-extra-scanout-trial";
 inline constexpr char kExtraScanoutTrialFlag[] = "nv-glass-extra-scanout";
+inline constexpr char kDirectScanoutTrialMarker[] = "/etc/nv-glass-direct-scanout-trial";
+inline constexpr char kDirectScanoutTrialFlag[] = "nv-glass-direct-scanout";
 
 inline bool UnitMarkerBytes(const char* bytes, uint64_t count)
 {
     return count == 2 && bytes[0] == '1' && bytes[1] == '\n';
 }
 
-inline Text ExtraScanoutTrialDefault(const Text& key, Platform platform, Phase phase)
+inline Text ScanoutTrialDefault(const Text& key, Platform platform, Phase phase, bool direct)
 {
-    if (!Matches(key, kExtraScanoutTrialFlag)) return {};
+    if (!Matches(key, kExtraScanoutTrialFlag) && !(direct && Matches(key, kDirectScanoutTrialFlag))) return {};
     const auto index = Lookup(key);
     if (index == kFlagCount) return {};
     const auto& flag = kFlags[index];
@@ -110,12 +119,13 @@ inline Text ExtraScanoutTrialDefault(const Text& key, Platform platform, Phase p
 }
 
 inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase, Trial2cPreset preset,
-                                bool extraScanoutTrial = false)
+                                bool extraScanoutTrial = false, bool directScanoutTrial = false)
 {
     const Text key{name, Length(name)};
     if (extraScanoutTrial) {
-        const auto extra = ExtraScanoutTrialDefault(key, platform, phase);
-        if (extra.data) return extra;
+        const auto scanout = ScanoutTrialDefault(key, platform, phase,
+            directScanoutTrial && preset == Trial2cPreset::AttendedFour);
+        if (scanout.data) return scanout;
     }
     if (preset == Trial2cPreset::None) return {};
     if (preset == Trial2cPreset::AttendedFour &&
@@ -131,11 +141,22 @@ inline Text Trial2cImageDefault(const char* name, Platform platform, Phase phase
 }
 
 inline Text Trial2cBootValue(const Config& journal, const char* name, Platform platform,
-                             Phase phase, Trial2cPreset preset, bool safe, bool extraScanoutTrial = false)
+                             Phase phase, Trial2cPreset preset, bool safe, bool extraScanoutTrial = false,
+                             bool directScanoutTrial = false)
 {
     if (safe) return {};
     const auto saved = BootOverride(journal, name, platform, phase);
-    return saved.data ? saved : Trial2cImageDefault(name, platform, phase, preset, extraScanoutTrial);
+    return saved.data ? saved : Trial2cImageDefault(name, platform, phase, preset, extraScanoutTrial, directScanoutTrial);
+}
+
+// Only the attended managed ROOT can add direct scanout to its signed extra-slot
+// baseline. Resolve the prerequisite after journal selection so a saved Off wins.
+inline bool DirectScanoutTrialEligible(const Config& journal, Trial2cPreset preset, bool safe,
+                                      bool managedRoot, bool extraMarker, bool directMarker)
+{
+    return managedRoot && directMarker && extraMarker && preset == Trial2cPreset::AttendedFour &&
+           Matches(Trial2cBootValue(journal, kExtraScanoutTrialFlag, Platform::Nvidia, Phase::Boot,
+                                    preset, safe, extraMarker), "on");
 }
 
 } // namespace brook::features
