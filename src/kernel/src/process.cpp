@@ -1007,7 +1007,8 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     proc->addressSpace->programBreakHigh = proc->elf.programBreakHigh;
     // Keep mmap beyond both the loaded image and its reserved brk range.
     uint64_t mmapFloor = (proc->elf.programBreakHigh + 16 * 1024 * 1024 + 4095) & ~uint64_t{4095};
-    proc->addressSpace->mmapNext = mmapFloor > USER_MMAP_BASE ? mmapFloor : USER_MMAP_BASE;
+    proc->addressSpace->mmapFloor = mmapFloor > USER_MMAP_BASE ? mmapFloor : USER_MMAP_BASE;
+    proc->addressSpace->mmapNext = proc->addressSpace->mmapFloor;
 
     // Load dynamic linker if the ELF specifies PT_INTERP.
     uint64_t interpEntry = 0;
@@ -1919,7 +1920,8 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     proc->addressSpace->programBreakHigh = proc->elf.programBreakHigh;
     // Keep mmap beyond both the loaded image and its reserved brk range.
     uint64_t mmapFloor = (proc->elf.programBreakHigh + 16 * 1024 * 1024 + 4095) & ~uint64_t{4095};
-    proc->addressSpace->mmapNext = mmapFloor > USER_MMAP_BASE ? mmapFloor : USER_MMAP_BASE;
+    proc->addressSpace->mmapFloor = mmapFloor > USER_MMAP_BASE ? mmapFloor : USER_MMAP_BASE;
+    proc->addressSpace->mmapNext = proc->addressSpace->mmapFloor;
 
     // Load dynamic linker if the ELF specifies PT_INTERP.
     uint64_t interpEntry = 0;

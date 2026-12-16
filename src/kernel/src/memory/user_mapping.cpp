@@ -113,6 +113,7 @@ bool UserMappingClone(Process* actor, AddressSpaceState* source, AddressSpaceSta
         destination->programBreak=source->programBreak;
         destination->programBreakLow=source->programBreakLow;
         destination->programBreakHigh=source->programBreakHigh;
+        destination->mmapFloor=source->mmapFloor;
         destination->mmapNext=source->mmapNext;
         memcpy(destination->savedAuxv,source->savedAuxv,sizeof(source->savedAuxv));
         destination->savedAuxvWords=source->savedAuxvWords;
@@ -420,15 +421,22 @@ static uint64_t PickMappingAddress(AddressSpaceState* space, const UserMappingRe
     const uint64_t limit=request.low32?0x80000000ULL:USER_MMAP_END;
     if(request.length>limit-USER_MMAP_BASE)return 0;
     uint64_t start = request.hint >= USER_MMAP_BASE && request.hint < limit ?
-        request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapNext;
+        request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapFloor;
     if (start < USER_MMAP_BASE || start >= limit) start = USER_MMAP_BASE;
-    auto found = MappingRangeFindGap(space->ranges,start,request.length,USER_MMAP_BASE,limit);
-    return found ? found : MappingRangeFindGap(space->ranges,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
+    // Holes whose unmap shootdown is still in flight are skipped, so a new
+    // mapping never shares an address with a stale remote translation.
+    // Known limit: if every fitting hole is pending (possible in the small
+    // MAP_32BIT band), this fails with ENOMEM until the flush completes
+    // instead of waiting for it.
+    auto found = AddressSpaceFindSettledGap(space,start,request.length,USER_MMAP_BASE,limit);
+    return found ? found : AddressSpaceFindSettledGap(space,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
 }
 // Some mappings, such as the initial user image, can have leaves without a
-// MappingRange. Call under the address-space mutation lock.
+// MappingRange. A hole whose unmap shootdown is pending is also occupied:
+// another CPU may still reach the old frames there. Call under AS mutation.
 static bool ExactMappingOccupied(AddressSpaceState* space,uint64_t begin,uint64_t end) {
     if (MappingRangeFindGap(space->ranges,begin,end-begin,begin,end)!=begin) return true;
+    if (AddressSpaceFlushPending(space,begin,end)) return true;
     uint64_t leaves=0;
     return !VmmCountRangeLeaves(space->pageTable,begin,end,&leaves) || leaves!=0;
 }
@@ -529,9 +537,11 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
                     return failure.Fail("exact-address-occupied",-17);
                 break;
             }
-            if(MappingRangeFindGap(space->ranges,address,request.length,address,end)==address) break;
-            // Another mapper claimed the gap during preparation. Keep the
-            // prepared pages and choose a fresh address under mutation.
+            if(MappingRangeFindGap(space->ranges,address,request.length,address,end)==address &&
+               !AddressSpaceFlushPending(space,address,end)) break;
+            // Another mapper claimed the gap during preparation, or mapped and
+            // unmapped it with its shootdown still pending. Keep the prepared
+            // pages and choose a fresh address under mutation.
             address=PickMappingAddress(space,request);
             if(!address)return failure.Fail("address-gap",-12);
             end=address+request.length;
@@ -902,6 +912,9 @@ int64_t UserMappingBreak(Process* actor,AddressSpaceState* space,uint64_t reques
         if (growth) {
             for (auto* node=MappingRangeFirstEndingAfter(space->ranges,oldEnd);node && node->range.begin<newEnd;node=node->next)
                 if (node->range.end>oldEnd) return static_cast<int64_t>(previous);
+            // As for mremap: never grow over a hole whose shootdown is pending.
+            // The generation recheck after preparation keeps this valid.
+            if (AddressSpaceFlushPending(space,oldEnd,newEnd)) return static_cast<int64_t>(previous);
             const auto* tail=MappingRangeFind(space->ranges,oldEnd-1);
             if (tail && tail->end==oldEnd && tail->kind==MappingKind::Heap && tail->protection==3 &&
                 tail->maximumProtection==7 && tail->leafOwnership==MappingLeafOwnership::Managed &&
@@ -961,6 +974,10 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
             inPlace=newLength<=0x0000800000000000ULL-source;
             for (auto* node=space->ranges.head;inPlace && node && node->range.begin<source+newLength;node=node->next)
                 if (node->range.begin>=oldEnd) { inPlace=false;break; }
+            // Growing into a hole whose unmap shootdown is pending would let
+            // stale remote translations reach the old frames. The commit
+            // revalidates the generation, so this decision-time check holds.
+            if (inPlace && AddressSpaceFlushPending(space,oldEnd,source+newLength)) inPlace=false;
             if (!inPlace) {
                 if (!(flags&mayMove)) return -12;
                 UserMappingRequest request{};request.length=newLength;
@@ -1014,6 +1031,9 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
         if(!destinationPaging.Capture(space,target,target+newLength) ||
            (newLength<oldLength && !tailPaging.Capture(space,source+newLength,oldEnd)))return -16;
         if (!operation.ReplaceMapping(target,target+newLength,&replacement,true)) continue;
+        // Other CPUs may still translate the source to frames now live at
+        // the target. The later source removal detaches nothing, so record it.
+        operation.CoverMovedLeaves(source,oldEnd);
         if (!VmmMoveRange(space->pageTable,source,source+movedLength,target)) KernelPanic("mapping: preflighted move failed");
         if (!operation.ReplaceMapping(source,oldEnd,nullptr,true)) KernelPanic("mapping: source retirement changed under lock");
         if(growing)growth.TransferLocked(snapshot.range);

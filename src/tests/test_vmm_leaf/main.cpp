@@ -1,5 +1,6 @@
 // Real VMM walks, locks and PTE transitions; platform/PMM are instrumented.
 // A delayed acknowledgement is modeled explicitly, not a hardware TLB test.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -824,6 +825,82 @@ static void rangeTableEdits() {
     MappingRangeDestroy(table);CHECK(heapAllocations==initialHeap);
     std::puts("MAPPING RANGES PASS split/offset/reservation/gaps/permissions/OOM/oracle=1000");
 }
+// Recomputes every subtree summary from scratch and returns the subtree's
+// (begin,end,largest internal gap), checking the stored copy on the way up.
+struct GapSummary { uint64_t begin,end,largestGap; };
+static GapSummary checkGapSummaries(const MappingRangeNode* node) {
+    GapSummary summary{node->range.begin,node->range.end,0};
+    if(node->left) {
+        const auto lower=checkGapSummaries(node->left);
+        CHECK(lower.end<=node->range.begin);
+        summary.begin=lower.begin;
+        summary.largestGap=std::max(lower.largestGap,node->range.begin-lower.end);
+    }
+    if(node->right) {
+        const auto upper=checkGapSummaries(node->right);
+        CHECK(upper.begin>=node->range.end);
+        summary.end=upper.end;
+        summary.largestGap=std::max({summary.largestGap,upper.largestGap,upper.begin-node->range.end});
+    }
+    CHECK(node->subtreeBegin==summary.begin && node->subtreeEnd==summary.end &&
+          node->subtreeLargestGap==summary.largestGap);
+    return summary;
+}
+// The forward list walk that MappingRangeFindGap used before the gap index.
+static uint64_t linearFindGap(const MappingRangeTable& table,uint64_t hint,uint64_t length,
+                              uint64_t floor,uint64_t ceiling) {
+    if(!length || (length&4095) || floor>=ceiling || length>ceiling-floor) return 0;
+    uint64_t start=hint>=floor && hint<ceiling ? hint : floor;
+    start=(start+4095)&~uint64_t{4095};
+    for(auto* node=table.head;node;node=node->next) {
+        if(node->range.end<=start) continue;
+        if(node->range.begin>=start && node->range.begin-start>=length) break;
+        start=node->range.end;
+        if(start>ceiling || length>ceiling-start) return 0;
+    }
+    return start<=ceiling && length<=ceiling-start ? start : 0;
+}
+// Randomized insert/remove/split/extend edits over 1024 pages. After every
+// edit the index summaries must match a recomputation, and the indexed gap
+// search must agree with the linear reference for many random queries.
+static void rangeGapIndex() {
+    const auto initialHeap=heapAllocations.load();
+    constexpr unsigned Pages=1024,Rounds=4000,QueriesPerRound=16;
+    MappingRangeTable table{};
+    uint32_t random=0x9e3779b9;
+    auto next=[&]{random^=random<<13;random^=random>>17;random^=random<<5;return random;};
+    auto pageAddress=[](unsigned page){return (uint64_t(page)+1)*pageSize;};
+    for(unsigned round=0;round<Rounds;++round) {
+        const unsigned begin=next()%Pages,end=begin+1+next()%std::min(64u,Pages-begin),operation=next()%5;
+        {
+            MappingRangePlan plan;CHECK(plan.Prepare(3));
+            if(operation<=1) {
+                auto inserted=rangeRecord(pageAddress(begin),pageAddress(end),nullptr);
+                (void)plan.Insert(table,inserted);
+            } else if(operation==2) {
+                CHECK(plan.Replace(table,pageAddress(begin),pageAddress(end)));
+            } else if(operation==3) {
+                (void)plan.Protect(table,pageAddress(begin),pageAddress(end),1);
+            } else if(const auto* range=MappingRangeFind(table,pageAddress(begin))) {
+                // Extend up to the next range so the in-place end edit is exercised.
+                const auto* following=MappingRangeAtOrAfter(table,range->end);
+                const uint64_t limit=following?following->begin:pageAddress(Pages);
+                if(limit>range->end) CHECK(plan.Extend(table,range->identity,range->end+(limit-range->end)/2/pageSize*pageSize+pageSize));
+            }
+        }
+        if(table.root) checkGapSummaries(table.root);
+        for(unsigned query=0;query<QueriesPerRound;++query) {
+            const uint64_t floor=pageAddress(next()%(Pages/2));
+            const uint64_t ceiling=floor+pageAddress(next()%(Pages/2+1));
+            const uint64_t hint=next()%4?pageAddress(next()%Pages)+(next()%2?13:0):0;
+            const uint64_t length=(1+next()%96)*pageSize;
+            CHECK(MappingRangeFindGap(table,hint,length,floor,ceiling)==linearFindGap(table,hint,length,floor,ceiling));
+        }
+    }
+    MappingRangeDestroy(table);CHECK(heapAllocations==initialHeap);
+    std::printf("MAPPING GAP INDEX PASS rounds=%u summaries/insert/remove/split/extend/queries=%u\n",
+                Rounds,Rounds*QueriesPerRound);
+}
 static void rangeLookupCache() {
     const auto heap=heapAllocations.load();MappingRangeTable first{},second{};
     auto put=[](MappingRangeTable& table,uint64_t begin,uint64_t end,uint32_t protection) {
@@ -892,6 +969,22 @@ static void rangeLookupBenchmark() {
         CHECK(sums[0]==sums[1]);
         const char* name=workload==0?"hot8":workload==1?"cycle1658":"hot8_replace256";
         std::printf("MAPPING LOOKUP BENCH workload=%s ranges=%u iterations=%u linear_ns=%.2f cached_ns=%.2f speedup=%.2f checksum=%lu\n",name,count,iterations,ns[0],ns[1],ns[0]/ns[1],static_cast<unsigned long>(sums[1]));
+    }
+    // Worst case for first-fit from the floor: every hole is one page, so a
+    // two-page request must pass all ranges before fitting after the last.
+    {
+        constexpr uint64_t floor=pageSize,ceiling=0x0000700000000000ULL,length=2*pageSize;
+        const uint64_t expected=2*count*pageSize;
+        uint64_t sums[2]={};double ns[2]={};
+        for(unsigned variant=0;variant<2;++variant) {
+            auto start=std::chrono::steady_clock::now();
+            for(unsigned i=0;i<iterations;++i)
+                sums[variant]+=variant?MappingRangeFindGap(table,0,length,floor,ceiling):linearFindGap(table,0,length,floor,ceiling);
+            ns[variant]=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-start).count()/iterations;
+        }
+        CHECK(sums[0]==sums[1] && sums[1]==expected*iterations);
+        std::printf("MAPPING GAP BENCH workload=first-fit-past-all ranges=%u iterations=%u linear_ns=%.2f indexed_ns=%.2f speedup=%.2f\n",
+                    count,iterations,ns[0],ns[1],ns[0]/ns[1]);
     }
     MappingRangeDestroy(table);
 }
@@ -1351,6 +1444,26 @@ static void bar1DeviceFaults() {
     CHECK(heapAllocations == beforeOOM && fixture.stats.retargets == 3 && fixture.drains == 1);
     CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(base)));
 
+    // A revoke detaches the alias, unlocks and then shoots down. A munmap in
+    // that window removes a range with no leaves left, so only the revoke's
+    // pending record keeps NOREPLACE (and placement) off the address.
+    {
+        Gate ack;pendingAcknowledgement=&ack;
+        std::thread revoker([&] {
+            KMutexLock(&fixture.aperture.lock);CHECK(fixture.Revoke(0));KMutexUnlock(&fixture.aperture.lock);
+        });
+        ack.wait(1);
+        CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(thirdSlot)));
+        CHECK(UserMappingRemove(&actor, space, thirdSlot, pageSize) == 0);
+        UserMappingRequest probe{};
+        probe.range = rangeRecord(0, pageSize, nullptr);
+        probe.length = pageSize;probe.hint = thirdSlot;probe.fixed = true;probe.noReplace = true;
+        CHECK(UserMappingCreate(&actor, space, probe) == -17);
+        pendingAcknowledgement = nullptr;ack.release();revoker.join();
+        CHECK(!space->pendingFlushes);
+        CHECK(UserMappingCreate(&actor, space, probe) == static_cast<int64_t>(thirdSlot));
+        CHECK(UserMappingRemove(&actor, space, thirdSlot, pageSize) == 0);
+    }
     KMutexLock(&fixture.aperture.lock);
     for (size_t slot = 0; slot < Bar1FaultFixture::Slots; ++slot) {
         CHECK(fixture.Revoke(slot));
@@ -1370,7 +1483,7 @@ static void bar1DeviceFaults() {
     VmmHostSetKernelRoot({});
     empty();
     CHECK(heapAllocations == 0);
-    std::puts("BAR1 FAULT PASS old-order panic/WC publication/hit/eviction/busy/stale/OOM");
+    std::puts("BAR1 FAULT PASS old-order panic/WC publication/hit/eviction/busy/stale/OOM/revoke-pending-hole");
 }
 
 static void failedCloneAcknowledgement() {
@@ -1536,7 +1649,7 @@ static void low32Mappings() {
     auto root=table();VmmHostSetKernelRoot(root);auto* space=AddressSpaceCreate(38);CHECK(space);
     Process actor{};actor.addressSpace=space;
     constexpr uint64_t cursor=0x600001000000ULL,limit=0x80000000ULL;
-    space->mmapNext=cursor;
+    space->mmapFloor=space->mmapNext=cursor;
     UserMappingRequest request{};request.range=rangeRecord(0,pageSize,nullptr);
     request.length=pageSize;request.low32=true;
     CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(USER_MMAP_BASE));
@@ -1559,7 +1672,7 @@ static void low32Mappings() {
     CHECK(UserMappingCreate(&actor,space,request)==-12);
     CHECK(space->mmapNext==cursor);
     // Exact mappings ignore the low constraint, and NOREPLACE still protects
-    // an existing mapping. Ordinary allocation continues at its prior cursor.
+    // an existing mapping. Ordinary allocation still starts at its floor.
     request.fixed=true;request.noReplace=true;request.hint=0x200000000ULL;
     CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(request.hint));
     CHECK(UserMappingCreate(&actor,space,request)==-17);
@@ -3142,20 +3255,150 @@ static PteOwnerSidecars::Occupancy userOccupancy(uint64_t live,uint64_t empty) {
     CHECK(counts.installs==counts.removals+counts.live);
     return counts;
 }
-// Same 128 create/remove pairs. Reusing the last address as an ordinary
-// hint changes the cursor delta even when the successful byte totals match.
+// Same 128 create/remove pairs. Unhinted placement reuses the released hole,
+// so its page-table owner records stay O(1). The forward-hint run is the
+// negative control: it walks fresh 2 MiB regions exactly as the old
+// forward-only cursor did, and must leave one empty record per cycle.
+// An unmap drops the AS lock before its shootdown. Until that ACK, another
+// CPU may still translate the freed addresses to the retired frame, so
+// non-fixed placement (unhinted or hinted) must not return them. The
+// acknowledgement gate holds the remover between its unlock and its ACK.
+static void pendingFlushPlacement() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(4096);CHECK(space);space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
+    Process actor{};actor.addressSpace=space;
+    constexpr uint64_t length=2*pageSize;
+    UserMappingRequest request{};request.length=length;request.range=rangeRecord(0,length,nullptr);
+    const auto freed=UserMappingCreate(&actor,space,request);
+    CHECK(freed==static_cast<int64_t>(USER_MMAP_BASE));
+    auto frame=PmmAllocPage();CHECK(frame);
+    CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(freed),frame,flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    Gate ack;pendingAcknowledgement=&ack;
+    std::thread remover([&]{CHECK(UserMappingRemove(&actor,space,freed,length)==0);});
+    ack.wait(1);
+    CHECK(!MappingRangeFind(space->ranges,freed) && PmmGetRefCount(frame)==1);
+    const auto unhinted=UserMappingCreate(&actor,space,request);
+    request.hint=freed;
+    const auto hinted=UserMappingCreate(&actor,space,request);
+    CHECK(unhinted==freed+static_cast<int64_t>(length) && hinted==unhinted+static_cast<int64_t>(length));
+    // MAP_FIXED_NOREPLACE treats the pending hole as occupied; plain
+    // MAP_FIXED is the caller's explicit replacement and is still honoured.
+    request.fixed=true;request.noReplace=true;
+    CHECK(UserMappingCreate(&actor,space,request)==-17);
+    request.noReplace=false;
+    CHECK(UserMappingCreate(&actor,space,request)==freed);
+    request.fixed=false;request.hint=0;
+    pendingAcknowledgement=nullptr;
+    ack.release();remover.join();
+    CHECK(!PmmGetRefCount(frame) && !space->pendingFlushes);
+    CHECK(UserMappingRemove(&actor,space,freed,length)==0);
+    // Once acknowledged, the hole is ordinary and first-fit reuses it.
+    CHECK(UserMappingCreate(&actor,space,request)==freed);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    std::puts("PENDING FLUSH PLACEMENT PASS unhinted/hinted skip unacknowledged hole, NOREPLACE -EEXIST, fixed honoured, reuse after ACK");
+}
+// mremap moves the source leaves to the target before the source range is
+// removed, so that removal detaches nothing. Until the move's ACK, other CPUs
+// may still translate the source to frames now live at the target, so the
+// source hole must stay out of non-fixed placement.
+static void pendingFlushRemap() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(4096);CHECK(space);space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
+    Process actor{};actor.addressSpace=space;
+    constexpr uint64_t length=2*pageSize,grown=4*pageSize;
+    constexpr uint64_t MayMove=1;
+    UserMappingRequest request{};request.length=length;request.range=rangeRecord(0,length,nullptr);
+    const auto source=UserMappingCreate(&actor,space,request);
+    CHECK(source==static_cast<int64_t>(USER_MMAP_BASE));
+    auto frame=PmmAllocPage();CHECK(frame);
+    CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(source),frame,flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    UserMappingRequest blocker{};blocker.length=pageSize;blocker.range=rangeRecord(0,pageSize,nullptr);
+    const auto blocked=UserMappingCreate(&actor,space,blocker);
+    CHECK(blocked==source+static_cast<int64_t>(length));
+    const int64_t target=blocked+static_cast<int64_t>(pageSize);
+    Gate ack;pendingAcknowledgement=&ack;
+    std::atomic<int64_t> moved{0};
+    std::thread mover([&]{moved=UserMappingResize(&actor,space,source,length,grown,MayMove,0,nullptr,nullptr);});
+    ack.wait(1);
+    CHECK(VmmLeafPhysical(VmmReadLeaf(space->pageTable,VirtualAddress(target)))==frame);
+    CHECK(!MappingRangeFind(space->ranges,source));
+    CHECK(UserMappingCreate(&actor,space,request)==target+static_cast<int64_t>(grown));
+    request.hint=source;request.fixed=true;request.noReplace=true;
+    CHECK(UserMappingCreate(&actor,space,request)==-17);
+    pendingAcknowledgement=nullptr;ack.release();mover.join();
+    CHECK(moved==target && !space->pendingFlushes);
+    CHECK(UserMappingCreate(&actor,space,request)==source);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    std::puts("PENDING FLUSH REMAP PASS moved-from source skipped by unhinted and NOREPLACE until ACK");
+}
+// In-place mremap growth and brk growth extend over the adjacent hole
+// without choosing an address, so each must refuse a hole whose unmap is
+// still between its unlock and its ACK. The gate holds that munmap.
+static void pendingFlushGrowth() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(4096);CHECK(space);space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
+    Process actor{};actor.addressSpace=space;
+    auto touch=[&](uint64_t address) {
+        auto frame=PmmAllocPage();CHECK(frame);
+        CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(address),frame,flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    };
+    auto mapFixed=[&](uint64_t address,uint64_t length) {
+        UserMappingRequest request{};request.length=length;request.range=rangeRecord(0,length,nullptr);
+        request.hint=address;request.fixed=true;request.noReplace=true;
+        CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(address));
+    };
+    auto holdUnmap=[&](uint64_t address,uint64_t length,Gate& ack) {
+        pendingAcknowledgement=&ack;
+        std::thread remover([&actor,space,address,length]{CHECK(UserMappingRemove(&actor,space,address,length)==0);});
+        ack.wait(1);
+        return remover;
+    };
+    constexpr uint64_t NoMove=0,Neighbour=2*pageSize;
+    // mremap: the neighbour's unmap is pending, so in-place growth is refused.
+    const uint64_t source=USER_MMAP_BASE,neighbour=source+pageSize;
+    mapFixed(source,pageSize);mapFixed(neighbour,Neighbour);touch(neighbour);
+    {
+        Gate ack;auto remover=holdUnmap(neighbour,Neighbour,ack);
+        CHECK(UserMappingResize(&actor,space,source,pageSize,pageSize+Neighbour,NoMove,0,nullptr,nullptr)==-12);
+        pendingAcknowledgement=nullptr;ack.release();remover.join();
+    }
+    CHECK(UserMappingResize(&actor,space,source,pageSize,pageSize+Neighbour,NoMove,0,nullptr,nullptr)==static_cast<int64_t>(source));
+    CHECK(UserMappingRemove(&actor,space,source,pageSize+Neighbour)==0);
+    // brk: the same refusal leaves the break unchanged until the ACK.
+    constexpr uint64_t BreakPages=16;
+    const uint64_t breakLow=USER_MMAP_BASE+64*pageSize;
+    space->programBreak=space->programBreakLow=breakLow;space->programBreakHigh=breakLow+BreakPages*pageSize;
+    const uint64_t firstBreak=breakLow+pageSize,grownBreak=firstBreak+Neighbour;
+    CHECK(UserMappingBreak(&actor,space,firstBreak)==static_cast<int64_t>(firstBreak));
+    mapFixed(firstBreak,Neighbour);touch(firstBreak);
+    {
+        Gate ack;auto remover=holdUnmap(firstBreak,Neighbour,ack);
+        CHECK(UserMappingBreak(&actor,space,grownBreak)==static_cast<int64_t>(firstBreak));
+        pendingAcknowledgement=nullptr;ack.release();remover.join();
+    }
+    CHECK(!space->pendingFlushes);
+    CHECK(UserMappingBreak(&actor,space,grownBreak)==static_cast<int64_t>(grownBreak));
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    std::puts("PENDING FLUSH GROWTH PASS in-place mremap and brk refuse a pending neighbour until ACK");
+}
 static void mappingGrowth() {
     auto root=table();VmmHostSetKernelRoot(root);
     constexpr uint64_t size=512*pageSize;
-    for(unsigned run=0;run<4;++run) {
-        const bool reuse=run==1,touch=run!=2;
-        const uint16_t owner=run==3?1022:4096;
-        auto* space=AddressSpaceCreate(owner);CHECK(space);space->mmapNext=USER_MMAP_BASE;
+    constexpr unsigned Cycles=128;
+    enum class Run { Unhinted, Rehint, UnhintedUntouched, InlineOwner, ForwardHint };
+    for(auto run:{Run::Unhinted,Run::Rehint,Run::UnhintedUntouched,Run::InlineOwner,Run::ForwardHint}) {
+        const bool forward=run==Run::ForwardHint,touch=run!=Run::UnhintedUntouched;
+        const uint16_t owner=run==Run::InlineOwner?1022:4096;
+        auto* space=AddressSpaceCreate(owner);CHECK(space);space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
         Process actor{};actor.addressSpace=space;
         UserMappingRequest request{};request.length=size;request.range=rangeRecord(0,size,nullptr);
-        for(unsigned i=0;i<128;++i) {
-            const auto address=USER_MMAP_BASE+(reuse?0:i*size);
-            if(reuse && i) request.hint=address;
+        for(unsigned i=0;i<Cycles;++i) {
+            const auto address=USER_MMAP_BASE+(forward?i*size:0);
+            if(run==Run::Rehint && i) request.hint=address;
+            if(forward) request.hint=space->mmapNext;
             CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(address));
             if(touch) {
                 auto frame=PmmAllocPage();CHECK(frame);
@@ -3164,15 +3407,18 @@ static void mappingGrowth() {
             CHECK(UserMappingRemove(&actor,space,address,size)==0);
         }
         const auto& g=space->growth;
-        const uint64_t advanced=reuse?1:128;
-        CHECK(g.creates[0].calls+g.creates[1].calls==128 && g.creates[1].calls==128-advanced);
-        CHECK(g.advancing[0].extents.calls==advanced && !g.advancing[1].extents.calls);
-        CHECK(g.advancing[0].cursorPages==512*advanced && g.createSizes[3]==advanced);
-        CHECK(g.kinds[0].exact512==advanced && g.removes.pages==128*512 && g.removeSizes[3]==128);
+        const uint64_t advanced=forward?Cycles:1,hinted=forward?Cycles:run==Run::Rehint?Cycles-1:0;
+        CHECK(g.creates[0].calls+g.creates[1].calls==Cycles && g.creates[1].calls==hinted);
+        CHECK(g.advancing[forward].extents.calls==advanced && !g.advancing[!forward].extents.calls);
+        CHECK(g.advancing[forward].cursorPages==512*advanced && g.createSizes[3]==advanced);
+        CHECK(g.kinds[0].exact512==advanced && g.removes.pages==Cycles*512 && g.removeSizes[3]==Cycles);
+        CHECK(g.hinted512==(forward?Cycles:0));
+        CHECK(space->mmapNext==USER_MMAP_BASE+advanced*size);
         const uint64_t emptyRecords=touch && owner==4096 ? advanced : 0;
         userOccupancy(emptyRecords,emptyRecords);
         auto* child=AddressSpaceCreate(41);CHECK(child && UserMappingClone(&actor,space,child,41));
-        CHECK(child->mmapNext==space->mmapNext && !child->growth.advancing[0].cursorPages && !child->growth.removes.calls);
+        CHECK(child->mmapNext==space->mmapNext && child->mmapFloor==space->mmapFloor);
+        CHECK(!child->growth.advancing[0].cursorPages && !child->growth.removes.calls);
         AddressSpaceUnref(child);CHECK(ProcessCleanupStep());
         AddressSpaceUnref(space);CHECK(ProcessCleanupStep());userOccupancy(0,0);
     }
@@ -3199,7 +3445,99 @@ static void mappingGrowth() {
     MappingBackingUnref(backing);
     AddressSpaceUnref(space);CHECK(ProcessCleanupStep());CHECK(released==1);
     PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
-    std::puts("MAPPING GROWTH PASS 128/1/0/0 empty records, cursor delta, hints, fork and NV classes");
+    std::puts("MAPPING GROWTH PASS 1/1/0/0 empty records with hole reuse, 128 for the forward-hint control, cursor delta, hints, fork and NV classes");
+}
+// Several CLONE_VM-style threads churn mixed-size mappings in one address
+// space: unhinted creates, MAP_FIXED replacement over their own mapping,
+// front trims and full removals, touching the first and last page of each
+// mapping with a wide owner so every touched 2 MiB region holds a sidecar.
+// With hole reuse the owner records and the address high-water stay bounded
+// by the live footprint. The forward-hint control reproduces the old cursor
+// and must exceed the bound, proving this measurement detects the regression.
+struct ChurnResult { uint64_t liveRecords,emptyRecords,highWaterBytes; };
+static ChurnResult mappingChurnRun(unsigned cyclesPerThread,bool forwardControl) {
+    constexpr unsigned Threads=4,SlotsPerThread=8;
+    constexpr uint16_t WideOwner=4096;
+    constexpr uint64_t SizesInPages[]={1,16,32,33,512,513,1025};
+    constexpr uint64_t RegionBytes=2ULL<<20;
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(WideOwner);CHECK(space);
+    space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
+    const auto baseline=userOccupancy(0,0);
+    std::atomic<uint64_t> peakLiveRecords{0};
+    auto worker=[&](unsigned thread) {
+        Process actor{};actor.addressSpace=space;
+        struct Slot { uint64_t begin=0,length=0; } slots[SlotsPerThread];
+        uint32_t random=0x2545f491u*(thread+1);
+        auto next=[&]{random^=random<<13;random^=random>>17;random^=random<<5;return random;};
+        auto touch=[&](uint64_t address) {
+            auto frame=PmmAllocPage();CHECK(frame);
+            CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(address),frame,flags,MemTag::User,WideOwner)==VmmMapResult::Mapped);
+        };
+        for(unsigned cycle=0;cycle<cyclesPerThread;++cycle) {
+            auto& slot=slots[next()%SlotsPerThread];
+            const unsigned choice=next()%8;
+            if(!slot.length) {
+                const uint64_t length=SizesInPages[next()%std::size(SizesInPages)]*pageSize;
+                UserMappingRequest request{};request.length=length;request.range=rangeRecord(0,length,nullptr);
+                // The control can race other threads past its hint; it only
+                // needs to keep moving forward like the old cursor did.
+                if(forwardControl) request.hint=__atomic_load_n(&space->mmapNext,__ATOMIC_RELAXED);
+                const auto address=UserMappingCreate(&actor,space,request);
+                CHECK(address>=static_cast<int64_t>(USER_MMAP_BASE) && !(address&4095));
+                slot={static_cast<uint64_t>(address),length};
+                touch(slot.begin);
+                if(length>pageSize) touch(slot.begin+length-pageSize);
+            } else if(choice==0) {
+                // MAP_FIXED over the thread's own mapping drops both touched leaves.
+                UserMappingRequest request{};request.length=slot.length;request.range=rangeRecord(0,slot.length,nullptr);
+                request.hint=slot.begin;request.fixed=true;
+                CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(slot.begin));
+                touch(slot.begin);
+            } else if(choice==1 && slot.length>pageSize) {
+                CHECK(UserMappingRemove(&actor,space,slot.begin,pageSize)==0);
+                slot.begin+=pageSize;slot.length-=pageSize;
+            } else {
+                CHECK(UserMappingRemove(&actor,space,slot.begin,slot.length)==0);
+                slot={};
+            }
+            if(!thread && !(cycle%64)) {
+                PteHashSnapshot hash{};CHECK(VmmPteHash(PteHashCommand::Occupancy,hash));
+                const uint64_t live=hash.occupancy.live;
+                if(live>peakLiveRecords.load()) peakLiveRecords=live;
+            }
+        }
+        for(auto& slot:slots) if(slot.length) CHECK(UserMappingRemove(&actor,space,slot.begin,slot.length)==0);
+    };
+    std::vector<std::thread> workers;
+    for(unsigned thread=0;thread<Threads;++thread) workers.emplace_back(worker,thread);
+    for(auto& thread:workers) thread.join();
+    CHECK(!space->ranges.head && !space->ranges.root);
+    PteHashSnapshot hash{};CHECK(VmmPteHash(PteHashCommand::Occupancy,hash));
+    const ChurnResult result{hash.occupancy.live-baseline.live,hash.occupancy.empty-baseline.empty,
+                             space->mmapNext-USER_MMAP_BASE};
+    // Every record covers one 2 MiB region below the high-water end.
+    CHECK(result.liveRecords==result.emptyRecords);
+    CHECK(result.liveRecords<=result.highWaterBytes/RegionBytes+1);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());userOccupancy(0,0);
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    return result;
+}
+static void mappingChurn(unsigned cyclesPerThread) {
+    // Four threads with eight slots of at most 1025 pages keep at most
+    // 32 * (4 MiB + 4 KiB) live; first-fit fragmentation stays well inside
+    // a quarter GiB, i.e. 128 owner records, however long the churn runs.
+    constexpr uint64_t HighWaterBound=256ULL<<20;
+    constexpr unsigned ControlCyclesPerThread=256;
+    const auto reuse=mappingChurnRun(cyclesPerThread,false);
+    CHECK(reuse.highWaterBytes<=HighWaterBound);
+    const auto control=mappingChurnRun(ControlCyclesPerThread,true);
+    CHECK(control.highWaterBytes>HighWaterBound && control.emptyRecords>reuse.emptyRecords);
+    std::printf("MAPPING CHURN PASS threads=4 cycles=%u reuse: records=%lu high-water=%lu MiB; "
+                "forward control cycles=%u: records=%lu high-water=%lu MiB\n",
+                4*cyclesPerThread,static_cast<unsigned long>(reuse.emptyRecords),
+                static_cast<unsigned long>(reuse.highWaterBytes>>20),4*ControlCyclesPerThread,
+                static_cast<unsigned long>(control.emptyRecords),static_cast<unsigned long>(control.highWaterBytes>>20));
 }
 static void ownerSidecarLifetime() {
     const auto initial=userOccupancy(0,0);
@@ -3746,10 +4084,11 @@ static void pageableOwnerRoundTrip() {
 int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
-    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();
+    if (argc == 3 && !std::strcmp(argv[1], "--mapping-churn")) { mappingChurn(static_cast<unsigned>(std::strtoul(argv[2],nullptr,10))); return 0; }
+    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();mappingChurn(2000);pendingFlushPlacement();pendingFlushRemap();pendingFlushGrowth();
     accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();rangeDetachLocalTlb();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
-    addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeDetachWaitsForAck();rangeTableEdits();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
+    addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeDetachWaitsForAck();rangeTableEdits();rangeGapIndex();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
     liveMappingClone();forkAdvice();secretMappingLifecycle();sharedMappingClone();borrowedDeviceCachePolicies();failedCloneAcknowledgement();sparseLiveRemap();preparedThreadStack();graphicsBufferMappings();
     fileMappingRegistrations();fileMappingGateOom();addressFileGateScope();sharedFaultPublicationAndUnmap();targetFileInvalidation();targetPrivateRestore();privateRestoreObservedEof();
     targetQuarantineRecovery();pageAccessWithoutUnrelatedGate();pageAccessFastPath();
