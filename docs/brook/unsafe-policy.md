@@ -264,10 +264,14 @@ callers.
   caller contract.
 - One comment block above the attributes: the `# Safety` doc, a
   `// SAFETY:` paragraph, and `// FACADE: src/<area>/rust_facade/<Module>.h#<Function>`
-  naming the C++ function that upholds the contract.
+  naming the C++ function that upholds the contract. Further `// FACADE:`
+  lines, after it, name facade helpers that function relies on for the
+  contract, so their text is fingerprinted too: a C-string export also names
+  `src/kernel/src/rust_facade/ForeignText.h#LendNulTerminatedText`, the
+  bounded measurement that sets the length (#103).
 - Exactly **one** conversion block in the body, converting every pointer and
   callback through `ForeignBoundary` / `ForeignCallbacks`, with its own
-  SAFETY comment and the same `// FACADE:` line. The per-item
+  SAFETY comment and the same `// FACADE:` lines. The per-item
   `#[allow(unsafe_code)]` would let the compiler accept any number of unsafe
   blocks, so "exactly one, and only conversions" is enforced by the m0-policy
   check (`scripts/check_rust_policy.py`, #19), not by the lint.

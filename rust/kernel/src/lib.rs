@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod exports;
 pub mod file_systems;
 pub mod firmware;
+pub mod input;
 #[allow(non_snake_case)]
 pub mod memory;
 #[allow(non_snake_case)]

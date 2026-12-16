@@ -2247,6 +2247,18 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ext2_options PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_options"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+    # inject argument parsing (task #49, the C-string example #103): C++ against Rust through the
+    # facade, each string read from the end of a guarded page, and the facade against the golden.
+    add_parity_test(NAME parity_inject_parse
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/inject_parse/main.cpp"
+        GOLDEN inject_parse)
+    target_compile_options(parity_inject_parse PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/inject_parse"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The bounded C-string measurement the facades share (#103); needs only the generated header.
+    add_host_test(test_rust_facade_foreign_text)
+    target_compile_options(test_rust_facade_foreign_text PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    target_include_directories(test_rust_facade_foreign_text PRIVATE "${BROOK_ROOT}/src/rust_interface/generated")
 
     # Strict GPT validation, the first twin (task #54): the C++ copy stays (the bootloader includes it)
     # so this parity test is permanent and keeps its compare mode.

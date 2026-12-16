@@ -27,4 +27,5 @@ A page opens with a `Status:` line (`outline` until filled in) naming the port t
 | [Address resolution protocol (ARP)](address-resolution-protocol.md) | #51 (arp_neighbor.h), #62 (cutover) |
 | [TPM command format](tpm-command-format.md) | #55 (tpm_wire.h); cutover deferred to M2 |
 | [PCI configuration space](pci-configuration-space.md) | #11 (split of HwFormatPciFunction), #52 (hw_inventory_format.h) |
+| [Input injection](input-injection.md) | #49 (inject_parse.h, with #103) |
 | [UEFI applications](uefi-applications.md) | #42 (brook_loader staticlib), #59 (UEFI skeleton review) |

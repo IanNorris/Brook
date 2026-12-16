@@ -13,6 +13,16 @@
 #define BrookRustMaximumTableBytes (1024 * 1024)
 
 /*
+ Longest argument text accepted, in bytes, not counting a terminating NUL. Every debug command
+ arrives in a buffer of 256 bytes that also holds its NUL (`buf` in net.cpp's debug socket poll,
+ `cmdBuf` in debug_overlay.cpp, `DebugBridgeV3CommandBytes` for the bridge), and the arguments
+ are what follows the verb, so real text is always shorter. Longer text is refused before it is
+ parsed. The C++ facade measures C strings against this bound (generated header:
+ `BrookRustInjectParseMaximumTextBytes`).
+ */
+#define BrookRustInjectParseMaximumTextBytes 255
+
+/*
  Version of the generated interface header; returned by `brook_rust_runtime_abi_version`.
  */
 #define BrookRustAbiVersion 1
@@ -274,6 +284,43 @@ typedef struct {
 } BrookRustExt2EncodedTimestamp;
 
 /*
+ A number read from the start of the text. When `succeeded` is false the other fields are zero.
+ */
+typedef struct {
+  int32_t value;
+  /*
+   Bytes the number took, sign included (at most the text's length).
+   */
+  uint32_t consumed;
+  bool succeeded;
+} BrookRustInjectParsedNumber;
+
+/*
+ The two deltas of `inject rel`. When `succeeded` is false both are zero.
+ */
+typedef struct {
+  int32_t delta_x;
+  int32_t delta_y;
+  bool succeeded;
+} BrookRustInjectParsedMotion;
+
+/*
+ The button and direction of `inject button`. When `succeeded` is false the other fields are
+ zero and false.
+ */
+typedef struct {
+  /*
+   0 left, 1 right, 2 middle.
+   */
+  uint8_t button;
+  /*
+   True for "down", false for "up".
+   */
+  bool pressed;
+  bool succeeded;
+} BrookRustInjectParsedButton;
+
+/*
  A checksum and whether it was computed (false: the buffer was refused, `value` is 0).
  */
 typedef struct {
@@ -452,6 +499,36 @@ uint32_t brook_rust_file_systems_ext2_options_parse_bounded(BrookRustForeignByte
                                                             uint32_t low,
                                                             uint32_t high,
                                                             uint32_t fallback);
+
+/*
+ Reads an optionally signed decimal from the start of `text`.
+
+ # Safety
+ `text` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `text.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustInjectParsedNumber brook_rust_input_inject_parse_number(BrookRustForeignBytes text);
+
+/*
+ Parses the "<dx> <dy>" arguments of `inject rel`.
+
+ # Safety
+ `text` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `text.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustInjectParsedMotion brook_rust_input_inject_parse_relative_motion(BrookRustForeignBytes text);
+
+/*
+ Parses the "<0|1|2> down|up" arguments of `inject button`.
+
+ # Safety
+ `text` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `text.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustInjectParsedButton brook_rust_input_inject_parse_button(BrookRustForeignBytes text);
 
 uint32_t brook_rust_runtime_abi_version(void);
 

@@ -58,8 +58,11 @@ def check_export(root, source, match, permitted):
         source.error(start, "value export must be safe")
     if not re.search(r"^///[ \t]+# Safety[ \t]*\n///[ \t]+\S", docs, re.M):
         source.error(start, "unsafe export needs a documented # Safety contract")
+    # The first FACADE line names the facade function that calls this export; any further lines
+    # name facade helpers that function relies on to uphold the contract (a C string's bounded
+    # measurement, #103), so their text is in the registry fingerprints too.
     references = FACADE.findall(docs)
-    if len(references) != 1 or not (root / references[0][0]).is_file():
+    if not references or not all((root / path).is_file() for path, _ in references):
         source.error(start, "expected // FACADE: src/.../rust_facade/Header.h#Function")
     blocks = list(re.compile(r"\bunsafe\s*\{").finditer(code, body, source.pairs[body]))
     if len(blocks) != 1:

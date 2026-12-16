@@ -239,6 +239,19 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
         self.reject(EXPORTS, POINTER.replace(HEADER, "src/kernel/rust_facade/Gone.h"), 6, "FACADE")
         self.reject(EXPORTS, VALUE.replace("{ 0 }", "{ unsafe { 0 } }"), 5, "unsafe outside")
 
+    def test_exports_with_facade_helpers(self):
+        # Further FACADE lines name facade helpers the facade relies on (#103: the C-string
+        # measurement), so their text is fingerprinted; item and block must list the same ones.
+        helper = "src/kernel/src/rust_facade/Text.h"
+        helper_facade = f"// FACADE: {helper}#LendText"
+        self.put(helper, "inline void LendText() {}\n")
+        both = POINTER.replace(FACADE, f"{FACADE}\n{helper_facade}")
+        self.put(EXPORTS, both)
+        self.assertEqual(check_tree(self.root), [])
+        item_only = POINTER.replace(f"{FACADE}\n#", f"{FACADE}\n{helper_facade}\n#")
+        self.reject(EXPORTS, item_only, 12, "matching FACADE")
+        self.reject(EXPORTS, both.replace(helper, "src/kernel/src/rust_facade/Gone.h"), 7, "FACADE")
+
     def test_test_only_crates(self):
         manifest = 'src/tests/example/twin/Cargo.toml'
         library = 'src/tests/example/twin/src/lib.rs'

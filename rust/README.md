@@ -92,9 +92,13 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
 **1b. Buffers and strings: pointer-bearing exports**
 
 Any C++ parameter that is a pointer, array, buffer or C string. Worked
-example: task #43, `Ext2ParseBounded(const char* value, uint32_t length, ...)`
+examples: task #43, `Ext2ParseBounded(const char* value, uint32_t length, ...)`
 (`exports/Ext2OptionsExports.rs`, `src/kernel/src/rust_facade/Ext2Options.h`,
-`src/tests/rust_parity/ext2_options/main.cpp`). Full rules:
+`src/tests/rust_parity/ext2_options/main.cpp`), and for NUL-terminated
+strings and out-parameters task #49 (#103), `InjectParseRel(const char* s,
+int32_t* dx, int32_t* dy)` (`exports/InjectParseExports.rs`,
+`src/kernel/src/rust_facade/InjectParse.h`,
+`src/tests/rust_parity/inject_parse/main.cpp`). Full rules:
 docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
 
 - Export shape (copy the example): `pub unsafe extern "C" fn` taking
@@ -110,7 +114,9 @@ docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
 - Three registry entries, one per site: `portdb unsafe fingerprint <file> --root .`
   lists the `attribute`, `unsafe_extern` and `block` lines; `unsafe add` each.
   The facade's text is in all three fingerprints: any facade edit needs
-  `unsafe revise` and new votes.
+  `unsafe revise` and new votes. A facade helper the contract depends on gets
+  its own `// FACADE:` line after the first, in both comment blocks, so it is
+  fingerprinted too (C strings: `ForeignText.h#LendNulTerminatedText`).
 - Lengths are validated at the boundary. The facade always passes the
   caller's explicit length (`size_t{length}`); Rust never infers one from
   another argument. `readable_bytes` checks null-with-length, over
@@ -120,30 +126,64 @@ docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   `ForeignBytesMut`. The facade never lends one buffer as both; if the C++
   worked in place, the facade copies the input first. Nothing writes an input
   during the call (no callback, no other CPU).
-- NUL-terminated strings. Rust never scans for a NUL. The facade measures
-  with `strnlen(text, Bound + 1)`, where `Bound` is a named Rust constant in
-  the generated header (`BrookRust<Module>MaximumTextBytes`), and lends the
-  bytes without the NUL; Rust refuses a length of `Bound + 1` as too long. A
-  null string is lent as null with length 0 and is told apart from "" with
-  `is_absent()` only if the C++ did.
+- NUL-terminated strings (#49). Rust never scans for a NUL. The facade lends
+  `LendNulTerminatedText(text, BrookRust<Module>MaximumTextBytes)`
+  (`src/kernel/src/rust_facade/ForeignText.h`), not `strnlen`: the kernel's
+  freestanding `string.h` has none, and one helper keeps kernel and host
+  alike. It reads at most `Bound + 1` bytes, never past the NUL, and lends
+  the bytes before the NUL. `Bound` is a TitleCase `pub const` in the Rust
+  module (`InjectParseMaximumTextBytes`), so cbindgen puts it in the
+  generated header; Rust checks the length first and refuses `Bound + 1` as
+  `TooLong` before reading a byte.
+  - Choose `Bound` from what reaches the C++, not from what it reads: the
+    original read to the NUL with no limit, so the bound is the longest text
+    a real caller can pass (#49: 255, a whole debug command line; the
+    arguments are a suffix of it). Name the buffers in the constant's
+    comment. Longer text is refused; that is a declared deviation (below).
+  - A null string is lent as null with length 0, so Rust sees an empty text
+    (the originals indexed it). Tell it apart from "" with `is_absent()`
+    only if the C++ did.
 - Out-buffers are written only on success. Build the whole result in Rust
   first, then copy it into the `ForeignBytesMut` slice as the last step;
   return a `repr(C)` result (bytes written, status last). The facade passes
   the caller's buffer and capacity and nothing else.
+- Scalar out-parameters (`int32_t*`, `uint8_t*`, `bool*`, #49) do not cross:
+  Rust returns them in the `repr(C)` result and the facade writes them only
+  when `succeeded` is true. If the original wrote some before it failed
+  (#49: `InjectParseRel` wrote dx), that is a declared deviation: check that
+  no caller reads an output after a failure, and say so in the facade.
 - Parity through real buffers: every call gets its own heap buffer of exactly
   the lent length plus a guard byte chosen to change the result if read (#43:
-  the digit '7'). Out-buffers are pre-filled with a sentinel pattern and the
-  whole buffer goes into the record, so a write on failure shows.
+  the digit '7'). Out-buffers and out-parameters start at a sentinel and go
+  into the record, so a write on failure shows.
+- C strings in parity (#49): place each string at the end of a readable page
+  followed by a `PROT_NONE` page (`GuardedPage` in the #49 test). Text within
+  the bound is laid out as text, NUL, guard digits; text past the bound is
+  lent to the facade as exactly `Bound + 1` bytes with no NUL anywhere, so a
+  facade that reads one byte more, or scans without a bound, faults. The
+  corpus (and so the golden) holds commands padded to `Bound - 1` through
+  `Bound + 2` and about `2 * Bound` that the C++ accepts, and the parity test
+  `static_assert`s that the corpus bound equals the header constant.
+- Declared deviations (#49: outputs untouched on failure; text past the bound
+  refused) are written at the top of the parity test and applied in one
+  function to the C++ outcome in compare mode and to the golden record in
+  replay (`brook::parity::Main(argc, argv, suite, deviations)`). That
+  function first decodes and re-encodes the golden record and fails unless
+  it is byte-identical, so a decoding mistake cannot hide behind a deviation.
 - Facade mutants, by hand, each failing compare and replay, with the counts in
   the commit message: length + 1, length - 1, buffer dropped (null, 0), and
-  for out-buffers a write on failure and a wrong capacity.
+  for out-buffers a write on failure and a wrong capacity. For C strings
+  also: the NUL included in the length, the NUL ignored (bound + 1 always),
+  a read one byte past the bound and an unbounded scan (both fault), a write
+  to an out-parameter on failure, and in Rust `Bound + 1` accepted and
+  `Bound` refused.
 - Before its cutover the facade lives in `brook::rust_facade` next to the C++
   original; the cutover deletes the original body and adds
   `using rust_facade::<Function>;` to `namespace brook`.
 
-#43 has no out-buffer and no C string. Those two rules are provisional
-until their first ports settle them: #103 (C strings, inject_parse.h) and
-#104 (out-buffers, lastlog_format.h).
+#43 has no out-buffer and no C string; #49 settled the C-string and
+scalar out-parameter rules above. The out-buffer rule stays provisional
+until its first port settles it: #104 (lastlog_format.h).
 
 **2. Cut task (commit message: "Cut X over to Rust: facade, C++ bodies deleted"; the ports it covers are merged first)**
 - `src/kernel/src/rust_facade/<Module>.h`: the original signatures, each

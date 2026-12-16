@@ -252,22 +252,29 @@ struct Suite {
     std::function<Record(const Bytes& goldenRecord)> replay;
 };
 
-inline int Replay(const Suite& suite, const std::string& path, const std::string& expectedDigest) {
+// The record Rust must produce for a golden record when the port declares deviations from the C++
+// (documented in its parity test, applied to the C++ side of compare mode too). Without one, the
+// golden record itself.
+using DeclaredDeviations = std::function<Record(const Bytes& goldenRecord)>;
+
+inline int Replay(const Suite& suite, const std::string& path, const std::string& expectedDigest,
+                  const DeclaredDeviations& deviations) {
     if (!suite.replay) Fail("suite " + suite.name + " has no golden replay");
     const GoldenFile golden = LoadGolden(path, expectedDigest);
-    ParityRun run(suite.name + " golden", "golden", "rust", "record");
+    ParityRun run(suite.name + " golden", deviations ? "golden with deviations" : "golden", "rust", "record");
     for (const Bytes& record : golden.records) {
         Record goldenRecord;
         for (uint8_t byte : record) goldenRecord.U8(byte);
+        const Record expected = deviations ? deviations(record) : goldenRecord;
         // A golden record leads with its inputs, so the whole record identifies the case.
-        CHECK_PARITY(run, goldenRecord, goldenRecord, suite.replay(record));
+        CHECK_PARITY(run, goldenRecord, expected, suite.replay(record));
     }
     return run.Finish();
 }
 
-inline int Main(int argc, char** argv, const Suite& suite) {
+inline int Main(int argc, char** argv, const Suite& suite, const DeclaredDeviations& deviations = {}) {
     if (argc == 5 && std::strcmp(argv[1], "--golden") == 0 && std::strcmp(argv[3], "--sha256") == 0) {
-        return Replay(suite, argv[2], argv[4]);
+        return Replay(suite, argv[2], argv[4], deviations);
     }
     if (argc != 1) Fail("usage: " + std::string(argv[0]) + " [--golden <file.bin> --sha256 <hex digest>]");
     // After a cutover the C++ is gone and only golden replay remains (add_parity_test GOLDEN_ONLY).
