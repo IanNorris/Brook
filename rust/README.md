@@ -228,9 +228,10 @@ Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   see a write on failure. A host test then calls the export directly with each
   refused input and checks that every byte of a sentinel-filled output is
   untouched (`test_lastlog_format_boundary`). The same test calls the facade
-  too: for each refusal the facade can still produce, it must return its
-  failure value (`false`) and leave the output untouched, so a facade that
-  drops the export's result is caught. Name equivalent mutants in the commit
+  too, for each refusal the facade can still produce; where its signature
+  leaves none, say so in the test and test the export refusals directly.
+  Each facade refusal must return its failure value (`false`) and leave the
+  output untouched, so a facade that drops the export's result is caught. Name equivalent mutants in the commit
   message: #53's "NUL included in the boot id length" writes a 0 where the
   zero fill already is.
 - Before its cutover the facade lives in `brook::rust_facade` next to the C++
