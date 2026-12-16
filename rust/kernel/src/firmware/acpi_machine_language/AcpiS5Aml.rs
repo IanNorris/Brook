@@ -200,12 +200,18 @@ impl<'a> AmlReader<'a> {
                 u64::from(opcode)
             });
         }
-        let width = match opcode {
-            BytePrefix => ByteWidth,
-            WordPrefix => WordWidth,
-            DWordPrefix => DWordWidth,
-            QWordPrefix => QWordWidth,
-            _ => return None,
+        // An if-chain, not a match: a match here compiles to a jump table in debug builds, which the
+        // kernel object audit cannot size (check_rust_objects).
+        let width = if opcode == BytePrefix {
+            ByteWidth
+        } else if opcode == WordPrefix {
+            WordWidth
+        } else if opcode == DWordPrefix {
+            DWordWidth
+        } else if opcode == QWordPrefix {
+            QWordWidth
+        } else {
+            return None;
         };
         let mut value = 0u64;
         for index in 0..width {
