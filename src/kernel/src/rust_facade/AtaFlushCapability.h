@@ -16,9 +16,13 @@
 
 namespace brook::rust_facade {
 
+// The original refused a buffer under one identify sector without reading it.
+constexpr uint32_t AtaFlushIdentifyBytes = 512;
+
 inline bool AtaSupportsFlushExt(const uint8_t* identify, uint32_t bytes) {
-    const BrookRustForeignBytes lent{identify, size_t{bytes}};
-    return brook_rust_storage_ata_flush_capability_supports_flush_ext(identify ? lent : BrookRustForeignBytes{nullptr, 0});
+    const bool reads = identify != nullptr && bytes >= AtaFlushIdentifyBytes;
+    const BrookRustForeignBytes lent{reads ? identify : nullptr, reads ? size_t{bytes} : 0};
+    return brook_rust_storage_ata_flush_capability_supports_flush_ext(lent);
 }
 
 }  // namespace brook::rust_facade
