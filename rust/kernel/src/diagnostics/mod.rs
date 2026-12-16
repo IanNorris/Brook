@@ -4,3 +4,4 @@
 
 pub mod hardware_inventory;
 pub mod login_records;
+pub mod panic_journal;

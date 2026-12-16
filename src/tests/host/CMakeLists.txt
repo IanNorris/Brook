@@ -2092,6 +2092,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # The hardware inventory exports' refusals and uninitialized output (task #52), called directly.
     add_host_test_rust(test_hw_inventory_boundary)
     target_compile_options(test_hw_inventory_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_host_test_rust(test_panic_journal_boundary)
+    target_compile_options(test_panic_journal_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Differential parity tests (src/tests/rust_parity/, docs/brook/RustGoldens.md):
@@ -2297,6 +2299,14 @@ if(TARGET brook_rust_host)
         GOLDEN acpi_s5_aml)
     target_compile_options(parity_acpi_s5_aml PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/acpi_s5_aml"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # Pure part of panic_journal.h (task #119): C++ against Rust through the facade, then the golden.
+    add_parity_test(NAME parity_panic_journal_pure
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/panic_journal_pure/main.cpp"
+        GOLDEN panic_journal_pure)
+    target_compile_options(parity_panic_journal_pure PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/panic_journal_pure"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
     # FLUSH CACHE EXT capability (task #106): C++ against Rust through the facade, random identify

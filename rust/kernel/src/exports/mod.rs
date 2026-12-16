@@ -18,6 +18,8 @@ pub mod InjectParseExports;
 #[allow(non_snake_case)]
 pub mod LastLogFormatExports;
 #[allow(non_snake_case)]
+pub mod PanicJournalExports;
+#[allow(non_snake_case)]
 pub mod RuntimeExports;
 #[allow(non_snake_case)]
 pub mod StrictGptInventoryExports;

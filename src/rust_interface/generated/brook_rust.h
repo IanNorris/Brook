@@ -38,6 +38,16 @@
 #define BrookRustLastLogBootIdBytes 32
 
 /*
+ Bytes of a 32-bit field.
+ */
+#define BrookRustWord32Bytes 4
+
+/*
+ Bytes of a 64-bit field.
+ */
+#define BrookRustWord64Bytes 8
+
+/*
  Longest AML body accepted (1 MiB); a DSDT is a few hundred KiB at most.
  */
 #define BrookRustMaximumTableBytes (1024 * 1024)
@@ -410,6 +420,24 @@ typedef struct {
   uint8_t boot_id[BrookRustLastLogBootIdBytes];
   bool succeeded;
 } BrookRustLastLogDecoded;
+
+/*
+ One slot as C++ reports it. The flags are `u8` (zero or one), because a C++ `bool` read by Rust
+ from memory of another language must not be assumed to hold only 0 or 1.
+ */
+typedef struct {
+  uint64_t sequence;
+  uint8_t valid;
+  uint8_t blank;
+  uint8_t recognized;
+} BrookRustPanicSlotIn;
+
+/*
+ Whether a field writer wrote its buffer. When it did not, not one byte was written.
+ */
+typedef struct {
+  bool succeeded;
+} BrookRustPanicWriteOutcome;
 
 /*
  A checksum and whether it was computed (false: the buffer was refused, `value` is 0).
@@ -812,6 +840,53 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  The slot (0 or 1) that `sequence` is written to.
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
+
+bool brook_rust_diagnostics_panic_journal_writable(BrookRustPanicSlotIn first,
+                                                   BrookRustPanicSlotIn second);
+
+/*
+ The little-endian 32-bit value in the four lent bytes; zero for a shorter buffer (the facade lends exactly the width).
+
+ # Safety
+ `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `bytes.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+uint32_t brook_rust_diagnostics_panic_journal_get_u32(BrookRustForeignBytes bytes);
+
+/*
+ The little-endian 64-bit value in the eight lent bytes; zero for a shorter buffer (the facade lends exactly the width).
+
+ # Safety
+ `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `bytes.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+uint64_t brook_rust_diagnostics_panic_journal_get_u64(BrookRustForeignBytes bytes);
+
+/*
+ Writes `value` little-endian over exactly four bytes; any other length is refused and nothing is written.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustPanicWriteOutcome brook_rust_diagnostics_panic_journal_put_u32(BrookRustForeignBytesMut output,
+                                                                        uint32_t value);
+
+/*
+ Writes `value` little-endian over exactly eight bytes; any other length is refused and nothing is written.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustPanicWriteOutcome brook_rust_diagnostics_panic_journal_put_u64(BrookRustForeignBytesMut output,
+                                                                        uint64_t value);
 
 uint32_t brook_rust_runtime_abi_version(void);
 
