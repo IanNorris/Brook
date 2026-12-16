@@ -10,7 +10,7 @@
 
 use core::mem::MaybeUninit;
 
-use crate::diagnostics::Crc32::crc32;
+use brook_shared::utilities::checksums::Crc32::crc32;
 
 /// Size of every slot file, header included.
 pub const LastLogFileBytes: usize = 65536;

@@ -1,8 +1,10 @@
-//! CRC-32 as used by Brook's crash-surviving records (the panic journal and the last-log
-//! slots): the reflected IEEE 802.3 polynomial, initial value all ones, final value inverted.
-//! The same CRC as zlib, PNG and GPT.
+//! CRC-32 (CRC-32/ISO-HDLC): the reflected IEEE 802.3 polynomial, initial value all ones, final
+//! value inverted. The same CRC as zlib and PNG. Brook's one implementation, used by the
+//! crash-surviving records (the panic journal and the last-log slots) and by GPT headers and
+//! partition arrays; it lives in brook_shared because the GPT checks are shared with the loader.
 //! Concepts: docs/os-concepts/crash-surviving-records.md, section "Checksums".
-//! Ported from src/kernel/src/panic_journal.h (PanicJournalCrcUpdate, PanicJournalCrc; task #53).
+//! Ported from src/kernel/src/panic_journal.h (PanicJournalCrcUpdate, PanicJournalCrc; task #53);
+//! merged here with the strict GPT copy (#54) by task #117.
 #![forbid(unsafe_code)]
 
 /// The IEEE 802.3 polynomial 0x04c11db7 with its bits reversed, for least-significant-bit-first
@@ -10,7 +12,7 @@
 const ReflectedPolynomial: u32 = 0xedb8_8320;
 
 /// Every CRC starts from all ones, so leading zero bytes still change it.
-pub(crate) const Crc32Initial: u32 = u32::MAX;
+pub const Crc32Initial: u32 = u32::MAX;
 
 const BitsPerByte: u32 = 8;
 

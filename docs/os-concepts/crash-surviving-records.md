@@ -65,7 +65,7 @@ header.
 
 ## References
 - Brook: `src/kernel/src/lastlog_format.h`, `src/kernel/src/lastlog.cpp`,
-  `src/kernel/src/panic_journal.h`; Rust `rust/kernel/src/diagnostics/Crc32.rs`,
+  `src/kernel/src/panic_journal.h`; Rust `rust/shared/src/utilities/checksums/Crc32.rs` (shared with the GPT checks),
   `rust/kernel/src/diagnostics/login_records/LastLogFormat.rs`.
 - CRC-32/ISO-HDLC parameters: the Catalogue of parametrised CRC algorithms (reveng.sourceforge.io/crc-catalogue);
   ISO/IEC 13239 and IEEE 802.3 clause 3.2.9.

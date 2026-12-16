@@ -11,6 +11,7 @@
 
 use crate::units::LogicalBlockAddress::LogicalBlockAddress;
 use crate::units::SectorCount::SectorCount;
+use crate::utilities::checksums::Crc32::{self, Crc32Initial, crc32_update};
 
 /// Logical sector size the validation supports (4 KiB sectors are refused).
 pub const SupportedSectorBytes: u32 = 512;
@@ -79,8 +80,6 @@ const MbrLengthSaturation: u64 = 0xffff_ffff;
 const BitsPerByte: u32 = 8;
 const Le32Bytes: usize = 4;
 const Le64Bytes: usize = 8;
-const Crc32Polynomial: u32 = 0xedb8_8320;
-const Crc32Initial: u32 = 0xffff_ffff;
 
 /// Outcome of the GPT checks; the numbers match the C++ `StrictGptResult` enumerators.
 #[repr(i32)]
@@ -168,21 +167,25 @@ fn all_zero(bytes: &[u8], from: usize, to: usize) -> bool {
 
 /// CRC-32 (IEEE, reflected) of `bytes`. With `header_mode` the four checksum bytes of a GPT header
 /// (offsets 16 to 19) count as zero, so a header can be checked against its own stored value.
+/// The CRC itself is the shared one in `utilities::checksums::Crc32`; this only feeds it the header
+/// in three pieces, with zeros in place of the stored field.
 pub fn crc32(bytes: &[u8], header_mode: bool) -> u32 {
-    let mut crc = Crc32Initial;
-    for (index, &stored) in bytes.iter().enumerate() {
-        let in_crc_field = (HeaderCrcOffset..HeaderCrcOffset + CrcFieldBytes).contains(&index);
-        let byte = if header_mode && in_crc_field {
-            0
-        } else {
-            stored
-        };
-        crc ^= u32::from(byte);
-        for _ in 0..BitsPerByte {
-            // Branch-free: the mask is all ones when the low bit is set.
-            crc = (crc >> 1) ^ (Crc32Polynomial & 0u32.wrapping_sub(crc & 1));
-        }
+    if !header_mode {
+        return Crc32::crc32(bytes);
     }
+    // Clamp both field ends to the input, as the C++ did by testing each byte's index: a shorter
+    // input simply ends inside, or before, the field.
+    let field_start = HeaderCrcOffset.min(bytes.len());
+    let field_end = (HeaderCrcOffset + CrcFieldBytes).min(bytes.len());
+    let zeroed_field = [0_u8; CrcFieldBytes];
+    let before = bytes.get(..field_start).unwrap_or_default();
+    let field = zeroed_field
+        .get(..field_end - field_start)
+        .unwrap_or_default();
+    let after = bytes.get(field_end..).unwrap_or_default();
+    let crc = [before, field, after]
+        .iter()
+        .fold(Crc32Initial, |crc, piece| crc32_update(crc, piece));
     !crc
 }
 
@@ -553,6 +556,25 @@ mod tests {
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789", false), 0xcbf4_3926);
         assert_eq!(crc32(&[], false), 0);
+    }
+
+    #[test]
+    fn header_mode_zeroes_the_field_at_every_input_length() {
+        // The C++ zeroed bytes 16 to 19 by index, so an input that ends before or inside the field
+        // must checksum like a copy with whatever part of the field it holds set to zero.
+        let longest = HeaderCrcOffset + CrcFieldBytes + CrcFieldBytes;
+        let filled: Vec<u8> = (1..=longest).map(|value| value as u8).collect();
+        for length in 0..=longest {
+            let mut zeroed = filled[..length].to_vec();
+            for byte in zeroed.iter_mut().skip(HeaderCrcOffset).take(CrcFieldBytes) {
+                *byte = 0;
+            }
+            assert_eq!(
+                crc32(&filled[..length], true),
+                crc32(&zeroed, false),
+                "length {length}"
+            );
+        }
     }
 
     #[test]
