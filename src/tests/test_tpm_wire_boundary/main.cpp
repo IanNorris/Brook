@@ -66,6 +66,10 @@ int main() {
     // facade that dropped the export's result and returned true would be caught here, not by parity.
     CHECK(!brook::rust_facade::tpm::PutBe(nullptr, 4, Value));
     CHECK(!brook::rust_facade::tpm::Header(nullptr, 10, 0x145));
+    // MakeGet and MakeShutdown take a reference to an array of exactly their command's size, so the
+    // facade can never lend them a null or a wrong-length buffer: no refusal is reachable through them,
+    // and a facade that returned true unconditionally is an equivalent mutant. Their refusals are the
+    // direct export calls above, and their true result is checked in the uninitialized-output cases below.
     // PutBe over zero bytes writes nothing and is not a refusal, even for a null pointer.
     CHECK(brook::rust_facade::tpm::PutBe(nullptr, 0, Value));
     {
