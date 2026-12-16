@@ -15,9 +15,14 @@ Background pages: [docs/brook/](../docs/brook/README.md) (the port, strong types
 
 ## Porting playbook
 
-One module per task, two commits: port with parity, then cutover. The worked
-example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
-`portdb` is the coordination CLI from the worker prompt
+A module is converted in up to three separate tasks: a split (M0, C++ only, done),
+a **port task** (steps 0, 1 and 3 below: Rust, exports, parity; the C++ stays) and a
+**cut task** (steps 2 and 3: facade, C++ bodies deleted, golden frozen). In M1 the
+ports are #43 to #55 and the cut tasks #60 to #63, each cut task covering several
+ports, so a port task never deletes C++ and a cut task never adds Rust logic. The
+worked example is task #33, `src/kernel/src/ext2_extended_time.h`, which predates this
+layout and did both steps in one task; copy its files, and take only the steps that
+belong to your task. `portdb` is the coordination CLI from the worker prompt
 (`portdb.py --agent <you>`).
 
 **DB commands per status**
@@ -27,9 +32,10 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
 | queued to claimed | `portdb task claim N` (refused while deps are unmet; `task show N` lists them) |
 | working | `portdb task checkin N --branch rust/<you>/<N>-<slug> --worktree <path>` at least hourly |
 | stuck | `portdb task block N --reason "why"`, then `portdb next` |
-| review | `portdb task review N`, then `portdb note add "sha, evidence" --task N --to <reviewer>` |
+| review | `portdb task review N`; a per-task receipt is needed only for some tasks (see **Review** below), then `portdb note add "sha, evidence" --task N --to <reviewer>` |
 | owning a task already in review (the gate needs an owner) | `task requeue N`, `task claim N`, `task checkin N --branch ... --worktree ...`, `task review N` |
-| done | only the merge queue (`scripts/rust_merge_queue.sh`) closes a task |
+| merge | from the integration worktree, with the task owner as agent: `PORTDB_AGENT=<owner> build/rust-integ/scripts/rust_merge_queue.sh <branch> <N>`. It rebases onto `rust/integration`, runs the full gate on the rebased sha and fast-forwards; it prints the new integration sha and never moves your branch, so rebase onto that sha afterwards. See [docs/brook/rust-gate.md](../docs/brook/rust-gate.md) |
+| done | the author, after the queue reports the merge: `portdb task done N` (`--evidence` for splits). The queue does not close the task: it only runs `unsafe mark-merged` and adds a note to it |
 
 **0. Before writing anything**
 - `portdb map search <words>` and `portdb category list`; note what you found
@@ -38,7 +44,7 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
   two jobs, with no `[split]` task: add one, depend on it, requeue.
 - `scripts/rust_golden.py verify <module>` must pass on the untouched C++.
 
-**1. Port (commit 1: "Port X to Rust, with parity against the C++")**
+**1. Port task (commit message: "Port X to Rust, with parity against the C++")**
 - Corpus: move the capture program's inputs and record layout into
   `src/tests/rust_parity/<module>/<Module>Corpus.h`, include it from the capture
   program, and re-run `verify`: the golden must stay byte-identical.
@@ -70,8 +76,14 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
   against the export) and `Replay` (export against the golden), registered by
   `add_parity_test(NAME parity_<module> SOURCES ... GOLDEN <module>)`. Run it
   once with `BROOK_PARITY_CASES=1000000`.
+- Code map: for each C++ symbol,
+  `portdb sym map --id S... --rust brook_kernel::<path> --rust-file <file> --test <test> --desc "..." --aliases "..." --status tested`
+  (aliases split on commas and spaces: write `i_mtime_extra`, not "mtime extra").
+  New Rust-only items (helpers, exports, unit types):
+  `portdb sym add-rust --rust <path> --rust-file <file> --desc "..." --aliases "..." --status tested --test <test> --task N`.
+  The symbols become `replaced` in the cut task, not here.
 
-**2. Cutover (commit 2: "Cut X over to Rust: facade, C++ bodies deleted")**
+**2. Cut task (commit message: "Cut X over to Rust: facade, C++ bodies deleted"; the ports it covers are merged first)**
 - `src/kernel/src/rust_facade/<Module>.h`: the original signatures, each
   forwarding to its export and writing out-parameters only on success.
 - The original header keeps its types and comments, loses the bodies, and
@@ -92,24 +104,37 @@ example is task #33, `src/kernel/src/ext2_extended_time.h`; copy its files.
   trailer on the commit that deletes it (#33: `golden_ext2_extended_time`);
   the gate refuses a candidate whose tests disappear undeclared.
 - `python3 scripts/check_loader_closure.py` must pass.
-- Code map, for each C++ symbol:
-  `portdb sym map --id S... --rust brook_kernel::<path> --rust-file <file> --test <test> --desc "..." --aliases "..." --status replaced`
-  (aliases split on commas and spaces: write `i_mtime_extra`, not "mtime extra").
-  New Rust-only items (helpers, exports, unit types):
-  `portdb sym add-rust --rust <path> --rust-file <file> --desc "..." --aliases "..." --status tested --test <test> --task N`.
+- Code map: move each port task's symbols to this task with
+  `portdb sym transfer --from-task <port id> --to-task <this id> --status replaced [--file F]`
+  (never re-select them by `--cpp '*' --file`), then check that
+  `portdb sym list --task <this id>` shows every port symbol as `replaced`.
 
 **3. Verify, then review**
-- `cd rust && cargo fmt --check && cargo test --workspace --offline` and
-  `cargo clippy --offline --workspace --all-targets -- -D warnings`, plus the
-  kernel target (`-p brook_kernel --target x86_64-unknown-none --profile kernel-release`).
-- `scripts/check_rust_policy.py`, `scripts/check_rust_coverage.sh`,
-  `scripts/check_rust_interface_header.sh`,
-  `PORTDB_AGENT=<you> scripts/check_rust_unsafe_registry.py --root .`.
-- `scripts/build.sh Release` (the objects audit runs on the kernel link),
-  `ctest -L rust` and `ctest -L golden` in `build/release/host_tests`, and
-  `scripts/smoke-test.sh --release --scenario=boot` with `BROOK_INITRD_KIB=8192`.
+- While working: commit, then `scripts/rust_gate.sh --quick <sha>` (fmt, clippy for
+  the host workspace, `brook_kernel` and `brook_loader`, `cargo test`, policy, coverage,
+  interface header and unsafe registry; seconds when warm).
+- Before asking to merge: the full `scripts/rust_gate.sh <sha>` on the committed, clean
+  checkout. It adds the loader closure, the host-test name check (declare a deliberate
+  deletion with a `Removes-Test:` trailer), the Release build with its objects audit, a
+  Debug kernel link, the panic-hook kernel, `ctest -LE stress`, and the QEMU boot smoke
+  (plus the `net` and `rust-panic` scenarios when they apply). It sets the QEMU lock and
+  memory itself. The queue runs the same script again on the rebased sha, so a pass here
+  is what to expect there, not a substitute. Do not keep a hand list of checks: the
+  script is the list, and [docs/brook/rust-gate.md](../docs/brook/rust-gate.md) explains it.
 - Commit with the Brook Agent identity exported in the same command, then
-  `task review` and a note to the reviewer with the sha.
+  `portdb task review N`.
+
+**Review.** Per Ian's 16 Dec ruling (DECISIONS-rust.md, "Review split"), a per-task
+review receipt is needed only when the task tier is `hard`, `design` or `coordinator`,
+or the change touches concurrency, memory or scheduler code (`src/kernel/src/{memory,sync,sched*}`,
+`scheduler_*`, `process*`, locks), the gate, queue or check tooling, new conventions
+(this file, `docs/brook/Rust*`), or kernel code headed to hardware. Other tasks (rote and
+split ports, splits, tests, goldens, parity) merge on the full gate alone and are logged
+as awaiting the periodic bulk review. Every new unsafe site still needs its registry
+votes before the merge, receipt or not. A receipt is
+`review-receipt: #<task> author=<you> reviewer=<other vendor> verdict=APPROVE sha=<branch tip>`
+posted with `portdb note add ... --task N`; any later commit needs a new one. The queue
+enforces the split from task #99 on; until that merges, it asks for a receipt on every merge.
 
 ## Unsafe and FFI
 
@@ -118,9 +143,12 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
 **Where unsafe may live**
 - `brook_kernel::runtime`: `KernelImports.rs` (the only `unsafe extern "C"`
   blocks, one per imported function, each with its own `#fn` FACADE line),
-  `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe), `ForeignBoundary.rs`,
-  `ForeignCallbacks.rs`, `ForeignStates.rs` (the sealed `unsafe impl`s).
-- `brook_kernel::memory::RawMemoryAccess`: volatile/MMIO (`MmioRegion`), port
+  `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe) and `ForeignBoundary.rs` exist.
+  Planned, not in the tree yet: `ForeignCallbacks.rs` (first callback-bearing export,
+  with the arp port #51) and `ForeignStates.rs` (the sealed `unsafe impl`s, with the
+  stateful ports after the locking design #39).
+- Planned for M6 (drivers), not in the tree: `brook_kernel::memory::RawMemoryAccess`
+  (today only the skeleton API in docs/brook/unsafe-policy.md): volatile/MMIO (`MmioRegion`), port
   I/O (`IoPortRange`), physical (`PhysicalMemoryRange`) and user copies. The
   capabilities are `!Send`/`!Sync`, owner-lifetime-bound and range-checked;
   mutation takes `&mut self`; raw device reads and writes are `unsafe fn`
@@ -152,8 +180,9 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   `# Safety` section, a `// SAFETY:` paragraph and a
   `// FACADE: src/<area>/rust_facade/<Module>.h#<Function>` line above the
   attributes, and exactly one conversion block (same FACADE line) through
-  `ForeignBoundary` / `ForeignCallbacks` (enforced by the policy check, #19,
-  not by the lint). Three registry entries: attribute, item, block.
+  `ForeignBoundary` (and `ForeignCallbacks` once it exists; enforced by the policy
+  check, #19, not by the lint). No merged port uses this path yet; #102 builds the
+  reference one on `ext2_options.h`, and this section is superseded by its worked example. Three registry entries: attribute, item, block.
 - Bodies stay small: convert, call the safe category function, map the result.
   A pointer-bearing export's item fingerprint covers its body, so any edit
   re-opens its votes. A value export's only site (the attribute) covers the
@@ -171,12 +200,12 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
 - Inbound flags are `u8` (`!= 0`), never `bool`; returned `bool` is fine.
 - Results return by value as `repr(C)` structs; the facade fills C++
   out-parameters.
-- Callbacks: `Option<unsafe extern "C" fn(context: *mut c_void, ...) -> i32>`
+- Callbacks (planned with `ForeignCallbacks.rs`, not yet in the tree): `Option<unsafe extern "C" fn(context: *mut c_void, ...) -> i32>`
   + opaque context; `CallbackContinue = 0`, `CallbackStop = 1`; one wrapper
   type per signature in `ForeignCallbacks.rs`, its lifetime bound to the
   export's local `ExportFrame`; category code takes closures; no re-entry and
   no mutation of lent buffers from inside a callback.
-- Stateful classes: C++ owns an aligned byte block of `<Type>StateBytes` /
+- Stateful classes (planned with `ForeignStates.rs`, not yet in the tree): C++ owns an aligned byte block of `<Type>StateBytes` /
   `<Type>StateAlignment`, zeroed by a `constexpr` constructor (constant
   initialization kept, no Rust during static init), with copy and move
   deleted. The all-zero block is the valid empty state (sealed
