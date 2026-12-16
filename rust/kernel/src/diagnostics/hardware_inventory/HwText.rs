@@ -16,6 +16,8 @@ const HexDigitsMaximum: usize = 16;
 /// Digits of a 64-bit value in decimal.
 const DecimalDigitsMaximum: usize = 20;
 const HexBase: u64 = 16;
+/// Hexadecimal digit values from this one up are the letters a to f.
+const FirstLetterDigit: u8 = 10;
 const DecimalBase: u64 = 10;
 /// Bits of one hexadecimal digit, and of one size unit step (1024 = 2^10).
 const HexDigitBits: u32 = 4;
@@ -120,7 +122,7 @@ impl<'call> HwText<'call> {
         }
     }
 
-    pub fn str(&mut self, text: &[u8]) {
+    pub fn string(&mut self, text: &[u8]) {
         for &c in text {
             self.ch(c);
         }
@@ -145,10 +147,10 @@ impl<'call> HwText<'call> {
         loop {
             let digit = u8::try_from(rest % HexBase).unwrap_or(0);
             if let Some(slot) = reversed.get_mut(count) {
-                *slot = if digit < 10 {
+                *slot = if digit < FirstLetterDigit {
                     b'0' + digit
                 } else {
-                    b'a' + digit - 10
+                    b'a' + digit - FirstLetterDigit
                 };
             }
             count += 1;
@@ -169,7 +171,7 @@ impl<'call> HwText<'call> {
 
     /// `0x` and then `hex`.
     pub fn hx(&mut self, value: u64, digits: u32) {
-        self.str(HexPrefix);
+        self.string(HexPrefix);
         self.hex(value, digits);
     }
 
@@ -201,7 +203,7 @@ impl<'call> HwText<'call> {
         }
         self.dec(rest);
         if let Some(name) = SizeUnits.get(unit) {
-            self.str(name);
+            self.string(name);
         }
     }
 
@@ -234,7 +236,7 @@ mod tests {
 
     #[test]
     fn states_follow_the_cpp_writer() {
-        let state = state_of(8, |t| t.str(b"abc"));
+        let state = state_of(8, |t| t.string(b"abc"));
         assert_eq!(
             state,
             HwTextState {
@@ -243,7 +245,7 @@ mod tests {
             }
         );
         // Seven bytes fit in eight (one is the terminator); an eighth sets overflow.
-        let state = state_of(8, |t| t.str(b"abcdefgh"));
+        let state = state_of(8, |t| t.string(b"abcdefgh"));
         assert_eq!(
             state,
             HwTextState {

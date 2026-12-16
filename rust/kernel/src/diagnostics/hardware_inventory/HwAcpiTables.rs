@@ -245,19 +245,19 @@ fn format_dmar_scopes(text: &mut HwText<'_>, scopes: &[u8]) {
         if length < ScopeHeaderBytes || offset + length > scopes.len() {
             break;
         }
-        text.str(b" scope:");
-        text.str(scope_name(kind));
+        text.string(b" scope:");
+        text.string(scope_name(kind));
         text.ch(b'(');
-        text.str(b"id ");
+        text.string(b"id ");
         text.dec(u64::from(byte_at(scopes, offset + ScopeIdOffset)));
-        text.str(b" bus ");
+        text.string(b" bus ");
         text.hex(
             u64::from(byte_at(scopes, offset + ScopeBusOffset)),
             HexTwoDigits,
         );
         let mut path = offset + ScopeHeaderBytes;
         while path + PathPairBytes <= offset + length {
-            text.str(b" path ");
+            text.string(b" path ");
             text.hex(u64::from(byte_at(scopes, path)), HexTwoDigits);
             text.ch(b'.');
             text.hex(u64::from(byte_at(scopes, path + 1)), HexOneDigit);
@@ -277,24 +277,24 @@ fn after_fixed(structure: &[u8], fixed: usize) -> &[u8] {
 /// table or one shorter than the header says so; a structure with a bad length stops the walk.
 pub fn format_dmar(text: &mut HwText<'_>, table: Option<&[u8]>) {
     let Some(table) = table.filter(|bytes| bytes.len() >= DmarHeaderBytes) else {
-        text.str(b"dmar absent\n");
+        text.string(b"dmar absent\n");
         return;
     };
     let flags = byte_at(table, DmarFlagsOffset);
-    text.str(b"dmar len ");
+    text.string(b"dmar len ");
     text.dec(u64::try_from(table.len()).unwrap_or(u64::MAX));
-    text.str(b" host_addr_width ");
+    text.string(b" host_addr_width ");
     text.dec(u64::from(byte_at(table, DmarHostAddressWidthOffset)) + 1);
-    text.str(b" flags ");
+    text.string(b" flags ");
     text.hx(u64::from(flags), HexTwoDigits);
     if flags & DmarInterruptRemapping != 0 {
-        text.str(b" intr_remap");
+        text.string(b" intr_remap");
     }
     if flags & DmarX2ApicOptOut != 0 {
-        text.str(b" x2apic_opt_out");
+        text.string(b" x2apic_opt_out");
     }
     if flags & DmarDmaControlOptIn != 0 {
-        text.str(b" dma_ctrl_opt_in");
+        text.string(b" dma_ctrl_opt_in");
     }
     text.end();
     let mut offset = DmarHeaderBytes;
@@ -303,7 +303,7 @@ pub fn format_dmar(text: &mut HwText<'_>, table: Option<&[u8]>) {
         let length = usize::try_from(le_at(table, offset + StructureLengthOffset, WordBytes))
             .unwrap_or(usize::MAX);
         if length < StructureHeaderBytes || offset + length > table.len() {
-            text.str(b"dmar malformed at ");
+            text.string(b"dmar malformed at ");
             text.dec(u64::try_from(offset).unwrap_or(u64::MAX));
             text.end();
             break;
@@ -321,23 +321,23 @@ fn format_structure(text: &mut HwText<'_>, kind: u64, structure: &[u8]) {
     let segment = le_at(structure, StructureSegmentOffset, WordBytes);
     if kind == TypeDrhd && length >= DrhdBytes {
         let flags = byte_at(structure, StructureFlagsOffset);
-        text.str(b"dmar drhd flags ");
+        text.string(b"dmar drhd flags ");
         text.hx(u64::from(flags), HexTwoDigits);
         if flags & DrhdIncludePciAll != 0 {
-            text.str(b" include_pci_all");
+            text.string(b" include_pci_all");
         }
-        text.str(b" segment ");
+        text.string(b" segment ");
         text.dec(segment);
-        text.str(b" base ");
+        text.string(b" base ");
         text.hx(
             le_at(structure, StructureBaseOffset, QuadWordBytes),
             HexEightDigits,
         );
         format_dmar_scopes(text, after_fixed(structure, DrhdBytes));
     } else if kind == TypeRmrr && length >= RmrrBytes {
-        text.str(b"dmar rmrr segment ");
+        text.string(b"dmar rmrr segment ");
         text.dec(segment);
-        text.str(b" range ");
+        text.string(b" range ");
         text.hx(
             le_at(structure, StructureBaseOffset, QuadWordBytes),
             HexEightDigits,
@@ -349,32 +349,32 @@ fn format_structure(text: &mut HwText<'_>, kind: u64, structure: &[u8]) {
         );
         format_dmar_scopes(text, after_fixed(structure, RmrrBytes));
     } else if kind == TypeAtsr && length >= AtsrBytes {
-        text.str(b"dmar atsr flags ");
+        text.string(b"dmar atsr flags ");
         text.hx(
             u64::from(byte_at(structure, StructureFlagsOffset)),
             HexTwoDigits,
         );
-        text.str(b" segment ");
+        text.string(b" segment ");
         text.dec(segment);
         format_dmar_scopes(text, after_fixed(structure, AtsrBytes));
     } else if kind == TypeRhsa && length >= RhsaBytes {
-        text.str(b"dmar rhsa base ");
+        text.string(b"dmar rhsa base ");
         text.hx(
             le_at(structure, StructureBaseOffset, QuadWordBytes),
             HexEightDigits,
         );
-        text.str(b" proximity ");
+        text.string(b" proximity ");
         text.dec(le_at(structure, RhsaProximityOffset, DoubleWordBytes));
     } else if kind == TypeAndd && length >= AnddBytes {
-        text.str(b"dmar andd device ");
+        text.string(b"dmar andd device ");
         text.dec(u64::from(byte_at(structure, AnddDeviceOffset)));
-        text.str(b" name ");
+        text.string(b" name ");
         let name = after_fixed(structure, AnddBytes);
         text.raw(name.get(..AnddNameLimit).unwrap_or(name));
     } else {
-        text.str(b"dmar type ");
+        text.string(b"dmar type ");
         text.dec(kind);
-        text.str(b" len ");
+        text.string(b" len ");
         text.dec(u64::try_from(length).unwrap_or(u64::MAX));
     }
 }

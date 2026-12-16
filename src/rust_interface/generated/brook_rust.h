@@ -13,6 +13,11 @@
 #define BrookRustMcfgOutputEntryBytes 16
 
 /*
+ Bytes of a returned name, terminator included: the longest name is 15 characters.
+ */
+#define BrookRustNameBytes 16
+
+/*
  Size of every slot file, header included.
  */
 #define BrookRustLastLogFileBytes 65536
@@ -340,6 +345,13 @@ typedef struct {
   uint32_t count;
   bool succeeded;
 } BrookRustHwMcfgOutcome;
+
+/*
+ A name as the fixed array C++ prints: its characters then zeros, so NUL terminated.
+ */
+typedef struct {
+  uint8_t bytes[BrookRustNameBytes];
+} BrookRustHwName;
 
 /*
  A number read from the start of the text. When `succeeded` is false the other fields are zero.
@@ -697,27 +709,28 @@ uint64_t brook_rust_diagnostics_hw_inventory_le(BrookRustForeignBytes bytes);
 /*
  The name of a PCI class and subclass (`HwPciClassName`).
  */
-const char *brook_rust_diagnostics_hw_inventory_pci_class_name(uint8_t class_, uint8_t subclass);
+BrookRustHwName brook_rust_diagnostics_hw_inventory_pci_class_name(uint8_t class_,
+                                                                   uint8_t subclass);
 
 /*
  The name of a PCI Express capability type (`HwPcieTypeName`).
  */
-const char *brook_rust_diagnostics_hw_inventory_pcie_type_name(uint32_t type_field);
+BrookRustHwName brook_rust_diagnostics_hw_inventory_pcie_type_name(uint32_t type_field);
 
 /*
  The name of an extended capability id (`HwExtCapName`).
  */
-const char *brook_rust_diagnostics_hw_inventory_ext_cap_name(uint32_t id);
+BrookRustHwName brook_rust_diagnostics_hw_inventory_ext_cap_name(uint32_t id);
 
 /*
  The name of a capability id (`HwCapName`).
  */
-const char *brook_rust_diagnostics_hw_inventory_cap_name(uint32_t id);
+BrookRustHwName brook_rust_diagnostics_hw_inventory_cap_name(uint32_t id);
 
 /*
  The name of a boot memory map region type (`HwMemoryTypeName`).
  */
-const char *brook_rust_diagnostics_hw_inventory_memory_type_name(uint32_t type_number);
+BrookRustHwName brook_rust_diagnostics_hw_inventory_memory_type_name(uint32_t type_number);
 
 /*
  Reads an optionally signed decimal from the start of `text`.

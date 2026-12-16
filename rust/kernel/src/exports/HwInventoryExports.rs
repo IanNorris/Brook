@@ -4,17 +4,16 @@
 //! writer's state (length and overflow) travels in and out by value, so C++ keeps the object and Rust
 //! never holds one between calls. A refused call (a buffer the boundary refuses, an input that overlaps
 //! the output, a state that does not fit the buffer) writes nothing and returns `succeeded: false`.
-//! The name lookups return NUL-terminated static strings.
+//! The name lookups return the name by value, zero padded to a fixed array.
 #![deny(unsafe_code)]
 
-use core::ffi::{CStr, c_char};
 use core::mem::MaybeUninit;
 
 use crate::diagnostics::hardware_inventory::HwAcpiTables::{
     McfgOutput, format_dmar, hw_le, parse_mcfg,
 };
 use crate::diagnostics::hardware_inventory::HwInventoryNames::{
-    cap_name, ext_cap_name, memory_type_name, pci_class_name, pcie_type_name,
+    NameBytes, cap_name, ext_cap_name, memory_type_name, pci_class_name, pcie_type_name,
 };
 use crate::diagnostics::hardware_inventory::HwText::{HwText, HwTextState};
 use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes, ForeignBytesMut};
@@ -85,9 +84,11 @@ fn refused_mcfg() -> HwMcfgOutcome {
     }
 }
 
-/// A static NUL-terminated name as the C pointer the C++ printed.
-fn c_string(name: &'static CStr) -> *const c_char {
-    name.as_ptr()
+/// A name as the fixed array C++ prints: its characters then zeros, so NUL terminated.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwName {
+    pub bytes: [u8; NameBytes],
 }
 
 /// Starts a text writer over `output`: empty text, NUL terminated when the buffer is not empty (the C++ constructor). The buffer's length is its capacity.
@@ -211,7 +212,7 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_text_string(
         if printable_only != 0 {
             writer.raw(text_bytes);
         } else {
-            writer.str(text_bytes);
+            writer.string(text_bytes);
         }
     })
 }
@@ -422,57 +423,58 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_le(bytes: ForeignBy
 
 /// The name of a PCI class and subclass (`HwPciClassName`).
 // SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit); the
-// function takes plain integers and returns a pointer to a static NUL-terminated string, so there is
-// no caller contract.
+// function takes plain integers and returns the name by value, so there is no caller contract.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_diagnostics_hw_inventory_pci_class_name(
     class: u8,
     subclass: u8,
-) -> *const c_char {
-    c_string(pci_class_name(class, subclass))
+) -> HwName {
+    HwName {
+        bytes: pci_class_name(class, subclass).bytes,
+    }
 }
 
 /// The name of a PCI Express capability type (`HwPcieTypeName`).
 // SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit); the
-// function takes plain integers and returns a pointer to a static NUL-terminated string, so there is
-// no caller contract.
+// function takes plain integers and returns the name by value, so there is no caller contract.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
-pub extern "C" fn brook_rust_diagnostics_hw_inventory_pcie_type_name(
-    type_field: u32,
-) -> *const c_char {
-    c_string(pcie_type_name(type_field))
+pub extern "C" fn brook_rust_diagnostics_hw_inventory_pcie_type_name(type_field: u32) -> HwName {
+    HwName {
+        bytes: pcie_type_name(type_field).bytes,
+    }
 }
 
 /// The name of an extended capability id (`HwExtCapName`).
 // SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit); the
-// function takes plain integers and returns a pointer to a static NUL-terminated string, so there is
-// no caller contract.
+// function takes plain integers and returns the name by value, so there is no caller contract.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
-pub extern "C" fn brook_rust_diagnostics_hw_inventory_ext_cap_name(id: u32) -> *const c_char {
-    c_string(ext_cap_name(id))
+pub extern "C" fn brook_rust_diagnostics_hw_inventory_ext_cap_name(id: u32) -> HwName {
+    HwName {
+        bytes: ext_cap_name(id).bytes,
+    }
 }
 
 /// The name of a capability id (`HwCapName`).
 // SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit); the
-// function takes plain integers and returns a pointer to a static NUL-terminated string, so there is
-// no caller contract.
+// function takes plain integers and returns the name by value, so there is no caller contract.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
-pub extern "C" fn brook_rust_diagnostics_hw_inventory_cap_name(id: u32) -> *const c_char {
-    c_string(cap_name(id))
+pub extern "C" fn brook_rust_diagnostics_hw_inventory_cap_name(id: u32) -> HwName {
+    HwName {
+        bytes: cap_name(id).bytes,
+    }
 }
 
 /// The name of a boot memory map region type (`HwMemoryTypeName`).
 // SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit); the
-// function takes plain integers and returns a pointer to a static NUL-terminated string, so there is
-// no caller contract.
+// function takes plain integers and returns the name by value, so there is no caller contract.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
-pub extern "C" fn brook_rust_diagnostics_hw_inventory_memory_type_name(
-    type_number: u32,
-) -> *const c_char {
-    c_string(memory_type_name(type_number))
+pub extern "C" fn brook_rust_diagnostics_hw_inventory_memory_type_name(type_number: u32) -> HwName {
+    HwName {
+        bytes: memory_type_name(type_number).bytes,
+    }
 }

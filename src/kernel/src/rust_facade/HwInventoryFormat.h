@@ -145,12 +145,28 @@ inline uint64_t HwLe(const uint8_t* p, unsigned n) {
                   reads ? BrookRustForeignBytes{table, size_t{bytes}} : hw_inventory_detail::Nothing()));
 }
 
-inline const char* HwPciClassName(uint8_t cls, uint8_t sub) {
-    return brook_rust_diagnostics_hw_inventory_pci_class_name(cls, sub);
+// A name returned by value, because Rust has no static string to point at across the boundary without an
+// unsafe export: the characters, then zeros. It converts to `const char*` for the original callers'
+// `t.str(HwPciClassName(...))`: the temporary lives to the end of that full expression, so the pointer is
+// valid exactly as long as the callers use it. Do not keep the pointer past the statement.
+struct HwName {
+    char text[16];
+    operator const char*() const { return text; }
+};
+static_assert(sizeof(HwName) == sizeof(BrookRustHwName), "the name array differs between C++ and Rust");
+
+inline HwName FromRust(const BrookRustHwName& name) {
+    HwName result{};
+    for (unsigned index = 0; index < sizeof result.text; ++index) result.text[index] = static_cast<char>(name.bytes[index]);
+    return result;
 }
-inline const char* HwPcieTypeName(unsigned type) { return brook_rust_diagnostics_hw_inventory_pcie_type_name(type); }
-inline const char* HwExtCapName(unsigned id) { return brook_rust_diagnostics_hw_inventory_ext_cap_name(id); }
-inline const char* HwCapName(unsigned id) { return brook_rust_diagnostics_hw_inventory_cap_name(id); }
-inline const char* HwMemoryTypeName(uint32_t type) { return brook_rust_diagnostics_hw_inventory_memory_type_name(type); }
+
+inline HwName HwPciClassName(uint8_t cls, uint8_t sub) {
+    return FromRust(brook_rust_diagnostics_hw_inventory_pci_class_name(cls, sub));
+}
+inline HwName HwPcieTypeName(unsigned type) { return FromRust(brook_rust_diagnostics_hw_inventory_pcie_type_name(type)); }
+inline HwName HwExtCapName(unsigned id) { return FromRust(brook_rust_diagnostics_hw_inventory_ext_cap_name(id)); }
+inline HwName HwCapName(unsigned id) { return FromRust(brook_rust_diagnostics_hw_inventory_cap_name(id)); }
+inline HwName HwMemoryTypeName(uint32_t type) { return FromRust(brook_rust_diagnostics_hw_inventory_memory_type_name(type)); }
 
 }  // namespace brook::rust_facade

@@ -43,11 +43,11 @@ struct FacadeImplementation {
     static bool FormatDmar(brook::HwText& t, const uint8_t* table, uint32_t bytes) {
         return brook::rust_facade::HwFormatDmar(t, table, bytes);
     }
-    static const char* MemoryTypeName(uint32_t type) { return brook::rust_facade::HwMemoryTypeName(type); }
-    static const char* PciClassName(uint8_t cls, uint8_t sub) { return brook::rust_facade::HwPciClassName(cls, sub); }
-    static const char* PcieTypeName(uint32_t type) { return brook::rust_facade::HwPcieTypeName(type); }
-    static const char* ExtCapName(uint32_t id) { return brook::rust_facade::HwExtCapName(id); }
-    static const char* CapName(uint32_t id) { return brook::rust_facade::HwCapName(id); }
+    static auto MemoryTypeName(uint32_t type) { return brook::rust_facade::HwMemoryTypeName(type); }
+    static auto PciClassName(uint8_t cls, uint8_t sub) { return brook::rust_facade::HwPciClassName(cls, sub); }
+    static auto PcieTypeName(uint32_t type) { return brook::rust_facade::HwPcieTypeName(type); }
+    static auto ExtCapName(uint32_t id) { return brook::rust_facade::HwExtCapName(id); }
+    static auto CapName(uint32_t id) { return brook::rust_facade::HwCapName(id); }
     static uint64_t Le(const uint8_t* p, uint32_t n) { return brook::rust_facade::HwLe(p, n); }
 };
 
