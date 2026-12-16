@@ -240,3 +240,16 @@ gate_report_flaky_tests() {
         portdb blocker add "${message}" --assignee claude-coordinator 9>&-
     fi || echo "(could not file the flaky-test blocker: ${message})" >&2
 }
+
+# Record a passed gate step in the step cache, unless it passed only with flaky
+# tests: that pass must not be reused, so the next run sees the test again.
+# $1 = cache file, $2 = step key, $3 = seconds taken, $4 = file listing the
+# flaky test names (empty or missing for a clean pass).
+gate_cache_step_pass() {
+    local cache_file="$1" key="$2" seconds="$3" flaky_names="$4"
+    if [ -s "${flaky_names}" ]; then
+        echo "  (${key} passed with flaky tests: $(tr '\n' ' ' < "${flaky_names}" | sed 's/ *$//'); not cached)"
+        return 0
+    fi
+    printf 'PASS %s %ss %s\n' "${key}" "${seconds}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${cache_file}"
+}

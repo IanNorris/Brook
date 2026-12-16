@@ -103,5 +103,33 @@ class GateCtestControls(unittest.TestCase):
         self.assertEqual(self.run_gate().returncode, Failed)
 
 
+class StepCacheControls(unittest.TestCase):
+    """gate_cache_step_pass (rust_gate_lib.sh): a host-tests pass with a FLAKY test is never cached."""
+
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="brook-gate-cache-"))
+        self.cache = self.directory / "tree.txt"
+        self.flaky_names = self.directory / "run.flaky.txt"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def record(self) -> None:
+        library = Script.parent / "rust_gate_lib.sh"
+        subprocess.run(["bash", "-c", f'SCRIPT_DIR="{Script.parent}"; source "{library}"; '
+                        f'gate_cache_step_pass "{self.cache}" host-tests 33 "{self.flaky_names}"'], check=True)
+
+    def test_flaky_outcome_writes_no_pass_line(self) -> None:
+        self.flaky_names.write_text("test_sched_lock_owner\n")
+        self.record()
+        self.assertFalse(self.cache.exists())
+
+    def test_clean_pass_writes_one_pass_line(self) -> None:
+        self.flaky_names.write_text("")  # rust_gate_ctest.sh leaves it empty when nothing was flaky
+        self.record()
+        self.assertEqual([line.split()[:3] for line in self.cache.read_text().splitlines()],
+                         [["PASS", "host-tests", "33s"]])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,9 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# For gate_cache_step_pass; the constants below override the library's defaults.
+# shellcheck source=scripts/rust_gate_lib.sh
+source "${SCRIPT_DIR}/rust_gate_lib.sh"
 BUILD_ROOT="${GATE_BUILD_ROOT:-/data/Programming/Codex/Brook/build}"
 BUILD_LOCK="/tmp/brook-build.lock"
 QEMU_LOCK="/tmp/brook-qemu.lock"
@@ -137,7 +140,6 @@ wait_for_memory() {
 
 # --- Step runner and cache ---
 cached() { [ -f "${CACHE_FILE}" ] && awk -v key="$1" '$1 == "PASS" && $2 == key { found = 1 } END { exit !found }' "${CACHE_FILE}"; }
-record_pass() { printf 'PASS %s %ss %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${CACHE_FILE}"; }
 
 # run_step <name> <cache key or "-" for never cached> <command...>
 # Runs in the checkout with its output in ${LOG_DIR}/${RUN_ID}.<name>.log.
@@ -155,11 +157,10 @@ run_step() {
     seconds=$(( $(date +%s) - started ))
     if [ "${rc}" -eq 0 ]; then
         echo "  ${name}: PASS (${seconds}s)"
-        if [ -e "${LOG_DIR}/${RUN_ID}.${name}.no-cache" ]; then
-            echo "  (${name} passed with a caveat; not cached, so the next run repeats it)"
-        elif [ "${key}" != "-" ]; then
-            record_pass "${key}" "${seconds}"
-        fi
+        # Only host-tests can pass with flaky tests; rust_gate_ctest.sh lists them.
+        local flaky_names="/dev/null"
+        [ "${name}" != "host-tests" ] || flaky_names="${LOG_DIR}/${RUN_ID}.flaky.txt"
+        [ "${key}" = "-" ] || gate_cache_step_pass "${CACHE_FILE}" "${key}" "${seconds}" "${flaky_names}"
         return 0
     fi
     echo "  ${name}: FAIL (exit ${rc}, ${seconds}s); log ${log}"
@@ -235,9 +236,7 @@ step_host_tests() {
     flock "${BUILD_LOCK}" bash -c "cmake -S src/tests/host -B ${HOST_TESTS_DIR} -G Ninja -DCMAKE_CXX_COMPILER=\"\${HOST_CXX:-c++}\" -DCMAKE_C_COMPILER=\"\${HOST_CC:-cc}\" -DCMAKE_BUILD_TYPE=Release -DBROOK_ROOT=\"\$PWD\" >/dev/null && ninja -C ${HOST_TESTS_DIR} -j${JOBS}" \
         || { echo "host test build failed"; return 1; }
     GATE_JOBS="${JOBS}" GATE_CTEST_TIMEOUT_SECONDS="${CTEST_TIMEOUT_SECONDS}" GATE_BUILD_LOCK="${BUILD_LOCK}" \
-        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" -LE stress || return 1
-    # A pass that needed the flaky rule is never cached: the next run must see the test again.
-    [ ! -s "${LOG_DIR}/${RUN_ID}.flaky.txt" ] || touch "${LOG_DIR}/${RUN_ID}.host-tests.no-cache"
+        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" -LE stress
 }
 
 # --- QEMU smokes: one guest at a time, 8 GB ---
