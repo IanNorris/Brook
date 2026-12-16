@@ -287,10 +287,15 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
     the audit fails closed. An indirect jump (jump table) is assumed to reach
     every block nothing falls into, carrying its stack state there; paths that
     then pop below the return address are infeasible and dropped. Jump-table
-    edges are followed only after every decoded edge, and not into an
-    instruction that decoded edges enter at other depths only: compiled code
-    enters a block at one stack depth, so such an edge (#115: back into a
-    shrink-wrapped prologue that a direct jmp precedes) is not a real target.
+    edges are followed only after every decoded edge. A table edge is dropped
+    when it would enter an instruction that the decoded-only paths from the
+    entry reach, at a depth those paths never use (#115: back into a
+    shrink-wrapped prologue that a direct jmp precedes). This rests on an
+    ASSUMPTION, not a guarantee: a block is entered at one stack depth. It
+    holds for ordinary compiled code, but blocks ending in a noreturn call can
+    be shared between paths at different depths, so the rule only ever
+    discards a table edge, never a decoded one, and only against depths seen
+    before the first table edge was followed.
     """
     instructions = {}
     order = []
@@ -311,16 +316,22 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
     deepest = 0
     seen: dict[int, set[StackState]] = {}
     reached: set[int] = set()
-    # Stack depths each instruction was entered with along decoded edges (fallthrough and
-    # direct jumps). Compiled code enters a block at one depth, so a jump-table edge that
-    # would enter a block at a depth its decoded edges never use is not a real target (#115).
+    # Stack depths each instruction is entered with on the paths from the function entry
+    # that use decoded edges only (fallthrough, conditional and direct jumps): real depths.
+    # Assumption: compiled code enters a block at one stack depth, so a jump-table edge
+    # that would enter such an instruction at another depth is not a real target (#115).
+    # Only these depths may drop a table edge, and only a table edge: anything reached
+    # after a table edge is an over-approximation and records nothing (Fable N890: a
+    # nested switch would otherwise drop the inner table's real edge and under-size).
     decoded_depths: dict[int, set[int]] = {}
+    following_table_edges = False
     probe_loops = verified_probe_loops(order, instructions)
     work = [(address, StackState(0, None, None, None, None))]
     # Jump-table edges wait until every decoded edge has been followed.
     table_edges: list[tuple[int, StackState]] = []
     while work or table_edges:
         if not work:
+            following_table_edges = True
             for leader, table_state in table_edges:
                 known = decoded_depths.get(leader)
                 if known is None or table_state.depth in known:
@@ -337,7 +348,8 @@ def frame_bytes(disassembler: capstone.Cs, code: bytes, address: int, is_probest
         if len(states) > MaximumStatesPerInstruction:
             return None
         reached.add(current)
-        decoded_depths.setdefault(current, set()).add(state.depth)
+        if not following_table_edges:
+            decoded_depths.setdefault(current, set()).add(state.depth)
         instruction = instructions[current]
         next_state = stack_effect(instruction, state, is_probestack_call, probe_loops)
         if next_state is None:

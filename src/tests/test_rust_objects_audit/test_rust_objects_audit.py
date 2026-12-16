@@ -472,6 +472,24 @@ class InstructionAndFrameRulesTest(unittest.TestCase):
         self.assertEqual(len(code), 603)
         self.assertEqual(self.frame(code, False), 24)
 
+    def test_nested_jump_tables_fail_closed(self) -> None:
+        # Fable N890: depths found behind a table edge must not drop a later table edge.
+        #   jmp rax                      ; outer table, depth 0
+        # A: sub rsp, 0x100; jmp rcx     ; inner table at depth 0x100
+        # B: <body>; add rsp, 0x100; ret ; real entry depth 0x100
+        # The outer table also offers B at depth 0; B's real depth must not be dropped
+        # against that. Real frames 264 and 768; the audit cannot size them (None), which
+        # fails closed, and never answers less than the real depth.
+        head = bytes.fromhex("ffe0" "4881ec00010000" "ffe1")
+        tail = bytes.fromhex("4881c400010000" "c3")
+        push_body = bytes.fromhex("53" "e800000000" "5b")  # push rbx; call; pop rbx
+        allocate_body = bytes.fromhex("4881ec00020000" "e800000000" "4881c400020000")  # sub 0x200; call; add
+        for body, real in ((push_body, 0x108), (allocate_body, 0x300)):
+            with self.subTest(real=real):
+                frame = self.frame(head + body + tail, False)
+                self.assertTrue(frame is None or frame >= real, frame)
+                self.assertIsNone(frame)
+
     def test_small_decimal_branch_target_is_followed(self) -> None:
         # dec edi; jo 7; mov eax, edi; ret; 7: push rbp; mov rbp, rsp; sub rsp, 32; ud2
         # (capstone prints the target as "7", not "0x7")
