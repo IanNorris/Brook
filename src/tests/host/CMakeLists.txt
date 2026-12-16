@@ -2235,6 +2235,14 @@ if(TARGET brook_rust_host)
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_extended_time/main.cpp"
         GOLDEN ext2_extended_time)
     target_compile_options(parity_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # ext2 option parsing (task #43, the pointer-export reference #102): C++ against Rust through
+    # the facade with real buffers, and the facade against the C++ golden.
+    add_parity_test(NAME parity_ext2_options
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_options/main.cpp"
+        GOLDEN ext2_options)
+    target_compile_options(parity_ext2_options PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_options"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.

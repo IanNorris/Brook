@@ -3,3 +3,5 @@
 
 #[allow(non_snake_case)]
 pub mod Ext2ExtendedTime;
+#[allow(non_snake_case)]
+pub mod Ext2Options;

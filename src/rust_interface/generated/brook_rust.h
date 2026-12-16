@@ -142,6 +142,14 @@ typedef struct {
 } BrookRustExt2EncodedTimestamp;
 
 /*
+ Read-only bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  const uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytes;
+
+/*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
  */
 typedef struct {
@@ -219,6 +227,20 @@ BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(
 
 BrookRustExt2EncodedTimestamp brook_rust_file_systems_ext2_extended_time_encode(BrookRustSecondsSinceEpoch seconds,
                                                                                 BrookRustNanoseconds nanoseconds);
+
+/*
+ Parses the option text in `value` as a decimal in `low..=high`; returns `fallback` for anything
+ else, including a buffer the boundary refuses (null with a non-zero length).
+
+ # Safety
+ `value` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `value.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+uint32_t brook_rust_file_systems_ext2_options_parse_bounded(BrookRustForeignBytes value,
+                                                            uint32_t low,
+                                                            uint32_t high,
+                                                            uint32_t fallback);
 
 uint32_t brook_rust_runtime_abi_version(void);
 

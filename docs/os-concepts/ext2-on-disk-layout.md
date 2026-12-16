@@ -1,6 +1,6 @@
 # ext2 on-disk layout
 
-Status: outline, except "Extended timestamps" (written by #33). Filled in by port task(s): #43 (ext2_options.h), #44 (large_ext2_geometry.h), #45 (brkvol_ext2_format.h), #60 (cutover).
+Status: outline, except "Extended timestamps" (written by #33) and "Brook tuning options" (#43). Filled in by port task(s): #43 (ext2_options.h), #44 (large_ext2_geometry.h), #45 (brkvol_ext2_format.h), #60 (cutover).
 
 ## What it is
 To write: superblock, block groups, inode tables, extended inode timestamps and the option parser Brook uses to mount and format ext2.
@@ -25,10 +25,12 @@ So `seconds = (int32)base + epoch * 2^32`. With two epoch bits the range is -2^3
 
 Brook's conversion (`brook_kernel::file_systems::ext2::Ext2ExtendedTime`) is pure: it does not check that the inode really has the extra field, and it does no I/O. Decoding fails when the stored nanoseconds are 1,000,000,000 or more; encoding fails for seconds outside the range above or nanoseconds of a second or more, and then writes nothing.
 
-## Pitfalls
+## Brook tuning options
+Not part of the on-disk format: Brook's ext2 driver reads a few tuning values at mount time, each a short decimal from QEMU fw_cfg (`opt/...`) or from a marker file in the initrd's /etc written with `echo`: the write-behind size in MiB (0 to 16, default off), the write-behind age in milliseconds (250 to 10000, default 1000), the stacked auto-sync operation count (1 to 65536, default 4096), and the sequential-read mode (0 to 2, default 2). A value is accepted only if, after dropping one trailing newline, it is one to five ASCII digits and inside its range; anything else, including a second newline, a sign or a space, gives the default. The parser (`brook_kernel::file_systems::ext2::Ext2Options`) only sees the bytes and their length: the text is not NUL-terminated.
+
 - The base is signed. Reading it as unsigned moves every pre-1970 timestamp 136 years into the future.
 - A 128-byte inode, or one whose `i_extra_isize` does not reach a given `*_extra` field, has no extra field for that time; the seconds field alone is then the whole time.
 
 ## References
-- Brook code that implements it: extended timestamps in `rust/kernel/src/file_systems/ext2/Ext2ExtendedTime.rs`; the rest to be linked when the port tasks land.
+- Brook code that implements it: extended timestamps in `rust/kernel/src/file_systems/ext2/Ext2ExtendedTime.rs`, tuning options in `rust/kernel/src/file_systems/ext2/Ext2Options.rs`; the rest to be linked when the port tasks land.
 - Specification: the Linux kernel's ext4 documentation, "Inode Timestamps" (Documentation/filesystems/ext4/inodes.rst), which ext2 inodes with an extra field follow.

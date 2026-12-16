@@ -6,4 +6,6 @@ pub mod AhciCommandPlansExports;
 #[allow(non_snake_case)]
 pub mod Ext2ExtendedTimeExports;
 #[allow(non_snake_case)]
+pub mod Ext2OptionsExports;
+#[allow(non_snake_case)]
 pub mod RuntimeExports;
