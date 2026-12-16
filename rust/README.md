@@ -126,16 +126,19 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
 
 **Review.** Per Ian's 16 Dec ruling (DECISIONS-rust.md, "Review split"), a per-task
 review receipt is needed only when the task tier is `hard`, `design` or `coordinator`,
-or the change touches concurrency, memory or scheduler code (`src/kernel/src/{memory,sync,sched*}`,
-`scheduler_*`, `process*`, locks), the gate, queue or check tooling, new conventions
-(this file, `docs/brook/Rust*`), or kernel code headed to hardware. Other tasks (rote and
+or the change touches a path in `scripts/rust_review_paths.list`: concurrency, memory or
+scheduler code (`src/kernel/src/{memory,sync,sched*}`, `scheduler_*`, `process*`, locks),
+the gate, queue or check tooling, or new conventions (this file, `docs/brook/Rust*`).
+Kernel code headed to hardware also needs one, but no path shows that: ask for the review
+yourself. Other tasks (rote and
 split ports, splits, tests, goldens, parity) merge on the full gate alone and are logged
 as awaiting the periodic bulk review. Every new unsafe site still needs its registry
 votes before the merge, receipt or not. A receipt is
 `review-receipt: #<task> author=<you> reviewer=<reviewer> verdict=APPROVE sha=<branch tip>`
 posted with `portdb note add ... --task N`. The reviewer is never the author and is from the other
-vendor (`conventions.review_receipts`; for now Fable also reviews Claude-authored tasks); any later commit needs a new one. The queue
-enforces the split from task #99 on; until that merges, it asks for a receipt on every merge.
+vendor (`conventions.review_receipts`; for now Fable also reviews Claude-authored tasks); any later
+commit needs a new one. An unknown or missing tier needs a receipt too. Every commit also carries a
+`Port-Task: #<task>` trailer naming the task it is merged for; the queue refuses commits without one.
 
 ## Unsafe and FFI
 

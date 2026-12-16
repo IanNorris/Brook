@@ -137,8 +137,9 @@ def main() -> int:
     if unexplained:
         for name in unexplained:
             print(f"  MISSING: {name}")
-        print(f"check_test_names: FAIL: {len(unexplained)} test(s) disappeared without an explicit removal. "
-              f"Delete the add_test line, or add a '{RemovalTrailer}: <name>' trailer to the commit that drops it.")
+        print(f"check_test_names: FAIL: {len(unexplained)} test(s) left the gated selection without a {RemovalTrailer} trailer. "
+              f"If the removal is deliberate, add '{RemovalTrailer}: <name>' to the commit that drops it; "
+              f"deleting or relabelling the test alone is not enough.")
         return 1
     return 0
 

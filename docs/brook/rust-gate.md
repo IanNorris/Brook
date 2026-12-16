@@ -92,7 +92,9 @@ it:
 1. refuses while merging is halted, on dirty trees, and on any commit not
    authored and committed as `Brook Agent <noreply@brook.invalid>`. The
    refusal prints the fix: export the identity in the same command as the
-   rebase or commit;
+   rebase or commit. It also refuses any commit without a
+   `Port-Task: #<task>` trailer naming the task being merged (one trailer may
+   list several, `#12, #13`), and prints the `rebase --exec` that adds it;
 2. rebases the branch in the warm worktree `build/rust-gate-queue` and
    checks the rebased commits' identity again;
 3. runs the full gate on that exact rebased sha. The queue merges this
@@ -100,8 +102,9 @@ it:
    differ, and the full gate on the rebased sha is what covers the
    difference;
 4. re-reads the task. It must still be the caller's, in progress or in
-   review, with an other-vendor APPROVE receipt at the branch tip, and an
-   M(n+1) task needs tag `rust-mN`;
+   review, and an M(n+1) task needs tag `rust-mN`. When the change needs
+   per-task review (see "Review split" below), there must also be an
+   other-vendor APPROVE receipt at the branch tip;
 5. runs `portdb gate-check` immediately before the fast-forward. It exits 3
    on an ABORT or an unapproved or changed unsafe site;
 6. fast-forwards `rust/integration`;
@@ -115,6 +118,27 @@ it:
 Requests wait on the lock, so a merge never invalidates a gate that is
 running. A stray `brook_tmp_disk.img` at a checkout root is old run-qemu
 scratch (#83), and never counts as a change.
+
+**Review split.** This follows Ian's 16 Dec ruling in DECISIONS-rust.md.
+On 15 and 16 Dec, every bug review caught was in concurrency, memory,
+gate tooling or new conventions. Routine ports are covered mechanically by
+goldens, parity and the gate. A per-task receipt is therefore needed only
+when either:
+
+- the task's tier is hard, design or coordinator, or is unknown or missing
+  (the queue fails closed);
+- the change touches a path in `scripts/rust_review_paths.list`: one regular
+  expression per line, covering memory, sync, scheduler, process and lock
+  code, the gate and check tooling, `rust/README.md` and `docs/brook/Rust*`.
+
+The queue reads that list from its own scripts directory, so a branch cannot
+relax its own check, and an unreadable or invalid list refuses the merge.
+Everything else (rote, split and review tiers off the list) merges on the
+full gate alone. Each such merge appends one line to the bulk-review ledger,
+`notes/rust-port/bulk-review-ledger.txt`:
+`<time> task=#N tier=T author=A range=<base>..<merged>`. The bulk reviewer
+reads it as ranges. Unsafe sites are unaffected: gate-check still refuses
+any site without its registry votes.
 
 **Mainline sync.** `scripts/rust_mainline_sync.sh <ref>` is the
 coordinator's merge of the C++ mainline. It works like the queue, but:
@@ -134,6 +158,7 @@ coordinator's merge of the C++ mainline. It works like the queue, but:
 | The gate | `scripts/rust_gate.sh` |
 | Merge queue / mainline sync | `scripts/rust_merge_queue.sh`, `scripts/rust_mainline_sync.sh` |
 | Host-test run with one rerun (FLAKY / REGRESSION) | `scripts/rust_gate_ctest.sh` |
+| Review path list (needs a per-task receipt) | `scripts/rust_review_paths.list` |
 | Disappeared-test check | `scripts/check_test_names.py` (controls: `src/tests/test_check_scripts/test_check_test_names.py`, ctest `check_test_names_controls`) |
 | Shared steps (lock, halt, identity, gate-check, ff, mark-merged) | `scripts/rust_gate_lib.sh` |
 | Controls (stubbed gate, scratch repo and DB) | `src/tests/test_check_scripts/test_rust_merge_queue.py` (ctest `rust_merge_queue_controls`) |

@@ -31,6 +31,16 @@ RUST_GATE_CMD="${GATE_RUST_GATE_CMD:-${SCRIPT_DIR}/rust_gate.sh}"
 # GATE_NO_NIX or GATE_INITRD_KIB overrides) write build/rust-gate; the queue
 # must never skip a step on a PASS it did not record itself.
 QUEUE_STATE_DIR="${GATE_QUEUE_STATE_DIR:-${BUILD_ROOT}/rust-gate-queue-state}"
+# Review split (Ian, 16 Dec, DECISIONS-rust.md): a per-task receipt is needed
+# for these tiers, or when the change touches a path in the review list. The
+# list is read from the copy next to this script, the integration copy when the
+# queue runs from build/rust-integ, so a candidate cannot relax its own check.
+RECEIPT_TIERS="hard design coordinator"
+# Tiers that may merge on the gate alone. An unknown or missing tier needs a receipt.
+BULK_REVIEW_TIERS="rote split review"
+REVIEW_PATHS_FILE="${GATE_REVIEW_PATHS:-${SCRIPT_DIR}/rust_review_paths.list}"
+# Merges that went in without a per-task receipt, one line each, for the bulk reviewer.
+REVIEW_LEDGER="${GATE_REVIEW_LEDGER:-/data/Programming/Brook/notes/rust-port/bulk-review-ledger.txt}"
 # Only the coordinator merges mainline, and only commits that are on it.
 MAINLINE_AGENT="claude-coordinator"
 MAINLINE_BRANCH="${GATE_MAINLINE_BRANCH:-main}"
@@ -116,7 +126,9 @@ gate_start_run_log() {
     mkdir -p "${LOG_DIR}"
     RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$1"
     RUN_LOG="${LOG_DIR}/${RUN_ID}.log"
-    exec > >(tee -a "${RUN_LOG}") 2>&1
+    # tee must not inherit the merge lock (fd 9): a stray child still holding
+    # stdout would keep tee, and so the lock, alive after the script exits.
+    exec > >(exec tee -a "${RUN_LOG}" 9>&-) 2>&1
 }
 
 gate_require_integration() {
@@ -253,4 +265,67 @@ gate_cache_step_pass() {
         return 0
     fi
     printf 'PASS %s %ss %s\n' "${key}" "${seconds}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${cache_file}"
+}
+
+# Print the files changed between $1 and $2 that match the review path list,
+# one per line. Fails the run if the list cannot be read: without it no change
+# could be shown to be safe to merge without a receipt.
+gate_sensitive_paths() {
+    local base="$1" candidate="$2" patterns
+    [ -r "${REVIEW_PATHS_FILE}" ] || gate_fail "cannot read the review path list ${REVIEW_PATHS_FILE}"
+    patterns="$(grep -vE '^[[:space:]]*(#|$)' "${REVIEW_PATHS_FILE}")"
+    [ -n "${patterns}" ] || gate_fail "the review path list ${REVIEW_PATHS_FILE} has no patterns"
+    local changed
+    changed="$(git -C "${QUEUE}" diff --name-only "${base}" "${candidate}" 9>&-)" || gate_fail "cannot list the files changed in ${base}..${candidate}"
+    printf '%s\n' "${changed}" | grep -E -f <(printf '%s\n' "${patterns}")
+    # grep: 0 matches found, 1 none, 2 a bad pattern, which must not read as "nothing sensitive".
+    [ "$?" -le 1 ] || gate_fail "the review path list ${REVIEW_PATHS_FILE} has an invalid pattern"
+}
+
+# Why a change needs a per-task receipt, or nothing when it may merge on the
+# gate alone. $1 = task tier, $2 = newline-separated sensitive paths.
+gate_receipt_reason() {
+    local tier="$1" sensitive="$2" count
+    case " ${RECEIPT_TIERS} " in *" ${tier} "*) echo "tier ${tier}"; return ;; esac
+    case " ${BULK_REVIEW_TIERS} " in
+        *" ${tier} "*) ;;
+        *) echo "unknown tier '${tier}'"; return ;;
+    esac
+    if [ -n "${sensitive}" ]; then
+        count="$(printf '%s\n' "${sensitive}" | wc -l)"
+        echo "touches ${count} review-list path(s), e.g. $(printf '%s\n' "${sensitive}" | head -1)"
+    fi
+}
+
+# Record a merge that went in on the gate alone, for the bulk reviewer, who
+# reads the ledger as ranges. The merge stands either way, so a failed write
+# becomes a coordinator blocker, not a refusal.
+gate_record_bulk_review() {  # <task> <tier> <base> <merged>
+    local line
+    line="$(date -u +%Y-%m-%dT%H:%M:%SZ) task=#$1 tier=$2 author=${PORTDB_AGENT} range=$3..$4"
+    if ! { mkdir -p "$(dirname "${REVIEW_LEDGER}")" && echo "${line}" >> "${REVIEW_LEDGER}"; }; then
+        portdb blocker add "could not record ${line} in ${REVIEW_LEDGER}" --task "$1" --assignee claude-coordinator 9>&- || true
+        return 0
+    fi
+    echo "awaiting bulk review: ${line} (${REVIEW_LEDGER})"
+}
+
+# Every commit in a task merge names that task in a Port-Task: #N trailer, so
+# the integration history maps back to tasks (and the bulk reviewer can tell
+# whose work a range holds). $1 = repository, $2 = task id, $3 = revision range.
+PORT_TASK_TRAILER="Port-Task"
+gate_require_port_task() {
+    local repository="$1" task="$2" range="$3" commit values missing=""
+    for commit in $(git -C "${repository}" rev-list "${range}" 9>&-); do
+        values="$(git -C "${repository}" log -1 --format="%(trailers:key=${PORT_TASK_TRAILER},valueonly,separator=%x2C)" "${commit}" 9>&-)"
+        # One trailer may list several tasks: "#12, #13".
+        printf '%s\n' "${values}" | tr ', ' '\n\n' | grep -qxF "#${task}" \
+            || missing="${missing}$(git -C "${repository}" log -1 --format='%h %s' "${commit}" 9>&-)"$'\n'
+    done
+    [ -z "${missing}" ] && return 0
+    echo "Commits without a '${PORT_TASK_TRAILER}: #${task}' trailer:" >&2
+    printf '%s' "${missing}" >&2
+    echo "Fix (with the Brook Agent identity exported in the same command):" \
+         "git rebase --exec 'git commit --amend --no-edit --trailer \"${PORT_TASK_TRAILER}: #${task}\"' <base>" >&2
+    gate_fail "every commit merged for task #${task} must carry '${PORT_TASK_TRAILER}: #${task}'"
 }

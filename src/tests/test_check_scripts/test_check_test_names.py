@@ -77,6 +77,7 @@ class CheckTestNamesControls(unittest.TestCase):
         result = self.check(self.commit(BaseHostCMake.replace(registration("dropped"), ""), "drop the test"))
         self.assertEqual(result.returncode, Failed, result.stdout)
         self.assertIn("MISSING: dropped", result.stdout)
+        self.assertIn("deleting or relabelling the test alone is not enough", result.stdout)
 
     def test_declared_removal_passes(self) -> None:
         result = self.check(self.commit(BaseHostCMake.replace(registration("dropped"), ""),

@@ -90,7 +90,7 @@ class MergeQueueControls(unittest.TestCase):
             "GATE_HALT_FILE": str(self.directory / "halted"), "GATE_PENDING_FILE": str(self.directory / "pending"),
             "GATE_RUST_GATE_CMD": str(stub), "GATE_MC_BIN": str(mc), "GATE_LOCK_WAIT_SECONDS": "120",
             "STUB_TRACE": str(self.trace), "GATE_QUEUE_STATE_DIR": str(self.directory / "queue-state"),
-            "GATE_MAINLINE_BRANCH": "mainline",
+            "GATE_MAINLINE_BRANCH": "mainline", "GATE_REVIEW_LEDGER": str(self.directory / "ledger.txt"),
         }
         for name in ("PORTDB_AGENT", "IN_NIX_SHELL"):
             self.environment.pop(name, None)
@@ -132,16 +132,19 @@ class MergeQueueControls(unittest.TestCase):
         return result.stdout
 
     def task_branch(self, name: str, files: dict[str, str], identity: dict[str, str] | None = None,
-                    approve: bool = True, milestone: str = "M0") -> tuple[str, int, Path]:
+                    approve: bool = True, milestone: str = "M0", tier: str | None = None) -> tuple[str, int, Path]:
         """A branch with one commit, its in-progress task, and (by default) an APPROVE receipt at its tip."""
         branch = f"rust/{Author}/{name}"
         worktree = self.directory / f"wt-{name}"
         self.git(self.integration, "worktree", "add", "-q", "-b", branch, str(worktree), "rust/integration")
-        tip = self.commit(worktree, files, f"{name}\n\nPort-Task: #x", identity)
         task = int(self.portdb("coord", "--json", "task", "add", name, "--kind", "infra", "--milestone", milestone)
                    .split('"id":')[1].split("}")[0])
+        tip = self.commit(worktree, files, f"{name}\n\nPort-Task: #{task}", identity)
         self.portdb(Author, "task", "claim", str(task))
         self.portdb(Author, "task", "start", str(task))
+        if tier:
+            # Set directly: claiming a hard task needs a tier grant this scratch DB does not have.
+            self.sql_write("UPDATE tasks SET tier=? WHERE id=?", (tier, task))
         if approve:
             self.receipt(task, tip)
         return branch, task, worktree
@@ -161,6 +164,10 @@ class MergeQueueControls(unittest.TestCase):
             self.portdb(agent, "unsafe", "vote", str(site), "--reviewer", role, "--approve",
                         "--fingerprint", fingerprint)
         return site
+
+    def sql_write(self, query: str, parameters: tuple) -> None:
+        with sqlite3.connect(self.environment["PORTDB_PATH"]) as connection:
+            connection.execute(query, parameters)
 
     def sql(self, query: str, parameters: tuple = ()) -> list[tuple]:
         with sqlite3.connect(self.environment["PORTDB_PATH"]) as connection:
@@ -268,8 +275,102 @@ class MergeQueueControls(unittest.TestCase):
         self.assertFalse(self.trace.exists())  # refused before the gate ran
 
     def test_missing_receipt_is_refused(self) -> None:
+        # An untiered task fails closed: it needs a receipt like a hard one.
         branch, task, _ = self.task_branch("unreviewed", {"rust/U.rs": "pub fn u() {}\n"}, approve=False)
         self.assert_refused(self.queue(branch, task), "no other-vendor APPROVE review receipt")
+        self.assert_refused(self.queue(branch, task), "needed: unknown tier")
+
+    # --- review split (Ian, 16 Dec) -----------------------------------------------------
+
+    def ledger_lines(self) -> list[str]:
+        ledger = Path(self.environment["GATE_REVIEW_LEDGER"])
+        return ledger.read_text().splitlines() if ledger.exists() else []
+
+    def test_rote_task_off_the_review_list_merges_without_a_receipt(self) -> None:
+        branch, task, _ = self.task_branch("rote", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                           approve=False, tier="rote")
+        base = self.integration_head()
+        result = self.queue(branch, task)
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        head = self.integration_head()
+        self.assertEqual(len(self.ledger_lines()), 1, self.ledger_lines())
+        self.assertIn(f"task=#{task} tier=rote author={Author} range={base}..{head}", self.ledger_lines()[0])
+
+    def test_rote_task_touching_memory_needs_a_receipt(self) -> None:
+        branch, task, worktree = self.task_branch("rote-memory", {"src/kernel/src/memory/page_pool.cpp": "int p;\n"},
+                                                  approve=False, tier="rote")
+        result = self.queue(branch, task)
+        self.assert_refused(result, "needed: touches 1 review-list path(s), e.g. src/kernel/src/memory/page_pool.cpp")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
+        merged = self.queue(branch, task)
+        self.assertEqual(merged.returncode, MergedExit, merged.stdout + merged.stderr)
+        self.assertEqual(self.ledger_lines(), [])  # a reviewed merge is not queued for bulk review
+
+    def test_hard_tier_task_needs_a_receipt(self) -> None:
+        branch, task, _ = self.task_branch("hard", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                           approve=False, tier="hard")
+        self.assert_refused(self.queue(branch, task), "needed: tier hard")
+
+    def test_candidate_cannot_relax_the_review_list(self) -> None:
+        # The list comes from the queue's own scripts directory, not from the branch being merged.
+        branch, task, _ = self.task_branch("relax", {"scripts/rust_review_paths.list": "# nothing is sensitive\n",
+                                                     "src/kernel/src/sync/kmutex.cpp": "int m;\n"},
+                                           approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task), "needed: touches 2 review-list path(s)")
+
+    def test_unreadable_review_list_fails_closed(self) -> None:
+        branch, task, _ = self.task_branch("no-list", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                           approve=False, tier="rote")
+        result = self.queue(branch, task, GATE_REVIEW_PATHS=str(self.directory / "missing.txt"))
+        self.assert_refused(result, "cannot read the review path list")
+
+    def test_invalid_review_pattern_fails_closed(self) -> None:
+        patterns = self.directory / "bad-patterns.txt"
+        patterns.write_text("^src/(unclosed\n")
+        branch, task, _ = self.task_branch("bad-list", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                           approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task, GATE_REVIEW_PATHS=str(patterns)), "has an invalid pattern")
+
+    def test_commit_without_the_port_task_trailer_is_refused(self) -> None:
+        branch, task, worktree = self.task_branch("trailer", {"rust/X.rs": "pub fn x() {}\n"})
+        self.commit(worktree, {"rust/X.rs": "pub fn x() { y(); }\n"}, "follow-up without a trailer")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
+        result = self.queue(branch, task)
+        self.assert_refused(result, f"must carry 'Port-Task: #{task}'")
+        self.assertIn("follow-up without a trailer", result.stdout + result.stderr)
+        self.assertIn("--trailer", result.stdout + result.stderr)  # the fix is printed
+        self.assertFalse(self.trace.exists())  # refused before the gate
+
+    def test_trailer_naming_another_task_is_refused_and_a_list_is_accepted(self) -> None:
+        branch, task, worktree = self.task_branch("other-task", {"rust/X.rs": "pub fn x() {}\n"})
+        self.commit(worktree, {"rust/Y.rs": "pub fn y() {}\n"}, f"shared work\n\nPort-Task: #{task + 1000}")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
+        self.assert_refused(self.queue(branch, task), f"must carry 'Port-Task: #{task}'")
+        self.git(worktree, "commit", "-q", "--amend", "-m", f"shared work\n\nPort-Task: #{task + 1000}, #{task}")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
+        result = self.queue(branch, task)
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+
+    # --- run log ---------------------------------------------------------------------------
+
+    def test_run_log_does_not_hold_the_merge_lock(self) -> None:
+        # A stray child of the gate keeps stdout, and so tee, alive after the queue exits. tee must
+        # not hold the lock (fd 9), or the next request would wait for that child.
+        pid_file = self.directory / "stray.pid"
+        branch, task, _ = self.task_branch("stray-child", {"rust/X.rs": "pub fn x() {}\n"})
+        environment = {**self.environment, "PORTDB_AGENT": Author,
+                       "STUB_GATE_HOOK": f"sleep 60 & echo $! > {pid_file}"}
+        try:
+            with open(self.directory / "first.out", "w") as output:
+                first = subprocess.run(["bash", str(QueueScript), branch, str(task)], stdout=output,
+                                       stderr=subprocess.STDOUT, env=environment)
+            self.assertEqual(first.returncode, MergedExit, (self.directory / "first.out").read_text())
+            later = self.task_branch("after-stray", {"rust/Y.rs": "pub fn y() {}\n"})
+            second = self.queue(later[0], later[1], GATE_LOCK_WAIT_SECONDS="3")
+            self.assertEqual(second.returncode, MergedExit, second.stdout + second.stderr)
+        finally:
+            if pid_file.exists():
+                subprocess.run(["kill", pid_file.read_text().strip()], capture_output=True)
 
     def test_dirty_author_worktree_is_refused(self) -> None:
         branch, task, worktree = self.task_branch("dirty", {"rust/D.rs": "pub fn d() {}\n"})
@@ -299,7 +400,7 @@ class MergeQueueControls(unittest.TestCase):
 
     def test_approve_at_an_older_sha_is_refused(self) -> None:
         branch, task, worktree = self.task_branch("moved-on", {"rust/X.rs": "pub fn x() {}\n"})
-        self.commit(worktree, {"rust/X.rs": "pub fn x() { unreviewed(); }\n"}, "after the review")
+        self.commit(worktree, {"rust/X.rs": "pub fn x() { unreviewed(); }\n"}, f"after the review\n\nPort-Task: #{task}")
         self.assert_refused(self.queue(branch, task), "no other-vendor APPROVE review receipt")
 
     def test_receipt_for_another_author_is_refused(self) -> None:

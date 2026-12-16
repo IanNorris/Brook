@@ -10,7 +10,7 @@
 #   2. merge <ref> into rust/integration in the warm queue worktree
 #      (a conflict stops here: resolve it on a task branch instead)
 #   3. scripts/rust_gate.sh --mainline-merge (full) on the merge commit: the
-#      Port-Task and loader-closure/loader-hash rules do not apply to it
+#      Port-Task trailer rule (rust_merge_queue.sh) and the loader-closure/loader-hash rules do not apply to it
 #   4. portdb gate-check immediately before the fast-forward
 #   5. git merge --ff-only of the tested merge commit
 #   6. portdb unsafe mark-merged; on failure alert and halt further merges

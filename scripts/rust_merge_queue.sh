@@ -7,13 +7,16 @@
 # first git operation to mark-merged, so a merge can never invalidate a gate
 # that is already running. Steps, in order:
 #   1. refuse while an earlier mark-merged failure has halted merging
-#   2. refuse dirty trees and commits not authored and committed as Brook Agent
+#   2. refuse dirty trees, commits not authored and committed as Brook Agent,
+#      and commits without a "Port-Task: #<task>" trailer
 #   3. rebase the branch onto rust/integration in the warm queue worktree
 #      (build/rust-gate-queue) and check the rebased commits' identity again
 #   4. scripts/rust_gate.sh (full) on that exact rebased sha
 #   5. re-read the task in the port DB: still the caller's, in progress or in
-#      review, an APPROVE receipt at the branch tip, and an M(n+1) task only
-#      once tag rust-mN exists
+#      review, and an M(n+1) task only once tag rust-mN exists. An APPROVE
+#      receipt at the branch tip is needed for tiers hard, design and
+#      coordinator, and for any change touching scripts/rust_review_paths.list;
+#      other changes merge on the gate alone and go to the bulk-review ledger
 #   6. portdb gate-check on the candidate, immediately before the fast-forward
 #   7. git merge --ff-only of the tested sha
 #   8. portdb unsafe mark-merged; on failure alert and halt further merges
@@ -23,7 +26,8 @@
 # DB for controls), PORTDB_TOOL, GATE_INTEG_WORKTREE, GATE_QUEUE_WORKTREE,
 # GATE_LOG_DIR, GATE_MERGE_LOCK, GATE_HALT_FILE, GATE_PENDING_FILE,
 # GATE_RUST_GATE_CMD (the gate; controls use a stub), GATE_MC_BIN, GATE_NO_NIX,
-# GATE_QUEUE_STATE_DIR (the queue's own step cache, default build/rust-gate-queue-state).
+# GATE_QUEUE_STATE_DIR (the queue's own step cache, default build/rust-gate-queue-state),
+# GATE_REVIEW_PATHS (the review path list), GATE_REVIEW_LEDGER (the bulk-review ledger).
 #
 # Exit codes: 0 merged, 1 refused or gate failed (nothing merged), 2 usage,
 #             3 merged but integration and the unsafe registry disagree (merging halted).
@@ -85,6 +89,7 @@ fi
 CANDIDATE_SHA="$(git -C "${QUEUE}" rev-parse HEAD)"
 echo "candidate sha: ${CANDIDATE_SHA}"
 gate_require_identity "${QUEUE}" "the rebased candidate" "${BASE_SHA}..${CANDIDATE_SHA}"
+gate_require_port_task "${QUEUE}" "${TASK_ID}" "${BASE_SHA}..${CANDIDATE_SHA}"
 gate_init_submodules
 
 # --- 4. The full gate on the exact candidate ---
@@ -93,11 +98,20 @@ gate_run_full "${CANDIDATE_SHA}" "${BASE_SHA}"
 # --- 5. Re-read the task under the lock ---
 gate_step "re-reading task #${TASK_ID}"
 TASK_JSON="$(portdb --json task show "${TASK_ID}" 9>&-)" || gate_fail "cannot read task #${TASK_ID}"
+TASK_TIER="$(printf '%s' "${TASK_JSON}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("tier") or "")')"
+# gate_fail inside $(...) only ends the subshell, so an unreadable list must stop us here.
+SENSITIVE_PATHS="$(gate_sensitive_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
+RECEIPT_REASON="$(gate_receipt_reason "${TASK_TIER}" "${SENSITIVE_PATHS}")"
 NEEDS_RECEIPT=0
-[ "${CANDIDATE_SHA}" = "${BASE_SHA}" ] || NEEDS_RECEIPT=1
+if [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ] && [ -n "${RECEIPT_REASON}" ]; then
+    NEEDS_RECEIPT=1
+    echo "per-task receipt required: ${RECEIPT_REASON}"
+elif [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ]; then
+    echo "no per-task receipt required (tier ${TASK_TIER}, no review-list path); merges for bulk review"
+fi
 TASK_CHECK="$(printf '%s' "${TASK_JSON}" | python3 -c '
 import json, re, sys
-agent, tip, needs_receipt = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+agent, tip, needs_receipt, reason = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
 task = json.load(sys.stdin)
 if task.get("status") not in ("in_progress", "review"):
     print("task #%s is %r, not in_progress or review (requeued or finished while queued?)" % (task["id"], task.get("status"))); sys.exit(1)
@@ -128,14 +142,14 @@ if needs_receipt:
     if any(verdict != "APPROVE" for verdict in verdicts):
         print("a latest reviewer receipt for task #%s at %s is not APPROVE" % (task["id"], tip[:12])); sys.exit(1)
     if not verdicts:
-        print("no other-vendor APPROVE review receipt for task #%s at the branch tip %s" % (task["id"], tip[:12])); sys.exit(1)
+        print("no other-vendor APPROVE review receipt for task #%s at the branch tip %s (needed: %s)" % (task["id"], tip[:12], reason)); sys.exit(1)
 milestone = (task.get("milestone") or "M0").upper()
 m = re.fullmatch(r"M(\d+)", milestone)
 if not m:
     print("task #%s has an unreadable milestone %r" % (task["id"], milestone)); sys.exit(1)
 if int(m.group(1)) > 0:
     print("rust-m%d" % (int(m.group(1)) - 1)); sys.exit(2)  # needs the previous milestone tag
-' "${PORTDB_AGENT}" "${BRANCH_TIP}" "${NEEDS_RECEIPT}")"
+' "${PORTDB_AGENT}" "${BRANCH_TIP}" "${NEEDS_RECEIPT}" "${RECEIPT_REASON}")"
 case "$?" in
     0) ;;
     2) git -C "${INTEG}" rev-parse --verify -q "refs/tags/${TASK_CHECK}" >/dev/null \
@@ -147,6 +161,9 @@ esac
 gate_check_merge_and_mark "${CANDIDATE_SHA}" "${BASE_SHA}" "task #${TASK_ID} ${BRANCH}" "${TASK_ID}"
 
 gate_report_flaky_tests "${CANDIDATE_SHA}" "${TASK_ID}"
+if [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ] && [ "${NEEDS_RECEIPT}" -eq 0 ]; then
+    gate_record_bulk_review "${TASK_ID}" "${TASK_TIER}" "${BASE_SHA}" "${CANDIDATE_SHA}"
+fi
 
 # --- 9. Tell the author; never move their branch or worktree ---
 # Agents share worktrees, so a silent move would surprise whoever is in one.

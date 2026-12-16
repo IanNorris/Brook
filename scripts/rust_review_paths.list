@@ -1,0 +1,35 @@
+# Paths that need a per-task review receipt before merging, whatever the
+# task's tier. Source: Ian's 16 Dec "Review split" in DECISIONS-rust.md. Every
+# bug Fable caught on 15-16 Dec was in one of these areas.
+#
+# Format: one extended regular expression (grep -E) per line, matched against
+# repository-relative paths. '#' lines and blank lines are ignored. Read by
+# scripts/rust_merge_queue.sh (see docs/brook/rust-gate.md, "Review split").
+# The extension is .list because the repository's .gitignore drops *.txt.
+# A change to this file is itself gate tooling, so it needs a receipt too.
+
+# Concurrency, memory and scheduler code, C++ and Rust.
+^src/kernel/src/memory/
+^src/kernel/src/sync/
+^src/kernel/src/sync_
+^src/kernel/src/sched
+^src/kernel/src/process
+^src/kernel/src/spinlock
+^src/kernel/src/([a-z_]*_)?locks?(_[a-z_]*)?\.(h|cpp|inc)$
+^rust/kernel/src/(memory|sync|sched[A-Za-z_]*|scheduler|process[A-Za-z_]*|locks?)/
+^rust/kernel/src/(.*/)?[A-Za-z]*(Memory|Sync|Sched|Process|Lock|Mutex|Semaphore|Allocator)[A-Za-z]*\.rs$
+
+# Gate, queue, merge and check tooling, with its controls.
+^scripts/rust_[a-z_]*gate
+^scripts/rust_merge_queue
+^scripts/rust_mainline_sync
+^scripts/rust_review_paths\.list$
+^scripts/rust_policy
+^scripts/check_
+^src/tests/test_check_scripts/
+^src/tests/test_rust_objects_audit/
+^rust/policy/
+
+# New conventions and the porting playbook.
+^rust/README\.md$
+^docs/brook/Rust
