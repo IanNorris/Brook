@@ -42,6 +42,7 @@ if [ -z "${IN_NIX_SHELL:-}" ] && [ -z "${GATE_NO_NIX:-}" ]; then
     exec nix-shell "${SCRIPT_DIR}/../shell.nix" --run "$(printf '%q ' "$0" "$@")"
 fi
 gate_export_environment
+gate_require_integration_copy
 
 gate_refuse_if_halted
 gate_take_merge_lock

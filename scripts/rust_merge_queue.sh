@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# rust_merge_queue.sh <branch> <task-id> -- the only way a task branch merges
-# into rust/integration. See docs/brook/rust-gate.md.
+# rust_merge_queue.sh <branch> <task-id> [<task-id>...] -- the only way a task
+# branch merges into rust/integration. Several ids merge tasks that share one
+# branch; each is re-read and checked. Run it from the integration worktree
+# (build/rust-integ/scripts); it refuses any other copy. See docs/brook/rust-gate.md.
 #
 # One request at a time, serialized on the merge lock, which is held from the
 # first git operation to mark-merged, so a merge can never invalidate a gate
@@ -27,7 +29,8 @@
 # GATE_LOG_DIR, GATE_MERGE_LOCK, GATE_HALT_FILE, GATE_PENDING_FILE,
 # GATE_RUST_GATE_CMD (the gate; controls use a stub), GATE_MC_BIN, GATE_NO_NIX,
 # GATE_QUEUE_STATE_DIR (the queue's own step cache, default build/rust-gate-queue-state),
-# GATE_REVIEW_PATHS (the review path list), GATE_REVIEW_LEDGER (the bulk-review ledger).
+# GATE_REVIEW_PATHS (the review path list), GATE_REVIEW_LEDGER (the bulk-review ledger),
+# GATE_ALLOW_ANY_SCRIPT_COPY=1 (controls only: run a copy outside the integration worktree).
 #
 # Exit codes: 0 merged, 1 refused or gate failed (nothing merged), 2 usage,
 #             3 merged but integration and the unsafe registry disagree (merging halted).
@@ -39,11 +42,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/rust_gate_lib.sh"
 
 BRANCH="${1:-}"
-TASK_ID="${2:-}"
-if [ -z "${BRANCH}" ] || [ -z "${TASK_ID}" ] || [ "$#" -ne 2 ]; then
-    echo "usage: $0 <branch> <task-id>" >&2
+# One branch may carry several tasks merged together (e.g. a port and its split).
+# The first is the primary: it names the run and owns any blocker.
+TASK_IDS=("${@:2}")
+TASK_ID="${TASK_IDS[0]:-}"
+if [ -z "${BRANCH}" ] || [ "${#TASK_IDS[@]}" -eq 0 ]; then
+    echo "usage: $0 <branch> <task-id> [<task-id>...]" >&2
     exit 2
 fi
+for task in "${TASK_IDS[@]}"; do
+    [[ "${task}" =~ ^[0-9]+$ ]] || { echo "usage: task ids are numbers, not '${task}'" >&2; exit 2; }
+done
+TASK_LIST="$(printf '#%s, ' "${TASK_IDS[@]}")"
+TASK_LIST="${TASK_LIST%, }"
 if [ -z "${PORTDB_AGENT:-}" ]; then
     echo "FAIL: set PORTDB_AGENT to the agent that owns task ${TASK_ID}" >&2
     exit 2
@@ -54,12 +65,13 @@ if [ -z "${IN_NIX_SHELL:-}" ] && [ -z "${GATE_NO_NIX:-}" ]; then
     exec nix-shell "${SCRIPT_DIR}/../shell.nix" --run "$(printf '%q ' "$0" "$@")"
 fi
 gate_export_environment
+gate_require_integration_copy
 
 # --- 1. Halt files ---
 gate_refuse_if_halted
 gate_take_merge_lock
 gate_start_run_log "task${TASK_ID}"
-echo "merge queue run ${RUN_ID}: branch=${BRANCH} task=#${TASK_ID} agent=${PORTDB_AGENT}"
+echo "merge queue run ${RUN_ID}: branch=${BRANCH} tasks=${TASK_LIST} agent=${PORTDB_AGENT}"
 
 # --- 2. Trees and identity ---
 gate_step "checking trees and identity"
@@ -89,18 +101,21 @@ fi
 CANDIDATE_SHA="$(git -C "${QUEUE}" rev-parse HEAD)"
 echo "candidate sha: ${CANDIDATE_SHA}"
 gate_require_identity "${QUEUE}" "the rebased candidate" "${BASE_SHA}..${CANDIDATE_SHA}"
-gate_require_port_task "${QUEUE}" "${TASK_ID}" "${BASE_SHA}..${CANDIDATE_SHA}"
+gate_require_port_task "${QUEUE}" "${BASE_SHA}..${CANDIDATE_SHA}" "${TASK_IDS[@]}"
 gate_init_submodules
 
 # --- 4. The full gate on the exact candidate ---
 gate_run_full "${CANDIDATE_SHA}" "${BASE_SHA}"
 
-# --- 5. Re-read the task under the lock ---
+# --- 5. Re-read each task under the lock ---
+# gate_fail inside $(...) only ends the subshell, so an unreadable list must stop us here.
+SENSITIVE_PATHS="$(gate_sensitive_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
+declare -A TASK_TIER_OF TASK_NEEDS_RECEIPT_OF
+recheck_task() {
+local TASK_ID="$1" TASK_JSON TASK_TIER RECEIPT_REASON NEEDS_RECEIPT TASK_CHECK
 gate_step "re-reading task #${TASK_ID}"
 TASK_JSON="$(portdb --json task show "${TASK_ID}" 9>&-)" || gate_fail "cannot read task #${TASK_ID}"
 TASK_TIER="$(printf '%s' "${TASK_JSON}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("tier") or "")')"
-# gate_fail inside $(...) only ends the subshell, so an unreadable list must stop us here.
-SENSITIVE_PATHS="$(gate_sensitive_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
 RECEIPT_REASON="$(gate_receipt_reason "${TASK_TIER}" "${SENSITIVE_PATHS}")"
 NEEDS_RECEIPT=0
 if [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ] && [ -n "${RECEIPT_REASON}" ]; then
@@ -156,14 +171,20 @@ case "$?" in
            || gate_fail "task #${TASK_ID} belongs to a later milestone and tag ${TASK_CHECK} does not exist yet" ;;
     *) gate_fail "${TASK_CHECK}" ;;
 esac
+TASK_TIER_OF["${TASK_ID}"]="${TASK_TIER}"
+TASK_NEEDS_RECEIPT_OF["${TASK_ID}"]="${NEEDS_RECEIPT}"
+}
+for task in "${TASK_IDS[@]}"; do recheck_task "${task}"; done
 
 # --- 6-8. gate-check, fast-forward, mark-merged ---
-gate_check_merge_and_mark "${CANDIDATE_SHA}" "${BASE_SHA}" "task #${TASK_ID} ${BRANCH}" "${TASK_ID}"
+gate_check_merge_and_mark "${CANDIDATE_SHA}" "${BASE_SHA}" "tasks ${TASK_LIST} ${BRANCH}" "${TASK_ID}"
 
 gate_report_flaky_tests "${CANDIDATE_SHA}" "${TASK_ID}"
-if [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ] && [ "${NEEDS_RECEIPT}" -eq 0 ]; then
-    gate_record_bulk_review "${TASK_ID}" "${TASK_TIER}" "${BASE_SHA}" "${CANDIDATE_SHA}"
-fi
+for task in "${TASK_IDS[@]}"; do
+    if [ "${CANDIDATE_SHA}" != "${BASE_SHA}" ] && [ "${TASK_NEEDS_RECEIPT_OF[${task}]}" -eq 0 ]; then
+        gate_record_bulk_review "${task}" "${TASK_TIER_OF[${task}]}" "${BASE_SHA}" "${CANDIDATE_SHA}"
+    fi
+done
 
 # --- 9. Tell the author; never move their branch or worktree ---
 # Agents share worktrees, so a silent move would surprise whoever is in one.
@@ -173,5 +194,5 @@ echo "${INTEG_BRANCH} is now ${CANDIDATE_SHA}; rebase ${BRANCH} onto it (its own
 gate_step "summary"
 SUMMARY="merge queue ${RUN_ID}: merged ${BRANCH} -> ${INTEG_BRANCH} at ${CANDIDATE_SHA} (from ${BASE_SHA}); run log ${RUN_LOG}"
 echo "${SUMMARY}"
-portdb note add "${SUMMARY}" --task "${TASK_ID}" 9>&- || true
+for task in "${TASK_IDS[@]}"; do portdb note add "${SUMMARY}" --task "${task}" 9>&- || true; done
 exit 0

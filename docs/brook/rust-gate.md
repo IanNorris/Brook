@@ -82,10 +82,13 @@ The name lists are cached per tree and selection, next to the step cache.
 The trailers live in commit messages, not in the tree, so they are read
 fresh on every run, and the step is cached per base..candidate range.
 
-**The merge queue.** `scripts/rust_merge_queue.sh <branch> <task>` is the only
-way a task branch merges. Run it from the integration worktree
-(`build/rust-integ/scripts/rust_merge_queue.sh`), so the merge rules are the
-merged ones and not the copy on the branch being merged. Under
+**The merge queue.** `scripts/rust_merge_queue.sh <branch> <task> [<task>...]`
+is the only way a task branch merges. Give several task ids when one branch
+carries several tasks, for example a port and its split. Each task is then
+re-read and checked, and each commit must name one of them. Run it from the
+integration worktree (`build/rust-integ/scripts/rust_merge_queue.sh`), so the
+merge rules are the merged ones and not the copy on the branch being merged.
+The queue refuses to run from any other copy. Under
 `/tmp/brook-rust-merge.lock`, held from the first git operation to the end,
 it:
 
@@ -93,7 +96,7 @@ it:
    authored and committed as `Brook Agent <noreply@brook.invalid>`. The
    refusal prints the fix: export the identity in the same command as the
    rebase or commit. It also refuses any commit without a
-   `Port-Task: #<task>` trailer naming the task being merged (one trailer may
+   `Port-Task:` trailer naming one of the tasks being merged (one trailer may
    list several, `#12, #13`), and prints the `rebase --exec` that adds it;
 2. rebases the branch in the warm worktree `build/rust-gate-queue` and
    checks the rebased commits' identity again;
@@ -127,12 +130,19 @@ when either:
 
 - the task's tier is hard, design or coordinator, or is unknown or missing
   (the queue fails closed);
-- the change touches a path in `scripts/rust_review_paths.list`: one regular
-  expression per line, covering memory, sync, scheduler, process and lock
-  code, the gate and check tooling, `rust/README.md` and `docs/brook/Rust*`.
+- the change touches a path in `scripts/rust_review_paths.list`. The list
+  has one regular expression per line and covers:
+  - memory, sync, scheduler, process and lock code;
+  - the central unsafe runtime, `rust/kernel/src/runtime/`;
+  - the gate, check, build and smoke tooling, and the Rust build glue;
+  - the conventions: `rust/README.md`, and the Rust, unsafe-policy and
+    strong-types pages in `docs/brook/`.
 
-The queue reads that list from its own scripts directory, so a branch cannot
-relax its own check, and an unreadable or invalid list refuses the merge.
+The changed files are listed with `--no-renames`, so a file moved out of a
+listed directory still matches by its old path. The queue reads the list
+from its own scripts directory, so a branch cannot relax its own check. An
+unreadable list, an invalid pattern, or a list with no patterns refuses the
+merge.
 Everything else (rote, split and review tiers off the list) merges on the
 full gate alone. Each such merge appends one line to the bulk-review ledger,
 `notes/rust-port/bulk-review-ledger.txt`:

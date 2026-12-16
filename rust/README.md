@@ -139,6 +139,8 @@ posted with `portdb note add ... --task N`. The reviewer is never the author and
 vendor (`conventions.review_receipts`; for now Fable also reviews Claude-authored tasks); any later
 commit needs a new one. An unknown or missing tier needs a receipt too. Every commit also carries a
 `Port-Task: #<task>` trailer naming the task it is merged for; the queue refuses commits without one.
+When one branch carries several tasks, merge them together (`rust_merge_queue.sh <branch> 102 43`):
+each commit then names one of them, and each task needs its own receipt if it needs one at all.
 
 ## Unsafe and FFI
 

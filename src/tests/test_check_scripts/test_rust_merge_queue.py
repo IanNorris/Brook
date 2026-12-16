@@ -13,6 +13,7 @@ fails rather than skips when they are missing.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -91,6 +92,8 @@ class MergeQueueControls(unittest.TestCase):
             "GATE_RUST_GATE_CMD": str(stub), "GATE_MC_BIN": str(mc), "GATE_LOCK_WAIT_SECONDS": "120",
             "STUB_TRACE": str(self.trace), "GATE_QUEUE_STATE_DIR": str(self.directory / "queue-state"),
             "GATE_MAINLINE_BRANCH": "mainline", "GATE_REVIEW_LEDGER": str(self.directory / "ledger.txt"),
+            # The scripts under test live in this checkout, not in the scratch integration worktree.
+            "GATE_ALLOW_ANY_SCRIPT_COPY": "1",
         }
         for name in ("PORTDB_AGENT", "IN_NIX_SHELL"):
             self.environment.pop(name, None)
@@ -173,8 +176,9 @@ class MergeQueueControls(unittest.TestCase):
         with sqlite3.connect(self.environment["PORTDB_PATH"]) as connection:
             return connection.execute(query, parameters).fetchall()
 
-    def queue(self, branch: str, task: int, **extra: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", str(QueueScript), branch, str(task)], capture_output=True, text=True,
+    def queue(self, branch: str, task: int | tuple[int, ...], **extra: str) -> subprocess.CompletedProcess[str]:
+        tasks = [str(each) for each in (task if isinstance(task, tuple) else (task,))]
+        return subprocess.run(["bash", str(QueueScript), branch, *tasks], capture_output=True, text=True,
                               env={**self.environment, "PORTDB_AGENT": Author, **extra})
 
     def integration_head(self) -> str:
@@ -324,6 +328,23 @@ class MergeQueueControls(unittest.TestCase):
         result = self.queue(branch, task, GATE_REVIEW_PATHS=str(self.directory / "missing.txt"))
         self.assert_refused(result, "cannot read the review path list")
 
+    def test_moving_a_memory_file_out_of_its_directory_needs_a_receipt(self) -> None:
+        # Rename detection would list only the new, unlisted name.
+        self.commit(self.integration, {"src/kernel/src/memory/heap.cpp": "int heap_size = 1;\n" * 20}, "memory file")
+        branch, task, worktree = self.task_branch("move-out", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                                  approve=False, tier="rote")
+        self.git(worktree, "mv", "src/kernel/src/memory/heap.cpp", "src/kernel/src/heap_moved.cpp")
+        (worktree / "src/kernel/src/heap_moved.cpp").write_text("int heap_size = 2;\n" + "int heap_size = 1;\n" * 19)
+        self.git(worktree, "commit", "-q", "-am", f"move\n\nPort-Task: #{task}")
+        self.assert_refused(self.queue(branch, task), "e.g. src/kernel/src/memory/heap.cpp")
+
+    def test_review_list_without_patterns_fails_closed(self) -> None:
+        patterns = self.directory / "comments-only.txt"
+        patterns.write_text("# every pattern was deleted\n\n")
+        branch, task, _ = self.task_branch("empty-list", {"rust/kernel/src/file_systems/Ext2Time.rs": "pub fn t() {}\n"},
+                                           approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task, GATE_REVIEW_PATHS=str(patterns)), "has no patterns")
+
     def test_invalid_review_pattern_fails_closed(self) -> None:
         patterns = self.directory / "bad-patterns.txt"
         patterns.write_text("^src/(unclosed\n")
@@ -350,6 +371,64 @@ class MergeQueueControls(unittest.TestCase):
         self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
         result = self.queue(branch, task)
         self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+
+    def test_review_list_covers_the_named_areas(self) -> None:
+        # The real list (scripts/rust_review_paths.list) against paths of each kind the ruling names,
+        # and against routine port paths that must stay off it.
+        patterns = [line for line in (QueueScript.parent / "rust_review_paths.list").read_text().splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
+        listed = lambda path: any(re.search(pattern, path) for pattern in patterns)
+        sensitive = ["src/kernel/src/memory/page_pool.cpp", "src/kernel/src/sync/kmutex.cpp", "src/kernel/src/scheduler.cpp",
+                     "src/kernel/src/process.cpp", "src/kernel/src/spinlock.h", "src/kernel/src/file_locks.cpp",
+                     "rust/kernel/src/memory/mod.rs", "rust/kernel/src/runtime/ForeignBoundary.rs",
+                     "rust/kernel/src/runtime/Panic.rs", "scripts/rust_gate.sh", "scripts/rust_merge_queue.sh",
+                     "scripts/check_test_names.py", "scripts/smoke-test.sh", "scripts/build.sh", "scripts/rust_golden.py",
+                     "cmake/BrookRust.cmake", "cmake/BrookRustCargo.cmake", "rust/kernel/cbindgen.toml",
+                     "rust/Cargo.toml", "rust/kernel/Cargo.toml", "rust/.cargo/config.toml", "rust/README.md",
+                     "docs/brook/RustGoldens.md", "docs/brook/rust-gate.md", "docs/brook/rust-port.md",
+                     "docs/brook/rust-objects-audit.md", "docs/brook/unsafe-policy.md", "docs/brook/strong-types.md",
+                     "src/tests/test_check_scripts/test_rust_merge_queue.py", "scripts/rust_review_paths.list"]
+        routine = ["rust/kernel/src/file_systems/Ext2Time.rs", "src/kernel/src/fs/ext2_time.cpp",
+                   "src/tests/test_ext2_time/main.cpp", "src/kernel/src/clock_overlay.cpp", "docs/brook/code-map.md"]
+        self.assertEqual([path for path in sensitive if not listed(path)], [])
+        self.assertEqual([path for path in routine if listed(path)], [])
+
+    # --- several tasks on one branch ---------------------------------------------------
+
+    def two_task_branch(self) -> tuple[str, int, int, Path]:
+        """A branch whose two commits belong to two tasks (a port and its split, say)."""
+        branch, first, worktree = self.task_branch("pair", {"rust/A.rs": "pub fn a() {}\n"}, approve=False)
+        second = int(self.portdb("coord", "--json", "task", "add", "pair-split", "--kind", "infra", "--milestone", "M0")
+                     .split('"id":')[1].split("}")[0])
+        self.portdb(Author, "task", "claim", str(second))
+        self.portdb(Author, "task", "start", str(second))
+        tip = self.commit(worktree, {"rust/B.rs": "pub fn b() {}\n"}, f"split\n\nPort-Task: #{second}")
+        self.receipt(first, tip)
+        self.receipt(second, tip)
+        return branch, first, second, worktree
+
+    def test_branch_carrying_two_tasks_merges_when_both_are_named(self) -> None:
+        branch, first, second, _ = self.two_task_branch()
+        result = self.queue(branch, (first, second))
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+        for task in (first, second):
+            notes = self.sql("SELECT body FROM notes WHERE task_id=? AND body LIKE 'merge queue %'", (task,))
+            self.assertEqual(len(notes), 1, (task, notes))
+
+    def test_branch_carrying_two_tasks_is_refused_for_one(self) -> None:
+        branch, first, _, _ = self.two_task_branch()
+        self.assert_refused(self.queue(branch, first), f"must carry 'Port-Task: #{first}'")
+
+    def test_every_task_of_a_shared_branch_is_rechecked(self) -> None:
+        branch, first, second, _ = self.two_task_branch()
+        self.portdb(Author, "task", "requeue", str(second), "-r", "test")
+        self.assert_refused(self.queue(branch, (first, second)), f"task #{second} is 'queued'")
+
+    def test_queue_refuses_a_copy_outside_the_integration_worktree(self) -> None:
+        branch, task, _ = self.task_branch("copy", {"rust/X.rs": "pub fn x() {}\n"})
+        result = self.queue(branch, task, GATE_ALLOW_ANY_SCRIPT_COPY="")
+        self.assert_refused(result, "run the merge scripts from the integration worktree")
+        self.assertFalse(self.trace.exists())
 
     # --- run log ---------------------------------------------------------------------------
 

@@ -18,6 +18,9 @@
 ^src/kernel/src/([a-z_]*_)?locks?(_[a-z_]*)?\.(h|cpp|inc)$
 ^rust/kernel/src/(memory|sync|sched[A-Za-z_]*|scheduler|process[A-Za-z_]*|locks?)/
 ^rust/kernel/src/(.*/)?[A-Za-z]*(Memory|Sync|Sched|Process|Lock|Mutex|Semaphore|Allocator)[A-Za-z]*\.rs$
+# The central unsafe runtime: the FFI boundary, kernel imports, panic and log
+# paths. Registry votes cover new unsafe sites, not a changed contract or panic path.
+^rust/kernel/src/runtime/
 
 # Gate, queue, merge and check tooling, with its controls.
 ^scripts/rust_[a-z_]*gate
@@ -29,7 +32,14 @@
 ^src/tests/test_check_scripts/
 ^src/tests/test_rust_objects_audit/
 ^rust/policy/
+# Build and smoke tooling the gate runs, and the Rust build glue.
+^scripts/(smoke-test\.sh|build\.sh|rust_golden\.py)$
+^cmake/BrookRust
+^rust/kernel/cbindgen\.toml$
+^rust/([^/]+/)?Cargo\.toml$
+^rust/(rustfmt\.toml|\.cargo/)
 
 # New conventions and the porting playbook.
 ^rust/README\.md$
-^docs/brook/Rust
+^docs/brook/[Rr]ust
+^docs/brook/(unsafe-policy|strong-types)\.md$

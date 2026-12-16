@@ -276,7 +276,9 @@ gate_sensitive_paths() {
     patterns="$(grep -vE '^[[:space:]]*(#|$)' "${REVIEW_PATHS_FILE}")"
     [ -n "${patterns}" ] || gate_fail "the review path list ${REVIEW_PATHS_FILE} has no patterns"
     local changed
-    changed="$(git -C "${QUEUE}" diff --name-only "${base}" "${candidate}" 9>&-)" || gate_fail "cannot list the files changed in ${base}..${candidate}"
+    # --no-renames lists both sides of a move: with rename detection only the new
+    # name is printed, so moving a memory file out of its directory would hide it.
+    changed="$(git -C "${QUEUE}" diff --no-renames --name-only "${base}" "${candidate}" 9>&-)" || gate_fail "cannot list the files changed in ${base}..${candidate}"
     printf '%s\n' "${changed}" | grep -E -f <(printf '%s\n' "${patterns}")
     # grep: 0 matches found, 1 none, 2 a bad pattern, which must not read as "nothing sensitive".
     [ "$?" -le 1 ] || gate_fail "the review path list ${REVIEW_PATHS_FILE} has an invalid pattern"
@@ -314,18 +316,32 @@ gate_record_bulk_review() {  # <task> <tier> <base> <merged>
 # the integration history maps back to tasks (and the bulk reviewer can tell
 # whose work a range holds). $1 = repository, $2 = task id, $3 = revision range.
 PORT_TASK_TRAILER="Port-Task"
-gate_require_port_task() {
-    local repository="$1" task="$2" range="$3" commit values missing=""
+gate_require_port_task() {  # <repository> <range> <task id>...
+    local repository="$1" range="$2" commit values missing="" task wanted_pattern named
+    shift 2
+    wanted_pattern="$(printf '#%s\n' "$@")"
+    named="$(printf '#%s, ' "$@")"; named="${named%, }"
     for commit in $(git -C "${repository}" rev-list "${range}" 9>&-); do
         values="$(git -C "${repository}" log -1 --format="%(trailers:key=${PORT_TASK_TRAILER},valueonly,separator=%x2C)" "${commit}" 9>&-)"
-        # One trailer may list several tasks: "#12, #13".
-        printf '%s\n' "${values}" | tr ', ' '\n\n' | grep -qxF "#${task}" \
+        # One trailer may list several tasks: "#12, #13". Any one of the merged tasks will do.
+        printf '%s\n' "${values}" | tr ', ' '\n\n' | grep -qxF -f <(printf '%s\n' "${wanted_pattern}") \
             || missing="${missing}$(git -C "${repository}" log -1 --format='%h %s' "${commit}" 9>&-)"$'\n'
     done
     [ -z "${missing}" ] && return 0
-    echo "Commits without a '${PORT_TASK_TRAILER}: #${task}' trailer:" >&2
+    echo "Commits without a '${PORT_TASK_TRAILER}:' trailer naming ${named}:" >&2
     printf '%s' "${missing}" >&2
     echo "Fix (with the Brook Agent identity exported in the same command):" \
-         "git rebase --exec 'git commit --amend --no-edit --trailer \"${PORT_TASK_TRAILER}: #${task}\"' <base>" >&2
-    gate_fail "every commit merged for task #${task} must carry '${PORT_TASK_TRAILER}: #${task}'"
+         "git rebase --exec 'git commit --amend --no-edit --trailer \"${PORT_TASK_TRAILER}: #$1\"' <base>" >&2
+    if [ "$#" -eq 1 ]; then
+        gate_fail "every commit merged for task #$1 must carry '${PORT_TASK_TRAILER}: #$1'"
+    fi
+    gate_fail "every commit merged for tasks ${named} must name one of them in '${PORT_TASK_TRAILER}:'"
+}
+
+# The merge rules (this library, the review path list) must be the merged ones:
+# run from any other copy, a branch could merge itself under its own rules.
+gate_require_integration_copy() {
+    [ "${GATE_ALLOW_ANY_SCRIPT_COPY:-}" = "1" ] && return 0
+    [ "$(realpath "${SCRIPT_DIR}")" = "$(realpath "${INTEG}/scripts" 2>/dev/null)" ] \
+        || gate_fail "run the merge scripts from the integration worktree (${INTEG}/scripts), not ${SCRIPT_DIR}"
 }
