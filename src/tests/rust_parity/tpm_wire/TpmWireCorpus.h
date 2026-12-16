@@ -1,0 +1,333 @@
+#pragma once
+// Corpus and record encoding for tpm_wire.h, shared by the golden capture
+// (src/tests/goldens/capture/tpm_wire.cpp) and, later, the parity test, so a parity case and a golden
+// record are the same bytes.
+//
+// A case is one call. Its record is: function tag (u8), every input (byte buffers as length, then the
+// bytes), the outputs' starting values, the result, then the outputs after the call. Each buffer is
+// allocated at exactly the size the C++ may read, so a sanitizer run of the capture or of a port
+// finds an out-of-bounds read. Counts the C++ cannot take (GetLe with more than 8 bytes shifts past
+// 64 bits) are not in the corpus.
+#include <cstdint>
+#include <vector>
+
+#include "GoldenWriter.h"
+#include "tpm_wire.h"
+
+namespace brook::tpm_corpus {
+
+using Bytes = std::vector<uint8_t>;
+using tpm::Property;
+
+constexpr uint64_t CorpusSeed = 0x74706d7769726531ULL;  // "tpmwire1"
+constexpr unsigned RandomCasesPerFunction = 2500;
+constexpr uint32_t SentinelU32 = 0x5c5c5c5cu;
+constexpr uint64_t SentinelU64 = 0x5c5c5c5c5c5c5c5cULL;
+constexpr uint8_t SentinelByte = 0xa5;
+constexpr uint32_t Tpm2PrefixBytes = 52;
+// Offsets into a TPM2 ACPI table prefix (revision byte, control area, start method).
+constexpr uint32_t Tpm2RevisionOffset = 8;
+constexpr uint32_t Tpm2ControlOffset = 40;
+constexpr uint32_t Tpm2StartMethodOffset = 48;
+// Random byte flips per mutated command or response.
+constexpr uint32_t MaxMutations = 3;
+
+enum class Function : uint8_t {
+    GetBe = 0, GetLe, PutBe, AllowedProperty, AllowedCommand, Header, MakeGet, MakeShutdown, ResponseSize,
+    ParseResponse, FixedLocalityZero, ParseTpm2Prefix
+};
+
+struct Case {
+    Function function = Function::GetBe;
+    Bytes a, b;                 // GetBe/GetLe/PutBe/AllowedCommand/ResponseSize: a. ParseResponse: a response, b command.
+    uint32_t count = 0, value = 0, size = 0, code = 0;  // PutBe: count, value. Header: size, code. MakeGet: value = property.
+    uint32_t method = 0;        // FixedLocalityZero; ParseTpm2Prefix: length in `size`
+    uint64_t control = 0;
+};
+
+inline golden::Record& PutBytes(golden::Record& record, const Bytes& data) {
+    record.U32(uint32_t(data.size()));
+    for (uint8_t byte : data) record.U8(byte);
+    return record;
+}
+
+inline golden::Record Run(const Case& c) {
+    using namespace brook::tpm;
+    golden::Record record;
+    record.U8(uint8_t(c.function));
+    Bytes a = c.a, b = c.b;  // exact-size allocations
+    switch (c.function) {
+    case Function::GetBe:
+        PutBytes(record, c.a).U32(c.count);
+        return record.U32(GetBe(a.data(), c.count));
+    case Function::GetLe:
+        PutBytes(record, c.a).U32(c.count);
+        return record.U64(GetLe(a.data(), c.count));
+    case Function::PutBe: {
+        Bytes out(c.count, SentinelByte);
+        record.U32(c.count).U32(c.value);
+        PutBe(out.data(), c.count, c.value);
+        return PutBytes(record, out);
+    }
+    case Function::AllowedProperty:
+        record.U32(c.value);
+        return record.Bool(AllowedProperty(c.value));
+    case Function::AllowedCommand:
+        PutBytes(record, c.a).U32(c.size);
+        return record.Bool(AllowedCommand(a.data(), c.size));
+    case Function::Header: {
+        Bytes out(HeaderBytes, SentinelByte);
+        record.U32(c.size).U32(c.code);
+        Header(out.data(), c.size, c.code);
+        return PutBytes(record, out);
+    }
+    case Function::MakeGet: {
+        uint8_t out[GetBytes];
+        for (auto& byte : out) byte = SentinelByte;
+        record.U32(c.value);
+        MakeGet(out, Property(c.value));
+        return PutBytes(record, Bytes(out, out + GetBytes));
+    }
+    case Function::MakeShutdown: {
+        uint8_t out[ShutdownBytes];
+        for (auto& byte : out) byte = SentinelByte;
+        MakeShutdown(out);
+        return PutBytes(record, Bytes(out, out + ShutdownBytes));
+    }
+    case Function::ResponseSize: {
+        uint32_t size = SentinelU32;
+        PutBytes(record, c.a);
+        const bool ok = ResponseSize(a.data(), size);
+        return record.Bool(ok).U32(size);
+    }
+    case Function::ParseResponse: {
+        PutBytes(record, c.a);
+        PutBytes(record, c.b).U32(c.size);
+        uint32_t tpmRc = SentinelU32, value = SentinelU32;
+        const TpmResult result = ParseResponse(a.data(), c.size, b.data(), tpmRc, value);
+        return record.U8(uint8_t(result)).U32(tpmRc).U32(value);
+    }
+    case Function::FixedLocalityZero: {
+        record.U32(c.method).U64(c.control);
+        return record.Bool(FixedLocalityZero(Table{c.method, c.control}));
+    }
+    case Function::ParseTpm2Prefix: {
+        PutBytes(record, c.a).U32(c.size);
+        Table table{uint32_t(SentinelU32), SentinelU64};
+        const bool ok = ParseTpm2Prefix(a.data(), c.size, table);
+        return record.Bool(ok).U32(table.method).U64(table.control);
+    }
+    }
+    return record;
+}
+
+// ---- builders ----
+
+inline Bytes GetCommand(Property property) {
+    uint8_t bytes[tpm::GetBytes];
+    tpm::MakeGet(bytes, property);
+    return Bytes(bytes, bytes + tpm::GetBytes);
+}
+inline Bytes ShutdownCommand() {
+    uint8_t bytes[tpm::ShutdownBytes];
+    tpm::MakeShutdown(bytes);
+    return Bytes(bytes, bytes + tpm::ShutdownBytes);
+}
+inline void PutBe32(Bytes& b, size_t at, uint32_t v) { for (int i = 0; i < 4; i++) b[at + i] = uint8_t(v >> (8 * (3 - i))); }
+
+// A response of `size` bytes: no-session tag, advertised length, response code, and for a property
+// response the capability body (more-data flag, capability, one property, its tag and value).
+inline Bytes Response(uint32_t advertised, uint32_t rc, uint32_t size, uint8_t more, uint32_t capability, uint32_t count,
+                      uint32_t tag, uint32_t value) {
+    Bytes r(size, 0);
+    if (size >= 2) { r[0] = 0x80; r[1] = 0x01; }
+    if (size >= 6) PutBe32(r, 2, advertised);
+    if (size >= 10) PutBe32(r, 6, rc);
+    if (size >= 11) r[10] = more;
+    if (size >= 15) PutBe32(r, 11, capability);
+    if (size >= 19) PutBe32(r, 15, count);
+    if (size >= 23) PutBe32(r, 19, tag);
+    if (size >= 27) PutBe32(r, 23, value);
+    return r;
+}
+
+inline Bytes Tpm2Prefix(uint8_t revision, uint32_t method, uint64_t control) {
+    Bytes t(Tpm2PrefixBytes, 0);
+    t[Tpm2RevisionOffset] = revision;
+    for (int i = 0; i < 8; i++) t[Tpm2ControlOffset + i] = uint8_t(control >> (8 * i));
+    for (int i = 0; i < 4; i++) t[Tpm2StartMethodOffset + i] = uint8_t(method >> (8 * i));
+    return t;
+}
+
+inline std::vector<uint32_t> EdgeU32() {
+    return {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 21, 22, 23, 26, 27, 28, 0x7f, 0x80, 0xff, 0x100, 0x104, 0x105, 0x106, 0x10a, 0x10b,
+            0x10c, 0x10d, 0x145, 0x146, 0x17a, 0x17b, 0x1ff, 0x200, 0x201, 0x202, 0x20d, 0x20e, 0x20f, 0x210, 0x211, 0x212,
+            0x8001, 0x8002, 0x8000, 0xffff, 0x10000, 0x7fffffffu, 0x80000000u, 0xfffffffeu, 0xffffffffu};
+}
+inline std::vector<uint64_t> EdgeU64() {
+    return {0, 1, 0xfed3ffff, 0xfed40000ull, 0xfed40001ull, 0xfed4003full, 0xfed40040ull, 0xfed40041ull, 0xfed40100ull,
+            0x100000000ull, 0xfed4000000000000ull, ~uint64_t{0} - 1, ~uint64_t{0}};
+}
+
+template <class Visit>
+void ForEachCase(Visit visit) {
+    using namespace brook::tpm;
+    golden::SplitMix64 random(CorpusSeed);
+    Case c;
+    // Integer helpers: counts to 8 over edge and random bytes (GetLe stops at 8 bytes by construction).
+    for (Function function : {Function::GetBe, Function::GetLe}) {
+        c.function = function;
+        for (uint32_t count = 0; count <= 8; count++) {
+            for (unsigned variant = 0; variant < 4; variant++) {
+                c.a.assign(count, variant == 0 ? 0 : variant == 1 ? 0xff : variant == 2 ? 0x80 : 0x01);
+                c.count = count;
+                visit(c);
+            }
+            for (unsigned i = 0; i < RandomCasesPerFunction / 20; i++) {
+                c.a.assign(count, 0);
+                for (auto& byte : c.a) { const uint32_t draw = random.NextU32(); byte = uint8_t(draw); }
+                c.count = count;
+                visit(c);
+            }
+        }
+    }
+    c = Case{};
+    c.function = Function::PutBe;
+    for (uint32_t count = 0; count <= 8; count++)
+        for (uint32_t value : EdgeU32()) { c.count = count; c.value = value; visit(c); }
+    for (unsigned i = 0; i < RandomCasesPerFunction / 20; i++) {
+        c.count = uint32_t(random.NextBelow(9));
+        c.value = random.NextU32();
+        visit(c);
+    }
+    c = Case{};
+    c.function = Function::AllowedProperty;
+    for (uint32_t value = 0; value <= 0x400; value++) { c.value = value; visit(c); }
+    for (uint32_t value : EdgeU32()) { c.value = value; visit(c); }
+    for (unsigned i = 0; i < RandomCasesPerFunction / 4; i++) { c.value = random.NextU32(); visit(c); }
+
+    // Commands: the two real ones, every byte edited, then wrong sizes and random edits.
+    c = Case{};
+    c.function = Function::AllowedCommand;
+    std::vector<Bytes> commands = {GetCommand(Property::Manufacturer), GetCommand(Property::LockoutRecovery), ShutdownCommand()};
+    for (Property property : {Property::Firmware1, Property::Firmware2, Property::Permanent, Property::StartupClear,
+                              Property::LockoutCounter, Property::MaxAuthFail, Property::LockoutInterval})
+        commands.push_back(GetCommand(property));
+    for (const Bytes& command : commands) {
+        c.a = command; c.size = uint32_t(command.size()); visit(c);
+        for (size_t offset = 0; offset < command.size(); offset++)
+            for (uint8_t value : {uint8_t{0}, uint8_t{1}, uint8_t{0x7f}, uint8_t{0x80}, uint8_t{0xff}, uint8_t(command[offset] ^ 1), uint8_t(command[offset] + 1)}) {
+                c.a = command; c.a[offset] = value; c.size = uint32_t(c.a.size()); visit(c);
+            }
+        // The size argument disagrees with the buffer (the C++ reads only what the size selects).
+        for (uint32_t size : {0u, 1u, 11u, 12u, 13u, 21u, 22u, 23u}) {
+            c.a = command;
+            c.a.resize(size > c.a.size() ? size : c.a.size(), 0);  // keep the buffer big enough for any size the C++ accepts
+            c.size = size;
+            visit(c);
+        }
+    }
+    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+        const uint32_t pick = uint32_t(random.NextBelow(commands.size()));
+        c.a = commands[pick];
+        const uint32_t mutations = 1 + uint32_t(random.NextBelow(MaxMutations));
+        for (uint32_t m = 0; m < mutations; m++) {
+            const uint32_t offset = uint32_t(random.NextBelow(c.a.size()));
+            const uint32_t draw = random.NextU32();
+            c.a[offset] = uint8_t(draw);
+        }
+        c.size = uint32_t(c.a.size());
+        visit(c);
+    }
+
+    c = Case{};
+    c.function = Function::Header;
+    for (uint32_t size : EdgeU32()) for (uint32_t code : {0u, 0x145u, 0x17au, 0xffffffffu}) { c.size = size; c.code = code; visit(c); }
+    for (unsigned i = 0; i < RandomCasesPerFunction / 10; i++) { c.size = random.NextU32(); c.code = random.NextU32(); visit(c); }
+    c = Case{};
+    c.function = Function::MakeGet;
+    for (uint32_t value : EdgeU32()) { c.value = value; visit(c); }
+    for (uint32_t value = 0x100; value <= 0x220; value++) { c.value = value; visit(c); }
+    c.function = Function::MakeShutdown;
+    visit(c);
+
+    // Responses. ResponseSize reads at least six bytes.
+    c = Case{};
+    c.function = Function::ResponseSize;
+    for (uint32_t advertised : EdgeU32())
+        for (uint32_t tag : {0x8001u, 0x8002u, 0x8000u, 0x0001u, 0u}) {
+            c.a = Response(advertised, 0, 10, 0, 0, 0, 0, 0);
+            c.a[0] = uint8_t(tag >> 8); c.a[1] = uint8_t(tag);
+            visit(c);
+        }
+    // ParseResponse: shutdown and property commands × responses of every length around the limits,
+    // advertised lengths that agree or not, return codes, and each body field wrong in turn.
+    c = Case{};
+    c.function = Function::ParseResponse;
+    for (const Bytes& command : commands) {
+        const uint32_t property = uint32_t(command.size()) == GetBytes ? uint32_t(command[14]) << 24 | uint32_t(command[15]) << 16 | uint32_t(command[16]) << 8 | command[17] : 0;
+        c.b = command;
+        for (uint32_t size : {0u, 1u, 5u, 6u, 9u, 10u, 11u, 12u, 22u, 26u, 27u, 28u, 30u})
+            for (uint32_t advertised : {0u, 9u, 10u, 11u, 12u, 26u, 27u, 28u, 0xffffffffu, size})
+                for (uint32_t rc : {0u, 1u, 0x100u, 0x101u, 0x9a2u, 0xffffffffu}) {
+                    c.a = Response(advertised, rc, size, 0, 6, 1, property, 0x12345678u);
+                    c.size = size;
+                    visit(c);
+                }
+        const Bytes good = Response(27, 0, 27, 0, 6, 1, property, 0xdeadbeefu);
+        c.a = good; c.size = 27; visit(c);
+        for (size_t offset = 0; offset < good.size(); offset++)
+            for (uint8_t value : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{0x80}, uint8_t{0xff}, uint8_t(good[offset] ^ 1)}) {
+                c.a = good; c.a[offset] = value; c.size = 27; visit(c);
+            }
+        const Bytes ok10 = Response(10, 0, 10, 0, 0, 0, 0, 0);
+        c.a = ok10; c.size = 10; visit(c);
+        for (size_t offset = 0; offset < ok10.size(); offset++)
+            for (uint8_t value : {uint8_t{0}, uint8_t{1}, uint8_t{0xff}}) { c.a = ok10; c.a[offset] = value; c.size = 10; visit(c); }
+    }
+    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+        const uint32_t pick = uint32_t(random.NextBelow(commands.size()));
+        c.b = commands[pick];
+        const uint32_t property = uint32_t(c.b.size()) == GetBytes ? uint32_t(c.b[14]) << 24 | uint32_t(c.b[15]) << 16 | uint32_t(c.b[16]) << 8 | c.b[17] : 0;
+        const uint32_t sizePick = uint32_t(random.NextBelow(4));
+        const uint32_t size = sizePick == 0 ? 10 : sizePick == 1 ? 27 : uint32_t(random.NextBelow(32));
+        const uint32_t rcPick = uint32_t(random.NextBelow(4));
+        const uint32_t rcDraw = random.NextU32();
+        c.a = Response(size, rcPick == 0 ? rcDraw : 0, size, uint8_t(random.NextBelow(3)), 6, 1, property, random.NextU32());
+        const uint32_t mutations = uint32_t(random.NextBelow(3));
+        for (uint32_t m = 0; m < mutations && !c.a.empty(); m++) {
+            const uint32_t offset = uint32_t(random.NextBelow(c.a.size()));
+            const uint32_t draw = random.NextU32();
+            c.a[offset] = uint8_t(draw);
+        }
+        c.size = uint32_t(c.a.size());
+        visit(c);
+    }
+
+    // The fixed locality-zero aperture.
+    c = Case{};
+    c.function = Function::FixedLocalityZero;
+    for (uint32_t method : {0u, 1u, 2u, 5u, 6u, 7u, 8u, 0x100u, 0xffffffffu})
+        for (uint64_t control : EdgeU64()) { c.method = method; c.control = control; visit(c); }
+    // The ACPI TPM2 prefix: length, revision and the method and control fields at their offsets.
+    c = Case{};
+    c.function = Function::ParseTpm2Prefix;
+    for (uint32_t length : {0u, 1u, 51u, 52u, 53u, 0xffffffffu})
+        for (uint8_t revision : {uint8_t{0}, uint8_t{2}, uint8_t{3}, uint8_t{4}, uint8_t{6}, uint8_t{7}, uint8_t{0xff}})
+            for (uint32_t method : {0u, 2u, 6u, 7u, 0xffffffffu})
+                for (uint64_t control : {uint64_t{0}, uint64_t{0xfed40000}, uint64_t{0xfed40040}, ~uint64_t{0}}) {
+                    c.a = Tpm2Prefix(revision, method, control);
+                    c.size = length;
+                    visit(c);
+                }
+    for (unsigned i = 0; i < RandomCasesPerFunction / 4; i++) {
+        c.a.assign(Tpm2PrefixBytes, 0);
+        for (auto& byte : c.a) { const uint32_t draw = random.NextU32(); byte = uint8_t(draw); }
+        c.a[Tpm2RevisionOffset] = uint8_t(random.NextBelow(9));
+        const bool exact = random.NextBelow(4) != 0;
+        c.size = exact ? Tpm2PrefixBytes : uint32_t(random.NextBelow(80));
+        visit(c);
+    }
+}
+
+}  // namespace brook::tpm_corpus
