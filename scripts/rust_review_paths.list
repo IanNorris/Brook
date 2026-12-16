@@ -28,7 +28,7 @@
 ^scripts/rust_mainline_sync
 ^scripts/rust_review_paths\.list$
 ^scripts/rust_policy
-^scripts/check_
+^scripts/check[-_]
 ^src/tests/test_check_scripts/
 ^src/tests/test_rust_objects_audit/
 ^rust/policy/
@@ -37,6 +37,10 @@
 ^cmake/BrookRust
 ^rust/kernel/cbindgen\.toml$
 ^rust/([^/]+/)?Cargo\.toml$
+^rust/Cargo\.lock$
+# The pinned toolchain and dev shell every gate step runs in.
+^shell\.nix$
+^nix/rust-toolchain\.nix$
 ^rust/(rustfmt\.toml|\.cargo/)
 
 # New conventions and the porting playbook.

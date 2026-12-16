@@ -36,7 +36,7 @@ OtherIdentity = {"GIT_AUTHOR_NAME": "Brook Agent", "GIT_COMMITTER_NAME": "Someon
                  "GIT_AUTHOR_EMAIL": "noreply@brook.invalid", "GIT_COMMITTER_EMAIL": "someone@example.invalid"}
 # A "gate" long enough for a second request to start while the first holds the lock.
 OverlapSeconds = "2"
-MergedExit, RefusedExit, HaltedExit = 0, 1, 3
+MergedExit, RefusedExit, UsageExit, HaltedExit = 0, 1, 2, 3
 
 
 def unsafe_rust(name: str) -> str:
@@ -385,6 +385,7 @@ class MergeQueueControls(unittest.TestCase):
                      "scripts/check_test_names.py", "scripts/smoke-test.sh", "scripts/build.sh", "scripts/rust_golden.py",
                      "cmake/BrookRust.cmake", "cmake/BrookRustCargo.cmake", "rust/kernel/cbindgen.toml",
                      "rust/Cargo.toml", "rust/kernel/Cargo.toml", "rust/.cargo/config.toml", "rust/README.md",
+                     "rust/Cargo.lock", "shell.nix", "nix/rust-toolchain.nix", "scripts/check-module-symbols.sh",
                      "docs/brook/RustGoldens.md", "docs/brook/rust-gate.md", "docs/brook/rust-port.md",
                      "docs/brook/rust-objects-audit.md", "docs/brook/unsafe-policy.md", "docs/brook/strong-types.md",
                      "src/tests/test_check_scripts/test_rust_merge_queue.py", "scripts/rust_review_paths.list"]
@@ -423,6 +424,16 @@ class MergeQueueControls(unittest.TestCase):
         branch, first, second, _ = self.two_task_branch()
         self.portdb(Author, "task", "requeue", str(second), "-r", "test")
         self.assert_refused(self.queue(branch, (first, second)), f"task #{second} is 'queued'")
+
+    def test_non_numeric_task_id_is_a_usage_error(self) -> None:
+        # A typo such as "#43" or "43," must not reach portdb or the Port-Task match.
+        branch, task, _ = self.task_branch("usage", {"rust/X.rs": "pub fn x() {}\n"})
+        for bad in ("#" + str(task), f"{task},", "abc"):
+            result = subprocess.run(["bash", str(QueueScript), branch, str(task), bad], capture_output=True, text=True,
+                                    env={**self.environment, "PORTDB_AGENT": Author})
+            self.assertEqual(result.returncode, UsageExit, result.stdout + result.stderr)
+            self.assertIn(f"task ids are numbers, not '{bad}'", result.stderr)
+        self.assertFalse(self.trace.exists())
 
     def test_queue_refuses_a_copy_outside_the_integration_worktree(self) -> None:
         branch, task, _ = self.task_branch("copy", {"rust/X.rs": "pub fn x() {}\n"})
