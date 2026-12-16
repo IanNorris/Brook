@@ -14,11 +14,9 @@ const ZeroOp: u8 = 0x00;
 const OneOp: u8 = 0x01;
 const AliasOp: u8 = 0x06;
 const NameOp: u8 = 0x08;
+/// Integer prefixes 0x0a (byte), 0x0b (word), 0x0c (dword) and 0x0e (qword) sit in `IntegerWidths`.
 const BytePrefix: u8 = 0x0a;
-const WordPrefix: u8 = 0x0b;
-const DWordPrefix: u8 = 0x0c;
 const StringPrefix: u8 = 0x0d;
-const QWordPrefix: u8 = 0x0e;
 const ScopeOp: u8 = 0x10;
 const BufferOp: u8 = 0x11;
 const PackageOp: u8 = 0x12;
@@ -82,6 +80,10 @@ const ByteWidth: u32 = 1;
 const WordWidth: u32 = 2;
 const DWordWidth: u32 = 4;
 const QWordWidth: u32 = 8;
+/// Width of the integer after each prefix from `BytePrefix` (0x0a) to `QWordPrefix` (0x0e); the slot
+/// between (`StringPrefix`) is no integer.
+const NotAnInteger: u32 = 0;
+const IntegerWidths: [u32; 5] = [ByteWidth, WordWidth, DWordWidth, NotAnInteger, QWordWidth];
 
 /// The name `_S5_` as four name-segment bytes, and the largest sleep type a register can hold.
 const S5Name: [u8; 4] = *b"_S5_";
@@ -200,19 +202,13 @@ impl<'a> AmlReader<'a> {
                 u64::from(opcode)
             });
         }
-        // An if-chain, not a match: a match here compiles to a jump table in debug builds, which the
-        // kernel object audit cannot size (check_rust_objects).
-        let width = if opcode == BytePrefix {
-            ByteWidth
-        } else if opcode == WordPrefix {
-            WordWidth
-        } else if opcode == DWordPrefix {
-            DWordWidth
-        } else if opcode == QWordPrefix {
-            QWordWidth
-        } else {
+        // A table lookup, not a match or an if-chain: LLVM lowers those to a jump table, and the kernel
+        // object audit (check_rust_objects) cannot size a function whose jump table can re-enter
+        // its own prologue.
+        let width = *IntegerWidths.get(usize::from(opcode.checked_sub(BytePrefix)?))?;
+        if width == NotAnInteger {
             return None;
-        };
+        }
         let mut value = 0u64;
         for index in 0..width {
             value |= u64::from(self.byte()?) << (BitsPerByte * index);
