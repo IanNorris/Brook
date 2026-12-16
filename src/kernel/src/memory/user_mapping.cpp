@@ -423,8 +423,10 @@ static uint64_t PickMappingAddress(AddressSpaceState* space, const UserMappingRe
     uint64_t start = request.hint >= USER_MMAP_BASE && request.hint < limit ?
         request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapFloor;
     if (start < USER_MMAP_BASE || start >= limit) start = USER_MMAP_BASE;
-    auto found = MappingRangeFindGap(space->ranges,start,request.length,USER_MMAP_BASE,limit);
-    return found ? found : MappingRangeFindGap(space->ranges,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
+    // Holes whose unmap shootdown is still in flight are skipped, so a new
+    // mapping never shares an address with a stale remote translation.
+    auto found = AddressSpaceFindSettledGap(space,start,request.length,USER_MMAP_BASE,limit);
+    return found ? found : AddressSpaceFindSettledGap(space,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
 }
 // Some mappings, such as the initial user image, can have leaves without a
 // MappingRange. Call under the address-space mutation lock.
@@ -530,9 +532,11 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
                     return failure.Fail("exact-address-occupied",-17);
                 break;
             }
-            if(MappingRangeFindGap(space->ranges,address,request.length,address,end)==address) break;
-            // Another mapper claimed the gap during preparation. Keep the
-            // prepared pages and choose a fresh address under mutation.
+            if(MappingRangeFindGap(space->ranges,address,request.length,address,end)==address &&
+               !AddressSpaceFlushPending(space,address,end)) break;
+            // Another mapper claimed the gap during preparation, or mapped and
+            // unmapped it with its shootdown still pending. Keep the prepared
+            // pages and choose a fresh address under mutation.
             address=PickMappingAddress(space,request);
             if(!address)return failure.Fail("address-gap",-12);
             end=address+request.length;

@@ -128,6 +128,7 @@ private:
     bool faultScoped_ = false, anonymousScoped_ = false, sharedFault_ = false;
     uint64_t shootdownAddress_ = 0;
     uint64_t faultBegin_ = 0, faultEnd_ = 0;
+    PendingUnmapFlush pendingFlush_; // detached addresses until the destructor's ACK
 };
 // Narrow truncate foundation: the caller retains the file/backing and owns its
 // file gate through this object's destruction (including ACK). This type cannot
@@ -188,6 +189,7 @@ private:
     bool prepared_ = false, locked_ = false, shootdown_ = false;
     bool restoreRequested_ = false, restorePrepared_ = false;
     bool acknowledged_ = false, restored_ = false;
+    PendingUnmapFlush pendingFlush_; // detached addresses until Acknowledge completes the ACK
 };
 
 }

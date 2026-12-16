@@ -14,6 +14,22 @@ struct Vnode;
 struct ProcessCleanupCompletion { Process* waiter; volatile bool done; };
 struct CompositorVfbAllocation;
 
+// Virtual addresses whose leaves one operation detached and whose TLB
+// shootdown has not yet been acknowledged. Mapping operations drop the AS
+// lock before their (possibly slow) shootdown, so a hole can become visible
+// while another CPU still caches a translation to the retired frame. Non-fixed
+// placement must not hand such a hole out: the new owner's accesses could go
+// to the old frame. The record lives inside its operation (no allocation),
+// is covered while the AS lock that edits the leaves is held, and is
+// completed after the acknowledgement.
+struct PendingUnmapFlush {
+    AddressSpaceState* space = nullptr; // non-null while linked into space
+    PendingUnmapFlush* next = nullptr;
+    uint64_t begin = 0, end = 0;        // one hull of every detached interval
+    void Cover(AddressSpaceState* owner, uint64_t intervalBegin, uint64_t intervalEnd);
+    void Complete();                    // after the shootdown acknowledgement; idempotent
+};
+
 // Independent of task/PID lifetime. Every sharing task owns a reference;
 // faults and mutation jobs may retain additional references across blocking I/O.
 struct AddressSpaceState {
@@ -44,6 +60,8 @@ struct AddressSpaceState {
     // too). mmapNext only records the high-water end for diagnostics.
     uint64_t mmapFloor;
     uint64_t mmapNext;
+    IrqSpinLock pendingFlushLock;          // leaf lock; protects pendingFlushes only
+    PendingUnmapFlush* pendingFlushes;     // detached intervals awaiting their ACK
     CompositorVfbAllocation* fbAllocations; // legacy graphics backing owned by this AS
     AddressSpaceState* cleanupNext;
     // Weak diagnostic registry: only completed construction is published.
@@ -69,6 +87,13 @@ struct AddressSpaceDestructionWatch {
     uint64_t identity=0;
     volatile bool done=false;
 };
+// Lowest hole of length at or above start, below limit, that no pending
+// shootdown covers. Requires the AS mutation lock that orders range edits.
+uint64_t AddressSpaceFindSettledGap(AddressSpaceState* space, uint64_t start,
+                                    uint64_t length, uint64_t floor, uint64_t limit);
+// Whether [begin,end) intersects an interval whose shootdown is pending.
+bool AddressSpaceFlushPending(AddressSpaceState* space, uint64_t begin, uint64_t end);
+
 bool AddressSpaceWatchDestruction(AddressSpaceState*,AddressSpaceDestructionWatch*);
 void AddressSpaceCancelDestructionWatch(AddressSpaceDestructionWatch*);
 

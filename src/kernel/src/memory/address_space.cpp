@@ -71,6 +71,32 @@ AddressSpaceState* AddressSpaceCreate(uint16_t pid) {
     IrqSpinLockRelease(&g_cleanupLock,flags);
     return space;
 }
+// End of a pending interval intersecting [begin,end), or zero if none does.
+static uint64_t PendingFlushEnd(AddressSpaceState* space, uint64_t begin, uint64_t end) {
+    uint64_t blockedEnd = 0;
+    const auto flags = IrqSpinLockAcquire(&space->pendingFlushLock);
+    for (auto* pending = space->pendingFlushes; pending; pending = pending->next)
+        if (pending->begin < end && begin < pending->end && pending->end > blockedEnd)
+            blockedEnd = pending->end;
+    IrqSpinLockRelease(&space->pendingFlushLock, flags);
+    return blockedEnd;
+}
+bool AddressSpaceFlushPending(AddressSpaceState* space, uint64_t begin, uint64_t end) {
+    return PendingFlushEnd(space, begin, end) != 0;
+}
+uint64_t AddressSpaceFindSettledGap(AddressSpaceState* space, uint64_t start,
+                                    uint64_t length, uint64_t floor, uint64_t limit) {
+    // Each retry starts past a pending interval, so the start only rises and
+    // the loop ends after at most one step per in-flight operation.
+    for (;;) {
+        const uint64_t found = MappingRangeFindGap(space->ranges, start, length, floor, limit);
+        if (!found) return 0;
+        const uint64_t blockedEnd = PendingFlushEnd(space, found, found + length);
+        if (!blockedEnd) return found;
+        if (blockedEnd >= limit) return 0;
+        start = blockedEnd;
+    }
+}
 bool AddressSpaceTryRef(AddressSpaceState* space) {
     if(!space)return false;
     if(space->kernel)return true;
