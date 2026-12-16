@@ -15,7 +15,7 @@ POINTER = re.compile(r"\*\s*(?:const|mut)\b|\bForeign(?:Bytes(?:Mut)?|StateBlock
 # An arbitrary expression in the argument list would inherit the unsafe block.
 ARGUMENT = r"(?:&\s*(?:mut\s+)?)?[A-Za-z_]\w*"
 CONVERSION = re.compile(
-    r"(?:ForeignBoundary\s*::\s*(?:readable_bytes|writable_bytes|"
+    r"(?:ForeignBoundary\s*::\s*(?:readable_bytes|writable_bytes|output_bytes|"
     r"(?:exclusive_state|shared_state)(?:\s*::\s*<\s*\w+\s*>)?)|"
     r"(?:ForeignCallbacks|\w+Callback)\s*::\s*from_foreign)"
     rf"\s*\(\s*{ARGUMENT}(?:\s*,\s*{ARGUMENT})*\s*,?\s*\)"

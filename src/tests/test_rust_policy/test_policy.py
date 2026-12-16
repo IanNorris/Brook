@@ -218,6 +218,7 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
 
     def test_exports(self):
         for export in (VALUE, POINTER, POINTER.replace("readable_bytes", "exclusive_state::<Volume>"),
+                       POINTER.replace("readable_bytes(&input)", "output_bytes(&mut input)"),
                        POINTER.replace("ForeignBoundary::readable_bytes(&input)",
                                        "(ForeignBoundary::readable_bytes(&input), "
                                        "VolumeCallback::from_foreign(function, context, &frame),)")):
