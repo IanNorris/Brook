@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod diagnostics;
 #[allow(non_snake_case)]
 pub mod exports;
 pub mod file_systems;

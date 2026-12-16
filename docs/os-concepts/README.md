@@ -21,6 +21,7 @@ A page opens with a `Status:` line (`outline` until filled in) naming the port t
 | [ext2 on-disk layout](ext2-on-disk-layout.md) | #43 (ext2_options.h), #44 (large_ext2_geometry.h), #45 (brkvol_ext2_format.h), #60 (cutover) |
 | [ACPI machine language and sleep states](acpi-machine-language-and-sleep-states.md) | #46 (acpi_s5_aml.h), #61 (cutover) |
 | [AHCI command lists](ahci-command-lists.md) | #47 (ahci_read_plan.h, ahci_write_plan.h, ahci_completion.h), #63 (cutover) |
+| [Crash-surviving records](crash-surviving-records.md) | #53 (lastlog_format.h, CRC-32 from panic_journal.h) |
 | [ATA TRIM and discard](ata-trim.md) | #48 (ssd_trim_plan.h, ext2_trim_plan.h), #60 (cutover) |
 | [GPT partition tables](gpt-partition-tables.md) | #54 (strict_gpt_inventory.h) |
 | [Netlink route messages](netlink-route.md) | #50 (netlink_route.h), #62 (cutover) |

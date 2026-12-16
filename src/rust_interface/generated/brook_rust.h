@@ -8,6 +8,26 @@
 #include <stdbool.h>
 
 /*
+ Size of every slot file, header included.
+ */
+#define BrookRustLastLogFileBytes 65536
+
+/*
+ Size of the header at the start of the file.
+ */
+#define BrookRustLastLogHeaderBytes 64
+
+/*
+ The most payload a file holds: everything after the header.
+ */
+#define BrookRustLastLogPayloadMaximum (BrookRustLastLogFileBytes - BrookRustLastLogHeaderBytes)
+
+/*
+ Boot ids are stored as up to 32 ASCII bytes, zero padded.
+ */
+#define BrookRustLastLogBootIdBytes 32
+
+/*
  Longest AML body accepted (1 MiB); a DSDT is a few hundred KiB at most.
  */
 #define BrookRustMaximumTableBytes (1024 * 1024)
@@ -321,6 +341,35 @@ typedef struct {
 } BrookRustInjectParsedButton;
 
 /*
+ Whether an encode wrote the file. When it did not, not one byte of the file was written.
+ */
+typedef struct {
+  bool succeeded;
+} BrookRustLastLogEncodeOutcome;
+
+/*
+ Writable bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytesMut;
+
+/*
+ A decoded slot; the fields are meaningful only when `succeeded`.
+ */
+typedef struct {
+  uint64_t sequence;
+  uint32_t payload_bytes;
+  uint32_t payload_crc;
+  /*
+   Printable ASCII, zero padded; not NUL-terminated when all 32 bytes are used.
+   */
+  uint8_t boot_id[BrookRustLastLogBootIdBytes];
+  bool succeeded;
+} BrookRustLastLogDecoded;
+
+/*
  A checksum and whether it was computed (false: the buffer was refused, `value` is 0).
  */
 typedef struct {
@@ -529,6 +578,57 @@ BrookRustInjectParsedMotion brook_rust_input_inject_parse_relative_motion(BrookR
  writes those bytes until this function returns.
  */
 BrookRustInjectParsedButton brook_rust_input_inject_parse_button(BrookRustForeignBytes text);
+
+/*
+ Encodes one slot file into `file`: the header for `sequence` and `boot_id`, then `payload`,
+ zeros to the end. Refuses, writing nothing, when the file is not exactly one slot long, the
+ boot id or payload is longer than the format holds, a buffer is refused by the boundary, or
+ an input overlaps the file.
+
+ # Safety
+ `file` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `file.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns. `boot_id` and `payload` satisfy the `ForeignBytes` contract:
+ if non-null, readable for their length of initialized bytes in one allocation, and not
+ written until this function returns.
+ */
+BrookRustLastLogEncodeOutcome brook_rust_diagnostics_last_log_format_encode(BrookRustForeignBytesMut file,
+                                                                            uint64_t sequence,
+                                                                            BrookRustForeignBytes boot_id,
+                                                                            BrookRustForeignBytes payload);
+
+/*
+ Decodes the slot file in `file` (the bytes the caller read; it may be longer than the
+ payload). A buffer the boundary refuses decodes as invalid, as a null file did in C++.
+
+ # Safety
+ `file` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `file.length` initialized bytes, and nothing
+ writes them until this function returns.
+ */
+BrookRustLastLogDecoded brook_rust_diagnostics_last_log_format_decode(BrookRustForeignBytes file);
+
+/*
+ Index of the slot holding the newest valid record (0 or 1), or -1 for none or a tie.
+ */
+int32_t brook_rust_diagnostics_last_log_format_newest(uint8_t first_valid,
+                                                      uint64_t first_sequence,
+                                                      uint8_t second_valid,
+                                                      uint64_t second_sequence);
+
+/*
+ The sequence after every valid record in the two slots (1 on blank media).
+ */
+uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_valid,
+                                                              uint64_t first_sequence,
+                                                              uint8_t second_valid,
+                                                              uint64_t second_sequence);
+
+/*
+ The slot (0 or 1) that `sequence` is written to.
+ */
+uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
 
 uint32_t brook_rust_runtime_abi_version(void);
 

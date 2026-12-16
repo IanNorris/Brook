@@ -2080,6 +2080,10 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # ext2 extended timestamps (task #33); the test itself is unchanged from the C++ era.
     add_host_test_rust(test_ext2_extended_time)
     target_compile_options(test_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The last-log encode export's refusals and uninitialized output (task #53, the out-buffer
+    # example #104), called directly; valid inputs are covered by parity_lastlog_format.
+    add_host_test_rust(test_lastlog_format_boundary)
+    target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Differential parity tests (src/tests/rust_parity/, docs/brook/RustGoldens.md):
@@ -2294,6 +2298,15 @@ if(TARGET brook_rust_host)
         GOLDEN ata_flush_ext)
     target_compile_options(parity_ata_flush_ext PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ata_flush_ext"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # The last-log record format (task #53, the out-buffer example #104): C++ against Rust through
+    # the facade with sentinel-filled outputs hashed whole, and the facade against the C++ golden.
+    add_parity_test(NAME parity_lastlog_format
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/lastlog_format/main.cpp"
+        GOLDEN lastlog_format)
+    target_compile_options(parity_lastlog_format PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/lastlog_format"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
