@@ -424,10 +424,10 @@ static uint64_t PickMappingAddress(AddressSpaceState* space, const UserMappingRe
         request.hint & ~uint64_t{4095} : request.low32?USER_MMAP_BASE:space->mmapFloor;
     if (start < USER_MMAP_BASE || start >= limit) start = USER_MMAP_BASE;
     // Holes whose unmap shootdown is still in flight are skipped, so a new
-    // mapping never shares an address with a stale remote translation. If
-    // every fitting hole is pending (possible for the small MAP_32BIT band),
-    // this fails with ENOMEM for the few milliseconds the flush takes, as an
-    // mmap racing a concurrent munmap could on Linux; callers may retry.
+    // mapping never shares an address with a stale remote translation.
+    // Known limit: if every fitting hole is pending (possible in the small
+    // MAP_32BIT band), this fails with ENOMEM until the flush completes
+    // instead of waiting for it.
     auto found = AddressSpaceFindSettledGap(space,start,request.length,USER_MMAP_BASE,limit);
     return found ? found : AddressSpaceFindSettledGap(space,USER_MMAP_BASE,request.length,USER_MMAP_BASE,limit);
 }
@@ -912,6 +912,9 @@ int64_t UserMappingBreak(Process* actor,AddressSpaceState* space,uint64_t reques
         if (growth) {
             for (auto* node=MappingRangeFirstEndingAfter(space->ranges,oldEnd);node && node->range.begin<newEnd;node=node->next)
                 if (node->range.end>oldEnd) return static_cast<int64_t>(previous);
+            // As for mremap: never grow over a hole whose shootdown is pending.
+            // The generation recheck after preparation keeps this valid.
+            if (AddressSpaceFlushPending(space,oldEnd,newEnd)) return static_cast<int64_t>(previous);
             const auto* tail=MappingRangeFind(space->ranges,oldEnd-1);
             if (tail && tail->end==oldEnd && tail->kind==MappingKind::Heap && tail->protection==3 &&
                 tail->maximumProtection==7 && tail->leafOwnership==MappingLeafOwnership::Managed &&
@@ -971,6 +974,10 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
             inPlace=newLength<=0x0000800000000000ULL-source;
             for (auto* node=space->ranges.head;inPlace && node && node->range.begin<source+newLength;node=node->next)
                 if (node->range.begin>=oldEnd) { inPlace=false;break; }
+            // Growing into a hole whose unmap shootdown is pending would let
+            // stale remote translations reach the old frames. The commit
+            // revalidates the generation, so this decision-time check holds.
+            if (inPlace && AddressSpaceFlushPending(space,oldEnd,source+newLength)) inPlace=false;
             if (!inPlace) {
                 if (!(flags&mayMove)) return -12;
                 UserMappingRequest request{};request.length=newLength;

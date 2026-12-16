@@ -3333,6 +3333,57 @@ static void pendingFlushRemap() {
     PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
     std::puts("PENDING FLUSH REMAP PASS moved-from source skipped by unhinted and NOREPLACE until ACK");
 }
+// In-place mremap growth and brk growth extend over the adjacent hole
+// without choosing an address, so each must refuse a hole whose unmap is
+// still between its unlock and its ACK. The gate holds that munmap.
+static void pendingFlushGrowth() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(4096);CHECK(space);space->mmapFloor=space->mmapNext=USER_MMAP_BASE;
+    Process actor{};actor.addressSpace=space;
+    auto touch=[&](uint64_t address) {
+        auto frame=PmmAllocPage();CHECK(frame);
+        CHECK(VmmTryMapPage(space->pageTable,VirtualAddress(address),frame,flags,MemTag::User,4096)==VmmMapResult::Mapped);
+    };
+    auto mapFixed=[&](uint64_t address,uint64_t length) {
+        UserMappingRequest request{};request.length=length;request.range=rangeRecord(0,length,nullptr);
+        request.hint=address;request.fixed=true;request.noReplace=true;
+        CHECK(UserMappingCreate(&actor,space,request)==static_cast<int64_t>(address));
+    };
+    auto holdUnmap=[&](uint64_t address,uint64_t length,Gate& ack) {
+        pendingAcknowledgement=&ack;
+        std::thread remover([&actor,space,address,length]{CHECK(UserMappingRemove(&actor,space,address,length)==0);});
+        ack.wait(1);
+        return remover;
+    };
+    constexpr uint64_t NoMove=0,Neighbour=2*pageSize;
+    // mremap: the neighbour's unmap is pending, so in-place growth is refused.
+    const uint64_t source=USER_MMAP_BASE,neighbour=source+pageSize;
+    mapFixed(source,pageSize);mapFixed(neighbour,Neighbour);touch(neighbour);
+    {
+        Gate ack;auto remover=holdUnmap(neighbour,Neighbour,ack);
+        CHECK(UserMappingResize(&actor,space,source,pageSize,pageSize+Neighbour,NoMove,0,nullptr,nullptr)==-12);
+        pendingAcknowledgement=nullptr;ack.release();remover.join();
+    }
+    CHECK(UserMappingResize(&actor,space,source,pageSize,pageSize+Neighbour,NoMove,0,nullptr,nullptr)==static_cast<int64_t>(source));
+    CHECK(UserMappingRemove(&actor,space,source,pageSize+Neighbour)==0);
+    // brk: the same refusal leaves the break unchanged until the ACK.
+    constexpr uint64_t BreakPages=16;
+    const uint64_t breakLow=USER_MMAP_BASE+64*pageSize;
+    space->programBreak=space->programBreakLow=breakLow;space->programBreakHigh=breakLow+BreakPages*pageSize;
+    const uint64_t firstBreak=breakLow+pageSize,grownBreak=firstBreak+Neighbour;
+    CHECK(UserMappingBreak(&actor,space,firstBreak)==static_cast<int64_t>(firstBreak));
+    mapFixed(firstBreak,Neighbour);touch(firstBreak);
+    {
+        Gate ack;auto remover=holdUnmap(firstBreak,Neighbour,ack);
+        CHECK(UserMappingBreak(&actor,space,grownBreak)==static_cast<int64_t>(firstBreak));
+        pendingAcknowledgement=nullptr;ack.release();remover.join();
+    }
+    CHECK(!space->pendingFlushes);
+    CHECK(UserMappingBreak(&actor,space,grownBreak)==static_cast<int64_t>(grownBreak));
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(!heapAllocations);
+    std::puts("PENDING FLUSH GROWTH PASS in-place mremap and brk refuse a pending neighbour until ACK");
+}
 static void mappingGrowth() {
     auto root=table();VmmHostSetKernelRoot(root);
     constexpr uint64_t size=512*pageSize;
@@ -4034,7 +4085,7 @@ int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
     if (argc == 3 && !std::strcmp(argv[1], "--mapping-churn")) { mappingChurn(static_cast<unsigned>(std::strtoul(argv[2],nullptr,10))); return 0; }
-    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();mappingChurn(2000);pendingFlushPlacement();pendingFlushRemap();
+    kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();mappingGrowth();mappingChurn(2000);pendingFlushPlacement();pendingFlushRemap();pendingFlushGrowth();
     accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();rangeDetachLocalTlb();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
     addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeDetachWaitsForAck();rangeTableEdits();rangeGapIndex();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
