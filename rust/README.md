@@ -94,12 +94,15 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
 Any C++ parameter that is a pointer, array, buffer or C string. Worked
 examples: task #43, `Ext2ParseBounded(const char* value, uint32_t length, ...)`
 (`exports/Ext2OptionsExports.rs`, `src/kernel/src/rust_facade/Ext2Options.h`,
-`src/tests/rust_parity/ext2_options/main.cpp`), and for NUL-terminated
-strings and out-parameters task #49 (#103), `InjectParseRel(const char* s,
+`src/tests/rust_parity/ext2_options/main.cpp`); for NUL-terminated strings
+and scalar out-parameters task #49 (#103), `InjectParseRel(const char* s,
 int32_t* dx, int32_t* dy)` (`exports/InjectParseExports.rs`,
 `src/kernel/src/rust_facade/InjectParse.h`,
-`src/tests/rust_parity/inject_parse/main.cpp`). Full rules:
-docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
+`src/tests/rust_parity/inject_parse/main.cpp`); and for an out-buffer task
+#53 (#104), `LastLogEncode(uint8_t* file, ...)` (`exports/LastLogFormatExports.rs`,
+`src/kernel/src/rust_facade/LastLogFormat.h`,
+`src/tests/rust_parity/lastlog_format/`, `src/tests/test_lastlog_format_boundary/`).
+Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
 
 - Export shape (copy the example): `pub unsafe extern "C" fn` taking
   `ForeignBytes` / `ForeignBytesMut` by value; a `/// # Safety` section with
@@ -117,15 +120,22 @@ docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   `unsafe revise` and new votes. A facade helper the contract depends on gets
   its own `// FACADE:` line after the first, in both comment blocks, so it is
   fingerprinted too (C strings: `ForeignText.h#LendNulTerminatedText`).
-- Lengths are validated at the boundary. The facade always passes the
-  caller's explicit length (`size_t{length}`); Rust never infers one from
-  another argument. `readable_bytes` checks null-with-length, over
+- Lengths are validated at the boundary. The facade lends exactly the bytes
+  the C++ original read, never more: the caller's explicit length
+  (`size_t{length}`), or the original's own bound when it had one. The bound
+  follows the C++, per function: where the original refused past it, Rust
+  refuses; where it truncated (#53 clamps the payload to `LastLogPayloadMax`),
+  the facade truncates before lending and Rust refuses anything longer as a
+  broken contract. Rust never infers a length from another argument. `readable_bytes` checks null-with-length, over
   `isize::MAX` and wrap; the category code checks the length it needs
   (record size, bitmap bytes) before reading, with an error, not an index.
 - No aliasing assumptions. Inputs are `ForeignBytes`; each output is its own
   `ForeignBytesMut`. The facade never lends one buffer as both; if the C++
-  worked in place, the facade copies the input first. Nothing writes an input
-  during the call (no callback, no other CPU).
+  worked in place, the facade copies the input first. An export with inputs
+  and an output calls `ForeignBoundary::disjoint` on each pair before
+  converting, and refuses an overlap. That check sees only the two ranges, so
+  the facade still vouches that nothing writes an input during the call (no
+  callback, no other CPU).
 - NUL-terminated strings (#49). Rust never scans for a NUL. The facade lends
   `LendNulTerminatedText(text, BrookRust<Module>MaximumTextBytes)`
   (`src/kernel/src/rust_facade/ForeignText.h`), not `strnlen`: the kernel's
@@ -140,13 +150,46 @@ docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
     a real caller can pass (#49: 255, a whole debug command line; the
     arguments are a suffix of it). Name the buffers in the constant's
     comment. Longer text is refused; that is a declared deviation (below).
+  - Where the original truncated instead (it read at most `Bound` bytes and
+    used what it read), the facade lends
+    `LendNulTerminatedTextTruncated(text, Bound)` from the same header: at
+    most `Bound` bytes, never past the NUL, so Rust gets exactly what the C++
+    read and refuses anything longer as a broken contract (#53's boot id,
+    `LastLogBootIdBytes`). The bound follows the C++, per function.
   - A null string is lent as null with length 0, so Rust sees an empty text
     (the originals indexed it). Tell it apart from "" with `is_absent()`
     only if the C++ did.
-- Out-buffers are written only on success. Build the whole result in Rust
-  first, then copy it into the `ForeignBytesMut` slice as the last step;
-  return a `repr(C)` result (bytes written, status last). The facade passes
-  the caller's buffer and capacity and nothing else.
+- Out-buffers are written only on success: plan, then write.
+  - Convert an output-only buffer with `ForeignBoundary::output_bytes`. It
+    gives a `&mut [MaybeUninit<u8>]`, which is sound over the uninitialized
+    stack and heap buffers C++ callers lend; safe code can write each byte
+    (`MaybeUninit::write`) and never read one. `writable_bytes` is only for
+    buffers the export also reads, and their facade states the bytes are
+    initialized.
+  - Split the category code in two. A plan function does every check and
+    computes every size, small fixed header and checksum, returning
+    `Result`. Then a write method copies bulk bytes from the source straight
+    to the output and returns nothing. The rule: **no function that touches
+    the out-buffer returns an error**, so a refused call never leaves it half
+    written. A plan struct holds at most 256 bytes (kernel stacks are 32 KiB);
+    bulk data stays in the source until written. A formatter with a
+    variable-length result computes its exact length in the plan and checks
+    the capacity there, before the first write.
+  - Never read the output back. A checksum the C++ computed over bytes it
+    had just written is computed from the sources instead, over exactly the
+    same bytes, zero fill included where the C++ covered it; say so in a
+    comment (#53's two CRCs).
+  - Check the output size in the plan step too: #53 converts it to an exact
+    `&mut [MaybeUninit<u8>; LastLogFileBytes]` before writing.
+  - Return a `repr(C)` result (bytes written, status last). The facade passes
+    the caller's buffer and capacity and nothing else.
+  - The facade keeps the original signature, with one narrow exception
+    (Fable, #104). A `void` function whose Rust port can refuse inputs the
+    C++ could not report returns `[[nodiscard]] bool` instead, and only for
+    that, never for convenience. In the port task the C++ original stays
+    `void` and parity checks that the bool is true for every valid input. The
+    caller change (skip the write, log once) is its own commit in the cut
+    task, with a host test of the refused case and a per-task receipt.
 - Scalar out-parameters (`int32_t*`, `uint8_t*`, `bool*`, #49) do not cross:
   Rust returns them in the `repr(C)` result and the facade writes them only
   when `succeeded` is true. If the original wrote some before it failed
@@ -177,13 +220,18 @@ docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   a read one byte past the bound and an unbounded scan (both fault), a write
   to an out-parameter on failure, and in Rust `Bound + 1` accepted and
   `Bound` refused.
+  When the C++ original never fails, parity has no failing case and cannot
+  see a write on failure. A host test then calls the export directly with each
+  refused input and checks that every byte of a sentinel-filled output is
+  untouched (`test_lastlog_format_boundary`). Name equivalent mutants in the
+  commit message: #53's "NUL included in the boot id length" writes a 0 where
+  the zero fill already is.
 - Before its cutover the facade lives in `brook::rust_facade` next to the C++
   original; the cutover deletes the original body and adds
   `using rust_facade::<Function>;` to `namespace brook`.
 
-#43 has no out-buffer and no C string; #49 settled the C-string and
-scalar out-parameter rules above. The out-buffer rule stays provisional
-until its first port settles it: #104 (lastlog_format.h).
+#43 has no out-buffer and no C string. #49 (#103) settled the C-string and
+scalar out-parameter rules above, and #53 (#104) the out-buffer rules.
 
 **2. Cut task (commit message: "Cut X over to Rust: facade, C++ bodies deleted"; the ports it covers are merged first)**
 - `src/kernel/src/rust_facade/<Module>.h`: the original signatures, each
