@@ -114,7 +114,7 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
   the host workspace, `brook_kernel` and `brook_loader`, `cargo test`, policy, coverage,
   interface header and unsafe registry; seconds when warm).
 - Before asking to merge: the full `scripts/rust_gate.sh <sha>` on the committed, clean
-  checkout. It adds the loader closure, the host-test name check (declare a deliberate
+  checkout. It adds the loader closure and loader hash checks, the host-test name check (declare a deliberate
   deletion with a `Removes-Test:` trailer), the Release build with its objects audit, a
   Debug kernel link, the panic-hook kernel, `ctest -LE stress`, and the QEMU boot smoke
   (plus the `net` and `rust-panic` scenarios when they apply). It sets the QEMU lock and
@@ -132,8 +132,9 @@ or the change touches concurrency, memory or scheduler code (`src/kernel/src/{me
 split ports, splits, tests, goldens, parity) merge on the full gate alone and are logged
 as awaiting the periodic bulk review. Every new unsafe site still needs its registry
 votes before the merge, receipt or not. A receipt is
-`review-receipt: #<task> author=<you> reviewer=<other vendor> verdict=APPROVE sha=<branch tip>`
-posted with `portdb note add ... --task N`; any later commit needs a new one. The queue
+`review-receipt: #<task> author=<you> reviewer=<reviewer> verdict=APPROVE sha=<branch tip>`
+posted with `portdb note add ... --task N`. The reviewer is never the author and is from the other
+vendor (`conventions.review_receipts`; for now Fable also reviews Claude-authored tasks); any later commit needs a new one. The queue
 enforces the split from task #99 on; until that merges, it asks for a receipt on every merge.
 
 ## Unsafe and FFI
