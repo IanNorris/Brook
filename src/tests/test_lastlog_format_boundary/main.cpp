@@ -85,6 +85,17 @@ int main() {
         });
     }
 
+    // The facade reports refusals: a facade that dropped the export's result and returned true
+    // would pass parity (the C++ original never fails), so its false is checked here.
+    {
+        std::vector<uint8_t> buffer(LastLogFileBytes + GuardBytes, Sentinel);
+        const bool encoded =
+            brook::rust_facade::LastLogEncode(buffer.data(), 1, "boot", buffer.data() + 100, 50);
+        CHECK(!encoded);
+        for (uint8_t byte : buffer) CHECK(byte == Sentinel);
+        CHECK(!brook::rust_facade::LastLogEncode(nullptr, 1, "boot", buffer.data(), 50));
+    }
+
     // A payload ending exactly where the file starts touches it without overlapping: accepted.
     {
         std::vector<uint8_t> buffer(64 + LastLogFileBytes, 'q');
