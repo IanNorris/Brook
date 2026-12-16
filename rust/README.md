@@ -43,6 +43,10 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
 - Read the C++ and its host test. A function over about 60 lines, or doing
   two jobs, with no `[split]` task: add one, depend on it, requeue.
 - `scripts/rust_golden.py verify <module>` must pass on the untouched C++.
+  No capture program yet: write one (corpus header plus capture, as #43 did
+  for `ext2_options`), `capture`, check `verify` with clang and with
+  `HOST_CXX=g++`, register `add_golden_test`, and commit that alone before
+  any Rust.
 
 **1. Port task (commit message: "Port X to Rust, with parity against the C++")**
 - Corpus: move the capture program's inputs and record layout into
@@ -62,8 +66,10 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
     `docs/os-concepts/<page>.md`, linked from the module doc comment.
   - A `#[cfg(test)]` test for every function (`scripts/check_rust_coverage.sh`).
 - Exports: `rust/kernel/src/exports/<Module>Exports.rs`, value exports named
-  `brook_rust_<top>_<module>_<verb>`, a Rust test for each. Regenerate the
-  header: `scripts/check_rust_interface_header.sh --update`.
+  `brook_rust_<top>_<module>_<verb>`. A value export may have a Rust test;
+  a pointer-bearing one is tested only from C++ (parity, host test), and the
+  exports directory is exempt from the coverage gate for that reason.
+  Regenerate the header: `scripts/check_rust_interface_header.sh --update`.
   - Result convention: a `repr(C)` struct returned by value with the status
     field last: `succeeded: bool` for plain success or failure, or a
     `repr(i32)` `outcome` enum when the caller acts on the reason. Never both.
@@ -82,6 +88,62 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
   New Rust-only items (helpers, exports, unit types):
   `portdb sym add-rust --rust <path> --rust-file <file> --desc "..." --aliases "..." --status tested --test <test> --task N`.
   The symbols become `replaced` in the cut task, not here.
+
+**1b. Buffers and strings: pointer-bearing exports**
+
+Any C++ parameter that is a pointer, array, buffer or C string. Worked
+example: task #43, `Ext2ParseBounded(const char* value, uint32_t length, ...)`
+(`exports/Ext2OptionsExports.rs`, `src/kernel/src/rust_facade/Ext2Options.h`,
+`src/tests/rust_parity/ext2_options/main.cpp`). Full rules:
+docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
+
+- Export shape (copy the example): `pub unsafe extern "C" fn` taking
+  `ForeignBytes` / `ForeignBytesMut` by value; a `/// # Safety` section with
+  the ForeignBytes contract; one comment block with `// SAFETY:` and
+  `// FACADE: src/kernel/src/rust_facade/<Module>.h#<Function>`; exactly one
+  `unsafe { ForeignBoundary::readable_bytes(&value) }` block (only
+  conversions, same FACADE line; the policy check enforces both). Then call
+  the safe category function. A refused buffer returns the C++ failure value
+  (the fallback, `succeeded: false`), never a panic. `ExportFrame` is for
+  callbacks and state blocks: a byte slice already borrows the by-value
+  `ForeignBytes`, so it cannot outlive the call.
+- Three registry entries, one per site: `portdb unsafe fingerprint <file> --root .`
+  lists the `attribute`, `unsafe_extern` and `block` lines; `unsafe add` each.
+  The facade's text is in all three fingerprints: any facade edit needs
+  `unsafe revise` and new votes.
+- Lengths are validated at the boundary. The facade always passes the
+  caller's explicit length (`size_t{length}`); Rust never infers one from
+  another argument. `readable_bytes` checks null-with-length, over
+  `isize::MAX` and wrap; the category code checks the length it needs
+  (record size, bitmap bytes) before reading, with an error, not an index.
+- No aliasing assumptions. Inputs are `ForeignBytes`; each output is its own
+  `ForeignBytesMut`. The facade never lends one buffer as both; if the C++
+  worked in place, the facade copies the input first. Nothing writes an input
+  during the call (no callback, no other CPU).
+- NUL-terminated strings. Rust never scans for a NUL. The facade measures
+  with `strnlen(text, Bound + 1)`, where `Bound` is a named Rust constant in
+  the generated header (`BrookRust<Module>MaximumTextBytes`), and lends the
+  bytes without the NUL; Rust refuses a length of `Bound + 1` as too long. A
+  null string is lent as null with length 0 and is told apart from "" with
+  `is_absent()` only if the C++ did.
+- Out-buffers are written only on success. Build the whole result in Rust
+  first, then copy it into the `ForeignBytesMut` slice as the last step;
+  return a `repr(C)` result (bytes written, status last). The facade passes
+  the caller's buffer and capacity and nothing else.
+- Parity through real buffers: every call gets its own heap buffer of exactly
+  the lent length plus a guard byte chosen to change the result if read (#43:
+  the digit '7'). Out-buffers are pre-filled with a sentinel pattern and the
+  whole buffer goes into the record, so a write on failure shows.
+- Facade mutants, by hand, each failing compare and replay, with the counts in
+  the commit message: length + 1, length - 1, buffer dropped (null, 0), and
+  for out-buffers a write on failure and a wrong capacity.
+- Before its cutover the facade lives in `brook::rust_facade` next to the C++
+  original; the cutover deletes the original body and adds
+  `using rust_facade::<Function>;` to `namespace brook`.
+
+#43 has no out-buffer and no C string. Those two rules are provisional
+until their first ports settle them: #103 (C strings, inject_parse.h) and
+#104 (out-buffers, lastlog_format.h).
 
 **2. Cut task (commit message: "Cut X over to Rust: facade, C++ bodies deleted"; the ports it covers are merged first)**
 - `src/kernel/src/rust_facade/<Module>.h`: the original signatures, each
@@ -187,8 +249,8 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   `// FACADE: src/<area>/rust_facade/<Module>.h#<Function>` line above the
   attributes, and exactly one conversion block (same FACADE line) through
   `ForeignBoundary` (and `ForeignCallbacks` once it exists; enforced by the policy
-  check, #19, not by the lint). No merged port uses this path yet; #102 builds the
-  reference one on `ext2_options.h`, and this section is superseded by its worked example. Three registry entries: attribute, item, block.
+  check, #19, not by the lint). Worked example and rules: step 1b (#43,
+  `ext2_options.h`). Three registry entries: attribute, item, block.
 - Bodies stay small: convert, call the safe category function, map the result.
   A pointer-bearing export's item fingerprint covers its body, so any edit
   re-opens its votes. A value export's only site (the attribute) covers the
