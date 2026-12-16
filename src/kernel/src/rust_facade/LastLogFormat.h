@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "brook_rust.h"
+#include "rust_facade/ForeignText.h"
 #include "lastlog_format.h"
 
 namespace brook::rust_facade {
@@ -27,15 +28,14 @@ static_assert(BrookRustLastLogBootIdBytes == LastLogBootIdBytes, "boot id size d
 // and nobody else touches during the call; it may be uninitialized. `bootId` is null or a C
 // string, `payload` is readable for the bytes lent below, and neither overlaps `file` (Rust also
 // checks the ranges). The lengths are exactly what the original read: the boot id up to its NUL
-// or LastLogBootIdBytes, and the payload clamped to LastLogPayloadMax, so no byte the original
-// never touched is lent. Rust never scans for the NUL.
+// or LastLogBootIdBytes (LendNulTerminatedTextTruncated: the original truncated, it did not
+// refuse), and the payload clamped to LastLogPayloadMax, so no byte the original never touched is
+// lent. Rust never scans for the NUL.
 [[nodiscard]] inline bool LastLogEncode(uint8_t* file, uint64_t sequence, const char* bootId,
                                         const uint8_t* payload, uint32_t payloadBytes) {
-    size_t bootIdBytes = 0;
-    while (bootId != nullptr && bootIdBytes < LastLogBootIdBytes && bootId[bootIdBytes] != '\0') ++bootIdBytes;
     const uint32_t lentPayload = payloadBytes < LastLogPayloadMax ? payloadBytes : LastLogPayloadMax;
     const BrookRustForeignBytesMut output{file, size_t{LastLogFileBytes}};
-    const BrookRustForeignBytes boot{reinterpret_cast<const uint8_t*>(bootId), bootIdBytes};
+    const BrookRustForeignBytes boot = LendNulTerminatedTextTruncated(bootId, LastLogBootIdBytes);
     const BrookRustForeignBytes body{payload, size_t{lentPayload}};
     return brook_rust_diagnostics_last_log_format_encode(output, sequence, boot, body).succeeded;
 }

@@ -24,4 +24,16 @@ inline BrookRustForeignBytes LendNulTerminatedText(const char* text, size_t maxi
     return BrookRustForeignBytes{reinterpret_cast<const uint8_t*>(text), length};
 }
 
+// Lends `text` without its NUL, truncated at maximumTextBytes, for originals that read at most
+// that many bytes and used what they read instead of refusing (LastLogEncode's boot id, task
+// #104). Reads text[0], text[1], ... and stops at the first NUL or after maximumTextBytes bytes,
+// whichever comes first: exactly the bytes such an original read, never one more. Every byte
+// lent was read and is not NUL. Null is lent as null with length 0.
+inline BrookRustForeignBytes LendNulTerminatedTextTruncated(const char* text, size_t maximumTextBytes) {
+    if (text == nullptr) return BrookRustForeignBytes{nullptr, 0};
+    size_t length = 0;
+    while (length < maximumTextBytes && text[length] != '\0') length++;
+    return BrookRustForeignBytes{reinterpret_cast<const uint8_t*>(text), length};
+}
+
 }  // namespace brook::rust_facade

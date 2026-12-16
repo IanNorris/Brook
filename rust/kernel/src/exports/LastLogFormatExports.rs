@@ -46,8 +46,10 @@ const NoNewestSlot: i32 = -1;
 // SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit). The
 // function is unsafe only for the `# Safety` contract above, which its one caller, the facade
 // named below, upholds: it lends the caller's file at the fixed slot size, the boot id up to its
-// NUL or 32 bytes, and the payload clamped as the C++ clamped it.
+// NUL or 32 bytes (the truncating text helper named second), and the payload clamped as the C++
+// clamped it.
 // FACADE: src/kernel/src/rust_facade/LastLogFormat.h#LastLogEncode
+// FACADE: src/kernel/src/rust_facade/ForeignText.h#LendNulTerminatedTextTruncated
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn brook_rust_diagnostics_last_log_format_encode(
@@ -74,6 +76,7 @@ pub unsafe extern "C" fn brook_rust_diagnostics_last_log_format_encode(
     //   conversions, not assumed;
     // - every slice borrows a by-value parameter, so none outlives this call.
     // FACADE: src/kernel/src/rust_facade/LastLogFormat.h#LastLogEncode
+    // FACADE: src/kernel/src/rust_facade/ForeignText.h#LendNulTerminatedTextTruncated
     let (Ok(output), Ok(boot_id), Ok(payload)) = (unsafe {
         (
             ForeignBoundary::output_bytes(&mut file),
