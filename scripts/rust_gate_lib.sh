@@ -27,6 +27,13 @@ LOG_DIR="${GATE_LOG_DIR:-/data/Programming/Brook/notes/rust-port/gate-logs}"
 PORTDB_TOOL="${PORTDB_TOOL:-/data/Programming/Brook/notes/rust-port/portdb.py}"
 MC_BIN="${GATE_MC_BIN:-mc}"
 RUST_GATE_CMD="${GATE_RUST_GATE_CMD:-${SCRIPT_DIR}/rust_gate.sh}"
+# The queue's own step cache. Author runs (with their own BROOK_CARGO,
+# GATE_NO_NIX or GATE_INITRD_KIB overrides) write build/rust-gate; the queue
+# must never skip a step on a PASS it did not record itself.
+QUEUE_STATE_DIR="${GATE_QUEUE_STATE_DIR:-${BUILD_ROOT}/rust-gate-queue-state}"
+# Only the coordinator merges mainline, and only commits that are on it.
+MAINLINE_AGENT="claude-coordinator"
+MAINLINE_BRANCH="${GATE_MAINLINE_BRANCH:-main}"
 # Runtime disk an older run-qemu.sh left at the checkout root (it moved under
 # build/ in #83). It is scratch, never a change, so it never makes a tree dirty.
 STRAY_DISK_IMAGE="brook_tmp_disk.img"
@@ -167,7 +174,7 @@ gate_run_full() {
     local candidate="$1" base="$2"; shift 2
     gate_step "full gate on ${candidate}"
     gate_require_queue_at "${candidate}" "before the gate"
-    GATE_LOG_DIR="${LOG_DIR}" GATE_RUN_ID="${RUN_ID}" \
+    GATE_LOG_DIR="${LOG_DIR}" GATE_RUN_ID="${RUN_ID}" GATE_STATE_DIR="${QUEUE_STATE_DIR}" \
         "${RUST_GATE_CMD}" --root "${QUEUE}" --base "${base}" "$@" "${candidate}" 9>&-
     local rc=$?
     [ "${rc}" -eq 0 ] || gate_fail "the gate failed on ${candidate} (exit ${rc}); see ${RUN_LOG}"
@@ -216,4 +223,20 @@ gate_check_merge_and_mark() {
         exit 3
     fi
     rm -f "${PENDING_FILE}"
+}
+
+# A test that failed once and then passed its confirmation runs still merges,
+# but the coordinator hears about it: intermittent failures are where races
+# hide. $1 = merged sha, $2 = task id (empty for a mainline sync).
+gate_report_flaky_tests() {
+    local merged="$1" task="$2" flaky_file="${LOG_DIR}/${RUN_ID}.flaky.txt" names message
+    [ -s "${flaky_file}" ] || return 0
+    names="$(tr '\n' ' ' < "${flaky_file}" | sed 's/ *$//')"
+    message="flaky host test(s) ${names} at candidate ${merged} (failed once, passed the solo confirmation runs); logs ${LOG_DIR}/${RUN_ID}.test.*"
+    echo "FLAKY: ${message}"
+    if [ -n "${task}" ]; then
+        portdb blocker add "${message}" --task "${task}" --assignee claude-coordinator 9>&-
+    else
+        portdb blocker add "${message}" --assignee claude-coordinator 9>&-
+    fi || echo "(could not file the flaky-test blocker: ${message})" >&2
 }

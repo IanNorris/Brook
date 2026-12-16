@@ -22,8 +22,10 @@
 # needs build output rebuilds first whenever the stamp differs.
 #
 # Host tests run once in full; failing tests are rerun once. A test that passes
-# on the rerun is reported as FLAKY and does not fail the gate; one that fails
-# twice does. The verbose output of every failing test goes to the log dir.
+# on the rerun must pass 5 more solo runs; then it is reported as FLAKY, does
+# not fail the gate, and the host-tests pass is not cached. Any other repeat
+# failure fails the gate. The verbose output of every failing test goes to the
+# log dir. The merge queue files a coordinator blocker for each FLAKY test.
 # Every host test registered at the base must still be registered, unless a
 # commit in base..sha names it in a Removes-Test: trailer
 # (scripts/check_test_names.py).
@@ -153,7 +155,11 @@ run_step() {
     seconds=$(( $(date +%s) - started ))
     if [ "${rc}" -eq 0 ]; then
         echo "  ${name}: PASS (${seconds}s)"
-        [ "${key}" = "-" ] || record_pass "${key}" "${seconds}"
+        if [ -e "${LOG_DIR}/${RUN_ID}.${name}.no-cache" ]; then
+            echo "  (${name} passed with a caveat; not cached, so the next run repeats it)"
+        elif [ "${key}" != "-" ]; then
+            record_pass "${key}" "${seconds}"
+        fi
         return 0
     fi
     echo "  ${name}: FAIL (exit ${rc}, ${seconds}s); log ${log}"
@@ -229,7 +235,9 @@ step_host_tests() {
     flock "${BUILD_LOCK}" bash -c "cmake -S src/tests/host -B ${HOST_TESTS_DIR} -G Ninja -DCMAKE_CXX_COMPILER=\"\${HOST_CXX:-c++}\" -DCMAKE_C_COMPILER=\"\${HOST_CC:-cc}\" -DCMAKE_BUILD_TYPE=Release -DBROOK_ROOT=\"\$PWD\" >/dev/null && ninja -C ${HOST_TESTS_DIR} -j${JOBS}" \
         || { echo "host test build failed"; return 1; }
     GATE_JOBS="${JOBS}" GATE_CTEST_TIMEOUT_SECONDS="${CTEST_TIMEOUT_SECONDS}" GATE_BUILD_LOCK="${BUILD_LOCK}" \
-        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" -LE stress
+        "${SCRIPT_DIR}/rust_gate_ctest.sh" "${HOST_TESTS_DIR}" "${LOG_DIR}" "${RUN_ID}" -LE stress || return 1
+    # A pass that needed the flaky rule is never cached: the next run must see the test again.
+    [ ! -s "${LOG_DIR}/${RUN_ID}.flaky.txt" ] || touch "${LOG_DIR}/${RUN_ID}.host-tests.no-cache"
 }
 
 # --- QEMU smokes: one guest at a time, 8 GB ---

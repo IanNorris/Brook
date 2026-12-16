@@ -42,22 +42,30 @@ The gate waits while `free -g` shows less than 8 GB available.
 `build/rust-gate/<tree sha>.txt` (under the shared build root). A rerun on
 an identical tree skips those steps. The unsafe-registry step is the
 exception and always runs, because the port DB can change while the tree
-does not.
+does not. The merge queue keeps its own cache,
+`build/rust-gate-queue-state`. It never skips a step on a pass recorded by an
+author's run, which may have used other tool or environment overrides.
 
 Build directories carry a stamp naming the tree they hold. A step that needs
 build output rebuilds whenever the stamp names another tree, even if the
 build step itself is cached. The warm queue worktree builds many trees.
 
 **Flakes and regressions.** The host tests run once in full. Any failures
-are rerun once:
+are rerun once, by name:
 
-- a test that passes on the rerun is reported as `FLAKY` and does not fail
-  the gate;
-- a test that fails twice is a regression.
+- a test that fails again is a regression;
+- a test that passes the rerun must then pass 5 more solo runs. One quiet
+  rerun alone would let a race that fails 30% of runs through 91% of the
+  time. A failure in those runs is a regression too;
+- a test that passes all 5 is `FLAKY`. The gate passes, but the host-tests
+  pass is not cached, so the next run tries the test again. After the merge,
+  the queue files a portdb blocker for claude-coordinator naming the test,
+  the merged sha and the logs. It is a blocker, not a halt.
 
 The verbose output of every failing test is saved as
-`gate-logs/<run>.test.<name>.first.log` (and `.rerun.log`), with the ctest
-logs beside it, so nothing lives only in a scratch build directory.
+`gate-logs/<run>.test.<name>.first.log` (and `.rerun.log`, `.confirm.log`),
+with the ctest logs beside it, so nothing lives only in a scratch build
+directory.
 
 **Tests that disappear.** The rerun rule cannot see a test that is no longer
 registered, for example one lost to a build option, a glob or an `if()`
@@ -81,7 +89,10 @@ first git operation to the end, it:
    rebase or commit;
 2. rebases the branch in the warm worktree `build/rust-gate-queue` and
    checks the rebased commits' identity again;
-3. runs the full gate on that exact rebased sha;
+3. runs the full gate on that exact rebased sha. The queue merges this
+   rebased sha, not the receipted tip. When the rebase is not a no-op the two
+   differ, and the full gate on the rebased sha is what covers the
+   difference;
 4. re-reads the task. It must still be the caller's, in progress or in
    review, with an other-vendor APPROVE receipt at the branch tip, and an
    M(n+1) task needs tag `rust-mN`;
@@ -105,7 +116,10 @@ coordinator's merge of the C++ mainline. It works like the queue, but:
 - it makes a merge commit;
 - it runs the gate with `--mainline-merge`, so the loader closure and hash
   rules, which do not apply to mainline, are skipped;
-- it has no task to re-read.
+- it has no task to re-read;
+- only `claude-coordinator` may run it, and only on a commit reachable from
+  `main`. Otherwise any agent could pass a task branch as the "mainline ref"
+  and skip review.
 
 ## Where in the code
 

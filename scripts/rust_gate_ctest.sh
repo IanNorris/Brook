@@ -7,8 +7,11 @@
 #   e.g. rust_gate_ctest.sh build/release/host_tests gate-logs 20261215T1900Z -LE stress
 #
 # Runs the selected tests once in full. If any fail, reruns only the failures
-# once: a test that passes on the rerun is FLAKY (reported, not a failure),
-# one that fails again is a REGRESSION. Each failing test's section of
+# once. A test that fails again is a REGRESSION. A test that passes on the
+# rerun must then pass FLAKY_CONFIRM_RUNS (5) further solo runs: any failure
+# there is a REGRESSION too, since one quiet rerun lets a race that fails 30%
+# of runs through 91% of the time. A test that passes them all is FLAKY: the
+# run passes, but the name goes to <run id>.flaky.txt for the caller to report. Each failing test's section of
 # LastTest.log is kept as <log dir>/<run id>.test.<name>.{first,rerun}.log, the
 # two ctest outputs as <run id>.ctest-{first,rerun}.log, and the flaky names in
 # <run id>.flaky.txt.
@@ -32,6 +35,7 @@ BUILD_LOCK="${GATE_BUILD_LOCK:-/tmp/brook-build.lock}"
 FIRST="${LOG_DIR}/${RUN_ID}.ctest-first.log"
 RERUN="${LOG_DIR}/${RUN_ID}.ctest-rerun.log"
 LAST_TEST_LOG="${TEST_DIR}/Testing/Temporary/LastTest.log"
+FLAKY_CONFIRM_RUNS=5
 SUMMARY_PATTERN='^[0-9]+% tests passed, [0-9]+ tests failed out of [0-9]+$'
 mkdir -p "${LOG_DIR}" || exit 2
 
@@ -49,6 +53,16 @@ save_test_output() {  # <suffix> <names...>
     done
 }
 words() { tr '\n' ' ' | sed 's/ *$//'; }
+# An anchored ctest -R pattern for exactly the given names. Reruns go by name:
+# `ctest --rerun-failed` replays the indices of a filtered run (-LE, -E) against
+# the unfiltered list and so reruns the wrong tests.
+exact_names_pattern() {  # <names...>
+    local name alternatives=""
+    for name in "$@"; do
+        alternatives="${alternatives:+${alternatives}|}$(printf '%s' "${name}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+    done
+    printf '^(%s)$' "${alternatives}"
+}
 
 flock "${BUILD_LOCK}" ctest --test-dir "${TEST_DIR}" "$@" -j"${JOBS}" --timeout "${TIMEOUT_SECONDS}" > "${FIRST}" 2>&1
 rc=$?
@@ -60,18 +74,34 @@ failures="$(failed_test_names "${FIRST}")"
 # shellcheck disable=SC2086 # one test name per word
 save_test_output first ${failures}
 echo "rerunning the failures once: $(words <<< "${failures}")"
-flock "${BUILD_LOCK}" ctest --test-dir "${TEST_DIR}" --rerun-failed --output-on-failure \
+# shellcheck disable=SC2086
+flock "${BUILD_LOCK}" ctest --test-dir "${TEST_DIR}" -R "$(exact_names_pattern ${failures})" --output-on-failure \
     -j"${JOBS}" --timeout "${TIMEOUT_SECONDS}" > "${RERUN}" 2>&1
 rc=$?
 grep -qE "${SUMMARY_PATTERN}" "${RERUN}" || { echo "the rerun printed no summary (exit ${rc}); see ${RERUN}"; exit 1; }
 again="$(failed_test_names "${RERUN}")"
 # shellcheck disable=SC2086
 [ -z "${again}" ] || save_test_output rerun ${again}
-flaky="$(comm -23 <(echo "${failures}") <(echo "${again}"))"
+passed_rerun="$(comm -23 <(echo "${failures}") <(echo "${again}") | sed '/^$/d')"
+# Each test that passed its rerun runs alone FLAKY_CONFIRM_RUNS more times.
+flaky=""
+for name in ${passed_rerun}; do
+    confirm_log="${LOG_DIR}/${RUN_ID}.test.${name}.confirm.log"
+    if flock "${BUILD_LOCK}" ctest --test-dir "${TEST_DIR}" -R "$(exact_names_pattern "${name}")" -j1 --output-on-failure \
+            --repeat until-fail:"${FLAKY_CONFIRM_RUNS}" --timeout "${TIMEOUT_SECONDS}" > "${confirm_log}" 2>&1 \
+       && grep -qE '^100% tests passed, 0 tests failed out of 1$' "${confirm_log}"; then
+        flaky="${flaky}${name}"$'\n'
+    else
+        echo "${name} passed its rerun but failed a solo confirmation run; see ${confirm_log}"
+        again="${again}"$'\n'"${name}"
+        rc=1
+    fi
+done
+again="$(echo "${again}" | sed '/^$/d' | sort -u)"
 echo "${flaky}" | sed '/^$/d' > "${LOG_DIR}/${RUN_ID}.flaky.txt"
-[ -z "${flaky}" ] || echo "FLAKY (failed once, passed on the rerun): $(words <<< "${flaky}")"
+[ -z "${flaky}" ] || echo "FLAKY (failed once, then passed a rerun and ${FLAKY_CONFIRM_RUNS} solo runs): $(words <<< "${flaky}")"
 if [ "${rc}" -ne 0 ]; then
-    echo "REGRESSION (failed twice): $(words <<< "${again:-<the rerun failed without naming a test>}")"
+    echo "REGRESSION (failed again on the rerun or a solo confirmation run): $(words <<< "${again:-<the rerun failed without naming a test>}")"
     echo "verbose output: ${LOG_DIR}/${RUN_ID}.test.<name>.{first,rerun}.log and ${RERUN}"
     exit 1
 fi

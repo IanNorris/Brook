@@ -31,12 +31,19 @@ class GateCtestControls(unittest.TestCase):
         source, self.build, self.logs = self.directory / "source", self.directory / "build", self.directory / "logs"
         source.mkdir()
         marker = self.directory / "flaky-ran-once"
+        # intermittent: fails on its 1st and 4th runs, so it passes the rerun but not the solo confirmation.
+        # The counter file counts every run, so the controls can see how many happened.
+        self.intermittent_runs = self.directory / "intermittent-runs"
+        intermittent = (f"n=$(( $(cat {self.intermittent_runs} 2>/dev/null || echo 0) + 1 )); "
+                        f"echo $n > {self.intermittent_runs}; [ $n -ne 1 ] && [ $n -ne 4 ]")
+        self.flaky_runs = self.directory / "flaky-runs"
         (source / "CMakeLists.txt").write_text(textwrap.dedent(f"""\
             cmake_minimum_required(VERSION 3.20)
             project(gate_ctest_control NONE)
             enable_testing()
             add_test(NAME passing COMMAND sh -c "exit 0")
-            add_test(NAME flaky COMMAND sh -c "[ -e {marker} ] && exit 0; touch {marker}; echo flaky-first-output; exit 1")
+            add_test(NAME flaky COMMAND sh -c "echo x >> {self.flaky_runs}; [ -e {marker} ] && exit 0; touch {marker}; echo flaky-first-output; exit 1")
+            add_test(NAME intermittent COMMAND sh -c "{intermittent}")
             add_test(NAME broken COMMAND sh -c "echo broken-output; exit 1")
             add_test(NAME stress_only COMMAND sh -c "exit 1")
             set_tests_properties(stress_only PROPERTIES LABELS stress)
@@ -55,20 +62,35 @@ class GateCtestControls(unittest.TestCase):
         return (self.logs / f"{RunId}.{name}").read_text()
 
     def test_regression_fails_and_flake_is_reported(self) -> None:
-        result = self.run_gate("-LE", "stress")
+        result = self.run_gate("-LE", "stress", "-E", "intermittent")
         self.assertEqual(result.returncode, Failed, result.stdout + result.stderr)
-        self.assertIn("FLAKY (failed once, passed on the rerun): flaky", result.stdout)
-        self.assertIn("REGRESSION (failed twice): broken", result.stdout)
+        self.assertIn("FLAKY (failed once, then passed a rerun and 5 solo runs): flaky", result.stdout)
+        self.assertIn("broken", result.stdout.split("REGRESSION")[1])
         self.assertEqual(self.log("flaky.txt").split(), ["flaky"])
         self.assertIn("flaky-first-output", self.log("test.flaky.first.log"))
         self.assertIn("broken-output", self.log("test.broken.first.log"))
         self.assertIn("broken-output", self.log("test.broken.rerun.log"))
-        self.assertNotIn("passing", self.log("ctest-rerun.log"))  # only the failures are rerun
+        rerun = self.log("ctest-rerun.log")
+        self.assertNotIn("passing", rerun)  # only the failures are rerun
+        # ...by name: --rerun-failed replays a filtered run's indices and would rerun "intermittent" here.
+        self.assertNotIn("intermittent", rerun)
+        self.assertIn("broken", rerun)
 
     def test_flake_alone_passes(self) -> None:
-        result = self.run_gate("-LE", "stress", "-E", "broken")
+        result = self.run_gate("-LE", "stress", "-E", "broken|intermittent")
         self.assertEqual(result.returncode, Passed, result.stdout + result.stderr)
-        self.assertIn("FLAKY (failed once, passed on the rerun): flaky", result.stdout)
+        self.assertIn("FLAKY (failed once, then passed a rerun and 5 solo runs): flaky", result.stdout)
+        # One full run, one rerun, five solo confirmation runs.
+        self.assertEqual(len(self.flaky_runs.read_text().split()), 7)
+        self.assertIn("flaky", self.log("test.flaky.confirm.log"))
+
+    def test_failure_in_a_solo_confirmation_run_is_a_regression(self) -> None:
+        result = self.run_gate("-R", "intermittent")
+        self.assertEqual(result.returncode, Failed, result.stdout + result.stderr)
+        self.assertIn("intermittent passed its rerun but failed a solo confirmation run", result.stdout)
+        self.assertIn("intermittent", result.stdout.split("REGRESSION")[1])
+        self.assertEqual(self.log("flaky.txt").strip(), "")
+        self.assertEqual(self.intermittent_runs.read_text().strip(), "4")  # until-fail stopped at the failure
 
     def test_clean_run_passes_without_a_rerun(self) -> None:
         result = self.run_gate("-R", "passing")

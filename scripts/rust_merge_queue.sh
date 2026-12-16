@@ -22,7 +22,8 @@
 # Environment: PORTDB_AGENT (required: the task's owner), PORTDB_PATH (scratch
 # DB for controls), PORTDB_TOOL, GATE_INTEG_WORKTREE, GATE_QUEUE_WORKTREE,
 # GATE_LOG_DIR, GATE_MERGE_LOCK, GATE_HALT_FILE, GATE_PENDING_FILE,
-# GATE_RUST_GATE_CMD (the gate; controls use a stub), GATE_MC_BIN, GATE_NO_NIX.
+# GATE_RUST_GATE_CMD (the gate; controls use a stub), GATE_MC_BIN, GATE_NO_NIX,
+# GATE_QUEUE_STATE_DIR (the queue's own step cache, default build/rust-gate-queue-state).
 #
 # Exit codes: 0 merged, 1 refused or gate failed (nothing merged), 2 usage,
 #             3 merged but integration and the unsafe registry disagree (merging halted).
@@ -144,6 +145,8 @@ esac
 
 # --- 6-8. gate-check, fast-forward, mark-merged ---
 gate_check_merge_and_mark "${CANDIDATE_SHA}" "${BASE_SHA}" "task #${TASK_ID} ${BRANCH}" "${TASK_ID}"
+
+gate_report_flaky_tests "${CANDIDATE_SHA}" "${TASK_ID}"
 
 # --- 9. Tell the author; never move their branch or worktree ---
 # Agents share worktrees, so a silent move would surprise whoever is in one.
