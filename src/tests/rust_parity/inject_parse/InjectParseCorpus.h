@@ -1,12 +1,12 @@
 #pragma once
 // Corpus and record encoding for inject_parse.h, shared by the golden capture
-// (src/tests/goldens/capture/inject_parse.cpp) and, later, the parity test, so a parity case and a
+// (src/tests/goldens/capture/inject_parse.cpp) and the parity test (main.cpp here), so a parity case and a
 // golden record are the same bytes.
 //
 // A case is one call on one NUL-terminated string. Its record is: function tag (u8), the string
-// (u32 length, then its bytes), the outputs' starting values, the return value, then the outputs after
-// the call. Outputs start at a sentinel, so a call that writes an output and then fails (InjectParseRel
-// writes dx before it checks the rest) is visible in the record.
+// (u32 length, then its bytes), then the return value and the outputs after the call (Encode below).
+// Outputs start at a sentinel, so a call that writes an output and then fails (InjectParseRel writes
+// dx before it checks the rest) is visible in the record.
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,6 +27,12 @@ constexpr int32_t IntSentinel = 0x5a5a5a5a;
 constexpr uint8_t ButtonSentinel = 0xee;
 // Random draws pick a valid-looking part with this probability (in percent) before mutating it.
 constexpr unsigned ValidShapePercent = 60;
+// The length bound the Rust port puts on these C strings: 255 bytes, a whole debug command line
+// (BrookRustInjectParseMaximumTextBytes; the parity test checks that the two agree). Long-text cases
+// sit around it.
+constexpr size_t TextBoundBytes = 255;
+// Long-text lengths, as offsets from TextBoundBytes: just inside, at, just past, and about twice it.
+constexpr long LongTextOffsets[] = {-1, 0, 1, 2, long(TextBoundBytes)};
 
 enum class Function : uint8_t { ParseInt = 0, ParseRel = 1, ParseButton = 2 };
 
@@ -36,31 +42,64 @@ struct Case {
     bool downStart = false;  // starting value of the `down` output of ParseButton
 };
 
-inline golden::Record Run(const Case& c) {
+// What a call leaves in its out-parameters. Every case starts them at the sentinels (and `down`
+// at the case's downStart), so a call that writes an output and then fails shows in the record.
+struct Outputs {
+    int32_t first = IntSentinel;   // ParseInt's value, ParseRel's dx
+    int32_t second = IntSentinel;  // ParseRel's dy
+    uint8_t button = ButtonSentinel;
+    bool down = false;
+};
+
+inline Outputs StartingOutputs(const Case& c) {
+    Outputs outputs;
+    outputs.down = c.downStart;
+    return outputs;
+}
+
+// One call: its return value (ParseInt's bytes consumed; 0 or 1 for the bool functions) and the
+// out-parameters after it.
+struct Outcome {
+    uint32_t result = 0;
+    Outputs outputs;
+};
+
+// Calls the C++ original on `text`, which holds c.text NUL-terminated (the parity test passes a
+// guarded copy; the capture passes c.text.c_str()).
+inline Outcome CallOriginal(const Case& c, const char* text) {
+    Outcome outcome;
+    outcome.outputs = StartingOutputs(c);
+    Outputs& out = outcome.outputs;
+    switch (c.function) {
+    case Function::ParseInt: outcome.result = uint32_t(InjectParseInt(text, &out.first)); break;
+    case Function::ParseRel: outcome.result = InjectParseRel(text, &out.first, &out.second); break;
+    case Function::ParseButton: outcome.result = InjectParseButton(text, &out.button, &out.down); break;
+    }
+    return outcome;
+}
+
+// The case's inputs: function tag (u8), then the string (u32 length, then its bytes).
+inline golden::Record InputsRecord(const Case& c) {
     golden::Record record;
     record.U8(uint8_t(c.function)).U32(uint32_t(c.text.size()));
     for (char ch : c.text) record.U8(uint8_t(ch));
-    const char* s = c.text.c_str();
+    return record;
+}
+
+// The whole record: the inputs, then per function the fields below.
+inline golden::Record Encode(const Case& c, const Outcome& outcome) {
+    golden::Record record = InputsRecord(c);
+    const Outputs& out = outcome.outputs;
     switch (c.function) {
-    case Function::ParseInt: {
-        int32_t value = IntSentinel;
-        const int consumed = InjectParseInt(s, &value);
-        return record.U32(uint32_t(consumed)).U32(uint32_t(value));
-    }
-    case Function::ParseRel: {
-        int32_t dx = IntSentinel, dy = IntSentinel;
-        const bool ok = InjectParseRel(s, &dx, &dy);
-        return record.Bool(ok).U32(uint32_t(dx)).U32(uint32_t(dy));
-    }
-    case Function::ParseButton: {
-        uint8_t button = ButtonSentinel;
-        bool down = c.downStart;
-        const bool ok = InjectParseButton(s, &button, &down);
-        return record.Bool(c.downStart).Bool(ok).U8(button).Bool(down);
-    }
+    case Function::ParseInt: return record.U32(outcome.result).U32(uint32_t(out.first));
+    case Function::ParseRel: return record.Bool(outcome.result != 0).U32(uint32_t(out.first)).U32(uint32_t(out.second));
+    case Function::ParseButton: return record.Bool(c.downStart).Bool(outcome.result != 0).U8(out.button).Bool(out.down);
     }
     return record;
 }
+
+// The capture: the C++ original on c.text.
+inline golden::Record Run(const Case& c) { return Encode(c, CallOriginal(c, c.text.c_str())); }
 
 // Pieces of numbers; every combination of sign, digits and trailer is a case.
 inline const std::vector<std::string>& Signs() {
@@ -137,6 +176,33 @@ inline std::string RandomShaped(golden::SplitMix64& random, Function function) {
     return text;
 }
 
+// Commands padded to the long-text lengths with leading zeros, or with trailing bytes that
+// InjectParseInt ignores, so the C++ accepts all but the button ones at any length.
+template <class Visit>
+void ForEachLongTextCase(Visit visit) {
+    struct Shape {
+        Function function;
+        char filler;
+        bool fillerLeads;
+        std::string command;
+    };
+    const Shape shapes[] = {
+        {Function::ParseInt, '0', true, "5"},
+        {Function::ParseInt, 'x', false, "-5"},
+        {Function::ParseRel, '0', true, "1 -2"},
+        {Function::ParseButton, ' ', false, "1 down"},
+    };
+    Case c;
+    for (const Shape& shape : shapes) {
+        c.function = shape.function;
+        for (long offset : LongTextOffsets) {
+            const std::string filler(size_t(long(TextBoundBytes) + offset) - shape.command.size(), shape.filler);
+            c.text = shape.fillerLeads ? filler + shape.command : shape.command + filler;
+            for (bool downStart : {false, true}) { c.downStart = downStart; visit(c); }
+        }
+    }
+}
+
 template <class Visit>
 void ForEachCase(Visit visit) {
     Case c;
@@ -171,6 +237,7 @@ void ForEachCase(Visit visit) {
             visit(c);
         }
     }
+    ForEachLongTextCase(visit);
 }
 
 }  // namespace brook::inject_corpus
