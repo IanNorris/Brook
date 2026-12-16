@@ -225,11 +225,6 @@ pub fn decode_last_log(file: &[u8]) -> Result<LastLogRecord, LastLogDecodeError>
 }
 
 /// The stored boot id up to its first zero byte, with bytes outside printable ASCII as 0.
-// Always inlined: kernel-dev builds with many codegen units, and when decode_last_log is
-// inlined into the export's unit, a call to this private helper crosses units and LLVM promotes
-// it to a global `.llvm.` symbol, which the objects audit rejects (only brook_rust_* may be
-// global). A plain #[inline] hint did not prevent it at opt-level 1.
-#[inline(always)]
 fn printable_boot_id(header: &[u8; LastLogHeaderBytes]) -> [u8; LastLogBootIdBytes] {
     let mut boot_id = [0_u8; LastLogBootIdBytes];
     let stored = header
