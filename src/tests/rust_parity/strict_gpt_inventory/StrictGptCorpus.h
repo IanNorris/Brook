@@ -140,31 +140,41 @@ private:
 };
 constexpr uint8_t GuardByte = 0xa5;
 
+// The record's input part: function tag, then every input of the call.
+inline golden::Record InputsRecord(const Case& c) {
+    golden::Record record;
+    record.U8(uint8_t(c.function));
+    switch (c.function) {
+    case Function::Crc32: PutBytes(record, c.a, false).Bool(c.flag); break;
+    case Function::ProtectiveMbr: PutBytes(record, c.a, c.nullA).U64(c.sectors); break;
+    case Function::CheckHeader: PutBytes(record, c.a, c.nullA).U32(c.sectorSize).U64(c.sectors).Bool(c.flag); break;
+    case Function::CheckCopies:
+        PutHeaderStruct(record, c.headerA);
+        PutHeaderStruct(record, c.headerB);
+        PutBytes(record, c.a, c.nullA);
+        PutBytes(record, c.b, c.nullB).U32(c.bytes);
+        break;
+    }
+    return record;
+}
+
 template <class Implementation>
 golden::Record RunWith(const Case& original, bool guard) {
     const Case c = Normalized(original);
-    golden::Record record;
-    record.U8(uint8_t(c.function));
+    golden::Record record = InputsRecord(c);
     const LentBytes a(c.a, c.nullA, GuardByte, guard), b(c.b, c.nullB, GuardByte, guard);
     switch (c.function) {
     case Function::Crc32:
-        PutBytes(record, c.a, false).Bool(c.flag);
         return record.U32(Implementation::Crc32(a.Pointer(), uint32_t(c.a.size()), c.flag));
     case Function::ProtectiveMbr:
-        PutBytes(record, c.a, c.nullA).U64(c.sectors);
         return record.U8(uint8_t(Implementation::ProtectiveMbr(a.Pointer(), c.sectors)));
     case Function::CheckHeader: {
-        PutBytes(record, c.a, c.nullA).U32(c.sectorSize).U64(c.sectors).Bool(c.flag);
         StrictGptHeader out = SentinelHeader();
         const StrictGptResult result = Implementation::CheckHeader(a.Pointer(), c.sectorSize, c.sectors, c.flag, out);
         record.U8(uint8_t(result));
         return PutHeaderStruct(record, out);
     }
     case Function::CheckCopies:
-        PutHeaderStruct(record, c.headerA);
-        PutHeaderStruct(record, c.headerB);
-        PutBytes(record, c.a, c.nullA);
-        PutBytes(record, c.b, c.nullB).U32(c.bytes);
         return record.U8(uint8_t(Implementation::CheckCopies(c.headerA, a.Pointer(), c.headerB, b.Pointer(), c.bytes)));
     }
     return record;

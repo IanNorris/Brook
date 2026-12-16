@@ -9,3 +9,5 @@ pub mod Ext2ExtendedTimeExports;
 pub mod Ext2OptionsExports;
 #[allow(non_snake_case)]
 pub mod RuntimeExports;
+#[allow(non_snake_case)]
+pub mod StrictGptInventoryExports;

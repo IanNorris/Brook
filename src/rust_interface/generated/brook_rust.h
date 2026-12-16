@@ -55,6 +55,45 @@
 #define BrookRustMissLimit 8
 
 /*
+ Classification of the protective MBR; the numbers match the C++ `StrictMbrResult`.
+ */
+enum BrookRustStrictMbrResult
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BrookRustStrictMbrResult_Protective = 0,
+  BrookRustStrictMbrResult_Hybrid = 1,
+  BrookRustStrictMbrResult_Missing = 2,
+  BrookRustStrictMbrResult_Invalid = 3,
+};
+#ifndef __cplusplus
+typedef int32_t BrookRustStrictMbrResult;
+#endif // __cplusplus
+
+/*
+ Outcome of the GPT checks; the numbers match the C++ `StrictGptResult` enumerators.
+ */
+enum BrookRustStrictGptResult
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BrookRustStrictGptResult_Ok = 0,
+  BrookRustStrictGptResult_UnsupportedGeometry = 1,
+  BrookRustStrictGptResult_InvalidHeader = 2,
+  BrookRustStrictGptResult_HeaderChecksum = 3,
+  BrookRustStrictGptResult_InvalidLayout = 4,
+  BrookRustStrictGptResult_EntryChecksum = 5,
+  BrookRustStrictGptResult_CopiesDiffer = 6,
+  BrookRustStrictGptResult_InvalidPartition = 7,
+  BrookRustStrictGptResult_OverlappingPartitions = 8,
+};
+#ifndef __cplusplus
+typedef int32_t BrookRustStrictGptResult;
+#endif // __cplusplus
+
+/*
  The plan. Layout matches the C++ `AhciReadPlan` (36 bytes), so the facade can pass it by value.
  */
 typedef struct {
@@ -148,6 +187,40 @@ typedef struct {
   const uint8_t *pointer;
   size_t length;
 } BrookRustForeignBytes;
+
+/*
+ A checksum and whether it was computed (false: the buffer was refused, `value` is 0).
+ */
+typedef struct {
+  uint32_t value;
+  bool succeeded;
+} BrookRustStrictGptCrc32Outcome;
+
+/*
+ A validated GPT header (the fields later checks need). Layout matches the C++ struct.
+ */
+typedef struct {
+  BrookRustLogicalBlockAddress current;
+  BrookRustLogicalBlockAddress alternate;
+  BrookRustLogicalBlockAddress first_usable;
+  BrookRustLogicalBlockAddress last_usable;
+  BrookRustLogicalBlockAddress entries_lba;
+  uint32_t count;
+  uint32_t entry_size;
+  uint32_t entries_crc;
+  uint8_t disk_guid[16];
+} BrookRustStrictGptHeader;
+
+/*
+ The header check result and the decoded header. `header_decoded` is true when the C++ wrote
+ its output header (after the checksum passed), also for an `InvalidLayout` result; the header
+ is all zero otherwise.
+ */
+typedef struct {
+  BrookRustStrictGptHeader header;
+  bool header_decoded;
+  BrookRustStrictGptResult result;
+} BrookRustStrictGptHeaderOutcome;
 
 /*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
@@ -245,6 +318,56 @@ uint32_t brook_rust_file_systems_ext2_options_parse_bounded(BrookRustForeignByte
 uint32_t brook_rust_runtime_abi_version(void);
 
 int32_t brook_rust_runtime_selftest(void);
+
+/*
+ CRC-32 of the lent bytes; with `header_mode` non-zero the checksum field (bytes 16 to 19) counts
+ as zero.
+
+ # Safety
+ `data` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `data.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustStrictGptCrc32Outcome brook_rust_storage_strict_gpt_crc32(BrookRustForeignBytes data,
+                                                                   uint8_t header_mode);
+
+/*
+ Classifies the protective MBR sector `mbr` of a disk of `sectors`.
+
+ # Safety
+ `mbr` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `mbr.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustStrictMbrResult brook_rust_storage_strict_gpt_protective_mbr(BrookRustForeignBytes mbr,
+                                                                      BrookRustSectorCount sectors);
+
+/*
+ Checks one GPT header sector (`header` holds `sector_size` bytes) of a disk of `sectors`.
+
+ # Safety
+ `header` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `header.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+BrookRustStrictGptHeaderOutcome brook_rust_storage_strict_gpt_check_header(BrookRustForeignBytes header,
+                                                                           uint32_t sector_size,
+                                                                           BrookRustSectorCount sectors,
+                                                                           uint8_t backup);
+
+/*
+ Compares the primary and backup copies of the entry array and validates the partitions. Both
+ headers passed `check_header`; each array is lent with exactly `count * entry_size` bytes.
+
+ # Safety
+ `first_entries` and `second_entries` each satisfy the `ForeignBytes` contract for this call: if
+ the pointer is non-null, it points into one live allocation readable for its `length`
+ initialized bytes, and nothing writes those bytes until this function returns.
+ */
+BrookRustStrictGptResult brook_rust_storage_strict_gpt_check_copies(BrookRustStrictGptHeader first,
+                                                                    BrookRustForeignBytes first_entries,
+                                                                    BrookRustStrictGptHeader second,
+                                                                    BrookRustForeignBytes second_entries);
 
 #ifdef __cplusplus
 }  // extern "C"

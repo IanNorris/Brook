@@ -2244,6 +2244,15 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ext2_options PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_options"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # Strict GPT validation, the first twin (task #54): the C++ copy stays (the bootloader includes it)
+    # so this parity test is permanent and keeps its compare mode.
+    add_parity_test(NAME parity_strict_gpt_inventory
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/strict_gpt_inventory/main.cpp"
+        GOLDEN strict_gpt_inventory)
+    target_compile_options(parity_strict_gpt_inventory PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/strict_gpt_inventory"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Add the Rust policy to the host suite when the Rust host library is available.
