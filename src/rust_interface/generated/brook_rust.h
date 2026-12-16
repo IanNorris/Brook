@@ -8,6 +8,11 @@
 #include <stdbool.h>
 
 /*
+ Size of one entry in the output array, the C++ `sizeof(HwMcfgEntry)`.
+ */
+#define BrookRustMcfgOutputEntryBytes 16
+
+/*
  Size of every slot file, header included.
  */
 #define BrookRustLastLogFileBytes 65536
@@ -304,6 +309,39 @@ typedef struct {
 } BrookRustExt2EncodedTimestamp;
 
 /*
+ A text writer's state coming out; unchanged from the input when `succeeded` is false.
+ */
+typedef struct {
+  uint32_t length;
+  bool overflow;
+  bool succeeded;
+} BrookRustHwTextOutcome;
+
+/*
+ Writable bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytesMut;
+
+/*
+ A text writer's state going in. `overflow` is a byte, never a bool, because C++ writes it.
+ */
+typedef struct {
+  uint32_t length;
+  uint8_t overflow;
+} BrookRustHwTextStateIn;
+
+/*
+ The MCFG allocation entries written, and whether the call wrote anything at all.
+ */
+typedef struct {
+  uint32_t count;
+  bool succeeded;
+} BrookRustHwMcfgOutcome;
+
+/*
  A number read from the start of the text. When `succeeded` is false the other fields are zero.
  */
 typedef struct {
@@ -346,14 +384,6 @@ typedef struct {
 typedef struct {
   bool succeeded;
 } BrookRustLastLogEncodeOutcome;
-
-/*
- Writable bytes lent by C++ for the duration of one call.
- */
-typedef struct {
-  uint8_t *pointer;
-  size_t length;
-} BrookRustForeignBytesMut;
 
 /*
  A decoded slot; the fields are meaningful only when `succeeded`.
@@ -555,6 +585,139 @@ uint32_t brook_rust_file_systems_ext2_options_parse_bounded(BrookRustForeignByte
                                                             uint32_t low,
                                                             uint32_t high,
                                                             uint32_t fallback);
+
+/*
+ Starts a text writer over `output`: empty text, NUL terminated when the buffer is not empty (the C++ constructor). The buffer's length is its capacity.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_text_begin(BrookRustForeignBytesMut output);
+
+/*
+ Appends one character (`HwText::ch`; `end` is the character newline).
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_text_char(BrookRustForeignBytesMut output,
+                                                                     BrookRustHwTextStateIn state,
+                                                                     uint8_t character);
+
+/*
+ Appends `text` (`HwText::str`, or `HwText::raw` when `printable_only` is non-zero: bytes that are not printable ASCII become a dot).
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns. `text` satisfies the `ForeignBytes` contract: if non-null, it is
+ readable for its length of initialized bytes in one allocation, not written until this function
+ returns, and it does not overlap `output` (checked here as well).
+ */
+BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_text_string(BrookRustForeignBytesMut output,
+                                                                       BrookRustHwTextStateIn state,
+                                                                       BrookRustForeignBytes text,
+                                                                       uint8_t printable_only);
+
+/*
+ Appends `value` in hexadecimal, zero padded to `digits` (`HwText::hex`), after `0x` when `prefix` is non-zero (`HwText::hx`).
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_text_hex(BrookRustForeignBytesMut output,
+                                                                    BrookRustHwTextStateIn state,
+                                                                    uint64_t value,
+                                                                    uint32_t digits,
+                                                                    uint8_t prefix);
+
+/*
+ Appends `value` in decimal (`HwText::dec`), or as a byte size with its unit when `as_size` is non-zero (`HwText::size`).
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns.
+ */
+BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_text_decimal(BrookRustForeignBytesMut output,
+                                                                        BrookRustHwTextStateIn state,
+                                                                        uint64_t value,
+                                                                        uint8_t as_size);
+
+/*
+ Appends the DMAR summary of `table` (`HwFormatDmar`); a null table is the C++ `dmar absent` line.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns. `table` satisfies the `ForeignBytes` contract: if non-null, it is
+ readable for its length of initialized bytes in one allocation, not written until this function
+ returns, and it does not overlap `output` (checked here as well).
+ */
+BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_format_dmar(BrookRustForeignBytesMut output,
+                                                                       BrookRustHwTextStateIn state,
+                                                                       BrookRustForeignBytes table);
+
+/*
+ Parses the allocation entries of an MCFG `table` into `output`, an array of C++ `HwMcfgEntry` (16 bytes each: base at 0, segment at 8, start bus at 10, end bus at 11); returns how many were written. A length that is not whole entries is refused and nothing is written.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns. `table` satisfies the `ForeignBytes` contract: if non-null, it is
+ readable for its length of initialized bytes in one allocation, not written until this function
+ returns, and it does not overlap `output` (checked here as well).
+ */
+BrookRustHwMcfgOutcome brook_rust_diagnostics_hw_inventory_parse_mcfg(BrookRustForeignBytesMut output,
+                                                                      BrookRustForeignBytes table);
+
+/*
+ Little-endian value of all of `bytes` (`HwLe`; the C++ took a count of at most 8).
+
+ # Safety
+ `bytes` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for `bytes.length` initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+uint64_t brook_rust_diagnostics_hw_inventory_le(BrookRustForeignBytes bytes);
+
+/*
+ The name of a PCI class and subclass (`HwPciClassName`).
+ */
+const char *brook_rust_diagnostics_hw_inventory_pci_class_name(uint8_t class_, uint8_t subclass);
+
+/*
+ The name of a PCI Express capability type (`HwPcieTypeName`).
+ */
+const char *brook_rust_diagnostics_hw_inventory_pcie_type_name(uint32_t type_field);
+
+/*
+ The name of an extended capability id (`HwExtCapName`).
+ */
+const char *brook_rust_diagnostics_hw_inventory_ext_cap_name(uint32_t id);
+
+/*
+ The name of a capability id (`HwCapName`).
+ */
+const char *brook_rust_diagnostics_hw_inventory_cap_name(uint32_t id);
+
+/*
+ The name of a boot memory map region type (`HwMemoryTypeName`).
+ */
+const char *brook_rust_diagnostics_hw_inventory_memory_type_name(uint32_t type_number);
 
 /*
  Reads an optionally signed decimal from the start of `text`.

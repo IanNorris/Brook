@@ -8,8 +8,13 @@
 // and ACPI table bodies other than MCFG/DMAR are never examined.
 namespace brook {
 
+namespace rust_facade { struct HwTextAccess; }
+
 class HwText {
     char* buffer_;uint32_t capacity_;uint32_t length_=0;bool overflow_=false;
+    // The Rust port (rust_facade/HwInventoryFormat.h) lends buffer_ to Rust and stores the new length_
+    // and overflow_ back; this friend is its only access to the private state.
+    friend struct rust_facade::HwTextAccess;
 public:
     HwText(char* buffer,uint32_t capacity):buffer_(buffer),capacity_(capacity){if(capacity_)buffer_[0]=0;}
     // For a global whose buffer is already zero (static storage): constant-initialized, so

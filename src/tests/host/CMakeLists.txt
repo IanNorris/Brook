@@ -2088,6 +2088,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # The TPM command writers' refusals and uninitialized output (task #109), called directly.
     add_host_test_rust(test_tpm_wire_boundary)
     target_compile_options(test_tpm_wire_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The hardware inventory exports' refusals and uninitialized output (task #52), called directly.
+    add_host_test_rust(test_hw_inventory_boundary)
+    target_compile_options(test_hw_inventory_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
 
 # Differential parity tests (src/tests/rust_parity/, docs/brook/RustGoldens.md):
@@ -2302,6 +2305,15 @@ if(TARGET brook_rust_host)
         GOLDEN ata_flush_ext)
     target_compile_options(parity_ata_flush_ext PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ata_flush_ext"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # Hardware inventory text writer, name lookups and MCFG/DMAR readers (task #52): C++ against Rust
+    # through the facade, then the golden (HwFormatPciFunction waits for the callback ABI, task #121).
+    add_parity_test(NAME parity_hw_inventory_tables
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_tables/main.cpp"
+        GOLDEN hw_inventory_tables)
+    target_compile_options(parity_hw_inventory_tables PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_tables"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
     # The last-log record format (task #53, the out-buffer example #104): C++ against Rust through

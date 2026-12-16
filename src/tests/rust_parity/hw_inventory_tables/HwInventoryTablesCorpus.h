@@ -55,14 +55,16 @@ inline golden::Record& PutBytes(golden::Record& record, const Bytes& data) {
     return record;
 }
 
-inline golden::Record& PutText(golden::Record& record, const HwText& text, const std::vector<char>& buffer) {
+// `capacity` is the text buffer's declared size; the vector may hold one guard byte after it, which is not
+// part of the record.
+inline golden::Record& PutText(golden::Record& record, const HwText& text, const std::vector<char>& buffer, uint32_t capacity) {
     record.Bool(text.overflow()).U32(text.length());
     // The text and its terminator, then whether every later byte is still the sentinel (so a write past
     // the terminator, or past the capacity, is visible without storing the whole 4 KiB buffer).
-    const size_t used = buffer.empty() ? 0 : size_t(text.length()) + 1 < buffer.size() ? size_t(text.length()) + 1 : buffer.size();
+    const size_t used = capacity == 0 ? 0 : size_t(text.length()) + 1 < capacity ? size_t(text.length()) + 1 : capacity;
     record.U32(uint32_t(used));
     bool tailUntouched = true;
-    for (size_t i = 0; i < buffer.size(); i++) {
+    for (size_t i = 0; i < capacity; i++) {
         if (i < used) record.U8(uint8_t(buffer[i]));
         else if (buffer[i] != SentinelChar) tailUntouched = false;
     }
@@ -76,62 +78,124 @@ inline golden::Record& PutString(golden::Record& record, const char* s) {
     return record;
 }
 
-inline golden::Record Run(const Case& c) {
+// The C++ original, called the way the Implementation interface of RunWith wants. Each text operation
+// returns true: the C++ writer cannot refuse (the facade's bool is false only for a refused call).
+struct CppImplementation {
+    static HwText Make(char* buffer, uint32_t capacity) { return HwText(buffer, capacity); }
+    static bool Ch(HwText& t, char c) { t.ch(c); return true; }
+    static bool Str(HwText& t, const char* s) { t.str(s); return true; }
+    static bool Raw(HwText& t, const char* s, uint32_t n) { t.raw(s, n); return true; }
+    static bool Hex(HwText& t, uint64_t v, unsigned digits) { t.hex(v, digits); return true; }
+    static bool Hx(HwText& t, uint64_t v, unsigned digits) { t.hx(v, digits); return true; }
+    static bool Dec(HwText& t, uint64_t v) { t.dec(v); return true; }
+    static bool Size(HwText& t, uint64_t v) { t.size(v); return true; }
+    static bool End(HwText& t) { t.end(); return true; }
+    static uint32_t ParseMcfg(const uint8_t* table, uint32_t bytes, HwMcfgEntry* out, uint32_t capacity) {
+        return HwParseMcfg(table, bytes, out, capacity);
+    }
+    static bool FormatDmar(HwText& t, const uint8_t* table, uint32_t bytes) { HwFormatDmar(t, table, bytes); return true; }
+    static const char* MemoryTypeName(uint32_t type) { return HwMemoryTypeName(type); }
+    static const char* PciClassName(uint8_t cls, uint8_t sub) { return HwPciClassName(cls, sub); }
+    static const char* PcieTypeName(uint32_t type) { return HwPcieTypeName(type); }
+    static const char* ExtCapName(uint32_t id) { return HwExtCapName(id); }
+    static const char* CapName(uint32_t id) { return HwCapName(id); }
+    static uint64_t Le(const uint8_t* p, uint32_t n) { return HwLe(p, n); }
+};
+
+// A byte buffer lent to one call: its own heap copy with an optional guard byte after it. Without the
+// guard it is the case's own vector, as the golden capture ran it.
+constexpr uint8_t TableGuardByte = 0xa5;
+constexpr char TextGuardChar = 0x3c;
+constexpr uint8_t FailedMarker = 0xee;
+
+class LentTable {
+public:
+    LentTable(const Bytes& source, bool null, bool guard) : storage_(source), null_(null), guard_(guard) {
+        if (guard) storage_.push_back(TableGuardByte);
+    }
+    const uint8_t* Pointer() const {
+        static const uint8_t EmptyButPresent = 0;
+        if (null_) return nullptr;
+        return guard_ && storage_.empty() ? &EmptyButPresent : storage_.data();
+    }
+private:
+    Bytes storage_;
+    bool null_, guard_;
+};
+
+// One call through `Implementation`, recorded. With `guard`, every buffer has one extra byte after its
+// declared size that no formatter may touch, and a refused call (false) or an overrun adds a marker byte
+// the golden never has; without, the call is exactly what the golden capture ran.
+template <class Implementation>
+golden::Record RunWith(const Case& c, bool guard) {
     golden::Record record;
     record.U8(uint8_t(c.function));
+    bool wrote = true;
     switch (c.function) {
     case Function::Text: {
-        std::vector<char> buffer(c.capacity, SentinelChar);
-        HwText text(buffer.data(), c.capacity);
+        std::vector<char> buffer(c.capacity + (guard ? 1 : 0), SentinelChar);
+        if (guard) buffer[c.capacity] = TextGuardChar;
+        HwText text = Implementation::Make(buffer.data(), c.capacity);
         record.U32(c.capacity).U32(uint32_t(c.steps.size()));
         for (const Step& s : c.steps) {
             record.U8(uint8_t(s.op)).U64(s.value).U32(s.digits).U32(uint32_t(s.text.size()));
             for (char ch : s.text) record.U8(uint8_t(ch));
+            const unsigned digits = s.digits == UINT32_MAX ? 0 : s.digits;
             switch (s.op) {
-            case Op::Ch: text.ch(char(s.value)); break;
-            case Op::Str: text.str(s.text.c_str()); break;
-            case Op::Raw: text.raw(s.text.data(), uint32_t(s.text.size())); break;
-            case Op::Hex: s.digits == UINT32_MAX ? text.hex(s.value) : text.hex(s.value, s.digits); break;
-            case Op::Hx: s.digits == UINT32_MAX ? text.hx(s.value) : text.hx(s.value, s.digits); break;
-            case Op::Dec: text.dec(s.value); break;
-            case Op::Size: text.size(s.value); break;
-            case Op::End: text.end(); break;
+            case Op::Ch: wrote &= Implementation::Ch(text, char(s.value)); break;
+            case Op::Str: wrote &= Implementation::Str(text, s.text.c_str()); break;
+            case Op::Raw: wrote &= Implementation::Raw(text, s.text.data(), uint32_t(s.text.size())); break;
+            case Op::Hex: wrote &= Implementation::Hex(text, s.value, digits); break;
+            case Op::Hx: wrote &= Implementation::Hx(text, s.value, digits); break;
+            case Op::Dec: wrote &= Implementation::Dec(text, s.value); break;
+            case Op::Size: wrote &= Implementation::Size(text, s.value); break;
+            case Op::End: wrote &= Implementation::End(text); break;
             }
         }
-        return PutText(record, text, buffer);
+        PutText(record, text, buffer, c.capacity);
+        if (!wrote || (guard && buffer[c.capacity] != TextGuardChar)) record.U8(FailedMarker);
+        return record;
     }
     case Function::ParseMcfg: {
-        Bytes data = c.data;
-        std::vector<HwMcfgEntry> out(c.outCapacity, HwMcfgEntry{SentinelU64, 0x5c5c, SentinelByte, SentinelByte});
+        const LentTable table(c.data, c.nullData, guard);
+        std::vector<HwMcfgEntry> out(c.outCapacity + (guard ? 1 : 0), HwMcfgEntry{SentinelU64, 0x5c5c, SentinelByte, SentinelByte});
         PutBytes(record, c.data).Bool(c.nullData).U32(c.bytes).U32(c.outCapacity);
-        const uint32_t count = HwParseMcfg(c.nullData ? nullptr : data.data(), c.bytes, out.data(), c.outCapacity);
+        const uint32_t count = Implementation::ParseMcfg(table.Pointer(), c.bytes, out.data(), c.outCapacity);
         record.U32(count);
-        for (const HwMcfgEntry& e : out) record.U64(e.base).U32(e.segment).U8(e.startBus).U8(e.endBus);
+        for (uint32_t i = 0; i < c.outCapacity; i++) record.U64(out[i].base).U32(out[i].segment).U8(out[i].startBus).U8(out[i].endBus);
+        if (guard && (out[c.outCapacity].base != SentinelU64 || out[c.outCapacity].segment != 0x5c5c ||
+                      out[c.outCapacity].startBus != SentinelByte || out[c.outCapacity].endBus != SentinelByte))
+            record.U8(FailedMarker);
         return record;
     }
     case Function::FormatDmar: {
-        Bytes data = c.data;
-        std::vector<char> buffer(c.capacity, SentinelChar);
-        HwText text(buffer.data(), c.capacity);
+        const LentTable table(c.data, c.nullData, guard);
+        std::vector<char> buffer(c.capacity + (guard ? 1 : 0), SentinelChar);
+        if (guard) buffer[c.capacity] = TextGuardChar;
+        HwText text = Implementation::Make(buffer.data(), c.capacity);
         PutBytes(record, c.data).Bool(c.nullData).U32(c.bytes).U32(c.capacity);
-        HwFormatDmar(text, c.nullData ? nullptr : data.data(), c.bytes);
-        return PutText(record, text, buffer);
+        wrote = Implementation::FormatDmar(text, table.Pointer(), c.bytes);
+        PutText(record, text, buffer, c.capacity);
+        if (!wrote || (guard && buffer[c.capacity] != TextGuardChar)) record.U8(FailedMarker);
+        return record;
     }
-    case Function::MemoryTypeName: record.U32(c.number); return PutString(record, HwMemoryTypeName(c.number));
+    case Function::MemoryTypeName: record.U32(c.number); return PutString(record, Implementation::MemoryTypeName(c.number));
     case Function::PciClassName:
         record.U8(uint8_t(c.number)).U8(uint8_t(c.second));
-        return PutString(record, HwPciClassName(uint8_t(c.number), uint8_t(c.second)));
-    case Function::PcieTypeName: record.U32(c.number); return PutString(record, HwPcieTypeName(c.number));
-    case Function::ExtCapName: record.U32(c.number); return PutString(record, HwExtCapName(c.number));
-    case Function::CapName: record.U32(c.number); return PutString(record, HwCapName(c.number));
+        return PutString(record, Implementation::PciClassName(uint8_t(c.number), uint8_t(c.second)));
+    case Function::PcieTypeName: record.U32(c.number); return PutString(record, Implementation::PcieTypeName(c.number));
+    case Function::ExtCapName: record.U32(c.number); return PutString(record, Implementation::ExtCapName(c.number));
+    case Function::CapName: record.U32(c.number); return PutString(record, Implementation::CapName(c.number));
     case Function::Le: {
-        Bytes data = c.data;
+        const LentTable data(c.data, false, guard);
         PutBytes(record, c.data).U32(c.number);
-        return record.U64(HwLe(data.data(), c.number));
+        return record.U64(Implementation::Le(data.Pointer(), c.number));
     }
     }
     return record;
 }
+
+inline golden::Record Run(const Case& c) { return RunWith<CppImplementation>(c, false); }
 
 // ---- table builders ----
 
