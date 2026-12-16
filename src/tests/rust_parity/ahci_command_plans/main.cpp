@@ -87,7 +87,7 @@ Outcome RunRust(const Case& c) {
     }
     case Function::IrqHealthRecord: {
         const BrookRustAhciHealthOutcome rust = brook_rust_storage_ahci_commands_irq_health_record(
-            {c.misses, c.disabled}, c.interrupted, c.timedOut, c.completed);
+            c.misses, c.disabled, c.interrupted, c.timedOut, c.completed);
         Outcome o;
         o.result = rust.interrupts_usable;
         o.misses = rust.health.consecutive_misses;
@@ -130,7 +130,22 @@ Case DecodeCase(brook::parity::RecordReader& reader) {
 }
 
 void Compare(brook::parity::ParityRun& run) {
-    ForEachCase([&](const Case& c) { CHECK_PARITY(run, EncodeInputs(c), EncodeOutcome(c, RunCpp(c)), EncodeOutcome(c, RunRust(c))); });
+    ForEachCase([&](const Case& c) {
+        CHECK_PARITY(run, EncodeInputs(c), EncodeOutcome(c, RunCpp(c)), EncodeOutcome(c, RunRust(c)));
+        // An inbound flag byte other than 0 or 1 must act like true. The C++ side converts to bool,
+        // so its result for `disabled = true` is the reference for every non-zero byte.
+        if (c.function == Function::IrqHealthRecord && c.disabled) {
+            for (uint8_t flagByte : {uint8_t{2}, uint8_t{0x80}, uint8_t{0xff}}) {
+                const BrookRustAhciHealthOutcome rust = brook_rust_storage_ahci_commands_irq_health_record(
+                    c.misses, flagByte, c.interrupted, c.timedOut, c.completed);
+                Outcome o;
+                o.result = rust.interrupts_usable;
+                o.misses = rust.health.consecutive_misses;
+                o.disabled = rust.health.disabled;
+                CHECK_PARITY(run, EncodeInputs(c), EncodeOutcome(c, RunCpp(c)), EncodeOutcome(c, o));
+            }
+        }
+    });
 }
 
 Record Replay(const Bytes& goldenRecord) {

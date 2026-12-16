@@ -190,11 +190,18 @@ pub extern "C" fn brook_rust_storage_ahci_commands_msi_registers(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_storage_ahci_commands_irq_health_record(
-    health: AhciInterruptHealth,
+    consecutive_misses: u32,
+    disabled: u8,
     interrupted: u8,
     timed_out: u8,
     completed: u8,
 ) -> AhciHealthOutcome {
+    // Inbound flags are bytes: any byte other than 0 or 1 in a Rust `bool` would be undefined
+    // behaviour, so every non-zero byte means true (the same as C++ converting to bool).
+    let health = AhciInterruptHealth {
+        consecutive_misses,
+        disabled: disabled != 0,
+    };
     let (health, interrupts_usable) =
         record(health, interrupted != 0, timed_out != 0, completed != 0);
     AhciHealthOutcome {
@@ -305,11 +312,21 @@ mod tests {
             brook_rust_storage_ahci_commands_msi_registers(0x41, 0),
             MsiRefused
         );
-        let health = AhciInterruptHealth {
-            consecutive_misses: 7,
-            disabled: false,
-        };
-        let missed = brook_rust_storage_ahci_commands_irq_health_record(health, 0, 1, 1);
+        let missed = brook_rust_storage_ahci_commands_irq_health_record(7, 0, 0, 1, 1);
         assert!(missed.health.disabled && !missed.interrupts_usable);
+        // Any non-zero byte means "already disabled", not just 1.
+        for disabled in [1, 2, 0xff] {
+            let off = brook_rust_storage_ahci_commands_irq_health_record(3, disabled, 1, 0, 0);
+            assert_eq!(
+                off,
+                AhciHealthOutcome {
+                    health: AhciInterruptHealth {
+                        consecutive_misses: 3,
+                        disabled: true
+                    },
+                    interrupts_usable: false,
+                }
+            );
+        }
     }
 }

@@ -208,7 +208,8 @@ bool brook_rust_storage_ahci_commands_data_write_plan(BrookRustAhciCommandPlan p
 BrookRustMsiLayoutOutcome brook_rust_storage_ahci_commands_msi_registers(uint32_t offset,
                                                                          uint16_t control);
 
-BrookRustAhciHealthOutcome brook_rust_storage_ahci_commands_irq_health_record(BrookRustAhciInterruptHealth health,
+BrookRustAhciHealthOutcome brook_rust_storage_ahci_commands_irq_health_record(uint32_t consecutive_misses,
+                                                                              uint8_t disabled,
                                                                               uint8_t interrupted,
                                                                               uint8_t timed_out,
                                                                               uint8_t completed);
