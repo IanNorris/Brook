@@ -1,4 +1,5 @@
-# T30: the RTX Steam/game NVK ICD with Brook compression.
+# The RTX NVK ICD with Brook compression: opt-in only since T31 (Steam's default
+# is the stock desktop NVK ICD again; see rtx-t30-profile.nix for how to opt in).
 # nix-build nix/rtx-nvk-compress-icd.nix --no-out-link
 #
 # tools/mesa-nvk-pages-pkg with `compression = true` (brook-compression.patch).

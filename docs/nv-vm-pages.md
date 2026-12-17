@@ -183,6 +183,14 @@ trial ICD built with `nix-build tools/mesa-nvk-pages-pkg --arg compression
 true`; the nouveau uAPI version stays 1.4.0, because 1.4.1 also enables the
 transfer queue. `NVK_BROOK_NO_COMPRESSION=1` turns it off per process.
 
+**RTX: opt-in only since T31.** T31 sets name the stock desktop NVK ICD in
+`/etc/steam-vk-icd` again: in BG3 no compression mode beat stock (T33, 17 Dec:
+stock 49.7 updates/s against 44.3-48.7 for kindoff/color/z16off, most of the
+loss from the dedicated-allocation change; mode `all` corrupted colour). The
+compression ICD stays in the profile; opt in per launch with `VK_DRIVER_FILES`
+set to its JSON (`share/brook/nvk-compress-icd/...` in the T30 profile), which
+brook-steam does not override. The T30 arrangement was:
+
 **RTX default (T30).** The RTX Steam ICD is `nix/rtx-nvk-compress-icd.nix`
 (this package with the compression patch); `nix/rtx-t30-profile.nix` carries
 it and the boot set's `/etc/steam-vk-icd` names its JSON, so Steam and its
