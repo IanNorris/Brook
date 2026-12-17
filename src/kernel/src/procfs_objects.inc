@@ -99,9 +99,7 @@ static void ProcObjectDestroy(VfsObject* object)
 }
 static int ProcReportedInode(VfsObject* object,uint64_t* out)
 {
-    // /proc/<pid>/fd entries above ProcInodeIndexes (the first MAX_FDS descriptors)
-    // are not addressable by proc inode and stay unlisted; the fds themselves work.
-    static_assert(MAX_FDS<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
+    static_assert(FD_TABLE_MAX<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
     static_assert(static_cast<uint32_t>(ProcObjectKind::FsLimit)<ProcInodeRoles);
     auto* value=static_cast<ProcObject*>(object->priv);
     return ProcInodeNumber(value->incarnation,static_cast<uint32_t>(value->kind),

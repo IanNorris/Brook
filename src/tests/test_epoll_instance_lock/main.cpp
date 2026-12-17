@@ -71,6 +71,12 @@ static bool g_sockWritable[kSockets];
 static uint64_t g_sockGen[kSockets];
 static unsigned g_eventFdFrees;
 static unsigned g_epollFrees;
+// The shared table has a second chunk, so descriptor numbers up to 2*MAX_FDS exist.
+static FdEntry* g_highChunk;
+static constexpr int kTableSlots = 2 * MAX_FDS;
+static FdEntry& SlotOf(Process* proc, int fd) {
+    return fd < static_cast<int>(MAX_FDS) ? proc->fds[fd] : g_highChunk[fd - MAX_FDS];
+}
 
 extern "C" void* kmalloc(uint64_t size) { return calloc(1, size ? size : 1); }
 extern "C" void kfree(void* p) { free(p); }
@@ -96,6 +102,7 @@ Process* ProcessCurrent() {
 void SchedulerKernelRegionEnter(Process*) {}
 void SchedulerKernelRegionLeave(Process*) {}
 uint32_t SmpCurrentCpuIndex() { return 0; }
+uint32_t ProcessFdCapacity(const Process*) { return kTableSlots; }
 
 void KMutexInit(KMutex* m) { __builtin_memset(m, 0, sizeof(*m)); }
 void KMutexLock(KMutex* m) {
@@ -110,8 +117,8 @@ static void Finalize(FdType type, void* handle) {
 }
 FdEntry* FdGetRef(Process* proc, int fd) {
     LockGuard g(&g_fdLock);
-    if (!proc || fd < 0 || fd >= static_cast<int>(MAX_FDS)) return nullptr;
-    auto& e = proc->fds[fd];
+    if (!proc || fd < 0 || fd >= kTableSlots) return nullptr;
+    auto& e = SlotOf(proc, fd);
     if (e.type == FdType::None || e.closing) return nullptr;
     ++e.pinCount; return &e;
 }
@@ -119,7 +126,7 @@ void FdPut(Process* proc, int fd) {
     FdType type; void* handle;
     {
         LockGuard g(&g_fdLock);
-        auto& e = proc->fds[fd];
+        auto& e = SlotOf(proc, fd);
         if (--e.pinCount || !e.closing) return;
         type = e.type; handle = e.handle; OpenFileRelease(e.file); FdSlotClear(e);
     }
@@ -127,8 +134,8 @@ void FdPut(Process* proc, int fd) {
 }
 int FdAlloc(Process* proc, FdType type, void* handle, uint32_t, uint8_t flags, uint8_t fdFlags) {
     LockGuard g(&g_fdLock);
-    for (int i = 0; i < static_cast<int>(MAX_FDS); ++i) {
-        auto& e = proc->fds[i];
+    for (int i = 0; i < kTableSlots; ++i) {
+        auto& e = SlotOf(proc, i);
         if (e.type != FdType::None) continue;
         FdSlotClear(e); e.type = type; e.handle = handle; e.flags = flags; e.fdFlags = fdFlags;
         e.file = OpenFileCreate(0);   // a new open file description per allocation
@@ -140,7 +147,7 @@ static void TestClose(int fd) {
     FdType type; void* handle;
     {
         LockGuard g(&g_fdLock);
-        auto& e = g_proc->fds[fd];
+        auto& e = SlotOf(g_proc, fd);
         if (e.type == FdType::None || e.closing) return;
         if (e.pinCount) { e.closing = 1; return; } // last FdPut finalizes
         type = e.type; handle = e.handle;
@@ -264,7 +271,7 @@ static int Wait(int ep, EpollEvent* out, int max, int timeoutMs) {
 static int MakeSocket(int index) {
     return FdAlloc(g_proc, FdType::Socket, reinterpret_cast<void*>(static_cast<uintptr_t>(index + 1)), 0, 0, 0);
 }
-static EventFdData* g_efd[MAX_FDS];
+static EventFdData* g_efd[kTableSlots];
 static int EventFd(uint64_t counter) {
     auto* e = static_cast<EventFdData*>(kmalloc(sizeof(EventFdData)));
     static uint64_t identity = 1;
@@ -277,7 +284,7 @@ static void Signal(int fd, uint64_t counter) {
     __atomic_store_n(&g_efd[fd]->counter, counter, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_efd[fd]->inGeneration, 1, __ATOMIC_ACQ_REL);
 }
-static EpollInstance* Instance(int ep) { return static_cast<EpollInstance*>(g_proc->fds[ep].handle); }
+static EpollInstance* Instance(int ep) { return static_cast<EpollInstance*>(SlotOf(g_proc, ep).handle); }
 
 // Run fn on a thread; false if it did not finish within ms.
 template <typename F>
@@ -751,6 +758,57 @@ static void TestSyncFileWake() {
 // description's last fd drops it; a new description reusing the fd number must be
 // accepted by EPOLL_CTL_ADD (27 Nov: Steam's completion port asserted on EEXIST
 // after fd reuse, then its IPC pipe failed and the client shut down).
+// Descriptors above MAX_FDS (esync: wineserver's sockets and pipes sit past
+// thousands of eventfds) register, report readiness, wake a blocked waiter,
+// nest, and survive close and re-add exactly like low ones.
+static void TestHighDescriptors() {
+    int filler[kTableSlots];
+    int used = 0;
+    for (;;) {
+        const int fd = EventFd(0);
+        CHECK(fd >= 0);
+        if (fd < 0) break;
+        if (fd >= static_cast<int>(MAX_FDS)) { filler[used++] = fd; break; }
+        filler[used++] = fd;
+    }
+    const int high = filler[used - 1];
+    CHECK(high >= static_cast<int>(MAX_FDS));
+    const int sock = MakeSocket(3), ep = Create(), outer = Create();
+    CHECK(sock >= static_cast<int>(MAX_FDS) && ep >= static_cast<int>(MAX_FDS));
+    EpollEvent ev[4];
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, high, EPOLLIN, 41) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, sock, EPOLLIN, 42) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, high, EPOLLIN, 41) == -EEXIST);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    Signal(high, 1);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 41 && ev[0].events == EPOLLIN);
+    Signal(high, 0);
+    St(g_sockReadable[3], true);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 42);
+    St(g_sockReadable[3], false);
+    // A blocked waiter wakes for a high eventfd.
+    Thread waiter([&] { EpollEvent w[4]; CHECK(Wait(ep, w, 4, -1) == 1 && w[0].data.u64 == 41); });
+    SleepMs(20);
+    Signal(high, 1);
+    waiter.join();
+    Signal(high, 0);
+    // Nested: an epoll at a high number inside another.
+    CHECK(Ctl(outer, EPOLL_CTL_ADD, ep, EPOLLIN, 43) == 0);
+    CHECK(Wait(outer, ev, 4, 0) == 0);
+    Signal(high, 1);
+    CHECK(Wait(outer, ev, 4, 0) == 1 && ev[0].data.u64 == 43);
+    Signal(high, 0);
+    CHECK(Ctl(ep, EPOLL_CTL_MOD, high, EPOLLIN | EPOLLET, 44) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_DEL, high, 0, 0) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_DEL, high, 0, 0) == -ENOENT);
+    // Close and reuse of the number does not leave a stale registration.
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, high, EPOLLIN, 45) == 0);
+    TestClose(high);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    for (int i = 0; i < used - 1; ++i) TestClose(filler[i]);
+    for (int fd : {sock, ep, outer}) TestClose(fd);
+}
+
 static void TestFdReuse() {
     const int ep = Create();
     EpollEvent out[8];
@@ -821,6 +879,7 @@ int main() {
     g_proc = static_cast<Process*>(calloc(1, sizeof(Process)));
     g_proc->pid = 7;
     g_proc->fds = static_cast<FdEntry*>(calloc(MAX_FDS, sizeof(FdEntry)));
+    g_highChunk = static_cast<FdEntry*>(calloc(MAX_FDS, sizeof(FdEntry)));
     TestEpollPwait2();
     TestIndependentInstances();
     TestNested();
@@ -834,6 +893,7 @@ int main() {
     TestCloseDuringWait();
     TestSyncFileWake();
     TestFdReuse();
+    TestHighDescriptors();
     if (g_failures) { fprintf(stderr, "%u failure(s)\n", g_failures); return 1; }
     printf("test_epoll_instance_lock: all passed\n");
     return 0;

@@ -1759,7 +1759,7 @@ static Vnode* GenPidCgroup(const ProcessSnapshot& /*proc*/)
 }
 
 // /proc/[pid]/limits — resource limits (Linux-compatible format)
-static Vnode* GenPidLimits(const ProcessSnapshot& /*proc*/)
+static Vnode* GenPidLimits(const ProcessSnapshot& proc)
 {
     auto* buf = static_cast<char*>(kmalloc(1024));
     if (!buf) return nullptr;
@@ -1767,9 +1767,9 @@ static Vnode* GenPidLimits(const ProcessSnapshot& /*proc*/)
     char* p = buf;
     p = AppendStr(p, "Limit                     Soft Limit           Hard Limit           Units     \n");
     p = AppendStr(p, "Max open files            ");
-    p = AppendU64(p, MAX_FDS);
+    p = AppendU64(p, proc.nofileSoft);
     p = AppendStr(p, "                  ");
-    p = AppendU64(p, MAX_FDS);
+    p = AppendU64(p, proc.nofileHard);
     p = AppendStr(p, "                  files     \n");
     p = AppendStr(p, "Max stack size            ");
     p = AppendU64(p, USER_STACK_SIZE);
@@ -2801,8 +2801,8 @@ static int ProcFdReaddir(Vnode* vn, DirEntry* out, uint32_t* cookie)
     FdSnapshot snap = {};
     if (!SchedulerGetFdByIndex(pp->pid, *cookie, &fdNum, &snap, pp->incarnation))
         return 0;
-    // Slots are listed in order; the proc inode domain covers the first
-    // ProcInodeIndexes only, so end the listing rather than name unresolvable entries.
+    // The proc inode index domain spans the whole descriptor range, so this
+    // only guards a table that somehow outgrew it.
     if (static_cast<uint32_t>(fdNum) >= ProcInodeIndexes) return 0;
 
     char fdStr[12];

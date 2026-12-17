@@ -4831,6 +4831,11 @@ static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out,
     out->kernelThread = p->isKernelThread;
     out->blockedOnRwLock = p->blockedOnRwLock != nullptr;
     out->noNewPrivs = ProcessGetNoNewPrivs(p);
+    {   // Limits are stored on the thread-group leader.
+        const Process* limitOwner = p->isThread && p->threadLeader ? p->threadLeader : p;
+        out->nofileSoft = __atomic_load_n(&limitOwner->nofileLimits.soft, __ATOMIC_RELAXED);
+        out->nofileHard = __atomic_load_n(&limitOwner->nofileLimits.hard, __ATOMIC_RELAXED);
+    }
     out->seccompFiltered = SeccompLoad(p) != nullptr;
     out->syscallNr = p->currentSyscallNum;
     out->syscallArgs[0] = p->syscallUserRdi; out->syscallArgs[1] = p->syscallUserRsi;

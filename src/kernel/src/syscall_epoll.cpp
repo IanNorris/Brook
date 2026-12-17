@@ -332,9 +332,35 @@ static EpollSourceSnapshot EpollLeafSnapshot(FdEntry* fde, uint32_t events)
 // changes the graph. Entries still use Brook's existing numeric-fd identity.
 struct EpollWalk {
     Process* proc;
-    FdEntry* pins[MAX_FDS];
-    bool attempted[MAX_FDS];
-    uint32_t masks[MAX_FDS];
+    // Per-descriptor scratch, keyed by fd number. The first MAX_FDS live inline;
+    // numbers above that (esync: wineserver's sockets and pipes sit above
+    // thousands of eventfds) get 1024-entry chunks allocated on first use, so a
+    // process that never leaves the first chunk pays nothing.
+    struct FdScratch { FdEntry* pin; uint32_t mask; bool attempted; };
+    FdScratch first[MAX_FDS];
+    FdScratch* high[FD_OVERFLOW_CHUNKS];
+    int highWater; // one past the largest fd number pinned so far
+    FdScratch* scratch(int fd, bool create) {
+        if (fd < 0 || static_cast<uint32_t>(fd) >= FD_TABLE_MAX) return nullptr;
+        if (static_cast<uint32_t>(fd) < FD_CHUNK) return &first[fd];
+        const uint32_t block = static_cast<uint32_t>(fd) / FD_CHUNK - 1;
+        if (!high[block]) {
+            if (!create) return nullptr;
+            high[block] = static_cast<FdScratch*>(kmalloc(sizeof(FdScratch) * FD_CHUNK));
+            if (!high[block]) return nullptr;
+            __builtin_memset(high[block], 0, sizeof(FdScratch) * FD_CHUNK);
+        }
+        return &high[block][static_cast<uint32_t>(fd) % FD_CHUNK];
+    }
+    FdEntry* pinOf(int fd) { auto* e = scratch(fd, false); return e ? e->pin : nullptr; }
+    uint32_t maskOf(int fd) { auto* e = scratch(fd, false); return e ? e->mask : 0; }
+    void addMask(int fd, uint32_t bits) { if (auto* e = scratch(fd, false)) e->mask |= bits; }
+    // Drop every pin and free the overflow chunks (the walk object is reused).
+    void releasePins() {
+        for (int fd = 0; fd < highWater; fd++) if (pinOf(fd)) FdPut(proc, fd);
+        for (auto*& block : high) if (block) { kfree(block); block = nullptr; }
+        highWater = 0;
+    }
     // Selected events with the registration and mark they were evaluated
     // against. Edge/one-shot reports are claimed under the instance lock
     // before copyout (EpollScanReady); peeking never changes a watch.
@@ -362,12 +388,14 @@ struct EpollWalk {
     EpollInstance* edgeParent;
     EpollInstance* edgeChild;
     FdEntry* pin(int fd) {
-        if (fd < 0 || fd >= EPOLL_MAX_FDS) return nullptr;
-        if (!attempted[fd]) {
-            attempted[fd] = true;
-            pins[fd] = FdGetRef(proc, fd);
+        FdScratch* entry = scratch(fd, true);
+        if (!entry) return nullptr;
+        if (!entry->attempted) {
+            entry->attempted = true;
+            entry->pin = FdGetRef(proc, fd);
+            if (fd >= highWater) highWater = fd + 1;
         }
-        return pins[fd];
+        return entry->pin;
     }
     Node* node(EpollInstance* ep) {
         for (int i = 0; i < count; i++) if (nodes[i].ep == ep) return &nodes[i];
@@ -439,11 +467,11 @@ struct EpollWalk {
         if (!n || n->collectedDepth >= EPOLL_MAX_DEPTH - depth) return;
         n->collectedDepth = EPOLL_MAX_DEPTH - depth;
         forEach(ep, depth, [&](const EpollEntry& e, int) {
-            auto* fde = pins[e.fd];
+            auto* fde = pinOf(e.fd);
             if (!fde->handle) return false;
             if (fde->type == FdType::EpollFd) {
                 if (e.events & EPOLLIN) collect(static_cast<EpollInstance*>(fde->handle), depth + 1);
-            } else masks[e.fd] |= e.events | EPOLLERR | EPOLLHUP;
+            } else addMask(e.fd, e.events | EPOLLERR | EPOLLHUP);
             return false;
         });
     }
@@ -461,7 +489,7 @@ struct EpollWalk {
             return h > EPOLL_MAX_DEPTH;
         };
         const bool exceeded = forEach(ep, depth, [&](const EpollEntry& e, int) {
-            auto* fde = pins[e.fd];
+            auto* fde = pinOf(e.fd);
             if (fde->type != FdType::EpollFd || !fde->handle) return false;
             return edge(static_cast<EpollInstance*>(fde->handle));
         });
@@ -480,9 +508,9 @@ struct EpollWalk {
     // are initialised by node().
     void reset(Process* owner) {
         proc = owner;
-        __builtin_memset(pins, 0, sizeof(pins));
-        __builtin_memset(attempted, 0, sizeof(attempted));
-        __builtin_memset(masks, 0, sizeof(masks));
+        __builtin_memset(first, 0, sizeof(first));
+        __builtin_memset(high, 0, sizeof(high));
+        highWater = 0;
         count = 0;
         edgeParent = edgeChild = nullptr;
     }
@@ -500,7 +528,7 @@ struct EpollWalkOwner {
     }
     ~EpollWalkOwner() {
         if (!walk) return;
-        for (int fd = 0; fd < EPOLL_MAX_FDS; fd++) if (walk->pins[fd]) FdPut(walk->proc, fd);
+        walk->releasePins();
         if (!g_epollWalkCache.Release(walk)) kfree(walk);
     }
 };
@@ -561,7 +589,7 @@ static int EpollScanReady(EpollWalk* walk, EpollInstance* ep,
                 if (e.events & EPOLLET) EpollDiagAdd(diag, EpScanEdge);
                 if (e.events & EPOLLONESHOT) EpollDiagAdd(diag, EpScanOneShot);
                 __atomic_store_n(&diag->counters[EpLastFd], e.fd, __ATOMIC_RELAXED);
-                __atomic_store_n(&diag->counters[EpLastType], static_cast<uint64_t>(walk->pins[e.fd]->type), __ATOMIC_RELAXED);
+                __atomic_store_n(&diag->counters[EpLastType], static_cast<uint64_t>(walk->pinOf(e.fd)->type), __ATOMIC_RELAXED);
                 __atomic_store_n(&diag->counters[EpLastRequested], e.events, __ATOMIC_RELAXED);
                 __atomic_store_n(&diag->counters[EpLastReturned], ready, __ATOMIC_RELAXED);
             }
@@ -671,12 +699,6 @@ int64_t sys_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t watchfd,
     if (!epref || !watchref || epref->type==FdType::Path || watchref->type==FdType::Path) return -EBADF;
     if (epref->type != FdType::EpollFd || !epref->handle) return -EINVAL;
     if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) return -EINVAL;
-    // The readiness walk indexes pinned entries by descriptor number and only
-    // covers the first EPOLL_MAX_FDS (the table beyond it exists for esync and
-    // ntsync, which wait with poll/ppoll). Registering a higher fd would be
-    // accepted and then never report, so refuse it with the same ENOSPC Linux
-    // gives when the per-user watch limit is reached.
-    if (op == EPOLL_CTL_ADD && static_cast<int>(watchfd) >= EPOLL_MAX_FDS) return -28; // ENOSPC
     auto* ep = static_cast<EpollInstance*>(epref->handle);
     if (watchref->type == FdType::EpollFd && watchref->handle == ep) return -EINVAL;
     EpollEvent ev{};
@@ -717,7 +739,7 @@ int64_t sys_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t watchfd,
             walk->edgeChild = static_cast<EpollInstance*>(watchref->handle);
             // Include ancestors: adding at the bottom can also exceed the limit.
             bool valid = walk->height(ep) <= EPOLL_MAX_DEPTH;
-            for (int fd = 0; fd < EPOLL_MAX_FDS && valid; fd++) {
+            for (int fd = 0, fdCount = static_cast<int>(ProcessFdCapacity(proc)); fd < fdCount && valid; fd++) {
                 auto* fde = walk->pin(fd);
                 if (fde && fde->type == FdType::EpollFd && fde->handle)
                     valid = walk->height(static_cast<EpollInstance*>(fde->handle)) <= EPOLL_MAX_DEPTH;
@@ -808,36 +830,36 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         bool fallbackTick=false;
         uint64_t tcpPoolWaitToken=0;
         auto registerWaiters = [&]() {
-            for (int wfd = 0; wfd < EPOLL_MAX_FDS; wfd++) {
-                FdEntry* fde = walk->pins[wfd];
-                if (!walk->masks[wfd]) continue;
+            for (int wfd = 0; wfd < walk->highWater; wfd++) {
+                FdEntry* fde = walk->pinOf(wfd);
+                if (!walk->maskOf(wfd)) continue;
                 if (!fde || !fde->handle) continue;
                 if(fde->type==FdType::NetlinkSocket) {
                     if(!netlinkWaiters.add(static_cast<NetlinkSocket*>(fde->handle),proc))namedWaitFailed=true;
                 } else if(fde->type==FdType::Inotify) {
                     if(!inotifyWaiters.add(static_cast<InotifyHandle*>(fde->handle),proc))namedWaitFailed=true;
                 } else if(FdNamedFifo(fde)) {
-                    if(!namedWaiters.add(FdPipe(fde),proc,walk->masks[wfd]|16|8))namedWaitFailed=true;
+                    if(!namedWaiters.add(FdPipe(fde),proc,walk->maskOf(wfd)|16|8))namedWaitFailed=true;
                 } else if (fde->type == FdType::Pipe) {
-                    if(!pipeWaiters.add(static_cast<PipeBuffer*>(fde->handle),proc,walk->masks[wfd]|EPOLLHUP|EPOLLERR))fallbackTick=true;
+                    if(!pipeWaiters.add(static_cast<PipeBuffer*>(fde->handle),proc,walk->maskOf(wfd)|EPOLLHUP|EPOLLERR))fallbackTick=true;
                 } else if (fde->type == FdType::EventFd) {
                     if(!eventWaiters.add(static_cast<EventFdData*>(fde->handle),proc))fallbackTick=true;
                 } else if (fde->type == FdType::DevHidraw) {
                     fallbackTick = true;
-                    HidrawTraceFallback(static_cast<HidrawFile*>(fde->handle), walk->masks[wfd], HidrawObserve::Epoll);
+                    HidrawTraceFallback(static_cast<HidrawFile*>(fde->handle), walk->maskOf(wfd), HidrawObserve::Epoll);
                 } else if (fde->type == FdType::SyncFile) {
-                    if (walk->masks[wfd] & EPOLLIN) syncWait.Want(*static_cast<SyncFileData*>(fde->handle));
+                    if (walk->maskOf(wfd) & EPOLLIN) syncWait.Want(*static_cast<SyncFileData*>(fde->handle));
                 } else if (fde->type == FdType::TimerFd) {
-                    if (walk->masks[wfd] & EPOLLIN)
+                    if (walk->maskOf(wfd) & EPOLLIN)
                         timerWaiters.add(static_cast<TimerFdData*>(fde->handle), proc);
                 } else if (fde->type == FdType::Socket) {
                     int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
                     brook::SockSetPollWaiter(si, proc);
-                    if((walk->masks[wfd] & EPOLLOUT) && !tcpPoolWaitToken)
+                    if((walk->maskOf(wfd) & EPOLLOUT) && !tcpPoolWaitToken)
                         tcpPoolWaitToken=brook::NetTcpPoolWaitRegister(proc);
                 } else if (fde->type == FdType::UnixSocket) {
                     auto* usd = static_cast<UnixSocketData*>(fde->handle);
-                    uint32_t events = walk->masks[wfd];
+                    uint32_t events = walk->maskOf(wfd);
                     if ((events & EPOLLIN) && usd->state == UnixSocketData::State::Listening) {
                         usd->epollWaiter = proc;
                     } else if ((events & (EPOLLIN | EPOLLRDHUP)) &&
@@ -852,9 +874,9 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         };
         auto unregisterWaiters = [&]() {
             brook::NetTcpPoolWaitUnregister(tcpPoolWaitToken);tcpPoolWaitToken=0;
-            for (int wfd = 0; wfd < EPOLL_MAX_FDS; wfd++) {
-                FdEntry* fde = walk->pins[wfd];
-                if (!walk->masks[wfd]) continue;
+            for (int wfd = 0; wfd < walk->highWater; wfd++) {
+                FdEntry* fde = walk->pinOf(wfd);
+                if (!walk->maskOf(wfd)) continue;
                 if (!fde || !fde->handle) continue;
                 if (fde->type == FdType::Socket) {
                     int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
@@ -875,9 +897,9 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         n = EpollScanReady(walk, ep, kEvents, maxevents, diag, eventsAddr);
         if (!n && !fenceRetired && !HasReadInterruptSignal() && (infinite || ClockNowNs(1) < deadline)) {
             uint64_t safetyMs = (timerWaiters.allocationFailed || fallbackTick) ? 5 : 100;
-            for (int fd = 0; fd < EPOLL_MAX_FDS; fd++) {
-                auto* fde = walk->pins[fd];
-                if (!walk->masks[fd] || !fde) continue;
+            for (int fd = 0; fd < walk->highWater; fd++) {
+                auto* fde = walk->pinOf(fd);
+                if (!walk->maskOf(fd) || !fde) continue;
                 if (fde->type == FdType::DevDsp) {
                     safetyMs = 5;
                     continue;
