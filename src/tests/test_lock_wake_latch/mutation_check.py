@@ -11,22 +11,25 @@ test has a blind spot and needs a scenario, not that the mutant is acceptable.
 
 Needs HOST_CXX (set by shell.nix). Each mutant replaces one exact anchor text
 once; an anchor that no longer matches prints ANCHOR COUNT and must be updated
-with the source it mutates. Sources are restored after every mutant, and on
-exit even if interrupted. Exit status is 1 if any mutant survived or a build
-or anchor failed. It takes under a minute.
+with the source it mutates. Mutants are applied only to a private copy of
+src/kernel/src and src/shared in a fresh temporary directory, so the checkout is
+never written, and an interrupt (SIGTERM included) cannot leave a mutated source
+behind. Each run gets its own output binary in that directory. Exit status is 1
+if any mutant survived or a build or anchor failed. It takes under a minute.
 """
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 
 Root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-Kernel = Root + "/src/kernel/src"
 U = "src/kernel/src/scheduler_unblock.inc"
 M = "src/kernel/src/sync/kmutex.cpp"
 B = "src/kernel/src/scheduler_block.inc"
 R = "src/kernel/src/sync/krwlock.cpp"
 S = "src/kernel/src/sync/ksemaphore.cpp"
-Output = "/tmp/brook-lock-wake-latch-mutant"
 RunSeconds = 20
 
 # name: (file, exact anchor text, replacement)
@@ -94,17 +97,17 @@ mutants={
 }
 
 
-def build_and_run():
+def build_and_run(work, output, kernel):
     command = os.environ["HOST_CXX"].split() + [
         "-std=gnu++17", "-O2", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-DBROOK_HOST_TEST",
-        "-iquote" + Root + "/src/tests/test_lock_wake_latch/shim", "-iquote" + Kernel,
-        Root + "/src/tests/test_lock_wake_latch/main.cpp", Kernel + "/sync/kmutex.cpp",
-        Kernel + "/sync/krwlock.cpp", Kernel + "/sync/ksemaphore.cpp", "-o", Output]
+        "-iquote" + Root + "/src/tests/test_lock_wake_latch/shim", "-iquote" + kernel,
+        Root + "/src/tests/test_lock_wake_latch/main.cpp", kernel + "/sync/kmutex.cpp",
+        kernel + "/sync/krwlock.cpp", kernel + "/sync/ksemaphore.cpp", "-o", output]
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:
         return None, "BUILD ERROR " + built.stderr[:150]
     try:
-        run = subprocess.run([Output], capture_output=True, text=True, timeout=RunSeconds)
+        run = subprocess.run([output], capture_output=True, text=True, timeout=RunSeconds)
     except subprocess.TimeoutExpired:
         return True, "hang"
     text = run.stdout + run.stderr
@@ -114,13 +117,33 @@ def build_and_run():
 
 
 def main():
+    # SIGTERM raises SystemExit so the finally block below still removes the copy.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+    work = tempfile.mkdtemp(prefix="brook-lock-wake-latch-")
+    try:
+        shutil.copytree(os.path.join(Root, "src/kernel/src"), os.path.join(work, "src/kernel/src"))
+        shutil.copytree(os.path.join(Root, "src/shared"), os.path.join(work, "src/shared"))
+        return run_mutants(work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_mutants(work):
+    kernel = os.path.join(work, "src/kernel/src")
     survived = False
-    baseline_killed, detail = build_and_run()
+    runs = 0
+
+    def output():
+        nonlocal runs
+        runs += 1
+        return os.path.join(work, "mutant-%d" % runs)
+
+    baseline_killed, detail = build_and_run(work, output(), kernel)
     if baseline_killed is not False:
         print("the unmutated test must pass first: " + detail)
         return 1
     for name, (relative, old, new) in mutants.items():
-        path = os.path.join(Root, relative)
+        path = os.path.join(work, relative)
         original = open(path).read()
         if original.count(old) != 1:
             print(name, "ANCHOR COUNT", original.count(old))
@@ -128,7 +151,7 @@ def main():
             continue
         try:
             open(path, "w").write(original.replace(old, new))
-            killed, detail = build_and_run()
+            killed, detail = build_and_run(work, output(), kernel)
         finally:
             open(path, "w").write(original)
         survived = survived or killed is not True
