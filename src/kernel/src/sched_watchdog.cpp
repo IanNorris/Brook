@@ -12,6 +12,7 @@
 #include "panic.h"
 #include "fw_cfg.h"
 #include "kprintf.h"
+#include "lastlog.h"
 
 extern "C" uint8_t g_schedWatchdogNmiActive;
 uint8_t g_schedWatchdogNmiActive;
@@ -33,6 +34,7 @@ struct alignas(64) CpuState {
     uint64_t openSequence;    // event to close at the next progress (0: none)
     uint64_t nmiSequence;     // event the next NMI on this CPU fills (0: none)
     uint64_t stackBase, stackTop;
+    uint64_t longReported;    // open event already logged as long (detector claim)
     uint32_t pid;             // this CPU's task at its last tick (own CPU writes)
     char comm[CommBytes];
     uint8_t idle;
@@ -48,6 +50,7 @@ uint64_t g_nmiSent, g_nmiCaptured, g_nmiFailed;
 uint32_t g_hardMs = stallrec::DefaultHardMs;
 uint8_t g_hardAction = uint8_t(SchedWatchdogHardAction::Reset);
 uint32_t g_hardFired;
+uint64_t g_hardPendingNs;  // first detection at the hard threshold (grace start)
 uint32_t g_recordEnabled = 1;
 uint64_t g_lastRecordNs;
 uint64_t g_lastRecordEvents;
@@ -315,6 +318,63 @@ __attribute__((noinline)) void Escalate(uint32_t self, uint32_t cpu, uint64_t pr
                 cpu, (unsigned long)stuckMs, pid, written ? "written to RAM" : "NOT written");
 }
 
+// Every CPU's last tick RIP, task and ages, one line each (detector context).
+void EmitCpuLines(uint64_t now)
+{
+    const uint32_t cpus = SmpGetCpuCount();
+    for (uint32_t c = 0; c < cpus && c < MAX_CPUS; ++c) {
+        const auto& s = g_cpu[c];
+        const uint64_t progress = Load(s.progressNs), tick = Load(s.lastTickNs);
+        Line l;
+        l.str("SCHED_WATCHDOG cpu"); l.kv("n", c); l.kv("idle", Load(s.idle)); l.kv("open", Load(s.openSequence));
+        l.kv("since_progress_ms", progress && now > progress ? (now - progress) / NsPerMs : 0);
+        l.kv("since_tick_ms", tick && now > tick ? (now - tick) / NsPerMs : 0);
+        l.kv("pid", Load(s.pid)); l.str(" comm="); l.str(s.comm[0] ? s.comm : "-"); l.kx("tick_rip", Load(s.tickRip));
+        l.emit();
+    }
+}
+
+// A stall past LongStallMs: log the NMI capture now (the "end" line never
+// comes if the CPU stays stuck) plus every CPU's state, and ask lastlog to
+// write, so a hang that later needs a manual reset still leaves its RIPs on
+// disk. The RAM record does not survive the RTX's CF9 0x6 reset (T31, 17 Dec).
+constexpr uint64_t LongStallMs = 1000;
+void ReportLong(uint32_t self, uint64_t now)
+{
+    const uint32_t cpus = SmpGetCpuCount();
+    for (uint32_t c = 0; c < cpus && c < MAX_CPUS; ++c) {
+        if (c == self) continue;
+        auto& s = g_cpu[c];
+        const uint64_t open = Load(s.openSequence);
+        const uint64_t progress = Load(s.progressNs);
+        if (!open || Load(s.longReported) == open || !progress || now < progress + LongStallMs * NsPerMs) continue;
+        uint64_t expected = Load(s.longReported);
+        if (!__atomic_compare_exchange_n(&s.longReported, &expected, open, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        const auto& e = g_ring[RingSlot(open - 1)];
+        if (Load(e.sequence) != open) continue;
+        Line l;
+        l.str("SCHED_WATCHDOG long"); l.kv("event", open); l.kv("cpu", c); l.kv("stuck_ms", (now - progress) / NsPerMs);
+        l.kv("pid", e.pid); l.str(" comm="); l.str(e.comm[0] ? e.comm : "-");
+        const uint8_t nmi = __atomic_load_n(&e.nmi, __ATOMIC_ACQUIRE);
+        l.kv("nmi", nmi);
+        if (nmi == 2) {
+            l.kx("rip", e.rip); l.kv("irqs_off", (e.flags & 0x200) ? 0 : 1); l.str(" stack=");
+            for (uint32_t i = 0; i < e.frames && i < MaxFrames; ++i) { if (i) l.ch(','); l.hex(e.trace[i]); }
+        } else {
+            l.kx("tick_rip", e.tickRip);
+        }
+        bool ready = false, allProc = false;
+        SchedulerLockBusy(&ready, &allProc);
+        l.kv("ready_lock_busy", ready); l.kv("all_proc_lock_busy", allProc);
+        l.emit();
+        EmitCpuLines(now);
+        LastLogRequestFlush();
+    }
+}
+
+// Grace between reaching the hard threshold and acting on it: the "long"
+// lines and a lastlog write (250 ms poll + one fsync) get to disk first.
+constexpr uint64_t HardGraceNs = 3000 * NsPerMs;
 void CheckHard(uint32_t self, uint64_t now)
 {
     const uint32_t hardMs = Load(g_hardMs);
@@ -325,10 +385,25 @@ void CheckHard(uint32_t self, uint64_t now)
         const auto& s = g_cpu[c];
         const uint64_t progress = __atomic_load_n(&s.progressNs, __ATOMIC_ACQUIRE);
         if (stallrec::IsHardStall(now, progress, Load(s.openSequence) != 0, hardMs)) {
+            uint64_t pending = Load(g_hardPendingNs);
+            if (!pending) {
+                if (__atomic_compare_exchange_n(&g_hardPendingNs, &pending, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    Line l;
+                    l.str("SCHED_WATCHDOG hard pending"); l.kv("cpu", c); l.kv("stuck_ms", (now - progress) / NsPerMs);
+                    l.str(" action="); l.str(HardActionName(Load(g_hardAction))); l.kv("grace_ms", HardGraceNs / NsPerMs);
+                    l.emit();
+                    EmitCpuLines(now);
+                    LastLogRequestFlush();
+                }
+                return;
+            }
+            if (now - pending < HardGraceNs) return;
             Escalate(self, c, progress, now);
             return;
         }
     }
+    // The stall ended inside the grace period: re-arm.
+    if (Load(g_hardPendingNs)) Store(g_hardPendingNs, uint64_t(0));
 }
 
 void MaybeRefresh(uint32_t self, uint64_t now)
@@ -370,6 +445,7 @@ void SchedWatchdogTick(uint64_t interruptedRip, uint64_t interruptedCs)
     if (now - Load(s.lastScanNs) < ScanIntervalNs) return;
     Store(s.lastScanNs, now);
     Scan(cpu, now, previousTick && now > previousTick ? now - previousTick : 0);
+    ReportLong(cpu, now);
     CheckHard(cpu, now);
     MaybeRefresh(cpu, now);
 }
