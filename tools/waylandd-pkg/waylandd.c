@@ -4442,6 +4442,10 @@ static void deco_mgr_get_toplevel_decoration(struct wl_client *c,
                                               struct wl_resource *r,
                                               uint32_t id,
                                               struct wl_resource *toplevel) {
+    /* v2 only relaxes the client's obligations: a decoration object may now be created after
+     * a buffer is attached or committed (v1 made that a client error). waylandd never raised
+     * unconfigured_buffer, so late creation already works: the SERVER_SIDE answer below is
+     * just the compositor choosing a mode, which both versions allow at any time. */
     (void)r;
     struct brook_surface *s = toplevel ? wl_resource_get_user_data(toplevel) : NULL;
     struct wl_resource *d = wl_resource_create(c,
@@ -6601,7 +6605,7 @@ static int create_globals(void)
     if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 0;
     if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 0;
     if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 0;
-    if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 1, NULL, deco_mgr_bind)) return 0;
+    if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 2, NULL, deco_mgr_bind)) return 0;
     if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 0;
     if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 0;
     if (!wl_global_create(g_display, &wp_fractional_scale_manager_v1_interface, 1, NULL, fractional_bind)) return 0;
