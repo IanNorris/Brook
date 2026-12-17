@@ -17,7 +17,15 @@ static const char *const cursor_shape_names[] = {
     "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize",
     "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize",
     "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize",
-    "row-resize", "all-scroll", "zoom-in", "zoom-out"
+    "row-resize", "all-scroll", "zoom-in", "zoom-out",
+    /* v2 additions (non-CSS names): the Xcursor name first, with a CSS-named stand-in below
+     * for themes that lack it, so the client never falls through to the plain arrow. */
+    "dnd-ask", "all-resize"
+};
+/* The cursor a theme without the v2 glyph is given instead; NULL for every v1 shape. */
+static const char *const cursor_shape_fallbacks[sizeof(cursor_shape_names)/sizeof(*cursor_shape_names)] = {
+    [WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK] = "alias",
+    [WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE] = "all-scroll",
 };
 
 static const XcursorImage *cursor_shape_image(unsigned shape, uint32_t side)
@@ -25,9 +33,13 @@ static const XcursorImage *cursor_shape_image(unsigned shape, uint32_t side)
     static XcursorImages *variants[sizeof(cursor_shape_names)/sizeof(*cursor_shape_names)];
     static unsigned char loaded[sizeof(cursor_shape_names)/sizeof(*cursor_shape_names)];
     if (!loaded[shape]) {
-        char path[sizeof(BROOK_WAYLAND_CURSOR_DIR) + 32];
+        char path[sizeof(BROOK_WAYLAND_CURSOR_DIR) + 32];   /* longest name is "vertical-text" */
         snprintf(path, sizeof(path), "%s/%s", BROOK_WAYLAND_CURSOR_DIR, cursor_shape_names[shape]);
         variants[shape] = XcursorFilenameLoadAllImages(path);
+        if (!variants[shape] && cursor_shape_fallbacks[shape]) {
+            snprintf(path, sizeof(path), "%s/%s", BROOK_WAYLAND_CURSOR_DIR, cursor_shape_fallbacks[shape]);
+            variants[shape] = XcursorFilenameLoadAllImages(path);
+        }
         loaded[shape] = 1;
     }
     const XcursorImages *images = variants[shape];
@@ -179,7 +191,8 @@ static void cursor_shape_get_pointer(struct wl_client *client, struct wl_resourc
     }
     struct cursor_shape_device *device = calloc(1, sizeof(*device));
     if (!device) { wl_client_post_no_memory(client); return; }
-    struct wl_resource *resource = wl_resource_create(client, &wp_cursor_shape_device_v1_interface, 1, id);
+    struct wl_resource *resource = wl_resource_create(client, &wp_cursor_shape_device_v1_interface,
+                                                 wl_resource_get_version(manager), id);
     if (!resource) { free(device); wl_client_post_no_memory(client); return; }
     device->seat = seat_for_resource(pointer);
     ++device->seat->refs;
@@ -203,8 +216,8 @@ static const struct wp_cursor_shape_manager_v1_interface cursor_shape_manager_im
 
 static void cursor_shape_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 {
-    (void)data; (void)version;
-    struct wl_resource *resource = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface, 1, id);
+    (void)data;
+    struct wl_resource *resource = wl_resource_create(client, &wp_cursor_shape_manager_v1_interface, (int)version, id);
     if (!resource) { wl_client_post_no_memory(client); return; }
     wl_resource_set_implementation(resource, &cursor_shape_manager_impl, NULL, NULL);
 }

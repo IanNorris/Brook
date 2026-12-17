@@ -6593,7 +6593,7 @@ static int create_globals(void)
     if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 0;
     if (!wl_global_create(g_display, &wl_seat_interface, BROOK_WL_SEAT_VERSION,
                           NULL, seat_bind)) return 0;
-    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,1,NULL,cursor_shape_bind)) return 0;
+    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,2,NULL,cursor_shape_bind)) return 0;
     if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 0;
     if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 0;
     if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 0;
