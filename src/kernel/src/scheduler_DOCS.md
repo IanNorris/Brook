@@ -157,7 +157,8 @@ and handoff histograms and per-site totals. Its histogram has no low ceiling:
 bucket b starts at 2^(b+6) TSC cycles and the last bucket (about 8 ms at 4 GHz)
 is open, and the max fields are unclamped. See the convoy note.
 
-**Stall watchdog** (`sched_watchdog.{h,cpp}`, default off): `sched watchdog
+**Stall watchdog** (`sched_watchdog.{h,cpp}`, on from late boot since T31,
+`SchedWatchdogBootStart`): `sched watchdog
 on|off|reset|status|dump|threshold <ms>`. Each CPU stamps progress at every task
 switch, idle entry/exit, and timer ticks that interrupt user mode or the idle
 wait. Other CPUs' timer ticks (every 5 ms) record a CPU that has gone longer
@@ -166,7 +167,30 @@ send it an NMI that captures RIP, RFLAGS.IF and a short same-page RBP chain;
 without the NMI the last timer-interrupted RIP stands in. `dump` lists up to 64
 events with task, duration (open while still stuck), the detector's own tick
 gap (large on every CPU at once: firmware or a global stall) and whether a
-scheduler lock had a ticket outstanding.
+scheduler lock had a ticket outstanding. Each event also writes
+`SCHED_WATCHDOG stall ...` and, when the CPU next schedules,
+`SCHED_WATCHDOG end ... duration_ms rip stack` through the lock-free serial
+tail, so lastlog keeps non-fatal stalls on disk.
+
+*Stall record* (`stall_record.{h,cpp}`, `stall_record_model.h`): 256 KiB of RAM
+4 MiB below the top of memory, reserved by the PMM before high memory is
+published and read back right after `VmmInit`. Once a second a timer tick
+writes the event ring, per-CPU progress/tick RIP/task and the serial tail into
+one of two alternating checksummed slots (cache lines flushed to DRAM). A warm
+reset keeps it; the next boot copies the newest valid slot, logs
+`stall-record: previous boot record found`, adds it to lastlog
+(`== previous boot stall record ==`) and serves `sched watchdog previous
+[tail]`. The RTX boots from USB, where the AHCI-only panic journal has no
+writer, so this is its only interrupt-context persistence.
+
+*Hard stall* (`sched watchdog hard <ms> [record|panic|reset]`, default 10 s,
+reset): an open event that reaches the hard threshold halts every other CPU
+through the panic NMI path (live RIP/RSP/RBP, stacks walked while parked),
+writes the record, then resets (or panics, or with `record` only writes it).
+One escalation per boot. A whole-machine stall with no CPU taking timer ticks
+is not detected here. `test-stall <ms>` holds the bridge CPU with interrupts
+off (refused at or near an armed reset threshold); QEMU fw_cfg
+`opt/brook/sched-watchdog-test=hard` runs the full escalation once.
 
 **Lock ordering:** Code that needs both `g_readyLock` and `g_allProcLock` must
 acquire `g_readyLock` first (see `SchedulerSwitchPolicy`). However, most paths

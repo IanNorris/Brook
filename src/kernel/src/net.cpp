@@ -15,6 +15,7 @@
 #include "sched_lock_owner.h"
 #include "sched_lock_stats.h"
 #include "sched_watchdog.h"
+#include "stall_record.h"
 #include "dsp_producer_timing.h"
 #include "syscall_timing.h"
 #include "wait_stats.h"
@@ -5726,7 +5727,38 @@ static void DebugSchedulerWatchdogStatus()
     r.text(",");r.field("ring",schedwd::RingSize);r.text(",");r.field("nmi_sent",st.nmiSent);
     r.text(",");r.field("nmi_captured",st.nmiCaptured);r.text(",");r.field("nmi_failed",st.nmiFailed);
     r.text(",");r.field("now_ns",TscClockAvailable()?TscClockReadNs():0);
+    static const char* actions[]={"record","panic","reset"};
+    r.text(",");r.field("hard_ms",st.hardMs);
+    r.text(",\"hard_action\":\"");r.text(unsigned(st.hardAction)<3?actions[unsigned(st.hardAction)]:"?");r.text("\"");
+    r.text(",\"record\":");r.text(st.recordEnabled?"true":"false");
+    r.text(",");r.field("records_written",st.recordsWritten);r.text(",");r.field("records_skipped",st.recordsSkipped);
+    r.text(",\"record_base\":\"0x");r.number(StallRecordPhysBase(),true);r.text("\"");
+    stallrec::Header prev{};const uint8_t* prevPayload=nullptr;
+    r.text(",\"previous\":");r.text(StallRecordPrevious(prev,prevPayload)?"true":"false");
     r.text("}\n");r.send();
+}
+// Previous boot's stall record: the text summary, then the serial tail it
+// carried, in chunks (one JSON line each).
+static void DebugSchedulerWatchdogPrevious(bool tail)
+{
+    static char text[16384];
+    const uint32_t n=SchedWatchdogFormatPrevious(text,sizeof(text));
+    if(!n){DebugChannelSend("{\"previous\":false}\n");return;}
+    {BridgeReply r;r.text("{\"previous\":true,\"text\":");r.quoted(text);r.text("}\n");r.send();}
+    if(!tail)return;
+    stallrec::Header h{};const uint8_t* payload=nullptr;
+    if(!StallRecordPrevious(h,payload))return;
+    const auto* sum=reinterpret_cast<const SchedWatchdogRecordSummary*>(payload);
+    if(sum->eventBytes!=sizeof(SchedWatchdogEvent)||sum->cpuBytes!=sizeof(SchedWatchdogRecordCpu))return;
+    const uint64_t at=((sizeof(*sum)+7)&~uint64_t(7))+schedwd::RingSize*sizeof(SchedWatchdogEvent)+
+        uint64_t(sum->cpuCount)*sizeof(SchedWatchdogRecordCpu);
+    if(at+sum->serialBytes>h.payloadBytes)return;
+    static char chunk[2049];
+    for(uint32_t off=0;off<sum->serialBytes;off+=2048){
+        const uint32_t len=sum->serialBytes-off<2048?sum->serialBytes-off:2048;
+        __builtin_memcpy(chunk,payload+at+off,len);chunk[len]=0;
+        BridgeReply r;r.text("{");r.field("offset",off);r.text(",\"serial\":");r.quoted(chunk);r.text("}\n");r.send();
+    }
 }
 // One JSON line per retained event, oldest first. duration_ns is to the end of
 // the stall, or to now while the CPU has still not made progress (open=true).
@@ -6856,7 +6888,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  sched kvm status - advertised PV features and independent preemption hints\n"
             "  sched lock-trace on|off|reset|status - ready-lock ticket and clock observations\n"
             "  sched lock-stats on|off|reset|status - scheduler-lock hold/wait/handoff histograms and sites (default off)\n"
-            "  sched watchdog on|off|reset|status|dump|threshold <ms> - CPUs that go <ms> (default 100) without scheduling: NMI RIP/stack, task, IF (default off)\n"
+            "  sched watchdog on|off|reset|status|dump|threshold <ms> - CPUs that go <ms> (default 100) without scheduling: NMI RIP/stack, task, IF (default on)\n"
+            "  sched watchdog hard <ms> [record|panic|reset]|hard off - stall that long: halt CPUs, RAM record, reset (default 10000 reset)\n"
+            "  sched watchdog record on|off|now|previous [tail] - RAM stall record kept across warm resets; previous boot's record\n"
+            "  sched watchdog test-stall <ms> - hold this CPU with interrupts off (diagnostic)\n"
             "  sched lock-mode ticket|unfair|status - FIFO tickets or unfair claims (default unfair under a hypervisor)\n"
             "  sched kregion locked|lockfree|status - kernel-region entry via ready lock (A/B) or lock-free (default)\n"
             "  sched idle-skip on|off|status - idle ticks skip the ready lock while nothing is queued (default on)\n"
@@ -9093,13 +9128,46 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         else if(NetStrEq(a,"off")){SchedWatchdogControl(0,false);DebugSchedulerWatchdogStatus();}
         else if(NetStrEq(a,"reset")){SchedWatchdogControl(-1,true);DebugSchedulerWatchdogStatus();}
         else if(NetStrEq(a,"dump"))DebugSchedulerWatchdogDump();
+        else if(NetStrEq(a,"previous"))DebugSchedulerWatchdogPrevious(false);
+        else if(NetStrEq(a,"previous tail"))DebugSchedulerWatchdogPrevious(true);
+        else if(NetStrEq(a,"record on")){SchedWatchdogSetRecord(true);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"record off")){SchedWatchdogSetRecord(false);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"record now")){
+            if(!SchedWatchdogRecordNow())DebugChannelSend("{\"error\":\"record busy or unavailable\"}\n");
+            else DebugSchedulerWatchdogStatus();
+        }
+        else if(NetStrEq(a,"hard off")){SchedWatchdogSetHard(0,SchedWatchdogReadStatus().hardAction);DebugSchedulerWatchdogStatus();}
+        else if(StrStartsWith(a,"hard ")){
+            // hard <ms> [record|panic|reset]
+            const char* p=a+sizeof("hard ")-1;uint64_t ms=0;
+            while(*p>='0'&&*p<='9'&&ms<=1000000)ms=ms*10+uint64_t(*p++-'0');
+            while(*p==' ')++p;
+            auto action=SchedWatchdogReadStatus().hardAction;bool ok=true;
+            if(!*p){}
+            else if(NetStrEq(p,"record"))action=SchedWatchdogHardAction::Record;
+            else if(NetStrEq(p,"panic"))action=SchedWatchdogHardAction::Panic;
+            else if(NetStrEq(p,"reset"))action=SchedWatchdogHardAction::Reset;
+            else ok=false;
+            if(!ok||ms>1000000||!SchedWatchdogSetHard(uint32_t(ms),action))
+                DebugChannelSend("{\"error\":\"usage: sched watchdog hard <500..600000 ms> [record|panic|reset] | hard off\"}\n");
+            else DebugSchedulerWatchdogStatus();
+        }
+        else if(StrStartsWith(a,"test-stall ")){
+            // Holds the bridge CPU with interrupts off. Refused at or past an
+            // armed reset/panic threshold so a typo cannot reboot the machine.
+            uint32_t ms=0;const auto st=SchedWatchdogReadStatus();
+            if(!schedwd::ParseThresholdMs(a+sizeof("test-stall ")-1,&ms)||ms>30000||
+               (st.hardMs&&ms+500>=st.hardMs&&st.hardAction!=SchedWatchdogHardAction::Record))
+                DebugChannelSend("{\"error\":\"test-stall 1..30000 ms, below the hard threshold minus 500 ms unless hard action is record\"}\n");
+            else{SchedWatchdogTestStall(ms);DebugSchedulerWatchdogStatus();}
+        }
         else if(StrStartsWith(a,"threshold ")){
             uint32_t ms=0;
             if(!schedwd::ParseThresholdMs(a+sizeof("threshold ")-1,&ms)||!SchedWatchdogSetThresholdMs(ms))
                 DebugChannelSend("{\"error\":\"threshold is 1..60000 ms\"}\n");
             else DebugSchedulerWatchdogStatus();
         }
-        else DebugChannelSend("{\"error\":\"usage: sched watchdog on|off|reset|status|dump|threshold <ms>\"}\n");
+        else DebugChannelSend("{\"error\":\"usage: sched watchdog on|off|reset|status|dump|threshold <ms>|hard <ms> [record|panic|reset]|hard off|record on|off|now|previous [tail]|test-stall <ms>\"}\n");
     }
     else if(StrStartsWith(cmd,"sched lock-stats ")){
         const char* a=cmd+sizeof("sched lock-stats ")-1;

@@ -143,6 +143,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "string.h"
 #include "stall_watch.h"
 #include "stall_record.h"
+#include "sched_watchdog.h"
 #include "cryptvol.h"
 #include "debug_brkvol.h"
 #include "boot_volume_key.h"
@@ -1694,6 +1695,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // RTX DP sink idle-off (Settings feature or diagnostic command).
         brook::DpIdleStart();
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
+        brook::SchedWatchdogBootStart();  // stall watchdog on (100 ms) + RAM stall record
 #if defined(BROOK_REGISTER_TEST_HOOKS)
         brook::HardLockupQemuSelfTestStart();
 #endif

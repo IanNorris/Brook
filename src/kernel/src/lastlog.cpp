@@ -14,6 +14,7 @@
 // begun, so it cannot race the final sync and clean-marker transaction.
 
 #include "lastlog.h"
+#include "sched_watchdog.h"
 #include "lastlog_format.h"
 #include "compat_census.h"
 #include "compat_census_runtime.h"
@@ -308,6 +309,16 @@ int WriteRecord()
     t.str("\n== compat census (top 40 by count) ==\n");
     if (t.used + 8192 < sizeof(g_text)) {
         t.used += CompatCensusFormatSummary(g_text + t.used, 8192, 40);
+        g_text[t.used] = 0;
+    }
+    // The previous boot's RAM stall record (sched_watchdog.h): copied out at
+    // boot, so this is the first place it reaches disk.
+    if (t.used + 8192 < sizeof(g_text)) {
+        const uint32_t mark = t.used;
+        t.str("== previous boot stall record ==\n");
+        const uint32_t n = SchedWatchdogFormatPrevious(g_text + t.used, 8192 - (t.used - mark));
+        if (n) t.used += n;
+        else t.used = mark;
         g_text[t.used] = 0;
     }
     // The serial tail is a superset of the kernel log ring (KPrintf and
