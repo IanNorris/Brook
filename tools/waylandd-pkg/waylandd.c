@@ -3178,6 +3178,11 @@ static void seat_resource_destroy(struct wl_resource *r) {
     }
 }
 
+/* v9 adds wl_pointer.axis_relative_direction (sent from pointer_send_scroll_axis); v10 adds the
+ * REPEATED key state, which only a compositor that repeats keys itself would send: Brook leaves
+ * repeat to clients via repeat_info. v11 (wl_pointer.warp) needs libwayland 1.26; the pinned
+ * nixpkgs ships 1.25, so it waits for the pin bump. */
+#define BROOK_WL_SEAT_VERSION 10
 static void seat_bind(struct wl_client *client, void *data,
                       uint32_t version, uint32_t id) {
     (void)data;
@@ -3694,6 +3699,11 @@ static void pointer_send_scroll_axis(struct wl_resource *pointer, uint32_t now,
         else if (version >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION && ticks)
             wl_pointer_send_axis_discrete(pointer, axis, ticks);
     }
+    /* wl_pointer v9: say whether the axis value is inverted relative to the physical motion
+     * (natural scrolling). Brook applies no such inversion, so it is always identical; sending
+     * it explicitly stops v9 clients from guessing. It must precede the axis event it describes. */
+    if (version >= WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION)
+        wl_pointer_send_axis_relative_direction(pointer, axis, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
     /* Round to the nearest 24.8 fixed-point value at ten pixels per tick. */
     const int32_t scaled = v120 * 10 * 256;
     wl_pointer_send_axis(pointer, now, axis, (scaled + (scaled < 0 ? -60 : 60)) / 120);
@@ -6581,7 +6591,7 @@ static int create_globals(void)
 {
     if (!wl_global_create(g_display, &wl_compositor_interface, BROOK_WL_COMPOSITOR_VERSION, NULL, compositor_bind)) return 0;
     if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 0;
-    if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
+    if (!wl_global_create(g_display, &wl_seat_interface, BROOK_WL_SEAT_VERSION,
                           NULL, seat_bind)) return 0;
     if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,1,NULL,cursor_shape_bind)) return 0;
     if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 0;
