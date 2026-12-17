@@ -3334,6 +3334,7 @@ static void output_release(struct wl_client *c, struct wl_resource *r) {
 static const struct wl_output_interface output_impl = {
     .release = output_release,
 };
+static void xdg_output_resend(struct wl_resource *output);   /* xdg-output.h */
 static void output_send_size(struct wl_resource *r, unsigned index) {
     /* wl_output.mode uses device pixels for every client. Xwayland binds
      * at scale 1; its millimetre dimensions still reflect Brook's DPI. */
@@ -3349,6 +3350,7 @@ static void output_send_size(struct wl_resource *r, unsigned index) {
         WL_OUTPUT_SUBPIXEL_UNKNOWN, "Brook", model, WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                         (int32_t)width, (int32_t)height, d && d->refresh_mhz ? (int32_t)d->refresh_mhz : 60000);
+    xdg_output_resend(r);   /* the logical view of the same head changes with it */
 }
 
 static void output_bind_index(struct wl_client *client, uint32_t version, uint32_t id, unsigned index);
@@ -3496,6 +3498,7 @@ static void output_refresh_due(uint32_t now) {
         output_refresh(now);
 }
 
+#include "xdg-output.h"
 static void output_bind(struct wl_client *client, void *data,
                         uint32_t version, uint32_t id) {
     (void)data;
@@ -3526,8 +3529,7 @@ static void output_bind_index(struct wl_client *client, uint32_t version, uint32
         wl_output_send_scale(r,output_client_scale(client,index));
         if (version >= 4) {
             char name[24];
-            if (index) snprintf(name, sizeof(name), "%s", g_xoutputs[index].desc.name[0] ? g_xoutputs[index].desc.name : "BROOK-2");
-            else snprintf(name, sizeof(name), "BROOK-1");
+            xdg_output_name(index, name, sizeof(name));
             wl_output_send_name(r, name);
             wl_output_send_description(r, "Brook virtual display");
         }
@@ -6634,6 +6636,7 @@ static int create_globals(void)
     if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 0;
     if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 0;
     if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 0;
+    if (!wl_global_create(g_display, &zxdg_output_manager_v1_interface, 3, NULL, xdg_output_manager_bind)) return 0;
     if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 2, NULL, deco_mgr_bind)) return 0;
     if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 0;
     if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 0;
