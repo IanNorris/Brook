@@ -376,7 +376,14 @@ void SchedWatchdogProgress()
 {
     if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) return;
     const uint32_t cpu = SmpCurrentCpuIndex();
-    if (cpu < MAX_CPUS) Stamp(g_cpu[cpu], NowNs());
+    if (cpu >= MAX_CPUS) return;
+    auto& s = g_cpu[cpu];
+    Stamp(s, NowNs());
+    // A wakeup interrupt can switch straight from the idle wait to a task
+    // without returning through the idle loop, which would leave this CPU
+    // marked idle (and never checked) while the task runs. The idle loop
+    // marks it again before its next wait.
+    __atomic_store_n(&s.idle, uint8_t(0), __ATOMIC_RELEASE);
 }
 
 void SchedWatchdogIdle(bool entering)
