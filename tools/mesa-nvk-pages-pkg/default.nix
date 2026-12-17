@@ -6,6 +6,9 @@
 # Enable NVK compression when the Brook kernel admits `nv-drm-compression`
 # (private GETPARAM). NVK_BROOK_NO_COMPRESSION=1 turns it off per process.
 , compression ? false
+# Upstream NVK zcull (Mesa 26.1) backported to 26.0.6; needs the kernel's
+# GET_ZCULL_INFO. NVK_BROOK_ZCULL=0 or /tmp/brook-zcull-off turns it off.
+, zcull ? false
 }:
 
 let
@@ -23,7 +26,7 @@ let
         # _NO_BARRIER_WFI, _ATT_NOWFI (all default off).
         ./nvk-sync-ab.patch
         ./nvk-breadcrumbs.patch
-      ];
+      ] ++ pkgs.lib.optionals zcull [ ./zcull-backport.patch ./brook-zcull.patch ];
     # Pinned nixpkgs declares this output even with Dozen disabled.
     postInstall = old.postInstall + ''
       mkdir -p "$spirv2dxil"

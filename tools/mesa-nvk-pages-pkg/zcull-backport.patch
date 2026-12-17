@@ -1,0 +1,1097 @@
+Backport of upstream NVK zcull to Mesa 26.0.6 (applies after prefer-large-va.patch).
+Upstream commits, in order (mesa/mesa main):
+  MR 33861 (Mesa 26.1): 0f03c8b17366 drm-uapi: Sync nouveau_drm.h
+    76f9a516604d nouveau/winsys: Fetch zcull_info on device create
+    88cc4df9a331 nouveau/headers: Preserve _ before 0-9 in to_camel
+    0920e0afb5c2 nil: Add zcull support
+    5e04c965de20 nvk: Enable basic zcull support
+    c24963d8da68 nvk: Enable zcull for VK_ATTACHMENT_LOAD_OP_LOAD
+    102fa924c2b5 nvk: Remove unused cmd.tls_space_needed
+  MR 40894: c7ab501171e8 nvk: Disable zcull save/restore regions for now
+  MR 41275: d4eb5c76c97e nvk: Split out nvk_cmd_fill_memory
+    cb29829f7255 nvk: Allocate a zcull save region in fewer cases
+    8d054c390ea6 nvk: Zero zcull data in layout transition (bind-time fill removed by hand)
+    0a3eb2b9fbc4 nvk: Don't LOAD_ZCULL w/ VK_RENDERING_RESUMING_BIT
+    216c5c6dde9e nvk: Re-enable zcull save/restore
+Needs the kernel's DRM_NOUVEAU_GET_ZCULL_INFO (0x13); without it NVK keeps zcull off.
+
+diff --git a/include/drm-uapi/nouveau_drm.h b/include/drm-uapi/nouveau_drm.h
+index dd87f8f..1fa82fa 100644
+--- a/include/drm-uapi/nouveau_drm.h
++++ b/include/drm-uapi/nouveau_drm.h
+@@ -432,6 +432,69 @@ struct drm_nouveau_exec {
+ 	__u64 push_ptr;
+ };
+ 
++struct drm_nouveau_get_zcull_info {
++	/**
++	 * @width_align_pixels: required alignment for region widths, in pixels
++	 * (typically #TPC's * 16).
++	 */
++	__u32 width_align_pixels;
++	/**
++	 * @height_align_pixels: required alignment for region heights, in
++	 * pixels (typically 32).
++	 */
++	__u32 height_align_pixels;
++	/**
++	 * @pixel_squares_by_aliquots: the pixel area covered by an aliquot
++	 * (typically #Zcull_banks * 16 * 16).
++	 */
++	__u32 pixel_squares_by_aliquots;
++	/**
++	 * @aliquot_total: the total aliquot pool available in hardware
++	 */
++	__u32 aliquot_total;
++	/**
++	 * @zcull_region_byte_multiplier: the size of an aliquot in bytes, which
++	 * is used for save/restore operations on a region
++	 */
++	__u32 zcull_region_byte_multiplier;
++	/**
++	 * @zcull_region_header_size: the region header size in bytes, which is
++	 * used for save/restore operations on a region
++	 */
++	__u32 zcull_region_header_size;
++	/**
++	 * @zcull_subregion_header_size: the subregion header size in bytes,
++	 * which is used for save/restore operations on a region
++	 */
++	__u32 zcull_subregion_header_size;
++	/**
++	 * @subregion_count: the total number of subregions the hardware
++	 * supports
++	 */
++	__u32 subregion_count;
++	/**
++	 * @subregion_width_align_pixels: required alignment for subregion
++	 * widths, in pixels (typically #TPC's * 16).
++	 */
++	__u32 subregion_width_align_pixels;
++	/**
++	 * @subregion_height_align_pixels: required alignment for subregion
++	 * heights, in pixels
++	 */
++	__u32 subregion_height_align_pixels;
++
++	/**
++	 * @ctxsw_size: the size, in bytes, of a zcull context switching region.
++	 * Will be zero if the kernel does not support zcull context switching.
++	 */
++	__u32 ctxsw_size;
++	/**
++	 * @ctxsw_align: the alignment, in bytes, of a zcull context switching
++	 * region
++	 */
++	__u32 ctxsw_align;
++};
++
+ #define DRM_NOUVEAU_GETPARAM           0x00
+ #define DRM_NOUVEAU_SETPARAM           0x01 /* deprecated */
+ #define DRM_NOUVEAU_CHANNEL_ALLOC      0x02
+@@ -445,6 +508,7 @@ struct drm_nouveau_exec {
+ #define DRM_NOUVEAU_VM_INIT            0x10
+ #define DRM_NOUVEAU_VM_BIND            0x11
+ #define DRM_NOUVEAU_EXEC               0x12
++#define DRM_NOUVEAU_GET_ZCULL_INFO     0x13
+ #define DRM_NOUVEAU_GEM_NEW            0x40
+ #define DRM_NOUVEAU_GEM_PUSHBUF        0x41
+ #define DRM_NOUVEAU_GEM_CPU_PREP       0x42
+@@ -513,6 +577,8 @@ struct drm_nouveau_svm_bind {
+ #define DRM_IOCTL_NOUVEAU_VM_INIT            DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_VM_INIT, struct drm_nouveau_vm_init)
+ #define DRM_IOCTL_NOUVEAU_VM_BIND            DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_VM_BIND, struct drm_nouveau_vm_bind)
+ #define DRM_IOCTL_NOUVEAU_EXEC               DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_EXEC, struct drm_nouveau_exec)
++
++#define DRM_IOCTL_NOUVEAU_GET_ZCULL_INFO     DRM_IOR (DRM_COMMAND_BASE + DRM_NOUVEAU_GET_ZCULL_INFO, struct drm_nouveau_get_zcull_info)
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/src/nouveau/headers/class_parser.py b/src/nouveau/headers/class_parser.py
+index 9172589..71b7741 100644
+--- a/src/nouveau/headers/class_parser.py
++++ b/src/nouveau/headers/class_parser.py
+@@ -386,8 +386,23 @@ impl ArrayMthd for ${to_camel(mthd.name)} {
+ ## A mere convenience to convert snake_case to CamelCase. Numbers are prefixed
+ ## with "_".
+ def to_camel(snake_str):
+-    result = ''.join(word.title() for word in snake_str.split('_'))
+-    return result if not result[0].isdigit() else '_' + result
++    words = snake_str.split("_")
++    words = [w for w in words if w != ""]
++    assert len(words) > 0
++
++    def to_camel_word(prev_word, word):
++        if word[0].isdigit():
++            if prev_word is None or prev_word[-1].isdigit():
++                return "_" + word.lower()
++            else:
++                return word.lower()
++        else:
++            return word.title()
++
++    return "".join(
++        to_camel_word(prev_word, word)
++        for prev_word, word in zip([None] + words, words)
++    )
+ 
+ def strip_parens(s):
+     s = s.strip()
+diff --git a/src/nouveau/headers/nv_device_info.h b/src/nouveau/headers/nv_device_info.h
+index 2344f7f..1532983 100644
+--- a/src/nouveau/headers/nv_device_info.h
++++ b/src/nouveau/headers/nv_device_info.h
+@@ -14,6 +14,23 @@ enum ENUM_PACKED nv_device_type {
+    NV_DEVICE_TYPE_SOC,
+ };
+ 
++/* Matches drm_nouveau_get_zcull_info */
++struct nv_zcull_device_info {
++   uint32_t width_align_pixels;
++   uint32_t height_align_pixels;
++   uint32_t pixel_squares_by_aliquots;
++   uint32_t aliquot_total;
++   uint32_t zcull_region_byte_multiplier;
++   uint32_t zcull_region_header_size;
++   uint32_t zcull_subregion_header_size;
++   uint32_t subregion_count;
++   uint32_t subregion_width_align_pixels;
++   uint32_t subregion_height_align_pixels;
++
++   uint32_t ctxsw_size;
++   uint32_t ctxsw_align;
++};
++
+ struct nv_device_info {
+    enum nv_device_type type;
+ 
+@@ -63,6 +80,9 @@ struct nv_device_info {
+     */
+    uint16_t sm_smem_sizes_kB[10];
+    uint8_t sm_smem_size_count;
++
++   struct nv_zcull_device_info zcull_info;
++   bool has_zcull_info;
+ };
+ 
+ static inline void
+diff --git a/src/nouveau/headers/nv_push.h b/src/nouveau/headers/nv_push.h
+index 1b1127c..54b81b6 100644
+--- a/src/nouveau/headers/nv_push.h
++++ b/src/nouveau/headers/nv_push.h
+@@ -66,6 +66,7 @@ void vk_push_print(FILE *fp, const struct nv_push *push,
+                    const struct nv_device_info *devinfo) ATTRIBUTE_COLD;
+ 
+ #define SUBC_NV9097 0
++#define SUBC_NV9297 0
+ #define SUBC_NVA097 0
+ #define SUBC_NVB097 0
+ #define SUBC_NVB197 0
+diff --git a/src/nouveau/nil/cbindgen.toml b/src/nouveau/nil/cbindgen.toml
+index b7c9e01..18a14e9 100644
+--- a/src/nouveau/nil/cbindgen.toml
++++ b/src/nouveau/nil/cbindgen.toml
+@@ -14,6 +14,7 @@ renaming_overrides_prefixing = true
+ # See https://github.com/mozilla/cbindgen/issues/621
+ [export.rename]
+ "nv_device_info" = "struct nv_device_info"
++"nv_zcull_device_info" = "struct nv_zcull_device_info"
+ "pipe_format" = "enum pipe_format"
+ "pipe_swizzle" = "enum pipe_swizzle"
+ "MAX_LEVELS" = "NIL_MAX_LEVELS"
+@@ -35,6 +36,7 @@ renaming_overrides_prefixing = true
+ "View" = "nil_view"
+ "ViewAccess" = "nil_view_access"
+ "ViewType" = "nil_view_type"
++"ZCull" = "nil_zcull"
+ 
+ # There's just no good solution for this one
+ "ImageUsageFlags" = "nil_image_usage_flags"
+diff --git a/src/nouveau/nil/lib.rs b/src/nouveau/nil/lib.rs
+index 92a5a6a..64044be 100644
+--- a/src/nouveau/nil/lib.rs
++++ b/src/nouveau/nil/lib.rs
+@@ -12,6 +12,7 @@ mod image;
+ mod modifiers;
+ mod su_info;
+ mod tiling;
++mod zcull;
+ 
+ pub trait ILog2Ceil {
+     fn ilog2_ceil(self) -> Self;
+diff --git a/src/nouveau/nil/meson.build b/src/nouveau/nil/meson.build
+index 1e77584..0a1860f 100644
+--- a/src/nouveau/nil/meson.build
++++ b/src/nouveau/nil/meson.build
+@@ -57,6 +57,7 @@ _nil_bindings_rs = rust.bindgen(
+     '--allowlist-type', 'nil_format_support_flags',
+     '--allowlist-type', 'nv_device_info',
+     '--allowlist-type', 'nv_device_type',
++    '--allowlist-type', 'nv_zcull_device_info',
+     '--allowlist-type', 'pipe_format',
+     '--allowlist-type', 'pipe_swizzle',
+     '--allowlist-var', 'nil_format_table',
+@@ -84,6 +85,20 @@ _libnil = static_library(
+   dependencies: _libnil_deps,
+ )
+ 
++# TODO: Linking Rust executables (such as unit tests) doesn't play nicely
++# with the sanitizers because meson doesn't know to pass -fsanitize to the
++# Rust linker.  See also https://github.com/mesonbuild/meson/issues/11741
++if with_tests and get_option('b_sanitize') == 'none'
++  rust.test(
++    'nil',
++    _libnil,
++    suite : ['nouveau'],
++    # This is needed to ensure we link against glibc
++    # See also https://gitlab.freedesktop.org/mesa/mesa/-/issues/11632
++    rust_args: ['-C', 'default-linker-libraries'],
++  )
++endif
++
+ _nil_h = custom_target(
+   'nil_h',
+   input : [files('cbindgen.toml'), 'lib.rs'],
+diff --git a/src/nouveau/nil/zcull.rs b/src/nouveau/nil/zcull.rs
+new file mode 100644
+index 0000000..6b7a84e
+--- /dev/null
++++ b/src/nouveau/nil/zcull.rs
+@@ -0,0 +1,289 @@
++// Copyright © 2025 Valve Corporation
++// SPDX-License-Identifier: MIT
++
++use crate::nvidia_headers::Mthd;
++use nil_rs_bindings::*;
++use nvidia_headers::classes::cl9297::mthd::{
++    AssignZcullSubregionsAlgorithm, SetZcullRegionFormatType,
++    SetZcullSubregionAllocation, SetZcullSubregionAllocationFormat,
++};
++
++pub const MAX_SUBREGIONS: usize = 16;
++
++fn prev_multiple_of(x: u32, y: u32) -> u32 {
++    (x / y) * y
++}
++
++#[repr(C)]
++#[derive(Clone, Debug, PartialEq)]
++pub struct ZCull {
++    pub x: u32,
++    pub y: u32,
++    pub width: u32,
++    pub height: u32,
++    pub size_B: u32,
++    pub align_B: u32,
++    pub region_format: u16, // SetZcullRegionFormatType
++    pub normalized_aliquots: u32,
++    pub aliquot_count: u32,
++    pub subregions: [u32; MAX_SUBREGIONS],
++    pub subregion_count: u32,
++    pub subregion_algorithm: u16, // AssignZcullSubregionsAlgorithm
++}
++
++impl ZCull {
++    #[no_mangle]
++    pub extern "C" fn nil_zcull_new(
++        dev: &nv_zcull_device_info,
++        x: u32,
++        y: u32,
++        width: u32,
++        height: u32,
++    ) -> Self {
++        Self::new(dev, x, y, width, height)
++    }
++
++    pub fn new(
++        dev_info: &nv_zcull_device_info,
++        x: u32,
++        y: u32,
++        width: u32,
++        height: u32,
++    ) -> Self {
++        // Align region
++        let x_align: u32 = dev_info.subregion_width_align_pixels;
++        let y_align: u32 = dev_info.subregion_height_align_pixels;
++
++        let x0 = prev_multiple_of(x, x_align);
++        let x1 = (x + width).next_multiple_of(x_align);
++        let y0 = prev_multiple_of(y, y_align);
++        let y1 = (y + height).next_multiple_of(y_align);
++
++        let x = x0;
++        let y = y0;
++        let width: u64 = (x1 - x0).into();
++        let height: u64 = (y1 - y0).into();
++
++        // This is based on the heuristic reverse engineered here:
++        // https://gitlab.freedesktop.org/mhenning/re/-/blob/main/zcull_fb_size/heuristic.py
++        // Our heuristic doesn't match the proprietary diver exactly but it's
++        // pretty close
++        let normalized_aliquots_per_region = (width * height)
++            .div_ceil(dev_info.pixel_squares_by_aliquots.into())
++            .div_ceil(dev_info.subregion_count.into());
++        let normalized_aliquots = normalized_aliquots_per_region
++            * u64::from(dev_info.subregion_count);
++
++        assert!(dev_info.subregion_count <= MAX_SUBREGIONS.try_into().unwrap());
++        let mut subregion_aliquots = [0; MAX_SUBREGIONS];
++        let mut subregion_format =
++            [SetZcullSubregionAllocationFormat::None; MAX_SUBREGIONS];
++        let mut subregions = [0; MAX_SUBREGIONS];
++
++        let format_priorities = [
++            (SetZcullSubregionAllocationFormat::Z4x8_2x2, 8),
++            (SetZcullSubregionAllocationFormat::Z8x8_4x2, 4),
++            (SetZcullSubregionAllocationFormat::Z16x16_4x2, 2),
++            (SetZcullSubregionAllocationFormat::Z16x16x2_4x4, 1),
++        ];
++
++        let mut remaining_aliquots: u64 = dev_info.aliquot_total.into();
++        for i in (0..usize::try_from(dev_info.subregion_count).unwrap()).rev() {
++            for (fmt, factor) in format_priorities {
++                let aliquot_count =
++                    (factor * normalized_aliquots_per_region).div_ceil(2);
++                let aliquot_count_all =
++                    u64::try_from(i + 1).unwrap() * aliquot_count;
++                if aliquot_count_all <= remaining_aliquots {
++                    subregion_aliquots[i] = aliquot_count;
++                    subregion_format[i] = fmt;
++                    remaining_aliquots -= subregion_aliquots[i];
++                    break;
++                }
++            }
++
++            subregions[i] = SetZcullSubregionAllocation {
++                subregion_id: i.try_into().unwrap(),
++                aliquots: subregion_aliquots[i].try_into().unwrap(),
++                format: subregion_format[i],
++            }
++            .to_bits();
++        }
++
++        let region_format = SetZcullRegionFormatType::Z4x4;
++        let aliquot_count: u64 = subregion_aliquots.iter().sum();
++
++        let mut subregion_algorithm = AssignZcullSubregionsAlgorithm::Static;
++        for i in 1..usize::try_from(dev_info.subregion_count).unwrap() {
++            if subregion_format[0] != subregion_format[i] {
++                subregion_algorithm = AssignZcullSubregionsAlgorithm::Adaptive;
++            }
++        }
++
++        let aliquot_count = u32::try_from(aliquot_count).unwrap();
++        assert!(aliquot_count <= dev_info.aliquot_total);
++
++        let size_B = aliquot_count * dev_info.zcull_region_byte_multiplier
++            + dev_info.zcull_region_header_size
++            + dev_info.zcull_subregion_header_size;
++
++        ZCull {
++            x,
++            y,
++            width: width.try_into().unwrap(),
++            height: height.try_into().unwrap(),
++            size_B,
++            align_B: 0x400, // TODO: Can this be smaller?
++            region_format: region_format as u16,
++            normalized_aliquots: normalized_aliquots.try_into().unwrap(),
++            aliquot_count,
++            subregions,
++            subregion_count: dev_info.subregion_count,
++            subregion_algorithm: subregion_algorithm as u16,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const REFERENCE_DEV_INFO: nv_zcull_device_info = nv_zcull_device_info {
++        width_align_pixels: 224,
++        height_align_pixels: 32,
++        pixel_squares_by_aliquots: 3584,
++        aliquot_total: 5120,
++        zcull_region_byte_multiplier: 128,
++        zcull_region_header_size: 224,
++        zcull_subregion_header_size: 1344,
++        subregion_count: 16,
++        subregion_width_align_pixels: 224,
++        subregion_height_align_pixels: 64,
++
++        ctxsw_size: 657408,
++        ctxsw_align: 4096,
++    };
++
++    fn check_subregions(zcull: &ZCull, expected_subregion_data: &[u32]) {
++        assert_eq!(
++            usize::try_from(zcull.subregion_count).unwrap() * 2,
++            expected_subregion_data.len(),
++        );
++
++        for (i, item) in expected_subregion_data.chunks_exact(2).enumerate() {
++            let subregion_aliquots = item[0];
++            let subregion_format = u16::try_from(item[1]).unwrap();
++            let subregion_format: SetZcullSubregionAllocationFormat =
++                unsafe { std::mem::transmute(subregion_format) };
++            let expected = SetZcullSubregionAllocation {
++                subregion_id: i.try_into().unwrap(),
++                aliquots: subregion_aliquots,
++                format: subregion_format,
++            }
++            .to_bits();
++
++            // For Adaptive, our current region assignment heuristic differs
++            // slightly from the proprietary driver, so only check equivalence
++            // for Static
++            if zcull.subregion_algorithm
++                == AssignZcullSubregionsAlgorithm::Static as u16
++            {
++                assert_eq!(zcull.subregions[i], expected);
++            }
++        }
++    }
++
++    fn check_reference(data: [u32; 5 + 16 * 2]) {
++        let [width, height, aliquot_count, normalized_aliquots, subregion_algorithm, expected_subregion_data @ ..] =
++            data;
++
++        let zcull =
++            ZCull::new(&REFERENCE_DEV_INFO, 0, 0, width.into(), height.into());
++        assert_eq!(zcull.aliquot_count, aliquot_count);
++        assert_eq!(zcull.normalized_aliquots, normalized_aliquots);
++        assert_eq!(u32::from(zcull.subregion_algorithm), subregion_algorithm);
++        check_subregions(&zcull, &expected_subregion_data);
++    }
++
++    macro_rules! test_data {
++        {
++            $(
++                $w:literal, $h:literal, "Z_4X4", $($i:literal),* ;
++            )*
++        }
++        => {
++            #[test]
++            fn test_reference() {
++                $(
++                    check_reference([ $w, $h, $($i),* ]);
++                )*
++            }
++        }
++    }
++
++    // This data is dumped from the proprietary driver by running a simple
++    // vulkan app and analyzing the command buffers it submits
++    // See https://gitlab.freedesktop.org/mhenning/re/-/blob/main/zcull_fb_size/collect_data.py
++    test_data! {
++        224,32,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        224,64,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        224,128,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        224,256,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        224,512,"Z_4X4",128,32,0,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8;
++        224,1024,"Z_4X4",256,64,0,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8;
++        224,2048,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        224,4096,"Z_4X4",1024,256,0,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8;
++        224,8192,"Z_4X4",2048,512,0,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8;
++        224,16384,"Z_4X4",4096,1024,0,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8;
++        448,32,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        448,64,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        448,128,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        448,256,"Z_4X4",128,32,0,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8;
++        448,512,"Z_4X4",256,64,0,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8;
++        448,1024,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        448,2048,"Z_4X4",1024,256,0,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8;
++        448,4096,"Z_4X4",2048,512,0,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8;
++        448,8192,"Z_4X4",4096,1024,0,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8;
++        448,16384,"Z_4X4",5120,2048,1,512,8,512,8,512,8,512,8,512,8,512,8,512,8,256,5,256,5,256,5,256,5,128,2,128,2,128,2,64,0,64,0;
++        896,32,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        896,64,"Z_4X4",64,16,0,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8,4,8;
++        896,128,"Z_4X4",128,32,0,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8;
++        896,256,"Z_4X4",256,64,0,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8;
++        896,512,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        896,1024,"Z_4X4",1024,256,0,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8;
++        896,2048,"Z_4X4",2048,512,0,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8;
++        896,4096,"Z_4X4",4096,1024,0,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8;
++        896,8192,"Z_4X4",5120,2048,1,512,8,512,8,512,8,512,8,512,8,512,8,512,8,256,5,256,5,256,5,256,5,128,2,128,2,128,2,64,0,64,0;
++        896,16384,"Z_4X4",5120,4096,1,1024,8,512,5,512,5,512,5,512,5,256,2,256,2,256,2,256,2,256,2,128,0,128,0,128,0,128,0,128,0,128,0;
++        1792,32,"Z_4X4",128,32,0,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8;
++        1792,64,"Z_4X4",128,32,0,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8;
++        1792,128,"Z_4X4",256,64,0,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8;
++        1792,256,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        1792,512,"Z_4X4",1024,256,0,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8;
++        1792,1024,"Z_4X4",2048,512,0,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8;
++        1792,2048,"Z_4X4",4096,1024,0,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8;
++        1792,4096,"Z_4X4",5120,2048,1,512,8,512,8,512,8,512,8,512,8,512,8,512,8,256,5,256,5,256,5,256,5,128,2,128,2,128,2,64,0,64,0;
++        1792,8192,"Z_4X4",5120,4096,1,1024,8,512,5,512,5,512,5,512,5,256,2,256,2,256,2,256,2,256,2,128,0,128,0,128,0,128,0,128,0,128,0;
++        1792,16384,"Z_4X4",5120,8192,1,512,2,512,2,512,2,512,2,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0;
++        3584,32,"Z_4X4",256,64,0,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8;
++        3584,64,"Z_4X4",256,64,0,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8,16,8;
++        3584,128,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        3584,256,"Z_4X4",1024,256,0,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8;
++        3584,512,"Z_4X4",2048,512,0,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8;
++        3584,1024,"Z_4X4",4096,1024,0,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8;
++        3584,2048,"Z_4X4",5120,2048,1,512,8,512,8,512,8,512,8,512,8,512,8,512,8,256,5,256,5,256,5,256,5,128,2,128,2,128,2,64,0,64,0;
++        3584,4096,"Z_4X4",5120,4096,1,1024,8,512,5,512,5,512,5,512,5,256,2,256,2,256,2,256,2,256,2,128,0,128,0,128,0,128,0,128,0,128,0;
++        3584,8192,"Z_4X4",5120,8192,1,512,2,512,2,512,2,512,2,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0;
++        3584,16384,"Z_4X4",5120,16384,1,512,0,512,0,512,0,512,0,512,0,512,0,512,0,512,0,512,0,512,0,0,15,0,15,0,15,0,15,0,15,0,15;
++        7168,32,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        7168,64,"Z_4X4",512,128,0,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8,32,8;
++        7168,128,"Z_4X4",1024,256,0,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8,64,8;
++        7168,256,"Z_4X4",2048,512,0,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8,128,8;
++        7168,512,"Z_4X4",4096,1024,0,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8,256,8;
++        7168,1024,"Z_4X4",5120,2048,1,512,8,512,8,512,8,512,8,512,8,512,8,512,8,256,5,256,5,256,5,256,5,128,2,128,2,128,2,64,0,64,0;
++        7168,2048,"Z_4X4",5120,4096,1,1024,8,512,5,512,5,512,5,512,5,256,2,256,2,256,2,256,2,256,2,128,0,128,0,128,0,128,0,128,0,128,0;
++        7168,4096,"Z_4X4",5120,8192,1,512,2,512,2,512,2,512,2,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0,256,0;
++        7168,8192,"Z_4X4",5120,16384,1,512,0,512,0,512,0,512,0,512,0,512,0,512,0,512,0,512,0,512,0,0,15,0,15,0,15,0,15,0,15,0,15;
++        7168,16384,"Z_4X4",5120,32768,1,1024,0,1024,0,1024,0,1024,0,1024,0,0,15,0,15,0,15,0,15,0,15,0,15,0,15,0,15,0,15,0,15,0,15;
++    }
++}
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index e2fd0bb..e2b3c85 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -752,6 +752,25 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
+       P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
+ }
+ 
++static void
++nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
++                                const VkDependencyInfo *dep)
++{
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
++      if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
++          bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
++         VK_FROM_HANDLE(nvk_image, image, bar->image);
++         /*
++          * zcull hardware kills the context if we try to LOAD_ZCULL on garbage
++          * data. Handle this by initializing the zcull data to zero.
++          */
++         if (image->zcull.nil.size_B > 0)
++            nvk_cmd_fill_memory(cmd, image->zcull.addr, image->zcull.nil.size_B, 0);
++      }
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                         const VkDependencyInfo *pDependencyInfo)
+@@ -759,6 +778,7 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
+    nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
++   nvk_cmd_image_layout_transition(cmd, pDependencyInfo);
+    nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
+ }
+ 
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.h b/src/nouveau/vulkan/nvk_cmd_buffer.h
+index e73b3ef..f78571c 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -236,8 +236,6 @@ struct nvk_cmd_buffer {
+     */
+    struct util_dynarray pushes;
+ 
+-   uint64_t tls_space_needed;
+-
+    uint8_t prev_subc;
+ };
+ 
+@@ -409,6 +407,10 @@ void nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
+                              uint32_t groupCountY,
+                              uint32_t groupCountZ);
+ 
++void nvk_cmd_fill_memory(struct nvk_cmd_buffer *cmd,
++                         uint64_t dst_addr, uint64_t size,
++                         uint32_t data);
++
+ void nvk_meta_resolve_rendering(struct nvk_cmd_buffer *cmd,
+                                 const VkRenderingInfo *pRenderingInfo);
+ 
+diff --git a/src/nouveau/vulkan/nvk_cmd_copy.c b/src/nouveau/vulkan/nvk_cmd_copy.c
+index 09028af..3f6956f 100644
+--- a/src/nouveau/vulkan/nvk_cmd_copy.c
++++ b/src/nouveau/vulkan/nvk_cmd_copy.c
+@@ -893,19 +893,11 @@ nvk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
+-                  VkBuffer dstBuffer,
+-                  VkDeviceSize dstOffset,
+-                  VkDeviceSize size,
+-                  uint32_t data)
++void
++nvk_cmd_fill_memory(struct nvk_cmd_buffer *cmd,
++                    uint64_t dst_addr, uint64_t size,
++                    uint32_t data)
+ {
+-   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+-   VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
+-
+-   uint64_t dst_addr = vk_buffer_address(&dst_buffer->vk, dstOffset);
+-   size = vk_buffer_range(&dst_buffer->vk, dstOffset, size);
+-
+    uint32_t max_dim = 1 << 15;
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
+@@ -964,6 +956,22 @@ nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdFillBuffer(VkCommandBuffer commandBuffer,
++                  VkBuffer dstBuffer,
++                  VkDeviceSize dstOffset,
++                  VkDeviceSize size,
++                  uint32_t data)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(nvk_buffer, dst_buffer, dstBuffer);
++
++   uint64_t dst_addr = vk_buffer_address(&dst_buffer->vk, dstOffset);
++   size = vk_buffer_range(&dst_buffer->vk, dstOffset, size);
++
++   nvk_cmd_fill_memory(cmd, dst_addr, size, data);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+                     VkBuffer dstBuffer,
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 6b384e1..59bdb11 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -14,12 +14,14 @@
+ #include "nvk_shader.h"
+ 
+ #include "util/bitpack_helpers.h"
++#include "util/compiler.h"
+ #include "vk_format.h"
+ #include "vk_render_pass.h"
+ #include "vk_standard_sample_locations.h"
+ 
+ #include "nv_push_cl902d.h"
+ #include "nv_push_cl9097.h"
++#include "nv_push_cl9297.h"
+ #include "nv_push_cl90b5.h"
+ #include "nv_push_cl90c0.h"
+ #include "nv_push_cla097.h"
+@@ -474,8 +476,15 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
+    P_NV9097_SET_WINDOW_OFFSET_X(p, 0);
+    P_NV9097_SET_WINDOW_OFFSET_Y(p, 0);
+ 
+-   P_IMMD(p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3f);
+-   P_IMMD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_WINDOW_CLIP_ENABLED), 0);
++   P_IMMD(p, NV9097, SET_ZCULL_BOUNDS, {
++      .z_min_unbounded_enable = false,
++      .z_max_unbounded_enable = false,
++   });
++   P_IMMD(p, NV9097, SET_ZCULL, {
++      .z_enable = true,
++      .stencil_enable = false,
++   });
++
+    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_UPDATE_WINDOW_CLIP));
+    P_INLINE_DATA(p, 1);
+    P_IMMD(p, NV9097, SET_CLIP_ID_TEST, ENABLE_FALSE);
+@@ -1011,13 +1020,39 @@ get_depth_stencil_plane_params(struct nvk_image_view *iview,
+    *image_out = nil_image;
+ }
+ 
++static struct nvk_zcull_plane*
++nvk_get_zcull_plane(struct nvk_rendering_state *render) {
++   if (render->depth_att.iview) {
++      struct nvk_image *img = (struct nvk_image*) render->depth_att.iview->vk.image;
++      if (img->zcull.nil.size_B > 0) {
++         return &img->zcull;
++      }
++   }
++   return NULL;
++}
++
++static uint32_t
++nvk_vk_format_to_zcull_format(VkFormat format) {
++   switch (format) {
++      case VK_FORMAT_D32_SFLOAT:
++      case VK_FORMAT_D32_SFLOAT_S8_UINT:
++         return NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_ZF32_1;
++      case VK_FORMAT_D16_UNORM:
++      case VK_FORMAT_D24_UNORM_S8_UINT:
++      case VK_FORMAT_X8_D24_UNORM_PACK32:
++         return NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_FP;
++      default:
++         assert(!"Unknown depth format");
++         return NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_ZF32_1;
++   }
++}
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                       const VkRenderingInfo *pRenderingInfo)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   const struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+    struct nvk_rendering_state *render = &cmd->state.gfx.render;
+ 
+@@ -1066,7 +1101,10 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    nvk_cmd_buffer_dirty_render_pass(cmd);
+ 
+-   struct nv_push *p = nvk_cmd_buffer_push(cmd, NVK_MAX_RTS * 12 + 44);
++   const size_t zcull_count = 47;
++   struct nv_push *p = nvk_cmd_buffer_push(
++      cmd, NVK_MAX_RTS * 12 + 44 + zcull_count
++   );
+ 
+    P_IMMD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK),
+           render->view_mask);
+@@ -1327,6 +1365,105 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       P_IMMD(p, NV9097, SET_ZT_SELECT, 0 /* target_count */);
+    }
+ 
++   /* TODO: zcull for depth-stencil */
++   struct nvk_zcull_plane *zcull_plane = nvk_get_zcull_plane(render);
++   bool use_zcull = pdev->info.has_zcull_info &&
++      pRenderingInfo->pDepthAttachment != NULL &&
++      pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
++      pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&
++      (zcull_plane ||
++       pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
++
++   if (use_zcull) {
++      uint32_t start_count = nv_push_dw_count(p);
++      struct nil_zcull zcull_info;
++      uint64_t addr_begin, addr_end;
++
++      if (zcull_plane) {
++         zcull_info = zcull_plane->nil;
++         addr_begin = zcull_plane->addr;
++         addr_end = zcull_plane->addr + zcull_plane->nil.size_B;
++      } else {
++         zcull_info = nil_zcull_new(
++            &pdev->info.zcull_info,
++            render->area.offset.x,
++            render->area.offset.y,
++            render->area.extent.width,
++            render->area.extent.height
++         );
++         addr_begin = 0;
++         addr_end = 0;
++      }
++
++      P_IMMD(p, NV9097, SET_ACTIVE_ZCULL_REGION, 0);
++
++      P_MTHD(p, NV9097, SET_ZCULL_REGION_LOCATION);
++      P_NV9097_SET_ZCULL_REGION_LOCATION(p, {
++         .start_aliquot = 0,
++         .aliquot_count = zcull_info.aliquot_count,
++      });
++      P_NV9097_SET_ZCULL_REGION_ALIQUOTS(p, zcull_info.aliquot_count);
++
++      P_MTHD(p, NV9097, SET_ZCULL_STORAGE_A);
++      P_NV9097_SET_ZCULL_STORAGE_A(p, addr_begin >> 32);
++      P_NV9097_SET_ZCULL_STORAGE_B(p, addr_begin & UINT32_MAX);
++      P_NV9097_SET_ZCULL_STORAGE_C(p, addr_end >> 32);
++      P_NV9097_SET_ZCULL_STORAGE_D(p, addr_end & UINT32_MAX);
++
++      P_IMMD(p, NV9097, SET_ZCULL_REGION_FORMAT, TYPE_Z_4X4);
++
++      P_MTHD(p, NV9097, SET_ZCULL_REGION_SIZE_A);
++      P_NV9097_SET_ZCULL_REGION_SIZE_A(p, zcull_info.width);
++      P_NV9097_SET_ZCULL_REGION_SIZE_B(p, zcull_info.height);
++      P_NV9097_SET_ZCULL_REGION_SIZE_C(p, 1);
++      P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_C(p, 0);
++
++      P_MTHD(p, NV9097, SET_ZCULL_REGION_PIXEL_OFFSET_A);
++      P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_A(p, zcull_info.x);
++      P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_B(p, zcull_info.y);
++
++      P_IMMD(p, NV9297, SET_ZCULL_SUBREGION, {
++         .enable = true,
++         .normalized_aliquots = zcull_info.normalized_aliquots,
++      });
++
++      P_IMMD(p, NV9097, SET_ZCULL_CRITERION, {
++         .sfunc = SFUNC_NEVER,  /* stencil func */
++         .no_invalidate = false,
++         .force_match = false,
++         .sref = 0,
++         .smask = 0,
++      });
++
++      VkFormat fmt = render->depth_att.iview->vk.format;
++      P_IMMD(p, NV9097, SET_ZCULL_DIR_FORMAT, {
++         /* I've tried a variety of depthCompareOp values and depth clear
++          * values, but the blob seems to always use ZDIR_LESS
++          */
++         .zdir = ZDIR_LESS,
++         .zformat = nvk_vk_format_to_zcull_format(fmt),
++      });
++
++      P_0INC(p, NV9297, SET_ZCULL_SUBREGION_ALLOCATION);
++      for (int i = 0; i < zcull_info.subregion_count; i++) {
++         nv_push_val(p, NV9297_SET_ZCULL_SUBREGION_ALLOCATION,
++                     zcull_info.subregions[i]);
++      }
++
++      P_IMMD(p, NV9297, ASSIGN_ZCULL_SUBREGIONS,
++             zcull_info.subregion_algorithm);
++
++      P_IMMD(p, NV9297, SET_ZCULL_SUBREGION_REPORT_TYPE, {
++         .enable = true,
++         .type = TYPE_DEPTH_TEST,
++      });
++
++      uint32_t end_count = nv_push_dw_count(p);
++      assert(end_count - start_count <= zcull_count);
++   } else {
++      P_IMMD(p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3f);
++   }
++
+    if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
+       assert(render->fsr_att.iview == NULL);
+    } else if (render->fsr_att.iview != NULL) {
+@@ -1415,6 +1552,38 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    if (render->flags & VK_RENDERING_RESUMING_BIT)
+       return;
+ 
++   if (use_zcull) {
++      float depth = 0.0f;
++      switch (pRenderingInfo->pDepthAttachment->loadOp) {
++         case VK_ATTACHMENT_LOAD_OP_CLEAR:
++            depth =
++               pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
++            FALLTHROUGH;
++         case VK_ATTACHMENT_LOAD_OP_DONT_CARE:
++            p = nvk_cmd_buffer_push(cmd, 4);
++            P_IMMD(p, NV9097, SET_Z_CLEAR_VALUE, fui(depth));
++
++            P_IMMD(p, NV9097, CLEAR_ZCULL_REGION, {
++               .z_enable = true,
++               .stencil_enable = false,
++               .use_clear_rect = false,
++               .use_rt_array_index = false,
++               .make_conservative = true,
++            });
++            break;
++
++         case VK_ATTACHMENT_LOAD_OP_LOAD:
++            assert(zcull_plane);
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_IMMD(p, NV9097, LOAD_ZCULL, 0);
++            break;
++
++         default:
++            assert(!"Unhandled loadOp");
++            break;
++      }
++   }
++
+    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+       const struct nvk_image_view *iview = render->color_att[i].iview;
+       if (iview == NULL)
+@@ -1495,6 +1664,13 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+    struct nvk_rendering_state *render = &cmd->state.gfx.render;
+ 
++   struct nvk_zcull_plane* zcull_plane = nvk_get_zcull_plane(render);
++   if (zcull_plane &&
++       render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE) {
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++      P_IMMD(p, NV9097, STORE_ZCULL, 0);
++   }
++
+    if (!(render->flags & VK_RENDERING_SUSPENDING_BIT)) {
+       for (uint32_t i = 0; i < render->color_att_count; i++) {
+          struct nvk_image_view *iview = render->color_att[i].iview;
+diff --git a/src/nouveau/vulkan/nvk_host_copy.c b/src/nouveau/vulkan/nvk_host_copy.c
+index acf34ec..a411434 100644
+--- a/src/nouveau/vulkan/nvk_host_copy.c
++++ b/src/nouveau/vulkan/nvk_host_copy.c
+@@ -572,6 +572,11 @@ nvk_TransitionImageLayoutEXT(VkDevice device,
+                              uint32_t transitionCount,
+                              const VkHostImageLayoutTransitionInfoEXT *transitions)
+ {
+-   /* Nothing to do here */
++   for (uint32_t t = 0; t < transitionCount; t++) {
++      VK_FROM_HANDLE(nvk_image, image, transitions[t].image);
++
++      /* Zcull is disabled for VK_IMAGE_USAGE_HOST_TRANSFER_BIT */
++      assert(image->zcull.nil.size_B == 0);
++   }
+    return VK_SUCCESS;
+ }
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index e469739..0f0acf8 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1026,6 +1026,30 @@ nvk_image_init(struct nvk_device *dev,
+       }
+    }
+ 
++   const VkImageUsageFlagBits READ_ONLY_IMAGE_USAGE =
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++      VK_IMAGE_USAGE_SAMPLED_BIT |
++      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++
++   /*
++    * We don't know how to update the zcull data if the image is written
++    * as anything other than a depth attachment
++    */
++   const VkImageUsageFlagBits ZCULL_COMPATIBLE_IMAGE_USAGE =
++      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | READ_ONLY_IMAGE_USAGE;
++
++   if ((image->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
++       (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
++       !(image->vk.usage & ~ZCULL_COMPATIBLE_IMAGE_USAGE) &&
++       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++       image->vk.image_type != VK_IMAGE_TYPE_3D &&
++       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
++       pdev->info.has_zcull_info) {
++      image->zcull.nil = nil_zcull_new(&pdev->info.zcull_info, 0, 0,
++                                       image->vk.extent.width,
++                                       image->vk.extent.height);
++   }
++
+    const enum pipe_format plane0_format = image->planes[0].nil.format.p_format;
+    if (plane0_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+       struct nil_image_init_info stencil_nil_info = {
+@@ -1243,6 +1267,17 @@ nvk_image_plane_add_req(struct nvk_device *dev,
+    *size_B += plane_size_B;
+ }
+ 
++static void
++nvk_image_zcull_add_req(struct nvk_device *dev,
++                        const struct nvk_zcull_plane *zcull,
++                        uint64_t *size_B, uint32_t *align_B)
++{
++   assert(util_is_power_of_two_or_zero64(*align_B));
++   *align_B = MAX2(*align_B, zcull->nil.align_B);
++   *size_B = align64(*size_B, zcull->nil.align_B);
++   *size_B += zcull->nil.size_B;
++}
++
+ static void
+ nvk_get_image_memory_requirements(struct nvk_device *dev,
+                                   struct nvk_image *image,
+@@ -1277,6 +1312,10 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
+       }
+    }
+ 
++   if (image->zcull.nil.size_B > 0) {
++      nvk_image_zcull_add_req(dev, &image->zcull, &size_B, &align_B);
++   }
++
+    if (image->stencil_copy_temp.nil.size_B > 0) {
+       nvk_image_plane_add_req(dev, image, &image->stencil_copy_temp,
+                               &size_B, &align_B);
+@@ -1576,6 +1615,17 @@ nvk_image_plane_bind(struct nvk_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++nvk_image_zcull_bind(struct nvk_zcull_plane *zcull,
++                     struct nvk_device_memory *mem,
++                     uint64_t *offset_B)
++{
++   *offset_B = align64(*offset_B, zcull->nil.align_B);
++   zcull->addr = mem->mem->va->addr + *offset_B;
++   *offset_B += zcull->nil.size_B;
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ nvk_bind_image_memory(struct nvk_device *dev,
+                       const VkBindImageMemoryInfo *info)
+@@ -1626,6 +1676,12 @@ nvk_bind_image_memory(struct nvk_device *dev,
+       }
+    }
+ 
++   if (image->zcull.nil.size_B > 0) {
++      result = nvk_image_zcull_bind(&image->zcull, mem, &offset_B);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    if (image->stencil_copy_temp.nil.size_B > 0) {
+       result = nvk_image_plane_bind(dev, image, &image->stencil_copy_temp,
+                                     mem, &offset_B);
+diff --git a/src/nouveau/vulkan/nvk_image.h b/src/nouveau/vulkan/nvk_image.h
+index aca67ee..dd89f3c 100644
+--- a/src/nouveau/vulkan/nvk_image.h
++++ b/src/nouveau/vulkan/nvk_image.h
+@@ -70,6 +70,11 @@ struct nvk_image_plane {
+    uint64_t host_offset;
+ };
+ 
++struct nvk_zcull_plane {
++   struct nil_zcull nil;
++   uint64_t addr;
++};
++
+ struct nvk_image {
+    struct vk_image vk;
+ 
+@@ -88,6 +93,8 @@ struct nvk_image {
+    uint8_t plane_count;
+    struct nvk_image_plane planes[NVK_MAX_IMAGE_PLANES];
+ 
++   struct nvk_zcull_plane zcull;
++
+    /* In order to support D32_SFLOAT_S8_UINT, a temp area is
+     * needed. The stencil plane can't be a copied using the DMA
+     * engine in a single pass since it would need 8 components support.
+diff --git a/src/nouveau/winsys/nouveau_device.c b/src/nouveau/winsys/nouveau_device.c
+index 617f20f..f5ad9d5 100644
+--- a/src/nouveau/winsys/nouveau_device.c
++++ b/src/nouveau/winsys/nouveau_device.c
+@@ -410,6 +410,24 @@ nouveau_ws_device_info(int fd, struct nouveau_ws_device *dev)
+    return 0;
+ }
+ 
++static int
++nouveau_ws_device_zcull_info(int fd, struct nouveau_ws_device *dev)
++{
++   struct drm_nouveau_get_zcull_info info;
++   int ret = drmCommandRead(fd, DRM_NOUVEAU_GET_ZCULL_INFO,
++                            &info, sizeof(info));
++
++   if (!ret) {
++      STATIC_ASSERT(sizeof(dev->info.zcull_info) == sizeof(info));
++      memcpy(&dev->info.zcull_info, &info, sizeof(dev->info.zcull_info));
++
++      dev->info.has_zcull_info = true;
++   } else {
++      dev->info.has_zcull_info = false;
++   }
++   return ret;
++}
++
+ struct nouveau_ws_device *
+ nouveau_ws_device_new(drmDevicePtr drm_device)
+ {
+@@ -463,6 +481,8 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+    if (nouveau_ws_device_info(fd, device))
+       goto out_err;
+ 
++   nouveau_ws_device_zcull_info(fd, device);  /* This is allowed to fail */
++
+    const char *name;
+    if (drm_device->bustype == DRM_BUS_PCI) {
+       assert(device->info.type != NV_DEVICE_TYPE_SOC);
+diff --git a/src/nouveau/winsys/nouveau_device.h b/src/nouveau/winsys/nouveau_device.h
+index 0853bb3..53cb00c 100644
+--- a/src/nouveau/winsys/nouveau_device.h
++++ b/src/nouveau/winsys/nouveau_device.h
+@@ -3,6 +3,7 @@
+ 
+ #include "nouveau_private.h"
+ #include "nv_device_info.h"
++#include "drm-uapi/nouveau_drm.h"
+ #include "util/simple_mtx.h"
+ 
+ #include <stddef.h>

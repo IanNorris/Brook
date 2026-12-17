@@ -1,0 +1,93 @@
+Brook additions on top of zcull-backport.patch:
+- NVK_BROOK_ZCULL=0 or /tmp/brook-zcull-off: no GET_ZCULL_INFO query, so zcull stays off (A/B switch).
+- Save/restore regions only for single-layer, single-level images (one region per image).
+- No zcull for layered or multiview passes (the region is one 2D area).
+
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 59bdb11..0845912 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -1367,7 +1367,11 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    /* TODO: zcull for depth-stencil */
+    struct nvk_zcull_plane *zcull_plane = nvk_get_zcull_plane(render);
++   /* Brook: the zcull region is a single 2D area, so layered and multiview
++    * rendering (several layers in one pass) runs without zcull.
++    */
+    bool use_zcull = pdev->info.has_zcull_info &&
++      render->layer_count <= 1 && render->view_mask == 0 &&
+       pRenderingInfo->pDepthAttachment != NULL &&
+       pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+       pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index 0f0acf8..ef03d28 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1044,6 +1044,12 @@ nvk_image_init(struct nvk_device *dev,
+        !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+        image->vk.image_type != VK_IMAGE_TYPE_3D &&
+        image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
++       /* Brook: one save region per image, so only for images with a
++        * single subresource. Otherwise STORE_ZCULL from one layer or level
++        * would be loaded for another and cull visible fragments.
++        */
++       image->vk.array_layers == 1 &&
++       image->vk.mip_levels == 1 &&
+        pdev->info.has_zcull_info) {
+       image->zcull.nil = nil_zcull_new(&pdev->info.zcull_info, 0, 0,
+                                        image->vk.extent.width,
+diff --git a/src/nouveau/winsys/nouveau_device.c b/src/nouveau/winsys/nouveau_device.c
+index f5ad9d5..7fb0da1 100644
+--- a/src/nouveau/winsys/nouveau_device.c
++++ b/src/nouveau/winsys/nouveau_device.c
+@@ -10,6 +10,10 @@
+ #include "util/os_file.h"
+ #include "util/os_misc.h"
+ 
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <fcntl.h>
+ #include "nvif/cl0080.h"
+ #include "nvif/class.h"
+@@ -410,10 +414,39 @@ nouveau_ws_device_info(int fd, struct nouveau_ws_device *dev)
+    return 0;
+ }
+ 
++/* Brook A/B switch: NVK_BROOK_ZCULL=0 (or the file /tmp/brook-zcull-off,
++ * which pressure-vessel containers share) turns zcull off for the process by
++ * not asking the kernel for zcull info. Read once per device; logged once.
++ */
++static bool
++nouveau_ws_brook_zcull_disabled(void)
++{
++   const char *env = getenv("NVK_BROOK_ZCULL");
++   const char *source = "default";
++   bool off = false;
++   if (env != NULL) {
++      off = strcmp(env, "0") == 0;
++      source = "env";
++   } else if (access("/tmp/brook-zcull-off", F_OK) == 0) {
++      off = true;
++      source = "file";
++   }
++   static bool logged = false;
++   if (!logged) {
++      logged = true;
++      fprintf(stderr, "NVK brook zcull=%s (%s)\n", off ? "off" : "on", source);
++   }
++   return off;
++}
++
+ static int
+ nouveau_ws_device_zcull_info(int fd, struct nouveau_ws_device *dev)
+ {
+    struct drm_nouveau_get_zcull_info info;
++   if (nouveau_ws_brook_zcull_disabled()) {
++      dev->info.has_zcull_info = false;
++      return -ENOTTY;
++   }
+    int ret = drmCommandRead(fd, DRM_NOUVEAU_GET_ZCULL_INFO,
+                             &info, sizeof(info));
+ 
