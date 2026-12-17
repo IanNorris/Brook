@@ -27,10 +27,19 @@
 
 namespace brook {
 
-// Maximum number of open file descriptors per process.
-// Stock browsers exceed 256 descriptors with a single media-heavy tab. Keep
-// this capacity consistent with the reported RLIMIT_NOFILE and poll/select.
+// A descriptor table is a first chunk of MAX_FDS slots, always present and
+// addressable as a plain FdEntry array, plus lazily added overflow chunks of the
+// same size for descriptor numbers beyond it (Proton esync and ntsync need one
+// descriptor per sync object, far past 1024). Chunks never move or shrink while
+// the table lives, so a pinned FdEntry* stays valid across growth. MAX_FDS
+// remains the size of the first chunk and of the fixed-size poll/select/epoll
+// structures; the real ceiling on descriptor numbers is FD_TABLE_MAX, further
+// bounded by the process's RLIMIT_NOFILE soft limit.
 static constexpr uint32_t MAX_FDS = 1024;
+static constexpr uint32_t FD_CHUNK = MAX_FDS;
+// fs.nr_open (resource_limits.h RlimitNrOpen): no hard limit can exceed it.
+static constexpr uint32_t FD_TABLE_MAX = 1048576;
+static constexpr uint32_t FD_OVERFLOW_CHUNKS = FD_TABLE_MAX / FD_CHUNK - 1;
 
 enum class FdType : uint8_t
 {
@@ -89,6 +98,70 @@ struct FdEntry
     void*    handle;       // VFS Vnode* or device-specific state
     OpenFile* file;        // Shared description state; one reference per live slot
     char     dirPath[64];  // Bounded diagnostic label only; directory resolution uses retained vnode
+};
+
+// Overflow chunks of a table. chunks[k] holds descriptors FD_CHUNK*(k+1) onwards.
+// Installed (count grows) only under the table's lock; slot lookup needs no lock
+// for chunks below an acquire-loaded count.
+struct FdOverflow
+{
+    FdEntry* chunks[FD_OVERFLOW_CHUNKS];
+    uint32_t count;
+};
+
+// What the table primitives operate on: the first chunk, its overflow, and the
+// highest descriptor number a new allocation may take (the RLIMIT_NOFILE soft
+// limit; already open descriptors above a lowered limit stay usable).
+// Implicitly built from a plain FdEntry[MAX_FDS] for fixed-size tables.
+struct FdTableView
+{
+    FdEntry* base;
+    FdOverflow* extra;
+    uint32_t limit;
+    constexpr FdTableView(FdEntry* b, FdOverflow* e = nullptr, uint32_t l = FD_TABLE_MAX)
+        : base(b), extra(e), limit(l) {}
+    uint32_t capacity() const
+    {
+        return FD_CHUNK + (extra ? __atomic_load_n(&extra->count, __ATOMIC_ACQUIRE) * FD_CHUNK : 0);
+    }
+    // Slots a new descriptor may occupy: backed by a chunk and below the limit.
+    uint32_t allocatable() const
+    {
+        const uint32_t cap = capacity();
+        return cap < limit ? cap : limit;
+    }
+    FdEntry* slot(uint32_t i) const
+    {
+        if (i < FD_CHUNK) return base ? &base[i] : nullptr;
+        if (!extra) return nullptr;
+        const uint32_t chunk = i / FD_CHUNK - 1;
+        if (chunk >= __atomic_load_n(&extra->count, __ATOMIC_ACQUIRE)) return nullptr;
+        return &extra->chunks[chunk][i % FD_CHUNK];
+    }
+};
+
+// Add one zeroed chunk (FD_CHUNK entries, allocated by the caller outside the
+// lock). False, with ownership left to the caller, when the table already has
+// every chunk. Wakes nothing: the caller retries its allocation.
+inline bool FdTableInstallChunk(FdOverflow* extra, SpinLock* lock, FdEntry* chunk)
+{
+    if (!extra) return false;
+    SpinLockAcquire(lock);
+    const uint32_t count = extra->count;
+    const bool room = count < FD_OVERFLOW_CHUNKS;
+    if (room) {
+        extra->chunks[count] = chunk;
+        __atomic_store_n(&extra->count, count + 1, __ATOMIC_RELEASE);
+    }
+    SpinLockRelease(lock);
+    return room;
+}
+
+// Index syntax over a view: fds[i] is the slot (callers bound i first).
+struct FdSlots
+{
+    FdTableView view;
+    FdEntry& operator[](uint32_t i) const { return *view.slot(i); }
 };
 
 // Linux O_* status flags of the slot's open file description (F_GETFL view).
@@ -159,11 +232,12 @@ inline void FdSlotClear(FdEntry& e)
 
 // Allocate the lowest free slot for (type, handle). Returns the fd index, or
 // -1 if the table is full (caller maps to -EMFILE). The slot adopts `file`.
-inline int FdTableAlloc(FdEntry* fds, SpinLock* lock, FdType type, void* handle,
+inline int FdTableAlloc(FdTableView view, SpinLock* lock, FdType type, void* handle,
                         OpenFile* file = nullptr)
 {
+    const FdSlots fds{view};
     SpinLockAcquire(lock);
-    for (uint32_t i = 0; i < MAX_FDS; ++i)
+    for (uint32_t i = 0, bound = view.allocatable(); i < bound; ++i)
     {
         if (fds[i].type == FdType::None)
         {
@@ -186,12 +260,13 @@ inline int FdTableAlloc(FdEntry* fds, SpinLock* lock, FdType type, void* handle,
 // The caller pins source. Retain its handle and open file description before
 // making a fully initialized duplicate visible, under the same lock as
 // allocation and close operations. The duplicate shares source->file.
-inline int FdTableDuplicatePinned(FdEntry* fds, SpinLock* lock, const FdEntry* source,
+inline int FdTableDuplicatePinned(FdTableView view, SpinLock* lock, const FdEntry* source,
                                  uint32_t minimum, uint8_t fdFlags,
                                  void (*retain)(FdEntry*))
 {
+    const FdSlots fds{view};
     SpinLockAcquire(lock);
-    for (uint32_t i = minimum; i < MAX_FDS; ++i) {
+    for (uint32_t i = minimum, bound = view.allocatable(); i < bound; ++i) {
         if (fds[i].type != FdType::None) continue;
         FdEntry copy = *source;
         copy.pinCount = 0;
@@ -208,19 +283,20 @@ inline int FdTableDuplicatePinned(FdEntry* fds, SpinLock* lock, const FdEntry* s
 
 // Publish an already-owned descriptor. On failure ownership remains with the
 // caller. A pinned destination cannot be replaced while pins name its slot.
-inline int FdTablePublishOwned(FdEntry* fds, SpinLock* lock, const FdEntry& owned,
+inline int FdTablePublishOwned(FdTableView view, SpinLock* lock, const FdEntry& owned,
                               uint32_t minimum, int replacement, FdClaimResult* retired,
                               void (*published)(int, const FdEntry&) = nullptr,
                               FdLogicalClose closing = nullptr,void* context = nullptr,
                               bool pinAtPublication = false)
 {
+    const FdSlots fds{view};
     SpinLockAcquire(lock);
     int target = replacement;
     if (target < 0) {
-        for (uint32_t i = minimum; i < MAX_FDS; ++i)
+        for (uint32_t i = minimum, bound = view.allocatable(); i < bound; ++i)
             if (fds[i].type == FdType::None) { target = static_cast<int>(i); break; }
     }
-    if (target < 0 || target >= static_cast<int>(MAX_FDS)) {
+    if (target < 0 || target >= static_cast<int>(view.capacity())) {
         SpinLockRelease(lock); return -24;
     }
     if (fds[target].pinCount || fds[target].closing) {
@@ -242,13 +318,14 @@ inline int FdTablePublishOwned(FdEntry* fds, SpinLock* lock, const FdEntry& owne
 // a full table never leaves a half-published pair to roll back by number.
 // Returns 0 with the numbers in out[0..1], or -24 (EMFILE) with ownership of
 // both entries left with the caller.
-inline int FdTablePublishPair(FdEntry* fds, SpinLock* lock, const FdEntry& first,
+inline int FdTablePublishPair(FdTableView view, SpinLock* lock, const FdEntry& first,
                               const FdEntry& second, int out[2],
                               void (*published)(int, const FdEntry&) = nullptr)
 {
+    const FdSlots fds{view};
     SpinLockAcquire(lock);
     int slots[2] = {-1, -1};
-    for (uint32_t i = 0, found = 0; i < MAX_FDS && found < 2; ++i)
+    for (uint32_t i = 0, found = 0, bound = view.allocatable(); i < bound && found < 2; ++i)
         if (fds[i].type == FdType::None) slots[found++] = static_cast<int>(i);
     if (slots[1] < 0) { SpinLockRelease(lock); return -24; }
     const FdEntry* owned[2] = {&first, &second};
@@ -266,27 +343,39 @@ inline int FdTablePublishPair(FdEntry* fds, SpinLock* lock, const FdEntry& first
 
 // The caller adopts the publication pin and must unpin exactly once. This
 // prevents close/reuse between publishing an fd and copying it to userspace.
-inline int FdTablePublishOwnedPinned(FdEntry* fds, SpinLock* lock, const FdEntry& owned)
+inline int FdTablePublishOwnedPinned(FdTableView view, SpinLock* lock, const FdEntry& owned)
 {
-    return FdTablePublishOwned(fds, lock, owned, 0, -1, nullptr,
+    return FdTablePublishOwned(view, lock, owned, 0, -1, nullptr,
                                nullptr, nullptr, nullptr, true);
 }
 
 // The destination is private and initially empty. Retain each immutable copy
 // (handle and shared open file description) under the source lock; callers
 // unwind any completed copies on failure.
-inline bool FdTableForkSnapshot(FdEntry* dst, FdEntry* src, SpinLock* lock,
+// The destination view must already cover every live source slot; when it does
+// not, the copy stops with *destinationShort set (the caller unwinds what was
+// copied, grows the destination and retries).
+inline bool FdTableForkSnapshot(FdTableView dst, FdTableView src, SpinLock* lock,
                                 bool (*retain)(FdEntry*),
-                                void (*published)(int, const FdEntry&) = nullptr)
+                                void (*published)(int, const FdEntry&) = nullptr,
+                                bool* destinationShort = nullptr)
 {
     SpinLockAcquire(lock);
-    for (uint32_t i = 0; i < MAX_FDS; ++i) {
-        if (src[i].type == FdType::None || src[i].closing) continue;
-        FdEntry copy = src[i];
+    const uint32_t count = src.capacity();
+    for (uint32_t i = 0; i < count; ++i) {
+        const FdEntry& live = *src.slot(i);
+        if (live.type == FdType::None || live.closing) continue;
+        FdEntry* target = dst.slot(i);
+        if (!target) {
+            if (destinationShort) *destinationShort = true;
+            SpinLockRelease(lock);
+            return false;
+        }
+        FdEntry copy = live;
         copy.pinCount = 0;
         copy.closing = 0;
         if (!retain(&copy)) { SpinLockRelease(lock); return false; }
-        dst[i] = copy;
+        *target = copy;
         if (published) published(static_cast<int>(i), copy);
     }
     SpinLockRelease(lock);
@@ -294,9 +383,10 @@ inline bool FdTableForkSnapshot(FdEntry* dst, FdEntry* src, SpinLock* lock,
 }
 
 // Unconditionally clear a slot after the caller takes ownership of its handle.
-inline void FdTableFree(FdEntry* fds, SpinLock* lock, int fd)
+inline void FdTableFree(FdTableView view, SpinLock* lock, int fd)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return;
+    const FdSlots fds{view};
+    if (fd < 0 || fd >= static_cast<int>(view.capacity())) return;
     SpinLockAcquire(lock);
     FdSlotClear(fds[fd]);
     SpinLockRelease(lock);
@@ -307,9 +397,10 @@ inline void FdTableFree(FdEntry* fds, SpinLock* lock, int fd)
 // the TOCTOU described in BRO-156 for callers that dereference the handle.
 // New code touching the handle should migrate to the ref-counted fget/fput
 // path; FdTableGet survives for scalar-only callers.
-inline FdEntry* FdTableGet(FdEntry* fds, SpinLock* lock, int fd)
+inline FdEntry* FdTableGet(FdTableView view, SpinLock* lock, int fd)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return nullptr;
+    const FdSlots fds{view};
+    if (fd < 0 || fd >= static_cast<int>(view.capacity())) return nullptr;
     SpinLockAcquire(lock);
     if (fds[fd].type == FdType::None)
     {
@@ -324,10 +415,11 @@ inline FdEntry* FdTableGet(FdEntry* fds, SpinLock* lock, int fd)
 // across concurrent callers racing on the same fd; all other callers see the
 // slot already None and return false. This makes close() safe against a
 // sibling thread closing the same fd: only the winner unref's the handle.
-inline bool FdTableClaim(FdEntry* fds, SpinLock* lock, int fd, FdClaimResult* out,
+inline bool FdTableClaim(FdTableView view, SpinLock* lock, int fd, FdClaimResult* out,
                          FdLogicalClose closing = nullptr,void* context = nullptr)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return false;
+    const FdSlots fds{view};
+    if (fd < 0 || fd >= static_cast<int>(view.capacity())) return false;
     SpinLockAcquire(lock);
     if (fds[fd].type == FdType::None)
     {
@@ -373,9 +465,10 @@ inline bool FdTableClaim(FdEntry* fds, SpinLock* lock, int fd, FdClaimResult* ou
 // Pin a live slot for use, returning a pointer that stays valid until the
 // matching FdTableUnpin. Returns nullptr if the fd is out of range, unused, or
 // already closing (a close is pending and no new users are admitted).
-inline FdEntry* FdTablePin(FdEntry* fds, SpinLock* lock, int fd)
+inline FdEntry* FdTablePin(FdTableView view, SpinLock* lock, int fd)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return nullptr;
+    const FdSlots fds{view};
+    if (fd < 0 || fd >= static_cast<int>(view.capacity())) return nullptr;
     SpinLockAcquire(lock);
     if (fds[fd].type == FdType::None || fds[fd].closing)
     {
@@ -392,9 +485,10 @@ inline FdEntry* FdTablePin(FdEntry* fds, SpinLock* lock, int fd)
 // and return true — the caller must then finalize (unref/free) the handle
 // outside the lock, exactly as the immediate-close path does. Returns false in
 // all other cases (still pinned, or no deferred close pending).
-inline bool FdTableUnpin(FdEntry* fds, SpinLock* lock, int fd, FdClaimResult* out)
+inline bool FdTableUnpin(FdTableView view, SpinLock* lock, int fd, FdClaimResult* out)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return false;
+    const FdSlots fds{view};
+    if (fd < 0 || fd >= static_cast<int>(view.capacity())) return false;
     SpinLockAcquire(lock);
     if (fds[fd].pinCount > 0)
         fds[fd].pinCount--;
@@ -421,10 +515,11 @@ inline bool FdTableUnpin(FdEntry* fds, SpinLock* lock, int fd, FdClaimResult* ou
 // last FdTableUnpin can finalize it (Deferred). If already unused or closing,
 // return NotFound. Exactly one caller across racing close()s observes a live,
 // non-closing slot, so the handle is torn down exactly once.
-inline FdCloseResult FdTableClose(FdEntry* fds, SpinLock* lock, int fd, FdClaimResult* out,
+inline FdCloseResult FdTableClose(FdTableView view, SpinLock* lock, int fd, FdClaimResult* out,
                                  FdLogicalClose closing = nullptr,void* context = nullptr)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return FdCloseResult::NotFound;
+    const FdSlots fds{view};
+    if (fd < 0 || fd >= static_cast<int>(view.capacity())) return FdCloseResult::NotFound;
     SpinLockAcquire(lock);
     if (fds[fd].type == FdType::None || fds[fd].closing)
     {

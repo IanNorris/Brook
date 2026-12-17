@@ -260,19 +260,24 @@ int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags,
     Process* proc = ProcessCurrent();
     if (!proc) return -EBADF;
 
-    if (last >= MAX_FDS) last = MAX_FDS - 1;
-    if (first >= MAX_FDS) return 0;
+    // Only slots backed by a chunk can be open; the table never shrinks, so the
+    // capacity read here bounds every descriptor that exists.
+    const uint64_t capacity = ProcessFdCapacity(proc);
+    if (!capacity || first >= capacity) return 0;
+    if (last >= capacity) last = capacity - 1;
 
     for (uint64_t fd = first; fd <= last; ++fd)
     {
         if (flags & CLOSE_RANGE_CLOEXEC) {
             // Ordered against publication and close of the same slot.
             SpinLockAcquire(ProcessFdLock(proc));
-            if (proc->fds[fd].type != FdType::None) proc->fds[fd].fdFlags = 1;
+            FdEntry* slot = ProcessFdSlot(proc, static_cast<uint32_t>(fd));
+            if (slot && slot->type != FdType::None) slot->fdFlags = 1;
             SpinLockRelease(ProcessFdLock(proc));
             continue;
         }
-        if (proc->fds[fd].type == FdType::None) continue;
+        FdEntry* slot = ProcessFdSlot(proc, static_cast<uint32_t>(fd));
+        if (!slot || slot->type == FdType::None) continue;
         CloseProcessFd(proc, static_cast<int>(fd));
     }
     return 0;
@@ -409,9 +414,8 @@ static int64_t DuplicateFdFrom(Process* proc, Process* source, int oldfd, int ta
     owned.fdFlags = fdFlags;
     FdClaimResult retired{};
     FileLockCloseContext lockClose(proc);
-    int result = FdTablePublishOwned(proc->fds, ProcessFdLock(proc), owned,
-                                     minimum, target, &retired, UnixLifePublished,
-                                     FileLockCloseContext::Closing,&lockClose);
+    int result = FdPublishOwnedAt(proc, owned, minimum, target, &retired, UnixLifePublished,
+                                  FileLockCloseContext::Closing, &lockClose);
     if (result < 0)
         FinalizeClosedFd({owned.type, owned.handle, owned.flags, owned.file});
     else if (retired.type != FdType::None) {
@@ -445,7 +449,7 @@ int64_t sys_dup2(uint64_t oldfd, uint64_t newfd, uint64_t,
     Process* proc = ProcessCurrent();
     if (!proc) return -EBADF;
     int target = static_cast<int>(newfd);
-    if (target < 0 || target >= static_cast<int>(MAX_FDS)) return -EBADF;
+    if (target < 0) return -EBADF; // numbers past RLIMIT_NOFILE fail in FdPublishOwnedAt
     return DuplicateFd(proc, static_cast<int>(oldfd), target, 0, 0);
 }
 
@@ -458,7 +462,7 @@ int64_t sys_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags,
     Process* proc = ProcessCurrent();
     if (!proc) return -EBADF;
     int target = static_cast<int>(newfd);
-    if (target < 0 || target >= static_cast<int>(MAX_FDS)) return -EBADF;
+    if (target < 0) return -EBADF; // numbers past RLIMIT_NOFILE fail in FdPublishOwnedAt
     return DuplicateFd(proc, static_cast<int>(oldfd), target, 0, options ? 1 : 0);
 }
 
@@ -680,7 +684,7 @@ int64_t sys_flock(uint64_t fd, uint64_t operation, uint64_t,
     const int op=static_cast<int>(operation)&~4,nonblocking=static_cast<int>(operation)&4;
     if(op!=1 && op!=2 && op!=8)return -EINVAL;
     Process* proc=ProcessCurrent();
-    if(!proc || fd>=MAX_FDS)return -EBADF;
+    if(!proc)return -EBADF;
     KernelOperationGuard guard(proc);
     FdRef ref(proc,static_cast<int>(fd));FdEntry* entry=ref.get();
     if(!entry || entry->type==FdType::None || entry->type==FdType::Path)return -EBADF;
@@ -724,7 +728,7 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg,
                    uint64_t, uint64_t, uint64_t)
 {
     fd=static_cast<uint32_t>(fd);cmd=static_cast<uint32_t>(cmd);
-    if(fd>=MAX_FDS)return -EBADF;
+    if(fd>=FD_TABLE_MAX)return -EBADF;
     Process* proc = ProcessCurrent();
     if (!proc) return -EBADF;
     KernelOperationGuard operation(proc);
@@ -756,7 +760,7 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg,
     case F_DUPFD_CLOEXEC:
     {
         int minFd = static_cast<int>(arg);
-        if (minFd < 0 || minFd >= static_cast<int>(MAX_FDS)) return -EINVAL;
+        if (minFd < 0) return -EINVAL; // at or past RLIMIT_NOFILE: EINVAL from FdPublishOwnedAt
         return DuplicateFd(proc, static_cast<int>(fd), -1,
                            static_cast<uint32_t>(minFd),
                            (cmd == F_DUPFD_CLOEXEC) ? FD_CLOEXEC : 0);

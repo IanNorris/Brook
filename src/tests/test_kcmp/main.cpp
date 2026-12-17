@@ -17,6 +17,7 @@ uint64_t g_random = 0x1234;
 
 namespace brook {
 Process* ProcessCurrent() { return g_self; }
+FdEntry* ProcessFdSlot(const Process* p, uint32_t fd) { return p->fds && fd < MAX_FDS ? &p->fds[fd] : nullptr; }
 const PidNamespace* ProcessPidView(const Process* p) { return p->pidNamespaceIds.Active(); }
 Process* SchedulerFindVisibleProcessReference(const PidNamespace* view, uint32_t pid)
 {

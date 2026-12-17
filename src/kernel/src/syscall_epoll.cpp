@@ -671,6 +671,12 @@ int64_t sys_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t watchfd,
     if (!epref || !watchref || epref->type==FdType::Path || watchref->type==FdType::Path) return -EBADF;
     if (epref->type != FdType::EpollFd || !epref->handle) return -EINVAL;
     if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) return -EINVAL;
+    // The readiness walk indexes pinned entries by descriptor number and only
+    // covers the first EPOLL_MAX_FDS (the table beyond it exists for esync and
+    // ntsync, which wait with poll/ppoll). Registering a higher fd would be
+    // accepted and then never report, so refuse it with the same ENOSPC Linux
+    // gives when the per-user watch limit is reached.
+    if (op == EPOLL_CTL_ADD && static_cast<int>(watchfd) >= EPOLL_MAX_FDS) return -28; // ENOSPC
     auto* ep = static_cast<EpollInstance*>(epref->handle);
     if (watchref->type == FdType::EpollFd && watchref->handle == ep) return -EINVAL;
     EpollEvent ev{};

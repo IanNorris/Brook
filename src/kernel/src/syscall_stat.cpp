@@ -438,7 +438,7 @@ static int64_t FstatKernel(uint64_t fd,LinuxStat* st,uint64_t* mountId=nullptr)
 {
 
     Process* proc = ProcessCurrent();
-    if (!proc || fd >= MAX_FDS) return -EBADF;
+    if (!proc || fd >= FD_TABLE_MAX) return -EBADF;
     FdRef ref(proc, static_cast<int>(fd));
     FdEntry* fde = ref.get();
     if (!fde) return -EBADF;
@@ -851,7 +851,7 @@ int64_t sys_fstatfs(uint64_t fd, uint64_t bufAddr, uint64_t,
                      uint64_t, uint64_t, uint64_t)
 {
     Process* process = ProcessCurrent();
-    if (!process || fd >= MAX_FDS) return -EBADF;
+    if (!process || fd >= FD_TABLE_MAX) return -EBADF;
     FdRef ref(process, static_cast<int>(fd));
     FdEntry* entry = ref.get();
     if (!entry) return -EBADF;

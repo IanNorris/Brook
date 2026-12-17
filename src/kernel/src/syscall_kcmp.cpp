@@ -49,12 +49,11 @@ const KcmpCookies& Cookies()
 uint64_t FileIdentity(Process* task, uint64_t index)
 {
     const uint32_t fd = static_cast<uint32_t>(index); // Linux: unsigned int
-    if (fd >= MAX_FDS) return 0;
     SpinLock* lock = ProcessFdLock(task);
     SpinLockAcquire(lock);
     uint64_t identity = 0;
-    if (FdEntry* table = task->fds) {
-        const FdEntry& entry = table[fd];
+    if (const FdEntry* slot = ProcessFdSlot(task, fd)) {
+        const FdEntry& entry = *slot;
         if (entry.type != FdType::None && !entry.closing)
             identity = entry.file ? reinterpret_cast<uintptr_t>(entry.file)
                                   : reinterpret_cast<uintptr_t>(entry.handle);

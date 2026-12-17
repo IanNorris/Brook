@@ -57,10 +57,10 @@ static int OpenProcMemFd(Process* proc, const char* path, uint64_t flags, bool* 
     uint64_t number = 0;
     if (*part < '0' || *part > '9') return -ENOENT;
     while (*part >= '0' && *part <= '9') {
-        if (number >= MAX_FDS) { *matched=true;return -ENOENT; }
+        if (number >= FD_TABLE_MAX) { *matched=true;return -ENOENT; }
         number = number * 10 + *part++ - '0';
     }
-    if (number >= MAX_FDS) { *matched=true;return -ENOENT; }
+    if (number >= FD_TABLE_MAX) { *matched=true;return -ENOENT; }
     KernelOperationGuard operation(proc);
     FdRef source(proc, static_cast<int>(number));
     if (!source) { *matched=true;return -ENOENT; }
@@ -598,10 +598,10 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
         if (isPak)
         {
             uint32_t usedFds = 0;
-            for (uint32_t fi = 0; fi < MAX_FDS; fi++)
-                if (proc->fds[fi].type != FdType::None) usedFds++;
+            for (uint32_t fi = 0, count = ProcessFdCapacity(proc); fi < count; fi++)
+                if (ProcessFdSlot(proc, fi)->type != FdType::None) usedFds++;
             SerialPrintf("sys_open FAIL: '%s' (resolved '%s') fds=%u/%u\n",
-                         path, lookupPath, usedFds, MAX_FDS);
+                         path, lookupPath, usedFds, ProcessFdLimit(proc));
         }
         return -ENOENT;
     }

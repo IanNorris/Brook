@@ -226,6 +226,8 @@ uint64_t NetTcpPoolWaitRegister(Process*) { return 0; }
 void NetTcpPoolWaitUnregister(uint64_t) {}
 // Fd types the tests never create.
 uint32_t NetlinkReady(NetlinkSocket*, uint32_t) { return 0; }
+// pidfd descriptors are never created here.
+uint32_t PidfdReady(const PidfdHandle*, uint32_t) { return 0; }
 // inotify descriptors are never created here.
 uint32_t InotifyReady(InotifyHandle*, uint32_t) { return 0; }
 uint64_t InotifyGeneration(InotifyHandle*) { return 0; }

@@ -10,11 +10,12 @@ int ProcessReadAnonymousFdMetadata(Process* viewer, Process* target, uint32_t fd
     void* memfd = nullptr;
     auto* lock = ProcessFdLock(target);
     SpinLockAcquire(lock);
-    if (!target->fds || fd >= MAX_FDS || target->fds[fd].type == FdType::None || target->fds[fd].closing) {
+    const FdEntry* slot = ProcessFdSlot(target, fd);
+    if (!slot || slot->type == FdType::None || slot->closing) {
         SpinLockRelease(lock);
         return -2;
     }
-    const auto& entry = target->fds[fd];
+    const auto& entry = *slot;
     type = entry.type; flags = entry.flags;
     const bool sameGroup = viewer->tgid == target->tgid && viewerGroup == targetGroup;
     switch (type) {

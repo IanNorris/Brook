@@ -39,17 +39,18 @@ static bool SchedulerReadFdSnapshot(uint16_t pid, uint32_t index, int fd,
         }
         bool found = false;
         if (fd >= 0) {
-            if (process->fds[fd].type != FdType::None) {
-                FillFdSnapshot(outSnap, process->fds[fd]);
+            const FdEntry* entry = ProcessFdSlot(process, static_cast<uint32_t>(fd));
+            if (entry && entry->type != FdType::None) {
+                FillFdSnapshot(outSnap, *entry);
                 found = true;
             }
         } else {
             uint32_t ordinal = 0;
-            for (uint32_t slot = 0; slot < MAX_FDS; ++slot) {
-                if (process->fds[slot].type == FdType::None) continue;
+            for (uint32_t slot = 0, count = ProcessFdCapacity(process); slot < count; ++slot) {
+                if (ProcessFdSlot(process, slot)->type == FdType::None) continue;
                 if (ordinal++ != index) continue;
                 *outFd = static_cast<int>(slot);
-                FillFdSnapshot(outSnap, process->fds[slot]);
+                FillFdSnapshot(outSnap, *ProcessFdSlot(process, slot));
                 found = true;
                 break;
             }
@@ -68,6 +69,6 @@ bool SchedulerGetFdByIndex(uint16_t pid, uint32_t index, int* outFd,
 
 bool SchedulerGetFdInfo(uint16_t pid, int fd, FdSnapshot* outSnap, uint64_t incarnation)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return false;
+    if (fd < 0) return false;
     return SchedulerReadFdSnapshot(pid, 0, fd, nullptr, outSnap, incarnation);
 }

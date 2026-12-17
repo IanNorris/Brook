@@ -582,16 +582,29 @@ static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, ui
 
 static int64_t PollUser(uint64_t fdsAddr, uint64_t nfds, uint64_t timeoutNs)
 {
-    if (nfds > MAX_FDS) return -EINVAL;
+    // Linux caps nfds at RLIMIT_NOFILE, which can now exceed the old fixed 1024.
+    Process* caller = ProcessCurrent();
+    const uint64_t limit = caller ? ProcessFdLimit(caller) : MAX_FDS;
+    if (nfds > (limit > MAX_FDS ? limit : MAX_FDS)) return -EINVAL;
     uint64_t bytes = nfds * sizeof(pollfd);
     if (bytes && (!UserBufferReadable(fdsAddr, bytes) || !UserBufferWritable(fdsAddr, bytes)))
         return -EFAULT;
-    pollfd fds[MAX_FDS];
-    if (bytes && !CopyFromUser(fds, fdsAddr, bytes)) return -EFAULT;
-    int64_t result = PollWaitNs(fds, nfds, timeoutNs);
-    // One checked copy of the whole array: fd and events are written back
-    // unchanged from the snapshot taken above, revents with the results.
-    if (result >= 0 && bytes && !CopyToUser(fdsAddr, fds, bytes)) return -EFAULT;
+    // Small requests keep the stack array; only large ones touch the heap.
+    pollfd stackFds[MAX_FDS];
+    pollfd* fds = stackFds;
+    if (nfds > MAX_FDS) {
+        fds = static_cast<pollfd*>(kmalloc(bytes));
+        if (!fds) return -ENOMEM;
+    }
+    int64_t result;
+    if (bytes && !CopyFromUser(fds, fdsAddr, bytes)) result = -EFAULT;
+    else {
+        result = PollWaitNs(fds, nfds, timeoutNs);
+        // One checked copy of the whole array: fd and events are written back
+        // unchanged from the snapshot taken above, revents with the results.
+        if (result >= 0 && bytes && !CopyToUser(fdsAddr, fds, bytes)) result = -EFAULT;
+    }
+    if (fds != stackFds) kfree(fds);
     return result;
 }
 

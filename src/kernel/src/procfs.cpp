@@ -1140,7 +1140,7 @@ void ProcDescribeWait(const ProcessSnapshot& snap, ProcWaitDescription* out)
         const uint64_t now = ApicTickCount();
         if (snap.blockedSinceMs && now >= snap.blockedSinceMs) out->blockedForMs = now - snap.blockedSinceMs;
     }
-    if (!snap.kernelThread && ProcWaitSyscallUsesFd(snap.syscallNr) && snap.syscallArgs[0] < MAX_FDS) {
+    if (!snap.kernelThread && ProcWaitSyscallUsesFd(snap.syscallNr) && snap.syscallArgs[0] < FD_TABLE_MAX) {
         out->fd = static_cast<int>(snap.syscallArgs[0]);
         FdSnapshot fd{};
         if (SchedulerGetFdInfo(snap.pid, out->fd, &fd, snap.incarnation)) out->fdType = fd.type;
@@ -2577,7 +2577,7 @@ static bool ProcFdNumber(const char* rest, int* fd)
     if (strncmp(rest, "fd/", 3) != 0 || !IsDigit(rest[3])) return false;
     const char* end;
     uint32_t value = ParseUint(rest + 3, &end);
-    if (*end || value >= MAX_FDS) return false;
+    if (*end || value >= ProcInodeIndexes) return false;
     *fd = static_cast<int>(value);
     return true;
 }
@@ -2801,6 +2801,9 @@ static int ProcFdReaddir(Vnode* vn, DirEntry* out, uint32_t* cookie)
     FdSnapshot snap = {};
     if (!SchedulerGetFdByIndex(pp->pid, *cookie, &fdNum, &snap, pp->incarnation))
         return 0;
+    // Slots are listed in order; the proc inode domain covers the first
+    // ProcInodeIndexes only, so end the listing rather than name unresolvable entries.
+    if (static_cast<uint32_t>(fdNum) >= ProcInodeIndexes) return 0;
 
     char fdStr[12];
     char* p = U64ToDec(fdStr, static_cast<uint64_t>(fdNum));
