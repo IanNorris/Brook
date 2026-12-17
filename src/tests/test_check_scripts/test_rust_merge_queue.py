@@ -538,6 +538,34 @@ class MergeQueueControls(unittest.TestCase):
         self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="codex-astra")
         self.assert_refused(self.queue(branch, task), "no other-vendor APPROVE review receipt")
 
+    def haiku_task(self, name: str) -> tuple[str, int, Path]:
+        branch, task, worktree = self.task_branch(name, {"rust/X.rs": "pub fn x() {}\n"}, approve=False)
+        self.sql_write("UPDATE tasks SET owner=? WHERE id=?", ("claude-haiku-1", task))
+        return branch, task, worktree
+
+    def test_opus_receipt_for_a_haiku_author_merges(self) -> None:
+        # Ian, 17 Dec: Opus reviews Haiku-authored tasks.
+        branch, task, worktree = self.haiku_task("haiku-opus")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-coordinator",
+                     author="claude-haiku-1")
+        result = self.queue(branch, task, PORTDB_AGENT="claude-haiku-1")
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+
+    def test_sonnet_receipt_for_a_haiku_author_is_refused(self) -> None:
+        branch, task, worktree = self.haiku_task("haiku-sonnet")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-sonnet-1",
+                     author="claude-haiku-1")
+        self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-haiku-1"),
+                            "no other-vendor APPROVE review receipt")
+
+    def test_opus_receipt_for_a_non_haiku_claude_author_is_refused(self) -> None:
+        branch, task, worktree = self.task_branch("sonnet-opus", {"rust/X.rs": "pub fn x() {}\n"}, approve=False)
+        self.sql_write("UPDATE tasks SET owner=? WHERE id=?", ("claude-sonnet-1", task))
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-coordinator",
+                     author="claude-sonnet-1")
+        self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-sonnet-1"),
+                            "no other-vendor APPROVE review receipt")
+
     def test_approve_at_an_older_sha_is_refused(self) -> None:
         branch, task, worktree = self.task_branch("moved-on", {"rust/X.rs": "pub fn x() {}\n"})
         self.commit(worktree, {"rust/X.rs": "pub fn x() { unreviewed(); }\n"}, f"after the review\n\nPort-Task: #{task}")

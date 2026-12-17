@@ -146,7 +146,10 @@ if needs_receipt:
         # Cross-vendor review, except that Fable may review other Claude authors: Ian, 15 Dec 10:45Z,
         # while Codex is on fps-only work for quota.
         fable_review = reviewer == "claude-fable" and agent != "claude-fable"
-        if reviewer == agent or (vendor(reviewer) == vendor(agent) and not fable_review):
+        # Opus reviews Haiku-authored work: Ian, 17 Dec, for quota. Fable stays the sole unsafe approver.
+        opus_review = agent.startswith("claude-haiku-") and (
+            reviewer == "claude-coordinator" or reviewer.startswith("claude-opus"))
+        if reviewer == agent or (vendor(reviewer) == vendor(agent) and not (fable_review or opus_review)):
             continue
         for line in (note.get("body") or "").splitlines():
             m = line_re.match(line.strip())
