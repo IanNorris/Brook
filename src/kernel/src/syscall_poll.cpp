@@ -23,6 +23,7 @@
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
 #include "inotify.h"
+#include "pidfd.h"
 #include "syscall_handlers.h"
 #include "wait_stats.h"
 
@@ -250,6 +251,11 @@ retry_poll:
             if(fds[i].revents)++ready;
             continue;
         }
+        if(fde->type==FdType::Pidfd) {
+            fds[i].revents=static_cast<int16_t>(PidfdReady(static_cast<PidfdHandle*>(fde->handle),fds[i].events));
+            if(fds[i].revents)++ready;
+            continue;
+        }
 
         // EventFd: readable when nonempty, writable below counter capacity.
         if (fde->type == FdType::EventFd && fde->handle)
@@ -402,7 +408,9 @@ retry_poll:
                 syncWait.Want(*static_cast<SyncFileData*>(fde->handle));
             // No wake source yet: signals aimed at another thread of the
             // process, and nested epoll readiness. Poll these more often.
-            if ((fde->type == FdType::SignalFd || fde->type == FdType::EpollFd) && safetyMs > 10)
+            // A pidfd has no wake source either: process exit does not signal
+            // pollers, so rescan every 10 ms (exit latency, not a busy loop).
+            if ((fde->type == FdType::SignalFd || fde->type == FdType::EpollFd || fde->type == FdType::Pidfd) && safetyMs > 10)
                 safetyMs = 10;
         }
         // A fence that retired since the snapshot means: rescan, don't sleep.
@@ -424,6 +432,7 @@ retry_poll:
             { ready++; break; }
             if(fde->type==FdType::NetlinkSocket && NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),fds[i].events)){++ready;break;}
             if(fde->type==FdType::Inotify && fde->handle && InotifyReady(static_cast<InotifyHandle*>(fde->handle),fds[i].events)){++ready;break;}
+            if(fde->type==FdType::Pidfd && PidfdReady(static_cast<PidfdHandle*>(fde->handle),fds[i].events)){++ready;break;}
             if(FdNamedFifo(fde) && NamedFifoReady(fde,fds[i].events)) {ready++;break;}
             if (fde->type == FdType::Pipe && fde->handle)
             {

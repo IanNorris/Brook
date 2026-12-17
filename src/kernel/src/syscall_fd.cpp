@@ -25,6 +25,7 @@
 #include "syscall_fd.h"
 #include "syscall_netlink.h"
 #include "inotify.h"
+#include "pidfd.h"
 #include "syscall_handlers.h"
 #include "nv_drm.h"
 #include "apic.h"
@@ -102,6 +103,7 @@ void FinalizeClosedFd(const FdClaimResult& c)
 
     if(c.type==FdType::NetlinkSocket && c.handle)NetlinkUnref(static_cast<NetlinkSocket*>(c.handle));
     if(c.type==FdType::Inotify && c.handle)InotifyUnref(static_cast<InotifyHandle*>(c.handle));
+    if(c.type==FdType::Pidfd && c.handle)PidfdUnref(static_cast<PidfdHandle*>(c.handle));
     if (c.type == FdType::SignalFd && c.handle) SignalFdUnref(static_cast<SignalFd*>(c.handle));
     if (c.type == FdType::DevHidraw) HidrawUnref(static_cast<HidrawFile*>(c.handle));
     if (c.type == FdType::SyncFile && c.handle) SyncFileUnref(static_cast<SyncFileData*>(c.handle));
@@ -311,6 +313,8 @@ void FdBumpRefcount(const FdEntry* fde)
         NetlinkRef(static_cast<NetlinkSocket*>(fde->handle));break;
     case FdType::Inotify:
         InotifyRef(static_cast<InotifyHandle*>(fde->handle));break;
+    case FdType::Pidfd:
+        PidfdRef(static_cast<PidfdHandle*>(fde->handle));break;
     case FdType::MemFd:
         MemFdRef(static_cast<MemFdData*>(fde->handle));
         break;
@@ -387,18 +391,20 @@ bool FdRetainCopy(FdEntry* copy)
     return true;
 }
 
-static int64_t DuplicateFd(Process* proc, int oldfd, int target,
-                           uint32_t minimum, uint8_t fdFlags)
+// Copy descriptor oldfd of `source` into `proc`'s table. The two differ only for
+// pidfd_getfd; every ordinary dup passes the caller as both.
+static int64_t DuplicateFdFrom(Process* proc, Process* source, int oldfd, int target,
+                               uint32_t minimum, uint8_t fdFlags)
 {
     KernelOperationGuard operation(proc);
-    FdRef oldref(proc, oldfd);
+    FdRef oldref(source, oldfd);
     if (!oldref) return -EBADF;
-    if (target == oldfd) return target;
+    if (target == oldfd && source == proc) return target;
     FdEntry owned;
-    SpinLockAcquire(ProcessFdLock(proc));
+    SpinLockAcquire(ProcessFdLock(source));
     owned = *oldref.get();
     bool retained = FdRetainCopy(&owned);
-    SpinLockRelease(ProcessFdLock(proc));
+    SpinLockRelease(ProcessFdLock(source));
     if (!retained) return -ENOMEM;
     owned.fdFlags = fdFlags;
     FdClaimResult retired{};
@@ -413,6 +419,16 @@ static int64_t DuplicateFd(Process* proc, int oldfd, int target,
         FinalizeClosedFd(retired);
     }
     return result;
+}
+static int64_t DuplicateFd(Process* proc, int oldfd, int target,
+                           uint32_t minimum, uint8_t fdFlags)
+{
+    return DuplicateFdFrom(proc, proc, oldfd, target, minimum, fdFlags);
+}
+// pidfd_getfd: a close-on-exec copy of another task's descriptor.
+int64_t FdDuplicateFromTask(Process* proc, Process* source, int sourceFd)
+{
+    return DuplicateFdFrom(proc, source, sourceFd, -1, 0, 1);
 }
 
 int64_t sys_dup(uint64_t oldfd, uint64_t, uint64_t,
@@ -482,7 +498,7 @@ int64_t sys_lseek(uint64_t fd, uint64_t offset, uint64_t whence,
     // Linux noop_llseek: the position of these objects is always 0.
     if(fde->type==FdType::SignalFd || fde->type==FdType::EventFd ||
        fde->type==FdType::TimerFd || fde->type==FdType::EpollFd ||
-       fde->type==FdType::Inotify)return whence<=4?0:-EINVAL;
+       fde->type==FdType::Inotify || fde->type==FdType::Pidfd)return whence<=4?0:-EINVAL;
     // Streams and terminals: no_llseek (L-63).
     if(fde->type==FdType::SyncFile || fde->type==FdType::Socket ||
        fde->type==FdType::UnixSocket || fde->type==FdType::NetlinkSocket ||

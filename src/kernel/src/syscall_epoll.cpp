@@ -23,6 +23,7 @@
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
 #include "inotify.h"
+#include "pidfd.h"
 #include "syscall_handlers.h"
 #include "wait_stats.h"
 
@@ -138,6 +139,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
 
     if(fde->type==FdType::NetlinkSocket)return NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),events);
     if(fde->type==FdType::Inotify)return fde->handle?InotifyReady(static_cast<InotifyHandle*>(fde->handle),events):0;
+    if(fde->type==FdType::Pidfd)return PidfdReady(static_cast<PidfdHandle*>(fde->handle),events);
     if(FdNamedFifo(fde))return NamedFifoReady(fde,events);
     if (fde->type == FdType::Pipe && fde->handle)
         return PipeEndpointReady(*static_cast<PipeBuffer*>(fde->handle), fde->flags & 1, events);
@@ -875,7 +877,8 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
                     continue;
                 }
                 // Signals aimed at another thread have no wake source yet.
-                if (fde->type == FdType::SignalFd && safetyMs > 10) safetyMs = 10;
+                // Pidfds are rescanned too: task exit has no wake source.
+                if ((fde->type == FdType::SignalFd || fde->type == FdType::Pidfd) && safetyMs > 10) safetyMs = 10;
             }
             safetyMs = syncWait.SafetyMs(safetyMs);
             const uint64_t timerDeadline = timerWaiters.deadline(deadline);

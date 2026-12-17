@@ -582,7 +582,7 @@ static int64_t FstatKernel(uint64_t fd,LinuxStat* st,uint64_t* mountId=nullptr)
     }
 
     if (fde->type == FdType::EventFd || fde->type==FdType::SyncFile || fde->type==FdType::SignalFd ||
-        fde->type==FdType::Inotify) {
+        fde->type==FdType::Inotify || fde->type==FdType::Pidfd) {
         auto* raw = reinterpret_cast<uint8_t*>(st);
         memset(raw, 0, sizeof(LinuxStat));
         st->st_mode = 0100666; // S_IFREG | rw-rw-rw-

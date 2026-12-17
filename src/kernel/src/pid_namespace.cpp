@@ -147,7 +147,8 @@ void PidNamespaceRelease(const PidNamespace* view)
 namespace {
 enum class BirthKind { Child, NamespaceInit, InjectedThread };
 
-int PrepareChild(Process* child, const Process* parent, BirthKind kind)
+int PrepareChild(Process* child, const Process* parent, BirthKind kind,
+                 const uint32_t* requested = nullptr, unsigned requestedCount = 0)
 {
     const bool newNamespace = kind == BirthKind::NamespaceInit;
     const bool injected = kind == BirthKind::InjectedThread;
@@ -171,18 +172,26 @@ int PrepareChild(Process* child, const Process* parent, BirthKind kind)
     const PidNamespace* ancestors[PidNamespaceIds::MaxDepth];
     unsigned count = 0;
     for (auto* ns = active; ns; ns = ns->parent) ancestors[count++] = ns;
+    if (requestedCount > count) {
+        // An entry for the root namespace cannot be honoured (global ids).
+        IrqSpinLockRelease(&pidViewLock, flags);
+        PidNamespaceRelease(fresh);
+        return -22;
+    }
     while (count) {
         const auto* view = ancestors[--count];
         auto& ids = child->pidNamespaceIds;
         auto& entry = ids.entries[ids.count];
         // Only PID 1 can be reserved before the first task publishes. An
         // aborted birth returns it without touching the regular cursor.
-        const uint32_t tid = view->ids.Reserve(entry.tidLease, !view->initPublished);
+        const bool wanted = count < requestedCount;
+        const uint32_t tid = wanted ? view->ids.ReserveSpecific(entry.tidLease, requested[count])
+                                    : view->ids.Reserve(entry.tidLease, !view->initPublished);
         if (!tid) {
             ReleaseTaskIds(ids);
             IrqSpinLockRelease(&pidViewLock, flags);
             PidNamespaceRelease(fresh);
-            return -12;
+            return wanted ? -17 : -12; // EEXIST for a taken or invalid requested id
         }
         const uint32_t tgid = child->isThread ? ProcessVisibleTgid(parent, view) : tid;
         if (!ids.Add(view, tid, tgid)) __builtin_trap();
@@ -197,9 +206,11 @@ int PrepareChild(Process* child, const Process* parent, BirthKind kind)
 
 }
 
-int ProcessPidPrepareChild(Process* child, const Process* parent, bool newNamespace)
+int ProcessPidPrepareChild(Process* child, const Process* parent, bool newNamespace,
+                           const uint32_t* requested, unsigned requestedCount)
 {
-    return PrepareChild(child, parent, newNamespace ? BirthKind::NamespaceInit : BirthKind::Child);
+    return PrepareChild(child, parent, newNamespace ? BirthKind::NamespaceInit : BirthKind::Child,
+                        requested, requestedCount);
 }
 
 int ProcessPidPrepareInjectedThread(Process* child, const Process* target)

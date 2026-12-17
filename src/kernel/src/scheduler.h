@@ -154,6 +154,11 @@ void SchedulerReleaseWaitReference(Process* proc);
 // Registry-pinned lookup; caller must ProcessUnref the returned identity.
 Process* SchedulerFindProcessReference(uint16_t pid);
 Process* SchedulerFindVisibleProcessReference(const PidNamespace* view, uint32_t tid);
+// pidfd readiness: has this exact task (id + incarnation) exited? A task already
+// reaped, or whose id was recycled, counts as exited and not present. With
+// wholeGroup the task's other threads must have exited too.
+struct TaskExitState { bool present; bool exited; };
+TaskExitState SchedulerTaskExitState(uint16_t pid, uint64_t incarnation, bool wholeGroup);
 uint32_t SchedulerVisibleParentTid(const Process* process, const PidNamespace* view);
 uint32_t SchedulerTranslateProcessGroup(const Process* process, uint32_t group, bool toGlobal);
 uint32_t SchedulerCollectVisibleSignalTargets(Process* caller, int32_t selector,
