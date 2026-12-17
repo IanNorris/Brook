@@ -513,6 +513,16 @@ void SchedWatchdogBootStart()
     const auto st = SchedWatchdogReadStatus();
     KPrintf("sched watchdog: on, threshold %u ms, hard %u ms action %s, record %s\n", st.thresholdMs, st.hardMs,
             HardActionName(uint8_t(st.hardAction)), StallRecordAvailable() ? "ram" : "unavailable");
+    // The previous boot's record, one klog line per row: serial and lastlog
+    // (whose own section repeats it) then hold it even without the bridge.
+    static char previous[8192];
+    const uint32_t n = SchedWatchdogFormatPrevious(previous, sizeof(previous));
+    for (uint32_t start = 0, i = 0; i < n; ++i) {
+        if (previous[i] != '\n') continue;
+        previous[i] = 0;
+        KPrintf("stall-record: %s\n", previous + start);
+        start = i + 1;
+    }
     char request[8]{};
     if (FwCfgReadFile("opt/brook/sched-watchdog-test", request, sizeof(request)) == 4 &&
         __builtin_memcmp(request, "hard", 4) == 0) {
