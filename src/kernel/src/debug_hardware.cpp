@@ -40,6 +40,7 @@
 #include "boot_resource_map.h"
 #include "memory/physical_memory.h"
 #include "hw_inventory.h"
+#include "reset_cause.h"
 #include "platform/identity.h"
 #include "platform/quirks.h"
 #include "dell_audio_probe.h"
@@ -2939,6 +2940,44 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     if (DebugBrkvolCommand(command)) return true;
 #endif
 #if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    if (!strcmp(command, "bridge hardware reset-cause")) {
+        // Boot-time read-only snapshot (reset_cause.h); nothing is re-read here.
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"reset_cause_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        const auto& c = ResetCauseGet();
+        Reply r;
+        r.text("{\"reset_cause_api\":1,\"captured\":"); r.text(c.captured ? "true" : "false");
+        auto hex = [&](const char* name, uint64_t v) { r.text(",\""); r.text(name); r.text("\":\"0x"); r.number(v, true); r.text("\""); };
+        r.text(",\"flags\":");
+        r.quoted(pch::Decode(c.pmconA, c.pmconB, c.pm1Valid, c.pm1Status, c.tcoValid, c.tco2Status).text);
+        hex("mcg_cap", c.mcgCap); hex("mcg_status", c.mcgStatus);
+        r.text(","); r.field("banks", c.banks); r.text(","); r.field("cpus_read", c.cpusRead);
+        r.text(","); r.field("valid_banks", c.validBanks); r.text(","); r.field("dropped_banks", c.droppedBanks);
+        r.text(",\"mc\":[");
+        const uint32_t shown = c.validBanks < ResetCauseSnapshot::kMaxRecords ? c.validBanks : ResetCauseSnapshot::kMaxRecords;
+        for (uint32_t i = 0; i < shown; ++i) {
+            const auto& b = c.records[i];
+            r.text(i ? ",{" : "{"); r.field("cpu", b.cpu); r.text(","); r.field("bank", b.bank);
+            r.text(",\"severity\":"); r.quoted(mca::Severity(b.status));
+            hex("status", b.status); hex("addr", b.addr); hex("misc", b.misc); r.text("}");
+        }
+        r.text("]");
+        r.text(",\"pmc\":"); r.text(c.pmc ? "true" : "false");
+        hex("pmc_id", c.pmcId); hex("abase", c.abase); hex("pwrm_base", c.pwrmBase);
+        hex("gen_pmcon_a", c.pmconA); hex("gen_pmcon_b", c.pmconB); hex("etr3", c.etr3);
+        r.text(",\"pm1_valid\":"); r.text(c.pm1Valid ? "true" : "false"); hex("pm1_sts", c.pm1Status);
+        r.text(",\"tco_valid\":"); r.text(c.tcoValid ? "true" : "false");
+        hex("smbus_id", c.smbusId); hex("tcobase", c.tcoBaseReg); hex("tcoctl", c.tcoCtl);
+        hex("tco1_sts", c.tco1Status); hex("tco2_sts", c.tco2Status); hex("tco1_cnt", c.tco1Control);
+        r.text(",\"bert\":"); r.text(c.bert ? "true" : "false");
+        r.text(",\"bert_region_read\":"); r.text(c.bertRegionRead ? "true" : "false");
+        r.text(","); r.field("bert_length", c.bertLength); hex("bert_block_status", c.bertBlockStatus);
+        r.text(","); r.field("bert_data_length", c.bertDataLength); r.text(","); r.field("bert_severity", c.bertSeverity);
+        r.text("}\n"); r.send();
+        return true;
+    }
     if (!strcmp(command, "bridge hardware tpm info")) {
         if (!DebugChannelReplyAuthenticated()) {
             DebugChannelSend("{\"tpm_error\":\"Authenticated operator required\"}\n");

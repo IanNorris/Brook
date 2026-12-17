@@ -117,6 +117,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "serial_writer.h"
 #include "profiler.h"
 #include "smp.h"
+#include "reset_cause.h"
 #include "mouse.h"
 #include "shell.h"
 #include "boot_logo.h"
@@ -947,6 +948,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     {
         uint32_t cpuCount = brook::SmpInit();
         brook::KPrintf("SMP          %u CPU(s) online\n", cpuCount);
+        // Read-only evidence of how the previous boot ended (MCA banks, PCH
+        // reset/power-failure status, TCO, BERT). Logged as "reset-cause:".
+        brook::ResetCauseCaptureAndLog();
         // APs now wait in their bootstrap loop and can answer the TSC
         // rendezvous. Decide the elapsed clock before any user process.
         brook::TscClockSelect();

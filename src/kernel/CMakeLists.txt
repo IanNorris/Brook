@@ -466,6 +466,7 @@ add_executable(kernel
     src/display_output.cpp
     src/ahci_observe.cpp
     src/hw_inventory.cpp
+    src/reset_cause.cpp
     src/platform/identity.cpp
     src/platform/quirks.cpp
     src/ia32_policy.cpp

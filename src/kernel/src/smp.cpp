@@ -1,6 +1,7 @@
 #include "smp_boot_policy.h"
 #include "panic.h"
 #include "smp.h"
+#include "reset_cause.h"
 #include "native_tsc_policy.h"
 #include "tsc_clock.h"
 #include "cache_snapshot_collect.h"
@@ -222,6 +223,8 @@ void ApEntryFunction()
         SerialPrintf("SMP_BOOT_TEST: late AP3 parked on private stack 0x%lx\n",rsp);
     }
 #endif
+    // Read-only MCA bank snapshot of this core (reset_cause.h).
+    ResetCauseCaptureAp(myCpuIndex);
     // All trampoline reads and temporary-stack operations have finished.
     __atomic_store_n(&g_apSignal,myCpuIndex+1,__ATOMIC_RELEASE);
 
