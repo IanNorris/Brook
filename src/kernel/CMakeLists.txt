@@ -556,6 +556,7 @@ add_executable(kernel
     src/apic.cpp
     src/stall_watch.cpp
     src/sched_watchdog.cpp
+    src/stall_record.cpp
     src/hard_lockup.cpp
     src/lock_watch.cpp
     src/tlb_test.cpp
@@ -956,6 +957,7 @@ set_source_files_properties(
     src/apic.cpp
     src/stall_watch.cpp
     src/sched_watchdog.cpp
+    src/stall_record.cpp
     src/hard_lockup.cpp
     src/lock_watch.cpp
     "${BROOK_ROOT}/src/shared/src_km/serial.cpp"

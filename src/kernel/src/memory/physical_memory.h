@@ -60,6 +60,10 @@ void PmmInit(const BootProtocol* proto);
 // Boot-only, after the wider direct map is installed and checked.
 bool PmmPublishDirectMap(const BootProtocol* proto,uint64_t end);
 
+// Physical base of the stall record region (stall_record_model.h), 0 if this
+// boot's memory map has no usable one. Reserved for the whole boot.
+uint64_t PmmStallRecordBase();
+
 // Enable per-page ownership tracking. Must be called AFTER HeapInit().
 // Dynamically allocates tag and PID arrays (sized to g_totalPages) and
 // backfills them: all currently-used pages are tagged KernelData/KernelPid.

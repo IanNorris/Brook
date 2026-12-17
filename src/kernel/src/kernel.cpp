@@ -142,6 +142,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "boot_timing_runtime.h"
 #include "string.h"
 #include "stall_watch.h"
+#include "stall_record.h"
 #include "cryptvol.h"
 #include "debug_brkvol.h"
 #include "boot_volume_key.h"
@@ -560,6 +561,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::PmmInit(bootProtocol);
     if (!brook::VmmInit(bootProtocol)) KernelPanic("Cannot construct or validate the kernel direct map");
+    // Before anything else writes high memory: copy out the previous boot's
+    // stall record (stall_record.h); the PMM already reserved its region.
+    brook::StallRecordBootLoad();
     brook::CaptureBootVolumeKey(bootProtocol);
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),

@@ -8,6 +8,7 @@
 #include "string.h"
 #include "../memory/virtual_memory.h"  // PhysToVirt (direct map) for frame poison
 #include "../memory/direct_map_limit.h"
+#include "../stall_record_model.h"
 #include "../ksym_addrs.h"             // KsymFindByAddr for callstack symbolization
 
 // Forward-declared to avoid circular headers.
@@ -764,6 +765,23 @@ static void MarkRangeFree(uint64_t physBase, uint64_t pages)
 // Public API
 // ---------------------------------------------------------------------------
 
+// Stall record region (stall_record_model.h): a fixed range near the top of
+// RAM that a warm reset preserves. It is reserved before any high memory is
+// published so this boot never allocates the previous boot's record.
+static uint64_t g_stallRecordBase = 0;
+uint64_t PmmStallRecordBase() { return g_stallRecordBase; }
+static uint64_t ChooseStallRecordBase(const BootProtocol* proto)
+{
+    struct View {
+        const BootProtocol* proto;
+        stallrec::Range operator[](uint32_t i) const {
+            const auto& d = proto->memoryMap[i];
+            return {d.physicalStart, d.pageCount, static_cast<uint32_t>(d.type)};
+        }
+    } view{proto};
+    return stallrec::ChooseRegion(view, proto->memoryMapCount, kPhysicalSpan);
+}
+
 void PmmInit(const BootProtocol* proto)
 {
     // Step 1: Mark every page as used (all-ones). We do this explicitly
@@ -809,6 +827,9 @@ void PmmInit(const BootProtocol* proto)
     // Low 1MB — ISA legacy, real-mode IVT, BIOS data, memory-mapped devices.
     MarkRangeUsed(0, 256);
 
+    g_stallRecordBase = ChooseStallRecordBase(proto);
+    if (g_stallRecordBase) MarkRangeUsed(g_stallRecordBase, stallrec::RegionPages);
+
     // Kernel image (includes BSS where this bitmap lives).
     static constexpr uint64_t KERNEL_VIRT_BASE = 0xFFFFFFFF80000000ULL;
     uint64_t kernVirtEnd  = reinterpret_cast<uint64_t>(&__kernel_end_sym);
@@ -850,6 +871,7 @@ bool PmmPublishDirectMap(const BootProtocol* proto,uint64_t end)
     constexpr uint64_t kernelBase=0xffffffff80000000ull;
     const uint64_t kernelBytes=reinterpret_cast<uint64_t>(&__kernel_end_sym)-kernelBase;
     MarkRangeUsed(proto->kernelPhysBase,(kernelBytes+PAGE_SIZE-1)/PAGE_SIZE);
+    if (g_stallRecordBase) MarkRangeUsed(g_stallRecordBase, stallrec::RegionPages);
     const auto& fb=proto->framebuffer;
     if (fb.physicalBase && fb.height && fb.stride) {
         const uint64_t bytes=uint64_t(fb.stride)*fb.height;
