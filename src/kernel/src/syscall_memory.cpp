@@ -344,8 +344,9 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
     const bool exactAddress = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
     if (!length || length > userEnd || (prot & ~7ULL) ||
         (!(flags & MAP_PRIVATE) == !(flags & MAP_SHARED)) ||
-        (exactAddress && ((addr & 4095) || addr < VIRTUAL_NULL_GUARD || addr>=userEnd || length > userEnd-addr)) ||
+        (exactAddress && (addr & 4095)) ||
         (!(flags & MAP_ANONYMOUS) && (offset & 4095))) return -EINVAL;
+    if (const int64_t placement=MmapFixedPlacementError(exactAddress,addr,length)) return placement;
     length = (length+4095)&~uint64_t{4095};
     if (!(flags & MAP_ANONYMOUS) && offset > ~uint64_t{0}-length) return -EINVAL;
     Process* proc = ProcessCurrent(); if (!proc) return -ESRCH;
@@ -681,12 +682,29 @@ int64_t sys_madvise(uint64_t address, uint64_t length, uint64_t advice,
         return UserMappingAdviseDump(proc,proc->addressSpace,address,length,advice==16);
     if (advice==10 || advice==11 || advice==18 || advice==19)
         return UserMappingAdviseFork(proc,proc->addressSpace,address,length,uint32_t(advice));
+    // Linux 6.13 guard regions: glibc 2.42 thread stacks install one instead of an
+    // mprotect(PROT_NONE) split, and fall back to mprotect only on EINVAL.
+    if (advice==102 || advice==103)
+        return UserMappingAdviseGuard(proc,proc->addressSpace,address,length,advice==102);
     constexpr uint64_t limit=0x0000800000000000ULL;
     if ((address&4095) || address>=limit || length>limit-address) return -EINVAL;
+    // MADV_POPULATE_READ/WRITE (Linux 5.14): prefault the range as a read or
+    // write access would, without touching the contents. Linux reports ENOMEM for
+    // a hole and EFAULT where the access itself is not permitted (PROT_NONE, or
+    // read-only for the write form).
+    if (advice==22 || advice==23) {
+        if (!length) return 0;
+        if (int hole=UserMappingRequireMapped(proc,proc->addressSpace,address,length)) return hole;
+        const uint64_t bytes=(length+4095)&~uint64_t{4095};
+        const bool done=advice==22 ? UserBufferReadable(address,bytes) : UserBufferWritable(address,bytes);
+        return done ? 0 : -EFAULT;
+    }
+    // MADV_COLLAPSE (Linux 6.1) asks for transparent huge pages; Brook has none and
+    // the call is only a hint, so succeed once the range is known to be mapped.
+    if (advice==25) return length ? UserMappingRequireMapped(proc,proc->addressSpace,address,length) : 0;
     // Optional locality / hugepage hints do not promise changed contents.
     if (advice<=3 || advice==14 || advice==15) return 0;
-    // REMOVE, guard regions (102/103) and other advice stay EINVAL, as on a
-    // kernel without them; callers (glibc stack guards) fall back.
+    // REMOVE and other advice stay EINVAL, as on a kernel without them.
     return -EINVAL;
 }
 

@@ -97,6 +97,8 @@ bool MappingRangeValid(const MappingRange& range) {
     return ValidRange(range.begin, range.end) && !(range.offset & 4095) &&
            range.offset <= ~uint64_t{0} - (range.end - range.begin) &&
            !(range.maximumProtection & ~7u) && !(range.protection & ~range.maximumProtection) &&
+           (!range.guarded || (!range.protection && !(range.guardProtection & ~range.maximumProtection) &&
+                               !(range.guardProtection & ~7u))) &&
            (!(range.dumpFlags & MappingSecretFd) ||
             ((range.dumpFlags & MappingSecret) && (range.forkFlags & MappingForkSkip) &&
              range.kind == MappingKind::MemFd && range.sharing == MappingSharing::Shared &&
@@ -267,7 +269,12 @@ void MappingRangePlan::SplitApply(MappingRangeTable& table, uint64_t begin, uint
 bool MappingRangePlan::Protect(MappingRangeTable& table, uint64_t begin, uint64_t end,
                                uint32_t protection) {
     if (!CanProtect(table,begin,end,protection)) return false;
-    SplitApply(table,begin,end,[protection](MappingRange& range) { range.protection = protection; });
+    // An explicit mprotect() supersedes a guard: the range takes the new
+    // permissions and is no longer guarded (documented deviation from Linux,
+    // where the PTE markers survive mprotect).
+    SplitApply(table,begin,end,[protection](MappingRange& range) {
+        range.protection = protection; range.guarded = 0; range.guardProtection = 0;
+    });
     return true;
 }
 bool MappingRangePlan::SetForkFlags(MappingRangeTable& table, uint64_t begin, uint64_t end,
@@ -283,6 +290,18 @@ bool MappingRangePlan::SetDumpExcluded(MappingRangeTable& table, uint64_t begin,
     SplitApply(table,begin,end,[exclude](MappingRange& range) {
         if (exclude) range.dumpFlags |= MappingSecret;
         else if (!(range.dumpFlags & MappingSecretFd)) range.dumpFlags &= ~MappingSecret;
+    });
+    return true;
+}
+bool MappingRangePlan::SetGuard(MappingRangeTable& table, uint64_t begin, uint64_t end, bool install) {
+    if (!CanSetForkFlags(table,begin,end)) return false;
+    SplitApply(table,begin,end,[install](MappingRange& range) {
+        if (install) {
+            if (!range.guarded) { range.guarded = 1; range.guardProtection = uint8_t(range.protection); }
+            range.protection = 0;
+        } else if (range.guarded) {
+            range.protection = range.guardProtection; range.guarded = 0; range.guardProtection = 0;
+        }
     });
     return true;
 }

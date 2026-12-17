@@ -88,6 +88,9 @@ public:
     // Metadata-only madvise fork policy; no leaf or TLB change.
     bool SetDumpExcluded(uint64_t begin, uint64_t end, bool exclude);
     bool SetForkFlags(uint64_t begin, uint64_t end, uint8_t mask, uint8_t bits);
+    // MADV_GUARD_INSTALL/REMOVE: moves the leaves to PROT_NONE (or back to each
+    // range's saved protection) and updates the range metadata together.
+    bool GuardMapping(uint64_t begin, uint64_t end, bool install);
     // Snapshot backing is retained by this transaction through retirement.
     // One snapshot pin has inline ownership so it can be captured before sizing
     // other preparation. Additional distinct backing pins use prepared slots.
