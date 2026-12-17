@@ -320,6 +320,26 @@ static void check_toplevel_versions(struct wl_display *display, struct wl_client
         assert(bounds_events == (version >= 4) && !capability_events);
         if (version >= 4) assert(bounds_width == 1280 && bounds_height == 720);
 
+        /* xdg_toplevel v6 suspended: a hidden window is told so, in a state-only configure; a v3-v5
+         * client never sees the unknown state value, and is not sent a pointless configure either. */
+        toplevel_update_suspended(&surface, 1);
+        if (version >= 6) {
+            configure_serial(display, fd, id);
+            assert(observed_states & (UINT32_C(1) << XDG_TOPLEVEL_STATE_SUSPENDED));
+            toplevel_update_suspended(&surface, 1);   /* unchanged: nothing is sent */
+            toplevel_update_suspended(&surface, 0);
+            configure_serial(display, fd, id);
+            assert(!(observed_states & (UINT32_C(1) << XDG_TOPLEVEL_STATE_SUSPENDED)));
+        } else {
+            wl_display_flush_clients(display);
+            uint32_t none[64];
+            assert(recv(fd, none, sizeof(none), MSG_DONTWAIT) < 0 && surface.toplevel_suspended);
+            assert(toplevel_send_state(&surface, 800, 600));
+            configure_serial(display, fd, id);
+            assert(!(observed_states & (UINT32_C(1) << XDG_TOPLEVEL_STATE_SUSPENDED)));
+            toplevel_update_suspended(&surface, 0);
+        }
+
         wl_resource_destroy(surface.xdg_toplevel);
         wl_resource_destroy(surface.xdg_surface);
         wl_resource_destroy(surface.resource);
