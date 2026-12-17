@@ -27,6 +27,10 @@ GOLDEN_DIR = os.path.join(ROOT, "src/tests/goldens/rust")
 # sha256sum format, one line per golden file. Parity replay checks a golden against it, so a frozen
 # golden cannot change without this file changing in the same commit.
 DIGEST_MANIFEST = os.path.join(GOLDEN_DIR, "GoldenDigests.sha256")
+# Goldens whose C++ capture program was deleted at cutover. Only these may verify without a capture
+# program, so a deleted capture for any other module fails instead of reading as frozen. Each is
+# checked by its parity replay (add_parity_test GOLDEN_ONLY).
+FROZEN_MODULES = frozenset(["ext2_extended_time"])
 
 HEADER_BYTES = 8 + 32 + 8 + 8
 MAGIC = b"BRKGOLD1"
@@ -167,11 +171,15 @@ def main():
         die("%s needs a module name" % args.action)
     golden_path = os.path.join(GOLDEN_DIR, args.module + ".bin")
     capture_cpp = os.path.join(CAPTURE_DIR, args.module + ".cpp")
-    if not os.path.isfile(capture_cpp) and os.path.isfile(golden_path):
-        # The cutover deletes the C++ and its capture program; the golden is then frozen and only
-        # parity replay (<name>_golden) checks it.
+    if not os.path.isfile(capture_cpp):
+        # A missing capture program is only legitimate for a module the cutover froze; anything else
+        # means the program was deleted by accident, and must not verify as frozen.
+        if args.module not in FROZEN_MODULES:
+            die("no capture program for %s and it is not in FROZEN_MODULES" % args.module)
         if args.action == "capture":
             die("%s is frozen at cutover (its C++ was deleted); it can no longer be recaptured" % args.module)
+        if not os.path.isfile(golden_path):
+            die("no golden file: %s" % golden_path)
         print("golden frozen at cutover: %s (checked by its parity replay, not by capture)" % args.module)
         return 0
     if args.action == "capture":
