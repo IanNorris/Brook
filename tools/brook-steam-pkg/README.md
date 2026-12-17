@@ -2,8 +2,14 @@
 
 The personal `steam` app descriptor requires `--allow-unfree`. The profile
 ships a Nix-pinned Valve x86-64 client and SteamRT3c seed, an Xwayland launcher,
-and its pinned host loader/cache. The launcher runs a private PulseAudio
-server and withdraws it on exit. Its current default is the existing null sink.
+and its pinned host loader/cache. The launcher uses the desktop PulseAudio
+server and leaves it running on exit. The client and game containers use
+Pressure Vessel's imported socket. If the service is absent, Steam can still
+start. Relaunch Steam after the service returns to rebuild the socket mapping.
+
+Use `--pulse-server unix:/path` to select a local server explicitly, `--no-pulse`
+to disable desktop audio or `--private-pulse` for a launcher-owned null sink in
+headless tests.
 
 The packaged client uses the hashes and lengths recorded in
 [`valve-client.json`](valve-client.json). The manifest digest records which
