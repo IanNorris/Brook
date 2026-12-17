@@ -25,7 +25,7 @@
 
 let
   cursors = import ../brook-cursor-theme {};
-  extraProtocols = "cursor-shape-v1-protocol.c tablet-v2-protocol.c brook-glass-material-v1-protocol.c xdg-output-unstable-v1-protocol.c";
+  extraProtocols = "cursor-shape-v1-protocol.c tablet-v2-protocol.c brook-glass-material-v1-protocol.c xdg-output-unstable-v1-protocol.c single-pixel-buffer-v1-protocol.c";
   cursorFlags = "-I${libXcursor.dev}/include '-DBROOK_WAYLAND_CURSOR_DIR=\"${cursors}/share/icons/default/cursors\"'";
 in stdenv.mkDerivation {
   pname = "waylandd-brook";
@@ -243,6 +243,9 @@ in stdenv.mkDerivation {
     XDG_OUTPUT_XML=${wayland-protocols}/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml
     wayland-scanner server-header $XDG_OUTPUT_XML xdg-output-unstable-v1-server-protocol.h
     wayland-scanner private-code $XDG_OUTPUT_XML xdg-output-unstable-v1-protocol.c
+    SINGLE_PIXEL_XML=${wayland-protocols}/share/wayland-protocols/staging/single-pixel-buffer/single-pixel-buffer-v1.xml
+    wayland-scanner server-header $SINGLE_PIXEL_XML single-pixel-buffer-v1-server-protocol.h
+    wayland-scanner private-code $SINGLE_PIXEL_XML single-pixel-buffer-v1-protocol.c
     wayland-scanner server-header $RELATIVE_XML relative-pointer-v1-server-protocol.h
     wayland-scanner private-code $RELATIVE_XML relative-pointer-v1-protocol.c
     wayland-scanner server-header $CONSTRAINTS_XML pointer-constraints-v1-server-protocol.h

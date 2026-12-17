@@ -409,6 +409,7 @@ struct brook_buffer {
     int uncertain;
     uint64_t trace_epoch, trace_cycle;
     unsigned trace_serial;
+    int solid;uint32_t solid_argb;   /* wp_single_pixel_buffer: one premultiplied ARGB pixel, no storage */
     struct wl_list release_callbacks;   /* wl_surface.get_release (v7) callbacks riding on this buffer */
 };
 /* wl_surface.get_release: a per-commit "storage is free again" notification, for clients that
@@ -466,9 +467,12 @@ static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
     }
     struct wl_shm_buffer *shm=wl_shm_buffer_get(resource);
     struct brook_dmabuf_buffer *db=is_dmabuf_buffer(resource)?wl_resource_get_user_data(resource):NULL;
-    if (!shm && !db) { errno=EINVAL;return NULL; }
+    uint32_t solid_argb=0;
+    const int solid=!shm && !db && single_pixel_buffer_colour(resource,&solid_argb);
+    if (!shm && !db && !solid) { errno=EINVAL;return NULL; }
     struct brook_buffer *buffer=calloc(1,sizeof(*buffer));
     if (!buffer) { errno=ENOMEM;return NULL; }
+    buffer->solid=solid;buffer->solid_argb=solid_argb;
     buffer->refs=1;buffer->resource=resource;buffer->shm=shm;buffer->dmabuf=db;
     wl_list_init(&buffer->release_callbacks);
     if (db) buffer->uncertain=db->completion_uncertain;
@@ -1116,8 +1120,8 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
             const struct brook_dmabuf_buffer *db = next->dmabuf;
             next->trace_serial = buffer_trace_resource(buffer, db != NULL,
                 db ? db->trace_device : 0, db ? db->trace_inode : 0,
-                db ? db->width : wl_shm_buffer_get_width(next->shm),
-                db ? db->height : wl_shm_buffer_get_height(next->shm));
+                db ? db->width : next->shm ? wl_shm_buffer_get_width(next->shm) : 1,
+                db ? db->height : next->shm ? wl_shm_buffer_get_height(next->shm) : 1);
             if (next->trace_epoch != g_buffer_trace.epoch) {
                 next->trace_epoch = g_buffer_trace.epoch;
                 next->trace_cycle = 0;
@@ -1539,6 +1543,7 @@ static void buffer_size(const struct brook_buffer *buffer,int32_t *w,int32_t *h)
     *w=*h=0;if(!buffer)return;
     if(buffer->dmabuf){*w=buffer->dmabuf->width;*h=buffer->dmabuf->height;}
     else if(buffer->shm){*w=wl_shm_buffer_get_width(buffer->shm);*h=wl_shm_buffer_get_height(buffer->shm);}
+    else if(buffer->solid){*w=*h=1;}
 }
 /* One "surfaces" entry: frame callbacks, configure handshake, buffers and
  * what the callbacks wait for (Chromium freeze diagnosis, gen 442). */
@@ -1950,6 +1955,15 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                 buffer_trace_record(BUFFER_CPU_COPY, buffer->trace_serial, trace_attachment,
                                     buffer->trace_cycle, trace_surface, buffer->uses, NULL);
             buffer_release(buffer);
+        }
+        else if (buffer && buffer->solid) {
+            /* wp_single_pixel_buffer: nothing to read back, so the colour becomes a 1x1 snapshot and
+             * the buffer is released at once. An opaque colour is committed as XRGB so the CPU
+             * composer can copy it instead of blending. */
+            const uint32_t pixel=buffer->solid_argb;
+            image=image_snapshot((const uint8_t *)&pixel,1,1,4,
+                                 pixel>>24==0xff?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888);
+            buffer_begin_use(buffer);buffer_release(buffer);
         }
         if (image && trace_attachment) {
             image->buffer_trace_epoch = g_buffer_trace.epoch;
@@ -3499,6 +3513,7 @@ static void output_refresh_due(uint32_t now) {
 }
 
 #include "xdg-output.h"
+#include "single-pixel-buffer.h"
 static void output_bind(struct wl_client *client, void *data,
                         uint32_t version, uint32_t id) {
     (void)data;
@@ -6637,6 +6652,7 @@ static int create_globals(void)
     if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 0;
     if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 0;
     if (!wl_global_create(g_display, &zxdg_output_manager_v1_interface, 3, NULL, xdg_output_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &wp_single_pixel_buffer_manager_v1_interface, 1, NULL, single_pixel_manager_bind)) return 0;
     if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 2, NULL, deco_mgr_bind)) return 0;
     if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 0;
     if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 0;
