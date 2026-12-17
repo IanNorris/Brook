@@ -87,7 +87,9 @@ const char* HardActionName(uint8_t a)
     return "?";
 }
 
-uint64_t NowNs() { return TscClockAvailable() ? TscClockReadNs() : ApicTickCount() * NsPerMs; }
+// KVM pvclock, invariant TSC, else delivered ticks (ms): all lock-free. Under
+// QEMU the tick count can stop with the very CPU under test, so prefer pvclock.
+uint64_t NowNs() { return ElapsedClockNs(); }
 
 template<class T> T Load(const T& v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
 template<class T> void Store(T& v, T x) { __atomic_store_n(&v, x, __ATOMIC_RELAXED); }
@@ -464,11 +466,12 @@ bool SchedWatchdogRecordNow()
 
 void SchedWatchdogTestStall(uint32_t ms)
 {
-    if (ms > MaxThresholdMs || !TscClockAvailable()) return;
+    // Needs a clock that advances with this CPU's interrupts off.
+    if (ms > MaxThresholdMs || !ElapsedClockNsResolution()) return;
     uint64_t flags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
-    const uint64_t end = TscClockReadNs() + uint64_t(ms) * NsPerMs;
-    while (TscClockReadNs() < end) __asm__ volatile("pause" ::: "memory");
+    const uint64_t end = ElapsedClockNs() + uint64_t(ms) * NsPerMs;
+    while (ElapsedClockNs() < end) __asm__ volatile("pause" ::: "memory");
     __asm__ volatile("push %0; popfq" :: "r"(flags) : "memory");
 }
 

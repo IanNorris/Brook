@@ -5726,7 +5726,7 @@ static void DebugSchedulerWatchdogStatus()
     r.text(",");r.field("threshold_ms",st.thresholdMs);r.text(",");r.field("events",st.events);
     r.text(",");r.field("ring",schedwd::RingSize);r.text(",");r.field("nmi_sent",st.nmiSent);
     r.text(",");r.field("nmi_captured",st.nmiCaptured);r.text(",");r.field("nmi_failed",st.nmiFailed);
-    r.text(",");r.field("now_ns",TscClockAvailable()?TscClockReadNs():0);
+    r.text(",");r.field("now_ns",ElapsedClockNs());
     static const char* actions[]={"record","panic","reset"};
     r.text(",");r.field("hard_ms",st.hardMs);
     r.text(",\"hard_action\":\"");r.text(unsigned(st.hardAction)<3?actions[unsigned(st.hardAction)]:"?");r.text("\"");
@@ -5767,7 +5767,7 @@ static void DebugSchedulerWatchdogDump()
     DebugSchedulerWatchdogStatus();
     const auto st=SchedWatchdogReadStatus();
     const uint64_t first=st.events>schedwd::RingSize?st.events-schedwd::RingSize+1:1;
-    const uint64_t now=TscClockAvailable()?TscClockReadNs():0;
+    const uint64_t now=ElapsedClockNs();
     static const char* nmiNames[]={"not_sent","sent","captured","send_failed"};
     for(uint64_t seq=first;seq<=st.events;++seq){
         static SchedWatchdogEvent e;

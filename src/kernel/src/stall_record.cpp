@@ -22,7 +22,7 @@ bool g_previousValid;
 Header* SlotHeader(uint32_t slot) { return reinterpret_cast<Header*>(g_region + slot * SlotBytes); }
 uint8_t* SlotPayload(uint32_t slot) { return g_region + slot * SlotBytes + HeaderBytes; }
 
-uint64_t NowNs() { return TscClockAvailable() ? TscClockReadNs() : 0; }
+uint64_t NowNs() { return ElapsedClockNs(); }
 
 // A platform reset discards dirty cache lines, so a record still sitting in
 // L3 would be lost. Write each line back to DRAM explicitly.
