@@ -7,7 +7,7 @@
 # (private GETPARAM). NVK_BROOK_NO_COMPRESSION=1 turns it off per process.
 , compression ? false
 # Upstream NVK zcull (Mesa 26.1) backported to 26.0.6; needs the kernel's
-# GET_ZCULL_INFO. NVK_BROOK_ZCULL=0 or /tmp/brook-zcull-off turns it off.
+# GET_ZCULL_INFO. NVK_BROOK_ZCULL=off|less|auto or /tmp/brook-zcull-mode selects it.
 , zcull ? false
 }:
 

@@ -1,13 +1,57 @@
 Brook additions on top of zcull-backport.patch:
-- NVK_BROOK_ZCULL=0 or /tmp/brook-zcull-off: no GET_ZCULL_INFO query, so zcull stays off (A/B switch).
+- NVK_BROOK_ZCULL=off|less|auto, else the first word of /tmp/brook-zcull-mode, else less.
+  off: no GET_ZCULL_INFO query, so zcull stays off (A/B switch). less: upstream (ZDIR_LESS always).
+  auto: a cleared pass without a save region and a clear depth below 0.5 uses ZDIR_GREATER (reversed Z).
 - Save/restore regions only for single-layer, single-level images (one region per image).
 - No zcull for layered or multiview passes (the region is one 2D area).
 
+diff --git a/src/nouveau/headers/nv_device_info.h b/src/nouveau/headers/nv_device_info.h
+index 1532983..7184781 100644
+--- a/src/nouveau/headers/nv_device_info.h
++++ b/src/nouveau/headers/nv_device_info.h
+@@ -83,6 +83,10 @@ struct nv_device_info {
+ 
+    struct nv_zcull_device_info zcull_info;
+    bool has_zcull_info;
++   /* Brook: ZDIR_GREATER for cleared, unsaved zcull regions with a clear
++    * depth below 0.5 (reversed Z), as the NVIDIA driver chooses it.
++    */
++   bool brook_zcull_auto_zdir;
+ };
+ 
+ static inline void
 diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
-index 59bdb11..0845912 100644
+index 59bdb11..405d9e4 100644
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -1367,7 +1367,11 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -1047,6 +1047,26 @@ nvk_vk_format_to_zcull_format(VkFormat format) {
+    }
+ }
+ 
++/* Brook: zcull culls in one direction only. Upstream (26.1) always uses
++ * ZDIR_LESS, which never culls reversed-Z (GREATER/GEQUAL) passes. With
++ * NVK_BROOK_ZCULL=auto, a pass that clears a region with no save area (so its
++ * zcull data is never loaded under another direction) uses ZDIR_GREATER when
++ * the clear depth is below 0.5, as the NVIDIA driver does. A direction that
++ * does not match the depth test only loses culling; it stays conservative.
++ */
++static uint32_t
++nvk_brook_zcull_dir(const struct nvk_physical_device *pdev,
++                    const struct nvk_zcull_plane *zcull_plane,
++                    const VkRenderingInfo *pRenderingInfo)
++{
++   const VkRenderingAttachmentInfo *att = pRenderingInfo->pDepthAttachment;
++   if (pdev->info.brook_zcull_auto_zdir && zcull_plane == NULL &&
++       att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
++       att->clearValue.depthStencil.depth < 0.5f)
++      return NV9097_SET_ZCULL_DIR_FORMAT_ZDIR_GREATER;
++   return NV9097_SET_ZCULL_DIR_FORMAT_ZDIR_LESS;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                       const VkRenderingInfo *pRenderingInfo)
+@@ -1367,7 +1387,11 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
  
     /* TODO: zcull for depth-stencil */
     struct nvk_zcull_plane *zcull_plane = nvk_get_zcull_plane(render);
@@ -19,6 +63,15 @@ index 59bdb11..0845912 100644
        pRenderingInfo->pDepthAttachment != NULL &&
        pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
        pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE &&
+@@ -1440,7 +1464,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+          /* I've tried a variety of depthCompareOp values and depth clear
+           * values, but the blob seems to always use ZDIR_LESS
+           */
+-         .zdir = ZDIR_LESS,
++         .zdir = nvk_brook_zcull_dir(pdev, zcull_plane, pRenderingInfo),
+          .zformat = nvk_vk_format_to_zcull_format(fmt),
+       });
+ 
 diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
 index 0f0acf8..ef03d28 100644
 --- a/src/nouveau/vulkan/nvk_image.c
@@ -37,7 +90,7 @@ index 0f0acf8..ef03d28 100644
        image->zcull.nil = nil_zcull_new(&pdev->info.zcull_info, 0, 0,
                                         image->vk.extent.width,
 diff --git a/src/nouveau/winsys/nouveau_device.c b/src/nouveau/winsys/nouveau_device.c
-index f5ad9d5..7fb0da1 100644
+index f5ad9d5..2ff4e29 100644
 --- a/src/nouveau/winsys/nouveau_device.c
 +++ b/src/nouveau/winsys/nouveau_device.c
 @@ -10,6 +10,10 @@
@@ -51,40 +104,56 @@ index f5ad9d5..7fb0da1 100644
  #include <fcntl.h>
  #include "nvif/cl0080.h"
  #include "nvif/class.h"
-@@ -410,10 +414,39 @@ nouveau_ws_device_info(int fd, struct nouveau_ws_device *dev)
+@@ -410,10 +414,55 @@ nouveau_ws_device_info(int fd, struct nouveau_ws_device *dev)
     return 0;
  }
  
-+/* Brook A/B switch: NVK_BROOK_ZCULL=0 (or the file /tmp/brook-zcull-off,
-+ * which pressure-vessel containers share) turns zcull off for the process by
-+ * not asking the kernel for zcull info. Read once per device; logged once.
++/* Brook A/B switch: NVK_BROOK_ZCULL=off|0, less (upstream: ZDIR_LESS
++ * always) or auto (see nvk_brook_zcull_dir); else the first word of
++ * /tmp/brook-zcull-mode (shared into pressure-vessel containers); else less.
++ * "off" skips the GET_ZCULL_INFO query, so zcull stays off. Logged once.
 + */
-+static bool
-+nouveau_ws_brook_zcull_disabled(void)
++enum nouveau_ws_brook_zcull { BROOK_ZCULL_OFF, BROOK_ZCULL_LESS, BROOK_ZCULL_AUTO };
++
++static enum nouveau_ws_brook_zcull
++nouveau_ws_brook_zcull_mode(void)
 +{
-+   const char *env = getenv("NVK_BROOK_ZCULL");
++   char word[16] = "less";
 +   const char *source = "default";
-+   bool off = false;
++   const char *env = getenv("NVK_BROOK_ZCULL");
 +   if (env != NULL) {
-+      off = strcmp(env, "0") == 0;
++      snprintf(word, sizeof(word), "%s", env);
 +      source = "env";
-+   } else if (access("/tmp/brook-zcull-off", F_OK) == 0) {
-+      off = true;
-+      source = "file";
++   } else {
++      FILE *f = fopen("/tmp/brook-zcull-mode", "r");
++      if (f != NULL) {
++         if (fscanf(f, "%15s", word) == 1)
++            source = "file";
++         fclose(f);
++      }
 +   }
++   enum nouveau_ws_brook_zcull mode = BROOK_ZCULL_LESS;
++   if (strcmp(word, "off") == 0 || strcmp(word, "0") == 0)
++      mode = BROOK_ZCULL_OFF;
++   else if (strcmp(word, "auto") == 0)
++      mode = BROOK_ZCULL_AUTO;
 +   static bool logged = false;
 +   if (!logged) {
 +      logged = true;
-+      fprintf(stderr, "NVK brook zcull=%s (%s)\n", off ? "off" : "on", source);
++      fprintf(stderr, "NVK brook zcull=%s (%s)\n",
++              mode == BROOK_ZCULL_OFF ? "off" :
++              mode == BROOK_ZCULL_AUTO ? "auto" : "less", source);
 +   }
-+   return off;
++   return mode;
 +}
 +
  static int
  nouveau_ws_device_zcull_info(int fd, struct nouveau_ws_device *dev)
  {
     struct drm_nouveau_get_zcull_info info;
-+   if (nouveau_ws_brook_zcull_disabled()) {
++   const enum nouveau_ws_brook_zcull mode = nouveau_ws_brook_zcull_mode();
++   dev->info.brook_zcull_auto_zdir = mode == BROOK_ZCULL_AUTO;
++   if (mode == BROOK_ZCULL_OFF) {
 +      dev->info.has_zcull_info = false;
 +      return -ENOTTY;
 +   }
