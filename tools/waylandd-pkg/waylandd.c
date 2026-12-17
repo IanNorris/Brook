@@ -409,7 +409,33 @@ struct brook_buffer {
     int uncertain;
     uint64_t trace_epoch, trace_cycle;
     unsigned trace_serial;
+    struct wl_list release_callbacks;   /* wl_surface.get_release (v7) callbacks riding on this buffer */
 };
+/* wl_surface.get_release: a per-commit "storage is free again" notification, for clients that
+ * commit one wl_buffer to several surfaces (where wl_buffer.release is undefined) or use a
+ * buffer factory with no release event of its own. The callback is double-buffered state: it
+ * waits on its surface until commit, then rides on the committed buffer and fires at the same
+ * moment wl_buffer.release would. A buffer committed twice before it is released fires all of
+ * its callbacks together, which only ever errs towards "later", never towards reuse too early. */
+struct brook_release_callback {
+    struct wl_resource *resource;
+    struct wl_list link;   /* pending_release on the surface, then release_callbacks on the buffer */
+};
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+static void release_callback_destroyed(struct wl_resource *r) {
+    struct brook_release_callback *callback=wl_resource_get_user_data(r);
+    wl_list_remove(&callback->link);free(callback);
+}
+#endif
+static void release_callbacks_fire(struct wl_list *list) {
+    if (!list->next) return;   /* a bare struct from a unit test, never initialised */
+    struct brook_release_callback *callback,*next;
+    wl_list_for_each_safe(callback,next,list,link) {
+        struct wl_resource *resource=callback->resource;
+        wl_callback_send_done(resource,0);   /* callback_data is unused and always zero */
+        wl_resource_destroy(resource);       /* the destructor unlinks and frees */
+    }
+}
 /* Frame stamps (int30o, notes/m5/hw/int30o): BROOK_WAYLAND_STAMPS=1 or the marker
  * /tmp/brook-wayland-stamps; JSON lines to $BROOK_WAYLAND_STAMPS_OUT or
  * /tmp/brook-stamps-waylandd-<pid>.jsonl (CLOCK_MONOTONIC ns). Off: one flag test per site. */
@@ -429,7 +455,10 @@ static void buffer_resource_destroyed(struct wl_listener *listener,void *data) {
     struct brook_buffer *buffer=wl_container_of(listener,buffer,destroy);
     wl_list_remove(&buffer->destroy.link);wl_list_init(&buffer->destroy.link);
     buffer->resource=NULL;
+    /* Destroying a wl_buffer before its release is allowed; the client has taken the storage back. */
+    release_callbacks_fire(&buffer->release_callbacks);
 }
+static int single_pixel_buffer_colour(struct wl_resource *buffer, uint32_t *argb);   /* single-pixel-buffer.h */
 static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
     struct wl_listener *existing=wl_resource_get_destroy_listener(resource,buffer_resource_destroyed);
     if (existing) {
@@ -441,6 +470,7 @@ static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
     struct brook_buffer *buffer=calloc(1,sizeof(*buffer));
     if (!buffer) { errno=ENOMEM;return NULL; }
     buffer->refs=1;buffer->resource=resource;buffer->shm=shm;buffer->dmabuf=db;
+    wl_list_init(&buffer->release_callbacks);
     if (db) buffer->uncertain=db->completion_uncertain;
     if (shm) wl_shm_buffer_ref(shm);
     if (db) ++db->refs;
@@ -450,6 +480,7 @@ static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
 }
 static void buffer_drop(struct brook_buffer *buffer) {
     if (!buffer || --buffer->refs) return;
+    release_callbacks_fire(&buffer->release_callbacks);   /* none may outlive the struct they are linked into */
     if (buffer->resource) wl_list_remove(&buffer->destroy.link);
     if (buffer->shm) wl_shm_buffer_unref(buffer->shm);
     if (buffer->dmabuf) dmabuf_buffer_unref(buffer->dmabuf);
@@ -477,6 +508,7 @@ static void buffer_release(struct brook_buffer *buffer) {
     if (!buffer || !buffer->uses) return;
     if (!--buffer->uses && !buffer_quarantined(buffer) && buffer->resource) {
         wl_buffer_send_release(buffer->resource);
+        release_callbacks_fire(&buffer->release_callbacks);
         stamp_buffer_release(buffer);
         client_count(wl_resource_get_client(buffer->resource), CLIENT_SENT_RELEASE);
         if (g_buffer_trace.pid && buffer->trace_epoch == g_buffer_trace.epoch && buffer->trace_cycle)
@@ -553,6 +585,7 @@ struct brook_surface {
     int pointer_lock_inhibited;
     uint64_t pointer_lock_rearm_serial;
     struct brook_buffer *pending_buffer;
+    struct wl_list pending_release;   /* wl_surface.get_release callbacks awaiting commit */
     uint64_t trace_pending_attachment, trace_pending_epoch;
     int pending_attach;
     struct brook_damage pending_damage, pending_buffer_damage;
@@ -1062,6 +1095,7 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
             fprintf(stderr,"[waylandd] attach of a failed dmabuf ignored (%llu so far)\n",
                     (unsigned long long)g_dmabuf_inert_attached);
         wl_buffer_send_release(buffer);
+        release_callbacks_fire(&s->pending_release);
         return;
     }
     struct brook_buffer *next=buffer?buffer_hold(buffer):NULL;
@@ -1109,6 +1143,17 @@ static void frame_callback_destroy(struct wl_resource *resource) {
     wl_list_remove(&callback->link);
     free(callback);
 }
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+static void surface_get_release(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct brook_surface *s=wl_resource_get_user_data(r);
+    struct brook_release_callback *callback=calloc(1,sizeof(*callback));
+    if (!callback) { wl_client_post_no_memory(c); return; }
+    callback->resource=wl_resource_create(c,&wl_callback_interface,1,id);
+    if (!callback->resource) { free(callback); wl_client_post_no_memory(c); return; }
+    wl_list_insert(s->pending_release.prev,&callback->link);
+    wl_resource_set_implementation(callback->resource,NULL,callback,release_callback_destroyed);
+}
+#endif
 static void surface_frame(struct wl_client *c, struct wl_resource *r, uint32_t id) {
     struct brook_surface *surface = wl_resource_get_user_data(r);
     struct brook_frame_callback *callback = calloc(1, sizeof(*callback));
@@ -1795,6 +1840,19 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     }
 
 
+    /* get_release is only meaningful with a non-null buffer in the same content update. */
+    /* (.next: unit tests build bare brook_surface structs that never ran create_surface.) */
+    if (s->pending_release.next && !wl_list_empty(&s->pending_release)) {
+        if (!(s->pending_attach && s->pending_buffer)) {
+            /* wl_surface.error.no_buffer (5), absent from 1.24's generated enum. */
+            wl_resource_post_error(r,5,"get_release without an attached buffer");return;
+        }
+        struct brook_release_callback *callback,*next;
+        wl_list_for_each_safe(callback,next,&s->pending_release,link) {
+            wl_list_remove(&callback->link);
+            wl_list_insert(s->pending_buffer->release_callbacks.prev,&callback->link);
+        }
+    }
     struct brook_view *previous=s->tree.latest?s->tree.latest->value:NULL;
     struct brook_image *image=previous?previous->image:NULL;
     struct brook_image *strip_older=image;image_ref(strip_older);
@@ -1999,6 +2057,9 @@ static const struct wl_surface_interface surface_impl = {
     .set_buffer_scale     = surface_set_buffer_scale,
     .damage_buffer        = surface_damage_buffer,
     .offset               = surface_offset,
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+    .get_release          = surface_get_release,
+#endif
 };
 
 static void surface_destroy_userdata(struct wl_resource *r) {
@@ -2008,6 +2069,9 @@ static void surface_destroy_userdata(struct wl_resource *r) {
         wl_resource_set_user_data(s->glass_body_resource, NULL);
         s->glass_body_resource = NULL;
     }
+    /* Never committed, so never fires; just detach them from the dying list head. */
+    if (s->pending_release.next) { struct brook_release_callback *callback,*next;
+      wl_list_for_each_safe(callback,next,&s->pending_release,link) { wl_list_remove(&callback->link);wl_list_init(&callback->link); } }
     idle_inhibit_surface_destroyed(s);
     pointer_constraints_unmap(s,1);
     pointer_region_clear(&s->input_region);pointer_region_clear(&s->pending_input_region);
@@ -2158,6 +2222,7 @@ static void compositor_create_surface(struct wl_client *client,
     struct brook_surface *s = calloc(1, sizeof(*s));
     if (!s) { wl_client_post_no_memory(client); return; }
     s->deco_sent_mode = -1;
+    wl_list_init(&s->pending_release);
     if (g_trace_frames) s->trace_id = ++g_trace_surface_id;
     struct wl_resource *sr = wl_resource_create(client, &wl_surface_interface,
                                                 wl_resource_get_version(res), id);
@@ -2203,9 +2268,25 @@ static void compositor_create_region(struct wl_client *client,
     wl_resource_set_implementation(rr, &region_impl, region, region_resource_destroy);
 }
 
+/* wl_compositor v7 (wl_surface.get_release, wl_compositor.release) needs libwayland 1.25; the pinned
+ * nixpkgs ships 1.24, whose wl_compositor_interface stops at v6 and would abort on a v7 global.
+ * Everything below is therefore keyed on the generated header, and switches on by itself when the
+ * pin moves. */
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+#define BROOK_WL_COMPOSITOR_VERSION 7
+/* wl_compositor v7 release: destroys only the compositor object, no other object is affected. */
+static void compositor_release(struct wl_client *client, struct wl_resource *res) {
+    (void)client; wl_resource_destroy(res);
+}
+#else
+#define BROOK_WL_COMPOSITOR_VERSION 6
+#endif
 static const struct wl_compositor_interface compositor_impl = {
     .create_surface = compositor_create_surface,
     .create_region  = compositor_create_region,
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+    .release        = compositor_release,
+#endif
 };
 
 /* This small extension has no events or generated server marshallers.
@@ -6498,7 +6579,7 @@ static void dmabuf_bind(struct wl_client *client, void *data, uint32_t version,
  * can bind the exact production list and check each version against what its handlers implement. */
 static int create_globals(void)
 {
-    if (!wl_global_create(g_display, &wl_compositor_interface, 6, NULL, compositor_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_compositor_interface, BROOK_WL_COMPOSITOR_VERSION, NULL, compositor_bind)) return 0;
     if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 0;
     if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
                           NULL, seat_bind)) return 0;
