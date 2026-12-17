@@ -6494,6 +6494,32 @@ static void dmabuf_bind(struct wl_client *client, void *data, uint32_t version,
     }
 }
 
+/* Every global waylandd advertises, with the version it promises. Kept in one function so a test
+ * can bind the exact production list and check each version against what its handlers implement. */
+static int create_globals(void)
+{
+    if (!wl_global_create(g_display, &wl_compositor_interface, 6, NULL, compositor_bind)) return 0;
+    if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
+                          NULL, seat_bind)) return 0;
+    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,1,NULL,cursor_shape_bind)) return 0;
+    if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 0;
+    if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 0;
+    if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &brook_glass_material_v1_interface, 1, NULL, glass_manager_bind)) return 0;
+    if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 0;
+    if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 1, NULL, deco_mgr_bind)) return 0;
+    if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 0;
+    if (!wl_global_create(g_display, &wp_fractional_scale_manager_v1_interface, 1, NULL, fractional_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_subcompositor_interface, 1, NULL, subcomp_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_data_device_manager_interface, 3, NULL, ddm_bind)) return 0;
+    if (!wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, 4, NULL, dmabuf_bind)) return 0;
+    return 1;
+}
+
 /* ---------------- main ---------------- */
 
 static void latency_stats_reset(void) {
@@ -6894,25 +6920,7 @@ int main(int argc, char **argv)
     if (wl_display_init_shm(g_display) < 0)
         fprintf(stderr, "[waylandd] WARN: wl_display_init_shm failed\n");
 
-    if (!wl_global_create(g_display, &wl_compositor_interface, 6, NULL, compositor_bind)) return 1;
-    if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
-                          NULL, seat_bind)) return 1;
-    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,1,NULL,cursor_shape_bind)) return 1;
-    if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 1;
-    if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 1;
-    if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &brook_glass_material_v1_interface, 1, NULL, glass_manager_bind)) return 1;
-    if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 1;
-    if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 1, NULL, deco_mgr_bind)) return 1;
-    if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 1;
-    if (!wl_global_create(g_display, &wp_fractional_scale_manager_v1_interface, 1, NULL, fractional_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_subcompositor_interface, 1, NULL, subcomp_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_data_device_manager_interface, 3, NULL, ddm_bind)) return 1;
-    if (!wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, 4, NULL, dmabuf_bind)) return 1;
+    if (!create_globals()) return 1;
     /* Open the DRM render node once for PRIME dmabuf import (hardware GL windows).
      * Absence is non-fatal: we simply won't advertise working dmabuf import. */
     g_drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
