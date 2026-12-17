@@ -33,6 +33,10 @@ constexpr bool GdtIsCompatCode(uint64_t selector)
 // IST slots in the TSS (1-indexed; 0 = no IST).
 static constexpr uint8_t IST_DOUBLE_FAULT = 1;  // IST1 → dedicated double-fault stack
 static constexpr uint8_t IST_NMI         = 2;  // IST2 → dedicated NMI stack
+// IST3 → dedicated machine-check stack. #MC ignores IF and can land in the
+// SYSCALL entry window while RSP still holds the user stack, or on a
+// corrupt kernel stack; without its own stack that is a #DF at best.
+static constexpr uint8_t IST_MACHINE_CHECK = 3;
 
 struct GdtEntry {
     uint16_t limitLow;
@@ -138,3 +142,29 @@ static constexpr uint64_t GDT_NMI_STACK_STRIDE = 4096;
 
 // Immutable bootstrap/IST storage bounds; no locks or allocation.
 bool GdtProfilerStackBounds(uint32_t cpu, uint64_t frame, uint64_t& base, uint64_t& end);
+
+// Fault guard (fault_guard.cpp): integrity of the per-CPU descriptor state the
+// CPU needs to deliver #DF. Bits of the returned mask; 0 = intact. Lock-free,
+// interrupt safe. `onThisCpu` also compares GDTR and TR with the live values.
+enum GdtIntegrityBit : uint32_t {
+    GdtBadIstDoubleFault = 1u << 0,
+    GdtBadIstNmi = 1u << 1,
+    GdtBadIstMachineCheck = 1u << 2,
+    GdtCanaryDoubleFault = 1u << 3,
+    GdtCanaryNmi = 1u << 4,
+    GdtCanaryMachineCheck = 1u << 5,
+    GdtCanaryBootStack = 1u << 6,
+    GdtBadKernelSegments = 1u << 7,
+    GdtBadTssDescriptor = 1u << 8,
+    GdtBadGdtr = 1u << 9,
+    GdtBadTr = 1u << 10,
+};
+uint32_t GdtIntegrityCheck(uint32_t cpuIndex, bool onThisCpu);
+// Rewrite the TSS IST pointers and descriptor of `cpuIndex` from their known
+// values (the stacks themselves are not touched).
+void GdtIntegrityRepair(uint32_t cpuIndex);
+// CPU index owning the #DF or #MC IST stack that contains `address` (~0u if
+// neither). Lets those handlers find their CPU without GS.
+uint32_t GdtIstCpuFromAddress(uint64_t address);
+// Machine-check IST stack bounds for `cpuIndex` (diagnostics).
+bool GdtMachineCheckStackBounds(uint32_t cpuIndex, uint64_t& base, uint64_t& end);

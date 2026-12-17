@@ -134,6 +134,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "frame_timing_reply.h"
 #include "compat_census_runtime.h"
 #include "lastlog.h"
+#include "fault_guard.h"
 #include "intel_bdw_hang_diag.h"
 
 // External C functions used by debug channel
@@ -8443,6 +8444,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.text(",\"scope\":\"on (default) = one MTRR/PAT/CR0 observation window per critical-section audit; off = the previous per-page observation; results are identical by construction\"}\n");r.send();
     }
     else if(LastLogHandleCommand(cmd)) {}
+    else if(FaultGuardHandleCommand(cmd)) {}
     else if(BdwHangHandleCommand(cmd)) {}
     else if(NetStrEq(cmd,"compat census reset")) {
         CompatCensusReset();

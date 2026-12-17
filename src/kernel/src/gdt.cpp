@@ -3,6 +3,7 @@
 #include "ia32_tls.h"
 #endif
 #include "serial.h"
+#include "fault_guard_model.h"
 #include "memory/virtual_memory.h"
 
 using brook::VmmGetPte;
@@ -77,6 +78,27 @@ static uint8_t g_nmiStacks[GDT_MAX_CPUS][4096] __attribute__((aligned(16)));
 
 // Expose the NMI stacks base so the panic NMI handler can derive its CPU index
 // from RSP (each CPU's NMI runs on g_nmiStacks[cpuIndex] via IST2).
+// Machine-check IST stacks (IST3). The #MC handler is a short register and
+// bank dump, so 8 KiB is ample.
+static uint8_t g_mcStacks[GDT_MAX_CPUS][8192] __attribute__((aligned(16)));
+
+// Set once a CPU's TSS and IST stacks are prepared; the integrity check only
+// looks at those.
+static volatile uint8_t g_istReady[GDT_MAX_CPUS];
+
+static uint64_t IstTop(uint8_t* stack, uint64_t size) { return reinterpret_cast<uint64_t>(stack + size - 16); }
+
+// IST pointers and bottom-of-stack canaries for one CPU.
+static void PrepareIst(uint32_t cpu, Tss64* tss)
+{
+    tss->ist[IST_DOUBLE_FAULT - 1] = IstTop(g_dfStacks[cpu], sizeof(g_dfStacks[cpu]));
+    tss->ist[IST_NMI - 1] = IstTop(g_nmiStacks[cpu], sizeof(g_nmiStacks[cpu]));
+    tss->ist[IST_MACHINE_CHECK - 1] = IstTop(g_mcStacks[cpu], sizeof(g_mcStacks[cpu]));
+    brook::faultguard::IstCanaryWrite(reinterpret_cast<uint64_t*>(g_dfStacks[cpu]));
+    brook::faultguard::IstCanaryWrite(reinterpret_cast<uint64_t*>(g_nmiStacks[cpu]));
+    brook::faultguard::IstCanaryWrite(reinterpret_cast<uint64_t*>(g_mcStacks[cpu]));
+}
+
 extern "C" uint64_t GdtNmiStacksBase()
 {
     return reinterpret_cast<uint64_t>(&g_nmiStacks[0][0]);
@@ -94,7 +116,8 @@ bool GdtProfilerStackBounds(uint32_t cpu, uint64_t frame, uint64_t& base, uint64
     if (cpu == 0 && contains(g_kernelStack, sizeof(g_kernelStack))) return true;
     if (cpu >= GDT_MAX_CPUS) return false;
     return contains(g_dfStacks[cpu], sizeof(g_dfStacks[cpu])) ||
-           contains(g_nmiStacks[cpu], sizeof(g_nmiStacks[cpu]));
+           contains(g_nmiStacks[cpu], sizeof(g_nmiStacks[cpu])) ||
+           contains(g_mcStacks[cpu], sizeof(g_mcStacks[cpu]));
 }
 
 static void SetTssDescriptor(uint32_t cpu, const Tss64* tss)
@@ -128,11 +151,10 @@ void GdtInit()
     entries[GDT_USER_CODE >> 3] = GdtUser64Segment;
 
     // Populate BSP TSS (CPU 0): IST1 = double-fault stack, IST2 = NMI stack.
-    void* dfTop = static_cast<void*>(g_dfStacks[0] + sizeof(g_dfStacks[0]) - 16);
-    g_tssArray[0].ist[0]         = reinterpret_cast<uint64_t>(dfTop);
-    void* nmiTop = static_cast<void*>(g_nmiStacks[0] + sizeof(g_nmiStacks[0]) - 16);
-    g_tssArray[0].ist[1]         = reinterpret_cast<uint64_t>(nmiTop);
+    PrepareIst(0, &g_tssArray[0]);
     g_tssArray[0].ioBitmapOffset = static_cast<uint16_t>(sizeof(Tss64));
+    // The boot stack's lowest words: CPU 0's idle loop keeps running on it.
+    brook::faultguard::IstCanaryWrite(reinterpret_cast<uint64_t*>(g_kernelStack));
 
     SetTssDescriptor(0, &g_tssArray[0]);
     LoadGdt(0);
@@ -160,6 +182,7 @@ void GdtInit()
 
     // Load the BSP TSS.
     __asm__ volatile("ltr %0" : : "r"(static_cast<uint16_t>(GDT_TSS)));
+    __atomic_store_n(&g_istReady[0], uint8_t(1), __ATOMIC_RELEASE);
 }
 
 uint16_t GdtInitAp(uint32_t cpuIndex)
@@ -170,10 +193,7 @@ uint16_t GdtInitAp(uint32_t cpuIndex)
     Tss64* tss = &g_tssArray[cpuIndex];
     __builtin_memset(tss, 0, sizeof(Tss64));
 
-    void* dfTop = static_cast<void*>(g_dfStacks[cpuIndex] + sizeof(g_dfStacks[cpuIndex]) - 16);
-    tss->ist[0]         = reinterpret_cast<uint64_t>(dfTop);
-    void* nmiTop = static_cast<void*>(g_nmiStacks[cpuIndex] + sizeof(g_nmiStacks[cpuIndex]) - 16);
-    tss->ist[1]         = reinterpret_cast<uint64_t>(nmiTop);
+    PrepareIst(cpuIndex, tss);
     tss->ioBitmapOffset = static_cast<uint16_t>(sizeof(Tss64));
 
 #ifdef BROOK_IA32_ENTRY
@@ -208,6 +228,7 @@ void GdtLoadOnAp(uint32_t cpuIndex, uint16_t tssSelector)
 
     // Load this CPU's TSS.
     __asm__ volatile("ltr %0" : : "r"(tssSelector));
+    if (cpuIndex < GDT_MAX_CPUS) __atomic_store_n(&g_istReady[cpuIndex], uint8_t(1), __ATOMIC_RELEASE);
 }
 
 void GdtSetTssRsp0(uint64_t stackTop)
@@ -276,4 +297,85 @@ void GdtWriteProtect()
     SerialPrintf("GDT: write-protected %lu bytes at 0x%lx\n",
                  sizeof(g_gdtRaw), gdtAddr);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Fault guard integrity check (see gdt.h). Everything compared here is what
+// the CPU reads while delivering #DF: a damaged TSS IST pointer, TSS
+// descriptor or kernel code segment turns the next double fault into a
+// triple fault (an immediate reset with nothing logged).
+// ---------------------------------------------------------------------------
+static bool SameSegment(const GdtEntry& a, const GdtEntry& b)
+{
+    // The CPU sets the accessed bit (access bit 0) when it loads a selector.
+    return a.limitLow == b.limitLow && a.baseLow == b.baseLow && a.baseMiddle == b.baseMiddle &&
+           (a.access | 1) == (b.access | 1) && a.granularity == b.granularity && a.baseHigh == b.baseHigh;
+}
+
+static bool TssDescriptorIntact(uint32_t cpu)
+{
+    const auto* d = reinterpret_cast<const volatile TssDescriptor*>(&GdtTable(cpu)[TssSlot(cpu)]);
+    const uint64_t base = reinterpret_cast<uint64_t>(&g_tssArray[cpu]);
+    const uint32_t limit = static_cast<uint32_t>(sizeof(Tss64) - 1);
+    // ltr marks the descriptor busy (type 0xB): accept 0x89 and 0x8B.
+    return d->limitLow == (limit & 0xFFFF) && d->baseLow == (base & 0xFFFF) &&
+           d->baseMid == ((base >> 16) & 0xFF) && (d->access & ~0x02u) == 0x89 &&
+           (d->limitHighFlags & 0x0F) == ((limit >> 16) & 0x0F) && d->baseHigh == ((base >> 24) & 0xFF) &&
+           d->baseUpper == static_cast<uint32_t>(base >> 32);
+}
+
+uint32_t GdtIntegrityCheck(uint32_t cpu, bool onThisCpu)
+{
+    using brook::faultguard::IstCanaryIntact;
+    if (cpu >= GDT_MAX_CPUS || !__atomic_load_n(&g_istReady[cpu], __ATOMIC_ACQUIRE)) return 0;
+    uint32_t bad = 0;
+    const volatile Tss64* tss = &g_tssArray[cpu];
+    if (tss->ist[IST_DOUBLE_FAULT - 1] != IstTop(g_dfStacks[cpu], sizeof(g_dfStacks[cpu]))) bad |= GdtBadIstDoubleFault;
+    if (tss->ist[IST_NMI - 1] != IstTop(g_nmiStacks[cpu], sizeof(g_nmiStacks[cpu]))) bad |= GdtBadIstNmi;
+    if (tss->ist[IST_MACHINE_CHECK - 1] != IstTop(g_mcStacks[cpu], sizeof(g_mcStacks[cpu]))) bad |= GdtBadIstMachineCheck;
+    if (!IstCanaryIntact(reinterpret_cast<const volatile uint64_t*>(g_dfStacks[cpu]))) bad |= GdtCanaryDoubleFault;
+    if (!IstCanaryIntact(reinterpret_cast<const volatile uint64_t*>(g_nmiStacks[cpu]))) bad |= GdtCanaryNmi;
+    if (!IstCanaryIntact(reinterpret_cast<const volatile uint64_t*>(g_mcStacks[cpu]))) bad |= GdtCanaryMachineCheck;
+    if (cpu == 0 && !IstCanaryIntact(reinterpret_cast<const volatile uint64_t*>(g_kernelStack))) bad |= GdtCanaryBootStack;
+    const GdtEntry* table = GdtTable(cpu);
+    if (!SameSegment(table[GDT_KERNEL_CODE >> 3], GdtSegment(0, 0xffff, 0x9a, 0x20)) ||
+        !SameSegment(table[GDT_KERNEL_DATA >> 3], GdtSegment(0, 0xffff, 0x92, 0x00))) bad |= GdtBadKernelSegments;
+    if (!TssDescriptorIntact(cpu)) bad |= GdtBadTssDescriptor;
+    if (onThisCpu) {
+        GdtDescriptor live{};
+        __asm__ volatile("sgdt %0" : "=m"(live) :: "memory");
+        if (live.base != reinterpret_cast<uint64_t>(table) ||
+            live.limit != GDT_TOTAL_SLOTS * sizeof(GdtEntry) - 1) bad |= GdtBadGdtr;
+        uint16_t tr = 0;
+        __asm__ volatile("str %0" : "=r"(tr));
+        if (tr != static_cast<uint16_t>(TssSlot(cpu) * sizeof(GdtEntry))) bad |= GdtBadTr;
+    }
+    return bad;
+}
+
+void GdtIntegrityRepair(uint32_t cpu)
+{
+    if (cpu >= GDT_MAX_CPUS || !__atomic_load_n(&g_istReady[cpu], __ATOMIC_ACQUIRE)) return;
+    Tss64* tss = &g_tssArray[cpu];
+    tss->ist[IST_DOUBLE_FAULT - 1] = IstTop(g_dfStacks[cpu], sizeof(g_dfStacks[cpu]));
+    tss->ist[IST_NMI - 1] = IstTop(g_nmiStacks[cpu], sizeof(g_nmiStacks[cpu]));
+    tss->ist[IST_MACHINE_CHECK - 1] = IstTop(g_mcStacks[cpu], sizeof(g_mcStacks[cpu]));
+    // A damaged TSS descriptor is reported, not rewritten: with the IA-32
+    // entry the default GDT is write-protected after boot.
+}
+
+bool GdtMachineCheckStackBounds(uint32_t cpu, uint64_t& base, uint64_t& end)
+{
+    if (cpu >= GDT_MAX_CPUS) return false;
+    base = reinterpret_cast<uint64_t>(g_mcStacks[cpu]);
+    end = base + sizeof(g_mcStacks[cpu]);
+    return true;
+}
+
+uint32_t GdtIstCpuFromAddress(uint64_t address)
+{
+    const uint64_t df = reinterpret_cast<uint64_t>(g_dfStacks), mc = reinterpret_cast<uint64_t>(g_mcStacks);
+    if (address >= df && address - df < sizeof(g_dfStacks)) return static_cast<uint32_t>((address - df) / sizeof(g_dfStacks[0]));
+    if (address >= mc && address - mc < sizeof(g_mcStacks)) return static_cast<uint32_t>((address - mc) / sizeof(g_mcStacks[0]));
+    return ~0u;
 }

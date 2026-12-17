@@ -14,6 +14,7 @@
 // begun, so it cannot race the final sync and clean-marker transaction.
 
 #include "lastlog.h"
+#include "fault_guard.h"
 #include "sched_watchdog.h"
 #include "lastlog_format.h"
 #include "compat_census.h"
@@ -321,6 +322,12 @@ int WriteRecord()
         else t.used = mark;
         g_text[t.used] = 0;
     }
+    // Fault guard counters and the newest breadcrumbs of every CPU.
+    if (t.used + 8192 < sizeof(g_text)) {
+        t.str("== fault guard ==\n");
+        t.used += FaultGuardFormat(g_text + t.used, 8192);
+        g_text[t.used] = 0;
+    }
     // The serial tail is a superset of the kernel log ring (KPrintf and
     // KLog also print to serial) and includes SerialPrintf diagnostics.
     t.str("== serial tail (newest bytes that fit) ==\n");
@@ -339,7 +346,7 @@ int WriteRecord()
     ++g_writes;
     g_lastBytes = bytes;
     g_lastWriteMs = ApicTickCount();
-    g_lastSerial = serial;
+    __atomic_store_n(&g_lastSerial, serial, __ATOMIC_RELEASE);
     if (g_sequence != ~uint64_t(0)) ++g_sequence;
     return 0;
 }
@@ -439,6 +446,9 @@ void LastLogStart()
     if (!thread) { SerialPuts("lastlog: thread creation failed\n"); return; }
     SchedulerAddProcess(thread);
 }
+
+bool LastLogReady() { return LoadState() == State::Ready && __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE); }
+uint64_t LastLogPersistedSerial() { return __atomic_load_n(&g_lastSerial, __ATOMIC_ACQUIRE); }
 
 void LastLogRequestFlush()
 {

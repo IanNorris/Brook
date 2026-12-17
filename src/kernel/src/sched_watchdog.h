@@ -77,6 +77,8 @@ void SchedWatchdogTestStall(uint32_t ms);
 bool SchedWatchdogRecordNow();
 // Text summary of the previous boot's record for lastlog; returns bytes written.
 uint32_t SchedWatchdogFormatPrevious(char* out, uint32_t capacity);
+// The serial tail carried by the previous boot's RAM record (not NUL-terminated).
+bool SchedWatchdogPreviousSerial(const char*& text, uint32_t& bytes);
 // Copy the event with this 1-based sequence if it is still in the ring.
 bool SchedWatchdogRead(uint64_t sequence, SchedWatchdogEvent& out);
 

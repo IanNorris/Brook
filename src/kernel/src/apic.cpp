@@ -5,6 +5,7 @@
 #include "apic.h"
 #include "stall_watch.h"
 #include "sched_watchdog.h"
+#include "fault_guard.h"
 #include "hard_lockup.h"
 extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "boot_timing.h"
@@ -677,6 +678,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_RELAXED)) HardLockupTick();
     brook::StallWatchTick(interruptedRip);
     brook::SchedWatchdogTick(interruptedRip, interruptedCs);
+    brook::FaultGuardTick(SmpCurrentCpuIndex());
     if (SmpCurrentCpuIndex() == 0) SerialDeferredDrain();
 
     // BRO-179: passive TLB-epoch flush. If the quarantine drainer has bumped the

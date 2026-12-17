@@ -144,6 +144,13 @@ AddressSpaceState* AddressSpaceNextReference(uint64_t after,uint64_t ceiling) {
         after=best->identity;
     }
 }
+bool AddressSpaceVisitPublished(void (*visit)(AddressSpaceState*, void*), void* context) {
+    uint64_t flags=0;
+    if(!IrqSpinLockTryAcquire(&g_registryLock,&flags))return false;
+    for(auto* space=g_publishedSpaces;space;space=space->registryNext)visit(space,context);
+    IrqSpinLockRelease(&g_registryLock,flags);
+    return true;
+}
 void AddressSpaceUnref(AddressSpaceState* space) {
     if (!space || space->kernel) return;
     uint32_t before = __atomic_fetch_sub(&space->references, 1, __ATOMIC_ACQ_REL);

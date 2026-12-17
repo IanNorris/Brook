@@ -43,6 +43,8 @@
 #include "seccomp.h"
 #endif
 #include "ia32_policy.h"
+#include "fault_guard.h"
+#include "lastlog.h"
 
 using brook::SerialPrintf;
 using brook::IoApicUnmaskIrq;
@@ -55,6 +57,10 @@ namespace brook { volatile uint64_t g_profFaultCount = 0; }
 // ---- IDT storage ----
 static IdtEntry      g_idt[256];
 static IdtDescriptor g_idtDesc;
+// Fault guard: every legitimate IDT write also goes here; the periodic check
+// (IdtIntegrityCheck) compares the live table with it. A damaged #DF/#PF/#GP
+// gate turns the next fault into a triple fault.
+static IdtEntry      g_idtShadow[256];
 
 // ---- Full exception frame (matches exception_stubs.S push order) ----
 // Assembly stubs for vectors 13/14 push all GPRs before calling
@@ -74,6 +80,32 @@ static void SetIdtEntry(uint8_t vector, void* handler, uint8_t ist = 0,
     g_idt[vector].offsetMid  = static_cast<uint16_t>((addr >> 16) & 0xFFFF);
     g_idt[vector].offsetHigh = static_cast<uint32_t>((addr >> 32) & 0xFFFFFFFF);
     g_idt[vector]._reserved  = 0;
+    g_idtShadow[vector] = g_idt[vector];
+}
+
+uint32_t IdtIntegrityCheck(bool repair, uint32_t* firstVector)
+{
+    uint32_t bad = 0;
+    for (uint32_t v = 0; v < 256; ++v) {
+        if (__builtin_memcmp(&g_idt[v], &g_idtShadow[v], sizeof(IdtEntry)) == 0) continue;
+        if (!bad && firstVector) *firstVector = v;
+        ++bad;
+        if (repair) __builtin_memcpy(&g_idt[v], &g_idtShadow[v], sizeof(IdtEntry));
+    }
+    return bad;
+}
+
+bool IdtLiveDescriptorOk()
+{
+    IdtDescriptor live{};
+    __asm__ volatile("sidt %0" : "=m"(live) :: "memory");
+    return live.base == reinterpret_cast<uint64_t>(&g_idt) && live.limit == sizeof(g_idt) - 1;
+}
+
+void IdtFaultGuardTestCorrupt(uint8_t vector)
+{
+    // Self-test only: flip the high handler bits of an unused vector.
+    g_idt[vector].offsetHigh ^= 0x5a5a;
 }
 
 // ---- Exception name table ----
@@ -850,22 +882,29 @@ static bool DfProbePageMapped(uint64_t cr3val, uint64_t va)
 {
     static constexpr uint64_t HHDM = 0xFFFF800000000000ULL;
     static constexpr uint64_t PHYS = 0x000FFFFFFFFFF000ULL;
-    uint64_t ptBase = cr3val & ~0xFFFULL;
+    uint64_t ptBase = cr3val & PHYS;
     if (!ptBase) return false;
+    // A bad root (the case that brings us here) can hold any value: never
+    // follow a table address outside the direct map, which would fault here.
+    const uint64_t mapEnd = brook::VmmDirectMapEnd();
+    auto outside = [mapEnd](uint64_t phys) { return mapEnd && (phys & PHYS) >= mapEnd; };
+    if (outside(ptBase)) return false;
 
     auto* pml4 = reinterpret_cast<volatile uint64_t*>(ptBase + HHDM);
     uint64_t e4 = pml4[(va >> 39) & 0x1FF];
-    if (!(e4 & 1)) return false;
+    if (!(e4 & 1) || outside(e4)) return false;
 
     auto* pdpt = reinterpret_cast<volatile uint64_t*>((e4 & PHYS) + HHDM);
     uint64_t e3 = pdpt[(va >> 30) & 0x1FF];
     if (!(e3 & 1)) return false;
     if (e3 & (1ULL << 7)) return true; // 1GB page
+    if (outside(e3)) return false;
 
     auto* pd = reinterpret_cast<volatile uint64_t*>((e3 & PHYS) + HHDM);
     uint64_t e2 = pd[(va >> 21) & 0x1FF];
     if (!(e2 & 1)) return false;
     if (e2 & (1ULL << 7)) return true; // 2MB page
+    if (outside(e2)) return false;
 
     auto* pt = reinterpret_cast<volatile uint64_t*>((e2 & PHYS) + HHDM);
     uint64_t e1 = pt[(va >> 12) & 0x1FF];
@@ -892,12 +931,39 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
 
     __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
     __asm__ volatile("movq %%rbp, %0" : "=r"(rbp));
-    __asm__ volatile("movq %%gs:184, %0" : "=r"(currentProcRaw));
+    // The per-CPU environment (KernelCpuEnv, currentProcess at +184) without a
+    // GS access: #DF can arrive in a window where GS still holds the user base
+    // (or 0), and a #PF here would run on this IST stack. Take the kernel base
+    // from IA32_GS_BASE if it is a kernel address, else IA32_KERNEL_GS_BASE,
+    // and read it only through a mapped page.
+    {
+        auto rdmsr64 = [](uint32_t msr) {
+            uint32_t lo, hi;
+            __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+            return (static_cast<uint64_t>(hi) << 32) | lo;
+        };
+        uint64_t env = rdmsr64(0xC0000101u);
+        if (env < 0xFFFF800000000000ULL) env = rdmsr64(0xC0000102u);
+        if (env >= 0xFFFF800000000000ULL && (env & 7) == 0 && DfProbePageMapped(cr3, env + 184))
+            currentProcRaw = *reinterpret_cast<volatile uint64_t*>(env + 184);
+    }
+    const uint32_t dfCpu = brook::FaultGuardCpuFromIstAddress(reinterpret_cast<uint64_t>(&cr2));
+    if (dfCpu < 64) cpuTag[2] = static_cast<char>('0' + dfCpu % 10);
 
     // Keep #DF diagnostics independent of scheduler/process/compositor state.
     // A double fault can be caused by a bad kernel stack or wrong GS base, and
     // the generic handler's ProcessCurrent() path can fault before printing RIP.
-    ExcForceSerialLock();
+    // Only this CPU stops; the others keep running. Keep the dump (and their
+    // later output) in the serial tail so lastlog and the RAM stall record can
+    // carry it to the next boot: on the RTX there is no UART, and the stall
+    // watchdog resets the machine ~13 s later.
+    brook::SerialTailKeepAfterPanic();
+    // Silence normal serial output, but do not take over the serial ticket
+    // lock as ExcForceSerialLock does: the other CPUs are not halted here, and
+    // a lock left owned by nobody wedged every later KPrintf caller with
+    // interrupts off (QEMU fault-guard df test, 17 Dec). The polled panic
+    // path below needs no lock.
+    brook::SerialPanicBegin();
     ExcPutsRaw("\n"); ExcPutsRaw(cpuTag); ExcPutsRaw("=== EXCEPTION ===\n");
     ExcPutsRaw(cpuTag); ExcPutsRaw("Vector: 008 (#DF Double Fault)\n");
     ExcPutsRaw(cpuTag); ExcPutsRaw("  RIP   "); ExcPutHex(frame->ip);    ExcPutsRaw("\n");
@@ -975,6 +1041,14 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
         ExcPutsRaw("  HINT  CR2 is just below RSP; likely stack overflow/guard-page push fault.\n");
     }
 
+    // Breadcrumbs: the last address-space switches, exits and root frees on
+    // every CPU (fault_guard.h), then ask lastlog for a record. The flag is a
+    // plain store; the lastlog thread on another CPU does the write.
+    if (dfCpu < 64)
+        brook::FaultGuardCrumb(dfCpu, brook::faultguard::Crumb::DoubleFault,
+                               0, 0, frame->ip, cr2, false);
+    brook::FaultGuardDumpCrumbs(ExcPutsRaw, 8);
+    brook::LastLogRequestFlush();
     ExcPutsRaw(cpuTag); ExcPutsRaw("=== HALTED ===\n");
 #if defined(BROOK_SSD_AUTO_RECOVERY)
     if (brook::PanicRecoveryResetArmed()) {
@@ -1018,6 +1092,7 @@ bool brook::Ia32EntryArm()
 {
     GdtEnableCompatCode();
     __atomic_store_n(&g_idt[0x80].typeAttr, uint8_t(0x8E | (3u << 5)), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_idtShadow[0x80].typeAttr, uint8_t(0x8E | (3u << 5)), __ATOMIC_RELEASE);
     return true;
 }
 
@@ -2302,7 +2377,15 @@ extern "C" void ExceptionStub14();
 EXC_NOERR(15)  // Reserved
 EXC_NOERR(16)  // #MF x87 FPU Exception
 EXC_ERR(17)    // #AC Alignment Check
-EXC_NOERR(18)  // #MC Machine Check
+// #MC Machine Check: IST3 and the fault guard's handler (fault_guard.cpp),
+// which logs MCG_STATUS and the banks, keeps the dump in the serial tail and
+// halts only the CPU that owns a fatal error.
+__attribute__((interrupt))
+static void ExceptionHandler18(InterruptFrame* frame)
+{
+    const brook::InterruptFrameView view{frame->ip, frame->cs, frame->flags, frame->sp, frame->ss};
+    brook::FaultGuardMachineCheck(view, ExcPutsRaw, ExcPutHex);
+}
 EXC_NOERR(19)  // #XM/#XF SIMD Exception
 EXC_NOERR(20)  // #VE Virtualization Exception
 EXC_ERR(21)    // #CP Control Protection
@@ -2410,7 +2493,7 @@ void IdtInit(brook::Framebuffer* fb)
     SetIdtEntry(15, reinterpret_cast<void*>(ExceptionHandler15));
     SetIdtEntry(16, reinterpret_cast<void*>(ExceptionHandler16));
     SetIdtEntry(17, reinterpret_cast<void*>(ExceptionHandler17));
-    SetIdtEntry(18, reinterpret_cast<void*>(ExceptionHandler18));
+    SetIdtEntry(18, reinterpret_cast<void*>(ExceptionHandler18), IST_MACHINE_CHECK);
     SetIdtEntry(19, reinterpret_cast<void*>(ExceptionHandler19));
     SetIdtEntry(20, reinterpret_cast<void*>(ExceptionHandler20));
     SetIdtEntry(21, reinterpret_cast<void*>(ExceptionHandler21));

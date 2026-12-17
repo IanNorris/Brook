@@ -12,6 +12,10 @@ void KPrintfInit()
 
 void KPuts(const char* str)
 {
+    if (SerialTailOnlyAfterPanic()) {
+        if (str) while (*str) SerialPutChar(*str++);
+        return;
+    }
     SerialLock();
     if (str) { const char* p = str; while (*p) SerialPutChar(*p++); }
     if (TtyReady()) TtyPuts(str);
@@ -99,6 +103,13 @@ void KPrintf(const char* fmt, ...)
     __builtin_va_copy(args2, args);
     __builtin_va_copy(args3, args);
 
+    if (SerialTailOnlyAfterPanic()) {
+        SerialVPrintf(fmt, args);
+        __builtin_va_end(args3);
+        __builtin_va_end(args2);
+        __builtin_va_end(args);
+        return;
+    }
     SerialLock();
     SerialVPrintf(fmt, args);
     if (TtyReady()) TtyVPrintf(fmt, args2);

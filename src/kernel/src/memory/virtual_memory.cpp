@@ -5,6 +5,9 @@
 #endif
 #include "direct_map_limit.h"
 #include "virtual_memory.h"
+#if !defined(BROOK_HOST_TEST)
+#include "../fault_guard.h"
+#endif
 #include "physical_memory.h"
 #include "pte_owner_sidecars.h"
 #include "pte_owner_timing.h"
@@ -1615,6 +1618,8 @@ uint32_t VmmCountAllocations(uint16_t filterPid)
 // Per-process page tables
 // ---------------------------------------------------------------------------
 
+uint64_t VmmDirectMapEnd() { return __atomic_load_n(&g_directMapEnd, __ATOMIC_RELAXED); }
+
 PageTable VmmKernelCR3()
 {
     return PageTable(g_kernelCR3);
@@ -1727,7 +1732,14 @@ void VmmDestroyUserPageTable(PageTable pt, bool preserveBorrowedDevices,
                        i << 39, query, context);
     }
 
-
+    // The lower tables are gone: drop the user half so a stale CR3 (a bug the
+    // fault guard looks for) reaches nothing through this root, while the
+    // kernel half stays valid and the kernel can still report it instead of
+    // triple-faulting.
+    for (uint64_t i = 0; i < 256; i++) pml4[i] = 0;
+#if !defined(BROOK_HOST_TEST)
+    FaultGuardRootFree(pt.pml4.raw());
+#endif
     PmmFreePage(pt.pml4);
 }
 

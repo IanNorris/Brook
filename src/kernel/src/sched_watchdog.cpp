@@ -613,6 +613,22 @@ void SchedWatchdogBootStart()
     }
 }
 
+bool SchedWatchdogPreviousSerial(const char*& text, uint32_t& bytes)
+{
+    stallrec::Header h{};
+    const uint8_t* payload = nullptr;
+    if (!StallRecordPrevious(h, payload)) return false;
+    const auto* sum = reinterpret_cast<const SchedWatchdogRecordSummary*>(payload);
+    if (sum->eventBytes != sizeof(SchedWatchdogEvent) || sum->cpuBytes != sizeof(SchedWatchdogRecordCpu) ||
+        sum->cpuCount > MAX_CPUS) return false;
+    const uint64_t at = ((sizeof(*sum) + 7) & ~uint64_t(7)) + sizeof(g_ring) +
+                        uint64_t(sum->cpuCount) * sizeof(SchedWatchdogRecordCpu);
+    if (at + sum->serialBytes > h.payloadBytes) return false;
+    text = reinterpret_cast<const char*>(payload + at);
+    bytes = sum->serialBytes;
+    return true;
+}
+
 // lastlog: the previous boot's record as text (header, summary, events, CPUs;
 // the serial tail is left to `sched watchdog previous`).
 uint32_t SchedWatchdogFormatPrevious(char* out, uint32_t capacity)

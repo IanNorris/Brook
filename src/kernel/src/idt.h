@@ -39,6 +39,14 @@ static_assert(__builtin_offsetof(FullExceptionFrame,rsp)==152);
 // Set up 32 exception handlers and 16 IRQ stubs, then load the IDT via lidt.
 void IdtInit(brook::Framebuffer* fb);
 
+// Fault guard: number of IDT entries that differ from the shadow copy kept by
+// every legitimate write (first one in *firstVector); `repair` rewrites them.
+uint32_t IdtIntegrityCheck(bool repair, uint32_t* firstVector);
+// This CPU's IDTR names the kernel IDT.
+bool IdtLiveDescriptorOk();
+// QEMU self-test only: damage one entry so the periodic check must find it.
+void IdtFaultGuardTestCorrupt(uint8_t vector);
+
 // Install a handler after IdtInit(). Vectors 48-63 except 49 belong to the
 // shared IOAPIC dispatcher; direct installs may not consume/replace that pool.
 // handler must be a function with C linkage and standard interrupt ABI
