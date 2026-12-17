@@ -589,6 +589,7 @@ struct brook_surface {
     struct toplevel_size_hints size_hints,pending_size_hints;
     unsigned size_hints_pending;
     int  toplevel_activated;
+    int  toplevel_suspended;   /* xdg_toplevel state 9 (v6): not visible, repaint may pause */
     /* Native WM focus from this window's own FOCUS_GAINED/LOST events. Each
      * window's queue is ordered, but windows are pumped one after another,
      * so per-event focus handling can apply an older GAINED last. */
@@ -1259,6 +1260,7 @@ static int xwayland_early_frames(void){
     if(enabled<0){const char *v=getenv("BROOK_WAYLAND_XWAYLAND_FRAME");enabled=!v || strcmp(v,"presented");}
     return enabled;
 }
+static void toplevel_update_suspended(struct brook_surface *surface,int hidden);
 static int root_frames_hidden(struct brook_surface *root,uint32_t now){
     if(!g_occluded_throttle || !root->wm_id || root->is_cursor)return 0;
     const uint32_t interval=root->frame_minimized?50:250;
@@ -1437,7 +1439,9 @@ static int frame_clock_tick(void *unused) {
     for (struct brook_surface *surface = g_surfaces; surface; surface = surface->next) {
         struct brook_surface *root = surface;
         while (root->subsurface_parent) root = root->subsurface_parent;
-        if(root_frames_hidden(root,now)){
+        const int hidden=root_frames_hidden(root,now);
+        if(surface==root)toplevel_update_suspended(surface,hidden);
+        if(hidden){
             if(!wl_list_empty(&surface->committed_frames) && brook_hidden_callback_due(&surface->hidden_callback_ms,now)){
                 ++g_hidden_releases;
                 g_stamp_cb_reason="hidden";
@@ -1686,10 +1690,14 @@ static void toplevel_send_wm_capabilities(struct wl_resource *toplevel)
 static int toplevel_send_state(struct brook_surface *s,int32_t width,int32_t height) {
     if (!s->xdg_toplevel || !s->xdg_surface) return 1;
     struct wl_array states;wl_array_init(&states);
+    /* SUSPENDED only exists from xdg_toplevel v6: an older client would see an unknown
+     * state value, so it is withheld from them. The constrained_* states (v7) are never
+     * sent: Brook does not tile or edge-snap, so no edge is ever constrained. */
     const uint32_t values[]={XDG_TOPLEVEL_STATE_ACTIVATED,XDG_TOPLEVEL_STATE_MAXIMIZED,XDG_TOPLEVEL_STATE_RESIZING,
-        XDG_TOPLEVEL_STATE_FULLSCREEN};
-    const int enabled[]={s->toplevel_activated,s->toplevel_maximized,s->toplevel_resizing,s->toplevel_fullscreen};
-    for (unsigned i=0;i<4;++i) if(enabled[i]) {
+        XDG_TOPLEVEL_STATE_FULLSCREEN,XDG_TOPLEVEL_STATE_SUSPENDED};
+    const int enabled[]={s->toplevel_activated,s->toplevel_maximized,s->toplevel_resizing,s->toplevel_fullscreen,
+        s->toplevel_suspended && wl_resource_get_version(s->xdg_toplevel)>=XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION};
+    for (unsigned i=0;i<5;++i) if(enabled[i]) {
         uint32_t *state=wl_array_add(&states,sizeof(*state));
         if(!state) { wl_array_release(&states);wl_client_post_no_memory(wl_resource_get_client(s->resource));return 0; }
         *state=values[i];
@@ -2645,8 +2653,10 @@ static const struct xdg_positioner_interface positioner_impl = {
 
 /* xdg_wm_base */
 
-/* Version 6 adds repaint suspension, which the WM does not report. */
-#define BROOK_XDG_WM_BASE_VERSION 5
+/* v6 adds the suspended state (sent from the frame clock when the window is
+ * minimized or fully covered, see toplevel_update_suspended); v7 adds the
+ * constrained_* states, which Brook never has cause to send. */
+#define BROOK_XDG_WM_BASE_VERSION 7
 
 static void wm_base_destroy(struct wl_client *c, struct wl_resource *r) {
     (void)c; wl_resource_destroy(r);
@@ -3904,6 +3914,23 @@ static void toplevel_set_activated(struct brook_surface *surface, int active) {
         width=surface->configure_width;height=surface->configure_height;
     }
     // A state-only configure never resets the initial map/ack gate.
+    toplevel_send_state(surface,width,height);
+}
+
+/* xdg_toplevel v6 "suspended": tell the client it is not visible so it can stop
+ * rendering. Driven by the same minimized/occluded verdict that already throttles
+ * frame callbacks, so the two signals can never disagree. Older clients keep the
+ * 250 ms hidden-callback trickle and never see the state. */
+static void toplevel_update_suspended(struct brook_surface *surface,int hidden) {
+    if (!surface->xdg_toplevel || !surface->xdg_surface || !surface->xdg_initial_commit_done ||
+        surface->toplevel_suspended==hidden) return;
+    surface->toplevel_suspended=hidden;
+    if (wl_resource_get_version(surface->xdg_toplevel)<XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION) return;
+    int32_t width=surface->window_geometry_w>0?surface->window_geometry_w:(int32_t)physical_to_logical(surface->vfb_w,surface_output_scale(surface));
+    int32_t height=surface->window_geometry_h>0?surface->window_geometry_h:(int32_t)physical_to_logical(surface->vfb_h,surface_output_scale(surface));
+    if(surface->toplevel_maximized || surface->toplevel_fullscreen || surface->configure_size_pending) {
+        width=surface->configure_width;height=surface->configure_height;
+    }
     toplevel_send_state(surface,width,height);
 }
 
