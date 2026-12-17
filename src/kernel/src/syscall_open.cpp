@@ -444,6 +444,20 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
         return fd;
     }
 
+    // /sys/kernel/tracing/trace_marker: Steam writes a line per frame; discard it
+    // like a tracer with no readers, instead of failing every probe with ENOENT.
+    if (brook::SyntheticTraceMarkerPath(syntheticPath))
+    {
+        if((flags&0xc0)==0xc0)return -EEXIST;
+        if(flags&0x10000)return -ENOTDIR;
+        FdEntry owned{};owned.type=FdType::DevNull;
+        owned.fdFlags=(flags&0x80000u)?1:0;
+        int fd=FdPublishNew(proc,owned,static_cast<uint32_t>(flags));
+        return fd<0?-EMFILE:fd;
+    }
+    if (const char* probe = brook::SyntheticProbeFile(syntheticPath))
+        return OpenSyntheticFile(proc, probe, flags);
+
     // /sys/devices/system/cpu/{possible,present,online,offline,kernel_max}
     // from the live CPU count (glibc get_nprocs_conf, Chromium, Firefox).
     if (const char* cpus = SysfsCpuAttribute(syntheticPath, SmpGetCpuCount(), MAX_CPUS))

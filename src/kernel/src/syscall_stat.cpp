@@ -67,6 +67,10 @@ static int64_t AccessAt(int dirfd, uint64_t pathAddr, uint64_t mode, uint64_t fl
     bool realIds=!(flags&EACCESS);
     int64_t deviceAccess=0;
     if(DrmAccessResult(lookup,static_cast<uint8_t>(mode),realIds,&deviceAccess))return deviceAccess;
+    if(SyntheticTraceMarkerPath(lookup))
+        return ProcessCheckFileAccess(proc,0,0,0100222,static_cast<uint8_t>(mode),realIds);
+    if(SyntheticProbeFile(lookup))
+        return ProcessCheckFileAccess(proc,0,0,0100444,static_cast<uint8_t>(mode),realIds);
     int result=VfsAccessAt(at.fs.root,at.start(),path,static_cast<uint8_t>(mode),realIds,!(flags&NOFOLLOW));
     if (result == 0) return 0;
     if (result != -ENOENT && result != -1) return result;
@@ -233,6 +237,24 @@ static bool DrmStatFill(const char* path, LinuxStat* st, bool follow = true)
         return true;
     }
 #endif
+    if (SyntheticTraceMarkerPath(path))
+    {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = 0100222; // S_IFREG | -w--w--w-: Linux is 0220 root-only, but Brook lets any process write (it discards)
+        st->st_nlink = 1;
+        st->st_blksize = 4096;
+        return true;
+    }
+    if (const char* probe = SyntheticProbeFile(path))
+    {
+        uint64_t len = 0; while (probe[len]) ++len;
+        memset(st, 0, sizeof(*st));
+        st->st_mode = 0100444;
+        st->st_nlink = 1;
+        st->st_size = static_cast<int64_t>(len);
+        st->st_blksize = 4096;
+        return true;
+    }
     if (const char* cpus = SysfsCpuAttribute(path, SmpGetCpuCount(), MAX_CPUS))
     {
         uint64_t len = 0; while (cpus[len]) ++len;

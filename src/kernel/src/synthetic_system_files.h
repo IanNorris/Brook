@@ -61,4 +61,47 @@ inline const char* SysfsCpuAttribute(const char* path, uint32_t online, uint32_t
 // cgroup hierarchy, so consumers (libuv, Rust std, Firefox) find no limits.
 inline constexpr char ProcCgroupText[] = "0::/\n";
 
+// Probe files Steam, Wine and Fossilize look for on every start. Each is a file
+// real Linux has, so a missing one only costs wasted syscalls and log noise.
+
+// Write-and-discard tracing files. Linux's trace_marker accepts writes and
+// feeds the tracing ring; Brook has no tracer, so the writes are dropped.
+inline bool SyntheticTraceMarkerPath(const char* path)
+{
+    if (!path) return false;
+    return SyntheticPathEqual(path, "/sys/kernel/tracing/trace_marker") ||
+           SyntheticPathEqual(path, "/sys/kernel/tracing/trace_marker_raw") ||
+           SyntheticPathEqual(path, "/sys/kernel/debug/tracing/trace_marker") ||
+           SyntheticPathEqual(path, "/sys/kernel/debug/tracing/trace_marker_raw");
+}
+
+// The clocksource Brook reports. Brook's elapsed clock is the calibrated TSC,
+// but /proc/cpuinfo reports a fixed "cpu MHz", and a program told "tsc" may read
+// the counter directly and scale it by a frequency taken from there (Wine's QPC
+// does this). Until the reported frequency is real, name the generic fallback
+// source so such programs keep to clock_gettime. Flip to "tsc" together with an
+// accurate cpuinfo/cpufreq frequency.
+inline constexpr char SysfsCurrentClocksource[] = "jiffies\n";
+
+// Read-only text files: the clocksource pair, PSI (all-zero, since Brook keeps
+// no stall accounting and "no pressure" is the safe answer) and the memory
+// overcommit mode (heuristic, the Linux default). nullptr when not one of them.
+inline const char* SyntheticProbeFile(const char* path)
+{
+    if (!path) return nullptr;
+    if (SyntheticPathEqual(path, "/sys/devices/system/clocksource/clocksource0/current_clocksource"))
+        return SysfsCurrentClocksource;
+    if (SyntheticPathEqual(path, "/sys/devices/system/clocksource/clocksource0/available_clocksource"))
+        return SysfsCurrentClocksource;
+    // cpu has no "full" line before Linux 5.13; later kernels print both, zeroed.
+    if (SyntheticPathEqual(path, "/proc/pressure/cpu"))
+        return "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+               "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    if (SyntheticPathEqual(path, "/proc/pressure/io") || SyntheticPathEqual(path, "/proc/pressure/memory"))
+        return "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+               "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    if (SyntheticPathEqual(path, "/proc/sys/vm/overcommit_memory")) return "0\n";
+    return nullptr;
+}
+
 } // namespace brook
