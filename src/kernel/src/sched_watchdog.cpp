@@ -380,11 +380,15 @@ void CheckHard(uint32_t self, uint64_t now)
     const uint32_t hardMs = Load(g_hardMs);
     if (!hardMs || Load(g_hardFired)) return;
     const uint32_t cpus = SmpGetCpuCount();
+    bool selfHard = false;
     for (uint32_t c = 0; c < cpus && c < MAX_CPUS; ++c) {
-        if (c == self) continue;
         const auto& s = g_cpu[c];
         const uint64_t progress = __atomic_load_n(&s.progressNs, __ATOMIC_ACQUIRE);
-        if (stallrec::IsHardStall(now, progress, Load(s.openSequence) != 0, hardMs)) {
+        if (!stallrec::IsHardStall(now, progress, Load(s.openSequence) != 0, hardMs)) continue;
+        // The stuck CPU's own late ticks see itself; only another CPU acts,
+        // but this must not cancel the pending grace either.
+        if (c == self) { selfHard = true; continue; }
+        {
             uint64_t pending = Load(g_hardPendingNs);
             if (!pending) {
                 if (__atomic_compare_exchange_n(&g_hardPendingNs, &pending, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
@@ -403,7 +407,7 @@ void CheckHard(uint32_t self, uint64_t now)
         }
     }
     // The stall ended inside the grace period: re-arm.
-    if (Load(g_hardPendingNs)) Store(g_hardPendingNs, uint64_t(0));
+    if (!selfHard && Load(g_hardPendingNs)) Store(g_hardPendingNs, uint64_t(0));
 }
 
 void MaybeRefresh(uint32_t self, uint64_t now)
@@ -556,6 +560,8 @@ namespace {
 // CPU past the hard threshold once, so the escalation, the RAM record and the
 // next boot's read-back can be proven without hardware. A boot that found a
 // hard-stall record from its predecessor does not stall again.
+// Past the hard threshold by the grace period plus 3 s of margin.
+constexpr uint32_t SelfTestOverMs = uint32_t(HardGraceNs / NsPerMs) + 3000;
 void SelfTestThread(void*)
 {
     SchedulerSleepMs(5000);
@@ -567,9 +573,9 @@ void SelfTestThread(void*)
     }
     const uint32_t hardMs = Load(g_hardMs);
     KPrintf("SCHED_WATCHDOG_SELFTEST stalling cpu %u for %u ms (hard %u ms)\n",
-            SmpCurrentCpuIndex(), hardMs + 3000, hardMs);
+            SmpCurrentCpuIndex(), hardMs + SelfTestOverMs, hardMs);
     const uint64_t before = NowNs();
-    SchedWatchdogTestStall(hardMs + 3000);
+    SchedWatchdogTestStall(hardMs + SelfTestOverMs);
     const uint64_t after = NowNs();
     KPrintf("SCHED_WATCHDOG_SELFTEST stall returned after %lu ms (no escalation), events %lu\n",
             (unsigned long)((after - before) / NsPerMs), (unsigned long)__atomic_load_n(&g_sequence, __ATOMIC_ACQUIRE));
