@@ -655,6 +655,42 @@ static void TestGpuTime() {
     assert(Ioctl(file, U, Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(cpu)), uint64_t(&cpu)) == 0 && cpu.value != 0x1234567890ull);
     file.Close();
 }
+// GET_ZCULL_INFO (DRM_IOR 0x13, Mesa 26.1 zcull): the RM-derived reply only when it is usable
+// and the live switch is on; otherwise ENOTTY, which NVK treats as "no zcull".
+static void TestZcullInfo() {
+    DeviceInfo dev;
+    dev.valid = true;
+    static File file;
+    file.Init(&dev);
+    // Mesa nil's zcull.rs reference device (a 14-TPC Turing).
+    const NvZcullInfo rm = {224, 32, 3584, 5120, 128, 224, 1344, 16, 224, 64, 657408, 4096};
+    NvZcullInfo out{};
+    auto query = [&](uint32_t size) {
+        out = NvZcullInfo{};
+        return Ioctl(file, U, (2ull << 30) | (uint64_t(size) << 16) | ('d' << 8) | (kDrmCommandBase + NV_GET_ZCULL_INFO),
+                     uint64_t(&out));
+    };
+    assert(query(sizeof(out)) == kENOTTY);          // no RM info (nouveau before Linux 7.0)
+    dev.zcull = rm;
+    dev.has_zcull = ZcullInfoUsable(rm);
+    assert(dev.has_zcull);
+    assert(query(sizeof(out)) == 0 && !memcmp(&out, &rm, sizeof(rm)));
+    assert(query(sizeof(out) - 8) == kEINVAL);      // the r535-era struct without the ctxsw pair
+    bool enabled = false;
+    dev.zcull_enabled = &enabled;                   // `nv-gsp drm zcull off`
+    assert(query(sizeof(out)) == kENOTTY);
+    enabled = true;
+    assert(query(sizeof(out)) == 0 && out.aliquot_total == 5120);
+    for (uint32_t field : {0u, 1u, 2u, 3u, 4u, 7u, 8u, 9u}) {   // any divisor or size of zero: not published
+        NvZcullInfo bad = rm;
+        reinterpret_cast<uint32_t*>(&bad)[field] = 0;
+        assert(!ZcullInfoUsable(bad));
+    }
+    NvZcullInfo no_ctxsw = rm;                      // ctxsw pair is informational only
+    no_ctxsw.ctxsw_size = no_ctxsw.ctxsw_align = 0;
+    assert(ZcullInfoUsable(no_ctxsw));
+    file.Close();
+}
 static void TestStaticBar1() {
     using namespace brook::nvbar1;
     constexpr uint64_t base = 6ull << 30, granule = VramHeap::kGranule;
@@ -1718,6 +1754,7 @@ int main() {
     TestBar1SizeCap();
     TestStaticBar1();
     TestGpuTime();
+    TestZcullInfo();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;

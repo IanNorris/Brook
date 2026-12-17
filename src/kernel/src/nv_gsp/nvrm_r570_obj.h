@@ -265,6 +265,14 @@ enum : NvU16 {   // NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*
     BUF_MAIN = 0, BUF_PM = 1, BUF_PATCH = 2, BUF_BUNDLE_CB = 3, BUF_PAGEPOOL = 4, BUF_ATTRIBUTE_CB = 5,
     BUF_RTV_CB_GLOBAL = 6, BUF_FECS_EVENT = 9, BUF_PRIV_ACCESS_MAP = 10, BUF_UNRESTRICTED_PRIV_ACCESS_MAP = 11,
 };
+// nouveau r570/nvrm/gr.h (Linux 7.0 zcull): GR zcull geometry, on RM's internal subdevice.
+constexpr NvU32 NV2080_CTRL_CMD_GR_GET_ZCULL_INFO = 0x20801206;
+struct GET_ZCULL_INFO_PARAMS {
+    NvU32 widthAlignPixels, heightAlignPixels, pixelSquaresByAliquots, aliquotTotal, zcullRegionByteMultiplier,
+          zcullRegionHeaderSize, zcullSubregionHeaderSize, subregionCount, subregionWidthAlignPixels,
+          subregionHeightAlignPixels;
+};
+static_assert(sizeof(GET_ZCULL_INFO_PARAMS) == 40, "");
 constexpr NvU32 NV2080_CTRL_CMD_GPU_PROMOTE_CTX = 0x2080012b;
 constexpr NvU32 kPromoteMaxEntries = 16;
 struct PROMOTE_CTX_BUFFER_ENTRY {

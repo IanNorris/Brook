@@ -749,6 +749,11 @@ bool g_nvGlassImagePriority = false;
 bool g_nvdCompression = false;
 const char* g_nvdCompressionWhy = "not requested";
 nvgsp::CompressionInputs g_nvdCompressionIn;
+// Zcull (GET_ZCULL_INFO): the RM reply kept for `nv-gsp drm zcull status`, and the live switch.
+bool g_nvdZcull = true;
+nvdrm::NvZcullInfo g_nvdZcullInfo{};
+bool g_nvdZcullValid = false;
+uint32_t g_nvdZcullRmStatus = 0;
 uint64_t g_nvdL2Flushes = 0, g_nvdL2FlushTimeouts = 0, g_nvdCompressionFallbacks = 0;
 constexpr uint32_t kRegL2FlushDirty = 0x70010;   // NV_UFLUSH_L2_FLUSH_DIRTY (nouveau gf100_ltc_flush)
 // nv-drm GPU statistics (nv_gpu_stats.h): per-channel EXEC timing and occupancy, off unless
@@ -1073,6 +1078,7 @@ struct RmWait {   // msgq poll: drop stale lines, short pause, bounded by the de
 };
 RmSync g_rmSync;
 using LiveRmApi = RmApi<RmWait, GspDoorbell<Bar0Bus, RmSync>>;
+
 RmFiniResult RmUnload(uint64_t budget_us) {
     RmWait w; g_rm->wait_deadline_us = NowUs() + budget_us;
     return RunRmUnload(g_bus, *ChipForBoot0(g_bus.rd32(0)), g_rm->ch, g_rm->rx, g_rm->rxcap, w, g_rmSync);
@@ -1100,6 +1106,39 @@ template <class T> T* NewIn(uint64_t bytes) {
 // ------------------------------------------------- static info, BAR1 handover
 uint64_t g_bar1Phys = 0;
 StaticInfo g_static;
+
+// GET_ZCULL_INFO source, as nouveau r570_gr_get_ctxbufs_and_zcull_info: RM's GR zcull geometry
+// plus the GRAPHICS_ZCULL context-buffer size/alignment, both static RM info on the internal
+// subdevice (no GR context needed). Caller holds the nv-aux lock. A failed or unusable reply
+// leaves zcull unpublished (NVK keeps it off). Brook binds no zcull context buffer, as nouveau:
+// channels keep RM's default zcull ctxsw mode and NVK re-establishes the zcull region (clear or
+// LOAD_ZCULL from its own save area) at every render pass.
+void ZcullQuery(LiveRmApi& api, nvdrm::DeviceInfo& d) {
+    namespace g = rm570::gr;
+    g::GET_ZCULL_INFO_PARAMS z = {};
+    g_nvdZcullValid = false;
+    if (!api.Control(g_static.h_internal_client, g_static.h_internal_subdevice, g::NV2080_CTRL_CMD_GR_GET_ZCULL_INFO,
+                     &z, sizeof(z))) {
+        g_nvdZcullRmStatus = api.status;
+        KPrintf("nv-drm: zcull info query failed (rm 0x%x); zcull stays off\n", api.status);
+        return;
+    }
+    static g::GET_CONTEXT_BUFFERS_INFO_PARAMS ctx;
+    __builtin_memset(&ctx, 0, sizeof(ctx));
+    const bool ctx_ok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice,
+                                    g::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO, &ctx, sizeof(ctx));
+    nvdrm::NvZcullInfo& o = g_nvdZcullInfo;
+    o = {z.widthAlignPixels, z.heightAlignPixels, z.pixelSquaresByAliquots, z.aliquotTotal,
+         z.zcullRegionByteMultiplier, z.zcullRegionHeaderSize, z.zcullSubregionHeaderSize, z.subregionCount,
+         z.subregionWidthAlignPixels, z.subregionHeightAlignPixels,
+         ctx_ok ? ctx.engine[0][g::CTX_GRAPHICS_ZCULL].size : 0u,
+         ctx_ok ? ctx.engine[0][g::CTX_GRAPHICS_ZCULL].alignment : 0u};
+    g_nvdZcullRmStatus = 0;
+    g_nvdZcullValid = nvdrm::ZcullInfoUsable(o);
+    d.zcull = o;
+    d.has_zcull = g_nvdZcullValid;
+    if (!g_nvdZcullValid) KPrintf("nv-drm: zcull info from RM is not usable; zcull stays off\n");
+}
 uint8_t g_staticRaw[kStaticInfoBytes];
 bool g_staticValid = false;
 nvdrm::VramHeap g_heap;
@@ -2097,9 +2136,17 @@ void AutostartRun(bool display, bool dispRm) {
                             (unsigned long)(in.rm.l2CacheSize >> 10), in.rm.ltcCount, in.rm.ltsPerLtcCount);
                 else KPrintf("nv-gsp: memsys static config query failed (rm 0x%x)\n", api.status);
                 if (ok) KPrintf("nv-drm: GR units from RM: gpc mask %x, %u GPC, %u TPC\n", gm, gpcs, tpcs);
+                ZcullQuery(api, d);
             }
             if (busy) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
             if (!ok || !gpcs || !tpcs) { gpcs = 6; tpcs = 23; KPrintf("nv-drm: GR units query failed; using RTX 2080 defaults 6 GPC / 23 TPC\n"); }
+            g_nvdZcull = !MarkerSet("/etc/nv-drm-no-zcull");
+            d.zcull_enabled = &g_nvdZcull;
+            if (d.has_zcull)
+                KPrintf("nv-drm: zcull %s: align %ux%u px, %u aliquots of %u px^2 (%u B), %u subregions, ctxsw %u B\n",
+                        g_nvdZcull ? "on" : "off (/etc/nv-drm-no-zcull)", d.zcull.width_align_pixels,
+                        d.zcull.height_align_pixels, d.zcull.aliquot_total, d.zcull.pixel_squares_by_aliquots,
+                        d.zcull.zcull_region_byte_multiplier, d.zcull.subregion_count, d.zcull.ctxsw_size);
             d.gpc_count = uint8_t(gpcs); d.tpc_count = uint16_t(tpcs);
         }
         const uint32_t cls[] = {0xc597, 0xc5c0, 0xc5b5, 0x902d, 0xa140};
@@ -4766,6 +4813,24 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "drm minobj on") || !strcmp(verb, "drm minobj off")) {
         nvd::g_minObjects = !strcmp(verb, "drm minobj on");
         DebugChannelSend(nvd::g_minObjects ? "{\"nv_gsp\":\"drm\",\"min_objects\":true}\n" : "{\"nv_gsp\":\"drm\",\"min_objects\":false}\n");
+    }
+    else if (!strcmp(verb, "drm zcull on") || !strcmp(verb, "drm zcull off") || !strcmp(verb, "drm zcull status")) {
+        // Live A/B switch for GET_ZCULL_INFO: NVK reads it at device creation, so it applies to
+        // Vulkan processes started afterwards.
+        if (strcmp(verb, "drm zcull status")) __atomic_store_n(&g_nvdZcull, !strcmp(verb, "drm zcull on"), __ATOMIC_RELEASE);
+        const auto& z = g_nvdZcullInfo;
+        Out o; o.raw("{\"nv_gsp\":\"drm zcull\"");
+        o.kb("enabled", __atomic_load_n(&g_nvdZcull, __ATOMIC_ACQUIRE)); o.kb("rm_info", g_nvdZcullValid);
+        o.kh("rm_status", g_nvdZcullRmStatus);
+        o.kd("width_align_pixels", z.width_align_pixels); o.kd("height_align_pixels", z.height_align_pixels);
+        o.kd("pixel_squares_by_aliquots", z.pixel_squares_by_aliquots); o.kd("aliquot_total", z.aliquot_total);
+        o.kd("zcull_region_byte_multiplier", z.zcull_region_byte_multiplier);
+        o.kd("zcull_region_header_size", z.zcull_region_header_size);
+        o.kd("zcull_subregion_header_size", z.zcull_subregion_header_size); o.kd("subregion_count", z.subregion_count);
+        o.kd("subregion_width_align_pixels", z.subregion_width_align_pixels);
+        o.kd("subregion_height_align_pixels", z.subregion_height_align_pixels);
+        o.kd("ctxsw_size", z.ctxsw_size); o.kd("ctxsw_align", z.ctxsw_align);
+        o.send();
     }
     else if (!strcmp(verb, "fault dump")) FaultDump();
     else if (!strcmp(verb, "fault shadow on")) FaultShadowOn();
