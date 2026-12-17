@@ -3,6 +3,7 @@
 #include "debug_bridge_v3.h"
 #endif
 #include "core_autodump.h"
+#include "sched_watchdog.h"
 #include "resource_limits.h"
 #include "process_fs.h"
 #include "user_copy.h"
@@ -1644,7 +1645,9 @@ static void IdleLoop()
         StartTestArrival(ThisCpu(), ProcessCurrent(), "idle");
 #endif
         // HLT (C1) by default; `cpu idle` may select an MWAIT state.
+        SchedWatchdogIdle(true);
         CpuIdleEnter(ThisCpu());
+        SchedWatchdogIdle(false);
     }
 }
 
@@ -2227,6 +2230,7 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
                      bool holdingReadyLock = false)
 {
     __asm__ volatile("cli");
+    SchedWatchdogProgress();
 
     // Use-after-free / corruption guard.  Both pointers must be canonical
     // kernel-half addresses pointing at a live Process struct.  If a stale
@@ -4971,6 +4975,13 @@ void SchedulerGetCpuTicks(uint32_t cpuIndex, uint64_t& busyTicks, uint64_t& idle
         busyTicks = 0;
         idleTicks = 0;
     }
+}
+
+// Stall watchdog: a scheduler lock with a ticket outstanding is held (or being handed over).
+void SchedulerLockBusy(bool* readyLock,bool* allProcLock)
+{
+    auto busy=[](const SchedLock& l){return __atomic_load_n(&l.next,__ATOMIC_RELAXED)!=__atomic_load_n(&l.serving,__ATOMIC_RELAXED);};
+    *readyLock=busy(g_readyLock);*allProcLock=busy(g_allProcLock);
 }
 
 Process* SchedulerGetCpuProcess(uint32_t cpuIndex)

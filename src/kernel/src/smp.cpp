@@ -748,11 +748,14 @@ extern "C" volatile uint8_t g_tlbNmiActive;
 extern "C" void TlbNmiFlushRecord(uint64_t cpuIdx);
 extern "C" uint8_t g_hardLockupNmiRequested;
 extern "C" void HardLockupNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp);
+extern "C" uint8_t g_schedWatchdogNmiActive;
+extern "C" void SchedWatchdogNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp);
 
 extern "C" void BrookRuntimeNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp)
 {
     if (__atomic_load_n(&g_tlbNmiActive, __ATOMIC_ACQUIRE)) TlbNmiFlushRecord(cpu);
     if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_ACQUIRE)) HardLockupNmi(cpu, frame, rbp);
+    if (__atomic_load_n(&g_schedWatchdogNmiActive, __ATOMIC_ACQUIRE)) SchedWatchdogNmi(cpu, frame, rbp);
 }
 
 // C recorder called from the naked NMI asm. Plain integer stores only (no locks,
@@ -780,6 +783,8 @@ __asm__(
     "    cmpb $0, g_tlbNmiActive(%rip)\n"
     "    jne .Lnmi_runtime\n"
     "    cmpb $0, g_hardLockupNmiRequested(%rip)\n"
+    "    jne .Lnmi_runtime\n"
+    "    cmpb $0, g_schedWatchdogNmiActive(%rip)\n"
     "    jne .Lnmi_runtime\n"
     "    iretq\n"
     ".Lnmi_panic:\n"

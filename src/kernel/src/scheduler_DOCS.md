@@ -153,8 +153,20 @@ the lock to a descheduled vCPU. Bare metal keeps FIFO tickets; `sched lock-mode`
 switches at runtime. Idle timer ticks skip the ready lock while the lock-free
 ready hint is zero (`sched idle-skip`). Kernel-region entry and leave take no lock
 (`kernel_region.h`, store-then-load pair with `SchedulerMarkTerminated`). `sched lock-stats` reports hold, wait
-and handoff histograms and per-site totals. See
-the convoy note.
+and handoff histograms and per-site totals. Its histogram has no low ceiling:
+bucket b starts at 2^(b+6) TSC cycles and the last bucket (about 8 ms at 4 GHz)
+is open, and the max fields are unclamped. See the convoy note.
+
+**Stall watchdog** (`sched_watchdog.{h,cpp}`, default off): `sched watchdog
+on|off|reset|status|dump|threshold <ms>`. Each CPU stamps progress at every task
+switch, idle entry/exit, and timer ticks that interrupt user mode or the idle
+wait. Other CPUs' timer ticks (every 5 ms) record a CPU that has gone longer
+than the threshold (default 100 ms) without progress, once per episode, and
+send it an NMI that captures RIP, RFLAGS.IF and a short same-page RBP chain;
+without the NMI the last timer-interrupted RIP stands in. `dump` lists up to 64
+events with task, duration (open while still stuck), the detector's own tick
+gap (large on every CPU at once: firmware or a global stall) and whether a
+scheduler lock had a ticket outstanding.
 
 **Lock ordering:** Code that needs both `g_readyLock` and `g_allProcLock` must
 acquire `g_readyLock` first (see `SchedulerSwitchPolicy`). However, most paths

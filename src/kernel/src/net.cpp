@@ -14,6 +14,7 @@
 #include "idle_irq_accounting.h"
 #include "sched_lock_owner.h"
 #include "sched_lock_stats.h"
+#include "sched_watchdog.h"
 #include "dsp_producer_timing.h"
 #include "syscall_timing.h"
 #include "wait_stats.h"
@@ -5717,6 +5718,53 @@ static void DebugRuntimeHistory(unsigned cpu,bool rows)
     DebugChannelSend("]}\n");
 }
 
+static void DebugSchedulerWatchdogStatus()
+{
+    const auto st=SchedWatchdogReadStatus();BridgeReply r;
+    r.text("{\"sched_watchdog\":");r.text(st.enabled?"true":"false");
+    r.text(",");r.field("threshold_ms",st.thresholdMs);r.text(",");r.field("events",st.events);
+    r.text(",");r.field("ring",schedwd::RingSize);r.text(",");r.field("nmi_sent",st.nmiSent);
+    r.text(",");r.field("nmi_captured",st.nmiCaptured);r.text(",");r.field("nmi_failed",st.nmiFailed);
+    r.text(",");r.field("now_ns",TscClockAvailable()?TscClockReadNs():0);
+    r.text("}\n");r.send();
+}
+// One JSON line per retained event, oldest first. duration_ns is to the end of
+// the stall, or to now while the CPU has still not made progress (open=true).
+static void DebugSchedulerWatchdogDump()
+{
+    DebugSchedulerWatchdogStatus();
+    const auto st=SchedWatchdogReadStatus();
+    const uint64_t first=st.events>schedwd::RingSize?st.events-schedwd::RingSize+1:1;
+    const uint64_t now=TscClockAvailable()?TscClockReadNs():0;
+    static const char* nmiNames[]={"not_sent","sent","captured","send_failed"};
+    for(uint64_t seq=first;seq<=st.events;++seq){
+        static SchedWatchdogEvent e;
+        if(!SchedWatchdogRead(seq,e))continue;
+        const uint64_t end=e.endNs?e.endNs:now;
+        BridgeReply r;
+        r.text("{");r.field("event",e.sequence);r.text(",");r.field("cpu",e.cpu);r.text(",");r.field("detector",e.detector);
+        r.text(",");r.field("progress_ns",e.progressNs);r.text(",");r.field("detect_ns",e.detectNs);
+        r.text(",");r.field("end_ns",e.endNs);r.text(",\"open\":");r.text(e.endNs?"false":"true");
+        r.text(",");r.field("duration_ns",end>e.progressNs?end-e.progressNs:0);
+        r.text(",");r.field("detector_gap_ns",e.detectorGapNs);
+        r.text(",");r.field("pid",e.pid);r.text(",");r.field("tgid",e.tgid);
+        e.comm[schedwd::CommBytes-1]=0;r.text(",\"comm\":");r.quoted(e.comm);
+        r.text(",\"nmi\":\"");r.text(e.nmi<4?nmiNames[e.nmi]:"?");r.text("\"");
+        r.text(",\"irqs_off\":");r.text(e.nmi==2?((e.flags&0x200)?"false":"true"):"null");
+        r.text(",\"rip\":\"0x");r.number(e.nmi==2?e.rip:e.tickRip,true);r.text("\"");
+        r.text(",\"rip_source\":\"");r.text(e.nmi==2?"nmi":"last_tick");r.text("\"");
+        r.text(",\"tick_rip\":\"0x");r.number(e.tickRip,true);r.text("\"");
+        r.text(",\"rsp\":\"0x");r.number(e.rsp,true);r.text("\"");
+        r.text(",\"user\":");r.text((e.cs&3)==3?"true":"false");
+        r.text(",\"ready_lock_busy\":");r.text(e.readyLockBusy?"true":"false");
+        r.text(",\"all_proc_lock_busy\":");r.text(e.allProcLockBusy?"true":"false");
+        r.text(",\"stack\":[");
+        const uint32_t frames=e.frames<schedwd::MaxFrames?e.frames:schedwd::MaxFrames;
+        for(uint32_t i=0;i<frames;++i){if(i)r.text(",");r.text("\"0x");r.number(e.trace[i],true);r.text("\"");}
+        r.text("]}\n");r.send();
+    }
+}
+
 static void DebugSchedulerLockStats()
 {
     // Debug listener is serial; static storage keeps ~8 KiB off its stack.
@@ -6808,6 +6856,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  sched kvm status - advertised PV features and independent preemption hints\n"
             "  sched lock-trace on|off|reset|status - ready-lock ticket and clock observations\n"
             "  sched lock-stats on|off|reset|status - scheduler-lock hold/wait/handoff histograms and sites (default off)\n"
+            "  sched watchdog on|off|reset|status|dump|threshold <ms> - CPUs that go <ms> (default 100) without scheduling: NMI RIP/stack, task, IF (default off)\n"
             "  sched lock-mode ticket|unfair|status - FIFO tickets or unfair claims (default unfair under a hypervisor)\n"
             "  sched kregion locked|lockfree|status - kernel-region entry via ready lock (A/B) or lock-free (default)\n"
             "  sched idle-skip on|off|status - idle ticks skip the ready lock while nothing is queued (default on)\n"
@@ -9035,6 +9084,22 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             }
         }
         DebugSchedulerLockTrace();
+    }
+    else if(StrStartsWith(cmd,"sched watchdog")){
+        const char* a=cmd+sizeof("sched watchdog")-1;
+        while(*a==' ')++a;
+        if(!*a||NetStrEq(a,"status"))DebugSchedulerWatchdogStatus();
+        else if(NetStrEq(a,"on")){SchedWatchdogControl(1,false);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"off")){SchedWatchdogControl(0,false);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"reset")){SchedWatchdogControl(-1,true);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"dump"))DebugSchedulerWatchdogDump();
+        else if(StrStartsWith(a,"threshold ")){
+            uint32_t ms=0;
+            if(!schedwd::ParseThresholdMs(a+sizeof("threshold ")-1,&ms)||!SchedWatchdogSetThresholdMs(ms))
+                DebugChannelSend("{\"error\":\"threshold is 1..60000 ms\"}\n");
+            else DebugSchedulerWatchdogStatus();
+        }
+        else DebugChannelSend("{\"error\":\"usage: sched watchdog on|off|reset|status|dump|threshold <ms>\"}\n");
     }
     else if(StrStartsWith(cmd,"sched lock-stats ")){
         const char* a=cmd+sizeof("sched lock-stats ")-1;
