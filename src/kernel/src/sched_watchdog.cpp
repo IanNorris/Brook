@@ -489,8 +489,18 @@ void SelfTestThread(void*)
     const uint32_t hardMs = Load(g_hardMs);
     KPrintf("SCHED_WATCHDOG_SELFTEST stalling cpu %u for %u ms (hard %u ms)\n",
             SmpCurrentCpuIndex(), hardMs + 3000, hardMs);
+    const uint64_t before = NowNs();
     SchedWatchdogTestStall(hardMs + 3000);
-    KPrintf("SCHED_WATCHDOG_SELFTEST stall returned (no escalation)\n");
+    const uint64_t after = NowNs();
+    KPrintf("SCHED_WATCHDOG_SELFTEST stall returned after %lu ms (no escalation), events %lu\n",
+            (unsigned long)((after - before) / NsPerMs), (unsigned long)__atomic_load_n(&g_sequence, __ATOMIC_ACQUIRE));
+    for (uint32_t c = 0; c < SmpGetCpuCount() && c < MAX_CPUS; ++c) {
+        const auto& st = g_cpu[c];
+        KPrintf("SCHED_WATCHDOG_SELFTEST cpu %u idle %u progress_age_ms %lu tick_age_ms %lu scan_age_ms %lu reported %lu\n",
+                c, unsigned(Load(st.idle)), (unsigned long)((after - Load(st.progressNs)) / NsPerMs),
+                (unsigned long)((after - Load(st.lastTickNs)) / NsPerMs),
+                (unsigned long)((after - Load(st.lastScanNs)) / NsPerMs), (unsigned long)Load(st.reportedNs));
+    }
 }
 } // namespace
 

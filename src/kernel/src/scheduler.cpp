@@ -334,6 +334,8 @@ uint64_t SchedulerContextSwitchGeneration(unsigned cpu){
     return cpu<SCHED_MAX_CPUS?__atomic_load_n(&g_contextSwitchGeneration[cpu].value,__ATOMIC_RELAXED):~uint64_t(0);
 }
 static void ContextSwitchCommitted(unsigned cpu){
+    // Every dispatch path (DoSwitch, exit, first dispatch) passes here with IF=0.
+    SchedWatchdogProgress();
     const auto old=SchedulerContextSwitchGeneration(cpu);
     if(old!=~uint64_t(0))__atomic_store_n(&g_contextSwitchGeneration[cpu].value,old+1,__ATOMIC_RELAXED);
 }
@@ -2230,7 +2232,6 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
                      bool holdingReadyLock = false)
 {
     __asm__ volatile("cli");
-    SchedWatchdogProgress();
 
     // Use-after-free / corruption guard.  Both pointers must be canonical
     // kernel-half addresses pointing at a live Process struct.  If a stale
