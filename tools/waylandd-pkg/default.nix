@@ -234,7 +234,9 @@ in stdenv.mkDerivation {
     DECO_XML=${wayland-protocols}/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
     FS_XML=${wayland-protocols}/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml
     VP_XML=${wayland-protocols}/share/wayland-protocols/stable/viewporter/viewporter.xml
-    DMABUF_XML=${wayland-protocols}/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml
+    # The stable linux-dmabuf-v1.xml carries the same zwp_* interface names as the unstable file, but
+    # it is the one wayland-protocols keeps current (v6 arrives there; unstable stays at v5).
+    DMABUF_XML=${wayland-protocols}/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml
     TEXT_XML=${wayland-protocols}/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml
     RELATIVE_XML=${wayland-protocols}/share/wayland-protocols/unstable/relative-pointer/relative-pointer-unstable-v1.xml
     CONSTRAINTS_XML=${wayland-protocols}/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml

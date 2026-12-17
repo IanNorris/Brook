@@ -6381,11 +6381,29 @@ static void params_create_immed(struct wl_client *c, struct wl_resource *r,
     params_make_buffer(c, r, buffer_id, width, height, format, flags);
 }
 
+/* v6: the client names the device it will sample the buffer on. Brook has a single import path
+ * per client (see dmabuf_feedback_device), so the hint cannot change the outcome; it is only
+ * validated, as the protocol requires. (Needs wayland-protocols 1.49+; older pins stop at v5.) */
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+#define BROOK_DMABUF_VERSION 6
+static void params_set_sampling_device(struct wl_client *c, struct wl_resource *r, struct wl_array *device)
+{
+    (void)c;
+    if (device->size != sizeof(dev_t))
+        wl_resource_post_error(r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DEV_T_SIZE,
+                               "sampling device must be exactly one dev_t");
+}
+#else
+#define BROOK_DMABUF_VERSION 5
+#endif
 static const struct zwp_linux_buffer_params_v1_interface params_impl = {
     .destroy      = params_destroy,
     .add          = params_add,
     .create       = params_create,
     .create_immed = params_create_immed,
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+    .set_sampling_device = params_set_sampling_device,
+#endif
 };
 
 static void params_resource_destroy(struct wl_resource *r)
@@ -6496,7 +6514,10 @@ static void dmabuf_send_feedback(struct wl_resource *fb)
     wl_array_init(&dev);
     uint64_t *dp = wl_array_add(&dev, sizeof(uint64_t));
     if (dp) *dp = dmabuf_feedback_device(wl_resource_get_client(fb));
-    zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
+    /* v5 and older: main_device first. v6 deprecates it ("no longer sent"): clients take the
+     * device from the tranche that carries the sampling flag instead. */
+    const int sends_main_device = wl_resource_get_version(fb) < 6;
+    if (sends_main_device) zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
 
     /* One tranche targeting the same device, all formats in the table. */
     zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(fb, &dev);
@@ -6507,7 +6528,14 @@ static void dmabuf_send_feedback(struct wl_resource *fb)
         if (ip) *ip = (uint16_t)i;
     }
     zwp_linux_dmabuf_feedback_v1_send_tranche_formats(fb, &idx);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb, 0);
+    /* v6 requires every tranche to set at least one flag, and at least one tranche to carry
+     * sampling. Ours is the only tranche and the compositor does sample from it. The scanout
+     * hint is not offered: Brook's scanout path is not driven by client allocation. */
+    uint32_t tranche_flags = 0;
+#ifdef ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION
+    if (!sends_main_device) tranche_flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING;
+#endif
+    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb, tranche_flags);
     zwp_linux_dmabuf_feedback_v1_send_tranche_done(fb);
     zwp_linux_dmabuf_feedback_v1_send_done(fb);
 
@@ -6553,10 +6581,11 @@ static void dmabuf_bind(struct wl_client *client, void *data, uint32_t version,
                         uint32_t id)
 {
     (void)data;
-    /* Advertise up to v4 — v4 enables get_default_feedback, which is how Mesa's
-     * Wayland EGL platform discovers the render node (main_device). Without it
-     * Mesa can't find the GPU and falls back to Zink/swrast. */
-    uint32_t use = version < 4 ? version : 4;
+    /* v4 enables get_default_feedback, which is how Mesa's Wayland EGL platform discovers the
+     * render node. Without it Mesa can't find the GPU and falls back to Zink/swrast. v5 only
+     * tightens client obligations (plane modifiers must match; Brook takes plane 0 only). v6
+     * moves the device from main_device to a sampling-flag tranche, see dmabuf_send_feedback. */
+    uint32_t use = version < BROOK_DMABUF_VERSION ? version : BROOK_DMABUF_VERSION;
     nv_dmabuf_open();   /* late renderD130 (no-op once open or when not wanted) */
     struct wl_resource *r = wl_resource_create(
         client, &zwp_linux_dmabuf_v1_interface, (int)use, id);
@@ -6611,7 +6640,7 @@ static int create_globals(void)
     if (!wl_global_create(g_display, &wp_fractional_scale_manager_v1_interface, 1, NULL, fractional_bind)) return 0;
     if (!wl_global_create(g_display, &wl_subcompositor_interface, 1, NULL, subcomp_bind)) return 0;
     if (!wl_global_create(g_display, &wl_data_device_manager_interface, 3, NULL, ddm_bind)) return 0;
-    if (!wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, 4, NULL, dmabuf_bind)) return 0;
+    if (!wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, BROOK_DMABUF_VERSION, NULL, dmabuf_bind)) return 0;
     return 1;
 }
 
