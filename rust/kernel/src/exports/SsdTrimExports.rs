@@ -151,7 +151,10 @@ pub unsafe extern "C" fn brook_rust_storage_trim_request_parse(
     //   readable_bytes, not assumed;
     // - the slice borrows `text`, a by-value parameter, so it cannot outlive this call.
     // FACADE: src/kernel/src/rust_facade/SsdTrimPlan.h#SsdTrimParseRequest
-    let bytes = unsafe { ForeignBoundary::readable_bytes(&text) }.unwrap_or(&[]);
+    // A refused buffer (null with a length, or an overflowing range) is a refusal, not an empty file.
+    let Ok(bytes) = (unsafe { ForeignBoundary::readable_bytes(&text) }) else {
+        return RequestRefused;
+    };
     match parse_request(bytes) {
         Some(SsdTrimRequest {
             run,

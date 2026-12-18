@@ -32,7 +32,7 @@ inline TrimRange FromRustRange(BrookRustTrimRange range) {
 inline bool SsdTrimParseRequest(const char* input, uint32_t bytes, SsdTrimRequest& out) {
     const BrookRustForeignBytes text{reinterpret_cast<const uint8_t*>(input), size_t{bytes}};
     const BrookRustSsdTrimRequestResult result = brook_rust_storage_trim_request_parse(text);
-    out = result.succeeded ? SsdTrimRequest{result.run, result.minimumMiB, result.maximumMiB} : SsdTrimRequest{};
+    out = result.succeeded ? SsdTrimRequest{result.run, result.minimum_mib, result.maximum_mib} : SsdTrimRequest{};
     return result.succeeded;
 }
 
