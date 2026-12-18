@@ -110,6 +110,11 @@ void AddressSpaceRef(AddressSpaceState* space);
 bool AddressSpaceTryRef(AddressSpaceState* space);
 // Final release queues destruction to process context; never performs FS I/O.
 void AddressSpaceUnref(AddressSpaceState* space);
+// Fault guard (fault_guard.cpp): call `visit` for every published space under
+// the registry lock, whose holders keep each root frame live. Try-acquire only
+// (interrupt context): false, with no visits, when the lock is busy. The
+// visitor must not block, allocate or take the registry lock.
+bool AddressSpaceVisitPublished(void (*visit)(AddressSpaceState* space, void* context), void* context);
 // Execute at most one queued finalizer, exclusively from process context.
 bool ProcessCleanupStep();
 void ProcessStartCleanupWorker();

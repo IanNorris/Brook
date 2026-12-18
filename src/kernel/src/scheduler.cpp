@@ -4,6 +4,7 @@
 #endif
 #include "core_autodump.h"
 #include "sched_watchdog.h"
+#include "fault_guard.h"
 #include "resource_limits.h"
 #include "process_fs.h"
 #include "user_copy.h"
@@ -2468,6 +2469,9 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
     if (oldProc != newProc)
         __atomic_and_fetch(&oldProc->tlbCpuMask, ~(1ULL << cpu), __ATOMIC_RELEASE);
 
+    // Fault guard: breadcrumb the address-space change and refuse a root that
+    // would fault on load (a triple fault: reset, nothing logged).
+    FaultGuardBeforeLoad(cpu, oldProc, newProc, false);
     // Update per-CPU currentCr3 so TLB shootdown can determine which CPUs
     // are running a given address space (critical for CoW fork correctness).
     SmpSetCurrentCr3(cpu, newProc->savedCtx.cr3);
@@ -3244,6 +3248,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     // actually running `next` could be wrongly "forgiven" (its stale CR3 not
     // matching the shootdown target), leaving a stale writable COW TLB entry —
     // a COW double-free / UAF. DoSwitch updates this; this exit path must too.
+    FaultGuardBeforeLoad(cpu, proc, next, true);
     SmpSetCurrentCr3(cpu, next->savedCtx.cr3);
     g_perCpu[cpu].sliceStartTick = ApicTickCount();
     GdtSetTssRsp0ForCpu(cpu, next->kernelStackTop);
@@ -3325,6 +3330,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     SchedLockReleaseRaw(g_readyLock);
     __atomic_or_fetch(&first->tlbCpuMask, 1ULL << cpu, __ATOMIC_RELEASE);
     __atomic_or_fetch(AddressSpaceTlbMaskPtr(first), 1ULL << cpu, __ATOMIC_RELEASE);
+    FaultGuardBeforeLoad(cpu, nullptr, first, false);
     SmpSetCurrentCr3(cpu, first->savedCtx.cr3);  // keep tracking in sync (see exit path)
     g_perCpu[cpu].sliceStartTick = ApicTickCount();
     GdtSetTssRsp0ForCpu(cpu, first->kernelStackTop);
@@ -3385,6 +3391,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     SchedLockReleaseRaw(g_readyLock);
     __atomic_or_fetch(&first->tlbCpuMask, 1ULL << cpu, __ATOMIC_RELEASE);
     __atomic_or_fetch(AddressSpaceTlbMaskPtr(first), 1ULL << cpu, __ATOMIC_RELEASE);
+    FaultGuardBeforeLoad(cpu, nullptr, first, false);
     SmpSetCurrentCr3(cpu, first->savedCtx.cr3);  // keep tracking in sync (see exit path)
     g_perCpu[cpu].sliceStartTick = ApicTickCount();
     GdtSetTssRsp0ForCpu(cpu, first->kernelStackTop);

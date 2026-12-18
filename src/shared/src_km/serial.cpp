@@ -240,10 +240,29 @@ uint32_t SerialTailSnapshot(char* out, uint32_t capacity)
     return used;
 }
 
+// Set by a fault path that halts only its own CPU (#DF, #MC; fault_guard.h)
+// while the others keep running: from then on output that a declared panic
+// silences or sends only to the UART is still appended to the in-memory tail,
+// so lastlog (and the RAM stall record) can carry it off the machine. Never
+// cleared; the machine is going down.
+static volatile uint8_t g_tailAfterPanic;
+void SerialTailKeepAfterPanic() { __atomic_store_n(&g_tailAfterPanic, uint8_t(1), __ATOMIC_RELEASE); }
+bool SerialTailOnlyAfterPanic()
+{
+    return __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_tailAfterPanic, __ATOMIC_ACQUIRE);
+}
+static inline void SerialTailAppend(char c)
+{
+    g_serialTail[__atomic_fetch_add(&g_serialTailHead, 1, __ATOMIC_RELAXED) & (kSerialTailBytes - 1)] = c;
+}
+
 void SerialPutChar(char c)
 {
-    if (__atomic_load_n(&g_panicInProgress,__ATOMIC_ACQUIRE)) return;
-    g_serialTail[__atomic_fetch_add(&g_serialTailHead, 1, __ATOMIC_RELAXED) & (kSerialTailBytes - 1)] = c;
+    if (__atomic_load_n(&g_panicInProgress,__ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&g_tailAfterPanic, __ATOMIC_ACQUIRE)) SerialTailAppend(c);
+        return;
+    }
+    SerialTailAppend(c);
 #ifdef __BROOK_KERNEL__
     if (__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE)) return;
 #endif
@@ -268,6 +287,7 @@ void SerialPutChar(char c)
 static PanicSerialState g_panicSerialState;
 void SerialPanicBegin() { __atomic_store_n(&g_panicInProgress,1,__ATOMIC_RELEASE); }
 void SerialPanicPutChar(char c) {
+    if (__atomic_load_n(&g_tailAfterPanic, __ATOMIC_ACQUIRE)) SerialTailAppend(c);
     struct Port {
         bool ready() {return (inb(COM1_LSR)&0x20)!=0;}
         void write(uint8_t b) {outb(COM1_DATA,b);}
@@ -295,7 +315,11 @@ volatile bool g_hotLogQuiet = false;
 void SerialPuts(const char* str)
 {
     if (!str) return;
-    if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) {
+        // Tail only, unlocked: the lock may belong to the halted CPU.
+        if (__atomic_load_n(&g_tailAfterPanic, __ATOMIC_ACQUIRE)) while (*str) SerialTailAppend(*str++);
+        return;
+    }
     SerialLockAcquire();
     while (*str) SerialPutChar(*str++);
     SerialLockRelease();
@@ -484,8 +508,16 @@ void SerialVPrintf(const char* fmt, __builtin_va_list args)
 
 void SerialPrintf(const char* fmt, ...)
 {
-    if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return;
     __builtin_va_list args;
+    if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) {
+        // Tail only, unlocked (SerialPutChar appends while panicking only
+        // when the tail is kept): the lock may belong to the halted CPU.
+        if (!__atomic_load_n(&g_tailAfterPanic, __ATOMIC_ACQUIRE)) return;
+        __builtin_va_start(args, fmt);
+        SerialVPrintf(fmt, args);
+        __builtin_va_end(args);
+        return;
+    }
     __builtin_va_start(args, fmt);
     SerialLockAcquire();
     SerialVPrintf(fmt, args);

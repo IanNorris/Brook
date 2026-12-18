@@ -145,6 +145,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "stall_watch.h"
 #include "stall_record.h"
 #include "sched_watchdog.h"
+#include "fault_guard.h"
 #include "cryptvol.h"
 #include "debug_brkvol.h"
 #include "boot_volume_key.h"
@@ -1700,6 +1701,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::DpIdleStart();
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
         brook::SchedWatchdogBootStart();  // stall watchdog on (100 ms) + RAM stall record
+        brook::FaultGuardBootStart();     // CR3 guard, 1 Hz descriptor/IST/PML4 checks, breadcrumbs
 #if defined(BROOK_REGISTER_TEST_HOOKS)
         brook::HardLockupQemuSelfTestStart();
 #endif

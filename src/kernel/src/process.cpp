@@ -45,6 +45,7 @@
 #include "string.h"
 #include "spinlock.h"
 #include "smp.h"
+#include "fault_guard.h"
 #include "apic.h"
 #include "cpu.h"
 #include "ksym_addrs.h"
@@ -1865,7 +1866,17 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     AddressSpaceState* previous = proc->addressSpace;
     UserFramebufferPublish(proc,nullptr,nullptr,0,0,0,0);
     PageTable kernelPt = VmmKernelCR3();
-    __asm__ volatile("mov %0, %%cr3" : : "r"(kernelPt.pml4.raw()) : "memory");
+    {
+        // Keep this CPU's tracked CR3 equal to the loaded one (TLB shootdown
+        // and the fault guard's root-free check read it), so pin the CPU.
+        uint64_t irq;
+        __asm__ volatile("pushfq; pop %0; cli" : "=r"(irq) :: "memory");
+        const uint32_t cpu = SmpCurrentCpuIndex();
+        FaultGuardExecRoot(cpu, proc->pid, previous ? previous->pageTable.pml4.raw() : 0);
+        SmpSetCurrentCr3(cpu, kernelPt.pml4.raw());
+        __asm__ volatile("mov %0, %%cr3" : : "r"(kernelPt.pml4.raw()) : "memory");
+        __asm__ volatile("push %0; popfq" :: "r"(irq) : "memory", "cc");
+    }
 #if defined(BROOK_RTX_PAIRING_RUNTIME)
     g_rtxPairingWorkerLease.Retire(proc->incarnation);
 #endif
