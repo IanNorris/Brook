@@ -2264,6 +2264,12 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ext2_options PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_options"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_large_ext2_geometry
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/large_ext2_geometry/main.cpp"
+        GOLDEN large_ext2_geometry)
+    target_compile_options(parity_large_ext2_geometry PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/large_ext2_geometry"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
     # inject argument parsing (task #49, the C-string example #103): C++ against Rust through the
     # facade, each string read from the end of a guarded page, and the facade against the golden.
     add_parity_test(NAME parity_inject_parse

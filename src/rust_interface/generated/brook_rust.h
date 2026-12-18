@@ -161,6 +161,22 @@ typedef int32_t BrookRustAcpiS5Result;
 #endif // __cplusplus
 
 /*
+ What a superblock classification concluded. The values follow the C++ enum order.
+ */
+enum BrookRustExt2HeaderState
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BrookRustExt2HeaderState_Invalid = 0,
+  BrookRustExt2HeaderState_NeedsCheck = 1,
+  BrookRustExt2HeaderState_Clean = 2,
+};
+#ifndef __cplusplus
+typedef int32_t BrookRustExt2HeaderState;
+#endif // __cplusplus
+
+/*
  Classification of the protective MBR; the numbers match the C++ `StrictMbrResult`.
  */
 enum BrookRustStrictMbrResult
@@ -322,6 +338,46 @@ typedef struct {
   uint32_t extra;
   bool succeeded;
 } BrookRustExt2EncodedTimestamp;
+
+typedef uint32_t BrookRustExt2BlockCount;
+
+typedef uint32_t BrookRustExt2GroupCount;
+
+/*
+ The geometry of a store, or the refusal. When `succeeded` is false the fields are zero.
+ */
+typedef struct {
+  BrookRustExt2BlockCount blocks;
+  BrookRustExt2GroupCount groups;
+  BrookRustByteCount descriptor_bytes;
+  BrookRustExt2BlockCount descriptor_blocks;
+  bool succeeded;
+} BrookRustExt2GeometryMakeResult;
+
+typedef uint32_t BrookRustExt2GroupNumber;
+
+typedef uint32_t BrookRustExt2BlockNumber;
+
+/*
+ The free blocks of a group. When `succeeded` is false the fields are zero.
+ */
+typedef struct {
+  BrookRustExt2BlockNumber first;
+  BrookRustExt2BlockNumber end;
+  bool succeeded;
+} BrookRustExt2GroupBoundsResult;
+
+/*
+ A classified superblock: the geometry it describes and the state it is in. An `Invalid`
+ outcome carries zero geometry.
+ */
+typedef struct {
+  BrookRustExt2BlockCount blocks;
+  BrookRustExt2GroupCount groups;
+  BrookRustByteCount descriptor_bytes;
+  BrookRustExt2BlockCount descriptor_blocks;
+  BrookRustExt2HeaderState outcome;
+} BrookRustExt2ClassifyHeaderResult;
 
 /*
  A text writer's state coming out; unchanged from the input when `succeeded` is false.
@@ -531,10 +587,6 @@ typedef uint64_t BrookRustVideoMemoryPhysicalAddress;
 
 typedef uint64_t BrookRustPageCount;
 
-typedef uint32_t BrookRustExt2BlockNumber;
-
-typedef uint32_t BrookRustExt2GroupNumber;
-
 typedef uint64_t BrookRustMicroseconds;
 
 typedef uint64_t BrookRustMilliseconds;
@@ -613,6 +665,45 @@ BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(
 
 BrookRustExt2EncodedTimestamp brook_rust_file_systems_ext2_extended_time_encode(BrookRustSecondsSinceEpoch seconds,
                                                                                 BrookRustNanoseconds nanoseconds);
+
+BrookRustExt2GeometryMakeResult brook_rust_file_systems_ext2_geometry_make(BrookRustExt2BlockCount blocks);
+
+bool brook_rust_file_systems_ext2_geometry_has_backup(BrookRustExt2GroupNumber group);
+
+BrookRustExt2GroupBoundsResult brook_rust_file_systems_ext2_geometry_group_bounds(BrookRustExt2BlockCount blocks,
+                                                                                  BrookRustExt2GroupCount groups,
+                                                                                  BrookRustByteCount descriptor_bytes,
+                                                                                  BrookRustExt2BlockCount descriptor_blocks,
+                                                                                  BrookRustExt2GroupNumber group);
+
+/*
+ Classifies a superblock lent by C++. `superblock` must hold exactly one superblock, and
+ `expected_uuid` the 16 identity bytes; `expected_bytes` is the partition's byte size.
+
+ # Safety
+ `superblock` and `expected_uuid` each satisfy the `ForeignBytes` contract for this call: if
+ its pointer is non-null, it points into one live allocation readable for its length of
+ initialized bytes, and nothing writes those bytes until this function returns.
+ */
+BrookRustExt2ClassifyHeaderResult brook_rust_file_systems_ext2_geometry_classify_header(BrookRustForeignBytes superblock,
+                                                                                        BrookRustByteCount expected_bytes,
+                                                                                        BrookRustForeignBytes expected_uuid);
+
+/*
+ Checks one group descriptor lent by C++ against the geometry and inode count.
+
+ # Safety
+ `descriptor` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null,
+ it points into one live allocation readable for its length of initialized bytes, and nothing
+ writes those bytes until this function returns.
+ */
+bool brook_rust_file_systems_ext2_geometry_group_descriptor_valid(BrookRustExt2BlockCount blocks,
+                                                                  BrookRustExt2GroupCount groups,
+                                                                  BrookRustByteCount descriptor_bytes,
+                                                                  BrookRustExt2BlockCount descriptor_blocks,
+                                                                  BrookRustExt2GroupNumber group,
+                                                                  uint32_t inodes_per_group,
+                                                                  BrookRustForeignBytes descriptor);
 
 /*
  Parses the option text in `value` as a decimal in `low..=high`; returns `fallback` for anything

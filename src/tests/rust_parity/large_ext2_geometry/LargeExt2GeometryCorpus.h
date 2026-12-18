@@ -78,38 +78,63 @@ inline void PutGeometry(golden::Record& record, const LargeExt2Geometry& geometr
     record.U32(geometry.blocks).U32(geometry.groups).U32(geometry.descriptorBytes).U32(geometry.descriptorBlocks);
 }
 
-// Record = helper, the helper's inputs, then its outcome. Bounds are written as zero when the call
-// fails: the header leaves them unspecified on failure, so only success is observable.
-inline golden::Record CaseRecord(const Case& input, const Outcome& outcome) {
+// Record = helper, then the helper's inputs. Parity reports the inputs of a failing case with this.
+inline golden::Record InputsRecord(const Case& input) {
     golden::Record record;
     record.U8(static_cast<uint8_t>(input.helper));
     switch (input.helper) {
     case Helper::GeometryMake:
-        record.U32(input.blocks).Bool(outcome.ok);
-        PutGeometry(record, outcome.geometry);
+        record.U32(input.blocks);
         break;
     case Helper::HasBackup:
-        record.U32(input.group).Bool(outcome.ok);
+        record.U32(input.group);
         break;
     case Helper::GroupBounds:
         PutGeometry(record, input.geometry);
-        record.U32(input.group).Bool(outcome.ok);
-        record.U64(outcome.ok ? outcome.first : 0).U64(outcome.ok ? outcome.end : 0);
+        record.U32(input.group);
         break;
     case Helper::ClassifyHeader:
         LentRecord(record, input.first);
         record.U64(input.expectedBytes);
         LentRecord(record, input.uuid);
-        record.U8(outcome.state);
-        PutGeometry(record, outcome.geometry);
         break;
     case Helper::GroupDescriptorValid:
         PutGeometry(record, input.geometry);
         record.U32(input.group).U32(input.inodesPerGroup);
         LentRecord(record, input.first);
+        break;
+    }
+    return record;
+}
+
+// Appends the helper's outcome. Bounds are written as zero when the call fails: the header leaves
+// them unspecified on failure, so only success is observable.
+inline void AppendOutcome(golden::Record& record, Helper helper, const Outcome& outcome) {
+    switch (helper) {
+    case Helper::GeometryMake:
+        record.Bool(outcome.ok);
+        PutGeometry(record, outcome.geometry);
+        break;
+    case Helper::HasBackup:
+        record.Bool(outcome.ok);
+        break;
+    case Helper::GroupBounds:
+        record.Bool(outcome.ok);
+        record.U64(outcome.ok ? outcome.first : 0).U64(outcome.ok ? outcome.end : 0);
+        break;
+    case Helper::ClassifyHeader:
+        record.U8(outcome.state);
+        PutGeometry(record, outcome.geometry);
+        break;
+    case Helper::GroupDescriptorValid:
         record.Bool(outcome.ok);
         break;
     }
+}
+
+inline golden::Record CaseRecord(const Case& input, const Outcome& outcome) {
+    golden::Record record = InputsRecord(input);
+    AppendOutcome(record, input.helper, outcome);
     return record;
 }
 

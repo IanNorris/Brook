@@ -23,6 +23,9 @@ static_assert(std::is_same_v<BrookRustSecondsSinceEpoch, int64_t>);
 static_assert(std::is_same_v<BrookRustExt2BlockNumber, uint32_t>);
 // Group numbers divide the 32-bit block count, so they are 32 bits as well.
 static_assert(std::is_same_v<BrookRustExt2GroupNumber, uint32_t>);
+// Counts of ext2 blocks and groups, 32 bits like the superblock fields they come from.
+static_assert(std::is_same_v<BrookRustExt2BlockCount, uint32_t>);
+static_assert(std::is_same_v<BrookRustExt2GroupCount, uint32_t>);
 
 int main() {
     const BrookRustPageCount pages = 3;

@@ -3,4 +3,6 @@
 #![forbid(unsafe_code)]
 
 #[allow(non_snake_case)]
+pub mod Ext2Geometry;
+#[allow(non_snake_case)]
 pub mod Ext2OnDiskLayout;
