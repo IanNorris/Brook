@@ -74,6 +74,9 @@ bool NvGlassIsSecondary(const OutputBackendOps* backend);
 // Whether the head's accepted Glass frame is `serial` (Busy: lock contended).
 NvGlassRetained NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
 bool NvGlassDirectAvailable();
+// Who armed the direct-scanout admission and why it was last disarmed.
+struct NvGlassDirectProvenance { const char* armedBy; const char* lastDisarm; uint64_t arms, disarms; bool bootArmPending, everUsed; };
+NvGlassDirectProvenance NvGlassDirectProvenanceRead();
 // fullscreenCopy (T34 light present): a sibling present whose skipped head
 // shows a fullscreen CE copy rather than a client scanout; offer is then 0.
 struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; bool fullscreenCopy = false; };

@@ -3377,17 +3377,23 @@ int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::Brook
         using nvdisp::DirectAdmissionPhase;
         static_assert(unsigned(DirectAdmissionPhase::Uncertain)==BROOK_GPU_NV_DIRECT_UNCERTAIN);
         static_assert(NvGlassHeads==decltype(g_standby)::kHeads);
+        const uint64_t disarmsBefore=g_directAdmission.disarms;
         g_directAdmission.RefreshDisplay(owner,display,usable,held,uncertain,replacements,now,
             g_standby,unavailable,NvGlassPausedHeadMask(),DpIdleBlankedAux()!=~0u,
             [](unsigned h){return NvGlassUsableLocked(h) && StandbyOps{}.Eligible(h);});
+        if(g_directAdmission.disarms!=disarmsBefore)
+            KPrintf("nv-display: direct scanout disarmed: %s\n",nvdisp::DirectDisarmName(g_directAdmission.lastDisarm));
         if(observer && observer!=owner)return -116;
         int64_t rc=0;
         if(observer && provisioned) {
             g_directAdmission.Observe(observer,display);
             // An explicit legacy boot On still enables the first matching
             // renderer. A manual Off or a lost owner never rearms it.
-            if(g_directAdmission.allowBootOn)
-                (void)g_directAdmission.Enable(owner,display,usable,held,uncertain);
+            if(g_directAdmission.allowBootOn &&
+               g_directAdmission.Enable(owner,display,usable,held,uncertain,nvdisp::DirectArm::Boot))
+                KPrintf("nv-display: direct scanout armed by the boot trial for renderer %lx (generation %lu); "
+                        "`nv-aux direct-scanout off` disarms it\n",(unsigned long)owner,
+                        (unsigned long)g_directAdmission.generation);
         }
         if(mode==1 && (!provisioned || !g_directAdmission.Enable(owner,display,usable,held,uncertain)))
             rc=provisioned ? -16 : -19;
@@ -3399,6 +3405,16 @@ int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::Brook
     }();
     NvAuxRelease(lock);
     return result;
+}
+
+NvGlassDirectProvenance NvGlassDirectProvenanceRead() {
+    NvAuxLock* lock=NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const auto& a=g_directAdmission;
+    const NvGlassDirectProvenance p{nvdisp::DirectArmName(a.armedBy),nvdisp::DirectDisarmName(a.lastDisarm),
+                                    a.arms,a.disarms,a.allowBootOn,a.everUsed};
+    NvAuxRelease(lock);
+    return p;
 }
 
 static uint64_t DirectOfferLocked(uint32_t head, int8_t slot, uint64_t owner) {

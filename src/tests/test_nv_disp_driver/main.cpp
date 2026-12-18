@@ -305,6 +305,40 @@ static void TestDirectLiveAdmission(){
     g.d->Quiesce();
 }
 
+// T34: the boot trial armed direct scanout for BG3's first launch; the first
+// standby after use left it Uncertain. Status must name both.
+static void TestDirectProvenance() {
+    DirectAdmission boot;
+    boot.Observe(7,8);
+    assert(boot.armedBy==DirectArm::None && boot.lastDisarm==DirectDisarm::None);
+    assert(boot.Enable(7,8,3,0,0,DirectArm::Boot));
+    assert(boot.armedBy==DirectArm::Boot && boot.arms==1 && !boot.allowBootOn);
+    boot.NoteClient(0);
+    boot.Refresh(7,8,0,0,0,0,600000);   // both heads in standby after use
+    assert(boot.phase==DirectAdmissionPhase::Uncertain && boot.lastDisarm==DirectDisarm::Unusable && boot.disarms==1);
+    assert(!boot.Enable(7,8,3,0,0));    // Uncertain is never revived
+    boot.Refresh(7,8,3,0,0,0,600100);
+    assert(boot.disarms==1);            // no double count once Uncertain
+
+    DirectAdmission owner;
+    owner.Observe(7,8);
+    assert(owner.Enable(7,8,3,0,0));
+    assert(owner.armedBy==DirectArm::Manual);
+    owner.NoteClient(1);
+    owner.Refresh(9,8,3,0,0,0,10);
+    assert(owner.lastDisarm==DirectDisarm::OwnerChanged);
+
+    DirectAdmission manual;
+    manual.Observe(7,8);
+    assert(manual.Enable(7,8,3,0,0));
+    manual.Disable(5);                  // unused: straight to Off
+    assert(manual.phase==DirectAdmissionPhase::Off && manual.lastDisarm==DirectDisarm::Manual && manual.disarms==1);
+    manual.Disable(6);                  // already off: nothing to record
+    assert(manual.disarms==1);
+    assert(!strcmp(DirectDisarmName(DirectDisarm::Unusable),"heads unusable (standby, unplug or recovery) while used"));
+    assert(!strcmp(DirectArmName(DirectArm::Boot),"boot trial"));
+}
+
 static void TestDirectStandbyBeforeFirstClient() {
     DirectAdmission initial;
     initial.Observe(7,8);
@@ -1885,7 +1919,7 @@ int main(){
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
     TestOutput0();TestBothOutputs();TestDirectClientAndSibling(false);TestDirectClientAndSibling(true);
-    TestDirectLiveAdmission();TestDirectStandbyBeforeFirstClient();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
+    TestDirectLiveAdmission();TestDirectProvenance();TestDirectStandbyBeforeFirstClient();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();
     puts("test_nv_disp_driver: ok");return 0;
 }

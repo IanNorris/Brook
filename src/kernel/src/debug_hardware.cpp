@@ -974,6 +974,13 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap,DpAuxResult* operati
             r.text(","); r.field("replaced_and_retired_heads", status.replacedAndRetiredHeads);
             r.text(","); r.field("held_heads", status.heldHeads);
         }
+        const auto prov=NvGlassDirectProvenanceRead();
+        r.text(",\"armed_by\":"); r.quoted(prov.armedBy);
+        r.text(",\"last_disarm\":"); r.quoted(prov.lastDisarm);
+        r.text(","); r.field("arms", prov.arms);
+        r.text(","); r.field("disarms", prov.disarms);
+        r.text(",\"boot_arm_pending\":"); r.text(prov.bootArmPending?"true":"false");
+        r.text(",\"ever_used\":"); r.text(prov.everUsed?"true":"false");
         r.text("}\n"); r.send();
         return true;
     }

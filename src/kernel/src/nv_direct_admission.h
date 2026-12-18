@@ -6,6 +6,30 @@ namespace brook::nvdisp {
 
 enum class DirectAdmissionPhase : uint32_t { Off, On, Draining, Uncertain };
 
+// Provenance for `nv-aux direct-scanout status`. T34: the boot trial arm
+// (allowBootOn) put BG3 on client scanout at ~20 Hz from the first launch
+// after boot (26.8 upd/s, 22 ms empty per update) until the first display
+// standby made the used policy Uncertain (Unusable below), after which the
+// same process ran at ~51 upd/s. Every T32c arm started after a standby, so
+// none saw it. Without the arm and disarm causes this was invisible.
+enum class DirectArm : uint8_t { None, Boot, Manual };
+enum class DirectDisarm : uint8_t { None, Manual, OwnerChanged, Unusable, ClientLost, DrainTimeout, Drained };
+constexpr const char* DirectArmName(DirectArm a) {
+    return a == DirectArm::Boot ? "boot trial" : a == DirectArm::Manual ? "manual" : "none";
+}
+constexpr const char* DirectDisarmName(DirectDisarm d) {
+    switch (d) {
+    case DirectDisarm::None: return "none";
+    case DirectDisarm::Manual: return "manual off";
+    case DirectDisarm::OwnerChanged: return "renderer or display changed";
+    case DirectDisarm::Unusable: return "heads unusable (standby, unplug or recovery) while used";
+    case DirectDisarm::ClientLost: return "client buffer state lost";
+    case DirectDisarm::DrainTimeout: return "drain timed out";
+    case DirectDisarm::Drained: return "drained";
+    }
+    return "unknown";
+}
+
 struct DirectAdmission {
     DirectAdmissionPhase phase=DirectAdmissionPhase::Off;
     uint64_t generation=0, owner=0, display=0, started=0;
@@ -13,16 +37,21 @@ struct DirectAdmission {
     uint32_t affected=0, confirmed=0;
     bool allowBootOn=true;
     bool everUsed=false, standbyPending=false;
+    DirectArm armedBy=DirectArm::None;
+    DirectDisarm lastDisarm=DirectDisarm::None;
+    uint64_t arms=0, disarms=0;
 
     bool Admit(uint64_t current,uint64_t layout) const {
         return phase==DirectAdmissionPhase::On && !standbyPending && current && current==owner && layout==display;
     }
     void Observe(uint64_t current,uint64_t layout) { observer=current; observerDisplay=layout; }
-    bool Enable(uint64_t current,uint64_t layout,uint32_t usable,uint32_t held,uint32_t uncertain) {
+    bool Enable(uint64_t current,uint64_t layout,uint32_t usable,uint32_t held,uint32_t uncertain,
+                DirectArm by=DirectArm::Manual) {
         if(Admit(current,layout))return true;
         if(phase!=DirectAdmissionPhase::Off || !current || !layout || current!=observer ||
            layout!=observerDisplay || !usable || held || uncertain)return false;
         allowBootOn=false;
+        armedBy=by;++arms;
         ++generation;owner=current;display=layout;affected=confirmed=0;
         standbyPending=false;
         phase=DirectAdmissionPhase::On;
@@ -35,7 +64,9 @@ struct DirectAdmission {
         standbyPending=false;
         ++generation;confirmed=0;started=now;
         phase=affected?DirectAdmissionPhase::Draining:DirectAdmissionPhase::Off;
+        Disarmed(DirectDisarm::Manual);
     }
+    void Disarmed(DirectDisarm why) { lastDisarm=why; ++disarms; }
     uint64_t ReplacementTag(uint64_t current,uint64_t layout,uint32_t head,uint64_t observed) const {
         return phase==DirectAdmissionPhase::Draining && observed==generation &&
                current==owner && layout==display &&
@@ -76,14 +107,18 @@ struct DirectAdmission {
            (standbyPending && (held || uncertain)) || (affected&~usable) || (uncertain&affected)) {
             allowBootOn=false;
             standbyPending=false;
+            // A Draining policy was already disarmed (Manual); keep that cause.
+            if(phase==DirectAdmissionPhase::On)
+                Disarmed(current!=owner || layout!=display ? DirectDisarm::OwnerChanged :
+                         !usable || (affected&~usable) ? DirectDisarm::Unusable : DirectDisarm::ClientLost);
             phase=DirectAdmissionPhase::Uncertain;
             return;
         }
         standbyPending=false;
         if(phase!=DirectAdmissionPhase::Draining)return;
         confirmed=affected&replacements&~held;
-        if(now-started>=2000)phase=DirectAdmissionPhase::Uncertain;
-        else if(confirmed==affected)phase=DirectAdmissionPhase::Off;
+        if(now-started>=2000){phase=DirectAdmissionPhase::Uncertain;lastDisarm=DirectDisarm::DrainTimeout;}
+        else if(confirmed==affected){phase=DirectAdmissionPhase::Off;lastDisarm=DirectDisarm::Drained;}
     }
 };
 
