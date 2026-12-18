@@ -75,8 +75,8 @@ void ReadLent(brook::parity::RecordReader& reader, Lent& lent) {
     for (uint32_t index = 0; index < lent.size; index++) lent.bytes.push_back(reader.U8());
 }
 
-LargeExt2Geometry ReadGeometry(brook::parity::RecordReader& reader) {
-    LargeExt2Geometry geometry{};
+brook::LargeExt2Geometry ReadGeometry(brook::parity::RecordReader& reader) {
+    brook::LargeExt2Geometry geometry{};
     geometry.blocks = reader.U32();
     geometry.groups = reader.U32();
     geometry.descriptorBytes = reader.U32();

@@ -91,6 +91,9 @@ Brook formats and admits one profile, what `mke2fs -t ext2 -b 4096 -I 128 -O non
 
 The shared module keeps three things apart: `Ext2Format` (what ext2 defines), `ClassicProfile` (what Brook chose) and the structures. Each field is typed by its structure and value (`Field<Superblock, u16>`, block pointers as `Ext2BlockNumber`), and is read or written only through a view made once from exactly that structure's bytes, so no access can fail or hit the wrong structure. Views cover initialised bytes only: writers zero-fill a block and build in it, as the C++ does.
 
+## Block groups and sparse superblocks
+A volume is split into block groups of 32768 blocks; each group has a block bitmap, an inode bitmap, an inode table and its data blocks. The group descriptor table (one 32-byte descriptor per group) sits after the superblock. With `sparse_super`, only some groups keep a backup copy of the superblock and descriptor table: groups 0 and 1, and the groups whose numbers are powers of 3, 5 or 7. A backup copy takes the first block of its group, followed by the descriptor table. The data that survives a damaged primary superblock is therefore spread out, and a geometry check must skip those reserved blocks before it can call any block free. Brook's geometry (`Ext2Geometry`, task #44) derives group count and descriptor size from the block count, refuses more groups than Brook's policy limit, and computes each group's free range. The header check does not reconcile bitmaps or free counters; it only establishes that the metadata is local to its group.
+
 ## Extended timestamps
 The classic inode stores each time (`i_atime`, `i_ctime`, `i_mtime`, and `i_crtime` where present) as one 32-bit field of seconds since 1970-01-01 UTC. Linux reads that field as **signed**, so it covers December 1901 to January 2038 (the "year 2038 problem").
 

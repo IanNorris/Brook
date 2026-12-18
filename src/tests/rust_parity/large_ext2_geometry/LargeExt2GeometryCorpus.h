@@ -332,6 +332,9 @@ void ForEachRandomCase(golden::SplitMix64& random, uint64_t casesPerHelper, Visi
         std::array<uint8_t, UuidBytes> uuid{};
         for (uint32_t i = 0; i < UuidBytes; i++) uuid[i] = uint8_t(random.NextU32());
         std::vector<uint8_t> sb = ValidSuperblock(blocks, inodesPerGroup, uuid);
+        // Mostly clean; otherwise the state word the header classifies on, including bits it does not know.
+        const uint16_t states[] = {1, 1, 1, 0, 2, 3, 4, 0x8001};
+        PutU16(sb, 58, states[random.NextBelow(sizeof states / sizeof states[0])]);
         if (random.NextBelow(4) == 0) {
             const uint32_t offset = MutableSuperblockOffsets[random.NextBelow(sizeof MutableSuperblockOffsets / sizeof MutableSuperblockOffsets[0])];
             const uint32_t value = random.NextBelow(2) == 0 ? uint32_t(random.NextBelow(3)) : random.NextU32();
