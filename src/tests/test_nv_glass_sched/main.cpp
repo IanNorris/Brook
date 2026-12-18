@@ -22,6 +22,38 @@ static void TestLevels() {
            !strcmp(gl::InterleaveName(7), "unknown"));
     assert(strstr(gl::LiveResultName(gl::LiveResult::Refused), "next Glass start"));
     assert(strstr(gl::LiveResultName(gl::LiveResult::NoGroup), "next Glass start"));
+    assert(!strstr(gl::LiveResultName(gl::LiveResult::AppliedUnverified), "pending"));
+}
+
+static void TestReadbackClassification() {
+    using R = gl::Readback;
+    const auto on = gl::LevelsFor(true), off = gl::LevelsFor(false);
+    assert(gl::ClassifyReadback(true, 0) == R::Ok);
+    assert(gl::ClassifyReadback(false, gl::kRmStatusNotSupported) == R::Unsupported);
+    assert(gl::ClassifyReadback(false, 0x1f) == R::Failed);
+    // T34 on GSP-RM 570: SET accepted, GET_INTERLEAVE unsupported, GET_TIMESLICE ok.
+    gl::GroupOutcome t34;
+    t34.setAttempted = true; t34.setOk = true;
+    t34.interleave = R::Unsupported; t34.timeslice = R::Ok; t34.rm.timesliceUs = on.timesliceUs;
+    assert(gl::ClassifyGroup(t34, on) == gl::LiveResult::AppliedUnverified);
+    // A status query (no SET) on that firmware is not a refusal either.
+    gl::GroupOutcome q = t34; q.setAttempted = false;
+    assert(gl::ClassifyGroup(q, on) == gl::LiveResult::AppliedUnverified);
+    // The supported timeslice readback still catches a mismatch.
+    assert(gl::ClassifyGroup(t34, off) == gl::LiveResult::Mismatch);
+    // A refused SET wins, whatever the readback says.
+    gl::GroupOutcome refused = t34; refused.setOk = false;
+    assert(gl::ClassifyGroup(refused, on) == gl::LiveResult::Refused);
+    // Both readbacks ok and matching: verified.
+    gl::GroupOutcome full; full.setAttempted = true;
+    full.interleave = R::Ok; full.timeslice = R::Ok; full.rm = on;
+    assert(gl::ClassifyGroup(full, on) == gl::LiveResult::Applied);
+    full.rm.interleave = off.interleave;
+    assert(gl::ClassifyGroup(full, on) == gl::LiveResult::Mismatch);
+    // Worst group wins.
+    assert(gl::Worse(gl::LiveResult::Applied, gl::LiveResult::AppliedUnverified) == gl::LiveResult::AppliedUnverified);
+    assert(gl::Worse(gl::LiveResult::Refused, gl::LiveResult::Mismatch) == gl::LiveResult::Refused);
+    assert(gl::Worse(gl::LiveResult::AppliedUnverified, gl::LiveResult::Applied) == gl::LiveResult::AppliedUnverified);
 }
 
 static void TestLayout() {
@@ -134,6 +166,7 @@ static void TestLightHeads() {
 
 int main() {
     TestLevels();
+    TestReadbackClassification();
     TestLayout();
     TestStampWords();
     TestValidate();

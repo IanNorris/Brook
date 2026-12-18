@@ -331,17 +331,23 @@ struct GrCtx {
             return "set timeslice";
         return nullptr;
     }
-    // RM's own record of the group's levels (GET_INTERLEAVE_LEVEL, GET_TIMESLICE).
-    const char* ReadPriorityLevels(uint32_t client, uint32_t group, glass::PriorityLevels& out) {
+    // RM's own record of the group's levels, one control at a time: GSP-RM
+    // 570 lacks GET_INTERLEAVE_LEVEL but has GET_TIMESLICE, and one missing
+    // control must not hide the other. Each returns ok; api.status holds the
+    // RM status of a refusal.
+    bool ReadInterleave(uint32_t client, uint32_t group, uint32_t& out) {
         namespace rm = rm570;
         rm::NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS level = {};
-        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_GET_INTERLEAVE_LEVEL, &level, sizeof(level)))
-            return "get interleave";
+        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_GET_INTERLEAVE_LEVEL, &level, sizeof(level))) return false;
+        out = level.tsgInterleaveLevel;
+        return true;
+    }
+    bool ReadTimeslice(uint32_t client, uint32_t group, uint64_t& out) {
+        namespace rm = rm570;
         rm::NVA06C_CTRL_TIMESLICE_PARAMS slice = {};
-        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_GET_TIMESLICE, &slice, sizeof(slice)))
-            return "get timeslice";
-        out = {level.tsgInterleaveLevel, slice.timesliceUs};
-        return nullptr;
+        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_GET_TIMESLICE, &slice, sizeof(slice))) return false;
+        out = slice.timesliceUs;
+        return true;
     }
 
     // A render-node GR0 channel in an existing VAS. Both the grouped path

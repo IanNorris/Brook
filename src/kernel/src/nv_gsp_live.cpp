@@ -748,10 +748,18 @@ bool g_nvGlassImagePriority = false;
 // The last live priority change and RM's readback of the Glass group
 // (`nv-gsp glass priority status`). Written only under g_busy.
 struct GlassPriorityLive {
-    glass::LiveResult result = glass::LiveResult::NoChannel;
-    const char* stage = nullptr;
-    uint32_t chid = 0, group = 0, rm_status = 0, changes = 0, refusals = 0, groups = 0;
-    bool readback = false;
+    glass::LiveResult result = glass::LiveResult::NoChannel;   // last change (SET)
+    // The SET of the last change: the failing control and its RM status.
+    const char* set_stage = nullptr;
+    uint32_t set_status = 0;
+    // Our own record: the levels RM last accepted on every Glass group, and
+    // whether that came from a live change (else from group creation).
+    bool applied_live = false;
+    glass::PriorityLevels applied{};
+    // The newest readback of the first group, one entry per GET control.
+    glass::Readback interleave_rb = glass::Readback::NotRead, timeslice_rb = glass::Readback::NotRead;
+    uint32_t interleave_rb_status = 0, timeslice_rb_status = 0;
+    uint32_t chid = 0, group = 0, changes = 0, refusals = 0, groups = 0;
     glass::PriorityLevels rm{};
 };
 GlassPriorityLive g_glassPriorityLive;
@@ -4579,35 +4587,54 @@ glass::LiveResult GlassPriorityLiveApply(const bool* set) {
     auto& live = g_glassPriorityLive;
     if (!g_rmRunning || g_finiDone) return live.result = glass::LiveResult::Unavailable;
     const glass::PriorityLevels want = glass::LevelsFor(set ? *set : g_nvGlassPriority);
-    uint32_t groups = 0, failed = 0, mismatched = 0;
-    live.readback = false; live.stage = nullptr;
+    uint32_t groups = 0;
+    glass::LiveResult verdict = glass::LiveResult::Applied;
+    if (set) { live.set_stage = nullptr; live.set_status = 0; }
     for (uint32_t i = 0; i < nvd::kMaxChans; ++i) {
         auto& ch = nvd::g_chan[i];
         if (!ch.used || !ch.glass || !ch.s.h_priority_group) continue;
         const uint32_t group = ch.s.h_priority_group, client = ch.s.base;
-        const char* stage = nullptr;
-        glass::PriorityLevels rm{};
-        uint32_t status = 0;
-        const bool ok = NvdWithRm("glass priority", [&](auto& x, auto&, const ChipOps&) {
-            if (!ch.used || ch.s.h_priority_group != group) { stage = "channel closed"; return false; }
-            if (set) stage = x.SetPriorityLevels(client, group, want);
-            if (!stage) stage = x.ReadPriorityLevels(client, group, rm);
-            status = x.api.status;
-            return !stage;
+        glass::GroupOutcome g;
+        g.setAttempted = set != nullptr;
+        const char* setStage = nullptr;
+        uint32_t setStatus = 0, ilStatus = 0, tsStatus = 0;
+        bool open = true, ran = false;
+        (void)NvdWithRm("glass priority", [&](auto& x, auto&, const ChipOps&) {
+            ran = true;
+            if (!ch.used || ch.s.h_priority_group != group) { open = false; return false; }
+            if (set) {
+                setStage = x.SetPriorityLevels(client, group, want);
+                setStatus = x.api.status;
+                g.setOk = !setStage;
+            }
+            const bool il = x.ReadInterleave(client, group, g.rm.interleave);
+            ilStatus = il ? 0 : x.api.status;
+            g.interleave = glass::ClassifyReadback(il, ilStatus);
+            const bool ts = x.ReadTimeslice(client, group, g.rm.timesliceUs);
+            tsStatus = ts ? 0 : x.api.status;
+            g.timeslice = glass::ClassifyReadback(ts, tsStatus);
+            return true;
         });
-        if (!groups || !ok) { live.chid = ch.chid; live.group = group; live.stage = stage; live.rm_status = status; }
-        if (!groups && ok) { live.readback = true; live.rm = rm; }
+        if (!open) continue;   // closed under us: not a Glass group any more
+        if (!ran && set) { g.setOk = false; setStage = "RM unavailable"; }
+        const auto r = glass::ClassifyGroup(g, want);
+        if (!groups || r == glass::LiveResult::Refused) {
+            live.chid = ch.chid; live.group = group;
+            live.interleave_rb = g.interleave; live.interleave_rb_status = ilStatus;
+            live.timeslice_rb = g.timeslice; live.timeslice_rb_status = tsStatus;
+            live.rm = g.rm;
+        }
+        if (set && setStage && !live.set_stage) { live.set_stage = setStage; live.set_status = setStatus; }
+        verdict = glass::Worse(verdict, r);
         ++groups;
-        if (!ok) ++failed;
-        else if (rm.interleave != want.interleave || rm.timesliceUs != want.timesliceUs) ++mismatched;
     }
     live.groups = groups;
-    glass::LiveResult result = !groups ? (GlassAnyChannel() ? glass::LiveResult::NoGroup : glass::LiveResult::NoChannel)
-                             : failed ? glass::LiveResult::Refused
-                             : mismatched ? glass::LiveResult::Mismatch : glass::LiveResult::Applied;
+    const glass::LiveResult result = !groups ? (GlassAnyChannel() ? glass::LiveResult::NoGroup : glass::LiveResult::NoChannel)
+                                             : verdict;
     if (set) {
         ++live.changes;
-        if (failed) ++live.refusals;
+        if (result == glass::LiveResult::Refused) ++live.refusals;
+        else if (groups) { live.applied = want; live.applied_live = true; }
         live.result = result;
     }
     return result;
@@ -4624,9 +4651,13 @@ void GlassPriorityVerb(const char* arg) {
         return;
     }
     const auto last = g_glassPriorityLive.result;
-    const auto now = GlassPriorityLiveApply(nullptr);   // fresh RM readback
+    const auto now = GlassPriorityLiveApply(nullptr);   // fresh RM readback; never a SET
     const auto& live = g_glassPriorityLive;
     const glass::PriorityLevels want = glass::LevelsFor(g_nvGlassPriority);
+    // Our record: a live change RM accepted, else the levels the group was
+    // created with (the policy at Glass start, which equals want until the
+    // first change).
+    const glass::PriorityLevels applied = live.applied_live ? live.applied : want;
     Out o;
     o.raw("{\"nv_gsp\":\"glass_priority\"");
     o.ks("policy", g_nvGlassPriority ? "on" : "off");
@@ -4634,15 +4665,23 @@ void GlassPriorityVerb(const char* arg) {
     o.ks("want_interleave", glass::InterleaveName(want.interleave)); o.kd("want_timeslice_us", want.timesliceUs);
     o.ks("state", glass::LiveResultName(now));
     o.ks("last_change", glass::LiveResultName(last));
-    o.kd("groups", live.groups); o.kd("chid", live.chid); o.kh("group", live.group);
-    o.kb("rm_readback", live.readback);
-    if (live.readback) {
-        o.ks("rm_interleave", glass::InterleaveName(live.rm.interleave)); o.kd("rm_interleave_level", live.rm.interleave);
-        o.kd("rm_timeslice_us", live.rm.timesliceUs);
+    o.ks("set", !live.changes ? "no live change yet" : live.set_stage ? "refused" : "accepted");
+    if (live.set_stage) { o.ks("set_stage", live.set_stage); o.kh("set_status", live.set_status); }
+    if (live.groups) {
+        o.ks("applied_interleave", glass::InterleaveName(applied.interleave)); o.kd("applied_timeslice_us", applied.timesliceUs);
+        o.ks("applied_source", live.applied_live ? "live change accepted by RM" : "group creation");
     }
-    if (live.stage) { o.ks("rm_stage", live.stage); o.kh("rm_status", live.rm_status); }
+    o.kd("groups", live.groups); o.kd("chid", live.chid); o.kh("group", live.group);
+    o.ks("rm_interleave_readback", glass::ReadbackName(live.interleave_rb));
+    if (live.interleave_rb == glass::Readback::Ok) {
+        o.ks("rm_interleave", glass::InterleaveName(live.rm.interleave)); o.kd("rm_interleave_level", live.rm.interleave);
+    } else if (live.interleave_rb != glass::Readback::NotRead) o.kh("rm_interleave_status", live.interleave_rb_status);
+    o.ks("rm_timeslice_readback", glass::ReadbackName(live.timeslice_rb));
+    if (live.timeslice_rb == glass::Readback::Ok) o.kd("rm_timeslice_us", live.rm.timesliceUs);
+    else if (live.timeslice_rb != glass::Readback::NotRead) o.kh("rm_timeslice_status", live.timeslice_rb_status);
     o.kd("changes", live.changes); o.kd("refusals", live.refusals);
-    o.ks("scope", "rm_* is GSP-RM's own record of the Glass channel group (NVA06C GET_INTERLEAVE_LEVEL, GET_TIMESLICE); "
+    o.ks("scope", "set/applied_* is our record of what RM accepted (NVA06C SET_INTERLEAVE_LEVEL, SET_TIMESLICE); "
+                  "rm_* is GSP-RM's own record where its GET controls exist (570 lacks GET_INTERLEAVE_LEVEL); "
                   "off = RM defaults (medium, 1024 us), on = high, 2000 us; a refused live change applies at the next Glass start");
     o.send();
 }

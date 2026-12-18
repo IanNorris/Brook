@@ -49,17 +49,23 @@ constexpr const char* InterleaveName(uint32_t level) {
 
 // What one live change achieved. A group that RM refused to change keeps its
 // old levels; the policy still applies to the next Glass channel (a restart).
+// The SET controls decide the result; the readback only confirms it. GSP-RM
+// 570 on the 2080 answers NV_ERR_NOT_SUPPORTED to GET_INTERLEAVE_LEVEL while
+// accepting SET_INTERLEAVE_LEVEL (T34: Glass p50 3.4 ms on vs 4.7 ms off, so
+// the SET takes effect), hence AppliedUnverified rather than a refusal.
 enum class LiveResult : uint8_t {
-    Applied,        // both controls accepted and read back as requested
-    NoGroup,        // the live Glass channel has no group: next Glass start
-    Refused,        // RM rejected a control: next Glass start
-    Mismatch,       // RM accepted but reports other values
-    NoChannel,      // Glass has no NV channel yet
-    Unavailable,    // no RM this boot
+    Applied,            // both controls accepted and read back as requested
+    AppliedUnverified,  // both controls accepted; RM cannot report one of them
+    NoGroup,            // the live Glass channel has no group: next Glass start
+    Refused,            // RM rejected a SET control: next Glass start
+    Mismatch,           // RM accepted but reports other values
+    NoChannel,          // Glass has no NV channel yet
+    Unavailable,        // no RM this boot
 };
 constexpr const char* LiveResultName(LiveResult r) {
     switch (r) {
     case LiveResult::Applied: return "applied live";
+    case LiveResult::AppliedUnverified: return "applied live (RM accepted both controls; this GSP-RM cannot read one back)";
     case LiveResult::NoGroup: return "pending: Glass channel has no priority group, applies at the next Glass start";
     case LiveResult::Refused: return "pending: RM refused the live change, applies at the next Glass start";
     case LiveResult::Mismatch: return "RM accepted the change but reports different levels";
@@ -68,6 +74,47 @@ constexpr const char* LiveResultName(LiveResult r) {
     }
     return "unknown";
 }
+
+// NV_ERR_NOT_SUPPORTED, the RM status for a control this firmware lacks.
+inline constexpr uint32_t kRmStatusNotSupported = 0x56;
+
+// One GET control's outcome. Unsupported is a property of the firmware, not
+// a failure of the change.
+enum class Readback : uint8_t { NotRead, Ok, Unsupported, Failed };
+constexpr Readback ClassifyReadback(bool ok, uint32_t rmStatus) {
+    return ok ? Readback::Ok : rmStatus == kRmStatusNotSupported ? Readback::Unsupported : Readback::Failed;
+}
+constexpr const char* ReadbackName(Readback r) {
+    return r == Readback::Ok ? "ok" : r == Readback::Unsupported ? "unsupported by GSP-RM" :
+           r == Readback::Failed ? "failed" : "not read";
+}
+
+// One Glass group's live outcome: the SET (when this was a change) and the
+// two independent GETs.
+struct GroupOutcome {
+    bool setAttempted = false, setOk = true;
+    Readback interleave = Readback::NotRead, timeslice = Readback::NotRead;
+    PriorityLevels rm{};   // fields valid where the matching readback is Ok
+};
+// Per-group verdict against the wanted levels. A status query (no SET) of a
+// group whose readback is unsupported reports AppliedUnverified when the
+// last change was accepted, since nothing contradicts it.
+constexpr LiveResult ClassifyGroup(const GroupOutcome& g, PriorityLevels want) {
+    if (g.setAttempted && !g.setOk) return LiveResult::Refused;
+    if ((g.interleave == Readback::Ok && g.rm.interleave != want.interleave) ||
+        (g.timeslice == Readback::Ok && g.rm.timesliceUs != want.timesliceUs))
+        return LiveResult::Mismatch;
+    if (g.interleave == Readback::Ok && g.timeslice == Readback::Ok) return LiveResult::Applied;
+    return LiveResult::AppliedUnverified;
+}
+// Combine groups: the worst verdict wins (Refused > Mismatch > unverified > applied).
+constexpr LiveResult Worse(LiveResult a, LiveResult b) {
+    auto rank = [](LiveResult r) {
+        return r == LiveResult::Refused ? 3 : r == LiveResult::Mismatch ? 2 : r == LiveResult::AppliedUnverified ? 1 : 0;
+    };
+    return rank(b) > rank(a) ? b : a;
+}
+
 // The Glass channel is always created in its own group (with the RM default
 // levels when the policy is off, which schedules exactly like a stock
 // channel), so the switch stays live in both directions.
