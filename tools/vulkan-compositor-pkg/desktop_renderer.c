@@ -550,6 +550,20 @@ static void glass_frame_time_add(uint64_t frameNs,int gpuValid,uint64_t gpuNs,ui
     ++t->frames;t->sumNs+=frameNs;if(frameNs>t->maxNs)t->maxNs=frameNs;++t->hist[b];
     if(gpuValid){++t->gpuFrames;t->gpuNs+=gpuNs;t->atlasNs+=atlasNs;t->drawNs+=drawNs;}
 }
+/* The last GLASS_FRAME_RING optimal-output frames with their raw GPU timestamps (the
+ * kernel Glass timeline's clock), published as "glass_frames" in the stats file so each
+ * kernel timeline row (begin/end of one EXEC on this channel) can be split into the time
+ * before the first timestamp, upload, atlas, draw, output copy and the time after. */
+#define GLASS_FRAME_RING 48u
+struct GlassFrameStamp { uint64_t cpuSubmitNs,startNs,uploadNs,atlasNs,drawNs,outputNs,endNs,outputPixels; uint32_t outputRegions; };
+static struct GlassFrameStamp g_glassFrames[GLASS_FRAME_RING];
+static uint64_t g_glassFramesTotal;
+static void glass_frame_stamp(uint64_t cpuSubmitNs,const struct BrookVkQuadFrameTiming *t)
+{
+    g_glassFrames[g_glassFramesTotal%GLASS_FRAME_RING]=(struct GlassFrameStamp){cpuSubmitNs,t->startNs,t->uploadNs,
+        t->atlasNs,t->drawNs,t->outputNs,t->endNs,t->outputPixels,t->outputRegions};
+    ++g_glassFramesTotal;
+}
 static struct DesktopSurfaceSet g_frameSurfaces;
 /* In-place spans make several layers sample one chrome buffer, which only
  * the quad pass accepts (the compute and graphics paths reject aliased
@@ -824,10 +838,14 @@ static void nv_timing_report(uint32_t width,uint32_t height,uint64_t now){
              "retry_hist=%u,%u,%u,%u,%u,%u,%u,%u\n",id,n,g_nvFastRelease,g_nvTiming.earlyReleases,
              (unsigned long long)(g_nvTiming.retryWaitNs/1000ull),(unsigned long long)(g_nvTiming.retryWaitMaxNs/1000ull),
              h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);}
-    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING gpu id=%llu gpu_n=%u upload_us=%llu atlas_us=%llu draw_us=%llu output_us=%llu upload_bytes=%llu\n",
+    /* output_kpix: pixels the output copy moved per frame; output_mbps: its read+write rate
+     * (8 bytes per XRGB pixel moved), megabytes per second. */
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING gpu id=%llu gpu_n=%u upload_us=%llu atlas_us=%llu draw_us=%llu output_us=%llu upload_bytes=%llu "
+            "output_kpix=%llu output_mbps=%llu\n",
             id,gpu,(unsigned long long)(g_nvTiming.gpu.uploadNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.atlasNs/gpuDiv),
             (unsigned long long)(g_nvTiming.gpu.drawNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.outputNs/gpuDiv),
-            (unsigned long long)(g_nvTiming.cpu.uploadBytes/n));
+            (unsigned long long)(g_nvTiming.cpu.uploadBytes/n),(unsigned long long)(g_nvTiming.gpu.outputPixels/gpuDiv),
+            (unsigned long long)(g_nvTiming.gpu.outputNs?g_nvTiming.gpu.outputPixels*8000ull/g_nvTiming.gpu.outputNs:0));
     if(g_nvTiming.regionalRetryFrames)
         fprintf(stderr,"DESKTOP_NV_GLASS_TIMING regional_retry id=%llu frames=%u sleeps=%u\n",
                 id,g_nvTiming.regionalRetryFrames,g_nvTiming.regionalRetrySleeps);
@@ -3043,6 +3061,8 @@ nv_quad_replan:
             g_nvTiming.gpu.atlasNs+=gpu.atlasNs;
             g_nvTiming.gpu.drawNs+=gpu.drawNs;
             g_nvTiming.gpu.outputNs+=gpu.outputNs;
+            g_nvTiming.gpu.outputPixels+=gpu.outputPixels;
+            glass_frame_stamp(waitStart,&gpu);
         }
         nv_timing_report(width,height,presentEnd);
         if(presentError){
@@ -3727,7 +3747,7 @@ static int retire_async_frame_timed(struct RenderContext *ctx,struct PendingDesk
  * over the target, at most about once per second, on SIGUSR1, and at exit.
  * BROOK_RENDER_STATS_PATH overrides the path; an empty value disables it. */
 static struct {const char *path;char temporary[256];uint64_t seq,startedNs,lastNs,failures;unsigned depth;int ready,enabled;} g_statsOutput;
-static char g_statsJson[32768];
+static char g_statsJson[49152];
 static void stats_init(unsigned depth){
     const char *path=getenv("BROOK_RENDER_STATS_PATH");if(!path)path="/tmp/brook-desktop-stats.json";
     g_statsOutput.path=path;g_statsOutput.depth=depth;g_statsOutput.startedNs=monotonic_ns();g_statsOutput.ready=1;
@@ -3931,6 +3951,21 @@ static void stats_publish(uint64_t now){
          if(u<sizeof(ft))u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"]");}
         if(u<sizeof(ft)-4){u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"}}\n");
             if(length-2+u<sizeof(g_statsJson)){memcpy(g_statsJson+length-2,ft,u);length=length-2+u;}}
+    }
+    /* glass_frames rows: [cpu_submit_ns (CLOCK_MONOTONIC), start_ns, end_ns (GPU timestamp clock),
+     * upload_us, atlas_us, draw_us, output_us, output_pixels, output_regions], oldest first. */
+    if(g_nvGlass && g_glassFramesTotal && length>=2 && g_statsJson[length-2]=='}'){
+        char rows[6144];size_t u=0;
+        const uint64_t total=g_glassFramesTotal,first=total>GLASS_FRAME_RING?total-GLASS_FRAME_RING:0;
+        u+=(size_t)snprintf(rows+u,sizeof(rows)-u,",\"glass_frames\":{\"clock\":\"start/end: GPU timestamp ns (PTIMER, the kernel "
+            "glass timeline clock)\",\"total\":%llu,\"rows\":[",(unsigned long long)total);
+        for(uint64_t i=first;i<total && u<sizeof(rows);++i){const struct GlassFrameStamp *f=&g_glassFrames[i%GLASS_FRAME_RING];
+            u+=(size_t)snprintf(rows+u,sizeof(rows)-u,"%s[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u]",i>first?",":"",
+                (unsigned long long)f->cpuSubmitNs,(unsigned long long)f->startNs,(unsigned long long)f->endNs,
+                (unsigned long long)(f->uploadNs/1000),(unsigned long long)(f->atlasNs/1000),(unsigned long long)(f->drawNs/1000),
+                (unsigned long long)(f->outputNs/1000),(unsigned long long)f->outputPixels,f->outputRegions);}
+        if(u<sizeof(rows)-4){u+=(size_t)snprintf(rows+u,sizeof(rows)-u,"]}}\n");
+            if(length-2+u<sizeof(g_statsJson)){memcpy(g_statsJson+length-2,rows,u);length=length-2+u;}}
     }
     if(g_nvGlass && g_glassPolicy.blur_revision && length>=2 && g_statsJson[length-2]=='}'){
         char tail[384],handoff[32]="null";

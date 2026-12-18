@@ -728,6 +728,11 @@ static void optimal_output(void)
         CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
         const struct BrookVkQuadCpuTiming timing=brook_vk_quad_pass_cpu_timing(quad);
         CHECK(timing.outputImports==(unsigned)(frame==0));
+        /* The frame's raw stamps bracket its phases and the output copy moved the whole target. */
+        {struct BrookVkQuadFrameTiming gpu;
+         if(brook_vk_quad_pass_frame_timing(quad,&gpu)){
+            CHECK(gpu.endNs>=gpu.startNs && gpu.outputPixels==(uint64_t)W*H && gpu.outputRegions==1);
+            CHECK(gpu.uploadNs+gpu.atlasNs+gpu.drawNs+gpu.outputNs<=gpu.endNs-gpu.startNs+1000);}}
         const uint64_t bytes[]={W*H*4,W*4,0,0};
         CHECK(timing.uploadBytes==bytes[frame]);
         gem_cpu(&out,0);
@@ -770,6 +775,8 @@ static void optimal_output(void)
     snapshots[0].version++;
     CHECK(brook_vk_quad_pass_submit_snapshots(quad,scene,sizeof(scene)/4,&input,1,&target,&plan,NULL,NULL,snapshots)==BROOK_VK_PENDING);
     CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+    {struct BrookVkQuadFrameTiming gpu;   /* only the two head regions were copied out */
+     if(brook_vk_quad_pass_frame_timing(quad,&gpu))CHECK(gpu.outputRegions==2 && gpu.outputPixels==7u*5u+18u*15u);}
     gem_cpu(&out,0);
     for(unsigned y=0;y<H;++y)for(unsigned x=0;x<PITCH;++x){
         const int inside=(x>=2 && x<9 && y>=3 && y<8) || (x>=40 && x<58 && y>=30 && y<45);

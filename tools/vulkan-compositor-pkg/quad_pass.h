@@ -130,7 +130,11 @@ BrookVkResult brook_vk_quad_pass_wait(BrookVkQuadPass *,uint64_t timeoutNs);
 int brook_vk_quad_pass_last_result(const BrookVkQuadPass *);
 struct BrookVkQuadCpuTiming { uint64_t queueNs,fenceNs,retireNs,uploadBytes,fenceCpuNs; unsigned outputImports; };
 struct BrookVkQuadCpuTiming brook_vk_quad_pass_cpu_timing(const BrookVkQuadPass *);
-struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; };
+/* Per-frame GPU phases of an optimal-output frame (upload, atlas, draw, output copy), plus
+ * the raw first/last timestamps (the GPU timestamp clock: PTIMER ns on NVK, the clock of the
+ * kernel's Glass timeline) and the pixels the output copy moved, so one frame can be joined
+ * to its kernel timeline row. */
+struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; uint64_t startNs,endNs,outputPixels; uint32_t outputRegions; };
 int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *,struct BrookVkQuadFrameTiming *);
 int brook_vk_quad_pass_gpu_timestamp_ns(const BrookVkQuadPass *,uint64_t *);
 struct BrookVkQuadStats brook_vk_quad_pass_stats(const BrookVkQuadPass *);

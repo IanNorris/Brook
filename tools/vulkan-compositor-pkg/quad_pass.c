@@ -138,6 +138,7 @@ struct BrookVkQuadPass {
     int atlasTimed,chromeTimed,timingOverflow;
     struct BrookVkBackdropStats backdropStats;
     struct BrookVkQuadFrameTiming frameTiming;int frameTimingValid;
+    uint64_t frameOutputPixels;uint32_t frameOutputRegions;
     uint64_t clock;int pending,uncertain;VkResult lastResult;
     struct BrookVkQuadStats stats;
 };
@@ -1374,6 +1375,9 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
                 .imageSubresource={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.layerCount=1},
                 .imageOffset={r.x0,r.y0,0},
                 .imageExtent={(uint32_t)(r.x1-r.x0),(uint32_t)(r.y1-r.y0),1}};}
+        p->frameOutputPixels=0;p->frameOutputRegions=plan->regionCount;
+        for(uint32_t i=0;i<plan->regionCount;++i)
+            p->frameOutputPixels+=(uint64_t)copies[i].imageExtent.width*copies[i].imageExtent.height;
         vkCmdCopyImageToBuffer(p->command,target->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,p->frameOutput,
                                plan->regionCount,copies);
         transfer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1476,7 +1480,10 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
                 (uint64_t)((double)((ticks[4]-ticks[0])&mask)*p->timestampPeriod),
                 p->atlasTimed?(uint64_t)((double)((ticks[3]-ticks[2])&mask)*p->timestampPeriod):0,
                 (uint64_t)((double)((ticks[5]-drawStart)&mask)*p->timestampPeriod),
-                (uint64_t)((double)((ticks[1]-ticks[5])&mask)*p->timestampPeriod)};
+                (uint64_t)((double)((ticks[1]-ticks[5])&mask)*p->timestampPeriod),
+                (uint64_t)((double)(ticks[0]&mask)*p->timestampPeriod),
+                (uint64_t)((double)(ticks[1]&mask)*p->timestampPeriod),
+                p->frameOutputPixels,p->frameOutputRegions};
             p->frameTimingValid=1;
         }
     }
