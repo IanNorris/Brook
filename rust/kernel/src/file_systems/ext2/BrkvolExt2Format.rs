@@ -1,0 +1,936 @@
+//! Formats a fresh BRKVOL data area as ext2, as a sans-IO step machine. Rust decides the next block
+//! write and fills the caller's scratch with exactly its bytes; the C++ facade performs the write and
+//! asks again. Rust never writes to a device and never calls back. Rust twin of BrkvolExt2Format in
+//! src/kernel/src/brkvol_ext2_format.h (task #45), with the write order kept exactly. Why: an
+//! encrypted volume writes each block through the cipher, so no Rust frame may be live during I/O
+//! (docs/os-concepts/ext2-on-disk-layout.md, Fable's #123 ruling).
+//!
+//! The cursor is the only state between calls. The descriptor table is built once, in the scratch
+//! tail, at the start; later calls point at it and never parse it back.
+#![forbid(unsafe_code)]
+
+use brook_shared::file_systems::ext2::Ext2Geometry::has_backup;
+use brook_shared::file_systems::ext2::Ext2OnDiskLayout::{
+    ClassicProfile, DirectoryEntryPlan, Ext2Block, Ext2Format, GroupDescriptor, IdentifierBytes,
+    Inode, StructureViewMut, Superblock, SuperblockPosition,
+};
+use brook_shared::units::Ext2BlockNumber::Ext2BlockNumber;
+use brook_shared::units::Ext2GroupNumber::Ext2GroupNumber;
+
+use super::BrkvolExt2Plan::{
+    BackupSuperblockBlocks, BlockBytes, BlocksPerGroup, BrkvolExt2Layout, DirectoryCount,
+    MaximumTotalInodes, ReservedInodes,
+};
+
+/// Result code for a layout the format refuses, as the C++ returns it: -EINVAL.
+pub const InvalidLayout: i32 = -22;
+/// Result code for a write the caller reports as failed, as the C++ returns it: -EIO.
+pub const WriteFailed: i32 = -5;
+/// Blocks at the start of the scratch that the working area uses for the group writes.
+pub const ScratchWorkingBlocks: u64 = 16;
+/// Bits in one bitmap byte.
+pub const BitsPerByte: u32 = 8;
+/// Volume label written into every superblock.
+pub const VolumeLabel: &[u8] = b"brkvol";
+/// The short directory-entry record length: a 4-byte-aligned header plus a one-character name.
+pub const ShortDirentBytes: u16 = 12;
+/// Group-0 root directory mode: a directory with 0755 permissions.
+pub const RootDirectoryMode: u16 = Ext2Format::ModeDirectory | 0o755;
+/// Group-0 lost+found mode: a directory with 0700 permissions.
+pub const LostFoundDirectoryMode: u16 = Ext2Format::ModeDirectory | 0o700;
+/// Links to the root directory: itself, ".", and lost+found's "..".
+pub const RootDirectoryLinks: u16 = 3;
+/// Links to lost+found: itself and ".".
+pub const LostFoundDirectoryLinks: u16 = 2;
+/// Byte offset of the lost+found entry in the root directory block: after "." and "..".
+pub const LostFoundEntryOffset: usize = 2 * (ShortDirentBytes as usize);
+/// Bytes of a block-group descriptor table entry.
+pub const DescriptorBytes: u64 = ClassicProfile::DescriptorBytes as u64;
+/// Bits in one block bitmap (one block).
+pub const BlockBitmapBits: u32 = (BlockBytes as u32) * BitsPerByte;
+/// Bits held by an inode bitmap block, which bounds the inodes of a group.
+pub const InodeBitmapBits: u32 = BlockBitmapBits;
+
+/// The cursor between calls: which stage the next write belongs to, the group, and a stage index
+/// (descriptor block, or the first block of the next inode-table chunk). All zero is the start.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BrkvolExt2FormatCursor {
+    pub stage: u32,
+    pub group: u32,
+    pub index: u32,
+}
+
+/// What the caller does next: write, or stop with `result`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrkvolExt2FormatAction {
+    Write = 0,
+    Finished = 1,
+}
+
+/// One step. On Write, the caller writes `count` blocks at `block` from the scratch at
+/// `data_offset_bytes`, then calls again with `cursor`. On Finished, `result` is the answer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrkvolExt2FormatStep {
+    pub cursor: BrkvolExt2FormatCursor,
+    pub action: u32,
+    pub block: u64,
+    pub count: u32,
+    pub data_offset_bytes: u64,
+    pub result: i32,
+}
+
+/// The stages of the format, in the order the C++ template writes them.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Start = 0,
+    GroupSuperblock = 1,
+    GroupDescriptor = 2,
+    GroupBlockBitmap = 3,
+    GroupInodeBitmap = 4,
+    GroupInodeTable = 5,
+    RootDirectory = 6,
+    LostFoundDirectory = 7,
+    Finished = 8,
+}
+
+/// Every stage, in order, so a cursor's stage number can be decoded without a numeric match.
+const AllStages: &[Stage] = &[
+    Stage::Start,
+    Stage::GroupSuperblock,
+    Stage::GroupDescriptor,
+    Stage::GroupBlockBitmap,
+    Stage::GroupInodeBitmap,
+    Stage::GroupInodeTable,
+    Stage::RootDirectory,
+    Stage::LostFoundDirectory,
+    Stage::Finished,
+];
+
+impl TryFrom<u32> for Stage {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, ()> {
+        AllStages
+            .iter()
+            .copied()
+            .find(|stage| *stage as u32 == value)
+            .ok_or(())
+    }
+}
+
+/// The blocks of one group, as the C++ `Group` computes them. Wrapping arithmetic keeps the C++
+/// unsigned behaviour for any layout; `advance` refuses the layouts where that would matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupPlan {
+    first: u64,
+    end: u64,
+    block_bitmap: u64,
+    inode_bitmap: u64,
+    inode_table: u64,
+    used: u64,
+}
+
+fn group_plan(layout: &BrkvolExt2Layout, group: u32) -> GroupPlan {
+    let first = u64::from(group) * BlocksPerGroup;
+    let blocks = u64::from(layout.blocks.get());
+    let end = if first.wrapping_add(BlocksPerGroup) < blocks {
+        first.wrapping_add(BlocksPerGroup)
+    } else {
+        blocks
+    };
+    let group_number = Ext2GroupNumber::new(group);
+    let backup = if has_backup(group_number) {
+        BackupSuperblockBlocks + u64::from(layout.descriptor_blocks.get())
+    } else {
+        0
+    };
+    let block_bitmap = first.wrapping_add(backup);
+    let inode_bitmap = block_bitmap.wrapping_add(1);
+    let inode_table = inode_bitmap.wrapping_add(1);
+    let mut at = inode_table.wrapping_add(u64::from(layout.inode_table_blocks.get()));
+    if group == 0 {
+        at = at.wrapping_add(DirectoryCount);
+    }
+    GroupPlan {
+        first,
+        end,
+        block_bitmap,
+        inode_bitmap,
+        inode_table,
+        used: at.wrapping_sub(first),
+    }
+}
+
+/// The free blocks of each group, summed. Recomputed where a superblock needs it.
+fn free_blocks(layout: &BrkvolExt2Layout) -> u64 {
+    let mut total = 0u64;
+    for group in 0..layout.groups.get() {
+        let plan = group_plan(layout, group);
+        total = total.wrapping_add(group_free_blocks(&plan));
+    }
+    total
+}
+
+fn group_free_blocks(plan: &GroupPlan) -> u64 {
+    plan.end.wrapping_sub(plan.first).wrapping_sub(plan.used)
+}
+
+/// The inodes a group has free: group 0 loses the reserved ones.
+fn group_free_inodes(layout: &BrkvolExt2Layout, group: u32) -> u32 {
+    if group == 0 {
+        layout.inodes_per_group.wrapping_sub(ReservedInodes)
+    } else {
+        layout.inodes_per_group
+    }
+}
+
+/// The layout checks the C++ `ValidateBrkvolLayout` makes, plus two the C++ left to undefined
+/// behaviour: the descriptor table must fit its blocks, and each group's bitmaps must describe no
+/// more than one block of blocks. Plan-produced layouts always pass.
+fn validate(layout: &BrkvolExt2Layout, scratch_blocks: u32) -> bool {
+    let descriptor_blocks = u64::from(layout.descriptor_blocks.get());
+    if u64::from(scratch_blocks) < ScratchWorkingBlocks + descriptor_blocks {
+        return false;
+    }
+    if layout.blocks.get() == 0 || layout.groups.get() == 0 || layout.inodes_per_group == 0 {
+        return false;
+    }
+    let inodes = u64::from(layout.inodes_per_group) * u64::from(layout.groups.get());
+    if inodes > MaximumTotalInodes || inodes < u64::from(ReservedInodes) {
+        return false;
+    }
+    let descriptor_bytes = u64::from(layout.groups.get()) * DescriptorBytes;
+    if descriptor_bytes > descriptor_blocks * BlockBytes {
+        return false;
+    }
+    (0..layout.groups.get()).all(|group| {
+        let plan = group_plan(layout, group);
+        plan.used <= BlocksPerGroup && plan.end.wrapping_sub(plan.first) <= BlocksPerGroup
+    })
+}
+
+/// The descriptor table: the scratch tail after the working area, one block per descriptor block.
+fn descriptor_table<'a>(layout: &BrkvolExt2Layout, scratch: &'a mut [u8]) -> Option<&'a mut [u8]> {
+    let start = usize::try_from(ScratchWorkingBlocks * BlockBytes).ok()?;
+    let length = usize::try_from(u64::from(layout.descriptor_blocks.get()) * BlockBytes).ok()?;
+    scratch.get_mut(start..start.checked_add(length)?)
+}
+
+/// The block at `index` of the scratch, as a fixed-size block. None if the scratch is too short.
+fn block_at(scratch: &mut [u8], index: u64) -> Option<&mut Ext2Block> {
+    let start = usize::try_from(index.checked_mul(BlockBytes)?).ok()?;
+    let end = start.checked_add(ClassicProfile::BlockBytes)?;
+    <&mut Ext2Block>::try_from(scratch.get_mut(start..end)?).ok()
+}
+
+/// The bytes of the scratch that hold blocks `[0, count)` of the working area.
+fn working_bytes(scratch: &mut [u8], count: u64) -> Option<&mut [u8]> {
+    let end = usize::try_from(count.checked_mul(BlockBytes)?).ok()?;
+    scratch.get_mut(..end)
+}
+
+fn set_bit(map: &mut [u8], bit: u32) {
+    let index = usize::try_from(bit / BitsPerByte).unwrap_or(usize::MAX);
+    if let Some(byte) = map.get_mut(index) {
+        *byte |= 1u8 << (bit % BitsPerByte);
+    }
+}
+
+fn put_superblock(
+    layout: &BrkvolExt2Layout,
+    uuid: &[u8; IdentifierBytes],
+    now: u32,
+    group: u32,
+    block: &mut Ext2Block,
+) -> Option<()> {
+    block.fill(0);
+    let position = if group == 0 {
+        SuperblockPosition::PrimaryAfterBootBlock
+    } else {
+        SuperblockPosition::BackupAtBlockStart
+    };
+    let inodes = u64::from(layout.inodes_per_group) * u64::from(layout.groups.get());
+    let free = free_blocks(layout);
+    let mut superblock = position.view_mut(block)?;
+    superblock.put_low_bits_32(Superblock::InodesCount, inodes);
+    superblock.put(Superblock::BlocksCount, layout.blocks.get());
+    superblock.put_low_bits_32(Superblock::FreeBlocksCount, free);
+    superblock.put_low_bits_32(
+        Superblock::FreeInodesCount,
+        inodes.wrapping_sub(u64::from(ReservedInodes)),
+    );
+    superblock.put(Superblock::LogBlockSize, ClassicProfile::LogBlockSize);
+    superblock.put(Superblock::LogFragmentSize, ClassicProfile::LogFragmentSize);
+    superblock.put(Superblock::BlocksPerGroup, ClassicProfile::BlocksPerGroup);
+    superblock.put(
+        Superblock::FragmentsPerGroup,
+        ClassicProfile::BlocksPerGroup,
+    );
+    superblock.put(Superblock::InodesPerGroup, layout.inodes_per_group);
+    superblock.put(Superblock::WriteTime, now);
+    superblock.put(
+        Superblock::MaximumMountCount,
+        Ext2Format::MaximumMountCountNever,
+    );
+    superblock.put(Superblock::Magic, Ext2Format::Magic);
+    superblock.put(Superblock::State, Ext2Format::StateClean);
+    superblock.put(Superblock::Errors, Ext2Format::ErrorsContinue);
+    superblock.put(Superblock::LastCheckTime, now);
+    superblock.put(Superblock::RevisionLevel, Ext2Format::RevisionDynamic);
+    superblock.put(Superblock::FirstInode, Ext2Format::FirstNonReservedInode);
+    superblock.put(Superblock::InodeSize, ClassicProfile::InodeBytes as u16);
+    superblock.put_low_bits_16(Superblock::BlockGroupNumber, group);
+    superblock.put(
+        Superblock::FeatureIncompatible,
+        ClassicProfile::AdmittedFeatures.incompatible,
+    );
+    superblock.put(
+        Superblock::FeatureReadOnlyCompatible,
+        ClassicProfile::AdmittedFeatures.read_only_compatible,
+    );
+    superblock.put(Superblock::Uuid, *uuid);
+    let mut label = [0u8; IdentifierBytes];
+    label[..VolumeLabel.len()].copy_from_slice(VolumeLabel);
+    superblock.put(Superblock::VolumeName, label);
+    Some(())
+}
+
+/// Builds the descriptor table in the scratch tail: one 32-byte entry per group, zero elsewhere.
+fn build_descriptor_table(layout: &BrkvolExt2Layout, table: &mut [u8]) -> Option<()> {
+    table.fill(0);
+    for group in 0..layout.groups.get() {
+        let plan = group_plan(layout, group);
+        let offset = usize::try_from(u64::from(group) * DescriptorBytes).ok()?;
+        let mut descriptor = StructureViewMut::<GroupDescriptor>::within(table, offset)?;
+        descriptor.put(
+            GroupDescriptor::BlockBitmap,
+            Ext2BlockNumber::new(plan.block_bitmap as u32),
+        );
+        descriptor.put(
+            GroupDescriptor::InodeBitmap,
+            Ext2BlockNumber::new(plan.inode_bitmap as u32),
+        );
+        descriptor.put(
+            GroupDescriptor::InodeTable,
+            Ext2BlockNumber::new(plan.inode_table as u32),
+        );
+        descriptor.put_low_bits_16(
+            GroupDescriptor::FreeBlocksCount,
+            group_free_blocks(&plan) as u32,
+        );
+        descriptor.put_low_bits_16(
+            GroupDescriptor::FreeInodesCount,
+            group_free_inodes(layout, group),
+        );
+        let directories = if group == 0 { DirectoryCount as u16 } else { 0 };
+        descriptor.put(GroupDescriptor::UsedDirectoriesCount, directories);
+    }
+    Some(())
+}
+
+fn set_group_block_bitmap(plan: &GroupPlan, block: &mut Ext2Block) {
+    block.fill(0);
+    for bit in 0..plan.used {
+        set_bit(block, bit as u32);
+    }
+    for bit in (plan.end.wrapping_sub(plan.first))..u64::from(BlockBitmapBits) {
+        set_bit(block, bit as u32);
+    }
+}
+
+fn set_group_inode_bitmap(layout: &BrkvolExt2Layout, group: u32, block: &mut Ext2Block) {
+    block.fill(0);
+    if group == 0 {
+        for bit in 0..ReservedInodes {
+            set_bit(block, bit);
+        }
+    }
+    for bit in layout.inodes_per_group..InodeBitmapBits {
+        set_bit(block, bit);
+    }
+}
+
+/// Writes one directory inode into an inode-table block at byte `offset`.
+fn initialize_directory_inode(
+    table: &mut [u8],
+    offset: usize,
+    mode: u16,
+    links: u16,
+    now: u32,
+    block: u32,
+) -> Option<()> {
+    let mut inode = StructureViewMut::<Inode>::within(table, offset)?;
+    inode.put(Inode::Mode, mode);
+    inode.put(Inode::Size, ClassicProfile::BlockBytes as u32);
+    inode.put(Inode::AccessTime, now);
+    inode.put(Inode::ChangeTime, now);
+    inode.put(Inode::ModificationTime, now);
+    inode.put(Inode::LinksCount, links);
+    inode.put(
+        Inode::SectorCount,
+        ClassicProfile::SectorsPerBlock.get() as u32,
+    );
+    inode.put(Inode::FirstBlock, Ext2BlockNumber::new(block));
+    Some(())
+}
+
+/// The inode-table offset of inode `number`, which is always inside the first table block.
+const fn inode_offset(number: u32) -> usize {
+    ((number - Ext2Format::FirstInodeNumber) as usize) * ClassicProfile::InodeBytes
+}
+
+/// The root and lost+found directory blocks: they follow group 0's inode table.
+fn directory_blocks(layout: &BrkvolExt2Layout) -> (u64, u64) {
+    let root = group_plan(layout, 0)
+        .inode_table
+        .wrapping_add(u64::from(layout.inode_table_blocks.get()));
+    (root, root.wrapping_add(1))
+}
+
+/// The root directory block: ".", "..", and the lost+found entry, which runs to the end of the block.
+fn put_root_directory(block: &mut Ext2Block) -> Option<()> {
+    block.fill(0);
+    let file_type = Ext2Format::DirectoryFileType;
+    DirectoryEntryPlan::new(0, Ext2Format::RootInode, ShortDirentBytes, b".", file_type)?
+        .write(block);
+    DirectoryEntryPlan::new(
+        usize::from(ShortDirentBytes),
+        Ext2Format::RootInode,
+        ShortDirentBytes,
+        b"..",
+        file_type,
+    )?
+    .write(block);
+    DirectoryEntryPlan::new(
+        LostFoundEntryOffset,
+        ReservedInodes,
+        u16::try_from(ClassicProfile::BlockBytes - LostFoundEntryOffset).ok()?,
+        b"lost+found",
+        file_type,
+    )?
+    .write(block);
+    Some(())
+}
+
+/// The lost+found directory block: "." and "..", with ".." running to the end of the block.
+fn put_lost_found_directory(block: &mut Ext2Block) -> Option<()> {
+    block.fill(0);
+    let file_type = Ext2Format::DirectoryFileType;
+    DirectoryEntryPlan::new(0, ReservedInodes, ShortDirentBytes, b".", file_type)?.write(block);
+    DirectoryEntryPlan::new(
+        usize::from(ShortDirentBytes),
+        Ext2Format::RootInode,
+        u16::try_from(ClassicProfile::BlockBytes - usize::from(ShortDirentBytes)).ok()?,
+        b"..",
+        file_type,
+    )?
+    .write(block);
+    Some(())
+}
+
+/// The next step for the cursor, filling the scratch for a write where one is due.
+pub fn advance(
+    layout: &BrkvolExt2Layout,
+    uuid: &[u8; IdentifierBytes],
+    now: u32,
+    scratch_blocks: u32,
+    cursor: BrkvolExt2FormatCursor,
+    scratch: &mut [u8],
+) -> BrkvolExt2FormatStep {
+    let Some(scratch_bytes) = u64::from(scratch_blocks).checked_mul(BlockBytes) else {
+        return refused(cursor);
+    };
+    if u64::try_from(scratch.len()).ok() != Some(scratch_bytes) {
+        return refused(cursor);
+    }
+    let mut at = cursor;
+    loop {
+        let Ok(stage) = Stage::try_from(at.stage) else {
+            return refused(at);
+        };
+        match stage {
+            Stage::Start => {
+                if !validate(layout, scratch_blocks) {
+                    return refused(at);
+                }
+                // validate() guarantees the scratch holds the working area and the table.
+                let Some(table) = descriptor_table(layout, scratch) else {
+                    return refused(at);
+                };
+                if build_descriptor_table(layout, table).is_none() {
+                    return refused(at);
+                }
+                at = BrkvolExt2FormatCursor {
+                    stage: Stage::GroupSuperblock as u32,
+                    group: 0,
+                    index: 0,
+                };
+            }
+            Stage::GroupSuperblock => {
+                if at.group >= layout.groups.get() {
+                    at = next_stage(Stage::RootDirectory, 0, 0);
+                    continue;
+                }
+                if !has_backup(Ext2GroupNumber::new(at.group)) {
+                    at = next_stage(Stage::GroupBlockBitmap, at.group, 0);
+                    continue;
+                }
+                let plan = group_plan(layout, at.group);
+                let Some(block) = block_at(scratch, 0) else {
+                    return refused(at);
+                };
+                if put_superblock(layout, uuid, now, at.group, block).is_none() {
+                    return refused(at);
+                }
+                let next = next_stage(Stage::GroupDescriptor, at.group, 0);
+                return write_step(next, plan.first, 1, 0);
+            }
+            Stage::GroupDescriptor => {
+                if u64::from(at.index) >= u64::from(layout.descriptor_blocks.get()) {
+                    at = next_stage(Stage::GroupBlockBitmap, at.group, 0);
+                    continue;
+                }
+                let plan = group_plan(layout, at.group);
+                let block = plan.first.wrapping_add(1).wrapping_add(u64::from(at.index));
+                let source = (ScratchWorkingBlocks + u64::from(at.index)) * BlockBytes;
+                let next = next_stage(Stage::GroupDescriptor, at.group, at.index + 1);
+                return write_step(next, block, 1, source);
+            }
+            Stage::GroupBlockBitmap => {
+                let plan = group_plan(layout, at.group);
+                let Some(block) = block_at(scratch, 0) else {
+                    return refused(at);
+                };
+                set_group_block_bitmap(&plan, block);
+                let next = next_stage(Stage::GroupInodeBitmap, at.group, 0);
+                return write_step(next, plan.block_bitmap, 1, 0);
+            }
+            Stage::GroupInodeBitmap => {
+                let plan = group_plan(layout, at.group);
+                let Some(block) = block_at(scratch, 0) else {
+                    return refused(at);
+                };
+                set_group_inode_bitmap(layout, at.group, block);
+                let next = next_stage(Stage::GroupInodeTable, at.group, 0);
+                return write_step(next, plan.inode_bitmap, 1, 0);
+            }
+            Stage::GroupInodeTable => {
+                let table_blocks = layout.inode_table_blocks.get();
+                if at.index >= table_blocks {
+                    at = next_stage(Stage::GroupSuperblock, at.group + 1, 0);
+                    continue;
+                }
+                let plan = group_plan(layout, at.group);
+                let remaining = table_blocks - at.index;
+                let count = remaining.min(ScratchWorkingBlocks as u32);
+                let Some(working) = working_bytes(scratch, u64::from(count)) else {
+                    return refused(at);
+                };
+                working.fill(0);
+                if at.group == 0 && at.index == 0 {
+                    let (root, lost_found) = directory_blocks(layout);
+                    let root_mode = RootDirectoryMode;
+                    let lost_found_mode = LostFoundDirectoryMode;
+                    if initialize_directory_inode(
+                        working,
+                        inode_offset(Ext2Format::RootInode),
+                        root_mode,
+                        RootDirectoryLinks,
+                        now,
+                        root as u32,
+                    )
+                    .is_none()
+                        || initialize_directory_inode(
+                            working,
+                            inode_offset(ReservedInodes),
+                            lost_found_mode,
+                            LostFoundDirectoryLinks,
+                            now,
+                            lost_found as u32,
+                        )
+                        .is_none()
+                    {
+                        return refused(at);
+                    }
+                }
+                let next = next_stage(Stage::GroupInodeTable, at.group, at.index + count);
+                return write_step(next, plan.inode_table + u64::from(at.index), count, 0);
+            }
+            Stage::RootDirectory => {
+                let (root, _) = directory_blocks(layout);
+                let Some(block) = block_at(scratch, 0) else {
+                    return refused(at);
+                };
+                if put_root_directory(block).is_none() {
+                    return refused(at);
+                }
+                let next = next_stage(Stage::LostFoundDirectory, 0, 0);
+                return write_step(next, root, 1, 0);
+            }
+            Stage::LostFoundDirectory => {
+                let (_, lost_found) = directory_blocks(layout);
+                let Some(block) = block_at(scratch, 0) else {
+                    return refused(at);
+                };
+                if put_lost_found_directory(block).is_none() {
+                    return refused(at);
+                }
+                let next = next_stage(Stage::Finished, 0, 0);
+                return write_step(next, lost_found, 1, 0);
+            }
+            Stage::Finished => {
+                return BrkvolExt2FormatStep {
+                    cursor: at,
+                    action: BrkvolExt2FormatAction::Finished as u32,
+                    block: 0,
+                    count: 0,
+                    data_offset_bytes: 0,
+                    result: 0,
+                };
+            }
+        }
+    }
+}
+
+fn next_stage(stage: Stage, group: u32, index: u32) -> BrkvolExt2FormatCursor {
+    BrkvolExt2FormatCursor {
+        stage: stage as u32,
+        group,
+        index,
+    }
+}
+
+fn write_step(
+    cursor: BrkvolExt2FormatCursor,
+    block: u64,
+    count: u32,
+    data_offset_bytes: u64,
+) -> BrkvolExt2FormatStep {
+    BrkvolExt2FormatStep {
+        cursor,
+        action: BrkvolExt2FormatAction::Write as u32,
+        block,
+        count,
+        data_offset_bytes,
+        result: 0,
+    }
+}
+
+/// A step that ends the format with `InvalidLayout` and writes nothing further.
+pub fn refused(cursor: BrkvolExt2FormatCursor) -> BrkvolExt2FormatStep {
+    BrkvolExt2FormatStep {
+        cursor,
+        action: BrkvolExt2FormatAction::Finished as u32,
+        block: 0,
+        count: 0,
+        data_offset_bytes: 0,
+        result: InvalidLayout,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brook_shared::file_systems::ext2::Ext2OnDiskLayout::{
+        DirectoryEntryHeader, StructureView, Superblock,
+    };
+    use brook_shared::units::Ext2BlockCount::Ext2BlockCount;
+    use brook_shared::units::Ext2GroupCount::Ext2GroupCount;
+
+    /// A test failed to find a view it needed. Tests return it rather than panic (expect is denied).
+    #[derive(Debug)]
+    struct MissingView;
+
+    type TestResult = Result<(), MissingView>;
+
+    /// Inodes per group these tests use: one inode-table block's worth times 32, so 32 table blocks.
+    const TestInodesPerGroup: u32 = 1024;
+    /// Blocks of a store that is exactly one group.
+    const OneGroupBlocks: u32 = BlocksPerGroup as u32;
+    /// Scratch blocks the tests lend: the working area plus room for a few descriptor blocks.
+    const TestScratchBlocks: u32 = 48;
+    /// The test identity and time.
+    const TestUuid: [u8; IdentifierBytes] = [7; IdentifierBytes];
+    const TestNow: u32 = 0x5a5a_1234;
+
+    /// The layout the planner gives a one-group store (`BrkvolExt2Plan` of one group, 1024 inodes).
+    fn one_group_layout() -> BrkvolExt2Layout {
+        BrkvolExt2Layout {
+            blocks: Ext2BlockCount::new(OneGroupBlocks),
+            groups: Ext2GroupCount::new(1),
+            inodes_per_group: TestInodesPerGroup,
+            inode_table_blocks: Ext2BlockCount::new(32),
+            descriptor_blocks: Ext2BlockCount::new(1),
+        }
+    }
+
+    /// The layout of a two-group store: group 1 is a backup group too, so its tables shift.
+    fn two_group_layout() -> BrkvolExt2Layout {
+        BrkvolExt2Layout {
+            blocks: Ext2BlockCount::new(2 * OneGroupBlocks),
+            groups: Ext2GroupCount::new(2),
+            ..one_group_layout()
+        }
+    }
+
+    fn scratch() -> Vec<u8> {
+        vec![0; TestScratchBlocks as usize * ClassicProfile::BlockBytes]
+    }
+
+    /// The step at `cursor`, with the scratch the test lends.
+    fn step(
+        layout: &BrkvolExt2Layout,
+        cursor: BrkvolExt2FormatCursor,
+        scratch: &mut [u8],
+    ) -> BrkvolExt2FormatStep {
+        advance(
+            layout,
+            &TestUuid,
+            TestNow,
+            TestScratchBlocks,
+            cursor,
+            scratch,
+        )
+    }
+
+    #[test]
+    fn group_plan_places_metadata_after_the_backup() -> TestResult {
+        let plan = group_plan(&one_group_layout(), 0);
+        // Group 0: the superblock block, the descriptor block, then the bitmaps and the table.
+        assert_eq!(plan.block_bitmap, 2);
+        assert_eq!(plan.inode_bitmap, 3);
+        assert_eq!(plan.inode_table, 4);
+        // The table is 32 blocks, and group 0 keeps its two directory blocks after it.
+        assert_eq!(plan.used, 38);
+        assert_eq!(plan.end, OneGroupBlocks as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn set_bit_marks_one_bit_and_ignores_a_bit_past_the_map() -> TestResult {
+        let mut map = [0u8; 2];
+        set_bit(&mut map, 9);
+        assert_eq!(map, [0, 0b10]);
+        set_bit(&mut map, 100);
+        assert_eq!(map, [0, 0b10]);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_refuses_a_short_scratch_and_empty_counts() -> TestResult {
+        let layout = one_group_layout();
+        assert!(validate(&layout, TestScratchBlocks));
+        // The scratch must hold the 16-block working area and the descriptor blocks.
+        assert!(!validate(&layout, ScratchWorkingBlocks as u32));
+        let empty = BrkvolExt2Layout {
+            groups: Ext2GroupCount::new(0),
+            ..layout
+        };
+        assert!(!validate(&empty, TestScratchBlocks));
+        Ok(())
+    }
+
+    #[test]
+    fn descriptor_table_holds_one_entry_per_group() -> TestResult {
+        let layout = two_group_layout();
+        let mut table = vec![0u8; ClassicProfile::BlockBytes];
+        build_descriptor_table(&layout, &mut table).ok_or(MissingView)?;
+        let first = StructureView::<GroupDescriptor>::within(&table, 0).ok_or(MissingView)?;
+        assert_eq!(first.get(GroupDescriptor::BlockBitmap).get(), 2);
+        assert_eq!(first.get(GroupDescriptor::InodeTable).get(), 4);
+        // Group 0 keeps 38 blocks for its metadata, so 32730 are free.
+        assert_eq!(first.get(GroupDescriptor::FreeBlocksCount), 32730);
+        assert_eq!(first.get(GroupDescriptor::UsedDirectoriesCount), 2);
+        let second = StructureView::<GroupDescriptor>::within(&table, 32).ok_or(MissingView)?;
+        // Group 1 keeps 36 blocks: its backup pair plus the two bitmaps and the table.
+        assert_eq!(second.get(GroupDescriptor::FreeBlocksCount), 32732);
+        assert_eq!(second.get(GroupDescriptor::UsedDirectoriesCount), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn superblock_block_carries_the_layout_and_the_group_number() -> TestResult {
+        let layout = two_group_layout();
+        let mut block = [0u8; ClassicProfile::BlockBytes];
+        put_superblock(&layout, &TestUuid, TestNow, 1, &mut block).ok_or(MissingView)?;
+        let superblock = StructureView::<Superblock>::within(&block, 0).ok_or(MissingView)?;
+        assert_eq!(superblock.get(Superblock::Magic), Ext2Format::Magic);
+        assert_eq!(superblock.get(Superblock::BlocksCount), OneGroupBlocks * 2);
+        assert_eq!(superblock.get(Superblock::BlockGroupNumber), 1);
+        assert_eq!(superblock.get(Superblock::Uuid), TestUuid);
+        assert_eq!(
+            &superblock.get(Superblock::VolumeName)[..VolumeLabel.len()],
+            VolumeLabel
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn group_zero_superblock_sits_after_the_boot_block() -> TestResult {
+        let layout = one_group_layout();
+        let mut block = [0xffu8; ClassicProfile::BlockBytes];
+        put_superblock(&layout, &TestUuid, TestNow, 0, &mut block).ok_or(MissingView)?;
+        // The 1024 bytes before the primary superblock are the boot block: zero.
+        assert!(block[..1024].iter().all(|&byte| byte == 0));
+        let superblock = StructureView::<Superblock>::within(&block, 1024).ok_or(MissingView)?;
+        assert_eq!(superblock.get(Superblock::Magic), Ext2Format::Magic);
+        Ok(())
+    }
+
+    #[test]
+    fn group_bitmap_blocks_mark_metadata_and_reserved_inodes() -> TestResult {
+        let layout = one_group_layout();
+        let plan = group_plan(&layout, 0);
+        let mut block = [0u8; ClassicProfile::BlockBytes];
+        set_group_block_bitmap(&plan, &mut block);
+        // Blocks 0 to 37 are used (38 with the directories counted from the table end at 36).
+        assert_eq!(block[0], 0xff);
+        assert_eq!(block[4], 0x3f);
+        assert_eq!(block[5], 0);
+        let mut inodes = [0u8; ClassicProfile::BlockBytes];
+        set_group_inode_bitmap(&layout, 0, &mut inodes);
+        // The first eleven inodes are reserved; the 1024 real inodes are free.
+        assert_eq!(inodes[0], 0xff);
+        assert_eq!(inodes[1], 0x07);
+        assert_eq!(inodes[2], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn root_inode_records_a_directory_with_its_block() -> TestResult {
+        let mut table = [0u8; ClassicProfile::BlockBytes];
+        initialize_directory_inode(
+            &mut table,
+            inode_offset(Ext2Format::RootInode),
+            RootDirectoryMode,
+            RootDirectoryLinks,
+            TestNow,
+            36,
+        )
+        .ok_or(MissingView)?;
+        let inode = StructureView::<Inode>::within(&table, inode_offset(Ext2Format::RootInode))
+            .ok_or(MissingView)?;
+        assert_eq!(inode.get(Inode::Mode), 0o040755);
+        assert_eq!(inode.get(Inode::LinksCount), 3);
+        assert_eq!(inode.get(Inode::Size), ClassicProfile::BlockBytes as u32);
+        assert_eq!(inode.get(Inode::SectorCount), 8);
+        assert_eq!(inode.get(Inode::FirstBlock).get(), 36);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_blocks_hold_dot_entries_and_lost_and_found() -> TestResult {
+        let mut root = [0xffu8; ClassicProfile::BlockBytes];
+        put_root_directory(&mut root).ok_or(MissingView)?;
+        let entry = StructureView::<DirectoryEntryHeader>::within(&root, LostFoundEntryOffset)
+            .ok_or(MissingView)?;
+        assert_eq!(entry.get(DirectoryEntryHeader::Inode), ReservedInodes);
+        assert_eq!(entry.get(DirectoryEntryHeader::NameLength), 10);
+        assert_eq!(
+            entry.get(DirectoryEntryHeader::RecordLength) as usize,
+            ClassicProfile::BlockBytes - LostFoundEntryOffset
+        );
+        let mut lost_found = [0xffu8; ClassicProfile::BlockBytes];
+        put_lost_found_directory(&mut lost_found).ok_or(MissingView)?;
+        let parent =
+            StructureView::<DirectoryEntryHeader>::within(&lost_found, 12).ok_or(MissingView)?;
+        assert_eq!(
+            parent.get(DirectoryEntryHeader::Inode),
+            Ext2Format::RootInode
+        );
+        assert_eq!(
+            parent.get(DirectoryEntryHeader::RecordLength) as usize,
+            ClassicProfile::BlockBytes - 12
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_one_group_format_writes_in_the_cpp_order() -> TestResult {
+        let layout = one_group_layout();
+        let mut scratch = scratch();
+        let mut cursor = BrkvolExt2FormatCursor::default();
+        // Superblock, descriptor, block bitmap, inode bitmap, two table chunks, root, lost+found.
+        let expected = [
+            (0u64, 1u32, 0u64),
+            (1, 1, 16 * ClassicProfile::BlockBytes as u64),
+            (2, 1, 0),
+            (3, 1, 0),
+            (4, 16, 0),
+            (20, 16, 0),
+            (36, 1, 0),
+            (37, 1, 0),
+        ];
+        for (block, count, offset) in expected {
+            let next = step(&layout, cursor, &mut scratch);
+            assert_eq!(next.action, BrkvolExt2FormatAction::Write as u32);
+            assert_eq!(
+                (next.block, next.count, next.data_offset_bytes),
+                (block, count, offset)
+            );
+            cursor = next.cursor;
+        }
+        let end = step(&layout, cursor, &mut scratch);
+        assert_eq!(end.action, BrkvolExt2FormatAction::Finished as u32);
+        assert_eq!(end.result, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_two_group_format_visits_both_groups_in_order() -> TestResult {
+        let layout = two_group_layout();
+        let mut scratch = scratch();
+        let mut cursor = BrkvolExt2FormatCursor::default();
+        let mut blocks = Vec::new();
+        loop {
+            let next = step(&layout, cursor, &mut scratch);
+            if next.action != BrkvolExt2FormatAction::Write as u32 {
+                assert_eq!(next.result, 0);
+                break;
+            }
+            blocks.push(next.block);
+            cursor = next.cursor;
+        }
+        // Each group writes superblock, descriptor, two bitmaps and two table chunks: six writes. Group
+        // 1's superblock starts at its first block (32768); the two directories come last.
+        assert_eq!(blocks[6], OneGroupBlocks as u64);
+        assert_eq!(blocks.len(), 6 + 6 + 2);
+        Ok(())
+    }
+
+    #[test]
+    fn advance_refuses_a_scratch_of_the_wrong_length() -> TestResult {
+        let layout = one_group_layout();
+        let mut short = vec![0u8; ClassicProfile::BlockBytes];
+        let refused_step = advance(
+            &layout,
+            &TestUuid,
+            TestNow,
+            TestScratchBlocks,
+            BrkvolExt2FormatCursor::default(),
+            &mut short,
+        );
+        assert_eq!(refused_step.result, InvalidLayout);
+        assert_eq!(refused_step.action, BrkvolExt2FormatAction::Finished as u32);
+        Ok(())
+    }
+
+    #[test]
+    fn an_undecodable_stage_finishes_with_invalid_layout() -> TestResult {
+        let layout = one_group_layout();
+        let mut scratch = scratch();
+        let cursor = BrkvolExt2FormatCursor {
+            stage: 99,
+            group: 0,
+            index: 0,
+        };
+        let next = step(&layout, cursor, &mut scratch);
+        assert_eq!(next.result, InvalidLayout);
+        assert_eq!(next.action, BrkvolExt2FormatAction::Finished as u32);
+        Ok(())
+    }
+}

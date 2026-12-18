@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 
 #[allow(non_snake_case)]
+pub mod BrkvolExt2Format;
+#[allow(non_snake_case)]
+pub mod BrkvolExt2Plan;
+#[allow(non_snake_case)]
 pub mod Ext2ExtendedTime;
 #[allow(non_snake_case)]
 pub mod Ext2Options;

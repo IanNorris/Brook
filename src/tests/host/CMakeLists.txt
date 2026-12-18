@@ -2278,6 +2278,13 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ext2_trim_plan PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_trim_plan"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+    # BRKVOL ext2 format (task #45): the plan and the sans-IO write transcript against the C++ formatter.
+    add_parity_test(NAME parity_brkvol_ext2_format
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/brkvol_ext2_format/main.cpp"
+        GOLDEN brkvol_ext2_format)
+    target_compile_options(parity_brkvol_ext2_format PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/brkvol_ext2_format"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_inject_parse
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/inject_parse/main.cpp"
         GOLDEN inject_parse)

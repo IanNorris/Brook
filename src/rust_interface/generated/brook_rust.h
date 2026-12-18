@@ -48,6 +48,105 @@
 #define BrookRustWord64Bytes 8
 
 /*
+ Result code for a layout the format refuses, as the C++ returns it: -EINVAL.
+ */
+#define BrookRustInvalidLayout -22
+
+/*
+ Result code for a write the caller reports as failed, as the C++ returns it: -EIO.
+ */
+#define BrookRustWriteFailed -5
+
+/*
+ Blocks at the start of the scratch that the working area uses for the group writes.
+ */
+#define BrookRustScratchWorkingBlocks 16
+
+/*
+ Bits in one bitmap byte.
+ */
+#define BrookRustBitsPerByte 8
+
+/*
+ The short directory-entry record length: a 4-byte-aligned header plus a one-character name.
+ */
+#define BrookRustShortDirentBytes 12
+
+
+
+
+
+/*
+ Links to the root directory: itself, ".", and lost+found's "..".
+ */
+#define BrookRustRootDirectoryLinks 3
+
+/*
+ Links to lost+found: itself and ".".
+ */
+#define BrookRustLostFoundDirectoryLinks 2
+
+/*
+ Byte offset of the lost+found entry in the root directory block: after "." and "..".
+ */
+#define BrookRustLostFoundEntryOffset (2 * (size_t)BrookRustShortDirentBytes)
+
+
+
+/*
+ Bits in one block bitmap (one block).
+ */
+#define BrookRustBlockBitmapBits ((uint32_t)BrookRustBlockBytes * BrookRustBitsPerByte)
+
+/*
+ Bits held by an inode bitmap block, which bounds the inodes of a group.
+ */
+#define BrookRustInodeBitmapBits BrookRustBlockBitmapBits
+
+/*
+ Brook policy: a last group smaller than this many blocks is dropped rather than formatted.
+ */
+#define BrookRustMinimumLastGroupBlocks 256
+
+/*
+ Brook policy: the smallest area that is formatted at all.
+ */
+#define BrookRustMinimumVolumeBlocks 64
+
+/*
+ Brook policy: the most inodes one group may hold, so an inode table stays small.
+ */
+#define BrookRustMaximumInodesPerGroup 8192
+
+/*
+ Blocks of each group's bitmaps: one block bitmap and one inode bitmap.
+ */
+#define BrookRustGroupBitmapBlocks 2
+
+/*
+ The group-0 superblock block that precedes the descriptor table in a backup group.
+ */
+#define BrookRustBackupSuperblockBlocks 1
+
+/*
+ Directories the formatter creates in group 0: the root and lost+found.
+ */
+#define BrookRustDirectoryCount 2
+
+
+
+/*
+ The largest inode count a 32-bit inode number space can hold.
+ */
+#define BrookRustMaximumTotalInodes (uint64_t)UINT32_MAX
+
+
+
+
+
+
+
+/*
  Reserved ranges one group can hold: its backup area, its two bitmaps, and its inode table.
  */
 #define BrookRustMaximumReservedRanges 4
@@ -439,6 +538,62 @@ typedef struct {
   bool interrupts_usable;
 } BrookRustAhciHealthOutcome;
 
+typedef uint32_t BrookRustExt2BlockCount;
+
+typedef uint32_t BrookRustExt2GroupCount;
+
+/*
+ The formatted geometry of one BRKVOL data area. C++ lays out these five 32-bit fields in this
+ order, so the struct crosses the boundary unchanged.
+ */
+typedef struct {
+  BrookRustExt2BlockCount blocks;
+  BrookRustExt2GroupCount groups;
+  uint32_t inodes_per_group;
+  BrookRustExt2BlockCount inode_table_blocks;
+  BrookRustExt2BlockCount descriptor_blocks;
+} BrookRustBrkvolExt2Layout;
+
+/*
+ The plan's answer. The C++ plan writes its fields before some of its checks fail, so a refused
+ plan can still carry a partly filled layout; the facade hands both back unchanged.
+ */
+typedef struct {
+  BrookRustBrkvolExt2Layout layout;
+  bool succeeded;
+} BrookRustBrkvolExt2PlanOutcome;
+
+/*
+ The cursor between calls: which stage the next write belongs to, the group, and a stage index
+ (descriptor block, or the first block of the next inode-table chunk). All zero is the start.
+ */
+typedef struct {
+  uint32_t stage;
+  uint32_t group;
+  uint32_t index;
+} BrookRustBrkvolExt2FormatCursor;
+
+/*
+ One step. On Write, the caller writes `count` blocks at `block` from the scratch at
+ `data_offset_bytes`, then calls again with `cursor`. On Finished, `result` is the answer.
+ */
+typedef struct {
+  BrookRustBrkvolExt2FormatCursor cursor;
+  uint32_t action;
+  uint64_t block;
+  uint32_t count;
+  uint64_t data_offset_bytes;
+  int32_t result;
+} BrookRustBrkvolExt2FormatStep;
+
+/*
+ Writable bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytesMut;
+
 typedef int64_t BrookRustSecondsSinceEpoch;
 
 typedef uint64_t BrookRustNanoseconds;
@@ -462,10 +617,6 @@ typedef struct {
   uint32_t extra;
   bool succeeded;
 } BrookRustExt2EncodedTimestamp;
-
-typedef uint32_t BrookRustExt2BlockCount;
-
-typedef uint32_t BrookRustExt2GroupCount;
 
 /*
  The geometry of a store, or the refusal. When `succeeded` is false the fields are zero.
@@ -577,14 +728,6 @@ typedef struct {
   bool overflow;
   bool succeeded;
 } BrookRustHwTextOutcome;
-
-/*
- Writable bytes lent by C++ for the duration of one call.
- */
-typedef struct {
-  uint8_t *pointer;
-  size_t length;
-} BrookRustForeignBytesMut;
 
 /*
  A text writer's state going in. `overflow` is a byte, never a bool, because C++ writes it.
@@ -894,6 +1037,30 @@ BrookRustAhciHealthOutcome brook_rust_storage_ahci_commands_irq_health_record(ui
  writes those bytes until this function returns. A null pointer is a missing buffer.
  */
 bool brook_rust_storage_ata_flush_capability_supports_flush_ext(BrookRustForeignBytes identify);
+
+/*
+ The geometry of a BRKVOL data area of `bytes` bytes, with `inodes_per_group` inodes per group.
+ */
+BrookRustBrkvolExt2PlanOutcome brook_rust_file_systems_brkvol_ext2_plan(BrookRustByteCount bytes,
+                                                                        uint32_t inodes_per_group);
+
+/*
+ The next step of the format: the write to perform, or the result. `uuid` is the 16-byte identity
+ and `scratch` the caller's `scratch_blocks` blocks, which Rust fills for each write.
+
+ # Safety
+ `uuid` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it points
+ into one live allocation readable for its length of initialized bytes, and nothing writes those
+ bytes until this function returns. `scratch` satisfies the `ForeignBytesMut` contract for this
+ call: if its pointer is non-null, it points into one live allocation of `scratch_blocks * 4096`
+ initialized bytes, which nothing else reads or writes until this function returns.
+ */
+BrookRustBrkvolExt2FormatStep brook_rust_file_systems_brkvol_ext2_format_advance(BrookRustBrkvolExt2Layout layout,
+                                                                                 BrookRustForeignBytes uuid,
+                                                                                 uint32_t now,
+                                                                                 uint32_t scratch_blocks,
+                                                                                 BrookRustBrkvolExt2FormatCursor cursor,
+                                                                                 BrookRustForeignBytesMut scratch);
 
 BrookRustExt2DecodedTimestamp brook_rust_file_systems_ext2_extended_time_decode(uint32_t base,
                                                                                 uint32_t extra);
