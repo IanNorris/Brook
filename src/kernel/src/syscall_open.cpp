@@ -57,10 +57,10 @@ static int OpenProcMemFd(Process* proc, const char* path, uint64_t flags, bool* 
     uint64_t number = 0;
     if (*part < '0' || *part > '9') return -ENOENT;
     while (*part >= '0' && *part <= '9') {
-        if (number >= MAX_FDS) { *matched=true;return -ENOENT; }
+        if (number >= FD_TABLE_MAX) { *matched=true;return -ENOENT; }
         number = number * 10 + *part++ - '0';
     }
-    if (number >= MAX_FDS) { *matched=true;return -ENOENT; }
+    if (number >= FD_TABLE_MAX) { *matched=true;return -ENOENT; }
     KernelOperationGuard operation(proc);
     FdRef source(proc, static_cast<int>(number));
     if (!source) { *matched=true;return -ENOENT; }
@@ -444,6 +444,20 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
         return fd;
     }
 
+    // /sys/kernel/tracing/trace_marker: Steam writes a line per frame; discard it
+    // like a tracer with no readers, instead of failing every probe with ENOENT.
+    if (brook::SyntheticTraceMarkerPath(syntheticPath))
+    {
+        if((flags&0xc0)==0xc0)return -EEXIST;
+        if(flags&0x10000)return -ENOTDIR;
+        FdEntry owned{};owned.type=FdType::DevNull;
+        owned.fdFlags=(flags&0x80000u)?1:0;
+        int fd=FdPublishNew(proc,owned,static_cast<uint32_t>(flags));
+        return fd<0?-EMFILE:fd;
+    }
+    if (const char* probe = brook::SyntheticProbeFile(syntheticPath))
+        return OpenSyntheticFile(proc, probe, flags);
+
     // /sys/devices/system/cpu/{possible,present,online,offline,kernel_max}
     // from the live CPU count (glibc get_nprocs_conf, Chromium, Firefox).
     if (const char* cpus = SysfsCpuAttribute(syntheticPath, SmpGetCpuCount(), MAX_CPUS))
@@ -584,10 +598,10 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
         if (isPak)
         {
             uint32_t usedFds = 0;
-            for (uint32_t fi = 0; fi < MAX_FDS; fi++)
-                if (proc->fds[fi].type != FdType::None) usedFds++;
+            for (uint32_t fi = 0, count = ProcessFdCapacity(proc); fi < count; fi++)
+                if (ProcessFdSlot(proc, fi)->type != FdType::None) usedFds++;
             SerialPrintf("sys_open FAIL: '%s' (resolved '%s') fds=%u/%u\n",
-                         path, lookupPath, usedFds, MAX_FDS);
+                         path, lookupPath, usedFds, ProcessFdLimit(proc));
         }
         return -ENOENT;
     }

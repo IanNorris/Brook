@@ -18,6 +18,11 @@ static Process* g_allProcesses[2];
 static uint32_t g_processCount;
 static SpinLock g_allProcLock;
 static SpinLock* ProcessFdLock(Process* p) { return &p->fdLock; }
+// Fixed MAX_FDS-slot table: what ProcessFdSlot/ProcessFdCapacity give a task
+// that never grew past its first chunk.
+static FdEntry* ProcessFdSlot(const Process* p, uint32_t fd) { return p->fds && fd < MAX_FDS ? &p->fds[fd] : nullptr; }
+static uint32_t ProcessFdCapacity(const Process* p) { return p->fds ? MAX_FDS : 0; }
+
 static uint64_t SchedLockAcquire(SpinLock& lock) { SpinLockAcquire(&lock); return 0; }
 static void SchedLockRelease(SpinLock& lock, uint64_t) { SpinLockRelease(&lock); }
 static Process* owner;

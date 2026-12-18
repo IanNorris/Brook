@@ -37,6 +37,14 @@ public:
         return 0;
     }
 
+    // clone3 set_tid: take exactly this number, or 0 if it is out of range or in use.
+    uint32_t ReserveSpecific(PidIdLease& lease, uint32_t number)
+    {
+        if (!number || number >= PidNamespaceIdLimit || Contains(number)) return 0;
+        Attach(lease, number);
+        return number;
+    }
+
     void Retain(PidIdLease& lease, uint32_t number)
     {
         if (!number || !Contains(number)) __builtin_trap();

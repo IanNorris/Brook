@@ -300,12 +300,101 @@ void ProcessReleaseFileFault(Process* proc)
 
 // Allocate a fresh fd table. Returns nullptr on OOM. Each entry is zeroed
 // so type==FdType::None and handle==nullptr.
-static FdEntry* AllocFdTable()
+static FdEntry* AllocFdChunk()
 {
-    auto* table = static_cast<FdEntry*>(kmalloc(sizeof(FdEntry) * MAX_FDS));
-    if (!table) return nullptr;
-    memset(table, 0, sizeof(FdEntry) * MAX_FDS);
-    return table;
+    auto* chunk = static_cast<FdEntry*>(kmalloc(sizeof(FdEntry) * FD_CHUNK));
+    if (!chunk) return nullptr;
+    memset(chunk, 0, sizeof(FdEntry) * FD_CHUNK);
+    return chunk;
+}
+
+// First chunk plus the (empty) overflow index. Returns false on OOM with
+// nothing allocated.
+static bool AllocFdTables(FdEntry*& base, FdOverflow*& extra)
+{
+    base = AllocFdChunk();
+    if (!base) { extra = nullptr; return false; }
+    extra = static_cast<FdOverflow*>(kmalloc(sizeof(FdOverflow)));
+    if (!extra) { kfree(base); base = nullptr; return false; }
+    memset(extra, 0, sizeof(FdOverflow));
+    return true;
+}
+static bool AllocProcessFds(Process* proc) { return AllocFdTables(proc->fds, proc->fdExtra); }
+
+static void FreeFdTables(FdEntry* base, FdOverflow* extra)
+{
+    if (extra) {
+        for (uint32_t i = 0; i < extra->count; ++i) kfree(extra->chunks[i]);
+        kfree(extra);
+    }
+    kfree(base);
+}
+
+uint32_t ProcessFdLimit(const Process* proc)
+{
+    // RLIMIT_NOFILE is kept on the thread-group leader (resource_limits.h).
+    const Process* owner = proc->isThread && proc->threadLeader ? proc->threadLeader : proc;
+    const uint64_t soft = __atomic_load_n(&owner->nofileLimits.soft, __ATOMIC_RELAXED);
+    return soft > FD_TABLE_MAX ? FD_TABLE_MAX : static_cast<uint32_t>(soft);
+}
+
+static FdTableView ProcessFdView(const Process* proc)
+{
+    return FdTableView(proc->fds, proc->fdExtra, ProcessFdLimit(proc));
+}
+
+FdEntry* ProcessFdSlot(const Process* proc, uint32_t fd)
+{
+    return proc && proc->fds ? FdTableView(proc->fds, proc->fdExtra).slot(fd) : nullptr;
+}
+
+uint32_t ProcessFdCapacity(const Process* proc)
+{
+    return proc && proc->fds ? FdTableView(proc->fds, proc->fdExtra).capacity() : 0;
+}
+
+// Copy `src`'s descriptors into a fresh table whose chunks it grows to match.
+// If src grew while the copy ran, what was copied is unwound (through the child's
+// normal close path when `child` is given, else by releasing the entries) and the
+// copy restarts against the larger table.
+static bool SnapshotFdTable(FdEntry* dstBase, FdOverflow* dstExtra, Process* src, Process* child)
+{
+    const FdTableView source(src->fds, src->fdExtra);
+    FdTableView destination(dstBase, dstExtra);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const uint32_t wanted = source.capacity();
+        while (destination.capacity() < wanted) {
+            FdEntry* chunk = AllocFdChunk();
+            if (!chunk) return false;
+            // The destination is private and unpublished: its lock is not contended.
+            SpinLock privateLock{};
+            if (!FdTableInstallChunk(dstExtra, &privateLock, chunk)) { kfree(chunk); return false; }
+        }
+        bool destinationShort = false;
+        if (FdTableForkSnapshot(destination, source, ProcessFdLock(src), FdRetainCopy, UnixLifePublished,
+                                &destinationShort)) return true;
+        if (!destinationShort) return false;
+        if (child) ProcessCloseAllFds(child);
+        else
+            for (uint32_t i = 0, count = destination.capacity(); i < count; ++i) {
+                FdEntry* slot = destination.slot(i);
+                if (slot->type != FdType::None) { FdReleaseOwnedEntry(*slot); *slot = FdEntry{}; }
+            }
+    }
+    return false;
+}
+
+// Add one chunk when the table is full but the soft limit still has room. The
+// chunk is allocated before taking the table lock (the lock is a spinlock).
+// False once the limit or the table ceiling is reached, or on OOM.
+static bool FdGrowTable(Process* proc)
+{
+    const auto view = ProcessFdView(proc);
+    if (!proc->fdExtra || view.capacity() >= view.limit) return false;
+    FdEntry* chunk = AllocFdChunk();
+    if (!chunk) return false;
+    if (!FdTableInstallChunk(proc->fdExtra, ProcessFdLock(proc), chunk)) { kfree(chunk); return false; }
+    return true;
 }
 
 // Table exhaustion is common (Steam fills 1024 fds and retries every few
@@ -317,7 +406,7 @@ static void FdReportExhausted(Process* proc)
     const uint64_t last = __atomic_load_n(&lastTick, __ATOMIC_RELAXED);
     if (last && now - last < 1000) { __atomic_fetch_add(&suppressed, 1, __ATOMIC_RELAXED); return; }
     __atomic_store_n(&lastTick, now ? now : 1, __ATOMIC_RELAXED);
-    SerialPrintf("FD: pid %u exhausted %u fds (+%lu suppressed)\n", proc->pid, MAX_FDS,
+    SerialPrintf("FD: pid %u exhausted %u fds (+%lu suppressed)\n", proc->pid, ProcessFdLimit(proc),
                  __atomic_exchange_n(&suppressed, 0, __ATOMIC_RELAXED));
 }
 
@@ -330,8 +419,10 @@ int FdPublishNew(Process* proc, const FdEntry& owned, uint32_t openFlags,
     if (!file) return -12; // ENOMEM
     FdEntry entry = owned;
     entry.file = file;
-    int fd = FdTablePublishOwned(proc->fds, ProcessFdLock(proc), entry, 0, -1, nullptr,
-                                 published, nullptr, nullptr, pinned);
+    int fd;
+    do fd = FdTablePublishOwned(ProcessFdView(proc), ProcessFdLock(proc), entry, 0, -1, nullptr,
+                                published, nullptr, nullptr, pinned);
+    while (fd == -24 && FdGrowTable(proc));
     if (fd < 0)
     {
         OpenFileRelease(file);
@@ -346,7 +437,28 @@ int FdPublishPrepared(Process* proc, const FdEntry& owned, OpenFile* file,
     if (!proc || !proc->fds || !file) return -24;
     FdEntry entry = owned;
     entry.file = file;
-    int fd = FdTablePublishOwned(proc->fds, ProcessFdLock(proc), entry, 0, -1, nullptr, published);
+    int fd;
+    do fd = FdTablePublishOwned(ProcessFdView(proc), ProcessFdLock(proc), entry, 0, -1, nullptr, published);
+    while (fd == -24 && FdGrowTable(proc));
+    return fd;
+}
+
+int FdPublishOwnedAt(Process* proc, const FdEntry& owned, uint32_t minimum, int replacement,
+                     FdClaimResult* retired, void (*published)(int, const FdEntry&),
+                     FdLogicalClose closing, void* context)
+{
+    if (!proc || !proc->fds) return -24;
+    const uint32_t limit = ProcessFdLimit(proc);
+    if (replacement >= 0 && static_cast<uint32_t>(replacement) >= limit) return -9;  // EBADF
+    if (replacement < 0 && minimum >= limit) return -22;                              // EINVAL
+    int fd;
+    for (;;) {
+        fd = FdTablePublishOwned(ProcessFdView(proc), ProcessFdLock(proc), owned, minimum, replacement,
+                                 retired, published, closing, context);
+        // -24: no free slot, or a replacement target past the allocated chunks.
+        if (fd != -24 || !FdGrowTable(proc)) break;
+    }
+    if (fd == -24) FdReportExhausted(proc);
     return fd;
 }
 
@@ -362,7 +474,9 @@ int FdPublishNewPair(Process* proc, const FdEntry& first, uint32_t firstFlags,
     FdEntry entries[2] = {first, second};
     entries[0].file = a;
     entries[1].file = b;
-    int result = FdTablePublishPair(proc->fds, ProcessFdLock(proc), entries[0], entries[1], out, published);
+    int result;
+    do result = FdTablePublishPair(ProcessFdView(proc), ProcessFdLock(proc), entries[0], entries[1], out, published);
+    while (result == -24 && FdGrowTable(proc));
     if (result < 0) {
         OpenFileRelease(a);
         OpenFileRelease(b);
@@ -386,14 +500,14 @@ void FdFree(Process* proc, int fd)
 {
     ProcessOperationGuard credentialOperation(ProcessCurrent());
     if (!proc || !proc->fds) return;
-    FdTableFree(proc->fds, ProcessFdLock(proc), fd);
+    FdTableFree(ProcessFdView(proc), ProcessFdLock(proc), fd);
 }
 
 FdEntry* FdGet(Process* proc, int fd)
 {
     ProcessOperationGuard credentialOperation(ProcessCurrent());
     if (!proc || !proc->fds) return nullptr;
-    return FdTableGet(proc->fds, ProcessFdLock(proc), fd);
+    return FdTableGet(ProcessFdView(proc), ProcessFdLock(proc), fd);
 }
 
 bool FdClaim(Process* proc, int fd, FdClaimResult* out)
@@ -401,14 +515,14 @@ bool FdClaim(Process* proc, int fd, FdClaimResult* out)
     ProcessOperationGuard credentialOperation(ProcessCurrent());
     if (!proc || !proc->fds) return false;
     FileLockCloseContext context(proc);
-    return FdTableClaim(proc->fds, ProcessFdLock(proc), fd, out,FileLockCloseContext::Closing,&context);
+    return FdTableClaim(ProcessFdView(proc), ProcessFdLock(proc), fd, out,FileLockCloseContext::Closing,&context);
 }
 
 FdEntry* FdGetRef(Process* proc, int fd)
 {
     ProcessOperationGuard credentialOperation(ProcessCurrent());
     if (!proc || !proc->fds) return nullptr;
-    return FdTablePin(proc->fds, ProcessFdLock(proc), fd);
+    return FdTablePin(ProcessFdView(proc), ProcessFdLock(proc), fd);
 }
 
 void FdPut(Process* proc, int fd)
@@ -418,7 +532,7 @@ void FdPut(Process* proc, int fd)
     FdClaimResult c;
     // If this drops the last pin on a slot whose close() was deferred, the core
     // hands back the snapshot to finalize the handle outside the table lock.
-    if (FdTableUnpin(proc->fds, ProcessFdLock(proc), fd, &c)) {
+    if (FdTableUnpin(ProcessFdView(proc), ProcessFdLock(proc), fd, &c)) {
         UnixLifeClaim(fd, c);
         FinalizeClosedFd(c);
     }
@@ -429,7 +543,7 @@ FdCloseResult FdClose(Process* proc, int fd, FdClaimResult* out)
     ProcessOperationGuard credentialOperation(ProcessCurrent());
     if (!proc || !proc->fds) return FdCloseResult::NotFound;
     FileLockCloseContext context(proc);
-    return FdTableClose(proc->fds, ProcessFdLock(proc), fd, out,FileLockCloseContext::Closing,&context);
+    return FdTableClose(ProcessFdView(proc), ProcessFdLock(proc), fd, out,FileLockCloseContext::Closing,&context);
 }
 
 // ---------------------------------------------------------------------------
@@ -906,8 +1020,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     proc->schedPriority = 2;  // SCHED_PRIORITY_NORMAL
 
     // Allocate shared fd table (shared across CLONE_FILES threads).
-    proc->fds = AllocFdTable();
-    if (!proc->fds)
+    if (!AllocProcessFds(proc))
     {
         SerialPuts("PROC: fd table allocation failed\n");
         SchedulerFreePid(proc->pid);
@@ -916,7 +1029,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     }
 
     if(ProcessFsInitialize(proc)) {
-        kfree(proc->fds);SchedulerFreePid(proc->pid);FreeProcessStruct(proc);return nullptr;
+        FreeFdTables(proc->fds, proc->fdExtra);SchedulerFreePid(proc->pid);FreeProcessStruct(proc);return nullptr;
     }
 
     // Allocate per-process kernel stack with guard pages (for ring 3→0 transitions).
@@ -924,7 +1037,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     if (!kstackAddr)
     {
         SerialPuts("PROC: kernel stack allocation failed\n");
-        kfree(proc->fds);
+        FreeFdTables(proc->fds, proc->fdExtra);
         SchedulerFreePid(proc->pid);
         FreeProcessStruct(proc);
         return nullptr;
@@ -938,7 +1051,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     {
         SerialPuts("PROC: page table allocation failed\n");
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
-        kfree(proc->fds);
+        FreeFdTables(proc->fds, proc->fdExtra);
         SchedulerFreePid(proc->pid);
         FreeProcessStruct(proc);
         return nullptr;
@@ -952,7 +1065,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
         SerialPuts("PROC: ELF load failed\n");
 
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
-        kfree(proc->fds);
+        FreeFdTables(proc->fds, proc->fdExtra);
         SchedulerFreePid(proc->pid);
         FreeProcessStruct(proc);
         return nullptr;
@@ -1023,7 +1136,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
                          proc->elf.interpPath);
 
             VmmFreeKernelStack(VirtualAddress(proc->kernelStackBase), KERNEL_STACK_PAGES);
-            kfree(proc->fds);
+            FreeFdTables(proc->fds, proc->fdExtra);
             SchedulerFreePid(proc->pid);
             FreeProcessStruct(proc);
             return nullptr;
@@ -1065,7 +1178,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
         SerialPuts("PROC: stack allocation failed\n");
 
         VmmFreeKernelStack(VirtualAddress(proc->kernelStackBase), KERNEL_STACK_PAGES);
-        kfree(proc->fds);
+        FreeFdTables(proc->fds, proc->fdExtra);
         SchedulerFreePid(proc->pid);
         FreeProcessStruct(proc);
         return nullptr;
@@ -1075,7 +1188,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     proc->stackTop  = stackVirtTop - 8;
     if (!SetupTLS(proc,stackVirtBase,guardPages)) {
         VmmFreeKernelStack(VirtualAddress(proc->kernelStackBase),KERNEL_STACK_PAGES);
-        kfree(proc->fds); SchedulerFreePid(proc->pid); FreeProcessStruct(proc); return nullptr;
+        FreeFdTables(proc->fds, proc->fdExtra); SchedulerFreePid(proc->pid); FreeProcessStruct(proc); return nullptr;
     }
 
     // Complete fallible stack construction before accepting caller-owned FDs.
@@ -1083,7 +1196,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     uint64_t userSP = SetupUserStack(proc, argc, argv, envc, envp, interpBase, vdsoBase);
     if(!userSP) {
         VmmFreeKernelStack(VirtualAddress(proc->kernelStackBase),KERNEL_STACK_PAGES);
-        kfree(proc->fds);SchedulerFreePid(proc->pid);FreeProcessStruct(proc);return nullptr;
+        FreeFdTables(proc->fds, proc->fdExtra);SchedulerFreePid(proc->pid);FreeProcessStruct(proc);return nullptr;
     }
     proc->stackTop=userSP;
 
@@ -1097,7 +1210,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
         if (standardFiles[i]) continue;
         for (uint32_t j = 0; j < i; ++j) OpenFileRelease(standardFiles[j]);
         VmmFreeKernelStack(VirtualAddress(proc->kernelStackBase),KERNEL_STACK_PAGES);
-        kfree(proc->fds);SchedulerFreePid(proc->pid);FreeProcessStruct(proc);return nullptr;
+        FreeFdTables(proc->fds, proc->fdExtra);SchedulerFreePid(proc->pid);FreeProcessStruct(proc);return nullptr;
     }
 
     // Set up standard file descriptors
@@ -1244,9 +1357,9 @@ void ProcessCloseCloexecFds(Process* proc)
     ProcessOperationGuard credentialOperation(ProcessCurrent());
     if (!proc || !proc->fds) return;
     SpinLockAcquire(ProcessFdLock(proc));
-    for (uint32_t i = 0; i < MAX_FDS; ++i)
+    for (uint32_t i = 0; i < ProcessFdCapacity(proc); ++i)
     {
-        FdEntry& fde = proc->fds[i];
+        FdEntry& fde = *ProcessFdSlot(proc, i);
         if (fde.type == FdType::None) continue;
         if (!(fde.fdFlags & 1)) continue; // not FD_CLOEXEC
         SpinLockRelease(ProcessFdLock(proc));
@@ -1264,9 +1377,9 @@ void ProcessCloseAllFds(Process* proc)
     if (!proc || !proc->fds) return;
 
     SpinLockAcquire(ProcessFdLock(proc));
-    for (uint32_t i = 0; i < MAX_FDS; ++i)
+    for (uint32_t i = 0; i < ProcessFdCapacity(proc); ++i)
     {
-        FdEntry& fde = proc->fds[i];
+        FdEntry& fde = *ProcessFdSlot(proc, i);
         if (fde.type == FdType::None) continue;
         SpinLockRelease(ProcessFdLock(proc));
         // BRO-156: force teardown even if a killed thread left this slot pinned;
@@ -1371,8 +1484,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
 
     // Fork gets its own fd table (copied from parent below). The memcpy
     // above left child->fds pointing at parent's table — replace it.
-    child->fds = AllocFdTable();
-    if (!child->fds)
+    if (!AllocProcessFds(child))
     {
         SerialPuts("FORK: fd table allocation failed\n");
         TaskBirthNote(why, TaskBirthFailure::Setup);
@@ -1437,7 +1549,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     {
         SerialPuts("FORK: kernel stack allocation failed\n");
         TaskBirthNote(why, TaskBirthFailure::KernelStack);
-        kfree(child->fds);
+        FreeFdTables(child->fds, child->fdExtra);
         SchedulerFreePid(child->pid);
         FreeProcessStruct(child);
         return nullptr;
@@ -1452,7 +1564,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
         SerialPuts("FORK: page table allocation failed\n");
         TaskBirthNote(why, TaskBirthFailure::AddressSpace);
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
-        kfree(child->fds);
+        FreeFdTables(child->fds, child->fdExtra);
         SchedulerFreePid(child->pid);
         FreeProcessStruct(child);
         return nullptr;
@@ -1466,7 +1578,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
         TaskBirthNote(why, TaskBirthFailure::AddressSpace);
 
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
-        kfree(child->fds);
+        FreeFdTables(child->fds, child->fdExtra);
         SchedulerFreePid(child->pid);
         FreeProcessStruct(child);
         return nullptr;
@@ -1474,12 +1586,12 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
 
     // Snapshot and retain under the source fd lock. Never reread mutable
     // parent slots after copying their handle into the child.
-    if (!FdTableForkSnapshot(child->fds, parent->fds, ProcessFdLock(parent), FdRetainCopy, UnixLifePublished)) {
+    if (!SnapshotFdTable(child->fds, child->fdExtra, parent, child)) {
         TaskBirthNote(why, TaskBirthFailure::Setup);
         ProcessCloseAllFds(child);
 
         VmmFreeKernelStack(kstackAddr, KERNEL_STACK_PAGES);
-        kfree(child->fds);
+        FreeFdTables(child->fds, child->fdExtra);
         SchedulerFreePid(child->pid);
         FreeProcessStruct(child);
         return nullptr;
@@ -1605,6 +1717,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     // thread groups correctly share one fd namespace. Opening a socket /
     // epoll in any thread must be visible in every sibling.
     thread->fds = leader->fds;
+    thread->fdExtra = leader->fdExtra;
     thread->parentPid = parent->parentPid;
     thread->pgid = parent->pgid;
     thread->sid = parent->sid;
@@ -1847,14 +1960,15 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     if (!replacement)return 0;
     bool wasThread = proc->isThread;
     FdEntry* privateFds = nullptr;
+    FdOverflow* privateExtra = nullptr;
     if (wasThread) {
-        privateFds = AllocFdTable();
-        if (!privateFds || !FdTableForkSnapshot(privateFds, proc->fds,
-                ProcessFdLock(proc), FdRetainCopy, UnixLifePublished)) {
+        if (!AllocFdTables(privateFds, privateExtra) ||
+            !SnapshotFdTable(privateFds, privateExtra, proc, nullptr)) {
             if (privateFds) {
-                for (uint32_t i = 0; i < MAX_FDS; ++i)
-                    if (privateFds[i].type != FdType::None) FdReleaseOwnedEntry(privateFds[i]);
-                kfree(privateFds);
+                const FdTableView table(privateFds, privateExtra);
+                for (uint32_t i = 0, count = table.capacity(); i < count; ++i)
+                    if (table.slot(i)->type != FdType::None) FdReleaseOwnedEntry(*table.slot(i));
+                FreeFdTables(privateFds, privateExtra);
             }
             AddressSpaceUnref(replacement);
             return 0;
@@ -1888,6 +2002,7 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
         // Detach the previous shared FD ownership before becoming a leader.
         // Drop the old group's liveness hold while its identity is still saved.
         proc->fds = privateFds;
+        proc->fdExtra = privateExtra;
         proc->fdLock.next = proc->fdLock.serving = 0;
         SchedulerCommitExecThreadIdentity(proc);
     }

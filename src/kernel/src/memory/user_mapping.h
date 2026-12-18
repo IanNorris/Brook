@@ -39,6 +39,13 @@ int64_t UserMappingAdviseFree(Process* actor, AddressSpaceState* space, uint64_t
 int64_t UserMappingAdviseDump(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length, bool exclude);
 int64_t UserMappingAdviseFork(Process* actor, AddressSpaceState* space, uint64_t address,
                               uint64_t length, uint32_t advice);
+// MADV_GUARD_INSTALL/REMOVE (Linux 6.13). Install discards the range's pages and
+// makes it fault on any access; remove restores the permissions it had. Only
+// private anonymous memory qualifies (EINVAL otherwise); holes give ENOMEM.
+int64_t UserMappingAdviseGuard(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length, bool install);
+// OK (0) when [address,address+length) is entirely mapped, else ENOMEM. For the
+// populate/collapse advice, which must tell an unmapped hole from a denied access.
+int64_t UserMappingRequireMapped(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length);
 // Destination must be a fresh, unpublished user AS. Failure leaves its partial
 // clone owned by destination teardown, which the caller must destroy. Parent
 // CoW downgrades may remain after failure; they are acknowledged before return.

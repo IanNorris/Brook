@@ -13,6 +13,10 @@ void FdBumpRefcount(const FdEntry* fde);
 // allocated; nothing is retained then.
 bool FdRetainCopy(FdEntry* copy);
 
+// pidfd_getfd: copy descriptor sourceFd of another task into proc as a new
+// close-on-exec descriptor. Returns the new fd or a negative errno.
+int64_t FdDuplicateFromTask(Process* proc, Process* source, int sourceFd);
+
 // Linux file flags (used in fcntl F_GETFL/F_SETFL and dup3)
 [[maybe_unused]] static constexpr int O_NONBLOCK  = 0x800;
 

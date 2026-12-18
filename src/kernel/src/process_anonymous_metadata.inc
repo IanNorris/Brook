@@ -10,11 +10,12 @@ int ProcessReadAnonymousFdMetadata(Process* viewer, Process* target, uint32_t fd
     void* memfd = nullptr;
     auto* lock = ProcessFdLock(target);
     SpinLockAcquire(lock);
-    if (!target->fds || fd >= MAX_FDS || target->fds[fd].type == FdType::None || target->fds[fd].closing) {
+    const FdEntry* slot = ProcessFdSlot(target, fd);
+    if (!slot || slot->type == FdType::None || slot->closing) {
         SpinLockRelease(lock);
         return -2;
     }
-    const auto& entry = target->fds[fd];
+    const auto& entry = *slot;
     type = entry.type; flags = entry.flags;
     const bool sameGroup = viewer->tgid == target->tgid && viewerGroup == targetGroup;
     switch (type) {
@@ -27,7 +28,7 @@ int ProcessReadAnonymousFdMetadata(Process* viewer, Process* target, uint32_t fd
             if (!sameGroup) { SpinLockRelease(lock); return -13; }
             if (!entry.handle) { SpinLockRelease(lock); return -2; }
             memfd = entry.handle; MemFdHandleRef(memfd); break;
-        case FdType::Pipe: case FdType::UnixSocket: case FdType::EventFd: case FdType::Inotify:
+        case FdType::Pipe: case FdType::UnixSocket: case FdType::EventFd: case FdType::Inotify: case FdType::Pidfd:
         case FdType::EpollFd: case FdType::TimerFd: case FdType::SignalFd:
         case FdType::SyncFile: case FdType::DevKeyboard: case FdType::DevNull:
         case FdType::DevUrandom: case FdType::DevDsp: case FdType::DevTty:
@@ -45,7 +46,8 @@ int ProcessReadAnonymousFdMetadata(Process* viewer, Process* target, uint32_t fd
     if (type == FdType::Pipe && !(flags & 0x04)) out->mode = 0010666;
     else if (type == FdType::UnixSocket) out->mode = 0140666;
     else if (type == FdType::EventFd || type == FdType::EpollFd || type == FdType::TimerFd ||
-             type == FdType::SignalFd || type == FdType::SyncFile || type == FdType::Inotify) out->mode = 0100666;
+             type == FdType::SignalFd || type == FdType::SyncFile || type == FdType::Inotify ||
+             type == FdType::Pidfd) out->mode = 0100666;
     else {
         out->mode = 0020666;
         out->rdev = type == FdType::Pipe || type == FdType::DevTty ? 0x8800 :

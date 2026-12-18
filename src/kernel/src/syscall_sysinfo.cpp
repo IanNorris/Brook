@@ -88,8 +88,8 @@ static rlimit64 ReportedResourceLimit(uint64_t resource)
 
 // RLIMIT_CORE and RLIMIT_NOFILE are stored per thread group. NOFILE's soft
 // limit may be raised to its hard limit (Proton does so for esync); the
-// descriptor table itself still holds MAX_FDS slots, so allocation beyond
-// that fails with EMFILE whatever the limit says.
+// descriptor table grows in MAX_FDS-slot chunks up to that soft limit
+// (ProcessFdLimit in process.cpp), so a raised limit takes effect at once.
 static bool StoredResourceLimit(uint64_t resource)
 {
     return resource==RlimitCore || resource==RlimitNofile ||

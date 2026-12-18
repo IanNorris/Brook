@@ -371,6 +371,27 @@ bool MappingTransaction::ProtectMapping(uint64_t begin, uint64_t end, uint32_t p
     if (touched==1 && !alreadyPending && end-begin==4096) shootdownAddress_=begin;
     return true;
 }
+bool MappingTransaction::GuardMapping(uint64_t begin, uint64_t end, bool install) {
+    if (!locked_ || faultScoped_) KernelPanic("mapping: guard without lock or in fault scope");
+    if (!ranges_.CanSetForkFlags(space_->ranges,begin,end)) return false;
+    // Leaves first, each range segment with its own target: ranges already
+    // guarded keep PROT_NONE on install, and remove restores per-range saved
+    // permissions. A failure here changes no range metadata.
+    uint64_t touched=0;
+    for (auto* node=MappingRangeFirstEndingAfter(space_->ranges,begin);node && node->range.begin<end;node=node->next) {
+        const auto& range=node->range;
+        const uint64_t left=range.begin>begin?range.begin:begin;
+        const uint64_t right=range.end<end?range.end:end;
+        const uint32_t target=install?0u:(range.guarded?uint32_t(range.guardProtection):uint32_t(range.protection));
+        if (target==range.protection) continue;
+        uint64_t segment=0;
+        if (!VmmProtectRange(space_->pageTable,left,right,target,PrivateLeaf,this,&segment)) return false;
+        touched+=segment;
+    }
+    if (!ranges_.SetGuard(space_->ranges,begin,end,install)) KernelPanic("mapping: guard preflight changed under lock");
+    Changed(touched!=0);
+    return true;
+}
 bool MappingTransaction::SetDumpExcluded(uint64_t begin,uint64_t end,bool exclude) {
     if (!locked_ || faultScoped_) KernelPanic("mapping: dump policy without lock or in fault scope");
     if (!ranges_.SetDumpExcluded(space_->ranges,begin,end,exclude)) return false;

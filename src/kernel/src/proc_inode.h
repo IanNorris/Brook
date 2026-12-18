@@ -4,7 +4,7 @@ namespace brook {
 // Reported inode numbers are independent of transient VfsObject identities.
 // Reserve the high domain for task incarnations; globals use the low domain.
 // Checked arithmetic rejects exhaustion rather than hashing or aliasing IDs.
-static constexpr uint32_t ProcInodeIndexes=1024,ProcInodeRoles=32;
+static constexpr uint32_t ProcInodeIndexes=1048576,ProcInodeRoles=32;
 static inline bool ProcInodeNumber(uint64_t incarnation,uint32_t role,
                                    bool member,uint32_t index,uint64_t& out)
 {

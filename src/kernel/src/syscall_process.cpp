@@ -17,8 +17,10 @@
 #include "user_copy.h"
 #include "syscall_internal.h"
 #include "syscall_handlers.h"
+#include "syscall.h"
 #include "seccomp.h"
 #include "pid_namespace.h"
+#include "pidfd.h"
 
 namespace brook {
 
@@ -237,8 +239,15 @@ int64_t sys_fork(uint64_t, uint64_t, uint64_t,
     return visibleTid;
 }
 
-int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
-                   uint64_t childTidAddr, uint64_t tlsAddr, uint64_t)
+// What clone3 adds to the legacy clone arguments.
+struct CloneExtras {
+    uint64_t pidfdAddr = 0;        // CLONE_PIDFD: where to store the new pidfd
+    const uint32_t* setTid = nullptr; // set_tid[0] = id wanted in the child's own pid namespace
+    unsigned setTidCount = 0;
+};
+
+static int64_t CloneTask(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
+                         uint64_t childTidAddr, uint64_t tlsAddr, const CloneExtras& extras)
 {
     // Clone flags used by musl pthread_create:
     //   CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
@@ -252,6 +261,7 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     static constexpr uint64_t CLONE_VFORK           = 0x00004000;
     static constexpr uint64_t CLONE_CLEAR_SIGHAND   = 0x100000000ULL;
     static constexpr uint64_t CLONE_NEWNS           = 0x00020000ULL;
+    static constexpr uint64_t CLONE_PIDFD           = 0x00001000ULL;
 
     // Other isolation domains must not fall through to an ordinary fork.
     constexpr uint64_t unsupportedNamespaces = 0x02000000ULL;
@@ -263,7 +273,7 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     if(flags&supportedNamespaces) {
         // Bounded fork-style namespace creation. Do not silently ignore shared
         // VM/FS/thread, tid, pidfd, TLS, vfork or unknown requested semantics.
-        if((flags&~(supportedNamespaces|uint64_t{0xff})) || (flags&0xff)!=17)return -EINVAL;
+        if((flags&~(supportedNamespaces|CLONE_PIDFD|uint64_t{0xff})) || (flags&0xff)!=17)return -EINVAL;
         if(!(flags&CLONE_NEWUSER)) {
             auto* owner=ProcessUserNamespaceAcquire(parent);
             bool allowed=ProcessCapable(parent,owner,CapSysAdmin);UserNamespaceRelease(owner);
@@ -273,6 +283,17 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
 
     if ((flags & CLONE_THREAD) && (flags & CLONE_PARENT_SETTID) &&
         !UserBufferWritable(parentTidAddr, sizeof(int32_t))) return -EFAULT;
+    // A pidfd names a whole process; Linux before 6.9 refuses CLONE_PIDFD with
+    // CLONE_THREAD. Check the destination now so a bad pointer costs no task.
+    if ((flags & CLONE_PIDFD) && ((flags & CLONE_THREAD) ||
+        !UserBufferWritable(extras.pidfdAddr, sizeof(int32_t)))) return (flags & CLONE_THREAD) ? -EINVAL : -EFAULT;
+    if (extras.setTidCount) {
+        // clone3 set_tid needs CAP_SYS_ADMIN over the pid namespace's owner.
+        auto* owner=ProcessUserNamespaceAcquire(parent);
+        const bool allowed=ProcessCapable(parent,owner,CapSysAdmin);UserNamespaceRelease(owner);
+        if(!allowed)return -EPERM;
+        if(flags & CLONE_THREAD)return -EINVAL; // threads share their group's ids
+    }
     // context_switch loads the FS base with wrmsr; a non-canonical or kernel
     // base would #GP in the kernel. Same rule as arch_prctl(ARCH_SET_FS).
     if ((flags & CLONE_SETTLS) && !UserSegmentBaseValid(tlsAddr)) return -EPERM;
@@ -334,7 +355,8 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     if(const auto domains=flags&CloneNewRuntimeNamespaces) {
         if(int error=ProcessNamespacesIsolate(child,domains)) {ProcessDiscardUnpublished(child);return error;}
     }
-    if (const int error = ProcessPidPrepareChild(child, parent, (flags & CloneNewPid) != 0)) {
+    if (const int error = ProcessPidPrepareChild(child, parent, (flags & CloneNewPid) != 0,
+                                                 extras.setTid, extras.setTidCount)) {
         ProcessDiscardUnpublished(child);
         return error;
     }
@@ -343,6 +365,23 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
         SysvSemExit(child);
         ProcessDiscardUnpublished(child);
         return error;
+    }
+    // CLONE_PIDFD: the descriptor exists before the child can run, as on Linux.
+    // It names the child by id and incarnation, so it needs no scheduler entry yet.
+    int childPidfd = -1;
+    if (flags & CLONE_PIDFD) {
+        childPidfd = PidfdPublish(parent, child, false, 0, true);
+        if (childPidfd < 0) {
+            SysvSemExit(child);
+            ProcessDiscardUnpublished(child);
+            return childPidfd;
+        }
+        if (!CopyToUser(extras.pidfdAddr, &childPidfd, sizeof(childPidfd))) {
+            CloseProcessFd(parent, childPidfd);
+            SysvSemExit(child);
+            ProcessDiscardUnpublished(child);
+            return -EFAULT;
+        }
     }
     if (flags & CLONE_PARENT_SETTID) {
         // Threads checked the address above. For a fork, Linux stores into
@@ -385,6 +424,7 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     [[maybe_unused]] const uint16_t globalTgid = child->tgid;
     if (!SchedulerAddProcessWithSeccomp(child, parent)) {
         if (vfork) ProcessVforkRelease(child);
+        if (childPidfd >= 0) CloseProcessFd(parent, childPidfd);
         ProcessDiscardUnpublished(child);
         return -ENOMEM;
     }
@@ -411,6 +451,20 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     }
 
     return visibleTid;
+}
+
+int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
+                   uint64_t childTidAddr, uint64_t tlsAddr, uint64_t)
+{
+    CloneExtras extras;
+    // Legacy clone reuses the parent_tid argument for the pidfd, so it cannot
+    // also ask for CLONE_PARENT_SETTID (CLONE_DETACHED is the same bit as
+    // CLONE_PIDFD's old meaning and is refused for the same reason).
+    if (flags & 0x1000ULL) {
+        if (flags & (0x00100000ULL | 0x00400000ULL)) return -EINVAL;
+        extras.pidfdAddr = parentTidAddr;
+    }
+    return CloneTask(flags, newStack, parentTidAddr, childTidAddr, tlsAddr, extras);
 }
 
 int64_t sys_vfork(uint64_t, uint64_t, uint64_t,
@@ -535,7 +589,23 @@ int64_t sys_clone3(uint64_t argsPtr, uint64_t size, uint64_t,
     if (stackTop && ca->stack_size)
         stackTop = ca->stack + ca->stack_size;
 
-    // Delegate to sys_clone with the same argument layout:
+    // set_tid: one requested id per pid namespace level, innermost first.
+    CloneExtras extras;
+    uint32_t setTid[PidNamespaceIds::MaxDepth];
+    if (ca->set_tid_size > PidNamespaceIds::MaxDepth || (!ca->set_tid) != (!ca->set_tid_size)) return -EINVAL;
+    if (ca->set_tid_size) {
+        int32_t raw[PidNamespaceIds::MaxDepth];
+        if (!CopyFromUser(raw, ca->set_tid, ca->set_tid_size * sizeof(int32_t))) return -EFAULT;
+        for (uint64_t i = 0; i < ca->set_tid_size; ++i) {
+            if (raw[i] <= 0) return -EINVAL;
+            setTid[i] = static_cast<uint32_t>(raw[i]);
+        }
+        extras.setTid = setTid;
+        extras.setTidCount = static_cast<unsigned>(ca->set_tid_size);
+    }
+    extras.pidfdAddr = ca->pidfd;
+
+    // Delegate to CloneTask with the same argument layout:
     //   flags, newStack, parentTidAddr, childTidAddr, tlsAddr
     if(cloneFlags&(0x00020000|0x10000000|CloneNewRuntimeNamespaces|CloneNewPid)) {
         for(uint64_t i=sizeof(CloneArgs);i<size;++i) {
@@ -543,11 +613,11 @@ int64_t sys_clone3(uint64_t argsPtr, uint64_t size, uint64_t,
             if(!CopyFromUser(&byte,argsPtr+i,1))return -EFAULT;
             if(byte)return -E2BIG;
         }
-        if((cloneFlags&0xff) || ca->exit_signal!=17 || ca->pidfd || ca->set_tid || ca->set_tid_size || ca->cgroup)return -EINVAL;
+        if((cloneFlags&0xff) || ca->exit_signal!=17 || ca->cgroup)return -EINVAL;
         if(ca->stack && ca->stack_size>~uint64_t{0}-ca->stack)return -EINVAL;
-        return sys_clone(cloneFlags|ca->exit_signal,stackTop,ca->parent_tid,ca->child_tid,ca->tls,0);
+        return CloneTask(cloneFlags|ca->exit_signal,stackTop,ca->parent_tid,ca->child_tid,ca->tls,extras);
     }
-    return sys_clone(cloneFlags, stackTop, ca->parent_tid, ca->child_tid, ca->tls, 0);
+    return CloneTask(cloneFlags, stackTop, ca->parent_tid, ca->child_tid, ca->tls, extras);
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +723,25 @@ int64_t sys_waitid(uint64_t rawSelector, uint64_t rawId, uint64_t infoAddr,
     uint32_t selector = static_cast<uint32_t>(rawSelector);
     uint32_t id = static_cast<uint32_t>(rawId);
     uint32_t options = static_cast<uint32_t>(rawOptions) & ~(WaitAllChildren | WaitNoThread);
+    // P_PIDFD (3): the id is a pidfd naming one child. Translate it to the
+    // child's visible pid so the ordinary wait path (and its reaping rules)
+    // applies; a pidfd whose child is gone or was never ours finds no child.
+    if (selector == 3) {
+        FdRef pidfdRef(parent, static_cast<int>(id));
+        if (!pidfdRef) return -EBADF;
+        if (pidfdRef->type != FdType::Pidfd || !pidfdRef->handle) return -EINVAL;
+        auto* pidfd = static_cast<PidfdHandle*>(pidfdRef->handle);
+        Process* child = SchedulerFindProcessReference(pidfd->pid);
+        uint32_t visible = 0;
+        if (child && child->incarnation == pidfd->incarnation && !child->isThread)
+            visible = ProcessVisibleTid(child, ProcessPidView(parent));
+        if (child) ProcessUnref(child);
+        if (!visible) return -10; // ECHILD
+        selector = 1;
+        id = visible;
+        // A non-blocking pidfd makes the wait non-blocking, as on Linux.
+        if (FdStatus(pidfdRef.get()) & PidfdNonblock) options |= WNOHANG;
+    }
     if (selector > 2 || (selector == 1 && static_cast<int32_t>(id) <= 0) ||
         (selector == 2 && static_cast<int32_t>(id) < 0) ||
         (options & ~(WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT)) ||

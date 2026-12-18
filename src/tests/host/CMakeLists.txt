@@ -1198,6 +1198,10 @@ add_host_test(test_pid_namespace_admission "${BROOK_ROOT}/src/kernel/src/pid_nam
 target_compile_options(test_pid_namespace_admission PRIVATE -UNDEBUG -DBROOK_HOST_TEST
     "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
+add_host_test(test_pidfd_policy "${BROOK_ROOT}/src/kernel/src/pid_namespace.cpp")
+target_compile_options(test_pidfd_policy PRIVATE -UNDEBUG -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_host_test(test_seccomp "${BROOK_ROOT}/src/kernel/src/seccomp_bpf.cpp")
 target_compile_options(test_seccomp PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_user_credentials)
@@ -1813,6 +1817,11 @@ add_host_test(test_synthetic_system_files)
 target_compile_options(test_synthetic_system_files PRIVATE -UNDEBUG)
 add_host_test(test_proc_auxv)
 target_compile_options(test_proc_auxv PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
+
+add_host_test(test_mmap_fixed_placement)
+target_compile_options(test_mmap_fixed_placement PRIVATE -DBROOK_HOST_TEST -UNDEBUG
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/src/shared/inc_km")
+set_tests_properties(test_mmap_fixed_placement PROPERTIES TIMEOUT 15)
 
 add_host_test(test_kcmp)
 target_compile_options(test_kcmp PRIVATE -DBROOK_HOST_TEST -UNDEBUG

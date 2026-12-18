@@ -3504,6 +3504,21 @@ Process* SchedulerFindProcessReference(uint16_t pid)
     SchedLockRelease(g_allProcLock, flags);
     return found;
 }
+TaskExitState SchedulerTaskExitState(uint16_t pid, uint64_t incarnation, bool wholeGroup)
+{
+    TaskExitState state{false, true};
+    uint64_t flags = SchedLockAcquire(g_allProcLock);
+    for (uint32_t i = 0; i < g_processCount; ++i) {
+        const Process* p = g_allProcesses[i];
+        if (p->pid != pid || p->incarnation != incarnation) continue;
+        state.present = true;
+        state.exited = p->state == ProcessState::Terminated &&
+            (!wholeGroup || __atomic_load_n(&p->asLiveThreads, __ATOMIC_ACQUIRE) == 0);
+        break;
+    }
+    SchedLockRelease(g_allProcLock, flags);
+    return state;
+}
 static Process* FindVisibleTaskLocked(const PidNamespace* view, uint32_t tid)
 {
     for (uint32_t i = 0; i < g_processCount; ++i)
@@ -4823,6 +4838,11 @@ static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out,
     out->kernelThread = p->isKernelThread;
     out->blockedOnRwLock = p->blockedOnRwLock != nullptr;
     out->noNewPrivs = ProcessGetNoNewPrivs(p);
+    {   // Limits are stored on the thread-group leader.
+        const Process* limitOwner = p->isThread && p->threadLeader ? p->threadLeader : p;
+        out->nofileSoft = __atomic_load_n(&limitOwner->nofileLimits.soft, __ATOMIC_RELAXED);
+        out->nofileHard = __atomic_load_n(&limitOwner->nofileLimits.hard, __ATOMIC_RELAXED);
+    }
     out->seccompFiltered = SeccompLoad(p) != nullptr;
     out->syscallNr = p->currentSyscallNum;
     out->syscallArgs[0] = p->syscallUserRdi; out->syscallArgs[1] = p->syscallUserRsi;

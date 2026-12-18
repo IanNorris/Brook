@@ -43,6 +43,12 @@ struct MappingRange {
     MappingLeafOwnership leafOwnership;
     uint8_t forkFlags = 0; // MappingFork*; copied by splits, fork and exec-free paths
     uint8_t dumpFlags = 0; // MappingSecret*; range-local, independent of fork policy.
+    // madvise(MADV_GUARD_INSTALL): the range is PROT_NONE so any touch faults, and
+    // guardProtection remembers the permissions MADV_GUARD_REMOVE restores (Linux
+    // keeps the VMA protection and marks the PTEs; Brook has no PTE markers, so the
+    // range carries the state). Copied by splits and fork with the rest of the range.
+    uint8_t guarded = 0;
+    uint8_t guardProtection = 0;
 };
 bool MappingRangeValid(const MappingRange& range);
 struct MappingRangeNode {
@@ -126,6 +132,10 @@ public:
                       uint8_t mask, uint8_t bits);
     bool CanSetForkFlags(const MappingRangeTable& table, uint64_t begin, uint64_t end) const;
     bool SetDumpExcluded(MappingRangeTable& table, uint64_t begin, uint64_t end, bool exclude);
+    // Same coverage/split contract as SetForkFlags. Install saves the current
+    // protection and drops it to none; remove restores the saved protection.
+    // Installing over an already guarded range keeps the first saved value.
+    bool SetGuard(MappingRangeTable& table, uint64_t begin, uint64_t end, bool install);
     bool Extend(MappingRangeTable& table, uint64_t identity, uint64_t end);
     void Finish(); // after unlock + acknowledgement; idempotent
 private:

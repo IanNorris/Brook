@@ -296,6 +296,44 @@ static void rejectedInsertions() {
     assert(!plan.Insert(table,anonymous(0x15000,0x16000))); // no prepared node
     mutation=false;verify(table);MappingRangeDestroy(table);assert(!allocations);
 }
+// MADV_GUARD_INSTALL/REMOVE metadata: install saves and drops protection, remove
+// restores it per range, mprotect supersedes a guard, splits keep the state.
+static void guardRegions() {
+    MappingRangeTable table{};
+    {MappingRangePlan plan;assert(plan.Prepare(1));mutation=true;
+     assert(plan.Insert(table,anonymous(0x10000,0x20000,3)));mutation=false;}
+    {MappingRangePlan plan;assert(plan.Prepare(4));mutation=true;
+     assert(plan.Protect(table,0x18000,0x20000,1)); // two ranges, rw- and r--
+     assert(plan.SetGuard(table,0x14000,0x1c000,true));mutation=false;plan.Finish();}
+    verify(table);
+    const auto* low=MappingRangeFind(table,0x12000);
+    assert(low->protection==3 && !low->guarded);
+    const auto* mixedRw=MappingRangeFind(table,0x15000);
+    assert(mixedRw->guarded && !mixedRw->protection && mixedRw->guardProtection==3);
+    assert(mixedRw->begin==0x14000 && mixedRw->end==0x18000);
+    const auto* mixedRo=MappingRangeFind(table,0x19000);
+    assert(mixedRo->guarded && !mixedRo->protection && mixedRo->guardProtection==1);
+    assert(MappingRangeValid(*mixedRw) && MappingRangeValid(*mixedRo));
+    assert(MappingRangeFind(table,0x1d000)->protection==1 && !MappingRangeFind(table,0x1d000)->guarded);
+    {MappingRangePlan plan;assert(plan.Prepare(4));mutation=true;
+     // Installing again keeps the first saved protection (the range is already PROT_NONE).
+     assert(plan.SetGuard(table,0x14000,0x18000,true));
+     assert(MappingRangeFind(table,0x15000)->guardProtection==3);
+     // Mprotect over a guard takes the new permissions and clears the guard.
+     assert(plan.Protect(table,0x18000,0x1a000,3));mutation=false;plan.Finish();}
+    assert(!MappingRangeFind(table,0x19000)->guarded && MappingRangeFind(table,0x19000)->protection==3);
+    assert(MappingRangeFind(table,0x1b000)->guarded);
+    {MappingRangePlan plan;assert(plan.Prepare(4));mutation=true;
+     assert(plan.SetGuard(table,0x10000,0x1e000,false)); // remove over unguarded ranges is a no-op
+     mutation=false;plan.Finish();}
+    assert(MappingRangeFind(table,0x15000)->protection==3 && !MappingRangeFind(table,0x15000)->guarded);
+    assert(MappingRangeFind(table,0x1b000)->protection==1 && !MappingRangeFind(table,0x1b000)->guarded);
+    {MappingRangePlan plan;assert(plan.Prepare(2));mutation=true;
+     assert(!plan.SetGuard(table,0x8000,0x12000,true)); // hole below: nothing changes
+     mutation=false;}
+    assert(!MappingRangeFind(table,0x10000)->guarded);
+    verify(table);MappingRangeDestroy(table);assert(!allocations);
+}
 static void forkInsertionBenchmark() {
     constexpr unsigned Count=20000;
     MappingRangeTable table{};MappingRangePlan plan;assert(plan.Prepare(Count));
@@ -328,6 +366,6 @@ static void residentPageBreakdown()
 
 int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark")){forkInsertionBenchmark();return 0;}
-    residentPageBreakdown(); rejectedInsertions(); orderedAndDeletion(); mixedEdits(); backingAndExtend(); backedTransplant(); failedEditsAndReuse();
+    residentPageBreakdown(); guardRegions(); rejectedInsertions(); orderedAndDeletion(); mixedEdits(); backingAndExtend(); backedTransplant(); failedEditsAndReuse();
     std::puts("MAPPING_RANGE_INDEX_PASS ordered/random rotations, edits, lookup oracle, OOM, backing lifetime");
 }

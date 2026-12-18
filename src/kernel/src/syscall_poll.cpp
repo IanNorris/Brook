@@ -23,6 +23,7 @@
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
 #include "inotify.h"
+#include "pidfd.h"
 #include "syscall_handlers.h"
 #include "wait_stats.h"
 
@@ -250,6 +251,11 @@ retry_poll:
             if(fds[i].revents)++ready;
             continue;
         }
+        if(fde->type==FdType::Pidfd) {
+            fds[i].revents=static_cast<int16_t>(PidfdReady(static_cast<PidfdHandle*>(fde->handle),fds[i].events));
+            if(fds[i].revents)++ready;
+            continue;
+        }
 
         // EventFd: readable when nonempty, writable below counter capacity.
         if (fde->type == FdType::EventFd && fde->handle)
@@ -402,7 +408,9 @@ retry_poll:
                 syncWait.Want(*static_cast<SyncFileData*>(fde->handle));
             // No wake source yet: signals aimed at another thread of the
             // process, and nested epoll readiness. Poll these more often.
-            if ((fde->type == FdType::SignalFd || fde->type == FdType::EpollFd) && safetyMs > 10)
+            // A pidfd has no wake source either: process exit does not signal
+            // pollers, so rescan every 10 ms (exit latency, not a busy loop).
+            if ((fde->type == FdType::SignalFd || fde->type == FdType::EpollFd || fde->type == FdType::Pidfd) && safetyMs > 10)
                 safetyMs = 10;
         }
         // A fence that retired since the snapshot means: rescan, don't sleep.
@@ -424,6 +432,7 @@ retry_poll:
             { ready++; break; }
             if(fde->type==FdType::NetlinkSocket && NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),fds[i].events)){++ready;break;}
             if(fde->type==FdType::Inotify && fde->handle && InotifyReady(static_cast<InotifyHandle*>(fde->handle),fds[i].events)){++ready;break;}
+            if(fde->type==FdType::Pidfd && PidfdReady(static_cast<PidfdHandle*>(fde->handle),fds[i].events)){++ready;break;}
             if(FdNamedFifo(fde) && NamedFifoReady(fde,fds[i].events)) {ready++;break;}
             if (fde->type == FdType::Pipe && fde->handle)
             {
@@ -573,16 +582,29 @@ static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, ui
 
 static int64_t PollUser(uint64_t fdsAddr, uint64_t nfds, uint64_t timeoutNs)
 {
-    if (nfds > MAX_FDS) return -EINVAL;
+    // Linux caps nfds at RLIMIT_NOFILE, which can now exceed the old fixed 1024.
+    Process* caller = ProcessCurrent();
+    const uint64_t limit = caller ? ProcessFdLimit(caller) : MAX_FDS;
+    if (nfds > (limit > MAX_FDS ? limit : MAX_FDS)) return -EINVAL;
     uint64_t bytes = nfds * sizeof(pollfd);
     if (bytes && (!UserBufferReadable(fdsAddr, bytes) || !UserBufferWritable(fdsAddr, bytes)))
         return -EFAULT;
-    pollfd fds[MAX_FDS];
-    if (bytes && !CopyFromUser(fds, fdsAddr, bytes)) return -EFAULT;
-    int64_t result = PollWaitNs(fds, nfds, timeoutNs);
-    // One checked copy of the whole array: fd and events are written back
-    // unchanged from the snapshot taken above, revents with the results.
-    if (result >= 0 && bytes && !CopyToUser(fdsAddr, fds, bytes)) return -EFAULT;
+    // Small requests keep the stack array; only large ones touch the heap.
+    pollfd stackFds[MAX_FDS];
+    pollfd* fds = stackFds;
+    if (nfds > MAX_FDS) {
+        fds = static_cast<pollfd*>(kmalloc(bytes));
+        if (!fds) return -ENOMEM;
+    }
+    int64_t result;
+    if (bytes && !CopyFromUser(fds, fdsAddr, bytes)) result = -EFAULT;
+    else {
+        result = PollWaitNs(fds, nfds, timeoutNs);
+        // One checked copy of the whole array: fd and events are written back
+        // unchanged from the snapshot taken above, revents with the results.
+        if (result >= 0 && bytes && !CopyToUser(fdsAddr, fds, bytes)) result = -EFAULT;
+    }
+    if (fds != stackFds) kfree(fds);
     return result;
 }
 

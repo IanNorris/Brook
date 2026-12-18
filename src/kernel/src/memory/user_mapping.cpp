@@ -743,6 +743,56 @@ int64_t UserMappingAdviseFork(Process* actor, AddressSpaceState* space, uint64_t
     return operation.SetForkFlags(address, end, mask, bits) ? 0 : -12;
 }
 
+// Guards are limited to ordinary private anonymous memory, the only kind whose
+// pages can be dropped and later re-faulted as zeroes. Linux also accepts file
+// and shared anonymous memory; callers (glibc thread stacks) only use private
+// anonymous, and EINVAL is what Linux gives for the special kinds refused here.
+static bool GuardableRange(const MappingRange& range) {
+    return (range.kind==MappingKind::Anonymous || range.kind==MappingKind::Heap || range.kind==MappingKind::Stack) &&
+           !range.backing && range.sharing==MappingSharing::Private &&
+           range.leafOwnership==MappingLeafOwnership::Managed && !(range.dumpFlags&MappingSecret);
+}
+int64_t UserMappingRequireMapped(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length) {
+    uint64_t end;
+    if (!actor || !space || (address & 4095)) return -22;
+    if (!length) return 0;
+    if (!UserInterval(address,length,end)) return -22;
+    MappingTransaction operation(actor,space);
+    if (!operation.LockInterval(address,end)) return -12;
+    for (uint64_t at=address;at<end;) {
+        const auto* range=MappingRangeFind(space->ranges,at);
+        if (!range) return -12;
+        at=range->end<end?range->end:end;
+    }
+    return 0;
+}
+int64_t UserMappingAdviseGuard(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length, bool install) {
+    uint64_t end;
+    if (!actor || !space || (address & 4095)) return -22;
+    if (!length) return 0;
+    if (!UserInterval(address,length,end)) return -22;
+    // A guarded range's pages are meaningless, so install drops them first (Linux
+    // zaps the range too); a later remove then faults in fresh zeroes.
+    for (int pass=0;pass<2;++pass) {
+        if (pass==1 && !install) break;
+        if (pass==1) {
+            // Discard outside the guard transaction (it takes its own locks).
+            if (int error=UserMappingDiscardAnonymous(actor,space,address,length)) return error==-95?-22:error;
+        }
+        MappingTransaction operation(actor,space);
+        if (!operation.PrepareRanges(2) || !operation.LockInterval(address,end)) return -12;
+        for (uint64_t at=address;at<end;) {
+            const auto* range=MappingRangeFind(space->ranges,at);
+            if (!range) return -12;
+            if (install && !GuardableRange(*range)) return -22;
+            at=range->end<end?range->end:end;
+        }
+        if (pass==0 && install) continue; // validated; discard, then commit
+        return operation.GuardMapping(address,end,install)?0:-12;
+    }
+    return -12;
+}
+
 int64_t UserMappingDiscardAnonymous(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length) {
     uint64_t end;
     if (!actor || !space || (address & 4095)) return -22;

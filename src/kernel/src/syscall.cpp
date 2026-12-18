@@ -590,7 +590,9 @@ void SyscallTableInit()
     g_syscallTable[SYS_SHMDT]           = sys_shmdt;
     g_syscallTable[SYS_GETPRIORITY]     = sys_getpriority;
     g_syscallTable[SYS_SETPRIORITY]     = sys_setpriority;
-    g_syscallTable[SYS_PIDFD_OPEN]      = sys_enosys_quiet;
+    g_syscallTable[SYS_PIDFD_SEND_SIGNAL] = sys_pidfd_send_signal;
+    g_syscallTable[SYS_PIDFD_OPEN]      = sys_pidfd_open;
+    g_syscallTable[SYS_PIDFD_GETFD]     = sys_pidfd_getfd;
     g_syscallTable[SYS_FADVISE64]       = sys_fadvise64;
     g_syscallTable[SYS_MBIND]           = sys_mbind;
     g_syscallTable[SYS_SET_MEMPOLICY]   = sys_enosys_quiet;

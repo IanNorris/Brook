@@ -187,7 +187,7 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
     // ioctl cmd is a 32-bit value; mask off sign-extension from syscall ABI
     uint64_t cmd = cmd_raw & 0xFFFFFFFFULL;
     Process* proc = ProcessCurrent();
-    if (!proc || fd >= MAX_FDS) return -EBADF;
+    if (!proc || fd >= FD_TABLE_MAX) return -EBADF;
     FdRef ref(proc, static_cast<int>(fd));
     FdEntry* fde = ref.get();
     if (!fde || fde->type==FdType::Path) return -EBADF;

@@ -472,6 +472,9 @@ struct Process
     // and copies entries. The leader (or fork root) frees the table when
     // the process is destroyed.
     FdEntry* fds;
+    // Overflow chunks for descriptor numbers past the first MAX_FDS (fd_table.h).
+    // Allocated with fds and shared/freed with it; never null for a task with fds.
+    FdOverflow* fdExtra;
     SpinLock fdLock;             // Protects fds array (alloc/free/dup races)
 
     // Per-process virtual framebuffer (for compositor)
@@ -907,6 +910,22 @@ int       FdPublishNewPair(Process* proc, const FdEntry& first, uint32_t firstFl
 // owns `file`; on failure the caller still owns it (release it unlocked).
 int       FdPublishPrepared(Process* proc, const FdEntry& owned, OpenFile* file,
                             void (*published)(int, const FdEntry&) = nullptr);
+// Publish `owned` at the lowest free descriptor >= minimum, or at `replacement`
+// when that is >= 0, growing the table (up to RLIMIT_NOFILE) as needed. Same
+// contract as FdTablePublishOwned; additionally -EINVAL when minimum is at or
+// past the limit and -EBADF when replacement is.
+int       FdPublishOwnedAt(Process* proc, const FdEntry& owned, uint32_t minimum, int replacement,
+                           FdClaimResult* retired, void (*published)(int, const FdEntry&),
+                           FdLogicalClose closing, void* context);
+// Highest descriptor number (exclusive) new allocations may use: the
+// RLIMIT_NOFILE soft limit clamped to the table ceiling.
+uint32_t  ProcessFdLimit(const Process* proc);
+// The slot for descriptor number `fd`, or nullptr beyond the allocated table.
+// Does not pin or lock; for bounds-checked inspection under the caller's own
+// protection (FdRef/lock) only.
+FdEntry*  ProcessFdSlot(const Process* proc, uint32_t fd);
+// Slots currently backed by memory (grows, never shrinks).
+uint32_t  ProcessFdCapacity(const Process* proc);
 void      FdFree(Process* proc, int fd);
 FdEntry*  FdGet(Process* proc, int fd);
 

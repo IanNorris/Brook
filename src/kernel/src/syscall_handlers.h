@@ -14,6 +14,9 @@ int64_t sys_alarm(uint64_t seconds, uint64_t, uint64_t,
 int64_t sys_pause(uint64_t, uint64_t, uint64_t,
                    uint64_t, uint64_t, uint64_t);
 // syscall_kcmp.cpp
+int64_t sys_pidfd_open(uint64_t pid, uint64_t flags, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_pidfd_send_signal(uint64_t pidfd, uint64_t sig, uint64_t info, uint64_t flags, uint64_t, uint64_t);
+int64_t sys_pidfd_getfd(uint64_t pidfd, uint64_t targetFd, uint64_t flags, uint64_t, uint64_t, uint64_t);
 int64_t sys_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
                  uint64_t index1, uint64_t index2, uint64_t);
 int64_t KcmpTasks(Process* self, Process* first, Process* second, uint64_t type,

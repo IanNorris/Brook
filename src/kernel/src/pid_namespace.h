@@ -21,7 +21,13 @@ void PidNamespaceRelease(const PidNamespace* view);
 
 // An unpublished birth owns both its active view and the initial view for its
 // future children. Publish with the scheduler registry locked.
-int ProcessPidPrepareChild(Process* child, const Process* parent, bool newNamespace);
+// requested (clone3 set_tid): requested[0] is the id wanted in the child's own
+// (innermost) namespace, requested[1] in its parent, and so on. Only namespaces
+// below the root can honour it, because the root namespace's ids are the
+// scheduler's global task ids: more entries than such namespaces is -EINVAL, and
+// an id already in use is -EEXIST.
+int ProcessPidPrepareChild(Process* child, const Process* parent, bool newNamespace,
+                           const uint32_t* requested = nullptr, unsigned requestedCount = 0);
 int ProcessPidPrepareInjectedThread(Process* child, const Process* target);
 bool ProcessPidPublish(Process* process, bool runnable = true);
 void ProcessPidRelease(Process* process);

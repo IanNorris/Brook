@@ -22,12 +22,14 @@ static void DestroyProcessResources(Process* proc, bool published)
     // live table until its own ProcessDestroy runs.
     if (!isThread && proc->fds)
     {
-        kfree(proc->fds);
+        FreeFdTables(proc->fds, proc->fdExtra);
         proc->fds = nullptr;
+        proc->fdExtra = nullptr;
     }
     else if (isThread)
     {
         proc->fds = nullptr;
+        proc->fdExtra = nullptr;
     }
 
     // Unpublished births have never registered windows or created a GPU context.
