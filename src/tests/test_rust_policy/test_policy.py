@@ -277,6 +277,9 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
             ('const CODE: &str = include_str!("helper.rs");', "include_str!"),
             ('const CODE: &str = include_str!(concat!("a", ".rs"));', "include_str!"),
             ('#[path = "../../other.rs"]\nmod other;', "#[path]"),
+            ('#[cfg_attr(unix, path = "../../other.rs")]\nmod other;', "#[path]"),
+            ('#![path = "../../other.rs"]', "#[path]"),
+            ('#[cfg_attr(unix, cfg_attr(test, path = "a.rs"))]\nmod other;', "#[path]"),
         ):
             with self.subTest(source=source):
                 self.put(library, good + source + "\n")

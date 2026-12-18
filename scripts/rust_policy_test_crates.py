@@ -47,7 +47,10 @@ ASSEMBLY = re.compile(r"\b(?:global_|naked_)?asm\s*!")
 # refused for a .rs path or a computed path the checker cannot read; data files stay allowed.
 INCLUDE = re.compile(r"\binclude\s*!")
 INCLUDE_STR = re.compile(r"\binclude_str\s*!\s*\(")
-PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*path\b")
+# Every attribute, outer (#[...]) or inner (#![...]). A path inside one (even under cfg_attr)
+# is a module from outside the tree.
+ATTRIBUTE_START = re.compile(r"#\s*!?\s*\[")
+PATH_KEY = re.compile(r"\bpath\b")
 NON_VALUE = re.compile(r"\*\s*(?:const|mut)\b|&|\bfn\s*\(|\bdyn\b|\bimpl\b|\bunsafe\b")
 
 
@@ -111,8 +114,11 @@ def check_source(source, relative_crate):
         literal = re.match(r'\s*"([^"\n]*)"\s*\)', source.text[match.end():])
         if literal is None or literal[1].endswith(".rs"):
             source.error(match.start(), "test-only crate may not include_str! a Rust source")
-    for match in PATH_ATTRIBUTE.finditer(code):
-        source.error(match.start(), "test-only crate may not use #[path]; modules come from its own tree")
+    for match in ATTRIBUTE_START.finditer(code):
+        opening = match.end() - 1
+        closing = source.pairs.get(opening)
+        if closing is not None and PATH_KEY.search(code, opening, closing):
+            source.error(match.start(), "test-only crate may not use #[path] (also under cfg_attr); modules come from its own tree")
     if not known_bad:
         for match in ASSEMBLY.finditer(code):
             source.error(match.start(), "test-only crate may not use assembly")
