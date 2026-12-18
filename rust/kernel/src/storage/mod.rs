@@ -2,3 +2,4 @@
 #![forbid(unsafe_code)]
 
 pub mod ahci_commands;
+pub mod trim;

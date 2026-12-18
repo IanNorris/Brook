@@ -14,6 +14,8 @@ pub mod Ext2GeometryExports;
 #[allow(non_snake_case)]
 pub mod Ext2OptionsExports;
 #[allow(non_snake_case)]
+pub mod Ext2TrimExports;
+#[allow(non_snake_case)]
 pub mod HwInventoryExports;
 #[allow(non_snake_case)]
 pub mod InjectParseExports;
@@ -23,6 +25,8 @@ pub mod LastLogFormatExports;
 pub mod PanicJournalExports;
 #[allow(non_snake_case)]
 pub mod RuntimeExports;
+#[allow(non_snake_case)]
+pub mod SsdTrimExports;
 #[allow(non_snake_case)]
 pub mod StrictGptInventoryExports;
 #[allow(non_snake_case)]

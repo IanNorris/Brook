@@ -5,3 +5,7 @@
 pub mod Ext2ExtendedTime;
 #[allow(non_snake_case)]
 pub mod Ext2Options;
+#[allow(non_snake_case)]
+pub mod Ext2TrimGroup;
+#[allow(non_snake_case)]
+pub mod Ext2TrimScan;

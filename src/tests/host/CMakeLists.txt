@@ -2272,6 +2272,12 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/kernel/src")
     # inject argument parsing (task #49, the C-string example #103): C++ against Rust through the
     # facade, each string read from the end of a guarded page, and the facade against the golden.
+    add_parity_test(NAME parity_ext2_trim_plan
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_trim_plan/main.cpp"
+        GOLDEN ext2_trim_plan)
+    target_compile_options(parity_ext2_trim_plan PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_trim_plan"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_inject_parse
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/inject_parse/main.cpp"
         GOLDEN inject_parse)

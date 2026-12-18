@@ -48,6 +48,13 @@
 #define BrookRustWord64Bytes 8
 
 /*
+ Reserved ranges one group can hold: its backup area, its two bitmaps, and its inode table.
+ */
+#define BrookRustMaximumReservedRanges 4
+
+
+
+/*
  Longest AML body accepted (1 MiB); a DSDT is a few hundred KiB at most.
  */
 #define BrookRustMaximumTableBytes (1024 * 1024)
@@ -145,6 +152,53 @@
 #define BrookRustIdentifyBytes 512
 
 /*
+ An IDENTIFY DEVICE response is one 512-byte sector of 16-bit words.
+ */
+#define BrookRustTrimIdentifyBytes 512
+
+/*
+ A TRIM payload is a run of 512-byte blocks, one 8-byte entry per range.
+ */
+#define BrookRustTrimPayloadBlockBytes 512
+
+#define BrookRustTrimEntryBytes 8
+
+/*
+ One entry describes at most this many sectors (a 16-bit count).
+ */
+#define BrookRustTrimEntryMaxSectors 65535
+
+/*
+ Entries per payload block: 64 eight-byte entries fill one 512-byte block.
+ */
+#define BrookRustTrimEntriesPerBlock (uint32_t)(BrookRustTrimPayloadBlockBytes / BrookRustTrimEntryBytes)
+
+/*
+ A range in a lent list is 16 little-endian bytes: the LBA, then the sector count.
+ */
+#define BrookRustTrimRangeRecordBytes 16
+
+/*
+ LBA48 addresses are 48 bits wide: a range may not reach past this sector.
+ */
+#define BrookRustTrimLbaLimit (1 << 48)
+
+/*
+ The largest MiB value a request may name (524288 MiB, 512 GiB).
+ */
+#define BrookRustMaximumRequestMiB 524288
+
+/*
+ A request without a minimum scans from one MiB.
+ */
+#define BrookRustDefaultMinimumMiB 1
+
+/*
+ A maximum of zero means the whole admitted partition.
+ */
+#define BrookRustWholePartitionMiB 0
+
+/*
  Outcome of the static `_S5` search; the numbers match the C++ `AcpiS5Result`.
  */
 enum BrookRustAcpiS5Result
@@ -174,6 +228,76 @@ enum BrookRustExt2HeaderState
 };
 #ifndef __cplusplus
 typedef int32_t BrookRustExt2HeaderState;
+#endif // __cplusplus
+
+/*
+ Where the walk stands between calls.
+ */
+enum BrookRustExt2TrimPhase
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustExt2TrimPhase_Start = 0,
+  BrookRustExt2TrimPhase_AwaitingSuperblock = 1,
+  BrookRustExt2TrimPhase_AwaitingDescriptor = 2,
+  BrookRustExt2TrimPhase_AwaitingBitmap = 3,
+  BrookRustExt2TrimPhase_AwaitingEmitAck = 4,
+  BrookRustExt2TrimPhase_Finished = 5,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustExt2TrimPhase;
+#endif // __cplusplus
+
+/*
+ What the caller does next.
+ */
+enum BrookRustExt2TrimAction
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustExt2TrimAction_Read = 0,
+  BrookRustExt2TrimAction_Emit = 1,
+  BrookRustExt2TrimAction_Finish = 2,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustExt2TrimAction;
+#endif // __cplusplus
+
+/*
+ Which of the caller's buffers a read fills.
+ */
+enum BrookRustExt2TrimTarget
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustExt2TrimTarget_Superblock = 0,
+  BrookRustExt2TrimTarget_Descriptor = 1,
+  BrookRustExt2TrimTarget_Bitmap = 2,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustExt2TrimTarget;
+#endif // __cplusplus
+
+/*
+ How the scan ended. `Cancelled` and `IoError` are decided by the caller, which owns the emit and
+ the read; they are here so one enum carries the whole outcome across the boundary.
+ */
+enum BrookRustExt2TrimScanResult
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustExt2TrimScanResult_Ok = 0,
+  BrookRustExt2TrimScanResult_IoError = 1,
+  BrookRustExt2TrimScanResult_Invalid = 2,
+  BrookRustExt2TrimScanResult_Dirty = 3,
+  BrookRustExt2TrimScanResult_Cancelled = 4,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustExt2TrimScanResult;
 #endif // __cplusplus
 
 /*
@@ -380,6 +504,72 @@ typedef struct {
 } BrookRustExt2ClassifyHeaderResult;
 
 /*
+ Absolute device sectors, the unit every TRIM range uses (512-byte sectors).
+ */
+typedef struct {
+  BrookRustLogicalBlockAddress lba;
+  BrookRustSectorCount sectors;
+} BrookRustTrimRange;
+
+/*
+ The result of checking one group: its reserved ranges and its free block count.
+ */
+typedef struct {
+  BrookRustTrimRange reserved[BrookRustMaximumReservedRanges];
+  uint32_t reserved_count;
+  uint32_t free_blocks;
+} BrookRustExt2TrimGroup;
+
+/*
+ Where the walk stands: the next block to examine and the start of the run being built.
+ */
+typedef struct {
+  uint32_t next_block;
+  uint32_t run_start;
+} BrookRustFreeRunCursor;
+
+/*
+ The walk's state, carried by value from call to call. Plain data only.
+ */
+typedef struct {
+  BrookRustExt2TrimPhase phase;
+  BrookRustTrimRange partition;
+  uint32_t minimum_blocks;
+  BrookRustExt2BlockCount blocks;
+  BrookRustExt2GroupCount groups;
+  BrookRustByteCount descriptor_bytes;
+  BrookRustExt2BlockCount descriptor_blocks;
+  uint32_t inodes_per_group;
+  uint32_t expected_free;
+  bool second_pass;
+  uint32_t group;
+  uint64_t free_blocks;
+  BrookRustExt2TrimGroup plan;
+  BrookRustFreeRunCursor run;
+} BrookRustExt2TrimScanCursor;
+
+/*
+ One group's check. When `succeeded` is false the plan is the empty plan.
+ */
+typedef struct {
+  BrookRustExt2TrimGroup plan;
+  bool succeeded;
+} BrookRustExt2TrimValidateResult;
+
+/*
+ The caller's next step, with the cursor to pass back in.
+ */
+typedef struct {
+  BrookRustExt2TrimScanCursor cursor;
+  BrookRustExt2TrimAction action;
+  BrookRustExt2TrimTarget target;
+  uint64_t offset;
+  uint32_t length;
+  BrookRustTrimRange emit;
+  BrookRustExt2TrimScanResult result;
+} BrookRustExt2TrimAdvance;
+
+/*
  A text writer's state coming out; unchanged from the input when `succeeded` is false.
  */
 typedef struct {
@@ -494,6 +684,51 @@ typedef struct {
 typedef struct {
   bool succeeded;
 } BrookRustPanicWriteOutcome;
+
+/*
+ One payload's command. When `succeeded` is false the plan is the zero plan.
+ */
+typedef struct {
+  BrookRustAhciCommandPlan plan;
+  bool succeeded;
+} BrookRustSsdTrimPlanResult;
+
+/*
+ A parsed request. When `succeeded` is false the fields are the defaults the C++ resets to.
+ */
+typedef struct {
+  bool run;
+  uint32_t minimum_mib;
+  uint32_t maximum_mib;
+  bool succeeded;
+} BrookRustSsdTrimRequestResult;
+
+/*
+ The payload block count for a scratch, once the whole range list has been checked.
+ */
+typedef struct {
+  uint16_t payload_blocks;
+  bool succeeded;
+} BrookRustSsdTrimPayloadBeginResult;
+
+/*
+ Where the walk resumes: range `range_index` of the list, with `sectors_done` of it already
+ encoded. Plain data, carried by value between steps.
+ */
+typedef struct {
+  uint32_t range_index;
+  uint64_t sectors_done;
+} BrookRustTrimPayloadResume;
+
+/*
+ The next payload: `finished` when the list is done, otherwise `blocks` to submit and `next`.
+ */
+typedef struct {
+  uint16_t blocks;
+  BrookRustTrimPayloadResume next;
+  bool finished;
+  bool succeeded;
+} BrookRustSsdTrimPayloadNextResult;
 
 /*
  A checksum and whether it was computed (false: the buffer was refused, `value` is 0).
@@ -718,6 +953,43 @@ uint32_t brook_rust_file_systems_ext2_options_parse_bounded(BrookRustForeignByte
                                                             uint32_t low,
                                                             uint32_t high,
                                                             uint32_t fallback);
+
+BrookRustExt2TrimScanCursor brook_rust_file_systems_ext2_trim_scan_begin(BrookRustTrimRange partition,
+                                                                         uint32_t minimum_blocks);
+
+/*
+ Checks one group of a classic ext2 partition, with the descriptor and both bitmaps lent by C++.
+
+ # Safety
+ `descriptor`, `disk` and `cached` each satisfy the `ForeignBytes` contract for this call: if its
+ pointer is non-null, it points into one live allocation readable for its length of initialized
+ bytes, and nothing writes those bytes until this function returns.
+ */
+BrookRustExt2TrimValidateResult brook_rust_file_systems_ext2_trim_validate_group(BrookRustExt2BlockCount blocks,
+                                                                                 BrookRustExt2GroupCount groups,
+                                                                                 BrookRustByteCount descriptor_bytes,
+                                                                                 BrookRustExt2BlockCount descriptor_blocks,
+                                                                                 BrookRustTrimRange partition,
+                                                                                 BrookRustExt2GroupNumber group,
+                                                                                 uint32_t inodes_per_group,
+                                                                                 BrookRustForeignBytes descriptor,
+                                                                                 BrookRustForeignBytes disk,
+                                                                                 BrookRustForeignBytes cached);
+
+/*
+ The next step of a scan, given the caller's buffers: the superblock (1024 bytes), the descriptor
+ (32 bytes), the block bitmap (4096 bytes) and the 16-byte identity, each lent at its full size.
+
+ # Safety
+ Each of the four buffers satisfies the `ForeignBytes` contract for this call: if its pointer is
+ non-null, it points into one live allocation readable for its length of initialized bytes, and
+ nothing writes those bytes until this function returns.
+ */
+BrookRustExt2TrimAdvance brook_rust_file_systems_ext2_trim_scan_advance(BrookRustExt2TrimScanCursor cursor,
+                                                                        BrookRustForeignBytes superblock,
+                                                                        BrookRustForeignBytes descriptor,
+                                                                        BrookRustForeignBytes bitmap,
+                                                                        BrookRustForeignBytes uuid);
 
 /*
  Starts a text writer over `output`: empty text, NUL terminated when the buffer is not empty (the C++ constructor). The buffer's length is its capacity.
@@ -984,6 +1256,63 @@ BrookRustPanicWriteOutcome brook_rust_diagnostics_panic_journal_put_u64(BrookRus
 uint32_t brook_rust_runtime_abi_version(void);
 
 int32_t brook_rust_runtime_selftest(void);
+
+bool brook_rust_storage_trim_range_inside(BrookRustTrimRange range, BrookRustTrimRange bounds);
+
+BrookRustSsdTrimPlanResult brook_rust_storage_trim_plan_command(uint16_t payload_blocks,
+                                                                uint16_t identify_limit,
+                                                                uint64_t dma,
+                                                                uint8_t dma64);
+
+/*
+ Parses a TRIM request lent by C++. `text` is the file's bytes, exactly its length.
+
+ # Safety
+ `text` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it points
+ into one live allocation readable for its length of initialized bytes, and nothing writes those
+ bytes until this function returns.
+ */
+BrookRustSsdTrimRequestResult brook_rust_storage_trim_request_parse(BrookRustForeignBytes text);
+
+/*
+ The payload limit an IDENTIFY DEVICE response allows, lent by C++ as `identify`.
+
+ # Safety
+ `identify` satisfies the `ForeignBytes` contract for this call: if its pointer is non-null, it
+ points into one live allocation readable for its length of initialized bytes, and nothing writes
+ those bytes until this function returns.
+ */
+uint16_t brook_rust_storage_trim_payload_limit(BrookRustForeignBytes identify);
+
+/*
+ Checks a whole TRIM range list lent by C++ before any payload goes out, and returns the payload
+ block count for the scratch.
+
+ # Safety
+ `ranges` and `reserved` each satisfy the `ForeignBytes` contract for this call: if its pointer
+ is non-null, it points into one live allocation readable for its length of initialized bytes,
+ and nothing writes those bytes until this function returns.
+ */
+BrookRustSsdTrimPayloadBeginResult brook_rust_storage_trim_payload_begin(BrookRustForeignBytes ranges,
+                                                                         BrookRustTrimRange partition,
+                                                                         BrookRustForeignBytes reserved,
+                                                                         uint32_t scratch_bytes,
+                                                                         uint16_t identify_limit);
+
+/*
+ The next payload of a checked list: fills `scratch` (lent writable and initialized by C++) and
+ says how many blocks to submit, or that the list is done.
+
+ # Safety
+ `ranges` satisfies the `ForeignBytes` contract, and `scratch` the `ForeignBytesMut` contract, for
+ this call: each pointer is non-null only for its length of bytes in one live allocation; `ranges`
+ is read-only, `scratch` is written only by this call, and neither is touched by anyone else until
+ this function returns. The two must not overlap, which the function checks before converting.
+ */
+BrookRustSsdTrimPayloadNextResult brook_rust_storage_trim_payload_next(BrookRustForeignBytes ranges,
+                                                                       BrookRustTrimPayloadResume resume,
+                                                                       uint16_t identify_limit,
+                                                                       BrookRustForeignBytesMut scratch);
 
 /*
  CRC-32 of the lent bytes; with `header_mode` non-zero the checksum field (bytes 16 to 19) counts
