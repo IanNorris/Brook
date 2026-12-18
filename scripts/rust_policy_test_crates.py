@@ -43,6 +43,11 @@ UNSAFE = re.compile(r"\bunsafe\b")
 FOREIGN_IMPORT = re.compile(r"\bextern\s*(?:\"\s*)?\{")
 INDIRECT_SYMBOL = re.compile(r"\b(?:no_mangle|export_name|link_name|link_section)\b|#\s*\[\s*link\b")
 ASSEMBLY = re.compile(r"\b(?:global_|naked_)?asm\s*!")
+# include! splices code the scanner never reads, so it is refused outright. include_str! is
+# refused for a .rs path or a computed path the checker cannot read; data files stay allowed.
+INCLUDE = re.compile(r"\binclude\s*!")
+INCLUDE_STR = re.compile(r"\binclude_str\s*!\s*\(")
+PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*path\b")
 NON_VALUE = re.compile(r"\*\s*(?:const|mut)\b|&|\bfn\s*\(|\bdyn\b|\bimpl\b|\bunsafe\b")
 
 
@@ -98,6 +103,16 @@ def check_source(source, relative_crate):
         source.error(match.start(), "test-only crate may not use unsafe except #[unsafe(no_mangle)]")
     for match in FOREIGN_IMPORT.finditer(code):
         source.error(match.start(), "test-only crate may not import foreign symbols")
+    # Each of these can pull in a file the scanner never reads (outside the crate or unlisted).
+    for match in INCLUDE.finditer(code):
+        source.error(match.start(), "test-only crate may not include! code")
+    for match in INCLUDE_STR.finditer(code):
+        # Only a plain string literal can be checked; a computed path is refused.
+        literal = re.match(r'\s*"([^"\n]*)"\s*\)', source.text[match.end():])
+        if literal is None or literal[1].endswith(".rs"):
+            source.error(match.start(), "test-only crate may not include_str! a Rust source")
+    for match in PATH_ATTRIBUTE.finditer(code):
+        source.error(match.start(), "test-only crate may not use #[path]; modules come from its own tree")
     if not known_bad:
         for match in ASSEMBLY.finditer(code):
             source.error(match.start(), "test-only crate may not use assembly")

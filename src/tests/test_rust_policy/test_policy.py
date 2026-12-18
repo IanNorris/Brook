@@ -273,11 +273,18 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
             ('#[unsafe(export_name = "x")]\npub extern "C" fn brook_rust_parity_twin_named() {}', "symbol attributes"),
             ('extern "C" { fn malloc(size: usize); }', "foreign symbols"),
             ('core::arch::global_asm!("nop");', "assembly"),
+            ('include!("helper.rs");', "include!"),
+            ('const CODE: &str = include_str!("helper.rs");', "include_str!"),
+            ('const CODE: &str = include_str!(concat!("a", ".rs"));', "include_str!"),
+            ('#[path = "../../other.rs"]\nmod other;', "#[path]"),
         ):
             with self.subTest(source=source):
                 self.put(library, good + source + "\n")
                 errors = check_tree(self.root)
                 self.assertTrue(any(e.startswith(f"{library}:") and reason in e for e in errors), errors)
+        # A data file read as text is not code, so include_str! of it stays allowed.
+        self.put(library, good + 'const DATA: &str = include_str!("table.txt");\n')
+        self.assertEqual(check_tree(self.root), [])
         self.put(library, good)
         # Manifest and placement rules.
         self.put(manifest, package.replace("[workspace]\n", ""))
