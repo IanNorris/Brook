@@ -4,7 +4,8 @@
 //! writer's state (length and overflow) travels in and out by value, so C++ keeps the object and Rust
 //! never holds one between calls. A refused call (a buffer the boundary refuses, an input that overlaps
 //! the output, a state that does not fit the buffer) writes nothing and returns `succeeded: false`.
-//! The name lookups return the name by value, zero padded to a fixed array.
+//! The name lookups return the name by value, zero padded to a fixed array. The PCI function formatter
+//! (task #121) is driven by its facade: each call replays it over the reads so far.
 #![deny(unsafe_code)]
 
 use core::mem::MaybeUninit;
@@ -15,6 +16,8 @@ use crate::diagnostics::hardware_inventory::HwAcpiTables::{
 use crate::diagnostics::hardware_inventory::HwInventoryNames::{
     NameBytes, cap_name, ext_cap_name, memory_type_name, pci_class_name, pcie_type_name,
 };
+use crate::diagnostics::hardware_inventory::HwPciFunction::PciFunctionAddress;
+use crate::diagnostics::hardware_inventory::HwPciTranscript::{PciFormatStep, replay_pci_function};
 use crate::diagnostics::hardware_inventory::HwText::{HwText, HwTextState};
 use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes, ForeignBytesMut};
 
@@ -345,6 +348,110 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_format_dmar(
     append_to(bytes, state, |text| {
         format_dmar(text, (!absent).then_some(table_bytes));
     })
+}
+
+/// One step of the PCI function formatter's replay: `action` is `PciFormatNeedRegister` (read the
+/// register at `offset`, append its value to the transcript, call again) or `PciFormatFinished`
+/// (keep `text` when it succeeded). A NeedRegister step's `text` is always refused.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwPciFormatStep {
+    pub text: HwTextOutcome,
+    pub action: u32,
+    pub offset: u16,
+}
+
+/// The formatter needs the register at `offset` next.
+pub const PciFormatNeedRegister: u32 = 0;
+/// The formatter finished.
+pub const PciFormatFinished: u32 = 1;
+
+/// A refused step: the state it was given, `Finished` with `succeeded` false.
+fn refused_pci_step(state: HwTextStateIn) -> HwPciFormatStep {
+    HwPciFormatStep {
+        text: refused(state),
+        action: PciFormatFinished,
+        offset: 0,
+    }
+}
+
+/// Runs one step of the PCI function formatter (`HwFormatPciFunction`, hw_inventory_format.h): the text
+/// is formatted from the state the C++ object had when the call began, every read the formatter makes is
+/// answered from `transcript` (the values read so far, little-endian dwords, in call order), and the step
+/// is either the next register it needs or its finish. A transcript that is not whole dwords, a state
+/// outside the buffer and an overlap are refused.
+///
+/// # Safety
+/// `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+/// call: if its pointer is non-null, it points into one live allocation valid for writes of
+/// `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+/// until this function returns. `transcript` satisfies the `ForeignBytes` contract: if non-null, it is
+/// readable for its length of initialized bytes in one allocation, not written until this function
+/// returns, and it does not overlap `output` (checked here as well).
+// SAFETY: the attribute publishes an unmangled, brook_rust_-prefixed name (objects audit). The
+// function is unsafe only for the `# Safety` contract above, which its one caller, the facade
+// named below, upholds: it lends the caller's own buffers with the lengths the C++ used.
+// FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#HwFormatPciFunction
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_format_pci_function(
+    mut output: ForeignBytesMut,
+    state: HwTextStateIn,
+    bus: u8,
+    device: u8,
+    function: u8,
+    extended: u8,
+    transcript: ForeignBytes,
+) -> HwPciFormatStep {
+    // Overlap is refused before any conversion: a shared and an exclusive borrow of one byte
+    // would be undefined behaviour the moment both exist.
+    if ForeignBoundary::disjoint(&transcript, &output).is_err() {
+        return refused_pci_step(state);
+    }
+    // SAFETY: the conversions are sound here because:
+    // - `output` is valid for writes of its length in one allocation and exclusively ours for the
+    //   call, and `transcript` is readable initialized bytes nobody writes: this function's # Safety
+    //   contract, upheld by the facade below;
+    // - output_bytes yields MaybeUninit bytes, so the buffer need not be initialized;
+    // - the input does not overlap the output: checked by disjoint just above;
+    // - null with a length, lengths above isize::MAX and address wrap are checked by the
+    //   conversions, not assumed;
+    // - every slice borrows a by-value parameter, so none outlives this call.
+    // FACADE: src/kernel/src/rust_facade/HwInventoryFormat.h#HwFormatPciFunction
+    let (Ok(bytes), Ok(values)) = (unsafe {
+        (
+            ForeignBoundary::output_bytes(&mut output),
+            ForeignBoundary::readable_bytes(&transcript),
+        )
+    }) else {
+        return refused_pci_step(state);
+    };
+    let incoming = HwTextState {
+        length: state.length,
+        overflow: state.overflow != 0,
+    };
+    let address = PciFunctionAddress {
+        bus,
+        device,
+        function,
+    };
+    match replay_pci_function(bytes, incoming, address, extended != 0, values) {
+        Ok(PciFormatStep::Finished(after)) => HwPciFormatStep {
+            text: HwTextOutcome {
+                length: after.length,
+                overflow: after.overflow,
+                succeeded: true,
+            },
+            action: PciFormatFinished,
+            offset: 0,
+        },
+        Ok(PciFormatStep::NeedRegister(offset)) => HwPciFormatStep {
+            text: refused(state),
+            action: PciFormatNeedRegister,
+            offset: offset.get(),
+        },
+        Err(_) => refused_pci_step(state),
+    }
 }
 
 /// Parses the allocation entries of an MCFG `table` into `output`, an array of C++ `HwMcfgEntry` (16 bytes each: base at 0, segment at 8, start bus at 10, end bus at 11); returns how many were written. A length that is not whole entries is refused and nothing is written.

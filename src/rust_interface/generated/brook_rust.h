@@ -18,6 +18,28 @@
 #define BrookRustNameBytes 16
 
 /*
+ The most capabilities the walk visits, so a list that loops ends.
+ */
+#define BrookRustPciCapabilityVisitLimit 48
+
+#define BrookRustPciExtendedCapabilityVisitLimit 96
+
+/*
+ The most configuration reads one formatter call makes, which sizes the facade's transcript. The
+ worst case is a bridge with both windows 64-bit (16 reads before any list), 48 capability visits
+ of at most 5 reads (a PCIe capability header and four payload words), and 96 extended visits of
+ at most 14 (a resizable BAR header, its control, and six entries of two dwords). The worst-case
+ test below makes exactly this many reads, so the bound is tight.
+ */
+#define BrookRustPciFixedReadBound 16
+
+#define BrookRustPciCapabilityReadBound 5
+
+#define BrookRustPciExtendedReadBound 14
+
+#define BrookRustPciReadTranscriptCapacity ((BrookRustPciFixedReadBound + ((size_t)BrookRustPciCapabilityVisitLimit * BrookRustPciCapabilityReadBound)) + ((size_t)BrookRustPciExtendedCapabilityVisitLimit * BrookRustPciExtendedReadBound))
+
+/*
  Size of every slot file, header included.
  */
 #define BrookRustLastLogFileBytes 65536
@@ -46,6 +68,16 @@
  Bytes of a 64-bit field.
  */
 #define BrookRustWord64Bytes 8
+
+/*
+ The formatter needs the register at `offset` next.
+ */
+#define BrookRustPciFormatNeedRegister 0
+
+/*
+ The formatter finished.
+ */
+#define BrookRustPciFormatFinished 1
 
 /*
  Result code for a layout the format refuses, as the C++ returns it: -EINVAL.
@@ -738,6 +770,17 @@ typedef struct {
 } BrookRustHwTextStateIn;
 
 /*
+ One step of the PCI function formatter's replay: `action` is `PciFormatNeedRegister` (read the
+ register at `offset`, append its value to the transcript, call again) or `PciFormatFinished`
+ (keep `text` when it succeeded). A NeedRegister step's `text` is always refused.
+ */
+typedef struct {
+  BrookRustHwTextOutcome text;
+  uint32_t action;
+  uint16_t offset;
+} BrookRustHwPciFormatStep;
+
+/*
  The MCFG allocation entries written, and whether the call wrote anything at all.
  */
 typedef struct {
@@ -1241,6 +1284,29 @@ BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_text_decimal(BrookRus
 BrookRustHwTextOutcome brook_rust_diagnostics_hw_inventory_format_dmar(BrookRustForeignBytesMut output,
                                                                        BrookRustHwTextStateIn state,
                                                                        BrookRustForeignBytes table);
+
+/*
+ Runs one step of the PCI function formatter (`HwFormatPciFunction`, hw_inventory_format.h): the text
+ is formatted from the state the C++ object had when the call began, every read the formatter makes is
+ answered from `transcript` (the values read so far, little-endian dwords, in call order), and the step
+ is either the next register it needs or its finish. A transcript that is not whole dwords, a state
+ outside the buffer and an overlap are refused.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if its pointer is non-null, it points into one live allocation valid for writes of
+ `output.length` bytes (they need not be initialized), and nothing else reads or writes them
+ until this function returns. `transcript` satisfies the `ForeignBytes` contract: if non-null, it is
+ readable for its length of initialized bytes in one allocation, not written until this function
+ returns, and it does not overlap `output` (checked here as well).
+ */
+BrookRustHwPciFormatStep brook_rust_diagnostics_hw_inventory_format_pci_function(BrookRustForeignBytesMut output,
+                                                                                 BrookRustHwTextStateIn state,
+                                                                                 uint8_t bus,
+                                                                                 uint8_t device,
+                                                                                 uint8_t function,
+                                                                                 uint8_t extended,
+                                                                                 BrookRustForeignBytes transcript);
 
 /*
  Parses the allocation entries of an MCFG `table` into `output`, an array of C++ `HwMcfgEntry` (16 bytes each: base at 0, segment at 8, start bus at 10, end bus at 11); returns how many were written. A length that is not whole entries is refused and nothing is written.

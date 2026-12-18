@@ -169,4 +169,31 @@ inline HwName HwExtCapName(unsigned id) { return FromRust(brook_rust_diagnostics
 inline HwName HwCapName(unsigned id) { return FromRust(brook_rust_diagnostics_hw_inventory_cap_name(id)); }
 inline HwName HwMemoryTypeName(uint32_t type) { return FromRust(brook_rust_diagnostics_hw_inventory_memory_type_name(type)); }
 
+// HwFormatPciFunction (task #121): the formatter reads configuration registers through `read`, so Rust
+// replays it over the reads so far instead of holding the reader (design notes/rust-port/design/123-io-template.md,
+// section #121). Each call answers with the next register it needs or its finish; this loop reads exactly the
+// register asked for, appends it to the transcript, and calls again. The HwText state is stored only on
+// Finished. The C++ original (hw_inventory_format.h) stays until the cutover.
+//
+// The transcript's size is the most reads one call can make, computed by the Rust side (PciReadTranscriptCapacity
+// in HwPciTranscript.rs, from the visit limits). The parity test makes exactly this many reads in its worst case.
+constexpr uint32_t PciReadTranscriptCapacity = BrookRustPciReadTranscriptCapacity;
+
+// Same signature as the C++ template. Returns false when the Rust side refuses the call, or when the
+// formatter needs more reads than the transcript holds (no read is made past PciReadTranscriptCapacity).
+template <class Read>
+[[nodiscard]] bool HwFormatPciFunction(HwText& text, uint8_t bus, uint8_t dev, uint8_t fn, Read read, bool extended) {
+    uint32_t transcript[PciReadTranscriptCapacity];
+    uint32_t count = 0;
+    for (;;) {
+        const BrookRustForeignBytes values{reinterpret_cast<const uint8_t*>(transcript), size_t{count} * sizeof(uint32_t)};
+        const BrookRustHwPciFormatStep step = brook_rust_diagnostics_hw_inventory_format_pci_function(
+            hw_inventory_detail::Output(text), HwTextAccess::State(text), bus, dev, fn, extended ? uint8_t{1} : uint8_t{0},
+            values);
+        if (step.action == BrookRustPciFormatFinished) return hw_inventory_detail::Finish(text, step.text);
+        if (count == PciReadTranscriptCapacity) return false;
+        transcript[count++] = read(step.offset);
+    }
+}
+
 }  // namespace brook::rust_facade

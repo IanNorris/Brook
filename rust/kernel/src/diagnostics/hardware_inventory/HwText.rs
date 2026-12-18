@@ -29,7 +29,7 @@ const SizeStep: u64 = 1024;
 /// Bytes `raw` shows as themselves: printable ASCII, space through tilde.
 const PrintableAscii: core::ops::Range<u8> = 0x20..0x7f;
 const NotPrintable: u8 = b'.';
-const Terminator: u8 = 0;
+pub(crate) const Terminator: u8 = 0;
 const HexPrefix: &[u8] = b"0x";
 
 /// Where a writer stands: the bytes of text so far (not counting the terminator) and whether an

@@ -85,6 +85,7 @@ add_golden_test(NAME golden_ata_flush_ext MODULE ata_flush_ext)
 add_golden_test(NAME golden_inject_parse MODULE inject_parse)
 add_golden_test(NAME golden_lastlog_format MODULE lastlog_format)
 add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
+add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
 add_golden_test(NAME golden_panic_journal_pure MODULE panic_journal_pure)
 add_golden_test(NAME golden_large_ext2_geometry MODULE large_ext2_geometry)
 
@@ -2346,6 +2347,15 @@ if(TARGET brook_rust_host)
         GOLDEN hw_inventory_tables)
     target_compile_options(parity_hw_inventory_tables PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_tables"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # HwFormatPciFunction (task #121): C++ against the Rust replay through the facade, over every corpus
+    # space and the worst case (exactly PciReadTranscriptCapacity reads), then the golden's read transcripts.
+    add_parity_test(NAME parity_hw_inventory_pci
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci/main.cpp"
+        GOLDEN hw_inventory_pci)
+    target_compile_options(parity_hw_inventory_pci PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
     # The last-log record format (task #53, the out-buffer example #104): C++ against Rust through
