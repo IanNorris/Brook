@@ -2265,12 +2265,10 @@ void AutostartRun(bool display, bool dispRm) {
         if (tu104) BootFeatureApplied("nv-drm-gart-l2cache");
         if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
+        if (requestedPriority.data && NvDrmNodeEnabled()) BootFeatureApplied(priority);
 #if defined(BROOK_NV_DISPLAY)
         if (NvDrmNodeEnabled() && NvDispGlassBootProvisioned() && !NvDispGlassBootEnabled())
             BootFeatureApplied("nv-glass");
-#endif
-        if (requestedPriority.data && NvDrmNodeEnabled()) BootFeatureApplied(priority);
-#if defined(BROOK_NV_DISPLAY)
         // Light present (nv_glass_light.h): RAM policy, the saved value is the initial state.
         constexpr char light[] = "nv-glass-light-present";
         const auto requestedLight = BootFeatureRuntimeInitial(light, features::Platform::Nvidia);
