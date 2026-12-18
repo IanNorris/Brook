@@ -211,8 +211,11 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
     child.chmod(0o755)
     env = dict(os.environ, BROOK_TEST_SEEN=str(seen), VK_DRIVER_FILES="/wrong.json",
                BROOK_RENDER_PIPELINE="2", BROOK_RENDER_PARTIAL="1", BROOK_RENDER_ASYNC_PARTIAL="1",
-               BROOK_DESKTOP_GPU_SOCKET="/unwanted.sock")
+               BROOK_DESKTOP_GPU_SOCKET="/unwanted.sock",
+               BROOK_SUPERVISOR_NV_MARKER_DIR=str(root / "markers"))
+    (root / "markers").mkdir()
     env.pop("BROOK_RENDER_BLUR", None)
+    env.pop("NVK_BROOK_LARGE_VA", None)
     argv = [sys.argv[1], "--nv-glass", str(icd), str(child)]
     fallback = subprocess.run(argv, env=env, capture_output=True, timeout=5, check=True)
     assert b"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined" in fallback.stderr
@@ -242,6 +245,38 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
             subprocess.run(argv, env=vaEnv, capture_output=True, timeout=5, check=True)
             assert seen.read_text().splitlines() == [expected], (request, seen.read_text())
             seen.unlink()
+        # T36 runtime marker <dir>/brook-nv-glass-large-va: on for Glass, but the shell still wins.
+        marker = root / "markers" / "brook-nv-glass-large-va"
+        marker.touch()
+        for request, expected in ((None,"<1>"), ("0","<0>")):
+            vaEnv = dict(env)
+            if request is not None: vaEnv["NVK_BROOK_LARGE_VA"] = request
+            subprocess.run(argv, env=vaEnv, capture_output=True, timeout=5, check=True)
+            assert seen.read_text().splitlines() == [expected], (request, seen.read_text())
+            seen.unlink()
+        marker.unlink()
+    # T36 runtime ICD override <dir>/brook-nv-glass-icd. A renderer on the override that exits
+    # within its trial disables the override, and the next start uses --nv-glass's ICD again
+    # (here the stub then declines, which is the normal fallback path).
+    child.write_text('#!/bin/sh\nprintf "%s\\n" "$VK_DRIVER_FILES" >> "$BROOK_TEST_SEEN"\nexit 78\n')
+    alternative = root / "large_va_icd.json"
+    alternative.touch()
+    override = root / "markers" / "brook-nv-glass-icd"
+    override.write_text(str(alternative) + "\n")
+    trial = subprocess.run(argv, env=env, capture_output=True, timeout=10, check=True)
+    assert seen.read_text().splitlines() == [str(alternative), str(icd)], seen.read_text()
+    assert b"DESKTOP_SUPERVISOR_NV_ICD icd=" + str(alternative).encode() in trial.stderr
+    assert b"DESKTOP_SUPERVISOR_NV_ICD_OVERRIDE_FAILED" in trial.stderr
+    assert b"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined" in trial.stderr
+    seen.unlink()
+    # An unreadable or relative override is ignored: the boot ICD is used from the first start.
+    for bad in (str(root / "missing.json"), "relative.json", str(root / "renderer")):
+        override.write_text(bad + "\n")
+        ignored = subprocess.run(argv, env=env, capture_output=True, timeout=5, check=True)
+        assert seen.read_text().splitlines() == [str(icd)], (bad, seen.read_text())
+        assert b"DESKTOP_SUPERVISOR_NV_ICD_OVERRIDE_IGNORED" in ignored.stderr, bad
+        seen.unlink()
+    override.unlink()
     # glass-snow on the NVIDIA Glass compositor: unset/empty is the RTX image default (on, a kill
     # switch); only an explicit "0" (Features off) withholds Snow from the renderer.
     child.write_text('#!/bin/sh\nprintf "%s\\n" "$BROOK_RENDER_SNOW" >> "$BROOK_TEST_SEEN"\nexit 78\n')

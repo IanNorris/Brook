@@ -54,6 +54,44 @@ static void wait_nv_rearm(void){
     }
 }
 
+/* Runtime Glass ICD and large-VA A/B (T36). Both are read before every renderer start, so a
+ * renderer restart switches them without rebooting; /tmp is empty after every boot, so the boot
+ * default is always the --nv-glass ICD with large VA off.
+ * - <dir>/brook-nv-glass-icd: one line, an absolute path to an NVK ICD JSON. If it is readable,
+ *   that renderer start uses it instead of --nv-glass's ICD.
+ * - <dir>/brook-nv-glass-large-va (or /etc/nv-glass-large-va): NVK_BROOK_LARGE_VA=1 for Glass.
+ * <dir> is /tmp; BROOK_SUPERVISOR_NV_MARKER_DIR replaces it for the host test only. */
+static const char *nv_marker_dir(void){
+    const char *dir=getenv("BROOK_SUPERVISOR_NV_MARKER_DIR");
+    return dir && dir[0]=='/' ? dir : "/tmp";
+}
+static bool nv_marker_present(const char *name){
+    char path[512];
+    const int n=snprintf(path,sizeof path,"%s/%s",nv_marker_dir(),name);
+    return n>0 && (size_t)n<sizeof path && access(path,F_OK)==0;
+}
+static bool nv_icd_override(char *icd,size_t capacity){
+    char path[512];
+    const int n=snprintf(path,sizeof path,"%s/brook-nv-glass-icd",nv_marker_dir());
+    if(n<=0 || (size_t)n>=sizeof path)return false;
+    FILE *file=fopen(path,"r");
+    if(!file)return false;
+    const bool read=fgets(icd,(int)capacity,file)!=NULL;
+    fclose(file);
+    if(!read)return false;
+    icd[strcspn(icd,"\r\n")]=0;
+    const size_t length=strlen(icd);
+    if(icd[0]!='/' || length<6 || strcmp(icd+length-5,".json") || access(icd,R_OK)){
+        fprintf(stderr,"DESKTOP_SUPERVISOR_NV_ICD_OVERRIDE_IGNORED unreadable or not an absolute .json: %s\n",icd);
+        return false;
+    }
+    return true;
+}
+/* An override renderer that exits within this many seconds of starting (and was not stopped)
+ * disables the override until the supervisor restarts, so a bad ICD can never cost the desktop:
+ * the next start uses --nv-glass's ICD again. */
+enum { NvIcdOverrideTrialSeconds = 10 };
+
 int main(int argc,char **argv){
     int partial=0,asyncPartial=0,traceSource=0,pipeline=0,nvNoBlur=0;
     const char *socketPath=NULL,*renderer=NULL,*nvIcd=NULL;
@@ -101,8 +139,7 @@ int main(int argc,char **argv){
          * although the kernel places them 2 MiB aligned. Brook's prefer-large-va NVK patch aligns
          * those VAs to 2 MiB / 64 KiB when NVK_BROOK_LARGE_VA=1. The marker, or the shell's own
          * NVK_BROOK_LARGE_VA, opts in; it does nothing on an ICD without the patch. */
-        if(!getenv("NVK_BROOK_LARGE_VA") && access("/etc/nv-glass-large-va",F_OK)==0 &&
-           setenv("NVK_BROOK_LARGE_VA","1",1))return 1;
+        /* Evaluated per renderer start in the loop below (with the /tmp runtime marker). */
         const char *fullscreenCopy=getenv("BROOK_NV_FULLSCREEN_COPY");
         const char *xwaylandDri3=getenv("BROOK_XWAYLAND_DRI3");
         if(access("/etc/waylandd-nv-glass-source",F_OK)==0 ||
@@ -163,7 +200,26 @@ int main(int argc,char **argv){
     if(sigaction(SIGTERM,&action,NULL) || sigaction(SIGINT,&action,NULL))return 1;
     struct DesktopRestartPolicy restart={.retry_s=1};
     unsigned noVulkanExits=0;
+    // The shell's own NVK_BROOK_LARGE_VA always wins over the markers.
+    const bool shellLargeVa=getenv("NVK_BROOK_LARGE_VA")!=NULL;
+    bool icdOverrideFailed=false;
+    char announced[512]="";
     while(!stopping){
+        char overrideIcd[512];
+        const bool overridden=nvIcd && !icdOverrideFailed && nv_icd_override(overrideIcd,sizeof overrideIcd);
+        if(nvIcd){
+            const bool largeVa=!shellLargeVa &&
+                (access("/etc/nv-glass-large-va",F_OK)==0 || nv_marker_present("brook-nv-glass-large-va"));
+            if(setenv("VK_DRIVER_FILES",overridden?overrideIcd:nvIcd,1))return 1;
+            if(!shellLargeVa && (largeVa ? setenv("NVK_BROOK_LARGE_VA","1",1) : unsetenv("NVK_BROOK_LARGE_VA")))return 1;
+            char choice[512];
+            const char *va=getenv("NVK_BROOK_LARGE_VA");
+            snprintf(choice,sizeof choice,"icd=%s large_va=%s",overridden?overrideIcd:nvIcd,va?va:"unset");
+            if(strcmp(choice,announced)){
+                fprintf(stderr,"DESKTOP_SUPERVISOR_NV_ICD %s%s\n",choice,overridden?" (override)":"");
+                snprintf(announced,sizeof announced,"%s",choice);
+            }
+        }
         uint64_t started_ns=0,finished_ns=0;
         const bool started_ok=monotonic_ns(&started_ns);
         // Block termination across fork and publication, so the parent cannot
@@ -189,6 +245,19 @@ int main(int argc,char **argv){
             if(done<0){fprintf(stderr,"DESKTOP_SUPERVISOR_WAIT_FAILED errno=%d\n",errno);return 1;}
         }
         if(stopping)break;
+        if(overridden && pid>0){
+            uint64_t now_ns=0;
+            const bool quick=!monotonic_ns(&now_ns) || !started_ok || now_ns<started_ns ||
+                             now_ns-started_ns<(uint64_t)NvIcdOverrideTrialSeconds*1000000000ull;
+            if(quick){
+                // Never let a trial ICD reach the fallback or give-up paths below.
+                fprintf(stderr,"DESKTOP_SUPERVISOR_NV_ICD_OVERRIDE_FAILED status=%d icd=%s; using %s until restart\n",
+                        status,overrideIcd,nvIcd);
+                icdOverrideFailed=true;
+                sleep_seconds(1);
+                continue;
+            }
+        }
         if(nvIcd && pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==DESKTOP_NV_UNSUPPORTED){
             // Renderer rejected a permanent configuration, including dual-head.
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined this configuration\n");
