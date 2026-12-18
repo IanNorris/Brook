@@ -54,6 +54,7 @@
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_gsp/nv_gsp_m4.h"
+#include "desktop_present_policy.h"
 #include "nv_gsp/nv_vm_pages.h"
 #include "nv_gsp/nv_compression.h"
 #include "nv_gsp/nv_mmu_invalidate.h"
@@ -2269,6 +2270,15 @@ void AutostartRun(bool display, bool dispRm) {
             BootFeatureApplied("nv-glass");
 #endif
         if (requestedPriority.data && NvDrmNodeEnabled()) BootFeatureApplied(priority);
+#if defined(BROOK_NV_DISPLAY)
+        // Light present (nv_glass_light.h): RAM policy, the saved value is the initial state.
+        constexpr char light[] = "nv-glass-light-present";
+        const auto requestedLight = BootFeatureRuntimeInitial(light, features::Platform::Nvidia);
+        if (requestedLight.data) {
+            DesktopPresentLightSet(features::Matches(requestedLight, "on"));
+            if (NvDrmNodeEnabled()) BootFeatureApplied(light);
+        }
+#endif
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
             (unsigned long)g_autostart.ce_us);

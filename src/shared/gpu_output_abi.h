@@ -184,6 +184,12 @@ struct BrookGpuNvPresent {
  * renderer frame, and is not an acknowledgement of kernel scanout. */
 #define BROOK_GPU_HANDOFF_NV_NEUTRAL_QUERY 74
 #define BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME 75
+/* Light present (T34): after a FULLSCREEN_*_COPY put the game on `output`,
+ * compose and present only the other heads (regional rects confined to them).
+ * The wire is struct BrookGpuNvDirectSibling with offer = 0; the kernel accepts
+ * it only while `output` still shows that window's copy. Gated by the
+ * BROOK_DESKTOP_POLICY_FULLSCREEN_LIGHT policy bit (or the boot copy flag). */
+#define BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY_SIBLING 76
 /* A positive QUERY result asks for an ordinary full frame, with no ticket. */
 #define BROOK_GPU_NV_PRESENT_PROTECTED_REFRESH 1
 struct BrookGpuNvNeutralQuery {

@@ -28,6 +28,7 @@
 inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage; }
 #endif
 #include "nv_glass_layout.h"
+#include "nv_glass_light.h"
 #include "nv_glass_policy_transaction.h"
 #include "glass_cpu_policy.h"
 #include "klog.h"
@@ -7903,6 +7904,10 @@ struct NeutralSubmission {
 };
 #endif
 
+// Heads showing a light-present fullscreen copy (nv_glass_light.h), under
+// g_scanoutMappingLock.
+NvGlassLightHeads g_nvGlassLight;
+
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
@@ -8019,8 +8024,13 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
         if (sibling) {
             const uint32_t head=NvGlassOutputHead(layout.backends[targetOutput]);
-            if (!client || head==NvGlassHeads || !(active&(1u<<head)) ||
-                !NvGlassDirectRetained(head,*client)) return -95;
+            // A light sibling skips a head that must still show this window's
+            // copy; a direct sibling one that still scans the client buffer.
+            const bool skippedCurrent=client && (client->fullscreenCopy
+                ? g_nvGlassLight.Shows(head,owner,display,fullscreenWindow,incarnation) &&
+                  g_scanoutContainsLeasedFrame && !g_scanoutNeedsRepair && NvGlassHeadPresentable(head)
+                : NvGlassDirectRetained(head,*client));
+            if (!client || head==NvGlassHeads || !(active&(1u<<head)) || !skippedCurrent) return -95;
             retained|=1u<<head;
         }
     }
@@ -8096,6 +8106,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
     }
     const uint64_t tick=ApicTickCount();
+    g_nvGlassLight.NotePresented(presented,fullscreenWindow && !sibling && !client,owner,display,
+                                 fullscreenWindow,incarnation);
     expected|=retained;
     if(presented)
         for(uint32_t head=0;head<NvGlassHeads;++head)
@@ -8137,6 +8149,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     }
     if(repair) {
         g_scanoutNeedsRepair=true;
+        g_nvGlassLight.ForgetAll();
         CompositorMarkDirty();
         CompositorWake();
     }
@@ -8166,7 +8179,7 @@ void CompositorReleasePresentLease(uint64_t owner)
      if(owner && g_gopWriterOwner==owner)g_gopWriterRevoked=true;
      released=g_presentLease.Release(owner);
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-     if(g_nvGlassLeases.Release(owner)){released=true;g_scanoutNeedsRepair=true;}
+     if(g_nvGlassLeases.Release(owner)){released=true;g_scanoutNeedsRepair=true;g_nvGlassLight.ForgetAll();}
      if(released)++g_glassFrontMaterial;
      released|=g_nvGlassMaterial.Release(owner);
 #endif

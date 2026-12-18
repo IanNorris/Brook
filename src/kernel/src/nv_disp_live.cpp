@@ -3407,6 +3407,14 @@ static uint64_t DirectOfferLocked(uint32_t head, int8_t slot, uint64_t owner) {
     return hold.client.owner==owner ? hold.client.offer : 0;
 }
 
+bool NvGlassHeadPresentable(uint32_t head) {
+    NvAuxLock* lock=NvAuxSharedLock();
+    if (head>=NvGlassHeads || !NvAuxTryAcquire(lock)) return false;
+    const bool ready=NvGlassReadyLocked(head) && !g_dpReconnect[head].paused;
+    NvAuxRelease(lock);
+    return ready;
+}
+
 bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {
     NvAuxLock* lock=NvAuxSharedLock();
     if (head>=NvGlassHeads || !client.offer || !NvAuxTryAcquire(lock)) return false;

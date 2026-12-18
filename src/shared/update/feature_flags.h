@@ -12,7 +12,7 @@ enum class Kind { Switch, Choice, Unsigned, Programs };
 enum class ApplyKind { Reboot, Live, Restart, Unavailable };
 enum class LiveControl {
     None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats, NvidiaAuxFrameUnlock, NvidiaGlassImportCache,
-    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes, NvidiaGlassPriority,
+    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes, NvidiaGlassPriority, NvidiaGlassLightPresent,
 };
 
 constexpr bool NvidiaAuxLiveControl(LiveControl control) {
@@ -158,6 +158,13 @@ inline constexpr Flag kFlags[] = {
     {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
      Phase::Runtime, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0,
      ApplyKind::Live, LiveControl::NvidiaGlassImportCache},
+    // 18 Dec (Ian): T34 light present. A focused opaque fullscreen game covering one head is
+    // copied by the copy engine straight into that head's scanout slot (no graphics-engine
+    // composite); the sibling head's damage alone is composed. Off by default.
+    // `desktop present light on|off|status`.
+    {"nv-glass-light-present", "Copy a fullscreen game to its display with the copy engine instead of compositing it",
+     Phase::Runtime, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Live, LiveControl::NvidiaGlassLightPresent},
     // 3 Dec (Ian): rain on the Glass material, its intensity following system load; no drawing
     // or redraws at idle. "off" removes the effect entirely. Runtime: /tmp/brook-glass-rain.
     {"glass-rain", "Rain on glass surfaces that follows system load (Glass renderer)",

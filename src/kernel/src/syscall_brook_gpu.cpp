@@ -495,16 +495,39 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
     }
     if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY ||
-        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY) {
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY_SIBLING) {
         constexpr char flag[] = "nv-glass-fullscreen-copy";
         const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
         const bool enabled = features::Matches(request, "on");
+        // CAP reports only the boot flag: the renderer reads the live light
+        // policy every frame from BROOK_DESKTOP_FOCUS_QUERY instead.
         if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP) {
             if (arg) return -EINVAL;
             if (request.data) BootFeatureApplied(flag);
             return enabled ? 1 : 0;
         }
-        if (!enabled) return -ENODEV;
+        if (!enabled && !DesktopPresentLightEnabled()) return -ENODEV;
+        if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY_SIBLING) {
+            if (!features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on"))
+                return -ENODEV;
+            BrookGpuNvDirectSibling wire{};
+            if (!CopyFromUser(&wire,arg,sizeof(wire))) return -EFAULT;
+            const auto& r=wire.regions;
+            if (wire.output>=OutputMax || !wire.window || !wire.incarnation || wire.offer || r.reserved ||
+                r.frame.fd<0 || uint32_t(r.frame.fd)>=MAX_FDS || !r.serial || r.base>=r.serial ||
+                !BrookGpuNvGlassFrameFits(r.frame.width,r.frame.height)) return -EINVAL;
+            NvGlassDamageUpdate damage{};
+            damage.owner=owner;damage.display=r.frame.display;damage.serial=r.serial;damage.base=r.base;
+            if (!NvGlassDamageFromRects(r.rects,r.count,r.frame.width,r.frame.height,damage)) return -EINVAL;
+            FdRef source(proc,r.frame.fd);
+            if (!source || source->type!=FdType::NvPrime || !source->handle) return -EBADF;
+            NvGlassClientUpdate client{owner,r.frame.display,0,0};
+            client.fullscreenCopy=true;
+            const int64_t result=CompositorPresentNvGlass(owner,r.frame.display,source->handle,r.frame.width,r.frame.height,
+                r.frame.stride,wire.window,wire.incarnation,&damage,NvGlassAnyOutput,0,0,0,false,0,&client,wire.output);
+            DesktopLightNoteSibling(result);
+            return result;
+        }
         BrookGpuNvFullscreenCopy copy{};
         uint32_t output=NvGlassAnyOutput;
         uint64_t baseline=0,modifier=0;
@@ -530,8 +553,11 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
         if (provider) return provider;
         FdRef source(proc, copy.primeFd);
         if (!source || source->type != FdType::NvPrime || !source->handle) return -EBADF;
-        return CompositorPresentNvGlass(owner, copy.display, source->handle, copy.width, copy.height,
+        const uint64_t start = ElapsedClockNs();
+        const int64_t result = CompositorPresentNvGlass(owner, copy.display, source->handle, copy.width, copy.height,
                                         copy.stride, copy.window, copy.incarnation, nullptr, output, baseline, modifier);
+        DesktopLightNoteCopy(result, ElapsedClockNs() - start);
+        return result;
     }
     BrookGpuNvPresent wire{};
     NvGlassDamageUpdate damage{};
@@ -659,7 +685,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         op == BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT ||
         op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY || op == BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK ||
         op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME || op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL ||
-        op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
+        op == BROOK_GPU_HANDOFF_NV_FLIP_LOG || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY_SIBLING)
         return (a && op!=BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME) || b || c || d ?
             -EINVAL : NvRendererHandoff(op,arg,a);
 #endif

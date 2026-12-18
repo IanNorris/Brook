@@ -8524,6 +8524,28 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         DebugChannelSend("{\"error\":\"diagnostic kernel required\"}\n");
 #endif
     }
+    else if(StrStartsWith(cmd,"desktop present light")) {
+        // Light present (T34, nv_glass_light.h): RAM policy bit read by the
+        // renderer every frame; the Settings flag nv-glass-light-present sets
+        // the same bit. Counters are the kernel side of each fullscreen copy.
+        if(NetStrEq(cmd,"desktop present light on"))DesktopPresentLightSet(true);
+        else if(NetStrEq(cmd,"desktop present light off"))DesktopPresentLightSet(false);
+        else if(!NetStrEq(cmd,"desktop present light") && !NetStrEq(cmd,"desktop present light status")){
+            DebugChannelSend("{\"error\":\"usage: desktop present light [status]|on|off\"}\n");return;}
+        const auto& st=g_desktopLightStats;
+        const uint64_t copies=__atomic_load_n(&st.copies,__ATOMIC_RELAXED);
+        BridgeReply r;r.text("{\"ok\":true,\"light\":");r.text(DesktopPresentLightEnabled()?"true":"false");
+        r.text(",");r.field("copies",copies);
+        r.text(",");r.field("copy_failures",__atomic_load_n(&st.copyFailures,__ATOMIC_RELAXED));
+        r.text(",");r.field("copy_avg_us",copies?__atomic_load_n(&st.copyNs,__ATOMIC_RELAXED)/copies/1000:0);
+        r.text(",");r.field("copy_max_us",__atomic_load_n(&st.copyMaxNs,__ATOMIC_RELAXED)/1000);
+        r.text(",");r.field("sibling_presents",__atomic_load_n(&st.siblingPresents,__ATOMIC_RELAXED));
+        r.text(",");r.field("sibling_failures",__atomic_load_n(&st.siblingFailures,__ATOMIC_RELAXED));
+        r.text(",\"last_copy_error\":");r.number(uint64_t(-__atomic_load_n(&st.lastCopyError,__ATOMIC_RELAXED)));
+        r.text(",\"last_sibling_error\":");r.number(uint64_t(-__atomic_load_n(&st.lastSiblingError,__ATOMIC_RELAXED)));
+        r.text(",\"scope\":\"kernel side since boot: copies = accepted fullscreen CE copies (boot copy flag or light), copy_us = whole synchronous handoff incl. CE wait, errors are negated errno; renderer side (frames taken, fallbacks by reason, copy wait) in /tmp/brook-desktop-stats.json fullscreen_copy\"}\n");
+        r.send();
+    }
     else if(NetStrEq(cmd,"desktop present") || StrStartsWith(cmd,"desktop present ")) {
         // App-driven present cadence and direct scanout (docs/app-driven-present.md).
         // RAM only; the renderer reads the policy with BROOK_DESKTOP_FOCUS_QUERY

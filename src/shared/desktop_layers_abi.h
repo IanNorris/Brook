@@ -95,6 +95,10 @@
 // Scan an eligible fullscreen client buffer out directly (needs a kernel
 // with BROOK_GPU_PRESENT_CAP_CLIENT_SCANOUT; otherwise counted as a fallback).
 #define BROOK_DESKTOP_POLICY_DIRECT_ON 4u
+// Light present (T34): copy an eligible fullscreen game straight to its head
+// with the copy engine and compose only the sibling head's damage. Live:
+// "desktop present light on|off", Settings nv-glass-light-present.
+#define BROOK_DESKTOP_POLICY_FULLSCREEN_LIGHT 8u
 // Shell popups open (BrookDesktopFocus.shell, version 2). Tooltips, the
 // boot summary and anything else the overlay draws show as overlay bands.
 #define BROOK_DESKTOP_SHELL_LAUNCHER 1u

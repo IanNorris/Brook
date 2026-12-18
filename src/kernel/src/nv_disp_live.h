@@ -72,7 +72,11 @@ uint64_t NvDispCpuScanoutRefused();
 bool NvGlassIsSecondary(const OutputBackendOps* backend);
 bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
 bool NvGlassDirectAvailable();
-struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; };
+// fullscreenCopy (T34 light present): a sibling present whose skipped head
+// shows a fullscreen CE copy rather than a client scanout; offer is then 0.
+struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; bool fullscreenCopy = false; };
+// The head can take Glass presents now (ready, not paused for a DP relink).
+bool NvGlassHeadPresentable(uint32_t head);
 bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client);
 int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const OutputRect& rect,
                              const NvGlassClientUpdate& client, uint64_t epoch);

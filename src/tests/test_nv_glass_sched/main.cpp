@@ -1,11 +1,13 @@
-// Glass scheduling (nv_gsp/nv_glass_sched.h): the priority
+// Glass scheduling (nv_gsp/nv_glass_sched.h, nv_glass_light.h): the priority
 // levels for the live switch, the GPU stamp layout and push words, harvest
-// validation, the timeline summary.
+// validation, the timeline summary, and which heads a light sibling present
+// may skip.
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include "nv_gsp/nv_glass_sched.h"
+#include "nv_glass_light.h"
 
 using namespace brook::nvgsp;
 namespace gl = brook::nvgsp::glass;
@@ -106,6 +108,30 @@ static void TestTimeline() {
     assert(t.Total() == 0 && t.Held() == 0 && t.Missing() == 0);
 }
 
+static void TestLightHeads() {
+    brook::NvGlassLightHeads l;
+    constexpr uint64_t owner = 0x41, display = 7, inc = 99;
+    constexpr uint32_t window = 3;
+    assert(!l.Shows(0, owner, display, window, inc));
+    // The fullscreen copy put the game on head 0.
+    l.NotePresented(1u << 0, true, owner, display, window, inc);
+    assert(l.Shows(0, owner, display, window, inc));
+    assert(!l.Shows(1, owner, display, window, inc));
+    assert(!l.Shows(0, owner + 1, display, window, inc) && !l.Shows(0, owner, display + 1, window, inc) &&
+           !l.Shows(0, owner, display, window + 1, inc) && !l.Shows(0, owner, display, window, inc + 1));
+    assert(!l.Shows(0, 0, display, window, inc) && !l.Shows(5, owner, display, window, inc));
+    // A sibling present on head 1 leaves head 0 alone.
+    l.NotePresented(1u << 1, false, owner, display, 0, 0);
+    assert(l.Shows(0, owner, display, window, inc));
+    // An ordinary composed frame on head 0 means it no longer shows the copy.
+    l.NotePresented(1u << 0, false, owner, display, 0, 0);
+    assert(!l.Shows(0, owner, display, window, inc));
+    l.NotePresented(3u, true, owner, display, window, inc);
+    assert(l.Shows(1, owner, display, window, inc));
+    l.ForgetAll();
+    assert(!l.Shows(0, owner, display, window, inc) && !l.Shows(1, owner, display, window, inc));
+}
+
 int main() {
     TestLevels();
     TestLayout();
@@ -114,6 +140,7 @@ int main() {
     TestHarvestFrom();
     TestSummarize();
     TestTimeline();
+    TestLightHeads();
     std::puts("test_nv_glass_sched: ok");
     return 0;
 }
