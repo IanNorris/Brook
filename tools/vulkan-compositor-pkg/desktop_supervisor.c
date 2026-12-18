@@ -96,6 +96,13 @@ int main(int argc,char **argv){
            setenv("BROOK_RENDER_BLUR",nvNoBlur?"0":"1",nvNoBlur) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
            unsetenv("BROOK_RENDER_PARTIAL") || unsetenv("BROOK_RENDER_ASYNC_PARTIAL") ||
            unsetenv("BROOK_DESKTOP_GPU_SOCKET"))return 1;
+        /* Large GPU pages for Glass (18 Dec page audit): with stock NVK every Glass VA is only
+         * 4-8 KiB aligned, so its 66 MB canvas and imported 33 MB outputs land on 4 KiB leaves
+         * although the kernel places them 2 MiB aligned. Brook's prefer-large-va NVK patch aligns
+         * those VAs to 2 MiB / 64 KiB when NVK_BROOK_LARGE_VA=1. The marker, or the shell's own
+         * NVK_BROOK_LARGE_VA, opts in; it does nothing on an ICD without the patch. */
+        if(!getenv("NVK_BROOK_LARGE_VA") && access("/etc/nv-glass-large-va",F_OK)==0 &&
+           setenv("NVK_BROOK_LARGE_VA","1",1))return 1;
         const char *fullscreenCopy=getenv("BROOK_NV_FULLSCREEN_COPY");
         const char *xwaylandDri3=getenv("BROOK_XWAYLAND_DRI3");
         if(access("/etc/waylandd-nv-glass-source",F_OK)==0 ||

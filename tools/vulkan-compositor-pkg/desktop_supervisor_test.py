@@ -231,6 +231,17 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
     subprocess.run(argv, env=dict(env, BROOK_NV_GLASS_BLUR="1"), capture_output=True, timeout=5, check=True)
     assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
     seen.unlink()
+    # Large-VA NVK pages for Glass: only /etc/nv-glass-large-va (absent on the build host) or the
+    # shell's own NVK_BROOK_LARGE_VA turns them on; the supervisor never invents the variable.
+    child.write_text('#!/bin/sh\nprintf "<%s>\\n" "${NVK_BROOK_LARGE_VA-unset}" >> "$BROOK_TEST_SEEN"\nexit 78\n')
+    if not os.path.exists("/etc/nv-glass-large-va"):
+        for request, expected in ((None,"<unset>"), ("0","<0>"), ("1","<1>")):
+            vaEnv = dict(env)
+            vaEnv.pop("NVK_BROOK_LARGE_VA", None)
+            if request is not None: vaEnv["NVK_BROOK_LARGE_VA"] = request
+            subprocess.run(argv, env=vaEnv, capture_output=True, timeout=5, check=True)
+            assert seen.read_text().splitlines() == [expected], (request, seen.read_text())
+            seen.unlink()
     # glass-snow on the NVIDIA Glass compositor: unset/empty is the RTX image default (on, a kill
     # switch); only an explicit "0" (Features off) withholds Snow from the renderer.
     child.write_text('#!/bin/sh\nprintf "%s\\n" "$BROOK_RENDER_SNOW" >> "$BROOK_TEST_SEEN"\nexit 78\n')
