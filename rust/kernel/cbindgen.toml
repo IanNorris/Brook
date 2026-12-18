@@ -21,7 +21,7 @@ prefix = "BrookRust"
 include = [
     "AbiProofRecord", "AbiProofCallback",
     "VirtualAddress", "PhysicalAddress", "VideoMemoryPhysicalAddress", "PageCount", "ByteCount",
-    "LogicalBlockAddress", "SectorCount", "Ext2BlockNumber", "Nanoseconds", "Microseconds",
+    "LogicalBlockAddress", "SectorCount", "Ext2BlockNumber", "Ext2GroupNumber", "Nanoseconds", "Microseconds",
     "Milliseconds", "TscTicks", "SecondsSinceEpoch",
 ]
 # Imports from C++ (runtime/KernelImports.rs, runtime/Allocator.rs) are declared by

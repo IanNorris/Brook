@@ -533,6 +533,8 @@ typedef uint64_t BrookRustPageCount;
 
 typedef uint32_t BrookRustExt2BlockNumber;
 
+typedef uint32_t BrookRustExt2GroupNumber;
+
 typedef uint64_t BrookRustMicroseconds;
 
 typedef uint64_t BrookRustMilliseconds;

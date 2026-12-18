@@ -9,6 +9,8 @@ pub mod ByteCount;
 #[allow(non_snake_case)]
 pub mod Ext2BlockNumber;
 #[allow(non_snake_case)]
+pub mod Ext2GroupNumber;
+#[allow(non_snake_case)]
 pub mod LogicalBlockAddress;
 #[allow(non_snake_case)]
 pub mod Microseconds;

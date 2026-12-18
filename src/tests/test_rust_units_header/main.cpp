@@ -21,12 +21,15 @@ static_assert(std::is_same_v<BrookRustTscTicks, uint64_t>);
 static_assert(std::is_same_v<BrookRustSecondsSinceEpoch, int64_t>);
 // The ext2 on-disk block field is 32 bits, so its unit is too.
 static_assert(std::is_same_v<BrookRustExt2BlockNumber, uint32_t>);
+// Group numbers divide the 32-bit block count, so they are 32 bits as well.
+static_assert(std::is_same_v<BrookRustExt2GroupNumber, uint32_t>);
 
 int main() {
     const BrookRustPageCount pages = 3;
     const BrookRustByteCount bytes = pages * 4096;
     const BrookRustExt2BlockNumber block = 0xffffffffu;
-    if (bytes != 12288 || block != 0xffffffffu) return 1;
+    const BrookRustExt2GroupNumber group = 4095u;
+    if (bytes != 12288 || block != 0xffffffffu || group != 4095u) return 1;
     std::puts("rust unit typedefs ok");
     return 0;
 }
