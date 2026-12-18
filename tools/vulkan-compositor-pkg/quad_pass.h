@@ -37,6 +37,9 @@ struct BrookVkQuadSource { struct BrookVkGraphicsBuffer buffer; int cache; };
 struct BrookVkQuadStats {
     uint64_t imports,cacheHits,evictions,submits,targetEvictions;
     uint64_t sharedImports,sharedHits;
+    /* Optimal-output frames submitted per output mode (copy, direct, blit; quad_pass.c
+     * quad_output_mode), and outputs that could not be rendered in place (those frames copy). */
+    uint64_t outputFrames[3],directRefused;
 };
 /* Retire a cached upload when the renderer closes its source BO. */
 void brook_vk_quad_pass_forget_source(BrookVkQuadPass *,int fd);
@@ -62,6 +65,10 @@ BrookVkQuadPass *brook_vk_quad_pass_create_optimal_output(VkPhysicalDevice,VkDev
 /* The device enabled VK_EXT_image_drm_format_modifier: sources with a
  * nonzero buffer.modifier (Intel X/Y tiled) may be imported. Default off. */
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *,int enabled);
+/* Pins the optimal-output frame's output mode (0 copy, 1 direct, 2 blit; see
+ * BrookVkQuadFrameTiming), or with -1 returns it to the /tmp and /etc markers and
+ * BROOK_RENDER_NV_OUTPUT. A mode the output cannot use still falls back to copy. */
+void brook_vk_quad_pass_force_output_mode(BrookVkQuadPass *,int mode);
 /* A partial optimal-output plan copies only its bounds. The caller must
  * retain valid pixels outside those bounds in the external output. */
 void brook_vk_quad_pass_enable_regional_output(BrookVkQuadPass *);
@@ -134,7 +141,9 @@ struct BrookVkQuadCpuTiming brook_vk_quad_pass_cpu_timing(const BrookVkQuadPass 
  * the raw first/last timestamps (the GPU timestamp clock: PTIMER ns on NVK, the clock of the
  * kernel's Glass timeline) and the pixels the output copy moved, so one frame can be joined
  * to its kernel timeline row. */
-struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; uint64_t startNs,endNs,outputPixels; uint32_t outputRegions; };
+/* outputMode: 0 copy (outputNs is the copy engine's image-to-buffer copy), 1 direct (drawn into
+ * the output; outputNs is only the release), 2 blit (outputNs is the 3D copy of the canvas). */
+struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; uint64_t startNs,endNs,outputPixels; uint32_t outputRegions,outputMode; };
 int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *,struct BrookVkQuadFrameTiming *);
 int brook_vk_quad_pass_gpu_timestamp_ns(const BrookVkQuadPass *,uint64_t *);
 struct BrookVkQuadStats brook_vk_quad_pass_stats(const BrookVkQuadPass *);

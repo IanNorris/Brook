@@ -103,6 +103,17 @@ struct BrookVkQuadPass {
     int optimalOutput, regionalOutput;
     /* Fenced client buffers: copied into Glass's own image instead of sampled in place. */
     int copyFenced;uint64_t copyChecked;
+    /* How an optimal-output frame reaches the output buffer (quad_output_mode): COPY, the copy
+     * engine's image-to-buffer copy from the canvas (default); DIRECT, drawn straight into the
+     * output buffer imported as a pitch-linear colour attachment (directTarget), no canvas;
+     * BLIT, the canvas copied by a 3D draw into directTarget. outputMode is refreshed once per
+     * submission. The modes can switch on any frame: each frame clears every plan region and
+     * redraws every layer over it, blending reads only the pixel being drawn, and only those
+     * regions reach the output, so canvas pixels outside them are never read or presented and
+     * a canvas that missed DIRECT frames needs no refill. */
+    int outputMode;uint64_t outputModeChecked;int outputModeForced; /* 1 + forced mode, 0 = markers and env */
+    struct QuadImage directTarget;
+    VkDescriptorSet canvasSample; /* the canvas as a sampled texture, for BLIT */
     struct QuadImage optimalTarget;
     VkBuffer frameOutput;
     VkDeviceMemory frameOutputMemory;
@@ -138,7 +149,7 @@ struct BrookVkQuadPass {
     int atlasTimed,chromeTimed,timingOverflow;
     struct BrookVkBackdropStats backdropStats;
     struct BrookVkQuadFrameTiming frameTiming;int frameTimingValid;
-    uint64_t frameOutputPixels;uint32_t frameOutputRegions;
+    uint64_t frameOutputPixels;uint32_t frameOutputRegions,frameOutputMode;
     uint64_t clock;int pending,uncertain;VkResult lastResult;
     struct BrookVkQuadStats stats;
 };
@@ -229,6 +240,9 @@ int brook_vk_quad_pass_destroy(BrookVkQuadPass *p){
     frame_cleanup(p);
     output_cleanup(p);
     image_destroy(p,&p->optimalTarget);
+    image_destroy(p,&p->directTarget);
+    if(p->canvasSample)vkFreeDescriptorSets(p->device,p->pool,1,&p->canvasSample);
+    p->canvasSample=VK_NULL_HANDLE;
     atlas_destroy(p);
     snow_gpu_destroy(p);
     rain_nudge_gpu_destroy(p);
@@ -261,7 +275,7 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
         (optimalOutput?VK_FORMAT_FEATURE_TRANSFER_DST_BIT:0);
     if((tiling&sampled)!=sampled || (tiling&needed)!=needed)return NULL;
     BrookVkQuadPass *p=calloc(1,sizeof(*p));if(!p)return NULL;
-    p->atlas.pin=p->optimalTarget.pin=p->outputPin=-1;
+    p->atlas.pin=p->optimalTarget.pin=p->directTarget.pin=p->outputPin=-1;
     p->rainTune[0]=p->rainTune[1]=p->rainTune[2]=0x40404040u;p->rainTune[3]=0x40u;
     p->optimalOutput=optimalOutput;
     p->physical=physical;p->device=device;p->queue=queue;p->family=family;
@@ -298,10 +312,11 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
     binding.descriptorType=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
     OK(vkCreateDescriptorSetLayout(device,&dl,NULL,&p->inputLayout));
     /* Each image: a sampled or input set, and a linear set for the backdrop. */
-    VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+2+QUAD_BACKDROP_MIPS},
-                                   {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS+2}};
+    /* Plus the output modes' two: directTarget's input set and canvasSample. */
+    VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+3+QUAD_BACKDROP_MIPS},
+                                   {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS+3}};
     VkDescriptorPoolCreateInfo dp={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,.flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets=2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+3+QUAD_BACKDROP_MIPS,.poolSizeCount=2,.pPoolSizes=sizes};
+        .maxSets=2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+5+QUAD_BACKDROP_MIPS,.poolSizeCount=2,.pPoolSizes=sizes};
     OK(vkCreateDescriptorPool(device,&dp,NULL,&p->pool));
     p->fixedBlend=getenv("BROOK_RENDER_QUAD_FIXED_BLEND")!=NULL;
     VkPushConstantRange push={.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,.offset=0,.size=sizeof(struct QuadGlassPush)};
@@ -438,8 +453,11 @@ static struct QuadImage *optimal_target(BrookVkQuadPass *p,uint32_t width,uint32
     struct QuadImage *target=&p->optimalTarget;
     if(target->framebuffer && target->width==width && target->height==height)return target;
     image_destroy(p,target);
+    if(p->canvasSample)vkFreeDescriptorSets(p->device,p->pool,1,&p->canvasSample);
+    p->canvasSample=VK_NULL_HANDLE;
+    /* SAMPLED for the BLIT output mode (quad_output_mode). */
     if(!image_allocate_optimal(p,width,height,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|
-                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,target))goto fail;
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,target))goto fail;
     VkDescriptorSetAllocateInfo ds={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=p->pool,
         .descriptorSetCount=1,.pSetLayouts=&p->inputLayout};
     VkDescriptorSet set=VK_NULL_HANDLE;
@@ -459,6 +477,90 @@ static struct QuadImage *optimal_target(BrookVkQuadPass *p,uint32_t width,uint32
     return target;
 fail:
     image_destroy(p,target);return NULL;
+}
+
+/* image_create's modifier for a pitch-linear buffer imported through the explicit
+ * DRM_FORMAT_MOD_LINEAR layout instead of VK_IMAGE_TILING_LINEAR. NVK (26.0.6) offers no
+ * colour attachment for TILING_LINEAR, but does for the LINEAR modifier, and renders to it in
+ * place (LAYOUT_PITCH) when its address and row pitch are multiples of 128 bytes; otherwise it
+ * draws a tiled shadow and copies it back, which is what the output modes avoid. Not a real
+ * modifier value (DRM_FORMAT_MOD_INVALID is 2^56-1). */
+#define QUAD_MODIFIER_EXPLICIT_LINEAR UINT64_MAX
+/* NVK renders a linear image in place only at these alignments (nvk_rendering_linear). */
+#define QUAD_PITCH_RENDER_ALIGN_BYTES 128u
+enum { QUAD_OUTPUT_COPY=0, QUAD_OUTPUT_DIRECT=1, QUAD_OUTPUT_BLIT=2 };
+static int image_create(BrookVkQuadPass *p,int fd,const struct BrookVkGraphicsBuffer *b,uint64_t modifier,uint32_t width,
+                        VkImageUsageFlags usage,struct QuadImage *m);
+static const char *const quad_output_names[3]={"copy","direct","blit"};
+static int quad_output_parse(const char *mode){
+    if(!mode)return -1;
+    for(int i=0;i<3;++i)if(!strcmp(mode,quad_output_names[i]))return i;
+    return -1;
+}
+/* The optimal-output frame's output mode. A /tmp marker wins (switchable while Glass runs, read
+ * once a second, like quad_fenced_copy), then BROOK_RENDER_NV_OUTPUT, then an /etc marker;
+ * COPY when none is set. Called once per submission. */
+static int quad_output_mode(BrookVkQuadPass *p){
+    if(p->outputModeForced)return p->outputMode=p->outputModeForced-1;
+    const uint64_t now=quad_now_ns();
+    if(p->outputModeChecked && now-p->outputModeChecked<UINT64_C(1000000000))return p->outputMode;
+    static const char *const tmp[3]={"/tmp/brook-nv-glass-output-copy","/tmp/brook-nv-glass-output-direct",
+                                     "/tmp/brook-nv-glass-output-blit"};
+    static const char *const etc[3]={"/etc/nv-glass-output-copy","/etc/nv-glass-output-direct","/etc/nv-glass-output-blit"};
+    int mode=-1;
+    for(int i=0;i<3 && mode<0;++i)if(!access(tmp[i],F_OK))mode=i;
+    if(mode<0)mode=quad_output_parse(getenv("BROOK_RENDER_NV_OUTPUT"));
+    for(int i=0;i<3 && mode<0;++i)if(!access(etc[i],F_OK))mode=i;
+    if(mode<0)mode=QUAD_OUTPUT_COPY;
+    if(mode!=p->outputMode || !p->outputModeChecked)fprintf(stderr,"QUAD_OUTPUT_MODE mode=%s\n",quad_output_names[mode]);
+    p->outputMode=mode;p->outputModeChecked=now?now:1;
+    return mode;
+}
+/* The output buffer as a pitch-linear colour attachment (DIRECT draws into it, BLIT copies the
+ * canvas into it), cached while the output's identity holds. NULL when the buffer cannot be
+ * rendered in place: NVK would then draw into a hidden tiled shadow and copy it back, which
+ * costs what COPY does, so the caller falls back to COPY instead. */
+static struct QuadImage *direct_target(BrookVkQuadPass *p,const struct BrookVkQuadSource *output,const struct stat *id){
+    struct QuadImage *m=&p->directTarget;
+    const struct BrookVkGraphicsBuffer *b=&output->buffer;
+    if(m->framebuffer && m->dev==id->st_dev && m->ino==id->st_ino && m->bytes==b->allocationBytes &&
+       m->width==b->width && m->height==b->height && m->strideWords==b->strideWords)return m;
+    image_destroy(p,m);
+    if(((uint64_t)b->strideWords*4u)%QUAD_PITCH_RENDER_ALIGN_BYTES || ((uint64_t)b->offsetWords*4u)%QUAD_PITCH_RENDER_ALIGN_BYTES){
+        ++p->stats.directRefused;return NULL;}
+    const off_t size=lseek(b->fd,0,SEEK_END);
+    if(lseek(b->fd,0,SEEK_SET)!=0 || size<0 || (uint64_t)size!=b->allocationBytes)goto fail;
+    const VkImageUsageFlags usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    if(!image_create(p,b->fd,b,QUAD_MODIFIER_EXPLICIT_LINEAR,b->width,usage,m))goto fail;
+    VkDescriptorSetAllocateInfo ds={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=p->pool,
+        .descriptorSetCount=1,.pSetLayouts=&p->inputLayout};
+    if(vkAllocateDescriptorSets(p->device,&ds,&m->set)!=VK_SUCCESS){m->set=VK_NULL_HANDLE;goto fail;}
+    const VkDescriptorImageInfo input={.imageView=m->view,.imageLayout=VK_IMAGE_LAYOUT_GENERAL};
+    const VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=m->set,.dstBinding=0,
+        .descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,.pImageInfo=&input};
+    vkUpdateDescriptorSets(p->device,1,&write,0,NULL);
+    const VkFramebufferCreateInfo fb={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=p->renderPass,.attachmentCount=1,
+        .pAttachments=&m->view,.width=b->width,.height=b->height,.layers=1};
+    if(vkCreateFramebuffer(p->device,&fb,NULL,&m->framebuffer)!=VK_SUCCESS){m->framebuffer=VK_NULL_HANDLE;goto fail;}
+    m->pin=fcntl(b->fd,F_DUPFD_CLOEXEC,0);
+    m->dev=id->st_dev;m->ino=id->st_ino;m->bytes=b->allocationBytes;
+    m->width=b->width;m->height=b->height;m->strideWords=b->strideWords;m->usage=usage;m->live=1;
+    return m;
+fail:
+    ++p->stats.directRefused;image_destroy(p,m);return NULL;
+}
+/* The canvas as a texture sampled with the nearest sampler, for the BLIT draw. */
+static VkDescriptorSet canvas_sample(BrookVkQuadPass *p,const struct QuadImage *canvas){
+    if(p->canvasSample)return p->canvasSample;
+    VkDescriptorSetAllocateInfo ds={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=p->pool,
+        .descriptorSetCount=1,.pSetLayouts=&p->setLayout};
+    VkDescriptorSet set=VK_NULL_HANDLE;
+    if(vkAllocateDescriptorSets(p->device,&ds,&set)!=VK_SUCCESS)return VK_NULL_HANDLE;
+    const VkDescriptorImageInfo image={.sampler=p->sampler,.imageView=canvas->view,.imageLayout=VK_IMAGE_LAYOUT_GENERAL};
+    const VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=set,.dstBinding=0,.descriptorCount=1,
+        .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&image};
+    vkUpdateDescriptorSets(p->device,1,&write,0,NULL);
+    return p->canvasSample=set;
 }
 
 /* On failure the caller destroys any handles published here. */
@@ -543,6 +645,11 @@ void brook_vk_quad_pass_set_rain_tune(BrookVkQuadPass *p,const uint32_t words[4]
 }
 
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *p,int enabled){if(p)p->modifiers=enabled!=0;}
+void brook_vk_quad_pass_force_output_mode(BrookVkQuadPass *p,int mode){
+    if(!p)return;
+    p->outputModeForced=mode>=QUAD_OUTPUT_COPY && mode<=QUAD_OUTPUT_BLIT?mode+1:0;
+    p->outputModeChecked=0;
+}
 int brook_vk_quad_pass_set_source_modifiers(BrookVkQuadPass *p,const uint64_t *modifiers,size_t count){
     if(!p || count>BROOK_VK_MAX_LAYERS)return 0;
     memset(p->sourceModifiers,0,sizeof(p->sourceModifiers));
@@ -553,16 +660,19 @@ static int image_create(BrookVkQuadPass *p,int fd,const struct BrookVkGraphicsBu
                         VkImageUsageFlags usage,struct QuadImage *m){
     /* Intel X/Y-tiled sources use an explicit DRM format modifier layout
      * (one plane, pitch = stride, data offset = memory binding offset). */
-    const int tiled=modifier!=0;
+    const int explicitLinear=modifier==QUAD_MODIFIER_EXPLICIT_LINEAR;
+    if(explicitLinear)modifier=0;
+    const int tiled=modifier!=0,useModifier=tiled || explicitLinear;
     if(tiled && (!p->modifiers || (usage&~VK_IMAGE_USAGE_SAMPLED_BIT) || width!=b->width))return 0;
+    if(explicitLinear && (!p->modifiers || width!=b->width))return 0;
     const VkSubresourceLayout plane={.offset=0,.rowPitch=(VkDeviceSize)b->strideWords*4u};
     VkImageDrmFormatModifierExplicitCreateInfoEXT explicitModifier={.sType=VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifier=modifier,.drmFormatModifierPlaneCount=1,.pPlaneLayouts=&plane};
     VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifierInfo={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
         .drmFormatModifier=modifier,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
-    const VkImageTiling vkTiling=tiled?VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:VK_IMAGE_TILING_LINEAR;
+    const VkImageTiling vkTiling=useModifier?VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:VK_IMAGE_TILING_LINEAR;
     VkPhysicalDeviceExternalImageFormatInfo externalFormat={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-        .pNext=tiled?&modifierInfo:NULL,.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        .pNext=useModifier?&modifierInfo:NULL,.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     VkPhysicalDeviceImageFormatInfo2 format={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,.pNext=&externalFormat,
         .format=VK_FORMAT_B8G8R8A8_UNORM,.type=VK_IMAGE_TYPE_2D,.tiling=vkTiling,.usage=usage};
     VkExternalImageFormatProperties externalProperties={.sType=VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
@@ -571,12 +681,12 @@ static int image_create(BrookVkQuadPass *p,int fd,const struct BrookVkGraphicsBu
        !(externalProperties.externalMemoryProperties.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
        width>properties.imageFormatProperties.maxExtent.width || b->height>properties.imageFormatProperties.maxExtent.height)return 0;
     VkExternalMemoryImageCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-        .pNext=tiled?&explicitModifier:NULL,.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        .pNext=useModifier?&explicitModifier:NULL,.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     VkImageCreateInfo create={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.pNext=&external,.imageType=VK_IMAGE_TYPE_2D,
         .format=VK_FORMAT_B8G8R8A8_UNORM,.extent={width,b->height,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
         .tiling=vkTiling,.usage=usage,.sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
     if(vkCreateImage(p->device,&create,NULL,&m->image)!=VK_SUCCESS){m->image=VK_NULL_HANDLE;return 0;}
-    VkImageSubresource subresource={.aspectMask=tiled?VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT:VK_IMAGE_ASPECT_COLOR_BIT};VkSubresourceLayout layout;
+    VkImageSubresource subresource={.aspectMask=useModifier?VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT:VK_IMAGE_ASPECT_COLOR_BIT};VkSubresourceLayout layout;
     vkGetImageSubresourceLayout(p->device,m->image,&subresource,&layout);
     VkMemoryDedicatedRequirements dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
     VkMemoryRequirements2 requirements={.sType=VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,.pNext=&dedicated};
@@ -1054,7 +1164,7 @@ BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *p,const uint3
         const struct QuadPlan *plan,const struct QuadBackdrop *backdrop,const struct QuadRect *holes,
         const struct BrookVkQuadSnapshot *sourceSnapshots)
 {
-    if(p && p->optimalOutput)(void)quad_fenced_copy(p); /* one mode for the whole submission */
+    if(p && p->optimalOutput){(void)quad_fenced_copy(p);(void)quad_output_mode(p);} /* one mode for the whole submission */
     const BrookVkResult result=quad_pass_submit(p,scene,words,sources,count,output,plan,backdrop,holes,sourceSnapshots);
     if(p)p->snow.next=NULL;
     if(p)memset(p->sourceModifiers,0,sizeof(p->sourceModifiers));
@@ -1130,10 +1240,20 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         if(p->cache[i].live && (p->cache[i].usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)){
             image_destroy(p,&p->cache[i]);++p->stats.targetEvictions;}
     p->cpuTiming=(struct BrookVkQuadCpuTiming){0};
-    struct QuadImage *target=p->optimalOutput?optimal_target(p,scene[0],scene[1]):
-        image_get(p,output,0,&outputId,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    /* The frame's output mode (quad_output_mode). DIRECT and BLIT need the output imported as a
+     * render target that stays alive, so an uncached output keeps COPY; a buffer NVK cannot
+     * render in place falls back to COPY too (direct_target). */
+    int outputMode=p->optimalOutput && output->cache?p->outputMode:QUAD_OUTPUT_COPY;
+    struct QuadImage *direct=NULL;
+    if(outputMode!=QUAD_OUTPUT_COPY && !(direct=direct_target(p,output,&outputId)))outputMode=QUAD_OUTPUT_COPY;
+    struct QuadImage *canvas=p->optimalOutput && outputMode!=QUAD_OUTPUT_DIRECT?optimal_target(p,scene[0],scene[1]):NULL;
+    VkDescriptorSet canvasSet=VK_NULL_HANDLE;
+    if(canvas && outputMode==QUAD_OUTPUT_BLIT && !(canvasSet=canvas_sample(p,canvas))){outputMode=QUAD_OUTPUT_COPY;direct=NULL;}
+    struct QuadImage *target=!p->optimalOutput?
+        image_get(p,output,0,&outputId,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT):
+        outputMode==QUAD_OUTPUT_DIRECT?direct:canvas;
     struct QuadImage *images[BROOK_VK_MAX_LAYERS]={0};
-    if(!target || (p->optimalOutput && !output_buffer(p,output,&outputId)))goto reject;
+    if(!target || (p->optimalOutput && outputMode==QUAD_OUTPUT_COPY && !output_buffer(p,output,&outputId)))goto reject;
     for(size_t i=0;i<count;++i)if(used[i] && !(images[i]=image_get(p,&sources[i],p->sourceModifiers[i],&ids[i],VK_IMAGE_USAGE_SAMPLED_BIT)))goto reject;
     VkSemaphore waits[BROOK_VK_MAX_LAYERS];VkPipelineStageFlags stages[BROOK_VK_MAX_LAYERS];
     for(size_t i=0;i<count;++i)if(used[i] && sources[i].buffer.syncFd>=0){
@@ -1220,7 +1340,9 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     unsigned uploadCount=0;
     for(uint32_t i=0;i<distinctCount;++i){struct QuadImage *m=distinct[i];const int out=m==target;
         const int upload=p->optimalOutput && m->upload;
-        const int external=!p->optimalOutput || i>=externalFirst;
+        /* A DIRECT target is the output buffer: acquired from the presenter with its contents
+         * (GENERAL), like any external image, since pixels outside the plan's regions stay. */
+        const int external=!p->optimalOutput || i>=externalFirst || (out && outputMode==QUAD_OUTPUT_DIRECT);
         barriers[barrierCount++]=(VkImageMemoryBarrier){.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask=0,.dstAccessMask=out?VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
                 VK_ACCESS_INPUT_ATTACHMENT_READ_BIT:upload?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT,
@@ -1356,7 +1478,54 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     }
     (void)snow_gpu_record(p,plan,snow,&snowNext,BROOK_VK_MAX_LAYERS);
     vkCmdEndRenderPass(p->command);
-    if(p->optimalOutput){
+    if(p->optimalOutput && outputMode!=QUAD_OUTPUT_COPY){
+        /* DIRECT drew into the output; BLIT copies the canvas's regions into it with an opaque
+         * draw (exact texels: nearest unnormalized sampling, opacity 255, no blending). Either way
+         * the output then goes back to the presenter, and the output phase is the blit alone. */
+        if(p->timestamps)vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,5);
+        p->frameOutputPixels=0;p->frameOutputRegions=plan->regionCount;
+        const VkImageSubresourceRange whole={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.levelCount=1,.layerCount=1};
+        if(outputMode==QUAD_OUTPUT_BLIT){
+            const VkImageMemoryBarrier blit[2]={
+                {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 .dstAccessMask=VK_ACCESS_SHADER_READ_BIT,.oldLayout=VK_IMAGE_LAYOUT_GENERAL,.newLayout=VK_IMAGE_LAYOUT_GENERAL,
+                 .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+                 .image=canvas->image,.subresourceRange=whole},
+                {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=0,
+                 .dstAccessMask=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                 .oldLayout=VK_IMAGE_LAYOUT_GENERAL,.newLayout=VK_IMAGE_LAYOUT_GENERAL,
+                 .srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL,.dstQueueFamilyIndex=p->family,
+                 .image=direct->image,.subresourceRange=whole}};
+            vkCmdPipelineBarrier(p->command,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,0,NULL,0,NULL,2,blit);
+            VkRenderPassBeginInfo pass={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=p->renderPass,
+                .framebuffer=direct->framebuffer,.renderArea=render.renderArea};
+            vkCmdBeginRenderPass(p->command,&pass,VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdSetViewport(p->command,0,1,&viewport);vkCmdSetScissor(p->command,0,1,&pass.renderArea);
+            vkCmdBindPipeline(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->pipeline[QUAD_PIPELINE_NONE]);
+            const VkDescriptorSet sets[2]={canvasSet,direct->set};
+            vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,0,2,sets,0,NULL);
+            /* The canvas as one layer covering the scene 1:1 (source = destination = scene). */
+            uint32_t layer[BROOK_VK_LAYER_WORDS]={0};
+            layer[6]=layer[10]=scene[0];layer[7]=layer[11]=scene[1];layer[16]=255u;
+            for(uint32_t i=0;i<plan->regionCount;++i){
+                const struct QuadRect r=plan->regions[i];
+                struct QuadGlassPush push={.quad=quad_layer_push(scene,layer,r,0u)};
+                vkCmdPushConstants(p->command,p->layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+                vkCmdDraw(p->command,4,1,0,0);
+                p->frameOutputPixels+=(uint64_t)(r.x1-r.x0)*(uint64_t)(r.y1-r.y0);
+            }
+            vkCmdEndRenderPass(p->command);
+        }
+        const VkImageMemoryBarrier release={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,.dstAccessMask=0,
+            .oldLayout=VK_IMAGE_LAYOUT_GENERAL,.newLayout=VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex=p->family,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL,
+            .image=direct->image,.subresourceRange=whole};
+        vkCmdPipelineBarrier(p->command,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0,0,NULL,0,NULL,1,&release);
+    }
+    if(p->optimalOutput && outputMode==QUAD_OUTPUT_COPY){
         if(p->timestamps)vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,5);
         VkImageMemoryBarrier color=barriers[0];
         color.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -1419,6 +1588,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         p->atlasBuiltCount=backdrop->count;
         for(unsigned t=0;t<backdrop->count;++t)p->atlasBuilt[t]=backdrop->tiles[t].key;
     }
+    if(p->optimalOutput){p->frameOutputMode=(uint32_t)outputMode;++p->stats.outputFrames[outputMode];}
     ++p->stats.submits;p->pending=1;return BROOK_VK_PENDING;
 reject:
     /* Cached imports stay valid for the next submission. */
@@ -1483,7 +1653,7 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
                 (uint64_t)((double)((ticks[1]-ticks[5])&mask)*p->timestampPeriod),
                 (uint64_t)((double)(ticks[0]&mask)*p->timestampPeriod),
                 (uint64_t)((double)(ticks[1]&mask)*p->timestampPeriod),
-                p->frameOutputPixels,p->frameOutputRegions};
+                p->frameOutputPixels,p->frameOutputRegions,p->frameOutputMode};
             p->frameTimingValid=1;
         }
     }
