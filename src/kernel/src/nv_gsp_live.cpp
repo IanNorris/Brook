@@ -742,8 +742,20 @@ bool NvdMemoryStats(void*, nvdrm::MemoryStats* out);
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
 bool g_nvdGartL2Cache = false;
-bool g_nvGlassPriority = false;
+bool g_nvGlassPriority = false;        // the live policy; nv-gsp glass priority / Settings
 bool g_nvGlassImagePriority = false;
+// The last live priority change and RM's readback of the Glass group
+// (`nv-gsp glass priority status`). Written only under g_busy.
+struct GlassPriorityLive {
+    glass::LiveResult result = glass::LiveResult::NoChannel;
+    const char* stage = nullptr;
+    uint32_t chid = 0, group = 0, rm_status = 0, changes = 0, refusals = 0, groups = 0;
+    bool readback = false;
+    glass::PriorityLevels rm{};
+};
+GlassPriorityLive g_glassPriorityLive;
+// Always-on Glass GPU timeline, guarded by g_gpuStatsLock (a leaf).
+glass::Timeline g_glassTimeline;
 // `nv-drm-compression` (nv_gsp/nv_compression.h): admitted at publish; the RM probe result and
 // the reason are kept for `nv-gsp vm pages`.
 bool g_nvdCompression = false;
@@ -2232,7 +2244,8 @@ void AutostartRun(bool display, bool dispRm) {
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         else if (d.tiled_bos_admitted) KPrintf("nv-drm: tiled BOs follow Xwayland DRI3 admission\n");
         constexpr char priority[] = "nv-glass-priority";
-        const auto requestedPriority = NvidiaFlag(priority);
+        // Live since T34: the saved value (or the marker) is only the initial policy.
+        const auto requestedPriority = BootFeatureRuntimeInitial(priority, features::Platform::Nvidia);
         g_nvGlassImagePriority = MarkerSet("/etc/nv-glass-priority");
         g_nvGlassPriority = features::ResolveBootSwitch(requestedPriority, g_nvGlassImagePriority);
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
@@ -3173,6 +3186,12 @@ struct Chan {
     bool used = false, scheduled = false; uint32_t vas = 0, chid = 0, gp = 0, token = 0;
     GrScope s; M2Sys gpfifo, kpush, sem, mthdbuf; uint64_t va = 0;
     CachedSubmitFence cached_fence;
+    // Glass (the desktop renderer's channel): GPU begin/end stamps per job
+    // (nv_glass_sched.h). stamp_done is the last seqno harvested; both it and
+    // stamp_primed are guarded by g_gpuStatsLock.
+    bool glass = false, stamp_primed = false;
+    M2Sys stamp;
+    uint32_t stamp_done = 0;
 };
 Vas g_vas[kMaxVas];
 Chan g_chan[kMaxChans];
@@ -4181,15 +4200,19 @@ bool NvdVasFlush(void*, uint32_t vas) {
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     namespace rm = rm570;
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || engine != 0x01) return false;   // GR only for now
-    bool glass_priority = false, glass = false;   // glass: the desktop's NV renderer (perf hold's Glass counters)
+    // glass: the desktop's NV renderer (perf hold's Glass counters, GPU timeline).
+    // glass_group: its own channel group, always, so the priority switch can be
+    // applied live in both directions; the policy only picks the levels.
+    bool glass_group = false, glass = false;
 #if defined(BROOK_NV_DISPLAY)
     {
         auto* process = ProcessCurrent();
         const uint64_t owner = process ? (process->leaderIncarnation ? process->leaderIncarnation : process->incarnation) : 0;
         glass = DesktopNvRendererOwnedBy(owner);
-        if (g_nvGlassPriority) glass_priority = glass && DesktopBootRendererAuthorized(process);
+        glass_group = glass && DesktopBootRendererAuthorized(process);
     }
 #endif
+    const glass::PriorityLevels levels = glass::LevelsFor(__atomic_load_n(&g_nvGlassPriority, __ATOMIC_ACQUIRE));
     // One chid per channel slot (kMaxChans <= kChidCount): reserving the slot reserves the chid,
     // so concurrent creates in different files can't pick the same slot or chid.
     static_assert(nvd::kMaxChans <= nvd::kChidCount, "a chid per channel slot");
@@ -4198,13 +4221,15 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     if (!g_renderRc.Begin(i)) { nvd::g_chanSlots.Release(i); return false; }
     const uint32_t chid = nvd::kChidFirst + i;
     nvd::Chan& ch = nvd::g_chan[i];
-    ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid;
+    ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid; ch.glass = glass;
     auto sys = [](M2Sys* m, uint32_t bytes) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
         m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
     const uint32_t push_bytes = g_nvdGartL2Cache ? kCachedPushBytes : kGpuPushSlots * kUncachedPushSlotBytes;
     if (!sys(&ch.gpfifo, 0x1000) || !sys(&ch.kpush, push_bytes) || !sys(&ch.sem, 0x1000) ||
-        !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf))
+        !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf) ||
+        (glass && !sys(&ch.stamp, glass::kRegionBytes)))
         { nvd::g_chanSlots.Release(i); return false; }   // already-made RM-lifetime regions stay until RM unload
+    if (glass) memset(ch.stamp.cpu, 0, glass::kRegionBytes);   // no stale payload may match a new seqno
     nvd::Vas& v = nvd::g_vas[vas];
     ch.va = nvd::kRingVa + uint64_t(i) * 0x10000;
     GrScope& s = ch.s;
@@ -4218,17 +4243,20 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                 return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
                        b.Map(ch.va + 0x3000, ch.kpush.bus, push_bytes,
                              12, Aperture::SysCoh, 0, true) &&
-                       b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true); })) return false;
+                       b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
+                       (!glass || b.Map(ch.va + glass::kRegionVaOffset, ch.stamp.bus, glass::kGpuVisibleBytes,
+                                        12, Aperture::SysCoh, 0, true)); })) return false;
         if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
         // the channel scope shares the VAS page tables (context buffers map into the same root)
         s.root = v.s.root; s.lpt_page = v.s.lpt_page; s.lpt_off = v.s.lpt_off; s.lpt_aper = v.s.lpt_aper;
         uint32_t entries = 0;
         GrPriorityReply priority;
-        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size, glass_priority ? &priority : nullptr);
+        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size, glass_group ? &priority : nullptr, levels);
         if (s.h_priority_group)
-            KPrintf("nv-drm: Glass priority chid=%u group=%x interleave=high timeslice_us=%lu\n",
-                    chid, s.h_priority_group, (unsigned long)kGlassTimesliceUs);
-        else if (glass_priority && priority.stage)
+            KPrintf("nv-drm: Glass priority chid=%u group=%x interleave=%s timeslice_us=%lu (%s)\n",
+                    chid, s.h_priority_group, glass::InterleaveName(levels.interleave),
+                    (unsigned long)levels.timesliceUs, levels.interleave == glass::kInterleaveHigh ? "on" : "off, live-switchable");
+        else if (glass_group && priority.stage)
             KPrintf("nv-drm: Glass priority chid=%u %s rm=%x rpc=%x q=%u %s\n",
                     chid, priority.stage, priority.status, priority.rpc, uint32_t(priority.q),
                     good ? "stock channel" : "channel setup failed");
@@ -4356,6 +4384,48 @@ bool NvdSchedule(uint32_t slot, nvd::Chan& ch) {
     if (ok) { ch.scheduled = true; KPrintf("nv-drm: channel chid %u scheduled (token %x)\n", ch.chid, ch.token); }
     return ok;
 }
+// One Glass stamp as its own GPFIFO entry (nv_glass_sched.h): the begin
+// stamp ahead of the job's pushes, the end stamp (with WFI) after them. The
+// CPU submit time goes in the same slot so the queue wait can be derived.
+template <class PushEntry>
+void GlassStampEntry(nvd::Chan& ch, uint32_t seq, bool end, PushEntry& push_entry) {
+    auto* words = reinterpret_cast<uint32_t*>(ch.stamp.cpu + glass::PushOffset(seq, end));
+    const uint64_t target = ch.va + glass::kRegionVaOffset + (end ? glass::EndOffset(seq) : glass::BeginOffset(seq));
+    const uint32_t count = uint32_t(glass::EmitStamp(words, target, seq, end) - words);
+    if (!end) {
+        __atomic_store_n(reinterpret_cast<uint64_t*>(ch.stamp.cpu + glass::SubmitOffset(seq)), NvdPtimerNs(), __ATOMIC_RELAXED);
+        const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+        if (!ch.stamp_primed) { ch.stamp_done = seq - 1; ch.stamp_primed = true; }
+        IrqSpinLockRelease(&g_gpuStatsLock, irq);
+    }
+    FlushRange(reinterpret_cast<const uint8_t*>(words), count * 4);
+    push_entry(ch.va + glass::kRegionVaOffset + glass::PushOffset(seq, end), count, false);
+}
+// Called with each newly observed completion seqno: copy every finished
+// Glass job's stamps into the boot timeline. No waiting, a few loads per job.
+void GlassHarvest(nvd::Chan& ch, uint32_t done) {
+    const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+    if (ch.stamp_primed && int32_t(done - ch.stamp_done) > 0) {
+        uint32_t seq = glass::HarvestFrom(ch.stamp_done, done);
+        g_glassTimeline.NoteMissing(seq - ch.stamp_done);
+        while (seq != done) {
+            ++seq;
+            const auto* raw = reinterpret_cast<const uint64_t*>(ch.stamp.cpu + glass::BeginOffset(seq));
+            glass::Entry e{};
+            const uint64_t w[4] = {__atomic_load_n(raw, __ATOMIC_ACQUIRE), __atomic_load_n(raw + 1, __ATOMIC_ACQUIRE),
+                                   __atomic_load_n(raw + 2, __ATOMIC_ACQUIRE), __atomic_load_n(raw + 3, __ATOMIC_ACQUIRE)};
+            memcpy(&e, w, sizeof(e));
+            const auto check = glass::Validate(e, seq);
+            if (check == glass::StampCheck::Missing) { g_glassTimeline.NoteMissing(); continue; }
+            if (check == glass::StampCheck::Implausible) { g_glassTimeline.NoteImplausible(); continue; }
+            const uint64_t submit = __atomic_load_n(reinterpret_cast<const uint64_t*>(ch.stamp.cpu + glass::SubmitOffset(seq)),
+                                                    __ATOMIC_RELAXED);
+            g_glassTimeline.Add({ch.chid, seq, submit, e.begin.ns, e.end.ns});
+        }
+        ch.stamp_done = done;
+    }
+    IrqSpinLockRelease(&g_gpuStatsLock, irq);
+}
 bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
                       const uint8_t* np, uint32_t n, uint32_t seq, bool requestNonstall) {
     namespace h = rm570::host;
@@ -4374,7 +4444,8 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % entries;
     const uint32_t used = (ch.gp + entries - get) % entries;
     const bool cached = g_nvdGartL2Cache;
-    const bool ok = used + n + (cached ? 2 : 1) < entries;
+    const bool stamped = ch.glass && ch.stamp.cpu;
+    const bool ok = used + n + (cached ? 2 : 1) + (stamped ? glass::kExtraGpEntries : 0) < entries;
     if (ok) {
         auto* g = reinterpret_cast<uint32_t*>(ch.gpfifo.cpu);
         auto push_entry = [&](uint64_t address, uint32_t count, bool no_prefetch) {
@@ -4392,8 +4463,10 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
             p = EmitHostMemOp(p, kSysmemL2Invalidate);
             push_entry(kva, uint32_t(p - push), false);
         }
+        if (stamped) GlassStampEntry(ch, seq, false, push_entry);
         for (uint32_t i = 0; i < n; ++i)
             push_entry(va[i], dw[i], cached || np[i]);
+        if (stamped) GlassStampEntry(ch, seq, true, push_entry);
         auto* retire = p;
         if (cached) p = EmitCachedRetire(p);
         const bool timestamp = __atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED);
@@ -4432,6 +4505,7 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
     const uint32_t* sem = reinterpret_cast<const uint32_t*>(nvd::g_chan[chan].sem.cpu);
     const uint32_t done = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+    if (nvd::g_chan[chan].glass && nvd::g_chan[chan].stamp.cpu) GlassHarvest(nvd::g_chan[chan], done);
     if (__atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED) && g_rmRunning) {
         // The release writes the payload and its timestamp together; a second release
         // between the two reads would pair them wrongly, so read the payload again.
@@ -4481,6 +4555,141 @@ void NvdL2Flush(void*) {
     }
 }
 uint64_t NvdGpuTimeNs(void*) { return g_rmRunning ? NvdPtimerNs() : 0; }
+
+// ---- Glass scheduling (nv_glass_sched.h) ----------------------------------
+// Callers hold g_busy (a verb or the runtime policy lock). The channel table is
+// re-checked inside NvdWithRm, which serializes with channel destroy.
+bool GlassAnyChannel() {
+    for (const auto& ch : nvd::g_chan) if (ch.used && ch.glass) return true;
+    return false;
+}
+// Apply (set) or only read back (set == nullptr) the levels of every live
+// Glass group (the renderer normally has one). The policy itself is stored by
+// the caller first, so a refused live change still governs the next Glass
+// channel. The status keeps the first group's RM readback.
+glass::LiveResult GlassPriorityLiveApply(const bool* set) {
+    auto& live = g_glassPriorityLive;
+    if (!g_rmRunning || g_finiDone) return live.result = glass::LiveResult::Unavailable;
+    const glass::PriorityLevels want = glass::LevelsFor(set ? *set : g_nvGlassPriority);
+    uint32_t groups = 0, failed = 0, mismatched = 0;
+    live.readback = false; live.stage = nullptr;
+    for (uint32_t i = 0; i < nvd::kMaxChans; ++i) {
+        auto& ch = nvd::g_chan[i];
+        if (!ch.used || !ch.glass || !ch.s.h_priority_group) continue;
+        const uint32_t group = ch.s.h_priority_group, client = ch.s.base;
+        const char* stage = nullptr;
+        glass::PriorityLevels rm{};
+        uint32_t status = 0;
+        const bool ok = NvdWithRm("glass priority", [&](auto& x, auto&, const ChipOps&) {
+            if (!ch.used || ch.s.h_priority_group != group) { stage = "channel closed"; return false; }
+            if (set) stage = x.SetPriorityLevels(client, group, want);
+            if (!stage) stage = x.ReadPriorityLevels(client, group, rm);
+            status = x.api.status;
+            return !stage;
+        });
+        if (!groups || !ok) { live.chid = ch.chid; live.group = group; live.stage = stage; live.rm_status = status; }
+        if (!groups && ok) { live.readback = true; live.rm = rm; }
+        ++groups;
+        if (!ok) ++failed;
+        else if (rm.interleave != want.interleave || rm.timesliceUs != want.timesliceUs) ++mismatched;
+    }
+    live.groups = groups;
+    glass::LiveResult result = !groups ? (GlassAnyChannel() ? glass::LiveResult::NoGroup : glass::LiveResult::NoChannel)
+                             : failed ? glass::LiveResult::Refused
+                             : mismatched ? glass::LiveResult::Mismatch : glass::LiveResult::Applied;
+    if (set) {
+        ++live.changes;
+        if (failed) ++live.refusals;
+        live.result = result;
+    }
+    return result;
+}
+void GlassPrioritySet(bool on) {
+    __atomic_store_n(&g_nvGlassPriority, on, __ATOMIC_RELEASE);
+    const auto result = GlassPriorityLiveApply(&on);
+    KPrintf("nv-drm: Glass priority %s: %s\n", on ? "on" : "off", glass::LiveResultName(result));
+}
+void GlassPriorityVerb(const char* arg) {
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) GlassPrioritySet(!strcmp(arg, "on"));
+    else if (*arg && strcmp(arg, "status")) {
+        DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"glass priority expects on, off or status\"}\n");
+        return;
+    }
+    const auto last = g_glassPriorityLive.result;
+    const auto now = GlassPriorityLiveApply(nullptr);   // fresh RM readback
+    const auto& live = g_glassPriorityLive;
+    const glass::PriorityLevels want = glass::LevelsFor(g_nvGlassPriority);
+    Out o;
+    o.raw("{\"nv_gsp\":\"glass_priority\"");
+    o.ks("policy", g_nvGlassPriority ? "on" : "off");
+    o.ks("image_default", g_nvGlassImagePriority ? "on" : "off");
+    o.ks("want_interleave", glass::InterleaveName(want.interleave)); o.kd("want_timeslice_us", want.timesliceUs);
+    o.ks("state", glass::LiveResultName(now));
+    o.ks("last_change", glass::LiveResultName(last));
+    o.kd("groups", live.groups); o.kd("chid", live.chid); o.kh("group", live.group);
+    o.kb("rm_readback", live.readback);
+    if (live.readback) {
+        o.ks("rm_interleave", glass::InterleaveName(live.rm.interleave)); o.kd("rm_interleave_level", live.rm.interleave);
+        o.kd("rm_timeslice_us", live.rm.timesliceUs);
+    }
+    if (live.stage) { o.ks("rm_stage", live.stage); o.kh("rm_status", live.rm_status); }
+    o.kd("changes", live.changes); o.kd("refusals", live.refusals);
+    o.ks("scope", "rm_* is GSP-RM's own record of the Glass channel group (NVA06C GET_INTERLEAVE_LEVEL, GET_TIMESLICE); "
+                  "off = RM defaults (medium, 1024 us), on = high, 2000 us; a refused live change applies at the next Glass start");
+    o.send();
+}
+// `nv-gsp glass timeline [N|reset]`: the newest N Glass GPU jobs as
+// [chid, seq, submit_ns, begin_ns, end_ns] on PTIMER, plus a summary of the
+// retained ring.
+constexpr uint32_t kGlassTimelineDefaultRows = 16, kGlassTimelineMaxRows = 48;   // ~80 bytes a row; Out holds 6000
+void GlassTimelineVerb(const char* arg) {
+    if (!strcmp(arg, "reset")) {
+        const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+        g_glassTimeline.Reset();
+        IrqSpinLockRelease(&g_gpuStatsLock, irq);
+    }
+    uint32_t rows = kGlassTimelineDefaultRows;
+    if (*arg >= '0' && *arg <= '9') {
+        rows = 0;
+        for (const char* p = arg; *p >= '0' && *p <= '9' && rows <= kGlassTimelineMaxRows; ++p) rows = rows * 10 + uint32_t(*p - '0');
+        if (rows > kGlassTimelineMaxRows) rows = kGlassTimelineMaxRows;
+    } else if (*arg && strcmp(arg, "reset")) {
+        DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"glass timeline expects a row count or reset\"}\n");
+        return;
+    }
+    static glass::Timeline copy;   // verbs are serialized (g_busy); too large for the stack
+    static uint64_t scratch[glass::kRecords];
+    {
+        const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+        copy = g_glassTimeline;
+        IrqSpinLockRelease(&g_gpuStatsLock, irq);
+    }
+    const auto sum = copy.Summarize(scratch);
+    Out o;
+    o.raw("{\"nv_gsp\":\"glass_timeline\"");
+    o.ks("clock", "PTIMER ns (host semaphore RELEASE_TIMESTAMP), the clock of NVK breadcrumbs and NVK_BROOK_GETPARAM_GPU_TIME");
+    o.kd("now_ns", g_rmRunning ? NvdPtimerNs() : 0);
+    o.kd("total", copy.Total()); o.kd("held", copy.Held());
+    o.kd("missing", copy.Missing()); o.kd("implausible", copy.Implausible());
+    auto pct = [&](const char* key, const glass::Percentiles& p) {
+        o.k(key); o.raw("{"); o.kd("n", p.n); o.kd("p50", p.p50 / 1000); o.kd("p95", p.p95 / 1000); o.kd("max", p.max / 1000); o.raw("}");
+    };
+    pct("duration_us", sum.duration); pct("queue_us", sum.queue); pct("gap_us", sum.gap);
+    o.k("rows"); o.raw("[");
+    const uint32_t held = copy.Held(), shown = rows < held ? rows : held;
+    for (uint32_t i = held - shown; i < held; ++i) {
+        const auto& r = copy.At(i);
+        o.raw(i == held - shown ? "[" : ",[");
+        o.dec(r.chid); o.raw(","); o.dec(r.seq); o.raw(","); o.dec(r.submit_ns); o.raw(",");
+        o.dec(r.begin_ns); o.raw(","); o.dec(r.end_ns); o.raw("]");
+    }
+    o.raw("]");
+    o.ks("scope", "every EXEC on the Glass renderer's channel; begin = host front end reached the job (no WFI: "
+                  "Glass holds the runlist slot), end = semaphore release after WFI; queue = begin - CPU submit; "
+                  "gap = next begin - previous end on the channel. Channel-switch/preemption records are not exposed "
+                  "by GSP-RM 570 controls used here (FECS context-switch trace not wired): a gap is idle or switched-out, not distinguished");
+    o.send();
+}
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
                                   NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead,
@@ -4761,6 +4970,10 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "vm shadow")) NvdPtShadowVerb("");
     else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
     else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
+    else if (!strcmp(verb, "glass priority")) GlassPriorityVerb("");
+    else if (!strncmp(verb, "glass priority ", 15)) GlassPriorityVerb(verb + 15);
+    else if (!strcmp(verb, "glass timeline")) GlassTimelineVerb("");
+    else if (!strncmp(verb, "glass timeline ", 15)) GlassTimelineVerb(verb + 15);
     else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
     else if (!strcmp(verb, "gpu completion route")) CompletionRouteVerb();
     else if (!strcmp(verb, "gpu completion probe")) {
@@ -4899,12 +5112,6 @@ bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity) {
         return true;
     }
     const auto& flag = features::kFlags[index];
-    if (!strcmp(flag.name, "nv-glass-priority")) {
-        const auto image = g_nvGlassImagePriority ? "on" : "off";
-        if (strlen(image) >= capacity) return false;
-        strcpy(out, image);
-        return true;
-    }
     if (strncmp(flag.name, "nv-drm-bar1-", 12)) return false;
     const auto config = Bar1ImageOptions();
     if (!strcmp(flag.name, "nv-drm-bar1-mode")) {

@@ -12,7 +12,7 @@ enum class Kind { Switch, Choice, Unsigned, Programs };
 enum class ApplyKind { Reboot, Live, Restart, Unavailable };
 enum class LiveControl {
     None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats, NvidiaAuxFrameUnlock, NvidiaGlassImportCache,
-    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes,
+    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes, NvidiaGlassPriority,
 };
 
 constexpr bool NvidiaAuxLiveControl(LiveControl control) {
@@ -56,8 +56,11 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass", "NVIDIA hardware desktop compositor on a provisioned image", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", "on", nullptr, 0},
-    {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", "on", nullptr, 0},
+    // 18 Dec (Ian): live since T34. The Glass channel always gets its own group; this switch sets
+    // interleave high + 2 ms timeslice (on) or RM's defaults (off) on the running group. The
+    // /etc/nv-glass-priority marker stays the image default. `nv-gsp glass priority on|off|status`.
+    {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Runtime, Platform::Nvidia,
+     Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Live, LiveControl::NvidiaGlassPriority},
     {"nv-gpu-perf-hold", "NVIDIA performance-level hold policy", Phase::Runtime, Platform::Nvidia,
      Kind::Choice, "display", nullptr, "off|display|busy", 0, ApplyKind::Live, LiveControl::NvidiaPerfHold},
     {"nv-gpu-perf-hold-min", "Maximum continuous performance hold in minutes", Phase::Runtime, Platform::Nvidia,

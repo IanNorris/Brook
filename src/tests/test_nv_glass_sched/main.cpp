@@ -1,0 +1,119 @@
+// Glass scheduling (nv_gsp/nv_glass_sched.h): the priority
+// levels for the live switch, the GPU stamp layout and push words, harvest
+// validation, the timeline summary.
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include "nv_gsp/nv_glass_sched.h"
+
+using namespace brook::nvgsp;
+namespace gl = brook::nvgsp::glass;
+
+static void TestLevels() {
+    // On is the int30 setting; off is exactly what RM gives a new group.
+    static_assert(gl::LevelsFor(true).interleave == rm570::NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH);
+    static_assert(gl::LevelsFor(true).timesliceUs == 2000);
+    static_assert(gl::LevelsFor(false).interleave == rm570::NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM);
+    static_assert(gl::LevelsFor(false).timesliceUs == 1024);
+    assert(!strcmp(gl::InterleaveName(2), "high") && !strcmp(gl::InterleaveName(1), "medium") &&
+           !strcmp(gl::InterleaveName(7), "unknown"));
+    assert(strstr(gl::LiveResultName(gl::LiveResult::Refused), "next Glass start"));
+    assert(strstr(gl::LiveResultName(gl::LiveResult::NoGroup), "next Glass start"));
+}
+
+static void TestLayout() {
+    // Push slots, releases and CPU submit times never overlap, and the GPU
+    // window stays inside the channel's 64 KiB ring VA after the kernel push.
+    static_assert(gl::kReleaseOffset == 0x2000 && gl::kSubmitOffset == 0x3000 && gl::kRegionBytes == 0x4000);
+    static_assert(gl::kRegionVaOffset >= 0x3000 + 0x4000);   // after the largest (cached) kernel push area
+    static_assert(gl::kRegionVaOffset + gl::kGpuVisibleBytes <= 0x10000);
+    for (uint32_t seq : {0u, 1u, 127u, 128u, 129u, 0xffffffffu}) {
+        assert(gl::PushOffset(seq, false) + gl::kStampWords * 4 <= gl::PushOffset(seq, true));
+        assert(gl::PushOffset(seq, true) + gl::kStampWords * 4 <= gl::kReleaseOffset);
+        assert(gl::EndOffset(seq) == gl::BeginOffset(seq) + 16 && gl::EndOffset(seq) + 16 <= gl::kSubmitOffset);
+        assert(gl::SubmitOffset(seq) + 8 <= gl::kRegionBytes);
+    }
+    assert(gl::Slot(129) == 1 && gl::BeginOffset(129) == gl::BeginOffset(1));
+}
+
+static void TestStampWords() {
+    uint32_t w[8] = {};
+    namespace h = rm570::host;
+    const uint64_t address = 0x0000009000018000ull + 0x2020;
+    uint32_t* end = gl::EmitStamp(w, address, 77, false);
+    assert(end - w == gl::kStampWords);
+    assert(w[0] == h::IncHeader(0, h::SEM_ADDR_LO, 3) && w[1] == uint32_t(address) && w[2] == uint32_t(address >> 32));
+    assert(w[3] == 77 && w[4] == h::IncHeader(0, h::SEM_EXECUTE, 1));
+    // Begin: timestamp, no WFI (so it does not wait for the previous job).
+    assert(w[5] == (h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_TIMESTAMP));
+    gl::EmitStamp(w, address, 78, true);
+    assert(w[5] == (h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_TIMESTAMP | h::SEM_EXECUTE_RELEASE_WFI));
+}
+
+static void TestValidate() {
+    gl::Entry e{{5, 0, 1000}, {5, 0, 1500}};
+    assert(gl::Validate(e, 5) == gl::StampCheck::Ok);
+    assert(gl::Validate(e, 133) == gl::StampCheck::Missing);   // same slot, an older job's stamps
+    e.end.payload = 4;
+    assert(gl::Validate(e, 5) == gl::StampCheck::Missing);     // the end release has not landed
+    e = {{6, 0, 2000}, {6, 0, 1999}};
+    assert(gl::Validate(e, 6) == gl::StampCheck::Implausible);
+    e = {{6, 0, 0}, {6, 0, 10}};
+    assert(gl::Validate(e, 6) == gl::StampCheck::Implausible);
+}
+
+static void TestHarvestFrom() {
+    assert(gl::HarvestFrom(10, 12) == 10);
+    assert(gl::HarvestFrom(10, 10 + gl::kSlots) == 10);
+    assert(gl::HarvestFrom(10, 11 + gl::kSlots) == 11);        // the oldest slot was reused
+    assert(gl::HarvestFrom(0xfffffff0u, 5) == 0xfffffff0u);   // seqno wrap
+}
+
+static void TestSummarize() {
+    uint64_t v[] = {9, 1, 5, 3, 7, 2, 8, 4, 6, 10};
+    const auto p = gl::Summarize(v, 10);
+    assert(p.n == 10 && p.p50 == 5 && p.p95 == 9 && p.max == 10);
+    for (uint32_t i = 1; i < 10; ++i) assert(v[i - 1] <= v[i]);
+    assert(gl::Summarize(v, 0).n == 0 && gl::Summarize(v, 1).p50 == 1);
+}
+
+static void TestTimeline() {
+    static gl::Timeline t;
+    static uint64_t scratch[gl::kRecords];
+    assert(t.Held() == 0 && t.Summarize(scratch).duration.n == 0);
+    // Jobs every 16.6 ms lasting 4 ms, queued 300 us behind their submit.
+    for (uint32_t i = 0; i < 10; ++i) {
+        const uint64_t begin = 1'000'000 + uint64_t(i) * 16'600'000;
+        t.Add({9, 100 + i, begin - 300'000, begin, begin + 4'000'000});
+    }
+    auto s = t.Summarize(scratch);
+    assert(s.duration.n == 10 && s.duration.p50 == 4'000'000 && s.duration.max == 4'000'000);
+    assert(s.queue.n == 10 && s.queue.p50 == 300'000);
+    assert(s.gaps == 9 && s.gap.p50 == 12'600'000);
+    // A seqno jump or another channel never forms a gap.
+    t.Add({9, 200, 0, 300'000'000, 300'001'000});
+    t.Add({10, 201, 0, 300'002'000, 300'003'000});
+    s = t.Summarize(scratch);
+    assert(s.gaps == 9 && s.queue.n == 10);
+    // The ring keeps the newest kRecords.
+    for (uint32_t i = 0; i < gl::kRecords + 5; ++i) t.Add({9, 1000 + i, 0, 1, 2});
+    assert(t.Total() == 12 + gl::kRecords + 5 && t.Held() == gl::kRecords);
+    assert(t.At(0).seq == 1005 && t.At(gl::kRecords - 1).seq == 1000 + gl::kRecords + 4);
+    t.NoteMissing(3); t.NoteImplausible();
+    assert(t.Missing() == 3 && t.Implausible() == 1);
+    t.Reset();
+    assert(t.Total() == 0 && t.Held() == 0 && t.Missing() == 0);
+}
+
+int main() {
+    TestLevels();
+    TestLayout();
+    TestStampWords();
+    TestValidate();
+    TestHarvestFrom();
+    TestSummarize();
+    TestTimeline();
+    std::puts("test_nv_glass_sched: ok");
+    return 0;
+}
