@@ -275,8 +275,13 @@ int64_t SyscallDispatchTraced(uint64_t num, uint64_t a0, uint64_t a1,
     // Successful exec and exit never return to the post-dispatch logger. Emit
     // their attempted operation here; failed exec still gets its error below.
     if (!proc->straceErrorsOnly) {
-        if (num == SYS_EXIT || num == SYS_EXIT_GROUP)
-            SerialPrintf("[strace:%u] %s(%lu) [noreturn]\n", proc->pid, name, a0);
+        if (num == SYS_EXIT || num == SYS_EXIT_GROUP) {
+            // The pid alone cannot name the process, and a script that straces a second process
+            // must match its exit by name (scripts/smoke-test.sh matches comm=curl).
+            char comm[ThreadDiagCommLen];
+            ThreadDiagComm(proc->comm, proc->name, comm);
+            SerialPrintf("[strace:%u] %s(%lu) [noreturn] comm=%s\n", proc->pid, name, a0, comm);
+        }
         else if (num == SYS_EXECVE)
             SerialPrintf("[strace:%u] %s [attempt]\n", proc->pid, name);
     }

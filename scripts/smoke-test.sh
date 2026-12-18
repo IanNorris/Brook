@@ -62,7 +62,8 @@ case "${SCENARIO}" in
         )
         # curl must also exit with status 0 (checked specially below). Debug kernels log
         # "sys_exit_group: 'curl...' ... status N"; Release compiles that log out (DbgPrintf), so
-        # the --strace line "[strace:PID] exit_group(N)" is the marker both build types share.
+        # the --strace line "[strace:PID] exit_group(N) [noreturn] comm=NAME" is the marker both build
+        # types share; it matches on comm, so a second straced process cannot pass for curl.
         ;;
     rust-panic)
         REQUIRED=(
@@ -163,12 +164,12 @@ while [ "${ELAPSED}" -lt "${TIMEOUT}" ]; do
     if [ "${all_present}" -eq 1 ]; then
         # For the net scenario, the curl exit line must report status 0.
         if [ "${SCENARIO}" = "net" ]; then
-            if grep -E "sys_exit_group: 'curl[^']*' .*status 0\b|\[strace:[0-9]+\] exit_group\(0\)" "${SERIAL_LOG}" >/dev/null 2>&1; then
+            if grep -E "sys_exit_group: 'curl[^']*' .*status 0\b|\[strace:[0-9]+\] exit_group\(0\) \[noreturn\] comm=curl\b" "${SERIAL_LOG}" >/dev/null 2>&1; then
                 result="pass"
             else
                 # curl exited non-zero — keep waiting in case a retry succeeds,
                 # but if its exit line is present with a non-zero status, fail.
-                if grep -E "sys_exit_group: 'curl[^']*' .*status [1-9]|\[strace:[0-9]+\] exit_group\([1-9]" "${SERIAL_LOG}" >/dev/null 2>&1; then
+                if grep -E "sys_exit_group: 'curl[^']*' .*status [1-9]|\[strace:[0-9]+\] exit_group\([1-9][0-9]*\) \[noreturn\] comm=curl\b" "${SERIAL_LOG}" >/dev/null 2>&1; then
                     result="fail: curl exited non-zero"
                     break
                 fi

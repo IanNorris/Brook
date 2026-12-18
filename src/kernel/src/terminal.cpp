@@ -1128,8 +1128,7 @@ int TerminalCreate(uint32_t clientW, uint32_t clientH)
         bashEnvp[envIdx++] = e;
     }
     // Terminal-specific additions
-    bashEnvp[envIdx++] = "PATH=/nix/profile/bin:"
-                      "/nix/store/xkqd49dmldkqn4xk6dlm640f5blbv6hp-curl-8.18.0-bin/bin:"
+    bashEnvp[envIdx++] = "PATH=/nix/profile/bin:/nix/bin:"
                       "/nix/store/g6mlwdvpg92rchq352ll7jbi0pz7h43r-xz-5.8.2-bin/bin:"
                       "/nix/store/v8sa6r6q037ihghxfbwzjj4p59v2x0pv-bash-5.3p9/bin:"
                       "/boot/BIN:/boot/bin:/usr/bin:/bin";

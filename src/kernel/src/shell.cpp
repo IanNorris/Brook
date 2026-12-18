@@ -235,7 +235,6 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
 static constexpr const char* g_defaultEnvp[] = {
     "HOME=/data/home",
     "PATH=/nix/profile/bin:/nix/bin:"
-          "/nix/store/sm2nq18jjqp4x0sxpl6lrvwl9rx6mvj2-curl-8.19.0-bin/bin:"
           "/nix/store/2nm5c858fh52s6mhcffm07s3biaxys44-xz-5.8.3-bin/bin:"
           "/nix/store/4bwbk4an4bx7cb8xwffghvjjyfyl7m2i-bash-interactive-5.3p9/bin:"
           "/boot/BIN:/boot/bin:/data/bin:/usr/bin:/bin",
