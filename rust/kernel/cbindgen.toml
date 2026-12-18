@@ -26,7 +26,10 @@ include = [
 ]
 # Imports from C++ (runtime/KernelImports.rs, runtime/Allocator.rs) are declared by
 # their own C++ headers; repeating them here would clash with those declarations.
-exclude = ["kmalloc", "kfree", "krealloc", "brook_runtime_log", "brook_runtime_panic",
+# brook_runtime_log has no C++ header, so cbindgen emits it and rust_runtime.cpp includes
+# the header, letting the compiler check the definition. brook_runtime_panic stays excluded:
+# cbindgen cannot express its [[noreturn]]. scripts/rust_policy_imports.py enforces this.
+exclude = ["kmalloc", "kfree", "krealloc", "brook_runtime_panic",
            # Feature-gated test export, declared by kernel.cpp under BROOK_RUST_PANIC_TEST_HOOK.
            "brook_rust_test_runtime_panic"]
 

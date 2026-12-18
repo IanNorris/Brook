@@ -1056,6 +1056,8 @@ BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_make_get(BrookRustForeignB
  */
 BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_make_shutdown(BrookRustForeignBytesMut output);
 
+extern void brook_runtime_log(const uint8_t *text, size_t length);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

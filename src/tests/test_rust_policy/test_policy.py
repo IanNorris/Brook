@@ -326,6 +326,23 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
                  '#[unsafe(no_mangle)]\npub extern "C" fn brook_rust_test_runtime_panic() {}\n')
         self.assertTrue(any("test prefix" in e for e in check_tree(self.root)))
 
+    def test_foreign_imports(self):
+        block = 'unsafe extern "C" {\n    fn %s(value: u32);\n}\n'
+        # An import with no C declaration is refused, even when the declaration would be in a C++ file.
+        self.reject(MODULE, SAFE + block % "brook_undeclared", 3, "no C declaration")
+        # cbindgen's exclude list names a C++ header declaration.
+        self.put("rust/kernel/cbindgen.toml", '[export]\nexclude = ["brook_excluded"]\n')
+        self.put(MODULE, SAFE + block % "brook_excluded")
+        self.assertFalse(any("no C declaration" in e for e in check_tree(self.root)))
+        # Or the generated header declares it, so the C++ definition is compiled against it.
+        self.put("src/rust_interface/generated/brook_rust.h",
+                 "#include <stdint.h>\nvoid brook_declared(uint32_t value);\n")
+        self.put(MODULE, SAFE + block % "brook_declared")
+        self.assertFalse(any("no C declaration" in e for e in check_tree(self.root)))
+        # An export (extern "C" fn with a body) is not an import block.
+        self.put(MODULE, SAFE + 'pub extern "C" fn brook_local() -> u32 { 0 }\n')
+        self.assertFalse(any("no C declaration" in e for e in check_tree(self.root)))
+
 
 if __name__ == "__main__":
     unittest.main()

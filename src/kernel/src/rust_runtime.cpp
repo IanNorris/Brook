@@ -11,6 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// brook_runtime_log has no C++ header of its own: the generated header declares it from
+// the Rust import, so the definition below is compiled against that signature.
+#include "brook_rust.h"
+
 #include "kprintf.h"
 #include "panic.h"
 
