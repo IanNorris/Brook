@@ -164,8 +164,30 @@ static void TestLightHeads() {
     assert(!l.Shows(0, owner, display, window, inc) && !l.Shows(1, owner, display, window, inc));
 }
 
+// T34: lock contention in the sibling check refused 20% of light copies
+// with EOPNOTSUPP (a full two-head composite each). Busy is now a retry.
+static void TestSiblingCheck() {
+    using C = brook::NvGlassSiblingCheck;
+    using R = brook::NvGlassRetained;
+    assert(brook::ClassifySibling(true, true, true, false, R::Current) == C::Current);
+    assert(brook::ClassifySibling(true, true, true, false, R::Busy) == C::Busy);
+    assert(brook::ClassifySibling(true, true, true, false, R::Stale) == C::Stale);
+    // Permanent causes win over a busy lock, so the counter names them.
+    assert(brook::ClassifySibling(false, true, true, false, R::Busy) == C::Unrouted);
+    assert(brook::ClassifySibling(true, false, true, false, R::Busy) == C::LeaseInactive);
+    assert(brook::ClassifySibling(true, true, false, false, R::Busy) == C::NoLeasedFrame);
+    assert(brook::ClassifySibling(true, true, true, true, R::Busy) == C::NeedsRepair);
+    assert(brook::NvGlassSiblingErrno(C::Current) == 0);
+    assert(brook::NvGlassSiblingErrno(C::Busy) == -11);
+    for (C c : {C::Unrouted, C::LeaseInactive, C::NoLeasedFrame, C::NeedsRepair, C::Stale})
+        assert(brook::NvGlassSiblingErrno(c) == -95);
+    assert(!strcmp(brook::NvGlassSiblingCheckName(C::Busy), "lock_busy"));
+    static_assert(uint32_t(C::Count) == 7);
+}
+
 int main() {
     TestLevels();
+    TestSiblingCheck();
     TestReadbackClassification();
     TestLayout();
     TestStampWords();

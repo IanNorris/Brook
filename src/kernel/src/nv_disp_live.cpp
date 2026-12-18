@@ -3333,14 +3333,14 @@ int64_t NvGlassFlipLog(::BrookGpuNvFlipLog& log){
     return 0;
 }
 
-bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial){
-    if(!serial || head>=NvGlassHeads)return false;
+NvGlassRetained NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial){
+    if(!serial || head>=NvGlassHeads)return NvGlassRetained::Stale;
     NvAuxLock* lock=NvAuxSharedLock();
-    if(!NvAuxTryAcquire(lock))return false;
+    if(!NvAuxTryAcquire(lock))return NvGlassRetained::Busy;
     const auto& frames=g_presenter[head].glassDamage;
     const bool valid=NvGlassReadyLocked(head) && frames.Accepted(owner,display,serial);
     NvAuxRelease(lock);
-    return valid;
+    return valid ? NvGlassRetained::Current : NvGlassRetained::Stale;
 }
 
 bool NvGlassDirectAvailable() {
@@ -3407,12 +3407,13 @@ static uint64_t DirectOfferLocked(uint32_t head, int8_t slot, uint64_t owner) {
     return hold.client.owner==owner ? hold.client.offer : 0;
 }
 
-bool NvGlassHeadPresentable(uint32_t head) {
+NvGlassRetained NvGlassHeadPresentable(uint32_t head) {
+    if (head>=NvGlassHeads) return NvGlassRetained::Stale;
     NvAuxLock* lock=NvAuxSharedLock();
-    if (head>=NvGlassHeads || !NvAuxTryAcquire(lock)) return false;
+    if (!NvAuxTryAcquire(lock)) return NvGlassRetained::Busy;
     const bool ready=NvGlassReadyLocked(head) && !g_dpReconnect[head].paused;
     NvAuxRelease(lock);
-    return ready;
+    return ready ? NvGlassRetained::Current : NvGlassRetained::Stale;
 }
 
 bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {

@@ -17,6 +17,49 @@
 
 namespace brook {
 
+// Whether a sibling head still holds a given frame. Busy: the display lock
+// was held by someone else (a flip tick, the cursor, a CE wait between
+// probes), so nothing is known: a retry can succeed.
+enum class NvGlassRetained : uint8_t { Current, Stale, Busy };
+
+// Why a fullscreen copy may (not) skip composing a sibling head. T34: 20% of
+// light-present copies were refused with EOPNOTSUPP as "fullscreen_sibling",
+// each forcing a full two-head composite (a renderer "leave"), and the
+// check's display-lock try-acquire made lock contention indistinguishable
+// from a stale head. Busy now maps to EAGAIN so the renderer retries in 1 ms.
+enum class NvGlassSiblingCheck : uint8_t {
+    Current, Unrouted, LeaseInactive, NoLeasedFrame, NeedsRepair, Stale, Busy, Count
+};
+constexpr const char* NvGlassSiblingCheckName(NvGlassSiblingCheck c) {
+    switch (c) {
+    case NvGlassSiblingCheck::Current: return "current";
+    case NvGlassSiblingCheck::Unrouted: return "unrouted";
+    case NvGlassSiblingCheck::LeaseInactive: return "lease_inactive";
+    case NvGlassSiblingCheck::NoLeasedFrame: return "no_leased_frame";
+    case NvGlassSiblingCheck::NeedsRepair: return "needs_repair";
+    case NvGlassSiblingCheck::Stale: return "stale";
+    case NvGlassSiblingCheck::Busy: return "lock_busy";
+    case NvGlassSiblingCheck::Count: break;
+    }
+    return "unknown";
+}
+// Cheapest and most permanent causes first, so a counter names the real one.
+constexpr NvGlassSiblingCheck ClassifySibling(bool routed, bool leaseActive, bool leasedFrame,
+                                              bool needsRepair, NvGlassRetained retained) {
+    return !routed ? NvGlassSiblingCheck::Unrouted
+         : !leaseActive ? NvGlassSiblingCheck::LeaseInactive
+         : !leasedFrame ? NvGlassSiblingCheck::NoLeasedFrame
+         : needsRepair ? NvGlassSiblingCheck::NeedsRepair
+         : retained == NvGlassRetained::Busy ? NvGlassSiblingCheck::Busy
+         : retained == NvGlassRetained::Stale ? NvGlassSiblingCheck::Stale
+         : NvGlassSiblingCheck::Current;
+}
+// The handoff's errno: only a definite mismatch is a refusal (the renderer
+// then composes everything); an unknown state is a retry.
+constexpr int64_t NvGlassSiblingErrno(NvGlassSiblingCheck c) {
+    return c == NvGlassSiblingCheck::Current ? 0 : c == NvGlassSiblingCheck::Busy ? -11 : -95;
+}
+
 struct NvGlassLightHead {
     uint64_t owner = 0, display = 0, incarnation = 0;
     uint32_t window = 0;

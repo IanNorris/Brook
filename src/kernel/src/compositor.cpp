@@ -29,6 +29,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #endif
 #include "nv_glass_layout.h"
 #include "nv_glass_light.h"
+#include "desktop_present_policy.h"
 #include "nv_glass_policy_transaction.h"
 #include "glass_cpu_policy.h"
 #include "klog.h"
@@ -8016,21 +8017,35 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                 return decline(NvGlassRefusal::FullscreenOverlap,-95,i);
             if(sibling)continue;
             const uint32_t head=NvGlassOutputHead(layout.backends[i]);
-            if(head==NvGlassHeads || !(active&(1u<<head)) ||
-               !g_scanoutContainsLeasedFrame || g_scanoutNeedsRepair ||
-               !NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline))
-                return decline(NvGlassRefusal::FullscreenSibling,-95,i);
+            const bool routed=head!=NvGlassHeads, leaseActive=routed && (active&(1u<<head));
+            const NvGlassSiblingCheck check=ClassifySibling(routed,leaseActive,g_scanoutContainsLeasedFrame,
+                g_scanoutNeedsRepair,leaseActive && g_scanoutContainsLeasedFrame && !g_scanoutNeedsRepair
+                    ? NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline) : NvGlassRetained::Stale);
+            if(check!=NvGlassSiblingCheck::Current){
+                DesktopLightNoteSiblingCheck(false,uint32_t(check));
+                const int64_t error=NvGlassSiblingErrno(check);
+                return error==-11 ? error : decline(NvGlassRefusal::FullscreenSibling,error,i);
+            }
             retained|=1u<<head;
         }
         if (sibling) {
             const uint32_t head=NvGlassOutputHead(layout.backends[targetOutput]);
             // A light sibling skips a head that must still show this window's
             // copy; a direct sibling one that still scans the client buffer.
-            const bool skippedCurrent=client && (client->fullscreenCopy
-                ? g_nvGlassLight.Shows(head,owner,display,fullscreenWindow,incarnation) &&
-                  g_scanoutContainsLeasedFrame && !g_scanoutNeedsRepair && NvGlassHeadPresentable(head)
-                : NvGlassDirectRetained(head,*client));
-            if (!client || head==NvGlassHeads || !(active&(1u<<head)) || !skippedCurrent) return -95;
+            if (!client || head==NvGlassHeads) return -95;
+            if (client->fullscreenCopy) {
+                // Same classification as the copy's own sibling check; the
+                // "retained" frame here is this window's copy on the head.
+                const bool leaseActive=(active&(1u<<head))!=0;
+                const NvGlassRetained shows=!g_nvGlassLight.Shows(head,owner,display,fullscreenWindow,incarnation)
+                    ? NvGlassRetained::Stale : NvGlassHeadPresentable(head);
+                const NvGlassSiblingCheck check=ClassifySibling(true,leaseActive,g_scanoutContainsLeasedFrame,
+                    g_scanoutNeedsRepair,shows);
+                if (check!=NvGlassSiblingCheck::Current) {
+                    DesktopLightNoteSiblingCheck(true,uint32_t(check));
+                    return NvGlassSiblingErrno(check);
+                }
+            } else if (!(active&(1u<<head)) || !NvGlassDirectRetained(head,*client)) return -95;
             retained|=1u<<head;
         }
     }

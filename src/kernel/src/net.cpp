@@ -40,6 +40,7 @@
 #include "cpu_idle.h"
 #include "thermal_runtime.h"
 #include "intel_bdw_scanout_target.h"
+#include "nv_glass_light.h"
 #include "desktop_present_policy.h"
 #if defined(BROOK_GPU_SUBMISSION_TIMING)
 #include "native_tsc_observe.h"
@@ -8543,7 +8544,21 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.text(",");r.field("sibling_failures",__atomic_load_n(&st.siblingFailures,__ATOMIC_RELAXED));
         r.text(",\"last_copy_error\":");r.number(uint64_t(-__atomic_load_n(&st.lastCopyError,__ATOMIC_RELAXED)));
         r.text(",\"last_sibling_error\":");r.number(uint64_t(-__atomic_load_n(&st.lastSiblingError,__ATOMIC_RELAXED)));
-        r.text(",\"scope\":\"kernel side since boot: copies = accepted fullscreen CE copies (boot copy flag or light), copy_us = whole synchronous handoff incl. CE wait, errors are negated errno; renderer side (frames taken, fallbacks by reason, copy wait) in /tmp/brook-desktop-stats.json fullscreen_copy\"}\n");
+        r.text(",");r.field("copy_busy",__atomic_load_n(&st.copyBusy,__ATOMIC_RELAXED));
+        r.text(",");r.field("sibling_busy",__atomic_load_n(&st.siblingBusy,__ATOMIC_RELAXED));
+        r.text(",");r.field("copy_slow",__atomic_load_n(&st.copySlow,__ATOMIC_RELAXED));
+        static_assert(uint32_t(NvGlassSiblingCheck::Count)<=DesktopLightSiblingChecks);
+        for(uint32_t side=0;side<2;++side){
+            r.text(side?",\"sibling_present_checks\":{":",\"copy_sibling_checks\":{");
+            bool first=true;
+            for(uint32_t c=1;c<uint32_t(NvGlassSiblingCheck::Count);++c){
+                if(!first)r.text(",");
+                first=false;
+                r.field(NvGlassSiblingCheckName(NvGlassSiblingCheck(c)),__atomic_load_n(&st.siblingCheck[side][c],__ATOMIC_RELAXED));
+            }
+            r.text("}");
+        }
+        r.text(",\"scope\":\"kernel side since boot: copies = accepted fullscreen CE copies (boot copy flag or light), copy_us = whole synchronous handoff incl. CE wait, copy_slow = copies over 4 ms, *_busy = EAGAIN retries (a full head or a contended display lock; not failures), *_failures = refusals, errors are negated errno; *_checks = sibling-head checks that did not pass by cause (lock_busy retries, the rest refuse); renderer side (frames taken, fallbacks by reason, copy wait) in /tmp/brook-desktop-stats.json fullscreen_copy\"}\n");
         r.send();
     }
     else if(NetStrEq(cmd,"desktop present") || StrStartsWith(cmd,"desktop present ")) {
