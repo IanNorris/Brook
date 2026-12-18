@@ -9,7 +9,7 @@ import tomllib
 sys.dont_write_bytecode = True
 from check_rust_unsafe_registry import candidate_files
 from rust_policy_source import Source, blank
-from rust_policy_imports import check_imports, declared_names
+from rust_policy_imports import Declarations, check_exclusions, check_imports
 from rust_policy_test_crates import check_formatting, check_test_crates
 from rust_policy_unsafe import check_unsafe
 
@@ -163,7 +163,7 @@ def check_numbers(source, code):
             source.error(match.start(), f"give {match[0]} a named const or // literal: reason")
 
 
-def check_file(root, path, abbreviations, declared, errors):
+def check_file(root, path, abbreviations, declarations, errors):
     relative = path.relative_to(root).as_posix()
     source = Source(relative, path.read_text(), errors)
     central = relative.startswith(CENTRAL) or relative == "rust/kernel/src/memory/RawMemoryAccess.rs"
@@ -178,7 +178,7 @@ def check_file(root, path, abbreviations, declared, errors):
         for match in ALLOCATION.finditer(code):
             source.error(match.start(), "use a fallible allocation helper")
     check_numbers(source, code)
-    check_imports(source, declared)
+    check_imports(source, declarations)
 
 
 def check_manifest(path, root, errors):
@@ -204,15 +204,16 @@ def check_tree(root):
     abbreviations = dict(line.split(None, 1) for line in words.read_text().splitlines()
                          if line.strip() and not line.lstrip().startswith("#"))
     paths = [path for path in candidate_files(root) if path.suffix == ".rs"]
-    declared = declared_names(root)
+    declarations = Declarations(root)
     if not paths:
         errors.append("rust:1: no Rust sources found")
     for path in paths:
-        check_file(root, path, abbreviations, declared, errors)
+        check_file(root, path, abbreviations, declarations, errors)
     for manifest in (root / "rust").rglob("Cargo.toml"):
         if "target" not in manifest.relative_to(root).parts:
             check_manifest(manifest, root, errors)
     errors += check_test_crates(root)
+    check_exclusions(root, declarations, errors)
     header = Path("src/rust_interface/generated/brook_rust.h")
     if (root / header).exists():
         source = Source(header, (root / header).read_text(), errors)

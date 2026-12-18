@@ -328,21 +328,42 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
 
     def test_foreign_imports(self):
         block = 'unsafe extern "C" {\n    fn %s(value: u32);\n}\n'
-        # An import with no C declaration is refused, even when the declaration would be in a C++ file.
+        header = "src/rust_interface/generated/brook_rust.h"
+        cpp = "src/kernel/src/shim.cpp"
+        # An import with no declaration anywhere is refused.
         self.reject(MODULE, SAFE + block % "brook_undeclared", 3, "no C declaration")
-        # cbindgen's exclude list names a C++ header declaration.
+        # Excluded by cbindgen: the exclusion must be backed by a C or C++ declaration under src/.
         self.put("rust/kernel/cbindgen.toml", '[export]\nexclude = ["brook_excluded"]\n')
         self.put(MODULE, SAFE + block % "brook_excluded")
-        self.assertFalse(any("no C declaration" in e for e in check_tree(self.root)))
-        # Or the generated header declares it, so the C++ definition is compiled against it.
-        self.put("src/rust_interface/generated/brook_rust.h",
-                 "#include <stdint.h>\nvoid brook_declared(uint32_t value);\n")
+        self.assertTrue(any(e.startswith("rust/kernel/cbindgen.toml:1:") and "brook_excluded" in e
+                            for e in check_tree(self.root)))
+        self.put("src/kernel/src/shim.h", "[[noreturn]] void brook_excluded(uint32_t value);\n")
+        self.assertFalse(any("brook_excluded" in e for e in check_tree(self.root)))
+        # A call site is not a declaration.
+        (self.root / "src/kernel/src/shim.h").unlink()
+        self.put("src/kernel/src/caller.cpp", "void Run() {\n    brook_excluded(1);\n    return brook_excluded(2);\n}\n")
+        self.assertTrue(any("brook_excluded" in e and "no C or C++" in e for e in check_tree(self.root)))
+        (self.root / "src/kernel/src/caller.cpp").unlink()
+        # Emitted into the generated header only: the C++ definition must be compiled against it.
+        self.put("rust/kernel/cbindgen.toml", "[export]\nexclude = []\n")
+        self.put(header, "#include <stdint.h>\nvoid brook_declared(uint32_t value);\n")
         self.put(MODULE, SAFE + block % "brook_declared")
-        self.assertFalse(any("no C declaration" in e for e in check_tree(self.root)))
+        self.assertTrue(any("definition is not compiled against brook_rust.h" in e
+                            for e in check_tree(self.root)))
+        # A definition in a .cpp that does not include the header is still refused.
+        self.put(cpp, "void brook_declared(uint32_t value) {}\n")
+        self.assertTrue(any("definition is not compiled against brook_rust.h" in e
+                            for e in check_tree(self.root)))
+        # A .cpp that includes the header and defines the function passes.
+        self.put(cpp, '#include "brook_rust.h"\nvoid brook_declared(uint32_t value)\n{\n}\n')
+        self.assertFalse(any("brook_declared" in e for e in check_tree(self.root)))
+        # Removing the .cpp leaves only the generated declaration, which is refused again.
+        (self.root / cpp).unlink()
+        self.assertTrue(any("definition is not compiled against brook_rust.h" in e
+                            for e in check_tree(self.root)))
         # An export (extern "C" fn with a body) is not an import block.
         self.put(MODULE, SAFE + 'pub extern "C" fn brook_local() -> u32 { 0 }\n')
-        self.assertFalse(any("no C declaration" in e for e in check_tree(self.root)))
-
+        self.assertFalse(any("brook_local" in e for e in check_tree(self.root)))
 
 if __name__ == "__main__":
     unittest.main()
