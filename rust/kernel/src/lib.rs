@@ -12,6 +12,7 @@ pub mod firmware;
 pub mod input;
 #[allow(non_snake_case)]
 pub mod memory;
+pub mod networking;
 #[allow(non_snake_case)]
 pub mod runtime;
 pub mod security;

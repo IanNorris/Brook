@@ -80,6 +80,13 @@
 #define BrookRustPciFormatFinished 1
 
 /*
+ The most interfaces one build answers from. Every caller passes at most `NET_MAX_IFS + 1`
+ views (four registered interfaces and lo; syscall_netlink.inc, syscall_socket.cpp), into
+ arrays of 5.
+ */
+#define BrookRustRouteReplyMaximumInterfaces 8
+
+/*
  Result code for a layout the format refuses, as the C++ returns it: -EINVAL.
  */
 #define BrookRustInvalidLayout -22
@@ -199,6 +206,28 @@
  `BrookRustInjectParseMaximumTextBytes`).
  */
 #define BrookRustInjectParseMaximumTextBytes 255
+
+/*
+ Datagram size for multi-part dumps, matching Linux NLMSG_GOODSIZE on 4 KiB pages. glibc
+ getifaddrs and Chromium receive with 4096-byte buffers and treat MSG_TRUNC as failure, so no
+ datagram may exceed this. A caller's limit of 0 means this one.
+ */
+#define BrookRustRouteDatagramLimit 3776
+
+/*
+ The most datagrams one reply is split into; one more fails the reply.
+ */
+#define BrookRustRouteMaximumDatagrams 32
+
+/*
+ Bytes of an interface name, terminating NUL included (Linux IFNAMSIZ).
+ */
+#define BrookRustInterfaceNameBytes 16
+
+/*
+ Bytes of an Ethernet hardware address.
+ */
+#define BrookRustHardwareAddressBytes 6
 
 /*
  Version of the generated interface header; returned by `brook_rust_runtime_abi_version`.
@@ -854,6 +883,70 @@ typedef struct {
 } BrookRustLastLogDecoded;
 
 /*
+ A reply's state between calls. All zero is the empty reply. Only values an export returned
+ may be handed back.
+ */
+typedef struct {
+  uint32_t used;
+  uint32_t open_datagram_start;
+  uint32_t completed_datagrams;
+  /*
+   Entries from `completed_datagrams` on are zero.
+   */
+  uint32_t completed_starts[BrookRustRouteMaximumDatagrams];
+  /*
+   Nonzero once the reply failed; a byte, since it also comes back from C++.
+   */
+  uint8_t failed;
+} BrookRustRouteReplyProgress;
+
+/*
+ `build`'s result: the reply's progress and the C++ `build` return value, last.
+ */
+typedef struct {
+  BrookRustRouteReplyProgress progress;
+  int32_t status;
+} BrookRustRouteReplyBuildOutcome;
+
+/*
+ One interface, as the C++ `InterfaceView` holds it (addresses are network-order words).
+ */
+typedef struct {
+  uint32_t index;
+  uint32_t flags;
+  uint32_t mtu;
+  uint32_t address;
+  uint32_t netmask;
+  uint32_t gateway;
+  uint16_t hardware_type;
+  uint8_t hardware_address[BrookRustHardwareAddressBytes];
+  uint8_t name[BrookRustInterfaceNameBytes];
+  uint8_t operational_state;
+  /*
+   Nonzero when the address came from DHCP.
+   */
+  uint8_t dynamic;
+} BrookRustRouteInterfaceRecord;
+
+/*
+ The interfaces a build answers from: the first `count` records.
+ */
+typedef struct {
+  BrookRustRouteInterfaceRecord records[BrookRustRouteReplyMaximumInterfaces];
+  uint32_t count;
+} BrookRustRouteInterfaceList;
+
+/*
+ The header fields of a notification message.
+ */
+typedef struct {
+  uint16_t message_type;
+  uint16_t flags;
+  uint32_t sequence;
+  uint32_t port;
+} BrookRustRouteMessageAddressing;
+
+/*
  One slot as C++ reports it. The flags are `u8` (zero or one), because a C++ `bool` read by Rust
  from memory of another language must not be assumed to hold only 0 or 1.
  */
@@ -1438,6 +1531,104 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  The slot (0 or 1) that `sequence` is written to.
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
+
+/*
+ Answers the NETLINK_ROUTE request batch in `requests` into the reply in `output`, continuing
+ from `progress`; the C++ `RouteReply::build`. `private_setup` is a byte (nonzero: the sender
+ may set up its namespace's loopback). A zero `datagram_limit` means the default.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if non-null, it points into one live allocation valid for writes of `output.length`
+ bytes (they need not be initialized), and nothing else reads or writes them until this
+ function returns. `requests` satisfies the `ForeignBytes` contract: if non-null, readable for
+ its length of initialized bytes in one allocation, and not written until this function returns.
+ */
+BrookRustRouteReplyBuildOutcome brook_rust_networking_netlink_route_build(BrookRustRouteReplyProgress progress,
+                                                                          BrookRustForeignBytesMut output,
+                                                                          uint32_t datagram_limit,
+                                                                          BrookRustForeignBytes requests,
+                                                                          uint32_t port,
+                                                                          BrookRustRouteInterfaceList interfaces,
+                                                                          uint8_t private_setup);
+
+/*
+ Appends one RTM_NEWLINK or RTM_DELLINK for `interface` to the reply in `output`; the C++
+ `RouteReply::link`. `change` is the changed-flags mask.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if non-null, it points into one live allocation valid for writes of `output.length`
+ bytes (they need not be initialized), and nothing else reads or writes them until this
+ function returns.
+ */
+BrookRustRouteReplyProgress brook_rust_networking_netlink_route_link(BrookRustRouteReplyProgress progress,
+                                                                     BrookRustForeignBytesMut output,
+                                                                     uint32_t datagram_limit,
+                                                                     BrookRustRouteMessageAddressing addressing,
+                                                                     BrookRustRouteInterfaceRecord interface,
+                                                                     uint32_t change);
+
+/*
+ Appends one RTM_NEWADDR or RTM_DELADDR for `interface` to the reply in `output`; the C++
+ `RouteReply::address`.
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if non-null, it points into one live allocation valid for writes of `output.length`
+ bytes (they need not be initialized), and nothing else reads or writes them until this
+ function returns.
+ */
+BrookRustRouteReplyProgress brook_rust_networking_netlink_route_address(BrookRustRouteReplyProgress progress,
+                                                                        BrookRustForeignBytesMut output,
+                                                                        uint32_t datagram_limit,
+                                                                        BrookRustRouteMessageAddressing addressing,
+                                                                        BrookRustRouteInterfaceRecord interface);
+
+/*
+ Appends `interface`'s IPv4 route messages to the reply in `output`; the C++
+ `RouteReply::routes`. `main_table` and `local_table` are bytes (nonzero: include it).
+
+ # Safety
+ `output` satisfies the `ForeignBytesMut` contract of `ForeignBoundary::output_bytes` for this
+ call: if non-null, it points into one live allocation valid for writes of `output.length`
+ bytes (they need not be initialized), and nothing else reads or writes them until this
+ function returns.
+ */
+BrookRustRouteReplyProgress brook_rust_networking_netlink_route_routes(BrookRustRouteReplyProgress progress,
+                                                                       BrookRustForeignBytesMut output,
+                                                                       uint32_t datagram_limit,
+                                                                       BrookRustRouteMessageAddressing addressing,
+                                                                       BrookRustRouteInterfaceRecord interface,
+                                                                       uint8_t main_table,
+                                                                       uint8_t local_table);
+
+/*
+ Bytes to publish (0 once failed); the C++ `RouteReply::size`.
+ */
+uint32_t brook_rust_networking_netlink_route_size(BrookRustRouteReplyProgress progress);
+
+/*
+ Whether the reply has not failed; the C++ `RouteReply::ok`.
+ */
+bool brook_rust_networking_netlink_route_succeeded(BrookRustRouteReplyProgress progress);
+
+/*
+ Datagrams to publish; the C++ `RouteReply::datagramCount`.
+ */
+uint32_t brook_rust_networking_netlink_route_datagram_count(BrookRustRouteReplyProgress progress);
+
+/*
+ Start of datagram `index` (the end of the reply past the last); the C++
+ `RouteReply::datagramOffset`.
+ */
+uint32_t brook_rust_networking_netlink_route_datagram_offset(BrookRustRouteReplyProgress progress,
+                                                             uint32_t index);
+
+/*
+ A netmask's prefix length (its set bits); the C++ `RouteReply::prefixLength`.
+ */
+uint8_t brook_rust_networking_netlink_route_prefix_length(uint32_t netmask);
 
 bool brook_rust_diagnostics_panic_journal_writable(BrookRustPanicSlotIn first,
                                                    BrookRustPanicSlotIn second);

@@ -2089,6 +2089,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # example #104), called directly; valid inputs are covered by parity_lastlog_format.
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
+    add_host_test_rust(test_netlink_route_boundary)
+    target_compile_options(test_netlink_route_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The TPM command writers' refusals and uninitialized output (task #109), called directly.
     add_host_test_rust(test_tpm_wire_boundary)
     target_compile_options(test_tpm_wire_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -2356,6 +2359,21 @@ if(TARGET brook_rust_host)
         GOLDEN hw_inventory_pci)
     target_compile_options(parity_hw_inventory_pci PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # NETLINK_ROUTE replies (task #50): RouteReply::build and the notification encoders, C++ against
+    # Rust through the facade (sentinel-filled replies recorded whole), then each golden.
+    add_parity_test(NAME parity_netlink_route
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/netlink_route/route_main.cpp"
+        GOLDEN netlink_route)
+    target_compile_options(parity_netlink_route PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/netlink_route"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_netlink_notify
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/netlink_route/notify_main.cpp"
+        GOLDEN netlink_notify)
+    target_compile_options(parity_netlink_notify PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/netlink_route"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
     # The last-log record format (task #53, the out-buffer example #104): C++ against Rust through
