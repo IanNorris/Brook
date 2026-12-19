@@ -63,6 +63,7 @@ bool PmmPublishDirectMap(const BootProtocol* proto,uint64_t end);
 // Physical base of the stall record region (stall_record_model.h), 0 if this
 // boot's memory map has no usable one. Reserved for the whole boot.
 uint64_t PmmStallRecordBase();
+uint64_t PmmLastGaspBase();  // last-gasp breadcrumb region (0: none this boot)
 
 // Enable per-page ownership tracking. Must be called AFTER HeapInit().
 // Dynamically allocates tag and PID arrays (sized to g_totalPages) and

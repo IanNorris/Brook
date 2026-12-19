@@ -560,6 +560,7 @@ add_executable(kernel
     src/sched_watchdog.cpp
     src/fault_guard.cpp
     src/stall_record.cpp
+    src/last_gasp.cpp
     src/hard_lockup.cpp
     src/lock_watch.cpp
     src/tlb_test.cpp
@@ -962,6 +963,7 @@ set_source_files_properties(
     src/sched_watchdog.cpp
     src/fault_guard.cpp
     src/stall_record.cpp
+    src/last_gasp.cpp
     src/hard_lockup.cpp
     src/lock_watch.cpp
     "${BROOK_ROOT}/src/shared/src_km/serial.cpp"

@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 #include "platform/identity.h"
 #include "brook_rust.h"
 #if defined(BROOK_RUST_PANIC_TEST_HOOK)
@@ -567,6 +568,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // Before anything else writes high memory: copy out the previous boot's
     // stall record (stall_record.h); the PMM already reserved its region.
     brook::StallRecordBootLoad();
+    brook::LastGaspBootLoad();  // last-gasp breadcrumbs: previous boot report, then armed
     brook::CaptureBootVolumeKey(bootProtocol);
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),
@@ -1702,6 +1704,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
         brook::SchedWatchdogBootStart();  // stall watchdog on (100 ms) + RAM stall record
         brook::FaultGuardBootStart();     // CR3 guard, 1 Hz descriptor/IST/PML4 checks, breadcrumbs
+        brook::LastGaspLateBoot();        // TSC rate, CPU count, GS-relative CPU index
 #if defined(BROOK_REGISTER_TEST_HOOKS)
         brook::HardLockupQemuSelfTestStart();
 #endif

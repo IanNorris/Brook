@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 #include "panic_test_reset.h"
 #if defined(BROOK_AHCI_PANIC_TEST) || defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
 #include "ahci_readonly.h"
@@ -55,12 +56,12 @@ using brook::ApicSendEoi;
 namespace brook { volatile uint64_t g_profFaultCount = 0; }
 
 // ---- IDT storage ----
-static IdtEntry      g_idt[256];
+alignas(16) static IdtEntry g_idt[256];
 static IdtDescriptor g_idtDesc;
 // Fault guard: every legitimate IDT write also goes here; the periodic check
 // (IdtIntegrityCheck) compares the live table with it. A damaged #DF/#PF/#GP
 // gate turns the next fault into a triple fault.
-static IdtEntry      g_idtShadow[256];
+alignas(16) static IdtEntry g_idtShadow[256];
 
 // ---- Full exception frame (matches exception_stubs.S push order) ----
 // Assembly stubs for vectors 13/14 push all GPRs before calling
@@ -72,15 +73,31 @@ static void SetIdtEntry(uint8_t vector, void* handler, uint8_t ist = 0,
                         uint8_t dpl = 0)
 {
     uintptr_t addr = reinterpret_cast<uintptr_t>(handler);
-    g_idt[vector].offsetLow  = static_cast<uint16_t>(addr & 0xFFFF);
-    g_idt[vector].selector   = GDT_KERNEL_CODE;
-    g_idt[vector].ist        = ist;
+    IdtEntry e{};
+    e.offsetLow  = static_cast<uint16_t>(addr & 0xFFFF);
+    e.selector   = GDT_KERNEL_CODE;
+    e.ist        = ist;
     // P=1 | DPL | 0 | type=1110 (interrupt gate)
-    g_idt[vector].typeAttr   = 0x8E | static_cast<uint8_t>((dpl & 0x3) << 5);
-    g_idt[vector].offsetMid  = static_cast<uint16_t>((addr >> 16) & 0xFFFF);
-    g_idt[vector].offsetHigh = static_cast<uint32_t>((addr >> 32) & 0xFFFFFFFF);
-    g_idt[vector]._reserved  = 0;
-    g_idtShadow[vector] = g_idt[vector];
+    e.typeAttr   = 0x8E | static_cast<uint8_t>((dpl & 0x3) << 5);
+    e.offsetMid  = static_cast<uint16_t>((addr >> 16) & 0xFFFF);
+    e.offsetHigh = static_cast<uint32_t>((addr >> 32) & 0xFFFFFFFF);
+    e._reserved  = 0;
+    // Runtime installs (MSI vectors, the NMI handler on each AP, int 0x80)
+    // race the fault guard's 1 Hz IdtIntegrityCheck repair on another CPU.
+    // Field-by-field stores let that repair copy the old shadow over a
+    // half-written gate, and the finished torn gate then matched the shadow
+    // forever. Publish the shadow first, then the gate as two aligned 64-bit
+    // stores (the high word is the same for every kernel handler), so a repair
+    // can only ever write a whole old or whole new gate, and a stale one is
+    // repaired to the new shadow on the next pass.
+    uint64_t words[2];
+    __builtin_memcpy(words, &e, sizeof(words));
+    auto* shadow = reinterpret_cast<uint64_t*>(&g_idtShadow[vector]);
+    auto* live = reinterpret_cast<uint64_t*>(&g_idt[vector]);
+    __atomic_store_n(&shadow[1], words[1], __ATOMIC_RELAXED);
+    __atomic_store_n(&shadow[0], words[0], __ATOMIC_RELEASE);
+    __atomic_store_n(&live[1], words[1], __ATOMIC_RELAXED);
+    __atomic_store_n(&live[0], words[0], __ATOMIC_RELEASE);
 }
 
 uint32_t IdtIntegrityCheck(bool repair, uint32_t* firstVector)
@@ -484,6 +501,7 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
         if (gsIsUser)
             __asm__ volatile("swapgs");
     }
+    brook::LastGaspVector(brook::LastGaspCpu(), vector, static_cast<uint32_t>(errorCode), frame->ip);
 
     // Per-CPU nesting guard — uses LAPIC ID to index, avoiding any lock.
     // 64 entries covers typical SMP configs.  Falls back to entry 0 for
@@ -497,6 +515,8 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
 
     if (excDepthPerCpu[cpuSlot] > 0)
     {
+        brook::LastGaspFatal(brook::LastGaspCpu(), vector, frame->ip, frame->sp, cr2);
+        brook::LastGaspSetState(brook::lastgasp::State::FatalHalt, vector);
         // This CPU never runs again, so nothing here may depend on the
         // deferred tail being drained by a healthy machine.
         const char cpuDigit[2] = {static_cast<char>('0' + cpuSlot % 10), 0};
@@ -532,6 +552,8 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // before producing any output, so nothing overwrites the crash screen.
     if ((frame->cs & 3) == 0)
     {
+        brook::LastGaspFatal(brook::LastGaspCpu(), vector, frame->ip, frame->sp, cr2);
+        brook::LastGaspSetState(brook::lastgasp::State::Panic, vector);
         // Acquire the global panic-print lock.  If another CPU has already
         // started a kernel-fault dump, just halt silently — its dump is
         // the authoritative one and our concurrent output would garble it.
@@ -914,6 +936,15 @@ static bool DfProbePageMapped(uint64_t cr3val, uint64_t va)
 static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
 {
     __asm__ volatile("cli");
+    // Last gasp first (plain NT stores, no GS): if anything below faults, the
+    // CPU shuts down and only this survives.
+    {
+        uint64_t cr2Early;
+        __asm__ volatile("movq %%cr2, %0" : "=r"(cr2Early));
+        const uint32_t cpuEarly = brook::FaultGuardCpuFromIstAddress(reinterpret_cast<uint64_t>(&cr2Early));
+        brook::LastGaspFatal(cpuEarly, 8, frame->ip, frame->sp, cr2Early);
+        brook::LastGaspSetState(brook::lastgasp::State::FatalHalt, 8);
+    }
 
     uint32_t lapicId;
     __asm__ volatile("mov $1, %%eax; cpuid; shr $24, %%ebx; mov %%ebx, %0"
@@ -1091,8 +1122,9 @@ extern "C" void ExceptionStub128();
 bool brook::Ia32EntryArm()
 {
     GdtEnableCompatCode();
-    __atomic_store_n(&g_idt[0x80].typeAttr, uint8_t(0x8E | (3u << 5)), __ATOMIC_RELEASE);
+    // Shadow first: the fault guard's repair copies shadow -> live.
     __atomic_store_n(&g_idtShadow[0x80].typeAttr, uint8_t(0x8E | (3u << 5)), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_idt[0x80].typeAttr, uint8_t(0x8E | (3u << 5)), __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1142,6 +1174,10 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     // fault during a register dump). Retain this exception's original address.
     uint64_t cr2 = 0;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
+    // Kernel-mode #UD/#GP/#PF (user-copy faults included): vector + RIP breadcrumb.
+    if (!(ef->cs & 3))
+        brook::LastGaspVector(brook::LastGaspCpu(), static_cast<uint32_t>(vector),
+                              static_cast<uint32_t>(ef->errorCode), ef->rip);
 
     if(brook::RegisterTestException(ef,vector,cr2))return;
 

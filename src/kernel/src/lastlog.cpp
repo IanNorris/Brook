@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 // lastlog.cpp -- keep the kernel log tail and compat census on disk so the
 // previous boot's last seconds are readable after a hang and power cycle.
 //
@@ -326,6 +327,17 @@ int WriteRecord()
     if (t.used + 8192 < sizeof(g_text)) {
         t.str("== fault guard ==\n");
         t.used += FaultGuardFormat(g_text + t.used, 8192);
+        g_text[t.used] = 0;
+    }
+    // Last-gasp breadcrumbs: this boot's per-CPU state (<= one write interval
+    // old after a reset) and the previous boot's RAM report.
+    // The previous boot's report only rides the first few records (it is
+    // also in the boot klog), so the serial tail keeps its room.
+    const bool withPrevious = g_writes < 3;
+    const uint32_t gaspBudget = withPrevious ? 16384 : 4096;
+    if (t.used + gaspBudget < sizeof(g_text)) {
+        t.str("== last gasp ==\n");
+        t.used += LastGaspFormat(g_text + t.used, gaspBudget, withPrevious);
         g_text[t.used] = 0;
     }
     // The serial tail is a superset of the kernel log ring (KPrintf and
