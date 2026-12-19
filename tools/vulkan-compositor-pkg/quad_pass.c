@@ -499,7 +499,8 @@ static int quad_output_parse(const char *mode){
 }
 /* The optimal-output frame's output mode. A /tmp marker wins (switchable while Glass runs, read
  * once a second, like quad_fenced_copy), then BROOK_RENDER_NV_OUTPUT, then an /etc marker;
- * COPY when none is set. Called once per submission. */
+ * DIRECT when none is set (Ian, 19 Dec: T36 A/B, Glass job 2.0 -> 0.8 ms uncontended, visuals
+ * identical; an output DIRECT cannot use still falls back to COPY). Called once per submission. */
 static int quad_output_mode(BrookVkQuadPass *p){
     if(p->outputModeForced)return p->outputMode=p->outputModeForced-1;
     const uint64_t now=quad_now_ns();
@@ -511,7 +512,7 @@ static int quad_output_mode(BrookVkQuadPass *p){
     for(int i=0;i<3 && mode<0;++i)if(!access(tmp[i],F_OK))mode=i;
     if(mode<0)mode=quad_output_parse(getenv("BROOK_RENDER_NV_OUTPUT"));
     for(int i=0;i<3 && mode<0;++i)if(!access(etc[i],F_OK))mode=i;
-    if(mode<0)mode=QUAD_OUTPUT_COPY;
+    if(mode<0)mode=QUAD_OUTPUT_DIRECT;
     if(mode!=p->outputMode || !p->outputModeChecked)fprintf(stderr,"QUAD_OUTPUT_MODE mode=%s\n",quad_output_names[mode]);
     p->outputMode=mode;p->outputModeChecked=now?now:1;
     return mode;
