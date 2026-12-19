@@ -7,7 +7,11 @@
 // iteration is well above the best seen was disturbed (preempted or migrated) and is not "clean".
 // Each sample is a few milliseconds of one workgroup, spaced --interval-ms apart, so it can run
 // beside a game. --warm-ms first fills the GPU with the same loop so an idle GPU leaves its idle
-// clock before the measurement. See README.md.
+// clock before the measurement.
+//
+// --bandwidth [MiB] is a separate mode: a GPU-timestamped streaming copy through a device-local,
+// non-host-visible buffer (a compute copy and a vkCmdCopyBuffer), reported as GB/s of read plus
+// write traffic, which shows the memory clock the GPU is running at. See README.md.
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -16,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#include "bandwidth_spv.h"
 #include "clock_spv.h"
 #include "stats.h"
 
@@ -23,8 +28,13 @@
     fprintf(stderr, "GPU_CLOCK_ERROR %s = %d\n", #call, (int)r_); exit(2); } } while (0)
 
 enum { NvidiaVendor = 0x10de, MaxSamples = 4096, WarmGroups = 4096 };
+// --bandwidth: buffer size limits and default in MiB, the copy shader's workgroup size and element
+// size, the dispatch limit every Vulkan device supports, and the GPU time one sample should stay under.
+enum { BandwidthDefaultMiB = 256, BandwidthMinMiB = 16, BandwidthMaxMiB = 2048, CopyGroupSize = 256,
+       CopyElementBytes = 16, MaxGroupsX = 65535, BandwidthWarmRuns = 3 };
+static const double SampleLimitMs = 50.0;
 
-struct Options { int device; unsigned samples, intervalMs, timerCheckMs; double targetMs, warmMs; };
+struct Options { int device; unsigned samples, intervalMs, timerCheckMs, bandwidthMiB; double targetMs, warmMs; };
 struct Result { uint32_t start[2], end[2]; float sink; uint32_t padding; };
 struct Gpu {
     VkInstance instance; VkPhysicalDevice physical; VkDevice device; VkQueue queue;
@@ -39,7 +49,8 @@ struct Gpu {
 static void usage(void)
 {
     fprintf(stderr, "usage: brook-gpu-clock-probe [--samples N] [--interval-ms MS] [--target-ms MS]\n"
-                    "                             [--warm-ms MS] [--timer-check-ms MS] [--device INDEX]\n");
+                    "                             [--warm-ms MS] [--timer-check-ms MS] [--device INDEX]\n"
+                    "                             [--bandwidth [MiB]]\n");
     exit(1);
 }
 
@@ -54,6 +65,12 @@ static struct Options parse(int argc, char** argv)
         else if (!strcmp(argv[i], "--warm-ms") && v) o.warmMs = strtod(argv[++i], NULL);
         else if (!strcmp(argv[i], "--device") && v) o.device = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--timer-check-ms") && v) o.timerCheckMs = (unsigned)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--bandwidth")) {
+            // The size is optional: take the next argument only when it is a number.
+            o.bandwidthMiB = BandwidthDefaultMiB;
+            if (v && v[0] >= '0' && v[0] <= '9') o.bandwidthMiB = (unsigned)strtoul(argv[++i], NULL, 10);
+            if (o.bandwidthMiB < BandwidthMinMiB || o.bandwidthMiB > BandwidthMaxMiB) usage();
+        }
         else usage();
     }
     if (o.samples < 2 || o.samples > MaxSamples || o.targetMs <= 0.0 || o.warmMs < 0.0) usage();
@@ -104,7 +121,9 @@ static uint32_t memory_type(VkPhysicalDevice physical, uint32_t bits, VkMemoryPr
     fprintf(stderr, "GPU_CLOCK_ERROR no host-visible coherent memory\n"); exit(2);
 }
 
-static void setup(struct Gpu* g, int wanted)
+// Instance, device, queue, timestamp queries, command buffer and fence: shared by both modes.
+// The clock mode needs VK_KHR_shader_clock; the bandwidth mode does not.
+static void setup_device(struct Gpu* g, int wanted, int clock)
 {
     const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "brook-gpu-clock-probe", .apiVersion = VK_API_VERSION_1_1 };
@@ -116,14 +135,16 @@ static void setup(struct Gpu* g, int wanted)
     g->vendor = props.vendorID; g->driverVersion = props.driverVersion;
     g->periodNs = props.limits.timestampPeriod;
 
-    if (!has_extension(g->physical, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
+    if (clock && !has_extension(g->physical, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
         fprintf(stderr, "GPU_CLOCK_ERROR %s lacks VK_KHR_shader_clock\n", g->name); exit(3); }
-    VkPhysicalDeviceShaderClockFeaturesKHR clockFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR };
-    VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &clockFeatures };
-    vkGetPhysicalDeviceFeatures2(g->physical, &features);
-    printf("GPU_CLOCK_FEATURES subgroup_clock=%u device_clock=%u\n",
-           clockFeatures.shaderSubgroupClock, clockFeatures.shaderDeviceClock);
-    if (!clockFeatures.shaderSubgroupClock) { fprintf(stderr, "GPU_CLOCK_ERROR no shaderSubgroupClock\n"); exit(3); }
+    if (clock) {
+        VkPhysicalDeviceShaderClockFeaturesKHR clockFeatures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR };
+        VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &clockFeatures };
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        printf("GPU_CLOCK_FEATURES subgroup_clock=%u device_clock=%u\n",
+               clockFeatures.shaderSubgroupClock, clockFeatures.shaderDeviceClock);
+        if (!clockFeatures.shaderSubgroupClock) { fprintf(stderr, "GPU_CLOCK_ERROR no shaderSubgroupClock\n"); exit(3); }
+    }
 
     uint32_t nf = 0; vkGetPhysicalDeviceQueueFamilyProperties(g->physical, &nf, NULL);
     VkQueueFamilyProperties* families = calloc(nf, sizeof *families);
@@ -142,10 +163,28 @@ static void setup(struct Gpu* g, int wanted)
     VkPhysicalDeviceShaderClockFeaturesKHR enable = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
         .shaderSubgroupClock = VK_TRUE };
     const char* extensions[] = { VK_KHR_SHADER_CLOCK_EXTENSION_NAME };
-    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &enable,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = 1, .ppEnabledExtensionNames = extensions };
+    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = clock ? &enable : NULL,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = clock ? 1 : 0,
+        .ppEnabledExtensionNames = extensions };
     CHECK(vkCreateDevice(g->physical, &dci, NULL, &g->device));
     vkGetDeviceQueue(g->device, g->family, 0, &g->queue);
+
+    const VkQueryPoolCreateInfo qpi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+    CHECK(vkCreateQueryPool(g->device, &qpi, NULL, &g->queries));
+    const VkCommandPoolCreateInfo cpo = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g->family };
+    CHECK(vkCreateCommandPool(g->device, &cpo, NULL, &g->commandPool));
+    const VkCommandBufferAllocateInfo cba = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = g->commandPool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    CHECK(vkAllocateCommandBuffers(g->device, &cba, &g->commands));
+    const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    CHECK(vkCreateFence(g->device, &fci, NULL, &g->fence));
+}
+
+// The clock mode's result buffer and FMA pipeline.
+static void setup_clock(struct Gpu* g)
+{
 
     const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof(struct Result),
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
@@ -186,18 +225,6 @@ static void setup(struct Gpu* g, int wanted)
     const VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->set,
         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi };
     vkUpdateDescriptorSets(g->device, 1, &write, 0, NULL);
-
-    const VkQueryPoolCreateInfo qpi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
-    CHECK(vkCreateQueryPool(g->device, &qpi, NULL, &g->queries));
-    const VkCommandPoolCreateInfo cpo = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g->family };
-    CHECK(vkCreateCommandPool(g->device, &cpo, NULL, &g->commandPool));
-    const VkCommandBufferAllocateInfo cba = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = g->commandPool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-    CHECK(vkAllocateCommandBuffers(g->device, &cba, &g->commands));
-    const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    CHECK(vkCreateFence(g->device, &fci, NULL, &g->fence));
 }
 
 static void push(struct Gpu* g, uint32_t iterations, uint32_t record)
@@ -292,11 +319,244 @@ static void timer_check(struct Gpu* g, unsigned ms)
            fabs(ppm) <= boundPpm + 1000.0 ? "ok" : "MISMATCH");
 }
 
+// ---- --bandwidth mode ----
+
+struct Bandwidth {
+    VkBuffer buffer; VkDeviceMemory memory;
+    VkDeviceSize half;              // bytes copied per run: source is [0, half), destination [half, 2*half)
+    uint32_t elements, groups, mib;
+    uint32_t typeIndex, heapIndex; VkMemoryPropertyFlags typeFlags; VkMemoryHeapFlags heapFlags; VkDeviceSize heapSize;
+    int fallback;                   // no device-local type without HOST_VISIBLE: the first device-local one is used
+    VkDescriptorSetLayout setLayout; VkPipelineLayout layout; VkPipeline pipeline;
+    VkDescriptorPool pool; VkDescriptorSet set;
+};
+
+// A device-local memory type that is not host-visible (real VRAM, not the BAR window or system
+// memory) on a heap big enough; else, for CPU drivers such as lavapipe that have no such type, the
+// first device-local type, flagged as a fallback. -1 when neither exists.
+static int bandwidth_memory_type(VkPhysicalDevice physical, uint32_t bits, VkDeviceSize size, int* fallback)
+{
+    VkPhysicalDeviceMemoryProperties m; vkGetPhysicalDeviceMemoryProperties(physical, &m);
+    for (int pass = 0; pass < 2; ++pass)
+        for (uint32_t i = 0; i < m.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = m.memoryTypes[i].propertyFlags;
+            if (!(bits & (1u << i)) || !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+            if (pass == 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            if (m.memoryHeaps[m.memoryTypes[i].heapIndex].size < 2 * size) continue;
+            *fallback = pass;
+            return (int)i;
+        }
+    return -1;
+}
+
+// Allocates the buffer, halving the size on VK_ERROR_OUT_OF_DEVICE_MEMORY (a game may hold most
+// of VRAM) down to BandwidthMinMiB.
+static void bandwidth_alloc(struct Gpu* g, struct Bandwidth* b, unsigned mib)
+{
+    VkPhysicalDeviceMemoryProperties m; vkGetPhysicalDeviceMemoryProperties(g->physical, &m);
+    for (;; mib /= 2) {
+        if (mib < BandwidthMinMiB) { fprintf(stderr, "GPU_BANDWIDTH_ERROR no device-local memory for %u MiB\n", BandwidthMinMiB); exit(2); }
+        const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)mib << 20,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+        CHECK(vkCreateBuffer(g->device, &bci, NULL, &b->buffer));
+        VkMemoryRequirements req; vkGetBufferMemoryRequirements(g->device, b->buffer, &req);
+        const int type = bandwidth_memory_type(g->physical, req.memoryTypeBits, req.size / 2, &b->fallback);
+        if (type < 0) { fprintf(stderr, "GPU_BANDWIDTH_ERROR no device-local memory type\n"); exit(2); }
+        const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+            .memoryTypeIndex = (uint32_t)type };
+        const VkResult r = vkAllocateMemory(g->device, &mai, NULL, &b->memory);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            printf("GPU_BANDWIDTH_RETRY mib=%u result=%d (halving)\n", mib, (int)r);
+            vkDestroyBuffer(g->device, b->buffer, NULL);
+            continue;
+        }
+        CHECK(r);
+        CHECK(vkBindBufferMemory(g->device, b->buffer, b->memory, 0));
+        b->mib = mib; b->half = ((VkDeviceSize)mib << 20) / 2;
+        b->typeIndex = (uint32_t)type; b->typeFlags = m.memoryTypes[type].propertyFlags;
+        b->heapIndex = m.memoryTypes[type].heapIndex;
+        b->heapFlags = m.memoryHeaps[b->heapIndex].flags; b->heapSize = m.memoryHeaps[b->heapIndex].size;
+        return;
+    }
+}
+
+static void bandwidth_setup(struct Gpu* g, struct Bandwidth* b, unsigned mib)
+{
+    bandwidth_alloc(g, b, mib);
+    b->elements = (uint32_t)(b->half / CopyElementBytes);
+    const uint32_t needed = (b->elements + CopyGroupSize - 1) / CopyGroupSize;
+    b->groups = needed < MaxGroupsX ? needed : MaxGroupsX;
+
+    const VkDescriptorSetLayoutBinding bindings[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
+    const VkDescriptorSetLayoutCreateInfo sli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2, .pBindings = bindings };
+    CHECK(vkCreateDescriptorSetLayout(g->device, &sli, NULL, &b->setLayout));
+    const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) };
+    const VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &b->setLayout, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+    CHECK(vkCreatePipelineLayout(g->device, &pli, NULL, &b->layout));
+    const VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof bandwidth_spv, .pCode = bandwidth_spv };
+    VkShaderModule module; CHECK(vkCreateShaderModule(g->device, &smi, NULL, &module));
+    const VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                   .module = module, .pName = "main" }, .layout = b->layout };
+    CHECK(vkCreateComputePipelines(g->device, VK_NULL_HANDLE, 1, &cpi, NULL, &b->pipeline));
+    vkDestroyShaderModule(g->device, module, NULL);
+
+    const VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+    const VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size };
+    CHECK(vkCreateDescriptorPool(g->device, &dpi, NULL, &b->pool));
+    const VkDescriptorSetAllocateInfo dsa = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = b->pool, .descriptorSetCount = 1, .pSetLayouts = &b->setLayout };
+    CHECK(vkAllocateDescriptorSets(g->device, &dsa, &b->set));
+    // half is a multiple of 512 KiB, so the destination offset meets any minStorageBufferOffsetAlignment.
+    const VkDescriptorBufferInfo infos[2] = { { b->buffer, 0, b->half }, { b->buffer, b->half, b->half } };
+    const VkWriteDescriptorSet writes[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = b->set, .dstBinding = 0, .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[0] },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = b->set, .dstBinding = 1, .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[1] } };
+    vkUpdateDescriptorSets(g->device, 2, writes, 0, NULL);
+}
+
+enum BandwidthKind { FillRun, ComputeCopy, TransferCopy };
+
+// One submit: a timestamp, the copy, a timestamp. Returns the GPU ns between the two. The fence
+// wait before the next submit keeps runs from overlapping.
+static double bandwidth_run(struct Gpu* g, struct Bandwidth* b, enum BandwidthKind kind)
+{
+    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    CHECK(vkResetCommandBuffer(g->commands, 0));
+    CHECK(vkBeginCommandBuffer(g->commands, &begin));
+    vkCmdResetQueryPool(g->commands, g->queries, 0, 2);
+    vkCmdWriteTimestamp(g->commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->queries, 0);
+    if (kind == FillRun) {
+        vkCmdFillBuffer(g->commands, b->buffer, 0, VK_WHOLE_SIZE, 0x5a5a5a5au);   // first touch, and defined contents
+    } else if (kind == TransferCopy) {
+        const VkBufferCopy region = { 0, b->half, b->half };
+        vkCmdCopyBuffer(g->commands, b->buffer, b->buffer, 1, &region);
+    } else {
+        vkCmdBindPipeline(g->commands, VK_PIPELINE_BIND_POINT_COMPUTE, b->pipeline);
+        vkCmdBindDescriptorSets(g->commands, VK_PIPELINE_BIND_POINT_COMPUTE, b->layout, 0, 1, &b->set, 0, NULL);
+        vkCmdPushConstants(g->commands, b->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof b->elements, &b->elements);
+        vkCmdDispatch(g->commands, b->groups, 1, 1);
+    }
+    vkCmdWriteTimestamp(g->commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->queries, 1);
+    CHECK(vkEndCommandBuffer(g->commands));
+    const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g->commands };
+    CHECK(vkResetFences(g->device, 1, &g->fence));
+    CHECK(vkQueueSubmit(g->queue, 1, &submit, g->fence));
+    CHECK(vkWaitForFences(g->device, 1, &g->fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
+    uint64_t stamps[2];
+    CHECK(vkGetQueryPoolResults(g->device, g->queries, 0, 2, sizeof stamps, stamps, sizeof stamps[0],
+                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    return (double)((stamps[1] - stamps[0]) & g->timestampMask) * g->periodNs;
+}
+
+static double max_of(const double* v, unsigned n)
+{
+    double m = 0.0;
+    for (unsigned i = 0; i < n; ++i) if (v[i] > m) m = v[i];
+    return m;
+}
+
+static double median_copy(const double* v, unsigned n)
+{
+    double* t = calloc(n ? n : 1, sizeof *t);
+    memcpy(t, v, n * sizeof *t);
+    const double m = median(t, n);
+    free(t);
+    return m;
+}
+
+static void json_array(const char* name, const double* v, unsigned n)
+{
+    printf(",\"%s\":[", name);
+    for (unsigned i = 0; i < n; ++i) printf("%s%.2f", i ? "," : "", v[i]);
+    printf("]");
+}
+
+// Bytes moved per run are read + write (2 x half); bytes / ns is GB/s with GB = 1e9.
+static int bandwidth_main(struct Gpu* g, const struct Options* o)
+{
+    setup_device(g, o->device, 0);
+    printf("GPU_BANDWIDTH_PROBE device=\"%s\" vendor=0x%04x driver=0x%08x timestamp_period_ns=%.3f\n",
+           g->name, g->vendor, g->driverVersion, g->periodNs);
+    timer_check(g, o->timerCheckMs);
+    struct Bandwidth b; memset(&b, 0, sizeof b);
+    bandwidth_setup(g, &b, o->bandwidthMiB);
+    const int hostVisible = !!(b.typeFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    printf("GPU_BANDWIDTH_MEMORY type=%u flags=0x%x device_local=%d host_visible=%d heap=%u heap_mib=%llu "
+           "heap_flags=0x%x heap_device_local=%d fallback=%s\n",
+           b.typeIndex, (unsigned)b.typeFlags, !!(b.typeFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), hostVisible,
+           b.heapIndex, (unsigned long long)(b.heapSize >> 20), (unsigned)b.heapFlags,
+           !!(b.heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT), b.fallback ? "yes(no non-host-visible device-local type)" : "no");
+
+    // Warm-up: fill once, then at least BandwidthWarmRuns of each copy and, with --warm-ms,
+    // back-to-back copies for that long so an idle memory clock can ramp first.
+    bandwidth_run(g, &b, FillRun);
+    unsigned warmRuns = 0;
+    const double warmStart = cpu_ns();
+    while (warmRuns < BandwidthWarmRuns || (cpu_ns() - warmStart) < o->warmMs * 1e6) {
+        bandwidth_run(g, &b, ComputeCopy);
+        bandwidth_run(g, &b, TransferCopy);
+        ++warmRuns;
+    }
+    const double bytes = 2.0 * (double)b.half;
+    printf("GPU_BANDWIDTH_PLAN buffer_mib=%u copy_mib=%llu bytes_per_run=%.0f groups=%u warm_runs=%u samples=%u interval_ms=%u\n",
+           b.mib, (unsigned long long)(b.half >> 20), bytes, b.groups, warmRuns, o->samples, o->intervalMs);
+
+    static double compute[MaxSamples], transfer[MaxSamples];
+    double longestMs = 0.0;
+    for (unsigned i = 0; i < o->samples; ++i) {
+        const double cns = bandwidth_run(g, &b, ComputeCopy);
+        const double tns = bandwidth_run(g, &b, TransferCopy);
+        compute[i] = cns > 0.0 ? bytes / cns : 0.0;
+        transfer[i] = tns > 0.0 ? bytes / tns : 0.0;
+        if (cns / 1e6 > longestMs) longestMs = cns / 1e6;
+        if (tns / 1e6 > longestMs) longestMs = tns / 1e6;
+        printf("GPU_BANDWIDTH_SAMPLE i=%u compute_ns=%.0f copy_ns=%.0f compute_gbps=%.2f copy_gbps=%.2f\n",
+               i, cns, tns, compute[i], transfer[i]);
+        fflush(stdout);
+        if (i + 1 < o->samples) sleep_ms(o->intervalMs);
+    }
+    const double cP50 = median_copy(compute, o->samples), tP50 = median_copy(transfer, o->samples);
+    const double cMax = max_of(compute, o->samples), tMax = max_of(transfer, o->samples);
+    const int withinLimit = longestMs < SampleLimitMs;
+    printf("GPU_BANDWIDTH_SUMMARY compute_gbps_p50=%.2f compute_gbps_max=%.2f copy_gbps_p50=%.2f copy_gbps_max=%.2f "
+           "longest_run_ms=%.3f within_%.0fms=%s\n", cP50, cMax, tP50, tMax, longestMs, SampleLimitMs, withinLimit ? "yes" : "NO");
+
+    // One machine-readable line with everything above.
+    printf("GPU_BANDWIDTH_JSON {\"device\":\"");
+    for (const char* c = g->name; *c; ++c) { if (*c == '"' || *c == '\\') putchar('\\'); putchar(*c); }
+    printf("\",\"vendor\":%u,\"driver\":%u,\"buffer_mib\":%u,\"bytes_per_run\":%.0f,"
+           "\"memory\":{\"type\":%u,\"flags\":%u,\"host_visible\":%s,\"heap\":%u,\"heap_mib\":%llu,\"heap_flags\":%u,\"fallback\":%s},"
+           "\"samples\":%u,\"interval_ms\":%u,\"warm_runs\":%u,"
+           "\"compute_gbps_p50\":%.2f,\"compute_gbps_max\":%.2f,\"copy_gbps_p50\":%.2f,\"copy_gbps_max\":%.2f,"
+           "\"longest_run_ms\":%.3f,\"within_limit\":%s",
+           g->vendor, g->driverVersion, b.mib, bytes,
+           b.typeIndex, (unsigned)b.typeFlags, hostVisible ? "true" : "false", b.heapIndex,
+           (unsigned long long)(b.heapSize >> 20), (unsigned)b.heapFlags, b.fallback ? "true" : "false",
+           o->samples, o->intervalMs, warmRuns, cP50, cMax, tP50, tMax, longestMs, withinLimit ? "true" : "false");
+    json_array("compute_gbps", compute, o->samples);
+    json_array("copy_gbps", transfer, o->samples);
+    printf("}\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     const struct Options o = parse(argc, argv);
     struct Gpu g; memset(&g, 0, sizeof g);
-    setup(&g, o.device);
+    if (o.bandwidthMiB) return bandwidth_main(&g, &o);
+    setup_device(&g, o.device, 1);
+    setup_clock(&g);
     printf("GPU_CLOCK_PROBE device=\"%s\" vendor=0x%04x driver=0x%08x timestamp_period_ns=%.3f\n",
            g.name, g.vendor, g.driverVersion, g.periodNs);
     timer_check(&g, o.timerCheckMs);
