@@ -58,17 +58,25 @@ int main()
     assert(locator.Phase(true,2,0,20709)==0);
     assert(locator.Phase(false,2,0,40000)==0);
     assert(locator.Phase(true,3,0,40001)==0);
-    CursorImage located;
-    located.pixels[0]=0xffffffff;
-    AddCursorLocator(located,1,24);
+    static CursorImage image;
+    static CursorFrame located;
+    image.pixels[0]=0xffffffff;
+    ComposeCursorFrame(image,1,24,located);
     assert(located.hotX==35 && located.hotY==35);
-    assert(located.pixels[located.hotY*CursorCapacity+located.hotX]==0xffffffff);
-    assert(located.pixels[located.hotY*CursorCapacity+located.hotX-31]==0xffffffff);
-    assert(located.pixels[located.hotY*CursorCapacity+located.hotX-35]==0xff000000);
-    CursorImage hidpi;
-    hidpi.pixels[0]=0xff123456;
-    AddCursorLocator(hidpi,CursorLocator::PulseMs+1,48);
+    assert(located.pixels[located.hotY*CursorFrameCapacity+located.hotX]==0xffffffff);
+    assert(located.pixels[located.hotY*CursorFrameCapacity+located.hotX-31]==0xffffffff);
+    assert(located.pixels[located.hotY*CursorFrameCapacity+located.hotX-35]==0xff000000);
+    // Phase 0 is the plain image, at its own size and hotspot, and clears
+    // what the ring frame used.
+    ComposeCursorFrame(image,0,24,located);
+    assert(located.width==12 && located.height==16 && located.hotX==0 && located.hotY==0);
+    assert(located.pixels[0]==0xffffffff);
+    for (uint32_t i=1; i<CursorFrameCapacity*CursorFrameCapacity; ++i) assert(!located.pixels[i]);
+    static CursorImage hidpiImage;
+    static CursorFrame hidpi;
+    hidpiImage.pixels[0]=0xff123456;
+    ComposeCursorFrame(hidpiImage,CursorLocator::PulseMs+1,48,hidpi);
     assert(hidpi.hotX==42 && hidpi.hotY==42);
-    assert(hidpi.pixels[hidpi.hotY*CursorCapacity+hidpi.hotX]==0xff123456);
-    assert(hidpi.pixels[hidpi.hotY*CursorCapacity+hidpi.hotX-37]==0xffffffff);
+    assert(hidpi.pixels[hidpi.hotY*CursorFrameCapacity+hidpi.hotX]==0xff123456);
+    assert(hidpi.pixels[hidpi.hotY*CursorFrameCapacity+hidpi.hotX-37]==0xffffffff);
 }

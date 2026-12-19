@@ -215,7 +215,8 @@ static int g_presentFrame,g_asyncPresent,g_dependentPartial;
  * otherwise the pointer stays in every per-frame overlay capture. */
 static struct DesktopOverlayFrameState g_overlayDisplayed;static uint64_t g_overlayDisplayedTicket;
 static int g_overlayTracked=-1;
-static struct BrookDesktopOverlayCursorLarge g_cursorInfo;
+static struct BrookDesktopOverlayCursorFrame g_cursorInfo;
+static struct BrookDesktopOverlayCursorLarge g_cursorLarge;
 static struct BrookDesktopOverlayCursor g_cursorLegacy;
 static long g_presentingTicket;
 /* Change tracking: the state of the frame on screen (valid=0: unknown),
@@ -1533,7 +1534,14 @@ static int overlay_capture_deferred(int drm,struct RenderContext *ctx,uint32_t w
     }
     return 0;
 }
-/* Pointer layer state; prefer the wide record, with a fallback for older kernels. */
+/* Copies a smaller record's header into g_cursorInfo. */
+#define OVERLAY_CURSOR_HEADER(record) do{ \
+        g_cursorInfo.visible=(record).visible;g_cursorInfo.width=(record).width; \
+        g_cursorInfo.height=(record).height;g_cursorInfo.stride=(record).stride; \
+        g_cursorInfo.x=(record).x;g_cursorInfo.y=(record).y;g_cursorInfo.serial=(record).serial; \
+    }while(0)
+/* Pointer layer state; prefer the whole-frame record (room for the locator
+ * ring at the largest cursor), with fallbacks for older kernels. */
 static int overlay_cursor(int drm,struct RenderContext *ctx,struct DesktopOverlayCursorState *state,uint64_t *epoch){
     *epoch=0;
     *state=(struct DesktopOverlayCursorState){0};
@@ -1541,19 +1549,22 @@ static int overlay_cursor(int drm,struct RenderContext *ctx,struct DesktopOverla
     const uint64_t known=ctx->cursor.handle?ctx->cursorSerial:0;
     long result=syscall(BROOK_SYS_DESKTOP_OVERLAY,BROOK_DESKTOP_OVERLAY_CURSOR,0,&g_cursorInfo,sizeof(g_cursorInfo),known,BROOK_DESKTOP_CURSOR_PLANE_V3);
     const uint32_t *pixels=g_cursorInfo.pixels;
-    uint32_t limit=BROOK_DESKTOP_CURSOR_LARGE_MAX;
+    uint32_t limit=BROOK_DESKTOP_CURSOR_FRAME_MAX;
+    if(result<0 && errno==EINVAL){
+        result=syscall(BROOK_SYS_DESKTOP_OVERLAY,BROOK_DESKTOP_OVERLAY_CURSOR,0,&g_cursorLarge,sizeof(g_cursorLarge),known,BROOK_DESKTOP_CURSOR_PLANE_V3);
+        OVERLAY_CURSOR_HEADER(g_cursorLarge);
+        pixels=g_cursorLarge.pixels;limit=BROOK_DESKTOP_CURSOR_LARGE_MAX;
+    }
     if(result<0 && errno==EINVAL){
         result=syscall(BROOK_SYS_DESKTOP_OVERLAY,BROOK_DESKTOP_OVERLAY_CURSOR,0,&g_cursorLegacy,sizeof(g_cursorLegacy),known,BROOK_DESKTOP_CURSOR_PLANE_V3);
         if(result<0 && errno==EINVAL)
             result=syscall(BROOK_SYS_DESKTOP_OVERLAY,BROOK_DESKTOP_OVERLAY_CURSOR,0,&g_cursorLegacy,sizeof(g_cursorLegacy),known,0);
-        g_cursorInfo.visible=g_cursorLegacy.visible;g_cursorInfo.width=g_cursorLegacy.width;
-        g_cursorInfo.height=g_cursorLegacy.height;g_cursorInfo.stride=g_cursorLegacy.stride;
-        g_cursorInfo.x=g_cursorLegacy.x;g_cursorInfo.y=g_cursorLegacy.y;g_cursorInfo.serial=g_cursorLegacy.serial;
+        OVERLAY_CURSOR_HEADER(g_cursorLegacy);
         pixels=g_cursorLegacy.pixels;limit=BROOK_DESKTOP_CURSOR_MAX;
     }
     if(result<0)return -1;
     *epoch=(uint64_t)result;
-    const struct BrookDesktopOverlayCursorLarge *c=&g_cursorInfo;
+    const struct BrookDesktopOverlayCursorFrame *c=&g_cursorInfo;
     if(!c->visible || !c->width || !c->height || c->width>limit || c->height>limit || c->stride!=limit)return 0;
     if(!ctx->cursor.handle || c->serial!=known){
         const size_t bytes=(size_t)c->stride*c->height*sizeof(*pixels);

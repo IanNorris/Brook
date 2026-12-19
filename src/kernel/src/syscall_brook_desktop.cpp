@@ -790,7 +790,8 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
         return 0;
     }
     if(op==BROOK_DESKTOP_OVERLAY_CURSOR){
-        if(token || (length!=sizeof(BrookDesktopOverlayCursor) && length!=sizeof(BrookDesktopOverlayCursorLarge)))
+        if(token || (length!=sizeof(BrookDesktopOverlayCursor) && length!=sizeof(BrookDesktopOverlayCursorLarge) &&
+                     length!=sizeof(BrookDesktopOverlayCursorFrame)))
             return -EINVAL;
         const auto deliver=[&](auto* cursor) -> int64_t {
             CursorMotionBatch timing{};
@@ -804,9 +805,12 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
             return copied?int64_t(epoch):-EFAULT;
         };
         static_assert(offsetof(BrookDesktopOverlayCursor,pixels)==offsetof(BrookDesktopOverlayCursorLarge,pixels));
+        static_assert(offsetof(BrookDesktopOverlayCursor,pixels)==offsetof(BrookDesktopOverlayCursorFrame,pixels));
         void* cursor=kmalloc(length);
         if(!cursor)return -ENOMEM;
-        const int64_t result=length==sizeof(BrookDesktopOverlayCursorLarge)
+        const int64_t result=length==sizeof(BrookDesktopOverlayCursorFrame)
+            ?deliver(static_cast<BrookDesktopOverlayCursorFrame*>(cursor))
+            :length==sizeof(BrookDesktopOverlayCursorLarge)
             ?deliver(static_cast<BrookDesktopOverlayCursorLarge*>(cursor))
             :deliver(static_cast<BrookDesktopOverlayCursor*>(cursor));
         kfree(cursor);

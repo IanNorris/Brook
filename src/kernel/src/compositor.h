@@ -225,6 +225,7 @@ uint64_t CompositorOverlayGeneration();
 // Pixels are written only when knownSerial differs from the current serial.
 void CompositorOverlayCursor(struct ::BrookDesktopOverlayCursor& out,uint64_t knownSerial,struct ::CursorMotionBatch* timing = nullptr);
 void CompositorOverlayCursor(struct ::BrookDesktopOverlayCursorLarge& out,uint64_t knownSerial,struct ::CursorMotionBatch* timing = nullptr);
+void CompositorOverlayCursor(struct ::BrookDesktopOverlayCursorFrame& out,uint64_t knownSerial,struct ::CursorMotionBatch* timing = nullptr);
 DebugFrameSnapshot CompositorDebugFrameStatus(uint32_t token,uint64_t owner=0);
 int CompositorOverlayBands(uint32_t token,uint64_t owner,DesktopOverlayBands& bands);
 // Shell surface records of the same capture lease (overlay op 10).
