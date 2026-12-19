@@ -21,6 +21,9 @@
 //   bridge hardware nv-gsp perf sample [rm on|rm off|status]   the 1 Hz sampler behind
 //                                    /proc/brook_gpu (its RM part is off by default)
 //   bridge hardware nv-gsp perf levels <level> <domain-hex>   opt-in PERF_GET_LEVEL_INFO_V2 probe
+//   bridge hardware nv-gsp clk status           every clock/power/perf GET control the firmware
+//                                    exports, each with rm_status and time; absent families
+//                                    listed (nv_gsp_clk.h; read-only)
 //   bridge hardware nv-gsp vram dump <offset> <bytes> <path>   read-only: VRAM bytes through
 //                                    PRAMIN (4-byte aligned, <= 64 MiB, inside VRAM) in ~1 ms
 //                                    nv-aux holds, raw to <path>; JSON: bytes, FNV-1a, timings
@@ -68,6 +71,7 @@
 #include "nv_drm_slots.h"
 #include "nv_gpu_stats.h"
 #include "nv_gpu_telemetry.h"
+#include "nv_gsp_clk.h"
 #include "nv_perf_hold.h"
 #include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
@@ -2805,6 +2809,90 @@ void PerfLevelsVerb(uint32_t level, uint32_t mask) {
     KPrintf("nv-gsp: perf levels level %u mask 0x%x: %u calls, rm 0x%x\n", level, mask, done, api.status);
     o.send();
 }
+// `clk status` (nv_gsp_clk.h): one read of every clock/power/perf GET control this firmware
+// exports, each with its own ok, rm status and round-trip time, plus the die temperature and the
+// families that do not exist (so there is no RM MHz to read; tools/gpu-clock-probe measures it).
+// Read-only. Uses RM's internal client without `gr golden`, the scrub client with it, as `perf
+// status` does. No GET_LEVEL_INFO_V2 (opt-in `perf levels` only).
+void ClkStatusVerb() {
+    Out o; o.raw("{\"nv_gsp\":\"clk status\"");
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    const uint32_t pc = g_gr.up ? g_gr.scrub.base : g_static.h_internal_client;
+    const uint32_t ps = g_gr.up ? g_gr.scrub.base + grh::kSubdevice : g_static.h_internal_subdevice;
+    o.ks("client", g_gr.up ? "scrub" : "internal");
+    const int32_t temp = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+    // Each call: {"control","id","ok","rm_status","us", decoded fields...}
+    uint32_t calls = 0, failures = 0;
+    auto call = [&](const nvclk::Control& k, void* p, uint32_t bytes) {
+        const bool internal = k.client == nvclk::Client::Internal;
+        const uint64_t t0 = NowUs();
+        const bool ok = api.Control(internal ? g_static.h_internal_client : pc, internal ? g_static.h_internal_subdevice : ps, k.id, p, bytes);
+        if (calls++) o.raw(",");
+        if (!ok) ++failures;
+        o.raw("{"); o.ks("control", k.name); o.kh("id", k.id); o.kb("ok", ok); o.kh("rm_status", api.status);
+        o.kd("us", uint32_t(NowUs() - t0));
+        return ok;
+    };
+    o.k("controls"); o.raw("[");
+    for (uint32_t i = 0; i < nvclk::kControlCount; ++i) {
+        const nvclk::Control& k = nvclk::kControls[i];
+        switch (k.id) {
+        case nvclk::kCurrentPstate: {
+            uint32_t mask = 0;
+            if (call(k, &mask, sizeof(mask))) {
+                const int p = nvtelem::PstateIndex(mask);
+                o.kh("pstate_mask", mask); if (p >= 0) o.kd("pstate", uint32_t(p)); o.ks("hint", nvclk::PstateClockHint(p));
+            }
+            o.raw("}"); break;
+        }
+        case nvclk::kPowerState: case nvclk::kAuxPowerState: {
+            uint32_t v = ~0u;
+            if (call(k, &v, sizeof(v))) o.kd("power_state", v);
+            o.raw("}"); break;
+        }
+        case nvclk::kRatedTdpGet:
+            for (uint32_t cl = 0; cl < nvclk::kRatedTdpClients; ++cl) {
+                nvclk::RatedTdpParams t = nvclk::EncodeRatedTdp(cl);
+                if (call(k, &t, sizeof(t))) { o.ks("tdp_client", nvclk::RatedTdpClientName(cl)); o.ks("action", nvclk::RatedTdpActionName(t.input)); o.kd("vpstate_type", t.vPstateType); }
+                o.raw("}");
+            }
+            break;
+        case nvclk::kBusInfoV2: {
+            nvclk::BusInfoParams b; nvclk::EncodeBusInfo(b);
+            if (call(k, &b, sizeof(b))) { o.kh("link_ctrl_status", b.e[0].data); o.kd("link_gts_x10", nvclk::LinkGts10(b.e[0].data)); o.kd("link_width", nvclk::LinkWidth(b.e[0].data)); o.kh("link_caps", b.e[1].data); o.kh("gen_info", b.e[2].data); }
+            o.raw("}"); break;
+        }
+        case nvclk::kPmgrModuleInfo: {
+            nvclk::PmgrModuleInfoParams m{}; m.moduleId = ~0u;
+            if (call(k, &m, sizeof(m))) { o.kh("module_id", m.moduleId); o.kd("nvswitch_support", m.nvswitchSupport); }
+            o.raw("}"); break;
+        }
+        case nvclk::kBoostSyncInfo: {
+            nvclk::BoostSyncInfoParams bs{};
+            if (call(k, &bs, sizeof(bs))) { o.kd("hysteresis_us", uint32_t(bs.hysteresisus)); o.kb("hysteresis_enable", bs.bHysteresisEnable); o.kb("sli_boost_sync_enable", bs.bSliGpuBoostSyncEnable); }
+            o.raw("}"); break;
+        }
+        default: break;
+        }
+    }
+    o.raw("]");
+    NvAuxRelease(lock);
+    o.kd("calls", calls); o.kd("failures", failures);
+    if (temp != nvtelem::kNoTemp) o.kd("temp_mc", uint32_t(temp < 0 ? 0 : temp)); else o.ks("temp_mc", "unknown");
+    o.k("absent"); o.raw("[");
+    for (uint32_t i = 0; i < nvclk::kAbsentCount; ++i) { if (i) o.raw(","); o.str(nvclk::kAbsent[i]); }
+    o.raw("]");
+    o.ks("clocks", "no RM control on GSP-RM 570.144 TU10x returns a live clock; measure with brook-gpu-clock-probe");
+    KPrintf("nv-gsp: clk status: %u calls, %u failed\n", calls, failures);
+    o.send();
+}
 void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost public (PERF_BOOST)
     Out o; o.raw("{\"nv_gsp\":\"perf\"");
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
@@ -5104,6 +5192,7 @@ bool NvGspHandle(const char* command) {
     }
     else if (!strncmp(verb, "nocat ", 6)) { uint32_t k = 0; for (const char* q = verb + 6; *q >= '0' && *q <= '9'; ++q) k = k * 10 + uint32_t(*q - '0'); NocatVerb(k); }
     else if (!strcmp(verb, "perf status")) PerfVerb(0);
+    else if (!strcmp(verb, "clk status") || !strcmp(verb, "clk")) ClkStatusVerb();
     else if (!strncmp(verb, "perf watch", 10)) {
         uint32_t v[2] = {250, 15}; int k = -1; const char* p = verb + 10;
         while (*p && k < 2) { while (*p == ' ') ++p; if (*p >= '0' && *p <= '9') { ++k; if (k < 2) { v[k] = 0; while (*p >= '0' && *p <= '9') v[k] = v[k] * 10 + uint32_t(*p++ - '0'); } } else break; }
