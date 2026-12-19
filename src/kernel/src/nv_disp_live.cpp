@@ -1116,7 +1116,7 @@ bool Presenter1OnLocked(){
        g_glassCopyHead==1 || g_glassUncertainHead==1 || !g_presenter[0].active||!g_driver.Live(0))return false;
     if(!g_driver.Live(1)){
         if(!(g_head.st.live||g_head.st.paused)&&!ConfigureHead())return false;
-        if(!g_driver.Up1())return false;
+        if(!g_driver.Up1(true))return false;   // C and D black before head 1 shows them
     }
     auto& f=g_driver.f[1];
     if(!MapPresenter(p,f,g_driver.HeadOneThird(f.surf[0]))){KPrintf("nv-display: head 1 BAR1 mapping failed\n");(void)g_driver.Down1();return false;}

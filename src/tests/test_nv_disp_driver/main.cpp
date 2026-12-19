@@ -137,6 +137,32 @@ static void TestPausedLinkKeepsSiblingLive() {
     }
 }
 
+// 19 Dec RTX boot after a reset: head 1 must never scan out the bring-up test
+// patterns or uninitialised VRAM. The desktop's Up1(true) fills C black before the
+// window UPDATE shows it, and D black before any flip; `driver up 1` keeps the patterns.
+static void TestHead1BlankBeforeShow(){
+    for(const bool blank:{true,false}){
+        DRig g;
+        assert(g.d->Up0()&&g.d->Up1(blank));
+        const Surface c=g.r1->win.surf,dd=NvDisplayDriver<HBackend>::Second(c);
+        const HBackend::Fill* fc=nullptr;const HBackend::Fill* fd=nullptr;
+        for(const auto& f:g.b.fills){if(f.vram==c.vram)fc=&f;if(f.vram==dd.vram)fd=&f;}
+        assert(fc&&fd);
+        // Before the show: window 2 was not yet scanning out C.
+        assert(fc->iso==0||fc->offset!=uint32_t(c.vram>>8));
+        assert(g.Arm(3,c57e::SET_CONTEXT_DMA_ISO0)==kHandleIsoPitch&&g.Arm(3,c57e::SET_OFFSET0)==uint32_t(c.vram>>8));
+        // D is filled while C is still the front buffer.
+        assert(fd->offset==uint32_t(c.vram>>8)&&g.d->f[1].front==0);
+        if(blank){
+            assert(fc->colour==kHeadBlank&&fc->marker==kHeadBlank&&fc->lines==0);
+            assert(fd->colour==kHeadBlank&&fd->marker==kHeadBlank&&fd->lines==0);
+        }else{
+            assert(fc->colour==kHeadFill&&fc->marker==kHeadMarker&&fc->lines==kHeadMarkerLines);
+            assert(fd->colour==kFillD);
+        }
+        assert(g.d->Down1()&&g.d->Down0());
+    }
+}
 static void TestBothOutputs(){
     for(int order=0;order<2;++order){
         DRig g;
@@ -1918,7 +1944,7 @@ int main(){
     TestCaptureTimeoutDoesNotInterruptPresent();
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
-    TestOutput0();TestBothOutputs();TestDirectClientAndSibling(false);TestDirectClientAndSibling(true);
+    TestOutput0();TestHead1BlankBeforeShow();TestBothOutputs();TestDirectClientAndSibling(false);TestDirectClientAndSibling(true);
     TestDirectLiveAdmission();TestDirectProvenance();TestDirectStandbyBeforeFirstClient();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();
     puts("test_nv_disp_driver: ok");return 0;

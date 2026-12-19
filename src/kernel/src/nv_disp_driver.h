@@ -117,9 +117,14 @@ template<typename B> struct NvDisplayDriver{
     }
 
     // ---- output 1: head-1 enable + window 2 attach, then the flipper owns window 2
-    bool Up1(){
+    // blank (the desktop's head 1): C and D are black before the window shows C or
+    // anything flips to D, so the monitor never scans out the test patterns or
+    // uninitialised VRAM. Without it (`driver up 1`) they keep the visible patterns.
+    bool Up1(bool blank=false){
         if(Live(1))return true;
         ShareConfig();r1->quiet=true;r1->coexist=true;r1->winExternal=false;
+        r1->win.fill=blank?kHeadBlank:kHeadFill;r1->win.marker=blank?kHeadBlank:kHeadMarker;
+        r1->win.markerLines=blank?0:kHeadMarkerLines;
         r1->Preflight();
         if(!r1->st.preflightOk){Msg("up1","head1 preflight refused");out[1]=OutState::Failed;return false;}
         r1->Enable(true,~0u,false,0);
@@ -129,7 +134,8 @@ template<typename B> struct NvDisplayDriver{
         r1->winExternal=true;
         const Surface c=r1->win.surf,dd=Second(c);
         // D gets a different pattern from C (orange, black bar) so head-1 flips are visible.
-        b->fill(dd.vram,uint32_t(uint64_t(dd.pitch)*dd.height),dd.pitch,kFillD,kFillDMarker,kHeadMarkerLines);
+        b->fill(dd.vram,uint32_t(uint64_t(dd.pitch)*dd.height),dd.pitch,blank?kHeadBlank:kFillD,
+                blank?kHeadBlank:kFillDMarker,blank?0:kHeadMarkerLines);
         f[1].Init(b,kDriverWindow[1],1,r1->win.pushVram,r1->win.showEnd,c,dd,0);
         out[1]=OutState::Live;++ups[1];Msg("up1","head 1 flips live (window 2, buffers C, D)");return true;
     }

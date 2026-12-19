@@ -5134,6 +5134,54 @@ static void CompositorDrawClock()
     MarkDirtyRows(y, y + lineH + 2);
 }
 
+// The boot splash in legacy mode, on every output of the back buffer
+// (19 Dec RTX photo: during the 5-minute BROOK_SYSTEM check head 1 showed the
+// union buffer's never-painted pixels as noise, and head 0 a stale uptime
+// clock over the splash). Repaints in full when the buffer or the outputs
+// change, else only the bar and text rows when the splash text changes.
+// Returns false when there is no splash to draw (the clock is drawn then).
+static bool CompositorDrawBootSplash()
+{
+    if (!BootLogoActive() || !g_backBuffer || !g_deskWidth || !g_deskHeight) return false;
+    struct Shown {
+        uint32_t* buffer; uint32_t width, height, stride, outputs;
+        OutputRect rects[OutputMax];
+        bool operator==(const Shown& o) const {
+            if (buffer != o.buffer || width != o.width || height != o.height || stride != o.stride ||
+                outputs != o.outputs) return false;
+            for (uint32_t i = 0; i < outputs; ++i) if (!(rects[i] == o.rects[i])) return false;
+            return true;
+        }
+    };
+    static Shown shown{};
+    static uint64_t shownKey = 0;
+    Shown now{g_backBuffer, g_deskWidth, g_deskHeight, g_backBufStride, g_deskOutputCount, {}};
+    for (uint32_t i = 0; i < g_deskOutputCount; ++i) now.rects[i] = g_deskOutputs[i];
+    const uint64_t tick = ApicTickCount();
+    const uint64_t key = BootLogoDisplayKey(tick);
+    const bool full = !(now == shown);
+    if (!full && key == shownKey) return true;
+    if (full) {
+        // Pixels outside every output (and the whole buffer before the
+        // first paint) are black, not whatever the allocation held.
+        for (uint32_t y = 0; y < g_deskHeight; ++y)
+            memset(g_backBuffer + uint64_t(y) * g_backBufStride, 0, uint64_t(g_deskWidth) * 4);
+    }
+    const OutputRect whole{0, 0, g_deskWidth, g_deskHeight};
+    const uint32_t n = g_deskOutputCount ? g_deskOutputCount : 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const OutputRect& o = g_deskOutputCount ? g_deskOutputs[i] : whole;
+        if (!o.w || !o.h || o.x < 0 || o.y < 0 || o.right() > g_deskWidth || o.bottom() > g_deskHeight) continue;
+        const auto rows = BootLogoRender(g_backBuffer + uint64_t(o.y) * g_backBufStride + uint32_t(o.x),
+                                         o.w, o.h, g_backBufStride, full, tick);
+        if (rows.end > rows.first) MarkDirtyRect(o.x, o.y + int64_t(rows.first), o.right(), o.y + int64_t(rows.end));
+    }
+    if (full) MarkAllDirty();
+    shown = now;
+    shownKey = key;
+    return true;
+}
+
 // Base64-encode an RGB frame (from a BGRA/XRGB pixel buffer with `stride`
 // pixels per row) over serial, delimited by `TAG BEGIN w h` / `TAG END` so the
 // host can extract + decode it to a PNG. Gives in-guest visual verification
@@ -5953,6 +6001,10 @@ const uint32_t* CompositorPresentSource(uint32_t* stridePixels)
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
         // Keep what the primary already shows; the rest is repainted below.
+        // Start from black: a legacy-mode frame (boot splash, disk check)
+        // may present before anything paints the new outputs' area.
+        if(buffer!=g_backBuffer && spans)
+            for(uint32_t y=0;y<h;++y)memset(buffer+uint64_t(y)*stride,0,uint64_t(w)*4);
         if(buffer!=g_backBuffer && g_backBuffer){
             const uint32_t copyW=g_deskWidth<w?g_deskWidth:w,copyH=g_deskHeight<h?g_deskHeight:h;
             for(uint32_t y=0;y<copyH;++y)
@@ -6652,8 +6704,10 @@ static void CompositorLoop()
         DisplayPrepareCursor(nullptr, 0, 0);
     }
 
-    // Draw uptime clock overlay (only in legacy/non-WM mode — WM uses taskbar clock).
-    if (!WmIsActive())
+    // Legacy/non-WM mode: the boot splash on every output while it is up (a
+    // long boot-time disk check runs here), otherwise the uptime clock (the WM
+    // uses the taskbar clock).
+    if (!WmIsActive() && !CompositorDrawBootSplash())
         CompositorDrawClock();
 
     // Present. GPU mode composites window content on the GPU and presents the

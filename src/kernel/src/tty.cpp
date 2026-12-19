@@ -68,6 +68,7 @@ static uint32_t   g_fgColor           = 0x00E0E0E0; // light grey
 static uint32_t   g_bgColor           = 0x001E2736; // Solarized-ish dark bg
 
 static bool       g_displaySuppressed = false;      // when true, skip FB writes
+static bool       g_regionClearPending = false;     // TtySetRegion ran while suppressed
 
 // Region — the sub-rectangle of the framebuffer the TTY renders into.
 // Defaults to the entire framebuffer after TtyInit().
@@ -623,14 +624,34 @@ void TtySetRegion(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
         g_regionW = w;
         g_regionH = h;
         RecalcRegion();
-        dirty = ClearFramebufferRegion();
+        // Under the boot splash the region stays unpainted until text may show
+        // (19 Dec: the 6-line status region was a TTY-coloured band across the
+        // bottom of the splash for the whole boot-time disk check).
+        if (TtyDisplaySuppressed()) {
+            __atomic_store_n(&g_regionClearPending, true, __ATOMIC_RELEASE);
+            dirty = false;
+            g_curX = 0;
+            g_curY = 0;
+        } else {
+            __atomic_store_n(&g_regionClearPending, false, __ATOMIC_RELEASE);
+            dirty = ClearFramebufferRegion();
+        }
     }
     if (dirty) CompositorMarkDirty();
 }
 
 void TtySuppressDisplay(bool suppress)
 {
-    __atomic_store_n(&g_displaySuppressed,suppress || SessionLocked(),__ATOMIC_RELEASE);
+    const bool suppressed = suppress || SessionLocked();
+    __atomic_store_n(&g_displaySuppressed,suppressed,__ATOMIC_RELEASE);
+    if (suppressed || !__atomic_exchange_n(&g_regionClearPending, false, __ATOMIC_ACQ_REL)) return;
+    bool dirty;
+    {
+        TtyFramebufferUser user;
+        if (!user) return;
+        dirty = ClearFramebufferRegion();
+    }
+    if (dirty) CompositorMarkDirty();
 }
 
 bool TtyDisplaySuppressed(){return __atomic_load_n(&g_displaySuppressed,__ATOMIC_ACQUIRE);}

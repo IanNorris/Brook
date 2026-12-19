@@ -850,9 +850,13 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
 // CSC / composition values), full image state, window-only UPDATE (interval 0).
 constexpr uint32_t kHeadWindowPushOff=0x13000;               // from instVram (after the sync page)
 constexpr uint32_t kHeadFill=0xff1060a0,kHeadMarker=0xffffffff,kHeadMarkerLines=216; // blue, white bar
+constexpr uint32_t kHeadBlank=0xff000000;   // the boot splash background (black)
 struct HeadWindow{Push ring;uint32_t showEnd=0,hideEnd=0;Surface surf{};uint64_t pushVram=0;
     uint32_t replayVal[kReplayCount]{};uint32_t initCtl=0,initPb[4]{};uint32_t win0Iso=0;
-    bool checkWin0Iso=true;};   // false under the resident driver: head 0 flips window 0 meanwhile
+    bool checkWin0Iso=true;   // false under the resident driver: head 0 flips window 0 meanwhile
+    // The surface fill written before the window UPDATE puts it on screen: the blue
+    // test pattern for `head1 show`, black for the desktop (NvDisplayDriver::Up1(true)).
+    uint32_t fill=kHeadFill,marker=kHeadMarker,markerLines=kHeadMarkerLines;};
 inline Surface HeadSurface(const HeadConfig& c){
     const Surface& b=c.base.surf[1];const uint64_t bytes=uint64_t(b.pitch)*b.height,two=2ull<<20;
     return Surface{b.vram+((bytes+two-1)&~(two-1)),b.width,b.height,b.pitch,b.format};}
@@ -892,8 +896,9 @@ inline void BuildHeadWindowShow(const HeadConfig& c,const HeadWindow& w,Plan& p)
     p.Add(Op::ExpectOr,RegChnStatus(ch),kWinStateMask,0,0,"window STATE DEALLOC (0) or UNCONNECTED (1)",0,kWinUnconnected);
     p.Add(Op::Expect,kRegExcWin,1u<<c.window,0,0,"no window exception latched");
     AddHeadWindowGuards(p,c,w);
-    p.Add(Op::SurfFill,0,w.surf.pitch,uint32_t(uint64_t(w.surf.pitch)*w.surf.height),0,"head-1 surface: blue + white bar (BAR1)",w.surf.vram,
-          kHeadFill,kHeadMarker,kHeadMarkerLines);
+    p.Add(Op::SurfFill,0,w.surf.pitch,uint32_t(uint64_t(w.surf.pitch)*w.surf.height),0,
+          w.fill==kHeadBlank&&w.marker==kHeadBlank?"head-1 surface: black (BAR1)":"head-1 surface: blue + white bar (BAR1)",w.surf.vram,
+          w.fill,w.marker,w.markerLines);
     p.Add(Op::VramCopy,uint32_t(Blob::WndwPush),kPushBytes,0,0,"head-1 window pushbuffer",w.pushVram);
     p.Add(Op::VramWrite,0,~0u,kNtfyNotBegun,0,"window notifier NOT_BEGUN",c.base.syncVram+WindowNtfyOffset(c.window,0));
     p.Add(Op::Fence,0,0,0,0,"sfence");

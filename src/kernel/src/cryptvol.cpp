@@ -1,5 +1,6 @@
 // BRKVOL1 encrypted data volumes, kernel side. See cryptvol.h and
 // docs/brkvol1-format.md. Compiled only with BROOK_VOLUME_ENCRYPTION.
+#include "boot_logo.h"
 #include "cryptvol.h"
 #include "cryptvol_desktop.h"
 #include "desktop_identity.h"
@@ -632,7 +633,10 @@ void CheckThread(void* arg) {
     auto& v = g_volumes[index];
     const uint64_t began = CipherClockNs();
     v.checkState = "running";
+    // Only unclean volumes are checked: a recovery on the boot splash.
+    const int splash = BootLogoActivityBegin("Checking encrypted volume", true);
     auto finish = [&](const char* state, bool readOnly, const char* why, int code) {
+        BootLogoActivityEnd(splash);
         const uint64_t ended = CipherClockNs();
         v.checkMs = ended >= began ? (ended - began) / 1000000 : 0;
         v.checkState = state;

@@ -278,6 +278,8 @@ void DisplayPollModeHints() {}
 void WmApplyDisplaySize(uint32_t, uint32_t) {}
 uint64_t DisplayGetFramebufferPhys(){return 0;}
 bool BootLogoActive(){return false;}
+uint64_t BootLogoDisplayKey(uint64_t){return 0;}
+BootLogoRows BootLogoRender(uint32_t*,uint32_t,uint32_t,uint32_t,bool,uint64_t){return {};}
 bool TtyDisplaySuppressed(){return ttySuppressed;}
 void TtySuppressDisplay(bool suppress){ttySuppressed=suppress;}
 bool DisplayPowerSetIdle(uint32_t timeout){screenIdleDisabled=!timeout;return true;}
