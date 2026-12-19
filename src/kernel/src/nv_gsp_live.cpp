@@ -72,6 +72,7 @@
 #include "nv_gpu_stats.h"
 #include "nv_gpu_telemetry.h"
 #include "nv_gsp_clk.h"
+#include "nv_gsp_boost.h"
 #include "nv_perf_hold.h"
 #include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
@@ -3147,6 +3148,193 @@ void PerfHoldVerb(const char* arg) {
     o.kb("gr_up", g_gr.up);   // requests wait for the GR golden context (the scrubber scope's subdevice)
     o.send();
 }
+// ---- 19 Dec boost controls (nv_gsp_boost.h; T37 run plan in brook-inbox T37-claude/README.md) ----
+// `perf tdp [status]` reads the RATED_TDP arbiter's five client actions. `perf tdp <client>
+// <action> [rated|turbo] [seconds]` sets one of the GLOBAL/OS/PROFILE clients, records the
+// action it replaces and arms an expiry; `perf tdp restore` (or the nv_perf_tdp worker, at the
+// expiry) puts every changed client back. `perf boost cuda [seconds]`, `perf boost cuda clear`
+// and `perf boost public clear` are PERF_BOOST requests from the CUDA client and a clear of the
+// plain client. All of these run only from these verbs: nothing at boot, from a marker or from a
+// poller, nothing persisted (GSP-RM's own memory; a reboot clears it). Every reply carries each
+// call's rm_status and a GET_CURRENT_PSTATE readback.
+nvboost::TdpUndo g_tdpUndo;   // g_busy held
+bool g_tdpWorkerStarted = false;
+
+// The RM client pair for these public controls: the scrub client after `gr golden`, else RM's
+// internal client (as `clk status`). The RATED_TDP arbiter is per GPU, not per RM client.
+void BoostClientPair(uint32_t& hc, uint32_t& hs) {
+    hc = g_gr.up ? g_gr.scrub.base : g_static.h_internal_client;
+    hs = g_gr.up ? g_gr.scrub.base + grh::kSubdevice : g_static.h_internal_subdevice;
+}
+bool TdpGet(LiveRmApi& api, uint32_t hc, uint32_t hs, uint32_t client, uint32_t& input, uint32_t& status) {
+    nvboost::RatedTdpControl t = nvboost::EncodeTdpGet(client);
+    const bool ok = api.Control(hc, hs, nvboost::kRatedTdpGetControl, &t, sizeof(t));
+    status = api.status; input = t.input;
+    return ok;
+}
+void OutTdpClient(Out& o, uint32_t client, bool ok, uint32_t status, uint32_t input) {
+    o.raw("{"); o.ks("tdp_client", nvboost::TdpClientName(client)); o.kb("ok", ok); o.kh("rm_status", status);
+    if (ok) { o.kd("input", input); o.ks("action", nvboost::TdpActionName(input)); }
+    o.kb("changed_by_brook", g_tdpUndo.touched[client]);
+    if (g_tdpUndo.touched[client]) { o.ks("original", nvboost::TdpActionName(g_tdpUndo.original[client]));
+        o.ks("requested", nvboost::TdpActionName(g_tdpUndo.current[client])); o.ks("requested_vpstate", nvboost::TdpVpstateName(g_tdpUndo.vpstate[client])); }
+    o.raw("}");
+}
+void OutTdpRestoreIn(Out& o) {
+    const uint64_t now = NowUs() / 1000;
+    if (!g_tdpUndo.deadline_ms) o.ks("auto_restore", "none");
+    else o.kd("auto_restore_in_s", g_tdpUndo.deadline_ms > now ? (g_tdpUndo.deadline_ms - now) / 1000 : 0);
+}
+// Puts every changed client back. Callers hold g_busy and the nv-aux lock. Returns failures.
+uint32_t TdpRestoreLocked(LiveRmApi& api, uint32_t hc, uint32_t hs, Out* o) {
+    uint32_t failures = 0, n = 0;
+    if (o) { o->k("restored"); o->raw("["); }
+    for (uint32_t c = 0; c < nvboost::kTdpClientCount; ++c) {
+        if (!g_tdpUndo.touched[c]) continue;
+        nvboost::RatedTdpControl t = g_tdpUndo.RestoreFor(c);
+        const uint32_t to = t.input;
+        const bool ok = api.Control(hc, hs, nvboost::kRatedTdpSetControl, &t, sizeof(t));
+        const uint32_t st = api.status;
+        if (ok) g_tdpUndo.Forget(c); else ++failures;
+        if (o) { if (n) o->raw(","); o->raw("{"); o->ks("tdp_client", nvboost::TdpClientName(c)); o->ks("to", nvboost::TdpActionName(to));
+                 o->kb("ok", ok); o->kh("rm_status", st); o->raw("}"); }
+        ++n;
+        KPrintf("nv-gsp: perf tdp restore %s -> %s: %s (rm 0x%x)\n", nvboost::TdpClientName(c), nvboost::TdpActionName(to), ok ? "ok" : "FAILED", st);
+    }
+    if (o) o->raw("]");
+    return failures;
+}
+// The expiry worker (created on the first change): once a second, if the deadline has passed,
+// restore under g_busy and nv-aux. A failed restore retries 10 s later. If RM has stopped, the
+// requests went with it, so the record is dropped.
+void TdpRestoreThread(void*) {
+    constexpr uint64_t kRetryMs = 10000;
+    for (;;) {
+        SchedulerSleepMs(1000);
+        if (!g_tdpUndo.Expired(NowUs() / 1000)) continue;   // racy read; rechecked under g_busy
+        bool mine = false;
+        for (int tries = 0; tries < 10 && !(mine = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++tries) SchedulerSleepMs(20);
+        if (!mine) continue;
+        const uint64_t now = NowUs() / 1000;
+        if (g_tdpUndo.Expired(now)) {
+            if (!g_rmRunning || !g_rm || g_finiDone || !g_staticValid) {
+                g_tdpUndo = nvboost::TdpUndo{};
+                KPrintf("nv-gsp: perf tdp: RM stopped, restore record dropped\n");
+            } else {
+                NvAuxLock* lock = NvAuxSharedLock();
+                const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+                if (c && NvAuxTryAcquire(lock)) {
+                    RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
+                    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+                    alignas(8) static uint8_t scratch[kRmApiBuf];
+                    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+                    uint32_t hc, hs; BoostClientPair(hc, hs);
+                    const uint32_t failed = TdpRestoreLocked(api, hc, hs, nullptr);
+                    g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
+                    NvAuxRelease(lock);
+                    if (failed) g_tdpUndo.deadline_ms = now + kRetryMs;
+                    KPrintf("nv-gsp: perf tdp: expiry restore, %u failed\n", failed);
+                } else g_tdpUndo.deadline_ms = now + 1000;   // nv-aux busy: next second
+            }
+        }
+        __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    }
+}
+bool EnsureTdpWorker() {
+    if (g_tdpWorkerStarted) return true;
+    auto* thread = KernelThreadCreate("nv_perf_tdp", TdpRestoreThread, nullptr, 3);
+    if (!thread) return false;
+    g_tdpWorkerStarted = true;
+    SchedulerAddProcess(thread);
+    return true;
+}
+void PerfTdpVerb(const char* arg) {
+    Out o; o.raw("{\"nv_gsp\":\"perf tdp\"");
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
+    const bool status = !*arg || !strcmp(arg, "status");
+    const bool restore = !strcmp(arg, "restore");
+    nvboost::TdpRequest req{};
+    if (!status && !restore) {
+        if (const char* why = nvboost::ParseTdpSet(arg, req)) { o.ks("refused", why); o.send(); return; }
+        // The worker must exist before anything changes, or a forgotten request would never expire.
+        if (!EnsureTdpWorker()) { o.ks("refused", "could not start the nv_perf_tdp restore worker"); o.send(); return; }
+    }
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    uint32_t hc, hs; BoostClientPair(hc, hs);
+    o.ks("client", g_gr.up ? "scrub" : "internal");
+    if (restore) {
+        o.ks("mode", "restore");
+        o.kd("failures", TdpRestoreLocked(api, hc, hs, &o));
+    } else if (!status) {
+        o.ks("mode", "set");
+        o.ks("tdp_client", nvboost::TdpClientName(req.client)); o.ks("action", nvboost::TdpActionName(req.action));
+        o.ks("vpstate", nvboost::TdpVpstateName(req.vpstate)); o.kd("seconds", req.seconds); o.ks("effect", nvboost::TdpActionEffect(req.action));
+        uint32_t before = 0, before_st = 0;
+        const bool before_ok = TdpGet(api, hc, hs, req.client, before, before_st);
+        o.kb("before_ok", before_ok); o.kh("before_rm_status", before_st); if (before_ok) o.ks("before", nvboost::TdpActionName(before));
+        nvboost::RatedTdpControl t = nvboost::EncodeTdpSet(req);
+        const bool ok = api.Control(hc, hs, nvboost::kRatedTdpSetControl, &t, sizeof(t));
+        const uint32_t st = api.status;
+        o.kb("set_ok", ok); o.kh("rm_status", st);
+        uint32_t after = 0, after_st = 0;
+        const bool after_ok = TdpGet(api, hc, hs, req.client, after, after_st);
+        o.kb("after_ok", after_ok); o.kh("after_rm_status", after_st); if (after_ok) o.ks("after", nvboost::TdpActionName(after));
+        // Recorded if RM took it, or if the readback moved anyway, so restore can undo it.
+        if (ok || (after_ok && before_ok && after != before)) g_tdpUndo.Note(req.client, before_ok, before, req, NowUs() / 1000);
+        KPrintf("nv-gsp: perf tdp %s %s %s %us: %s (rm 0x%x)\n", nvboost::TdpClientName(req.client), nvboost::TdpActionName(req.action),
+                nvboost::TdpVpstateName(req.vpstate), req.seconds, ok ? "ok" : "FAILED", st);
+    } else o.ks("mode", "status");
+    o.k("clients"); o.raw("[");
+    for (uint32_t cl = 0; cl < nvboost::kTdpClientCount; ++cl) {
+        uint32_t in = 0, st = 0;
+        const bool ok = TdpGet(api, hc, hs, cl, in, st);
+        if (cl) o.raw(",");
+        OutTdpClient(o, cl, ok, st, in);
+    }
+    o.raw("]");
+    uint32_t pstate = 0;
+    const bool pok = api.Control(hc, hs, nvboost::kCurrentPstate, &pstate, sizeof(pstate));
+    o.kb("pstate_ok", pok); o.kh("pstate_mask", pstate);
+    NvAuxRelease(lock);
+    OutTdpRestoreIn(o);
+    o.ks("note", "arbitration: the highest-priority client (rm, war, global, os, profile) whose action is not default wins; "
+                 "clocks are only measurable with brook-gpu-clock-probe");
+    o.send();
+}
+void PerfBoostVerb(nvboost::BoostRequest request, uint32_t seconds) {
+    Out o; o.raw("{\"nv_gsp\":\"perf boost\"");
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and `gr golden` this boot"); o.send(); return; }
+    const nvboost::BoostParams b0 = nvboost::EncodeBoost(request, seconds);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    const uint32_t hc = g_gr.scrub.base, hs = g_gr.scrub.base + grh::kSubdevice;   // the client `perf boost public` and `perf hold` use
+    nvboost::BoostParams b = b0;
+    const bool ok = api.Control(hc, hs, nvboost::kPerfBoost, &b, sizeof(b));
+    const uint32_t st = api.status;
+    uint32_t pstate = 0;
+    const bool pok = api.Control(hc, hs, nvboost::kCurrentPstate, &pstate, sizeof(pstate));
+    NvAuxRelease(lock);
+    o.ks("request", request == nvboost::BoostRequest::Cuda ? "cuda" : request == nvboost::BoostRequest::CudaClear ? "cuda clear" : "public clear");
+    o.kh("flags", b0.flags); o.kd("duration_s", b0.duration); o.kb("ok", ok); o.kh("rm_status", st);
+    o.kb("pstate_ok", pok); o.kh("pstate_mask", pstate);   // immediate: the pstate change follows in ~1-5 s
+    o.ks("perf_hold", nvperfhold::ModeName(g_perfHold.mode()));
+    if (request == nvboost::BoostRequest::PublicClear && g_perfHold.mode() != nvperfhold::Mode::Off)
+        o.ks("note", "perf hold is on and re-sends BOOST_TO_MAX within a second; `perf hold off` first to measure without it");
+    KPrintf("nv-gsp: perf boost %s flags 0x%x %us: %s (rm 0x%x)\n", request == nvboost::BoostRequest::Cuda ? "cuda" : "clear",
+            b0.flags, b0.duration, ok ? "ok" : "FAILED", st);
+    o.send();
+}
 void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
     Out o; o.raw("{\"nv_gsp\":\"gr\"");
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
@@ -5212,6 +5400,16 @@ bool NvGspHandle(const char* command) {
     }
     else if (!strcmp(verb, "perf boost")) PerfVerb(1);
     else if (!strcmp(verb, "perf boost public")) PerfVerb(3);
+    else if (!strcmp(verb, "perf boost public clear")) PerfBoostVerb(nvboost::BoostRequest::PublicClear, 0);
+    else if (!strcmp(verb, "perf boost cuda clear")) PerfBoostVerb(nvboost::BoostRequest::CudaClear, 0);
+    else if (!strcmp(verb, "perf boost cuda") || !strncmp(verb, "perf boost cuda ", 16)) {
+        uint32_t s = 0; bool digits = true;
+        for (const char* q = verb + 15; *q; ++q) { if (*q == ' ') continue; if (*q < '0' || *q > '9' || s > nvboost::kBoostDurationMaxSeconds) { digits = false; break; } s = s * 10 + uint32_t(*q - '0'); }
+        if (!digits || s > nvboost::kBoostDurationMaxSeconds) DebugChannelSend("{\"nv_gsp\":\"perf boost\",\"refused\":\"expected perf boost cuda [1-3600 seconds]|cuda clear\"}\n");
+        else PerfBoostVerb(nvboost::BoostRequest::Cuda, s);
+    }
+    else if (!strcmp(verb, "perf tdp")) PerfTdpVerb("");
+    else if (!strncmp(verb, "perf tdp ", 9)) PerfTdpVerb(verb + 9);
     else if (!strcmp(verb, "perf clear")) PerfVerb(2);
     else if (!strcmp(verb, "perf hold")) PerfHoldVerb("");
     else if (!strncmp(verb, "perf hold ", 10)) PerfHoldVerb(verb + 10);
