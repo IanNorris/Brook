@@ -40,6 +40,15 @@ struct DesktopFrameBins {
 
     Summary Read(uint64_t tick) const { return ReadAges(tick / SlotMs, 0, SlotCount); }
 
+    // Completed frames per second over the last RateSlots whole slots. The current slot is still
+    // filling, so it is left out; the taskbar shows this rather than a percentile, which says how
+    // uneven the frames were but not how many there were (Ian, 19 Dec).
+    static constexpr unsigned RateSlots = 20; // two seconds
+    uint32_t UpdatesPerSecond(uint64_t tick) const {
+        const unsigned frames = ReadAges(tick / SlotMs, 1, 1 + RateSlots).count;
+        return (frames * 1000u + RateSlots * SlotMs / 2) / (RateSlots * SlotMs);
+    }
+
     // Columns are ordered oldest to newest. Coarser views pool the actual
     // intervals of the covered slots before computing the percentile.
     Summary Column(uint64_t tick, unsigned column, unsigned columns) const {

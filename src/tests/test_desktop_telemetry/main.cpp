@@ -58,6 +58,19 @@ int main(){
         auto sum=d.Read(t);assert(sum.count==19 && sum.p80==20 && sum.max==20);
     }
     {
+        // Taskbar rate: frames in the last two whole seconds, the filling slot left out.
+        using brook::DesktopFrameBins;
+        DesktopFrameBins bins;
+        for (uint64_t t = 10000; t < 13000; t += 20) bins.Record(t, 20);   // 50 per second
+        assert(bins.UpdatesPerSecond(13000) == 50);
+        for (uint64_t t = 13000; t < 13090; t += 10) bins.Record(t, 10);   // current slot only
+        assert(bins.UpdatesPerSecond(13090) == 50);
+        assert(bins.UpdatesPerSecond(16000) == 0);                         // went idle
+        DesktopFrameBins fast;
+        for (uint64_t t = 1000; t < 4000; t += 4) fast.Record(t, 4);       // 250 per second
+        assert(fast.UpdatesPerSecond(4000) == 250);
+    }
+    {
         using brook::DesktopFrameBins;
         DesktopFrameBins bins;
         bins.Record(5000, 16);
