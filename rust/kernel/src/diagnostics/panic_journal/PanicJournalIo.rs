@@ -9,8 +9,8 @@ use brook_shared::utilities::checksums::Crc32::{Crc32Initial, crc32, crc32_updat
 use core::mem::MaybeUninit;
 use core::ops::Range;
 
-const SectorBytes: u32 = 512;
-const MaximumBytes: u32 = 65536;
+pub(crate) const SectorBytes: u32 = 512;
+pub(crate) const MaximumBytes: u32 = 65536;
 const SlotSectors: u32 = 1 + MaximumBytes / SectorBytes;
 const Magic: &[u8] = b"BRKPAN01";
 const Version: Range<usize> = 8..12;
@@ -55,6 +55,17 @@ pub struct PanicJournalSlot {
     pub valid: u8,
     pub blank: u8,
     pub recognized: u8,
+}
+
+// Avoid even the debug-build panic hooks in copy_from_slice on the panic path.
+fn put_field(destination: &mut [u8], source: &[u8]) -> Option<()> {
+    if destination.len() != source.len() {
+        return None;
+    }
+    for (byte, &value) in destination.iter_mut().zip(source) {
+        *byte = value;
+    }
+    Some(())
 }
 
 impl PanicJournalSlot {
@@ -116,23 +127,22 @@ impl PanicJournalSlot {
 
     fn encode(self, sector: &mut [u8]) -> Option<()> {
         sector.fill(0);
-        sector.get_mut(..Magic.len())?.copy_from_slice(Magic);
-        sector
-            .get_mut(Version)?
-            .copy_from_slice(plan_put_32(VersionNumber).bytes());
-        sector
-            .get_mut(Length)?
-            .copy_from_slice(plan_put_32(self.bytes).bytes());
-        sector
-            .get_mut(Sequence)?
-            .copy_from_slice(plan_put_64(self.sequence).bytes());
-        sector
-            .get_mut(PayloadChecksum)?
-            .copy_from_slice(plan_put_32(self.checksum).bytes());
+        put_field(sector.get_mut(..Magic.len())?, Magic)?;
+        put_field(sector.get_mut(Version)?, plan_put_32(VersionNumber).bytes())?;
+        put_field(sector.get_mut(Length)?, plan_put_32(self.bytes).bytes())?;
+        put_field(
+            sector.get_mut(Sequence)?,
+            plan_put_64(self.sequence).bytes(),
+        )?;
+        put_field(
+            sector.get_mut(PayloadChecksum)?,
+            plan_put_32(self.checksum).bytes(),
+        )?;
         let checksum = crc32(sector);
-        sector
-            .get_mut(HeaderChecksum)?
-            .copy_from_slice(plan_put_32(checksum).bytes());
+        put_field(
+            sector.get_mut(HeaderChecksum)?,
+            plan_put_32(checksum).bytes(),
+        )?;
         Some(())
     }
 }
@@ -200,7 +210,7 @@ pub struct PanicJournalStep {
     pub record: PanicJournalSlot,
     pub sector: u32,
     pub action: PanicJournalAction,
-    pub outcome: Outcome,
+    pub outcome: PanicJournalOutcome,
 }
 
 fn finish(outcome: Outcome) -> PanicJournalStep {
@@ -389,7 +399,7 @@ impl PanicJournalCursor {
     fn write_payload(self, payload: &[u8], sector: &mut [u8]) -> Option<PanicJournalStep> {
         let bytes = payload.get(self.chunk()?)?;
         sector.fill(0);
-        sector.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        put_field(sector.get_mut(..bytes.len())?, bytes)?;
         Some(self.request(WritePayload))
     }
 

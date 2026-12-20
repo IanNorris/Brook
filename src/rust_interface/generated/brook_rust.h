@@ -475,6 +475,39 @@ enum BrookRustExt2TrimScanResult
 typedef uint8_t BrookRustExt2TrimScanResult;
 #endif // __cplusplus
 
+enum BrookRustPanicJournalAction
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
+  BrookRustPanicJournalAction_Finished,
+  BrookRustPanicJournalAction_ReadSector,
+  BrookRustPanicJournalAction_WriteSector,
+  BrookRustPanicJournalAction_Flush,
+};
+#ifndef __cplusplus
+typedef uint32_t BrookRustPanicJournalAction;
+#endif // __cplusplus
+
+enum BrookRustPanicJournalOutcome
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BrookRustPanicJournalOutcome_Ok,
+  BrookRustPanicJournalOutcome_Invalid,
+  BrookRustPanicJournalOutcome_ReadFailed,
+  BrookRustPanicJournalOutcome_NoValidRecord,
+  BrookRustPanicJournalOutcome_Ambiguous,
+  BrookRustPanicJournalOutcome_Exhausted,
+  BrookRustPanicJournalOutcome_WriteFailed,
+  BrookRustPanicJournalOutcome_FlushFailed,
+  BrookRustPanicJournalOutcome_VerifyFailed,
+};
+#ifndef __cplusplus
+typedef int32_t BrookRustPanicJournalOutcome;
+#endif // __cplusplus
+
 /*
  Classification of the protective MBR; the numbers match the C++ `StrictMbrResult`.
  */
@@ -1018,6 +1051,40 @@ typedef struct {
 typedef struct {
   bool succeeded;
 } BrookRustPanicWriteOutcome;
+
+typedef struct {
+  uint64_t sequence;
+  uint32_t bytes;
+  uint32_t checksum;
+  uint8_t valid;
+  uint8_t blank;
+  uint8_t recognized;
+} BrookRustPanicJournalSlot;
+
+/*
+ During the second inspection, saved holds slot zero. During readback after publication it
+ holds the expected record. No addresses, Rust references, bools or enums cross back into Rust.
+ */
+typedef struct {
+  BrookRustPanicJournalSlot saved;
+  BrookRustPanicJournalSlot current;
+  uint32_t operation;
+  uint32_t phase;
+  uint32_t slot;
+  uint32_t rank;
+  uint32_t length;
+  uint32_t offset;
+  uint32_t running;
+  uint32_t check;
+} BrookRustPanicJournalCursor;
+
+typedef struct {
+  BrookRustPanicJournalCursor cursor;
+  BrookRustPanicJournalSlot record;
+  uint32_t sector;
+  BrookRustPanicJournalAction action;
+  BrookRustPanicJournalOutcome outcome;
+} BrookRustPanicJournalStep;
 
 /*
  One payload's command. When `succeeded` is false the plan is the zero plan.
@@ -1742,6 +1809,25 @@ BrookRustPanicWriteOutcome brook_rust_diagnostics_panic_journal_put_u32(BrookRus
  */
 BrookRustPanicWriteOutcome brook_rust_diagnostics_panic_journal_put_u64(BrookRustForeignBytesMut output,
                                                                         uint64_t value);
+
+BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_begin_inspect(uint32_t slot);
+
+BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_begin_read(uint32_t rank,
+                                                                          uint32_t capacity);
+
+BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_begin_write(uint32_t bytes);
+
+/*
+ # Safety
+ Each non-null range lies in one live allocation for its stated length. Sector is initialized,
+ exclusive and writable. Payload is initialized and immutable. Output is exclusively writable
+ and may be uninitialized. The two mutable buffers must be disjoint. No DMA or other access
+ to mutable storage may occur during this call.
+ */
+BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_advance(BrookRustPanicJournalCursor cursor,
+                                                                       BrookRustForeignBytesMut sector,
+                                                                       BrookRustForeignBytes payload,
+                                                                       BrookRustForeignBytesMut output);
 
 uint32_t brook_rust_runtime_abi_version(void);
 

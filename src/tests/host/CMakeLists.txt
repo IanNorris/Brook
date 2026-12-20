@@ -2341,6 +2341,14 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/acpi_s5_aml"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
+    # Panic journal sector protocol (#124). Memory-backed Io only.
+    add_parity_test(NAME parity_panic_journal_io
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/panic_journal_io/main.cpp"
+        GOLDEN panic_journal_io)
+    target_compile_options(parity_panic_journal_io PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/panic_journal_io"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
     # Pure part of panic_journal.h (task #119): C++ against Rust through the facade, then the golden.
     add_parity_test(NAME parity_panic_journal_pure
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/panic_journal_pure/main.cpp"
