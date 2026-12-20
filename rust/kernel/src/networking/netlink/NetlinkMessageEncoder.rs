@@ -269,9 +269,7 @@ impl<Sink: ReplySink> MessageEncoder<Sink> {
         self.framing.used += length;
     }
 
-    fn append_attribute_header(&mut self, attribute_type: u16, payload_bytes: u16) {
-        // The C++ stored the length as a u16 without a check; every payload here is small.
-        let length = payload_bytes.wrapping_add(AttributeHeaderBytes);
+    fn append_attribute_header(&mut self, attribute_type: u16, length: u16) {
         let header = WireRecordBuilder::<{ AttributeHeaderBytes as usize }>::new()
             .u16(length)
             .u16(attribute_type)
@@ -294,7 +292,11 @@ impl<Sink: ReplySink> MessageEncoder<Sink> {
             self.framing.failed = true;
             return;
         };
-        self.append_attribute_header(attribute_type, payload_bytes);
+        let Some(length) = payload_bytes.checked_add(AttributeHeaderBytes) else {
+            self.framing.failed = true;
+            return;
+        };
+        self.append_attribute_header(attribute_type, length);
         self.append(payload);
         self.append_attribute_padding(payload_bytes);
     }
@@ -538,11 +540,27 @@ mod tests {
 
     #[test]
     fn oversized_attribute_fails_the_reply() {
+        let maximum_payload = usize::from(u16::MAX - AttributeHeaderBytes);
+        for length in maximum_payload + 1..=usize::from(u16::MAX) + 1 {
+            let mut encoder = encoder(u32::MAX, 0);
+            let payload = vec![0u8; length];
+            encoder.append_attribute(1, &payload);
+            assert!(encoder.has_failed());
+            assert_eq!(encoder.framing().used(), 0);
+            assert!(encoder.sink.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn maximum_attribute_length_includes_header_and_padding() {
         let mut encoder = encoder(u32::MAX, 0);
-        let payload = vec![0u8; usize::from(u16::MAX) + 1];
+        let payload = vec![0xa5; usize::from(u16::MAX - AttributeHeaderBytes)];
         encoder.append_attribute(1, &payload);
-        assert!(encoder.has_failed());
-        assert_eq!(encoder.framing().used(), 0);
+        assert!(!encoder.has_failed());
+        assert_eq!(encoder.framing().used(), u32::from(u16::MAX) + 1);
+        assert_eq!(&encoder.sink.bytes[..2], &u16::MAX.to_ne_bytes());
+        assert_eq!(&encoder.sink.bytes[4..4 + payload.len()], &payload);
+        assert_eq!(encoder.sink.bytes.last(), Some(&0));
     }
 
     #[test]

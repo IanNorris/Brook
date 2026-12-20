@@ -175,6 +175,17 @@ void ForEachFixedCase(Visit&& visit)
     for (uint32_t cut : {0u, 16u, 17u, 18u, 19u, 20u, 21u, 35u, 36u, 37u})
         visit(BuildCase{Bytes(chain.begin(), chain.begin() + cut), BufferBytes, 40, false});
     visit(BuildCase{chain, BufferBytes, 40, false});
+
+    // Keep the buffer length fixed while changing only nlmsghdr.length. A short-but-framed
+    // request can produce a reply before its trailing bytes fail to frame as another message.
+    const auto complete = Message(RouteGetLink, 0x301, 44, Bytes(8, 0));
+    constexpr uint32_t HeaderBytes = sizeof(RouteMessage);
+    for (uint32_t length : {0u, HeaderBytes - 1, HeaderBytes + 1,
+                            static_cast<uint32_t>(complete.size()) + 1}) {
+        auto request = complete;
+        std::memcpy(request.data(), &length, sizeof(length));
+        visit(BuildCase{request, BufferBytes, 0, false});
+    }
 }
 
 // Case `i` of the random corpus, drawn from `random` (the golden draws RandomCases of them from

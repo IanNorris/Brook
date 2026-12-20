@@ -83,6 +83,11 @@ pub struct RouteReplyPlan<'input> {
     result: RouteReplyResult,
 }
 
+// Fable's review of task #50 permits a larger plan when it carries the by-value reply state.
+// Retaining both the starting and resulting framing lets the write pass replay the exact operation.
+const MaximumRouteReplyPlanBytes: usize = 512;
+const _: () = assert!(size_of::<RouteReplyPlan<'static>>() <= MaximumRouteReplyPlanBytes);
+
 impl RouteReplyPlan<'_> {
     pub fn result(&self) -> RouteReplyResult {
         self.result
