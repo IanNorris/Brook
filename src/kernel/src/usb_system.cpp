@@ -1,4 +1,5 @@
 #include "usb_system.h"
+#include "boot_logo.h"
 #include "usb_system_layout.h"
 #if defined(BROOK_VOLUME_ENCRYPTION)
 #include "cryptvol.h"
@@ -567,7 +568,16 @@ void PublishTranscript() {
 
 // Runs e2fsck -p -f as root on /dev/brook-usb-system, the leased adapter of
 // exactly the validated extent, then mounts, reboots or refuses.
+// The splash names the check while it runs (~5 minutes for the RTX's 477 GB
+// store over USB, 19 Dec); after an unclean shutdown it is a recovery.
+struct SplashActivity {
+    int id;
+    SplashActivity(const char* text,bool recovery):id(BootLogoActivityBegin(text,recovery)){}
+    ~SplashActivity(){BootLogoActivityEnd(id);}
+};
+
 bool Repair() {
+    SplashActivity splash("Checking system disk",boot.dirty);
     KPrintf("usb-system: running %s -p -f on BROOK_SYSTEM (lba %lu, %lu sectors)\n",
             UsbSystemFsckPath,record.first,record.sectors);
     boot.fsck="running";
@@ -635,6 +645,7 @@ bool Repair() {
             return Refuse("e2fsck asked for a reboot, which is unavailable",fsckExit);
         }
         KPrintf("usb-system: e2fsck repaired BROOK_SYSTEM and asked for a reboot; restarting\n");
+        BootLogoStatus(92,"Disk repaired, restarting");
         ShutdownDesktopRequest(true,ShutdownOrigin::System);
         return false;
     }
@@ -648,6 +659,7 @@ void RepairWorker(void*) {
     const bool mounted=Repair();
     if(!mounted && !strcmp(boot.fsck,"reboot"))return;
     if(!ShutdownLaunchAllowed())return;
+    if(!mounted)BootLogoStatus(92,"System disk check failed");
     if(mounted) {
         UsbSystemPrepareDesktopHome();
         const int script=ShellExecBootInit();

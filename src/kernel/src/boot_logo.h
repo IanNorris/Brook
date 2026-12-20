@@ -26,6 +26,23 @@ void BootLogoProgress(uint8_t percent, const char* text);
 // serial record, e.g. a long copy reporting "Loading system image 512 / 5415 MB".
 void BootLogoStatus(uint8_t percent, const char* status);
 
+// Long boot work (disk checks): shown on the detail line under the status
+// line with its running time; a recovery activity also switches the headline
+// to "Recovering after unexpected restart" (boot_activity.h). Begin returns an
+// id for Update/End, or -1 when no slot is free (nothing is shown then).
+int BootLogoActivityBegin(const char* text, bool recovery);
+void BootLogoActivityUpdate(int id, const char* text);
+void BootLogoActivityEnd(int id);
+
+// Compositor side: the splash on every output of its back buffer. The key
+// changes whenever the splash text or bar would change (each second while a
+// running time is shown). Render draws one output (full = logo and clear;
+// otherwise only the bar and the text rows) and returns the rows it wrote.
+struct BootLogoRows { uint32_t first = 0, end = 0; };
+uint64_t BootLogoDisplayKey(uint64_t nowMs);
+BootLogoRows BootLogoRender(uint32_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+                            bool full, uint64_t nowMs);
+
 // Restore text output and record the boot error.
 void BootLogoError(uint8_t percentAtError, const char* errorText);
 

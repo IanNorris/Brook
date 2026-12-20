@@ -288,7 +288,12 @@ struct HBackend{
     int dpIdle=0;void dpIdleSuspend(bool s){dpIdle+=s?1:-1;assert(dpIdle==0||dpIdle==1);}
     uint32_t rd(uint32_t a){t+=1;return c.rd(a);} void wr(uint32_t a,uint32_t v){t+=1;c.wr(a,v);}
     uint32_t vrd(uint64_t a){return c.vrd(a);} void vwr(uint64_t a,uint32_t v){c.vwr(a,v);}
-    void fill(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t){}
+    // Surface fills, with what window 2 (channel 3, head 1's window) scanned out then:
+    // the boot-screen test checks C and D are filled before they are shown.
+    struct Fill{uint64_t vram;uint32_t colour,marker,lines,iso,offset;};
+    std::vector<Fill> fills;
+    void fill(uint64_t v,uint32_t,uint32_t,uint32_t colour,uint32_t marker,uint32_t lines){
+        fills.push_back({v,colour,marker,lines,c.R(RegArm(3,c57e::SET_CONTEXT_DMA_ISO0)),c.R(RegArm(3,c57e::SET_OFFSET0))});}
     void fence(){} uint64_t nowUs(){return t+=5;} void relax(){}
     void emit(const char* l){lines.push_back(l);if(getenv("NV_HEAD_VERBOSE"))fputs(l,stderr);} void hookQuiesce(){++hooks;}
     bool step3Busy(){return s3busy;} bool step3Succeeded(){return s3ok;}
