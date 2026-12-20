@@ -354,6 +354,19 @@ def main():
     run(['mcopy', '-o', '-i', image, '-', '::/ETC/build-provenance'], input=provenance)
     if subprocess.check_output(['mtype', '-i', str(image), '::/ETC/build-provenance']) != provenance:
         sys.exit('initrd build provenance readback mismatch')
+    # NSS (Firefox) trusts roots through p11-kit, which reads only the
+    # standard system paths and ignores SSL_CERT_FILE. The pinned source
+    # initrd has no /etc/ssl, so every HTTPS page in Firefox failed with
+    # "insecure certificate" (nssBadCert). make_initrd.sh packs the same file.
+    ca_bundle = Path(os.environ.get('BROOK_CA_BUNDLE') or os.environ.get('SSL_CERT_FILE') or '')
+    if not ca_bundle.is_file():
+        sys.exit('no CA bundle: set BROOK_CA_BUNDLE or SSL_CERT_FILE (nix-shell sets it)')
+    for directory in ('::/ETC/SSL', '::/ETC/SSL/CERTS'):
+        if subprocess.run(['mdir', '-i', str(image), directory], capture_output=True).returncode:
+            run(['mmd', '-i', image, directory])
+    run(['mcopy', '-o', '-i', image, ca_bundle, '::/ETC/SSL/CERTS/ca-certificates.crt'])
+    if subprocess.check_output(['mtype', '-i', str(image), '::/ETC/SSL/CERTS/ca-certificates.crt']) != ca_bundle.read_bytes():
+        sys.exit('initrd CA bundle readback mismatch')
     if a.ssd_trim is not None:
         # Maintenance-only: the guarded pre-mount TRIM pass (docs/ssd-trim.md)
         # runs only when the boot initrd carries this marker.

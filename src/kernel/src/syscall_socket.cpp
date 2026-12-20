@@ -485,7 +485,7 @@ int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
     int ret = SockSendTo(sockIdx, payload, static_cast<uint32_t>(lenVal),
                           destVal ? &destination : nullptr);
     kfree(payload);
-    if (ret < 0) return ret==-101 || ret==-32 ? ret : -EIO;
+    if (ret < 0) return ret; // SockSendTo reports a datagram errno
     return static_cast<int64_t>(lenVal);
 }
 

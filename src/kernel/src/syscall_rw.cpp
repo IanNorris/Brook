@@ -370,7 +370,7 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
                              reinterpret_cast<const void*>(bufAddr),
                              static_cast<uint32_t>(count),
                              nullptr);
-        if (ret < 0) return -ENOTCONN;
+        if (ret < 0) return ret == -89 ? -ENOTCONN : ret; // write() needs connect()
         return static_cast<int64_t>(count);
     }
 

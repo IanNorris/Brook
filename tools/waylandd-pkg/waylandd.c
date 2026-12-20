@@ -853,39 +853,51 @@ static struct wl_client *g_xwayland_client;   /* xwayland-shell.h */
 static int g_nv_xwayland_dri3;
 static int g_nv_xwayland_dri3_software;
 
-struct native_client { struct wl_client *client;int native;struct wl_listener destroy;struct native_client *next; };
+/* The same per-client record also caches BROOK_WAYLAND_NV_RENDER_DEVICE=1 (see
+ * dmabuf_feedback_device): such a client is told the real NVIDIA render node. */
+struct native_client { struct wl_client *client;int native;int nv_render_device;struct wl_listener destroy;struct native_client *next; };
 static struct native_client *g_native_clients;
 static void native_client_destroyed(struct wl_listener *l,void *data){
     (void)data;struct native_client *n=wl_container_of(l,n,destroy);
     for(struct native_client **p=&g_native_clients;*p;p=&(*p)->next)if(*p==n){*p=n->next;break;}
     free(n);
 }
-static int environ_native_scale(pid_t pid){
+static int environ_has_entry(pid_t pid,const char *key){
     char path[48];snprintf(path,sizeof(path),"/proc/%d/environ",(int)pid);
     FILE *f=fopen(path,"r");if(!f)return 0;
-    static const char key[]="BROOK_WAYLAND_NATIVE_SCALE=1";
+    const size_t key_len=strlen(key);
     char buf[4096];size_t n,keep=0;int found=0;
     /* entries are NUL-separated; match a whole entry */
     while(!found && (n=fread(buf+keep,1,sizeof(buf)-1-keep,f))>0){
         n+=keep;buf[n]=0;size_t i=0;
         while(i<n){size_t len=strnlen(buf+i,n-i);
             if(i+len==n && !feof(f)){memmove(buf,buf+i,len);keep=len;break;}
-            if(len==sizeof(key)-1 && !memcmp(buf+i,key,len)){found=1;break;}
+            if(len==key_len && !memcmp(buf+i,key,len)){found=1;break;}
             i+=len+1;keep=0;}
         if(keep>=sizeof(buf)-2)keep=0;
     }
     fclose(f);return found;
 }
-static int client_native_scale(struct wl_client *client){
-    if(!client || client==g_xwayland_client)return 0;
-    for(struct native_client *n=g_native_clients;n;n=n->next)if(n->client==client)return n->native;
-    struct native_client *n=calloc(1,sizeof(*n));if(!n)return 0;
+static struct native_client *native_client_record(struct wl_client *client){
+    if(!client || client==g_xwayland_client)return NULL;
+    for(struct native_client *n=g_native_clients;n;n=n->next)if(n->client==client)return n;
+    struct native_client *n=calloc(1,sizeof(*n));if(!n)return NULL;
     pid_t pid=0;uid_t uid;gid_t gid;wl_client_get_credentials(client,&pid,&uid,&gid);
-    n->client=client;n->native=pid>0 && environ_native_scale(pid);
+    n->client=client;n->native=pid>0 && environ_has_entry(pid,"BROOK_WAYLAND_NATIVE_SCALE=1");
+    n->nv_render_device=pid>0 && environ_has_entry(pid,"BROOK_WAYLAND_NV_RENDER_DEVICE=1");
     n->destroy.notify=native_client_destroyed;wl_client_add_destroy_listener(client,&n->destroy);
     n->next=g_native_clients;g_native_clients=n;
     if(n->native)fprintf(stderr,"[waylandd] client pid=%d: native scale (physical pixels)\n",(int)pid);
-    return n->native;
+    if(n->nv_render_device)fprintf(stderr,"[waylandd] client pid=%d: asks for the NVIDIA render node\n",(int)pid);
+    return n;
+}
+static int client_native_scale(struct wl_client *client){
+    const struct native_client *n=native_client_record(client);
+    return n && n->native;
+}
+static int client_wants_nv_render_device(struct wl_client *client){
+    const struct native_client *n=native_client_record(client);
+    return n && n->nv_render_device;
 }
 static uint32_t output_scale120(unsigned index);
 static void output_select(struct brook_surface *s);
@@ -6486,6 +6498,22 @@ static uint64_t dmabuf_feedback_device(struct wl_client *client)
     if (!g_drm_dev && nv_dmabuf_block_linear_for(client)) {
         struct stat nv;
         if (!fstat(g_nv_fd, &nv) && S_ISCHR(nv.st_mode)) return nv.st_rdev;
+    }
+    /* Mesa's Wayland EGL platform opens the render node named here; with dev 0 it finds no
+     * GPU and EGL falls back to llvmpipe, so Firefox WebRender stays in software on the RTX.
+     * A client that opts in (BROOK_WAYLAND_NV_RENDER_DEVICE=1, set by the Firefox RTX GPU
+     * wrapper arm) is told renderD130. Its buffers then stay on the NVIDIA device, usually in
+     * VRAM, so only offer this when Glass samples VRAM imports; otherwise keep dev 0. */
+    if (!g_drm_dev && client_wants_nv_render_device(client)) {
+        nv_dmabuf_open();
+        struct stat nv;
+        if (g_nv_fd >= 0 && g_nv_glass_source && g_nv_vram_source &&
+            !fstat(g_nv_fd, &nv) && S_ISCHR(nv.st_mode))
+            return nv.st_rdev;
+        static int refused_logged;
+        if (!refused_logged++)
+            fprintf(stderr, "[waylandd] NVIDIA render node withheld: needs renderD130 (%s), Glass source (%d) "
+                            "and VRAM source (%d)\n", g_nv_fd >= 0 ? "open" : "closed", g_nv_glass_source, g_nv_vram_source);
     }
     if (g_drm_dev || !client || client != g_xwayland_client)
         return g_drm_dev;

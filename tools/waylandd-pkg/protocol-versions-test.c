@@ -253,10 +253,13 @@ static void check_cursor_shape(void) {
 }
 
 /* ---- dmabuf feedback ---- */
-struct feedback_state { unsigned main_devices, tranches, done; uint32_t flags; };
+struct feedback_state { unsigned main_devices, tranches, done; uint32_t flags; uint64_t device; };
 static void fb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *f) { (void)f; ++((struct feedback_state *)d)->done; }
 static void fb_table(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, int fd, uint32_t size) { (void)d;(void)f;(void)size; close(fd); }
-static void fb_main(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *dev) { (void)f;(void)dev; ++((struct feedback_state *)d)->main_devices; }
+static void fb_main(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *dev) {
+    (void)f; struct feedback_state *state = d; ++state->main_devices;
+    assert(dev->size == sizeof(uint64_t)); memcpy(&state->device, dev->data, sizeof(uint64_t));
+}
 static void fb_tranche_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *f) { (void)f; ++((struct feedback_state *)d)->tranches; }
 static void fb_target(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *dev) { (void)d;(void)f;(void)dev; }
 static void fb_formats(void *d, struct zwp_linux_dmabuf_feedback_v1 *f, struct wl_array *idx) { (void)d;(void)f;(void)idx; }
@@ -279,6 +282,36 @@ static void check_dmabuf_feedback(void) {
         zwp_linux_dmabuf_v1_destroy(dmabuf);
         pump();
     }
+}
+
+/* A client that sets BROOK_WAYLAND_NV_RENDER_DEVICE=1 (the Firefox RTX GPU arm) is told the
+ * NVIDIA render node, because Mesa's Wayland EGL finds no GPU with dev 0 and falls back to
+ * llvmpipe. Only when Glass samples VRAM imports; otherwise the default dev 0 stays. main()
+ * re-executes the test with the variable set, since /proc/<pid>/environ is the start-up one. */
+static uint64_t default_feedback_device(void) {
+    struct zwp_linux_dmabuf_v1 *dmabuf = bind_global("zwp_linux_dmabuf_v1", &zwp_linux_dmabuf_v1_interface, 4);
+    struct feedback_state state = {0};
+    struct zwp_linux_dmabuf_feedback_v1 *feedback = zwp_linux_dmabuf_v1_get_default_feedback(dmabuf);
+    zwp_linux_dmabuf_feedback_v1_add_listener(feedback, &feedback_listener, &state);
+    pump();
+    assert(state.done == 1 && state.main_devices == 1);
+    zwp_linux_dmabuf_feedback_v1_destroy(feedback);
+    zwp_linux_dmabuf_v1_destroy(dmabuf);
+    pump();
+    return state.device;
+}
+static void check_nv_render_device_opt_in(void) {
+    assert(default_feedback_device() == 0);   /* no renderD130, no Glass source: withheld */
+    /* Kept clear of the low descriptors: under a builder stdin may be closed, and fd 0 gets
+     * reused by the exchanges above. */
+    const int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC); assert(null_fd >= 0);
+    const int fake = fcntl(null_fd, F_DUPFD_CLOEXEC, 100); assert(fake >= 100); close(null_fd);
+    struct stat st; assert(fstat(fake, &st) == 0 && S_ISCHR(st.st_mode));
+    g_nv_fd = fake; g_nv_glass_source = 1;
+    assert(default_feedback_device() == 0);   /* Glass cannot show VRAM: still withheld */
+    g_nv_vram_source = 1;
+    assert(default_feedback_device() == (uint64_t)st.st_rdev);
+    g_nv_fd = -1; g_nv_glass_source = 0; g_nv_vram_source = 0; close(fake);
 }
 
 #ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
@@ -328,7 +361,13 @@ static void check_get_release(void) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc;
+    if (!getenv("BROOK_WAYLAND_NV_RENDER_DEVICE")) {
+        setenv("BROOK_WAYLAND_NV_RENDER_DEVICE", "1", 1);
+        execv("/proc/self/exe", argv);
+        perror("re-exec with BROOK_WAYLAND_NV_RENDER_DEVICE"); return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     unsetenv("WAYLAND_DISPLAY"); unsetenv("DISPLAY");   /* never reach a host compositor */
     int sockets[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -347,6 +386,7 @@ int main(void) {
     check_seat_v10();
     check_cursor_shape();
     check_dmabuf_feedback();
+    check_nv_render_device_opt_in();
 #ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
     check_get_release();
 #endif
