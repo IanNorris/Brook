@@ -95,7 +95,9 @@ def main():
         'user_pref("media.autoplay.default", 0);',
         'user_pref("media.autoplay.blocking_policy", 0);',
         'user_pref("browser.aboutwelcome.enabled", false);',
-        'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);', '']))
+        'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);',
+        # Extra prefs for A/B runs, e.g. 'user_pref("network.http.http3.enable", false);'
+        *[line for line in os.environ.get('BROOK_PROBE_PREFS', '').split('\n') if line.strip()], '']))
     result = {'wrapper': wrapper, 'url': url, 'samples': []}
     with (work / 'browser.log').open('w') as log:
         proc = subprocess.Popen([wrapper, '--marionette', '-remote-allow-system-access', '--new-window', 'about:blank'],
