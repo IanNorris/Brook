@@ -15,12 +15,26 @@ format has to tell a complete record from a partial one, and a partial write mus
 the last complete record.
 
 ## Data layout or protocol
-**Two slots, alternating.** Each record carries a sequence number. Record `n` goes to slot
-`n mod 2`, so a write only ever overwrites the older slot. After a crash the reader decodes both
+**Two slots, alternating.** Each record carries a sequence number. The last-log writer uses
+`n mod 2`. The panic writer preserves the newest valid slot and writes the other slot. After a crash the reader decodes both
 slots and takes the valid one with the higher sequence. Equal sequences in two valid slots cannot
 come from one writer, so they are treated as ambiguous. Sequence numbers continue across boots: the next
 boot starts at the newest sequence found plus one (1 on blank media), and saturates instead of
 wrapping to 0, which reads as blank.
+
+**Panic journal publication.** Each of the two slots has a 512-byte header followed by up to
+128 sectors of payload. The header begins with `BRKPAN01`, version 1 and the payload length
+(two little-endian 32-bit integers), a 64-bit sequence, then the payload and header CRC-32s.
+The header CRC covers all 512 bytes with its own field zero. Payload padding is excluded.
+On first use the writer chooses a blank slot, preserving a recognizable torn first header in
+the other slot. Unrecognized debris alone cannot authorize a write.
+
+The writer flushes and reads back the payload before writing the header. It then flushes again
+and inspects the whole slot. A failed device request ends the operation immediately because
+the medium may already have changed. The reader inspects both slots, selects by rank, and
+checksums the second pass as it copies. Only a successful return authorizes use of the output.
+The Rust port returns each request to the C++ driver by value, so a device call never holds a
+Rust borrow. The driver must preserve the cursor and exclusive ownership between requests.
 
 **Fixed size, allocated once.** A last-log file is exactly 65536 bytes, created at full size and
 afterwards only overwritten in place. A running boot never allocates blocks or changes a file
