@@ -1316,7 +1316,7 @@ static int NetSendUdpFrom(uint32_t source, uint32_t dstIp, uint16_t srcPort, uin
                           const void* data, uint32_t dataLen,uint64_t scope=0)
 {
     uint32_t udpLen = sizeof(UdpHeader) + dataLen;
-    if (udpLen > ETH_MTU - sizeof(Ipv4Header)) return -1;
+    if (udpLen > ETH_MTU - sizeof(Ipv4Header)) return -3; // no fragmentation: too large
 
     alignas(16) uint8_t buf[ETH_MTU];
     auto* udp = reinterpret_cast<UdpHeader*>(buf);
@@ -2826,11 +2826,34 @@ int SockBind(int sockIdx, const SockAddrIn* addr, SocketBindActor actor)
     return result;
 }
 
+// A datagram that meets a full device transmit ring (-11) is retried for at
+// most UDP_TX_BUSY_RETRY_MS, then dropped and reported as sent. That is what
+// Linux does when its queue drops a datagram and the socket has no IP_RECVERR:
+// datagram senders already expect loss. Returning an error instead made
+// Chromium's QUIC writer treat EIO as fatal and close the connection, so every
+// in-flight YouTube segment failed ("Something went wrong") on the Dell's
+// eight-slot USB Ethernet ring.
+static constexpr uint64_t UDP_TX_BUSY_RETRY_MS = 2;
+static constexpr uint32_t UDP_TX_BUSY_RETRY_LIMIT = 64; // bound even if the tick stalls
+static uint64_t g_udpTxBusyRetries, g_udpTxBusyDrops;
+
+// Map internal transmit results to the errno a datagram sender expects.
+static int UdpSendErrno(int result)
+{
+    switch (result) {
+    case -1: return -101;  // ENETUNREACH: no interface, source or gateway
+    case -2: return -113;  // EHOSTUNREACH: neighbour resolution failed
+    case -3: return -90;   // EMSGSIZE: larger than one unfragmented frame
+    case -5: return -100;  // ENETDOWN: the interface has failed
+    default: return result; // already an errno (EPIPE, EADDRINUSE, ...)
+    }
+}
+
 int SockSendTo(int sockIdx, const void* buf, uint32_t len,
                const SockAddrIn* dest)
 {
-    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -1;
-    if (!g_sockUsed[sockIdx]) return -1;
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -9; // EBADF
+    if (!g_sockUsed[sockIdx]) return -9;
 
     Socket& s = g_sockets[sockIdx];
 
@@ -2847,7 +2870,7 @@ int SockSendTo(int sockIdx, const void* buf, uint32_t len,
         dstPort = ntohs(s.remotePort);
     } else {
         SpinLockRelease(&s.lock);
-        return -1;
+        return -89; // EDESTADDRREQ: unconnected and no destination
     }
 
     const int bindError = s.bound ? 0 : PublishPort(sockIdx, 0, 0, {s.identity.uid, false});
@@ -2866,7 +2889,19 @@ int SockSendTo(int sockIdx, const void* buf, uint32_t len,
                      ntohl(dstIp) & 0xFF);
     }
 
-    return NetSendUdpFrom(source,dstIp,ntohs(sourcePort),dstPort,buf,len,s.networkScope);
+    const uint64_t deadline = ApicTickCount() + UDP_TX_BUSY_RETRY_MS;
+    int result = NetSendUdpFrom(source,dstIp,ntohs(sourcePort),dstPort,buf,len,s.networkScope);
+    for (uint32_t attempt = 0; result == -11 && attempt < UDP_TX_BUSY_RETRY_LIMIT &&
+                               ApicTickCount() < deadline; ++attempt) {
+        __atomic_fetch_add(&g_udpTxBusyRetries, 1, __ATOMIC_RELAXED);
+        SchedulerYield(); // no lock is held: the socket lock was released above
+        result = NetSendUdpFrom(source,dstIp,ntohs(sourcePort),dstPort,buf,len,s.networkScope);
+    }
+    if (result == -11) {
+        __atomic_fetch_add(&g_udpTxBusyDrops, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return UdpSendErrno(result);
 }
 
 // Allocate outside the socket lock. A concurrent setter or reader can change
@@ -6614,7 +6649,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             field("send_no_neighbor",c.sendNoNeighbor);field("rx_thread_overflow",c.rxThreadOverflow);
             field("socket_rx_bytes",g_socketRxBytes);field("socket_rx_denied",g_socketRxDenied);
             field("tcp_rx_growths",g_tcpRxGrowths);
-            field("udp_rx_full",c.udpRxFull);field("udp_rx_corrupt",c.udpRxCorrupt);field("syn_queue_full",c.synQueueFull);
+            field("udp_rx_full",c.udpRxFull);field("udp_rx_corrupt",c.udpRxCorrupt);
+            field("udp_tx_busy_retries",g_udpTxBusyRetries);field("udp_tx_busy_drops",g_udpTxBusyDrops);field("syn_queue_full",c.synQueueFull);
             field("syn_no_socket",c.synNoSocket);field("syn_recv_evicted",c.synRecvEvicted);
             uint32_t rxThreads = 0;
             for (auto* p : g_netRxThreads) rxThreads += __atomic_load_n(&p, __ATOMIC_RELAXED) != nullptr;

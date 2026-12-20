@@ -30,6 +30,9 @@ static void HandleTcpChecked(const Ipv4Header* ip, const void* payload, uint32_t
 namespace {
 std::atomic<unsigned> allocations{0}, frees{0}, wakes{0};
 std::atomic<int> failAllocation{-1};
+// UDP transmit stub: busy (-11) this many more times, then udpTransmitResult.
+std::atomic<unsigned> udpSent{0}, udpBusyRemaining{0};
+std::atomic<int> udpTransmitResult{0};
 std::atomic<bool> pauseTransmit{false}, transmitting{false}, releaseTransmit{false};
 std::atomic<bool> pauseOnlyPureAck{false};
 std::atomic<bool> acknowledgeFin{false};
@@ -222,6 +225,11 @@ int SocketLifetimeTestTransmit(uint32_t src, uint32_t dst, uint8_t proto,
         ++icmpSent; icmpSource = src; icmpDestination = dst;
         icmpType = static_cast<const IcmpHeader*>(data)->type;
         return 0;
+    }
+    if (proto == IP_PROTO_UDP) {
+        ++udpSent;
+        if (udpBusyRemaining.load()) { --udpBusyRemaining; return -11; }
+        return udpTransmitResult.load();
     }
     assert(proto == IP_PROTO_TCP);
     const auto* tcp = static_cast<const TcpHeader*>(data);
@@ -2351,6 +2359,34 @@ int main() {
         }
         assert(SockRecvFrom(u,bytes,sizeof(bytes),nullptr)==-11);
         SockClose(u);
+    }
+    // A datagram meeting a full device transmit ring is retried briefly and then
+    // dropped as sent (Linux without IP_RECVERR). It must never surface as an
+    // error: Chromium's QUIC writer closed its connection on EIO, failing every
+    // in-flight YouTube request on the Dell's eight-slot USB Ethernet ring.
+    {
+        const int u=create(SOCK_DGRAM);
+        const SockAddrIn peer{AF_INET,htons(443),Ipv4Addr(198,51,100,7),{}};
+        assert(SockConnect(u,&peer)==0);
+        const uint8_t datagram[1350]{};
+        const auto retries=g_udpTxBusyRetries,drops=g_udpTxBusyDrops;
+        udpSent=0;udpBusyRemaining=3;
+        assert(SockSendTo(u,datagram,sizeof(datagram),nullptr)==0);
+        assert(udpSent==4 && g_udpTxBusyRetries==retries+3 && g_udpTxBusyDrops==drops);
+        // A ring that stays full: the tick is frozen here, so the attempt
+        // bound ends the wait; the datagram is dropped and reported as sent.
+        udpSent=0;udpBusyRemaining=1000;
+        assert(SockSendTo(u,datagram,sizeof(datagram),nullptr)==0);
+        assert(udpSent==UDP_TX_BUSY_RETRY_LIMIT+1 && g_udpTxBusyDrops==drops+1);
+        udpBusyRemaining=0;
+        // Real failures keep a datagram errno instead of a generic EIO.
+        udpTransmitResult=-2;assert(SockSendTo(u,datagram,1,nullptr)==-113);
+        udpTransmitResult=-1;assert(SockSendTo(u,datagram,1,nullptr)==-101);
+        udpTransmitResult=0;
+        assert(SockSendTo(u,datagram,1473,nullptr)==-90); // 1481-byte UDP payload: no fragmentation
+        const int unconnected=create(SOCK_DGRAM);
+        assert(SockSendTo(unconnected,datagram,1,nullptr)==-89);
+        SockClose(unconnected);SockClose(u);
     }
     // UDP MSG_PEEK returns the head datagram without dequeuing it, and the
     // real length is reported for MSG_TRUNC.
