@@ -33,8 +33,11 @@ elif [ "${BROOK_FIREFOX_RTX_GPU:-0}" = 1 ] &&
   # GLVND, GBM and NVK libraries. Keep the Firefox sandbox in place.
   # brook-run establishes the session's software GL defaults before this
   # override executes. Leave its defaults alone on the Iris/software arms.
+  # BROOK_WAYLAND_NV_RENDER_DEVICE asks waylandd to name renderD130 in the dmabuf
+  # feedback: Mesa's Wayland EGL needs a main device, and with dev 0 it falls back
+  # to llvmpipe ("WebRender (Software)"). waylandd honours it only with Glass VRAM.
   gpu=(/nix/profile/bin/env -u LIBGL_ALWAYS_SOFTWARE -u GBM_ALWAYS_SOFTWARE -u MESA_VK_WSI_DEBUG
-       BROOK_VULKAN_DRIVER=nvk MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+       BROOK_WAYLAND_NV_RENDER_DEVICE=1 BROOK_VULKAN_DRIVER=nvk MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
        GBM_BACKEND=dri MOZ_WEBRENDER=1 MOZ_ACCELERATED=1 /nix/profile/bin/brook-vulkan-run)
 elif [ ! -x "${gpu[0]}" ]; then
   gpu=()
