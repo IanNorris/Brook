@@ -408,14 +408,19 @@ static void check_latch_ready(void){
     {brook_frame_stamps_close(&g_glassStamps);
      FILE *log=fopen(stampPath,"r");assert(log);char text[16384];const size_t n=fread(text,1,sizeof(text)-1,log);fclose(log);text[n]=0;
      unlink(stampPath);unsetenv("BROOK_GLASS_STAMPS");
-     assert(strstr(text,"\"ev\":\"latch\"") && strstr(text,"\"wm\":9,\"commit\":1,\"state\":\"ready\",\"pending\":0"));
-     assert(strstr(text,"\"wm\":9,\"commit\":1,\"state\":\"deferred\",\"pending\":2,"));
-     assert(strstr(text,"\"wm\":9,\"commit\":1,\"state\":\"deferred\",\"pending\":3,\"npending\":2,"));
-     assert(strstr(text,"\"wm\":9,\"commit\":2,\"state\":\"ready\",\"pending\":3,"));
-     assert(strstr(text,"\"wm\":9,\"commit\":3,\"state\":\"ready\",\"pending\":0"));
-     assert(strstr(text,"{\"ev\":\"presented\",") && strstr(text,"{\"ev\":\"safe\",") && strstr(text,"\"wm\":9,\"commit\":1}"));
+     assert(strstr(text,"\"ev\":\"latch\"") && strstr(text,"\"wm\":9,\"inc\":900,\"commit\":1,\"state\":\"ready\",\"pending\":0"));
+     assert(strstr(text,"\"wm\":9,\"inc\":900,\"commit\":1,\"state\":\"deferred\",\"pending\":2,"));
+     assert(strstr(text,"\"wm\":9,\"inc\":900,\"commit\":1,\"state\":\"deferred\",\"pending\":3,\"npending\":2,"));
+     assert(strstr(text,"\"wm\":9,\"inc\":900,\"commit\":2,\"state\":\"ready\",\"pending\":3,"));
+     assert(strstr(text,"\"wm\":9,\"inc\":900,\"commit\":3,\"state\":\"ready\",\"pending\":0"));
+     assert(strstr(text,"{\"ev\":\"presented\",") && strstr(text,"{\"ev\":\"safe\",") && strstr(text,"\"wm\":9,\"inc\":900,\"commit\":1}"));
+     /* glass-latency join keys: offer receipt, first deferral and the first
+      * time each producer fence read signalled, keyed (wm, inc, commit). */
+     assert(strstr(text,"{\"ev\":\"offer\",") && strstr(text,"\"wm\":9,\"inc\":900,\"commit\":3,\"layers\":0,"));
+     assert(strstr(text,"{\"ev\":\"defer_first\",") && strstr(text,"\"wm\":9,\"inc\":900,\"commit\":2,\"shown\":1}"));
+     assert(strstr(text,"{\"ev\":\"ready\",") && strstr(text,"\"wm\":9,\"inc\":900,\"commit\":2,\"armed\":1,\"deferred_t\":"));
      for(char *p=text;*p;){char *e=strchr(p,'\n');assert(e && *p=='{' && e[-1]=='}');p=e+1;}
-     puts("DESKTOP_GPU_STAMPS_PASS latch ready/deferred/pending, presented and safe lines");}
+     puts("DESKTOP_GPU_STAMPS_PASS latch ready/deferred/pending, offer/defer_first/ready, presented and safe lines");}
     desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
     /* A pending commit overtaken by a newer complete one: the newest ready
      * commit is latched and the pending one is released with the old one. */
