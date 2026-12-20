@@ -128,6 +128,7 @@ template<class Io> class HdaDellStreamQueue {
         if(clockUncertaintyNs_>=AudioDmaClock::MaxSampleNs ||
            elapsed>=AudioDmaClock::MaxSampleNs-clockUncertaintyNs_){
             uint64_t advance=0;
+            if(!lateResolve_)return reject(HdaDellFaultReason::ServiceLate);
             if(error)return reject(HdaDellFaultReason::DeviceError);
             if(!resolveLate(delta,before,after,advance))return reject(HdaDellFaultReason::ServiceLate);
             sampleAllowed_=advance;
