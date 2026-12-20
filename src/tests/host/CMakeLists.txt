@@ -87,6 +87,7 @@ add_golden_test(NAME golden_debug_job_wire MODULE debug_job_wire)
 add_golden_test(NAME golden_lastlog_format MODULE lastlog_format)
 add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
 add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
+add_golden_test(NAME golden_panic_journal_io MODULE panic_journal_io)
 add_golden_test(NAME golden_panic_journal_pure MODULE panic_journal_pure)
 add_golden_test(NAME golden_large_ext2_geometry MODULE large_ext2_geometry)
 
