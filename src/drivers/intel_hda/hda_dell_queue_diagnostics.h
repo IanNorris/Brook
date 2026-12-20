@@ -7,6 +7,9 @@ struct HdaDellQueueDiagnostics {
     bool enabled=false,saturated=false;
     uint64_t starts=0,stops=0,faults=0,startupGapBytes=0,laterGapEvents=0,laterGapBytes=0;
     uint64_t emptyBeforeBytes=0,emptyAfterBytes=0,publishedBytes=0,backpressure=0,publicationFailures=0;
+    // Always counted: samples past half a ring that were placed by their
+    // rate-locked lap instead of faulting (HdaDellStreamQueue::resolveLate).
+    uint64_t lateServices=0,lateServiceMaxNs=0;
 };
 
 // Where a terminal queue fault was raised.
@@ -72,8 +75,12 @@ inline bool HdaDellFaultReasonRecoverable(HdaDellFaultReason r){
 }
 // Bounded fault-recovery bookkeeping (see HdaDellAudioBridge::enableFaultRecovery).
 enum class HdaDellRecoveryStep : uint8_t {None,Admission,Retire,Reprepare,Queue};
+// budget/minSpacingNs describe the device-suspect rule; timing faults are
+// rate limited (timingBurst per timingIntervalNs) and deferred, not refused.
 struct HdaDellRecoveryStatus {
     bool enabled=false,pending=false,permanent=false;uint32_t budget=0,attempts=0,successes=0;
     HdaDellRecoveryStep lastFailure=HdaDellRecoveryStep::None;uint64_t lastRecoveryNs=0,minSpacingNs=0;
+    uint32_t timingBurst=0,timingSuccesses=0,deviceSuccesses=0,deferrals=0;
+    uint64_t timingIntervalNs=0,retryAtNs=0;
 };
 }

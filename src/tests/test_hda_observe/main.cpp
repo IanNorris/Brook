@@ -245,7 +245,7 @@ static void one(int which){
   fakeOutput=20;fakeAuthorized=true;chip.dropPinUnmuteRight=true;registered->service();
   assert(o.runtimeQuarantined && !toneFrees && cmd==2 && chip.pin[0]==0x80 && chip.pin[1]==0x80 && HdaRuntimeFailureStage()==40);
   AudioDeviceProgress fault{};assert(registered->progress(&fault) && fault.discontinuity && !registered->restart(fault.epoch));}
- if(which==62){assert(o.runtimePrepared && o.runtimeFaultRecoveryEnabled);HdaRuntimeRegister();assert(registered);
+ if(which==62){assert(o.runtimePrepared && o.runtimeFaultRecoveryEnabled && o.runtimeLateResolution);HdaRuntimeRegister();assert(registered);
   unsigned char samples[128]{};const auto first=registered->trySubmit(samples,sizeof(samples));assert(first.accepted==sizeof(samples) && cmd==6);
   fakeNs+=300000000ULL;registered->service(); // missed service deadline
   assert(!o.runtimeQuarantined && cmd==2 && chip.pin[0]==0x80 && chip.pin[1]==0x80 && !(chip.read16(Chip::base)&2));
@@ -258,14 +258,21 @@ static void one(int which){
   assert(registered->restart(fault.epoch) && o.runtimePagesValidated==34 && !o.runtimeQuarantined && o.runtimeRestarts==1 && !o.runtimeRestartFailures);
   assert(klogMatches("fault recovery ok")==1 && toneFrees==0);
   const auto second=registered->trySubmit(samples,sizeof(samples));assert(second.accepted==sizeof(samples) && second.epoch==first.epoch+1 && cmd==6);
-  // A repeat inside the spacing window is terminal; pages stay owned.
+  // A timing repeat inside the 1 s spacing is deferred, not terminal: the
+  // stream waits muted, stopped and retained, and nothing is counted as a
+  // restart attempt (20 Dec: the per-boot budget killed Dell audio).
   fakeNs+=300000000ULL;registered->service();assert(HdaRuntimeFaults().count==2 && klogMatches("HDA_RUNTIME fault 2")==1);
   assert(registered->progress(&fault) && fault.discontinuity && !registered->restart(fault.epoch));
-  assert(o.runtimeQuarantined && toneFrees==0 && cmd==2 && chip.pin[0]==0x80 && klogMatches("fault recovery failed")==1);
-  faults=HdaRuntimeFaults();assert(faults.recovery.permanent && faults.recovery.lastFailure==HdaDellRecoveryStep::Admission && faults.first.ordinal==1);
-  for(unsigned i=0;i<5;++i)assert(!registered->restart(fault.epoch));
-  assert(o.runtimeRestarts==2 && o.runtimeRestartRefused==5 && klogMatches("restart refused")==1);
-  HdaRuntimeShutdown();assert(o.runtimeShutdown && !o.runtimeShutdownOk && toneFrees==0);}
+  assert(!o.runtimeQuarantined && toneFrees==0 && cmd==2 && chip.pin[0]==0x80 && !(chip.read16(Chip::base)&2));
+  assert(klogMatches("recovery deferred")==1 && o.runtimeRestartDeferred==1 && o.runtimeRestarts==1 && !o.runtimeRestartRefused);
+  faults=HdaRuntimeFaults();assert(!faults.recovery.permanent && faults.recovery.pending && faults.recovery.deferrals==1 && faults.recovery.retryAtNs);
+  assert(faults.recovery.timingBurst==HdaRuntimeTimingRecoveryBurst && faults.recovery.timingSuccesses==1);
+  // Once the spacing has passed, the same fault recovers into a new epoch.
+  fakeNs+=HdaRuntimeTimingRecoverySpacingNs;
+  assert(registered->restart(fault.epoch) && !o.runtimeQuarantined && o.runtimeRestarts==2 && klogMatches("fault recovery ok")==2);
+  const auto third=registered->trySubmit(samples,sizeof(samples));assert(third.accepted==sizeof(samples) && third.epoch==second.epoch+1 && cmd==6);
+  faults=HdaRuntimeFaults();assert(faults.recovery.timingSuccesses==2 && !faults.recovery.pending && !faults.recovery.retryAtNs);
+  HdaRuntimeShutdown();assert(o.runtimeShutdown && o.runtimeShutdownOk && toneFrees==17 && cmd==0);}
  if(which==63){assert(o.runtimePrepared && !o.runtimeFaultRecoveryEnabled);HdaRuntimeRegister();assert(registered);
   unsigned char samples[128]{};assert(registered->trySubmit(samples,sizeof(samples)).accepted==sizeof(samples));
   fakeNs+=300000000ULL;registered->service();

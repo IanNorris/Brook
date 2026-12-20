@@ -447,7 +447,10 @@ void HdaRecoveryJson(Reply& r,const HdaRuntimeFaultSnapshot& s){
     r.text(",\"pending\":");r.text(v.pending?"true":"false");r.text(",\"permanent\":");r.text(v.permanent?"true":"false");
     r.text(",");r.field("budget",v.budget);r.text(",");r.field("attempts",v.attempts);r.text(",");r.field("successes",v.successes);
     r.text(",");r.field("failed_step",uint8_t(v.lastFailure));r.text(",");r.field("last_recovery_ns",v.lastRecoveryNs);
-    r.text(",");r.field("min_spacing_ns",v.minSpacingNs);r.text("}");
+    r.text(",");r.field("min_spacing_ns",v.minSpacingNs);r.text(",");r.field("timing_burst",v.timingBurst);
+    r.text(",");r.field("timing_interval_ns",v.timingIntervalNs);r.text(",");r.field("timing_successes",v.timingSuccesses);
+    r.text(",");r.field("device_successes",v.deviceSuccesses);r.text(",");r.field("deferrals",v.deferrals);
+    r.text(",");r.field("retry_at_ns",v.retryAtNs);r.text("}");
 }
 
 void HardwarePayloadId(Reply& reply) {
@@ -1871,6 +1874,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text(",");r.field("faults",q.faults);r.text(",");r.field("startup_gap_bytes",q.startupGapBytes);
         r.text(",");r.field("later_gap_events",q.laterGapEvents);r.text(",");r.field("later_gap_bytes",q.laterGapBytes);
         r.text(",");r.field("empty_before_bytes",q.emptyBeforeBytes);r.text(",");r.field("empty_after_bytes",q.emptyAfterBytes);
+        r.text(",");r.field("late_services",q.lateServices);r.text(",");r.field("late_service_max_ns",q.lateServiceMaxNs);
         r.text(",");r.field("published_bytes",q.publishedBytes);r.text(",");r.field("backpressure",q.backpressure);
         r.text(",");r.field("publication_failures",q.publicationFailures);
         const auto faults=HdaRuntimeFaults();r.text(",");r.field("fault_count",faults.count);
@@ -1889,6 +1893,8 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text(",");r.field("restarts",__atomic_load_n(&o.runtimeRestarts,__ATOMIC_RELAXED));
         r.text(",");r.field("restart_failures",__atomic_load_n(&o.runtimeRestartFailures,__ATOMIC_RELAXED));
         r.text(",");r.field("restart_refused",__atomic_load_n(&o.runtimeRestartRefused,__ATOMIC_RELAXED));
+        r.text(",");r.field("restart_deferred",__atomic_load_n(&o.runtimeRestartDeferred,__ATOMIC_RELAXED));
+        r.text(",\"late_resolution\":");r.text(o.runtimeLateResolution?"true":"false");
         {const auto faults=HdaRuntimeFaults();const auto& f=faults.last;
             r.text(",");r.field("fault_count",faults.count);
             r.text(",\"fault_stage\":");r.quoted(HdaDellFaultStageName(f.stage));
