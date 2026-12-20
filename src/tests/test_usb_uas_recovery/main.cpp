@@ -129,9 +129,18 @@ void Ladder() {
         assert(io.replays==1 && !io.fences && p.botFallbacks==1 && p.recovered==1);
     }
     {
+        // BOT refused: continue on a reset UAS interface within its budget.
         LadderIo io{};io.unit.ready=true;io.startOk=false;UsbUasRecoveryPolicy p{};
         auto out=UsbUasRecoverFlight<LadderIo::Result>(io,p,clean,true,false);
-        assert(out.fence==UsbUasRecoveryFence::Transport && !io.checks && !io.replays && io.fences==1);
+        assert(out.recovered && out.action==UsbUasRecoveryAction::UasReset && io.starts==1 && io.restarts==1);
+        assert(p.uasResets==1 && !p.botFallbacks);
+        LadderIo none{};none.unit.ready=true;none.startOk=false;none.restartOk=false;
+        out=UsbUasRecoverFlight<LadderIo::Result>(none,p,clean,true,false);
+        assert(out.fence==UsbUasRecoveryFence::Transport && !none.checks && !none.replays && none.fences==1);
+        p.uasResets=UsbUasRecoveryPolicy::MaxUasResets;
+        LadderIo spent{};spent.unit.ready=true;spent.startOk=false;
+        out=UsbUasRecoverFlight<LadderIo::Result>(spent,p,clean,true,false);
+        assert(out.fence==UsbUasRecoveryFence::Transport && !spent.restarts);
     }
     {
         LadderIo io{};io.bot=false;io.unit.ready=true;UsbUasRecoveryPolicy p{};

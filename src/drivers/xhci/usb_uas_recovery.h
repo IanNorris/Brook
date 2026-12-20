@@ -168,7 +168,8 @@ template<class Result> struct UsbUasRecoveryOutcome {
 //   bool quiesce()        the xHC provably no longer owns any TD or DMA page
 //                         of the failed transport; late events are dropped
 //   bool botAvailable()
-//   bool startBot()       select the BOT alternate on fresh bulk rings
+//   bool startBot()       select the BOT alternate on fresh bulk rings; on
+//                         failure restartUas() is tried within its budget
 //   bool restartUas()     reselect the UAS alternate on fresh stream rings
 //   UsbUnitCheck checkUnit()
 //   Result replay()       the failed flight's commands, in order, on the
@@ -186,8 +187,13 @@ template<class Result,class Io> UsbUasRecoveryOutcome<Result> UsbUasRecoverFligh
     out.action=policy.Choose(io.botAvailable(),injected);
     if(out.action==UsbUasRecoveryAction::Fence)return fence(UsbUasRecoveryFence::Budget);
     if(out.action==UsbUasRecoveryAction::BotFallback) {
-        if(!io.startBot())return fence(UsbUasRecoveryFence::Transport);
-        ++policy.botFallbacks;
+        if(io.startBot())++policy.botFallbacks;
+        else if(policy.uasResets<UsbUasRecoveryPolicy::MaxUasResets && io.restartUas()) {
+            // The BOT alternate refused: the UAS interface on fresh rings
+            // is the remaining way to continue.
+            out.action=UsbUasRecoveryAction::UasReset;
+            ++policy.uasResets;
+        } else return fence(UsbUasRecoveryFence::Transport);
     } else {
         if(!io.restartUas())return fence(UsbUasRecoveryFence::Transport);
         if(!injected)++policy.uasResets;
