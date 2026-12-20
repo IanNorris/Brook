@@ -29,5 +29,16 @@ int main() {
     static_assert(forced.explicitPolicy && !forced.governor);
     // The first-idle path never overrides an active quirk, matched or forced.
     static_assert(!CpuIdleFirstIdleStartsGovernor(true, dell.explicitPolicy && !dell.governor));
+    // Timer keep-alive: only CPU 0, only when allowed, only before the deadline.
+    static_assert(CpuIdleTimerPollWanted(0, true, 10, 11));
+    static_assert(!CpuIdleTimerPollWanted(0, true, 11, 11));
+    static_assert(!CpuIdleTimerPollWanted(1, true, 10, 11));
+    static_assert(!CpuIdleTimerPollWanted(0, false, 10, 11));
+    static_assert(!CpuIdleTimerPollWanted(0, true, 0, 0)); // never requested
+    // Extend never shortens, and saturates instead of wrapping.
+    static_assert(CpuIdleTimerPollExtend(0, 1000, 2000, 2400000) == 1000 + 2000ull * 2400000);
+    static_assert(CpuIdleTimerPollExtend(1ull << 60, 1000, 2000, 2400000) == 1ull << 60);
+    static_assert(CpuIdleTimerPollExtend(0, ~0ull - 5, 2000, 2400000) == ~0ull);
+    static_assert(CpuIdleTimerPollSliceUs < 1000); // shorter than one LAPIC tick
     puts("test_cpu_idle_policy: ok");
 }

@@ -7699,6 +7699,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             else if(st==CpuIdleState::Count)bad=true;else note=CpuIdleStateName(CpuIdleRequest(st).state);
         }
         else if(NetStrEq(cmd,"cpu idle reset")){CpuIdleResetCounters();note="counters reset";}
+        else if(NetStrEq(cmd,"cpu idle audio-poll on")){CpuIdleTimerPollAllow(true);note="audio timer keep-alive allowed";}
+        else if(NetStrEq(cmd,"cpu idle audio-poll off")){CpuIdleTimerPollAllow(false);note="audio timer keep-alive off";}
         else if(StrStartsWith(cmd,"cpu idle pkg-limit ")){
             const char* v=cmd+19;const bool digit=v[0]>='0'&&v[0]<='8'&&!v[1];
             const int r=digit?CpuIdleRequestPackageLimit(uint32_t(v[0]-'0')):-22;
@@ -7715,7 +7717,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             if(!digits||v>15)bad=true;else note=CpuIdleRequestEpb(v)?"requested":"unsupported or trial restoring";
         }
         else if(!NetStrEq(cmd,"cpu idle status") && !NetStrEq(cmd,"cpu idle") && !NetStrEq(cmd,"cpu epb status"))bad=true;
-        if(bad){DebugChannelSend("{\"error\":\"usage: cpu idle mwait on|off | cpu idle state hlt|c1|c1e|c3|c6|auto | cpu idle status|reset | cpu epb <0-15>|default|status\"}\n");}
+        if(bad){DebugChannelSend("{\"error\":\"usage: cpu idle mwait on|off | cpu idle state hlt|c1|c1e|c3|c6|auto | cpu idle audio-poll on|off | cpu idle status|reset | cpu epb <0-15>|default|status\"}\n");}
         else {
             CpuIdleRequestSample();
             // Give idle loops a moment to honour the sample/EPB request.
@@ -7729,6 +7731,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             r.text(",\"requested\":\"");r.text(st.autoMode?"auto":CpuIdleStateName(st.requested));r.text("\",\"state\":\"");r.text(CpuIdleStateName(st.choice.state));
             r.text("\",");r.field("hint",st.choice.hint<0?0xffffffffu:uint64_t(st.choice.hint));r.text(",");r.field("ecx",st.choice.ecx);
             r.text(",\"clamp\":\"");r.text(st.choice.clamp);r.text("\"");
+            r.text(",\"audio_poll\":{\"allowed\":");r.text(CpuIdleTimerPollAllowed()?"true":"false");
+            r.text(",\"active\":");r.text(CpuIdleTimerPollActive()?"true":"false");r.text("}");
             r.text(",\"epb_supported\":");r.text(st.epbSupported?"true":"false");
             r.text(",\"epb_target\":");if(st.epbTarget<0)r.text("null");else r.number(uint64_t(st.epbTarget));
             r.text(",\"epb_firmware\":");if(st.epbFirmware<0)r.text("null");else r.number(uint64_t(st.epbFirmware));
@@ -7748,6 +7752,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             for(uint32_t i=0;i<st.cpuCount;++i){if(i)r.text(",");const auto& c=st.cpus[i];
                 r.text("{");r.field("hlt",c.entries[0]);r.text(",");r.field("c1",c.entries[1]);r.text(",");r.field("c1e",c.entries[2]);
                 r.text(",");r.field("c3",c.entries[3]);r.text(",");r.field("c6",c.entries[4]);r.text(",");r.field("idle_tsc",c.idleTsc);
+                r.text(",");r.field("poll_slices",c.pollSlices);r.text(",");r.field("long_idles",c.longIdles);
                 r.text(",");r.field("core_c3",c.coreC3);r.text(",");r.field("core_c6",c.coreC6);r.text(",");r.field("core_c7",c.coreC7);
                 r.text(",");r.field("sample_tsc",c.sampleTsc);r.text(",");r.field("sample_gen",c.sampleGen);hex("epb",c.epb);
                 r.text(",\"auto\":{");r.field("c1",c.autoSelected[1]);r.text(",");r.field("c1e",c.autoSelected[2]);r.text(",");r.field("c3",c.autoSelected[3]);
