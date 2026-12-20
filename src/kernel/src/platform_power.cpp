@@ -4,6 +4,7 @@
 #include "boot_features.h"
 #include "boot_stick.h"
 #include "intel_bdw_scanout_target.h"
+#include "last_gasp.h"
 #include "lastlog.h"
 #include "rtc.h"
 #include "scheduler.h"
@@ -222,6 +223,15 @@ void FinishOrderlyTpm(bool record=true) {
 }
 bool IssuePower(bool restart,bool forceWarm,bool orderly,bool tpmRecord=true) {
     const bool available=restart?(plan.CanReset() || (forceWarm && plan.CanForceEfiRestart())):plan.CanPowerOff();
+#if !defined(BROOK_HOST_TEST)
+    // Before any reset or power-off write: the next boot's last-gasp report
+    // tells this deliberate end from a silent reset (a stronger earlier state,
+    // e.g. the stall watchdog's, is kept).
+    if (available)
+        LastGaspSetState(!restart ? lastgasp::State::OrderlyPowerOff :
+                         orderly ? lastgasp::State::OrderlyRestart : lastgasp::State::PlatformReset,
+                         (forceWarm ? 1u : 0u) | (tpmRecord ? 0u : 2u));
+#endif
     if (orderly && available) {
         // The caller already checked data and filesystem completion. Keep
         // the transport alive for the diagnostic ESP record and arm the

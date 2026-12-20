@@ -5,6 +5,7 @@
 #include "scheduler.h"
 #include "smp.h"
 #include "tsc_clock.h"
+#include "last_gasp.h"
 #include "stall_record.h"
 #include "serial.h"
 #include "build_info.h"
@@ -306,6 +307,10 @@ __attribute__((noinline)) void Escalate(uint32_t self, uint32_t cpu, uint64_t pr
         l.emit();
     }
     const uint32_t pid = Load(g_cpu[cpu].pid);
+    // Survives the reset only if DRAM does (last_gasp.h); detail = stuck CPU | pid << 8.
+    LastGaspSetState(action == uint8_t(SchedWatchdogHardAction::Reset) ? lastgasp::State::WatchdogReset
+                                                                       : lastgasp::State::Panic,
+                     (cpu & 0xff) | (pid << 8));
     if (action == uint8_t(SchedWatchdogHardAction::Reset)) {
         // The serial lock may belong to a parked CPU: stop normal serial
         // output (as the panic path does) before the reset path logs.

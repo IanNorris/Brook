@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 #include "brook_task_manager.h"
 #include "brook_core_dump.h"
 #include "gdt.h"
@@ -149,6 +150,13 @@ extern "C" void SyscallSnapshotCurrentC()
     // Thread diagnostics: the published ms floor (one load, no clock read)
     // marks the task as inside this syscall; count it in the histogram.
     proc->syscallEntryMs = brook::g_lapicTickCount | brook::ThreadDiagInSyscall;
+    // Opt-in exact per-syscall breadcrumb (`lastgasp syscalls on`); the
+    // default is the timer tick's sample of these task fields.
+    if (__builtin_expect(__atomic_load_n(&brook::g_lastGaspSyscalls, __ATOMIC_RELAXED), 0)) {
+        uint64_t cpu;
+        asm volatile("movq %%gs:176, %0" : "=r"(cpu));
+        brook::LastGaspSyscall(static_cast<uint32_t>(cpu), syscallNum, proc->pid, proc->tgid);
+    }
     const uint32_t slot = brook::ThreadDiagSlot(syscallNum);
     if (slot < brook::ThreadDiagSyscallSlots) ++proc->syscallCounts[slot];
     brook::CoreDumpPublishRegisters(proc,{

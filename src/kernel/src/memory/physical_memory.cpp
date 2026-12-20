@@ -9,6 +9,7 @@
 #include "../memory/virtual_memory.h"  // PhysToVirt (direct map) for frame poison
 #include "../memory/direct_map_limit.h"
 #include "../stall_record_model.h"
+#include "../last_gasp_model.h"
 #include "../ksym_addrs.h"             // KsymFindByAddr for callstack symbolization
 
 // Forward-declared to avoid circular headers.
@@ -770,6 +771,23 @@ static void MarkRangeFree(uint64_t physBase, uint64_t pages)
 // published so this boot never allocates the previous boot's record.
 static uint64_t g_stallRecordBase = 0;
 uint64_t PmmStallRecordBase() { return g_stallRecordBase; }
+// Last-gasp breadcrumbs (last_gasp_model.h): directly below the stall record,
+// so it moves only if the stall record does. Same rule: wholly inside one Free
+// range of this boot's map, else unavailable for this boot.
+static uint64_t g_lastGaspBase = 0;
+uint64_t PmmLastGaspBase() { return g_lastGaspBase; }
+static uint64_t ChooseLastGaspBase(const BootProtocol* proto, uint64_t stallBase)
+{
+    if (!stallBase || stallBase < lastgasp::RegionBytes) return 0;
+    const uint64_t base = stallBase - lastgasp::RegionBytes;
+    for (uint32_t i = 0; i < proto->memoryMapCount; ++i) {
+        const auto& d = proto->memoryMap[i];
+        if (d.type != MemoryType::Free) continue;
+        if (d.physicalStart <= base && base + lastgasp::RegionBytes <= d.physicalStart + d.pageCount * PAGE_SIZE)
+            return base;
+    }
+    return 0;
+}
 static uint64_t ChooseStallRecordBase(const BootProtocol* proto)
 {
     struct View {
@@ -829,6 +847,8 @@ void PmmInit(const BootProtocol* proto)
 
     g_stallRecordBase = ChooseStallRecordBase(proto);
     if (g_stallRecordBase) MarkRangeUsed(g_stallRecordBase, stallrec::RegionPages);
+    g_lastGaspBase = ChooseLastGaspBase(proto, g_stallRecordBase);
+    if (g_lastGaspBase) MarkRangeUsed(g_lastGaspBase, lastgasp::RegionPages);
 
     // Kernel image (includes BSS where this bitmap lives).
     static constexpr uint64_t KERNEL_VIRT_BASE = 0xFFFFFFFF80000000ULL;
@@ -872,6 +892,7 @@ bool PmmPublishDirectMap(const BootProtocol* proto,uint64_t end)
     const uint64_t kernelBytes=reinterpret_cast<uint64_t>(&__kernel_end_sym)-kernelBase;
     MarkRangeUsed(proto->kernelPhysBase,(kernelBytes+PAGE_SIZE-1)/PAGE_SIZE);
     if (g_stallRecordBase) MarkRangeUsed(g_stallRecordBase, stallrec::RegionPages);
+    if (g_lastGaspBase) MarkRangeUsed(g_lastGaspBase, lastgasp::RegionPages);
     const auto& fb=proto->framebuffer;
     if (fb.physicalBase && fb.height && fb.stride) {
         const uint64_t bytes=uint64_t(fb.stride)*fb.height;

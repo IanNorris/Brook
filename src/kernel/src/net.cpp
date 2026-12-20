@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 #include "session_lock.h"
 #include "debug_bridge_ro_policy.h"
 #include "kernel_constinit.h"
@@ -8446,6 +8447,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     }
     else if(LastLogHandleCommand(cmd)) {}
     else if(FaultGuardHandleCommand(cmd)) {}
+    else if(LastGaspHandleCommand(cmd)) {}
     else if(BdwHangHandleCommand(cmd)) {}
     else if(NetStrEq(cmd,"compat census reset")) {
         CompatCensusReset();

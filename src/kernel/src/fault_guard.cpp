@@ -7,6 +7,7 @@
 #include "gdt.h"
 #include "idt.h"
 #include "kprintf.h"
+#include "last_gasp.h"
 #include "lastlog.h"
 #include "net.h"
 #include "panic.h"
@@ -302,6 +303,32 @@ void SelfTestThread(void*)
         // Overflow this thread's kernel stack into its guard page: the #PF
         // cannot be pushed, so the CPU raises #DF on IST1.
         Recurse(0);
+    } else if (!strcmp(mode, "rsp")) {
+        // A kernel RSP that cannot be pushed to: the #UD below cannot be
+        // delivered (#SS -> #SS) and the CPU raises #DF on IST1.
+        __asm__ volatile("cli; movabs $0x8000000000001000, %%rax; mov %%rax, %%rsp; ud2" ::: "rax", "memory");
+    } else if (!strcmp(mode, "sysret")) {
+        // The Intel SYSRET hazard: a non-canonical RCX makes SYSRET #GP at
+        // CPL0 on whatever RSP is loaded, here the user RSP (the syscall
+        // exit path refuses such an RCX; this is what it guards). The user
+        // RSP is an address no kernel root maps (the kernel root keeps the
+        // low identity map, so a low RSP would just be written through), so
+        // the #GP push faults and the CPU raises #DF on IST1. On AMD the
+        // #GP is taken at CPL3 instead and kills this kernel thread.
+        __asm__ volatile("cli; movabs $0x00007ff000001000, %%rax; mov %%rax, %%rsp; "
+                         "movabs $0x0000800000000000, %%rcx; mov $0x2, %%r11; sysretq"
+                         ::: "rax", "rcx", "r11", "memory");
+    } else if (!strcmp(mode, "triple")) {
+        // A real triple fault: an empty IDT makes int3 #GP, the #GP #DF, the
+        // #DF a shutdown. No handler runs; only the last-gasp ring survives.
+        if (LastGaspPreviousClass() == lastgasp::ResetClass::Silent) {
+            KPrintf("FAULT_GUARD_SELFTEST triple already ran (previous boot silent); not repeating\n");
+            return;
+        }
+        LastGaspEvent(SmpCurrentCpuIndex(), lastgasp::Event::Test, 0, 0, 0x7121e, 0);
+        SchedulerSleepMs(50);  // a few more ticks into the ring
+        struct __attribute__((packed)) { uint16_t limit; uint64_t base; } empty{0, 0};
+        __asm__ volatile("cli; lidt %0; int3" :: "m"(empty) : "memory");
     } else if (!strcmp(mode, "mc")) {
         // Software #MC (MCIP clear): runs the real handler on IST3.
         __asm__ volatile("int $18");
@@ -359,6 +386,8 @@ void FaultGuardCrumb(uint32_t cpu, Crumb kind, uint32_t pid, uint32_t otherPid, 
     e.a = a; e.b = b; e.pid = pid; e.otherPid = otherPid;
     e.kind = static_cast<uint8_t>(kind);
     CrumbPush(g_rings[cpu], e);
+    // Mirror into the reset-surviving ring (same kind numbers 1-9).
+    LastGaspEvent(cpu, static_cast<lastgasp::Event>(kind), pid, otherPid, a, b);
 }
 
 void FaultGuardBeforeLoad(uint32_t cpu, const Process* from, const Process* to, bool exiting)
@@ -562,6 +591,10 @@ void FaultGuardMachineCheck(const InterruptFrameView& frame, void (*put)(const c
     }
     const McAction action = McDecide(mcg, fatal, owns);
     FaultGuardCrumb(cpu, Crumb::MachineCheck, 0, 0, frame.ip, mcg, false);
+    if (action != McAction::Return) {
+        LastGaspFatal(cpu, 18, frame.ip, frame.sp, mcg);
+        LastGaspSetState(lastgasp::State::FatalHalt, 18);
+    }
     LastLogRequestFlush();
     if (action == McAction::Return) {
         put("FAULT_GUARD machine_check action=return\n");
@@ -595,7 +628,10 @@ void FaultGuardBootStart()
         // A fatal self-test resets the machine (stall watchdog); run it once,
         // then let the next boot report what the record carried.
         const bool fatal = strcmp(g_testMode, "idt") != 0 && strcmp(g_testMode, "stress") != 0;
-        if (fatal && previousFaults) {
+        const auto previousClass = LastGaspPreviousClass();
+        const bool previousFatal = previousClass == lastgasp::ResetClass::Silent ||
+            previousClass == lastgasp::ResetClass::Watchdog || previousClass == lastgasp::ResetClass::Panic;
+        if (fatal && (previousFaults || previousFatal)) {
             KPrintf("FAULT_GUARD_SELFTEST %s already ran (previous record); not repeating\n", g_testMode);
             return;
         }
