@@ -1,7 +1,22 @@
 #include "boot_variable_inventory.h"
+#include "brook_rust_loader.h"
+#include "console.h"
 #include "Protocol/LoadedImage.h"
 #include "Protocol/SimpleFileSystem.h"
 #include "Guid/GlobalVariable.h"
+
+// Only BROOKINV links this translation unit. Rust never receives a firmware
+// pointer and can report a panic without allocating or unwinding.
+extern "C" void brook_runtime_loader_character(UINT8 character)
+{
+    const char16_t text[] = {char16_t(character), 0};
+    brook::bootloader::ConsolePrint(text);
+}
+
+extern "C" [[noreturn]] void brook_runtime_loader_panic()
+{
+    brook::bootloader::Halt(EFI_ABORTED, u"Rust inventory loader panic");
+}
 
 namespace brook { namespace bootloader {
 namespace {
@@ -49,6 +64,11 @@ bool Collect(EFI_RUNTIME_SERVICES* rt) {
 }
 }
 void SaveBootVariableInventory(EFI_HANDLE image,EFI_SYSTEM_TABLE* system) {
+    // EfiMain initializes ConOut in quiet mode immediately before this call.
+    ConsoleSetQuiet(false);
+    brook_rust_loader_inventory_announce();
+    ConsoleSetQuiet(true);
+
     if(!system || !system->BootServices || !Collect(system->RuntimeServices))return;
     auto* bs=system->BootServices;EFI_GUID loadedGuid=EFI_LOADED_IMAGE_PROTOCOL_GUID;
     EFI_GUID fsGuid=EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;EFI_LOADED_IMAGE_PROTOCOL* loaded=nullptr;

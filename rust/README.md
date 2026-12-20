@@ -1,6 +1,6 @@
 # Brook Rust workspace
 
-Crates: `shared` (brook_shared, no_std, no unsafe), `kernel` (brook_kernel, staticlib plus rlib) and `loader` (brook_loader, empty until the UEFI skeleton).
+Crates: `shared` (brook_shared, no_std, no unsafe), `kernel` (brook_kernel, staticlib plus rlib) and `loader` (brook_loader, no_std staticlib for the non-shipping UEFI inventory diagnostic).
 
 Build inside `nix-shell`, offline and locked:
 
@@ -12,6 +12,34 @@ Build inside `nix-shell`, offline and locked:
 Conventions: no external dependencies; TitleCase module files need `#[allow(non_snake_case)]` on their `mod` line; category directories are created by the first task that uses them (see the taxonomy task).
 
 Background pages: [docs/brook/](../docs/brook/README.md) (the port, strong types, code map, categories) and [docs/os-concepts/](../docs/os-concepts/README.md).
+
+## UEFI inventory test
+
+Only `bootloader_inventory` links `brook_loader`. It prints through ConOut
+after console initialization and returns to the C++ inventory collector.
+There is no allocator. The panic path uses the loader's fatal console and
+halts while Boot Services are live. Never install either fixture on hardware.
+
+Run from the checkout root inside the pinned shell with KVM available and
+the UEFI headers initialized. The test locks QEMU and uses disposable FAT
+images and copies of the OVMF variables.
+
+    for variant in inventory panic; do
+        flock /tmp/brook-build.lock cmake -S src/bootloader -B build/$variant -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchains/uefi-x86_64-clang.cmake" \
+            -DBROOK_ROOT="$PWD" -DCMAKE_BUILD_TYPE=Release -DBROOK_BUILD_BOOT_INVENTORY=ON \
+            -DBROOK_INVENTORY_PANIC_TEST=$([ "$variant" = panic ] && echo ON || echo OFF)
+        flock /tmp/brook-build.lock cmake --build build/$variant -j8 --target bootloader_inventory
+    done
+    python3 scripts/test_rust_loader_qemu.py build/inventory/BROOKINV.efi build/panic/BROOKINV.efi
+
+Compare `build/inventory/BROOKINV.efi` across two clean worktrees with
+`cmp`. Run `scripts/check_loader_hash.sh HEAD` under the build lock for
+the independent shipping loader comparison. To refresh the checked-in
+inventory ABI after an export change, run from `rust/` and review the diff.
+
+    cbindgen --config loader/cbindgen.toml loader/src/exports/InventoryExports.rs \
+        -o ../src/rust_interface/generated/brook_rust_loader.h
 
 ## Porting playbook
 

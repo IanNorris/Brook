@@ -200,9 +200,29 @@ endif()
 # Separate one-time diagnostic: does not alter the regular or guarded target.
 option(BROOK_BUILD_BOOT_INVENTORY "Build a boot-variable inventory loader" OFF)
 if(BROOK_BUILD_BOOT_INVENTORY)
+    include("${BROOK_ROOT}/cmake/BrookRust.cmake")
+    option(BROOK_INVENTORY_PANIC_TEST "Force a Rust panic in the OVMF inventory fixture" OFF)
+    set(inventory_features "")
+    if(BROOK_INVENTORY_PANIC_TEST)
+        list(APPEND inventory_features test-panic-hook)
+    endif()
+    file(REAL_PATH "${BROOK_ROOT}" inventory_root)
+    brook_rust_staticlib(brook_loader CRATE brook_loader TRIPLE x86_64-unknown-uefi
+        PROFILE loader-release FEATURES ${inventory_features}
+        ENVIRONMENT "CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=${inventory_root}=/brook")
+    find_program(inventory_cbindgen cbindgen REQUIRED)
+    add_custom_target(inventory_header_check
+        COMMAND ${inventory_cbindgen} --config loader/cbindgen.toml
+            loader/src/exports/InventoryExports.rs -o "${CMAKE_CURRENT_BINARY_DIR}/brook_rust_loader.h"
+        COMMAND ${CMAKE_COMMAND} -E compare_files "${CMAKE_CURRENT_BINARY_DIR}/brook_rust_loader.h"
+            "${BROOK_ROOT}/src/rust_interface/generated/brook_rust_loader.h"
+        WORKING_DIRECTORY "${BROOK_ROOT}/rust"
+        VERBATIM)
     get_target_property(INVENTORY_SOURCES bootloader SOURCES)
     add_executable(bootloader_inventory ${INVENTORY_SOURCES} src/boot_variable_inventory.cpp)
     target_include_directories(bootloader_inventory PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" ${UEFI_INCLUDE_DIRS} ${SHARED_INCLUDE_DIRS} src)
+    add_dependencies(bootloader_inventory inventory_header_check)
+    target_link_libraries(bootloader_inventory PRIVATE brook_loader)
     target_compile_options(bootloader_inventory PRIVATE -Wall -Wextra -Werror -Wshadow -Wno-unused-parameter)
     target_compile_definitions(bootloader_inventory PRIVATE BROOK_EFI_BOOT_INVENTORY=1)
     target_link_options(bootloader_inventory PRIVATE "/entry:EfiMain")

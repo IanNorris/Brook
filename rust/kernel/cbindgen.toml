@@ -31,6 +31,8 @@ include = [
 # the header, letting the compiler check the definition. brook_runtime_panic stays excluded:
 # cbindgen cannot express its [[noreturn]]. scripts/rust_policy_imports.py enforces this.
 exclude = ["kmalloc", "kfree", "krealloc", "brook_runtime_panic",
+           # Loader-only imports declared by boot_variable_inventory.cpp.
+           "brook_runtime_loader_character", "brook_runtime_loader_panic",
            # Feature-gated test export, declared by kernel.cpp under BROOK_RUST_PANIC_TEST_HOOK.
            "brook_rust_test_runtime_panic"]
 

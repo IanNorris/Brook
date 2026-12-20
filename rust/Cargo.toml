@@ -40,3 +40,10 @@ panic = "abort"
 [profile.host-ffi]
 inherits = "dev"
 panic = "abort"
+
+# PCR4 reproducibility. The UEFI linker also uses /Brepro.
+[profile.loader-release]
+inherits = "release"
+debug = 0
+codegen-units = 1
+panic = "abort"
