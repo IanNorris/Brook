@@ -218,6 +218,9 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-damage-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_present_pace_test.c -o brook-desktop-present-pace-test
     ./brook-desktop-present-pace-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror glass_rain_beads_test.c -o brook-glass-rain-beads-test -lm
+    ./brook-glass-rain-beads-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror glass_rain_beads_shot.c -o brook-glass-rain-beads-shot -lm
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_buffer_age_test.c -o brook-desktop-buffer-age-test
     ./brook-desktop-buffer-age-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_scanout_ring_test.c -o brook-desktop-scanout-ring-test
