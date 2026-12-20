@@ -92,7 +92,7 @@ unsigned RuntimeValue(RuntimeOption option, features::Text value) {
 #endif
     case RuntimeOption::StandbyMinutes: return value.data ? FeatureNumber(value) : 10;
     case RuntimeOption::GlassPriority: return ResolveBootSwitch(value, g_nvGlassImagePriority);
-    case RuntimeOption::GlassLight: return ResolveBootSwitch(value, false);   // default off
+    case RuntimeOption::GlassLight: return ResolveBootSwitch(value, true);   // default on (20 Dec, T37)
     case RuntimeOption::Invalid:
     case RuntimeOption::Count:
 #if !defined(BROOK_NV_DISPLAY)

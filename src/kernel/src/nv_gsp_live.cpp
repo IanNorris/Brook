@@ -2282,13 +2282,13 @@ void AutostartRun(bool display, bool dispRm) {
 #if defined(BROOK_NV_DISPLAY)
         if (NvDrmNodeEnabled() && NvDispGlassBootProvisioned() && !NvDispGlassBootEnabled())
             BootFeatureApplied("nv-glass");
-        // Light present (nv_glass_light.h): RAM policy, the saved value is the initial state.
+        // Light present (nv_glass_light.h): RAM policy, the saved value is the initial state;
+        // unset it is on (20 Dec, T37 evidence), except on a safe boot.
         constexpr char light[] = "nv-glass-light-present";
         const auto requestedLight = BootFeatureRuntimeInitial(light, features::Platform::Nvidia);
-        if (requestedLight.data) {
-            DesktopPresentLightSet(features::Matches(requestedLight, "on"));
-            if (NvDrmNodeEnabled()) BootFeatureApplied(light);
-        }
+        const bool lightOn = requestedLight.data ? features::Matches(requestedLight, "on") : !BootFeaturesStatus().safe;
+        DesktopPresentLightSet(lightOn);
+        if (requestedLight.data && NvDrmNodeEnabled()) BootFeatureApplied(light);
 #endif
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,

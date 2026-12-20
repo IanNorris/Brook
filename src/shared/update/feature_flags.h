@@ -160,10 +160,12 @@ inline constexpr Flag kFlags[] = {
      ApplyKind::Live, LiveControl::NvidiaGlassImportCache},
     // 18 Dec (Ian): T34 light present. A focused opaque fullscreen game covering one head is
     // copied by the copy engine straight into that head's scanout slot (no graphics-engine
-    // composite); the sibling head's damage alone is composed. Off by default.
-    // `desktop present light on|off|status`.
+    // composite); the sibling head's damage alone is composed.
+    // 20 Dec: on by default (T37 BG3: head 0 56.6/s vs 50/s composed, +2.3 game upd/s,
+    // -0.9 GPU ms/upd, 18,171 copies with 0 failures; handoff 0.18 ms vs 6.8-11.3 ms).
+    // Safe boot keeps it off. `desktop present light on|off|status`.
     {"nv-glass-light-present", "Copy a fullscreen game to its display with the copy engine instead of compositing it",
-     Phase::Runtime, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0,
+     Phase::Runtime, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0,
      ApplyKind::Live, LiveControl::NvidiaGlassLightPresent},
     // 3 Dec (Ian): rain on the Glass material, its intensity following system load; no drawing
     // or redraws at idle. "off" removes the effect entirely. Runtime: /tmp/brook-glass-rain.

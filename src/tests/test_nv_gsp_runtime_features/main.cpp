@@ -177,14 +177,14 @@ void Trial2cRuntimeReset()
 }
 
 // The two T34 live switches: priority follows the image marker when unset,
-// light present defaults off; both apply through the same transaction.
+// light present defaults on (20 Dec); both apply through the same transaction.
 void GlassSwitches() {
     assert(priority < features::kFlagCount && light < features::kFlagCount);
     assert(features::kFlags[priority].application == features::ApplyKind::Live &&
            features::kFlags[light].application == features::ApplyKind::Live);
-    assert(!strcmp(features::kFlags[light].currentDefault, "off"));
+    assert(!strcmp(features::kFlags[light].currentDefault, "on"));
     assert(RuntimeValue(RuntimeOptionFor(priority), {}) == 1);   // the image default follows the marker
-    assert(RuntimeValue(RuntimeOptionFor(light), {}) == 0);
+    assert(RuntimeValue(RuntimeOptionFor(light), {}) == 1);
     Read(priority, "off");
     Read(light, "off");
     Receipt receipt{0, 0, aux.FrameUnlocked(), aux.ImportCacheEnabled()};
@@ -193,12 +193,17 @@ void GlassSwitches() {
     Read(priority, "on");
     Read(light, "on");
     assert(glassPriorityApplies == 1 && g_nvGlassPriority && lightPolicy);
-    // Unset returns to the image defaults: the marker (on) and off.
+    // Unset returns to the image defaults: the marker (on) and on.
     const NvRuntimeFeatureEdit reset[] = {{priority, nullptr, 0, "on"}, {light, nullptr, 0, "on"}};
     assert(NvGspRuntimeFeaturesApply(reset, 2, Commit, &receipt) == 0);
     Read(priority, "on");
+    Read(light, "on");
+    assert(glassPriorityApplies == 1 && lightPolicy);   // no change, no second RM attempt
+    // Off is a saved value and survives as such.
+    const NvRuntimeFeatureEdit lightOff[] = {{light, "off", 3, "on"}};
+    assert(NvGspRuntimeFeaturesApply(lightOff, 1, Commit, &receipt) == 0);
     Read(light, "off");
-    assert(glassPriorityApplies == 1 && !lightPolicy);   // no change, no second RM attempt
+    assert(!lightPolicy);
     const NvRuntimeFeatureEdit off[] = {{priority, "off", 3, "on"}};
     assert(NvGspRuntimeFeaturesApply(off, 1, Commit, &receipt) == 0);
     Read(priority, "off");
