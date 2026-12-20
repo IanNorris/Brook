@@ -63,6 +63,10 @@ struct UsbStorageTiming {
     UsbReadHistogram readsBySource[UsbReadSourceCount];
     uint64_t admissionUs,transportUs,transportIdentityUs,sessionUs,mountUs;
     uint64_t uasDropBotUs, uasSetInterfaceUs, uasConfigureUs, uasIdentifyUs;
+    // Incomplete UAS flights and their recovery (usb_uas_recovery.h).
+    // uasLastFault is the UsbUasFault value of the most recent one.
+    uint64_t uasFaults, uasRecoveries, uasBotFallbacks, uasFences;
+    uint32_t uasLastFault;
 };
 static constexpr uint32_t DEVICE_IOCTL_USB_STORAGE_TIMING = 0x42460006;
 // Positive preferred size in bytes, or an unsupported error.
