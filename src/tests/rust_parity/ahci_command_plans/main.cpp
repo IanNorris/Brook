@@ -63,7 +63,7 @@ Outcome RunRust(const Case& c) {
         return PlanResult(brook_rust_storage_ahci_commands_plan_flush(c.flag), plan, true);
     case Function::CheckedDataContains: {
         Outcome o;
-        o.result = brook_rust_storage_ahci_commands_data_contains(c.start, c.extent, c.offset, c.bytes);
+        o.result = brook_rust_storage_ahci_commands_data_contains(c.start, c.extent, c.offset, c.length);
         return o;
     }
     case Function::CheckedDataWritePlan: {
@@ -113,7 +113,7 @@ Case DecodeCase(brook::parity::RecordReader& reader) {
         c.dma64 = reader.Bool();
         break;
     case Function::CheckedDataContains:
-        c.start = reader.U64(); c.extent = reader.U64(); c.offset = reader.U64(); c.bytes = uint32_t(reader.U64());
+        c.start = reader.U64(); c.extent = reader.U64(); c.offset = reader.U64(); c.length = reader.U64();
         break;
     case Function::CheckedDataWritePlan:
         for (uint8_t& byte : c.fis) byte = reader.U8();
@@ -129,8 +129,24 @@ Case DecodeCase(brook::parity::RecordReader& reader) {
     return c;
 }
 
+Record Replay(const Bytes& goldenRecord) {
+    brook::parity::RecordReader reader(goldenRecord);
+    const Case c = DecodeCase(reader);
+    return EncodeOutcome(c, RunRust(c));
+}
+
 void Compare(brook::parity::ParityRun& run) {
-    ForEachCase([&](const Case& c) {
+    // A truncated length of one would fit; the full 64-bit request must fail.
+    Case fullWidth;
+    fullWidth.function = Function::CheckedDataContains;
+    fullWidth.extent = 512;
+    fullWidth.length = (1ull << 32) + 1;
+    const Record refused = EncodeOutcome(fullWidth, Outcome{});
+    CHECK_PARITY(run, EncodeInputs(fullWidth), refused, EncodeOutcome(fullWidth, RunCpp(fullWidth)));
+    CHECK_PARITY(run, EncodeInputs(fullWidth), refused, EncodeOutcome(fullWidth, RunRust(fullWidth)));
+    CHECK_PARITY(run, EncodeInputs(fullWidth), refused, Replay(refused.Bytes()));
+
+    ForEachCase(brook::parity::CaseCount(), true, [&](const Case& c) {
         CHECK_PARITY(run, EncodeInputs(c), EncodeOutcome(c, RunCpp(c)), EncodeOutcome(c, RunRust(c)));
         // An inbound flag byte other than 0 or 1 must act like true. The C++ side converts to bool,
         // so its result for `disabled = true` is the reference for every non-zero byte.
@@ -146,12 +162,6 @@ void Compare(brook::parity::ParityRun& run) {
             }
         }
     });
-}
-
-Record Replay(const Bytes& goldenRecord) {
-    brook::parity::RecordReader reader(goldenRecord);
-    const Case c = DecodeCase(reader);
-    return EncodeOutcome(c, RunRust(c));
 }
 
 }  // namespace

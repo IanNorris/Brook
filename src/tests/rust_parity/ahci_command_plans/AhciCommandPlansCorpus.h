@@ -18,8 +18,9 @@
 namespace brook::ahci_plans {
 
 constexpr uint64_t CorpusSeed = 0x6168636970306e31ULL;  // "ahcip0n1"
-// Random cases per function, on top of the edge-value grids.
-constexpr unsigned RandomCasesPerFunction = 500;
+// Preserve the original four groups of 500 random draws in the golden capture.
+constexpr uint64_t RandomGroups = 4;
+constexpr uint64_t GoldenRandomCases = RandomGroups * 500;
 // Pre-set outputs; a failed call must leave them as they were.
 constexpr uint8_t FisSentinel = 0xa5;
 constexpr uint16_t FlagsSentinel = 0x5a5a;
@@ -47,7 +48,7 @@ enum class Function : uint8_t {
 // One call; each function reads only the fields it names (see EncodeInputs).
 struct Case {
     Function function = Function::ReadPlanDma;
-    uint64_t dma = 0, lba = 0, diskSectors = 0, start = 0, extent = 0, offset = 0;
+    uint64_t dma = 0, lba = 0, diskSectors = 0, start = 0, extent = 0, offset = 0, length = 0;
     uint32_t sectors = 0, bytes = 0, misses = 0, msiOffset = 0;
     uint16_t control = 0;
     bool dma64 = false, flag = false, interrupted = false, timedOut = false, completed = false, disabled = false;
@@ -79,7 +80,7 @@ inline golden::Record EncodeInputs(const Case& c) {
     case Function::PlanRead:
     case Function::PlanWrite:
         return record.U64(c.lba).U32(c.sectors).U64(c.diskSectors).U64(c.dma).Bool(c.dma64);
-    case Function::CheckedDataContains: return record.U64(c.start).U64(c.extent).U64(c.offset).U64(c.bytes);
+    case Function::CheckedDataContains: return record.U64(c.start).U64(c.extent).U64(c.offset).U64(c.length);
     case Function::CheckedDataWritePlan:
         for (uint8_t byte : c.fis) record.U8(byte);
         return record.U32(c.bytes).U64(c.start).U64(c.extent);
@@ -151,7 +152,7 @@ inline Outcome RunCpp(const Case& c) {
     case Function::PlanFlush: return PlanOutcome(AhciPlanFlush(plan, c.flag), plan);
     case Function::CheckedDataContains: {
         Outcome o;
-        o.result = AhciCheckedDataContains(c.start, c.extent, c.offset, c.bytes);
+        o.result = AhciCheckedDataContains(c.start, c.extent, c.offset, c.length);
         return o;
     }
     case Function::CheckedDataWritePlan: {
@@ -201,19 +202,27 @@ constexpr uint32_t EdgeMisses[] = {0, 1, 6, 7, 8, 9, 0xffffffffu};
 constexpr uint64_t EdgeExtents[] = {0, 512, 1024, 513, 65536, ~uint64_t{0} - 511, ~uint64_t{0}};
 constexpr uint64_t EdgeStarts[] = {0, 512, 513, 4096, ~uint64_t{0} - 511, ~uint64_t{0}};
 constexpr uint64_t EdgeDataOffsets[] = {0, 511, 512, 513, 4096, 4608, 1ull << 20, ~uint64_t{0}};
-constexpr uint64_t EdgeDataBytes[] = {0, 1, 512, 513, 65536, ~uint64_t{0}};
+// The original length grid captured UINT32_MAX due to a narrowing conversion.
+constexpr uint64_t EdgeDataBytes[] = {0, 1, 512, 513, 65536, UINT32_MAX};
+// Live compare also exercises the full-width lengths and 28-bit LBA boundary.
+constexpr uint64_t AdditionalDataBytes[] = {1ull << 32, (1ull << 32) + 1, UINT64_MAX};
+constexpr uint64_t AdditionalLbas[] = {(1ull << 28) - 1, 1ull << 28, (1ull << 28) + 1};
 constexpr uint8_t Opcodes[] = {0x35, 0x25, 0x00, 0xec, 0xea};
 
 // Each RNG draw is its own statement (argument evaluation order is unspecified).
 template <class Visit>
-void ForEachCase(Visit visit) {
+void ForEachCase(uint64_t randomCases, bool extendedEdges, Visit visit) {
     golden::SplitMix64 random(CorpusSeed);
+    uint64_t group = 0;
+    const auto nextRandomCount = [&] {
+        return randomCases / RandomGroups + (group++ < randomCases % RandomGroups);
+    };
     Case c;
     c.function = Function::ReadPlanDma;
     for (uint64_t dma : EdgeAddresses)
         for (uint32_t bytes : EdgeByteCounts)
             for (bool dma64 : {false, true}) { c.dma = dma; c.bytes = bytes; c.dma64 = dma64; visit(c); }
-    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+    for (uint64_t i = 0, count = nextRandomCount(); i < count; i++) {
         c.dma = random.Next();
         c.bytes = random.NextU32() & ~1u;
         c.dma64 = random.NextBelow(2);
@@ -226,7 +235,7 @@ void ForEachCase(Visit visit) {
     for (Function function : {Function::PlanRead, Function::PlanWrite}) {
         c = Case{};
         c.function = function;
-        for (uint64_t lba : EdgeLbas)
+        const auto visitLba = [&](uint64_t lba) {
             for (uint32_t sectors : EdgeSectors)
                 for (uint64_t disk : EdgeDiskSectors)
                     for (uint64_t dma : PlanAddresses)
@@ -234,7 +243,11 @@ void ForEachCase(Visit visit) {
                             c.lba = lba; c.sectors = sectors; c.diskSectors = disk; c.dma = dma; c.dma64 = dma64;
                             visit(c);
                         }
-        for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+        };
+        for (uint64_t lba : EdgeLbas) visitLba(lba);
+        if (extendedEdges)
+            for (uint64_t lba : AdditionalLbas) visitLba(lba);
+        for (uint64_t i = 0, count = nextRandomCount(); i < count; i++) {
             // A random right shift keeps the values spread over many magnitudes, so small LBAs are common.
             const uint64_t lbaShift = random.NextBelow(RandomMagnitudeShifts);
             c.lba = random.Next() >> lbaShift;
@@ -250,8 +263,12 @@ void ForEachCase(Visit visit) {
     c.function = Function::CheckedDataContains;
     for (uint64_t start : EdgeStarts)
         for (uint64_t extent : EdgeExtents)
-            for (uint64_t offset : EdgeDataOffsets)
-                for (uint64_t bytes : EdgeDataBytes) { c.start = start; c.extent = extent; c.offset = offset; c.bytes = bytes; visit(c); }
+            for (uint64_t offset : EdgeDataOffsets) {
+                c.start = start; c.extent = extent; c.offset = offset;
+                for (uint64_t length : EdgeDataBytes) { c.length = length; visit(c); }
+                if (extendedEdges)
+                    for (uint64_t length : AdditionalDataBytes) { c.length = length; visit(c); }
+            }
     c = Case{};
     c.function = Function::CheckedDataWritePlan;
     for (uint8_t opcode : Opcodes)
@@ -274,7 +291,7 @@ void ForEachCase(Visit visit) {
     c.function = Function::MsiRegisters;
     for (uint32_t offset : EdgeOffsets)
         for (uint16_t control : EdgeControls) { c.msiOffset = offset; c.control = control; visit(c); }
-    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+    for (uint64_t i = 0, count = nextRandomCount(); i < count; i++) {
         const uint32_t offset = uint32_t(random.NextBelow(MsiOffsetBound));
         const bool aligned = random.NextBelow(2);
         c.msiOffset = aligned ? offset & ~3u : offset;

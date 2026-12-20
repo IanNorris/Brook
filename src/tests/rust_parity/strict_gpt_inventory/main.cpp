@@ -37,7 +37,7 @@ struct FacadeImplementation {
 };
 
 void Compare(brook::parity::ParityRun& run) {
-    ForEachCase([&](const Case& c) {
+    ForEachCase(brook::parity::CaseCount(), [&](const Case& c) {
         CHECK_PARITY(run, InputsRecord(Normalized(c)), RunWith<CppImplementation>(c, true), RunWith<FacadeImplementation>(c, true));
     });
 }

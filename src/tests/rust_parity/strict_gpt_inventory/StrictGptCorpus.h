@@ -20,7 +20,8 @@ namespace brook::gpt_corpus {
 using Bytes = std::vector<uint8_t>;
 
 constexpr uint64_t CorpusSeed = 0x7374726963744750ULL;  // "strictGP"
-constexpr unsigned RandomCasesPerFunction = 300;
+constexpr uint64_t RandomFunctions = 4;
+constexpr uint64_t GoldenRandomCases = RandomFunctions * 300;
 constexpr uint32_t SectorBytes = 512;
 constexpr uint32_t HeaderBytes = 512;
 constexpr uint32_t MbrEntryOffset = 446;
@@ -323,7 +324,7 @@ constexpr Field HeaderFields[] = {{8, false}, {12, false}, {16, false}, {20, fal
 
 // Each RNG draw is its own statement (argument evaluation order is unspecified).
 template <class Visit>
-void CrcAndSmallCases(Visit visit, golden::SplitMix64& random) {
+void CrcAndSmallCases(Visit visit, golden::SplitMix64& random, uint64_t randomCases) {
     Case c;
     c.function = Function::Crc32;
     for (uint32_t length : {0u, 1u, 2u, 3u, 4u, 8u, 15u, 16u, 17u, 19u, 20u, 21u, 24u, 91u, 92u, 93u, 128u, 511u, 512u}) {
@@ -340,7 +341,7 @@ void CrcAndSmallCases(Visit visit, golden::SplitMix64& random) {
     c.a = Bytes{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     for (bool header : {false, true}) { c.flag = header; visit(c); }
     c.flag = false;
-    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+    for (uint64_t i = 0; i < randomCases; i++) {
         const uint32_t length = uint32_t(random.NextBelow(HeaderBytes + 1));
         c.a.assign(length, 0);
         for (auto& byte : c.a) { const uint32_t draw = random.NextU32(); byte = uint8_t(draw); }
@@ -351,7 +352,7 @@ void CrcAndSmallCases(Visit visit, golden::SplitMix64& random) {
 }
 
 template <class Visit>
-void MbrCases(Visit visit, golden::SplitMix64& random) {
+void MbrCases(Visit visit, golden::SplitMix64& random, uint64_t randomCases) {
     Case c;
     c.function = Function::ProtectiveMbr;
     for (uint64_t sectors : SectorSizes()) {
@@ -382,7 +383,7 @@ void MbrCases(Visit visit, golden::SplitMix64& random) {
             }
     }
     // Random entry tables: each slot gets a random type, flag, start and length (often the valid ones).
-    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+    for (uint64_t i = 0; i < randomCases; i++) {
         const uint32_t sectorPick = uint32_t(random.NextBelow(SectorSizes().size()));
         c.sectors = SectorSizes()[sectorPick];
         c.a = BaseMbr(c.sectors ? c.sectors : 1);
@@ -409,7 +410,7 @@ void MbrCases(Visit visit, golden::SplitMix64& random) {
 
 // Applies one change to a copy of `base`; with `fix`, a 4-byte header checksum is recomputed after it.
 template <class Visit>
-void HeaderCases(Visit visit, golden::SplitMix64& random) {
+void HeaderCases(Visit visit, golden::SplitMix64& random, uint64_t randomCases) {
     Case c;
     c.function = Function::CheckHeader;
     c.sectorSize = SectorBytes;
@@ -466,7 +467,7 @@ void HeaderCases(Visit visit, golden::SplitMix64& random) {
         }
     }
     // Random: several field edits at once, checksum usually repaired so deeper checks are reached.
-    for (unsigned i = 0; i < RandomCasesPerFunction; i++) {
+    for (uint64_t i = 0; i < randomCases; i++) {
         const uint32_t pick = uint32_t(random.NextBelow(SectorSizes().size()));
         c.sectors = SectorSizes()[pick] < 68 ? BaseSectors : SectorSizes()[pick];
         c.flag = random.NextBelow(2);
@@ -489,7 +490,7 @@ void HeaderCases(Visit visit, golden::SplitMix64& random) {
 }
 
 template <class Visit>
-void CopiesCases(Visit visit, golden::SplitMix64& random) {
+void CopiesCases(Visit visit, golden::SplitMix64& random, uint64_t randomCases) {
     Case c;
     c.function = Function::CheckCopies;
     for (uint32_t entrySize : {BaseEntrySize, LongEntrySize}) {
@@ -590,7 +591,8 @@ void CopiesCases(Visit visit, golden::SplitMix64& random) {
                 visit(c);
             }
         // Random: several byte edits in the arrays (kept equal on both copies most of the time), checksum repaired.
-        for (unsigned i = 0; i < RandomCasesPerFunction / 2; i++) {
+        const uint64_t sizeCases = randomCases / 2 + (entrySize == BaseEntrySize && randomCases % 2 != 0);
+        for (uint64_t i = 0; i < sizeCases; i++) {
             fresh();
             const uint32_t edits = 1 + uint32_t(random.NextBelow(4));
             const bool same = random.NextBelow(5) != 0;
@@ -610,12 +612,15 @@ void CopiesCases(Visit visit, golden::SplitMix64& random) {
 }
 
 template <class Visit>
-void ForEachCase(Visit visit) {
+void ForEachCase(uint64_t randomCases, Visit visit) {
     golden::SplitMix64 random(CorpusSeed);
-    CrcAndSmallCases(visit, random);
-    MbrCases(visit, random);
-    HeaderCases(visit, random);
-    CopiesCases(visit, random);
+    const auto casesForFunction = [&](uint64_t index) {
+        return randomCases / RandomFunctions + (index < randomCases % RandomFunctions);
+    };
+    CrcAndSmallCases(visit, random, casesForFunction(0));
+    MbrCases(visit, random, casesForFunction(1));
+    HeaderCases(visit, random, casesForFunction(2));
+    CopiesCases(visit, random, casesForFunction(3));
 }
 
 }  // namespace brook::gpt_corpus
