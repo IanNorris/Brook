@@ -19,6 +19,7 @@
 #include "usb_write_windows.h"
 #include "usb_scsi_unmap.h"
 #include "usb_uas.h"
+#include "usb_uas_recovery.h"
 #include "usb_system.h"
 #if !defined(BROOK_XHCI_BOOTSTRAP_NO_NETWORK)
 #include "usb_ecm_descriptors.h"
@@ -1209,6 +1210,11 @@ struct XhciDevice {
     bool controlQuarantined;
     uint8_t mscInterface, mscAlternate;
     bool mscQuarantined;       // retained DMA buffers cannot be reused after transport failure
+    bool uasRecoveryArmed;     // UAS identified; later incomplete flights are recovered
+    bool mscBotLimitPending;   // probe the BOT limit before the next BOT data command
+    uint32_t mscBotLimitBytes; // BOT VPD limit after a UAS->BOT fallback (0 = none)
+    UsbWriteDurability mscDurability; // g_mscCommandLock
+    UsbUasRecoveryPolicy uasPolicy;   // g_mscCommandLock
     UsbScsiCache mscCache;      // reset to Unknown with each enumerated device
     bool mscUnsupportedSync;    // only after current sense + explicit WCE=0
     uint32_t mscTag;            // CBW tag counter
@@ -3081,135 +3087,224 @@ static bool XhciUasRetireData(XhciController& ctrl,XhciDevice& dev,unsigned pipe
     return true;
 }
 
-// The caller holds the command lock for the whole flight. Every referenced
-// DMA page is transport-owned and survives even if a command is unconfirmed.
-static XhciMscResult XhciUasExecute(XhciController& ctrl,XhciDevice& dev,
-    const XhciUasRequest* requests,unsigned count,bool in,bool allowShort=false)
+static uint32_t XhciUasMask(const XhciUas& uas) {
+    uint32_t dcis=0;
+    for(const auto& pipe:uas.config.pipes)dcis|=1u<<XhciUasDci(pipe.address);
+    return dcis;
+}
+
+// Mutations count toward the unflushed total even when rejected (the device
+// may still have applied part of them); a flush resets it only when GOOD.
+static void XhciMscCompleted(XhciDevice& dev,uint8_t opcode,bool good) {
+    if(good || !UsbScsiFlushes(opcode))dev.mscDurability.Completed(opcode);
+}
+
+// QEMU UAS fixture only (/etc/usb-uas-fault-test holds N): every Nth armed
+// flight either never sends its command IUs, leaving primed status and data
+// TDs behind, or completes and then has its outcome discarded. Zero is off.
+static uint32_t g_uasFaultPeriod=0;
+static uint32_t g_uasFaultFlights=0,g_uasFaultsInjected=0;
+
+// Linux's SCSI disk default. A busy SSD behind a bridge can hold a single
+// command for several seconds during garbage collection.
+static constexpr uint32_t UsbUasStatusBudgetMs=30000;
+
+// One flight of up to UsbUasDepth tagged commands. The caller holds the
+// command lock for the whole flight. Every referenced DMA page is
+// transport-owned and survives even if a command is unconfirmed. On a
+// transport failure, fault names the first predicate that failed.
+static XhciMscResult XhciUasRun(XhciController& ctrl,XhciDevice& dev,
+    const XhciUasRequest* requests,unsigned count,bool in,bool allowShort,
+    UsbUasFaultReport& fault,bool mayInject)
 {
-    if(__atomic_load_n(&dev.mscQuarantined,__ATOMIC_ACQUIRE) ||
-       __atomic_load_n(&dev.gone,__ATOMIC_ACQUIRE))return {};
     constexpr unsigned slotBytes=256,statusOffset=64,statusBytes=112;
     auto& uas=*dev.uas;
     struct Flight {
         MscBulkTd command{},data{},status{};
         uint32_t actual=0;
     } flight[UsbUasDepth]{};
-    auto run=[&]() -> XhciMscResult {
-        if(!count || count>UsbUasDepth)return {};
-        uint32_t total=0;
-        for(unsigned i=0;i<count;++i) {
-            const auto& req=requests[i];
-            uint8_t* buffer=uas.buffers+i*slotBytes;
-            const uint64_t physical=uas.bufferPhys+i*slotBytes;
-            if(!req.cdbSize || req.cdbSize>16)return {};
-            memset(buffer,0,slotBytes);
-            buffer[0]=1; // Command IU, SIMPLE task attribute, LUN 0.
-            buffer[3]=i+1;
-            memcpy(buffer+16,req.cdb,req.cdbSize);
-            if(!XhciUasSubmit(ctrl,dev,UasStatus,i,physical+statusOffset,statusBytes,flight[i].status) ||
-               (req.size && !XhciUasSubmit(ctrl,dev,in?UasDataIn:UasDataOut,i,
-                   req.physical,req.size,flight[i].data)))return {};
-            total+=req.size;
-        }
-        MscCommandTiming timing{dev.mscTiming,total};
-        timing.commands=count;
-        ++dev.mscTiming.uasFlights;
-        if(count>dev.mscTiming.uasPeakDepth)dev.mscTiming.uasPeakDepth=count;
-        for(unsigned i=0;i<count;++i)
-            if(!XhciUasSubmit(ctrl,dev,UasCommand,i,uas.bufferPhys+i*slotBytes,32,flight[i].command))return {};
-        for(unsigned i=0;i<count;++i)
-            if(!XhciWaitMscBulk(ctrl,dev,flight[i].command,false,uas.bufferPhys+i*slotBytes,
-                32,5000,nullptr,nullptr))return {};
-        timing.cbw=timing.Lap();
-        UsbUasFlightState pending{uint8_t((1u<<count)-1),0};
-        uint32_t budget=5000;
-        for(unsigned i=0;i<count;++i) {
-            if(requests[i].size)pending.awaitingData|=1u<<i;
-            const auto timeout=MscTimeout(requests[i].cdb[0]);
-            if(timeout>budget)budget=timeout;
-        }
-        const auto start=ApicTickCount();
-        uint8_t status[UsbUasDepth]{};
-        UsbScsiSense sense[UsbUasDepth]{};
-        bool badData[UsbUasDepth]{};
-        const unsigned dataPipe=in?UasDataIn:UasDataOut;
-        bool queueFailed=false;
-        auto take=[&](const MscBulkTd& td,Trb& out) {
-            const auto saved=IrqSpinLockAcquire(&g_eventRingLock);
-            queueFailed=ctrl.completionFailed;
-            const bool found=!queueFailed && ctrl.completions.TakeAny(TRB_TYPE_TRANSFER_EVENT,td.tokens,td.tokenCount,out);
-            IrqSpinLockRelease(&g_eventRingLock,saved);
-            return found;
-        };
-        auto identity=[&](const Trb& event,const MscBulkTd& td) {
-            return ((event.control>>16)&31)==td.dci && (event.control>>24)==dev.slotId;
-        };
-        auto poll=[&]() -> bool {
-            XhciPollDrainEvents();
-            if(__atomic_load_n(&dev.gone,__ATOMIC_ACQUIRE))return false;
-            for(unsigned i=0;i<count;++i) {
-                Trb event;
-                const unsigned bit=1u<<i;
-                if((pending.awaitingStatus&bit) && take(flight[i].status,event)) {
-                    const uint32_t residue=event.status&0xffffff;
-                    const auto* buffer=uas.buffers+i*slotBytes+statusOffset;
-                    uint32_t senseBytes=0;
-                    if(!identity(event,flight[i].status) || event.param!=flight[i].status.last ||
-                       !UsbScsiShortInCompletion(true,true,true,statusBytes,event.status>>24,residue) ||
-                       !UsbUasStatus(buffer,statusBytes-residue,i+1,status[i],senseBytes))return false;
-                    sense[i]=UsbScsiParseSense(buffer+16,senseBytes);
-                    pending.Status(i,status[i]);
-                }
-                if((pending.awaitingData&bit) && !badData[i] && take(flight[i].data,event)) {
-                    const auto& req=requests[i];
-                    const uint32_t cc=event.status>>24,residue=event.status&0xffffff;
-                    if(!identity(event,flight[i].data))return false;
-                    if(event.param==flight[i].data.last &&
-                       UsbScsiShortInCompletion(in,XhciDmaChunk(req.physical,req.size)==req.size,
-                           allowShort || (pending.rejected&bit),req.size,cc,residue)) {
-                        flight[i].actual=req.size-residue;
-                        pending.Data(i);
-                    } else {
-                        // A short or halted data TD can precede the final Sense IU.
-                        // With GOOD status this remains a transfer error.
-                        if(cc!=TRB_CC_SHORT_PACKET && cc!=TRB_CC_STALL)return false;
-                        badData[i]=true;
-                    }
-                }
-                if(badData[i] && !(pending.awaitingStatus&bit) && !status[i])return false;
-            }
-            __asm__ volatile("pause");
-            return !queueFailed;
-        };
-        if(!UsbUasWaitFlight(pending,poll,[&] {return ApicTickCount()-start>=budget;},
-            [&](unsigned tags) {return XhciUasRetireData(ctrl,dev,dataPipe,tags);}))return {};
-        timing.data=timing.Lap();
-        XhciMscResult result{true,0,0,0,{}};
-        for(unsigned i=0;i<count;++i) {
-            // Prefer permanent errors over a retryable result elsewhere in the flight.
-            if(status[i] && (!result.status ||
-               UsbUasRetryRead(result.status,result.sense.current,result.sense.key))) {
-                result.status=status[i];
-                result.sense=sense[i];
-            }
-            result.actual+=flight[i].actual;
-            result.residue+=requests[i].size-flight[i].actual;
-        }
-        timing.csw=timing.Lap();
-        timing.completed=result.success();
-        timing.bytes=result.actual;
-        return result;
+    auto submitFailed=[&] {
+        fault.Set(__atomic_load_n(&dev.gone,__ATOMIC_ACQUIRE)?UsbUasFault::Gone:UsbUasFault::Submit);
+        return XhciMscResult{};
     };
-    auto result=run();
-    if(!result.transport) {
-        uint32_t dcis=0;
-        for(const auto& pipe:uas.config.pipes)dcis|=1u<<XhciUasDci(pipe.address);
-        __atomic_store_n(&dev.mscDiscardDcis,dcis,__ATOMIC_RELEASE);
-        XhciDiscardStorageEvents(ctrl,dev,dcis);
-        __atomic_store_n(&dev.mscQuarantined,true,__ATOMIC_RELEASE);
-        KPrintf("xhci: UAS incomplete flight depth=%u; transport quarantined\n",count);
+    if(!count || count>UsbUasDepth)return submitFailed();
+    UsbUasFault inject=UsbUasFault::None;
+    if(mayInject && g_uasFaultPeriod && dev.uasRecoveryArmed && ++g_uasFaultFlights%g_uasFaultPeriod==0)
+        inject=(g_uasFaultsInjected++&1)?UsbUasFault::InjectedLost:UsbUasFault::InjectedUnsent;
+    uint32_t total=0;
+    for(unsigned i=0;i<count;++i) {
+        const auto& req=requests[i];
+        uint8_t* buffer=uas.buffers+i*slotBytes;
+        const uint64_t physical=uas.bufferPhys+i*slotBytes;
+        if(!req.cdbSize || req.cdbSize>16)return submitFailed();
+        memset(buffer,0,slotBytes);
+        buffer[0]=1; // Command IU, SIMPLE task attribute, LUN 0.
+        buffer[3]=i+1;
+        memcpy(buffer+16,req.cdb,req.cdbSize);
+        if(!XhciUasSubmit(ctrl,dev,UasStatus,i,physical+statusOffset,statusBytes,flight[i].status) ||
+           (req.size && !XhciUasSubmit(ctrl,dev,in?UasDataIn:UasDataOut,i,
+               req.physical,req.size,flight[i].data)))return submitFailed();
+        total+=req.size;
     }
+    MscCommandTiming timing{dev.mscTiming,total};
+    timing.commands=count;
+    ++dev.mscTiming.uasFlights;
+    if(count>dev.mscTiming.uasPeakDepth)dev.mscTiming.uasPeakDepth=count;
+    if(inject==UsbUasFault::InjectedUnsent){fault.Set(inject);return {};}
+    for(unsigned i=0;i<count;++i)
+        if(!XhciUasSubmit(ctrl,dev,UasCommand,i,uas.bufferPhys+i*slotBytes,32,flight[i].command))return submitFailed();
+    for(unsigned i=0;i<count;++i)
+        if(!XhciWaitMscBulk(ctrl,dev,flight[i].command,false,uas.bufferPhys+i*slotBytes,
+            32,5000,nullptr,nullptr)){fault.Set(UsbUasFault::CommandIu,i);return {};}
+    timing.cbw=timing.Lap();
+    UsbUasFlightState pending{uint8_t((1u<<count)-1),0};
+    uint32_t budget=UsbUasStatusBudgetMs;
+    for(unsigned i=0;i<count;++i) {
+        if(requests[i].size)pending.awaitingData|=1u<<i;
+        const auto timeout=MscTimeout(requests[i].cdb[0]);
+        if(timeout>budget)budget=timeout;
+    }
+    const auto start=ApicTickCount();
+    uint8_t status[UsbUasDepth]{};
+    UsbScsiSense sense[UsbUasDepth]{};
+    bool badData[UsbUasDepth]{};
+    const unsigned dataPipe=in?UasDataIn:UasDataOut;
+    bool queueFailed=false;
+    auto take=[&](const MscBulkTd& td,Trb& out) {
+        const auto saved=IrqSpinLockAcquire(&g_eventRingLock);
+        queueFailed=ctrl.completionFailed;
+        const bool found=!queueFailed && ctrl.completions.TakeAny(TRB_TYPE_TRANSFER_EVENT,td.tokens,td.tokenCount,out);
+        IrqSpinLockRelease(&g_eventRingLock,saved);
+        return found;
+    };
+    auto identity=[&](const Trb& event,const MscBulkTd& td) {
+        return ((event.control>>16)&31)==td.dci && (event.control>>24)==dev.slotId;
+    };
+    auto poll=[&]() -> bool {
+        XhciPollDrainEvents();
+        if(__atomic_load_n(&dev.gone,__ATOMIC_ACQUIRE)){fault.Set(UsbUasFault::Gone);return false;}
+        for(unsigned i=0;i<count;++i) {
+            Trb event;
+            const unsigned bit=1u<<i;
+            if((pending.awaitingStatus&bit) && take(flight[i].status,event)) {
+                const uint32_t cc=event.status>>24,residue=event.status&0xffffff;
+                const auto* buffer=uas.buffers+i*slotBytes+statusOffset;
+                uint32_t senseBytes=0;
+                if(!identity(event,flight[i].status) || event.param!=flight[i].status.last ||
+                   !UsbScsiShortInCompletion(true,true,true,statusBytes,cc,residue)) {
+                    fault.Set(UsbUasFault::StatusCompletion,i,cc,residue);
+                    return false;
+                }
+                if(!UsbUasStatus(buffer,statusBytes-residue,i+1,status[i],senseBytes)) {
+                    if(fault.fault==UsbUasFault::None)fault.iu=buffer[0];
+                    fault.Set(UsbUasFault::StatusIu,i,cc,residue);
+                    return false;
+                }
+                sense[i]=UsbScsiParseSense(buffer+16,senseBytes);
+                pending.Status(i,status[i]);
+            }
+            if((pending.awaitingData&bit) && !badData[i] && take(flight[i].data,event)) {
+                const auto& req=requests[i];
+                const uint32_t cc=event.status>>24,residue=event.status&0xffffff;
+                if(!identity(event,flight[i].data)){fault.Set(UsbUasFault::DataCompletion,i,cc,residue);return false;}
+                if(event.param==flight[i].data.last &&
+                   UsbScsiShortInCompletion(in,XhciDmaChunk(req.physical,req.size)==req.size,
+                       allowShort || (pending.rejected&bit),req.size,cc,residue)) {
+                    flight[i].actual=req.size-residue;
+                    pending.Data(i);
+                } else {
+                    // A short or halted data TD can precede the final Sense IU.
+                    // With GOOD status this remains a transfer error.
+                    if(cc!=TRB_CC_SHORT_PACKET && cc!=TRB_CC_STALL) {
+                        fault.Set(UsbUasFault::DataCompletion,i,cc,residue);
+                        return false;
+                    }
+                    badData[i]=true;
+                }
+            }
+            if(badData[i] && !(pending.awaitingStatus&bit) && !status[i]) {
+                fault.Set(UsbUasFault::DataWithGoodStatus,i);
+                return false;
+            }
+        }
+        __asm__ volatile("pause");
+        if(queueFailed)fault.Set(UsbUasFault::EventQueue);
+        return !queueFailed;
+    };
+    bool retireFailed=false;
+    if(!UsbUasWaitFlight(pending,poll,[&] {return ApicTickCount()-start>=budget;},
+        [&](unsigned tags) {
+            const bool retired=XhciUasRetireData(ctrl,dev,dataPipe,tags);
+            retireFailed=!retired;
+            return retired;
+        })) {
+        fault.awaitingStatus=pending.awaitingStatus;
+        fault.awaitingData=pending.awaitingData;
+        fault.Set(retireFailed?UsbUasFault::Retire:UsbUasFault::Timeout);
+        return {};
+    }
+    timing.data=timing.Lap();
+    if(inject==UsbUasFault::InjectedLost){fault.Set(inject);return {};}
+    XhciMscResult result{true,0,0,0,{}};
+    for(unsigned i=0;i<count;++i) {
+        // Prefer permanent errors over a retryable result elsewhere in the flight.
+        if(status[i] && (!result.status ||
+           UsbUasRetryRead(result.status,result.sense.current,result.sense.key))) {
+            result.status=status[i];
+            result.sense=sense[i];
+        }
+        result.actual+=flight[i].actual;
+        result.residue+=requests[i].size-flight[i].actual;
+        XhciMscCompleted(dev,requests[i].cdb[0],!status[i]);
+    }
+    timing.csw=timing.Lap();
+    timing.completed=result.success();
+    timing.bytes=result.actual;
     return result;
+}
+
+// Pre-recovery behavior, still used before the transport is armed (UAS
+// identification inside XhciTryUas has its own BOT fallback).
+static void XhciUasQuarantine(XhciController& ctrl,XhciDevice& dev,unsigned count) {
+    const uint32_t dcis=XhciUasMask(*dev.uas);
+    __atomic_store_n(&dev.mscDiscardDcis,dcis,__ATOMIC_RELEASE);
+    XhciDiscardStorageEvents(ctrl,dev,dcis);
+    __atomic_store_n(&dev.mscQuarantined,true,__ATOMIC_RELEASE);
+    KPrintf("xhci: UAS incomplete flight depth=%u; transport quarantined\n",count);
+}
+
+static XhciMscResult XhciUasRecover(XhciController& ctrl,XhciDevice& dev,
+    const XhciUasRequest* requests,unsigned count,bool in,bool allowShort,const UsbUasFaultReport& fault);
+
+static XhciMscResult XhciUasExecute(XhciController& ctrl,XhciDevice& dev,
+    const XhciUasRequest* requests,unsigned count,bool in,bool allowShort=false)
+{
+    if(__atomic_load_n(&dev.mscQuarantined,__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&dev.gone,__ATOMIC_ACQUIRE) || !dev.uas)return {};
+    UsbUasFaultReport fault{};
+    const auto started=ApicTickCount();
+    auto result=XhciUasRun(ctrl,dev,requests,count,in,allowShort,fault,true);
+    if(result.transport)return result;
+    fault.elapsedMs=uint32_t(ApicTickCount()-started);
+    if(count && requests[0].cdb) {
+        const auto* cdb=requests[0].cdb;
+        fault.opcode=cdb[0];
+        if(requests[0].cdbSize>=10)
+            fault.lba=uint32_t(cdb[2])<<24|uint32_t(cdb[3])<<16|uint32_t(cdb[4])<<8|cdb[5];
+    }
+    for(unsigned i=0;i<count && i<UsbUasDepth;++i)fault.bytes+=requests[i].size;
+    ++dev.mscTiming.uasFaults;
+    dev.mscTiming.uasLastFault=uint32_t(fault.fault);
+    KPrintf("xhci: UAS flight incomplete fault=%s depth=%u tag=%u opcode=%x lba=%u bytes=%u cc=%u residue=%u "
+        "iu=%x pending_status=%x pending_data=%x elapsed_ms=%u unflushed=%lu\n",
+        UsbUasFaultName(fault.fault),count,unsigned(fault.tag),unsigned(fault.opcode),fault.lba,fault.bytes,
+        unsigned(fault.cc),fault.residue,unsigned(fault.iu),unsigned(fault.awaitingStatus),
+        unsigned(fault.awaitingData),fault.elapsedMs,static_cast<unsigned long>(dev.mscDurability.unflushed));
+    if(!dev.uasRecoveryArmed || __atomic_load_n(&dev.gone,__ATOMIC_ACQUIRE)) {
+        XhciUasQuarantine(ctrl,dev,count);
+        return result;
+    }
+    return XhciUasRecover(ctrl,dev,requests,count,in,allowShort,fault);
 }
 
 static XhciMscResult XhciMscCommandLocked(XhciController& ctrl,XhciDevice& dev,
@@ -3305,18 +3400,16 @@ static XhciMscResult XhciMscCommandLocked(XhciController& ctrl,XhciDevice& dev,
         return {};
     }
     timing.completed=csw->bCSWStatus==0;
+    XhciMscCompleted(dev,cdb[0],csw->bCSWStatus==0);
     timing.bytes=dataLen-csw->dCSWDataResidue;
     return {true,csw->bCSWStatus,timing.bytes,csw->dCSWDataResidue,{}};
 }
 
-static XhciMscResult XhciMscExecuteLocked(XhciController& ctrl,XhciDevice& dev,
+// One BOT command, with REQUEST SENSE after a failed status.
+static XhciMscResult XhciBotExecuteLocked(XhciController& ctrl,XhciDevice& dev,
     const uint8_t* cdb,uint8_t cdbLen,void* data,uint64_t dataPhys,uint32_t dataLen,
-    bool dataIn,bool allowShort=false)
+    bool dataIn,bool allowShort)
 {
-    if(dev.uas) {
-        const XhciUasRequest request{cdb,dataPhys,dataLen,cdbLen};
-        return XhciUasExecute(ctrl,dev,&request,1,dataIn,allowShort);
-    }
     auto result=XhciMscCommandLocked(ctrl,dev,cdb,cdbLen,data,dataPhys,dataLen,dataIn,allowShort);
     if(!result.transport||result.status==0)return result;
     const uint8_t opcode=cdb[0];
@@ -3335,6 +3428,247 @@ static XhciMscResult XhciMscExecuteLocked(XhciController& ctrl,XhciDevice& dev,
             unsigned(result.sense.key),unsigned(result.sense.asc),unsigned(result.sense.ascq),response.actual);
     }
     return result;
+}
+
+// BOT VPD B0h maximum transfer length, probed after a UAS->BOT fallback.
+// Zero when the device reports none (or one at least a full bounce).
+static uint32_t XhciBotLimitLocked(XhciController& ctrl,XhciDevice& dev) {
+    constexpr uint32_t offset=1024,length=64;
+    auto* data=static_cast<uint8_t*>(dev.mscCommandBuffer)+offset;
+    auto page=[&](uint8_t code) {
+        const uint8_t cdb[6]={SCSI_INQUIRY,1,code,0,uint8_t(length),0};
+        memset(data,0,length);
+        return XhciBotExecuteLocked(ctrl,dev,cdb,sizeof(cdb),data,dev.mscCommandBufferPhys+offset,length,true,true);
+    };
+    const auto supported=page(0);
+    if(!supported.success() || !ScsiUnmapVpd(data,supported.actual,0,4))return 0;
+    const uint32_t count=uint32_t(data[2])<<8|data[3];
+    bool hasLimits=false;
+    for(uint32_t i=0;i<count && i+4<supported.actual;++i)hasLimits|=data[4+i]==0xb0;
+    if(!hasLimits)return 0;
+    const auto limits=page(0xb0);
+    if(!limits.success() || !ScsiUnmapVpd(data,limits.actual,0xb0,12))return 0;
+    const uint64_t maximum=uint64_t(ScsiUnmapBe32(data+8))*dev.mscBlockSize;
+    return maximum && maximum<USB_MSC_MAX_BULK_BYTES?uint32_t(maximum):0;
+}
+
+// A UAS-shaped flight on BOT: one command at a time in flight order,
+// READ(10)/WRITE(10) split to the probed BOT limit. Stops at the first
+// command that does not complete GOOD.
+static XhciMscResult XhciBotExecuteRequests(XhciController& ctrl,XhciDevice& dev,
+    const XhciUasRequest* requests,unsigned count,bool in,bool allowShort)
+{
+    if(dev.mscBotLimitPending && dev.mscCommandBuffer) {
+        dev.mscBotLimitPending=false;
+        dev.mscBotLimitBytes=XhciBotLimitLocked(ctrl,dev);
+        KPrintf("xhci: slot %u BOT transfer limit after fallback: %u bytes (0 = none)\n",
+            dev.slotId,dev.mscBotLimitBytes);
+    }
+    XhciMscResult total{true,0,0,0,{}};
+    for(unsigned i=0;i<count;++i) {
+        const auto& req=requests[i];
+        XhciMscResult last{};
+        const bool good=UsbScsiSplitRw10(req.cdb,req.cdbSize,req.size,dev.mscBlockSize,dev.mscBotLimitBytes,
+            [&](const uint8_t* cdb,uint32_t offset,uint32_t bytes) {
+                const uint64_t physical=req.physical+offset;
+                void* data=bytes?reinterpret_cast<void*>(PhysToVirt(PhysicalAddress(physical)).raw()):nullptr;
+                last=XhciBotExecuteLocked(ctrl,dev,cdb,req.cdbSize,data,physical,bytes,in,allowShort);
+                total.actual+=last.actual;
+                total.residue+=last.residue;
+                return last.success();
+            });
+        if(!last.transport)return {};
+        if(!good) {
+            total.status=last.status;
+            total.sense=last.sense;
+            return total;
+        }
+    }
+    return total;
+}
+
+static XhciMscResult XhciMscExecuteLocked(XhciController& ctrl,XhciDevice& dev,
+    const uint8_t* cdb,uint8_t cdbLen,void* data,uint64_t dataPhys,uint32_t dataLen,
+    bool dataIn,bool allowShort=false)
+{
+    const XhciUasRequest request{cdb,dataPhys,dataLen,cdbLen};
+    if(dev.uas)return XhciUasExecute(ctrl,dev,&request,1,dataIn,allowShort);
+    if(dev.mscBotLimitPending || (dev.mscBotLimitBytes && dataLen>dev.mscBotLimitBytes))
+        return XhciBotExecuteRequests(ctrl,dev,&request,1,dataIn,allowShort);
+    return XhciBotExecuteLocked(ctrl,dev,cdb,cdbLen,data,dataPhys,dataLen,dataIn,allowShort);
+}
+
+// A multi-tag flight on whichever transport is current. A recovery inside
+// the first call may have moved the device to BOT.
+static XhciMscResult XhciMscExecuteFlight(XhciController& ctrl,XhciDevice& dev,
+    const XhciUasRequest* requests,unsigned count,bool in)
+{
+    if(dev.uas)return XhciUasExecute(ctrl,dev,requests,count,in);
+    if(__atomic_load_n(&dev.mscQuarantined,__ATOMIC_ACQUIRE))return {};
+    return XhciBotExecuteRequests(ctrl,dev,requests,count,in,false);
+}
+
+static void XhciDelayMs(uint32_t ms);
+
+// Recovery transport operations for UsbUasRecoverFlight. Called with the
+// command lock held from the failed flight's XhciUasExecute.
+struct XhciUasRecoveryIo {
+    XhciController& ctrl;
+    XhciDevice& dev;
+    const XhciUasRequest* requests;
+    unsigned count;
+    bool in,allowShort;
+    UsbUasConfig config{};
+
+    // Stop what still runs, then drop every UAS endpoint. Only a completed
+    // Configure Endpoint proves the xHC has released the old rings, contexts
+    // and every DMA page they point at; until then late events are dropped.
+    bool quiesce() {
+        auto* uas=dev.uas;
+        config=uas->config;
+        const uint32_t mask=XhciUasMask(*uas);
+        __atomic_store_n(&dev.mscDiscardDcis,mask,__ATOMIC_RELEASE);
+        const uint32_t size=CtxEntrySize(ctrl);
+        for(const auto& pipe:config.pipes) {
+            const uint32_t dci=XhciUasDci(pipe.address);
+            const auto* ep=reinterpret_cast<const volatile uint32_t*>(
+                static_cast<const uint8_t*>(dev.outputCtx)+size*dci);
+            if((ep[0]&7u)==1)XhciSlotCommand(ctrl,0,TRB_TYPE_STOP_EP|(dev.slotId<<24)|(dci<<16));
+        }
+        const uint32_t cc=XhciDropStorageEndpoints(ctrl,dev,mask);
+        if(cc!=TRB_CC_SUCCESS) {
+            KPrintf("xhci: UAS endpoint drop failed cc=%u; DMA ownership unknown\n",cc);
+            return false;
+        }
+        XhciDiscardStorageEvents(ctrl,dev,mask);
+        __atomic_store_n(&dev.timingStorageDcis,0,__ATOMIC_RELAXED);
+        dev.uas=nullptr;
+        XhciFreeUas(uas);
+        return true;
+    }
+    bool botAvailable() {return dev.bulkInAddr && dev.bulkOutAddr;}
+    bool startBot() {
+        if(!XhciSelectStorageInterface(ctrl,dev,dev.mscInterface,dev.mscAlternate))return false;
+        __atomic_store_n(&dev.mscDiscardDcis,0,__ATOMIC_RELEASE);
+        if(!XhciConfigureBulkEndpoint(ctrl,dev,dev.bulkInAddr,dev.bulkInMaxPacket,
+               dev.bulkInRing,dev.bulkInRingPhys,dev.bulkInEnqueue,dev.bulkInCycle,dev.bulkInDci) ||
+           !XhciConfigureBulkEndpoint(ctrl,dev,dev.bulkOutAddr,dev.bulkOutMaxPacket,
+               dev.bulkOutRing,dev.bulkOutRingPhys,dev.bulkOutEnqueue,dev.bulkOutCycle,dev.bulkOutDci))
+            return false;
+        __atomic_store_n(&dev.timingStorageDcis,(1u<<dev.bulkInDci)|(1u<<dev.bulkOutDci),__ATOMIC_RELAXED);
+        // Probe the BOT limit after the unit check, so no command ahead of
+        // TEST UNIT READY can consume a pending unit attention.
+        dev.mscBotLimitPending=true;
+        return true;
+    }
+    bool restartUas() {
+        // SET_INTERFACE resets the interface's endpoints and streams on the
+        // device. A default-only interface may STALL it; that is tolerated.
+        const bool selected=XhciSelectStorageInterface(ctrl,dev,config.interface,config.alternate);
+        if(!selected && (config.alternate || dev.controlQuarantined))return false;
+        auto* uas=XhciAllocateUas(config);
+        if(!uas)return false;
+        __atomic_store_n(&dev.mscDiscardDcis,0,__ATOMIC_RELEASE);
+        const uint32_t cc=XhciConfigureUas(ctrl,dev,*uas);
+        if(cc!=TRB_CC_SUCCESS) {
+            // Without a completion the new rings' ownership is unknown: keep them.
+            if(cc)XhciFreeUas(uas);
+            return false;
+        }
+        dev.uas=uas;
+        __atomic_store_n(&dev.timingStorageDcis,XhciUasMask(*uas),__ATOMIC_RELAXED);
+        return true;
+    }
+    XhciMscResult command(const uint8_t* cdb,uint8_t size,void* data,uint64_t physical,uint32_t bytes) {
+        if(dev.uas) {
+            const XhciUasRequest request{cdb,physical,bytes,size};
+            UsbUasFaultReport fault{};
+            const auto result=XhciUasRun(ctrl,dev,&request,1,true,true,fault,false);
+            if(!result.transport)
+                KPrintf("xhci: UAS recovery command %x failed fault=%s cc=%u\n",
+                    unsigned(cdb[0]),UsbUasFaultName(fault.fault),unsigned(fault.cc));
+            return result;
+        }
+        return XhciBotExecuteLocked(ctrl,dev,cdb,size,data,physical,bytes,true,true);
+    }
+    UsbUnitCheck checkUnit() {
+        UsbUnitCheck unit{};
+        if(!dev.mscCommandBuffer)dev.mscCommandBuffer=AllocDmaBuffer(1,dev.mscCommandBufferPhys);
+        if(!dev.mscCommandBuffer)return unit;
+        const uint8_t ready[6]={SCSI_TEST_UNIT_READY};
+        // Absorb unit attentions (each reports one condition) and wait out
+        // NOT READY for up to about 3 s.
+        for(unsigned attempt=0;attempt<32 && !unit.ready;++attempt) {
+            const auto result=command(ready,sizeof(ready),nullptr,0,0);
+            if(!result.transport)return unit;
+            if(!result.status){unit.ready=true;break;}
+            if(result.sense.valid && result.sense.key==6){unit.Attention(result.sense.asc,result.sense.ascq);continue;}
+            if(result.sense.valid && result.sense.key==2){XhciDelayMs(100);continue;}
+            return unit;
+        }
+        if(!unit.ready)return unit;
+        constexpr uint32_t offset=512;
+        auto* data=static_cast<uint8_t*>(dev.mscCommandBuffer)+offset;
+        memset(data,0,8);
+        const uint8_t capacity[10]={SCSI_READ_CAPACITY_10};
+        const auto result=command(capacity,sizeof(capacity),data,dev.mscCommandBufferPhys+offset,8);
+        if(!result.success() || result.actual<8){unit.ready=false;return unit;}
+        const uint64_t sectors=(uint64_t(data[0])<<24|uint64_t(data[1])<<16|uint64_t(data[2])<<8|data[3])+1;
+        const uint32_t block=uint32_t(data[4])<<24|uint32_t(data[5])<<16|uint32_t(data[6])<<8|data[7];
+        if(sectors!=dev.mscSectorCount || block!=dev.mscBlockSize)unit.geometryChanged=true;
+        return unit;
+    }
+    XhciMscResult replay() {
+        if(!dev.uas)return XhciBotExecuteRequests(ctrl,dev,requests,count,in,allowShort);
+        UsbUasFaultReport fault{};
+        const auto result=XhciUasRun(ctrl,dev,requests,count,in,allowShort,fault,false);
+        if(!result.transport)
+            KPrintf("xhci: UAS replay failed fault=%s tag=%u cc=%u\n",
+                UsbUasFaultName(fault.fault),unsigned(fault.tag),unsigned(fault.cc));
+        return result;
+    }
+    void fenced() {
+        if(dev.uas) {
+            const uint32_t dcis=XhciUasMask(*dev.uas);
+            __atomic_store_n(&dev.mscDiscardDcis,dcis,__ATOMIC_RELEASE);
+            XhciDiscardStorageEvents(ctrl,dev,dcis);
+        }
+        __atomic_store_n(&dev.mscQuarantined,true,__ATOMIC_RELEASE);
+    }
+};
+
+static const char* XhciUasActionName(UsbUasRecoveryAction action) {
+    return action==UsbUasRecoveryAction::BotFallback?"bot":action==UsbUasRecoveryAction::UasReset?"uas-reset":"fence";
+}
+
+static XhciMscResult XhciUasRecover(XhciController& ctrl,XhciDevice& dev,
+    const XhciUasRequest* requests,unsigned count,bool in,bool allowShort,const UsbUasFaultReport& fault)
+{
+    XhciUasRecoveryIo io{ctrl,dev,requests,count,in,allowShort};
+    // Only a reported write-through cache is known to hold no acknowledged data.
+    const bool volatileCache=dev.mscCache!=UsbScsiCache::WriteThrough;
+    const auto unflushed=dev.mscDurability.unflushed;
+    const auto out=UsbUasRecoverFlight<XhciMscResult>(io,dev.uasPolicy,dev.mscDurability,volatileCache,
+        UsbUasFaultInjected(fault.fault));
+    if(!out.recovered) {
+        ++dev.mscTiming.uasFences;
+        KPrintf("xhci: UAS recovery refused at %s action=%s ready=%u reset=%u asc=%x ascq=%x unflushed=%lu\n",
+            UsbUasRecoveryFenceName(out.fence),XhciUasActionName(out.action),out.unit.ready?1u:0u,
+            out.unit.resetReported?1u:0u,unsigned(out.unit.asc),unsigned(out.unit.ascq),
+            static_cast<unsigned long>(unflushed));
+        KPrintf("xhci: UAS incomplete flight depth=%u; transport quarantined\n",count);
+        return {};
+    }
+    ++dev.mscTiming.uasRecoveries;
+    if(out.action==UsbUasRecoveryAction::BotFallback)++dev.mscTiming.uasBotFallbacks;
+    KPrintf("xhci: UAS flight recovered via %s depth=%u status=%x reset=%u asc=%x ascq=%x unflushed=%lu "
+        "recovered=%u uas_resets=%u injected=%u\n",
+        XhciUasActionName(out.action),count,unsigned(out.result.status),out.unit.resetReported?1u:0u,
+        unsigned(out.unit.asc),unsigned(out.unit.ascq),static_cast<unsigned long>(unflushed),
+        dev.uasPolicy.recovered,dev.uasPolicy.uasResets,dev.uasPolicy.injected);
+    if(out.action==UsbUasRecoveryAction::BotFallback)
+        KPrintf("xhci: slot %u storage continues on BOT for the rest of this boot\n",dev.slotId);
+    return out.result;
 }
 struct MscCommandGuard {
     MscCommandGuard(){KMutexLock(&g_mscCommandLock);}
@@ -3513,9 +3847,9 @@ struct UsbMscByteTransport {
                 requests[i]={command,physical+uint64_t(queued)*blockSize(),blocks*blockSize(),10};
                 queued+=blocks;
             }
-            auto result=XhciUasExecute(*state->ctrl,dev,requests,UsbUasDepth,read);
+            auto result=XhciMscExecuteFlight(*state->ctrl,dev,requests,UsbUasDepth,read);
             if(read && result.transport && UsbUasRetryRead(result.status,result.sense.current,result.sense.key))
-                result=XhciUasExecute(*state->ctrl,dev,requests,UsbUasDepth,read);
+                result=XhciMscExecuteFlight(*state->ctrl,dev,requests,UsbUasDepth,read);
             const bool ok=result.success();
             if(ok) {
                 StorageIoAccount(uint32_t(StorageIoSource::Usb),read?0:1,bytes);
@@ -3848,6 +4182,7 @@ static bool XhciTryUas(XhciController& ctrl,XhciDevice& dev,bool& fallback) {
             __atomic_store_n(&dev.timingStorageDcis,dcis,__ATOMIC_RELAXED);
             KPrintf("xhci: UAS ready slot=%u iface=%u alt=%u depth=%u\n",
                 dev.slotId,parsed.interface,parsed.alternate,UsbUasDepth);
+            dev.uasRecoveryArmed=true;
             return true;
         }
     }
@@ -6498,6 +6833,16 @@ static int XhciModuleInit()
                 __asm__ volatile("cpuid":"+a"(eax),"=b"(ebx),"+c"(ecx),"=d"(edx));
                 g_storageUasFixture=(ecx>>31)!=0;
                 VfsClose(fixture);
+                // Fault injection exists only for the hypervisor-gated fixture.
+                if(auto* faults=g_storageUasFixture?VfsOpen("/etc/usb-uas-fault-test"):nullptr) {
+                    char text[16]{};uint64_t offset=0;
+                    const int got=VfsRead(faults,text,sizeof(text)-1,&offset);
+                    uint32_t period=0;
+                    for(int i=0;i<got && text[i]>='0' && text[i]<='9';++i)period=period*10+uint32_t(text[i]-'0');
+                    g_uasFaultPeriod=period;
+                    VfsClose(faults);
+                    KPrintf("xhci: fixture UAS fault injection every %u flights\n",period);
+                }
             }
         }
         if(auto* marker=VfsOpen("/etc/usb-bot-legacy")) {

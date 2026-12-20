@@ -1727,6 +1727,11 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
                 r.text(",");r.field("direct_bytes",timing.directBytes);
                 r.text(",");r.field("uas_flights",timing.uasFlights);
                 r.text(",");r.field("uas_peak_depth",timing.uasPeakDepth);
+                r.text(",");r.field("uas_faults",timing.uasFaults);
+                r.text(",");r.field("uas_recoveries",timing.uasRecoveries);
+                r.text(",");r.field("uas_bot_fallbacks",timing.uasBotFallbacks);
+                r.text(",");r.field("uas_fences",timing.uasFences);
+                r.text(",");r.field("uas_last_fault",timing.uasLastFault);
                 auto phase=[&](const char* label,const UsbPhaseTiming& p) {
                     r.text(",");r.quoted(label);r.text(":{");
                     r.field("total_ns",p.totalNs);r.text(",");r.field("max_ns",p.maxNs);
