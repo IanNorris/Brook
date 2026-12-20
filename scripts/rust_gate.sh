@@ -246,9 +246,13 @@ step_host_tests() {
 # --- QEMU smokes: one guest at a time, 8 GB ---
 smoke() {  # <scenario> [build dir name under build/]
     local build_override=()
+    local command=(scripts/smoke-test.sh)
     [ -z "${2:-}" ] || build_override=("BROOK_BUILD_DIR=${ROOT}/build/$2")
+    if [ "$1" = net ]; then
+        command=(bash scripts/rust_gate_net_smoke.sh "${BUILD_ROOT}/net-smoke-nix.img")
+    fi
     env BROOK_MEMORY="${GUEST_MEMORY}" BROOK_INITRD_KIB="${GATE_INITRD_KIB:-16384}" "${build_override[@]}" \
-        flock "${QEMU_LOCK}" scripts/smoke-test.sh --release --scenario="$1"
+        flock "${QEMU_LOCK}" "${command[@]}" --release --scenario="$1"
 }
 step_smoke_boot() { smoke boot; }
 step_smoke_net() { smoke net; }

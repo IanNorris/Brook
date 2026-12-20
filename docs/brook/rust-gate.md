@@ -36,6 +36,18 @@ first failure:
    changed, and the `rust-panic` scenario on the hook kernel. QEMU runs one
    guest at a time (`/tmp/brook-qemu.lock`) with 8 GB of memory.
 
+The networking smoke uses the disposable NIXSTORE image at
+`/data/Programming/Codex/Brook/build/net-smoke-nix.img` by default (under
+`GATE_BUILD_ROOT` if configured). An explicit `BROOK_NIX_DISK` selects another
+fixture. The source may be prepared by copying a disposable Nix disk with the
+curl store closure and running `scripts/update_nix_disk.sh --tools` on the copy
+in the dev shell. The shared desktop disk must not be refreshed for this gate.
+Before launch, the gate checks for an executable, nonempty `/nix/bin/curl`;
+missing fixtures fail with a provisioning message. Under the QEMU lock the
+gate makes a private sparse/reflink copy. QEMU's writable Nix drive and any
+refresh affect only the copy.
+The HTTPS fetch and curl exit-status assertion are unchanged.
+
 The gate waits while `free -g` shows less than 8 GB available.
 
 **Caching.** Each step that passes is recorded in

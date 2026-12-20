@@ -2449,11 +2449,15 @@ if(DEFINED ENV{BROOK_CARGO})
     # The gate's host-test rule: one rerun of failures, FLAKY versus REGRESSION, verbose logs kept.
     add_test(NAME rust_gate_ctest_controls COMMAND "${Python3_EXECUTABLE}" -B
         "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_gate_ctest.py")
+    # Net smoke fixture controls: real ext2 images and a local stand-in for QEMU.
+    add_test(NAME rust_gate_net_smoke_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_gate_net_smoke.py")
     # The gate's disappeared-test check: a silent loss fails, an explicit removal passes.
     add_test(NAME check_test_names_controls COMMAND "${Python3_EXECUTABLE}" -B
         "${BROOK_ROOT}/src/tests/test_check_scripts/test_check_test_names.py")
     set_tests_properties(rust_policy_controls rust_registry_controls rust_coverage_controls
-        rust_merge_queue_controls rust_gate_ctest_controls check_test_names_controls PROPERTIES LABELS rust)
+        rust_merge_queue_controls rust_gate_ctest_controls rust_gate_net_smoke_controls
+        check_test_names_controls PROPERTIES LABELS rust)
 endif()
 
 # Known-bad controls for the gate scripts: each makes its check fail on purpose and expects the
