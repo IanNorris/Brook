@@ -24,7 +24,8 @@ struct HdaObservation {
     uint32_t runtimePagesValidated=0,runtimePageRejections=0;
     bool runtimeShutdown=false,runtimeShutdownOk=false;
     uint32_t runtimeStops=0,runtimeStopFailures=0,runtimeRestarts=0,runtimeRestartFailures=0,runtimeRestartRefused=0;
-    bool runtimeFaultRecoveryEnabled=false;
+    uint32_t runtimeRestartDeferred=0;
+    bool runtimeFaultRecoveryEnabled=false,runtimeLateResolution=false;
     uint32_t runtimeDelayInterruptsOff=0;
     const char* runtimeReason="not requested";
     bool cacheRequested=false,cacheCaptured=false,cacheMatch=false;
@@ -49,10 +50,19 @@ uint32_t HdaRuntimeStreamFailureDetail();
 bool HdaRuntimeDrainClockAvailable();
 uint64_t HdaRuntimeDrainClockNs();
 HdaDellQueueDiagnostics HdaRuntimeQueueDiagnostics();
-// /etc/dell-hda-fault-recovery: at most this many verified recoveries per
-// boot; a fault sooner than the spacing after the last recovery is terminal.
+// /etc/dell-hda-fault-recovery: device-suspect faults (position jump/stall,
+// FIFO error) get at most this many verified recoveries per boot, and one
+// sooner than the spacing after the last recovery is terminal.
 inline constexpr uint32_t HdaRuntimeFaultRecoveryBudget=3;
 inline constexpr uint64_t HdaRuntimeFaultRecoverySpacingNs=10000000000ULL;
+// Timing faults (a missed service deadline: on the Dell a lost timer wake)
+// are rate limited instead: a burst of 4, then one per 30 s, at least 1 s
+// apart. Over the limit the stream waits muted and stopped; it is never
+// quarantined for the boot by timing alone (20 Dec: four late wakes in 40
+// minutes of YouTube killed audio for the boot under the per-boot budget).
+inline constexpr uint32_t HdaRuntimeTimingRecoveryBurst=4;
+inline constexpr uint64_t HdaRuntimeTimingRecoveryIntervalNs=30000000000ULL;
+inline constexpr uint64_t HdaRuntimeTimingRecoverySpacingNs=1000000000ULL;
 struct HdaRuntimeFaultSnapshot {
     uint64_t count=0;HdaDellQueueFault first{},last{};HdaDellRecoveryStatus recovery{};
     bool clockFailed=false;uint8_t clockFailReason=0;uint32_t clockFailCpu=0,clockLastCpu=0,clockKhz=0;

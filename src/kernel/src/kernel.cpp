@@ -1729,6 +1729,16 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                                 quirk.matched ? pf::MatchSourceName(quirk.matchedBy)
                                               : pf::OverrideSourceName(quirk.overriddenBy));
             }
+            // Timer keep-alive while audio plays (cpu_idle_policy.h): on the
+            // matched machine, independent of the idle-state override above,
+            // because the 20 Dec stalls happened in HLT too.
+            if (quirk.matched) {
+                brook::VnodeStat optOut{};
+                const bool off = brook::VfsStatPath("/etc/cpu-idle-audio-poll-off", &optOut) == 0;
+                brook::CpuIdleTimerPollAllow(!off);
+                brook::KLog("cpu-idle: timer keep-alive while audio plays %s (CPU 0 spins instead of halting; "
+                            "/etc/cpu-idle-audio-poll-off disables)", off ? "off" : "on");
+            }
         }
 #if defined(BROOK_NV_DISPLAY)
         // The no-GOP path starts on the loader's RAM surface and cannot

@@ -117,8 +117,78 @@ static void Recovery(){
     // abort() on a pending recovery quarantines.
     assert(!mv.abort() && moving.quarantines==1 && !mv.recoverable());
 }
+// Late service on rate-locked DMA (resolveLate): a sample past half a ring
+// whose cursor advance matches the TSC interval and stays inside the window
+// published or zeroed at the last service becomes an underrun, not a fault.
+static void LateResolution(){
+    const auto bytes=[](uint64_t ns){return ns*AudioDmaClock::BytesPerSecond/1000000000ULL;};
+    std::vector<uint8_t> samples(4096,0x42);
+    // 300 ms late, DMA advanced exactly at the codec rate: no fault.
+    {Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        auto r=q.submit(samples.data(),uint32_t(samples.size()));assert(!r.error && r.accepted==samples.size());
+        const uint64_t before=q.progress().RawCompleted();
+        f.now+=300000000ULL;f.absolute+=bytes(300000000ULL);
+        assert(q.service() && !q.failed() && !q.faultCount() && !f.quarantines && !f.stops);
+        assert(q.progress().RawCompleted()==before+bytes(300000000ULL));
+        assert(q.progress().completed>q.progress().submitted); // the device ran past the data: an underrun
+        assert(q.diagnostics().lateServices==1 && q.diagnostics().lateServiceMaxNs==300000000ULL);
+        // Streaming resumes behind a guard gap at the new cursor.
+        r=q.submit(samples.data(),uint32_t(samples.size()));assert(!r.error && r.accepted && r.begin>=q.progress().RawCompleted()+4096);
+        f.now+=10000000;f.absolute+=bytes(10000000);assert(q.service() && q.diagnostics().lateServices==1);}
+    // Within a guard (plus a line) of the zeroed window's end: the device
+    // may have fetched stale ring contents and the reclaim would overlap
+    // its fetch guard, so this stays ServiceLate. Just inside it is an
+    // underrun. (Before the first reclaim the whole ring is zero.)
+    for(const uint32_t ahead:{4160u,4096u}){
+        Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        const uint64_t advance=AudioDmaClock::RingBytes-ahead;
+        f.now+=advance*1000000000ULL/AudioDmaClock::BytesPerSecond;f.absolute+=advance;
+        if(ahead==4160)assert(q.service() && !q.faultCount());
+        else assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate && f.quarantines==1);}
+    // The 20 Dec Dell lateness (186, 190, 315 ms after steady 10 ms service)
+    // all become underruns; 928 ms stays a fault for the recovery path.
+    for(const uint64_t lateMs:{186ull,190ull,315ull,928ull}){
+        Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        for(unsigned i=0;i<50;++i){f.now+=10000000;f.absolute+=bytes(10000000);assert(q.service());
+            if(!(i%5))assert(!q.submit(samples.data(),1764).error);}
+        f.now+=lateMs*1000000;f.absolute+=bytes(lateMs*1000000);
+        if(lateMs<900)assert(q.service() && !q.faultCount() && q.diagnostics().lateServices==1);
+        else assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate);}
+    // After a reclaim the window ends a guard behind the old cursor plus a ring.
+    {Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        for(unsigned i=0;i<10;++i){f.now+=10000000;f.absolute+=bytes(10000000);assert(q.service());}
+        const uint64_t late=(uint64_t(AudioDmaClock::RingBytes)-4096)*1000000000ULL/AudioDmaClock::BytesPerSecond;
+        f.now+=late;f.absolute+=bytes(late);
+        assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate);}
+    // More than a ring late: never resolved.
+    {Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        f.now+=420000000ULL;f.absolute+=bytes(420000000ULL);
+        assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate);}
+    // Late and not rate-locked (the DMA slowed or stalled): no candidate fits.
+    {Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        f.now+=300000000ULL;f.absolute+=bytes(200000000ULL);
+        assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate && q.lastFault().delta==bytes(200000000ULL));}
+    {Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        f.now+=300000000ULL;f.absolute+=bytes(300000000ULL)+4096; // ahead of the rate by more than a burst
+        assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate);}
+    // Disabled (the default, and emulators): the same late sample faults.
+    {Fake f;HdaDellStreamQueue<Fake> q(f,64,4096,1024,20000);assert(q.start());
+        f.now+=300000000ULL;f.absolute+=bytes(300000000ULL);
+        assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::ServiceLate && !q.diagnostics().lateServices);}
+    // A device error on a late sample is still a device error.
+    {struct ErrorFake:Fake{bool err=false;bool position(uint32_t& p,bool& e,bool& r){Fake::position(p,e,r);e=err;return true;}};
+        ErrorFake f;HdaDellStreamQueue<ErrorFake> q(f,64,4096,1024,20000);q.enableLateResolution(true);assert(q.start());
+        f.now+=300000000ULL;f.absolute+=bytes(300000000ULL);f.err=true;
+        assert(!q.service() && q.lastFault().reason==HdaDellFaultReason::DeviceError);}
+    // The clock's own late path refuses inconsistent laps.
+    {AudioDmaClock c;assert(c.Start(100,1000));
+        assert(!AudioDmaClock(c).ObserveLate(200,1000,2000,2001,false));          // advance != position delta
+        assert(!AudioDmaClock(c).ObserveLate(100,2ULL*AudioDmaClock::RingBytes,2000,2001,false));
+        assert(!AudioDmaClock(c).ObserveLate(1100,1000,900,901,false));           // clock regression
+        assert(c.ObserveLate(1100,1000,2000,2001,false) && c.RawCompleted()==1000 && c.SampleBeforeNs()==2000);}
+}
 int main(){
-    FaultRecords();Recovery();
+    FaultRecords();Recovery();LateResolution();
     Fake f;HdaDellStreamQueue<Fake> q(f,64,4096);assert(q.start() && f.started);
     std::vector<uint8_t> expected(200000,0);uint8_t samples[128];
     for(unsigned step=0;step<140;++step){

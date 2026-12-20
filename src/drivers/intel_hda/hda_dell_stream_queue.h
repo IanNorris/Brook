@@ -1,6 +1,7 @@
 #pragma once
 #include "hda_dell_stream_publish.h"
 #include "hda_dell_queue_diagnostics.h"
+#include "hda_dell_recovery_policy.h"
 #include "../../kernel/src/audio_dma_clock.h"
 
 namespace brook {
@@ -21,11 +22,11 @@ template<class T> struct HdaDellHasFaultRegisters<T,decltype(void(static_cast<T*
     static constexpr bool value=true;};
 template<class Io> class HdaDellStreamQueue {
     static constexpr uint32_t Ring=AudioDmaClock::RingBytes;
-    Io& io_;AudioDmaClock clock_{};uint64_t cleared_=0,lastMovementNs_=0,clockUncertaintyNs_;uint32_t line_,guard_,maxBurst_;
+    Io& io_;AudioDmaClock clock_{};uint64_t cleared_=0,lastMovementNs_=0,lastSampleAfterNs_=0,clockUncertaintyNs_;uint32_t line_,guard_,maxBurst_;
     bool initialized_=false,failed_=false,closed_=false;
     bool hasPublished_=false;HdaDellQueueDiagnostics diagnostics_{};
     // Fault evidence. why_/ioFailed_ are reset at each top-level operation.
-    HdaDellFaultReason why_=HdaDellFaultReason::None;bool ioFailed_=false,allowRecovery_=false,recoverable_=false;
+    HdaDellFaultReason why_=HdaDellFaultReason::None;bool ioFailed_=false,allowTiming_=false,allowDevice_=false,recoverable_=false,lateResolve_=false;
     uint64_t sampleBefore_=0,sampleAfter_=0,sampleAllowed_=0,faultCount_=0;uint32_t samplePosition_=0,sampleDelta_=0;
     bool sampleError_=false,sampleRunning_=false;HdaDellQueueFault first_{},last_{};
     bool reject(HdaDellFaultReason reason){why_=reason;return false;}
@@ -39,15 +40,46 @@ template<class Io> class HdaDellStreamQueue {
     // A recovery candidate must be a software timing judgement, with mute and
     // RUN-clear/BME-off verified, no descriptor error latched, and register
     // evidence captured. Anything else stays terminal.
-    static bool recoverableFault(const HdaDellQueueFault& f,bool ioFailed){
+    // Timing and device-suspect classes are admitted separately (see
+    // hda_dell_recovery_policy.h); the register evidence rule is common.
+    bool recoverableFault(const HdaDellQueueFault& f,bool ioFailed)const{
         if(!f.muted || !f.stopped || ioFailed || !f.atFault.valid || !f.afterStop.valid ||
            (f.atFault.status&0x10) || (f.afterStop.status&0x10) || (f.afterStop.control&3) || f.afterStop.command!=2)return false;
-        switch(f.stage){
-            case HdaDellFaultStage::Service:return HdaDellFaultReasonRecoverable(f.reason);
-            case HdaDellFaultStage::Publish:case HdaDellFaultStage::Reclaim:
-                return (f.reason==HdaDellFaultReason::PublishUncertain || f.reason==HdaDellFaultReason::PublishUnsafe) &&
-                    (f.sampleReason==HdaDellFaultReason::None || HdaDellFaultReasonRecoverable(f.sampleReason));
+        switch(HdaDellClassifyFault(f.stage,f.reason,f.sampleReason)){
+            case HdaDellFaultClass::Timing:return allowTiming_;
+            case HdaDellFaultClass::DeviceSuspect:return allowDevice_;
             default:return false;}
+    }
+    // A sample later than half a ring cannot be placed from the cyclic
+    // position alone. When the DMA engine is rate-locked to the codec link
+    // (real HDA hardware, not an emulator), the TSC interval between the two
+    // position reads selects the lap: exactly one of delta and delta+Ring may
+    // lie within the rate tolerance. The new cursor must also stay inside
+    // the window that was published or zero-filled at the last service, a
+    // guard short of its end, so the device fetched only owned samples
+    // followed by silence (an underrun, never stale audio) and the reclaim
+    // can zero the next lap safely. With a 4 KiB guard that is ~325 ms after
+    // a steady-state service. Anything else stays a ServiceLate fault.
+    static constexpr uint64_t LateWindowLimitNs=5000000;   // read-time uncertainty we accept
+    static constexpr uint64_t LateRatePpm=500;              // codec clock vs TSC, generous
+    bool resolveLate(uint32_t delta,uint64_t before,uint64_t after,uint64_t& advance){
+        const uint64_t prevBefore=clock_.SampleBeforeNs(),prevAfter=lastSampleAfterNs_;
+        if(!lateResolve_ || !clock_.running || !prevBefore || prevAfter<prevBefore || before<prevAfter || after<before)return false;
+        const uint64_t low=before-prevAfter,high=after-prevBefore;
+        if(high-low>LateWindowLimitNs || high>=AudioDmaClock::RingDurationNs)return false;
+        const auto bytes=[](uint64_t ns){return ns*AudioDmaClock::BytesPerSecond/1000000000ULL;};
+        const uint64_t slack=uint64_t(maxBurst_)+line_+AudioDmaClock::FrameBytes+
+            bytes(2*clockUncertaintyNs_+high*LateRatePpm/1000000ULL);
+        const uint64_t lowest=bytes(low)>slack?bytes(low)-slack:0,highest=bytes(high)+slack;
+        unsigned matches=0;
+        for(uint64_t candidate=delta;candidate<2ULL*Ring;candidate+=Ring)
+            if(candidate>=lowest && candidate<=highest){advance=candidate;++matches;}
+        if(matches!=1)return false;
+        const uint64_t raw=clock_.RawCompleted();
+        // The device prefetches at most maxBurst (<= guard) past the cursor,
+        // and the reclaim that follows must start a guard ahead of it.
+        if(raw>~uint64_t(0)-advance-guard_-line_ || cleared_>~uint64_t(0)-Ring)return false;
+        return raw+advance+guard_+line_<=cleared_+Ring;
     }
     void add(uint64_t& value,uint64_t amount=1){
         if(amount>~uint64_t(0)-value){value=~uint64_t(0);diagnostics_.saturated=true;}
@@ -73,7 +105,7 @@ template<class Io> class HdaDellStreamQueue {
         capture(f.atFault);f.atNs=io_.nowNs();
         if(diagnostics_.enabled)add(diagnostics_.faults);failed_=true;clock_.Fault();
         f.muted=io_.mute();f.stopped=io_.stop();capture(f.afterStop);
-        f.recoverable=allowRecovery_ && recoverableFault(f,ioFailed_);
+        f.recoverable=recoverableFault(f,ioFailed_);
         recoverable_=f.recoverable;if(!recoverable_)io_.quarantine();
         last_=f;if(!first_.recorded)first_=f;
         return false;
@@ -90,17 +122,28 @@ template<class Io> class HdaDellStreamQueue {
         if(position>Ring)return reject(HdaDellFaultReason::PositionRange);
         if(after<clock_.SampleBeforeNs())return reject(after?HdaDellFaultReason::ClockBackwards:HdaDellFaultReason::ClockUnavailable);
         const uint64_t elapsed=after-clock_.SampleBeforeNs();
-        if(clockUncertaintyNs_>=AudioDmaClock::MaxSampleNs ||
-           elapsed>=AudioDmaClock::MaxSampleNs-clockUncertaintyNs_)return reject(HdaDellFaultReason::ServiceLate);
         const uint32_t normalized=position==Ring?0:position;
         const uint32_t delta=(normalized+Ring-clock_.Position())%Ring;
-        const uint64_t allowed=(elapsed+clockUncertaintyNs_)*AudioDmaClock::BytesPerSecond/1000000000ULL+maxBurst_;
-        sampleDelta_=delta;sampleAllowed_=allowed;
-        if(delta>allowed)return reject(HdaDellFaultReason::PositionJump); // impossible jump or unobserved lap
-        const uint64_t previousBefore=clock_.SampleBeforeNs();
-        if(!clock_.Observe(normalized,before,after,error))
-            return reject(error?HdaDellFaultReason::DeviceError:before<previousBefore?HdaDellFaultReason::ClockBackwards:
-                after-previousBefore>=AudioDmaClock::MaxSampleNs?HdaDellFaultReason::ServiceLate:HdaDellFaultReason::ObserveRejected);
+        sampleDelta_=delta;
+        if(clockUncertaintyNs_>=AudioDmaClock::MaxSampleNs ||
+           elapsed>=AudioDmaClock::MaxSampleNs-clockUncertaintyNs_){
+            uint64_t advance=0;
+            if(!lateResolve_)return reject(HdaDellFaultReason::ServiceLate);
+            if(error)return reject(HdaDellFaultReason::DeviceError);
+            if(!resolveLate(delta,before,after,advance))return reject(HdaDellFaultReason::ServiceLate);
+            sampleAllowed_=advance;
+            if(!clock_.ObserveLate(normalized,advance,before,after,error))return reject(HdaDellFaultReason::ServiceLate);
+            add(diagnostics_.lateServices);if(elapsed>diagnostics_.lateServiceMaxNs)diagnostics_.lateServiceMaxNs=elapsed;
+        }else{
+            const uint64_t allowed=(elapsed+clockUncertaintyNs_)*AudioDmaClock::BytesPerSecond/1000000000ULL+maxBurst_;
+            sampleAllowed_=allowed;
+            if(delta>allowed)return reject(HdaDellFaultReason::PositionJump); // impossible jump or unobserved lap
+            const uint64_t previousBefore=clock_.SampleBeforeNs();
+            if(!clock_.Observe(normalized,before,after,error))
+                return reject(error?HdaDellFaultReason::DeviceError:before<previousBefore?HdaDellFaultReason::ClockBackwards:
+                    after-previousBefore>=AudioDmaClock::MaxSampleNs?HdaDellFaultReason::ServiceLate:HdaDellFaultReason::ObserveRejected);
+        }
+        lastSampleAfterNs_=after;
         raw=clock_.RawCompleted();
         if(diagnostics_.enabled && raw>previous && raw>clock_.submitted){
             const uint64_t floor=previous>clock_.submitted?previous:clock_.submitted;
@@ -139,7 +182,7 @@ public:
         // initialization can register or expose an active driver.
         resetEvidence();
         if(!io_.write(0,nullptr,Ring) || !io_.publish(0,Ring) || !io_.fence())return fail(HdaDellFaultStage::Start,HdaDellFaultReason::StartWrite);
-        const uint64_t now=io_.nowNs();if(!clock_.Start(0,now))return fail(HdaDellFaultStage::Start,HdaDellFaultReason::StartClock);lastMovementNs_=now;
+        const uint64_t now=io_.nowNs();if(!clock_.Start(0,now))return fail(HdaDellFaultStage::Start,HdaDellFaultReason::StartClock);lastMovementNs_=lastSampleAfterNs_=now;
         if(!io_.start())return fail(HdaDellFaultStage::Start,HdaDellFaultReason::StartRun);
         initialized_=true;if(diagnostics_.enabled)add(diagnostics_.starts);return true;
     }
@@ -181,12 +224,15 @@ public:
         if(!closed_ || initialized_ || failed_ || expectedEpoch!=clock_.epoch ||
            expectedEpoch==~uint64_t(0))return false;
         clock_.Fault();if(!clock_.Restart(expectedEpoch))return false;
-        cleared_=lastMovementNs_=0;hasPublished_=false;closed_=false;return true;
+        cleared_=lastMovementNs_=lastSampleAfterNs_=0;hasPublished_=false;closed_=false;return true;
     }
     // Opt-in: let fail() leave an admitted recovery candidate muted, stopped
     // and NOT quarantined, so the owner can retire and reprepare it. The
     // caller must then either recoverAfterVerifiedFault() or abandonRecovery().
-    void allowRecovery(bool allowed){allowRecovery_=allowed;}
+    void allowRecovery(bool allowed){allowTiming_=allowDevice_=allowed;}
+    void allowRecovery(bool timing,bool device){allowTiming_=timing;allowDevice_=device;}
+    // Opt-in for rate-locked hardware only (see resolveLate).
+    void enableLateResolution(bool enabled){lateResolve_=enabled;}
     bool recoverable()const{return failed_ && recoverable_;}
     void abandonRecovery(){if(recoverable_){recoverable_=false;last_.recoverable=false;io_.quarantine();}}
     // Call only after the owner verified retirement and reprepare of the
@@ -195,7 +241,7 @@ public:
     bool recoverAfterVerifiedFault(uint64_t expectedEpoch){
         if(!failed_ || !recoverable_ || closed_ || expectedEpoch!=clock_.epoch || expectedEpoch==~uint64_t(0))return false;
         recoverable_=false;if(!clock_.Restart(expectedEpoch)){io_.quarantine();return false;}
-        failed_=initialized_=false;cleared_=lastMovementNs_=0;hasPublished_=false;why_=HdaDellFaultReason::None;return true;
+        failed_=initialized_=false;cleared_=lastMovementNs_=lastSampleAfterNs_=0;hasPublished_=false;why_=HdaDellFaultReason::None;return true;
     }
     uint64_t faultCount()const{return __atomic_load_n(&faultCount_,__ATOMIC_RELAXED);}
     const HdaDellQueueFault& firstFault()const{return first_;}

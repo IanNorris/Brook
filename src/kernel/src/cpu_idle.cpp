@@ -70,6 +70,8 @@ volatile int64_t g_autoChoice[uint32_t(CpuIdleState::Count)] = {-1, -1, -1, -1, 
 volatile uint32_t g_autoDeepest = 0;
 volatile uint32_t g_khz = 0;
 bool g_epbBootApplied = false;
+volatile bool g_timerPollAllowed = false;
+volatile uint64_t g_timerPollUntilTsc = 0;
 uint64_t g_prevTsc = 0, g_prevPkg[4] = {};
 
 int64_t Pack(const CpuIdleChoice& c) { return c.hint < 0 ? -1 : int64_t((uint64_t(c.ecx) << 32) | uint32_t(c.hint)); }
@@ -177,6 +179,17 @@ void CpuIdleEnter(uint32_t cpu) {
             pc->sampleTsc = Rdtsc();
             pc->sampleGen = sg;
         }
+    }
+    if (CpuIdleTimerPollWanted(cpu, __atomic_load_n(&g_timerPollAllowed, __ATOMIC_ACQUIRE), Rdtsc(),
+                               __atomic_load_n(&g_timerPollUntilTsc, __ATOMIC_ACQUIRE))) {
+        // Stay in C0 with interrupts on: the LAPIC tick (and any dispatch it
+        // performs) runs inside this loop; the idle loop re-enters after it.
+        const uint32_t khz = Khz();
+        const uint64_t end = Rdtsc() + (khz ? uint64_t(khz) * CpuIdleTimerPollSliceUs / 1000 : 100000);
+        __asm__ volatile("sti" ::: "memory");
+        while (Rdtsc() < end) __asm__ volatile("pause" ::: "memory");
+        if (pc) ++pc->pollSlices;
+        return;
     }
     int64_t choice = __atomic_load_n(&g_choice, __ATOMIC_ACQUIRE);
     uint32_t state = __atomic_load_n(&g_requested, __ATOMIC_RELAXED);
@@ -488,7 +501,7 @@ void CpuIdleResetCounters() {
     for (uint32_t i = 0; i < CpuIdleMaxCpus; ++i) {
         for (auto& e : g_cpu[i].entries) e = 0;
         for (auto& e : g_cpu[i].autoSelected) e = 0;
-        g_cpu[i].idleTsc = 0;
+        g_cpu[i].idleTsc = 0; g_cpu[i].pollSlices = 0;
         g_cpu[i].hits = g_cpu[i].tooDeep = g_cpu[i].tooShallow = g_cpu[i].holds = 0;
     }
 }
@@ -503,6 +516,24 @@ bool CpuIdleReadLongIdle(uint32_t cpu, CpuIdleLongIdle& out) {
     const uint8_t state = __atomic_load_n(&pc.lastLongIdleState, __ATOMIC_RELAXED);
     out.state = state < uint8_t(CpuIdleState::Count) ? CpuIdleState(state) : CpuIdleState::Hlt;
     return true;
+}
+
+void CpuIdleTimerPollAllow(bool allowed) {
+    __atomic_store_n(&g_timerPollAllowed, allowed, __ATOMIC_RELEASE);
+}
+bool CpuIdleTimerPollAllowed() { return __atomic_load_n(&g_timerPollAllowed, __ATOMIC_ACQUIRE); }
+void CpuIdleTimerPollKeepAlive(uint32_t ms) {
+    if (!__atomic_load_n(&g_timerPollAllowed, __ATOMIC_ACQUIRE)) return;
+    const uint32_t khz = Khz();
+    if (!khz) return;
+    uint64_t current = __atomic_load_n(&g_timerPollUntilTsc, __ATOMIC_RELAXED);
+    const uint64_t wanted = CpuIdleTimerPollExtend(current, Rdtsc(), ms, khz);
+    while (wanted > current &&
+           !__atomic_compare_exchange_n(&g_timerPollUntilTsc, &current, wanted, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+}
+bool CpuIdleTimerPollActive() {
+    return __atomic_load_n(&g_timerPollAllowed, __ATOMIC_ACQUIRE) &&
+           Rdtsc() < __atomic_load_n(&g_timerPollUntilTsc, __ATOMIC_ACQUIRE);
 }
 
 bool CpuIdleApplyBootPolicy(bool deepOptIn) {

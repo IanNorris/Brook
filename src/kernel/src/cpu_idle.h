@@ -33,6 +33,7 @@ struct CpuIdlePerCpu {
     uint64_t longIdles;
     uint64_t lastLongIdleUs, lastLongIdleEndNs; // end on the TSC clock (0: unavailable)
     uint8_t lastLongIdleState;
+    uint64_t pollSlices;       // timer keep-alive slices spun instead of halting
 };
 
 // Long idle residencies of `cpu` (see CpuIdlePerCpu::longIdles); false when
@@ -73,6 +74,12 @@ bool CpuIdleApplyBootPolicy(bool deepOptIn);
 // hardware caps it to what the part supports), applied by every CPU at its
 // next idle entry. Volatile. -95 unsupported model, -22 range, -1 locked.
 int CpuIdleRequestPackageLimit(uint32_t limit);
+// Timer keep-alive (CpuIdleTimerPollWanted): allow it at boot where the
+// lapic-timer-lost-deep-cstate quirk matched; clients extend the deadline.
+void CpuIdleTimerPollAllow(bool allowed);
+bool CpuIdleTimerPollAllowed();
+void CpuIdleTimerPollKeepAlive(uint32_t ms);
+bool CpuIdleTimerPollActive();
 // Latency-critical paths: keep the calling CPU at C1E for the next `us`.
 void CpuIdleLatencyHint(uint32_t us);
 // Ask every CPU's idle loop to apply EPB value (0-15); false if unsupported.

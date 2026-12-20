@@ -185,4 +185,24 @@ constexpr CpuIdleBootDecision CpuIdleBootPolicyFor(bool quirkMatched, bool quirk
     return {true, !quirkActive};
 }
 
+// Timer keep-alive (lapic-timer-lost-deep-cstate platforms). 20 Dec, Dell:
+// with HLT idle, every halted CPU still went 0.2-1 s without a LAPIC timer
+// interrupt (stall-watch: CPUs 0/1/3 last ticked in CpuIdleEnter 925-954 ms
+// before the dump; HDA service-late 928 ms in the same millisecond), so no
+// CPU ran the timed-wake scan and audio_mix slept through its deadline.
+// While a client keeps the request alive (the audio mixer, with a stream
+// open), CPU 0 spins in C0 for one slice per idle entry instead of halting,
+// so its tick, the wake scan and idle dispatch keep running. Costs one
+// logical CPU's idle power while audio plays.
+constexpr uint32_t CpuIdleTimerPollSliceUs = 100;
+constexpr bool CpuIdleTimerPollWanted(uint32_t cpu, bool allowed, uint64_t nowTsc, uint64_t untilTsc) {
+    return cpu == 0 && allowed && nowTsc < untilTsc;
+}
+// Extend (never shorten) a keep-alive deadline by `ms` from `nowTsc`.
+constexpr uint64_t CpuIdleTimerPollExtend(uint64_t currentUntil, uint64_t nowTsc, uint32_t ms, uint32_t khz) {
+    const uint64_t span = uint64_t(ms) * khz;
+    const uint64_t until = nowTsc > ~uint64_t(0) - span ? ~uint64_t(0) : nowTsc + span;
+    return until > currentUntil ? until : currentUntil;
+}
+
 } // namespace brook

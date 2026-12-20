@@ -71,6 +71,24 @@ public:
         lastBeforeNs = beforeNs;
         return true;
     }
+    // A sample past MaxSampleNs whose lap the caller resolved independently
+    // (HdaDellStreamQueue::resolveLate: rate-locked DMA and a bounded TSC
+    // interval). advance must be consistent with the cyclic position and
+    // shorter than two rings; the elapsed-time rule above is not applied.
+    bool ObserveLate(uint32_t position, uint64_t advance, uint64_t beforeNs, uint64_t afterNs, bool deviceError) {
+        if (discontinuity) return false;
+        if (!running) return true;
+        if (deviceError || position >= RingBytes || !beforeNs || beforeNs < lastBeforeNs || afterNs < beforeNs ||
+            advance >= 2ULL * RingBytes || (lastPosition + advance) % RingBytes != position ||
+            rawCompleted > ~uint64_t(0) - advance) {
+            Fault(); return false;
+        }
+        rawCompleted += advance;
+        completed = rawCompleted - rawCompleted % FrameBytes;
+        lastPosition = position;
+        lastBeforeNs = beforeNs;
+        return true;
+    }
     // Stopping a fully drained physical ring must not erase logical completion.
     bool Drained() {
         if (discontinuity || Pending()) return false;

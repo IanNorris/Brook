@@ -29,6 +29,83 @@ struct RecoveryOwner:Owner {
     void faultRegisters(HdaDellStreamRegisters& r){r={};r.valid=true;r.command=running?6:2;r.control=running?2:0;r.status=status;}
     bool retireRetained(){++retained;return !failRetire;}
 };
+// Pure admission policy (hda_dell_recovery_policy.h).
+static void Policy(){
+    using C=HdaDellFaultClass;using D=HdaDellRecoveryDecision;using R=HdaDellFaultReason;using S=HdaDellFaultStage;
+    assert(HdaDellClassifyFault(S::Service,R::ServiceLate,R::ServiceLate)==C::Timing);
+    assert(HdaDellClassifyFault(S::Service,R::ClockBackwards,R::ClockBackwards)==C::Timing);
+    assert(HdaDellClassifyFault(S::Service,R::Stalled,R::Stalled)==C::DeviceSuspect);
+    assert(HdaDellClassifyFault(S::Service,R::PositionJump,R::PositionJump)==C::DeviceSuspect);
+    assert(HdaDellClassifyFault(S::Service,R::DeviceError,R::DeviceError)==C::DeviceSuspect);
+    assert(HdaDellClassifyFault(S::Service,R::PositionRange,R::PositionRange)==C::Terminal);
+    assert(HdaDellClassifyFault(S::Service,R::NotRunning,R::NotRunning)==C::Terminal);
+    assert(HdaDellClassifyFault(S::Publish,R::PublishUncertain,R::None)==C::Timing);
+    assert(HdaDellClassifyFault(S::Reclaim,R::PublishUnsafe,R::ServiceLate)==C::Timing);
+    assert(HdaDellClassifyFault(S::Publish,R::PublishUncertain,R::Stalled)==C::DeviceSuspect);
+    assert(HdaDellClassifyFault(S::Publish,R::PublishIo,R::None)==C::Terminal);
+    assert(HdaDellClassifyFault(S::Publish,R::PublishUncertain,R::PositionRange)==C::Terminal);
+    assert(HdaDellClassifyFault(S::Submit,R::ServiceLate,R::ServiceLate)==C::Terminal);
+    constexpr uint64_t s=1000000000ULL;
+    // Timing: burst 3, then one per 30 s, never within 1 s; no per-boot cap.
+    {HdaDellRecoveryPolicy p{};p.timingBurst=3;p.timingIntervalNs=30*s;p.timingSpacingNs=s;p.deviceBudget=1;p.deviceSpacingNs=10*s;
+        uint64_t t=100*s;assert(p.decide(C::Timing,t)==D::Recover);p.recovered(C::Timing,t);
+        assert(p.decide(C::Timing,t+s/2)==D::Defer && p.retryAtNs()==t+s);           // spacing
+        t+=s;assert(p.decide(C::Timing,t)==D::Recover);p.recovered(C::Timing,t);
+        t+=s;assert(p.decide(C::Timing,t)==D::Recover);p.recovered(C::Timing,t);       // third of the burst
+        t+=s;assert(p.decide(C::Timing,t)==D::Defer);const uint64_t retry=p.retryAtNs();
+        assert(retry>t && retry<=t+30*s && p.deferrals==2);
+        assert(p.decide(C::Timing,retry-1)==D::Defer && p.decide(C::Timing,retry)==D::Recover);
+        // A thousand faults at the sustained rate are all recovered.
+        t=retry;for(unsigned i=0;i<1000;++i){assert(p.decide(C::Timing,t)==D::Recover);p.recovered(C::Timing,t);t+=30*s;}
+        assert(p.timingSuccesses==1003 && p.mayEverRecover(C::Timing));
+        // Device-suspect: own budget, terminal spacing, refused after it.
+        assert(p.decide(C::DeviceSuspect,t-29*s)==D::Refuse);                          // within 10 s of a recovery
+        assert(p.decide(C::DeviceSuspect,t)==D::Recover);p.recovered(C::DeviceSuspect,t);
+        assert(!p.mayEverRecover(C::DeviceSuspect) && p.decide(C::DeviceSuspect,t+100*s)==D::Refuse);
+        assert(p.decide(C::Terminal,t+100*s)==D::Refuse && p.decide(C::Timing,0)==D::Refuse);
+        assert(p.decide(C::Timing,t-1)==D::Refuse);}                                   // clock went backwards
+    // Legacy configuration: timing faults share the device budget and spacing.
+    {HdaDellRecoveryPolicy p{};p.deviceBudget=2;p.deviceSpacingNs=10*s;
+        assert(p.decide(C::Timing,s)==D::Recover);p.recovered(C::Timing,s);
+        assert(p.decide(C::Timing,2*s)==D::Refuse && p.decide(C::Timing,11*s)==D::Recover);p.recovered(C::Timing,11*s);
+        assert(p.deviceSuccesses==2 && !p.timingSuccesses && !p.mayEverRecover(C::Timing) && p.decide(C::Timing,100*s)==D::Refuse);}
+}
+// Owner whose DMA cursor can freeze (a device-suspect stall).
+struct FreezeOwner:Owner {
+    bool frozen=false;
+    void faultRegisters(HdaDellStreamRegisters& r){r={};r.valid=true;r.command=running?6:2;r.control=running?2:0;}
+    bool position(uint32_t& p,bool& error,bool& run){if(!frozen)return Owner::position(p,error,run);p=pos;error=false;run=running;return true;}
+};
+static void TimingStorm(){
+    uint8_t samples[128];std::memset(samples,0x33,sizeof(samples));AudioDeviceProgress p{};
+    constexpr uint64_t s=1000000000ULL;
+    HdaDellRecoveryPolicy cfg{};cfg.timingBurst=2;cfg.timingIntervalNs=10*s;cfg.timingSpacingNs=s;cfg.deviceBudget=1;cfg.deviceSpacingNs=10*s;
+    // Late service again and again: deferred while over the rate, then
+    // recovered; the owner is never quarantined.
+    {FreezeOwner o;Lock l;HdaDellAudioBridge<FreezeOwner,Lock,true> b(o,l,64,4096);assert(b.enableFaultRecovery(cfg));
+        auto st=b.recovery();assert(st.enabled && st.timingBurst==2 && st.timingIntervalNs==10*s && st.budget==1);
+        unsigned recovered=0,deferred=0;
+        for(unsigned round=0;round<12;++round){
+            assert(b.submit(samples,sizeof(samples)).accepted);o.ns+=AudioDmaClock::MaxSampleNs;
+            assert(b.progress(&p) && p.discontinuity && b.recovery().pending && !o.quarantines && !b.restartPermanentlyRefused());
+            while(!b.restart(p.epoch)){
+                st=b.recovery();assert(st.pending && !st.permanent && st.retryAtNs && !o.quarantines && !b.restartPermanentlyRefused());
+                ++deferred;o.ns=st.retryAtNs;}
+            ++recovered;assert(!b.recovery().pending && b.progress(&p) && !p.discontinuity);}
+        st=b.recovery();assert(recovered==12 && deferred>=10 && st.timingSuccesses==12 && st.deferrals==deferred && !o.quarantines);
+        assert(st.attempts==12 && o.retained==12 && o.reprepares==12);}                // deferrals touch nothing
+    // A stalled DMA cursor is device-suspect: one recovery, then terminal.
+    {FreezeOwner o;Lock l;HdaDellAudioBridge<FreezeOwner,Lock,true> b(o,l,64,4096);assert(b.enableFaultRecovery(cfg));
+        for(unsigned round=0;round<2;++round){
+            assert(b.submit(samples,sizeof(samples)).accepted);o.frozen=true;
+            while(b.progress(&p) && !p.discontinuity){}
+            assert(b.lastFault().reason==HdaDellFaultReason::Stalled);o.frozen=false;
+            if(!round){assert(b.recovery().pending && b.restart(p.epoch) && !o.quarantines);o.ns+=20*s;}
+            else assert(!b.recovery().pending && o.quarantines==1 && b.restartPermanentlyRefused() && !b.restart(p.epoch));}
+        assert(b.recovery().deviceSuccesses==1);}
+    // An empty policy is rejected.
+    {Owner o;Lock l;HdaDellAudioBridge<Owner,Lock,true> b(o,l,64,4096);assert(!b.enableFaultRecovery(HdaDellRecoveryPolicy{}));}
+}
 static void Recovery(){
     uint8_t samples[128];std::memset(samples,0x5a,sizeof(samples));AudioDeviceProgress p{};
     // Default: an admitted-type fault is still quarantined and restart is
@@ -94,7 +171,7 @@ static void Recovery(){
     {RecoveryOwner o;Lock l;HdaDellAudioBridge<RecoveryOwner,Lock> b(o,l,64,4096);assert(!b.enableFaultRecovery(2,0));}
 }
 int main(){
-    Recovery();
+    Policy();TimingStorm();Recovery();
     Owner owner;Lock lock;HdaDellAudioBridge<Owner,Lock> b(owner,lock,64,4096);AudioDeviceProgress p{};
     assert(b.progress(&p) && p.epoch==1 && p.capacity==65536 && !p.running && !p.discontinuity && !owner.starts);
     uint8_t samples[128];std::memset(samples,0x2d,sizeof(samples));
