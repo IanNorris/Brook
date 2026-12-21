@@ -82,6 +82,10 @@ pub struct AhciWaitCursor {
     pub spun_out: u8,
 }
 
+// The value-state facade keeps its cursor within the reviewed stack-size bound.
+const MaximumAhciWaitCursorBytes: usize = 256;
+const _: () = assert!(size_of::<AhciWaitCursor>() <= MaximumAhciWaitCursorBytes);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AhciWaitStep {
@@ -316,7 +320,11 @@ mod tests {
             (Request::Finished, u64::MAX)
         );
         cursor.polls = u64::MAX;
-        assert_eq!(advance(cursor, 0).result, Outcome::Timeout);
+        let refused = advance(cursor, 0);
+        assert_eq!(
+            (refused.request, refused.result),
+            (Request::Finished, Outcome::Timeout)
+        );
         let mut cursor = spin.cursor;
         cursor.phase = AhciWaitPhase::Mode as u32;
         cursor.sleeps = u32::MAX;
@@ -329,7 +337,11 @@ mod tests {
     fn invalid_cursor_and_mode_fail_closed() {
         let mut cursor = begin(10, Nanoseconds::new(10), 1).cursor;
         cursor.phase = u32::MAX;
-        assert_eq!(advance(cursor, 0).result, Outcome::Timeout);
+        let refused = advance(cursor, 0);
+        assert_eq!(
+            (refused.request, refused.result),
+            (Request::Finished, Outcome::Timeout)
+        );
         cursor.phase = AhciWaitPhase::Mode as u32;
         let step = advance(cursor, u64::MAX);
         assert_eq!(
@@ -338,8 +350,58 @@ mod tests {
         );
         cursor.spun_out = 2;
         assert_eq!(advance(cursor, ModeSleep).request, Request::Finished);
-        cursor.spun_out = 1;
-        cursor.phase = AhciWaitPhase::CommandIssue as u32;
-        assert_eq!(advance(cursor, u64::MAX).result, Outcome::Timeout);
+    }
+
+    #[test]
+    fn command_issue_rejects_answers_wider_than_the_register() {
+        let poll = first_poll(10, 10, 1, 100, 100);
+        assert_eq!(poll.request, Request::ReadCommandIssue);
+        for answer in [DeviceAbsent + 2, DeviceAbsent + 1, u64::MAX] {
+            let refused = advance(poll.cursor, answer);
+            assert_eq!(
+                (refused.request, refused.result),
+                (Request::Finished, Outcome::Timeout)
+            );
+        }
+    }
+
+    #[test]
+    fn waited_cursor_at_or_past_the_budget_fails_without_advancing() {
+        let poll = first_poll(10, 0, 1, 100, 0);
+        let deadline = advance(poll.cursor, SlotZeroBusy);
+        let spin = advance(deadline.cursor, 100);
+        let mode = advance(spin.cursor, 0);
+        let wait = advance(mode.cursor, ModeSleep);
+        assert_eq!(wait.request, Request::Sleep);
+        for (polls, maximum_polls) in [(u64::MAX, u64::MAX), (1, 1), (2, 1)] {
+            let mut cursor = wait.cursor;
+            cursor.polls = polls;
+            cursor.maximum_polls = maximum_polls;
+            let refused = advance(cursor, 0);
+            assert_eq!(
+                (refused.request, refused.result),
+                (Request::Finished, Outcome::Timeout)
+            );
+            assert_eq!(refused.cursor.polls, polls);
+        }
+    }
+
+    #[test]
+    fn finished_cursor_remains_terminal_with_poll_budget_remaining() {
+        let poll = first_poll(10, 10, 1, 100, 100);
+        let complete = advance(poll.cursor, 0);
+        assert_eq!(
+            (complete.request, complete.result),
+            (Request::Finished, Outcome::Complete)
+        );
+        assert!(complete.cursor.polls < complete.cursor.maximum_polls);
+        for answer in [0, SlotZeroBusy, u64::MAX] {
+            let repeated = advance(complete.cursor, answer);
+            assert_eq!(
+                (repeated.request, repeated.result),
+                (Request::Finished, Outcome::Timeout)
+            );
+            assert_eq!(repeated.cursor, complete.cursor);
+        }
     }
 }
