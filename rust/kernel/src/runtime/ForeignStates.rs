@@ -150,6 +150,16 @@ mod tests {
     use core::mem::offset_of;
 
     #[test]
+    fn state_tags_are_nonzero_and_unique() {
+        // Keep this list in sync with the sealed ForeignStateType implementations above.
+        let tags = [state_tag::<ArpTable>()];
+        for (index, tag) in tags.iter().enumerate() {
+            assert_ne!(*tag, 0);
+            assert!(!tags[..index].contains(tag));
+        }
+    }
+
+    #[test]
     fn layout_tag_and_zero_state() {
         assert_eq!(state_tag::<ArpTable>(), 0x4152503100000001);
         assert_eq!(offset_of!(ForeignState<ArpTable>, tag), 0);

@@ -26,6 +26,7 @@ include = [
     "Milliseconds", "TscTicks", "SecondsSinceEpoch",
     "ArpStateBytes", "ArpStateAlignment", "ArpSmallCapacity", "ArpSmallQueueSlots", "ArpSmallPerNeighbor",
     "ArpSmallFrameMax", "ArpLargeCapacity", "ArpLargeQueueSlots", "ArpLargePerNeighbor", "ArpLargeFrameMax",
+    "ArpSmallShapeSelector", "ArpLargeShapeSelector", "ArpUnboundShapeMarker", "ArpSmallShapeMarker", "ArpLargeShapeMarker",
 ]
 # Imports from C++ (runtime/KernelImports.rs, runtime/Allocator.rs) are declared by
 # their own C++ headers; repeating them here would clash with those declarations.

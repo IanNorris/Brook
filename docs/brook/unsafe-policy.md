@@ -391,12 +391,12 @@ For ArpNeighborTable and other stateful modules using a state block:
   ArpNeighborTable(const ArpNeighborTable&) = delete;
   ArpNeighborTable& operator=(const ArpNeighborTable&) = delete;
   ...
-  alignas(BrookRustArpNeighborTableStateAlignment)
-  unsigned char state_[BrookRustArpNeighborTableStateBytes] {};
+  alignas(BrookRustArpStateAlignment)
+  unsigned char state_[BrookRustArpStateBytes] {};
   ```
 
   `StateBytes` and `StateAlignment` are Rust `pub const`s emitted by cbindgen.
-  Rust asserts `size_of::<ForeignState<T>>() <= StateBytes` and the alignment
+  Rust asserts `size_of::<ForeignState<T>>() == StateBytes` and the alignment
   at compile time. C++ never reads or writes the bytes after construction.
 - **The all-zero block is the valid empty state** (Fable N100 item 1, Astra
   N104 item 1). This is the "lazy, under the lock" option: the
@@ -426,7 +426,7 @@ For ArpNeighborTable and other stateful modules using a state block:
   or `ForeignStateView { pointer: *const u8, length: usize }` (C++ `const`
   methods, so no `const_cast` is needed), never as `ForeignBytes`, and Rust never forms a byte slice over it (after Rust
   writes `T`, its padding bytes may be uninitialized).
-- **Tagged state:** Rust stores `#[repr(C)] ForeignState<T> { tag: u64, value: T }`.
+- **Tagged state:** The shipped `runtime/ForeignStates.rs` stores `#[repr(C)] ForeignState<T> { tag: u64, value: T }`.
   The tag is built from two explicit per-type constants on the trait (no
   hashing: `core::any::type_name` is not `const` on stable):
   `const StateTypeLiteral: u32` (a literal chosen once per type, e.g.
@@ -444,6 +444,12 @@ For ArpNeighborTable and other stateful modules using a state block:
     in-place initialization a future type might need) and returns `&mut T`;
     `StateTag` is accepted; anything else is `StateNotInitialized`.
   - `shared_state` accepts 0 or `StateTag` and never writes.
+  - A refused ARP mutation (`accepted == false`) signals that the facade's
+    storage contract failed. The facade reports it and stops before using the
+    result: a kernel panic in the shipping build, and `abort()` in the hosted
+    test build. Ordinary unsuccessful operations still have `accepted == true`.
+    The boundary test checks a refused invalid-tag operation and the same
+    fail-closed facade check in a child process.
   - **No reinitialization:** no export resets the tag or rewrites a tagged
     block wholesale; `Flush`-style operations are ordinary methods on `&mut T`.
   - The tag is defence in depth against passing another type's block (or
@@ -452,8 +458,8 @@ For ArpNeighborTable and other stateful modules using a state block:
   this purpose: a borrow lives only for one export call, on the calling CPU,
   under the facade's lock. Rust never stores a reference to the block.
 - **Size and alignment both sides:** Rust `const _: () = assert!(...)` that
-  `ForeignState<T>` fits `StateBytes` / `StateAlignment`, and the facade
-  `static_assert(sizeof(state_) == BrookRust...StateBytes && alignof(...) >= ...)`.
+  `ForeignState<T>` exactly matches `StateBytes` / `StateAlignment`, and the facade
+  `static_assert(sizeof(StateStorage) == BrookRustArpStateBytes && alignof(StateStorage) == BrookRustArpStateAlignment)`.
 - **No copies:** every state-block facade **deletes copy and move**
   (construction and assignment), so the block is never duplicated or
   relocated while Rust may hold a borrow, and no two C++ objects share

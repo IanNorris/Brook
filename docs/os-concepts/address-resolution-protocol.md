@@ -22,10 +22,10 @@ Receiving a mapping confirms an existing neighbor. The caller determines whether
 
 The caller holds `g_arpLock` while reading or changing the table. The Rust port lends the constant-initialized C++ state block under that lock for one call at a time and does no allocation, I/O, sleeping or locking. Timing inputs stay in C++ and are passed by value. The original host-test shape and the kernel shape are selected by the C++ template; unsupported shapes fail compilation.
 
-`ForEach` yields a single by-value entry view at a time from Rust, preserving physical entry order and allowing the C++ callable to run under the caller lock after each Rust borrow has ended. It follows the scoped boundary decisions in [Brook locking](../brook/locking.md) and the step-oriented iteration convention of task #123. The C++ stats mirror receives the authoritative Rust counters after every accepted mutation, preserving the existing const-reference surface.
+`ForEach` yields a single by-value entry view at a time from Rust, preserving physical entry order and allowing the C++ callable to run under the caller lock after each Rust borrow has ended. It follows the scoped boundary decisions in [Brook locking](../brook/locking.md) and the step-oriented iteration convention of task #123. The C++ stats mirror receives the authoritative Rust counters after every accepted mutation, preserving the existing const-reference surface. A refused mutation fails closed before publishing any result: the shipping kernel logs a panic and the hosted test build aborts. Ordinary unsuccessful neighbor operations retain their existing return values.
 
 ## References
 
 - [RFC 826, Ethernet address resolution](https://www.rfc-editor.org/rfc/rfc826)
 - [C++ table](../../src/kernel/src/arp_neighbor.h) and [Rust table](../../rust/kernel/src/networking/address_resolution/ArpNeighborTable.rs)
-- [C++ facade](../../src/kernel/src/rust_facade/ArpNeighbor.h) and [unsafe policy](../brook/unsafe-policy.md#7-stateful-c-classes-the-state-block-facade)
+- [C++ facade](../../src/kernel/src/rust_facade/ArpNeighbor.h) and [unsafe policy](../brook/unsafe-policy.md#7-stateful-c-classes-state-block-and-value-state-facades)

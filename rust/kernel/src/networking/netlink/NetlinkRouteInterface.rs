@@ -18,6 +18,7 @@ pub(crate) const LowerUpInterfaceFlag: u32 = 0x10000;
 
 /// An IPv4 address or netmask as Brook stores it: a u32 whose bytes in memory are in network
 /// order, so `10.0.2.15` is the word whose first byte is 10.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ipv4Address(u32);
 
@@ -126,6 +127,14 @@ mod tests {
 
     #[test]
     fn address_arithmetic_works_on_network_order_words() {
+        assert_eq!(
+            core::mem::size_of::<Ipv4Address>(),
+            core::mem::size_of::<u32>()
+        );
+        assert_eq!(
+            core::mem::align_of::<Ipv4Address>(),
+            core::mem::align_of::<u32>()
+        );
         let address = Ipv4Address::from_network_order_word(0x0f02_000a);
         let netmask = Ipv4Address::from_network_order_word(0x00ff_ffff);
         assert_eq!(address.octets(), 0x0f02_000au32.to_ne_bytes());

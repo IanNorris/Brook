@@ -18,6 +18,14 @@ pub const ArpLargeQueueSlots: usize = 16;
 pub const ArpLargePerNeighbor: usize = 4;
 pub const ArpLargeFrameMax: usize = 1514;
 
+// Selectors travel by value across the C++ facade. Markers keep zero storage
+// empty and distinguish the two shapes when a mutation binds the table.
+pub const ArpSmallShapeSelector: u8 = 0;
+pub const ArpLargeShapeSelector: u8 = 1;
+pub const ArpUnboundShapeMarker: u8 = 0;
+pub const ArpSmallShapeMarker: u8 = 1;
+pub const ArpLargeShapeMarker: u8 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArpNeighborTiming {
@@ -217,15 +225,15 @@ pub enum ArpShape {
 impl ArpShape {
     pub fn from_selector(selector: u8) -> Option<Self> {
         match selector {
-            0 => Some(Self::Small),
-            1 => Some(Self::Large),
+            ArpSmallShapeSelector => Some(Self::Small),
+            ArpLargeShapeSelector => Some(Self::Large),
             _ => None,
         }
     }
     fn marker(self) -> u8 {
         match self {
-            Self::Small => 1,
-            Self::Large => 2,
+            Self::Small => ArpSmallShapeMarker,
+            Self::Large => ArpLargeShapeMarker,
         }
     }
     fn capacity(self) -> usize {
@@ -256,7 +264,7 @@ impl ArpShape {
 
 impl ArpTable {
     pub fn matches_shape(&self, shape: ArpShape) -> bool {
-        self.shape_marker == 0 || self.shape_marker == shape.marker()
+        self.shape_marker == ArpUnboundShapeMarker || self.shape_marker == shape.marker()
     }
     pub fn bind_shape(&mut self, shape: ArpShape) -> bool {
         if !self.matches_shape(shape) {
@@ -670,7 +678,7 @@ mod tests {
             sequence: 0,
             cursor: 0,
             stats: ArpNeighborStats::default(),
-            shape_marker: 0,
+            shape_marker: ArpUnboundShapeMarker,
             not_send: PhantomData,
         }
     }

@@ -238,6 +238,16 @@
 
 #define BrookRustArpLargeFrameMax 1514
 
+#define BrookRustArpSmallShapeSelector 0
+
+#define BrookRustArpLargeShapeSelector 1
+
+#define BrookRustArpUnboundShapeMarker 0
+
+#define BrookRustArpSmallShapeMarker 1
+
+#define BrookRustArpLargeShapeMarker 2
+
 /*
  Datagram size for multi-part dumps, matching Linux NLMSG_GOODSIZE on 4 KiB pages. glibc
  getifaddrs and Chromium receive with 4096-byte buffers and treat MSG_TRUNC as failure, so no

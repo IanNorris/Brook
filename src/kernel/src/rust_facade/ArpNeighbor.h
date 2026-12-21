@@ -8,12 +8,31 @@
 #include "brook_rust.h"
 #include "arp_neighbor.h"
 
+#if __STDC_HOSTED__
+#include <cstdio>
+#include <cstdlib>
+#else
+#include "panic.h"
+#endif
+
 #if defined(BROOK_ARP_PARITY_TEST)
 extern "C" bool brook_rust_networking_arp_table_snapshot(BrookRustForeignStateView storage,
     uint8_t selector, BrookRustForeignBytesMut output);
 #endif
 
 namespace brook::rust_facade {
+
+// A refused mutation means the caller-owned state contract has failed. Do not
+// return plausible lookup/counter values or continue using the same table.
+inline void RequireArpMutationAccepted(bool accepted) {
+    if (accepted) return;
+#if __STDC_HOSTED__
+    std::fputs("ARP neighbor state mutation refused\n", stderr);
+    std::abort();
+#else
+    KernelPanic("ARP neighbor state mutation refused\n");
+#endif
+}
 
 template<unsigned Capacity, unsigned QueueSlots, unsigned PerNeighbor, unsigned FrameMax>
 class ArpNeighborTable {
@@ -22,7 +41,7 @@ class ArpNeighborTable {
     static constexpr bool LargeShape = Capacity == BrookRustArpLargeCapacity && QueueSlots == BrookRustArpLargeQueueSlots &&
         PerNeighbor == BrookRustArpLargePerNeighbor && FrameMax == BrookRustArpLargeFrameMax;
     static_assert(SmallShape || LargeShape, "ARP facade supports the kernel and original host-test shapes");
-    static constexpr uint8_t ShapeSelector = SmallShape ? 0 : 1;
+    static constexpr uint8_t ShapeSelector = SmallShape ? BrookRustArpSmallShapeSelector : BrookRustArpLargeShapeSelector;
     struct alignas(BrookRustArpStateAlignment) StateStorage {
         unsigned char bytes[BrookRustArpStateBytes]{};
     };
@@ -164,7 +183,7 @@ private:
         return result;
     }
     template<class Mutation> void UpdateStats(const Mutation& mutation) {
-        if (!mutation.accepted) return;
+        RequireArpMutationAccepted(mutation.accepted);
         const auto& s = mutation.stats;
         stats_ = {s.requests, s.refresh_probes, s.resolved, s.created, s.updated, s.mac_changes,
             s.failures, s.refresh_failures, s.evictions, s.queued, s.queue_drops, s.fail_drops, s.released};
