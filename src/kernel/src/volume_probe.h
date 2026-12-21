@@ -83,105 +83,192 @@ inline void CopyLabel(char* out, unsigned capacity, const uint8_t* in, unsigned 
 }
 inline char Hex(unsigned v) { return "0123456789abcdef"[v & 15]; }
 inline char HexUpper(unsigned v) { return "0123456789ABCDEF"[v & 15]; }
-} // namespace volume_probe
 
-// Classify a volume from its first 4 KiB (head must hold >= 2048 bytes so the
-// ext superblock at 1024 is included). Reads nothing else.
-inline VolumeIdentity VolumeProbe(const uint8_t* head, uint32_t bytes) {
-    using namespace volume_probe;
+
+// The dispatcher requires the complete ext superblock prefix. The swap marker
+// is farther out and has its own length check.
+constexpr uint32_t ProbeMinimumBytes = 2048;
+constexpr uint32_t ProbePageBytes = 4096;
+constexpr uint32_t BootOemOffset = 3;
+constexpr uint32_t BootOemBytes = 8;
+constexpr uint32_t BrkvolMagicBytes = 8;
+constexpr uint32_t LuksMagicBytes = 6;
+constexpr uint32_t BootSignatureOffset = 510;
+constexpr uint16_t BootSignature = 0xaa55;
+constexpr uint32_t NtfsSerialLowOffset = 0x48;
+constexpr uint32_t NtfsSerialHighOffset = 0x4c;
+constexpr uint32_t ExFatSerialOffset = 100;
+constexpr uint32_t SwapSignatureBytes = 10;
+constexpr uint32_t SwapSignatureOffset = ProbePageBytes - SwapSignatureBytes;
+
+constexpr uint32_t ExtSuperblockOffset = 1024;
+constexpr uint32_t ExtMagicOffset = 56;
+constexpr uint16_t ExtMagic = 0xef53;
+constexpr uint32_t ExtStateOffset = 58;
+constexpr uint32_t ExtRevisionOffset = 76;
+constexpr uint32_t ExtCompatOffset = 92;
+constexpr uint32_t ExtIncompatOffset = 96;
+constexpr uint32_t ExtRoCompatOffset = 100;
+constexpr uint32_t ExtUuidOffset = 104;
+constexpr uint32_t ExtLabelOffset = 120;
+constexpr uint32_t ExtUuidBytes = 16;
+constexpr uint32_t ExtLabelBytes = 16;
+constexpr uint16_t ExtClean = 1;
+constexpr uint16_t ExtErrors = 2;
+
+constexpr uint32_t FatSectorSizeOffset = 11;
+constexpr uint32_t FatSectorsPerClusterOffset = 13;
+constexpr uint32_t FatReservedSectorsOffset = 14;
+constexpr uint32_t FatCountOffset = 16;
+constexpr uint32_t FatRootEntriesOffset = 17;
+constexpr uint32_t FatTotalSectors16Offset = 19;
+constexpr uint32_t FatMediaOffset = 21;
+constexpr uint32_t FatSectors16Offset = 22;
+constexpr uint32_t FatTotalSectors32Offset = 32;
+constexpr uint32_t FatSectors32Offset = 36;
+constexpr uint32_t FatRootClusterOffset = 44;
+constexpr uint32_t FatExtendedBpbOffset = 36;
+constexpr uint32_t Fat32ExtendedBpbOffset = 64;
+constexpr uint32_t FatSerialSignatureOffset = 2;
+constexpr uint32_t FatSerialOffset = 3;
+constexpr uint32_t FatLabelOffset = 7;
+constexpr uint32_t FatLabelBytes = 11;
+constexpr uint32_t FatDirectoryEntryBytes = 32;
+constexpr uint32_t Fat12ClusterThreshold = 4085;
+constexpr uint32_t FatSectorMinimum = 512;
+constexpr uint32_t FatSectorMaximum = 4096;
+constexpr uint32_t FatRootReadMaximum = 4096;
+constexpr uint32_t FatRootSectorUnitBytes = 512;
+
+// These per-family probes are internal to VolumeProbe. They receive a head
+// already checked to be at least ProbeMinimumBytes, and return Unknown on
+// a nonmatching signature.
+inline VolumeIdentity VolumeProbeEncrypted(const uint8_t* head) {
     VolumeIdentity id{};
-    if (!head || bytes < 2048) return id;
-    if (Same(head, "BRKVOL1\0", 8)) { id.fs = VolumeFs::Brkvol; id.unsupported = "encrypted (BRKVOL1)"; return id; }
-    if (Same(head, "LUKS\xba\xbe", 6)) { id.fs = VolumeFs::Luks; id.unsupported = "encrypted (LUKS)"; return id; }
-    if (Same(head + 3, "-FVE-FS-", 8)) { id.fs = VolumeFs::BitLocker; id.unsupported = "encrypted (BitLocker)"; return id; }
-    if (Same(head + 3, "NTFS    ", 8) && head[510] == 0x55 && head[511] == 0xaa) {
-        id.fs = VolumeFs::Ntfs;
-        const uint64_t serial = uint64_t(Le32(head + 0x48)) | (uint64_t(Le32(head + 0x4c)) << 32);
-        for (unsigned i = 0; i < 16; ++i) id.uuid[i] = HexUpper(unsigned(serial >> (60 - 4 * i)));
-        id.uuid[16] = 0;
-        return id; // label lives in $Volume; the NTFS driver supplies it
+    if (Same(head, "BRKVOL1\0", BrkvolMagicBytes)) {
+        id.fs = VolumeFs::Brkvol;
+        id.unsupported = "encrypted (BRKVOL1)";
+    } else if (Same(head, "LUKS\xba\xbe", LuksMagicBytes)) {
+        id.fs = VolumeFs::Luks;
+        id.unsupported = "encrypted (LUKS)";
+    } else if (Same(head + BootOemOffset, "-FVE-FS-", BootOemBytes)) {
+        id.fs = VolumeFs::BitLocker;
+        id.unsupported = "encrypted (BitLocker)";
     }
-    if (Same(head + 3, "EXFAT   ", 8)) {
-        id.fs = VolumeFs::ExFat;
-        id.unsupported = "exFAT is not enabled in the FAT driver";
-        const uint32_t serial = Le32(head + 100);
-        for (unsigned i = 0; i < 4; ++i) id.uuid[i] = HexUpper(serial >> (28 - 4 * i));
-        id.uuid[4] = '-';
-        for (unsigned i = 0; i < 4; ++i) id.uuid[5 + i] = HexUpper(serial >> (12 - 4 * i));
-        id.uuid[9] = 0;
-        return id;
-    }
+    return id;
+}
+
+inline VolumeIdentity VolumeProbeNtfs(const uint8_t* head) {
+    VolumeIdentity id{};
+    if (!Same(head + BootOemOffset, "NTFS    ", BootOemBytes) ||
+        Le16(head + BootSignatureOffset) != BootSignature) return id;
+    id.fs = VolumeFs::Ntfs;
+    const uint64_t serial = uint64_t(Le32(head + NtfsSerialLowOffset)) |
+                            (uint64_t(Le32(head + NtfsSerialHighOffset)) << 32);
+    for (unsigned i = 0; i < 16; ++i) id.uuid[i] = HexUpper(unsigned(serial >> (60 - 4 * i)));
+    id.uuid[16] = 0;
+    return id; // label lives in $Volume; the NTFS driver supplies it
+}
+
+// FAT and exFAT share the same 32-bit serial text format.
+inline void VolumeProbeFormatFatSerial(char (&uuid)[40], uint32_t serial) {
+    for (unsigned i = 0; i < 4; ++i) uuid[i] = HexUpper(serial >> (28 - 4 * i));
+    uuid[4] = '-';
+    for (unsigned i = 0; i < 4; ++i) uuid[5 + i] = HexUpper(serial >> (12 - 4 * i));
+    uuid[9] = 0;
+}
+
+inline VolumeIdentity VolumeProbeExFat(const uint8_t* head) {
+    VolumeIdentity id{};
+    if (!Same(head + BootOemOffset, "EXFAT   ", BootOemBytes)) return id;
+    id.fs = VolumeFs::ExFat;
+    id.unsupported = "exFAT is not enabled in the FAT driver";
+    VolumeProbeFormatFatSerial(id.uuid, Le32(head + ExFatSerialOffset));
+    return id;
+}
+
+inline VolumeIdentity VolumeProbeSwap(const uint8_t* head, uint32_t bytes) {
+    VolumeIdentity id{};
     // Linux swap signature at the end of the first page.
-    if (bytes >= 4096 && (Same(head + 4086, "SWAPSPACE2", 10) || Same(head + 4086, "SWAP-SPACE", 10))) {
-        id.fs = VolumeFs::Swap; id.unsupported = "swap"; return id;
+    if (bytes >= ProbePageBytes &&
+        (Same(head + SwapSignatureOffset, "SWAPSPACE2", SwapSignatureBytes) ||
+         Same(head + SwapSignatureOffset, "SWAP-SPACE", SwapSignatureBytes))) {
+        id.fs = VolumeFs::Swap;
+        id.unsupported = "swap";
     }
-    const uint8_t* sb = head + 1024;
-    if (Le16(sb + 56) == 0xef53) {
-        const uint32_t compat = Le32(sb + 92), incompat = Le32(sb + 96);
-        constexpr uint32_t IncompatFiletype = 0x2, IncompatRecover = 0x4, IncompatJournalDev = 0x8;
-        constexpr uint32_t CompatJournal = 0x4;
-        const uint32_t revision = Le32(sb + 76);
-        id.fs = (incompat & ~(IncompatFiletype | IncompatRecover)) ? VolumeFs::Ext4 :
-                (compat & CompatJournal) ? VolumeFs::Ext3 : VolumeFs::Ext2;
-        if (revision >= 1) {
-            CopyLabel(id.label, sizeof(id.label), sb + 120, 16);
-            const uint8_t* u = sb + 104;
-            unsigned at = 0;
-            for (unsigned i = 0; i < 16; ++i) {
-                if (i == 4 || i == 6 || i == 8 || i == 10) id.uuid[at++] = '-';
-                id.uuid[at++] = Hex(u[i] >> 4);
-                id.uuid[at++] = Hex(u[i]);
-            }
-            id.uuid[at] = 0;
+    return id;
+}
+
+inline VolumeIdentity VolumeProbeExt(const uint8_t* head) {
+    VolumeIdentity id{};
+    const uint8_t* sb = head + ExtSuperblockOffset;
+    if (Le16(sb + ExtMagicOffset) != ExtMagic) return id;
+    const uint32_t compat = Le32(sb + ExtCompatOffset), incompat = Le32(sb + ExtIncompatOffset);
+    constexpr uint32_t IncompatFiletype = 0x2, IncompatRecover = 0x4, IncompatJournalDev = 0x8;
+    constexpr uint32_t CompatJournal = 0x4;
+    const uint32_t revision = Le32(sb + ExtRevisionOffset);
+    id.fs = (incompat & ~(IncompatFiletype | IncompatRecover)) ? VolumeFs::Ext4 :
+            (compat & CompatJournal) ? VolumeFs::Ext3 : VolumeFs::Ext2;
+    if (revision >= 1) {
+        CopyLabel(id.label, sizeof(id.label), sb + ExtLabelOffset, ExtLabelBytes);
+        const uint8_t* uuid = sb + ExtUuidOffset;
+        unsigned at = 0;
+        for (unsigned i = 0; i < ExtUuidBytes; ++i) {
+            if (i == 4 || i == 6 || i == 8 || i == 10) id.uuid[at++] = '-';
+            id.uuid[at++] = Hex(uuid[i] >> 4);
+            id.uuid[at++] = Hex(uuid[i]);
         }
-        // Writes need a clean ext2/ext3 with only the classic read-only
-        // compatible features (sparse_super, large_file).
-        constexpr uint32_t RoCompatKnown = 0x1 | 0x2;
-        const uint32_t roCompat = Le32(sb + 100);
-        const uint16_t state = Le16(sb + 58);
-        if (!(state & 1) || (state & 2)) id.writeBlocked = "not cleanly unmounted (check it on Linux)";
-        else if (revision >= 1 && (roCompat & ~RoCompatKnown)) id.writeBlocked = "ext read-only-compatible features the writer does not maintain";
-        if (incompat & IncompatJournalDev) id.unsupported = "external journal device";
-        else if (incompat & IncompatRecover) id.unsupported = "journal needs recovery (replay it on Linux first)";
-        else if (id.fs == VolumeFs::Ext4) id.unsupported = "ext4 features (extents/64bit/flex_bg) not supported read-only yet";
-        return id;
+        id.uuid[at] = 0;
     }
+    // Writes need a clean ext2/ext3 with only the classic read-only
+    // compatible features (sparse_super, large_file).
+    constexpr uint32_t RoCompatKnown = 0x1 | 0x2;
+    const uint32_t roCompat = Le32(sb + ExtRoCompatOffset);
+    const uint16_t state = Le16(sb + ExtStateOffset);
+    if (!(state & ExtClean) || (state & ExtErrors)) id.writeBlocked = "not cleanly unmounted (check it on Linux)";
+    else if (revision >= 1 && (roCompat & ~RoCompatKnown)) id.writeBlocked = "ext read-only-compatible features the writer does not maintain";
+    if (incompat & IncompatJournalDev) id.unsupported = "external journal device";
+    else if (incompat & IncompatRecover) id.unsupported = "journal needs recovery (replay it on Linux first)";
+    else if (id.fs == VolumeFs::Ext4) id.unsupported = "ext4 features (extents/64bit/flex_bg) not supported read-only yet";
+    return id;
+}
+
+inline VolumeIdentity VolumeProbeFat(const uint8_t* head) {
+    VolumeIdentity id{};
     // FAT: a plausible BPB (power-of-two sector size and cluster size,
     // reserved sectors, FAT count, media byte). Not an MBR partition table.
-    const uint16_t sector = Le16(head + 11);
-    const uint8_t perCluster = head[13];
-    const uint16_t reserved = Le16(head + 14);
-    const uint8_t fats = head[16];
-    const uint16_t rootEntries = Le16(head + 17);
-    const uint32_t total = Le16(head + 19) ? Le16(head + 19) : Le32(head + 32);
-    const uint32_t fatSectors = Le16(head + 22) ? Le16(head + 22) : Le32(head + 36);
+    const uint16_t sector = Le16(head + FatSectorSizeOffset);
+    const uint8_t perCluster = head[FatSectorsPerClusterOffset];
+    const uint16_t reserved = Le16(head + FatReservedSectorsOffset);
+    const uint8_t fats = head[FatCountOffset];
+    const uint16_t rootEntries = Le16(head + FatRootEntriesOffset);
+    const uint16_t total16 = Le16(head + FatTotalSectors16Offset);
+    const uint32_t total = total16 ? total16 : Le32(head + FatTotalSectors32Offset);
+    const uint16_t fatSectors16 = Le16(head + FatSectors16Offset);
+    const uint32_t fatSectors = fatSectors16 ? fatSectors16 : Le32(head + FatSectors32Offset);
     const bool jump = head[0] == 0xeb || head[0] == 0xe9;
-    const bool sectorOk = sector >= 512 && sector <= 4096 && !(sector & (sector - 1));
+    const bool sectorOk = sector >= FatSectorMinimum && sector <= FatSectorMaximum && !(sector & (sector - 1));
     const bool clusterOk = perCluster && !(perCluster & (perCluster - 1));
     if (!jump || !sectorOk || !clusterOk || !reserved || !fats || fats > 2 || !total || !fatSectors ||
-        (head[21] != 0xf0 && head[21] < 0xf8) || head[510] != 0x55 || head[511] != 0xaa)
+        (head[FatMediaOffset] != 0xf0 && head[FatMediaOffset] < 0xf8) || Le16(head + BootSignatureOffset) != BootSignature)
         return id;
-    const uint32_t rootSectors = (uint32_t(rootEntries) * 32 + sector - 1) / sector;
+    const uint32_t rootSectors = (uint32_t(rootEntries) * FatDirectoryEntryBytes + sector - 1) / sector;
     const uint64_t meta = uint64_t(reserved) + uint64_t(fats) * fatSectors + rootSectors;
     if (meta >= total) return id;
     const uint64_t clusters = (total - meta) / perCluster;
-    const bool fat32 = !rootEntries && !Le16(head + 22);
-    id.fs = fat32 ? VolumeFs::Fat32 : clusters < 4085 ? VolumeFs::Fat12 : VolumeFs::Fat16;
-    const uint8_t* ext = head + (fat32 ? 64 : 36); // extended BPB: drive, reserved, signature
-    if (ext[2] == 0x29 || ext[2] == 0x28) {
-        const uint32_t serial = Le32(ext + 3);
-        for (unsigned i = 0; i < 4; ++i) id.uuid[i] = HexUpper(serial >> (28 - 4 * i));
-        id.uuid[4] = '-';
-        for (unsigned i = 0; i < 4; ++i) id.uuid[5 + i] = HexUpper(serial >> (12 - 4 * i));
-        id.uuid[9] = 0;
-        if (ext[2] == 0x29) {
-            CopyLabel(id.label, sizeof(id.label), ext + 7, 11);
+    const bool fat32 = !rootEntries && !fatSectors16;
+    id.fs = fat32 ? VolumeFs::Fat32 : clusters < Fat12ClusterThreshold ? VolumeFs::Fat12 : VolumeFs::Fat16;
+    const uint8_t* ext = head + (fat32 ? Fat32ExtendedBpbOffset : FatExtendedBpbOffset);
+    if (ext[FatSerialSignatureOffset] == 0x29 || ext[FatSerialSignatureOffset] == 0x28) {
+        VolumeProbeFormatFatSerial(id.uuid, Le32(ext + FatSerialOffset));
+        if (ext[FatSerialSignatureOffset] == 0x29) {
+            CopyLabel(id.label, sizeof(id.label), ext + FatLabelOffset, FatLabelBytes);
             if (Same(reinterpret_cast<const uint8_t*>(id.label), "NO NAME", 8)) id.label[0] = 0;
         }
     }
-    const uint64_t units = sector / 512;
+    const uint64_t units = sector / FatRootSectorUnitBytes;
     if (fat32) {
-        const uint32_t rootCluster = Le32(head + 44);
+        const uint32_t rootCluster = Le32(head + FatRootClusterOffset);
         if (rootCluster >= 2 && rootCluster - 2 < clusters) {
             id.fatRootSector = (meta + uint64_t(rootCluster - 2) * perCluster) * units;
             id.fatRootBytes = uint32_t(perCluster) * sector;
@@ -190,8 +277,27 @@ inline VolumeIdentity VolumeProbe(const uint8_t* head, uint32_t bytes) {
         id.fatRootSector = (uint64_t(reserved) + uint64_t(fats) * fatSectors) * units;
         id.fatRootBytes = rootSectors * sector;
     }
-    if (id.fatRootBytes > 4096) id.fatRootBytes = 4096; // the label entry is near the start
+    if (id.fatRootBytes > FatRootReadMaximum) id.fatRootBytes = FatRootReadMaximum; // the label entry is near the start
     return id;
+}
+} // namespace volume_probe
+
+// Classify a volume from its first 4 KiB (head must hold >= 2048 bytes so the
+// ext superblock at 1024 is included). Reads nothing else.
+inline VolumeIdentity VolumeProbe(const uint8_t* head, uint32_t bytes) {
+    using namespace volume_probe;
+    if (!head || bytes < ProbeMinimumBytes) return {};
+    VolumeIdentity id = VolumeProbeEncrypted(head);
+    if (id.fs != VolumeFs::Unknown) return id;
+    id = VolumeProbeNtfs(head);
+    if (id.fs != VolumeFs::Unknown) return id;
+    id = VolumeProbeExFat(head);
+    if (id.fs != VolumeFs::Unknown) return id;
+    id = VolumeProbeSwap(head, bytes);
+    if (id.fs != VolumeFs::Unknown) return id;
+    id = VolumeProbeExt(head);
+    if (id.fs != VolumeFs::Unknown) return id;
+    return VolumeProbeFat(head);
 }
 
 // The volume-label entry of a FAT root directory (attribute 0x08, not an LFN

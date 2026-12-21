@@ -136,6 +136,157 @@ static void Signatures() {
 static void Put16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
 static void Put32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i)); }
 
+static void ProbeEncryptedFamily() {
+    using volume_probe::VolumeProbeEncrypted;
+    std::vector<uint8_t> head(4096, 0);
+    CHECK(VolumeProbeEncrypted(head.data()).fs == VolumeFs::Unknown);
+    std::memcpy(head.data(), "BRKVOL1\0", 8);
+    auto id = VolumeProbeEncrypted(head.data());
+    CHECK(id.fs == VolumeFs::Brkvol && id.unsupported && std::strcmp(id.unsupported, "encrypted (BRKVOL1)") == 0);
+    std::fill(head.begin(), head.end(), 0);
+    std::memcpy(head.data(), "LUKS\xba\xbe", 6);
+    id = VolumeProbeEncrypted(head.data());
+    CHECK(id.fs == VolumeFs::Luks && id.unsupported && std::strcmp(id.unsupported, "encrypted (LUKS)") == 0);
+    std::fill(head.begin(), head.end(), 0);
+    std::memcpy(head.data() + 3, "-FVE-FS-", 8);
+    id = VolumeProbeEncrypted(head.data());
+    CHECK(id.fs == VolumeFs::BitLocker && id.unsupported && std::strcmp(id.unsupported, "encrypted (BitLocker)") == 0);
+    head[3] = 0;
+    CHECK(VolumeProbeEncrypted(head.data()).fs == VolumeFs::Unknown);
+}
+
+static void ProbeNtfsFamily() {
+    using volume_probe::VolumeProbeNtfs;
+    std::vector<uint8_t> head(4096, 0);
+    std::memcpy(head.data() + 3, "NTFS    ", 8);
+    CHECK(VolumeProbeNtfs(head.data()).fs == VolumeFs::Unknown);
+    head[510] = 0x55; head[511] = 0xaa;
+    Put32(head.data() + 0x48, 0x89abcdef);
+    Put32(head.data() + 0x4c, 0x01234567);
+    const auto id = VolumeProbeNtfs(head.data());
+    CHECK(id.fs == VolumeFs::Ntfs && std::string(id.uuid) == "0123456789ABCDEF");
+    CHECK(!id.label[0] && !id.unsupported && !id.writeBlocked);
+    head[3] = 'X';
+    CHECK(VolumeProbeNtfs(head.data()).fs == VolumeFs::Unknown);
+}
+
+static void ProbeExFatFamily() {
+    using volume_probe::VolumeProbeExFat;
+    using volume_probe::VolumeProbeFormatFatSerial;
+    char uuid[40]{};
+    VolumeProbeFormatFatSerial(uuid, 0);
+    CHECK(std::string(uuid) == "0000-0000");
+    VolumeProbeFormatFatSerial(uuid, 0x0123abcd);
+    CHECK(std::string(uuid) == "0123-ABCD");
+
+    std::vector<uint8_t> head(4096, 0);
+    CHECK(VolumeProbeExFat(head.data()).fs == VolumeFs::Unknown);
+    std::memcpy(head.data() + 3, "EXFAT   ", 8);
+    Put32(head.data() + 100, 0x0123abcd);
+    const auto id = VolumeProbeExFat(head.data());
+    CHECK(id.fs == VolumeFs::ExFat && std::string(id.uuid) == "0123-ABCD");
+    CHECK(id.unsupported && std::strcmp(id.unsupported, "exFAT is not enabled in the FAT driver") == 0);
+    CHECK(!id.fatRootSector && !id.fatRootBytes);
+}
+
+static void ProbeSwapFamily() {
+    using volume_probe::VolumeProbeSwap;
+    std::vector<uint8_t> head(4096, 0);
+    CHECK(VolumeProbeSwap(head.data(), 4096).fs == VolumeFs::Unknown);
+    std::memcpy(head.data() + 4086, "SWAPSPACE2", 10);
+    CHECK(VolumeProbeSwap(head.data(), 4095).fs == VolumeFs::Unknown);
+    const auto id = VolumeProbeSwap(head.data(), 4096);
+    CHECK(id.fs == VolumeFs::Swap && id.unsupported && std::strcmp(id.unsupported, "swap") == 0);
+    std::memcpy(head.data() + 4086, "SWAP-SPACE", 10);
+    CHECK(VolumeProbeSwap(head.data(), 4096).fs == VolumeFs::Swap);
+}
+
+static void ProbeExtFamily() {
+    using volume_probe::VolumeProbeExt;
+    std::vector<uint8_t> head(4096, 0);
+    CHECK(VolumeProbeExt(head.data()).fs == VolumeFs::Unknown);
+    uint8_t* sb = head.data() + 1024;
+    Put16(sb + 56, 0xef53); Put16(sb + 58, 1);
+    Put32(sb + 76, 1); Put32(sb + 96, 2); Put32(sb + 100, 3);
+    for (unsigned i = 0; i < 16; ++i) sb[104 + i] = uint8_t(i);
+    std::memcpy(sb + 120, "ext test  ", 10);
+    auto id = VolumeProbeExt(head.data());
+    CHECK(id.fs == VolumeFs::Ext2 && !id.unsupported && !id.writeBlocked);
+    CHECK(std::string(id.label) == "ext test");
+    CHECK(std::string(id.uuid) == "00010203-0405-0607-0809-0a0b0c0d0e0f");
+    Put32(sb + 92, 4);
+    CHECK(VolumeProbeExt(head.data()).fs == VolumeFs::Ext3);
+    Put32(sb + 96, 6); // recovery blocks mounting but keeps the ext3 classification
+    id = VolumeProbeExt(head.data());
+    CHECK(id.fs == VolumeFs::Ext3 && id.unsupported &&
+          std::strcmp(id.unsupported, "journal needs recovery (replay it on Linux first)") == 0);
+    Put32(sb + 96, 0xa);
+    id = VolumeProbeExt(head.data());
+    CHECK(id.fs == VolumeFs::Ext4 && id.unsupported && std::strcmp(id.unsupported, "external journal device") == 0);
+    Put32(sb + 96, 0x42);
+    CHECK(VolumeProbeExt(head.data()).fs == VolumeFs::Ext4);
+    Put32(sb + 100, 0x403);
+    CHECK(VolumeProbeExt(head.data()).writeBlocked);
+    Put16(sb + 58, 3);
+    id = VolumeProbeExt(head.data());
+    CHECK(id.writeBlocked && std::strcmp(id.writeBlocked, "not cleanly unmounted (check it on Linux)") == 0);
+    Put32(sb + 76, 0);
+    id = VolumeProbeExt(head.data());
+    CHECK(!id.label[0] && !id.uuid[0]);
+}
+
+static void ProbeFatFamily() {
+    using volume_probe::VolumeProbeFat;
+    std::vector<uint8_t> head(4096, 0);
+    CHECK(VolumeProbeFat(head.data()).fs == VolumeFs::Unknown);
+    head[0] = 0xeb; head[510] = 0x55; head[511] = 0xaa;
+    Put16(head.data() + 11, 512); head[13] = 1;
+    Put16(head.data() + 14, 1); head[16] = 2;
+    Put16(head.data() + 17, 224); Put16(head.data() + 19, 4096);
+    head[21] = 0xf8; Put16(head.data() + 22, 9);
+    head[38] = 0x29; Put32(head.data() + 39, 0x89abcdef);
+    std::memcpy(head.data() + 43, "FAT LABEL  ", 11);
+    auto id = VolumeProbeFat(head.data());
+    CHECK(id.fs == VolumeFs::Fat12 && std::string(id.uuid) == "89AB-CDEF");
+    CHECK(std::string(id.label) == "FAT LABEL" && id.fatRootSector == 19 && id.fatRootBytes == 4096);
+    Put16(head.data() + 19, 10000);
+    CHECK(VolumeProbeFat(head.data()).fs == VolumeFs::Fat16);
+    Put16(head.data() + 14, 32); Put16(head.data() + 17, 0);
+    Put16(head.data() + 19, 0); Put16(head.data() + 22, 0);
+    Put32(head.data() + 32, 100000); Put32(head.data() + 36, 100);
+    Put32(head.data() + 44, 2);
+    head[66] = 0x29; Put32(head.data() + 67, 0x01234567);
+    std::memcpy(head.data() + 71, "NO NAME    ", 11);
+    id = VolumeProbeFat(head.data());
+    CHECK(id.fs == VolumeFs::Fat32 && std::string(id.uuid) == "0123-4567" && !id.label[0]);
+    CHECK(id.fatRootSector == 232 && id.fatRootBytes == 512);
+    Put16(head.data() + 11, 4096);
+    id = VolumeProbeFat(head.data());
+    CHECK(id.fatRootSector == 1856 && id.fatRootBytes == 4096);
+    Put32(head.data() + 44, 1);
+    id = VolumeProbeFat(head.data());
+    CHECK(id.fs == VolumeFs::Fat32 && !id.fatRootSector && !id.fatRootBytes);
+    head[13] = 3;
+    CHECK(VolumeProbeFat(head.data()).fs == VolumeFs::Unknown);
+}
+
+static void ProbePriority() {
+    std::vector<uint8_t> head(4096, 0);
+    Put16(head.data() + 1024 + 56, 0xef53);
+    std::memcpy(head.data() + 4086, "SWAPSPACE2", 10);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::Swap);
+    CHECK(VolumeProbe(head.data(), 4095).fs == VolumeFs::Ext2);
+    std::memcpy(head.data() + 3, "EXFAT   ", 8);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::ExFat);
+    std::memcpy(head.data() + 3, "NTFS    ", 8);
+    head[510] = 0x55; head[511] = 0xaa;
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::Ntfs);
+    std::memcpy(head.data() + 3, "-FVE-FS-", 8);
+    CHECK(VolumeProbe(head.data(), 4096).fs == VolumeFs::BitLocker);
+    CHECK(VolumeProbe(head.data(), 2047).fs == VolumeFs::Unknown);
+    CHECK(VolumeProbe(nullptr, 4096).fs == VolumeFs::Unknown);
+}
+
 static void WritePolicy() {
     // Multi-boot markers in a FAT root and in labels.
     std::vector<uint8_t> dir(128, 0);
@@ -249,6 +400,13 @@ int main(int argc, char** argv) {
     Allowlist();
     SealPlan();
     Signatures();
+    ProbeEncryptedFamily();
+    ProbeNtfsFamily();
+    ProbeExFatFamily();
+    ProbeSwapFamily();
+    ProbeExtFamily();
+    ProbeFatFamily();
+    ProbePriority();
     WritePolicy();
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     std::printf("test_volume_probe: ok\n");
