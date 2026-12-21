@@ -2197,9 +2197,9 @@ if(TARGET brook_rust_host)
         # GOLDEN_ONLY: the C++ was deleted at cutover, so there is nothing to compare against.
         if(NOT PARITY_GOLDEN_ONLY)
             add_test(NAME ${PARITY_NAME} COMMAND ${PARITY_NAME})
-            set_tests_properties(${PARITY_NAME} PROPERTIES LABELS "rust;parity" TIMEOUT 300)
+            set_tests_properties(${PARITY_NAME} PROPERTIES LABELS "rust;parity;parity-scaling" TIMEOUT 300)
             add_test(NAME ${PARITY_NAME}_stress COMMAND ${PARITY_NAME})
-            set_tests_properties(${PARITY_NAME}_stress PROPERTIES LABELS "rust;parity;stress" TIMEOUT 1800
+            set_tests_properties(${PARITY_NAME}_stress PROPERTIES LABELS "rust;parity;parity-scaling;stress" TIMEOUT 1800
                 ENVIRONMENT "BROOK_PARITY_CASES=${BROOK_PARITY_STRESS_CASES}")
         endif()
         if(PARITY_GOLDEN)
@@ -2210,6 +2210,17 @@ if(TARGET brook_rust_host)
             set_tests_properties(${PARITY_NAME}_golden PROPERTIES LABELS "rust;parity;golden" TIMEOUT 300)
         endif()
     endfunction()
+
+    # Live pairs are explicitly labelled; GOLDEN_ONLY and EXECUTABLE_ONLY above,
+    # golden replay/capture, and the harness controls below retain their existing
+    # roles. The ordinary gate samples each real pair at two cheap depths; the
+    # separate stress run still exercises the full million-case budget.
+    add_test(NAME parity_stress_depth COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/scripts/check_parity_stress_depth.py" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(parity_stress_depth PROPERTIES LABELS "rust;parity" TIMEOUT 600)
+    add_test(NAME parity_stress_depth_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_check_scripts/test_parity_stress_depth.py")
+    set_tests_properties(parity_stress_depth_controls PROPERTIES LABELS "rust;parity" TIMEOUT 60)
 
     # The harness's own twin pair (a test-only Rust crate with its own workspace) and its controls.
     set(BROOK_PARITY_SELFTEST "${BROOK_ROOT}/src/tests/rust_parity/selftest")
