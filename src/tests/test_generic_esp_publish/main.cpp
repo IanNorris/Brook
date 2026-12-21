@@ -36,6 +36,17 @@ constexpr uint8_t FixturePublic[32]{42};
 const Digest JournalDisk{{1}};
 Digest journalDisk = JournalDisk;
 std::vector<uint8_t> live, durable;
+struct PendingWrite {
+    size_t offset, bytes;
+};
+// Only successful buffered writes can make the live and durable images differ.
+// Remember their spans until a successful flush or power cycle consumes them.
+std::vector<PendingWrite> pendingWrites;
+void CopyPendingWrites(std::vector<uint8_t>& destination, const std::vector<uint8_t>& source) {
+    for (const auto& write : pendingWrites)
+        std::memcpy(destination.data() + write.offset, source.data() + write.offset, write.bytes);
+    pendingWrites.clear();
+}
 bool writeThrough = false, cut = false;
 unsigned steps = 0, cutAt = 0;
 BootInstallStorage testEsp{};
@@ -145,13 +156,14 @@ struct Mounted {
 };
 void Restore(const std::vector<uint8_t>& image, unsigned fault, bool through) {
     live = durable = image;
+    pendingWrites.clear();
     steps = 0;
     cutAt = fault;
     cut = false;
     writeThrough = through;
 }
 void PowerCycle() {
-    live = durable;
+    CopyPendingWrites(live, durable);
     cut = false;
     cutAt = 0;
 }
@@ -542,13 +554,14 @@ extern "C" DRESULT disk_write(BYTE drive, const BYTE* data, LBA_t lba, UINT coun
     if (drive || offset > live.size() || bytes > live.size()-offset || !BeginMutation()) return RES_ERROR;
     std::memcpy(live.data()+offset, data, bytes);
     if (writeThrough) std::memcpy(durable.data()+offset, data, bytes);
+    else pendingWrites.push_back({offset, bytes});
     return RES_OK;
 }
 extern "C" DRESULT disk_ioctl(BYTE drive, BYTE request, void* output) {
     if (drive) return RES_PARERR;
     if (request == CTRL_SYNC) {
         if (!BeginMutation()) return RES_ERROR;
-        durable = live;
+        CopyPendingWrites(durable, live);
         return RES_OK;
     }
     if (request == GET_SECTOR_COUNT) *static_cast<LBA_t*>(output) = live.size()/512;
@@ -559,8 +572,77 @@ extern "C" DRESULT disk_ioctl(BYTE drive, BYTE request, void* output) {
 }
 extern "C" DWORD get_fattime() { return (DWORD(46)<<25)|(DWORD(11)<<21)|(DWORD(11)<<16); }
 
+namespace {
+// Compare the optimized model against the original full-image copy rules at
+// every operation. The sequence includes overlapping and disjoint writes,
+// writes after sync, power loss before sync, and cuts on each write/flush.
+void CheckDiskModel() {
+    constexpr unsigned SectorBytes = 512, SectorCount = 8, Mutations = 6;
+    const std::vector<uint8_t> initial(SectorBytes * SectorCount, 0x31);
+    std::array<uint8_t, SectorBytes * 2> first{}, second{};
+    first.fill(0x52);
+    second.fill(0x73);
+    for (bool through : {false, true}) for (unsigned fault = 0; fault <= Mutations; ++fault) {
+        Restore(initial, fault, through);
+        auto expectedLive = initial, expectedDurable = initial;
+        unsigned expectedSteps = 0;
+        bool expectedCut = false;
+        unsigned expectedFault = fault;
+        auto allowed = [&] {
+            if (expectedCut) return false;
+            if (++expectedSteps == expectedFault) {
+                expectedCut = true;
+                return false;
+            }
+            return true;
+        };
+        auto verify = [&] {
+            assert(live == expectedLive && durable == expectedDurable);
+            assert(cut == expectedCut && steps == expectedSteps);
+            std::vector<uint8_t> readback(initial.size());
+            const auto result = disk_read(0, readback.data(), 0, SectorCount);
+            if (expectedCut) assert(result == RES_ERROR);
+            else assert(result == RES_OK && readback == expectedLive);
+        };
+        auto write = [&](unsigned sector, unsigned count, const auto& source) {
+            const auto success = allowed();
+            if (success) {
+                const auto offset = size_t(sector) * SectorBytes;
+                const auto bytes = size_t(count) * SectorBytes;
+                std::memcpy(expectedLive.data() + offset, source.data(), bytes);
+                if (through) std::memcpy(expectedDurable.data() + offset, source.data(), bytes);
+            }
+            assert(disk_write(0, source.data(), sector, count) == (success ? RES_OK : RES_ERROR));
+            verify();
+        };
+        auto flush = [&] {
+            const auto success = allowed();
+            if (success) expectedDurable = expectedLive;
+            assert(disk_ioctl(0, CTRL_SYNC, nullptr) == (success ? RES_OK : RES_ERROR));
+            verify();
+        };
+        write(1, 2, first);
+        write(2, 2, second);
+        flush();
+        write(0, 1, second);
+        flush();
+        write(5, 2, first);
+        PowerCycle();
+        expectedLive = expectedDurable;
+        expectedCut = false;
+        expectedFault = 0;
+        verify();
+        write(7, 1, second);
+        flush();
+    }
+    Restore({}, 0, false);
+    std::puts("GENERIC_ESP_DISK_MODEL_PASS");
+}
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2);
+    CheckDiskModel();
     std::ifstream file(argv[1], std::ios::binary);
     assert(file);
     live.assign(std::istreambuf_iterator<char>(file), {});

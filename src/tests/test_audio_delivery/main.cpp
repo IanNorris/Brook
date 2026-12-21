@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -18,8 +19,39 @@ namespace {
 std::vector<unsigned char> output;
 std::mutex outputLock;
 std::atomic<int> limit{-1},calls{0};
-std::atomic<bool> blockFirst{false},entered{false},releaseFirst{false};
-std::atomic<bool> blockStop{false},stopEntered{false},releaseStop{false};
+std::atomic<bool> blockFirst{false}, blockStop{false};
+
+// A test thread must observe the driver entering its controlled pause before
+// issuing the competing operation. A blocking rendezvous preserves this order
+// without spending a runnable CPU on yield loops. CTest's existing deadline
+// still detects a lost arrival or release.
+class Rendezvous {
+public:
+    void Reset() {
+        std::lock_guard<std::mutex> held(lock_);
+        arrived_ = released_ = false;
+    }
+    void ArriveAndWait() {
+        std::unique_lock<std::mutex> held(lock_);
+        arrived_ = true;
+        changed_.notify_all();
+        changed_.wait(held, [&] { return released_; });
+    }
+    void WaitForArrival() {
+        std::unique_lock<std::mutex> held(lock_);
+        changed_.wait(held, [&] { return arrived_; });
+    }
+    void Release() {
+        std::lock_guard<std::mutex> held(lock_);
+        released_ = true;
+        changed_.notify_all();
+    }
+private:
+    std::mutex lock_;
+    std::condition_variable changed_;
+    bool arrived_ = false, released_ = false;
+};
+Rendezvous firstPlay, stoppingDriver;
 std::atomic<int> failures{0};
 brook::AudioStreamId primary=0,secondary=0;
 #define CHECK(x) do { if(!(x)) { std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x);++failures; } } while(0)
@@ -28,8 +60,7 @@ int play(const void* data,uint32_t bytes,uint32_t rate,uint8_t channels,uint8_t 
     int call=calls.fetch_add(1);
     if(blockFirst.load()) {
         if(call) { CHECK(false);return 0; }
-        entered.store(true);
-        while(!releaseFirst.load())std::this_thread::yield();
+        firstPlay.ArriveAndWait();
     }
     int amount=limit.load();
     if(amount==-1)amount=static_cast<int>(bytes);
@@ -42,8 +73,7 @@ int play(const void* data,uint32_t bytes,uint32_t rate,uint8_t channels,uint8_t 
 }
 void stop() {
     if(blockStop.load()) {
-        stopEntered=true;
-        while(!releaseStop.load())std::this_thread::yield();
+        stoppingDriver.ArriveAndWait();
     }
 }
 std::vector<unsigned char> raw(const std::vector<int16_t>& samples) {
@@ -168,13 +198,13 @@ void masterVolume() {
 void concurrentFlush() {
     std::vector<int16_t> first(80,1234),second(60,-2345);
     auto expected=raw(first),tail=raw(second);expected.insert(expected.end(),tail.begin(),tail.end());
-    output.clear();calls=0;entered=false;releaseFirst=false;blockFirst=true;limit=4;
+    output.clear();calls=0;firstPlay.Reset();blockFirst=true;limit=4;
     CHECK(brook::AudioMixerSubmit(first.data(),first.size()/2,primary)==first.size()/2);
     std::thread writer([] { brook::AudioMixerFlush(); });
-    while(!entered.load())std::this_thread::yield();
+    firstPlay.WaitForArrival();
     CHECK(brook::AudioMixerSubmit(second.data(),second.size()/2,primary)==second.size()/2);
     std::thread racingFlush([] { brook::AudioMixerFlush(); });racingFlush.join();
-    releaseFirst=true;writer.join();blockFirst=false;
+    firstPlay.Release();writer.join();blockFirst=false;
     finish(expected.size());CHECK(output==expected);
 }
 void stopInvalidatesSuffix() {
@@ -185,21 +215,21 @@ void stopInvalidatesSuffix() {
     brook::AudioStop();limit=-1;brook::AudioMixerFlush();CHECK(output.size()==4);
 
     // A batch created while stop is sleeping must also expire at completion.
-    output.clear();blockStop=true;stopEntered=false;releaseStop=false;limit=4;
+    output.clear();blockStop=true;stoppingDriver.Reset();limit=4;
     std::thread stopping([] { brook::AudioStop(); });
-    while(!stopEntered.load())std::this_thread::yield();
+    stoppingDriver.WaitForArrival();
     CHECK(brook::AudioMixerSubmit(samples.data(),50,primary)==50);
     brook::AudioMixerFlush();CHECK(output.size()==4);
-    releaseStop=true;stopping.join();blockStop=false;
+    stoppingDriver.Release();stopping.join();blockStop=false;
     limit=-1;brook::AudioMixerFlush();CHECK(output.size()==4);
 
     // Hardware acceptance that was already in flight cannot be retracted,
     // but its unaccepted suffix must not be retried after that stop.
-    output.clear();calls=0;blockFirst=true;entered=false;releaseFirst=false;limit=4;
+    output.clear();calls=0;blockFirst=true;firstPlay.Reset();limit=4;
     CHECK(brook::AudioMixerSubmit(samples.data(),50,primary)==50);
     std::thread writing([] { brook::AudioMixerFlush(); });
-    while(!entered.load())std::this_thread::yield();
-    brook::AudioStop();releaseFirst=true;writing.join();blockFirst=false;
+    firstPlay.WaitForArrival();
+    brook::AudioStop();firstPlay.Release();writing.join();blockFirst=false;
     limit=-1;brook::AudioMixerFlush();CHECK(output.size()==4);
 }
 void ringAndClamping() {
@@ -236,16 +266,16 @@ void ownedQueues() {
     AudioStop(); output.clear(); calls=0; limit=4;
     CHECK(AudioMixerSubmit(a.data(),4,primary)==4);
     CHECK(AudioMixerSubmit(b.data(),6,secondary)==6);
-    blockFirst=true;entered=false;releaseFirst=false;
+    blockFirst=true;firstPlay.Reset();
     std::thread flushing([] { AudioMixerFlush(); });
-    while(!entered.load())std::this_thread::yield();
+    firstPlay.WaitForArrival();
     auto stale=primary; CHECK(AudioMixerClose(stale));primary=AudioMixerOpen();
     CHECK(primary && primary!=stale);
     CHECK(!AudioMixerClose(stale) && !AudioMixerReset(stale));
     CHECK(!AudioMixerSubmit(a.data(),4,stale));
     std::vector<int16_t> replacement(4,-2000);
     CHECK(AudioMixerSubmit(replacement.data(),2,primary)==2);
-    releaseFirst=true;flushing.join();blockFirst=false;
+    firstPlay.Release();flushing.join();blockFirst=false;
     CHECK(AudioMixerAvailableFrames(primary)==MIXER_RING_FRAMES-2);
     finish(24);
     expected=raw(std::vector<int16_t>(2,32767));
@@ -254,12 +284,12 @@ void ownedQueues() {
     CHECK(output==expected);
 
     // Pause while a driver call is in flight still consumes accepted frames.
-    AudioStop();output.clear();calls=0;limit=4;blockFirst=true;entered=false;releaseFirst=false;
+    AudioStop();output.clear();calls=0;limit=4;blockFirst=true;firstPlay.Reset();
     CHECK(AudioMixerSubmit(b.data(),6,primary)==6);
     std::thread pausing([] { AudioMixerFlush(); });
-    while(!entered.load())std::this_thread::yield();
+    firstPlay.WaitForArrival();
     CHECK(AudioMixerSetEnabled(primary,false));
-    releaseFirst=true;pausing.join();blockFirst=false;
+    firstPlay.Release();pausing.join();blockFirst=false;
     CHECK(AudioMixerAvailableFrames(primary)==MIXER_RING_FRAMES-5);
     limit=-1;AudioMixerFlush();CHECK(output.size()==4);
     CHECK(AudioMixerSetEnabled(primary,true));finish(24);CHECK(output==raw(b));

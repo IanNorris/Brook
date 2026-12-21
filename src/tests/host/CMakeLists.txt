@@ -905,8 +905,10 @@ target_compile_options(test_audio_delivery PRIVATE
     "-iquote${BROOK_ROOT}/src/shared/inc_km"
 )
 target_link_options(test_audio_delivery PRIVATE -Wl,--gc-sections)
-# The full mixer matrix takes more than 15 seconds even when run alone.
-set_tests_properties(test_audio_delivery PROPERTIES TIMEOUT 45)
+# The virtual-time mixer matrix is CPU intensive, with real thread rendezvous
+# in the delivery cases. Parallel CTest CPU contention can exhaust the existing
+# 45-second watchdog without a mixer failure. Run the complete matrix alone.
+set_tests_properties(test_audio_delivery PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
 add_host_test(test_user_copy
     "${BROOK_ROOT}/src/kernel/src/user_copy_fault.cpp"
     "${BROOK_ROOT}/src/kernel/src/user_copy.S"
@@ -1258,7 +1260,10 @@ target_compile_options(test_exec_page_cache PRIVATE
     "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km"
 )
-set_tests_properties(test_exec_page_cache PROPERTIES TIMEOUT 30)
+# Eight adopters and a trimmer contend on the real ticket lock. Scheduling
+# extra CTest jobs can deschedule a ticket holder while its waiters burn CPUs.
+# Preserve all workers and iterations, but reserve the test run for them.
+set_tests_properties(test_exec_page_cache PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
 
 add_host_test(test_pmm_drain_policy)
 target_compile_options(test_pmm_drain_policy PRIVATE
