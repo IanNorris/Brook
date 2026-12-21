@@ -34,8 +34,11 @@ class FirmwareStartupStall(RuntimeError):
 def qemu_command(disk, variables, serial):
     # Explicitly register the single SATA boot disk in fw_cfg. With an
     # implicit -drive OVMF had to discover its default boot option.
+    # The loader-only fixture needs no hardware acceleration. Even explicit
+    # boot order could not eliminate the pre-BDS stall under KVM, so use the
+    # pinned QEMU's emulated CPU and a single TCG thread for firmware startup.
     return [
-        "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
+        "qemu-system-x86_64", "-machine", "q35", "-accel", "tcg,thread=single", "-cpu", "max",
         "-m", "512M", "-nodefaults", "-display", "none", "-no-reboot", "-nic", "none",
         "-drive", "if=pflash,format=raw,readonly=on,file=" + os.environ["OVMF_CODE"],
         "-drive", f"if=pflash,format=raw,file={variables}",

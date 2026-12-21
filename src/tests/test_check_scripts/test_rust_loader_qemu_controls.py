@@ -18,6 +18,8 @@ class TestInventoryOvmfControls(unittest.TestCase):
         self.assertIn("if=none,id=inventory,format=raw,file=/disk.img", command)
         self.assertIn("ide-hd,drive=inventory,bus=ide.0,bootindex=1", command)
         self.assertIn("strict=on", command)
+        self.assertEqual(command[command.index("-accel") + 1], "tcg,thread=single")
+        self.assertEqual(command[command.index("-cpu") + 1], "max")
 
     def test_each_variant_requires_its_ordered_greeting_and_stop(self):
         for panic, stop in ((False, loader.InventoryStop), (True, loader.PanicStop)):
