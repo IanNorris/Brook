@@ -96,6 +96,9 @@ struct FakeNet {
 extern FakeNet g_net;
 extern unsigned g_snapshots;   // ProcessFsSnapshot calls (open lookups)
 extern bool g_syntheticPathsOnly; // lookups succeed for brokered synthetic names
+extern int g_deviceActivationError; // simulated NODEV or other activation refusal
+extern bool g_audioDriverAvailable; // simulated registered audio backend
+extern unsigned g_audioMixerOpenCalls;
 }
 namespace brook { struct GpuAppOps; }
 namespace harness {

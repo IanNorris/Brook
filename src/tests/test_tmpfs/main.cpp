@@ -18,6 +18,7 @@
 #include "../../kernel/src/tmpfs.cpp"
 #include "../../kernel/src/tmpfs_mount_options.h"
 #include "memory/physical_memory.h"
+#include "devtmpfs.h"
 namespace
 {
 std::mutex tracking;
@@ -38,6 +39,7 @@ extern "C" [[noreturn]] void KernelPanic(const char *, ...)
 }
 namespace brook
 {
+extern "C" void SerialPrintf(const char*, ...) {}
 extern "C" void *kmalloc(uint64_t bytes)
 {
     if (failAllocation == 0)
@@ -744,6 +746,54 @@ int main()
         auto* again=object->ops->open(object,VFS_O_WRITE|VFS_O_READWRITE,&error);assert(again && !error);
         assert(!r->ops->remove(r,"renamed",false));assert(!fifo->ops->stat(fifo,&stat) && !stat.nlink);
         VfsClose(again);VfsObjectRelease(object);VfsClose(fifo);VfsObjectRelease(r);assert(!TmpfsDestroy(fs));clean();
+    }
+    // Exercise the actual boot directory constructor, not a test-only seed.
+    {
+        identity(1000);
+        int error = 0;
+        auto* fs = DevtmpfsCreateBootDirectory(&error);
+        assert(fs && !error);
+        auto* r = root(fs);
+        auto* directory = r->ops->open(r, 0, &error);
+        assert(directory && !error && directory->type == VnodeType::Dir);
+        const auto listed = names(directory);
+        const struct { const char* name; uint16_t mode; uint64_t rdev; } devices[] = {
+            {"null", 0020666, 0x0103}, {"zero", 0020666, 0x0105},
+            {"full", 0020666, 0x0107}, {"random", 0020666, 0x0108},
+            {"urandom", 0020666, 0x0109}, {"tty", 0020666, 0x0500},
+            {"console", 0020600, 0x0501}, {"dsp", 0020666, 0x0e03},
+        };
+        for (const auto& device : devices) {
+            assert(std::count(listed.begin(), listed.end(), device.name) == 1);
+            auto* object = child(r, device.name);
+            VnodeStat stat{};
+            assert(!object->ops->stat(object, &stat));
+            assert(stat.mode == device.mode && stat.rdev == device.rdev &&
+                   !stat.isDir && !stat.uid && !stat.gid && stat.nlink == 1);
+            VfsObjectRelease(object);
+        }
+        for (const auto* name : {"shm", "dri", "fd", "stdin", "stdout", "stderr"})
+            assert(std::count(listed.begin(), listed.end(), name) == 1);
+        auto* console = child(r, "console");
+        assert(console->ops->access(console, 2, true) == -13);
+        VfsObjectRelease(console);
+        auto* dsp = child(r, "dsp");
+        assert(!dsp->ops->access(dsp, 6, true));
+        assert(dsp->ops->access(dsp, 1, true) == -13);
+        for (int flags : {VFS_O_METADATA, VFS_O_WRITE}) {
+            auto* opened = dsp->ops->open(dsp, flags, &error);
+            assert(opened && !error && opened->type == VnodeType::Device);
+            VnodeStat stat{};
+            assert(!opened->ops->stat(opened, &stat) &&
+                   stat.mode == 0020666 && stat.rdev == DspDeviceNumber);
+            assert(!opened->ops->read && !opened->ops->write);
+            VfsClose(opened);
+        }
+        VfsObjectRelease(dsp);
+        VfsClose(directory);
+        VfsObjectRelease(r);
+        assert(!TmpfsDestroy(fs));
+        clean();
     }
     // Boot device directory: kernel-seeded character devices with st_rdev,
     // directories and links. Ordinary instances refuse character devices.

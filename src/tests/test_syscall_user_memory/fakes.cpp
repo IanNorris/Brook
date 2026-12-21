@@ -54,6 +54,9 @@ namespace harness {
 FakeNet g_net;
 unsigned g_snapshots;
 bool g_syntheticPathsOnly;
+int g_deviceActivationError;
+bool g_audioDriverAvailable;
+unsigned g_audioMixerOpenCalls;
 const brook::GpuAppOps* g_gpuApp;
 }
 using harness::g_net;
@@ -76,7 +79,9 @@ int VfsPathBrokerAllowed(const VfsPath&,const char*,bool* allowed) {
 int VfsCanonicalDeviceAllowed(const VfsPath&,const VfsPath&,const char*,bool*,bool,const char*) { return -ENOENT; }
 int VfsCanonicalDrmAliasAllowed(const VfsPath&,const char*,bool*) { return -ENOENT; }
 int VfsCanonicalDrmBrokerAllowed(const VfsPath&,bool,bool*,unsigned) { return -ENOENT; }
-int VfsPathDeviceActivation(const VfsPath&,const char*) { return harness::g_syntheticPathsOnly?0:-ENOENT; }
+int VfsPathDeviceActivation(const VfsPath&,const char*) {
+    return harness::g_syntheticPathsOnly ? harness::g_deviceActivationError : -ENOENT;
+}
 int VfsPathFromVnode(Vnode*,VfsPath*) { return -ENOENT; }
 int VfsPathResolve(const VfsPath&,const VfsPath&,const char*,VfsPath*,bool,bool) { return -ENOENT; }
 int VfsPathDirectoryPath(const VfsPath&,char*,uint32_t) { return -ENOENT; }
@@ -151,10 +156,16 @@ int FdAlloc(Process* proc,FdType type,void* handle,uint32_t openFlags,uint8_t fl
 }
 // dup()-style retain of the description; handle references are not modelled.
 bool FdRetainCopy(FdEntry* copy) { OpenFileRetain(copy->file);return true; }
-AudioStreamId AudioMixerOpen() { return 0; }
+AudioStreamId AudioMixerOpen() {
+    ++harness::g_audioMixerOpenCalls;
+    return harness::g_audioDriverAvailable ? 1 : 0;
+}
 bool AudioMixerClose(AudioStreamId) { return true; }
-bool AudioMixerSetCapacity(AudioStreamId,uint32_t,uint32_t) { return false; }
-bool AudioAvailable() { return false; }
+bool AudioMixerSetCapacity(AudioStreamId stream,uint32_t capacity,uint32_t writable) {
+    return harness::g_audioDriverAvailable && stream==1 &&
+           capacity==MIXER_RING_FRAMES && writable==4096/MIXER_FRAME_BYTES;
+}
+bool AudioAvailable() { return harness::g_audioDriverAvailable; }
 uint32_t DebugOverlayReadFrom(uint32_t*,char*,uint32_t,uint32_t) { return 0; }
 void InputAddWaiter(Process*) {}
 void InputRemoveWaiter(Process*) {}

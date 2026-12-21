@@ -226,12 +226,13 @@ canonical device/DRM anchors are pinned with real inodes:
 |-------|------|--------|
 | `null`, `zero`, `full`, `random`, `urandom` | char 0666 | 1:3, 1:5, 1:7, 1:8, 1:9 |
 | `tty` (0666), `console` (0600) | char | 5:0, 5:1 |
+| `dsp` | char 0666 | 14:3 (metadata for the canonical audio broker) |
 | `fd`, `stdin`, `stdout`, `stderr` | symlink | `/proc/self/fd[/0-2]` |
 | `shm` (01777), `dri` (0755) | directory | `/dev/shm` tmpfs mountpoint; DRM anchor |
 
-Character devices are ordinary tmpfs inodes (`TmpfsSeedEntry`, only on the
-instance from `TmpfsCreateDeviceDirectory`; userspace `mknod` stays FIFO-only)
-whose `st_rdev` selects the driver: after the ordinary retained VFS open,
+The standard character devices are ordinary tmpfs inodes (`TmpfsSeedEntry`,
+only on the instance from `TmpfsCreateDeviceDirectory`). Userspace `mknod`
+stays FIFO-only. Their `st_rdev` selects the driver: after the ordinary retained VFS open,
 `OpenCharacterDevice` (`syscall_open.cpp`) maps 1:3/1:5/1:7/1:8/1:9/5:0/5:1 to
 the existing descriptor types and anything else to ENXIO. Because the device
 is a property of the inode, not of its name, stat/access/O_PATH work, and a
@@ -242,7 +243,11 @@ NODEV mount is EACCES. Like FIFOs and sockets, character devices ignore
 
 Brook-specific names (`/dev/fb0`, `/dev/keyboard`, `/dev/klog`, `/dev/dsp`,
 guard and maintenance nodes) and the DRM render nodes are still served by path
-text. The boot `/dev` attachment and whole binds of it are registered with
+text. DSP also has a static boot inode so stat, access and directory
+enumeration agree with descriptor metadata. The canonical audio open still
+checks the applicable NODEV flag and returns ENODEV if no audio driver is
+registered. DSP activation remains exclusive to the canonical path broker.
+The boot `/dev` attachment and whole binds of it are registered with
 `VfsPathBrokerTransparentRegister`, so they do not mask those names.
 
 ## Public API

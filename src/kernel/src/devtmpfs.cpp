@@ -5,7 +5,8 @@
 // and a container that bound /dev (bubblewrap's --dev-bind, or --dev, which
 // binds single nodes onto its own tmpfs) lost them. Device nodes here carry
 // their Linux device number; OpenCharacterDevice in syscall_open.cpp selects
-// the driver from st_rdev after the ordinary VFS open.
+// the standard driver from st_rdev after the ordinary VFS open. The DSP
+// inode supplies metadata; its existing path broker still activates audio.
 
 #include "devtmpfs.h"
 #include "fido_hidraw.h"
@@ -33,6 +34,8 @@ constexpr DevSeed kDevSeeds[] = {
     {"urandom", 0020666, DevEncode(1, 9), nullptr},
     {"tty",     0020666, DevEncode(5, 0), nullptr},
     {"console", 0020600, DevEncode(5, 1), nullptr},
+    // Static metadata matches fstat even when audio has no registered driver.
+    {"dsp",     0020666, DspDeviceNumber, nullptr},
     // Covered at boot by the desktop shared-memory tmpfs.
     {"shm",     0041777, 0, nullptr},
     // Canonical DRM anchor: render nodes stay synthetic beneath it.
@@ -48,19 +51,26 @@ constexpr uint64_t DevMountAttributes = 2;
 
 } // namespace
 
+Tmpfs* DevtmpfsCreateBootDirectory(int* error)
+{
+    Tmpfs* instance = TmpfsCreateDeviceDirectory(error);
+    if (!instance) return nullptr;
+    for (const auto& seed : kDevSeeds) {
+        *error = TmpfsSeedEntry(instance, seed.name, seed.mode, seed.rdev, seed.target);
+        if (*error) {
+            SerialPrintf("VFS: /dev seed %s failed (%d)\n", seed.name, *error);
+            TmpfsDestroy(instance);
+            return nullptr;
+        }
+    }
+    return instance;
+}
+
 int DevtmpfsMountBoot()
 {
     int error = 0;
-    Tmpfs* instance = TmpfsCreateDeviceDirectory(&error);
+    Tmpfs* instance = DevtmpfsCreateBootDirectory(&error);
     if (!instance) return error ? error : -12;
-    for (const auto& seed : kDevSeeds) {
-        error = TmpfsSeedEntry(instance, seed.name, seed.mode, seed.rdev, seed.target);
-        if (error) {
-            SerialPrintf("VFS: /dev seed %s failed (%d)\n", seed.name, error);
-            TmpfsDestroy(instance);
-            return error;
-        }
-    }
     VfsPath root{}, target{};
     error = VfsPathRoot(&root);
     if (!error) error = VfsPathResolve(root, root, "/dev", &target);
@@ -74,7 +84,8 @@ int DevtmpfsMountBoot()
         return error;
     }
     // Brook-specific synthetic names (/dev/fb0, /dev/keyboard, /dev/klog,
-    // /dev/dsp, guard and maintenance nodes) are still brokered by path text.
+    // /dev/dsp, guard and maintenance nodes) are still brokered by path text,
+    // including the DSP inode that now provides ordinary metadata.
     // This mount, and whole binds of it into containers, must not mask them.
     VfsPath mounted{};
     int alias = VfsPathResolve(root, root, "/dev", &mounted);

@@ -106,7 +106,51 @@ static void DevTty() {
     g_syntheticPathsOnly=false;
 }
 
+// /dev/dsp has a boot metadata inode but its canonical audio activation is
+// still the existing broker. Exercise the real syscall, with the audio and
+// VFS hooks controlled by the host fixture.
+static void DevDsp() {
+    Reset(); ResetProcess();
+    g_syntheticPathsOnly = true;
+    g_deviceActivationError = 0;
+    g_audioDriverAvailable = false;
+    g_audioMixerOpenCalls = 0;
+    const char path[] = "/dev/dsp";
+    __builtin_memcpy(reinterpret_cast<void*>(UserAddress(0)), path, sizeof(path));
+    const uint64_t flags = 1 | 0x80000; // O_WRONLY | O_CLOEXEC
+    CHECK(brook::sys_open(UserAddress(0), flags, 0, 0, 0, 0) == -brook::ENODEV);
+    CHECK(g_audioMixerOpenCalls == 0);
+
+    g_audioDriverAvailable = true;
+    g_deviceActivationError = -13; // EACCES from NODEV
+    CHECK(brook::sys_open(UserAddress(0), flags, 0, 0, 0, 0) == -13);
+    CHECK(g_audioMixerOpenCalls == 0);
+    g_deviceActivationError = 0;
+    const int64_t fd = brook::sys_open(UserAddress(0), flags, 0, 0, 0, 0);
+    CHECK(fd >= 0 && g_audioMixerOpenCalls == 1);
+    if (fd >= 0) {
+        auto& entry = CurrentProcess()->fds[fd];
+        CHECK(entry.type == brook::FdType::DevDsp && entry.handle);
+        CHECK(entry.fdFlags == 1 && brook::FdStatus(&entry) == 1);
+        if (entry.type == brook::FdType::DevDsp && entry.handle) {
+            auto* dsp = static_cast<brook::DspState*>(entry.handle);
+            CHECK(dsp->mixerStreamId == 1 && dsp->buffer && dsp->inputBuffer);
+            brook::AudioMixerClose(dsp->mixerStreamId);
+            brook::kfree(dsp->inputBuffer);
+            brook::kfree(dsp->buffer);
+            brook::kfree(dsp);
+        }
+        brook::OpenFileRelease(entry.file);
+        entry = {};
+    }
+    g_syntheticPathsOnly = false;
+    CHECK(brook::sys_open(UserAddress(0), flags, 0, 0, 0, 0) == -brook::ENOENT);
+    CHECK(g_audioMixerOpenCalls == 1);
+    g_audioDriverAvailable = false;
+}
+
 void RunDirOpenTests() {
+    DevDsp();
     DevTty();
     Open();
     Getdents();

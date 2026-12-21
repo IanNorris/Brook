@@ -11,6 +11,7 @@
 #include "busybox_applets.h"
 #include "user_access_scope.h"
 #include "desktop_identity.h"
+#include "devtmpfs.h"
 #include "intel_bdw_buffer.h"
 #include "net.h"
 #include "syscall_internal.h"
@@ -475,7 +476,7 @@ static int64_t FstatKernel(uint64_t fd,LinuxStat* st,uint64_t* mountId=nullptr)
                       (fde->type == FdType::DevUrandom) ? 0x0109 :
                       (fde->type == FdType::DevZero) ? 0x0105 :
                       (fde->type == FdType::DevFull) ? 0x0107 :
-                      (fde->type == FdType::DevDsp) ? 0x0E03 :
+                      (fde->type == FdType::DevDsp) ? DspDeviceNumber :
                       (fde->type == FdType::DebugSerial) ? 0x0440 : 0x0400; // 4,64 = UART
         st->st_blksize = 4096;
         return 0;
