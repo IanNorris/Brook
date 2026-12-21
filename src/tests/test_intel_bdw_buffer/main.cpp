@@ -162,8 +162,19 @@ MappingBacking* MappingBackingCreate(void* object,void (*release)(void*)){
     if(failBacking)return nullptr;
     return new MappingBacking{1,object,release};
 }
-void MappingBackingRef(MappingBacking* backing){assert(backing && backing->references);++backing->references;}
-void MappingBackingUnref(MappingBacking* backing){assert(backing && backing->references);if(!--backing->references){backing->release(backing->object);delete backing;}}
+// The real mapping backing has atomic references. The host submission worker
+// and clients retain/release concurrently, so the mock must keep that contract.
+void MappingBackingRef(MappingBacking* backing){
+    assert(backing);
+    const auto before=__atomic_fetch_add(&backing->references,1,__ATOMIC_ACQ_REL);
+    assert(before);
+}
+void MappingBackingUnref(MappingBacking* backing){
+    assert(backing);
+    const auto before=__atomic_fetch_sub(&backing->references,1,__ATOMIC_ACQ_REL);
+    assert(before);
+    if(before==1){backing->release(backing->object);delete backing;}
+}
 void KMutexInit(KMutex* m){*m={};}
 void KMutexLock(KMutex* m){uint32_t expected=0;while(!__atomic_compare_exchange_n(&m->locked,&expected,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){expected=0;std::this_thread::yield();}}
 void KMutexUnlock(KMutex* m){assert(__atomic_load_n(&m->locked,__ATOMIC_RELAXED));__atomic_store_n(&m->locked,0,__ATOMIC_RELEASE);}
@@ -177,7 +188,33 @@ const DellGpuVtdObservation& DellGpuVtdObserveRead(){
 bool VmmDellGpuVtdCriticalRead(DellGpuVtdStatus& s){++vtdReads;s={0x10,translated?0x80000000u:0u,32,
     changingVtd && !(vtdReads&1)?2u:0u,true};return true;}
 }
+// Retain one owner across concurrent client/worker reference traffic. The
+// backing must stay live until that final owner releases it exactly once.
+static void TestConcurrentBackingReferences(){
+    std::atomic<unsigned> releases{0};
+    auto* backing=MappingBackingCreate(&releases,[](void* object){
+        static_cast<std::atomic<unsigned>*>(object)->fetch_add(1,std::memory_order_relaxed);
+    });
+    assert(backing);
+    std::atomic<bool> start{false};
+    constexpr unsigned Threads=4,Iterations=2000;
+    std::thread clients[Threads];
+    for(auto& client:clients)client=std::thread([&]{
+        while(!start.load(std::memory_order_acquire))std::this_thread::yield();
+        for(unsigned i=0;i<Iterations;++i){
+            MappingBackingRef(backing);
+            MappingBackingUnref(backing);
+        }
+    });
+    start.store(true,std::memory_order_release);
+    for(auto& client:clients)client.join();
+    assert(__atomic_load_n(&backing->references,__ATOMIC_ACQUIRE)==1);
+    assert(releases.load(std::memory_order_relaxed)==0);
+    MappingBackingUnref(backing);
+    assert(releases.load(std::memory_order_relaxed)==1);
+}
 int main(){
+    TestConcurrentBackingReferences();
     {
         BdwTimingObjectHints hints{};
         BdwTimingCountObjectHints(hints,0,3);
