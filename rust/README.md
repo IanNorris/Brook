@@ -20,22 +20,19 @@ after console initialization and returns to the C++ inventory collector.
 There is no allocator. The panic path uses the loader's fatal console and
 halts while Boot Services are live. Never install either fixture on hardware.
 
-Run from the checkout root inside the pinned shell with KVM available and
-the UEFI headers initialized. The test locks QEMU and uses disposable FAT
-images and copies of the OVMF variables.
+The full gate runs the inventory and forced-panic acceptance as
+`loader-inventory-ovmf`. Run the same check from the checkout root inside
+the pinned shell with KVM available and the UEFI headers initialized:
 
-    for variant in inventory panic; do
-        flock /tmp/brook-build.lock cmake -S src/bootloader -B build/$variant -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchains/uefi-x86_64-clang.cmake" \
-            -DBROOK_ROOT="$PWD" -DCMAKE_BUILD_TYPE=Release -DBROOK_BUILD_BOOT_INVENTORY=ON \
-            -DBROOK_INVENTORY_PANIC_TEST=$([ "$variant" = panic ] && echo ON || echo OFF)
-        flock /tmp/brook-build.lock cmake --build build/$variant -j8 --target bootloader_inventory
-    done
-    python3 scripts/test_rust_loader_qemu.py build/inventory/BROOKINV.efi build/panic/BROOKINV.efi
+    python3 scripts/test_rust_loader_qemu.py --build
 
-Compare `build/inventory/BROOKINV.efi` across two clean worktrees with
-`cmp`. Run `scripts/check_loader_hash.sh HEAD` under the build lock for
-the independent shipping loader comparison. To refresh the checked-in
+It builds just `bootloader_inventory` in fresh separate directories under the
+build lock, prints both hashes, and boots the fixtures under the QEMU lock
+using disposable FAT images and private copies of the OVMF variables. The
+positional two-EFI form remains available for existing artifacts. Compare the
+normal variant hashes from two clean worktrees for reproducibility. Run
+`scripts/check_loader_hash.sh HEAD` under the build lock for the independent
+shipping loader comparison. To refresh the checked-in
 inventory ABI after an export change, run from `rust/` and review the diff.
 
     cbindgen --config loader/cbindgen.toml loader/src/exports/InventoryExports.rs \

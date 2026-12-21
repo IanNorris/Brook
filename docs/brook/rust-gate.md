@@ -25,14 +25,18 @@ minutes cold. The full gate goes on to the following steps, stopping at the
 first failure:
 
 1. the PCR4 loader closure and loader hash checks, against the base;
-2. the host-test name check: every test registered at the base must still
+2. the non-shipping BROOKINV OVMF acceptance, building both normal and
+   forced-panic variants in fresh directories under the build lock, then
+   booting disposable FAT media and private OVMF variable copies under the
+   QEMU lock (512 MiB guest memory);
+3. the host-test name check: every test registered at the base must still
    be registered (see below);
-3. the Release build (`build.sh Release`, at most `-j8`, under
+4. the Release build (`build.sh Release`, at most `-j8`, under
    `/tmp/brook-build.lock`), whose objects audit runs after the kernel link;
-4. a Debug kernel link, so Debug-only link breaks are caught (it never boots);
-5. a `BROOK_RUST_PANIC_TEST_HOOK=ON` kernel build;
-6. the host tests (`ctest -LE stress -j8`, see below);
-7. the QEMU boot smoke, plus the `net` scenario when networking files
+5. a Debug kernel link, so Debug-only link breaks are caught (it never boots);
+6. a `BROOK_RUST_PANIC_TEST_HOOK=ON` kernel build;
+7. the host tests (`ctest -LE stress -j8`, see below);
+8. the QEMU boot smoke, plus the `net` scenario when networking files
    changed, and the `rust-panic` scenario on the hook kernel. QEMU runs one
    guest at a time (`/tmp/brook-qemu.lock`) with 8 GB of memory.
 
@@ -50,17 +54,15 @@ The HTTPS fetch and curl exit-status assertion are unchanged.
 
 The gate waits while `free -g` shows less than 8 GB available.
 
-**Loader inventory pins (#132 / B9).** The closure check admits only the
-reviewed 100644 blob transitions from #42 (candidate `e78fed8c8`, N1028):
-
-- `src/bootloader/CMakeLists.txt`: `ac7f9a003277e764a5eccd7b6e502d1fee9cae26` → `9223737ee15b655037045c320ec2d5fbd13bc77b`;
-- `src/bootloader/src/boot_variable_inventory.cpp`: `bce279e721fb6d15e576bfd5aad9e9af7fc9cd16` → `94d0c7c29219a8cc3d3c6ff06951ffabc9158253`;
-- `src/rust_interface/generated/brook_rust_loader.h`: absent → `a08928610a38745237dafdf23d73f4e54d87997b` (the inventory cbindgen comparison puts it in the closure).
-
-These pins support the non-shipping BROOKINV diagnostic, whose build option
-is off by default. Any subsequent edit to these paths requires a new review.
-The shipping loader hash gate still runs for every port. The loader exports
-directory follows the same export policy as the kernel exports directory.
+**Loader inventory (#42 / #134).** The one-use #132 closure exceptions
+were consumed by #42 and removed in #134. The loader's CMake wiring, inventory
+implementation and generated header now receive the ordinary strict closure
+check. BROOKINV remains off by default. The full gate invokes
+`scripts/test_rust_loader_qemu.py --build` for both inventory variants and
+requires the greeting, complete boot-variable report and forced-panic message
+in their respective boots. The independent shipping loader hash gate still
+runs for every port, and the loader exports directory follows the same export
+policy as the kernel exports directory.
 
 **Caching.** Each step that passes is recorded in
 `build/rust-gate/<tree sha>.txt` (under the shared build root). A rerun on

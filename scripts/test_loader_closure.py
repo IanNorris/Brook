@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Check the loader closure CLI against a disposable Git repository."""
-import contextlib
-import io
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
-
-import check_loader_closure
 
 CHECKER = Path(__file__).with_name("check_loader_closure.py").resolve()
 
@@ -167,53 +162,51 @@ class LoaderClosureTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/shared/new header.h", result.stderr)
 
-    def test_pinned_inventory_transitions(self):
-        # Exercise the production comparison with scratch blobs so these
-        # controls also run in a checkout without the #42 Git objects.
+    def test_inventory_transitions_are_protected(self):
+        # The once-only #42 transitions are now ordinary closure members. Adding
+        # the CMake wiring, changing the inventory implementation, and adding its
+        # generated header must fail even when the result is committed.
         cmake = "src/bootloader/CMakeLists.txt"
         inventory = "src/bootloader/src/boot_variable_inventory.cpp"
         header = "src/rust_interface/generated/brook_rust_loader.h"
         self.put(inventory, "// inventory before\n")
         self.commit("inventory baseline")
         base = self.git("rev-parse", "HEAD").stdout.strip()
-        old_blobs = {path: self.git("rev-parse", f"{base}:{path}").stdout.strip()
-                     for path in (cmake, inventory)}
-        old_blobs[header] = None
         with (self.root / cmake).open("a") as stream:
             stream.write(f'include("${{BROOK_ROOT}}/{header}")\n')
         self.put(inventory, "// inventory after\n")
         self.put(header, "// generated inventory header\n")
-        pins = {path: (old_blob, self.git("hash-object", path).stdout.strip())
-                for path, old_blob in old_blobs.items()}
 
-        def check():
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                closure = check_loader_closure.loader_closure(check_loader_closure.Snapshot(self.root))
-                self.assertIn(header, closure)
-                return check_loader_closure.check_diff(self.root, closure, base, False)
+        def reject_changes(reference, *paths):
+            result = self.check("--diff", reference)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            for path in paths:
+                self.assertIn(path, result.stderr)
 
-        with patch.dict(check_loader_closure.INVENTORY_TRANSITIONS, pins, clear=True):
-            self.assertEqual(check(), 0)  # Includes the newly created header.
-            self.commit("reviewed inventory candidate")
-            self.assertEqual(check(), 0)
-            for path in (cmake, inventory, header, "src/bootloader/src/local.h"):
-                with self.subTest(path=path):
-                    with (self.root / path).open("a") as stream:
-                        stream.write("\n# changed blob\n")
-                    self.assertEqual(check(), 1)
-                    self.git("restore", "--", path)
-            for path in pins:
-                with self.subTest(mode_change=path):
-                    (self.root / path).chmod(0o755)
-                    self.assertEqual(check(), 1)
-                    (self.root / path).chmod(0o644)
-            # An exact candidate blob alone is insufficient: the base must
-            # also match, including absence for a newly created input.
-            for path, (old_blob, new_blob) in pins.items():
-                with self.subTest(wrong_base=path):
-                    with patch.dict(check_loader_closure.INVENTORY_TRANSITIONS,
-                                    {path: (new_blob, new_blob)}):
-                        self.assertEqual(check(), 1)
+        self.assertIn(header, self.check("--list").stdout.splitlines())
+        reject_changes(base, cmake, inventory, header)
+        self.commit("inventory candidate")
+        reject_changes(base, cmake, inventory, header)
+
+        # Once integrated, the inventory paths form the clean new baseline.
+        # Further edits, permission changes, or a reversal of the transition
+        # are protected by the ordinary diff rule.
+        merged = self.git("rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.check("--diff", merged).returncode, 0)
+        for path in (cmake, inventory, header, "src/bootloader/src/local.h"):
+            with self.subTest(path=path):
+                with (self.root / path).open("a") as stream:
+                    stream.write("\n# changed blob\n")
+                reject_changes(merged, path)
+                self.git("restore", "--", path)
+        for path in (cmake, inventory, header):
+            with self.subTest(mode_change=path):
+                (self.root / path).chmod(0o755)
+                reject_changes(merged, path)
+                (self.root / path).chmod(0o644)
+        self.git("restore", "--source", base, "--", cmake, inventory)
+        self.git("rm", header)
+        reject_changes(merged, cmake, inventory, header)
 
     def test_compares_against_merge_base(self):
         self.git("checkout", "-qb", "candidate")

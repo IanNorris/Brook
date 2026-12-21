@@ -202,6 +202,9 @@ step_loader_hash() {
     return "${rc}"
 }
 
+# The inventory loader owns its build and QEMU locks internally, in that order.
+step_loader_inventory() { python3 scripts/test_rust_loader_qemu.py --build; }
+
 # --- Host-test names: the rerun rule cannot see a test that stopped being registered ---
 step_test_names() {
     python3 scripts/check_test_names.py --root "${ROOT}" --base "${BASE}" --sha "${SHA}" --names-dir "${STATE_DIR}" \
@@ -291,6 +294,7 @@ if [ "${MAINLINE_MERGE}" -eq 0 ]; then
 else
     echo "  loader-closure, loader-hash: not applied to a mainline merge"
 fi
+run_step loader-inventory-ovmf loader-inventory-ovmf step_loader_inventory || finish
 # Keyed by the commit range too: the Removes-Test trailers are in the commit messages, not the tree.
 run_step test-names "test-names@${BASE}..${SHA}" step_test_names || finish
 run_step release-build release-build step_release_build || finish
