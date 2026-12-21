@@ -2,3 +2,5 @@
 #![forbid(unsafe_code)]
 
 pub mod acpi_machine_language;
+
+pub mod acpi_tables;

@@ -2437,6 +2437,13 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
     # Panic journal sector protocol (#124). Memory-backed Io only.
+    add_parity_test(NAME parity_acpi_tables
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/acpi_tables/main.cpp"
+        GOLDEN acpi_tables)
+    target_compile_options(parity_acpi_tables PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/acpi_tables"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
     add_parity_test(NAME parity_panic_journal_io
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/panic_journal_io/main.cpp"
         GOLDEN panic_journal_io)

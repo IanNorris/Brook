@@ -4,6 +4,8 @@
 #[allow(non_snake_case)]
 pub mod AcpiS5AmlExports;
 #[allow(non_snake_case)]
+pub mod AcpiTablesExports;
+#[allow(non_snake_case)]
 pub mod AhciCommandPlansExports;
 #[allow(non_snake_case)]
 pub mod AhciCompletionWaitExports;

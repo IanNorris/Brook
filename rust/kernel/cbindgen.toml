@@ -19,6 +19,7 @@ documentation_style = "c"
 prefix = "BrookRust"
 # cbindgen drops types no export mentions; these exist to be seen by C++ (src/rust_interface proof test).
 include = [
+    "AcpiReaderOperation", "AcpiFadtOperation", "AcpiFadtReason",
     "AbiProofRecord", "AbiProofCallback",
     "VirtualAddress", "PhysicalAddress", "VideoMemoryPhysicalAddress", "PageCount", "ByteCount",
     "LogicalBlockAddress", "SectorCount", "Ext2BlockNumber", "Ext2GroupNumber", "Ext2BlockCount", "Ext2GroupCount",

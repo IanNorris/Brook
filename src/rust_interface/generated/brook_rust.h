@@ -216,6 +216,20 @@
  */
 #define BrookRustMaximumTableBytes (1024 * 1024)
 
+#define BrookRustAcpiHeaderBytes 36
+
+#define BrookRustAcpiHeaderArrayBytes 36
+
+#define BrookRustAcpiSignatureBytes 4
+
+#define BrookRustAcpiHeaderLengthOffset 4
+
+#define BrookRustAcpiMaximumTableBytes (1024 * 1024)
+
+#define BrookRustAcpiMaximumRootBytes (64 * 1024)
+
+#define BrookRustAcpiChecksumChunkBytes 256
+
 /*
  Longest argument text accepted, in bytes, not counting a terminating NUL. Every debug command
  arrives in a buffer of 256 bytes that also holds its NUL (`buf` in net.cpp's debug socket poll,
@@ -740,13 +754,8 @@ enum BrookRustVolumeFs
 };
 #ifndef __cplusplus
 typedef uint8_t BrookRustVolumeFs;
-#endif // __cplusplus
 
 enum BrookRustVolumeUnsupported
-#ifdef __cplusplus
-  : uint8_t
-#endif // __cplusplus
- {
   BrookRustVolumeUnsupported_None,
   BrookRustVolumeUnsupported_Brkvol,
   BrookRustVolumeUnsupported_Luks,
@@ -756,29 +765,15 @@ enum BrookRustVolumeUnsupported
   BrookRustVolumeUnsupported_ExternalJournal,
   BrookRustVolumeUnsupported_NeedsRecovery,
   BrookRustVolumeUnsupported_Ext4,
-};
-#ifndef __cplusplus
 typedef uint8_t BrookRustVolumeUnsupported;
-#endif // __cplusplus
 
 enum BrookRustVolumeWriteBlocked
-#ifdef __cplusplus
-  : uint8_t
-#endif // __cplusplus
- {
   BrookRustVolumeWriteBlocked_None,
   BrookRustVolumeWriteBlocked_Unclean,
   BrookRustVolumeWriteBlocked_ExtRoCompat,
-};
-#ifndef __cplusplus
 typedef uint8_t BrookRustVolumeWriteBlocked;
-#endif // __cplusplus
 
 enum BrookRustWriteReason
-#ifdef __cplusplus
-  : uint8_t
-#endif // __cplusplus
- {
   BrookRustWriteReason_NtfsReadOnly,
   BrookRustWriteReason_FilesystemReadOnly,
   BrookRustWriteReason_WindowsDisk,
@@ -788,9 +783,40 @@ enum BrookRustWriteReason
   BrookRustWriteReason_Multiboot,
   BrookRustWriteReason_Ext3,
   BrookRustWriteReason_RemovableDefault,
-};
-#ifndef __cplusplus
 typedef uint8_t BrookRustWriteReason;
+enum BrookRustAcpiReaderOperation
+  : uint32_t
+  BrookRustAcpiReaderOperation_Initialize,
+  BrookRustAcpiReaderOperation_RootEntry,
+  BrookRustAcpiReaderOperation_Find,
+  BrookRustAcpiReaderOperation_Checksum,
+  BrookRustAcpiReaderOperation_ValidateDsdt,
+typedef uint32_t BrookRustAcpiReaderOperation;
+
+enum BrookRustAcpiFadtOperation
+  BrookRustAcpiFadtOperation_Dsdt,
+  BrookRustAcpiFadtOperation_Reset,
+  BrookRustAcpiFadtOperation_Timer,
+  BrookRustAcpiFadtOperation_Sleep,
+  BrookRustAcpiFadtOperation_Legacy,
+typedef uint32_t BrookRustAcpiFadtOperation;
+
+enum BrookRustAcpiFadtReason
+  BrookRustAcpiFadtReason_NoReason,
+  BrookRustAcpiFadtReason_ResetMissing,
+  BrookRustAcpiFadtReason_ResetUnavailable,
+  BrookRustAcpiFadtReason_ResetUnreadable,
+  BrookRustAcpiFadtReason_ResetUnsupported,
+  BrookRustAcpiFadtReason_ResetGas,
+  BrookRustAcpiFadtReason_ResetReady,
+  BrookRustAcpiFadtReason_SleepMissing,
+  BrookRustAcpiFadtReason_SleepShort,
+  BrookRustAcpiFadtReason_SleepUnreadable,
+  BrookRustAcpiFadtReason_SleepReduced,
+  BrookRustAcpiFadtReason_SleepLength,
+  BrookRustAcpiFadtReason_SleepControlA,
+  BrookRustAcpiFadtReason_SleepControlB,
+typedef uint32_t BrookRustAcpiFadtReason;
 #endif // __cplusplus
 
 /*
@@ -813,6 +839,90 @@ typedef struct {
   const uint8_t *pointer;
   size_t length;
 } BrookRustForeignBytes;
+
+typedef struct {
+  uint64_t root;
+  uint32_t count;
+  uint32_t entry_bytes;
+} BrookRustAcpiReaderState;
+
+/*
+ Only integer values cross the boundary. The header is the exact bytes the
+ firmware supplied and is returned unchanged on a successful lookup.
+ */
+typedef struct {
+  BrookRustAcpiReaderState state;
+  uint64_t address;
+  uint64_t selected;
+  uint64_t checksum_at;
+  uint64_t seal;
+  uint32_t operation;
+  uint32_t phase;
+  uint32_t remaining;
+  uint32_t checksum_total;
+  uint32_t index;
+  uint32_t width;
+  uint8_t signature[BrookRustAcpiSignatureBytes];
+  uint8_t header[BrookRustAcpiHeaderArrayBytes];
+  uint8_t revision;
+  uint8_t sum;
+} BrookRustAcpiReaderCursor;
+
+typedef struct {
+  BrookRustAcpiReaderCursor cursor;
+  uint64_t physical;
+  uint32_t length;
+  uint8_t read;
+  uint8_t succeeded;
+} BrookRustAcpiReaderStep;
+
+typedef struct {
+  uint64_t address;
+  uint64_t value;
+  uint64_t seal;
+  uint32_t length;
+  uint32_t operation;
+  uint32_t phase;
+  uint32_t flags;
+  uint32_t legacy_a;
+  uint32_t legacy_b;
+  uint32_t smi;
+  uint16_t sci;
+  uint16_t port_a;
+  uint16_t port_b;
+  uint8_t control_length;
+  uint8_t enable;
+} BrookRustAcpiFadtCursor;
+
+typedef struct {
+  uint64_t address;
+  uint32_t reason;
+  uint32_t smi_command;
+  uint16_t sci;
+  uint16_t port;
+  uint16_t pm1a;
+  uint16_t pm1b;
+  uint8_t acpi_enable;
+  uint8_t value;
+  uint8_t available;
+  uint8_t wide;
+} BrookRustAcpiFadtOutcome;
+
+typedef struct {
+  BrookRustAcpiFadtCursor cursor;
+  uint64_t physical;
+  uint32_t length;
+  uint8_t read;
+  BrookRustAcpiFadtOutcome outcome;
+} BrookRustAcpiFadtStep;
+
+/*
+ Writable bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytesMut;
 
 /*
  The plan. Layout matches the C++ `AhciReadPlan` (36 bytes), so the facade can pass it by value.
@@ -957,14 +1067,6 @@ typedef struct {
   bool succeeded;
   bool accepted;
 } BrookRustArpPopMutation;
-
-/*
- Writable bytes lent by C++ for the duration of one call.
- */
-typedef struct {
-  uint8_t *pointer;
-  size_t length;
-} BrookRustForeignBytesMut;
 
 typedef struct {
   uint32_t ip;
@@ -1728,6 +1830,65 @@ extern "C" {
  */
 BrookRustAcpiStaticS5Outcome brook_rust_firmware_acpi_s5_aml_read_static_s5(BrookRustForeignBytes aml,
                                                                             uint8_t use_region_references);
+
+bool brook_rust_firmware_acpi_tables_copy_allowed(uint64_t address, uint32_t bytes);
+
+bool brook_rust_firmware_acpi_tables_header_valid(uint32_t length);
+
+uint64_t brook_rust_firmware_acpi_tables_copy_address(uint64_t address,
+                                                      uint32_t length,
+                                                      uint32_t offset,
+                                                      uint32_t bytes);
+
+bool brook_rust_firmware_acpi_tables_available(uint16_t pm1a);
+
+bool brook_rust_firmware_acpi_tables_initialized(BrookRustAcpiReaderState state);
+
+uint32_t brook_rust_firmware_acpi_tables_root_count(BrookRustAcpiReaderState state);
+
+BrookRustAcpiReaderStep brook_rust_firmware_acpi_tables_begin_initialize(uint64_t address);
+
+BrookRustAcpiReaderStep brook_rust_firmware_acpi_tables_begin_lookup(BrookRustAcpiReaderState state,
+                                                                     uint32_t operation,
+                                                                     uint32_t index,
+                                                                     uint32_t signature);
+
+BrookRustAcpiReaderStep brook_rust_firmware_acpi_tables_begin_dsdt(uint64_t address);
+
+BrookRustAcpiReaderStep brook_rust_firmware_acpi_tables_begin_checksum(uint64_t address,
+                                                                       uint32_t length);
+
+/*
+ # Safety
+ The caller owns the initialized scratch bytes and lends exactly the
+ successful read's bytes for this call (empty on failure). No mutation or
+ access by another thread occurs until this function returns. The cursor is
+ the value returned by the previous step; no reference survives the call.
+ */
+BrookRustAcpiReaderStep brook_rust_firmware_acpi_tables_advance(BrookRustAcpiReaderCursor cursor,
+                                                                uint8_t succeeded,
+                                                                BrookRustForeignBytes bytes);
+
+BrookRustAcpiFadtStep brook_rust_firmware_acpi_tables_begin_fadt(uint32_t operation,
+                                                                 uint64_t address,
+                                                                 uint32_t length,
+                                                                 uint8_t revision);
+
+/*
+ # Safety
+ The caller owns initialized scratch bytes of the stated length for the
+ call, with no concurrent writes. On failure it lends an empty range.
+ */
+BrookRustAcpiFadtStep brook_rust_firmware_acpi_tables_advance_fadt(BrookRustAcpiFadtCursor cursor,
+                                                                   uint8_t succeeded,
+                                                                   BrookRustForeignBytes bytes);
+
+/*
+ # Safety
+ The caller owns initialized, writable MADT bytes for the duration of this call.
+ No other access occurs during normalization.
+ */
+bool brook_rust_firmware_acpi_tables_normalize_madt(BrookRustForeignBytesMut bytes);
 
 BrookRustAhciPlanOutcome brook_rust_storage_ahci_commands_plan_dma(BrookRustAhciCommandPlan plan,
                                                                    BrookRustPhysicalAddress dma,
