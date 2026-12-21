@@ -1074,6 +1074,7 @@ typedef struct {
   uint32_t rank;
   uint32_t length;
   uint32_t offset;
+  uint32_t initialized;
   uint32_t running;
   uint32_t check;
 } BrookRustPanicJournalCursor;
@@ -1084,6 +1085,10 @@ typedef struct {
   uint32_t sector;
   BrookRustPanicJournalAction action;
   BrookRustPanicJournalOutcome outcome;
+  /*
+   Output bytes initialized by this advance alone (zero for begin).
+   */
+  uint32_t copied_bytes;
 } BrookRustPanicJournalStep;
 
 /*
@@ -1822,7 +1827,11 @@ BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_begin_write(uint3
  Each non-null range lies in one live allocation for its stated length. Sector is initialized,
  exclusive and writable. Payload is initialized and immutable. Output is exclusively writable
  and may be uninitialized. The two mutable buffers must be disjoint. No DMA or other access
- to mutable storage may occur during this call.
+ to mutable storage may occur during this call. Across steps, callers must preserve
+ the returned cursor, the original payload/output ranges and bytes already copied to
+ output, and supply the result of each requested I/O exactly once. Only a completed
+ successful read with the full initialized prefix permits reading the output. The
+ cursor check word is an accidental corruption check, not authentication.
  */
 BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_advance(BrookRustPanicJournalCursor cursor,
                                                                        BrookRustForeignBytesMut sector,

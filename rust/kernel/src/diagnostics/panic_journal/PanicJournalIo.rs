@@ -151,6 +151,8 @@ const Inspect: u32 = 1;
 const Read: u32 = 2;
 const Write: u32 = 3;
 const Reinspect: u32 = 4;
+// Set only once both slots have been inspected and a read target selected.
+const ReadCopy: u32 = 5;
 
 // Each phase identifies the last successful request, whose result we now consume.
 #[repr(u32)]
@@ -199,6 +201,8 @@ pub struct PanicJournalCursor {
     rank: u32,
     length: u32,
     offset: u32,
+    // Only the copy phase can advance the initialized output prefix.
+    initialized: u32,
     running: u32,
     check: u32,
 }
@@ -211,6 +215,8 @@ pub struct PanicJournalStep {
     pub sector: u32,
     pub action: PanicJournalAction,
     pub outcome: PanicJournalOutcome,
+    /// Output bytes initialized by this advance alone (zero for begin).
+    pub copied_bytes: u32,
 }
 
 fn finish(outcome: Outcome) -> PanicJournalStep {
@@ -220,6 +226,7 @@ fn finish(outcome: Outcome) -> PanicJournalStep {
         sector: 0,
         record: PanicJournalSlot::default(),
         outcome,
+        copied_bytes: 0,
     }
 }
 
@@ -274,6 +281,7 @@ impl PanicJournalCursor {
             ^ self.rank
             ^ self.length
             ^ self.offset
+            ^ self.initialized
             ^ self.running;
         for record in [self.saved, self.current] {
             check ^= (record.sequence as u32)
@@ -310,6 +318,7 @@ impl PanicJournalCursor {
             action,
             sector,
             outcome: Outcome::Ok,
+            copied_bytes: 0,
         }
     }
 
@@ -357,6 +366,7 @@ impl PanicJournalCursor {
             if self.length < self.current.bytes {
                 return None;
             }
+            self.operation = ReadCopy;
             return Some(self.request(CopyPayload));
         }
         if !journal_writable(&first.summary(), &second.summary()) {
@@ -412,15 +422,24 @@ impl PanicJournalCursor {
     ) -> Option<PanicJournalStep> {
         let range = self.chunk()?;
         let bytes = sector.get(..range.len())?;
-        if phase == CopyPayload {
+        let copied_bytes = if phase == CopyPayload {
+            let count = u32::try_from(bytes.len()).ok()?;
+            let initialized = self.initialized.checked_add(count)?;
             for (destination, &byte) in output.get_mut(range.clone())?.iter_mut().zip(bytes) {
                 destination.write(byte);
             }
-        }
+            self.initialized = initialized;
+            count
+        } else {
+            0
+        };
         self.offset = u32::try_from(range.end).ok()?;
         self.running = crc32_update(self.running, bytes);
         if self.offset < self.current.bytes {
-            return Some(self.request(phase));
+            return Some(PanicJournalStep {
+                copied_bytes,
+                ..self.request(phase)
+            });
         }
         let matches = !self.running == self.current.checksum;
         if phase == InspectPayload {
@@ -430,11 +449,18 @@ impl PanicJournalCursor {
             return self.inspected(payload, sector);
         }
         if !matches {
-            return Some(finish(Outcome::VerifyFailed));
+            return Some(PanicJournalStep {
+                copied_bytes,
+                ..finish(Outcome::VerifyFailed)
+            });
         }
         if phase == CopyPayload {
+            if self.initialized != self.current.bytes {
+                return None;
+            }
             return Some(PanicJournalStep {
                 record: self.current,
+                copied_bytes,
                 ..finish(Outcome::Ok)
             });
         }
@@ -460,7 +486,7 @@ impl PanicJournalCursor {
         }
         match self.operation {
             Inspect if self.length == 0 && payload.is_empty() && output.is_empty() => (),
-            Read if payload.is_empty() && output.len() == self.length as usize => (),
+            Read | ReadCopy if payload.is_empty() && output.len() == self.length as usize => (),
             Write | Reinspect
                 if self.length != 0
                     && self.length as usize == payload.len()
@@ -468,6 +494,24 @@ impl PanicJournalCursor {
             _ => return None,
         }
         let phase = Phase::try_from(self.phase).ok()?;
+        // Inspection offsets describe media already checked, not output already written.
+        // Validate phase and progress independently of the accidental-corruption check word.
+        if phase == CopyPayload {
+            if self.operation != ReadCopy
+                || self.initialized != self.offset
+                || self.current.bytes > self.length
+            {
+                return None;
+            }
+        } else if self.operation == ReadCopy || self.initialized != 0 {
+            return None;
+        }
+        if matches!(phase, InspectPayload | CopyPayload | VerifyPayload)
+            && self.offset == 0
+            && self.running != Crc32Initial
+        {
+            return None;
+        }
         match phase {
             InspectHeader
                 if self.offset == 0
@@ -481,7 +525,7 @@ impl PanicJournalCursor {
                 Some(self.request(InspectPayload))
             }
             InspectPayload => self.consume(phase, sector, payload, output),
-            CopyPayload if self.operation == Read => self.consume(phase, sector, payload, output),
+            CopyPayload => self.consume(phase, sector, payload, output),
             _ if self.operation != Write || self.current.bytes != self.length => None,
             WritePayload => {
                 self.offset = u32::try_from(self.chunk()?.end).ok()?;
@@ -507,6 +551,8 @@ impl PanicJournalCursor {
     }
 }
 
+/// Continue the exact preceding request with the same buffers and cursor. The check word
+/// detects accidental changes; it cannot authenticate a forged sequence of steps.
 pub fn advance(
     cursor: PanicJournalCursor,
     sector: &mut [u8],
@@ -576,6 +622,99 @@ mod tests {
             advance(begin_inspect(0).cursor, &mut [], &[], &mut []).outcome,
             Outcome::Invalid
         );
+    }
+
+    #[test]
+    fn inspection_progress_is_not_copy_progress() {
+        let payload = [42; SectorBytes as usize + 1];
+        let mut sector = [0; SectorBytes as usize];
+        let mut output = [MaybeUninit::uninit(); SectorBytes as usize + 1];
+        let mut step = begin_read(0, payload.len() as u32);
+        for (address, sequence) in [
+            (0, 1),
+            (1, 0),
+            (2, 0),
+            (SlotSectors, 2),
+            (SlotSectors + 1, 0),
+        ] {
+            assert_eq!((step.action, step.sector), (ReadSector, address));
+            if sequence == 0 {
+                sector.fill(42);
+            } else {
+                PanicJournalSlot {
+                    sequence,
+                    bytes: payload.len() as u32,
+                    checksum: crc32(&payload),
+                    valid: 1,
+                    recognized: 1,
+                    blank: 0,
+                }
+                .encode(&mut sector)
+                .unwrap();
+            }
+            step = advance(step.cursor, &mut sector, &[], &mut output);
+        }
+        assert_eq!((step.action, step.sector), (ReadSector, SlotSectors + 2));
+        assert_eq!(step.cursor.offset, SectorBytes);
+        assert_eq!(step.cursor.phase, InspectPayload as u32);
+        let mut cursor = step.cursor;
+        // The original XOR check accepts these compensating changes. The output is
+        // still uninitialized here, so never inspect it to detect the old false Ok.
+        cursor.phase = CopyPayload as u32;
+        cursor.saved.checksum ^= InspectPayload as u32 ^ CopyPayload as u32;
+        assert_eq!(cursor.check, cursor.check_word());
+        let rejected = advance(cursor, &mut sector, &[], &mut output);
+        assert_eq!(
+            (rejected.action, rejected.outcome),
+            (Finished, Outcome::Invalid)
+        );
+        assert_eq!(rejected.copied_bytes, 0);
+        // Even if the operation tag is also changed, inspection has not copied
+        // the prefix. Recompute the check to isolate the progress invariant.
+        cursor.operation = ReadCopy;
+        cursor.check = cursor.check_word();
+        let rejected = advance(cursor, &mut sector, &[], &mut output);
+        assert_eq!(
+            (rejected.action, rejected.outcome),
+            (Finished, Outcome::Invalid)
+        );
+        assert_eq!(rejected.copied_bytes, 0);
+
+        // Continue the unmodified inspection. A genuine copy starts at zero and
+        // cannot switch back to inspection after initializing the first sector.
+        let first_copy = advance(step.cursor, &mut sector, &[], &mut output);
+        assert_eq!(first_copy.cursor.phase, CopyPayload as u32);
+        assert_eq!(first_copy.cursor.initialized, 0);
+        assert_eq!(first_copy.copied_bytes, 0);
+        let next_copy = advance(first_copy.cursor, &mut sector, &[], &mut output);
+        assert_eq!(next_copy.cursor.initialized, SectorBytes);
+        assert_eq!(next_copy.copied_bytes, SectorBytes);
+        for mut cursor in [
+            PanicJournalCursor {
+                phase: InspectPayload as u32,
+                ..next_copy.cursor
+            },
+            PanicJournalCursor {
+                initialized: 0,
+                ..next_copy.cursor
+            },
+            PanicJournalCursor {
+                offset: 0,
+                ..next_copy.cursor
+            },
+        ] {
+            cursor.check = cursor.check_word();
+            let rejected = advance(cursor, &mut sector, &[], &mut output);
+            assert_eq!(
+                (rejected.action, rejected.outcome),
+                (Finished, Outcome::Invalid)
+            );
+            assert_eq!(rejected.copied_bytes, 0);
+        }
+        let complete = advance(next_copy.cursor, &mut sector, &[], &mut output);
+        assert_eq!((complete.action, complete.outcome), (Finished, Outcome::Ok));
+        assert_eq!(complete.copied_bytes, 1);
+        assert_eq!(complete.record.bytes, payload.len() as u32);
     }
 
     #[test]

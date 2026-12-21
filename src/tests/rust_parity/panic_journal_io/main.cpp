@@ -48,6 +48,13 @@ void CheckBoundary() {
     } reader{disk};
     uint8_t data[Sector + 1];
     PanicJournalRecord record;
+    // Even a successful Rust result must account for the complete output via the
+    // writes reported by each advance. Do not read bytes from the rejected result.
+    BrookRustPanicJournalStep malformed{};
+    malformed.record.valid = 1;
+    malformed.record.bytes = sizeof(data);
+    assert(rust_facade::panic_journal_detail::DriveJournal<false>(
+        reader, malformed, {}, {data, sizeof(data)}, record) == PanicJournalResult::Invalid);
     assert(rust_facade::PanicJournalReadLatest(reader, data, sizeof(data), record) == PanicJournalResult::Ok);
     assert(record.valid && record.bytes == sizeof(data));
     assert(std::equal(data, data + sizeof(data), disk.slots[0].begin() + Sector));

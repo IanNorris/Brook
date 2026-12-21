@@ -14,8 +14,19 @@ template<bool Writing, class Io>
 PanicJournalResult DriveJournal(Io& io, BrookRustPanicJournalStep step, BrookRustForeignBytes payload,
                                 BrookRustForeignBytesMut output, PanicJournalRecord& record) {
     uint8_t sector[PanicJournalSector]{};
+    size_t initialized = 0;
     for (;;) {
+        // Count writes reported by individual advances, independently of inspection
+        // offsets or copy progress carried in the cursor.
+        if (step.copied_bytes > output.length - initialized) return PanicJournalResult::Invalid;
+        initialized += step.copied_bytes;
         const auto& value = step.record;
+        if (step.action != BrookRustPanicJournalAction_Finished) {
+            if (step.cursor.initialized != initialized) return PanicJournalResult::Invalid;
+        } else if (output.pointer && step.outcome == BrookRustPanicJournalOutcome_Ok) {
+            if (value.valid != 1 || value.bytes == 0 || value.bytes != initialized)
+                return PanicJournalResult::Invalid;
+        }
         record = {value.valid != 0, value.blank != 0, value.recognized != 0,
                   value.sequence, value.bytes, value.checksum};
         switch (step.action) {

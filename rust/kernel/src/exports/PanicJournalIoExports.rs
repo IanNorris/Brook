@@ -37,7 +37,11 @@ pub extern "C" fn brook_rust_diagnostics_panic_journal_begin_write(bytes: u32) -
 /// Each non-null range lies in one live allocation for its stated length. Sector is initialized,
 /// exclusive and writable. Payload is initialized and immutable. Output is exclusively writable
 /// and may be uninitialized. The two mutable buffers must be disjoint. No DMA or other access
-/// to mutable storage may occur during this call.
+/// to mutable storage may occur during this call. Across steps, callers must preserve
+/// the returned cursor, the original payload/output ranges and bytes already copied to
+/// output, and supply the result of each requested I/O exactly once. Only a completed
+/// successful read with the full initialized prefix permits reading the output. The
+/// cursor check word is an accidental corruption check, not authentication.
 // SAFETY: unique brook_rust_ name. The facade owns its scratch sector and borrows at most one
 // caller buffer under the above contract. There are no device calls or escaping borrows.
 // FACADE: src/kernel/src/rust_facade/PanicJournalIo.h#DriveJournal
