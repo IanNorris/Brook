@@ -5,8 +5,8 @@
 //! encrypted volume writes each block through the cipher, so no Rust frame may be live during I/O
 //! (docs/os-concepts/ext2-on-disk-layout.md, Fable's #123 ruling).
 //!
-//! The cursor is the only state between calls. The descriptor table is built once, in the scratch
-//! tail, at the start; later calls point at it and never parse it back.
+//! Each call validates its layout and cursor. The descriptor table is rebuilt at Start and before
+//! every descriptor write, so no step depends on scratch data retained by an earlier call.
 #![forbid(unsafe_code)]
 
 use brook_shared::file_systems::ext2::Ext2Geometry::has_backup;
@@ -75,7 +75,7 @@ pub enum BrkvolExt2FormatAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrkvolExt2FormatStep {
     pub cursor: BrkvolExt2FormatCursor,
-    pub action: u32,
+    pub action: BrkvolExt2FormatAction,
     pub block: u64,
     pub count: u32,
     pub data_offset_bytes: u64,
@@ -217,7 +217,10 @@ fn validate(layout: &BrkvolExt2Layout, scratch_blocks: u32) -> bool {
     if u64::from(scratch_blocks) < ScratchWorkingBlocks + descriptor_blocks {
         return false;
     }
-    if layout.blocks.get() == 0 || layout.groups.get() == 0 || layout.inodes_per_group == 0 {
+    let Some(last_group) = layout.groups.get().checked_sub(1) else {
+        return false;
+    };
+    if layout.blocks.get() == 0 || layout.inodes_per_group == 0 {
         return false;
     }
     let inodes = u64::from(layout.inodes_per_group) * u64::from(layout.groups.get());
@@ -228,10 +231,37 @@ fn validate(layout: &BrkvolExt2Layout, scratch_blocks: u32) -> bool {
     if descriptor_bytes > descriptor_blocks * BlockBytes {
         return false;
     }
-    (0..layout.groups.get()).all(|group| {
-        let plan = group_plan(layout, group);
-        plan.used <= BlocksPerGroup && plan.end.wrapping_sub(plan.first) <= BlocksPerGroup
-    })
+    // Group zero has the largest metadata footprint: it has a backup and both directories.
+    // Group starts increase monotonically, and every earlier end is clamped to one group.
+    // Checking the last group's span therefore also checks every earlier span, including the
+    // permitted zero-span group whose first block equals the volume end.
+    let first = group_plan(layout, 0);
+    let last = group_plan(layout, last_group);
+    first.used <= BlocksPerGroup && last.end.wrapping_sub(last.first) <= BlocksPerGroup
+}
+
+/// Checks that the returned state is one the stage walk could accept for this layout.
+fn cursor_valid(stage: Stage, cursor: BrkvolExt2FormatCursor, layout: &BrkvolExt2Layout) -> bool {
+    if stage.belongs_to_a_group() && cursor.group >= layout.groups.get() {
+        return false;
+    }
+    match stage {
+        Stage::Start | Stage::RootDirectory | Stage::LostFoundDirectory | Stage::Finished => {
+            cursor.group == 0 && cursor.index == 0
+        }
+        Stage::GroupSuperblock => cursor.group <= layout.groups.get() && cursor.index == 0,
+        Stage::GroupDescriptor => {
+            has_backup(Ext2GroupNumber::new(cursor.group))
+                && cursor.index <= layout.descriptor_blocks.get()
+        }
+        Stage::GroupBlockBitmap | Stage::GroupInodeBitmap => cursor.index == 0,
+        Stage::GroupInodeTable => {
+            let blocks = layout.inode_table_blocks.get();
+            cursor.index <= blocks
+                && (cursor.index == blocks
+                    || u64::from(cursor.index).is_multiple_of(ScratchWorkingBlocks))
+        }
+    }
 }
 
 /// The descriptor table: the scratch tail after the working area, one block per descriptor block.
@@ -466,7 +496,7 @@ pub fn advance(
     scratch: &mut [u8],
 ) -> BrkvolExt2FormatStep {
     let step = next_step(layout, uuid, now, scratch_blocks, cursor, scratch);
-    if step.action == BrkvolExt2FormatAction::Write as u32 && !write_fits(&step, scratch.len()) {
+    if step.action == BrkvolExt2FormatAction::Write && !write_fits(&step, scratch.len()) {
         return refused(cursor);
     }
     step
@@ -499,6 +529,14 @@ fn next_step(
     if u64::try_from(scratch.len()).ok() != Some(scratch_bytes) {
         return refused(cursor);
     }
+    let Ok(stage) = Stage::try_from(cursor.stage) else {
+        return refused(cursor);
+    };
+    if !validate(layout, scratch_blocks) || !cursor_valid(stage, cursor, layout) {
+        return refused(cursor);
+    }
+    let rebuild_descriptors =
+        |scratch: &mut [u8]| build_descriptor_table(layout, descriptor_table(layout, scratch)?);
     let mut at = cursor;
     loop {
         let Ok(stage) = Stage::try_from(at.stage) else {
@@ -509,14 +547,7 @@ fn next_step(
         }
         match stage {
             Stage::Start => {
-                if !validate(layout, scratch_blocks) {
-                    return refused(at);
-                }
-                // validate() guarantees the scratch holds the working area and the table.
-                let Some(table) = descriptor_table(layout, scratch) else {
-                    return refused(at);
-                };
-                if build_descriptor_table(layout, table).is_none() {
+                if rebuild_descriptors(scratch).is_none() {
                     return refused(at);
                 }
                 at = BrkvolExt2FormatCursor {
@@ -548,6 +579,11 @@ fn next_step(
                 if u64::from(at.index) >= u64::from(layout.descriptor_blocks.get()) {
                     at = next_stage(Stage::GroupBlockBitmap, at.group, 0);
                     continue;
+                }
+                // Only this stage reads the descriptor table. Rebuild it here even if Start ran
+                // previously, so a resumed write is fully determined by its validated layout.
+                if rebuild_descriptors(scratch).is_none() {
+                    return refused(at);
                 }
                 let plan = group_plan(layout, at.group);
                 let block = plan.first.wrapping_add(1).wrapping_add(u64::from(at.index));
@@ -649,7 +685,7 @@ fn next_step(
             Stage::Finished => {
                 return BrkvolExt2FormatStep {
                     cursor: at,
-                    action: BrkvolExt2FormatAction::Finished as u32,
+                    action: BrkvolExt2FormatAction::Finished,
                     block: 0,
                     count: 0,
                     data_offset_bytes: 0,
@@ -676,7 +712,7 @@ fn write_step(
 ) -> BrkvolExt2FormatStep {
     BrkvolExt2FormatStep {
         cursor,
-        action: BrkvolExt2FormatAction::Write as u32,
+        action: BrkvolExt2FormatAction::Write,
         block,
         count,
         data_offset_bytes,
@@ -688,7 +724,7 @@ fn write_step(
 pub fn refused(cursor: BrkvolExt2FormatCursor) -> BrkvolExt2FormatStep {
     BrkvolExt2FormatStep {
         cursor,
-        action: BrkvolExt2FormatAction::Finished as u32,
+        action: BrkvolExt2FormatAction::Finished,
         block: 0,
         count: 0,
         data_offset_bytes: 0,
@@ -931,7 +967,7 @@ mod tests {
         ];
         for (block, count, offset) in expected {
             let next = step(&layout, cursor, &mut scratch);
-            assert_eq!(next.action, BrkvolExt2FormatAction::Write as u32);
+            assert_eq!(next.action, BrkvolExt2FormatAction::Write);
             assert_eq!(
                 (next.block, next.count, next.data_offset_bytes),
                 (block, count, offset)
@@ -939,7 +975,7 @@ mod tests {
             cursor = next.cursor;
         }
         let end = step(&layout, cursor, &mut scratch);
-        assert_eq!(end.action, BrkvolExt2FormatAction::Finished as u32);
+        assert_eq!(end.action, BrkvolExt2FormatAction::Finished);
         assert_eq!(end.result, 0);
         Ok(())
     }
@@ -952,7 +988,7 @@ mod tests {
         let mut blocks = Vec::new();
         loop {
             let next = step(&layout, cursor, &mut scratch);
-            if next.action != BrkvolExt2FormatAction::Write as u32 {
+            if next.action != BrkvolExt2FormatAction::Write {
                 assert_eq!(next.result, 0);
                 break;
             }
@@ -979,7 +1015,7 @@ mod tests {
             &mut short,
         );
         assert_eq!(refused_step.result, InvalidLayout);
-        assert_eq!(refused_step.action, BrkvolExt2FormatAction::Finished as u32);
+        assert_eq!(refused_step.action, BrkvolExt2FormatAction::Finished);
         Ok(())
     }
 
@@ -1007,9 +1043,54 @@ mod tests {
     }
 
     fn assert_refused(step: BrkvolExt2FormatStep) {
-        assert_eq!(step.action, BrkvolExt2FormatAction::Finished as u32);
+        assert_eq!(step.action, BrkvolExt2FormatAction::Finished);
         assert_eq!(step.result, InvalidLayout);
         assert_eq!((step.block, step.count, step.data_offset_bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn validate_group_extremes_match_the_full_group_walk() -> TestResult {
+        for groups in [1, 2, 3, 128, 129, 200, 4096] {
+            let last_start = (groups - 1) * OneGroupBlocks;
+            for blocks in [
+                last_start.saturating_sub(1),
+                last_start,
+                last_start + 1,
+                groups * OneGroupBlocks,
+            ] {
+                for descriptor_blocks in [1, 2, 32] {
+                    for inode_blocks in [
+                        1,
+                        32,
+                        OneGroupBlocks - 1,
+                        OneGroupBlocks,
+                        OneGroupBlocks + 1,
+                    ] {
+                        let layout = BrkvolExt2Layout {
+                            blocks: Ext2BlockCount::new(blocks),
+                            groups: Ext2GroupCount::new(groups),
+                            descriptor_blocks: Ext2BlockCount::new(descriptor_blocks),
+                            inode_table_blocks: Ext2BlockCount::new(inode_blocks),
+                            ..one_group_layout()
+                        };
+                        let reference = blocks != 0
+                            && u64::from(groups) * DescriptorBytes
+                                <= u64::from(descriptor_blocks) * BlockBytes
+                            && (0..groups).all(|group| {
+                                let plan = group_plan(&layout, group);
+                                plan.used <= BlocksPerGroup
+                                    && plan.end.wrapping_sub(plan.first) <= BlocksPerGroup
+                            });
+                        assert_eq!(
+                            validate(&layout, TestScratchBlocks),
+                            reference,
+                            "{layout:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1073,22 +1154,85 @@ mod tests {
 
     #[test]
     fn a_forged_descriptor_index_past_the_scratch_is_refused() -> TestResult {
-        // A forged cursor skips the Start validation. Descriptor block 32 would be read from scratch
-        // block 48, past the 48 lent; without the bounds check the step was a Write there. Block 31
-        // is the last one inside the scratch.
-        let layout = whole_groups_layout(1, ManyGroups);
+        let descriptor_blocks = TestScratchBlocks - WorkingBlocks;
+        let layout = whole_groups_layout(1, descriptor_blocks);
         let mut scratch = scratch();
-        let forged = cursor_at(Stage::GroupDescriptor, 0, TestScratchBlocks - WorkingBlocks);
-        assert_refused(step(&layout, forged, &mut scratch));
-        let last = cursor_at(
-            Stage::GroupDescriptor,
-            0,
-            TestScratchBlocks - WorkingBlocks - 1,
-        );
+        let last = cursor_at(Stage::GroupDescriptor, 0, descriptor_blocks - 1);
+        let next = step(&layout, last, &mut scratch);
+        assert_eq!(next.action, BrkvolExt2FormatAction::Write);
         assert_eq!(
-            step(&layout, last, &mut scratch).action,
-            BrkvolExt2FormatAction::Write as u32
+            next.data_offset_bytes,
+            u64::from(TestScratchBlocks - 1) * BlockBytes
         );
+        assert_refused(step(
+            &layout,
+            cursor_at(Stage::GroupDescriptor, 0, descriptor_blocks + 1),
+            &mut scratch,
+        ));
+        assert_refused(step(
+            &whole_groups_layout(1, descriptor_blocks + 1),
+            last,
+            &mut scratch,
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn later_stages_refuse_invalid_layouts_before_changing_scratch() -> TestResult {
+        let mut scratch = scratch();
+        scratch.fill(0xa5);
+        let before = scratch.clone();
+        let invalid = BrkvolExt2Layout {
+            groups: Ext2GroupCount::new(0),
+            ..one_group_layout()
+        };
+        for &stage in AllStages {
+            assert_refused(step(&invalid, cursor_at(stage, 0, 0), &mut scratch));
+            assert_eq!(scratch, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn descriptor_write_is_rebuilt_when_later_call_has_fresh_scratch() -> TestResult {
+        let layout = one_group_layout();
+        let mut initial = scratch();
+        let first = step(&layout, BrkvolExt2FormatCursor::default(), &mut initial);
+        assert_eq!(first.action, BrkvolExt2FormatAction::Write);
+        let expected = step(&layout, first.cursor, &mut initial);
+        let mut fresh = scratch();
+        let actual = step(&layout, first.cursor, &mut fresh);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.action, BrkvolExt2FormatAction::Write);
+        let offset = usize::try_from(actual.data_offset_bytes).map_err(|_| MissingView)?;
+        assert_eq!(
+            fresh[offset..offset + ClassicProfile::BlockBytes],
+            initial[offset..offset + ClassicProfile::BlockBytes]
+        );
+        assert!(
+            fresh[offset..offset + ClassicProfile::BlockBytes]
+                .iter()
+                .any(|&byte| byte != 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_indices_must_match_the_stage() -> TestResult {
+        let layout = two_group_layout();
+        let mut scratch = scratch();
+        for cursor in [
+            cursor_at(Stage::Start, 1, 0),
+            cursor_at(Stage::GroupSuperblock, 3, 0),
+            cursor_at(Stage::GroupBlockBitmap, 0, 1),
+            cursor_at(Stage::GroupInodeBitmap, 0, 1),
+            cursor_at(Stage::GroupInodeTable, 0, 1),
+            cursor_at(Stage::RootDirectory, 1, 0),
+            cursor_at(Stage::LostFoundDirectory, 0, 1),
+            cursor_at(Stage::Finished, 1, 0),
+        ] {
+            assert_refused(step(&layout, cursor, &mut scratch));
+        }
         Ok(())
     }
 
@@ -1167,7 +1311,7 @@ mod tests {
         };
         let next = step(&layout, cursor, &mut scratch);
         assert_eq!(next.result, InvalidLayout);
-        assert_eq!(next.action, BrkvolExt2FormatAction::Finished as u32);
+        assert_eq!(next.action, BrkvolExt2FormatAction::Finished);
         Ok(())
     }
 }

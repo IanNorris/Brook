@@ -36,9 +36,6 @@ inline BrookRustBrkvolExt2Layout ToRustLayout(const BrkvolExt2Layout& layout) {
     return out;
 }
 
-// Matches BrkvolExt2FormatAction in Rust: the step's action field is 0 for a write, 1 when finished.
-constexpr uint32_t BrkvolExt2ActionWrite = 0;
-
 // The geometry of a data area of `bytes` bytes, as the original plans it. `out` is always written: a
 // refused plan may still carry the fields it had reached, exactly as the original leaves them.
 inline bool BrkvolExt2Plan(uint64_t bytes, uint32_t inodesPerGroup, BrkvolExt2Layout& out) {
@@ -55,21 +52,30 @@ inline bool BrkvolExt2Plan(uint64_t bytes, uint32_t inodesPerGroup, BrkvolExt2La
 template<class Write>
 int BrkvolExt2Format(const BrkvolExt2Layout& l, const uint8_t (&uuid)[16], uint32_t now, uint8_t* scratch,
                      uint32_t scratchBlocks, Write write) {
-    constexpr int WriteFailedResult = -5;  // -EIO, as Rust's WriteFailed
+    // Bound every possible write: one superblock plus descriptor blocks, two bitmaps and
+    // the inode-table chunks per group, then two directory writes and the terminal step.
+    constexpr uint64_t FixedGroupWrites = 3;
+    constexpr uint64_t FinalSteps = 3;
+    const uint64_t inodeChunks = (uint64_t(l.inodeTableBlocks) + BrookRustScratchWorkingBlocks - 1)
+        / BrookRustScratchWorkingBlocks;
+    const uint64_t groupWrites = uint64_t(l.descriptorBlocks) + FixedGroupWrites + inodeChunks;
+    if (uint64_t(l.groups) > (~uint64_t{0} - FinalSteps) / groupWrites) return BrookRustInvalidLayout;
+    const uint64_t maximumSteps = uint64_t(l.groups) * groupWrites + FinalSteps;
     if (scratch) memset(scratch, 0, size_t(scratchBlocks) * BrkvolExt2Block);
     BrookRustBrkvolExt2FormatCursor cursor{};
-    for (;;) {
+    for (uint64_t steps = 0; steps < maximumSteps; ++steps) {
         const BrookRustForeignBytes identity{uuid, sizeof uuid};
         BrookRustForeignBytesMut working{scratch, size_t(scratchBlocks) * BrkvolExt2Block};
         const BrookRustBrkvolExt2FormatStep step = brook_rust_file_systems_brkvol_ext2_format_advance(
             ToRustLayout(l), identity, now, scratchBlocks, cursor, working);
         cursor = step.cursor;
-        if (step.action == BrkvolExt2ActionWrite) {
-            if (!write(step.block, step.count, scratch + step.data_offset_bytes)) return WriteFailedResult;
+        if (step.action == BrookRustBrkvolExt2FormatAction_Write) {
+            if (!write(step.block, step.count, scratch + step.data_offset_bytes)) return BrookRustWriteFailed;
             continue;
         }
         return step.result;
     }
+    return BrookRustInvalidLayout;
 }
 
 }  // namespace brook::rust_facade

@@ -481,6 +481,21 @@ typedef uint8_t BrookRustArpNeighborState;
 #endif // __cplusplus
 
 /*
+ What the caller does next: write, or stop with `result`.
+ */
+enum BrookRustBrkvolExt2FormatAction
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
+  BrookRustBrkvolExt2FormatAction_Write = 0,
+  BrookRustBrkvolExt2FormatAction_Finished = 1,
+};
+#ifndef __cplusplus
+typedef uint32_t BrookRustBrkvolExt2FormatAction;
+#endif // __cplusplus
+
+/*
  What a superblock classification concluded. The values follow the C++ enum order.
  */
 enum BrookRustExt2HeaderState
@@ -882,7 +897,7 @@ typedef struct {
  */
 typedef struct {
   BrookRustBrkvolExt2FormatCursor cursor;
-  uint32_t action;
+  BrookRustBrkvolExt2FormatAction action;
   uint64_t block;
   uint32_t count;
   uint64_t data_offset_bytes;

@@ -2122,6 +2122,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # ext2 extended timestamps (task #33); the test itself is unchanged from the C++ era.
     add_host_test_rust(test_ext2_extended_time)
     target_compile_options(test_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # BRKVOL's cursor validation and bounded facade progress (task #152).
+    add_host_test_rust(test_brkvol_ext2_boundary)
+    target_compile_options(test_brkvol_ext2_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The last-log encode export's refusals and uninitialized output (task #53, the out-buffer
     # example #104), called directly; valid inputs are covered by parity_lastlog_format.
     add_host_test_rust(test_lastlog_format_boundary)
