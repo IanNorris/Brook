@@ -11,6 +11,8 @@ use brook_shared::file_systems::ext2::Ext2Geometry::{
 use brook_shared::file_systems::ext2::Ext2OnDiskLayout::{
     ClassicProfile, GroupDescriptor, StructureView,
 };
+use brook_shared::units::Ext2BlockCount::Ext2BlockCount;
+use brook_shared::units::Ext2BlockNumber::Ext2BlockNumber;
 use brook_shared::units::Ext2GroupNumber::Ext2GroupNumber;
 use brook_shared::units::SectorCount::SectorCount;
 
@@ -37,6 +39,9 @@ pub struct Ext2TrimGroup {
     pub free_blocks: u32,
 }
 
+const MaximumPlanBytes: usize = 256;
+const _: () = assert!(size_of::<Ext2TrimGroup>() <= MaximumPlanBytes);
+
 impl Ext2TrimGroup {
     /// A group with nothing reserved and no free blocks: what a refused check leaves behind.
     pub const fn empty() -> Self {
@@ -59,13 +64,13 @@ impl Ext2TrimGroup {
 fn reserve(
     result: &mut Ext2TrimGroup,
     partition: TrimRange,
-    group_begin: u64,
+    group_begin: Ext2BlockNumber,
     bitmaps: (&[u8], &[u8]),
-    block: u64,
-    count: u64,
+    block: Ext2BlockNumber,
+    count: Ext2BlockCount,
 ) -> Option<()> {
-    let first_index = block.checked_sub(group_begin)?;
-    let end_index = first_index.checked_add(count)?;
+    let first_index = u64::from(block.get()).checked_sub(u64::from(group_begin.get()))?;
+    let end_index = first_index.checked_add(u64::from(count.get()))?;
     for index in first_index..end_index {
         let byte = usize::try_from(index / BitsPerByte).ok()?;
         let mask = 1u8 << (index % BitsPerByte);
@@ -76,12 +81,16 @@ fn reserve(
         }
     }
     let slot = usize::try_from(result.reserved_count).ok()?;
-    let first_sector = partition
-        .lba
-        .get()
-        .checked_add(block.checked_mul(ClassicProfile::SectorsPerBlock.get())?)?;
-    let sectors = count.checked_mul(ClassicProfile::SectorsPerBlock.get())?;
-    *result.reserved.get_mut(slot)? = TrimRange::new(first_sector, sectors);
+    let first_sector = partition.lba.checked_add(SectorCount::new(
+        u64::from(block.get()).checked_mul(ClassicProfile::SectorsPerBlock.get())?,
+    ))?;
+    let sectors = SectorCount::new(
+        u64::from(count.get()).checked_mul(ClassicProfile::SectorsPerBlock.get())?,
+    );
+    *result.reserved.get_mut(slot)? = TrimRange {
+        lba: first_sector,
+        sectors,
+    };
     result.reserved_count = result.reserved_count.checked_add(1)?;
     Some(())
 }
@@ -112,11 +121,12 @@ pub fn validate_group(
     }
     let (first, end) = group_bounds(geometry, group)?;
     let view = StructureView::<GroupDescriptor>::new(descriptor)?;
-    let group_begin = u64::from(group.get()).checked_mul(GroupBlocks)?;
+    let group_begin =
+        Ext2BlockNumber::new(u32::try_from(u64::from(group.get()).checked_mul(GroupBlocks)?).ok()?);
     let bitmaps = (disk, cached);
     let mut result = Ext2TrimGroup::empty();
-    if u64::from(first.get()) > group_begin {
-        let backup = u64::from(first.get()) - group_begin;
+    if first > group_begin {
+        let backup = Ext2BlockCount::new(first.get().checked_sub(group_begin.get())?);
         reserve(
             &mut result,
             partition,
@@ -126,17 +136,17 @@ pub fn validate_group(
             backup,
         )?;
     }
-    let block_bitmap = u64::from(view.get(GroupDescriptor::BlockBitmap).get());
-    let inode_bitmap = u64::from(view.get(GroupDescriptor::InodeBitmap).get());
-    let inode_table = u64::from(view.get(GroupDescriptor::InodeTable).get());
-    let table_blocks = u64::from(inodes_per_group / InodesPerTableBlock);
+    let block_bitmap = view.get(GroupDescriptor::BlockBitmap);
+    let inode_bitmap = view.get(GroupDescriptor::InodeBitmap);
+    let inode_table = view.get(GroupDescriptor::InodeTable);
+    let table_blocks = Ext2BlockCount::new(inodes_per_group / InodesPerTableBlock);
     reserve(
         &mut result,
         partition,
         group_begin,
         bitmaps,
         block_bitmap,
-        1,
+        Ext2BlockCount::new(1),
     )?;
     reserve(
         &mut result,
@@ -144,7 +154,7 @@ pub fn validate_group(
         group_begin,
         bitmaps,
         inode_bitmap,
-        1,
+        Ext2BlockCount::new(1),
     )?;
     reserve(
         &mut result,
@@ -155,7 +165,7 @@ pub fn validate_group(
         table_blocks,
     )?;
 
-    let blocks = u32::try_from(u64::from(end.get()).checked_sub(group_begin)?).ok()?;
+    let blocks = end.get().checked_sub(group_begin.get())?;
     result.free_blocks = u32::from(view.get(GroupDescriptor::FreeBlocksCount));
     if count_free(disk, blocks)? != result.free_blocks
         || count_free(cached, blocks)? != result.free_blocks
@@ -169,7 +179,6 @@ pub fn validate_group(
 mod tests {
     use super::*;
     use brook_shared::file_systems::ext2::Ext2Geometry::geometry_make;
-    use brook_shared::units::Ext2BlockCount::Ext2BlockCount;
 
     #[test]
     fn empty_result_reserves_nothing() {

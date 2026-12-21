@@ -4,7 +4,7 @@
 //! (task #48). Concept: docs/os-concepts/ata-trim.md.
 #![forbid(unsafe_code)]
 
-use brook_shared::units::ByteCount::{ByteCount, SectorSize};
+use brook_shared::units::ByteCount::ByteCount;
 use brook_shared::units::PhysicalAddress::PhysicalAddress;
 
 use crate::storage::ahci_commands::AhciCommandPlan::{AhciCommandPlan, EmptyPlan, plan_dma};
@@ -84,7 +84,7 @@ pub fn plan_trim(
     if payload_blocks == 0 || payload_blocks > identify_limit {
         return None;
     }
-    let bytes = ByteCount::new(u64::from(payload_blocks) * SectorSize.get());
+    let bytes = ByteCount::new(u64::from(payload_blocks) * TrimPayloadBlockBytes as u64);
     let mut plan = plan_dma(EmptyPlan, dma, bytes, dma64)?;
     plan.command_flags |= HostToDeviceDataFlag;
     plan.fis[CommandByteIndex] = DataSetManagementCommand;

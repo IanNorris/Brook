@@ -127,18 +127,21 @@ public:
 
     // LOCK CONTEXT: caller holds g_arpLock (SpinLock): no sleep, other lock or allocation in Rust.
     // Read-only state view under the lock, including const access to untouched BSS.
+    // Shared-view refusal is reported as Free (false), never as a usable entry.
     bool Has(uint32_t ip, State* state = nullptr) const {
         const auto value = static_cast<State>(brook_rust_networking_arp_table_has(StateView(), ShapeSelector, ip));
         if (state) *state = value;
         return value != State::Free;
     }
     // LOCK CONTEXT: caller holds g_arpLock across the shared count query.
+    // A refused shared view reports zero entries and zero queued frames.
     unsigned Count() const { return ReadCounts().entries; }
     unsigned QueuedFrames() const { return ReadCounts().queued_frames; }
 
     // LOCK CONTEXT: caller holds g_arpLock (SpinLock), including the callable. Rust never takes it.
     // Each Rust borrow ends before invoking the C++ callable, which receives a local value. The
     // cursor resumes at the next entry slot, preserving original iteration order under the lock.
+    // A refused read ends iteration without publishing an entry or changing the table.
     template<class F> void ForEach(F f) const {
         uint32_t cursor = 0;
         while (cursor < Capacity) {
@@ -164,6 +167,13 @@ public:
     // this table. The canonical snapshot never reads Rust padding or exposes a Rust reference.
     bool SnapshotForTests(uint8_t* output, size_t capacity) const {
         return brook_rust_networking_arp_table_snapshot(StateView(), ShapeSelector, {output, capacity});
+    }
+#endif
+
+#if defined(BROOK_ARP_BOUNDARY_TEST)
+    // Host control feeds a returned mutation value through the real mirror-update path.
+    template<class Mutation> void ObserveMutationForTests(const Mutation& mutation) {
+        UpdateStats(mutation);
     }
 #endif
 

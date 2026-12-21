@@ -5,17 +5,10 @@
 
 use brook_shared::units::ByteCount::{ByteCount, SectorSize};
 
-use super::AhciCommandPlan::AhciCommandPlan;
-
-/// The WRITE DMA EXT command byte a write plan must carry (FIS byte 2).
-const WriteDmaExtCommand: u8 = 0x35;
-/// Largest transfer one PRDT entry describes.
-const MaximumPrdtBytes: u64 = 65536;
-const CommandByteIndex: usize = 2;
-const LbaByteIndexes: [usize; 6] = [4, 5, 6, 8, 9, 10];
-const SectorCountLowIndex: usize = 12;
-const SectorCountHighIndex: usize = 13;
-const BitsPerByte: u32 = 8;
+use super::AhciCommandPlan::{
+    AhciCommandPlan, BitsPerByte, CommandByteIndex, LbaByteIndexes, MaximumPrdtBytes,
+    SectorCountHighIndex, SectorCountLowIndex, WriteDmaExtCommand,
+};
 
 /// Whether `[offset, offset + bytes)` lies inside the extent `[start, start + extent)`, where the
 /// extent is non-empty, sector aligned and does not wrap the address space, and `bytes` is not zero.

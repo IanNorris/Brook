@@ -1,6 +1,7 @@
 //! The operator's TRIM request text: `dry-run` or `run`, then optionally a minimum and a maximum in
 //! decimal MiB, one newline at the end. An empty file is a dry run with the defaults. Rust twin of
 //! SsdTrimParseRequest in src/kernel/src/ssd_trim_plan.h (task #48).
+//! Concept: docs/os-concepts/ata-trim.md.
 #![forbid(unsafe_code)]
 
 /// The largest MiB value a request may name (524288 MiB, 512 GiB).

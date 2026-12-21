@@ -51,11 +51,11 @@ fn format_pci_identity(
     read: &mut impl FnMut(PciConfigOffset) -> u32,
 ) {
     text.string(b"pci ");
-    text.hex(u64::from(address.bus), 2);
+    text.hex(u64::from(address.bus), PciByteDigits);
     text.ch(b':');
-    text.hex(u64::from(address.device), 2);
+    text.hex(u64::from(address.device), PciByteDigits);
     text.ch(b'.');
-    text.hex(u64::from(address.function), 1);
+    text.hex(u64::from(address.function), PciFunctionDigits);
     text.ch(b' ');
     text.hex(
         u64::from(registers.vendor_device & PciWordMask),
@@ -67,7 +67,10 @@ fn format_pci_identity(
         PciWordDigits,
     );
     text.string(b" rev ");
-    text.hex(u64::from(registers.class_revision & PciByteMask), 2);
+    text.hex(
+        u64::from(registers.class_revision & PciByteMask),
+        PciByteDigits,
+    );
     text.string(b" class ");
     text.hex(
         u64::from(registers.class_revision >> PciByteBits),
@@ -80,7 +83,7 @@ fn format_pci_identity(
     );
     text.string(class_name.text());
     text.string(b" hdr ");
-    text.hex(u64::from(registers.header_type), 2);
+    text.hex(u64::from(registers.header_type), PciByteDigits);
     if header == PciEndpointHeader {
         let subsystem = read(PciSubsystemOffset);
         text.string(b" subsys ");
@@ -217,11 +220,17 @@ fn format_memory_window(text: &mut HwText<'_>, base: u64, limit: u64, digits: u3
 fn format_bridge_windows(text: &mut HwText<'_>, read: &mut impl FnMut(PciConfigOffset) -> u32) {
     let buses = read(PciBridgeBusNumbersOffset);
     text.string(b"  bridge pri ");
-    text.hex(u64::from(buses & PciByteMask), 2);
+    text.hex(u64::from(buses & PciByteMask), PciByteDigits);
     text.string(b" sec ");
-    text.hex(u64::from((buses >> PciByteBits) & PciByteMask), 2);
+    text.hex(
+        u64::from((buses >> PciByteBits) & PciByteMask),
+        PciByteDigits,
+    );
     text.string(b" sub ");
-    text.hex(u64::from((buses >> PciWordBits) & PciByteMask), 2);
+    text.hex(
+        u64::from((buses >> PciWordBits) & PciByteMask),
+        PciByteDigits,
+    );
     text.end();
 
     let io = read(PciBridgeIoWindowOffset);
@@ -350,11 +359,14 @@ fn format_pci_msi_x_capability(
     text.string(b" table bar");
     text.dec(u64::from(table & PciMsiXBarIndexMask));
     text.string(b"+");
-    text.hx(u64::from(table & !PciMsiXBarIndexMask), 0);
+    text.hx(u64::from(table & !PciMsiXBarIndexMask), PciUnpaddedDigits);
     text.string(b" pba bar");
     text.dec(u64::from(pending_bits & PciMsiXBarIndexMask));
     text.string(b"+");
-    text.hx(u64::from(pending_bits & !PciMsiXBarIndexMask), 0);
+    text.hx(
+        u64::from(pending_bits & !PciMsiXBarIndexMask),
+        PciUnpaddedDigits,
+    );
     if control & PciMsiXEnabled != 0 {
         text.string(b" enabled");
     } else {
@@ -392,11 +404,11 @@ fn format_pci_capabilities(
         let capability_id = header_word & PciByteMask;
         let control = header_word >> PciWordBits;
         text.string(b"  cap ");
-        text.hex(u64::from(pointer), 2);
+        text.hex(u64::from(pointer), PciByteDigits);
         text.ch(b' ');
         text.string(cap_name(capability_id).text());
         text.string(b" id ");
-        text.hex(u64::from(capability_id), 2);
+        text.hex(u64::from(capability_id), PciByteDigits);
         if capability_id == PciPowerManagementCapability {
             text.string(b" ver ");
             text.dec(u64::from(control & PciPowerManagementVersionMask));
@@ -471,7 +483,7 @@ fn format_resizable_bar_capability(
                 + ((control >> PciByteBits) & PciResizableBarCurrentSizeMask),
         ));
         text.string(b" supported_mask ");
-        text.hx(supported, 0);
+        text.hx(supported, PciUnpaddedDigits);
         let mut low_bit: Option<u32> = None;
         let mut high_bit: Option<u32> = None;
         for bit in 0..PciResizableBarSizeBitCount {

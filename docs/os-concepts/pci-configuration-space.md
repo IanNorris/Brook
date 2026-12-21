@@ -20,6 +20,10 @@ Nothing can be driven until it is found. Configuration space says who made the d
 - ACPI tables come from firmware and can be truncated or inconsistent. The MCFG parser skips entries whose end bus is below the start bus; the DMAR formatter stops at the first structure whose length is wrong and says where, rather than reading past it.
 - The text writer's capacity counts the terminator, so a buffer of N bytes holds at most N-1 characters.
 
+## Transcript replay at the inventory cutover
+
+The sans-I/O formatter repeats its bounded transcript on each requested register, preserving the C++ read order. Across up to 1600 requests the cumulative replay is quadratic, around 1.28 million replayed reads for a worst-case function. Task #61 measures this when the inventory caller is switched over, as recorded in the #137 review. No device access is needed for the hygiene task.
+
 ## References
 - Brook code that implements it: src/kernel/src/hw_inventory_format.h (C++), rust/kernel/src/diagnostics/hardware_inventory/ (HwText.rs, HwInventoryNames.rs, HwAcpiTables.rs), rust/kernel/src/exports/HwInventoryExports.rs and src/kernel/src/rust_facade/HwInventoryFormat.h (the pointer boundary).
 - Specification: PCI Local Bus Specification 3.0 and PCI Express Base Specification (configuration space, capabilities); ACPI Specification (MCFG); Intel VT-d Architecture Specification (the DMAR table).

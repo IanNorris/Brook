@@ -84,6 +84,12 @@
  */
 #define BrookRustWord64Bytes 8
 
+#define BrookRustExt2TrimBitmapBytes 4096
+
+#define BrookRustExt2TrimDescriptorBytes 32
+
+#define BrookRustExt2TrimUuidBytes 16
+
 /*
  The formatter needs the register at `offset` next.
  */
@@ -1333,7 +1339,7 @@ typedef struct {
   uint32_t inodes_per_group;
   uint32_t expected_free;
   uint8_t second_pass;
-  uint32_t group;
+  BrookRustExt2GroupNumber group;
   uint64_t free_blocks;
   BrookRustExt2TrimGroup plan;
   BrookRustFreeRunCursor run;
@@ -1354,7 +1360,7 @@ typedef struct {
   BrookRustExt2TrimScanCursor cursor;
   BrookRustExt2TrimAction action;
   BrookRustExt2TrimTarget target;
-  uint64_t offset;
+  BrookRustByteCount offset;
   uint32_t length;
   BrookRustTrimRange emit;
   BrookRustExt2TrimScanResult result;
@@ -1378,6 +1384,12 @@ typedef struct {
 } BrookRustHwTextStateIn;
 
 /*
+ A configuration space byte offset, dword aligned for every register the formatter reads. The
+ arithmetic wraps as the C++ `uint16_t` offsets did.
+ */
+typedef uint16_t BrookRustPciConfigOffset;
+
+/*
  One step of the PCI function formatter's replay: `action` is `PciFormatNeedRegister` (read the
  register at `offset`, append its value to the transcript, call again) or `PciFormatFinished`
  (keep `text` when it succeeded). A NeedRegister step's `text` is always refused.
@@ -1385,7 +1397,7 @@ typedef struct {
 typedef struct {
   BrookRustHwTextOutcome text;
   uint32_t action;
-  uint16_t offset;
+  BrookRustPciConfigOffset offset;
 } BrookRustHwPciFormatStep;
 
 /*
@@ -1713,7 +1725,7 @@ typedef struct {
  */
 typedef struct {
   uint32_t range_index;
-  uint64_t sectors_done;
+  BrookRustSectorCount sectors_done;
 } BrookRustTrimPayloadResume;
 
 /*

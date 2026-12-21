@@ -848,54 +848,29 @@ all users of that signature.
 
 ### 12.4 Stateful class: `ArpNeighborTable`
 
-A sketch: the attributes, doc and `# Safety` section are as in 12.2 and are
-omitted here only for length; copy 12.2, not this, as the template.
+The implementation is in `runtime/ForeignStates.rs` and
+`exports/ArpNeighborExports.rs`. `ArpTable` is the sealed zero-valid state type.
+Its `ForeignStateType` implementation pins `StateTypeLiteral` and
+`LayoutRevision`. `ArpStateBytes` and `ArpStateAlignment` describe the
+complete tagged storage, with compile-time size and alignment checks.
 
-```rust
-// runtime/ForeignStates.rs
-// SAFETY: ArpNeighborTableState is valid and empty when all-zero: entries are
-// integers and MAC byte arrays, state is the zero variant Free, slots hold
-// integers and OpaqueContext(usize), and there are no pointers or Drop.
-unsafe impl ForeignStateType for ArpNeighborTableState {
-    const StateTag: u64 = ArpNeighborTableStateTag;
-}
+`ArpNeighborTable` in the C++ facade owns a zero-initialized `StateStorage`,
+timing configuration and mirrored statistics. Each mutation lends a
+`ForeignStateBlock` and its `ShapeSelector` under the existing lock. Rust's
+`exclusive_state::<ArpTable>` and the selected-shape checks admit the borrow.
+`ArpLookupMutation`, `ArpBoolMutation`, `ArpPopMutation` and
+`ArpProbeMutation` carry an explicit `accepted` field. The facade's
+`UpdateStats` requires acceptance before publishing the mirrored statistics.
 
-// exports/ArpNeighborExports.rs (m1-port-arp-neighbor fills it in)
-pub unsafe extern "C" fn brook_rust_networking_arp_table_resolve(
-    storage: ForeignStateBlock, ip: Ipv4Address, now: Milliseconds, create: u8) -> ArpLookup {
-    let mut storage = storage;
-    // SAFETY: exclusive_state is sound because the facade passes its own
-    // state_ block (zeroed by its constexpr constructor, never copied, written
-    // only by Rust since; tag-checked here) and its caller holds g_arpLock,
-    // which serializes the table (net.cpp:201).
-    // FACADE: src/kernel/src/rust_facade/ArpNeighbor.h#Resolve
-    let Ok(table) = (unsafe { ForeignBoundary::exclusive_state::<ArpNeighborTableState>(&mut storage) })
-        else { return ArpLookup::failed() };
-    table.resolve(ip, now, create != 0)
-}
-```
+Read-only queries lend `ForeignStateView` and use
+`shared_state::<ArpTable>`. A refused shared view returns Free for Has,
+zero counts for Count and QueuedFrames, or a finished iteration for ForEach.
+These results report absence and never authorize a mutation. They preserve
+the existing read-only facade return types. Refusal is terminal for a
+mutating operation.
 
-```cpp
-// src/kernel/src/rust_facade/ArpNeighbor.h
-class ArpNeighborTable {
-public:
-    constexpr ArpNeighborTable() = default;    // keeps g_arpTable constant-initialized
-    ArpNeighborTable(const ArpNeighborTable&) = delete;
-    ArpNeighborTable& operator=(const ArpNeighborTable&) = delete;
-    // Caller holds g_arpLock (net.cpp:201).
-    Lookup Resolve(uint32_t ip, uint64_t now, bool create) {
-        return FromRust(brook_rust_networking_arp_table_resolve(
-            {state_, sizeof state_}, ip, now, create ? 1 : 0));
-    }
-private:
-    alignas(BrookRustArpNeighborTableStateAlignment)
-    unsigned char state_[BrookRustArpNeighborTableStateBytes] {};
-};
-```
-
-There is no initialize export: the zero block is the empty table, so the
-first `exclusive_state` stamps the tag and no Rust runs during static
-initialization.
+The zero block is the empty table, so the first accepted exclusive borrow
+stamps the tag and no Rust code runs during static initialization.
 
 ## Test-only crates outside rust/
 

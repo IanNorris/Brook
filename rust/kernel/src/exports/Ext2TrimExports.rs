@@ -16,6 +16,23 @@ use crate::file_systems::ext2::Ext2TrimScan::{
 use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes};
 use crate::storage::trim::TrimRange::TrimRange;
 
+// Fixed facade dimensions checked against the single admitted profile. Literal ABI values keep
+// the generated C macros self-contained rather than referring to unexported associated constants.
+pub const Ext2TrimBitmapBytes: usize = 4096;
+pub const Ext2TrimDescriptorBytes: usize = 32;
+pub const Ext2TrimUuidBytes: usize = 16;
+const _: () = assert!(
+    Ext2TrimBitmapBytes
+        == brook_shared::file_systems::ext2::Ext2OnDiskLayout::ClassicProfile::BlockBytes
+);
+const _: () = assert!(
+    Ext2TrimDescriptorBytes
+        == brook_shared::file_systems::ext2::Ext2OnDiskLayout::ClassicProfile::DescriptorBytes
+);
+const _: () = assert!(
+    Ext2TrimUuidBytes == brook_shared::file_systems::ext2::Ext2OnDiskLayout::IdentifierBytes
+);
+
 /// One group's check. When `succeeded` is false the plan is the empty plan.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +40,9 @@ pub struct Ext2TrimValidateResult {
     pub plan: Ext2TrimGroup,
     pub succeeded: bool,
 }
+
+const MaximumStepBytes: usize = 256;
+const _: () = assert!(size_of::<Ext2TrimValidateResult>() <= MaximumStepBytes);
 
 const ValidateRefused: Ext2TrimValidateResult = Ext2TrimValidateResult {
     plan: Ext2TrimGroup::empty(),

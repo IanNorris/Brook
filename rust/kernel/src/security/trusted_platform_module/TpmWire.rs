@@ -78,8 +78,25 @@ const ControlBytes: usize = 8;
 const ByteBits: u32 = 8;
 
 /// TPM manufacturer, firmware, permanent and lockout properties Brook may read.
+const ManufacturerProperty: u32 = 0x105;
+const Firmware1Property: u32 = 0x10b;
+const Firmware2Property: u32 = 0x10c;
+const PermanentProperty: u32 = 0x200;
+const StartupClearProperty: u32 = 0x201;
+const LockoutCounterProperty: u32 = 0x20e;
+const MaxAuthFailProperty: u32 = 0x20f;
+const LockoutIntervalProperty: u32 = 0x210;
+const LockoutRecoveryProperty: u32 = 0x211;
 const AllowedProperties: [u32; 9] = [
-    0x105, 0x10b, 0x10c, 0x200, 0x201, 0x20e, 0x20f, 0x210, 0x211,
+    ManufacturerProperty,
+    Firmware1Property,
+    Firmware2Property,
+    PermanentProperty,
+    StartupClearProperty,
+    LockoutCounterProperty,
+    MaxAuthFailProperty,
+    LockoutIntervalProperty,
+    LockoutRecoveryProperty,
 ];
 
 /// Outcome of checking a response; the numbers match the C++ `TpmResult` enumerators this code uses.

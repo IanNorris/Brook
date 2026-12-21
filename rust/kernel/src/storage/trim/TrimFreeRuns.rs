@@ -3,6 +3,7 @@
 //! TrimVisitCommonFreeRuns in src/kernel/src/ssd_trim_plan.h (task #48). The walk is a step
 //! function: each call returns the next run and the cursor to resume from, so the caller emits
 //! each run itself.
+//! Concept: docs/os-concepts/ata-trim.md.
 #![forbid(unsafe_code)]
 
 /// Bits in a bitmap byte.
@@ -15,6 +16,9 @@ pub struct FreeRunCursor {
     pub next_block: u32,
     pub run_start: u32,
 }
+
+const MaximumCursorBytes: usize = 256;
+const _: () = assert!(size_of::<FreeRunCursor>() <= MaximumCursorBytes);
 
 /// One step of the walk: a run to emit with the cursor after it, or the end of the bitmap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

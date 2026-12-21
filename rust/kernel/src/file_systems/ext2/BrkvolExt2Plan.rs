@@ -70,6 +70,10 @@ pub struct BrkvolExt2PlanOutcome {
     pub succeeded: bool,
 }
 
+const MaximumPlanBytes: usize = 256;
+const _: () = assert!(size_of::<BrkvolExt2Layout>() <= MaximumPlanBytes);
+const _: () = assert!(size_of::<BrkvolExt2PlanOutcome>() <= MaximumPlanBytes);
+
 /// Chooses the largest admissible geometry that fits in `bytes`, with `inodes_per_group` inodes in
 /// each group. The caller stores `layout.blocks * 4096` as the BRKVOL data size, so the ext2 size and
 /// the volume size agree exactly.

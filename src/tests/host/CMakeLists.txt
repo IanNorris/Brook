@@ -2367,6 +2367,10 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ext2_trim_plan PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_trim_plan"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_ext2_trim_plan_edges
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_trim_plan_edges/main.cpp"
+        GOLDEN ext2_trim_plan_edges)
+    target_compile_options(parity_ext2_trim_plan_edges PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_ext2_trim_plan_multigroup
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_trim_plan_multigroup/main.cpp"
         GOLDEN ext2_trim_plan_multigroup)

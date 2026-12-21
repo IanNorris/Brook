@@ -105,7 +105,7 @@ pub struct Ext2TrimScanCursor {
     pub inodes_per_group: u32,
     pub expected_free: u32,
     pub second_pass: u8,
-    pub group: u32,
+    pub group: Ext2GroupNumber,
     pub free_blocks: u64,
     pub plan: Ext2TrimGroup,
     pub run: FreeRunCursor,
@@ -122,11 +122,13 @@ pub struct Ext2TrimAdvance {
     pub cursor: Ext2TrimScanCursor,
     pub action: Ext2TrimAction,
     pub target: Ext2TrimTarget,
-    pub offset: u64,
+    pub offset: ByteCount,
     pub length: u32,
     pub emit: TrimRange,
     pub result: Ext2TrimScanResult,
 }
+
+const _: () = assert!(size_of::<Ext2TrimAdvance>() <= MaximumCursorBytes);
 
 impl Ext2TrimScanCursor {
     fn geometry(&self) -> Ext2Geometry {
@@ -159,7 +161,7 @@ pub fn begin(partition: TrimRange, minimum_blocks: u32) -> Ext2TrimScanCursor {
         inodes_per_group: 0,
         expected_free: 0,
         second_pass: 0,
-        group: 0,
+        group: Ext2GroupNumber::new(0),
         free_blocks: 0,
         plan: Ext2TrimGroup::empty(),
         run: FreeRunCursor::default(),
@@ -172,7 +174,7 @@ fn finish(mut cursor: Ext2TrimScanCursor, result: Ext2TrimScanResult) -> Ext2Tri
         cursor,
         action: Ext2TrimAction::Finish,
         target: Ext2TrimTarget::Superblock,
-        offset: 0,
+        offset: ByteCount::new(0),
         length: 0,
         emit: TrimRange::new(0, 0),
         result,
@@ -182,7 +184,7 @@ fn finish(mut cursor: Ext2TrimScanCursor, result: Ext2TrimScanResult) -> Ext2Tri
 fn read(
     cursor: Ext2TrimScanCursor,
     target: Ext2TrimTarget,
-    offset: u64,
+    offset: ByteCount,
     length: u32,
 ) -> Ext2TrimAdvance {
     Ext2TrimAdvance {
@@ -201,7 +203,7 @@ fn emit(cursor: Ext2TrimScanCursor, range: TrimRange) -> Ext2TrimAdvance {
         cursor,
         action: Ext2TrimAction::Emit,
         target: Ext2TrimTarget::Superblock,
-        offset: 0,
+        offset: ByteCount::new(0),
         length: 0,
         emit: range,
         result: Ext2TrimScanResult::Ok,
@@ -210,7 +212,7 @@ fn emit(cursor: Ext2TrimScanCursor, range: TrimRange) -> Ext2TrimAdvance {
 
 /// Starts reading the descriptor of the cursor's group, or moves to the next pass or the end.
 fn begin_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
-    if u64::from(cursor.group) >= u64::from(cursor.groups.get()) {
+    if u64::from(cursor.group.get()) >= u64::from(cursor.groups.get()) {
         if cursor.free_blocks != u64::from(cursor.expected_free) {
             return finish(cursor, Ext2TrimScanResult::Invalid);
         }
@@ -218,7 +220,7 @@ fn begin_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
             return finish(cursor, Ext2TrimScanResult::Ok);
         }
         cursor.second_pass = 1;
-        cursor.group = 0;
+        cursor.group = Ext2GroupNumber::new(0);
         cursor.free_blocks = 0;
         return begin_group(cursor);
     }
@@ -226,7 +228,8 @@ fn begin_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
         .get()
         .checked_mul(DescriptorTableBlock)
         .and_then(|table| {
-            table.checked_add(u64::from(cursor.group).checked_mul(u64::from(DescriptorBytes))?)
+            table
+                .checked_add(u64::from(cursor.group.get()).checked_mul(u64::from(DescriptorBytes))?)
         })
     else {
         return finish(cursor, Ext2TrimScanResult::Invalid);
@@ -235,7 +238,7 @@ fn begin_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
     read(
         cursor,
         Ext2TrimTarget::Descriptor,
-        descriptor_table,
+        ByteCount::new(descriptor_table),
         DescriptorBytes,
     )
 }
@@ -265,7 +268,7 @@ fn on_superblock(
 }
 
 fn on_descriptor(mut cursor: Ext2TrimScanCursor, descriptor: &[u8]) -> Ext2TrimAdvance {
-    let group = Ext2GroupNumber::new(cursor.group);
+    let group = cursor.group;
     if !group_descriptor_valid(
         cursor.geometry(),
         group,
@@ -282,11 +285,16 @@ fn on_descriptor(mut cursor: Ext2TrimScanCursor, descriptor: &[u8]) -> Ext2TrimA
         return finish(cursor, Ext2TrimScanResult::Invalid);
     };
     cursor.phase = Ext2TrimPhase::AwaitingBitmap as u32;
-    read(cursor, Ext2TrimTarget::Bitmap, offset, BitmapReadBytes)
+    read(
+        cursor,
+        Ext2TrimTarget::Bitmap,
+        ByteCount::new(offset),
+        BitmapReadBytes,
+    )
 }
 
 fn on_bitmap(mut cursor: Ext2TrimScanCursor, descriptor: &[u8], bitmap: &[u8]) -> Ext2TrimAdvance {
-    let group = Ext2GroupNumber::new(cursor.group);
+    let group = cursor.group;
     let Some(plan) = validate_group(
         cursor.geometry(),
         cursor.partition,
@@ -311,7 +319,7 @@ fn on_bitmap(mut cursor: Ext2TrimScanCursor, descriptor: &[u8], bitmap: &[u8]) -
 }
 
 fn next_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
-    match cursor.group.checked_add(1) {
+    match cursor.group.next() {
         Some(group) => {
             cursor.group = group;
             begin_group(cursor)
@@ -323,7 +331,7 @@ fn next_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
 /// Walks the emitting pass of the current group: the next run, checked against the group's
 /// reserved ranges, or the end of the group.
 fn emit_next(cursor: Ext2TrimScanCursor, bitmap: &[u8]) -> Ext2TrimAdvance {
-    let Some(group_begin) = u64::from(cursor.group).checked_mul(GroupBlocks) else {
+    let Some(group_begin) = u64::from(cursor.group.get()).checked_mul(GroupBlocks) else {
         return finish(cursor, Ext2TrimScanResult::Invalid);
     };
     let Some(remaining) = u64::from(cursor.blocks.get()).checked_sub(group_begin) else {
@@ -393,7 +401,7 @@ pub fn advance(
             read(
                 cursor,
                 Ext2TrimTarget::Superblock,
-                Ext2Format::SuperblockDiskOffset.get(),
+                Ext2Format::SuperblockDiskOffset,
                 SuperblockReadBytes,
             )
         }
@@ -516,7 +524,7 @@ mod tests {
             cursor = step.cursor;
             match step.action {
                 Ext2TrimAction::Read => {
-                    let start = step.offset as usize;
+                    let start = step.offset.get() as usize;
                     let Some(source) = disk.get(start..start + step.length as usize) else {
                         return (Ext2TrimScanResult::IoError, emitted);
                     };
@@ -607,7 +615,7 @@ mod tests {
         let step = advance(begin(TestPartition, 1), &[], &[], &[], &[]);
         assert_eq!(step.action, Ext2TrimAction::Read);
         assert_eq!(step.target, Ext2TrimTarget::Superblock);
-        assert_eq!(step.offset, 1024);
+        assert_eq!(step.offset, ByteCount::new(1024));
         assert_eq!(step.length, SuperblockReadBytes);
         assert_eq!(step.cursor.phase, Ext2TrimPhase::AwaitingSuperblock as u32);
     }

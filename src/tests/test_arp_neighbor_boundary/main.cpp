@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "brook_rust.h"
+#define BROOK_ARP_BOUNDARY_TEST 1
 #include "rust_facade/ArpNeighbor.h"
 
 int main() {
@@ -39,13 +40,19 @@ int main() {
     // The facade uses this same check before publishing any mutating result.
     // Keep the valid control in the parent and expect the ordinary refusal to
     // abort a child process without generating a core file.
-    brook::rust_facade::RequireArpMutationAccepted(resolve.accepted);
+    using TestTable = brook::rust_facade::ArpNeighborTable<BrookRustArpSmallCapacity,
+        BrookRustArpSmallQueueSlots, BrookRustArpSmallPerNeighbor, BrookRustArpSmallFrameMax>;
+    TestTable owner;
+    owner.ObserveMutationForTests(resolve);
+    assert(owner.Stats().requests == resolve.stats.requests);
+    const auto ordinaryRefused = brook_rust_networking_arp_table_flush({nullptr, 0}, small);
+    assert(!ordinaryRefused.accepted);
     const pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
         const rlimit noCore{0, 0};
         assert(setrlimit(RLIMIT_CORE, &noCore) == 0);
-        brook::rust_facade::RequireArpMutationAccepted(refused.accepted);
+        owner.ObserveMutationForTests(ordinaryRefused);
         _exit(0);
     }
     int status = 0;

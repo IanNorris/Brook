@@ -32,6 +32,9 @@ pub struct AhciPlanOutcome {
     pub succeeded: bool,
 }
 
+const MaximumPlanBytes: usize = 256;
+const _: () = assert!(size_of::<AhciPlanOutcome>() <= MaximumPlanBytes);
+
 /// The MSI register layout, valid only when `succeeded`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -24,6 +24,8 @@ const VarPackageOp: u8 = 0x13;
 const MethodOp: u8 = 0x14;
 const ExternalOp: u8 = 0x15;
 const DualNamePrefix: u8 = 0x2e;
+const SingleNameSegments: u8 = 1;
+const DualNameSegments: u8 = 2;
 const MultiNamePrefix: u8 = 0x2f;
 const ExtOpPrefix: u8 = 0x5b;
 const RootChar: u8 = 0x5c;
@@ -265,7 +267,7 @@ fn name_path(aml: &mut AmlReader, scope_in: AmlPath, scope_lookup: bool) -> Opti
             anchored = true;
         }
     }
-    let mut segments: u8 = 1;
+    let mut segments = SingleNameSegments;
     match aml.peek() {
         NullName => {
             if !scope_lookup || !anchored || !aml.skip(1) {
@@ -277,7 +279,7 @@ fn name_path(aml: &mut AmlReader, scope_in: AmlPath, scope_lookup: bool) -> Opti
             if !aml.skip(1) {
                 return None;
             }
-            segments = 2;
+            segments = DualNameSegments;
         }
         MultiNamePrefix => {
             if !aml.skip(1) {

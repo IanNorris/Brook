@@ -17,6 +17,7 @@ use crate::diagnostics::hardware_inventory::HwInventoryNames::{
     NameBytes, cap_name, ext_cap_name, memory_type_name, pci_class_name, pcie_type_name,
 };
 use crate::diagnostics::hardware_inventory::HwPciFunction::PciFunctionAddress;
+use crate::diagnostics::hardware_inventory::HwPciRegisters::PciConfigOffset;
 use crate::diagnostics::hardware_inventory::HwPciTranscript::{PciFormatStep, replay_pci_function};
 use crate::diagnostics::hardware_inventory::HwText::{HwText, HwTextState};
 use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes, ForeignBytesMut};
@@ -358,8 +359,12 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_format_dmar(
 pub struct HwPciFormatStep {
     pub text: HwTextOutcome,
     pub action: u32,
-    pub offset: u16,
+    pub offset: PciConfigOffset,
 }
+
+// Value-state steps stay within the reviewed stack-size limit.
+const MaximumStepBytes: usize = 256;
+const _: () = assert!(size_of::<HwPciFormatStep>() <= MaximumStepBytes);
 
 /// The formatter needs the register at `offset` next.
 pub const PciFormatNeedRegister: u32 = 0;
@@ -371,7 +376,7 @@ fn refused_pci_step(state: HwTextStateIn) -> HwPciFormatStep {
     HwPciFormatStep {
         text: refused(state),
         action: PciFormatFinished,
-        offset: 0,
+        offset: PciConfigOffset::new(0),
     }
 }
 
@@ -443,12 +448,12 @@ pub unsafe extern "C" fn brook_rust_diagnostics_hw_inventory_format_pci_function
                 succeeded: true,
             },
             action: PciFormatFinished,
-            offset: 0,
+            offset: PciConfigOffset::new(0),
         },
         Ok(PciFormatStep::NeedRegister(offset)) => HwPciFormatStep {
             text: refused(state),
             action: PciFormatNeedRegister,
-            offset: offset.get(),
+            offset,
         },
         Err(_) => refused_pci_step(state),
     }

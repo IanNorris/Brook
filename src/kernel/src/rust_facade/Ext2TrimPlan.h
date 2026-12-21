@@ -17,9 +17,9 @@ namespace brook::rust_facade {
 
 // The lent buffers are C++ arrays of exactly these sizes; they are the admitted classic profile
 // (Ext2OnDiskLayout::ClassicProfile: a 4096-byte block, a 32-byte descriptor, a 16-byte identity).
-constexpr uint32_t Ext2TrimBitmapBytes = 4096;
-constexpr uint32_t Ext2TrimDescriptorBytes = 32;
-constexpr size_t Ext2TrimUuidBytes = 16;
+constexpr uint32_t Ext2TrimBitmapBytes = BrookRustExt2TrimBitmapBytes;
+constexpr uint32_t Ext2TrimDescriptorBytes = BrookRustExt2TrimDescriptorBytes;
+constexpr size_t Ext2TrimUuidBytes = BrookRustExt2TrimUuidBytes;
 
 static_assert(Ext2TrimMaximumReservedRanges == BrookRustMaximumReservedRanges,
               "ext2 TRIM reserved range capacity must match across the facade");
@@ -52,8 +52,9 @@ inline bool Ext2TrimValidateGroup(const LargeExt2Geometry& geometry, TrimRange p
 }
 
 // The scan reads the superblock (1024 bytes at byte 1024), then each group's descriptor and bitmap,
-// twice; the read trace is the original's. The scan scratch is zero-filled on entry, so every byte
-// Rust reads is initialised memory.
+// twice; the read trace is the original's. Zero-filling on entry also prepares the initially
+// unused buffers for the Rust loans. cryptvol.cpp supplies fresh scratch, consumes only the
+// read/emit callbacks and result, and frees it immediately; it never inspects untouched scratch.
 template<class Read, class Emit>
 Ext2TrimScanResult Ext2TrimScanClean(TrimRange partition, const uint8_t* uuid, uint32_t minBlocks,
                                      Ext2TrimScan& scratch, Read read, Emit emit) {

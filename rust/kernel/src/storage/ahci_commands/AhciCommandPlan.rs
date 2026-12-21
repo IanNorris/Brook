@@ -18,7 +18,7 @@ const CommandBit: u8 = 0x80;
 /// ATA command bytes.
 const IdentifyDeviceCommand: u8 = 0xec;
 const ReadDmaExtCommand: u8 = 0x25;
-const WriteDmaExtCommand: u8 = 0x35;
+pub(super) const WriteDmaExtCommand: u8 = 0x35;
 const FlushCacheExtCommand: u8 = 0xea;
 /// FIS byte 7: the device register selects LBA addressing.
 const LbaDeviceRegister: u8 = 0x40;
@@ -27,7 +27,7 @@ const CommandFisWords: u16 = 5;
 /// Command header flag: the data moves from host to device.
 const WriteFlag: u16 = 1 << 6;
 /// Largest transfer one PRDT entry describes.
-const MaximumPrdtBytes: u64 = 65536;
+pub(super) const MaximumPrdtBytes: u64 = 65536;
 /// DMA addresses and lengths are 16-bit aligned.
 const DmaWordBytes: u64 = 2;
 /// The 32-bit DMA window: addresses above it need 64-bit DMA.
@@ -36,15 +36,15 @@ const DmaWindow32Last: u64 = 0xffff_ffff;
 const MaximumTransferSectors: u64 = MaximumPrdtBytes / SectorSize.get();
 /// LBA48 addresses are 48 bits wide.
 const LbaLimit: u64 = 1 << 48;
-const BitsPerByte: u32 = 8;
+pub(super) const BitsPerByte: u32 = 8;
 /// The high half of a 64-bit DMA address starts at this bit.
 const HighWordShift: u32 = 32;
 /// FIS byte positions.
-const CommandByteIndex: usize = 2;
-const LbaByteIndexes: [usize; 6] = [4, 5, 6, 8, 9, 10];
+pub(super) const CommandByteIndex: usize = 2;
+pub(super) const LbaByteIndexes: [usize; 6] = [4, 5, 6, 8, 9, 10];
 const DeviceByteIndex: usize = 7;
-const SectorCountLowIndex: usize = 12;
-const SectorCountHighIndex: usize = 13;
+pub(super) const SectorCountLowIndex: usize = 12;
+pub(super) const SectorCountHighIndex: usize = 13;
 
 /// The plan. Layout matches the C++ `AhciReadPlan` (36 bytes), so the facade can pass it by value.
 #[repr(C)]
@@ -59,6 +59,9 @@ pub struct AhciCommandPlan {
 }
 
 /// The all-zero plan the C++ planners start from.
+const MaximumPlanBytes: usize = 256;
+const _: () = assert!(size_of::<AhciCommandPlan>() <= MaximumPlanBytes);
+
 pub const EmptyPlan: AhciCommandPlan = AhciCommandPlan {
     fis: [0; FisBytes],
     command_flags: 0,

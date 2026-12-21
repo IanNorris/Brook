@@ -30,8 +30,8 @@ impl TrimRange {
     }
 
     /// The first sector past the range, or None when the sum overflows.
-    pub fn end(self) -> Option<u64> {
-        self.lba.get().checked_add(self.sectors.get())
+    pub fn end(self) -> Option<LogicalBlockAddress> {
+        self.lba.checked_add(self.sectors)
     }
 
     /// Whether the range is non-empty and wholly inside `bounds`. The bounds themselves must be
@@ -59,7 +59,7 @@ impl TrimRange {
         if !self.inside(partition) {
             return false;
         }
-        let (Some(own_end), lba) = (self.end(), self.lba.get()) else {
+        let (Some(own_end), lba) = (self.end(), self.lba) else {
             return false;
         };
         for exclusion in reserved {
@@ -69,7 +69,7 @@ impl TrimRange {
             if !exclusion.inside(WholeDevice) {
                 return false;
             }
-            let (Some(excluded_end), excluded_lba) = (exclusion.end(), exclusion.lba.get()) else {
+            let (Some(excluded_end), excluded_lba) = (exclusion.end(), exclusion.lba) else {
                 return false;
             };
             if lba < excluded_end && excluded_lba < own_end {

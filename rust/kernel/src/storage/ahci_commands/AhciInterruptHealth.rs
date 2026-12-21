@@ -2,6 +2,7 @@
 //! while sleeping waiters observe their interrupt: a command that completed while its waiter slept
 //! a whole safety tick without any interrupt counts as a miss, and `MissLimit` consecutive misses
 //! revert to polling for good. A still-busy timeout (a long flush) is not a miss.
+//! Concept: docs/os-concepts/ahci-command-lists.md.
 #![forbid(unsafe_code)]
 
 /// Consecutive misses after which interrupt mode is abandoned.

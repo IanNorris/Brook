@@ -3,12 +3,15 @@
 //! function (sans-IO): each call fills one payload into the caller's scratch and returns where the
 //! next one starts, so the caller submits it. Rust twin of TrimVisitPayloads in
 //! src/kernel/src/ssd_trim_plan.h (task #48).
+//! Concept: docs/os-concepts/ata-trim.md.
 #![forbid(unsafe_code)]
 
 use super::TrimAtaPlan::{
     TrimEntryBytes, TrimEntryMaxSectors, TrimPayloadBlockBytes, encode_entry,
 };
 use super::TrimRange::TrimRange;
+use brook_shared::units::LogicalBlockAddress::LogicalBlockAddress;
+use brook_shared::units::SectorCount::SectorCount;
 
 /// Entries per payload block: 64 eight-byte entries fill one 512-byte block.
 pub const TrimEntriesPerBlock: u32 = (TrimPayloadBlockBytes / TrimEntryBytes) as u32;
@@ -20,11 +23,22 @@ const RecordFieldBytes: usize = 8;
 /// Where the walk resumes: range `range_index` of the list, with `sectors_done` of it already
 /// encoded. Plain data, carried by value between steps.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrimPayloadResume {
     pub range_index: u32,
-    pub sectors_done: u64,
+    pub sectors_done: SectorCount,
 }
+
+impl Default for TrimPayloadResume {
+    fn default() -> Self {
+        Self {
+            range_index: 0,
+            sectors_done: SectorCount::new(0),
+        }
+    }
+}
+const MaximumResumeBytes: usize = 256;
+const _: () = assert!(size_of::<TrimPayloadResume>() <= MaximumResumeBytes);
 
 /// One step: a full or final payload of `blocks` blocks with the resume point after it, or the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,12 +95,10 @@ pub fn plan_payloads(
 ) -> Option<u16> {
     let blocks = payload_blocks(scratch_bytes, identify_limit)?;
     let count = range_count(records)?;
-    let mut previous_end = 0u64;
+    let mut previous_end = LogicalBlockAddress::new(0);
     for index in 0..count {
         let range = range_at(records, index)?;
-        if range.lba.get() < previous_end
-            || !range.allowed(partition, reserved_iter(reserved_records))
-        {
+        if range.lba < previous_end || !range.allowed(partition, reserved_iter(reserved_records)) {
             return None;
         }
         previous_end = range.end()?;
@@ -120,18 +132,18 @@ pub fn next_payload(
     let mut done = resume.sectors_done;
     while index < count {
         let range = range_at(records, index)?;
-        let mut lba = range.lba.get().checked_add(done)?;
-        let mut remaining = range.sectors.get().checked_sub(done)?;
-        while remaining > 0 {
-            let sectors = remaining.min(TrimEntryMaxSectors);
-            let entry = encode_entry(TrimRange::new(lba, sectors))?;
+        let mut lba = range.lba.checked_add(done)?;
+        let mut remaining = range.sectors.checked_sub(done)?;
+        while remaining.get() > 0 {
+            let sectors = SectorCount::new(remaining.get().min(TrimEntryMaxSectors));
+            let entry = encode_entry(TrimRange { lba, sectors })?;
             let at = usize::try_from(used).ok()?.checked_mul(TrimEntryBytes)?;
             scratch
                 .get_mut(at..at.checked_add(TrimEntryBytes)?)?
                 .copy_from_slice(&entry);
             used += 1;
             lba = lba.checked_add(sectors)?;
-            remaining -= sectors;
+            remaining = remaining.checked_sub(sectors)?;
             done = done.checked_add(sectors)?;
             if used == capacity {
                 return Some(TrimPayloadStep::Submit {
@@ -144,7 +156,7 @@ pub fn next_payload(
             }
         }
         index += 1;
-        done = 0;
+        done = SectorCount::new(0);
     }
     if used == 0 {
         return Some(TrimPayloadStep::Finished);
@@ -157,7 +169,7 @@ pub fn next_payload(
         blocks: u16::try_from(final_blocks).ok()?,
         next: TrimPayloadResume {
             range_index: count,
-            sectors_done: 0,
+            sectors_done: SectorCount::new(0),
         },
     })
 }
@@ -230,6 +242,13 @@ mod tests {
         assert_eq!(payload_blocks(0, 4), None);
         assert_eq!(payload_blocks(1024, 0), None);
         assert_eq!(payload_blocks(1536, 9), Some(3));
+        assert_eq!(
+            payload_blocks(
+                (usize::from(u16::MAX) + 1) * TrimPayloadBlockBytes,
+                u16::MAX
+            ),
+            Some(u16::MAX)
+        );
     }
 
     #[test]

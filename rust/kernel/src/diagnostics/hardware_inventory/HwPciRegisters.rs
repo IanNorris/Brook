@@ -7,6 +7,7 @@
 
 /// A configuration space byte offset, dword aligned for every register the formatter reads. The
 /// arithmetic wraps as the C++ `uint16_t` offsets did.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PciConfigOffset(u16);
 
@@ -56,6 +57,9 @@ pub(crate) const PciByteMask: u32 = 0xff;
 pub(crate) const PciWordMask: u32 = 0xffff;
 /// Hex digits the formatter prints a 16-bit word with, a 24-bit class code, and a 12-bit extended
 /// capability offset.
+pub(crate) const PciByteDigits: u32 = 2;
+pub(crate) const PciFunctionDigits: u32 = 1;
+pub(crate) const PciUnpaddedDigits: u32 = 0;
 pub(crate) const PciWordDigits: u32 = 4;
 pub(crate) const PciClassDigits: u32 = 6;
 pub(crate) const PciExtendedOffsetDigits: u32 = 3;

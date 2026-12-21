@@ -67,6 +67,8 @@ inline bool AhciPlanTrim(AhciReadPlan& out, uint16_t payloadBlocks, uint16_t ide
 //
 // The scratch is zero-filled before it is lent, so every byte Rust may write is initialised memory.
 // Only bytes of a payload that Rust reports as submitted are ever read by the submitter.
+// ahci_readonly.cpp consumes the reported blocks in the submit callback, and does not inspect
+// the scratch tail or the scratch after the loop. The original left that unused tail untouched.
 template<class Submit>
 bool TrimVisitPayloads(const TrimRange* ranges, uint32_t count, TrimRange partition,
                        const TrimRange* reserved, uint32_t reservedCount, uint8_t* scratch,

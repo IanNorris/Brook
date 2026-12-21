@@ -13,7 +13,10 @@ use crate::storage::trim::TrimPayloadPlan::{
     TrimPayloadResume, TrimPayloadStep, next_payload, plan_payloads,
 };
 use crate::storage::trim::TrimRange::TrimRange;
-use crate::storage::trim::TrimRequest::{SsdTrimRequest, parse_request};
+use crate::storage::trim::TrimRequest::{
+    DefaultMinimumMiB, SsdTrimRequest, WholePartitionMiB, parse_request,
+};
+use brook_shared::units::SectorCount::SectorCount;
 
 /// A parsed request. When `succeeded` is false the fields are the defaults the C++ resets to.
 #[repr(C)]
@@ -51,10 +54,14 @@ pub struct SsdTrimPayloadNextResult {
     pub succeeded: bool,
 }
 
+const MaximumStepBytes: usize = 256;
+const _: () = assert!(size_of::<SsdTrimPlanResult>() <= MaximumStepBytes);
+const _: () = assert!(size_of::<SsdTrimPayloadNextResult>() <= MaximumStepBytes);
+
 const RequestRefused: SsdTrimRequestResult = SsdTrimRequestResult {
     run: false,
-    minimum_mib: 1,
-    maximum_mib: 0,
+    minimum_mib: DefaultMinimumMiB,
+    maximum_mib: WholePartitionMiB,
     succeeded: false,
 };
 
@@ -72,7 +79,7 @@ const NextRefused: SsdTrimPayloadNextResult = SsdTrimPayloadNextResult {
     blocks: 0,
     next: TrimPayloadResume {
         range_index: 0,
-        sectors_done: 0,
+        sectors_done: SectorCount::new(0),
     },
     finished: false,
     succeeded: false,

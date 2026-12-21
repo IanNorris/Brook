@@ -1,0 +1,74 @@
+// Declared difference (pending the #154 review receipt): an absent reserved-list pointer with
+// nonzero count and no ranges is refused by the Rust boundary. C++ completes without submitting.
+// All other inputs, including all submitted bytes' SHA-256 digests, compare exactly.
+#include "TrimEdgesCorpus.h"
+#include "Parity.h"
+#include "rust_facade/SsdTrimPlan.h"
+
+using namespace brook::trim_edges;
+using brook::parity::Bytes;
+using brook::TrimRange;
+
+namespace {
+struct RustImpl {
+    static bool Inside(TrimRange range,TrimRange bounds) {
+        return brook::rust_facade::TrimRangeInside(range,bounds);
+    }
+    template<class Submit> static bool Payload(const Spec& s,uint8_t* scratch,Submit submit) {
+        return brook::rust_facade::TrimVisitPayloads(s.hasRange?&s.range:nullptr,s.hasRange?1:0,s.bounds,
+            s.nullReserved?nullptr:&s.reserved,s.reservedCount,scratch,s.scratchBytes,s.identifyLimit,submit);
+    }
+};
+Outcome WithDeclaredDeviations(const Spec& s,Outcome original) {
+    if (s.kind==Kind::Payload && !s.hasRange && s.nullReserved && s.reservedCount!=0) {
+        if (!original.accepted || !original.submitted.empty())
+            brook::parity::Fail("null-reserved empty-plan deviation no longer matches original");
+        original.accepted=false;
+    }
+    return original;
+}
+Spec DecodeSpec(brook::parity::RecordReader& reader) {
+    Spec s;
+    const uint8_t kind=reader.U8();
+    if (kind>uint8_t(Kind::Payload)) brook::parity::Fail("unknown TRIM edge case");
+    s.kind=Kind(kind);
+    s.range={reader.U64(),reader.U64()};
+    s.bounds={reader.U64(),reader.U64()};
+    s.reserved={reader.U64(),reader.U64()};
+    s.hasRange=reader.Bool(); s.nullReserved=reader.Bool();
+    s.reservedCount=reader.U32(); s.scratchBytes=reader.U32();
+    s.identifyLimit=uint16_t(reader.U32());
+    if (s.reservedCount>1 || s.scratchBytes>WideScratch) brook::parity::Fail("TRIM edge corpus bounds");
+    return s;
+}
+void Compare(brook::parity::ParityRun& run) {
+    const auto compare=[&](const Spec& s) {
+        CHECK_PARITY(run,Inputs(s),Encode(s,WithDeclaredDeviations(s,Run<CppImpl>(s))),Encode(s,Run<RustImpl>(s)));
+    };
+    ForEachFixed(compare);
+    ForEachLive(brook::parity::CaseCount(),compare);
+}
+Record Replay(const Bytes& golden) {
+    brook::parity::RecordReader reader(golden);
+    const Spec s=DecodeSpec(reader);
+    return Encode(s,Run<RustImpl>(s));
+}
+Record GoldenWithDeclaredDeviations(const Bytes& golden) {
+    brook::parity::RecordReader reader(golden);
+    const Spec s=DecodeSpec(reader);
+    Outcome original;
+    original.accepted=reader.Bool();
+    const uint32_t count=reader.U32();
+    if (count>2) brook::parity::Fail("TRIM edge payload count");
+    for (uint32_t i=0;i<count;++i) {
+        Submission sub{uint16_t(reader.U32()),{}};
+        for (unsigned j=0;j<64;++j) sub.digest.push_back(char(reader.U8()));
+        original.submitted.push_back(sub);
+    }
+    if (Encode(s,original).Bytes()!=golden) brook::parity::Fail("TRIM edge record roundtrip");
+    return Encode(s,WithDeclaredDeviations(s,original));
+}
+}
+int main(int argc,char** argv) {
+    return brook::parity::Main(argc,argv,{"ext2_trim_plan_edges",Compare,Replay},GoldenWithDeclaredDeviations);
+}

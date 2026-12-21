@@ -107,7 +107,10 @@ belong to your task. `portdb` is the coordination CLI from the worker prompt
   Regenerate the header: `scripts/check_rust_interface_header.sh --update`.
   - Result convention: a `repr(C)` struct returned by value with the status
     field last: `succeeded: bool` for plain success or failure, or a
-    `repr(i32)` `outcome` enum when the caller acts on the reason. Never both.
+    `repr(i32)` `outcome` enum when the caller acts on the reason. Never both
+    as status fields. `StrictGptHeaderOutcome` is an existing exception in
+    shape: `header_decoded` reports whether the original populated the output
+    header independently of its authoritative `result` status.
   - `bool` and enums cross only from Rust to C++. Values coming from C++ are
     taken as `u8`/`i32` (or unit types) and validated in Rust.
 - Register each export, pointing `--line` at the `#[unsafe(no_mangle)]` line
@@ -273,6 +276,11 @@ Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
   task's tier: the merge queue refuses any change inside a parity test that
   declares deviations, before or after the change, until a receipt is in
   (#118).
+- Reviewed hardening deviations from the #137 hygiene review: TPM `parse_response`
+  requires a 12-byte or 22-byte supported command; strict GPT
+  `check_copies` refuses an entry size below 128 bytes when entries exist. Both refuse an
+  out-of-contract input before interpreting its contents. The existing valid
+  parity records and caller outputs remain unchanged.
 - Facade mutants, by hand, each failing compare and replay, with the counts in
   the commit message: length + 1, length - 1, buffer dropped (null, 0), and
   for out-buffers a write on failure and a wrong capacity. For C strings
