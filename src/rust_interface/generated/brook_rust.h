@@ -103,6 +103,8 @@
  */
 #define BrookRustRouteReplyMaximumInterfaces 8
 
+#define BrookRustVolumeSealOutputBytes 256
+
 /*
  Result code for a layout the format refuses, as the C++ returns it: -EINVAL.
  */
@@ -427,6 +429,18 @@
  */
 #define BrookRustWholePartitionMiB 0
 
+#define BrookRustVolumeLabelBytes 48
+
+#define BrookRustVolumeUuidBytes 40
+
+#define BrookRustFatDirectoryEntryBytes 32
+
+#define BrookRustVolumeFatNameBytes 11
+
+#define BrookRustVolumeSuffixMaximumBytes 3
+
+#define BrookRustVolumeMaximumSealRanges 16
+
 /*
  Outcome of the static `_S5` search; the numbers match the C++ `AcpiS5Result`.
  */
@@ -699,6 +713,80 @@ enum BrookRustTpmResult
 };
 #ifndef __cplusplus
 typedef int32_t BrookRustTpmResult;
+#endif // __cplusplus
+
+enum BrookRustVolumeFs
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustVolumeFs_Unknown,
+  BrookRustVolumeFs_Fat12,
+  BrookRustVolumeFs_Fat16,
+  BrookRustVolumeFs_Fat32,
+  BrookRustVolumeFs_ExFat,
+  BrookRustVolumeFs_Ntfs,
+  BrookRustVolumeFs_BitLocker,
+  BrookRustVolumeFs_Ext2,
+  BrookRustVolumeFs_Ext3,
+  BrookRustVolumeFs_Ext4,
+  BrookRustVolumeFs_Luks,
+  BrookRustVolumeFs_Brkvol,
+  BrookRustVolumeFs_Swap,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustVolumeFs;
+#endif // __cplusplus
+
+enum BrookRustVolumeUnsupported
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustVolumeUnsupported_None,
+  BrookRustVolumeUnsupported_Brkvol,
+  BrookRustVolumeUnsupported_Luks,
+  BrookRustVolumeUnsupported_BitLocker,
+  BrookRustVolumeUnsupported_ExFat,
+  BrookRustVolumeUnsupported_Swap,
+  BrookRustVolumeUnsupported_ExternalJournal,
+  BrookRustVolumeUnsupported_NeedsRecovery,
+  BrookRustVolumeUnsupported_Ext4,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustVolumeUnsupported;
+#endif // __cplusplus
+
+enum BrookRustVolumeWriteBlocked
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustVolumeWriteBlocked_None,
+  BrookRustVolumeWriteBlocked_Unclean,
+  BrookRustVolumeWriteBlocked_ExtRoCompat,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustVolumeWriteBlocked;
+#endif // __cplusplus
+
+enum BrookRustWriteReason
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustWriteReason_NtfsReadOnly,
+  BrookRustWriteReason_FilesystemReadOnly,
+  BrookRustWriteReason_WindowsDisk,
+  BrookRustWriteReason_Blocked,
+  BrookRustWriteReason_OptedOut,
+  BrookRustWriteReason_Allowlisted,
+  BrookRustWriteReason_Multiboot,
+  BrookRustWriteReason_Ext3,
+  BrookRustWriteReason_RemovableDefault,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustWriteReason;
 #endif // __cplusplus
 
 /*
@@ -1533,6 +1621,71 @@ typedef struct {
 typedef struct {
   bool succeeded;
 } BrookRustTpmWriteOutcome;
+
+typedef struct {
+  BrookRustVolumeFs fs;
+  uint8_t label[BrookRustVolumeLabelBytes];
+  uint8_t uuid[BrookRustVolumeUuidBytes];
+  BrookRustVolumeUnsupported unsupported;
+  uint64_t fat_root_sector;
+  uint32_t fat_root_bytes;
+  bool brook_boot;
+  bool multiboot;
+  BrookRustVolumeWriteBlocked write_blocked;
+} BrookRustVolumeIdentity;
+
+typedef struct {
+  uint8_t bytes[BrookRustVolumeFatNameBytes];
+} BrookRustVolumeFatShortName;
+
+typedef struct {
+  bool brook_boot;
+  bool multiboot;
+} BrookRustVolumeRootMarkers;
+
+/*
+ Small value returned to the C++ owner of a label/name buffer. Only the prefix is written.
+ */
+typedef struct {
+  uint8_t bytes[BrookRustVolumeLabelBytes];
+  uint32_t written;
+  bool succeeded;
+} BrookRustVolumeTextOutcome;
+
+/*
+ C++ owns its Taken callback. Each candidate suffix and its placement cross by value.
+ */
+typedef struct {
+  uint32_t at;
+  uint8_t bytes[BrookRustVolumeSuffixMaximumBytes];
+  uint8_t length;
+  bool succeeded;
+} BrookRustVolumeSuffixOutcome;
+
+typedef struct {
+  bool allowlisted;
+  bool opted_out;
+} BrookRustVolumeListOutcome;
+
+typedef struct {
+  bool read_write;
+  BrookRustWriteReason reason;
+} BrookRustVolumeWriteDecision;
+
+typedef struct {
+  uint8_t fs;
+  uint8_t unsupported;
+  uint8_t write_blocked;
+  uint8_t allowlisted;
+  uint8_t opted_out;
+  uint8_t windows_disk;
+  uint8_t multiboot_disk;
+} BrookRustVolumeWriteFlags;
+
+typedef struct {
+  uint32_t count;
+  bool valid;
+} BrookRustVolumeSealOutcome;
 
 /*
  A by-value struct crossing the boundary, with every field spelled out so C++ can mirror it.
@@ -2574,6 +2727,88 @@ BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_make_get(BrookRustForeignB
  until this function returns.
  */
 BrookRustTpmWriteOutcome brook_rust_security_tpm_wire_make_shutdown(BrookRustForeignBytesMut output);
+
+BrookRustVolumeFs brook_rust_storage_volume_fs_name(uint8_t code);
+
+bool brook_rust_storage_volume_fs_is_fat(uint8_t code);
+
+/*
+ # Safety
+ Non-null head points to one initialized live allocation readable for its stated length,
+ with no writes until the call returns.
+ */
+BrookRustVolumeIdentity brook_rust_storage_volume_probe(BrookRustForeignBytes head);
+
+/*
+ # Safety
+ Non-null directory is readable initialized storage of the loan's length, not written during
+ the call, from a single live allocation.
+ */
+bool brook_rust_storage_volume_fat_root_has(BrookRustForeignBytes directory,
+                                            BrookRustVolumeFatShortName name);
+
+/*
+ # Safety
+ Non-null directory is initialized readable storage for its stated length of one live
+ allocation, with no writes until return.
+ */
+BrookRustVolumeRootMarkers brook_rust_storage_volume_root_markers(BrookRustForeignBytes directory);
+
+/*
+ # Safety
+ Non-null directory is a single live initialized allocation readable for the loan length,
+ with no writes throughout this call.
+ */
+BrookRustVolumeTextOutcome brook_rust_storage_volume_fat_root_label(BrookRustForeignBytes directory,
+                                                                    uint32_t capacity);
+
+/*
+ # Safety
+ Non-null label is readable initialized storage in a live allocation for the given length,
+ with no writes until return.
+ */
+bool brook_rust_storage_volume_label_is_multiboot(BrookRustForeignBytes label);
+
+/*
+ # Safety
+ Non-null header and entries are readable initialized bytes in their respective live allocations
+ for the stated lengths, with no writes during the call.
+ */
+bool brook_rust_storage_volume_gpt_has_microsoft_type(BrookRustForeignBytes header,
+                                                      BrookRustForeignBytes entries);
+
+/*
+ # Safety
+ Non-null label and fallback are readable for their stated initialized lengths in live
+ allocations, with no writes until return.
+ */
+BrookRustVolumeTextOutcome brook_rust_storage_volume_media_name(BrookRustForeignBytes label,
+                                                                BrookRustForeignBytes fallback,
+                                                                uint32_t capacity);
+
+BrookRustVolumeSuffixOutcome brook_rust_storage_volume_unique_suffix(uint32_t base,
+                                                                     uint32_t capacity,
+                                                                     uint32_t number);
+
+/*
+ # Safety
+ Non-null list and UUID are one live readable initialized allocation each for their indicated
+ lengths, with no concurrent writes.
+ */
+BrookRustVolumeListOutcome brook_rust_storage_volume_list_policy(BrookRustForeignBytes list,
+                                                                 BrookRustForeignBytes uuid);
+
+BrookRustVolumeWriteDecision brook_rust_storage_volume_decide_write(BrookRustVolumeWriteFlags flags);
+
+/*
+ # Safety
+ Non-null writable describes one live allocation of initialized extent-record bytes with no
+ concurrent writes. Non-null ranges is one live allocation valid for its stated length of
+ exclusive writes; bytes may be uninitialized.
+ */
+BrookRustVolumeSealOutcome brook_rust_storage_volume_plan_disk_seal(BrookRustByteCount disk,
+                                                                    BrookRustForeignBytes writable,
+                                                                    BrookRustForeignBytesMut ranges);
 
 extern void brook_runtime_log(const uint8_t *text, size_t length);
 

@@ -52,3 +52,5 @@ pub mod StrictGptInventoryExports;
 pub mod SysvSemOpsExports;
 #[allow(non_snake_case)]
 pub mod TpmWireExports;
+#[allow(non_snake_case)]
+pub mod VolumeProbeExports;

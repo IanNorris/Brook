@@ -4,3 +4,4 @@
 pub mod ahci_commands;
 pub mod partitions;
 pub mod trim;
+pub mod volume_identification;

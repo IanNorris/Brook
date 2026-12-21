@@ -2143,6 +2143,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     target_compile_options(test_partition_bounds_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_signal_fp_state_boundary)
     target_compile_options(test_signal_fp_state_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_host_test_rust(test_volume_probe_boundary)
+    target_compile_options(test_volume_probe_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
@@ -2405,6 +2407,10 @@ if(TARGET brook_rust_host)
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/partition_bounds/main.cpp"
         GOLDEN partition_bounds)
     target_compile_options(parity_partition_bounds PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_volume_probe
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/volume_probe/main.cpp"
+        GOLDEN volume_probe)
+    target_compile_options(parity_volume_probe PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_strict_gpt_inventory
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/strict_gpt_inventory/main.cpp"
         GOLDEN strict_gpt_inventory)
