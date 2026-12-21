@@ -224,6 +224,18 @@
  */
 #define BrookRustInjectParseMaximumTextBytes 255
 
+#define BrookRustMemFdSealSeal 1
+
+#define BrookRustMemFdSealShrink 2
+
+#define BrookRustMemFdSealGrow 4
+
+#define BrookRustMemFdSealWrite 8
+
+#define BrookRustMemFdWritableProtection 2
+
+#define BrookRustMemFdInvalidArgument -22
+
 #define BrookRustArpSmallCapacity 8
 
 #define BrookRustArpSmallQueueSlots 6
@@ -1172,6 +1184,22 @@ typedef struct {
   bool succeeded;
 } BrookRustLastLogDecoded;
 
+typedef struct {
+  uint32_t bits;
+  uint64_t mappings;
+} BrookRustMemFdSealState;
+
+typedef struct {
+  BrookRustMemFdSealState state;
+  int32_t result;
+} BrookRustMemFdSealOutcome;
+
+typedef struct {
+  BrookRustMemFdSealState state;
+  uint32_t maximum;
+  int32_t result;
+} BrookRustMemFdMappingOutcome;
+
 /*
  The early failures preserve both caller outputs. A late end-overflow preserves the
  computed physical offset and amount, as in the original C++ reference.
@@ -1303,6 +1331,11 @@ typedef struct {
    */
   uint32_t copied_bytes;
 } BrookRustPanicJournalStep;
+
+typedef struct {
+  BrookRustByteCount position;
+  bool succeeded;
+} BrookRustSeekPositionOutcome;
 
 /*
  One payload's command. When `succeeded` is false the plan is the zero plan.
@@ -1972,6 +2005,23 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
 
+BrookRustMemFdSealOutcome brook_rust_memory_memfd_add_seals(BrookRustMemFdSealState state,
+                                                            uint64_t additions,
+                                                            uint8_t writable);
+
+BrookRustMemFdSealOutcome brook_rust_memory_memfd_sealed_write(BrookRustMemFdSealState state,
+                                                               BrookRustByteCount size,
+                                                               BrookRustByteCount end);
+
+BrookRustMemFdSealOutcome brook_rust_memory_memfd_sealed_resize(BrookRustMemFdSealState state,
+                                                                BrookRustByteCount old_size,
+                                                                BrookRustByteCount new_size);
+
+BrookRustMemFdMappingOutcome brook_rust_memory_memfd_admit_mapping(BrookRustMemFdSealState state,
+                                                                   uint8_t shared,
+                                                                   uint32_t protection,
+                                                                   uint32_t maximum);
+
 /*
  # Safety
  Non-null sector is a live allocation readable for its stated length of initialized bytes,
@@ -2159,6 +2209,9 @@ BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_advance(BrookRust
 uint32_t brook_rust_runtime_abi_version(void);
 
 int32_t brook_rust_runtime_selftest(void);
+
+BrookRustSeekPositionOutcome brook_rust_file_systems_seek_position(BrookRustByteCount base,
+                                                                   int64_t delta);
 
 bool brook_rust_storage_trim_range_inside(BrookRustTrimRange range, BrookRustTrimRange bounds);
 

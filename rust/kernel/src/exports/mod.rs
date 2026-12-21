@@ -31,6 +31,7 @@ pub mod InjectParseExports;
 pub mod LastLogFormatExports;
 #[allow(non_snake_case)]
 pub mod MbrPartitionsExports;
+pub mod MemFdSealsExports;
 #[allow(non_snake_case)]
 pub mod NetlinkRouteExports;
 #[allow(non_snake_case)]
@@ -39,6 +40,8 @@ pub mod PanicJournalExports;
 pub mod PanicJournalIoExports;
 #[allow(non_snake_case)]
 pub mod RuntimeExports;
+#[allow(non_snake_case)]
+pub mod SeekPositionExports;
 #[allow(non_snake_case)]
 pub mod SsdTrimExports;
 #[allow(non_snake_case)]

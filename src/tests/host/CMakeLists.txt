@@ -2120,6 +2120,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
 
     # The unit types of brook_shared::units arrive in C++ as same-width integer typedefs.
     add_host_test_rust(test_rust_units_header)
+    add_host_test_rust(test_memfd_seek_boundary)
+    target_compile_options(test_memfd_seek_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
     # Host tests of modules whose C++ bodies were replaced by a Rust facade (rust_facade/*.h).
     # ext2 extended timestamps (task #33); the test itself is unchanged from the C++ era.
@@ -2466,6 +2468,14 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_arp_neighbor PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/arp_neighbor"
         "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_memfd_seals
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/memfd_seals/main.cpp"
+        GOLDEN memfd_seals)
+    target_compile_options(parity_memfd_seals PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_seek_position
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/seek_position/main.cpp"
+        GOLDEN seek_position)
+    target_compile_options(parity_seek_position PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_netlink_route
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/netlink_route/route_main.cpp"
         GOLDEN netlink_route)

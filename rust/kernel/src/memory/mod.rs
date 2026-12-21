@@ -1,1 +1,3 @@
-//! Placeholder: filled in by the first task that needs the memory module.
+//! Memory policy and anonymous file operations.
+
+pub mod anonymous_files;
