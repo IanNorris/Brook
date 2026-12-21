@@ -3,7 +3,10 @@
 #include "kernel_constinit.h"
 #include "ioapic_route_policy.h"
 #include "apic.h"
+#include "last_gasp.h"
 #include "stall_watch.h"
+#include "sched_watchdog.h"
+#include "fault_guard.h"
 #include "hard_lockup.h"
 extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "boot_timing.h"
@@ -579,7 +582,7 @@ void ApicAdvanceHighresDeadline(uint64_t deadline)
 // handler (extracted from the CPU interrupt frame on the stack).
 void TlbEpochFlushLocal();  // BRO-179 passive epoch flush (defined below)
 extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interruptedCs,
-                                    uint64_t interruptedRbp)
+                                    uint64_t interruptedRbp, uint64_t interruptedRsp)
 {
     // BRO-166 invariant guard. In ring 0 the active GS base must be this CPU's
     // KernelCpuEnv (a kernel-canonical, high-half address). If a SWAPGS
@@ -675,6 +678,9 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     if (!highresEoi) LapicWrite(LapicReg::EOI, 0);
     if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_RELAXED)) HardLockupTick();
     brook::StallWatchTick(interruptedRip);
+    brook::SchedWatchdogTick(interruptedRip, interruptedCs);
+    brook::FaultGuardTick(SmpCurrentCpuIndex());
+    brook::LastGaspTick(SmpCurrentCpuIndex(), interruptedRip, interruptedCs, interruptedRsp);
     if (SmpCurrentCpuIndex() == 0) SerialDeferredDrain();
 
     // BRO-179: passive TLB-epoch flush. If the quarantine drainer has bumped the
@@ -808,6 +814,7 @@ static void LapicTimerHandler(void)
         "movq 120(%%r14), %%rdi\n\t"    // arg1 = interrupted RIP
         "movq 128(%%r14), %%rsi\n\t"    // arg2 = interrupted CS
         "movq 64(%%r14), %%rdx\n\t"     // arg3 = interrupted RBP
+        "movq 144(%%r14), %%rcx\n\t"    // arg4 = interrupted RSP (64-bit mode always pushes SS:RSP)
 
         "cld\n\t"
         "call LapicTimerHandlerInner\n\t"

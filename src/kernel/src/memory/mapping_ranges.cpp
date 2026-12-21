@@ -8,23 +8,38 @@ static void InvalidateLookup(MappingRangeTable& table) {
     for (auto& entry : table.lookup) entry = nullptr;
 }
 static uint32_t Height(const MappingRangeNode* node) { return node ? node->height : 0; }
-static void UpdateHeight(MappingRangeNode* node) {
+static uint64_t Larger(uint64_t first, uint64_t second) { return first > second ? first : second; }
+// Children must already be current. Ranges are disjoint and the index is
+// ordered by begin, so the left subtree ends before this node begins.
+static void UpdateSummary(MappingRangeNode* node) {
     auto left = Height(node->left), right = Height(node->right);
     node->height = 1 + (left > right ? left : right);
+    node->subtreeBegin = node->range.begin;
+    node->subtreeEnd = node->range.end;
+    node->subtreeLargestGap = 0;
+    if (const auto* lower = node->left) {
+        node->subtreeBegin = lower->subtreeBegin;
+        node->subtreeLargestGap = Larger(lower->subtreeLargestGap, node->range.begin - lower->subtreeEnd);
+    }
+    if (const auto* upper = node->right) {
+        node->subtreeEnd = upper->subtreeEnd;
+        node->subtreeLargestGap = Larger(node->subtreeLargestGap,
+            Larger(upper->subtreeLargestGap, upper->subtreeBegin - node->range.end));
+    }
 }
 static MappingRangeNode* RotateLeft(MappingRangeNode* node) {
     auto* top = node->right;
     node->right = top->left; top->left = node;
-    UpdateHeight(node); UpdateHeight(top); return top;
+    UpdateSummary(node); UpdateSummary(top); return top;
 }
 static MappingRangeNode* RotateRight(MappingRangeNode* node) {
     auto* top = node->left;
     node->left = top->right; top->right = node;
-    UpdateHeight(node); UpdateHeight(top); return top;
+    UpdateSummary(node); UpdateSummary(top); return top;
 }
 static MappingRangeNode* Balance(MappingRangeNode* node) {
     if (!node) return nullptr;
-    UpdateHeight(node);
+    UpdateSummary(node);
     if (Height(node->left) > Height(node->right) + 1) {
         if (Height(node->left->right) > Height(node->left->left))
             node->left = RotateLeft(node->left);
@@ -38,7 +53,11 @@ static MappingRangeNode* Balance(MappingRangeNode* node) {
     return node;
 }
 static MappingRangeNode* IndexInsert(MappingRangeNode* root, MappingRangeNode* node) {
-    if (!root) return node;
+    if (!root) {
+        node->left = node->right = nullptr;
+        UpdateSummary(node);
+        return node;
+    }
     if (node->range.begin < root->range.begin) root->left = IndexInsert(root->left, node);
     else if (node->range.begin > root->range.begin) root->right = IndexInsert(root->right, node);
     else KernelPanic("mapping: duplicate range index key");
@@ -78,6 +97,8 @@ bool MappingRangeValid(const MappingRange& range) {
     return ValidRange(range.begin, range.end) && !(range.offset & 4095) &&
            range.offset <= ~uint64_t{0} - (range.end - range.begin) &&
            !(range.maximumProtection & ~7u) && !(range.protection & ~range.maximumProtection) &&
+           (!range.guarded || (!range.protection && !(range.guardProtection & ~range.maximumProtection) &&
+                               !(range.guardProtection & ~7u))) &&
            (!(range.dumpFlags & MappingSecretFd) ||
             ((range.dumpFlags & MappingSecret) && (range.forkFlags & MappingForkSkip) &&
              range.kind == MappingKind::MemFd && range.sharing == MappingSharing::Shared &&
@@ -248,7 +269,12 @@ void MappingRangePlan::SplitApply(MappingRangeTable& table, uint64_t begin, uint
 bool MappingRangePlan::Protect(MappingRangeTable& table, uint64_t begin, uint64_t end,
                                uint32_t protection) {
     if (!CanProtect(table,begin,end,protection)) return false;
-    SplitApply(table,begin,end,[protection](MappingRange& range) { range.protection = protection; });
+    // An explicit mprotect() supersedes a guard: the range takes the new
+    // permissions and is no longer guarded (documented deviation from Linux,
+    // where the PTE markers survive mprotect).
+    SplitApply(table,begin,end,[protection](MappingRange& range) {
+        range.protection = protection; range.guarded = 0; range.guardProtection = 0;
+    });
     return true;
 }
 bool MappingRangePlan::SetForkFlags(MappingRangeTable& table, uint64_t begin, uint64_t end,
@@ -264,6 +290,18 @@ bool MappingRangePlan::SetDumpExcluded(MappingRangeTable& table, uint64_t begin,
     SplitApply(table,begin,end,[exclude](MappingRange& range) {
         if (exclude) range.dumpFlags |= MappingSecret;
         else if (!(range.dumpFlags & MappingSecretFd)) range.dumpFlags &= ~MappingSecret;
+    });
+    return true;
+}
+bool MappingRangePlan::SetGuard(MappingRangeTable& table, uint64_t begin, uint64_t end, bool install) {
+    if (!CanSetForkFlags(table,begin,end)) return false;
+    SplitApply(table,begin,end,[install](MappingRange& range) {
+        if (install) {
+            if (!range.guarded) { range.guarded = 1; range.guardProtection = uint8_t(range.protection); }
+            range.protection = 0;
+        } else if (range.guarded) {
+            range.protection = range.guardProtection; range.guarded = 0; range.guardProtection = 0;
+        }
     });
     return true;
 }
@@ -298,9 +336,40 @@ bool MappingRangePlan::Extend(MappingRangeTable& table,uint64_t identity,uint64_
         if (end<node->range.end || !MappingRangeValid(extended) ||
             (node->next && end>node->next->range.begin) || table.nextIdentity==~uint64_t{0}) return false;
         InvalidateLookup(table);
-        extended.identity=++table.nextIdentity;node->range=extended;return true;
+        // The key is unchanged, but every ancestor's gap summary depends on
+        // this end. Reinsertion rebuilds that path without parent links.
+        IndexErase(table,node);
+        extended.identity=++table.nextIdentity;node->range=extended;
+        table.root=IndexInsert(table.root,node);
+        return true;
     }
     return false;
+}
+// In-order walk that settles whole subtrees from their summaries. Only the
+// path straddling the starting candidate and one successful descent are
+// expanded; every other subtree is either entirely below the candidate or
+// has no hole large enough, so it costs one comparison.
+namespace {
+struct GapSearch {
+    uint64_t candidate, length, ceiling;
+    bool found = false;
+    bool Settled() const { return found || candidate > ceiling || length > ceiling - candidate; }
+    bool FitsBefore(uint64_t begin) const { return begin >= candidate && begin - candidate >= length; }
+    void Visit(const MappingRangeNode* node) {
+        if (!node || Settled() || node->subtreeEnd <= candidate) return;
+        if (FitsBefore(node->subtreeBegin)) { found = true; return; }
+        // A hole beginning at the candidate is never larger than the hole
+        // that contains it, so this subtree only pushes the candidate past it.
+        if (node->subtreeLargestGap < length) { candidate = node->subtreeEnd; return; }
+        Visit(node->left);
+        if (Settled()) return;
+        if (node->range.end > candidate) {
+            if (FitsBefore(node->range.begin)) { found = true; return; }
+            candidate = node->range.end;
+        }
+        Visit(node->right);
+    }
+};
 }
 uint64_t MappingRangeFindGap(const MappingRangeTable& table, uint64_t hint,
                             uint64_t length, uint64_t floor, uint64_t ceiling) {
@@ -309,12 +378,9 @@ uint64_t MappingRangeFindGap(const MappingRangeTable& table, uint64_t hint,
     uint64_t start = hint >= floor && hint < ceiling ? hint : floor;
     if (start > ~uint64_t{0}-4095) return 0;
     start = (start + 4095) & ~uint64_t{4095};
-    for (auto* node = MappingRangeFirstEndingAfter(table, start); node; node = node->next) {
-        if (node->range.end <= start) continue;
-        if (node->range.begin >= start && node->range.begin-start >= length) break;
-        start = node->range.end;
-        if (start > ceiling || length > ceiling-start) return 0;
-    }
+    GapSearch search{start, length, ceiling};
+    search.Visit(table.root);
+    start = search.candidate;
     return start <= ceiling && length <= ceiling-start ? start : 0;
 }
 void MappingRangeDestroy(MappingRangeTable& table) {

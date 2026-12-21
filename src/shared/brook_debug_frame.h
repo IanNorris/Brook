@@ -153,4 +153,15 @@ struct BrookDesktopOverlayCursorLarge {
     uint64_t serial;
     uint32_t pixels[BROOK_DESKTOP_CURSOR_LARGE_MAX*BROOK_DESKTOP_CURSOR_LARGE_MAX];
 };
+/* And this one, for the whole composed pointer frame: the largest cursor
+ * image (128 px) plus the locator ring around its hotspot, which reaches
+ * 63 px beyond the image's tip. Kernels that compose a larger frame than a
+ * smaller record holds scale it down to fit; older kernels return EINVAL. */
+enum { BROOK_DESKTOP_CURSOR_FRAME_MAX=192 };
+struct BrookDesktopOverlayCursorFrame {
+    uint32_t visible,width,height,stride;
+    int32_t x,y;
+    uint64_t serial;
+    uint32_t pixels[BROOK_DESKTOP_CURSOR_FRAME_MAX*BROOK_DESKTOP_CURSOR_FRAME_MAX];
+};
 #endif

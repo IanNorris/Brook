@@ -316,7 +316,7 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
 #include "pipe_write.inc"
 
     // Write to eventfd — adds value to counter
-    if (fde->type == FdType::SignalFd) return -EINVAL;
+    if (fde->type == FdType::SignalFd || fde->type == FdType::Pidfd) return -EINVAL;
     if (fde->type == FdType::SyncFile) return -EBADF;
 
     if (fde->type == FdType::EventFd && fde->handle)
@@ -370,7 +370,7 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
                              reinterpret_cast<const void*>(bufAddr),
                              static_cast<uint32_t>(count),
                              nullptr);
-        if (ret < 0) return -ENOTCONN;
+        if (ret < 0) return ret == -89 ? -ENOTCONN : ret; // write() needs connect()
         return static_cast<int64_t>(count);
     }
 
@@ -1069,7 +1069,7 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
         return SignalFdRead(proc,static_cast<SignalFd*>(fde->handle),bufAddr,count,(FdStatus(fde)&0x800)!=0);
 
     // Read from eventfd — returns counter as uint64, resets to 0
-    if (fde->type == FdType::SyncFile) return -EINVAL;
+    if (fde->type == FdType::SyncFile || fde->type == FdType::Pidfd) return -EINVAL;
 
     if (fde->type == FdType::EventFd && fde->handle)
     {

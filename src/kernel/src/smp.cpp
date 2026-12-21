@@ -1,6 +1,8 @@
+#include "last_gasp.h"
 #include "smp_boot_policy.h"
 #include "panic.h"
 #include "smp.h"
+#include "reset_cause.h"
 #include "native_tsc_policy.h"
 #include "tsc_clock.h"
 #include "cache_snapshot_collect.h"
@@ -222,6 +224,8 @@ void ApEntryFunction()
         SerialPrintf("SMP_BOOT_TEST: late AP3 parked on private stack 0x%lx\n",rsp);
     }
 #endif
+    // Read-only MCA bank snapshot of this core (reset_cause.h).
+    ResetCauseCaptureAp(myCpuIndex);
     // All trampoline reads and temporary-stack operations have finished.
     __atomic_store_n(&g_apSignal,myCpuIndex+1,__ATOMIC_RELEASE);
 
@@ -748,11 +752,17 @@ extern "C" volatile uint8_t g_tlbNmiActive;
 extern "C" void TlbNmiFlushRecord(uint64_t cpuIdx);
 extern "C" uint8_t g_hardLockupNmiRequested;
 extern "C" void HardLockupNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp);
+extern "C" uint8_t g_schedWatchdogNmiActive;
+extern "C" void SchedWatchdogNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp);
 
 extern "C" void BrookRuntimeNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp)
 {
+    // Every non-panic NMI, claimed or not (last_gasp.h): count, RIP, and the
+    // port 0x61 SERR/IOCHK status bits for an unexplained (platform) NMI.
+    LastGaspNmi(static_cast<uint32_t>(cpu), frame[0]);
     if (__atomic_load_n(&g_tlbNmiActive, __ATOMIC_ACQUIRE)) TlbNmiFlushRecord(cpu);
     if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_ACQUIRE)) HardLockupNmi(cpu, frame, rbp);
+    if (__atomic_load_n(&g_schedWatchdogNmiActive, __ATOMIC_ACQUIRE)) SchedWatchdogNmi(cpu, frame, rbp);
 }
 
 // C recorder called from the naked NMI asm. Plain integer stores only (no locks,
@@ -762,6 +772,7 @@ extern "C" void PanicNmiRecord(uint64_t cpuIdx, uint64_t rip,
                                uint64_t rsp, uint64_t rbp)
 {
     if (cpuIdx >= MAX_CPUS) return;
+    LastGaspNmi(static_cast<uint32_t>(cpuIdx), rip);
     CpuHaltedState& hs = g_haltedState[cpuIdx];
     hs.rip    = rip;
     hs.rsp    = rsp;
@@ -781,7 +792,11 @@ __asm__(
     "    jne .Lnmi_runtime\n"
     "    cmpb $0, g_hardLockupNmiRequested(%rip)\n"
     "    jne .Lnmi_runtime\n"
-    "    iretq\n"
+    "    cmpb $0, g_schedWatchdogNmiActive(%rip)\n"
+    "    jne .Lnmi_runtime\n"
+    // Unclaimed NMI (SERR/IOCHK, firmware, spurious): still recorded by the
+    // runtime path's last-gasp breadcrumb; its claim checks all fail.
+    "    jmp .Lnmi_runtime\n"
     ".Lnmi_panic:\n"
     // --- panic path: never returns, free to clobber ---
     // CPU index = (RSP - g_nmiStackBase) >> 12  (IST NMI stack is per-CPU, 4096B).

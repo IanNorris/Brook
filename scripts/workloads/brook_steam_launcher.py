@@ -1,18 +1,17 @@
 #!/nix/profile/bin/python3
-"""Launch the Dell's installed Steam client.
+"""Launch Brook's installed Steam client.
 
 Default (rootless): Steam's windows join the desktop's own rootless Xwayland
 (DISPLAY :0, glamor on Iris), and the client and its games use hardware
 OpenGL through that server's GLX. `--xephyr` keeps the previous nested
 software display (Xephyr :14 with llvmpipe) as a fallback.
 
-In both modes the launcher owns a private null-output PulseAudio server for
-Steam (without one, libpulse autospawn loops and exhausts descriptors). Brook
-has no system tray, so a Steam client without a window is unreachable and
+Both modes use the desktop PulseAudio service. Only --private-pulse creates
+a silent server for a headless test. A Steam client without a window
 blocks a graceful restart: once Steam has shown a window, the launcher ends
 it after a grace period with no Steam window and no running game. On SIGTERM,
 SIGINT or SIGHUP, or when the client exits, it stops the whole client tree
-and the audio server within a bounded time.
+and any test server it owns within a bounded time.
 
 `--check` verifies prerequisites and the target display; `--probe` also
 creates a GLX context on it and reports the renderer. Design notes:
@@ -37,7 +36,7 @@ try:
 except ImportError:  # python3-minimal, the Dell's /nix/profile/bin/python3, lacks _ctypes
     ctypes = None
 
-LAUNCHER_VERSION = 'rootless-4'
+LAUNCHER_VERSION = 'rootless-6'
 HOME = Path(os.environ.get('BROOK_STEAM_USER_HOME', '/data/home'))
 BROOK = HOME / '.local/share/brook'
 LOG = Path(os.environ.get('BROOK_STEAM_LOG', BROOK / 'steam-launcher.log'))
@@ -63,6 +62,7 @@ PRIVATE_ETC = {
                       'networks: files\nprotocols: files\nservices: files\nethers: files\nrpc: files\n'),
     'os-release': 'NAME="Brook"\nID=brook\nPRETTY_NAME="Brook"\n',
     'host.conf': 'multi on\n',
+    'pulse/client.conf': 'autospawn = no\nenable-shm = no\n',
 }
 X_EXTENSIONS = ('GLX', 'DRI3', 'Present', 'MIT-SHM', 'XFIXES', 'Composite', 'RANDR',
                 'XInputExtension', 'DRI2')
@@ -553,6 +553,19 @@ def pulse_executable(name):
     return shutil.which(name, path='/nix/profile/bin:' + os.environ.get('PATH', ''))
 
 
+def session_pulse_server():
+    desktop = f'unix:/tmp/brook-{os.geteuid()}/pulse/native'
+    configured = os.environ.get('PULSE_SERVER', '')
+    # A restarted Steam can inherit a path from the *old* container or
+    # fixture. Only reuse a different local server reachable on this side.
+    if configured.startswith('unix:/') and configured != desktop:
+        path = Path(configured[5:])
+        if (not path.is_relative_to('/run/pressure-vessel') and
+                not path.parent.name.startswith(PULSE_PREFIX) and socket_accepts(path)):
+            return configured
+    return desktop
+
+
 class PulseServer:
     def __init__(self, runtime_base, output):
         self.binary = pulse_executable('pulseaudio')
@@ -716,8 +729,10 @@ def parse_arguments(argv):
                         help='experimental: prefer the patched Iris libgallium from brook-iris-run')
     parser.add_argument('--gl-debug', action='store_true', help='set LIBGL_DEBUG=verbose for the client and games')
     parser.add_argument('--allow-no-glx', action='store_true', help='start even if the display lacks GLX')
-    parser.add_argument('--pulse-server', help='use this existing unix:/path PulseAudio server instead of owning one')
-    parser.add_argument('--no-pulse', action='store_true', help='start no audio server (libpulse may autospawn-loop)')
+    audio = parser.add_mutually_exclusive_group()
+    audio.add_argument('--pulse-server', help='use this unix:/path instead of the desktop PulseAudio socket')
+    audio.add_argument('--no-pulse', action='store_true', help='disable desktop audio for this launch')
+    audio.add_argument('--private-pulse', action='store_true', help='headless test only: own a private null sink')
     parser.add_argument('--windowless-grace', type=float, default=20,
                         help='end Steam this many seconds after its last window closed with no game running; 0 disables')
     parser.add_argument('--startup-timeout', type=float, default=900,
@@ -731,8 +746,8 @@ def parse_arguments(argv):
         parser.error(f'unexpected arguments: {args.command}')
     if args.xephyr and (args.gl != 'gpu' or args.iris or args.display):
         parser.error('--xephyr always uses software GL on its own :14 display')
-    if args.pulse_server and (args.no_pulse or not args.pulse_server.startswith('unix:/')):
-        parser.error('--pulse-server needs an absolute unix:/path and excludes --no-pulse')
+    if args.pulse_server is not None and not args.pulse_server.startswith('unix:/'):
+        parser.error('--pulse-server needs an absolute unix:/path')
     return args
 
 
@@ -754,6 +769,11 @@ class Steam:
         self.loader = self.provider / 'ld-linux-x86-64.so.2'
         self.xephyr = None
         self.pulse = None
+        self.endpoint = None
+        if args.no_pulse:
+            self.endpoint = f'unix:/tmp/brook-{os.geteuid()}/pulse/disabled'
+        elif not args.private_pulse:
+            self.endpoint = args.pulse_server or session_pulse_server()
         self.server = None
         self.main = None
         self.stop_requested = None
@@ -798,9 +818,8 @@ class Steam:
         for path in (self.helper, self.provider / 'ld.so.cache', RESOLV):
             if not path.is_file():
                 raise RuntimeError(f'Steam needs {path}')
-        if not (self.args.no_pulse or self.args.pulse_server):
-            if not pulse_executable('pulseaudio'):
-                raise RuntimeError('Steam needs pulseaudio in /nix/profile/bin (or pass --pulse-server/--no-pulse)')
+        if self.args.private_pulse and not pulse_executable('pulseaudio'):
+            raise RuntimeError('--private-pulse needs pulseaudio')
 
     def target_display(self):
         return ':14' if self.args.xephyr else (self.args.display or os.environ.get('DISPLAY') or ':0')
@@ -813,6 +832,16 @@ class Steam:
         # Steam launches install-script evaluators before per-game launch
         # options are applied. Let Steam and every Proton child inherit this.
         env = dict(os.environ, PROTON_USE_WOW64='1')
+        if self.pulse_server:
+            # The outer companion and its game-launch service need the host
+            # socket. The helper leaves pressure-vessel's own remap intact.
+            env['PULSE_SERVER'] = self.pulse_server
+            # A restart may carry /run/pressure-vessel/pulse/config out of
+            # its old namespace. Keep a visible profile config or use the
+            # launcher's no-autospawn file until the next container import.
+            config = env.get('PULSE_CLIENTCONFIG', '')
+            if not config.startswith(('/nix/', '/data/', '/tmp/')) or not Path(config).is_file():
+                env['PULSE_CLIENTCONFIG'] = '/etc/pulse/client.conf'
         extra = {}
         if self.args.xephyr:
             env.update(DISPLAY=':0', LIBGL_ALWAYS_SOFTWARE='1')  # Xephyr itself is a :0 client
@@ -865,6 +894,7 @@ class Steam:
         (etc / 'passwd').write_text('brook:x:1000:100:Brook:/data/home:/nix/profile/bin/sh\n')
         (etc / 'group').write_text('users:x:100:brook\n')
         for name, text in PRIVATE_ETC.items():
+            (etc / name).parent.mkdir(mode=0o700, exist_ok=True)
             if not (etc / name).exists() or (etc / name).read_text() != text:
                 (etc / name).write_text(text)
         machine_id, self.machine_id_source = self.machine_id(etc)
@@ -872,6 +902,12 @@ class Steam:
         for mount in ('/nix', '/data', '/tmp', '/proc', '/boot', '/usr', '/sys'):
             command += ['--dir', mount, '--bind', mount, mount]
         command += ['--dev-bind', '/dev', '/dev']
+        # /tmp is already shared. A caller or a fixture may use /run/user
+        # instead. Expose only its socket, never the rest of the session.
+        if self.pulse_server:
+            path = Path(self.pulse_server[5:])
+            if path.is_relative_to('/run') and path.is_socket():
+                command += ['--ro-bind-try', str(path), str(path)]
         for path, target in ((etc / 'passwd', '/etc/passwd'), (etc / 'group', '/etc/group'),
                              (self.provider / 'ld.so.cache', '/etc/ld.so.cache'),
                              (self.provider / 'ld.so.cache', '/var/cache/ldconfig/ld.so.cache'),
@@ -912,7 +948,7 @@ class Steam:
 
     @property
     def pulse_server(self):
-        return self.pulse.server if self.pulse else self.args.pulse_server
+        return self.pulse.server if self.pulse else self.endpoint
 
     def start_xephyr(self, env, output):
         address = '/tmp/.X11-unix/X14'
@@ -1066,8 +1102,10 @@ class Steam:
             log('no child subreaper: descendants whose parent exits are tracked by PID and command line')
         reason, code = 'setup failed', 1
         try:
-            if not (args.no_pulse or args.pulse_server):
+            if args.private_pulse:
                 self.pulse = PulseServer(Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp'), output)
+            elif not args.no_pulse and not socket_accepts(self.pulse_server[5:]):
+                log('PulseAudio unavailable; continuing without a private server', server=self.pulse_server)
             env, extra = self.environment()
             if args.xephyr:
                 self.report = self.start_xephyr(env, output)

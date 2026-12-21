@@ -1,0 +1,23 @@
+#version 450
+// SM cycle counter (VK_KHR_shader_clock, subgroup scope) around a dependent FMA chain.
+// On NVK/NAK clock2x32ARB() is CS2R SR_CLOCKLO/HI: SM cycles, not the ns global timer.
+#extension GL_ARB_shader_clock : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Parameters { uint iterations; uint record; } parameters;
+layout(std430, binding = 0) buffer Result { uvec2 start; uvec2 end; float sink; uint padding; } result;
+
+void main()
+{
+    float value = float(gl_GlobalInvocationID.x) * 1.0e-7 + 1.0;
+    const uvec2 start = clock2x32ARB();
+    for (uint i = 0u; i < parameters.iterations; ++i)
+        value = fma(value, 0.99999994, 1.0e-7);   // each step waits for the previous one
+    const uvec2 end = clock2x32ARB();
+    if (parameters.record != 0u && gl_GlobalInvocationID.x == 0u) {
+        result.start = start;
+        result.end = end;
+        result.sink = value;   // keeps the chain live
+    } else if (value == 0.0) {
+        result.sink = value;   // never taken; stops the warm-up chain being removed
+    }
+}

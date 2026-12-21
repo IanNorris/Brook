@@ -22,8 +22,8 @@ int ProcessReadSocketMetadata(Process* viewer,Process* target,uint32_t fd,Socket
         const bool allowed=sameGroup || sameOwner ||
             UserNamespaceCapable(UserAuthorityLocked(viewer),target->userNamespace,19); // CAP_SYS_PTRACE
         int error=-2;
-        if(target->fds && fd<MAX_FDS) {
-            const auto& entry=target->fds[fd];
+        if(const FdEntry* slot=ProcessFdSlot(target,fd)) {
+            const auto& entry=*slot;
             if(entry.type!=FdType::None && !entry.closing) {
                 error=0; // non-sockets retain the existing, separate policy
                 if((entry.type==FdType::Socket || entry.type==FdType::NetlinkSocket) && entry.handle) {

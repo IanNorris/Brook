@@ -45,15 +45,112 @@ int main()
     client.width=1;client.height=1;client.hotX=0;client.hotY=0;
     ResizeClientCursor(client,128,scaled);
     CHECK(scaled.width==1 && scaled.height==1 && !scaled.pixels[0]);
-    static struct Guarded {uint64_t before=0x12345678;CursorImage cursor;uint64_t after=0x87654321;} bounds;
-    FillCursorArtwork(CursorShape::Arrow,128,bounds.cursor);
-    PaintCursorBusy(bounds.cursor,128,700,0xff00ddaa);
-    CHECK(!PackHardwareCursor(bounds.cursor,packed));
-    AddCursorLocator(bounds.cursor,1,128);
-    CHECK(bounds.cursor.width==128 && bounds.cursor.height==128);
-    CHECK(bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+46]==0xffffffff);
-    CHECK(bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+51]==0xff000000);
+    // The busy arrow at 128 px fills its whole image with the tip near the
+    // top-left corner: the composed frame grows left and up for the ring
+    // (Ian, 19 Dec: the ring was clipped there) and stays inside its canvas.
+    static CursorImage busy128;
+    FillCursorArtwork(CursorShape::Arrow,128,busy128);
+    PaintCursorBusy(busy128,128,700,0xff00ddaa);
+    CHECK(busy128.width==128 && busy128.height==128);
+    CHECK(!PackHardwareCursor(busy128,packed));
+    static struct Guarded {uint64_t before=0x12345678;CursorFrame cursor;uint64_t after=0x87654321;} bounds;
+    ComposeCursorFrame(busy128,1,128,bounds.cursor);
+    CHECK(bounds.cursor.width<=CursorFrameCapacity && bounds.cursor.height<=CursorFrameCapacity);
+    CHECK(bounds.cursor.width>128 && bounds.cursor.height>128 && !PackHardwareCursor(bounds.cursor,packed));
+    {
+        const int32_t hx=bounds.cursor.hotX,hy=bounds.cursor.hotY;
+        const auto at=[&](int32_t x,int32_t y){return bounds.cursor.pixels[y*CursorFrameCapacity+x];};
+        // Left of and above the tip only the ring is drawn: white core, dark edge.
+        CHECK(hx==51 && hy==51);
+        CHECK(at(hx-46,hy)==0xffffffff && at(hx-51,hy)==0xff000000);
+        CHECK(at(hx,hy-46)==0xffffffff && at(hx,hy-51)==0xff000000);
+    }
+    static CursorFrame copy; copy=bounds.cursor;
+    CHECK(CursorFramesEqual(copy,bounds.cursor));
+    ComposeCursorFrame(busy128,CursorLocator::PulseMs,128,bounds.cursor);
+    CHECK(bounds.cursor.width<=CursorFrameCapacity && bounds.cursor.height<=CursorFrameCapacity);
+    CHECK(!CursorFramesEqual(copy,bounds.cursor));
+    copy=bounds.cursor; copy.pixels[(copy.height-1)*CursorFrameCapacity+copy.width-1]^=1;
+    CHECK(!CursorFramesEqual(copy,bounds.cursor));
+    copy=bounds.cursor; copy.hotX^=1;
+    CHECK(!CursorFramesEqual(copy,bounds.cursor));
     CHECK(bounds.before==0x12345678 && bounds.after==0x87654321);
+    // Back to the plain image: its size and hotspot, and nothing left of the ring.
+    ComposeCursorFrame(busy128,0,128,bounds.cursor);
+    CHECK(bounds.cursor.width==128 && bounds.cursor.height==128);
+    CHECK(bounds.cursor.hotX==busy128.hotX && bounds.cursor.hotY==busy128.hotY);
+    for (uint32_t y=0; y<CursorFrameCapacity; ++y)
+        for (uint32_t x=0; x<CursorFrameCapacity; ++x)
+            CHECK(bounds.cursor.pixels[y*CursorFrameCapacity+x]==(x<128 && y<128 ? busy128.pixels[y*CursorCapacity+x] : 0u));
+    CHECK(bounds.before==0x12345678 && bounds.after==0x87654321);
+    // A plain 64 px frame still fits the 64 px hardware planes, pixel for pixel.
+    {
+        static CursorImage arrow64;
+        static CursorFrame frame64;
+        FillCursorArtwork(CursorShape::Arrow,64,arrow64);
+        ComposeCursorFrame(arrow64,0,64,frame64);
+        CHECK(PackHardwareCursor(frame64,packed) && packed.width==arrow64.width && packed.height==arrow64.height);
+        CHECK(packed.hotX==arrow64.hotX && packed.hotY==arrow64.hotY);
+        for (uint32_t y=0; y<packed.height; ++y)
+            for (uint32_t x=0; x<packed.width; ++x)
+                CHECK(packed.pixels[y*HardwareCursorCapacity+x]==arrow64.pixels[y*CursorCapacity+x]);
+    }
+
+    // The locator ring is never clipped and keeps its full size at every
+    // cursor size, plain or busy, in every pulse phase: the image is kept
+    // pixel for pixel (shifted by the hotspot's move), the ring reaches the
+    // same distance left of and above the hotspot, a whole circle near its
+    // outer edge lies inside the frame, and the frame fits its canvas with
+    // nothing written outside width x height.
+    int32_t widest[2]={0,0};
+    for (uint32_t side : {24u, 32u, 48u, 64u, 96u, 128u})
+        for (const bool busyBadge : {false, true}) {
+            static CursorImage image;
+            static CursorFrame ring;
+            FillCursorArtwork(CursorShape::Arrow, side, image);
+            if (busyBadge) PaintCursorBusy(image, side, 700, 0xff00ddaa);
+            ring = CursorFrame{};
+            int32_t previous = 0, pulseWidest = 0;
+            for (uint32_t phase = 1; phase <= CursorLocator::DurationMs; ++phase) {
+                ComposeCursorFrame(image, phase, side, ring);
+                CHECK(ring.width <= CursorFrameCapacity && ring.height <= CursorFrameCapacity);
+                const int32_t shiftX = ring.hotX - image.hotX, shiftY = ring.hotY - image.hotY;
+                CHECK(shiftX >= 0 && shiftY >= 0);
+                CHECK(uint32_t(shiftX) + image.width <= ring.width && uint32_t(shiftY) + image.height <= ring.height);
+                for (uint32_t y = 0; y < image.height; ++y)
+                    for (uint32_t x = 0; x < image.width; ++x)
+                        if (image.pixels[y * CursorCapacity + x] >> 24)
+                            CHECK(ring.pixels[(y + shiftY) * CursorFrameCapacity + x + shiftX] == image.pixels[y * CursorCapacity + x]);
+                const auto opaque = [&](int32_t x, int32_t y) {
+                    return x >= 0 && y >= 0 && uint32_t(x) < ring.width && uint32_t(y) < ring.height &&
+                           (ring.pixels[y * CursorFrameCapacity + x] >> 24);
+                };
+                int32_t left = 0, up = 0;
+                for (int32_t d = 1; d <= ring.hotX; ++d) if (opaque(ring.hotX - d, ring.hotY)) left = d;
+                for (int32_t d = 1; d <= ring.hotY; ++d) if (opaque(ring.hotX, ring.hotY - d)) up = d;
+                CHECK(left > 0 && left == up && left <= int32_t(CursorLocatorReach));
+                CHECK(uint32_t(ring.hotX + left) < ring.width && uint32_t(ring.hotY + left) < ring.height);
+                // Each pulse grows; the second starts again from the smallest ring.
+                if (phase == CursorLocator::PulseMs + 1) previous = 0;
+                CHECK(left >= previous); previous = left;
+                if (left > pulseWidest) pulseWidest = left;
+                for (uint32_t step = 0; step < 360; ++step) {
+                    const double angle = step * 3.14159265358979323846 / 180.0;
+                    const int32_t r = left - 3;
+                    const int32_t x = ring.hotX + int32_t(__builtin_lround(r * __builtin_cos(angle)));
+                    const int32_t y = ring.hotY + int32_t(__builtin_lround(r * __builtin_sin(angle)));
+                    CHECK(opaque(x, y));
+                }
+                for (uint32_t y = 0; y < CursorFrameCapacity; ++y)
+                    for (uint32_t x = y < ring.height ? ring.width : 0; x < CursorFrameCapacity; ++x)
+                        CHECK(!ring.pixels[y * CursorFrameCapacity + x]);
+            }
+            // Full size: the widest ring is the same at every size, at the
+            // canvas-independent reach.
+            CHECK(pulseWidest >= int32_t(CursorLocatorReach) - 1);
+            if (!widest[busyBadge]) widest[busyBadge] = pulseWidest;
+            CHECK(pulseWidest == widest[busyBadge]);
+        }
 
     // Ownership: a window's cursor shows only over that window, the arrow
     // elsewhere (desktop/chrome = 0, another window), back on return; a held
@@ -145,5 +242,5 @@ int main()
         CHECK((copy.pixels[above]&0xffffffu)==0xffffffu && (none.pixels[above]&0xffffffu)!=0xffffffu);
         CHECK(!(file.pixels[(size-1)*CursorCapacity+size-1]>>24) && (copy.pixels[centre]>>24));
     }
-    std::puts("cursor composition: native sizes, artwork, animation, hotspot, bounds and ownership PASS");
+    std::puts("cursor composition: native sizes, artwork, animation, hotspot, bounds, locator ring and ownership PASS");
 }

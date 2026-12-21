@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 // lastlog.cpp -- keep the kernel log tail and compat census on disk so the
 // previous boot's last seconds are readable after a hang and power cycle.
 //
@@ -14,6 +15,8 @@
 // begun, so it cannot race the final sync and clean-marker transaction.
 
 #include "lastlog.h"
+#include "fault_guard.h"
+#include "sched_watchdog.h"
 #include "lastlog_format.h"
 #include "compat_census.h"
 #include "compat_census_runtime.h"
@@ -310,6 +313,33 @@ int WriteRecord()
         t.used += CompatCensusFormatSummary(g_text + t.used, 8192, 40);
         g_text[t.used] = 0;
     }
+    // The previous boot's RAM stall record (sched_watchdog.h): copied out at
+    // boot, so this is the first place it reaches disk.
+    if (t.used + 8192 < sizeof(g_text)) {
+        const uint32_t mark = t.used;
+        t.str("== previous boot stall record ==\n");
+        const uint32_t n = SchedWatchdogFormatPrevious(g_text + t.used, 8192 - (t.used - mark));
+        if (n) t.used += n;
+        else t.used = mark;
+        g_text[t.used] = 0;
+    }
+    // Fault guard counters and the newest breadcrumbs of every CPU.
+    if (t.used + 8192 < sizeof(g_text)) {
+        t.str("== fault guard ==\n");
+        t.used += FaultGuardFormat(g_text + t.used, 8192);
+        g_text[t.used] = 0;
+    }
+    // Last-gasp breadcrumbs: this boot's per-CPU state (<= one write interval
+    // old after a reset) and the previous boot's RAM report.
+    // The previous boot's report only rides the first few records (it is
+    // also in the boot klog), so the serial tail keeps its room.
+    const bool withPrevious = g_writes < 3;
+    const uint32_t gaspBudget = withPrevious ? 16384 : 4096;
+    if (t.used + gaspBudget < sizeof(g_text)) {
+        t.str("== last gasp ==\n");
+        t.used += LastGaspFormat(g_text + t.used, gaspBudget, withPrevious);
+        g_text[t.used] = 0;
+    }
     // The serial tail is a superset of the kernel log ring (KPrintf and
     // KLog also print to serial) and includes SerialPrintf diagnostics.
     t.str("== serial tail (newest bytes that fit) ==\n");
@@ -328,7 +358,7 @@ int WriteRecord()
     ++g_writes;
     g_lastBytes = bytes;
     g_lastWriteMs = ApicTickCount();
-    g_lastSerial = serial;
+    __atomic_store_n(&g_lastSerial, serial, __ATOMIC_RELEASE);
     if (g_sequence != ~uint64_t(0)) ++g_sequence;
     return 0;
 }
@@ -428,6 +458,9 @@ void LastLogStart()
     if (!thread) { SerialPuts("lastlog: thread creation failed\n"); return; }
     SchedulerAddProcess(thread);
 }
+
+bool LastLogReady() { return LoadState() == State::Ready && __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE); }
+uint64_t LastLogPersistedSerial() { return __atomic_load_n(&g_lastSerial, __ATOMIC_ACQUIRE); }
 
 void LastLogRequestFlush()
 {

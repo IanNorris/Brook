@@ -14,6 +14,19 @@ struct CursorImageStorage {
 };
 using CursorImage = CursorImageStorage<CursorCapacity>;
 using HardwareCursorImage = CursorImageStorage<HardwareCursorCapacity>;
+// The locator ring's outer edge reaches this far from the hotspot, at every
+// cursor size (ComposeCursorFrame).
+constexpr uint32_t CursorLocatorReach = (CursorCapacity - 1) / 2;
+// The composed frame the compositor shows: a cursor image plus the locator
+// ring. The hotspot may be any image pixel, so the ring can need up to
+// CursorLocatorReach px on each side of the image's extent; with the image's
+// tip at its top-left only one side is ever needed per axis.
+constexpr uint32_t CursorFrameCapacity = CursorCapacity + CursorLocatorReach + 1;
+static_assert(CursorLocatorReach + CursorCapacity <= CursorFrameCapacity,
+              "ring left of a hotspot at column 0 plus the whole image");
+static_assert((CursorCapacity - 1) + CursorLocatorReach + 1 <= CursorFrameCapacity,
+              "ring right of a hotspot at the image's last column");
+using CursorFrame = CursorImageStorage<CursorFrameCapacity>;
 
 // Cursor surfaces reach the compositor in output pixels, after Wayland
 // buffer scale and viewport processing. Use the current preferred canvas
@@ -45,7 +58,8 @@ inline void ResizeClientCursor(const CursorImage& source, uint32_t side, CursorI
     }
 }
 
-inline bool PackHardwareCursor(const CursorImage& image, HardwareCursorImage& packed)
+template<uint32_t Side>
+inline bool PackHardwareCursor(const CursorImageStorage<Side>& image, HardwareCursorImage& packed)
 {
     if (image.width > HardwareCursorCapacity || image.height > HardwareCursorCapacity)
         return false;
@@ -55,7 +69,7 @@ inline bool PackHardwareCursor(const CursorImage& image, HardwareCursorImage& pa
     packed.hotY=image.hotY;
     for (uint32_t row=0; row<packed.height; ++row)
         __builtin_memcpy(packed.pixels + row*HardwareCursorCapacity,
-                         image.pixels + row*CursorCapacity, packed.width*sizeof(uint32_t));
+                         image.pixels + row*Side, packed.width*sizeof(uint32_t));
     return true;
 }
 
@@ -83,59 +97,88 @@ struct CursorLocator {
     }
 };
 
-// Compose an expanding ring below the current image without moving its tip.
-inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t side)
+// Compose the shown frame: the cursor image, and below it the locator's
+// expanding ring around the hotspot while a pulse runs (phase 1..DurationMs;
+// 0 shows the plain image). The ring's outer edge reaches CursorLocatorReach
+// px from the hotspot at every cursor size, and the image is shifted right
+// and down by however much the ring needs above and left of its tip; the
+// frame canvas holds that at the largest image, so the ring is never cut by
+// the image's bounds (Ian, 19 Dec: at 128 px the widest ring was clipped).
+// Pixels outside the frame's width x height are left zero, so whole-frame
+// comparisons see only real changes.
+inline void ComposeCursorFrame(const CursorImage& image, uint32_t phase, uint32_t side, CursorFrame& frame)
 {
-    if (!phase || phase>CursorLocator::DurationMs || frame.hotX<0 || frame.hotY<0 ||
-        static_cast<uint32_t>(frame.hotX)>=frame.width || static_cast<uint32_t>(frame.hotY)>=frame.height)
-        return;
-    const uint32_t elapsed = (phase - 1) % CursorLocator::PulseMs;
+    const uint32_t priorWidth = image.width < CursorCapacity ? image.width : CursorCapacity;
+    const uint32_t priorHeight = image.height < CursorCapacity ? image.height : CursorCapacity;
+    const bool ring = phase && phase <= CursorLocator::DurationMs && image.hotX >= 0 && image.hotY >= 0 &&
+        static_cast<uint32_t>(image.hotX) < priorWidth && static_cast<uint32_t>(image.hotY) < priorHeight;
+    const uint32_t elapsed = ring ? (phase - 1) % CursorLocator::PulseMs : 0;
     const int32_t halfWidth = side >= 48 ? 5 : 4;
-    const int32_t limit = (CursorCapacity - 1) / 2 - halfWidth;
+    const int32_t limit = static_cast<int32_t>(CursorLocatorReach) - halfWidth;
     const int32_t desiredStart = 25 + static_cast<int32_t>(side / 4);
     const int32_t start = desiredStart < limit - 12 ? desiredStart : limit - 12;
     const int32_t radius = start + (limit - start) * static_cast<int32_t>(elapsed) / CursorLocator::PulseMs;
-    const int32_t pad = radius + halfWidth;
+    const int32_t pad = ring ? radius + halfWidth : 0;
     const int32_t outer = pad * pad;
     const int32_t inner = (radius - halfWidth) * (radius - halfWidth);
     const int32_t whiteInner = (radius - halfWidth + 2) * (radius - halfWidth + 2);
     const int32_t whiteOuter = (radius + halfWidth - 2) * (radius + halfWidth - 2);
-    const uint32_t priorWidth=frame.width,priorHeight=frame.height;
-    const auto shift=[&](int32_t hotspot,uint32_t extent) {
-        const int32_t room=static_cast<int32_t>(CursorCapacity-extent);
-        const int32_t desired=hotspot<pad?pad-hotspot:0;
-        return desired<room?desired:room;
-    };
-    const int32_t shiftX=shift(frame.hotX,priorWidth),shiftY=shift(frame.hotY,priorHeight);
-    const int32_t hotX=frame.hotX+shiftX,hotY=frame.hotY+shiftY;
+    // Room left of and above the tip, then the union of the shifted image and
+    // the ring; both always fit (static_asserts at CursorFrameCapacity), and
+    // the clamps only guard the canvas.
+    const auto shift=[&](int32_t hotspot) { return ring && hotspot<pad ? pad-hotspot : 0; };
+    const int32_t shiftX=shift(image.hotX),shiftY=shift(image.hotY);
+    const int32_t hotX=image.hotX+shiftX,hotY=image.hotY+shiftY;
     const auto extent=[&](int32_t hotspot,uint32_t shifted) {
-        const uint32_t desired=static_cast<uint32_t>(hotspot+pad+1);
+        const uint32_t desired=ring?static_cast<uint32_t>(hotspot+pad+1):0;
         const uint32_t unionWidth=desired>shifted?desired:shifted;
-        return unionWidth<CursorCapacity?unionWidth:CursorCapacity;
+        return unionWidth<CursorFrameCapacity?unionWidth:CursorFrameCapacity;
     };
     const uint32_t width=extent(hotX,priorWidth+shiftX),height=extent(hotY,priorHeight+shiftY);
+    // Clear what the previous frame used outside the new one.
+    const uint32_t oldWidth=frame.width<CursorFrameCapacity?frame.width:CursorFrameCapacity;
+    const uint32_t oldHeight=frame.height<CursorFrameCapacity?frame.height:CursorFrameCapacity;
+    for (uint32_t y=0; y<oldHeight; ++y)
+        for (uint32_t x=y<height?width:0; x<oldWidth; ++x)
+            frame.pixels[y*CursorFrameCapacity+x]=0;
     const uint32_t alpha = 255u - (elapsed > 210 ? 255u * (elapsed - 210) / 140u : 0u);
-    for (int32_t y=static_cast<int32_t>(height)-1; y>=0; --y)
-        for (int32_t x=static_cast<int32_t>(width)-1; x>=0; --x) {
-            const int32_t sx=x-shiftX,sy=y-shiftY;
+    for (uint32_t y=0; y<height; ++y)
+        for (uint32_t x=0; x<width; ++x) {
+            const int32_t sx=static_cast<int32_t>(x)-shiftX,sy=static_cast<int32_t>(y)-shiftY;
             uint32_t pixel=0;
             if (sx>=0 && sy>=0 && static_cast<uint32_t>(sx)<priorWidth && static_cast<uint32_t>(sy)<priorHeight)
-                pixel=frame.pixels[sy*CursorCapacity+sx];
-            if (!(pixel>>24)) {
-                const int32_t dx=x-hotX,dy=y-hotY,distance=dx*dx+dy*dy;
+                pixel=image.pixels[sy*CursorCapacity+sx];
+            if (ring && !(pixel>>24)) {
+                const int32_t dx=static_cast<int32_t>(x)-hotX,dy=static_cast<int32_t>(y)-hotY,distance=dx*dx+dy*dy;
                 if (distance >= inner && distance <= outer)
                     pixel = (alpha << 24) | (distance >= whiteInner && distance <= whiteOuter ? 0xffffffu : 0u);
             }
-            frame.pixels[y*CursorCapacity+x]=pixel;
+            frame.pixels[y*CursorFrameCapacity+x]=pixel;
         }
     frame.width=width; frame.height=height; frame.hotX=hotX; frame.hotY=hotY;
 }
 
-inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32_t height)
+// Whole-frame equality for frames from ComposeCursorFrame (zero outside
+// width x height), reading only the rows the frames use.
+inline bool CursorFramesEqual(const CursorFrame& a, const CursorFrame& b)
+{
+    if (a.width != b.width || a.height != b.height || a.hotX != b.hotX || a.hotY != b.hotY)
+        return false;
+    const uint32_t width = a.width < CursorFrameCapacity ? a.width : CursorFrameCapacity;
+    const uint32_t height = a.height < CursorFrameCapacity ? a.height : CursorFrameCapacity;
+    for (uint32_t row = 0; row < height; ++row)
+        if (__builtin_memcmp(a.pixels + row * CursorFrameCapacity, b.pixels + row * CursorFrameCapacity,
+                             width * sizeof(uint32_t)))
+            return false;
+    return true;
+}
+
+inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32_t height,
+                                  uint32_t stride = CursorCapacity)
 {
     for (uint32_t row = 0; row < height; ++row)
         for (uint32_t col = 0; col < width; ++col)
-            if (pixels[row * CursorCapacity + col] >> 24)
+            if (pixels[row * stride + col] >> 24)
                 return true;
     return false;
 }

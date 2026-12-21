@@ -137,6 +137,32 @@ static void TestPausedLinkKeepsSiblingLive() {
     }
 }
 
+// 19 Dec RTX boot after a reset: head 1 must never scan out the bring-up test
+// patterns or uninitialised VRAM. The desktop's Up1(true) fills C black before the
+// window UPDATE shows it, and D black before any flip; `driver up 1` keeps the patterns.
+static void TestHead1BlankBeforeShow(){
+    for(const bool blank:{true,false}){
+        DRig g;
+        assert(g.d->Up0()&&g.d->Up1(blank));
+        const Surface c=g.r1->win.surf,dd=NvDisplayDriver<HBackend>::Second(c);
+        const HBackend::Fill* fc=nullptr;const HBackend::Fill* fd=nullptr;
+        for(const auto& f:g.b.fills){if(f.vram==c.vram)fc=&f;if(f.vram==dd.vram)fd=&f;}
+        assert(fc&&fd);
+        // Before the show: window 2 was not yet scanning out C.
+        assert(fc->iso==0||fc->offset!=uint32_t(c.vram>>8));
+        assert(g.Arm(3,c57e::SET_CONTEXT_DMA_ISO0)==kHandleIsoPitch&&g.Arm(3,c57e::SET_OFFSET0)==uint32_t(c.vram>>8));
+        // D is filled while C is still the front buffer.
+        assert(fd->offset==uint32_t(c.vram>>8)&&g.d->f[1].front==0);
+        if(blank){
+            assert(fc->colour==kHeadBlank&&fc->marker==kHeadBlank&&fc->lines==0);
+            assert(fd->colour==kHeadBlank&&fd->marker==kHeadBlank&&fd->lines==0);
+        }else{
+            assert(fc->colour==kHeadFill&&fc->marker==kHeadMarker&&fc->lines==kHeadMarkerLines);
+            assert(fd->colour==kFillD);
+        }
+        assert(g.d->Down1()&&g.d->Down0());
+    }
+}
 static void TestBothOutputs(){
     for(int order=0;order<2;++order){
         DRig g;
@@ -171,14 +197,27 @@ static void TestBothOutputs(){
      assert(g.b.Count("\"nv_driver_out\":1")>=1);}
 }
 
-static void TestDirectClientAndSibling(){
+static void TestDirectClientAndSibling(bool extra){
+    using namespace brook::nvbar1;
     DRig g;
     constexpr uint64_t limit=(8ull<<30)-1;
     g.r0->base.clientIsoLimit=g.r1->cfg.base.clientIsoLimit=limit;
+    if(extra)g.r0->base.isoLimit=g.r1->cfg.base.isoLimit=kGlassExtraLimit-1;
     assert(g.d->Up0() && g.d->Up1());
     assert(!memcmp(g.r0->img.words,g.r1->img.words,sizeof(g.r0->img.words)));
     auto& flipper=g.d->f[0];
     constexpr int8_t slot=NvWindowFlipper<HBackend>::kFirstClient;
+    if(extra){
+        g.d->f[0].SetThird(g.d->HeadZeroThird());
+        g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+        for(uint32_t head=0;head<2;++head){
+            auto& f=g.d->f[head];
+            auto fourth=f.surf[0];
+            fourth.vram=kApertureBytes+head*kScanoutSlot;
+            f.SetFourth(fourth);
+            assert(f.nbuf==4 && f.nbuf==slot && !f.IsClient(3) && f.IsClient(slot));
+        }
+    }
     const Surface first{0x40000000,3840,2160,15360,c57e::FORMAT_X8R8G8B8};
     ClientSurface tiled{};
     const uint64_t tiledBytes=15360ull*2304;
@@ -197,12 +236,12 @@ static void TestDirectClientAndSibling(){
     ++g.c.loadvManual[0];
     assert(flipper.Poll()==FlipState::Idle && flipper.front==slot);
     auto& sibling=g.d->f[1];
-    const int8_t back=sibling.Back();
+    const int8_t back=extra?3:sibling.Back();
     assert(back>=0 && sibling.Present(back)==0);
     ++g.c.loadvManual[1];
     assert(sibling.Poll()==FlipState::Idle && sibling.front==back);
     assert(flipper.front==slot && flipper.ClientOwned(slot));
-    const int8_t compose=flipper.Back();
+    const int8_t compose=extra?3:flipper.Back();
     assert(compose>=0 && compose<int8_t(flipper.nbuf) && flipper.Present(compose,0,1,37)==0);
     assert(!flipper.confirmedReplacement);
     ++g.c.loadvManual[0];
@@ -290,6 +329,76 @@ static void TestDirectLiveAdmission(){
     assert(policy.phase==DirectAdmissionPhase::Off && !policy.affected);
     g.c.manualLoadv=false;
     g.d->Quiesce();
+}
+
+// T34: the boot trial armed direct scanout for BG3's first launch; the first
+// standby after use left it Uncertain. Status must name both.
+static void TestDirectProvenance() {
+    DirectAdmission boot;
+    boot.Observe(7,8);
+    assert(boot.armedBy==DirectArm::None && boot.lastDisarm==DirectDisarm::None);
+    assert(boot.Enable(7,8,3,0,0,DirectArm::Boot));
+    assert(boot.armedBy==DirectArm::Boot && boot.arms==1 && !boot.allowBootOn);
+    boot.NoteClient(0);
+    boot.Refresh(7,8,0,0,0,0,600000);   // both heads in standby after use
+    assert(boot.phase==DirectAdmissionPhase::Uncertain && boot.lastDisarm==DirectDisarm::Unusable && boot.disarms==1);
+    assert(!boot.Enable(7,8,3,0,0));    // Uncertain is never revived
+    boot.Refresh(7,8,3,0,0,0,600100);
+    assert(boot.disarms==1);            // no double count once Uncertain
+
+    DirectAdmission owner;
+    owner.Observe(7,8);
+    assert(owner.Enable(7,8,3,0,0));
+    assert(owner.armedBy==DirectArm::Manual);
+    owner.NoteClient(1);
+    owner.Refresh(9,8,3,0,0,0,10);
+    assert(owner.lastDisarm==DirectDisarm::OwnerChanged);
+
+    DirectAdmission manual;
+    manual.Observe(7,8);
+    assert(manual.Enable(7,8,3,0,0));
+    manual.Disable(5);                  // unused: straight to Off
+    assert(manual.phase==DirectAdmissionPhase::Off && manual.lastDisarm==DirectDisarm::Manual && manual.disarms==1);
+    manual.Disable(6);                  // already off: nothing to record
+    assert(manual.disarms==1);
+    assert(!strcmp(DirectDisarmName(DirectDisarm::Unusable),"heads unusable (standby, unplug or recovery) while used"));
+    assert(!strcmp(DirectArmName(DirectArm::Boot),"boot trial"));
+}
+
+static void TestDirectStandbyBeforeFirstClient() {
+    DirectAdmission initial;
+    initial.Observe(7,8);
+    assert(initial.Enable(7,8,3,0,0));
+    const auto generation=initial.generation;
+    auto policy=initial;
+    // Both heads in D3, then staggered D0 and link confirmation.
+    for(unsigned usable : {0u,0u,1u,3u}) {
+        policy.Refresh(7,8,usable,0,0,0,600000,true);
+        assert(policy.phase==DirectAdmissionPhase::On && !policy.Admit(7,8));
+        assert(!policy.Enable(7,8,usable,0,0));
+    }
+    auto disabled=policy;
+    disabled.Disable(600010);
+    disabled.Refresh(7,8,3,0,0,0,601000);
+    assert(disabled.phase==DirectAdmissionPhase::Off && !disabled.Admit(7,8));
+    policy.Refresh(7,8,3,0,0,0,601000);
+    assert(policy.Admit(7,8) && policy.generation==generation && !policy.affected);
+
+    for(unsigned failure=0; failure<9; ++failure) {
+        auto p=initial;
+        if(failure==5 || failure==6 || failure==7)p.NoteClient(0);
+        if(failure==6 || failure==7)p.Disable(10);
+        if(failure==7) {
+            p.Refresh(7,8,3,0,0,1,11);
+            assert(p.Enable(7,8,3,0,0)); // a completed drain does not erase prior use
+        }
+        if(failure==8)p.Refresh(7,8,0,0,0,0,12,true);
+        p.Refresh(failure==0?9:7,failure==1?9:8,0,failure==2?1:0,failure==3?2:0,0,13,
+                  failure!=4 && failure!=8);
+        assert(p.phase==DirectAdmissionPhase::Uncertain);
+        p.Refresh(7,8,3,0,0,0,14);
+        assert(!p.Admit(7,8) && !p.Enable(7,8,3,0,0));
+    }
 }
 
 static void TestDirectLiveUncertainty() {
@@ -1835,7 +1944,8 @@ int main(){
     TestCaptureTimeoutDoesNotInterruptPresent();
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
-    TestOutput0();TestBothOutputs();TestDirectClientAndSibling();TestDirectLiveAdmission();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
+    TestOutput0();TestHead1BlankBeforeShow();TestBothOutputs();TestDirectClientAndSibling(false);TestDirectClientAndSibling(true);
+    TestDirectLiveAdmission();TestDirectProvenance();TestDirectStandbyBeforeFirstClient();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();
     puts("test_nv_disp_driver: ok");return 0;
 }

@@ -5,7 +5,9 @@
 //             (binary, on the GPU-neutral GpuSyncTable)
 //   nouveau   GETPARAM, VM_INIT (records the split; the VAS is created with the first channel
 //             at M5.3), CHANNEL_ALLOC/FREE (bookkeeping only until M5.3), NVIF device NEW, its
-//             DEVICE_INFO/TIME methods, channel SCLASS, subchannel object NEW/DEL.
+//             DEVICE_INFO/TIME methods, channel SCLASS, subchannel object NEW/DEL,
+//             GET_ZCULL_INFO (Linux 7.0 / Mesa 26.1 zcull; no uAPI version bump: NVK only
+//             checks whether the ioctl succeeds).
 // Layouts: Mesa include/drm-uapi/nouveau_drm.h, src/nouveau/drm/nvif/{ioctl,cl0080,class}.h (MIT).
 // Every other command returns -ENOTTY; M5.2 adds GEM/VM_BIND, M5.3 EXEC; PRIME sharing is in
 // nv_drm_prime.h (included at the end).
@@ -43,7 +45,8 @@ constexpr uint32_t DRM_SYNCOBJ_CREATE_SIGNALED = 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_
                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT = 2;
 // nouveau (DRM_COMMAND_BASE + n)
 constexpr uint32_t NV_GETPARAM = 0x00, NV_CHANNEL_ALLOC = 0x02, NV_CHANNEL_FREE = 0x03, NV_NVIF = 0x07,
-                   NV_VM_INIT = 0x10, NV_VM_BIND = 0x11, NV_EXEC = 0x12, NV_GEM_NEW = 0x40, NV_GEM_CPU_PREP = 0x42,
+                   NV_VM_INIT = 0x10, NV_VM_BIND = 0x11, NV_EXEC = 0x12, NV_GET_ZCULL_INFO = 0x13,
+                   NV_GEM_NEW = 0x40, NV_GEM_CPU_PREP = 0x42,
                    NV_GEM_CPU_FINI = 0x43, NV_GEM_INFO = 0x44;
 constexpr uint32_t NR_GEM_CLOSE = 0x09;
 constexpr uint32_t VM_BIND_OP_MAP = 0, VM_BIND_OP_UNMAP = 1, VM_BIND_SPARSE = 1u << 8, VM_BIND_RUN_ASYNC = 1,
@@ -103,6 +106,24 @@ struct NvDeviceInfo {   // nv_device_info_v0
 };
 static_assert(sizeof(NvDeviceInfo) == 104);
 struct NvDeviceTime { uint8_t version, pad01[7]; uint64_t time; };
+// struct drm_nouveau_get_zcull_info (DRM_IOR 0x13). All but the ctxsw pair come from RM's
+// NV2080_CTRL_CMD_GR_GET_ZCULL_INFO; ctxsw_size/_align are RM's GRAPHICS_ZCULL context-buffer
+// entry. NVK sizes zcull regions and per-image save areas from these.
+struct NvZcullInfo {
+    uint32_t width_align_pixels, height_align_pixels, pixel_squares_by_aliquots, aliquot_total,
+             zcull_region_byte_multiplier, zcull_region_header_size, zcull_subregion_header_size,
+             subregion_count, subregion_width_align_pixels, subregion_height_align_pixels,
+             ctxsw_size, ctxsw_align;
+};
+static_assert(sizeof(NvZcullInfo) == 48);
+// NVK divides by the alignments and the aliquot area and sizes save areas from the byte
+// multiplier, so a reply with any of them zero (an RM that does not support zcull) is not
+// published; NVK then keeps zcull off as it does with nouveau before Linux 7.0.
+inline bool ZcullInfoUsable(const NvZcullInfo& z) {
+    return z.width_align_pixels && z.height_align_pixels && z.pixel_squares_by_aliquots && z.aliquot_total &&
+           z.zcull_region_byte_multiplier && z.subregion_count && z.subregion_width_align_pixels &&
+           z.subregion_height_align_pixels;
+}
 
 // What the kernel publishes once GSP-RM is up (nv_gsp_live -> NvDrmPublish).
 struct DeviceInfo {
@@ -133,6 +154,15 @@ struct DeviceInfo {
     // 0x08-0x0e on VRAM-only BOs and the backend writes comptag lines for them.
     bool compression = false;
     Bar1PoolPrograms bar1_pool_programs{};
+    // GET_ZCULL_INFO: answered only with usable RM zcull info and while the live switch
+    // (`nv-gsp drm zcull on|off`, /etc/nv-drm-no-zcull at boot) is on. NVK reads it once per
+    // VkPhysicalDevice, so a switch applies to processes started after it.
+    NvZcullInfo zcull{};
+    bool has_zcull = false;
+    const bool* zcull_enabled = nullptr;   // null: on
+    bool Zcull() const {
+        return has_zcull && (!zcull_enabled || __atomic_load_n(zcull_enabled, __ATOMIC_ACQUIRE));
+    }
 };
 
 // User memory and the clock, injected (live: CopyFromUser/CopyToUser; host test: memcpy).
@@ -616,6 +646,12 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
         default: return kEINVAL;
     }
     return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;
+}
+
+inline int64_t GetZcullInfo(File& f, const UserAccess& u, uint64_t arg) {
+    if (!f.dev || !f.dev->Zcull()) return kENOTTY;   // nouveau's answer when RM has no zcull info
+    const NvZcullInfo z = f.dev->zcull;
+    return u.write(u.ctx, arg, &z, sizeof(z)) ? 0 : kEFAULT;
 }
 
 inline int64_t VmInit(File& f, const UserAccess& u, uint64_t arg) {
@@ -1570,6 +1606,8 @@ inline int64_t Ioctl(File& f, const UserAccess& u, uint64_t cmd, uint64_t arg, b
         case kDrmCommandBase + NV_GEM_CPU_FINI: return sized(sizeof(CpuPrep)) ? 0 : kEINVAL;
         case kDrmCommandBase + NV_VM_BIND: return sized(sizeof(VmBind)) ? VmBindIoctl(f, u, arg) : kEINVAL;
         case kDrmCommandBase + NV_EXEC: return sized(sizeof(Exec)) ? ExecIoctl(f, u, arg) : kEINVAL;
+        case kDrmCommandBase + NV_GET_ZCULL_INFO:
+            return sized(sizeof(NvZcullInfo)) ? GetZcullInfo(f, u, arg) : kEINVAL;
         default: return kENOTTY;
     }
 }

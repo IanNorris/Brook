@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 #include "session_lock.h"
 #include "debug_bridge_ro_policy.h"
 #include "kernel_constinit.h"
@@ -14,6 +15,8 @@
 #include "idle_irq_accounting.h"
 #include "sched_lock_owner.h"
 #include "sched_lock_stats.h"
+#include "sched_watchdog.h"
+#include "stall_record.h"
 #include "dsp_producer_timing.h"
 #include "syscall_timing.h"
 #include "wait_stats.h"
@@ -38,6 +41,7 @@
 #include "cpu_idle.h"
 #include "thermal_runtime.h"
 #include "intel_bdw_scanout_target.h"
+#include "nv_glass_light.h"
 #include "desktop_present_policy.h"
 #if defined(BROOK_GPU_SUBMISSION_TIMING)
 #include "native_tsc_observe.h"
@@ -86,6 +90,7 @@
 #include "memory/exec_page_cache.h"
 #include "memory/address_space.h"
 #include "memory/mapping_access_timing.h"
+#include "memory/pte_owner_timing.h"
 #include "memory/virtual_memory.h"
 #include "klog.h"
 #include "profiler.h"
@@ -131,6 +136,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "frame_timing_reply.h"
 #include "compat_census_runtime.h"
 #include "lastlog.h"
+#include "fault_guard.h"
 #include "intel_bdw_hang_diag.h"
 
 // External C functions used by debug channel
@@ -1311,7 +1317,7 @@ static int NetSendUdpFrom(uint32_t source, uint32_t dstIp, uint16_t srcPort, uin
                           const void* data, uint32_t dataLen,uint64_t scope=0)
 {
     uint32_t udpLen = sizeof(UdpHeader) + dataLen;
-    if (udpLen > ETH_MTU - sizeof(Ipv4Header)) return -1;
+    if (udpLen > ETH_MTU - sizeof(Ipv4Header)) return -3; // no fragmentation: too large
 
     alignas(16) uint8_t buf[ETH_MTU];
     auto* udp = reinterpret_cast<UdpHeader*>(buf);
@@ -2821,11 +2827,34 @@ int SockBind(int sockIdx, const SockAddrIn* addr, SocketBindActor actor)
     return result;
 }
 
+// A datagram that meets a full device transmit ring (-11) is retried for at
+// most UDP_TX_BUSY_RETRY_MS, then dropped and reported as sent. That is what
+// Linux does when its queue drops a datagram and the socket has no IP_RECVERR:
+// datagram senders already expect loss. Returning an error instead made
+// Chromium's QUIC writer treat EIO as fatal and close the connection, so every
+// in-flight YouTube segment failed ("Something went wrong") on the Dell's
+// eight-slot USB Ethernet ring.
+static constexpr uint64_t UDP_TX_BUSY_RETRY_MS = 2;
+static constexpr uint32_t UDP_TX_BUSY_RETRY_LIMIT = 64; // bound even if the tick stalls
+static uint64_t g_udpTxBusyRetries, g_udpTxBusyDrops;
+
+// Map internal transmit results to the errno a datagram sender expects.
+static int UdpSendErrno(int result)
+{
+    switch (result) {
+    case -1: return -101;  // ENETUNREACH: no interface, source or gateway
+    case -2: return -113;  // EHOSTUNREACH: neighbour resolution failed
+    case -3: return -90;   // EMSGSIZE: larger than one unfragmented frame
+    case -5: return -100;  // ENETDOWN: the interface has failed
+    default: return result; // already an errno (EPIPE, EADDRINUSE, ...)
+    }
+}
+
 int SockSendTo(int sockIdx, const void* buf, uint32_t len,
                const SockAddrIn* dest)
 {
-    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -1;
-    if (!g_sockUsed[sockIdx]) return -1;
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -9; // EBADF
+    if (!g_sockUsed[sockIdx]) return -9;
 
     Socket& s = g_sockets[sockIdx];
 
@@ -2842,7 +2871,7 @@ int SockSendTo(int sockIdx, const void* buf, uint32_t len,
         dstPort = ntohs(s.remotePort);
     } else {
         SpinLockRelease(&s.lock);
-        return -1;
+        return -89; // EDESTADDRREQ: unconnected and no destination
     }
 
     const int bindError = s.bound ? 0 : PublishPort(sockIdx, 0, 0, {s.identity.uid, false});
@@ -2861,7 +2890,19 @@ int SockSendTo(int sockIdx, const void* buf, uint32_t len,
                      ntohl(dstIp) & 0xFF);
     }
 
-    return NetSendUdpFrom(source,dstIp,ntohs(sourcePort),dstPort,buf,len,s.networkScope);
+    const uint64_t deadline = ApicTickCount() + UDP_TX_BUSY_RETRY_MS;
+    int result = NetSendUdpFrom(source,dstIp,ntohs(sourcePort),dstPort,buf,len,s.networkScope);
+    for (uint32_t attempt = 0; result == -11 && attempt < UDP_TX_BUSY_RETRY_LIMIT &&
+                               ApicTickCount() < deadline; ++attempt) {
+        __atomic_fetch_add(&g_udpTxBusyRetries, 1, __ATOMIC_RELAXED);
+        SchedulerYield(); // no lock is held: the socket lock was released above
+        result = NetSendUdpFrom(source,dstIp,ntohs(sourcePort),dstPort,buf,len,s.networkScope);
+    }
+    if (result == -11) {
+        __atomic_fetch_add(&g_udpTxBusyDrops, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return UdpSendErrno(result);
 }
 
 // Allocate outside the socket lock. A concurrent setter or reader can change
@@ -5527,6 +5568,162 @@ static bool MatchLogLevel(const char* name, LogLevel* out)
 // Fixed-buffer replies: no dependency on a userspace printf implementation.
 using BridgeReply = BridgeReplyBuffer<DebugChannelSend>;
 
+static const char* PtePhaseName(PteTimingPhase phase) {
+    const char* phases[]={"idle","running","stopped","expired","limit","clock_error"};
+    return phases[static_cast<unsigned>(phase)];
+}
+
+// Called only after authentication. Keep the AS, scheduler and user-PT locks
+// disjoint. A concurrent writer or exec invalidates the observation.
+template<typename Space>
+static void DebugMappingGrowth(const char* args) {
+    uint64_t pid=0,incarnation=0;
+    if (*args=='0' || !ParseCoreLiveDecimal(args,pid) || pid>65535 || *args!=' ' ||
+        *++args=='0' || !ParseCoreLiveDecimal(args,incarnation) || *args) {
+        DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;
+    }
+    PteHashSnapshot mode{};
+    if (!VmmPteHash(PteHashCommand::Status,mode) || mode.timingPhase!=PteTimingPhase::Idle) {
+        DebugChannelSend("{\"error\":\"pte timing reserved\"}\n");return;
+    }
+    bool exists=false;
+    Space* space=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    if (!space) { DebugChannelSend("{\"error\":\"no matching address space\"}\n");return; }
+    const auto before=ApicTickCount();
+    if (!KRwLockTryReadLock(&space->mutation)) {
+        AddressSpaceUnref(space);
+        DebugChannelSend("{\"error\":\"address space busy\"}\n");return;
+    }
+    const auto id=space->identity;
+    const auto snapshot=space->growth;
+    KRwLockReadUnlock(&space->mutation);
+    const auto after=ApicTickCount();
+    auto* current=SchedulerReferenceProcessAddressSpace(uint16_t(pid),incarnation,&exists);
+    const bool same=current==space;
+    AddressSpaceUnref(current);
+    AddressSpaceUnref(space);
+    PteHashSnapshot end{};
+    if (!same || !VmmPteHash(PteHashCommand::Status,end) || end.generation!=mode.generation ||
+        end.timingPhase!=PteTimingPhase::Idle) {
+        DebugChannelSend("{\"error\":\"mapping observation changed\"}\n");return;
+    }
+    BridgeReply r;
+    r.text("{\"pte_growth_api\":1,");r.field("as_id",id);
+    r.text(",");r.field("generation",mode.generation);
+    r.text(",");r.field("begin_ms",before);r.text(",");r.field("end_ms",after);
+    const auto array=[&](const auto& rows,auto write) {
+        r.append('[');
+        bool first=true;
+        for(const auto& row:rows) {
+            if(!first) r.append(',');
+            first=false;
+            write(row);
+        }
+        r.append(']');
+    };
+    const auto extent=[&](const auto& e) { r.number(e.calls);r.append(',');r.number(e.pages); };
+    const auto cause=[&](const auto& c) {
+        r.append('[');extent(c.extents);r.append(',');r.number(c.exact512);r.append(']');
+    };
+    const auto value=[&](uint64_t n){r.number(n);};
+    r.text(",\"creates\":");
+    array(snapshot.creates,[&](const auto& e){r.append('[');extent(e);r.append(']');});
+    r.text(",\"advancing\":");
+    array(snapshot.advancing,[&](const auto& a){
+        r.append('[');extent(a.extents);r.append(',');r.number(a.cursorPages);r.append(']');
+    });
+    r.text(",\"kinds\":");array(snapshot.kinds,cause);
+    r.text(",\"nv\":");array(snapshot.nv,cause);
+    r.text(",\"advance_sizes\":");array(snapshot.createSizes,value);
+    r.text(",");r.field("hinted512",snapshot.hinted512);
+    r.text(",\"removes\":[");extent(snapshot.removes);r.append(']');
+    r.text(",\"remove_sizes\":");array(snapshot.removeSizes,value);
+    r.text("}\n");r.send();
+}
+
+static void DebugPteHashCommand(const char* cmd,uint32_t len) {
+    if(!DebugChannelReplyAuthenticated()){
+        DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
+    }
+    PteHashCommand op=PteHashCommand::Status;
+    bool valid=true;
+    for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+    if constexpr (DebugChannelSupportsAuthentication) {
+        constexpr char growth[]="pte hash growth ";
+        if(valid && StrStartsWith(cmd,growth)) {
+            DebugMappingGrowth<AddressSpaceState>(cmd+sizeof(growth)-1);return;
+        }
+    }
+    if(NetStrEq(cmd,"pte hash legacy"))op=PteHashCommand::Legacy;
+    else if(NetStrEq(cmd,"pte hash mixed"))op=PteHashCommand::Mixed;
+    else if(NetStrEq(cmd,"pte hash occupancy"))op=PteHashCommand::Occupancy;
+    else if(!NetStrEq(cmd,"pte hash status"))valid=false;
+    if(!valid){DebugChannelSend("{\"error\":\"invalid pte hash command\"}\n");return;}
+    PteHashSnapshot s{};
+    const bool ok=VmmPteHash(op,s);
+    BridgeReply r;
+    r.text("{\"pte_hash_api\":1,\"ok\":");r.text(ok?"true":"false");
+    r.text(",\"mode\":");r.quoted(s.mixed?"mixed":"legacy");
+    r.text(",");r.field("generation",s.generation);
+    r.text(",\"timing_phase\":");r.quoted(PtePhaseName(s.timingPhase));
+    r.text(",");r.field("timing_generation",s.timingGeneration);
+    if(op==PteHashCommand::Occupancy){
+        r.text(",");r.field("live",s.occupancy.live);
+        r.text(",");r.field("empty",s.occupancy.empty);
+        r.text(",");r.field("peak",s.occupancy.peak);
+        r.text(",");r.field("installs",s.occupancy.installs);
+        r.text(",");r.field("removals",s.occupancy.removals);
+    }
+    r.text("}\n");r.send();
+}
+
+static void DebugPteTimingCommand(const char* cmd,uint32_t len) {
+    if(!DebugChannelReplyAuthenticated()){
+        DebugChannelSend("{\"error\":\"authentication required\"}\n");return;
+    }
+    PteTimingCommand op=PteTimingCommand::Status;
+    uint64_t expected=0;
+    bool valid=true;
+    for(uint32_t i=0;i<len;++i)if(!cmd[i])valid=false;
+    if(NetStrEq(cmd,"pte timing arm"))op=PteTimingCommand::Arm;
+    else if(!NetStrEq(cmd,"pte timing status")){
+        constexpr char stop[]="pte timing stop ",clear[]="pte timing clear ";
+        const char* arg=nullptr;
+        if(StrStartsWith(cmd,stop)){op=PteTimingCommand::Stop;arg=cmd+sizeof(stop)-1;}
+        else if(StrStartsWith(cmd,clear)){op=PteTimingCommand::Clear;arg=cmd+sizeof(clear)-1;}
+        if(!arg || *arg=='0' || !ParseCoreLiveDecimal(arg,expected) || *arg)valid=false;
+    }
+    if(!valid){DebugChannelSend("{\"error\":\"invalid pte timing command\"}\n");return;}
+    PteTimingSnapshot s{};
+    const bool ok=VmmPteTiming(op,expected,s);
+    // The snapshot was copied before formatting. No bridge work under the lock.
+    BridgeReply r;
+    r.text("{\"pte_timing_api\":1,\"ok\":");r.text(ok?"true":"false");
+    r.text(",\"phase\":");r.quoted(PtePhaseName(s.phase));
+    r.text(",");r.field("generation",s.generation);
+    r.text(",");r.field("duration_limit_ns",PteTimingDurationNs);
+    r.text(",");r.field("read_limit",PteTimingReads);
+    r.text(",");r.field("range_limit",PteTimingRanges);
+    r.text(",");r.field("range_lookup_limit",PteTimingRangeLookups);
+    r.text(",");r.field("start_ns",s.startNs);
+    r.text(",");r.field("finished_ns",s.finishedNs);
+    r.text(",");r.field("reads_closed_ns",s.readsClosedNs);
+    r.text(",");r.field("ranges_closed_ns",s.rangesClosedNs);
+    r.text(",\"dropped_interval\":");r.text(s.droppedInterval?"true":"false");
+    r.text(",\"partial_range\":");r.text(s.partialRange?"true":"false");
+    const auto row=[&](const char* name,const PteTimingRow& d){
+        r.text(",");r.quoted(name);r.text(":{");r.field("locks",d.locks);
+        r.text(",");r.field("acquire_ns",d.acquireNs);r.text(",");r.field("max_acquire_ns",d.maxAcquireNs);
+        r.text(",");r.field("hold_ns",d.holdNs);r.text(",");r.field("max_hold_ns",d.maxHoldNs);
+        r.text(",");r.field("lookups",d.lookups);r.text(",");r.field("lookup_ns",d.lookupNs);
+        r.text(",");r.field("max_lookup_ns",d.maxLookupNs);r.text(",");r.field("probes",d.probes);
+        r.text(",");r.field("max_probes",d.maxProbes);r.text(",");r.field("ge16",d.ge16);
+        r.text(",");r.field("ge64",d.ge64);r.text(",");r.field("ge256",d.ge256);r.text("}");
+    };
+    row("read_no_escape",s.plain);row("read_escape",s.escaped);row("range",s.range);
+    r.text("}\n");r.send();
+}
+
 static void DebugRuntimeHistory(unsigned cpu,bool rows)
 {
     RuntimeHistorySnapshot s{};
@@ -5558,6 +5755,84 @@ static void DebugRuntimeHistory(unsigned cpu,bool rows)
         v.text(",\"baseline_after\":");v.text(e.baselineAfter?"true":"false");v.text("}");v.send();
     }
     DebugChannelSend("]}\n");
+}
+
+static void DebugSchedulerWatchdogStatus()
+{
+    const auto st=SchedWatchdogReadStatus();BridgeReply r;
+    r.text("{\"sched_watchdog\":");r.text(st.enabled?"true":"false");
+    r.text(",");r.field("threshold_ms",st.thresholdMs);r.text(",");r.field("events",st.events);
+    r.text(",");r.field("ring",schedwd::RingSize);r.text(",");r.field("nmi_sent",st.nmiSent);
+    r.text(",");r.field("nmi_captured",st.nmiCaptured);r.text(",");r.field("nmi_failed",st.nmiFailed);
+    r.text(",");r.field("now_ns",ElapsedClockNs());
+    static const char* actions[]={"record","panic","reset"};
+    r.text(",");r.field("hard_ms",st.hardMs);
+    r.text(",\"hard_action\":\"");r.text(unsigned(st.hardAction)<3?actions[unsigned(st.hardAction)]:"?");r.text("\"");
+    r.text(",\"record\":");r.text(st.recordEnabled?"true":"false");
+    r.text(",");r.field("records_written",st.recordsWritten);r.text(",");r.field("records_skipped",st.recordsSkipped);
+    r.text(",\"record_base\":\"0x");r.number(StallRecordPhysBase(),true);r.text("\"");
+    stallrec::Header prev{};const uint8_t* prevPayload=nullptr;
+    r.text(",\"previous\":");r.text(StallRecordPrevious(prev,prevPayload)?"true":"false");
+    r.text("}\n");r.send();
+}
+// Previous boot's stall record: the text summary, then the serial tail it
+// carried, in chunks (one JSON line each).
+static void DebugSchedulerWatchdogPrevious(bool tail)
+{
+    static char text[16384];
+    const uint32_t n=SchedWatchdogFormatPrevious(text,sizeof(text));
+    if(!n){DebugChannelSend("{\"previous\":false}\n");return;}
+    {BridgeReply r;r.text("{\"previous\":true,\"text\":");r.quoted(text);r.text("}\n");r.send();}
+    if(!tail)return;
+    stallrec::Header h{};const uint8_t* payload=nullptr;
+    if(!StallRecordPrevious(h,payload))return;
+    const auto* sum=reinterpret_cast<const SchedWatchdogRecordSummary*>(payload);
+    if(sum->eventBytes!=sizeof(SchedWatchdogEvent)||sum->cpuBytes!=sizeof(SchedWatchdogRecordCpu))return;
+    const uint64_t at=((sizeof(*sum)+7)&~uint64_t(7))+schedwd::RingSize*sizeof(SchedWatchdogEvent)+
+        uint64_t(sum->cpuCount)*sizeof(SchedWatchdogRecordCpu);
+    if(at+sum->serialBytes>h.payloadBytes)return;
+    static char chunk[2049];
+    for(uint32_t off=0;off<sum->serialBytes;off+=2048){
+        const uint32_t len=sum->serialBytes-off<2048?sum->serialBytes-off:2048;
+        __builtin_memcpy(chunk,payload+at+off,len);chunk[len]=0;
+        BridgeReply r;r.text("{");r.field("offset",off);r.text(",\"serial\":");r.quoted(chunk);r.text("}\n");r.send();
+    }
+}
+// One JSON line per retained event, oldest first. duration_ns is to the end of
+// the stall, or to now while the CPU has still not made progress (open=true).
+static void DebugSchedulerWatchdogDump()
+{
+    DebugSchedulerWatchdogStatus();
+    const auto st=SchedWatchdogReadStatus();
+    const uint64_t first=st.events>schedwd::RingSize?st.events-schedwd::RingSize+1:1;
+    const uint64_t now=ElapsedClockNs();
+    static const char* nmiNames[]={"not_sent","sent","captured","send_failed"};
+    for(uint64_t seq=first;seq<=st.events;++seq){
+        static SchedWatchdogEvent e;
+        if(!SchedWatchdogRead(seq,e))continue;
+        const uint64_t end=e.endNs?e.endNs:now;
+        BridgeReply r;
+        r.text("{");r.field("event",e.sequence);r.text(",");r.field("cpu",e.cpu);r.text(",");r.field("detector",e.detector);
+        r.text(",");r.field("progress_ns",e.progressNs);r.text(",");r.field("detect_ns",e.detectNs);
+        r.text(",");r.field("end_ns",e.endNs);r.text(",\"open\":");r.text(e.endNs?"false":"true");
+        r.text(",");r.field("duration_ns",end>e.progressNs?end-e.progressNs:0);
+        r.text(",");r.field("detector_gap_ns",e.detectorGapNs);
+        r.text(",");r.field("pid",e.pid);r.text(",");r.field("tgid",e.tgid);
+        e.comm[schedwd::CommBytes-1]=0;r.text(",\"comm\":");r.quoted(e.comm);
+        r.text(",\"nmi\":\"");r.text(e.nmi<4?nmiNames[e.nmi]:"?");r.text("\"");
+        r.text(",\"irqs_off\":");r.text(e.nmi==2?((e.flags&0x200)?"false":"true"):"null");
+        r.text(",\"rip\":\"0x");r.number(e.nmi==2?e.rip:e.tickRip,true);r.text("\"");
+        r.text(",\"rip_source\":\"");r.text(e.nmi==2?"nmi":"last_tick");r.text("\"");
+        r.text(",\"tick_rip\":\"0x");r.number(e.tickRip,true);r.text("\"");
+        r.text(",\"rsp\":\"0x");r.number(e.rsp,true);r.text("\"");
+        r.text(",\"user\":");r.text((e.cs&3)==3?"true":"false");
+        r.text(",\"ready_lock_busy\":");r.text(e.readyLockBusy?"true":"false");
+        r.text(",\"all_proc_lock_busy\":");r.text(e.allProcLockBusy?"true":"false");
+        r.text(",\"stack\":[");
+        const uint32_t frames=e.frames<schedwd::MaxFrames?e.frames:schedwd::MaxFrames;
+        for(uint32_t i=0;i<frames;++i){if(i)r.text(",");r.text("\"0x");r.number(e.trace[i],true);r.text("\"");}
+        r.text("]}\n");r.send();
+    }
 }
 
 static void DebugSchedulerLockStats()
@@ -6375,7 +6650,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             field("send_no_neighbor",c.sendNoNeighbor);field("rx_thread_overflow",c.rxThreadOverflow);
             field("socket_rx_bytes",g_socketRxBytes);field("socket_rx_denied",g_socketRxDenied);
             field("tcp_rx_growths",g_tcpRxGrowths);
-            field("udp_rx_full",c.udpRxFull);field("udp_rx_corrupt",c.udpRxCorrupt);field("syn_queue_full",c.synQueueFull);
+            field("udp_rx_full",c.udpRxFull);field("udp_rx_corrupt",c.udpRxCorrupt);
+            field("udp_tx_busy_retries",g_udpTxBusyRetries);field("udp_tx_busy_drops",g_udpTxBusyDrops);field("syn_queue_full",c.synQueueFull);
             field("syn_no_socket",c.synNoSocket);field("syn_recv_evicted",c.synRecvEvicted);
             uint32_t rxThreads = 0;
             for (auto* p : g_netRxThreads) rxThreads += __atomic_load_n(&p, __ATOMIC_RELAXED) != nullptr;
@@ -6651,6 +6927,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  sched kvm status - advertised PV features and independent preemption hints\n"
             "  sched lock-trace on|off|reset|status - ready-lock ticket and clock observations\n"
             "  sched lock-stats on|off|reset|status - scheduler-lock hold/wait/handoff histograms and sites (default off)\n"
+            "  sched watchdog on|off|reset|status|dump|threshold <ms> - CPUs that go <ms> (default 100) without scheduling: NMI RIP/stack, task, IF (default on)\n"
+            "  sched watchdog hard <ms> [record|panic|reset]|hard off - stall that long: halt CPUs, RAM record, reset (default 10000 reset)\n"
+            "  sched watchdog record on|off|now|previous [tail] - RAM stall record kept across warm resets; previous boot's record\n"
+            "  sched watchdog test-stall <ms> - hold this CPU with interrupts off (diagnostic)\n"
             "  sched lock-mode ticket|unfair|status - FIFO tickets or unfair claims (default unfair under a hypervisor)\n"
             "  sched kregion locked|lockfree|status - kernel-region entry via ready lock (A/B) or lock-free (default)\n"
             "  sched idle-skip on|off|status - idle ticks skip the ready lock while nothing is queued (default on)\n"
@@ -7056,6 +7336,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         HeapTimingFormat(report, sizeof(report));
         DebugChannelSend(report);
     }
+    else if (StrStartsWith(cmd,"pte timing ")) {
+        DebugPteTimingCommand(cmd,len);
+    }
+    else if (StrStartsWith(cmd,"pte hash ")) {
+        DebugPteHashCommand(cmd,len);
+    }
     else if (NetStrEq(cmd, "mapping timing on") || NetStrEq(cmd, "mapping timing off") ||
              NetStrEq(cmd, "mapping timing reset") || NetStrEq(cmd, "mapping timing status")) {
         if(NetStrEq(cmd,"mapping timing on"))MappingAccessTimingEnable(true);
@@ -7414,6 +7700,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             else if(st==CpuIdleState::Count)bad=true;else note=CpuIdleStateName(CpuIdleRequest(st).state);
         }
         else if(NetStrEq(cmd,"cpu idle reset")){CpuIdleResetCounters();note="counters reset";}
+        else if(NetStrEq(cmd,"cpu idle audio-poll on")){CpuIdleTimerPollAllow(true);note="audio timer keep-alive allowed";}
+        else if(NetStrEq(cmd,"cpu idle audio-poll off")){CpuIdleTimerPollAllow(false);note="audio timer keep-alive off";}
         else if(StrStartsWith(cmd,"cpu idle pkg-limit ")){
             const char* v=cmd+19;const bool digit=v[0]>='0'&&v[0]<='8'&&!v[1];
             const int r=digit?CpuIdleRequestPackageLimit(uint32_t(v[0]-'0')):-22;
@@ -7430,7 +7718,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             if(!digits||v>15)bad=true;else note=CpuIdleRequestEpb(v)?"requested":"unsupported or trial restoring";
         }
         else if(!NetStrEq(cmd,"cpu idle status") && !NetStrEq(cmd,"cpu idle") && !NetStrEq(cmd,"cpu epb status"))bad=true;
-        if(bad){DebugChannelSend("{\"error\":\"usage: cpu idle mwait on|off | cpu idle state hlt|c1|c1e|c3|c6|auto | cpu idle status|reset | cpu epb <0-15>|default|status\"}\n");}
+        if(bad){DebugChannelSend("{\"error\":\"usage: cpu idle mwait on|off | cpu idle state hlt|c1|c1e|c3|c6|auto | cpu idle audio-poll on|off | cpu idle status|reset | cpu epb <0-15>|default|status\"}\n");}
         else {
             CpuIdleRequestSample();
             // Give idle loops a moment to honour the sample/EPB request.
@@ -7444,6 +7732,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             r.text(",\"requested\":\"");r.text(st.autoMode?"auto":CpuIdleStateName(st.requested));r.text("\",\"state\":\"");r.text(CpuIdleStateName(st.choice.state));
             r.text("\",");r.field("hint",st.choice.hint<0?0xffffffffu:uint64_t(st.choice.hint));r.text(",");r.field("ecx",st.choice.ecx);
             r.text(",\"clamp\":\"");r.text(st.choice.clamp);r.text("\"");
+            r.text(",\"audio_poll\":{\"allowed\":");r.text(CpuIdleTimerPollAllowed()?"true":"false");
+            r.text(",\"active\":");r.text(CpuIdleTimerPollActive()?"true":"false");r.text("}");
             r.text(",\"epb_supported\":");r.text(st.epbSupported?"true":"false");
             r.text(",\"epb_target\":");if(st.epbTarget<0)r.text("null");else r.number(uint64_t(st.epbTarget));
             r.text(",\"epb_firmware\":");if(st.epbFirmware<0)r.text("null");else r.number(uint64_t(st.epbFirmware));
@@ -7463,6 +7753,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             for(uint32_t i=0;i<st.cpuCount;++i){if(i)r.text(",");const auto& c=st.cpus[i];
                 r.text("{");r.field("hlt",c.entries[0]);r.text(",");r.field("c1",c.entries[1]);r.text(",");r.field("c1e",c.entries[2]);
                 r.text(",");r.field("c3",c.entries[3]);r.text(",");r.field("c6",c.entries[4]);r.text(",");r.field("idle_tsc",c.idleTsc);
+                r.text(",");r.field("poll_slices",c.pollSlices);r.text(",");r.field("long_idles",c.longIdles);
                 r.text(",");r.field("core_c3",c.coreC3);r.text(",");r.field("core_c6",c.coreC6);r.text(",");r.field("core_c7",c.coreC7);
                 r.text(",");r.field("sample_tsc",c.sampleTsc);r.text(",");r.field("sample_gen",c.sampleGen);hex("epb",c.epb);
                 r.text(",\"auto\":{");r.field("c1",c.autoSelected[1]);r.text(",");r.field("c1e",c.autoSelected[2]);r.text(",");r.field("c3",c.autoSelected[3]);
@@ -8196,6 +8487,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.text(",\"scope\":\"on (default) = one MTRR/PAT/CR0 observation window per critical-section audit; off = the previous per-page observation; results are identical by construction\"}\n");r.send();
     }
     else if(LastLogHandleCommand(cmd)) {}
+    else if(FaultGuardHandleCommand(cmd)) {}
+    else if(LastGaspHandleCommand(cmd)) {}
     else if(BdwHangHandleCommand(cmd)) {}
     else if(NetStrEq(cmd,"compat census reset")) {
         CompatCensusReset();
@@ -8274,6 +8567,42 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
 #else
         DebugChannelSend("{\"error\":\"diagnostic kernel required\"}\n");
 #endif
+    }
+    else if(StrStartsWith(cmd,"desktop present light")) {
+        // Light present (T34, nv_glass_light.h): RAM policy bit read by the
+        // renderer every frame; the Settings flag nv-glass-light-present sets
+        // the same bit. Counters are the kernel side of each fullscreen copy.
+        if(NetStrEq(cmd,"desktop present light on"))DesktopPresentLightSet(true);
+        else if(NetStrEq(cmd,"desktop present light off"))DesktopPresentLightSet(false);
+        else if(!NetStrEq(cmd,"desktop present light") && !NetStrEq(cmd,"desktop present light status")){
+            DebugChannelSend("{\"error\":\"usage: desktop present light [status]|on|off\"}\n");return;}
+        const auto& st=g_desktopLightStats;
+        const uint64_t copies=__atomic_load_n(&st.copies,__ATOMIC_RELAXED);
+        BridgeReply r;r.text("{\"ok\":true,\"light\":");r.text(DesktopPresentLightEnabled()?"true":"false");
+        r.text(",");r.field("copies",copies);
+        r.text(",");r.field("copy_failures",__atomic_load_n(&st.copyFailures,__ATOMIC_RELAXED));
+        r.text(",");r.field("copy_avg_us",copies?__atomic_load_n(&st.copyNs,__ATOMIC_RELAXED)/copies/1000:0);
+        r.text(",");r.field("copy_max_us",__atomic_load_n(&st.copyMaxNs,__ATOMIC_RELAXED)/1000);
+        r.text(",");r.field("sibling_presents",__atomic_load_n(&st.siblingPresents,__ATOMIC_RELAXED));
+        r.text(",");r.field("sibling_failures",__atomic_load_n(&st.siblingFailures,__ATOMIC_RELAXED));
+        r.text(",\"last_copy_error\":");r.number(uint64_t(-__atomic_load_n(&st.lastCopyError,__ATOMIC_RELAXED)));
+        r.text(",\"last_sibling_error\":");r.number(uint64_t(-__atomic_load_n(&st.lastSiblingError,__ATOMIC_RELAXED)));
+        r.text(",");r.field("copy_busy",__atomic_load_n(&st.copyBusy,__ATOMIC_RELAXED));
+        r.text(",");r.field("sibling_busy",__atomic_load_n(&st.siblingBusy,__ATOMIC_RELAXED));
+        r.text(",");r.field("copy_slow",__atomic_load_n(&st.copySlow,__ATOMIC_RELAXED));
+        static_assert(uint32_t(NvGlassSiblingCheck::Count)<=DesktopLightSiblingChecks);
+        for(uint32_t side=0;side<2;++side){
+            r.text(side?",\"sibling_present_checks\":{":",\"copy_sibling_checks\":{");
+            bool first=true;
+            for(uint32_t c=1;c<uint32_t(NvGlassSiblingCheck::Count);++c){
+                if(!first)r.text(",");
+                first=false;
+                r.field(NvGlassSiblingCheckName(NvGlassSiblingCheck(c)),__atomic_load_n(&st.siblingCheck[side][c],__ATOMIC_RELAXED));
+            }
+            r.text("}");
+        }
+        r.text(",\"scope\":\"kernel side since boot: copies = accepted fullscreen CE copies (boot copy flag or light), copy_us = whole synchronous handoff incl. CE wait, copy_slow = copies over 4 ms, *_busy = EAGAIN retries (a full head or a contended display lock; not failures), *_failures = refusals, errors are negated errno; *_checks = sibling-head checks that did not pass by cause (lock_busy retries, the rest refuse); renderer side (frames taken, fallbacks by reason, copy wait) in /tmp/brook-desktop-stats.json fullscreen_copy\"}\n");
+        r.send();
     }
     else if(NetStrEq(cmd,"desktop present") || StrStartsWith(cmd,"desktop present ")) {
         // App-driven present cadence and direct scanout (docs/app-driven-present.md).
@@ -8872,6 +9201,55 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             }
         }
         DebugSchedulerLockTrace();
+    }
+    else if(StrStartsWith(cmd,"sched watchdog")){
+        const char* a=cmd+sizeof("sched watchdog")-1;
+        while(*a==' ')++a;
+        if(!*a||NetStrEq(a,"status"))DebugSchedulerWatchdogStatus();
+        else if(NetStrEq(a,"on")){SchedWatchdogControl(1,false);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"off")){SchedWatchdogControl(0,false);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"reset")){SchedWatchdogControl(-1,true);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"dump"))DebugSchedulerWatchdogDump();
+        else if(NetStrEq(a,"previous"))DebugSchedulerWatchdogPrevious(false);
+        else if(NetStrEq(a,"previous tail"))DebugSchedulerWatchdogPrevious(true);
+        else if(NetStrEq(a,"record on")){SchedWatchdogSetRecord(true);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"record off")){SchedWatchdogSetRecord(false);DebugSchedulerWatchdogStatus();}
+        else if(NetStrEq(a,"record now")){
+            if(!SchedWatchdogRecordNow())DebugChannelSend("{\"error\":\"record busy or unavailable\"}\n");
+            else DebugSchedulerWatchdogStatus();
+        }
+        else if(NetStrEq(a,"hard off")){SchedWatchdogSetHard(0,SchedWatchdogReadStatus().hardAction);DebugSchedulerWatchdogStatus();}
+        else if(StrStartsWith(a,"hard ")){
+            // hard <ms> [record|panic|reset]
+            const char* p=a+sizeof("hard ")-1;uint64_t ms=0;
+            while(*p>='0'&&*p<='9'&&ms<=1000000)ms=ms*10+uint64_t(*p++-'0');
+            while(*p==' ')++p;
+            auto action=SchedWatchdogReadStatus().hardAction;bool ok=true;
+            if(!*p){}
+            else if(NetStrEq(p,"record"))action=SchedWatchdogHardAction::Record;
+            else if(NetStrEq(p,"panic"))action=SchedWatchdogHardAction::Panic;
+            else if(NetStrEq(p,"reset"))action=SchedWatchdogHardAction::Reset;
+            else ok=false;
+            if(!ok||ms>1000000||!SchedWatchdogSetHard(uint32_t(ms),action))
+                DebugChannelSend("{\"error\":\"usage: sched watchdog hard <500..600000 ms> [record|panic|reset] | hard off\"}\n");
+            else DebugSchedulerWatchdogStatus();
+        }
+        else if(StrStartsWith(a,"test-stall ")){
+            // Holds the bridge CPU with interrupts off. Refused at or past an
+            // armed reset/panic threshold so a typo cannot reboot the machine.
+            uint32_t ms=0;const auto st=SchedWatchdogReadStatus();
+            if(!schedwd::ParseThresholdMs(a+sizeof("test-stall ")-1,&ms)||ms>30000||
+               (st.hardMs&&ms+500>=st.hardMs&&st.hardAction!=SchedWatchdogHardAction::Record))
+                DebugChannelSend("{\"error\":\"test-stall 1..30000 ms, below the hard threshold minus 500 ms unless hard action is record\"}\n");
+            else{SchedWatchdogTestStall(ms);DebugSchedulerWatchdogStatus();}
+        }
+        else if(StrStartsWith(a,"threshold ")){
+            uint32_t ms=0;
+            if(!schedwd::ParseThresholdMs(a+sizeof("threshold ")-1,&ms)||!SchedWatchdogSetThresholdMs(ms))
+                DebugChannelSend("{\"error\":\"threshold is 1..60000 ms\"}\n");
+            else DebugSchedulerWatchdogStatus();
+        }
+        else DebugChannelSend("{\"error\":\"usage: sched watchdog on|off|reset|status|dump|threshold <ms>|hard <ms> [record|panic|reset]|hard off|record on|off|now|previous [tail]|test-stall <ms>\"}\n");
     }
     else if(StrStartsWith(cmd,"sched lock-stats ")){
         const char* a=cmd+sizeof("sched lock-stats ")-1;

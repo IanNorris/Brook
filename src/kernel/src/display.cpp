@@ -161,7 +161,7 @@ void DisplayRegisterCursor(const DisplayCursorOps* ops)
         __atomic_store_n(&g_cursorOps, ops, __ATOMIC_RELEASE);
 }
 
-bool DisplayPrepareCursor(const CursorImage* image, int32_t x, int32_t y)
+bool DisplayPrepareCursor(const CursorFrame* image, int32_t x, int32_t y)
 {
     const auto* ops = __atomic_load_n(&g_cursorOps, __ATOMIC_ACQUIRE);
     if (!ops || ops->display != DisplayGetActive()) return false;

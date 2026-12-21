@@ -127,6 +127,22 @@ void SceneHandleUnref(SceneHandle*) {}
 void SignalFdUnref(SignalFd*) {}
 void MappingBackingUnref(MappingBacking*) {}
 void FinalizeClosedFd(const FdClaimResult&) {}
+// Descriptor-table accessors of process.cpp over the (fixed, never grown) test table.
+FdEntry* ProcessFdSlot(const Process* proc,uint32_t fd) {
+    return proc && proc->fds ? FdTableView(proc->fds,proc->fdExtra).slot(fd) : nullptr;
+}
+uint32_t ProcessFdCapacity(const Process* proc) {
+    return proc && proc->fds ? FdTableView(proc->fds,proc->fdExtra).capacity() : 0;
+}
+uint32_t ProcessFdLimit(const Process*) { return MAX_FDS; }
+// pidfd descriptors are never created here.
+struct PidfdHandle;
+uint32_t PidfdReady(const PidfdHandle*, uint32_t) { return 0; }
+int PidfdPublish(Process*,const Process*,bool,uint32_t,bool) { return -22; }
+int FdPublishOwnedAt(Process* proc,const FdEntry& owned,uint32_t minimum,int replacement,FdClaimResult* retired,
+                     void (*published)(int,const FdEntry&),FdLogicalClose closing,void* context) {
+    return FdTablePublishOwned(proc->fds,ProcessFdLock(proc),owned,minimum,replacement,retired,published,closing,context);
+}
 // Real publication of a new open file description (process.cpp mirror).
 int FdPublishNew(Process* proc,const FdEntry& owned,uint32_t openFlags,bool pinned,
                  void (*published)(int,const FdEntry&)) {

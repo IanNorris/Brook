@@ -40,6 +40,7 @@ namespace brook {
 WmChromeCaptureStats g_chromeCaptureStats{}; // window.h / wm_chrome_key.h
 DesktopCaptureCounters g_desktopCaptureStats{}; // desktop_layers_export.h
 uint32_t g_desktopPresentPolicy=BROOK_DESKTOP_POLICY_APP_CADENCE|BROOK_DESKTOP_POLICY_DIRECT_SHADOW,g_desktopPresentDeferUs=0; // desktop_present_policy.h
+DesktopLightStats g_desktopLightStats{}; // desktop_present_policy.h
 #if (defined(BROOK_BDW_OFFSCREEN_RENDERER) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
 static bool DesktopNvCaptureOwner(Process* proc, uint64_t owner)
 {
@@ -789,7 +790,8 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
         return 0;
     }
     if(op==BROOK_DESKTOP_OVERLAY_CURSOR){
-        if(token || (length!=sizeof(BrookDesktopOverlayCursor) && length!=sizeof(BrookDesktopOverlayCursorLarge)))
+        if(token || (length!=sizeof(BrookDesktopOverlayCursor) && length!=sizeof(BrookDesktopOverlayCursorLarge) &&
+                     length!=sizeof(BrookDesktopOverlayCursorFrame)))
             return -EINVAL;
         const auto deliver=[&](auto* cursor) -> int64_t {
             CursorMotionBatch timing{};
@@ -803,9 +805,12 @@ int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destinatio
             return copied?int64_t(epoch):-EFAULT;
         };
         static_assert(offsetof(BrookDesktopOverlayCursor,pixels)==offsetof(BrookDesktopOverlayCursorLarge,pixels));
+        static_assert(offsetof(BrookDesktopOverlayCursor,pixels)==offsetof(BrookDesktopOverlayCursorFrame,pixels));
         void* cursor=kmalloc(length);
         if(!cursor)return -ENOMEM;
-        const int64_t result=length==sizeof(BrookDesktopOverlayCursorLarge)
+        const int64_t result=length==sizeof(BrookDesktopOverlayCursorFrame)
+            ?deliver(static_cast<BrookDesktopOverlayCursorFrame*>(cursor))
+            :length==sizeof(BrookDesktopOverlayCursorLarge)
             ?deliver(static_cast<BrookDesktopOverlayCursorLarge*>(cursor))
             :deliver(static_cast<BrookDesktopOverlayCursor*>(cursor));
         kfree(cursor);

@@ -1034,12 +1034,13 @@ static int nv_cursor_retry_qa(void)
     next.cursor.visible=0;assert(!nv_cursor_motion(regional,&base,&next));
     next.cursor.visible=1;base.valid=0;assert(!nv_cursor_motion(regional,&base,&next));
 
-    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_NORMAL);
+    g_nvPresentPoll=0;   /* the legacy schedule (nv-glass-present-poll off) */
+    assert(nv_slot_retry_mode(regional,1,0,0)==DESKTOP_NV_SLOT_NORMAL);
     g_nvCursorRetry=1;
-    assert(nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_NORMAL);
-    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_CURSOR && !g_nvFastRelease);
+    assert(nv_slot_retry_mode(regional,0,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,1,0,0)==DESKTOP_NV_SLOT_CURSOR && !g_nvFastRelease);
     g_nvFastRelease=1;
-    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(regional,1,0,0)==DESKTOP_NV_SLOT_FAST);
     g_nvFastRelease=g_nvCursorRetry=0;
     for(unsigned cycle=0;cycle<2;++cycle){
         unsigned maxNormal=0,maxCursor=0;
@@ -1073,23 +1074,36 @@ static int nv_regional_retry_qa(void)
     const int other[]={BROOK_GPU_HANDOFF_NV_PRESENT,BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME,
         BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT,BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING,
         BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME,BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL};
-    assert(!g_nvRegionalRetry && nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_NORMAL);
-    assert(nv_slot_retry_mode(rects,1,0)==DESKTOP_NV_SLOT_NORMAL);
+    g_nvPresentPoll=0;   /* the legacy schedule (nv-glass-present-poll off) */
+    assert(!g_nvRegionalRetry && nv_slot_retry_mode(regional,0,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(rects,1,0,0)==DESKTOP_NV_SLOT_NORMAL);
     g_nvRegionalRetry=1;
     for(unsigned i=0;i<sizeof(other)/sizeof(other[0]);++i)
-        assert(nv_slot_retry_mode(other[i],0,0)==DESKTOP_NV_SLOT_NORMAL);
-    assert(nv_slot_retry_mode(regional,0,1)==DESKTOP_NV_SLOT_NORMAL);
-    assert(nv_slot_retry_mode(rects,0,1)==DESKTOP_NV_SLOT_NORMAL);
-    assert(nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_REGIONAL);
-    assert(nv_slot_retry_mode(rects,1,0)==DESKTOP_NV_SLOT_REGIONAL);
+        assert(nv_slot_retry_mode(other[i],0,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,0,1,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(rects,0,1,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,0,0,0)==DESKTOP_NV_SLOT_REGIONAL);
+    assert(nv_slot_retry_mode(rects,1,0,0)==DESKTOP_NV_SLOT_REGIONAL);
     g_nvCursorRetry=1;
-    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_CURSOR);
-    assert(nv_slot_retry_mode(rects,0,0)==DESKTOP_NV_SLOT_REGIONAL);
+    assert(nv_slot_retry_mode(regional,1,0,0)==DESKTOP_NV_SLOT_CURSOR);
+    assert(nv_slot_retry_mode(rects,0,0,0)==DESKTOP_NV_SLOT_REGIONAL);
     g_nvFastRelease=1;
-    assert(nv_slot_retry_mode(regional,1,0)==DESKTOP_NV_SLOT_FAST);
-    assert(nv_slot_retry_mode(rects,0,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(regional,1,0,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(rects,0,0,0)==DESKTOP_NV_SLOT_FAST);
     g_nvFastRelease=g_nvCursorRetry=g_nvRegionalRetry=0;
-    assert(nv_slot_retry_mode(regional,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(regional,0,0,0)==DESKTOP_NV_SLOT_NORMAL);
+    /* nv-glass-present-poll (default on): every ordinary request, policy
+     * frames included, polls a busy slot each millisecond; protected and
+     * neutral transactions keep the backoff. */
+    g_nvPresentPoll=1;
+    assert(nv_slot_retry_mode(regional,0,0,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(rects,1,0,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL,0,1,0)==DESKTOP_NV_SLOT_FAST);
+    assert(nv_slot_retry_mode(BROOK_GPU_HANDOFF_NV_PRESENT,0,1,1)==DESKTOP_NV_SLOT_NORMAL);
+    assert(nv_slot_retry_mode(BROOK_GPU_HANDOFF_NV_NEUTRAL_FRAME,0,1,1)==DESKTOP_NV_SLOT_NORMAL);
+    assert(desktop_nv_slot_retry_next_us(0,DESKTOP_NV_SLOT_FAST)==1000u &&
+           desktop_nv_slot_retry_next_us(1000u,DESKTOP_NV_SLOT_FAST)==1000u);
+    g_nvPresentPoll=0;
 
     const uint64_t start=9000000000ull;
     assert(!desktop_nv_slot_retry_allowed(ESTALE,start,start));

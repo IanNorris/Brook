@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include "nv_gsp_m2.h"
 #include "nv_gsp_bar1.h"
+#include "nv_glass_sched.h"
 
 namespace brook::nvgsp {
 
@@ -104,7 +105,7 @@ inline bool GrAllowsContextBuffer(const GrScope& s, uint16_t id) {
     return id != rm570::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP || s.Admin();
 }
 
-inline constexpr uint64_t kGlassTimesliceUs = 2000;
+inline constexpr uint64_t kGlassTimesliceUs = glass::kPriorityTimesliceUs;
 struct GrPriorityReply {
     const char* stage = nullptr;
     uint32_t status = 0, rpc = 0;
@@ -285,7 +286,10 @@ struct GrCtx {
     }
     // An explicit single-channel TSG leaves the ordinary NVK allocation
     // route unchanged. Keep this group off the runlist until the first EXEC.
-    bool PriorityChannel(GrScope& s, rm570::NV_CHANNEL_ALLOC_PARAMS a, GrPriorityReply& reply) {
+    // levels: glass::LevelsFor(policy). An "off" group carries RM's own
+    // defaults, so it schedules like a stock channel but can be raised live.
+    bool PriorityChannel(GrScope& s, rm570::NV_CHANNEL_ALLOC_PARAMS a, GrPriorityReply& reply,
+                         glass::PriorityLevels levels) {
         namespace rm = rm570;
         const uint32_t device = s.base + grh::kDevice, group = s.h_chan + 6;
         auto reject = [&](const char* stage) {
@@ -310,19 +314,46 @@ struct GrCtx {
         rm::NVA06F_CTRL_BIND_PARAMS bind = {rm::gr::RM_ENGINE_TYPE_GR0};
         if (!api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bind, sizeof(bind)))
             return reject("group channel bind");
-        rm::NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS high = {rm::NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH};
-        if (!api.Control(s.base, group, rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &high, sizeof(high)))
-            return reject("set interleave");
-        rm::NVA06C_CTRL_TIMESLICE_PARAMS slice = {kGlassTimesliceUs};
-        if (!api.Control(s.base, group, rm::NVA06C_CTRL_CMD_SET_TIMESLICE, &slice, sizeof(slice)))
-            return reject("set timeslice");
+        if (const char* stage = SetPriorityLevels(s.base, group, levels)) return reject(stage);
         s.h_priority_group = group;
+        return true;
+    }
+    // Both NVA06C controls on an existing (possibly scheduled) group. RM
+    // updates the runlist entry in place; no channel is recreated. Returns
+    // the failing stage, or nullptr.
+    const char* SetPriorityLevels(uint32_t client, uint32_t group, glass::PriorityLevels levels) {
+        namespace rm = rm570;
+        rm::NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS level = {levels.interleave};
+        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &level, sizeof(level)))
+            return "set interleave";
+        rm::NVA06C_CTRL_TIMESLICE_PARAMS slice = {levels.timesliceUs};
+        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_SET_TIMESLICE, &slice, sizeof(slice)))
+            return "set timeslice";
+        return nullptr;
+    }
+    // RM's own record of the group's levels, one control at a time: GSP-RM
+    // 570 lacks GET_INTERLEAVE_LEVEL but has GET_TIMESLICE, and one missing
+    // control must not hide the other. Each returns ok; api.status holds the
+    // RM status of a refusal.
+    bool ReadInterleave(uint32_t client, uint32_t group, uint32_t& out) {
+        namespace rm = rm570;
+        rm::NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS level = {};
+        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_GET_INTERLEAVE_LEVEL, &level, sizeof(level))) return false;
+        out = level.tsgInterleaveLevel;
+        return true;
+    }
+    bool ReadTimeslice(uint32_t client, uint32_t group, uint64_t& out) {
+        namespace rm = rm570;
+        rm::NVA06C_CTRL_TIMESLICE_PARAMS slice = {};
+        if (!api.Control(client, group, rm::NVA06C_CTRL_CMD_GET_TIMESLICE, &slice, sizeof(slice))) return false;
+        out = slice.timesliceUs;
         return true;
     }
 
     // A render-node GR0 channel in an existing VAS. Both the grouped path
     // and its stock-channel fallback must use the same USER allocation.
-    bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size, GrPriorityReply* priority = nullptr) {
+    bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size, GrPriorityReply* priority = nullptr,
+                      glass::PriorityLevels levels = glass::LevelsFor(true)) {
         namespace rm = rm570;
         s.userspace = true;
         if (!arena.alloc(0x1000, 0x1000, &s.inst) || !arena.alloc(0x1000, 0x1000, &s.userd)) return fail("VRAM arena");
@@ -348,7 +379,7 @@ struct GrCtx {
         a.internalFlags = (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
                           (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 4);
         if (priority) {
-            if (PriorityChannel(s, a, *priority)) return true;
+            if (PriorityChannel(s, a, *priority, levels)) return true;
             if (!priority->Rejected()) return fail(priority->stage ? priority->stage : "TSG setup");
             if (!CloseChecked(s)) {
                 s.priority_cleanup_failed = true;

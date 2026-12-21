@@ -700,9 +700,14 @@ static void blur_bench(unsigned level)
 }
 /* Source pitch need not match any natural VkImage rowPitch. A full-frame
  * copy must preserve destination row padding. */
-static void optimal_output(void)
+/* One optimal-output run in output mode `mode` (0 copy, 1 direct, 2 blit) over an output with
+ * PITCH words per row. Direct and blit need a 128-byte row pitch (NVK renders a linear target in
+ * place only then); with any other pitch they fall back to copy, which `expectMode` states. */
+static void optimal_output_run(int mode,unsigned PITCH,int expectMode)
 {
-    enum { W=61,H=48,SOURCE_PITCH=67,SOURCE_OFFSET=3,PITCH=80 };
+    enum { W=61,H=48,SOURCE_PITCH=67,SOURCE_OFFSET=3 };
+    static int regionalEnabled;
+    brook_vk_quad_pass_force_output_mode(quad,mode);
     struct Gem src,out;
     gem_new((uint64_t)(SOURCE_PITCH*H+SOURCE_OFFSET)*4,&src);
     gem_new((uint64_t)PITCH*H*4,&out);
@@ -719,7 +724,8 @@ static void optimal_output(void)
     static struct QuadPlan plan;
     const struct DesktopDamageSet partial={1,{{0,0,W,H/2}}},full={1,{{0,0,W,H}}};
     CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&partial,1,&plan));
-    CHECK(brook_vk_quad_pass_submit(quad,scene,sizeof(scene)/4,&input,1,&target,&plan)==BROOK_VK_REJECTED);
+    /* Until regional output is enabled (once, below), a partial plan is refused. */
+    if(!regionalEnabled)CHECK(brook_vk_quad_pass_submit(quad,scene,sizeof(scene)/4,&input,1,&target,&plan)==BROOK_VK_REJECTED);
     CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&full,1,&plan));
     struct BrookVkQuadSnapshot snapshots[]={{src.map,1}};
     for(unsigned frame=0;frame<4;++frame){
@@ -727,7 +733,15 @@ static void optimal_output(void)
         CHECK(brook_vk_quad_pass_submit_snapshots(quad,scene,sizeof(scene)/4,&input,1,&target,&plan,NULL,NULL,snapshots)==BROOK_VK_PENDING);
         CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
         const struct BrookVkQuadCpuTiming timing=brook_vk_quad_pass_cpu_timing(quad);
-        CHECK(timing.outputImports==(unsigned)(frame==0));
+        /* Only copy imports the output as a transfer buffer. */
+        CHECK(timing.outputImports==(unsigned)(frame==0 && expectMode==0));
+        /* The frame's raw stamps bracket its phases and the output phase moved the whole target
+         * (nothing for direct, which drew into it). */
+        {struct BrookVkQuadFrameTiming gpu;
+         if(brook_vk_quad_pass_frame_timing(quad,&gpu)){
+            CHECK(gpu.outputMode==(uint32_t)expectMode);
+            CHECK(gpu.endNs>=gpu.startNs && gpu.outputPixels==(expectMode==1?0u:(uint64_t)W*H) && gpu.outputRegions==1);
+            CHECK(gpu.uploadNs+gpu.atlasNs+gpu.drawNs+gpu.outputNs<=gpu.endNs-gpu.startNs+1000);}}
         const uint64_t bytes[]={W*H*4,W*4,0,0};
         CHECK(timing.uploadBytes==bytes[frame]);
         gem_cpu(&out,0);
@@ -736,7 +750,7 @@ static void optimal_output(void)
         if(!frame){gem_cpu(&src,1);src.map[SOURCE_OFFSET]^=0x00345678u;}
     }
     const struct DesktopDamageSet region={1,{{7,11,16,14}}};
-    brook_vk_quad_pass_enable_regional_output(quad);
+    brook_vk_quad_pass_enable_regional_output(quad);regionalEnabled=1;
     CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&region,1,&plan));
     gem_cpu(&src,1);
     for(unsigned y=0;y<H;++y)
@@ -770,6 +784,9 @@ static void optimal_output(void)
     snapshots[0].version++;
     CHECK(brook_vk_quad_pass_submit_snapshots(quad,scene,sizeof(scene)/4,&input,1,&target,&plan,NULL,NULL,snapshots)==BROOK_VK_PENDING);
     CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+    {struct BrookVkQuadFrameTiming gpu;   /* only the two head regions were copied out */
+     if(brook_vk_quad_pass_frame_timing(quad,&gpu))
+         CHECK(gpu.outputRegions==2 && gpu.outputPixels==(expectMode==1?0u:7u*5u+18u*15u));}
     gem_cpu(&out,0);
     for(unsigned y=0;y<H;++y)for(unsigned x=0;x<PITCH;++x){
         const int inside=(x>=2 && x<9 && y>=3 && y<8) || (x>=40 && x<58 && y>=30 && y<45);
@@ -777,7 +794,19 @@ static void optimal_output(void)
     }
     free(before);
     gem_free(&out);gem_free(&src);
-    printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS full, regional and per-head regional output with padded stride\n");
+    brook_vk_quad_pass_force_output_mode(quad,-1);
+    printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS mode=%d pitch=%u used=%d full, regional and per-head regional output with padded stride\n",
+           mode,PITCH,expectMode);
+}
+static void optimal_output(void)
+{
+    /* 80 words = 320 bytes: not a multiple of 128, so direct and blit fall back to copy;
+     * 96 words = 384 bytes renders in place. */
+    optimal_output_run(0,80,0);
+    optimal_output_run(1,80,0);
+    optimal_output_run(1,96,1);
+    optimal_output_run(2,96,2);
+    optimal_output_run(0,96,0);
 }
 static void client_body_pixels(void)
 {

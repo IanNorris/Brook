@@ -182,3 +182,28 @@ NVK enables compression on a private GETPARAM (`0x42524f4f4b000002`) in the
 trial ICD built with `nix-build tools/mesa-nvk-pages-pkg --arg compression
 true`; the nouveau uAPI version stays 1.4.0, because 1.4.1 also enables the
 transfer queue. `NVK_BROOK_NO_COMPRESSION=1` turns it off per process.
+
+**RTX: opt-in only since T31.** T31 sets name the stock desktop NVK ICD in
+`/etc/steam-vk-icd` again: in BG3 no compression mode beat stock (T33, 17 Dec:
+stock 49.7 updates/s against 44.3-48.7 for kindoff/color/z16off, most of the
+loss from the dedicated-allocation change; mode `all` corrupted colour). The
+compression ICD stays in the profile; opt in per launch with `VK_DRIVER_FILES`
+set to its JSON (`share/brook/nvk-compress-icd/...` in the T30 profile), which
+brook-steam does not override. The T30 arrangement was:
+
+**RTX default (T30).** The RTX Steam ICD is `nix/rtx-nvk-compress-icd.nix`
+(this package with the compression patch); `nix/rtx-t30-profile.nix` carries
+it and the boot set's `/etc/steam-vk-icd` names its JSON, so Steam and its
+game containers load it. The kernel side comes from the image's Trial 2c
+selector (`/etc/rtx-trial2c-bg3-defaults` = `4`: `nv-drm-pages=2m` and
+`nv-drm-compression=on`, subject to admission). A/B without touching launch
+options: `NVK_BROOK_NO_COMPRESSION=1` for one process (ICD side), or a saved
+`nv-drm-compression=off` boot override in Settings (kernel side, next boot;
+the GETPARAM then answers 0 and VM_BIND refuses compressed kinds).
+
+**Why not report uAPI 1.4.2.** In Mesa 26.0.6 the version gates two things:
+`>= 1.4.1` turns on NVK's transfer queue (`winsys/nouveau_device.c:532`, a
+copy-engine queue that relies on Linux CE fixes Brook has not validated) and
+`>= 1.4.2` sets `has_compression` (`nvkmd_nouveau_pdev.c:104`). Raising the
+version would advertise the transfer queue as well, so Brook keeps 1.4.0 and
+the private GETPARAM, which also answers honestly when admission failed.

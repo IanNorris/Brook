@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 #include "platform/identity.h"
 #include "brook_rust.h"
 #if defined(BROOK_RUST_PANIC_TEST_HOOK)
@@ -117,6 +118,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "serial_writer.h"
 #include "profiler.h"
 #include "smp.h"
+#include "reset_cause.h"
 #include "mouse.h"
 #include "shell.h"
 #include "boot_logo.h"
@@ -142,6 +144,9 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "boot_timing_runtime.h"
 #include "string.h"
 #include "stall_watch.h"
+#include "stall_record.h"
+#include "sched_watchdog.h"
+#include "fault_guard.h"
 #include "cryptvol.h"
 #include "debug_brkvol.h"
 #include "boot_volume_key.h"
@@ -560,6 +565,10 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 
     brook::PmmInit(bootProtocol);
     if (!brook::VmmInit(bootProtocol)) KernelPanic("Cannot construct or validate the kernel direct map");
+    // Before anything else writes high memory: copy out the previous boot's
+    // stall record (stall_record.h); the PMM already reserved its region.
+    brook::StallRecordBootLoad();
+    brook::LastGaspBootLoad();  // last-gasp breadcrumbs: previous boot report, then armed
     brook::CaptureBootVolumeKey(bootProtocol);
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),
@@ -942,6 +951,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     {
         uint32_t cpuCount = brook::SmpInit();
         brook::KPrintf("SMP          %u CPU(s) online\n", cpuCount);
+        // Read-only evidence of how the previous boot ended (MCA banks, PCH
+        // reset/power-failure status, TCO, BERT). Logged as "reset-cause:".
+        brook::ResetCauseCaptureAndLog();
         // APs now wait in their bootstrap loop and can answer the TSC
         // rendezvous. Decide the elapsed clock before any user process.
         brook::TscClockSelect();
@@ -1690,6 +1702,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // RTX DP sink idle-off (Settings feature or diagnostic command).
         brook::DpIdleStart();
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
+        brook::SchedWatchdogBootStart();  // stall watchdog on (100 ms) + RAM stall record
+        brook::FaultGuardBootStart();     // CR3 guard, 1 Hz descriptor/IST/PML4 checks, breadcrumbs
+        brook::LastGaspLateBoot();        // TSC rate, CPU count, GS-relative CPU index
 #if defined(BROOK_REGISTER_TEST_HOOKS)
         brook::HardLockupQemuSelfTestStart();
 #endif
@@ -1713,6 +1728,16 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                                 "for deep C-states", quirk.matched ? "matched by" : "forced on by",
                                 quirk.matched ? pf::MatchSourceName(quirk.matchedBy)
                                               : pf::OverrideSourceName(quirk.overriddenBy));
+            }
+            // Timer keep-alive while audio plays (cpu_idle_policy.h): on the
+            // matched machine, independent of the idle-state override above,
+            // because the 20 Dec stalls happened in HLT too.
+            if (quirk.matched) {
+                brook::VnodeStat optOut{};
+                const bool off = brook::VfsStatPath("/etc/cpu-idle-audio-poll-off", &optOut) == 0;
+                brook::CpuIdleTimerPollAllow(!off);
+                brook::KLog("cpu-idle: timer keep-alive while audio plays %s (CPU 0 spins instead of halting; "
+                            "/etc/cpu-idle-audio-poll-off disables)", off ? "off" : "on");
             }
         }
 #if defined(BROOK_NV_DISPLAY)

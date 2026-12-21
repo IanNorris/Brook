@@ -25,7 +25,7 @@
 
 let
   cursors = import ../brook-cursor-theme {};
-  extraProtocols = "cursor-shape-v1-protocol.c tablet-v2-protocol.c brook-glass-material-v1-protocol.c";
+  extraProtocols = "cursor-shape-v1-protocol.c tablet-v2-protocol.c brook-glass-material-v1-protocol.c xdg-output-unstable-v1-protocol.c single-pixel-buffer-v1-protocol.c";
   cursorFlags = "-I${libXcursor.dev}/include '-DBROOK_WAYLAND_CURSOR_DIR=\"${cursors}/share/icons/default/cursors\"'";
 in stdenv.mkDerivation {
   pname = "waylandd-brook";
@@ -168,6 +168,11 @@ in stdenv.mkDerivation {
         -L${wayland}/lib -lwayland-server -lXcursor -o nv-dmabuf-test
     ./nv-dmabuf-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
+        protocol-versions-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${extraProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -lwayland-client -o protocol-versions-test
+    ./protocol-versions-test
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         configure-surface-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
         linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${extraProtocols} \
         -L${wayland}/lib -lwayland-server -lXcursor -lwayland-client -o configure-surface-test
@@ -234,10 +239,21 @@ in stdenv.mkDerivation {
     DECO_XML=${wayland-protocols}/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
     FS_XML=${wayland-protocols}/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml
     VP_XML=${wayland-protocols}/share/wayland-protocols/stable/viewporter/viewporter.xml
-    DMABUF_XML=${wayland-protocols}/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml
+    # The stable linux-dmabuf-v1.xml carries the same zwp_* interface names as the unstable file, but
+    # it is the one wayland-protocols keeps current (v6 arrives there; unstable stays at v5).
+    DMABUF_XML=${wayland-protocols}/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml
     TEXT_XML=${wayland-protocols}/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml
     RELATIVE_XML=${wayland-protocols}/share/wayland-protocols/unstable/relative-pointer/relative-pointer-unstable-v1.xml
     CONSTRAINTS_XML=${wayland-protocols}/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+    XDG_OUTPUT_XML=${wayland-protocols}/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml
+    SINGLE_PIXEL_XML=${wayland-protocols}/share/wayland-protocols/staging/single-pixel-buffer/single-pixel-buffer-v1.xml
+    wayland-scanner server-header $XDG_OUTPUT_XML xdg-output-unstable-v1-server-protocol.h
+    wayland-scanner private-code $XDG_OUTPUT_XML xdg-output-unstable-v1-protocol.c
+    wayland-scanner server-header $SINGLE_PIXEL_XML single-pixel-buffer-v1-server-protocol.h
+    # Client headers are for the host tests only (protocol-versions-test.c talks to waylandd as a client).
+    wayland-scanner client-header $XDG_OUTPUT_XML xdg-output-unstable-v1-client-protocol.h
+    wayland-scanner client-header $SINGLE_PIXEL_XML single-pixel-buffer-v1-client-protocol.h
+    wayland-scanner private-code $SINGLE_PIXEL_XML single-pixel-buffer-v1-protocol.c
     wayland-scanner server-header $RELATIVE_XML relative-pointer-v1-server-protocol.h
     wayland-scanner private-code $RELATIVE_XML relative-pointer-v1-protocol.c
     wayland-scanner server-header $CONSTRAINTS_XML pointer-constraints-v1-server-protocol.h
@@ -262,6 +278,7 @@ in stdenv.mkDerivation {
     wayland-scanner private-code   $VP_XML   viewporter-protocol.c
     wayland-scanner server-header  $DMABUF_XML linux-dmabuf-unstable-v1-server-protocol.h
     wayland-scanner private-code   $DMABUF_XML linux-dmabuf-unstable-v1-protocol.c
+    wayland-scanner client-header  $DMABUF_XML linux-dmabuf-unstable-v1-client-protocol.h
 
     ${if enableVulkanCompositor then ''
       glslangValidator -V --target-env vulkan1.1 composite.comp -o composite.spv

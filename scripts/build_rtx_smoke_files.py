@@ -71,6 +71,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds', 'session-lock', 'session-lock.argon2',
                # --session desktop only
                'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volume-encryption', 'brkvol-trim', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'nv-dp-cold-start', 'nv-glass-extra-scanout-trial', 'chromium-alsa-device', 'steam-vk-icd',
+               'nv-glass-direct-scanout-trial',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)

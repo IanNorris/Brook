@@ -86,6 +86,7 @@ def audit(instructions, error_vector=None, profile="irq", probe_target=None, tar
         take("mov", "rdi, qword ptr [r14 + 0x78]")
         take("mov", "rsi, qword ptr [r14 + 0x80]")
         take("mov", "rdx, qword ptr [r14 + 0x40]")
+        take("mov", "rcx, qword ptr [r14 + 0x90]")
     if profile == "resched":
         take("mov", "rdi, qword ptr [r14 + 0x80]")
     take("cld")

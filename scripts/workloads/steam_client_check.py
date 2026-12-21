@@ -94,7 +94,8 @@ def main():
         client_libraries += ':' + str(mesa_vendor.resolve(strict=True).parent)
     env = dict(os.environ, HOME=str(home), DISPLAY=args.display,
                XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
-               XDG_DATA_HOME=str(home / '.local/share'), XDG_RUNTIME_DIR='/tmp',
+               XDG_DATA_HOME=str(home / '.local/share'),
+               XDG_RUNTIME_DIR=os.environ.get('XDG_RUNTIME_DIR') or '/tmp',
                WAYLAND_DISPLAY=args.wayland_display, SDL_VIDEODRIVER='x11', STEAM_RUNTIME_LOGGER='0',
                STEAM_COMPAT_CLIENT_INSTALL_PATH=str(client),
                PATH=str(corebin) + ':/nix/profile/bin:' + os.environ.get('PATH', ''),
@@ -106,19 +107,25 @@ def main():
     inner_environment = []
     if args.pulse_server is not None:
         # The companion service launches games outside the client container.
-        # Give both branches the explicitly selected, SteamRT-visible endpoint.
+        # Pressure-vessel imports this host socket and rewrites the endpoint
+        # for the client container. Keep that container-local address.
         env['PULSE_SERVER'] = args.pulse_server
-        inner_environment.append('PULSE_SERVER=' + args.pulse_server)
+    # Keep the runtime's generated config when it imported a socket. A
+    # missing service still needs the no-autospawn profile config below.
+    pulse_config = env.get('PULSE_CLIENTCONFIG', '')
     if args.pulse_cookie is not None:
         env['PULSE_COOKIE'] = str(args.pulse_cookie.resolve(strict=True))
+        # The explicit diagnostic cookie is already SteamRT-visible.
         inner_environment.append('PULSE_COOKIE=' + env['PULSE_COOKIE'])
     # The generic runtime runner starts the client but does not create the
     # companion launcher service. Games launched from inside steamrt3c use
     # steam-runtime-launch-client --alongside-steam to reach that service.
     command = [str(client_container), '--pv-entry-point=' + str(runtime / 'run'),
                '--pv-option=--batch', '--', '/bin/sh', '-c',
-               'export LD_LIBRARY_PATH="$1:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; shift; exec "$@"',
-               'steam-inner', client_libraries]
+               'export LD_LIBRARY_PATH="$1:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; '
+               'if [ -z "${PULSE_CLIENTCONFIG:-}" ] && [ -n "$2" ]; then export PULSE_CLIENTCONFIG="$2"; fi; '
+               'shift 2; exec "$@"',
+               'steam-inner', client_libraries, pulse_config]
     # Set these after runtime construction, without shell interpolation or
     # rewriting guest socket paths. The caller provides a SteamRT-visible path.
     if inner_environment:

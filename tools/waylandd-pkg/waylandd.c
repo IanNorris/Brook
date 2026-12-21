@@ -409,7 +409,34 @@ struct brook_buffer {
     int uncertain;
     uint64_t trace_epoch, trace_cycle;
     unsigned trace_serial;
+    int solid;uint32_t solid_argb;   /* wp_single_pixel_buffer: one premultiplied ARGB pixel, no storage */
+    struct wl_list release_callbacks;   /* wl_surface.get_release (v7) callbacks riding on this buffer */
 };
+/* wl_surface.get_release: a per-commit "storage is free again" notification, for clients that
+ * commit one wl_buffer to several surfaces (where wl_buffer.release is undefined) or use a
+ * buffer factory with no release event of its own. The callback is double-buffered state: it
+ * waits on its surface until commit, then rides on the committed buffer and fires at the same
+ * moment wl_buffer.release would. A buffer committed twice before it is released fires all of
+ * its callbacks together, which only ever errs towards "later", never towards reuse too early. */
+struct brook_release_callback {
+    struct wl_resource *resource;
+    struct wl_list link;   /* pending_release on the surface, then release_callbacks on the buffer */
+};
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+static void release_callback_destroyed(struct wl_resource *r) {
+    struct brook_release_callback *callback=wl_resource_get_user_data(r);
+    wl_list_remove(&callback->link);free(callback);
+}
+#endif
+static void release_callbacks_fire(struct wl_list *list) {
+    if (!list->next) return;   /* a bare struct from a unit test, never initialised */
+    struct brook_release_callback *callback,*next;
+    wl_list_for_each_safe(callback,next,list,link) {
+        struct wl_resource *resource=callback->resource;
+        wl_callback_send_done(resource,0);   /* callback_data is unused and always zero */
+        wl_resource_destroy(resource);       /* the destructor unlinks and frees */
+    }
+}
 /* Frame stamps (int30o, notes/m5/hw/int30o): BROOK_WAYLAND_STAMPS=1 or the marker
  * /tmp/brook-wayland-stamps; JSON lines to $BROOK_WAYLAND_STAMPS_OUT or
  * /tmp/brook-stamps-waylandd-<pid>.jsonl (CLOCK_MONOTONIC ns). Off: one flag test per site. */
@@ -429,7 +456,10 @@ static void buffer_resource_destroyed(struct wl_listener *listener,void *data) {
     struct brook_buffer *buffer=wl_container_of(listener,buffer,destroy);
     wl_list_remove(&buffer->destroy.link);wl_list_init(&buffer->destroy.link);
     buffer->resource=NULL;
+    /* Destroying a wl_buffer before its release is allowed; the client has taken the storage back. */
+    release_callbacks_fire(&buffer->release_callbacks);
 }
+static int single_pixel_buffer_colour(struct wl_resource *buffer, uint32_t *argb);   /* single-pixel-buffer.h */
 static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
     struct wl_listener *existing=wl_resource_get_destroy_listener(resource,buffer_resource_destroyed);
     if (existing) {
@@ -437,10 +467,14 @@ static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
     }
     struct wl_shm_buffer *shm=wl_shm_buffer_get(resource);
     struct brook_dmabuf_buffer *db=is_dmabuf_buffer(resource)?wl_resource_get_user_data(resource):NULL;
-    if (!shm && !db) { errno=EINVAL;return NULL; }
+    uint32_t solid_argb=0;
+    const int solid=!shm && !db && single_pixel_buffer_colour(resource,&solid_argb);
+    if (!shm && !db && !solid) { errno=EINVAL;return NULL; }
     struct brook_buffer *buffer=calloc(1,sizeof(*buffer));
     if (!buffer) { errno=ENOMEM;return NULL; }
+    buffer->solid=solid;buffer->solid_argb=solid_argb;
     buffer->refs=1;buffer->resource=resource;buffer->shm=shm;buffer->dmabuf=db;
+    wl_list_init(&buffer->release_callbacks);
     if (db) buffer->uncertain=db->completion_uncertain;
     if (shm) wl_shm_buffer_ref(shm);
     if (db) ++db->refs;
@@ -450,6 +484,7 @@ static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
 }
 static void buffer_drop(struct brook_buffer *buffer) {
     if (!buffer || --buffer->refs) return;
+    release_callbacks_fire(&buffer->release_callbacks);   /* none may outlive the struct they are linked into */
     if (buffer->resource) wl_list_remove(&buffer->destroy.link);
     if (buffer->shm) wl_shm_buffer_unref(buffer->shm);
     if (buffer->dmabuf) dmabuf_buffer_unref(buffer->dmabuf);
@@ -477,6 +512,7 @@ static void buffer_release(struct brook_buffer *buffer) {
     if (!buffer || !buffer->uses) return;
     if (!--buffer->uses && !buffer_quarantined(buffer) && buffer->resource) {
         wl_buffer_send_release(buffer->resource);
+        release_callbacks_fire(&buffer->release_callbacks);
         stamp_buffer_release(buffer);
         client_count(wl_resource_get_client(buffer->resource), CLIENT_SENT_RELEASE);
         if (g_buffer_trace.pid && buffer->trace_epoch == g_buffer_trace.epoch && buffer->trace_cycle)
@@ -553,6 +589,7 @@ struct brook_surface {
     int pointer_lock_inhibited;
     uint64_t pointer_lock_rearm_serial;
     struct brook_buffer *pending_buffer;
+    struct wl_list pending_release;   /* wl_surface.get_release callbacks awaiting commit */
     uint64_t trace_pending_attachment, trace_pending_epoch;
     int pending_attach;
     struct brook_damage pending_damage, pending_buffer_damage;
@@ -589,6 +626,7 @@ struct brook_surface {
     struct toplevel_size_hints size_hints,pending_size_hints;
     unsigned size_hints_pending;
     int  toplevel_activated;
+    int  toplevel_suspended;   /* xdg_toplevel state 9 (v6): not visible, repaint may pause */
     /* Native WM focus from this window's own FOCUS_GAINED/LOST events. Each
      * window's queue is ordered, but windows are pumped one after another,
      * so per-event focus handling can apply an older GAINED last. */
@@ -815,39 +853,51 @@ static struct wl_client *g_xwayland_client;   /* xwayland-shell.h */
 static int g_nv_xwayland_dri3;
 static int g_nv_xwayland_dri3_software;
 
-struct native_client { struct wl_client *client;int native;struct wl_listener destroy;struct native_client *next; };
+/* The same per-client record also caches BROOK_WAYLAND_NV_RENDER_DEVICE=1 (see
+ * dmabuf_feedback_device): such a client is told the real NVIDIA render node. */
+struct native_client { struct wl_client *client;int native;int nv_render_device;struct wl_listener destroy;struct native_client *next; };
 static struct native_client *g_native_clients;
 static void native_client_destroyed(struct wl_listener *l,void *data){
     (void)data;struct native_client *n=wl_container_of(l,n,destroy);
     for(struct native_client **p=&g_native_clients;*p;p=&(*p)->next)if(*p==n){*p=n->next;break;}
     free(n);
 }
-static int environ_native_scale(pid_t pid){
+static int environ_has_entry(pid_t pid,const char *key){
     char path[48];snprintf(path,sizeof(path),"/proc/%d/environ",(int)pid);
     FILE *f=fopen(path,"r");if(!f)return 0;
-    static const char key[]="BROOK_WAYLAND_NATIVE_SCALE=1";
+    const size_t key_len=strlen(key);
     char buf[4096];size_t n,keep=0;int found=0;
     /* entries are NUL-separated; match a whole entry */
     while(!found && (n=fread(buf+keep,1,sizeof(buf)-1-keep,f))>0){
         n+=keep;buf[n]=0;size_t i=0;
         while(i<n){size_t len=strnlen(buf+i,n-i);
             if(i+len==n && !feof(f)){memmove(buf,buf+i,len);keep=len;break;}
-            if(len==sizeof(key)-1 && !memcmp(buf+i,key,len)){found=1;break;}
+            if(len==key_len && !memcmp(buf+i,key,len)){found=1;break;}
             i+=len+1;keep=0;}
         if(keep>=sizeof(buf)-2)keep=0;
     }
     fclose(f);return found;
 }
-static int client_native_scale(struct wl_client *client){
-    if(!client || client==g_xwayland_client)return 0;
-    for(struct native_client *n=g_native_clients;n;n=n->next)if(n->client==client)return n->native;
-    struct native_client *n=calloc(1,sizeof(*n));if(!n)return 0;
+static struct native_client *native_client_record(struct wl_client *client){
+    if(!client || client==g_xwayland_client)return NULL;
+    for(struct native_client *n=g_native_clients;n;n=n->next)if(n->client==client)return n;
+    struct native_client *n=calloc(1,sizeof(*n));if(!n)return NULL;
     pid_t pid=0;uid_t uid;gid_t gid;wl_client_get_credentials(client,&pid,&uid,&gid);
-    n->client=client;n->native=pid>0 && environ_native_scale(pid);
+    n->client=client;n->native=pid>0 && environ_has_entry(pid,"BROOK_WAYLAND_NATIVE_SCALE=1");
+    n->nv_render_device=pid>0 && environ_has_entry(pid,"BROOK_WAYLAND_NV_RENDER_DEVICE=1");
     n->destroy.notify=native_client_destroyed;wl_client_add_destroy_listener(client,&n->destroy);
     n->next=g_native_clients;g_native_clients=n;
     if(n->native)fprintf(stderr,"[waylandd] client pid=%d: native scale (physical pixels)\n",(int)pid);
-    return n->native;
+    if(n->nv_render_device)fprintf(stderr,"[waylandd] client pid=%d: asks for the NVIDIA render node\n",(int)pid);
+    return n;
+}
+static int client_native_scale(struct wl_client *client){
+    const struct native_client *n=native_client_record(client);
+    return n && n->native;
+}
+static int client_wants_nv_render_device(struct wl_client *client){
+    const struct native_client *n=native_client_record(client);
+    return n && n->nv_render_device;
 }
 static uint32_t output_scale120(unsigned index);
 static void output_select(struct brook_surface *s);
@@ -1061,6 +1111,7 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
             fprintf(stderr,"[waylandd] attach of a failed dmabuf ignored (%llu so far)\n",
                     (unsigned long long)g_dmabuf_inert_attached);
         wl_buffer_send_release(buffer);
+        release_callbacks_fire(&s->pending_release);
         return;
     }
     struct brook_buffer *next=buffer?buffer_hold(buffer):NULL;
@@ -1081,8 +1132,8 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
             const struct brook_dmabuf_buffer *db = next->dmabuf;
             next->trace_serial = buffer_trace_resource(buffer, db != NULL,
                 db ? db->trace_device : 0, db ? db->trace_inode : 0,
-                db ? db->width : wl_shm_buffer_get_width(next->shm),
-                db ? db->height : wl_shm_buffer_get_height(next->shm));
+                db ? db->width : next->shm ? wl_shm_buffer_get_width(next->shm) : 1,
+                db ? db->height : next->shm ? wl_shm_buffer_get_height(next->shm) : 1);
             if (next->trace_epoch != g_buffer_trace.epoch) {
                 next->trace_epoch = g_buffer_trace.epoch;
                 next->trace_cycle = 0;
@@ -1108,6 +1159,17 @@ static void frame_callback_destroy(struct wl_resource *resource) {
     wl_list_remove(&callback->link);
     free(callback);
 }
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+static void surface_get_release(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct brook_surface *s=wl_resource_get_user_data(r);
+    struct brook_release_callback *callback=calloc(1,sizeof(*callback));
+    if (!callback) { wl_client_post_no_memory(c); return; }
+    callback->resource=wl_resource_create(c,&wl_callback_interface,1,id);
+    if (!callback->resource) { free(callback); wl_client_post_no_memory(c); return; }
+    wl_list_insert(s->pending_release.prev,&callback->link);
+    wl_resource_set_implementation(callback->resource,NULL,callback,release_callback_destroyed);
+}
+#endif
 static void surface_frame(struct wl_client *c, struct wl_resource *r, uint32_t id) {
     struct brook_surface *surface = wl_resource_get_user_data(r);
     struct brook_frame_callback *callback = calloc(1, sizeof(*callback));
@@ -1259,6 +1321,7 @@ static int xwayland_early_frames(void){
     if(enabled<0){const char *v=getenv("BROOK_WAYLAND_XWAYLAND_FRAME");enabled=!v || strcmp(v,"presented");}
     return enabled;
 }
+static void toplevel_update_suspended(struct brook_surface *surface,int hidden);
 static int root_frames_hidden(struct brook_surface *root,uint32_t now){
     if(!g_occluded_throttle || !root->wm_id || root->is_cursor)return 0;
     const uint32_t interval=root->frame_minimized?50:250;
@@ -1437,7 +1500,9 @@ static int frame_clock_tick(void *unused) {
     for (struct brook_surface *surface = g_surfaces; surface; surface = surface->next) {
         struct brook_surface *root = surface;
         while (root->subsurface_parent) root = root->subsurface_parent;
-        if(root_frames_hidden(root,now)){
+        const int hidden=root_frames_hidden(root,now);
+        if(surface==root)toplevel_update_suspended(surface,hidden);
+        if(hidden){
             if(!wl_list_empty(&surface->committed_frames) && brook_hidden_callback_due(&surface->hidden_callback_ms,now)){
                 ++g_hidden_releases;
                 g_stamp_cb_reason="hidden";
@@ -1490,6 +1555,7 @@ static void buffer_size(const struct brook_buffer *buffer,int32_t *w,int32_t *h)
     *w=*h=0;if(!buffer)return;
     if(buffer->dmabuf){*w=buffer->dmabuf->width;*h=buffer->dmabuf->height;}
     else if(buffer->shm){*w=wl_shm_buffer_get_width(buffer->shm);*h=wl_shm_buffer_get_height(buffer->shm);}
+    else if(buffer->solid){*w=*h=1;}
 }
 /* One "surfaces" entry: frame callbacks, configure handshake, buffers and
  * what the callbacks wait for (Chromium freeze diagnosis, gen 442). */
@@ -1686,10 +1752,14 @@ static void toplevel_send_wm_capabilities(struct wl_resource *toplevel)
 static int toplevel_send_state(struct brook_surface *s,int32_t width,int32_t height) {
     if (!s->xdg_toplevel || !s->xdg_surface) return 1;
     struct wl_array states;wl_array_init(&states);
+    /* SUSPENDED only exists from xdg_toplevel v6: an older client would see an unknown
+     * state value, so it is withheld from them. The constrained_* states (v7) are never
+     * sent: Brook does not tile or edge-snap, so no edge is ever constrained. */
     const uint32_t values[]={XDG_TOPLEVEL_STATE_ACTIVATED,XDG_TOPLEVEL_STATE_MAXIMIZED,XDG_TOPLEVEL_STATE_RESIZING,
-        XDG_TOPLEVEL_STATE_FULLSCREEN};
-    const int enabled[]={s->toplevel_activated,s->toplevel_maximized,s->toplevel_resizing,s->toplevel_fullscreen};
-    for (unsigned i=0;i<4;++i) if(enabled[i]) {
+        XDG_TOPLEVEL_STATE_FULLSCREEN,XDG_TOPLEVEL_STATE_SUSPENDED};
+    const int enabled[]={s->toplevel_activated,s->toplevel_maximized,s->toplevel_resizing,s->toplevel_fullscreen,
+        s->toplevel_suspended && wl_resource_get_version(s->xdg_toplevel)>=XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION};
+    for (unsigned i=0;i<5;++i) if(enabled[i]) {
         uint32_t *state=wl_array_add(&states,sizeof(*state));
         if(!state) { wl_array_release(&states);wl_client_post_no_memory(wl_resource_get_client(s->resource));return 0; }
         *state=values[i];
@@ -1787,6 +1857,19 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     }
 
 
+    /* get_release is only meaningful with a non-null buffer in the same content update. */
+    /* (.next: unit tests build bare brook_surface structs that never ran create_surface.) */
+    if (s->pending_release.next && !wl_list_empty(&s->pending_release)) {
+        if (!(s->pending_attach && s->pending_buffer)) {
+            /* wl_surface.error.no_buffer (5), absent from 1.24's generated enum. */
+            wl_resource_post_error(r,5,"get_release without an attached buffer");return;
+        }
+        struct brook_release_callback *callback,*next;
+        wl_list_for_each_safe(callback,next,&s->pending_release,link) {
+            wl_list_remove(&callback->link);
+            wl_list_insert(s->pending_buffer->release_callbacks.prev,&callback->link);
+        }
+    }
     struct brook_view *previous=s->tree.latest?s->tree.latest->value:NULL;
     struct brook_image *image=previous?previous->image:NULL;
     struct brook_image *strip_older=image;image_ref(strip_older);
@@ -1884,6 +1967,15 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                 buffer_trace_record(BUFFER_CPU_COPY, buffer->trace_serial, trace_attachment,
                                     buffer->trace_cycle, trace_surface, buffer->uses, NULL);
             buffer_release(buffer);
+        }
+        else if (buffer && buffer->solid) {
+            /* wp_single_pixel_buffer: nothing to read back, so the colour becomes a 1x1 snapshot and
+             * the buffer is released at once. An opaque colour is committed as XRGB so the CPU
+             * composer can copy it instead of blending. */
+            const uint32_t pixel=buffer->solid_argb;
+            image=image_snapshot((const uint8_t *)&pixel,1,1,4,
+                                 pixel>>24==0xff?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888);
+            buffer_begin_use(buffer);buffer_release(buffer);
         }
         if (image && trace_attachment) {
             image->buffer_trace_epoch = g_buffer_trace.epoch;
@@ -1991,6 +2083,9 @@ static const struct wl_surface_interface surface_impl = {
     .set_buffer_scale     = surface_set_buffer_scale,
     .damage_buffer        = surface_damage_buffer,
     .offset               = surface_offset,
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+    .get_release          = surface_get_release,
+#endif
 };
 
 static void surface_destroy_userdata(struct wl_resource *r) {
@@ -2000,6 +2095,9 @@ static void surface_destroy_userdata(struct wl_resource *r) {
         wl_resource_set_user_data(s->glass_body_resource, NULL);
         s->glass_body_resource = NULL;
     }
+    /* Never committed, so never fires; just detach them from the dying list head. */
+    if (s->pending_release.next) { struct brook_release_callback *callback,*next;
+      wl_list_for_each_safe(callback,next,&s->pending_release,link) { wl_list_remove(&callback->link);wl_list_init(&callback->link); } }
     idle_inhibit_surface_destroyed(s);
     pointer_constraints_unmap(s,1);
     pointer_region_clear(&s->input_region);pointer_region_clear(&s->pending_input_region);
@@ -2150,6 +2248,7 @@ static void compositor_create_surface(struct wl_client *client,
     struct brook_surface *s = calloc(1, sizeof(*s));
     if (!s) { wl_client_post_no_memory(client); return; }
     s->deco_sent_mode = -1;
+    wl_list_init(&s->pending_release);
     if (g_trace_frames) s->trace_id = ++g_trace_surface_id;
     struct wl_resource *sr = wl_resource_create(client, &wl_surface_interface,
                                                 wl_resource_get_version(res), id);
@@ -2195,9 +2294,25 @@ static void compositor_create_region(struct wl_client *client,
     wl_resource_set_implementation(rr, &region_impl, region, region_resource_destroy);
 }
 
+/* wl_compositor v7 (wl_surface.get_release, wl_compositor.release) needs libwayland 1.25; the pinned
+ * nixpkgs ships 1.24, whose wl_compositor_interface stops at v6 and would abort on a v7 global.
+ * Everything below is therefore keyed on the generated header, and switches on by itself when the
+ * pin moves. */
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+#define BROOK_WL_COMPOSITOR_VERSION 7
+/* wl_compositor v7 release: destroys only the compositor object, no other object is affected. */
+static void compositor_release(struct wl_client *client, struct wl_resource *res) {
+    (void)client; wl_resource_destroy(res);
+}
+#else
+#define BROOK_WL_COMPOSITOR_VERSION 6
+#endif
 static const struct wl_compositor_interface compositor_impl = {
     .create_surface = compositor_create_surface,
     .create_region  = compositor_create_region,
+#ifdef WL_SURFACE_GET_RELEASE_SINCE_VERSION
+    .release        = compositor_release,
+#endif
 };
 
 /* This small extension has no events or generated server marshallers.
@@ -2645,8 +2760,10 @@ static const struct xdg_positioner_interface positioner_impl = {
 
 /* xdg_wm_base */
 
-/* Version 6 adds repaint suspension, which the WM does not report. */
-#define BROOK_XDG_WM_BASE_VERSION 5
+/* v6 adds the suspended state (sent from the frame clock when the window is
+ * minimized or fully covered, see toplevel_update_suspended); v7 adds the
+ * constrained_* states, which Brook never has cause to send. */
+#define BROOK_XDG_WM_BASE_VERSION 7
 
 static void wm_base_destroy(struct wl_client *c, struct wl_resource *r) {
     (void)c; wl_resource_destroy(r);
@@ -3087,6 +3204,11 @@ static void seat_resource_destroy(struct wl_resource *r) {
     }
 }
 
+/* v9 adds wl_pointer.axis_relative_direction (sent from pointer_send_scroll_axis); v10 adds the
+ * REPEATED key state, which only a compositor that repeats keys itself would send: Brook leaves
+ * repeat to clients via repeat_info. v11 (wl_pointer.warp) needs libwayland 1.26; the pinned
+ * nixpkgs ships 1.25, so it waits for the pin bump. */
+#define BROOK_WL_SEAT_VERSION 10
 static void seat_bind(struct wl_client *client, void *data,
                       uint32_t version, uint32_t id) {
     (void)data;
@@ -3238,6 +3360,7 @@ static void output_release(struct wl_client *c, struct wl_resource *r) {
 static const struct wl_output_interface output_impl = {
     .release = output_release,
 };
+static void xdg_output_resend(struct wl_resource *output);   /* xdg-output.h */
 static void output_send_size(struct wl_resource *r, unsigned index) {
     /* wl_output.mode uses device pixels for every client. Xwayland binds
      * at scale 1; its millimetre dimensions still reflect Brook's DPI. */
@@ -3253,6 +3376,7 @@ static void output_send_size(struct wl_resource *r, unsigned index) {
         WL_OUTPUT_SUBPIXEL_UNKNOWN, "Brook", model, WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
                         (int32_t)width, (int32_t)height, d && d->refresh_mhz ? (int32_t)d->refresh_mhz : 60000);
+    xdg_output_resend(r);   /* the logical view of the same head changes with it */
 }
 
 static void output_bind_index(struct wl_client *client, uint32_t version, uint32_t id, unsigned index);
@@ -3400,6 +3524,8 @@ static void output_refresh_due(uint32_t now) {
         output_refresh(now);
 }
 
+#include "xdg-output.h"
+#include "single-pixel-buffer.h"
 static void output_bind(struct wl_client *client, void *data,
                         uint32_t version, uint32_t id) {
     (void)data;
@@ -3430,8 +3556,7 @@ static void output_bind_index(struct wl_client *client, uint32_t version, uint32
         wl_output_send_scale(r,output_client_scale(client,index));
         if (version >= 4) {
             char name[24];
-            if (index) snprintf(name, sizeof(name), "%s", g_xoutputs[index].desc.name[0] ? g_xoutputs[index].desc.name : "BROOK-2");
-            else snprintf(name, sizeof(name), "BROOK-1");
+            xdg_output_name(index, name, sizeof(name));
             wl_output_send_name(r, name);
             wl_output_send_description(r, "Brook virtual display");
         }
@@ -3603,6 +3728,11 @@ static void pointer_send_scroll_axis(struct wl_resource *pointer, uint32_t now,
         else if (version >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION && ticks)
             wl_pointer_send_axis_discrete(pointer, axis, ticks);
     }
+    /* wl_pointer v9: say whether the axis value is inverted relative to the physical motion
+     * (natural scrolling). Brook applies no such inversion, so it is always identical; sending
+     * it explicitly stops v9 clients from guessing. It must precede the axis event it describes. */
+    if (version >= WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION)
+        wl_pointer_send_axis_relative_direction(pointer, axis, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
     /* Round to the nearest 24.8 fixed-point value at ten pixels per tick. */
     const int32_t scaled = v120 * 10 * 256;
     wl_pointer_send_axis(pointer, now, axis, (scaled + (scaled < 0 ? -60 : 60)) / 120);
@@ -3904,6 +4034,23 @@ static void toplevel_set_activated(struct brook_surface *surface, int active) {
         width=surface->configure_width;height=surface->configure_height;
     }
     // A state-only configure never resets the initial map/ack gate.
+    toplevel_send_state(surface,width,height);
+}
+
+/* xdg_toplevel v6 "suspended": tell the client it is not visible so it can stop
+ * rendering. Driven by the same minimized/occluded verdict that already throttles
+ * frame callbacks, so the two signals can never disagree. Older clients keep the
+ * 250 ms hidden-callback trickle and never see the state. */
+static void toplevel_update_suspended(struct brook_surface *surface,int hidden) {
+    if (!surface->xdg_toplevel || !surface->xdg_surface || !surface->xdg_initial_commit_done ||
+        surface->toplevel_suspended==hidden) return;
+    surface->toplevel_suspended=hidden;
+    if (wl_resource_get_version(surface->xdg_toplevel)<XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION) return;
+    int32_t width=surface->window_geometry_w>0?surface->window_geometry_w:(int32_t)physical_to_logical(surface->vfb_w,surface_output_scale(surface));
+    int32_t height=surface->window_geometry_h>0?surface->window_geometry_h:(int32_t)physical_to_logical(surface->vfb_h,surface_output_scale(surface));
+    if(surface->toplevel_maximized || surface->toplevel_fullscreen || surface->configure_size_pending) {
+        width=surface->configure_width;height=surface->configure_height;
+    }
     toplevel_send_state(surface,width,height);
 }
 
@@ -4324,6 +4471,10 @@ static void deco_mgr_get_toplevel_decoration(struct wl_client *c,
                                               struct wl_resource *r,
                                               uint32_t id,
                                               struct wl_resource *toplevel) {
+    /* v2 only relaxes the client's obligations: a decoration object may now be created after
+     * a buffer is attached or committed (v1 made that a client error). waylandd never raised
+     * unconfigured_buffer, so late creation already works: the SERVER_SIDE answer below is
+     * just the compositor choosing a mode, which both versions allow at any time. */
     (void)r;
     struct brook_surface *s = toplevel ? wl_resource_get_user_data(toplevel) : NULL;
     struct wl_resource *d = wl_resource_create(c,
@@ -6259,11 +6410,29 @@ static void params_create_immed(struct wl_client *c, struct wl_resource *r,
     params_make_buffer(c, r, buffer_id, width, height, format, flags);
 }
 
+/* v6: the client names the device it will sample the buffer on. Brook has a single import path
+ * per client (see dmabuf_feedback_device), so the hint cannot change the outcome; it is only
+ * validated, as the protocol requires. (Needs wayland-protocols 1.49+; older pins stop at v5.) */
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+#define BROOK_DMABUF_VERSION 6
+static void params_set_sampling_device(struct wl_client *c, struct wl_resource *r, struct wl_array *device)
+{
+    (void)c;
+    if (device->size != sizeof(dev_t))
+        wl_resource_post_error(r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DEV_T_SIZE,
+                               "sampling device must be exactly one dev_t");
+}
+#else
+#define BROOK_DMABUF_VERSION 5
+#endif
 static const struct zwp_linux_buffer_params_v1_interface params_impl = {
     .destroy      = params_destroy,
     .add          = params_add,
     .create       = params_create,
     .create_immed = params_create_immed,
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+    .set_sampling_device = params_set_sampling_device,
+#endif
 };
 
 static void params_resource_destroy(struct wl_resource *r)
@@ -6330,6 +6499,22 @@ static uint64_t dmabuf_feedback_device(struct wl_client *client)
         struct stat nv;
         if (!fstat(g_nv_fd, &nv) && S_ISCHR(nv.st_mode)) return nv.st_rdev;
     }
+    /* Mesa's Wayland EGL platform opens the render node named here; with dev 0 it finds no
+     * GPU and EGL falls back to llvmpipe, so Firefox WebRender stays in software on the RTX.
+     * A client that opts in (BROOK_WAYLAND_NV_RENDER_DEVICE=1, set by the Firefox RTX GPU
+     * wrapper arm) is told renderD130. Its buffers then stay on the NVIDIA device, usually in
+     * VRAM, so only offer this when Glass samples VRAM imports; otherwise keep dev 0. */
+    if (!g_drm_dev && client_wants_nv_render_device(client)) {
+        nv_dmabuf_open();
+        struct stat nv;
+        if (g_nv_fd >= 0 && g_nv_glass_source && g_nv_vram_source &&
+            !fstat(g_nv_fd, &nv) && S_ISCHR(nv.st_mode))
+            return nv.st_rdev;
+        static int refused_logged;
+        if (!refused_logged++)
+            fprintf(stderr, "[waylandd] NVIDIA render node withheld: needs renderD130 (%s), Glass source (%d) "
+                            "and VRAM source (%d)\n", g_nv_fd >= 0 ? "open" : "closed", g_nv_glass_source, g_nv_vram_source);
+    }
     if (g_drm_dev || !client || client != g_xwayland_client)
         return g_drm_dev;
     if (!nv_dmabuf_wanted() ||
@@ -6374,7 +6559,10 @@ static void dmabuf_send_feedback(struct wl_resource *fb)
     wl_array_init(&dev);
     uint64_t *dp = wl_array_add(&dev, sizeof(uint64_t));
     if (dp) *dp = dmabuf_feedback_device(wl_resource_get_client(fb));
-    zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
+    /* v5 and older: main_device first. v6 deprecates it ("no longer sent"): clients take the
+     * device from the tranche that carries the sampling flag instead. */
+    const int sends_main_device = wl_resource_get_version(fb) < 6;
+    if (sends_main_device) zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
 
     /* One tranche targeting the same device, all formats in the table. */
     zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(fb, &dev);
@@ -6385,7 +6573,14 @@ static void dmabuf_send_feedback(struct wl_resource *fb)
         if (ip) *ip = (uint16_t)i;
     }
     zwp_linux_dmabuf_feedback_v1_send_tranche_formats(fb, &idx);
-    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb, 0);
+    /* v6 requires every tranche to set at least one flag, and at least one tranche to carry
+     * sampling. Ours is the only tranche and the compositor does sample from it. The scanout
+     * hint is not offered: Brook's scanout path is not driven by client allocation. */
+    uint32_t tranche_flags = 0;
+#ifdef ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING_SINCE_VERSION
+    if (!sends_main_device) tranche_flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING;
+#endif
+    zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb, tranche_flags);
     zwp_linux_dmabuf_feedback_v1_send_tranche_done(fb);
     zwp_linux_dmabuf_feedback_v1_send_done(fb);
 
@@ -6431,10 +6626,11 @@ static void dmabuf_bind(struct wl_client *client, void *data, uint32_t version,
                         uint32_t id)
 {
     (void)data;
-    /* Advertise up to v4 — v4 enables get_default_feedback, which is how Mesa's
-     * Wayland EGL platform discovers the render node (main_device). Without it
-     * Mesa can't find the GPU and falls back to Zink/swrast. */
-    uint32_t use = version < 4 ? version : 4;
+    /* v4 enables get_default_feedback, which is how Mesa's Wayland EGL platform discovers the
+     * render node. Without it Mesa can't find the GPU and falls back to Zink/swrast. v5 only
+     * tightens client obligations (plane modifiers must match; Brook takes plane 0 only). v6
+     * moves the device from main_device to a sampling-flag tranche, see dmabuf_send_feedback. */
+    uint32_t use = version < BROOK_DMABUF_VERSION ? version : BROOK_DMABUF_VERSION;
     nv_dmabuf_open();   /* late renderD130 (no-op once open or when not wanted) */
     struct wl_resource *r = wl_resource_create(
         client, &zwp_linux_dmabuf_v1_interface, (int)use, id);
@@ -6465,6 +6661,34 @@ static void dmabuf_bind(struct wl_client *client, void *data, uint32_t version,
             }
         }
     }
+}
+
+/* Every global waylandd advertises, with the version it promises. Kept in one function so a test
+ * can bind the exact production list and check each version against what its handlers implement. */
+static int create_globals(void)
+{
+    if (!wl_global_create(g_display, &wl_compositor_interface, BROOK_WL_COMPOSITOR_VERSION, NULL, compositor_bind)) return 0;
+    if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_seat_interface, BROOK_WL_SEAT_VERSION,
+                          NULL, seat_bind)) return 0;
+    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,2,NULL,cursor_shape_bind)) return 0;
+    if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 0;
+    if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 0;
+    if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &brook_glass_material_v1_interface, 1, NULL, glass_manager_bind)) return 0;
+    if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 0;
+    if (!wl_global_create(g_display, &zxdg_output_manager_v1_interface, 3, NULL, xdg_output_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &wp_single_pixel_buffer_manager_v1_interface, 1, NULL, single_pixel_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 2, NULL, deco_mgr_bind)) return 0;
+    if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 0;
+    if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 0;
+    if (!wl_global_create(g_display, &wp_fractional_scale_manager_v1_interface, 1, NULL, fractional_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_subcompositor_interface, 1, NULL, subcomp_bind)) return 0;
+    if (!wl_global_create(g_display, &wl_data_device_manager_interface, 3, NULL, ddm_bind)) return 0;
+    if (!wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, BROOK_DMABUF_VERSION, NULL, dmabuf_bind)) return 0;
+    return 1;
 }
 
 /* ---------------- main ---------------- */
@@ -6867,25 +7091,7 @@ int main(int argc, char **argv)
     if (wl_display_init_shm(g_display) < 0)
         fprintf(stderr, "[waylandd] WARN: wl_display_init_shm failed\n");
 
-    if (!wl_global_create(g_display, &wl_compositor_interface, 6, NULL, compositor_bind)) return 1;
-    if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
-                          NULL, seat_bind)) return 1;
-    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,1,NULL,cursor_shape_bind)) return 1;
-    if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 1;
-    if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 1;
-    if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &brook_glass_material_v1_interface, 1, NULL, glass_manager_bind)) return 1;
-    if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 1;
-    if (!wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 1, NULL, deco_mgr_bind)) return 1;
-    if (!wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1, NULL, kde_decoration_manager_bind)) return 1;
-    if (!wl_global_create(g_display, &wp_viewporter_interface, 1, NULL, viewporter_bind)) return 1;
-    if (!wl_global_create(g_display, &wp_fractional_scale_manager_v1_interface, 1, NULL, fractional_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_subcompositor_interface, 1, NULL, subcomp_bind)) return 1;
-    if (!wl_global_create(g_display, &wl_data_device_manager_interface, 3, NULL, ddm_bind)) return 1;
-    if (!wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, 4, NULL, dmabuf_bind)) return 1;
+    if (!create_globals()) return 1;
     /* Open the DRM render node once for PRIME dmabuf import (hardware GL windows).
      * Absence is non-fatal: we simply won't advertise working dmabuf import. */
     g_drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);

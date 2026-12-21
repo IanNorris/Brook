@@ -40,7 +40,8 @@ Uses `PROCESS_MAGIC` sentinel for use-after-free detection.
 **Memory:**
 - `pageTable` (PageTable): Per-process PML4
 - `programBreak`: Current brk() position
-- `mmapNext`: Next free user mmap virtual address
+- `addressSpace->mmapFloor`: Lowest address for unhinted mmap; placement takes the lowest fitting hole at or above it, so released ranges and their page tables are reused. Holes whose unmap TLB shootdown is still pending (`addressSpace->pendingFlushes`) are skipped by non-fixed placement.
+- `addressSpace->mmapNext`: High-water end of non-fixed mmap placement, for diagnostics and growth counters; not the next address
 - `kernelStackBase/Top`: Per-process kernel stack (256KB with guard pages)
 - `addressSpace->ranges`: Shared, dynamically allocated range records with permissions, retained backings and explicit leaf ownership
 

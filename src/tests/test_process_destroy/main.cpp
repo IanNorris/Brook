@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <cstdint>
 namespace brook {
-struct Process {bool isThread=false,isKernelThread=false;void* fds=nullptr;int gpuAppCtx=0;uint64_t kernelStackBase=0;unsigned pid=0,tgid=0;};
+struct Process {bool isThread=false,isKernelThread=false;void* fds=nullptr;void* fdExtra=nullptr;int gpuAppCtx=0;uint64_t kernelStackBase=0;unsigned pid=0,tgid=0;};
 struct VirtualAddress {explicit VirtualAddress(uint64_t){}};
 constexpr unsigned KERNEL_STACK_PAGES=4;
 static unsigned membership=3,removed=0,freedPid=0,closed=0,freed=0,stacks=0,undo=0,windows=0,contexts=0,lastContext=0;
@@ -13,6 +13,7 @@ static void SysvSemExit(Process*){++undo;}
 static void ProcessReleaseFileFault(Process*){}
 static void ProcessCloseAllFds(Process*){++closed;}
 static void kfree(void*){}
+static void FreeFdTables(void* base,void* extra){kfree(extra);kfree(base);}
 static void CompositorUnregisterProcess(Process*){++windows;}
 static void WmDestroyWindowForProcess(Process*){}
 struct GpuAppOps {void (*CtxDestroy)(int);};

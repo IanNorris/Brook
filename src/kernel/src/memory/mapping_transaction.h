@@ -58,6 +58,9 @@ public:
     bool RetireBacking(void* backing, void (*release)(void*));
     bool RetireFrame(PhysicalAddress physical); // adopts an already detached managed ref
     void RequireShootdown();
+    // Leaves leave [begin,end) without being retired here (mremap moves them).
+    // Keeps the source out of non-fixed placement until this operation's ACK.
+    void CoverMovedLeaves(uint64_t begin, uint64_t end);
     // Range storage is prepared outside the lock. These APIs become the sole
     // source of range metadata as each legacy writer is migrated.
     bool PrepareRanges(uint64_t nodes);
@@ -85,6 +88,9 @@ public:
     // Metadata-only madvise fork policy; no leaf or TLB change.
     bool SetDumpExcluded(uint64_t begin, uint64_t end, bool exclude);
     bool SetForkFlags(uint64_t begin, uint64_t end, uint8_t mask, uint8_t bits);
+    // MADV_GUARD_INSTALL/REMOVE: moves the leaves to PROT_NONE (or back to each
+    // range's saved protection) and updates the range metadata together.
+    bool GuardMapping(uint64_t begin, uint64_t end, bool install);
     // Snapshot backing is retained by this transaction through retirement.
     // One snapshot pin has inline ownership so it can be captured before sizing
     // other preparation. Additional distinct backing pins use prepared slots.
@@ -128,6 +134,7 @@ private:
     bool faultScoped_ = false, anonymousScoped_ = false, sharedFault_ = false;
     uint64_t shootdownAddress_ = 0;
     uint64_t faultBegin_ = 0, faultEnd_ = 0;
+    PendingUnmapFlush pendingFlush_; // detached addresses until the destructor's ACK
 };
 // Narrow truncate foundation: the caller retains the file/backing and owns its
 // file gate through this object's destruction (including ACK). This type cannot
@@ -188,6 +195,7 @@ private:
     bool prepared_ = false, locked_ = false, shootdown_ = false;
     bool restoreRequested_ = false, restorePrepared_ = false;
     bool acknowledged_ = false, restored_ = false;
+    PendingUnmapFlush pendingFlush_; // detached addresses until Acknowledge completes the ACK
 };
 
 }

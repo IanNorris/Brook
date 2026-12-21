@@ -351,6 +351,7 @@ add_executable(kernel
     src/syscall_signal.cpp
     src/syscall_eventfd.cpp
     src/inotify.cpp
+    src/pidfd.cpp
     src/syscall_timerfd.cpp
     src/syscall_memfd.cpp
     src/syscall_dsp.cpp
@@ -466,6 +467,7 @@ add_executable(kernel
     src/display_output.cpp
     src/ahci_observe.cpp
     src/hw_inventory.cpp
+    src/reset_cause.cpp
     src/platform/identity.cpp
     src/platform/quirks.cpp
     src/ia32_policy.cpp
@@ -555,6 +557,10 @@ add_executable(kernel
     src/boot_timing.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/sched_watchdog.cpp
+    src/fault_guard.cpp
+    src/stall_record.cpp
+    src/last_gasp.cpp
     src/hard_lockup.cpp
     src/lock_watch.cpp
     src/tlb_test.cpp
@@ -954,6 +960,10 @@ set_source_files_properties(
     src/tsc_clock.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/sched_watchdog.cpp
+    src/fault_guard.cpp
+    src/stall_record.cpp
+    src/last_gasp.cpp
     src/hard_lockup.cpp
     src/lock_watch.cpp
     "${BROOK_ROOT}/src/shared/src_km/serial.cpp"

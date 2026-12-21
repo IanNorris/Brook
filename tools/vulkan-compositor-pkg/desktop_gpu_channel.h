@@ -155,11 +155,20 @@ static inline uint64_t desktop_gpu_latch_now_ns(void){
 }
 #define DESKTOP_GPU_LATCH_NOW_NS() desktop_gpu_latch_now_ns()
 #endif
+/* Frame stamps "ready": the first time every producer fence of the offer read
+ * signalled. While the offer is deferred (latch armed) the renderer polls it
+ * every millisecond, so t is within about 1 ms of the producer's completion;
+ * otherwise it is the first check (selection or a release test), an upper
+ * bound. deferred_t: when selection first passed it over (0 = never). */
 static inline int desktop_gpu_offer_signalled(struct DesktopGpuOffer *o){
     if(o->fenceReady)return 1;
     if(!DESKTOP_GPU_FENCE_SIGNALLED(o->fence))return 0;
     for(unsigned i=1;i<o->layers && i<BROOK_GPU_WINDOW_LAYERS_MAX;++i)if(!DESKTOP_GPU_FENCE_SIGNALLED(o->extraFence[i-1]))return 0;
-    o->fenceReady=1;return 1;
+    o->fenceReady=1;
+    GLASS_STAMP("{\"ev\":\"ready\",\"t\":%llu,\"wm\":%u,\"inc\":%llu,\"commit\":%llu,\"armed\":%d,\"deferred_t\":%llu}",
+        (unsigned long long)brook_frame_stamps_now(),o->packet.identity.window,(unsigned long long)o->packet.identity.incarnation,
+        (unsigned long long)o->packet.identity.commit,o->latchArmed,(unsigned long long)(o->latchDeferNs>1?o->latchDeferNs:0));
+    return 1;
 }
 static inline void desktop_gpu_latch_wait_add(struct DesktopGpuLatchStats *s,uint64_t ns){
     const uint64_t us=ns/1000ull;unsigned b=0;
@@ -265,9 +274,9 @@ static inline void desktop_gpu_channel_flush(struct DesktopGpuChannel *c){
             hidden?BROOK_GPU_WINDOW_OCCLUDED:BROOK_GPU_WINDOW_PRESENTED,&o->packet.identity);
         if(!sent)return;
         if(sent<0){desktop_gpu_channel_disconnect(c);return;}
-        GLASS_STAMP("{\"ev\":\"%s\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu}",
+        GLASS_STAMP("{\"ev\":\"%s\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"inc\":%llu,\"commit\":%llu}",
             hidden?"occluded":"presented",(unsigned long long)brook_frame_stamps_now(),
-            (unsigned long long)o->frame,o->packet.identity.window,
+            (unsigned long long)o->frame,o->packet.identity.window,(unsigned long long)o->packet.identity.incarnation,
             (unsigned long long)o->packet.identity.commit);
         o->notify=hidden?DESKTOP_GPU_NOTIFIED_OCCLUDED:DESKTOP_GPU_NOTIFIED_PRESENTED;
     }
@@ -279,9 +288,9 @@ static inline void desktop_gpu_channel_flush(struct DesktopGpuChannel *c){
         if(busy)continue;
         int sent=brook_gpu_window_send_reply(c->peer,o->packet.version,BROOK_GPU_WINDOW_SAFE,&o->packet.identity);if(!sent)return;
         if(sent<0){desktop_gpu_channel_disconnect(c);return;}
-        GLASS_STAMP("{\"ev\":\"safe\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu}",
+        GLASS_STAMP("{\"ev\":\"safe\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"inc\":%llu,\"commit\":%llu}",
             (unsigned long long)brook_frame_stamps_now(),(unsigned long long)o->frame,o->packet.identity.window,
-            (unsigned long long)o->packet.identity.commit);
+            (unsigned long long)o->packet.identity.incarnation,(unsigned long long)o->packet.identity.commit);
         desktop_gpu_offer_free(o);
     }
 }
@@ -314,6 +323,11 @@ static inline void desktop_gpu_channel_poll(struct DesktopGpuChannel *c){
         for(unsigned i=0;i<BROOK_GPU_WINDOW_LAYERS_MAX-1;++i)o->extraBuffer[i]=o->extraFence[i]=-1;
         for(unsigned i=0;i<wire.count;++i){o->layer[i]=wire.layers[i];
             if(i){o->extraBuffer[i-1]=fds[2*i];o->extraFence[i-1]=fds[2*i+1];}}
+        /* Frame stamps "offer": received from the provider (layers 0 = a single-layer offer; waylandd's trace
+         * "offer" is the send side of the same identity). */
+        GLASS_STAMP("{\"ev\":\"offer\",\"t\":%llu,\"wm\":%u,\"inc\":%llu,\"commit\":%llu,\"layers\":%u,\"slot\":%u}",
+            (unsigned long long)brook_frame_stamps_now(),packet.identity.window,(unsigned long long)packet.identity.incarnation,
+            (unsigned long long)packet.identity.commit,wire.count,slot);
     }
 }
 /* Selection uses the OS capture's non-reused window identity, never a title.
@@ -426,7 +440,13 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
      * complete in order). */
     for(unsigned i=0;i<pendingCount;++i){struct DesktopGpuOffer *o=pending[i];
         if(o==best || o->packet.identity.commit<best->packet.identity.commit)continue;
-        if(!o->latchDeferNs){o->latchDeferNs=DESKTOP_GPU_LATCH_NOW_NS();if(!o->latchDeferNs)o->latchDeferNs=1;++g_desktopGpuLatch.deferred;}
+        if(!o->latchDeferNs){o->latchDeferNs=DESKTOP_GPU_LATCH_NOW_NS();if(!o->latchDeferNs)o->latchDeferNs=1;++g_desktopGpuLatch.deferred;
+            /* Frame stamps "defer": the first frame that considered this
+             * offer found its producer fence pending and kept the shown one. */
+            GLASS_STAMP("{\"ev\":\"defer_first\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"inc\":%llu,\"commit\":%llu,\"shown\":%llu}",
+                (unsigned long long)brook_frame_stamps_now(),(unsigned long long)frame,o->packet.identity.window,
+                (unsigned long long)o->packet.identity.incarnation,(unsigned long long)o->packet.identity.commit,
+                (unsigned long long)best->packet.identity.commit);}
         o->latchArmed=1;}
     if(!best){if(offered)++g_desktopGpuSelect[DESKTOP_GPU_REFUSE_NO_CANDIDATE];return NULL;}
     /* A client/VFB size mismatch is drawn only when the offer is the VFB
@@ -485,10 +505,10 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
         else if(g_desktopGpuLatchReady || desktop_gpu_offer_signalled(best))state="ready";
         else state="unready_selected";
         uint64_t dev=0;const uint64_t ino=desktop_gpu_offer_inode(best,0,&dev);
-        GLASS_STAMP("{\"ev\":\"latch\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu,\"state\":\"%s\",\"pending\":%llu,"
+        GLASS_STAMP("{\"ev\":\"latch\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"inc\":%llu,\"commit\":%llu,\"state\":\"%s\",\"pending\":%llu,"
                     "\"npending\":%u,\"waited_us\":%llu,\"dev\":%llu,\"ino\":%llu}",
             (unsigned long long)brook_frame_stamps_now(),(unsigned long long)frame,l->window,
-            (unsigned long long)best->packet.identity.commit,state,
+            (unsigned long long)best->packet.identity.incarnation,(unsigned long long)best->packet.identity.commit,state,
             (unsigned long long)(unready?unready->packet.identity.commit:0),pendingCount,(unsigned long long)waited,
             (unsigned long long)dev,(unsigned long long)ino);
     }

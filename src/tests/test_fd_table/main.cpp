@@ -808,8 +808,84 @@ static void TestPublishPair()
     CHECK(torn.load() == 0, "fork never observes half of a published pair");
 }
 
+// Growable table: chunks past the first MAX_FDS back descriptor numbers above
+// 1024, allocation honours the RLIMIT-style limit, and the primitives behave the
+// same on both sides of the chunk boundary.
+static void TestOverflowTable()
+{
+    using brook::FdOverflow;
+    using brook::FdTableView;
+    using brook::FD_CHUNK;
+    static FdEntry base[MAX_FDS];
+    static FdOverflow extra;
+    std::memset(base, 0, sizeof(base));
+    std::memset(&extra, 0, sizeof(extra));
+    SpinLock lock{};
+    FdTableView view(base, &extra, 1024);
+
+    CHECK(view.capacity() == MAX_FDS, "capacity starts at one chunk");
+    CHECK(view.slot(MAX_FDS) == nullptr, "no slot before a chunk is installed");
+
+    // A full first chunk reports exhaustion; growth beyond the limit is not allocatable.
+    for (uint32_t i = 0; i < MAX_FDS; ++i)
+        CHECK(FdTableAlloc(view, &lock, FdType::Vnode, TokenHandle(i + 1)) == static_cast<int>(i), "fill chunk 0");
+    CHECK(FdTableAlloc(view, &lock, FdType::Vnode, TokenHandle(1)) == -1, "full table at soft limit 1024");
+
+    auto* chunk = static_cast<FdEntry*>(std::calloc(FD_CHUNK, sizeof(FdEntry)));
+    CHECK(brook::FdTableInstallChunk(&extra, &lock, chunk), "install chunk");
+    CHECK(view.capacity() == 2 * MAX_FDS, "capacity grows by one chunk");
+    CHECK(FdTableAlloc(view, &lock, FdType::Vnode, TokenHandle(1)) == -1,
+          "soft limit still caps allocation after growth");
+
+    view.limit = 2 * MAX_FDS;
+    int fd = FdTableAlloc(view, &lock, FdType::Pipe, TokenHandle(7));
+    CHECK(fd == static_cast<int>(MAX_FDS), "lowest free slot is the first overflow fd");
+    CHECK(FdTableGet(view, &lock, fd) != nullptr, "get overflow fd");
+    FdEntry* pinned = FdTablePin(view, &lock, fd);
+    CHECK(pinned == &chunk[0], "pin returns the overflow slot");
+    CHECK(FdTableUnpin(view, &lock, fd, nullptr) == false, "unpin without close pending");
+
+    // Lowering the limit keeps already open descriptors usable but stops new ones.
+    view.limit = 100;
+    CHECK(FdTableGet(view, &lock, fd) != nullptr, "open fd above a lowered limit stays usable");
+    FdClaimResult claimed{};
+    CHECK(FdTableClose(view, &lock, fd, &claimed) == FdCloseResult::ClaimedNow, "close overflow fd");
+    CHECK(FdTableGet(view, &lock, fd) == nullptr, "closed overflow fd is gone");
+    CHECK(FdTableAlloc(view, &lock, FdType::Pipe, TokenHandle(8)) == -1, "no allocation above lowered limit");
+
+    // Out-of-range numbers are rejected rather than indexing past the chunks.
+    CHECK(FdTableGet(view, &lock, static_cast<int>(2 * MAX_FDS)) == nullptr, "get past capacity");
+    CHECK(FdTablePin(view, &lock, static_cast<int>(5 * MAX_FDS)) == nullptr, "pin past capacity");
+
+    // Fork snapshot copies descriptors from both chunks and reports a short destination.
+    view.limit = 2 * MAX_FDS;
+    FdEntry* high = FdTableGet(view, &lock, FdTableAlloc(view, &lock, FdType::Vnode, TokenHandle(9)));
+    CHECK(high != nullptr, "allocate overflow fd for snapshot");
+    static FdEntry dstBase[MAX_FDS];
+    static FdOverflow dstExtra;
+    std::memset(dstBase, 0, sizeof(dstBase));
+    std::memset(&dstExtra, 0, sizeof(dstExtra));
+    FdTableView dst(dstBase, &dstExtra, 2 * MAX_FDS);
+    bool destinationShort = false;
+    SpinLock dstLock{};
+    CHECK(!brook::FdTableForkSnapshot(dst, view, &lock, [](FdEntry*) { return true; }, nullptr, &destinationShort) &&
+          destinationShort, "snapshot stops when the destination lacks a chunk");
+    auto* dstChunk = static_cast<FdEntry*>(std::calloc(FD_CHUNK, sizeof(FdEntry)));
+    CHECK(brook::FdTableInstallChunk(&dstExtra, &dstLock, dstChunk), "install destination chunk");
+    CHECK(brook::FdTableForkSnapshot(dst, view, &lock, [](FdEntry*) { return true; }),
+          "snapshot succeeds once the destination covers the source");
+    CHECK(dstChunk[0].type == FdType::Vnode && dstChunk[0].handle == TokenHandle(9), "overflow fd copied");
+    CHECK(dstBase[3].type == FdType::Vnode, "first-chunk fd copied");
+
+    // The chunk index never exceeds its fixed array.
+    CHECK(!brook::FdTableInstallChunk(nullptr, &lock, chunk), "install without an overflow index fails");
+    std::free(chunk);
+    std::free(dstChunk);
+}
+
 int main()
 {
+    TestOverflowTable();
     TestPublishPair();
     TestOpenFileDescriptions();
     TestPipeReadRegistration();

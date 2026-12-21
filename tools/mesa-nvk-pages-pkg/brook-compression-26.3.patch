@@ -1,0 +1,57 @@
+Brook compression GETPARAM rebased onto Mesa 26.3 (gate: >=1.4.3 Turing / >=1.4.2 Ampere, or the Brook GETPARAM). Opt-in like brook-compression.patch.
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
+@@ -9,6 +9,7 @@
+ #include "util/cache_ops.h"
+ #include "util/os_misc.h"
+ #include "util/drm_is_nouveau.h"
++#include "util/u_debug.h"
+ #include "vk_log.h"
+ 
+ #include <fcntl.h>
+@@ -19,6 +20,27 @@
+ #include "clc597.h"
+ #include "clc697.h"
+ 
++/* Brook: the kernel reports admitted TU10x compression (comptag lines on
++ * 64 KiB/2 MiB VRAM leaves) through a private GETPARAM. nouveau uAPI 1.4.2
++ * would also imply 1.4.1 features Brook does not implement (the transfer
++ * queue), so the version stays 1.4.0. Linux and older Brook kernels reject
++ * the parameter and keep the stock gate. NVK_BROOK_NO_COMPRESSION=1 turns
++ * compression off per process for A/B runs.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(brook_no_compression, "NVK_BROOK_NO_COMPRESSION", false)
++
++static bool
++nvkmd_nouveau_brook_compression(int fd)
++{
++   if (debug_get_option_brook_no_compression())
++      return false;
++
++   struct drm_nouveau_getparam gp = { .param = 0x42524f4f4b000002ull };
++   if (drmCommandWriteRead(fd, DRM_NOUVEAU_GETPARAM, &gp, sizeof(gp)))
++      return false;
++   return gp.value == 1;
++}
++
+ static bool
+ drm_device_is_nouveau(const char *path)
+ {
+@@ -102,10 +124,13 @@ nvkmd_nouveau_try_create_pdev(struct _drmDevice *drm_device,
+       .has_alloc_tiled = nouveau_ws_device_has_tiled_bo(ws_dev),
+       .has_map_fixed = true,
+       .has_overmap = true,
+-      .has_compression = (ws_dev->nouveau_version >= 0x01000403 &&
+-                          ws_dev->info.cls_eng3d >= TURING_A) ||
+-                         (ws_dev->nouveau_version >= 0x01000402 &&
+-                          ws_dev->info.cls_eng3d >= AMPERE_A),
++      .has_compression = !debug_get_option_brook_no_compression() &&
++                         ((ws_dev->nouveau_version >= 0x01000403 &&
++                           ws_dev->info.cls_eng3d >= TURING_A) ||
++                          (ws_dev->nouveau_version >= 0x01000402 &&
++                           ws_dev->info.cls_eng3d >= AMPERE_A) ||
++                          (nvkmd_nouveau_brook_compression(ws_dev->fd) &&
++                           ws_dev->info.cls_eng3d >= TURING_A)),
+    };
+ 
+    /* We get this ourselves */

@@ -1,7 +1,8 @@
 // Included in the NVIDIA policy implementation. The runtime policy lock
 // covers preflight, journal publication and checked policy readback.
 namespace {
-enum class RuntimeOption { Invalid, Hold, Cap, Stats, FrameUnlock, ImportCache, Standby, StandbyMinutes, Count };
+enum class RuntimeOption { Invalid, Hold, Cap, Stats, FrameUnlock, ImportCache, Standby, StandbyMinutes,
+                            GlassPriority, GlassLight, Count };
 
 RuntimeOption RuntimeOptionFor(features::LiveControl control) {
     using features::LiveControl;
@@ -13,6 +14,8 @@ RuntimeOption RuntimeOptionFor(features::LiveControl control) {
     case LiveControl::NvidiaGlassImportCache: return RuntimeOption::ImportCache;
     case LiveControl::NvidiaDisplayStandby: return RuntimeOption::Standby;
     case LiveControl::NvidiaDisplayStandbyMinutes: return RuntimeOption::StandbyMinutes;
+    case LiveControl::NvidiaGlassPriority: return RuntimeOption::GlassPriority;
+    case LiveControl::NvidiaGlassLightPresent: return RuntimeOption::GlassLight;
     case LiveControl::None: break;
     }
     return RuntimeOption::Invalid;
@@ -24,7 +27,8 @@ RuntimeOption RuntimeOptionFor(unsigned index) {
 }
 
 bool RuntimeOptionSupported(RuntimeOption option) {
-    if (option == RuntimeOption::FrameUnlock || option == RuntimeOption::ImportCache)
+    if (option == RuntimeOption::FrameUnlock || option == RuntimeOption::ImportCache ||
+        option == RuntimeOption::GlassPriority || option == RuntimeOption::GlassLight)
         return NvGspAuxRuntimeSupported();
 #if defined(BROOK_NV_DISPLAY)
     if (option == RuntimeOption::Standby || option == RuntimeOption::StandbyMinutes)
@@ -47,7 +51,11 @@ unsigned ReadRuntimeOption(RuntimeOption option) {
     case RuntimeOption::Hold: return unsigned(g_perfHold.mode());
     case RuntimeOption::Cap: return g_perfHold.MaxHoldS() / 60;
     case RuntimeOption::Stats: return nvgpustats::g_stats.Enabled();
+    // The policy, not RM's readback: a refused live change still governs the
+    // next Glass channel (`nv-gsp glass priority status` shows both).
+    case RuntimeOption::GlassPriority: return __atomic_load_n(&g_nvGlassPriority, __ATOMIC_ACQUIRE);
 #if defined(BROOK_NV_DISPLAY)
+    case RuntimeOption::GlassLight: return DesktopPresentLightEnabled();
     case RuntimeOption::FrameUnlock: return NvAuxSharedLock()->FrameUnlocked();
     case RuntimeOption::ImportCache: return NvAuxSharedLock()->ImportCacheEnabled();
     case RuntimeOption::Standby: return NvDispStandbyEnabled();
@@ -60,6 +68,7 @@ unsigned ReadRuntimeOption(RuntimeOption option) {
     case RuntimeOption::ImportCache:
     case RuntimeOption::Standby:
     case RuntimeOption::StandbyMinutes:
+    case RuntimeOption::GlassLight:
 #endif
         return 0;
     }
@@ -82,6 +91,8 @@ unsigned RuntimeValue(RuntimeOption option, features::Text value) {
     case RuntimeOption::Standby: return ResolveBootSwitch(value, NvDispStandbyImageDefault());
 #endif
     case RuntimeOption::StandbyMinutes: return value.data ? FeatureNumber(value) : 10;
+    case RuntimeOption::GlassPriority: return ResolveBootSwitch(value, g_nvGlassImagePriority);
+    case RuntimeOption::GlassLight: return ResolveBootSwitch(value, true);   // default on (20 Dec, T37)
     case RuntimeOption::Invalid:
     case RuntimeOption::Count:
 #if !defined(BROOK_NV_DISPLAY)
@@ -96,7 +107,8 @@ unsigned RuntimeValue(RuntimeOption option, features::Text value) {
 void FormatRuntimeOption(RuntimeOption option, unsigned value, char (&out)[NvRuntimeFeatureValueSize]) {
     if (option == RuntimeOption::Hold) strcpy(out, nvperfhold::ModeName(nvperfhold::Mode(value)));
     else if (option == RuntimeOption::Stats || option == RuntimeOption::FrameUnlock ||
-             option == RuntimeOption::ImportCache || option == RuntimeOption::Standby) strcpy(out, value ? "on" : "off");
+             option == RuntimeOption::ImportCache || option == RuntimeOption::Standby ||
+             option == RuntimeOption::GlassPriority || option == RuntimeOption::GlassLight) strcpy(out, value ? "on" : "off");
     else if (option == RuntimeOption::Cap || option == RuntimeOption::StandbyMinutes) {
         unsigned digits = value >= 100 ? 3 : value >= 10 ? 2 : 1;
         out[digits] = '\0';
@@ -112,7 +124,10 @@ void WriteRuntimeOption(RuntimeOption option, unsigned value) {
     case RuntimeOption::Hold: PerfHoldSet(nvperfhold::Mode(value)); break;
     case RuntimeOption::Cap: g_perfHold.SetMaxHoldS(uint64_t(value) * 60); break;
     case RuntimeOption::Stats: NvdSetGpuStats(value != 0); break;
+    // Stores the policy, then tries the live group; never fails (see ReadRuntimeOption).
+    case RuntimeOption::GlassPriority: GlassPrioritySet(value != 0); break;
 #if defined(BROOK_NV_DISPLAY)
+    case RuntimeOption::GlassLight: DesktopPresentLightSet(value != 0); break;
     case RuntimeOption::FrameUnlock: NvAuxSharedLock()->SetFrameUnlocked(value != 0); break;
     case RuntimeOption::ImportCache: NvAuxSharedLock()->SetImportCache(value != 0); break;
     case RuntimeOption::Standby: NvDispStandbySetEnabled(value != 0); break;
@@ -122,6 +137,7 @@ void WriteRuntimeOption(RuntimeOption option, unsigned value) {
     case RuntimeOption::ImportCache:
     case RuntimeOption::Standby:
     case RuntimeOption::StandbyMinutes:
+    case RuntimeOption::GlassLight:
 #endif
     case RuntimeOption::Count:
     case RuntimeOption::Invalid: break;

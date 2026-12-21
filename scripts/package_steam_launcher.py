@@ -113,8 +113,8 @@ sys.exit(subprocess.call([python, str(DEST / 'brook-steam'), '--check']))
 
 README = '''Brook Steam launcher bundle ({commit})
 
-Default: rootless Steam on the desktop Xwayland (:0) with GPU OpenGL and a
-launcher-owned PulseAudio null sink. Fallback: brook-steam --xephyr.
+Rootless Steam uses desktop Xwayland (:0), GPU OpenGL and session PulseAudio.
+Use --xephyr for nested software GL or --private-pulse for a silent headless test.
 
 On the Dell, as uid 1000, after copying this directory there:
   /nix/profile/bin/python3 install.py

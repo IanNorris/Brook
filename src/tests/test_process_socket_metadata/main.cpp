@@ -45,6 +45,9 @@ static void SchedulerYield() {
 static bool NetlinkGetIdentity(void* handle,SocketIdentity* out) {
     assert(handle==reinterpret_cast<void*>(3));return SockGetIdentity(2,out);
 }
+// Fixed MAX_FDS-slot table: what ProcessFdSlot gives a task
+// that never grew past its first chunk.
+static FdEntry* ProcessFdSlot(const Process* p, uint32_t fd) { return p->fds && fd < MAX_FDS ? &p->fds[fd] : nullptr; }
 #include "../../kernel/src/process_socket_metadata.inc"
 }
 

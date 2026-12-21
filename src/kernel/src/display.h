@@ -90,7 +90,7 @@ struct DisplayCursorOps {
     void (*Commit)();
 };
 extern "C" void DisplayRegisterCursor(const DisplayCursorOps* ops);
-bool DisplayPrepareCursor(const CursorImage* image, int32_t x, int32_t y);
+bool DisplayPrepareCursor(const CursorFrame* image, int32_t x, int32_t y);
 void DisplayCommitCursor();
 
 struct DisplayModePollOps {

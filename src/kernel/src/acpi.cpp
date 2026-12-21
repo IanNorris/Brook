@@ -344,6 +344,24 @@ bool AcpiReadBootPerformance(FpdtBootRecord& out) {
     if(length<8 || length>sizeof(table) || !ReadFirmware(nullptr,fbpt,table,length))return false;
     return BootParseFbpt(table,length,out);
 }
+// BERT (ACPI 6.x 18.3.1): region length/address, then the first 20 bytes of the
+// Generic Error Status Block. Read-only; the region must lie in firmware memory.
+bool AcpiReadBootErrorRecord(AcpiBootErrorRecord& out) {
+    out={};
+    if(!g_acpiReady)return false;
+    AcpiSdtHeader header{};
+    const uint64_t bert=g_tables.Find("BERT",&header);
+    if(!bert || header.length<sizeof(AcpiSdtHeader)+12)return false;
+    uint8_t fields[12]{};
+    __builtin_memcpy(fields,reinterpret_cast<const void*>(bert+sizeof(AcpiSdtHeader)),sizeof(fields));
+    out.present=true;
+    __builtin_memcpy(&out.regionLength,fields,4);__builtin_memcpy(&out.region,fields+4,8);
+    uint32_t block[5]{};
+    if(out.regionLength>=sizeof(block) && out.region && ReadFirmware(nullptr,out.region,block,sizeof(block))) {
+        out.regionRead=true;out.blockStatus=block[0];out.dataLength=block[3];out.severity=block[4];
+    }
+    return true;
+}
 bool AcpiNvsContains(uint64_t address,uint32_t bytes){return ContainsFirmware(address,bytes,true);}
 bool AcpiMmioMapValid(){return g_mmioMapValid;}
 bool AcpiClassifyBootRange(uint64_t address,uint32_t bytes,BootResourceClassification& result) {

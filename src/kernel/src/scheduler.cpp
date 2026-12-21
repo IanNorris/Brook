@@ -3,6 +3,8 @@
 #include "debug_bridge_v3.h"
 #endif
 #include "core_autodump.h"
+#include "sched_watchdog.h"
+#include "fault_guard.h"
 #include "resource_limits.h"
 #include "process_fs.h"
 #include "user_copy.h"
@@ -333,6 +335,8 @@ uint64_t SchedulerContextSwitchGeneration(unsigned cpu){
     return cpu<SCHED_MAX_CPUS?__atomic_load_n(&g_contextSwitchGeneration[cpu].value,__ATOMIC_RELAXED):~uint64_t(0);
 }
 static void ContextSwitchCommitted(unsigned cpu){
+    // Every dispatch path (DoSwitch, exit, first dispatch) passes here with IF=0.
+    SchedWatchdogProgress();
     const auto old=SchedulerContextSwitchGeneration(cpu);
     if(old!=~uint64_t(0))__atomic_store_n(&g_contextSwitchGeneration[cpu].value,old+1,__ATOMIC_RELAXED);
 }
@@ -1644,7 +1648,9 @@ static void IdleLoop()
         StartTestArrival(ThisCpu(), ProcessCurrent(), "idle");
 #endif
         // HLT (C1) by default; `cpu idle` may select an MWAIT state.
+        SchedWatchdogIdle(true);
         CpuIdleEnter(ThisCpu());
+        SchedWatchdogIdle(false);
     }
 }
 
@@ -2463,6 +2469,9 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
     if (oldProc != newProc)
         __atomic_and_fetch(&oldProc->tlbCpuMask, ~(1ULL << cpu), __ATOMIC_RELEASE);
 
+    // Fault guard: breadcrumb the address-space change and refuse a root that
+    // would fault on load (a triple fault: reset, nothing logged).
+    FaultGuardBeforeLoad(cpu, oldProc, newProc, false);
     // Update per-CPU currentCr3 so TLB shootdown can determine which CPUs
     // are running a given address space (critical for CoW fork correctness).
     SmpSetCurrentCr3(cpu, newProc->savedCtx.cr3);
@@ -3239,6 +3248,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     // actually running `next` could be wrongly "forgiven" (its stale CR3 not
     // matching the shootdown target), leaving a stale writable COW TLB entry —
     // a COW double-free / UAF. DoSwitch updates this; this exit path must too.
+    FaultGuardBeforeLoad(cpu, proc, next, true);
     SmpSetCurrentCr3(cpu, next->savedCtx.cr3);
     g_perCpu[cpu].sliceStartTick = ApicTickCount();
     GdtSetTssRsp0ForCpu(cpu, next->kernelStackTop);
@@ -3320,6 +3330,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     SchedLockReleaseRaw(g_readyLock);
     __atomic_or_fetch(&first->tlbCpuMask, 1ULL << cpu, __ATOMIC_RELEASE);
     __atomic_or_fetch(AddressSpaceTlbMaskPtr(first), 1ULL << cpu, __ATOMIC_RELEASE);
+    FaultGuardBeforeLoad(cpu, nullptr, first, false);
     SmpSetCurrentCr3(cpu, first->savedCtx.cr3);  // keep tracking in sync (see exit path)
     g_perCpu[cpu].sliceStartTick = ApicTickCount();
     GdtSetTssRsp0ForCpu(cpu, first->kernelStackTop);
@@ -3380,6 +3391,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     SchedLockReleaseRaw(g_readyLock);
     __atomic_or_fetch(&first->tlbCpuMask, 1ULL << cpu, __ATOMIC_RELEASE);
     __atomic_or_fetch(AddressSpaceTlbMaskPtr(first), 1ULL << cpu, __ATOMIC_RELEASE);
+    FaultGuardBeforeLoad(cpu, nullptr, first, false);
     SmpSetCurrentCr3(cpu, first->savedCtx.cr3);  // keep tracking in sync (see exit path)
     g_perCpu[cpu].sliceStartTick = ApicTickCount();
     GdtSetTssRsp0ForCpu(cpu, first->kernelStackTop);
@@ -3491,6 +3503,21 @@ Process* SchedulerFindProcessReference(uint16_t pid)
     }
     SchedLockRelease(g_allProcLock, flags);
     return found;
+}
+TaskExitState SchedulerTaskExitState(uint16_t pid, uint64_t incarnation, bool wholeGroup)
+{
+    TaskExitState state{false, true};
+    uint64_t flags = SchedLockAcquire(g_allProcLock);
+    for (uint32_t i = 0; i < g_processCount; ++i) {
+        const Process* p = g_allProcesses[i];
+        if (p->pid != pid || p->incarnation != incarnation) continue;
+        state.present = true;
+        state.exited = p->state == ProcessState::Terminated &&
+            (!wholeGroup || __atomic_load_n(&p->asLiveThreads, __ATOMIC_ACQUIRE) == 0);
+        break;
+    }
+    SchedLockRelease(g_allProcLock, flags);
+    return state;
 }
 static Process* FindVisibleTaskLocked(const PidNamespace* view, uint32_t tid)
 {
@@ -4811,6 +4838,11 @@ static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out,
     out->kernelThread = p->isKernelThread;
     out->blockedOnRwLock = p->blockedOnRwLock != nullptr;
     out->noNewPrivs = ProcessGetNoNewPrivs(p);
+    {   // Limits are stored on the thread-group leader.
+        const Process* limitOwner = p->isThread && p->threadLeader ? p->threadLeader : p;
+        out->nofileSoft = __atomic_load_n(&limitOwner->nofileLimits.soft, __ATOMIC_RELAXED);
+        out->nofileHard = __atomic_load_n(&limitOwner->nofileLimits.hard, __ATOMIC_RELAXED);
+    }
     out->seccompFiltered = SeccompLoad(p) != nullptr;
     out->syscallNr = p->currentSyscallNum;
     out->syscallArgs[0] = p->syscallUserRdi; out->syscallArgs[1] = p->syscallUserRsi;
@@ -4971,6 +5003,13 @@ void SchedulerGetCpuTicks(uint32_t cpuIndex, uint64_t& busyTicks, uint64_t& idle
         busyTicks = 0;
         idleTicks = 0;
     }
+}
+
+// Stall watchdog: a scheduler lock with a ticket outstanding is held (or being handed over).
+void SchedulerLockBusy(bool* readyLock,bool* allProcLock)
+{
+    auto busy=[](const SchedLock& l){return __atomic_load_n(&l.next,__ATOMIC_RELAXED)!=__atomic_load_n(&l.serving,__ATOMIC_RELAXED);};
+    *readyLock=busy(g_readyLock);*allProcLock=busy(g_allProcLock);
 }
 
 Process* SchedulerGetCpuProcess(uint32_t cpuIndex)

@@ -28,6 +28,8 @@
 inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage; }
 #endif
 #include "nv_glass_layout.h"
+#include "nv_glass_light.h"
+#include "desktop_present_policy.h"
 #include "nv_glass_policy_transaction.h"
 #include "glass_cpu_policy.h"
 #include "klog.h"
@@ -1252,7 +1254,7 @@ static int32_t   g_gpuMouseDemoX  = 0;
 static int32_t   g_gpuMouseDemoY  = 0;
 // Zero size (not CursorImage's 12x16 default) keeps it in .bss; it is read
 // only once g_cursorUploadValid is set.
-static CursorImage g_cursorUploaded{0, 0};
+static CursorFrame g_cursorUploaded{0, 0};
 static bool g_cursorUploadValid=false;
 static GpuTexId  g_cursorTex      = 0;       // ARGB cursor sprite
 // Per-window-slot content texture tracking (recreated when the VFB changes).
@@ -2315,13 +2317,18 @@ static void BlitWallpaperRegion(const SceneRect& region)
 // ---------------------------------------------------------------------------
 
 static constexpr uint32_t CURSOR_MAX = CursorCapacity;
-// Client updates publish only the base image. The compositor takes one bounded
-// copy per frame; both CPU save/restore and GPU upload use that same image.
+// The composed frame (image plus locator ring) is wider than any image.
+static constexpr uint32_t CURSOR_FRAME_MAX = CursorFrameCapacity;
+// Client updates publish only the base image. The compositor composes one
+// bounded frame from it per frame; CPU save/restore, GPU upload, the overlay
+// and the hardware planes all use that same frame.
 static SpinLock g_cursorSourceLock;
 static CursorImage g_cursorSource{0, 0};
 static CursorImage g_cursorScaledSource{0, 0};
 static uint32_t g_cursorScaledSide;
-static CursorImage g_cursorFrame;
+static CursorFrame g_cursorFrame;
+// The base image with the busy badge painted on, when one shows.
+static CursorImage g_cursorBusyImage{0, 0};
 // A client cursor belongs to the window it was set for (its creation
 // identity; 0 means no window, and the image is never shown). Away from
 // that window's client area (desktop, taskbar, WM caption buttons, other
@@ -2335,7 +2342,7 @@ static CursorImage g_cursorArtwork{0, 0};
 static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
 // Saved pixels under the cursor (for restore before re-blit)
-static uint32_t g_cursorSave[CURSOR_MAX * CURSOR_MAX];
+static uint32_t g_cursorSave[CURSOR_FRAME_MAX * CURSOR_FRAME_MAX];
 static int32_t  g_cursorSaveX = -1;
 static int32_t  g_cursorSaveY = -1;
 
@@ -2365,19 +2372,24 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
         FillCursorArtwork(shape,side,g_cursorArtwork);
         g_cursorShapeLoaded=shape;
     }
-    if (builtin) g_cursorFrame=g_cursorArtwork;
-    else if (g_cursorSourceNative) g_cursorFrame=g_cursorSource;
-    else {
+    const CursorImage* image=&g_cursorArtwork;
+    if (!builtin && g_cursorSourceNative) image=&g_cursorSource;
+    else if (!builtin) {
         if (g_cursorScaledSide != side) {
             ResizeClientCursor(g_cursorSource,side,g_cursorScaledSource);
             g_cursorScaledSide=side;
         }
-        g_cursorFrame=g_cursorScaledSource;
+        image=&g_cursorScaledSource;
     }
-    if (busy && !drag && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
-        PaintCursorBusy(g_cursorFrame,side,now,WmCurrentPalette().borderActive);
-    if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
-        AddCursorLocator(g_cursorFrame,locatorPhase,side);
+    const bool visible=CursorPixelsHaveAlpha(image->pixels,image->width,image->height);
+    if (busy && !drag && (builtin || visible)) {
+        g_cursorBusyImage=*image;
+        PaintCursorBusy(g_cursorBusyImage,side,now,WmCurrentPalette().borderActive);
+        image=&g_cursorBusyImage;
+    }
+    // The ring shows only around a visible pointer.
+    const bool shown=visible || image==&g_cursorBusyImage;
+    ComposeCursorFrame(*image,shown?locatorPhase:0,side,g_cursorFrame);
     SpinLockRelease(&g_cursorSourceLock);
 }
 static int32_t  g_cursorSaveW = 0;
@@ -2451,7 +2463,7 @@ static void CursorDraw(int32_t mx, int32_t my)
             {
                 int32_t sx = cx + static_cast<int32_t>(col);
                 if (sx < 0 || static_cast<uint32_t>(sx) >= g_deskWidth) continue;
-                uint32_t src = g_cursorFrame.pixels[row * CURSOR_MAX + col];
+                uint32_t src = g_cursorFrame.pixels[row * CURSOR_FRAME_MAX + col];
                 uint32_t alpha = (src >> 24) & 0xFF;
                 if (alpha == 0) continue;
                 if (alpha == 255) {
@@ -3096,7 +3108,7 @@ static void CheckDesktopOverlay(uint64_t now, const ShellFrame& frame)
 // The compositor-thread copy of the pointer image used by op 8; positions are
 // read live by the caller. Serial changes whenever the image changes.
 static SpinLock g_overlayCursorLock;
-static CursorImage g_overlayCursorImage;
+static CursorFrame g_overlayCursorImage;
 static uint64_t g_overlayCursorSerial;
 static bool g_overlayCursorVisible;
 static void PublishOverlayCursor(uint64_t now,bool visible)
@@ -3105,7 +3117,7 @@ static void PublishOverlayCursor(uint64_t now,bool visible)
     if(!queried || now<queried || now-queried>OVERLAY_SUBSCRIPTION_MS)return;
     SpinLockAcquire(&g_overlayCursorLock);
     g_overlayCursorVisible=visible;
-    if(!g_overlayCursorSerial || memcmp(&g_overlayCursorImage,&g_cursorFrame,sizeof(CursorImage))){
+    if(!g_overlayCursorSerial || !CursorFramesEqual(g_overlayCursorImage,g_cursorFrame)){
         g_overlayCursorImage=g_cursorFrame;++g_overlayCursorSerial;
     }
     SpinLockRelease(&g_overlayCursorLock);
@@ -3117,7 +3129,7 @@ static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial, CursorMotionB
     NoteOverlayQuery();
     int32_t mx=0,my=0;MouseGetPositionTimed(&mx,&my,timing);
     SpinLockAcquire(&g_overlayCursorLock);
-    const CursorImage& image=g_overlayCursorImage;
+    const CursorFrame& image=g_overlayCursorImage;
     const uint32_t largest=image.width>image.height?image.width:image.height;
     const uint32_t denominator=largest>Side?largest:Side;
     const uint32_t w=(image.width*Side+denominator-1)/denominator;
@@ -3128,13 +3140,15 @@ static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial, CursorMotionB
     out.y=int32_t(int64_t(my)-int64_t(image.hotY)*Side/denominator);
     out.serial=g_overlayCursorSerial;
     if(knownSerial!=g_overlayCursorSerial) {
-        if constexpr (Side==CursorCapacity) {
+        if constexpr (Side==CursorFrameCapacity) {
             __builtin_memcpy(out.pixels,image.pixels,sizeof(out.pixels));
         } else {
+            // Older renderers' smaller records: the frame is scaled down to
+            // fit when it is larger (the locator ring at large sizes).
             memset(out.pixels,0,sizeof(out.pixels));
             for(uint32_t row=0;row<h;++row)
                 for(uint32_t col=0;col<w;++col)
-                    out.pixels[row*Side+col]=image.pixels[(row*denominator/Side)*CursorCapacity+col*denominator/Side];
+                    out.pixels[row*Side+col]=image.pixels[(row*denominator/Side)*CursorFrameCapacity+col*denominator/Side];
         }
     }
     SpinLockRelease(&g_overlayCursorLock);
@@ -3149,6 +3163,12 @@ void CompositorOverlayCursor(BrookDesktopOverlayCursorLarge& out,uint64_t knownS
 {
     static_assert(CursorCapacity==BROOK_DESKTOP_CURSOR_LARGE_MAX);
     ReadOverlayCursor<BrookDesktopOverlayCursorLarge,BROOK_DESKTOP_CURSOR_LARGE_MAX>(out,knownSerial,timing);
+}
+
+void CompositorOverlayCursor(BrookDesktopOverlayCursorFrame& out,uint64_t knownSerial,CursorMotionBatch* timing)
+{
+    static_assert(CursorFrameCapacity==BROOK_DESKTOP_CURSOR_FRAME_MAX);
+    ReadOverlayCursor<BrookDesktopOverlayCursorFrame,BROOK_DESKTOP_CURSOR_FRAME_MAX>(out,knownSerial,timing);
 }
 
 // Runs only on the compositor thread, so taskbar/launcher state is sampled at
@@ -3181,8 +3201,8 @@ static void CaptureDesktopOverlay(const ShellFrame& frame,uint64_t now,int32_t m
         // Clamp before narrowing so even an invalid off-screen input cannot
         // wrap into a spurious region.
         const int64_t clippedLeft=left<0?0:left,clippedTop=top<0?0:top;
-        const int64_t cursorRight=left+(g_cursorFrame.width<CURSOR_MAX?g_cursorFrame.width:CURSOR_MAX);
-        const int64_t cursorBottom=top+(g_cursorFrame.height<CURSOR_MAX?g_cursorFrame.height:CURSOR_MAX);
+        const int64_t cursorRight=left+(g_cursorFrame.width<CURSOR_FRAME_MAX?g_cursorFrame.width:CURSOR_FRAME_MAX);
+        const int64_t cursorBottom=top+(g_cursorFrame.height<CURSOR_FRAME_MAX?g_cursorFrame.height:CURSOR_FRAME_MAX);
         if(clippedLeft<int64_t(width) && clippedTop<int64_t(height) && cursorRight>clippedLeft && cursorBottom>clippedTop){
             const int64_t right=cursorRight>width?width:cursorRight,bottom=cursorBottom>height?height:cursorBottom;
             keys[rectCount]=0; // unkeyed: its bands hash their pixels
@@ -3191,11 +3211,11 @@ static void CaptureDesktopOverlay(const ShellFrame& frame,uint64_t now,int32_t m
             // redraw what lies under it next time.
             DesktopOverlayAddForeign(g_overlaySurfaceCache,rects[rectCount-1]);
         }
-        for(uint32_t row=0;row<g_cursorFrame.height && row<CURSOR_MAX;++row){
+        for(uint32_t row=0;row<g_cursorFrame.height && row<CURSOR_FRAME_MAX;++row){
             const int64_t py=top+row;if(py<0 || py>=height)continue;
-            for(uint32_t col=0;col<g_cursorFrame.width && col<CURSOR_MAX;++col){
+            for(uint32_t col=0;col<g_cursorFrame.width && col<CURSOR_FRAME_MAX;++col){
                 const int64_t px=left+col;if(px<0 || px>=width)continue;
-                const uint32_t src=g_cursorFrame.pixels[row*CURSOR_MAX+col],a=src>>24;
+                const uint32_t src=g_cursorFrame.pixels[row*CURSOR_FRAME_MAX+col],a=src>>24;
                 if(!a)continue;
                 auto& dst=pixels[uint64_t(py)*width+px];
                 if(a==255 || !(dst>>24)){dst=src;continue;}
@@ -3917,7 +3937,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
     } else ++g_idleStats.cpuOverlaySkips;
     const bool overlayCursor=MouseIsAvailable() && !WmPointerCaptureActive() &&
         __atomic_load_n(&g_defaultCursorVisible,__ATOMIC_ACQUIRE)!=0 &&
-        CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height);
+        CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height,CURSOR_FRAME_MAX);
     // This is the visible cursor supplied to the active display path.
     // Capture its first eligibility transition, independently of first motion.
 #ifndef BROOK_HOST_TEST
@@ -3931,7 +3951,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
     PublishOverlayCursor(now,overlayCursor);
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP)
     BdwCursorUpdate(cursorLeaseOwner,overlayCursor,chromeMx-g_cursorFrame.hotX,
-        chromeMy-g_cursorFrame.hotY,g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height,CURSOR_MAX);
+        chromeMy-g_cursorFrame.hotY,g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height,CURSOR_FRAME_MAX);
 #endif
     CaptureDesktopOverlay(shell,now,chromeMx,chromeMy,overlayCursor);
     CheckDesktopOverlay(now,shell);
@@ -5114,6 +5134,54 @@ static void CompositorDrawClock()
     MarkDirtyRows(y, y + lineH + 2);
 }
 
+// The boot splash in legacy mode, on every output of the back buffer
+// (19 Dec RTX photo: during the 5-minute BROOK_SYSTEM check head 1 showed the
+// union buffer's never-painted pixels as noise, and head 0 a stale uptime
+// clock over the splash). Repaints in full when the buffer or the outputs
+// change, else only the bar and text rows when the splash text changes.
+// Returns false when there is no splash to draw (the clock is drawn then).
+static bool CompositorDrawBootSplash()
+{
+    if (!BootLogoActive() || !g_backBuffer || !g_deskWidth || !g_deskHeight) return false;
+    struct Shown {
+        uint32_t* buffer; uint32_t width, height, stride, outputs;
+        OutputRect rects[OutputMax];
+        bool operator==(const Shown& o) const {
+            if (buffer != o.buffer || width != o.width || height != o.height || stride != o.stride ||
+                outputs != o.outputs) return false;
+            for (uint32_t i = 0; i < outputs; ++i) if (!(rects[i] == o.rects[i])) return false;
+            return true;
+        }
+    };
+    static Shown shown{};
+    static uint64_t shownKey = 0;
+    Shown now{g_backBuffer, g_deskWidth, g_deskHeight, g_backBufStride, g_deskOutputCount, {}};
+    for (uint32_t i = 0; i < g_deskOutputCount; ++i) now.rects[i] = g_deskOutputs[i];
+    const uint64_t tick = ApicTickCount();
+    const uint64_t key = BootLogoDisplayKey(tick);
+    const bool full = !(now == shown);
+    if (!full && key == shownKey) return true;
+    if (full) {
+        // Pixels outside every output (and the whole buffer before the
+        // first paint) are black, not whatever the allocation held.
+        for (uint32_t y = 0; y < g_deskHeight; ++y)
+            memset(g_backBuffer + uint64_t(y) * g_backBufStride, 0, uint64_t(g_deskWidth) * 4);
+    }
+    const OutputRect whole{0, 0, g_deskWidth, g_deskHeight};
+    const uint32_t n = g_deskOutputCount ? g_deskOutputCount : 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const OutputRect& o = g_deskOutputCount ? g_deskOutputs[i] : whole;
+        if (!o.w || !o.h || o.x < 0 || o.y < 0 || o.right() > g_deskWidth || o.bottom() > g_deskHeight) continue;
+        const auto rows = BootLogoRender(g_backBuffer + uint64_t(o.y) * g_backBufStride + uint32_t(o.x),
+                                         o.w, o.h, g_backBufStride, full, tick);
+        if (rows.end > rows.first) MarkDirtyRect(o.x, o.y + int64_t(rows.first), o.right(), o.y + int64_t(rows.end));
+    }
+    if (full) MarkAllDirty();
+    shown = now;
+    shownKey = key;
+    return true;
+}
+
 // Base64-encode an RGB frame (from a BGRA/XRGB pixel buffer with `stride`
 // pixels per row) over serial, delimited by `TAG BEGIN w h` / `TAG END` so the
 // host can extract + decode it to a PNG. Gives in-guest visual verification
@@ -5480,10 +5548,10 @@ static void CompositorPresentGPU(uint32_t dirtyMinY, uint32_t dirtyMaxY)
     // 2. Cursor sprite: upload the same composed frame used by CPU drawing.
     if (!g_cursorTex)
     {
-        g_cursorTex = gpu->CreateTexture(CURSOR_MAX, CURSOR_MAX,
+        g_cursorTex = gpu->CreateTexture(CURSOR_FRAME_MAX, CURSOR_FRAME_MAX,
                                          reinterpret_cast<uint64_t>(g_cursorFrame.pixels), true);
     }
-    if (g_cursorTex && (!g_cursorUploadValid || memcmp(&g_cursorUploaded,&g_cursorFrame,sizeof(CursorImage)))){
+    if (g_cursorTex && (!g_cursorUploadValid || !CursorFramesEqual(g_cursorUploaded,g_cursorFrame))){
         UploadLayerTexture(gpu,g_cursorTex,0,0,g_cursorFrame.width,g_cursorFrame.height,3);
         g_cursorUploaded=g_cursorFrame;g_cursorUploadValid=true;
     }
@@ -5933,6 +6001,10 @@ const uint32_t* CompositorPresentSource(uint32_t* stridePixels)
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
         // Keep what the primary already shows; the rest is repainted below.
+        // Start from black: a legacy-mode frame (boot splash, disk check)
+        // may present before anything paints the new outputs' area.
+        if(buffer!=g_backBuffer && spans)
+            for(uint32_t y=0;y<h;++y)memset(buffer+uint64_t(y)*stride,0,uint64_t(w)*4);
         if(buffer!=g_backBuffer && g_backBuffer){
             const uint32_t copyW=g_deskWidth<w?g_deskWidth:w,copyH=g_deskHeight<h?g_deskHeight:h;
             for(uint32_t y=0;y<copyH;++y)
@@ -6632,8 +6704,10 @@ static void CompositorLoop()
         DisplayPrepareCursor(nullptr, 0, 0);
     }
 
-    // Draw uptime clock overlay (only in legacy/non-WM mode — WM uses taskbar clock).
-    if (!WmIsActive())
+    // Legacy/non-WM mode: the boot splash on every output while it is up (a
+    // long boot-time disk check runs here), otherwise the uptime clock (the WM
+    // uses the taskbar clock).
+    if (!WmIsActive() && !CompositorDrawBootSplash())
         CompositorDrawClock();
 
     // Present. GPU mode composites window content on the GPU and presents the
@@ -7903,6 +7977,10 @@ struct NeutralSubmission {
 };
 #endif
 
+// Heads showing a light-present fullscreen copy (nv_glass_light.h), under
+// g_scanoutMappingLock.
+NvGlassLightHeads g_nvGlassLight;
+
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
@@ -8011,16 +8089,35 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                 return decline(NvGlassRefusal::FullscreenOverlap,-95,i);
             if(sibling)continue;
             const uint32_t head=NvGlassOutputHead(layout.backends[i]);
-            if(head==NvGlassHeads || !(active&(1u<<head)) ||
-               !g_scanoutContainsLeasedFrame || g_scanoutNeedsRepair ||
-               !NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline))
-                return decline(NvGlassRefusal::FullscreenSibling,-95,i);
+            const bool routed=head!=NvGlassHeads, leaseActive=routed && (active&(1u<<head));
+            const NvGlassSiblingCheck check=ClassifySibling(routed,leaseActive,g_scanoutContainsLeasedFrame,
+                g_scanoutNeedsRepair,leaseActive && g_scanoutContainsLeasedFrame && !g_scanoutNeedsRepair
+                    ? NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline) : NvGlassRetained::Stale);
+            if(check!=NvGlassSiblingCheck::Current){
+                DesktopLightNoteSiblingCheck(false,uint32_t(check));
+                const int64_t error=NvGlassSiblingErrno(check);
+                return error==-11 ? error : decline(NvGlassRefusal::FullscreenSibling,error,i);
+            }
             retained|=1u<<head;
         }
         if (sibling) {
             const uint32_t head=NvGlassOutputHead(layout.backends[targetOutput]);
-            if (!client || head==NvGlassHeads || !(active&(1u<<head)) ||
-                !NvGlassDirectRetained(head,*client)) return -95;
+            // A light sibling skips a head that must still show this window's
+            // copy; a direct sibling one that still scans the client buffer.
+            if (!client || head==NvGlassHeads) return -95;
+            if (client->fullscreenCopy) {
+                // Same classification as the copy's own sibling check; the
+                // "retained" frame here is this window's copy on the head.
+                const bool leaseActive=(active&(1u<<head))!=0;
+                const NvGlassRetained shows=!g_nvGlassLight.Shows(head,owner,display,fullscreenWindow,incarnation)
+                    ? NvGlassRetained::Stale : NvGlassHeadPresentable(head);
+                const NvGlassSiblingCheck check=ClassifySibling(true,leaseActive,g_scanoutContainsLeasedFrame,
+                    g_scanoutNeedsRepair,shows);
+                if (check!=NvGlassSiblingCheck::Current) {
+                    DesktopLightNoteSiblingCheck(true,uint32_t(check));
+                    return NvGlassSiblingErrno(check);
+                }
+            } else if (!(active&(1u<<head)) || !NvGlassDirectRetained(head,*client)) return -95;
             retained|=1u<<head;
         }
     }
@@ -8096,6 +8193,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
     }
     const uint64_t tick=ApicTickCount();
+    g_nvGlassLight.NotePresented(presented,fullscreenWindow && !sibling && !client,owner,display,
+                                 fullscreenWindow,incarnation);
     expected|=retained;
     if(presented)
         for(uint32_t head=0;head<NvGlassHeads;++head)
@@ -8137,6 +8236,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     }
     if(repair) {
         g_scanoutNeedsRepair=true;
+        g_nvGlassLight.ForgetAll();
         CompositorMarkDirty();
         CompositorWake();
     }
@@ -8166,7 +8266,7 @@ void CompositorReleasePresentLease(uint64_t owner)
      if(owner && g_gopWriterOwner==owner)g_gopWriterRevoked=true;
      released=g_presentLease.Release(owner);
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-     if(g_nvGlassLeases.Release(owner)){released=true;g_scanoutNeedsRepair=true;}
+     if(g_nvGlassLeases.Release(owner)){released=true;g_scanoutNeedsRepair=true;g_nvGlassLight.ForgetAll();}
      if(released)++g_glassFrontMaterial;
      released|=g_nvGlassMaterial.Release(owner);
 #endif

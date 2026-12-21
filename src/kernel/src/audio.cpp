@@ -25,6 +25,7 @@
 #ifndef BROOK_HOST_TEST
 #include "vfs.h"
 #include "compositor.h"
+#include "cpu_idle.h"
 #endif
 
 namespace brook {
@@ -1047,9 +1048,23 @@ void AudioMixerFlush()
     SpinLockRelease(&g_mixerLock);
 }
 
+// While any stream is open, keep CPU 0's timer alive on platforms that lose
+// LAPIC ticks in halted states (CpuIdleTimerPollWanted). Two seconds of
+// slack survives a few missed wakes of this thread itself. An unlocked
+// identity read is only a hint; a stale answer costs one extra slice.
+static void AudioKeepTimerAlive()
+{
+#ifndef BROOK_HOST_TEST
+    if (!CpuIdleTimerPollAllowed()) return;
+    for (const auto& stream : g_streams)
+        if (__atomic_load_n(&stream.identity, __ATOMIC_RELAXED)) { CpuIdleTimerPollKeepAlive(2000); return; }
+#endif
+}
+
 void AudioMixerTick()
 {
     if (!g_mixerReady || __atomic_load_n(&g_audioShutdown,__ATOMIC_ACQUIRE)) return;
+    AudioKeepTimerAlive();
     AudioMixerFlush();
     if (!__atomic_load_n(&g_audioShutdown,__ATOMIC_ACQUIRE) && g_audioDriver && g_audioDriver->service)
         g_audioDriver->service();
@@ -1172,7 +1187,12 @@ static void AudioMixerThreadFn(void* /*arg*/)
 
 void AudioMixerThreadStart()
 {
-    Process* thread = KernelThreadCreate("audio_mix", AudioMixerThreadFn, nullptr);
+    // Priority 0: the shortest EEVDF request (1 ms) and MLFQ's realtime level,
+    // so a woken mixer is the earliest deadline at the next preemption point
+    // even when every CPU runs decoder threads. It runs for microseconds per
+    // period. This bounds dispatch after a wake; it cannot make a wake that
+    // never fires (lost LAPIC tick, see cpu_idle.cpp) arrive on time.
+    Process* thread = KernelThreadCreate("audio_mix", AudioMixerThreadFn, nullptr, 0);
     if (!thread)
     {
         SerialPuts("audio: failed to create mixer thread\n");

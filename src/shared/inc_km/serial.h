@@ -18,6 +18,12 @@ void SerialPanicPuts(const char* str);
 // takes no lock); during a panic it takes the polled panic path. See
 // fault_output.h.
 void SerialFaultPutChar(char c);
+// Keep appending to the serial tail after a declared panic (see serial.cpp).
+void SerialTailKeepAfterPanic();
+// True once a CPU-local fatal path kept the tail: callers that would take the
+// serial ticket lock (KPrintf, KPuts) append to the tail unlocked instead, so a
+// lock held by the halted CPU cannot wedge the survivors with interrupts off.
+bool SerialTailOnlyAfterPanic();
 bool SerialPanicInProgress();
 // Minimal printf-like: supports %s %d %u %x %lu %lx %ld %p %c %%
 extern "C" void SerialPrintf(const char* fmt, ...);

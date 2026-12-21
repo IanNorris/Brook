@@ -45,6 +45,9 @@ static void MemFdHandleUnref(void* handle) {
     assert(handle == reinterpret_cast<void*>(1) && refs == 1 && guards == 1);
     assert(SpinLockTryAcquire(&target->lock)); SpinLockRelease(&target->lock); --refs;
 }
+// Fixed MAX_FDS-slot table: what ProcessFdSlot gives a task
+// that never grew past its first chunk.
+static FdEntry* ProcessFdSlot(const Process* p, uint32_t fd) { return p->fds && fd < MAX_FDS ? &p->fds[fd] : nullptr; }
 #include "../../kernel/src/process_anonymous_metadata.inc"
 }
 

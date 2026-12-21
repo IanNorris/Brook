@@ -86,8 +86,15 @@ case "$alsa_device" in
   ''|*[!A-Za-z0-9_:,.=-]*) ;;
   *) audio=(--alsa-output-device="$alsa_device") ;;
 esac
+# QUIC (HTTP/3) off by default. Kernels before the UDP transmit-busy fix turn a
+# full NIC ring into EIO from sendto(); Chromium's QUIC writer treats that as a
+# fatal write error and drops the connection with every request on it, which
+# YouTube shows as "Something went wrong" (Dell USB ECM, 8 TX slots). TCP has its
+# own retransmission and is unaffected. BROOK_CHROMIUM_QUIC=1 re-enables QUIC.
+net=()
+[ "${BROOK_CHROMIUM_QUIC:-0}" = 1 ] || net=(--disable-quic)
 exec /nix/profile/bin/brook-run "${gpu[@]}" /nix/profile/bin/chromium \
-  --disable-setuid-sandbox "${flags[@]}" "${audio[@]}" --disable-background-networking \
+  --disable-setuid-sandbox "${flags[@]}" "${audio[@]}" "${net[@]}" --disable-background-networking \
   --disable-component-update --renderer-process-limit=2 \
   --disable-crash-reporter --no-first-run --no-default-browser-check \
   --ozone-platform=wayland --user-data-dir="$profile" "$@"

@@ -68,6 +68,15 @@ unsigned FeatureNumber(features::Text value) {
     return result;
 }
 void KPrintf(const char*, ...) {}
+// Glass priority (T34): the policy bit and a live-apply log, as GlassPrioritySet
+// stores the policy before it tries RM.
+bool g_nvGlassPriority = false, g_nvGlassImagePriority = true;
+unsigned glassPriorityApplies = 0;
+void GlassPrioritySet(bool on) { g_nvGlassPriority = on; ++glassPriorityApplies; }
+// Light present (T34): the desktop policy bit.
+bool lightPolicy = false;
+bool DesktopPresentLightEnabled() { return lightPolicy; }
+void DesktopPresentLightSet(bool on) { lightPolicy = on; }
 }
 
 features::Text BootFeatureTrial2cRuntimeDefault(const char* name)
@@ -86,6 +95,8 @@ const auto cache = unsigned(Index("nv-glass-import-cache"));
 const auto stats = unsigned(Index("nv-drm-gpu-stats"));
 const auto hold = unsigned(Index("nv-gpu-perf-hold"));
 const auto cap = unsigned(Index("nv-gpu-perf-hold-min"));
+const auto priority = unsigned(Index("nv-glass-priority"));
+const auto light = unsigned(Index("nv-glass-light-present"));
 
 struct Receipt {
     int calls = 0;
@@ -165,6 +176,40 @@ void Trial2cRuntimeReset()
     trial2c = features::Trial2cPreset::None;
 }
 
+// The two T34 live switches: priority follows the image marker when unset,
+// light present defaults on (20 Dec); both apply through the same transaction.
+void GlassSwitches() {
+    assert(priority < features::kFlagCount && light < features::kFlagCount);
+    assert(features::kFlags[priority].application == features::ApplyKind::Live &&
+           features::kFlags[light].application == features::ApplyKind::Live);
+    assert(!strcmp(features::kFlags[light].currentDefault, "on"));
+    assert(RuntimeValue(RuntimeOptionFor(priority), {}) == 1);   // the image default follows the marker
+    assert(RuntimeValue(RuntimeOptionFor(light), {}) == 1);
+    Read(priority, "off");
+    Read(light, "off");
+    Receipt receipt{0, 0, aux.FrameUnlocked(), aux.ImportCacheEnabled()};
+    const NvRuntimeFeatureEdit on[] = {{priority, "on", 2, "off"}, {light, "on", 2, "off"}};
+    assert(NvGspRuntimeFeaturesApply(on, 2, Commit, &receipt) == 0);
+    Read(priority, "on");
+    Read(light, "on");
+    assert(glassPriorityApplies == 1 && g_nvGlassPriority && lightPolicy);
+    // Unset returns to the image defaults: the marker (on) and on.
+    const NvRuntimeFeatureEdit reset[] = {{priority, nullptr, 0, "on"}, {light, nullptr, 0, "on"}};
+    assert(NvGspRuntimeFeaturesApply(reset, 2, Commit, &receipt) == 0);
+    Read(priority, "on");
+    Read(light, "on");
+    assert(glassPriorityApplies == 1 && lightPolicy);   // no change, no second RM attempt
+    // Off is a saved value and survives as such.
+    const NvRuntimeFeatureEdit lightOff[] = {{light, "off", 3, "on"}};
+    assert(NvGspRuntimeFeaturesApply(lightOff, 1, Commit, &receipt) == 0);
+    Read(light, "off");
+    assert(!lightPolicy);
+    const NvRuntimeFeatureEdit off[] = {{priority, "off", 3, "on"}};
+    assert(NvGspRuntimeFeaturesApply(off, 1, Commit, &receipt) == 0);
+    Read(priority, "off");
+    assert(glassPriorityApplies == 2);
+}
+
 void Unsupported() {
     bool on = true, effective = false;
     Receipt receipt{};
@@ -192,5 +237,6 @@ void Unsupported() {
 int main() {
     brook::Transaction();
     brook::Trial2cRuntimeReset();
+    brook::GlassSwitches();
     brook::Unsupported();
 }

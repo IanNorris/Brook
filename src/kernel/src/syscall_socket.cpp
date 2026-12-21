@@ -177,9 +177,9 @@ int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol,
 
 static int GetSockIdx(Process* proc, int fd)
 {
-    if (fd < 0 || fd >= static_cast<int>(MAX_FDS)) return -1;
-    FdEntry* e = &proc->fds[fd];
-    if (e->type != FdType::Socket) return -1;
+    if (fd < 0) return -1;
+    FdEntry* e = ProcessFdSlot(proc, static_cast<uint32_t>(fd));
+    if (!e || e->type != FdType::Socket) return -1;
     return static_cast<int>(reinterpret_cast<uintptr_t>(e->handle)) - 1;
 }
 
@@ -485,7 +485,7 @@ int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
     int ret = SockSendTo(sockIdx, payload, static_cast<uint32_t>(lenVal),
                           destVal ? &destination : nullptr);
     kfree(payload);
-    if (ret < 0) return ret==-101 || ret==-32 ? ret : -EIO;
+    if (ret < 0) return ret; // SockSendTo reports a datagram errno
     return static_cast<int64_t>(lenVal);
 }
 
@@ -1351,7 +1351,7 @@ static int UnixFdSnapInstall(Process* dst, const UnixFdSnap* snap)
             !brook::SocketIdentityLabel(identity.inode, owned.dirPath, sizeof(owned.dirPath)))
             return -EBADF;
     }
-    return FdTablePublishOwned(dst->fds, ProcessFdLock(dst), owned, 0, -1, nullptr, UnixLifePublished);
+    return FdPublishOwnedAt(dst, owned, 0, -1, nullptr, UnixLifePublished, nullptr, nullptr);
 }
 
 void UnixFdSnapRelease(const UnixFdSnap* snap)

@@ -4,6 +4,7 @@
 // nv_disp_runner.h for the verbs). Off by default; nothing runs at boot.
 #include "nv_disp_underflow.h"
 #include "nv_glass_refusal.h"
+#include "nv_glass_light.h"
 
 struct BrookGpuNvFlipLog;
 struct BrookGpuNvVblankPhase;
@@ -70,9 +71,18 @@ void NvGlassLogRefusal(NvGlassRefusal reason, NvGlassStage stage, int64_t error,
 void NvDispSetCpuScanoutBlocked(bool blocked);
 uint64_t NvDispCpuScanoutRefused();
 bool NvGlassIsSecondary(const OutputBackendOps* backend);
-bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
+// Whether the head's accepted Glass frame is `serial` (Busy: lock contended).
+NvGlassRetained NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
 bool NvGlassDirectAvailable();
-struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; };
+// Who armed the direct-scanout admission and why it was last disarmed.
+struct NvGlassDirectProvenance { const char* armedBy; const char* lastDisarm; uint64_t arms, disarms; bool bootArmPending, everUsed; };
+NvGlassDirectProvenance NvGlassDirectProvenanceRead();
+// fullscreenCopy (T34 light present): a sibling present whose skipped head
+// shows a fullscreen CE copy rather than a client scanout; offer is then 0.
+struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; bool fullscreenCopy = false; };
+// The head can take Glass presents now (ready, not paused for a DP relink);
+// Busy when the display lock is contended.
+NvGlassRetained NvGlassHeadPresentable(uint32_t head);
 bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client);
 int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const OutputRect& rect,
                              const NvGlassClientUpdate& client, uint64_t epoch);

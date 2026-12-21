@@ -76,6 +76,11 @@ Brook kernels reject the parameter, leaving the stock gate. Setting
 `NVK_BROOK_NO_COMPRESSION=1` turns compression off for one process, for A/B
 runs on the same ICD.
 
+The RTX shipped this build as its Steam ICD in T30 only; from T31 it is
+opt-in (`nix/rtx-nvk-compress-icd.nix`, see `docs/nv-vm-pages.md`). NVK only
+compresses images bound to their own dedicated allocation; suballocated
+images keep the uncompressed kinds.
+
 ## Verification
 
 `test_nv_memory_accounting` exercises truthful zero queries, unsupported

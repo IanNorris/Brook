@@ -39,7 +39,7 @@ bool Unsupported(uint64_t error)
 uint64_t FdTypeOf(uint64_t fd)
 {
     Process* proc = ProcessCurrent();
-    if (!proc || fd >= MAX_FDS) return 0xff;
+    if (!proc || fd >= FD_TABLE_MAX) return 0xff;
     FdRef ref(proc, static_cast<int>(fd));
     return ref ? static_cast<uint64_t>(ref->type) : 0xff;
 }

@@ -185,7 +185,10 @@ static_assert(sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS) == 20, "");
 // OpenRM 570.144 ctrla06c.h. Each policy applies only to its target TSG.
 constexpr NvU32 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE = 0xa06c0101;
 constexpr NvU32 NVA06C_CTRL_CMD_SET_TIMESLICE = 0xa06c0103;
+constexpr NvU32 NVA06C_CTRL_CMD_GET_TIMESLICE = 0xa06c0104;
 constexpr NvU32 NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL = 0xa06c0107;
+constexpr NvU32 NVA06C_CTRL_CMD_GET_INTERLEAVE_LEVEL = 0xa06c0108;
+constexpr NvU32 NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM = 1;
 constexpr NvU32 NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH = 2;
 struct NVA06C_CTRL_TIMESLICE_PARAMS { alignas(8) NvU64 timesliceUs; };
 struct NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS { NvU32 tsgInterleaveLevel; };
@@ -265,6 +268,14 @@ enum : NvU16 {   // NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*
     BUF_MAIN = 0, BUF_PM = 1, BUF_PATCH = 2, BUF_BUNDLE_CB = 3, BUF_PAGEPOOL = 4, BUF_ATTRIBUTE_CB = 5,
     BUF_RTV_CB_GLOBAL = 6, BUF_FECS_EVENT = 9, BUF_PRIV_ACCESS_MAP = 10, BUF_UNRESTRICTED_PRIV_ACCESS_MAP = 11,
 };
+// nouveau r570/nvrm/gr.h (Linux 7.0 zcull): GR zcull geometry, on RM's internal subdevice.
+constexpr NvU32 NV2080_CTRL_CMD_GR_GET_ZCULL_INFO = 0x20801206;
+struct GET_ZCULL_INFO_PARAMS {
+    NvU32 widthAlignPixels, heightAlignPixels, pixelSquaresByAliquots, aliquotTotal, zcullRegionByteMultiplier,
+          zcullRegionHeaderSize, zcullSubregionHeaderSize, subregionCount, subregionWidthAlignPixels,
+          subregionHeightAlignPixels;
+};
+static_assert(sizeof(GET_ZCULL_INFO_PARAMS) == 40, "");
 constexpr NvU32 NV2080_CTRL_CMD_GPU_PROMOTE_CTX = 0x2080012b;
 constexpr NvU32 kPromoteMaxEntries = 16;
 struct PROMOTE_CTX_BUFFER_ENTRY {

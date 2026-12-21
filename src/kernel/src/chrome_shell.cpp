@@ -211,12 +211,12 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
             reserveBuild("Build", 5);
     }
     if (compactHud) reserve(l.hud, CompactHudWidth(s));
-    // Diagnostics, right to left: APP and COMP (label and graph over p95),
+    // Diagnostics, right to left: APP and COMP (label and graph over updates/s),
     // then CPU over MEM in one chip. Disk and network rates live in flyouts.
     const int row = s.Line(CF::Small) + Px(s, SP::RowGap), pairTop = by + (bh - 2 * row) / 2;
     const int cadence = [&] {
         const int top = s.TextWidth("COMP", CF::Small) + pad + SP::GraphBars * Px(s, 3);
-        const int bottom = s.TextWidth("p95 999 ms", CF::Small);
+        const int bottom = s.TextWidth("999 /s", CF::Small);
         return top > bottom ? top : bottom;
     }();
     const int load = s.TextWidth("MEM", CF::Small) + pad + ChromeLoadBarWidth(s);
@@ -421,7 +421,8 @@ static bool CadenceLatest(const DesktopIntervals<>& history, uint64_t tick, char
 
 // Taskbar diagnostics (Settings > Taskbar), condensed (Ian, 19 November):
 // CPU over MEM as label and a bar with the percentage inside it, and the
-// cadence histories as label and graph over p95.
+// cadence histories as label and graph over updates per second (19 Dec: the rate, not
+// p95; the percentiles stay in the popup and HUD).
 static void DesktopMetric(ChromeDisplayList& dl, const ChromeStyle& s, const ChromeTelemetryModel& t,
                           const DesktopRect& r, unsigned kind, uint64_t now)
 {
@@ -464,11 +465,10 @@ static void DesktopMetric(ChromeDisplayList& dl, const ChromeStyle& s, const Chr
     if (!summary.count || (kind == 5 && (!history.last || now - history.last > 2000))) {
         text(r.x, bottom, "idle", p.mutedText); return;
     }
-    char value[32]{}, number[12];
-    CopyText(value, "p95 ", sizeof(value));
-    DesktopNumber(number, summary.p95 > 999 ? 999 : summary.p95);
-    unsigned n = 0; while (value[n]) ++n; CopyText(value + n, number, sizeof(value) - n);
-    n = 0; while (value[n]) ++n; CopyText(value + n, " ms", sizeof(value) - n);
+    char value[32]{};
+    const uint32_t rate = history.bins.UpdatesPerSecond(now);
+    DesktopNumber(value, rate > 999 ? 999 : rate);
+    unsigned n = 0; while (value[n]) ++n; CopyText(value + n, " /s", sizeof(value) - n);
     text(r.x, bottom, value, p.secondaryText);
 }
 

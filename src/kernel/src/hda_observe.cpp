@@ -384,8 +384,15 @@ bool RuntimeRestart(uint64_t epoch){if(!runtimeBridge)return false;
         if(!__atomic_fetch_add(&observation.runtimeRestartRefused,1u,__ATOMIC_RELAXED))
             KLog("HDA_RUNTIME restart refused: runtime quarantined for this boot (epoch %lu)",epoch);
         return false;}
-    const bool recovering=runtimeBridge->recovery().pending;
+    const auto before=runtimeBridge->recovery();const bool recovering=before.pending;
     const bool ok=runtimeBridge->restart(epoch);
+    if(recovering && !ok){const auto r=runtimeBridge->recovery();
+        // A timing fault over its rate limit: nothing was touched and the
+        // stream waits muted and stopped. Not a restart attempt; log once.
+        if(r.pending && !r.permanent && r.deferrals!=before.deferrals){
+            const uint32_t n=__atomic_add_fetch(&observation.runtimeRestartDeferred,1u,__ATOMIC_RELAXED);
+            if(!(n&(n-1)))KLog("HDA_RUNTIME fault recovery deferred (rate limit) epoch=%lu deferrals=%u retry_at_ns=%lu",epoch,r.deferrals,r.retryAtNs);
+            ReportRuntimeFault();return false;}}
     __atomic_fetch_add(&observation.runtimeRestarts,1u,__ATOMIC_RELAXED);
     if(!ok)__atomic_fetch_add(&observation.runtimeRestartFailures,1u,__ATOMIC_RELAXED);
     if(recovering){const auto r=runtimeBridge->recovery();
@@ -425,8 +432,19 @@ void PrepareRuntime(Io& io){
     // Opt-in bounded recovery from software-timing faults (see
     // HdaDellAudioBridge::enableFaultRecovery). Off by default until a
     // physical trial; every uncertain step still quarantines permanently.
-    if(Marker("/etc/dell-hda-fault-recovery"))
-        observation.runtimeFaultRecoveryEnabled=runtimeBridge->enableFaultRecovery(HdaRuntimeFaultRecoveryBudget,HdaRuntimeFaultRecoverySpacingNs);
+    if(Marker("/etc/dell-hda-fault-recovery")){
+        HdaDellRecoveryPolicy policy{};policy.deviceBudget=HdaRuntimeFaultRecoveryBudget;policy.deviceSpacingNs=HdaRuntimeFaultRecoverySpacingNs;
+        policy.timingBurst=HdaRuntimeTimingRecoveryBurst;policy.timingIntervalNs=HdaRuntimeTimingRecoveryIntervalNs;
+        policy.timingSpacingNs=HdaRuntimeTimingRecoverySpacingNs;
+        // /etc/dell-hda-recovery-legacy restores the per-boot budget for timing faults too.
+        if(Marker("/etc/dell-hda-recovery-legacy"))policy.timingBurst=0;
+        observation.runtimeFaultRecoveryEnabled=runtimeBridge->enableFaultRecovery(policy);
+    }
+    // The Dell's DMA is rate-locked to the codec link, so a sample late by
+    // more than half a ring is placed by its lap (an underrun) while the
+    // device is still inside the window published or zeroed at the last
+    // service. /etc/dell-hda-late-strict keeps every late sample a fault.
+    if(!Marker("/etc/dell-hda-late-strict"))observation.runtimeLateResolution=runtimeBridge->enableLateResolution();
     observation.runtimeAudibleEnabled=runtimeAudibleEnabled;
     observation.runtimePrepared=true;observation.runtimeReason="prepared muted";
 }

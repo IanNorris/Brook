@@ -99,7 +99,7 @@ static void ProcObjectDestroy(VfsObject* object)
 }
 static int ProcReportedInode(VfsObject* object,uint64_t* out)
 {
-    static_assert(MAX_FDS<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
+    static_assert(FD_TABLE_MAX<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
     static_assert(static_cast<uint32_t>(ProcObjectKind::FsLimit)<ProcInodeRoles);
     auto* value=static_cast<ProcObject*>(object->priv);
     return ProcInodeNumber(value->incarnation,static_cast<uint32_t>(value->kind),
@@ -270,7 +270,7 @@ static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,b
             FsSnapshotRelease(&actor);
             if(error)return error;
         }
-        FdSnapshot fd{};if(number>=MAX_FDS || !SchedulerGetFdInfo(value->pid,number,&fd,value->incarnation))return -2;
+        FdSnapshot fd{};if(number>=ProcInodeIndexes || !SchedulerGetFdInfo(value->pid,number,&fd,value->incarnation))return -2;
         const auto kind=value->kind==ProcObjectKind::Fds?ProcObjectKind::FdLink:ProcObjectKind::FdInfoFile;
         return ProcObjectMake(kind,object,&snapshot,number,value->taskMember,out);
     }
@@ -295,8 +295,8 @@ static int ProcAcquireVnodeFdPath(const ProcObject* value,VfsPath* out,char* fal
     int error=-2;
     auto* fdLock=ProcessFdLock(live);
     SpinLockAcquire(fdLock);
-    if(live->fds && value->index<MAX_FDS) {
-        const auto& fd=live->fds[value->index];
+    if(const FdEntry* slot=ProcessFdSlot(live,value->index)) {
+        const auto& fd=*slot;
         if(fd.type!=FdType::None && !fd.closing) {
             error=1;FdDiagnosticPath(fd,fallback,capacity);
             if((fd.type==FdType::Vnode || fd.type==FdType::Path) && fd.handle) {

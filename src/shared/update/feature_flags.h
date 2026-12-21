@@ -12,7 +12,7 @@ enum class Kind { Switch, Choice, Unsigned, Programs };
 enum class ApplyKind { Reboot, Live, Restart, Unavailable };
 enum class LiveControl {
     None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats, NvidiaAuxFrameUnlock, NvidiaGlassImportCache,
-    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes,
+    NvidiaDisplayStandby, NvidiaDisplayStandbyMinutes, NvidiaGlassPriority, NvidiaGlassLightPresent,
 };
 
 constexpr bool NvidiaAuxLiveControl(LiveControl control) {
@@ -56,8 +56,11 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass", "NVIDIA hardware desktop compositor on a provisioned image", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", "on", nullptr, 0},
-    {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", "on", nullptr, 0},
+    // 18 Dec (Ian): live since T34. The Glass channel always gets its own group; this switch sets
+    // interleave high + 2 ms timeslice (on) or RM's defaults (off) on the running group. The
+    // /etc/nv-glass-priority marker stays the image default. `nv-gsp glass priority on|off|status`.
+    {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Runtime, Platform::Nvidia,
+     Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Live, LiveControl::NvidiaGlassPriority},
     {"nv-gpu-perf-hold", "NVIDIA performance-level hold policy", Phase::Runtime, Platform::Nvidia,
      Kind::Choice, "display", nullptr, "off|display|busy", 0, ApplyKind::Live, LiveControl::NvidiaPerfHold},
     {"nv-gpu-perf-hold-min", "Maximum continuous performance hold in minutes", Phase::Runtime, Platform::Nvidia,
@@ -155,6 +158,15 @@ inline constexpr Flag kFlags[] = {
     {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
      Phase::Runtime, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0,
      ApplyKind::Live, LiveControl::NvidiaGlassImportCache},
+    // 18 Dec (Ian): T34 light present. A focused opaque fullscreen game covering one head is
+    // copied by the copy engine straight into that head's scanout slot (no graphics-engine
+    // composite); the sibling head's damage alone is composed.
+    // 20 Dec: on by default (T37 BG3: head 0 56.6/s vs 50/s composed, +2.3 game upd/s,
+    // -0.9 GPU ms/upd, 18,171 copies with 0 failures; handoff 0.18 ms vs 6.8-11.3 ms).
+    // Safe boot keeps it off. `desktop present light on|off|status`.
+    {"nv-glass-light-present", "Copy a fullscreen game to its display with the copy engine instead of compositing it",
+     Phase::Runtime, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0,
+     ApplyKind::Live, LiveControl::NvidiaGlassLightPresent},
     // 3 Dec (Ian): rain on the Glass material, its intensity following system load; no drawing
     // or redraws at idle. "off" removes the effect entirely. Runtime: /tmp/brook-glass-rain.
     {"glass-rain", "Rain on glass surfaces that follows system load (Glass renderer)",

@@ -34,6 +34,14 @@ bool AcpiClassifyBootRange(uint64_t, uint32_t, BootResourceClassification& resul
     result = {};
     return false;
 }
+
+// No kvmclock or TSC clock source in standalone ELFs: the page-table owner
+// timing in virtual_memory.cpp (pte_owner_timing.inc) reads no clock and its
+// diagnostic windows record zero.
+__attribute__((weak)) bool KvmClockAvailable() { return false; }
+__attribute__((weak)) bool KvmClockReadStableNs(uint64_t*) { return false; }
+__attribute__((weak)) bool TscClockAvailable() { return false; }
+__attribute__((weak)) uint64_t TscClockReadNs() { return 0; }
 }
 
 extern "C" bool CpuWriteCombiningReady() { return false; }

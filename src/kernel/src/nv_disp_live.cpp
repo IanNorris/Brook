@@ -1116,7 +1116,7 @@ bool Presenter1OnLocked(){
        g_glassCopyHead==1 || g_glassUncertainHead==1 || !g_presenter[0].active||!g_driver.Live(0))return false;
     if(!g_driver.Live(1)){
         if(!(g_head.st.live||g_head.st.paused)&&!ConfigureHead())return false;
-        if(!g_driver.Up1())return false;
+        if(!g_driver.Up1(true))return false;   // C and D black before head 1 shows them
     }
     auto& f=g_driver.f[1];
     if(!MapPresenter(p,f,g_driver.HeadOneThird(f.surf[0]))){KPrintf("nv-display: head 1 BAR1 mapping failed\n");(void)g_driver.Down1();return false;}
@@ -3333,14 +3333,14 @@ int64_t NvGlassFlipLog(::BrookGpuNvFlipLog& log){
     return 0;
 }
 
-bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial){
-    if(!serial || head>=NvGlassHeads)return false;
+NvGlassRetained NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial){
+    if(!serial || head>=NvGlassHeads)return NvGlassRetained::Stale;
     NvAuxLock* lock=NvAuxSharedLock();
-    if(!NvAuxTryAcquire(lock))return false;
+    if(!NvAuxTryAcquire(lock))return NvGlassRetained::Busy;
     const auto& frames=g_presenter[head].glassDamage;
     const bool valid=NvGlassReadyLocked(head) && frames.Accepted(owner,display,serial);
     NvAuxRelease(lock);
-    return valid;
+    return valid ? NvGlassRetained::Current : NvGlassRetained::Stale;
 }
 
 bool NvGlassDirectAvailable() {
@@ -3376,15 +3376,24 @@ int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::Brook
         const uint64_t now=ApicTickCount();
         using nvdisp::DirectAdmissionPhase;
         static_assert(unsigned(DirectAdmissionPhase::Uncertain)==BROOK_GPU_NV_DIRECT_UNCERTAIN);
-        g_directAdmission.Refresh(owner,display,usable,held,uncertain,replacements,now);
+        static_assert(NvGlassHeads==decltype(g_standby)::kHeads);
+        const uint64_t disarmsBefore=g_directAdmission.disarms;
+        g_directAdmission.RefreshDisplay(owner,display,usable,held,uncertain,replacements,now,
+            g_standby,unavailable,NvGlassPausedHeadMask(),DpIdleBlankedAux()!=~0u,
+            [](unsigned h){return NvGlassUsableLocked(h) && StandbyOps{}.Eligible(h);});
+        if(g_directAdmission.disarms!=disarmsBefore)
+            KPrintf("nv-display: direct scanout disarmed: %s\n",nvdisp::DirectDisarmName(g_directAdmission.lastDisarm));
         if(observer && observer!=owner)return -116;
         int64_t rc=0;
         if(observer && provisioned) {
             g_directAdmission.Observe(observer,display);
             // An explicit legacy boot On still enables the first matching
             // renderer. A manual Off or a lost owner never rearms it.
-            if(g_directAdmission.allowBootOn)
-                (void)g_directAdmission.Enable(owner,display,usable,held,uncertain);
+            if(g_directAdmission.allowBootOn &&
+               g_directAdmission.Enable(owner,display,usable,held,uncertain,nvdisp::DirectArm::Boot))
+                KPrintf("nv-display: direct scanout armed by the boot trial for renderer %lx (generation %lu); "
+                        "`nv-aux direct-scanout off` disarms it\n",(unsigned long)owner,
+                        (unsigned long)g_directAdmission.generation);
         }
         if(mode==1 && (!provisioned || !g_directAdmission.Enable(owner,display,usable,held,uncertain)))
             rc=provisioned ? -16 : -19;
@@ -3398,10 +3407,29 @@ int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::Brook
     return result;
 }
 
+NvGlassDirectProvenance NvGlassDirectProvenanceRead() {
+    NvAuxLock* lock=NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const auto& a=g_directAdmission;
+    const NvGlassDirectProvenance p{nvdisp::DirectArmName(a.armedBy),nvdisp::DirectDisarmName(a.lastDisarm),
+                                    a.arms,a.disarms,a.allowBootOn,a.everUsed};
+    NvAuxRelease(lock);
+    return p;
+}
+
 static uint64_t DirectOfferLocked(uint32_t head, int8_t slot, uint64_t owner) {
     if (!LiveFlipper::IsClient(slot)) return 0;
     const auto& hold=g_directScanout[head][slot-LiveFlipper::kFirstClient];
     return hold.client.owner==owner ? hold.client.offer : 0;
+}
+
+NvGlassRetained NvGlassHeadPresentable(uint32_t head) {
+    if (head>=NvGlassHeads) return NvGlassRetained::Stale;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if (!NvAuxTryAcquire(lock)) return NvGlassRetained::Busy;
+    const bool ready=NvGlassReadyLocked(head) && !g_dpReconnect[head].paused;
+    NvAuxRelease(lock);
+    return ready ? NvGlassRetained::Current : NvGlassRetained::Stale;
 }
 
 bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {
@@ -3484,7 +3512,7 @@ int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const 
         if (free<0) return -11;
         NvPrimeRef(prime);
         g_directScanout[head][free]={prime,client,address,
-            WmCaptureProtectionEpoch()?0:epoch,SessionLockCaptureEpoch(),f.flipLogN,stride,uint8_t(blockHeight)};
+            WmCaptureProtectionEpoch()?0:epoch,SessionLockCaptureEpoch(),f.flipLogN,stride,NvCeVideoBlockHeight(block,blockHeight)};
         g_directAdmission.NoteClient(head);
         if (f.PresentClient(LiveFlipper::kFirstClient+free,image)<0) {
             // A channel failure may have reached scanout. Confirm fallback
@@ -3681,7 +3709,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
             NvGlassLogRefusal(NvGlassRefusal::SourceModifier,NvGlassStage::Present,-22,head);
             return -22;
         }
-        blockHeight=heightLog2+1;
+        blockHeight=NvCeVideoBlockHeight(true,heightLog2);
     }else{
         const uint64_t extent=uint64_t(height-1)*stride+width*4;
         if(!NvPrimeLinearVram(prime,extent,&video) || !video ||

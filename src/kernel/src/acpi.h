@@ -62,6 +62,14 @@ uint64_t AcpiFindTable(const char* signature);
 // in firmware-reserved/ACPI memory from the boot map. False if absent/invalid.
 struct FpdtBootRecord;
 bool AcpiReadBootPerformance(FpdtBootRecord& out);
+// Boot Error Record Table: the firmware's record of an error that ended the
+// previous boot (e.g. a fatal machine check it caught). Read-only.
+struct AcpiBootErrorRecord {
+    bool present=false,regionRead=false;
+    uint32_t regionLength=0;uint64_t region=0;
+    uint32_t blockStatus=0,dataLength=0,severity=0;
+};
+bool AcpiReadBootErrorRecord(AcpiBootErrorRecord& out);
 // Kernel-internal NVS validation/read helpers. These are not debug commands;
 // consumers must select audited fields and never accept caller addresses.
 bool AcpiNvsContains(uint64_t address,uint32_t bytes);

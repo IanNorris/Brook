@@ -1,5 +1,6 @@
 #pragma once
 #include "hda_dell_stream_queue.h"
+#include "hda_dell_recovery_policy.h"
 #include "../../kernel/src/audio.h"
 #include "hda_dell_volume.h"
 
@@ -19,10 +20,12 @@ template<class T> struct HdaDellHasOutputGain<T,decltype(void(static_cast<T*>(nu
 template<class Owner,class Lock,bool AllowCleanRestart=false,bool AllowAudible=false> class HdaDellAudioBridge {
     Owner& owner_;Lock& lock_;HdaDellStreamQueue<Owner> queue_;uint32_t capacity_;
     bool started_=false,closed_=false,retiredClean_=false,terminal_=false,hardwareMuted_=true,epochHasData_=false;
-    HdaDellRecoveryStatus recovery_{};
+    HdaDellRecoveryStatus recovery_{};HdaDellRecoveryPolicy policy_{};
     struct Guard {Lock& lock;~Guard(){lock.unlock();}};
-    // One attempt per admitted fault; never retried. Every failure leaves the
-    // owner quarantined with pages retained. The steps are exactly the clean
+    // One attempt per admitted fault; never retried. A deferral (timing
+    // fault over its rate limit) is not an attempt: nothing is touched and
+    // the fault stays pending. Every failure leaves the owner quarantined
+    // with pages retained. The steps are exactly the clean
     // stop path: verified mute + RUN clear + BME off were already observed by
     // the queue fault; retireRetained() verifies mute, disconnects the
     // converter and performs a verified stream reset (SRST) and descriptor
@@ -32,17 +35,24 @@ template<class Owner,class Lock,bool AllowCleanRestart=false,bool AllowAudible=f
         if constexpr(!AllowCleanRestart){(void)expectedEpoch;return false;}
         else {
             if(expectedEpoch!=queue_.progress().epoch || expectedEpoch==~uint64_t(0))return false; // stale caller: nothing consumed
-            ++recovery_.attempts;const uint64_t now=owner_.nowNs();
-            const auto give=[&](HdaDellRecoveryStep step){recovery_.lastFailure=step;recovery_.permanent=true;
+            const auto give=[&](HdaDellRecoveryStep step){recovery_.lastFailure=step;recovery_.permanent=true;recovery_.retryAtNs=0;
                 queue_.abandonRecovery();closed_=true;return false;}; // abandon quarantines the owner
-            if(!recovery_.enabled || closed_ || terminal_ || !started_ || !now || recovery_.successes>=recovery_.budget ||
-               (recovery_.lastRecoveryNs && (now<recovery_.lastRecoveryNs || now-recovery_.lastRecoveryNs<recovery_.minSpacingNs)))
-                return give(HdaDellRecoveryStep::Admission);
+            const auto& fault=queue_.lastFault();
+            const auto cls=HdaDellClassifyFault(fault.stage,fault.reason,fault.sampleReason);
+            const uint64_t now=owner_.nowNs();
+            if(!recovery_.enabled || closed_ || terminal_ || !started_){++recovery_.attempts;return give(HdaDellRecoveryStep::Admission);}
+            const auto decision=policy_.decide(cls,now);
+            recovery_.deferrals=policy_.deferrals;recovery_.retryAtNs=policy_.retryAtNs();
+            if(decision==HdaDellRecoveryDecision::Defer)return false; // muted, stopped, retained; retry later
+            ++recovery_.attempts;
+            if(decision!=HdaDellRecoveryDecision::Recover)return give(HdaDellRecoveryStep::Admission);
             if(!owner_.retireRetained())return give(HdaDellRecoveryStep::Retire);
             if(!owner_.prepareRetained())return give(HdaDellRecoveryStep::Reprepare);
             if(!queue_.recoverAfterVerifiedFault(expectedEpoch))return give(HdaDellRecoveryStep::Queue);
+            policy_.recovered(cls,now);
             ++recovery_.successes;recovery_.lastRecoveryNs=now;recovery_.lastFailure=HdaDellRecoveryStep::None;
-            queue_.allowRecovery(recovery_.successes<recovery_.budget);
+            recovery_.timingSuccesses=policy_.timingSuccesses;recovery_.deviceSuccesses=policy_.deviceSuccesses;recovery_.retryAtNs=0;
+            queue_.allowRecovery(policy_.mayEverRecover(HdaDellFaultClass::Timing),policy_.mayEverRecover(HdaDellFaultClass::DeviceSuspect));
             started_=closed_=retiredClean_=false;hardwareMuted_=true;epochHasData_=false;return true;
         }
     }
@@ -119,12 +129,29 @@ public:
     // Opt-in, clean-restart specialization only. A later admitted fault is
     // left muted and stopped (not quarantined) so restart() can attempt one
     // verified retire/reprepare. budget bounds successes per boot; a fault
-    // within minSpacingNs of the previous recovery is terminal.
+    // within minSpacingNs of the previous recovery is terminal. This legacy
+    // form applies that rule to timing faults too.
     bool enableFaultRecovery(uint32_t budget,uint64_t minSpacingNs){
-        if constexpr(!AllowCleanRestart){(void)budget;(void)minSpacingNs;return false;}
-        else {lock_.lock();Guard guard{lock_};if(terminal_ || closed_ || started_)return false;
-            recovery_.enabled=budget!=0;recovery_.budget=budget;recovery_.minSpacingNs=minSpacingNs;
-            queue_.allowRecovery(recovery_.enabled);return recovery_.enabled;}
+        HdaDellRecoveryPolicy p{};p.deviceBudget=budget;p.deviceSpacingNs=minSpacingNs;return enableFaultRecovery(p);
+    }
+    // Full policy: see HdaDellRecoveryPolicy. Timing faults are rate limited
+    // and deferred; device-suspect faults keep the budget and spacing.
+    bool enableFaultRecovery(const HdaDellRecoveryPolicy& config){
+        if constexpr(!AllowCleanRestart){(void)config;return false;}
+        else {lock_.lock();Guard guard{lock_};if(terminal_ || closed_ || started_ || !config.configured())return false;
+            policy_={};policy_.timingBurst=config.timingBurst;policy_.timingIntervalNs=config.timingIntervalNs;
+            policy_.timingSpacingNs=config.timingSpacingNs;policy_.deviceBudget=config.deviceBudget;policy_.deviceSpacingNs=config.deviceSpacingNs;
+            recovery_.enabled=true;recovery_.budget=config.deviceBudget;recovery_.minSpacingNs=config.deviceSpacingNs;
+            recovery_.timingBurst=config.timingBurst && config.timingIntervalNs?config.timingBurst:0;
+            recovery_.timingIntervalNs=recovery_.timingBurst?config.timingIntervalNs:0;
+            queue_.allowRecovery(policy_.mayEverRecover(HdaDellFaultClass::Timing),policy_.mayEverRecover(HdaDellFaultClass::DeviceSuspect));
+            return true;}
+    }
+    // Rate-locked hardware only: place late samples by lap instead of
+    // faulting (HdaDellStreamQueue::resolveLate). Same admission as above.
+    bool enableLateResolution(){
+        if constexpr(!AllowCleanRestart)return false;
+        else {lock_.lock();Guard guard{lock_};if(terminal_ || closed_ || started_)return false;queue_.enableLateResolution(true);return true;}
     }
     // True when restart() can never succeed again this boot. Callers use it
     // to stop polling a quarantined driver; it touches no hardware.

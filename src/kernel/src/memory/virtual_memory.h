@@ -78,6 +78,10 @@ struct VmmAllocation
     uint16_t pid;
 };
 
+// End of the direct physical map (0 before VmmInit). Lock-free; fault paths
+// use it to bound page-table walks through a possibly bad root.
+uint64_t VmmDirectMapEnd();
+
 // Initialise the VMM. Must be called after PmmInit().
 struct BootProtocol;
 bool VmmInit(const BootProtocol* boot);

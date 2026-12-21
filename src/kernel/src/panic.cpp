@@ -1,3 +1,4 @@
+#include "last_gasp.h"
 // panic.cpp — compiled with -mgeneral-regs-only so it is safe to call from
 // interrupt context.  No SSE/FPU registers are touched here.
 #include "panic.h"
@@ -307,6 +308,7 @@ bool KernelPanicActive()
 __attribute__((noreturn)) extern "C" void KernelPanic(const char* fmt, ...)
 {
     __asm__ volatile("cli");
+    brook::LastGaspSetState(brook::lastgasp::State::Panic);
 #if defined(BROOK_AHCI_PANIC_CONTENTION_TEST)
     brook::AhciPanicTestWaitForWriter();
 #endif

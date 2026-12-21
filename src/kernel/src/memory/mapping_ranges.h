@@ -43,6 +43,12 @@ struct MappingRange {
     MappingLeafOwnership leafOwnership;
     uint8_t forkFlags = 0; // MappingFork*; copied by splits, fork and exec-free paths
     uint8_t dumpFlags = 0; // MappingSecret*; range-local, independent of fork policy.
+    // madvise(MADV_GUARD_INSTALL): the range is PROT_NONE so any touch faults, and
+    // guardProtection remembers the permissions MADV_GUARD_REMOVE restores (Linux
+    // keeps the VMA protection and marks the PTEs; Brook has no PTE markers, so the
+    // range carries the state). Copied by splits and fork with the rest of the range.
+    uint8_t guarded = 0;
+    uint8_t guardProtection = 0;
 };
 bool MappingRangeValid(const MappingRange& range);
 struct MappingRangeNode {
@@ -54,6 +60,10 @@ struct MappingRangeNode {
     MappingRangeNode* left = nullptr;
     MappingRangeNode* right = nullptr;
     uint32_t height = 1;
+    // Subtree summary for the free-gap search, maintained with the height.
+    // The largest gap counts only holes between ranges inside this subtree,
+    // so a rebalance never needs a node outside the subtree it rebuilds.
+    uint64_t subtreeBegin = 0, subtreeEnd = 0, subtreeLargestGap = 0;
 };
 struct MappingRangeTable {
     MappingRangeNode* head;
@@ -122,6 +132,10 @@ public:
                       uint8_t mask, uint8_t bits);
     bool CanSetForkFlags(const MappingRangeTable& table, uint64_t begin, uint64_t end) const;
     bool SetDumpExcluded(MappingRangeTable& table, uint64_t begin, uint64_t end, bool exclude);
+    // Same coverage/split contract as SetForkFlags. Install saves the current
+    // protection and drops it to none; remove restores the saved protection.
+    // Installing over an already guarded range keeps the first saved value.
+    bool SetGuard(MappingRangeTable& table, uint64_t begin, uint64_t end, bool install);
     bool Extend(MappingRangeTable& table, uint64_t identity, uint64_t end);
     void Finish(); // after unlock + acknowledgement; idempotent
 private:
@@ -140,6 +154,10 @@ private:
 const MappingRange* MappingRangeFind(const MappingRangeTable& table, uint64_t address);
 // Containing range, or the next range after a hole. AS mutation required.
 const MappingRange* MappingRangeAtOrAfter(const MappingRangeTable& table,uint64_t address);
+// Lowest free page-aligned start at or above the hint (or floor when the hint
+// is outside [floor,ceiling)) whose whole length fits below ceiling, else 0.
+// The subtree gap summaries keep this O(log n) with thousands of ranges, so
+// unhinted mmap can search from its floor rather than a forward-only cursor.
 uint64_t MappingRangeFindGap(const MappingRangeTable& table, uint64_t hint,
                              uint64_t length, uint64_t floor, uint64_t ceiling);
 void MappingRangeDestroy(MappingRangeTable& table); // unlocked, no live users
