@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import subprocess
 import sys
 
@@ -26,6 +27,24 @@ INCLUDE_DIRS = (
 INCLUDE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*(?:"([^"\r\n]+)"|<([^>\r\n]+)>)', re.MULTILINE)
 CMAKE_ALIAS = re.compile(rb'\bset\(\s*(\w+)\s+"\$\{(\w+)\}/([^"\r\n]+)"\s*\)')
 CMAKE_PATH = re.compile(rb'"\$\{(\w+)\}/([^"\r\n]+)"|\$\{(\w+)\}/([^\s"();]+)')
+
+# B9 / #42: reviewed inventory-only Rust wiring, candidate e78fed8c8 (N1028).
+# The generated header is in the candidate closure through its CMake compare.
+# Each pair is the exact old/new blob of a regular, non-executable file.
+INVENTORY_TRANSITIONS = {
+    CMAKE: (
+        "ac7f9a003277e764a5eccd7b6e502d1fee9cae26",
+        "9223737ee15b655037045c320ec2d5fbd13bc77b",
+    ),
+    LOADER + "src/boot_variable_inventory.cpp": (
+        "bce279e721fb6d15e576bfd5aad9e9af7fc9cd16",
+        "94d0c7c29219a8cc3d3c6ff06951ffabc9158253",
+    ),
+    "src/rust_interface/generated/brook_rust_loader.h": (
+        None,
+        "a08928610a38745237dafdf23d73f4e54d87997b",
+    ),
+}
 
 
 def git(root, *args):
@@ -131,6 +150,22 @@ def is_mainline_sync(root, base):
     )
 
 
+def approved_inventory_transition(root, base, path):
+    if path not in INVENTORY_TRANSITIONS:
+        return False
+    old_blob, new_blob = INVENTORY_TRANSITIONS[path]
+    old_entry = (f"100644 blob {old_blob}\t{path}\0".encode() if old_blob else b"")
+    if git(root, "ls-tree", "-z", base, "--", path) != old_entry:
+        return False
+    actual = root / path
+    if actual.resolve() != actual or not actual.is_file():
+        return False
+    mode = actual.stat().st_mode
+    if not stat.S_ISREG(mode) or mode & stat.S_IXUSR:
+        return False
+    return git(root, "hash-object", "--no-filters", "--", path).decode().strip() == new_blob
+
+
 def check_diff(root, candidate, base_name, allow_merge):
     base_ref = git(root, "rev-parse", "--verify", "--end-of-options", f"{base_name}^{{commit}}").decode().strip()
     base = git(root, "merge-base", "HEAD", base_ref).decode().strip()
@@ -138,8 +173,15 @@ def check_diff(root, candidate, base_name, allow_merge):
     changed = git_paths(root, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, "--")
     changed.update(git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
     touched = sorted(protected & changed)
+    approved = [path for path in touched if approved_inventory_transition(root, base, path)]
+    if approved:
+        print(f"Reviewed #42 inventory transitions relative to {base[:12]}:")
+        for path in approved:
+            print(f"  {path}")
+        touched = sorted(set(touched) - set(approved))
     if not touched:
-        print(f"Loader closure unchanged relative to {base[:12]} ({len(protected)} protected paths).")
+        if not approved:
+            print(f"Loader closure unchanged relative to {base[:12]} ({len(protected)} protected paths).")
         return 0
     if allow_merge and is_mainline_sync(root, base):
         print(f"Loader closure exemption for the clean coordinator merge from {base[:12]}.")

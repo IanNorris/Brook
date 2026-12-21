@@ -50,6 +50,18 @@ The HTTPS fetch and curl exit-status assertion are unchanged.
 
 The gate waits while `free -g` shows less than 8 GB available.
 
+**Loader inventory pins (#132 / B9).** The closure check admits only the
+reviewed 100644 blob transitions from #42 (candidate `e78fed8c8`, N1028):
+
+- `src/bootloader/CMakeLists.txt`: `ac7f9a003277e764a5eccd7b6e502d1fee9cae26` → `9223737ee15b655037045c320ec2d5fbd13bc77b`;
+- `src/bootloader/src/boot_variable_inventory.cpp`: `bce279e721fb6d15e576bfd5aad9e9af7fc9cd16` → `94d0c7c29219a8cc3d3c6ff06951ffabc9158253`;
+- `src/rust_interface/generated/brook_rust_loader.h`: absent → `a08928610a38745237dafdf23d73f4e54d87997b` (the inventory cbindgen comparison puts it in the closure).
+
+These pins support the non-shipping BROOKINV diagnostic, whose build option
+is off by default. Any subsequent edit to these paths requires a new review.
+The shipping loader hash gate still runs for every port. The loader exports
+directory follows the same export policy as the kernel exports directory.
+
 **Caching.** Each step that passes is recorded in
 `build/rust-gate/<tree sha>.txt` (under the shared build root). A rerun on
 an identical tree skips those steps. The unsafe-registry step is the

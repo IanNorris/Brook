@@ -240,6 +240,23 @@ fn index(pair: (u8, u8, u8, u8)) -> u8 { pair.3 }
         self.reject(EXPORTS, POINTER.replace(HEADER, "src/kernel/rust_facade/Gone.h"), 6, "FACADE")
         self.reject(EXPORTS, VALUE.replace("{ 0 }", "{ unsafe { 0 } }"), 5, "unsafe outside")
 
+    def test_loader_exports_use_kernel_rules(self):
+        loader_export = "rust/loader/src/exports/VolumeExports.rs"
+        for path in (EXPORTS, loader_export):
+            with self.subTest(path=path):
+                self.put(path, VALUE)
+                self.assertEqual(check_tree(self.root), [])
+                self.put(path, POINTER)
+                self.assertEqual(check_tree(self.root), [])
+                self.reject(path, VALUE.replace("// SAFETY: the name is globally unique and the ABI is scalar.\n", ""),
+                            2, "SAFETY")
+                self.reject(path, POINTER.replace(FACADE, "", 1), 6, "FACADE")
+                self.reject(path, POINTER.replace("// SAFETY: input is borrowed for this call.", "// input borrowed"),
+                            11, "conversion needs SAFETY")
+                self.reject(path, VALUE.replace("#![deny", "#![forbid"), 1, "deny")
+                self.reject(path, VALUE.replace("size()", "size(flag: bool)"), 5, "inbound bool")
+                (self.root / path).unlink()
+
     def test_exports_with_facade_helpers(self):
         # Further FACADE lines name facade helpers the facade relies on (#103: the C-string
         # measurement), so their text is fingerprinted; item and block must list the same ones.

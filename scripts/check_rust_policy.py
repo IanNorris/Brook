@@ -167,7 +167,7 @@ def check_file(root, path, abbreviations, declarations, errors):
     relative = path.relative_to(root).as_posix()
     source = Source(relative, path.read_text(), errors)
     central = relative.startswith(CENTRAL) or relative == "rust/kernel/src/memory/RawMemoryAccess.rs"
-    exports = relative.startswith("rust/kernel/src/exports/")
+    exports = relative.startswith(("rust/kernel/src/exports/", "rust/loader/src/exports/"))
     routing = relative in ROUTING
     check_unsafe(root, source, central, exports, routing)
     check_names(source, abbreviations)
