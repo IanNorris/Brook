@@ -211,6 +211,50 @@ coordinator's merge of the C++ mainline. It works like the queue, but:
   `main`. Otherwise any agent could pass a task branch as the "mainline ref"
   and skip review.
 
+### Mainline sync procedure (coordinator)
+
+**What mainline is.** `main` is the latest **confirmed** C++ trial,
+fast-forwarded. A trial branch (for example `claude/t38`) becomes mainline
+only after it is RTX- or Dell-CONFIRMED, its new commits pass the
+secrets and identity scan (noreply authors only; no keys, tokens, LAN
+addresses or agent notes), and `main` fast-forwards to it and is pushed to
+origin. Never sync an unconfirmed trial, and never point
+`GATE_MAINLINE_BRANCH` at a trial branch to get around this.
+
+**When.** Daily, and before each milestone tag (`rust-mN`).
+
+**Steps.**
+
+1. Land the confirmed trial on `main` (fast-forward only, then
+   `git push origin main`). Moving `main` deploys nothing: devices update
+   only from explicitly staged signed packages.
+2. Merge the approved task branches first, so the sync does not leave a
+   large rebase for them.
+3. As `PORTDB_AGENT=claude-coordinator`, from the integration worktree, run
+   `scripts/rust_mainline_sync.sh main`. It waits for the merge lock, so do
+   not wrap it in `flock` yourself. Exit 1 means it refused or the gate
+   failed: nothing moved. Exit 3 means it merged but the unsafe registry
+   disagrees: halt, file a blocker and raise an MC alert.
+4. `portdb sym import --prune --repo <integration worktree>`, then
+   `portdb sym list --gone`. A gone row that is linked or mapped must be
+   reconciled (`sym map --id OLD --superseded-by NEW --status replaced`).
+5. Push `rust/integration` after the same identity and secrets scan.
+6. Post one note to all: branch owners rebase onto the sync commit at their
+   next queue run. Name any hot files the sync touched (usually the
+   `CMakeLists.txt` files).
+7. Run the queue once on the next ordinary branch (or a docs-only control
+   branch) and check that the loader closure and loader hash checks compare
+   against the post-sync base. If they flag a file that only mainline
+   changed, that is a gate bug: fix it in a gate task, never waive it.
+
+**First sync (#41, 21 Dec).** main 11db5d3b0 (T38 62dcfe348 plus two
+test-only fixes) merged at c31693dad. Two mainline faults showed up only
+under the gate, because a trial build runs neither: the standalone kernel
+tests no longer linked (bd1a8ef4d), and the entry-state audit had not
+modelled a new LAPIC timer argument (11db5d3b0, Fable-approved). Before
+moving `main`, run `scripts/build.sh Release` on the trial commit so the
+sync does not find such faults first.
+
 ## Where in the code
 
 | What | Where |

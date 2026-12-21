@@ -13,6 +13,16 @@ Conventions: no external dependencies; TitleCase module files need `#[allow(non_
 
 Background pages: [docs/brook/](../docs/brook/README.md) (the port, strong types, code map, categories) and [docs/os-concepts/](../docs/os-concepts/README.md).
 
+## Mainline sync (coordinator only)
+
+The coordinator merges the C++ mainline into `rust/integration` daily and
+before each milestone with `scripts/rust_mainline_sync.sh main`. Mainline is
+the latest **confirmed** trial, fast-forwarded to `main`; an unconfirmed
+trial is never synced. The steps (land on `main`, sync, `sym import --prune`,
+push, notify branch owners, check the loader hash on the next ordinary merge)
+are in [docs/brook/rust-gate.md](../docs/brook/rust-gate.md#mainline-sync-procedure-coordinator).
+Task branches need nothing extra: the queue rebases them onto the sync commit.
+
 ## UEFI inventory test
 
 Only `bootloader_inventory` links `brook_loader`. It prints through ConOut
