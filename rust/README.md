@@ -353,10 +353,10 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
 **Where unsafe may live**
 - `brook_kernel::runtime`: `KernelImports.rs` (the only `unsafe extern "C"`
   blocks, one per imported function, each with its own `#fn` FACADE line),
-  `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe) and `ForeignBoundary.rs` exist.
-  Planned, not in the tree yet: `ForeignCallbacks.rs` (first callback-bearing export,
-  with the arp port #51) and `ForeignStates.rs` (the sealed `unsafe impl`s, with the
-  stateful ports after the locking design #39).
+  `Panic.rs`, `Allocator.rs`, `KernelLog.rs` (safe), `ForeignBoundary.rs` and
+  `ForeignStates.rs` (sealed zero-valid, tagged state blocks, first used by #51)
+  exist. `ForeignCallbacks.rs` remains planned and needs a new callback design
+  ruling under #123. The ARP facade iterates by returning one value view per call.
 - Planned for M6 (drivers), not in the tree: `brook_kernel::memory::RawMemoryAccess`
   (today only the skeleton API in docs/brook/unsafe-policy.md): volatile/MMIO (`MmioRegion`), port
   I/O (`IoPortRange`), physical (`PhysicalMemoryRange`) and user copies. The
@@ -419,8 +419,8 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   [unsafe policy, section 7](../docs/brook/unsafe-policy.md#7-stateful-c-classes-state-block-and-value-state-facades)).
   Caller buffers are lent separately per call and never stored in the state.
 
-  - State-block facade (planned with `ForeignStates.rs`, not yet in the
-    tree): C++ owns an aligned byte block of `<Type>StateBytes` /
+  - State-block facade (`ForeignStates.rs`, first implemented in #51): C++
+    owns an aligned byte block of `<Type>StateBytes` /
     `<Type>StateAlignment`, zeroed by a `constexpr` constructor (constant
     initialization kept, no Rust during static init), with copy and move
     deleted. The all-zero block is the valid empty state (sealed

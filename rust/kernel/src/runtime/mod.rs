@@ -11,6 +11,8 @@ pub mod Allocator;
 pub mod BoundedText;
 #[allow(non_snake_case)]
 pub mod ForeignBoundary;
+#[allow(non_snake_case)]
+pub mod ForeignStates;
 #[cfg(target_os = "none")]
 #[allow(non_snake_case)]
 pub mod KernelImports;

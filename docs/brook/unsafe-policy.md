@@ -318,6 +318,11 @@ callers.
 
 ## 6. Callbacks
 
+Task #123 requires a new design ruling before activating the callback ABI.
+The #51 ARP facade uses a bounded per-entry step that returns a by-value view;
+its C++ callable runs under the caller's lock after the Rust borrow ends.
+The following ABI remains the design for a future approved callback port.
+
 For the C++ templates that take a callable (`TrimVisitPayloads<Submit>`,
 `TrimVisitCommonFreeRuns<Emit>`, `BrkvolExt2Format<Write>`,
 `Ext2TrimScanClean<Read, Emit>`, `ArpNeighborTable::ForEach<F>`):
@@ -366,7 +371,7 @@ For the C++ templates that take a callable (`TrimVisitPayloads<Submit>`,
   the call's borrows. The callable must not re-enter the same export or any
   export on the same state block, and must not write any buffer lent to the
   call (or read a `ForeignBytesMut` one). This is part of every
-  callback-bearing facade's contract (ForEach is the case that matters).
+  callback-bearing facade's contract.
 
 ## 7. Stateful C++ classes: state-block and value-state facades
 

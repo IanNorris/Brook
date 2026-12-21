@@ -222,6 +222,22 @@
  */
 #define BrookRustInjectParseMaximumTextBytes 255
 
+#define BrookRustArpSmallCapacity 8
+
+#define BrookRustArpSmallQueueSlots 6
+
+#define BrookRustArpSmallPerNeighbor 3
+
+#define BrookRustArpSmallFrameMax 64
+
+#define BrookRustArpLargeCapacity 64
+
+#define BrookRustArpLargeQueueSlots 16
+
+#define BrookRustArpLargePerNeighbor 4
+
+#define BrookRustArpLargeFrameMax 1514
+
 /*
  Datagram size for multi-part dumps, matching Linux NLMSG_GOODSIZE on 4 KiB pages. glibc
  getifaddrs and Chromium receive with 4096-byte buffers and treat MSG_TRUNC as failure, so no
@@ -268,6 +284,14 @@
  Every kmalloc block is aligned to this many bytes (heap.h).
  */
 #define BrookRustKernelHeapAlignment 64
+
+/*
+ C++ allocates precisely this much storage, with this alignment. Pin the
+ complete layout so the foreign block cannot shrink or silently change.
+ */
+#define BrookRustArpStateBytes 28552
+
+#define BrookRustArpStateAlignment 8
 
 /*
  Bytes formatted on the stack before they are written out; longer messages
@@ -418,6 +442,32 @@ enum BrookRustAhciWaitResult
 };
 #ifndef __cplusplus
 typedef uint32_t BrookRustAhciWaitResult;
+#endif // __cplusplus
+
+enum BrookRustArpNeighborResult
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustArpNeighborResult_Found = 0,
+  BrookRustArpNeighborResult_Pending = 1,
+  BrookRustArpNeighborResult_Failed = 2,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustArpNeighborResult;
+#endif // __cplusplus
+
+enum BrookRustArpNeighborState
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustArpNeighborState_Free = 0,
+  BrookRustArpNeighborState_Incomplete = 1,
+  BrookRustArpNeighborState_Valid = 2,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustArpNeighborState;
 #endif // __cplusplus
 
 /*
@@ -700,6 +750,106 @@ typedef struct {
   BrookRustAhciWaitResult result;
 } BrookRustAhciWaitStep;
 
+typedef struct {
+  BrookRustArpNeighborResult result;
+  bool send_request;
+  uint8_t mac[BrookRustHardwareAddressBytes];
+} BrookRustArpLookup;
+
+typedef struct {
+  uint64_t requests;
+  uint64_t refresh_probes;
+  uint64_t resolved;
+  uint64_t created;
+  uint64_t updated;
+  uint64_t mac_changes;
+  uint64_t failures;
+  uint64_t refresh_failures;
+  uint64_t evictions;
+  uint64_t queued;
+  uint64_t queue_drops;
+  uint64_t fail_drops;
+  uint64_t released;
+} BrookRustArpNeighborStats;
+
+typedef struct {
+  BrookRustArpLookup lookup;
+  BrookRustArpNeighborStats stats;
+  bool accepted;
+} BrookRustArpLookupMutation;
+
+typedef struct {
+  uint8_t *pointer;
+  size_t length;
+} BrookRustForeignStateBlock;
+
+typedef uint64_t BrookRustMilliseconds;
+
+typedef struct {
+  BrookRustMilliseconds retry;
+  uint32_t max_probes;
+  BrookRustMilliseconds refresh;
+} BrookRustArpNeighborTiming;
+
+typedef struct {
+  BrookRustArpNeighborStats stats;
+  bool succeeded;
+  bool accepted;
+} BrookRustArpBoolMutation;
+
+typedef struct {
+  uint8_t bytes[BrookRustHardwareAddressBytes];
+} BrookRustArpMacAddress;
+
+typedef struct {
+  uint32_t length;
+  size_t context;
+  BrookRustArpNeighborStats stats;
+  bool succeeded;
+  bool accepted;
+} BrookRustArpPopMutation;
+
+/*
+ Writable bytes lent by C++ for the duration of one call.
+ */
+typedef struct {
+  uint8_t *pointer;
+  size_t length;
+} BrookRustForeignBytesMut;
+
+typedef struct {
+  uint32_t ip;
+  BrookRustArpNeighborStats stats;
+  bool succeeded;
+  bool accepted;
+} BrookRustArpProbeMutation;
+
+typedef struct {
+  const uint8_t *pointer;
+  size_t length;
+} BrookRustForeignStateView;
+
+typedef struct {
+  uint32_t entries;
+  uint32_t queued_frames;
+} BrookRustArpCounts;
+
+typedef struct {
+  uint32_t ip;
+  BrookRustArpNeighborState state;
+  uint8_t mac[BrookRustHardwareAddressBytes];
+  uint32_t probes;
+  BrookRustMilliseconds confirmed;
+  BrookRustMilliseconds used;
+  uint32_t queued;
+} BrookRustArpEntryView;
+
+typedef struct {
+  uint32_t next_cursor;
+  BrookRustArpEntryView entry;
+  bool found;
+} BrookRustArpIteration;
+
 typedef uint32_t BrookRustExt2BlockCount;
 
 typedef uint32_t BrookRustExt2GroupCount;
@@ -747,14 +897,6 @@ typedef struct {
   uint64_t data_offset_bytes;
   int32_t result;
 } BrookRustBrkvolExt2FormatStep;
-
-/*
- Writable bytes lent by C++ for the duration of one call.
- */
-typedef struct {
-  uint8_t *pointer;
-  size_t length;
-} BrookRustForeignBytesMut;
 
 /*
  A string's offset in the request. Every string starts before the request's end, and a request
@@ -1281,8 +1423,6 @@ typedef uint64_t BrookRustPageCount;
 
 typedef uint64_t BrookRustMicroseconds;
 
-typedef uint64_t BrookRustMilliseconds;
-
 typedef uint64_t BrookRustTscTicks;
 
 #ifdef __cplusplus
@@ -1348,6 +1488,90 @@ BrookRustAhciWaitStep brook_rust_storage_ahci_commands_wait_begin(uint64_t timeo
 
 BrookRustAhciWaitStep brook_rust_storage_ahci_commands_wait_advance(BrookRustAhciWaitCursor cursor,
                                                                     uint64_t answer);
+
+/*
+ # Safety
+ Storage is the facade-owned exclusive, initialized or untouched zero
+ state block under the caller's lock, with the originally selected shape.
+ */
+BrookRustArpLookupMutation brook_rust_networking_arp_table_resolve(BrookRustForeignStateBlock storage,
+                                                                   uint8_t selector,
+                                                                   uint32_t ip,
+                                                                   BrookRustMilliseconds now,
+                                                                   uint8_t create,
+                                                                   BrookRustArpNeighborTiming timing);
+
+/*
+ # Safety
+ The facade lends its exclusive zero-valid or tagged table under the
+ caller's lock and lends a separate initialized frame range for reading.
+ */
+BrookRustArpLookupMutation brook_rust_networking_arp_table_queue(BrookRustForeignStateBlock storage,
+                                                                 uint8_t selector,
+                                                                 uint32_t ip,
+                                                                 BrookRustMilliseconds now,
+                                                                 BrookRustForeignBytes frame,
+                                                                 size_t context,
+                                                                 BrookRustArpNeighborTiming timing);
+
+/*
+ # Safety
+ Storage is the facade-owned exclusive zero or tagged block under its lock.
+ */
+BrookRustArpBoolMutation brook_rust_networking_arp_table_confirm(BrookRustForeignStateBlock storage,
+                                                                 uint8_t selector,
+                                                                 uint32_t ip,
+                                                                 BrookRustMilliseconds now,
+                                                                 uint8_t create,
+                                                                 BrookRustArpMacAddress mac);
+
+/*
+ # Safety
+ Storage is exclusive zero or tagged state under the caller's lock, and
+ output is a separate live writable range, possibly uninitialized.
+ */
+BrookRustArpPopMutation brook_rust_networking_arp_table_pop(BrookRustForeignStateBlock storage,
+                                                            uint8_t selector,
+                                                            BrookRustForeignBytesMut output);
+
+/*
+ # Safety
+ Storage is exclusive zero or tagged state under the caller's lock.
+ */
+BrookRustArpProbeMutation brook_rust_networking_arp_table_probe(BrookRustForeignStateBlock storage,
+                                                                uint8_t selector,
+                                                                BrookRustMilliseconds now,
+                                                                BrookRustArpNeighborTiming timing);
+
+/*
+ # Safety
+ Storage is exclusive zero or tagged state under the caller's lock.
+ */
+BrookRustArpBoolMutation brook_rust_networking_arp_table_flush(BrookRustForeignStateBlock storage,
+                                                               uint8_t selector);
+
+/*
+ # Safety
+ The zero or tagged block is live and not written during the shared borrow.
+ */
+BrookRustArpNeighborState brook_rust_networking_arp_table_has(BrookRustForeignStateView storage,
+                                                              uint8_t selector,
+                                                              uint32_t ip);
+
+/*
+ # Safety
+ The zero or tagged block is live and not written during the shared borrow.
+ */
+BrookRustArpCounts brook_rust_networking_arp_table_counts(BrookRustForeignStateView storage,
+                                                          uint8_t selector);
+
+/*
+ # Safety
+ The zero or tagged block is live and not written during this shared borrow.
+ */
+BrookRustArpIteration brook_rust_networking_arp_table_next_entry(BrookRustForeignStateView storage,
+                                                                 uint8_t selector,
+                                                                 uint32_t cursor);
 
 /*
  Whether the identify answer `identify` advertises a valid FLUSH CACHE EXT.

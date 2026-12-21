@@ -77,6 +77,7 @@ set_tests_properties(golden_digests PROPERTIES LABELS golden)
 add_golden_test(NAME golden_ahci_completion_wait MODULE ahci_completion_wait)
 add_golden_test(NAME golden_brkvol_ext2_format MODULE brkvol_ext2_format)
 add_golden_test(NAME golden_netlink_route MODULE netlink_route)
+add_golden_test(NAME golden_arp_neighbor MODULE arp_neighbor)
 add_golden_test(NAME golden_netlink_notify MODULE netlink_notify)
 add_golden_test(NAME golden_ext2_trim_plan MODULE ext2_trim_plan)
 add_golden_test(NAME golden_ext2_options MODULE ext2_options)
@@ -2093,6 +2094,10 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
+    add_host_test_rust(test_arp_neighbor_rust)
+    target_compile_options(test_arp_neighbor_rust PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_host_test_rust(test_arp_neighbor_boundary)
+    target_compile_options(test_arp_neighbor_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_netlink_route_boundary)
     target_compile_options(test_netlink_route_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The TPM command writers' refusals and uninitialized output (task #109), called directly.
@@ -2392,6 +2397,13 @@ if(TARGET brook_rust_host)
 
     # NETLINK_ROUTE replies (task #50): RouteReply::build and the notification encoders, C++ against
     # Rust through the facade (sentinel-filled replies recorded whole), then each golden.
+    add_parity_test(NAME parity_arp_neighbor
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/arp_neighbor/main.cpp"
+        DEFINITIONS BROOK_ARP_PARITY_TEST
+        GOLDEN arp_neighbor)
+    target_compile_options(parity_arp_neighbor PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/arp_neighbor"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_netlink_route
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/netlink_route/route_main.cpp"
         GOLDEN netlink_route)

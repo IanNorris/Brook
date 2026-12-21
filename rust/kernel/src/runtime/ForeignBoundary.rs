@@ -7,6 +7,9 @@
 //! one live allocation, initialized unless it is lent as an output only, and
 //! not touched by anyone else during the borrow.
 
+use super::ForeignStates::ForeignStateBlock;
+#[cfg(not(target_os = "none"))]
+use super::ForeignStates::ForeignStateView;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 
@@ -35,6 +38,10 @@ pub enum ForeignBoundaryError {
     LengthTooLarge,
     /// An output buffer shares bytes with an input buffer of the same call.
     Overlapping,
+    /// Storage has the wrong size, alignment or an invalid range.
+    InvalidStateStorage,
+    /// The storage tag belongs to a different state layout.
+    StateNotInitialized,
 }
 
 impl ForeignBytes {
@@ -209,6 +216,58 @@ impl ForeignBoundary {
         })
     }
 
+    /// Refuses an input overlapping a state block before either is borrowed.
+    pub fn state_input_disjoint(
+        state: &ForeignStateBlock,
+        input: &ForeignBytes,
+    ) -> Result<(), ForeignBoundaryError> {
+        check_range(input.pointer.addr(), input.length)?;
+        if ranges_overlap(
+            state.pointer.addr(),
+            state.length,
+            input.pointer.addr(),
+            input.length,
+        )? {
+            return Err(ForeignBoundaryError::Overlapping);
+        }
+        Ok(())
+    }
+
+    /// Refuses an output overlapping the exclusive state block.
+    pub fn state_output_disjoint(
+        state: &ForeignStateBlock,
+        output: &ForeignBytesMut,
+    ) -> Result<(), ForeignBoundaryError> {
+        check_range(output.pointer.addr(), output.length)?;
+        if ranges_overlap(
+            state.pointer.addr(),
+            state.length,
+            output.pointer.addr(),
+            output.length,
+        )? {
+            return Err(ForeignBoundaryError::Overlapping);
+        }
+        Ok(())
+    }
+
+    /// Host snapshot output must be separate from the read-only state view.
+    #[cfg(not(target_os = "none"))]
+    pub fn view_output_disjoint(
+        state: &ForeignStateView,
+        output: &ForeignBytesMut,
+    ) -> Result<(), ForeignBoundaryError> {
+        check_range(output.pointer.addr(), output.length)?;
+        if ranges_overlap(
+            state.pointer.addr(),
+            state.length,
+            output.pointer.addr(),
+            output.length,
+        )? {
+            return Err(ForeignBoundaryError::Overlapping);
+        }
+        Ok(())
+    }
+
     /// Refuses an output that shares bytes with an input of the same call,
     /// before either is converted (a `&[u8]` and a `&mut` over the same byte
     /// is undefined behaviour). This sees only the two ranges: it cannot see
@@ -255,7 +314,7 @@ impl Default for ExportFrame {
 mod tests {
     use super::{
         CheckedRange, ExportFrame, ForeignBoundary, ForeignBoundaryError, ForeignBytes,
-        ForeignBytesMut, check_range, ranges_overlap,
+        ForeignBytesMut, ForeignStateBlock, ForeignStateView, check_range, ranges_overlap,
     };
     use core::mem::MaybeUninit;
 
@@ -398,6 +457,75 @@ mod tests {
         assert_eq!(
             ranges_overlap(usize::MAX, 2, 0x1000, 1),
             Err(ForeignBoundaryError::LengthTooLarge)
+        );
+    }
+
+    #[test]
+    fn state_buffer_disjoint_checks() {
+        // Only address ranges are checked; these bytes do not form a typed state.
+        let mut bytes = [0_u8; 16];
+        let pointer = bytes.as_mut_ptr();
+        let block = ForeignStateBlock { pointer, length: 8 };
+        let view = ForeignStateView {
+            pointer: pointer.cast_const(),
+            length: 8,
+        };
+        let input = ForeignBytes {
+            pointer: pointer.cast_const(),
+            length: 1,
+        };
+        let output = ForeignBytesMut {
+            pointer: pointer.wrapping_add(7),
+            length: 2,
+        };
+        assert_eq!(
+            ForeignBoundary::state_input_disjoint(&block, &input),
+            Err(ForeignBoundaryError::Overlapping)
+        );
+        assert_eq!(
+            ForeignBoundary::state_output_disjoint(&block, &output),
+            Err(ForeignBoundaryError::Overlapping)
+        );
+        assert_eq!(
+            ForeignBoundary::view_output_disjoint(&view, &output),
+            Err(ForeignBoundaryError::Overlapping)
+        );
+        let adjacent = ForeignBytesMut {
+            pointer: pointer.wrapping_add(8),
+            length: 8,
+        };
+        let read = ForeignBytes {
+            pointer: adjacent.pointer.cast_const(),
+            length: adjacent.length,
+        };
+        assert_eq!(ForeignBoundary::state_input_disjoint(&block, &read), Ok(()));
+        assert_eq!(
+            ForeignBoundary::state_output_disjoint(&block, &adjacent),
+            Ok(())
+        );
+        assert_eq!(
+            ForeignBoundary::view_output_disjoint(&view, &adjacent),
+            Ok(())
+        );
+        let invalid = ForeignBytesMut {
+            pointer: core::ptr::null_mut(),
+            length: 1,
+        };
+        let invalid_read = ForeignBytes {
+            pointer: core::ptr::null(),
+            length: 1,
+        };
+        assert_eq!(
+            ForeignBoundary::state_input_disjoint(&block, &invalid_read),
+            Err(ForeignBoundaryError::NullWithLength)
+        );
+        assert_eq!(
+            ForeignBoundary::state_output_disjoint(&block, &invalid),
+            Err(ForeignBoundaryError::NullWithLength)
+        );
+        assert_eq!(
+            ForeignBoundary::view_output_disjoint(&view, &invalid),
+            Err(ForeignBoundaryError::NullWithLength)
         );
     }
 

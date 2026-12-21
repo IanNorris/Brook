@@ -8,6 +8,8 @@ pub mod AhciCommandPlansExports;
 #[allow(non_snake_case)]
 pub mod AhciCompletionWaitExports;
 #[allow(non_snake_case)]
+pub mod ArpNeighborExports;
+#[allow(non_snake_case)]
 pub mod AtaFlushCapabilityExports;
 #[allow(non_snake_case)]
 pub mod BrkvolExt2Exports;

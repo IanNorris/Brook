@@ -24,6 +24,8 @@ include = [
     "LogicalBlockAddress", "SectorCount", "Ext2BlockNumber", "Ext2GroupNumber", "Ext2BlockCount", "Ext2GroupCount",
     "Nanoseconds", "Microseconds",
     "Milliseconds", "TscTicks", "SecondsSinceEpoch",
+    "ArpStateBytes", "ArpStateAlignment", "ArpSmallCapacity", "ArpSmallQueueSlots", "ArpSmallPerNeighbor",
+    "ArpSmallFrameMax", "ArpLargeCapacity", "ArpLargeQueueSlots", "ArpLargePerNeighbor", "ArpLargeFrameMax",
 ]
 # Imports from C++ (runtime/KernelImports.rs, runtime/Allocator.rs) are declared by
 # their own C++ headers; repeating them here would clash with those declarations.
@@ -34,7 +36,7 @@ exclude = ["kmalloc", "kfree", "krealloc", "brook_runtime_panic",
            # Loader-only imports declared by boot_variable_inventory.cpp.
            "brook_runtime_loader_character", "brook_runtime_loader_panic",
            # Feature-gated test export, declared by kernel.cpp under BROOK_RUST_PANIC_TEST_HOOK.
-           "brook_rust_test_runtime_panic"]
+           "brook_rust_test_runtime_panic", "brook_rust_networking_arp_table_snapshot"]
 
 [parse]
 # The unit types live in brook_shared; nothing else of the dependency is exported.
