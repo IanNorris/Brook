@@ -1809,6 +1809,7 @@ target_compile_definitions(test_tpm2_seal PRIVATE
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_golden_test(NAME golden_acpi_s5_aml MODULE acpi_s5_aml)
+add_golden_test(NAME golden_acpi_tables MODULE acpi_tables)
 
 # Platform identity (PLAN quirks-12dec step 1): SMBIOS/DMI parsing, named
 # platform predicates and the boot-protocol SMBIOS handoff.
