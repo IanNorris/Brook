@@ -21,7 +21,7 @@ enum Layout : uint8_t {
     Normal, Legacy, RsdtFallback, BadRsdp, ShortRsdp, BadRoot, ShortRoot,
     BadFadt, ShortFadt, BadMadt, BadDsdt, Extended, Reduced, InvalidGas,
     BadControlLength, NoSci, DisagreeFacs, RootLimit, RootTooLong,
-    TableLimit, TableTooLong, LayoutCount
+    TableLimit, TableTooLong, RsdpLimit, RsdpTooLong, RsdtLimit, FadtSized, DuplicateRoot, LayoutCount
 };
 struct Case {
     Operation op = Init;
@@ -73,7 +73,7 @@ struct Firmware {
         std::memcpy(r.data(),"RSD PTR ",8); r[15]=2;
         Put(r,16,Rsdt,4); Put(r,20,36,4); Put(r,24,Xsdt,8);
         if(c.layout==Legacy) r[15]=0;
-        if(c.layout==RsdtFallback) Put(r,24,0,8);
+        if(c.layout==RsdtFallback || c.layout==RsdpLimit || c.layout==RsdpTooLong || c.layout==RsdtLimit) Put(r,24,0,8);
         Put(x,36,Fadt,8); Put(x,44,Madt,8);
         Put(t,36,Fadt,4); Put(t,40,Madt,4);
         Put(f,36,Facs,4); Put(f,40,Dsdt,4);
@@ -85,7 +85,7 @@ struct Firmware {
         m[44]=0; m[45]=8; m[46]=3; m[47]=2; Put(m,48,1,4);
         m[52]=4; m[53]=6; m[54]=1; m[55]=0xff; m[56]=0xff; m[57]=0xff;
         m[58]=1; m[59]=6;
-        if(c.layout==Extended || c.layout==InvalidGas || c.layout==DisagreeFacs) {
+        if(c.layout==Extended || c.layout==InvalidGas || c.layout==DisagreeFacs || c.layout==FadtSized) {
             Put(f,132,c.layout==DisagreeFacs?Facs+64:Facs,8);
             Put(f,140,Dsdt,8);
             for(auto field: {172u,184u,208u}) {
@@ -105,7 +105,25 @@ struct Firmware {
             m.resize(c.layout==TableLimit?AcpiTableReader::MaximumTableBytes:64);
             Put(m,4,c.layout==TableLimit?m.size():AcpiTableReader::MaximumTableBytes+1,4);
         }
-        Checksum(r,20,8); Checksum(r,36,32);
+        if(c.layout==RsdpLimit || c.layout==RsdpTooLong) {
+            if(c.layout==RsdpLimit)r.resize(4096);
+            Put(r,20,c.layout==RsdpLimit?4096:4097,4);
+        }
+        if(c.layout==RsdtLimit) {
+            t.resize(AcpiTableReader::MaximumRootBytes);
+            Put(t,4,t.size(),4);
+        }
+        if(c.layout==FadtSized) {
+            assert(c.offset>=36 && c.offset<=276);
+            f.resize(c.offset);
+            Put(f,4,f.size(),4);
+        }
+        if(c.layout==DuplicateRoot) {
+            x.resize(60);
+            Put(x,4,x.size(),4);
+            Put(x,52,Fadt,8);
+        }
+        Checksum(r,20,8); Checksum(r,r.size(),32);
         for(auto& region:regions) if(region.start!=Rsdp) Checksum(region.bytes,region.bytes.size(),9);
         switch(c.layout) {
         case BadRsdp:r[8]^=1;break;
@@ -231,7 +249,13 @@ void Fixtures(Visit visit) {
         visit(Case{RootEntry,Normal,index});
         visit(Case{S5Available,Normal,index});
     }
-    for(auto layout:{RootLimit,RootTooLong})visit(Case{Init,layout});
+    for(auto layout:{RootLimit,RootTooLong,RsdpLimit,RsdpTooLong,RsdtLimit})visit(Case{Init,layout});
+    visit(Case{RootEntry,DuplicateRoot,2});
+    for(auto op:{DsdtLookup,Reset,PmTimer,SleepControls,LegacyPower}) {
+        for(auto length:{36u,43u,44u,115u,116u,128u,129u,139u,140u,147u,148u,183u,184u,195u,196u,219u,220u}) {
+            Case c{op,FadtSized};c.offset=length;visit(c);
+        }
+    }
     for(auto layout:{TableLimit,TableTooLong})visit(Case{ValidTable,layout,1});
     for(unsigned region=0;region<6;++region) {
         for(auto offset:{0u,4u,8u,9u,15u,20u,24u,35u,36u,40u,44u,45u,46u,64u,89u,112u,132u,140u,172u,208u}) {
