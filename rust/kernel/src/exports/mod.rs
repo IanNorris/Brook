@@ -46,6 +46,7 @@ pub mod RuntimeExports;
 #[allow(non_snake_case)]
 pub mod SeekPositionExports;
 pub mod SignalFpStateExports;
+pub mod SmbiosDmiExports;
 #[allow(non_snake_case)]
 pub mod SsdTrimExports;
 #[allow(non_snake_case)]

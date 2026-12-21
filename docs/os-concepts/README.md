@@ -31,3 +31,4 @@ A page opens with a `Status:` line (`outline` until filled in) naming the port t
 | [Input injection](input-injection.md) | #49 (inject_parse.h, with #103) |
 | [Debug job requests](debug-job-requests.md) | #113 (debug_job_wire.h) |
 | [UEFI applications](uefi-applications.md) | #42 (brook_loader staticlib), #59 (UEFI skeleton review) |
+| [SMBIOS structure tables](smbios-structure-tables.md) | #145 (smbios_dmi.h) |

@@ -231,6 +231,7 @@
 #define BrookRustAcpiChecksumChunkBytes 256
 
 #define BrookRustMaximumCursorBytes 128
+#define BrookRustDmiFieldBytes 64
 
 /*
  Longest argument text accepted, in bytes, not counting a terminating NUL. Every debug command
@@ -1646,6 +1647,29 @@ typedef struct {
   uint32_t state_size;
   bool extended;
 } BrookRustSignalFpMetadata;
+  uint64_t table_address;
+  uint32_t table_bytes;
+  uint16_t structure_count;
+  uint8_t major;
+  uint8_t minor;
+  bool is64;
+  bool valid;
+} BrookRustSmbiosEntryOutcome;
+
+  uint8_t smbios_major;
+  uint8_t smbios_minor;
+  uint8_t bios_vendor[BrookRustDmiFieldBytes];
+  uint8_t bios_version[BrookRustDmiFieldBytes];
+  uint8_t bios_date[BrookRustDmiFieldBytes];
+  uint8_t system_vendor[BrookRustDmiFieldBytes];
+  uint8_t product_name[BrookRustDmiFieldBytes];
+  uint8_t product_version[BrookRustDmiFieldBytes];
+  uint8_t board_vendor[BrookRustDmiFieldBytes];
+  uint8_t board_name[BrookRustDmiFieldBytes];
+} BrookRustDmiInfoOutcome;
+
+  uint32_t revision;
+} BrookRustDmiRevisionOutcome;
 
 /*
  One payload's command. When `succeeded` is false the plan is the zero plan.
@@ -2673,37 +2697,41 @@ BrookRustVirtualAddress brook_rust_processes_signal_fp_user_address(BrookRustVir
  */
 bool brook_rust_processes_signal_fp_reset(BrookRustForeignBytesMut output);
 
-/*
- # Safety
  A non-null input is readable for its indicated length of initialized bytes in one live
  allocation, with no writes during the call.
- */
 BrookRustSignalFpMetadata brook_rust_processes_signal_fp_extended_metadata(BrookRustForeignBytes input,
                                                                            uint64_t features);
 
-/*
- # Safety
  The input is a live, fully initialized snapshot, not the raw saved entry image. It is readable
  for its stated length with no concurrent writes. Output is a live allocation valid for its
  stated length of writes, exclusively lent, and may be uninitialized.
- */
 bool brook_rust_processes_signal_fp_export(BrookRustForeignBytesMut output,
                                            BrookRustForeignBytes input,
                                            uint64_t features,
                                            uint32_t mxcsr_mask);
 
-/*
- # Safety
  The input is a live fully initialized snapshot, readable for its stated length with no
  concurrent writes. Output is valid for its stated length of exclusive writes in one live
  allocation and may be uninitialized. The logical frame length is separate from the snapshot.
  The caller copies the snapshot before this call.
- */
 bool brook_rust_processes_signal_fp_import(BrookRustForeignBytesMut output,
-                                           BrookRustForeignBytes input,
                                            size_t bytes,
-                                           uint64_t features,
-                                           uint32_t mxcsr_mask);
+ Non-null entry bytes are initialized and readable in one live allocation
+ for the lent length, with no writes until return.
+BrookRustSmbiosEntryOutcome brook_rust_firmware_system_management_bios_parse_entry(BrookRustForeignBytes entry);
+
+ Non-null table bytes are initialized and readable in one live allocation
+BrookRustDmiInfoOutcome brook_rust_firmware_system_management_bios_parse_table(BrookRustForeignBytes table,
+                                                                               uint16_t structure_count);
+
+ Each non-null slice is initialized, readable in one live allocation for its
+ length, and unchanged until return. Both borrows are shared.
+bool brook_rust_firmware_system_management_bios_field_is(BrookRustForeignBytes value,
+                                                         BrookRustForeignBytes expected);
+
+ Non-null version bytes are initialized and readable in one live allocation
+ for the lent length, without writes until return.
+BrookRustDmiRevisionOutcome brook_rust_firmware_system_management_bios_dell_bios_revision(BrookRustForeignBytes version);
 
 bool brook_rust_storage_trim_range_inside(BrookRustTrimRange range, BrookRustTrimRange bounds);
 

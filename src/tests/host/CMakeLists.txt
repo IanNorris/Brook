@@ -95,6 +95,7 @@ add_golden_test(NAME golden_inject_parse MODULE inject_parse)
 add_golden_test(NAME golden_debug_job_wire MODULE debug_job_wire)
 add_golden_test(NAME golden_lastlog_format MODULE lastlog_format)
 add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
+add_golden_test(NAME golden_smbios_dmi MODULE smbios_dmi)
 add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
 add_golden_test(NAME golden_panic_journal_io MODULE panic_journal_io)
 add_golden_test(NAME golden_panic_journal_pure MODULE panic_journal_pure)
@@ -2470,6 +2471,14 @@ if(TARGET brook_rust_host)
 
     # Hardware inventory text writer, name lookups and MCFG/DMAR readers (task #52): C++ against Rust
     # through the facade, then the golden (HwFormatPciFunction waits for the callback ABI, task #121).
+    add_parity_test(NAME parity_smbios_dmi
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/smbios_dmi/main.cpp"
+        GOLDEN smbios_dmi)
+    target_compile_options(parity_smbios_dmi PRIVATE
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/smbios_dmi"
+        "-iquote${BROOK_ROOT}/src/kernel/src/platform"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
     add_parity_test(NAME parity_hw_inventory_tables
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_tables/main.cpp"
         GOLDEN hw_inventory_tables)

@@ -4,3 +4,4 @@
 pub mod acpi_machine_language;
 
 pub mod acpi_tables;
+pub mod system_management_bios;
