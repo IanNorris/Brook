@@ -651,6 +651,37 @@ typedef int32_t BrookRustStrictGptResult;
 #endif // __cplusplus
 
 /*
+ Positive Linux errno values used by this IPC preview.
+ */
+enum BrookRustSysvSemError
+#ifdef __cplusplus
+  : int32_t
+#endif // __cplusplus
+ {
+  BrookRustSysvSemError_Success = 0,
+  BrookRustSysvSemError_TryAgain = 11,
+  BrookRustSysvSemError_InvalidArgument = 22,
+  BrookRustSysvSemError_FileTooLarge = 27,
+  BrookRustSysvSemError_Range = 34,
+};
+#ifndef __cplusplus
+typedef int32_t BrookRustSysvSemError;
+#endif // __cplusplus
+
+enum BrookRustSysvSemPreviewState
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
+  BrookRustSysvSemPreviewState_Ready,
+  BrookRustSysvSemPreviewState_Wait,
+  BrookRustSysvSemPreviewState_Error,
+};
+#ifndef __cplusplus
+typedef uint8_t BrookRustSysvSemPreviewState;
+#endif // __cplusplus
+
+/*
  Outcome of checking a response; the numbers match the C++ `TpmResult` enumerators this code uses.
  */
 enum BrookRustTpmResult
@@ -1445,6 +1476,14 @@ typedef struct {
   bool header_decoded;
   BrookRustStrictGptResult result;
 } BrookRustStrictGptHeaderOutcome;
+
+typedef struct {
+  BrookRustSysvSemPreviewState state;
+  BrookRustSysvSemError error;
+  uint16_t value;
+  int32_t adjustment;
+  bool wait_zero;
+} BrookRustSysvSemOperationOutcome;
 
 /*
  A response's advertised size and whether it is acceptable. `size` is zero when the buffer was
@@ -2357,6 +2396,15 @@ BrookRustStrictGptResult brook_rust_storage_strict_gpt_check_copies(BrookRustStr
                                                                     BrookRustForeignBytes first_entries,
                                                                     BrookRustStrictGptHeader second,
                                                                     BrookRustForeignBytes second_entries);
+
+uint64_t brook_rust_processes_sysv_sem_wake_tick(uint64_t deadline, uint64_t now, uint64_t tick);
+
+BrookRustSysvSemError brook_rust_processes_sysv_sem_validate_value(uint16_t value);
+
+BrookRustSysvSemOperationOutcome brook_rust_processes_sysv_sem_preview_operation(uint16_t current,
+                                                                                 int32_t adjustment,
+                                                                                 int16_t delta,
+                                                                                 uint16_t flags);
 
 bool brook_rust_security_tpm_wire_allowed_property(uint32_t value);
 

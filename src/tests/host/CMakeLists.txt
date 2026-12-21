@@ -2124,6 +2124,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     add_host_test_rust(test_rust_units_header)
     add_host_test_rust(test_memfd_seek_boundary)
     target_compile_options(test_memfd_seek_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_host_test_rust(test_sysv_sem_ops_boundary)
+    target_compile_options(test_sysv_sem_ops_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_mqueue_order_boundary)
     target_compile_options(test_mqueue_order_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
@@ -2480,6 +2482,10 @@ if(TARGET brook_rust_host)
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/seek_position/main.cpp"
         GOLDEN seek_position)
     target_compile_options(parity_seek_position PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_parity_test(NAME parity_sysv_sem_ops
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/sysv_sem_ops/main.cpp"
+        GOLDEN sysv_sem_ops)
+    target_compile_options(parity_sysv_sem_ops PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_posix_mqueue_order
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/posix_mqueue_order/main.cpp"
         GOLDEN posix_mqueue_order)

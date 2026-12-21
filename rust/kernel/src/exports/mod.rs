@@ -48,4 +48,6 @@ pub mod SsdTrimExports;
 #[allow(non_snake_case)]
 pub mod StrictGptInventoryExports;
 #[allow(non_snake_case)]
+pub mod SysvSemOpsExports;
+#[allow(non_snake_case)]
 pub mod TpmWireExports;
