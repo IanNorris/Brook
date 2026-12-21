@@ -2485,6 +2485,8 @@ if(DEFINED ENV{BROOK_CARGO})
     # The gate's host-test rule: one rerun of failures, FLAKY versus REGRESSION, verbose logs kept.
     add_test(NAME rust_gate_ctest_controls COMMAND "${Python3_EXECUTABLE}" -B
         "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_gate_ctest.py")
+    add_test(NAME rust_loader_inventory_controls COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_loader_qemu_controls.py")
     # Net smoke fixture controls: real ext2 images and a local stand-in for QEMU.
     add_test(NAME rust_gate_net_smoke_controls COMMAND "${Python3_EXECUTABLE}" -B
         "${BROOK_ROOT}/src/tests/test_check_scripts/test_rust_gate_net_smoke.py")

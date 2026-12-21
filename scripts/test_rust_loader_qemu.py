@@ -11,7 +11,65 @@ import tempfile
 import time
 
 
-def boot(loader, panic):
+Greeting = "Brook Rust inventory loader ready"
+PanicStop = "Rust inventory loader panic"
+InventoryStop = "No GOP framebuffer available"
+BootTimeoutSeconds = 30
+# In the #41 timeout OVMF was still at this exact terminal initialization
+# prefix. Both successful variants on the same firmware emit this prefix
+# followed by BdsDxe: loading/starting Boot... before entering the loader.
+# Only a live guest stopped at this prefix is eligible for one fresh attempt.
+# Any other bytes (including firmware boot progress), exit or loader failure
+# remain a hard failure. A changed firmware prelude therefore fails closed.
+PreBootSerial = (
+    b"\x1b[2J\x1b[001;001H\x1b[=3h\x1b[2J\x1b[001;001H\x1b[2J\x1b[001;001H"
+    b"\x1b[8;056;240t\x1b[2J\x1b[001;001H"
+)
+
+
+class FirmwareStartupStall(RuntimeError):
+    """Timed out at the observed firmware-only terminal initialization."""
+
+
+def qemu_command(disk, variables, serial):
+    # Explicitly register the single SATA boot disk in fw_cfg. With an
+    # implicit -drive OVMF had to discover its default boot option.
+    return [
+        "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
+        "-m", "512M", "-nodefaults", "-display", "none", "-no-reboot", "-nic", "none",
+        "-drive", "if=pflash,format=raw,readonly=on,file=" + os.environ["OVMF_CODE"],
+        "-drive", f"if=pflash,format=raw,file={variables}",
+        "-drive", f"if=none,id=inventory,format=raw,file={disk}",
+        "-device", "ide-hd,drive=inventory,bus=ide.0,bootindex=1",
+        "-boot", "strict=on", "-serial", f"file:{serial}",
+    ]
+
+
+def check_serial(output, panic):
+    stop = PanicStop if panic else InventoryStop
+    unexpected = InventoryStop if panic else PanicStop
+    if unexpected in output:
+        raise RuntimeError(f"unexpected panic result: {output[-600:]}")
+    if stop not in output:
+        return False
+    if output.count(Greeting) != 1 or output.index(Greeting) > output.index(stop):
+        raise RuntimeError(f"missing or misplaced greeting: {output[-600:]}")
+    return True
+
+
+def boot_failure(output, returncode):
+    if returncode is None and output == PreBootSerial:
+        return FirmwareStartupStall(f"OVMF stalled before BDS boot selection: {output!r}")
+    phase = "timed out" if returncode is None else f"exited ({returncode})"
+    return RuntimeError(f"guest {phase}: {output[-600:] if output else 'no serial output'}")
+
+
+def check_report(report):
+    if not report.startswith(b"BRKBOOTV1\n") or not report.endswith(b"END\n"):
+        raise RuntimeError("incomplete boot variable inventory")
+
+
+def boot_once(loader, panic):
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory)
         disk = scratch / "inventory.img"
@@ -25,40 +83,44 @@ def boot(loader, panic):
         subprocess.run(["mcopy", "-i", disk, loader, "::/EFI/BOOT/BOOTX64.EFI"], check=True)
         # ConOut goes to the serial console. Without a display Brook stops
         # after inventory, before trying to load a kernel.
-        command = [
-            "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
-            "-m", "512M", "-nodefaults", "-display", "none", "-no-reboot", "-nic", "none",
-            "-drive", "if=pflash,format=raw,readonly=on,file=" + os.environ["OVMF_CODE"],
-            "-drive", f"if=pflash,format=raw,file={variables}",
-            "-drive", f"format=raw,file={disk}", "-serial", f"file:{serial}",
-        ]
-        greeting = "Brook Rust inventory loader ready"
-        failure = "Rust inventory loader panic"
-        stop = failure if panic else "No GOP framebuffer available"
-        deadline = time.monotonic() + 30
-        with subprocess.Popen(command) as guest:
+        start = time.monotonic()
+        deadline = start + BootTimeoutSeconds
+        with subprocess.Popen(qemu_command(disk, variables, serial)) as guest:
             try:
                 while guest.poll() is None and time.monotonic() < deadline:
-                    output = serial.read_text(errors="replace") if serial.exists() else ""
-                    if stop in output:
-                        if output.count(greeting) != 1 or output.index(greeting) > output.index(stop):
-                            raise RuntimeError(f"missing or misplaced greeting: {output[-600:]}")
-                        if (failure in output) != panic:
-                            raise RuntimeError(f"unexpected panic result: {output[-600:]}")
-                        print(f"{loader}: {greeting} -> {stop}", flush=True)
+                    raw_output = serial.read_bytes() if serial.exists() else b""
+                    if check_serial(raw_output.decode(errors="replace"), panic):
+                        stop = PanicStop if panic else InventoryStop
+                        print(f"{loader} OVMF serial: {raw_output[-600:]!r}", flush=True)
+                        print(f"{loader}: {Greeting} -> {stop} ({time.monotonic() - start:.2f}s)", flush=True)
                         break
                     time.sleep(0.1)
                 else:
-                    raise RuntimeError(f"guest exited or timed out: {serial.read_bytes()[-600:] if serial.exists() else 'no serial output'}")
+                    output = serial.read_bytes() if serial.exists() else b""
+                    raise boot_failure(output, guest.poll())
             finally:
                 guest.terminate()
-                guest.wait(timeout=10)
+                try:
+                    guest.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    guest.kill()
+                    guest.wait()
 
         if not panic:
             report = subprocess.check_output(["mtype", "-i", disk, "::/RECOVERY/BOOTVARS.TXT"])
-            if not report.startswith(b"BRKBOOTV1\n") or not report.endswith(b"END\n"):
-                raise RuntimeError("incomplete boot variable inventory")
+            check_report(report)
             print("Boot variable report saved", flush=True)
+
+
+def boot(loader, panic):
+    try:
+        boot_once(loader, panic)
+    except FirmwareStartupStall as stall:
+        # No loader was observed entering the test. The first guest is stopped
+        # and both its disk and variable store are gone; only this one narrowly
+        # classified pre-test failure permits a second attempt.
+        print(f"{loader}: {stall}; retrying once with fresh disk and variable store", flush=True)
+        boot_once(loader, panic)
 
 
 def check(inventory, panic_test):
