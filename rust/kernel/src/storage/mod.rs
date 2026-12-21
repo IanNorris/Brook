@@ -2,4 +2,5 @@
 #![forbid(unsafe_code)]
 
 pub mod ahci_commands;
+pub mod partitions;
 pub mod trim;

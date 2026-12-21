@@ -9,6 +9,11 @@
 //! lengths, and a slice of any other length is refused with the same result as a missing buffer.
 #![forbid(unsafe_code)]
 
+use super::MbrLayout::{
+    MbrBootFlagOffset, MbrEntriesOffset, MbrEntryBytes, MbrEntryCount, MbrFirstSectorOffset,
+    MbrProtectiveType, MbrSectorBytes, MbrSectorCountOffset, MbrTypeOffset, MbrUnusedType,
+    has_signature,
+};
 use crate::units::LogicalBlockAddress::LogicalBlockAddress;
 use crate::units::SectorCount::SectorCount;
 use crate::utilities::checksums::Crc32::{self, Crc32Initial, crc32_update};
@@ -65,15 +70,6 @@ const PartitionUniqueOffset: usize = 16;
 const PartitionFirstOffset: usize = 32;
 const PartitionLastOffset: usize = 40;
 const PartitionReservedOffset: usize = 128;
-/// Protective MBR layout.
-const MbrSignatureOffsets: [(usize, u8); 2] = [(510, 0x55), (511, 0xaa)];
-const MbrEntriesOffset: usize = 446;
-const MbrEntryBytes: usize = 16;
-const MbrEntryCount: usize = 4;
-const MbrTypeOffset: usize = 4;
-const MbrFirstSectorOffset: usize = 8;
-const MbrSectorCountOffset: usize = 12;
-const MbrProtectiveType: u8 = 0xee;
 /// A protective entry covers LBA 1 through the end of the disk, saturating at 32 bits.
 const MbrProtectiveFirstSector: u32 = 1;
 const MbrLengthSaturation: u64 = 0xffff_ffff;
@@ -196,12 +192,7 @@ pub fn protective_mbr(mbr: Option<&[u8]>, sectors: SectorCount) -> StrictMbrResu
         return StrictMbrResult::Invalid;
     };
     let sectors = sectors.get();
-    if mbr.len() != HeaderSectorBytes
-        || sectors < MinimumSectorsForMbr
-        || MbrSignatureOffsets
-            .iter()
-            .any(|&(offset, expected)| byte_at(mbr, offset) != expected)
-    {
+    if mbr.len() != MbrSectorBytes || sectors < MinimumSectorsForMbr || !has_signature(mbr) {
         return StrictMbrResult::Invalid;
     }
     let mut protective = 0u32;
@@ -211,7 +202,7 @@ pub fn protective_mbr(mbr: Option<&[u8]>, sectors: SectorCount) -> StrictMbrResu
     for slot in 0..MbrEntryCount {
         let start = MbrEntriesOffset + slot * MbrEntryBytes;
         let kind = byte_at(mbr, start + MbrTypeOffset);
-        if kind == 0 {
+        if kind == MbrUnusedType {
             if !all_zero(mbr, start, start + MbrEntryBytes) {
                 return StrictMbrResult::Invalid;
             }
@@ -222,7 +213,7 @@ pub fn protective_mbr(mbr: Option<&[u8]>, sectors: SectorCount) -> StrictMbrResu
             continue;
         }
         protective += 1;
-        let boot_flag = byte_at(mbr, start);
+        let boot_flag = byte_at(mbr, start + MbrBootFlagOffset);
         if boot_flag != 0
             || little_endian_32(mbr, start + MbrFirstSectorOffset) != MbrProtectiveFirstSector
             || u64::from(little_endian_32(mbr, start + MbrSectorCountOffset)) != maximum_length

@@ -94,6 +94,8 @@
  */
 #define BrookRustPciFormatFinished 1
 
+#define BrookRustMbrPrimaryOutputBytes 64
+
 /*
  The most interfaces one build answers from. Every caller passes at most `NET_MAX_IFS + 1`
  views (four registered interfaces and lo; syscall_netlink.inc, syscall_socket.cpp), into
@@ -1171,6 +1173,17 @@ typedef struct {
 } BrookRustLastLogDecoded;
 
 /*
+ The early failures preserve both caller outputs. A late end-overflow preserves the
+ computed physical offset and amount, as in the original C++ reference.
+ */
+typedef struct {
+  BrookRustByteCount physical;
+  BrookRustByteCount amount;
+  bool computed;
+  bool succeeded;
+} BrookRustPartitionIoOutcome;
+
+/*
  A reply's state between calls. All zero is the empty reply. Only values an export returned
  may be handed back.
  */
@@ -1958,6 +1971,22 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  The slot (0 or 1) that `sequence` is written to.
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
+
+/*
+ # Safety
+ Non-null sector is a live allocation readable for its stated length of initialized bytes,
+ with no concurrent writes throughout the call. Non-null output is one live allocation valid
+ for its indicated length of exclusive writes, and the bytes may be uninitialized.
+ */
+int32_t brook_rust_storage_mbr_partitions(BrookRustForeignBytes sector,
+                                          BrookRustSectorCount disk,
+                                          BrookRustForeignBytesMut output);
+
+BrookRustPartitionIoOutcome brook_rust_storage_partition_io_span(BrookRustByteCount start,
+                                                                 BrookRustByteCount size,
+                                                                 BrookRustByteCount offset,
+                                                                 BrookRustByteCount requested,
+                                                                 uint8_t same_output);
 
 /*
  Answers the NETLINK_ROUTE request batch in `requests` into the reply in `output`, continuing

@@ -2128,6 +2128,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     target_compile_options(test_brkvol_ext2_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The last-log encode export's refusals and uninitialized output (task #53, the out-buffer
     # example #104), called directly; valid inputs are covered by parity_lastlog_format.
+    add_host_test_rust(test_partition_bounds_boundary)
+    target_compile_options(test_partition_bounds_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
@@ -2382,6 +2384,10 @@ if(TARGET brook_rust_host)
 
     # Strict GPT validation, the first twin (task #54): the C++ copy stays (the bootloader includes it)
     # so this parity test is permanent and keeps its compare mode.
+    add_parity_test(NAME parity_partition_bounds
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/partition_bounds/main.cpp"
+        GOLDEN partition_bounds)
+    target_compile_options(parity_partition_bounds PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_strict_gpt_inventory
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/strict_gpt_inventory/main.cpp"
         GOLDEN strict_gpt_inventory)
