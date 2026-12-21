@@ -92,6 +92,7 @@ add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
 add_golden_test(NAME golden_panic_journal_io MODULE panic_journal_io)
 add_golden_test(NAME golden_panic_journal_pure MODULE panic_journal_pure)
 add_golden_test(NAME golden_large_ext2_geometry MODULE large_ext2_geometry)
+add_golden_test(NAME golden_volume_probe MODULE volume_probe)
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     set(GLASS_STRESS_SOURCES "${BROOK_ROOT}/tools/brook-glass-stress-pkg")
