@@ -641,16 +641,18 @@ mod tests {
             if sequence == 0 {
                 sector.fill(42);
             } else {
-                PanicJournalSlot {
-                    sequence,
-                    bytes: payload.len() as u32,
-                    checksum: crc32(&payload),
-                    valid: 1,
-                    recognized: 1,
-                    blank: 0,
-                }
-                .encode(&mut sector)
-                .unwrap();
+                assert!(
+                    PanicJournalSlot {
+                        sequence,
+                        bytes: payload.len() as u32,
+                        checksum: crc32(&payload),
+                        valid: 1,
+                        recognized: 1,
+                        blank: 0,
+                    }
+                    .encode(&mut sector)
+                    .is_some()
+                );
             }
             step = advance(step.cursor, &mut sector, &[], &mut output);
         }
