@@ -205,12 +205,13 @@ fn group_free_inodes(layout: &BrkvolExt2Layout, group: u32) -> u32 {
 /// The layout checks the C++ `ValidateBrkvolLayout` makes, plus two more. Plan-produced layouts
 /// always pass all of them.
 /// - The descriptor table must fit its blocks. The C++ wrote past the table's blocks into the rest
-///   of the caller's scratch, which is undefined behaviour once the scratch ends.
-/// - Each group must lie inside the volume and hold its metadata within one group. This one is a
-///   declared deviation (D1 in src/tests/rust_parity/brkvol_ext2_format/main.cpp), not undefined
-///   behaviour: for a group starting past the end, or metadata longer than a group, the C++ wrapped
-///   its free counts and wrote past the volume or set bitmap bits beyond one block. Rust refuses
-///   such a layout before the first write.
+///   of the caller's scratch, which is undefined behaviour once the write crosses the scratch's end.
+/// - Each group's span (end minus first block, wrapping, with the end clamped to the volume) and its
+///   metadata must each be at most one group. The span wraps only for a group that starts strictly
+///   past the end of the volume; a group starting exactly at the end has span 0 and passes, as in the
+///   C++. This one is a declared deviation (D1 in src/tests/rust_parity/brkvol_ext2_format/main.cpp),
+///   not undefined behaviour: the C++ wrapped its free counts and wrote past the volume or set
+///   bitmap bits beyond one block. Rust refuses such a layout before the first write.
 fn validate(layout: &BrkvolExt2Layout, scratch_blocks: u32) -> bool {
     let descriptor_blocks = u64::from(layout.descriptor_blocks.get());
     if u64::from(scratch_blocks) < ScratchWorkingBlocks + descriptor_blocks {
