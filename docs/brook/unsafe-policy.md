@@ -12,7 +12,7 @@ Contents:
 4. `runtime/ForeignBoundary.rs`: pointers in, slices out
 5. Exports: value and pointer-bearing
 6. Callbacks
-7. Stateful C++ classes: the state-block facade
+7. Stateful C++ classes: state-block and value-state facades
 8. `memory/RawMemoryAccess.rs` (skeleton API)
 9. The SAFETY comment template
 10. Registry, fingerprints, votes and retirement
@@ -368,9 +368,11 @@ For the C++ templates that take a callable (`TrimVisitPayloads<Submit>`,
   call (or read a `ForeignBytesMut` one). This is part of every
   callback-bearing facade's contract (ForEach is the case that matters).
 
-## 7. Stateful C++ classes: the state-block facade
+## 7. Stateful C++ classes: state-block and value-state facades
 
-For ArpNeighborTable and RouteReply (and later any stateful module):
+### State-block facade
+
+For ArpNeighborTable and other stateful modules using a state block:
 
 - **C++ owns the storage, Rust owns the contents.** The facade class keeps
   its public C++ surface and holds an aligned byte block, zeroed by a
@@ -464,16 +466,40 @@ For ArpNeighborTable and RouteReply (and later any stateful module):
   `void* context`) are kept as `OpaqueContext(usize)`: Rust stores and returns
   them and never dereferences them, so the "no pointers" rule holds and no
   unsafe is involved.
-- **Caller buffers are never state.** RouteReply writes into a caller buffer
-  (`uint8_t* bytes`, netlink_route.h:40-51; stack-lived, e.g.
-  syscall_netlink.inc:111 and syscall_socket.cpp:57). The buffer travels
-  as `ForeignBytesMut` on **every** call; the state block holds only the
-  offsets and flags (`used`, the message boundaries, `failed`), whose zero
-  value is the empty reply. The same rule applies to any class holding a
-  pointer into memory it does not own.
+- **Caller buffers are never state.** Any class holding a pointer into memory
+  it does not own lends that buffer separately on each call through the
+  appropriate `ForeignBytes` or `ForeignBytesMut`. State holds only values
+  such as offsets and flags. This rule applies to both facade patterns.
 - **Heap handles** (`brook_rust_<...>_create` / `_destroy`, Rust allocates
   and frees) are used only when C++ cannot know the size or the object is
   heap-lived anyway; never for constant-initialized globals.
+
+### Value-state facade
+
+Fable's ruling N1004 on #50 approves a second convention. C++ keeps a
+plain state value matching Rust's `repr(C)` type, passes it by value to
+Rust, and stores the state returned by each updating call. All five
+conditions must hold:
+
+1. State consists of pointer-free plain integers, with inbound flags as
+   `u8`, and occupies at most 256 bytes.
+2. Rust validates the incoming state on every entry against that call's
+   parameters. Refused state fails closed.
+3. Rust never reads memory on the strength of the state. Output uses
+   write-only, slice-bounded `MaybeUninit` bytes. Forged state cannot cause
+   Rust undefined behavior, and its effects are limited to those already
+   possible through the original C++ members.
+4. The original C++ class was copyable and was neither a
+   constant-initialized nor a lock-shared global. Such globals, including
+   ArpNeighborTable, keep the state-block facade.
+5. A facade mutation test must kill a mutant that drops the returned state.
+
+RouteReply (#50) uses this pattern, with a 144-byte `RouteReplyProgress`
+containing offsets and flags. The caller buffer is lent separately per call
+as `ForeignBytesMut`. `ReplyFraming::resume` checks progress and `refused()`
+produces failed state. Plan-then-write over a `ReplySink` is the approved
+form for multi-message encoders. Under N1004 the usual 256-byte plan cap has an exception for plans
+containing by-value state, up to 512 bytes total with a const size assertion.
 
 ## 8. `memory/RawMemoryAccess.rs` (skeleton API)
 

@@ -390,19 +390,44 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   type per signature in `ForeignCallbacks.rs`, its lifetime bound to the
   export's local `ExportFrame`; category code takes closures; no re-entry and
   no mutation of lent buffers from inside a callback.
-- Stateful classes (planned with `ForeignStates.rs`, not yet in the tree): C++ owns an aligned byte block of `<Type>StateBytes` /
-  `<Type>StateAlignment`, zeroed by a `constexpr` constructor (constant
-  initialization kept, no Rust during static init), with copy and move
-  deleted. The all-zero block is the valid empty state (sealed
-  `unsafe trait ForeignStateType`). Rust owns the contents as a tagged
-  `ForeignState<T>`: the tag is read raw first, published last on first
-  mutable use, built from an explicit per-type literal and `LayoutRevision` (bumped on any
-  incompatible change; offsets pinned by a test), never reset. The block crosses as
-  `ForeignStateBlock` (or `ForeignStateView` for const methods), never as a
-  byte slice; construction parameters (ARP timing) stay C++ members passed
-  per call. The facade holds the
-  serializing lock. Caller buffers (RouteReply) are lent per call, never
-  stored.
+- Stateful classes use the state-block or value-state facade (see
+  [unsafe policy, section 7](../docs/brook/unsafe-policy.md#7-stateful-c-classes-state-block-and-value-state-facades)).
+  Caller buffers are lent separately per call and never stored in the state.
+
+  - State-block facade (planned with `ForeignStates.rs`, not yet in the
+    tree): C++ owns an aligned byte block of `<Type>StateBytes` /
+    `<Type>StateAlignment`, zeroed by a `constexpr` constructor (constant
+    initialization kept, no Rust during static init), with copy and move
+    deleted. The all-zero block is the valid empty state (sealed
+    `unsafe trait ForeignStateType`). Rust owns the contents as a tagged
+    `ForeignState<T>`: the tag is read raw first, published last on first
+    mutable use, built from an explicit per-type literal and `LayoutRevision`
+    (bumped on any incompatible change; offsets pinned by a test), never
+    reset. The block crosses as `ForeignStateBlock` (or `ForeignStateView`
+    for const methods), never as a byte slice. Construction parameters (ARP
+    timing) stay C++ members passed per call. The facade holds the
+    serializing lock.
+  - Value-state facade (RouteReply, Fable N1004 on #50): the C++ facade
+    keeps a state value matching Rust's `repr(C)` type, passes it by value
+    and stores the state returned by each updating call. All five conditions
+    must hold:
+
+    1. Pointer-free plain integer state, with `u8` inbound flags, at most
+       256 bytes.
+    2. Validate the state on every entry against the call's parameters and
+       fail closed if refused.
+    3. Never read memory on the strength of the state. Use write-only,
+       slice-bounded `MaybeUninit` output so forged state cannot cause Rust
+       undefined behavior and its effects are limited to those possible
+       through the original C++ members.
+    4. The original C++ class was copyable and was neither a
+       constant-initialized nor a lock-shared global. Such globals (ARP)
+       keep the state-block facade.
+    5. Kill a facade mutant that drops the returned state.
+
+    For multi-message encoders, N1004 approves plan-then-write over a
+    `ReplySink`. A plan containing by-value state is exempt from the normal
+    256-byte plan cap, up to 512 bytes total with a const size assertion.
 - No floats in FFI. Enums as `u32` with explicit values, decoded by
   `TryFrom`. Unit types are `repr(transparent)`. Mirrored layouts are size-
   and offset-asserted on both sides.
