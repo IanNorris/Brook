@@ -389,6 +389,37 @@ enum BrookRustAcpiS5Result
 typedef int32_t BrookRustAcpiS5Result;
 #endif // __cplusplus
 
+enum BrookRustAhciWaitRequest
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
+  BrookRustAhciWaitRequest_ReadTicks,
+  BrookRustAhciWaitRequest_ReadNanoseconds,
+  BrookRustAhciWaitRequest_ReadCommandIssue,
+  BrookRustAhciWaitRequest_ReadMode,
+  BrookRustAhciWaitRequest_Pause,
+  BrookRustAhciWaitRequest_Sleep,
+  BrookRustAhciWaitRequest_Yield,
+  BrookRustAhciWaitRequest_Finished,
+};
+#ifndef __cplusplus
+typedef uint32_t BrookRustAhciWaitRequest;
+#endif // __cplusplus
+
+enum BrookRustAhciWaitResult
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
+  BrookRustAhciWaitResult_Complete,
+  BrookRustAhciWaitResult_Timeout,
+  BrookRustAhciWaitResult_Absent,
+};
+#ifndef __cplusplus
+typedef uint32_t BrookRustAhciWaitResult;
+#endif // __cplusplus
+
 /*
  What a superblock classification concluded. The values follow the C++ enum order.
  */
@@ -647,6 +678,28 @@ typedef struct {
   bool interrupts_usable;
 } BrookRustAhciHealthOutcome;
 
+typedef uint64_t BrookRustNanoseconds;
+
+typedef struct {
+  uint64_t start_tick;
+  BrookRustNanoseconds start_nanoseconds;
+  uint64_t timeout_ticks;
+  BrookRustNanoseconds spin_nanoseconds;
+  uint64_t maximum_polls;
+  uint64_t polls;
+  uint32_t spins;
+  uint32_t sleeps;
+  uint32_t yields;
+  uint32_t phase;
+  uint8_t spun_out;
+} BrookRustAhciWaitCursor;
+
+typedef struct {
+  BrookRustAhciWaitCursor cursor;
+  BrookRustAhciWaitRequest request;
+  BrookRustAhciWaitResult result;
+} BrookRustAhciWaitStep;
+
 typedef uint32_t BrookRustExt2BlockCount;
 
 typedef uint32_t BrookRustExt2GroupCount;
@@ -744,8 +797,6 @@ typedef struct {
 } BrookRustDebugJobDecoded;
 
 typedef int64_t BrookRustSecondsSinceEpoch;
-
-typedef uint64_t BrookRustNanoseconds;
 
 /*
  A decoded timestamp. When `succeeded` is false the other fields are zero and the caller keeps
@@ -1290,6 +1341,13 @@ BrookRustAhciHealthOutcome brook_rust_storage_ahci_commands_irq_health_record(ui
                                                                               uint8_t interrupted,
                                                                               uint8_t timed_out,
                                                                               uint8_t completed);
+
+BrookRustAhciWaitStep brook_rust_storage_ahci_commands_wait_begin(uint64_t timeout_ticks,
+                                                                  uint64_t spin_nanoseconds,
+                                                                  uint64_t maximum_polls);
+
+BrookRustAhciWaitStep brook_rust_storage_ahci_commands_wait_advance(BrookRustAhciWaitCursor cursor,
+                                                                    uint64_t answer);
 
 /*
  Whether the identify answer `identify` advertises a valid FLUSH CACHE EXT.

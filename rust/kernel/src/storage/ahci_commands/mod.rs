@@ -4,6 +4,8 @@
 #[allow(non_snake_case)]
 pub mod AhciCommandPlan;
 #[allow(non_snake_case)]
+pub mod AhciCompletionWait;
+#[allow(non_snake_case)]
 pub mod AhciInterruptHealth;
 #[allow(non_snake_case)]
 pub mod AhciWriteAdmission;
