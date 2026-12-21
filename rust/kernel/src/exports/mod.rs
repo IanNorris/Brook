@@ -43,6 +43,7 @@ pub mod PanicJournalIoExports;
 pub mod RuntimeExports;
 #[allow(non_snake_case)]
 pub mod SeekPositionExports;
+pub mod SignalFpStateExports;
 #[allow(non_snake_case)]
 pub mod SsdTrimExports;
 #[allow(non_snake_case)]

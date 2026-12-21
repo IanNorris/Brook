@@ -285,6 +285,9 @@
 #define BrookRustHardwareAddressBytes 6
 
 #define BrookRustMqueueMaximumMessages 10
+#define BrookRustSignalFpImageBytes 1088
+
+#define BrookRustSignalFpImageAlignment 64
 
 /*
  Version of the generated interface header; returned by `brook_rust_runtime_abi_version`.
@@ -1397,6 +1400,11 @@ typedef struct {
   BrookRustByteCount position;
   bool succeeded;
 } BrookRustSeekPositionOutcome;
+typedef uint64_t BrookRustVirtualAddress;
+
+  uint32_t state_size;
+  bool extended;
+} BrookRustSignalFpMetadata;
 
 /*
  One payload's command. When `succeeded` is false the plan is the zero plan.
@@ -1536,8 +1544,6 @@ typedef struct {
  Callback shape used by every callback-bearing export: opaque context plus a named status.
  */
 typedef int32_t (*BrookRustAbiProofCallback)(void *context, uint32_t value);
-
-typedef uint64_t BrookRustVirtualAddress;
 
 typedef uint64_t BrookRustVideoMemoryPhysicalAddress;
 
@@ -2289,6 +2295,37 @@ int32_t brook_rust_runtime_selftest(void);
 
 BrookRustSeekPositionOutcome brook_rust_file_systems_seek_position(BrookRustByteCount base,
                                                                    int64_t delta);
+size_t brook_rust_processes_signal_fp_state_size(uint64_t features);
+
+BrookRustVirtualAddress brook_rust_processes_signal_fp_user_address(BrookRustVirtualAddress frame,
+                                                                    BrookRustByteCount bytes);
+
+/*
+ # Safety
+ A non-null output points into one live allocation valid for its indicated length of writes,
+ exclusively lent for this call. The bytes may be uninitialized.
+ */
+bool brook_rust_processes_signal_fp_reset(BrookRustForeignBytesMut output);
+
+ A non-null input is readable for its indicated length of initialized bytes in one live
+ allocation, with no writes during the call.
+BrookRustSignalFpMetadata brook_rust_processes_signal_fp_extended_metadata(BrookRustForeignBytes input,
+                                                                           uint64_t features);
+
+ The input is a live, fully initialized snapshot, not the raw saved entry image. It is readable
+ for its stated length with no concurrent writes. Output is a live allocation valid for its
+ stated length of writes, exclusively lent, and may be uninitialized.
+bool brook_rust_processes_signal_fp_export(BrookRustForeignBytesMut output,
+                                           BrookRustForeignBytes input,
+                                           uint64_t features,
+                                           uint32_t mxcsr_mask);
+
+ The input is a live fully initialized snapshot, readable for its stated length with no
+ concurrent writes. Output is valid for its stated length of exclusive writes in one live
+ allocation and may be uninitialized. The logical frame length is separate from the snapshot.
+ The caller copies the snapshot before this call.
+bool brook_rust_processes_signal_fp_import(BrookRustForeignBytesMut output,
+                                           size_t bytes,
 
 bool brook_rust_storage_trim_range_inside(BrookRustTrimRange range, BrookRustTrimRange bounds);
 

@@ -2141,6 +2141,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # example #104), called directly; valid inputs are covered by parity_lastlog_format.
     add_host_test_rust(test_partition_bounds_boundary)
     target_compile_options(test_partition_bounds_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_host_test_rust(test_signal_fp_state_boundary)
+    target_compile_options(test_signal_fp_state_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
@@ -2325,6 +2327,10 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ahci_command_plans PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ahci_command_plans")
     add_golden_test(NAME golden_ahci_command_plans MODULE ahci_command_plans)
+    add_parity_test(NAME parity_signal_fp_state
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/signal_fp_state/main.cpp"
+        GOLDEN signal_fp_state)
+    target_compile_options(parity_signal_fp_state PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_ahci_completion_wait
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ahci_completion_wait/main.cpp"
         GOLDEN ahci_completion_wait)
