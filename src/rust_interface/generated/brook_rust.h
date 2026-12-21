@@ -487,25 +487,6 @@ typedef int32_t BrookRustExt2HeaderState;
 #endif // __cplusplus
 
 /*
- Where the walk stands between calls.
- */
-enum BrookRustExt2TrimPhase
-#ifdef __cplusplus
-  : uint8_t
-#endif // __cplusplus
- {
-  BrookRustExt2TrimPhase_Start = 0,
-  BrookRustExt2TrimPhase_AwaitingSuperblock = 1,
-  BrookRustExt2TrimPhase_AwaitingDescriptor = 2,
-  BrookRustExt2TrimPhase_AwaitingBitmap = 3,
-  BrookRustExt2TrimPhase_AwaitingEmitAck = 4,
-  BrookRustExt2TrimPhase_Finished = 5,
-};
-#ifndef __cplusplus
-typedef uint8_t BrookRustExt2TrimPhase;
-#endif // __cplusplus
-
-/*
  What the caller does next.
  */
 enum BrookRustExt2TrimAction
@@ -1022,10 +1003,11 @@ typedef struct {
 } BrookRustFreeRunCursor;
 
 /*
- The walk's state, carried by value from call to call. Plain data only.
+ The walk's state, carried by value from call to call. The phase and pass flag are integers
+ because the caller returns this cursor to Rust; `advance` validates them before using it.
  */
 typedef struct {
-  BrookRustExt2TrimPhase phase;
+  uint32_t phase;
   BrookRustTrimRange partition;
   uint32_t minimum_blocks;
   BrookRustExt2BlockCount blocks;
@@ -1034,7 +1016,7 @@ typedef struct {
   BrookRustExt2BlockCount descriptor_blocks;
   uint32_t inodes_per_group;
   uint32_t expected_free;
-  bool second_pass;
+  uint8_t second_pass;
   uint32_t group;
   uint64_t free_blocks;
   BrookRustExt2TrimGroup plan;

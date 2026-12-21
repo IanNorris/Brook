@@ -32,8 +32,8 @@ const DescriptorBytes: u32 = ClassicProfile::DescriptorBytes as u32;
 const SuperblockReadBytes: u32 = Ext2Format::SuperblockBytes as u32;
 const BitmapReadBytes: u32 = BitmapBytes as u32;
 
-/// Where the walk stands between calls.
-#[repr(u8)]
+/// Where the walk stands between calls, decoded from the cursor's integer field.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ext2TrimPhase {
     Start = 0,
@@ -42,6 +42,22 @@ pub enum Ext2TrimPhase {
     AwaitingBitmap = 3,
     AwaitingEmitAck = 4,
     Finished = 5,
+}
+
+impl TryFrom<u32> for Ext2TrimPhase {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            phase if phase == Self::Start as u32 => Ok(Self::Start),
+            phase if phase == Self::AwaitingSuperblock as u32 => Ok(Self::AwaitingSuperblock),
+            phase if phase == Self::AwaitingDescriptor as u32 => Ok(Self::AwaitingDescriptor),
+            phase if phase == Self::AwaitingBitmap as u32 => Ok(Self::AwaitingBitmap),
+            phase if phase == Self::AwaitingEmitAck as u32 => Ok(Self::AwaitingEmitAck),
+            phase if phase == Self::Finished as u32 => Ok(Self::Finished),
+            _ => Err(()),
+        }
+    }
 }
 
 /// How the scan ended. `Cancelled` and `IoError` are decided by the caller, which owns the emit and
@@ -74,11 +90,12 @@ pub enum Ext2TrimTarget {
     Bitmap = 2,
 }
 
-/// The walk's state, carried by value from call to call. Plain data only.
+/// The walk's state, carried by value from call to call. The phase and pass flag are integers
+/// because the caller returns this cursor to Rust; `advance` validates them before using it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ext2TrimScanCursor {
-    pub phase: Ext2TrimPhase,
+    pub phase: u32,
     pub partition: TrimRange,
     pub minimum_blocks: u32,
     pub blocks: Ext2BlockCount,
@@ -87,12 +104,16 @@ pub struct Ext2TrimScanCursor {
     pub descriptor_blocks: Ext2BlockCount,
     pub inodes_per_group: u32,
     pub expected_free: u32,
-    pub second_pass: bool,
+    pub second_pass: u8,
     pub group: u32,
     pub free_blocks: u64,
     pub plan: Ext2TrimGroup,
     pub run: FreeRunCursor,
 }
+
+// Value-state facades keep the by-value cursor within the reviewed stack-size bound.
+const MaximumCursorBytes: usize = 256;
+const _: () = assert!(size_of::<Ext2TrimScanCursor>() <= MaximumCursorBytes);
 
 /// The caller's next step, with the cursor to pass back in.
 #[repr(C)]
@@ -128,7 +149,7 @@ impl Ext2TrimScanCursor {
 /// The start of a scan of `partition`, with at least `minimum_blocks` in each run.
 pub fn begin(partition: TrimRange, minimum_blocks: u32) -> Ext2TrimScanCursor {
     Ext2TrimScanCursor {
-        phase: Ext2TrimPhase::Start,
+        phase: Ext2TrimPhase::Start as u32,
         partition,
         minimum_blocks,
         blocks: Ext2BlockCount::new(0),
@@ -137,7 +158,7 @@ pub fn begin(partition: TrimRange, minimum_blocks: u32) -> Ext2TrimScanCursor {
         descriptor_blocks: Ext2BlockCount::new(0),
         inodes_per_group: 0,
         expected_free: 0,
-        second_pass: false,
+        second_pass: 0,
         group: 0,
         free_blocks: 0,
         plan: Ext2TrimGroup::empty(),
@@ -146,7 +167,7 @@ pub fn begin(partition: TrimRange, minimum_blocks: u32) -> Ext2TrimScanCursor {
 }
 
 fn finish(mut cursor: Ext2TrimScanCursor, result: Ext2TrimScanResult) -> Ext2TrimAdvance {
-    cursor.phase = Ext2TrimPhase::Finished;
+    cursor.phase = Ext2TrimPhase::Finished as u32;
     Ext2TrimAdvance {
         cursor,
         action: Ext2TrimAction::Finish,
@@ -193,10 +214,10 @@ fn begin_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
         if cursor.free_blocks != u64::from(cursor.expected_free) {
             return finish(cursor, Ext2TrimScanResult::Invalid);
         }
-        if cursor.second_pass {
+        if cursor.second_pass == 1 {
             return finish(cursor, Ext2TrimScanResult::Ok);
         }
-        cursor.second_pass = true;
+        cursor.second_pass = 1;
         cursor.group = 0;
         cursor.free_blocks = 0;
         return begin_group(cursor);
@@ -210,7 +231,7 @@ fn begin_group(mut cursor: Ext2TrimScanCursor) -> Ext2TrimAdvance {
     else {
         return finish(cursor, Ext2TrimScanResult::Invalid);
     };
-    cursor.phase = Ext2TrimPhase::AwaitingDescriptor;
+    cursor.phase = Ext2TrimPhase::AwaitingDescriptor as u32;
     read(
         cursor,
         Ext2TrimTarget::Descriptor,
@@ -260,7 +281,7 @@ fn on_descriptor(mut cursor: Ext2TrimScanCursor, descriptor: &[u8]) -> Ext2TrimA
     let Some(offset) = block_bitmap.checked_mul(ClassicProfile::BlockSize.get()) else {
         return finish(cursor, Ext2TrimScanResult::Invalid);
     };
-    cursor.phase = Ext2TrimPhase::AwaitingBitmap;
+    cursor.phase = Ext2TrimPhase::AwaitingBitmap as u32;
     read(cursor, Ext2TrimTarget::Bitmap, offset, BitmapReadBytes)
 }
 
@@ -282,7 +303,7 @@ fn on_bitmap(mut cursor: Ext2TrimScanCursor, descriptor: &[u8], bitmap: &[u8]) -
     };
     cursor.free_blocks = free_total;
     cursor.plan = plan;
-    if !cursor.second_pass {
+    if cursor.second_pass == 0 {
         return next_group(cursor);
     }
     cursor.run = FreeRunCursor::default();
@@ -323,7 +344,7 @@ fn emit_next(cursor: Ext2TrimScanCursor, bitmap: &[u8]) -> Ext2TrimAdvance {
             }
             let mut cursor = cursor;
             cursor.run = next;
-            cursor.phase = Ext2TrimPhase::AwaitingEmitAck;
+            cursor.phase = Ext2TrimPhase::AwaitingEmitAck as u32;
             emit(cursor, range)
         }
     }
@@ -357,12 +378,18 @@ pub fn advance(
     bitmap: &[u8],
     uuid: &[u8],
 ) -> Ext2TrimAdvance {
-    match cursor.phase {
+    let Ok(phase) = Ext2TrimPhase::try_from(cursor.phase) else {
+        return finish(cursor, Ext2TrimScanResult::Invalid);
+    };
+    if cursor.second_pass > 1 {
+        return finish(cursor, Ext2TrimScanResult::Invalid);
+    }
+    match phase {
         Ext2TrimPhase::Start => {
             if cursor.minimum_blocks == 0 || !cursor.partition.inside(WholeDevice) {
                 return finish(cursor, Ext2TrimScanResult::Invalid);
             }
-            cursor.phase = Ext2TrimPhase::AwaitingSuperblock;
+            cursor.phase = Ext2TrimPhase::AwaitingSuperblock as u32;
             read(
                 cursor,
                 Ext2TrimTarget::Superblock,
@@ -582,7 +609,57 @@ mod tests {
         assert_eq!(step.target, Ext2TrimTarget::Superblock);
         assert_eq!(step.offset, 1024);
         assert_eq!(step.length, SuperblockReadBytes);
-        assert_eq!(step.cursor.phase, Ext2TrimPhase::AwaitingSuperblock);
+        assert_eq!(step.cursor.phase, Ext2TrimPhase::AwaitingSuperblock as u32);
+    }
+
+    #[test]
+    fn phase_values_decode_to_their_named_states() {
+        for (raw, phase) in [
+            (0, Ext2TrimPhase::Start),
+            (1, Ext2TrimPhase::AwaitingSuperblock),
+            (2, Ext2TrimPhase::AwaitingDescriptor),
+            (3, Ext2TrimPhase::AwaitingBitmap),
+            (4, Ext2TrimPhase::AwaitingEmitAck),
+            (5, Ext2TrimPhase::Finished),
+        ] {
+            assert_eq!(Ext2TrimPhase::try_from(raw), Ok(phase));
+        }
+    }
+
+    #[test]
+    fn an_unknown_phase_finishes_without_a_request() {
+        for raw in [6, 255, u32::MAX] {
+            let mut cursor = begin(TestPartition, 1);
+            cursor.phase = raw;
+            assert_eq!(Ext2TrimPhase::try_from(raw), Err(()));
+            let step = advance(cursor, &[], &[], &[], &[]);
+            assert_eq!(
+                (step.action, step.result),
+                (Ext2TrimAction::Finish, Ext2TrimScanResult::Invalid)
+            );
+            assert_eq!(step.cursor.phase, Ext2TrimPhase::Finished as u32);
+        }
+    }
+
+    #[test]
+    fn pass_flags_accept_only_zero_and_one() {
+        for pass in [0, 1] {
+            let mut cursor = begin(TestPartition, 1);
+            cursor.second_pass = pass;
+            let step = advance(cursor, &[], &[], &[], &[]);
+            assert_eq!(step.action, Ext2TrimAction::Read);
+            assert_eq!(step.cursor.second_pass, pass);
+        }
+        for pass in [2, u8::MAX] {
+            let mut cursor = begin(TestPartition, 1);
+            cursor.second_pass = pass;
+            let step = advance(cursor, &[], &[], &[], &[]);
+            assert_eq!(
+                (step.action, step.result),
+                (Ext2TrimAction::Finish, Ext2TrimScanResult::Invalid)
+            );
+            assert_eq!(step.cursor.phase, Ext2TrimPhase::Finished as u32);
+        }
     }
 
     #[test]

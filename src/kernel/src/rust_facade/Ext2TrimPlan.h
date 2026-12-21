@@ -21,9 +21,12 @@ constexpr uint32_t Ext2TrimBitmapBytes = 4096;
 constexpr uint32_t Ext2TrimDescriptorBytes = 32;
 constexpr size_t Ext2TrimUuidBytes = 16;
 
+static_assert(Ext2TrimMaximumReservedRanges == BrookRustMaximumReservedRanges,
+              "ext2 TRIM reserved range capacity must match across the facade");
+
 inline Ext2TrimGroup FromRustGroup(const BrookRustExt2TrimGroup& group) {
     Ext2TrimGroup out{};
-    for (uint32_t i = 0; i < 4; ++i) out.reserved[i] = FromRustRange(group.reserved[i]);
+    for (uint32_t i = 0; i < Ext2TrimMaximumReservedRanges; ++i) out.reserved[i] = FromRustRange(group.reserved[i]);
     out.reservedCount = group.reserved_count;
     out.freeBlocks = group.free_blocks;
     return out;
