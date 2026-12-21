@@ -36,8 +36,8 @@ pub extern "C" fn brook_rust_diagnostics_panic_journal_begin_write(bytes: u32) -
 /// # Safety
 /// Each non-null range lies in one live allocation for its stated length. Sector is initialized,
 /// exclusive and writable. Payload is initialized and immutable. Output is exclusively writable
-/// and may be uninitialized. The two mutable buffers must be disjoint. No DMA or other access
-/// to mutable storage may occur during this call. Across steps, callers must preserve
+/// and may be uninitialized. Overlapping ranges are refused before any borrow. No DMA or other
+/// access to mutable storage may occur during this call. Across steps, callers must preserve
 /// the returned cursor, the original payload/output ranges and bytes already copied to
 /// output, and supply the result of each requested I/O exactly once. Only a completed
 /// successful read with the full initialized prefix permits reading the output. The
@@ -62,13 +62,15 @@ pub unsafe extern "C" fn brook_rust_diagnostics_panic_journal_advance(
         || output.length() > MaximumBytes as usize
         || ForeignBoundary::disjoint(&payload, &sector).is_err()
         || ForeignBoundary::disjoint(&payload, &output).is_err()
+        || ForeignBoundary::disjoint_mut(&sector, &output).is_err()
     {
         return invalid();
     }
     // SAFETY: the facade lends its own initialized sector separately from the caller's
     // immutable payload or exclusive output. The # Safety contract gives allocation validity
-    // and exclusivity for this call only. ForeignBoundary checks null, lengths and wrap,
-    // returns MaybeUninit for the output and ties borrows to the local descriptors.
+    // and exclusivity for this call only. All three overlap checks above precede conversion.
+    // ForeignBoundary checks null, lengths and wrap, returns MaybeUninit for the output and
+    // ties borrows to the local descriptors.
     // FACADE: src/kernel/src/rust_facade/PanicJournalIo.h#DriveJournal
     // FACADE: src/kernel/src/rust_facade/PanicJournalIo.h#PanicJournalInspect
     // FACADE: src/kernel/src/rust_facade/PanicJournalIo.h#PanicJournalReadRanked

@@ -26,6 +26,16 @@ void CheckBoundary() {
     };
     rejected(brook_rust_diagnostics_panic_journal_advance(step.cursor, {sector, Sector}, {sector, 1}, {}));
     rejected(brook_rust_diagnostics_panic_journal_advance(step.cursor, {sector, Sector}, {nullptr, 1}, {}));
+    // The two exclusive ranges must be checked before either becomes a Rust borrow.
+    // Use otherwise valid read cursors and fully allocated ranges, including adjacency.
+    uint8_t shared[Sector + 1]{};
+    auto read = brook_rust_diagnostics_panic_journal_begin_read(0, 1);
+    rejected(brook_rust_diagnostics_panic_journal_advance(read.cursor, {shared, Sector}, {}, {shared, 1}));
+    rejected(brook_rust_diagnostics_panic_journal_advance(read.cursor, {shared, Sector}, {}, {shared + Sector - 1, 1}));
+    assert(std::all_of(shared, shared + sizeof(shared), [](uint8_t byte) { return byte == 0; }));
+    auto adjacent = brook_rust_diagnostics_panic_journal_advance(read.cursor, {shared, Sector}, {}, {shared + Sector, 1});
+    assert(adjacent.action == BrookRustPanicJournalAction_ReadSector);
+    assert(adjacent.sector == PanicJournalSlotSectors);
     step = brook_rust_diagnostics_panic_journal_begin_inspect(0);
     rejected(brook_rust_diagnostics_panic_journal_advance(step.cursor, {sector, Sector - 1}, {}, {}));
     rejected(brook_rust_diagnostics_panic_journal_advance(step.cursor, {nullptr, Sector}, {}, {}));

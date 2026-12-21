@@ -160,10 +160,11 @@ Full rules: docs/brook/unsafe-policy.md sections 4, 5.2 and 12.2.
 - No aliasing assumptions. Inputs are `ForeignBytes`; each output is its own
   `ForeignBytesMut`. The facade never lends one buffer as both; if the C++
   worked in place, the facade copies the input first. An export with inputs
-  and an output calls `ForeignBoundary::disjoint` on each pair before
-  converting, and refuses an overlap. That check sees only the two ranges, so
-  the facade still vouches that nothing writes an input during the call (no
-  callback, no other CPU).
+  and outputs calls `ForeignBoundary::disjoint` on each input/output pair.
+  For two exclusive buffers it calls `ForeignBoundary::disjoint_mut` on each
+  pair. All overlap checks precede conversion. These checks see only the lent
+  ranges, so the facade still vouches for the absence of other access during
+  the call (no callback, no other CPU or DMA).
 - NUL-terminated strings (#49). Rust never scans for a NUL. The facade lends
   `LendNulTerminatedText(text, BrookRust<Module>MaximumTextBytes)`
   (`src/kernel/src/rust_facade/ForeignText.h`), not `strnlen`: the kernel's

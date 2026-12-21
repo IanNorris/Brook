@@ -2,8 +2,8 @@
 //! raw pointers to Rust slices (docs/brook/unsafe-policy.md section 4).
 //!
 //! What is checked here: null only with length 0, length within isize::MAX,
-//! no address wrap, and (when the export asks) that an output does not
-//! overlap an input. What the facade states and review checks: the range is
+//! no address wrap, and (when the export asks) that no exclusive buffer
+//! overlaps another lent range. What the facade states and review checks: the range is
 //! one live allocation, initialized unless it is lent as an output only, and
 //! not touched by anyone else during the borrow.
 
@@ -36,7 +36,7 @@ pub enum ForeignBoundaryError {
     NullWithLength,
     /// The length is above isize::MAX, or pointer + length wraps.
     LengthTooLarge,
-    /// An output buffer shares bytes with an input buffer of the same call.
+    /// An exclusive buffer shares bytes with another lent buffer of the same call.
     Overlapping,
     /// Storage has the wrong size, alignment or an invalid range.
     InvalidStateStorage,
@@ -282,6 +282,23 @@ impl ForeignBoundary {
             input.length,
             output.pointer.addr(),
             output.length,
+        )? {
+            return Err(ForeignBoundaryError::Overlapping);
+        }
+        Ok(())
+    }
+
+    /// Refuses overlapping exclusive buffers before either is converted.
+    /// Like `disjoint`, this proves only that the two supplied address ranges do not overlap.
+    pub fn disjoint_mut(
+        first: &ForeignBytesMut,
+        second: &ForeignBytesMut,
+    ) -> Result<(), ForeignBoundaryError> {
+        if ranges_overlap(
+            first.pointer.addr(),
+            first.length,
+            second.pointer.addr(),
+            second.length,
         )? {
             return Err(ForeignBoundaryError::Overlapping);
         }
@@ -549,6 +566,45 @@ mod tests {
         assert_eq!(
             ForeignBoundary::disjoint(&input, &shared),
             Err(ForeignBoundaryError::Overlapping)
+        );
+    }
+
+    #[test]
+    fn disjoint_mut_refuses_shared_bytes() {
+        let mut storage = [0_u8; 8];
+        let base = storage.as_mut_ptr();
+        let first = ForeignBytesMut {
+            pointer: base,
+            length: 4,
+        };
+        let adjacent = ForeignBytesMut {
+            pointer: base.wrapping_add(4),
+            length: 4,
+        };
+        let partial = ForeignBytesMut {
+            pointer: base.wrapping_add(3),
+            length: 4,
+        };
+        let empty = ForeignBytesMut {
+            pointer: base,
+            length: 0,
+        };
+        let wrapping = ForeignBytesMut {
+            pointer: core::ptr::without_provenance_mut(usize::MAX),
+            length: 2,
+        };
+        assert_eq!(ForeignBoundary::disjoint_mut(&first, &adjacent), Ok(()));
+        assert_eq!(ForeignBoundary::disjoint_mut(&adjacent, &first), Ok(()));
+        assert_eq!(ForeignBoundary::disjoint_mut(&first, &empty), Ok(()));
+        for (left, right) in [(&first, &partial), (&partial, &first), (&first, &first)] {
+            assert_eq!(
+                ForeignBoundary::disjoint_mut(left, right),
+                Err(ForeignBoundaryError::Overlapping)
+            );
+        }
+        assert_eq!(
+            ForeignBoundary::disjoint_mut(&first, &wrapping),
+            Err(ForeignBoundaryError::LengthTooLarge)
         );
     }
 

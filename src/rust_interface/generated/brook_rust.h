@@ -2108,8 +2108,8 @@ BrookRustPanicJournalStep brook_rust_diagnostics_panic_journal_begin_write(uint3
  # Safety
  Each non-null range lies in one live allocation for its stated length. Sector is initialized,
  exclusive and writable. Payload is initialized and immutable. Output is exclusively writable
- and may be uninitialized. The two mutable buffers must be disjoint. No DMA or other access
- to mutable storage may occur during this call. Across steps, callers must preserve
+ and may be uninitialized. Overlapping ranges are refused before any borrow. No DMA or other
+ access to mutable storage may occur during this call. Across steps, callers must preserve
  the returned cursor, the original payload/output ranges and bytes already copied to
  output, and supply the result of each requested I/O exactly once. Only a completed
  successful read with the full initialized prefix permits reading the output. The

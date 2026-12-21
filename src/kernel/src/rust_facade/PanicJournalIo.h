@@ -7,6 +7,17 @@
 namespace brook::rust_facade {
 namespace panic_journal_detail {
 
+// DriveJournal converts the returned outcome to the original C++ result by value.
+static_assert(static_cast<int32_t>(PanicJournalResult::Ok) == BrookRustPanicJournalOutcome_Ok);
+static_assert(static_cast<int32_t>(PanicJournalResult::Invalid) == BrookRustPanicJournalOutcome_Invalid);
+static_assert(static_cast<int32_t>(PanicJournalResult::ReadFailed) == BrookRustPanicJournalOutcome_ReadFailed);
+static_assert(static_cast<int32_t>(PanicJournalResult::NoValidRecord) == BrookRustPanicJournalOutcome_NoValidRecord);
+static_assert(static_cast<int32_t>(PanicJournalResult::Ambiguous) == BrookRustPanicJournalOutcome_Ambiguous);
+static_assert(static_cast<int32_t>(PanicJournalResult::Exhausted) == BrookRustPanicJournalOutcome_Exhausted);
+static_assert(static_cast<int32_t>(PanicJournalResult::WriteFailed) == BrookRustPanicJournalOutcome_WriteFailed);
+static_assert(static_cast<int32_t>(PanicJournalResult::FlushFailed) == BrookRustPanicJournalOutcome_FlushFailed);
+static_assert(static_cast<int32_t>(PanicJournalResult::VerifyFailed) == BrookRustPanicJournalOutcome_VerifyFailed);
+
 // Scratch belongs to this frame, separate from the caller's payload or output. Only a
 // successful, complete read is lent back to Rust. No Rust borrow survives an Io call.
 // Read-only clients need only implement read().

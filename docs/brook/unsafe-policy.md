@@ -188,6 +188,8 @@ impl ForeignBoundary {
     /// Safe: compares the two address ranges only (Overlapping).
     pub fn disjoint(input: &ForeignBytes, output: &ForeignBytesMut)
         -> Result<(), ForeignBoundaryError>;
+    pub fn disjoint_mut(first: &ForeignBytesMut, second: &ForeignBytesMut)
+        -> Result<(), ForeignBoundaryError>;
 
     /// Section 7. # Safety: the block is the facade's own state storage for
     /// this T (zero-initialized by its constexpr constructor or written only
@@ -223,10 +225,11 @@ Rules:
   writes through `output_bytes` never reads its output back: a checksum over
   written bytes is computed from the sources, over exactly the bytes the C++
   covered, zero fill included (#104, `LastLogEncode`).
-- **Overlap is checked where it can be:** an export with both an input and
-  an output calls `ForeignBoundary::disjoint` before converting them and
-  returns its refusal. It compares addresses only; it cannot see another
-  CPU, a callback or DMA, so the facade's exclusivity contract stays.
+- **Overlap is checked where it can be:** before converting any ranges, an
+  export calls `ForeignBoundary::disjoint` on each input/output pair and
+  `ForeignBoundary::disjoint_mut` on each pair of exclusive buffers, returning
+  any refusal. These checks compare addresses only. The facade's exclusivity
+  contract still covers access from another CPU, a callback or DMA.
 - **What is assumed** (and stated by the facade):
   - the range lies in **one allocation** and is valid for the length;
   - every byte of a `ForeignBytes` or `writable_bytes` range is

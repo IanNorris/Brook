@@ -219,6 +219,11 @@ pub struct PanicJournalStep {
     pub copied_bytes: u32,
 }
 
+// On the panic path, both the carried state and the returned step must stay small.
+const MaximumCursorBytes: usize = 256;
+const _: () = assert!(core::mem::size_of::<PanicJournalCursor>() <= MaximumCursorBytes);
+const _: () = assert!(core::mem::size_of::<PanicJournalStep>() <= MaximumCursorBytes);
+
 fn finish(outcome: Outcome) -> PanicJournalStep {
     PanicJournalStep {
         cursor: PanicJournalCursor::default(),
@@ -330,18 +335,22 @@ impl PanicJournalCursor {
     }
 
     fn inspected(mut self, payload: &[u8], sector: &mut [u8]) -> Option<PanicJournalStep> {
-        if self.operation == Inspect {
-            return Some(PanicJournalStep {
-                record: self.current,
-                ..finish(Outcome::Ok)
-            });
-        }
-        if self.operation == Reinspect {
-            return Some(finish(if self.current == self.saved {
-                Outcome::Ok
-            } else {
-                Outcome::VerifyFailed
-            }));
+        match self.operation {
+            Inspect => {
+                return Some(PanicJournalStep {
+                    record: self.current,
+                    ..finish(Outcome::Ok)
+                });
+            }
+            Reinspect => {
+                return Some(finish(if self.current == self.saved {
+                    Outcome::Ok
+                } else {
+                    Outcome::VerifyFailed
+                }));
+            }
+            Read | Write => (),
+            _ => return None,
         }
         if self.slot == 0 {
             self.saved = self.current;
@@ -357,39 +366,44 @@ impl PanicJournalCursor {
         let newest = u32::from(second.sequence > first.sequence);
         self.offset = 0;
         self.running = Crc32Initial;
-        if self.operation == Read {
-            self.slot = newest ^ self.rank;
-            self.current = if self.slot == 0 { first } else { second };
-            if self.current.valid == 0 {
-                return Some(finish(Outcome::NoValidRecord));
+        match self.operation {
+            Read => {
+                self.slot = newest ^ self.rank;
+                self.current = if self.slot == 0 { first } else { second };
+                if self.current.valid == 0 {
+                    return Some(finish(Outcome::NoValidRecord));
+                }
+                if self.length < self.current.bytes {
+                    return None;
+                }
+                self.operation = ReadCopy;
+                Some(self.request(CopyPayload))
             }
-            if self.length < self.current.bytes {
-                return None;
+            Write => {
+                if !journal_writable(&first.summary(), &second.summary()) {
+                    return Some(finish(Outcome::NoValidRecord));
+                }
+                let previous = first.sequence.max(second.sequence);
+                let Some(sequence) = previous.checked_add(1) else {
+                    return Some(finish(Outcome::Exhausted));
+                };
+                self.slot = if previous == 0 {
+                    1 ^ u32::from(first.blank)
+                } else {
+                    1 ^ newest
+                };
+                self.current = PanicJournalSlot {
+                    sequence,
+                    bytes: self.length,
+                    checksum: crc32(payload),
+                    valid: 1,
+                    recognized: 1,
+                    blank: 0,
+                };
+                self.write_payload(payload, sector)
             }
-            self.operation = ReadCopy;
-            return Some(self.request(CopyPayload));
+            _ => None,
         }
-        if !journal_writable(&first.summary(), &second.summary()) {
-            return Some(finish(Outcome::NoValidRecord));
-        }
-        let previous = first.sequence.max(second.sequence);
-        let Some(sequence) = previous.checked_add(1) else {
-            return Some(finish(Outcome::Exhausted));
-        };
-        self.slot = if previous == 0 {
-            1 ^ u32::from(first.blank)
-        } else {
-            1 ^ newest
-        };
-        self.current = PanicJournalSlot {
-            sequence,
-            bytes: self.length,
-            checksum: crc32(payload),
-            valid: 1,
-            recognized: 1,
-            blank: 0,
-        };
-        self.write_payload(payload, sector)
     }
 
     fn chunk(&self) -> Option<Range<usize>> {
@@ -717,6 +731,106 @@ mod tests {
         assert_eq!((complete.action, complete.outcome), (Finished, Outcome::Ok));
         assert_eq!(complete.copied_bytes, 1);
         assert_eq!(complete.record.bytes, payload.len() as u32);
+    }
+
+    #[test]
+    fn inspection_refuses_copy_operation_and_initialized_progress() {
+        // A real valid header would produce a payload read. Forging the operation or output
+        // progress before reading it must fail at the phase/progress guard in next(), before
+        // inspected() is reachable. This isolates the non-copy guard from the operation match.
+        let payload = [42_u8];
+        let mut sector = [0; SectorBytes as usize];
+        assert!(
+            PanicJournalSlot {
+                sequence: 1,
+                bytes: payload.len() as u32,
+                checksum: crc32(&payload),
+                valid: 1,
+                recognized: 1,
+                blank: 0,
+            }
+            .encode(&mut sector)
+            .is_some()
+        );
+        let header = sector;
+        let mut output = [MaybeUninit::uninit(); 1];
+        let start = begin_read(0, 1).cursor;
+        for mut cursor in [
+            PanicJournalCursor {
+                operation: ReadCopy,
+                ..start
+            },
+            PanicJournalCursor {
+                initialized: 1,
+                ..start
+            },
+        ] {
+            cursor.check = cursor.check_word();
+            let step = advance(cursor, &mut sector, &[], &mut output);
+            assert_eq!((step.action, step.outcome), (Finished, Outcome::Invalid));
+            assert_eq!(step.copied_bytes, 0);
+            assert!(sector == header);
+        }
+    }
+
+    #[test]
+    fn inspected_accepts_only_inspection_operations() {
+        // Check the dispatch itself, independent of the caller's phase and buffer guards.
+        let mut sector = [0; SectorBytes as usize];
+        let cursor = PanicJournalCursor {
+            operation: ReadCopy,
+            length: 1,
+            saved: PanicJournalSlot {
+                blank: 1,
+                ..Default::default()
+            },
+            current: PanicJournalSlot {
+                blank: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(cursor.inspected(&[42], &mut sector).is_none());
+        let second = PanicJournalCursor { slot: 1, ..cursor };
+        assert!(second.inspected(&[42], &mut sector).is_none());
+    }
+
+    #[test]
+    fn copying_requires_a_selected_read_even_at_offset_zero() {
+        let payload = [42_u8];
+        let mut sector = [0; SectorBytes as usize];
+        let mut output = [MaybeUninit::uninit(); 1];
+        assert!(
+            PanicJournalSlot {
+                sequence: 1,
+                bytes: payload.len() as u32,
+                checksum: crc32(&payload),
+                valid: 1,
+                recognized: 1,
+                blank: 0,
+            }
+            .encode(&mut sector)
+            .is_some()
+        );
+        let inspection = advance(begin_read(0, 1).cursor, &mut sector, &[], &mut output);
+        assert_eq!((inspection.action, inspection.sector), (ReadSector, 1));
+        assert_eq!(inspection.cursor.operation, Read);
+        assert_eq!(inspection.cursor.offset, 0);
+        assert_eq!(inspection.cursor.initialized, 0);
+        // Both progress guards are deliberately redundant: initialized != offset and the
+        // final initialized != current.bytes each constrain copy completion. Likewise,
+        // current.bytes > length and the bounded output slice both refuse insufficient output.
+        // Here both counters are zero, the output fits and the payload CRC is correct. Only
+        // the operation guard stops a copy of the still-unselected first slot.
+        let mut forged = PanicJournalCursor {
+            phase: CopyPayload as u32,
+            ..inspection.cursor
+        };
+        forged.check = forged.check_word();
+        sector.fill(payload[0]);
+        let step = advance(forged, &mut sector, &[], &mut output);
+        assert_eq!((step.action, step.outcome), (Finished, Outcome::Invalid));
+        assert_eq!(step.copied_bytes, 0);
     }
 
     #[test]
