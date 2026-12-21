@@ -32,9 +32,11 @@ struct FacadeImplementation {
 };
 
 void Compare(brook::parity::ParityRun& run) {
-    ForEachCase([&](const Case& c) {
+    const auto compare = [&](const Case& c) {
         CHECK_PARITY(run, InputsRecord(c), RunWith<CppImplementation>(c, true), RunWith<FacadeImplementation>(c, true));
-    });
+    };
+    ForEachCase(compare);
+    ForEachLiveCase(brook::parity::CaseCount(), compare);
 }
 
 Record Replay(const Bytes& goldenRecord) {

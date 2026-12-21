@@ -21,6 +21,10 @@ constexpr uint64_t BlocksPerGroup = 32768;
 constexpr uint32_t FormatScratchBlocks = 48;
 constexpr uint32_t RandomPlanCases = 20000;
 constexpr uint32_t RandomFormatCases = 128;
+constexpr uint64_t LiveCorpusSeed = 0x42524b564c495645ULL;  // "BRKVLIVE"
+// A format case records every byte of a multi-group write transcript, much more work than a
+// layout decision. Keep frequent plan variations and a rounded-up share of full format runs.
+constexpr uint64_t LiveFormatCasePeriod = 128;
 constexpr uint8_t KindPlan = 0, KindFormat = 1;
 constexpr uint8_t Pattern = 0xa5;
 
@@ -112,6 +116,40 @@ Record RecordFor(const Spec& spec) {
     return r;
 }
 
+inline Spec PlanSpec(uint64_t bytes, uint32_t inodesPerGroup) {
+    Spec spec;
+    spec.kind = KindPlan;
+    spec.bytes = bytes;
+    spec.inodesPerGroup = inodesPerGroup;
+    return spec;
+}
+
+inline Spec FormatSpec(const BrkvolExt2Layout& layout, uint64_t seed, uint32_t failAt,
+                       uint32_t scratchBlocks, bool nullScratch) {
+    Spec spec;
+    spec.kind = KindFormat;
+    spec.layout = layout;
+    SplitMix64 random(seed);
+    spec.now = random.NextU32();
+    for (uint8_t& value : spec.uuid) value = static_cast<uint8_t>(random.NextU32());
+    spec.failAt = failAt;
+    spec.scratchBlocks = scratchBlocks;
+    spec.nullScratch = nullScratch;
+    return spec;
+}
+
+inline Spec RandomPlanSpec(SplitMix64& random, uint64_t index) {
+    const uint64_t bytes = random.NextBelow(2ULL * 4096 * BlocksPerGroup * BrkvolExt2Block);
+    const uint32_t ipg = static_cast<uint32_t>(random.NextBelow(260)) * 32 + (index % 2);
+    return PlanSpec(bytes, ipg);
+}
+
+inline Spec RandomFormatPlanSpec(SplitMix64& random) {
+    const uint64_t blocks = random.NextBelow(6 * BlocksPerGroup) + 64;
+    const uint32_t ipg = (static_cast<uint32_t>(random.NextBelow(256)) + 1) * 32;
+    return PlanSpec(blocks * BrkvolExt2Block, ipg);
+}
+
 // Visits every case in the golden's order. Format cases use layouts the C++ plan produced, so both
 // sides replay the same geometry; the plan cases are the edge and random sweeps that produce them.
 template<class F>
@@ -120,25 +158,12 @@ void ForEachSpec(F&& visit) {
                                    BlocksPerGroup + 300, 24 * BlocksPerGroup + 255,
                                    24 * BlocksPerGroup + 256, 129 * BlocksPerGroup, 4096 * BlocksPerGroup + 1};
     auto plan = [&](uint64_t bytes, uint32_t inodesPerGroup, BrkvolExt2Layout& layout) {
-        Spec spec;
-        spec.kind = KindPlan;
-        spec.bytes = bytes;
-        spec.inodesPerGroup = inodesPerGroup;
-        visit(spec);
+        visit(PlanSpec(bytes, inodesPerGroup));
         return CppImpl::Plan(bytes, inodesPerGroup, layout);
     };
     auto format = [&](const BrkvolExt2Layout& layout, uint64_t seed, uint32_t failAt,
                       uint32_t scratchBlocks, bool nullScratch) {
-        Spec spec;
-        spec.kind = KindFormat;
-        spec.layout = layout;
-        SplitMix64 random(seed);
-        spec.now = random.NextU32();
-        for (uint8_t& value : spec.uuid) value = static_cast<uint8_t>(random.NextU32());
-        spec.failAt = failAt;
-        spec.scratchBlocks = scratchBlocks;
-        spec.nullScratch = nullScratch;
-        visit(spec);
+        visit(FormatSpec(layout, seed, failAt, scratchBlocks, nullScratch));
     };
     BrkvolExt2Layout layout{};
     for (uint64_t blocks : edgeBlocks) {
@@ -160,15 +185,13 @@ void ForEachSpec(F&& visit) {
     // Random layouts a plan produced.
     SplitMix64 random(CorpusSeed);
     for (uint32_t i = 0; i < RandomPlanCases; ++i) {
-        const uint64_t bytes = random.NextBelow(2ULL * 4096 * BlocksPerGroup * BrkvolExt2Block);
-        const uint32_t ipg = static_cast<uint32_t>(random.NextBelow(260)) * 32 + (i % 2);
+        const Spec spec = RandomPlanSpec(random, i);
         BrkvolExt2Layout random_layout{};
-        plan(bytes, ipg, random_layout);
+        plan(spec.bytes, spec.inodesPerGroup, random_layout);
     }
     for (uint32_t i = 0; i < RandomFormatCases; ++i) {
-        const uint64_t blocks = random.NextBelow(6 * BlocksPerGroup) + 64;
-        const uint32_t ipg = (static_cast<uint32_t>(random.NextBelow(256)) + 1) * 32;
-        if (plan(blocks * BrkvolExt2Block, ipg, layout)) format(layout, random.Next(), 0, FormatScratchBlocks, false);
+        const Spec spec = RandomFormatPlanSpec(random);
+        if (plan(spec.bytes, spec.inodesPerGroup, layout)) format(layout, random.Next(), 0, FormatScratchBlocks, false);
     }
     // Two layouts no plan produces, for the declared deviation D1 (parity main.cpp): a third group
     // that would start past the end of a 40000-block volume, and an inode table as long as a whole
@@ -186,6 +209,24 @@ void ForEachSpec(F&& visit) {
     groupLongTable.groups = 1;
     groupLongTable.inodeTableBlocks = uint32_t(BlocksPerGroup);
     format(groupLongTable, BlocksPerGroup, 0, FormatScratchBlocks, false);
+}
+
+// The captured sequence stays fixed. Compare adds exactly count independently seeded cases.
+// Choose a C++-planned layout for every format case; a rejected plan cannot become a format call.
+template<class F>
+void ForEachLiveSpec(uint64_t count, F&& visit) {
+    SplitMix64 random(LiveCorpusSeed);
+    const uint64_t formatCases = count / LiveFormatCasePeriod + (count % LiveFormatCasePeriod != 0);
+    const uint64_t planCases = count - formatCases;
+    for (uint64_t i = 0; i < planCases; ++i) visit(RandomPlanSpec(random, i));
+    for (uint64_t i = 0; i < formatCases; ++i) {
+        BrkvolExt2Layout layout{};
+        Spec plan;
+        do {
+            plan = RandomFormatPlanSpec(random);
+        } while (!CppImpl::Plan(plan.bytes, plan.inodesPerGroup, layout));
+        visit(FormatSpec(layout, random.Next(), 0, FormatScratchBlocks, false));
+    }
 }
 
 }  // namespace brook::brkvol_ext2_format_parity

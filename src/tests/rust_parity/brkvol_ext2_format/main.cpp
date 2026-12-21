@@ -70,12 +70,14 @@ Record WithDeclaredDeviations(const Spec& spec, Record original) {
 }
 
 void Compare(brook::parity::ParityRun& run) {
-    ForEachSpec([&](const Spec& spec) {
+    const auto compare = [&](const Spec& spec) {
         if (spec.kind == KindFormat && DescriptorTableOverflows(spec.layout))
             brook::parity::Fail("corpus layout overflows its descriptor table (undefined in the C++)");
         CHECK_PARITY(run, InputsOf(spec), WithDeclaredDeviations(spec, RecordFor<CppImpl>(spec)),
                      RecordFor<RustImpl>(spec));
-    });
+    };
+    ForEachSpec(compare);
+    ForEachLiveSpec(brook::parity::CaseCount(), compare);
 }
 
 // Decodes one golden record's inputs in the order WriteInputs wrote them.

@@ -18,7 +18,10 @@ namespace brook::panic_journal_corpus {
 using Bytes = std::vector<uint8_t>;
 
 constexpr uint64_t CorpusSeed = 0x70616e6a726e6c31ULL;  // "panjrnl1"
+constexpr uint64_t LiveCorpusSeed = 0x70616e6a726e6c32ULL;  // "panjrnl2"
 constexpr unsigned RandomCasesPerFunction = 3000;
+constexpr unsigned FlagCombinations = 8;
+constexpr unsigned FunctionCount = 5;
 constexpr uint8_t SentinelByte = 0xa5;
 constexpr uint8_t GuardByte = 0x3c;
 constexpr uint8_t FailedMarker = 0xee;
@@ -143,9 +146,25 @@ inline PanicJournalRecord Slot(unsigned flags, uint64_t sequence) {
     return slot;
 }
 
+inline Case WordCase(Function function, uint32_t low, uint64_t wide) {
+    Case c;
+    c.function = function;
+    switch (function) {
+    case Function::Put32: c.value = low; break;
+    case Function::Put64: c.value = wide; break;
+    case Function::Get32:
+        for (unsigned byte = 0; byte < Word32Bytes; byte++) c.bytes.push_back(uint8_t(low >> (8 * byte)));
+        break;
+    case Function::Get64:
+        for (unsigned byte = 0; byte < Word64Bytes; byte++) c.bytes.push_back(uint8_t(wide >> (8 * byte)));
+        break;
+    case Function::Writable: break;
+    }
+    return c;
+}
+
 template <class Visit>
 void ForEachCase(Visit visit) {
-    constexpr unsigned FlagCombinations = 8;
     // Writable: every pair of slots over every flag combination and each sequence (576 cases).
     for (unsigned a = 0; a < FlagCombinations; a++)
         for (uint64_t sequenceA : Sequences)
@@ -164,22 +183,33 @@ void ForEachCase(Visit visit) {
         const uint32_t low = edge ? golden::EdgeU32[i] : rng.NextU32();
         const uint32_t high = edge ? golden::EdgeU32[i] : rng.NextU32();
         const uint64_t wide = (uint64_t(high) << 32) | low;
-        Case put32;
-        put32.function = Function::Put32;
-        put32.value = low;
-        visit(put32);
-        Case put64;
-        put64.function = Function::Put64;
-        put64.value = wide;
-        visit(put64);
-        Case get32;
-        get32.function = Function::Get32;
-        for (unsigned byte = 0; byte < Word32Bytes; byte++) get32.bytes.push_back(uint8_t(low >> (8 * byte)));
-        visit(get32);
-        Case get64;
-        get64.function = Function::Get64;
-        for (unsigned byte = 0; byte < Word64Bytes; byte++) get64.bytes.push_back(uint8_t(wide >> (8 * byte)));
-        visit(get64);
+        for (Function function : {Function::Put32, Function::Put64, Function::Get32, Function::Get64})
+            visit(WordCase(function, low, wide));
+    }
+}
+
+// Live variations rotate through the five functions to spend exactly count comparisons even
+// for a partial final rotation. Writable cases mix independent and equal sequences.
+template <class Visit>
+void ForEachLiveCase(uint64_t count, Visit visit) {
+    golden::SplitMix64 rng(LiveCorpusSeed);
+    for (uint64_t i = 0; i < count; i++) {
+        const Function function = Function(i % FunctionCount);
+        if (function == Function::Writable) {
+            const unsigned firstFlags = unsigned(rng.NextBelow(FlagCombinations));
+            const unsigned secondFlags = unsigned(rng.NextBelow(FlagCombinations));
+            const uint64_t firstSequence = rng.Next();
+            const uint64_t secondSequence = rng.NextBelow(2) == 0 ? firstSequence : rng.Next();
+            Case c;
+            c.function = function;
+            c.first = Slot(firstFlags, firstSequence);
+            c.second = Slot(secondFlags, secondSequence);
+            visit(c);
+        } else {
+            const uint32_t low = rng.NextU32();
+            const uint32_t high = rng.NextU32();
+            visit(WordCase(function, low, (uint64_t(high) << 32) | low));
+        }
     }
 }
 
