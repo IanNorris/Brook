@@ -32,6 +32,7 @@ pub mod LastLogFormatExports;
 #[allow(non_snake_case)]
 pub mod MbrPartitionsExports;
 pub mod MemfdSealsExports;
+pub mod MqueueOrderExports;
 #[allow(non_snake_case)]
 pub mod NetlinkRouteExports;
 #[allow(non_snake_case)]

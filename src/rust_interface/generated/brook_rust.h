@@ -284,6 +284,8 @@
  */
 #define BrookRustHardwareAddressBytes 6
 
+#define BrookRustMqueueMaximumMessages 10
+
 /*
  Version of the generated interface header; returned by `brook_rust_runtime_abi_version`.
  */
@@ -1184,6 +1186,34 @@ typedef struct {
   bool succeeded;
 } BrookRustLastLogDecoded;
 
+typedef struct {
+  uint32_t length;
+  uint32_t priority;
+  uint32_t slot;
+} BrookRustMqueueMessage;
+
+typedef struct {
+  uint32_t count;
+  BrookRustMqueueMessage messages[BrookRustMqueueMaximumMessages];
+} BrookRustMqueueOrder;
+
+typedef struct {
+  BrookRustMqueueOrder order;
+  uint32_t slot;
+  bool succeeded;
+} BrookRustMqueuePushOutcome;
+
+typedef struct {
+  BrookRustMqueueOrder order;
+  BrookRustMqueueMessage message;
+  bool succeeded;
+} BrookRustMqueuePopOutcome;
+
+typedef struct {
+  uint32_t bytes;
+  bool succeeded;
+} BrookRustMqueueBytesOutcome;
+
 /*
  The early failures preserve both caller outputs. A late end-overflow preserves the
  computed physical offset and amount, as in the original C++ reference.
@@ -2004,6 +2034,14 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  The slot (0 or 1) that `sequence` is written to.
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
+
+BrookRustMqueuePushOutcome brook_rust_processes_mqueue_order_push(BrookRustMqueueOrder order,
+                                                                  uint32_t length,
+                                                                  uint32_t priority);
+
+BrookRustMqueuePopOutcome brook_rust_processes_mqueue_order_pop(BrookRustMqueueOrder order);
+
+BrookRustMqueueBytesOutcome brook_rust_processes_mqueue_order_bytes(BrookRustMqueueOrder order);
 
 /*
  # Safety

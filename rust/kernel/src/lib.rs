@@ -13,6 +13,7 @@ pub mod input;
 #[allow(non_snake_case)]
 pub mod memory;
 pub mod networking;
+pub mod processes;
 #[allow(non_snake_case)]
 pub mod runtime;
 pub mod security;
