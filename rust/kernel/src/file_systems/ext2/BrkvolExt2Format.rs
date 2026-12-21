@@ -97,6 +97,20 @@ enum Stage {
     Finished = 8,
 }
 
+impl Stage {
+    /// Whether the stage writes something of the cursor's group, so the group must exist.
+    /// GroupSuperblock is not one: it is where a cursor one past the last group moves on.
+    fn belongs_to_a_group(self) -> bool {
+        matches!(
+            self,
+            Stage::GroupDescriptor
+                | Stage::GroupBlockBitmap
+                | Stage::GroupInodeBitmap
+                | Stage::GroupInodeTable
+        )
+    }
+}
+
 /// Every stage, in order, so a cursor's stage number can be decoded without a numeric match.
 const AllStages: &[Stage] = &[
     Stage::Start,
@@ -188,9 +202,15 @@ fn group_free_inodes(layout: &BrkvolExt2Layout, group: u32) -> u32 {
     }
 }
 
-/// The layout checks the C++ `ValidateBrkvolLayout` makes, plus two the C++ left to undefined
-/// behaviour: the descriptor table must fit its blocks, and each group's bitmaps must describe no
-/// more than one block of blocks. Plan-produced layouts always pass.
+/// The layout checks the C++ `ValidateBrkvolLayout` makes, plus two more. Plan-produced layouts
+/// always pass all of them.
+/// - The descriptor table must fit its blocks. The C++ wrote past the table's blocks into the rest
+///   of the caller's scratch, which is undefined behaviour once the scratch ends.
+/// - Each group must lie inside the volume and hold its metadata within one group. This one is a
+///   declared deviation (D1 in src/tests/rust_parity/brkvol_ext2_format/main.cpp), not undefined
+///   behaviour: for a group starting past the end, or metadata longer than a group, the C++ wrapped
+///   its free counts and wrote past the volume or set bitmap bits beyond one block. Rust refuses
+///   such a layout before the first write.
 fn validate(layout: &BrkvolExt2Layout, scratch_blocks: u32) -> bool {
     let descriptor_blocks = u64::from(layout.descriptor_blocks.get());
     if u64::from(scratch_blocks) < ScratchWorkingBlocks + descriptor_blocks {
@@ -432,8 +452,39 @@ fn put_lost_found_directory(block: &mut Ext2Block) -> Option<()> {
     Some(())
 }
 
-/// The next step for the cursor, filling the scratch for a write where one is due.
+/// The next step for the cursor, filling the scratch for a write where one is due. The cursor is
+/// by-value state the caller hands back (Fable's N1004 value-state convention), so it is not
+/// trusted: a write that would not lie inside the scratch is refused, whatever cursor led to it.
+/// The facade reads `count` blocks at `data_offset_bytes` of the scratch for each write.
 pub fn advance(
+    layout: &BrkvolExt2Layout,
+    uuid: &[u8; IdentifierBytes],
+    now: u32,
+    scratch_blocks: u32,
+    cursor: BrkvolExt2FormatCursor,
+    scratch: &mut [u8],
+) -> BrkvolExt2FormatStep {
+    let step = next_step(layout, uuid, now, scratch_blocks, cursor, scratch);
+    if step.action == BrkvolExt2FormatAction::Write as u32 && !write_fits(&step, scratch.len()) {
+        return refused(cursor);
+    }
+    step
+}
+
+/// Whether the write `step` asks for, `count` blocks from `data_offset_bytes`, lies inside a
+/// scratch of `scratch_bytes` bytes.
+fn write_fits(step: &BrkvolExt2FormatStep, scratch_bytes: usize) -> bool {
+    let Some(length) = u64::from(step.count).checked_mul(BlockBytes) else {
+        return false;
+    };
+    let Some(end) = step.data_offset_bytes.checked_add(length) else {
+        return false;
+    };
+    u64::try_from(scratch_bytes).is_ok_and(|bytes| end <= bytes)
+}
+
+/// The step `advance` returns before its scratch-bounds check: the stage walk itself.
+fn next_step(
     layout: &BrkvolExt2Layout,
     uuid: &[u8; IdentifierBytes],
     now: u32,
@@ -452,6 +503,9 @@ pub fn advance(
         let Ok(stage) = Stage::try_from(at.stage) else {
             return refused(at);
         };
+        if stage.belongs_to_a_group() && at.group >= layout.groups.get() {
+            return refused(at);
+        }
         match stage {
             Stage::Start => {
                 if !validate(layout, scratch_blocks) {
@@ -497,7 +551,10 @@ pub fn advance(
                 let plan = group_plan(layout, at.group);
                 let block = plan.first.wrapping_add(1).wrapping_add(u64::from(at.index));
                 let source = (ScratchWorkingBlocks + u64::from(at.index)) * BlockBytes;
-                let next = next_stage(Stage::GroupDescriptor, at.group, at.index + 1);
+                let Some(next_index) = at.index.checked_add(1) else {
+                    return refused(at);
+                };
+                let next = next_stage(Stage::GroupDescriptor, at.group, next_index);
                 return write_step(next, block, 1, source);
             }
             Stage::GroupBlockBitmap => {
@@ -521,7 +578,10 @@ pub fn advance(
             Stage::GroupInodeTable => {
                 let table_blocks = layout.inode_table_blocks.get();
                 if at.index >= table_blocks {
-                    at = next_stage(Stage::GroupSuperblock, at.group + 1, 0);
+                    let Some(next_group) = at.group.checked_add(1) else {
+                        return refused(at);
+                    };
+                    at = next_stage(Stage::GroupSuperblock, next_group, 0);
                     continue;
                 }
                 let plan = group_plan(layout, at.group);
@@ -557,7 +617,10 @@ pub fn advance(
                         return refused(at);
                     }
                 }
-                let next = next_stage(Stage::GroupInodeTable, at.group, at.index + count);
+                let Some(next_index) = at.index.checked_add(count) else {
+                    return refused(at);
+                };
+                let next = next_stage(Stage::GroupInodeTable, at.group, next_index);
                 return write_step(next, plan.inode_table + u64::from(at.index), count, 0);
             }
             Stage::RootDirectory => {
@@ -916,6 +979,179 @@ mod tests {
         );
         assert_eq!(refused_step.result, InvalidLayout);
         assert_eq!(refused_step.action, BrkvolExt2FormatAction::Finished as u32);
+        Ok(())
+    }
+
+    /// Groups in the descriptor-table tests: 200 descriptors of 32 bytes need two blocks.
+    const ManyGroups: u32 = 200;
+    /// Blocks of a partial second group, so the volume is 40000 blocks and a third group would
+    /// start past its end.
+    const PartialGroupBlocks: u32 = 7232;
+    /// The working area, as the u32 the cursor index counts in.
+    const WorkingBlocks: u32 = ScratchWorkingBlocks as u32;
+
+    /// A layout of `groups` whole groups with `descriptor_blocks` descriptor blocks.
+    fn whole_groups_layout(groups: u32, descriptor_blocks: u32) -> BrkvolExt2Layout {
+        BrkvolExt2Layout {
+            blocks: Ext2BlockCount::new(groups * OneGroupBlocks),
+            groups: Ext2GroupCount::new(groups),
+            descriptor_blocks: Ext2BlockCount::new(descriptor_blocks),
+            ..one_group_layout()
+        }
+    }
+
+    /// The cursor at `stage` of `group`, at stage index `index`.
+    fn cursor_at(stage: Stage, group: u32, index: u32) -> BrkvolExt2FormatCursor {
+        next_stage(stage, group, index)
+    }
+
+    fn assert_refused(step: BrkvolExt2FormatStep) {
+        assert_eq!(step.action, BrkvolExt2FormatAction::Finished as u32);
+        assert_eq!(step.result, InvalidLayout);
+        assert_eq!((step.block, step.count, step.data_offset_bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn validate_refuses_a_descriptor_table_larger_than_its_blocks() -> TestResult {
+        // 200 descriptors need two blocks: one block is refused, two pass.
+        assert!(!validate(
+            &whole_groups_layout(ManyGroups, 1),
+            TestScratchBlocks
+        ));
+        assert!(validate(
+            &whole_groups_layout(ManyGroups, 2),
+            TestScratchBlocks
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_refuses_a_group_that_starts_past_the_volume_end() -> TestResult {
+        // 40000 blocks hold group 0 and part of group 1; a third group would start at 65536.
+        let partial_second_group = BrkvolExt2Layout {
+            blocks: Ext2BlockCount::new(OneGroupBlocks + PartialGroupBlocks),
+            groups: Ext2GroupCount::new(2),
+            ..one_group_layout()
+        };
+        assert!(validate(&partial_second_group, TestScratchBlocks));
+        let group_past_the_end = BrkvolExt2Layout {
+            groups: Ext2GroupCount::new(3),
+            ..partial_second_group
+        };
+        assert!(!validate(&group_past_the_end, TestScratchBlocks));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_refuses_metadata_longer_than_a_group() -> TestResult {
+        let oversized_table = BrkvolExt2Layout {
+            inode_table_blocks: Ext2BlockCount::new(OneGroupBlocks),
+            ..one_group_layout()
+        };
+        assert!(!validate(&oversized_table, TestScratchBlocks));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_layout_finishes_before_any_write() -> TestResult {
+        let mut scratch = scratch();
+        let group_past_the_end = BrkvolExt2Layout {
+            blocks: Ext2BlockCount::new(OneGroupBlocks + PartialGroupBlocks),
+            groups: Ext2GroupCount::new(3),
+            ..one_group_layout()
+        };
+        for layout in [whole_groups_layout(ManyGroups, 1), group_past_the_end] {
+            assert_refused(step(
+                &layout,
+                BrkvolExt2FormatCursor::default(),
+                &mut scratch,
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_forged_descriptor_index_past_the_scratch_is_refused() -> TestResult {
+        // A forged cursor skips the Start validation. Descriptor block 32 would be read from scratch
+        // block 48, past the 48 lent; without the bounds check the step was a Write there. Block 31
+        // is the last one inside the scratch.
+        let layout = whole_groups_layout(1, ManyGroups);
+        let mut scratch = scratch();
+        let forged = cursor_at(Stage::GroupDescriptor, 0, TestScratchBlocks - WorkingBlocks);
+        assert_refused(step(&layout, forged, &mut scratch));
+        let last = cursor_at(
+            Stage::GroupDescriptor,
+            0,
+            TestScratchBlocks - WorkingBlocks - 1,
+        );
+        assert_eq!(
+            step(&layout, last, &mut scratch).action,
+            BrkvolExt2FormatAction::Write as u32
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_forged_group_past_the_layout_is_refused_without_overflow() -> TestResult {
+        let layout = one_group_layout();
+        let mut scratch = scratch();
+        for stage in [
+            Stage::GroupDescriptor,
+            Stage::GroupBlockBitmap,
+            Stage::GroupInodeBitmap,
+            Stage::GroupInodeTable,
+        ] {
+            assert_refused(step(&layout, cursor_at(stage, 1, 0), &mut scratch));
+            // u32::MAX at the end of an inode table used to overflow the move to the next group.
+            assert_refused(step(
+                &layout,
+                cursor_at(stage, u32::MAX, u32::MAX),
+                &mut scratch,
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_per_group_write_stages_belong_to_a_group() -> TestResult {
+        let belonging: Vec<Stage> = AllStages
+            .iter()
+            .copied()
+            .filter(|stage| stage.belongs_to_a_group())
+            .collect();
+        assert_eq!(
+            belonging,
+            [
+                Stage::GroupDescriptor,
+                Stage::GroupBlockBitmap,
+                Stage::GroupInodeBitmap,
+                Stage::GroupInodeTable
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_fits_only_inside_the_scratch() -> TestResult {
+        let scratch_bytes = TestScratchBlocks as usize * ClassicProfile::BlockBytes;
+        let ending_at = |offset: u64, count: u32| {
+            write_step(BrkvolExt2FormatCursor::default(), 0, count, offset)
+        };
+        assert!(write_fits(
+            &ending_at(
+                (u64::from(TestScratchBlocks - WorkingBlocks)) * BlockBytes,
+                WorkingBlocks
+            ),
+            scratch_bytes
+        ));
+        assert!(!write_fits(
+            &ending_at(
+                (u64::from(TestScratchBlocks - WorkingBlocks + 1)) * BlockBytes,
+                WorkingBlocks
+            ),
+            scratch_bytes
+        ));
+        assert!(!write_fits(&ending_at(u64::MAX, 1), scratch_bytes));
         Ok(())
     }
 

@@ -2,6 +2,15 @@
 // Rust port through its facade (src/kernel/src/rust_facade/BrkvolExt2Format.h), over the shared corpus,
 // and the facade against the golden captured from C++. The compared record holds every write the
 // formatter issued, with its bytes, so a mismatch shows the first differing write.
+//
+// Declared deviation from the C++ original, applied to the C++ record in compare mode and to the
+// golden record in replay (no plan produces such a layout, and cryptvol formats only planned ones):
+//   D1  a layout with a group that starts at or past the end of the volume, or whose metadata
+//       (backup superblock and descriptors, bitmaps, inode table, and group 0's two directories)
+//       is longer than one group, is refused with InvalidLayout before any write. The C++ wrapped
+//       its free counts and wrote past the volume, or set block-bitmap bits past one block.
+// The other refusal Rust adds, a descriptor table longer than its blocks, is undefined behaviour in
+// the C++ (it writes past the table into whatever follows), so no such layout may be in the corpus.
 #include <cstdint>
 
 #include "BrkvolExt2FormatCorpus.h"
@@ -25,9 +34,42 @@ struct RustImpl {
     }
 };
 
+// Whether a format layout is one D1 covers: a group outside the volume or longer than a group.
+bool HasGroupOutsideItsBounds(const brook::BrkvolExt2Layout& layout) {
+    namespace detail = brook::brkvol_ext2_detail;
+    for (uint32_t group = 0; group < layout.groups; ++group) {
+        const uint64_t first = uint64_t(group) * BlocksPerGroup;
+        const uint64_t end = first + BlocksPerGroup < layout.blocks ? first + BlocksPerGroup : layout.blocks;
+        const uint64_t backup = brook::LargeExt2HasBackup(group) ? 1 + uint64_t(layout.descriptorBlocks) : 0;
+        const uint64_t used =
+            backup + detail::GroupBitmapBlocks + layout.inodeTableBlocks + (group == 0 ? detail::DirectoryCount : 0);
+        // `end - first` wraps for a group that starts past the end, as the C++ computes it.
+        if (used > BlocksPerGroup || end - first > BlocksPerGroup) return true;
+    }
+    return false;
+}
+
+// What the C++ would do with the descriptor table: write past its blocks, undefined behaviour.
+bool DescriptorTableOverflows(const brook::BrkvolExt2Layout& layout) {
+    return uint64_t(layout.groups) * brook::brkvol_ext2_detail::DescriptorBytes > uint64_t(layout.descriptorBlocks) * brook::BrkvolExt2Block;
+}
+
+// The record with D1 applied: a D1 layout ends with InvalidLayout and no write.
+Record WithDeclaredDeviations(const Spec& spec, Record original) {
+    if (spec.kind != KindFormat || !HasGroupOutsideItsBounds(spec.layout)) return original;
+    Record refused;
+    WriteInputs(refused, spec);
+    constexpr uint32_t NoCalls = 0;
+    refused.I64(brook::brkvol_ext2_detail::InvalidLayout).U32(NoCalls);
+    return refused;
+}
+
 void Compare(brook::parity::ParityRun& run) {
     ForEachSpec([&](const Spec& spec) {
-        CHECK_PARITY(run, InputsOf(spec), RecordFor<CppImpl>(spec), RecordFor<RustImpl>(spec));
+        if (spec.kind == KindFormat && DescriptorTableOverflows(spec.layout))
+            brook::parity::Fail("corpus layout overflows its descriptor table (undefined in the C++)");
+        CHECK_PARITY(run, InputsOf(spec), WithDeclaredDeviations(spec, RecordFor<CppImpl>(spec)),
+                     RecordFor<RustImpl>(spec));
     });
 }
 
@@ -60,8 +102,17 @@ brook::parity::Record Replay(const Bytes& goldenRecord) {
     return RecordFor<RustImpl>(spec);
 }
 
+// The golden record with D1 applied.
+Record GoldenWithDeclaredDeviations(const Bytes& goldenRecord) {
+    brook::parity::RecordReader reader(goldenRecord);
+    const Spec spec = DecodeSpec(reader);
+    Record recorded;
+    for (uint8_t byte : goldenRecord) recorded.U8(byte);
+    return WithDeclaredDeviations(spec, recorded);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    return brook::parity::Main(argc, argv, {"brkvol_ext2_format", Compare, Replay});
+    return brook::parity::Main(argc, argv, {"brkvol_ext2_format", Compare, Replay}, GoldenWithDeclaredDeviations);
 }

@@ -721,9 +721,10 @@ class ParityDeviationDetector(unittest.TestCase):
         # Data control: a new declaring test changes this list, and that change is reviewed with this file.
         # netlink_route: D1 (failed reply leaves the buffer untouched), #50.
         # debug_job_wire: D1 (a refused request leaves *out untouched), #113, Fable N940.
+        # brkvol_ext2_format: D1 (a group outside the volume or longer than a group is refused), #131.
         self.assertEqual(check_parity_deviations.declaring_in_checkout(RepositoryRoot),
-                         {"src/tests/rust_parity/debug_job_wire", "src/tests/rust_parity/inject_parse",
-                          "src/tests/rust_parity/netlink_route"})
+                         {"src/tests/rust_parity/brkvol_ext2_format", "src/tests/rust_parity/debug_job_wire",
+                          "src/tests/rust_parity/inject_parse", "src/tests/rust_parity/netlink_route"})
 
     def test_a_fourth_harness_argument_or_the_hook_type_declares(self) -> None:
         declares = check_parity_deviations.declares_deviations

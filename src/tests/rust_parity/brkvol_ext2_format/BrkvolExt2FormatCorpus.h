@@ -170,6 +170,22 @@ void ForEachSpec(F&& visit) {
         const uint32_t ipg = (static_cast<uint32_t>(random.NextBelow(256)) + 1) * 32;
         if (plan(blocks * BrkvolExt2Block, ipg, layout)) format(layout, random.Next(), 0, FormatScratchBlocks, false);
     }
+    // Two layouts no plan produces, for the declared deviation D1 (parity main.cpp): a third group
+    // that would start past the end of a 40000-block volume, and an inode table as long as a whole
+    // group. Appended last, so every earlier record keeps its place in the golden.
+    constexpr uint32_t PastTheEndBlocks = 40000, PastTheEndGroups = 3, SmallInodes = 32;
+    BrkvolExt2Layout pastTheEnd{};
+    pastTheEnd.blocks = PastTheEndBlocks;
+    pastTheEnd.groups = PastTheEndGroups;
+    pastTheEnd.inodesPerGroup = SmallInodes;
+    pastTheEnd.inodeTableBlocks = 1;
+    pastTheEnd.descriptorBlocks = 1;
+    format(pastTheEnd, PastTheEndBlocks, 0, FormatScratchBlocks, false);
+    BrkvolExt2Layout groupLongTable = pastTheEnd;
+    groupLongTable.blocks = uint32_t(BlocksPerGroup);
+    groupLongTable.groups = 1;
+    groupLongTable.inodeTableBlocks = uint32_t(BlocksPerGroup);
+    format(groupLongTable, BlocksPerGroup, 0, FormatScratchBlocks, false);
 }
 
 }  // namespace brook::brkvol_ext2_format_parity
