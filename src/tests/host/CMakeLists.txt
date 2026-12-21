@@ -74,6 +74,7 @@ add_test(NAME golden_digests
     COMMAND python3 "${BROOK_ROOT}/scripts/rust_golden.py" digests)
 set_tests_properties(golden_digests PROPERTIES LABELS golden)
 
+add_golden_test(NAME golden_signal_fp_state MODULE signal_fp_state)
 add_golden_test(NAME golden_ahci_completion_wait MODULE ahci_completion_wait)
 add_golden_test(NAME golden_brkvol_ext2_format MODULE brkvol_ext2_format)
 add_golden_test(NAME golden_memfd_seals MODULE memfd_seals)
