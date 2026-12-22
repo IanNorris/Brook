@@ -4970,6 +4970,16 @@ void GlassHarvest(nvd::Chan& ch, uint32_t done) {
     }
     IrqSpinLockRelease(&g_gpuStatsLock, irq);
 }
+// Called under AUX with the owning file locked (or by the internal owner).
+// A published bound context pins the arena generation until checked retirement.
+bool NvdChannelAvailable(uint32_t vas, uint32_t chan) {
+    return g_rmRunning && !g_finiDone && g_gr.up && g_zcullTransport.MayIssue() &&
+           nvd::g_vasSlots.Live(vas) && nvd::g_vas[vas].used &&
+           nvd::g_vas[vas].zcull_lifetime.MayCreate() && !nvd::g_vas[vas].gart_retire_uncertain &&
+           nvd::g_chanSlots.Live(chan) && nvd::g_chan[chan].used &&
+           nvd::g_chan[chan].vas == vas && !g_renderRc.Dead(chan);
+}
+
 bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
                       const uint8_t* np, uint32_t n, uint32_t seq, bool requestNonstall) {
     namespace h = rm570::host;
@@ -4983,6 +4993,14 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     if (!c || !g_rmRunning) return false;
     NvAuxLock* lock = NvAuxSharedLock();
     NvAuxAcquire(lock);
+    // Terminal GR stop is allowed with owners still present. Serialize this
+    // gate with that stop so a previously confirmed context cannot execute
+    // after GR teardown, even before g_rmRunning is cleared.
+    if (ch.zcull_ctx.stage == zcull::Stage::Bound && !NvdChannelAvailable(ch.vas, chan)) {
+        g_renderRc.MarkLocalFailure(chan);
+        NvAuxRelease(lock);
+        return false;
+    }
     if (!g_zcullTransport.MayIssue()) {
         NvAuxRelease(lock);
         return false;
@@ -5073,6 +5091,14 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
 }
 bool NvdChanError(void*, uint32_t chan) {
     return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || g_renderRc.Dead(chan) || !g_rmRunning || !g_zcullTransport.MayIssue();
+}
+int64_t NvdChanZcullCtxswBound(void*, uint32_t vas, uint32_t chan) {
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const int64_t result = !NvdChannelAvailable(vas, chan) ? nvdrm::kENODEV :
+        (nvd::g_chan[chan].zcull_ctx.stage == zcull::Stage::Bound ? 1 : 0);
+    NvAuxRelease(lock);
+    return result;
 }
 bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void* destination) {
     // The file's live mapping pins this backing. The system allocator already
@@ -5272,7 +5298,7 @@ void GlassTimelineVerb(const char* arg) {
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
                                   NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead,
-                                  NvdL2Flush, NvdGpuTimeNs};
+                                  NvdL2Flush, NvdGpuTimeNs, NvdChanZcullCtxswBound};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them

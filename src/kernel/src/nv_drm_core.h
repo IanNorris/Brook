@@ -68,6 +68,9 @@ constexpr uint64_t GP_BROOK_COMPRESSION = 0x42524f4f4b000002ull;
 // otherwise), so a trial ICD brackets this query with CLOCK_MONOTONIC reads to map GPU
 // stamps onto the common clock. ENOTTY without a backend hook (host, Intel).
 constexpr uint64_t GP_BROOK_GPU_TIME = 0x42524f4f4b000003ull;
+// Private Brook GETPARAM V1: value in = own positive CHANNEL_ALLOC id; value
+// out = 1 confirmed bound GR, 0 live stock channel. Errors mean unavailable.
+constexpr uint64_t GP_BROOK_ZCULL_CTXSW_BOUND_V1 = 0x42524f4f4b000004ull;
 constexpr uint8_t NVIF_SCLASS = 0x01, NVIF_NEW = 0x02, NVIF_DEL = 0x03, NVIF_MTHD = 0x04;
 constexpr int32_t NV_DEVICE = 0x80;
 constexpr uint8_t NV_DEVICE_V0_INFO = 0x00, NV_DEVICE_V0_TIME = 0x01, NV_DEVICE_INFO_V0_PCIE = 0x03;
@@ -84,6 +87,7 @@ struct DrmSyncobjWait { uint64_t handles; int64_t timeout_nsec; uint32_t count_h
 static_assert(sizeof(DrmSyncobjWait) == 40);
 struct DrmSyncobjArray { uint64_t handles; uint32_t count_handles, pad; };
 struct NvGetparam { uint64_t param, value; };
+static_assert(sizeof(NvGetparam) == 16);
 struct NvChannelAlloc {
     uint32_t fb_ctxdma_handle, tt_ctxdma_handle;
     int32_t channel; uint32_t pushbuf_domains, notifier_handle;
@@ -301,6 +305,8 @@ struct Backend {
     void (*l2_flush)(void* ctx) = nullptr;
     // GPU PTIMER ns (GP_BROOK_GPU_TIME); 0 = unavailable.
     uint64_t (*gpu_time_ns)(void* ctx) = nullptr;
+    // Read-only own-channel capability: 0/1 or negative errno.
+    int64_t (*chan_zcull_ctxsw_bound)(void* ctx, uint32_t vas, uint32_t chan) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
@@ -609,9 +615,7 @@ inline int64_t SyncobjTransfer(File& f, const UserAccess& u, uint64_t arg) {
     return rc;
 }
 
-inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
-    NvGetparam g{};
-    if (!u.read(u.ctx, &g, arg, sizeof(g))) return kEFAULT;
+inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg, NvGetparam g) {
     const DeviceInfo& d = *f.dev;
     switch (g.param) {
         case GP_PCI_VENDOR: g.value = 0x10de; break;
@@ -670,6 +674,18 @@ inline Channel* FindChannel(File& f, int64_t id) {
     for (auto& c : f.channels) if (c.used && c.id == id) return &c;
     return nullptr;
 }
+inline int64_t GetChannelZcullCtxswBound(File& f, const UserAccess& u, uint64_t arg, NvGetparam g) {
+    if (!g.value || g.value > INT32_MAX) return kEINVAL;
+    const Channel* c = FindChannel(f, int64_t(g.value));
+    if (!c) return kENOENT;
+    if (f.abandoned || f.vm_poisoned || c->dead || c->kill_error) return kENODEV;
+    if (!f.be || !f.be->chan_zcull_ctxsw_bound) return kENOTTY;
+    const int64_t status = f.be->chan_zcull_ctxsw_bound(f.be->ctx, f.vas, c->hw);
+    if (status < 0) return status;
+    if (status > 1) return kENODEV;
+    g.value = c->engine == 0x01 && status == 1 ? 1 : 0;
+    return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;
+}
 inline int64_t ChannelAlloc(File& f, const UserAccess& u, uint64_t arg) {
     NvChannelAlloc a{};
     if (!u.read(u.ctx, &a, arg, sizeof(a))) return kEFAULT;
@@ -679,7 +695,8 @@ inline int64_t ChannelAlloc(File& f, const UserAccess& u, uint64_t arg) {
     if (engine != 0x01 && engine != 0x30) return kEINVAL;   // GR, CE
     Channel* c = nullptr;
     for (auto& x : f.channels) if (!x.used) { c = &x; break; }
-    if (!c) return kENOSPC;
+    // Never wrap and reuse a channel id during this file's lifetime.
+    if (!c || f.next_channel <= 0 || f.next_channel == INT32_MAX) return kENOSPC;
     *c = Channel{}; c->used = true; c->id = f.next_channel++; c->engine = engine;
     if (f.be && !f.be->chan_create(f.be->ctx, f.vas, engine, &c->hw)) { c->used = false; return kENOMEM; }
     a.channel = c->id; a.pushbuf_domains = 0x6;   // VRAM | GART
@@ -1580,6 +1597,15 @@ inline int64_t Ioctl(File& f, const UserAccess& u, uint64_t cmd, uint64_t arg, b
     if (IocType(cmd) != 'd' || !f.dev || !f.dev->valid) return kENOTTY;
     const uint32_t nr = IocNr(cmd), size = IocSize(cmd);
     auto sized = [&](uint32_t want) { return size == want; };
+    NvGetparam getparam{};
+    if (nr == kDrmCommandBase + NV_GETPARAM) {
+        if (!sized(sizeof(getparam))) return kEINVAL;
+        if (!u.read(u.ctx, &getparam, arg, sizeof(getparam))) return kEFAULT;
+        // A single copy of the request selects the query before any pumping.
+        // GETPARAM is file-locked; this query never advances either queue.
+        if (getparam.param == GP_BROOK_ZCULL_CTXSW_BOUND_V1)
+            return GetChannelZcullCtxswBound(f, u, arg, getparam);
+    }
     if (pump && f.be && f.job_count) Pump(f);
     if (pump && f.be) PumpExec(f);
     switch (nr) {
@@ -1594,7 +1620,7 @@ inline int64_t Ioctl(File& f, const UserAccess& u, uint64_t cmd, uint64_t arg, b
         case NR_SYNCOBJ_QUERY: return sized(sizeof(DrmTimelineArray)) ? TimelineQuery(f, u, arg) : kEINVAL;
         case NR_SYNCOBJ_TIMELINE_SIGNAL: return sized(sizeof(DrmTimelineArray)) ? TimelineSignal(f, u, arg) : kEINVAL;
         case NR_SYNCOBJ_TRANSFER: return sized(sizeof(DrmSyncobjTransfer)) ? SyncobjTransfer(f, u, arg) : kEINVAL;
-        case kDrmCommandBase + NV_GETPARAM: return sized(sizeof(NvGetparam)) ? Getparam(f, u, arg) : kEINVAL;
+        case kDrmCommandBase + NV_GETPARAM: return Getparam(f, u, arg, getparam);
         case kDrmCommandBase + NV_VM_INIT: return sized(sizeof(NvVmInit)) ? VmInit(f, u, arg) : kEINVAL;
         case kDrmCommandBase + NV_CHANNEL_ALLOC: return sized(sizeof(NvChannelAlloc)) ? ChannelAlloc(f, u, arg) : kEINVAL;
         case kDrmCommandBase + NV_CHANNEL_FREE: return sized(sizeof(NvChannelFree)) ? ChannelFree(f, u, arg) : kEINVAL;

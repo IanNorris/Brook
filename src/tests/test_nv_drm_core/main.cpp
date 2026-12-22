@@ -96,8 +96,9 @@ struct Fake {
     uint32_t next_vas = 1, flushes = 0, destroyed = 0;
     uint64_t vram_at_flush = 0, vram_at_destroy = 0;
     bool fail_flush = false, fail_map_prefix = false, fail_destroy = false;
-    struct Chan { uint32_t vas, engine; std::vector<std::pair<uint32_t, std::vector<uint64_t>>> subs; uint32_t completed = 0; bool error = false; bool full = false; };
+    struct Chan { uint32_t vas, engine; std::vector<std::pair<uint32_t, std::vector<uint64_t>>> subs; uint32_t completed = 0; bool error = false; bool full = false; int64_t zcull_status = 0; };
     std::map<uint32_t, Chan> chans; uint32_t next_chan = 100, chans_destroyed = 0;
+    uint32_t zcull_queries = 0;
     uint64_t vram_used() const { return vram.Used() + visible.Used(); }
 };
 static Fake g_fake;
@@ -1030,6 +1031,111 @@ static void TestExecDump(const DeviceInfo& dev) {
     g_execCaptureOps = {};
 }
 
+static void TestZcullChannelCapability(const DeviceInfo& dev) {
+    static Fake fixture;
+    Backend backend = kFakeBe;
+    backend.ctx = &fixture;
+    backend.chan_zcull_ctxsw_bound = [](void* ctx, uint32_t vas, uint32_t chan) -> int64_t {
+        auto& fake = *static_cast<Fake*>(ctx);
+        ++fake.zcull_queries;
+        const auto it = fake.chans.find(chan);
+        if (it == fake.chans.end() || it->second.vas != vas || it->second.error) return kENODEV;
+        return it->second.zcull_status;
+    };
+    static File a, b;
+    a.Init(&dev, &backend);
+    b.Init(&dev, &backend);
+    const uint64_t cmd = Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(NvGetparam));
+    assert(IoctlLockClass(cmd) == IoctlLock::File);
+    auto query = [&](File& f, uint64_t id, int64_t expected, uint64_t status = 0) {
+        NvGetparam g{GP_BROOK_ZCULL_CTXSW_BOUND_V1, id};
+        assert(Ioctl(f, U, cmd, uint64_t(&g)) == expected);
+        assert(g.param == GP_BROOK_ZCULL_CTXSW_BOUND_V1);
+        assert(g.value == (expected == 0 ? status : id));
+    };
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
+    assert(NvIo(a, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    assert(NvIo(b, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    auto alloc = [&](File& f, uint32_t engine) {
+        NvChannelAlloc ca{};
+        ca.tt_ctxdma_handle = engine;
+        assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+        return ca.channel;
+    };
+    const int32_t bound = alloc(a, 1), stock = alloc(b, 1);
+    const int32_t ce = alloc(a, 0x30);
+    Channel* channel = FindChannel(a, bound);
+    auto& hw = fixture.chans.at(channel->hw);
+    hw.zcull_status = 1;
+    assert(bound == stock);
+    query(a, bound, 0, 1);
+    query(b, stock, 0, 0);
+    // An identical file-local number belongs only to the querying file.
+    fixture.chans.at(FindChannel(a, ce)->hw).zcull_status = 1;
+    query(a, ce, 0, 0);
+    const uint32_t before = fixture.zcull_queries;
+    query(b, ce, kENOENT);
+    query(a, 0, kEINVAL);
+    query(a, uint64_t(-1), kEINVAL);
+    query(a, uint64_t(INT32_MAX) + 1, kEINVAL);
+    assert(fixture.zcull_queries == before);
+    NvGetparam request{GP_BROOK_ZCULL_CTXSW_BOUND_V1, uint64_t(bound)};
+    assert(Ioctl(a, U, Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(request) - 1), uint64_t(&request)) == kEINVAL);
+    assert(Ioctl(a, U, cmd, 0) == kEFAULT);
+    UserAccess no_write = U;
+    no_write.write = [](void*, uint64_t, const void*, uint64_t) { return false; };
+    assert(Ioctl(a, no_write, cmd, uint64_t(&request)) == kEFAULT);
+    hw.zcull_status = 0;
+    query(a, bound, 0, 0);   // confirmed stock/refusal
+    hw.zcull_status = kENODEV;
+    query(a, bound, kENODEV); // retained or uncertain backend
+    hw.zcull_status = 2;
+    query(a, bound, kENODEV); // unexpected backend status
+    hw.zcull_status = 1;
+    hw.error = true;
+    query(a, bound, kENODEV);
+    hw.error = false;
+    channel->dead = true;
+    query(a, bound, kENODEV);
+    channel->dead = false;
+    a.vm_poisoned = true;
+    query(a, bound, kENODEV);
+    a.vm_poisoned = false;
+    a.abandoned = true;
+    query(a, bound, kENODEV);
+    a.abandoned = false;
+    Backend unsupported = backend;
+    unsupported.chan_zcull_ctxsw_bound = nullptr;
+    a.be = &unsupported;
+    query(a, bound, kENOTTY);
+    a.be = &backend;
+
+    // An ordinary queued job remains queued even when the ring becomes ready.
+    hw.full = true;
+    assert(Exe(a, bound, {{0x100000, 8, 0}}) == 0);
+    assert(channel->job_count == 1 && hw.subs.empty());
+    hw.full = false;
+    query(a, bound, 0, 1);
+    assert(channel->job_count == 1 && hw.subs.empty());
+    NvGetparam legacy{GP_PCI_DEVICE, 0};
+    assert(NvIo(a, NV_GETPARAM, &legacy, sizeof(legacy)) == 0);
+    assert(channel->job_count == 0 && hw.subs.size() == 1);
+    hw.completed = 1;
+    NvChannelFree free{bound};
+    assert(NvIo(a, NV_CHANNEL_FREE, &free, sizeof(free)) == 0);
+    query(a, bound, kENOENT);
+    const int32_t replacement = alloc(a, 1);
+    assert(replacement != bound);
+    query(a, replacement, 0, 0);
+    query(a, bound, kENOENT);
+    a.next_channel = INT32_MAX;
+    NvChannelAlloc exhausted{};
+    exhausted.tt_ctxdma_handle = 1;
+    assert(NvIo(a, NV_CHANNEL_ALLOC, &exhausted, sizeof(exhausted)) == kENOSPC);
+    a.Close();
+    b.Close();
+}
+
 static void TestExec(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File f; f.Init(&dev, &kFakeBe);
@@ -1883,6 +1989,7 @@ int main() {
     TestMemory(dev);
     TestIoctlLocks(dev);
     TestScale(dev);
+    TestZcullChannelCapability(dev);
     TestExec(dev);
     TestExecQueueFull(dev);
     TestDeadProducer(dev);
