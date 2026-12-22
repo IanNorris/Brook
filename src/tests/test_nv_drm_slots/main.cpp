@@ -242,6 +242,86 @@ void TestArenaHooks() {
     assert(!ar.alloc(0x1000, 0x1000, &c, true));   // full
     assert(o.Release(2) == 62 && ar.alloc(0x1000, 0x1000, &c, true));
 }
+void TestZcullBoundChannelLiveness() {
+    namespace z = brook::nvgsp::zcull;
+    const z::ChannelLiveness healthy{
+        .gr_up = true,
+        .rm_running = true,
+        .not_finalized = true,
+        .transport_certain = true,
+        .vas_live = true,
+        .vas_used = true,
+        .vas_not_retained = true,
+        .gart_retirement_certain = true,
+        .channel_live = true,
+        .channel_used = true,
+        .owner_matches = true,
+        .channel_not_dead = true,
+        .stage = z::Stage::Bound,
+    };
+    RcChannelLifetimes<1> channel;
+    assert(channel.Begin(0));
+    uint32_t snapshots = 0, failures = 0;
+    auto submit = [&](z::Stage prior_stage, const z::ChannelLiveness& state) {
+        return z::AdmitSubmission(prior_stage, [&] {
+            ++snapshots;
+            return state;
+        }, [&] {
+            ++failures;
+            channel.MarkLocalFailure(0);
+        });
+    };
+    assert(healthy.Status() == z::BindingStatus::Bound);
+    assert(submit(z::Stage::Bound, healthy));
+    assert(snapshots == 1 && failures == 0 && !channel.Dead(0));
+    // Every live/owner condition is necessary to report a bound channel.
+    // A previously bound submission must fail and mark the channel dead
+    // when the condition is lost, including terminal GR stop and retention
+    // from a failed sibling creation in its VAS.
+    constexpr bool z::ChannelLiveness::*conditions[] = {
+        &z::ChannelLiveness::gr_up, &z::ChannelLiveness::rm_running,
+        &z::ChannelLiveness::not_finalized, &z::ChannelLiveness::transport_certain,
+        &z::ChannelLiveness::vas_live, &z::ChannelLiveness::vas_used,
+        &z::ChannelLiveness::vas_not_retained, &z::ChannelLiveness::gart_retirement_certain,
+        &z::ChannelLiveness::channel_live, &z::ChannelLiveness::channel_used,
+        &z::ChannelLiveness::owner_matches, &z::ChannelLiveness::channel_not_dead,
+    };
+    for (auto condition : conditions) {
+        auto unavailable = healthy;
+        unavailable.*condition = false;
+        assert(unavailable.Status() == z::BindingStatus::Unavailable);
+        assert(channel.Begin(0));
+        const uint32_t before = failures;
+        assert(!submit(z::Stage::Bound, unavailable));
+        assert(channel.Dead(0) && failures == before + 1);
+        // The additional gate must never inspect or veto a stock submit.
+        assert(channel.Begin(0));
+        const uint32_t before_snapshots = snapshots;
+        unavailable.stage = z::Stage::Disabled;
+        assert(submit(z::Stage::Disabled, unavailable));
+        assert(!channel.Dead(0) && failures == before + 1 && snapshots == before_snapshots);
+    }
+    auto stock = healthy;
+    stock.stage = z::Stage::Disabled;
+    assert(stock.Status() == z::BindingStatus::Stock);
+    assert(channel.Begin(0));
+    assert(submit(z::Stage::Disabled, stock) && !channel.Dead(0));
+    // If the snapshot of a formerly bound channel ever loses Stage::Bound,
+    // it cannot become a successful stock submission under this gate.
+    assert(!submit(z::Stage::Bound, stock) && channel.Dead(0));
+    // Retention belongs to the VAS, even if the retained context was a
+    // different unpublished channel. The remaining bound channel fails
+    // closed; the stock path retains its existing admission behavior.
+    z::VasLifetime vas;
+    vas.Retain();
+    auto retained = healthy;
+    retained.vas_not_retained = vas.MayCreate();
+    assert(channel.Begin(0));
+    assert(retained.Status() == z::BindingStatus::Unavailable);
+    assert(!submit(z::Stage::Bound, retained) && channel.Dead(0));
+    std::printf("test_nv_drm_slots: bound capability and submit liveness passed\n");
+}
+
 // Zcull geometry, pre-schedule admission, and checked retirement.  The
 // fake only verifies the public control/ownership order; it never uses a GPU.
 void TestZcullContextLifetime() {
@@ -527,6 +607,7 @@ int main() {
     TestStaleClientRecovery();
     TestConcurrentCreates();
     TestDeferredRcRetirement();
+    TestZcullBoundChannelLiveness();
     TestZcullContextLifetime();
     TestZcullUncertainAdmission();
     TestZcullPartialClearRetirement();

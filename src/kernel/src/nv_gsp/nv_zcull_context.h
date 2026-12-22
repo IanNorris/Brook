@@ -70,6 +70,45 @@ struct Context {
     Stage stage = Stage::Disabled;
 };
 
+enum class BindingStatus { Unavailable, Stock, Bound };
+
+// An own-file backend snapshot, gathered under AUX. A positive answer
+// requires the same live channel and VAS, a healthy transport and GR,
+// and the actual confirmed bind state.
+struct ChannelLiveness {
+    bool gr_up = false;
+    bool rm_running = false;
+    bool not_finalized = false;
+    bool transport_certain = false;
+    bool vas_live = false;
+    bool vas_used = false;
+    bool vas_not_retained = false;
+    bool gart_retirement_certain = false;
+    bool channel_live = false;
+    bool channel_used = false;
+    bool owner_matches = false;
+    bool channel_not_dead = false;
+    Stage stage = Stage::Disabled;
+
+    BindingStatus Status() const {
+        if (!gr_up || !rm_running || !not_finalized || !transport_certain ||
+            !vas_live || !vas_used || !vas_not_retained || !gart_retirement_certain ||
+            !channel_live || !channel_used || !owner_matches || !channel_not_dead)
+            return BindingStatus::Unavailable;
+        return stage == Stage::Bound ? BindingStatus::Bound : BindingStatus::Stock;
+    }
+};
+
+// Only a previously bound channel needs this additional submission gate.
+// If it loses availability, fail its submission and mark it dead, rather
+// than allow execution with a lost context. Keep stock submission unchanged.
+template <class Snapshot, class MarkDead>
+inline bool AdmitSubmission(Stage stage, Snapshot snapshot, MarkDead mark_dead) {
+    if (stage != Stage::Bound || snapshot().Status() == BindingStatus::Bound) return true;
+    mark_dead();
+    return false;
+}
+
 struct Layout { uint64_t va = 0, bytes = 0, align = 0; };
 inline bool Plan(uint32_t size, uint32_t alignment, uint64_t next, uint64_t end, Layout& layout) {
     if (!size || size > kMaxBytes || !alignment || (alignment & (alignment - 1)) ||

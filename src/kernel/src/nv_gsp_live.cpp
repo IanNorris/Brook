@@ -4972,14 +4972,33 @@ void GlassHarvest(nvd::Chan& ch, uint32_t done) {
 }
 // Called under AUX with the owning file locked (or by the internal owner).
 // A published bound context pins the arena generation until checked retirement.
-bool NvdChannelAvailable(uint32_t vas, uint32_t chan) {
+zcull::ChannelLiveness NvdChannelLiveness(uint32_t vas, uint32_t chan) {
     // GR stop clears up under AUX before terminal shutdown changes the RM
     // flags outside AUX. Test up first to avoid reading those flags then.
-    return g_gr.up && g_rmRunning && !g_finiDone && g_zcullTransport.MayIssue() &&
-           nvd::g_vasSlots.Live(vas) && nvd::g_vas[vas].used &&
-           nvd::g_vas[vas].zcull_lifetime.MayCreate() && !nvd::g_vas[vas].gart_retire_uncertain &&
-           nvd::g_chanSlots.Live(chan) && nvd::g_chan[chan].used &&
-           nvd::g_chan[chan].vas == vas && !g_renderRc.Dead(chan);
+    zcull::ChannelLiveness state;
+    state.gr_up = g_gr.up;
+    if (!state.gr_up) return state;
+    state.rm_running = g_rmRunning;
+    state.not_finalized = !g_finiDone;
+    state.transport_certain = g_zcullTransport.MayIssue();
+    state.vas_live = nvd::g_vasSlots.Live(vas);
+    if (state.vas_live) {
+        const auto& owner = nvd::g_vas[vas];
+        state.vas_used = owner.used;
+        state.vas_not_retained = owner.zcull_lifetime.MayCreate();
+        state.gart_retirement_certain = !owner.gart_retire_uncertain;
+    }
+    state.channel_live = nvd::g_chanSlots.Live(chan);
+    if (state.channel_live) {
+        const auto& channel = nvd::g_chan[chan];
+        state.channel_used = channel.used;
+        state.owner_matches = channel.vas == vas;
+        if (state.channel_used && state.owner_matches) {
+            state.channel_not_dead = !g_renderRc.Dead(chan);
+            state.stage = channel.zcull_ctx.stage;
+        }
+    }
+    return state;
 }
 
 bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
@@ -4998,8 +5017,9 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     // Terminal GR stop is allowed with owners still present. Serialize this
     // gate with that stop so a previously confirmed context cannot execute
     // after GR teardown, even before g_rmRunning is cleared.
-    if (ch.zcull_ctx.stage == zcull::Stage::Bound && !NvdChannelAvailable(ch.vas, chan)) {
-        g_renderRc.MarkLocalFailure(chan);
+    if (!zcull::AdmitSubmission(ch.zcull_ctx.stage,
+            [&] { return NvdChannelLiveness(ch.vas, chan); },
+            [&] { g_renderRc.MarkLocalFailure(chan); })) {
         NvAuxRelease(lock);
         return false;
     }
@@ -5097,8 +5117,9 @@ bool NvdChanError(void*, uint32_t chan) {
 int64_t NvdChanZcullCtxswBound(void*, uint32_t vas, uint32_t chan) {
     NvAuxLock* lock = NvAuxSharedLock();
     NvAuxAcquire(lock);
-    const int64_t result = !NvdChannelAvailable(vas, chan) ? nvdrm::kENODEV :
-        (nvd::g_chan[chan].zcull_ctx.stage == zcull::Stage::Bound ? 1 : 0);
+    const auto status = NvdChannelLiveness(vas, chan).Status();
+    const int64_t result = status == zcull::BindingStatus::Unavailable ? nvdrm::kENODEV :
+        (status == zcull::BindingStatus::Bound ? 1 : 0);
     NvAuxRelease(lock);
     return result;
 }

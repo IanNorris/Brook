@@ -47,6 +47,15 @@ ring writes. A loss marks the submitting channel failed. RC death,
 retention and terminal loss cannot silently convert a previously
 confirmed live channel into a stock executable channel.
 
+Retention applies to an entire VAS. A failed sibling creation whose
+cleanup has not been confirmed can therefore make another previously
+bound channel unavailable. The bound-only gate conservatively fails
+that channel's next submission because the VAS mapping may remain
+uncertain. The stock submission path and baseline file poison policy
+retain their existing semantics. Both status classification and the
+bound-only submission decision use the same host-tested pure
+liveness predicate.
+
 The NVK client must require successful return and value exactly 1
 for every actual graphics submission channel of its logical device,
 before allowing context-switch-dependent Zcull load behavior. Any
