@@ -137,6 +137,8 @@ struct GrState {
     uint64_t rt_vram = 0, rt_bytes = 0;   // the colour target, kept across `gr clear` runs
 };
 
+enum class ClosePolicy { Continue, StopOnUnconfirmed };
+
 template <class Bus, class Api, class VramIo>
 struct GrCtx {
     Bus& bus; Api& api; VramIo& vram; const ChipOps& c; VramArena& arena; GrResult& r;
@@ -443,32 +445,42 @@ struct GrCtx {
         ++s.promoted;
         return true;
     }
-    uint32_t Close(GrScope& s, bool* complete = nullptr) {
+    uint32_t Close(GrScope& s, bool* complete = nullptr, ClosePolicy policy = ClosePolicy::Continue) {
         namespace rm = rm570;
         uint32_t freed = 0;
         const uint32_t expected = s.nlive;
         bool unset = true;
+        const bool stop = policy == ClosePolicy::StopOnUnconfirmed;
         while (s.nlive) {
-            --s.nlive;
-            const uint32_t h = s.live[s.nlive];
+            const uint32_t index = s.nlive - 1;
+            if (!stop) --s.nlive;
+            const uint32_t h = s.live[index];
             if (h == s.h_vas && s.unset_pd) {
                 rm::NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS u = {s.h_vas, 0};
                 unset = api.Control(s.base, s.base + grh::kDevice,
                                     rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
+                if (stop && !unset) break;
             }
             bool ok;
             if (h == s.base) ok = api.Free(s.base, 0, s.base);
-            else ok = api.Free(s.base, s.parent[s.nlive], h);
+            else ok = api.Free(s.base, s.parent[index], h);
             if (ok) ++freed;
             if (trace) trace("free", h, 0, ok ? 0 : (api.status ? api.status : 0xffffffffu));
+            // In a checked experimental retirement the failed object and
+            // every remaining parent stay tracked. No later RM command may
+            // follow an unconfirmed acknowledgement in this transaction.
+            if (stop) {
+                if (!ok) break;
+                --s.nlive;
+            }
         }
         r.freed += freed;
         if (complete) *complete = unset && freed == expected;
         return freed;
     }
-    bool CloseChecked(GrScope& s) {
+    bool CloseChecked(GrScope& s, ClosePolicy policy = ClosePolicy::Continue) {
         bool complete = false;
-        Close(s, &complete);
+        Close(s, &complete, policy);
         return complete || fail("RM teardown acknowledgement");
     }
     bool Threed(GrScope& s, uint32_t h) {

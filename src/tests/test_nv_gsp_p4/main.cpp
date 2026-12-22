@@ -29,6 +29,7 @@
 #include "nv_glass_layout.h"
 #include "nv_bar1_pool.h"
 #include "nv_gsp/nv_gsp_m4.h"
+#include "nv_gsp/nv_zcull_context.h"
 using brook::NvCeJob; using brook::NvCeRect;
 #include "../nv_gsp_fake/fake_gpu.h"
 #include "../nv_gsp_fake/fake_rm.h"
@@ -36,6 +37,99 @@ using brook::NvCeJob; using brook::NvCeRect;
 
 using namespace brook::nvgsp;
 using synth_fw::Bytes;
+
+static void TestCheckedZcullCloseStopsOnFailure()
+{
+    namespace z = brook::nvgsp::zcull;
+    struct Bus {} bus;
+    struct Vram {} vram;
+    struct Api {
+        std::vector<char> calls;
+        unsigned fail_at = 0;
+        bool timeout = true;
+        uint32_t status = 0, rpc_result = 0;
+        QStatus q = QStatus::Ok;
+        bool Ack(char operation) {
+            calls.push_back(operation);
+            const bool ok = calls.size() != fail_at;
+            q = !ok && timeout ? QStatus::Timeout : QStatus::Ok;
+            status = !ok && !timeout ? 1 : 0;
+            return ok;
+        }
+        bool Control(uint32_t, uint32_t, uint32_t cmd, void*, uint32_t) {
+            assert(cmd == rm570::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
+            return Ack('u');
+        }
+        bool Free(uint32_t base, uint32_t parent, uint32_t object) {
+            assert(base == 1 && (object == 1 ? parent == 0 : parent == object - 1));
+            return Ack(char('0' + object));
+        }
+    };
+    const std::vector<char> expected{'3', 'u', '2', '1'};
+    auto make_scope = [] {
+        GrScope scope;
+        scope.base = 1;
+        scope.h_vas = 2;
+        scope.unset_pd = true;
+        scope.nlive = 3;
+        for (unsigned i = 0; i < 3; ++i) {
+            scope.live[i] = i + 1;
+            scope.parent[i] = i;
+        }
+        return scope;
+    };
+    const ChipOps chip{};
+    VramArena arena{};
+    // A failed first/middle/last acknowledgement, including UNSET, never
+    // issues the next cleanup call. A complete acknowledged close retires
+    // the mapped backing. Both timeout and explicit error are unconfirmed.
+    for (bool timeout : {false, true}) {
+        for (unsigned fail = 0; fail <= expected.size(); ++fail) {
+            Api api; api.fail_at = fail; api.timeout = timeout;
+            GrResult result;
+            GrScope scope = make_scope();
+            GrCtx<Bus, Api, Vram> ctx{bus, api, vram, chip, arena, result};
+            z::Owners owners; owners.Acquire();
+            z::TransportGate transport;
+            z::VasLifetime vas;
+            z::Context backing;
+            backing.pa = backing.va = backing.bytes = z::kPage;
+            backing.map_attempted = true;
+            unsigned unmaps = 0, invalidates = 0, releases = 0;
+            const bool retired = z::Retire(backing,
+                [&] {
+                    const bool closed = ctx.CloseChecked(scope, ClosePolicy::StopOnUnconfirmed);
+                    if (!closed) transport.MarkUncertain();
+                    return closed;
+                },
+                [&](uint64_t, uint64_t) { ++unmaps; return true; },
+                [&] { ++invalidates; return true; },
+                [&] { ++releases; owners.Retired(); });
+            if (!retired) vas.Retain();
+            if (fail == 0) {
+                assert(retired && api.calls == expected && scope.nlive == 0 && result.freed == 3);
+                assert(unmaps == 1 && invalidates == 1 && releases == 1 && owners.Count() == 0);
+                assert(transport.MayIssue() && vas.MayCreate());
+            } else {
+                assert(!retired && api.calls == std::vector<char>(expected.begin(), expected.begin() + fail));
+                const unsigned freed = fail == 1 ? 0 : fail == 4 ? 2 : 1;
+                assert(result.freed == freed && scope.nlive == 3 - freed);
+                assert(unmaps == 0 && invalidates == 0 && releases == 0 && owners.Count() == 1);
+                assert(backing.map_attempted && !owners.MayReset(false));
+                assert(!transport.MayIssue() && !vas.MayCreate());
+                assert(!vas.CloseChecked([] { assert(false); return true; }));
+            }
+            // The pre-existing generic checked close still visits its
+            // complete reverse-order cleanup list, even when a call fails.
+            Api stock; stock.fail_at = fail; stock.timeout = timeout;
+            GrResult stock_result;
+            scope = make_scope();
+            GrCtx<Bus, Api, Vram> stock_ctx{bus, stock, vram, chip, arena, stock_result};
+            assert(stock_ctx.CloseChecked(scope) == (fail == 0));
+            assert(stock.calls == expected && scope.nlive == 0);
+        }
+    }
+}
 
 static void TestGlassPriorityGroup()
 {
@@ -483,6 +577,7 @@ static void TestGrCompletionRoute() {
 
 int main(int argc, char** argv) {
     TestGrCompletionRoute();
+    TestCheckedZcullCloseStopsOnFailure();
     TestGlassPriorityGroup();
     const char* record = nullptr;
     uint32_t record_vga = 0x1;

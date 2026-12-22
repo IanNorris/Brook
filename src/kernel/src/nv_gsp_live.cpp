@@ -4634,7 +4634,9 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         const bool held = ch.zcull_ctx.bytes != 0;
         return zcull::Retire(ch.zcull_ctx,
             [&] {
-                const bool closed = x.CloseChecked(s) && !s.priority_cleanup_failed;
+                const bool closed = held
+                    ? !s.priority_cleanup_failed && x.CloseChecked(s, ClosePolicy::StopOnUnconfirmed)
+                    : x.CloseChecked(s) && !s.priority_cleanup_failed;
                 if (held && !closed) g_zcullTransport.MarkUncertain();
                 return closed;
             },
@@ -4860,7 +4862,7 @@ bool NvdChanDestroy(void*, uint32_t chan) {
         auto& v = nvd::g_vas[ch.vas];
         return zcull::Retire(ch.zcull_ctx,
             [&] {
-                const bool closed = x.CloseChecked(ch.s);
+                const bool closed = mapped ? x.CloseChecked(ch.s, ClosePolicy::StopOnUnconfirmed) : x.CloseChecked(ch.s);
                 if (mapped && !closed) g_zcullTransport.MarkUncertain();
                 return closed;
             },
