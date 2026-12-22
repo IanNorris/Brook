@@ -382,7 +382,7 @@ def embed_nv_glass(args, initrd, rc):
 
     roots = args.build_root / 'gcroots'
     package = Path(run(['nix-build', '-o', roots / 'nv-glass',
-                        ROOT / 'tools/vulkan-compositor-pkg/default.nix'],
+                        ROOT / 'tools/vulkan-compositor-admission-pkg/default.nix'],
                        stdout=subprocess.PIPE, text=True).stdout.strip())
     gc_root(mesa, roots / 'nv-glass-mesa')
     services = {}

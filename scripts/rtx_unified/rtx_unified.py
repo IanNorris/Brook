@@ -440,6 +440,12 @@ def build_renderer(p, e):
         shutil.rmtree(native)
     pkg = ROOT / "tools/vulkan-compositor-pkg"
     shutil.copytree(pkg, native)
+    # Keep the frozen package intact and apply the same overlay used by the
+    # NVIDIA admission package to this independent native build.
+    admission = ROOT / "tools/vulkan-compositor-admission-pkg"
+    run(["patch", "--batch", "--forward", "-p1", "-i",
+         admission / "desktop-renderer-admission.patch"], cwd=native)
+    shutil.copyfile(admission / "desktop_nv_body_test.c", native / "desktop_nv_body_test.c")
     config = (pkg / "default.nix").read_text()
     for relative in re.findall(r"cp \$\{(\.\./\.\./src/shared/[^}]+)\}", config):
         shutil.copyfile((pkg / relative).resolve(), native / Path(relative).name)
@@ -484,6 +490,14 @@ def renderer_tests(p, e):
                     cwd=native, env=e, check=False, capture_output=True, text=True)
         rc = build.returncode or run([binary], cwd=native, env=e, check=False, capture_output=True).returncode
         results[name] = "passed" if rc == 0 else f"FAILED rc={rc}"
+    # This must exercise the binaries compiled from the patched source above.
+    binary = native / "host-desktop-nv-body-test"
+    run([GCC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+         "-isystem", VK_HEADERS, "desktop_nv_body_test.c", "renderer.o", "graphics_image.o", "graphics_pass.o",
+         "quad_pass.o", f"-L{VULKAN}", f"-Wl,-rpath,{VULKAN}:{GLIBC}", "-lvulkan", "-lm",
+         "-o", binary], cwd=native, env=e)
+    run([binary], cwd=native, env=e)
+    results["desktop_nv_body_test"] = "passed"
     if (native / "desktop_supervisor_test.py").exists():
         unstripped = native / "brook-desktop-supervisor-host"
         run([GCC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "desktop_supervisor.c", "-o", unstripped],
