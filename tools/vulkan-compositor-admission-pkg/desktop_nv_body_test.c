@@ -37,7 +37,7 @@ int body_test_ioctl(int fd,unsigned long request,...);
 #undef main
 
 enum { W=640,H=384,CW=128,CH=96,CX=40,CY=40, CHROME_W=136, CHROME_H=112,
-       CHROME_ALLOC=(CHROME_W*CHROME_H*4+4095)&~4095 };
+       CHROME_ALLOC=(CHROME_W*CHROME_H*4+4095)&~4095, WIDE=7680,TALL=2160,LARGE_W=3000,LARGE_H=1200 };
 static struct {
     unsigned submissions, completed, presented, reports, admitted, lastMask;
     int argb, rejected, failedPresent, disabledAtlas, wrongGeneration, stale, occluded;
@@ -46,6 +46,10 @@ static struct {
     int chrome,chromeError;
     uint64_t chromeKey,chromeExpectedVersion;
     unsigned chromeCaptures,chromeKeeps,chromeChecks;
+    int large,largeError;
+    uint32_t largeX,largeY,largeW,largeH;
+    uint64_t largeGeneration,expectedArea;
+    unsigned expectedRegions,largeCaptures,largeKeeps;
 } test;
 static struct BrookDesktopBody body(void)
 {
@@ -55,6 +59,13 @@ static struct BrookDesktopBody body(void)
 static void layer_query(struct BrookDesktopLayers *l)
 {
     l->count=1;l->reserved=19|BROOK_DESKTOP_BODY_PRESENT;
+    if(test.large){
+        l->reserved=19;l->layers[0]=(struct BrookDesktopLayer){.incarnation=7,.generation=test.largeGeneration,
+            .bytes=(uint64_t)test.largeW*test.largeH*4,.window=1,.width=test.largeW,.height=test.largeH,
+            .stride=test.largeW,.clientWidth=test.largeW,.clientHeight=test.largeH,
+            .clientX=test.largeX,.clientY=test.largeY,.upscale=1,.flags=BROOK_DESKTOP_LAYER_LEGACY_OPAQUE};
+        return;
+    }
     l->layers[0]=(struct BrookDesktopLayer){.incarnation=7,.generation=3,.bytes=CW*CH*4,
         .window=1,.width=CW,.height=CH,.stride=CW,.clientWidth=CW,.clientHeight=CH,
         .clientX=CX,.clientY=CY,.upscale=1,.flags=test.argb?0:BROOK_DESKTOP_LAYER_LEGACY_OPAQUE};
@@ -89,10 +100,28 @@ long body_test_syscall(long number,...)
                 .version=BROOK_DESKTOP_FOCUS_VERSION,.window=1,.incarnation=7,.state=BROOK_WINDOW_STATE_FULLSCREEN};return 0;
         case BROOK_DESKTOP_SURFACES_QUERY:((struct BrookDesktopSurfaces*)l)->count=0;return 0;
         case BROOK_DESKTOP_BACKDROP_QUERY:
+            if(test.large){l->count=1;l->layers[0]=(struct BrookDesktopLayer){.incarnation=5,.generation=2,
+                .bytes=WIDE*TALL*4,.width=WIDE,.height=TALL,.stride=WIDE};return 0;}
             l->count=1;l->layers[0]=(struct BrookDesktopLayer){.incarnation=5,.generation=2,
                 .bytes=W*H*4,.width=W,.height=H,.stride=W};return 0;
         case BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED_SELECTIVE:
             assert(test.direct && a[3]==1);return 0;
+        case BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED_KEEP:
+            assert(test.large && a[3]==0);
+            /* The mock follows the public keep request's generation and
+             * checked dimensions. Copy only into the owned fixture buffer. */
+            {const struct BrookDesktopLayer old=l->layers[0];
+             layer_query(l);
+             struct BrookDesktopLayer *c=&l->layers[0];
+             c->pixels=old.pixels;c->capacity=old.capacity;
+             assert(c->pixels && c->capacity>=c->bytes);
+             if((a[4]&1) && old.generation==c->generation && old.width==c->width &&
+                old.height==c->height && old.stride==c->stride && old.bytes==c->bytes){
+                 c->flags|=BROOK_DESKTOP_LAYER_KEPT;++test.largeKeeps;return 0;
+             }
+             ((uint32_t*)(uintptr_t)c->pixels)[0]=0xff000000u|(uint32_t)test.largeGeneration;
+             if(test.largeError)return errno=EIO,-1;
+             ++test.largeCaptures;return 0;}
         case BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED:{
             assert(l->count==1 && l->layers[0].pixels && l->layers[0].capacity>=CW*CH*4);
             uint32_t *pixels=(void*)(uintptr_t)l->layers[0].pixels;
@@ -124,6 +153,13 @@ long body_test_syscall(long number,...)
         if(a[0]==BROOK_DESKTOP_OVERLAY_CURSOR){
             memset((void*)a[2],0,(size_t)a[3]);return 0;
         }
+    }else if(number==BROOK_SYS_WM_GET_OUTPUTS && test.large){
+        struct brook_outputs_header *header=(void*)a[0];
+        struct brook_output_desc *out=(void*)a[1];
+        header->count=2;header->generation=1;
+        for(unsigned i=0;i<2;++i)out[i]=(struct brook_output_desc){.id=i,.flags=BROOK_OUTPUT_ENABLED|BROOK_OUTPUT_CONNECTED,
+            .x=i*3840,.width=3840,.height=TALL};
+        return 2;
     }else if(number==BROOK_SYS_WM_GET_OUTPUTS && test.direct){
         struct brook_outputs_header *header=(void*)a[0];
         struct brook_output_desc *out=(void*)a[1];
@@ -136,9 +172,21 @@ long body_test_syscall(long number,...)
         const struct BrookGpuNvDirectPresent *p=(void*)a[1];
         assert(test.direct && p->head.copy.width==W && p->head.copy.height==H);
         ++test.directPresents;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.large &&
+             (a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS)){
+        const struct BrookGpuNvRegionalPresent *p=(void*)a[1];
+        assert(p->frame.width==WIDE && p->frame.height==TALL && test.completed>test.presented);
+        if(a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS){
+            const struct BrookGpuNvRegionalRectsPresent *r=(void*)p;
+            assert(r->count==test.expectedRegions && r->base);
+            uint64_t area=0;for(unsigned i=0;i<r->count;++i)area+=(uint64_t)r->rects[i].width*r->rects[i].height;
+            assert(area==test.expectedArea);
+        }else assert(test.expectedRegions==1 && (uint64_t)p->width*p->height==test.expectedArea);
+        if(test.failedPresent)return errno=EIO,-1;
+        ++test.presented;return 0;
     }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && a[0]==BROOK_GPU_HANDOFF_NV_PRESENT){
         const struct BrookGpuNvPresent *p=(void*)a[1];
-        assert(p->width==W && p->height==H && p->display==5 && test.completed>test.presented);
+        assert(p->width==(test.large?WIDE:W) && p->height==(test.large?TALL:H) && p->display==5 && test.completed>test.presented);
         if(test.failedPresent)return errno=EIO,-1;
         ++test.presented;return 0;
     }
@@ -167,6 +215,12 @@ BrookVkResult test_submit(BrookVkQuadPass *p,const uint32_t *scene,size_t words,
 {
     (void)p;(void)words;(void)output;(void)holes;
     ++test.submissions;test.tiles=test.bodyDraws=0;
+    if(test.large){
+        assert(plan->regionCount==test.expectedRegions && plan->damagePixels==test.expectedArea);
+        assert(!glass->count);
+        printf("coarse fixture draw=%llu regions=%u\n",(unsigned long long)plan->damagePixels,plan->regionCount);
+        return BROOK_VK_PENDING;
+    }
     if(test.chrome){
         unsigned matches=0;
         for(size_t i=0;i<count;++i)if(sources[i].buffer.width==CHROME_W && sources[i].buffer.height==CHROME_H){
@@ -214,8 +268,69 @@ static void held_source(struct Source *s,size_t bytes)
     *s=(struct Source){.fd=fd,.handle=1,.size=bytes,.map=map,.serial=1};
 }
 
-int main(void)
+static int coarse_test(void)
 {
+    static struct RenderContext ctx;
+    static struct QuadPlan plan;
+    static struct DesktopTrackState track,displayed;
+    static unsigned renderer,quad;
+    context_init(&ctx);
+    ctx.renderer=(void*)&renderer;ctx.quad=(void*)&quad;ctx.plan=&plan;ctx.track=&track;g_trackDisplayed=&displayed;
+    ctx.width=WIDE;ctx.height=TALL;ctx.output=memfd_create("glass-coarse-output",MFD_CLOEXEC);
+    ctx.outputBytes=WIDE*TALL*4;assert(ctx.output>=0 && !ftruncate(ctx.output,ctx.outputBytes));
+    held_source(&ctx.background,(WIDE*TALL*4+4095)&~4095);
+    held_source(&ctx.client[0],(LARGE_W*LARGE_H*4+4095)&~4095);
+    ctx.backdropIdentity=(struct BackdropIdentity){5,2,WIDE*TALL*4,WIDE,TALL};
+    ctx.overlayGeneration=1;ctx.overlayWidth=WIDE;ctx.overlayHeight=TALL;
+    g_gpuChannel.listener=g_gpuChannel.peer=-1;
+    g_nvGlass=1;g_trackDamage=1;g_nvRegionalDraw=1;g_nvRegionalRects=1;g_focusSupported=0;
+    g_clientKeep=1;g_chromeKeep=0;g_snowRequested=0;g_backdropBlur=0;
+    glass_rain_init(&g_rain,0,0);
+    test.large=1;test.largeGeneration=1;test.largeW=LARGE_W;test.largeH=LARGE_H;test.largeX=100;test.largeY=100;
+    uint32_t visible=0;uint64_t presented=0;
+    test.expectedArea=WIDE*TALL;test.expectedRegions=1;
+    int rc=render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL);
+    if(rc)fprintf(stderr,"coarse first rc=%d errno=%d stage=%s\n",rc,errno,g_failStage);
+    assert(!rc && g_trackDisplayed->valid && test.largeCaptures==1);
+    unsigned submissions=test.submissions;
+    assert(render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL)==2);
+    assert(test.submissions==submissions && test.largeKeeps==1);
+    test.largeGeneration=2;test.expectedArea=LARGE_W*LARGE_H;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    test.largeX=4000;test.expectedArea=2*LARGE_W*LARGE_H;test.expectedRegions=2;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    test.largeW=2800;test.largeH=1100;test.largeGeneration=3;
+    test.expectedArea=LARGE_W*LARGE_H;test.expectedRegions=1;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    assert(!munmap(ctx.client[0].map,ctx.client[0].size) && !close(ctx.client[0].fd));
+    held_source(&ctx.client[0],(test.largeW*test.largeH*4+4095)&~4095);ctx.client[0].serial=2;
+    test.expectedArea=test.largeW*test.largeH;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    test.largeError=1;test.largeGeneration=4;submissions=test.submissions;
+    assert(render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL)<0 && test.submissions==submissions);
+    test.largeError=0;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    test.failedPresent=1;test.largeGeneration=5;
+    assert(render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL)<0 && !ctx.nvOutputReady);
+    test.failedPresent=0;test.expectedArea=WIDE*TALL;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    g_trackDisplayed->valid=0;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    ctx.client[0].snapshotVersion=UINT64_MAX-1;test.largeGeneration=6;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    assert(!g_trackDisplayed->valid && !source_snapshot_version(&ctx.client[0]));
+    ctx.client[0].serial=0;ctx.client[0].snapshotVersion=1;test.largeGeneration=7;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    assert(!g_trackDisplayed->valid);
+    ctx.client[0].serial=3;g_nvRegionalDraw=0;test.largeGeneration=8;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL));
+    puts("HOST_NV_COARSE_DAMAGE_PASS changed, kept, moved, resized, rebind, failed copy/present, invalid baseline, unknown identity/version, nonregional");
+    return 0;
+}
+int main(int argc,char **argv)
+{
+    if(argc==2 && !strcmp(argv[1],"--coarse-qa"))return coarse_test();
+    assert(argc==1);
     static struct RenderContext ctx;
     static struct QuadPlan plan;
     static struct DesktopTrackState track;

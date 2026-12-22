@@ -1,0 +1,103 @@
+--- a/desktop_renderer.c
++++ b/desktop_renderer.c
+@@ -1373,7 +1373,8 @@
+     if(ioctl(drm,IOC(0x2d,sizeof(prime)),&prime))goto fail;
+     out->fd=prime.fd;
+     static uint64_t serial;
+-    out->serial=++serial;
++    if(serial!=UINT64_MAX)++serial;
++    out->serial=serial==UINT64_MAX?0:serial;
+     return 0;
+ fail:
+     {int error=errno;source_close(drm,out);errno=error;}
+@@ -2131,8 +2132,15 @@
+         memcpy(trackWindow->layer,&content,sizeof(content));
+         if(trackOk && !direct && !hidden){
+             struct DesktopClientHeld *held=&ctx->clientHeld[i];
++            /* A large regional CPU capture has a checked owned storage
++             * identity and version. Damage its entire layer when changed,
++             * avoiding both a full desktop draw and a full pixel hash. */
++            if(g_nvGlass && g_nvRegionalDraw && client[i].size>=DESKTOP_NV_UNTRACKED_BYTES &&
++               client[i].serial && source_snapshot_version(&client[i])){
++                trackWindow->captureSerial=client[i].serial;
++                trackWindow->captureVersion=source_snapshot_version(&client[i]);
+             /* Kept pixels are unchanged: reuse their band hashes. */
+-            if((keptMask&(1u<<i)) && desktop_client_bands_match(held,content.sourceStrideWords,content.sourceX,content.sourceY,
++            }else if((keptMask&(1u<<i)) && desktop_client_bands_match(held,content.sourceStrideWords,content.sourceX,content.sourceY,
+                                                                 content.sourceWidthUsed,content.sourceHeightUsed)){
+                 trackWindow->content=held->bands;++g_clientStats.bandReuses;
+             }else if(g_nvGlass && !(keptMask&(1u<<i)) && client[i].size>=DESKTOP_NV_UNTRACKED_BYTES){
+--- a/desktop_track.h
++++ b/desktop_track.h
+@@ -31,6 +31,8 @@
+ struct DesktopTrackWindow {
+     uint32_t window,direct,hasChrome,chromeOpacity;
+     uint64_t incarnation,commit;
++    /* Nonzero pair identifies a successful coarse CPU capture. */
++    uint64_t captureSerial,captureVersion;
+     /* Content layer words; the buffer offset and stride are not compared
+      * for GPU sources, whose identity is the commit. */
+     uint32_t layer[BROOK_VK_LAYER_WORDS];
+@@ -174,6 +176,9 @@
+         }
+         if(now->direct){
+             if(now->commit!=was->commit)desktop_damage_add(damage,desktop_track_layer_bounds(now->layer),width,height);
++        }else if(now->captureSerial || was->captureSerial){
++            if(now->captureSerial!=was->captureSerial || now->captureVersion!=was->captureVersion)
++                desktop_damage_add(damage,desktop_track_layer_bounds(now->layer),width,height);
+         }else if(now->content.count!=was->content.count || now->content.rows!=was->content.rows)
+             desktop_damage_add(damage,desktop_track_layer_bounds(now->layer),width,height);
+         else desktop_track_band_damage(&now->content,&was->content,1,now,now->layer[7],damage,width,height);
+--- a/desktop_app_present.h
++++ b/desktop_app_present.h
+@@ -96,6 +96,8 @@
+         if(was->window!=now->window || was->incarnation!=now->incarnation)continue;
+         if(was->direct!=now->direct)return 1;
+         if(now->direct)return was->commit!=now->commit;
++        if(now->captureSerial || was->captureSerial)
++            return now->captureSerial!=was->captureSerial || now->captureVersion!=was->captureVersion;
+         if(was->content.count!=now->content.count || was->content.rows!=now->content.rows)return 1;
+         return memcmp(was->content.hash,now->content.hash,(size_t)now->content.count*sizeof(now->content.hash[0]))!=0;
+     }
+--- a/desktop_track_test.c
++++ b/desktop_track_test.c
+@@ -1,5 +1,7 @@
+ /* Host checks for desktop_track.h change-based damage. */
+ #include "desktop_track.h"
++#include "desktop_app_present.h"
++#include "desktop_head_damage.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+@@ -88,6 +90,31 @@
+     const struct BrookDesktopLayer captions={.window=1,.incarnation=2,.clientX=366,.clientY=58,.width=138,.height=36};
+     const struct DesktopTrackHole none=desktop_track_chrome_hole(&client,&captions);
+     CHECK(!none.width && !none.height);
++    /* Two 4K heads, a 14.4 MB captured CPU layer. The coarse version
++     * identifies the actual owned capture, not the application generation. */
++    memset(&a,0,sizeof(a));a.width=7680;a.height=2160;a.display=7;a.backdrop=3;a.count=a.valid=1;
++    a.windows[0]=(struct DesktopTrackWindow){.window=1,.incarnation=11,.captureSerial=1,.captureVersion=1};
++    const struct BrookVkSceneLayer large={0,3000,3000,1200,0,0,3000,1200,100,100,3000,1200,0,0,7680,2160,255};
++    memcpy(a.windows[0].layer,&large,sizeof(large));
++    b=a;d.count=0;
++    CHECK(desktop_track_diff(&a,&b,&d) && !d.count && !desktop_app_window_changed(&a,&b.windows[0]));
++    b.windows[0].captureVersion=2;
++    CHECK(desktop_track_diff(&a,&b,&d) && area(&d)==3600000 && desktop_app_window_changed(&a,&b.windows[0]));
++    const struct DesktopDamageRect heads[2]={{0,0,3840,2160},{3840,0,7680,2160}};
++    struct DesktopDamageSet perHead;
++    CHECK(desktop_head_damage(&d,heads,2,&perHead)==1 && area(&perHead)==3600000);
++    b=a;b.windows[0].captureSerial=2;d.count=0;
++    CHECK(desktop_track_diff(&a,&b,&d) && area(&d)==3600000 && desktop_app_window_changed(&a,&b.windows[0]));
++    b=a;b.windows[0].captureSerial=b.windows[0].captureVersion=0;d.count=0;
++    CHECK(desktop_track_diff(&a,&b,&d) && area(&d)==3600000 && desktop_app_window_changed(&a,&b.windows[0]));
++    CHECK(desktop_track_diff(&b,&a,&d) && area(&d)==3600000);
++    b=a;b.windows[0].layer[8]=4000;d.count=0;
++    CHECK(desktop_track_diff(&a,&b,&d) && area(&d)==7200000);
++    CHECK(desktop_head_damage(&d,heads,2,&perHead)==2 && area(&perHead)==7200000);
++    b=a;b.windows[0].layer[10]=2800;d.count=0;
++    CHECK(desktop_track_diff(&a,&b,&d) && area(&d)==3600000);
++    a.valid=0;CHECK(!desktop_track_diff(&a,&b,&d));
++    printf("DESKTOP_COARSE_CAPTURE_PASS changed=3600000 moved=7200000 full=16588800 pixels\n");
+     printf("DESKTOP_TRACK_PASS\n");
+     return 0;
+ }
