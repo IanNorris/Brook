@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <string>
 #include <vector>
 #include <functional>
 #include <initializer_list>
@@ -2936,9 +2937,12 @@ int main(){
         auto run=[&](RawExec& e){return BdwIntelRenderIoctl(lf,ioctlCommand(0x69,sizeof(e)),reinterpret_cast<uint64_t>(&e),lu);};
         auto expect=[&](int64_t result,BdwExecReject why,uint64_t value,uint64_t limit,uint32_t object){
             const char* got=BdwTakeRefusal();BdwRefusalDetail d{};
-            if(!got || got!=BdwExecRejectName(why) || !BdwRefusalDetailFor(got,d) || d.value!=value || d.limit!=limit || d.object!=object){
+            // Own the expected text so literal pooling cannot hide an address comparison.
+            const std::string expectedName=BdwExecRejectName(why);
+            const bool detailFound=BdwRefusalDetailFor(got,d);
+            if(!got || expectedName!=got || !detailFound || d.value!=value || d.limit!=limit || d.object!=object){
                 fprintf(stderr,"refusal mismatch: got %s value=%lu limit=%lu object=%u, want %s value=%lu limit=%lu object=%u result=%ld\n",
-                    got?got:"(none)",(unsigned long)d.value,(unsigned long)d.limit,d.object,BdwExecRejectName(why),
+                    got?got:"(none)",(unsigned long)d.value,(unsigned long)d.limit,d.object,expectedName.c_str(),
                     (unsigned long)value,(unsigned long)limit,object,(long)result);
                 assert(false);}
             assert(result==-22 || result==-2 || result==-14);};
