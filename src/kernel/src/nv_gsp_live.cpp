@@ -4973,7 +4973,9 @@ void GlassHarvest(nvd::Chan& ch, uint32_t done) {
 // Called under AUX with the owning file locked (or by the internal owner).
 // A published bound context pins the arena generation until checked retirement.
 bool NvdChannelAvailable(uint32_t vas, uint32_t chan) {
-    return g_rmRunning && !g_finiDone && g_gr.up && g_zcullTransport.MayIssue() &&
+    // GR stop clears up under AUX before terminal shutdown changes the RM
+    // flags outside AUX. Test up first to avoid reading those flags then.
+    return g_gr.up && g_rmRunning && !g_finiDone && g_zcullTransport.MayIssue() &&
            nvd::g_vasSlots.Live(vas) && nvd::g_vas[vas].used &&
            nvd::g_vas[vas].zcull_lifetime.MayCreate() && !nvd::g_vas[vas].gart_retire_uncertain &&
            nvd::g_chanSlots.Live(chan) && nvd::g_chan[chan].used &&
