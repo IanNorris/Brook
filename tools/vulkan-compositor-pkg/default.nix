@@ -177,6 +177,8 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"
     ./brook-desktop-renderer-host-test --glass-policy-latch-qa
     ./brook-desktop-renderer-host-test --glass-policy-stats-qa "$PWD/glass-policy"
+    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_nv_body_test.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -lm -o brook-desktop-nv-body-test
+    ./brook-desktop-nv-body-test
     python3 - <<'PY'
     import json
     def rain(stage):
@@ -277,7 +279,7 @@ pkgs.stdenv.mkDerivation {
     cp brook-desktop-chrome-test $out/bin/
     cp brook-desktop-chrome-present-test $out/bin/
     cp brook-desktop-layers-vulkan-test $out/bin/
-    cp brook-quad-pass-host-test brook-desktop-renderer-host-test $out/bin/
+    cp brook-quad-pass-host-test brook-desktop-renderer-host-test brook-desktop-nv-body-test $out/bin/
     cp brook-desktop-renderer $out/bin/
     cp brook-rain-tune brook-snow-tune $out/bin/
     cp brook-desktop-supervisor-bare brook-desktop-supervisor-reuse-backdrop $out/bin/

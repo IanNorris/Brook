@@ -3149,6 +3149,7 @@ nv_quad_replan:
             goto done;
         }
         graphicsUsed=1;
+        quadUsed=1;
         ++g_quadSubmitted;
         for(unsigned i=0;i<layers.count;++i)frameDirect+=layerOffer[i]!=NULL;
         ctx->nvOutputReady=1;
