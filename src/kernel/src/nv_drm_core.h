@@ -230,6 +230,7 @@ inline void (*g_execFullWaitLog)(const ExecFullWaitReport&) = nullptr;
 inline void ExecHealthAdd(uint64_t& counter, uint64_t n = 1) { __atomic_fetch_add(&counter, n, __ATOMIC_RELAXED); }
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
+constexpr int32_t kMaxChannelId = 0x7fffffff;
 constexpr uint32_t kMaxExecJobs = 16, kMaxInflight = 64, kMaxPushes = 512;
 constexpr uint32_t kRenderFifoEntries = 512;
 
@@ -675,7 +676,7 @@ inline Channel* FindChannel(File& f, int64_t id) {
     return nullptr;
 }
 inline int64_t GetChannelZcullCtxswBound(File& f, const UserAccess& u, uint64_t arg, NvGetparam g) {
-    if (!g.value || g.value > INT32_MAX) return kEINVAL;
+    if (!g.value || g.value > uint64_t(kMaxChannelId)) return kEINVAL;
     const Channel* c = FindChannel(f, int64_t(g.value));
     if (!c) return kENOENT;
     if (f.abandoned || f.vm_poisoned || c->dead || c->kill_error) return kENODEV;
@@ -696,7 +697,7 @@ inline int64_t ChannelAlloc(File& f, const UserAccess& u, uint64_t arg) {
     Channel* c = nullptr;
     for (auto& x : f.channels) if (!x.used) { c = &x; break; }
     // Never wrap and reuse a channel id during this file's lifetime.
-    if (!c || f.next_channel <= 0 || f.next_channel == INT32_MAX) return kENOSPC;
+    if (!c || f.next_channel <= 0 || f.next_channel == kMaxChannelId) return kENOSPC;
     *c = Channel{}; c->used = true; c->id = f.next_channel++; c->engine = engine;
     if (f.be && !f.be->chan_create(f.be->ctx, f.vas, engine, &c->hw)) { c->used = false; return kENOMEM; }
     a.channel = c->id; a.pushbuf_domains = 0x6;   // VRAM | GART
