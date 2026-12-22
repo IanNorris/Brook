@@ -1031,6 +1031,31 @@ static void TestExecDump(const DeviceInfo& dev) {
     g_execCaptureOps = {};
 }
 
+// NvDrmFileCreate builds the File from zeroed memory without its constructor. Tests that
+// construct one see the member defaults and cannot catch a default the kernel never gets.
+static void TestFileFromZeroedMemory(const DeviceInfo& dev) {
+    static Fake fixture;
+    Backend backend = kFakeBe;
+    backend.ctx = &fixture;
+    static File constructed;
+    File* zeroed = static_cast<File*>(calloc(1, sizeof(File)));
+    assert(zeroed);
+    for (File* f : {&constructed, zeroed}) {
+        f->Init(&dev, &backend);
+        assert(f->next_channel == 1 && f->next_handle == 1 && f->why && !*f->why);
+        NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
+        assert(NvIo(*f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+        for (int32_t expected = 1; expected <= 2; ++expected) {
+            NvChannelAlloc request{};
+            request.tt_ctxdma_handle = 1;
+            assert(NvIo(*f, NV_CHANNEL_ALLOC, &request, sizeof(request)) == 0);
+            assert(request.channel == expected);
+        }
+        f->Close();
+    }
+    free(zeroed);
+}
+
 static void TestZcullChannelCapability(const DeviceInfo& dev) {
     static Fake fixture;
     Backend backend = kFakeBe;
@@ -1989,6 +2014,7 @@ int main() {
     TestMemory(dev);
     TestIoctlLocks(dev);
     TestScale(dev);
+    TestFileFromZeroedMemory(dev);
     TestZcullChannelCapability(dev);
     TestExec(dev);
     TestExecQueueFull(dev);

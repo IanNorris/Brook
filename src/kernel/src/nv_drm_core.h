@@ -405,7 +405,14 @@ struct File {
     // submitted can abandon the file; a fork child that never submitted cannot.
     uint32_t last_user_tgid = 0; uint64_t last_user_group = 0;
     bool abandoned = false, abandon_fatal = false; uint64_t abandon_ns = 0;
-    void Init(const DeviceInfo* d, const Backend* b = nullptr) { dev = d; be = b; syncs.Init(); }
+    // The kernel makes a File from zeroed kmalloc memory and never runs its constructor, so
+    // every member whose default above is not zero must be set again here. A zero next_channel
+    // made ChannelAlloc refuse every channel (RTX trial, 22 Dec 2026).
+    void Init(const DeviceInfo* d, const Backend* b = nullptr) {
+        dev = d; be = b;
+        next_channel = 1; next_handle = 1; why = "";
+        syncs.Init();
+    }
     bool Close();   // checked hardware retirement allows the file to drop its backing refs
 };
 
