@@ -233,6 +233,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& s,uint64_t key){
     return r;
 }
 const MediaPanelSnapshot& ShellServiceMediaPanel() { static const MediaPanelSnapshot empty{}; return empty; }
+bool ShellServiceMediaTaskbarNeedsSubstitute(uint32_t, bool multi) { return multi; }
 void ShellServiceResetMediaFrame() {}
 void ShellServiceRememberMediaFrame(uint32_t, uint32_t, uint32_t, uint8_t) {}
 void ShellServiceBeginFrame(uint64_t) {

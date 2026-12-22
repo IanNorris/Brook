@@ -16,6 +16,7 @@ const ChromeTrayState& ShellServiceTrayState();
 const MediaPanelSnapshot& ShellServiceMediaPanel();
 void ShellServiceInvalidateMedia();
 void ShellServiceResetMediaFrame();
+bool ShellServiceMediaTaskbarNeedsSubstitute(uint32_t output, bool multi);
 void ShellServiceRememberMediaFrame(uint32_t output, uint32_t width, uint32_t height, uint8_t detached);
 bool ShellServiceMediaPointer(uint32_t output, uint32_t width, uint32_t height,
                               const ChromeMediaPanelLayout&, int x, int y, bool pressed, int button);

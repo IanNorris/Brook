@@ -1408,6 +1408,25 @@ bool MediaPanelControls(const std::string& directory = {}) {
         BuildShellModel(model, style, list);
         if (list.Overflowed()) return false;
         CheckShellWire(list, "media panel");
+        if (details) {
+            // The detached replacement uses the current plain taskbar model
+            // while the shell is regenerating its submission.
+            MediaTaskbarTransition transition{};
+            transition.Presented(false, model.media.snapshot.generation);
+            const uint64_t mediaKey = ChromeListKey(list, 1);
+            static ChromeShellStorage plainStorage;
+            auto plain = ChromeListOn(plainStorage);
+            model.media = {};
+            model.taskbar = old;
+            BuildShellModel(model, style, plain);
+            if (plain.Overflowed() || !plain.Count() || ChromeListKey(plain, 1) == mediaKey ||
+                !transition.NeedsSubstitute(false, 0)) return false;
+            CheckShellWire(plain, "plain taskbar during media transition");
+            transition.Presented(true, 0);
+            if (!transition.NeedsSubstitute(false, 0)) return false;
+            transition.Presented(false, 0);
+            if (transition.NeedsSubstitute(false, 0)) return false;
+        }
         if (!directory.empty()) {
             const unsigned height = 600 - layout.y;
             std::vector<uint32_t> pixels(size_t(width) * height, 0x00303030u);

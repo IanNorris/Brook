@@ -89,6 +89,25 @@ int main()
     assert(rate.Take(0) && rate.Take(0) && !rate.Take(0));
     assert(!rate.Take(249) && rate.Take(250) && !rate.Take(251));
     assert(rate.Take(1000) && rate.Take(1000) && !rate.Take(1000));
+    MediaPanelAdoption adoption{};
+    assert(adoption.Ready(0, 1));
+    adoption.Changed(0);
+    assert(!adoption.Ready(249, 2) && !adoption.Ready(249, 3));
+    assert(adoption.Ready(250, 3)); // newest staged generation, not a backlog
+    adoption.Changed(250);
+    assert(adoption.Ready(251, 0)); // immediate removal
+    adoption.Changed(251);
+    assert(!adoption.Ready(500, 4) && adoption.Ready(501, 4));
+    assert(!adoption.Ready(250, 4)); // reversed clock does not bypass cadence
+    MediaTaskbarTransition transition{};
+    assert(!transition.NeedsSubstitute(false, 0));
+    assert(transition.NeedsSubstitute(true, 0) && transition.NeedsSubstitute(false, 1));
+    transition.Presented(false, 1);
+    assert(transition.NeedsSubstitute(false, 0));
+    transition.Presented(true, 0);
+    assert(transition.NeedsSubstitute(false, 0));
+    transition.Presented(false, 0);
+    assert(!transition.NeedsSubstitute(false, 0) && transition.NeedsSubstitute(true, 0));
     TrayInput queue[32]{};
     uint32_t queued = 0;
     constexpr uint32_t head = 25;

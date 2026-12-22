@@ -91,6 +91,7 @@ bool g_adoptionPending = false;
 ChromeTrayState g_tray{}, g_trayStaged{};
 MediaPanelSnapshot g_media{}, g_mediaStaged{};
 MediaPanelRate g_mediaRate{};
+MediaPanelAdoption g_mediaAdoption{};
 bool g_mediaPending = false, g_mediaCompatible = false, g_mediaVisible = false;
 uint64_t g_mediaLockEpoch = 0, g_mediaActiveEpoch = 0, g_mediaRevision = 0, g_mediaActiveIncarnation = 0;
 uint32_t g_mediaLastGeneration = 0;
@@ -100,6 +101,7 @@ struct MediaFrameTarget {
     ChromeMediaPanelLayout layout;
 };
 MediaFrameTarget g_mediaFrame[ShellServiceDetachedLimit]{};
+MediaTaskbarTransition g_mediaTransition[ShellServiceDetachedLimit]{};
 TrayInput g_trayInput[32]{};
 uint32_t g_trayHead = 0, g_trayCount = 0;
 bool g_trayPending = false;
@@ -331,14 +333,19 @@ void ForgetPanelActions()
 {
     ChromeForgetMediaPanelInput(g_trayInput, g_trayHead, g_trayCount);
 }
-void ClearMediaStaged()
+bool ClearMediaStaged()
 {
     ++g_mediaRevision;
-    __atomic_store_n(&g_mediaVisible, false, __ATOMIC_RELEASE);
+    const bool visible = __atomic_exchange_n(&g_mediaVisible, false, __ATOMIC_ACQ_REL);
+    const bool changed = visible || g_mediaStaged.generation;
     g_mediaStaged = {};
-    g_mediaPending = true;
     ForgetPanelActions();
-    __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+    if (changed) {
+        g_mediaAdoption.Changed(ApicTickCount());
+        g_mediaPending = true;
+        __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+    }
+    return changed;
 }
 // Called only by the compositor while holding g_lock. The active state is
 // compositor-owned, and the input and staged state are shared with the child.
@@ -425,6 +432,7 @@ int64_t TrayPublish(const Process& proc, uint64_t address)
 int64_t PublishMedia(const Process& proc, uint64_t address)
 {
     uint64_t revision, epoch;
+    bool changed = false;
     {
         Lock lock;
         if (!TrayChild(proc) || !g_mediaCompatible) return -1;
@@ -453,10 +461,11 @@ int64_t PublishMedia(const Process& proc, uint64_t address)
         if (memcmp(&g_mediaStaged, &panel, sizeof(panel))) {
             g_mediaStaged = panel;
             g_mediaPending = true;
+            changed = true;
             __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
         }
     }
-    CompositorWake();
+    if (changed) CompositorWake();
     return 0;
 }
 
@@ -710,13 +719,6 @@ void ShellServiceBeginFrame(uint64_t now)
                 g_robot = g_robotStaged;
                 g_robotPending = false;
             }
-            if (g_mediaPending) {
-                g_media = g_mediaStaged;
-                g_mediaActiveEpoch = g_mediaLockEpoch;
-                g_mediaActiveIncarnation = g_trayIncarnation;
-                __atomic_store_n(&g_mediaVisible, g_media.generation != 0, __ATOMIC_RELEASE);
-                g_mediaPending = false;
-            }
             if (g_trayPending) {
                 g_tray = g_trayStaged;
                 g_trayPending = false;
@@ -726,6 +728,16 @@ void ShellServiceBeginFrame(uint64_t now)
                 slot.active = slot.staged;
                 slot.staged = nullptr;
             }
+        }
+        // The owner check runs every 50 ms even when no new submissions arrive.
+        // Revisit a deferred generation there, coalescing intervening updates.
+        if (g_mediaPending && g_mediaAdoption.Ready(now, g_mediaStaged.generation)) {
+            g_media = g_mediaStaged;
+            g_mediaActiveEpoch = g_mediaLockEpoch;
+            g_mediaActiveIncarnation = g_trayIncarnation;
+            __atomic_store_n(&g_mediaVisible, g_media.generation != 0, __ATOMIC_RELEASE);
+            if (g_media.generation) g_mediaAdoption.Changed(now);
+            g_mediaPending = false;
         }
     }
     for (unsigned i = 0; i < count; ++i) kfree(retired[i]);
@@ -883,6 +895,15 @@ void ShellServiceRememberMediaFrame(uint32_t output, uint32_t width, uint32_t he
         const auto* list = g_shell->slots[unsigned(WmShellSurfaceKind::Taskbar)].active;
         if (list) target = {list->mediaGeneration, width, height, list->mediaIncarnation, list->mediaLayout};
     }
+    if (target.width && target.height)
+        g_mediaTransition[output].Presented(detached != 0, target.generation);
+}
+bool ShellServiceMediaTaskbarNeedsSubstitute(uint32_t output, bool multi)
+{
+    const uint32_t generation = ShellServiceMediaPanel().generation;
+    return output < ShellServiceDetachedLimit
+        ? g_mediaTransition[output].NeedsSubstitute(multi, generation)
+        : multi || generation;
 }
 bool ShellServiceMediaPointer(uint32_t output, uint32_t width, uint32_t height,
                               const ChromeMediaPanelLayout& layout, int x, int y, bool pressed, int button)
@@ -1062,14 +1083,15 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     }
     if (op == uint64_t(ShellServiceOp::TrayMediaAvailable) || op == uint64_t(ShellServiceOp::TrayMediaClear)) {
         if (exchange || payload || bytes) return -22;
+        bool changed;
         {
             Lock lock;
             if (!TrayChild(*proc) || !g_mediaCompatible) return -1;
             if (op == uint64_t(ShellServiceOp::TrayMediaAvailable)) return WmGetTaskbarMedia() && !SessionLocked();
             ClaimTray(*proc);
-            ClearMediaStaged();
+            changed = ClearMediaStaged();
         }
-        CompositorWake();
+        if (changed) CompositorWake();
         return 0;
     }
     if (tray) {

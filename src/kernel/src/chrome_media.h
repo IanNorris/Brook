@@ -100,4 +100,30 @@ struct MediaPanelRate {
         return true;
     }
 };
+// Stage the newest publication immediately, but adopt visible generations at
+// most four times a second. Clearing is immediate, including on lock/disable.
+struct MediaPanelAdoption {
+    uint64_t last = 0;
+    bool changed = false;
+    bool Ready(uint64_t now, uint32_t generation) const {
+        return !generation || !changed || (now >= last && now - last >= 250);
+    }
+    void Changed(uint64_t now) {
+        last = now;
+        changed = true;
+    }
+};
+
+// Keep the kernel-built, current taskbar available during the media-to-plain
+// shell transition. A detached plain frame does not mean the shell is ready.
+struct MediaTaskbarTransition {
+    bool awaitingPlainShell = false;
+    bool NeedsSubstitute(bool multi, uint32_t generation) const {
+        return multi || generation || awaitingPlainShell;
+    }
+    void Presented(bool detached, uint32_t generation) {
+        if (generation) awaitingPlainShell = true;
+        else if (!detached) awaitingPlainShell = false;
+    }
+};
 } // namespace brook

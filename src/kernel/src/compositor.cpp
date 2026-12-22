@@ -2853,7 +2853,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         if (surface.kind == WmShellSurfaceKind::CpuMemoryFlyout)
             statsPanel = DesktopStatsPanel::CpuMemory;
         const auto key = ShellServiceCapture(surface, owner.w, owner.h, now, ownerMx, ownerMy);
-        if (!key && surface.kind == WmShellSurfaceKind::Taskbar && (multi || ShellServiceMediaPanel().generation)) {
+        if (!key && surface.kind == WmShellSurfaceKind::Taskbar && ShellServiceMediaTaskbarNeedsSubstitute(owner.output, multi)) {
             const auto local = ShellServiceCaptureDetached(owner.output, surface, owner.w, owner.h,
                                                            now, ownerMx, ownerMy);
             append(surface, owner, local, uint8_t(owner.output + 1));
