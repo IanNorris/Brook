@@ -30,6 +30,17 @@ inline const char* StageName(Stage s) {
         default: return "unknown";
     }
 }
+// Every successful allocation pins the GR arena generation until checked
+// retirement. Increment/decrement are serialized by the arena's owner lock;
+// status may read the count without taking that lock.
+struct Owners {
+    uint64_t held = 0;
+    void Acquire() { __atomic_add_fetch(&held, uint64_t(1), __ATOMIC_RELEASE); }
+    void Retired() { __atomic_sub_fetch(&held, uint64_t(1), __ATOMIC_RELEASE); }
+    uint64_t Count() const { return __atomic_load_n(&held, __ATOMIC_ACQUIRE); }
+    bool MayReset(bool terminal) const { return terminal || Count() == 0; }
+};
+
 struct Context {
     uint64_t pa = 0, va = 0, bytes = 0;
     bool map_attempted = false;

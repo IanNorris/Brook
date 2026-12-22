@@ -296,7 +296,7 @@ void Defaults() {
     const auto& io = kFlags[Index("logical-file-io")];
     assert(io.phase == Phase::Boot && io.kind == Kind::Switch);
     assert(!strcmp(Default(io, true), "off"));
-    for (const char* name : {"nv-disp-usage-bounds", "nv-disp-rm", "nv-glass"}) {
+    for (const char* name : {"nv-disp-usage-bounds", "nv-disp-rm", "nv-glass", "nv-drm-zcull-ctxsw"}) {
         const auto index = Index(name);
         const Flag& display = kFlags[index];
         assert(display.application == ApplyKind::Reboot && display.phase == Phase::Boot);
@@ -312,6 +312,20 @@ void Defaults() {
         assert(!TrialReadyToKeep(needed, AdmissionMask{}, {kKeepAfterMs, true, false}));
         assert(TrialReadyToKeep(needed, needed, {kKeepAfterMs, true, false}));
     }
+    constexpr char ctxsw[] = "nv-drm-zcull-ctxsw";
+    const auto ctxswRecord = Sign(43, "nv-drm-zcull-ctxsw=on\n");
+    Config ctxswConfig{};
+    assert(ParseRecord(View(ctxswRecord), esp, Check, signer, ctxswConfig) == Error::None);
+    assert(Matches(Trial2cBootValue(ctxswConfig, ctxsw, Platform::Nvidia,
+                                  Phase::Boot, Trial2cPreset::None, false), "on"));
+    assert(!Trial2cBootValue(ctxswConfig, ctxsw, Platform::Nvidia,
+                           Phase::Boot, Trial2cPreset::None, true).data);
+    assert(!Trial2cBootValue(ctxswConfig, ctxsw, Platform::Intel,
+                           Phase::Boot, Trial2cPreset::None, false).data);
+    assert(!Trial2cBootValue(ctxswConfig, ctxsw, Platform::Nvidia,
+                           Phase::Runtime, Trial2cPreset::None, false).data);
+    assert(ParseRecord(View(Sign(44, "nv-drm-zcull-ctxsw=maybe\n")),
+                       esp, Check, signer, ctxswConfig) == Error::Value);
     const auto& uas = kFlags[Index("usb-uas")];
     assert(uas.application == ApplyKind::Reboot && uas.phase == Phase::Boot && uas.kind == Kind::Switch);
     assert(!strcmp(Default(uas, false), "off") && !strcmp(Default(uas, true), "on"));

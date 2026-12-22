@@ -783,9 +783,11 @@ bool g_nvdZcullValid = false;
 uint32_t g_nvdZcullRmStatus = 0;
 // Boot-only opt-in. No live channel can have its mode changed by a verb.
 bool g_nvdZcullCtxsw = false;
+bool g_nvdZcullCtxswImage = false;
 uint64_t g_zcullCtxGeometry = 0;   // atomic size (high word), alignment (low word)
 uint64_t g_zcullCtxStages[uint32_t(zcull::Stage::Count)]{};
 uint64_t g_zcullCtxLive = 0, g_zcullCtxRetry = 0, g_zcullCtxRetained = 0;
+zcull::Owners g_zcullCtxOwners;
 // Zero is unpublished. Stage+1 occupies the low bits; bit 7 marks a stock retry.
 uint8_t g_zcullCtxChannels[kRenderChanSlots]{};
 uint64_t g_nvdL2Flushes = 0, g_nvdL2FlushTimeouts = 0, g_nvdCompressionFallbacks = 0;
@@ -976,7 +978,7 @@ bool FiniReady(Out* o) {
     return true;
 }
 bool CePresentStop(bool wait_lock, uint32_t* freed);   // CE present section below
-uint32_t GrStopLive();                                   // GR section below
+uint32_t GrStopLive(bool terminal, bool* refused = nullptr);   // GR section below
 struct FiniOutcome { bool rm = false; RmFiniResult rmf; FiniResult r; };
 FiniOutcome FiniCore(uint64_t rm_budget_us) {
     FiniOutcome x;
@@ -990,7 +992,7 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
         }
         StopCompletionIrq();
         NvDrmRetract();   // renderD130 refuses new opens before RM goes away
-        (void)GrStopLive();                                       // GR scrubber WAR teardown + free (nouveau order)
+        (void)GrStopLive(true);                                       // GR scrubber WAR teardown + free (nouveau order)
         g_finiDone = true;
         x.rmf = RmUnload(rm_budget_us);
         g_rmRunning = false;
@@ -2178,7 +2180,12 @@ void AutostartRun(bool display, bool dispRm) {
             if (busy) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
             if (!ok || !gpcs || !tpcs) { gpcs = 6; tpcs = 23; KPrintf("nv-drm: GR units query failed; using RTX 2080 defaults 6 GPC / 23 TPC\n"); }
             g_nvdZcull = !MarkerSet("/etc/nv-drm-no-zcull");
-            __atomic_store_n(&g_nvdZcullCtxsw, MarkerSet("/etc/nv-drm-zcull-ctxsw"), __ATOMIC_RELEASE);
+            constexpr char ctxswFlag[] = "nv-drm-zcull-ctxsw";
+            const auto requestedCtxsw = NvidiaFlag(ctxswFlag);
+            g_nvdZcullCtxswImage = MarkerSet("/etc/nv-drm-zcull-ctxsw");
+            const bool ctxswEnabled = !BootFeaturesStatus().safe &&
+                features::ResolveBootSwitch(requestedCtxsw, g_nvdZcullCtxswImage);
+            __atomic_store_n(&g_nvdZcullCtxsw, ctxswEnabled, __ATOMIC_RELEASE);
             d.zcull_enabled = &g_nvdZcull;
             if (d.has_zcull)
                 KPrintf("nv-drm: zcull %s: align %ux%u px, %u aliquots of %u px^2 (%u B), %u subregions, ctxsw %u B\n",
@@ -2290,6 +2297,16 @@ void AutostartRun(bool display, bool dispRm) {
         if (tu104) BootFeatureApplied("nv-drm-gart-l2cache");
         if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
+        // Admission records the installed boot policy. Actual per-channel RM
+        // acceptance is separately reported by the ctxsw status verb.
+        if (NvDrmNodeEnabled()) {
+            const auto requested = NvidiaFlag("nv-drm-zcull-ctxsw");
+            zcull::Layout layout;
+            if (features::Matches(requested, "off") ||
+                (features::Matches(requested, "on") && g_nvdZcullCtxsw && g_nvdZcull && d.has_zcull &&
+                 zcull::Plan(d.zcull.ctxsw_size, d.zcull.ctxsw_align, 0, zcull::kMaxBytes, layout)))
+                BootFeatureApplied("nv-drm-zcull-ctxsw");
+        }
         if (requestedPriority.data && NvDrmNodeEnabled()) BootFeatureApplied(priority);
 #if defined(BROOK_NV_DISPLAY)
         if (NvDrmNodeEnabled() && NvDispGlassBootProvisioned() && !NvDispGlassBootEnabled())
@@ -2319,11 +2336,17 @@ namespace {
 // `gr golden` (once per boot, after p4): context-buffer info, the golden context (TURING_A on
 // an RM-managed-VAS channel), the TU10x scrubber. VRAM from the reserved GR arena.
 GrState g_gr; GrResult g_grLast; bool g_grTried = false;
-uint32_t GrStopLive() {
+uint32_t GrStopLive(bool terminal, bool* refused) {
+    if (refused) *refused = false;
     if (!g_gr.up || !g_rmRunning || !g_rm) return 0;
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     NvAuxLock* lock = NvAuxSharedLock();
     NvAuxAcquire(lock);
+    if (!g_zcullCtxOwners.MayReset(terminal)) {
+        if (refused) *refused = true;
+        NvAuxRelease(lock);
+        return 0;
+    }
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -3354,9 +3377,14 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
         if (g_grTried) { o.ks("refused", "gr golden already ran this boot"); o.send(); return; }
         if (!g_vramLayoutReady) { o.ks("refused", "no validated GR VRAM arena"); o.send(); return; }
-        g_grTried = true;
         NvAuxLock* lock = NvAuxSharedLock();
         NvAuxAcquire(lock);
+        if (!g_zcullCtxOwners.MayReset(false)) {
+            NvAuxRelease(lock);
+            o.ks("refused", "zcull context owners require terminal RM shutdown");
+            o.send(); return;
+        }
+        g_grTried = true;
         Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 10000000;
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -3373,7 +3401,10 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         KPrintf("nv-gsp: GR %s at %s (rm 0x%x): golden %d scrubber %d, %lu us\n", g_grLast.status, g_grLast.stage,
                 g_grLast.rm_status, g_grLast.golden_ok ? 1 : 0, g_grLast.scrubber_ok ? 1 : 0, (unsigned long)us);
     } else if (mode == 2) {
-        o.kd("freed", GrStopLive());
+        bool refused = false;
+        const uint32_t freed = GrStopLive(false, &refused);
+        if (refused) o.ks("refused", "zcull context owners require terminal RM shutdown");
+        else o.kd("freed", freed);
     } else if (mode == 3 || mode == 5 || mode == 6 || mode == 7) {   // step 3: user GR channel, TURING_A clears of a 3840x2160 A8R8G8B8 target (5: block-linear)
         if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and `gr golden` this boot"); o.send(); return; }
         static uint32_t runs = 0;
@@ -3746,6 +3777,13 @@ template <class F> bool NvdWithRm(const char* what, F f, NvAuxLockSite* lockSite
     NvAuxLock* lock = NvAuxSharedLock();
     if (lockSite) NvAuxAcquireAt(lock, *lockSite);
     else NvAuxAcquire(lock);
+    // GrStopLive guards the normal in-boot stop. Refuse regolden even
+    // if another path has marked GR down: it would reset the arena ledger.
+    if (!g_gr.up && !g_zcullCtxOwners.MayReset(false)) {
+        NvAuxRelease(lock);
+        KPrintf("nv-drm: GR regolden refused with retained zcull context owners\n");
+        return false;
+    }
     g_bus.praminOperation = what;
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
@@ -4643,7 +4681,10 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                                              g::NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes)) && modes.hChannel == s.h_chan;
                     },
                     [&](uint64_t bytes, uint64_t align, uint64_t* pa) {
-                        return x.arena.alloc(bytes, align, pa) && x.zero(*pa, bytes);
+                        if (!x.arena.alloc(bytes, align, pa)) return false;
+                        g_zcullCtxOwners.Acquire();
+                        x.zero(*pa, bytes);
+                        return true;
                     },
                     [&](uint64_t va, uint64_t pa, uint64_t bytes) {
                         return x.builder(v.s, [&](auto& b) {
@@ -4681,7 +4722,10 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                         });
                     },
                     [&] { if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason); return true; },
-                    [&] { nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i)); });
+                    [&] {
+                        nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i));
+                        if (mapped) g_zcullCtxOwners.Retired();
+                    });
                 // Only a completely retired unscheduled channel may retry stock.
                 retry_stock = zcull_retry && safe_to_reuse;
                 if (mapped && !safe_to_reuse)
@@ -4736,6 +4780,7 @@ bool NvdChanDestroy(void*, uint32_t chan) {
             [&] { if (const char* reason = NvdMmuInvalidate(c, ch.vas, true)) return x.fail(reason); return true; },
             [&] {
                 const uint32_t pages = nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + chan));
+                if (mapped) g_zcullCtxOwners.Retired();
                 KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
             });
     });
@@ -5468,6 +5513,8 @@ bool NvGspHandle(const char* command) {
         o.kd("published_bound", __atomic_load_n(&g_zcullCtxLive, __ATOMIC_RELAXED));
         o.kd("stock_retries", __atomic_load_n(&g_zcullCtxRetry, __ATOMIC_RELAXED));
         o.kd("retained", __atomic_load_n(&g_zcullCtxRetained, __ATOMIC_RELAXED));
+        o.kd("arena_owners", g_zcullCtxOwners.Count());
+        o.kb("gr_reset_allowed", g_zcullCtxOwners.MayReset(false));
         o.k("admissions"); o.raw("{");
         for (uint32_t i = 1; i < uint32_t(zcull::Stage::Count); ++i) {
             o.kd(zcull::StageName(zcull::Stage(i)), __atomic_load_n(&g_zcullCtxStages[i], __ATOMIC_RELAXED));
@@ -5582,6 +5629,11 @@ bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity) {
         return true;
     }
     const auto& flag = features::kFlags[index];
+    if (!strcmp(flag.name, "nv-drm-zcull-ctxsw")) {
+        if (capacity < 4) return false;
+        strcpy(out, g_nvdZcullCtxswImage ? "on" : "off");
+        return true;
+    }
     if (strncmp(flag.name, "nv-drm-bar1-", 12)) return false;
     const auto config = Bar1ImageOptions();
     if (!strcmp(flag.name, "nv-drm-bar1-mode")) {

@@ -220,6 +220,8 @@ inline constexpr Flag kFlags[] = {
     {"volume-automount", "Mount USB sticks and other removable volumes read-only in /media",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
+    {"nv-drm-zcull-ctxsw", "Experimental separate Zcull context-switch buffers for NVIDIA render channels",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

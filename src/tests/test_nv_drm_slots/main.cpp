@@ -324,6 +324,8 @@ void TestZcullOwnedPages() {
     using brook::nvgsp::VramArena;
     using brook::nvgsp::VramArenaHooks;
     constexpr uint64_t base = 0x2000000, page = 4096, limit = base + 1024 * page;
+    z::Owners lifetime;
+    assert(lifetime.MayReset(false) && lifetime.MayReset(true));
     PageOwners<1024> owners;
     owners.Init(base);
     struct State { PageOwners<1024>* owners; uint8_t owner; } state{&owners, 70};
@@ -346,7 +348,10 @@ void TestZcullOwnedPages() {
                 modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER : g::ZCULL_MODE_NO_CTXSW;
                 return true;
             },
-            [&](uint64_t bytes, uint64_t align, uint64_t* a) { return arena.alloc(bytes, align, a); },
+            [&](uint64_t bytes, uint64_t align, uint64_t* a) {
+                if (!arena.alloc(bytes, align, a)) return false;
+                lifetime.Acquire(); return true;
+            },
             [](uint64_t, uint64_t, uint64_t) { return true; },
             [] { return true; },
             [&](uint64_t) { bound = true; return true; });
@@ -355,14 +360,16 @@ void TestZcullOwnedPages() {
     assert(admit(first) == z::Admission::Bound);
     slots.Publish(slot);
     const uint64_t first_pa = first.pa;
-    assert(owners.Count(70) == 241);
+    assert(owners.Count(70) == 241 && lifetime.Count() == 1);
+    assert(!lifetime.MayReset(false) && lifetime.MayReset(true));
     // Idle or fault has no release authority. A failed checked close or
     // failed invalidate may not recycle either the slot or its owner.
     assert(!z::Retire(first, [] { return false; },
         [](uint64_t, uint64_t) { assert(false); return true; },
         [] { assert(false); return true; },
         [&] { assert(false); }));
-    assert(slots.Live(0) && owners.Count(70) == 241);
+    assert(slots.Live(0) && owners.Count(70) == 241 && lifetime.Count() == 1);
+    assert(!lifetime.MayReset(false));
     uint32_t second_slot = 0;
     assert(slots.Reserve(&second_slot) && second_slot == 1);
     state.owner = 71;
@@ -371,14 +378,21 @@ void TestZcullOwnedPages() {
     slots.Publish(second_slot);
     const uint64_t released_pa = second.pa;
     assert(z::Retire(second, [] { return true; }, [](uint64_t, uint64_t) { return true; },
-        [] { return true; }, [&] { assert(owners.Release(71) == 241); }));
+        [] { return true; }, [&] { assert(owners.Release(71) == 241); lifetime.Retired(); }));
+    assert(lifetime.Count() == 1 && !lifetime.MayReset(false));
     slots.Release(second_slot);
     // Only the checked-retired slot/backing is reusable. The first owner's
     // pages have never received an acknowledged retirement.
     assert(slots.Reserve(&second_slot) && second_slot == 1);
     z::Context third;
     assert(admit(third) == z::Admission::Bound && third.pa == released_pa && third.pa != first_pa);
-    assert(owners.Count(70) == 241 && owners.Count(71) == 241);
+    assert(owners.Count(70) == 241 && owners.Count(71) == 241 && lifetime.Count() == 2);
+    assert(!lifetime.MayReset(false) && lifetime.MayReset(true));
+    z::Owners cleared;
+    cleared.Acquire();
+    assert(!cleared.MayReset(false));
+    cleared.Retired();
+    assert(cleared.MayReset(false));
 }
 }  // namespace
 
