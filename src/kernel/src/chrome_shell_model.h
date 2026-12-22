@@ -127,6 +127,7 @@ struct ChromeShellModel {
     bool forceApps;
     bool shutdownFailed, retryShutdown, forcePowerOff, forceRestart;
     DesktopBuildNotes buildNotes;
+    ChromeMediaPanel media;
 };
 
 static_assert(__is_trivially_copyable(ChromeShellModel));
@@ -148,7 +149,7 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
         ChromeBuildTaskbar({&model.taskbar, buttons, model.launcherOpen, model.icons[ChromeShellModel::AppsIcon].View(),
                            model.networkConnected,
                            model.volumeControl, model.volumeAvailable, model.agentShown, model.agentStale,
-                           model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY, &model.tray, model.agentBusy, model.robotUnread, model.pairingCode}, style, list);
+                           model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY, &model.tray, model.agentBusy, model.robotUnread, model.pairingCode, &model.media}, style, list);
         if (model.taskbar.hud.w > 0)
             ChromeBuildCompactHud({model.taskbar.hud, model.compactTelemetry.View(), model.hudTick}, style, list);
         break;

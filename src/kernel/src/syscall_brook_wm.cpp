@@ -487,6 +487,12 @@ int64_t sys_brook_wm_taskbar_metrics(uint64_t op,uint64_t value,uint64_t,uint64_
         return WmGetTaskbarMetrics();
     case BROOK_TASKBAR_OP_SET_METRICS:
         return value<=0xffffffffULL && WmSetTaskbarMetrics(static_cast<uint32_t>(value))?0:-EINVAL;
+    case BROOK_TASKBAR_OP_GET_MEDIA:
+        return WmGetTaskbarMedia()?1:0;
+    case BROOK_TASKBAR_OP_SET_MEDIA:
+        if(value>1)return -EINVAL;
+        WmSetTaskbarMedia(value!=0);
+        return 0;
     case BROOK_TASKBAR_OP_GET_PRO_MODE:
         return WmGetProMode()?1:0;
     case BROOK_TASKBAR_OP_SET_PRO_MODE:

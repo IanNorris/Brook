@@ -108,7 +108,7 @@ static int ClockMaxAdvance(const ChromeStyle& s, const char* set, CF font)
 ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screenW, uint32_t screenH,
                                            const CalendarClock& clock, bool agent, uint32_t enabledMetrics,
                                            const int* ids, int total, int focused, const char* buildText,
-                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending, bool notifications, bool pairingEnabled)
+                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending, bool notifications, bool pairingEnabled, ChromeMediaPanelLayout* media)
 {
     ChromeTaskbarLayout l = {};
     l.nextIndex = -1;
@@ -236,6 +236,22 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
         DesktopRect& top = l.metrics[0];
         l.metrics[1] = {top.x, pairTop + row, top.w, row};
         top = {top.x, pairTop, top.w, row};
+    }
+    if (media) {
+        const int button = Px(s, 30), details = Px(s, 134);
+        if (reserve(media->bounds, 3 * button + details, gap) ||
+            reserve(media->bounds, 3 * button, gap)) {
+            auto r = media->bounds;
+            if (r.w > 3 * button) {
+                const int artWidth = Px(s, 32);
+                media->artwork = {r.x, r.y, artWidth, r.h};
+                media->title = {r.x + artWidth, r.y, details - artWidth, r.h};
+                r.x += details;
+            }
+            media->previous = {r.x, r.y, button, r.h};
+            media->toggle = {r.x + button, r.y, button, r.h};
+            media->next = {r.x + 2 * button, r.y, button, r.h};
+        }
     }
     if (total > static_cast<int>(ChromeTaskbarButtonLimit)) total = ChromeTaskbarButtonLimit;
     int available = right - x;
@@ -532,6 +548,56 @@ void ChromeBuildTaskbar(const ChromeTaskbarModel& m, const ChromeStyle& s, Chrom
     auto centeredIcon = [&](const DesktopRect& r, const uint32_t* pixels, int size) {
         if (r.w >= size && r.h >= size) ChromeIcon(dl, s, r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, pixels);
     };
+    if (m.media && m.media->layout.bounds.w > 0) {
+        const auto& media = m.media->layout;
+        const auto& view = m.media->snapshot;
+        if (media.artwork.w > 0) {
+            if ((view.flags & MediaRaise) && (media.artwork.contains(mouseX, mouseY) || media.title.contains(mouseX, mouseY))) {
+                target(media.artwork, false);
+                target(media.title, false);
+            }
+            const auto a = media.artwork;
+            if (a.w >= int(MediaArtSide) && a.h >= int(MediaArtSide)) {
+                if (view.flags & MediaArtwork)
+                    dl.Icon(a.x + (a.w - MediaArtSide) / 2, a.y + (a.h - MediaArtSide) / 2, MediaArtSide, view.art);
+                else dl.Glyph(ChromeGlyph::Play, a.x + (a.w - Px(s, 16)) / 2,
+                              a.y + (a.h - Px(s, 16)) / 2, p.mutedText);
+            }
+            const int titleWidth = media.title.w - Px(s, 4);
+            const int textWidth = s.TextWidth(view.title, CF::Label);
+            if (titleWidth > 0 && textWidth > titleWidth && media.title.contains(mouseX, mouseY)) {
+                const int overflow = textWidth - titleWidth;
+                const int cycle = overflow + Px(s, 24);
+                const int phase = int((m.uptimeMs / 120) % unsigned(cycle)) - Px(s, 12);
+                const int offset = phase < 0 ? 0 : phase > overflow ? overflow : phase;
+                const DesktopRect clip{media.title.x, media.title.y, titleWidth, media.title.h};
+                dl.Text(media.title.x - offset, l.textY, view.title, p.taskText, 0, &clip, CF::Label);
+            } else ChromeElidedText(dl, s, CF::Label, media.title.x, l.textY, view.title, p.taskText, titleWidth);
+        }
+        auto transport = [&](DesktopRect r, MediaPanelAction action) {
+            const bool enabled = MediaActionAllowed(view, action);
+            if (enabled) target(r, false);
+            const uint32_t ink = 0xff000000u | (enabled ? p.taskText : p.mutedText);
+            const int unit = Px(s, 2), h = 6 * unit;
+            const int x = r.x + (r.w - 6 * unit) / 2, y = r.y + (r.h - h) / 2;
+            if (action == MediaPanelAction::Toggle && (view.flags & MediaPlaying)) {
+                dl.Fill(x + unit, y, unit, h, ink);
+                dl.Fill(x + 4 * unit, y, unit, h, ink);
+                return;
+            }
+            const bool back = action == MediaPanelAction::Previous;
+            const int triangle = x + (back ? 2 * unit : 0);
+            for (int i = 0; i < 6; ++i) {
+                const int span = (i < 3 ? i + 1 : 6 - i) * unit;
+                dl.Fill(back ? triangle + 3 * unit - span : triangle, y + i * unit, span, unit, ink);
+            }
+            if (back) dl.Fill(x, y, unit, h, ink);
+            else if (action == MediaPanelAction::Next) dl.Fill(x + 4 * unit, y, unit, h, ink);
+        };
+        transport(media.previous, MediaPanelAction::Previous);
+        transport(media.toggle, MediaPanelAction::Toggle);
+        transport(media.next, MediaPanelAction::Next);
+    }
     auto apps=l.apps;
     const auto restart=ChromeRestartTaskbarTarget(s,l);
     if (restart.w>0) {

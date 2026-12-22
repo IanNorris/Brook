@@ -5,6 +5,8 @@
 #include "process_fs.h"
 #endif
 #include "system_notification.h"
+#include "session_lock.h"
+#include "window.h"
 #include "apic.h"
 
 #include "chrome_shell_model.h"
@@ -44,6 +46,9 @@ struct Submission {
     char* text;
     uint32_t scale;
     char robotShown[RobotActionBytes];
+    uint32_t mediaGeneration;
+    uint64_t mediaIncarnation;
+    ChromeMediaPanelLayout mediaLayout;
 };
 
 struct Slot {
@@ -56,6 +61,10 @@ struct Slot {
     int32_t lastMouseX, lastMouseY;
     uint32_t offeredScale;
     char offeredRobotShown[RobotActionBytes];
+    uint64_t requestedMediaIncarnation;
+    uint32_t offeredMediaGeneration;
+    uint64_t offeredMediaIncarnation;
+    ChromeMediaPanelLayout offeredMediaLayout;
     uint64_t robotRasterized, robotFirstShown, robotNextAck;
     Submission* staged;
     // Compositor thread only. Swap staged lists in before drawing a frame.
@@ -80,6 +89,17 @@ uint64_t g_ownerCheck = 0;
 bool g_registered = false;
 bool g_adoptionPending = false;
 ChromeTrayState g_tray{}, g_trayStaged{};
+MediaPanelSnapshot g_media{}, g_mediaStaged{};
+MediaPanelRate g_mediaRate{};
+bool g_mediaPending = false, g_mediaCompatible = false, g_mediaVisible = false;
+uint64_t g_mediaLockEpoch = 0, g_mediaActiveEpoch = 0, g_mediaRevision = 0, g_mediaActiveIncarnation = 0;
+uint32_t g_mediaLastGeneration = 0;
+struct MediaFrameTarget {
+    uint32_t generation, width, height;
+    uint64_t incarnation;
+    ChromeMediaPanelLayout layout;
+};
+MediaFrameTarget g_mediaFrame[ShellServiceDetachedLimit]{};
 TrayInput g_trayInput[32]{};
 uint32_t g_trayHead = 0, g_trayCount = 0;
 bool g_trayPending = false;
@@ -150,7 +170,7 @@ bool IsShellExecutable(const Process& proc)
 #endif
 }
 
-int64_t Register(Process& proc)
+int64_t Register(Process& proc, bool mediaCompatible)
 {
     {
         Lock lock;
@@ -159,6 +179,7 @@ int64_t Register(Process& proc)
         if (!g_shell) g_shell = new (g_storage) ShellStorage{};
         g_pid = proc.pid;
         g_incarnation = proc.incarnation;
+        g_mediaCompatible = mediaCompatible;
         __atomic_store_n(&g_registered, true, __ATOMIC_RELEASE);
     }
     SerialPrintf("CLEARWATER_SHELL_REGISTERED %s\n", ShellSchemaMarker.text);
@@ -185,6 +206,9 @@ int64_t Receive(Process& proc, uint64_t exchange, uint64_t modelAddress)
                 slot->offeredGeometry = slot->requestedGeometry;
                 slot->offeredScale = slot->style.metrics.percent;
                 slot->offeredRobotShown[0] = 0;
+                slot->offeredMediaGeneration = slot->model.media.snapshot.generation;
+                slot->offeredMediaIncarnation = slot->requestedMediaIncarnation;
+                slot->offeredMediaLayout = slot->model.media.layout;
                 if (slot->model.robotPopup && slot->model.robotWorker.unread) {
                     const auto& config = slot->style;
                     const ChromeStyle style{config.palette, &config.metrics, &Fonts(slot->offeredScale),
@@ -259,13 +283,16 @@ int64_t Present(Process& proc, uint64_t exchange, uint64_t address)
     if (!error) {
         ChromeDisplayList list(commands, count, text, textBytes, count, textBytes);
         const uint64_t key = ChromeListKey(list, geometry.style ^ (uint64_t(offer.kind) << 32));
-        *result = {geometry, key, offer.sequence, count, textBytes, commands, text, scale, {}};
+        *result = {geometry, key, offer.sequence, count, textBytes, commands, text, scale, {}, 0, 0, {}};
         Lock lock;
         auto& slot = g_shell->slots[offer.kind];
         if (!SameOwner(proc) || slot.offered != offer.sequence ||
             !SameGeometry(geometry, slot.requestedGeometry)) error = -116;
         else {
             memcpy(result->robotShown, slot.offeredRobotShown, sizeof(result->robotShown));
+            result->mediaGeneration = slot.offeredMediaGeneration;
+            result->mediaIncarnation = slot.offeredMediaIncarnation;
+            result->mediaLayout = slot.offeredMediaLayout;
             for (const char* id = result->robotShown; *id; ++id)
                 result->key = (result->key ^ static_cast<unsigned char>(*id)) * 0x100000001b3ull;
             if (!result->key) result->key = 1;
@@ -299,6 +326,20 @@ bool OwnerAlive(uint16_t pid, uint64_t incarnation)
            owner.state != ProcessState::Terminated;
 }
 
+// Remove just panel actions while preserving the other tray input ordering.
+void ForgetPanelActions()
+{
+    ChromeForgetMediaPanelInput(g_trayInput, g_trayHead, g_trayCount);
+}
+void ClearMediaStaged()
+{
+    ++g_mediaRevision;
+    __atomic_store_n(&g_mediaVisible, false, __ATOMIC_RELEASE);
+    g_mediaStaged = {};
+    g_mediaPending = true;
+    ForgetPanelActions();
+    __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+}
 // Called only by the compositor while holding g_lock. The active state is
 // compositor-owned, and the input and staged state are shared with the child.
 void ClearTray()
@@ -307,6 +348,11 @@ void ClearTray()
     memset(&g_tray, 0, sizeof(g_tray));
     memset(&g_trayStaged, 0, sizeof(g_trayStaged));
     g_trayPending = false;
+    ClearMediaStaged();
+    g_media = {};
+    g_mediaRate = {};
+    g_mediaLastGeneration = 0;
+    g_mediaActiveIncarnation = 0;
     g_trayHead = g_trayCount = 0;
     g_trayPid = 0;
     g_trayIncarnation = 0;
@@ -376,6 +422,44 @@ int64_t TrayPublish(const Process& proc, uint64_t address)
     return result;
 }
 
+int64_t PublishMedia(const Process& proc, uint64_t address)
+{
+    uint64_t revision, epoch;
+    {
+        Lock lock;
+        if (!TrayChild(proc) || !g_mediaCompatible) return -1;
+        if (!WmGetTaskbarMedia() || SessionLocked()) return -11;
+        if (!g_mediaRate.Take(ApicTickCount())) return -11;
+        revision = g_mediaRevision;
+        epoch = SessionLockCaptureEpoch();
+    }
+    // Fixed-size copy with authority and rate checked before the user read.
+    MediaPanelSnapshot panel{};
+    if (!CopyFromUser(&panel, address, sizeof(panel))) return -14;
+    if (!ValidMediaPanel(panel)) return -22;
+    {
+        Lock lock;
+        if (!TrayChild(proc) || !g_mediaCompatible) return -1;
+        if (!WmGetTaskbarMedia() || SessionLocked() || epoch != SessionLockCaptureEpoch() ||
+            revision != g_mediaRevision) return -11;
+        if (panel.generation < g_mediaLastGeneration ||
+            (panel.generation == g_mediaLastGeneration && (g_mediaLockEpoch != epoch ||
+                memcmp(&panel, &g_mediaStaged, sizeof(panel))))) return -11;
+        ClaimTray(proc);
+        g_mediaLastGeneration = panel.generation;
+        if (g_mediaLockEpoch != epoch || panel.generation != g_mediaStaged.generation)
+            ForgetPanelActions();
+        g_mediaLockEpoch = epoch;
+        if (memcmp(&g_mediaStaged, &panel, sizeof(panel))) {
+            g_mediaStaged = panel;
+            g_mediaPending = true;
+            __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+        }
+    }
+    CompositorWake();
+    return 0;
+}
+
 int64_t TrayNextInput(const Process& proc, uint64_t address)
 {
     TrayInput input{};
@@ -383,6 +467,8 @@ int64_t TrayNextInput(const Process& proc, uint64_t address)
         Lock lock;
         if (!TrayChild(proc)) return -1;
         ClaimTray(proc);
+        if (SessionLocked() || !WmGetTaskbarMedia() || g_mediaLockEpoch != SessionLockCaptureEpoch())
+            ForgetPanelActions();
         if (!g_trayCount) return -11;
         input = g_trayInput[g_trayHead];
         g_trayHead = (g_trayHead + 1) % 32;
@@ -538,6 +624,30 @@ bool ShellServiceAllowsWindowCapture(const Process& proc)
 }
 
 const ChromeTrayState& ShellServiceTrayState() { return g_tray; }
+const MediaPanelSnapshot& ShellServiceMediaPanel()
+{
+    static const MediaPanelSnapshot empty{};
+    // Active panel is compositor-owned. Settings/lock changes hide it even
+    // before the next adoption frame.
+    return WmGetTaskbarMedia() && !SessionLocked() && __atomic_load_n(&g_mediaVisible, __ATOMIC_ACQUIRE) &&
+        g_mediaActiveEpoch == SessionLockCaptureEpoch() ? g_media : empty;
+}
+void ShellServiceInvalidateMedia()
+{
+    if (!ShellServiceHasSession()) return;
+    Lock lock;
+    ClearMediaStaged();
+}
+static void QueuePanelAction(uint32_t generation, MediaPanelAction action)
+{
+    Lock lock;
+    if (!g_trayPid || !g_mediaCompatible || !MediaPanelQueueRoom(g_trayCount) ||
+        !WmGetTaskbarMedia() || SessionLocked() || g_mediaLockEpoch != SessionLockCaptureEpoch() ||
+        generation != g_media.generation || generation != g_mediaStaged.generation ||
+        !MediaActionAllowed(g_media, action) || !MediaActionAllowed(g_mediaStaged, action)) return;
+    g_trayInput[(g_trayHead + g_trayCount) % 32] = {TrayInputKind::MediaPanelAction, generation, int32_t(action), 0, 0};
+    ++g_trayCount;
+}
 
 bool ShellServiceQueueMediaKey(uint8_t code)
 {
@@ -566,6 +676,10 @@ void ShellServiceBeginFrame(uint64_t now)
     unsigned count = 0;
     {
         Lock lock;
+        if (SessionLocked() || !WmGetTaskbarMedia() || g_mediaLockEpoch != SessionLockCaptureEpoch()) {
+            if (g_mediaStaged.generation || g_media.generation) ClearMediaStaged();
+            g_media = {};
+        }
         if (checkOwner) {
             g_ownerCheck = now + 50;
             if (g_pid && !OwnerAlive(g_pid, g_incarnation)) {
@@ -595,6 +709,13 @@ void ShellServiceBeginFrame(uint64_t now)
             if (g_robotPending) {
                 g_robot = g_robotStaged;
                 g_robotPending = false;
+            }
+            if (g_mediaPending) {
+                g_media = g_mediaStaged;
+                g_mediaActiveEpoch = g_mediaLockEpoch;
+                g_mediaActiveIncarnation = g_trayIncarnation;
+                __atomic_store_n(&g_mediaVisible, g_media.generation != 0, __ATOMIC_RELEASE);
+                g_mediaPending = false;
             }
             if (g_trayPending) {
                 g_tray = g_trayStaged;
@@ -626,6 +747,9 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
     // Never pair new hit targets with a previously submitted toast.
     if (surface.kind == WmShellSurfaceKind::Notification || surface.kind == WmShellSurfaceKind::NotificationHistory)
         style = (style ^ WmNotificationKey()) * 0x100000001b3ull;
+    if (surface.kind == WmShellSurfaceKind::Taskbar && ShellServiceMediaPanel().generation)
+        style = ((style ^ ShellServiceMediaPanel().generation) * 0x100000001b3ull ^
+                 g_mediaActiveIncarnation) * 0x100000001b3ull;
     const Geometry geometry{surface, width, height, style};
     const bool changedGeometry = !slot.requested || !SameGeometry(slot.requestedGeometry, geometry);
     const auto input = InputLatestSequence();
@@ -637,6 +761,7 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
             (changedGeometry || memcmp(&slot.model, &g_shell->capture, sizeof(g_shell->capture)))) {
             Lock lock;
             slot.model = g_shell->capture;
+            slot.requestedMediaIncarnation = slot.model.media.snapshot.generation ? g_mediaActiveIncarnation : 0;
             slot.style = config;
             slot.requestedGeometry = geometry;
             slot.requested = ++g_sequence;
@@ -733,13 +858,44 @@ uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& surfac
         ChromeBuildTaskbar({&model.taskbar, buttons, model.launcherOpen, model.icons[ChromeShellModel::AppsIcon].View(),
                            model.networkConnected, model.volumeControl, model.volumeAvailable, model.agentShown,
                            model.agentStale, model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY,
-                           &model.tray, model.agentBusy, model.robotUnread, model.pairingCode}, style, d->list);
+                           &model.tray, model.agentBusy, model.robotUnread, model.pairingCode, &model.media}, style, d->list);
         if (model.taskbar.hud.w > 0)
             ChromeBuildCompactHud({model.taskbar.hud, model.compactTelemetry.View(), model.hudTick}, style, d->list);
     }
     d->built = !d->list.Overflowed();
     d->key = d->built ? ChromeListKey(d->list, styleKey ^ (uint64_t(width) << 32 | height)) : 0;
     return d->key;
+}
+
+void ShellServiceResetMediaFrame()
+{
+    for (auto& target : g_mediaFrame) target = {};
+}
+void ShellServiceRememberMediaFrame(uint32_t output, uint32_t width, uint32_t height, uint8_t detached)
+{
+    if (output >= ShellServiceDetachedLimit) return;
+    auto& target = g_mediaFrame[output];
+    if (detached) {
+        const auto index = unsigned(detached - 1);
+        const auto* view = index < ShellServiceDetachedLimit ? g_detached[index] : nullptr;
+        if (view && view->built) target = {view->model.media.snapshot.generation, width, height, g_mediaActiveIncarnation, view->model.media.layout};
+    } else if (g_shell) {
+        const auto* list = g_shell->slots[unsigned(WmShellSurfaceKind::Taskbar)].active;
+        if (list) target = {list->mediaGeneration, width, height, list->mediaIncarnation, list->mediaLayout};
+    }
+}
+bool ShellServiceMediaPointer(uint32_t output, uint32_t width, uint32_t height,
+                              const ChromeMediaPanelLayout& layout, int x, int y, bool pressed, int button)
+{
+    if (output >= ShellServiceDetachedLimit) return false;
+    const auto& target = g_mediaFrame[output];
+    const bool current = layout.bounds.contains(x, y);
+    const bool selected = target.width == width && target.height == height && target.layout.bounds.contains(x, y);
+    if (current && selected && pressed && button == 0 && target.generation &&
+        target.generation == ShellServiceMediaPanel().generation && target.incarnation == g_mediaActiveIncarnation &&
+        !memcmp(&target.layout, &layout, sizeof(layout)))
+        QueuePanelAction(target.generation, MediaPanelActionAt(target.layout, x, y));
+    return current || selected;
 }
 
 void ShellServiceDrawDetached(uint32_t slot, const WmShellSurface& surface, uint32_t* pixels, uint32_t stride,
@@ -885,7 +1041,10 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     }
     const bool tray = op == uint64_t(ShellServiceOp::TrayPublish) ||
                       op == uint64_t(ShellServiceOp::TrayNextInput) ||
-                      op == uint64_t(ShellServiceOp::TrayMediaPlayers);
+                      op == uint64_t(ShellServiceOp::TrayMediaPlayers) ||
+                      op == uint64_t(ShellServiceOp::TrayMediaPanel) ||
+                      op == uint64_t(ShellServiceOp::TrayMediaClear) ||
+                      op == uint64_t(ShellServiceOp::TrayMediaAvailable);
     if (tray ? proc->euid != DesktopUid : proc->euid != 0) return -1;
     if (!IsShellExecutable(*proc)) {
         if (op == uint64_t(ShellServiceOp::Register))
@@ -901,6 +1060,18 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         g_trayMediaPlayers = uint32_t(bytes);
         return 0;
     }
+    if (op == uint64_t(ShellServiceOp::TrayMediaAvailable) || op == uint64_t(ShellServiceOp::TrayMediaClear)) {
+        if (exchange || payload || bytes) return -22;
+        {
+            Lock lock;
+            if (!TrayChild(*proc) || !g_mediaCompatible) return -1;
+            if (op == uint64_t(ShellServiceOp::TrayMediaAvailable)) return WmGetTaskbarMedia() && !SessionLocked();
+            ClaimTray(*proc);
+            ClearMediaStaged();
+        }
+        CompositorWake();
+        return 0;
+    }
     if (tray) {
         if (exchange || !payload) return -22;
         {
@@ -908,6 +1079,8 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
             if (!TrayChild(*proc)) return -1;
         }
         KernelOperationGuard guard(proc);
+        if (op == uint64_t(ShellServiceOp::TrayMediaPanel))
+            return bytes == sizeof(MediaPanelSnapshot) ? PublishMedia(*proc, payload) : -22;
         if (op == uint64_t(ShellServiceOp::TrayPublish))
             return bytes == sizeof(ChromeTrayState) ? TrayPublish(*proc, payload) : -22;
         return bytes == sizeof(TrayInput) ? TrayNextInput(*proc, payload) : -22;
@@ -927,6 +1100,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
                              static_cast<unsigned long>(bytes), ShellServiceVersion, ShellSchemaMarker.text);
             return -71; // EPROTO
         }
+        bool mediaCompatible = reserved1 == ShellSchemaHash;
         if (reserved1 != ShellSchemaHash) {
             if (!payload || !reserved2 || reserved2 > ShellSectionLimit) return -22;
             const uint32_t count = uint32_t(reserved2);
@@ -948,6 +1122,9 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
                                      ShellSectionDiffName(diff), name, required ? " required" : "",
                                      shellSize, kernelSize);
                 });
+            const auto& localMedia = ShellLocalSections.entries[ShellSnapshotSectionCount - 1];
+            const auto* media = FindShellSection(localMedia, offered, count);
+            mediaCompatible = media && media->size == localMedia.size && media->align == localMedia.align;
             kfree(offered);
             if (log)
                 SerialPrintf("CLEARWATER_SHELL_SCHEMA_%s shell_hash=%016lx kernel_hash=%016lx missing=%u changed=%u"
@@ -957,7 +1134,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
                              report.missing, report.changed, report.extra, report.requiredBroken);
             if (!report.Compatible()) return -71; // EPROTO
         }
-        return Register(*proc);
+        return Register(*proc, mediaCompatible);
     }
     case ShellServiceOp::Receive:
         if (bytes < ShellSnapshotWireBytes) return -105; // ENOBUFS: the shell's buffer is too small
@@ -968,6 +1145,9 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     case ShellServiceOp::TrayPublish:
     case ShellServiceOp::TrayNextInput:
     case ShellServiceOp::TrayMediaPlayers:
+    case ShellServiceOp::TrayMediaPanel:
+    case ShellServiceOp::TrayMediaClear:
+    case ShellServiceOp::TrayMediaAvailable:
     case ShellServiceOp::RobotPublish:
     case ShellServiceOp::RobotRequest:
     case ShellServiceOp::SystemNoticePost:

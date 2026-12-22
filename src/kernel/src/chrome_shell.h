@@ -15,6 +15,7 @@
 
 #include "launcher_model.h"
 #include "chrome_tray.h"
+#include "chrome_media.h"
 #include "named_bridge_presence_view.h"
 #include "chrome_robot.h"
 #include "../../shared/brook_debug_pairing_ui.h"
@@ -119,7 +120,7 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
                                            const int* ids, int total, int focused, const char* buildText = nullptr,
                                            bool compactHud = false, const char* const* labels = nullptr,
                                            uint32_t trayAppCount = 0, bool restartPending = false, bool notifications = false,
-                                           bool pairingEnabled = false);
+                                           bool pairingEnabled = false, ChromeMediaPanelLayout* media = nullptr);
 DesktopRect ChromeRestartTaskbarTarget(const ChromeStyle& style, const ChromeTaskbarLayout& layout);
 
 struct ChromeTaskbarButton {
@@ -181,6 +182,7 @@ struct ChromeTaskbarModel {
     bool agentBusy = false;
     uint8_t robotUnread = 0;
     bool pairingCode = false;
+    const ChromeMediaPanel* media = nullptr;
 };
 
 DesktopRect ChromeRobotPopupRect(const ChromeStyle&, DesktopRect anchor, int screenW, int taskbarY);

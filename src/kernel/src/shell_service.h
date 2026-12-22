@@ -5,11 +5,20 @@ namespace brook {
 struct Process;
 struct WmShellSurface;
 struct ChromeTrayState;
+struct MediaPanelSnapshot;
+struct ChromeMediaPanelLayout;
+enum class MediaPanelAction : int32_t;
 struct RobotWorkerView;
 struct RobotRequest;
 enum class RobotAction : uint8_t;
 struct TrayInput;
 const ChromeTrayState& ShellServiceTrayState();
+const MediaPanelSnapshot& ShellServiceMediaPanel();
+void ShellServiceInvalidateMedia();
+void ShellServiceResetMediaFrame();
+void ShellServiceRememberMediaFrame(uint32_t output, uint32_t width, uint32_t height, uint8_t detached);
+bool ShellServiceMediaPointer(uint32_t output, uint32_t width, uint32_t height,
+                              const ChromeMediaPanelLayout&, int x, int y, bool pressed, int button);
 const RobotWorkerView& ShellServiceRobot();
 bool ShellServiceSendRobot(RobotRequest&);
 bool ShellServiceRobotAction(RobotAction, const char* argument);

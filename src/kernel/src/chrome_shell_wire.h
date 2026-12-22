@@ -17,7 +17,7 @@ inline constexpr uint32_t ShellTextLimit = 4096;
 inline constexpr uint32_t ShellAssetLimit = 128 * 24 * 24 + 256;
 // TrayMediaPlayers (tray child): bytes = MPRIS player count, no payload. Added
 // without a version bump: an older kernel refuses it, an older shell never sends it.
-enum class ShellServiceOp : uint64_t { Register, Receive, Present, TrayPublish, TrayNextInput, TrayMediaPlayers, SystemNoticePost = 16, SystemNoticeQuery, NoticeEvent = BROOK_SHELL_NOTICE_EVENT, RobotPublish = 19, RobotRequest = 20 };
+enum class ShellServiceOp : uint64_t { Register, Receive, Present, TrayPublish, TrayNextInput, TrayMediaPlayers, SystemNoticePost = 16, SystemNoticeQuery, NoticeEvent = BROOK_SHELL_NOTICE_EVENT, RobotPublish = 19, RobotRequest = 20, TrayMediaPanel = 21, TrayMediaClear = 22, TrayMediaAvailable = 23 };
 
 // Host-root system services share the kernel's retained notification queue.
 struct ShellSystemNotice {
@@ -126,7 +126,7 @@ constexpr uint64_t ShellHashWord(uint64_t h, uint64_t value)
     X(detail, ShellSectionOptional) X(forceApps, ShellSectionOptional) \
     X(shutdownFailed, ShellSectionOptional) X(retryShutdown, ShellSectionOptional) \
     X(forcePowerOff, ShellSectionOptional) X(forceRestart, ShellSectionOptional) \
-    X(buildNotes, ShellSectionOptional)
+    X(buildNotes, ShellSectionOptional) X(media, ShellSectionOptional)
 
 struct ShellSectionSpec {
     const char* name;

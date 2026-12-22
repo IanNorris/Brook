@@ -152,6 +152,8 @@ uint32_t WmGetAppearance();
 bool WmSetAppearance(uint32_t value);
 uint32_t WmGetTaskbarMetrics();
 bool WmSetTaskbarMetrics(uint32_t value);
+bool WmGetTaskbarMedia();
+void WmSetTaskbarMedia(bool value);
 bool WmGetProMode();
 void WmSetProMode(bool enabled);
 void WmSetPerformanceMode(bool enabled);
@@ -1020,7 +1022,7 @@ void WmNotificationVisible(bool visible);
 uint64_t WmNotificationKey();
 bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll,bool local=true);
 bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
-                       bool pressed, int button, int scroll);
+                       bool pressed, int button, int scroll, uint32_t output = 0);
 // The window menu (title bar right-click, xdg show_window_menu). x/y: the
 // anchor in screen pixels. Routed through WmShellTrayPointer while open.
 bool WmShowWindowMenu(int idx, int32_t x, int32_t y);

@@ -66,6 +66,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "desktop_disk_popup.h"
 #include "desktop_stats_popup.h"
 #include "shell_service.h"
+#include "chrome_media.h"
 #include "desktop_overlay_surfaces.h"
 #include "chrome_surface.h"
 #include "debug_ui.h"
@@ -2746,6 +2747,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     frame.height = height;
     g_agentStatusPainted = {};
     ShellServiceBeginFrame(now);
+    ShellServiceResetMediaFrame();
     WmNotificationVisible(false);
     if (!width || !height) {
         DesktopDiskSetVisible(false);
@@ -2839,6 +2841,8 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         frame.slots[j] = {uint32_t(surface.kind), {placed.x, placed.y, surface.w, surface.h}, record.key};
         frame.views[j] = view;
         frame.detached[j] = detached;
+        if (!fallback && surface.kind == WmShellSurfaceKind::Taskbar)
+            ShellServiceRememberMediaFrame(view.output, view.w, view.h, detached);
     };
     for (uint32_t i = 0; i < count; ++i) {
         const auto& surface = surfaces[i];
@@ -2849,7 +2853,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         if (surface.kind == WmShellSurfaceKind::CpuMemoryFlyout)
             statsPanel = DesktopStatsPanel::CpuMemory;
         const auto key = ShellServiceCapture(surface, owner.w, owner.h, now, ownerMx, ownerMy);
-        if (multi && !key && surface.kind == WmShellSurfaceKind::Taskbar) {
+        if (!key && surface.kind == WmShellSurfaceKind::Taskbar && (multi || ShellServiceMediaPanel().generation)) {
             const auto local = ShellServiceCaptureDetached(owner.output, surface, owner.w, owner.h,
                                                            now, ownerMx, ownerMy);
             append(surface, owner, local, uint8_t(owner.output + 1));
@@ -4239,7 +4243,7 @@ static void CompositorInputWM()
                                           kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0, localSeat);
             const bool trayEvent = notificationEvent || ((!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
                     kind == DesktopPointerEvent::Down, ev.scanCode,
-                    kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0));
+                    kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0, sv.output));
             overlay |= trayEvent;
             if(g_desktopPointerGate.consume(kind,ev.scanCode,overlay)) {
                 if (trayEvent) {

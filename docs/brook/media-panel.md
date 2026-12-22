@@ -1,0 +1,27 @@
+# Clearwater taskbar media panel (M4)
+
+The desktop preference `[Desktop] taskbar_media=0|1` defaults to off. Settings reads and writes it through the existing taskbar settings syscall, kinds 4 and 5, and persists it in the appearance transaction. Older kernels reject the query. Settings then hides the control and retains any saved value.
+
+## Session service
+
+Clearwater queries the session broker for well-known MPRIS owners, binds property reads to a resolved unique bus name, and verifies the broker's owner again after reading the metadata. The panel follows the playing player, then a paused player, then the most recent remaining responsive player. The existing global media-key route continues its own arbitration at key press. Since the panel refresh is asynchronous, its displayed selection may briefly differ. Panel buttons act on the captured displayed unique owner, with a fresh broker lookup before sending a bounded, predefined MPRIS method.
+
+The scan has one pending query at a time with a 200 ms deadline per call. The existing 16-player limit bounds the scan. Relevant MPRIS `PropertiesChanged` signals from known unique owners schedule a coalesced rescan at a 250 ms interval. An unchanged view receives a roughly one-second backstop refresh plus the scan time. No player queries run when disabled or absent. The tray child polls its availability at most four times per second, and checks availability again before action dispatch and publication. Owner changes cancel outstanding scans, and an active owner's departure clears the panel immediately. Panel selection and generation tracking do not participate in global media-key arbitration.
+
+Ordinary MPRIS players show the generic artwork glyph. An optional `org.brook.MediaPanel1.Artwork` property at `/org/mpris/MediaPlayer2` has signature `(oay)` containing the MPRIS track object path and an empty or exactly 2304-byte array of opaque 24 by 24 BGRA pixels. Clearwater checks the reply's unique sender, signature, matching track, byte count and alpha before conversion. The Brook Music companion implements this property using its bounded decoded cover cache. The shell ignores all artwork URLs and never reads a player-supplied path. Artwork and title are a deliberate `org.mpris.MediaPlayer2.Raise` target only when `CanRaise` is true. Brook Music M3/M4 currently reports `CanRaise=false` because it lacks an application activation API. A numeric PID alone cannot establish window incarnation. Window activation for that player remains pending.
+
+## Fixed tray-child channel
+
+The existing verified shell executable, desktop-euid child and parent/incarnation checks apply to all new operations. The optional named `media` section of the wire-33 shell snapshot is 2544 bytes on x86-64. `ChromeTaskbarLayout` (1508 bytes), `ChromeTrayState` (25520 bytes), `TrayInput` (20 bytes), required sections and existing auxiliary schema entries are unchanged. A shell lacking the compatible optional section cannot publish or reserve media space. A new shell with an older kernel retains its normal tray and global media keys.
+
+| Operation | Request |
+| --- | --- |
+| `TrayMediaPanel` (21) | Exactly 2448 bytes of `MediaPanelSnapshot`, version 1 |
+| `TrayMediaClear` (22) | No payload, immediate idempotent clear |
+| `TrayMediaAvailable` (23) | No payload, returns 1 only when compatible, enabled and unlocked |
+
+The fixed snapshot holds four 32-bit fields (version, generation, flags and zero reserved), the 128-byte zero-padded terminated UTF-8 title, and 576 32-bit opaque pixels or all zeros. Flags are playing, previous, toggle, next, raise and artwork. The broker-derived unique owner stays entirely in the tray process. The kernel accepts an increasing generation, or an identical view heartbeat for the current generation. There are two initial tokens with one token refilled every 250 ms. Authority and rate are checked before copying the fixed payload. Authority, lock epoch, setting, revision and shape are checked before stage/adoption. Clear invalidates outstanding publications and removes only queued media-panel actions. Owner death or replacement clears the active and staged state.
+
+The compositor associates the selected external submission or detached renderer model with its generation, tray incarnation, output size and panel layout. A click is consumed by the panel area and reaches the existing tray queue only when frame and current layout/generation/incarnation agree. The child revalidates the event again using the displayed unique owner. Media actions are bounded enum values (previous, toggle, next, raise), with generation in the existing `TrayInput.owner` and zero x/y. Panel actions can fill at most 24 of the 32 slots, preserving capacity for global/media-key and other tray input. The layout reserves space after essential tray widgets, collapses to controls when narrow and hides when even the controls cannot fit. Titles are clipped and scroll only while hovered.
+
+Metadata is cleared on disable, disconnect and lock and is excluded from diagnostic logging. General capture protection for a protected player window remains an open compositor review item because standard MPRIS supplies no trustworthy window-incarnation mapping. The panel's visible title/art can appear in a regular desktop capture while enabled. M4 has no new global window activation or capture-mask API. Guest-composed acceptance and the separate kernel/compositor review gate are still required before deployment.

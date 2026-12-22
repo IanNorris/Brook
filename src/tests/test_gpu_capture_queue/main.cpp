@@ -232,6 +232,9 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& s,uint64_t key){
     r.opacity = 255;
     return r;
 }
+const MediaPanelSnapshot& ShellServiceMediaPanel() { static const MediaPanelSnapshot empty{}; return empty; }
+void ShellServiceResetMediaFrame() {}
+void ShellServiceRememberMediaFrame(uint32_t, uint32_t, uint32_t, uint8_t) {}
 void ShellServiceBeginFrame(uint64_t) {
     publishedKeyBump = shellKeyBump;
     publishedShellRunning = shellRunning;

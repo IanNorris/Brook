@@ -1,5 +1,6 @@
 // Wire 33: the self-describing shell snapshot (chrome_shell_wire.h).
 #include "chrome_shell_wire.h"
+#include "../../shared/brook_taskbar.h"
 
 #include <cassert>
 #include <cstdio>
@@ -58,6 +59,54 @@ std::vector<uint8_t> Payload(const ShellSnapshot& snapshot, size_t extra = 0)
 int main()
 {
     static_assert(ShellServiceVersion == 33);
+    static_assert(sizeof(ChromeTaskbarLayout) == 1508 && sizeof(ChromeTrayState) == 25520 && sizeof(TrayInput) == 20);
+    assert(brook_taskbar_media_setting(0, "taskbar_media=1") == 1);
+    assert(brook_taskbar_media_setting(1, "taskbar_media=0\t") == 0);
+    assert(brook_taskbar_media_setting(0, "taskbar_media=10") == 0);
+    assert(brook_taskbar_media_setting(1, "taskbar_media=2") == 1);
+    assert(brook_taskbar_media_setting(1, "taskbar_metrics=0") == 1);
+    // Fixed-size publication and token/queue controls, with wrapped FIFO.
+    MediaPanelSnapshot media{};
+    media.version = MediaPanelVersion;
+    media.generation = 7;
+    media.flags = MediaToggle | MediaArtwork;
+    std::strcpy(media.title, "Generated Caf\xc3\xa9");
+    for (auto& pixel : media.art) pixel = 0xff123456u;
+    assert(ValidMediaPanel(media));
+    assert(MediaActionAllowed(media, MediaPanelAction::Toggle));
+    assert(!MediaActionAllowed(media, MediaPanelAction::Raise));
+    media.reserved = 1;
+    assert(!ValidMediaPanel(media));
+    media.reserved = 0;
+    media.art[23] = 0x00123456;
+    assert(!ValidMediaPanel(media));
+    media.art[23] = 0xff123456;
+    media.title[0] = '\n';
+    assert(!ValidMediaPanel(media));
+    media.title[0] = 'G';
+    assert(ValidMediaPanel(media));
+    MediaPanelRate rate{};
+    assert(rate.Take(0) && rate.Take(0) && !rate.Take(0));
+    assert(!rate.Take(249) && rate.Take(250) && !rate.Take(251));
+    assert(rate.Take(1000) && rate.Take(1000) && !rate.Take(1000));
+    TrayInput queue[32]{};
+    uint32_t queued = 0;
+    constexpr uint32_t head = 25;
+    while (MediaPanelQueueRoom(queued)) {
+        queue[(head + queued) % 32] = {TrayInputKind::MediaPanelAction, 7, int32_t(MediaPanelAction::Toggle), 0, 0};
+        ++queued;
+    }
+    assert(queued == 24);
+    while (queued < 32) {
+        queue[(head + queued) % 32] = {TrayInputKind::MediaKey, 0, int32_t(queued), 0, 0};
+        ++queued;
+    }
+    ChromeForgetMediaPanelInput(queue, head, queued);
+    assert(queued == 8);
+    for (uint32_t i = 0; i < queued; ++i) {
+        assert(queue[(head + i) % 32].kind == TrayInputKind::MediaKey);
+        assert(queue[(head + i) % 32].argument == int32_t(i + 24));
+    }
     static_assert(ShellSectionsCoverSnapshot());
     assert(ShellSchemaHash == ShellSchemaHashOf(ShellLocalSections.entries, ShellSnapshotSectionCount));
     const std::string marker = ShellSchemaMarker.text;
@@ -88,6 +137,28 @@ int main()
     auto wire = Wire(Local(), Payload(*snapshot));
     assert(DecodeShellSnapshot(wire.data(), wire.size(), *decoded, note));
     assert(!std::memcmp(decoded.get(), snapshot.get(), sizeof(*snapshot)) && diffs.empty());
+
+    // Exact previous wire-33 table: optional media is the only added section.
+    {
+        auto old = Local();
+        assert(!std::strcmp(old.back().name, "media") && old.back().flags == ShellSectionOptional);
+        old.pop_back();
+        assert(old.size() == 67 && ShellSchemaHashOf(old.data(), uint32_t(old.size())) == 0x9a4aa94bf6beabadull);
+        const auto oldToNew = CompareShellSchema(old.data(), uint32_t(old.size()), ShellLocalSections.entries,
+                                                  ShellSnapshotSectionCount, note);
+        const auto newToOld = CompareShellSchema(ShellLocalSections.entries, ShellSnapshotSectionCount, old.data(),
+                                                  uint32_t(old.size()), note);
+        assert(oldToNew.Compatible() && newToOld.Compatible());
+        auto bytes = Payload(*snapshot);
+        bytes.resize(458704);
+        wire = Wire(old, bytes);
+        decoded->model.media.snapshot = media;
+        diffs.clear();
+        assert(DecodeShellSnapshot(wire.data(), wire.size(), *decoded, note));
+        assert(!decoded->model.media.snapshot.generation && decoded->model.mouseX == 17);
+        assert(diffs.size() == 1 && diffs[0].name == "media" && !diffs[0].required);
+        diffs.clear();
+    }
 
     // A newer kernel: one extra section, one optional section grown. The
     // shell ignores the extra, defaults the grown one, keeps the rest.

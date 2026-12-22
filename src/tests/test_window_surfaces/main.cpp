@@ -176,6 +176,9 @@ static TrayInput fixtureLastTrayInput{};
 static unsigned fixtureTrayEvents{};
 static bool fixtureNotificationsEnabled;
 const ChromeTrayState& ShellServiceTrayState() { return fixtureTray; }
+const MediaPanelSnapshot& ShellServiceMediaPanel() { static const MediaPanelSnapshot empty{}; return empty; }
+void ShellServiceInvalidateMedia() {}
+bool ShellServiceMediaPointer(uint32_t, uint32_t, uint32_t, const ChromeMediaPanelLayout&, int, int, bool, int) { return false; }
 static RobotWorkerView fixtureRobotWorker{};
 static RobotRequest fixtureRobotRequest{};
 const RobotWorkerView& ShellServiceRobot() { return fixtureRobotWorker; }

@@ -205,6 +205,7 @@ static void EndBackdropStyleChange(){
 static bool g_themeSettingsLoaded = false;
 static uint32_t g_appearance = BROOK_APPEARANCE_DEFAULT;
 static uint32_t g_taskbarMetrics = BROOK_TASKBAR_DEFAULT;
+static bool g_taskbarMedia = false;
 static bool g_proMode = BROOK_EXPERIENCE_PRO_MODE_DEFAULT;
 static bool g_buildChip = true;
 uint32_t WmGetTaskbarMetrics(){return __atomic_load_n(&g_taskbarMetrics,__ATOMIC_ACQUIRE);}
@@ -212,6 +213,13 @@ bool WmSetTaskbarMetrics(uint32_t value){
     if(!brook_taskbar_metrics_valid(value))return false;
     __atomic_store_n(&g_taskbarMetrics,value,__ATOMIC_RELEASE);
     CompositorMarkDirty();CompositorWake();return true;
+}
+bool WmGetTaskbarMedia(){return __atomic_load_n(&g_taskbarMedia,__ATOMIC_ACQUIRE);}
+void WmSetTaskbarMedia(bool value){
+    if (__atomic_exchange_n(&g_taskbarMedia,value,__ATOMIC_ACQ_REL) != value) {
+        ShellServiceInvalidateMedia();
+        CompositorMarkDirty();CompositorWake();
+    }
 }
 bool WmGetProMode(){
     return __atomic_load_n(&g_proMode,__ATOMIC_ACQUIRE);
@@ -426,6 +434,7 @@ static void WmRestoreTheme()
     uint32_t selectedScale = 100;
     uint32_t appearance=WmGetAppearance();
     uint32_t taskbarMetrics=BROOK_TASKBAR_DEFAULT;
+    int taskbarMedia=0;
     int proMode=BROOK_EXPERIENCE_PRO_MODE_DEFAULT;
     uint32_t pointerSpeed=BROOK_POINTER_SPEED_DEFAULT;
     uint32_t keyboardLayout=KbdDefaultLayout();
@@ -486,6 +495,7 @@ static void WmRestoreTheme()
                     }
                     appearance=brook_appearance_setting(appearance,p);
                     taskbarMetrics=brook_taskbar_metrics_setting(taskbarMetrics,p);
+                    taskbarMedia=brook_taskbar_media_setting(taskbarMedia,p);
                     pointerSpeed=brook_pointer_speed_setting(pointerSpeed,p);
                     if (!strncmp(p,"keyboard_layout=",16))
                         keyboardLayout=brook_keyboard_layout_parse(p+16,keyboardLayout);
@@ -520,6 +530,7 @@ static void WmRestoreTheme()
     WmSetAppearance((appearance&~uint32_t(BROOK_APPEARANCE_DARK|BROOK_APPEARANCE_PERFORMANCE))|
                     (WmGetAppearance()&(BROOK_APPEARANCE_DARK|BROOK_APPEARANCE_PERFORMANCE)));
     WmSetTaskbarMetrics(taskbarMetrics);
+    WmSetTaskbarMedia(taskbarMedia!=0);
     WmSetProMode(proMode!=0);
     KbdSetLayout(keyboardLayout);
     WmSetCursorSize(cursorSize);

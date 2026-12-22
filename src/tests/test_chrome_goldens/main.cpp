@@ -1357,6 +1357,67 @@ void Snip(const std::string& prefix, unsigned material, const DesktopMetrics& m)
     }
 }
 
+// Media panel is optional. Exercise actual renderer output without changing
+// any of the established desktop goldens. A preview writes only test artifacts.
+bool MediaPanelControls(const std::string& directory = {}) {
+    if (!directory.empty()) mkdir(directory.c_str(), 0755);
+    SetPalette({"media", BROOK_THEME_GLASS, BROOK_MODE_DARK, BROOK_HUE_BLUE});
+    const auto style = StyleFor(BROOK_THEME_GLASS, DesktopMetric100, true);
+    const CalendarClock clock = {{{2026, 12}, 22}, 4, 30};
+    const int ids[] = {1, 2};
+    const char* labels[] = {"Files", "Music"};
+    bool hidden = false, compact = false, full = false;
+    static ChromeShellStorage storage;
+    for (unsigned width = 320; width <= 1280; width += 8) {
+        ChromeMediaPanelLayout media{};
+        const auto old = ChromeTaskbarLayoutFor(style, width, 600, clock, true, 67, ids, 2, 0,
+                                                 nullptr, false, labels);
+        const auto layout = ChromeTaskbarLayoutFor(style, width, 600, clock, true, 67, ids, 2, 0,
+                                                    nullptr, false, labels, 0, false, false, false, &media);
+        if (std::memcmp(&old.volume, &layout.volume, sizeof(old.volume))) return false;
+        if (!media.bounds.w) { hidden = true; continue; }
+        const bool details = media.title.w > 0;
+        if (media.previous.w <= 0 || media.toggle.w <= 0 || media.next.w <= 0 || !layout.count ||
+            layout.buttons[layout.count - 1].x + layout.buttons[layout.count - 1].w > media.bounds.x ||
+            MediaPanelActionAt(media, media.previous.x + 1, media.previous.y + 1) != MediaPanelAction::Previous ||
+            MediaPanelActionAt(media, media.toggle.x + 1, media.toggle.y + 1) != MediaPanelAction::Toggle ||
+            MediaPanelActionAt(media, media.next.x + 1, media.next.y + 1) != MediaPanelAction::Next) return false;
+        if (((details && full) || (!details && compact)) && (directory.empty() || !details || width != 1280)) continue;
+        full |= details;
+        compact |= !details;
+        static ChromeShellModel model{};
+        model = {};
+        model.kind = ChromeShellKind::Taskbar;
+        model.taskbar = layout;
+        model.entries[0] = {"Files", true, false, false, false, 'F', LauncherColor::Blue, true};
+        model.entries[1] = {"Music", false, false, false, false, 'M', LauncherColor::Coral, true};
+        model.media.layout = media;
+        model.media.snapshot.version = MediaPanelVersion;
+        model.media.snapshot.generation = 1;
+        model.media.snapshot.flags = MediaPlaying | MediaPrevious | MediaToggle | MediaNext | MediaRaise | MediaArtwork;
+        std::strcpy(model.media.snapshot.title, "Generated track with a long title");
+        for (unsigned y = 0; y < 24; ++y)
+            for (unsigned x = 0; x < 24; ++x)
+                model.media.snapshot.art[y * 24 + x] = 0xff000000u | ((40 + 7 * x) << 16) | ((65 + 5 * y) << 8) | 90;
+        model.networkConnected = true;
+        model.volumeControl = 60;
+        model.volumeAvailable = true;
+        model.agentShown = true;
+        model.mouseX = model.mouseY = -1;
+        auto list = ChromeListOn(storage);
+        BuildShellModel(model, style, list);
+        if (list.Overflowed()) return false;
+        CheckShellWire(list, "media panel");
+        if (!directory.empty()) {
+            const unsigned height = 600 - layout.y;
+            std::vector<uint32_t> pixels(size_t(width) * height, 0x00303030u);
+            ChromeExecute(list, {pixels.data(), width, width, height, 0, layout.y}, *style.fonts);
+            WriteFile(directory + (details ? "/media-full.png" : "/media-compact.png"), chrome_png::EncodeRgb(pixels.data(), width, height));
+        }
+    }
+    return hidden && compact && full;
+}
+
 bool RobotPreviews(const std::string& directory) {
     mkdir(directory.c_str(), 0755);
     for (bool light : {true, false}) {
@@ -1449,6 +1510,8 @@ bool RobotPreviews(const std::string& directory) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && !std::strcmp(argv[1], "--robot-preview")) return RobotPreviews(argv[2]) ? 0 : 1;
+    if (argc == 3 && !std::strcmp(argv[1], "--media-panel-preview")) return MediaPanelControls(argv[2]) ? 0 : 1;
+    if (!MediaPanelControls()) { std::fprintf(stderr, "Media panel layout failure\n"); return 1; }
     {
         brook::DesktopBuildInfo info{};
         char title[brook::BuildIdCapacity]{};

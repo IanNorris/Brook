@@ -48,7 +48,14 @@ static pid_t StartSessionServices()
         // An older kernel refuses the op; media keys then stay with the focused client.
         (void)Exchange(ShellServiceOp::TrayMediaPlayers, nullptr, nullptr, count);
     };
-    _exit(RunSessionServices(publish, input, parent, players));
+    const MediaPanelCallbacks panel{
+        [] { return Exchange(ShellServiceOp::TrayMediaAvailable, nullptr, nullptr, 0) == 1; },
+        [](const MediaPanelSnapshot& view) {
+            return Exchange(ShellServiceOp::TrayMediaPanel, nullptr, const_cast<MediaPanelSnapshot*>(&view), sizeof(view)) == 0;
+        },
+        [] { (void)Exchange(ShellServiceOp::TrayMediaClear, nullptr, nullptr, 0); },
+    };
+    _exit(RunSessionServices(publish, input, parent, players, panel));
 }
 
 static pid_t StartRobotServices()

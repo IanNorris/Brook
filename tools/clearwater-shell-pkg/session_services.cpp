@@ -1,4 +1,5 @@
 #include "session_services.h"
+#include "media_panel_art.h"
 
 #include <dbus/dbus.h>
 #include <png.h>
@@ -195,6 +196,98 @@ struct Notice {
     Clock::time_point deadline;
 };
 
+struct PanelCandidate {
+    std::string name, owner, track;
+    MediaPanelSnapshot view{};
+    unsigned status = 0; // stopped, paused, playing
+};
+enum class PanelStage { Idle, Owner, Properties, Raise, Artwork, Confirm };
+
+void PanelTitle(char (&title)[128], const char* value)
+{
+    std::memset(title, 0, sizeof(title));
+    if (!value) return;
+    const unsigned length = unsigned(strnlen(value, 128));
+    unsigned in = 0, out = 0;
+    while (in < length && out + 1 < sizeof(title)) {
+        const unsigned count = MediaTitleScalar(value + in, length - in);
+        if (!count) {
+            // Keep the result valid even when the title ends at the bound.
+            if (static_cast<unsigned char>(value[in]) >= 0x80) break;
+            title[out++] = ' ';
+            ++in;
+        } else {
+            if (out + count >= sizeof(title)) break;
+            std::memcpy(title + out, value + in, count);
+            in += count;
+            out += count;
+        }
+    }
+}
+bool ReplyFrom(const Message& reply, const char* sender, const char* signature)
+{
+    return reply && dbus_message_get_type(reply.get()) == DBUS_MESSAGE_TYPE_METHOD_RETURN &&
+           Same(dbus_message_get_sender(reply.get()), sender) && dbus_message_has_signature(reply.get(), signature);
+}
+std::string NameOwner(const Message& reply)
+{
+    if (!ReplyFrom(reply, DBUS_SERVICE_DBUS, "s")) return {};
+    DBusMessageIter iter;
+    dbus_message_iter_init(reply.get(), &iter);
+    const char* value = Text(iter);
+    return value && value[0] == ':' && strnlen(value, 256) < 256 ? value : "";
+}
+bool PanelProperties(const Message& reply, PanelCandidate& candidate)
+{
+    if (!ReplyFrom(reply, candidate.owner.c_str(), "a{sv}")) return false;
+    DBusMessageIter array;
+    dbus_message_iter_init(reply.get(), &array);
+    bool control = false, play = false, pause = false, previous = false, next = false, status = false;
+    auto dict = Into(array);
+    for (unsigned n = 0; dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY && n < 128;
+         ++n, dbus_message_iter_next(&dict)) {
+        auto pair = Into(dict);
+        const char* key = Text(pair);
+        if (!key || !dbus_message_iter_next(&pair) || dbus_message_iter_get_arg_type(&pair) != DBUS_TYPE_VARIANT) continue;
+        auto value = Into(pair);
+        if (Same(key, "PlaybackStatus")) {
+            const char* state = Text(value);
+            status = Same(state, "Playing") || Same(state, "Paused") || Same(state, "Stopped");
+            candidate.status = Same(state, "Playing") ? 2 : Same(state, "Paused") ? 1 : 0;
+        } else if (Same(key, "CanControl")) control = Boolean(value);
+        else if (Same(key, "CanPlay")) play = Boolean(value);
+        else if (Same(key, "CanPause")) pause = Boolean(value);
+        else if (Same(key, "CanGoPrevious")) previous = Boolean(value);
+        else if (Same(key, "CanGoNext")) next = Boolean(value);
+        else if (Same(key, "Metadata") && dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_ARRAY) {
+            auto metadata = Into(value);
+            for (unsigned m = 0; dbus_message_iter_get_arg_type(&metadata) == DBUS_TYPE_DICT_ENTRY && m < 64;
+                 ++m, dbus_message_iter_next(&metadata)) {
+                auto entry = Into(metadata);
+                const char* field = Text(entry);
+                if (!field || !dbus_message_iter_next(&entry) || dbus_message_iter_get_arg_type(&entry) != DBUS_TYPE_VARIANT) continue;
+                auto item = Into(entry);
+                if (Same(field, "xesam:title") && dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_STRING)
+                    PanelTitle(candidate.view.title, Text(item));
+                else if (Same(field, "mpris:trackid") && dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_OBJECT_PATH) {
+                    const char* track = Text(item);
+                    if (track && strnlen(track, 256) < 256) candidate.track = track;
+                }
+            }
+        }
+    }
+    if (!status) return false;
+    if (!candidate.view.title[0]) PanelTitle(candidate.view.title, "Media player");
+    if (candidate.status == 2) candidate.view.flags |= MediaPlaying;
+    if (control) {
+        if (previous) candidate.view.flags |= MediaPrevious;
+        if (next) candidate.view.flags |= MediaNext;
+        if (candidate.status == 2 ? pause : play) candidate.view.flags |= MediaToggle;
+    }
+    return true;
+}
+
+
 struct Session {
     explicit Session(DBusConnection* connection) : bus(connection) {}
 
@@ -215,6 +308,17 @@ struct Session {
     ChromeTrayState last{};
     std::vector<std::string> players;  // MPRIS bus names, most recent last
     unsigned publishedPlayers = ~0u;
+    MediaPanelCallbacks panel{};
+    uint32_t* panelGeneration = nullptr; // persists across private bus reconnects
+    PanelStage panelStage = PanelStage::Idle;
+    TimedCall panelCall, panelActionCall;
+    PanelCandidate candidate, fallback, displayed;
+    unsigned scanIndex = 0;
+    Clock::time_point panelAfter{}, panelCheckAfter{};
+    bool panelEnabled = false, panelDirty = false;
+    std::vector<std::string> panelOwners;
+    TrayInput panelAction{};
+
 
     uint32_t Id() { if (nextId == 0x80000000u) nextId = 1; return nextId++; }
 
@@ -892,6 +996,189 @@ struct Session {
         std::fprintf(stderr, "CLEARWATER_MPRIS %s -> %s\n", method, target->c_str());
         Send(std::move(call));
     }
+    Message OwnerRequest(const std::string& name)
+    {
+        auto call = Hold(dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, "GetNameOwner"));
+        const char* value = name.c_str();
+        if (!call || !dbus_message_append_args(call.get(), DBUS_TYPE_STRING, &value, DBUS_TYPE_INVALID)) return Hold(nullptr);
+        return call;
+    }
+    Message PropertyRequest(const std::string& owner, const char* iface, const char* property = nullptr)
+    {
+        auto call = Hold(dbus_message_new_method_call(owner.c_str(), MprisPath, DBUS_INTERFACE_PROPERTIES, property ? "Get" : "GetAll"));
+        if (!call) return call;
+        const bool ok = property ? dbus_message_append_args(call.get(), DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &property, DBUS_TYPE_INVALID)
+                                 : dbus_message_append_args(call.get(), DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID);
+        return ok ? std::move(call) : Hold(nullptr);
+    }
+    void ResetPanelScan()
+    {
+        candidate = fallback = {};
+        panelCall.pending.reset();
+        panelStage = PanelStage::Idle;
+    }
+    void ClearPanel()
+    {
+        if (displayed.view.generation && panel.clear) panel.clear();
+        displayed = {};
+        ResetPanelScan();
+        panelActionCall.pending.reset();
+        panelDirty = false;
+    }
+    bool PanelRequest(PanelStage stage, Message request)
+    {
+        if (!StartCall(panelCall, request, std::chrono::milliseconds(200))) {
+            ClearPanel();
+            return false;
+        }
+        panelStage = stage;
+        return true;
+    }
+    void ScanPanelPlayer()
+    {
+        if (scanIndex) {
+            candidate = {};
+            candidate.name = players[--scanIndex];
+            PanelRequest(PanelStage::Owner, OwnerRequest(candidate.name));
+        } else if (!fallback.owner.empty()) {
+            candidate = std::move(fallback);
+            PanelRequest(PanelStage::Raise, PropertyRequest(candidate.owner, "org.mpris.MediaPlayer2", "CanRaise"));
+        } else ClearPanel();
+    }
+    void RefreshPanel()
+    {
+        if (!panel.enabled || !panel.publish || !panelGeneration) return;
+        if (players.empty()) {
+            if (displayed.view.generation || panelStage != PanelStage::Idle) ClearPanel();
+            panelEnabled = false;
+            return;
+        }
+        const auto now = Clock::now();
+        if (now >= panelCheckAfter) {
+            const bool available = panel.enabled();
+            panelCheckAfter = now + std::chrono::milliseconds(250);
+            if (panelEnabled != available) {
+                panelEnabled = available;
+                if (available) panelAfter = now;
+                else ClearPanel();
+            }
+        }
+        if (!panelEnabled) return;
+        if (panelActionCall.Ready()) {
+            auto reply = panelActionCall.TakeReply();
+            const auto action = MediaPanelAction(panelAction.argument);
+            if (panel.enabled() && panelAction.owner == displayed.view.generation && MediaActionAllowed(displayed.view, action) &&
+                NameOwner(reply) == displayed.owner && !displayed.owner.empty()) {
+                const char* method = action == MediaPanelAction::Previous ? "Previous" :
+                                     action == MediaPanelAction::Toggle ? "PlayPause" :
+                                     action == MediaPanelAction::Next ? "Next" : "Raise";
+                auto call = Hold(dbus_message_new_method_call(displayed.owner.c_str(), MprisPath,
+                    action == MediaPanelAction::Raise ? "org.mpris.MediaPlayer2" : MprisPlayer, method));
+                if (call) { dbus_message_set_no_reply(call.get(), true); Send(std::move(call)); }
+            }
+        }
+        if (panelStage == PanelStage::Idle) {
+            if (now < panelAfter) return;
+            panelAfter = now + std::chrono::seconds(1);
+            panelDirty = false;
+            scanIndex = players.size();
+            fallback = {};
+            ScanPanelPlayer();
+            return;
+        }
+        if (!panelCall.Ready()) return;
+        auto reply = panelCall.TakeReply();
+        switch (panelStage) {
+        case PanelStage::Owner:
+            candidate.owner = NameOwner(reply);
+            if (candidate.owner.empty()) ScanPanelPlayer();
+            else {
+                if (panelOwners.size() < MprisPlayerLimit &&
+                    std::find(panelOwners.begin(), panelOwners.end(), candidate.owner) == panelOwners.end())
+                    panelOwners.push_back(candidate.owner);
+                PanelRequest(PanelStage::Properties, PropertyRequest(candidate.owner, MprisPlayer));
+            }
+            break;
+        case PanelStage::Properties:
+            if (PanelProperties(reply, candidate)) {
+                if (candidate.status == 2) {
+                    PanelRequest(PanelStage::Raise, PropertyRequest(candidate.owner, "org.mpris.MediaPlayer2", "CanRaise"));
+                    break;
+                }
+                if (fallback.owner.empty() || candidate.status > fallback.status) fallback = candidate;
+            }
+            ScanPanelPlayer();
+            break;
+        case PanelStage::Raise:
+            if (ReplyFrom(reply, candidate.owner.c_str(), "v")) {
+                DBusMessageIter iter;
+                dbus_message_iter_init(reply.get(), &iter);
+                if (Boolean(Into(iter))) candidate.view.flags |= MediaRaise;
+            }
+            if (candidate.track.empty()) PanelRequest(PanelStage::Confirm, OwnerRequest(candidate.name));
+            else PanelRequest(PanelStage::Artwork, PropertyRequest(candidate.owner, "org.brook.MediaPanel1", "Artwork"));
+            break;
+        case PanelStage::Artwork:
+            ReadMediaPanelArt(reply.get(), candidate.owner.c_str(), candidate.track.c_str(), candidate.view);
+            PanelRequest(PanelStage::Confirm, OwnerRequest(candidate.name));
+            break;
+        case PanelStage::Confirm:
+            if (NameOwner(reply) == candidate.owner && !candidate.owner.empty()) {
+                candidate.view.version = MediaPanelVersion;
+                candidate.view.generation = displayed.view.generation;
+                if (candidate.owner != displayed.owner || candidate.name != displayed.name || candidate.track != displayed.track ||
+                    std::memcmp(&candidate.view, &displayed.view, sizeof(candidate.view))) {
+                    // Never wrap a generation within the tray-child lifetime.
+                    if (*panelGeneration == UINT32_MAX) { ClearPanel(); return; }
+                    candidate.view.generation = ++*panelGeneration;
+                }
+                // Heartbeat re-adopts an unchanged panel after lock/disable.
+                // The kernel accepts at most four publications per second.
+                if (panel.enabled() && panel.publish(candidate.view)) displayed = std::move(candidate);
+                else ClearPanel();
+                panelStage = PanelStage::Idle;
+            } else ClearPanel();
+            panelAfter = Clock::now() + (panelDirty ? std::chrono::milliseconds(250) : std::chrono::milliseconds(1000));
+            break;
+        case PanelStage::Idle: break;
+        }
+    }
+    void PanelChanged(DBusMessage* message)
+    {
+        if (!panelEnabled || !dbus_message_has_path(message, MprisPath) ||
+            !dbus_message_has_signature(message, "sa{sv}as")) return;
+        const char* sender = dbus_message_get_sender(message);
+        if (!sender || (displayed.owner != sender &&
+            std::find(panelOwners.begin(), panelOwners.end(), sender) == panelOwners.end())) return;
+        DBusMessageIter iter;
+        dbus_message_iter_init(message, &iter);
+        if (!Same(Text(iter), MprisPlayer) && !Same(Text(iter), "org.mpris.MediaPlayer2")) return;
+        const auto relevant = [](const char* name) {
+            for (const char* key : {"PlaybackStatus", "Metadata", "CanControl", "CanPlay", "CanPause", "CanGoNext", "CanGoPrevious", "CanRaise"})
+                if (Same(name, key)) return true;
+            return false;
+        };
+        bool changed = false;
+        dbus_message_iter_next(&iter);
+        auto changes = Into(iter);
+        for (unsigned n = 0; dbus_message_iter_get_arg_type(&changes) == DBUS_TYPE_DICT_ENTRY && n < 64;
+             ++n, dbus_message_iter_next(&changes)) changed |= relevant(Text(Into(changes)));
+        dbus_message_iter_next(&iter);
+        auto invalidated = Into(iter);
+        for (unsigned n = 0; dbus_message_iter_get_arg_type(&invalidated) == DBUS_TYPE_STRING && n < 64;
+             ++n, dbus_message_iter_next(&invalidated)) changed |= relevant(Text(invalidated));
+        if (changed) {
+            panelDirty = true;
+            panelAfter = std::min(panelAfter, Clock::now() + std::chrono::milliseconds(250));
+        }
+    }
+    void PanelInput(const TrayInput& input)
+    {
+        if (!panel.enabled || !panel.enabled() || panelActionCall.pending || !input.owner ||
+            input.owner != displayed.view.generation || input.x || input.y || displayed.owner.empty() ||
+            !MediaActionAllowed(displayed.view, MediaPanelAction(input.argument))) return;
+        if (StartCall(panelActionCall, OwnerRequest(displayed.name), std::chrono::milliseconds(200))) panelAction = input;
+    }
     void PublishPlayers(MediaPlayersPublish publish)
     {
         const unsigned count = static_cast<unsigned>(players.size());
@@ -903,6 +1190,7 @@ struct Session {
     void Input(const TrayInput& e)
     {
         if (e.kind == TrayInputKind::MediaKey) { MediaKey(e.argument); return; }
+        if (e.kind == TrayInputKind::MediaPanelAction) { PanelInput(e); return; }
         if (!menuOwner && layoutOwner && e.owner != layoutOwner) CloseMenu();
         if (e.kind == TrayInputKind::NoticeAction || e.kind == TrayInputKind::CloseNotice) {
             const auto shown = std::find_if(notices.begin(), notices.end(), [&](const Notice& n) {
@@ -979,13 +1267,25 @@ struct Session {
             const char *name, *old, *current;
             if (dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old,
                                       DBUS_TYPE_STRING, &current, DBUS_TYPE_INVALID)) {
-                if (*name == ':' && *old && !*current) Remove(old);
-                if (IsPlayer(name)) { if (*current) PlayerAppeared(name); else PlayerGone(name); }
+                if (*name == ':' && *old && !*current) {
+                    Remove(old);
+                    if (displayed.owner == old) ClearPanel();
+                }
+                if (IsPlayer(name)) {
+                    if (*old) panelOwners.erase(std::remove(panelOwners.begin(), panelOwners.end(), old), panelOwners.end());
+                    if (*current && panelOwners.size() < MprisPlayerLimit &&
+                        std::find(panelOwners.begin(), panelOwners.end(), current) == panelOwners.end()) panelOwners.emplace_back(current);
+                    if (displayed.name == name) ClearPanel();
+                    else ResetPanelScan();
+                    panelAfter = {};
+                    if (*current) PlayerAppeared(name); else PlayerGone(name);
+                }
             }
             return true;
         }
         if (dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_SIGNAL) {
             const char* interface = dbus_message_get_interface(m);
+            if (dbus_message_is_signal(m, DBUS_INTERFACE_PROPERTIES, "PropertiesChanged")) PanelChanged(m);
             if (Same(interface, ItemInterface) || Same(interface, DBUS_INTERFACE_PROPERTIES))
                 for (auto& item : items)
                     if (Same(dbus_message_get_sender(m), item.owner.c_str()) &&
@@ -1015,8 +1315,10 @@ DBusHandlerResult Dispatch(DBusConnection*, DBusMessage* message, void* raw)
 
 } // namespace
 
-int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent, MediaPlayersPublish players)
+int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent, MediaPlayersPublish players,
+                       MediaPanelCallbacks panel)
 {
+    uint32_t panelGeneration = 0;
     while (parent == 0 || getppid() == parent) {
         DBusConnection* connection = dbus_bus_get_private(DBUS_BUS_SESSION, nullptr);
         if (!connection) { usleep(250000); continue; }
@@ -1024,6 +1326,8 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent,
         dbus_connection_set_max_message_size(connection, 1024 * 1024);
         dbus_connection_set_max_received_size(connection, 2 * 1024 * 1024);
         Session service(connection);
+        service.panel = panel;
+        service.panelGeneration = &panelGeneration;
         if (!dbus_connection_add_filter(connection, Dispatch, &service, nullptr)) {
             dbus_connection_close(connection);
             dbus_connection_unref(connection);
@@ -1042,6 +1346,7 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent,
             if (parent && getppid() != parent) { stopping = true; break; }
             service.RefreshItems();
             service.FinishActivations();
+            service.RefreshPanel();
             for (unsigned i = 0; i < 32; ++i) {
                 TrayInput input{};
                 const int status = readInput(input);
@@ -1058,6 +1363,7 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent,
             if (stopping || !service.Publish(publish)) { stopping = true; break; }
             service.PublishPlayers(players);
         }
+        service.ClearPanel();
         dbus_connection_remove_filter(connection, Dispatch, &service);
         dbus_connection_close(connection);
         dbus_connection_unref(connection);

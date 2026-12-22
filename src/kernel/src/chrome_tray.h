@@ -60,12 +60,24 @@ struct ChromeTrayState {
 };
 
 // MediaKey: argument is the evdev code (163-166), routed to an MPRIS player.
-enum class TrayInputKind : uint32_t { Activate, Context, Scroll, MenuSelect, DismissMenu, NoticeAction, CloseNotice, MenuSelectPinned, ActivateWithoutMenu, MediaKey };
+enum class TrayInputKind : uint32_t { Activate, Context, Scroll, MenuSelect, DismissMenu, NoticeAction, CloseNotice, MenuSelectPinned, ActivateWithoutMenu, MediaKey, MediaPanelAction };
 struct TrayInput {
     TrayInputKind kind;
     uint32_t owner;
     int32_t argument, x, y;
 };
+// Retain unrelated tray/media-key events in FIFO order when the panel clears.
+template<unsigned Capacity>
+inline void ChromeForgetMediaPanelInput(TrayInput (&input)[Capacity], uint32_t head, uint32_t& count)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto event = input[(head + i) % Capacity];
+        if (event.kind != TrayInputKind::MediaPanelAction) input[(head + kept++) % Capacity] = event;
+    }
+    count = kept;
+}
+
 
 inline DesktopRect ChromeTrayMenuRect(const ChromeStyle& s, DesktopRect anchor, uint32_t count, int sw)
 {

@@ -57,6 +57,8 @@ static int theme_supported,glass_available=1,updating_controls;
 static BrookHueTokens hue_tokens[BROOK_HUE_COUNT];
 static int hue_derived[BROOK_HUE_COUNT];
 static uint32_t selected_metrics=BROOK_TASKBAR_DEFAULT;
+static gboolean media_supported=FALSE, selected_media=FALSE;
+static GtkWidget *media_check;
 static GtkWidget *metric_choices[7];
 static GtkWidget *pro_mode_check;
 static int pro_mode_supported;
@@ -287,6 +289,7 @@ static int save_appearance(uint64_t theme,unsigned scale,uint32_t appearance,
     g_key_file_set_integer(settings,"Desktop","opacity",brook_appearance_opacity(appearance));
     g_key_file_set_integer(settings,"Desktop","blur",brook_appearance_blur(appearance));
     g_key_file_set_integer(settings,"Desktop","taskbar_metrics",selected_metrics);
+    if(media_supported)g_key_file_set_integer(settings,"Desktop","taskbar_media",selected_media);
     if(pointer_speed>0)g_key_file_set_integer(settings,"Desktop","pointer_speed",(int)pointer_speed);
     g_key_file_set_string(settings,"Desktop","keyboard_layout",
                           brook_keyboard_layout_name(keyboard_choice?
@@ -751,6 +754,10 @@ static int saved_matches_selection(void){
     const unsigned count=cursor_live?G_N_ELEMENTS(values):G_N_ELEMENTS(values)-1;
     for(unsigned i=0;matches && i<count;++i){GError *error=NULL;int value=g_key_file_get_integer(file,"Desktop",names[i],&error);
         matches=!error && value==values[i];g_clear_error(&error);}
+    if(matches && media_supported){
+        GError *error=NULL;int value=g_key_file_get_integer(file,"Desktop","taskbar_media",&error);
+        matches=!error && value==selected_media;g_clear_error(&error);
+    }
     if(matches && display_idle_seconds>=0){
         GError *error=NULL;
         const int value=g_key_file_get_integer(file,"Desktop",BROOK_DISPLAY_IDLE_KEY,&error);
@@ -772,6 +779,7 @@ static void apply(GtkButton *button,gpointer unused) {
     long previous=syscall(0xB02L,(long)BROOK_THEME_OP_MATERIAL_QUERY,0L),previous_scale=syscall(0xB04L,0L,0L);
     long previous_appearance=syscall(BROOK_SYS_WM_APPEARANCE,0L,0L);
     long previous_metrics=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_METRICS,0L);
+    const long previous_media=media_supported?syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_MEDIA,0L):-1;
     long previous_pro_mode=pro_mode_supported?
         syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_PRO_MODE,0L):-1;
     const gboolean pro_mode=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pro_mode_check));
@@ -779,10 +787,12 @@ static void apply(GtkButton *button,gpointer unused) {
     const long previous_locator=cursor_live?input_pref(BROOK_INPUT_PREF_LOCATOR,0):0;
     const long previous_display_idle=display_idle_seconds>=0?
         syscall(BROOK_SYS_WM_APPEARANCE,(long)BROOK_APPEARANCE_OP_DISPLAY_IDLE_QUERY,0L):0;
+    if(media_supported)selected_media=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(media_check));
     selected_metrics=0;
     for(unsigned i=0;i<7;++i)if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(metric_choices[i])))selected_metrics|=1u<<i;
     if(previous<0||previous_scale<0||previous_appearance<0||previous_metrics<0||
        previous_cursor<0||previous_locator<0||previous_display_idle<0||
+       (media_supported && (previous_media<0||previous_media>1))||
        (pro_mode_supported && !brook_experience_pro_mode_valid((uint64_t)previous_pro_mode))){gtk_label_set_text(GTK_LABEL(status),"Appearance controls need a matching Brook kernel.");return;}
     int applied=syscall(0xB02L,(long)BROOK_THEME_OP_MATERIAL_SET,(long)selected_theme)==0 && syscall(0xB04L,1L,(long)selected_scale)==0;
     if(applied){
@@ -792,6 +802,8 @@ static void apply(GtkButton *button,gpointer unused) {
         const uint32_t views=now<0?0u:(uint32_t)now&(BROOK_APPEARANCE_DARK|BROOK_APPEARANCE_PERFORMANCE);
         applied=now>=0 && syscall(BROOK_SYS_WM_APPEARANCE,1L,(long)((selected_appearance&~3u)|views))==0 &&
                 syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_METRICS,(long)selected_metrics)==0;
+        if(applied && media_supported)
+            applied=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_MEDIA,(long)selected_media)==0;
         if(applied && pro_mode_supported)
             applied=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_PRO_MODE,(long)pro_mode)==0;
     }
@@ -834,6 +846,8 @@ static void apply(GtkButton *button,gpointer unused) {
     restored=(syscall(0xB04L,1L,previous_scale)==0)&&restored;
     restored=(syscall(BROOK_SYS_WM_APPEARANCE,1L,previous_appearance)==0)&&restored;
     restored=(syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_METRICS,previous_metrics)==0)&&restored;
+    if(media_supported)
+        restored=(syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_MEDIA,previous_media)==0)&&restored;
     if(pro_mode_supported)
         restored=(syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_PRO_MODE,previous_pro_mode)==0)&&restored;
     if(cursor_live) {
@@ -894,6 +908,9 @@ int main(int argc,char **argv) {
     audio_supported=output>=0 && brook_audio_control_valid((uint32_t)output);
     if(audio_supported)audio_control=(uint32_t)output;
     long metrics=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_METRICS,0L);
+    long runtime_media=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_MEDIA,0L);
+    media_supported=runtime_media==0 || runtime_media==1;
+    selected_media=runtime_media==1;
     const long runtime_pro_mode=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_PRO_MODE,0L);
     pro_mode_supported=brook_experience_pro_mode_valid((uint64_t)runtime_pro_mode);
     if(metrics>=0 && brook_taskbar_metrics_valid((uint32_t)metrics))selected_metrics=(uint32_t)metrics;
@@ -1140,6 +1157,12 @@ int main(int argc,char **argv) {
     }
     gtk_container_add(GTK_CONTAINER(metrics_panel),metrics_grid);
     gtk_box_pack_start(GTK_BOX(box),metrics_panel,FALSE,FALSE,0);
+
+    if(media_supported){
+        media_check=gtk_check_button_new_with_label("Show media controls on taskbar");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(media_check),selected_media);
+        gtk_box_pack_start(GTK_BOX(box),media_check,FALSE,FALSE,4);
+    }
 
     pro_mode_check=gtk_check_button_new_with_label(pro_mode_label);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pro_mode_check),brook_user_technical_details(settings_path));

@@ -200,7 +200,8 @@ static unsigned TaskbarEntries(const LauncherSnapshot& catalog,
 
 // preview=false: the committed order, without a drag in progress. Gesture
 // hit testing and insertion use it so they never chase their own preview.
-static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH, bool preview = true)
+static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH, bool preview = true,
+                                      ChromeMediaPanelLayout* mediaLayout = nullptr)
 {
     const auto clock = RtcReadTaskbarClock();
     // Build label: the payload name (e.g. "dell-int51-20261119") when the
@@ -240,13 +241,16 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH, bool p
     SpinLockRelease(&g_launchLock);
     for (int i = 0; i < total; ++i)
         if (ids[i] == g_taskbarPageTarget) focused = i;
+    ChromeMediaPanelLayout discard{};
+    auto* media = ShellServiceMediaPanel().generation ? (mediaLayout ? mediaLayout : &discard) : nullptr;
+    if (mediaLayout) *mediaLayout = {};
     return ChromeTaskbarLayoutFor(WmChromeStyle(), screenW, screenH, clock,
                                   true,
                                   WmGetTaskbarMetrics(), ids, total, focused, buildText, g_hudMode == WmHudMode::Compact,
                                   labels, ShellServiceTrayState().itemCount, ShutdownRestartPromptStatus().pending,
                                   SystemNotificationsEnabled() &&
                                       (SystemNoticeHasHistory() || ShellServiceTrayState().historyCount),
-                                  DebugPairingTray().enabled);
+                                  DebugPairingTray().enabled, media);
 }
 
 // Network indicator. The compositor thread refreshes this cache at most once
@@ -1947,7 +1951,9 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
     const auto& tray = ShellServiceTrayState();
     snapshot.tray.itemCount = tray.itemCount;
     for (uint32_t i = 0; i < tray.itemCount; ++i) snapshot.tray.items[i] = tray.items[i];
-    snapshot.taskbar = GetTaskbarLayout(screenW, screenH);
+    snapshot.media.snapshot = ShellServiceMediaPanel();
+    snapshot.taskbar = GetTaskbarLayout(screenW, screenH, true, &snapshot.media.layout);
+    if (!snapshot.media.layout.bounds.w) snapshot.media = {};
     auto& layout = snapshot.taskbar;
     bool busy = false;
     // A dragged button is drawn highlighted (the active pill) in its preview
@@ -2543,7 +2549,9 @@ static bool TaskbarContextMenuPointer(uint32_t sw, uint32_t sh, int32_t x, int32
     }
     if (!pressed || button != 1 || WmWindowMenuOpen() || WmLauncherVisible() || WmTaskbarHidden() ||
         WmRestartPromptModal() || y < int32_t(WmTaskbarTop(sh))) return false;
-    const auto layout = GetTaskbarLayout(sw, sh);
+    ChromeMediaPanelLayout media{};
+    const auto layout = GetTaskbarLayout(sw, sh, true, &media);
+    if (media.bounds.contains(x, y)) return true;
     // Empty bar space and the stats chips open the taskbar's own menu.
     const bool blank = ChromeTaskbarOpensBlankMenu(layout, x, y, pressed, button, WmTaskbarPopupDismissible());
     const bool taskManager = blank || ChromeTaskbarStatsContains(layout, x, y);
@@ -2656,10 +2664,16 @@ void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmSh
 }
 
 bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
-                       bool pressed, int button, int scroll)
+                       bool pressed, int button, int scroll, uint32_t output)
 {
     if (WindowMenuPointer(sw, sh, x, y, pressed, button) ||
-        TaskbarContextMenuPointer(sw, sh, x, y, pressed, button)) return true;
+        (g_taskbarContextMenu.open && TaskbarContextMenuPointer(sw, sh, x, y, pressed, button))) return true;
+    if (!WmTaskbarHidden() && y >= int32_t(WmTaskbarTop(sh)) && !WmRestartPromptModal() && !WmLauncherVisible()) {
+        ChromeMediaPanelLayout media{};
+        if (ShellServiceMediaPanel().generation) GetTaskbarLayout(sw, sh, true, &media);
+        if (ShellServiceMediaPointer(output, sw, sh, media, x, y, pressed, button)) return true;
+    }
+    if (TaskbarContextMenuPointer(sw, sh, x, y, pressed, button)) return true;
     const auto& tray = ShellServiceTrayState();
     if (!tray.itemCount && (SystemNotificationsEnabled() || !tray.notice.id)) return false;
     WmShellTrayGeometry geometry{};

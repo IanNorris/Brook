@@ -25,6 +25,17 @@ static void check_pro_mode(gboolean expected)
     g_key_file_unref(file);
 }
 
+static void check_media(int expected)
+{
+    GKeyFile *file=g_key_file_new();
+    GError *error=NULL;
+    g_assert_true(g_key_file_load_from_file(file,settings_path,0,&error));
+    g_assert_no_error(error);
+    if(expected<0)g_assert_false(g_key_file_has_key(file,"Desktop","taskbar_media",NULL));
+    else g_assert_cmpint(g_key_file_get_integer(file,"Desktop","taskbar_media",NULL),==,expected);
+    g_key_file_unref(file);
+}
+
 static void save(gboolean value)
 {
     GError *error=NULL;
@@ -161,6 +172,13 @@ int main(void)
     display_idle_seconds=-1; /* An older or unsupported backend leaves the preference alone. */
     save(TRUE);
     check_display_idle(0);
+    check_media(-1);
+    media_supported=TRUE;selected_media=TRUE;
+    save(TRUE);check_media(1);
+    media_supported=FALSE;selected_media=FALSE;
+    save(TRUE);check_media(1); /* Unsupported older kernel keeps the saved preference. */
+    media_supported=TRUE;
+    save(TRUE);check_media(0);
     g_assert_cmpint(g_remove(settings_path),==,0);
     g_assert_cmpint(g_rmdir(directory),==,0);
     g_free(settings_path);g_free(directory);
