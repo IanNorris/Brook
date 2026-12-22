@@ -45,7 +45,7 @@ static struct {
     int direct;
     int chrome,chromeError;
     uint64_t chromeKey,chromeExpectedVersion;
-    unsigned chromeCaptures,chromeKeeps,chromeChecks;
+    unsigned chromeCaptures,chromeKeeps,chromeChecks,spanChecks;
     int large,largeError;
     uint32_t largeX,largeY,largeW,largeH;
     uint64_t largeGeneration,expectedArea;
@@ -129,6 +129,7 @@ long body_test_syscall(long number,...)
             return 0;}
         case BROOK_DESKTOP_CHROME_QUERY:
         case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE:
+        case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_SPANS:
         case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_KEYED:{
             if(!test.chrome){l->count=1;l->layers[0].bytes=0;return 0;}
             struct BrookDesktopLayer *c=&l->layers[0];
@@ -139,6 +140,10 @@ long body_test_syscall(long number,...)
             if(a[0]==BROOK_DESKTOP_CHROME_QUERY)return 0;
             assert(pixels && capacity>=c->bytes);
             uint32_t *map=(void*)pixels;
+            if(a[0]==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_SPANS){
+                for(unsigned y=12;y<12+CH;++y)for(unsigned x=4;x<4+CW;++x)assert(!map[y*CHROME_W+x]);
+                ++test.spanChecks;
+            }
             map[0]=0xff000000u|(uint32_t)test.chromeKey;
             if(test.chromeError)return errno=EIO,-1; /* partial capture */
             l->reserved=test.chromeKey;++test.chromeCaptures;return 0;}
@@ -415,7 +420,38 @@ int main(int argc,char **argv)
     assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
     assert(ctx.chrome[0].snapshotVersion==UINT64_MAX && test.chromeChecks==8);
     puts("HOST_NV_CHROME_SNAPSHOT_PASS capture, keep, change, partial failure, rebind, saturated version");
-    test.chrome=0;g_chromeKeep=0;
+    /* Unknown allocation identities cannot reuse interior zeroing, even
+     * when a replacement has exactly the same geometry and zero serial. */
+    g_chromeSpanCapture=1;test.chromeExpectedVersion=1;
+    for(unsigned i=0;i<2;++i){
+        assert(!munmap(ctx.chrome[0].map,ctx.chrome[0].size) && !close(ctx.chrome[0].fd));
+        held_source(&ctx.chrome[0],CHROME_ALLOC);ctx.chrome[0].serial=0;
+        ((uint32_t*)ctx.chrome[0].map)[12*CHROME_W+4]=0xff123456u;
+        test.chromeKey=6+i;
+        assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    }
+    assert(test.spanChecks==2 && !ctx.chromeHeld[0].key);
+    puts("HOST_NV_CHROME_UNKNOWN_SERIAL_PASS same geometry span interiors cleared on both allocations");
+    /* The other allocation-serial reuse consumer similarly regenerates
+     * its immutable shadow tile on either unknown allocation. */
+    static struct QuadBackdrop shadowBlur;
+    struct BrookDesktopSurface surface={.shadow=1};
+    const struct BrookVkSceneLayer piece={0};
+    uint32_t shadowScene[BROOK_VK_SCENE_HEADER+BROOK_VK_LAYER_WORDS];
+    struct BrookVkExternalSource shadowSources[1];
+    uint64_t shadowKeys[1];
+    const size_t shadowBytes=BROOK_CHROME_SHADOW_SIZE*BROOK_CHROME_SHADOW_SIZE*4;
+    for(unsigned i=0;i<2;++i){
+        struct Source *source=&ctx.shadow[0][0].source;
+        if(i)assert(!munmap(source->map,source->size) && !close(source->fd));
+        held_source(source,(shadowBytes+4095)&~4095);source->serial=0;
+        memset(source->map,0x5a,shadowBytes);
+        unsigned count=0;
+        assert(!push_shadow(-1,&ctx,0,&surface,&piece,1,shadowScene,&count,shadowSources,&shadowBlur,shadowKeys,0));
+        assert(count==1 && !memcmp(source->map,desktop_shadow_tile(&surface),shadowBytes));
+    }
+    puts("HOST_NV_SHADOW_UNKNOWN_SERIAL_PASS regenerated tile on both allocations");
+    test.chrome=0;g_chromeKeep=0;g_chromeSpanCapture=0;
     /* A fullscreen direct scanout may bypass composition entirely. Keep an
      * unmatched body query in the scene so an accidental APPLIED is visible. */
     test.direct=1;test.disabledAtlas=0;test.wrongGeneration=1;

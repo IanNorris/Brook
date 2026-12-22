@@ -10,6 +10,15 @@
      return 0;
  fail:
      {int error=errno;source_close(drm,out);errno=error;}
+@@ -1640,7 +1641,7 @@
+     for(unsigned k=0;k<pieceCount;++k){
+         struct Source *source=&ctx->shadow[slot][k].source;
+         if(source_ensure(drm,bytes,source) || *count>=BROOK_VK_MAX_LAYERS)return -1;
+-        if(ctx->shadow[slot][k].serial!=source->serial || ctx->shadow[slot][k].tile!=tile){
++        if(!source->serial || ctx->shadow[slot][k].serial!=source->serial || ctx->shadow[slot][k].tile!=tile){
+             memcpy(source->map,desktop_shadow_tile(surface),bytes);
+             ctx->shadow[slot][k].serial=source->serial;
+             ctx->shadow[slot][k].tile=tile;
 @@ -2131,8 +2132,15 @@
          memcpy(trackWindow->layer,&content,sizeof(content));
          if(trackOk && !direct && !hidden){
@@ -27,6 +36,15 @@
                                                                  content.sourceWidthUsed,content.sourceHeightUsed)){
                  trackWindow->content=held->bands;++g_clientStats.bandReuses;
              }else if(g_nvGlass && !(keptMask&(1u<<i)) && client[i].size>=DESKTOP_NV_UNTRACKED_BYTES){
+@@ -2177,7 +2185,7 @@
+             const int spanCapture=g_chromeKeep && g_chromeSpanCapture && c->bytes;
+             if(spanCapture){const struct DesktopTrackHole interior=desktop_track_chrome_hole(l,c);
+                 struct DesktopTrackHole *zeroed=&ctx->chromeInterior[i];
+-                if(ctx->chromeInteriorSerial[i]!=chrome[i].serial || memcmp(zeroed,&interior,sizeof(interior))){
++                if(!chrome[i].serial || ctx->chromeInteriorSerial[i]!=chrome[i].serial || memcmp(zeroed,&interior,sizeof(interior))){
+                     for(uint32_t row=0;row<interior.height;++row)
+                         memset((uint32_t*)chrome[i].map+(uint64_t)(interior.y+row)*c->width+interior.x,0,(size_t)interior.width*4);
+                     *zeroed=interior;ctx->chromeInteriorSerial[i]=chrome[i].serial;++g_surfaceStats.interiorClears;}}
 --- a/desktop_track.h
 +++ b/desktop_track.h
 @@ -31,6 +31,8 @@
