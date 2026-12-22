@@ -1,5 +1,6 @@
 #include "nv_aux_lock.h"
 #include "nv_ce_present_api.h"
+#include "nv_gsp/nv_zcull_context.h"
 
 #include <atomic>
 #include <chrono>
@@ -18,9 +19,56 @@ uint64_t KvmClockReadNs()
 }
 }
 
+// Exercise a display waiter that queues while each bounded clear holds the
+// actual AUX ticket lock. Every waiting display ticket is served before the
+// following clear chunk can enter.
+static void TestZcullClearLockHandoff() {
+    using namespace brook;
+    namespace z = nvgsp::zcull;
+    namespace g = nvgsp::rm570::gr;
+    NvAuxLock shared;
+    NvAuxLockSite clear_site{"test", "zcull-clear", 1}, display_site{"test", "display", 2};
+    z::Context context;
+    z::Owners owners;
+    if (z::Prepare(context, true, 986112, 4096, 0, 1ull << 32,
+        [](g::GET_CTXSW_MODES_PARAMS& modes) {
+            modes.zcullMode = g::ZCULL_MODE_NO_CTXSW;
+            return z::QueryResult::Ok;
+        }, [&](uint64_t, uint64_t, uint64_t* pa) {
+            *pa = 4096; owners.Acquire(); return true;
+        }) != z::Admission::Prepared) std::abort();
+    const unsigned chunks = unsigned((context.bytes + z::kClearChunk - 1) / z::kClearChunk);
+    std::atomic<unsigned> queued{0}, served{0};
+    std::thread display([&] {
+        for (unsigned i = 1; i <= chunks; ++i) {
+            while (queued.load(std::memory_order_acquire) < i) std::this_thread::yield();
+            NvAuxAcquireAt(&shared, display_site);
+            if (owners.MayReset(false)) std::abort();
+            served.store(i, std::memory_order_release);
+            NvAuxRelease(&shared);
+        }
+    });
+    unsigned i = 0;
+    if (!z::Clear(context, [&](uint64_t, uint64_t count) {
+        NvAuxAcquireAt(&shared, clear_site);
+        if (served.load(std::memory_order_acquire) != i || context.map_attempted ||
+            count > z::kClearChunk || owners.MayReset(false)) std::abort();
+        const uint32_t ticket = __atomic_load_n(&shared.gate.next, __ATOMIC_ACQUIRE);
+        queued.store(++i, std::memory_order_release);
+        while (__atomic_load_n(&shared.gate.next, __ATOMIC_ACQUIRE) == ticket)
+            std::this_thread::yield();
+        NvAuxRelease(&shared);
+        return true;
+    })) std::abort();
+    display.join();
+    if (served.load() != chunks || i != chunks || context.cleared != context.bytes ||
+        context.map_attempted || owners.MayReset(false)) std::abort();
+    owners.Retired();
+}
 int main()
 {
     using namespace brook;
+    TestZcullClearLockHandoff();
     NvAuxLock lock;
     NvAuxLockSite hold{"test", "hold", 1}, submit{"test", "submit", 2}, poll{"test", "poll", 3};
     NvAuxAcquireAt(&lock, hold);

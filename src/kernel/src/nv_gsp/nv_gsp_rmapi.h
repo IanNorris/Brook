@@ -89,7 +89,7 @@ struct RmApi {
     }
 
     // RM_CONTROL, params in/out.
-    bool Control(uint32_t hClient, uint32_t hObject, uint32_t cmd, void* params, uint32_t size) {
+    bool Control(uint32_t hClient, uint32_t hObject, uint32_t cmd, void* params, uint32_t size, bool require_full_reply = false) {
         constexpr uint32_t h = sizeof(rm570::rpc_gsp_rm_control_v03_00);
         if (h + size > bufcap) { q = QStatus::TooBig; return false; }
         rm570::rpc_gsp_rm_control_v03_00 c = {};
@@ -100,6 +100,10 @@ struct RmApi {
         if (!Call(rm570::NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, h + size, &n)) return false;
         if (n < kRpcHdr + h) { q = QStatus::BadElement; return false; }
         status = Get32(rx + kRpcHdr + offsetof(rm570::rpc_gsp_rm_control_v03_00, status));
+        if (require_full_reply && q == QStatus::Ok && status == 0 && n < kRpcHdr + h + size) {
+            q = QStatus::BadElement;
+            return false;
+        }
         if (params && size && n >= kRpcHdr + h + size) __builtin_memcpy(params, rx + kRpcHdr + h, size);
         return q == QStatus::Ok && status == 0;
     }

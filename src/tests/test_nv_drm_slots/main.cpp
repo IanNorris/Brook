@@ -260,35 +260,69 @@ void TestZcullContextLifetime() {
     // Real arena pages are owned by the channel slot and may only be
     // recycled after RM close and the mapping retirement/invalidation.
     for (auto fail : {z::Stage::Disabled, z::Stage::Geometry, z::Stage::ReadMode,
-                      z::Stage::Mode, z::Stage::Allocation, z::Stage::Map,
+                      z::Stage::Mode, z::Stage::Allocation, z::Stage::Clear, z::Stage::Map,
                       z::Stage::Invalidate, z::Stage::Bind, z::Stage::Readback, z::Stage::Bound}) {
         z::Context context;
         std::vector<char> trace;
         bool bound = false;
-        const auto result = z::Admit(context, fail != z::Stage::Disabled,
-            fail == z::Stage::Geometry ? 0 : bytes, align, start, end,
-            [&](g::GET_CTXSW_MODES_PARAMS& modes) {
-                trace.push_back(bound ? 'r' : 'q');
-                modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER :
-                    (fail == z::Stage::Mode ? 0 : g::ZCULL_MODE_NO_CTXSW);
-                modes.gfxpPreemptMode = bound && fail == z::Stage::Readback ? 2 : 1;
-                return fail != z::Stage::ReadMode;
-            },
+        auto query = [&](g::GET_CTXSW_MODES_PARAMS& modes) {
+            trace.push_back(bound ? 'r' : 'q');
+            modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER :
+                (fail == z::Stage::Mode ? 0 : g::ZCULL_MODE_NO_CTXSW);
+            modes.gfxpPreemptMode = bound && fail == z::Stage::Readback ? 2 : 1;
+            return fail == z::Stage::ReadMode ? z::QueryResult::Uncertain : z::QueryResult::Ok;
+        };
+        auto result = z::Prepare(context, fail != z::Stage::Disabled,
+            fail == z::Stage::Geometry ? 0 : bytes, align, start, end, query,
             [&](uint64_t size, uint64_t alignment, uint64_t* pa) {
                 trace.push_back('a'); assert(size == 987136 && alignment == 4096);
+                if (fail == z::Stage::Allocation) return false;
                 *pa = 0x1000000;
-                return fail != z::Stage::Allocation;
-            },
-            [&](uint64_t va, uint64_t pa, uint64_t size) {
-                trace.push_back('m'); assert(va == 0x8000001000ull && pa == 0x1000000 && size == 987136);
-                return fail != z::Stage::Map;
-            },
-            [&] { trace.push_back('i'); return fail != z::Stage::Invalidate; },
-            [&](uint64_t va) { trace.push_back('b'); assert(va == 0x8000001000ull); bound = true; return fail != z::Stage::Bind; });
+                return true;
+            });
+        if (result == z::Admission::Prepared) {
+            uint64_t offset = 0;
+            unsigned chunks = 0;
+            bool lock_held = false;
+            const auto clear = z::Clear(context, [&](uint64_t pa, uint64_t count) {
+                assert(!lock_held && !context.map_attempted);
+                lock_held = true;
+                assert(pa == context.pa + offset && count <= z::kClearChunk);
+                offset += count; ++chunks;
+                lock_held = false;
+                return !(fail == z::Stage::Clear && chunks == 2);
+            });
+            assert(!lock_held);
+            if (!clear) {
+                assert(fail == z::Stage::Clear && chunks == 2 && context.cleared == z::kClearChunk);
+                assert(z::Finish(context, query,
+                    [](uint64_t, uint64_t, uint64_t) { assert(false); return false; },
+                    [] { assert(false); return false; },
+                    [](uint64_t) { assert(false); return z::QueryResult::Uncertain; }) == z::Admission::Failed);
+                result = z::Admission::Failed;
+            } else {
+                assert(offset == layout.bytes && context.cleared == layout.bytes && chunks == 61);
+                trace.push_back('z');
+                result = z::Finish(context, query,
+                    [&](uint64_t va, uint64_t pa, uint64_t size) {
+                        trace.push_back('m'); assert(va == 0x8000001000ull && pa == 0x1000000 && size == 987136);
+                        return fail != z::Stage::Map;
+                    },
+                    [&] { trace.push_back('i'); return fail != z::Stage::Invalidate; },
+                    [&](uint64_t va) {
+                        trace.push_back('b'); assert(va == 0x8000001000ull); bound = true;
+                        return fail == z::Stage::Bind ? z::QueryResult::Refused : z::QueryResult::Ok;
+                    });
+            }
+        }
         assert(context.stage == fail);
         if (fail == z::Stage::Bound) {
             assert(result == z::Admission::Bound);
-            assert((trace == std::vector<char>{'q','a','m','i','b','r'}));
+            assert((trace == std::vector<char>{'q','a','z','m','i','b','r'}));
+        } else if (fail == z::Stage::Clear) {
+            assert(result == z::Admission::Failed && !context.map_attempted && context.bytes);
+        } else if (fail == z::Stage::ReadMode) {
+            assert(result == z::Admission::Uncertain && !context.map_attempted && !context.bytes);
         } else if (fail >= z::Stage::Map) {
             assert(result == z::Admission::RetryStock && context.map_attempted);
         } else {
@@ -318,6 +352,87 @@ void TestZcullContextLifetime() {
         assert(!context.map_attempted && !context.pa && context.stage == z::Stage::Disabled);
     }
 }
+void TestZcullUncertainAdmission() {
+    namespace z = brook::nvgsp::zcull;
+    namespace g = brook::nvgsp::rm570::gr;
+    using brook::nvgsp::QStatus;
+    assert(z::ControlResult(true, QStatus::Ok, 0, 0) == z::QueryResult::Ok);
+    assert(z::ControlResult(false, QStatus::Ok, 1, 0) == z::QueryResult::Refused);
+    assert(z::ControlResult(false, QStatus::RpcError, 0, 1) == z::QueryResult::Refused);
+    for (auto q : {QStatus::Timeout, QStatus::BadElement, QStatus::BadChecksum, QStatus::TooBig})
+        assert(z::ControlResult(false, q, 1, 1) == z::QueryResult::Uncertain);
+    z::TransportGate transport;
+    assert(transport.MayIssue());
+    transport.MarkUncertain();
+    assert(!transport.MayIssue());
+    transport.MarkUncertain();
+    assert(!transport.MayIssue());
+    z::VasLifetime vas;
+    bool closed = false;
+    assert(vas.MayCreate() && vas.CloseChecked([&] { closed = true; return true; }) && closed);
+    vas.Retain(); closed = false;
+    assert(!vas.MayCreate() && !vas.CloseChecked([&] { closed = true; return true; }) && !closed);
+    for (auto query : {z::QueryResult::Refused, z::QueryResult::Uncertain}) {
+        z::Context context;
+        const auto result = z::Prepare(context, true, 986112, 4096, 0, 1ull << 32,
+            [&](g::GET_CTXSW_MODES_PARAMS&) { return query; },
+            [](uint64_t, uint64_t, uint64_t*) { assert(false); return false; });
+        assert(result == (query == z::QueryResult::Refused ? z::Admission::Stock : z::Admission::Uncertain));
+        assert(!context.bytes && !context.map_attempted && context.stage == z::Stage::ReadMode);
+    }
+    for (bool bind_uncertain : {true, false}) {
+        z::Context context;
+        assert(z::Prepare(context, true, 986112, 4096, 0, 1ull << 32,
+            [](g::GET_CTXSW_MODES_PARAMS& modes) {
+                modes.zcullMode = g::ZCULL_MODE_NO_CTXSW;
+                return z::QueryResult::Ok;
+            },
+            [](uint64_t, uint64_t, uint64_t* pa) { *pa = 4096; return true; }) == z::Admission::Prepared);
+        assert(z::Clear(context, [](uint64_t, uint64_t) { return true; }));
+        assert(z::Finish(context,
+            [&](g::GET_CTXSW_MODES_PARAMS&) {
+                assert(!bind_uncertain);
+                return z::QueryResult::Uncertain;
+            },
+            [](uint64_t, uint64_t, uint64_t) { return true; },
+            [] { return true; },
+            [&](uint64_t) { return bind_uncertain ? z::QueryResult::Uncertain : z::QueryResult::Ok; })
+            == z::Admission::Uncertain);
+        assert(context.map_attempted && context.bytes && context.cleared == context.bytes);
+    }
+}
+
+void TestZcullPartialClearRetirement() {
+    namespace z = brook::nvgsp::zcull;
+    namespace g = brook::nvgsp::rm570::gr;
+    z::Context context;
+    z::Owners owners;
+    SlotTable<1> slots;
+    uint32_t slot = 0;
+    assert(slots.Reserve(&slot));
+    assert(z::Prepare(context, true, 986112, 4096, 0, 1ull << 32,
+        [](g::GET_CTXSW_MODES_PARAMS& modes) {
+            modes.zcullMode = g::ZCULL_MODE_NO_CTXSW;
+            return z::QueryResult::Ok;
+        },
+        [&](uint64_t, uint64_t, uint64_t* pa) { *pa = 4096; owners.Acquire(); return true; })
+        == z::Admission::Prepared);
+    unsigned chunks = 0;
+    assert(!z::Clear(context, [&](uint64_t, uint64_t) {
+        assert(owners.Count() == 1 && slots.Reserved(slot) && !context.map_attempted);
+        return ++chunks < 3;
+    }));
+    assert(context.cleared == 2 * z::kClearChunk);
+    assert(!z::Retire(context, [] { return false; },
+        [](uint64_t, uint64_t) { assert(false); return false; },
+        [] { assert(false); return false; }, [&] { assert(false); }));
+    assert(owners.Count() == 1 && slots.Reserved(slot) && !owners.MayReset(false));
+    assert(z::Retire(context, [] { return true; },
+        [](uint64_t, uint64_t) { assert(false); return false; },
+        [] { assert(false); return false; }, [&] { owners.Retired(); }));
+    slots.Release(slot);
+    assert(owners.MayReset(false) && slots.Reserve(&slot));
+}
 void TestZcullOwnedPages() {
     namespace z = brook::nvgsp::zcull;
     namespace g = brook::nvgsp::rm570::gr;
@@ -343,18 +458,27 @@ void TestZcullOwnedPages() {
     assert(slots.Reserve(&slot) && slot == 0);
     auto admit = [&](z::Context& context) {
         bool bound = false;
-        return z::Admit(context, true, 986112, 4096, 0x8000000000ull, 0x8100000000ull,
-            [&](g::GET_CTXSW_MODES_PARAMS& modes) {
-                modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER : g::ZCULL_MODE_NO_CTXSW;
-                return true;
-            },
+        auto query = [&](g::GET_CTXSW_MODES_PARAMS& modes) {
+            modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER : g::ZCULL_MODE_NO_CTXSW;
+            return z::QueryResult::Ok;
+        };
+        assert(z::Prepare(context, true, 986112, 4096, 0x8000000000ull, 0x8100000000ull, query,
             [&](uint64_t bytes, uint64_t align, uint64_t* a) {
                 if (!arena.alloc(bytes, align, a)) return false;
                 lifetime.Acquire(); return true;
-            },
+            }) == z::Admission::Prepared);
+        assert(z::Clear(context, [&](uint64_t pa, uint64_t bytes) {
+            assert(!lifetime.MayReset(false) && slots.Reserved(uint32_t(state.owner - 70)) && !context.map_attempted);
+            for (uint64_t off = 0; off < bytes; off += z::kPage) {
+                uint32_t index = 0;
+                assert(owners.Index(pa + off, &index) && owners.own[index] == state.owner);
+            }
+            return true;
+        }));
+        return z::Finish(context, query,
             [](uint64_t, uint64_t, uint64_t) { return true; },
             [] { return true; },
-            [&](uint64_t) { bound = true; return true; });
+            [&](uint64_t) { bound = true; return z::QueryResult::Ok; });
     };
     z::Context first;
     assert(admit(first) == z::Admission::Bound);
@@ -404,6 +528,8 @@ int main() {
     TestConcurrentCreates();
     TestDeferredRcRetirement();
     TestZcullContextLifetime();
+    TestZcullUncertainAdmission();
+    TestZcullPartialClearRetirement();
     TestZcullOwnedPages();
     std::printf("test_nv_drm_slots: all passed\n");
     return 0;

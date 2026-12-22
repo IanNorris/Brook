@@ -785,6 +785,10 @@ uint32_t g_nvdZcullRmStatus = 0;
 bool g_nvdZcullCtxsw = false;
 bool g_nvdZcullCtxswImage = false;
 uint64_t g_zcullCtxGeometry = 0;   // atomic size (high word), alignment (low word)
+// An uncertain experimental RPC may leave a reply in the shared render
+// queue. Until terminal RM shutdown, refuse further render RM transactions;
+// the public bare-metal protocol does not establish an echoed sequence.
+zcull::TransportGate g_zcullTransport;
 uint64_t g_zcullCtxStages[uint32_t(zcull::Stage::Count)]{};
 uint64_t g_zcullCtxLive = 0, g_zcullCtxRetry = 0, g_zcullCtxRetained = 0;
 zcull::Owners g_zcullCtxOwners;
@@ -3510,6 +3514,7 @@ struct Vas {
     bool used = false;
     bool needs_membar = false;
     bool gart_retire_uncertain = false;
+    zcull::VasLifetime zcull_lifetime;
     uint32_t pid = 0;
     GrScope s;
     VmPageWrites pending, installed;
@@ -3777,6 +3782,10 @@ template <class F> bool NvdWithRm(const char* what, F f, NvAuxLockSite* lockSite
     NvAuxLock* lock = NvAuxSharedLock();
     if (lockSite) NvAuxAcquireAt(lock, *lockSite);
     else NvAuxAcquire(lock);
+    if (!g_rmRunning || g_finiDone || !g_vramLayoutReady || !g_zcullTransport.MayIssue()) {
+        NvAuxRelease(lock);
+        return false;
+    }
     // GrStopLive guards the normal in-boot stop. Refuse regolden even
     // if another path has marked GR down: it would reset the arena ledger.
     if (!g_gr.up && !g_zcullCtxOwners.MayReset(false)) {
@@ -4393,6 +4402,7 @@ void NvdHeapStats(uint32_t offset) {
 }
 
 bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
+    if (!g_zcullTransport.MayIssue()) return false;
     uint32_t i = 0;
     if (!nvd::g_vasSlots.Reserve(&i)) {
         const auto count = __atomic_add_fetch(&nvd::g_vasSlotFailures, 1, __ATOMIC_RELAXED);
@@ -4448,14 +4458,16 @@ bool NvdVasDestroy(void*, uint32_t vas) {
     KPrintf("nv-drm: pages pid=%u vas=%u vram4k=%lu vram64k=%lu vram2m=%lu gart4k=%lu cumulative\n",
             v.pid, vas, (unsigned long)v.installed.small, (unsigned long)v.installed.big,
             (unsigned long)v.installed.huge, (unsigned long)v.sys_installed);
-    const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps& c) {
-        if (!RetireRenderVas([&] { return x.CloseChecked(v.s); }, [&] {
-                if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
-                return true;
-            })) return false;
-        const uint32_t pages = nvd::ReleaseOwner(uint8_t(1 + vas));
-        KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
-        return true;
+    const bool closed = v.zcull_lifetime.CloseChecked([&] {
+        return NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps& c) {
+            if (!RetireRenderVas([&] { return x.CloseChecked(v.s); }, [&] {
+                    if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
+                    return true;
+                })) return false;
+            const uint32_t pages = nvd::ReleaseOwner(uint8_t(1 + vas));
+            KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
+            return true;
+        });
     });
     const bool retire_uncertain = v.gart_retire_uncertain;
     v.used = false;
@@ -4463,6 +4475,8 @@ bool NvdVasDestroy(void*, uint32_t vas) {
     if (closed) nvd::g_vasSlots.Release(vas);
     if (retire_uncertain)
         KPrintf("nv-drm: VAS %u GART writeback unproven, retaining BO backing\n", vas);
+    if (!v.zcull_lifetime.MayCreate())
+        KPrintf("nv-drm: VAS %u zcull retirement unproven, retaining tables and BO backing\n", vas);
     return closed && !retire_uncertain;
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind, bool cacheSysmem = false) {
@@ -4540,9 +4554,34 @@ bool NvdVasFlush(void*, uint32_t vas) {
     }, &lockSite);
 }
 
+// The slot is reserved but unpublished and its GR arena generation pinned.
+// A separate short ticket-lock hold restores PRAMIN before allowing waiting
+// display work to acquire the next ticket. No RM transport work is done here.
+bool NvdClearZcullChunk(uint32_t slot, uint64_t pa, uint64_t bytes) {
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const ChipOps* chip = g_rmRunning && !g_finiDone ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
+    const uint8_t owner = uint8_t(nvd::kChanOwner + slot);
+    bool ok = chip && g_gr.up && g_zcullTransport.MayIssue() && nvd::g_chanSlots.Reserved(slot) && !g_renderRc.Dead(slot) &&
+              g_zcullCtxOwners.Count() && bytes && bytes <= zcull::kClearChunk &&
+              !(pa & (zcull::kPage - 1)) && !(bytes & (zcull::kPage - 1));
+    for (uint64_t off = 0; ok && off < bytes; off += zcull::kPage) {
+        uint32_t index;
+        ok = nvd::g_owners.Index(pa + off, &index) && nvd::g_owners.own[index] == owner;
+    }
+    if (ok) {
+        Pramin<Bar0Bus> pr(g_bus, *chip);
+        for (uint64_t off = 0; off < bytes; off += 4) pr.wr32(pa + off, 0);
+        pr.Restore();
+    }
+    NvAuxRelease(lock);
+    return ok;
+}
+
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     namespace rm = rm570;
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || engine != 0x01) return false;   // GR only for now
+    if (!g_zcullTransport.MayIssue() || vas >= nvd::kMaxVas || !nvd::g_vas[vas].used ||
+        !nvd::g_vas[vas].zcull_lifetime.MayCreate() || engine != 0x01) return false;   // GR only for now
     // glass: the desktop's NV renderer (perf hold's Glass counters, GPU timeline).
     // glass_group: its own channel group, always, so the priority switch can be
     // applied live in both directions; the policy only picks the levels.
@@ -4578,6 +4617,40 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     GrScope& s = ch.s;
     bool safe_to_reuse = true, retry_stock = false, retried = false;
     zcull::Stage observed = zcull::Stage::Disabled;
+    zcull::Admission zcull_result = zcull::Admission::Stock;
+    auto record_zcull = [&](uint32_t rm_status) {
+        observed = ch.zcull_ctx.stage;
+        __atomic_add_fetch(&g_zcullCtxStages[uint32_t(observed)], uint64_t(1), __ATOMIC_RELAXED);
+        KPrintf("nv-drm: chid %u zcull ctxsw %s (rm %x)\n", chid, zcull::StageName(observed), rm_status);
+    };
+    auto query_modes = [&](auto& x, rm::gr::GET_CTXSW_MODES_PARAMS& modes) {
+        modes.hChannel = s.h_chan;
+        if (x.api.Control(s.base, s.base + grh::kSubdevice,
+                          rm::gr::NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes), true))
+            return modes.hChannel == s.h_chan ? zcull::QueryResult::Ok : zcull::QueryResult::Uncertain;
+        return zcull::ControlResult(false, x.api.q, x.api.status, x.api.rpc_result);
+    };
+    auto retire = [&](auto& x, const ChipOps& c) {
+        const bool held = ch.zcull_ctx.bytes != 0;
+        return zcull::Retire(ch.zcull_ctx,
+            [&] {
+                const bool closed = x.CloseChecked(s) && !s.priority_cleanup_failed;
+                if (held && !closed) g_zcullTransport.MarkUncertain();
+                return closed;
+            },
+            [&](uint64_t va, uint64_t bytes) {
+                return x.builder(v.s, [&](auto& b) {
+                    for (uint64_t off = 0; off < bytes; off += zcull::kPage)
+                        if (!b.UnmapPage(va + off, false)) return false;
+                    return true;
+                });
+            },
+            [&] { if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason); return true; },
+            [&] {
+                nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i));
+                if (held) g_zcullCtxOwners.Retired();
+            });
+    };
     const auto create = [&](bool allow_zcull) {
         s = GrScope{};
         s.base = v.s.base; s.chid = chid; s.external = true; s.h_vas = v.s.h_vas;
@@ -4662,30 +4735,56 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                 struct { uint32_t version, engineType; } ce = {1, nvd::g_grce};   // NVC0B5_ALLOCATION_PARAMETERS
                 good = x.alloc(s, s.h_chan, s.h_chan + 5, 0xc5b5, &ce, sizeof(ce), "RM_ALLOC TURING_DMA_COPY_A (GRCE)");
             }
-            bool zcull_retry = false;
             if (good && allow_zcull && __atomic_load_n(&g_nvdZcullCtxsw, __ATOMIC_ACQUIRE) && g_nvdZcullValid &&
                 __atomic_load_n(&g_nvdZcull, __ATOMIC_ACQUIRE)) {
-                namespace g = rm570::gr;
                 // All GR engine objects exist, but no work has been scheduled.
-                // Use the kernel-owned context VA segment and same video aperture
-                // as Promote, with a dedicated owner allocation for this channel.
                 const uint64_t slot_end = nvd::kCtxVa + (uint64_t(i + 1) << 32);
                 const uint64_t ring_end = nvd::kRingVa + uint64_t(nvd::kMaxChans) * 0x10000;
-                // Keep the new range outside the separately reserved ring area.
                 const uint64_t next = s.va_next < ring_end && slot_end > nvd::kRingVa ? ring_end : s.va_next;
-                const auto result = zcull::Admit(ch.zcull_ctx, true, g_nvdZcullInfo.ctxsw_size,
+                zcull_result = zcull::Prepare(ch.zcull_ctx, true, g_nvdZcullInfo.ctxsw_size,
                     g_nvdZcullInfo.ctxsw_align, next, slot_end,
-                    [&](g::GET_CTXSW_MODES_PARAMS& modes) {
-                        modes.hChannel = s.h_chan;
-                        return x.api.Control(s.base, s.base + grh::kSubdevice,
-                                             g::NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes)) && modes.hChannel == s.h_chan;
-                    },
+                    [&](rm::gr::GET_CTXSW_MODES_PARAMS& modes) { return query_modes(x, modes); },
                     [&](uint64_t bytes, uint64_t align, uint64_t* pa) {
                         if (!x.arena.alloc(bytes, align, pa)) return false;
                         g_zcullCtxOwners.Acquire();
-                        x.zero(*pa, bytes);
                         return true;
-                    },
+                    });
+                if (zcull_result == zcull::Admission::Uncertain) {
+                    // No independently correlated teardown proof is available
+                    // after a transport failure. Retain the existing channel
+                    // owner, slot and GR generation, even before Zcull alloc.
+                    g_zcullCtxOwners.Acquire();
+                    g_zcullTransport.MarkUncertain();
+                    v.zcull_lifetime.Retain();
+                    safe_to_reuse = false;
+                    __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
+                    record_zcull(x.api.status);
+                    return x.fail("zcull ctxsw query uncertain");
+                }
+                if (zcull_result != zcull::Admission::Prepared) record_zcull(x.api.status);
+            }
+            // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule).
+            (void)vio; (void)c; (void)h::kDoorbell;
+            if (!good) safe_to_reuse = retire(x, c);
+            return good;
+        });
+    };
+    bool ok = create(true);
+    if (ok && zcull_result == zcull::Admission::Prepared) {
+        // No mapping or firmware-visible backing exists during clearing.
+        // File locking keeps the VAS alive, and the reserved channel slot and
+        // owner pin keep this allocation private across the short lock holds.
+        const bool cleared = zcull::Clear(ch.zcull_ctx, [&](uint64_t pa, uint64_t bytes) {
+            return NvdClearZcullChunk(i, pa, bytes);
+        });
+        uint32_t zcull_status = 0;
+        if (cleared) {
+            ok = NvdWithRm("CHANNEL_ZCULL_BIND", [&](auto& x, auto&, const ChipOps& c) {
+                namespace g = rm570::gr;
+                if (!nvd::g_chanSlots.Reserved(i) || g_renderRc.Dead(i)) return false;
+                nvd::Own own(1 + vas, nvd::kChanOwner + i);
+                zcull_result = zcull::Finish(ch.zcull_ctx,
+                    [&](g::GET_CTXSW_MODES_PARAMS& modes) { return query_modes(x, modes); },
                     [&](uint64_t va, uint64_t pa, uint64_t bytes) {
                         return x.builder(v.s, [&](auto& b) {
                             return b.Map(va, pa, bytes, 12, Aperture::Video, 0, false, true, false);
@@ -4693,48 +4792,39 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                     },
                     [&] { if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason); return true; },
                     [&](uint64_t va) {
-                        g::CTXSW_ZCULL_BIND_PARAMS bind;
-                        __builtin_memset(&bind, 0, sizeof(bind));
+                        g::CTXSW_ZCULL_BIND_PARAMS bind{};
                         bind.hClient = s.base; bind.hChannel = s.h_chan;
                         bind.vMemPtr = va; bind.zcullMode = g::ZCULL_MODE_SEPARATE_BUFFER;
-                        return x.api.Control(s.base, s.base + grh::kSubdevice,
-                                             g::NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, &bind, sizeof(bind));
+                        const bool bound = x.api.Control(s.base, s.base + grh::kSubdevice,
+                                          g::NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, &bind, sizeof(bind));
+                        return zcull::ControlResult(bound, x.api.q, x.api.status, x.api.rpc_result);
                     });
-                const auto stage = ch.zcull_ctx.stage;
-                observed = stage;
-                __atomic_add_fetch(&g_zcullCtxStages[uint32_t(stage)], uint64_t(1), __ATOMIC_RELAXED);
-                KPrintf("nv-drm: chid %u zcull ctxsw %s (rm %x)\n", chid, zcull::StageName(stage), x.api.status);
-                zcull_retry = result == zcull::Admission::RetryStock;
-                if (zcull_retry) good = x.fail("zcull ctxsw admission");
+                zcull_status = x.api.status;
+                if (zcull_result == zcull::Admission::Uncertain) g_zcullTransport.MarkUncertain();
+                return zcull_result == zcull::Admission::Bound || x.fail("zcull ctxsw admission");
+            });
+        } else {
+            ok = false;
+            zcull_result = zcull::Admission::Failed;
+        }
+        record_zcull(zcull_status);
+        if (!ok) {
+            safe_to_reuse = false;
+            // Give a confirmed failure its own teardown deadline. An
+            // uncertain transport cannot establish independent retirement
+            // proof, so preserve all ownership until terminal shutdown.
+            if (zcull_result != zcull::Admission::Uncertain)
+                safe_to_reuse = NvdWithRm("CHANNEL_ZCULL_RETIRE", [&](auto& x, auto&, const ChipOps& c) {
+                    nvd::Own own(1 + vas, nvd::kChanOwner + i);
+                    return retire(x, c);
+                });
+            retry_stock = zcull_result == zcull::Admission::RetryStock && safe_to_reuse;
+            if (!safe_to_reuse) {
+                v.zcull_lifetime.Retain();
+                __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
             }
-            // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule): a scheduled GR
-            // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
-            (void)vio; (void)c; (void)h::kDoorbell;
-            if (!good) {
-                const bool mapped = ch.zcull_ctx.map_attempted;
-                safe_to_reuse = zcull::Retire(ch.zcull_ctx,
-                    [&] { return x.CloseChecked(s) && !s.priority_cleanup_failed; },
-                    [&](uint64_t va, uint64_t bytes) {
-                        return x.builder(v.s, [&](auto& b) {
-                            for (uint64_t off = 0; off < bytes; off += zcull::kPage)
-                                if (!b.UnmapPage(va + off, false)) return false;
-                            return true;
-                        });
-                    },
-                    [&] { if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason); return true; },
-                    [&] {
-                        nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i));
-                        if (mapped) g_zcullCtxOwners.Retired();
-                    });
-                // Only a completely retired unscheduled channel may retry stock.
-                retry_stock = zcull_retry && safe_to_reuse;
-                if (mapped && !safe_to_reuse)
-                    __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
-            }
-            return good;
-        });
-    };
-    bool ok = create(true);
+        }
+    }
     if (!ok && retry_stock) {
         retried = true;
         __atomic_add_fetch(&g_zcullCtxRetry, uint64_t(1), __ATOMIC_RELAXED);
@@ -4769,7 +4859,11 @@ bool NvdChanDestroy(void*, uint32_t chan) {
     const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps& c) {
         auto& v = nvd::g_vas[ch.vas];
         return zcull::Retire(ch.zcull_ctx,
-            [&] { return x.CloseChecked(ch.s); },
+            [&] {
+                const bool closed = x.CloseChecked(ch.s);
+                if (mapped && !closed) g_zcullTransport.MarkUncertain();
+                return closed;
+            },
             [&](uint64_t va, uint64_t bytes) {
                 return x.builder(v.s, [&](auto& b) {
                     for (uint64_t off = 0; off < bytes; off += zcull::kPage)
@@ -4785,7 +4879,10 @@ bool NvdChanDestroy(void*, uint32_t chan) {
             });
     });
     if (bound) __atomic_sub_fetch(&g_zcullCtxLive, uint64_t(1), __ATOMIC_RELAXED);
-    if (mapped && !closed) __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
+    if (mapped && !closed) {
+        nvd::g_vas[ch.vas].zcull_lifetime.Retain();
+        __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
+    }
     bool safe_to_release = closed;
     if (g_nvdGartL2Cache) {
         const auto* sem = reinterpret_cast<const uint32_t*>(ch.sem.cpu);
@@ -4884,6 +4981,10 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     if (!c || !g_rmRunning) return false;
     NvAuxLock* lock = NvAuxSharedLock();
     NvAuxAcquire(lock);
+    if (!g_zcullTransport.MayIssue()) {
+        NvAuxRelease(lock);
+        return false;
+    }
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     constexpr uint32_t entries = nvdrm::kRenderFifoEntries;
     const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % entries;
@@ -4969,7 +5070,7 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
     return done;
 }
 bool NvdChanError(void*, uint32_t chan) {
-    return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || g_renderRc.Dead(chan) || !g_rmRunning;
+    return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || g_renderRc.Dead(chan) || !g_rmRunning || !g_zcullTransport.MayIssue();
 }
 bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void* destination) {
     // The file's live mapping pins this backing. The system allocator already
@@ -5515,6 +5616,7 @@ bool NvGspHandle(const char* command) {
         o.kd("retained", __atomic_load_n(&g_zcullCtxRetained, __ATOMIC_RELAXED));
         o.kd("arena_owners", g_zcullCtxOwners.Count());
         o.kb("gr_reset_allowed", g_zcullCtxOwners.MayReset(false));
+        o.kb("render_rm_uncertain", !g_zcullTransport.MayIssue());
         o.k("admissions"); o.raw("{");
         for (uint32_t i = 1; i < uint32_t(zcull::Stage::Count); ++i) {
             o.kd(zcull::StageName(zcull::Stage(i)), __atomic_load_n(&g_zcullCtxStages[i], __ATOMIC_RELAXED));

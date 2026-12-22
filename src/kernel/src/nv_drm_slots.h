@@ -35,6 +35,7 @@ struct SlotTable {
     void Publish(uint32_t i) { if (i < N) __atomic_store_n(&state[i], uint8_t(kLive), __ATOMIC_RELEASE); }
     void Release(uint32_t i) { if (i < N) __atomic_store_n(&state[i], uint8_t(kFree), __ATOMIC_RELEASE); }
     bool Live(uint32_t i) const { return i < N && __atomic_load_n(&state[i], __ATOMIC_ACQUIRE) == kLive; }
+    bool Reserved(uint32_t i) const { return i < N && __atomic_load_n(&state[i], __ATOMIC_ACQUIRE) == kReserved; }
 };
 
 // Scalar render-channel identity at the time Brook dequeues an RM event.

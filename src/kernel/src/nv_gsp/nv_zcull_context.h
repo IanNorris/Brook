@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include "nvrm_r570_obj.h"
+#include "nv_gsp_queue.h"
 
 namespace brook::nvgsp {
 namespace zcull {
@@ -13,7 +14,7 @@ constexpr uint64_t kMaxBytes = 16ull << 20;
 
 enum class Stage : uint8_t {
     Disabled, Geometry, ReadMode, Mode, Allocation, Map, Invalidate, Bind, Readback,
-    Bound, Count
+    Bound, Clear, Count
 };
 inline const char* StageName(Stage s) {
     switch (s) {
@@ -27,6 +28,7 @@ inline const char* StageName(Stage s) {
         case Stage::Bind: return "bind";
         case Stage::Readback: return "readback";
         case Stage::Bound: return "bound";
+        case Stage::Clear: return "clear";
         default: return "unknown";
     }
 }
@@ -41,8 +43,29 @@ struct Owners {
     bool MayReset(bool terminal) const { return terminal || Count() == 0; }
 };
 
+// The render RM transport is serialized by AUX. Readers of this gate may
+// also be diagnostics or the completion path. Only terminal boot replaces it.
+struct TransportGate {
+    bool uncertain = false;
+    void MarkUncertain() { __atomic_store_n(&uncertain, true, __ATOMIC_RELEASE); }
+    bool MayIssue() const { return !__atomic_load_n(&uncertain, __ATOMIC_ACQUIRE); }
+};
+
+// The owning file serializes VAS lifetime. An unpublished failed channel
+// is absent from its core channel table, so retention must also be recorded
+// on the VAS itself to prevent final file close from releasing its backing.
+struct VasLifetime {
+    bool retained = false;
+    void Retain() { retained = true; }
+    bool MayCreate() const { return !retained; }
+    template<class Close> bool CloseChecked(Close close) const {
+        return !retained && close();
+    }
+};
+
 struct Context {
-    uint64_t pa = 0, va = 0, bytes = 0;
+    uint64_t pa = 0, va = 0, bytes = 0, cleared = 0;
+    rm570::gr::GET_CTXSW_MODES_PARAMS before{};
     bool map_attempted = false;
     Stage stage = Stage::Disabled;
 };
@@ -60,47 +83,80 @@ inline bool Plan(uint32_t size, uint32_t alignment, uint64_t next, uint64_t end,
     return true;
 }
 
-// Stock only after an unmodified channel; RetryStock requires checked close
-// and retirement of the new VA before the channel's backing may be reused.
-enum class Admission { Stock, Bound, RetryStock };
-template <class Query, class Allocate, class Map, class Invalidate, class Bind>
-inline Admission Admit(Context& ctx, bool enabled, uint32_t size, uint32_t alignment,
-                       uint64_t next, uint64_t end, Query query, Allocate allocate,
-                       Map map, Invalidate invalidate, Bind bind) {
+// Stock is safe only before changing the channel; a confirmed refusal
+// differs from an uncertain transport outcome. No retry after uncertainty.
+enum class Admission { Stock, Prepared, Bound, RetryStock, Failed, Uncertain };
+enum class QueryResult { Ok, Refused, Uncertain };
+inline QueryResult ControlResult(bool ok, QStatus transport, uint32_t status, uint32_t rpc_result) {
+    if (ok) return QueryResult::Ok;
+    if ((transport == QStatus::Ok && status != 0) ||
+        (transport == QStatus::RpcError && rpc_result != 0)) return QueryResult::Refused;
+    return QueryResult::Uncertain;
+}
+template <class Query, class Allocate>
+inline Admission Prepare(Context& ctx, bool enabled, uint32_t size, uint32_t alignment,
+                         uint64_t next, uint64_t end, Query query, Allocate allocate) {
     namespace g = rm570::gr;
     if (!enabled) return Admission::Stock;
     Layout layout;
     ctx.stage = Stage::Geometry;
     if (!Plan(size, alignment, next, end, layout)) return Admission::Stock;
     ctx.stage = Stage::ReadMode;
-    g::GET_CTXSW_MODES_PARAMS before{};
-    if (!query(before)) return Admission::Stock;
+    const auto query_result = query(ctx.before);
+    if (query_result == QueryResult::Refused) return Admission::Stock;
+    if (query_result != QueryResult::Ok) return Admission::Uncertain;
     ctx.stage = Stage::Mode;
-    // The public ABI allows GLOBAL only while *all* channels use that
-    // mode. Do not change a channel whose reported default is GLOBAL or
-    // unknown. No preemption control is needed by the documented bind.
-    if (before.zcullMode != g::ZCULL_MODE_NO_CTXSW) return Admission::Stock;
+    // The public ABI allows GLOBAL only while all channels use that mode.
+    if (ctx.before.zcullMode != g::ZCULL_MODE_NO_CTXSW) return Admission::Stock;
     ctx.stage = Stage::Allocation;
     if (!allocate(layout.bytes, layout.align, &ctx.pa)) return Admission::Stock;
     ctx.va = layout.va; ctx.bytes = layout.bytes;
+    return Admission::Prepared;
+}
+
+// Each callback takes and releases the display-shared lock independently.
+// The reserved slot and pinned arena owner survive between chunks. No PTE
+// or RM bind may be published until every byte has been cleared.
+constexpr uint64_t kClearChunk = 4 * kPage;
+template <class ClearChunk>
+inline bool Clear(Context& ctx, ClearChunk clear_chunk) {
+    if (ctx.stage != Stage::Allocation || !ctx.bytes || ctx.map_attempted) return false;
+    ctx.stage = Stage::Clear;
+    while (ctx.cleared < ctx.bytes) {
+        const uint64_t remaining = ctx.bytes - ctx.cleared;
+        const uint64_t bytes = remaining < kClearChunk ? remaining : kClearChunk;
+        if (!clear_chunk(ctx.pa + ctx.cleared, bytes)) return false;
+        ctx.cleared += bytes;
+    }
+    return ctx.bytes != 0;
+}
+
+template <class Query, class Map, class Invalidate, class Bind>
+inline Admission Finish(Context& ctx, Query query, Map map, Invalidate invalidate, Bind bind) {
+    namespace g = rm570::gr;
+    if (ctx.stage != Stage::Clear || !ctx.bytes || ctx.cleared != ctx.bytes || ctx.map_attempted)
+        return Admission::Failed;
     ctx.stage = Stage::Map;
     ctx.map_attempted = true;
     if (!map(ctx.va, ctx.pa, ctx.bytes)) return Admission::RetryStock;
     ctx.stage = Stage::Invalidate;
     if (!invalidate()) return Admission::RetryStock;
     ctx.stage = Stage::Bind;
-    if (!bind(ctx.va)) return Admission::RetryStock;
+    const auto bind_result = bind(ctx.va);
+    if (bind_result == QueryResult::Uncertain) return Admission::Uncertain;
+    if (bind_result != QueryResult::Ok) return Admission::RetryStock;
     ctx.stage = Stage::Readback;
     g::GET_CTXSW_MODES_PARAMS after{};
-    if (!query(after) || after.zcullMode != g::ZCULL_MODE_SEPARATE_BUFFER ||
-        after.gfxpPreemptMode != before.gfxpPreemptMode ||
-        after.cilpPreemptMode != before.cilpPreemptMode ||
-        after.pmMode != before.pmMode || after.smpcMode != before.smpcMode)
+    const auto query_result = query(after);
+    if (query_result == QueryResult::Uncertain) return Admission::Uncertain;
+    if (query_result != QueryResult::Ok || after.zcullMode != g::ZCULL_MODE_SEPARATE_BUFFER ||
+        after.gfxpPreemptMode != ctx.before.gfxpPreemptMode ||
+        after.cilpPreemptMode != ctx.before.cilpPreemptMode ||
+        after.pmMode != ctx.before.pmMode || after.smpcMode != ctx.before.smpcMode)
         return Admission::RetryStock;
     ctx.stage = Stage::Bound;
     return Admission::Bound;
 }
-
 // The channel's checked RM destruction is the lifetime fence. There is
 // no documented independent unbind acknowledgement. Retire the attempted
 // mapping only after the channel is gone, then invalidate before the owner
