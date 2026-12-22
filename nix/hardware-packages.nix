@@ -1,12 +1,12 @@
 # Offline Dell bring-up payload: native Wayland/GTK apps and a real shell.
 # Deliberately excludes browsers, games, Mesa/LLVM and account/private data.
-{ pkgs ? import ./nixpkgs.nix { config.allowUnfree = false; }, includeOfflineApps ? true }:
+{ pkgs ? import ./nixpkgs.nix { config.allowUnfree = false; }, includeOfflineApps ? true, mediaPanelSettings ? false }:
 let
   files = import ./desktop-files.nix { inherit pkgs; };
   fonts = import ../tools/brook-fonts-pkg {};
   cursors = import ../tools/brook-cursor-theme {};
   nativePackage = name:
-    let f = import (../tools + "/${name}"); in
+    let f = import (../tools + "/${if mediaPanelSettings && name == "brook-settings-pkg" then "brook-settings-media-pkg" else name}"); in
     f (if builtins.hasAttr "pkgs" (builtins.functionArgs f) then { inherit pkgs; } else {});
   native = [ (nativePackage "waylandd-pkg") ]
     ++ map nativePackage [

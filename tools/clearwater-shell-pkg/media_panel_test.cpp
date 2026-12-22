@@ -207,11 +207,13 @@ int main()
     panelFd = panels[0]; inputFd = inputs[1];
     Fake first{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "First fixture", "Playing", true, true, 0, 0, {}};
     Fake second{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "Second fixture", "Paused", false, false, 0, 0, {}};
-    assert(first.bus && second.bus);
-    for (auto* player : {&first, &second}) assert(dbus_connection_add_filter(player->bus, Respond, player, nullptr));
+    Fake churn{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "Churn fixture", "Stopped", false, false, 0, 0, {}};
+    assert(first.bus && second.bus && churn.bus);
+    for (auto* player : {&first, &second, &churn}) assert(dbus_connection_add_filter(player->bus, Respond, player, nullptr));
     auto pump = [&] {
         dbus_connection_read_write_dispatch(first.bus, 10);
         dbus_connection_read_write_dispatch(second.bus, 10);
+        dbus_connection_read_write_dispatch(churn.bus, 10);
         MediaPanelSnapshot value{};
         while (read(panelFd, &value, sizeof(value)) == sizeof(value)) panel = value;
     };
@@ -230,6 +232,17 @@ int main()
     wait([&] { return first.last == "Raise"; });
     StatusChanged(first, "Paused");
     StatusChanged(second, "Playing");
+    const unsigned requestsBeforeChurn = first.requests + second.requests + churn.requests;
+    const auto churnUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(1400);
+    bool changedDuringChurn = false;
+    while (std::chrono::steady_clock::now() < churnUntil) {
+        Claim(churn, "org.mpris.MediaPlayer2.churn");
+        Release(churn, "org.mpris.MediaPlayer2.churn");
+        pump();
+        changedDuringChurn |= panel.generation > firstGeneration && !std::strcmp(panel.title, second.title);
+    }
+    assert(changedDuringChurn);
+    assert(first.requests + second.requests + churn.requests - requestsBeforeChurn <= 50);
     wait([&] { return panel.generation > firstGeneration && !std::strcmp(panel.title, second.title); });
     const uint32_t alternateGeneration = panel.generation;
     StatusChanged(second, "Paused");
@@ -262,10 +275,15 @@ int main()
     wait([&] { return second.last == "PlayPause"; });
     Release(second, SecondaryName);
     wait([&] { return !panel.generation; });
+    pump(); pump();
+    const unsigned noPlayerRequests = first.requests + second.requests + churn.requests;
+    const auto emptyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+    while (std::chrono::steady_clock::now() < emptyUntil) pump();
+    assert(!panel.generation && first.requests + second.requests + churn.requests == noPlayerRequests);
     close(inputFd); close(enabled[1]);
     int status = 0;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    for (auto* player : {&first, &second}) { dbus_connection_close(player->bus); dbus_connection_unref(player->bus); }
+    for (auto* player : {&first, &second, &churn}) { dbus_connection_close(player->bus); dbus_connection_unref(player->bus); }
     close(panelFd);
     std::puts("MEDIA_PANEL_SESSION two players, owner turnover, bounded art, stale action and disabled state OK");
 }

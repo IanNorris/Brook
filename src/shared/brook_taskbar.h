@@ -7,8 +7,6 @@ enum {
     BROOK_TASKBAR_OP_SET_METRICS = 1,
     BROOK_TASKBAR_OP_GET_PRO_MODE = 2,
     BROOK_TASKBAR_OP_SET_PRO_MODE = 3,
-    BROOK_TASKBAR_OP_GET_MEDIA = 4,
-    BROOK_TASKBAR_OP_SET_MEDIA = 5,
     BROOK_TASKBAR_CPU = 1u,
     BROOK_TASKBAR_MEMORY = 2u,
     BROOK_TASKBAR_DISK = 4u,
@@ -31,13 +29,5 @@ static inline uint32_t brook_taskbar_metrics_setting(uint32_t prior, const char 
     }
     while (*line == ' ' || *line == '\t' || *line == '\r') ++line;
     return digits && !*line && brook_taskbar_metrics_valid(value) ? value : prior;
-}
-static inline int brook_taskbar_media_setting(int prior, const char *line) {
-    const char *key = "taskbar_media=";
-    while (*key && *line == *key) { ++line; ++key; }
-    if (*key || (*line != '0' && *line != '1')) return prior;
-    const int value = *line++ - '0';
-    while (*line == ' ' || *line == '\t' || *line == '\r') ++line;
-    return *line ? prior : value;
 }
 #endif

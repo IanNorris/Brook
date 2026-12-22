@@ -10,7 +10,7 @@ let
   native = map (name: let f = import (../tools + "/${name}"); in
     f (if builtins.hasAttr "pkgs" (builtins.functionArgs f) then { inherit pkgs; } else {})) [
     "waylandd-pkg" "brook-player-pkg"
-    "brook-gallery-pkg" "brook-settings-pkg" "brook-message-pkg" "brook-session-pkg" "locale-brook-pkg"
+    "brook-gallery-pkg" "brook-settings-media-pkg" "brook-message-pkg" "brook-session-pkg" "locale-brook-pkg"
     "brook-task-manager-pkg" "brook-photos-pkg"
   ];
   launchers = pkgs.runCommand "brook-release-launchers" { meta.license = pkgs.lib.licenses.mit; } ''

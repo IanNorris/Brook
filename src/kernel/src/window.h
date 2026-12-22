@@ -10,6 +10,7 @@
 #include "../../shared/brook_theme.h"
 #include "../../shared/brook_appearance.h"
 #include "../../shared/brook_taskbar.h"
+#include "../../shared/brook_taskbar_media.h"
 #include "../../shared/wm_window_state.h"
 #include "../../shared/wm_input_abi.h"
 

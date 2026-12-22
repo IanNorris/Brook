@@ -1,6 +1,6 @@
 // Wire 33: the self-describing shell snapshot (chrome_shell_wire.h).
 #include "chrome_shell_wire.h"
-#include "../../shared/brook_taskbar.h"
+#include "../../shared/brook_taskbar_media.h"
 
 #include <cassert>
 #include <cstdio>

@@ -314,9 +314,9 @@ struct Session {
     TimedCall panelCall, panelActionCall;
     PanelCandidate candidate, fallback, displayed;
     unsigned scanIndex = 0;
-    Clock::time_point panelAfter{}, panelCheckAfter{};
+    Clock::time_point panelAfter{}, panelCheckAfter{}, panelScanNotBefore{};
     bool panelEnabled = false, panelDirty = false;
-    std::vector<std::string> panelOwners;
+    std::vector<std::string> panelOwners, panelScanNames;
     TrayInput panelAction{};
 
 
@@ -1014,6 +1014,7 @@ struct Session {
     void ResetPanelScan()
     {
         candidate = fallback = {};
+        panelScanNames.clear();
         panelCall.pending.reset();
         panelStage = PanelStage::Idle;
     }
@@ -1038,7 +1039,7 @@ struct Session {
     {
         if (scanIndex) {
             candidate = {};
-            candidate.name = players[--scanIndex];
+            candidate.name = panelScanNames[--scanIndex];
             PanelRequest(PanelStage::Owner, OwnerRequest(candidate.name));
         } else if (!fallback.owner.empty()) {
             candidate = std::move(fallback);
@@ -1078,10 +1079,12 @@ struct Session {
             }
         }
         if (panelStage == PanelStage::Idle) {
-            if (now < panelAfter) return;
+            if (now < panelAfter || now < panelScanNotBefore) return;
             panelAfter = now + std::chrono::seconds(1);
+            panelScanNotBefore = now + std::chrono::milliseconds(250);
             panelDirty = false;
-            scanIndex = players.size();
+            panelScanNames = players;
+            scanIndex = panelScanNames.size();
             fallback = {};
             ScanPanelPlayer();
             return;
@@ -1269,15 +1272,22 @@ struct Session {
                                       DBUS_TYPE_STRING, &current, DBUS_TYPE_INVALID)) {
                 if (*name == ':' && *old && !*current) {
                     Remove(old);
-                    if (displayed.owner == old) ClearPanel();
+                    if (displayed.owner == old) {
+                        ClearPanel();
+                        panelAfter = Clock::now() + std::chrono::milliseconds(250);
+                    }
                 }
                 if (IsPlayer(name)) {
                     if (*old) panelOwners.erase(std::remove(panelOwners.begin(), panelOwners.end(), old), panelOwners.end());
                     if (*current && panelOwners.size() < MprisPlayerLimit &&
                         std::find(panelOwners.begin(), panelOwners.end(), current) == panelOwners.end()) panelOwners.emplace_back(current);
                     if (displayed.name == name) ClearPanel();
-                    else ResetPanelScan();
-                    panelAfter = {};
+                    // The running scan owns a bounded copy of the names. A
+                    // churned list prompts a coalesced rescan without canceling
+                    // each in-flight lookup. The final owner check still gates
+                    // publication. Departed displayed owners clear immediately.
+                    panelDirty = true;
+                    panelAfter = std::min(panelAfter, Clock::now() + std::chrono::milliseconds(250));
                     if (*current) PlayerAppeared(name); else PlayerGone(name);
                 }
             }

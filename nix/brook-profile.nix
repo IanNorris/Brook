@@ -15,7 +15,7 @@
 }:
 let
   lib = pkgs.lib;
-  base = import ./hardware-packages.nix { inherit pkgs; includeOfflineApps = false; };
+  base = import ./hardware-packages.nix { inherit pkgs; includeOfflineApps = false; mediaPanelSettings = true; };
   # Browsers need the downstream-aware OSS plugin where the kernel enables a
   # default downstream allowance: the Dell HDA runtime and VMware intel_hda.
   catalog = import ./app-registry.nix { inherit pkgs; downstreamStaging = builtins.elem target [ "dell-pair" "vmware" ]; };
