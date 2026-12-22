@@ -36,8 +36,20 @@ static constexpr uint32_t GPT_MAX_PARTITIONS = 32;
 // Probe a block device for GPT and register partition sub-devices.
 // Returns number of partitions registered.
 uint32_t GptProbeDevice(Device* parentDev,bool includeEsp=false);
-// 1 for a published boot partition, 0 for no GPT boot entry, negative on incomplete scan.
-int GptProbeBootPartition(Device* parentDev);
+// Managed boot discovery is read-only. All candidate identities must be
+// resolved before the caller may register the unique matching P1.
+struct GptBootIdentity {
+    uint8_t guid[16]{};
+    uint32_t entry=0;
+    uint64_t first=0,sectors=0;
+};
+struct GptBootMatch {
+    Device* parent=nullptr;
+    uint8_t entry[128]{};
+};
+enum class GptBootScanResult { Match, Missing, Ambiguous, Indeterminate };
+GptBootScanResult GptSelectManagedBoot(const GptBootIdentity& identity,
+                                      Device* const* parents,uint32_t count,GptBootMatch& match);
 uint32_t MbrProbeDevice(Device* parentDev);
 // The kernel inventory collector calls this after checking both GPT copies.
 // The storage dispatcher independently matches this alias to its snapshot.

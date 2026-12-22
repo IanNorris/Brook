@@ -900,24 +900,36 @@ void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
 #endif
 }
 
-bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
+bool UsbSystemBoot(uint8_t* nextDrive) {
 #if defined(BROOK_VOLUME_ENCRYPTION)
     UsbEncryptedBootKeyGuard clearBootKey{KernelBootVolumeKey()};
 #endif
     auto phase=MountClockNs();
     if(!boot.parsed || !nextDrive)return Fail("record",-22);
-    if(!scanComplete)return Fail("boot-volume-scan",-19);
-    int refusal=0;
-    auto* bootPartition=BootStickPartition(&refusal);
-    if(!bootPartition)return Fail(refusal==BROOK_BOOT_STICK_REFUSED_AMBIGUOUS?"boot-volume-ambiguous":"boot-volume",-19);
-    boot.disk=BootStickDiskIndex();
-    uint8_t bootGuid[16];
-    uint32_t bootEntry;
-    uint64_t bootFirst,bootSectors;
-    if(boot.disk<0 || !PartitionGptIdentity(bootPartition,bootGuid,&bootEntry,&bootFirst,&bootSectors))
-        return Fail("boot-volume",-19);
-    auto* parent=PartitionParentDevice(bootPartition);
+    GptBootIdentity identity{};
+    if(!BootStickManagedIdentity(identity))return Fail("boot-volume",-19);
+    GptBootMatch match{};
+    const auto selection=BootStickScanManagedBoot(identity,match);
+    if(selection==GptBootScanResult::Indeterminate)return Fail("boot-volume-scan",-19);
+    if(selection==GptBootScanResult::Ambiguous)return Fail("boot-volume-ambiguous",-19);
+    if(selection!=GptBootScanResult::Match)return Fail("boot-volume",-19);
+    auto* parent=match.parent;
+    const auto* bootGuid=identity.guid;
+    const uint32_t bootEntry=identity.entry;
+    const uint64_t bootFirst=identity.first,bootSectors=identity.sectors;
+    // Validate the selected whole disk and P2 before publishing the only
+    // managed alias. Failed or ambiguous discovery leaves no alias to rediscover.
     if(!ValidateGpt(parent,bootGuid,bootEntry,bootFirst,bootSectors))return Fail("gpt-identity",-22);
+    if(!DeviceIsRegistered(parent))return Fail("boot-volume-scan",-19);
+    auto* bootPartition=GptRegisterEntry(parent,bootEntry,match.entry);
+    if(!bootPartition)return Fail("boot-volume",-19);
+    BootStickPublishManagedPartition(bootPartition);
+    boot.disk=BootStickDiskIndex();
+    if(boot.disk<0) {
+        BootStickPublishManagedPartition(nullptr);
+        DeviceUnregister(bootPartition);
+        return Fail("boot-volume",-19);
+    }
     disk=parent;
     bootWindow={bootFirst*512,bootSectors*512};
     systemWindow={record.first*512,record.sectors*512};

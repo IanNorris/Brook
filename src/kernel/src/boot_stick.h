@@ -38,6 +38,13 @@ int BootStickReconcileGlassKeep(uint64_t expected, bool desktop=false);
 // usbN index of the disk holding the loader's boot partition, or -1.
 struct Device;
 Device* BootStickPartition(int* refusal=nullptr);
+// Managed discovery uses the loader handoff before publishing any alias.
+struct GptBootIdentity;
+struct GptBootMatch;
+enum class GptBootScanResult;
+GptBootScanResult BootStickScanManagedBoot(const GptBootIdentity& identity,GptBootMatch& match);
+bool BootStickManagedIdentity(GptBootIdentity& identity);
+void BootStickPublishManagedPartition(Device* partition);
 // Matches xHCI storage names, usb0 through usb99.
 inline unsigned BootStickUsbDiskName(unsigned index,char* name) {
     name[0]='u';name[1]='s';name[2]='b';

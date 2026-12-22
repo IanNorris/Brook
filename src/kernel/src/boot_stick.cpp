@@ -68,6 +68,7 @@ uint32_t g_armed = 0;
 int32_t g_lastRefusal = 0;
 uint32_t g_runningLocation = 0; // where ARM last found the running pair
 Device* g_partition = nullptr;
+Device* g_managedBootPartition = nullptr;
 uint8_t g_pdrv = 0xff;
 BootStick g_stick{};
 BootCatalogHandoff g_catalog{};
@@ -98,13 +99,23 @@ Device* FindPartition(int* code)
 {
     Device* found = nullptr;
     unsigned matches = 0;
-    const bool system=UsbSystemRequested();
-    for (unsigned disk = 0; disk < (system?100u:10u); ++disk) {
+    if(UsbSystemRequested()) {
+        uint8_t guid[16]; uint32_t entry=0; uint64_t first=0,sectors=0;
+        if(g_managedBootPartition && PartitionGptIdentity(g_managedBootPartition,guid,&entry,&first,&sectors) &&
+           entry==g_stick.partitionNumber && first==g_stick.firstLba && sectors==g_stick.sectors &&
+           BrookUpdateEqual(guid,g_stick.partitionGuid,16)) {
+            *code=0;
+            return g_managedBootPartition;
+        }
+        *code=BROOK_BOOT_STICK_REFUSED_NO_DEVICE;
+        return nullptr;
+    }
+    for (unsigned disk = 0; disk < 10u; ++disk) {
         char name[8];
         const unsigned end=BootStickUsbDiskName(disk,name);
         name[end]='p';
         name[end+2]=0;
-        for (unsigned part = 1; part <= (system?1u:9u); ++part) {
+        for (unsigned part = 1; part <= 9u; ++part) {
             name[end+1]=char('0'+part);
             Device* dev = DeviceFind(name);
             if (!dev) continue;
@@ -245,6 +256,15 @@ int SetWindow(bool open)
     if (open) {
         window.start = g_stick.firstLba * 512; window.length = g_stick.sectors * 512;
         if (!UsbSystemAllowsBootUpdates(parent, window.start, window.length)) return -30;
+        // Recheck the read-only inventory before reopening a managed boot
+        // update window. Hotplug or a newly ambiguous GUID cannot borrow it.
+        if(UsbSystemRequested()) {
+            GptBootIdentity identity{};
+            GptBootMatch match{};
+            if(!BootStickManagedIdentity(identity) ||
+               BootStickScanManagedBoot(identity,match)!=GptBootScanResult::Match ||
+               match.parent!=parent)return -30;
+        }
     }
     return parent->ops->ioctl(parent, DEVICE_IOCTL_WRITE_WINDOW, &window);
 }
@@ -549,6 +569,53 @@ void BootStickConfigure()
     if (g_catalog.id)
         KPrintf("STICK: catalog slot=%lu trial=%lu\n", static_cast<unsigned long>(g_catalog.id),
                 static_cast<unsigned long>(g_catalog.trial));
+}
+
+bool BootStickManagedIdentity(GptBootIdentity& identity)
+{
+    identity={};
+    if(!g_stickPresent || !g_stick.volumeValid)return false;
+    __builtin_memcpy(identity.guid,g_stick.partitionGuid,16);
+    identity.entry=g_stick.partitionNumber;
+    identity.first=g_stick.firstLba;
+    identity.sectors=g_stick.sectors;
+    return true;
+}
+
+GptBootScanResult BootStickScanManagedBoot(const GptBootIdentity& identity,GptBootMatch& match)
+{
+    Device* candidates[100]{};
+    uint32_t count=0;
+    for(uint32_t i=0;i<100;++i) {
+        char name[8];
+        BootStickUsbDiskName(i,name);
+        if(auto* candidate=DeviceFind(name))candidates[count++]=candidate;
+    }
+    auto result=GptSelectManagedBoot(identity,candidates,count,match);
+    if(result!=GptBootScanResult::Match)return result;
+    // The scan is read-only, but device enumeration must not have changed
+    // while those reads were in flight.
+    uint32_t checked=0;
+    for(uint32_t i=0;i<100;++i) {
+        char name[8];
+        BootStickUsbDiskName(i,name);
+        if(auto* candidate=DeviceFind(name)) {
+            if(checked==count || candidate!=candidates[checked++]) {
+                match={};
+                return GptBootScanResult::Indeterminate;
+            }
+        }
+    }
+    if(checked!=count) {
+        match={};
+        return GptBootScanResult::Indeterminate;
+    }
+    return result;
+}
+
+void BootStickPublishManagedPartition(Device* partition)
+{
+    g_managedBootPartition=partition;
 }
 
 Device* BootStickPartition(int* refusal)

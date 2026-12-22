@@ -4,9 +4,9 @@
 #include "strict_gpt_inventory.h"
 #include "kprintf.h"
 #include "serial.h"
+#include "memory/heap.h"
 #if defined(BROOK_VOLUME_ENCRYPTION)
 #include "boot_volume_key.h"
-#include "memory/heap.h"
 #endif
 
 // GPT on-disk structures (LBA 1 = primary header, LBA 2+ = entries).
@@ -223,32 +223,26 @@ static bool GuidEquals(const GptGuid& a, const GptGuid& b)
            *(uint64_t*)a.data4 == *(uint64_t*)b.data4;
 }
 
-static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
+static int ProbeGpt(Device* parentDev,bool includeEsp)
 {
     if (!parentDev || !parentDev->ops || !parentDev->ops->read)
-        return bootPartitionOnly ? -5 : 0;
+        return 0;
 
     // Read LBA 1 (GPT header).  Assume 512-byte sectors.
     alignas(16) uint8_t headerBuf[512];
     int n = parentDev->ops->read(parentDev, 512, headerBuf, 512);
     if (n < 512)
-        return bootPartitionOnly ? -5 : 0;
+        return 0;
 
     auto* hdr = reinterpret_cast<GptHeader*>(headerBuf);
     if (hdr->signature != GPT_SIGNATURE)
         return 0;
-    if(bootPartitionOnly) {
-        StrictGptHeader checked{};
-        if(StrictGptCheckHeader(headerBuf,DeviceBlockSize(parentDev),DeviceBlockCount(parentDev),
-                                false,checked)!=StrictGptResult::Ok)return -22;
-        if(s_partPoolNext==PART_POOL_SIZE)return -16;
-    }
+
 
     SerialPrintf("gpt: valid GPT on %s — %u entries\n",
                  parentDev->name, hdr->numberOfPartEntries);
 
     uint32_t entryCount = hdr->numberOfPartEntries;
-    if(bootPartitionOnly && entryCount>1)entryCount=1;
     if (entryCount > GPT_MAX_PARTITIONS)
         entryCount = GPT_MAX_PARTITIONS;
 
@@ -268,7 +262,7 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
 
     n = parentDev->ops->read(parentDev, entryOffset, entryBuf, entryBytes);
     if (n < static_cast<int>(entrySize))
-        return bootPartitionOnly ? -5 : 0;
+        return 0;
 
     uint32_t registered = 0;
     uint32_t partIdx = 0;
@@ -335,7 +329,7 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
                          (unsigned long)entry->endLba,
                          (unsigned long)((endByte - startByte) / (1024 * 1024)));
             registered++;
-        } else if(bootPartitionOnly)return -16;
+        }
     }
 
     return registered;
@@ -384,11 +378,86 @@ Device* GptRegisterEntry(Device* parentDev, uint32_t entryNumber, const uint8_t*
 }
 
 uint32_t GptProbeDevice(Device* parentDev,bool includeEsp) {
-    return ProbeGpt(parentDev,includeEsp,false);
+    return ProbeGpt(parentDev,includeEsp);
 }
 
-int GptProbeBootPartition(Device* parentDev) {
-    return ProbeGpt(parentDev,true,true);
+namespace {
+struct BootInventory {
+    uint32_t occurrences=0;
+    GptBootMatch exact{};
+};
+
+bool ReadBootInventory(Device* parent,const GptBootIdentity& identity,BootInventory& result) {
+    if(!parent || parent->type!=DeviceType::Block || !parent->ops || !parent->ops->read)return false;
+    const auto* ops=reinterpret_cast<const BlockDeviceOps*>(parent->ops);
+    if(!ops->block_size || !ops->block_count || DeviceBlockSize(parent)!=512)return false;
+    const uint64_t sectors=DeviceBlockCount(parent);
+    if(sectors<2 || sectors>~uint64_t{0}/512)return false;
+    const auto read=[&](uint64_t lba,void* data,uint32_t bytes) {
+        return parent->ops->read(parent,lba*512,data,bytes)==int(bytes);
+    };
+    alignas(16) uint8_t mbr[512],primarySector[512],backupSector[512];
+    if(!read(0,mbr,sizeof(mbr)) || !read(1,primarySector,sizeof(primarySector)) ||
+       !read(sectors-1,backupSector,sizeof(backupSector)))return false;
+    const auto mbrKind=StrictGptProtectiveMbr(mbr,sectors);
+    const bool primaryGpt=StrictLe64(primarySector)==GPT_SIGNATURE;
+    const bool backupGpt=StrictLe64(backupSector)==GPT_SIGNATURE;
+    if(mbrKind==StrictMbrResult::Missing && !primaryGpt && !backupGpt) {
+        // Only a validated ordinary primary MBR can be excluded without GPT.
+        MbrPartition partitions[4]{};
+        return MbrPartitions(mbr,sectors,partitions)>0;
+    }
+    if(mbrKind!=StrictMbrResult::Protective || !primaryGpt || !backupGpt)return false;
+
+    StrictGptHeader primary{},backup{};
+    if(StrictGptCheckHeader(primarySector,512,sectors,false,primary)!=StrictGptResult::Ok ||
+       StrictGptCheckHeader(backupSector,512,sectors,true,backup)!=StrictGptResult::Ok ||
+       primary.count!=backup.count || primary.entrySize!=backup.entrySize)return false;
+    const uint32_t bytes=primary.count*primary.entrySize;
+    auto* entries=static_cast<uint8_t*>(kmalloc(2*bytes));
+    if(!entries)return false;
+    const bool valid=read(primary.entriesLba,entries,bytes) &&
+        read(backup.entriesLba,entries+bytes,bytes) &&
+        StrictGptCheckCopies(primary,entries,backup,entries+bytes,bytes)==StrictGptResult::Ok;
+    if(valid) {
+        for(uint32_t i=0;i<primary.count;++i) {
+            const auto* entry=entries+uint64_t(i)*primary.entrySize;
+            if(StrictAllZero(entry,16))continue;
+            bool same=true;
+            for(uint32_t j=0;j<16;++j)if(entry[16+j]!=identity.guid[j])same=false;
+            if(!same)continue;
+            ++result.occurrences;
+            if(i+1==identity.entry && StrictLe64(entry+32)==identity.first &&
+               StrictLe64(entry+40)-identity.first+1==identity.sectors) {
+                result.exact.parent=parent;
+                __builtin_memcpy(result.exact.entry,entry,sizeof(result.exact.entry));
+            }
+        }
+    }
+    kfree(entries);
+    return valid;
+}
+}
+
+GptBootScanResult GptSelectManagedBoot(const GptBootIdentity& identity,
+                                      Device* const* parents,uint32_t count,GptBootMatch& match) {
+    match={};
+    if(identity.entry!=1 || StrictAllZero(identity.guid,16) || !identity.first || !identity.sectors ||
+       identity.first>~uint64_t{0}/512 || identity.sectors>~uint64_t{0}/512-identity.first)
+        return GptBootScanResult::Missing;
+    BootInventory inventory{};
+    bool complete=true;
+    for(uint32_t i=0;i<count;++i) {
+        if(!ReadBootInventory(parents[i],identity,inventory)) {
+            SerialPrintf("usb-system: incomplete GPT scan on %s\n",parents[i]?parents[i]->name:"unknown");
+            complete=false;
+        }
+    }
+    if(!complete)return GptBootScanResult::Indeterminate;
+    if(inventory.occurrences>1)return GptBootScanResult::Ambiguous;
+    if(inventory.occurrences!=1 || !inventory.exact.parent)return GptBootScanResult::Missing;
+    match=inventory.exact;
+    return GptBootScanResult::Match;
 }
 
 uint32_t MbrProbeDevice(Device* parentDev) {
