@@ -1,0 +1,130 @@
+--- a/desktop_renderer.c
++++ b/desktop_renderer.c
+@@ -133,6 +133,14 @@
+ struct prime {uint32_t handle,flags;int32_t fd;};
+ struct gem_close {uint32_t handle,pad;};
+ struct Source {uint32_t handle;int fd;uint64_t size;void *map;unsigned smallUses;uint64_t serial,lastUseNs,snapshotVersion;};
++/* A saturated version is unknown for the rest of this allocation. Never
++ * reuse a version after wrapping, even if intervening frames were rejected. */
++static void source_snapshot_changed(struct Source *source){
++    if(source->snapshotVersion!=UINT64_MAX)++source->snapshotVersion;
++}
++static uint64_t source_snapshot_version(const struct Source *source){
++    return source->snapshotVersion==UINT64_MAX?0:source->snapshotVersion;
++}
+ struct RenderContext {
+     BrookVkRenderer *renderer;int output;uint32_t width,height;uint64_t outputBytes;
+     BrookVkGraphicsPass *graphics;
+@@ -1818,6 +1826,7 @@
+     uint32_t dropMask=0,hiddenMask=0;
+     struct AsyncWindowSource frameSources[BROOK_DESKTOP_LAYER_LIMIT]={{0}};
+     unsigned clientSourceIndex[BROOK_DESKTOP_LAYER_LIMIT]={0};
++    struct BrookVkQuadSnapshot snapshots[BROOK_VK_MAX_LAYERS]={0};
+     uint64_t traceReceived=0,traceIncarnation=0,traceCommit=0,traceSubmitStart=0;uint32_t traceWindow=0;
+     uint32_t scene[SCENE_HEADER]={0};long ticket=-1;int result=-1,attemptPartial=0,savedErrno=0,presentFailed=0;unsigned frameDirect=0;const char *stage="query";
+     const char *deferReason=NULL;
+@@ -1983,7 +1992,7 @@
+                 l->flags&=~BROOK_DESKTOP_LAYER_KEPT;keptMask|=1u<<i;++g_clientStats.keeps;g_clientStats.bytesKept+=l->bytes;
+             }else{
+                 if(keepMask&(1u<<i))++g_clientStats.keepMisses;
+-                if(g_nvGlass && ++client[i].snapshotVersion==0)client[i].snapshotVersion=1;
++                if(g_nvGlass)source_snapshot_changed(&client[i]);
+                 ++g_clientStats.captures;g_clientStats.bytesCopied+=l->bytes;
+                 if(g_clientKeep)desktop_client_hold(&ctx->clientHeld[i],l,client[i].serial);
+             }
+@@ -2188,7 +2197,10 @@
+                 if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_CHROME_TRACKED_CAPTURE,&decor,sizeof(decor),0,0,0))goto done;
+             }
+             if(keyedOp==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_SPANS && c->bytes)++g_surfaceStats.spanCaptures;
+-            if(c->bytes){++g_chromeStats.captures;g_chromeStats.bytesCopied+=c->bytes;}
++            if(c->bytes){
++                if(g_nvGlass)source_snapshot_changed(&chrome[i]);
++                ++g_chromeStats.captures;g_chromeStats.bytesCopied+=c->bytes;
++            }
+             if(g_chromeKeep && c->bytes)desktop_chrome_hold(held,&decor,chrome[i].serial);
+         }
+         if(c->bytes){
+@@ -2226,6 +2238,9 @@
+                     }
+                     if(count<BROOK_VK_MAX_LAYERS)blur.chromeClass[count]=QUAD_GPU_FRAME;
+                     if(push(scene,&count,sources,&chrome[i],&span))goto done;
++                    /* Kept chrome retains its exact capture version. The
++                     * optimal image needs no CPU shadow to prove this. */
++                    if(g_nvGlass)snapshots[count-1]=(struct BrookVkQuadSnapshot){NULL,source_snapshot_version(&chrome[i])};
+                     ++g_surfaceStats.spanLayers;if(flags)++g_surfaceStats.opaqueSpans;
+                 }
+                 sharedUsed=1;
+@@ -2242,6 +2257,7 @@
+                 }
+                 if(count<BROOK_VK_MAX_LAYERS)blur.chromeClass[count]=QUAD_GPU_FRAME;
+                 if(push(scene,&count,sources,&chrome[i],&layer))goto done;
++                if(g_nvGlass)snapshots[count-1]=(struct BrookVkQuadSnapshot){NULL,source_snapshot_version(&chrome[i])};
+                 chromeBytes+=chrome[i].size;
+             }
+             desktop_damage_add(&footprint,(struct DesktopDamageRect){
+@@ -2885,11 +2901,10 @@
+         }
+         stage="nv_quad_submit";
+         statsSubmitStart=monotonic_ns();
+-        struct BrookVkQuadSnapshot snapshots[BROOK_VK_MAX_LAYERS]={0};
+         for(unsigned i=0;i<layers.count;++i){
+             const unsigned source=clientSourceIndex[i];
+             if(source<count && !directSource[source])
+-                snapshots[source]=(struct BrookVkQuadSnapshot){client[i].map,client[i].snapshotVersion};
++                snapshots[source]=(struct BrookVkQuadSnapshot){client[i].map,source_snapshot_version(&client[i])};
+         }
+         if(!brook_vk_quad_pass_set_source_modifiers(ctx->quad,sourceModifier,count)){errno=ENOTSUP;goto done;}
+         unsigned syncPending=0;
+--- a/quad_pass.c
++++ b/quad_pass.c
+@@ -842,6 +842,11 @@
+            b->height<=BROOK_VK_MAX_DIMENSION && b->strideWords>=b->width && b->strideWords<=BROOK_VK_MAX_DIMENSION &&
+            b->allocationBytes && !(b->allocationBytes&3u) && b->allocationBytes/4u<=SIZE_MAX;
+ }
++/* A pinned, unfenced source with an exact capture version can reuse its
++ * uploaded image without a CPU shadow. A zero version is always unknown. */
++static int quad_upload_version_current(const struct QuadImage *m,struct BrookVkQuadSnapshot snapshot){
++    return m->uploaded && snapshot.version && snapshot.version==m->uploadedVersion;
++}
+ static int rect_inside(struct QuadRect r,uint32_t width,uint32_t height){
+     return r.x0>=0 && r.y0>=0 && r.x0<r.x1 && r.y0<r.y1 && (uint32_t)r.x1<=width && (uint32_t)r.y1<=height;
+ }
+@@ -1311,7 +1316,7 @@
+             if(m->uploaded && immutable[i])continue;
+             struct BrookVkQuadSnapshot snapshot=snapshots[i];
+             if(snapshot.pixels)snapshot.pixels+=m->offsetWords;
+-            if(snapshot.pixels && m->uploaded && snapshot.version && snapshot.version==m->uploadedVersion)
++            if(quad_upload_version_current(m,snapshot))
+                 continue;
+             const uint64_t bytes=(uint64_t)m->width*m->height*4;
+             /* A layer that changes everywhere (a game, a video) gains nothing from the
+--- a/quad_pass.h
++++ b/quad_pass.h
+@@ -108,6 +108,10 @@
+ /* Optional CPU-readable snapshot with the same stride and offset as its
+  * buffer. A nonzero version stays unchanged only while the contents do.
+  * The caller keeps the pixels stable until GPU completion. */
++/* For an owned pinned CPU capture, version identifies the exact captured
++ * bytes until they change; zero means unknown. pixels optionally enables
++ * shadow damage comparison. Version-only captures skip only a matching
++ * already-uploaded version of the same cached image. */
+ struct BrookVkQuadSnapshot { const uint32_t *pixels; uint64_t version; };
+ BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *,const uint32_t *scene,size_t words,
+         const struct BrookVkQuadSource *sources,size_t count,const struct BrookVkQuadSource *output,
+--- a/quad_shared_cache_test.c
++++ b/quad_shared_cache_test.c
+@@ -50,5 +50,14 @@
+     assert(!entry->live && destroyed==1 && freed==1 && !p.sharedCacheBytes);
+     assert(fcntl(pin,F_GETFD)==-1 && errno==EBADF);
+     assert(fcntl(reader,F_GETFD)!=-1 && !close(reader));
++    /* Only a retired upload with the exact nonzero capture version can
++     * skip. A version-only source requires no CPU shadow. */
++    struct QuadImage uploaded={.uploaded=1,.uploadedVersion=17};
++    assert(quad_upload_version_current(&uploaded,(struct BrookVkQuadSnapshot){NULL,17}));
++    assert(!quad_upload_version_current(&uploaded,(struct BrookVkQuadSnapshot){NULL,18}));
++    assert(!quad_upload_version_current(&uploaded,(struct BrookVkQuadSnapshot){NULL,0}));
++    uploaded.uploaded=0; /* New import / resized or rebound allocation. */
++    assert(!quad_upload_version_current(&uploaded,(struct BrookVkQuadSnapshot){NULL,17}));
++    puts("QUAD_UPLOAD_VERSION_PASS retained, changed, unknown and new import");
+     puts("QUAD_SHARED_IMPORT_LIFETIME_PASS");
+ }

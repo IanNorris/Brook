@@ -36,12 +36,16 @@ int body_test_ioctl(int fd,unsigned long request,...);
 #undef syscall
 #undef main
 
-enum { W=640,H=384,CW=128,CH=96,CX=40,CY=40 };
+enum { W=640,H=384,CW=128,CH=96,CX=40,CY=40, CHROME_W=136, CHROME_H=112,
+       CHROME_ALLOC=(CHROME_W*CHROME_H*4+4095)&~4095 };
 static struct {
     unsigned submissions, completed, presented, reports, admitted, lastMask;
     int argb, rejected, failedPresent, disabledAtlas, wrongGeneration, stale, occluded;
     unsigned tiles, bodyDraws, directPresents;
     int direct;
+    int chrome,chromeError;
+    uint64_t chromeKey,chromeExpectedVersion;
+    unsigned chromeCaptures,chromeKeeps,chromeChecks;
 } test;
 static struct BrookDesktopBody body(void)
 {
@@ -96,7 +100,23 @@ long body_test_syscall(long number,...)
             return 0;}
         case BROOK_DESKTOP_CHROME_QUERY:
         case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE:
-        case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_KEYED:l->count=1;l->layers[0].bytes=0;return 0;
+        case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE_KEYED:{
+            if(!test.chrome){l->count=1;l->layers[0].bytes=0;return 0;}
+            struct BrookDesktopLayer *c=&l->layers[0];
+            const uintptr_t pixels=c->pixels;const uint64_t capacity=c->capacity;
+            l->count=1;*c=(struct BrookDesktopLayer){.window=1,.incarnation=7,
+                .bytes=CHROME_W*CHROME_H*4,.width=CHROME_W,.height=CHROME_H,.stride=CHROME_W,
+                .clientX=CX-4,.clientY=CY-12,.pixels=pixels,.capacity=capacity};
+            if(a[0]==BROOK_DESKTOP_CHROME_QUERY)return 0;
+            assert(pixels && capacity>=c->bytes);
+            uint32_t *map=(void*)pixels;
+            map[0]=0xff000000u|(uint32_t)test.chromeKey;
+            if(test.chromeError)return errno=EIO,-1; /* partial capture */
+            l->reserved=test.chromeKey;++test.chromeCaptures;return 0;}
+        case BROOK_DESKTOP_CHROME_TRACKED_KEEP:
+            assert(test.chrome);
+            if(l->reserved!=test.chromeKey)return errno=EAGAIN,-1;
+            ++test.chromeKeeps;return 0;
         default:break;
         }
     }else if(number==BROOK_SYS_DESKTOP_OVERLAY){
@@ -147,6 +167,14 @@ BrookVkResult test_submit(BrookVkQuadPass *p,const uint32_t *scene,size_t words,
 {
     (void)p;(void)words;(void)output;(void)holes;
     ++test.submissions;test.tiles=test.bodyDraws=0;
+    if(test.chrome){
+        unsigned matches=0;
+        for(size_t i=0;i<count;++i)if(sources[i].buffer.width==CHROME_W && sources[i].buffer.height==CHROME_H){
+            assert(!snapshots[i].pixels && snapshots[i].version==test.chromeExpectedVersion);
+            ++matches;++test.chromeChecks;
+        }
+        assert(matches==1);
+    }
     for(unsigned i=0;i<glass->count;++i){
         const struct QuadBackdropTile *t=&glass->tiles[i];
         if(!t->bodyIndex)continue;
@@ -236,6 +264,43 @@ int main(void)
     assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
     assert(!test.tiles && !test.admitted);
     assert(g_bodyStats.requested==5 && g_bodyStats.admitted==2 && g_bodyStats.fallback==3);
+    /* Real render_frame capture/keep path with an owned chrome source. The
+     * quad submission double checks the actual version-only snapshot wire. */
+    test.chrome=1;test.disabledAtlas=0;test.chromeKey=1;test.chromeExpectedVersion=1;
+    /* Start a new fixture phase after the prior deliberate atlas refusal. */
+    g_backdropUnavailable=0;g_chromeKeep=1;g_chromeSpanCapture=0;
+    held_source(&ctx.chrome[0],CHROME_ALLOC);
+    {int rc=render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL);
+     if(rc)fprintf(stderr,"chrome capture fixture rc=%d errno=%d stage=%s\n",rc,errno,g_failStage);
+     assert(!rc);}
+    assert(test.chromeCaptures==1 && test.chromeChecks==1);
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(test.chromeKeeps==1 && test.chromeCaptures==1 && test.chromeChecks==2);
+    test.chromeKey=2;test.chromeExpectedVersion=2;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(test.chromeCaptures==2 && test.chromeChecks==3);
+    test.chromeKey=3;test.chromeError=1;unsigned beforeSubmit=test.submissions;
+    assert(render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL)<0);
+    assert(test.submissions==beforeSubmit && !ctx.chromeHeld[0].key);
+    test.chromeError=0;test.chromeExpectedVersion=3;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(test.chromeCaptures==3 && test.chromeChecks==4);
+    /* Distinct real memfd and source serial. Prior keep identity is invalid. */
+    assert(!munmap(ctx.chrome[0].map,ctx.chrome[0].size));
+    assert(!close(ctx.chrome[0].fd));
+    held_source(&ctx.chrome[0],CHROME_ALLOC);ctx.chrome[0].serial=2;
+    test.chromeExpectedVersion=1;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(test.chromeCaptures==4 && test.chromeChecks==5);
+    ctx.chrome[0].snapshotVersion=UINT64_MAX-1;
+    test.chromeKey=4;test.chromeExpectedVersion=0;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    test.chromeKey=5;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(ctx.chrome[0].snapshotVersion==UINT64_MAX && test.chromeChecks==8);
+    puts("HOST_NV_CHROME_SNAPSHOT_PASS capture, keep, change, partial failure, rebind, saturated version");
+    test.chrome=0;g_chromeKeep=0;
     /* A fullscreen direct scanout may bypass composition entirely. Keep an
      * unmatched body query in the scene so an accidental APPLIED is visible. */
     test.direct=1;test.disabledAtlas=0;test.wrongGeneration=1;

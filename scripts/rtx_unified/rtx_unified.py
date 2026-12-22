@@ -443,8 +443,8 @@ def build_renderer(p, e):
     # Keep the frozen package intact and apply the same overlay used by the
     # NVIDIA admission package to this independent native build.
     admission = ROOT / "tools/vulkan-compositor-admission-pkg"
-    run(["patch", "--batch", "--forward", "-p1", "-i",
-         admission / "desktop-renderer-admission.patch"], cwd=native)
+    for patch in ("desktop-renderer-admission.patch", "desktop-renderer-upload.patch"):
+        run(["patch", "--batch", "--forward", "-p1", "-i", admission / patch], cwd=native)
     shutil.copyfile(admission / "desktop_nv_body_test.c", native / "desktop_nv_body_test.c")
     config = (pkg / "default.nix").read_text()
     for relative in re.findall(r"cp \$\{(\.\./\.\./src/shared/[^}]+)\}", config):

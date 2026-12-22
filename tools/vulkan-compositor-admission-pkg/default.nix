@@ -3,7 +3,7 @@
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
 let base = import ../vulkan-compositor-pkg/default.nix { inherit pkgs; };
 in base.overrideAttrs (old: {
-  patches = (old.patches or []) ++ [ ./desktop-renderer-admission.patch ];
+  patches = (old.patches or []) ++ [ ./desktop-renderer-admission.patch ./desktop-renderer-upload.patch ];
   postPatch = (old.postPatch or "") + ''
     cp ${./desktop_nv_body_test.c} desktop_nv_body_test.c
   '';
