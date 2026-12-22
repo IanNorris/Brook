@@ -27,17 +27,10 @@ struct ChromeFontSet {
 extern const ChromeFontSet g_chromeFonts100, g_chromeFonts150, g_chromeFonts200;
 const ChromeFontSet& ChromeFontsForScale(uint32_t percent);
 
-// Map UTF-8 en and em dashes to their extra glyph slots. Existing text
-// uses literal byte slots for the degree and middle dot.
-inline uint32_t ChromeReadTextGlyph(const char*& text) {
-    if (text[0] == '\xe2' && text[1] == '\x80' && (text[2] == '\x93' || text[2] == '\x94')) {
-        const auto glyph = text[2] == '\x93' ? 0x81u : 0x82u;
-        text += 3;
-        return glyph;
-    }
-    const auto byte = static_cast<uint8_t>(*text++);
-    return byte == 0x81 || byte == 0x82 ? 0 : byte;
-}
+// Decode one chrome text glyph, consuming its complete UTF-8 sequence (and
+// supported decomposed Latin-1 accents). Text width, clipping, and elision
+// share this reader. Legacy one-byte degree/dot/multiply slots remain valid.
+uint32_t ChromeReadTextGlyph(const char*& text);
 inline int ChromeGlyphAdvance(const FontAtlas& font, uint32_t code) {
     return code >= font.firstChar && code - font.firstChar < font.glyphCount ?
         font.glyphs[code - font.firstChar].advance : 0;

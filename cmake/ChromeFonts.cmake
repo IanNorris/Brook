@@ -25,6 +25,13 @@ function(brook_chrome_fonts OUT_VAR PYTHON3 REGULAR_TTF MONO_TTF OUT_DIR)
     set(DECLARATIONS "")
     set(SETS "")
     set(TABLE "")
+    # Keep the five legacy extra slots fixed, then bake printable Latin-1.
+    # The appended range maps U+00A0..U+00FF to slots 0x84..0xe3.
+    set(EXTRAS "b0,b7,2013,2014,d7")
+    foreach(CODE RANGE 160 255)
+        math(EXPR HEX_CODE "${CODE}" OUTPUT_FORMAT HEXADECIMAL)
+        string(APPEND EXTRAS ",${HEX_CODE}")
+    endforeach()
     foreach(SCALE RANGE 100 200 5)
         set(SET "")
         foreach(ROLE IN LISTS ROLES)
@@ -48,7 +55,7 @@ function(brook_chrome_fonts OUT_VAR PYTHON3 REGULAR_TTF MONO_TTF OUT_DIR)
                 add_custom_command(
                     OUTPUT "${CPP}"
                     COMMAND ${PYTHON3} "${BROOK_ROOT}/scripts/bake_font.py" "${TTF}" "${SIZE}" "${CPP}"
-                            "${SYMBOL}" "b0,b7,2013,2014,d7" ${NATIVE_ALIAS}
+                            "${SYMBOL}" "${EXTRAS}" ${NATIVE_ALIAS}
                     DEPENDS "${BROOK_ROOT}/scripts/bake_font.py" "${TTF}"
                     COMMENT "Baking chrome font ${NAME} (${SIZE}px)"
                     VERBATIM)

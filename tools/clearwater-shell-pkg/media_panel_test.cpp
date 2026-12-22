@@ -205,8 +205,8 @@ int main()
     }
     close(panels[1]); close(inputs[0]); close(enabled[0]);
     panelFd = panels[0]; inputFd = inputs[1];
-    Fake first{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "First fixture", "Playing", true, true, 0, 0, {}};
-    Fake second{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "Second fixture", "Paused", false, false, 0, 0, {}};
+    Fake first{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "Straße Café", "Playing", true, true, 0, 0, {}};
+    Fake second{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "Straße Cafe\xcc\x81", "Paused", false, false, 0, 0, {}};
     Fake churn{dbus_bus_get_private(DBUS_BUS_SESSION, nullptr), "Churn fixture", "Stopped", false, false, 0, 0, {}};
     assert(first.bus && second.bus && churn.bus);
     for (auto* player : {&first, &second, &churn}) assert(dbus_connection_add_filter(player->bus, Respond, player, nullptr));
@@ -265,9 +265,12 @@ int main()
     const auto quietUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(650);
     while (std::chrono::steady_clock::now() < quietUntil) pump();
     assert(!panel.generation && second.requests == quietRequests);
+    const std::string cappedTitle = std::string(126, 'a') + "é";
+    second.title = cappedTitle.c_str();
     char on = 1;
     assert(write(enabled[1], &on, 1) == 1);
     wait([&] { return panel.generation > secondGeneration; });
+    assert(ValidMediaPanel(panel) && std::string(panel.title) == std::string(126, 'a'));
     assert(second.commands == 1);
     // Existing global media-key routing still addresses the chosen player.
     const TrayInput key{TrayInputKind::MediaKey, 0, 164, 0, 0};

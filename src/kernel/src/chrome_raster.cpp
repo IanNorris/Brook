@@ -5,10 +5,92 @@
 // Freestanding: no kernel dependencies.
 #include "chrome_raster.h"
 #include "chrome_material.h"
+#include "chrome_utf8.h"
 
 namespace brook {
 
 static constexpr int ChromeIconSourcePx = 24; // LAUNCHER_ICON_PX
+
+// A C string may end in an incomplete scalar. Bound the shared UTF-8
+// decoder by its terminator, without inspecting beyond four bytes.
+static unsigned ReadScalar(const char* text, uint32_t& scalar)
+{
+    if (static_cast<uint8_t>(*text) < 0x80) return ChromeTextScalar(text, 1, scalar);
+    unsigned available = 0;
+    while (available < 4 && text[available]) ++available;
+    return ChromeTextScalar(text, available, scalar);
+}
+
+// The atlas has Latin-1 precomposed letters. Recognise the equivalent
+// decomposed ASCII-letter + combining-mark pairs without a shaping engine.
+static uint32_t ComposeLatin1(uint32_t base, uint32_t mark)
+{
+    struct Accent { uint32_t mark; const char* letters; const char* composed; };
+    static constexpr Accent accents[] = {
+        {0x300, "AEIOUaeiou", "\xc0\xc8\xcc\xd2\xd9\xe0\xe8\xec\xf2\xf9"},
+        {0x301, "AEIOUYaeiouy", "\xc1\xc9\xcd\xd3\xda\xdd\xe1\xe9\xed\xf3\xfa\xfd"},
+        {0x302, "AEIOUaeiou", "\xc2\xca\xce\xd4\xdb\xe2\xea\xee\xf4\xfb"},
+        {0x303, "ANOano", "\xc3\xd1\xd5\xe3\xf1\xf5"},
+        {0x308, "AEIOUaeiouy", "\xc4\xcb\xcf\xd6\xdc\xe4\xeb\xef\xf6\xfc\xff"},
+        {0x30a, "Aa", "\xc5\xe5"},
+        {0x327, "Cc", "\xc7\xe7"},
+    };
+    for (const auto& accent : accents) {
+        if (accent.mark != mark) continue;
+        for (unsigned i = 0; accent.letters[i]; ++i)
+            if (base == static_cast<uint8_t>(accent.letters[i]))
+                return static_cast<uint8_t>(accent.composed[i]);
+    }
+    return 0;
+}
+
+// Combining marks outside the supported Latin-1 compositions, format controls,
+// and default-ignorable characters have no glyph. Unsupported visible scalars
+// use '?'.
+static bool InvisibleScalar(uint32_t scalar)
+{
+    return scalar == 0xad || (scalar >= 0x300 && scalar <= 0x36f) ||
+           (scalar >= 0x600 && scalar <= 0x605) || scalar == 0x61c || scalar == 0x6dd ||
+           scalar == 0x70f || (scalar >= 0x890 && scalar <= 0x891) || scalar == 0x8e2 ||
+           (scalar >= 0x115f && scalar <= 0x1160) ||
+           (scalar >= 0x17b4 && scalar <= 0x17b5) || (scalar >= 0x180b && scalar <= 0x180f) ||
+           (scalar >= 0x200b && scalar <= 0x200f) || (scalar >= 0x2028 && scalar <= 0x202e) ||
+           (scalar >= 0x2060 && scalar <= 0x206f) || scalar == 0x3164 ||
+           (scalar >= 0xfe00 && scalar <= 0xfe0f) || scalar == 0xfeff || scalar == 0xffa0 ||
+           (scalar >= 0xfff0 && scalar <= 0xfffb) || scalar == 0x110bd || scalar == 0x110cd ||
+           (scalar >= 0x13430 && scalar <= 0x1343f) || (scalar >= 0x1bca0 && scalar <= 0x1bca3) ||
+           (scalar >= 0x1d173 && scalar <= 0x1d17a) || (scalar >= 0xe0000 && scalar <= 0xe0fff);
+}
+
+uint32_t ChromeReadTextGlyph(const char*& text)
+{
+    uint32_t scalar;
+    const unsigned count = ReadScalar(text, scalar);
+    if (!count) {
+        const auto byte = static_cast<uint8_t>(*text++);
+        return byte == 0x7f || byte == 0x80 || byte == 0x83 ? byte : 0;
+    }
+    text += count;
+    if ((scalar >= 'A' && scalar <= 'Z') || (scalar >= 'a' && scalar <= 'z')) {
+        // Ordinary ASCII text never enters the composition lookup.
+        if (static_cast<uint8_t>(*text) == 0xcc) {
+            uint32_t mark;
+            const unsigned following = ReadScalar(text, mark);
+            if (following) {
+                const uint32_t composed = ComposeLatin1(scalar, mark);
+                if (composed) { scalar = composed; text += following; }
+            }
+        }
+    }
+    if (scalar < 127) return scalar;
+    if (InvisibleScalar(scalar)) return 0;
+    if (scalar == 0x2013 || scalar == 0x2014) return scalar == 0x2013 ? 0x81 : 0x82;
+    if (scalar >= 0xa0 && scalar <= 0xff) return 0x84 + scalar - 0xa0;
+    // Other Unicode space separators are represented by the ordinary space.
+    if (scalar == 0x1680 || (scalar >= 0x2000 && scalar <= 0x200a) ||
+        scalar == 0x202f || scalar == 0x205f || scalar == 0x3000) return ' ';
+    return '?';
+}
 
 int ChromeTextWidth(const FontAtlas& font, const char* text)
 {

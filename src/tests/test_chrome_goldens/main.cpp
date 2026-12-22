@@ -1270,8 +1270,8 @@ void WebAppTitles(const std::string& prefix, uint32_t theme, const DesktopMetric
     const ChromeStyle s = StyleFor(theme, m, theme == BROOK_THEME_GLASS);
     char title[64];
     FormatWebAppTitle(title, "Brook Mail", "Inbox");
-    if (s.TextWidth("\xe2\x80\x93") <= 0 || s.TextWidth("A\xc3\x81" "B") != s.TextWidth("AB")) {
-        std::fprintf(stderr, "%s dash glyph encoding mismatch\n", prefix.c_str());
+    if (s.TextWidth("\xe2\x80\x93") <= 0 || s.TextWidth("A\xc3\x81" "B") <= s.TextWidth("AB")) {
+        std::fprintf(stderr, "%s UTF-8 glyph encoding mismatch\n", prefix.c_str());
         ++failures;
     }
 
@@ -1359,6 +1359,60 @@ void Snip(const std::string& prefix, unsigned material, const DesktopMetrics& m)
 
 // Media panel is optional. Exercise actual renderer output without changing
 // any of the established desktop goldens. A preview writes only test artifacts.
+bool ChromeUtf8Controls() {
+    SetPalette({"utf8", BROOK_THEME_GLASS, BROOK_MODE_DARK, BROOK_HUE_BLUE});
+    for (const auto* metrics : {&DesktopMetric100, &DesktopMetric150, &DesktopMetric200}) {
+        const auto style = StyleFor(BROOK_THEME_GLASS, *metrics, true);
+        const auto& font = style.Font(ChromeFont::Label);
+        const auto render = [&](const char* title) {
+            std::vector<uint32_t> pixels(256 * 64, 0x00303030u);
+            ChromeRenderString({pixels.data(), 256, 256, 64}, font, 2, 2, title, 0xffffff);
+            return pixels;
+        };
+        const char* accents = "Straße Café";
+        if (ChromeTextWidth(font, accents) <= ChromeTextWidth(font, "Strae Caf") ||
+            render(accents) == render("Strae Caf") || render(accents) == render("Strase Cafe") ||
+            render(accents) != render("Straße Cafe\xcc\x81") ||
+            ChromeTextWidth(font, accents) != ChromeTextWidth(font, "Straße Cafe\xcc\x81") ||
+            render("A😀B") != render("A?B") || render("A漢B") != render("A?B") ||
+            render("A\xe2\x80\x8d\xe2\x80\xae\xef\xb8\x8f" "B") != render("AB") ||
+            render("A\xc2\xad\xd8\x9c\xe2\x81\xa9" "B") != render("AB") ||
+            render("A\xe2\x80\x83" "B") != render("A B") ||
+            render("A\xc3") != render("A") || render("A\xc0\xaf" "B") != render("AB") ||
+            render("A\x01" "B") != render("AB") ||
+            render("\xc2\xb0") != render(BROOK_CHROME_DEGREE) ||
+            render("\xc2\xb7") != render(BROOK_CHROME_DOT)) return false;
+        ChromeCmd commands[4];
+        char arena[128];
+        ChromeDisplayList list(commands, 4, arena, sizeof(arena));
+        const int width = ChromeTextWidth(font, "é...");
+        ChromeElidedText(list, style, ChromeFont::Label, 0, 0, "e\xcc\x81 very long title", 0xffffff, width);
+        if (list.Count() != 1 || std::strcmp(list.TextAt(list.At(0).arg), "e\xcc\x81...")) return false;
+        list.Clear();
+        ChromeElidedText(list, style, ChromeFont::Label, 0, 0, "é very long title", 0xffffff, width);
+        if (list.Count() != 1 || std::strcmp(list.TextAt(list.At(0).arg), "é...")) return false;
+    }
+    MediaPanelSnapshot snapshot{};
+    snapshot.version = MediaPanelVersion;
+    snapshot.generation = 1;
+    std::memset(snapshot.title, 'a', 125);
+    std::memcpy(snapshot.title + 125, "é", 2);
+    if (!ValidMediaPanel(snapshot)) return false;
+    snapshot.title[127] = 'a';
+    if (ValidMediaPanel(snapshot)) return false;
+    snapshot.title[127] = 0;
+    snapshot.title[126] = 0; // truncated scalar
+    if (ValidMediaPanel(snapshot)) return false;
+    std::memset(snapshot.title, 0, sizeof(snapshot.title));
+    std::strcpy(snapshot.title, "a\xc0\xaf");
+    if (ValidMediaPanel(snapshot)) return false;
+    std::memset(snapshot.title, 0, sizeof(snapshot.title));
+    std::strcpy(snapshot.title, "a\x01");
+    if (ValidMediaPanel(snapshot)) return false;
+    return !MediaTitleScalar("\xed\xa0\x80", 3) && !MediaTitleScalar("\xf4\x90\x80\x80", 4) &&
+           !MediaTitleScalar("\xc2\x80", 2) && !MediaTitleScalar("\xe2\x82", 2);
+}
+
 bool MediaPanelControls(const std::string& directory = {}) {
     if (!directory.empty()) mkdir(directory.c_str(), 0755);
     SetPalette({"media", BROOK_THEME_GLASS, BROOK_MODE_DARK, BROOK_HUE_BLUE});
@@ -1395,7 +1449,7 @@ bool MediaPanelControls(const std::string& directory = {}) {
         model.media.snapshot.version = MediaPanelVersion;
         model.media.snapshot.generation = 1;
         model.media.snapshot.flags = MediaPlaying | MediaPrevious | MediaToggle | MediaNext | MediaRaise | MediaArtwork;
-        std::strcpy(model.media.snapshot.title, "Generated track with a long title");
+        std::strcpy(model.media.snapshot.title, "Straße Café");
         for (unsigned y = 0; y < 24; ++y)
             for (unsigned x = 0; x < 24; ++x)
                 model.media.snapshot.art[y * 24 + x] = 0xff000000u | ((40 + 7 * x) << 16) | ((65 + 5 * y) << 8) | 90;
@@ -1408,6 +1462,26 @@ bool MediaPanelControls(const std::string& directory = {}) {
         BuildShellModel(model, style, list);
         if (list.Overflowed()) return false;
         CheckShellWire(list, "media panel");
+        if (details || !directory.empty()) {
+            const unsigned height = 600 - layout.y;
+            std::vector<uint32_t> pixels(size_t(width) * height, 0x00303030u);
+            ChromeExecute(list, {pixels.data(), width, width, height, 0, layout.y}, *style.fonts);
+            if (details) {
+                static ChromeShellStorage accentStorage;
+                auto decomposed = ChromeListOn(accentStorage);
+                std::strcpy(model.media.snapshot.title, "Straße Cafe\xcc\x81");
+                BuildShellModel(model, style, decomposed);
+                if (decomposed.Overflowed()) return false;
+                CheckShellWire(decomposed, "decomposed media title");
+                std::vector<uint32_t> other(size_t(width) * height, 0x00303030u);
+                ChromeExecute(decomposed, {other.data(), width, width, height, 0, layout.y}, *style.fonts);
+                if (pixels != other) return false;
+                if (!directory.empty())
+                    WriteFile(directory + "/media-full-decomposed.png", chrome_png::EncodeRgb(other.data(), width, height));
+            }
+            if (!directory.empty())
+                WriteFile(directory + (details ? "/media-full.png" : "/media-compact.png"), chrome_png::EncodeRgb(pixels.data(), width, height));
+        }
         if (details) {
             // The detached replacement uses the current plain taskbar model
             // while the shell is regenerating its submission.
@@ -1426,12 +1500,6 @@ bool MediaPanelControls(const std::string& directory = {}) {
             if (!transition.NeedsSubstitute(false, 0)) return false;
             transition.Presented(false, 0);
             if (transition.NeedsSubstitute(false, 0)) return false;
-        }
-        if (!directory.empty()) {
-            const unsigned height = 600 - layout.y;
-            std::vector<uint32_t> pixels(size_t(width) * height, 0x00303030u);
-            ChromeExecute(list, {pixels.data(), width, width, height, 0, layout.y}, *style.fonts);
-            WriteFile(directory + (details ? "/media-full.png" : "/media-compact.png"), chrome_png::EncodeRgb(pixels.data(), width, height));
         }
     }
     return hidden && compact && full;
@@ -1530,6 +1598,7 @@ bool RobotPreviews(const std::string& directory) {
 int main(int argc, char** argv) {
     if (argc == 3 && !std::strcmp(argv[1], "--robot-preview")) return RobotPreviews(argv[2]) ? 0 : 1;
     if (argc == 3 && !std::strcmp(argv[1], "--media-panel-preview")) return MediaPanelControls(argv[2]) ? 0 : 1;
+    if (!ChromeUtf8Controls()) { std::fprintf(stderr, "Chrome UTF-8 failure\n"); return 1; }
     if (!MediaPanelControls()) { std::fprintf(stderr, "Media panel layout failure\n"); return 1; }
     {
         brook::DesktopBuildInfo info{};
