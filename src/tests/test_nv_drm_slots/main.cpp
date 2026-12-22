@@ -12,6 +12,7 @@
 #include "nv_drm_slots.h"
 #include "nv_vram_recycle.h"
 #include "nv_gsp/nv_gsp_m2.h"
+#include "nv_gsp/nv_zcull_context.h"
 
 using namespace brook::nvdrm;
 
@@ -241,6 +242,144 @@ void TestArenaHooks() {
     assert(!ar.alloc(0x1000, 0x1000, &c, true));   // full
     assert(o.Release(2) == 62 && ar.alloc(0x1000, 0x1000, &c, true));
 }
+// Zcull geometry, pre-schedule admission, and checked retirement.  The
+// fake only verifies the public control/ownership order; it never uses a GPU.
+void TestZcullContextLifetime() {
+    namespace z = brook::nvgsp::zcull;
+    namespace g = brook::nvgsp::rm570::gr;
+    constexpr uint64_t start = 0x8000000123ull, end = 0x8100000000ull;
+    constexpr uint32_t bytes = 986112, align = 4096;
+    z::Layout layout;
+    assert(z::Plan(bytes, align, start, end, layout));
+    assert(layout.va == 0x8000001000ull && layout.bytes == 987136 && layout.align == 4096);
+    assert(!z::Plan(0, align, start, end, layout));
+    assert(!z::Plan(bytes, 3, start, end, layout));
+    assert(!z::Plan(bytes, align, start, start + 4096, layout));
+    assert(!z::Plan(bytes, align, ~uint64_t{0} - 2, ~uint64_t{0}, layout));
+
+    // Real arena pages are owned by the channel slot and may only be
+    // recycled after RM close and the mapping retirement/invalidation.
+    for (auto fail : {z::Stage::Disabled, z::Stage::Geometry, z::Stage::ReadMode,
+                      z::Stage::Mode, z::Stage::Allocation, z::Stage::Map,
+                      z::Stage::Invalidate, z::Stage::Bind, z::Stage::Readback, z::Stage::Bound}) {
+        z::Context context;
+        std::vector<char> trace;
+        bool bound = false;
+        const auto result = z::Admit(context, fail != z::Stage::Disabled,
+            fail == z::Stage::Geometry ? 0 : bytes, align, start, end,
+            [&](g::GET_CTXSW_MODES_PARAMS& modes) {
+                trace.push_back(bound ? 'r' : 'q');
+                modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER :
+                    (fail == z::Stage::Mode ? 0 : g::ZCULL_MODE_NO_CTXSW);
+                modes.gfxpPreemptMode = bound && fail == z::Stage::Readback ? 2 : 1;
+                return fail != z::Stage::ReadMode;
+            },
+            [&](uint64_t size, uint64_t alignment, uint64_t* pa) {
+                trace.push_back('a'); assert(size == 987136 && alignment == 4096);
+                *pa = 0x1000000;
+                return fail != z::Stage::Allocation;
+            },
+            [&](uint64_t va, uint64_t pa, uint64_t size) {
+                trace.push_back('m'); assert(va == 0x8000001000ull && pa == 0x1000000 && size == 987136);
+                return fail != z::Stage::Map;
+            },
+            [&] { trace.push_back('i'); return fail != z::Stage::Invalidate; },
+            [&](uint64_t va) { trace.push_back('b'); assert(va == 0x8000001000ull); bound = true; return fail != z::Stage::Bind; });
+        assert(context.stage == fail);
+        if (fail == z::Stage::Bound) {
+            assert(result == z::Admission::Bound);
+            assert((trace == std::vector<char>{'q','a','m','i','b','r'}));
+        } else if (fail >= z::Stage::Map) {
+            assert(result == z::Admission::RetryStock && context.map_attempted);
+        } else {
+            assert(result == z::Admission::Stock && !context.map_attempted);
+        }
+        if (!context.map_attempted) continue;
+        // Every close/retire failure must preserve the context and owner.
+        for (unsigned step = 0; step != 3; ++step) {
+            auto attempt = context;
+            std::vector<char> retirement;
+            bool released = false;
+            assert(!z::Retire(attempt,
+                [&] { retirement.push_back('c'); return step != 0; },
+                [&](uint64_t, uint64_t) { retirement.push_back('u'); return step != 1; },
+                [&] { retirement.push_back('i'); return step != 2; },
+                [&] { released = true; }));
+            assert(!released && attempt.map_attempted && attempt.pa == context.pa);
+            assert(retirement.size() == step + 1);
+        }
+        std::vector<char> retirement;
+        assert(z::Retire(context,
+            [&] { retirement.push_back('c'); return true; },
+            [&](uint64_t va, uint64_t count) { retirement.push_back('u'); assert(va == 0x8000001000ull && count == 987136); return true; },
+            [&] { retirement.push_back('i'); return true; },
+            [&] { retirement.push_back('f'); }));
+        assert((retirement == std::vector<char>{'c','u','i','f'}));
+        assert(!context.map_attempted && !context.pa && context.stage == z::Stage::Disabled);
+    }
+}
+void TestZcullOwnedPages() {
+    namespace z = brook::nvgsp::zcull;
+    namespace g = brook::nvgsp::rm570::gr;
+    using brook::nvgsp::VramArena;
+    using brook::nvgsp::VramArenaHooks;
+    constexpr uint64_t base = 0x2000000, page = 4096, limit = base + 1024 * page;
+    PageOwners<1024> owners;
+    owners.Init(base);
+    struct State { PageOwners<1024>* owners; uint8_t owner; } state{&owners, 70};
+    const VramArenaHooks hooks{&state,
+        [](void* c, uint64_t bytes, uint64_t align, uint64_t* out) {
+            return static_cast<State*>(c)->owners->Take(bytes, align, out);
+        },
+        [](void* c, bool, uint64_t address, uint64_t bytes) {
+            auto& s = *static_cast<State*>(c);
+            s.owners->Note(s.owner, address, bytes);
+        }};
+    VramArena arena; arena.lo = arena.next = base; arena.hi = limit; arena.hooks = &hooks;
+    SlotTable<2> slots;
+    uint32_t slot = 0;
+    assert(slots.Reserve(&slot) && slot == 0);
+    auto admit = [&](z::Context& context) {
+        bool bound = false;
+        return z::Admit(context, true, 986112, 4096, 0x8000000000ull, 0x8100000000ull,
+            [&](g::GET_CTXSW_MODES_PARAMS& modes) {
+                modes.zcullMode = bound ? g::ZCULL_MODE_SEPARATE_BUFFER : g::ZCULL_MODE_NO_CTXSW;
+                return true;
+            },
+            [&](uint64_t bytes, uint64_t align, uint64_t* a) { return arena.alloc(bytes, align, a); },
+            [](uint64_t, uint64_t, uint64_t) { return true; },
+            [] { return true; },
+            [&](uint64_t) { bound = true; return true; });
+    };
+    z::Context first;
+    assert(admit(first) == z::Admission::Bound);
+    slots.Publish(slot);
+    const uint64_t first_pa = first.pa;
+    assert(owners.Count(70) == 241);
+    // Idle or fault has no release authority. A failed checked close or
+    // failed invalidate may not recycle either the slot or its owner.
+    assert(!z::Retire(first, [] { return false; },
+        [](uint64_t, uint64_t) { assert(false); return true; },
+        [] { assert(false); return true; },
+        [&] { assert(false); }));
+    assert(slots.Live(0) && owners.Count(70) == 241);
+    uint32_t second_slot = 0;
+    assert(slots.Reserve(&second_slot) && second_slot == 1);
+    state.owner = 71;
+    z::Context second;
+    assert(admit(second) == z::Admission::Bound && second.pa != first_pa);
+    slots.Publish(second_slot);
+    const uint64_t released_pa = second.pa;
+    assert(z::Retire(second, [] { return true; }, [](uint64_t, uint64_t) { return true; },
+        [] { return true; }, [&] { assert(owners.Release(71) == 241); }));
+    slots.Release(second_slot);
+    // Only the checked-retired slot/backing is reusable. The first owner's
+    // pages have never received an acknowledged retirement.
+    assert(slots.Reserve(&second_slot) && second_slot == 1);
+    z::Context third;
+    assert(admit(third) == z::Admission::Bound && third.pa == released_pa && third.pa != first_pa);
+    assert(owners.Count(70) == 241 && owners.Count(71) == 241);
+}
 }  // namespace
 
 int main() {
@@ -250,6 +389,8 @@ int main() {
     TestStaleClientRecovery();
     TestConcurrentCreates();
     TestDeferredRcRetirement();
+    TestZcullContextLifetime();
+    TestZcullOwnedPages();
     std::printf("test_nv_drm_slots: all passed\n");
     return 0;
 }

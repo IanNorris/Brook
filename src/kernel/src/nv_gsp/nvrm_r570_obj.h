@@ -268,6 +268,24 @@ enum : NvU16 {   // NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*
     BUF_MAIN = 0, BUF_PM = 1, BUF_PATCH = 2, BUF_BUNDLE_CB = 3, BUF_PAGEPOOL = 4, BUF_ATTRIBUTE_CB = 5,
     BUF_RTV_CB_GLOBAL = 6, BUF_FECS_EVENT = 9, BUF_PRIV_ACCESS_MAP = 10, BUF_UNRESTRICTED_PRIV_ACCESS_MAP = 11,
 };
+// Public NVIDIA open RM 570.144 ctrl2080gr.h: own-client/channel GPU VA
+// binding and read-only context switch modes. No preemption change.
+constexpr NvU32 NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND = 0x20801208;
+constexpr NvU32 NV2080_CTRL_CMD_GR_GET_CTXSW_MODES = 0x20801235;
+constexpr NvU32 ZCULL_MODE_NO_CTXSW = 1, ZCULL_MODE_SEPARATE_BUFFER = 2;
+struct CTXSW_ZCULL_BIND_PARAMS {
+    NvU32 hClient, hChannel;
+    alignas(8) NvU64 vMemPtr;
+    NvU32 zcullMode;
+};
+static_assert(sizeof(CTXSW_ZCULL_BIND_PARAMS) == 24, "");
+static_assert(__builtin_offsetof(CTXSW_ZCULL_BIND_PARAMS, vMemPtr) == 8, "");
+static_assert(__builtin_offsetof(CTXSW_ZCULL_BIND_PARAMS, zcullMode) == 16, "");
+struct GET_CTXSW_MODES_PARAMS {
+    NvU32 hChannel, zcullMode, pmMode, smpcMode, cilpPreemptMode, gfxpPreemptMode;
+};
+static_assert(sizeof(GET_CTXSW_MODES_PARAMS) == 24, "");
+
 // nouveau r570/nvrm/gr.h (Linux 7.0 zcull): GR zcull geometry, on RM's internal subdevice.
 constexpr NvU32 NV2080_CTRL_CMD_GR_GET_ZCULL_INFO = 0x20801206;
 struct GET_ZCULL_INFO_PARAMS {

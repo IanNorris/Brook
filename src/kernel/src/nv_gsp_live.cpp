@@ -57,6 +57,7 @@
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_gsp/nv_gsp_m4.h"
+#include "nv_gsp/nv_zcull_context.h"
 #include "desktop_present_policy.h"
 #include "nv_gsp/nv_vm_pages.h"
 #include "nv_gsp/nv_compression.h"
@@ -780,6 +781,13 @@ bool g_nvdZcull = true;
 nvdrm::NvZcullInfo g_nvdZcullInfo{};
 bool g_nvdZcullValid = false;
 uint32_t g_nvdZcullRmStatus = 0;
+// Boot-only opt-in. No live channel can have its mode changed by a verb.
+bool g_nvdZcullCtxsw = false;
+uint64_t g_zcullCtxGeometry = 0;   // atomic size (high word), alignment (low word)
+uint64_t g_zcullCtxStages[uint32_t(zcull::Stage::Count)]{};
+uint64_t g_zcullCtxLive = 0, g_zcullCtxRetry = 0, g_zcullCtxRetained = 0;
+// Zero is unpublished. Stage+1 occupies the low bits; bit 7 marks a stock retry.
+uint8_t g_zcullCtxChannels[kRenderChanSlots]{};
 uint64_t g_nvdL2Flushes = 0, g_nvdL2FlushTimeouts = 0, g_nvdCompressionFallbacks = 0;
 constexpr uint32_t kRegL2FlushDirty = 0x70010;   // NV_UFLUSH_L2_FLUSH_DIRTY (nouveau gf100_ltc_flush)
 // nv-drm GPU statistics (nv_gpu_stats.h): per-channel EXEC timing and occupancy, off unless
@@ -1136,13 +1144,14 @@ StaticInfo g_static;
 // GET_ZCULL_INFO source, as nouveau r570_gr_get_ctxbufs_and_zcull_info: RM's GR zcull geometry
 // plus the GRAPHICS_ZCULL context-buffer size/alignment, both static RM info on the internal
 // subdevice (no GR context needed). Caller holds the nv-aux lock. A failed or unusable reply
-// leaves zcull unpublished (NVK keeps it off). Brook binds no zcull context buffer, as nouveau:
-// channels keep RM's default zcull ctxsw mode and NVK re-establishes the zcull region (clear or
-// LOAD_ZCULL from its own save area) at every render pass.
+// leaves zcull unpublished (NVK keeps it off). Stock channels retain the RM default.
+// The separate, boot-opt-in ctxsw path consumes the validated size/alignment only
+// after a render channel has been promoted and before it can be scheduled.
 void ZcullQuery(LiveRmApi& api, nvdrm::DeviceInfo& d) {
     namespace g = rm570::gr;
     g::GET_ZCULL_INFO_PARAMS z = {};
     g_nvdZcullValid = false;
+    __atomic_store_n(&g_zcullCtxGeometry, uint64_t(0), __ATOMIC_RELEASE);
     if (!api.Control(g_static.h_internal_client, g_static.h_internal_subdevice, g::NV2080_CTRL_CMD_GR_GET_ZCULL_INFO,
                      &z, sizeof(z))) {
         g_nvdZcullRmStatus = api.status;
@@ -1163,6 +1172,8 @@ void ZcullQuery(LiveRmApi& api, nvdrm::DeviceInfo& d) {
     g_nvdZcullValid = nvdrm::ZcullInfoUsable(o);
     d.zcull = o;
     d.has_zcull = g_nvdZcullValid;
+    if (g_nvdZcullValid)
+        __atomic_store_n(&g_zcullCtxGeometry, (uint64_t(o.ctxsw_size) << 32) | o.ctxsw_align, __ATOMIC_RELEASE);
     if (!g_nvdZcullValid) KPrintf("nv-drm: zcull info from RM is not usable; zcull stays off\n");
 }
 uint8_t g_staticRaw[kStaticInfoBytes];
@@ -2167,6 +2178,7 @@ void AutostartRun(bool display, bool dispRm) {
             if (busy) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
             if (!ok || !gpcs || !tpcs) { gpcs = 6; tpcs = 23; KPrintf("nv-drm: GR units query failed; using RTX 2080 defaults 6 GPC / 23 TPC\n"); }
             g_nvdZcull = !MarkerSet("/etc/nv-drm-no-zcull");
+            __atomic_store_n(&g_nvdZcullCtxsw, MarkerSet("/etc/nv-drm-zcull-ctxsw"), __ATOMIC_RELEASE);
             d.zcull_enabled = &g_nvdZcull;
             if (d.has_zcull)
                 KPrintf("nv-drm: zcull %s: align %ux%u px, %u aliquots of %u px^2 (%u B), %u subregions, ctxsw %u B\n",
@@ -3478,6 +3490,7 @@ struct Chan {
     bool used = false, scheduled = false; uint32_t vas = 0, chid = 0, gp = 0, token = 0;
     GrScope s; M2Sys gpfifo, kpush, sem, mthdbuf; uint64_t va = 0;
     CachedSubmitFence cached_fence;
+    zcull::Context zcull_ctx;
     // Glass (the desktop renderer's channel): GPU begin/end stamps per job
     // (nv_glass_sched.h). stamp_done is the last seqno harvested; both it and
     // stamp_primed are guarded by g_gpuStatsLock.
@@ -4525,102 +4538,181 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     nvd::Vas& v = nvd::g_vas[vas];
     ch.va = nvd::kRingVa + uint64_t(i) * 0x10000;
     GrScope& s = ch.s;
-    s.base = v.s.base; s.chid = chid; s.external = true; s.h_vas = v.s.h_vas;
-    s.h_chan = v.s.base + 0x100 + i * 0x10; s.gpfifo_va = ch.va; s.va_next = nvd::kCtxVa + (uint64_t(i) << 32);
-    bool safe_to_reuse = true;
-    const bool ok = NvdWithRm("CHANNEL_ALLOC", [&](auto& x, auto& vio, const ChipOps& c) {
-        namespace h = rm::host;
-        nvd::Own own(1 + vas, nvd::kChanOwner + i);
-        if (!x.builder(v.s, [&](auto& b) {
-                return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
-                       b.Map(ch.va + 0x3000, ch.kpush.bus, push_bytes,
-                             12, Aperture::SysCoh, 0, true) &&
-                       b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
-                       (!glass || b.Map(ch.va + glass::kRegionVaOffset, ch.stamp.bus, glass::kGpuVisibleBytes,
-                                        12, Aperture::SysCoh, 0, true)); })) return false;
-        if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
-        // the channel scope shares the VAS page tables (context buffers map into the same root)
-        s.root = v.s.root; s.lpt_page = v.s.lpt_page; s.lpt_off = v.s.lpt_off; s.lpt_aper = v.s.lpt_aper;
-        uint32_t entries = 0;
-        GrPriorityReply priority;
-        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size, glass_group ? &priority : nullptr, levels);
-        if (s.h_priority_group)
-            KPrintf("nv-drm: Glass priority chid=%u group=%x interleave=%s timeslice_us=%lu (%s)\n",
-                    chid, s.h_priority_group, glass::InterleaveName(levels.interleave),
-                    (unsigned long)levels.timesliceUs, levels.interleave == glass::kInterleaveHigh ? "on" : "off, live-switchable");
-        else if (glass_group && priority.stage)
-            KPrintf("nv-drm: Glass priority chid=%u %s rm=%x rpc=%x q=%u %s\n",
-                    chid, priority.stage, priority.status, priority.rpc, uint32_t(priority.q),
-                    good ? "stock channel" : "channel setup failed");
-        good = good && x.Promote(s, g_gr.bufs, false, &entries);
-        KPrintf("nv-drm: chid %u user, restricted PROMOTE_CTX %u entries\n", chid, entries);
-        v.s.lpt_page = s.lpt_page; v.s.lpt_off = s.lpt_off; v.s.lpt_aper = s.lpt_aper;
-        // NVK allocates TURING_DMA_COPY_A on its GR channel (nouveau_ws_3d_context_init, ENGINE_COPY)
-        // and uses it for fills/copies: the GR runlist's copy engine (GRCE), as nouveau's
-        // r535_ce_alloc does with engineType COPY0 + inst (27 Nov: without it the first copy
-        // faulted, Xid 44 + MMU fault).
-        if (good && !nvd::g_grce) {
-            static rm::NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS t;
-            __builtin_memset(&t, 0, sizeof(t));
-            if (x.api.Control(g_static.h_internal_client, g_static.h_internal_subdevice, rm::NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE,
-                              &t, sizeof(t))) {
-                uint32_t gr_rl = ~0u;
-                for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries; ++k)
-                    if (t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE] == rm::RM_ENGINE_TYPE_GR0)
-                        gr_rl = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST];
-                for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && !nvd::g_grce; ++k) {
-                    const uint32_t e = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE];
-                    if (e >= rm::RM_ENGINE_TYPE_COPY0 && e <= rm::RM_ENGINE_TYPE_COPY9 &&
-                        t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST] == gr_rl) nvd::g_grce = e;
-                }
-                // R570 resolves a CHID manager by runlist when it is not
-                // global. NV2080 and RM use the same COPY0..COPY9 values.
-                bool consistent = gr_rl != ~0u && nvd::g_grce;
-                for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && consistent; ++k) {
-                    const auto& info = t.entries[k].engineData;
-                    const uint32_t engine = info[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE];
-                    if ((engine == rm::RM_ENGINE_TYPE_GR0 || engine == nvd::g_grce) &&
-                        info[rm::ENGINE_INFO_TYPE_RUNLIST] != gr_rl) consistent = false;
-                }
-                if (consistent) nvd::g_rcGrCe = nvd::g_grce;
-                KPrintf("nv-drm: GR runlist %u copy engine (GRCE) engine type 0x%x\n", gr_rl, nvd::g_grce);
-                if (!__atomic_load_n(&g_engN, __ATOMIC_RELAXED)) {   // engine list for the fence statistics (g_fenceBusy)
-                    uint32_t n = 0;
-                    for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && n < nvgpustats::kFenceEngines; ++k) {
-                        const uint32_t tag = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_FIFO_TAG];
-                        bool dup = tag >= 64;   // 0x2640 + 8 * 63 stays in the 0x2000 page
-                        for (uint32_t j = 0; j < n && !dup; ++j) dup = g_engTag[j] == tag;
-                        if (dup) continue;
-                        g_engTag[n] = tag; g_engType[n] = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE]; ++n;
+    bool safe_to_reuse = true, retry_stock = false, retried = false;
+    zcull::Stage observed = zcull::Stage::Disabled;
+    const auto create = [&](bool allow_zcull) {
+        s = GrScope{};
+        s.base = v.s.base; s.chid = chid; s.external = true; s.h_vas = v.s.h_vas;
+        s.h_chan = v.s.base + 0x100 + i * 0x10; s.gpfifo_va = ch.va; s.va_next = nvd::kCtxVa + (uint64_t(i) << 32);
+        safe_to_reuse = true; retry_stock = false;
+        return NvdWithRm("CHANNEL_ALLOC", [&](auto& x, auto& vio, const ChipOps& c) {
+            namespace h = rm::host;
+            nvd::Own own(1 + vas, nvd::kChanOwner + i);
+            if (!x.builder(v.s, [&](auto& b) {
+                    return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
+                           b.Map(ch.va + 0x3000, ch.kpush.bus, push_bytes,
+                                 12, Aperture::SysCoh, 0, true) &&
+                           b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
+                           (!glass || b.Map(ch.va + glass::kRegionVaOffset, ch.stamp.bus, glass::kGpuVisibleBytes,
+                                            12, Aperture::SysCoh, 0, true)); })) return false;
+            if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
+            // the channel scope shares the VAS page tables (context buffers map into the same root)
+            s.root = v.s.root; s.lpt_page = v.s.lpt_page; s.lpt_off = v.s.lpt_off; s.lpt_aper = v.s.lpt_aper;
+            uint32_t entries = 0;
+            GrPriorityReply priority;
+            bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size, glass_group ? &priority : nullptr, levels);
+            if (s.h_priority_group)
+                KPrintf("nv-drm: Glass priority chid=%u group=%x interleave=%s timeslice_us=%lu (%s)\n",
+                        chid, s.h_priority_group, glass::InterleaveName(levels.interleave),
+                        (unsigned long)levels.timesliceUs, levels.interleave == glass::kInterleaveHigh ? "on" : "off, live-switchable");
+            else if (glass_group && priority.stage)
+                KPrintf("nv-drm: Glass priority chid=%u %s rm=%x rpc=%x q=%u %s\n",
+                        chid, priority.stage, priority.status, priority.rpc, uint32_t(priority.q),
+                        good ? "stock channel" : "channel setup failed");
+            good = good && x.Promote(s, g_gr.bufs, false, &entries);
+            KPrintf("nv-drm: chid %u user, restricted PROMOTE_CTX %u entries\n", chid, entries);
+            v.s.lpt_page = s.lpt_page; v.s.lpt_off = s.lpt_off; v.s.lpt_aper = s.lpt_aper;
+            // NVK allocates TURING_DMA_COPY_A on its GR channel (nouveau_ws_3d_context_init, ENGINE_COPY)
+            // and uses it for fills/copies: the GR runlist's copy engine (GRCE), as nouveau's
+            // r535_ce_alloc does with engineType COPY0 + inst (27 Nov: without it the first copy
+            // faulted, Xid 44 + MMU fault).
+            if (good && !nvd::g_grce) {
+                static rm::NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS t;
+                __builtin_memset(&t, 0, sizeof(t));
+                if (x.api.Control(g_static.h_internal_client, g_static.h_internal_subdevice, rm::NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE,
+                                  &t, sizeof(t))) {
+                    uint32_t gr_rl = ~0u;
+                    for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries; ++k)
+                        if (t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE] == rm::RM_ENGINE_TYPE_GR0)
+                            gr_rl = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST];
+                    for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && !nvd::g_grce; ++k) {
+                        const uint32_t e = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE];
+                        if (e >= rm::RM_ENGINE_TYPE_COPY0 && e <= rm::RM_ENGINE_TYPE_COPY9 &&
+                            t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST] == gr_rl) nvd::g_grce = e;
                     }
-                    (void)g_bus.Map(kEngStatus);   // map the page now, under the nv-aux lock: Bar0Bus::Map is not locked
-                    __atomic_store_n(&g_engN, n, __ATOMIC_RELEASE);
+                    // R570 resolves a CHID manager by runlist when it is not
+                    // global. NV2080 and RM use the same COPY0..COPY9 values.
+                    bool consistent = gr_rl != ~0u && nvd::g_grce;
+                    for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && consistent; ++k) {
+                        const auto& info = t.entries[k].engineData;
+                        const uint32_t engine = info[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE];
+                        if ((engine == rm::RM_ENGINE_TYPE_GR0 || engine == nvd::g_grce) &&
+                            info[rm::ENGINE_INFO_TYPE_RUNLIST] != gr_rl) consistent = false;
+                    }
+                    if (consistent) nvd::g_rcGrCe = nvd::g_grce;
+                    KPrintf("nv-drm: GR runlist %u copy engine (GRCE) engine type 0x%x\n", gr_rl, nvd::g_grce);
+                    if (!__atomic_load_n(&g_engN, __ATOMIC_RELAXED)) {   // engine list for the fence statistics (g_fenceBusy)
+                        uint32_t n = 0;
+                        for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && n < nvgpustats::kFenceEngines; ++k) {
+                            const uint32_t tag = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_FIFO_TAG];
+                            bool dup = tag >= 64;   // 0x2640 + 8 * 63 stays in the 0x2000 page
+                            for (uint32_t j = 0; j < n && !dup; ++j) dup = g_engTag[j] == tag;
+                            if (dup) continue;
+                            g_engTag[n] = tag; g_engType[n] = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE]; ++n;
+                        }
+                        (void)g_bus.Map(kEngStatus);   // map the page now, under the nv-aux lock: Bar0Bus::Map is not locked
+                        __atomic_store_n(&g_engN, n, __ATOMIC_RELEASE);
+                    }
                 }
             }
-        }
-        good = good && x.alloc(s, s.h_chan, s.h_chan + 1, rm::gr::TURING_A, nullptr, 0, "RM_ALLOC TURING_A") &&
-               x.alloc(s, s.h_chan, s.h_chan + 2, rm::gr::TURING_COMPUTE_A, nullptr, 0, "RM_ALLOC TURING_COMPUTE_A") &&
-               (nvd::g_minObjects ||
-                (x.alloc(s, s.h_chan, s.h_chan + 3, 0x902d, nullptr, 0, "RM_ALLOC FERMI_TWOD_A") &&
-                 x.alloc(s, s.h_chan, s.h_chan + 4, 0xa140, nullptr, 0, "RM_ALLOC KEPLER_INLINE_TO_MEMORY_B")));
-        if (good && nvd::g_grce) {
-            struct { uint32_t version, engineType; } ce = {1, nvd::g_grce};   // NVC0B5_ALLOCATION_PARAMETERS
-            good = x.alloc(s, s.h_chan, s.h_chan + 5, 0xc5b5, &ce, sizeof(ce), "RM_ALLOC TURING_DMA_COPY_A (GRCE)");
-        }
-        // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule): a scheduled GR
-        // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
-        (void)vio; (void)c; (void)h::kDoorbell;
-        if (!good) {
-            safe_to_reuse = x.CloseChecked(s) && !s.priority_cleanup_failed;
-            if (safe_to_reuse) nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i));
-        }
-        return good;
-    });
-    if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
+            good = good && x.alloc(s, s.h_chan, s.h_chan + 1, rm::gr::TURING_A, nullptr, 0, "RM_ALLOC TURING_A") &&
+                   x.alloc(s, s.h_chan, s.h_chan + 2, rm::gr::TURING_COMPUTE_A, nullptr, 0, "RM_ALLOC TURING_COMPUTE_A") &&
+                   (nvd::g_minObjects ||
+                    (x.alloc(s, s.h_chan, s.h_chan + 3, 0x902d, nullptr, 0, "RM_ALLOC FERMI_TWOD_A") &&
+                     x.alloc(s, s.h_chan, s.h_chan + 4, 0xa140, nullptr, 0, "RM_ALLOC KEPLER_INLINE_TO_MEMORY_B")));
+            if (good && nvd::g_grce) {
+                struct { uint32_t version, engineType; } ce = {1, nvd::g_grce};   // NVC0B5_ALLOCATION_PARAMETERS
+                good = x.alloc(s, s.h_chan, s.h_chan + 5, 0xc5b5, &ce, sizeof(ce), "RM_ALLOC TURING_DMA_COPY_A (GRCE)");
+            }
+            bool zcull_retry = false;
+            if (good && allow_zcull && __atomic_load_n(&g_nvdZcullCtxsw, __ATOMIC_ACQUIRE) && g_nvdZcullValid &&
+                __atomic_load_n(&g_nvdZcull, __ATOMIC_ACQUIRE)) {
+                namespace g = rm570::gr;
+                // All GR engine objects exist, but no work has been scheduled.
+                // Use the kernel-owned context VA segment and same video aperture
+                // as Promote, with a dedicated owner allocation for this channel.
+                const uint64_t slot_end = nvd::kCtxVa + (uint64_t(i + 1) << 32);
+                const uint64_t ring_end = nvd::kRingVa + uint64_t(nvd::kMaxChans) * 0x10000;
+                // Keep the new range outside the separately reserved ring area.
+                const uint64_t next = s.va_next < ring_end && slot_end > nvd::kRingVa ? ring_end : s.va_next;
+                const auto result = zcull::Admit(ch.zcull_ctx, true, g_nvdZcullInfo.ctxsw_size,
+                    g_nvdZcullInfo.ctxsw_align, next, slot_end,
+                    [&](g::GET_CTXSW_MODES_PARAMS& modes) {
+                        modes.hChannel = s.h_chan;
+                        return x.api.Control(s.base, s.base + grh::kSubdevice,
+                                             g::NV2080_CTRL_CMD_GR_GET_CTXSW_MODES, &modes, sizeof(modes)) && modes.hChannel == s.h_chan;
+                    },
+                    [&](uint64_t bytes, uint64_t align, uint64_t* pa) {
+                        return x.arena.alloc(bytes, align, pa) && x.zero(*pa, bytes);
+                    },
+                    [&](uint64_t va, uint64_t pa, uint64_t bytes) {
+                        return x.builder(v.s, [&](auto& b) {
+                            return b.Map(va, pa, bytes, 12, Aperture::Video, 0, false, true, false);
+                        });
+                    },
+                    [&] { if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason); return true; },
+                    [&](uint64_t va) {
+                        g::CTXSW_ZCULL_BIND_PARAMS bind;
+                        __builtin_memset(&bind, 0, sizeof(bind));
+                        bind.hClient = s.base; bind.hChannel = s.h_chan;
+                        bind.vMemPtr = va; bind.zcullMode = g::ZCULL_MODE_SEPARATE_BUFFER;
+                        return x.api.Control(s.base, s.base + grh::kSubdevice,
+                                             g::NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, &bind, sizeof(bind));
+                    });
+                const auto stage = ch.zcull_ctx.stage;
+                observed = stage;
+                __atomic_add_fetch(&g_zcullCtxStages[uint32_t(stage)], uint64_t(1), __ATOMIC_RELAXED);
+                KPrintf("nv-drm: chid %u zcull ctxsw %s (rm %x)\n", chid, zcull::StageName(stage), x.api.status);
+                zcull_retry = result == zcull::Admission::RetryStock;
+                if (zcull_retry) good = x.fail("zcull ctxsw admission");
+            }
+            // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule): a scheduled GR
+            // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
+            (void)vio; (void)c; (void)h::kDoorbell;
+            if (!good) {
+                const bool mapped = ch.zcull_ctx.map_attempted;
+                safe_to_reuse = zcull::Retire(ch.zcull_ctx,
+                    [&] { return x.CloseChecked(s) && !s.priority_cleanup_failed; },
+                    [&](uint64_t va, uint64_t bytes) {
+                        return x.builder(v.s, [&](auto& b) {
+                            for (uint64_t off = 0; off < bytes; off += zcull::kPage)
+                                if (!b.UnmapPage(va + off, false)) return false;
+                            return true;
+                        });
+                    },
+                    [&] { if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason); return true; },
+                    [&] { nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i)); });
+                // Only a completely retired unscheduled channel may retry stock.
+                retry_stock = zcull_retry && safe_to_reuse;
+                if (mapped && !safe_to_reuse)
+                    __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
+            }
+            return good;
+        });
+    };
+    bool ok = create(true);
+    if (!ok && retry_stock) {
+        retried = true;
+        __atomic_add_fetch(&g_zcullCtxRetry, uint64_t(1), __ATOMIC_RELAXED);
+        // Keep the same reserved slot and ring mappings. The RM scope and
+        // context pages have been checked-retired. Reuse this attempt's
+        // RM-lifetime DMA regions instead of consuming a second set.
+        memset(ch.gpfifo.cpu, 0, ch.gpfifo.bytes);
+        memset(ch.kpush.cpu, 0, ch.kpush.bytes);
+        memset(ch.sem.cpu, 0, ch.sem.bytes);
+        if (ch.stamp.cpu) memset(ch.stamp.cpu, 0, ch.stamp.bytes);
+        if (ch.mthdbuf.cpu) memset(ch.mthdbuf.cpu, 0, ch.mthdbuf.bytes);
+        ok = create(false);
+    }
+    if (!ok) { g_renderRc.End(i); if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
     nvgpustats::g_stats.ChanOpen(i, chid, v.pid, s.h_priority_group != 0);
     g_perfFeed.Open(i, glass);
     { const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock); g_hwFence[i] = {}; g_fenceBusy[i] = {}; IrqSpinLockRelease(&g_gpuStatsLock, irq); }
-    ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
+    if (ch.zcull_ctx.stage == zcull::Stage::Bound)
+        __atomic_add_fetch(&g_zcullCtxLive, uint64_t(1), __ATOMIC_RELAXED);
+    ch.used = true; nvd::g_chanSlots.Publish(i);
+    __atomic_store_n(&g_zcullCtxChannels[i], uint8_t(uint8_t(observed) + 1 + (retried ? 128 : 0)), __ATOMIC_RELEASE);
+    *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
 }
@@ -4628,12 +4720,27 @@ bool NvdChanDestroy(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
     auto& ch = nvd::g_chan[chan];
     KPrintf("nv-drm: channel %u free: %u objects\n", chan, ch.s.nlive);
-    const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) {
-        if (!x.CloseChecked(ch.s)) return false;
-        const uint32_t pages = nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + chan));
-        KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
-        return true;
+    const bool bound = ch.zcull_ctx.stage == zcull::Stage::Bound;
+    const bool mapped = ch.zcull_ctx.map_attempted;
+    const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps& c) {
+        auto& v = nvd::g_vas[ch.vas];
+        return zcull::Retire(ch.zcull_ctx,
+            [&] { return x.CloseChecked(ch.s); },
+            [&](uint64_t va, uint64_t bytes) {
+                return x.builder(v.s, [&](auto& b) {
+                    for (uint64_t off = 0; off < bytes; off += zcull::kPage)
+                        if (!b.UnmapPage(va + off, false)) return false;
+                    return true;
+                });
+            },
+            [&] { if (const char* reason = NvdMmuInvalidate(c, ch.vas, true)) return x.fail(reason); return true; },
+            [&] {
+                const uint32_t pages = nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + chan));
+                KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
+            });
     });
+    if (bound) __atomic_sub_fetch(&g_zcullCtxLive, uint64_t(1), __ATOMIC_RELAXED);
+    if (mapped && !closed) __atomic_add_fetch(&g_zcullCtxRetained, uint64_t(1), __ATOMIC_RELAXED);
     bool safe_to_release = closed;
     if (g_nvdGartL2Cache) {
         const auto* sem = reinterpret_cast<const uint32_t*>(ch.sem.cpu);
@@ -4644,6 +4751,7 @@ bool NvdChanDestroy(void*, uint32_t chan) {
         if (!safe_to_release) nvd::g_vas[ch.vas].gart_retire_uncertain = true;
     }
     g_renderRc.End(chan);
+    __atomic_store_n(&g_zcullCtxChannels[chan], uint8_t(0), __ATOMIC_RELEASE);
     ch.used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
     nvgpustats::g_stats.ChanClose(chan);
     g_perfFeed.Close(chan);
@@ -5349,6 +5457,34 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "drm minobj on") || !strcmp(verb, "drm minobj off")) {
         nvd::g_minObjects = !strcmp(verb, "drm minobj on");
         DebugChannelSend(nvd::g_minObjects ? "{\"nv_gsp\":\"drm\",\"min_objects\":true}\n" : "{\"nv_gsp\":\"drm\",\"min_objects\":false}\n");
+    }
+    else if (!strcmp(verb, "drm zcull ctxsw status")) {
+        Out o; o.raw("{\"nv_gsp\":\"drm zcull ctxsw\"");
+        o.kb("boot_enabled", __atomic_load_n(&g_nvdZcullCtxsw, __ATOMIC_ACQUIRE)); o.kb("rm_running", g_rmRunning);
+        const uint64_t geometry = __atomic_load_n(&g_zcullCtxGeometry, __ATOMIC_ACQUIRE);
+        o.kb("geometry", (geometry >> 32) && uint32_t(geometry));
+        o.kd("ctxsw_size", geometry >> 32);
+        o.kd("ctxsw_align", uint32_t(geometry));
+        o.kd("published_bound", __atomic_load_n(&g_zcullCtxLive, __ATOMIC_RELAXED));
+        o.kd("stock_retries", __atomic_load_n(&g_zcullCtxRetry, __ATOMIC_RELAXED));
+        o.kd("retained", __atomic_load_n(&g_zcullCtxRetained, __ATOMIC_RELAXED));
+        o.k("admissions"); o.raw("{");
+        for (uint32_t i = 1; i < uint32_t(zcull::Stage::Count); ++i) {
+            o.kd(zcull::StageName(zcull::Stage(i)), __atomic_load_n(&g_zcullCtxStages[i], __ATOMIC_RELAXED));
+        }
+        o.raw("}"); o.k("channels"); o.raw("[");
+        bool first = true;
+        for (uint32_t i = 0; i < nvd::kMaxChans; ++i) {
+            const uint8_t status = __atomic_load_n(&g_zcullCtxChannels[i], __ATOMIC_ACQUIRE);
+            const uint8_t stage = status & 127;
+            if (!stage) continue;
+            o.raw(first ? "{" : ",{"); first = false;
+            o.kd("chid", nvd::kChidFirst + i);
+            o.ks("admission", zcull::StageName(zcull::Stage(stage - 1)));
+            o.kb("stock_retry", (status & 128) != 0);
+            o.raw("}");
+        }
+        o.raw("]"); o.send();
     }
     else if (!strcmp(verb, "drm zcull on") || !strcmp(verb, "drm zcull off") || !strcmp(verb, "drm zcull status")) {
         // Live A/B switch for GET_ZCULL_INFO: NVK reads it at device creation, so it applies to
