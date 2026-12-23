@@ -1,8 +1,8 @@
 //! By-value FFI for the memfd seal and mapping lease policy.
 #![deny(unsafe_code)]
 
-use crate::memory::anonymous_files::MemFdSeals::{
-    MemFdMappingOutcome, MemFdSealOutcome, MemFdSealState, add_seals, admit_mapping, sealed_resize,
+use crate::memory::anonymous_files::MemfdSeals::{
+    MemfdMappingOutcome, MemfdSealOutcome, MemfdSealState, add_seals, admit_mapping, sealed_resize,
     sealed_write,
 };
 use brook_shared::units::ByteCount::ByteCount;
@@ -12,10 +12,10 @@ use brook_shared::units::ByteCount::ByteCount;
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_memory_memfd_add_seals(
-    state: MemFdSealState,
+    state: MemfdSealState,
     additions: u64,
     writable: u8,
-) -> MemFdSealOutcome {
+) -> MemfdSealOutcome {
     add_seals(state, additions, writable != 0)
 }
 
@@ -23,10 +23,10 @@ pub extern "C" fn brook_rust_memory_memfd_add_seals(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_memory_memfd_sealed_write(
-    state: MemFdSealState,
+    state: MemfdSealState,
     size: ByteCount,
     end: ByteCount,
-) -> MemFdSealOutcome {
+) -> MemfdSealOutcome {
     sealed_write(state, size, end)
 }
 
@@ -34,10 +34,10 @@ pub extern "C" fn brook_rust_memory_memfd_sealed_write(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_memory_memfd_sealed_resize(
-    state: MemFdSealState,
+    state: MemfdSealState,
     old_size: ByteCount,
     new_size: ByteCount,
-) -> MemFdSealOutcome {
+) -> MemfdSealOutcome {
     sealed_resize(state, old_size, new_size)
 }
 
@@ -46,10 +46,10 @@ pub extern "C" fn brook_rust_memory_memfd_sealed_resize(
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_memory_memfd_admit_mapping(
-    state: MemFdSealState,
+    state: MemfdSealState,
     shared: u8,
     protection: u32,
     maximum: u32,
-) -> MemFdMappingOutcome {
+) -> MemfdMappingOutcome {
     admit_mapping(state, shared != 0, protection, maximum)
 }

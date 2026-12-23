@@ -6,10 +6,10 @@
 
 namespace brook::rust_facade {
 
-static_assert(sizeof(MemFdSealState) == sizeof(BrookRustMemFdSealState));
-static_assert(alignof(MemFdSealState) == alignof(BrookRustMemFdSealState));
-static_assert(offsetof(MemFdSealState, bits) == offsetof(BrookRustMemFdSealState, bits));
-static_assert(offsetof(MemFdSealState, mappings) == offsetof(BrookRustMemFdSealState, mappings));
+static_assert(sizeof(MemFdSealState) == sizeof(BrookRustMemfdSealState));
+static_assert(alignof(MemFdSealState) == alignof(BrookRustMemfdSealState));
+static_assert(offsetof(MemFdSealState, bits) == offsetof(BrookRustMemfdSealState, bits));
+static_assert(offsetof(MemFdSealState, mappings) == offsetof(BrookRustMemfdSealState, mappings));
 
 inline int MemFdAddSeals(MemFdSealState& state, uint64_t additions, bool writable) {
     const auto outcome = brook_rust_memory_memfd_add_seals({state.bits, state.mappings}, additions, uint8_t(writable));
@@ -25,12 +25,13 @@ inline int MemFdSealedResize(const MemFdSealState& state, uint64_t oldSize, uint
     return brook_rust_memory_memfd_sealed_resize({state.bits, state.mappings}, oldSize, newSize).result;
 }
 
+// A non-null *maximum must be initialized: unlike the C++, it is read on every call and rewritten on every success.
 inline int MemFdAdmitMapping(MemFdSealState& state, bool shared, uint32_t protection, uint32_t* maximum) {
     const auto outcome = brook_rust_memory_memfd_admit_mapping({state.bits, state.mappings}, uint8_t(shared), protection,
                                                                maximum ? *maximum : 0);
     if (outcome.result) return outcome.result;
     // A shared mapping of a write-sealed file requires a maximum mask to publish.
-    if (!maximum && shared && (state.bits & BrookRustMemFdSealWrite)) return BrookRustMemFdInvalidArgument;
+    if (!maximum && shared && (state.bits & BrookRustMemfdSealWrite)) return BrookRustMemfdInvalidArgument;
     state = {outcome.state.bits, outcome.state.mappings};
     if (maximum) *maximum = outcome.maximum;
     return outcome.result;

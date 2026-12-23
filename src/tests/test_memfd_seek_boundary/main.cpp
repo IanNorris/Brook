@@ -6,23 +6,23 @@
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr,"check failed: %s\n",#condition); return 1; } } while (false)
 
 int main() {
-    const BrookRustMemFdSealState invalid{16,1};
+    const BrookRustMemfdSealState invalid{16,1};
     const auto add = brook_rust_memory_memfd_add_seals(invalid,0,1);
-    CHECK(add.result == BrookRustMemFdInvalidArgument && add.state.bits == invalid.bits && add.state.mappings == invalid.mappings);
-    CHECK(brook_rust_memory_memfd_sealed_write(invalid,0,0).result == BrookRustMemFdInvalidArgument);
-    CHECK(brook_rust_memory_memfd_sealed_resize(invalid,0,0).result == BrookRustMemFdInvalidArgument);
+    CHECK(add.result == BrookRustMemfdInvalidArgument && add.state.bits == invalid.bits && add.state.mappings == invalid.mappings);
+    CHECK(brook_rust_memory_memfd_sealed_write(invalid,0,0).result == BrookRustMemfdInvalidArgument);
+    CHECK(brook_rust_memory_memfd_sealed_resize(invalid,0,0).result == BrookRustMemfdInvalidArgument);
     const auto map = brook_rust_memory_memfd_admit_mapping(invalid,0,1,7);
-    CHECK(map.result == BrookRustMemFdInvalidArgument && map.state.mappings == 1 && map.maximum == 7);
+    CHECK(map.result == BrookRustMemfdInvalidArgument && map.state.mappings == 1 && map.maximum == 7);
 
     // Nonzero flag bytes carry true, and the return value must be stored back in the owner.
-    const auto sealed = brook_rust_memory_memfd_add_seals({0,0},BrookRustMemFdSealWrite,2);
-    CHECK(sealed.result == 0 && sealed.state.bits == BrookRustMemFdSealWrite);
+    const auto sealed = brook_rust_memory_memfd_add_seals({0,0},BrookRustMemfdSealWrite,2);
+    CHECK(sealed.result == 0 && sealed.state.bits == BrookRustMemfdSealWrite);
     const auto shared = brook_rust_memory_memfd_admit_mapping(sealed.state,255,1,7);
     CHECK(shared.result == 0 && shared.state.mappings == 1 && shared.maximum == 5);
 
     brook::MemFdSealState state{0,0};
-    CHECK(brook::rust_facade::MemFdAddSeals(state,BrookRustMemFdSealWrite,true) == 0);
-    CHECK(state.bits == BrookRustMemFdSealWrite && state.mappings == 0);
+    CHECK(brook::rust_facade::MemFdAddSeals(state,BrookRustMemfdSealWrite,true) == 0);
+    CHECK(state.bits == BrookRustMemfdSealWrite && state.mappings == 0);
     uint32_t maximum=7;
     CHECK(brook::rust_facade::MemFdAdmitMapping(state,true,1,&maximum) == 0);
     CHECK(state.mappings == 1 && maximum == 5);

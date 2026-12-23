@@ -5,30 +5,30 @@
 
 use brook_shared::units::ByteCount::ByteCount;
 
-pub const MemFdSealSeal: u32 = 1;
-pub const MemFdSealShrink: u32 = 2;
-pub const MemFdSealGrow: u32 = 4;
-pub const MemFdSealWrite: u32 = 8;
-const AllSeals: u32 = MemFdSealSeal | MemFdSealShrink | MemFdSealGrow | MemFdSealWrite;
-pub const MemFdWritableProtection: u32 = 2;
+pub const MemfdSealSeal: u32 = 1;
+pub const MemfdSealShrink: u32 = 2;
+pub const MemfdSealGrow: u32 = 4;
+pub const MemfdSealWrite: u32 = 8;
+const AllSeals: u32 = MemfdSealSeal | MemfdSealShrink | MemfdSealGrow | MemfdSealWrite;
+pub const MemfdWritableProtection: u32 = 2;
 
 const Success: i32 = 0;
 const OperationNotPermitted: i32 = -1;
-pub const MemFdInvalidArgument: i32 = -22;
+pub const MemfdInvalidArgument: i32 = -22;
 const ResourceBusy: i32 = -16;
 const MappingCountOverflow: i32 = -75;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemFdSealState {
+pub struct MemfdSealState {
     pub bits: u32,
     pub mappings: u64,
 }
 
 const StateBytes: usize = 16;
-const _: () = assert!(size_of::<MemFdSealState>() == StateBytes);
+const _: () = assert!(size_of::<MemfdSealState>() == StateBytes);
 
-impl MemFdSealState {
+impl MemfdSealState {
     fn valid(&self) -> bool {
         self.bits & !AllSeals == 0
     }
@@ -36,31 +36,31 @@ impl MemFdSealState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemFdSealOutcome {
-    pub state: MemFdSealState,
+pub struct MemfdSealOutcome {
+    pub state: MemfdSealState,
     pub result: i32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemFdMappingOutcome {
-    pub state: MemFdSealState,
+pub struct MemfdMappingOutcome {
+    pub state: MemfdSealState,
     pub maximum: u32,
     pub result: i32,
 }
 
 /// Publish all requested seals only when the complete addition is admissible.
-pub fn add_seals(mut state: MemFdSealState, additions: u64, writable: bool) -> MemFdSealOutcome {
+pub fn add_seals(mut state: MemfdSealState, additions: u64, writable: bool) -> MemfdSealOutcome {
     let result = if !state.valid() {
-        MemFdInvalidArgument
+        MemfdInvalidArgument
     } else if !writable {
         OperationNotPermitted
     } else if additions & !u64::from(AllSeals) != 0 {
-        MemFdInvalidArgument
-    } else if state.bits & MemFdSealSeal != 0 {
+        MemfdInvalidArgument
+    } else if state.bits & MemfdSealSeal != 0 {
         OperationNotPermitted
-    } else if additions & u64::from(MemFdSealWrite) != 0
-        && state.bits & MemFdSealWrite == 0
+    } else if additions & u64::from(MemfdSealWrite) != 0
+        && state.bits & MemfdSealWrite == 0
         && state.mappings != 0
     {
         ResourceBusy
@@ -68,31 +68,31 @@ pub fn add_seals(mut state: MemFdSealState, additions: u64, writable: bool) -> M
         state.bits |= additions as u32;
         Success
     };
-    MemFdSealOutcome { state, result }
+    MemfdSealOutcome { state, result }
 }
 
 /// Refuse writes for the write seal, or a write that extends a grow-sealed file.
-pub fn sealed_write(state: MemFdSealState, size: ByteCount, end: ByteCount) -> MemFdSealOutcome {
+pub fn sealed_write(state: MemfdSealState, size: ByteCount, end: ByteCount) -> MemfdSealOutcome {
     let result = if !state.valid() {
-        MemFdInvalidArgument
-    } else if state.bits & MemFdSealWrite != 0 || (state.bits & MemFdSealGrow != 0 && end > size) {
+        MemfdInvalidArgument
+    } else if state.bits & MemfdSealWrite != 0 || (state.bits & MemfdSealGrow != 0 && end > size) {
         OperationNotPermitted
     } else {
         Success
     };
-    MemFdSealOutcome { state, result }
+    MemfdSealOutcome { state, result }
 }
 
 /// Refuse sealed resize directions, then refuse shrinking while any mapping lease remains.
 pub fn sealed_resize(
-    state: MemFdSealState,
+    state: MemfdSealState,
     old_size: ByteCount,
     new_size: ByteCount,
-) -> MemFdSealOutcome {
+) -> MemfdSealOutcome {
     let result = if !state.valid() {
-        MemFdInvalidArgument
-    } else if (new_size < old_size && state.bits & MemFdSealShrink != 0)
-        || (new_size > old_size && state.bits & MemFdSealGrow != 0)
+        MemfdInvalidArgument
+    } else if (new_size < old_size && state.bits & MemfdSealShrink != 0)
+        || (new_size > old_size && state.bits & MemfdSealGrow != 0)
     {
         OperationNotPermitted
     } else if new_size < old_size && state.mappings != 0 {
@@ -100,34 +100,34 @@ pub fn sealed_resize(
     } else {
         Success
     };
-    MemFdSealOutcome { state, result }
+    MemfdSealOutcome { state, result }
 }
 
 /// Admit one mapping and, for a shared mapping of a write-sealed file, remove maximum write
 /// permission. Failure does not change either the lease count or the permission mask.
 pub fn admit_mapping(
-    mut state: MemFdSealState,
+    mut state: MemfdSealState,
     shared: bool,
     protection: u32,
     mut maximum: u32,
-) -> MemFdMappingOutcome {
+) -> MemfdMappingOutcome {
     let result = if !state.valid() {
-        MemFdInvalidArgument
+        MemfdInvalidArgument
     } else if shared
-        && protection & MemFdWritableProtection != 0
-        && state.bits & MemFdSealWrite != 0
+        && protection & MemfdWritableProtection != 0
+        && state.bits & MemfdSealWrite != 0
     {
         OperationNotPermitted
     } else if let Some(mappings) = state.mappings.checked_add(1) {
-        if shared && state.bits & MemFdSealWrite != 0 {
-            maximum &= !MemFdWritableProtection;
+        if shared && state.bits & MemfdSealWrite != 0 {
+            maximum &= !MemfdWritableProtection;
         }
         state.mappings = mappings;
         Success
     } else {
         MappingCountOverflow
     };
-    MemFdMappingOutcome {
+    MemfdMappingOutcome {
         state,
         maximum,
         result,
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn additions_observe_order_and_publish_as_one_state() {
-        let state = MemFdSealState {
+        let state = MemfdSealState {
             bits: 0,
             mappings: 1,
         };
@@ -153,34 +153,34 @@ mod tests {
         assert_eq!((refused.result, refused.state), (ResourceBusy, state));
         assert_eq!(
             add_seals(state, u64::from(AllSeals) + 1, true).result,
-            MemFdInvalidArgument
+            MemfdInvalidArgument
         );
         assert_eq!(
             add_seals(state, u64::MAX, false).result,
             OperationNotPermitted
         );
-        let sealed = MemFdSealState {
-            bits: MemFdSealSeal,
+        let sealed = MemfdSealState {
+            bits: MemfdSealSeal,
             mappings: 0,
         };
         assert_eq!(add_seals(sealed, 0, true).result, OperationNotPermitted);
         let first = add_seals(
-            MemFdSealState {
+            MemfdSealState {
                 bits: 0,
                 mappings: 0,
             },
-            u64::from(MemFdSealWrite),
+            u64::from(MemfdSealWrite),
             true,
         );
         assert_eq!(first.result, Success);
-        assert_eq!(first.state.bits, MemFdSealWrite);
-        let mapped = MemFdSealState {
+        assert_eq!(first.state.bits, MemfdSealWrite);
+        let mapped = MemfdSealState {
             mappings: 1,
             ..first.state
         };
         assert_eq!(
-            add_seals(mapped, u64::from(MemFdSealWrite), true),
-            MemFdSealOutcome {
+            add_seals(mapped, u64::from(MemfdSealWrite), true),
+            MemfdSealOutcome {
                 state: mapped,
                 result: Success
             }
@@ -190,10 +190,10 @@ mod tests {
     #[test]
     fn writes_and_resize_follow_the_sealed_direction_and_mapping_lease() {
         for bits in 0..=AllSeals {
-            let state = MemFdSealState { bits, mappings: 0 };
+            let state = MemfdSealState { bits, mappings: 0 };
             assert_eq!(
                 sealed_write(state, Small, Smaller).result,
-                if bits & MemFdSealWrite != 0 {
+                if bits & MemfdSealWrite != 0 {
                     OperationNotPermitted
                 } else {
                     Success
@@ -201,7 +201,7 @@ mod tests {
             );
             assert_eq!(
                 sealed_write(state, Small, Larger).result,
-                if bits & (MemFdSealGrow | MemFdSealWrite) != 0 {
+                if bits & (MemfdSealGrow | MemfdSealWrite) != 0 {
                     OperationNotPermitted
                 } else {
                     Success
@@ -209,7 +209,7 @@ mod tests {
             );
             assert_eq!(
                 sealed_resize(state, Small, Smaller).result,
-                if bits & MemFdSealShrink != 0 {
+                if bits & MemfdSealShrink != 0 {
                     OperationNotPermitted
                 } else {
                     Success
@@ -217,7 +217,7 @@ mod tests {
             );
             assert_eq!(
                 sealed_resize(state, Small, Larger).result,
-                if bits & MemFdSealGrow != 0 {
+                if bits & MemfdSealGrow != 0 {
                     OperationNotPermitted
                 } else {
                     Success
@@ -225,7 +225,7 @@ mod tests {
             );
             assert_eq!(sealed_resize(state, Small, Small).result, Success);
         }
-        let mapped = MemFdSealState {
+        let mapped = MemfdSealState {
             bits: 0,
             mappings: 1,
         };
@@ -234,14 +234,14 @@ mod tests {
 
     #[test]
     fn mapping_updates_count_and_maximum_only_on_success() {
-        let sealed = MemFdSealState {
-            bits: MemFdSealWrite,
+        let sealed = MemfdSealState {
+            bits: MemfdSealWrite,
             mappings: 0,
         };
-        let refused = admit_mapping(sealed, true, MemFdWritableProtection, ReadWriteMask);
+        let refused = admit_mapping(sealed, true, MemfdWritableProtection, ReadWriteMask);
         assert_eq!(
             refused,
-            MemFdMappingOutcome {
+            MemfdMappingOutcome {
                 state: sealed,
                 maximum: ReadWriteMask,
                 result: OperationNotPermitted
@@ -249,19 +249,19 @@ mod tests {
         );
         let admitted = admit_mapping(sealed, true, 1, ReadWriteMask);
         assert_eq!(admitted.state.mappings, 1);
-        assert_eq!(admitted.maximum, ReadWriteMask & !MemFdWritableProtection);
+        assert_eq!(admitted.maximum, ReadWriteMask & !MemfdWritableProtection);
         assert_eq!(admitted.result, Success);
         assert_eq!(
-            admit_mapping(sealed, false, MemFdWritableProtection, ReadWriteMask).maximum,
+            admit_mapping(sealed, false, MemfdWritableProtection, ReadWriteMask).maximum,
             ReadWriteMask
         );
-        let exhausted = MemFdSealState {
+        let exhausted = MemfdSealState {
             bits: 0,
             mappings: u64::MAX,
         };
         assert_eq!(
             admit_mapping(exhausted, false, 1, ReadWriteMask),
-            MemFdMappingOutcome {
+            MemfdMappingOutcome {
                 state: exhausted,
                 maximum: ReadWriteMask,
                 result: MappingCountOverflow
@@ -271,23 +271,23 @@ mod tests {
 
     #[test]
     fn unknown_state_bits_are_refused_without_changing_state() {
-        let state = MemFdSealState {
+        let state = MemfdSealState {
             bits: AllSeals + 1,
             mappings: 1,
         };
-        let expected = MemFdSealOutcome {
+        let expected = MemfdSealOutcome {
             state,
-            result: MemFdInvalidArgument,
+            result: MemfdInvalidArgument,
         };
         assert_eq!(add_seals(state, 0, true), expected);
         assert_eq!(sealed_write(state, Small, Small), expected);
         assert_eq!(sealed_resize(state, Small, Small), expected);
         assert_eq!(
             admit_mapping(state, false, 1, ReadWriteMask),
-            MemFdMappingOutcome {
+            MemfdMappingOutcome {
                 state,
                 maximum: ReadWriteMask,
-                result: MemFdInvalidArgument
+                result: MemfdInvalidArgument
             }
         );
     }

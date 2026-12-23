@@ -224,17 +224,17 @@
  */
 #define BrookRustInjectParseMaximumTextBytes 255
 
-#define BrookRustMemFdSealSeal 1
+#define BrookRustMemfdSealSeal 1
 
-#define BrookRustMemFdSealShrink 2
+#define BrookRustMemfdSealShrink 2
 
-#define BrookRustMemFdSealGrow 4
+#define BrookRustMemfdSealGrow 4
 
-#define BrookRustMemFdSealWrite 8
+#define BrookRustMemfdSealWrite 8
 
-#define BrookRustMemFdWritableProtection 2
+#define BrookRustMemfdWritableProtection 2
 
-#define BrookRustMemFdInvalidArgument -22
+#define BrookRustMemfdInvalidArgument -22
 
 #define BrookRustArpSmallCapacity 8
 
@@ -1187,18 +1187,18 @@ typedef struct {
 typedef struct {
   uint32_t bits;
   uint64_t mappings;
-} BrookRustMemFdSealState;
+} BrookRustMemfdSealState;
 
 typedef struct {
-  BrookRustMemFdSealState state;
+  BrookRustMemfdSealState state;
   int32_t result;
-} BrookRustMemFdSealOutcome;
+} BrookRustMemfdSealOutcome;
 
 typedef struct {
-  BrookRustMemFdSealState state;
+  BrookRustMemfdSealState state;
   uint32_t maximum;
   int32_t result;
-} BrookRustMemFdMappingOutcome;
+} BrookRustMemfdMappingOutcome;
 
 /*
  The early failures preserve both caller outputs. A late end-overflow preserves the
@@ -2005,19 +2005,19 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
 
-BrookRustMemFdSealOutcome brook_rust_memory_memfd_add_seals(BrookRustMemFdSealState state,
+BrookRustMemfdSealOutcome brook_rust_memory_memfd_add_seals(BrookRustMemfdSealState state,
                                                             uint64_t additions,
                                                             uint8_t writable);
 
-BrookRustMemFdSealOutcome brook_rust_memory_memfd_sealed_write(BrookRustMemFdSealState state,
+BrookRustMemfdSealOutcome brook_rust_memory_memfd_sealed_write(BrookRustMemfdSealState state,
                                                                BrookRustByteCount size,
                                                                BrookRustByteCount end);
 
-BrookRustMemFdSealOutcome brook_rust_memory_memfd_sealed_resize(BrookRustMemFdSealState state,
+BrookRustMemfdSealOutcome brook_rust_memory_memfd_sealed_resize(BrookRustMemfdSealState state,
                                                                 BrookRustByteCount old_size,
                                                                 BrookRustByteCount new_size);
 
-BrookRustMemFdMappingOutcome brook_rust_memory_memfd_admit_mapping(BrookRustMemFdSealState state,
+BrookRustMemfdMappingOutcome brook_rust_memory_memfd_admit_mapping(BrookRustMemfdSealState state,
                                                                    uint8_t shared,
                                                                    uint32_t protection,
                                                                    uint32_t maximum);
