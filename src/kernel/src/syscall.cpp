@@ -166,6 +166,21 @@ extern "C" void SyscallSnapshotCurrentC()
     });
 }
 
+// A SYSCALL instruction in the last two bytes of user space leaves a return
+// address of 2^47, which SYSRET cannot load. Linux delivers SIGSEGV; there is
+// no valid context to resume after a handler, so the program always ends.
+extern "C" __attribute__((used, noreturn)) void SyscallEndBadReturn()
+{
+    static constexpr int SegmentationFault = 11;
+    static constexpr int SignalExitBase = 128;
+    brook::Process* proc = brook::ProcessCurrent();
+    brook::SerialPrintf("SYSCALL: return address outside user space, ending pid %u (syscall %u)\n",
+                        proc->pid, static_cast<uint32_t>(proc->currentSyscallNum));
+    __asm__ volatile("sti" ::: "memory"); // peers must be able to stop
+    brook::SchedulerKillThreadGroup(proc->tgid, proc, SignalExitBase + SegmentationFault, SegmentationFault);
+    brook::SchedulerExitCurrentProcess(SignalExitBase + SegmentationFault, SegmentationFault);
+}
+
 // ---------------------------------------------------------------------------
 // SYSCALL dispatcher -- naked assembly, pointed to by LSTAR MSR.
 // ---------------------------------------------------------------------------
@@ -301,14 +316,16 @@ extern "C" __attribute__((naked, used)) void BrookSyscallDispatcher()
         ".byte 0x48\n\t"
         "sysret\n\t"
         ".Lsysret_bad_rcx:\n\t"
-        "mov $0x3F8, %%dx\n\t"
-        "mov $0x58, %%al\n\t"
-        "outb %%al, (%%dx)\n\t"
-        "int3\n\t"
-        "cli\n\t"
-        ".Lsysret_halt:\n\t"
-        "hlt\n\t"
-        "jmp .Lsysret_halt\n\t"
+        // Off the normal path. SYSRET would fault in the kernel, so end the
+        // program instead. GS is still the kernel's, interrupts are off, and
+        // RSP is near the top of this task's kernel stack, which holds
+        // nothing we still need. RBP is the user's: do not leave it as a
+        // frame pointer.
+        "and $~0xF, %%rsp\n\t"
+        "cld\n\t"
+        "xor %%ebp, %%ebp\n\t"
+        "call SyscallEndBadReturn\n\t"
+        "ud2\n\t"
         ".Lsigreturn_iret:\n\t"
         "mov 32(%%rsp), %%rcx\n\t"      // frame+136, original signal RCX
         "add $40, %%rsp\n\t"            // frame+144, validated IRET frame

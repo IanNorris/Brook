@@ -496,6 +496,42 @@ def syscall_fp_contract(instructions,callee):
             "scope":"authoritative signal FP argument and common XRSTOR image only"}
 
 
+def syscall_bad_return_contract(instructions, callee):
+    """A return address outside user space must end the program, never stop a CPU.
+
+    Follow the branch the dispatcher takes before SYSRET. Its target must align
+    the stack and call the noreturn C function; the dispatcher may not halt.
+    """
+    mask = (1 << 64) - 1
+    if any(x.mnemonic == "hlt" for x in instructions):
+        raise Invalid("syscall dispatcher can halt a CPU")
+    shift = [i for i, x in enumerate(instructions) if (x.mnemonic, x.op_str) == ("shr", "rax, 0x2f")]
+    if len(shift) != 1:
+        raise Invalid("expected one check of the return address before SYSRET")
+    i = shift[0]
+    expected = [("mov", "rax, rcx"), ("shr", "rax, 0x2f"), ("test", "rax, rax"), ("pop", "rax")]
+    if [(x.mnemonic, x.op_str) for x in instructions[i-1:i+3]] != expected:
+        raise Invalid("return address check changed")
+    branch = instructions[i+3]
+    if branch.mnemonic != "jne" or branch.operands[0].type != X86_OP_IMM:
+        raise Invalid("a bad return address must leave the SYSRET path")
+    target = branch.operands[0].imm & mask
+    indices = [j for j, x in enumerate(instructions) if x.address == target]
+    if len(indices) != 1:
+        raise Invalid("missing bad return address target")
+    j = indices[0]
+    expected = [("and", "rsp, 0xfffffffffffffff0"), ("cld", ""), ("xor", "ebp, ebp")]
+    if [(x.mnemonic, x.op_str) for x in instructions[j:j+3]] != expected:
+        raise Invalid("bad return address path must prepare a C call")
+    call, end = instructions[j+3], instructions[j+4]
+    if call.mnemonic != "call" or call.operands[0].type != X86_OP_IMM or call.operands[0].imm & mask != callee:
+        raise Invalid("bad return address path must end the program")
+    if end.mnemonic != "ud2":
+        raise Invalid("bad return address path must not fall through")
+    return {"branch_address": hex(branch.address), "call_address": hex(call.address),
+            "scope": "check before SYSRET and the path of a refused return address only"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
@@ -513,7 +549,7 @@ def main():
     with args.elf.open("rb") as stream:
         elf=ELFFile(stream)
         symbols={s.name:s["st_value"] for s in elf.get_section_by_name(".symtab").iter_symbols()}
-        required={"SyscallCheckSignals", "IrqSignalProbe", "LapicTimerHandlerInner",
+        required={"SyscallCheckSignals", "SyscallEndBadReturn", "IrqSignalProbe", "LapicTimerHandlerInner",
                   "ReschedIpiHandlerInner", "ValidateIretFrame"}
         missing=required-symbols.keys()
         if missing:
@@ -548,6 +584,30 @@ def main():
                         except Invalid:report["mutations"].append({"function":name,"mutation":label,"rejected":True})
                         else:raise Invalid("signal FP argument mutation accepted")
             except Invalid as error:report["failed"].append({"function":name,"reason":str(error)})
+            try:
+                contract = syscall_bad_return_contract(ins, symbols["SyscallEndBadReturn"])
+                report["syscall_bad_return_contract"] = contract
+                if args.mutations:
+                    branch = next(x for x in ins if x.address == int(contract["branch_address"], 16))
+                    call = next(x for x in ins if x.address == int(contract["call_address"], 16))
+                    wrong_call = bytearray(call.bytes)
+                    wrong_call[-1] ^= 1
+                    # "\xf4\xeb\xfd" is HLT; JMP back to it: the halt loop this replaced.
+                    halt = b"\xf4\xeb\xfd" + b"\x90" * (call.size - 3)
+                    for label, changed, replacement in (("missing-bad-return-branch", branch, b"\x90" * branch.size),
+                                                        ("wrong-bad-return-target", call, bytes(wrong_call)),
+                                                        ("bad-return-halts", call, halt)):
+                        offset = changed.address - ins[0].address
+                        mutated = data[:offset] + replacement + data[offset + changed.size:]
+                        try:
+                            syscall_bad_return_contract(list(DECODER.disasm(mutated, ins[0].address)),
+                                                        symbols["SyscallEndBadReturn"])
+                        except Invalid:
+                            report["mutations"].append({"function": name, "mutation": label, "rejected": True})
+                        else:
+                            raise Invalid(f"bad return mutation accepted: {label}")
+            except Invalid as error:
+                report["failed"].append({"function": name, "reason": str(error)})
         vector = mandatory.get(name)
         profile = SPECIAL_ENTRIES.get(name, "irq")
         # Explicit family nomination: a damaged known wrapper must fail, rather
