@@ -1,12 +1,13 @@
-// Parity for debug_job_wire.h: the C++ original against the Rust port through its facade
-// (src/kernel/src/rust_facade/DebugJobWire.h), and the facade against the golden captured from C++.
-// The pointer-table example (#113): Rust returns offsets and the facade rebuilds pointers into the
-// caller's buffer, so records hold every pointer as its offset into the request (and mark one that
-// points outside it). Every call reads its request from the end of readable memory followed by an
-// inaccessible page, so reading one byte past `size` faults.
+// Golden replay for debug_job_wire.h. The C++ original was deleted at the cutover (task #61), so
+// there is no compare mode: each record of goldens/rust/debug_job_wire.bin, captured from the C++
+// before it went, is replayed through the facade (src/kernel/src/rust_facade/DebugJobWire.h), and
+// must come back byte for byte. The pointer-table example (#113): Rust returns offsets and the
+// facade rebuilds pointers into the caller's buffer, so records hold every pointer as its offset
+// into the request (and mark one that points outside it). Every call reads its request from the end
+// of readable memory followed by an inaccessible page, so reading one byte past `size` faults.
 //
-// Declared deviation from the C++ original, applied to the C++ outcome in compare mode and to the
-// golden record in replay (all four callers in debug_jobs.cpp stop when the decode fails):
+// Declared deviation from the C++ original, applied to the golden record in replay (all four callers
+// in debug_jobs.cpp stop when the decode fails):
 //   D1  a refused request leaves *out as it found it. The original wrote uid, argc, envc and
 //       taskLimit, and the argv (and cwd, env) pointers it had read, before it knew it would fail.
 #include <sys/mman.h>
@@ -14,21 +15,82 @@
 
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
-#include "DebugJobWireCorpus.h"
+#include "GoldenWriter.h"
 #include "Parity.h"
 #include "debug_job_wire.h"
 #include "rust_facade/DebugJobWire.h"
+
+namespace brook::debug_job_corpus {
+
+// The table's sizes (DebugJobRequest::argv and ::env).
+constexpr uint32_t TableSlots = 64;
+// Offsets recorded for a pointer that is still the sentinel, or that is outside the buffer.
+constexpr uint32_t SentinelOffset = 0xffffffffu;
+constexpr uint32_t OutsideOffset = 0xfffffffeu;
+constexpr uint32_t ScalarSentinel = 0xa5a5a5a5u;
+
+using Bytes = std::vector<uint8_t>;
+
+// A pointer value no real buffer has (the request is filled with it before each call).
+inline const char* SentinelPointer() { return reinterpret_cast<const char*>(uintptr_t(0x5a5a5a5a5a5a5a5aULL)); }
+
+inline DebugJobRequest SentinelRequest() {
+    DebugJobRequest request;
+    request.uid = request.argc = request.envc = request.taskLimit = ScalarSentinel;
+    for (uint32_t slot = 0; slot < TableSlots; slot++) request.argv[slot] = request.env[slot] = SentinelPointer();
+    request.cwd = SentinelPointer();
+    return request;
+}
+
+// One call: the return value and the request after it.
+struct Outcome {
+    bool succeeded = false;
+    DebugJobRequest request = SentinelRequest();
+};
+
+inline uint32_t OffsetOf(const char* pointer, const uint8_t* bytes, uint32_t size) {
+    if (pointer == SentinelPointer()) return SentinelOffset;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(pointer), base = reinterpret_cast<uintptr_t>(bytes);
+    return at >= base && at - base < size ? uint32_t(at - base) : OutsideOffset;
+}
+
+// Leading slots that no longer hold the sentinel (the decoder fills them in order), then their offsets.
+inline void EncodeTable(golden::Record& record, const char* const* table, const uint8_t* bytes, uint32_t size) {
+    uint32_t written = 0;
+    while (written < TableSlots && table[written] != SentinelPointer()) written++;
+    record.U8(uint8_t(written));
+    for (uint32_t slot = 0; slot < written; slot++) record.U32(OffsetOf(table[slot], bytes, size));
+}
+
+inline golden::Record InputsRecord(const Bytes& request) {
+    golden::Record record;
+    record.U32(uint32_t(request.size()));
+    for (uint8_t byte : request) record.U8(byte);
+    return record;
+}
+
+// `bytes` is where the call read the request (its offsets are relative to it).
+inline golden::Record Encode(const Bytes& request, const uint8_t* bytes, const Outcome& outcome) {
+    golden::Record record = InputsRecord(request);
+    const uint32_t size = uint32_t(request.size());
+    const DebugJobRequest& out = outcome.request;
+    record.Bool(outcome.succeeded).U32(out.uid).U32(out.argc).U32(out.envc).U32(out.taskLimit);
+    EncodeTable(record, out.argv, bytes, size);
+    record.U32(OffsetOf(out.cwd, bytes, size));
+    EncodeTable(record, out.env, bytes, size);
+    return record;
+}
+
+}  // namespace brook::debug_job_corpus
 
 using namespace brook::debug_job_corpus;
 using brook::parity::Record;
 
 namespace {
 
-// Seed for the random cases compare mode adds to the golden corpus ("djobwir2").
-constexpr uint64_t CompareSeed = 0x646a6f6277697232ULL;
-
-// The largest request the corpus builds is one byte over the maximum, to see it refused.
+// The largest request the golden corpus builds is one byte over the maximum, to see it refused.
 constexpr size_t LargestCaseBytes = size_t{brook::DebugJobMaxRequest} + 1;
 
 // Readable pages, enough for the largest case, followed by one the process cannot touch. Placed
@@ -74,54 +136,15 @@ Outcome CallFacade(const uint8_t* bytes, uint32_t size) {
     return outcome;
 }
 
-// D1 (top of the file) applied to what the C++ original did.
+// D1 (top of the file) applied to what the facade did.
 Outcome WithDeclaredDeviations(Outcome original) {
     if (!original.succeeded) original.request = SentinelRequest();
     return original;
 }
 
-Record CppOutcome(const Bytes& request) {
-    const uint8_t* placed = Pages().Place(request);
-    return Encode(request, placed, WithDeclaredDeviations(CallOriginal(placed, uint32_t(request.size()))));
-}
-
 Record FacadeOutcome(const Bytes& request) {
     const uint8_t* placed = Pages().Place(request);
     return Encode(request, placed, CallFacade(placed, uint32_t(request.size())));
-}
-
-void CheckCase(brook::parity::ParityRun& run, const Bytes& request) {
-    CHECK_PARITY(run, InputsRecord(request), CppOutcome(request), FacadeOutcome(request));
-}
-
-// Inputs the C++ original cannot take (it dereferences both pointers), so there is nothing to
-// compare against: the facade refuses them and writes nothing.
-void CheckFacadeOnlyRefusals() {
-    Outcome outcome;
-    if (brook::rust_facade::DebugJobDecode(nullptr, 0, &outcome.request) ||
-        brook::rust_facade::DebugJobDecode(nullptr, brook::DebugJobMaxRequest, &outcome.request)) {
-        brook::parity::Fail("the facade accepted a null request");
-    }
-    const Bytes valid = Build(Shape{});
-    if (brook::rust_facade::DebugJobDecode(valid.data(), uint32_t(valid.size()), nullptr)) {
-        brook::parity::Fail("the facade accepted a null DebugJobRequest");
-    }
-    if (Encode(valid, valid.data(), outcome).Bytes() != Encode(valid, valid.data(), Outcome{}).Bytes()) {
-        brook::parity::Fail("a refused call wrote the DebugJobRequest");
-    }
-}
-
-// CaseCount() more random requests, drawn as the golden corpus draws its own but from another seed.
-void ForEachRandomCase(brook::parity::ParityRun& run) {
-    brook::golden::SplitMix64 random(CompareSeed);
-    const uint64_t count = brook::parity::CaseCount();
-    for (uint64_t index = 0; index < count; index++) CheckCase(run, RandomRequest(random));
-}
-
-void Compare(brook::parity::ParityRun& run) {
-    CheckFacadeOnlyRefusals();
-    ForEachCase([&](const Bytes& request) { CheckCase(run, request); });
-    ForEachRandomCase(run);
 }
 
 struct DecodedRecord {
@@ -139,7 +162,7 @@ std::vector<uint32_t> DecodeTable(brook::parity::RecordReader& reader) {
     return offsets;
 }
 
-// Encode's inverse (DebugJobWireCorpus.h), for golden replay.
+// Encode's inverse, for golden replay.
 DecodedRecord Decode(const Bytes& goldenRecord) {
     brook::parity::RecordReader reader(goldenRecord);
     DecodedRecord decoded;
@@ -198,5 +221,5 @@ Record GoldenWithDeclaredDeviations(const Bytes& goldenRecord) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    return brook::parity::Main(argc, argv, {"debug_job_wire", Compare, Replay}, GoldenWithDeclaredDeviations);
+    return brook::parity::Main(argc, argv, {"debug_job_wire", nullptr, Replay}, GoldenWithDeclaredDeviations);
 }

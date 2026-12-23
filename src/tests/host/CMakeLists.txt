@@ -92,7 +92,6 @@ add_golden_test(NAME golden_strict_gpt_inventory MODULE strict_gpt_inventory)
 add_golden_test(NAME golden_tpm_wire MODULE tpm_wire)
 add_golden_test(NAME golden_ata_flush_ext MODULE ata_flush_ext)
 add_golden_test(NAME golden_inject_parse MODULE inject_parse)
-add_golden_test(NAME golden_debug_job_wire MODULE debug_job_wire)
 add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
 add_golden_test(NAME golden_smbios_dmi MODULE smbios_dmi)
 add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
@@ -1380,8 +1379,6 @@ target_compile_options(test_launcher_power PRIVATE "-iquote${BROOK_ROOT}/src/ker
 add_host_test(test_clearwater_registration)
 target_compile_options(test_clearwater_registration PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 
-add_host_test(test_debug_job_wire)
-target_compile_options(test_debug_job_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_debug_log_ring "${BROOK_ROOT}/src/kernel/src/debug_overlay.cpp")
 target_compile_options(test_debug_log_ring PRIVATE -UNDEBUG -DBROOK_HOST_TEST -DBROOK_DEBUG_RING_TEST
@@ -2164,6 +2161,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_lastlog_format)
     target_compile_options(test_lastlog_format PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The debug job request decoder (task #113): its facade refusals and the golden replay's inputs.
+    add_host_test_rust(test_debug_job_wire)
+    target_compile_options(test_debug_job_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
     # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
     add_host_test_rust(test_arp_neighbor_rust)
     target_compile_options(test_arp_neighbor_rust PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -2406,14 +2406,14 @@ if(TARGET brook_rust_host)
     # The debug bridge's job request (task #113, the pointer-table example): Rust returns offsets
     # and the facade rebuilds pointers into the request; each request is read from the end of
     # readable memory followed by a guard page, and the facade is checked against the golden.
-    add_parity_test(NAME parity_debug_job_wire
+    add_parity_test(NAME parity_debug_job_wire GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/debug_job_wire/main.cpp"
         GOLDEN debug_job_wire)
     target_compile_options(parity_debug_job_wire PRIVATE
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/debug_job_wire"
         "-iquote${BROOK_ROOT}/src/kernel/src")
     # DebugJobRebuildRequest's own checks, with forged Rust results (#113, Fable N911).
-    add_host_test(test_rust_facade_debug_job_wire)
+    add_host_test_rust(test_rust_facade_debug_job_wire)
     target_compile_options(test_rust_facade_debug_job_wire PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     target_include_directories(test_rust_facade_debug_job_wire PRIVATE "${BROOK_ROOT}/src/rust_interface/generated")
     # The bounded C-string measurement the facades share (#103); needs only the generated header.

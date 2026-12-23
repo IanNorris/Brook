@@ -33,4 +33,18 @@ int main() {
     malformed=bounded;malformed[17]=0;assert(!brook::DebugJobDecode(malformed.data(),malformed.size(),&request));
     malformed=bounded;malformed[17]=4;assert(!brook::DebugJobDecode(malformed.data(),malformed.size(),&request));
     malformed=bounded;malformed.push_back(0);assert(!brook::DebugJobDecode(malformed.data(),malformed.size(),&request));
+    // The facade's own refusals, moved here from the parity compare (the C++ original is gone):
+    // null inputs are refused, and a refused request leaves *out as it found it (D1).
+    assert(!brook::DebugJobDecode(nullptr,0,&request));
+    assert(!brook::DebugJobDecode(nullptr,brook::DebugJobMaxRequest,&request));
+    assert(!brook::DebugJobDecode(bytes.data(),uint32_t(bytes.size()),nullptr));
+    static const char Sentinel[]="sentinel";
+    brook::DebugJobRequest refused{};
+    refused.uid=refused.argc=refused.envc=refused.taskLimit=0xa5a5a5a5u;
+    for (auto& value:refused.argv) value=Sentinel;
+    for (auto& value:refused.env) value=Sentinel;
+    refused.cwd=Sentinel;
+    assert(!brook::DebugJobDecode(bytes.data(),5,&refused));
+    assert(refused.uid==0xa5a5a5a5u && refused.argc==0xa5a5a5a5u && refused.envc==0xa5a5a5a5u && refused.taskLimit==0xa5a5a5a5u);
+    assert(refused.argv[0]==Sentinel && refused.argv[63]==Sentinel && refused.env[0]==Sentinel && refused.cwd==Sentinel);
 }

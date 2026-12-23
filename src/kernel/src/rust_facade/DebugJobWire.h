@@ -1,9 +1,9 @@
 #pragma once
 // C++ facade for the debug bridge's structured job request, implemented in Rust
 // (rust/kernel/src/diagnostics/debug_bridge/DebugJobWire.rs, export in
-// exports/DebugJobWireExports.rs). Until the cutover the C++ original in debug_job_wire.h stays,
-// so the facade lives in brook::rust_facade; the cutover deletes the original body and adds
-// `using rust_facade::DebugJobDecode;` to namespace brook.
+// exports/DebugJobWireExports.rs). The C++ original was deleted at the cutover (#61):
+// debug_job_wire.h keeps the request type and includes this facade last, and the `using`
+// declaration at the end of this file brings DebugJobDecode into namespace brook.
 //
 // Same signature and pointer contract as the original: on success argv[0..argc), env[0..envc)
 // and cwd point into `bytes`, at NUL-terminated strings that end inside `size`, and stay valid
@@ -12,6 +12,12 @@
 // One declared difference: a refused request leaves *out untouched. The original wrote the
 // header fields and the leading argv pointers before it failed; every caller in debug_jobs.cpp
 // stops on false.
+//
+// DebugJobDecode is noinline (N942): its BrookRustDebugJobDecoded result is 280 bytes, and inlined
+// it would grow each caller's frame. Frames after the cut, Release kernels (sub rsp, objdump):
+// generic-dell Worker (debug_jobs.cpp:189) 0x268, DebugJobHandleCommand 0x948; rtx Worker 0x268,
+// DebugJobPairedStickStatusGrant (441) 0x418, DebugJobPairedReceiver (460) 0x448, DebugJobHandleCommand
+// 0x948. generic-dell's C++ build had the same Worker and DebugJobHandleCommand frames.
 #include <stddef.h>
 #include <stdint.h>
 
@@ -62,9 +68,14 @@ inline bool DebugJobRebuildRequest(const uint8_t* bytes, uint32_t size, const Br
 // during the call, the original's contract. The request has an explicit length, so it is lent
 // as is: no NUL is measured here, and Rust reads no byte at or past `size`. A null buffer is
 // refused (with a length by the boundary, without one as too short).
-inline bool DebugJobDecode(const uint8_t* bytes, uint32_t size, DebugJobRequest* out) {
+[[gnu::noinline]] inline bool DebugJobDecode(const uint8_t* bytes, uint32_t size, DebugJobRequest* out) {
     const BrookRustForeignBytes lent{bytes, size_t{size}};
     return DebugJobRebuildRequest(bytes, size, brook_rust_diagnostics_debug_job_wire_decode(lent), out);
 }
 
 }  // namespace brook::rust_facade
+
+// Declared here, at the end, so both include orders work (see rust_facade/LastLogFormat.h).
+namespace brook {
+using rust_facade::DebugJobDecode;
+}  // namespace brook

@@ -1,6 +1,6 @@
 # Debug job requests
 
-Status: filled in by #113 (debug_job_wire.h, the pointer-table example).
+Status: filled in by #113 (debug_job_wire.h, the pointer-table example). Cut over to Rust in #61: the decoder is the facade in src/kernel/src/rust_facade/DebugJobWire.h, and debug_job_wire.h keeps the request type.
 
 ## What it is
 A structured request to start a process, uploaded over the debug bridge: which user it runs as,
