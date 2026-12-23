@@ -126,3 +126,4 @@ void RunValidateRaceTests();
 void RunIoctlTests();
 void RunGrabTests();
 void RunStraceTests();
+void RunGpuSubmitTests();

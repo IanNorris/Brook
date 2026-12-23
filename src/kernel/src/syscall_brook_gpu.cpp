@@ -1047,6 +1047,25 @@ int64_t sys_brook_gpu_attach_window(uint64_t ctx, uint64_t resId,
     return r < 0 ? -EINVAL : 0;
 }
 
+// A program's bytes, copied once. The driver checks a command stream and then
+// reads it again to send it, so it must not see memory the program can change
+// or unmap in between.
+class GpuUserBytes {
+public:
+    GpuUserBytes() = default;
+    ~GpuUserBytes() { if (bytes_) kfree(bytes_); }
+    GpuUserBytes(const GpuUserBytes&) = delete;
+    GpuUserBytes& operator=(const GpuUserBytes&) = delete;
+    int Copy(uint64_t address, uint64_t length) {
+        bytes_ = kmalloc(length);
+        if (!bytes_) return -ENOMEM;
+        return CopyFromUser(bytes_, address, length) ? 0 : -EFAULT;
+    }
+    const void* data() const { return bytes_; }
+private:
+    void* bytes_ = nullptr;
+};
+
 // 0xB16: GPU_UPLOAD_BUFFER(ctx, srcPtr, bytes) -> host-global resId (>0) or <0.
 // Creates a vertex-buffer resource holding a copy of the app's data (e.g.
 // vertices) and pushes it to the host; the returned id is used in the app's
@@ -1061,9 +1080,10 @@ int64_t sys_brook_gpu_upload_buffer(uint64_t ctx, uint64_t srcPtr,
     if (!ga || !ga->BufferUpload) return -ENODEV;
     if ((int32_t)ctx != proc->gpuAppCtx || proc->gpuAppCtx <= 0) return -EPERM;
     if (bytes == 0 || bytes > 16u * 1024 * 1024) return -EINVAL;
-    if (!UserBufferReadable(srcPtr, bytes)) return -EFAULT;
-    int32_t r = ga->BufferUpload((int32_t)ctx,
-                                 reinterpret_cast<const void*>(srcPtr), (uint32_t)bytes);
+    KernelOperationGuard operation(proc);
+    GpuUserBytes source;
+    if (const int error = source.Copy(srcPtr, bytes)) return error;
+    int32_t r = ga->BufferUpload((int32_t)ctx, source.data(), (uint32_t)bytes);
     return r < 0 ? -EINVAL : r;
 }
 
@@ -1077,8 +1097,10 @@ int64_t sys_brook_gpu_submit(uint64_t ctx, uint64_t cmdPtr, uint64_t nDwords,
     if (!ga || !ga->Submit3D) return -ENODEV;
     if ((int32_t)ctx != proc->gpuAppCtx || proc->gpuAppCtx <= 0) return -EPERM;
     if (nDwords == 0 || nDwords > 8192) return -EINVAL;
-    if (!UserBufferReadable(cmdPtr, nDwords * 4)) return -EFAULT;
-    int32_t r = ga->Submit3D((int32_t)ctx, reinterpret_cast<const uint32_t*>(cmdPtr),
+    KernelOperationGuard operation(proc);
+    GpuUserBytes commands;
+    if (const int error = commands.Copy(cmdPtr, nDwords * sizeof(uint32_t))) return error;
+    int32_t r = ga->Submit3D((int32_t)ctx, static_cast<const uint32_t*>(commands.data()),
                              (uint32_t)nDwords);
     return r < 0 ? -EIO : 0;
 }
