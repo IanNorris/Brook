@@ -44,8 +44,7 @@ constexpr unsigned WalkCapacities[] = {17, 128, 512, FullBuffer};
 constexpr unsigned WalkCapacityCount = sizeof(WalkCapacities) / sizeof(WalkCapacities[0]);
 
 // Layout of the random walk generator. Capability slots sit in the conventional list area, extended slots in
-// the extended area; both are dword aligned. Resizable BAR current sizes stay below the shift limit (see
-// RandomWalkConfig), so no sampled case reaches the undefined C++ shift.
+// the extended area; both are dword aligned.
 constexpr uint32_t ConventionalListFirst = 0x40;
 constexpr uint32_t ConventionalListLast = 0xfc;
 constexpr uint32_t ExtendedListFirst = 0x100;
@@ -53,11 +52,10 @@ constexpr uint32_t ExtendedListLast = 0xffc;
 constexpr unsigned MaximumConventionalSlots = 6;
 constexpr unsigned MaximumExtendedSlots = 8;
 // The device controls the 6-bit current-size field. Values 0 to 43 print a size; 44 to 63 print the raw field
-// (see FormatResizableBarCapability in hw_inventory_format.h), so the walks sample all 64 values.
+// (see FormatResizableBarCapability in hw_inventory_format.h). The walks draw from the whole range, and one
+// fixed scenario per value makes sure the golden records every one.
 constexpr uint32_t ResizableBarCurrentSizeValues = 64;
-// Fixed resizable BAR fields the corpus always records: the last size, the first raw field, the last raw field.
-constexpr uint32_t ResizableBarFixedFields[] = {43, 44, 63};
-// Long forward chains: one more slot than the C++ visit limit (96), so the walk stops at the limit.
+// Long forward chains: more slots than the C++ visit limit (96), so the walk stops at the limit.
 constexpr unsigned LongChainSlots = 100;
 constexpr uint32_t ExtendedChainStep = 16;
 constexpr uint32_t ResizableBarMaximumEntries = 6;
@@ -221,12 +219,12 @@ void ForEachResumeScenario(Visit visit) {
     visit(Scenario{"", 40, {Call{cases[0].config, cases[0].extended}}});
     visit(Scenario{"", 0, {Call{cases[0].config, cases[0].extended}}});
 
-    // The fixed resizable BAR fields: one extended space per field, in a fresh text.
-    for (const uint32_t field : ResizableBarFixedFields) {
+    // Every resizable BAR current-size field: one extended space per value, in a text that holds all of it.
+    for (uint32_t field = 0; field < ResizableBarCurrentSizeValues; ++field) {
         Config config{};
         config[ExtendedListFirst / 4] = 0x00010015;  // resizable BAR, version 1, no next
         config[(ExtendedListFirst + 4) / 4] = 0x3ff0;  // supported sizes
-        config[(ExtendedListFirst + 8) / 4] = (1u << 5) | (field << 8);  // one bar, current size field
+        config[(ExtendedListFirst + 8) / 4] = (1u << ResizableBarCountShift) | (field << ResizableBarCurrentSizeShift);  // one bar
         visit(Scenario{"rebar field " + std::to_string(field) + ": ", FullBuffer, {Call{config, true}}});
     }
 
