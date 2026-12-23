@@ -73,7 +73,7 @@ extern bool g_raceUnmapAfterCheck;
 extern unsigned g_racedUnmaps;
 // Called after a successful UserBufferWritable: a sibling thread that rewrites
 // memory between the check and the use.
-extern void (*g_afterWritableCheckHook)();
+extern void (*g_afterWritableCheckHook)(uint64_t checkedAddress);
 // Text of every SerialPrintf while capture is on (truncated at the end).
 extern bool g_captureSerial;
 extern char g_serialText[1024];

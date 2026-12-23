@@ -24,7 +24,7 @@ unsigned g_refusedKernelCopies;
 void (*g_userCopyHook)(uint64_t,uint64_t,bool);
 void (*g_wakeHook)(brook::Process*);
 bool g_raceUnmapAfterCheck;
-void (*g_afterWritableCheckHook)();
+void (*g_afterWritableCheckHook)(uint64_t checkedAddress);
 bool g_captureSerial;
 char g_serialText[1024];
 unsigned g_racedUnmaps;
@@ -160,7 +160,7 @@ bool UserBufferReadable(uint64_t address,uint64_t length) {
 }
 bool UserBufferWritable(uint64_t address,uint64_t length) {
     if(!harness::InArena(address,length,Access::ReadWrite))return harness::Refuse(address);
-    if(harness::g_afterWritableCheckHook)harness::g_afterWritableCheckHook();
+    if(harness::g_afterWritableCheckHook)harness::g_afterWritableCheckHook(address);
     return RaceAfterCheck(address,length);
 }
 uint64_t CopyFromUserBytes(void* destination,uint64_t source,uint64_t length) {

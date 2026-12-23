@@ -91,8 +91,12 @@ static void RecvMsg() {
 // recvmsg on a stream used to read each iovec twice: once to check it and once
 // to receive. A second thread could change the address in between, and AF_UNIX
 // took any address in the kernel half for a trusted kernel buffer.
-static uint64_t g_racedVector,g_racedTarget;
-static void RetargetVector() { *reinterpret_cast<uint64_t*>(g_racedVector)=g_racedTarget; }
+static uint64_t g_racedVector,g_racedBuffer,g_racedTarget;
+// Only the check of the buffer itself opens the window. sys_recvmsg checks the
+// message header first; a change made then is an ordinary, valid new address.
+static void RetargetVector(uint64_t checkedAddress) {
+    if(checkedAddress==g_racedBuffer)*reinterpret_cast<uint64_t*>(g_racedVector)=g_racedTarget;
+}
 static void RecvMsgUsesTheCheckedVector() {
     Begin();
     auto* proc=CurrentProcess();
@@ -113,7 +117,7 @@ static void RecvMsgUsesTheCheckedVector() {
     brook::LinuxMsgHdr message{};
     message.msg_iov=reinterpret_cast<decltype(message.msg_iov)>(vectors);message.msg_iovlen=1;
     Put(header,message);
-    g_racedVector=vectors;g_racedTarget=other;g_afterWritableCheckHook=RetargetVector;
+    g_racedVector=vectors;g_racedBuffer=checked;g_racedTarget=other;g_afterWritableCheckHook=RetargetVector;
     CHECK(brook::sys_recvmsg(5,header,0,0,0,0)==8);
     g_afterWritableCheckHook=nullptr;
     CHECK(Get<Vector>(vectors).base==other); // the race did happen
