@@ -27,7 +27,7 @@ def run(files):
 def main():
     reference = '#include "../../tests/rust_parity/reference/brkvol_ext2_format.h"\n'
     # Each guarded tree must reject a reference include, in both quote styles.
-    for rel in ("src/kernel/src/cryptvol.cpp", "src/drivers/x.cpp", "src/bootloader/b.cpp", "tools/t.cpp"):
+    for rel in ("src/kernel/src/cryptvol.cpp", "src/drivers/x.cpp", "src/bootloader/b.cpp", "src/shared/s.h", "tools/t.cpp"):
         errors = run({rel: "#include <stdint.h>\n" + reference})
         assert len(errors) == 1 and errors[0].startswith(rel + ":2:"), (rel, errors)
     errors = run({"src/kernel/src/y.h": "#include <reference/brkvol_ext2_format.h>\n"})

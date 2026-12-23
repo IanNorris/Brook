@@ -201,7 +201,7 @@ def check_manifest(path, root, errors):
 # Test-only C++ reference copies (src/tests/rust_parity/reference, decision 23 Dec) must never reach the
 # shipped code: no kernel, driver, bootloader or tool source may include one.
 REFERENCE_INCLUDE = re.compile(r'^\s*#\s*include\s*["<]([^">]*\breference/[^">]*)[">]', re.M)
-REFERENCE_GUARDED_TREES = ("src/kernel", "src/drivers", "src/bootloader", "tools")
+REFERENCE_GUARDED_TREES = ("src/kernel", "src/drivers", "src/bootloader", "src/shared", "tools")
 REFERENCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hh", ".hpp", ".inc"}
 
 
