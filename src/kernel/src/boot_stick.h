@@ -38,13 +38,18 @@ int BootStickReconcileGlassKeep(uint64_t expected, bool desktop=false);
 // usbN index of the disk holding the loader's boot partition, or -1.
 struct Device;
 Device* BootStickPartition(int* refusal=nullptr);
-// Managed discovery uses the loader handoff before publishing any alias.
-struct GptBootIdentity;
-struct GptBootMatch;
-enum class GptBootScanResult;
-GptBootScanResult BootStickScanManagedBoot(const GptBootIdentity& identity,GptBootMatch& match);
-bool BootStickManagedIdentity(GptBootIdentity& identity);
-void BootStickPublishManagedPartition(Device* partition);
+// USB system boot (/etc/usb-system) only. Finds the disk the firmware loaded
+// this boot from among usb0..usb99 (boot_volume_scan.h), registers its boot
+// partition alias and makes that the one answer of BootStickPartition for the
+// rest of the boot. requiredSectors: BootVolumeIdentity. Runs once, before the
+// scheduler starts, so no USB disk can appear while it looks.
+enum class BootVolumeResult : uint8_t;
+BootVolumeResult BootStickIdentifyManagedDisk(uint64_t requiredSectors);
+// After a refusal: names the disks involved and what to do, on the console.
+void BootStickExplainRefusal(BootVolumeResult result);
+// The scan could not call this disk unrelated: it carries the boot identity or
+// did not answer. Nothing may mount or write it as an ordinary stick.
+bool BootStickDiskWithheld(const Device* disk);
 // Matches xHCI storage names, usb0 through usb99.
 inline unsigned BootStickUsbDiskName(unsigned index,char* name) {
     name[0]='u';name[1]='s';name[2]='b';

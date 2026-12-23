@@ -26,6 +26,7 @@
 #include "memory/virtual_memory.h"
 #include "memory/heap.h"
 #include "boot_timing_runtime.h"
+#include "boot_volume_scan.h"
 #include "boot_protocol/boot_protocol.h"
 #include "device.h"
 #include "fatfs_glue.h"
@@ -69,6 +70,10 @@ int32_t g_lastRefusal = 0;
 uint32_t g_runningLocation = 0; // where ARM last found the running pair
 Device* g_partition = nullptr;
 Device* g_managedBootPartition = nullptr;
+constexpr uint32_t kUsbDiskNames = 100; // usb0..usb99, as the xHCI driver names them
+Device* g_scanned[kUsbDiskNames];
+BootDiskVerdict g_verdicts[kUsbDiskNames];
+uint32_t g_scannedDisks = 0;
 uint8_t g_pdrv = 0xff;
 BootStick g_stick{};
 BootCatalogHandoff g_catalog{};
@@ -95,6 +100,8 @@ void Hex(char* out, const uint8_t* bytes, unsigned count)
 }
 
 // Exactly one registered USB GPT partition must carry the loader's identity.
+// A USB system boot settled that at startup. A stick plugged in later never
+// takes part, and an unplugged boot disk is never replaced by another one.
 Device* FindPartition(int* code)
 {
     Device* found = nullptr;
@@ -256,15 +263,6 @@ int SetWindow(bool open)
     if (open) {
         window.start = g_stick.firstLba * 512; window.length = g_stick.sectors * 512;
         if (!UsbSystemAllowsBootUpdates(parent, window.start, window.length)) return -30;
-        // Recheck the read-only inventory before reopening a managed boot
-        // update window. Hotplug or a newly ambiguous GUID cannot borrow it.
-        if(UsbSystemRequested()) {
-            GptBootIdentity identity{};
-            GptBootMatch match{};
-            if(!BootStickManagedIdentity(identity) ||
-               BootStickScanManagedBoot(identity,match)!=GptBootScanResult::Match ||
-               match.parent!=parent)return -30;
-        }
     }
     return parent->ops->ioctl(parent, DEVICE_IOCTL_WRITE_WINDOW, &window);
 }
@@ -571,51 +569,54 @@ void BootStickConfigure()
                 static_cast<unsigned long>(g_catalog.trial));
 }
 
-bool BootStickManagedIdentity(GptBootIdentity& identity)
+BootVolumeResult BootStickIdentifyManagedDisk(uint64_t requiredSectors)
 {
-    identity={};
-    if(!g_stickPresent || !g_stick.volumeValid)return false;
-    __builtin_memcpy(identity.guid,g_stick.partitionGuid,16);
-    identity.entry=g_stick.partitionNumber;
-    identity.first=g_stick.firstLba;
-    identity.sectors=g_stick.sectors;
-    return true;
+    if (!g_stickPresent || !g_stick.volumeValid) return BootVolumeResult::Unavailable;
+    BootVolumeIdentity identity{};
+    __builtin_memcpy(identity.guid, g_stick.partitionGuid, sizeof(identity.guid));
+    identity.entry = g_stick.partitionNumber;
+    identity.firstLba = g_stick.firstLba;
+    identity.sectors = g_stick.sectors;
+    const uint64_t bootEnd = identity.firstLba > ~uint64_t{0} - identity.sectors ? ~uint64_t{0} :
+                             identity.firstLba + identity.sectors;
+    identity.requiredSectors = requiredSectors > bootEnd ? requiredSectors : bootEnd;
+    g_scannedDisks = 0;
+    for (uint32_t i = 0; i < kUsbDiskNames; ++i) {
+        char name[8];
+        BootStickUsbDiskName(i, name);
+        if (Device* disk = DeviceFind(name)) g_scanned[g_scannedDisks++] = disk;
+    }
+    BootVolumeMatch match{};
+    const auto result = BootVolumeScan(identity, g_scanned, g_scannedDisks, ApicTickCount, g_verdicts, match);
+    if (result != BootVolumeResult::Match) return result;
+    g_managedBootPartition = GptRegisterEntry(match.disk, identity.entry, match.entry);
+    return g_managedBootPartition ? result : BootVolumeResult::Unavailable;
 }
 
-GptBootScanResult BootStickScanManagedBoot(const GptBootIdentity& identity,GptBootMatch& match)
+void BootStickExplainRefusal(BootVolumeResult result)
 {
-    Device* candidates[100]{};
-    uint32_t count=0;
-    for(uint32_t i=0;i<100;++i) {
-        char name[8];
-        BootStickUsbDiskName(i,name);
-        if(auto* candidate=DeviceFind(name))candidates[count++]=candidate;
+    const bool ambiguous = result == BootVolumeResult::Ambiguous;
+    if (!ambiguous && result != BootVolumeResult::Unanswered) return;
+    for (uint32_t i = 0; i < g_scannedDisks; ++i) {
+        const bool silent = g_verdicts[i] == BootDiskVerdict::Unanswered;
+        if (g_verdicts[i] == BootDiskVerdict::Unrelated || silent == ambiguous) continue;
+        const uint64_t gigabytes = DeviceBlockCount(g_scanned[i]) * DeviceBlockSize(g_scanned[i]) / 1000000000;
+        if (ambiguous) KPrintf("usb-system: %s (%lu GB) carries the identity of the boot disk\n",
+                               g_scanned[i]->name, static_cast<unsigned long>(gigabytes));
+        else KPrintf("usb-system: %s (%lu GB) does not answer\n",
+                     g_scanned[i]->name, static_cast<unsigned long>(gigabytes));
     }
-    auto result=GptSelectManagedBoot(identity,candidates,count,match);
-    if(result!=GptBootScanResult::Match)return result;
-    // The scan is read-only, but device enumeration must not have changed
-    // while those reads were in flight.
-    uint32_t checked=0;
-    for(uint32_t i=0;i<100;++i) {
-        char name[8];
-        BootStickUsbDiskName(i,name);
-        if(auto* candidate=DeviceFind(name)) {
-            if(checked==count || candidate!=candidates[checked++]) {
-                match={};
-                return GptBootScanResult::Indeterminate;
-            }
-        }
-    }
-    if(checked!=count) {
-        match={};
-        return GptBootScanResult::Indeterminate;
-    }
-    return result;
+    if (ambiguous) KPuts("usb-system: A copy of the boot disk is plugged in, so Brook cannot tell which disk is the real one. "
+                         "Unplug the copy and restart.\n");
+    else KPuts("usb-system: A disk that does not answer could be the real boot disk. "
+               "Unplug it and restart.\n");
 }
 
-void BootStickPublishManagedPartition(Device* partition)
+bool BootStickDiskWithheld(const Device* disk)
 {
-    g_managedBootPartition=partition;
+    for (uint32_t i = 0; i < g_scannedDisks; ++i)
+        if (g_scanned[i] == disk) return g_verdicts[i] != BootDiskVerdict::Unrelated;
+    return false;
 }
 
 Device* BootStickPartition(int* refusal)

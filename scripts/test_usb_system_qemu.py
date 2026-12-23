@@ -501,9 +501,8 @@ def check_refused_identities(args, system, fallback):
             run(*sfdisk, option, system, "2", original)
     header_at, header, entries_at, entries = write_disagreeing_backup_gpt(system)
     try:
-        # Discovery now checks both GPT copies before admitting any P1 alias.
         _, results["gpt-copy-disagreement"] = check_refusal(
-            args, system, fallback, "gpt-copy-disagreement", "boot-volume-scan", -19)
+            args, system, fallback, "gpt-copy-disagreement", "gpt-identity", -22)
     finally:
         with system.open("r+b") as disk:
             disk.seek(entries_at)

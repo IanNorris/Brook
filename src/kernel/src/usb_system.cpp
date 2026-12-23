@@ -14,6 +14,7 @@
 #include "block_write_leases.h"
 #include "boot_features.h"
 #include "boot_stick.h"
+#include "boot_volume_scan.h"
 #include "../../shared/brook_boot_stick.h"
 #include "device.h"
 #include "ext2_vfs.h"
@@ -240,6 +241,15 @@ bool Fail(const char* stage,int error) {
     SerialPrintf("USB_SYSTEM_MAINTENANCE stage=%s error=%d\n",stage,error);
     KPrintf("usb-system: %s (%d). Desktop stopped. Check the system SSD from the host.\n",stage,error);
     return false;
+}
+
+const char* BootVolumeStage(BootVolumeResult result) {
+    switch(result) {
+    case BootVolumeResult::Ambiguous:return "boot-volume-ambiguous";
+    case BootVolumeResult::Unanswered:return "boot-volume-scan";
+    case BootVolumeResult::Damaged:return "gpt-identity";
+    default:return "boot-volume";
+    }
 }
 
 bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint64_t first,uint64_t count,
@@ -905,31 +915,23 @@ bool UsbSystemBoot(uint8_t* nextDrive) {
     UsbEncryptedBootKeyGuard clearBootKey{KernelBootVolumeKey()};
 #endif
     auto phase=MountClockNs();
+    // Identify the boot disk even when the record is unusable: the refusal must
+    // not leave that disk to the volume manager as an ordinary stick.
+    const auto selection=BootStickIdentifyManagedDisk(boot.parsed?record.first+record.sectors:0);
     if(!boot.parsed || !nextDrive)return Fail("record",-22);
-    GptBootIdentity identity{};
-    if(!BootStickManagedIdentity(identity))return Fail("boot-volume",-19);
-    GptBootMatch match{};
-    const auto selection=BootStickScanManagedBoot(identity,match);
-    if(selection==GptBootScanResult::Indeterminate)return Fail("boot-volume-scan",-19);
-    if(selection==GptBootScanResult::Ambiguous)return Fail("boot-volume-ambiguous",-19);
-    if(selection!=GptBootScanResult::Match)return Fail("boot-volume",-19);
-    auto* parent=match.parent;
-    const auto* bootGuid=identity.guid;
-    const uint32_t bootEntry=identity.entry;
-    const uint64_t bootFirst=identity.first,bootSectors=identity.sectors;
-    // Validate the selected whole disk and P2 before publishing the only
-    // managed alias. Failed or ambiguous discovery leaves no alias to rediscover.
-    if(!ValidateGpt(parent,bootGuid,bootEntry,bootFirst,bootSectors))return Fail("gpt-identity",-22);
-    if(!DeviceIsRegistered(parent))return Fail("boot-volume-scan",-19);
-    auto* bootPartition=GptRegisterEntry(parent,bootEntry,match.entry);
-    if(!bootPartition)return Fail("boot-volume",-19);
-    BootStickPublishManagedPartition(bootPartition);
-    boot.disk=BootStickDiskIndex();
-    if(boot.disk<0) {
-        BootStickPublishManagedPartition(nullptr);
-        DeviceUnregister(bootPartition);
-        return Fail("boot-volume",-19);
+    if(selection!=BootVolumeResult::Match) {
+        BootStickExplainRefusal(selection);
+        return Fail(BootVolumeStage(selection),selection==BootVolumeResult::Damaged?-22:-19);
     }
+    auto* bootPartition=BootStickPartition();
+    auto* parent=PartitionParentDevice(bootPartition);
+    boot.disk=BootStickDiskIndex();
+    uint8_t bootGuid[16];
+    uint32_t bootEntry;
+    uint64_t bootFirst,bootSectors;
+    if(!parent || boot.disk<0 || !PartitionGptIdentity(bootPartition,bootGuid,&bootEntry,&bootFirst,&bootSectors))
+        return Fail("boot-volume",-19);
+    if(!ValidateGpt(parent,bootGuid,bootEntry,bootFirst,bootSectors))return Fail("gpt-identity",-22);
     disk=parent;
     bootWindow={bootFirst*512,bootSectors*512};
     systemWindow={record.first*512,record.sectors*512};

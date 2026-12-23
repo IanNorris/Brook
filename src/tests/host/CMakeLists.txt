@@ -464,6 +464,10 @@ add_test(NAME test_usb_uas_recovery_stress COMMAND test_usb_uas_recovery stress)
 set_tests_properties(test_usb_uas_recovery_stress PROPERTIES LABELS stress TIMEOUT 600)
 add_host_test(test_usb_system)
 target_sources(test_usb_system PRIVATE "${BROOK_ROOT}/src/kernel/src/gpt.cpp")
+add_host_test(test_boot_volume_scan "${BROOK_ROOT}/src/kernel/src/boot_volume_scan.cpp")
+target_compile_options(test_boot_volume_scan PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared/inc_km")
+set_tests_properties(test_boot_volume_scan PROPERTIES TIMEOUT 15)
 add_host_test(test_debug_pairing_desktop
     "${BROOK_ROOT}/src/kernel/src/debug_pairing_desktop.cpp"
     "${BROOK_ROOT}/src/kernel/src/debug_pairing_sheet.cpp"

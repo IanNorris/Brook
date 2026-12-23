@@ -9,9 +9,6 @@
 #include <cassert>
 #include <cstring>
 #include <cstdio>
-#include <cstdlib>
-#include <initializer_list>
-#include <utility>
 
 using namespace brook;
 
@@ -22,53 +19,6 @@ constexpr char good[]=
 
 void Store64(uint8_t* out,uint64_t value) {
     for(unsigned i=0;i<8;++i)out[i]=value>>(i*8);
-}
-
-void Store32(uint8_t* out,uint32_t value) {
-    for(unsigned i=0;i<4;++i)out[i]=value>>(i*8);
-}
-
-struct ScanDisk {
-    static constexpr uint64_t Sectors=8192;
-    uint8_t mbr[512]{},primary[512]{},backup[512]{},entries[512]{},backupEntries[512]{};
-    uint64_t failOffset=~uint64_t{0};
-    int failResult=-5;
-    unsigned reads=0;
-};
-unsigned registeredAliases=0;
-bool failScanAllocation=false;
-
-void Entry(uint8_t* entry,const uint8_t (&type)[16],const uint8_t (&guid)[16],
-           uint64_t first,uint64_t sectors,const char* name);
-
-void RefreshCopies(ScanDisk& disk) {
-    std::memcpy(disk.backupEntries,disk.entries,sizeof(disk.entries));
-    const uint32_t crc=StrictCrc32(disk.entries,sizeof(disk.entries));
-    for(auto* header:{disk.primary,disk.backup}) {
-        Store32(header+88,crc);
-        Store32(header+16,StrictCrc32(header,92,true));
-    }
-}
-
-void MakeGpt(ScanDisk& disk,const uint8_t (&guid)[16],uint32_t index=1,
-             uint64_t first=2048,uint64_t count=1024) {
-    disk={};
-    disk.mbr[510]=0x55;disk.mbr[511]=0xaa;
-    disk.mbr[446+4]=0xee;Store32(disk.mbr+446+8,1);Store32(disk.mbr+446+12,ScanDisk::Sectors-1);
-    auto header=[&](uint8_t* h,bool backup) {
-        std::memcpy(h,"EFI PART",8);
-        Store32(h+8,0x10000);Store32(h+12,92);
-        Store64(h+24,backup?ScanDisk::Sectors-1:1);
-        Store64(h+32,backup?1:ScanDisk::Sectors-1);
-        Store64(h+40,34);Store64(h+48,ScanDisk::Sectors-34);
-        h[56]=1;
-        Store64(h+72,backup?ScanDisk::Sectors-2:2);
-        Store32(h+80,4);Store32(h+84,128);
-    };
-    header(disk.primary,false);header(disk.backup,true);
-    const uint8_t type[16]={1};
-    Entry(disk.entries+(index-1)*128,type,guid,first,count,"BROOKBOOT");
-    RefreshCopies(disk);
 }
 
 void CheckTransportPolicy() {
@@ -162,116 +112,6 @@ void CheckPairingBacking() {
     fence.result = -95;
     assert(!checked.Available(true, true, true, false, false));
     assert(fence.calls == 3);
-}
-
-void CheckBootScan() {
-    static const BlockDeviceOps ops{
-        .read=[](Device* d,uint64_t offset,void* buf,uint64_t len) {
-            auto& disk=*static_cast<ScanDisk*>(d->priv);
-            ++disk.reads;
-            const uint8_t* data=nullptr;
-            if(offset==0)data=disk.mbr;
-            else if(offset==512)data=disk.primary;
-            else if(offset==1024)data=disk.entries;
-            else if(offset==(ScanDisk::Sectors-1)*512)data=disk.backup;
-            else if(offset==(ScanDisk::Sectors-2)*512)data=disk.backupEntries;
-            assert(data && len==512);
-            if(offset==disk.failOffset) {
-                if(disk.failResult>0)std::memcpy(buf,data,disk.failResult);
-                return disk.failResult;
-            }
-            std::memcpy(buf,data,len);
-            return int(len);
-        },
-        .write=[](Device*,uint64_t,const void*,uint64_t)->int {assert(false);return -30;},
-        .ioctl=nullptr,.close=nullptr,
-        .block_count=[](Device*)->uint64_t {return ScanDisk::Sectors;},
-        .block_size=[](Device*)->uint32_t {return 512;},
-    };
-    const uint8_t guid[16]={2},foreign[16]={3},type[16]={1};
-    GptBootIdentity identity{};
-    std::memcpy(identity.guid,guid,16);
-    identity.entry=1;identity.first=2048;identity.sectors=1024;
-    ScanDisk decoy,selected;
-    Device first{reinterpret_cast<const DeviceOps*>(&ops),"usb0",DeviceType::Block,&decoy};
-    Device second{reinterpret_cast<const DeviceOps*>(&ops),"usb1",DeviceType::Block,&selected};
-    Device* candidates[]={&first,&second};
-    using Result=GptBootScanResult;
-    GptBootMatch match{};
-    auto scan=[&](Result expected) {
-        const unsigned before=registeredAliases;
-        assert(GptSelectManagedBoot(identity,candidates,2,match)==expected);
-        assert(registeredAliases==before);
-        if(expected==Result::Match)assert(match.parent==&second && !std::memcmp(match.entry+16,guid,16));
-        else assert(!match.parent && StrictAllZero(match.entry,sizeof(match.entry)));
-    };
-    MakeGpt(decoy,foreign);MakeGpt(selected,guid);
-    scan(Result::Match); // Same-label foreign disk enumerated before correct disk.
-    assert(decoy.reads==5 && selected.reads==5);
-    std::swap(candidates[0],candidates[1]);
-    scan(Result::Match);
-    std::swap(candidates[0],candidates[1]);
-
-    // Entire foreign inventory must rule out the GUID, irrespective of label/extent.
-    MakeGpt(decoy,guid);scan(Result::Ambiguous);
-    MakeGpt(decoy,guid,2);scan(Result::Ambiguous);
-    MakeGpt(decoy,guid,1,4096);scan(Result::Ambiguous);
-    MakeGpt(decoy,foreign);
-    MakeGpt(selected,guid,2);scan(Result::Missing);
-    MakeGpt(selected,guid,1,4096);scan(Result::Missing);
-    MakeGpt(selected,foreign);scan(Result::Missing);
-    MakeGpt(selected,guid);
-
-    // Validated ordinary MBR only, with both physical GPT header locations absent.
-    decoy={};decoy.mbr[510]=0x55;decoy.mbr[511]=0xaa;
-    decoy.mbr[446+4]=0x83;Store32(decoy.mbr+446+8,2048);Store32(decoy.mbr+446+12,1024);
-    scan(Result::Match);
-    std::memcpy(decoy.backup,"EFI PART",8);scan(Result::Indeterminate);
-    decoy={};scan(Result::Indeterminate);
-    MakeGpt(decoy,foreign);
-    decoy.mbr[462+4]=0x83;Store32(decoy.mbr+462+8,2048);Store32(decoy.mbr+462+12,1024);
-    scan(Result::Indeterminate); // Unsupported hybrid is never excluded by label.
-
-    for(uint64_t offset:{uint64_t(0),uint64_t(512),uint64_t(1024),
-                         (ScanDisk::Sectors-2)*512,(ScanDisk::Sectors-1)*512}) {
-        MakeGpt(decoy,foreign);decoy.failOffset=offset;scan(Result::Indeterminate);
-        decoy.failResult=511;scan(Result::Indeterminate);
-        MakeGpt(decoy,foreign);
-        MakeGpt(selected,guid);selected.failOffset=offset;scan(Result::Indeterminate);
-        selected.failResult=511;scan(Result::Indeterminate);
-        MakeGpt(selected,guid);
-    }
-    MakeGpt(decoy,foreign);decoy.backupEntries[127]^=1;scan(Result::Indeterminate);
-    MakeGpt(decoy,foreign);decoy.primary[16]^=1;scan(Result::Indeterminate);
-    MakeGpt(decoy,foreign);decoy.backup[16]^=1;scan(Result::Indeterminate);
-    MakeGpt(decoy,foreign);MakeGpt(selected,guid);
-    selected.entries[127]^=1;scan(Result::Indeterminate);
-    MakeGpt(selected,guid);
-    Entry(selected.entries+128,type,guid,4096,1024,"Duplicate");
-    RefreshCopies(selected);scan(Result::Indeterminate);
-    MakeGpt(selected,guid);
-    Entry(selected.entries+128,type,foreign,2048,1024,"Overlap");
-    RefreshCopies(selected);scan(Result::Indeterminate);
-    MakeGpt(selected,guid);
-    failScanAllocation=true;scan(Result::Indeterminate);failScanAllocation=false;
-
-    const auto goodIdentity=identity;
-    const unsigned priorReads=decoy.reads+selected.reads;
-    identity.entry=2;scan(Result::Missing);
-    identity=goodIdentity;identity.sectors=0;scan(Result::Missing);
-    identity=goodIdentity;identity.first=~uint64_t{0};scan(Result::Missing);
-    identity={};scan(Result::Missing);
-    assert(decoy.reads+selected.reads==priorReads);
-    identity=goodIdentity;scan(Result::Match);
-    // Only the caller of a successful inventory may publish the selected P1.
-    const unsigned before=registeredAliases;
-    auto* partition=GptRegisterEntry(match.parent,identity.entry,match.entry);
-    assert(partition && registeredAliases==before+1);
-    assert(!std::strcmp(partition->name,"usb1p1") && PartitionParentDevice(partition)==&second);
-    uint8_t actualGuid[16]{};uint32_t actualEntry=0;uint64_t actualFirst=0,actualSectors=0;
-    assert(PartitionGptIdentity(partition,actualGuid,&actualEntry,&actualFirst,&actualSectors));
-    assert(!std::memcmp(actualGuid,guid,16) && actualEntry==1 &&
-           actualFirst==identity.first && actualSectors==identity.sectors);
 }
 
 void Entry(uint8_t* entry,const uint8_t (&type)[16],const uint8_t (&guid)[16],
@@ -403,9 +243,7 @@ bool DeviceGenericRemovable(const Device*) { return false; }
 bool DeviceIsRegisteredGptAlias(Device*) { return false; }
 bool DeviceRegisterGptAlias(Device* device, const DeviceGptAlias&) { return DeviceRegister(device); }
 
-extern "C" bool DeviceRegister(Device*) {++registeredAliases;return true;}
-extern "C" void* kmalloc(uint64_t bytes) {return failScanAllocation?nullptr:std::malloc(bytes);}
-extern "C" void kfree(void* memory) {std::free(memory);}
+extern "C" bool DeviceRegister(Device*) {return true;}
 extern "C" bool DeviceIsRegistered(Device*) {return true;}
 extern "C" int DeviceWrite(Device*,uint64_t,const void*,uint64_t) {return -30;}
 DeviceWriteResult DeviceWriteWithAdmission(Device* dev,uint64_t offset,const void* data,uint64_t length) {
@@ -444,7 +282,6 @@ void CheckFsckPolicy() {
 int main() {
     CheckTransportPolicy();
     CheckPairingBacking();
-    CheckBootScan();
     CheckFsckPolicy();
     UsbSystemRecord record{};
     assert(UsbSystemParse(good,sizeof(good)-1,record));

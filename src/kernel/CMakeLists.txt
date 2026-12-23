@@ -474,6 +474,7 @@ add_executable(kernel
     src/debug_bridge_v3_absent.cpp
     src/boot_status.cpp
     src/boot_stick.cpp
+    src/boot_volume_scan.cpp
     src/boot_modules.cpp
     src/boot_features.cpp
     src/usb_system.cpp
