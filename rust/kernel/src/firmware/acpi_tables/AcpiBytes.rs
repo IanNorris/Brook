@@ -10,18 +10,10 @@ pub const AcpiHeaderLengthOffset: usize = 4;
 pub const AcpiMaximumTableBytes: u32 = 1024 * 1024;
 pub const AcpiMaximumRootBytes: u32 = 64 * 1024;
 pub const AcpiChecksumChunkBytes: u32 = 256;
+pub const MaximumCursorBytes: usize = 128;
 
-pub fn bytes_at<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
-    bytes.get(offset..)?.get(..N)?.try_into().ok()
-}
 pub fn read_u8(bytes: &[u8], offset: usize) -> Option<u8> {
     bytes.get(offset).copied()
-}
-pub fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes_at(bytes, offset)?))
-}
-pub fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes_at(bytes, offset)?))
 }
 pub fn equal(bytes: &[u8], signature: &[u8]) -> bool {
     bytes.get(..signature.len()) == Some(signature)
@@ -54,6 +46,7 @@ pub fn s5_available(pm1a: u16) -> bool {
 /// Normalize only the documented uninitialized MADT bytes.
 pub fn normalize_madt(madt: &mut [u8]) -> bool {
     const EntriesOffset: usize = 44;
+    const EntryHeaderBytes: usize = 2;
     const ChecksumOffset: usize = 9;
     const LocalApicNmi: u8 = 4;
     const NmiEntryBytes: usize = 6;
@@ -73,7 +66,7 @@ pub fn normalize_madt(madt: &mut [u8]) -> bool {
             return false;
         };
         let length = usize::from(length);
-        if length < 2 || length > entries.len() {
+        if length < EntryHeaderBytes || length > entries.len() {
             return false;
         }
         let Some((entry, remaining)) = entries.split_at_mut_checked(length) else {

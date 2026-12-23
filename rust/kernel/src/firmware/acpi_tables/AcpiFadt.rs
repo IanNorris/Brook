@@ -2,6 +2,7 @@
 //! All reads are emitted as requests to the C++ owner of the physical reader.
 #![forbid(unsafe_code)]
 use super::AcpiBytes::*;
+use brook_shared::utilities::byte_order::ByteOrder::{read_u16_le, read_u32_le, read_u64_le};
 
 const FadtLegacyDsdt: u32 = 40;
 const FadtExtendedDsdt: u32 = 140;
@@ -41,6 +42,13 @@ const ResetSupported: u32 = 1 << 10;
 const TimerWide: u32 = 1 << 8;
 const HardwareReduced: u32 = 1 << 20;
 const SystemIo: u8 = 1;
+const WordBytes: u32 = 2;
+const Pm1ControlBytes: u8 = 2;
+const WordPortAlignment: u16 = 2;
+const MinimumResetRevision: u8 = 2;
+const UnspecifiedAccess: u8 = 0;
+const ByteAccess: u8 = 1;
+const WordAccess: u8 = 2;
 const TimerMaximumPort: u64 = 65532;
 const WordMaximumPort: u64 = 65534;
 const ByteMaximumPort: u64 = 65535;
@@ -157,7 +165,7 @@ impl Phase {
             SleepB | LegacyB => (FadtLegacyControlB, DwordBytes),
             SleepLengthField | LegacyLength => (FadtControlLength, 1),
             LegacyFacs => (FadtLegacyFacs, DwordBytes),
-            LegacySci => (FadtSci, 2),
+            LegacySci => (FadtSci, WordBytes),
             LegacySmi => (FadtSmi, DwordBytes),
             LegacyEnable => (FadtEnable, 1),
             LegacyExtended => (FadtExtendedFacs, QwordBytes),
@@ -210,7 +218,7 @@ pub struct AcpiFadtCursor {
     pub control_length: u8,
     pub enable: u8,
 }
-const _: () = assert!(core::mem::size_of::<AcpiFadtCursor>() <= 128);
+const _: () = assert!(core::mem::size_of::<AcpiFadtCursor>() <= MaximumCursorBytes);
 impl AcpiFadtCursor {
     fn stamp(self) -> u64 {
         let mut value = FadtCursorStampSeed;
@@ -261,12 +269,12 @@ impl AcpiFadtCursor {
             return false;
         }
         if matches!(phase, ControlA | ControlB) {
-            if self.control_length != 2 || self.flags & HardwareReduced != 0 {
+            if self.control_length != Pm1ControlBytes || self.flags & HardwareReduced != 0 {
                 return false;
             }
             if phase == ControlB
                 && (self.port_a == 0
-                    || !self.port_a.is_multiple_of(2)
+                    || !self.port_a.is_multiple_of(WordPortAlignment)
                     || u64::from(self.port_a) > WordMaximumPort)
             {
                 return false;
@@ -284,7 +292,7 @@ impl AcpiFadtCursor {
         {
             return false;
         }
-        if phase == LegacyExtended && self.control_length != 2 {
+        if phase == LegacyExtended && self.control_length != Pm1ControlBytes {
             return false;
         }
         if phase == TimerGas && u32::from(self.control_length) != DwordBytes {
@@ -404,7 +412,7 @@ pub fn begin(
     };
     match operation {
         Dsdt if length >= FadtLegacyDsdt + DwordBytes => request(cursor, DsdtLegacy),
-        Reset if revision >= 2 && length >= FadtFlags + ResetFieldsBytes => {
+        Reset if revision >= MinimumResetRevision && length >= FadtFlags + ResetFieldsBytes => {
             request(cursor, ResetFields)
         }
         Reset => refusal(ResetUnavailable),
@@ -418,12 +426,15 @@ pub fn begin(
 fn control_port(legacy: u32, gas: Option<&[u8]>) -> Option<u16> {
     let mut port = u64::from(legacy);
     if let Some(gas) = gas {
-        let address = read_u64(gas, GasAddressOffset)?;
+        let address = read_u64_le(gas, GasAddressOffset)?;
         if address != 0 {
             if read_u8(gas, GasSpaceOffset)? != SystemIo
                 || read_u8(gas, GasWidthOffset)? != WordBitWidth
                 || read_u8(gas, GasBitOffset)? != 0
-                || !matches!(read_u8(gas, GasAccessOffset)?, 0 | 2)
+                || !matches!(
+                    read_u8(gas, GasAccessOffset)?,
+                    UnspecifiedAccess | WordAccess
+                )
                 || (legacy != 0 && port != address)
             {
                 return Option::None;
@@ -431,7 +442,7 @@ fn control_port(legacy: u32, gas: Option<&[u8]>) -> Option<u16> {
             port = address;
         }
     }
-    if port > WordMaximumPort || port % 2 != 0 {
+    if port > WordMaximumPort || port % u64::from(WordPortAlignment) != 0 {
         return Option::None;
     }
     Some(port as u16)
@@ -514,13 +525,13 @@ fn finish_dsdt(address: u64) -> AcpiFadtStep {
     })
 }
 fn reset_answer(bytes: &[u8]) -> AcpiFadtStep {
-    let Some(flags) = read_u32(bytes, 0) else {
+    let Some(flags) = read_u32_le(bytes, 0) else {
         return invalid();
     };
     if flags & ResetSupported == 0 {
         return refusal(ResetUnsupported);
     }
-    let Some(port) = read_u64(bytes, ResetGasOffset + GasAddressOffset) else {
+    let Some(port) = read_u64_le(bytes, ResetGasOffset + GasAddressOffset) else {
         return invalid();
     };
     if read_u8(bytes, ResetGasOffset + GasSpaceOffset) != Some(SystemIo)
@@ -528,7 +539,7 @@ fn reset_answer(bytes: &[u8]) -> AcpiFadtStep {
         || read_u8(bytes, ResetGasOffset + GasBitOffset) != Some(0)
         || !matches!(
             read_u8(bytes, ResetGasOffset + GasAccessOffset),
-            Some(0 | 1)
+            Some(UnspecifiedAccess | ByteAccess)
         )
         || port == 0
         || port > ByteMaximumPort
@@ -547,7 +558,7 @@ fn reset_answer(bytes: &[u8]) -> AcpiFadtStep {
     })
 }
 fn timer_gas(cursor: AcpiFadtCursor, bytes: &[u8]) -> AcpiFadtStep {
-    let Some(extended) = read_u64(bytes, GasAddressOffset) else {
+    let Some(extended) = read_u64_le(bytes, GasAddressOffset) else {
         return invalid();
     };
     let mut port = cursor.value;
@@ -558,7 +569,10 @@ fn timer_gas(cursor: AcpiFadtCursor, bytes: &[u8]) -> AcpiFadtStep {
             Some(TimerShortBitWidth | TimerWideBitWidth)
         )
         && read_u8(bytes, GasBitOffset) == Some(0)
-        && matches!(read_u8(bytes, GasAccessOffset), Some(0 | DwordAccess))
+        && matches!(
+            read_u8(bytes, GasAccessOffset),
+            Some(UnspecifiedAccess | DwordAccess)
+        )
         && extended <= TimerMaximumPort
     {
         port = extended
@@ -587,9 +601,9 @@ pub fn advance(mut cursor: AcpiFadtCursor, succeeded: bool, bytes: &[u8]) -> Acp
     // trusts the table length or a forged cursor to index the lent buffer.
     let value = match length {
         1 => read_u8(bytes, 0).map(u64::from),
-        2 => bytes_at(bytes, 0).map(u16::from_le_bytes).map(u64::from),
-        DwordBytes => read_u32(bytes, 0).map(u64::from),
-        QwordBytes => read_u64(bytes, 0),
+        WordBytes => read_u16_le(bytes, 0).map(u64::from),
+        DwordBytes => read_u32_le(bytes, 0).map(u64::from),
+        QwordBytes => read_u64_le(bytes, 0),
         _ => Some(0),
     };
     let Some(value) = value else { return invalid() };
@@ -640,7 +654,7 @@ pub fn advance(mut cursor: AcpiFadtCursor, succeeded: bool, bytes: &[u8]) -> Acp
             if cursor.flags & HardwareReduced != 0 {
                 return refusal(SleepReduced);
             }
-            if value != 2 {
+            if value != u64::from(Pm1ControlBytes) {
                 return refusal(SleepLength);
             }
             cursor.control_length = value as u8;
@@ -681,7 +695,7 @@ pub fn advance(mut cursor: AcpiFadtCursor, succeeded: bool, bytes: &[u8]) -> Acp
             request(cursor, LegacyLength)
         }
         LegacyLength => {
-            if value != 2 {
+            if value != u64::from(Pm1ControlBytes) {
                 return invalid();
             }
             cursor.control_length = value as u8;

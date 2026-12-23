@@ -230,6 +230,8 @@
 
 #define BrookRustAcpiChecksumChunkBytes 256
 
+#define BrookRustMaximumCursorBytes 128
+
 /*
  Longest argument text accepted, in bytes, not counting a terminating NUL. Every debug command
  arrives in a buffer of 256 bytes that also holds its NUL (`buf` in net.cpp's debug socket poll,

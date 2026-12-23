@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::AcpiBytes::*;
+use brook_shared::utilities::byte_order::ByteOrder::{read_u32_le, read_u64_le};
 
 const RsdpPrefixBytes: u32 = 20;
 const RsdpExtendedBytes: u32 = 36;
@@ -12,6 +13,7 @@ const RsdpRevisionOffset: usize = 15;
 const RsdpRsdtOffset: usize = 16;
 const RsdpLengthOffset: usize = 20;
 const RsdpXsdtOffset: usize = 24;
+const ExtendedRsdpRevision: u8 = 2;
 const CursorStampSeed: u64 = 0x00ac_917a_61c0_0501;
 
 #[repr(C)]
@@ -140,7 +142,7 @@ impl Default for AcpiReaderCursor {
         }
     }
 }
-const _: () = assert!(core::mem::size_of::<AcpiReaderCursor>() <= 128);
+const _: () = assert!(core::mem::size_of::<AcpiReaderCursor>() <= MaximumCursorBytes);
 impl AcpiReaderCursor {
     fn stamp(self) -> u64 {
         let mut value = CursorStampSeed;
@@ -181,7 +183,7 @@ impl AcpiReaderCursor {
             && copy_allowed(self.checksum_at, self.remaining.min(AcpiChecksumChunkBytes))
     }
     fn root_progress_valid(self) -> bool {
-        let Some(length) = read_u32(&self.header, AcpiHeaderLengthOffset) else {
+        let Some(length) = read_u32_le(&self.header, AcpiHeaderLengthOffset) else {
             return false;
         };
         let signature = if self.width == XsdtWidth {
@@ -194,7 +196,7 @@ impl AcpiReaderCursor {
             && self.checksum_progress_valid(self.selected, length)
     }
     fn table_progress_valid(self, operation: AcpiReaderOperation) -> bool {
-        let Some(length) = read_u32(&self.header, AcpiHeaderLengthOffset) else {
+        let Some(length) = read_u32_le(&self.header, AcpiHeaderLengthOffset) else {
             return false;
         };
         header_length_valid(length)
@@ -215,7 +217,7 @@ impl AcpiReaderCursor {
             Initialize if self.state == AcpiReaderState::default() => match phase {
                 RsdpPrefix => copy_allowed(self.address, RsdpPrefixBytes),
                 RsdpExtended => {
-                    self.revision >= 2
+                    self.revision >= ExtendedRsdpRevision
                         && self.width == RsdtWidth
                         && copy_allowed(self.address, RsdpExtendedBytes)
                 }
@@ -224,7 +226,7 @@ impl AcpiReaderCursor {
                         && self.checksum_progress_valid(self.address, RsdpPrefixBytes)
                 }
                 ExtendedChecksum => {
-                    self.revision >= 2
+                    self.revision >= ExtendedRsdpRevision
                         && matches!(self.width, RsdtWidth | XsdtWidth)
                         && (RsdpExtendedBytes..=RsdpMaximumBytes).contains(&self.checksum_total)
                         && self.checksum_progress_valid(self.address, self.checksum_total)
@@ -432,12 +434,12 @@ fn checksum_answer(
         };
     }
     match phase {
-        RsdpChecksum if cursor.revision >= 2 => {
+        RsdpChecksum if cursor.revision >= ExtendedRsdpRevision => {
             request(cursor, RsdpExtended, cursor.address, RsdpExtendedBytes)
         }
         RsdpChecksum | ExtendedChecksum => root_request(cursor),
         RootChecksum => {
-            let Some(length) = read_u32(&cursor.header, AcpiHeaderLengthOffset) else {
+            let Some(length) = read_u32_le(&cursor.header, AcpiHeaderLengthOffset) else {
                 return invalid();
             };
             let Some(count) = root_count(length, cursor.width) else {
@@ -490,7 +492,7 @@ pub fn advance(mut cursor: AcpiReaderCursor, succeeded: bool, bytes: &[u8]) -> A
             }
             let (Some(revision), Some(rsdt)) = (
                 read_u8(bytes, RsdpRevisionOffset),
-                read_u32(bytes, RsdpRsdtOffset),
+                read_u32_le(bytes, RsdpRsdtOffset),
             ) else {
                 return invalid();
             };
@@ -501,8 +503,8 @@ pub fn advance(mut cursor: AcpiReaderCursor, succeeded: bool, bytes: &[u8]) -> A
         }
         RsdpExtended => {
             let (Some(length), Some(xsdt)) = (
-                read_u32(bytes, RsdpLengthOffset),
-                read_u64(bytes, RsdpXsdtOffset),
+                read_u32_le(bytes, RsdpLengthOffset),
+                read_u64_le(bytes, RsdpXsdtOffset),
             ) else {
                 return invalid();
             };
@@ -516,7 +518,7 @@ pub fn advance(mut cursor: AcpiReaderCursor, succeeded: bool, bytes: &[u8]) -> A
             start_checksum(cursor, ExtendedChecksum, cursor.address, length)
         }
         RootHeader => {
-            let Some(length) = read_u32(bytes, AcpiHeaderLengthOffset) else {
+            let Some(length) = read_u32_le(bytes, AcpiHeaderLengthOffset) else {
                 return invalid();
             };
             let signature = if cursor.width == XsdtWidth {
@@ -542,9 +544,9 @@ pub fn advance(mut cursor: AcpiReaderCursor, succeeded: bool, bytes: &[u8]) -> A
                 return invalid();
             }
             let address = if cursor.state.entry_bytes == RsdtWidth {
-                read_u32(bytes, 0).map(u64::from)
+                read_u32_le(bytes, 0).map(u64::from)
             } else {
-                read_u64(bytes, 0)
+                read_u64_le(bytes, 0)
             };
             let Some(address) = address else {
                 return invalid();
@@ -559,7 +561,7 @@ pub fn advance(mut cursor: AcpiReaderCursor, succeeded: bool, bytes: &[u8]) -> A
             if !succeeded {
                 return missing_table(cursor);
             }
-            let Some(length) = read_u32(bytes, AcpiHeaderLengthOffset) else {
+            let Some(length) = read_u32_le(bytes, AcpiHeaderLengthOffset) else {
                 return missing_table(cursor);
             };
             if !header_length_valid(length)
