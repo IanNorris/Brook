@@ -1313,11 +1313,16 @@ int NetSendIpv4(uint32_t dstIp, uint8_t proto, const void* payload, uint32_t pay
     return NetSendIpv4From(0, dstIp, proto, payload, payloadLen);
 }
 
+// Datagrams are never fragmented, so one frame bounds the payload.
+static constexpr uint32_t UDP_PAYLOAD_MAX = ETH_MTU - sizeof(Ipv4Header) - sizeof(UdpHeader);
+
 static int NetSendUdpFrom(uint32_t source, uint32_t dstIp, uint16_t srcPort, uint16_t dstPort,
                           const void* data, uint32_t dataLen,uint64_t scope=0)
 {
-    uint32_t udpLen = sizeof(UdpHeader) + dataLen;
-    if (udpLen > ETH_MTU - sizeof(Ipv4Header)) return -3; // no fragmentation: too large
+    // Compare the payload before adding the header: near 4 GiB the sum wraps
+    // to a tiny datagram, and the copy below would run far past buf.
+    if (dataLen > UDP_PAYLOAD_MAX) return -3;
+    const uint32_t udpLen = sizeof(UdpHeader) + dataLen;
 
     alignas(16) uint8_t buf[ETH_MTU];
     auto* udp = reinterpret_cast<UdpHeader*>(buf);

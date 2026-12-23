@@ -125,7 +125,32 @@ static void SharedDescriptions() {
     CHECK(brook::sys_pread64(6,out,1,0,0,0)==1 && brook::OpenFileOffset(reader)==3);
 }
 
+// write(2) on a connected UDP socket cut its 64-bit count to 32 bits, and
+// handed the network stack the program's own address.
+static void UdpWriteSizeAndStaging() {
+    Reset();ResetProcess();g_net=FakeNet{};
+    constexpr int UdpFd=3;
+    auto& entry=CurrentProcess()->fds[UdpFd];
+    entry.type=brook::FdType::Socket;entry.handle=reinterpret_cast<void*>(uintptr_t{1});
+    const uint64_t payload=UserAddress(0);
+    __builtin_memcpy(reinterpret_cast<void*>(payload),"query",5);
+    CHECK(brook::sys_write(UdpFd,payload,5,0,0,0)==5);
+    CHECK(g_net.sends==1 && g_net.sentLength==5 && __builtin_memcmp(g_net.sent,"query",5)==0);
+    // Below sys_write's check of the range: the arena is smaller than 4 GiB,
+    // but a real program can map one small file that many times.
+    constexpr uint64_t FourGiB=uint64_t{1}<<32;
+    CHECK(brook::WriteToFdByType(UdpFd,payload,FourGiB+5)==-brook::EMSGSIZE);
+    CHECK(brook::WriteToFdByType(UdpFd,payload,FourGiB-8)==-brook::EMSGSIZE);
+    CHECK(brook::WriteToFdByType(UdpFd,payload,65508)==-brook::EMSGSIZE);
+    CHECK(g_net.sends==1);
+    // A sibling unmaps the payload after the check: refused, never sent.
+    g_raceUnmapAfterCheck=true;
+    CHECK(brook::sys_write(UdpFd,payload,5,0,0,0)==-brook::EFAULT);
+    CHECK(g_racedUnmaps==1 && g_net.sends==1);
+}
+
 void RunRwTests() {
+    UdpWriteSizeAndStaging();
     SharedDescriptions();
     WriteOnlyRead();
     CookedTtyCountZero();

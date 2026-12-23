@@ -39,6 +39,12 @@ int64_t ReceiveTcpToUserVector(int sockIdx, const iovec* vectors, uint64_t vecto
 // fullLength receives its untruncated size.
 int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source,
                          bool dontwait, bool peek = false, uint32_t* fullLength = nullptr);
+enum class BufferOwner : uint8_t; // syscall_unix_socket.h
+// Send one UDP datagram; destination null means the connected peer. A user
+// payload is staged first, so the network stack only ever reads kernel memory.
+// Returns the length or an errno from the 64-bit length, before any narrowing.
+int64_t SendUdpDatagram(int sockIdx, BufferOwner owner, uint64_t address, uint64_t length,
+                        const SockAddrIn* destination);
 // Linux sockaddr output: copy min(*addrLen, actual) bytes, then store actual.
 int64_t CopySockAddrToUser(uint64_t address, uint64_t addrLen, const void* value, uint32_t actual);
 

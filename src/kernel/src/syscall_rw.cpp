@@ -366,12 +366,9 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
         }
         // UDP: write() requires a prior connect() so the kernel knows the peer.
         // SockSendTo with dest=nullptr falls back to the cached connect address.
-        int ret = SockSendTo(sockIdx,
-                             reinterpret_cast<const void*>(bufAddr),
-                             static_cast<uint32_t>(count),
-                             nullptr);
-        if (ret < 0) return ret == -89 ? -ENOTCONN : ret; // write() needs connect()
-        return static_cast<int64_t>(count);
+        const int64_t sent = SendUdpDatagram(sockIdx, userSource ? BufferOwner::User : BufferOwner::Kernel,
+                                             bufAddr, count, nullptr);
+        return sent == -89 ? -ENOTCONN : sent; // write() needs connect()
     }
 
     // Write to /dev/tty — writes to stdout pipe (rendered by terminal thread)
@@ -577,6 +574,29 @@ int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddr
         result = -EFAULT;
     kfree(staged);
     return result;
+}
+
+// The largest payload an IPv4 UDP datagram can describe:
+// 65535 minus the 20-byte IPv4 and 8-byte UDP headers.
+static constexpr uint64_t UdpDatagramLimit = 65507;
+
+int64_t SendUdpDatagram(int sockIdx, BufferOwner owner, uint64_t address, uint64_t length,
+                        const SockAddrIn* destination)
+{
+    if (length > UdpDatagramLimit) return -EMSGSIZE;
+    const auto size = static_cast<uint32_t>(length);
+    if (owner == BufferOwner::Kernel || !size) {
+        const int result = SockSendTo(sockIdx, reinterpret_cast<const void*>(address), size, destination);
+        return result < 0 ? result : static_cast<int64_t>(length);
+    }
+    KernelOperationGuard operation(ProcessCurrent());
+    auto* staged = static_cast<uint8_t*>(kmalloc(size));
+    if (!staged) return -ENOMEM;
+    int result = -EFAULT;
+    if (CopyFromUser(staged, address, size))
+        result = SockSendTo(sockIdx, staged, size, destination);
+    kfree(staged);
+    return result < 0 ? result : static_cast<int64_t>(length);
 }
 
 int64_t CopySockAddrToUser(uint64_t address, uint64_t addrLen, const void* value, uint32_t actual)

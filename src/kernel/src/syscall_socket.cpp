@@ -478,15 +478,7 @@ int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
         if (addrLenVal < sizeof(SockAddrIn)) return -EINVAL;
         if (!CopyFromUser(&destination, destVal, sizeof(destination))) return -EFAULT;
     }
-    if (lenVal > 65535) return -90; // EMSGSIZE
-    auto* payload = static_cast<uint8_t*>(kmalloc(lenVal ? lenVal : 1));
-    if (!payload) return -ENOMEM;
-    if (lenVal && !CopyFromUser(payload, bufVal, lenVal)) { kfree(payload); return -EFAULT; }
-    int ret = SockSendTo(sockIdx, payload, static_cast<uint32_t>(lenVal),
-                          destVal ? &destination : nullptr);
-    kfree(payload);
-    if (ret < 0) return ret; // SockSendTo reports a datagram errno
-    return static_cast<int64_t>(lenVal);
+    return SendUdpDatagram(sockIdx, BufferOwner::User, bufVal, lenVal, destVal ? &destination : nullptr);
 }
 
 int64_t sys_recvfrom(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,

@@ -2384,6 +2384,12 @@ int main() {
         udpTransmitResult=-1;assert(SockSendTo(u,datagram,1,nullptr)==-101);
         udpTransmitResult=0;
         assert(SockSendTo(u,datagram,1473,nullptr)==-90); // 1481-byte UDP payload: no fragmentation
+        // Adding the 8-byte header to these lengths wraps 32 bits to 0 and to
+        // 7: both once passed the size check and copied almost 4 GiB.
+        udpSent=0;
+        assert(SockSendTo(u,datagram,0xfffffff8u,nullptr)==-90);
+        assert(SockSendTo(u,datagram,0xffffffffu,nullptr)==-90);
+        assert(udpSent==0);
         const int unconnected=create(SOCK_DGRAM);
         assert(SockSendTo(unconnected,datagram,1,nullptr)==-89);
         SockClose(unconnected);SockClose(u);
