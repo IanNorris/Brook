@@ -247,6 +247,18 @@ static int64_t SyscallDispatchKlog(Process* proc, const char* name, SyscallFn fn
     return ret;
 }
 
+// A traced program chooses this address, and the call it belongs to may have
+// failed because of it. Printing it directly would read kernel memory into the
+// log, or stop the kernel on an address that is not mapped.
+struct StracePath {
+    char text[256];
+    explicit StracePath(uint64_t address) {
+        if (!address) memcpy(text, "(null)", sizeof("(null)"));
+        else if (CopyUserCStringResult(address, text, sizeof(text)) == -14)
+            memcpy(text, "?", sizeof("?"));
+    }
+};
+
 int64_t SyscallDispatchTraced(uint64_t num, uint64_t a0, uint64_t a1,
                                uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -333,15 +345,13 @@ int64_t SyscallDispatchTraced(uint64_t num, uint64_t a0, uint64_t a1,
 
     // Log entry — format depends on syscall type for readability
     if (num == SYS_OPEN || num == SYS_OPENAT) {
-        const char* path = (num == SYS_OPENAT)
-            ? reinterpret_cast<const char*>(a1)
-            : reinterpret_cast<const char*>(a0);
+        StracePath path((num == SYS_OPENAT) ? a1 : a0);
         uint64_t flags = (num == SYS_OPENAT) ? a2 : a1;
         SerialPrintf("[strace:%u] %s(\"%s\", 0x%lx)",
-                     proc->pid, name ? name : "?", path ? path : "(null)", flags);
+                     proc->pid, name ? name : "?", path.text, flags);
     } else if (num == SYS_EXECVE) {
-        const char* path = reinterpret_cast<const char*>(a0);
-        SerialPrintf("[strace:%u] execve(\"%s\")", proc->pid, path ? path : "(null)");
+        StracePath path(a0);
+        SerialPrintf("[strace:%u] execve(\"%s\")", proc->pid, path.text);
     } else if (num == SYS_READ || num == SYS_WRITE) {
         SerialPrintf("[strace:%u] %s(%lu, ..., %lu)",
                      proc->pid, name ? name : "?", a0, a2);

@@ -71,6 +71,12 @@ extern uint64_t g_preciseDeadlineNs;
 // Simulate a sibling munmap between UserBuffer* validation and the access.
 extern bool g_raceUnmapAfterCheck;
 extern unsigned g_racedUnmaps;
+// Called after a successful UserBufferWritable: a sibling thread that rewrites
+// memory between the check and the use.
+extern void (*g_afterWritableCheckHook)();
+// Text of every SerialPrintf while capture is on (truncated at the end).
+extern bool g_captureSerial;
+extern char g_serialText[1024];
 inline bool SpinLockHeld(const brook::SpinLock& lock) { return lock.next!=lock.serving; }
 
 // kfree calls on pointers that were not live (double frees); see main.cpp.
@@ -118,3 +124,4 @@ void RunWaitTests();
 void RunValidateRaceTests();
 void RunIoctlTests();
 void RunGrabTests();
+void RunStraceTests();

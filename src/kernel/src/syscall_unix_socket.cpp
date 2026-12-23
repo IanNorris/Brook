@@ -348,11 +348,6 @@ uint32_t UnixSocketReady(UnixSocketData* socket,uint32_t events)
 // can also install the same ref twice. Byte copies run outside that lock
 // (unix_stream_queue.h): user memory may fault and sleep.
 
-static bool UnixUserPointer(const void* bytes)
-{
-    return reinterpret_cast<uint64_t>(bytes)<0x0000800000000000ULL;
-}
-
 uint64_t UnixSendSource::Copy(char* target,uint64_t length)
 {
     uint64_t done=0;
@@ -506,11 +501,11 @@ int64_t UnixSocketSend(UnixSocketData* socket,bool nonblock,UnixSendSource& sour
 }
 
 int64_t UnixSocketWriteSome(UnixSocketData* socket,bool nonblock,
-                            const char* bytes,uint64_t length,
+                            BufferOwner owner,const char* bytes,uint64_t length,
                             const UnixFdSnap* descriptors,int count,bool noSignal,
                             const UnixSenderCredentials* explicitCredentials) {
     const UnixIoSegment segment{reinterpret_cast<uint64_t>(bytes),length};
-    UnixSendSource source{&segment,1,length && UnixUserPointer(bytes)};
+    UnixSendSource source{&segment,1,owner==BufferOwner::User};
     return UnixSocketSend(socket,nonblock,source,length,descriptors,count,noSignal,explicitCredentials);
 }
 
@@ -527,7 +522,7 @@ int64_t UnixSocketWriteVector(UnixSocketData* socket,bool nonblock,const UnixIoS
 // attached to a later byte) and, when credentials are requested, at the end
 // of the sender's span. A record read consumes one whole record.
 int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
-                           char* bytes,uint64_t length,UnixFdSnap* descriptors,int& count,
+                           BufferOwner owner,char* bytes,uint64_t length,UnixFdSnap* descriptors,int& count,
                            UnixSenderCredentials* sender,uint64_t* recordLength,bool* consumed,bool peek) {
     count=0;
     if(consumed)*consumed=false;
@@ -537,7 +532,7 @@ int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
     if(!length && !record)return 0;
     auto* pipe=socket->rxPipe;
     auto* queue=socket->incomingFds;
-    const bool user=length && UnixUserPointer(bytes);
+    const bool user=owner==BufferOwner::User;
     auto copy=[&](uint64_t at,const char* source,uint64_t part)->uint64_t {
         if(user)return CopyToUserBytes(reinterpret_cast<uint64_t>(bytes)+at,source,part);
         memcpy(bytes+at,source,part);return part;

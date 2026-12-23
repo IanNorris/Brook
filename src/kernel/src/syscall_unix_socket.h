@@ -203,13 +203,17 @@ int64_t UnixSocketWriteVector(UnixSocketData* socket, bool nonblock, const UnixI
                               int descriptorCount = 0, bool noSignal = false,
                               const UnixSenderCredentials* explicitCredentials = nullptr);
 
+// Whose memory a byte buffer names. The caller states it: deciding by the
+// address would turn a kernel address chosen by a program into trusted memory.
+enum class BufferOwner : uint8_t { User, Kernel };
+
 int64_t UnixSocketWriteSome(UnixSocketData* socket,bool nonblock,
-                            const char* bytes,uint64_t length,
+                            BufferOwner owner,const char* bytes,uint64_t length,
                             const UnixFdSnap* descriptors=nullptr,int count=0,bool noSignal=false,
                             const UnixSenderCredentials* explicitCredentials=nullptr);
 
 int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
-                           char* bytes,uint64_t length,UnixFdSnap* descriptors,int& count,
+                           BufferOwner owner,char* bytes,uint64_t length,UnixFdSnap* descriptors,int& count,
                            UnixSenderCredentials* sender=nullptr,uint64_t* recordLength=nullptr,bool* consumed=nullptr,
                            bool peek=false);
 

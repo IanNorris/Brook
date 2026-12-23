@@ -455,7 +455,7 @@ int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
         if(usd->socketType==5 && (flagsVal&~(0x40ULL|0x80ULL|0x4000ULL)))return -95;
         if(lenVal && !UserBufferReadable(bufVal,lenVal))return -EFAULT;
         return UnixSocketWriteSome(usd,(flagsVal&0x40)||(FdStatus(fde)&0x800),
-            reinterpret_cast<const char*>(bufVal),lenVal,nullptr,0,(flagsVal&0x4000)!=0);
+            BufferOwner::User,reinterpret_cast<const char*>(bufVal),lenVal,nullptr,0,(flagsVal&0x4000)!=0);
     }
 
     if (!fde->handle) return -EBADF;
@@ -510,7 +510,7 @@ int64_t sys_recvfrom(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
             if(lenVal && !UserBufferWritable(bufVal,lenVal))return -EFAULT;
             UnixFdSnap descriptors[UNIX_FD_QUEUE_CAP];int received=0;uint64_t size=0;
             auto result=UnixSocketReadSome(usd,(flagsVal&0x40)||(FdStatus(fde)&0x800),
-                reinterpret_cast<char*>(bufVal),lenVal,descriptors,received,nullptr,&size,nullptr,
+                BufferOwner::User,reinterpret_cast<char*>(bufVal),lenVal,descriptors,received,nullptr,&size,nullptr,
                 (flagsVal&0x2)!=0);
             for(int i=0;i<received;++i)UnixFdSnapRelease(&descriptors[i]);
             // The peer is unnamed: report a zero-length address.
@@ -529,7 +529,7 @@ int64_t sys_recvfrom(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
             if(lenVal && !UserBufferWritable(bufVal,lenVal))return -EFAULT;
             UnixFdSnap descriptors[UNIX_FD_QUEUE_CAP];int received=0;
             const int64_t peeked=UnixSocketReadSome(usd,(flagsVal&0x40)||(FdStatus(fde)&0x800),
-                reinterpret_cast<char*>(bufVal),lenVal,descriptors,received,nullptr,nullptr,nullptr,true);
+                BufferOwner::User,reinterpret_cast<char*>(bufVal),lenVal,descriptors,received,nullptr,nullptr,nullptr,true);
             for(int i=0;i<received;++i)UnixFdSnapRelease(&descriptors[i]);
             const uint32_t unnamed = 0;
             if (peeked >= 0 && srcVal && addrLenVal && !CopyToUser(addrLenVal, &unnamed, sizeof(unnamed)))
@@ -1480,7 +1480,7 @@ int64_t sys_sendmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         UnixRecordVector stage;
         if(int error=stage.Init(reinterpret_cast<uint64_t>(msg->msg_iov),msg->msg_iovlen,true))return failControl(error);
         auto result=UnixSocketWriteSome(usd,(flagsVal&0x40)||(FdStatus(fde)&0x800),
-            stage.bytes,stage.length,pendingSnaps,pendingCount,(flagsVal&0x4000)!=0,
+            BufferOwner::Kernel,stage.bytes,stage.length,pendingSnaps,pendingCount,(flagsVal&0x4000)!=0,
             hasExplicitCredentials?&explicitCredentials:nullptr);
         if(result<0)return failControl(static_cast<int>(result));
         return result; // The record, including empty payload rights, owns the snapshots.
@@ -1635,7 +1635,7 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         if(record) {
             UnixRecordVector stage;
             if(int error=stage.Init(reinterpret_cast<uint64_t>(msg->msg_iov),msg->msg_iovlen,false))return error;
-            total=UnixSocketReadSome(usd,dontwait || (FdStatus(fde)&0x800),stage.bytes,stage.capacity,
+            total=UnixSocketReadSome(usd,dontwait || (FdStatus(fde)&0x800),BufferOwner::Kernel,stage.bytes,stage.capacity,
                 descriptors,received,passCredentials?&sender:nullptr,&messageLength,&consumed,peek);
             if(total<0)return total;
             if(int error=stage.Scatter(total)) {
@@ -1643,14 +1643,21 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
                 return error;
             }
         } else for(uint64_t i=0;i<msg->msg_iovlen;++i) {
-            auto& iov=msg->msg_iov[i];if(!iov.iov_len)continue;
-            if(!UserBufferWritable(reinterpret_cast<uint64_t>(iov.iov_base),iov.iov_len)) {
+            // One private copy per entry: another thread can change the array
+            // between the check and the receive, or unmap it while we block.
+            iovec iov{};
+            if(!CopyFromUser(&iov,reinterpret_cast<uint64_t>(&msg->msg_iov[i]),sizeof(iov))) {
+                for(int j=0;j<received;++j)UnixFdSnapRelease(&descriptors[j]);
+                return total?total:-EFAULT;
+            }
+            if(!iov.iov_len)continue;
+            if(!UserBufferWritable(iov.iov_base,iov.iov_len)) {
                 for(int j=0;j<received;++j)UnixFdSnapRelease(&descriptors[j]);
                 return total?total:-EFAULT;
             }
             int count=0;
             auto n=UnixSocketReadSome(usd,dontwait || total>0 || (FdStatus(fde)&0x800),
-                static_cast<char*>(iov.iov_base),iov.iov_len,descriptors,count,passCredentials ? &sender : nullptr,
+                BufferOwner::User,reinterpret_cast<char*>(iov.iov_base),iov.iov_len,descriptors,count,passCredentials ? &sender : nullptr,
                 nullptr,nullptr,peek);
             received=count;
             if(n<0 && !total)return n;

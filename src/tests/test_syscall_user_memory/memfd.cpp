@@ -102,15 +102,25 @@ static void TtyAndUnixStreamUnlockedCopies() {
     a->txPipe=ab;b->rxPipe=ab;a->refCount=b->refCount=1;
     __builtin_memcpy(reinterpret_cast<void*>(UserAddress(PageSize)),"stream-bytes",12);
     g_copiesUnderLock=0;g_watchedPipe=ab;g_userCopies=0;
-    CHECK(brook::UnixSocketWriteSome(a,true,reinterpret_cast<const char*>(UserAddress(PageSize)),12)==12);
+    CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::User,reinterpret_cast<const char*>(UserAddress(PageSize)),12)==12);
     brook::UnixFdSnap descriptors[brook::UNIX_FD_QUEUE_CAP];int received=0;
-    CHECK(brook::UnixSocketReadSome(b,true,reinterpret_cast<char*>(UserAddress(2*PageSize)),64,descriptors,received)==12);
+    CHECK(brook::UnixSocketReadSome(b,true,brook::BufferOwner::User,reinterpret_cast<char*>(UserAddress(2*PageSize)),64,descriptors,received)==12);
     CHECK(g_userCopies==2 && g_copiesUnderLock==0);
     CHECK(__builtin_memcmp(reinterpret_cast<const void*>(UserAddress(2*PageSize)),"stream-bytes",12)==0);
     // A faulting source is EFAULT with nothing queued.
     Protect(3*PageSize,PageSize,Access::None);
-    CHECK(brook::UnixSocketWriteSome(a,true,reinterpret_cast<const char*>(UserAddress(3*PageSize)),8)==-brook::EFAULT);
+    CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::User,reinterpret_cast<const char*>(UserAddress(3*PageSize)),8)==-brook::EFAULT);
     CHECK(ab->empty());
+    // The caller's statement decides, not the address: a kernel buffer is
+    // copied in place, and a kernel address called "user" is refused.
+    char kernel[8]={};g_userCopies=0;
+    CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::Kernel,"kernel!",8)==8);
+    CHECK(brook::UnixSocketReadSome(b,true,brook::BufferOwner::Kernel,kernel,8,descriptors,received)==8);
+    CHECK(g_userCopies==0 && __builtin_memcmp(kernel,"kernel!",8)==0);
+    CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::User,reinterpret_cast<const char*>(g_kernel.Address()),8)==-brook::EFAULT);
+    CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::Kernel,"kernel!",8)==8);
+    CHECK(brook::UnixSocketReadSome(b,true,brook::BufferOwner::User,reinterpret_cast<char*>(g_kernel.Address()),8,descriptors,received)==-brook::EFAULT);
+    CHECK(g_kernel.Intact());
     g_userCopyHook=nullptr;
 }
 

@@ -88,6 +88,39 @@ static void RecvMsg() {
     CHECK(__builtin_memcmp(reinterpret_cast<const void*>(UserAddress(1024)),"abc",3)==0);
 }
 
+// recvmsg on a stream used to read each iovec twice: once to check it and once
+// to receive. A second thread could change the address in between, and AF_UNIX
+// took any address in the kernel half for a trusted kernel buffer.
+static uint64_t g_racedVector,g_racedTarget;
+static void RetargetVector() { *reinterpret_cast<uint64_t*>(g_racedVector)=g_racedTarget; }
+static void RecvMsgUsesTheCheckedVector() {
+    Begin();
+    auto* proc=CurrentProcess();
+    auto* sender=static_cast<brook::UnixSocketData*>(brook::kmalloc(sizeof(brook::UnixSocketData)));
+    auto* receiver=static_cast<brook::UnixSocketData*>(brook::kmalloc(sizeof(brook::UnixSocketData)));
+    __builtin_memset(sender,0,sizeof(*sender));__builtin_memset(receiver,0,sizeof(*receiver));
+    auto* pipe=brook::PipeBufferCreateUnix(262144);pipe->readers=pipe->writers=1;
+    sender->state=receiver->state=brook::UnixSocketData::State::Connected;
+    sender->socketType=receiver->socketType=1;sender->refCount=receiver->refCount=1;
+    sender->txPipe=receiver->rxPipe=pipe;
+    proc->fds[5].type=brook::FdType::UnixSocket;proc->fds[5].handle=receiver;Describe(proc->fds[5],2|0x800);
+    const uint64_t header=UserAddress(0),vectors=UserAddress(256);
+    const uint64_t checked=UserAddress(PageSize),other=UserAddress(2*PageSize);
+    __builtin_memcpy(reinterpret_cast<void*>(UserAddress(512)),"payload",8);
+    CHECK(brook::UnixSocketWriteSome(sender,true,brook::BufferOwner::User,reinterpret_cast<const char*>(UserAddress(512)),8)==8);
+    struct Vector { uint64_t base,length; };
+    Put(vectors,Vector{checked,64});
+    brook::LinuxMsgHdr message{};
+    message.msg_iov=reinterpret_cast<decltype(message.msg_iov)>(vectors);message.msg_iovlen=1;
+    Put(header,message);
+    g_racedVector=vectors;g_racedTarget=other;g_afterWritableCheckHook=RetargetVector;
+    CHECK(brook::sys_recvmsg(5,header,0,0,0,0)==8);
+    g_afterWritableCheckHook=nullptr;
+    CHECK(Get<Vector>(vectors).base==other); // the race did happen
+    CHECK(Get<uint64_t>(other)==0);
+    CHECK(__builtin_memcmp(reinterpret_cast<const void*>(checked),"payload",8)==0);
+}
+
 static void Names() {
     Begin();
     g_net.localIp=0x0100007f;g_net.localPort=0x5000;g_net.remoteIp=0x08080808;g_net.remotePort=0x3500;
@@ -223,6 +256,7 @@ void RunSocketTests() {
     SendTo();
     RecvFrom();
     RecvMsg();
+    RecvMsgUsesTheCheckedVector();
     Names();
     Accept();
 }

@@ -435,7 +435,7 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
     if (fde->type == FdType::UnixSocket && fde->handle) {
         auto* socket=static_cast<UnixSocketData*>(fde->handle);
         return UnixSocketWriteSome(socket,(FdStatus(fde)&0x800)!=0,
-            reinterpret_cast<const char*>(bufAddr),count);
+            userSource?BufferOwner::User:BufferOwner::Kernel,reinterpret_cast<const char*>(bufAddr),count);
     }
 
     // No fd-type handler above matched — unknown/unsupported descriptor.
@@ -1191,7 +1191,7 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
         auto* socket=static_cast<UnixSocketData*>(fde->handle);
         UnixFdSnap descriptors[UNIX_FD_QUEUE_CAP];int received=0;
         auto result=UnixSocketReadSome(socket,(FdStatus(fde)&0x800)!=0,
-            reinterpret_cast<char*>(bufAddr),count,descriptors,received);
+            BufferOwner::User,reinterpret_cast<char*>(bufAddr),count,descriptors,received);
         for(int i=0;i<received;++i)UnixFdSnapRelease(&descriptors[i]);
         return result;
     }
@@ -1208,9 +1208,9 @@ static int64_t UnixRecordVectorIo(FdEntry* entry,uint64_t address,uint64_t count
     UnixRecordVector stage;if(int error=stage.Init(address,count,writing))return error;
     if(!stage.length)return 0; // readv/writev with an empty vector are no-ops.
     auto* socket=static_cast<UnixSocketData*>(entry->handle);
-    if(writing)return UnixSocketWriteSome(socket,(FdStatus(entry)&0x800)!=0,stage.bytes,stage.length);
+    if(writing)return UnixSocketWriteSome(socket,(FdStatus(entry)&0x800)!=0,BufferOwner::Kernel,stage.bytes,stage.length);
     UnixFdSnap descriptors[UNIX_FD_QUEUE_CAP];int received=0;
-    auto result=UnixSocketReadSome(socket,(FdStatus(entry)&0x800)!=0,stage.bytes,stage.capacity,descriptors,received);
+    auto result=UnixSocketReadSome(socket,(FdStatus(entry)&0x800)!=0,BufferOwner::Kernel,stage.bytes,stage.capacity,descriptors,received);
     for(int i=0;i<received;++i)UnixFdSnapRelease(&descriptors[i]);
     if(result>0)if(int error=stage.Scatter(result))return error;
     return result;

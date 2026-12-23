@@ -5,6 +5,7 @@
 #include "user_access_scope.h"
 #include "fd_table.h"
 #include "syscall_internal.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -23,6 +24,9 @@ unsigned g_refusedKernelCopies;
 void (*g_userCopyHook)(uint64_t,uint64_t,bool);
 void (*g_wakeHook)(brook::Process*);
 bool g_raceUnmapAfterCheck;
+void (*g_afterWritableCheckHook)();
+bool g_captureSerial;
+char g_serialText[1024];
 unsigned g_racedUnmaps;
 void (*g_blockInterruptibleHook)(brook::Process*);
 bool g_admitPreciseTimers;
@@ -48,7 +52,7 @@ void Reset() {
     g_userCopyHook=nullptr;g_userCopies=0;
     g_wakeHook=nullptr;g_blockInterruptibleHook=nullptr;
     g_admitPreciseTimers=false;g_preciseDeadlineNs=0;
-    g_raceUnmapAfterCheck=false;g_racedUnmaps=0;brook::g_pendingSignals=false;
+    g_raceUnmapAfterCheck=false;g_afterWritableCheckHook=nullptr;g_captureSerial=false;g_serialText[0]=0;g_racedUnmaps=0;brook::g_pendingSignals=false;
 }
 uint64_t UserBase() { return reinterpret_cast<uint64_t>(g_arena); }
 uint64_t UserAddress(uint64_t offset) { return UserBase()+offset; }
@@ -124,7 +128,13 @@ extern "C" void kfree(void* p) {
 namespace brook {
 using harness::Access;
 extern "C" void SerialPuts(const char*) {}
-extern "C" void SerialPrintf(const char*,...) {}
+extern "C" void SerialPrintf(const char* format,...) {
+    if(!harness::g_captureSerial)return;
+    const size_t used=__builtin_strlen(harness::g_serialText);
+    va_list arguments;va_start(arguments,format);
+    vsnprintf(harness::g_serialText+used,sizeof(harness::g_serialText)-used,format,arguments);
+    va_end(arguments);
+}
 extern "C" void SerialPutChar(char) {}
 void SerialLock() {}
 void SerialUnlock() {}
@@ -149,7 +159,9 @@ bool UserBufferReadable(uint64_t address,uint64_t length) {
     return (harness::InArena(address,length,Access::Read) && RaceAfterCheck(address,length)) || harness::Refuse(address);
 }
 bool UserBufferWritable(uint64_t address,uint64_t length) {
-    return (harness::InArena(address,length,Access::ReadWrite) && RaceAfterCheck(address,length)) || harness::Refuse(address);
+    if(!harness::InArena(address,length,Access::ReadWrite))return harness::Refuse(address);
+    if(harness::g_afterWritableCheckHook)harness::g_afterWritableCheckHook();
+    return RaceAfterCheck(address,length);
 }
 uint64_t CopyFromUserBytes(void* destination,uint64_t source,uint64_t length) {
     ++harness::g_userCopies;if(harness::g_userCopyHook)harness::g_userCopyHook(source,length,false);
@@ -219,6 +231,7 @@ int main() {
     RunValidateRaceTests();
     RunIoctlTests();
     RunGrabTests();
+    RunStraceTests();
     if(harness::Failures()) { fprintf(stderr,"%u failure(s)\n",harness::Failures());return 1; }
     printf("test_syscall_user_memory: all passed\n");
     return 0;
