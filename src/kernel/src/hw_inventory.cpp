@@ -119,7 +119,8 @@ void AcpiSection() {
     bytes=0;
     const uint32_t start=g_out.length();
     if(AcpiUniqueDmarCopy(g_tableCopy,sizeof(g_tableCopy),bytes)){
-        g_dmarPresent=true;HwFormatDmar(g_out,g_tableCopy,bytes);
+        g_dmarPresent=true;
+        if(!HwFormatDmar(g_out,g_tableCopy,bytes))g_out.str("dmar unavailable: formatter refused the table\n");
         for(uint32_t o=48;o+16<=bytes && g_drhdCount<4;) {
             const uint32_t type=uint32_t(HwLe(g_tableCopy+o,2)),length=uint32_t(HwLe(g_tableCopy+o+2,2));
             if(length<4 || o+length>bytes)break;
@@ -208,9 +209,11 @@ void PciSection() {
                 return HwReadConfigDword(offset,extended,g_window,
                     [&](uint16_t legacy){return PciConfigRead32(b,d,f,uint8_t(legacy));});
             };
-            HwFormatPciFunction(g_out,b,d,f,read,extended);
+            const bool formatted=HwFormatPciFunction(g_out,b,d,f,read,extended);
             if(extended)UnmapEcam();
-            if(g_blockCount<sizeof(g_blocks)/sizeof(g_blocks[0]))
+            // A refused function is not a recorded block: its text is replaced by the one line below.
+            if(!formatted)g_out.str("pci unavailable: formatter refused the function\n");
+            else if(g_blockCount<sizeof(g_blocks)/sizeof(g_blocks[0]))
                 g_blocks[g_blockCount++]={begin,g_out.length(),uint16_t(id),uint8_t(cls>>24),uint8_t(cls>>16),b,d,f};
         }
     }

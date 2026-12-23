@@ -576,7 +576,7 @@ void FormatPciExtendedCapabilities(HwText& t, Read& read) {
 // Read must provide uint32_t operator()(uint16_t dwordAlignedOffset).
 // Walk the extended capability list only when extended is true.
 template <class Read>
-void HwFormatPciFunction(HwText& t, uint8_t bus, uint8_t dev, uint8_t fn, Read read, bool extended) {
+[[nodiscard]] bool HwFormatPciFunction(HwText& t, uint8_t bus, uint8_t dev, uint8_t fn, Read read, bool extended) {
     using namespace hw_inventory_detail;
     const auto registers = ReadPciFunctionHeader(read);
     const uint8_t header = registers.headerType & PciHeaderKindMask;
@@ -585,6 +585,7 @@ void HwFormatPciFunction(HwText& t, uint8_t bus, uint8_t dev, uint8_t fn, Read r
     if (header == PciBridgeHeader) FormatPciBridgeWindows(t, read);
     FormatPciCapabilities(t, header, registers.commandStatus, read);
     if (extended) FormatPciExtendedCapabilities(t, read);
+    return true;
 }
 
 struct HwMcfgEntry {uint64_t base;uint16_t segment;uint8_t startBus,endBus;};
@@ -617,8 +618,8 @@ inline void HwFormatDmarScopes(HwText& t,const uint8_t* p,uint32_t bytes) {
 }
 
 // DMAR: remapping hardware summary (DRHD, RMRR, ATSR, RHSA, ANDD, SATC).
-inline void HwFormatDmar(HwText& t,const uint8_t* table,uint32_t bytes) {
-    if(!table || bytes<48){t.str("dmar absent\n");return;}
+[[nodiscard]] inline bool HwFormatDmar(HwText& t,const uint8_t* table,uint32_t bytes) {
+    if(!table || bytes<48){t.str("dmar absent\n");return true;}
     t.str("dmar len ");t.dec(bytes);t.str(" host_addr_width ");t.dec(table[36]+1u);
     t.str(" flags ");t.hx(table[37],2);
     if(table[37]&1)t.str(" intr_remap");
@@ -648,6 +649,7 @@ inline void HwFormatDmar(HwText& t,const uint8_t* table,uint32_t bytes) {
         }
         t.end();o+=length;
     }
+    return true;
 }
 
 inline const char* HwMemoryTypeName(uint32_t type) {
