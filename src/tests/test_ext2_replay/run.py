@@ -5,6 +5,7 @@ crash behaviour, whichever language the driver is written in.
     run.py <binary> power-cut [--full]    cut the power after device writes, repair, look at the files
     run.py <binary> faults [--full]       fail one allocation, or one device write, at every position
     run.py <binary> damage                damaged images (build the binary with the address sanitizer)
+    run.py <binary> layouts               volumes of mkfs.ext2 in many sizes; bitmap bounds (same build)
     run.py <binary> known                 bugs of the C++ driver that a port must decide about
     run.py <binary> bench                 speed, and device commands per operation
     run.py - compare <log A> <log B>      the first difference between two log.bin files
@@ -423,7 +424,7 @@ def compare(first, second):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('binary')
-    parser.add_argument('command', choices=['check', 'record', 'power-cut', 'faults', 'damage', 'known', 'bench', 'compare'])
+    parser.add_argument('command', choices=['check', 'record', 'power-cut', 'faults', 'damage', 'layouts', 'known', 'bench', 'compare'])
     parser.add_argument('logs', nargs='*')
     parser.add_argument('--full', action='store_true')
     parser.add_argument('--record', action='store_true', help='power-cut and bench: write the baseline')
@@ -441,6 +442,8 @@ def main():
             bench.check(record=True)
         elif arguments.command == 'damage':
             damage.run(bench)
+        elif arguments.command == 'layouts':
+            damage.layouts(bench)
         elif arguments.command == 'known':
             known.run(bench)
         else:

@@ -262,6 +262,7 @@ int DeviceFlush(Device*){
 }
 extern "C" int DeviceWrite(Device* device,uint64_t offset,const void* bytes,uint64_t size){return device->ops->write(device,offset,bytes,size);}
 extern "C" void SerialPrintf(const char*,...){}
+extern "C" void KPrintf(const char*,...){}
 void SerialPuts(const char*){}
 }
 

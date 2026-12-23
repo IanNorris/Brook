@@ -5,6 +5,7 @@ reference/damage-cpp.txt names the cases that today's C++ driver does not surviv
 survive every case: run it with --variant <name>, which allows none.
 """
 import os
+import random
 import struct
 import subprocess
 import tempfile
@@ -81,6 +82,11 @@ def full_and_short(field, bitmap):
             data[at:at + sb.block] = b'\xff' * sb.block
         superblock('blocks', 1 << 18)(data, files)
         superblock(field, 1 << 17)(data, files)
+        # Nothing but the size of the bitmap is wrong: the inode count fits the groups.
+        sb = image.Super(data)
+        groups = (sb.blocks - sb.first - 1) // sb.per_group + 1
+        inodes_per_group = struct.unpack_from('<I', data, 1024 + 40)[0]
+        superblock('inodes', groups * inodes_per_group)(data, files)
     return change
 
 
@@ -163,6 +169,46 @@ def base(scratch, name):
     return path.read_bytes(), files
 
 
+def layouts(bench):
+    """The other direction: volumes that mkfs.ext2 makes must still mount."""
+    chance, count = random.Random('layouts'), 0
+    for number in range(40):
+        block = chance.choice([1024, 2048, 4096])
+        size = chance.randrange(300, 20000) * 1024
+        arguments = ['-b', str(block), '-I', str(chance.choice([128, 256]))]
+        if chance.random() < 0.5:
+            arguments += ['-g', str(chance.randrange(1, block) * 8 if block > 1024 else chance.randrange(64, 1025) * 8)]
+        if chance.random() < 0.5:
+            arguments += ['-N', str(chance.randrange(16, 4000))]
+        if chance.random() < 0.3:
+            arguments += ['-O', 'none,filetype,sparse_super,large_file']
+        path = bench.scratch / 'layout.img'
+        try:
+            image.make_custom(path, size, arguments)
+        except subprocess.CalledProcessError:
+            continue                              # mkfs.ext2 itself refuses some combinations
+        count += 1
+        ran = subprocess.run([bench.arguments.binary, 'walk', str(path), '1', str(path) + '.out'], capture_output=True, text=True, timeout=60)
+        # The script in main.cpp removes two files these volumes do not have.
+        if ran.returncode or not ran.stdout.startswith('mounted') or 'unmount=0' not in ran.stdout:
+            bench.fail(f'layout {arguments} of {size} bytes: {ran.stdout.strip()} {ran.stderr[-300:]}')
+        elif image.e2fsck(str(path) + '.out', '-fn')[0]:
+            bench.fail(f'layout {arguments} of {size} bytes: e2fsck -fn finds errors')
+    print(f'layouts: {count} volumes mounted, written and checked')
+    if count < 25:
+        bench.fail(f'only {count} layouts were tried')
+    ran = subprocess.run([bench.arguments.binary, 'bounds', str(bench.fixture('4k'))], capture_output=True, text=True)
+    if ran.returncode or 'bounds kept' not in ran.stdout:
+        bench.fail(f'bitmap bounds: {ran.stdout.strip()} {ran.stderr[-600:]}')
+
+
+# Sizes that cannot be right: such a volume must not be mounted at all.
+REFUSED = {'per-group-zero', 'per-group-one', 'per-group-past-bitmap', 'per-group-huge', 'inodes-per-group-zero',
+           'inodes-per-group-past-bitmap', 'block-bitmap-too-short', 'inode-bitmap-too-short', 'inode-size-zero',
+           'inode-size-small', 'inode-size-large', 'block-size-128k', 'block-size-shift-31', 'blocks-huge', 'blocks-few',
+           'blocks-none', 'first-block-large', 'first-block-huge', 'inodes-huge'}
+
+
 def run(bench):
     environment = dict(os.environ, ASAN_OPTIONS='allocator_may_return_null=1:detect_leaks=0:abort_on_error=0')
     reference = image.ROOT / 'src/tests/test_ext2_replay/reference/damage-cpp.txt'
@@ -195,6 +241,8 @@ def run(bench):
                     said, reason = '', 'still running after 60 s'
                 if case == 'undamaged' and (reason or 'errors=0 unmount=0' not in said):
                     bench.fail(f'{label}: {said} {reason}')
+                if case in REFUSED and said != 'refused' and not reason:
+                    reason = 'mounted a volume whose sizes are impossible'
                 if case == 'extents-feature' and said != 'refused' and not reason:
                     reason = 'mounted a volume with features the driver does not know'
                 if reason:

@@ -1,8 +1,8 @@
 """Bugs of the C++ driver, each shown on the smallest list that has it.
 
-Nothing here is fixed on this branch. A case that no longer reproduces fails,
-so that whoever fixes the bug moves its list into operations/. A port passes
---variant <name>: then no case may show its bug.
+A case in CASES that no longer reproduces fails, so that whoever fixes the bug
+moves it to FIXED, where it may never show again. A port passes --variant
+<name>: then no case may show its bug.
 """
 import struct
 
@@ -143,16 +143,19 @@ def clean_flag(bench):
     return state == 1 and not whole, f's_state is {state} (clean) after the pull; the next session writes over /first: {"whole" if whole else "destroyed"}'
 
 
-CASES = [rename_fifo, failed_create_leaves_inode, removed_space, full_disk_errors, extra_group, inherited_attributes, leaked_attribute_block,
+CASES = [rename_fifo, failed_create_leaves_inode, removed_space, full_disk_errors, inherited_attributes, leaked_attribute_block,
          symlink_with_attributes, subdirectory_limit, listing_hides_errors, old_directory_handle, clean_flag]
 
 
+FIXED = [extra_group]
+
+
 def run(bench):
-    fixed = bench.arguments.variant != 'cpp'
-    for case in CASES:
+    for case in CASES + FIXED:
+        fixed = case in FIXED or bench.arguments.variant != 'cpp'
         if bench.arguments.only not in case.__name__:
             continue
         shown, text = case(bench)
         print(f'{case.__name__}: {"SHOWN" if shown else "not shown"}: {text}')
         if shown == fixed:
-            bench.fail(f'{case.__name__}: ' + ('still there' if fixed else 'no longer shown; move its list into operations/'))
+            bench.fail(f'{case.__name__}: ' + ('still there' if fixed else 'no longer shown; move it to FIXED'))

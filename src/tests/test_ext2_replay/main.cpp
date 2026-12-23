@@ -14,6 +14,9 @@
 //   test_ext2_replay walk <image> <0|1 change it> <out image>
 //       For damaged images: mount, read everything, optionally create and
 //       remove files, unmount. Refusing is as good as surviving.
+//   test_ext2_replay bounds <image>
+//       Counts per group that a mounted volume must never have: the searches
+//       for a free bit may not leave the bitmap (address sanitizer build).
 //   test_ext2_replay bench <image> <mode>
 //       Prints operations per second and device commands per operation.
 //
@@ -365,6 +368,30 @@ int Walk(char** argv){
     return SaveDisk(argv[4])?0:1;
 }
 
+// The mount refuses such counts (damage.py), so they are set behind its back.
+int Bounds(char** argv){
+    disk=ReadFile(argv[2]);
+    Session session;assert(session.Mount(0));
+    auto* mount=static_cast<Ext2Mount*>(session.mount);
+    KRwLockWriteLock(&g_ext2Lock);
+    for(uint32_t group=0;group<mount->groupCount;++group){
+        std::memset(Ext2GetBlockBitmap(mount,group),0xff,mount->blockSize);
+        std::memset(Ext2GetInodeBitmap(mount,group),0xff,mount->blockSize);
+        mount->bgdt[group].bg_free_blocks_count=mount->bgdt[group].bg_free_inodes_count=1;
+        mount->nextFreeBlockHint[group]=mount->nextFreeInodeHint[group]=0;
+    }
+    const uint32_t tooMany=mount->blockSize*8*4;
+    const uint32_t blocks=mount->blocksPerGroup,inodes=mount->inodesPerGroup,total=mount->totalBlocks;
+    mount->blocksPerGroup=mount->inodesPerGroup=tooMany;mount->totalBlocks=tooMany*mount->groupCount;
+    const bool ok=!Ext2AllocBlock(mount) && !Ext2AllocInode(mount,false) &&
+        !Ext2FreeBlock(mount,tooMany-1) && !Ext2FreeInode(mount,tooMany-1,false);
+    mount->blocksPerGroup=blocks;mount->inodesPerGroup=inodes;mount->totalBlocks=total;
+    KRwLockWriteUnlock(&g_ext2Lock);
+    (void)session.Unmount();
+    std::printf("bounds %s\n",ok?"kept":"left");
+    return ok?0:1;
+}
+
 int Bench(char** argv){
     using Clock=std::chrono::steady_clock;
     disk=ReadFile(argv[2]);const int mode=std::atoi(argv[3]);
@@ -405,7 +432,8 @@ int main(int argc,char** argv){
     const std::string command=argc>1?argv[1]:"";
     if(command=="replay" && argc>=6)return Replay(argc,argv);
     if(command=="walk" && argc==5)return Walk(argv);
+    if(command=="bounds" && argc==3)return Bounds(argv);
     if(command=="bench" && argc==4)return Bench(argv);
-    std::fprintf(stderr,"usage: %s replay|walk|bench ... (see the head of main.cpp)\n",argv[0]);
+    std::fprintf(stderr,"usage: %s replay|walk|bounds|bench ... (see the head of main.cpp)\n",argv[0]);
     return 2;
 }
