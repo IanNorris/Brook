@@ -472,6 +472,14 @@ static void ExcUserFaultSummary(brook::Process* proc, uint8_t vector, int signal
     for (;;) __asm__ volatile("cli; hlt"); // never reached
 }
 
+// Per-CPU exception nesting depth, by LAPIC ID. File scope, not local to HandleException: each
+// instantiation would get its own copy, and an NMI and another vector would no longer see each other.
+static volatile int g_excDepthPerCpu[64] = {};
+
+// MayEndProcess is false only for the boot-time NMI stub (ExceptionHandler2). Ending a process sleeps,
+// which its 4 KiB IST stack cannot do, and closes sockets, which reaches Rust (check_rust_objects.py
+// forbids that in NMI context). That instantiation treats every NMI as fatal to the machine.
+template <bool MayEndProcess = true>
 static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t errorCode, bool hasErrorCode, bool swapgsDone = false,
                             const uint64_t* capturedFaultAddress = nullptr,int signalOverride = 0,
                             const FullExceptionFrame* fullRegs = nullptr)
@@ -507,13 +515,12 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // 64 entries covers typical SMP configs.  Falls back to entry 0 for
     // LAPIC IDs >= 64 (safe — two CPUs sharing an entry just means a
     // slightly wider nesting window, still no deadlock).
-    static volatile int excDepthPerCpu[64] = {};
     uint32_t lapicId;
     __asm__ volatile("mov $1, %%eax; cpuid; shr $24, %%ebx; mov %%ebx, %0"
                      : "=r"(lapicId) : : "eax","ebx","ecx","edx");
     uint32_t cpuSlot = (lapicId < 64) ? lapicId : 0;
 
-    if (excDepthPerCpu[cpuSlot] > 0)
+    if (g_excDepthPerCpu[cpuSlot] > 0)
     {
         brook::LastGaspFatal(brook::LastGaspCpu(), vector, frame->ip, frame->sp, cr2);
         brook::LastGaspSetState(brook::lastgasp::State::FatalHalt, vector);
@@ -531,7 +538,7 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
         }
         for (;;) __asm__ volatile("cli; hlt");
     }
-    ++excDepthPerCpu[cpuSlot];
+    ++g_excDepthPerCpu[cpuSlot];
 
     // If a panic is already active (another CPU called KernelPanic and
     // SmpHaltAllAPs), this CPU should NOT produce any output or render
@@ -550,7 +557,8 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
 
     // For kernel-mode faults: halt all other CPUs and stop compositor
     // before producing any output, so nothing overwrites the crash screen.
-    if ((frame->cs & 3) == 0)
+    const bool machineFatal = !MayEndProcess || (frame->cs & 3) == 0;
+    if (machineFatal)
     {
         brook::LastGaspFatal(brook::LastGaspCpu(), vector, frame->ip, frame->sp, cr2);
         brook::LastGaspSetState(brook::lastgasp::State::Panic, vector);
@@ -573,10 +581,12 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // A user fault kills one process; the machine keeps running. Unless the
     // forensic dump was asked for (`fault dump verbose on`), write nothing
     // with interrupts off: the summary is emitted after `sti`.
-    const bool userVerbose = brook::FaultDumpVerbose() && !brook::PanicPairingProtectRawState();
-    if ((frame->cs & 3) == 3 && !userVerbose)
-        ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
-                         &excDepthPerCpu[cpuSlot], cpuTag, fullRegs, false);
+    if constexpr (MayEndProcess) {
+        const bool userVerbose = brook::FaultDumpVerbose() && !brook::PanicPairingProtectRawState();
+        if ((frame->cs & 3) == 3 && !userVerbose)
+            ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
+                             &g_excDepthPerCpu[cpuSlot], cpuTag, fullRegs, false);
+    }
 
     uint64_t rbp = 0;
     __asm__ volatile("movq %%rbp, %0" : "=r"(rbp));
@@ -598,7 +608,7 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     // prints; the only cost of not silencing is that another CPU's concurrent
     // SerialPrintf may interleave into this user-crash dump (cosmetic, and the
     // [CN] line tags already account for interleaved multi-CPU output).
-    if ((frame->cs & 3) == 0)
+    if (machineFatal)
         ExcForceSerialLock();
     ExcPutsRaw("\n"); ExcPutsRaw(cpuTag); ExcPutsRaw("=== EXCEPTION ===\n");
     ExcPutsRaw(cpuTag); ExcPutsRaw("Vector: ");
@@ -695,7 +705,7 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
     }
 
     // Preserve the core serial fault record before attempting optional MMIO.
-    if ((frame->cs & 3) == 0)
+    if (machineFatal)
         brook::DisplayPowerPanicRestore();
 
     // Human-readable exception description
@@ -884,10 +894,10 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
 
     // If the fault came from user mode (ring 3), kill the process and continue.
     // Kernel-mode faults are unrecoverable — halt.
-    if ((frame->cs & 3) == 3)
-    {
-        ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
-                         &excDepthPerCpu[cpuSlot], cpuTag, fullRegs, true);
+    if constexpr (MayEndProcess) {
+        if ((frame->cs & 3) == 3)
+            ExcUserFaultExit(vector, frame, errorCode, cr2, swapgsDone, signalOverride,
+                             &g_excDepthPerCpu[cpuSlot], cpuTag, fullRegs, true);
     }
 
     ExcPutsRaw(cpuTag); ExcPutsRaw("=== HALTED ===\n");
@@ -2389,7 +2399,14 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
 
 EXC_NOERR(0)   // #DE Divide Error
 EXC_NOERR(1)   // #DB Debug
-EXC_NOERR(2)   // NMI
+// NMI until SmpInit installs PanicNmiHandlerAsm (smp.cpp), which is before any user code. The stub
+// stays live under user code only if SmpInit never does: no usable ACPI tables, or an oversized AP
+// trampoline. An NMI then halts the machine with the full dump, from ring 3 as from ring 0.
+__attribute__((interrupt))
+static void ExceptionHandler2(InterruptFrame* frame)
+{
+    HandleException<false>(2, frame, 0, false);
+}
 EXC_NOERR(3)   // #BP Breakpoint
 EXC_NOERR(4)   // #OF Overflow
 EXC_NOERR(5)   // #BR Bound Range
