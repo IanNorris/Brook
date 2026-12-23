@@ -615,6 +615,64 @@ int main() {
     CHECK(CompositorPresentProbe(2,1,2,2,2,patchPixels,expireDuringCopy,samples,display,g_backdropGeneration,42,true)==-116);
     CHECK(!g_presentLease.owner && g_scanoutNeedsRepair);
     g_dirtyMinY=0;g_dirtyMaxY=6;CompositorFlipSoftware();CHECK(!g_scanoutNeedsRepair && framebuffer[10]==0xdeadbeef);
+    {   // A late renderer frame lapses the lease, but its picture stays on
+        // screen: the Glass body it admitted must not blink to opaque (Brook
+        // Music, RTX, 22 Dec 2026). Presents go through the renderer's real path.
+        constexpr uint64_t rendererOwner=42,otherRenderer=43;
+        const uint32_t materialBefore=g_materialFrame;
+        const uint64_t tickBefore=g_lapicTickCount;
+        g_materialFrame=BROOK_APPEARANCE_DEFAULT;
+        const auto present=[&](uint64_t owner){
+            return CompositorPresentProbe(0,0,8,6,8,fullSource,copy,samples,display,g_backdropGeneration,owner);};
+        CHECK(CompositorSetRendererCapabilities(rendererOwner,BROOK_DESKTOP_CAP_KNOWN)==BROOK_DESKTOP_CAP_KNOWN);
+        CHECK(!CompositorBodyRendererToken(rendererOwner,true)); // no frame of this renderer is on screen
+        CHECK(!present(rendererOwner));
+        const uint64_t admitted=CompositorBodyRendererToken(rendererOwner,true);
+        CHECK(admitted);
+        uint64_t presentedAt=g_lapicTickCount;
+        // The lease has just lapsed; nothing has replaced the frame.
+        g_lapicTickCount=presentedAt+COMPOSITOR_PRESENT_LEASE_MS;
+        CompositorExpirePresentLease();
+        CHECK(!g_presentLease.owner && g_scanoutContainsLeasedFrame);
+        CHECK(CompositorBodyRendererToken(rendererOwner,true)==admitted);
+        // The late frame arrives and takes a new lease: the same admission.
+        CHECK(!present(rendererOwner));
+        CHECK(CompositorBodyRendererToken(rendererOwner,true)==admitted);
+        presentedAt=g_lapicTickCount;
+        // A renderer that stays silent past the hold loses it.
+        g_lapicTickCount=presentedAt+GlassMaterialHold::DurationMs-1;
+        CHECK(CompositorBodyRendererToken(rendererOwner,true)==admitted);
+        ++g_lapicTickCount;
+        CHECK(!CompositorBodyRendererToken(rendererOwner,true));
+        CHECK(!present(rendererOwner));
+        const uint64_t afterSilence=CompositorBodyRendererToken(rendererOwner,true);
+        CHECK(afterSilence>admitted);
+        // The CPU compositor draws the screen after a lapse.
+        g_lapicTickCount+=COMPOSITOR_PRESENT_LEASE_MS;
+        CompositorExpirePresentLease();
+        CHECK(CompositorBodyRendererToken(rendererOwner,true)==afterSilence);
+        g_dirtyMinY=0;g_dirtyMaxY=6;CompositorFlipSoftware();
+        CHECK(!g_scanoutContainsLeasedFrame && !CompositorBodyRendererToken(rendererOwner,true));
+        CHECK(!present(rendererOwner));
+        const uint64_t afterCpuFrame=CompositorBodyRendererToken(rendererOwner,true);
+        CHECK(afterCpuFrame>afterSilence);
+        // Another renderer's frame replaces the picture after a lapse.
+        g_lapicTickCount+=COMPOSITOR_PRESENT_LEASE_MS;
+        CHECK(!present(otherRenderer) && !CompositorBodyRendererToken(rendererOwner,true));
+        g_lapicTickCount+=COMPOSITOR_PRESENT_LEASE_MS;
+        CHECK(!CompositorBodyRendererToken(rendererOwner,true));
+        CHECK(!present(rendererOwner) && CompositorBodyRendererToken(rendererOwner,true)>afterCpuFrame);
+        // The Performance appearance and a renderer exit withdraw at once.
+        g_materialFrame=BROOK_APPEARANCE_PERFORMANCE;
+        CHECK(!CompositorBodyRendererToken(rendererOwner,true));
+        g_materialFrame=BROOK_APPEARANCE_DEFAULT;
+        CHECK(CompositorBodyRendererToken(rendererOwner,true));
+        CompositorReleasePresentLease(rendererOwner);
+        CHECK(!CompositorBodyRendererToken(rendererOwner,true));
+        g_materialFrame=materialBefore;g_lapicTickCount=tickBefore;
+        g_dirtyMinY=0;g_dirtyMaxY=6;CompositorFlipSoftware();
+        CHECK(!g_scanoutContainsLeasedFrame && !g_scanoutNeedsRepair && framebuffer[10]==0xdeadbeef);
+    }
     protectedWindows = true;
     for (const uint32_t flags : {BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER, BROOK_DEBUG_FRAME_FLAG_WINDOW_CROP}) {
         const auto denied = CompositorRequestDebugFrameOptions(77, flags, 9, 90, &requestError);

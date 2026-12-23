@@ -203,6 +203,7 @@ static GlassMaterialHold g_nvGlassMaterial;
 // published. Protected by the scanout mapping lock, like the image itself.
 static uint64_t g_leasedFrameEpoch=0, g_leasedFrameTick=0;
 static uint64_t g_leasedFrameDisplay=0, g_leasedFrameBackdrop=0;
+static uint64_t g_leasedFrameOwner=0; // the renderer that last took or renewed the present lease
 static uint32_t g_leasedFrameMode=BROOK_DEBUG_FRAME_PRESENT_NONE;
 // Valid only for the renderer's pixels in the firmware framebuffer.
 // Flipped images carry their own record under the device scanout lock.
@@ -1483,16 +1484,33 @@ bool CompositorGlassActive(){
 static uint64_t g_rendererCapsOwner=0;
 static uint32_t g_rendererCaps=0;
 static uint64_t g_bodyRendererToken=0;
+// Whether the screen still shows the capable renderer's last frame, although
+// its present lease may have lapsed. A late frame ends the lease, but on its
+// own it replaces no pixels: the Glass that frame drew is still on screen, so
+// withdrawing it made applications repaint opaque and back within about 0.1 s
+// (Brook Music during a library scan, RTX, 22 Dec 2026). The admission really
+// ends when the renderer exits or drops the capability, another renderer or
+// the CPU compositor draws the screen, the display layout changes, or no frame
+// arrives for the hold the window frames use as well. A scanout marked for
+// repair does not end it: a lapsed head lease alone sets that mark.
+static bool GlassBodyFrameShownLocked(uint64_t tick)
+{
+    return g_rendererCapsOwner && g_leasedFrameOwner == g_rendererCapsOwner &&
+           g_scanoutContainsLeasedFrame && g_leasedFrameDisplay == g_displayGeneration &&
+           tick >= g_leasedFrameTick && tick - g_leasedFrameTick < GlassMaterialHold::DurationMs;
+}
 // The same process may acquire a new lease after an expiry. Its previous
 // frame's body admission cannot survive the handoff back from a fallback.
 static bool AcquireDesktopPresentLeaseLocked(uint64_t owner, uint64_t tick)
 {
     const bool newLease = g_presentLease.owner != owner || !g_presentLease.Active(tick);
+    const bool bodyContinues = owner == g_rendererCapsOwner && GlassBodyFrameShownLocked(tick);
     if (!g_presentLease.Acquire(owner, tick, COMPOSITOR_PRESENT_LEASE_MS)) return false;
+    g_leasedFrameOwner = owner;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     if(newLease)++g_glassFrontMaterial;
 #endif
-    if (newLease && owner == g_rendererCapsOwner && (g_rendererCaps & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY))
+    if (newLease && !bodyContinues && owner == g_rendererCapsOwner && (g_rendererCaps & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY))
         ++g_bodyRendererToken;
     return true;
 }
@@ -1542,8 +1560,12 @@ uint64_t CompositorBodyRendererToken(uint64_t owner, bool requireActiveLease)
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     if (!g_rendererCapsOwner || (owner && owner != g_rendererCapsOwner) ||
         !(g_rendererCaps & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY)) return 0;
-    if (requireActiveLease && (!CompositorGlassActive() ||
-        !g_presentLease.Active(ApicTickCount()) || g_presentLease.owner != g_rendererCapsOwner)) return 0;
+    if (requireActiveLease) {
+        const uint64_t tick = ApicTickCount();
+        const bool leased = g_presentLease.Active(tick);
+        if (!CompositorGlassActive() ||
+            (leased ? g_presentLease.owner != g_rendererCapsOwner : !GlassBodyFrameShownLocked(tick))) return 0;
+    }
     return g_bodyRendererToken;
 }
 // Which compositor shows the desktop decides backdrop blur: a renderer

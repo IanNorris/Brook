@@ -1,0 +1,34 @@
+--- a/desktop_renderer.c
++++ b/desktop_renderer.c
+@@ -1756,18 +1756,25 @@
+         if(offers[i] && !visible[i] && !desktop_offer_slot_used(offers,visible,count,offers[i]))
+             g_nvOccludedOffers+=desktop_gpu_channel_occluded(&g_gpuChannel,offers[i],frame);
+ }
+-/* Match the body descriptor to the actual captured client layer, which can
+- * have changed since the earlier query. Do not reuse a material past a remap. */
+-static unsigned client_body_row(const struct BrookDesktopBodies *bodies,const struct BrookDesktopLayer *layer)
++/* Match the body descriptor to the actual captured client layer. The window
++ * may have published a newer picture since the descriptor was read: that
++ * changes only the pixels above the material, which is drawn from the
++ * window's rectangle. Leaving the material out for that frame made the glass
++ * jump between opacities whenever an application drew at the wrong moment.
++ * The row then names the generation the frame really shows, so the kernel
++ * accepts the report. Do not reuse a material past a remap or a move. */
++static unsigned client_body_row(struct BrookDesktopBodies *bodies,const struct BrookDesktopLayer *layer)
+ {
+     for(unsigned i=0;i<bodies->count;++i){
+-        const struct BrookDesktopBody *b=&bodies->bodies[i];
++        struct BrookDesktopBody *b=&bodies->bodies[i];
+         if(b->window!=layer->window)continue;
+-        if(b->incarnation==layer->incarnation && b->generation==layer->generation &&
++        if(b->incarnation==layer->incarnation &&
+            b->x==layer->clientX && b->y==layer->clientY &&
+            b->width==layer->clientWidth && b->height==layer->clientHeight &&
+-           (b->flags&BROOK_GLASS_BODY_MATERIAL) && brook_glass_body_flags_valid(b->flags))
++           (b->flags&BROOK_GLASS_BODY_MATERIAL) && brook_glass_body_flags_valid(b->flags)){
++            b->generation=layer->generation;
+             return i+1;
++        }
+         break;
+     }
+     return 0;

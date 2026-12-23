@@ -42,9 +42,11 @@ enum { W=640,H=384,CW=128,CH=96,CX=40,CY=40, CHROME_W=136, CHROME_H=112,
 enum { GAME_WINDOW=1, SIBLING_WINDOW=2, GAME_INCARNATION=7, SIBLING_INCARNATION=9 };
 static struct {
     unsigned submissions, completed, presented, reports, admitted, lastMask;
-    int argb, rejected, failedPresent, disabledAtlas, wrongGeneration, stale, occluded;
+    int argb, rejected, failedPresent, disabledAtlas, wrongIncarnation, stale, occluded;
     unsigned tiles, bodyDraws, directPresents;
     int direct;
+    /* The client publishes this many pictures between the body query and the capture. */
+    unsigned lateCommits;
     int chrome,chromeError;
     uint64_t chromeKey,chromeExpectedVersion;
     unsigned chromeCaptures,chromeKeeps,chromeChecks,spanChecks;
@@ -59,10 +61,11 @@ static struct {
     unsigned headCopies,siblingPresents;
     struct BrookGpuNvRect siblingRect;
 } test;
+enum { BODY_GENERATION=3, BODY_INCARNATION=7 };
 static struct BrookDesktopBody body(void)
 {
     return (struct BrookDesktopBody){.window=1,.flags=BROOK_GLASS_BODY_MATERIAL,
-        .incarnation=7,.generation=test.wrongGeneration?4:3,.requestRevision=11,.x=CX,.y=CY,.width=CW,.height=CH};
+        .incarnation=test.wrongIncarnation?BODY_INCARNATION+1:BODY_INCARNATION,.generation=BODY_GENERATION,.requestRevision=11,.x=CX,.y=CY,.width=CW,.height=CH};
 }
 static void layer_query(struct BrookDesktopLayers *l)
 {
@@ -109,6 +112,8 @@ long body_test_syscall(long number,...)
         case BROOK_DESKTOP_BODIES_APPLIED:{
             const struct BrookDesktopBodies *b=(void*)l;
             struct BrookDesktopBody expected=body();
+            /* The kernel compares the report with what the window shows now. */
+            expected.generation+=test.lateCommits;
             assert(test.presented>test.reports && b->count==1 && b->scene==19);
             ++test.reports;test.lastMask=b->admitted;
             if(test.stale)return errno=EAGAIN,-1;
@@ -161,6 +166,7 @@ long body_test_syscall(long number,...)
             assert(l->count==1 && l->layers[0].pixels && l->layers[0].capacity>=CW*CH*4);
             uint32_t *pixels=(void*)(uintptr_t)l->layers[0].pixels;
             for(unsigned i=0;i<CW*CH;++i)pixels[i]=test.argb?0:0xffaabbcc;
+            l->layers[0].generation+=test.lateCommits;
             return 0;}
         case BROOK_DESKTOP_CHROME_QUERY:
         case BROOK_DESKTOP_CHROME_TRACKED_CAPTURE:
@@ -297,7 +303,7 @@ BrookVkResult test_submit(BrookVkQuadPass *p,const uint32_t *scene,size_t words,
                 ++test.bodyDraws;
         assert((test.bodyDraws!=0)==test.argb);
     }
-    assert(test.tiles==!(test.disabledAtlas || test.wrongGeneration || test.occluded));
+    assert(test.tiles==!(test.disabledAtlas || test.wrongIncarnation || test.occluded));
     return test.rejected?BROOK_VK_REJECTED:BROOK_VK_PENDING;
 }
 BrookVkResult test_wait(BrookVkQuadPass *p,uint64_t timeout){(void)p;assert(timeout);++test.completed;return BROOK_VK_COMPLETE;}
@@ -492,10 +498,16 @@ int main(int argc,char **argv)
     test.failedPresent=0;test.stale=1;test.admitted=0;
     assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
     assert(test.lastMask==1 && test.admitted==0 && g_bodyStats.stale==1);
-    test.stale=0;test.wrongGeneration=1;
+    /* A picture published between the body query and the capture: the glass
+     * stays, and the report names the picture this frame shows. */
+    test.stale=0;test.lateCommits=1;
+    assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
+    assert(test.tiles==1 && test.bodyDraws && test.lastMask==1 && test.admitted==1);
+    puts("late client commit keeps the Glass material");
+    test.lateCommits=0;test.wrongIncarnation=1;
     assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
     assert(!test.tiles && !test.admitted);
-    test.wrongGeneration=0;test.occluded=1;
+    test.wrongIncarnation=0;test.occluded=1;
     ctx.overlayBands.count=1;
     ctx.overlayBands.bands[0]=(struct BrookDesktopOverlayBand){CX,CY,CW,CH};
     ctx.overlayOpaque=1;held_source(&ctx.overlay[0],CW*CH*4);
@@ -505,7 +517,7 @@ int main(int argc,char **argv)
     test.disabledAtlas=1;
     assert(!render_frame(-1,&ctx,&visible,&presented,NULL,0,0,0,NULL));
     assert(!test.tiles && !test.admitted);
-    assert(g_bodyStats.requested==5 && g_bodyStats.admitted==2 && g_bodyStats.fallback==3);
+    assert(g_bodyStats.requested==6 && g_bodyStats.admitted==3 && g_bodyStats.fallback==3);
     /* Real render_frame capture/keep path with an owned chrome source. The
      * quad submission double checks the actual version-only snapshot wire. */
     test.chrome=1;test.disabledAtlas=0;test.chromeKey=1;test.chromeExpectedVersion=1;
@@ -576,7 +588,7 @@ int main(int argc,char **argv)
     test.chrome=0;g_chromeKeep=0;g_chromeSpanCapture=0;
     /* A fullscreen direct scanout may bypass composition entirely. Keep an
      * unmatched body query in the scene so an accidental APPLIED is visible. */
-    test.direct=1;test.disabledAtlas=0;test.wrongGeneration=1;
+    test.direct=1;test.disabledAtlas=0;test.wrongIncarnation=1;
     g_nvDirectScanout=1;g_focusSupported=1;
     assert(!setenv("BROOK_RENDER_SELECTIVE_CAPTURE","1",1));
     struct DesktopGpuOffer *offer=&g_gpuChannel.offers[0];
