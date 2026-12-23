@@ -21,7 +21,7 @@ constexpr uint8_t kBootGuid[16] = {2, 7, 1, 8}, kOtherGuid[16] = {3, 1, 4, 1};
 
 uint64_t clockMs = 1000;
 uint64_t Now() { return clockMs; }
-bool failAllocation = false;
+unsigned failingAllocation = 0; // which kmalloc from now on fails; 0 for none
 
 void Put(uint8_t* p, uint64_t value, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i) p[i] = uint8_t(value >> (8 * i));
@@ -167,7 +167,8 @@ void CheckUnrelatedSticks() {
     Disk blank{kStickSectors}; ExpectHarmless(blank, Verdict::Unrelated);
     Disk tiny{8}; ExpectHarmless(tiny, Verdict::Unrelated);
     Disk empty{0}; ExpectHarmless(empty, Verdict::Unrelated);
-    Disk large{kBootDiskSectors}; large.blockSize = 4096; ExpectHarmless(large, Verdict::Unrelated);
+    // Even with the right bytes: firmware read the boot disk in 512-byte sectors.
+    Disk large = BootDisk(); large.blockSize = 4096; ExpectHarmless(large, Verdict::Unrelated);
 
     Disk noise{kStickSectors};
     for (uint64_t lba : {uint64_t(0), uint64_t(1), uint64_t(2), kStickSectors - 33, kStickSectors - 1})
@@ -238,6 +239,9 @@ void CheckClones() {
     moved = {}; moved.first = 4096;
     Disk otherExtent{kStickSectors}; WriteGpt(otherExtent, moved);
     ExpectRefused(otherExtent, Result::Ambiguous, Verdict::Moved);
+    moved = {}; moved.first = 2040; moved.sectors = 1032; // only the start differs
+    Disk otherStart{kStickSectors}; WriteGpt(otherStart, moved);
+    ExpectRefused(otherStart, Result::Ambiguous, Verdict::Moved);
     // Beyond the first 16 KiB of an unusually large but valid entry array.
     moved = {}; moved.entry = 100; moved.entrySize = 1024;
     Disk farEntry{kStickSectors}; WriteGpt(farEntry, moved);
@@ -265,8 +269,96 @@ void CheckSilentAndSlowDisks() {
     Disk slow = ForeignStick(); slow.answerMs = 4900;
     Put(slow.Sector(1) + 80, 128, 4); Put(slow.Sector(1) + 84, 8192, 4);
     clockMs = 0;
-    ExpectHarmless(slow, Verdict::Unanswered);
+    ExpectHarmless(slow, Verdict::TooSlow);
     assert(slow.reads == 2 && clockMs == 2 * 2 * 4900);
+    // Slow, but intact and foreign as far as it was read: no reason to stop.
+    Disk slowForeign{kBootDiskSectors}; slowForeign.answerMs = 4000;
+    Table other{}; other.guid = kOtherGuid; WriteGpt(slowForeign, other);
+    ExpectHarmless(slowForeign, Verdict::Unrelated);
+
+    // The time limit is never reported as damage. 1.5 s per read runs out
+    // while validating, 4.9 s before the entry array was seen completely.
+    std::vector<Verdict> verdicts;
+    Disk boot = BootDisk(); boot.answerMs = 1500;
+    assert(Scan({&boot}, verdicts) == Result::TooSlow && verdicts[0] == Verdict::CarrierTooSlow);
+    Disk clone = BootDisk();
+    assert(Scan({&boot, &clone}, verdicts) == Result::Ambiguous);
+    boot.answerMs = 900;
+    assert(Scan({&boot}, verdicts) == Result::Match);
+    boot.answerMs = 1500; boot.Sector(1)[16] ^= 1; // damaged as well: found out in time, so say that
+    assert(Scan({&boot}, verdicts) == Result::Damaged);
+    Disk slowLarge{kRequiredSectors}; WriteGpt(slowLarge, other); slowLarge.answerMs = 4900;
+    Put(slowLarge.Sector(1) + 80, 128, 4); Put(slowLarge.Sector(1) + 84, 8192, 4);
+    ExpectRefused(slowLarge, Result::Unanswered, Verdict::TooSlow);
+}
+
+// Gives the entry array and header at headerLba valid checksums again.
+void Reseal(Disk& disk, uint64_t headerLba) {
+    auto* h = disk.Sector(headerLba);
+    const uint64_t arrayLba = StrictLe64(h + 72);
+    const uint32_t bytes = StrictLe32(h + 80) * StrictLe32(h + 84);
+    std::vector<uint8_t> entries(bytes);
+    for (uint32_t at = 0; at < bytes; at += 512)
+        std::memcpy(entries.data() + at, disk.Sector(arrayLba + at / 512), bytes - at < 512 ? bytes - at : 512);
+    Put(h + 88, StrictCrc32(entries.data(), bytes), 4);
+    Put(h + 16, StrictCrc32(h, 92, true), 4);
+}
+
+// A former clone keeps its old backup GPT at the end of the disk.
+void CheckReformattedClones() {
+    constexpr uint64_t imageSectors = 9056;
+    constexpr uint32_t imageEntries = 248; // what xorriso writes; more than Brook accepts on a boot disk
+    const auto formerClone = [] {
+        Disk disk = BootDisk();
+        for (uint64_t lba = 0; lba < 34; ++lba) disk.data.erase(lba);
+        return disk;
+    };
+    const auto withImage = [&](uint8_t diskGuid) {
+        Disk disk = formerClone();
+        Disk image{imageSectors};
+        Table table{}; table.guid = kOtherGuid; table.count = imageEntries;
+        WriteGpt(image, table);
+        image.Sector(1)[56] = diskGuid; Reseal(image, 1);
+        for (auto& [lba, bytes] : image.data) disk.data[lba] = bytes;
+        return disk;
+    };
+    constexpr uint8_t imageDiskGuid = 7, bootDiskGuid = 9; // first byte; WriteGpt uses 9
+
+    Disk zeroed = formerClone(); ExpectHarmless(zeroed, Verdict::Unrelated);
+    Disk mbr = formerClone();
+    auto* sector = mbr.Sector(0);
+    sector[446 + 4] = 0x0c; Put(sector + 446 + 8, 2048, 4); Put(sector + 446 + 12, 4096, 4); sector[510] = 0x55; sector[511] = 0xaa;
+    ExpectHarmless(mbr, Verdict::Unrelated);
+    assert(mbr.reads == 1); // decided without touching the end of the disk
+    Disk iso = withImage(imageDiskGuid); ExpectHarmless(iso, Verdict::Unrelated);
+    // Its unreadable end changes nothing.
+    iso.failFrom = kBootDiskSectors - 1; ExpectHarmless(iso, Verdict::Unrelated);
+
+    // An image whose own table is broken proves nothing, so the old backup counts.
+    for (unsigned headerByte : {0u, 17u, 57u, 88u}) {
+        Disk broken = withImage(imageDiskGuid); broken.Sector(1)[headerByte] ^= 1;
+        ExpectRefused(broken, Result::Ambiguous, Verdict::Damaged);
+    }
+    Disk brokenArray = withImage(imageDiskGuid); brokenArray.Sector(2 + imageEntries * 128 / 512 - 1)[100] ^= 1;
+    ExpectRefused(brokenArray, Result::Ambiguous, Verdict::Damaged);
+    Disk misplaced = withImage(imageDiskGuid); Put(misplaced.Sector(1) + 24, 2, 8); Reseal(misplaced, 1);
+    ExpectRefused(misplaced, Result::Ambiguous, Verdict::Damaged);
+    // Both tables name the same disk: its own backup, not a leftover.
+    Disk sameDisk = withImage(bootDiskGuid);
+    ExpectRefused(sameDisk, Result::Ambiguous, Verdict::Damaged);
+
+    // The real boot disk with a damaged primary is still found, and a clone
+    // beside it is still not chosen, also when its backup cannot be read.
+    std::vector<Verdict> verdicts;
+    Disk boot = BootDisk(); boot.data.erase(1); boot.data.erase(2);
+    assert(Scan({&boot}, verdicts) == Result::Damaged);
+    for (unsigned slot : {1u, 2u, 3u}) { // a hybrid MBR may list the protective entry later
+        Disk hybrid = boot;
+        hybrid.Sector(0)[446 + 4] = 0x0c; hybrid.Sector(0)[446 + slot * 16 + 4] = 0xee;
+        assert(Scan({&hybrid}, verdicts) == Result::Damaged);
+    }
+    boot.failFrom = kBootDiskSectors - 1;
+    ExpectRefused(boot, Result::Unanswered, Verdict::Unanswered);
 }
 
 void CheckMissingAndDamagedBootDisk() {
@@ -284,9 +376,13 @@ void CheckMissingAndDamagedBootDisk() {
     Disk boot = BootDisk(); boot.failFrom = 0;
     assert(Scan({&boot}, verdicts) == Result::Unanswered);
     boot = BootDisk();
-    failAllocation = true;
+    failingAllocation = 1;
     assert(Scan({&boot}, verdicts) == Result::Unavailable && verdicts[0] == Verdict::Unanswered);
-    failAllocation = false;
+    // No memory to validate the clone (third allocation): it still counts as one.
+    Disk clone = BootDisk();
+    failingAllocation = 3;
+    assert(Scan({&boot, &clone}, verdicts) == Result::Ambiguous && verdicts[1] == Verdict::Damaged);
+    assert(!failingAllocation);
 
     auto refused = [&](auto change) {
         auto identity = Identity(); change(identity);
@@ -310,7 +406,7 @@ void CheckManySticks() {
 }
 }
 
-extern "C" void* kmalloc(uint64_t bytes) { return failAllocation ? nullptr : std::malloc(bytes); }
+extern "C" void* kmalloc(uint64_t bytes) { return failingAllocation && !--failingAllocation ? nullptr : std::malloc(bytes); }
 extern "C" void kfree(void* memory) { std::free(memory); }
 namespace brook { extern "C" void SerialPrintf(const char*, ...) {} }
 
@@ -319,6 +415,7 @@ int main() {
     CheckHostileHeaders();
     CheckClones();
     CheckSilentAndSlowDisks();
+    CheckReformattedClones();
     CheckMissingAndDamagedBootDisk();
     CheckManySticks();
     std::puts("boot volume scan: ok");

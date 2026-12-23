@@ -11,8 +11,10 @@
 // partition GUID in a table that one of its two GPT headers points to. That
 // gives a safe rule for a disk with a damaged or unusual table: if neither
 // header leads to the GUID, the disk is not the boot disk and must not stop
-// the boot. Any second disk that does carry the GUID, damaged or not, makes
-// the choice a guess, and Brook refuses to guess.
+// the boot. The backup header counts only where firmware could have turned to
+// it, because reformatted disks often keep an old one. Any second disk that
+// does carry the GUID, damaged or not, makes the choice a guess, and Brook
+// refuses to guess.
 namespace brook {
 
 // 512-byte LBAs; the GUID is in on-disk byte order.
@@ -30,7 +32,9 @@ enum class BootDiskVerdict : uint8_t {
     Match,       // valid GPT whose entry is exactly the loader's partition
     Moved,       // valid GPT with the boot GUID at another entry or extent
     Damaged,     // carries the boot GUID, but its GPT does not validate
-    Unanswered,  // its primary GPT could not be read (in time)
+    CarrierTooSlow, // carries the boot GUID, but the time ran out before it was validated
+    Unanswered,  // a table that could hold the boot GUID could not be read
+    TooSlow,     // the same, because the time limit ran out
 };
 
 enum class BootVolumeResult : uint8_t {
@@ -38,7 +42,8 @@ enum class BootVolumeResult : uint8_t {
     Missing,     // no disk carries it at the expected entry and extent
     Damaged,     // only one disk carries it, but that disk's GPT is damaged
     Ambiguous,   // two or more disks carry it: a clone of the boot disk
-    Unanswered,  // a disk large enough to be the boot disk did not answer
+    TooSlow,     // only one disk carries it, but it answers too slowly to validate
+    Unanswered,  // a disk large enough to be the boot disk did not answer (in time)
     Unavailable, // unusable loader identity or no memory; nothing was decided
 };
 

@@ -595,24 +595,26 @@ BootVolumeResult BootStickIdentifyManagedDisk(uint64_t requiredSectors)
 
 void BootStickExplainRefusal(BootVolumeResult result)
 {
-    const bool ambiguous = result == BootVolumeResult::Ambiguous;
-    if (!ambiguous && result != BootVolumeResult::Unanswered) return;
+    const bool unanswered = result == BootVolumeResult::Unanswered;
+    if (!unanswered && result != BootVolumeResult::Ambiguous && result != BootVolumeResult::TooSlow) return;
     for (uint32_t i = 0; i < g_scannedDisks; ++i) {
-        const bool silent = g_verdicts[i] == BootDiskVerdict::Unanswered;
-        if (g_verdicts[i] == BootDiskVerdict::Unrelated || silent == ambiguous) continue;
+        const bool slow = g_verdicts[i] == BootDiskVerdict::TooSlow;
+        const bool unread = slow || g_verdicts[i] == BootDiskVerdict::Unanswered;
+        if (g_verdicts[i] == BootDiskVerdict::Unrelated || unread != unanswered) continue;
         const uint64_t gigabytes = DeviceBlockCount(g_scanned[i]) * DeviceBlockSize(g_scanned[i]) / 1000000000;
-        if (ambiguous) KPrintf("usb-system: %s (%lu GB) carries the identity of the boot disk\n",
-                               g_scanned[i]->name, static_cast<unsigned long>(gigabytes));
-        else KPrintf("usb-system: %s (%lu GB) does not answer\n",
-                     g_scanned[i]->name, static_cast<unsigned long>(gigabytes));
+        KPrintf("usb-system: %s (%lu GB) %s\n", g_scanned[i]->name, static_cast<unsigned long>(gigabytes),
+                slow ? "answers too slowly" : unread ? "does not answer" : "carries the identity of the boot disk");
     }
     // Short lines: the console window clips long ones.
-    if (ambiguous) {
+    if (result == BootVolumeResult::TooSlow) {
+        KPuts("usb-system: The boot disk answers too slowly to be checked.\n");
+        KPuts("usb-system: Try another USB port or cable and restart.\n");
+    } else if (!unanswered) {
         KPuts("usb-system: A copy of the boot disk is plugged in. Brook cannot tell which is real.\n");
         KPuts("usb-system: Unplug the copy and restart.\n");
     } else {
-        KPuts("usb-system: A disk that does not answer could be the real boot disk.\n");
-        KPuts("usb-system: Unplug it and restart.\n");
+        KPuts("usb-system: A disk that Brook cannot check could be the real boot disk.\n");
+        KPuts("usb-system: If it is another disk, unplug it and restart.\n");
     }
 }
 

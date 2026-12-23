@@ -12,6 +12,8 @@ constexpr uint32_t kChunkBytes = 16384;          // the standard 128 x 128-byte 
 constexpr uint32_t kMaximumArrayBytes = 1 << 20; // StrictGptCheckHeader's own limit
 constexpr uint32_t kGuidBytes = 16;
 constexpr uint32_t kEntryBytes = 128;
+constexpr uint32_t kHeaderBytes = 92;            // the smallest valid GPT header
+constexpr uint32_t kDiskGuidOffset = 56;
 constexpr uint64_t kPrimaryHeaderLba = 1;
 constexpr uint64_t kPrimaryEntriesLba = 2;
 constexpr uint64_t kBackupEntriesFromEnd = 33;   // 32 sectors of entries, then the header
@@ -23,26 +25,31 @@ bool SameGuid(const uint8_t* a, const uint8_t* b) {
 }
 
 // Reads one disk within its time budget. Callers give up on the disk after the
-// first failure: the driver may need seconds to notice each one.
+// first failure: the driver may need seconds to notice each one, and refuses
+// every later read of a disk that failed once.
 struct DiskReader {
     Device* disk;
     uint64_t sectors;
     uint64_t (*nowMs)();
     uint64_t startedMs;
+    bool outOfTime = false; // the last failure was the budget's, not the disk's
 
     bool Read(uint64_t lba, void* data, uint32_t bytes) {
         const uint64_t count = (uint64_t(bytes) + kSectorBytes - 1) / kSectorBytes;
         if (lba >= sectors || count > sectors - lba) return false;
-        return nowMs() - startedMs <= kBootDiskScanBudgetMs &&
-               disk->ops->read(disk, lba * kSectorBytes, data, bytes) == int(bytes);
+        outOfTime = nowMs() - startedMs > kBootDiskScanBudgetMs;
+        return !outOfTime && disk->ops->read(disk, lba * kSectorBytes, data, bytes) == int(bytes);
     }
 };
 
 enum class Search : uint8_t { Absent, Found, Unread };
 
 // Looks for the GUID in the entry array starting at lba. Entries are at least
-// 16-byte aligned whatever size a damaged header claims.
-Search SearchArray(DiskReader& reader, uint64_t lba, uint32_t bytes, const uint8_t* guid, uint8_t* chunk) {
+// 16-byte aligned whatever size a damaged header claims. After Absent, crc
+// covers the first checkedBytes of the array.
+Search SearchArray(DiskReader& reader, uint64_t lba, uint32_t bytes, const uint8_t* guid, uint8_t* chunk,
+                   uint32_t checkedBytes, uint32_t& crc) {
+    crc = kStrictCrc32Seed;
     if (lba >= reader.sectors) return Search::Absent;
     const uint64_t available = (reader.sectors - lba) * kSectorBytes;
     if (bytes > available) bytes = uint32_t(available);
@@ -51,28 +58,78 @@ Search SearchArray(DiskReader& reader, uint64_t lba, uint32_t bytes, const uint8
         if (!reader.Read(lba + done / kSectorBytes, chunk, part)) return Search::Unread;
         for (uint32_t at = 0; at + kGuidBytes <= part; at += kGuidBytes)
             if (SameGuid(chunk + at, guid)) return Search::Found;
+        for (uint32_t at = 0; at < part && done + at < checkedBytes; ++at) crc = StrictCrc32AddByte(crc, chunk[at]);
         done += part;
     }
+    crc = ~crc;
     return Search::Absent;
 }
 
+struct TableSearch {
+    Search guid;
+    bool intact; // header and entry array match their checksums; known only if the GUID is absent
+};
+
 // One GPT header and the entry array it leads to. A damaged header may point
-// nowhere, so the standard place is searched as well. Checksums are ignored on
-// purpose: a table too damaged to use can still show whose copy it is.
-Search SearchTable(DiskReader& reader, uint64_t headerLba, uint64_t standardLba,
-                   const uint8_t* guid, uint8_t* chunk) {
+// nowhere, so the standard place is searched as well. A table too damaged to
+// use can still show whose copy it is. "Intact" is looser than Brook's own
+// validation because installer images use layouts Brook would not accept as a
+// boot disk (more than 128 entries, a backup that is not at the disk's end).
+TableSearch SearchTable(DiskReader& reader, const uint8_t* header, uint64_t headerLba, uint64_t standardLba,
+                        const uint8_t* guid, uint8_t* chunk) {
     static constexpr uint8_t signature[8] = {'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'};
-    if (!reader.Read(headerLba, chunk, kSectorBytes)) return Search::Unread;
     // Firmware ignores a header without the signature, and so do we.
-    for (uint32_t i = 0; i < sizeof(signature); ++i) if (chunk[i] != signature[i]) return Search::Absent;
-    const uint64_t declaredLba = StrictLe64(chunk + 72);
-    const uint64_t declaredBytes = uint64_t(StrictLe32(chunk + 80)) * StrictLe32(chunk + 84);
+    for (uint32_t i = 0; i < sizeof(signature); ++i)
+        if (header[i] != signature[i]) return {Search::Absent, false};
+    const uint32_t headerBytes = StrictLe32(header + 12), entryBytes = StrictLe32(header + 84);
+    const uint64_t declaredLba = StrictLe64(header + 72);
+    const uint64_t declaredBytes = uint64_t(StrictLe32(header + 80)) * entryBytes;
+    const bool plausible = declaredBytes && declaredBytes <= kMaximumArrayBytes;
     uint32_t bytes = kChunkBytes;
-    if (declaredBytes > bytes && declaredBytes <= kMaximumArrayBytes)
+    if (plausible && declaredBytes > bytes)
         bytes = uint32_t((declaredBytes + kSectorBytes - 1) / kSectorBytes * kSectorBytes);
-    const Search declared = SearchArray(reader, declaredLba, bytes, guid, chunk);
-    if (declared != Search::Absent || declaredLba == standardLba) return declared;
-    return SearchArray(reader, standardLba, kChunkBytes, guid, chunk);
+    uint32_t crc = 0;
+    const Search declared = SearchArray(reader, declaredLba, bytes, guid, chunk,
+                                        plausible ? uint32_t(declaredBytes) : 0, crc);
+    if (declared != Search::Absent) return {declared, false};
+    const bool intact = plausible && entryBytes >= kEntryBytes &&
+        headerBytes >= kHeaderBytes && headerBytes <= kSectorBytes &&
+        StrictCrc32(header, headerBytes, true) == StrictLe32(header + 16) &&
+        StrictLe64(header + 24) == headerLba && declaredLba < reader.sectors &&
+        declaredBytes <= (reader.sectors - declaredLba) * kSectorBytes && crc == StrictLe32(header + 88);
+    if (intact || declaredLba == standardLba) return {Search::Absent, intact};
+    return {SearchArray(reader, standardLba, kChunkBytes, guid, chunk, 0, crc), false};
+}
+
+// Does the start of the disk still announce a GPT? Only the type is looked at:
+// hybrid images add entries of their own and sizes are often wrong.
+bool AnnouncesGpt(const uint8_t* mbr) {
+    constexpr uint32_t firstEntry = 446, entryBytes = 16, entries = 4, typeOffset = 4;
+    constexpr uint8_t protectiveType = 0xee;
+    for (uint32_t i = 0; i < entries; ++i)
+        if (mbr[firstEntry + i * entryBytes + typeOffset] == protectiveType) return true;
+    return false;
+}
+
+// The start of the disk does not hold the GUID. Does the backup table at its
+// end? Reformatting a disk or writing an image over its start often leaves an
+// old backup behind, so it counts only where firmware could have turned to it:
+//  - the start still announces a GPT (a plain MBR or FAT start does not), and
+//  - the primary table is not intact. If it is, the disk is what that table
+//    says, for example an installer stick. One exception: the backup belongs
+//    to the same disk GUID. Then it is no leftover but this disk's own table,
+//    caught halfway through a change, and stays suspicious.
+// Decided from the start before touching the end: sticks with a false capacity
+// fail there, and the driver answers nothing after that.
+Search SearchBackup(DiskReader& reader, const uint8_t* start, bool primaryIntact,
+                    const uint8_t* guid, uint8_t* chunk) {
+    if (!AnnouncesGpt(start)) return Search::Absent;
+    uint8_t header[kSectorBytes];
+    if (!reader.Read(reader.sectors - 1, header, sizeof(header)))
+        return primaryIntact ? Search::Absent : Search::Unread;
+    if (primaryIntact && !SameGuid(start + kSectorBytes + kDiskGuidOffset, header + kDiskGuidOffset))
+        return Search::Absent;
+    return SearchTable(reader, header, reader.sectors - 1, reader.sectors - kBackupEntriesFromEnd, guid, chunk).guid;
 }
 
 // The disk carries the GUID. Only a fully valid GPT may say where.
@@ -115,16 +172,17 @@ BootDiskVerdict InspectDisk(Device* disk, const BootVolumeIdentity& identity, ui
     if (DeviceBlockSize(disk) != kSectorBytes || sectors < kMinimumSectors ||
         sectors > ~uint64_t{0} / kSectorBytes) return BootDiskVerdict::Unrelated;
     DiskReader reader{disk, sectors, nowMs, nowMs()};
-    const Search primary = SearchTable(reader, kPrimaryHeaderLba, kPrimaryEntriesLba, identity.guid, chunk);
-    if (primary == Search::Unread) return BootDiskVerdict::Unanswered;
-    // The backup matters for a clone whose primary is damaged, because
-    // firmware falls back to it. An unreadable end of the disk (common on
-    // sticks with a false capacity) proves nothing: every managed boot has
-    // validated the boot disk's primary, which was just read without the GUID.
-    if (primary != Search::Found &&
-        SearchTable(reader, sectors - 1, sectors - kBackupEntriesFromEnd, identity.guid, chunk) != Search::Found)
-        return BootDiskVerdict::Unrelated;
-    return ValidateCarrier(reader, identity, entryOut);
+    const auto unanswered = [&] { return reader.outOfTime ? BootDiskVerdict::TooSlow : BootDiskVerdict::Unanswered; };
+    uint8_t start[2 * kSectorBytes]; // the MBR and the primary header, in one request
+    if (!reader.Read(0, start, sizeof(start))) return unanswered();
+    const TableSearch primary = SearchTable(reader, start + kSectorBytes, kPrimaryHeaderLba, kPrimaryEntriesLba,
+                                            identity.guid, chunk);
+    Search found = primary.guid;
+    if (found == Search::Absent) found = SearchBackup(reader, start, primary.intact, identity.guid, chunk);
+    if (found == Search::Unread) return unanswered();
+    if (found == Search::Absent) return BootDiskVerdict::Unrelated;
+    const auto verdict = ValidateCarrier(reader, identity, entryOut);
+    return verdict == BootDiskVerdict::Damaged && reader.outOfTime ? BootDiskVerdict::CarrierTooSlow : verdict;
 }
 
 bool IdentityUsable(const BootVolumeIdentity& identity) {
@@ -142,7 +200,9 @@ const char* BootDiskVerdictName(BootDiskVerdict verdict) {
     case BootDiskVerdict::Match: return "match";
     case BootDiskVerdict::Moved: return "moved";
     case BootDiskVerdict::Damaged: return "damaged";
+    case BootDiskVerdict::CarrierTooSlow: return "carrier-too-slow";
     case BootDiskVerdict::Unanswered: return "unanswered";
+    case BootDiskVerdict::TooSlow: return "too-slow";
     }
     return "?";
 }
@@ -157,7 +217,7 @@ BootVolumeResult BootVolumeScan(const BootVolumeIdentity& identity, Device* cons
     if (!chunk) return BootVolumeResult::Unavailable;
 
     BootVolumeMatch exact{};
-    uint32_t carriers = 0, damaged = 0;
+    uint32_t carriers = 0, damaged = 0, slowCarriers = 0;
     bool possibleBootDiskSilent = false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t startedMs = nowMs();
@@ -171,7 +231,9 @@ BootVolumeResult BootVolumeScan(const BootVolumeIdentity& identity, Device* cons
         case BootDiskVerdict::Match: ++carriers; exact = candidate; break;
         case BootDiskVerdict::Moved: ++carriers; break;
         case BootDiskVerdict::Damaged: ++carriers; ++damaged; break;
+        case BootDiskVerdict::CarrierTooSlow: ++carriers; ++slowCarriers; break;
         case BootDiskVerdict::Unanswered:
+        case BootDiskVerdict::TooSlow:
             if (DeviceBlockCount(disks[i]) >= identity.requiredSectors) possibleBootDiskSilent = true;
             break;
         }
@@ -180,6 +242,7 @@ BootVolumeResult BootVolumeScan(const BootVolumeIdentity& identity, Device* cons
     if (carriers > 1) return BootVolumeResult::Ambiguous;
     // The silent disk may be the original and the match its clone.
     if (possibleBootDiskSilent) return BootVolumeResult::Unanswered;
+    if (slowCarriers) return BootVolumeResult::TooSlow;
     if (damaged) return BootVolumeResult::Damaged;
     if (!exact.disk) return BootVolumeResult::Missing;
     match = exact;

@@ -239,10 +239,11 @@ BootVolumeResult bootSelection=BootVolumeResult::Match;
 
 void PrintStopReason() {
     BootStickExplainRefusal(bootSelection);
-    // Another disk is the problem in these two; the system SSD needs no check.
-    const bool otherDisk=bootSelection==BootVolumeResult::Ambiguous || bootSelection==BootVolumeResult::Unanswered;
+    // These say themselves what to do; checking the system SSD would not help.
+    const bool explained=bootSelection==BootVolumeResult::Ambiguous || bootSelection==BootVolumeResult::Unanswered ||
+                         bootSelection==BootVolumeResult::TooSlow;
     KPrintf("usb-system: %s (%d). Desktop stopped.%s\n",boot.stage,boot.error,
-            otherDisk?"":" Check the system SSD from the host.");
+            explained?"":" Check the system SSD from the host.");
 }
 
 bool Fail(const char* stage,int error) {
@@ -257,6 +258,7 @@ const char* BootVolumeStage(BootVolumeResult result) {
     switch(result) {
     case BootVolumeResult::Ambiguous:return "boot-volume-ambiguous";
     case BootVolumeResult::Unanswered:return "boot-volume-scan";
+    case BootVolumeResult::TooSlow:return "boot-volume-slow";
     case BootVolumeResult::Damaged:return "gpt-identity";
     default:return "boot-volume";
     }
