@@ -9,21 +9,41 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ("datagram", "crash", "last-page", "last-clone", "files")
+CASES = ("datagram", "crash", "last-page", "last-clone", "files",
+         "frame-rsp", "frame-ss", "frame-flags", "frame-exits")
 PATTERN_BYTES = (3 << 20) + 123  # PATTERN.BIN, checked by the "files" case
 SECTOR_OF_ESP = 1048576  # byte offset of the boot partition in probe.raw
-STOPPED = ("KERNEL FAULT", "KERNEL PANIC", "=== HALTED ===")
+STOPPED = ("KERNEL FAULT", "KERNEL PANIC", "=== HALTED ===", "IRET VALIDATE")
 QUIET_SECONDS = 2  # serial output still wanted after the kernel reports that it stopped
 
 
 def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def halted_cpus(control):
+    """The RIP of each CPU that stopped for good: halted with interrupts off."""
+    with socket.socket(socket.AF_UNIX) as link:
+        link.connect(str(control))
+        stream = link.makefile("rw")
+        stream.readline()  # greeting
+        for request in ({"execute": "qmp_capabilities"},
+                        {"execute": "human-monitor-command", "arguments": {"command-line": "info registers -a"}}):
+            stream.write(json.dumps(request) + "\n")
+            stream.flush()
+            reply = json.loads(stream.readline())
+    interrupts_on = 0x200
+    cpus = re.findall(r"RIP=(\w+) RFL=(\w+).*?HLT=(\d)", reply["return"], re.S)
+    return [rip for rip, flags, halted in cpus if halted == "1" and not int(flags, 16) & interrupts_on]
 
 
 def run_case(case, extra_files, probe, output, timeout):
@@ -37,11 +57,17 @@ def run_case(case, extra_files, probe, output, timeout):
     shutil.copyfile(probe / "probe.raw", stick)
     for path in (startup, *extra_files):
         run("mcopy", "-o", "-i", initrd, path, f"::BOOT/{path.name}")
+    if case == "frame-ss":  # set_thread_area is a 32-bit call (ia32_policy.h)
+        marker = folder / "ia32-entry-on"
+        marker.write_text("1\n")
+        subprocess.run(["mmd", "-i", str(initrd), "::ETC"], check=False, capture_output=True)  # may exist
+        run("mcopy", "-o", "-i", initrd, marker, "::ETC/ia32-entry-on")
     run("mcopy", "-o", "-i", f"{stick}@@{SECTOR_OF_ESP}", initrd, "::INITRD.IMG")
     variables = folder / "VARS.fd"
     shutil.copyfile(os.environ["OVMF_VARS"], variables)
     variables.chmod(0o600)
     serial = folder / "serial.log"
+    control = Path(tempfile.mkdtemp()) / "qmp"  # socket paths are short
     command = [
         "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", "2", "-m", "2048",
         "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot",
@@ -49,8 +75,9 @@ def run_case(case, extra_files, probe, output, timeout):
         "-drive", f"if=pflash,format=raw,file={variables}", "-device", "VGA", "-device", "qemu-xhci,id=usb",
         "-drive", f"if=none,id=stick,format=raw,readonly=on,file={stick}",
         "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1", "-serial", f"file:{serial}",
+        "-qmp", f"unix:{control},server=on,wait=off",
     ]
-    result = "TIMEOUT"
+    result, halted = "TIMEOUT", []
     with (folder / "qemu.log").open("wb") as log:
         machine = subprocess.Popen(command, stdout=log, stderr=log)
         try:
@@ -67,6 +94,8 @@ def run_case(case, extra_files, probe, output, timeout):
                 if result != "TIMEOUT":
                     break
                 time.sleep(0.1)
+            if result == "TIMEOUT" and machine.poll() is None:
+                halted = halted_cpus(control)
         finally:
             machine.terminate()
             try:
@@ -74,11 +103,12 @@ def run_case(case, extra_files, probe, output, timeout):
             except subprocess.TimeoutExpired:
                 machine.kill()
                 machine.wait()
+            shutil.rmtree(control.parent)
     text = serial.read_text(errors="replace") if serial.exists() else ""
     note = [line.strip() for line in text.splitlines() if "USER_MEMORY_" in line]
     for large in (stick, initrd, variables):
         large.unlink()
-    return {"result": result, "lines": note}
+    return {"result": result, "lines": note} | ({"halted_at": halted} if halted else {})
 
 
 def main():

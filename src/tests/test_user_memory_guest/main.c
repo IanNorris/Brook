@@ -5,6 +5,12 @@
 //   last-clone the same for a child process, which inherits the return address
 //   files      reads and writes on FAT and procfs, which go through kernel
 //              memory, return the right bytes; also prints their speed
+//   frame-rsp  programs that loop with a stack pointer IRETQ accepts but the
+//              kernel would never use; timer interrupts must resume them
+//   frame-ss   the same with their own stack segment, in 64-bit and 32-bit
+//              code (needs /etc/ia32-entry-on)
+//   frame-flags the same with every flag a program can set for itself
+//   frame-exits the other ways into and out of the kernel in that state
 // A kernel without the fixes stops here instead of printing a result.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -23,6 +29,7 @@
 #include <unistd.h>
 
 #define USER_END ((uintptr_t)1 << 47) // first address that is not canonical
+#define KERNEL_ADDRESS 0xffffffff80000000UL
 enum { PAGE_BYTES = 4096, SYS_BROOK_SET_CRASH_ENTRY = 502 };
 
 static void check(int good, const char *step)
@@ -146,6 +153,190 @@ static void files(void)
     check(pread(file, buffer, 2 * PAGE_BYTES, 0) == -1 && errno == EFAULT, "read into a hole");
 }
 
+// Counters the looping programs advance, below 4 GiB for the 32-bit one.
+enum { LOOPS = 4, LOOP_CHECK_US = 300000 }; // some hundred timer interrupts per check
+static volatile uint64_t *counters;
+
+static void expect_loops_run(const pid_t *children, const char *step)
+{
+    // Twice: a program that is stopped at its first interrupt has already counted.
+    for (int round = 0; round < 2; ++round) {
+        uint64_t before[LOOPS];
+        for (int i = 0; i < LOOPS; ++i) before[i] = counters[i];
+        usleep(LOOP_CHECK_US);
+        for (int i = 0; i < LOOPS; ++i) check(counters[i] != before[i], step);
+    }
+    for (int i = 0; i < LOOPS; ++i) {
+        int status = 0;
+        check(waitpid(children[i], &status, WNOHANG) == 0, step);
+        check(kill(children[i], SIGKILL) == 0 && waitpid(children[i], &status, 0) == children[i] &&
+              WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "end loop");
+    }
+}
+
+static void map_counters(void)
+{
+    counters = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    check(counters != MAP_FAILED, "counters");
+}
+
+static __attribute__((noreturn)) void loop_with_stack_pointer(uint64_t stack, volatile uint64_t *counter)
+{
+    __asm__ volatile("mov %0, %%rsp\n1: lock incq (%1)\n jmp 1b" :: "r"(stack), "r"(counter));
+    __builtin_unreachable();
+}
+
+static void frame_rsp(void)
+{
+    static const uint64_t stacks[LOOPS] = {USER_END, 0xdeadbeefdeadbeefUL, KERNEL_ADDRESS, 0};
+    pid_t children[LOOPS];
+    map_counters();
+    for (int i = 0; i < LOOPS; ++i) {
+        children[i] = fork();
+        check(children[i] >= 0, "fork");
+        if (!children[i]) loop_with_stack_pointer(stacks[i], &counters[i]);
+    }
+    expect_loops_run(children, "stack pointer loop");
+}
+
+static void frame_flags(void)
+{
+    // CF PF AF ZF SF IF DF OF NT AC ID, and the bit that is always set.
+    static const uint64_t flags[LOOPS] = {0x4202, 0x40202, 0x200602, 0x244ed7};
+    pid_t children[LOOPS];
+    map_counters();
+    for (int i = 0; i < LOOPS; ++i) {
+        children[i] = fork();
+        check(children[i] >= 0, "fork");
+        if (!children[i]) {
+            __asm__ volatile("push %0\n popfq\n1: lock incq (%1)\n jmp 1b" :: "r"(flags[i]), "r"(&counters[i]));
+            __builtin_unreachable();
+        }
+    }
+    expect_loops_run(children, "flags loop");
+}
+
+// A writable data segment of the program's own, as set_thread_area gives it.
+static uint16_t own_stack_segment(void)
+{
+    enum { IA32_SET_THREAD_AREA = 243, FLAGS_32BIT_PAGES_USABLE = 0x51 };
+    struct { int32_t entry; uint32_t base, limit, flags; } *area =
+        mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    check(area != MAP_FAILED, "segment page");
+    area->entry = -1;
+    area->limit = 0xfffff;
+    area->flags = FLAGS_32BIT_PAGES_USABLE;
+    long result = IA32_SET_THREAD_AREA;
+    __asm__ volatile("int $0x80" : "+a"(result) : "b"(area) : "memory", "r8", "r9", "r10", "r11");
+    check((int)result == 0 && area->entry > 0, "segment");
+    return (uint16_t)(area->entry * 8 + 3);
+}
+
+static __attribute__((noreturn)) void loop_in_32bit_code(uint16_t segment, volatile uint64_t *counter)
+{
+    enum { CODE32 = 0x23, DATA = 0x2b };
+    unsigned char *code = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    check(code != MAP_FAILED, "32-bit code");
+    unsigned char text[] = {
+        0xb8, DATA, 0, 0, 0,                   // mov $DATA, %eax
+        0x8e, 0xd8,                            // mov %eax, %ds
+        0xb8, (unsigned char)segment, 0, 0, 0, // mov $segment, %eax
+        0x8e, 0xd0,                            // mov %eax, %ss
+        0xbc, 0xf0, 0xff, 0xff, 0xff,          // mov $0xfffffff0, %esp
+        0xf0, 0xff, 0x05, 0, 0, 0, 0,          // lock incl counter
+        0xeb, 0xf7,                            // jmp to the lock incl
+    };
+    const uint32_t address = (uint32_t)(uintptr_t)counter;
+    memcpy(text + 22, &address, sizeof(address));
+    memcpy(code, text, sizeof(text));
+    __asm__ volatile("push %0\n push %1\n lretq" :: "r"((uint64_t)CODE32), "r"(code) : "memory");
+    __builtin_unreachable();
+}
+
+static void exit_from_handler(int signal)
+{
+    (void)signal;
+    _exit(7);
+}
+
+static void frame_ss(void)
+{
+    pid_t children[LOOPS];
+    map_counters();
+    for (int i = 0; i < LOOPS; ++i) {
+        children[i] = fork();
+        check(children[i] >= 0, "fork");
+        if (!children[i]) {
+            const uint16_t segment = own_stack_segment();
+            if (i == 0) loop_in_32bit_code(segment, &counters[i]);
+            __asm__ volatile("mov %0, %%ss" :: "r"(segment));
+            // One of them has both: its own segment and a stack pointer that is not canonical.
+            if (i == 1) loop_with_stack_pointer(USER_END, &counters[i]);
+            for (;;) __atomic_fetch_add(&counters[i], 1, __ATOMIC_RELAXED);
+        }
+    }
+    expect_loops_run(children, "stack segment loop");
+
+    // The exception exit returns to a handler with the same stack segment.
+    pid_t child = fork();
+    check(child >= 0, "fork");
+    if (!child) {
+        const uint16_t segment = own_stack_segment();
+        signal(SIGILL, exit_from_handler);
+        __asm__ volatile("mov %0, %%ss\n ud2" :: "r"(segment));
+        _exit(1);
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7, "handler with segment");
+}
+
+static void frame_exits(void)
+{
+    enum { PUSH, UNDEFINED, NULL_READ, BREAKPOINT, SINGLE_STEP, JUMP_OUT, JUMP_KERNEL, RETURN_OUT, SYSTEM_CALL, STEP_CALL, STEP_CALL_LATE,
+           ACTIONS };
+    // 0: the program ends itself with status 7, from the handler or after its system call.
+    static const int signals[ACTIONS] = {SIGSEGV, SIGSEGV, SIGSEGV, SIGTRAP, SIGTRAP, SIGSEGV, SIGSEGV, 0, 0, SIGTRAP, SIGTRAP};
+    for (int action = 0; action < ACTIONS; ++action) {
+        pid_t child = fork();
+        check(child >= 0, "fork");
+        if (!child) {
+            // A handler cannot run on this stack pointer, so most of these end the program.
+            signal(SIGILL, exit_from_handler);
+            signal(SIGSEGV, exit_from_handler);
+            const uint64_t stack = USER_END;
+            switch (action) {
+            case PUSH: __asm__ volatile("mov %0, %%rsp\n push %%rax" :: "r"(stack)); break;
+            case UNDEFINED: __asm__ volatile("mov %0, %%rsp\n ud2" :: "r"(stack)); break;
+            case NULL_READ: __asm__ volatile("mov %0, %%rsp\n mov (%1), %%rax" :: "r"(stack), "r"(0L)); break;
+            case BREAKPOINT: __asm__ volatile("mov %0, %%rsp\n int3" :: "r"(stack)); break;
+            case SINGLE_STEP: // popfq with TF, then the trap comes after the next instruction
+                __asm__ volatile("push $0x302\n popfq\n mov %0, %%rsp\n nop\n nop" :: "r"(stack)); break;
+            case JUMP_OUT: __asm__ volatile("mov %0, %%rsp\n jmp *%0" :: "r"(stack)); break;
+            case JUMP_KERNEL: __asm__ volatile("mov %0, %%rsp\n jmp *%1" :: "r"(stack), "r"(KERNEL_ADDRESS)); break;
+            case RETURN_OUT: // IRETQ in the program faults there, before it loads the stack pointer
+                __asm__ volatile("mov %%ss, %%rax\n push %%rax\n push %0\n pushfq\n mov %%cs, %%rax\n push %%rax\n"
+                                 "push %0\n iretq" :: "r"(stack) : "rax"); break;
+            case SYSTEM_CALL: // this works: SYSRET does not look at the stack pointer
+                __asm__ volatile("mov %0, %%rsp\n mov %1, %%eax\n syscall\n mov %2, %%eax\n mov $7, %%edi\n syscall"
+                                 :: "r"(stack), "i"(SYS_getppid), "i"(SYS_exit_group) : "rax", "rcx", "r11", "rdi"); break;
+            case STEP_CALL: // the pending single step must reach the program, not the kernel's entry
+                __asm__ volatile("push $0x302\n popfq\n syscall\n nop\n nop" :: "a"(SYS_getppid) : "rcx", "r11"); break;
+            case STEP_CALL_LATE: // loading SS delays the step past the next instruction
+                __asm__ volatile("mov %%ss, %%edx\n push $0x302\n popfq\n mov %%edx, %%ss\n syscall\n nop\n nop"
+                                 :: "a"(SYS_getppid) : "rcx", "rdx", "r11"); break;
+            }
+            _exit(1);
+        }
+        char step[32];
+        snprintf(step, sizeof(step), "exit %d", action);
+        int status = 0;
+        check(waitpid(child, &status, 0) == child, "wait");
+        check(signals[action] ? WIFSIGNALED(status) && WTERMSIG(status) == signals[action]
+                              : WIFEXITED(status) && WEXITSTATUS(status) == 7, step);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *name = argc > 1 ? argv[1] : "";
@@ -154,6 +345,10 @@ int main(int argc, char **argv)
     else if (!strcmp(name, "last-page")) last_page(SYS_getppid);
     else if (!strcmp(name, "last-clone")) last_page(SYS_fork);
     else if (!strcmp(name, "files")) files();
+    else if (!strcmp(name, "frame-rsp")) frame_rsp();
+    else if (!strcmp(name, "frame-ss")) frame_ss();
+    else if (!strcmp(name, "frame-flags")) frame_flags();
+    else if (!strcmp(name, "frame-exits")) frame_exits();
     else check(0, "unknown case");
     // The kernel still runs other programs and wakes sleepers.
     usleep(50000);
