@@ -289,10 +289,12 @@ private:
         if (!deferred_.outstanding || deferred_.ready) return false;
         if (Get32(rpc + offsetof(rm570::rpc_message_header_v, function)) != rm570::NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
             return false;
-        // The firmware answers in order, so a control reply too short to name its command can only
-        // be this one: any waiting RPC sent before it already has its answer.
+        // Only a reply that names our command is ours. One too short to name any may be the late
+        // answer to a control that timed out earlier; taking it would send our real reply to the
+        // next waiting caller. (In our recording every refused control still named its command, and
+        // the header's sequence number was always 0, so it cannot tell replies apart.)
         constexpr uint32_t command = kRpcHdr + offsetof(rm570::rpc_gsp_rm_control_v03_00, cmd);
-        if (len >= command + 4 && Get32(rpc + command) != deferred_.command) return false;
+        if (len < command + 4 || Get32(rpc + command) != deferred_.command) return false;
         __builtin_memcpy(deferred_.reply, rpc, len < DeferredControl::kReplyCapacity ? len : DeferredControl::kReplyCapacity);
         deferred_.reply_bytes = len;
         deferred_.ready = true;

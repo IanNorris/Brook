@@ -16,6 +16,8 @@ enum class ReadingState : uint8_t {
     NotRead = 0,
     Available,
     RmNotRunning,
+    ShuttingDown,
+    Stale,
     UnsupportedGpu,
     UnsupportedFirmware,
     ChannelBusy,
@@ -35,6 +37,8 @@ inline const char* ReadingStateText(ReadingState state) {
     case ReadingState::NotRead: return "not read recently";
     case ReadingState::Available: return "available";
     case ReadingState::RmNotRunning: return "GSP firmware is not running";
+    case ReadingState::ShuttingDown: return "GSP firmware is being shut down";
+    case ReadingState::Stale: return "stale";
     case ReadingState::UnsupportedGpu: return "layout not known for this GPU";
     case ReadingState::UnsupportedFirmware: return "layout not known for this firmware version";
     case ReadingState::ChannelBusy: return "display or game held the firmware channel";
@@ -60,6 +64,21 @@ struct Reading {
 
     bool Available() const { return state == ReadingState::Available; }
 };
+
+// A clock changes in milliseconds, so an older reading is not "the clock now". Three sampler periods.
+constexpr uint64_t kFreshMilliseconds = 3000;
+// Two CPUs' clocks may disagree by a tick, so a reading from just ahead of `now` has age 0.
+inline uint64_t ReadingAge(const Reading& reading, uint64_t nowMilliseconds) {
+    return nowMilliseconds > reading.atMilliseconds ? nowMilliseconds - reading.atMilliseconds : 0;
+}
+// What a reading is worth at `now`: itself while fresh, afterwards a reason and no number.
+inline Reading ReadingAt(const Reading& reading, uint64_t nowMilliseconds) {
+    if (ReadingAge(reading, nowMilliseconds) <= kFreshMilliseconds) return reading;
+    Reading old;
+    old.state = reading.Available() ? ReadingState::Stale : ReadingState::NotRead;
+    old.atMilliseconds = reading.atMilliseconds;
+    return old;
+}
 
 constexpr uint32_t kKilohertzPerMegahertz = 1000;
 inline uint32_t RoundedMegahertz(uint32_t kilohertz) {

@@ -136,6 +136,11 @@ static void TestVerdictAndText() {
     for (const char* w : want) {
         if (text.find(w) == std::string::npos) { std::fprintf(stderr, "missing %s in:\n%s", w, buf); assert(false); }
     }
+    // A sampler that stopped leaves its last sample behind: past the limit there is a reason, no number.
+    FormatProc(t, 1250 + brook::nvclockread::kFreshMilliseconds, buf, sizeof(buf));
+    assert(strstr(buf, "gpu_clock_measured_mhz 1519\ngpu_clock_age_ms 3000\n"));
+    FormatProc(t, 1251 + brook::nvclockread::kFreshMilliseconds, buf, sizeof(buf));
+    assert(strstr(buf, "gpu_clock unavailable (stale)\n") && !strstr(buf, "_mhz"));
     // No temperature, no RM, unknown link: still well-formed.
     Sample u; u.at_ms = 1; u.seq = 1;
     FormatProc(u, 0, buf, sizeof(buf));

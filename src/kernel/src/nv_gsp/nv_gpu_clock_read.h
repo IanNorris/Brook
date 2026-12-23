@@ -51,11 +51,11 @@ static_assert(kReplyBytes <= nvgsp::DeferredControl::kReplyCapacity, "a good rep
 
 // At most four queries a second, however many callers ask: games run at the same time.
 constexpr uint64_t kMinimumIntervalMilliseconds = 250;
-// More than ten times the slowest recorded answer (4.3 ms).
+// Counted from the send: more than ten times the slowest recorded answer (4.3 ms).
 constexpr uint64_t kReplyWaitMilliseconds = 50;
+// How long to keep trying for the channel before giving up without sending.
+constexpr uint64_t kSendWaitMilliseconds = 50;
 constexpr uint32_t kPollIntervalMilliseconds = 2;
-// A published value older than this is not "the clock now" (the same limit as SampleFresh).
-constexpr uint64_t kFreshMilliseconds = 3000;
 // Firmware events handled per look, so one look cannot hold the lock for long.
 constexpr uint32_t kMessagesPerLook = 4;
 
@@ -137,6 +137,7 @@ struct Target {
 //
 // Port:
 //   uint64_t NowMicroseconds();
+//   bool Stopping();                            shutdown wants the firmware: finish at once
 //   void SleepMilliseconds(uint32_t);           never called with the channel locked
 //   bool TryLockChannel(); void UnlockChannel();   must not wait
 //   nvgsp::RpcChannel* Channel();               locked; nullptr when the firmware is not running
@@ -169,16 +170,15 @@ public:
             last_.state = support;
         }
         last_.atMilliseconds = Milliseconds(port);
-        if (!last_.Available()) ++statistics_.failures;
+        if (last_.Available()) lastKnown_ = last_;
+        else ++statistics_.failures;
         return last_;
     }
 
     // The last result while it still describes the present; asks the firmware nothing.
-    Reading Latest(uint64_t nowMilliseconds) const {
-        if (!attempted_ || nowMilliseconds < last_.atMilliseconds ||
-            nowMilliseconds - last_.atMilliseconds > kFreshMilliseconds) return Reading{};
-        return last_;
-    }
+    Reading Latest(uint64_t nowMilliseconds) const { return ReadingAt(last_, nowMilliseconds); }
+    // The last clock that was read, however old. Show it only together with its age.
+    const Reading& LastKnown() const { return lastKnown_; }
     const Statistics& Stats() const { return statistics_; }
 
 private:
@@ -190,10 +190,12 @@ private:
     template <class Port>
     Reading Query(Port& port, const Target& target) {
         const uint64_t start = port.NowMicroseconds();
-        const uint64_t deadline = start + kReplyWaitMilliseconds * 1000;
+        uint64_t deadline = start + kSendWaitMilliseconds * 1000;
         uint64_t sentAt = 0;
         Reading reading;
         for (;;) {
+            // A query already sent is left to the channel, which puts its reply aside.
+            if (port.Stopping()) { reading.state = ReadingState::ShuttingDown; return reading; }
             if (port.TryLockChannel()) {
                 const uint64_t lockedAt = port.NowMicroseconds();
                 const Step step = sentAt ? Collect(port, target, reading) : Send(port, target, reading);
@@ -207,7 +209,11 @@ private:
                     }
                     return reading;
                 }
-                if (step == Step::Sent) sentAt = unlockedAt;
+                if (step == Step::Sent) {
+                    // A new limit: time spent trying for the lock says nothing about the firmware.
+                    sentAt = unlockedAt;
+                    deadline = sentAt + kReplyWaitMilliseconds * 1000;
+                }
             }
             if (port.NowMicroseconds() >= deadline) {
                 // A late reply still lands in the channel's deferred slot, not in another caller's wait.
@@ -272,6 +278,7 @@ private:
     }
 
     Reading last_ = {};
+    Reading lastKnown_ = {};
     bool attempted_ = false;
     uint64_t lastAttemptMilliseconds_ = 0;
     Statistics statistics_ = {};

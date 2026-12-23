@@ -267,12 +267,14 @@ inline uint32_t FormatProc(const Sample& s, uint64_t now_ms, char* out, uint32_t
         t.s(" mode "); t.s(nvdisp::UnderflowSnapMode(u)); t.s(" enabled "); t.u(u.enabled ? 1 : 0); t.s("\n");
     }
     t.s("verdict "); t.s(Verdict(s)); t.s("\n");
-    if (s.clock.Available()) {
-        t.kv("gpu_clock_requested_mhz", nvclockread::RoundedMegahertz(s.clock.requestedKilohertz));
-        t.kv("gpu_clock_measured_mhz", nvclockread::RoundedMegahertz(s.clock.measuredKilohertz));
-        t.kv("gpu_clock_age_ms", now_ms >= s.clock.atMilliseconds ? now_ms - s.clock.atMilliseconds : 0);
+    // Judged now, not when the sample was published: a stopped sampler leaves its last sample here.
+    const nvclockread::Reading clock = nvclockread::ReadingAt(s.clock, now_ms);
+    if (clock.Available()) {
+        t.kv("gpu_clock_requested_mhz", nvclockread::RoundedMegahertz(clock.requestedKilohertz));
+        t.kv("gpu_clock_measured_mhz", nvclockread::RoundedMegahertz(clock.measuredKilohertz));
+        t.kv("gpu_clock_age_ms", nvclockread::ReadingAge(clock, now_ms));
     } else {
-        t.s("gpu_clock unavailable ("); t.s(nvclockread::ReadingStateText(s.clock.state)); t.s(")\n");
+        t.s("gpu_clock unavailable ("); t.s(nvclockread::ReadingStateText(clock.state)); t.s(")\n");
     }
     return t.n;
 }

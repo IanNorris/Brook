@@ -10,6 +10,7 @@
 #include <deque>
 #include <vector>
 #include "nv_gsp/nv_gpu_clock_read.h"
+#include "nv_gsp/nv_gsp_busy.h"
 #include "nv_gsp/nv_gsp_chip.h"
 #include "nv_gsp/nv_gsp_rmapi.h"
 
@@ -170,7 +171,8 @@ struct Machine {   // queues, channel, reader and Port over a clock the test mov
     uint64_t now = 5000000;
     struct Due { uint64_t at; std::vector<uint8_t> message; };
     std::deque<Due> due;
-    bool locked = false, lockTaken = false, running = true;
+    bool locked = false, lockTaken = false, running = true, stopping = false;
+    uint64_t lockFreeAt = 0;   // held by someone else until then
     uint32_t doorbells = 0, tries = 0;
     std::vector<uint32_t> events;
 
@@ -192,7 +194,8 @@ struct Machine {   // queues, channel, reader and Port over a clock the test mov
 
     uint64_t NowMicroseconds() { return now; }
     void SleepMilliseconds(uint32_t milliseconds) { assert(!locked && milliseconds > 0); now += milliseconds * 1000; RunFirmware(); }
-    bool TryLockChannel() { assert(!locked); ++tries; if (lockTaken) return false; locked = true; return true; }
+    bool TryLockChannel() { assert(!locked); ++tries; if (lockTaken || now < lockFreeAt) return false; locked = true; return true; }
+    bool Stopping() { return stopping; }
     void UnlockChannel() { assert(locked); locked = false; }
     RpcChannel* Channel() { assert(locked); return running ? channel : nullptr; }
     void RefreshPointers() { assert(locked); }
@@ -226,8 +229,16 @@ void TestExchange() {
     assert(s.queries == 1 && s.failures == 0 && s.replyMicrosecondsLast >= 1000 && s.replyMicrosecondsLast < 10000);
     // Fresh for three seconds, then no longer "the clock now".
     assert(m.reader->Latest(r.atMilliseconds + 3000).Available());
-    assert(m.reader->Latest(r.atMilliseconds + 3001).state == ReadingState::NotRead);
-    assert(m.reader->Latest(r.atMilliseconds - 1).state == ReadingState::NotRead);
+    const Reading old = m.reader->Latest(r.atMilliseconds + 3001);
+    assert(old.state == ReadingState::Stale && old.requestedKilohertz == 0 && old.measuredKilohertz == 0);
+    assert(m.reader->Latest(r.atMilliseconds - 1).Available() && ReadingAge(r, r.atMilliseconds - 1) == 0);
+    // The last clock survives a later failure, for display with its age; neither accessor sends.
+    m.PassMilliseconds(5000);
+    assert(m.Read().state == ReadingState::NoReply && m.firmware->received.size() == 2);
+    assert(m.reader->LastKnown().measuredKilohertz == 1519444 && m.reader->LastKnown().atMilliseconds == r.atMilliseconds);
+    assert(ReadingAge(m.reader->LastKnown(), m.now / 1000) > 5000);
+    m.reader->Latest(m.now / 1000);
+    assert(m.doorbells == 2);
 }
 
 void TestRateLimit() {
@@ -252,11 +263,10 @@ void TestRefusals() {
     std::vector<uint8_t> refused = Reply(); Write32(&refused[44], 0x56);
     std::vector<uint8_t> rejected = Reply(); Write32(&rejected[16], 0x57);
     std::vector<uint8_t> shorter = Reply(); shorter.resize(1596);
-    std::vector<uint8_t> nameless = Reply(); nameless.resize(36);   // too short to say which control it answers
     std::vector<uint8_t> longer = Reply(); longer.resize(1604);
     std::vector<uint8_t> huge = Reply(); huge.resize(9000);         // several slots, more than is kept
     for (const Case& c : {Case{refused, ReadingState::ControlError}, Case{rejected, ReadingState::RpcError},
-                          Case{shorter, ReadingState::WrongLength}, Case{nameless, ReadingState::WrongLength},
+                          Case{shorter, ReadingState::WrongLength},
                           Case{longer, ReadingState::WrongLength}, Case{huge, ReadingState::WrongLength}}) {
         Machine m;
         m.replies = {c.reply, Reply()};
@@ -305,38 +315,173 @@ void TestLateReply() {
     assert(r.Available() && r.requestedKilohertz == 1515000 && m.firmware->received.size() == 2);
 }
 
-// Another part of the kernel sends an ordinary waiting control while our reply is on its way.
-void TestOtherCallersKeepTheirOwnReply() {
-    for (uint32_t clockReplyBytes : {1600u, 36u}) {
+// The 50 ms answer limit starts when the query is sent, not while the lock was busy.
+void TestLimitStartsAtTheSend() {
+    Machine m;
+    m.replies = {Reply()};
+    m.replyDelayMicroseconds = 40000;
+    m.lockFreeAt = m.now + 45000;
+    assert(m.Read().Available() && m.reader->Stats().failures == 0);
+}
+
+// Shutdown needs the firmware: a read ends at its next look, before or after its query is sent.
+void TestShutdown() {
+    Machine m;
+    m.stopping = true;
+    assert(m.Read().state == ReadingState::ShuttingDown && m.firmware->received.empty());
+    struct StopsAfterSend : Machine {
+        bool Stopping() { return doorbells != 0; }
+    } sent;
+    const uint64_t start = sent.now;
+    assert(sent.reader->Read(sent, Target{"tu104", "570.144", kClient, kSubdevice}).state == ReadingState::ShuttingDown);
+    assert(sent.now - start <= 2000 && !sent.locked);
+
+    volatile uint32_t busy = 0;
+    uint32_t waits = 0;
+    assert(TakeBusyWithin(busy, 5, [&] { ++waits; return true; }) && busy == 1 && waits == 0);
+    assert(TakeBusyWithin(busy, 5, [&] { if (++waits == 3) busy = 0; return true; }) && busy == 1 && waits == 3);
+    waits = 0;
+    assert(!TakeBusyWithin(busy, 5, [&] { ++waits; return true; }) && waits == 5);   // bounded, still the holder's
+    assert(!TakeBusyWithin(busy, 5, [&] { waits = 9; return false; }) && waits == 9 && busy == 1);   // cannot wait here
+}
+
+// ---- the shared channel while a clock query is outstanding. Everyone reads the same queue, so a
+// message that is not the clock's reply must reach its reader untouched, whatever comes first.
+struct NoWaiting { bool operator()() { return false; } };
+struct NoBell { void operator()() {} };
+
+void SendClockQuery(Machine& m) {
+    std::vector<uint8_t> request(kRequestBytes);
+    EncodeRequest(kClient, kSubdevice, request.data());
+    NoWaiting wait; NoBell bell;
+    assert(m.channel->SendDeferredControl(kReadClockControl, request.data(), kRequestBytes, wait, bell) == QStatus::Ok);
+    assert(m.firmware->TakeRequest());
+}
+std::vector<uint8_t> Message(uint32_t function, uint32_t bytes) {   // payload bytes are a recognisable pattern
+    std::vector<uint8_t> m(bytes);
+    for (uint32_t i = 0; i < bytes; ++i) m[i] = uint8_t(i * 7 + 1);
+    Write32(&m[0], 0x03000000); Write32(&m[4], rm::RPC_SIGNATURE); Write32(&m[8], bytes);
+    Write32(&m[12], function); Write32(&m[16], 0);
+    return m;
+}
+bool Receive(Machine& m, std::vector<uint8_t>& out) {   // as the event drainer reads
+    NoWaiting wait;
+    uint32_t bytes = 0;
+    if (m.channel->Recv(m.buffer.data(), uint32_t(m.buffer.size()), &bytes, 0, wait) != QStatus::Ok) return false;
+    out.assign(m.buffer.begin(), m.buffer.begin() + bytes);
+    return true;
+}
+void ExpectClockReplyKept(Machine& m, const std::vector<uint8_t>& expected) {
+    std::vector<uint8_t> kept(DeferredControl::kReplyCapacity);
+    uint32_t bytes = 0;
+    assert(m.channel->DeferredReplyReady());
+    assert(m.channel->TakeDeferredReply(kept.data(), uint32_t(kept.size()), &bytes) && bytes == expected.size());
+    assert(!std::memcmp(kept.data(), expected.data(), bytes));
+    assert(!m.channel->TakeDeferredReply(kept.data(), uint32_t(kept.size()), &bytes) && !m.channel->DeferredOutstanding());
+}
+
+void TestEventsPassAnOutstandingQuery() {
+    // A channel fault, a header-only event, one byte short of naming a command, just long enough, and
+    // one that happens to carry the clock command's number where a control reply would.
+    std::vector<uint8_t> lookalike = Message(rm::NV_VGPU_MSG_EVENT_RC_TRIGGERED, 200);
+    Write32(&lookalike[40], kReadClockControl);
+    // Control replies too short to name a command: the late answer to some control that timed out.
+    for (const std::vector<uint8_t>& other : {Message(rm::NV_VGPU_MSG_EVENT_RC_TRIGGERED, 200),
+                                              Message(rm::NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED, 32),
+                                              Message(rm::NV_VGPU_MSG_EVENT_OS_ERROR_LOG, 43),
+                                              Message(rm::NV_VGPU_MSG_EVENT_OS_ERROR_LOG, 44), lookalike,
+                                              Message(rm::NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, 32),
+                                              Message(rm::NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, 43)}) {
         Machine m;
-        std::vector<uint8_t> request(kRequestBytes);
-        EncodeRequest(kClient, kSubdevice, request.data());
-        auto noWait = [] { return false; };
-        auto bell = [] {};
-        assert(m.channel->SendDeferredControl(kReadClockControl, request.data(), kRequestBytes, noWait, bell) == QStatus::Ok);
-        assert(m.channel->SendDeferredControl(kReadClockControl, request.data(), kRequestBytes, noWait, bell) == QStatus::Timeout);
-        struct Wait {   // both answers arrive while the other caller waits, ours first
-            Machine& m; uint32_t clockReplyBytes;
+        SendClockQuery(m);
+        m.firmware->Send(other);
+        m.firmware->Send(Reply());
+        Write32(&m.buffer[40], kReadClockControl);   // left over from an earlier message in the shared buffer
+        std::vector<uint8_t> seen;
+        assert(Receive(m, seen) && seen == other && !m.channel->DeferredReplyReady());
+        assert(!Receive(m, seen));   // the clock's reply is nobody else's message
+        ExpectClockReplyKept(m, Reply());
+    }
+}
+
+// The same through the whole reader: a fault that arrives while the query is out reaches the handler.
+void TestReaderPassesOnAFault() {
+    struct FaultFirst : Machine {
+        void SleepMilliseconds(uint32_t milliseconds) {
+            if (events.empty() && doorbells && firmware->received.empty())
+                firmware->Send(Message(rm::NV_VGPU_MSG_EVENT_RC_TRIGGERED, 200));
+            Machine::SleepMilliseconds(milliseconds);
+        }
+    } m;
+    m.replies = {Reply()};
+    m.replyDelayMicroseconds = 3000;
+    assert(m.reader->Read(m, Target{"tu104", "570.144", kClient, kSubdevice}).Available());
+    assert(m.events.size() == 1 && m.events[0] == uint32_t(rm::NV_VGPU_MSG_EVENT_RC_TRIGGERED));
+}
+
+// Another part of the kernel sends an ordinary waiting control while the clock's reply is due.
+void TestOtherCallersKeepTheirOwnReply() {
+    enum class Order { ClockFirst, OtherFirst, OtherRefusedFirst };
+    for (Order order : {Order::ClockFirst, Order::OtherFirst, Order::OtherRefusedFirst}) {
+        Machine m;
+        SendClockQuery(m);
+        NoWaiting noWait; NoBell bell;
+        std::vector<uint8_t> second(kRequestBytes);
+        assert(m.channel->SendDeferredControl(kReadClockControl, second.data(), kRequestBytes, noWait, bell) == QStatus::Timeout);
+        struct Wait {
+            Machine& m; Order order;
             bool operator()() {
-                while (m.firmware->TakeRequest()) {}
-                assert(m.firmware->received.size() == 2);
-                std::vector<uint8_t> clock = Reply(); clock.resize(clockReplyBytes);
-                m.firmware->Send(clock);
+                assert(m.firmware->TakeRequest() && m.firmware->received.size() == 2);   // asked to wait only once
                 std::vector<uint8_t> pstate = m.firmware->received[1];
                 Write32(&pstate[16], 0); Write32(&pstate[56], 0x100);
+                if (order == Order::OtherRefusedFirst) Write32(&pstate[44], 0x56);
+                if (order == Order::ClockFirst) m.firmware->Send(Reply());
                 m.firmware->Send(pstate);
+                if (order != Order::ClockFirst) m.firmware->Send(Reply());
                 return true;
             }
-        } wait{m, clockReplyBytes};
+        } wait{m, order};
         std::vector<uint8_t> scratch(kRmApiBuf);
-        RmApi<Wait, decltype(bell)> api(m.channel, m.buffer.data(), uint32_t(m.buffer.size()), wait, bell, scratch.data());
+        RmApi<Wait, NoBell> api(m.channel, m.buffer.data(), uint32_t(m.buffer.size()), wait, bell, scratch.data());
         uint32_t pstate = 0;
-        assert(api.Control(kClient, kSubdevice, kPstateControl, &pstate, sizeof(pstate)) && pstate == 0x100);
-        uint32_t bytes = 0;
-        std::vector<uint8_t> kept(DeferredControl::kReplyCapacity);
-        assert(m.channel->TakeDeferredReply(kept.data(), uint32_t(kept.size()), &bytes) && bytes == clockReplyBytes);
-        assert(!m.channel->TakeDeferredReply(kept.data(), uint32_t(kept.size()), &bytes));
-        assert(!m.channel->DeferredOutstanding() && !m.channel->MsgPending());
+        const bool ok = api.Control(kClient, kSubdevice, kPstateControl, &pstate, sizeof(pstate));
+        if (order == Order::OtherRefusedFirst) assert(!ok && api.status == 0x56);
+        else assert(ok && pstate == 0x100);
+        std::vector<uint8_t> none;
+        assert(!Receive(m, none));   // picks up the clock's reply when it came last
+        ExpectClockReplyKept(m, Reply());
+        assert(!m.channel->MsgPending());
+    }
+}
+
+// A second message naming the same command cannot replace a reply that is waiting to be taken.
+void TestWaitingReplyIsNotOverwritten() {
+    Machine m;
+    SendClockQuery(m);
+    const std::vector<uint8_t> first = Reply(1200000, 1199999), second = Reply();
+    m.firmware->Send(first);
+    std::vector<uint8_t> seen;
+    assert(!Receive(m, seen) && m.channel->DeferredReplyReady());
+    m.firmware->Send(second);
+    assert(Receive(m, seen) && seen == second);
+    ExpectClockReplyKept(m, first);
+}
+
+// The firmware is started again: whatever the slot held belongs to the old queues.
+void TestAttachClearsTheSlot() {
+    for (bool replied : {false, true}) {
+        Machine m;
+        SendClockQuery(m);
+        std::vector<uint8_t> seen;
+        if (replied) { m.firmware->Send(Reply(1200000, 1199999)); assert(!Receive(m, seen)); }
+        assert(m.channel->DeferredOutstanding() && m.channel->DeferredReplyReady() == replied);
+        assert(InitQueueShm(m.memory, 0x10a000000ull, 0x81000, &m.queues));
+        m.channel->Attach(m.queues);
+        delete m.firmware;
+        m.firmware = new FakeFirmware(m.queues);
+        assert(!m.channel->DeferredOutstanding() && !m.channel->DeferredReplyReady());
+        m.replies = {Reply()};
+        assert(m.Read().requestedKilohertz == 1515000);
     }
 }
 
@@ -359,7 +504,13 @@ int main() {
     TestRefusals();
     TestNeverWaitsForTheLock();
     TestLateReply();
+    TestLimitStartsAtTheSend();
+    TestShutdown();
+    TestEventsPassAnOutstandingQuery();
+    TestReaderPassesOnAFault();
     TestOtherCallersKeepTheirOwnReply();
+    TestWaitingReplyIsNotOverwritten();
+    TestAttachClearsTheSlot();
     TestText();
     std::puts("test_nv_gpu_clock: ok");
     return 0;

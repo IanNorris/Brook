@@ -18,7 +18,7 @@
 //   bridge hardware nv-gsp perf clock           the graphics clock only, requested and measured
 //                                    (nv_gsp/nv_gpu_clock_read.h; read-only, at most 4 queries/s)
 //   bridge hardware nv-gsp perf status          pstate, RM link, power/aux/TDP, plus a `telemetry`
-//                                    block: graphics clock, PMU perfmon util, die temperature, PCIe of the GPU and
+//                                    block: last graphics clock, PMU perfmon util, die temperature, PCIe of the GPU and
 //                                    its upstream port, nv-drm VRAM/GART by process (read-only)
 //   bridge hardware nv-gsp perf sample [rm on|rm off|status]   the 1 Hz sampler behind
 //                                    /proc/brook_gpu (its RM part is off by default)
@@ -54,6 +54,7 @@
 #include "nv_gsp/nv_gsp_rm.h"
 #include "nv_gsp/nv_gsp_completion_irq.h"
 #include "nv_gsp/nv_gpu_clock_read.h"
+#include "nv_gsp/nv_gsp_busy.h"
 #include "boot_features.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_gsp_m2.h"
@@ -1044,14 +1045,29 @@ void Fini() {
     o.send();
 }
 
+volatile bool g_clockReadsStopped = false;   // set once, for good: a clock read ends at its next look
+// Longer than any clock read takes once it is told to stop, and short beside the 5 s reset watchdog.
+constexpr uint32_t kQuiesceBusyWaits = 100, kQuiesceBusyWaitMilliseconds = 1;
+// Kernel code is not preempted, so a holder asleep on this CPU runs again only if we sleep too.
+// The panic and stall-watchdog resets arrive with interrupts off and other CPUs parked: no waiting.
+bool QuiesceSleep() {
+    uint64_t flags;
+    constexpr uint64_t interruptsEnabled = 1u << 9;   // RFLAGS.IF
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags) :: "memory");
+    if (!(flags & interruptsEnabled) || !SchedulerIsRunning() || !ProcessCurrent()) return false;
+    SchedulerSleepMs(kQuiesceBusyWaitMilliseconds);
+    return true;
+}
+
 // Pre-reset quiesce (registered once GSP-RM reached INIT_DONE). Runs before
 // nv-disp's quiesce and the GPU FLR (hooks run newest first): RM fini while
 // BAR1/display are as RM left them; afterwards BAR1 is physical again, so the
 // nv-disp teardown through BAR1 works as before P4. Serial output only; no
-// VFS; skipped when a verb holds the GPU.
+// VFS; skipped when a verb still holds the GPU after a short wait.
 void GspRmQuiesceForReset() {
     if (!g_rmRunning || g_finiDone || !g_fc.ready) return;
-    if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { SerialPuts("nv-gsp: pre-reset RM fini skipped (verb busy)\n"); return; }
+    __atomic_store_n(&g_clockReadsStopped, true, __ATOMIC_RELEASE);
+    if (!TakeBusyWithin(g_busy, kQuiesceBusyWaits, QuiesceSleep)) { SerialPuts("nv-gsp: pre-reset RM fini skipped (verb busy)\n"); return; }
     PlatformPowerExtendResetWatchdog(5000);   // RM unload (1.5 s budget) + FWSEC-SB + booter_unload
     SerialPuts("nv-gsp: pre-reset RM fini (UNLOADING_GUEST_DRIVER, FWSEC-SB, booter_unload)\n");
     g_bus.rec = false;
@@ -2675,6 +2691,7 @@ struct LiveClockPort {
     NvAuxLock* const lock = NvAuxSharedLock();
     uint64_t NowMicroseconds() { return NowUs(); }
     void SleepMilliseconds(uint32_t milliseconds) { SchedulerSleepMs(milliseconds); }
+    bool Stopping() { return __atomic_load_n(&g_clockReadsStopped, __ATOMIC_ACQUIRE); }
     bool TryLockChannel() { return NvAuxTryAcquire(lock); }
     void UnlockChannel() { NvAuxRelease(lock); }
     RpcChannel* Channel() { return g_rmRunning && !g_finiDone && g_staticValid && g_rm ? g_rm->ch : nullptr; }
@@ -2701,6 +2718,7 @@ nvclockread::Reading GpuClockRead() {
     LiveClockPort port{*chip};
     return g_clockReader.Read(port, target);
 }
+// Without a current clock, the last one read is printed under other names, with its age.
 void OutGpuClock(Out& o, const nvclockread::Reading& reading) {
     const uint64_t now = NowUs() / 1000;
     const auto& statistics = g_clockReader.Stats();
@@ -2710,9 +2728,15 @@ void OutGpuClock(Out& o, const nvclockread::Reading& reading) {
         o.kd("requested_mhz", nvclockread::RoundedMegahertz(reading.requestedKilohertz));
         o.kd("measured_mhz", nvclockread::RoundedMegahertz(reading.measuredKilohertz));
         o.kd("measured_khz", reading.measuredKilohertz);
-        o.kd("age_ms", now >= reading.atMilliseconds ? now - reading.atMilliseconds : 0);
+        o.kd("age_ms", nvclockread::ReadingAge(reading, now));
     } else {
         o.ks("reason", nvclockread::ReadingStateText(reading.state)); o.kh("rm_status", reading.firmwareStatus);
+        const nvclockread::Reading& known = g_clockReader.LastKnown();
+        if (known.Available()) {
+            o.kd("last_requested_mhz", nvclockread::RoundedMegahertz(known.requestedKilohertz));
+            o.kd("last_measured_mhz", nvclockread::RoundedMegahertz(known.measuredKilohertz));
+            o.kd("last_age_ms", nvclockread::ReadingAge(known, now));
+        }
     }
     o.kd("queries", statistics.queries); o.kd("failures", statistics.failures);
     o.kd("reply_us_last", statistics.replyMicrosecondsLast); o.kd("reply_us_max", statistics.replyMicrosecondsMaximum);
@@ -2914,7 +2938,8 @@ void PerfLevelsVerb(uint32_t level, uint32_t mask) {
 }
 // `clk status` (nv_gsp_clk.h): one read of every clock/power/perf GET control this firmware
 // exports, each with its own ok, rm status and round-trip time, plus the die temperature, the
-// families that do not exist, and the graphics clock (tools/gpu-clock-probe is the independent check).
+// families that do not exist, and the last graphics clock that `perf clock` or the sampler read
+// (tools/gpu-clock-probe is the independent check).
 // Read-only. Uses RM's internal client without `gr golden`, the scrub client with it, as `perf
 // status` does. No GET_LEVEL_INFO_V2 (opt-in `perf levels` only).
 void ClkStatusVerb() {
@@ -2992,7 +3017,7 @@ void ClkStatusVerb() {
     o.k("absent"); o.raw("[");
     for (uint32_t i = 0; i < nvclk::kAbsentCount; ++i) { if (i) o.raw(","); o.str(nvclk::kAbsent[i]); }
     o.raw("]");
-    OutGpuClock(o, GpuClockRead());
+    OutGpuClock(o, g_clockReader.Latest(NowUs() / 1000));
     KPrintf("nv-gsp: clk status: %u calls, %u failed\n", calls, failures);
     o.send();
 }
@@ -3012,7 +3037,7 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
         nrows = TelemetryOwners(rows, kRows, ts.vram_bytes, ts.gart_bytes);
         const TelemetryPci& pci = TelemetryPciFns();
         ts.gpu = ReadPcieLink(pci.gpu); ts.port = ReadPcieLink(pci.port);
-        ts.clock = GpuClockRead();   // before the lock: it sleeps
+        ts.clock = g_clockReader.Latest(NowUs() / 1000);   // sends nothing; `perf clock` and the sampler do
     }
     TelemRm tr;
     NvAuxLock* lock = NvAuxSharedLock();
