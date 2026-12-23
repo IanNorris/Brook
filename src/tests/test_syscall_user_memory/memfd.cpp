@@ -121,6 +121,15 @@ static void TtyAndUnixStreamUnlockedCopies() {
     CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::Kernel,"kernel!",8)==8);
     CHECK(brook::UnixSocketReadSome(b,true,brook::BufferOwner::User,reinterpret_cast<char*>(g_kernel.Address()),8,descriptors,received)==-brook::EFAULT);
     CHECK(g_kernel.Intact());
+    // Host memory is all in the lower half, where the old rule, "a high address
+    // is trusted kernel memory", also refused it. An address in the real kernel
+    // half tells the two apart: that rule reads or writes it and crashes here.
+    constexpr uint64_t KernelHalfAddress=0xffff800000001000ULL;
+    CHECK(!ab->empty()); // the refused read above consumed nothing
+    g_refusedKernelCopies=0;
+    CHECK(brook::UnixSocketWriteSome(a,true,brook::BufferOwner::User,reinterpret_cast<const char*>(KernelHalfAddress),8)==-brook::EFAULT);
+    CHECK(brook::UnixSocketReadSome(b,true,brook::BufferOwner::User,reinterpret_cast<char*>(KernelHalfAddress),8,descriptors,received)==-brook::EFAULT);
+    CHECK(g_refusedKernelCopies==2);
     g_userCopyHook=nullptr;
 }
 

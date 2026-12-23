@@ -252,6 +252,28 @@ static void MessageLengths() {
     }
 }
 
+// send and write on AF_UNIX must say that the bytes belong to the program.
+// The page vanishes after the check, so only a checked copy can notice.
+static void SendersNameTheProgramsBuffer() {
+    for(bool write:{false,true}) {
+        Begin();
+        StreamPair pair;
+        const uint64_t payload=UserAddress(0);
+        __builtin_memcpy(reinterpret_cast<void*>(payload),"payload",8);
+        auto send=[&] {
+            return write?brook::sys_write(StreamPair::SendFd,payload,8,0,0,0)
+                        :brook::sys_sendto(StreamPair::SendFd,payload,8,0,0,0);
+        };
+        CHECK(send()==8);
+        CHECK(!pair.sender->txPipe->empty());
+        char received[8];brook::UnixFdSnap descriptors[brook::UNIX_FD_QUEUE_CAP];int count=0;
+        CHECK(brook::UnixSocketReadSome(pair.receiver,true,brook::BufferOwner::Kernel,received,8,descriptors,count)==8);
+        g_raceUnmapAfterCheck=true;
+        CHECK(send()==-brook::EFAULT);
+        CHECK(g_racedUnmaps==1 && pair.sender->txPipe->empty());
+    }
+}
+
 // Option values, lengths and socketpair's two numbers go through the checked
 // copies: the buffer can vanish after its check.
 static void OptionAndPairResults() {
@@ -424,6 +446,7 @@ void RunSocketTests() {
     RecvMsgControlData();
     MessageLengths();
     SendMsgJoinsParts();
+    SendersNameTheProgramsBuffer();
     OptionAndPairResults();
     Names();
     Accept();
