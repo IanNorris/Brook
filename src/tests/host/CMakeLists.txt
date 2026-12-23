@@ -2019,8 +2019,6 @@ target_include_directories(test_feature_flags PRIVATE "${BROOK_ROOT}/src/third_p
 add_host_test(test_inject_parse)
 target_compile_options(test_inject_parse PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
-# ext2 write-behind options (fw_cfg / /etc/ext2-writeback-mib).
-
 # Read-only NTFS parser: unit checks, ntfs-3g oracle comparison on fixture
 # images (generated under build/ntfs-fixtures, skipped without ntfs3g), and a
 # structural check that the NTFS sources contain no block write path.
@@ -2132,15 +2130,14 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # ext2 option parsing (task #43), cut over in #60: the original test, through the facade.
     add_host_test_rust(test_ext2_options)
     target_compile_options(test_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-    # BRKVOL's cursor validation and bounded facade progress (task #152).
-    # TRIM plan (tasks #48, #60): facade entry points run through Rust; the helper tests of inner
-    # functions run on the test-only reference copies (src/tests/rust_parity/reference).
     add_host_test_rust(test_usb_block_bytes)
     target_compile_options(test_usb_block_bytes PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     foreach(t test_ext2_objects test_fat_image_ext2)
         target_link_libraries(${t} PRIVATE brook_rust_host)
         add_dependencies(${t} rust_interface_header_check)
     endforeach()
+    # TRIM plan (tasks #48, #60): facade entry points run through Rust; the helper tests of inner
+    # functions run on the test-only reference copies (src/tests/rust_parity/reference).
     add_host_test_rust(test_ssd_trim_plan)
     # The SSD TRIM log (task #48, cut over in #60) includes the kernel header, which now reaches the facade.
     add_host_test_rust(test_ssd_trim_log)
@@ -2148,6 +2145,7 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     target_compile_options(test_ssd_trim_plan PRIVATE
         "-iquote${BROOK_ROOT}/src/kernel/src"
         "-iquote${BROOK_ROOT}/src/tests/rust_parity")
+    # BRKVOL's cursor validation and bounded facade progress (task #152).
     add_host_test_rust(test_brkvol_ext2_boundary)
     target_compile_options(test_brkvol_ext2_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # BRKVOL ext2 format (task #45, cut over in #60): entry points through the facade; the helper tests of

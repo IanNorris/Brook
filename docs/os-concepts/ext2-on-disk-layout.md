@@ -1,6 +1,6 @@
 # ext2 on-disk layout
 
-Status: "Data layout" and "Brook's classic profile" written by #95 (the shared layout module); "Extended timestamps" by #33 and "Brook tuning options" by #43. Still to fill: group geometry limits (#44), the brkvol format rules (#45), the cutover (#60).
+Status: "Data layout" and "Brook's classic profile" written by #95 (the shared layout module); "Extended timestamps" by #33 and "Brook tuning options" by #43. Still to fill: group geometry limits (#44), the brkvol format rules (#45). The cutover (#60) is done: the brkvol format and the TRIM scan run in Rust behind C++ facades.
 
 ## What it is
 ext2 divides a volume into fixed-size blocks and the blocks into block groups. A 1024-byte superblock, always at byte 1024 of the volume, describes the whole volume; a table of group descriptors after it says where each group's block bitmap, inode bitmap and inode table are. Inodes describe files and directories; a directory's blocks hold a chain of variable-length directory entries. All integers are little-endian.

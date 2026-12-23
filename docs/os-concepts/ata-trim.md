@@ -1,6 +1,6 @@
 # ATA TRIM and free-space discard
 
-Status: written by port task #48 (SSD TRIM plans and ext2 free-run scan). The cutover of the C++ callers (ahci_readonly, ahci_system_volume, usb_system, ssd_trim_log, usb_trim_batch) is a later task.
+Status: written by port task #48 (SSD TRIM plans and ext2 free-run scan); the code moved to Rust behind C++ facades in task #60. The C++ callers (ahci_readonly, ahci_system_volume, usb_system, ssd_trim_log, usb_trim_batch) keep their call sites unchanged.
 
 ## What it is
 TRIM (ATA DATA SET MANAGEMENT with the TRIM feature, command 0x06 in the FIS) tells an SSD that a range of logical sectors no longer holds data, so the drive can erase and reuse those flash cells. It is advice, not a write: a drive may ignore it, and a wrong range destroys data that the filesystem still uses. ext2 has no TRIM of its own; Brook finds free space by reading the group bitmaps and only then asks the drive to discard it.
@@ -20,4 +20,4 @@ A TRIM over the wrong sectors is silent data loss, and a TRIM over metadata brea
 ## How Brook does it
 The Rust side is a set of plain step functions. Nothing in Rust calls back into C++: the C++ facade (`src/kernel/src/rust_facade/SsdTrimPlan.h` and `Ext2TrimPlan.h`) owns every read, emit and submit, and loops until Rust reports it has finished. This keeps each Rust function a pure function of its inputs, so the parity test can replay the same corpus against the golden.
 
-Related code: `rust/kernel/src/storage/trim/` (ranges, requests, ATA plans, free runs, payloads) and `rust/kernel/src/file_systems/ext2/Ext2TrimGroup.rs` and `Ext2TrimScan.rs`. The C++ originals are `src/kernel/src/ssd_trim_plan.h` and `src/kernel/src/ext2_trim_plan.h`, and remain in use until cutover.
+Related code: `rust/kernel/src/storage/trim/` (ranges, requests, ATA plans, free runs, payloads) and `rust/kernel/src/file_systems/ext2/Ext2TrimGroup.rs` and `Ext2TrimScan.rs`. The two headers `src/kernel/src/ssd_trim_plan.h` and `src/kernel/src/ext2_trim_plan.h` now hold only the facade names. Their original C++ bodies live on as test-only reference copies in `src/tests/rust_parity/reference/` (namespace `brook::cpp_reference`), which the kernel never includes.
