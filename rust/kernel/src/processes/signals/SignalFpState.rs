@@ -225,6 +225,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_writes_initial_control_words_over_uninitialized_output() {
+        // Safe Rust cannot read the uninitialized bytes back; parity_signal_fp_state compares
+        // all 1088 bytes with the C++ SignalFpReset.
+        let mut output = [MaybeUninit::uninit(); SignalFpImageBytes];
+        reset(&mut output);
+    }
+
+    #[test]
     fn size_and_address_match_unsigned_format_arithmetic() {
         assert_eq!(state_size(LegacyFeatures), XsaveHeaderEnd);
         assert_eq!(state_size(ExtendedFeatures), AvxStateEnd);
