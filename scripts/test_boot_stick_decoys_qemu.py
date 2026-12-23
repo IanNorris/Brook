@@ -44,7 +44,11 @@ BOOT_PORT = 9              # decoys go on lower ports so that Brook meets them f
 DESKTOP_TIMEOUT = 240
 REFUSAL = r'USB_SYSTEM_MAINTENANCE stage=(\S+) error=(-?\d+)'
 SCAN_LINE = r'USB_SYSTEM_BOOT_SCAN disk=(\S+) verdict=(\S+) sectors=(\d+) ms=(\d+)'
-KERNEL_STARTED = r'module: Phase 1'
+# Firmware is done with the disks here, and the kernel's timer self-tests alone
+# take 750 ms before it looks at USB: time enough to notice the line.
+FIRMWARE_DONE = r'Brook UEFI: leaving firmware'
+FIRMWARE_POLL_SECONDS = 0.05
+SLOW_READ_SECONDS = 4
 # "desktop presented" also appears for the bare screen of a stopped desktop, so
 # require the shell and a program from the system disk.
 SHELL_STARTED = r"path='/boot/CWSHELL\.ELF'"
@@ -251,7 +255,7 @@ def cases(args):
         'hybrid-iso': Case('desktop', files(iso)),
         'same-labels': Case('desktop', files(gpt_stick)),
         'silent': Case('desktop', stalling(STICK_BYTES)),
-        'slow': Case('desktop', stalling(STICK_BYTES, delay=4)),
+        'slow': Case('desktop', stalling(STICK_BYTES, delay=SLOW_READ_SECONDS)),
         'several': Case('desktop', stalling(STICK_BYTES, others=(damaged_gpt_stick, empty_stick, iso))),
         'clone-first': Case('boot-volume-ambiguous', clone(), copy_message),
         'clone-last': Case('boot-volume-ambiguous', clone(), copy_message, boot_port=FIRST_STORAGE_PORT),
@@ -276,7 +280,7 @@ def boot(args, name, case, boot_set):
                   boot_port=case.boot_port, xhci_ports=USB_PORTS)
     try:
         vm.start()
-        if vm.wait(KERNEL_STARTED, DESKTOP_TIMEOUT):
+        if vm.wait(FIRMWARE_DONE, DESKTOP_TIMEOUT, poll=FIRMWARE_POLL_SECONDS):
             for server in servers:
                 server.fail()
         presented = vm.wait(vm.DESKTOP, DESKTOP_TIMEOUT)
@@ -306,8 +310,10 @@ def boot(args, name, case, boot_set):
               'held_reads': [server.held_reads for server in servers],
               'decoys_unchanged': all(make_disk.sha(path) == digest for path, digest in before.items())}
     message_shown = not case.message or case.expect == 'desktop' or case.message in status
-    # A stalled disk that was never read would prove nothing.
-    stalled = all(server.held_reads for server in servers)
+    # A disk that only stalled after the boot scan would prove nothing.
+    longest_scan_ms = max((int(milliseconds) for *_, milliseconds in result['scan']), default=0)
+    stalled = not servers or (all(server.held_reads for server in servers) and
+                              longest_scan_ms >= SLOW_READ_SECONDS * 1000)
     allowed_writes = name == 'no-table'  # a plain FAT stick is mounted read-write by design
     result['pass'] = (outcome == case.expect and message_shown and stalled and 'PANIC' not in log and
                       (result['decoys_unchanged'] or allowed_writes) and

@@ -166,7 +166,7 @@ class RtxUsbVm:
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def wait(self, pattern, timeout, start=0):
+    def wait(self, pattern, timeout, start=0, poll=1):
         """Wait for a COM1 regex (searched from byte offset start); returns the match or None."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -175,7 +175,7 @@ class RtxUsbVm:
                 return m
             if not self.alive():
                 return None
-            time.sleep(1)
+            time.sleep(poll)
         return None
 
     def probe(self, guest_port, timeout=4.0):
