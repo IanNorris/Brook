@@ -258,6 +258,10 @@ int main() {
         CHECK(ElfValidateInterpreterImage(bytes.data(),bytes.size(),0x7f0000000000ULL));
         CHECK(!ElfValidateInterpreterImage(bytes.data(),bytes.size(),0x7f0000000001ULL));
         CHECK(!ElfValidateInterpreterImage(bytes.data(),bytes.size(),0x7ffffffff000ULL));
+        // The image spans 0x402000 bytes. It may end below the last page of
+        // user space but not reach into it.
+        CHECK(ElfValidateInterpreterImage(bytes.data(),bytes.size(),0x7fffffbfd000ULL));
+        CHECK(!ElfValidateInterpreterImage(bytes.data(),bytes.size(),0x7fffffbfe000ULL));
         ph[2].p_offset=bytes.size()-2;
         CHECK(!ElfMainInterpreter(bytes.data(),bytes.size(),path,sizeof(path)));
     }

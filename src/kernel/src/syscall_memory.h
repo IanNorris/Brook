@@ -36,10 +36,9 @@ enum MmapProt : uint64_t {
 // here made it abandon exact placement. Brook's null guard (64 KiB, like
 // mmap_min_addr) cannot be lowered: VmmMapPage refuses user leaves beneath it.
 inline int64_t MmapFixedPlacementError(bool exactAddress,uint64_t addr,uint64_t length) {
-    constexpr uint64_t userEnd = 0x0000800000000000ULL;
     if (!exactAddress) return 0;
     if (addr < VIRTUAL_NULL_GUARD) return -1; // EPERM
-    if (addr>=userEnd || length > userEnd-addr) return -12; // ENOMEM
+    if (addr >= VIRTUAL_USER_END || length > VIRTUAL_USER_END - addr) return -12; // ENOMEM
     return 0;
 }
 struct MappingBackingGuard {

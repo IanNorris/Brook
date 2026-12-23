@@ -221,7 +221,7 @@ bool ElfValidateInterpreterImage(const uint8_t* data,uint64_t size,uint64_t base
 {
     ElfLayout image;
     return ValidateElf(data,size,&image) && !(base&4095) && base>=image.first &&
-        RelocatedElfFits(image,base-image.first,0x0000800000000000ULL);
+        RelocatedElfFits(image,base-image.first,VIRTUAL_USER_END);
 }
 
 // A dedicated owned image is the only eligible source: raw callers may pass
@@ -484,7 +484,7 @@ uint64_t ElfLoadAt(const uint8_t* data, uint64_t size,
     const auto* ehdr = image.header;
     const auto* phdrs = image.segments;
     const uint64_t slide = base - image.first;
-    if (!RelocatedElfFits(image, slide, 0x0000800000000000ULL)) return 0;
+    if (!RelocatedElfFits(image, slide, VIRTUAL_USER_END)) return 0;
     // Reject collisions with existing mappings before allocating anything.
     // Adjacent interpreter segments may share pages allocated below.
     for (uint16_t i = 0; i < ehdr->e_phnum; ++i)

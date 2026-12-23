@@ -463,7 +463,7 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
     checked.begin = 0; checked.end = request.length;
     if (!actor || !space || (request.noReplace && !request.fixed) || (request.length & 4095) ||
         !UserInterval(request.fixed ? request.hint : 0,request.length,checkedEnd) ||
-        (request.fixed && request.hint < VIRTUAL_NULL_GUARD) ||
+        (request.fixed && (request.hint < VIRTUAL_NULL_GUARD || checkedEnd > VIRTUAL_USER_END)) ||
         (request.range.protection & ~request.range.maximumProtection) ||
         (request.range.maximumProtection & ~7u) ||
         !MappingRangeValid(checked) ||
@@ -1001,7 +1001,7 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
     oldLength=oldEnd-source;newLength=newEnd;
     const uint64_t movedLength=oldLength<newLength?oldLength:newLength;
     if (flags&fixed) {
-        if (!UserInterval(destination,newLength,newEnd) || destination<VIRTUAL_NULL_GUARD ||
+        if (!UserInterval(destination,newLength,newEnd) || destination<VIRTUAL_NULL_GUARD || newEnd>VIRTUAL_USER_END ||
             (destination<oldEnd && source<newEnd)) return -22;
     }
     for (;;) {
@@ -1021,7 +1021,7 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
         if (shrink) {
             if (!operation.RangeLeafCount(source+newLength,oldEnd,count)) return -22;
         } else if (!(flags&fixed)) {
-            inPlace=newLength<=0x0000800000000000ULL-source;
+            inPlace=source<VIRTUAL_USER_END && newLength<=VIRTUAL_USER_END-source;
             for (auto* node=space->ranges.head;inPlace && node && node->range.begin<source+newLength;node=node->next)
                 if (node->range.begin>=oldEnd) { inPlace=false;break; }
             // Growing into a hole whose unmap shootdown is pending would let

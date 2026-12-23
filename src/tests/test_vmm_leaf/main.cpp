@@ -1756,10 +1756,15 @@ static void exactAddressNoReplace() {
     CHECK(!MappingRangeFind(space->ranges,untracked));
     CHECK(VmmReadLeaf(space->pageTable,VirtualAddress(untracked))==hiddenLeaf);
     CHECK(leafBytes[0]==0x9c);
-    winner.hint=0x0000800000000000ULL-pageSize;
+    winner.hint=VIRTUAL_USER_END-pageSize;
     CHECK(UserMappingCreate(&actor,space,winner)==static_cast<int64_t>(winner.hint));
+    // Growing in place or moving must not reach the reserved last page either.
+    CHECK(UserMappingResize(&actor,space,winner.hint,pageSize,2*pageSize,0,0,nullptr,nullptr)==-12);
+    CHECK(UserMappingResize(&actor,space,winner.hint,pageSize,pageSize,3,VIRTUAL_USER_END,nullptr,nullptr)==-22);
     winner.length=2*pageSize;winner.range.end=winner.length;
     CHECK(UserMappingCreate(&actor,space,winner)==-22); // Cannot cross the user boundary.
+    winner.hint=VIRTUAL_USER_END;winner.length=pageSize;winner.range.end=winner.length;
+    CHECK(UserMappingCreate(&actor,space,winner)==-22); // Code there could return to 2^47.
     AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
     PmmFreePage(root.pml4);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
     std::puts("EXACT ADDRESS NOREPLACE PASS high-address/overlap/preservation/PROT_NONE/commit-race/untracked-leaf/cleanup");

@@ -21,6 +21,11 @@ namespace brook {
 
 static constexpr uint64_t VIRTUAL_NULL_GUARD = 64 * 1024; // 64KB
 
+// User mappings end one page below the canonical limit, as on Linux. Code in
+// that page could end exactly at 2^47; the saved return address is then not
+// canonical, and SYSRET or IRETQ (also after an interrupt) faults in the kernel.
+static constexpr uint64_t VIRTUAL_USER_END = 0x0000800000000000ULL - 4096;
+
 // Page flag bits (match x86-64 PTE format).
 static constexpr uint64_t VMM_PRESENT      = (1ULL << 0);
 static constexpr uint64_t VMM_WRITABLE     = (1ULL << 1);

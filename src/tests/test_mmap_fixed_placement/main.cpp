@@ -16,7 +16,10 @@ int main() {
     assert(MmapFixedPlacementError(true, 0x1000, 4096) == -1);
     assert(MmapFixedPlacementError(true, 0xf000, 0x2000) == -1);   // starts under the guard
     assert(MmapFixedPlacementError(true, 0x10000, 4096) == 0);     // Wine's first reservation
-    assert(MmapFixedPlacementError(true, userEnd - 4096, 4096) == 0);
+    // The last page is never mapped: a SYSCALL there returns to 2^47.
+    assert(MmapFixedPlacementError(true, userEnd - 4096, 4096) == -12);
+    assert(MmapFixedPlacementError(true, userEnd - 8192, 4096) == 0);
+    assert(MmapFixedPlacementError(true, userEnd - 8192, 4097) == -12);
     assert(MmapFixedPlacementError(true, userEnd - 4096, 8192) == -12);
     assert(MmapFixedPlacementError(true, userEnd, 4096) == -12);
     assert(MmapFixedPlacementError(true, 0xffff800000000000ULL, 4096) == -12);
