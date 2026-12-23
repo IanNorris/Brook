@@ -1,18 +1,17 @@
-// Parity for Ext2ParseBounded: the C++ original (ext2_options.h) against the Rust port through
-// its facade (src/kernel/src/rust_facade/Ext2Options.h), and the facade against the golden
-// captured from C++. Every call gets a real heap buffer holding the text followed by a guard
-// digit that is not part of the lent length, so a facade that passes a wrong length (or reads
-// until a NUL) changes the result instead of going unnoticed.
+// Golden replay for Ext2ParseBounded. The C++ original was deleted at the cutover (task #60), so
+// there is no compare mode: each record of goldens/rust/ext2_options.bin, captured from the C++
+// before it went, is replayed through the facade (src/kernel/src/rust_facade/Ext2Options.h) into
+// Rust, and must come back byte for byte. Each call gets a real heap buffer holding the text
+// followed by a guard digit that is not part of the lent length, so a facade that passes a wrong
+// length (or reads until a NUL) changes the result instead of going unnoticed.
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 
-#include "Ext2OptionsCorpus.h"
 #include "Parity.h"
-#include "ext2_options.h"
 #include "rust_facade/Ext2Options.h"
 
-using namespace brook::ext2_options_parity;
 using brook::parity::Bytes;
 using brook::parity::Record;
 
@@ -21,47 +20,31 @@ namespace {
 // A digit, so reading one byte too many turns "1" into "17": a different, still valid number.
 constexpr char GuardByte = '7';
 
-// The text in its own allocation of exactly length + 1 bytes, guard last; no NUL anywhere.
-std::unique_ptr<char[]> LendBuffer(const ParseInputs& inputs) {
-    std::unique_ptr<char[]> buffer(new char[inputs.text.size() + 1]);
-    std::memcpy(buffer.get(), inputs.text.data(), inputs.text.size());
-    buffer[inputs.text.size()] = GuardByte;
-    return buffer;
-}
-
-Record FacadeOutcome(const ParseInputs& inputs) {
-    const auto buffer = LendBuffer(inputs);
-    const uint32_t result = brook::rust_facade::Ext2ParseBounded(
-        buffer.get(), static_cast<uint32_t>(inputs.text.size()), inputs.low, inputs.high, inputs.fallback);
-    return OutcomeRecord(inputs, result);
-}
-
-Record CppOutcome(const ParseInputs& inputs) {
-    const auto buffer = LendBuffer(inputs);
-    const uint32_t result = brook::Ext2ParseBounded(buffer.get(), static_cast<uint32_t>(inputs.text.size()),
-                                                    inputs.low, inputs.high, inputs.fallback);
-    return OutcomeRecord(inputs, result);
-}
-
-void Compare(brook::parity::ParityRun& run) {
-    ForEachCase(brook::parity::CaseCount(), [&](const ParseInputs& inputs) {
-        CHECK_PARITY(run, InputsRecord(inputs), CppOutcome(inputs), FacadeOutcome(inputs));
-    });
-}
-
+// Record layout of the golden (fields little-endian, as golden::Record writes them): text length,
+// the text bytes, low, high, fallback, then the result.
 Record Replay(const Bytes& goldenRecord) {
     brook::parity::RecordReader reader(goldenRecord);
-    ParseInputs inputs{};
+    std::string text;
     const uint32_t length = reader.U32();
-    for (uint32_t position = 0; position < length; position++) inputs.text.push_back(static_cast<char>(reader.U8()));
-    inputs.low = reader.U32();
-    inputs.high = reader.U32();
-    inputs.fallback = reader.U32();
-    return FacadeOutcome(inputs);
+    for (uint32_t position = 0; position < length; position++) text.push_back(static_cast<char>(reader.U8()));
+    const uint32_t low = reader.U32();
+    const uint32_t high = reader.U32();
+    const uint32_t fallback = reader.U32();
+
+    // The text in its own allocation of exactly length + 1 bytes, guard last; no NUL anywhere.
+    std::unique_ptr<char[]> buffer(new char[text.size() + 1]);
+    std::memcpy(buffer.get(), text.data(), text.size());
+    buffer[text.size()] = GuardByte;
+    const uint32_t result = brook::rust_facade::Ext2ParseBounded(buffer.get(), length, low, high, fallback);
+
+    Record record;
+    record.U32(length);
+    for (char byte : text) record.U8(static_cast<uint8_t>(byte));
+    return record.U32(low).U32(high).U32(fallback).U32(result);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    return brook::parity::Main(argc, argv, {"ext2_options", Compare, Replay});
+    return brook::parity::Main(argc, argv, {"ext2_options", nullptr, Replay});
 }

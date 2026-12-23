@@ -87,7 +87,6 @@ add_golden_test(NAME golden_netlink_notify MODULE netlink_notify)
 add_golden_test(NAME golden_ext2_trim_plan MODULE ext2_trim_plan)
 add_golden_test(NAME golden_ext2_trim_plan_multigroup MODULE ext2_trim_plan_multigroup)
 add_golden_test(NAME golden_ext2_trim_plan_edges MODULE ext2_trim_plan_edges)
-add_golden_test(NAME golden_ext2_options MODULE ext2_options)
 add_golden_test(NAME golden_partition_bounds MODULE partition_bounds)
 add_golden_test(NAME golden_strict_gpt_inventory MODULE strict_gpt_inventory)
 add_golden_test(NAME golden_tpm_wire MODULE tpm_wire)
@@ -2027,8 +2026,6 @@ add_host_test(test_inject_parse)
 target_compile_options(test_inject_parse PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 # ext2 write-behind options (fw_cfg / /etc/ext2-writeback-mib).
-add_host_test(test_ext2_options)
-target_compile_options(test_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 # Read-only NTFS parser: unit checks, ntfs-3g oracle comparison on fixture
 # images (generated under build/ntfs-fixtures, skipped without ntfs3g), and a
@@ -2138,6 +2135,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # ext2 extended timestamps (task #33); the test itself is unchanged from the C++ era.
     add_host_test_rust(test_ext2_extended_time)
     target_compile_options(test_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # ext2 option parsing (task #43), cut over in #60: the original test, through the facade.
+    add_host_test_rust(test_ext2_options)
+    target_compile_options(test_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # BRKVOL's cursor validation and bounded facade progress (task #152).
     add_host_test_rust(test_brkvol_ext2_boundary)
     target_compile_options(test_brkvol_ext2_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -2348,12 +2348,11 @@ if(TARGET brook_rust_host)
     target_compile_options(parity_ext2_extended_time PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # ext2 option parsing (task #43, the pointer-export reference #102): C++ against Rust through
     # the facade with real buffers, and the facade against the C++ golden.
-    add_parity_test(NAME parity_ext2_options
+    # The C++ was deleted at the cutover (task #60): Rust through the facade against the golden.
+    add_parity_test(NAME parity_ext2_options GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/ext2_options/main.cpp"
         GOLDEN ext2_options)
-    target_compile_options(parity_ext2_options PRIVATE
-        "-iquote${BROOK_ROOT}/src/tests/rust_parity/ext2_options"
-        "-iquote${BROOK_ROOT}/src/kernel/src")
+    target_compile_options(parity_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_parity_test(NAME parity_large_ext2_geometry
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/large_ext2_geometry/main.cpp"
         GOLDEN large_ext2_geometry)

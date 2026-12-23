@@ -1,9 +1,8 @@
 #pragma once
 // C++ facade for ext2 option parsing, implemented in Rust
 // (rust/kernel/src/file_systems/ext2/Ext2Options.rs, export in exports/Ext2OptionsExports.rs).
-// Until the cutover (m1-cut-ext2) the C++ original in ext2_options.h stays, so the facade lives
-// in brook::rust_facade; the cutover deletes the original body and adds
-// `using rust_facade::Ext2ParseBounded;` to namespace brook.
+// The cutover (task #60) deleted the C++ body: ext2_options.h names this facade with
+// `using rust_facade::Ext2ParseBounded;` in namespace brook.
 #include <stddef.h>
 #include <stdint.h>
 
