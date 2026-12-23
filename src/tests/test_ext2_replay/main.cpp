@@ -348,6 +348,7 @@ void WalkTree(Session& session,VfsObject* object,unsigned depth,WalkCounts& coun
 }
 int Walk(char** argv){
     disk=ReadFile(argv[2]);
+    g_countOnly=true;                    // no trace is compared here
     Session session;
     if(!session.Mount(0)){std::printf("refused\n");return 0;}
     WalkCounts counts;WalkTree(session,session.root,0,counts);

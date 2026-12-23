@@ -218,10 +218,13 @@ def run(bench):
     allowed = set()
     if bench.arguments.variant == 'cpp' and reference.exists():
         allowed = {line.split(':')[0] for line in reference.read_text().splitlines()}
+    # ctest runs the cases in parts side by side; each part starts with the undamaged volume.
+    part, parts = map(int, bench.arguments.part.split('/'))
+    cases = [('undamaged', lambda data, files: None), *list(CASES.items())[part - 1::parts]]
     seen, count = [], 0
     for fixture in ('4k', '1k'):
         clean, files = base(bench.scratch, fixture)
-        for case, change in [('undamaged', lambda data, files: None), *CASES.items()]:
+        for case, change in cases:
             for writes in (0, 1):
                 label = f'{fixture}/{case}/{"write" if writes else "read"}'
                 if bench.arguments.only not in label:
@@ -263,4 +266,4 @@ def run(bench):
     if bench.arguments.record:
         import re
         reference.write_text('\n'.join(re.sub(r'0x[0-9a-f]+|==\d+==|\S*/src/', '', line) for line in seen) + '\n')
-    print(f'damage: {count} runs, {len(seen)} not survived')
+    print(f'damage: {count} runs, {len(seen)} not survived, part {part} of {parts} ({len(cases) - 1} of {len(CASES)} cases)')

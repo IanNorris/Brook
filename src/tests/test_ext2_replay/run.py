@@ -431,6 +431,7 @@ def main():
     parser.add_argument('--only', default='')
     parser.add_argument('--keep', type=Path)
     parser.add_argument('--variant', default='cpp')
+    parser.add_argument('--part', default='1/1', help='damage: run only part i of n, for example 2/4')
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--shm', default='/dev/shm' if os.path.isdir('/dev/shm') else tempfile.gettempdir())
     arguments = parser.parse_args()
