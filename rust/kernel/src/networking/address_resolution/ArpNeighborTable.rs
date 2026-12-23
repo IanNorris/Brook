@@ -841,4 +841,22 @@ mod tests {
         assert!(table.snapshot(shape, &mut snapshot));
         assert!(!table.snapshot(shape, &mut snapshot[..1]));
     }
+
+    #[test]
+    fn a_frame_outside_the_shape_is_dropped_but_still_resolves() {
+        for shape in [ArpShape::Small, ArpShape::Large] {
+            for length in [0, HardwareAddressBytes - 1, shape.frame_max() + 1] {
+                let mut table = table();
+                let frame = std::vec![0; length];
+                let lookup = table.resolve_or_queue(shape, ip(7), time(0), &frame, 9, Timing);
+                assert!(lookup.send_request && lookup.result == ArpNeighborResult::Pending);
+                assert_eq!(table.queued_frames(shape), 0, "{length}");
+                assert_eq!(table.stats().queue_drops, 1);
+            }
+            let mut table = table();
+            let longest = std::vec![0; shape.frame_max()];
+            table.resolve_or_queue(shape, ip(7), time(0), &longest, 9, Timing);
+            assert_eq!(table.queued_frames(shape), 1);
+        }
+    }
 }

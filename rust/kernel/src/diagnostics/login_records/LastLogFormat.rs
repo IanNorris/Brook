@@ -278,10 +278,11 @@ pub fn slot_for(sequence: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        LastLogBootIdBytes, LastLogDecodeError, LastLogEncodeError, LastLogFileBytes,
-        LastLogFileOutput, LastLogHeaderBytes, LastLogPayloadMaximum, NewestSlot, decode_last_log,
-        get_u32, get_u64, newest_slot, next_sequence, plan_last_log_encode, printable_boot_id,
-        put_u32, put_u64, slot_for,
+        HeaderCrcOffset, LastLogBootIdBytes, LastLogDecodeError, LastLogEncodeError,
+        LastLogFileBytes, LastLogFileOutput, LastLogHeaderBytes, LastLogPayloadMaximum, NewestSlot,
+        PayloadBytesOffset, PayloadCrcOffset, crc32, decode_last_log, get_u32, get_u64,
+        newest_slot, next_sequence, plan_last_log_encode, printable_boot_id, put_u32, put_u64,
+        slot_for,
     };
     use alloc::vec;
     use alloc::vec::Vec;
@@ -441,5 +442,30 @@ mod tests {
     #[test]
     fn slot_for_alternates_by_parity() {
         assert_eq!((slot_for(5), slot_for(6), slot_for(7)), (1, 0, 1));
+    }
+
+    #[test]
+    fn a_header_that_claims_more_than_a_file_holds_is_refused() {
+        // Both checksums are right and the caller lent enough bytes, so only the maximum refuses it.
+        const ClaimedBytes: usize = LastLogPayloadMaximum + 1;
+        let Ok(mut file) = encode(7, BootA, b"") else {
+            unreachable!("valid inputs encode");
+        };
+        let mut header = [0_u8; LastLogHeaderBytes];
+        header.copy_from_slice(&file[..LastLogHeaderBytes]);
+        file.resize(LastLogHeaderBytes + ClaimedBytes, 0);
+        put_u32(&mut header, PayloadBytesOffset, ClaimedBytes as u32);
+        put_u32(
+            &mut header,
+            PayloadCrcOffset,
+            crc32(&file[LastLogHeaderBytes..]),
+        );
+        let header_crc = crc32(&header[..HeaderCrcOffset]);
+        put_u32(&mut header, HeaderCrcOffset, header_crc);
+        file[..LastLogHeaderBytes].copy_from_slice(&header);
+        assert_eq!(
+            decode_last_log(&file),
+            Err(LastLogDecodeError::PayloadTooLong)
+        );
     }
 }

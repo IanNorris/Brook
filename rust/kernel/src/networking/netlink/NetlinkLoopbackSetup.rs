@@ -183,10 +183,14 @@ mod tests {
     fn the_link_up_request_is_accepted_exactly() {
         let link = header(RouteNewLink, 5);
         assert_eq!(check_loopback_setup(&link, &link_up(), true), Ok(()));
-        assert_eq!(
-            check_loopback_setup(&header(RouteNewLink, 1), &link_up(), true),
-            Err(RouteRequestError::InvalidRequest)
-        );
+        // Without the acknowledge flag, and with flags the address request may carry but this may not.
+        for flags in [0x1, 0x205, 0x405, 0x605] {
+            assert_eq!(
+                check_loopback_setup(&header(RouteNewLink, flags), &link_up(), true),
+                Err(RouteRequestError::InvalidRequest),
+                "{flags:#x}"
+            );
+        }
         assert_eq!(
             check_loopback_setup(&link, &link_up()[..15], true),
             Err(RouteRequestError::InvalidRequest)

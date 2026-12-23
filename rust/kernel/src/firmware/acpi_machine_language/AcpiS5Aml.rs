@@ -1136,4 +1136,79 @@ mod tests {
         let too_big = vec![NoopOp; MaximumTableBytes + 1];
         assert_eq!(read(&too_big).result, AcpiS5Result::Unsupported);
     }
+
+    /// The `_S5` package of `s5()` under the name `path`, which may carry prefixes.
+    fn definition_named(path: &[u8]) -> Vec<u8> {
+        join(&[&[NameOp], path, &s5()[1 + S5Name.len()..]])
+    }
+
+    #[test]
+    fn only_a_single_segment_at_the_root_is_the_shutdown_object() {
+        // `ABCD._S5_` is a child of ABCD, although its last segment matches.
+        let child = definition_named(b".ABCD_S5_");
+        assert_eq!(read(&child).result, AcpiS5Result::Absent);
+        assert_eq!(read(&join(&[&child, &s5()])).result, AcpiS5Result::Found);
+    }
+
+    #[test]
+    fn parent_prefixes_cannot_climb_out_of_an_ambiguous_scope() {
+        // Scope (DEV1) inside DEV0 may be DEV0.DEV1 or \DEV1, so its depth is one or two. One parent
+        // prefix leaves the depth unknown; two would climb past the root in one of the readings.
+        for path in [&b"^_S5_"[..], b"^^_S5_", b"^^^_S5_"] {
+            let scope = with_package(&[ScopeOp], &join(&[b"DEV1", &definition_named(path)]));
+            let device = with_package(&[ExtOpPrefix, DeviceOp], &join(&[b"DEV0", &scope]));
+            assert_eq!(read(&device).result, AcpiS5Result::Unsupported, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn each_sleep_type_stops_at_seven() {
+        let types = |first: u8, second: u8| {
+            let package = with_package(&[PackageOp], &[2, BytePrefix, first, BytePrefix, second]);
+            read(&join(&[&[NameOp], b"_S5_", &package])).result
+        };
+        assert_eq!(types(7, 7), AcpiS5Result::Found);
+        assert_eq!(types(8, 7), AcpiS5Result::Unsupported);
+        assert_eq!(types(7, 8), AcpiS5Result::Unsupported);
+    }
+
+    #[test]
+    fn nothing_but_a_package_may_take_the_shutdown_name() {
+        for table in [
+            with_package(&[ExtOpPrefix, DeviceOp], b"_S5_"),
+            with_package(&[ExtOpPrefix, ThermalZoneOp], b"_S5_"),
+            join(&[&[ExtOpPrefix, MutexOp], b"_S5_", &[0]]),
+            join(&[&[ExtOpPrefix, EventOp], b"_S5_"]),
+            join(&[&[ExtOpPrefix, OperationRegionOp], b"_S5_", &[0, 0, 1]]),
+        ] {
+            assert_eq!(read(&table).result, AcpiS5Result::Unsupported, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn terms_cut_short_inside_their_package_are_refused() {
+        for table in [
+            // A package object with no element count.
+            join(&[&[NameOp], b"OBJ0", &with_package(&[PackageOp], &[])]),
+            // A method with no flags byte.
+            with_package(&[MethodOp], b"MTHD"),
+            // Processor and PowerResource, one byte short of their fixed fields. The bytes they do
+            // have are no-ops, which would pass if the walker took them for terms.
+            with_package(&[ExtOpPrefix, ProcessorOp], &join(&[b"CPU0", &[NoopOp; 5]])),
+            with_package(
+                &[ExtOpPrefix, PowerResourceOp],
+                &join(&[b"PWR0", &[NoopOp; 2]]),
+            ),
+        ] {
+            assert_eq!(read(&table).result, AcpiS5Result::Unsupported, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn a_region_operand_name_starts_with_a_letter() {
+        // A leading underscore is a reserved name, which firmware may define as a method.
+        let mut refs = RegionReferences::new();
+        assert!(!region_operand(&mut reader(b"_ADR"), Some(&mut refs), 0));
+        assert_eq!(refs.count, 0);
+    }
 }

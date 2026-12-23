@@ -810,4 +810,23 @@ mod tests {
         let visits = usize::try_from(PciCapabilityVisitLimit).unwrap_or(0);
         assert_eq!(space.offsets.len(), 1 + 2 * visits);
     }
+
+    #[test]
+    fn an_expansion_rom_without_an_address_prints_nothing() {
+        // Firmware can leave the enable bit set with no address assigned.
+        for (rom, prints) in [
+            (0x0000_0001, false),
+            (0x0000_07ff, false),
+            (0x0000_0800, true),
+        ] {
+            let mut space = Space::new();
+            space.words[0x30 / 4] = rom;
+            let mut storage = vec![MaybeUninit::<u8>::uninit(); 256];
+            let mut text = HwText::begin(&mut storage);
+            format_pci_bars(&mut text, PciEndpointHeader, &mut |offset| {
+                space.read(offset)
+            });
+            assert_eq!(text.length() != 0, prints, "{rom:#x}");
+        }
+    }
 }

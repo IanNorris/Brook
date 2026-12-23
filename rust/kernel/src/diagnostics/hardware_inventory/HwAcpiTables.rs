@@ -535,4 +535,18 @@ mod tests {
         table.extend_from_slice(&[0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(with_bad_scope, dmar_text(Some(&table)).len());
     }
+
+    #[test]
+    fn a_namespace_device_name_is_cut_at_its_limit() {
+        let with_name = |bytes: u8| {
+            let mut table = vec![0u8; DmarHeaderBytes];
+            table.extend_from_slice(&[4, 0, 8 + bytes, 0, 0, 0, 0, 5]);
+            table.resize(table.len() + usize::from(bytes), b'A');
+            dmar_text(Some(&table)).len()
+        };
+        let limit = AnddNameLimit as u8;
+        assert_eq!(limit, 32);
+        assert_eq!(with_name(limit - 1) + 1, with_name(limit));
+        assert_eq!(with_name(limit + 1), with_name(limit));
+    }
 }

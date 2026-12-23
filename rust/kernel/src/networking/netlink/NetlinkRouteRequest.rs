@@ -313,6 +313,9 @@ mod tests {
             selected(0, &[7, 0, 3, 0, b'l', b'o', 0]).1,
             Some(b"lo\0".to_vec())
         );
+        // A name attribute that claims more than the payload ends the walk; the name before it stays.
+        let name_then_overrun = [7, 0, 3, 0, b'l', b'o', 0, 0, 9, 0, 3, 0, b'x', b'y', 0, 0];
+        assert_eq!(selected(0, &name_then_overrun).1, Some(b"lo\0".to_vec()));
     }
 
     fn named(text: &[u8]) -> [u8; InterfaceNameBytes] {

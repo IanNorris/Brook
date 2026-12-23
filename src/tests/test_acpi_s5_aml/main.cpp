@@ -127,6 +127,17 @@ void TestNamespaceDepthLimit()
     assert(offset == tooDeepNamespace.size() - deepestDevice.size());
 }
 
+// The limit is the facade's: the largest table is read, one byte more is refused unread.
+void TestTableSizeLimit()
+{
+    constexpr size_t MaximumTableBytes = 1024 * 1024;
+    uint8_t a = 0xee, b = 0xff;
+    const Bytes largest(MaximumTableBytes, 0xa3), tooLarge(MaximumTableBytes + 1, 0xa3); // Noop
+    assert(brook::AcpiReadStaticS5(largest.data(), largest.size(), a, b) == brook::AcpiS5Result::Absent);
+    assert(brook::AcpiReadStaticS5(tooLarge.data(), tooLarge.size(), a, b) == brook::AcpiS5Result::Unsupported);
+    assert(a == 0xee && b == 0xff);
+}
+
 } // namespace
 
 int main()
@@ -138,5 +149,6 @@ int main()
     TestNamespaceFieldTerm();
     TestNamespaceExtendedTerm();
     TestNamespaceDepthLimit();
+    TestTableSizeLimit();
     std::puts("ACPI static _S5 AML tests passed");
 }
