@@ -8,11 +8,12 @@
 // open-gpu-kernel-modules 570.144 SDK headers (ctrl2080perf.h, ctrl2080bus.h, ctrl2080pmgr.h,
 // ctrl2080internal.h). Which of them the firmware has is from the scan of the GSP-RM image's
 // exported method table (notes/m5/perf-p8-research.md section 4.1; ref/perf-p8-tmp/methods.txt),
-// whose recorded parameter sizes are checked below. That scan found no CLK (interface 0x10),
-// PERF_LIMITS, VPSTATES, PMGR power-policy or THERMAL control, and the public 570 headers define
-// none of them either (ctrl2080clk.h is empty), so there is nothing for CLK_GET_INFO, CLK_MEASURE_FREQ
-// or PERF_LIMITS_GET_STATUS to call: those are listed as absent and never sent. The one control that
-// returns frequencies, PERF_GET_LEVEL_INFO_V2, needs NV2080_CTRL_CLK_DOMAIN_* bits that the public
+// whose recorded parameter sizes are checked below. That scan found no CLK control at the public
+// interface 0x10, and no PERF_LIMITS, VPSTATES, PMGR power-policy or THERMAL control; the public 570
+// headers define none of them either (ctrl2080clk.h is empty). Those are listed as absent and never
+// sent. The live graphics clock comes from a control the public headers do not describe, whose
+// layout we observed on our own card: nv_gsp/nv_gpu_clock_read.h, printed as `gpu_clock` beside this
+// table. PERF_GET_LEVEL_INFO_V2, which also returns frequencies, needs NV2080_CTRL_CLK_DOMAIN_* bits that the public
 // headers do not define; it stays behind the separate opt-in `perf levels` verb (see the warning
 // there) and is not part of `clk status`.
 #include <stdint.h>
@@ -50,9 +51,9 @@ constexpr Control kControls[] = {
 constexpr uint32_t kControlCount = sizeof(kControls) / sizeof(kControls[0]);
 
 // Families the directive asked for that this firmware does not export (method-table scan) and the
-// public headers do not define. Reported by name so the output says why there is no MHz from RM.
+// public headers do not define. Reported by name so the output says what cannot be read.
 constexpr const char* kAbsent[] = {
-    "CLK_* (interface 0x10: GET_DOMAINS, GET_INFO, MEASURE_FREQ, clock counters)",
+    "CLK_* (public interface 0x10: GET_DOMAINS, GET_INFO, MEASURE_FREQ, clock counters)",
     "PERF_LIMITS_* (perf-limit / clock-event reasons)",
     "PERF_VPSTATES_*",
     "PMGR power policy / power monitor status",

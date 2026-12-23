@@ -4,14 +4,15 @@
 // RM calls are in nv_gsp_live.cpp. No kernel dependencies.
 //
 // Why these controls. GSP-RM 570.144 for TU10x exports only twelve PERF controls (method-table
-// scan, ref/perf-p8-tmp/methods.txt). None of them reads or sets a clock (no CLK_*, PERF_LIMITS_*
-// or VPSTATES_*, so there is no nvidia-smi -lgc / application-clocks path on this firmware). The
-// two that can raise performance are:
+// scan, ref/perf-p8-tmp/methods.txt), and none of the public controls reads or sets a clock (no
+// CLK_*, PERF_LIMITS_* or VPSTATES_*). The live clock is read with a control the public headers do
+// not describe (nv_gsp/nv_gpu_clock_read.h); Brook sets no clock directly. The two public controls
+// that can raise performance are:
 //   - PERF_BOOST (0x2080200a): a pstate request. BOOST_TO_MAX is what `perf boost public` and
 //     `perf hold` already send. It reaches P0 but does not, on its own, move the GPC clock within
 //     P0. The CUDA flags (bits 4 and 6) select CUDA's boost client instead of the plain one.
 //   - PERF_RATED_TDP_SET_CONTROL (0x2080206f): the RATED_TDP arbiter's per-client action. It is the
-//     only exported control that sets a *clock* bound: FORCE_FLOOR fixes the minimum at the
+//     only publicly described control that sets a *clock* bound: FORCE_FLOOR fixes the minimum at the
 //     rated-TDP (base clock) vPstate and still allows boosting above it; FORCE_LOCK fixes the clock
 //     at that vPstate (the stock profiling lock, the closest this firmware has to -lgc).
 // IDs, the parameter layout, the client and action enums and the flag bit positions are from

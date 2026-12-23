@@ -119,7 +119,10 @@ static void TestVerdictAndText() {
     t.vram_bytes = 3ull << 30; t.gart_bytes = 1ull << 30;
     t.uf.autoOn = true; t.uf.nowMs = 100000;
     t.uf.h[0] = {3, 1, 70000, true, true, true, 1};
+    t.clock.state = brook::nvclockread::ReadingState::Available; t.clock.atMilliseconds = 1250;
+    t.clock.requestedKilohertz = 1515000; t.clock.measuredKilohertz = 1519444;
     const uint32_t n = FormatProc(t, 1500, buf, sizeof(buf));
+    assert(n < 1400);   // `perf sample status` formats this into 1536 bytes
     const std::string text(buf, n);
     assert(text.size() == strlen(buf));
     const char* want[] = {"valid 1\n", "age_ms 500\n", "seq 7\n", "temp_mc 45500\n", "rm 1\n", "pstate P0\n", "pstate_mask 0x1\n",
@@ -128,14 +131,21 @@ static void TestVerdictAndText() {
                           "pcie_port 8.0GT/s x8 cap 8.0GT/s x8 target 8.0GT/s\n", "vram_bytes 3221225472\n",
                           "gart_bytes 1073741824\n", "gart_permille 250\n", "underflow_auto 1 watch 0\n",
                           "underflow_head0 total 3 epfifo_total 1 last_age_s 30 mode red enabled 1\n",
-                          "underflow_head1 total 0 epfifo_total 0 last_age_s none mode none enabled 0\n", "verdict P0 and GR busy", "clocks unavailable"};
+                          "underflow_head1 total 0 epfifo_total 0 last_age_s none mode none enabled 0\n", "verdict P0 and GR busy",
+                          "gpu_clock_requested_mhz 1515\n", "gpu_clock_measured_mhz 1519\n", "gpu_clock_age_ms 250\n"};
     for (const char* w : want) {
         if (text.find(w) == std::string::npos) { std::fprintf(stderr, "missing %s in:\n%s", w, buf); assert(false); }
     }
+    // A sampler that stopped leaves its last sample behind: past the limit there is a reason, no number.
+    FormatProc(t, 1250 + brook::nvclockread::kFreshMilliseconds, buf, sizeof(buf));
+    assert(strstr(buf, "gpu_clock_measured_mhz 1519\ngpu_clock_age_ms 3000\n"));
+    FormatProc(t, 1251 + brook::nvclockread::kFreshMilliseconds, buf, sizeof(buf));
+    assert(strstr(buf, "gpu_clock unavailable (stale)\n") && !strstr(buf, "_mhz"));
     // No temperature, no RM, unknown link: still well-formed.
     Sample u; u.at_ms = 1; u.seq = 1;
     FormatProc(u, 0, buf, sizeof(buf));
     assert(strstr(buf, "temp_mc unknown\n") && strstr(buf, "rm 0\n") && !strstr(buf, "pstate ") && strstr(buf, "pcie_gpu unknown\n"));
+    assert(strstr(buf, "gpu_clock unavailable (not read recently)\n") && !strstr(buf, "_mhz"));   // no number without a reading
     // Truncation keeps the terminator.
     char small[16];
     const uint32_t m = FormatProc(t, 1500, small, sizeof(small));
