@@ -11,6 +11,7 @@
 #include "kprintf.h"
 #include "apic.h"
 #include "spinlock.h"
+#include "string.h"
 #include "user_copy.h"
 #include "thread_diag.h"
 
