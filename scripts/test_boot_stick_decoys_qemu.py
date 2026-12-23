@@ -50,9 +50,9 @@ SCAN_LINE = r'USB_SYSTEM_BOOT_SCAN disk=(\S+) verdict=(\S+) sectors=(\d+) ms=(\d
 FIRMWARE_DONE = r'Brook UEFI: leaving firmware'
 FIRMWARE_POLL_SECONDS = 0.05
 SLOW_READ_SECONDS = 4
-# One request a second, two for a whole entry array: each stays within the
-# driver's 5 s timeout, and together they exceed the scan's 6 s for one disk.
-SLOW_BOOT_DISK = dict(bps=0, bps_rd=0, bps_wr=0, iops=1, iops_rd=0, iops_wr=0, iops_size=8192)
+# A second for a small read, four for an entry array: each stays within the
+# driver's 5 s timeout, and the scan's 6 s for one disk run out halfway.
+SLOW_BOOT_DISK = dict(bps=0, bps_rd=0, bps_wr=0, iops=1, iops_rd=0, iops_wr=0, iops_size=4096)
 GPT_START_SECTORS = 34     # MBR, header and the standard entry array
 # "desktop presented" also appears for the bare screen of a stopped desktop, so
 # require the shell and a program from the system disk.
