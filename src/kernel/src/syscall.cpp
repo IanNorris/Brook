@@ -166,19 +166,24 @@ extern "C" void SyscallSnapshotCurrentC()
     });
 }
 
+void brook::ProcessEndForBadReturn(const char* origin)
+{
+    static constexpr int SegmentationFault = 11;
+    static constexpr int SignalExitBase = 128;
+    Process* proc = ProcessCurrent();
+    SerialPrintf("PROCESS: cannot return to user space from %s, ending pid %u (last syscall %u)\n",
+                 origin, proc->pid, static_cast<uint32_t>(proc->currentSyscallNum));
+    __asm__ volatile("sti" ::: "memory"); // peers must be able to stop
+    SchedulerKillThreadGroup(proc->tgid, proc, SignalExitBase + SegmentationFault, SegmentationFault);
+    SchedulerExitCurrentProcess(SignalExitBase + SegmentationFault, SegmentationFault);
+}
+
 // A SYSCALL instruction in the last two bytes of user space leaves a return
 // address of 2^47, which SYSRET cannot load. Linux delivers SIGSEGV; there is
 // no valid context to resume after a handler, so the program always ends.
 extern "C" __attribute__((used, noreturn)) void SyscallEndBadReturn()
 {
-    static constexpr int SegmentationFault = 11;
-    static constexpr int SignalExitBase = 128;
-    brook::Process* proc = brook::ProcessCurrent();
-    brook::SerialPrintf("SYSCALL: return address outside user space, ending pid %u (syscall %u)\n",
-                        proc->pid, static_cast<uint32_t>(proc->currentSyscallNum));
-    __asm__ volatile("sti" ::: "memory"); // peers must be able to stop
-    brook::SchedulerKillThreadGroup(proc->tgid, proc, SignalExitBase + SegmentationFault, SegmentationFault);
-    brook::SchedulerExitCurrentProcess(SignalExitBase + SegmentationFault, SegmentationFault);
+    brook::ProcessEndForBadReturn("a system call");
 }
 
 // ---------------------------------------------------------------------------

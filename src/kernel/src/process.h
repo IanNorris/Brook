@@ -985,4 +985,9 @@ int ProcessSendSignalToGroup(uint16_t pgid, int signum);
 extern "C" int64_t SyscallCheckSignals(brook::SyscallFrame* frame, int64_t syscallResult,
                                      brook::FxsaveArea* entryFp);
 extern "C" void IrqSignalProbe(void* irqFrame, brook::FxsaveArea* entryFp, unsigned source);
-namespace brook { void ProcessConfigureIrqSignalProbe(); }
+namespace brook {
+void ProcessConfigureIrqSignalProbe();
+// Ends the current program with SIGSEGV because the kernel cannot return to it.
+// Call on the task's own kernel stack without locks; `origin` is for the log.
+[[noreturn]] void ProcessEndForBadReturn(const char* origin);
+}
