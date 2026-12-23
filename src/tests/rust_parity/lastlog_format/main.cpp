@@ -18,10 +18,9 @@ using brook::parity::RecordReader;
 
 namespace {
 
-// The original returns void and never fails; the facade's bool must be true for every input here.
+// The corpus holds only valid inputs, so both encoders must report true for every case here.
 bool CppEncode(uint8_t* file, uint64_t sequence, const char* bootId, const uint8_t* payload, uint32_t payloadBytes) {
-    brook::LastLogEncode(file, sequence, bootId, payload, payloadBytes);
-    return true;
+    return brook::LastLogEncode(file, sequence, bootId, payload, payloadBytes);
 }
 
 bool FacadeEncode(uint8_t* file, uint64_t sequence, const char* bootId, const uint8_t* payload,

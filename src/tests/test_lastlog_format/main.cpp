@@ -12,7 +12,7 @@ namespace {
 std::vector<uint8_t> Make(uint64_t seq, const char* boot, const char* text)
 {
     std::vector<uint8_t> f(LastLogFileBytes);
-    LastLogEncode(f.data(), seq, boot, reinterpret_cast<const uint8_t*>(text), static_cast<uint32_t>(std::strlen(text)));
+    CHECK(LastLogEncode(f.data(), seq, boot, reinterpret_cast<const uint8_t*>(text), static_cast<uint32_t>(std::strlen(text))));
     return f;
 }
 const char* kBootA = "0123456789abcdef0123456789abcdef";
@@ -41,6 +41,14 @@ int main()
     CHECK(!LastLogDecode(a.data(), 32).valid);
     CHECK(!LastLogDecode(nullptr, LastLogFileBytes).valid);
 
+    // A refused encode writes nothing: a null file, and a boot id or payload lying inside the file.
+    const uint8_t text[] = {'x'};
+    CHECK(!LastLogEncode(nullptr, 9, kBootA, text, 1));
+    std::vector<uint8_t> sentinel(LastLogFileBytes, 0xa5);
+    CHECK(!LastLogEncode(sentinel.data(), 9, kBootA, sentinel.data() + LastLogHeaderBytes, 4));
+    CHECK(!LastLogEncode(sentinel.data(), 9, reinterpret_cast<const char*>(sentinel.data() + 24), text, 1));
+    for (uint8_t byte : sentinel) CHECK(byte == 0xa5);
+
     // Torn write: new header over old payload, and old header over new payload.
     auto older = Make(8, kBootA, "older record payload");
     auto newer = Make(10, kBootA, "newer record payload!!");
@@ -52,7 +60,7 @@ int main()
     // Oversized payload is clamped and still valid.
     std::vector<uint8_t> big(LastLogFileBytes * 2, 'x');
     std::vector<uint8_t> f(LastLogFileBytes);
-    LastLogEncode(f.data(), 3, kBootB, big.data(), static_cast<uint32_t>(big.size()));
+    CHECK(LastLogEncode(f.data(), 3, kBootB, big.data(), static_cast<uint32_t>(big.size())));
     r = LastLogDecode(f.data(), LastLogFileBytes);
     CHECK(r.valid && r.payloadBytes == LastLogPayloadMax);
 

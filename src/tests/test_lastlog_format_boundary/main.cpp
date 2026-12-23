@@ -114,7 +114,7 @@ int main() {
         const auto* payload = reinterpret_cast<const uint8_t*>(text);
         CHECK(brook::rust_facade::LastLogEncode(raw.get(), 9, "boot-c", payload, sizeof text - 1));
         std::vector<uint8_t> expected(LastLogFileBytes, 0);
-        brook::LastLogEncode(expected.data(), 9, "boot-c", payload, sizeof text - 1);
+        CHECK(brook::LastLogEncode(expected.data(), 9, "boot-c", payload, sizeof text - 1));
         CHECK(std::memcmp(raw.get(), expected.data(), LastLogFileBytes) == 0);
         const brook::LastLogRecord record = brook::rust_facade::LastLogDecode(raw.get(), LastLogFileBytes);
         CHECK(record.valid && record.sequence == 9 && std::strcmp(record.bootId, "boot-c") == 0);

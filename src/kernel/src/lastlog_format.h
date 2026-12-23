@@ -27,13 +27,30 @@ struct LastLogRecord {
     char bootId[LastLogBootIdBytes + 1] = {};
 };
 
+// True when [a, a+aBytes) and [b, b+bBytes) share a byte. Only addresses are compared: this cannot
+// see another writer, so it refuses an overlap but does not prove that nothing else touches the buffers.
+inline bool LastLogRangesOverlap(const void* a, uint32_t aBytes, const void* b, uint32_t bBytes)
+{
+    const uintptr_t aStart = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bStart = reinterpret_cast<uintptr_t>(b);
+    return aBytes && bBytes && aStart < bStart + bBytes && bStart < aStart + aBytes;
+}
+
 // Layout: magic "BRKLLOG1" [0,8), version=1 [8,12), payload bytes [12,16),
 // sequence [16,24), boot id ASCII [24,56), payload CRC [56,60), header CRC
 // over bytes [0,60) [60,64).
-inline void LastLogEncode(uint8_t* file, uint64_t sequence, const char* bootId,
-                          const uint8_t* payload, uint32_t payloadBytes)
+// Returns false, and writes nothing, when `file` is null or when the lent boot id (up to its NUL or
+// LastLogBootIdBytes) or payload lies inside `file`. The caller must not write a stale file then.
+[[nodiscard]] inline bool LastLogEncode(uint8_t* file, uint64_t sequence, const char* bootId,
+                                        const uint8_t* payload, uint32_t payloadBytes)
 {
+    if (!file) return false;
     if (payloadBytes > LastLogPayloadMax) payloadBytes = LastLogPayloadMax;
+    uint32_t bootBytes = 0;
+    while (bootId && bootBytes < LastLogBootIdBytes && bootId[bootBytes]) ++bootBytes;
+    if (LastLogRangesOverlap(file, LastLogFileBytes, bootId, bootBytes) ||
+        LastLogRangesOverlap(file, LastLogFileBytes, payload, payloadBytes))
+        return false;
     for (uint32_t i = 0; i < LastLogFileBytes; ++i) file[i] = 0;
     const char magic[8] = {'B','R','K','L','L','O','G','1'};
     for (unsigned i = 0; i < 8; ++i) file[i] = static_cast<uint8_t>(magic[i]);
@@ -45,6 +62,7 @@ inline void LastLogEncode(uint8_t* file, uint64_t sequence, const char* bootId,
     for (uint32_t i = 0; i < payloadBytes; ++i) file[LastLogHeaderBytes + i] = payload[i];
     PanicJournalPut32(file + 56, PanicJournalCrc(file + LastLogHeaderBytes, payloadBytes));
     PanicJournalPut32(file + 60, PanicJournalCrc(file, 60));
+    return true;
 }
 
 inline LastLogRecord LastLogDecode(const uint8_t* file, uint32_t bytes)

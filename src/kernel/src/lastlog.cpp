@@ -117,6 +117,9 @@ void StoreState(State s) { __atomic_store_n(&g_state, static_cast<uint32_t>(s), 
 uint64_t g_sequence;               // next sequence to write
 uint64_t g_writes, g_failures, g_lastWriteMs, g_lastBytes;
 int g_lastError, g_prepareError;
+// EINVAL-style, like the -22 ReadWhole returns for a file of the wrong size.
+constexpr int LastLogErrorEncodeRefused = -22;
+bool g_encodeRefusalLogged;
 uint64_t g_lastSerial = ~uint64_t(0);
 uint64_t g_lastCensus = ~uint64_t(0);
 
@@ -346,7 +349,16 @@ int WriteRecord()
     uint32_t bytes = t.used + SerialTailSnapshot(g_text + t.used, sizeof(g_text) - t.used);
     if (bytes > LastLogPayloadMax) bytes = LastLogPayloadMax;
 
-    LastLogEncode(g_file, g_sequence, boot, reinterpret_cast<const uint8_t*>(g_text), bytes);
+    if (!LastLogEncode(g_file, g_sequence, boot, reinterpret_cast<const uint8_t*>(g_text), bytes)) {
+        // The encoder wrote nothing, so the slot on disk keeps its last good record. Say so once.
+        ++g_failures;
+        g_lastError = LastLogErrorEncodeRefused;
+        if (!g_encodeRefusalLogged) {
+            g_encodeRefusalLogged = true;
+            SerialPuts("lastlog: encode refused, record not written\n");
+        }
+        return g_lastError;
+    }
     const int r = WriteWhole(kSlots[LastLogSlotFor(g_sequence)], g_file, false);
     if (r) {
         // Retry the same sequence and slot: the other slot keeps the last

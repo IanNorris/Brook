@@ -15,8 +15,7 @@ using namespace brook::lastlog_format_parity;
 namespace {
 
 bool Encode(uint8_t* file, uint64_t sequence, const char* bootId, const uint8_t* payload, uint32_t payloadBytes) {
-    brook::LastLogEncode(file, sequence, bootId, payload, payloadBytes);
-    return true;
+    return brook::LastLogEncode(file, sequence, bootId, payload, payloadBytes);
 }
 
 }  // namespace
