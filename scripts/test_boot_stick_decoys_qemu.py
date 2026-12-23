@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Boot the RTX USB system beside unrelated, broken and cloned USB sticks.
 
-An unrelated stick must never stop the desktop. A second disk that carries the
-boot disk's identity must always stop it, with a message that says why. Every
+An unrelated stick must never stop the desktop, not even one that once was a
+copy of the boot disk. A second disk that carries the boot disk's identity must
+always stop it, with a message that says why. Every
 decoy is a generated regular file; no real device is opened. One headless VM
 at a time (qemu_usb.py holds the QEMU lock).
 
@@ -49,6 +50,10 @@ SCAN_LINE = r'USB_SYSTEM_BOOT_SCAN disk=(\S+) verdict=(\S+) sectors=(\d+) ms=(\d
 FIRMWARE_DONE = r'Brook UEFI: leaving firmware'
 FIRMWARE_POLL_SECONDS = 0.05
 SLOW_READ_SECONDS = 4
+# One request a second, two for a whole entry array: each stays within the
+# driver's 5 s timeout, and together they exceed the scan's 6 s for one disk.
+SLOW_BOOT_DISK = dict(bps=0, bps_rd=0, bps_wr=0, iops=1, iops_rd=0, iops_wr=0, iops_size=8192)
+GPT_START_SECTORS = 34     # MBR, header and the standard entry array
 # "desktop presented" also appears for the bare screen of a stopped desktop, so
 # require the shell and a program from the system disk.
 SHELL_STARTED = r"path='/boot/CWSHELL\.ELF'"
@@ -118,9 +123,8 @@ def fat_stick(path):
     return path
 
 
-def hybrid_iso_stick(path, xorriso):
-    """A Linux installer style ISO (MBR + GPT of the image's size) on a larger stick."""
-    work = path.with_suffix('.work')
+def hybrid_iso(work, xorriso):
+    """A Linux installer style ISO: MBR and GPT of the image's own size."""
     (work / 'tree').mkdir(parents=True)
     (work / 'tree/README').write_text('decoy\n')
     esp = work / 'efi.img'
@@ -130,6 +134,12 @@ def hybrid_iso_stick(path, xorriso):
     iso = work / 'hybrid.iso'
     run(xorriso, '-as', 'mkisofs', '-quiet', '-V', 'BROOK_RTX', '-o', iso, '-append_partition', '2', '0xef', esp,
         '-appended_part_as_gpt', '-partition_offset', '16', work / 'tree')
+    return iso
+
+
+def hybrid_iso_stick(path, xorriso):
+    """That ISO on a larger stick."""
+    iso = hybrid_iso(path.with_suffix('.work'), xorriso)
     empty_stick(path)
     run('dd', f'if={iso}', f'of={path}', 'bs=1M', 'conv=notrunc', 'status=none')
     with open(path, 'rb') as stream:
@@ -140,11 +150,36 @@ def hybrid_iso_stick(path, xorriso):
     return path
 
 
+def mbr_start(work, disk_bytes):
+    """The first sectors of a disk of this size after sfdisk gave it an ordinary MBR."""
+    work.mkdir()
+    disk = work / 'mbr.img'
+    with open(disk, 'xb') as stream:
+        stream.truncate(disk_bytes)
+    # The partition starts where the copy holds no file system: Brook would mount one.
+    run('sfdisk', '--no-reread', '--no-tell-kernel', disk, text=True, stdout=subprocess.DEVNULL,
+        input=f'label: dos\nunit: sectors\n\nstart={disk_bytes // SECTOR // 2},type=c\n')
+    start = work / 'start.img'
+    with open(disk, 'rb') as stream:
+        start.write_bytes(stream.read(GPT_START_SECTORS * SECTOR))
+    disk.unlink()
+    return start
+
+
+def endless_table():
+    """A GPT header that claims the largest entry array Brook reads (1 MiB)."""
+    header = bytearray(SECTOR)
+    header[:8] = b'EFI PART'
+    struct.pack_into('<QII', header, 72, 2, 128, 8192)
+    return bytes(SECTOR) + bytes(header)
+
+
 class StallingDisk:
     """A read-only NBD export QEMU presents as a USB stick.
 
     It serves normally while the firmware runs. After fail() every read waits
-    `delay` seconds first; None means it never answers again.
+    `delay` seconds first; None means it never answers again. The disk holds
+    `start` and then zeros.
     """
     MAGIC_INIT, MAGIC_OPTION, MAGIC_REPLY = 0x4e42444d41474943, 0x49484156454f5054, 0x3e889045565a9
     OPTION_EXPORT_NAME, OPTION_ABORT = 1, 2
@@ -152,8 +187,8 @@ class StallingDisk:
     COMMAND_READ, COMMAND_DISCONNECT = 0, 2
     REQUEST_MAGIC, RESPONSE_MAGIC = 0x25609513, 0x67446698
 
-    def __init__(self, sock_path, size, delay=None):
-        self.size, self.delay = size, delay
+    def __init__(self, sock_path, size, delay=None, start=b''):
+        self.size, self.delay, self.start = size, delay, start
         self.failing, self.released = threading.Event(), threading.Event()
         self.held_reads = 0
         self.listener = socket.socket(socket.AF_UNIX)
@@ -200,14 +235,14 @@ class StallingDisk:
                     return
             connection.sendall(struct.pack('>QH', self.size, 1 | 2) + bytes(124))  # has flags, read-only
             while True:
-                magic, _, command, handle, _, length = struct.unpack('>IHHQQI', self.take(connection, 28))
+                magic, _, command, handle, offset, length = struct.unpack('>IHHQQI', self.take(connection, 28))
                 assert magic == self.REQUEST_MAGIC
                 if command == self.COMMAND_DISCONNECT:
                     return
                 if self.failing.is_set() and command == self.COMMAND_READ:
                     self.held_reads += 1
                     self.released.wait(self.delay)
-                body = bytes(length) if command == self.COMMAND_READ else b''
+                body = self.start[offset:offset + length].ljust(length, b'\0') if command == self.COMMAND_READ else b''
                 connection.sendall(struct.pack('>IIQ', self.RESPONSE_MAGIC, 0, handle) + body)
         except (ConnectionError, OSError):
             pass
@@ -216,8 +251,9 @@ class StallingDisk:
 # -------------------------------------------------------------------- cases
 class Case:
     """One boot. expect is 'desktop' or the refusal stage."""
-    def __init__(self, expect, build, message=None, boot_port=BOOT_PORT):
+    def __init__(self, expect, build, message=None, boot_port=BOOT_PORT, slow_boot_disk=False):
         self.expect, self.build, self.message, self.boot_port = expect, build, message, boot_port
+        self.slow_boot_disk = slow_boot_disk
 
 
 def cases(args):
@@ -229,19 +265,23 @@ def cases(args):
     def iso(path):
         return hybrid_iso_stick(path, args.xorriso)
 
-    def clone(damage=False):
+    def clone(damage=False, new_start=None):
         def build(folder, boot_set):
             copy = folder / 'clone.qcow2'
             make_disk.esp_overlay(args.disk, copy, boot_set)
             if damage:
                 run('qemu-io', '-f', 'qcow2', '-c', f'write -P 0xa5 {SECTOR + 16} 4', copy, stdout=subprocess.DEVNULL)
+            if new_start:
+                start = new_start(folder / 'start')
+                run('qemu-io', '-f', 'qcow2', '-c', f'write -s {start} 0 {start.stat().st_size}', copy,
+                    stdout=subprocess.DEVNULL)
             return [('qcow2', copy)], []
         return build
 
-    def stalling(size, delay=None, others=()):
+    def stalling(size, delay=None, others=(), start=b''):
         def build(folder, boot_set):
             sock = Path(args.sockets) / f'{folder.name}.sock'
-            disk = StallingDisk(sock, size, delay)
+            disk = StallingDisk(sock, size, delay, start)
             made = files(*others)(folder, boot_set)[0]
             return made + [('nbd', sock)], [disk]
         return build
@@ -256,11 +296,17 @@ def cases(args):
         'same-labels': Case('desktop', files(gpt_stick)),
         'silent': Case('desktop', stalling(STICK_BYTES)),
         'slow': Case('desktop', stalling(STICK_BYTES, delay=SLOW_READ_SECONDS)),
+        # Reformatted or overwritten copies: the old backup GPT is still at the end.
+        'former-clone-mbr': Case('desktop', clone(new_start=lambda work: mbr_start(work, boot_bytes))),
+        'former-clone-iso': Case('desktop', clone(new_start=lambda work: hybrid_iso(work, args.xorriso))),
         'several': Case('desktop', stalling(STICK_BYTES, others=(damaged_gpt_stick, empty_stick, iso))),
         'clone-first': Case('boot-volume-ambiguous', clone(), copy_message),
         'clone-last': Case('boot-volume-ambiguous', clone(), copy_message, boot_port=FIRST_STORAGE_PORT),
         'damaged-clone': Case('boot-volume-ambiguous', clone(damage=True), copy_message),
         'silent-large': Case('boot-volume-scan', stalling(boot_bytes), 'does not answer'),
+        'slow-large': Case('boot-volume-scan', stalling(boot_bytes, delay=SLOW_READ_SECONDS, start=endless_table()),
+                           'answers too slowly'),
+        'slow-boot-disk': Case('boot-volume-slow', files(), 'answers too slowly to be checked', slow_boot_disk=True),
     }
 
 
@@ -283,6 +329,9 @@ def boot(args, name, case, boot_set):
         if vm.wait(FIRMWARE_DONE, DESKTOP_TIMEOUT, poll=FIRMWARE_POLL_SECONDS):
             for server in servers:
                 server.fail()
+            if case.slow_boot_disk:
+                reply = vm.qmp('block_set_io_throttle', device='u0', **SLOW_BOOT_DISK)
+                assert 'return' in reply, reply
         presented = vm.wait(vm.DESKTOP, DESKTOP_TIMEOUT)
         if presented and not re.search(REFUSAL, vm.log()):
             vm.wait(STORE_PROGRAM_STARTED, DESKTOP_TIMEOUT)
@@ -312,7 +361,7 @@ def boot(args, name, case, boot_set):
     message_shown = not case.message or case.expect == 'desktop' or case.message in status
     # A disk that only stalled after the boot scan would prove nothing.
     longest_scan_ms = max((int(milliseconds) for *_, milliseconds in result['scan']), default=0)
-    stalled = not servers or (all(server.held_reads for server in servers) and
+    stalled = not (servers or case.slow_boot_disk) or (all(server.held_reads for server in servers) and
                               longest_scan_ms >= SLOW_READ_SECONDS * 1000)
     allowed_writes = name == 'no-table'  # a plain FAT stick is mounted read-write by design
     result['pass'] = (outcome == case.expect and message_shown and stalled and 'PANIC' not in log and
