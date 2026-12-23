@@ -1400,6 +1400,18 @@ void ProcessDestroy(Process* proc)
 
 #include "process_destroy.inc"
 
+// ForkChildTrampoline enters user mode with IRETQ, which faults inside the
+// kernel on a RIP that is not canonical. This is the last check for every new
+// task: a fork or clone from the end of user space, and the crash writer's
+// registered entry. An address that is merely unmapped is harmless: the fault
+// is then taken in user mode and ends the program.
+static bool TaskReturnAddressAllowed(uint64_t userRip, TaskBirthFailure* why)
+{
+    if (UserReturnAddress(userRip)) return true;
+    TaskBirthNote(why, TaskBirthFailure::Setup);
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // ProcessFork -- create a child process that is a copy of the parent.
 // ---------------------------------------------------------------------------
@@ -1415,6 +1427,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
                      TaskBirthFailure* why)
 {
     if (!parent || parent->isKernelThread) { TaskBirthNote(why, TaskBirthFailure::Setup); return nullptr; }
+    if (!TaskReturnAddressAllowed(userRip, why)) return nullptr;
     ProcessOperationGuard operation(parent);
 
     auto* child = AllocateTaskStruct();
@@ -1646,6 +1659,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
                              TaskBirthFailure* why)
 {
     if (!parent || parent->isKernelThread) { TaskBirthNote(why, TaskBirthFailure::Setup); return nullptr; }
+    if (!TaskReturnAddressAllowed(userRip, why)) return nullptr;
     ProcessOperationGuard credentialOperation(ProcessCurrent());
 
     auto* thread = AllocateTaskStruct();

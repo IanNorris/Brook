@@ -236,7 +236,22 @@ static void CaptionStripCopy() {
     CHECK(g_wm.decorationChanges == 2 && g_wm.captionStrip.count == 0);
 }
 
+// The crash writer's entry becomes an IRETQ target: any number that IRETQ
+// itself faults on must be refused, or a later crash stops the kernel.
+static void CrashEntryMustBeAUserAddress() {
+    Reset();ResetProcess();auto* proc=CurrentProcess();
+    const uint64_t refused[]={0,0x1000,0x0000800000000000ULL,0x1000000000000001ULL,0xffff800000000000ULL,~uint64_t{0}};
+    for(uint64_t entry:refused) {
+        CHECK(brook::sys_brook_set_crash_entry(entry,0,0,0,0,0)==-brook::EINVAL);
+        CHECK(proc->crashEntry==0);
+    }
+    CHECK(brook::sys_brook_set_crash_entry(0x401000,0,0,0,0,0)==0);
+    CHECK(proc->crashEntry==0x401000);
+    CHECK(brook::sys_brook_set_crash_entry(0x402000,0,0,0,0,0)==-brook::EINVAL); // one shot
+}
+
 void RunInputWmTests() {
+    CrashEntryMustBeAUserAddress();
     CaptionStripCopy();
     InputPop();
     CreateWindow();

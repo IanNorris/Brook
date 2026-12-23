@@ -79,7 +79,9 @@ int64_t sys_brook_set_crash_entry(uint64_t entry,
                                    uint64_t, uint64_t, uint64_t,
                                    uint64_t, uint64_t)
 {
-    if (!entry) return -EINVAL;
+    // The crash writer enters user mode with IRETQ, which faults inside the
+    // kernel on an address that is not canonical.
+    if (!UserReturnAddress(entry)) return -EINVAL;
 
     brook::Process* caller = brook::ProcessCurrent();
     if (!caller) return -ESRCH;
