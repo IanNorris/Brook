@@ -1,5 +1,6 @@
 #include "boot_status.h"
 #include "boot_stick.h"
+#include "usb_system.h"
 #include "apic.h"
 #include "kprintf.h"
 #include "net.h"
@@ -259,6 +260,7 @@ extern "C" void BootStatusPrint(const char* reason)
     DebugBridgeV3LogBoot();
 #endif
     BootStickStatusLine();
+    UsbSystemStatusLine();
     KPrintf("==== END STATUS ====\n");
     SpinLockRelease(&g_printLock);
 }

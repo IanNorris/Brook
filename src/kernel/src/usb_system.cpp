@@ -235,11 +235,21 @@ int MaybeTrim(uint8_t* gdt,uint32_t gdtCapacity) {
     return !request.run && scanned==Ext2TrimScanResult::Invalid?0:result;
 }
 
+BootVolumeResult bootSelection=BootVolumeResult::Match;
+
+void PrintStopReason() {
+    BootStickExplainRefusal(bootSelection);
+    // Another disk is the problem in these two; the system SSD needs no check.
+    const bool otherDisk=bootSelection==BootVolumeResult::Ambiguous || bootSelection==BootVolumeResult::Unanswered;
+    KPrintf("usb-system: %s (%d). Desktop stopped.%s\n",boot.stage,boot.error,
+            otherDisk?"":" Check the system SSD from the host.");
+}
+
 bool Fail(const char* stage,int error) {
     if(__atomic_load_n(&open,__ATOMIC_ACQUIRE))SetWindow(false);
     boot.stage=stage;boot.error=error;boot.dirty=boot.dirty || session.dirtyAttempted;
     SerialPrintf("USB_SYSTEM_MAINTENANCE stage=%s error=%d\n",stage,error);
-    KPrintf("usb-system: %s (%d). Desktop stopped. Check the system SSD from the host.\n",stage,error);
+    PrintStopReason();
     return false;
 }
 
@@ -282,6 +292,7 @@ bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint6
 }
 
 bool UsbSystemRequested() {return boot.configured;}
+void UsbSystemStatusLine() {if(boot.configured && boot.error)PrintStopReason();}
 bool UsbSystemUasImageDefault(bool& enabled) {
     if (!__atomic_load_n(&uasDriverReported, __ATOMIC_ACQUIRE)) return false;
     enabled = uasImage;
@@ -917,12 +928,10 @@ bool UsbSystemBoot(uint8_t* nextDrive) {
     auto phase=MountClockNs();
     // Identify the boot disk even when the record is unusable: the refusal must
     // not leave that disk to the volume manager as an ordinary stick.
-    const auto selection=BootStickIdentifyManagedDisk(boot.parsed?record.first+record.sectors:0);
+    bootSelection=BootStickIdentifyManagedDisk(boot.parsed?record.first+record.sectors:0);
     if(!boot.parsed || !nextDrive)return Fail("record",-22);
-    if(selection!=BootVolumeResult::Match) {
-        BootStickExplainRefusal(selection);
-        return Fail(BootVolumeStage(selection),selection==BootVolumeResult::Damaged?-22:-19);
-    }
+    if(bootSelection!=BootVolumeResult::Match)
+        return Fail(BootVolumeStage(bootSelection),bootSelection==BootVolumeResult::Damaged?-22:-19);
     auto* bootPartition=BootStickPartition();
     auto* parent=PartitionParentDevice(bootPartition);
     boot.disk=BootStickDiskIndex();

@@ -606,10 +606,14 @@ void BootStickExplainRefusal(BootVolumeResult result)
         else KPrintf("usb-system: %s (%lu GB) does not answer\n",
                      g_scanned[i]->name, static_cast<unsigned long>(gigabytes));
     }
-    if (ambiguous) KPuts("usb-system: A copy of the boot disk is plugged in, so Brook cannot tell which disk is the real one. "
-                         "Unplug the copy and restart.\n");
-    else KPuts("usb-system: A disk that does not answer could be the real boot disk. "
-               "Unplug it and restart.\n");
+    // Short lines: the console window clips long ones.
+    if (ambiguous) {
+        KPuts("usb-system: A copy of the boot disk is plugged in. Brook cannot tell which is real.\n");
+        KPuts("usb-system: Unplug the copy and restart.\n");
+    } else {
+        KPuts("usb-system: A disk that does not answer could be the real boot disk.\n");
+        KPuts("usb-system: Unplug it and restart.\n");
+    }
 }
 
 bool BootStickDiskWithheld(const Device* disk)

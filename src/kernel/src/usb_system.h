@@ -8,6 +8,9 @@ struct Vnode;
 
 extern "C" bool UsbSystemRequested();
 void UsbSystemConfigure();
+// Repeats why the desktop is stopped, if it is: later boot output scrolls the
+// first message out of the console before anyone can read it.
+void UsbSystemStatusLine();
 bool UsbSystemBoot(uint8_t* nextDrive);
 // After UsbSystemBoot: seal the boot disk outside P1, BROOK_SYSTEM and the
 // identified encryption target (usb_disk_seal_map.h), then register entries
