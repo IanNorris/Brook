@@ -1217,6 +1217,33 @@ typedef struct {
   bool succeeded;
 } BrookRustLastLogDecoded;
 
+/*
+ The early failures preserve both caller outputs. A late end-overflow preserves the
+ computed physical offset and amount, as in the original C++ reference.
+ */
+typedef struct {
+  BrookRustByteCount physical;
+  BrookRustByteCount amount;
+  bool computed;
+  bool succeeded;
+} BrookRustPartitionIoOutcome;
+
+typedef struct {
+  uint32_t bits;
+  uint64_t mappings;
+} BrookRustMemfdSealState;
+
+typedef struct {
+  BrookRustMemfdSealState state;
+  int32_t result;
+} BrookRustMemfdSealOutcome;
+
+typedef struct {
+  BrookRustMemfdSealState state;
+  uint32_t maximum;
+  int32_t result;
+} BrookRustMemfdMappingOutcome;
+
 typedef struct {
   uint32_t length;
   uint32_t priority;
@@ -1244,33 +1271,6 @@ typedef struct {
   uint32_t bytes;
   bool succeeded;
 } BrookRustMqueueBytesOutcome;
-
-/*
- The early failures preserve both caller outputs. A late end-overflow preserves the
- computed physical offset and amount, as in the original C++ reference.
- */
-typedef struct {
-  BrookRustByteCount physical;
-  BrookRustByteCount amount;
-  bool computed;
-  bool succeeded;
-} BrookRustPartitionIoOutcome;
-
-typedef struct {
-  uint32_t bits;
-  uint64_t mappings;
-} BrookRustMemfdSealState;
-
-typedef struct {
-  BrookRustMemfdSealState state;
-  int32_t result;
-} BrookRustMemfdSealOutcome;
-
-typedef struct {
-  BrookRustMemfdSealState state;
-  uint32_t maximum;
-  int32_t result;
-} BrookRustMemfdMappingOutcome;
 
 /*
  A reply's state between calls. All zero is the empty reply. Only values an export returned
@@ -2074,14 +2074,6 @@ uint64_t brook_rust_diagnostics_last_log_format_next_sequence(uint8_t first_vali
  */
 uint32_t brook_rust_diagnostics_last_log_format_slot_for(uint64_t sequence);
 
-BrookRustMqueuePushOutcome brook_rust_processes_mqueue_order_push(BrookRustMqueueOrder order,
-                                                                  uint32_t length,
-                                                                  uint32_t priority);
-
-BrookRustMqueuePopOutcome brook_rust_processes_mqueue_order_pop(BrookRustMqueueOrder order);
-
-BrookRustMqueueBytesOutcome brook_rust_processes_mqueue_order_bytes(BrookRustMqueueOrder order);
-
 /*
  # Safety
  Non-null sector is a live allocation readable for its stated length of initialized bytes,
@@ -2114,6 +2106,14 @@ BrookRustMemfdMappingOutcome brook_rust_memory_memfd_admit_mapping(BrookRustMemf
                                                                    uint8_t shared,
                                                                    uint32_t protection,
                                                                    uint32_t maximum);
+
+BrookRustMqueuePushOutcome brook_rust_processes_mqueue_order_push(BrookRustMqueueOrder order,
+                                                                  uint32_t length,
+                                                                  uint32_t priority);
+
+BrookRustMqueuePopOutcome brook_rust_processes_mqueue_order_pop(BrookRustMqueueOrder order);
+
+BrookRustMqueueBytesOutcome brook_rust_processes_mqueue_order_bytes(BrookRustMqueueOrder order);
 
 /*
  Answers the NETLINK_ROUTE request batch in `requests` into the reply in `output`, continuing
