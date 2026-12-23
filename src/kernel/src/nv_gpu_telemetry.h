@@ -4,9 +4,11 @@
 // src/tests/host/test_nv_gpu_telemetry). No kernel dependencies.
 //
 // What this firmware lets us read (notes/m5/perf-p8-research.md section 4.1, a scan of the
-// GSP-RM image's exported control table): there is no CLK_*, PERF_LIMITS_*, VPSTATES_*,
-// PMGR power-policy or THERMAL control. So there are no live clocks, no clock-event
+// GSP-RM image's exported control table): the publicly documented CLK_*, PERF_LIMITS_*,
+// VPSTATES_*, PMGR power-policy and THERMAL controls are absent, so there are no clock-event
 // (throttle) reasons and no board power over RPC. What there is:
+//   clock       the graphics clock, requested and measured, by a control the public headers do
+//               not describe (nv_gsp/nv_gpu_clock_read.h; layout observed on our own card)
 //   pstate      NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE 0x20802068 {u32 mask}, bit n = Pn
 //   util        NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2 0x20802096, the
 //               PMU perfmon samples RM's own DVFS policy (and nvidia-smi) use
@@ -14,11 +16,12 @@
 // plus, without RM:
 //   temp        BAR0 0x020460 (nouveau gp100_temp_get; the die sensor RM's policy reads)
 //   PCIe        Link Capabilities / Status / Control 2 of the GPU and its upstream port
-// The pstate is the clock proxy: on a 2080 P8 is ~300 MHz core / 405 MHz memory, P5 is
+// Without a clock reading the pstate is the proxy: on a 2080 P8 is ~300 MHz core / 405 MHz memory, P5 is
 // 810 MHz memory, P0 is the boost range (1.5-1.9 GHz core) with 7 GHz memory. RM moves the
 // PCIe link with it (P8 at 2.5 GT/s, P0 at 8 GT/s; seen on hardware 27 Nov).
 #include <stdint.h>
 #include "nv_disp_underflow.h"
+#include "nv_gpu_clock.h"
 
 namespace brook::nvtelem {
 
@@ -147,6 +150,7 @@ struct Sample {
     Util util;
     PcieLink gpu, port;
     uint64_t vram_bytes = 0, gart_bytes = 0;   // all nv-drm owners
+    nvclockread::Reading clock;                // the graphics clock; older than the sample by at most 3 s
     nvdisp::UnderflowSnap uf;                  // display underflow totals the poll keeps (no RM control to read)
 };
 
@@ -182,7 +186,7 @@ struct Published {
     }
 };
 
-// A one-line reading of the numbers for the RTX check (no clocks: inference only).
+// A one-line reading of the numbers for the RTX check (inference from pstate and load, not clocks).
 inline const char* Verdict(const Sample& s) {
     if (!s.rm) return "no RM sample (pstate/util unknown)";
     const int p = PstateIndex(s.pstate_mask);
@@ -191,7 +195,7 @@ inline const char* Verdict(const Sample& s) {
     if (p >= 5 && gr >= 5000) return "GR busy but not at P0: a perf cap (limits are not readable on this firmware)";
     if (p >= 5) return "idle or light load: RM keeps the low pstate (utilisation-driven)";
     if (s.temp_mc != kNoTemp && s.temp_mc >= 83000) return "P0 and hot: thermal slowdown likely";
-    if (gr >= 8000) return "P0 and GR busy: GPU-bound at P0 (actual clock within P0 not readable)";
+    if (gr >= 8000) return "P0 and GR busy: GPU-bound at P0";
     return "P0";
 }
 
@@ -263,7 +267,13 @@ inline uint32_t FormatProc(const Sample& s, uint64_t now_ms, char* out, uint32_t
         t.s(" mode "); t.s(nvdisp::UnderflowSnapMode(u)); t.s(" enabled "); t.u(u.enabled ? 1 : 0); t.s("\n");
     }
     t.s("verdict "); t.s(Verdict(s)); t.s("\n");
-    t.s("clocks unavailable (GSP-RM 570.144 TU10x exports no CLK, PERF_LIMITS, PMGR or THERMAL controls)\n");
+    if (s.clock.Available()) {
+        t.kv("gpu_clock_requested_mhz", nvclockread::RoundedMegahertz(s.clock.requestedKilohertz));
+        t.kv("gpu_clock_measured_mhz", nvclockread::RoundedMegahertz(s.clock.measuredKilohertz));
+        t.kv("gpu_clock_age_ms", now_ms >= s.clock.atMilliseconds ? now_ms - s.clock.atMilliseconds : 0);
+    } else {
+        t.s("gpu_clock unavailable ("); t.s(nvclockread::ReadingStateText(s.clock.state)); t.s(")\n");
+    }
     return t.n;
 }
 

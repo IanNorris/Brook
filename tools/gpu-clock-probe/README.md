@@ -1,9 +1,9 @@
 # brook-gpu-clock-probe
 
-Measures the GPU's shader (SM) clock on the GPU itself, in MHz. GSP-RM 570.144 for TU10x
-exports no clock control (`nv-gsp clk status` lists what it does export), so this is the way
-to read the clock on Brook. `--bandwidth` is a second mode: it measures VRAM copy bandwidth, which
-shows the memory clock (below).
+Measures the GPU's shader (SM) clock on the GPU itself, in MHz. On Brook, `nv-gsp
+perf clock` asks the GSP firmware for the graphics clock; this probe is the independent check of that
+number, and the way to read the clock on a GPU or firmware where that query is not known.
+`--bandwidth` is a second mode: it measures VRAM copy bandwidth, which shows the memory clock (below).
 
 ## Method
 
@@ -66,7 +66,7 @@ inflates ns but not cycles, so p50 can read low while the max does not.
 
 ## Bandwidth mode (`--bandwidth [MiB]`)
 
-Shows whether the GDDR6 is at its full memory clock. RM exports no memory-clock reading on Brook,
+Shows whether the GDDR6 is at its full memory clock. Brook reads no memory clock,
 and bandwidth scales with the memory clock.
 
 **What it measures**

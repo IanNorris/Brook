@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "nvrm_r570.h"
+#include "nvrm_r570_obj.h"
 
 namespace brook::nvgsp {
 
@@ -127,6 +128,20 @@ inline void RingRead(const Ring& q, uint32_t r, uint8_t* dst, uint32_t off, uint
     }
 }
 
+// One RM control whose reply is collected later instead of being waited for under the channel lock.
+// The next message to arrive may be read by anyone (another RPC's wait, the event drainer), so the
+// channel recognises this reply and puts it aside; without that, the next RM control would take it
+// for its own answer. All-zero means idle: the live channel is zero-filled memory whose
+// constructor never runs.
+struct DeferredControl {
+    static constexpr uint32_t kReplyCapacity = 2048;
+    bool outstanding;          // sent, and the reply not yet taken by its sender
+    bool ready;                // the reply is in `reply`
+    uint32_t command;
+    uint32_t reply_bytes;      // the length the firmware sent; only kReplyCapacity bytes are kept
+    uint8_t reply[kReplyCapacity];
+};
+
 // CPU-side channel. Waiter: `bool operator()()` spins/yields once and
 // returns false when the caller's budget is exhausted. Doorbell: called
 // after each published element (GSP falcon +0xc00 = 0 on hardware).
@@ -143,6 +158,7 @@ public:
         cmdq_ = Ring{shm.cmdq(), shm.msgq() + kRxHdrOff};
         msgq_ = Ring{shm.msgq(), shm.cmdq() + kRxHdrOff};
         cmdq_seq_ = 0; rpc_seq_ = 0;
+        deferred_.outstanding = deferred_.ready = false;
     }
     uint32_t cmdq_seq() const { return cmdq_seq_; }
     uint32_t rpc_seq() const { return rpc_seq_; }
@@ -183,6 +199,35 @@ public:
         return s;
     }
 
+    // Send one RM control (control header + parameters) and return; its reply goes to the deferred
+    // slot. One at a time. `command` must never also be sent with a waiting RPC: its reply would
+    // be put aside too. Never waits: a full ring is a Timeout with nothing sent.
+    template <class Waiter, class Doorbell>
+    QStatus SendDeferredControl(uint32_t command, const uint8_t* control, uint32_t len, Waiter& wait, Doorbell& ring) {
+        if (deferred_.outstanding) return QStatus::Timeout;
+        if (len > kQueuePage - kElemHdr - kRpcHdr) return QStatus::TooBig;   // one slot
+        // Checked before PushElement, which uses up a sequence number even when it finds no room.
+        if (RingFree(cmdq_.wptr(), cmdq_.rd()) < 1) return QStatus::Timeout;
+        const QStatus s = Send(rm570::NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL, control, len, wait, ring);
+        if (s != QStatus::Ok) return s;
+        deferred_.command = command;
+        deferred_.ready = false;
+        deferred_.outstanding = true;
+        return QStatus::Ok;
+    }
+    bool DeferredOutstanding() const { return deferred_.outstanding; }
+    bool DeferredReplyReady() const { return deferred_.ready; }
+    // Hand over the reply (rpc header included) and free the slot. *out_len is the length sent.
+    bool TakeDeferredReply(uint8_t* buf, uint32_t cap, uint32_t* out_len) {
+        if (!deferred_.ready) return false;
+        const uint32_t kept = deferred_.reply_bytes < DeferredControl::kReplyCapacity
+            ? deferred_.reply_bytes : DeferredControl::kReplyCapacity;
+        __builtin_memcpy(buf, deferred_.reply, kept < cap ? kept : cap);
+        *out_len = deferred_.reply_bytes;
+        deferred_.outstanding = deferred_.ready = false;
+        return true;
+    }
+
     bool MsgPending() const { return msgq_.wptr() != msgq_.rd(); }
 
     // Receive one logical message into buf (rpc header + payload). With
@@ -191,8 +236,11 @@ public:
     template <class Waiter>
     QStatus Recv(uint8_t* buf, uint32_t cap, uint32_t* out_len, uint32_t expected_total, Waiter& wait) {
         uint32_t len = 0;
-        QStatus s = RecvElement(buf, cap, &len, false, wait);
-        if (s != QStatus::Ok) return s;
+        QStatus s;
+        do {   // a deferred control's reply is not the caller's message: keep it and read on
+            s = RecvElement(buf, cap, &len, false, wait);
+            if (s != QStatus::Ok) return s;
+        } while (KeepDeferredReply(buf, len));
         uint32_t have = len;
         while (expected_total > kMaxRpcBytes && have < expected_total) {
             uint32_t n = 0;
@@ -237,6 +285,20 @@ public:
     }
 
 private:
+    bool KeepDeferredReply(const uint8_t* rpc, uint32_t len) {
+        if (!deferred_.outstanding || deferred_.ready) return false;
+        if (Get32(rpc + offsetof(rm570::rpc_message_header_v, function)) != rm570::NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
+            return false;
+        // The firmware answers in order, so a control reply too short to name its command can only
+        // be this one: any waiting RPC sent before it already has its answer.
+        constexpr uint32_t command = kRpcHdr + offsetof(rm570::rpc_gsp_rm_control_v03_00, cmd);
+        if (len >= command + 4 && Get32(rpc + command) != deferred_.command) return false;
+        __builtin_memcpy(deferred_.reply, rpc, len < DeferredControl::kReplyCapacity ? len : DeferredControl::kReplyCapacity);
+        deferred_.reply_bytes = len;
+        deferred_.ready = true;
+        return true;
+    }
+
     template <class Waiter, class Doorbell>
     QStatus SendOne(uint32_t fn, const uint8_t* payload, uint32_t n, uint32_t seq, Waiter& wait, Doorbell& ring) {
         uint8_t* r = rpc_;
@@ -282,6 +344,7 @@ private:
 
     Ring cmdq_ = {}, msgq_ = {};
     uint32_t cmdq_seq_ = 0, rpc_seq_ = 0;
+    DeferredControl deferred_ = {};
     alignas(8) uint8_t elem_[kMaxElemBytes] = {};
     alignas(8) uint8_t rpc_[kMaxRpcBytes] = {};
 };
