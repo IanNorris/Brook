@@ -1234,13 +1234,24 @@ static DesktopWindowGeometry CaptionGeometry(const Window& w)
     return {w.x,w.y,w.clientW,w.clientH,w.noChrome,w.noChrome && w.captionOverlay,
             w.captionInsetRight,w.captionInsetTop,w.captionHeight,WindowDockButton(w)};
 }
-// The window's part table (chrome_layout.h). screenW/H: the output, whose
-// edges remove resize zones; 0 when only the visual parts matter.
-static ChromeLayout WindowChromeLayout(const Window& w, uint32_t screenW = 0, uint32_t screenH = 0)
+// The window's part table (chrome_layout.h). screen: the edges that remove
+// resize zones; empty when only the visual parts matter.
+static ChromeLayout WindowChromeLayout(const Window& w, const DesktopRect& screen = {})
 {
-    return ChromeFrameLayout({CaptionGeometry(w), w.state == WindowState::Maximized,
-                              {0, 0, static_cast<int>(screenW), static_cast<int>(screenH)}},
-                             w.desktopMetrics());
+    return ChromeFrameLayout({CaptionGeometry(w), w.state == WindowState::Maximized, screen}, w.desktopMetrics());
+}
+// The screen edges that take a window's resize zones: those of the output it
+// is on. An edge beyond that output lies on a neighbouring one and stays free
+// to drag, so only the edge of the whole desktop can take it there.
+static DesktopRect WindowScreenEdges(const OutputLayout& layout, const Window& w)
+{
+    const OutputRect outer = WindowOuterRect(w);
+    const OutputRect own = OutputRectOrPrimary(layout, WindowOutputIndex(layout, w));
+    const OutputRect desktop = OutputUnionRect(layout);
+    const int64_t left = outer.x < own.x ? desktop.x : own.x, top = outer.y < own.y ? desktop.y : own.y;
+    const int64_t right = outer.right() > own.right() ? desktop.right() : own.right();
+    const int64_t bottom = outer.bottom() > own.bottom() ? desktop.bottom() : own.bottom();
+    return {int(left), int(top), int(right - left), int(bottom - top)};
 }
 WmRect WmCaptionOverlayRect(const Window& w)
 {
@@ -1605,8 +1616,8 @@ WmHitResult WmHitTest(int32_t mx, int32_t my)
     // Collect sorted indices
     int sorted[WM_MAX_WINDOWS];
     uint32_t count = WmGetZOrder(sorted, WM_MAX_WINDOWS);
-    uint32_t screenW = 0, screenH = 0;
-    CompositorGetPhysDims(&screenW, &screenH);
+    OutputLayout outputs;
+    CompositorGetOutputs(outputs);
 
     // Walk front to back (last in z-order array = frontmost). The first
     // window whose part table claims the point wins, including its outer
@@ -1616,7 +1627,7 @@ WmHitResult WmHitTest(int32_t mx, int32_t my)
         int idx = sorted[i];
         const Window& w = g_windows[idx];
         if (!w.proc || !w.visible || w.minimized || w.pointerTransparent) continue;
-        const ChromeLayout layout = WindowChromeLayout(w, screenW, screenH);
+        const ChromeLayout layout = WindowChromeLayout(w, WindowScreenEdges(outputs, w));
         const ChromePart* part = layout.Hit(mx, my);
         if (!part) continue;
         result.windowIndex = idx;

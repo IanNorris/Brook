@@ -1787,6 +1787,56 @@ int main() {
         w.vfb=nullptr;WmDestroyWindow(idx);std::free(client);testSecondary={};
     }
 
+    // A natively decorated window (Brook Music at 120%, 23 Dec 2026) could not
+    // be resized from its right edge on the second screen: the hit test took
+    // the first screen's right edge for the end of the desktop. Every edge must
+    // work on both screens and across their seam, at every scale.
+    {
+        constexpr int headW=3840,headH=2160,windowX=700,windowY=300;
+        testScreenW=headW;testScreenH=headH;testSecondary={headW,0,headW,headH};
+        const auto* metricsBefore=g_desktopMetrics;
+        auto* client=static_cast<Process*>(std::calloc(1,sizeof(Process)));CHECK(client);
+        client->pid=client->tgid=9;client->incarnation=99;
+        for(uint32_t percent=BROOK_DESKTOP_SCALE_MIN;DesktopMetricsFor(percent);percent+=BROOK_DESKTOP_SCALE_STEP) {
+            g_desktopMetrics=DesktopMetricsFor(percent);
+            const int idx=WmCreateWindow(client,windowX,windowY,1321,773,"Brook Music",1,true);
+            CHECK(idx>=0);
+            auto& w=g_windows[idx];
+            w.vfb=reinterpret_cast<uint32_t*>(0x1000);
+            CHECK(!w.noChrome && &w.desktopMetrics()==DesktopMetricsFor(percent));
+            const auto edgesAt=[&](int px,int py){
+                const auto hit=WmHitTest(px,py);
+                return hit.windowIndex==idx?unsigned(WmHitZoneResizeEdges(hit.zone)):0u;
+            };
+            const auto everyEdge=[&](int x){
+                WmMoveWindow(idx,int16_t(x),windowY);
+                CHECK(w.x==x && w.y==windowY);
+                const int right=w.x+int(w.outerWidth()),bottom=w.y+int(w.outerHeight());
+                const int midX=w.x+int(w.outerWidth())/2,midY=w.y+int(w.outerHeight())/2;
+                CHECK(edgesAt(right,midY)==ChromeEdgeRight);      // just outside the frame
+                CHECK(edgesAt(right-1,midY)==ChromeEdgeRight);    // the frame's last column
+                CHECK(edgesAt(right,bottom)==(ChromeEdgeRight|ChromeEdgeBottom));
+                CHECK(edgesAt(w.x-1,midY)==ChromeEdgeLeft && edgesAt(w.x,midY)==ChromeEdgeLeft);
+                CHECK(edgesAt(midX,w.y-1)==ChromeEdgeTop && edgesAt(midX,bottom)==ChromeEdgeBottom);
+            };
+            const int outerW=int(w.outerWidth());
+            everyEdge(windowX);
+            everyEdge(headW+windowX);
+            everyEdge(headW-outerW/2-100); // centred on the first screen, right edge on the second
+            everyEdge(headW-outerW/2+100); // centred on the second, left edge on the first
+            // An edge that touches its screen's edge still belongs to the
+            // window's own controls: on either screen, and at the desktop's end.
+            for(const int screenRight:{headW,2*headW}) {
+                WmMoveWindow(idx,int16_t(screenRight-outerW),windowY);
+                CHECK(w.x==screenRight-outerW && !edgesAt(screenRight-1,windowY+int(w.outerHeight())/2));
+            }
+            WmMoveWindow(idx,int16_t(headW),windowY);
+            CHECK(!edgesAt(headW,windowY+int(w.outerHeight())/2));
+            w.vfb=nullptr;WmDestroyWindow(idx);
+        }
+        g_desktopMetrics=metricsBefore;std::free(client);testSecondary={};
+    }
+
     // 13 Dec walkthrough: a Save As dialog opened partly above and left of the
     // work area. Transient dialogs (focusable windows placed relative to a
     // parent) now open fully inside the work area of the parent's output;
