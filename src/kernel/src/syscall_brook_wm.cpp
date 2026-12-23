@@ -1235,10 +1235,8 @@ int64_t sys_brook_wm_get_screen_info(uint64_t outAddr, uint64_t, uint64_t,
         w = primary.w;
         h = primary.h;
     }
-    uint32_t* out = reinterpret_cast<uint32_t*>(outAddr);
-    out[0] = w;
-    out[1] = h;
-    return 0;
+    const uint32_t size[2] = {w, h};
+    return CopyToUser(outAddr, size, sizeof(size)) ? 0 : -EFAULT;
 }
 
 // 527: WM_GET_OUTPUTS(header_ptr, outputs_ptr, capacity) — the display
@@ -1288,9 +1286,9 @@ int64_t sys_brook_wm_scanout_map(uint64_t outAddr, uint64_t, uint64_t,
         return -EFAULT;
 
     Process* proc = ProcessCurrent();
-    auto* out = reinterpret_cast<brook::ScanoutMapResult*>(outAddr);
-    uint64_t addr = brook::CompositorScanoutMap(proc, out);
-    return addr ? 0 : -ENOMEM;
+    brook::ScanoutMapResult mapped{};
+    if (!brook::CompositorScanoutMap(proc, &mapped)) return -ENOMEM;
+    return CopyToUser(outAddr, &mapped, sizeof(mapped)) ? 0 : -EFAULT;
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,9 +1312,15 @@ int64_t sys_brook_wm_get_windows(uint64_t outAddr, uint64_t maxCount, uint64_t,
     if (!maxCount) return 0;
     KernelOperationGuard operation(proc);
     const uint32_t limit = maxCount > WM_MAX_WINDOWS ? WM_MAX_WINDOWS : static_cast<uint32_t>(maxCount);
-    if (!UserBufferWritable(outAddr, uint64_t(limit) * sizeof(brook::WmWindowDesc))) return -EFAULT;
-    auto* out = reinterpret_cast<brook::WmWindowDesc*>(outAddr);
-    return static_cast<int64_t>(brook::CompositorGetWindows(proc, out, limit));
+    const uint64_t bytes = uint64_t(limit) * sizeof(brook::WmWindowDesc);
+    if (!UserBufferWritable(outAddr, bytes)) return -EFAULT;
+    auto* windows = static_cast<brook::WmWindowDesc*>(kmalloc(bytes));
+    if (!windows) return -ENOMEM;
+    memset(windows, 0, bytes); // title tails and padding must not carry heap contents
+    const uint32_t count = brook::CompositorGetWindows(proc, windows, limit);
+    const bool copied = !count || CopyToUser(outAddr, windows, uint64_t(count) * sizeof(*windows));
+    kfree(windows);
+    return copied ? static_cast<int64_t>(count) : -EFAULT;
 }
 
 // ---------------------------------------------------------------------------

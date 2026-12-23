@@ -719,10 +719,10 @@ int64_t sys_setsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optionVal,
     }
     if (descriptor->type == FdType::UnixSocket && levelVal == 1 && optionVal == 16) {
         if (length < sizeof(int32_t)) return -EINVAL;
-        if (!UserBufferReadable(valueAddr, sizeof(int32_t))) return -EFAULT;
+        int32_t enabled = 0;
+        if (!CopyFromUser(&enabled, valueAddr, sizeof(enabled))) return -EFAULT;
         auto* socket = static_cast<UnixSocketData*>(descriptor->handle);
-        __atomic_store_n(&socket->passCredentials,
-            *reinterpret_cast<const int32_t*>(valueAddr) != 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&socket->passCredentials, enabled != 0, __ATOMIC_RELEASE);
         return 0;
     }
     return 0; // Existing unsupported socket options still use the legacy stub.
@@ -781,9 +781,9 @@ int64_t sys_getsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optnameVal,
         return 0;
     }
     // Linux socklen_t is 32-bit, and negative lengths are invalid.
-    if (!UserBufferReadable(optlenAddr, sizeof(uint32_t)) ||
-        !UserBufferWritable(optlenAddr, sizeof(uint32_t))) return -EFAULT;
-    uint32_t requested = *reinterpret_cast<const uint32_t*>(optlenAddr);
+    uint32_t requested = 0;
+    if (!UserBufferWritable(optlenAddr, sizeof(requested)) ||
+        !CopyFromUser(&requested, optlenAddr, sizeof(requested))) return -EFAULT;
     if (requested > 0x7fffffffu) return -EINVAL;
     uint32_t valueSize = entry->type == FdType::UnixSocket && option == 17
         ? sizeof(UnixCredentials) : sizeof(int32_t);
@@ -859,10 +859,10 @@ int64_t sys_getsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optnameVal,
     if(valueSize==sizeof(credentials)) {
         credentials.uid=ProcessReportId(proc,false,credentials.uid);credentials.gid=ProcessReportId(proc,true,credentials.gid);
     }
-    if (copied) memcpy(reinterpret_cast<void*>(optvalAddr),
-                       valueSize == sizeof(credentials) ? static_cast<const void*>(&credentials)
-                                                        : static_cast<const void*>(&value), copied);
-    *reinterpret_cast<uint32_t*>(optlenAddr) = copied;
+    const void* source = valueSize == sizeof(credentials) ? static_cast<const void*>(&credentials)
+                                                          : static_cast<const void*>(&value);
+    if ((copied && !CopyToUser(optvalAddr, source, copied)) ||
+        !CopyToUser(optlenAddr, &copied, sizeof(copied))) return -EFAULT;
     return 0;
 }
 
@@ -1207,7 +1207,6 @@ int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     // We only support AF_UNIX (domain=1) socketpairs
     if (domain != 1) return -EAFNOSUPPORT;
 
-    auto* sv = reinterpret_cast<int32_t*>(svAddr);
     if (!UserBufferWritable(svAddr, 2 * sizeof(int32_t))) return -EFAULT;
 
     Process* proc = ProcessCurrent();
@@ -1281,12 +1280,11 @@ int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
         UnixSocketHandleUnref(endB);
         return published;
     }
-    const int fdA = ends[0], fdB = ends[1];
+    // On failure both descriptors stay open: another thread may already have
+    // closed and reused either number.
+    if (!CopyToUser(svAddr, ends, sizeof(ends))) return -EFAULT;
 
-    sv[0] = fdA;
-    sv[1] = fdB;
-
-    SerialPrintf("sys_socketpair: fd[%d,%d] for pid %u\n", fdA, fdB, proc->pid);
+    SerialPrintf("sys_socketpair: fd[%d,%d] for pid %u\n", ends[0], ends[1], proc->pid);
     return 0;
 }
 

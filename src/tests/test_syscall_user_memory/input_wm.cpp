@@ -6,6 +6,9 @@
 #include "syscall_brook_wm.cpp"
 #include "pid_namespace.h"
 #include "user_namespace.h"
+#include "chrome_shell_wire.h"
+#include "chrome_raster.h"
+#include "system_notification.h"
 
 using namespace harness;
 namespace {
@@ -29,10 +32,29 @@ uint32_t g_inputPopped;
 
 extern "C" void MouseGetPosition(int32_t* x,int32_t* y) { *x=100;*y=50; }
 namespace brook {
-uint32_t CompositorGetWindows(Process*,WmWindowDesc*,uint32_t) {
-    CHECK(false); // An unauthorized call must never reach enumeration.
-    return 0;
+static bool g_listWindows; // false: an unauthorized call must never reach enumeration
+static bool g_compositorSawUserPointer;
+uint32_t CompositorGetWindows(Process*,WmWindowDesc* out,uint32_t) {
+    CHECK(g_listWindows);
+    if(!g_listWindows)return 0;
+    g_compositorSawUserPointer|=InArena(reinterpret_cast<uint64_t>(out),1,Access::None);
+    out->wmId=9;out->title[0]='t'; // the rest must read as zero, not old heap bytes
+    return 1;
 }
+uint64_t CompositorScanoutMap(Process*,ScanoutMapResult* out) {
+    g_compositorSawUserPointer|=InArena(reinterpret_cast<uint64_t>(out),1,Access::None);
+    out->userAddr=0x10000;out->width=640;return out->userAddr;
+}
+void CompositorSnapshotPhysDims(uint32_t* width,uint32_t* height) { *width=640;*height=480; }
+OutputRect CompositorPrimaryOutputRect() { return {}; }
+// Reached only by shell service requests other than Register.
+bool SystemNotificationsEnabled() { return false; }
+uint32_t SystemNoticePublish(const SystemNotice&) { return 0; }
+bool SystemNoticeResult(uint32_t,int32_t&) { return false; }
+bool WmGetTaskbarMedia() { return false; }
+const ChromeFontSet& ChromeFontsForScale(uint32_t) { static const ChromeFontSet fonts{};return fonts; }
+void ChromeRobotReadBatch(const ChromeStyle&,DesktopRect,const RobotWorkerView&,const RobotComposer&,
+                          char (&)[RobotActionBytes],const BrookDebugPairingUiStatus&) {}
 uint64_t CompositorMapWindowVfb(Process*,uint32_t) {
     CHECK(false); // An unauthorized call must never create an alias.
     return 0;
@@ -219,6 +241,51 @@ static void RejectWindowCapture() {
     proc->userNamespace=nullptr;
 }
 
+// Results of the window calls go through the checked copy, and the compositor
+// fills kernel memory only.
+static void CompositorResults() {
+    constexpr uint64_t PatternBytes=sizeof(brook::WmWindowDesc)*2;
+    const auto begin=[&] {
+        Reset();ResetProcess();
+        __builtin_memcpy(CurrentProcess()->exePath,"/boot/CWSHELL.ELF",sizeof("/boot/CWSHELL.ELF"));
+        __builtin_memset(reinterpret_cast<void*>(UserAddress(0)),0x5a,PatternBytes);
+        brook::g_compositorSawUserPointer=false;
+    };
+    const auto untouched=[&] {
+        for(uint64_t i=0;i<PatternBytes;++i)if(reinterpret_cast<const uint8_t*>(UserAddress(0))[i]!=0x5a)return false;
+        return true;
+    };
+    const uint64_t out=UserAddress(0);
+    using Call=int64_t (*)(uint64_t);
+    const Call calls[]={
+        [](uint64_t address) { return brook::sys_brook_wm_get_screen_info(address,0,0,0,0,0); },
+        [](uint64_t address) { return brook::sys_brook_wm_scanout_map(address,0,0,0,0,0); },
+        [](uint64_t address) { return brook::sys_brook_wm_get_windows(address,2,0,0,0,0); },
+    };
+    begin();
+    CHECK(brook::ShellServiceSyscallInvoke(uint64_t(brook::ShellServiceOp::Register),0,0,
+                                     brook::ShellServiceVersion,brook::ShellSchemaHash,0)==0);
+    brook::g_listWindows=true;
+    for(const Call call:calls) {
+        begin();
+        CHECK(call(g_kernel.Address())==-brook::EFAULT && g_kernel.Intact());
+        g_raceUnmapAfterCheck=true;
+        CHECK(call(out)==-brook::EFAULT);
+        CHECK(g_racedUnmaps && untouched() && !brook::g_compositorSawUserPointer);
+    }
+    begin();
+    CHECK(calls[0](out)==0 && reinterpret_cast<const uint32_t*>(out)[0]==640 && reinterpret_cast<const uint32_t*>(out)[1]==480);
+    begin();
+    CHECK(calls[1](out)==0 && reinterpret_cast<const brook::ScanoutMapResult*>(out)->userAddr==0x10000);
+    begin();
+    CHECK(calls[2](out)==1);
+    const auto* windows=reinterpret_cast<const brook::WmWindowDesc*>(out);
+    CHECK(windows[0].wmId==9 && windows[0].title[0]=='t');
+    for(unsigned i=1;i<sizeof(windows[0].title);++i)CHECK(!windows[0].title[i]);
+    CHECK(windows[1].wmId==0x5a5a5a5a); // only the filled entries are copied
+    brook::g_listWindows=false;
+}
+
 static void CaptionStripCopy() {
     Reset(); ResetProcess(); g_wm.Reset(); g_wm.exists = true;
     constexpr uint32_t style = brook::DesktopCaptionStyleValid | 0xddddu;
@@ -256,6 +323,7 @@ void RunInputWmTests() {
     InputPop();
     CreateWindow();
     RejectWindowCapture();
+    CompositorResults(); // registers a shell; after the refusals above
     SetTitle();
     PopInput();
     ResizeVfb();

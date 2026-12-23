@@ -217,6 +217,39 @@ static void MessageLengths() {
     }
 }
 
+// Option values, lengths and socketpair's two numbers go through the checked
+// copies: the buffer can vanish after its check.
+static void OptionAndPairResults() {
+    Begin();
+    StreamPair pair;
+    const uint64_t value=UserAddress(0),length=UserAddress(PageSize);
+    const auto pattern=[&](uint64_t address) { __builtin_memset(reinterpret_cast<void*>(address),0x5a,8); };
+    Put<int32_t>(value,1);
+    g_raceUnmapAfterCheck=true;
+    // SO_PASSCRED has one user access now, so no check precedes the copy.
+    CHECK(brook::sys_setsockopt(StreamPair::ReceiveFd,1,16,value,4,0)==0 && g_racedUnmaps==0);
+    CHECK(pair.receiver->passCredentials);
+    g_raceUnmapAfterCheck=false;
+    CHECK(brook::sys_setsockopt(StreamPair::ReceiveFd,1,16,g_kernel.Address(),4,0)==-brook::EFAULT);
+
+    pattern(value);Put<uint32_t>(length,4);
+    g_unmapWhenChecked=value;g_unmapOffset=0;g_afterWritableCheckHook=UnmapWhenChecked;
+    CHECK(brook::sys_getsockopt(StreamPair::ReceiveFd,1,16,value,length,0)==-brook::EFAULT);
+    CHECK(Get<uint32_t>(value)==0x5a5a5a5a);
+    Protect(0,PageSize,Access::ReadWrite);
+    g_unmapWhenChecked=length;g_unmapOffset=PageSize;
+    CHECK(brook::sys_getsockopt(StreamPair::ReceiveFd,1,16,value,length,0)==-brook::EFAULT);
+    CHECK(Get<uint32_t>(value)==0x5a5a5a5a);
+    Protect(PageSize,PageSize,Access::ReadWrite);g_afterWritableCheckHook=nullptr;
+    CHECK(brook::sys_getsockopt(StreamPair::ReceiveFd,1,16,value,length,0)==0);
+    CHECK(Get<uint32_t>(value)==1 && Get<uint32_t>(length)==4);
+
+    pattern(value);
+    g_raceUnmapAfterCheck=true;
+    CHECK(brook::sys_socketpair(1,1,0,value,0,0)==-brook::EFAULT);
+    CHECK(g_racedUnmaps==1 && Get<uint64_t>(value)==0x5a5a5a5a5a5a5a5aULL);
+}
+
 static void Names() {
     Begin();
     g_net.localIp=0x0100007f;g_net.localPort=0x5000;g_net.remoteIp=0x08080808;g_net.remotePort=0x3500;
@@ -355,6 +388,7 @@ void RunSocketTests() {
     RecvMsgUsesTheCheckedVector();
     RecvMsgControlData();
     MessageLengths();
+    OptionAndPairResults();
     Names();
     Accept();
 }
