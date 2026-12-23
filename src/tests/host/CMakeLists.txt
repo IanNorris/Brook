@@ -480,8 +480,6 @@ endforeach()
 add_host_test(test_ata_identify)
 add_host_test(test_ahci_readonly_sequence)
 add_host_test(test_xhci_ownership)
-add_host_test(test_usb_block_bytes)
-target_compile_options(test_usb_block_bytes PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_usb_uas_recovery)
 add_test(NAME test_usb_uas_recovery_stress COMMAND test_usb_uas_recovery stress)
 set_tests_properties(test_usb_uas_recovery_stress PROPERTIES LABELS stress TIMEOUT 600)
@@ -2137,6 +2135,12 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # BRKVOL's cursor validation and bounded facade progress (task #152).
     # TRIM plan (tasks #48, #60): facade entry points run through Rust; the helper tests of inner
     # functions run on the test-only reference copies (src/tests/rust_parity/reference).
+    add_host_test_rust(test_usb_block_bytes)
+    target_compile_options(test_usb_block_bytes PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    foreach(t test_ext2_objects test_fat_image_ext2)
+        target_link_libraries(${t} PRIVATE brook_rust_host)
+        add_dependencies(${t} rust_interface_header_check)
+    endforeach()
     add_host_test_rust(test_ssd_trim_plan)
     # The SSD TRIM log (task #48, cut over in #60) includes the kernel header, which now reaches the facade.
     add_host_test_rust(test_ssd_trim_log)
