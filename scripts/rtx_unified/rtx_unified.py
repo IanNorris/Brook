@@ -443,7 +443,10 @@ def build_renderer(p, e):
     # Keep the frozen package intact and apply the same overlay used by the
     # NVIDIA admission package to this independent native build.
     admission = ROOT / "tools/vulkan-compositor-admission-pkg"
-    for patch in ("desktop-renderer-admission.patch", "desktop-renderer-upload.patch", "desktop-renderer-regional.patch"):
+    # The package's own list, so a new patch cannot be missing from one of the builds.
+    patches = re.findall(r"\./(desktop-renderer-[\w-]+\.patch)", (admission / "default.nix").read_text())
+    assert set(patches) == {patch.name for patch in admission.glob("*.patch")}, patches
+    for patch in patches:
         run(["patch", "--batch", "--forward", "-p1", "-i", admission / patch], cwd=native)
     shutil.copyfile(admission / "desktop_nv_body_test.c", native / "desktop_nv_body_test.c")
     config = (pkg / "default.nix").read_text()
@@ -496,7 +499,8 @@ def renderer_tests(p, e):
          "-isystem", VK_HEADERS, "desktop_nv_body_test.c", "renderer.o", "graphics_image.o", "graphics_pass.o",
          "quad_pass.o", f"-L{VULKAN}", f"-Wl,-rpath,{VULKAN}:{GLIBC}", "-lvulkan", "-lm",
          "-o", binary], cwd=native, env=e)
-    run([binary], cwd=native, env=e)
+    for arguments in ([], ["--coarse-qa"], ["--light-sibling-qa"]):
+        run([binary, *arguments], cwd=native, env=e)
     results["desktop_nv_body_test"] = "passed"
     run([binary, "--coarse-qa"], cwd=native, env=e)
     results["desktop_nv_coarse_damage"] = "passed"

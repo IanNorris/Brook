@@ -1,0 +1,96 @@
+--- a/desktop_head_damage.h
++++ b/desktop_head_damage.h
+@@ -1,17 +1,11 @@
+ #pragma once
+ #include "desktop_damage.h"
+ 
+-/* Regional Glass damage per output. One bounding box over a two-head desktop
+- * turned small updates on each head (panel meters on head 0, a window on
+- * head 1) into a full copy of both 4K heads (int30e-switch2: ~33 MB CE per
+- * frame, glass_partial 0). Instead, each output gets the bounds of the damage
+- * inside it; an output without damage gets nothing. Returns the number of
+- * rectangles written (0: no damage inside any output, use the union). */
++/* The bounds of the damage inside each output; an output without damage gets
++ * no rectangle. Damage outside the given outputs is left out. */
+ enum { DESKTOP_HEAD_DAMAGE_MAX=4 };
+-static inline unsigned desktop_head_damage(const struct DesktopDamageSet *damage,
+-                                           const struct DesktopDamageRect *heads,unsigned headCount,
+-                                           struct DesktopDamageSet *out){
+-    if(!damage || !heads || !out || !headCount || headCount>DESKTOP_HEAD_DAMAGE_MAX)return 0;
++static inline struct DesktopDamageSet desktop_head_damage_boxes(const struct DesktopDamageSet *damage,
++                                                                const struct DesktopDamageRect *heads,unsigned headCount){
+     struct DesktopDamageSet result={0};
+     for(unsigned h=0;h<headCount;++h){
+         const struct DesktopDamageRect head=heads[h];
+@@ -28,6 +22,34 @@
+         }
+         if(any)result.rects[result.count++]=box;
+     }
++    return result;
++}
++/* The part of a frame's damage that the heads beside a fullscreen window must
++ * still draw; siblings excludes that window's own head. A new game frame
++ * damages the game head in nearly every frame that also changes a sibling, so
++ * damage outside the siblings is normal here. desktop_head_damage would answer
++ * "none" for it, and the sibling's change was then recorded as shown without
++ * ever being drawn (RTX, 23 Dec 2026: a window stayed one update behind). */
++static inline unsigned desktop_sibling_damage(const struct DesktopDamageSet *damage,
++                                              const struct DesktopDamageRect *siblings,unsigned siblingCount,
++                                              struct DesktopDamageSet *out){
++    if(!damage || !siblings || !out || !siblingCount || siblingCount>DESKTOP_HEAD_DAMAGE_MAX)return 0;
++    *out=desktop_head_damage_boxes(damage,siblings,siblingCount);
++    return out->count;
++}
++
++/* Regional Glass damage per output. One bounding box over a two-head desktop
++ * turned small updates on each head (panel meters on head 0, a window on
++ * head 1) into a full copy of both 4K heads (int30e-switch2: ~33 MB CE per
++ * frame, glass_partial 0). Instead, each output gets the bounds of the damage
++ * inside it; an output without damage gets nothing. heads must name every
++ * output. Returns the number of rectangles written (0: some damage is outside
++ * every output, or there is none, use the union). */
++static inline unsigned desktop_head_damage(const struct DesktopDamageSet *damage,
++                                           const struct DesktopDamageRect *heads,unsigned headCount,
++                                           struct DesktopDamageSet *out){
++    if(!damage || !heads || !out || !headCount || headCount>DESKTOP_HEAD_DAMAGE_MAX)return 0;
++    const struct DesktopDamageSet result=desktop_head_damage_boxes(damage,heads,headCount);
+     /* Every damaged pixel must stay covered: damage outside all outputs (or
+      * overlapping outputs) falls back to the caller's union. */
+     for(uint32_t i=0;i<damage->count && i<DESKTOP_DAMAGE_MAX_RECTS;++i){
+--- a/desktop_head_damage_test.c
++++ b/desktop_head_damage_test.c
+@@ -39,6 +39,14 @@
+     const struct DesktopDamageRect narrow[1]={{0,0,3840,2160}};
+     assert(desktop_head_damage(&seam,narrow,1,&out)==0);
+     assert(desktop_head_damage(&seam,heads,0,&out)==0);
++    /* A game commit on head 0 and a window change on head 1 in one frame:
++     * the sibling draw must still get the window's rectangle. */
++    struct DesktopDamageSet both={0};
++    desktop_damage_add(&both,(struct DesktopDamageRect){0,0,3840,2160},7680,2160);
++    desktop_damage_add(&both,(struct DesktopDamageRect){4300,500,6220,1700},7680,2160);
++    assert(desktop_sibling_damage(&both,&heads[1],1,&out)==1);
++    assert(out.rects[0].left==4300 && out.rects[0].top==500 && out.rects[0].right==6220 && out.rects[0].bottom==1700);
++    assert(desktop_sibling_damage(&one,&heads[1],1,&out)==0 && !out.count);
+     /* A rejected regional plan is redrawn as one full Glass frame, once. */
+     struct DesktopDamageSet redraw=out;redraw.count=2;
+     assert(desktop_glass_full_redraw(&redraw,7680,2160)==1);
+--- a/desktop_renderer.c
++++ b/desktop_renderer.c
+@@ -2757,7 +2757,7 @@
+                     siblingHeads[siblings++]=(struct DesktopDamageRect){o->x,o->y,(int64_t)o->x+o->width,(int64_t)o->y+o->height};
+                 }
+                 if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE)
+-                    (void)desktop_head_damage(&damage,siblingHeads,siblings,&siblingDraw);
++                    (void)desktop_sibling_damage(&damage,siblingHeads,siblings,&siblingDraw);
+                 fullscreenScanned=1;
+                 frameDirect=1;
+                 if(siblingDraw.count)break;
+@@ -2799,7 +2799,7 @@
+                         if(j==i || !(o->flags&BROOK_OUTPUT_ENABLED))continue;
+                         siblingHeads[siblings++]=(struct DesktopDamageRect){o->x,o->y,(int64_t)o->x+o->width,(int64_t)o->y+o->height};
+                     }
+-                    (void)desktop_head_damage(&damage,siblingHeads,siblings,&siblingDraw);
++                    (void)desktop_sibling_damage(&damage,siblingHeads,siblings,&siblingDraw);
+                     if(siblingDraw.count){
+                         /* Other offers may be drawn on the sibling head: keep them selected. */
+                         lightSiblingDraw=1;lightOutput=head->id;lightWindow=id->window;lightIncarnation=id->incarnation;

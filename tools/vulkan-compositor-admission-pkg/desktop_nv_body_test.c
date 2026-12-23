@@ -37,7 +37,9 @@ int body_test_ioctl(int fd,unsigned long request,...);
 #undef main
 
 enum { W=640,H=384,CW=128,CH=96,CX=40,CY=40, CHROME_W=136, CHROME_H=112,
-       CHROME_ALLOC=(CHROME_W*CHROME_H*4+4095)&~4095, WIDE=7680,TALL=2160,LARGE_W=3000,LARGE_H=1200 };
+       CHROME_ALLOC=(CHROME_W*CHROME_H*4+4095)&~4095, WIDE=7680,TALL=2160,LARGE_W=3000,LARGE_H=1200,
+       HEAD_W=3840 };
+enum { GAME_WINDOW=1, SIBLING_WINDOW=2, GAME_INCARNATION=7, SIBLING_INCARNATION=9 };
 static struct {
     unsigned submissions, completed, presented, reports, admitted, lastMask;
     int argb, rejected, failedPresent, disabledAtlas, wrongGeneration, stale, occluded;
@@ -50,6 +52,12 @@ static struct {
     uint32_t largeX,largeY,largeW,largeH;
     uint64_t largeGeneration,expectedArea;
     unsigned expectedRegions,largeCaptures,largeKeeps;
+    /* Two heads: a GPU window fullscreen on head 0 (light present) and an
+     * ordinary large CPU window on head 1. */
+    int light;
+    uint64_t siblingGeneration;
+    unsigned headCopies,siblingPresents;
+    struct BrookGpuNvRect siblingRect;
 } test;
 static struct BrookDesktopBody body(void)
 {
@@ -58,6 +66,17 @@ static struct BrookDesktopBody body(void)
 }
 static void layer_query(struct BrookDesktopLayers *l)
 {
+    if(test.light){
+        l->count=2;l->reserved=0;
+        l->layers[0]=(struct BrookDesktopLayer){.incarnation=GAME_INCARNATION,.generation=1,
+            .bytes=(uint64_t)HEAD_W*TALL*4,.window=GAME_WINDOW,.width=HEAD_W,.height=TALL,.stride=HEAD_W,
+            .clientWidth=HEAD_W,.clientHeight=TALL,.upscale=1};
+        l->layers[1]=(struct BrookDesktopLayer){.incarnation=SIBLING_INCARNATION,.generation=test.siblingGeneration,
+            .bytes=(uint64_t)LARGE_W*LARGE_H*4,.window=SIBLING_WINDOW,.width=LARGE_W,.height=LARGE_H,.stride=LARGE_W,
+            .clientWidth=LARGE_W,.clientHeight=LARGE_H,.clientX=HEAD_W+100,.clientY=100,.upscale=1,
+            .flags=BROOK_DESKTOP_LAYER_LEGACY_OPAQUE};
+        return;
+    }
     l->count=1;l->reserved=19|BROOK_DESKTOP_BODY_PRESENT;
     if(test.large){
         l->reserved=19;l->layers[0]=(struct BrookDesktopLayer){.incarnation=7,.generation=test.largeGeneration,
@@ -96,6 +115,10 @@ long body_test_syscall(long number,...)
             assert(!memcmp(&b->bodies[0],&expected,sizeof(expected)));
             test.admitted=b->admitted;return 0;}
         case BROOK_DESKTOP_FOCUS_QUERY:
+            if(test.light){*(struct BrookDesktopFocus*)l=(struct BrookDesktopFocus){
+                .version=BROOK_DESKTOP_FOCUS_VERSION,.window=GAME_WINDOW,.incarnation=GAME_INCARNATION,
+                .state=BROOK_WINDOW_STATE_FULLSCREEN|BROOK_WINDOW_STATE_VISIBLE,
+                .policy=BROOK_DESKTOP_POLICY_FULLSCREEN_LIGHT};return 0;}
             assert(test.direct);*(struct BrookDesktopFocus*)l=(struct BrookDesktopFocus){
                 .version=BROOK_DESKTOP_FOCUS_VERSION,.window=1,.incarnation=7,.state=BROOK_WINDOW_STATE_FULLSCREEN};return 0;
         case BROOK_DESKTOP_SURFACES_QUERY:((struct BrookDesktopSurfaces*)l)->count=0;return 0;
@@ -107,6 +130,18 @@ long body_test_syscall(long number,...)
         case BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED_SELECTIVE:
             assert(test.direct && a[3]==1);return 0;
         case BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED_KEEP:
+            if(test.light){
+                const struct BrookDesktopLayers old=*l;
+                layer_query(l);
+                for(unsigned i=0;i<l->count;++i){
+                    struct BrookDesktopLayer *c=&l->layers[i];
+                    c->pixels=old.layers[i].pixels;c->capacity=old.layers[i].capacity;
+                    assert(c->pixels && c->capacity>=c->bytes);
+                    if((a[4]&(1<<i)) && old.layers[i].generation==c->generation)c->flags|=BROOK_DESKTOP_LAYER_KEPT;
+                    else ((uint32_t*)(uintptr_t)c->pixels)[0]=0xff000000u|(uint32_t)c->generation;
+                }
+                return 0;
+            }
             assert(test.large && a[3]==0);
             /* The mock follows the public keep request's generation and
              * checked dimensions. Copy only into the owned fixture buffer. */
@@ -171,12 +206,22 @@ long body_test_syscall(long number,...)
         header->count=1;header->generation=1;
         *out=(struct brook_output_desc){.id=0,.flags=BROOK_OUTPUT_ENABLED|BROOK_OUTPUT_CONNECTED,.width=W,.height=H};
         return 1;
-    }else if(number==BROOK_SYS_GPU_WINDOW_VALIDATE && test.direct){
+    }else if(number==BROOK_SYS_GPU_WINDOW_VALIDATE && (test.direct || test.light)){
         assert(a[1]==1 && a[2]==7);return 0;
     }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && a[0]==BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT){
         const struct BrookGpuNvDirectPresent *p=(void*)a[1];
         assert(test.direct && p->head.copy.width==W && p->head.copy.height==H);
         ++test.directPresents;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.light && a[0]==BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY){
+        const struct BrookGpuNvFullscreenHeadCopy *copy=(void*)a[1];
+        assert(copy->output==0 && copy->baseline && copy->copy.window==GAME_WINDOW);
+        ++test.headCopies;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.light && a[0]==BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY_SIBLING){
+        const struct BrookGpuNvDirectSibling *sibling=(void*)a[1];
+        assert(sibling->output==0 && sibling->window==GAME_WINDOW && !sibling->offer);
+        assert(sibling->regions.count==1 && sibling->regions.base);
+        test.siblingRect=sibling->regions.rects[0];
+        ++test.siblingPresents;++test.presented;return 0;
     }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.large &&
              (a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS)){
         const struct BrookGpuNvRegionalPresent *p=(void*)a[1];
@@ -201,7 +246,7 @@ int body_test_ioctl(int fd,unsigned long request,...)
 {
     (void)fd;
     va_list ap;va_start(ap,request);void *arg=va_arg(ap,void*);va_end(ap);
-    if(test.direct && request==DESKTOP_SYNC_IOC_FILE_INFO){
+    if((test.direct || test.light) && request==DESKTOP_SYNC_IOC_FILE_INFO){
         ((struct DesktopSyncFileInfo*)arg)->status=1;return 0;
     }
     return errno=ENOSYS,-1;
@@ -332,8 +377,85 @@ static int coarse_test(void)
     puts("HOST_NV_COARSE_DAMAGE_PASS changed, kept, moved, resized, rebind, failed copy/present, invalid baseline, unknown identity/version, nonregional");
     return 0;
 }
+/* The game commits a new GPU buffer. */
+static void light_game_commit(uint64_t commit)
+{
+    struct DesktopGpuOffer *offer=NULL;
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS && !offer;++i)if(!g_gpuChannel.offers[i].state)offer=&g_gpuChannel.offers[i];
+    assert(offer);
+    offer->state=1;offer->buffer=memfd_create("light-offer",MFD_CLOEXEC);
+    offer->fence=eventfd(1,EFD_CLOEXEC);assert(offer->buffer>=0 && offer->fence>=0);
+    assert(!ftruncate(offer->buffer,HEAD_W*TALL*4));
+    offer->packet=(struct BrookGpuWindowPacket){.version=BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,
+        .identity={.window=GAME_WINDOW,.incarnation=GAME_INCARNATION,.commit=commit,.device=1,.inode=commit},
+        .width=HEAD_W,.height=TALL,.stride=HEAD_W,.words=HEAD_W*TALL,.fourcc=0x34325258};
+}
+static void light_expect_sibling(unsigned presents,unsigned copies)
+{
+    if(test.siblingPresents!=presents || test.headCopies!=copies)
+        fprintf(stderr,"light present: sibling presents %u (expected %u), head copies %u (expected %u)\n",
+                test.siblingPresents,presents,test.headCopies,copies);
+    assert(test.siblingPresents==presents && test.headCopies==copies);
+}
+/* RTX, 23 Dec 2026: with a GPU window fullscreen on head 0, the last change of
+ * a large window on head 1 was never drawn when it arrived in the same frame
+ * as a game commit. */
+static int light_sibling_test(void)
+{
+    static struct RenderContext ctx;
+    static struct QuadPlan plan;
+    static struct DesktopTrackState track,displayed;
+    static unsigned renderer,quad;
+    context_init(&ctx);
+    ctx.renderer=(void*)&renderer;ctx.quad=(void*)&quad;ctx.plan=&plan;ctx.track=&track;g_trackDisplayed=&displayed;
+    ctx.width=WIDE;ctx.height=TALL;ctx.output=memfd_create("light-output",MFD_CLOEXEC);
+    ctx.outputBytes=WIDE*TALL*4;assert(ctx.output>=0 && !ftruncate(ctx.output,ctx.outputBytes));
+    held_source(&ctx.background,(WIDE*TALL*4+4095)&~4095);
+    held_source(&ctx.client[0],(HEAD_W*TALL*4+4095)&~4095);
+    held_source(&ctx.client[1],(LARGE_W*LARGE_H*4+4095)&~4095);ctx.client[1].serial=2;
+    ctx.backdropIdentity=(struct BackdropIdentity){5,2,WIDE*TALL*4,WIDE,TALL};
+    ctx.overlayGeneration=1;ctx.overlayWidth=WIDE;ctx.overlayHeight=TALL;
+    g_gpuChannel.listener=g_gpuChannel.peer=-1;
+    g_nvGlass=1;g_trackDamage=1;g_nvRegionalDraw=1;g_nvRegionalRects=1;g_focusSupported=1;
+    g_clientKeep=1;g_chromeKeep=0;g_snowRequested=0;g_backdropBlur=0;
+    glass_rain_init(&g_rain,0,0);
+    test.large=test.light=1;
+    const uint64_t windowArea=(uint64_t)LARGE_W*LARGE_H;
+    uint32_t visible=0;uint64_t presented=0;
+#define LIGHT_FRAME() render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL)
+    /* The first frame has no baseline: the whole desktop is composed. */
+    uint64_t commit=100;
+    light_game_commit(commit);test.siblingGeneration=1;
+    test.expectedArea=(uint64_t)WIDE*TALL;test.expectedRegions=1;
+    assert(!LIGHT_FRAME() && g_trackDisplayed->valid);
+    light_expect_sibling(0,0);
+    /* Only the game changed: its head is copied and nothing is composed. */
+    unsigned submissions=test.submissions;
+    light_game_commit(++commit);
+    assert(!LIGHT_FRAME() && test.submissions==submissions);
+    light_expect_sibling(0,1);
+    /* The window on head 1 changed in the same frame as a game commit. */
+    test.expectedArea=windowArea;
+    light_game_commit(++commit);test.siblingGeneration=2;
+    assert(!LIGHT_FRAME());
+    light_expect_sibling(1,2);
+    assert(test.siblingRect.x==HEAD_W+100 && test.siblingRect.y==100 &&
+           test.siblingRect.width==LARGE_W && test.siblingRect.height==LARGE_H);
+    /* Nothing changed since: the drawn window is not repeated. */
+    submissions=test.submissions;
+    assert(LIGHT_FRAME()==2 && test.submissions==submissions);
+    light_expect_sibling(1,2);
+    /* The window alone changed. */
+    test.siblingGeneration=3;
+    assert(!LIGHT_FRAME());
+    light_expect_sibling(2,3);
+#undef LIGHT_FRAME
+    puts("HOST_NV_LIGHT_SIBLING_PASS window change drawn with and without a game commit in the same frame");
+    return 0;
+}
 int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"--light-sibling-qa"))return light_sibling_test();
     if(argc==2 && !strcmp(argv[1],"--coarse-qa"))return coarse_test();
     assert(argc==1);
     static struct RenderContext ctx;
