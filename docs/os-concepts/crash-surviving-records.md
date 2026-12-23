@@ -1,6 +1,6 @@
 # Crash-surviving records
 
-Status: filled in by #53 (lastlog_format.h, with the CRC-32 from panic_journal.h).
+Status: filled in by #53 (lastlog_format.h, with the CRC-32 from panic_journal.h). Cut over to Rust in #61: the record code is the facade in src/kernel/src/rust_facade/LastLogFormat.h, and lastlog_format.h keeps the types.
 
 ## What it is
 Small fixed-size records an OS writes while it runs so that, after a hang or a crash, the next

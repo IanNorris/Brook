@@ -93,7 +93,6 @@ add_golden_test(NAME golden_tpm_wire MODULE tpm_wire)
 add_golden_test(NAME golden_ata_flush_ext MODULE ata_flush_ext)
 add_golden_test(NAME golden_inject_parse MODULE inject_parse)
 add_golden_test(NAME golden_debug_job_wire MODULE debug_job_wire)
-add_golden_test(NAME golden_lastlog_format MODULE lastlog_format)
 add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
 add_golden_test(NAME golden_smbios_dmi MODULE smbios_dmi)
 add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
@@ -747,7 +746,6 @@ add_host_test(test_runtime_accounting)
 add_host_test(test_runtime_debt)
 add_host_test(test_sched_lock_trace)
 add_host_test(test_compat_census)
-add_host_test(test_lastlog_format)
 add_host_test(test_sched_lock_owner)
 add_host_test(test_signal_fd)
 set_tests_properties(test_signal_fd PROPERTIES TIMEOUT 20)
@@ -2164,6 +2162,8 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     target_compile_options(test_volume_probe_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_lastlog_format_boundary)
     target_compile_options(test_lastlog_format_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    add_host_test_rust(test_lastlog_format)
+    target_compile_options(test_lastlog_format PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # The NETLINK_ROUTE reply exports' refusals (task #50), called directly and through the facade.
     add_host_test_rust(test_arp_neighbor_rust)
     target_compile_options(test_arp_neighbor_rust PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -2563,7 +2563,7 @@ if(TARGET brook_rust_host)
 
     # The last-log record format (task #53, the out-buffer example #104): C++ against Rust through
     # the facade with sentinel-filled outputs hashed whole, and the facade against the C++ golden.
-    add_parity_test(NAME parity_lastlog_format
+    add_parity_test(NAME parity_lastlog_format GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/lastlog_format/main.cpp"
         GOLDEN lastlog_format)
     target_compile_options(parity_lastlog_format PRIVATE

@@ -30,7 +30,7 @@ DIGEST_MANIFEST = os.path.join(GOLDEN_DIR, "GoldenDigests.sha256")
 # Goldens whose C++ capture program was deleted at cutover. Only these may verify without a capture
 # program, so a deleted capture for any other module fails instead of reading as frozen. Each is
 # checked by its parity replay (add_parity_test GOLDEN_ONLY).
-FROZEN_MODULES = frozenset(["ext2_extended_time", "ext2_options"])
+FROZEN_MODULES = frozenset(["ext2_extended_time", "ext2_options", "lastlog_format"])
 
 HEADER_BYTES = 8 + 32 + 8 + 8
 MAGIC = b"BRKGOLD1"

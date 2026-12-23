@@ -1,5 +1,5 @@
 // The last-log encode export's refusals and its uninitialized output (#104), called directly
-// through the generated header: inputs the void C++ original could not report (or crashed on)
+// through the generated header: inputs the C++ original could not report (or crashed on)
 // are refused, and a refused encode leaves every byte of the lent file untouched. Valid inputs
 // are covered by parity_lastlog_format.
 #include <cstdint>

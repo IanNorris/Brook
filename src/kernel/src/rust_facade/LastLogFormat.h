@@ -1,9 +1,9 @@
 #pragma once
 // C++ facade for the last-log record format, implemented in Rust
 // (rust/kernel/src/diagnostics/login_records/LastLogFormat.rs, exports in
-// exports/LastLogFormatExports.rs). Until the cutover the C++ original in lastlog_format.h stays,
-// so the facade lives in brook::rust_facade; the cutover deletes the original bodies and adds
-// `using rust_facade::...;` to namespace brook.
+// exports/LastLogFormatExports.rs). The C++ original was deleted at the cutover (#61):
+// lastlog_format.h keeps the types and constants, includes this facade last, and the
+// `using` declarations at the end of this file bring the functions into namespace brook.
 //
 // One signature differs from the original (Fable ruling N788, #104): LastLogEncode returns
 // [[nodiscard]] bool instead of void. The Rust encoder refuses inputs the void original could not
@@ -69,3 +69,13 @@ inline uint64_t LastLogNextSequence(const LastLogRecord& a, const LastLogRecord&
 inline uint32_t LastLogSlotFor(uint64_t sequence) { return brook_rust_diagnostics_last_log_format_slot_for(sequence); }
 
 }  // namespace brook::rust_facade
+
+// Declared here, at the end, so both include orders work: included first, this file pulls in
+// lastlog_format.h (its types are then complete), and that file's include of this one is skipped.
+namespace brook {
+using rust_facade::LastLogEncode;
+using rust_facade::LastLogDecode;
+using rust_facade::LastLogNewest;
+using rust_facade::LastLogNextSequence;
+using rust_facade::LastLogSlotFor;
+}  // namespace brook
