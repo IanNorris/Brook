@@ -476,8 +476,9 @@ fn format_resizable_bar_capability(
         text.string(b"    rebar bar");
         text.dec(u64::from(control & PciResizableBarIndexMask));
         text.string(b" current ");
-        // The C++ shifted by up to 83 bits (undefined); the x86 shift the golden records takes the
-        // count modulo 64, which wrapping_shl reproduces.
+        // PROPOSED DEVIATION, NOT REVIEWED (#153): the C++ shifts uint64_t(1) by 20 + field, which is
+        // undefined from 64 on (field 44 to 63). Here the count wraps modulo 64. No golden records this
+        // value; the Rust result is pinned by a unit test instead.
         text.size(1u64.wrapping_shl(
             PciResizableBarMinimumSizeShift
                 + ((control >> PciByteBits) & PciResizableBarCurrentSizeMask),
@@ -741,6 +742,23 @@ mod tests {
         assert!(!text.overflow());
         // The control word for the count, then the capability and control of each of the bars the
         // count names (here 1, so one pair).
+        assert_eq!(space.offsets, vec![0x148, 0x144, 0x148]);
+    }
+
+    /// PROPOSED DEVIATION, NOT REVIEWED (#153): a current-size field of 44 makes the Rust formatter
+    /// shift by 64 (wrapped, so the size is 1 B); the C++ shift is undefined there and no golden
+    /// records it. This pins only that the call completes and reads the same registers.
+    #[test]
+    fn a_resizable_bar_current_size_past_the_shift_limit_completes_with_the_same_reads() {
+        let mut space = Space::new();
+        space.words[0x140 / 4] = 0x16010015;
+        // Control: one bar (count 1 in bits 5 to 7), current size field 44 in bits 8 to 13.
+        space.words[0x148 / 4] = (1 << 5) | (44 << 8);
+        let mut storage = vec![MaybeUninit::<u8>::uninit(); 1024];
+        let mut text = HwText::begin(&mut storage);
+        let offset = PciConfigOffset::new(0x140);
+        format_resizable_bar_capability(&mut text, offset, &mut |at| space.read(at));
+        assert!(!text.overflow());
         assert_eq!(space.offsets, vec![0x148, 0x144, 0x148]);
     }
 

@@ -98,6 +98,7 @@ add_golden_test(NAME golden_lastlog_format MODULE lastlog_format)
 add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
 add_golden_test(NAME golden_smbios_dmi MODULE smbios_dmi)
 add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
+add_golden_test(NAME golden_hw_inventory_pci_resume MODULE hw_inventory_pci_resume)
 add_golden_test(NAME golden_panic_journal_io MODULE panic_journal_io)
 add_golden_test(NAME golden_panic_journal_pure MODULE panic_journal_pure)
 add_golden_test(NAME golden_large_ext2_geometry MODULE large_ext2_geometry)
@@ -2497,6 +2498,16 @@ if(TARGET brook_rust_host)
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci/main.cpp"
         GOLDEN hw_inventory_pci)
     target_compile_options(parity_hw_inventory_pci PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci"
+        "-iquote${BROOK_ROOT}/src/kernel/src")
+
+    # HwFormatPciFunction on a non-empty or overflowed text (bulk review #137 F3): prefix, then calls on the same
+    # HwText, the golden and the replay both recording every read of every call.
+    add_parity_test(NAME parity_hw_inventory_pci_resume
+        SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci_resume/main.cpp"
+        GOLDEN hw_inventory_pci_resume)
+    target_compile_options(parity_hw_inventory_pci_resume PRIVATE -UNDEBUG
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci_resume"
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
