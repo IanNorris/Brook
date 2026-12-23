@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -1318,6 +1319,100 @@ static void testRecursiveBinds(brook::MountNamespace* initial,const brook::VfsPa
     VfsMountNamespaceLeave(ns);VfsDrainMountCleanup();VfsPathRelease(root);VfsPathRelease(cwd);VfsMountNamespaceRelease(ns);VfsDrainMountCleanup();
     assert(allocations.size()==initialAllocations && g_mounts.count==initialRecords);
 }
+// A program's buffer, and the point in it from which pages are missing.
+static uintptr_t userBegin,userEnd,userFault;
+static bool isUser(const void* pointer)
+{
+    const auto address=reinterpret_cast<uintptr_t>(pointer);
+    return address>=userBegin && address<userEnd;
+}
+namespace brook {
+bool VfsHostUserPointer(const void* pointer) { return isUser(pointer); }
+static uint64_t mappedLength(uint64_t address,uint64_t length)
+{
+    if(!isUser(reinterpret_cast<const void*>(address)) || address>=userFault)return 0;
+    return length<userFault-address?length:userFault-address;
+}
+uint64_t CopyToUserBytes(uint64_t destination,const void* source,uint64_t length)
+{
+    length=mappedLength(destination,length);
+    std::memcpy(reinterpret_cast<void*>(destination),source,length);
+    return length;
+}
+uint64_t CopyFromUserBytes(void* destination,uint64_t source,uint64_t length)
+{
+    length=mappedLength(source,length);
+    std::memcpy(destination,reinterpret_cast<const void*>(source),length);
+    return length;
+}
+}
+// Backends copy with plain memory operations, so VfsRead and VfsWrite must
+// never give them a program's address.
+static std::string backendFile;
+static std::vector<uint64_t> backendCalls;
+static const void* backendBuffer;
+static void TestUserTransfers()
+{
+    using namespace brook;
+    VnodeOps operations{};
+    operations.read=[](Vnode*,void* out,uint64_t count,uint64_t* offset)->int {
+        assert(!isUser(out));
+        backendBuffer=out;backendCalls.push_back(count);
+        if(*offset>=backendFile.size())return 0;
+        const uint64_t bytes=std::min<uint64_t>(count,backendFile.size()-*offset);
+        std::memcpy(out,backendFile.data()+*offset,bytes);*offset+=bytes;return int(bytes);
+    };
+    operations.write=[](Vnode*,const void* in,uint64_t count,uint64_t* offset)->int {
+        assert(!isUser(in));
+        backendBuffer=in;backendCalls.push_back(count);
+        if(*offset+count>backendFile.size())backendFile.resize(*offset+count);
+        std::memcpy(&backendFile[*offset],in,count);*offset+=count;return int(count);
+    };
+    Vnode file{};file.ops=&operations;file.type=VnodeType::File;
+    const uint64_t initialAllocations=allocations.size();
+    constexpr uint64_t Stage=64*1024,Length=2*Stage+100;
+    std::string contents(Length,0);
+    for(uint64_t i=0;i<Length;++i)contents[i]=char(i*7+i/251);
+    std::vector<char> user(Length+Stage);
+    userBegin=reinterpret_cast<uintptr_t>(user.data());userEnd=userFault=userBegin+user.size();
+    const auto begin=[&](const std::string& initial) { backendFile=initial;backendCalls.clear();backendBuffer=nullptr;userFault=userEnd; };
+
+    // A large read arrives whole, in stages, and stops at the short one.
+    uint64_t offset=0;begin(contents);
+    assert(VfsRead(&file,user.data(),user.size(),&offset)==int(Length) && offset==Length);
+    assert(!std::memcmp(user.data(),contents.data(),Length));
+    assert((backendCalls==std::vector<uint64_t>{Stage,Stage,Stage}));
+    assert(VfsRead(&file,user.data(),16,&offset)==0 && offset==Length);
+    // One backend call for a read that is short at once: a device may block in the next.
+    offset=Length-5;begin(contents);
+    assert(VfsReadExec(&file,user.data(),16,&offset)==5 && offset==Length && backendCalls.size()==1);
+    // The buffer ends part way: the count and the position both say how far.
+    offset=0;begin(contents);userFault=userBegin+Stage+10;
+    assert(VfsRead(&file,user.data(),Length,&offset)==int(Stage+10) && offset==Stage+10);
+    offset=3;begin(contents);userFault=userBegin;
+    assert(VfsRead(&file,user.data(),8,&offset)==-14 && offset==3);
+
+    std::memcpy(user.data(),contents.data(),Length);
+    offset=0;begin("");
+    assert(VfsWrite(&file,user.data(),Length,&offset)==int(Length) && offset==Length && backendFile==contents);
+    assert((backendCalls==std::vector<uint64_t>{Stage,Stage,100}));
+    // A chunk that is not wholly readable is not written at all.
+    offset=0;begin("");userFault=userBegin+3;
+    assert(VfsWrite(&file,user.data(),8,&offset)==-14 && !offset && backendFile.empty() && backendCalls.empty());
+    offset=0;begin("");userFault=userBegin+Stage+3;
+    assert(VfsWrite(&file,user.data(),Length,&offset)==int(Stage) && offset==Stage && backendCalls.size()==1);
+    // Kernel buffers go straight through, in one piece.
+    std::vector<char> kernel(Length);
+    offset=0;begin(contents);
+    assert(VfsRead(&file,kernel.data(),Length,&offset)==int(Length) && backendBuffer==kernel.data() && backendCalls.size()==1);
+    offset=0;begin("");
+    assert(VfsWrite(&file,kernel.data(),Length,&offset)==int(Length) && backendBuffer==kernel.data() && backendCalls.size()==1);
+    // No memory for the stage.
+    offset=0;begin(contents);failAllocation=0;
+    assert(VfsRead(&file,user.data(),8,&offset)==-12 && !offset && backendCalls.empty());
+    assert(allocations.size()==initialAllocations);
+    userBegin=userEnd=userFault=0;
+}
 static void TestLogicalWrites()
 {
     using namespace brook;
@@ -1411,6 +1506,7 @@ static void TestLogicalWrites()
 int main(){
     using namespace brook;
     TestLogicalWrites();
+    TestUserTransfers();
     VfsInit();rejectProvider=true;assert(!VfsRegisterFs("rejected",&fsOps));rejectProvider=false;
     assert(VfsRegisterFs("objects",&fsOps));assert(providerCalls==3);assert(VfsRegisterFs("unsupported",&unsupportedOps));
     uint64_t publication=0;

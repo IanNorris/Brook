@@ -25,6 +25,11 @@ inline void* operator new(__SIZE_TYPE__,void* pointer) noexcept { return pointer
 #include "memory/heap.h"
 #include "serial.h"
 #include "memory/virtual_memory.h"
+#include "user_copy.h"
+#ifndef BROOK_HOST_TEST
+#include "memory/physical_memory.h"
+#include "scheduler.h"
+#endif
 #include "sync/krwlock.h"
 #include "path_walk.h"
 #include "spinlock.h"
@@ -1413,6 +1418,134 @@ int VfsChownPath(const char* path, uint32_t uid, uint32_t gid, bool nofollow)
     return mount->backing->fsOps->chown(mount->backing->mountPriv, mount->backing->pdrv, relPath, uid, gid, nofollow);
 }
 
+// Most backends copy with plain memory operations, often while they hold a
+// filesystem lock. The program can unmap its buffer after the system call
+// checked it, and that copy then faults in the kernel. So a program's address
+// never reaches such a backend: the bytes go through kernel memory here.
+// Files with a FileObject (ext2, tmpfs) already do the same in file_object.cpp.
+#if !defined(BROOK_HOST_TEST) || defined(BROOK_HOST_VFS_USER_COPY_TEST)
+#define BROOK_VFS_STAGES_USER_BUFFERS
+#endif
+#ifdef BROOK_VFS_STAGES_USER_BUFFERS
+#ifdef BROOK_HOST_VFS_USER_COPY_TEST
+bool VfsHostUserPointer(const void* pointer); // host addresses are all low
+static bool IsUserPointer(const void* pointer) { return VfsHostUserPointer(pointer); }
+#else
+static bool IsUserPointer(const void* pointer)
+{
+    constexpr uint64_t UserAddressLimit = uint64_t{1} << 47;
+    return reinterpret_cast<uint64_t>(pointer) < UserAddressLimit;
+}
+#endif
+
+// Kernel memory for one backend call. Large transfers use 1 MiB, the largest
+// single device request of the NTFS reader, so staging does not split them
+// further. NTFS reads user buffers through a 1 MiB buffer of its own and reads
+// kernel buffers directly, so a large read is still copied exactly once.
+class UserTransferStage {
+public:
+    explicit UserTransferStage(uint64_t length)
+    {
+#ifndef BROOK_HOST_TEST
+        actor_ = ProcessCurrent();
+        if (actor_) SchedulerKernelRegionEnter(actor_); // a kill must not leak the stage
+        if (length > HeapBytes) {
+            const uint64_t wanted = length < LargeBytes ? length : LargeBytes;
+            pages_ = (wanted + PageBytes - 1) / PageBytes;
+            physical_ = PmmAllocPagesAccounted(pages_, MemTag::KernelData, KernelPid, PmmOwner::FsBuffers);
+            if (physical_) {
+                bytes_ = reinterpret_cast<uint8_t*>(PhysToVirt(physical_).raw());
+                capacity_ = wanted;
+                return;
+            }
+        }
+#endif
+        capacity_ = length < HeapBytes ? length : HeapBytes;
+        bytes_ = static_cast<uint8_t*>(kmalloc(capacity_));
+    }
+    ~UserTransferStage()
+    {
+#ifndef BROOK_HOST_TEST
+        if (physical_) for (uint64_t i = 0; i < pages_; ++i) PmmUnrefPage(physical_ + i * PageBytes);
+        else kfree(bytes_);
+        if (actor_) SchedulerKernelRegionLeave(actor_);
+#else
+        kfree(bytes_);
+#endif
+    }
+    UserTransferStage(const UserTransferStage&) = delete;
+    UserTransferStage& operator=(const UserTransferStage&) = delete;
+    uint8_t* bytes() const { return bytes_; }
+    uint64_t capacity() const { return capacity_; }
+private:
+    static constexpr uint64_t HeapBytes = 64 * 1024, LargeBytes = 1024 * 1024;
+    uint8_t* bytes_ = nullptr;
+    uint64_t capacity_ = 0;
+#ifndef BROOK_HOST_TEST
+    static constexpr uint64_t PageBytes = 4096;
+    PhysicalAddress physical_{};
+    uint64_t pages_ = 0;
+    Process* actor_ = nullptr;
+#endif
+};
+
+static int ReadBackendToUser(Vnode* vn, void* buffer, uint64_t length, uint64_t* offset)
+{
+    UserTransferStage stage(length);
+    if (!stage.bytes()) return -12;
+    uint64_t done = 0;
+    int result = 0;
+    while (done < length) {
+        const uint64_t count = length - done < stage.capacity() ? length - done : stage.capacity();
+        uint64_t position = *offset;
+        result = vn->ops->read(vn, stage.bytes(), count, &position);
+        if (result <= 0) break;
+        const uint64_t produced = static_cast<uint64_t>(result);
+        const uint64_t copied = CopyToUserBytes(reinterpret_cast<uint64_t>(buffer) + done, stage.bytes(), produced);
+        done += copied;
+        if (copied < produced) { *offset += copied; result = -14; break; }
+        *offset = position;
+        if (produced < count) break; // end of file, or nothing more ready
+    }
+    return done ? static_cast<int>(done) : result;
+}
+
+static int WriteBackendFromUser(Vnode* vn, const void* buffer, uint64_t length, uint64_t* offset)
+{
+    UserTransferStage stage(length);
+    if (!stage.bytes()) return -12;
+    uint64_t done = 0;
+    int result = 0;
+    while (done < length) {
+        const uint64_t count = length - done < stage.capacity() ? length - done : stage.capacity();
+        // Whole chunks only: a procfs setting cut short by a fault would be a
+        // different, valid value.
+        if (!CopyFromUser(stage.bytes(), reinterpret_cast<uint64_t>(buffer) + done, count)) { result = -14; break; }
+        result = vn->ops->write(vn, stage.bytes(), count, offset);
+        if (result <= 0) break;
+        done += static_cast<uint64_t>(result);
+        if (static_cast<uint64_t>(result) < count) break;
+    }
+    return done ? static_cast<int>(done) : result;
+}
+#endif
+
+static int ReadBackend(Vnode* vn, void* buffer, uint64_t length, uint64_t* offset)
+{
+#ifdef BROOK_VFS_STAGES_USER_BUFFERS
+    if (length && IsUserPointer(buffer)) return ReadBackendToUser(vn, buffer, length, offset);
+#endif
+    return vn->ops->read(vn, buffer, length, offset);
+}
+
+static int WriteBackend(Vnode* vn, const void* buffer, uint64_t length, uint64_t* offset)
+{
+#ifdef BROOK_VFS_STAGES_USER_BUFFERS
+    if (length && IsUserPointer(buffer)) return WriteBackendFromUser(vn, buffer, length, offset);
+#endif
+    return vn->ops->write(vn, buffer, length, offset);
+}
+
 static int VfsReadWithSource(Vnode* vn,void* buf,uint64_t len,uint64_t* offset,bool executable)
 {
     if (!vn) return -1;
@@ -1430,7 +1563,7 @@ static int VfsReadWithSource(Vnode* vn,void* buf,uint64_t len,uint64_t* offset,b
         if(executable)return FileObjectReadTagged(object,vn,buf,len,offset,UsbReadSource::Exec);
         return FileObjectRead(object,vn,buf,len,offset);
     }
-    return vn->ops->read(vn, buf, len, offset);
+    return ReadBackend(vn, buf, len, offset);
 }
 
 int VfsRead(Vnode* vn,void* buf,uint64_t len,uint64_t* offset) {
@@ -1488,7 +1621,7 @@ int VfsWriteFromProcess(Process* writer, Vnode* vn, const void* buf, uint64_t le
     if(VfsMountReadOnly(vn))return -30;
     if (!vn || !vn->ops->write) return -1;
     const int result=vn->ops->file_object ? FileObjectWrite(vn->ops->file_object(vn),vn,buf,len,offset) :
-                                            vn->ops->write(vn, buf, len, offset);
+                                            WriteBackend(vn, buf, len, offset);
     AccountLogicalWrite(writer, vn, result);
     if(result>0)VfsInotifyVnodeEvent(vn,InotifyModify);
     return result;
