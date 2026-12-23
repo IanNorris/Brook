@@ -185,7 +185,9 @@ void DmarUnitSection() {
     }
 }
 
-void PciSection() {
+// Not inlined: the PCI formatter keeps its read transcript (PciReadTranscriptCapacity words, 6400 bytes) in its frame.
+// Inlined into HwInventoryCapture, that array would sit in every boot's frame, before the marker check.
+[[gnu::noinline]] void PciSection() {
     uint32_t functions=0;
     for(uint32_t bus=0;bus<256;++bus) for(uint32_t dev=0;dev<32;++dev) {
         const uint32_t id0=PciConfigRead32(uint8_t(bus),uint8_t(dev),0,0);

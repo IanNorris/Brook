@@ -92,10 +92,7 @@ add_golden_test(NAME golden_strict_gpt_inventory MODULE strict_gpt_inventory)
 add_golden_test(NAME golden_tpm_wire MODULE tpm_wire)
 add_golden_test(NAME golden_ata_flush_ext MODULE ata_flush_ext)
 add_golden_test(NAME golden_inject_parse MODULE inject_parse)
-add_golden_test(NAME golden_hw_inventory_tables MODULE hw_inventory_tables)
 add_golden_test(NAME golden_smbios_dmi MODULE smbios_dmi)
-add_golden_test(NAME golden_hw_inventory_pci MODULE hw_inventory_pci)
-add_golden_test(NAME golden_hw_inventory_pci_resume MODULE hw_inventory_pci_resume)
 add_golden_test(NAME golden_panic_journal_io MODULE panic_journal_io)
 add_golden_test(NAME golden_panic_journal_pure MODULE panic_journal_pure)
 add_golden_test(NAME golden_large_ext2_geometry MODULE large_ext2_geometry)
@@ -414,10 +411,8 @@ target_compile_options(test_usb_boot_keyboard PRIVATE "-iquote${BROOK_ROOT}/src/
 add_host_test(test_partition_bounds)
 add_host_test(test_strict_gpt_inventory)
 add_host_test(test_ahci_observe)
-add_host_test(test_hw_inventory_format)
 add_host_test(test_hw_inventory_ecam_read)
 target_compile_options(test_hw_inventory_ecam_read PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-add_golden_test(NAME golden_hw_inventory_format MODULE hw_inventory_format)
 add_host_test(test_ahci_firmware_handoff)
 add_host_test(test_ahci_read_plan)
 add_host_test(test_ahci_write_plan)
@@ -2179,6 +2174,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # The hardware inventory exports' refusals and uninitialized output (task #52), called directly.
     add_host_test_rust(test_hw_inventory_boundary)
     target_compile_options(test_hw_inventory_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # The text writer's refusals and the formatters' false results (task #61, ruling N1758).
+    add_host_test_rust(test_hw_inventory_format)
+    target_compile_options(test_hw_inventory_format PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
     add_host_test_rust(test_panic_journal_boundary)
     target_compile_options(test_panic_journal_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 endif()
@@ -2489,8 +2487,8 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/ata_flush_ext"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
-    # Hardware inventory text writer, name lookups and MCFG/DMAR readers (task #52): C++ against Rust
-    # through the facade, then the golden (HwFormatPciFunction waits for the callback ABI, task #121).
+    # Hardware inventory text writer, name lookups and MCFG/DMAR readers (task #52): the golden replayed
+    # through the facade (the C++ original was deleted in #61; HwFormatPciFunction is the callback ABI of #121).
     add_parity_test(NAME parity_smbios_dmi
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/smbios_dmi/main.cpp"
         GOLDEN smbios_dmi)
@@ -2499,16 +2497,16 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/kernel/src/platform"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
-    add_parity_test(NAME parity_hw_inventory_tables
+    add_parity_test(NAME parity_hw_inventory_tables GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_tables/main.cpp"
         GOLDEN hw_inventory_tables)
     target_compile_options(parity_hw_inventory_tables PRIVATE -UNDEBUG
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_tables"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
-    # HwFormatPciFunction (task #121): C++ against the Rust replay through the facade, over every corpus
-    # space and the worst case (exactly PciReadTranscriptCapacity reads), then the golden's read transcripts.
-    add_parity_test(NAME parity_hw_inventory_pci
+    # HwFormatPciFunction (task #121): the golden's read transcripts replayed through the facade, the worst case
+    # included (it makes exactly PciReadTranscriptCapacity reads, so a short transcript fails the golden record).
+    add_parity_test(NAME parity_hw_inventory_pci GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci/main.cpp"
         GOLDEN hw_inventory_pci)
     target_compile_options(parity_hw_inventory_pci PRIVATE -UNDEBUG
@@ -2517,7 +2515,7 @@ if(TARGET brook_rust_host)
 
     # HwFormatPciFunction on a non-empty or overflowed text (bulk review #137 F3): prefix, then calls on the same
     # HwText, the golden and the replay both recording every read of every call.
-    add_parity_test(NAME parity_hw_inventory_pci_resume
+    add_parity_test(NAME parity_hw_inventory_pci_resume GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/hw_inventory_pci_resume/main.cpp"
         GOLDEN hw_inventory_pci_resume)
     target_compile_options(parity_hw_inventory_pci_resume PRIVATE -UNDEBUG
@@ -2563,8 +2561,8 @@ if(TARGET brook_rust_host)
         "-iquote${BROOK_ROOT}/src/tests/rust_parity/netlink_route"
         "-iquote${BROOK_ROOT}/src/kernel/src")
 
-    # The last-log record format (task #53, the out-buffer example #104): C++ against Rust through
-    # the facade with sentinel-filled outputs hashed whole, and the facade against the C++ golden.
+    # The last-log record format (task #53, the out-buffer example #104): the golden replayed through the
+    # facade, with sentinel-filled outputs hashed whole.
     add_parity_test(NAME parity_lastlog_format GOLDEN_ONLY
         SOURCES "${BROOK_ROOT}/src/tests/rust_parity/lastlog_format/main.cpp"
         GOLDEN lastlog_format)

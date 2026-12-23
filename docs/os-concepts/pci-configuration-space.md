@@ -1,6 +1,6 @@
 # PCI configuration space
 
-Status: filled by port task #52 (the text writer, the name tables and the ACPI MCFG and DMAR readers of hw_inventory_format.h); the per-function PCI formatter follows in #121 once C++ callbacks can cross into Rust. Cutover is deferred to M2.
+Status: cut over in #61. The text writer, the name tables, the ACPI MCFG and DMAR readers and the per-function PCI formatter (task #121) run in Rust through src/kernel/src/rust_facade/HwInventoryFormat.h; hw_inventory_format.h re-exports them and its C++ bodies are deleted. The PCI, PCI-resume and tables goldens are replayed through the facade (parity_hw_inventory_pci, parity_hw_inventory_pci_resume, parity_hw_inventory_tables, GOLDEN_ONLY). A refused text sets its overflow flag (ruling N1758); a refused formatter makes hw_inventory.cpp write its "unavailable" line.
 
 ## What it is
 Every PCI and PCI Express device exposes a small block of registers, its configuration space, that describes it and lets the OS set it up before any driver runs. A function is named by bus, device and function numbers (`2a:1f.7`). The first 256 bytes are the classic space; PCI Express extends it to 4 KiB. Brook reads these registers to print a hardware inventory: one line per function, plus lines for its base address registers, bridge windows and capabilities.
@@ -22,8 +22,8 @@ Nothing can be driven until it is found. Configuration space says who made the d
 
 ## Transcript replay at the inventory cutover
 
-The sans-I/O formatter repeats its bounded transcript on each requested register, preserving the C++ read order. Across up to 1600 requests the cumulative replay is quadratic, around 1.28 million replayed reads for a worst-case function. Task #61 measures this when the inventory caller is switched over, as recorded in the #137 review. No device access is needed for the hygiene task.
+The sans-I/O formatter repeats its bounded transcript on each requested register, preserving the C++ read order. Across up to 1600 requests the cumulative replay is quadratic, around 1.28 million replayed reads for a worst-case function. Measured in the review of #61 on the build PC with opt-level 2 (the kernel's level): the whole golden replay takes 0.055 s, the worst-case function 53 ms, and a typical graphics card function 39 us.
 
 ## References
-- Brook code that implements it: src/kernel/src/hw_inventory_format.h (C++), rust/kernel/src/diagnostics/hardware_inventory/ (HwText.rs, HwInventoryNames.rs, HwAcpiTables.rs), rust/kernel/src/exports/HwInventoryExports.rs and src/kernel/src/rust_facade/HwInventoryFormat.h (the pointer boundary).
+- Brook code that implements it: src/kernel/src/hw_inventory_format.h (facade shell), rust/kernel/src/diagnostics/hardware_inventory/ (HwText.rs, HwInventoryNames.rs, HwAcpiTables.rs), rust/kernel/src/exports/HwInventoryExports.rs and src/kernel/src/rust_facade/HwInventoryFormat.h (the pointer boundary).
 - Specification: PCI Local Bus Specification 3.0 and PCI Express Base Specification (configuration space, capabilities); ACPI Specification (MCFG); Intel VT-d Architecture Specification (the DMAR table).

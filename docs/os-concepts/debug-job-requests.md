@@ -40,7 +40,7 @@ and the cwd start with `/`; each environment entry is `NAME=value` with NAME mat
   valid.
 
 ## References
-- Brook code: src/kernel/src/debug_job_wire.h (C++ original),
+- Brook code: src/kernel/src/debug_job_wire.h (C++ body deleted at #61, facade in rust_facade/DebugJobWire.h),
   rust/kernel/src/diagnostics/debug_bridge/DebugJobWire.rs, src/kernel/src/rust_facade/DebugJobWire.h,
   the callers in src/kernel/src/debug_jobs.cpp.
 - POSIX `execve` (argv and envp as NUL-terminated string arrays), environment variable names in

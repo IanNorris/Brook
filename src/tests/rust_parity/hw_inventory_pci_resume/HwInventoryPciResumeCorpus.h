@@ -32,8 +32,6 @@ using pci_corpus::Read;
 // Seeds the random walk scenarios; the golden's source digest is of the sources, not of this seed.
 constexpr uint64_t ResumeSeed = 0x726573756d706369ULL;  // "resumpci"
 constexpr unsigned RandomWalkScenarios = 64;
-// Seeds the live scenarios the parity test adds (BROOK_PARITY_CASES); the golden does not record them.
-constexpr uint64_t LiveResumeSeed = 0x6c697665726573ULL;  // "liveres"
 // A small text, so a prefix reaches the terminator restore at its very end.
 constexpr unsigned BoundaryCapacity = 96;
 // The prefix the overflowed scenario writes past the capacity of its text.
@@ -175,62 +173,6 @@ inline Config RandomWalkConfig(golden::SplitMix64& random) {
         }
     }
     return config;
-}
-
-// One random walk scenario: a prefix naming its index, then one to three random spaces at a random capacity.
-inline Scenario WalkScenario(golden::SplitMix64& random, unsigned index) {
-    Scenario scenario;
-    scenario.prefix = "walk " + std::to_string(index) + ": ";
-    scenario.capacity = WalkCapacities[random.NextBelow(WalkCapacityCount)];
-    const unsigned calls = 1 + unsigned(random.NextBelow(3));
-    for (unsigned c = 0; c < calls; ++c) {
-        const bool extended = random.NextBelow(2) == 0;
-        scenario.calls.push_back(Call{RandomWalkConfig(random), extended});
-    }
-    return scenario;
-}
-
-// Calls every scenario of the corpus, in the order the golden records them.
-template <class Visit>
-void ForEachResumeScenario(Visit visit) {
-    std::vector<pci_corpus::Case> cases;
-    pci_corpus::ForEachPciCase([&](const pci_corpus::Case& c) { cases.push_back(c); });
-    const size_t n = cases.size();
-
-    // Every golden space: a fixed prefix, then the call for that space, then the call for the next one.
-    for (size_t k = 0; k < n; ++k) {
-        const pci_corpus::Case& first = cases[k];
-        const pci_corpus::Case& second = cases[(k + 1) % n];
-        visit(Scenario{"fn 1: ", FullBuffer,
-                       {Call{first.config, first.extended}, Call{second.config, second.extended}}});
-    }
-
-    // The prefix ends at or just past the capacity: the next append must restore the terminator or overflow.
-    for (const unsigned length : {BoundaryCapacity - 2, BoundaryCapacity - 1, BoundaryCapacity, BoundaryCapacity + 3}) {
-        visit(Scenario{std::string(length, 'p'), BoundaryCapacity,
-                       {Call{cases[0].config, cases[0].extended}, Call{cases[1].config, cases[1].extended}}});
-    }
-
-    // The text already overflowed: every later append is dropped, and the text stays as the prefix left it.
-    visit(Scenario{std::string(OverflowPrefixLength, 'o'), OverflowCapacity,
-                   {Call{cases[0].config, cases[0].extended}, Call{cases[1].config, cases[1].extended}}});
-
-    // The capacity runs out inside the first call, and with no capacity at all.
-    visit(Scenario{"", 40, {Call{cases[0].config, cases[0].extended}}});
-    visit(Scenario{"", 0, {Call{cases[0].config, cases[0].extended}}});
-
-    // Every resizable BAR current-size field: one extended space per value, in a text that holds all of it.
-    for (uint32_t field = 0; field < ResizableBarCurrentSizeValues; ++field) {
-        Config config{};
-        config[ExtendedListFirst / 4] = 0x00010015;  // resizable BAR, version 1, no next
-        config[(ExtendedListFirst + 4) / 4] = 0x3ff0;  // supported sizes
-        config[(ExtendedListFirst + 8) / 4] = (1u << ResizableBarCountShift) | (field << ResizableBarCurrentSizeShift);  // one bar
-        visit(Scenario{"rebar field " + std::to_string(field) + ": ", FullBuffer, {Call{config, true}}});
-    }
-
-    // Random walks: a prefix, then one to three random spaces at a random capacity.
-    golden::SplitMix64 random(ResumeSeed);
-    for (unsigned i = 0; i < RandomWalkScenarios; ++i) visit(WalkScenario(random, i));
 }
 
 // One configuration read and whether the C-string terminator at the text's length was zero when the reader

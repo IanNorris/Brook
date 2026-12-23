@@ -1,16 +1,14 @@
 #pragma once
-// C++ facade for the hardware inventory text writer, the name lookups and the MCFG and DMAR readers,
-// implemented in Rust (rust/kernel/src/diagnostics/hardware_inventory/, exports in
-// rust/kernel/src/exports/HwInventoryExports.rs). HwFormatPciFunction, which reads configuration
-// registers through a callback, follows in task #121. Until the cutover (M2, with hw_inventory.cpp) the
-// C++ original in hw_inventory_format.h stays, so the facade lives in brook::rust_facade; the cutover
-// deletes the original bodies and re-exports these.
+// C++ facade for the hardware inventory text writer, the name lookups, the MCFG and DMAR readers and the PCI
+// function formatter, implemented in Rust (rust/kernel/src/diagnostics/hardware_inventory/, exports in
+// rust/kernel/src/exports/HwInventoryExports.rs). hw_inventory_format.h includes this file last and re-exports
+// these functions under their original names; the C++ bodies were deleted at the cutover (#61).
+// hw_inventory_format.h must be included before this file: this file needs the HwText class it declares.
 //
 // The C++ HwText object stays the owner of the text buffer and of its length and overflow flag. Each
 // call lends Rust the buffer (HwText's capacity bytes, possibly uninitialized, as an output-only
-// buffer), passes the current length and overflow by value, and stores the new ones back. The only change
-// to the C++ original is a `friend` for HwTextAccess below, which is how the facade reads and writes
-// those private fields.
+// buffer), passes the current length and overflow by value, and stores the new ones back. hw_inventory_format.h
+// declares a `friend` for HwTextAccess, which is how this facade reads and writes those private fields.
 //
 // The text operations returned void; the Rust port can refuse a call the original could not report (a
 // null buffer with a capacity, a table that overlaps the text buffer), so they return [[nodiscard]]
@@ -173,7 +171,7 @@ inline HwName HwMemoryTypeName(uint32_t type) { return FromRust(brook_rust_diagn
 // replays it over the reads so far instead of holding the reader (design notes/rust-port/design/123-io-template.md,
 // section #121). Each call answers with the next register it needs or its finish; this loop reads exactly the
 // register asked for, appends it to the transcript, and calls again. The HwText state is stored only on
-// Finished. The C++ original (hw_inventory_format.h) stays until the cutover.
+// Finished. The C++ body was deleted at the cutover (#61); hw_inventory_format.h re-exports this function.
 //
 // The transcript's size is the most reads one call can make, computed by the Rust side (PciReadTranscriptCapacity
 // in HwPciTranscript.rs, from the visit limits). The parity test makes exactly this many reads in its worst case.
