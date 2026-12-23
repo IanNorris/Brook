@@ -51,6 +51,10 @@
 ^nix/rust-toolchain\.nix$
 ^rust/(rustfmt\.toml|\.cargo/)
 
+# The C++ facades that forward to Rust. Every cut edits one, so a cut is never
+# rote: its stack's receipt covers it (DECISIONS-rust.md, 22-23 Dec; task #167).
+^src/kernel/src/rust_facade/
+
 # New conventions and the porting playbook.
 ^rust/README\.md$
 ^docs/brook/[Rr]ust

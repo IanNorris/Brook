@@ -588,6 +588,60 @@ class MergeQueueControls(unittest.TestCase):
         self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-sonnet-1"),
                             "no other-vendor APPROVE review receipt")
 
+    def claude_opus_task(self, name: str, tier: str = "hard") -> tuple[str, int, Path]:
+        """A task owned by claude-opus, with no receipt yet (tier hard needs one)."""
+        branch, task, worktree = self.task_branch(name, {"rust/X.rs": "pub fn x() {}\n"}, approve=False, tier=tier)
+        self.sql_write("UPDATE tasks SET owner=? WHERE id=?", ("claude-opus", task))
+        return branch, task, worktree
+
+    def test_opus_review_receipt_for_a_claude_opus_author_merges(self) -> None:
+        # 22-23 Dec (DECISIONS-rust.md): claude-opus-review reviews every Claude author.
+        branch, task, worktree = self.claude_opus_task("opus-author")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-opus-review", author="claude-opus")
+        result = self.queue(branch, task, PORTDB_AGENT="claude-opus")
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+
+    def test_claude_opus_with_its_own_receipt_is_refused(self) -> None:
+        branch, task, worktree = self.claude_opus_task("opus-self")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-opus", author="claude-opus")
+        self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-opus"),
+                            "no other-vendor APPROVE review receipt")
+        self.assertFalse(self.trace.exists())  # refused before the gate ran
+
+    def test_claude_opus_review_reviewing_itself_is_refused(self) -> None:
+        branch, task, worktree = self.claude_opus_task("opus-review-self")
+        self.sql_write("UPDATE tasks SET owner=? WHERE id=?", ("claude-opus-review", task))
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-opus-review",
+                     author="claude-opus-review")
+        self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-opus-review"),
+                            "no other-vendor APPROVE review receipt")
+        self.assertFalse(self.trace.exists())  # refused before the gate ran
+
+    def test_missing_receipt_is_refused_before_the_gate(self) -> None:
+        # The pre-gate check: a task with no receipt never reaches the (stub) gate.
+        branch, task, _ = self.claude_opus_task("opus-missing")
+        self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-opus"),
+                            "no other-vendor APPROVE review receipt")
+        self.assertFalse(self.trace.exists())
+
+    def test_stale_receipt_is_refused_before_the_gate(self) -> None:
+        branch, task, worktree = self.claude_opus_task("opus-stale")
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"), reviewer="claude-opus-review", author="claude-opus")
+        self.commit(worktree, {"rust/X.rs": "pub fn x() { later(); }\n"}, f"after the review\n\nPort-Task: #{task}")
+        self.assert_refused(self.queue(branch, task, PORTDB_AGENT="claude-opus"),
+                            "no other-vendor APPROVE review receipt")
+        self.assertFalse(self.trace.exists())
+
+    def test_rust_facade_cut_needs_a_receipt_even_when_rote(self) -> None:
+        # Every cut edits a facade under rust_facade/, so a rote cut is on the review list (task #167).
+        branch, task, worktree = self.task_branch("facade-cut", {"src/kernel/src/rust_facade/Memory.h": "// cut\n"},
+                                                  approve=False, tier="rote")
+        self.assert_refused(self.queue(branch, task), "no other-vendor APPROVE review receipt")
+        self.assertFalse(self.trace.exists())
+        self.receipt(task, self.git(worktree, "rev-parse", "HEAD"))
+        result = self.queue(branch, task)
+        self.assertEqual(result.returncode, MergedExit, result.stdout + result.stderr)
+
     def test_approve_at_an_older_sha_is_refused(self) -> None:
         branch, task, worktree = self.task_branch("moved-on", {"rust/X.rs": "pub fn x() {}\n"})
         self.commit(worktree, {"rust/X.rs": "pub fn x() { unreviewed(); }\n"}, f"after the review\n\nPort-Task: #{task}")

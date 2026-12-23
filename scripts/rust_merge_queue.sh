@@ -13,14 +13,17 @@
 #      and commits without a "Port-Task: #<task>" trailer
 #   3. rebase the branch onto rust/integration in the warm queue worktree
 #      (build/rust-gate-queue) and check the rebased commits' identity again
-#   4. scripts/rust_gate.sh (full) on that exact rebased sha
-#   5. re-read the task in the port DB: still the caller's, in progress or in
-#      review, and an M(n+1) task only once tag rust-mN exists. An APPROVE
-#      receipt at the branch tip is needed for tiers hard, design and
-#      coordinator, for any change touching a path in
+#   4. re-read the task in the port DB before the gate (4a) and again after it (5):
+#      still the caller's, in progress or in review, and an M(n+1) task only once
+#      tag rust-mN exists. An APPROVE receipt at the branch tip is needed for tiers
+#      hard, design and coordinator, for any change touching a path in
 #      scripts/rust_review_paths.list, and for any change inside a parity test
 #      that declares deviations (scripts/check_parity_deviations.py, #118);
-#      other changes merge on the gate alone and go to the bulk-review ledger
+#      other changes merge on the gate alone and go to the bulk-review ledger.
+#      The receipt check accepts claude-opus-review for every Claude author
+#      (DECISIONS-rust.md, 22-23 Dec)
+#   4b. scripts/rust_gate.sh (full) on that exact rebased sha
+#   5. the same re-read, after the gate, because a task can change while it runs
 #   6. portdb gate-check on the candidate, immediately before the fast-forward
 #   7. git merge --ff-only of the tested sha
 #   8. portdb unsafe mark-merged; on failure alert and halt further merges
@@ -106,10 +109,9 @@ gate_require_identity "${QUEUE}" "the rebased candidate" "${BASE_SHA}..${CANDIDA
 gate_require_port_task "${QUEUE}" "${BASE_SHA}..${CANDIDATE_SHA}" "${TASK_IDS[@]}"
 gate_init_submodules
 
-# --- 4. The full gate on the exact candidate ---
-gate_run_full "${CANDIDATE_SHA}" "${BASE_SHA}"
-
-# --- 5. Re-read each task under the lock ---
+# --- 4. Receipts and task state, checked before AND after the gate ---
+# The check runs before the gate so a task with no receipt never costs a gate run. It
+# runs again after the gate because the task can change while the gate runs.
 # gate_fail inside $(...) only ends the subshell, so an unreadable list must stop us here.
 SENSITIVE_PATHS="$(gate_sensitive_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
 DEVIATION_PATHS="$(gate_deviation_paths "${BASE_SHA}" "${CANDIDATE_SHA}")" || exit 1
@@ -147,8 +149,12 @@ if needs_receipt:
         # while Codex is on fps-only work for quota.
         fable_review = reviewer == "claude-fable" and agent != "claude-fable"
         # Opus reviews Haiku-authored work: Ian, 17 Dec, for quota. Fable stays the sole unsafe approver.
-        opus_review = agent.startswith("claude-haiku-") and (
-            reviewer == "claude-coordinator" or reviewer.startswith("claude-opus"))
+        # Ian, 22-23 Dec (DECISIONS-rust.md, "22-23 Dec 2026: Opus reviews"): claude-opus-review reviews
+        # every Claude author, not only Haiku. Only that exact reviewer is added for the other Claude
+        # authors; a receipt from the author itself is still refused by the reviewer == agent test.
+        opus_review = (agent.startswith("claude-haiku-") and (
+            reviewer == "claude-coordinator" or reviewer.startswith("claude-opus"))) or (
+            agent.startswith("claude-") and reviewer == "claude-opus-review")
         if reviewer == agent or (vendor(reviewer) == vendor(agent) and not (fable_review or opus_review)):
             continue
         for line in (note.get("body") or "").splitlines():
@@ -180,6 +186,13 @@ esac
 TASK_TIER_OF["${TASK_ID}"]="${TASK_TIER}"
 TASK_NEEDS_RECEIPT_OF["${TASK_ID}"]="${NEEDS_RECEIPT}"
 }
+# Before the gate: the tip's receipts and the task's state, so a refusal costs no gate run.
+for task in "${TASK_IDS[@]}"; do recheck_task "${task}"; done
+
+# --- 4b. The full gate on the exact candidate ---
+gate_run_full "${CANDIDATE_SHA}" "${BASE_SHA}"
+
+# --- 5. After the gate: the task may have changed while it ran, so check again ---
 for task in "${TASK_IDS[@]}"; do recheck_task "${task}"; done
 
 # --- 6-8. gate-check, fast-forward, mark-merged ---
