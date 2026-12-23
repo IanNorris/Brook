@@ -1,21 +1,10 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "network_interface_view.h"
 
 namespace brook {
 // Native-endian Linux headers; IPv4 values contain network-order bytes.
-struct InterfaceView {
-    uint32_t index, flags, mtu, address, netmask;
-    uint16_t hardwareType;
-    uint8_t mac[6];
-    char name[16];
-    // Default gateway (network order) on this interface, or 0.
-    uint32_t gateway = 0;
-    // RFC 2863 operational state (IF_OPER_*): 0 unknown, 2 down, 6 up.
-    uint8_t operState = 0;
-    // Address came from DHCP (route protocol 16) rather than static setup.
-    bool dynamic = false;
-};
 struct RouteMessage { uint32_t length;uint16_t type,flags;uint32_t sequence,port; };
 static_assert(sizeof(RouteMessage)==16);
 struct RouteAddress { uint16_t family,pad;uint32_t port,groups; };
