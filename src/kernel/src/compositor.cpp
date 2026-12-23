@@ -8143,7 +8143,18 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                     DesktopLightNoteSiblingCheck(true,uint32_t(check));
                     return NvGlassSiblingErrno(check);
                 }
-            } else if (!(active&(1u<<head)) || !NvGlassDirectRetained(head,*client)) return -95;
+            } else {
+                // A busy display lock says nothing about the head, so it is a
+                // retry here too. As a refusal it threw away a finished frame
+                // and redrew both screens (RTX, 23 Dec 2026: 7 times a second).
+                const bool leaseActive=(active&(1u<<head))!=0;
+                const NvGlassSiblingCheck check=NvGlassDirectSiblingCheck(leaseActive,
+                    leaseActive ? NvGlassDirectRetained(head,*client) : NvGlassRetained::Stale);
+                if (check!=NvGlassSiblingCheck::Current) {
+                    DesktopLightNoteSiblingCheck(true,uint32_t(check));
+                    return NvGlassSiblingErrno(check);
+                }
+            }
             retained|=1u<<head;
         }
     }

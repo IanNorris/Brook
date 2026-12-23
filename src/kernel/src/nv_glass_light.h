@@ -54,6 +54,11 @@ constexpr NvGlassSiblingCheck ClassifySibling(bool routed, bool leaseActive, boo
          : retained == NvGlassRetained::Stale ? NvGlassSiblingCheck::Stale
          : NvGlassSiblingCheck::Current;
 }
+// The same for a head that scans the game's own buffer: only its lease and
+// that buffer matter, as no composed frame is expected on it.
+constexpr NvGlassSiblingCheck NvGlassDirectSiblingCheck(bool leaseActive, NvGlassRetained retained) {
+    return ClassifySibling(true, leaseActive, true, false, retained);
+}
 // The handoff's errno: only a definite mismatch is a refusal (the renderer
 // then composes everything); an unknown state is a retry.
 constexpr int64_t NvGlassSiblingErrno(NvGlassSiblingCheck c) {

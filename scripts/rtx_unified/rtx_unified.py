@@ -499,7 +499,8 @@ def renderer_tests(p, e):
          "-isystem", VK_HEADERS, "desktop_nv_body_test.c", "renderer.o", "graphics_image.o", "graphics_pass.o",
          "quad_pass.o", f"-L{VULKAN}", f"-Wl,-rpath,{VULKAN}:{GLIBC}", "-lvulkan", "-lm",
          "-o", binary], cwd=native, env=e)
-    for arguments in ([], ["--coarse-qa"], ["--light-sibling-qa"]):
+    head_glass = [["--head-glass-qa", path, place] for path in ("copied", "direct") for place in ("beside", "spanning")]
+    for arguments in ([], ["--coarse-qa"], ["--light-sibling-qa"], *head_glass):
         run([binary, *arguments], cwd=native, env=e)
     results["desktop_nv_body_test"] = "passed"
     run([binary, "--coarse-qa"], cwd=native, env=e)

@@ -1,0 +1,301 @@
+--- a/desktop_renderer.c
++++ b/desktop_renderer.c
+@@ -982,9 +982,11 @@
+         if((l->flags&BROOK_DESKTOP_LAYER_HAS_OPACITY) &&
+            (l->flags&BROOK_DESKTOP_LAYER_OPACITY_MASK)!=BROOK_DESKTOP_LAYER_OPACITY_MASK)s.buffer.fourcc=0;
+     }
+-    for(unsigned i=0;i<track->bodyDamage.count;++i){
+-        const struct DesktopDamageRect *r=&track->bodyDamage.rects[i];
+-        if(desktop_direct_overlaps(r->left,r->top,r->right-r->left,r->bottom-r->top,
++    /* The game hides a Glass body beneath it (its buffer must be opaque), so
++     * only its own and higher ones keep it from being shown on its own. */
++    for(unsigned i=dominant>0?(unsigned)dominant:0;i<layers->count;++i)if((track->bodyLayers>>i)&1u){
++        const struct BrookDesktopLayer *l=&layers->layers[i];
++        if(desktop_direct_overlaps(l->clientX,l->clientY,l->clientWidth,l->clientHeight,
+                                    originX,originY,width,height))++s.overlayBands;
+     }
+     for(uint32_t i=0;i<overlay->bands.count && i<BROOK_DESKTOP_OVERLAY_MAX_BANDS;++i){const struct BrookDesktopOverlayBand *b=&overlay->bands.bands[i];
+@@ -1919,7 +1921,7 @@
+         &frameEdges:NULL;
+     uint64_t blurKeys[BROOK_VK_MAX_LAYERS]={0};
+     const int blurEnabled=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR) && (pending || g_nvGlass) && ctx->quad;
+-    track->glassKey=track->shellShadowKey=track->rainKey=0;
++    track->glassKey=track->shellShadowKey=track->rainKey=0;track->bodyLayers=0;
+     track->glassDamage=track->bodyDamage=track->rainDamage=track->snowFootprint=(struct DesktopDamageSet){0};
+     track->shellShadowDamage=(struct DesktopDamageSet){0};
+     const int sharedOk=pending && ctx->quad && !getenv("BROOK_RENDER_TEST_BLOCKED_FENCE") && monotonic_ns()>=g_sharedLayersHoldNs;
+@@ -2083,6 +2085,7 @@
+             const struct QuadRect r={l->clientX,l->clientY,l->clientX+(int32_t)l->clientWidth,l->clientY+(int32_t)l->clientHeight};
+             const struct DesktopDamageRect damageRect={r.x0,r.y0,r.x1,r.y1};
+             desktop_damage_add(&track->bodyDamage,damageRect,width,height);
++            track->bodyLayers|=1u<<i;
+             desktop_damage_add(&footprint,damageRect,width,height);
+             const unsigned reserve=2*(layers.count-i)+4+BROOK_DESKTOP_OVERLAY_MAX_BANDS+1;
+             if(count+1+reserve<=BROOK_VK_MAX_LAYERS){
+@@ -2383,6 +2386,20 @@
+     desktop_overlay_damage(overlayBase,&frameOverlay,&footprint);
+     scene[2]=count;
+     const unsigned edgeCount=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)?0:frameEdges.count;
++    if(blur.count || edgeCount || bodyCount){
++        struct brook_outputs_header header={0};
++        struct brook_output_desc outputs[BROOK_OUTPUTS_MAX];
++        const long reported=brook_wm_get_outputs(&header,outputs,BROOK_OUTPUTS_MAX);
++        struct QuadRect heads[BROOK_OUTPUTS_MAX];
++        unsigned headCount=0;
++        for(long i=0;i<reported && i<BROOK_OUTPUTS_MAX;++i){
++            const struct brook_output_desc *o=&outputs[i];
++            if(o->flags&BROOK_OUTPUT_ENABLED)
++                heads[headCount++]=(struct QuadRect){o->x,o->y,o->x+(int32_t)o->width,o->y+(int32_t)o->height};
++        }
++        quad_backdrop_set_heads(&blur,heads,headCount);
++    }
++    _Static_assert(BROOK_OUTPUTS_MAX==QUAD_BACKDROP_HEADS,"one glass limit per output");
+     if((blur.count || edgeCount || bodyCount) &&
+        !quad_backdrop_layout_materials(&blur,scene,holes,blurKeys,frameEdges.tiles,edgeCount,bodyTiles,bodyCount)){
+         ++g_backdropSkips;
+--- a/desktop_track.h
++++ b/desktop_track.h
+@@ -46,6 +46,7 @@
+     uint32_t valid,width,height,count;
+     uint64_t display,backdrop;
+     uint64_t glassKey,shellShadowKey,rainKey;
++    uint32_t bodyLayers; /* layers with a Glass body, by index */
+     struct DesktopDamageSet glassDamage,shellShadowDamage,bodyDamage,rainDamage,snowFootprint;
+     struct DesktopTrackWindow windows[BROOK_DESKTOP_LAYER_LIMIT];
+ };
+--- a/quad_backdrop.h
++++ b/quad_backdrop.h
+@@ -8,7 +8,13 @@
+  * use different strengths. A tile's blur depth D (coarse cell G = 2^D
+  * desktop pixels) comes from the surface record's level. Its capture
+  * rectangle P is S padded by QUAD_BACKDROP_PAD_CELLS cells and snapped
+- * outward to the G grid, then clipped to the screen.
++ * outward to the G grid, then clipped to its screen.
++ *
++ * Monitors are separate panes: glass never samples a neighbouring monitor.
++ * With several (heads), a rectangle that spans a join becomes one tile per
++ * monitor, each captured only up to its own monitor's edge. Its inputs, key
++ * and so its damage follow the same limit: a game on one monitor cannot
++ * mark the glass on the next one as changed.
+  *
+  * Mip 0 holds P at 1/B (B = 2^base, normally 2): every texel is the exact
+  * premultiplied BxB box of the composited stack (coverage-weighted at layer
+@@ -31,12 +37,15 @@
+  * (placement, P and every sampled input) changes: a window dragged over
+  * static content recaptures once per G pixels of travel. Coordinates are
+  * desktop pixels unless named atlas. */
++enum { QUAD_BACKDROP_HEADS=4 }; /* BROOK_OUTPUTS_MAX */
+ enum {
+     QUAD_BACKDROP_WIDTH=2048, QUAD_BACKDROP_HEIGHT=2048, QUAD_BACKDROP_MIPS=6, QUAD_BACKDROP_TILES=24,
+     QUAD_BACKDROP_PAD_CELLS=4, QUAD_BACKDROP_ALIGN=1<<(QUAD_BACKDROP_MIPS-1), QUAD_BACKDROP_FINAL=1
+ };
+ struct QuadBackdropTile {
+-    struct QuadRect screen;   /* S: the glass rectangle */
++    struct QuadRect screen;   /* S: the glass rectangle, or its part on one monitor */
++    struct QuadRect material; /* the whole glass rectangle, which places the rain */
++    struct QuadRect limit;    /* the monitor(s) S is on: the capture stays inside */
+     struct QuadRect capture;  /* P: what mip 0 holds */
+     struct QuadRect atlas;    /* P's mip-0 texels: origin, then ceil(P/B) texels */
+     uint16_t layer,below,firstOccluder;
+@@ -52,6 +61,8 @@
+     uint64_t key,damageKey;
+     uint8_t used[BROOK_VK_MAX_LAYERS],chromeClass[BROOK_VK_MAX_LAYERS];
+     struct QuadBackdropTile tiles[QUAD_BACKDROP_TILES];
++    unsigned headCount;       /* 0: the desktop is one monitor */
++    struct QuadRect heads[QUAD_BACKDROP_HEADS];
+ };
+ /* Theme strengths (brook_appearance_blur_strength): Light 2, Moderate 8,
+  * Heavy 16. The result is close to a Gaussian with sigma about G: 15, 31
+@@ -110,13 +121,13 @@
+     const int32_t g=1<<depth;
+     return quad_backdrop_ceil(size+2*QUAD_BACKDROP_PAD_CELLS*g+g-1,g);
+ }
+-/* S padded and snapped to the coarse grid, within the screen. */
+-static inline struct QuadRect quad_backdrop_capture(struct QuadRect s,unsigned depth,uint32_t width,uint32_t height)
++/* S padded and snapped to the coarse grid, within limit. */
++static inline struct QuadRect quad_backdrop_capture(struct QuadRect s,unsigned depth,struct QuadRect limit)
+ {
+     const int32_t g=1<<depth,pad=QUAD_BACKDROP_PAD_CELLS*g;
+     const int32_t x=quad_backdrop_floor(s.x0-pad,g),y=quad_backdrop_floor(s.y0-pad,g);
+     const struct QuadRect p={x,y,x+quad_backdrop_span(s.x1-s.x0,depth),y+quad_backdrop_span(s.y1-s.y0,depth)};
+-    return quad_rect_intersect(p,(struct QuadRect){0,0,(int32_t)width,(int32_t)height});
++    return quad_rect_intersect(p,limit);
+ }
+ 
+ /* Mip-0 texels reserved for a tile of S: P's unclipped span, so the
+@@ -151,7 +162,7 @@
+     if(next.x+w>QUAD_BACKDROP_WIDTH){next.x=0;next.y+=next.band;next.band=0;}
+     if(next.y+h>QUAD_BACKDROP_HEIGHT)return 0;
+     t->base=(uint8_t)base;t->mips=(uint8_t)(t->depth-base);
+-    t->capture=quad_backdrop_capture(t->screen,t->depth,width,height);
++    t->capture=quad_backdrop_capture(t->screen,t->depth,t->limit);
+     const int32_t b=1<<base;
+     t->atlas=(struct QuadRect){(int32_t)next.x,(int32_t)next.y,
+         (int32_t)next.x+(t->capture.x1-t->capture.x0+b-1)/b,
+@@ -160,15 +171,18 @@
+     *s=next;
+     return 1;
+ }
+-static inline int quad_backdrop_pack(struct QuadBackdrop *p,uint32_t width,uint32_t height,
+-                                     unsigned base,struct QuadBackdropShelf *shelf)
++/* A higher opaque layer hides all of the tile. */
++static inline int quad_backdrop_covered(const struct QuadBackdropTile *t,const uint32_t *scene,const struct QuadRect *holes)
+ {
+-    *shelf=(struct QuadBackdropShelf){0};
+-    for(unsigned i=0;i<p->count;++i)
+-        if(!quad_backdrop_place(shelf,&p->tiles[i],width,height,base))return 0;
+-    return 1;
++    const unsigned first=t->firstOccluder>t->layer+1u?t->firstOccluder:t->layer+1u;
++    for(unsigned top=first;top<scene[2];++top){
++        const uint32_t *higher=quad_backdrop_layer(scene,top);
++        if(quad_layer_replaces(higher) &&
++           quad_rect_contains(quad_layer_bounds(higher,scene[0],scene[1]),t->screen) &&
++           (!holes || quad_rect_empty(quad_rect_intersect(holes[top],t->screen))))return 1;
++    }
++    return 0;
+ }
+-
+ /* Ignore hidden or off-output rectangles. Negative means the record is
+  * malformed (the primary plan retains its original fail-closed behavior). */
+ static inline int quad_backdrop_visible(struct QuadBackdropTile *t,const uint32_t *scene,
+@@ -181,15 +195,84 @@
+     const uint32_t *own=quad_backdrop_layer(scene,t->layer);
+     t->screen=quad_rect_intersect(t->screen,quad_layer_bounds(own,scene[0],scene[1]));
+     if(quad_rect_empty(t->screen))return 0;
+-    const unsigned first=t->firstOccluder>t->layer+1u?t->firstOccluder:t->layer+1u;
+-    for(unsigned top=first;top<scene[2];++top){
+-        const uint32_t *higher=quad_backdrop_layer(scene,top);
+-        if(quad_layer_replaces(higher) &&
+-           quad_rect_contains(quad_layer_bounds(higher,scene[0],scene[1]),t->screen) &&
+-           (!holes || quad_rect_empty(quad_rect_intersect(holes[top],t->screen))))return 0;
+-    }
++    t->material=t->screen;
++    if(quad_backdrop_covered(t,scene,holes))return 0;
+     return quad_layer_replaces(own)?-1:1;
+ }
++/* The monitors of the desktop, for the next layout. Mirrored (overlapping)
++ * monitors have no join between them: the desktop then counts as one. */
++static inline void quad_backdrop_set_heads(struct QuadBackdrop *p,const struct QuadRect *heads,unsigned count)
++{
++    p->headCount=0;
++    if(count>QUAD_BACKDROP_HEADS)return;
++    for(unsigned i=0;i<count;++i)for(unsigned j=0;j<i;++j)
++        if(!quad_rect_empty(quad_rect_intersect(heads[i],heads[j])))return;
++    for(unsigned i=0;i<count;++i)if(!quad_rect_empty(heads[i]))p->heads[p->headCount++]=heads[i];
++}
++/* Write t's visible part on each monitor, each limited to that monitor.
++ * whole: keep a spanning rectangle in one tile, limited to the monitors it
++ * touches (used when the atlas has no room for the parts). Returns the
++ * number of tiles written, at most QUAD_BACKDROP_HEADS. */
++static inline unsigned quad_backdrop_parts(const struct QuadBackdrop *p,const uint32_t *scene,const struct QuadRect *holes,
++                                           const struct QuadBackdropTile *t,int whole,
++                                           struct QuadBackdropTile out[QUAD_BACKDROP_HEADS])
++{
++    const struct QuadRect desktop={0,0,(int32_t)scene[0],(int32_t)scene[1]};
++    struct QuadRect touched={0};
++    unsigned n=0,on=0;
++    for(unsigned h=0;h<p->headCount;++h){
++        const struct QuadRect head=quad_rect_intersect(p->heads[h],desktop);
++        struct QuadBackdropTile part=*t;
++        part.screen=quad_rect_intersect(t->screen,head);
++        if(quad_rect_empty(part.screen))continue;
++        part.limit=head;
++        if(on++){
++            if(head.x0<touched.x0)touched.x0=head.x0;
++            if(head.y0<touched.y0)touched.y0=head.y0;
++            if(head.x1>touched.x1)touched.x1=head.x1;
++            if(head.y1>touched.y1)touched.y1=head.y1;
++        }else touched=head;
++        if(!quad_backdrop_covered(&part,scene,holes))out[n++]=part;
++    }
++    if(on && (!whole || on==1))return n;
++    out[0]=*t;out[0].limit=on?touched:desktop;
++    return 1;
++}
++
++/* Pack the primary rectangles, split at the joins unless whole. */
++static inline int quad_backdrop_pack(struct QuadBackdrop *p,const uint32_t *scene,const struct QuadRect *holes,
++                                     const struct QuadBackdropTile *primary,unsigned count,int whole,
++                                     unsigned base,struct QuadBackdropShelf *shelf)
++{
++    *shelf=(struct QuadBackdropShelf){0};p->count=0;
++    for(unsigned i=0;i<count;++i){
++        struct QuadBackdropTile parts[QUAD_BACKDROP_HEADS];
++        const unsigned n=quad_backdrop_parts(p,scene,holes,&primary[i],whole,parts);
++        if(p->count+n>QUAD_BACKDROP_TILES)return 0;
++        for(unsigned k=0;k<n;++k){
++            if(!quad_backdrop_place(shelf,&parts[k],scene[0],scene[1],base))return 0;
++            p->tiles[p->count++]=parts[k];
++        }
++    }
++    return 1;
++}
++/* Add an optional rectangle with all its parts, or nothing. */
++static inline void quad_backdrop_place_optional(struct QuadBackdrop *p,const uint32_t *scene,const struct QuadRect *holes,
++                                                const struct QuadBackdropTile *t,unsigned base,struct QuadBackdropShelf *shelf)
++{
++    for(int whole=0;whole<=1;++whole){
++        struct QuadBackdropTile parts[QUAD_BACKDROP_HEADS];
++        const unsigned n=quad_backdrop_parts(p,scene,holes,t,whole,parts);
++        struct QuadBackdropShelf next=*shelf;
++        unsigned placed=0;
++        while(placed<n && p->count+n<=QUAD_BACKDROP_TILES &&
++              quad_backdrop_place(&next,&parts[placed],scene[0],scene[1],base))++placed;
++        if(placed<n)continue;
++        for(unsigned k=0;k<n;++k)p->tiles[p->count++]=parts[k];
++        *shelf=next;
++        return;
++    }
++}
+ 
+ static inline int quad_backdrop_overlaps(const struct QuadBackdrop *p,unsigned count,
+                                          const struct QuadBackdropTile *tile)
+@@ -221,27 +304,27 @@
+     /* Pack primary Glass before edges. Never lower the capture resolution or
+      * move a titlebar, taskbar or popup to accommodate an optional edge. */
+     struct QuadBackdropShelf shelf;
++    struct QuadBackdropTile primary[QUAD_BACKDROP_TILES];
++    const unsigned primaryCount=p->count;
++    memcpy(primary,p->tiles,primaryCount*sizeof(primary[0]));
+     unsigned base=1;
+-    if(!quad_backdrop_pack(p,scene[0],scene[1],base,&shelf)){
+-        ++base;
+-        if(!quad_backdrop_pack(p,scene[0],scene[1],base,&shelf))goto fail;
+-    }
++    while(!quad_backdrop_pack(p,scene,holes,primary,primaryCount,0,base,&shelf) &&
++          !quad_backdrop_pack(p,scene,holes,primary,primaryCount,1,base,&shelf))
++        if(++base>2)goto fail;
+     // Prefer the topmost visible windows when there is leftover space.
+     for(unsigned i=edgeCount;i>0 && p->count<QUAD_BACKDROP_TILES;--i){
+         struct QuadBackdropTile t=edges[i-1];
+         if(quad_backdrop_visible(&t,scene,holes)<=0 ||
+            (holes && !quad_rect_empty(quad_rect_intersect(holes[t.layer],t.screen))) ||
+-           quad_backdrop_overlaps(p,p->count,&t) ||
+-           !quad_backdrop_place(&shelf,&t,scene[0],scene[1],base))continue;
+-        p->tiles[p->count++]=t;
++           quad_backdrop_overlaps(p,p->count,&t))continue;
++        quad_backdrop_place_optional(p,scene,holes,&t,base,&shelf);
+     }
+     /* Bodies use only the space left by shell and chrome, frontmost first. */
+     for(unsigned i=bodyCount;i>0 && p->count<QUAD_BACKDROP_TILES;--i){
+         struct QuadBackdropTile t=bodies[i-1];
+         if(quad_backdrop_visible(&t,scene,holes)<=0 ||
+-           quad_backdrop_overlaps(p,p->count,&t) ||
+-           !quad_backdrop_place(&shelf,&t,scene[0],scene[1],base))continue;
+-        p->tiles[p->count++]=t;
++           quad_backdrop_overlaps(p,p->count,&t))continue;
++        quad_backdrop_place_optional(p,scene,holes,&t,base,&shelf);
+     }
+     if(!p->count)return 1;
+     const uint64_t seed=quad_backdrop_mix(quad_backdrop_mix(UINT64_C(14695981039346656037),scene[0]),scene[1]);
+--- a/quad_pass.c
++++ b/quad_pass.c
+@@ -1011,7 +1011,7 @@
+         (glass?(p->rainTune[3]&255u)<<16:0u)),
+         .rainTune={glass?p->rainTune[0]:0u,glass?p->rainTune[1]:0u},
+         .screen=glass?(struct QuadRect){glass->capture.x0,glass->capture.y0,
+-            quad_pack16(glass->screen.x0,glass->screen.x1),quad_pack16(glass->screen.y0,glass->screen.y1)}:(struct QuadRect){0},
++            quad_pack16(glass->material.x0,glass->material.x1),quad_pack16(glass->material.y0,glass->material.y1)}:(struct QuadRect){0},
+         .atlas=glass?atlas_level_rect(glass,QUAD_BACKDROP_FINAL):(struct QuadRect){0},
+         .radius=glass?1u<<(glass->base+QUAD_BACKDROP_FINAL):0u,
+         .rainTime=glass?p->rainTime:0.0f,.rainIntensity=glass && !glass->rainDisabled?p->rainDraw:0.0f,

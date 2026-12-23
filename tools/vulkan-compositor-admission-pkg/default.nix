@@ -3,7 +3,7 @@
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
 let base = import ../vulkan-compositor-pkg/default.nix { inherit pkgs; };
 in base.overrideAttrs (old: {
-  patches = (old.patches or []) ++ [ ./desktop-renderer-admission.patch ./desktop-renderer-upload.patch ./desktop-renderer-regional.patch ./desktop-renderer-sibling.patch ./desktop-renderer-body-match.patch ];
+  patches = (old.patches or []) ++ [ ./desktop-renderer-admission.patch ./desktop-renderer-upload.patch ./desktop-renderer-regional.patch ./desktop-renderer-sibling.patch ./desktop-renderer-body-match.patch ./desktop-renderer-head-glass.patch ];
   postPatch = (old.postPatch or "") + ''
     cp ${./desktop_nv_body_test.c} desktop_nv_body_test.c
   '';
@@ -12,6 +12,11 @@ in base.overrideAttrs (old: {
     ./brook-desktop-nv-body-test
     ./brook-desktop-nv-body-test --coarse-qa
     ./brook-desktop-nv-body-test --light-sibling-qa
+    for path in copied direct; do
+      for place in beside spanning; do
+        ./brook-desktop-nv-body-test --head-glass-qa $path $place
+      done
+    done
   '';
   installPhase = old.installPhase + ''
     cp brook-desktop-nv-body-test $out/bin/

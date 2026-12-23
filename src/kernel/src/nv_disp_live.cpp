@@ -3432,9 +3432,10 @@ NvGlassRetained NvGlassHeadPresentable(uint32_t head) {
     return ready ? NvGlassRetained::Current : NvGlassRetained::Stale;
 }
 
-bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {
+NvGlassRetained NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {
+    if (head>=NvGlassHeads || !client.offer) return NvGlassRetained::Stale;
     NvAuxLock* lock=NvAuxSharedLock();
-    if (head>=NvGlassHeads || !client.offer || !NvAuxTryAcquire(lock)) return false;
+    if (!NvAuxTryAcquire(lock)) return NvGlassRetained::Busy;
     const auto& f=g_driver.f[head];
     bool active=false;
     if (g_directAdmission.Admit(client.owner,client.display) && DesktopNvRendererOwnedBy(client.owner) &&
@@ -3446,7 +3447,7 @@ bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {
         }
     }
     NvAuxRelease(lock);
-    return active;
+    return active ? NvGlassRetained::Current : NvGlassRetained::Stale;
 }
 
 int64_t NvGlassDirectStatus(uint64_t owner, ::BrookGpuNvDirectStatus& status) {

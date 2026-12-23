@@ -181,6 +181,12 @@ static void TestSiblingCheck() {
     assert(brook::NvGlassSiblingErrno(C::Busy) == -11);
     for (C c : {C::Unrouted, C::LeaseInactive, C::NoLeasedFrame, C::NeedsRepair, C::Stale})
         assert(brook::NvGlassSiblingErrno(c) == -95);
+    // Direct scanout beside a composed head: the same rule. A busy lock was a
+    // refusal here, which redrew both screens for each lost try.
+    assert(brook::NvGlassSiblingErrno(brook::NvGlassDirectSiblingCheck(true, R::Current)) == 0);
+    assert(brook::NvGlassSiblingErrno(brook::NvGlassDirectSiblingCheck(true, R::Busy)) == -11);
+    assert(brook::NvGlassSiblingErrno(brook::NvGlassDirectSiblingCheck(true, R::Stale)) == -95);
+    assert(brook::NvGlassSiblingErrno(brook::NvGlassDirectSiblingCheck(false, R::Busy)) == -95);
     assert(!strcmp(brook::NvGlassSiblingCheckName(C::Busy), "lock_busy"));
     static_assert(uint32_t(C::Count) == 7);
 }

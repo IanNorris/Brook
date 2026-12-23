@@ -83,7 +83,7 @@ struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; bool full
 // The head can take Glass presents now (ready, not paused for a DP relink);
 // Busy when the display lock is contended.
 NvGlassRetained NvGlassHeadPresentable(uint32_t head);
-bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client);
+NvGlassRetained NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client);
 int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const OutputRect& rect,
                              const NvGlassClientUpdate& client, uint64_t epoch);
 int64_t NvGlassDirectStatus(uint64_t owner, struct ::BrookGpuNvDirectStatus& status);

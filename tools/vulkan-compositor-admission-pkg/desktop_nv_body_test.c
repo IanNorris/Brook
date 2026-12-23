@@ -32,6 +32,7 @@ int body_test_ioctl(int fd,unsigned long request,...);
 #define brook_vk_quad_pass_gpu_timestamp_ns test_gpu_timestamp
 #define brook_vk_quad_pass_rain_applied test_rain_applied
 #include "desktop_renderer.c"
+#include "quad_backdrop_reference.h"
 #undef ioctl
 #undef syscall
 #undef main
@@ -39,6 +40,9 @@ int body_test_ioctl(int fd,unsigned long request,...);
 enum { W=640,H=384,CW=128,CH=96,CX=40,CY=40, CHROME_W=136, CHROME_H=112,
        CHROME_ALLOC=(CHROME_W*CHROME_H*4+4095)&~4095, WIDE=7680,TALL=2160,LARGE_W=3000,LARGE_H=1200,
        HEAD_W=3840 };
+enum { GLASS_X=HEAD_W+400, GLASS_Y=600, GLASS_W=1000, GLASS_H=800, GLASS_PICTURE_ROWS=100,
+       TASKBAR_H=58, TASKBAR_LEVEL=8, GLASS_LEVEL=8,
+       WALLPAPER_LEFT=(int)0xffc00000, WALLPAPER_RIGHT=(int)0xff0000c0, GAME_COLOUR=(int)0xffc00000 };
 enum { GAME_WINDOW=1, SIBLING_WINDOW=2, GAME_INCARNATION=7, SIBLING_INCARNATION=9 };
 static struct {
     unsigned submissions, completed, presented, reports, admitted, lastMask;
@@ -60,6 +64,17 @@ static struct {
     uint64_t siblingGeneration;
     unsigned headCopies,siblingPresents;
     struct BrookGpuNvRect siblingRect;
+    /* Glass on head 1 beside the game: the taskbar and a window's Glass body. */
+    struct {
+        int on,game;                /* game: its window is on screen, fullscreen on head 0 */
+        int windowX,windowBelow;    /* windowBelow: the game is above the window */
+        unsigned composed;          /* presents of the whole desktop */
+        unsigned directPresents,siblingErrors;
+        int siblingErrno;
+        uint64_t offer,previousOffer;
+        unsigned copiesAtSubmit,directAtSubmit;
+        uint32_t taskbar,windowGlassLeft,windowGlassRight,windowPicture; /* reference pixels of the last draw */
+    } glass;
 } test;
 enum { BODY_GENERATION=3, BODY_INCARNATION=7 };
 static struct BrookDesktopBody body(void)
@@ -67,8 +82,27 @@ static struct BrookDesktopBody body(void)
     return (struct BrookDesktopBody){.window=1,.flags=BROOK_GLASS_BODY_MATERIAL,
         .incarnation=test.wrongIncarnation?BODY_INCARNATION+1:BODY_INCARNATION,.generation=BODY_GENERATION,.requestRevision=11,.x=CX,.y=CY,.width=CW,.height=CH};
 }
+static struct BrookDesktopBody glass_body(void)
+{
+    return (struct BrookDesktopBody){.window=SIBLING_WINDOW,.flags=BROOK_GLASS_BODY_MATERIAL,
+        .incarnation=SIBLING_INCARNATION,.generation=test.siblingGeneration,.requestRevision=1,
+        .x=test.glass.windowX,.y=GLASS_Y,.width=GLASS_W,.height=GLASS_H};
+}
 static void layer_query(struct BrookDesktopLayers *l)
 {
+    if(test.glass.on){
+        const struct BrookDesktopLayer game={.incarnation=GAME_INCARNATION,.generation=1,
+            .bytes=(uint64_t)HEAD_W*TALL*4,.window=GAME_WINDOW,.width=HEAD_W,.height=TALL,.stride=HEAD_W,
+            .clientWidth=HEAD_W,.clientHeight=TALL,.upscale=1};
+        const struct BrookDesktopLayer window={.incarnation=SIBLING_INCARNATION,.generation=test.siblingGeneration,
+            .bytes=(uint64_t)GLASS_W*GLASS_H*4,.window=SIBLING_WINDOW,.width=GLASS_W,.height=GLASS_H,.stride=GLASS_W,
+            .clientWidth=GLASS_W,.clientHeight=GLASS_H,.clientX=test.glass.windowX,.clientY=GLASS_Y,.upscale=1};
+        l->reserved=19|BROOK_DESKTOP_BODY_PRESENT;l->count=0;
+        if(test.glass.game && !test.glass.windowBelow)l->layers[l->count++]=game;
+        l->layers[l->count++]=window;
+        if(test.glass.game && test.glass.windowBelow)l->layers[l->count++]=game;
+        return;
+    }
     if(test.light){
         l->count=2;l->reserved=0;
         l->layers[0]=(struct BrookDesktopLayer){.incarnation=GAME_INCARNATION,.generation=1,
@@ -107,10 +141,12 @@ long body_test_syscall(long number,...)
             struct BrookDesktopBodies *b=(void*)l;
             assert(b->scene==19 && b->version==BROOK_DESKTOP_BODIES_VERSION);
             b->count=1;b->tint=0xff223344;b->opacity=144;b->radius=8;b->bodies[0]=body();
+            if(test.glass.on){b->tint=0xff000000;b->bodies[0]=glass_body();}
             return 0;}
         case BROOK_DESKTOP_RENDERER_CAPS:return a[4]&BROOK_DESKTOP_CAP_KNOWN;
         case BROOK_DESKTOP_BODIES_APPLIED:{
             const struct BrookDesktopBodies *b=(void*)l;
+            if(test.glass.on){test.reports=test.presented;return 0;}
             struct BrookDesktopBody expected=body();
             /* The kernel compares the report with what the window shows now. */
             expected.generation+=test.lateCommits;
@@ -122,7 +158,7 @@ long body_test_syscall(long number,...)
         case BROOK_DESKTOP_FOCUS_QUERY:
             if(test.light){*(struct BrookDesktopFocus*)l=(struct BrookDesktopFocus){
                 .version=BROOK_DESKTOP_FOCUS_VERSION,.window=GAME_WINDOW,.incarnation=GAME_INCARNATION,
-                .state=BROOK_WINDOW_STATE_FULLSCREEN|BROOK_WINDOW_STATE_VISIBLE,
+                .state=(test.glass.on && !test.glass.game?0:BROOK_WINDOW_STATE_FULLSCREEN)|BROOK_WINDOW_STATE_VISIBLE,
                 .policy=BROOK_DESKTOP_POLICY_FULLSCREEN_LIGHT};return 0;}
             assert(test.direct);*(struct BrookDesktopFocus*)l=(struct BrookDesktopFocus){
                 .version=BROOK_DESKTOP_FOCUS_VERSION,.window=1,.incarnation=7,.state=BROOK_WINDOW_STATE_FULLSCREEN};return 0;
@@ -144,6 +180,10 @@ long body_test_syscall(long number,...)
                     assert(c->pixels && c->capacity>=c->bytes);
                     if((a[4]&(1<<i)) && old.layers[i].generation==c->generation)c->flags|=BROOK_DESKTOP_LAYER_KEPT;
                     else ((uint32_t*)(uintptr_t)c->pixels)[0]=0xff000000u|(uint32_t)c->generation;
+                    /* The Glass window: an opaque picture strip, clear below it. */
+                    if(test.glass.on && c->window==SIBLING_WINDOW && !(c->flags&BROOK_DESKTOP_LAYER_KEPT))
+                        for(unsigned k=0;k<GLASS_W*GLASS_H;++k)
+                            ((uint32_t*)(uintptr_t)c->pixels)[k]=k<GLASS_W*GLASS_PICTURE_ROWS?0xff000000u|(uint32_t)c->generation:0;
                 }
                 return 0;
             }
@@ -214,7 +254,7 @@ long body_test_syscall(long number,...)
         return 1;
     }else if(number==BROOK_SYS_GPU_WINDOW_VALIDATE && (test.direct || test.light)){
         assert(a[1]==1 && a[2]==7);return 0;
-    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && a[0]==BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT){
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.direct && a[0]==BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT){
         const struct BrookGpuNvDirectPresent *p=(void*)a[1];
         assert(test.direct && p->head.copy.width==W && p->head.copy.height==H);
         ++test.directPresents;return 0;
@@ -222,6 +262,26 @@ long body_test_syscall(long number,...)
         const struct BrookGpuNvFullscreenHeadCopy *copy=(void*)a[1];
         assert(copy->output==0 && copy->baseline && copy->copy.window==GAME_WINDOW);
         ++test.headCopies;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.glass.on && a[0]==BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT){
+        const struct BrookGpuNvDirectPresent *direct=(void*)a[1];
+        assert(direct->head.output==0 && direct->offer);
+        test.glass.previousOffer=test.glass.offer;test.glass.offer=direct->offer;
+        ++test.glass.directPresents;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.glass.on && a[0]==BROOK_GPU_HANDOFF_NV_DIRECT_STATUS){
+        /* The newest buffer has reached the screen and older ones are free. */
+        struct BrookGpuNvDirectStatus *status=(void*)a[1];
+        *status=(struct BrookGpuNvDirectStatus){0};
+        status->heads[0].front=status->heads[0].held[0]=test.glass.offer;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.glass.on && a[0]==BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING){
+        const struct BrookGpuNvDirectSibling *sibling=(void*)a[1];
+        assert(sibling->output==0 && sibling->offer==test.glass.offer && sibling->regions.count==1 && sibling->regions.base);
+        if(test.glass.siblingErrors){--test.glass.siblingErrors;return errno=test.glass.siblingErrno,-1;}
+        test.siblingRect=sibling->regions.rects[0];
+        ++test.siblingPresents;++test.presented;return 0;
+    }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.glass.on &&
+             (a[0]==BROOK_GPU_HANDOFF_NV_PRESENT || a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||
+              a[0]==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS)){
+        ++test.glass.composed;++test.presented;return 0;
     }else if(number==BROOK_SYS_GPU_HANDOFF_CTL && test.light && a[0]==BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY_SIBLING){
         const struct BrookGpuNvDirectSibling *sibling=(void*)a[1];
         assert(sibling->output==0 && sibling->window==GAME_WINDOW && !sibling->offer);
@@ -264,13 +324,47 @@ void test_rain(BrookVkQuadPass *p,float t,float i){(void)p;(void)t;(void)i;}
 void test_rain_nudges(BrookVkQuadPass *p,const void *b,size_t n){(void)p;(void)b;(void)n;}
 int test_snow(BrookVkQuadPass *p,const struct SnowPassFrame *s){(void)p;assert(!s);return 1;}
 int test_source_modifiers(BrookVkQuadPass *p,const uint64_t *m,size_t n){(void)p;(void)m;(void)n;return 1;}
+/* The blurred backdrop behind a Glass pixel, before the material's tint. */
+static uint32_t glass_backdrop_pixel(const struct QuadBackdropRef *reference,const struct QuadBackdrop *glass,int32_t x,int32_t y)
+{
+    for(unsigned t=0;t<glass->count;++t){
+        const struct QuadRect s=glass->tiles[t].screen;
+        if(x>=s.x0 && x<s.x1 && y>=s.y0 && y<s.y1)return quad_backdrop_ref_backdrop(reference,glass,t,x,y);
+    }
+    return 0;
+}
+/* What the frame shows, from the CPU reference of the real Glass plan. */
+static void glass_reference_pixels(const uint32_t *scene,const struct BrookVkQuadSource *sources,size_t count,
+                                   const struct QuadBackdrop *glass,const struct QuadRect *holes)
+{
+    const uint32_t *pixels[BROOK_VK_MAX_LAYERS]={0};
+    for(size_t i=0;i<count;++i){
+        void *map=mmap(NULL,sources[i].buffer.allocationBytes,PROT_READ,MAP_SHARED,sources[i].buffer.fd,0);
+        assert(map!=MAP_FAILED);pixels[i]=map;
+    }
+    static struct QuadBackdropRef reference;
+    assert(quad_backdrop_ref_build(&reference,glass,scene,pixels,holes));
+#define PIXEL(x,y) quad_backdrop_reference_pixel(&reference,glass,scene,pixels,(x),(y))
+    test.glass.taskbar=glass_backdrop_pixel(&reference,glass,HEAD_W,TALL-TASKBAR_H/2);
+    test.glass.windowGlassLeft=glass_backdrop_pixel(&reference,glass,HEAD_W-1,GLASS_Y+GLASS_H/2);
+    test.glass.windowGlassRight=glass_backdrop_pixel(&reference,glass,HEAD_W,GLASS_Y+GLASS_H/2);
+    test.glass.windowPicture=PIXEL(test.glass.windowX+GLASS_W-1,GLASS_Y);
+#undef PIXEL
+    quad_backdrop_ref_free(&reference);
+    for(size_t i=0;i<count;++i)assert(!munmap((void*)(uintptr_t)pixels[i],sources[i].buffer.allocationBytes));
+}
 BrookVkResult test_submit(BrookVkQuadPass *p,const uint32_t *scene,size_t words,
     const struct BrookVkQuadSource *sources,size_t count,const struct BrookVkQuadSource *output,
     const struct QuadPlan *plan,const struct QuadBackdrop *glass,const struct QuadRect *holes,
     const struct BrookVkQuadSnapshot *snapshots)
 {
-    (void)p;(void)words;(void)output;(void)holes;
+    (void)p;(void)words;(void)output;
     ++test.submissions;test.tiles=test.bodyDraws=0;
+    if(test.glass.on){
+        test.glass.copiesAtSubmit=test.headCopies;test.glass.directAtSubmit=test.glass.directPresents;
+        glass_reference_pixels(scene,sources,count,glass,holes);
+        return BROOK_VK_PENDING;
+    }
     if(test.large){
         assert(plan->regionCount==test.expectedRegions && plan->damagePixels==test.expectedArea);
         assert(!glass->count);
@@ -389,9 +483,17 @@ static void light_game_commit(uint64_t commit)
     struct DesktopGpuOffer *offer=NULL;
     for(unsigned i=0;i<DESKTOP_GPU_OFFERS && !offer;++i)if(!g_gpuChannel.offers[i].state)offer=&g_gpuChannel.offers[i];
     assert(offer);
-    offer->state=1;offer->buffer=memfd_create("light-offer",MFD_CLOEXEC);
+    static int picture=-1;
+    if(picture<0){
+        picture=memfd_create("light-offer",MFD_CLOEXEC);
+        assert(picture>=0 && !ftruncate(picture,HEAD_W*TALL*4));
+        uint32_t *map=mmap(NULL,HEAD_W*TALL*4,PROT_READ|PROT_WRITE,MAP_SHARED,picture,0);
+        assert(map!=MAP_FAILED);
+        for(unsigned i=0;i<HEAD_W*TALL;++i)map[i]=(uint32_t)GAME_COLOUR;
+        assert(!munmap(map,HEAD_W*TALL*4));
+    }
+    offer->state=1;offer->buffer=dup(picture);
     offer->fence=eventfd(1,EFD_CLOEXEC);assert(offer->buffer>=0 && offer->fence>=0);
-    assert(!ftruncate(offer->buffer,HEAD_W*TALL*4));
     offer->packet=(struct BrookGpuWindowPacket){.version=BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,
         .identity={.window=GAME_WINDOW,.incarnation=GAME_INCARNATION,.commit=commit,.device=1,.inode=commit},
         .width=HEAD_W,.height=TALL,.stride=HEAD_W,.words=HEAD_W*TALL,.fourcc=0x34325258};
@@ -459,8 +561,110 @@ static int light_sibling_test(void)
     puts("HOST_NV_LIGHT_SIBLING_PASS window change drawn with and without a game commit in the same frame");
     return 0;
 }
+/* Glass beside a fullscreen game (RTX, 23 Dec 2026). Each game picture used to
+ * mark the Glass on the other screen as changed, because the taskbar's blur
+ * reached over the join. arguments: direct: the game is scanned out from its
+ * own buffer; otherwise it is copied. spanning: the window lies across the join. */
+enum { GAME_PICTURES=20 };
+static int head_glass_test(int direct,int spanning)
+{
+    static struct RenderContext ctx;
+    static struct QuadPlan plan;
+    static struct DesktopTrackState track,displayed;
+    static unsigned renderer,quad;
+    context_init(&ctx);
+    ctx.renderer=(void*)&renderer;ctx.quad=(void*)&quad;ctx.plan=&plan;ctx.track=&track;g_trackDisplayed=&displayed;
+    ctx.width=WIDE;ctx.height=TALL;ctx.output=memfd_create("head-glass-output",MFD_CLOEXEC);
+    ctx.outputBytes=WIDE*TALL*4;assert(ctx.output>=0 && !ftruncate(ctx.output,ctx.outputBytes));
+    held_source(&ctx.background,(WIDE*TALL*4+4095)&~4095);
+    for(unsigned y=0;y<TALL;++y)for(unsigned x=0;x<WIDE;++x)
+        ((uint32_t*)ctx.background.map)[y*WIDE+x]=(uint32_t)(x<HEAD_W?WALLPAPER_LEFT:WALLPAPER_RIGHT);
+    for(unsigned i=0;i<2;++i){
+        held_source(&ctx.client[i],(HEAD_W*TALL*4+4095)&~4095);ctx.client[i].serial=i+1;
+        held_source(&ctx.body[i],4096);
+    }
+    ctx.backdropIdentity=(struct BackdropIdentity){5,2,WIDE*TALL*4,WIDE,TALL};
+    /* The taskbar of head 1, clear so that only its Glass shows. */
+    ctx.overlayGeneration=1;ctx.overlayWidth=WIDE;ctx.overlayHeight=TALL;
+    ctx.overlayBands.count=1;ctx.overlayBands.bands[0]=(struct BrookDesktopOverlayBand){HEAD_W,TALL-TASKBAR_H,HEAD_W,TASKBAR_H};
+    held_source(&ctx.overlay[0],(HEAD_W*TASKBAR_H*4+4095)&~4095);
+    for(unsigned i=0;i<HEAD_W*TASKBAR_H;++i)((uint32_t*)ctx.overlay[0].map)[i]=0x01000000u;
+    ctx.overlaySurfaces.count=1;ctx.overlaySurfaces.surfaces[0]=(struct BrookDesktopSurface){
+        .kind=BROOK_DESKTOP_SURFACE_TASKBAR,.x=HEAD_W,.y=TALL-TASKBAR_H,.width=HEAD_W,.height=TASKBAR_H,
+        .material=BROOK_DESKTOP_MATERIAL_GLASS,.level=TASKBAR_LEVEL,.opacity=255};
+    g_gpuChannel.listener=g_gpuChannel.peer=-1;
+    g_nvGlass=1;g_trackDamage=1;g_nvRegionalDraw=1;g_nvRegionalRects=1;g_focusSupported=1;
+    g_clientKeep=1;g_chromeKeep=0;g_snowRequested=0;g_backdropBlur=1;
+    glass_rain_init(&g_rain,0,0);
+    test.large=test.light=test.glass.on=1;
+    test.glass.windowX=spanning?HEAD_W-GLASS_W/2:GLASS_X;test.glass.windowBelow=spanning;
+    uint32_t visible=0;uint64_t presented=0,commit=100;
+#define GLASS_FRAME() render_frame(-1,&ctx,&visible,&presented,NULL,0,0,1,NULL)
+    enum { RED_SHIFT=16, CHANNEL=255 };
+#define RED(pixel) ((pixel)>>RED_SHIFT&CHANNEL)
+#define BLUE(pixel) ((pixel)&CHANNEL)
+    /* The whole desktop without the game: Glass shows only its own screen. */
+    test.siblingGeneration=1;
+    assert(!GLASS_FRAME() && test.glass.composed==1);
+    printf("glass at the join: taskbar %08x, window left %08x right %08x\n",
+           test.glass.taskbar,test.glass.windowGlassLeft,test.glass.windowGlassRight);
+    assert(!RED(test.glass.taskbar) && BLUE(test.glass.taskbar));
+    if(spanning){
+        assert(RED(test.glass.windowGlassLeft) && !BLUE(test.glass.windowGlassLeft));
+        assert(BLUE(test.glass.windowGlassRight) && !RED(test.glass.windowGlassRight));
+    }
+    /* The game goes fullscreen on head 0. The first frames settle the baseline. */
+    test.glass.game=1;g_nvDirectScanout=direct;
+    enum { SETTLE_PICTURES=3 };
+    for(unsigned i=0;i<SETTLE_PICTURES;++i){light_game_commit(++commit);assert(!GLASS_FRAME());}
+    const unsigned submissions=test.submissions,composed=test.glass.composed;
+    unsigned shown=test.headCopies+test.glass.directPresents,siblings=test.siblingPresents;
+    for(unsigned i=0;i<GAME_PICTURES;++i){light_game_commit(++commit);assert(!GLASS_FRAME());}
+    printf("%s, window %s: %u game pictures shown, %u head 1 draws, %u whole desktop draws\n",
+           direct?"direct":"copied",spanning?"across the join":"on head 1",
+           test.headCopies+test.glass.directPresents-shown,test.siblingPresents-siblings,test.glass.composed-composed);
+    assert(test.headCopies+test.glass.directPresents==shown+GAME_PICTURES);
+    assert(test.submissions==submissions && test.siblingPresents==siblings && test.glass.composed==composed);
+    /* One real change, in the same frame as a game picture. */
+    shown=test.headCopies+test.glass.directPresents;
+    light_game_commit(++commit);test.siblingGeneration=2;
+    assert(!GLASS_FRAME());
+    assert(test.siblingPresents==siblings+1 && test.submissions==submissions+1 && test.glass.composed==composed);
+    /* The game's picture was handed over before head 1's draw began. */
+    assert(test.glass.copiesAtSubmit+test.glass.directAtSubmit==shown+1);
+    const struct BrookGpuNvRect drawn=test.siblingRect;
+    const uint32_t windowLeft=spanning?HEAD_W:GLASS_X,windowRight=(uint32_t)test.glass.windowX+GLASS_W;
+    assert(drawn.x>=HEAD_W && drawn.x<=windowLeft && drawn.x+drawn.width>=windowRight &&
+           drawn.y<=GLASS_Y && drawn.y+drawn.height>=GLASS_Y+GLASS_H);
+    assert(test.glass.windowPicture==0xff000002u && !RED(test.glass.taskbar));
+    if(spanning)assert(BLUE(test.glass.windowGlassRight) && !RED(test.glass.windowGlassRight));
+    for(unsigned i=0;i<GAME_PICTURES;++i){light_game_commit(++commit);assert(!GLASS_FRAME());}
+    assert(test.siblingPresents==siblings+1 && test.submissions==submissions+1 && test.glass.composed==composed);
+    if(direct){
+        /* The display lock was busy twice: the same finished pixels are handed
+         * over again, with no second draw and no redraw of the whole desktop. */
+        test.glass.siblingErrors=2;test.glass.siblingErrno=EAGAIN;
+        light_game_commit(++commit);test.siblingGeneration=3;
+        assert(!GLASS_FRAME() && !test.glass.siblingErrors);
+        assert(test.siblingPresents==siblings+2 && test.submissions==submissions+2 && test.glass.composed==composed);
+        /* A real refusal still costs one draw of the whole desktop. */
+        test.glass.siblingErrors=1;test.glass.siblingErrno=EOPNOTSUPP;
+        light_game_commit(++commit);test.siblingGeneration=4;
+        assert(GLASS_FRAME()==2);
+        light_game_commit(++commit);
+        assert(!GLASS_FRAME() && test.glass.composed==composed+1 && test.glass.windowPicture==0xff000004u);
+    }
+#undef GLASS_FRAME
+#undef RED
+#undef BLUE
+    printf("HOST_NV_HEAD_GLASS_PASS %s, window %s\n",direct?"direct":"copied",spanning?"across the join":"on head 1");
+    return 0;
+}
 int main(int argc,char **argv)
 {
+    setvbuf(stdout,NULL,_IOLBF,0); /* keep the counts when a check aborts */
+    if(argc==4 && !strcmp(argv[1],"--head-glass-qa"))
+        return head_glass_test(!strcmp(argv[2],"direct"),!strcmp(argv[3],"spanning"));
     if(argc==2 && !strcmp(argv[1],"--light-sibling-qa"))return light_sibling_test();
     if(argc==2 && !strcmp(argv[1],"--coarse-qa"))return coarse_test();
     assert(argc==1);
