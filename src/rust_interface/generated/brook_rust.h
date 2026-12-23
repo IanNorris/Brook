@@ -1656,6 +1656,10 @@ typedef struct {
   bool valid;
 } BrookRustSmbiosEntryOutcome;
 
+/*
+ 515 bytes by value: a stated exception to the 256-byte guidance; the facade copies it once.
+ */
+typedef struct {
   uint8_t smbios_major;
   uint8_t smbios_minor;
   uint8_t bios_vendor[BrookRustDmiFieldBytes];
@@ -1666,6 +1670,7 @@ typedef struct {
   uint8_t product_version[BrookRustDmiFieldBytes];
   uint8_t board_vendor[BrookRustDmiFieldBytes];
   uint8_t board_name[BrookRustDmiFieldBytes];
+  bool valid;
 } BrookRustDmiInfoOutcome;
 
   uint32_t revision;

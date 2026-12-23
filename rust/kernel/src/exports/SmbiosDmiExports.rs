@@ -19,10 +19,10 @@ pub struct SmbiosEntryOutcome {
     pub valid: bool,
 }
 
+/// 515 bytes by value: a stated exception to the 256-byte guidance; the facade copies it once.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DmiInfoOutcome {
-    pub valid: bool,
     pub smbios_major: u8,
     pub smbios_minor: u8,
     pub bios_vendor: [u8; DmiFieldBytes],
@@ -33,7 +33,12 @@ pub struct DmiInfoOutcome {
     pub product_version: [u8; DmiFieldBytes],
     pub board_vendor: [u8; DmiFieldBytes],
     pub board_name: [u8; DmiFieldBytes],
+    pub valid: bool,
 }
+const DmiTextFieldCount: usize = 8;
+const DmiScalarFieldBytes: usize = 3;
+const _: () =
+    assert!(size_of::<DmiInfoOutcome>() == DmiTextFieldCount * DmiFieldBytes + DmiScalarFieldBytes);
 
 impl From<DmiInfo> for DmiInfoOutcome {
     fn from(info: DmiInfo) -> Self {

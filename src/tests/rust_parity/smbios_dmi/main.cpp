@@ -10,12 +10,44 @@ struct Rust {
     static bool Field(const char* value, const char* expected) { return brook::rust_facade::DmiFieldIs(value, expected); }
     static bool Revision(const char* value, uint32_t& revision) { return brook::rust_facade::DmiDellBiosRevision(value, revision); }
 };
+// Recompute the entry checksums exactly as Entry() does.
+void RepairEntry(Buffer& bytes, bool newer) {
+    if (newer) { Checksum(bytes, 0, bytes.size(), 5); return; }
+    Checksum(bytes, 0x10, 0x0f, 0x15);
+    Checksum(bytes, 0, bytes.size(), 4);
+}
 void Compare(brook::parity::ParityRun& run) {
     auto check = [&](const Case& c) { CHECK_PARITY(run, Inputs(c), Run<Cpp>(c), Run<Rust>(c)); };
     Edges(check);
+    // Live-only entry points: a zero table address and a length of 3 with valid checksums. The C++ keeps
+    // the decoded fields and returns false, which the golden capture does not include.
+    for (bool newer : {false, true}) {
+        const size_t addressStart = newer ? 0x10 : 0x18, addressEnd = newer ? 0x18 : 0x1c;
+        const size_t lengthField = newer ? 6 : 5;
+        Case zeroAddress; zeroAddress.function = Function::Entry; zeroAddress.bytes = Entry(newer);
+        for (size_t i = addressStart; i < addressEnd; ++i) zeroAddress.bytes[i] = 0;
+        RepairEntry(zeroAddress.bytes, newer);
+        check(zeroAddress);
+        Case shortLength; shortLength.function = Function::Entry; shortLength.bytes = Entry(newer);
+        shortLength.bytes[lengthField] = 3;
+        RepairEntry(shortLength.bytes, newer);
+        check(shortLength);
+    }
     brook::golden::SplitMix64 random(CorpusSeed + 1);
     const auto count = brook::parity::CaseCount();
-    for (uint64_t i = 0; i < count; ++i) check(RandomTable(random));
+    for (uint64_t i = 0; i < count; ++i) {
+        if (i % 4 == 3) {
+            // One changed byte in an entry point; the checksums are repaired half the time.
+            const bool newer = random.NextBelow(2) == 1;
+            Case entry; entry.function = Function::Entry; entry.bytes = Entry(newer);
+            const size_t at = size_t(random.NextBelow(entry.bytes.size()));
+            entry.bytes[at] ^= uint8_t(1 + random.NextBelow(255));
+            if (random.NextBelow(2) == 0) RepairEntry(entry.bytes, newer);
+            check(entry);
+        } else {
+            check(RandomTable(random));
+        }
+    }
 }
 Buffer ReadBuffer(brook::parity::RecordReader& reader) {
     const uint32_t length = reader.U32();
