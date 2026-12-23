@@ -493,8 +493,15 @@ void FormatResizableBarCapability(HwText& t, uint16_t off, Read& read) {
         t.str("    rebar bar");
         t.dec(control & PciResizableBarIndexMask);
         t.str(" current ");
-        t.size(uint64_t(1) << (PciResizableBarMinimumSizeShift +
-                               ((control >> PciByteBits) & PciResizableBarCurrentSizeMask)));
+        // The device controls this field. Values past the last defined size would shift by 64 or more,
+        // so they are printed raw.
+        const uint32_t currentSize = (control >> PciByteBits) & PciResizableBarCurrentSizeMask;
+        if (currentSize < uint32_t(PciResizableBarSizeBitCount)) {
+            t.size(uint64_t(1) << (PciResizableBarMinimumSizeShift + currentSize));
+        } else {
+            t.str("reserved ");
+            t.dec(currentSize);
+        }
         t.str(" supported_mask ");
         t.hx(supported);
         int lowBit = -1, highBit = -1;

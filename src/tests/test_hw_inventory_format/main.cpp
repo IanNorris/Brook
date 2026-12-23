@@ -1,5 +1,7 @@
 #include "../../kernel/src/hw_inventory_format.h"
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -128,8 +130,35 @@ static void TestPciExtendedCapabilities() {
     assert(space.reads == 6);
 }
 
+// The current-size field is the device's. 0 to 43 print the size (43 is 2^63 bytes, 8388608TB); 44 to 63
+// print the raw field, since no size is defined there and a shift of 64 or more is undefined.
+// The Release build defines NDEBUG, which turns assert into nothing, so this test states its checks itself.
+static void Require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "test_hw_inventory_format: %s\n", what);
+        std::abort();
+    }
+}
+
+static void TestResizableBarCurrentSizeFields() {
+    using namespace hw_inventory_detail;
+    for (unsigned field : {43u, 44u, 63u}) {
+        Space space;
+        space.d[0x104 / 4] = 0x3ff0;
+        space.d[0x108 / 4] = (1u << 5) | (field << 8);  // one bar, current size field in bits 8 to 13
+        char buffer[512];
+        HwText text(buffer, sizeof(buffer));
+        FormatResizableBarCapability(text, 0x100, space);
+        const std::string output(text.data(), text.length());
+        if (field == 43) Require(Has(output, " current 8388608TB supported_mask 0x3ff"), "field 43 is 2^63 bytes");
+        if (field == 44) Require(Has(output, " current reserved 44 supported_mask 0x3ff"), "field 44 is raw");
+        if (field == 63) Require(Has(output, " current reserved 63 supported_mask 0x3ff"), "field 63 is raw");
+    }
+}
+
 int main() {
     TestPciHeaderAndIdentity();
+    TestResizableBarCurrentSizeFields();
     TestPciBarsAndBridgeWindows();
     TestPciConventionalCapabilities();
     TestPciExtendedCapabilities();
