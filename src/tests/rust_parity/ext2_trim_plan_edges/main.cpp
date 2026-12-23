@@ -1,4 +1,4 @@
-// Declared difference (pending the #154 review receipt): an absent reserved-list pointer with
+// Declared difference (accepted in the #154 review): an absent reserved-list pointer with
 // nonzero count and no ranges is refused by the Rust boundary. C++ completes without submitting.
 // All other inputs, including all submitted bytes' SHA-256 digests, compare exactly.
 #include "TrimEdgesCorpus.h"

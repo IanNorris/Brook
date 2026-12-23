@@ -58,10 +58,11 @@ pub struct AhciCommandPlan {
     pub byte_count_minus_one: u32,
 }
 
-/// The all-zero plan the C++ planners start from.
+/// The README cap on a by-value value that crosses the FFI.
 const MaximumPlanBytes: usize = 256;
 const _: () = assert!(size_of::<AhciCommandPlan>() <= MaximumPlanBytes);
 
+/// The all-zero plan the C++ planners start from.
 pub const EmptyPlan: AhciCommandPlan = AhciCommandPlan {
     fis: [0; FisBytes],
     command_flags: 0,

@@ -55,11 +55,12 @@ pub(crate) const PciRegisterBits: u32 = 32;
 pub(crate) const PciRegisterBytes: u32 = 4;
 pub(crate) const PciByteMask: u32 = 0xff;
 pub(crate) const PciWordMask: u32 = 0xffff;
-/// Hex digits the formatter prints a 16-bit word with, a 24-bit class code, and a 12-bit extended
-/// capability offset.
+/// Hex digits the formatter prints a byte with, a function number, and a value without padding.
 pub(crate) const PciByteDigits: u32 = 2;
 pub(crate) const PciFunctionDigits: u32 = 1;
 pub(crate) const PciUnpaddedDigits: u32 = 0;
+/// Hex digits the formatter prints a 16-bit word with, a 24-bit class code, and a 12-bit extended
+/// capability offset.
 pub(crate) const PciWordDigits: u32 = 4;
 pub(crate) const PciClassDigits: u32 = 6;
 pub(crate) const PciExtendedOffsetDigits: u32 = 3;

@@ -1192,6 +1192,8 @@ typedef struct {
   uint32_t index;
 } BrookRustBrkvolExt2FormatCursor;
 
+typedef uint32_t BrookRustExt2BlockNumber;
+
 /*
  One step. On Write, the caller writes `count` blocks at `block` from the scratch at
  `data_offset_bytes`, then calls again with `cursor`. On Finished, `result` is the answer.
@@ -1199,7 +1201,10 @@ typedef struct {
 typedef struct {
   BrookRustBrkvolExt2FormatCursor cursor;
   BrookRustBrkvolExt2FormatAction action;
-  BrookRustLogicalBlockAddress block;
+  /*
+   Filesystem block (4096 bytes) of the write, not a 512-byte device sector.
+   */
+  BrookRustExt2BlockNumber block;
   BrookRustExt2BlockCount count;
   BrookRustByteCount data_offset_bytes;
   int32_t result;
@@ -1279,8 +1284,6 @@ typedef struct {
 } BrookRustExt2GeometryMakeResult;
 
 typedef uint32_t BrookRustExt2GroupNumber;
-
-typedef uint32_t BrookRustExt2BlockNumber;
 
 /*
  The free blocks of a group. When `succeeded` is false the fields are zero.

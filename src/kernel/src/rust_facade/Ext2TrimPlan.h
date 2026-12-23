@@ -53,8 +53,9 @@ inline bool Ext2TrimValidateGroup(const LargeExt2Geometry& geometry, TrimRange p
 
 // The scan reads the superblock (1024 bytes at byte 1024), then each group's descriptor and bitmap,
 // twice; the read trace is the original's. Zero-filling on entry also prepares the initially
-// unused buffers for the Rust loans. cryptvol.cpp supplies fresh scratch, consumes only the
-// read/emit callbacks and result, and frees it immediately; it never inspects untouched scratch.
+// unused buffers for the Rust loans. All three callers (cryptvol.cpp, ahci_system_volume.cpp and
+// usb_system.cpp) consume only the read/emit callbacks and the result, then free the scratch
+// without reading it.
 template<class Read, class Emit>
 Ext2TrimScanResult Ext2TrimScanClean(TrimRange partition, const uint8_t* uuid, uint32_t minBlocks,
                                      Ext2TrimScan& scratch, Read read, Emit emit) {

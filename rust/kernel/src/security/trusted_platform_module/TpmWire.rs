@@ -77,7 +77,7 @@ const Tpm2StartMethodOffset: usize = 48;
 const ControlBytes: usize = 8;
 const ByteBits: u32 = 8;
 
-/// TPM manufacturer, firmware, permanent and lockout properties Brook may read.
+/// TPM property ids, as the C++ `Property` enumerators.
 const ManufacturerProperty: u32 = 0x105;
 const Firmware1Property: u32 = 0x10b;
 const Firmware2Property: u32 = 0x10c;
@@ -87,6 +87,7 @@ const LockoutCounterProperty: u32 = 0x20e;
 const MaxAuthFailProperty: u32 = 0x20f;
 const LockoutIntervalProperty: u32 = 0x210;
 const LockoutRecoveryProperty: u32 = 0x211;
+/// The manufacturer, firmware, permanent and lockout properties Brook may read.
 const AllowedProperties: [u32; 9] = [
     ManufacturerProperty,
     Firmware1Property,

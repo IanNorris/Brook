@@ -18,7 +18,6 @@ use brook_shared::units::ByteCount::ByteCount;
 use brook_shared::units::Ext2BlockCount::Ext2BlockCount;
 use brook_shared::units::Ext2BlockNumber::Ext2BlockNumber;
 use brook_shared::units::Ext2GroupNumber::Ext2GroupNumber;
-use brook_shared::units::LogicalBlockAddress::LogicalBlockAddress;
 
 use super::BrkvolExt2Plan::{
     BackupSuperblockBlocks, BlockBytes, BlocksPerGroup, BrkvolExt2Layout, DirectoryCount,
@@ -83,7 +82,8 @@ pub enum BrkvolExt2FormatAction {
 pub struct BrkvolExt2FormatStep {
     pub cursor: BrkvolExt2FormatCursor,
     pub action: BrkvolExt2FormatAction,
-    pub block: LogicalBlockAddress,
+    /// Filesystem block (4096 bytes) of the write, not a 512-byte device sector.
+    pub block: Ext2BlockNumber,
     pub count: Ext2BlockCount,
     pub data_offset_bytes: ByteCount,
     pub result: i32,
@@ -696,7 +696,7 @@ fn next_step(
                 return BrkvolExt2FormatStep {
                     cursor: at,
                     action: BrkvolExt2FormatAction::Finished,
-                    block: LogicalBlockAddress::new(0),
+                    block: Ext2BlockNumber::new(0),
                     count: Ext2BlockCount::new(0),
                     data_offset_bytes: ByteCount::new(0),
                     result: 0,
@@ -720,10 +720,15 @@ fn write_step(
     count: u32,
     data_offset_bytes: u64,
 ) -> BrkvolExt2FormatStep {
+    // Unreachable: `validate` admits only groups that start at or before the u32 volume end and whose
+    // metadata fits one group, so every block number fits u32.
+    let Ok(block) = u32::try_from(block) else {
+        return refused(cursor);
+    };
     BrkvolExt2FormatStep {
         cursor,
         action: BrkvolExt2FormatAction::Write,
-        block: LogicalBlockAddress::new(block),
+        block: Ext2BlockNumber::new(block),
         count: Ext2BlockCount::new(count),
         data_offset_bytes: ByteCount::new(data_offset_bytes),
         result: 0,
@@ -735,7 +740,7 @@ pub fn refused(cursor: BrkvolExt2FormatCursor) -> BrkvolExt2FormatStep {
     BrkvolExt2FormatStep {
         cursor,
         action: BrkvolExt2FormatAction::Finished,
-        block: LogicalBlockAddress::new(0),
+        block: Ext2BlockNumber::new(0),
         count: Ext2BlockCount::new(0),
         data_offset_bytes: ByteCount::new(0),
         result: InvalidLayout,
@@ -980,7 +985,7 @@ mod tests {
             assert_eq!(next.action, BrkvolExt2FormatAction::Write);
             assert_eq!(
                 (
-                    next.block.get(),
+                    u64::from(next.block.get()),
                     next.count.get(),
                     next.data_offset_bytes.get()
                 ),
@@ -1006,7 +1011,7 @@ mod tests {
                 assert_eq!(next.result, 0);
                 break;
             }
-            blocks.push(next.block.get());
+            blocks.push(u64::from(next.block.get()));
             cursor = next.cursor;
         }
         // Each group writes superblock, descriptor, two bitmaps and two table chunks: six writes. Group
@@ -1157,14 +1162,16 @@ mod tests {
 
     #[test]
     fn group_zero_metadata_refuses_a_later_group_cursor_that_is_otherwise_valid() -> TestResult {
-        // Group zero's inode table fills a whole group, which the layout check refuses. The cursor
-        // is valid for three groups (group 2's block bitmap), so only the layout decides this write.
+        // The inode table fits group 2 exactly, but not group zero with its backup and directories.
+        // The cursor is valid for group 2's block bitmap, so only group zero's metadata refuses it.
         let oversized_group_zero = BrkvolExt2Layout {
-            inode_table_blocks: Ext2BlockCount::new(OneGroupBlocks),
+            inode_table_blocks: Ext2BlockCount::new(OneGroupBlocks - 2),
             groups: Ext2GroupCount::new(3),
             blocks: Ext2BlockCount::new(3 * OneGroupBlocks),
             ..one_group_layout()
         };
+        assert!(group_plan(&oversized_group_zero, 0).used > BlocksPerGroup);
+        assert_eq!(group_plan(&oversized_group_zero, 2).used, BlocksPerGroup);
         let cursor = cursor_at(Stage::GroupBlockBitmap, 2, 0);
         assert!(cursor_valid(
             Stage::GroupBlockBitmap,
