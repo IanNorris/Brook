@@ -1,0 +1,290 @@
+{
+ "direct/mkdir": {
+  "count": 20.0,
+  "ns_per_op": 3882.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 5.0,
+  "reads_per_op": 1.1,
+  "flushes_per_op": 0.0
+ },
+ "direct/create": {
+  "count": 2000.0,
+  "ns_per_op": 2571.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 3.011,
+  "reads_per_op": 1.011,
+  "flushes_per_op": 0.004
+ },
+ "direct/write-4k": {
+  "count": 2000.0,
+  "ns_per_op": 1728.0,
+  "mib_per_s": 2260.5,
+  "writes_per_op": 2.013,
+  "reads_per_op": 1.007,
+  "flushes_per_op": 0.004
+ },
+ "direct/create-big": {
+  "count": 1.0,
+  "ns_per_op": 5092.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 3.0,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 0.0
+ },
+ "direct/append-1m": {
+  "count": 64.0,
+  "ns_per_op": 83441.0,
+  "mib_per_s": 11984.5,
+  "writes_per_op": 51.734,
+  "reads_per_op": 0.016,
+  "flushes_per_op": 1.0
+ },
+ "direct/read-1m": {
+  "count": 64.0,
+  "ns_per_op": 441237.0,
+  "mib_per_s": 2266.4,
+  "writes_per_op": 0.031,
+  "reads_per_op": 16.516,
+  "flushes_per_op": 0.0
+ },
+ "direct/overwrite-4k": {
+  "count": 2000.0,
+  "ns_per_op": 1430.0,
+  "mib_per_s": 2732.4,
+  "writes_per_op": 2.0,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 0.0
+ },
+ "direct/lookup-list": {
+  "count": 200.0,
+  "ns_per_op": 20759.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 0.0,
+  "reads_per_op": 98.77,
+  "flushes_per_op": 0.0
+ },
+ "direct/osync-100": {
+  "count": 200.0,
+  "ns_per_op": 1386.0,
+  "mib_per_s": 68.8,
+  "writes_per_op": 2.095,
+  "reads_per_op": 1.01,
+  "flushes_per_op": 1.0
+ },
+ "direct/rename": {
+  "count": 2000.0,
+  "ns_per_op": 4029.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 6.0,
+  "reads_per_op": 2.898,
+  "flushes_per_op": 0.0
+ },
+ "direct/unlink": {
+  "count": 2000.0,
+  "ns_per_op": 2701.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 5.029,
+  "reads_per_op": 1.998,
+  "flushes_per_op": 0.007
+ },
+ "direct/truncate-big": {
+  "count": 1.0,
+  "ns_per_op": 308352.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 5.0,
+  "reads_per_op": 18.0,
+  "flushes_per_op": 1.0
+ },
+ "queue/mkdir": {
+  "count": 20.0,
+  "ns_per_op": 3329.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 0.0,
+  "reads_per_op": 0.15,
+  "flushes_per_op": 0.0
+ },
+ "queue/create": {
+  "count": 2000.0,
+  "ns_per_op": 2701.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 2.679,
+  "reads_per_op": 0.07,
+  "flushes_per_op": 0.004
+ },
+ "queue/write-4k": {
+  "count": 2000.0,
+  "ns_per_op": 2221.0,
+  "mib_per_s": 1759.2,
+  "writes_per_op": 2.184,
+  "reads_per_op": 1.003,
+  "flushes_per_op": 0.004
+ },
+ "queue/create-big": {
+  "count": 1.0,
+  "ns_per_op": 4742.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 0.0,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 0.0
+ },
+ "queue/append-1m": {
+  "count": 64.0,
+  "ns_per_op": 125020.0,
+  "mib_per_s": 7998.7,
+  "writes_per_op": 57.422,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 1.0
+ },
+ "queue/read-1m": {
+  "count": 64.0,
+  "ns_per_op": 419198.0,
+  "mib_per_s": 2385.5,
+  "writes_per_op": 0.0,
+  "reads_per_op": 16.312,
+  "flushes_per_op": 0.0
+ },
+ "queue/overwrite-4k": {
+  "count": 2000.0,
+  "ns_per_op": 1506.0,
+  "mib_per_s": 2594.1,
+  "writes_per_op": 1.161,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 0.0
+ },
+ "queue/lookup-list": {
+  "count": 200.0,
+  "ns_per_op": 50881.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 0.0,
+  "reads_per_op": 98.77,
+  "flushes_per_op": 0.0
+ },
+ "queue/osync-100": {
+  "count": 200.0,
+  "ns_per_op": 1790.0,
+  "mib_per_s": 53.3,
+  "writes_per_op": 3.005,
+  "reads_per_op": 1.01,
+  "flushes_per_op": 1.0
+ },
+ "queue/rename": {
+  "count": 2000.0,
+  "ns_per_op": 5362.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 4.858,
+  "reads_per_op": 0.972,
+  "flushes_per_op": 0.0
+ },
+ "queue/unlink": {
+  "count": 2000.0,
+  "ns_per_op": 3208.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 3.1,
+  "reads_per_op": 1.145,
+  "flushes_per_op": 0.007
+ },
+ "queue/truncate-big": {
+  "count": 1.0,
+  "ns_per_op": 324353.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 248.0,
+  "reads_per_op": 18.0,
+  "flushes_per_op": 1.0
+ },
+ "stream/mkdir": {
+  "count": 20.0,
+  "ns_per_op": 3685.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 5.0,
+  "reads_per_op": 1.1,
+  "flushes_per_op": 0.0
+ },
+ "stream/create": {
+  "count": 2000.0,
+  "ns_per_op": 2599.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 3.0,
+  "reads_per_op": 1.011,
+  "flushes_per_op": 0.0
+ },
+ "stream/write-4k": {
+  "count": 2000.0,
+  "ns_per_op": 1675.0,
+  "mib_per_s": 2332.0,
+  "writes_per_op": 2.0,
+  "reads_per_op": 1.007,
+  "flushes_per_op": 0.0
+ },
+ "stream/create-big": {
+  "count": 1.0,
+  "ns_per_op": 4958.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 3.0,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 0.0
+ },
+ "stream/append-1m": {
+  "count": 64.0,
+  "ns_per_op": 69879.0,
+  "mib_per_s": 14310.4,
+  "writes_per_op": 3.922,
+  "reads_per_op": 0.016,
+  "flushes_per_op": 0.062
+ },
+ "stream/read-1m": {
+  "count": 64.0,
+  "ns_per_op": 426411.0,
+  "mib_per_s": 2345.2,
+  "writes_per_op": 0.031,
+  "reads_per_op": 1.516,
+  "flushes_per_op": 0.0
+ },
+ "stream/overwrite-4k": {
+  "count": 2000.0,
+  "ns_per_op": 1374.0,
+  "mib_per_s": 2842.5,
+  "writes_per_op": 2.0,
+  "reads_per_op": 0.0,
+  "flushes_per_op": 0.0
+ },
+ "stream/lookup-list": {
+  "count": 200.0,
+  "ns_per_op": 19979.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 0.0,
+  "reads_per_op": 98.77,
+  "flushes_per_op": 0.0
+ },
+ "stream/osync-100": {
+  "count": 200.0,
+  "ns_per_op": 1341.0,
+  "mib_per_s": 71.1,
+  "writes_per_op": 2.095,
+  "reads_per_op": 1.01,
+  "flushes_per_op": 1.0
+ },
+ "stream/rename": {
+  "count": 2000.0,
+  "ns_per_op": 4066.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 6.0,
+  "reads_per_op": 2.898,
+  "flushes_per_op": 0.0
+ },
+ "stream/unlink": {
+  "count": 2000.0,
+  "ns_per_op": 2663.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 4.999,
+  "reads_per_op": 1.998,
+  "flushes_per_op": 0.0
+ },
+ "stream/truncate-big": {
+  "count": 1.0,
+  "ns_per_op": 305648.0,
+  "mib_per_s": 0.0,
+  "writes_per_op": 5.0,
+  "reads_per_op": 18.0,
+  "flushes_per_op": 1.0
+ }
+}

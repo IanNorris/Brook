@@ -1515,6 +1515,38 @@ target_compile_options(test_ext2_objects PRIVATE -Wall -Wextra -Werror -Wno-unus
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
 target_link_options(test_ext2_objects PRIVATE -Wl,--gc-sections)
 set_tests_properties(test_ext2_objects PROPERTIES TIMEOUT 60)
+# The ext2 driver on a recording RAM disk (port to Rust, src/tests/test_ext2_replay/run.py):
+# a random workload against a reference write trace, and operation lists that are replayed on
+# several layouts, cut at device writes, run with injected faults, and on damaged images.
+function(add_ext2_recorder NAME)
+    add_executable(${NAME} "${BROOK_ROOT}/src/tests/${ARGV1}/main.cpp"
+        "${BROOK_ROOT}/src/kernel/src/fs_context.cpp"
+        "${BROOK_ROOT}/src/kernel/src/vfs.cpp" "${BROOK_ROOT}/src/kernel/src/memory/mapping_pin_registry.cpp")
+    target_link_libraries(${NAME} PRIVATE Threads::Threads)
+    target_compile_options(${NAME} PRIVATE -Wall -Wextra -Werror -Wno-unused-function -UNDEBUG -DBROOK_HOST_TEST
+        -O2 -ffunction-sections -fdata-sections -Wno-unused-parameter -Wno-attributes
+        "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
+        "-iquote${BROOK_ROOT}/src/shared/inc_km")
+    target_link_options(${NAME} PRIVATE -Wl,--gc-sections)
+endfunction()
+function(add_ext2_replay_test NAME BINARY)
+    add_test(NAME ${NAME} COMMAND python3 -B "${BROOK_ROOT}/src/tests/test_ext2_replay/run.py" "$<TARGET_FILE:${BINARY}>" ${ARGN})
+    set_tests_properties(${NAME} PROPERTIES TIMEOUT 900)
+endfunction()
+add_ext2_recorder(test_ext2_write_trace test_ext2_write_trace)
+add_test(NAME test_ext2_write_trace COMMAND python3 -B "${BROOK_ROOT}/src/tests/test_ext2_write_trace/run.py" "$<TARGET_FILE:test_ext2_write_trace>")
+set_tests_properties(test_ext2_write_trace PROPERTIES TIMEOUT 600)
+add_ext2_recorder(test_ext2_replay test_ext2_replay)
+add_ext2_replay_test(test_ext2_replay test_ext2_replay check)
+add_ext2_replay_test(test_ext2_power_cut test_ext2_replay power-cut)
+add_ext2_replay_test(test_ext2_faults test_ext2_replay faults)
+add_ext2_replay_test(test_ext2_known_bugs test_ext2_replay known)
+add_ext2_replay_test(test_ext2_power_cut_full test_ext2_replay power-cut --full)
+set_tests_properties(test_ext2_power_cut_full PROPERTIES TIMEOUT 7200 LABELS stress)
+add_ext2_recorder(test_ext2_replay_sanitized test_ext2_replay)
+target_compile_options(test_ext2_replay_sanitized PRIVATE -g -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+target_link_options(test_ext2_replay_sanitized PRIVATE -fsanitize=address,undefined)
+add_ext2_replay_test(test_ext2_damage test_ext2_replay_sanitized damage)
 add_host_test(test_compat_paths)
 target_compile_options(test_compat_paths PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_mount_namespace_state)
