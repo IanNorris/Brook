@@ -1,12 +1,14 @@
 // Focused tests for the helpers split out of Ext2TrimValidateGroup,
 // Ext2TrimScanClean and TrimVisitPayloads (task #15). The behaviour of the
 // composed functions stays covered by test_ssd_trim_plan and golden_ext2_trim_plan.
-#include "ext2_trim_plan.h"
+#include "reference/ext2_trim_plan.h"
 
 #include <cassert>
 #include <cstring>
 
 using namespace brook;
+// The scan helpers run on the test-only C++ reference copy (decision 23 Dec, task #60).
+using namespace brook::cpp_reference;
 
 static void Write32(uint8_t* at, uint32_t value)
 {

@@ -1,4 +1,5 @@
 #include "ext2_trim_plan.h"
+#include "reference/ext2_trim_plan.h"
 #include "ahci_direct_layout.h"
 
 #include <cassert>
@@ -10,10 +11,12 @@ using namespace brook;
 
 static void TestExt2Metadata()
 {
+    // The inner ext2 validation runs on the test-only C++ reference (task #60).
+    namespace ref = brook::cpp_reference;
     // Group 3 ends early and contains sparse-super backup metadata.
     LargeExt2Geometry geometry{};
     assert(LargeExt2GeometryMake(3 * 32768 + 16, geometry));
-    const TrimRange partition{2048, uint64_t(geometry.blocks) * 8};
+    const ref::TrimRange partition{2048, uint64_t(geometry.blocks) * 8};
     const uint32_t base = 3 * 32768;
     uint8_t descriptor[32]{};
     for (uint32_t i = 0; i < 3; ++i) {
@@ -24,19 +27,19 @@ static void TestExt2Metadata()
     descriptor[12] = 11;
     uint8_t disk[4096]{0x1f};
     uint8_t cache[4096]{0x1f};
-    Ext2TrimGroup plan{};
-    assert(Ext2TrimValidateGroup(geometry, partition, 3, 32, descriptor,
+    ref::Ext2TrimGroup plan{};
+    assert(ref::Ext2TrimValidateGroup(geometry, partition, 3, 32, descriptor,
                                  disk, cache, sizeof(disk), plan));
     assert(plan.freeBlocks == 11 && plan.reservedCount == 4);
     const uint64_t first = partition.lba + uint64_t(base) * 8;
-    assert(!TrimRangeAllowed({first + 8, 1}, partition, plan.reserved, plan.reservedCount));
-    assert(!TrimRangeAllowed({first + 32, 1}, partition, plan.reserved, plan.reservedCount));
-    assert(TrimRangeAllowed({first + 40, 88}, partition, plan.reserved, plan.reservedCount));
+    assert(!ref::TrimRangeAllowed({first + 8, 1}, partition, plan.reserved, plan.reservedCount));
+    assert(!ref::TrimRangeAllowed({first + 32, 1}, partition, plan.reserved, plan.reservedCount));
+    assert(ref::TrimRangeAllowed({first + 40, 88}, partition, plan.reserved, plan.reservedCount));
     cache[0] = 0x3d; // Same count, but claims a backup descriptor block is free.
-    assert(!Ext2TrimValidateGroup(geometry, partition, 3, 32, descriptor,
+    assert(!ref::Ext2TrimValidateGroup(geometry, partition, 3, 32, descriptor,
                                   disk, cache, sizeof(disk), plan));
     cache[0] = 0x3f; // Metadata still reserved, free count disagrees.
-    assert(!Ext2TrimValidateGroup(geometry, partition, 3, 32, descriptor,
+    assert(!ref::Ext2TrimValidateGroup(geometry, partition, 3, 32, descriptor,
                                   disk, cache, sizeof(disk), plan));
 }
 

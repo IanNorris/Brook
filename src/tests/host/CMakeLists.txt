@@ -150,10 +150,10 @@ add_host_test(test_agent_status)
 add_host_test(test_agent_status_wait "${BROOK_ROOT}/src/kernel/src/agent_status.cpp")
 target_compile_definitions(test_agent_status_wait PRIVATE BROOK_HOST_TEST)
 target_compile_options(test_agent_status_wait PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-add_host_test(test_ssd_trim_plan)
 add_host_test(test_ext2_trim_split)
-target_compile_options(test_ext2_trim_split PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-target_compile_options(test_ssd_trim_plan PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+target_compile_options(test_ext2_trim_split PRIVATE
+    "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/tests/rust_parity")
 # BROOK_SYSTEM admission geometry (usb_system.cpp), up to the grown 3759 groups.
 add_host_test(test_large_ext2_geometry)
 target_compile_options(test_large_ext2_geometry PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -2137,6 +2137,12 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     add_host_test_rust(test_ext2_options)
     target_compile_options(test_ext2_options PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # BRKVOL's cursor validation and bounded facade progress (task #152).
+    # TRIM plan (tasks #48, #60): facade entry points run through Rust; the helper tests of inner
+    # functions run on the test-only reference copies (src/tests/rust_parity/reference).
+    add_host_test_rust(test_ssd_trim_plan)
+    target_compile_options(test_ssd_trim_plan PRIVATE
+        "-iquote${BROOK_ROOT}/src/kernel/src"
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity")
     add_host_test_rust(test_brkvol_ext2_boundary)
     target_compile_options(test_brkvol_ext2_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     # BRKVOL ext2 format (task #45, cut over in #60): entry points through the facade; the helper tests of

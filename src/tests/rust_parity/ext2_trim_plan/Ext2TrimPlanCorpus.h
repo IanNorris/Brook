@@ -12,11 +12,13 @@
 
 #include "GoldenWriter.h"
 #include "ahci_read_plan.h"
-#include "ext2_trim_plan.h"
+#include "../reference/ext2_trim_plan.h"
 #include "large_ext2_geometry.h"
-#include "ssd_trim_plan.h"
 
 namespace brook::ext2_trim_parity {
+
+// Every type and function here is the C++ reference copy (task #60); the adapter converts for the facade.
+using namespace brook::cpp_reference;
 
 using golden::Record;
 using golden::SplitMix64;
@@ -180,20 +182,20 @@ inline void WriteInputs(Record& r, const Spec& s) {
 
 // The C++ originals and the facade expose the same call shapes; each case runs through one of them.
 struct CppImpl {
-    static bool Parse(const char* s, uint32_t n, SsdTrimRequest& out) { return brook::SsdTrimParseRequest(s, n, out); }
-    static uint16_t PayloadLimit(const uint8_t* p, uint32_t n) { return brook::AtaTrimPayloadLimit(p, n); }
-    static bool PlanTrim(AhciReadPlan& out, uint16_t b, uint16_t l, uint64_t dma, bool dma64) { return brook::AhciPlanTrim(out, b, l, dma, dma64); }
+    static bool Parse(const char* s, uint32_t n, SsdTrimRequest& out) { return brook::cpp_reference::SsdTrimParseRequest(s, n, out); }
+    static uint16_t PayloadLimit(const uint8_t* p, uint32_t n) { return brook::cpp_reference::AtaTrimPayloadLimit(p, n); }
+    static bool PlanTrim(AhciReadPlan& out, uint16_t b, uint16_t l, uint64_t dma, bool dma64) { return brook::cpp_reference::AhciPlanTrim(out, b, l, dma, dma64); }
     template<class Submit> static bool Visit(const TrimRange* r, uint32_t c, TrimRange p, const TrimRange* res, uint32_t rc,
                                              uint8_t* scratch, uint32_t sb, uint16_t lim, Submit submit) {
-        return brook::TrimVisitPayloads(r, c, p, res, rc, scratch, sb, lim, submit);
+        return brook::cpp_reference::TrimVisitPayloads(r, c, p, res, rc, scratch, sb, lim, submit);
     }
     static bool Validate(const LargeExt2Geometry& g, TrimRange p, uint32_t group, uint32_t ipg, const uint8_t* desc,
                          const uint8_t* disk, const uint8_t* cached, uint32_t bytes, Ext2TrimGroup& out) {
-        return brook::Ext2TrimValidateGroup(g, p, group, ipg, desc, disk, cached, bytes, out);
+        return brook::cpp_reference::Ext2TrimValidateGroup(g, p, group, ipg, desc, disk, cached, bytes, out);
     }
     template<class Read, class Emit> static Ext2TrimScanResult Scan(TrimRange p, const uint8_t* uuid, uint32_t minBlocks,
                                                                    Ext2TrimScan& scratch, Read read, Emit emit) {
-        return brook::Ext2TrimScanClean(p, uuid, minBlocks, scratch, read, emit);
+        return brook::cpp_reference::Ext2TrimScanClean(p, uuid, minBlocks, scratch, read, emit);
     }
 };
 

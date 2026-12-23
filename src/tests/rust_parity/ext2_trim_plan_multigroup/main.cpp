@@ -30,7 +30,7 @@ void Compare(brook::parity::ParityRun& run) {
             CHECK_PARITY(run, Inputs(spec), RunValidate<CppImpl>(spec), RunValidate<RustImpl>(spec));
         }
     };
-    ForEachGolden([&](const MultiSpec& spec, brook::Ext2TrimScanResult) { compare(spec); });
+    ForEachGolden([&](const MultiSpec& spec, brook::cpp_reference::Ext2TrimScanResult) { compare(spec); });
     ForEachLive(brook::parity::CaseCount(), compare);
 }
 

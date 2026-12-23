@@ -1,6 +1,7 @@
 // Capture program for the ext2 TRIM planning code that the Rust port replaces (task #48).
-// golden-source: src/kernel/src/ext2_trim_plan.h
-// golden-source: src/kernel/src/ssd_trim_plan.h
+// golden-source: src/tests/rust_parity/reference/ext2_trim_plan.h
+// golden-source: src/kernel/src/ahci_read_plan.h
+// golden-source: src/tests/rust_parity/reference/ssd_trim_plan.h
 // golden-source: src/tests/rust_parity/ext2_trim_plan/Ext2TrimPlanCorpus.h
 // usage: capture <source-sha256-hex> <output.bin>
 //

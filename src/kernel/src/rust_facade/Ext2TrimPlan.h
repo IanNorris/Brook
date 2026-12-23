@@ -1,8 +1,9 @@
 #pragma once
 // C++ facade for ext2_trim_plan.h, implemented in Rust (rust/kernel/src/file_systems/ext2/
 // Ext2TrimGroup.rs and Ext2TrimScan.rs, exports in rust/kernel/src/exports/Ext2TrimExports.rs; task
-// #48). The C++ original stays until the cutover, so the facade lives in brook::rust_facade with the
-// original signatures.
+// #48, cut over in #60). The facade lives in brook::rust_facade with the original signatures; the scan
+// is exported to brook at the end of this file. Ext2TrimValidateGroup stays in the facade for the parity
+// tests only: no kernel caller uses it.
 //
 // Sans-IO: Rust decides each step and never reads or emits. Ext2TrimScanClean is the loop: it reads
 // the disk where Rust asks, emits each run Rust names, and returns Rust's verdict.
@@ -88,3 +89,7 @@ Ext2TrimScanResult Ext2TrimScanClean(TrimRange partition, const uint8_t* uuid, u
 }
 
 }  // namespace brook::rust_facade
+
+namespace brook {
+using rust_facade::Ext2TrimScanClean;
+}  // namespace brook
