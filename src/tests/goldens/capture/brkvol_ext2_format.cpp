@@ -1,6 +1,6 @@
 // Capture program for the BRKVOL ext2 formatter (task #45): the plan and the sans-IO format's write
-// transcript, from the C++ original in brkvol_ext2_format.h. The corpus is shared with the parity test.
-// golden-source: src/kernel/src/brkvol_ext2_format.h
+// transcript, from the C++ original (the test-only reference copy). The corpus is shared with the parity test.
+// golden-source: src/tests/rust_parity/reference/brkvol_ext2_format.h
 // golden-source: src/kernel/src/large_ext2_geometry.h
 // golden-source: src/tests/rust_parity/brkvol_ext2_format/BrkvolExt2FormatCorpus.h
 // usage: capture <source-sha256-hex> <output.bin>

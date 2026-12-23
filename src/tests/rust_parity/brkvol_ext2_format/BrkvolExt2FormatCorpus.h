@@ -9,9 +9,11 @@
 #include <vector>
 
 #include "GoldenWriter.h"
-#include "brkvol_ext2_format.h"
+#include "../reference/brkvol_ext2_format.h"
 
 namespace brook::brkvol_ext2_format_parity {
+
+using Layout = brook::cpp_reference::BrkvolExt2Layout;
 
 using golden::Record;
 using golden::SplitMix64;
@@ -35,7 +37,7 @@ struct Spec {
     uint8_t kind = KindPlan;
     uint64_t bytes = 0;
     uint32_t inodesPerGroup = 0;
-    BrkvolExt2Layout layout{};
+    Layout layout{};
     uint8_t uuid[16]{};
     uint32_t now = 0;
     uint32_t failAt = 0;
@@ -43,7 +45,7 @@ struct Spec {
     bool nullScratch = false;
 };
 
-inline void WriteLayout(Record& r, const BrkvolExt2Layout& layout) {
+inline void WriteLayout(Record& r, const Layout& layout) {
     r.U32(layout.blocks).U32(layout.groups).U32(layout.inodesPerGroup)
         .U32(layout.inodeTableBlocks).U32(layout.descriptorBlocks);
 }
@@ -70,7 +72,7 @@ inline Record InputsOf(const Spec& spec) {
 // Encodes every write as (block, count, success, run-length bytes) so the record is lossless and small.
 inline void EncodeWrite(Record& r, uint64_t block, uint32_t count, const uint8_t* data, bool success) {
     r.U64(block).U32(count).Bool(success);
-    const uint32_t size = count * BrkvolExt2Block;
+    const uint32_t size = count * brook::cpp_reference::BrkvolExt2Block;
     for (uint32_t start = 0; start < size;) {
         uint32_t end = start + 1;
         while (end < size && data[end] == data[start]) ++end;
@@ -79,15 +81,15 @@ inline void EncodeWrite(Record& r, uint64_t block, uint32_t count, const uint8_t
     }
 }
 
-// The C++ original, which the golden records.
+// The C++ original (the reference copy), which the golden records.
 struct CppImpl {
-    static bool Plan(uint64_t bytes, uint32_t inodesPerGroup, BrkvolExt2Layout& out) {
-        return brook::BrkvolExt2Plan(bytes, inodesPerGroup, out);
+    static bool Plan(uint64_t bytes, uint32_t inodesPerGroup, Layout& out) {
+        return brook::cpp_reference::BrkvolExt2Plan(bytes, inodesPerGroup, out);
     }
     template<class Write>
-    static int Format(const BrkvolExt2Layout& layout, const uint8_t (&uuid)[16], uint32_t now,
+    static int Format(const Layout& layout, const uint8_t (&uuid)[16], uint32_t now,
                       uint8_t* scratch, uint32_t scratchBlocks, Write write) {
-        return brook::BrkvolExt2Format(layout, uuid, now, scratch, scratchBlocks, write);
+        return brook::cpp_reference::BrkvolExt2Format(layout, uuid, now, scratch, scratchBlocks, write);
     }
 };
 
@@ -97,13 +99,13 @@ Record RecordFor(const Spec& spec) {
     Record r;
     WriteInputs(r, spec);
     if (spec.kind == KindPlan) {
-        BrkvolExt2Layout layout{};
+        Layout layout{};
         const bool ok = Impl::Plan(spec.bytes, spec.inodesPerGroup, layout);
         r.Bool(ok);
         WriteLayout(r, layout);
         return r;
     }
-    std::vector<uint8_t> scratch(FormatScratchBlocks * BrkvolExt2Block, Pattern);
+    std::vector<uint8_t> scratch(FormatScratchBlocks * brook::cpp_reference::BrkvolExt2Block, Pattern);
     uint32_t calls = 0;
     const int result = Impl::Format(spec.layout, spec.uuid, spec.now,
         spec.nullScratch ? nullptr : scratch.data(), spec.scratchBlocks,
@@ -124,7 +126,7 @@ inline Spec PlanSpec(uint64_t bytes, uint32_t inodesPerGroup) {
     return spec;
 }
 
-inline Spec FormatSpec(const BrkvolExt2Layout& layout, uint64_t seed, uint32_t failAt,
+inline Spec FormatSpec(const Layout& layout, uint64_t seed, uint32_t failAt,
                        uint32_t scratchBlocks, bool nullScratch) {
     Spec spec;
     spec.kind = KindFormat;
@@ -139,7 +141,7 @@ inline Spec FormatSpec(const BrkvolExt2Layout& layout, uint64_t seed, uint32_t f
 }
 
 inline Spec RandomPlanSpec(SplitMix64& random, uint64_t index) {
-    const uint64_t bytes = random.NextBelow(2ULL * 4096 * BlocksPerGroup * BrkvolExt2Block);
+    const uint64_t bytes = random.NextBelow(2ULL * 4096 * BlocksPerGroup * brook::cpp_reference::BrkvolExt2Block);
     const uint32_t ipg = static_cast<uint32_t>(random.NextBelow(260)) * 32 + (index % 2);
     return PlanSpec(bytes, ipg);
 }
@@ -147,7 +149,7 @@ inline Spec RandomPlanSpec(SplitMix64& random, uint64_t index) {
 inline Spec RandomFormatPlanSpec(SplitMix64& random) {
     const uint64_t blocks = random.NextBelow(6 * BlocksPerGroup) + 64;
     const uint32_t ipg = (static_cast<uint32_t>(random.NextBelow(256)) + 1) * 32;
-    return PlanSpec(blocks * BrkvolExt2Block, ipg);
+    return PlanSpec(blocks * brook::cpp_reference::BrkvolExt2Block, ipg);
 }
 
 // Visits every case in the golden's order. Format cases use layouts the C++ plan produced, so both
@@ -157,36 +159,36 @@ void ForEachSpec(F&& visit) {
     const uint64_t edgeBlocks[] = {0, 63, 64, 16384, BlocksPerGroup - 1, BlocksPerGroup + 100,
                                    BlocksPerGroup + 300, 24 * BlocksPerGroup + 255,
                                    24 * BlocksPerGroup + 256, 129 * BlocksPerGroup, 4096 * BlocksPerGroup + 1};
-    auto plan = [&](uint64_t bytes, uint32_t inodesPerGroup, BrkvolExt2Layout& layout) {
+    auto plan = [&](uint64_t bytes, uint32_t inodesPerGroup, Layout& layout) {
         visit(PlanSpec(bytes, inodesPerGroup));
         return CppImpl::Plan(bytes, inodesPerGroup, layout);
     };
-    auto format = [&](const BrkvolExt2Layout& layout, uint64_t seed, uint32_t failAt,
+    auto format = [&](const Layout& layout, uint64_t seed, uint32_t failAt,
                       uint32_t scratchBlocks, bool nullScratch) {
         visit(FormatSpec(layout, seed, failAt, scratchBlocks, nullScratch));
     };
-    BrkvolExt2Layout layout{};
+    Layout layout{};
     for (uint64_t blocks : edgeBlocks) {
-        if (plan(blocks * BrkvolExt2Block, 32, layout)) format(layout, blocks, 0, FormatScratchBlocks, false);
+        if (plan(blocks * brook::cpp_reference::BrkvolExt2Block, 32, layout)) format(layout, blocks, 0, FormatScratchBlocks, false);
     }
     // One large plan with the wide inode table, and every write failed in turn: each failure stops the
     // format at that call, so the transcript and the result must agree at every point.
-    plan((3 * BlocksPerGroup + 300) * BrkvolExt2Block, 1024, layout);
+    plan((3 * BlocksPerGroup + 300) * brook::cpp_reference::BrkvolExt2Block, 1024, layout);
     for (uint32_t fail = 0; fail <= 200; ++fail) format(layout, 0, fail, FormatScratchBlocks, false);
     // Scratch sizes around the minimum: the working area plus the descriptor blocks of a two-block table.
-    plan(129 * BlocksPerGroup * BrkvolExt2Block, 32, layout);
+    plan(129 * BlocksPerGroup * brook::cpp_reference::BrkvolExt2Block, 32, layout);
     const uint32_t descriptorBlocks = layout.descriptorBlocks;
     const uint32_t minimum = 16 + descriptorBlocks;
     for (uint32_t blocks : {0u, 1u, 15u, 16u, minimum - 1, minimum, minimum + 1, 47u, 48u})
         format(layout, blocks, 0, blocks, false);
     format(layout, 0, 0, 16, false);
     format(layout, 0, 0, FormatScratchBlocks, true);
-    format(BrkvolExt2Layout{}, 0, 0, FormatScratchBlocks, false);
+    format(Layout{}, 0, 0, FormatScratchBlocks, false);
     // Random layouts a plan produced.
     SplitMix64 random(CorpusSeed);
     for (uint32_t i = 0; i < RandomPlanCases; ++i) {
         const Spec spec = RandomPlanSpec(random, i);
-        BrkvolExt2Layout random_layout{};
+        Layout random_layout{};
         plan(spec.bytes, spec.inodesPerGroup, random_layout);
     }
     for (uint32_t i = 0; i < RandomFormatCases; ++i) {
@@ -197,14 +199,14 @@ void ForEachSpec(F&& visit) {
     // that would start past the end of a 40000-block volume, and an inode table as long as a whole
     // group. Appended last, so every earlier record keeps its place in the golden.
     constexpr uint32_t PastTheEndBlocks = 40000, PastTheEndGroups = 3, SmallInodes = 32;
-    BrkvolExt2Layout pastTheEnd{};
+    Layout pastTheEnd{};
     pastTheEnd.blocks = PastTheEndBlocks;
     pastTheEnd.groups = PastTheEndGroups;
     pastTheEnd.inodesPerGroup = SmallInodes;
     pastTheEnd.inodeTableBlocks = 1;
     pastTheEnd.descriptorBlocks = 1;
     format(pastTheEnd, PastTheEndBlocks, 0, FormatScratchBlocks, false);
-    BrkvolExt2Layout groupLongTable = pastTheEnd;
+    Layout groupLongTable = pastTheEnd;
     groupLongTable.blocks = uint32_t(BlocksPerGroup);
     groupLongTable.groups = 1;
     groupLongTable.inodeTableBlocks = uint32_t(BlocksPerGroup);
@@ -220,7 +222,7 @@ void ForEachLiveSpec(uint64_t count, F&& visit) {
     const uint64_t planCases = count - formatCases;
     for (uint64_t i = 0; i < planCases; ++i) visit(RandomPlanSpec(random, i));
     for (uint64_t i = 0; i < formatCases; ++i) {
-        BrkvolExt2Layout layout{};
+        Layout layout{};
         Spec plan;
         do {
             plan = RandomFormatPlanSpec(random);

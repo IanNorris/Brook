@@ -27,21 +27,45 @@ using brook::parity::Bytes;
 
 namespace {
 
-// The Rust port's answers, through the facade with the original signatures.
+// The layout of the reference and of the facade have the same five fields; each side keeps its own type.
+brook::BrkvolExt2Layout ToKernelLayout(const brook::cpp_reference::BrkvolExt2Layout& layout) {
+    brook::BrkvolExt2Layout out{};
+    out.blocks = layout.blocks;
+    out.groups = layout.groups;
+    out.inodesPerGroup = layout.inodesPerGroup;
+    out.inodeTableBlocks = layout.inodeTableBlocks;
+    out.descriptorBlocks = layout.descriptorBlocks;
+    return out;
+}
+
+brook::cpp_reference::BrkvolExt2Layout FromKernelLayout(const brook::BrkvolExt2Layout& layout) {
+    brook::cpp_reference::BrkvolExt2Layout out{};
+    out.blocks = layout.blocks;
+    out.groups = layout.groups;
+    out.inodesPerGroup = layout.inodesPerGroup;
+    out.inodeTableBlocks = layout.inodeTableBlocks;
+    out.descriptorBlocks = layout.descriptorBlocks;
+    return out;
+}
+
+// The Rust port's answers, through the facade, with the reference's layout type.
 struct RustImpl {
-    static bool Plan(uint64_t bytes, uint32_t inodesPerGroup, brook::BrkvolExt2Layout& out) {
-        return brook::rust_facade::BrkvolExt2Plan(bytes, inodesPerGroup, out);
+    static bool Plan(uint64_t bytes, uint32_t inodesPerGroup, brook::cpp_reference::BrkvolExt2Layout& out) {
+        brook::BrkvolExt2Layout layout{};
+        const bool ok = brook::rust_facade::BrkvolExt2Plan(bytes, inodesPerGroup, layout);
+        out = FromKernelLayout(layout);
+        return ok;
     }
     template<class Write>
-    static int Format(const brook::BrkvolExt2Layout& layout, const uint8_t (&uuid)[16], uint32_t now,
-                      uint8_t* scratch, uint32_t scratchBlocks, Write write) {
-        return brook::rust_facade::BrkvolExt2Format(layout, uuid, now, scratch, scratchBlocks, write);
+    static int Format(const brook::cpp_reference::BrkvolExt2Layout& layout, const uint8_t (&uuid)[16],
+                      uint32_t now, uint8_t* scratch, uint32_t scratchBlocks, Write write) {
+        return brook::rust_facade::BrkvolExt2Format(ToKernelLayout(layout), uuid, now, scratch, scratchBlocks, write);
     }
 };
 
 // Whether a format layout is one D1 covers: a group whose span or metadata is more than a group.
-bool HasGroupOutsideItsBounds(const brook::BrkvolExt2Layout& layout) {
-    namespace detail = brook::brkvol_ext2_detail;
+bool HasGroupOutsideItsBounds(const brook::cpp_reference::BrkvolExt2Layout& layout) {
+    namespace detail = brook::cpp_reference::brkvol_ext2_detail;
     for (uint32_t group = 0; group < layout.groups; ++group) {
         const uint64_t first = uint64_t(group) * BlocksPerGroup;
         const uint64_t end = first + BlocksPerGroup < layout.blocks ? first + BlocksPerGroup : layout.blocks;
@@ -55,8 +79,8 @@ bool HasGroupOutsideItsBounds(const brook::BrkvolExt2Layout& layout) {
 }
 
 // Whether the C++ would write the descriptor table past its blocks (undefined once past the scratch).
-bool DescriptorTableOverflows(const brook::BrkvolExt2Layout& layout) {
-    return uint64_t(layout.groups) * brook::brkvol_ext2_detail::DescriptorBytes > uint64_t(layout.descriptorBlocks) * brook::BrkvolExt2Block;
+bool DescriptorTableOverflows(const brook::cpp_reference::BrkvolExt2Layout& layout) {
+    return uint64_t(layout.groups) * brook::cpp_reference::brkvol_ext2_detail::DescriptorBytes > uint64_t(layout.descriptorBlocks) * brook::BrkvolExt2Block;
 }
 
 // The record with D1 applied: a D1 layout ends with InvalidLayout and no write.
@@ -65,7 +89,7 @@ Record WithDeclaredDeviations(const Spec& spec, Record original) {
     Record refused;
     WriteInputs(refused, spec);
     constexpr uint32_t NoCalls = 0;
-    refused.I64(brook::brkvol_ext2_detail::InvalidLayout).U32(NoCalls);
+    refused.I64(brook::cpp_reference::brkvol_ext2_detail::InvalidLayout).U32(NoCalls);
     return refused;
 }
 

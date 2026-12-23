@@ -1,8 +1,8 @@
 #pragma once
 // C++ facade for brkvol_ext2_format.h, implemented in Rust (rust/kernel/src/file_systems/ext2/
 // BrkvolExt2Plan.rs and BrkvolExt2Format.rs, exports in rust/kernel/src/exports/BrkvolExt2Exports.rs;
-// task #45). The C++ original stays until the cutover, so the facade lives in brook::rust_facade with
-// the original signatures, and cryptvol.cpp is unchanged.
+// task #45, cut over in #60). The facade lives in brook::rust_facade with the original signatures; the
+// names are exported to brook at the end of this file, so cryptvol.cpp is unchanged.
 //
 // Sans-IO: Rust decides each write and fills the scratch with its bytes; this facade performs the write
 // the caller's `write` asks for and reports its result back. No Rust frame is live during the write.
@@ -92,3 +92,8 @@ int BrkvolExt2Format(const BrkvolExt2Layout& l, const uint8_t (&uuid)[16], uint3
 }
 
 }  // namespace brook::rust_facade
+
+namespace brook {
+using rust_facade::BrkvolExt2Plan;
+using rust_facade::BrkvolExt2Format;
+}  // namespace brook

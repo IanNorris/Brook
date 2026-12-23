@@ -1,6 +1,7 @@
 // Formats sparse files with BrkvolExt2Format, then requires the classifier to
 // admit them and (when available) `e2fsck -fn` to find no problems.
 #include "brkvol_ext2_format.h"
+#include "reference/brkvol_ext2_format.h"
 
 #include <algorithm>
 #include <cassert>
@@ -13,6 +14,9 @@
 #include <vector>
 
 using namespace brook;
+
+// The C++ original, for the helper tests of inner functions the facade does not export.
+namespace ref = brook::cpp_reference;
 
 static void FormatOne(uint64_t bytes, uint32_t ipg, bool fsck)
 {
@@ -59,10 +63,10 @@ static void FormatOne(uint64_t bytes, uint32_t ipg, bool fsck)
 
 static void TestLayoutAndStructures()
 {
-    using namespace brkvol_ext2_detail;
-    BrkvolExt2Layout layout{};
-    assert(BrkvolExt2Plan(64 * BrkvolExt2Block, 64, layout));
-    std::vector<uint8_t> descriptor(BrkvolExt2Block, 0xff);
+    using namespace ref::brkvol_ext2_detail;
+    ref::BrkvolExt2Layout layout{};
+    assert(ref::BrkvolExt2Plan(64 * ref::BrkvolExt2Block, 64, layout));
+    std::vector<uint8_t> descriptor(ref::BrkvolExt2Block, 0xff);
     const uint32_t scratchBlocks = ScratchWorkingBlocks + layout.descriptorBlocks;
     assert(ValidateBrkvolLayout(layout, descriptor.data(), scratchBlocks));
     assert(!ValidateBrkvolLayout(layout, descriptor.data(), scratchBlocks - 1));
@@ -82,13 +86,13 @@ static void TestLayoutAndStructures()
     const uint8_t uuid[16] = {1};
     BuildSuperblock(layout, uuid, 1234, 56, sb);
     LargeExt2Geometry geometry{};
-    assert(LargeExt2ClassifyHeader(sb, sizeof sb, 64 * BrkvolExt2Block, uuid, geometry) ==
+    assert(LargeExt2ClassifyHeader(sb, sizeof sb, 64 * ref::BrkvolExt2Block, uuid, geometry) ==
            LargeExt2HeaderState::Clean);
     assert(LargeExt2Read32(sb + 12) == 56 && LargeExt2Read32(sb + 64) == 1234);
 
-    std::vector<uint8_t> scratch(ScratchWorkingBlocks * BrkvolExt2Block);
-    BrkvolExt2Layout multi{};
-    assert(BrkvolExt2Plan((3 * BlocksPerGroup + 300) * uint64_t(BrkvolExt2Block), 64, multi));
+    std::vector<uint8_t> scratch(ScratchWorkingBlocks * ref::BrkvolExt2Block);
+    ref::BrkvolExt2Layout multi{};
+    assert(ref::BrkvolExt2Plan((3 * BlocksPerGroup + 300) * uint64_t(ref::BrkvolExt2Block), 64, multi));
     uint32_t backupWrites = 0;
     auto backup = [&](uint64_t block, uint32_t count, const uint8_t* data) {
         assert(count == 1 && block == BlocksPerGroup + backupWrites);
@@ -118,10 +122,10 @@ static void TestLayoutAndStructures()
 
 static void TestDirectoryStructures()
 {
-    using namespace brkvol_ext2_detail;
-    BrkvolExt2Layout layout{};
-    assert(BrkvolExt2Plan(64 * BrkvolExt2Block, 1024, layout));
-    std::vector<uint8_t> scratch(ScratchWorkingBlocks * BrkvolExt2Block, 0xff);
+    using namespace ref::brkvol_ext2_detail;
+    ref::BrkvolExt2Layout layout{};
+    assert(ref::BrkvolExt2Plan(64 * ref::BrkvolExt2Block, 1024, layout));
+    std::vector<uint8_t> scratch(ScratchWorkingBlocks * ref::BrkvolExt2Block, 0xff);
     const DirectoryBlocks directories{36, 37};
     InitializeDirectoryInode(scratch.data(), 040700, 2, 1234, directories.lostFound);
     assert(LargeExt2Read16(scratch.data()) == 040700);
@@ -135,7 +139,7 @@ static void TestDirectoryStructures()
             assert(LargeExt2Read32(data + InodeBytes + 40) == directories.root);
             assert(LargeExt2Read32(data + 10 * InodeBytes + 40) == directories.lostFound);
         } else {
-            assert(std::all_of(data, data + count * BrkvolExt2Block, [](uint8_t byte) { return byte == 0; }));
+            assert(std::all_of(data, data + count * ref::BrkvolExt2Block, [](uint8_t byte) { return byte == 0; }));
         }
         return true;
     };
@@ -155,7 +159,7 @@ static void TestDirectoryStructures()
 
 static void TestMutableFormatterWriter()
 {
-    using namespace brkvol_ext2_detail;
+    using ref::brkvol_ext2_detail::ScratchWorkingBlocks;
     BrkvolExt2Layout layout{};
     assert(BrkvolExt2Plan(64 * BrkvolExt2Block, 32, layout));
     const uint32_t scratchBlocks = ScratchWorkingBlocks + layout.descriptorBlocks;

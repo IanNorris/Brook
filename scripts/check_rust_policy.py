@@ -198,6 +198,29 @@ def check_manifest(path, root, errors):
             errors.append(f"{path.relative_to(root)}:{line}: machine-specific feature {feature}")
 
 
+# Test-only C++ reference copies (src/tests/rust_parity/reference, decision 23 Dec) must never reach the
+# shipped code: no kernel, driver, bootloader or tool source may include one.
+REFERENCE_INCLUDE = re.compile(r'^\s*#\s*include\s*["<]([^">]*\breference/[^">]*)[">]', re.M)
+REFERENCE_GUARDED_TREES = ("src/kernel", "src/drivers", "src/bootloader", "tools")
+REFERENCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hh", ".hpp", ".inc"}
+
+
+def check_reference_isolation(root, errors):
+    for tree in REFERENCE_GUARDED_TREES:
+        base = root / tree
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix not in REFERENCE_SUFFIXES:
+                continue
+            text = path.read_text(errors="replace")
+            for match in REFERENCE_INCLUDE.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append("%s:%d: includes a test-only reference copy (%s); "
+                              "src/tests/rust_parity/reference may only be used by tests"
+                              % (path.relative_to(root).as_posix(), line, match.group(1)))
+
+
 def check_tree(root):
     errors = []
     words = root / "rust/policy/abbreviations.txt"
@@ -214,6 +237,7 @@ def check_tree(root):
             check_manifest(manifest, root, errors)
     errors += check_test_crates(root)
     check_exclusions(root, declarations, errors)
+    check_reference_isolation(root, errors)
     header = Path("src/rust_interface/generated/brook_rust.h")
     if (root / header).exists():
         source = Source(header, (root / header).read_text(), errors)

@@ -1784,8 +1784,6 @@ target_link_libraries(test_recovery_key_input PRIVATE brook_crypt_host)
 add_host_test(test_brkvol)
 target_link_libraries(test_brkvol PRIVATE brook_crypt_host)
 target_compile_definitions(test_brkvol PRIVATE "BROOK_ROOT_DIR=\"${BROOK_ROOT}\"")
-add_host_test(test_brkvol_ext2_format)
-target_compile_options(test_brkvol_ext2_format PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_xts_aesni "${BROOK_ROOT}/src/shared/crypt/xts_aesni.c")
 set_source_files_properties("${BROOK_ROOT}/src/shared/crypt/xts_aesni.c" PROPERTIES COMPILE_OPTIONS "-maes")
 target_link_libraries(test_xts_aesni PRIVATE brook_crypt_host)
@@ -2141,6 +2139,12 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # BRKVOL's cursor validation and bounded facade progress (task #152).
     add_host_test_rust(test_brkvol_ext2_boundary)
     target_compile_options(test_brkvol_ext2_boundary PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    # BRKVOL ext2 format (task #45, cut over in #60): entry points through the facade; the helper tests of
+    # inner functions run on the test-only reference copy (src/tests/rust_parity/reference).
+    add_host_test_rust(test_brkvol_ext2_format)
+    target_compile_options(test_brkvol_ext2_format PRIVATE
+        "-iquote${BROOK_ROOT}/src/kernel/src"
+        "-iquote${BROOK_ROOT}/src/tests/rust_parity")
     # The last-log encode export's refusals and uninitialized output (task #53, the out-buffer
     # example #104), called directly; valid inputs are covered by parity_lastlog_format.
     add_host_test_rust(test_partition_bounds_boundary)
@@ -2565,6 +2569,10 @@ if(TARGET brook_rust_host)
     add_test(NAME rust_policy COMMAND "${Python3_EXECUTABLE}" -B
         "${BROOK_ROOT}/scripts/check_rust_policy.py" --root "${BROOK_ROOT}")
     set_tests_properties(rust_policy PROPERTIES LABELS rust)
+    # The reference-isolation check must fire on a shipped include of a test-only reference copy.
+    add_test(NAME rust_policy_reference_guard COMMAND "${Python3_EXECUTABLE}" -B
+        "${BROOK_ROOT}/scripts/test_check_rust_policy_reference.py")
+    set_tests_properties(rust_policy_reference_guard PROPERTIES LABELS rust)
 endif()
 
 # Known-bad controls for the Rust objects audit (scripts/check_rust_objects.py).
