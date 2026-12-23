@@ -1,4 +1,0 @@
-4k/extents-feature/read: mounted a volume with features the driver does not know
-4k/extents-feature/write: mounted a volume with features the driver does not know
-1k/extents-feature/read: mounted a volume with features the driver does not know
-1k/extents-feature/write: mounted a volume with features the driver does not know

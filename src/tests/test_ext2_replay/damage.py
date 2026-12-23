@@ -1,8 +1,8 @@
 """Damaged images: the driver may refuse them or report errors; it may not
 stop, hang or touch memory it does not own. Run with an address-sanitizer build.
 
-reference/damage-cpp.txt names the cases that today's C++ driver does not survive. A port must
-survive every case: run it with --variant <name>, which allows none.
+reference/damage-cpp.txt, if there is one, names cases the C++ driver does not
+survive yet. A port must survive every case: --variant <name> allows none.
 """
 import os
 import random
@@ -16,7 +16,8 @@ import image
 
 
 SUPER = {'inodes': (0, 'I'), 'blocks': (4, 'I'), 'first': (20, 'I'), 'log_block': (24, 'I'), 'per_group': (32, 'I'),
-         'inodes_per_group': (40, 'I'), 'magic': (56, 'H'), 'revision': (76, 'I'), 'inode_size': (88, 'H'), 'incompat': (96, 'I')}
+         'inodes_per_group': (40, 'I'), 'magic': (56, 'H'), 'revision': (76, 'I'), 'inode_size': (88, 'H'), 'incompat': (96, 'I'),
+         'ro_compat': (100, 'I')}
 
 
 def superblock(field, value):
@@ -112,6 +113,8 @@ CASES = {
     'first-block-huge': superblock('first', 0xffffffff),
     'inodes-huge': superblock('inodes', 0xffffffff),
     'extents-feature': superblock('incompat', 0x42),
+    'journal-to-replay': superblock('incompat', 0x06),
+    'metadata-checksums': superblock('ro_compat', 0x403),
     'bitmap-block-zero': descriptor(0, 0, 0),
     'bitmap-past-device': descriptor(0, 0, 0xfffffff0),
     'inode-bitmap-past-device': descriptor(0, 1, 0xfffffff0),
@@ -243,8 +246,12 @@ def run(bench):
                     bench.fail(f'{label}: {said} {reason}')
                 if case in REFUSED and said != 'refused' and not reason:
                     reason = 'mounted a volume whose sizes are impossible'
-                if case == 'extents-feature' and said != 'refused' and not reason:
+                if case in ('extents-feature', 'journal-to-replay') and said != 'refused' and not reason:
                     reason = 'mounted a volume with features the driver does not know'
+                if case == 'metadata-checksums' and not reason:
+                    changed = Path(str(path) + '.out').read_bytes() != data if said.startswith('mounted') else None
+                    if changed is not False or 'unmount=0' not in said:
+                        reason = 'refused a volume it can read' if changed is None else 'wrote to a volume whose checksums it does not maintain'
                 if reason:
                     seen.append(f'{label}: {reason}')
                     if label not in allowed and not bench.arguments.record:

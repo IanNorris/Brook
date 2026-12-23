@@ -340,6 +340,9 @@ struct Ext2Mount {
     bool skipPermChecks;
     // No access-time updates (removable automounts: reading never writes).
     bool noAtime;
+    // Why this mount may never write, or nullptr. Decided once at mount; the
+    // VFS then shows the mount as read-only (Ext2WriteFenced).
+    const char* writeRefusal;
 };
 static constexpr uint32_t EXT2_INODE_CACHE_SIZE = 1024;
 static constexpr uint32_t EXT2_DIRENT_CACHE_SIZE = 1024;
@@ -607,7 +610,7 @@ struct Ext2RawBackend {
         return mnt->dev->ops->read(mnt->dev,offset,buffer,length)==static_cast<int>(length);
     }
     bool Write(uint64_t offset,const void* buffer,uint64_t length) {
-        if(mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
+        if(mnt->writeRefusal || mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
         if(length)mnt->backingDirty=true; // even a failed write can be partial
 #if defined(BROOK_GENERIC_INSTALL)
         const int result = mnt->checkedBacking
@@ -683,14 +686,14 @@ static uint32_t Ext2ResolvePath(Ext2Mount* mnt, uint32_t startIno,
 
 static bool Ext2WriteFenced(void* privateMount) {
     const auto* mnt=static_cast<const Ext2Mount*>(privateMount);
-    return __atomic_load_n(&mnt->writeError,__ATOMIC_ACQUIRE)!=0 || Ext2DeviceWriteFenced(mnt);
+    return mnt->writeRefusal || __atomic_load_n(&mnt->writeError,__ATOMIC_ACQUIRE)!=0 || Ext2DeviceWriteFenced(mnt);
 }
 
 // Write exactly `len` bytes to device at `byteOffset`.
 static bool Ext2DevWrite(Ext2Mount* mnt, uint64_t byteOffset, const void* buf, uint64_t len,
                          WriteBehindQueue::Kind kind=WriteBehindQueue::Kind::Other,uint32_t file=0)
 {
-    if(Ext2DeviceWriteFenced(mnt) || mnt->barrierFailed)return false;
+    if(mnt->writeRefusal || Ext2DeviceWriteFenced(mnt) || mnt->barrierFailed)return false;
     Ext2RawBackend io{mnt};
     if(!mnt->writeback.bytes)return io.Write(byteOffset,buf,len);
     if(!g_ext2QueueAvailable) {
@@ -1043,6 +1046,7 @@ static uint8_t* Ext2GetInodeBitmap(Ext2Mount* mnt, uint32_t group)
 static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
 {
     if (!mnt) return -22;
+    if (mnt->writeRefusal) return 0; // nothing was changed, so nothing is pending
     const uint64_t began=RtcNowNs();
     if(reason==Ext2SyncReason::Auto)++mnt->syncProbe.autoCount;
     else if(reason==Ext2SyncReason::Fsync)++mnt->syncProbe.fsyncCount;
@@ -3582,6 +3586,12 @@ static const char* Ext2CheckGeometry(const Ext2Superblock& sb, Ext2Geometry& out
     return nullptr;
 }
 
+// Features of the volume that this driver implements. An unknown incompatible
+// feature means that even reading gives wrong results; an unknown read-only
+// compatible one means that writing damages structures the driver ignores.
+static constexpr uint32_t EXT2_KNOWN_INCOMPAT = 0x2;        // filetype
+static constexpr uint32_t EXT2_KNOWN_RO_COMPAT = 0x1 | 0x2; // sparse_super, large_file
+
 static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
 {
     EnsureLock();
@@ -3612,6 +3622,15 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
     if (const char* problem = Ext2CheckGeometry(sb, geometry)) {
         KPrintf("ext2: %s not mounted: %s\n", dev->name, problem);
         return false;
+    }
+    if (const uint32_t unknown = sb.s_feature_incompat & ~EXT2_KNOWN_INCOMPAT) {
+        KPrintf("ext2: %s not mounted: unsupported incompatible features 0x%x\n", dev->name, unknown);
+        return false;
+    }
+    const char* writeRefusal = nullptr;
+    if (const uint32_t unknown = sb.s_feature_ro_compat & ~EXT2_KNOWN_RO_COMPAT) {
+        writeRefusal = "features the ext2 driver cannot maintain";
+        KPrintf("ext2: %s is read-only: unsupported read-only-compatible features 0x%x\n", dev->name, unknown);
     }
     const uint32_t blockSize = geometry.blockSize;
     const uint32_t blockShift = geometry.blockShift;
@@ -3792,6 +3811,7 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
 #endif
     mnt->skipPermChecks = false;  // Caller can override for nix mount
     mnt->noAtime = __atomic_load_n(&g_ext2NoAtime[pdrv], __ATOMIC_ACQUIRE);
+    mnt->writeRefusal = writeRefusal;
     SerialPrintf("ext2: pdrv %u page-cache namespace %u (writable files uncached)\n",
                  pdrv, mnt->cacheNamespace);
     if (publish) DbgPrintf("ext2: mounted successfully\n");
