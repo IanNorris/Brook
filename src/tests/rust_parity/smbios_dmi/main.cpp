@@ -19,8 +19,9 @@ void RepairEntry(Buffer& bytes, bool newer) {
 void Compare(brook::parity::ParityRun& run) {
     auto check = [&](const Case& c) { CHECK_PARITY(run, Inputs(c), Run<Cpp>(c), Run<Rust>(c)); };
     Edges(check);
-    // Live-only entry points: a zero table address and a length of 3 with valid checksums. The C++ keeps
-    // the decoded fields and returns false, which the golden capture does not include.
+    // Live-only entry points with valid checksums. A zero table address or a table length of 3 returns false
+    // but keeps the decoded fields; an entry length of 3 is refused before decoding. The golden capture
+    // includes none of these.
     for (bool newer : {false, true}) {
         const size_t addressStart = newer ? 0x10 : 0x18, addressEnd = newer ? 0x18 : 0x1c;
         const size_t lengthField = newer ? 6 : 5;
@@ -32,6 +33,12 @@ void Compare(brook::parity::ParityRun& run) {
         shortLength.bytes[lengthField] = 3;
         RepairEntry(shortLength.bytes, newer);
         check(shortLength);
+        const size_t tableLengthStart = newer ? 0x0c : 0x16, tableLengthEnd = newer ? 0x10 : 0x18;
+        Case shortTable; shortTable.function = Function::Entry; shortTable.bytes = Entry(newer);
+        for (size_t i = tableLengthStart; i < tableLengthEnd; ++i) shortTable.bytes[i] = 0;
+        shortTable.bytes[tableLengthStart] = 3;
+        RepairEntry(shortTable.bytes, newer);
+        check(shortTable);
     }
     brook::golden::SplitMix64 random(CorpusSeed + 1);
     const auto count = brook::parity::CaseCount();
