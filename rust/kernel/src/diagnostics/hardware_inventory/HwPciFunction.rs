@@ -476,13 +476,15 @@ fn format_resizable_bar_capability(
         text.string(b"    rebar bar");
         text.dec(u64::from(control & PciResizableBarIndexMask));
         text.string(b" current ");
-        // PROPOSED DEVIATION, NOT REVIEWED (#153): the C++ shifts uint64_t(1) by 20 + field, which is
-        // undefined from 64 on (field 44 to 63). Here the count wraps modulo 64. No golden records this
-        // value; the Rust result is pinned by a unit test instead.
-        text.size(1u64.wrapping_shl(
-            PciResizableBarMinimumSizeShift
-                + ((control >> PciByteBits) & PciResizableBarCurrentSizeMask),
-        ));
+        // The device controls this field. Values past the last defined size would shift by 64 or
+        // more, so they are printed raw.
+        let current_size = (control >> PciByteBits) & PciResizableBarCurrentSizeMask;
+        if current_size < PciResizableBarSizeBitCount {
+            text.size(1u64 << (PciResizableBarMinimumSizeShift + current_size));
+        } else {
+            text.string(b"reserved ");
+            text.dec(u64::from(current_size));
+        }
         text.string(b" supported_mask ");
         text.hx(supported, PciUnpaddedDigits);
         let mut low_bit: Option<u32> = None;
@@ -745,9 +747,9 @@ mod tests {
         assert_eq!(space.offsets, vec![0x148, 0x144, 0x148]);
     }
 
-    /// PROPOSED DEVIATION, NOT REVIEWED (#153): a current-size field of 44 makes the Rust formatter
-    /// shift by 64 (wrapped, so the size is 1 B); the C++ shift is undefined there and no golden
-    /// records it. This pins only that the call completes and reads the same registers.
+    /// A current-size field of 44 prints the raw field (`current reserved 44`), the same text the C++
+    /// prints. The golden and the parity test pin the text; this pins that the call completes and reads
+    /// the same registers.
     #[test]
     fn a_resizable_bar_current_size_past_the_shift_limit_completes_with_the_same_reads() {
         let mut space = Space::new();
