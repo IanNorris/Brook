@@ -20,6 +20,7 @@
 #if defined(BROOK_GENERIC_INSTALL)
 #include "device_storage_policy.h"
 #endif
+#include "kprintf.h"
 #include "process.h"
 #include "process_fs.h"
 #include "memory/heap.h"
@@ -339,6 +340,9 @@ struct Ext2Mount {
     bool skipPermChecks;
     // No access-time updates (removable automounts: reading never writes).
     bool noAtime;
+    // Why this mount may never write, or nullptr. Decided once at mount; the
+    // VFS then shows the mount as read-only (Ext2WriteFenced).
+    const char* writeRefusal;
 };
 static constexpr uint32_t EXT2_INODE_CACHE_SIZE = 1024;
 static constexpr uint32_t EXT2_DIRENT_CACHE_SIZE = 1024;
@@ -606,7 +610,7 @@ struct Ext2RawBackend {
         return mnt->dev->ops->read(mnt->dev,offset,buffer,length)==static_cast<int>(length);
     }
     bool Write(uint64_t offset,const void* buffer,uint64_t length) {
-        if(mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
+        if(mnt->writeRefusal || mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
         if(length)mnt->backingDirty=true; // even a failed write can be partial
 #if defined(BROOK_GENERIC_INSTALL)
         const int result = mnt->checkedBacking
@@ -682,14 +686,14 @@ static uint32_t Ext2ResolvePath(Ext2Mount* mnt, uint32_t startIno,
 
 static bool Ext2WriteFenced(void* privateMount) {
     const auto* mnt=static_cast<const Ext2Mount*>(privateMount);
-    return __atomic_load_n(&mnt->writeError,__ATOMIC_ACQUIRE)!=0 || Ext2DeviceWriteFenced(mnt);
+    return mnt->writeRefusal || __atomic_load_n(&mnt->writeError,__ATOMIC_ACQUIRE)!=0 || Ext2DeviceWriteFenced(mnt);
 }
 
 // Write exactly `len` bytes to device at `byteOffset`.
 static bool Ext2DevWrite(Ext2Mount* mnt, uint64_t byteOffset, const void* buf, uint64_t len,
                          WriteBehindQueue::Kind kind=WriteBehindQueue::Kind::Other,uint32_t file=0)
 {
-    if(Ext2DeviceWriteFenced(mnt) || mnt->barrierFailed)return false;
+    if(mnt->writeRefusal || Ext2DeviceWriteFenced(mnt) || mnt->barrierFailed)return false;
     Ext2RawBackend io{mnt};
     if(!mnt->writeback.bytes)return io.Write(byteOffset,buf,len);
     if(!g_ext2QueueAvailable) {
@@ -1042,6 +1046,7 @@ static uint8_t* Ext2GetInodeBitmap(Ext2Mount* mnt, uint32_t group)
 static int Ext2Sync(Ext2Mount* mnt, Ext2SyncReason reason=Ext2SyncReason::Mount)
 {
     if (!mnt) return -22;
+    if (mnt->writeRefusal) return 0; // nothing was changed, so nothing is pending
     const uint64_t began=RtcNowNs();
     if(reason==Ext2SyncReason::Auto)++mnt->syncProbe.autoCount;
     else if(reason==Ext2SyncReason::Fsync)++mnt->syncProbe.fsyncCount;
@@ -1157,6 +1162,15 @@ static int Ext2FinishMutation(Ext2Mount* mnt,int result)
 // Block and inode allocation
 // ---------------------------------------------------------------------------
 
+// Bits the one-block bitmap of a group really holds. Ext2CheckGeometry already
+// refuses larger groups; the bound here keeps any later mistake in the counts
+// inside the buffer.
+static uint32_t Ext2BoundedBitmapBits(const Ext2Mount* mnt, uint32_t bits)
+{
+    const uint32_t held = mnt->blockSize * 8;
+    return bits < held ? bits : held;
+}
+
 // Allocate a free block from the bitmap. Returns block number or 0 on failure.
 static uint32_t Ext2AllocBlock(Ext2Mount* mnt)
 {
@@ -1178,7 +1192,8 @@ static uint32_t Ext2AllocBlock(Ext2Mount* mnt)
 
         uint32_t blocksInGroup = mnt->blocksPerGroup;
         if (g == mnt->groupCount - 1)
-            blocksInGroup = mnt->totalBlocks - g * mnt->blocksPerGroup;
+            blocksInGroup = mnt->totalBlocks - mnt->firstDataBlock - g * mnt->blocksPerGroup;
+        blocksInGroup = Ext2BoundedBitmapBits(mnt, blocksInGroup);
 
         uint32_t start = mnt->nextFreeBlockHint ? mnt->nextFreeBlockHint[g] : 0;
         if (start >= blocksInGroup) start = 0;
@@ -1224,7 +1239,7 @@ static bool Ext2FreeBlock(Ext2Mount* mnt, uint32_t blockNum)
     uint32_t rel = blockNum - mnt->firstDataBlock;
     uint32_t g = rel / mnt->blocksPerGroup;
     uint32_t bit = rel % mnt->blocksPerGroup;
-    if (g >= mnt->groupCount) return false;
+    if (g >= mnt->groupCount || bit >= Ext2BoundedBitmapBits(mnt, mnt->blocksPerGroup)) return false;
 
     uint8_t* bitmap = Ext2GetBlockBitmap(mnt, g);
     if (!bitmap) return false;
@@ -1257,10 +1272,11 @@ static uint32_t Ext2AllocInode(Ext2Mount* mnt, bool isDir)
         uint8_t* bitmap = Ext2GetInodeBitmap(mnt, g);
         if (!bitmap) continue;
 
+        const uint32_t inodesInGroup = Ext2BoundedBitmapBits(mnt, mnt->inodesPerGroup);
         uint32_t start = mnt->nextFreeInodeHint ? mnt->nextFreeInodeHint[g] : 0;
-        if (start >= mnt->inodesPerGroup) start = 0;
+        if (start >= inodesInGroup) start = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
-            uint32_t end = (pass == 0) ? mnt->inodesPerGroup : start;
+            uint32_t end = (pass == 0) ? inodesInGroup : start;
             uint32_t bit = (pass == 0) ? start : 0;
             while (bit < end) {
                 // 64-bit word scan: skip 64 bits at once when fully set
@@ -1287,7 +1303,7 @@ static uint32_t Ext2AllocInode(Ext2Mount* mnt, bool isDir)
             }
             if (start == 0) break;
         }
-        if (mnt->nextFreeInodeHint) mnt->nextFreeInodeHint[g] = mnt->inodesPerGroup;
+        if (mnt->nextFreeInodeHint) mnt->nextFreeInodeHint[g] = inodesInGroup;
     }
     return 0;
 }
@@ -1298,7 +1314,7 @@ static bool Ext2FreeInode(Ext2Mount* mnt, uint32_t ino, bool isDir)
     if (ino == 0) return false;
     uint32_t g = (ino - 1) / mnt->inodesPerGroup;
     uint32_t bit = (ino - 1) % mnt->inodesPerGroup;
-    if (g >= mnt->groupCount) return false;
+    if (g >= mnt->groupCount || bit >= Ext2BoundedBitmapBits(mnt, mnt->inodesPerGroup)) return false;
 
     uint8_t* bitmap = Ext2GetInodeBitmap(mnt, g);
     if (!bitmap) return false;
@@ -1875,7 +1891,8 @@ static bool Ext2CollectFreeTree(Ext2Mount* mnt, uint32_t block, unsigned depth,
     uint32_t rel = block - mnt->firstDataBlock;
     uint8_t* bitmap = Ext2GetBlockBitmap(mnt, rel / mnt->blocksPerGroup);
     uint32_t bit = rel % mnt->blocksPerGroup;
-    if (!bitmap || !(bitmap[bit / 8] & (1 << (bit % 8)))) return false;
+    if (!bitmap || bit >= Ext2BoundedBitmapBits(mnt, mnt->blocksPerGroup) ||
+        !(bitmap[bit / 8] & (1 << (bit % 8)))) return false;
     if (depth) {
         auto* entries = static_cast<uint32_t*>(kmalloc(mnt->blockSize));
         if (!entries) return false;
@@ -3518,6 +3535,63 @@ static uint64_t Ext2CacheId(const Ext2Mount* mnt, uint32_t ino)
     return (static_cast<uint64_t>(mnt->cacheNamespace) << 32) | ino;
 }
 
+// Sizes derived from a superblock that Ext2CheckGeometry accepted.
+struct Ext2Geometry {
+    uint32_t blockSize, blockShift, inodeSize, groupCount, descriptorBytes;
+    uint64_t descriptorOffset;
+};
+
+// Everything the driver computes from the superblock before it trusts the
+// volume. The superblock may come from any USB stick, so each value is checked
+// before it is used for a division, an allocation, a read or a bitmap index.
+// Returns the problem, or nullptr when the volume can be mounted.
+static const char* Ext2CheckGeometry(const Ext2Superblock& sb, Ext2Geometry& out)
+{
+    constexpr uint32_t MaxLogBlockSize = 6; // 64 KiB blocks
+    constexpr uint32_t MinInodeSize = 128;  // also the fixed size of revision 0
+    constexpr uint32_t BitsPerByte = 8;
+    constexpr uint64_t MaxDeviceRead = 0x7fffffff; // device reads return the length as an int
+    if (sb.s_log_block_size > MaxLogBlockSize) return "unsupported block size";
+    const uint32_t blockSize = 1024u << sb.s_log_block_size;
+
+    const uint32_t inodeSize = sb.s_rev_level >= 1 ? sb.s_inode_size : MinInodeSize;
+    if (inodeSize < MinInodeSize || inodeSize > blockSize || (inodeSize & (inodeSize - 1)))
+        return "invalid inode size";
+
+    // Bytes 0-1023 are left for a boot loader, so with 1 KiB blocks the
+    // superblock is block 1 and the first group starts there.
+    const uint32_t firstBlock = blockSize == 1024 ? 1 : 0;
+    if (sb.s_first_data_block != firstBlock) return "invalid first data block";
+    if (sb.s_blocks_count <= firstBlock) return "no blocks";
+
+    // Each group's bitmaps are one block, so a group holds at most that many bits.
+    const uint32_t bitmapBits = blockSize * BitsPerByte;
+    if (!sb.s_blocks_per_group || sb.s_blocks_per_group > bitmapBits) return "blocks per group do not fit the bitmap";
+    if (!sb.s_inodes_per_group || sb.s_inodes_per_group > bitmapBits) return "inodes per group do not fit the bitmap";
+
+    // Rounded up without adding first, which could wrap.
+    const uint32_t groupCount = (sb.s_blocks_count - firstBlock - 1) / sb.s_blocks_per_group + 1;
+    if (uint64_t(groupCount) * sb.s_inodes_per_group != sb.s_inodes_count) return "inode count does not match the groups";
+
+    // The descriptor table follows the superblock and lies inside the first group.
+    const uint64_t descriptorOffset = uint64_t(firstBlock + 1) * blockSize;
+    const uint64_t descriptorBytes = uint64_t(groupCount) * sizeof(Ext2BlockGroupDesc);
+    const uint64_t blocksLeft = sb.s_blocks_count - firstBlock;
+    const uint64_t firstGroupBlocks = blocksLeft < sb.s_blocks_per_group ? blocksLeft : sb.s_blocks_per_group;
+    if (descriptorBytes > MaxDeviceRead ||
+        descriptorOffset + descriptorBytes > (firstBlock + firstGroupBlocks) * blockSize)
+        return "group descriptors do not fit the first group";
+
+    out = {blockSize, 10 + sb.s_log_block_size, inodeSize, groupCount, uint32_t(descriptorBytes), descriptorOffset};
+    return nullptr;
+}
+
+// Features of the volume that this driver implements. An unknown incompatible
+// feature means that even reading gives wrong results; an unknown read-only
+// compatible one means that writing damages structures the driver ignores.
+static constexpr uint32_t EXT2_KNOWN_INCOMPAT = 0x2;        // filetype
+static constexpr uint32_t EXT2_KNOWN_RO_COMPAT = 0x1 | 0x2; // sparse_super, large_file
+
 static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
 {
     EnsureLock();
@@ -3544,40 +3618,31 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
         return false;
     }
 
-    // Sanity-check critical superblock fields to avoid division-by-zero or
-    // wildly oversized allocations from a corrupted image.
-    if (sb.s_blocks_per_group == 0 || sb.s_inodes_per_group == 0) {
-        SerialPrintf("ext2: corrupt superblock — blocks_per_group=%u inodes_per_group=%u\n",
-                     sb.s_blocks_per_group, sb.s_inodes_per_group);
+    Ext2Geometry geometry;
+    if (const char* problem = Ext2CheckGeometry(sb, geometry)) {
+        KPrintf("ext2: %s not mounted: %s\n", dev->name, problem);
         return false;
     }
-    if (sb.s_log_block_size > 6) { // max 64K blocks
-        SerialPrintf("ext2: unreasonable s_log_block_size=%u\n", sb.s_log_block_size);
+    if (const uint32_t unknown = sb.s_feature_incompat & ~EXT2_KNOWN_INCOMPAT) {
+        KPrintf("ext2: %s not mounted: unsupported incompatible features 0x%x\n", dev->name, unknown);
         return false;
     }
-
-    uint32_t blockSize = 1024u << sb.s_log_block_size;
-    uint32_t blockShift = 10 + sb.s_log_block_size;
-
-    // Compute group count
-    uint32_t groupCount = (sb.s_blocks_count + sb.s_blocks_per_group - 1)
-                          / sb.s_blocks_per_group;
-
-    // Inode size: rev 0 = 128, rev 1+ = s_inode_size
-    uint32_t inodeSize = (sb.s_rev_level >= 1) ? sb.s_inode_size : 128;
+    const char* writeRefusal = nullptr;
+    if (const uint32_t unknown = sb.s_feature_ro_compat & ~EXT2_KNOWN_RO_COMPAT) {
+        writeRefusal = "features the ext2 driver cannot maintain";
+        KPrintf("ext2: %s is read-only: unsupported read-only-compatible features 0x%x\n", dev->name, unknown);
+    }
+    const uint32_t blockSize = geometry.blockSize;
+    const uint32_t blockShift = geometry.blockShift;
+    const uint32_t groupCount = geometry.groupCount;
+    const uint32_t inodeSize = geometry.inodeSize;
 
     SerialPrintf("ext2: %s — %u blocks, %u inodes, %u block size, %u groups\n",
                  dev->name, sb.s_blocks_count, sb.s_inodes_count, blockSize, groupCount);
 
     // Read block group descriptor table
-    // Starts at the block after the superblock (block 1 for 1K blocks, or byte offset blockSize for 2K+)
-    uint64_t bgdtOff;
-    if (blockSize == 1024)
-        bgdtOff = 2048; // block 2 for 1K block sizes
-    else
-        bgdtOff = blockSize; // block 1 for 2K+ block sizes
-
-    uint32_t bgdtSize = groupCount * sizeof(Ext2BlockGroupDesc);
+    const uint64_t bgdtOff = geometry.descriptorOffset;
+    const uint32_t bgdtSize = geometry.descriptorBytes;
     auto* bgdt = static_cast<Ext2BlockGroupDesc*>(kmalloc(bgdtSize));
     if (!bgdt) { SerialPuts("ext2: BGDT alloc failed\n"); return false; }
 
@@ -3746,6 +3811,7 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
 #endif
     mnt->skipPermChecks = false;  // Caller can override for nix mount
     mnt->noAtime = __atomic_load_n(&g_ext2NoAtime[pdrv], __ATOMIC_ACQUIRE);
+    mnt->writeRefusal = writeRefusal;
     SerialPrintf("ext2: pdrv %u page-cache namespace %u (writable files uncached)\n",
                  pdrv, mnt->cacheNamespace);
     if (publish) DbgPrintf("ext2: mounted successfully\n");

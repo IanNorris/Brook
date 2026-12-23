@@ -201,6 +201,7 @@ uint64_t RtcNowNs(){static uint64_t n=0;return ++n;}
 int DeviceFlush(Device*){++flushCalls;return failFlush?-5:0;}
 extern "C" int DeviceWrite(Device* device,uint64_t offset,const void* bytes,uint64_t size){return device->ops->write(device,offset,bytes,size);}
 extern "C" void SerialPrintf(const char*,...){}
+extern "C" void KPrintf(const char*,...){}
 void SerialPuts(const char*){}
 }
 // Production walker combined with the production Ext2 object callbacks. This

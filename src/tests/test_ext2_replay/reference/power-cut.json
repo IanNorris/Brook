@@ -1,0 +1,391 @@
+{
+ "sample": {
+  "durability/4k/direct": {
+   "points": 40,
+   "preen_refused": 7,
+   "stale_data": 3,
+   "drop_repair_failed": 0,
+   "drop_lost": 1
+  },
+  "durability/4k/queue": {
+   "points": 40,
+   "preen_refused": 2,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 1
+  },
+  "durability/4k/stream": {
+   "points": 40,
+   "preen_refused": 4,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 1
+  },
+  "durability/linux/direct": {
+   "points": 40,
+   "preen_refused": 3,
+   "stale_data": 4,
+   "drop_repair_failed": 0,
+   "drop_lost": 2
+  },
+  "full-disk/4k/direct": {
+   "points": 40,
+   "preen_refused": 0,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "full-disk/4k/queue": {
+   "points": 40,
+   "preen_refused": 0,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "full-disk/4k/stream": {
+   "points": 40,
+   "preen_refused": 0,
+   "stale_data": 0,
+   "drop_repair_failed": 1,
+   "drop_lost": 0
+  },
+  "full-disk/linux/direct": {
+   "points": 40,
+   "preen_refused": 0,
+   "stale_data": 2,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/4k/direct": {
+   "points": 40,
+   "preen_refused": 9,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/4k/queue": {
+   "points": 40,
+   "preen_refused": 10,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/4k/stream": {
+   "points": 40,
+   "preen_refused": 6,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/linux/direct": {
+   "points": 40,
+   "preen_refused": 9,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/4k/direct": {
+   "points": 40,
+   "preen_refused": 2,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/4k/queue": {
+   "points": 40,
+   "preen_refused": 1,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/4k/stream": {
+   "points": 40,
+   "preen_refused": 0,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/linux/direct": {
+   "points": 40,
+   "preen_refused": 3,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/4k/direct": {
+   "points": 40,
+   "preen_refused": 3,
+   "stale_data": 1,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/4k/queue": {
+   "points": 40,
+   "preen_refused": 1,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/4k/stream": {
+   "points": 40,
+   "preen_refused": 2,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/linux/direct": {
+   "points": 40,
+   "preen_refused": 3,
+   "stale_data": 3,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  }
+ },
+ "full": {
+  "contents/4k/direct": {
+   "points": 400,
+   "preen_refused": 2,
+   "stale_data": 160,
+   "drop_repair_failed": 8,
+   "drop_lost": 0
+  },
+  "contents/4k/queue": {
+   "points": 342,
+   "preen_refused": 2,
+   "stale_data": 24,
+   "drop_repair_failed": 5,
+   "drop_lost": 0
+  },
+  "contents/4k/stream": {
+   "points": 400,
+   "preen_refused": 2,
+   "stale_data": 153,
+   "drop_repair_failed": 3,
+   "drop_lost": 0
+  },
+  "contents/1k/direct": {
+   "points": 400,
+   "preen_refused": 0,
+   "stale_data": 198,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "contents/linux/direct": {
+   "points": 400,
+   "preen_refused": 2,
+   "stale_data": 156,
+   "drop_repair_failed": 6,
+   "drop_lost": 0
+  },
+  "durability/4k/direct": {
+   "points": 269,
+   "preen_refused": 22,
+   "stale_data": 18,
+   "drop_repair_failed": 0,
+   "drop_lost": 5
+  },
+  "durability/4k/queue": {
+   "points": 231,
+   "preen_refused": 19,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 3
+  },
+  "durability/4k/stream": {
+   "points": 255,
+   "preen_refused": 22,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 4
+  },
+  "durability/1k/direct": {
+   "points": 400,
+   "preen_refused": 17,
+   "stale_data": 57,
+   "drop_repair_failed": 0,
+   "drop_lost": 3
+  },
+  "durability/linux/direct": {
+   "points": 269,
+   "preen_refused": 22,
+   "stale_data": 18,
+   "drop_repair_failed": 0,
+   "drop_lost": 5
+  },
+  "full-disk/4k/direct": {
+   "points": 400,
+   "preen_refused": 0,
+   "stale_data": 1,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "full-disk/4k/queue": {
+   "points": 400,
+   "preen_refused": 0,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "full-disk/4k/stream": {
+   "points": 400,
+   "preen_refused": 1,
+   "stale_data": 0,
+   "drop_repair_failed": 20,
+   "drop_lost": 0
+  },
+  "full-disk/1k/direct": {
+   "points": 400,
+   "preen_refused": 0,
+   "stale_data": 4,
+   "drop_repair_failed": 1,
+   "drop_lost": 0
+  },
+  "full-disk/linux/direct": {
+   "points": 400,
+   "preen_refused": 0,
+   "stale_data": 7,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "groups/4k/direct": {
+   "points": 400,
+   "preen_refused": 5,
+   "stale_data": 39,
+   "drop_repair_failed": 0,
+   "drop_lost": 12
+  },
+  "groups/4k/queue": {
+   "points": 400,
+   "preen_refused": 9,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 15
+  },
+  "groups/4k/stream": {
+   "points": 400,
+   "preen_refused": 15,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 16
+  },
+  "groups/1k/direct": {
+   "points": 400,
+   "preen_refused": 5,
+   "stale_data": 62,
+   "drop_repair_failed": 0,
+   "drop_lost": 1
+  },
+  "groups/linux/direct": {
+   "points": 400,
+   "preen_refused": 8,
+   "stale_data": 43,
+   "drop_repair_failed": 0,
+   "drop_lost": 11
+  },
+  "links/4k/direct": {
+   "points": 109,
+   "preen_refused": 22,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/4k/queue": {
+   "points": 90,
+   "preen_refused": 22,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/4k/stream": {
+   "points": 109,
+   "preen_refused": 22,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/1k/direct": {
+   "points": 114,
+   "preen_refused": 22,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "links/linux/direct": {
+   "points": 109,
+   "preen_refused": 22,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/4k/direct": {
+   "points": 400,
+   "preen_refused": 16,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/4k/queue": {
+   "points": 381,
+   "preen_refused": 17,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/4k/stream": {
+   "points": 400,
+   "preen_refused": 17,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/1k/direct": {
+   "points": 400,
+   "preen_refused": 14,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "names/linux/direct": {
+   "points": 400,
+   "preen_refused": 17,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/4k/direct": {
+   "points": 196,
+   "preen_refused": 8,
+   "stale_data": 15,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/4k/queue": {
+   "points": 168,
+   "preen_refused": 7,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/4k/stream": {
+   "points": 180,
+   "preen_refused": 8,
+   "stale_data": 0,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/1k/direct": {
+   "points": 400,
+   "preen_refused": 5,
+   "stale_data": 60,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  },
+  "open-unlinked/linux/direct": {
+   "points": 196,
+   "preen_refused": 8,
+   "stale_data": 15,
+   "drop_repair_failed": 0,
+   "drop_lost": 0
+  }
+ }
+}
