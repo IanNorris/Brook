@@ -59,7 +59,7 @@ static void RootsAndLists() {
             CHECK(VolumeFatRootIsMultiboot(dir,sizeof(dir))==rust::VolumeFatRootIsMultiboot(dir,sizeof(dir)));
         }
     }
-    for (const char* label:{(const char*)nullptr,"Ventoy","VTOYEFI","e2b","MULTIBOOT","Ventoy2","","STICK"})
+    for (const char* label:{(const char*)nullptr,"Ventoy","VTOYEFI","e2b","MULTIBOOT","Ventoy2","","STICK","ERB","eRb","erb","E2b","E3B"})
         CHECK(VolumeLabelIsMultiboot(label)==rust::VolumeLabelIsMultiboot(label));
     const char* lists[]={nullptr,"","# notes\n ABCD-1234 \r\n","*\n","abcd-1234 # comment\nXYZ\n","label:STICK\n"};
     for (const char* list:lists) for (const char* uuid:{(const char*)nullptr,"","ABCD-1234","abcd-1234","XYZ","STICK","ABCD-123"})
@@ -78,6 +78,19 @@ static void RootsAndLists() {
     CHECK(VolumeGptHasMicrosoftType(header,entries,512)==rust::VolumeGptHasMicrosoftType(header,entries,512));
     header[84]=127;
     CHECK(VolumeGptHasMicrosoftType(header,entries,512)==rust::VolumeGptHasMicrosoftType(header,entries,512));
+}
+
+// Every 3-byte label with each byte in 1..255, compared with the C++ matcher.
+static void ThreeByteLabels() {
+    unsigned multiboot=0;
+    for (unsigned a=1;a<=255;++a) for (unsigned b=1;b<=255;++b) for (unsigned c=1;c<=255;++c) {
+        const char label[4]={char(a),char(b),char(c),0};
+        const bool cpp=VolumeLabelIsMultiboot(label),rs=rust::VolumeLabelIsMultiboot(label);
+        CHECK(cpp==rs);
+        multiboot+=cpp;
+    }
+    CHECK(multiboot>0);
+    std::printf("three-byte labels: %u multi-boot\n",multiboot);
 }
 
 static void WritePolicy() {
@@ -118,7 +131,7 @@ static void SealPlans() {
     compare("maximum byte count",UINT64_MAX,edge,1);
 }
 int main() {
-    Names(); RootsAndLists(); WritePolicy(); SealPlans();
+    Names(); RootsAndLists(); ThreeByteLabels(); WritePolicy(); SealPlans();
     if (failures) return 1;
     std::puts("test_volume_probe_boundary: OK");
     return 0;

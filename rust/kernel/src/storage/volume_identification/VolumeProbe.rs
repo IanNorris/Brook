@@ -178,7 +178,9 @@ impl Default for VolumeIdentity {
         }
     }
 }
-const _: () = assert!(size_of::<VolumeIdentity>() <= 256);
+/// README cap for by-value FFI state.
+const ByValueMaximumBytes: usize = 256;
+const _: () = assert!(size_of::<VolumeIdentity>() <= ByValueMaximumBytes);
 
 pub fn same(bytes: &[u8], offset: usize, text: &[u8]) -> bool {
     bytes

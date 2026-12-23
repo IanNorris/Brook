@@ -291,7 +291,7 @@ pub unsafe extern "C" fn brook_rust_storage_volume_plan_disk_seal(
     writable: ForeignBytes,
     mut ranges: ForeignBytesMut,
 ) -> VolumeSealOutcome {
-    if writable.length() % ExtentBytes != 0
+    if !writable.length().is_multiple_of(ExtentBytes)
         || ranges.length() != VolumeSealOutputBytes
         || ForeignBoundary::disjoint(&writable, &ranges).is_err()
     {

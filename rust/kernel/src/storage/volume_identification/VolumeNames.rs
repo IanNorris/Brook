@@ -19,35 +19,47 @@ const FatLongNameAttribute: u8 = 0x0f;
 const FatVolumeLabelAttribute: u8 = 0x08;
 const FatLabelAttributeMask: u8 = 0x18;
 const MediaNameMaximum: usize = 40;
-const UniqueFirstSuffix: u32 = 2;
-const UniqueSuffixLimit: u32 = 100;
+const MediaNameMinimumCapacity: usize = 2; // one character plus the NUL
+pub const UniqueFirstSuffix: u32 = 2;
+pub const UniqueSuffixLimit: u32 = 100;
+// The C++ folds case by subtracting this from any byte, so R also matches the 2 in E2B.
+// Kept as is: the match only makes a stick read-only.
+const AsciiCaseOffset: u8 = b'a' - b'A';
 const GptEntryCountOffset: usize = 80;
 const GptEntrySizeOffset: usize = 84;
 const GptEntryMinimum: u32 = 128;
 const GptEntryMaximum: u32 = 4096;
 const GptEntryAlignment: u32 = 8;
 
+// Microsoft GPT partition types, in the C++ order: basic data (also BitLocker), reserved,
+// recovery, LDM metadata, LDM data, Storage Spaces.
 const MicrosoftTypes: [[u8; 16]; 6] = [
+    // basic data
     [
         0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99,
         0xc7,
     ],
+    // reserved
     [
         0x16, 0xe3, 0xc9, 0xe3, 0x5c, 0x0b, 0xb8, 0x4d, 0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15,
         0xae,
     ],
+    // recovery
     [
         0xa4, 0xbb, 0x94, 0xde, 0xd1, 0x06, 0x40, 0x4d, 0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6,
         0xac,
     ],
+    // LDM metadata
     [
         0xaa, 0xc8, 0x08, 0x58, 0x8f, 0x7e, 0xe0, 0x42, 0x85, 0xd2, 0xe1, 0xe9, 0x04, 0x34, 0xcf,
         0xb3,
     ],
+    // LDM data
     [
         0xa0, 0x60, 0x9b, 0xaf, 0x31, 0x14, 0x62, 0x4f, 0xbc, 0x68, 0x33, 0x11, 0x71, 0x4a, 0x69,
         0xad,
     ],
+    // Storage Spaces
     [
         0x8f, 0xaf, 0x5c, 0xe7, 0x80, 0xf6, 0xee, 0x4c, 0xaf, 0xa3, 0xb0, 0x01, 0xe5, 0x6e, 0xfc,
         0x2d,
@@ -115,7 +127,12 @@ pub fn fat_root_is_multiboot(directory: &[u8]) -> bool {
 
 pub fn label_is_multiboot(label: &[u8]) -> bool {
     const Names: [&[u8]; 4] = [b"VENTOY", b"VTOYEFI", b"E2B", b"MULTIBOOT"];
-    Names.iter().any(|name| label.eq_ignore_ascii_case(name))
+    Names.iter().any(|name| {
+        label.len() == name.len()
+            && label.iter().zip(name.iter()).all(|(&byte, &marker)| {
+                byte == marker || byte.wrapping_sub(AsciiCaseOffset) == marker
+            })
+    })
 }
 
 pub fn gpt_has_microsoft_type(header: &[u8], entries: &[u8]) -> bool {
@@ -180,7 +197,7 @@ pub fn fat_root_label(directory: &[u8], capacity: usize) -> VolumeTextOutcome {
 
 pub fn media_name(label: &[u8], fallback: &[u8], capacity: usize) -> VolumeTextOutcome {
     let mut result = VolumeTextOutcome::default();
-    if capacity < 2 {
+    if capacity < MediaNameMinimumCapacity {
         return result;
     }
     let limit = (capacity - 1).min(MediaNameMaximum);
@@ -261,6 +278,13 @@ pub fn unique_suffix(base: u32, capacity: u32, number: u32) -> VolumeSuffixOutco
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiboot_label_match_folds_case_and_the_ascii_case_offset() {
+        // The C++ accepts a byte 32 above its marker, so R matches the 2 in E2B.
+        assert!(label_is_multiboot(b"ERB"));
+        assert!(!label_is_multiboot(b"E3B"));
+    }
+
     #[test]
     fn fixed_labels_names_and_suffixes_preserve_bytes() {
         let mut label = [0x5a; 12];

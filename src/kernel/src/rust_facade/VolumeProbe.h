@@ -132,7 +132,7 @@ inline bool VolumeUniqueName(char* name,unsigned capacity,Taken taken) {
     unsigned base=0;
     while (base<capacity && name[base]) ++base;
     if (base==capacity) return false;
-    for (unsigned n=2;n<100;++n) {
+    for (unsigned n=BrookRustUniqueFirstSuffix;n<BrookRustUniqueSuffixLimit;++n) {
         const auto suffix=brook_rust_storage_volume_unique_suffix(base,capacity,n);
         if (!suffix.succeeded || suffix.length>sizeof(suffix.bytes) || suffix.at>=capacity
             || suffix.length>=capacity-suffix.at) return false;

@@ -429,17 +429,21 @@
  */
 #define BrookRustWholePartitionMiB 0
 
+#define BrookRustVolumeFatNameBytes 11
+
+#define BrookRustVolumeSuffixMaximumBytes 3
+
+#define BrookRustUniqueFirstSuffix 2
+
+#define BrookRustUniqueSuffixLimit 100
+
+#define BrookRustVolumeMaximumSealRanges 16
+
 #define BrookRustVolumeLabelBytes 48
 
 #define BrookRustVolumeUuidBytes 40
 
 #define BrookRustFatDirectoryEntryBytes 32
-
-#define BrookRustVolumeFatNameBytes 11
-
-#define BrookRustVolumeSuffixMaximumBytes 3
-
-#define BrookRustVolumeMaximumSealRanges 16
 
 /*
  Outcome of the static `_S5` search; the numbers match the C++ `AcpiS5Result`.

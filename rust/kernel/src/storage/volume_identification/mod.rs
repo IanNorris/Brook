@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 #[allow(non_snake_case)]
-pub mod VolumeProbe;
-#[allow(non_snake_case)]
 pub mod VolumeNames;
 #[allow(non_snake_case)]
 pub mod VolumePolicy;
+#[allow(non_snake_case)]
+pub mod VolumeProbe;
