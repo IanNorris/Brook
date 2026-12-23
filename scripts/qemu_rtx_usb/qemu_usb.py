@@ -58,7 +58,7 @@ class RtxUsbVm:
     BRIDGE_ID = r'BRIDGE_V3_LOCAL build=\S+ boot_id=[0-9a-f]{32}'
 
     def __init__(self, base_disk, set_dir, out_dir, *, memory=6144, smp=4, forwards=DEFAULT_FORWARDS,
-                 name='usb', overlay=None, extra_args=()):
+                 name='usb', overlay=None, extra_args=(), boot_port=None, xhci_ports=None):
         if memory > MAX_MEMORY_MIB:
             raise ValueError('guests are limited to 8 GiB')
         self.base = Path(base_disk).resolve(strict=True)
@@ -70,6 +70,9 @@ class RtxUsbVm:
         self.serial = self.out / f'{name}-com1.log'
         self.vars = self.out / f'{name}-vars.fd'
         self.extra_args = list(extra_args)
+        # Root port numbers decide the kernel's usbN order; None leaves QEMU's defaults.
+        self.controller = 'qemu-xhci,id=xhci' + (f',p2={xhci_ports},p3={xhci_ports}' if xhci_ports else '')
+        self.boot_device = 'usb-storage,bus=xhci.0,drive=u0,bootindex=0' + (f',port={boot_port}' if boot_port else '')
         self.proc = None
         self._lock = None
         self._qmp = None
@@ -106,9 +109,9 @@ class RtxUsbVm:
             '-m', str(self.memory),
             '-drive', f'if=pflash,format=raw,readonly=on,file={OVMF_FV}/OVMF_CODE.fd',
             '-drive', f'if=pflash,format=raw,file={self.vars}',
-            '-device', 'qemu-xhci,id=xhci',
+            '-device', self.controller,
             '-drive', f'file={self.overlay},format=qcow2,if=none,id=u0',
-            '-device', 'usb-storage,bus=xhci.0,drive=u0,bootindex=0',
+            '-device', self.boot_device,
             '-device', 'usb-kbd,bus=xhci.0',
             '-netdev', f'user,id=net0,restrict=on{fwd}', '-device', 'usb-net,bus=xhci.0,netdev=net0',
             '-display', 'none', '-vga', 'std', '-serial', f'file:{self.serial}',
