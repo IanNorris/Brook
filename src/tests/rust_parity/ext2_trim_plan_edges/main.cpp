@@ -3,20 +3,29 @@
 // All other inputs, including all submitted bytes' SHA-256 digests, compare exactly.
 #include "TrimEdgesCorpus.h"
 #include "Parity.h"
+#include <cstddef>
 #include "rust_facade/SsdTrimPlan.h"
 
 using namespace brook::trim_edges;
 using brook::parity::Bytes;
-using brook::TrimRange;
 
 namespace {
+brook::TrimRange ToKernel(brook::cpp_reference::TrimRange range) { return {range.lba, range.sectors}; }
+
+// The facade takes the kernel's types; the corpus is the reference copy (task #60), layout-identical.
+static_assert(sizeof(brook::cpp_reference::TrimRange) == sizeof(brook::TrimRange), "TrimRange size");
+static_assert(offsetof(brook::cpp_reference::TrimRange, lba) == offsetof(brook::TrimRange, lba), "lba offset");
+static_assert(offsetof(brook::cpp_reference::TrimRange, sectors) == offsetof(brook::TrimRange, sectors),
+              "sectors offset");
+
 struct RustImpl {
-    static bool Inside(TrimRange range,TrimRange bounds) {
-        return brook::rust_facade::TrimRangeInside(range,bounds);
+    static bool Inside(brook::cpp_reference::TrimRange range, brook::cpp_reference::TrimRange bounds) {
+        return brook::rust_facade::TrimRangeInside(ToKernel(range), ToKernel(bounds));
     }
     template<class Submit> static bool Payload(const Spec& s,uint8_t* scratch,Submit submit) {
-        return brook::rust_facade::TrimVisitPayloads(s.hasRange?&s.range:nullptr,s.hasRange?1:0,s.bounds,
-            s.nullReserved?nullptr:&s.reserved,s.reservedCount,scratch,s.scratchBytes,s.identifyLimit,submit);
+        const brook::TrimRange range = ToKernel(s.range), bounds = ToKernel(s.bounds), reserved = ToKernel(s.reserved);
+        return brook::rust_facade::TrimVisitPayloads(s.hasRange?&range:nullptr,s.hasRange?1:0,bounds,
+            s.nullReserved?nullptr:&reserved,s.reservedCount,scratch,s.scratchBytes,s.identifyLimit,submit);
     }
 };
 Outcome WithDeclaredDeviations(const Spec& s,Outcome original) {

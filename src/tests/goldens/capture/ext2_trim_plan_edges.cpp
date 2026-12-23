@@ -1,4 +1,5 @@
-// golden-source: src/kernel/src/ssd_trim_plan.h
+// golden-source: src/tests/rust_parity/reference/ssd_trim_plan.h
+// golden-source: src/kernel/src/ahci_read_plan.h
 // golden-source: src/tests/rust_parity/ext2_trim_plan_edges/TrimEdgesCorpus.h
 // golden-source: src/tests/rust_parity/common/Sha256.h
 #include "TrimEdgesCorpus.h"

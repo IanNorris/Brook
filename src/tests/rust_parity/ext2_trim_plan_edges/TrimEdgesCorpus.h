@@ -6,9 +6,12 @@
 #include <string>
 #include "GoldenWriter.h"
 #include "Sha256.h"
-#include "ssd_trim_plan.h"
+#include "../reference/ssd_trim_plan.h"
 
 namespace brook::trim_edges {
+
+// The C++ reference copy of the planner (task #60); the RustImpl in main.cpp converts to the kernel types.
+using namespace brook::cpp_reference;
 using golden::Record;
 constexpr uint64_t Seed=0x7472696d65646765ULL;
 constexpr uint64_t LiveSeed=0x7472696d65646766ULL;
@@ -40,9 +43,9 @@ inline Record Encode(const Spec& s,const Outcome& outcome) {
     return r;
 }
 struct CppImpl {
-    static bool Inside(TrimRange range,TrimRange bounds) { return TrimRangeInside(range,bounds); }
+    static bool Inside(TrimRange range,TrimRange bounds) { return brook::cpp_reference::TrimRangeInside(range,bounds); }
     template<class Submit> static bool Payload(const Spec& s,uint8_t* scratch,Submit submit) {
-        return TrimVisitPayloads(s.hasRange?&s.range:nullptr,s.hasRange?1:0,s.bounds,
+        return brook::cpp_reference::TrimVisitPayloads(s.hasRange?&s.range:nullptr,s.hasRange?1:0,s.bounds,
             s.nullReserved?nullptr:&s.reserved,s.reservedCount,scratch,s.scratchBytes,s.identifyLimit,submit);
     }
 };

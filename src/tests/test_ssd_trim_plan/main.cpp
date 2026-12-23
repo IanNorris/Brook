@@ -150,6 +150,8 @@ static void TestCleanScan()
 
 int main()
 {
+    // The helpers below have no facade: they run on the test-only reference copy (task #60).
+    namespace ref = brook::cpp_reference;
     SsdTrimRequest request{};
     assert(SsdTrimParseRequest(nullptr, 0, request));
     assert(!request.run && request.minimumMiB == 1 && !request.maximumMiB);
@@ -160,15 +162,15 @@ int main()
     assert(!SsdTrimParseRequest("run", 3, request));
     TestExt2Metadata();
     TestCleanScan();
-    const TrimRange partition{2048, 524288};
-    const TrimRange reserved[] = {{2048, 8}, {3000, 16}, {7000, 128}};
-    assert(TrimRangeAllowed({2056, 944}, partition, reserved, 3));
-    assert(!TrimRangeAllowed({2055, 1}, partition, reserved, 3));
-    assert(!TrimRangeAllowed({2999, 2}, partition, reserved, 3));
-    assert(!TrimRangeAllowed({7001, 1}, partition, reserved, 3));
-    assert(!TrimRangeAllowed({2047, 1}, partition, reserved, 3));
-    assert(!TrimRangeAllowed({526335, 2}, partition, reserved, 3));
-    assert(!TrimRangeAllowed({UINT64_MAX, 2}, partition, reserved, 3));
+    const ref::TrimRange partition{2048, 524288};
+    const ref::TrimRange reserved[] = {{2048, 8}, {3000, 16}, {7000, 128}};
+    assert(ref::TrimRangeAllowed({2056, 944}, partition, reserved, 3));
+    assert(!ref::TrimRangeAllowed({2055, 1}, partition, reserved, 3));
+    assert(!ref::TrimRangeAllowed({2999, 2}, partition, reserved, 3));
+    assert(!ref::TrimRangeAllowed({7001, 1}, partition, reserved, 3));
+    assert(!ref::TrimRangeAllowed({2047, 1}, partition, reserved, 3));
+    assert(!ref::TrimRangeAllowed({526335, 2}, partition, reserved, 3));
+    assert(!ref::TrimRangeAllowed({UINT64_MAX, 2}, partition, reserved, 3));
 
     uint8_t identify[512]{};
     identify[210] = 2;
@@ -187,12 +189,12 @@ int main()
     assert(plan.fis[13] == 0 && plan.commandFlags == 0x45);
     assert(plan.prdtEntries == 1 && plan.byteCountMinusOne == 1023);
     uint8_t entry[8]{};
-    assert(AtaEncodeTrimEntry(entry, {0x123456789abull, 0xcdef}));
+    assert(ref::AtaEncodeTrimEntry(entry, {0x123456789abull, 0xcdef}));
     const uint8_t expected[] = {0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0xef, 0xcd};
     for (unsigned i = 0; i < 8; ++i)
         assert(entry[i] == expected[i]);
-    assert(!AtaEncodeTrimEntry(entry, {0, 65536}));
-    assert(!AtaEncodeTrimEntry(entry, {TrimLbaLimit - 1, 2}));
+    assert(!ref::AtaEncodeTrimEntry(entry, {0, 65536}));
+    assert(!ref::AtaEncodeTrimEntry(entry, {TrimLbaLimit - 1, 2}));
 
     uint8_t scratch[1024]{};
     const TrimRange large[] = {{2048, uint64_t(65535) * 64 + 1}};
@@ -205,7 +207,7 @@ int main()
             assert(scratch[6] == 0xff && scratch[511] == 0xff);
         } else {
             uint8_t last[8]{};
-            assert(AtaEncodeTrimEntry(last, {2048 + uint64_t(65535) * 64, 1}));
+            assert(ref::AtaEncodeTrimEntry(last, {2048 + uint64_t(65535) * 64, 1}));
             for (unsigned i = 0; i < 8; ++i)
                 assert(last[i] == scratch[i]);
             for (unsigned i = 8; i < 512; ++i)
@@ -224,15 +226,15 @@ int main()
 
     const uint8_t disk[] = {1u << 2, 0};
     const uint8_t memory[] = {1u << 5, 0xff};
-    assert(TrimCountFree(memory, 10) == 7);
+    assert(ref::TrimCountFree(memory, 10) == 7);
     const uint32_t starts[] = {0, 3, 6};
     unsigned calls = 0;
-    assert(TrimVisitCommonFreeRuns(disk, memory, 10, 2, [&](uint32_t start, uint32_t count) {
+    assert(ref::TrimVisitCommonFreeRuns(disk, memory, 10, 2, [&](uint32_t start, uint32_t count) {
         assert(calls < 3 && start == starts[calls++] && count == 2);
         return true;
     }));
     assert(calls == 3);
-    assert(!TrimVisitCommonFreeRuns(disk, memory, 10, 2, [](uint32_t, uint32_t) {
+    assert(!ref::TrimVisitCommonFreeRuns(disk, memory, 10, 2, [](uint32_t, uint32_t) {
         return false;
     }));
 }

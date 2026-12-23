@@ -159,8 +159,6 @@ add_host_test(test_large_ext2_geometry)
 target_compile_options(test_large_ext2_geometry PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_large_data_session)
 target_compile_options(test_large_data_session PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
-add_host_test(test_ssd_trim_log)
-target_compile_options(test_ssd_trim_log PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_immutable_image_snapshot)
 add_host_test(test_ramdisk "${BROOK_ROOT}/src/kernel/src/ramdisk.cpp")
 target_include_directories(test_ramdisk PRIVATE "${BROOK_ROOT}/src/shared/inc_km")
@@ -2140,6 +2138,9 @@ if(BROOK_CARGO AND BROOK_CBINDGEN)
     # TRIM plan (tasks #48, #60): facade entry points run through Rust; the helper tests of inner
     # functions run on the test-only reference copies (src/tests/rust_parity/reference).
     add_host_test_rust(test_ssd_trim_plan)
+    # The SSD TRIM log (task #48, cut over in #60) includes the kernel header, which now reaches the facade.
+    add_host_test_rust(test_ssd_trim_log)
+    target_compile_options(test_ssd_trim_log PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     target_compile_options(test_ssd_trim_plan PRIVATE
         "-iquote${BROOK_ROOT}/src/kernel/src"
         "-iquote${BROOK_ROOT}/src/tests/rust_parity")

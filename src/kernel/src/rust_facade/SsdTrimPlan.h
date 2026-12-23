@@ -1,7 +1,9 @@
 #pragma once
 // C++ facade for ssd_trim_plan.h, implemented in Rust (rust/kernel/src/storage/trim, exports in
-// rust/kernel/src/exports/SsdTrimExports.rs; task #48). The C++ original in ssd_trim_plan.h stays
-// until the cutover, so the facade lives in brook::rust_facade with the original signatures.
+// rust/kernel/src/exports/SsdTrimExports.rs; task #48, cut over in #60). The facade lives in
+// brook::rust_facade with the original signatures; the names kernel callers use are exported to brook
+// at the end of this file. The helpers with no kernel caller (TrimRangeAllowed, AtaEncodeTrimEntry,
+// TrimCountFree, TrimVisitCommonFreeRuns) are reference-only and have no facade.
 //
 // Sans-IO: Rust plans and never calls back. TrimVisitPayloads is the loop: C++ asks Rust for the
 // next payload, lends the scratch it fills, and calls the submitter itself.
@@ -96,3 +98,11 @@ bool TrimVisitPayloads(const TrimRange* ranges, uint32_t count, TrimRange partit
 }
 
 }  // namespace brook::rust_facade
+
+namespace brook {
+using rust_facade::SsdTrimParseRequest;
+using rust_facade::TrimRangeInside;
+using rust_facade::AtaTrimPayloadLimit;
+using rust_facade::AhciPlanTrim;
+using rust_facade::TrimVisitPayloads;
+}  // namespace brook
