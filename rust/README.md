@@ -487,7 +487,7 @@ Full policy, API and worked examples: [docs/brook/unsafe-policy.md](../docs/broo
   branch.
 
 **Context rules**
-- No Rust reachable from the NMI or #DF handlers.
+- No Rust reachable from the NMI, #DF or #MC handlers.
 - Panic handler: `PanicMessageBytes` = 512 stack buffer, no allocation, no
   unwinding.
 - Never allocate in an ISR, NMI or #DF context; use `try_reserve` on syscall

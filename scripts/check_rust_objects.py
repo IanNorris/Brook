@@ -31,8 +31,10 @@ On BROOK.elf (with the -Map file, which names each symbol's input object)
     or the reviewed compiler_builtins list rust/policy/compiler-builtins-symbols.txt;
   * memcpy, memset, memmove, memcmp, bcmp, strlen: provided by the object
     named exactly runtime.cpp.obj (memcmp, bcmp and strlen may be absent);
-  * no direct call path from the NMI and #DF handlers reaches Rust code
-    (functions keyed by address range; indirect calls are not followed);
+  * no direct call path from the handlers in IstHandlers (NMI, #DF, #MC)
+    reaches Rust code or leaves the sized functions (functions keyed by address
+    range; indirect calls are not followed, but the live NMI handler may make
+    none and the #MC handler only those listed);
   * reports Rust text and data size.
 
 Exit codes: 0 pass, 1 violations, 2 usage or unreadable input.
@@ -88,8 +90,36 @@ MemoryRoutines = ("memcpy", "memset", "memmove", "memcmp", "bcmp", "strlen")
 RequiredMemoryRoutines = ("memcpy", "memset", "memmove")
 # Exact object basename: a suffix match would also accept flight_recorder_runtime.cpp.obj.
 MemoryRoutineProvider = "runtime.cpp.obj"
-# IST entry points (idt.cpp: SetIdtEntry(2, ..., IST_NMI), SetIdtEntry(8, ..., IST_DOUBLE_FAULT)).
-IstHandlerEntries = ("ExceptionHandler2", "ExceptionHandler8")
+
+
+@dataclasses.dataclass(frozen=True)
+class IstHandler:
+    """A handler that runs on an interrupt stack table (IST) stack and must never reach Rust."""
+    entry: str
+    # Functions whose addresses the handler passes on as callbacks: searched like direct callees.
+    callbacks: tuple[str, ...] = ()
+    # The only functions that may call through a pointer (they call the callbacks). None: such calls
+    # are counted and reported, not refused.
+    indirect_callers: tuple[str, ...] | None = None
+    # The function that installs the handler, if IdtInit does not. A kernel with a test hook may lack
+    # both: the Rust panic hook never returns, so the linker drops everything boot does after it.
+    installer: str | None = None
+
+
+# Every handler ever installed on an IST vector. rust_objects_audit compares this table with the
+# IDT code in src/kernel/src, so a handler installed there and missing here fails that test.
+IstHandlers = (
+    # NMI, IST2: until SmpInit, and after it if SmpInit never installs PanicNmiHandlerAsm.
+    IstHandler("ExceptionHandler2"),
+    # NMI, IST2: the live handler (smp.cpp, InstallPanicNmiHandler).
+    IstHandler("PanicNmiHandlerAsm", indirect_callers=(), installer="SmpInit"),
+    # #DF, IST1.
+    IstHandler("ExceptionHandler8"),
+    # #MC, IST3. FaultGuardMachineCheck writes through the two output functions idt.cpp hands it.
+    IstHandler("ExceptionHandler18", callbacks=("ExcPutsRaw", "ExcPutHex"),
+               indirect_callers=("FaultGuardMachineCheck", "FaultGuardDumpCrumbs")),
+)
+
 # rustc emits the #[panic_handler] as rust_begin_unwind, v0-mangled into the
 # private ___rustc crate: _RNvCs<hash>_7___rustc17rust_begin_unwind.
 PanicHandlerPattern = re.compile(r"^(rust_begin_unwind|_RNvCs[0-9A-Za-z_]+_7___rustc17rust_begin_unwind)$")
@@ -797,6 +827,15 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
             offset = function.start - text_base
             return text_data[offset:offset + function.size]
 
+        def read_pointer(address: int) -> int | None:
+            """The 8-byte value the image holds at address, or None (no such data, or .bss)."""
+            for section in elf.iter_sections():
+                if (section["sh_flags"] & 0x2 and section["sh_type"] == "SHT_PROGBITS"  # SHF_ALLOC
+                        and section["sh_addr"] <= address <= section["sh_addr"] + section["sh_size"] - 8):
+                    offset = address - section["sh_addr"]
+                    return int.from_bytes(section.data()[offset:offset + 8], "little")
+            return None
+
         # Providers of the mem* routines: exactly the object runtime.cpp.obj.
         for routine in MemoryRoutines:
             function = global_functions.get(routine)
@@ -823,21 +862,9 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
             check_rust_function(audit, "BROOK.elf", function.name, code_of(function), function.start,
                                 is_probestack_call, disassembler)
 
-        # No direct call path from the NMI/#DF handlers into Rust.
-        for root in IstHandlerEntries:
-            # idt.cpp defines them static, so the symbol is _ZL<len><name>P14InterruptFrame...
-            pattern = re.compile(rf"^(?:_ZL\d+)?{root}(?:P.*)?$")
-            roots = [function for function in function_index.functions if pattern.match(function.name)]
-            if not roots:
-                audit.fail(f"BROOK.elf: IST handler entry {root} not found")
-                continue
-            path, visited, unresolved = reaches(disassembler, function_index, code_of, roots, rust_address)
-            if path:
-                audit.notes.append(f"{root}: reaches Rust")
-                audit.fail(f"BROOK.elf: {root} reaches Rust code: {' -> '.join(path)}")
-            else:
-                audit.notes.append(f"{root}: {visited} functions reachable by direct calls, none in Rust"
-                                   + (f" ({unresolved} direct targets outside any sized function)" if unresolved else ""))
+        # No call path from the NMI, #DF and #MC handlers into Rust.
+        for handler in IstHandlers:
+            check_ist_handler(audit, handler, disassembler, function_index, code_of, rust_address, read_pointer)
 
     text_bytes = sum(s.size for s in rust_sections if s.output.startswith(".text"))
     data_bytes = sum(s.size for s in rust_sections if not s.output.startswith(".text"))
@@ -849,28 +876,111 @@ def audit_kernel(audit: Audit, kernel: Path, link_map: Path, archive_name: str, 
 CallTargetPattern = re.compile(r"^(0x[0-9a-f]+|\d+)$")
 
 
-def reaches(disassembler, function_index: FunctionIndex, code_of, roots: list[Function],
-            rust_address) -> tuple[list[str] | None, int, int]:
+# An entry of a table of addresses, as a switch or a call through a function table reads it.
+TableEntryPattern = re.compile(r"^qword ptr \[r[a-z0-9]+\*8 ([+-]) (0x[0-9a-f]+|\d+)\]$")
+
+
+def is_switch(instruction, previous, function: Function, read_pointer) -> bool:
+    """True for a jump through a jump table of the function itself:
+
+        jmp qword ptr [reg*8 + table]
+    or  mov reg, qword ptr [reg*8 + table]
+        jmp reg
+
+    A tail call through a table of function pointers looks the same, so the
+    table's first entry must point into the function.
+    """
+    operand = instruction.op_str
+    if instruction.mnemonic != "jmp":
+        return False
+    if previous is not None and previous.mnemonic == "mov":
+        destination, _, source = previous.op_str.partition(", ")
+        if destination == operand:
+            operand = source
+    match = TableEntryPattern.match(operand)
+    if not match:
+        return False
+    displacement = int(match.group(2), 0)
+    table = displacement if match.group(1) == "+" else (1 << 64) - displacement
+    target = read_pointer(table)
+    return target is not None and function.start <= target < function.start + function.size
+
+
+def symbol_pattern(name: str) -> re.Pattern:
+    """Matches the C, file-static and brook-namespace symbols of a function called name."""
+    return re.compile(rf"^(?:{name}|_ZL?{len(name)}{name}.*|_ZN5brookL?{len(name)}{name}E.*)$")
+
+
+def check_ist_handler(audit: Audit, handler: IstHandler, disassembler, function_index: FunctionIndex, code_of,
+                      rust_address, read_pointer) -> None:
+    """Fails if the handler or one of its callbacks reaches Rust, or if the search cannot see a call it makes."""
+    def named(name: str) -> list[Function]:
+        pattern = symbol_pattern(name)
+        return [function for function in function_index.functions if pattern.match(function.name)]
+
+    if audit.allow_test_exports and handler.installer and not named(handler.entry) and not named(handler.installer):
+        audit.notes.append(f"{handler.entry}: not in this test-hook kernel, and neither is {handler.installer}")
+        return
+    roots = []
+    for name in (handler.entry, *handler.callbacks):
+        found = named(name)
+        if not found:
+            audit.fail(f"BROOK.elf: IST handler entry {name} not found")
+        roots += found
+    if not roots:
+        return
+    search = reaches(disassembler, function_index, code_of, roots, rust_address, read_pointer)
+    if search.path:
+        audit.notes.append(f"{handler.entry}: reaches Rust")
+        audit.fail(f"BROOK.elf: {handler.entry} reaches Rust code: {' -> '.join(search.path)}")
+        return
+    audit.notes.append(f"{handler.entry}: {search.visited} functions reachable by direct calls, none in Rust; "
+                       f"{len(search.indirect_callers)} of them also call through pointers")
+    if search.unresolved:
+        # An assembly routine without .type/.size, for example: its own calls were not searched.
+        audit.fail(f"BROOK.elf: {handler.entry} calls code outside any sized function: {', '.join(search.unresolved)}")
+    if handler.indirect_callers is None:
+        return
+    allowed = [symbol_pattern(name) for name in handler.indirect_callers]
+    for name in search.indirect_callers:
+        if not any(pattern.match(name) for pattern in allowed):
+            audit.fail(f"BROOK.elf: {handler.entry} reaches {name}, which calls through a pointer the audit cannot follow")
+
+
+@dataclasses.dataclass(frozen=True)
+class CallSearch:
+    path: list[str] | None       # the way into Rust, if there is one
+    visited: int                 # functions searched
+    unresolved: list[str]        # direct calls whose target lies in no sized function
+    indirect_callers: list[str]  # functions that call, or jump out, through a register or memory
+
+
+def reaches(disassembler, function_index: FunctionIndex, code_of, roots: list[Function], rust_address,
+            read_pointer) -> CallSearch:
     """Breadth-first search over direct call/jmp edges between address ranges.
 
-    Returns (path into Rust or None, functions visited, direct targets that lie
-    in no sized function). A target counts as Rust when the link map places its
-    address in a Rust input section, so a jump into the middle of a Rust
-    function is caught too. Indirect calls are not followed (documented limit).
+    A target counts as Rust when the link map places its address in a Rust input
+    section, so a jump into the middle of a Rust function is caught too. Indirect
+    calls are not followed; the functions that make them are returned.
     """
     def label(function: Function) -> str:
         return f"{function.name}@{function.start:#x}"
 
     parents: dict[Function, Function | None] = {root: None for root in roots}
     queue = list(roots)
-    unresolved = 0
+    unresolved: list[str] = []
+    indirect_callers: dict[str, None] = {}  # a dict keeps the order and drops repeats
     while queue:
         function = queue.pop(0)
+        current = None
         for instruction in disassembler.disasm(code_of(function), function.start):
+            previous, current = current, instruction
             if instruction.mnemonic != "call" and not instruction.mnemonic.startswith("j"):
                 continue
             match = CallTargetPattern.match(instruction.op_str)
             if not match:
+                if not is_switch(instruction, previous, function, read_pointer):
+                    indirect_callers[function.name] = None
                 continue
             target = int(match.group(1), 0)
             if function.start <= target < function.start + function.size:
@@ -883,14 +993,14 @@ def reaches(disassembler, function_index: FunctionIndex, code_of, roots: list[Fu
                 while cursor is not None:
                     chain.append(label(cursor))
                     cursor = parents[cursor]
-                return list(reversed(chain)), len(parents), unresolved
+                return CallSearch(list(reversed(chain)), len(parents), unresolved, list(indirect_callers))
             callee = function_index.containing(target)
             if callee is None:
-                unresolved += 1
+                unresolved.append(f"{target:#x} from {label(function)}")
             elif callee not in parents:
                 parents[callee] = function
                 queue.append(callee)
-    return None, len(parents), unresolved
+    return CallSearch(None, len(parents), unresolved, list(indirect_callers))
 
 
 def main(argv: list[str]) -> int:

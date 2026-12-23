@@ -244,6 +244,74 @@ class RustObjectsAuditTest(unittest.TestCase):
         self.assert_fails(self.audit("--archive", str(archive), "--kernel", str(elf), "--map", str(link_map)),
                           "ExceptionHandler2 reaches Rust code: ExceptionHandler2@")
 
+    def test_every_ist_handler_is_a_root(self) -> None:
+        # One kernel per handler, where only that handler reaches Rust: it passes if its root is removed.
+        archive = self.archive(None)
+        cases = (("-DLIVE_NMI_CALLS_RUST", "PanicNmiHandlerAsm reaches Rust code: PanicNmiHandlerAsm@", "-> BrookRuntimeNmi@"),
+                 ("-DDF_CALLS_RUST", "ExceptionHandler8 reaches Rust code: ExceptionHandler8@", ""),
+                 ("-DMC_CALLS_RUST", "ExceptionHandler18 reaches Rust code: ExceptionHandler18@", ""),
+                 ("-DMC_CALLBACK_CALLS_RUST", "ExceptionHandler18 reaches Rust code: ExcPutHex@", ""))
+        for define, message, step in cases:
+            with self.subTest(define):
+                elf, link_map = self.kernel(archive, define.strip("-").lower(), (define,))
+                result = self.audit("--archive", str(archive), "--kernel", str(elf), "--map", str(link_map))
+                self.assert_fails(result, message)
+                self.assertIn(step, result.stderr)
+                self.assertIn("(1 problems", result.stderr)
+
+    def test_calls_the_search_cannot_follow_fail(self) -> None:
+        archive = self.archive(None)
+        cases = (("-DLIVE_NMI_CALLS_POINTER", "PanicNmiHandlerAsm reaches BrookRuntimeNmi, which calls through a pointer"),
+                 ("-DLIVE_NMI_CALLS_TABLE", "PanicNmiHandlerAsm reaches NmiTableCall, which calls through a pointer"),
+                 ("-DLIVE_NMI_CALLS_UNSIZED", "PanicNmiHandlerAsm calls code outside any sized function"))
+        for define, message in cases:
+            with self.subTest(define):
+                elf, link_map = self.kernel(archive, define.strip("-").lower(), (define,))
+                self.assert_fails(self.audit("--archive", str(archive), "--kernel", str(elf), "--map", str(link_map)),
+                                  message)
+
+    def test_missing_ist_handler_fails(self) -> None:
+        # Only a test-hook kernel that lacks SmpInit too may lack the live NMI handler.
+        archive = self.archive(None)
+        elf, link_map = self.kernel(archive, "renamed-nmi")
+        arguments = ("--archive", str(archive), "--kernel", str(elf), "--map", str(link_map))
+        message = "IST handler entry PanicNmiHandlerAsm not found"
+        subprocess.run(["objcopy", "--redefine-sym", "PanicNmiHandlerAsm=RenamedNmiHandler", str(elf)], check=True)
+        self.assert_fails(self.audit(*arguments), message)
+        self.assert_fails(self.audit(*arguments, "--test-hooks"), message)
+        subprocess.run(["objcopy", "--redefine-sym", "SmpInit=RenamedInstaller", str(elf)], check=True)
+        self.assert_fails(self.audit(*arguments), message)
+        result = self.audit(*arguments, "--test-hooks")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PanicNmiHandlerAsm: not in this test-hook kernel, and neither is SmpInit", result.stdout)
+
+
+class IstHandlerTableTest(unittest.TestCase):
+    """The audit's roots are exactly the handlers the kernel sources install on IST vectors."""
+
+    # SetIdtEntry(vector, handler, IST_...) builds the gate; IdtInstallHandler(vector, handler) keeps its IST.
+    GatePattern = re.compile(r"\bSetIdtEntry\(\s*(\w+)\s*,\s*reinterpret_cast<void\*>\((\w+)\)\s*,\s*([^,)]+)")
+    InstallPattern = re.compile(r"\bIdtInstallHandler\(\s*(\w+)\s*,\s*(?:reinterpret_cast<void\*>\((\w+)\))?")
+    ExceptionVectors = 32
+
+    def test_roots_match_the_idt_code(self) -> None:
+        sources = [path for path in (RepositoryRoot / "src/kernel/src").rglob("*")
+                   if path.suffix in (".cpp", ".h", ".inc")]
+        text = "\n".join(path.read_text(errors="replace") for path in sources)
+        installed, ist_vectors = set(), set()
+        for vector, handler, stack in self.GatePattern.findall(text):
+            if stack.strip() != "0":
+                ist_vectors.add(int(vector, 0))
+                installed.add(handler)
+        self.assertEqual(ist_vectors, {2, 8, 18})
+        for vector, handler in self.InstallPattern.findall(text):
+            if vector[0].isdigit() and int(vector, 0) < self.ExceptionVectors:
+                self.assertTrue(handler, f"cannot read the handler installed on vector {vector}")
+                if int(vector, 0) in ist_vectors:
+                    installed.add(handler)
+        self.assertIn("PanicNmiHandlerAsm", installed)
+        self.assertEqual(installed, {handler.entry for handler in load_audit_module().IstHandlers})
+
 
 def load_audit_module():
     specification = importlib.util.spec_from_file_location("check_rust_objects", Audit)

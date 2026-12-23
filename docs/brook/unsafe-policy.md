@@ -703,9 +703,9 @@ pub fn copy_to_user(destination: UserVirtualAddress, source: &[u8],
 
 ## 11. Stack and context rules
 
-- **No Rust reachable from the NMI or #DF handlers** (NMI runs on a 4 KiB
-  IST2 stack, #DF on 32 KiB IST1, gdt.cpp:73/76). The objects audit checks the
-  call graph from both entries.
+- **No Rust reachable from the NMI, #DF or #MC handlers** (NMI runs on a 4 KiB
+  IST2 stack, #DF on 32 KiB IST1, #MC on 8 KiB IST3, gdt.cpp). The objects
+  audit checks the call graph from every handler installed on those stacks.
 - **Panic handler frame bounded:** the message buffer is
   `PanicMessageBytes` = 512 (rule: at most 1 KiB); no recursion, no
   allocation. The objects audit checks its frame size.
