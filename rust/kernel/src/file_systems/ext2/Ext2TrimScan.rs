@@ -677,4 +677,26 @@ mod tests {
         assert_eq!(step.result, Ext2TrimScanResult::Invalid);
         assert_eq!(step.action, Ext2TrimAction::Finish);
     }
+
+    /// The emitting pass checks each run against the group's reserved ranges, whatever the bitmap
+    /// says (moved from test_ext2_trim_split, TestEmitGroupRuns).
+    #[test]
+    fn a_free_run_over_a_reserved_range_is_never_emitted() {
+        let mut cursor = begin(TestPartition, 4);
+        cursor.phase = Ext2TrimPhase::AwaitingEmitAck as u32;
+        cursor.second_pass = 1;
+        cursor.blocks = Ext2BlockCount::new(ClassicProfile::BlocksPerGroup);
+        cursor.groups = Ext2GroupCount::new(1);
+        cursor.plan.reserved[0] = TrimRange::new(2048, 2 * 8);
+        cursor.plan.reserved_count = 1;
+        let mut bitmap = [0u8; BlockBytes];
+        let refused = advance(cursor, &[], &[], &bitmap, &TestUuid);
+        assert_eq!(refused.action, Ext2TrimAction::Finish);
+        assert_eq!(refused.result, Ext2TrimScanResult::Invalid);
+        set_bit(&mut bitmap, 0, true);
+        set_bit(&mut bitmap, 1, true);
+        let step = advance(cursor, &[], &[], &bitmap, &TestUuid);
+        assert_eq!(step.action, Ext2TrimAction::Emit);
+        assert_eq!(step.emit, run_to_end(2));
+    }
 }

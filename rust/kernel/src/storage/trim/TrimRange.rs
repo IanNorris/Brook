@@ -113,4 +113,14 @@ mod tests {
             !TrimRange::new(2100, 1).allowed(Partition, [Some(TrimRange::new(TrimLbaLimit, 1))])
         );
     }
+
+    /// The last and the first reserved sector are both refused (moved from test_ssd_trim_plan).
+    #[test]
+    fn allowed_refuses_an_overlap_of_exactly_one_sector() {
+        let reserved = [Some(TrimRange::new(2100, 8))];
+        assert!(!TrimRange::new(2107, 1).allowed(Partition, reserved));
+        assert!(!TrimRange::new(2099, 2).allowed(Partition, reserved));
+        assert!(TrimRange::new(2108, 1).allowed(Partition, reserved));
+        assert!(TrimRange::new(2099, 1).allowed(Partition, reserved));
+    }
 }

@@ -167,4 +167,12 @@ mod tests {
         );
         assert!(encode_entry(TrimRange::new(0, 65_536)).is_none());
     }
+
+    #[test]
+    fn entry_refuses_a_range_past_the_device_limit() {
+        let last_sector = WholeDevice.sectors.get() - 1;
+        assert!(encode_entry(TrimRange::new(last_sector, 1)).is_some());
+        assert!(encode_entry(TrimRange::new(last_sector, 2)).is_none());
+        assert!(encode_entry(TrimRange::new(0, 0)).is_none());
+    }
 }

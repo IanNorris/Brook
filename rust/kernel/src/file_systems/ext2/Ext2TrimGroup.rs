@@ -205,4 +205,39 @@ mod tests {
             })
         );
     }
+
+    /// 256 inodes per group (what CryptVolFormat makes) is an eight-block table: all of it is reserved.
+    #[test]
+    fn every_inode_table_block_is_reserved_and_must_be_allocated() {
+        const Inodes: u32 = 256;
+        let mut descriptor = [0u8; 32];
+        descriptor[0] = 2;
+        descriptor[4] = 3;
+        descriptor[8] = 4;
+        let free = 32_768u32 - 12;
+        descriptor[12..14].copy_from_slice(&(free as u16).to_le_bytes());
+        let mut bitmap = [0u8; BitmapBytes];
+        bitmap[0] = 0xff;
+        bitmap[1] = 0x0f;
+        let check = |bitmap: &[u8]| {
+            validate_group(
+                geometry_make(Ext2BlockCount::new(32_768))?,
+                TrimRange::new(2048, 32_768 * 8),
+                Ext2GroupNumber::new(0),
+                Inodes,
+                &descriptor,
+                bitmap,
+                bitmap,
+            )
+        };
+        let plan = check(&bitmap);
+        assert_eq!(plan.map(|plan| plan.reserved_count), Some(4));
+        assert_eq!(
+            plan.map(|plan| plan.reserved[3]),
+            Some(TrimRange::new(2048 + 4 * 8, 8 * 8))
+        );
+        // The table's last block is free and another block allocated, so the free count still agrees.
+        bitmap[1] = 0x17;
+        assert_eq!(check(&bitmap), None);
+    }
 }
