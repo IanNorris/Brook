@@ -223,32 +223,25 @@ static bool GuidEquals(const GptGuid& a, const GptGuid& b)
            *(uint64_t*)a.data4 == *(uint64_t*)b.data4;
 }
 
-static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
+static int ProbeGpt(Device* parentDev,bool includeEsp)
 {
     if (!parentDev || !parentDev->ops || !parentDev->ops->read)
-        return bootPartitionOnly ? -5 : 0;
+        return 0;
 
     // Read LBA 1 (GPT header).  Assume 512-byte sectors.
     alignas(16) uint8_t headerBuf[512];
     int n = parentDev->ops->read(parentDev, 512, headerBuf, 512);
     if (n < 512)
-        return bootPartitionOnly ? -5 : 0;
+        return 0;
 
     auto* hdr = reinterpret_cast<GptHeader*>(headerBuf);
     if (hdr->signature != GPT_SIGNATURE)
         return 0;
-    if(bootPartitionOnly) {
-        StrictGptHeader checked{};
-        if(StrictGptCheckHeader(headerBuf,DeviceBlockSize(parentDev),DeviceBlockCount(parentDev),
-                                false,checked)!=StrictGptResult::Ok)return -22;
-        if(s_partPoolNext==PART_POOL_SIZE)return -16;
-    }
 
     SerialPrintf("gpt: valid GPT on %s — %u entries\n",
                  parentDev->name, hdr->numberOfPartEntries);
 
     uint32_t entryCount = hdr->numberOfPartEntries;
-    if(bootPartitionOnly && entryCount>1)entryCount=1;
     if (entryCount > GPT_MAX_PARTITIONS)
         entryCount = GPT_MAX_PARTITIONS;
 
@@ -268,7 +261,7 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
 
     n = parentDev->ops->read(parentDev, entryOffset, entryBuf, entryBytes);
     if (n < static_cast<int>(entrySize))
-        return bootPartitionOnly ? -5 : 0;
+        return 0;
 
     uint32_t registered = 0;
     uint32_t partIdx = 0;
@@ -335,7 +328,7 @@ static int ProbeGpt(Device* parentDev,bool includeEsp,bool bootPartitionOnly)
                          (unsigned long)entry->endLba,
                          (unsigned long)((endByte - startByte) / (1024 * 1024)));
             registered++;
-        } else if(bootPartitionOnly)return -16;
+        }
     }
 
     return registered;
@@ -384,11 +377,7 @@ Device* GptRegisterEntry(Device* parentDev, uint32_t entryNumber, const uint8_t*
 }
 
 uint32_t GptProbeDevice(Device* parentDev,bool includeEsp) {
-    return ProbeGpt(parentDev,includeEsp,false);
-}
-
-int GptProbeBootPartition(Device* parentDev) {
-    return ProbeGpt(parentDev,true,true);
+    return ProbeGpt(parentDev,includeEsp);
 }
 
 uint32_t MbrProbeDevice(Device* parentDev) {

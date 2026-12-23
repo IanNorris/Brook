@@ -36,8 +36,6 @@ static constexpr uint32_t GPT_MAX_PARTITIONS = 32;
 // Probe a block device for GPT and register partition sub-devices.
 // Returns number of partitions registered.
 uint32_t GptProbeDevice(Device* parentDev,bool includeEsp=false);
-// 1 for a published boot partition, 0 for no GPT boot entry, negative on incomplete scan.
-int GptProbeBootPartition(Device* parentDev);
 uint32_t MbrProbeDevice(Device* parentDev);
 // The kernel inventory collector calls this after checking both GPT copies.
 // The storage dispatcher independently matches this alias to its snapshot.

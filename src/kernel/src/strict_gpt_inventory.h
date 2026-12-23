@@ -24,14 +24,18 @@ inline uint32_t StrictLe32(const uint8_t* p) {
 inline uint64_t StrictLe64(const uint8_t* p) {
     return uint64_t(StrictLe32(p)) | (uint64_t(StrictLe32(p + 4)) << 32);
 }
+// For data that arrives in pieces: start with the seed, invert the last result.
+static constexpr uint32_t kStrictCrc32Seed = 0xffffffffu;
+inline uint32_t StrictCrc32AddByte(uint32_t crc, uint8_t byte) {
+    crc ^= byte;
+    for (unsigned bit = 0; bit < 8; ++bit)
+        crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    return crc;
+}
 inline uint32_t StrictCrc32(const uint8_t* p, uint32_t n, bool header = false) {
-    uint32_t crc = 0xffffffffu;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint8_t byte = header && i >= 16 && i < 20 ? 0 : p[i];
-        crc ^= byte;
-        for (unsigned bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-    }
+    uint32_t crc = kStrictCrc32Seed;
+    for (uint32_t i = 0; i < n; ++i)
+        crc = StrictCrc32AddByte(crc, header && i >= 16 && i < 20 ? 0 : p[i]);
     return ~crc;
 }
 inline bool StrictAllZero(const uint8_t* p, uint32_t n) {

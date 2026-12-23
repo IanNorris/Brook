@@ -26,6 +26,7 @@
 #include "memory/virtual_memory.h"
 #include "memory/heap.h"
 #include "boot_timing_runtime.h"
+#include "boot_volume_scan.h"
 #include "boot_protocol/boot_protocol.h"
 #include "device.h"
 #include "fatfs_glue.h"
@@ -68,6 +69,11 @@ uint32_t g_armed = 0;
 int32_t g_lastRefusal = 0;
 uint32_t g_runningLocation = 0; // where ARM last found the running pair
 Device* g_partition = nullptr;
+Device* g_managedBootPartition = nullptr;
+constexpr uint32_t kUsbDiskNames = 100; // usb0..usb99, as the xHCI driver names them
+Device* g_scanned[kUsbDiskNames];
+BootDiskVerdict g_verdicts[kUsbDiskNames];
+uint32_t g_scannedDisks = 0;
 uint8_t g_pdrv = 0xff;
 BootStick g_stick{};
 BootCatalogHandoff g_catalog{};
@@ -94,17 +100,29 @@ void Hex(char* out, const uint8_t* bytes, unsigned count)
 }
 
 // Exactly one registered USB GPT partition must carry the loader's identity.
+// A USB system boot settled that at startup. A stick plugged in later never
+// takes part, and an unplugged boot disk is never replaced by another one.
 Device* FindPartition(int* code)
 {
     Device* found = nullptr;
     unsigned matches = 0;
-    const bool system=UsbSystemRequested();
-    for (unsigned disk = 0; disk < (system?100u:10u); ++disk) {
+    if(UsbSystemRequested()) {
+        uint8_t guid[16]; uint32_t entry=0; uint64_t first=0,sectors=0;
+        if(g_managedBootPartition && PartitionGptIdentity(g_managedBootPartition,guid,&entry,&first,&sectors) &&
+           entry==g_stick.partitionNumber && first==g_stick.firstLba && sectors==g_stick.sectors &&
+           BrookUpdateEqual(guid,g_stick.partitionGuid,16)) {
+            *code=0;
+            return g_managedBootPartition;
+        }
+        *code=BROOK_BOOT_STICK_REFUSED_NO_DEVICE;
+        return nullptr;
+    }
+    for (unsigned disk = 0; disk < 10u; ++disk) {
         char name[8];
         const unsigned end=BootStickUsbDiskName(disk,name);
         name[end]='p';
         name[end+2]=0;
-        for (unsigned part = 1; part <= (system?1u:9u); ++part) {
+        for (unsigned part = 1; part <= 9u; ++part) {
             name[end+1]=char('0'+part);
             Device* dev = DeviceFind(name);
             if (!dev) continue;
@@ -549,6 +567,62 @@ void BootStickConfigure()
     if (g_catalog.id)
         KPrintf("STICK: catalog slot=%lu trial=%lu\n", static_cast<unsigned long>(g_catalog.id),
                 static_cast<unsigned long>(g_catalog.trial));
+}
+
+BootVolumeResult BootStickIdentifyManagedDisk(uint64_t requiredSectors)
+{
+    if (!g_stickPresent || !g_stick.volumeValid) return BootVolumeResult::Unavailable;
+    BootVolumeIdentity identity{};
+    __builtin_memcpy(identity.guid, g_stick.partitionGuid, sizeof(identity.guid));
+    identity.entry = g_stick.partitionNumber;
+    identity.firstLba = g_stick.firstLba;
+    identity.sectors = g_stick.sectors;
+    const uint64_t bootEnd = identity.firstLba > ~uint64_t{0} - identity.sectors ? ~uint64_t{0} :
+                             identity.firstLba + identity.sectors;
+    identity.requiredSectors = requiredSectors > bootEnd ? requiredSectors : bootEnd;
+    g_scannedDisks = 0;
+    for (uint32_t i = 0; i < kUsbDiskNames; ++i) {
+        char name[8];
+        BootStickUsbDiskName(i, name);
+        if (Device* disk = DeviceFind(name)) g_scanned[g_scannedDisks++] = disk;
+    }
+    BootVolumeMatch match{};
+    const auto result = BootVolumeScan(identity, g_scanned, g_scannedDisks, ApicTickCount, g_verdicts, match);
+    if (result != BootVolumeResult::Match) return result;
+    g_managedBootPartition = GptRegisterEntry(match.disk, identity.entry, match.entry);
+    return g_managedBootPartition ? result : BootVolumeResult::Unavailable;
+}
+
+void BootStickExplainRefusal(BootVolumeResult result)
+{
+    const bool unanswered = result == BootVolumeResult::Unanswered;
+    if (!unanswered && result != BootVolumeResult::Ambiguous && result != BootVolumeResult::TooSlow) return;
+    for (uint32_t i = 0; i < g_scannedDisks; ++i) {
+        const bool slow = g_verdicts[i] == BootDiskVerdict::TooSlow;
+        const bool unread = slow || g_verdicts[i] == BootDiskVerdict::Unanswered;
+        if (g_verdicts[i] == BootDiskVerdict::Unrelated || unread != unanswered) continue;
+        const uint64_t gigabytes = DeviceBlockCount(g_scanned[i]) * DeviceBlockSize(g_scanned[i]) / 1000000000;
+        KPrintf("usb-system: %s (%lu GB) %s\n", g_scanned[i]->name, static_cast<unsigned long>(gigabytes),
+                slow ? "answers too slowly" : unread ? "does not answer" : "carries the identity of the boot disk");
+    }
+    // Short lines: the console window clips long ones.
+    if (result == BootVolumeResult::TooSlow) {
+        KPuts("usb-system: The boot disk answers too slowly to be checked.\n");
+        KPuts("usb-system: Try another USB port or cable and restart.\n");
+    } else if (!unanswered) {
+        KPuts("usb-system: A copy of the boot disk is plugged in. Brook cannot tell which is real.\n");
+        KPuts("usb-system: Unplug the copy and restart.\n");
+    } else {
+        KPuts("usb-system: A disk that Brook cannot check could be the real boot disk.\n");
+        KPuts("usb-system: If it is another disk, unplug it and restart.\n");
+    }
+}
+
+bool BootStickDiskWithheld(const Device* disk)
+{
+    for (uint32_t i = 0; i < g_scannedDisks; ++i)
+        if (g_scanned[i] == disk) return g_verdicts[i] != BootDiskVerdict::Unrelated;
+    return false;
 }
 
 Device* BootStickPartition(int* refusal)

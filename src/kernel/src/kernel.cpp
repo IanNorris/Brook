@@ -1337,24 +1337,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // partition sub-devices (usb0p1, usb0p2, ...) for filesystems.
     brook::KLog("BOOT stage: USB filesystem probing begin");
 #if !defined(BROOK_SSD_GUARD_CHECK) && !defined(BROOK_GENERIC_INSTALL)
-    bool usbScanComplete=true;
-    for (uint32_t i = 0; i < (usbSystemRequested?100u:4u); ++i)
+    for (uint32_t i = 0; !usbSystemRequested && i < 4u; ++i)
     {
         char name[8];
         brook::BootStickUsbDiskName(i,name);
         brook::Device* ud = brook::DeviceFind(name);
         if (!ud) continue;
 
-        // Only the boot partition needs a registered alias. The system
-        // adapter is private and the other partitions are never probed.
-        if(usbSystemRequested) {
-            const int scanned=brook::GptProbeBootPartition(ud);
-            if(scanned<0) {
-                brook::SerialPrintf("usb-system: incomplete GPT scan on %s (%d)\n",name,scanned);
-                usbScanComplete=false;
-            }
-            continue;
-        }
         uint32_t parts = brook::GptProbeDevice(ud,true);
         if(!parts)parts=brook::MbrProbeDevice(ud);
         if (parts > 0)
@@ -1407,7 +1396,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::KLog("generic-storage: no supported firmware SATA anchor");
 #else
 #if !defined(BROOK_SSD_GUARD_CHECK)
-    const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv,usbScanComplete);
+    const bool usbSystemReady=usbSystemRequested && brook::UsbSystemBoot(&nextPdrv);
     // Seal the boot disk outside P1/P2/P4 and expose P3 read-only before
     // anything else (including the BRKVOL QEMU script) touches it.
     if(usbSystemRequested)brook::UsbSystemExposeDataPartitions(&nextPdrv);

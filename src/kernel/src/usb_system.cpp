@@ -14,6 +14,7 @@
 #include "block_write_leases.h"
 #include "boot_features.h"
 #include "boot_stick.h"
+#include "boot_volume_scan.h"
 #include "../../shared/brook_boot_stick.h"
 #include "device.h"
 #include "ext2_vfs.h"
@@ -234,12 +235,33 @@ int MaybeTrim(uint8_t* gdt,uint32_t gdtCapacity) {
     return !request.run && scanned==Ext2TrimScanResult::Invalid?0:result;
 }
 
+BootVolumeResult bootSelection=BootVolumeResult::Match;
+
+void PrintStopReason() {
+    BootStickExplainRefusal(bootSelection);
+    // These say themselves what to do; checking the system SSD would not help.
+    const bool explained=bootSelection==BootVolumeResult::Ambiguous || bootSelection==BootVolumeResult::Unanswered ||
+                         bootSelection==BootVolumeResult::TooSlow;
+    KPrintf("usb-system: %s (%d). Desktop stopped.%s\n",boot.stage,boot.error,
+            explained?"":" Check the system SSD from the host.");
+}
+
 bool Fail(const char* stage,int error) {
     if(__atomic_load_n(&open,__ATOMIC_ACQUIRE))SetWindow(false);
     boot.stage=stage;boot.error=error;boot.dirty=boot.dirty || session.dirtyAttempted;
     SerialPrintf("USB_SYSTEM_MAINTENANCE stage=%s error=%d\n",stage,error);
-    KPrintf("usb-system: %s (%d). Desktop stopped. Check the system SSD from the host.\n",stage,error);
+    PrintStopReason();
     return false;
+}
+
+const char* BootVolumeStage(BootVolumeResult result) {
+    switch(result) {
+    case BootVolumeResult::Ambiguous:return "boot-volume-ambiguous";
+    case BootVolumeResult::Unanswered:return "boot-volume-scan";
+    case BootVolumeResult::TooSlow:return "boot-volume-slow";
+    case BootVolumeResult::Damaged:return "gpt-identity";
+    default:return "boot-volume";
+    }
 }
 
 bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint64_t first,uint64_t count,
@@ -272,6 +294,7 @@ bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint6
 }
 
 bool UsbSystemRequested() {return boot.configured;}
+void UsbSystemStatusLine() {if(boot.configured && boot.error)PrintStopReason();}
 bool UsbSystemUasImageDefault(bool& enabled) {
     if (!__atomic_load_n(&uasDriverReported, __ATOMIC_ACQUIRE)) return false;
     enabled = uasImage;
@@ -900,23 +923,25 @@ void UsbSystemExposeDataPartitions(uint8_t* nextDrive) {
 #endif
 }
 
-bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
+bool UsbSystemBoot(uint8_t* nextDrive) {
 #if defined(BROOK_VOLUME_ENCRYPTION)
     UsbEncryptedBootKeyGuard clearBootKey{KernelBootVolumeKey()};
 #endif
     auto phase=MountClockNs();
+    // Identify the boot disk even when the record is unusable: the refusal must
+    // not leave that disk to the volume manager as an ordinary stick.
+    bootSelection=BootStickIdentifyManagedDisk(boot.parsed?record.first+record.sectors:0);
     if(!boot.parsed || !nextDrive)return Fail("record",-22);
-    if(!scanComplete)return Fail("boot-volume-scan",-19);
-    int refusal=0;
-    auto* bootPartition=BootStickPartition(&refusal);
-    if(!bootPartition)return Fail(refusal==BROOK_BOOT_STICK_REFUSED_AMBIGUOUS?"boot-volume-ambiguous":"boot-volume",-19);
+    if(bootSelection!=BootVolumeResult::Match)
+        return Fail(BootVolumeStage(bootSelection),bootSelection==BootVolumeResult::Damaged?-22:-19);
+    auto* bootPartition=BootStickPartition();
+    auto* parent=PartitionParentDevice(bootPartition);
     boot.disk=BootStickDiskIndex();
     uint8_t bootGuid[16];
     uint32_t bootEntry;
     uint64_t bootFirst,bootSectors;
-    if(boot.disk<0 || !PartitionGptIdentity(bootPartition,bootGuid,&bootEntry,&bootFirst,&bootSectors))
+    if(!parent || boot.disk<0 || !PartitionGptIdentity(bootPartition,bootGuid,&bootEntry,&bootFirst,&bootSectors))
         return Fail("boot-volume",-19);
-    auto* parent=PartitionParentDevice(bootPartition);
     if(!ValidateGpt(parent,bootGuid,bootEntry,bootFirst,bootSectors))return Fail("gpt-identity",-22);
     disk=parent;
     bootWindow={bootFirst*512,bootSectors*512};

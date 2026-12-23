@@ -443,6 +443,7 @@ void ProcessDisk(Device* disk, VolumeOrigin origin) {
         KPrintf("volumes: %s skipped: %s\n", disk->name, reason);
     };
     if (BootDisk(disk)) { skipDisk("boot disk (managed by the boot/USB-system code)"); return; }
+    if (BootStickDiskWithheld(disk)) { skipDisk("claims to be the boot disk, or did not answer at boot"); return; }
     if (DiskHasForeignMount(disk)) { skipDisk("holds a system mount (BROOK.MNT, /boot, /nix)"); return; }
     // Generic installs (the Dell): every physical disk starts behind the
     // generic storage dispatcher, which admits only the checked boot
