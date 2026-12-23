@@ -7,6 +7,7 @@ not a proof of arbitrary handler bodies or hardware interrupt delivery.
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
@@ -408,6 +409,127 @@ def closure_controls():
     return results
 
 
+# The compiler's __attribute__((interrupt)) handlers for vectors with an error code, and the functions
+# they call, take (InterruptFrame*, unsigned long): this is how that ends in a mangled name.
+ERROR_CODE_SIGNATURE = "P14InterruptFramem"
+ERROR_CODE_HANDLER = re.compile(r"ExceptionHandler(\d+)" + ERROR_CODE_SIGNATURE)
+ERROR_CODE_VECTORS = {8, 10, 11, 12, 17, 21, 29, 30}  # 13 and 14 have assembly stubs, audited above
+STACK_ALIGNMENT = 16  # what the SysV ABI promises a called function
+
+
+def bounded_functions(path):
+    """address -> (name, bytes) for every function in the ELF."""
+    with path.open("rb") as stream:
+        elf = ELFFile(stream)
+        sections = {}
+        result = {}
+        for symbol in elf.get_section_by_name(".symtab").iter_symbols():
+            index = symbol["st_shndx"]
+            if symbol["st_info"]["type"] != "STT_FUNC" or not symbol["st_size"] or not isinstance(index, int):
+                continue
+            if index not in sections:
+                section = elf.get_section(index)
+                sections[index] = section["sh_addr"], section.data()
+            start, data = sections[index]
+            offset = symbol["st_value"] - start
+            result[symbol["st_value"]] = symbol.name, data[offset:offset + symbol["st_size"]]
+        return result
+
+
+def stack_realignment(data, address):
+    """The AND that aligns RSP in a function's prologue, whatever RSP was on entry; None without one."""
+    prologue = DECODER.disasm(bytes(data), address)
+    for x in prologue:
+        if x.mnemonic in {"push", "endbr64"} or (x.mnemonic, x.op_str) == ("mov", "rbp, rsp"):
+            continue
+        if x.mnemonic != "and" or not x.op_str.startswith("rsp, ") or x.operands[1].type != X86_OP_IMM:
+            return None
+        cleared = -x.operands[1].imm  # AND with -n rounds down to n when n is a power of two
+        if cleared < STACK_ALIGNMENT or cleared & (cleared - 1):
+            return None
+        following = next(prologue, None)
+        if following is None or following.mnemonic == "push":
+            return None
+        if following.mnemonic == "sub" and following.op_str.startswith("rsp, ") and \
+           (following.operands[1].type != X86_OP_IMM or following.operands[1].imm % STACK_ALIGNMENT):
+            return None
+        return x
+    return None
+
+
+def error_code_handler_callees(data, address, body_of):
+    """Every function the handler can enter must realign its stack; returns their addresses."""
+    end = address + len(data)
+    instructions = list(DECODER.disasm(bytes(data), address))
+    if sum(x.size for x in instructions) != len(data):
+        raise Invalid("incomplete decode of an error-code handler")
+    callees = []
+    for x in instructions:
+        if x.mnemonic != "call" and not x.mnemonic.startswith("j"):
+            continue
+        if len(x.operands) != 1 or x.operands[0].type != X86_OP_IMM:
+            raise Invalid(f"indirect {x.mnemonic} in an error-code handler at {x.address:#x}")
+        target = x.operands[0].imm & ((1 << 64) - 1)
+        if x.mnemonic != "call" and address <= target < end:
+            continue
+        name, body = body_of(target)
+        if stack_realignment(body, target) is None:
+            raise Invalid(f"{name} is called from an error-code handler and does not realign its stack")
+        callees.append(target)
+    if not callees:
+        raise Invalid("error-code handler calls nothing")
+    return callees
+
+
+def error_code_handlers(path, mutations=False):
+    """Check all of them. Returns (checked, rejected mutations); raises Invalid for a bad kernel."""
+    bodies = bounded_functions(path)
+
+    def body_of(target):
+        if target not in bodies:
+            raise Invalid(f"error-code handler target {target:#x} is not the start of a bounded function")
+        return bodies[target]
+
+    handlers = {address: body for address, body in bodies.items()
+                if body[0].split(".")[0].endswith(ERROR_CODE_SIGNATURE)
+                and (ERROR_CODE_HANDLER.search(body[0]) or stack_realignment(body[1], address) is None)}
+    vectors = {int(match.group(1)) for name, _ in handlers.values()
+               if (match := ERROR_CODE_HANDLER.search(name))}
+    if vectors != ERROR_CODE_VECTORS:
+        raise Invalid(f"error-code handlers changed: {sorted(vectors)}")
+    checked, rejected = [], []
+    for address, (name, data) in sorted(handlers.items()):
+        callees = error_code_handler_callees(data, address, body_of)
+        checked.append({"function": name, "checks": ["error-code-callee-realigns-stack"],
+                        "callees": [bodies[callee][0] for callee in callees]})
+        if not mutations:
+            continue
+        cases = []
+        for callee in callees:
+            body = bodies[callee][1]
+            align = stack_realignment(body, callee)
+            at = align.address - callee
+            # What the compiler emits without the attribute, and an alignment that is too small.
+            for label, replacement in (("callee-without-realignment", b"\x90" * align.size),
+                                       ("callee-aligns-to-8", b"\x48\x83\xe4\xf8" + b"\x90" * (align.size - 4))):
+                cases.append((label, data, {callee: body[:at] + replacement + body[at + align.size:]}))
+        call = next(x for x in DECODER.disasm(bytes(data), address) if x.mnemonic == "call")
+        at = call.address - address
+        to_itself = (address - (call.address + call.size)).to_bytes(4, "little", signed=True)
+        for label, replacement in (("calls-unaligned-function", b"\xe8" + to_itself),
+                                   ("indirect-call", b"\xff\xd0" + b"\x90" * (call.size - 2))):
+            cases.append((label, data[:at] + replacement + data[at + call.size:], {}))
+        for label, changed, replaced in cases:
+            try:
+                error_code_handler_callees(changed, address, lambda target: (body_of(target)[0], replaced[target])
+                                           if target in replaced else body_of(target))
+            except Invalid:
+                rejected.append({"function": name, "mutation": label, "rejected": True})
+            else:
+                raise Invalid(f"error-code handler mutation accepted: {name}: {label}")
+    return checked, rejected
+
+
 def mutation_checks(name, data, instructions, vector, profile="irq", probe_target=None, targets=None):
     """Decode mutated machine bytes and require the audit to reject them."""
     results = []
@@ -636,6 +758,12 @@ def main():
                             raise Invalid(f"scalar callee mutation accepted: {mutation}")
         except Invalid as error:
             report["failed"].append({"function": name, "reason": str(error)})
+    try:
+        checked, rejected = error_code_handlers(args.elf, args.mutations)
+        report["checked"].extend(checked)
+        report["mutations"].extend(rejected)
+    except Invalid as error:
+        report["failed"].append({"function": "error-code handlers", "reason": str(error)})
     if args.unoptimized and args.mutations:
         try:
             report["mutations"].extend(closure_controls())

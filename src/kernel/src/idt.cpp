@@ -372,6 +372,11 @@ extern "C" bool PmmDecodePoison(uint64_t qword);  // BRO-179 forensic (physical_
 extern "C" int  PmmDumpFreeLogNoLock(uint64_t phys);   // BRO-179 fault-context (no g_pmmLock)
 extern "C" bool PmmDecodePoisonNoLock(uint64_t qword); // BRO-179 fault-context (no g_pmmLock)
 
+// For every function an interrupt stub with an error code calls. The compiler enters it with a stack
+// that is 8 bytes off. Code further down may use aligned SSE stores, which then fault in the kernel,
+// so a program's own #SS or #NP could stop the machine. scripts/audit_entry_state.py checks this.
+#define CALLED_FROM_ERROR_CODE_STUB __attribute__((force_align_arg_pointer))
+
 static int ExceptionToSignal(uint8_t vector)
 {
     switch (vector) {
@@ -472,6 +477,7 @@ static void ExcUserFaultSummary(brook::Process* proc, uint8_t vector, int signal
     for (;;) __asm__ volatile("cli; hlt"); // never reached
 }
 
+CALLED_FROM_ERROR_CODE_STUB
 static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t errorCode, bool hasErrorCode, bool swapgsDone = false,
                             const uint64_t* capturedFaultAddress = nullptr,int signalOverride = 0,
                             const FullExceptionFrame* fullRegs = nullptr)
@@ -933,6 +939,7 @@ static bool DfProbePageMapped(uint64_t cr3val, uint64_t va)
     return (e1 & 1) != 0;
 }
 
+CALLED_FROM_ERROR_CODE_STUB
 static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
 {
     __asm__ volatile("cli");
