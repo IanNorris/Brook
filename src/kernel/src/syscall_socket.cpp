@@ -434,6 +434,14 @@ int64_t sys_connect(uint64_t fdVal, uint64_t addrVal, uint64_t addrLen,
     return connectResult;
 }
 
+// Copy the destination of a datagram; the caller passes no address for a
+// connected socket's peer.
+static int CopyDatagramDestination(uint64_t address, uint64_t length, SockAddrIn* destination)
+{
+    if (length < sizeof(*destination)) return -EINVAL;
+    return CopyFromUser(destination, address, sizeof(*destination)) ? 0 : -EFAULT;
+}
+
 int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
                     uint64_t flagsVal, uint64_t destVal, uint64_t addrLenVal)
 {
@@ -475,8 +483,7 @@ int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
     // before the network stack sees them.
     SockAddrIn destination{};
     if (destVal) {
-        if (addrLenVal < sizeof(SockAddrIn)) return -EINVAL;
-        if (!CopyFromUser(&destination, destVal, sizeof(destination))) return -EFAULT;
+        if (const int error = CopyDatagramDestination(destVal, addrLenVal, &destination)) return error;
     }
     return SendUdpDatagram(sockIdx, BufferOwner::User, bufVal, lenVal, destVal ? &destination : nullptr);
 }
@@ -1528,7 +1535,14 @@ int64_t sys_sendmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         if (__builtin_add_overflow(totalLen, stage.entries[i].iov_len, &totalLen))
             return -EINVAL;
     }
-    if (totalLen == 0 || totalLen > 65507) return -EINVAL;
+    const bool stream = brook::SockIsStream(sockIdx);
+    if (totalLen == 0) return -EINVAL;
+    if (totalLen > 65507) return stream ? -EINVAL : -EMSGSIZE;
+    SockAddrIn destination{};
+    const auto name = reinterpret_cast<uint64_t>(msg->msg_name);
+    if (!stream && name) {
+        if (const int error = CopyDatagramDestination(name, msg->msg_namelen, &destination)) return error;
+    }
 
     auto* tmp = static_cast<uint8_t*>(kmalloc(totalLen));
     if (!tmp) return -ENOMEM;
@@ -1547,10 +1561,12 @@ int64_t sys_sendmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         off += len;
     }
 
-    int64_t ret = brook::SockIsStream(sockIdx)
+    // The parts are now one kernel buffer. sys_sendto takes program addresses
+    // only and refused it.
+    int64_t ret = stream
         ? brook::SockSend(sockIdx, tmp, static_cast<uint32_t>(totalLen))
-        : sys_sendto(fdVal, reinterpret_cast<uint64_t>(tmp), totalLen, flagsVal,
-                     reinterpret_cast<uint64_t>(msg->msg_name), msg->msg_namelen);
+        : SendUdpDatagram(sockIdx, BufferOwner::Kernel, reinterpret_cast<uint64_t>(tmp), totalLen,
+                          name ? &destination : nullptr);
     kfree(tmp);
     return ret;
 }

@@ -196,6 +196,41 @@ static void RecvMsgControlData() {
     }
 }
 
+// A datagram of several parts is joined in kernel memory. That buffer was then
+// sent through the path for program addresses, which refused it every time.
+static void SendMsgJoinsParts() {
+    Begin();
+    struct Vector { uint64_t base,length; };
+    const uint64_t header=UserAddress(0),vectors=UserAddress(256),name=UserAddress(512),payload=UserAddress(PageSize);
+    __builtin_memcpy(reinterpret_cast<void*>(payload),"onetwo",6);
+    Put(vectors,Vector{payload,3});Put(vectors+sizeof(Vector),Vector{payload+3,3});
+    Put(name,Address(0x08080808,0x3500));
+    brook::LinuxMsgHdr message{};
+    message.msg_iov=reinterpret_cast<decltype(message.msg_iov)>(vectors);message.msg_iovlen=2;
+    Put(header,message);
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==6); // connected peer
+    CHECK(g_net.sends==1 && !g_net.sentWithDestination && g_net.sentLength==6);
+    message.msg_name=reinterpret_cast<void*>(name);message.msg_namelen=sizeof(brook::SockAddrIn);
+    Put(header,message);
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==6);
+    CHECK(g_net.sends==2 && g_net.sentWithDestination && g_net.sentDestination.sin_addr==0x08080808);
+    CHECK(__builtin_memcmp(g_net.sent,"onetwo",6)==0);
+    // The program's addresses are still checked, before anything is sent.
+    message.msg_namelen=sizeof(brook::SockAddrIn)-1;Put(header,message);
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==-brook::EINVAL);
+    message.msg_namelen=sizeof(brook::SockAddrIn);message.msg_name=reinterpret_cast<void*>(g_kernel.Address());Put(header,message);
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==-brook::EFAULT);
+    message.msg_name=nullptr;Put(header,message);
+    Put(vectors+sizeof(Vector),Vector{g_kernel.Address(),3});
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==-brook::EFAULT);
+    // 65507 bytes is the largest datagram.
+    Put(vectors,Vector{payload,32768});Put(vectors+sizeof(Vector),Vector{payload,32740});
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==-brook::EMSGSIZE);
+    CHECK(g_net.sends==2);
+    Put(vectors+sizeof(Vector),Vector{payload,32739});
+    CHECK(brook::sys_sendmsg(SocketFd,header,0,0,0,0)==65507 && g_net.sentLength==65507);
+}
+
 // sendmmsg and recvmmsg store each length after a call that can block. The
 // entry straddles two pages so that only its msg_len can vanish.
 static void MessageLengths() {
@@ -388,6 +423,7 @@ void RunSocketTests() {
     RecvMsgUsesTheCheckedVector();
     RecvMsgControlData();
     MessageLengths();
+    SendMsgJoinsParts();
     OptionAndPairResults();
     Names();
     Accept();
