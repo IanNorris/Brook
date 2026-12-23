@@ -1,5 +1,6 @@
 #include "hw_inventory.h"
 #include "hw_inventory_format.h"
+#include "hw_inventory_ecam_read.h"
 #include "acpi.h"
 #include "acpi_tables.h"
 #include "boot_resource_map.h"
@@ -204,8 +205,8 @@ void PciSection() {
             const uint32_t cls=PciConfigRead32(b,d,f,8);
             const uint32_t begin=g_out.length();
             auto read=[&](uint16_t offset)->uint32_t{
-                if(offset>=0x100)return extended?g_window[offset/4]:0xffffffffu;
-                return PciConfigRead32(b,d,f,uint8_t(offset));
+                return HwReadConfigDword(offset,extended,g_window,
+                    [&](uint16_t legacy){return PciConfigRead32(b,d,f,uint8_t(legacy));});
             };
             HwFormatPciFunction(g_out,b,d,f,read,extended);
             if(extended)UnmapEcam();
