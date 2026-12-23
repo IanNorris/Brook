@@ -756,8 +756,13 @@ enum BrookRustVolumeFs
 };
 #ifndef __cplusplus
 typedef uint8_t BrookRustVolumeFs;
+#endif // __cplusplus
 
 enum BrookRustVolumeUnsupported
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
   BrookRustVolumeUnsupported_None,
   BrookRustVolumeUnsupported_Brkvol,
   BrookRustVolumeUnsupported_Luks,
@@ -767,15 +772,29 @@ enum BrookRustVolumeUnsupported
   BrookRustVolumeUnsupported_ExternalJournal,
   BrookRustVolumeUnsupported_NeedsRecovery,
   BrookRustVolumeUnsupported_Ext4,
+};
+#ifndef __cplusplus
 typedef uint8_t BrookRustVolumeUnsupported;
+#endif // __cplusplus
 
 enum BrookRustVolumeWriteBlocked
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
   BrookRustVolumeWriteBlocked_None,
   BrookRustVolumeWriteBlocked_Unclean,
   BrookRustVolumeWriteBlocked_ExtRoCompat,
+};
+#ifndef __cplusplus
 typedef uint8_t BrookRustVolumeWriteBlocked;
+#endif // __cplusplus
 
 enum BrookRustWriteReason
+#ifdef __cplusplus
+  : uint8_t
+#endif // __cplusplus
+ {
   BrookRustWriteReason_NtfsReadOnly,
   BrookRustWriteReason_FilesystemReadOnly,
   BrookRustWriteReason_WindowsDisk,
@@ -785,25 +804,46 @@ enum BrookRustWriteReason
   BrookRustWriteReason_Multiboot,
   BrookRustWriteReason_Ext3,
   BrookRustWriteReason_RemovableDefault,
+};
+#ifndef __cplusplus
 typedef uint8_t BrookRustWriteReason;
+#endif // __cplusplus
+
 enum BrookRustAcpiReaderOperation
+#ifdef __cplusplus
   : uint32_t
+#endif // __cplusplus
+ {
   BrookRustAcpiReaderOperation_Initialize,
   BrookRustAcpiReaderOperation_RootEntry,
   BrookRustAcpiReaderOperation_Find,
   BrookRustAcpiReaderOperation_Checksum,
   BrookRustAcpiReaderOperation_ValidateDsdt,
+};
+#ifndef __cplusplus
 typedef uint32_t BrookRustAcpiReaderOperation;
+#endif // __cplusplus
 
 enum BrookRustAcpiFadtOperation
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
   BrookRustAcpiFadtOperation_Dsdt,
   BrookRustAcpiFadtOperation_Reset,
   BrookRustAcpiFadtOperation_Timer,
   BrookRustAcpiFadtOperation_Sleep,
   BrookRustAcpiFadtOperation_Legacy,
+};
+#ifndef __cplusplus
 typedef uint32_t BrookRustAcpiFadtOperation;
+#endif // __cplusplus
 
 enum BrookRustAcpiFadtReason
+#ifdef __cplusplus
+  : uint32_t
+#endif // __cplusplus
+ {
   BrookRustAcpiFadtReason_NoReason,
   BrookRustAcpiFadtReason_ResetMissing,
   BrookRustAcpiFadtReason_ResetUnavailable,
@@ -818,6 +858,8 @@ enum BrookRustAcpiFadtReason
   BrookRustAcpiFadtReason_SleepLength,
   BrookRustAcpiFadtReason_SleepControlA,
   BrookRustAcpiFadtReason_SleepControlB,
+};
+#ifndef __cplusplus
 typedef uint32_t BrookRustAcpiFadtReason;
 #endif // __cplusplus
 
