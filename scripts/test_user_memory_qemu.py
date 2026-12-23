@@ -19,7 +19,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("datagram", "crash", "last-page", "last-clone", "files",
-         "frame-rsp", "frame-ss", "frame-flags", "frame-exits")
+         "frame-rsp", "frame-ss", "frame-flags", "frame-exits",
+         "fault-stack", "fault-segment", "fault-align", "fault-other")
 PATTERN_BYTES = (3 << 20) + 123  # PATTERN.BIN, checked by the "files" case
 SECTOR_OF_ESP = 1048576  # byte offset of the boot partition in probe.raw
 STOPPED = ("KERNEL FAULT", "KERNEL PANIC", "=== HALTED ===", "IRET VALIDATE")
@@ -57,7 +58,7 @@ def run_case(case, extra_files, probe, output, timeout):
     shutil.copyfile(probe / "probe.raw", stick)
     for path in (startup, *extra_files):
         run("mcopy", "-o", "-i", initrd, path, f"::BOOT/{path.name}")
-    if case == "frame-ss":  # set_thread_area is a 32-bit call (ia32_policy.h)
+    if case in ("frame-ss", "fault-other"):  # both need 32-bit code or calls (ia32_policy.h)
         marker = folder / "ia32-entry-on"
         marker.write_text("1\n")
         subprocess.run(["mmd", "-i", str(initrd), "::ETC"], check=False, capture_output=True)  # may exist

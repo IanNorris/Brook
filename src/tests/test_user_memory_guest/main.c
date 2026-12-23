@@ -11,6 +11,10 @@
 //              code (needs /etc/ia32-entry-on)
 //   frame-flags the same with every flag a program can set for itself
 //   frame-exits the other ways into and out of the kernel in that state
+//   fault-stack, fault-segment, fault-align
+//              a stack fault, a segment that is not present and a misaligned
+//              access: the faults with an error code that have a compiler stub
+//   fault-other faults without an error code that a program can cause
 // A kernel without the fixes stops here instead of printing a result.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -30,6 +34,7 @@
 
 #define USER_END ((uintptr_t)1 << 47) // first address that is not canonical
 #define KERNEL_ADDRESS 0xffffffff80000000UL
+#define CODE32 0x23 // 32-bit user code segment; not present until 32-bit programs are allowed
 enum { PAGE_BYTES = 4096, SYS_BROOK_SET_CRASH_ENTRY = 502 };
 
 static void check(int good, const char *step)
@@ -232,12 +237,21 @@ static uint16_t own_stack_segment(void)
     return (uint16_t)(area->entry * 8 + 3);
 }
 
-static __attribute__((noreturn)) void loop_in_32bit_code(uint16_t segment, volatile uint64_t *counter)
+static __attribute__((noreturn)) void run_32bit_code(const unsigned char *text, size_t bytes)
 {
-    enum { CODE32 = 0x23, DATA = 0x2b };
+    // A page for the code and, from its end down, for the stack: both must be below 4 GiB.
     unsigned char *code = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
     check(code != MAP_FAILED, "32-bit code");
+    memcpy(code, text, bytes);
+    __asm__ volatile("mov %2, %%rsp\n push %0\n push %1\n lretq"
+                     :: "r"((uint64_t)CODE32), "r"(code), "r"(code + PAGE_BYTES) : "memory");
+    __builtin_unreachable();
+}
+
+static __attribute__((noreturn)) void loop_in_32bit_code(uint16_t segment, volatile uint64_t *counter)
+{
+    enum { DATA = 0x2b };
     unsigned char text[] = {
         0xb8, DATA, 0, 0, 0,                   // mov $DATA, %eax
         0x8e, 0xd8,                            // mov %eax, %ds
@@ -249,9 +263,7 @@ static __attribute__((noreturn)) void loop_in_32bit_code(uint16_t segment, volat
     };
     const uint32_t address = (uint32_t)(uintptr_t)counter;
     memcpy(text + 22, &address, sizeof(address));
-    memcpy(code, text, sizeof(text));
-    __asm__ volatile("push %0\n push %1\n lretq" :: "r"((uint64_t)CODE32), "r"(code) : "memory");
-    __builtin_unreachable();
+    run_32bit_code(text, sizeof(text));
 }
 
 static void exit_from_handler(int signal)
@@ -337,6 +349,99 @@ static void frame_exits(void)
     }
 }
 
+// For the faults whose stubs the compiler writes. Returns how the child ended.
+static int fault_in_child(void (*fault)(void))
+{
+    pid_t child = fork();
+    check(child >= 0, "fork");
+    if (!child) {
+        fault();
+        _exit(0);
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child, "wait");
+    return status;
+}
+
+static void push_outside(void) // the pushed value would lie outside user space as well
+{
+    __asm__ volatile("mov %0, %%rsp\n push %%rax" :: "r"(USER_END + 64));
+}
+
+static void enter_missing_segment(void)
+{
+    __asm__ volatile("push %0\n push $0\n lretq" :: "r"((uint64_t)CODE32));
+}
+
+static void misaligned_read(void)
+{
+    static const uint64_t words[2];
+    __asm__ volatile("pushfq\n orq $0x40000, (%%rsp)\n popfq\n mov 1(%0), %%rax\n" // AC
+                     "pushfq\n andq $~0x40000, (%%rsp)\n popfq" :: "r"(words) : "rax", "memory");
+}
+
+static void divide_by_zero(void)
+{
+    __asm__ volatile("xor %%edx, %%edx\n div %0" :: "r"(0) : "eax", "edx");
+}
+
+static void overflow_interrupt(void) { __asm__ volatile("int $4"); }
+
+static void x87_divide_by_zero(void)
+{
+    const uint16_t control = 0x37b; // the default with divide by zero not masked
+    __asm__ volatile("fninit\n fldcw %0\n fld1\n fldz\n fdivrp\n fwait" :: "m"(control));
+}
+
+static void sse_divide_by_zero(void)
+{
+    const uint32_t control = 0x1d80; // the default with divide by zero not masked
+    float one = 1.0f;
+    __asm__ volatile("ldmxcsr %1\n divss %2, %0" : "+x"(one) : "m"(control), "x"(0.0f));
+}
+
+static void bound_range(void)
+{
+    static const unsigned char text[] = {
+        0xb8, 0x2b, 0, 0, 0,    // mov $0x2b, %eax
+        0x8e, 0xd8,             // mov %eax, %ds
+        0xe8, 0, 0, 0, 0,       // call the next instruction
+        0x59,                   // pop %ecx: its address
+        0xb8, 0, 0, 0, 0x7f,    // mov $0x7f000000, %eax: above the upper bound
+        0x62, 0x41, 9,          // bound %eax, 9(%ecx): the two words below
+        1, 0, 0, 0, 2, 0, 0, 0, // from 1 to 2
+    };
+    run_32bit_code(text, sizeof(text));
+}
+
+static void fault_align(void)
+{
+    int status = fault_in_child(misaligned_read);
+    if (status == 0) dprintf(STDOUT_FILENO, "USER_MEMORY_NOTE alignment checks are off\n");
+    else check(WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS, "alignment status");
+}
+
+static void fault_other(void)
+{
+    static const struct { void (*fault)(void); int signal; const char *step; } faults[] = {
+        {divide_by_zero, SIGFPE, "divide status"},
+        {overflow_interrupt, SIGSEGV, "overflow status"},
+        {x87_divide_by_zero, SIGFPE, "x87 status"},
+        {sse_divide_by_zero, SIGFPE, "sse status"},
+        {bound_range, SIGSEGV, "bound status"},
+    };
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); ++i) {
+        int status = fault_in_child(faults[i].fault);
+        check(WIFSIGNALED(status) && WTERMSIG(status) == faults[i].signal, faults[i].step);
+    }
+}
+
+static void expect_segv_from(void (*fault)(void), const char *step)
+{
+    int status = fault_in_child(fault);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, step);
+}
+
 int main(int argc, char **argv)
 {
     const char *name = argc > 1 ? argv[1] : "";
@@ -349,6 +454,10 @@ int main(int argc, char **argv)
     else if (!strcmp(name, "frame-ss")) frame_ss();
     else if (!strcmp(name, "frame-flags")) frame_flags();
     else if (!strcmp(name, "frame-exits")) frame_exits();
+    else if (!strcmp(name, "fault-stack")) expect_segv_from(push_outside, "stack fault status");
+    else if (!strcmp(name, "fault-segment")) expect_segv_from(enter_missing_segment, "segment status");
+    else if (!strcmp(name, "fault-align")) fault_align();
+    else if (!strcmp(name, "fault-other")) fault_other();
     else check(0, "unknown case");
     // The kernel still runs other programs and wakes sleepers.
     usleep(50000);
