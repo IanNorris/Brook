@@ -52,15 +52,14 @@ constexpr uint32_t ExtendedListFirst = 0x100;
 constexpr uint32_t ExtendedListLast = 0xffc;
 constexpr unsigned MaximumConventionalSlots = 6;
 constexpr unsigned MaximumExtendedSlots = 8;
-// PROPOSED DEVIATION, NOT REVIEWED (see the #153 READY note). The C++ formatter computes 1 << (20 + field) on
-// a uint64_t, where field is the 6-bit current-size field of the resizable BAR control register. From field 44
-// the shift count is 64 or more, which is undefined behaviour in C++, so no golden records such a value. The Rust
-// formatter wraps the count (wrapping_shl), and is checked separately by its own unit test, not by this parity
-// test. Random walks therefore keep the field below this limit.
+// The device controls the 6-bit current-size field. Values 0 to 43 print a size; 44 to 63 print the raw field
+// (see FormatResizableBarCapability in hw_inventory_format.h), so the walks sample all 64 values.
+constexpr uint32_t ResizableBarCurrentSizeValues = 64;
+// Fixed resizable BAR fields the corpus always records: the last size, the first raw field, the last raw field.
+constexpr uint32_t ResizableBarFixedFields[] = {43, 44, 63};
 // Long forward chains: one more slot than the C++ visit limit (96), so the walk stops at the limit.
 constexpr unsigned LongChainSlots = 100;
 constexpr uint32_t ExtendedChainStep = 16;
-constexpr uint32_t ResizableBarCurrentSizeLimit = 44;
 constexpr uint32_t ResizableBarMaximumEntries = 6;
 constexpr uint32_t ResizableBarEntryPayloadBytes = 8;
 constexpr uint32_t CapabilityStatusBit = 1u << 20;
@@ -105,7 +104,7 @@ inline uint32_t RandomPointer(golden::SplitMix64& random, uint32_t firstOffset, 
 // A configuration space whose capability and extended lists are populated by random walks: random words
 // everywhere, the status bit that enables the conventional list, random header types, then chained slots
 // whose next pointers are random (loops, zero terminators and visit limits included). Resizable BARs get
-// random entries, with each current size below ResizableBarCurrentSizeLimit.
+// random entries whose current-size fields span all 64 values.
 inline Config RandomWalkConfig(golden::SplitMix64& random) {
     Config config{};
     for (uint32_t& word : config) word = random.NextU32();
@@ -170,7 +169,7 @@ inline Config RandomWalkConfig(golden::SplitMix64& random) {
                 const uint32_t capabilityWord = exts[i] + ResizableBarEntryPayloadBytes * e + 4;
                 config[capabilityWord / 4] = random.NextU32();
                 const uint32_t controlWord = exts[i] + ResizableBarEntryPayloadBytes * (e + 1);
-                const uint32_t currentSize = uint32_t(random.NextBelow(ResizableBarCurrentSizeLimit));
+                const uint32_t currentSize = uint32_t(random.NextBelow(ResizableBarCurrentSizeValues));
                 const uint32_t control = (e & 7u) | (entries << ResizableBarCountShift) |
                                          (currentSize << ResizableBarCurrentSizeShift);
                 config[controlWord / 4] = control | (random.NextU32() & ResizableBarHighPayloadMask);
@@ -221,6 +220,15 @@ void ForEachResumeScenario(Visit visit) {
     // The capacity runs out inside the first call, and with no capacity at all.
     visit(Scenario{"", 40, {Call{cases[0].config, cases[0].extended}}});
     visit(Scenario{"", 0, {Call{cases[0].config, cases[0].extended}}});
+
+    // The fixed resizable BAR fields: one extended space per field, in a fresh text.
+    for (const uint32_t field : ResizableBarFixedFields) {
+        Config config{};
+        config[ExtendedListFirst / 4] = 0x00010015;  // resizable BAR, version 1, no next
+        config[(ExtendedListFirst + 4) / 4] = 0x3ff0;  // supported sizes
+        config[(ExtendedListFirst + 8) / 4] = (1u << 5) | (field << 8);  // one bar, current size field
+        visit(Scenario{"rebar field " + std::to_string(field) + ": ", FullBuffer, {Call{config, true}}});
+    }
 
     // Random walks: a prefix, then one to three random spaces at a random capacity.
     golden::SplitMix64 random(ResumeSeed);
