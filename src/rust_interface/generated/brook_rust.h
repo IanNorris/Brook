@@ -1478,11 +1478,11 @@ typedef struct {
 } BrookRustStrictGptHeaderOutcome;
 
 typedef struct {
-  BrookRustSysvSemPreviewState state;
   BrookRustSysvSemError error;
   uint16_t value;
   int32_t adjustment;
   bool wait_zero;
+  BrookRustSysvSemPreviewState state;
 } BrookRustSysvSemOperationOutcome;
 
 /*
@@ -2397,7 +2397,9 @@ BrookRustStrictGptResult brook_rust_storage_strict_gpt_check_copies(BrookRustStr
                                                                     BrookRustStrictGptHeader second,
                                                                     BrookRustForeignBytes second_entries);
 
-uint64_t brook_rust_processes_sysv_sem_wake_tick(uint64_t deadline, uint64_t now, uint64_t tick);
+uint64_t brook_rust_processes_sysv_sem_wake_tick(BrookRustNanoseconds deadline,
+                                                 BrookRustNanoseconds now,
+                                                 uint64_t tick);
 
 BrookRustSysvSemError brook_rust_processes_sysv_sem_validate_value(uint16_t value);
 

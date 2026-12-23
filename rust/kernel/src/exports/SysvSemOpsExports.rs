@@ -4,6 +4,7 @@
 use crate::processes::interprocess_communication::SysvSemOps::{
     OperationResult, SysvSemError, preview_operation, validate_value, wake_tick,
 };
+use brook_shared::units::Nanoseconds::Nanoseconds;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,19 +17,19 @@ pub enum SysvSemPreviewState {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysvSemOperationOutcome {
-    pub state: SysvSemPreviewState,
     pub error: SysvSemError,
     pub value: u16,
     pub adjustment: i32,
     pub wait_zero: bool,
+    pub state: SysvSemPreviewState,
 }
 
 // SAFETY: only the attribute is unsafe, publishing a unique unmangled symbol. Plain values only.
 #[unsafe(no_mangle)]
 #[allow(unsafe_code)]
 pub extern "C" fn brook_rust_processes_sysv_sem_wake_tick(
-    deadline: u64,
-    now: u64,
+    deadline: Nanoseconds,
+    now: Nanoseconds,
     tick: u64,
 ) -> u64 {
     wake_tick(deadline, now, tick)

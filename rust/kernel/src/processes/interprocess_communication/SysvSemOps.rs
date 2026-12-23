@@ -2,7 +2,8 @@
 //! wait registration and commit. Concept: docs/os-concepts/ipc-arithmetic.md.
 #![forbid(unsafe_code)]
 
-const NanosecondsPerMillisecond: u64 = 1_000_000;
+use brook_shared::units::Nanoseconds::{Nanoseconds, NanosecondsPerMillisecond};
+
 const MaximumValue: u16 = 32767;
 const MaximumAdjustment: i64 = 32767;
 const Nowait: u16 = 0o4000;
@@ -27,11 +28,11 @@ pub enum OperationResult {
 }
 
 /// A coarse scheduler wake hint. The caller rechecks the absolute nanosecond deadline.
-pub fn wake_tick(deadline: u64, now: u64, tick: u64) -> u64 {
-    if deadline == u64::MAX {
-        return deadline;
+pub fn wake_tick(deadline: Nanoseconds, now: Nanoseconds, tick: u64) -> u64 {
+    if deadline.get() == u64::MAX {
+        return deadline.get();
     }
-    let remaining = deadline.saturating_sub(now);
+    let remaining = deadline.get().saturating_sub(now.get());
     let milliseconds = remaining.div_ceil(NanosecondsPerMillisecond);
     tick.saturating_add(milliseconds).min(u64::MAX - 1)
 }
@@ -90,12 +91,13 @@ mod tests {
 
     #[test]
     fn wake_hint_ceil_and_saturate_below_infinite() {
-        assert_eq!(wake_tick(u64::MAX, 0, 0), u64::MAX);
-        assert_eq!(wake_tick(0, 1, 50), 50);
-        assert_eq!(wake_tick(1_000_000, 0, 10), 11);
-        assert_eq!(wake_tick(1_000_001, 0, 10), 12);
-        assert_eq!(wake_tick(0, 0, u64::MAX), u64::MAX - 1);
-        assert_eq!(wake_tick(5_000_000, 0, u64::MAX - 3), u64::MAX - 1);
+        let at = Nanoseconds::new;
+        assert_eq!(wake_tick(at(u64::MAX), at(0), 0), u64::MAX);
+        assert_eq!(wake_tick(at(0), at(1), 50), 50);
+        assert_eq!(wake_tick(at(1_000_000), at(0), 10), 11);
+        assert_eq!(wake_tick(at(1_000_001), at(0), 10), 12);
+        assert_eq!(wake_tick(at(0), at(0), u64::MAX), u64::MAX - 1);
+        assert_eq!(wake_tick(at(5_000_000), at(0), u64::MAX - 3), u64::MAX - 1);
     }
 
     #[test]
