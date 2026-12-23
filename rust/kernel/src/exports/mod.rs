@@ -31,7 +31,6 @@ pub mod InjectParseExports;
 pub mod LastLogFormatExports;
 #[allow(non_snake_case)]
 pub mod MbrPartitionsExports;
-pub mod MemFdSealsExports;
 pub mod MemfdSealsExports;
 #[allow(non_snake_case)]
 pub mod NetlinkRouteExports;
