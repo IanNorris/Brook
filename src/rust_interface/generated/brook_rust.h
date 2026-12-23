@@ -1195,9 +1195,9 @@ typedef struct {
 typedef struct {
   BrookRustBrkvolExt2FormatCursor cursor;
   BrookRustBrkvolExt2FormatAction action;
-  uint64_t block;
-  uint32_t count;
-  uint64_t data_offset_bytes;
+  BrookRustLogicalBlockAddress block;
+  BrookRustExt2BlockCount count;
+  BrookRustByteCount data_offset_bytes;
   int32_t result;
 } BrookRustBrkvolExt2FormatStep;
 

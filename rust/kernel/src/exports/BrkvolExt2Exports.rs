@@ -12,6 +12,12 @@ use crate::file_systems::ext2::BrkvolExt2Format::{
 use crate::file_systems::ext2::BrkvolExt2Plan::{BrkvolExt2Layout, BrkvolExt2PlanOutcome, plan};
 use crate::runtime::ForeignBoundary::{ForeignBoundary, ForeignBytes, ForeignBytesMut};
 
+/// The README cap on a by-value value that crosses the FFI.
+const MaximumStepBytes: usize = 256;
+// The cursor and the step cross by value on every call; both must stay under the cap.
+const _: () = assert!(size_of::<BrkvolExt2FormatCursor>() <= MaximumStepBytes);
+const _: () = assert!(size_of::<BrkvolExt2FormatStep>() <= MaximumStepBytes);
+
 /// The geometry of a BRKVOL data area of `bytes` bytes, with `inodes_per_group` inodes per group.
 // SAFETY: the only unsafe here is the `no_mangle` attribute, which publishes this symbol under an
 // unmangled name. The function takes plain values and returns a value, so no caller contract needs

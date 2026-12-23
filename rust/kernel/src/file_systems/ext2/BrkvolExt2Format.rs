@@ -14,8 +14,11 @@ use brook_shared::file_systems::ext2::Ext2OnDiskLayout::{
     ClassicProfile, DirectoryEntryPlan, Ext2Block, Ext2Format, GroupDescriptor, IdentifierBytes,
     Inode, StructureViewMut, Superblock, SuperblockPosition,
 };
+use brook_shared::units::ByteCount::ByteCount;
+use brook_shared::units::Ext2BlockCount::Ext2BlockCount;
 use brook_shared::units::Ext2BlockNumber::Ext2BlockNumber;
 use brook_shared::units::Ext2GroupNumber::Ext2GroupNumber;
+use brook_shared::units::LogicalBlockAddress::LogicalBlockAddress;
 
 use super::BrkvolExt2Plan::{
     BackupSuperblockBlocks, BlockBytes, BlocksPerGroup, BrkvolExt2Layout, DirectoryCount,
@@ -50,6 +53,10 @@ pub const DescriptorBytes: u64 = ClassicProfile::DescriptorBytes as u64;
 pub const BlockBitmapBits: u32 = (BlockBytes as u32) * BitsPerByte;
 /// Bits held by an inode bitmap block, which bounds the inodes of a group.
 pub const InodeBitmapBits: u32 = BlockBitmapBits;
+/// The descriptor table starts one block after the group's first block, which is its superblock backup.
+const FirstDescriptorBlockOffset: u64 = 1;
+/// Every stage but the inode table writes a single block at a time.
+const SingleBlockWrite: u32 = 1;
 
 /// The cursor between calls: which stage the next write belongs to, the group, and a stage index
 /// (descriptor block, or the first block of the next inode-table chunk). All zero is the start.
@@ -76,9 +83,9 @@ pub enum BrkvolExt2FormatAction {
 pub struct BrkvolExt2FormatStep {
     pub cursor: BrkvolExt2FormatCursor,
     pub action: BrkvolExt2FormatAction,
-    pub block: u64,
-    pub count: u32,
-    pub data_offset_bytes: u64,
+    pub block: LogicalBlockAddress,
+    pub count: Ext2BlockCount,
+    pub data_offset_bytes: ByteCount,
     pub result: i32,
 }
 
@@ -505,10 +512,10 @@ pub fn advance(
 /// Whether the write `step` asks for, `count` blocks from `data_offset_bytes`, lies inside a
 /// scratch of `scratch_bytes` bytes.
 fn write_fits(step: &BrkvolExt2FormatStep, scratch_bytes: usize) -> bool {
-    let Some(length) = u64::from(step.count).checked_mul(BlockBytes) else {
+    let Some(length) = u64::from(step.count.get()).checked_mul(BlockBytes) else {
         return false;
     };
-    let Some(end) = step.data_offset_bytes.checked_add(length) else {
+    let Some(end) = step.data_offset_bytes.get().checked_add(length) else {
         return false;
     };
     u64::try_from(scratch_bytes).is_ok_and(|bytes| end <= bytes)
@@ -573,7 +580,7 @@ fn next_step(
                     return refused(at);
                 }
                 let next = next_stage(Stage::GroupDescriptor, at.group, 0);
-                return write_step(next, plan.first, 1, 0);
+                return write_step(next, plan.first, SingleBlockWrite, 0);
             }
             Stage::GroupDescriptor => {
                 if u64::from(at.index) >= u64::from(layout.descriptor_blocks.get()) {
@@ -586,13 +593,16 @@ fn next_step(
                     return refused(at);
                 }
                 let plan = group_plan(layout, at.group);
-                let block = plan.first.wrapping_add(1).wrapping_add(u64::from(at.index));
+                let block = plan
+                    .first
+                    .wrapping_add(FirstDescriptorBlockOffset)
+                    .wrapping_add(u64::from(at.index));
                 let source = (ScratchWorkingBlocks + u64::from(at.index)) * BlockBytes;
                 let Some(next_index) = at.index.checked_add(1) else {
                     return refused(at);
                 };
                 let next = next_stage(Stage::GroupDescriptor, at.group, next_index);
-                return write_step(next, block, 1, source);
+                return write_step(next, block, SingleBlockWrite, source);
             }
             Stage::GroupBlockBitmap => {
                 let plan = group_plan(layout, at.group);
@@ -601,7 +611,7 @@ fn next_step(
                 };
                 set_group_block_bitmap(&plan, block);
                 let next = next_stage(Stage::GroupInodeBitmap, at.group, 0);
-                return write_step(next, plan.block_bitmap, 1, 0);
+                return write_step(next, plan.block_bitmap, SingleBlockWrite, 0);
             }
             Stage::GroupInodeBitmap => {
                 let plan = group_plan(layout, at.group);
@@ -610,7 +620,7 @@ fn next_step(
                 };
                 set_group_inode_bitmap(layout, at.group, block);
                 let next = next_stage(Stage::GroupInodeTable, at.group, 0);
-                return write_step(next, plan.inode_bitmap, 1, 0);
+                return write_step(next, plan.inode_bitmap, SingleBlockWrite, 0);
             }
             Stage::GroupInodeTable => {
                 let table_blocks = layout.inode_table_blocks.get();
@@ -669,7 +679,7 @@ fn next_step(
                     return refused(at);
                 }
                 let next = next_stage(Stage::LostFoundDirectory, 0, 0);
-                return write_step(next, root, 1, 0);
+                return write_step(next, root, SingleBlockWrite, 0);
             }
             Stage::LostFoundDirectory => {
                 let (_, lost_found) = directory_blocks(layout);
@@ -680,15 +690,15 @@ fn next_step(
                     return refused(at);
                 }
                 let next = next_stage(Stage::Finished, 0, 0);
-                return write_step(next, lost_found, 1, 0);
+                return write_step(next, lost_found, SingleBlockWrite, 0);
             }
             Stage::Finished => {
                 return BrkvolExt2FormatStep {
                     cursor: at,
                     action: BrkvolExt2FormatAction::Finished,
-                    block: 0,
-                    count: 0,
-                    data_offset_bytes: 0,
+                    block: LogicalBlockAddress::new(0),
+                    count: Ext2BlockCount::new(0),
+                    data_offset_bytes: ByteCount::new(0),
                     result: 0,
                 };
             }
@@ -713,9 +723,9 @@ fn write_step(
     BrkvolExt2FormatStep {
         cursor,
         action: BrkvolExt2FormatAction::Write,
-        block,
-        count,
-        data_offset_bytes,
+        block: LogicalBlockAddress::new(block),
+        count: Ext2BlockCount::new(count),
+        data_offset_bytes: ByteCount::new(data_offset_bytes),
         result: 0,
     }
 }
@@ -725,9 +735,9 @@ pub fn refused(cursor: BrkvolExt2FormatCursor) -> BrkvolExt2FormatStep {
     BrkvolExt2FormatStep {
         cursor,
         action: BrkvolExt2FormatAction::Finished,
-        block: 0,
-        count: 0,
-        data_offset_bytes: 0,
+        block: LogicalBlockAddress::new(0),
+        count: Ext2BlockCount::new(0),
+        data_offset_bytes: ByteCount::new(0),
         result: InvalidLayout,
     }
 }
@@ -969,7 +979,11 @@ mod tests {
             let next = step(&layout, cursor, &mut scratch);
             assert_eq!(next.action, BrkvolExt2FormatAction::Write);
             assert_eq!(
-                (next.block, next.count, next.data_offset_bytes),
+                (
+                    next.block.get(),
+                    next.count.get(),
+                    next.data_offset_bytes.get()
+                ),
                 (block, count, offset)
             );
             cursor = next.cursor;
@@ -992,7 +1006,7 @@ mod tests {
                 assert_eq!(next.result, 0);
                 break;
             }
-            blocks.push(next.block);
+            blocks.push(next.block.get());
             cursor = next.cursor;
         }
         // Each group writes superblock, descriptor, two bitmaps and two table chunks: six writes. Group
@@ -1045,7 +1059,14 @@ mod tests {
     fn assert_refused(step: BrkvolExt2FormatStep) {
         assert_eq!(step.action, BrkvolExt2FormatAction::Finished);
         assert_eq!(step.result, InvalidLayout);
-        assert_eq!((step.block, step.count, step.data_offset_bytes), (0, 0, 0));
+        assert_eq!(
+            (
+                step.block.get(),
+                step.count.get(),
+                step.data_offset_bytes.get()
+            ),
+            (0, 0, 0)
+        );
     }
 
     #[test]
@@ -1135,6 +1156,35 @@ mod tests {
     }
 
     #[test]
+    fn group_zero_metadata_refuses_a_later_group_cursor_that_is_otherwise_valid() -> TestResult {
+        // Group zero's inode table fills a whole group, which the layout check refuses. The cursor
+        // is valid for three groups (group 2's block bitmap), so only the layout decides this write.
+        let oversized_group_zero = BrkvolExt2Layout {
+            inode_table_blocks: Ext2BlockCount::new(OneGroupBlocks),
+            groups: Ext2GroupCount::new(3),
+            blocks: Ext2BlockCount::new(3 * OneGroupBlocks),
+            ..one_group_layout()
+        };
+        let cursor = cursor_at(Stage::GroupBlockBitmap, 2, 0);
+        assert!(cursor_valid(
+            Stage::GroupBlockBitmap,
+            cursor,
+            &oversized_group_zero
+        ));
+        let mut scratch = scratch();
+        let refused_step = step(&oversized_group_zero, cursor, &mut scratch);
+        assert_refused(refused_step);
+        assert_eq!(refused_step.cursor, cursor);
+        // The same cursor under a layout whose group zero fits writes the group's block bitmap.
+        let fitting = whole_groups_layout(3, 1);
+        assert_eq!(
+            step(&fitting, cursor, &mut scratch).action,
+            BrkvolExt2FormatAction::Write
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_refused_layout_finishes_before_any_write() -> TestResult {
         let mut scratch = scratch();
         let group_past_the_end = BrkvolExt2Layout {
@@ -1161,7 +1211,7 @@ mod tests {
         let next = step(&layout, last, &mut scratch);
         assert_eq!(next.action, BrkvolExt2FormatAction::Write);
         assert_eq!(
-            next.data_offset_bytes,
+            next.data_offset_bytes.get(),
             u64::from(TestScratchBlocks - 1) * BlockBytes
         );
         assert_refused(step(
@@ -1204,7 +1254,7 @@ mod tests {
         let actual = step(&layout, first.cursor, &mut fresh);
         assert_eq!(actual, expected);
         assert_eq!(actual.action, BrkvolExt2FormatAction::Write);
-        let offset = usize::try_from(actual.data_offset_bytes).map_err(|_| MissingView)?;
+        let offset = usize::try_from(actual.data_offset_bytes.get()).map_err(|_| MissingView)?;
         assert_eq!(
             fresh[offset..offset + ClassicProfile::BlockBytes],
             initial[offset..offset + ClassicProfile::BlockBytes]

@@ -15,6 +15,13 @@
 
 namespace brook::rust_facade {
 
+// The C++ block size is the Rust block size; the generated header names the Rust constants, so a
+// drift in either fails here, not at a write.
+static_assert(BrkvolExt2Block == BrookRustBlockBytes, "BRKVOL block size must match the Rust format");
+// The cursor and the step cross by value on every call, so both stay under the 256-byte cap.
+static_assert(sizeof(BrookRustBrkvolExt2FormatCursor) <= 256, "cursor exceeds the FFI value cap");
+static_assert(sizeof(BrookRustBrkvolExt2FormatStep) <= 256, "step exceeds the FFI value cap");
+
 // Rust's count newtypes cross the boundary as their plain integers.
 inline BrkvolExt2Layout FromRustLayout(const BrookRustBrkvolExt2Layout& layout) {
     BrkvolExt2Layout out{};
@@ -54,6 +61,8 @@ int BrkvolExt2Format(const BrkvolExt2Layout& l, const uint8_t (&uuid)[16], uint3
                      uint32_t scratchBlocks, Write write) {
     // Bound every possible write: one superblock plus descriptor blocks, two bitmaps and
     // the inode-table chunks per group, then two directory writes and the terminal step.
+    // These bound the C++ template's own writes per group and at the end, so the loop below cannot
+    // run unbounded; the Rust stage walk writes the same sequence.
     constexpr uint64_t FixedGroupWrites = 3;
     constexpr uint64_t FinalSteps = 3;
     const uint64_t inodeChunks = (uint64_t(l.inodeTableBlocks) + BrookRustScratchWorkingBlocks - 1)
@@ -61,6 +70,10 @@ int BrkvolExt2Format(const BrkvolExt2Layout& l, const uint8_t (&uuid)[16], uint3
     const uint64_t groupWrites = uint64_t(l.descriptorBlocks) + FixedGroupWrites + inodeChunks;
     if (uint64_t(l.groups) > (~uint64_t{0} - FinalSteps) / groupWrites) return BrookRustInvalidLayout;
     const uint64_t maximumSteps = uint64_t(l.groups) * groupWrites + FinalSteps;
+    // The zero-fill is for Rust's reads, which may touch any scratch byte before its first write, so
+    // those bytes must be initialised. The C++ original leaves the scratch untouched, but its only
+    // caller, cryptvol.cpp, reads nothing from the scratch after the format: it frees the scratch
+    // once the format returns, and reads only what each write passes to `write`.
     if (scratch) memset(scratch, 0, size_t(scratchBlocks) * BrkvolExt2Block);
     BrookRustBrkvolExt2FormatCursor cursor{};
     for (uint64_t steps = 0; steps < maximumSteps; ++steps) {
