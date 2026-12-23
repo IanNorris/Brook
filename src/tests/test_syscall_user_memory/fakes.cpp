@@ -280,6 +280,8 @@ int SockSendTo(int,const void* buffer,uint32_t length,const SockAddrIn* destinat
     return static_cast<int>(length);
 }
 int SockSendUser(int,uint64_t,uint32_t) { return -EIO; }
+int SockSendUserVector(int,const TcpSendVector*,unsigned,uint32_t) { return -EIO; }
+uint32_t ProcessResolveId(Process*,bool,uint32_t id) { return id; }
 int SockConnect(int,const SockAddrIn*) { return -ECONNREFUSED; }
 int SockGetType(int) { return 2; }
 int SockSetReceiveBuffer(int,int32_t value) { g_net.receiveBufferRequest=value;return 0; }

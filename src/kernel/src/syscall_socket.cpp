@@ -1659,13 +1659,20 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         }
         msg->msg_flags=record && messageLength>static_cast<uint64_t>(total)?0x20:0;
         msg->msg_controllen=0;msg->msg_namelen=0;
+        // Control messages are built here and copied out once at the end: the
+        // receive above can block, and the program's buffer can be unmapped
+        // meanwhile.
+        constexpr uint64_t CredentialControlBytes = sizeof(CmsgHdr) + sizeof(UnixCredentials) + sizeof(int); // padded to 8
+        constexpr uint64_t RightsControlBytes = sizeof(CmsgHdr) + UNIX_FD_QUEUE_CAP * sizeof(int);
+        static_assert(CredentialControlBytes % sizeof(uint64_t) == 0 && RightsControlBytes % sizeof(uint64_t) == 0);
+        alignas(CmsgHdr) uint8_t control[CredentialControlBytes + RightsControlBytes] = {};
         uint64_t controlUsed = 0;
         if (passCredentials && (total > 0 || consumed)) {
             auto reported = sender.Report(ProcessPidView(proc));
             reported.uid=ProcessReportId(proc,false,reported.uid);reported.gid=ProcessReportId(proc,true,reported.gid);
             const uint64_t required = sizeof(CmsgHdr) + sizeof(reported);
             if (capacity >= sizeof(CmsgHdr)) {
-                auto* header = static_cast<CmsgHdr*>(msg->msg_control);
+                auto* header = reinterpret_cast<CmsgHdr*>(control);
                 uint64_t copied = capacity < required ? capacity : required;
                 header->cmsg_len = copied;
                 header->cmsg_level = SOL_SOCKET; header->cmsg_type = 2; // SCM_CREDENTIALS
@@ -1683,19 +1690,24 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
                 descriptors[i].fdFlags=(flagsVal&0x40000000ULL)?1:0;
                 int installedFd=UnixFdSnapInstall(proc,&descriptors[i]);
                 if(installedFd>=0) {
-                    auto* slots=reinterpret_cast<int*>(reinterpret_cast<uint64_t>(msg->msg_control)+controlUsed+sizeof(CmsgHdr));
+                    auto* slots=reinterpret_cast<int*>(control+controlUsed+sizeof(CmsgHdr));
                     slots[installed++]=installedFd;continue;
                 }
             }
             msg->msg_flags|=0x8;UnixFdSnapRelease(&descriptors[i]);
         }
         if(installed) {
-            auto* header=reinterpret_cast<CmsgHdr*>(reinterpret_cast<uint64_t>(msg->msg_control)+controlUsed);
+            auto* header=reinterpret_cast<CmsgHdr*>(control+controlUsed);
             header->cmsg_len=sizeof(CmsgHdr)+installed*sizeof(int);
             header->cmsg_level=SOL_SOCKET;header->cmsg_type=SCM_RIGHTS;
             uint64_t used=CmsgAlign(header->cmsg_len);
             msg->msg_controllen=controlUsed+(used<remaining?used:remaining);
         }
+        // On failure the installed descriptors stay open, as they do when the
+        // header copy below fails. Closing them by number could close a file
+        // that another thread has opened there since.
+        if(msg->msg_controllen && !CopyToUser(reinterpret_cast<uint64_t>(msg->msg_control),control,msg->msg_controllen))
+            return -EFAULT;
         if(!CopyToUser(msgVal,msg,sizeof(*msg)))return -EFAULT;
         return record && (flagsVal&0x20)?static_cast<int64_t>(messageLength):total;
     }
@@ -1760,6 +1772,13 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
     return (flagsVal & MsgTrunc) ? static_cast<int64_t>(fullLength) : ret;
 }
 
+// Report one message's byte count in its mmsghdr.
+static bool StoreMessageLength(uint64_t entry, int64_t bytes)
+{
+    const auto length = static_cast<uint32_t>(bytes);
+    return CopyToUser(entry + offsetof(LinuxMMsgHdr, msg_len), &length, sizeof(length));
+}
+
 int64_t sys_sendmmsg(uint64_t fdVal, uint64_t msgvecVal, uint64_t vlenVal,
                       uint64_t flagsVal, uint64_t, uint64_t)
 {
@@ -1768,14 +1787,15 @@ int64_t sys_sendmmsg(uint64_t fdVal, uint64_t msgvecVal, uint64_t vlenVal,
     if (!UserBufferWritable(msgvecVal, vlenVal * sizeof(LinuxMMsgHdr)))
         return -EFAULT;
 
-    auto* vec = reinterpret_cast<LinuxMMsgHdr*>(msgvecVal);
     uint64_t sent = 0;
     for (uint64_t i = 0; i < vlenVal; i++) {
-        int64_t ret = sys_sendmsg(fdVal, reinterpret_cast<uint64_t>(&vec[i].msg_hdr),
+        const uint64_t entry = msgvecVal + i * sizeof(LinuxMMsgHdr);
+        int64_t ret = sys_sendmsg(fdVal, entry + offsetof(LinuxMMsgHdr, msg_hdr),
                                   flagsVal, 0, 0, 0);
+        // The array was checked before a send that can block.
+        if (ret >= 0 && !StoreMessageLength(entry, ret)) ret = -EFAULT;
         if (ret < 0)
             return sent ? static_cast<int64_t>(sent) : ret;
-        vec[i].msg_len = static_cast<uint32_t>(ret);
         sent++;
     }
     return static_cast<int64_t>(sent);
@@ -1794,17 +1814,18 @@ int64_t sys_recvmmsg(uint64_t fdVal, uint64_t msgvecVal, uint64_t vlenVal,
     if (!UserBufferWritable(msgvecVal, vlenVal * sizeof(LinuxMMsgHdr)))
         return -EFAULT;
 
-    auto* vec = reinterpret_cast<LinuxMMsgHdr*>(msgvecVal);
     uint64_t received = 0;
     for (uint64_t i = 0; i < vlenVal; i++) {
         // After the first message, use MSG_DONTWAIT to avoid blocking
         uint64_t flags = flagsVal;
         if (i > 0) flags |= 0x40; // MSG_DONTWAIT
-        int64_t ret = sys_recvmsg(fdVal, reinterpret_cast<uint64_t>(&vec[i].msg_hdr),
+        const uint64_t entry = msgvecVal + i * sizeof(LinuxMMsgHdr);
+        int64_t ret = sys_recvmsg(fdVal, entry + offsetof(LinuxMMsgHdr, msg_hdr),
                                   flags, 0, 0, 0);
+        // The array was checked before a receive that can block.
+        if (ret >= 0 && !StoreMessageLength(entry, ret)) ret = -EFAULT;
         if (ret < 0)
             return received ? static_cast<int64_t>(received) : ret;
-        vec[i].msg_len = static_cast<uint32_t>(ret);
         received++;
     }
     return static_cast<int64_t>(received);

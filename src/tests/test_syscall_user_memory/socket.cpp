@@ -1,5 +1,6 @@
 // H-14: inet socket paths stage every address and payload in kernel memory.
 #include "harness.h"
+#include <initializer_list>
 #include "syscall_socket.cpp"
 
 using namespace harness;
@@ -123,6 +124,97 @@ static void RecvMsgUsesTheCheckedVector() {
     CHECK(Get<Vector>(vectors).base==other); // the race did happen
     CHECK(Get<uint64_t>(other)==0);
     CHECK(__builtin_memcmp(reinterpret_cast<const void*>(checked),"payload",8)==0);
+}
+
+// A connected stream pair: fd 4 sends, fd 5 receives.
+struct StreamPair {
+    static constexpr int SendFd=4,ReceiveFd=5;
+    brook::UnixSocketData *sender,*receiver;
+    StreamPair() {
+        auto* proc=CurrentProcess();
+        sender=static_cast<brook::UnixSocketData*>(brook::kmalloc(sizeof(brook::UnixSocketData)));
+        receiver=static_cast<brook::UnixSocketData*>(brook::kmalloc(sizeof(brook::UnixSocketData)));
+        __builtin_memset(sender,0,sizeof(*sender));__builtin_memset(receiver,0,sizeof(*receiver));
+        auto* pipe=brook::PipeBufferCreateUnix(262144);pipe->readers=pipe->writers=1;
+        sender->state=receiver->state=brook::UnixSocketData::State::Connected;
+        sender->socketType=receiver->socketType=1;sender->refCount=receiver->refCount=1;
+        sender->txPipe=receiver->rxPipe=pipe;
+        auto* rights=static_cast<brook::UnixFdQueue*>(brook::kmalloc(sizeof(brook::UnixFdQueue)));
+        __builtin_memset(rights,0,sizeof(*rights));
+        sender->peerIncomingFds=receiver->incomingFds=rights;
+        auto open=[&](int fd,brook::UnixSocketData* socket) {
+            proc->fds[fd].type=brook::FdType::UnixSocket;proc->fds[fd].handle=socket;Describe(proc->fds[fd],2|0x800);
+        };
+        open(SendFd,sender);open(ReceiveFd,receiver);
+    }
+};
+
+// Control data was written straight into the program's buffer after a receive
+// that can block. The buffer is checked before that wait.
+static uint64_t g_unmapWhenChecked,g_unmapOffset;
+static void UnmapWhenChecked(uint64_t checkedAddress) {
+    if(checkedAddress==g_unmapWhenChecked)Protect(g_unmapOffset,PageSize,Access::None);
+}
+static void RecvMsgControlData() {
+    constexpr uint64_t ControlOffset=3*PageSize,ControlBytes=128;
+    for(bool unmap:{false,true}) {
+        Begin();
+        StreamPair pair;
+        brook::FdEntry source{};source.type=brook::FdType::DevNull;Describe(source,2);
+        brook::UnixFdSnap rights{};
+        CHECK(brook::UnixFdSnapFrom(&source,&rights));
+        pair.receiver->passCredentials=1;
+        CHECK(brook::UnixSocketWriteSome(pair.sender,true,brook::BufferOwner::Kernel,"payload",8,&rights,1)==8);
+        struct Vector { uint64_t base,length; };
+        const uint64_t header=UserAddress(0),vectors=UserAddress(256),control=UserAddress(ControlOffset);
+        Put(vectors,Vector{UserAddress(PageSize),64});
+        __builtin_memset(reinterpret_cast<void*>(control),0x5a,ControlBytes+8);
+        brook::LinuxMsgHdr message{};
+        message.msg_iov=reinterpret_cast<decltype(message.msg_iov)>(vectors);message.msg_iovlen=1;
+        message.msg_control=reinterpret_cast<void*>(control);message.msg_controllen=ControlBytes;
+        Put(header,message);
+        if(unmap) { g_unmapWhenChecked=control;g_unmapOffset=ControlOffset;g_afterWritableCheckHook=UnmapWhenChecked; }
+        const int64_t result=brook::sys_recvmsg(StreamPair::ReceiveFd,header,0,0,0,0);
+        if(unmap) {
+            CHECK(result==-brook::EFAULT);
+            CHECK(!InArena(control,1,Access::Read)); // the race did happen
+            for(uint64_t i=0;i<ControlBytes;++i)CHECK(Get<uint8_t>(control+i)==0x5a);
+            continue;
+        }
+        // Credentials (32 bytes with padding), then one descriptor (24).
+        CHECK(result==8);
+        const auto returned=Get<brook::LinuxMsgHdr>(header);
+        CHECK(returned.msg_controllen==56 && returned.msg_flags==0);
+        const auto credentials=Get<brook::CmsgHdr>(control);
+        CHECK(credentials.cmsg_len==28 && credentials.cmsg_level==1 && credentials.cmsg_type==2);
+        const auto descriptor=Get<brook::CmsgHdr>(control+32);
+        CHECK(descriptor.cmsg_len==20 && descriptor.cmsg_level==1 && descriptor.cmsg_type==1);
+        const int installed=Get<int>(control+48);
+        CHECK(installed>=0 && installed<static_cast<int>(brook::MAX_FDS) &&
+              CurrentProcess()->fds[installed].type==brook::FdType::DevNull);
+        CHECK(Get<uint64_t>(control+56)==0x5a5a5a5a5a5a5a5aULL); // nothing beyond msg_controllen
+    }
+}
+
+// sendmmsg and recvmmsg store each length after a call that can block. The
+// entry straddles two pages so that only its msg_len can vanish.
+static void MessageLengths() {
+    constexpr uint64_t LengthOffset=PageSize;
+    for(bool sending:{false,true})for(bool unmap:{false,true}) {
+        Begin();
+        const uint64_t entry=UserAddress(LengthOffset)-offsetof(brook::LinuxMMsgHdr,msg_len);
+        const uint64_t vectors=UserAddress(2*PageSize),buffer=UserAddress(3*PageSize);
+        struct Vector { uint64_t base,length; };
+        Put(vectors,Vector{buffer,5});
+        brook::LinuxMsgHdr message{};
+        message.msg_iov=reinterpret_cast<decltype(message.msg_iov)>(vectors);message.msg_iovlen=1;
+        Put(entry,message);
+        g_net.datagramReady=true;g_net.datagramLength=5;
+        if(unmap) { g_unmapWhenChecked=entry;g_unmapOffset=LengthOffset;g_afterWritableCheckHook=UnmapWhenChecked; }
+        const int64_t result=sending?brook::sys_sendmmsg(SocketFd,entry,1,0,0,0):brook::sys_recvmmsg(SocketFd,entry,1,0,0,0);
+        CHECK(result==(unmap?-brook::EFAULT:1));
+        CHECK(Get<uint32_t>(UserAddress(LengthOffset))==(unmap?0u:5u));
+    }
 }
 
 static void Names() {
@@ -261,6 +353,8 @@ void RunSocketTests() {
     RecvFrom();
     RecvMsg();
     RecvMsgUsesTheCheckedVector();
+    RecvMsgControlData();
+    MessageLengths();
     Names();
     Accept();
 }

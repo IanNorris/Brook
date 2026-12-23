@@ -25,6 +25,7 @@ void (*g_userCopyHook)(uint64_t,uint64_t,bool);
 void (*g_wakeHook)(brook::Process*);
 bool g_raceUnmapAfterCheck;
 void (*g_afterWritableCheckHook)(uint64_t checkedAddress);
+void (*g_afterReadableCheckHook)(uint64_t checkedAddress);
 bool g_captureSerial;
 char g_serialText[1024];
 unsigned g_racedUnmaps;
@@ -52,7 +53,7 @@ void Reset() {
     g_userCopyHook=nullptr;g_userCopies=0;
     g_wakeHook=nullptr;g_blockInterruptibleHook=nullptr;
     g_admitPreciseTimers=false;g_preciseDeadlineNs=0;
-    g_raceUnmapAfterCheck=false;g_afterWritableCheckHook=nullptr;g_captureSerial=false;g_serialText[0]=0;g_racedUnmaps=0;brook::g_pendingSignals=false;
+    g_raceUnmapAfterCheck=false;g_afterWritableCheckHook=nullptr;g_afterReadableCheckHook=nullptr;g_captureSerial=false;g_serialText[0]=0;g_racedUnmaps=0;brook::g_pendingSignals=false;
 }
 uint64_t UserBase() { return reinterpret_cast<uint64_t>(g_arena); }
 uint64_t UserAddress(uint64_t offset) { return UserBase()+offset; }
@@ -156,7 +157,9 @@ static bool RaceAfterCheck(uint64_t address,uint64_t length) {
     return true;
 }
 bool UserBufferReadable(uint64_t address,uint64_t length) {
-    return (harness::InArena(address,length,Access::Read) && RaceAfterCheck(address,length)) || harness::Refuse(address);
+    if(!harness::InArena(address,length,Access::Read))return harness::Refuse(address);
+    if(harness::g_afterReadableCheckHook)harness::g_afterReadableCheckHook(address);
+    return RaceAfterCheck(address,length);
 }
 bool UserBufferWritable(uint64_t address,uint64_t length) {
     if(!harness::InArena(address,length,Access::ReadWrite))return harness::Refuse(address);

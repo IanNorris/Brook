@@ -1288,15 +1288,40 @@ static int64_t PipeVectorIo(Process* proc,FdEntry* entry,uint64_t fd,
     return total;
 }
 
+// The kernel's own copy of a readv/writev array. Each part can block, and
+// another thread can rewrite or unmap the array meanwhile, so no part may be
+// read from user memory again. Short arrays, the usual case, need no
+// allocation.
+class IovecSnapshot {
+public:
+    IovecSnapshot() = default;
+    ~IovecSnapshot() { if (allocated_) kfree(allocated_); }
+    IovecSnapshot(const IovecSnapshot&) = delete;
+    IovecSnapshot& operator=(const IovecSnapshot&) = delete;
+    int Copy(uint64_t address, uint64_t count) {
+        iovec* target = inline_;
+        if (count > InlineEntries) {
+            target = allocated_ = static_cast<iovec*>(kmalloc(count * sizeof(iovec)));
+            if (!target) return -ENOMEM;
+        }
+        entries_ = target;
+        return !count || CopyFromUser(target, address, count * sizeof(iovec)) ? 0 : -EFAULT;
+    }
+    const iovec& operator[](uint64_t index) const { return entries_[index]; }
+private:
+    static constexpr uint64_t InlineEntries = 8; // Linux UIO_FASTIOV
+    iovec inline_[InlineEntries];
+    iovec* allocated_ = nullptr;
+    const iovec* entries_ = inline_;
+};
+
 int64_t sys_readv(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
                    uint64_t, uint64_t, uint64_t)
 {
     if (iovcnt > 1024) return -EINVAL;
-    // The generic loop rereads descriptors after nested sys_read scopes.
-    // Keep their pages excluded until the entire outer operation finishes.
+    // Keeps every page this call uses from being evicted until it returns.
     UserAccessScope vectorAccess(ProcessCurrent());
     if (!UserBufferReadable(iovAddr, iovcnt * sizeof(iovec))) return -EFAULT;
-    const auto* iov = reinterpret_cast<const iovec*>(iovAddr);
     Process* proc=ProcessCurrent();FdRef entry(proc,static_cast<int>(fd));
     if(!entry)return -EBADF;
     if(entry->type==FdType::NetlinkSocket)return NetlinkVectorIo(static_cast<NetlinkSocket*>(entry->handle),iovAddr,iovcnt,false);
@@ -1319,6 +1344,8 @@ int64_t sys_readv(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
             return result;
         }
     }
+    IovecSnapshot iov;
+    if (const int error = iov.Copy(iovAddr, iovcnt)) return error;
     int64_t total = 0;
     for (uint64_t i = 0; i < iovcnt; ++i)
     {
@@ -1338,9 +1365,9 @@ int64_t sys_writev(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
                     uint64_t, uint64_t, uint64_t)
 {
     if (iovcnt > 1024) return -EINVAL;
+    // Keeps every page this call uses from being evicted until it returns.
     UserAccessScope vectorAccess(ProcessCurrent());
     if (!UserBufferReadable(iovAddr, iovcnt * sizeof(iovec))) return -EFAULT;
-    const auto* iov = reinterpret_cast<const iovec*>(iovAddr);
     Process* proc = ProcessCurrent();
     if (!proc) return -EBADF;
     FdRef ref(proc, static_cast<int>(fd));
@@ -1373,31 +1400,25 @@ int64_t sys_writev(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
         return PipeVectorIo(proc,entry,fd,iovAddr,iovcnt,true);
     if (entry->type == FdType::Vnode && entry->handle && (FdStatus(entry) & 0x400)) {
         if ((FdStatus(entry) & 3) == 0) return -EBADF;
-        // Snapshot descriptors before validation: users may change the array.
-        auto* vectors = static_cast<iovec*>(kmalloc(iovcnt ? iovcnt * sizeof(iovec) : 1));
-        if (!vectors) return -ENOMEM;
-        memcpy(vectors, iov, iovcnt * sizeof(iovec));
+        IovecSnapshot vectors;
+        if (const int error = vectors.Copy(iovAddr, iovcnt)) return error;
         uint64_t bytes = 0;
         for (uint64_t i = 0; i < iovcnt; ++i) {
-            if (vectors[i].iov_len > 0x7fffffffffffffffULL - bytes) {
-                kfree(vectors);return -EINVAL;
-            }
+            if (vectors[i].iov_len > 0x7fffffffffffffffULL - bytes) return -EINVAL;
             bytes += vectors[i].iov_len;
         }
         uint64_t capacity = bytes < AppendStageLimit ? bytes : AppendStageLimit;
         auto* staged = static_cast<uint8_t*>(kmalloc(capacity ? capacity : 1));
-        if (!staged) { kfree(vectors);return -ENOMEM; }
+        if (!staged) return -ENOMEM;
         uint64_t copied = 0;
         for (uint64_t i = 0; i < iovcnt && copied < capacity; ++i) {
             uint64_t length = vectors[i].iov_len;
             if (length > capacity - copied) length = capacity - copied;
-            if (length && !UserBufferReadable(vectors[i].iov_base, length)) {
-                kfree(staged);kfree(vectors);return -EFAULT;
+            if (length && !CopyFromUser(staged + copied, vectors[i].iov_base, length)) {
+                kfree(staged);return -EFAULT;
             }
-            if (length) memcpy(staged + copied, reinterpret_cast<const void*>(vectors[i].iov_base), length);
             copied += length;
         }
-        kfree(vectors);
         auto* vn = static_cast<Vnode*>(entry->handle);
         int64_t result;
         {
@@ -1410,6 +1431,8 @@ int64_t sys_writev(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
         }
         return result;
     }
+    IovecSnapshot iov;
+    if (const int error = iov.Copy(iovAddr, iovcnt)) return error;
     int64_t total = 0;
     for (uint64_t i = 0; i < iovcnt; ++i)
     {
@@ -1582,10 +1605,10 @@ static int64_t PositionedVectorIo(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt
 {
     if (iovcnt > 1024) return -EINVAL;
     if (offset > 0x7fffffffffffffffULL) return -EINVAL;
-    // Keep the iovec pages excluded across the nested per-iovec calls.
+    // Keeps every page this call uses from being evicted until it returns.
     UserAccessScope vectorAccess(ProcessCurrent());
-    if (iovcnt && !UserBufferReadable(iovAddr, iovcnt * sizeof(iovec))) return -EFAULT;
-    const auto* iov = reinterpret_cast<const iovec*>(iovAddr);
+    IovecSnapshot iov;
+    if (const int error = iov.Copy(iovAddr, iovcnt)) return error;
     uint64_t sum = 0;
     for (uint64_t i = 0; i < iovcnt; ++i) {
         const uint64_t length = iov[i].iov_len;
