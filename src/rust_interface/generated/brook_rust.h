@@ -208,7 +208,11 @@
 
 
 
-
+/*
+ The block size as a count, for the arithmetic that divides byte totals into blocks. A literal so
+ cbindgen emits it for the C++ facade (it cannot evaluate the profile's cast); the assertion keeps it equal.
+ */
+#define BrookRustBlockBytes 4096
 
 /*
  Reserved ranges one group can hold: its backup area, its two bitmaps, and its inode table.

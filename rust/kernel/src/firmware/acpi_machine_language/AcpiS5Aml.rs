@@ -10,6 +10,9 @@
 /// Longest AML body accepted (1 MiB); a DSDT is a few hundred KiB at most.
 pub const MaximumTableBytes: usize = 1024 * 1024;
 
+/// Every opcode or prefix byte the walker steps over is one byte wide: AML encodes these as one byte.
+const OpcodeBytes: u32 = 1;
+
 const ZeroOp: u8 = 0x00;
 const OneOp: u8 = 0x01;
 const AliasOp: u8 = 0x06;
@@ -250,14 +253,14 @@ fn name_path(aml: &mut AmlReader, scope_in: AmlPath, scope_lookup: bool) -> Opti
     let mut scope = scope_in;
     let mut anchored = false;
     if aml.peek() == RootChar {
-        if !aml.skip(1) {
+        if !aml.skip(OpcodeBytes) {
             return None;
         }
         scope = AmlPath::default();
         anchored = true;
     } else {
         while aml.peek() == ParentPrefixChar {
-            if scope.min_depth == 0 || !aml.skip(1) {
+            if scope.min_depth == 0 || !aml.skip(OpcodeBytes) {
                 return None;
             }
             scope.min_depth -= 1;
@@ -270,19 +273,19 @@ fn name_path(aml: &mut AmlReader, scope_in: AmlPath, scope_lookup: bool) -> Opti
     let mut segments = SingleNameSegments;
     match aml.peek() {
         NullName => {
-            if !scope_lookup || !anchored || !aml.skip(1) {
+            if !scope_lookup || !anchored || !aml.skip(OpcodeBytes) {
                 return None;
             }
             return Some(scope);
         }
         DualNamePrefix => {
-            if !aml.skip(1) {
+            if !aml.skip(OpcodeBytes) {
                 return None;
             }
             segments = DualNameSegments;
         }
         MultiNamePrefix => {
-            if !aml.skip(1) {
+            if !aml.skip(OpcodeBytes) {
                 return None;
             }
             segments = aml.byte()?;
@@ -317,7 +320,7 @@ fn name_path(aml: &mut AmlReader, scope_in: AmlPath, scope_lookup: bool) -> Opti
 fn data_object(aml: &mut AmlReader) -> bool {
     let opcode = aml.peek();
     if opcode == StringPrefix {
-        if !aml.skip(1) {
+        if !aml.skip(OpcodeBytes) {
             return false;
         }
         while let Some(character) = aml.byte() {
@@ -328,7 +331,7 @@ fn data_object(aml: &mut AmlReader) -> bool {
         return false;
     }
     if opcode == BufferOp || opcode == PackageOp || opcode == VarPackageOp {
-        if !aml.skip(1) {
+        if !aml.skip(OpcodeBytes) {
             return false;
         }
         let Some(mut body) = aml.package() else {
@@ -442,11 +445,11 @@ fn region_operand(aml: &mut AmlReader, refs: Option<&mut RegionReferences>, dept
     };
     if aml.peek() == AddOp {
         // Add with a discarded result, no assignment.
-        return aml.skip(1)
+        return aml.skip(OpcodeBytes)
             && region_operand(aml, Some(&mut *references), depth + 1)
             && region_operand(aml, Some(&mut *references), depth + 1)
             && aml.peek() == NullName
-            && aml.skip(1);
+            && aml.skip(OpcodeBytes);
     }
     aml.peek().is_ascii_uppercase()
         && segment(aml).is_some_and(|(_, packed)| references.mention(packed))
@@ -460,7 +463,7 @@ fn field_list(
     while field.remaining() != 0 {
         match field.peek() {
             ReservedField => {
-                if !field.skip(1) || field.package_length().is_none() {
+                if !field.skip(OpcodeBytes) || field.package_length().is_none() {
                     return false;
                 }
             }
@@ -470,7 +473,7 @@ fn field_list(
                 }
             }
             ConnectField => {
-                if !field.skip(1) {
+                if !field.skip(OpcodeBytes) {
                     return false;
                 }
                 let valid = if field.peek() == BufferOp {

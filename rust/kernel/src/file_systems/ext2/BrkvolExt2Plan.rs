@@ -33,8 +33,10 @@ pub const InodeBytes: u32 = ClassicProfile::InodeBytes as u32;
 pub const BlocksPerGroup: u64 = ClassicProfile::BlocksPerGroup as u64;
 /// Blocks in the largest volume: the group limit times one group.
 pub const MaximumVolumeBlocks: u64 = MaximumGroups.get() as u64 * BlocksPerGroup;
-/// The block size as a count, for the arithmetic that divides byte totals into blocks.
-pub const BlockBytes: u64 = ClassicProfile::BlockBytes as u64;
+/// The block size as a count, for the arithmetic that divides byte totals into blocks. A literal so
+/// cbindgen emits it for the C++ facade (it cannot evaluate the profile's cast); the assertion keeps it equal.
+pub const BlockBytes: u64 = 4096;
+const _: () = assert!(BlockBytes == ClassicProfile::BlockBytes as u64);
 
 /// The formatted geometry of one BRKVOL data area. C++ lays out these five 32-bit fields in this
 /// order, so the struct crosses the boundary unchanged.

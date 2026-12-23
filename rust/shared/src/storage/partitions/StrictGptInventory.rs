@@ -56,6 +56,8 @@ const MaximumEntryCount: u32 = 128;
 const MinimumEntrySize: u32 = 128;
 const MaximumEntrySize: u32 = 8192;
 const MaximumEntryArrayBytes: u64 = 1024 * 1024;
+/// A protective MBR has exactly one entry of the protective type; any other count of them is invalid.
+const RequiredProtectiveEntries: u32 = 1;
 const SectorBytes: u64 = 512;
 /// The primary header's entry array starts at LBA 2 or later; usable space starts at LBA 34.
 const MinimumPrimaryEntriesLba: u64 = 2;
@@ -223,7 +225,7 @@ pub fn protective_mbr(mbr: Option<&[u8]>, sectors: SectorCount) -> StrictMbrResu
     }
     if protective == 0 {
         StrictMbrResult::Missing
-    } else if protective != 1 {
+    } else if protective != RequiredProtectiveEntries {
         StrictMbrResult::Invalid
     } else if other != 0 {
         StrictMbrResult::Hybrid
