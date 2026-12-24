@@ -416,6 +416,14 @@ class Guest:
         assert job["state"] == "completed" and job["exit"]["code"] == 0, job
         return job
 
+    def wait_committed(self, request, timeout=20):
+        """The guest's own log says this request is past the point of no return."""
+        committed = f"request={request} phase=committing result=0"
+        deadline = time.monotonic() + timeout
+        while committed not in self.serial.read_text(errors="replace"):
+            assert time.monotonic() < deadline, f"lost the bridge without {committed!r}"
+            time.sleep(0.25)
+
     def restart(self):
         request = uuid.uuid4().hex
         (self.base / "restart-id").write_text(request + "\n")
@@ -423,7 +431,14 @@ class Guest:
                   **({"force": True} if self.restart_prompt_api else {}))
         deadline = time.monotonic() + 60
         while self.process.poll() is None and time.monotonic() < deadline:
-            status = self.call("hw_power", request_id=request, operation="status")
+            try:
+                status = self.call("hw_power", request_id=request, operation="status")
+            except RuntimeError:
+                # A forced restart commits by itself, so the machine can reset
+                # between two polls. QEMU then exits (-no-reboot): the bridge
+                # never comes back. Any other lost reply is a failure.
+                self.wait_committed(request)
+                break
             if status["state"] == "ready":
                 try:
                     self.call("hw_power", request_id=request, operation="commit")
