@@ -6,6 +6,7 @@ operator and an already-grown ext2 store image. The file set and store
 are read-only inputs. The only writable disk is a new regular file.
 """
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
@@ -22,6 +23,7 @@ import uuid
 import zlib
 
 from build_rtx_smoke_files import NAMES, fat_write, stick_set
+from qemu_private_relay import private_relay
 from test_rtx_smoke_qemu import Qmp, Rpc, sha
 
 
@@ -35,6 +37,7 @@ STORE_SECTORS = STORE_BYTES // SECTOR
 BACKUP_FIRST = STORE_FIRST + STORE_SECTORS
 BACKUP_SECTORS = 4 * MIB // SECTOR
 SENTINEL = "brook-usb-system-persistence"
+RELAY_REFUSAL = "Mission Control relay required"   # relay_client.py, no direct connections
 
 
 def run(*args, **kwargs):
@@ -330,6 +333,8 @@ class Guest:
         shutil.copyfile(os.environ["OVMF_VARS"], variables)
         acceleration = ["-accel", args.accel, "-cpu", "host" if args.accel == "kvm" else "max"]
         self.rpc = None
+        self.private_relay = getattr(args, "private_relay", False)
+        self.relay, self.relay_open = contextlib.ExitStack(), False
         self.output = (base / "qemu.log").open("x")
         trace_spec = os.environ.get("BROOK_USB_SYSTEM_QEMU_TRACE")
         trace = ["-trace", f"events={trace_spec},file={base / 'qemu-usb.trace'}"] if trace_spec else []
@@ -382,6 +387,9 @@ class Guest:
         raise RuntimeError(f"missing {expected!r} in {self.serial}; check {self.base / 'qemu.log'}")
 
     def attach(self):
+        if self.private_relay and not self.relay_open:
+            self.relay.enter_context(private_relay(self.port))
+            self.relay_open = True   # before Rpc: the bridge server inherits the relay's address
         self.rpc = Rpc(self.base)
         self.rpc.request("initialize", {"protocolVersion": "2025-06-18"})
         deadline = time.monotonic() + 30
@@ -393,7 +401,10 @@ class Guest:
                 self.session = attached["session"]
                 self.restart_prompt_api = attached["guest"].get("restart_prompt_api") == 1
                 return attached["guest"]
-            except RuntimeError:
+            except RuntimeError as error:
+                if RELAY_REFUSAL in str(error):
+                    raise RuntimeError("The debug bridge refuses direct connections. Run this test with "
+                                       "--private-relay to start a relay for its own guest.") from error
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(1)
@@ -461,6 +472,7 @@ class Guest:
                 self.process.wait(timeout=10)
         if self.rpc:
             self.rpc.close()
+        self.relay.close()
         self.output.close()
         self.sock_dir.cleanup()
 
@@ -596,6 +608,8 @@ def main():
     parser.add_argument("--exercise-detach", action="store_true", help="also unplug the SSD in a running guest")
     parser.add_argument("--uas", action="store_true", help="use the QEMU USB Attached SCSI device")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
+    parser.add_argument("--private-relay", action="store_true",
+                        help="start a Mission Control relay for the test's own guests (the bridge refuses direct ones)")
     parser.add_argument("--no-gop", action="store_true",
                         help="no display device: OVMF publishes no GOP (the RTX desktop with its KVM switched away)")
     args = parser.parse_args()
