@@ -93,15 +93,45 @@ def digest_backup(path):
 
 
 BREADCRUMBS = {"LOADER.TXT", "HALT.TXT"}   # the loader's own records on p1 (loader_breadcrumb.h)
+# An orderly shutdown writes one record to the root of p1, alternating between
+# these two files (tpm_shutdown_log.h, FatFsRecordTpmShutdown).
+SHUTDOWN_RECORDS = ("::/TPMSD0.BIN", "::/TPMSD1.BIN")
+SHUTDOWN_RECORD_BYTES = 100
+SHUTDOWN_RECORD_HEADER = b"BRKTPMS1" + struct.pack("<I", 1)   # magic, version
+TPM_RESULTS = 11       # TpmResult values that a record may hold (tpm.h, below Quiesced)
+TPM_TRANSPORTS = 4     # TpmTransport values (tpm.h)
 
 
-def esp_files_digest(path):
-    """p1 by file: every file's path and bytes except the loader breadcrumbs."""
+def check_shutdown_record(data, sequence, boot_id, name):
+    """The layout of TpmShutdownLogEncode: the record of exactly this shutdown of this boot."""
+    assert len(data) == SHUTDOWN_RECORD_BYTES, f"{name}: {len(data)} bytes"
+    assert data[:12] == SHUTDOWN_RECORD_HEADER, f"{name}: header"
+    assert struct.unpack_from("<I", data, 96)[0] == zlib.crc32(data[:96]), f"{name}: checksum"
+    assert struct.unpack_from("<Q", data, 16)[0] == sequence, f"{name}: sequence"
+    assert data[32:64] == boot_id.encode(), f"{name}: boot id"
+    assert data[64] < TPM_RESULTS and data[65] < TPM_TRANSPORTS and data[66:68] == bytes(2), f"{name}: result"
+
+
+def check_shutdown_records(volume, names, clean_boots):
+    """p1 holds the records of these orderly shutdowns (oldest first) and no others."""
+    newest = list(enumerate(clean_boots, 1))[-len(SHUTDOWN_RECORDS):]
+    expected = {SHUTDOWN_RECORDS[(sequence - 1) % 2]: (sequence, boot) for sequence, boot in newest}
+    present = {name for name in names if name in SHUTDOWN_RECORDS}
+    assert present == set(expected), f"shutdown records {sorted(present)}, expected {sorted(expected)}"
+    for name, (sequence, boot) in expected.items():
+        check_shutdown_record(subprocess.check_output(["mtype", "-i", volume, name]), sequence, boot, name)
+    return present
+
+
+def esp_files_digest(path, clean_boots=()):
+    """p1 by file: every file's path and bytes except the loader breadcrumbs and
+    the checked shutdown records of clean_boots (boot ids, oldest first)."""
     volume = f"{path}@@{ESP_FIRST * SECTOR}"
     names = subprocess.check_output(["mdir", "-/", "-b", "-i", volume, "::/"], text=True).split()
+    records = check_shutdown_records(volume, names, clean_boots)
     digest = hashlib.sha256()
     for name in sorted(names):
-        if name.endswith("/") or name.rsplit("/", 1)[-1].upper() in BREADCRUMBS:
+        if name.endswith("/") or name.rsplit("/", 1)[-1].upper() in BREADCRUMBS or name in records:
             continue
         digest.update(name.encode() + b"\0")
         digest.update(subprocess.check_output(["mtype", "-i", volume, name]))
@@ -116,11 +146,11 @@ def loader_breadcrumb(path):
         return ""
 
 
-def digest_outside_system(path):
+def digest_outside_system(path, clean_boots=()):
     """Hash every byte before p1 and after p2 (GPT, backup p3, backup GPT); p1 by file,
-    ignoring only the loader's breadcrumb files."""
+    ignoring only the loader's breadcrumb files and the shutdown records of clean_boots."""
     digest = hashlib.sha256()
-    digest.update(esp_files_digest(path).encode())
+    digest.update(esp_files_digest(path, clean_boots).encode())
     with path.open("rb") as disk:
         size = os.fstat(disk.fileno()).st_size
         for start, end in ((0, ESP_FIRST * SECTOR), (BACKUP_FIRST * SECTOR, size)):
@@ -421,7 +451,8 @@ class Guest:
 
 
 def check_refusal(args, system, fallback, case, stage, error):
-    outside_before = digest_outside_system(system)
+    clean_boots = args.clean_boots[system]
+    outside_before = digest_outside_system(system, clean_boots)
     guest = Guest(args, system, fallback, case)
     try:
         guest.wait_log(f"USB_SYSTEM_MAINTENANCE stage={stage} error={error}")
@@ -434,7 +465,7 @@ def check_refusal(args, system, fallback, case, stage, error):
         assert "USB_SYSTEM_READY" not in log and "live-store: ready" not in log
     finally:
         guest.stop()
-    assert digest_outside_system(system) == outside_before, case
+    assert digest_outside_system(system, clean_boots) == outside_before, case
     return boot, {**status, "outside_p2_sha256": outside_before}
 
 
@@ -450,7 +481,8 @@ def check_dirty_boot(args, system, fallback, case, sentinel=False):
         boot, status = check_refusal(args, system, fallback, case, "needs-filesystem-check", -117)
         assert status["dirty"]
         return boot, status
-    outside_before = digest_outside_system(system)
+    clean_boots = args.clean_boots[system]
+    outside_before = digest_outside_system(system, clean_boots)
     guest = Guest(args, system, fallback, case)
     try:
         guest.wait_log("USB_SYSTEM_FSCK exit=", timeout=900)
@@ -465,9 +497,10 @@ def check_dirty_boot(args, system, fallback, case, sentinel=False):
             guest.job(f"test \"$(< /data/home/usb-system-test)\" = {SENTINEL}")
             guest.job("grep -q 'e2fsck -p -f exit=' /nix/var/log/brook/usb-system-fsck.log")
         guest.restart()
+        clean_boots.append(boot["boot_id"])
     finally:
         guest.stop()
-    assert digest_outside_system(system) == outside_before, case
+    assert digest_outside_system(system, clean_boots) == outside_before, case
     return boot, {**status, "outside_p2_sha256": outside_before}
 
 
@@ -513,7 +546,8 @@ def check_refused_identities(args, system, fallback):
 
 
 def check_live_detach(args, disk, fallback):
-    outside_before = digest_outside_system(disk)
+    clean_boots = args.clean_boots[disk]
+    outside_before = digest_outside_system(disk, clean_boots)
     guest = Guest(args, disk, fallback, "live-detach")
     try:
         guest.wait_log("groups=1024")
@@ -531,7 +565,7 @@ def check_live_detach(args, disk, fallback):
         assert final["writes"] == fenced["writes"], (fenced, final)
     finally:
         guest.stop()
-    assert digest_outside_system(disk) == outside_before
+    assert digest_outside_system(disk, clean_boots) == outside_before
     _, reboot = check_dirty_boot(args, disk, fallback, "reboot-after-detach")
     return {"fenced": fenced, "final_sync": final, "reboot": reboot}
 
@@ -564,6 +598,7 @@ def main():
     adopt_prebuilt(args.files)
     system, fallback = make_disks(args)
     backup = digest_backup(system)
+    args.clean_boots = {system: []}   # boot ids shut down in order, per disk
     outside = digest_outside_system(system)
     fallback_hash = sha(fallback)
     results = {"backup_sha256": backup, "outside_p2_sha256": outside}
@@ -583,15 +618,17 @@ def main():
         qmp.call("device_add", driver="usb-hub", bus="usb.0", port="4", id="hub-new")
         guest.job(f"test \"$(< /data/home/usb-system-test)\" = {SENTINEL}")
         guest.restart()
+        args.clean_boots[system].append(results["first_boot"]["boot_id"])
     finally:
         guest.stop()
-    assert digest_outside_system(system) == outside
+    assert digest_outside_system(system, args.clean_boots[system]) == outside
     assert sha(fallback) == fallback_hash
     if args.exercise_detach:
         fault = args.output / "fault.raw"
         with fault.open("xb") as f:
             f.truncate(system.stat().st_size)
         clone_sparse(system, fault, 0)
+        args.clean_boots[fault] = list(args.clean_boots[system])
         results["live_detach"] = check_live_detach(args, fault, fallback)
 
     guest = Guest(args, system, fallback, "restart-and-power-loss")
@@ -617,7 +654,7 @@ def main():
 
     results["dirty_boot"], results["dirty_status"] = check_dirty_boot(
         args, system, fallback, "dirty-boot", sentinel=True)
-    assert digest_outside_system(system) == outside
+    assert digest_outside_system(system, args.clean_boots[system]) == outside
     assert sha(fallback) == fallback_hash
     # Duplicate only the p1 identity; the firmware still selected the SSD.
     guid = subprocess.check_output(["sfdisk", "--part-uuid", system, "1"], text=True).strip()
@@ -627,7 +664,7 @@ def main():
     matching_fallback = sha(fallback)
     _, results["ambiguous_status"] = check_refusal(
         args, system, fallback, "duplicate-boot-volume", "boot-volume-ambiguous", -19)
-    assert digest_outside_system(system) == outside
+    assert digest_outside_system(system, args.clean_boots[system]) == outside
     assert sha(fallback) == matching_fallback
     run(*sfdisk, fallback_guid)
     assert sha(fallback) == fallback_hash
